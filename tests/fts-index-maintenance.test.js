@@ -7,8 +7,8 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, symlinkSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, realpathSync, symlinkSync } from "node:fs";
+import { join, relative, sep } from "node:path";
 
 import { makeTempDir } from "./helpers/temp-dir.js";
 import { createDbAdapter } from "../lib/db-adapter.js";
@@ -53,7 +53,9 @@ function makeLancedb(tablesByDir, { failConnectFor = new Set() } = {}) {
 
 /** Base dir with tables: two agents, a hidden and an underscore dir, two pools. */
 function makeBase() {
-  const base = makeTempDir("plur1bus-fts-maint-");
+  // Real path: on macOS the temp dir is /var/… → /private/var/…, and the
+  // module returns real paths.
+  const base = realpathSync(makeTempDir("plur1bus-fts-maint-"));
   const table = (...parts) => {
     const dir = join(base, ...parts);
     mkdirSync(join(dir, "memories.lance"), { recursive: true });
@@ -89,7 +91,8 @@ describe("findSharedPoolTableDirs", () => {
     const { base, user, workspace } = makeBase();
     const outside = makeTempDir("plur1bus-fts-outside-");
     mkdirSync(join(outside, "memories.lance"), { recursive: true });
-    symlinkSync(outside, join(base, ".plur1bus-shared", "users", "u-link"), "dir");
+    // A junction on Windows (no symlink privilege needed); lstat reports it as a link too.
+    symlinkSync(outside, join(base, ".plur1bus-shared", "users", "u-link"), process.platform === "win32" ? "junction" : "dir");
     assert.deepEqual(findSharedPoolTableDirs(base), [user, workspace]);
     assert.deepEqual(findSharedPoolTableDirs(makeTempDir("plur1bus-fts-empty-")), []);
     assert.deepEqual(findSharedPoolTableDirs(""), []);
@@ -185,7 +188,7 @@ describe("consolidate-daily and build-fts-index wiring", () => {
   it("--all includes the shared pools but no other dot or underscore directory", () => {
     const { base, user, workspace } = makeBase();
     const dirs = selectTableDirs({ agents: [], all: true, tableDirs: [], base });
-    const names = dirs.map((d) => d.slice(base.length + 1)).sort();
+    const names = dirs.map((d) => relative(base, d).split(sep).join("/")).sort();
     assert.deepEqual(names, [
       ".plur1bus-shared/users/u-aaa",
       ".plur1bus-shared/workspaces/w-bbb",
