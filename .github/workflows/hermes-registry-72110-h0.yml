@@ -17,8 +17,8 @@ jobs:
     env:
       PLUR1BUS_SOURCE: f707381d660468b7251ea8f8265a5a1abbd09700
       PLUR1BUS_VERSION: 7.21.10-hermes.0
-      PLUR1BUS_INTEGRITY: "SET_FROM_VERIFIED_CANDIDATE"
-      PLUR1BUS_PROBE_RUN: "0"
+      PLUR1BUS_INTEGRITY: "sha512-xiS9nShgs+BH9PLkKch0eqS/eVYr99vVDmFGnkeCjAmZ+0VJXII0lJGYclyC70yOTh3lzz83ArLS1Ao+N/go4w=="
+      PLUR1BUS_PROBE_RUN: "46271210040"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
