@@ -24,6 +24,7 @@ from typing import Any
 
 from .cache import EmbeddingCache
 from .embedding_text import RAW, configured_text_mode, prepare_embedding_query, prepare_embedding_text
+from . import lexical_arm
 from .chunking import capture_options, capture_rows
 from .credentials import profile_secret
 from .domain import Plur1busDomain
@@ -45,6 +46,7 @@ from .llm_cache import LlmResultCache
 from .semantic_input import prepare_semantic_input
 from .namespaces import (
     binding_from_scope,
+    legacy_agent_private_scope_key,
     normalize_scope_context,
     resolve_namespace_routes,
     scope_where_clause,
@@ -478,13 +480,9 @@ class RerankerBackend:
             return rows
         original = rows
         if type(candidate_limit) is int and candidate_limit > 0:
-            def distance(row):
-                value = row.get("_distance")
-                return value if type(value) in (int, float) and math.isfinite(value) else math.inf
-
             selected = []
             seen = set()
-            for row in sorted(rows, key=distance):
+            for row in sorted(rows, key=lexical_arm.candidate_distance_key):
                 # Refined ANN can return the same row as the primary ANN.
                 # Distinct namespaces remain separate until final recall dedup.
                 key = (row.get("_namespace"), row.get("id"))
@@ -774,6 +772,10 @@ class Plur1busRuntime:
             max_workers=3 if self._recall_identities.active else 1,
             max_queue=13 if self._recall_identities.active else 0, queue_timeout_ms=7_000,
             thread_name_prefix="plur1bus-query-embedding",
+        )
+        self._lexical_executor = BoundedExecutor(
+            max_workers=1, max_queue=0, queue_timeout_ms=5_000,
+            thread_name_prefix="plur1bus-lexical-recall",
         )
         self._booster_executor = BoundedExecutor(
             max_workers=1, max_queue=0, queue_timeout_ms=50,
@@ -1272,13 +1274,15 @@ class Plur1busRuntime:
             if not parsed_valid_at:
                 raise ValueError("validAt must be an absolute ISO-8601 or epoch-ms timestamp")
         embedding_deadline = None
+        recall_deadline = None
         if automatic:
             raw_query = str(query or "").strip()
             semantic_query = shorten_automatic_query(raw_query)
             original_length = len(raw_query)
             timeout = min(7.0, timeout_seconds) if math.isfinite(timeout_seconds) and timeout_seconds > 0 else 7.0
             reserve = min(timeout / 2, max(1.5, min(3.0, timeout / 4)))
-            embedding_deadline = time.monotonic() + timeout - reserve
+            recall_deadline = time.monotonic() + timeout
+            embedding_deadline = recall_deadline - reserve
             is_echo = query_echo_matcher(raw_query)
         else:
             prepared = prepare_semantic_input(query)
@@ -1302,6 +1306,19 @@ class Plur1busRuntime:
             budget = min(7.0, timeout_seconds) if math.isfinite(timeout_seconds) and timeout_seconds > 0 else 7.0
             multi_deadline = time.monotonic() + budget
 
+        lexical_task = None
+        lexical_deadline = None
+        lexical_config = None
+        raw_lexical = recall_config.get("lexicalArm") if automatic else None
+        if isinstance(raw_lexical, Mapping) and raw_lexical.get("mode") in ("shadow", "on"):
+            lexical_config = lexical_arm.normalize_lexical_arm_config(raw_lexical)
+            lexical_deadline = min(recall_deadline, time.monotonic() + lexical_config.timeout_ms / 1_000)
+            lexical_task = lexical_arm.start_lexical_search(
+                self._lexical_executor, lexical_config, embedding_query, lexical_deadline,
+                lambda text: self._lexical_recall_groups(text, lexical_config.top_k,
+                                                         parsed_valid_at, lexical_deadline),
+            )
+
         def encode_queries(raw, prepared):
             if identities.active:
                 vectors = identities.query_vectors(raw, prepared, self._embedding,
@@ -1318,6 +1335,8 @@ class Plur1busRuntime:
             fallback_cfg is False
             or (isinstance(fallback_cfg, Mapping) and fallback_cfg.get("enabled") is False)
         ):
+            if lexical_task is not None:
+                lexical_task.cancel()
             return ""
         recall_tables = self._recall_tables()
         temporal_range = parse_temporal_range(str(query or ""))
@@ -1385,15 +1404,17 @@ class Plur1busRuntime:
                 found_rows.extend(namespace_rows)
             return found_rows
 
-        def lifecycle_rows(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            return [
-                row for row in candidates
-                if row.get("status", "active") == "active"
+        def lifecycle_allows(row: dict[str, Any]) -> bool:
+            return (
+                row.get("status", "active") == "active"
                 and is_entry_live(row, now_ms)
                 and is_entry_valid_at(row, parsed_valid_at)
                 and is_recallable_epistemic(row)
                 and (is_echo is None or not is_echo(row))
-            ]
+            )
+
+        def lifecycle_rows(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            return [row for row in candidates if lifecycle_allows(row)]
 
         def heuristic_rows(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if temporal_range is None:
@@ -1498,9 +1519,53 @@ class Plur1busRuntime:
                                           primary_identity=identities.primary)
         rerank_config = self.config.get("reranker")
         rerank_limit = rerank_config.get("candidates", candidate_limit) if isinstance(rerank_config, dict) else candidate_limit
+        bounded_reranker = (isinstance(rerank_config, dict) and rerank_config.get("provider", "disabled") != "disabled"
+                            and type(rerank_limit) is int and rerank_limit > 0)
+        lexical_applied = False
+        if lexical_task is not None and use_fallback:
+            lexical_task.cancel()
+        elif lexical_task is not None:
+            try:
+                if time.monotonic() >= lexical_deadline:
+                    raise FutureTimeout()
+                raw_groups = lexical_task.result(timeout=max(0.0, lexical_deadline - time.monotonic()))
+
+                def vector_for(row):
+                    if identities.active:
+                        identity = row.get("_embeddingIdentity")
+                        return identity_vectors.get(identity) if identity is not None else None
+                    return vector
+
+                groups = []
+                for raw_group in raw_groups:
+                    group = []
+                    for row in heuristic_rows(raw_group) if using_heuristic else raw_group:
+                        if time.monotonic() >= lexical_deadline:
+                            raise FutureTimeout()
+                        if vector_for(row) is not None and lifecycle_allows(row):
+                            group.append(row)
+                    if group:
+                        groups.append(group)
+
+                fusion_limit = min(candidate_limit, max(adaptive_limit, min(rerank_limit, 100))
+                                   if bounded_reranker else adaptive_limit)
+                ranked = (sorted(rows, key=lexical_arm.candidate_distance_key)
+                          if bounded_reranker and not identities.active else rows)
+                proposed, added = lexical_arm.fuse_lexical_candidates(
+                    ranked, groups, vector_for=vector_for, config=lexical_config, limit=fusion_limit,
+                    deadline=lexical_deadline, mixed_identities=identities.active,
+                )
+                LOGGER.debug("lexical arm mode=%s fusion=%s eligible=%d added=%d",
+                             lexical_config.mode, lexical_config.fusion, sum(map(len, groups)), added)
+                if added and lexical_config.mode == "on":
+                    rows, lexical_applied = proposed, True
+            except FutureTimeout:
+                lexical_task.cancel()
+                LOGGER.debug("lexical arm timed out")
+            except Exception as error:
+                LOGGER.debug("lexical arm unavailable (%s)", type(error).__name__)
         if not use_fallback:
-            if (isinstance(rerank_config, dict) and rerank_config.get("provider", "disabled") != "disabled"
-                    and type(rerank_limit) is int and rerank_limit > 0):
+            if bounded_reranker and not lexical_applied:
                 rows = self._reranker.rerank(semantic_query, rows, candidate_limit=min(rerank_limit, 100),
                                              minimum=adaptive_limit)
             else:
@@ -1512,6 +1577,7 @@ class Plur1busRuntime:
         rows.extend(lexical_shares)
         hydrated: list[dict[str, Any]] = []
         turns_by_namespace: dict[str, set[str]] = {}
+        lexical_turns: set[tuple[str, str]] = set()
         for row in rows:
             namespace = row.get("_namespace")
             if row.get("chunkGroupId") and isinstance(namespace, str):
@@ -1520,6 +1586,8 @@ class Plur1busRuntime:
                 except ValidationError:
                     continue
                 turns_by_namespace.setdefault(namespace, set()).add(origin)
+                if row.get("_retrievalArm") == "lexical":
+                    lexical_turns.add((namespace, origin))
         for namespace, turns in turns_by_namespace.items():
             ids = ", ".join(f"'{turn}'" for turn in sorted(turns)[:candidate_limit])
             whole_where = (
@@ -1531,7 +1599,9 @@ class Plur1busRuntime:
             except Exception as error:
                 LOGGER.debug("recall whole-message read failed (%s)", type(error).__name__)
                 continue
-            hydrated.extend(lifecycle_rows(wholes))
+            hydrated.extend(row for row in lifecycle_rows(wholes) if (
+                (namespace, row.get("sourceTurnId")) not in lexical_turns or self._lexical_scope_allows(row)
+            ))
         rows = prefer_whole_rows(rows, hydrated)
         if automatic and recall_config.get("mergeTurnParts") is not False:
             rows = merge_turn_parts(rows)
@@ -1646,6 +1716,71 @@ class Plur1busRuntime:
             except Exception as error:
                 LOGGER.debug("usage reinforcement not queued: %s", type(error).__name__)
         return output
+
+    def _lexical_recall_groups(self, text, top_k, valid_at, deadline):
+        """Read only configured identities with pre-limit ACL and lifecycle gates."""
+        import lancedb
+
+        now_ms = time.time_ns() // 1_000_000
+        groups = []
+        for route in self._recall_routes:
+            if time.monotonic() >= deadline:
+                return groups
+            if route.embedding_fingerprint is None and route.name != self._writer_route.name:
+                continue
+            try:
+                if not route.path.is_dir():
+                    continue
+                table = lancedb.connect(str(route.path)).open_table("memories")
+                if time.monotonic() >= deadline:
+                    return groups
+                columns = self._schema_names(table)
+                where = self._scope_where(" AND status = 'active'")
+                if "epistemicStatus" in columns:
+                    where += f" AND {epistemic_recall_where_clause()}"
+                if "expiresAt" in columns:
+                    where += f" AND (expiresAt IS NULL OR expiresAt = 0 OR expiresAt > {now_ms})"
+                if valid_at is not None and {"validFrom", "validUntil"} <= columns:
+                    where += f" AND {validity_where_clause(valid_at)}"
+                candidates = lexical_arm.search_lexical_index(table, text, where, min(100, top_k * 2))
+                groups.append([
+                    {**row, "_namespace": route.name, "_embeddingIdentity": route.embedding_fingerprint}
+                    for row in candidates if self._lexical_scope_allows(row)
+                ][:top_k])
+            except Exception as error:
+                LOGGER.debug("lexical arm table unavailable (%s)", type(error).__name__)
+        shared_search = getattr(self._shared_pools, "recall_bm25_rows", None)
+        if callable(shared_search) and time.monotonic() < deadline:
+            try:
+                shared_groups = {}
+                for row in shared_search(text, top_k, valid_at=valid_at, now_ms=now_ms, deadline=deadline):
+                    row = {**row, "_embeddingIdentity": self._writer_route.embedding_fingerprint}
+                    shared_groups.setdefault(row.get("_namespace"), []).append(row)
+                groups.extend(shared_groups.values())
+            except Exception as error:
+                LOGGER.debug("lexical arm shared search unavailable (%s)", type(error).__name__)
+        return groups
+
+    def _lexical_scope_allows(self, row):
+        """Check projected ownership and any explicit visibility after the SQL gate."""
+        if not row.get("id") or not lexical_arm.lexical_visibility_allows(row):
+            return False
+        scope = self.scope_binding.as_dict()
+        legacy = (self.scope_binding.scope_type == "agent-private"
+                  and row.get("scopeKey") == legacy_agent_private_scope_key())
+        if not self._card_matches_scope({**row, "scopeKey": self.scope_key} if legacy else row):
+            return False
+        acl = row.get("aclBindings")
+        if acl is not None and (not isinstance(acl, Mapping) or any(
+            value not in (None, "", scope.get(key)) and not (key == "scopeKey" and legacy and value == row.get(key))
+            for key, value in acl.items()
+        )):
+            return False
+        visibility = row.get("visibility") or {}
+        return all(visibility.get(key) in (None, "", expected) for key, expected in (
+            ("scope", self.scope_binding.scope_type), ("agentId", self.agent_id),
+            ("workspaceIdentity", self.scope_binding.workspace), ("ownerUserId", self.scope_binding.user),
+        ))
 
     @staticmethod
     def _search_recall_rows(table: Any, vector: list[float] | None, where_clause: str,
@@ -2122,6 +2257,7 @@ class Plur1busRuntime:
         self._booster_executor.shutdown(wait=False, cancel_futures=True)
         self._reactivation_executor.shutdown(wait=False, cancel_futures=True)
         self._recall_embedding_executor.shutdown(wait=False, cancel_futures=True)
+        self._lexical_executor.shutdown(wait=False, cancel_futures=True)
         self.flush(timeout_seconds)
         self._executor.shutdown(wait=False, cancel_futures=False)
 
@@ -2133,6 +2269,7 @@ class Plur1busRuntime:
             self._booster_executor.shutdown(wait=True, cancel_futures=True)
             self._reactivation_executor.shutdown(wait=True, cancel_futures=True)
             self._recall_embedding_executor.shutdown(wait=True, cancel_futures=True)
+            self._lexical_executor.shutdown(wait=True, cancel_futures=True)
             with writer_lock(self.data_dir):
                 self._closed = True
                 try:
@@ -2150,6 +2287,7 @@ class Plur1busRuntime:
         pending += self._booster_executor.metrics.get("pending", 0)
         pending += self._reactivation_executor.metrics.get("pending", 0)
         pending += self._recall_embedding_executor.metrics.get("pending", 0)
+        pending += self._lexical_executor.metrics.get("pending", 0)
         if pending:
             threading.Thread(target=finalize, name="plur1bus-drain", daemon=True).start()
         else:

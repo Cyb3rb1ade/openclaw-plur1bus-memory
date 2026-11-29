@@ -27,6 +27,23 @@ class OperatorCliTests(unittest.TestCase):
             self.assertEqual(main(["--hermes-home", "/unused", "--agent", "default", "compact", "--apply"]), 0)
             optimize.assert_called_once_with(view.return_value, authorized=True)
 
+    def test_lexical_index_uses_an_explicit_apply_for_writer_maintenance(self):
+        with patch("plur1bus_hermes.operator_cli.runtime_view", return_value=SimpleNamespace()) as view, \
+             patch("plur1bus_hermes.operator_cli.maintain_lexical_fts_index") as maintain:
+            command = ["--hermes-home", "/unused", "--agent", "default", "lexical-index"]
+            maintain.return_value = {"status": "missing"}
+            with contextlib.redirect_stdout(io.StringIO()) as preview:
+                self.assertEqual(main(command), 0)
+            maintain.assert_called_once_with(view.return_value, apply=False)
+            self.assertEqual(json.loads(preview.getvalue()), {"dryRun": True, "status": "missing"})
+
+            maintain.reset_mock(return_value=True)
+            maintain.return_value = {"status": "built"}
+            with contextlib.redirect_stdout(io.StringIO()) as result:
+                self.assertEqual(main([*command, "--apply"]), 0)
+            maintain.assert_called_once_with(view.return_value, apply=True)
+            self.assertEqual(json.loads(result.getvalue()), {"dryRun": False, "status": "built"})
+
     def test_failure_redacts_exception_message(self):
         with patch("plur1bus_hermes.operator_cli.runtime_view", side_effect=ValueError("secret-key")), \
              contextlib.redirect_stdout(io.StringIO()) as output:

@@ -7,6 +7,16 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.21.10-hermes.0] — 2026-11-29
+
+- Hermes unterstützt den optionalen Volltext-Arm aus 7.21.9 im Auto-Recall.
+  Der Modus Aus, Testlauf oder An ist in der PLUR1BUS-Oberfläche pro Profil
+  einstellbar. Volltexttreffer durchlaufen die Speicher- und Freigabeprüfungen.
+- Die tägliche Hermes-Wartung legt bei aktiviertem Volltext-Arm einen fehlenden
+  Index für den aktiven Speicher und für kompatible, lokale Freigabe-Pools an.
+  Der Native Operator-Befehl `lexical-index` kann den Writer-Index gezielt prüfen
+  und auf Bestätigung anlegen.
+
 ## [7.21.10] — 2026-11-29
 
 **Volltextindex für neue Tabellen und gemeinsame Pools.** Keine neuen Konfigurationsschlüssel. Mit `recall.lexicalArm` auf `shadow` oder `on` legt die nächtliche Konsolidierung fehlende Indizes an (nur Indexdateien, Zeilen unverändert).

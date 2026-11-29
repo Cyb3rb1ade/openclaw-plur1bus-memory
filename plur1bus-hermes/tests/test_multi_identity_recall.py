@@ -151,6 +151,64 @@ def test_losing_writer_embedding_does_not_query_another_space_with_wrong_vector(
     assert [call[0] for call in calls] == ['test/archive']
 
 
+@pytest.mark.parametrize('approve_archive', [True, False])
+def test_lexical_arm_scores_archive_rows_only_against_its_pinned_encoder(stores, approve_archive):
+    from lancedb.index import FTS
+
+    root, config, scope, calls, paths = stores
+    config = deepcopy(config)
+    config['recall'].update(candidateTopK=6, maxPromptMemories=6,
+                            lexicalArm={'mode': 'on', 'minArmScore': 0.5})
+    if not approve_archive:
+        config['namespaces']['recallEmbeddings'].clear()
+    tables = {name: lancedb.connect(str(path)).open_table('memories') for name, path in paths.items()}
+    archive = tables['archive']
+    seed, = archive.search().where(f"scopeKey = '{scope['scopeKey']}'").limit(1).to_list()
+    archive.add([
+        {**seed, 'id': str(uuid4()), 'content': f'General archive note number {number}', 'vector': [0.1] * 3}
+        for number in range(6)
+    ] + [
+        {**seed, 'id': str(uuid4()), 'content': 'Observatory reference mentions Orionis marker', 'vector': [0.5] * 3},
+        {**seed, 'id': str(uuid4()), 'content': 'Orionis marker restricted to another owner', 'scopeKey': 'foreign'},
+    ])
+    archive.create_index('content', config=FTS(stem=False, remove_stop_words=False))
+    runtime = Plur1busRuntime(root, config, 'a', scope=scope)
+    try:
+        answer = runtime.recall('Find Orionis details', automatic=True)
+    finally:
+        runtime.shutdown()
+    assert ('Observatory reference' in answer) is approve_archive
+    assert 'another owner' not in answer
+    assert ('test/archive' in {model for model, _, _ in calls}) is approve_archive
+
+
+def test_certified_shared_bm25_integrates_with_a_mixed_runtime(stores):
+    from lancedb.index import FTS
+
+    root, config, scope, _calls, _paths = stores
+    config = deepcopy(config)
+    config['recall'].update(candidateTopK=6, maxPromptMemories=6, lexicalArm={'mode': 'off'})
+    runtime = Plur1busRuntime(root, config, 'a', scope=scope)
+    try:
+        pools = runtime._shared_pools
+        fingerprint = runtime._writer_route.embedding_fingerprint
+        for text, vector in [
+            *[(f'General authorized team note {number}', [0.1, 0.1]) for number in range(6)],
+            ('The calibrated Photometer uses a quartz aperture', [0.7, 0.7]),
+        ]:
+            pools.copy({'id': str(uuid4()), 'content': text, 'vector': vector,
+                        'status': 'active', 'epistemicStatus': 'observed'},
+                       source_agent='source', embedding_fingerprint=fingerprint)
+        table = lancedb.connect(str(pools._path(False))).open_table(pools._table_name(fingerprint))
+        table.create_index('content', config=FTS(stem=False, remove_stop_words=False))
+        query = 'Find Photometer specifications'
+        assert 'quartz aperture' not in runtime.recall(query, automatic=True)
+        runtime.config['recall']['lexicalArm']['mode'] = 'on'
+        assert 'quartz aperture' in runtime.recall(query, automatic=True)
+    finally:
+        runtime.shutdown()
+
+
 def test_capture_only_mutates_the_active_writer(stores):
     root, config, scope, calls, paths = stores
     runtime = Plur1busRuntime(root, config, 'a', scope=scope)

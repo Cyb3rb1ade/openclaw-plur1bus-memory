@@ -12,6 +12,11 @@ from typing import Any, Callable
 
 from .runtime import Plur1busRuntime
 from .feature_profiles import parity_feature_enabled
+from .fts_index_maintenance import (
+    lexical_fts_enabled,
+    maintain_lexical_fts_index,
+    maintain_shared_lexical_fts_indexes,
+)
 from .namespaces import binding_from_scope
 from .validation import safe_agent_id
 from .rate_gate import JobRateGate
@@ -242,6 +247,9 @@ def run_jobs(
                 results["indexes"] = gate.run(
                     "indexes", 86_400, lambda: scoped_call(domain.rebuild_indexes, table)
                 )
+                if scope_type == "agent-private" and lexical_fts_enabled(runtime.config):
+                    results["lexicalFtsIndex"] = maintain_lexical_fts_index(runtime)
+                    results["sharedFtsIndex"] = maintain_shared_lexical_fts_indexes(runtime)
                 results["obsidian"] = gate.run(
                     "obsidian", 86_400, lambda: scoped_call(domain.maintain_obsidian)
                 )

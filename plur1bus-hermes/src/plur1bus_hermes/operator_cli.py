@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+from .fts_index_maintenance import maintain_lexical_fts_index
 from .namespaces import NamespaceRoute, binding_from_scope, normalize_scope_context, resolve_namespace_routes
 from .operator_status import optimize_runtime_table, read_operator_status
 from .provider import Plur1busMemoryProvider
@@ -67,6 +68,8 @@ def main(argv: list[str] | None = None) -> int:
     model.add_argument("--apply", action="store_true", help="allow explicit preparation/download only, never activation")
     compact = commands.add_parser("compact")
     compact.add_argument("--apply", action="store_true")
+    lexical = commands.add_parser("lexical-index", help="inspect the FTS index of this opted-in writer")
+    lexical.add_argument("--apply", action="store_true", help="build a missing index in the existing writer table")
     obsidian = commands.add_parser("obsidian", help="review configured scoped workspace notes, never arbitrary browser paths")
     obsidian.add_argument("action", choices=("plan", "apply", "watch"))
     obsidian.add_argument("--approved-revision")
@@ -123,6 +126,10 @@ def main(argv: list[str] | None = None) -> int:
             result = optimize_runtime_table(runtime, authorized=True) if args.apply else {
                 "dryRun": True, "operation": "physical_compaction", "status": read_operator_status(runtime),
             }
+        elif args.command == "lexical-index":
+            result = {"dryRun": not args.apply, **maintain_lexical_fts_index(runtime, apply=args.apply)}
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 1 if result["status"] == "failed" else 0
         elif args.command == "obsidian":
             from .obsidian_sync import plan_obsidian_sync, apply_obsidian_sync, watch_obsidian
             from .runtime import Plur1busRuntime

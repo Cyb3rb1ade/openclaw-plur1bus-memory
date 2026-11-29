@@ -323,7 +323,7 @@ class SharedPoolStore:
             yield 'user-shared', self._path(True), 'user', self.principal.user_key
 
     @staticmethod
-    def _search(table, pool_kind, principal_hash, vector, limit, valid_at, now_ms, *, predicate=''):
+    def _recall_clauses(table, pool_kind, principal_hash, valid_at, now_ms, predicate):
         base_where = (f"sharedScope = '{pool_kind}' AND principalHash = '{principal_hash}' "
                       f"AND status = 'active'{predicate}")
         columns = _schema_names(table)
@@ -334,8 +334,14 @@ class SharedPoolStore:
         validity = (f' AND {validity_where_clause(valid_at)}'
                     if valid_at is not None and {'validFrom', 'validUntil'} <= columns else '')
         fallback = (base_where + expires + validity, base_where + expires, base_where) if include_epistemic else None
-        return _search_recall_rows(table, vector, scoped_where + expires + validity,
-                                   scoped_where + expires, scoped_where, limit, valid_at, fallback)
+        return scoped_where + expires + validity, scoped_where + expires, scoped_where, fallback
+
+    @staticmethod
+    def _search(table, pool_kind, principal_hash, vector, limit, valid_at, now_ms, *, predicate=''):
+        where, expiry_where, legacy_where, fallback = SharedPoolStore._recall_clauses(
+            table, pool_kind, principal_hash, valid_at, now_ms, predicate,
+        )
+        return _search_recall_rows(table, vector, where, expiry_where, legacy_where, limit, valid_at, fallback)
 
     def _admitted(self, path, candidates, table_name, pool_kind, principal_hash, valid_at, now_ms):
         for row in candidates:
@@ -379,6 +385,61 @@ class SharedPoolStore:
                 path, candidates, table_name, pool_kind, principal_hash, valid_at, now_ms,
             ) if row.get(_FINGERPRINT_COLUMN) == fingerprint)
         return rows[:limit]
+
+    def recall_bm25_rows(
+        self, query: str, limit: int, *, valid_at: int | None = None,
+        now_ms: int | None = None, deadline: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Read a bounded BM25 rank list per existing, compatible shared pool."""
+        fingerprint = self.embedding_fingerprint
+        limit = _recall_limit(limit)
+        if fingerprint is None or not limit or not isinstance(query, str) or len(query) > 2_623:
+            return []
+        terms = query.split(' ')
+        if len(terms) > 64 or any(len(term) > 40 or not term.isalnum() for term in terms):
+            return []
+        now_ms = _recall_now(valid_at, now_ms)
+
+        from .lexical_arm import lexical_visibility_allows, search_lexical_index
+
+        import lancedb
+
+        rows = []
+        table_name = self._table_name(fingerprint)
+        predicate = f" AND {_FINGERPRINT_COLUMN} = '{fingerprint}'"
+        for name, path, pool_kind, principal_hash in self._pools():
+            if deadline is not None and time.monotonic() >= deadline:
+                return []
+            table_path = path / f'{table_name}.lance'
+            try:
+                _reject_symlink_components(self.data_dir, table_path, message='unsafe shared pool path')
+                if not table_path.is_dir():
+                    continue
+                table = lancedb.connect(str(path)).open_table(table_name)
+                if not self._compatible(table):
+                    continue
+                where, _, _, _ = self._recall_clauses(table, pool_kind, principal_hash, valid_at, now_ms, predicate)
+                candidates = search_lexical_index(table, query, where, min(200, limit * 4))
+            except Exception as error:
+                _LOG.debug('shared BM25 recall unavailable (%s)', type(error).__name__)
+                continue
+            if deadline is not None and time.monotonic() >= deadline:
+                return []
+            accepted = 0
+            for row in self._admitted(path, candidates, table_name, pool_kind, principal_hash, valid_at, now_ms):
+                if deadline is not None and time.monotonic() >= deadline:
+                    return []
+                vector = row.get('vector')
+                if (row.get(_FINGERPRINT_COLUMN) != fingerprint or not _valid_vector(vector)
+                        or len(vector) != self.embedding_dimensions or not lexical_visibility_allows(row)):
+                    continue
+                result = {key: value for key, value in row.items() if key not in {'_score', '_distance'}}
+                result['_namespace'] = name
+                rows.append(result)
+                accepted += 1
+                if accepted == limit:
+                    break
+        return rows
 
     def recall_lexical_rows(self, query: str, limit: int, *, valid_at: int | None = None,
                             now_ms: int | None = None, include_compatible: bool = False) -> list[dict[str, Any]]:

@@ -49,6 +49,35 @@ adds read routes within the profile. Captures still use the active writer.
 Shared memory without matching, verified embedding provenance is available
 through keyword recall within its existing sharing scope.
 
+## Full-text automatic recall
+
+In the selected profile, open **PLUR1BUS → Settings → Memory features →
+Full-text search in automatic recall**. **Off** is the default. **Shadow
+mode** records aggregate diagnostics. **On** allows results from the local
+LanceDB full-text index to supplement semantic matches for names and
+identifiers. Save the mode and restart the gateway to apply it.
+
+While the index is unavailable, automatic recall continues with its configured
+semantic search and fallback. Capture, scopes, and the existing sharing rules
+apply in every mode.
+
+Daily maintenance in Hermes builds a missing index on the active writer and
+checks compatible shared pools physically owned by the profile. Shared pools
+without certified matching embeddings continue to use their existing keyword
+path. To inspect the writer or build its index immediately, use the CLI in the
+Hermes Python environment. Enable Testlauf / Shadow mode or On first.
+
+```sh
+plur1bus-hermes-operator --hermes-home /absolute/path/to/.hermes --agent default lexical-index
+plur1bus-hermes-operator --hermes-home /absolute/path/to/.hermes --agent default lexical-index --apply
+```
+
+Replace `default` with the intended Hermes profile. The first command is
+read-only. The second creates a missing index on that profile's existing
+writer table. The `recall.lexicalArm` configuration also accepts the upstream
+`fusion`, `slots`, `rrfK`, `topK`, `timeoutMs`, `maxTerms`,
+`minTermChars`, and `minArmScore` options.
+
 ## Engine embedding IPC
 
 To use an existing local Engine embedding owner, select `engine-ipc` in

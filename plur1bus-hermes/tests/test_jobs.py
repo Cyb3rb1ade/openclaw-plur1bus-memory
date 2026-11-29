@@ -84,6 +84,34 @@ class _Runtime:
 
 
 class JobsTests(unittest.TestCase):
+    def test_daily_lexical_index_maintenance_is_opt_in_and_uses_the_job_runtime(self):
+        events = []
+
+        class Runtime(_Runtime):
+            def __init__(self, *args):
+                super().__init__(*args)
+                self._domain = _Domain()
+                self._domain.rebuild_indexes = lambda _table: events.append("regular-indexes") or {}
+
+        shadow = {"recall": {"lexicalArm": {"mode": "shadow"}}}
+        with tempfile.TemporaryDirectory() as temporary, patch(
+            "plur1bus_hermes.jobs.maintain_lexical_fts_index", create=True
+        ) as maintain, patch("plur1bus_hermes.jobs.maintain_shared_lexical_fts_indexes", create=True) as shared:
+            root = Path(temporary)
+            maintain.side_effect = lambda _runtime: events.append("lexical-index") or {"status": "built"}
+            shared.side_effect = lambda _runtime: events.append("shared-index") or {"checked": 2, "built": 1, "present": 1}
+            hourly = run_jobs(root, shadow, "main", "hourly", runtime_factory=Runtime)
+            off = run_jobs(root, {}, "other", "daily", runtime_factory=Runtime)
+            selected = run_jobs(root, shadow, "main", "daily", runtime_factory=Runtime)
+
+        self.assertNotIn("lexicalFtsIndex", hourly["results"])
+        self.assertNotIn("lexicalFtsIndex", off["results"])
+        self.assertEqual(selected["results"]["lexicalFtsIndex"], {"status": "built"})
+        self.assertEqual(selected["results"]["sharedFtsIndex"], {"checked": 2, "built": 1, "present": 1})
+        self.assertEqual(events, ["regular-indexes", "regular-indexes", "lexical-index", "shared-index"])
+        maintain.assert_called_once_with(Runtime.instances[-1])
+        shared.assert_called_once_with(Runtime.instances[-1])
+
     def test_nightly_mining_runs_after_consolidation_and_tolerates_late_previous_slot(self):
         events = []
         class OrderedDomain(_Domain):

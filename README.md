@@ -5,8 +5,8 @@ PLUR1BUS turns OpenClaw into an agent with long-term memory: a per-agent isolate
 **PLUR1BUS 7.21.10-hermes.0 — Hermes port**
 
 Python distributions: **7.21.10**. This port includes the complete
-[OpenClaw v7.21.8 source](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.21.8)
-and the native Hermes payload. See the [7.21.8 feature coverage](docs/audits/hermes-7.21.8-coverage.md),
+[OpenClaw v7.21.10 source](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/tree/v7.21.10)
+and the native Hermes payload. See the [7.21.10 feature coverage](docs/audits/hermes-7.21.10-coverage.md),
 the [catalog and Neo retention review](docs/audits/hermes-7.19.3-catalog-review.md),
 the [previous delta and parity review](docs/audits/hermes-7.19.2-delta-review.md)
 and [installation guide](distribution/INSTALLATION.de.md).
