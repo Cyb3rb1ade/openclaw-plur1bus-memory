@@ -7,6 +7,20 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.21.9] — 2026-11-29
+
+**Volltext-Arm im Recall (`recall.lexicalArm`).** Neuer Konfigurationsschlüssel, Vorgabe aus. Im Betrieb braucht er einmal je Tabelle einen Volltextindex (`scripts/build-fts-index.mjs`); Zeilen ändern sich dabei nicht.
+
+### Hinzugefügt
+
+- **Volltext-Arm.** Neben der Vektorsuche sucht der Recall die Schlüsselwörter der Anfrage im LanceDB-Volltextindex auf `text`. Er startet parallel zum Embedding. Gefundene Zeilen, die die Vektorliste nicht hat, belegen bis zu `slots` (Vorgabe 30, höchstens ein Drittel) der Kandidatenplätze vor Zeitfilter, Scoring und Reranker. Ihr Score ist der, den die Vektorsuche für sie gemeldet hätte. Sie laufen durch dieselben Lebenszyklus- und ACL-Tore wie Vektorzeilen. Modi `off` (Vorgabe), `shadow` (nur Diagnose im Log) und `on`. Frist `timeoutMs` 2000 ab Recall-Beginn. Ohne Index, bei Fehler oder Fristablauf bleibt die Vektorliste unverändert; der Recall baut nie selbst einen Index. Die nächtliche LanceDB-Optimierung hält den Index aktuell.
+- **`scripts/build-fts-index.mjs`.** Baut den Index je Tabelle (`--agent`, `--all`, `--table-dir`). Ohne Schalter läuft ein Trockenlauf. Das Skript ist idempotent, schreibt ein Audit-Log und verweigert `--apply` unter `~/.openclaw`, solange der Gateway läuft.
+- **Gemessen** (Messstand, Antwort Sol 6.2, Jury Terra 6.1): GroupMemBench Technology (Gruppenchats, 213 Fragen), Produktionsblock mit 3 Wiederholungen: 52,6 % → 60,3 % (+7,7 pp, 95-%-KI +3,1 … +12,5, 33 besser / 12 schlechter). Zeitfragen +24,3 pp, Enthaltung +11,9 pp. LOCOMO Kat. 1–4 unverändert (+0,4 pp).
+
+### Fixed
+
+- **Package-Version 7.21.9.**
+
 ## [7.21.8] — 2026-11-27
 
 **emotion-refine bleibt nicht mehr an verweigerten Zeilen hängen.** Keine neuen Konfigurationsschlüssel, keine Datenänderung.
