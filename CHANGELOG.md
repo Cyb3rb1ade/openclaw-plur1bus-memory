@@ -7,6 +7,30 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.21.10] — 2026-11-29
+
+**Volltextindex für neue Tabellen und gemeinsame Pools.** Keine neuen Konfigurationsschlüssel. Mit `recall.lexicalArm` auf `shadow` oder `on` legt die nächtliche Konsolidierung fehlende Indizes an (nur Indexdateien, Zeilen unverändert).
+
+### Fixed
+
+- **Neue Tabellen blieben ohne Volltextindex.** Bisher baute nur `scripts/build-fts-index.mjs` den Index des Volltext-Arms. Ein neuer Agent oder ein neuer gemeinsamer Pool hatte keinen, und der Arm übersprang ihn. Jetzt legt `consolidate-daily` einen fehlenden Index an, solange der Arm auf `shadow` oder `on` steht: für die Agententabelle nach dem LanceDB-Optimize, in dessen Sperre (`optimizeTable(…, { ensureFtsIndex: true })`), und für alle Pools unter `.plur1bus-shared/{users,workspaces}` (`lib/fts-index-maintenance.js`). Beides bricht bei Fehlern nichts ab und versucht es in der nächsten Nacht erneut. Das Job-Log meldet `lancedbOptimize.ftsIndex` und `sharedFtsIndex`.
+- **`build-fts-index.mjs --all` übersprang die gemeinsamen Pools.** Verzeichnisse mit Punkt am Anfang galten als intern, darunter auch `.plur1bus-shared`. `--all` schließt die Pools jetzt ein; andere Punkt- und Unterstrich-Verzeichnisse (`_neo`, `.adaptive-learning`) bleiben ausgenommen.
+- **Package-Version 7.21.10.**
+
+## [7.21.9] — 2026-11-29
+
+**Volltext-Arm im Recall (`recall.lexicalArm`).** Neuer Konfigurationsschlüssel, Vorgabe aus. Im Betrieb braucht er einmal je Tabelle einen Volltextindex (`scripts/build-fts-index.mjs`); Zeilen ändern sich dabei nicht.
+
+### Hinzugefügt
+
+- **Volltext-Arm.** Neben der Vektorsuche sucht der Recall die Schlüsselwörter der Anfrage im LanceDB-Volltextindex auf `text`. Er startet parallel zum Embedding. Gefundene Zeilen, die die Vektorliste nicht hat, belegen bis zu `slots` (Vorgabe 30, höchstens ein Drittel) der Kandidatenplätze vor Zeitfilter, Scoring und Reranker. Ihr Score ist der, den die Vektorsuche für sie gemeldet hätte. Sie laufen durch dieselben Lebenszyklus- und ACL-Tore wie Vektorzeilen. Modi `off` (Vorgabe), `shadow` (nur Diagnose im Log) und `on`. Frist `timeoutMs` 2000 ab Recall-Beginn. Ohne Index, bei Fehler oder Fristablauf bleibt die Vektorliste unverändert; der Recall baut nie selbst einen Index. Die nächtliche LanceDB-Optimierung hält den Index aktuell.
+- **`scripts/build-fts-index.mjs`.** Baut den Index je Tabelle (`--agent`, `--all`, `--table-dir`). Ohne Schalter läuft ein Trockenlauf. Das Skript ist idempotent, schreibt ein Audit-Log und verweigert `--apply` unter `~/.openclaw`, solange der Gateway läuft.
+- **Gemessen** (Messstand, Antwort Sol 6.2, Jury Terra 6.1): GroupMemBench Technology (Gruppenchats, 213 Fragen), Produktionsblock mit 3 Wiederholungen: 52,6 % → 60,3 % (+7,7 pp, 95-%-KI +3,1 … +12,5, 33 besser / 12 schlechter). Zeitfragen +24,3 pp, Enthaltung +11,9 pp. LOCOMO Kat. 1–4 unverändert (+0,4 pp).
+
+### Fixed
+
+- **Package-Version 7.21.9.**
+
 ## [7.21.8-hermes.2] — 2026-11-28
 
 - Der Installer erkennt den profilgebundenen Hermes Plugin Host auch mit

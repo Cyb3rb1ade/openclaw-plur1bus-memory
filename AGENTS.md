@@ -80,6 +80,34 @@ These features sit **after** normal recall and only append results. They must ne
 - Never rebuild the candidate index from the journal (`rebuildCandidateIndex`) to undo anything: many index entries no longer have journal lines (main ~2.8k, bernhardine ~6k), and the next vector compaction would delete their vectors.
 - The candidate index projects `sensitivity` and `sensitivitySource` (since 7.21.5); global hits carry them into the context weighting.
 
+### Lexical recall arm (`recall.lexicalArm`, default off)
+
+- `lib/recall-lexical-arm.js`: keywords of the prompt (`extractFallbackKeywords`
+  plus a short-stop-word filter) → LanceDB full-text search on `text` → the
+  pipeline's gate (`projectRecallEntry`, lifecycle, ACL) → only rows not in
+  the vector list (by id and by message, `isSameMessage`) → score =
+  `distanceToScore(squared L2)` against the query vector → fusion (`slots`,
+  at most a third of the candidate list, or `rrf`) after the vector search and
+  before the temporal filter, so the reranker sees the rows. Modes off/shadow/on;
+  shadow only reports (`lexical` in the pipeline result).
+- Fail-open: no index (one warning per table handle, rechecked after 10 min),
+  a failing or late search (`timeoutMs`, default 2000, counted from the start
+  of the recall) leave the vector list unchanged. Never build an index in the
+  recall; `scripts/build-fts-index.mjs` does it once per table (dry run by
+  default, audit log, refuses `--apply` under `~/.openclaw` while the gateway
+  runs). `table.optimize()` keeps the index current (checked on LanceDB 0.26.2:
+  appended, deleted and updated rows, compaction).
+- 7.21.10: with the arm in shadow/on, consolidate-daily builds a missing index:
+  on the agent table via `optimizeTable(…, { ensureFtsIndex: true })` inside the
+  optimize lock, on the shared pools via `lib/fts-index-maintenance.js`
+  (`.plur1bus-shared/{users,workspaces}/<key>`, symlinks skipped). Both fail
+  open. `build-fts-index.mjs --all` includes `.plur1bus-shared`; other dot and
+  underscore directories stay skipped.
+- Hydration comes from the FTS rows themselves (no column selection, which
+  would log a LanceDB deprecation warning per query); `getByIds` would drop
+  non-UUID ids. Do not add `.where()` prefilters to the FTS query (measured
+  ~3× slower); the gate filters inactive rows.
+
 ### Main-thread work in agent_end (7.21.4)
 
 - **Embedding drain:** in-process checkpoint per queue file (`journalIdentity`: dev, inode, size, first bytes). Unchanged → no work; grown → only the appended range (`readJsonlRange`) plus the open entries. Anything that rewrites `embedding-queue.jsonl` must change inode or size/head (atomic rename does). Target journals are read lazily. Embedder failures (`deferred`) are retried at most every 10 min without new lines.

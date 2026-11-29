@@ -494,6 +494,9 @@ export const DEPLOY_FILES = [
   "lib/proactive-nudge.js",
   "lib/query-refiner.js",
   "lib/temporal-parser.js",
+  // Volltext-Arm im Recall (recall.lexicalArm, Standard aus).
+  "lib/recall-lexical-arm.js",
+  "lib/fts-index-maintenance.js",
   // ── Operator- und Wartungsskripte ─────────────────────────────────────────
   // Das Paket liefert `scripts/` vollständig aus, das Manifest deckte davon
   // aber nur die vier Laufzeit-nahen Einträge oben ab. Alles andere blieb im
@@ -516,6 +519,8 @@ export const DEPLOY_FILES = [
   "scripts/sensitivity-backfill.mjs",
   // 7.21.5: origin.sessionKey fuer alte Neo-Kandidaten (Host-DBs nur lesend).
   "scripts/neo-origin-backfill.mjs",
+  // Volltextindex fuer recall.lexicalArm einmalig je Agententabelle bauen.
+  "scripts/build-fts-index.mjs",
   "scripts/repair-dreaming-cron.mjs",
   "scripts/repair-installed-plugin.mjs",
   "scripts/backfill-manual-core-markers.mjs",

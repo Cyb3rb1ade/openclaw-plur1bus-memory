@@ -67,6 +67,7 @@ BREAKING_CHANGE_AUDIT.md
 !scripts/reembed-clean.mjs
 !scripts/sensitivity-backfill.mjs
 !scripts/neo-origin-backfill.mjs
+!scripts/build-fts-index.mjs
 !scripts/embed-promoted-memories.mjs
 !scripts/install-memory-system.sh
 !scripts/snapshot-store.mjs

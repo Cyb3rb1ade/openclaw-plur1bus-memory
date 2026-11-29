@@ -115,6 +115,12 @@ bisher. Gespeichert, archiviert oder gelöscht wird nichts.
 | `qualityWeighting.staleAssistant` | `boolean` | `true` | 7.21.1: alte Assistenten-Antworten und Floskeln zusätzlich abwerten (siehe unten). |
 | `mergeTurnParts` | `boolean` | `true` | 7.21.1: Einträge desselben Zugs und Sprechers zu einem zusammenlegen; Neo-Einträge, deren Wörter schon in einer gerenderten Erinnerung stehen, fallen aus dem Neo-Block. |
 | `keywordFallback.enabled` | `boolean` | `true` | 7.21.1: Schlüsselwort-/Jüngste-Einträge-Suche, wenn der Anfragevektor nicht rechtzeitig kommt (siehe „Recall-Budget und Rückfall“). |
+| `lexicalArm.mode` | `"off"`/`"shadow"`/`"on"` | `"off"` | Volltext-Arm (BM25) im Auto-Recall, siehe „Volltext-Arm“. `shadow` rechnet und protokolliert nur. |
+| `lexicalArm.topK` | `integer` (1–100) | `30` | Volltext-Treffer, die nach den Toren betrachtet werden. |
+| `lexicalArm.slots` | `integer` (0–100) | `30` | Höchstzahl hinzugefügter Kandidaten (Fusion `slots`), höchstens ein Drittel der Kandidatenliste. |
+| `lexicalArm.fusion` | `"slots"`/`"rrf"` | `"slots"` | `slots`: Vektor-Spitze plus Volltext-Zeilen; `rrf`: Reciprocal Rank Fusion (`rrfK`, Standard 60). |
+| `lexicalArm.timeoutMs` | `integer` (10–5000) | `2000` | Frist ab Recall-Beginn; danach bleibt die Vektorliste unverändert. |
+| `lexicalArm.maxTerms` / `minTermChars` / `minArmScore` | | `16` / `3` / `0.1` | Suchwörter je Anfrage, Mindestlänge, Mindest-Vektorscore einer hinzugefügten Zeile. |
 
 Regeln (Faktoren werden multipliziert): reine Host-Hülle ohne Nutzlast
 („Continue the OpenClaw runtime event.“, „Exec failed (…)“, eingefangener
@@ -193,6 +199,35 @@ nicht vom Neo-Vorlauf aufgebraucht wird:
   `recall.keywordFallback.enabled: false` stellt den alten Weg wieder her.
 - Ein Stall des Main-Threads (Logzeile `main-thread stall`) unterbricht auch
   Timer; ist er länger als das Budget, bleibt der Recall leer.
+
+### Volltext-Arm (`recall.lexicalArm`, Standard aus)
+
+- Ergänzt den Vektor-Recall um Zeilen, die Wörter der Nachricht enthalten,
+  im Einbettungsraum aber weit weg liegen (Kennungen, Projektnamen,
+  Komposita). Die Suchwörter wählt dieselbe Funktion wie der
+  Schlüsselwort-Rückfall (ohne Füllwörter, längste zuerst, höchstens
+  `maxTerms`); gesucht wird im LanceDB-Volltextindex auf `text`.
+- Die Treffer laufen durch dieselben Tore wie die Vektorzeilen (Lebenszyklus,
+  ACL; danach Herkunftsgewichtung, Echo und Qualitätsgewicht wie alle
+  Kandidaten). Zeilen, die die Vektorsuche schon hat, und Teilstücke bzw.
+  Ganze einer schon gelisteten Nachricht fallen weg. Der Score einer neuen
+  Zeile ist der, den die Vektorsuche gemeldet hätte; der Reranker sieht sie.
+- Ohne Volltextindex passiert nichts (eine Warnung je Tabelle). Der Recall
+  baut nie einen Index: einmalig `node scripts/build-fts-index.mjs --all
+  --dry-run`, dann mit `--apply` bei gestopptem Gateway. Danach hält die
+  nächtliche LanceDB-Kompaktierung (`dailyConsolidation.lancedbOptimize`) den
+  Index aktuell; neue Zeilen dazwischen werden ungeindext mitdurchsucht.
+  `--all` schließt seit 7.21.10 die gemeinsamen Pools unter
+  `.plur1bus-shared` ein.
+- Seit 7.21.10 legt die nächtliche Konsolidierung (`consolidate-daily`) einen
+  fehlenden Index selbst an, solange der Arm auf `shadow` oder `on` steht:
+  für die Agententabelle nach dem LanceDB-Optimize (in dessen Sperre) und für
+  alle gemeinsamen Pools. Neue Agenten und Pools haben ihren Index damit
+  spätestens nach einer Nacht; bis dahin bleibt der Arm dort aus. Das
+  Ergebnis steht im Job-Log (`lancedbOptimize.ftsIndex`, `sharedFtsIndex`).
+- Fehler, Zeitüberschreitung oder leere Treffer lassen die Vektorliste
+  unverändert. Die Suche läuft parallel zum Embedding und nicht im
+  Main-Thread.
 
 `runtime.recallPrewarm` (Standard an): 20 s nach `gateway_start` läuft je
 Chat-Agent ein lesender Warm-Recall (Embedding-Verbindung, Neo-Vektor-Cache,
