@@ -97,6 +97,12 @@ These features sit **after** normal recall and only append results. They must ne
   default, audit log, refuses `--apply` under `~/.openclaw` while the gateway
   runs). `table.optimize()` keeps the index current (checked on LanceDB 0.26.2:
   appended, deleted and updated rows, compaction).
+- 7.21.10: with the arm in shadow/on, consolidate-daily builds a missing index:
+  on the agent table via `optimizeTable(…, { ensureFtsIndex: true })` inside the
+  optimize lock, on the shared pools via `lib/fts-index-maintenance.js`
+  (`.plur1bus-shared/{users,workspaces}/<key>`, symlinks skipped). Both fail
+  open. `build-fts-index.mjs --all` includes `.plur1bus-shared`; other dot and
+  underscore directories stay skipped.
 - Hydration comes from the FTS rows themselves (no column selection, which
   would log a LanceDB deprecation warning per query); `getByIds` would drop
   non-UUID ids. Do not add `.where()` prefilters to the FTS query (measured

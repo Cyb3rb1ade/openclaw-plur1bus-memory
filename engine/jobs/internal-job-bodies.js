@@ -29,6 +29,7 @@ import { pruneGraphEdges } from "../../lib/memory-graph.js";
 import { createNeoStore, pruneHookNeoStoreFiles } from "../../lib/neo-arch.js";
 import { drainPostTurnWork } from "../../lib/post-turn-queue.js";
 import { createPostTurnWorkers } from "../capture/post-turn-work.js";
+import { ensureSharedPoolFtsIndexes, lexicalArmWantsIndex } from "../../lib/fts-index-maintenance.js";
 import { readReplyOutcomeLog } from "../../lib/reply-outcome-tracking.js";
 import { activateSkillProposal } from "../../lib/telegram-commands/skill-commands.js";
 import { describeError, shortHash, summarizeJobResultForLog, summarizeAfterthoughtResultForLog, summarizePersonaResultForLog, summarizeReminderResultForLog } from "../../lib/log-redact.js";
@@ -224,6 +225,8 @@ export function createInternalJobBodies(ctx) {
         // Tabellen standen bei 352/845 Fragmenten mit Median 1 Zeile.
         let lancedbOptimize = null;
         const optimizePlan = resolveLancedbOptimizePlan(dcCfg.lancedbOptimize);
+        // 7.21.10: Volltextindex des Arms (recall.lexicalArm shadow/on) pflegen.
+        const ftsIndexWanted = lexicalArmWantsIndex(cfg);
         if (!optimizePlan.enabled) {
           lancedbOptimize = { skipped: true, reason: "disabled" };
         } else if (typeof memoryDbAdapter?.optimizeTable !== "function") {
@@ -233,12 +236,24 @@ export function createInternalJobBodies(ctx) {
             const outcome = await memoryDbAdapter.optimizeTable(internalAgent, {
               cleanupOlderThan: optimizePlan.cleanupOlderThan,
               timeoutMs: optimizePlan.timeoutMs,
+              // 7.21.10: fehlenden Volltextindex des Arms nach dem optimize anlegen.
+              ...(ftsIndexWanted ? { ensureFtsIndex: true } : {}),
             });
             lancedbOptimize = outcome?.ok
-              ? { ok: true, ms: outcome.ms, keepVersionsHours: optimizePlan.keepVersionsHours, ...summarizeLancedbOptimize(outcome.stats, outcome.before, outcome.after, { attempts: outcome.attempts }) }
+              ? { ok: true, ms: outcome.ms, keepVersionsHours: optimizePlan.keepVersionsHours, ...summarizeLancedbOptimize(outcome.stats, outcome.before, outcome.after, { attempts: outcome.attempts }), ...(outcome.ftsIndex ? { ftsIndex: outcome.ftsIndex } : {}) }
               : { ok: false, reason: outcome?.reason || "unknown" };
           } catch (optimizeErr) {
             lancedbOptimize = { ok: false, error: String(optimizeErr?.message || optimizeErr) };
+          }
+        }
+        // 7.21.10: gemeinsame Pools haben keinen naechtlichen optimize; ihr
+        // fehlender Volltextindex entsteht hier (fail-open, naechste Nacht neu).
+        let sharedFtsIndex = null;
+        if (ftsIndexWanted) {
+          try {
+            sharedFtsIndex = await ensureSharedPoolFtsIndexes({ baseDbPath, logger: host.logger });
+          } catch (ftsErr) {
+            sharedFtsIndex = { error: String(ftsErr?.message || ftsErr) };
           }
         }
         const result = {
@@ -251,6 +266,7 @@ export function createInternalJobBodies(ctx) {
           candidateIndex,
           vectorCompaction,
           lancedbOptimize,
+          ...(sharedFtsIndex ? { sharedFtsIndex } : {}),
         };
         host.logger.info(`plur1bus internal consolidate-daily[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(result))}`);
         return formatJsonCommandResult({ job: "consolidate-daily", ...result });

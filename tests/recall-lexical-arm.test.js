@@ -246,14 +246,18 @@ describe("startLexicalArm / finishLexicalArm", () => {
   });
 
   it("fails open: no index, a failing search, a late search and no keywords leave the list unchanged", async () => {
-    const config = normalizeLexicalArmConfig({ mode: "on", timeoutMs: 20 });
+    // Only the late search needs the tight deadline; under a loaded test run
+    // (many files in parallel) the other cases could miss 20 ms and end as
+    // timedOut instead of their own outcome (7.21.10).
+    const roomy = normalizeLexicalArmConfig({ mode: "on", timeoutMs: 5000 });
+    const tight = normalizeLexicalArmConfig({ mode: "on", timeoutMs: 20 });
     const cases = [
-      [makeTable({ vectorRows: [], ftsRows: FTS_ROWS, indices: [] }), "rollback runbook", (d) => assert.equal(d.skipped, "no-index")],
-      [makeTable({ vectorRows: [], ftsRows: FTS_ROWS, ftsError: new Error("boom") }), "rollback runbook", (d) => assert.match(d.error, /boom/)],
-      [makeTable({ vectorRows: [], ftsRows: FTS_ROWS, ftsDelayMs: 150 }), "rollback runbook", (d) => assert.equal(d.timedOut, true)],
-      [makeTable({ vectorRows: [], ftsRows: FTS_ROWS }), "und oder", (d) => assert.equal(d.skipped, "no-terms")],
+      [makeTable({ vectorRows: [], ftsRows: FTS_ROWS, indices: [] }), "rollback runbook", (d) => assert.equal(d.skipped, "no-index"), roomy],
+      [makeTable({ vectorRows: [], ftsRows: FTS_ROWS, ftsError: new Error("boom") }), "rollback runbook", (d) => assert.match(d.error, /boom/), roomy],
+      [makeTable({ vectorRows: [], ftsRows: FTS_ROWS, ftsDelayMs: 150 }), "rollback runbook", (d) => assert.equal(d.timedOut, true), tight],
+      [makeTable({ vectorRows: [], ftsRows: FTS_ROWS }), "und oder", (d) => assert.equal(d.skipped, "no-terms"), roomy],
     ];
-    for (const [table, query, check] of cases) {
+    for (const [table, query, check, config] of cases) {
       const task = startLexicalArm({ dbTable: table, query, config, gate, logger: quietLogger() });
       const out = await finishLexicalArm(task, { queryVector: QV, vectorResults: vector, limit: 9, config });
       assert.strictEqual(out.results, vector);
