@@ -496,6 +496,7 @@ export const DEPLOY_FILES = [
   "lib/temporal-parser.js",
   // Volltext-Arm im Recall (recall.lexicalArm, Standard aus).
   "lib/recall-lexical-arm.js",
+  "lib/fts-index-maintenance.js",
   // ── Operator- und Wartungsskripte ─────────────────────────────────────────
   // Das Paket liefert `scripts/` vollständig aus, das Manifest deckte davon
   // aber nur die vier Laufzeit-nahen Einträge oben ab. Alles andere blieb im

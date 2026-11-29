@@ -217,6 +217,14 @@ nicht vom Neo-Vorlauf aufgebraucht wird:
   --dry-run`, dann mit `--apply` bei gestopptem Gateway. Danach hält die
   nächtliche LanceDB-Kompaktierung (`dailyConsolidation.lancedbOptimize`) den
   Index aktuell; neue Zeilen dazwischen werden ungeindext mitdurchsucht.
+  `--all` schließt seit 7.21.10 die gemeinsamen Pools unter
+  `.plur1bus-shared` ein.
+- Seit 7.21.10 legt die nächtliche Konsolidierung (`consolidate-daily`) einen
+  fehlenden Index selbst an, solange der Arm auf `shadow` oder `on` steht:
+  für die Agententabelle nach dem LanceDB-Optimize (in dessen Sperre) und für
+  alle gemeinsamen Pools. Neue Agenten und Pools haben ihren Index damit
+  spätestens nach einer Nacht; bis dahin bleibt der Arm dort aus. Das
+  Ergebnis steht im Job-Log (`lancedbOptimize.ftsIndex`, `sharedFtsIndex`).
 - Fehler, Zeitüberschreitung oder leere Treffer lassen die Vektorliste
   unverändert. Die Suche läuft parallel zum Embedding und nicht im
   Main-Thread.

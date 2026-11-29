@@ -18,7 +18,8 @@
  *
  * Options:
  *   --agent <id>          table under --base (repeatable)
- *   --all                 every table under --base (directories with memories.lance, depth ≤ 3)
+ *   --all                 every table under --base (directories with memories.lance, depth ≤ 3),
+ *                         including the shared pools under .plur1bus-shared (7.21.10)
  *   --table-dir <dir>     explicit table directory (repeatable)
  *   --base <dir>          default ~/.openclaw/memory/lancedb-namespaced
  *   --dry-run (default)   list tables, rows, existing index and an estimate
@@ -40,6 +41,7 @@ import { createRequire } from "node:module";
 
 import { LEXICAL_FTS_COLUMN, LEXICAL_FTS_INDEX_OPTIONS, buildLexicalFtsIndex } from "../lib/recall-lexical-arm.js";
 import { appendDestructiveOpLog, resolveInside, safeAgentId } from "../lib/sql-safety.js";
+import { SHARED_ROOT_SEGMENT } from "../lib/shared-memory-pool.js";
 
 const require = createRequire(import.meta.url);
 
@@ -102,7 +104,9 @@ function findTableDirs(base, depth = 0) {
   if (existsSync(join(base, "memories.lance"))) return [base];
   const out = [];
   for (const name of readdirSync(base).sort()) {
-    if (name.startsWith(".") || name.startsWith("_")) continue;
+    // 7.21.10: shared pools live under .plur1bus-shared; other dot and
+    // underscore directories (_neo, .adaptive-learning, …) hold no tables.
+    if ((name.startsWith(".") && name !== SHARED_ROOT_SEGMENT) || name.startsWith("_")) continue;
     const child = join(base, name);
     try {
       if (statSync(child).isDirectory()) out.push(...findTableDirs(child, depth + 1));
