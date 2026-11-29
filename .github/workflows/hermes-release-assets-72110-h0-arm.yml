@@ -1,0 +1,30 @@
+{
+  "name": "Upload verified Hermes 7.21.10-hermes.0 assets (arm)",
+  "on": {
+    "push": {
+      "branches": [
+        "codex/hermes-release-assets-72110-h0-arm"
+      ]
+    }
+  },
+  "permissions": {
+    "contents": "write",
+    "actions": "read"
+  },
+  "jobs": {
+    "upload": {
+      "runs-on": "ubuntu-24.04",
+      "timeout-minutes": 18,
+      "env": {
+        "GH_TOKEN": "${{ github.token }}"
+      },
+      "steps": [
+        {
+          "name": "Stage checked bytes on the release draft",
+          "shell": "bash",
+          "run": "set -euo pipefail\nrepo=Cyb3rb1ade/openclaw-plur1bus-memory\ntest \"$GITHUB_REPOSITORY\" = \"$repo\"\ntag=7.21.10-hermes.0\ndraft=462415804\nsource=f707381d660468b7251ea8f8265a5a1abbd09700\nobject=$(gh api \"repos/$repo/git/ref/tags/$tag\" --jq .object.sha)\ntest \"$(gh api \"repos/$repo/git/tags/$object\" --jq .object.sha)\" = \"$source\"\ngh api \"repos/$repo/releases/$draft\" | jq -e --arg tag \"$tag\" '.draft and .prerelease and .tag_name == $tag'\ncd \"$RUNNER_TEMP\"\nupload() {\n    path=$1\n    name=$2\n    digest=$3\n    test \"$(sha256sum \"$path\" | cut -d' ' -f1)\" = \"$digest\"\n    result=$(gh api \"repos/$repo/releases/$draft\" | jq -c --arg name \"$name\" '.assets[] | select(.name == $name)')\n    if [[ -z \"$result\" ]]; then\n        if [[ \"$path\" != \"$name\" ]]; then cp \"$path\" \"$name\"; fi\n        gh release upload \"$tag\" --repo \"$repo\" \"$name\"\n        result=$(gh api \"repos/$repo/releases/$draft\" | jq -c --arg name \"$name\" '.assets[] | select(.name == $name)')\n    fi\n    jq -e --arg digest \"sha256:$digest\" '.state == \"uploaded\" and .digest == $digest' <<< \"$result\"\n}\ngh run download 46271209738 --repo \"$repo\" --name plur1bus-hermes-windows-arm64-pm-acceptance --dir package-0\nupload package-0/plur1bus-7.21.10-hermes.0-windows-arm64.tar.gz plur1bus-7.21.10-hermes.0-windows-arm64.tar.gz 7cc704f5a34de35f1c1b9faf4c633211d7acc54edbb59ba754b2cf2f7e43bbae\nupload package-0/plur1bus-7.21.10-hermes.0-windows-arm64.zip plur1bus-7.21.10-hermes.0-windows-arm64.zip 11cf3fa149dd6e98919a3c10128aa2662d56978cf8e2e605e06583084d001057\nupload package-0/plur1bus-7.21.10-hermes.0-windows-arm64-setup-unsigned.exe plur1bus-7.21.10-hermes.0-windows-arm64-setup-unsigned.exe ce825b056bd9082a0c2b4e14a4cb36f51594673cfeebe8b32d5f3a2df334d658\n"
+        }
+      ]
+    }
+  }
+}
