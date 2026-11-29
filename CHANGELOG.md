@@ -7,6 +7,13 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.21.10-hermes.1] — 2026-11-29
+
+- Der Installer erkennt den CPython-Ressourcenmanager eines verifizierten
+  Hermes-Gateways und wartet beim regulären Herunterfahren auf dessen Ende.
+- Der macOS-Assistent unterscheidet einen Abbruch vor dem Herunterfahren von
+  einer Wiederherstellung bereits gestoppter Hermes-Laufzeiten.
+
 ## [7.21.10-hermes.0] — 2026-11-29
 
 - Hermes unterstützt den optionalen Volltext-Arm aus 7.21.9 im Auto-Recall.

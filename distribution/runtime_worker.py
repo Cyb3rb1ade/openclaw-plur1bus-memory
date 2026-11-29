@@ -357,10 +357,10 @@ def stop(entry):
             else:
                 _stop_unit(owner)
     if __package__:
-        from .runtime_clients import wait_owner_death_supervisors
+        from .runtime_clients import wait_gateway_dependents
     else:
-        from runtime_clients import wait_owner_death_supervisors
-    wait_owner_death_supervisors(entry)
+        from runtime_clients import wait_gateway_dependents
+    wait_gateway_dependents(entry)
     return {"stopped": entry["pid"]}
 
 

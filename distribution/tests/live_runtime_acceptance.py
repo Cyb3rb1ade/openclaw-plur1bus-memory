@@ -22,23 +22,28 @@ from runtime_lifecycle import RuntimeLifecycle
 
 
 def supervisor_fixture(home, config):
-    """Exercise stock owner-death handling through a disposable local plugin."""
+    """Start the stock POSIX lifetime helpers in a disposable gateway."""
     plugin = home / 'plugins/native-supervisor-fixture'
     plugin.mkdir(parents=True)
     (plugin / 'plugin.yaml').write_text('name: native-supervisor-fixture\nversion: "1.0.0"\ndescription: "Isolated lifecycle fixture"\n')
     (plugin / '__init__.py').write_text('''import json, os, subprocess
+from multiprocessing import resource_tracker
 from pathlib import Path
 from hermes_cli import process_identity
 child = None
 def register(ctx):
     global child
     if child is None:
+        # Start CPython's real tracker with its inherited interpreter flags and
+        # pipe. The gateway owns the writer until it exits.
+        resource_tracker.getfd()
         child = subprocess.Popen(['/bin/sleep', '300'], start_new_session=True,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         process_identity.own_process_groups([child.pid])
         (Path(__file__).parent / 'supervisor-witness.json').write_text(json.dumps({
             'ownerPid': os.getpid(), 'childPid': child.pid,
             'helper': process_identity.__file__,
+            'trackerPid': resource_tracker._resource_tracker._pid,
             'supervisorPid': process_identity._supervisor.pid if process_identity._supervisor else None}))
 ''')
     config['plugins'] = {'enabled': ['native-supervisor-fixture']}
@@ -68,16 +73,34 @@ print(p.pid)
         if reader is not None:
             os.close(reader)
         os.close(writer)  # EOF only; the fixture never signals the safety net.
+    verify_exited(python, orphan, env)
+
+
+def verify_exited(python, pid, env):
+    """Observe the fixture process exiting without signaling it."""
     wait = '''import psutil, sys, time
+pid = int(sys.argv[1])
 deadline = time.monotonic() + 5
 while time.monotonic() < deadline:
     try:
-        if psutil.Process(int(sys.argv[1])).status() == psutil.STATUS_ZOMBIE: break
+        if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE: break
     except psutil.NoSuchProcess: break
     time.sleep(.05)
-else: raise SystemExit('fixture orphan failed to exit on EOF')
+else: raise SystemExit('fixture process did not exit')
 '''
-    subprocess.run([python, '-I', '-B', '-c', wait, str(orphan)], env=env, check=True)
+    subprocess.run([python, '-I', '-B', '-c', wait, str(pid)], env=env, check=True)
+
+
+def verify_resource_tracker(entry, fixture):
+    """Bind an observed CPython tracker to the single fixture gateway."""
+    tracker = fixture['trackerPid']
+    assert type(tracker) is int and tracker > 0
+    assert fixture['ownerPid'] == entry['pid']
+    witnesses = entry.get('ownerResourceTrackers', [])
+    assert len(witnesses) == 1, 'verified gateway did not own exactly one CPython resource tracker'
+    assert witnesses[0]['pid'] == tracker and witnesses[0]['ownerPid'] == entry['pid']
+    assert witnesses[0]['ownerBorn'] == entry['born']
+    return tracker
 
 
 def main():
@@ -152,11 +175,16 @@ def main():
                                (last_refusal or "none") + "; see " + str(sandbox))
         if os.name == 'posix':
             assert original[0].get('ownerDeathSupervisors'), 'real gateway did not start its stock supervisor'
-            fixture = json.loads((home / 'plugins/native-supervisor-fixture/supervisor-witness.json').read_text())
+            witness = home / 'plugins/native-supervisor-fixture/supervisor-witness.json'
+            fixture = json.loads(witness.read_text())
             assert fixture['ownerPid'] == original[0]['pid']
             assert fixture['supervisorPid'] in {row['pid'] for row in original[0]['ownerDeathSupervisors']}
+            original_tracker = verify_resource_tracker(original[0], fixture)
             verify_orphan_refusal(lifecycle, args.python, Path(fixture['helper']).with_name('process_supervisor.sh'), env)
         lifecycle.pause()
+        if os.name == 'posix':
+            assert lifecycle.state['stopped'] == [original[0]['pid']], 'tracker must never be stopped directly'
+            verify_exited(args.python, original_tracker, env)
         lifecycle.restore()
         restored = lifecycle.worker("inventory")
         assert len(restored) == 1 and restored[0]["pid"] != original[0]["pid"]
@@ -165,9 +193,12 @@ def main():
             assert restored[0].get('ownerDeathSupervisors'), 'restored gateway did not own a new supervisor'
             assert {row['pid'] for row in original[0]['ownerDeathSupervisors']}.isdisjoint(
                 row['pid'] for row in restored[0]['ownerDeathSupervisors'])
+            restored_tracker = verify_resource_tracker(restored[0], json.loads(witness.read_text()))
+            assert restored_tracker != original_tracker
         assert all(hashlib.sha256(Path(path).read_bytes()).hexdigest() == value for path, value in hashes.items())
         print(json.dumps({"status": "passed", "sandbox": str(sandbox), "originalPid": original[0]["pid"], "restoredPid": restored[0]["pid"], "configHashesUnchanged": True,
                           "fixturePmAdmission": os.name == 'posix',
+                          "resourceTracker": "stock-inventory-passive-exit-and-restore" if os.name == 'posix' else "not-applicable",
                           "ownerDeathSupervisor": "stock-spawn-eof-reap-orphan-refusal-and-restore" if os.name == 'posix' else "not-applicable"}))
     except BaseException:
         # Only this script's still-running child tree; never argv/env/secrets or

@@ -24,15 +24,17 @@ class MacLocalizationTests(unittest.TestCase):
             bundle = root / "payload"
             bundle.mkdir()
             with patch.object(packaging.subprocess, "run"):
-                app = packaging.build_app(bundle, root, "7.21.10-hermes.0")
+                app = packaging.build_app(bundle, root, "7.21.10-hermes.1")
             probe = root / "main.swift"
             probe.write_text('''
 import Foundation
 let title = setupText("Set up PLUR1BUS for Hermes")
 let progress = setupText("Hermes is setting up profile %@ (%ld of %ld) …", "coder", 2, 7)
 let consent = setupText("I authorize closing and reopening these Hermes runtimes.")
+let refusal = setupText("Installation was refused before changing PLUR1BUS or stopping Hermes.")
 let fallback = setupText("Untranslated English message")
-let output = try JSONSerialization.data(withJSONObject: ["title": title, "progress": progress, "consent": consent, "fallback": fallback])
+let output = try JSONSerialization.data(withJSONObject: ["title": title, "progress": progress, "consent": consent,
+                                                        "refusal": refusal, "fallback": fallback])
 print(String(data: output, encoding: .utf8)!)
 ''', encoding="utf-8")
             executable = app / "Contents/MacOS/PLUR1BUSSetup"
@@ -51,6 +53,8 @@ print(String(data: output, encoding: .utf8)!)
                                             check=True, capture_output=True, text=True)
                     self.assertEqual(json.loads(result.stdout), {"title": title, "progress": progress,
                                                                "consent": "Ich erlaube das Schließen und erneute Öffnen dieser Hermes-Laufzeiten." if language.startswith("de") else "I authorize closing and reopening these Hermes runtimes.",
+                                                               "refusal": "Die Installation wurde abgelehnt, bevor PLUR1BUS geändert oder Hermes beendet wurde."
+                                                                          if language.startswith("de") else "Installation was refused before changing PLUR1BUS or stopping Hermes.",
                                                                "fallback": "Untranslated English message"})
 
 

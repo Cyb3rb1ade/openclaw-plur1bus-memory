@@ -169,6 +169,8 @@ final class SetupModel: ObservableObject {
             case "installed-restart-failed":
                 self.completed = true
                 self.message = setupText("Installation verified, but some Hermes applications or services could not be reopened.")
+            case "refused-restored" where operationOutcome?.runtimes == nil:
+                self.message = setupText("Installation was refused before changing PLUR1BUS or stopping Hermes.")
             case "refused-restored":
                 self.message = setupText("Installation was refused before changes. The original Hermes applications and services were restored.")
             case "refused-recovery-required":

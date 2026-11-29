@@ -11,6 +11,7 @@ import Foundation
         var status = "installed-restart-failed"
         var eligible = true
         var retryEmits = false
+        var runtimes: Any = NSNull()
         let runner: SetupRunner = { python, args, progress, completion in
             calls.append((python, args))
             if args.contains("--inspect-profiles") {
@@ -20,7 +21,7 @@ import Foundation
             } else if args.contains("--restore-runtimes") && !retryEmits {
                 completion(4, "", "launch failed")
             } else {
-                let data = try! JSONSerialization.data(withJSONObject: ["phase":"installation-outcome", "status":status, "receipt":"/tmp/receipt-1", "recoveryAvailable":eligible])
+                let data = try! JSONSerialization.data(withJSONObject: ["phase":"installation-outcome", "status":status, "receipt":"/tmp/receipt-1", "recoveryAvailable":eligible, "runtimes":runtimes])
                 progress?(try! JSONDecoder().decode(InstallProgress.self, from: data))
                 completion(status == "installed-restored" ? 0 : 4, "", "failure")
             }
@@ -49,13 +50,19 @@ import Foundation
         model.retry()
         precondition(model.outcome?.status == "installed-restored" && model.outcome?.recoveryAvailable == false)
         let after = calls.count; model.retry(); precondition(calls.count == after, "ineligible retry must not run")
-        for (value, expected, allow) in [("refused-restored", "refused before changes", false),
-                                         ("refused-recovery-required", "refused before changes", true),
-                                         ("install-failed-recovery-required", "may be partial", false)] {
+        let restored = ["original": [["kind": "manual", "state": "restored"]]]
+        let refusals: [(String, String, Bool, Any)] = [
+            ("refused-restored", "before changing PLUR1BUS or stopping Hermes", false, NSNull()),
+            ("refused-restored", "The original Hermes applications and services were restored.", false, restored),
+            ("refused-recovery-required", "refused before changes", true, restored),
+            ("install-failed-recovery-required", "may be partial", false, restored),
+        ]
+        for (value, expected, allow, inventory) in refusals {
             status = value; eligible = allow
+            runtimes = inventory
             model.reset(); model.python = ""; model.detect(); model.preview(); model.consent = true; model.install()
             precondition(model.message.contains(expected), "incorrect outcome: \(value)")
-            precondition(model.outcome?.recoveryAvailable == allow && !model.completed)
+            precondition(model.outcome?.recoveryAvailable == allow && !model.completed && model.showDetails)
             if allow {
                 retryEmits = false
                 model.retry()

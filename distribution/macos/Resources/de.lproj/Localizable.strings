@@ -66,6 +66,7 @@
 "Installation verified. The original Hermes applications and services were reopened." = "Installation geprüft. Die ursprünglichen Hermes-Anwendungen und Dienste wurden wieder geöffnet.";
 "Installation verified. No running Hermes applications or services needed reopening." = "Installation geprüft. Es mussten keine Hermes-Anwendungen oder Dienste wieder geöffnet werden.";
 "Installation verified, but some Hermes applications or services could not be reopened." = "Installation geprüft, aber einige Hermes-Anwendungen oder Dienste konnten nicht wieder geöffnet werden.";
+"Installation was refused before changing PLUR1BUS or stopping Hermes." = "Die Installation wurde abgelehnt, bevor PLUR1BUS geändert oder Hermes beendet wurde.";
 "Installation was refused before changes. The original Hermes applications and services were restored." = "Installation vor Änderungen abgelehnt. Die ursprünglichen Hermes-Anwendungen und Dienste wurden wiederhergestellt.";
 "Installation was refused before changes, but Hermes could not be fully restored." = "Installation vor Änderungen abgelehnt, aber Hermes konnte nicht vollständig wiederhergestellt werden.";
 "Installation did not complete and may be partial. Review the recovery details before restarting Hermes." = "Installation nicht abgeschlossen und möglicherweise unvollständig. Prüfe die Wiederherstellungsdetails, bevor du Hermes neu startest.";

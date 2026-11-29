@@ -5,6 +5,7 @@ import math
 import os
 from pathlib import Path
 import plistlib
+import re
 import subprocess
 import sys
 import time
@@ -318,6 +319,42 @@ def gateway_owner_death_supervisor(proc, env, project, excluded_pids):
     return dict(child, ownerPid=owner['pid'], ownerBorn=owner['born'])
 
 
+_TRACKER_FLAGS = frozenset({'-B', '-E', '-I', '-O', '-OO', '-P', '-S', '-b', '-bb', '-d', '-s', '-v', '-vv'})
+_TRACKER_PROGRAM = re.compile(r'from multiprocessing\.resource_tracker import main;main\([0-9]{1,10}\)')
+
+
+def gateway_resource_tracker(proc, env, gateway_entries):
+    """Bind CPython's pipe-owned helper to the already verified gateway."""
+    if os.name != 'posix':
+        return None
+    argv = proc.cmdline()
+    if (len(argv) < 3 or argv[-2] != '-c' or not _TRACKER_PROGRAM.fullmatch(argv[-1])
+            or any(flag not in _TRACKER_FLAGS for flag in argv[1:-2])):
+        return None
+    parent = proc.parent()
+    owner_entry = gateway_entries.get(parent.pid) if parent else None
+    if not owner_entry:
+        return None
+    owner_argv = parent.cmdline()
+    interpreter = Path(argv[0])
+    if not owner_argv or not interpreter.is_absolute() or interpreter != Path(owner_argv[0]):
+        return None
+    owner, child = identity(parent), identity(proc)
+    if interpreter.resolve() != Path(child['exe']) or owner['exe'] != child['exe']:
+        return None
+    parent_env = parent.environ()
+    # CPython starts the helper without an environment override.
+    if any(env.get(key) != parent_env.get(key) for key in ('HERMES_HOME', 'PYTHONHOME', 'PYTHONPATH')):
+        return None
+    home = env.get('HERMES_HOME')
+    if home and Path(home).resolve() != Path(owner_entry['home']):
+        return None
+    if (abs(owner['born'] - owner_entry['born']) >= .001 or child['born'] < owner['born']
+            or not matches(owner) or not matches(child)):
+        return None
+    return dict(child, ownerPid=owner['pid'], ownerBorn=owner['born'])
+
+
 def inspect_clients(root, project, excluded_pids, *, gateway_entries=None):
     import psutil
     from hermes_cli.process_identity import _read_ledger, LEDGER_FILENAME, install_id
@@ -360,6 +397,11 @@ def inspect_clients(root, project, excluded_pids, *, gateway_entries=None):
                         raise RuntimeRefused('gateway supervisor owner identity changed during inspection')
                     owner.setdefault('ownerDeathSupervisors', []).append(supervisor)
                 continue
+            if not row and gateway_entries:
+                tracker = gateway_resource_tracker(proc, env, gateway_entries)
+                if tracker:
+                    gateway_entries[tracker['ownerPid']].setdefault('ownerResourceTrackers', []).append(tracker)
+                    continue
             args = _source_bound(proc, project)
             if args is None and not row:
                 unclassified.append(proc.pid)
@@ -525,18 +567,21 @@ def stop(entry):
             psutil.Process(item['pid']).kill()
     if _wait(entries, 5):
         raise RuntimeRefused('verified client failed to exit; installation remains blocked')
-    wait_owner_death_supervisors(entry)
+    wait_gateway_dependents(entry)
     return {'stopped': entry['pid']}
 
 
-def wait_owner_death_supervisors(entry):
-    """Never signal the safety net while it reaps its owner's registered groups."""
-    dependents = [child for owner in [entry, *entry.get('gateways', [])]
-                  for child in owner.get('ownerDeathSupervisors', [])]
+def wait_gateway_dependents(entry):
+    """Wait for gateway-owned processes to exit through their own EOF protocols."""
+    owners = [entry, *entry.get('gateways', [])]
     # Stock process_supervisor.sh gives surviving groups three seconds after EOF.
     # Allow its final reap to finish; a survivor still blocks all writes.
-    if dependents and _wait(dependents, 5):
+    supervisors = [child for owner in owners for child in owner.get('ownerDeathSupervisors', [])]
+    if supervisors and _wait(supervisors, 5):
         raise RuntimeRefused('gateway owner-death supervisor did not exit; installation remains blocked')
+    trackers = [child for owner in owners for child in owner.get('ownerResourceTrackers', [])]
+    if trackers and _wait(trackers, 5):
+        raise RuntimeRefused('gateway Python resource tracker did not exit; installation remains blocked')
 
 
 def generation_bound(proc, selected):
