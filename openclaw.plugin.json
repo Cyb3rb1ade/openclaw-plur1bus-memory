@@ -1990,6 +1990,63 @@
               }
             }
           },
+          "lexicalArm": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Automatic recall only: lexical (BM25 full-text) candidate arm. Keywords of the message (as the keyword fallback picks them) are searched in the table's full-text index on text; rows the vector search did not find are added after the same lifecycle and access checks, scored against the query vector, and fused before scoring so the reranker sees them (slots: the top vector rows plus up to `slots` lexical rows, at most a third of the candidate list; rrf: reciprocal rank fusion, k = rrfK). mode shadow only logs what would be added but costs the same latency. Needs a full-text index on text (scripts/build-fts-index.mjs); without one nothing changes and one warning per table is logged. The recall never builds an index; the nightly LanceDB optimize keeps it up to date. Defaults: mode off, topK 30, timeoutMs 2000, fusion slots, slots 30, rrfK 60, maxTerms 16, minTermChars 3, minArmScore 0.1.",
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "off",
+                  "shadow",
+                  "on"
+                ]
+              },
+              "topK": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100
+              },
+              "timeoutMs": {
+                "type": "integer",
+                "minimum": 10,
+                "maximum": 5000
+              },
+              "fusion": {
+                "type": "string",
+                "enum": [
+                  "slots",
+                  "rrf"
+                ]
+              },
+              "slots": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 100
+              },
+              "rrfK": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1000
+              },
+              "maxTerms": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 64
+              },
+              "minTermChars": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10
+              },
+              "minArmScore": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              }
+            }
+          },
           "mergeTurnParts": {
             "type": "boolean",
             "description": "Automatic recall only (7.21.1): records of the same turn and speaker (same sourceTurnId) are joined into one record for the prompt, and Neo entries whose words already stand in a rendered memory are left out of the Neo block. The store is not changed. Default: enabled."

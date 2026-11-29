@@ -243,6 +243,8 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       [afterSchema.properties.recall, "mergeTurnParts"],
       // 7.21.2: origin weighting and confidentiality.
       [afterSchema.properties.recall, "contextWeighting"],
+      // Lexical (full-text) candidate arm, off by default, no schema defaults.
+      [afterSchema.properties.recall, "lexicalArm"],
     ]) {
       assert.ok(Object.hasOwn(node.properties, key), key);
       delete node.properties[key];
