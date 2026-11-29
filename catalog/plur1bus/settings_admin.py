@@ -41,10 +41,12 @@ LABELS = {
     "contradictionDisclosure.enabled": "Widersprüche anzeigen", "capture.mode": "Speicherweise",
     "dailyConsolidation.decayMode": "Konsolidierung: Verfallsberechnung",
     "emotion.temperament": "Temperament",
+    "recall.lexicalArm.mode": "Volltextsuche im Auto-Recall",
 }
 ENUMS = {
     "dailyConsolidation.decayMode": ("batch", "rows"),
     "emotion.temperament": ("", *TEMPERAMENT_PRESETS),
+    "recall.lexicalArm.mode": ("off", "shadow", "on"),
 }
 INTEGERS = {"recall.candidateTopK": (40, 5, 100), "recall.maxPromptMemories": (12, 5, 100)}
 LABELS.update({"recall.candidateTopK": "Suchkandidaten vor dem Ranking",
@@ -70,6 +72,7 @@ HELP = {
     "emotion.t3.enabled": "Ein LLM für die zusätzliche Emotionseinschätzung verwenden. Benötigt ein verfügbares Aufgabenmodell und kann zusätzliche Tokens verbrauchen.",
     "emotion.temperament": "Bestimmt, wie stark dieser Agent reagiert und wie lange die Stimmung anhält. Ohne eigenes Preset gilt die gespeicherte Einstellung des Agenten oder Ausgewogen.",
     "recall.queryRefinement.enabled": "Bei schwachen ersten Suchtreffern eine verfeinerte Anfrage versuchen. Kann zusätzliche Embedding-Arbeit auslösen.",
+    "recall.lexicalArm.mode": "Ergänzt die automatische Suche um Treffer zu Kennungen und Namen. Im Testlauf fließen die Volltexttreffer nur in die Diagnose ein. Die Funktion greift, sobald der Volltextindex verfügbar ist.",
     "metaCognition.enabled": "Lokale Feedback-Metriken mit einem LLM reflektieren. Die Reflexion ändert keine Einstellungen automatisch und kann Tokens verbrauchen.",
     "contradictionDisclosure.enabled": "Erkannte Widersprüche beim Erinnern sichtbar machen. Gegensätzliche Aussagen werden dadurch nicht automatisch gelöscht.",
     "capture.mode": "Ganz speichert Volltext, geteilt Segmente, beides beide Varianten. Automatisch lässt Jev entscheiden und sendet den Text an api.typesafe.ai. Ohne TYPESAFE_API_KEY bleibt es bei beides. Gilt für neue Captures.",
@@ -96,6 +99,7 @@ EN_LABELS = {
     "dailyConsolidation.decayMode": "Consolidation decay calculation",
     "emotion.temperament": "Temperament",
     "recall.candidateTopK": "Search candidates before ranking", "recall.maxPromptMemories": "Memories in the prompt",
+    "recall.lexicalArm.mode": "Full-text search in automatic recall",
 }
 EN_HELP = {
     "dreaming.narrative.diaryFromUserChats": "Light dreams may write a diary in the isolated user workspace. Group chats and REM dreams are excluded.",
@@ -118,6 +122,7 @@ EN_HELP = {
     "emotion.t3.enabled": "Use a task model for additional emotion assessment. This can use extra tokens.",
     "emotion.temperament": "Controls how strongly this agent reacts and how long the mood lasts. Without an override, the agent uses its saved preset or Balanced.",
     "recall.queryRefinement.enabled": "Try a refined query when the initial search has weak results. This may run another embedding request.",
+    "recall.lexicalArm.mode": "Find matching names and identifiers during automatic recall. In shadow mode, full-text matches are used only for diagnostics. Full-text search starts once the index is available.",
     "metaCognition.enabled": "Ask a task model to reflect on local feedback metrics. The reflection does not change settings.",
     "contradictionDisclosure.enabled": "Show contradictions during recall. Conflicting memories are retained.",
     "capture.mode": "Save full text, segments, or both. Automatic (Jev) sends eligible new capture text to api.typesafe.ai and falls back to both without a key.",
@@ -223,8 +228,10 @@ def public_settings(view, *, language="en"):
     decay_labels = {"batch": "Gebündelt (Batch)", "rows": "Einzelzeilen"} if german else {"batch": "Batch", "rows": "Per row"}
     temperament_labels = ({"balanced": "Ausgewogen", "warm": "Warm", "cool": "Kühl", "fiery": "Feurig", "stoic": "Stoisch"}
         if german else {"balanced": "Balanced", "warm": "Warm", "cool": "Cool", "fiery": "Fiery", "stoic": "Stoic"})
+    lexical_labels = ({"off": "Aus", "shadow": "Testlauf", "on": "An"} if german
+                      else {"off": "Off", "shadow": "Shadow mode", "on": "On"})
     choice_labels = {"capture.mode": capture_labels, "dailyConsolidation.decayMode": decay_labels,
-                     "emotion.temperament": temperament_labels}
+                     "emotion.temperament": temperament_labels, "recall.lexicalArm.mode": lexical_labels}
     for setting in settings:
         key = setting["id"]
         task = key.removeprefix("model.")

@@ -7,14 +7,14 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 UPSTREAM_BASE = "5a427be86ecab36a9f725974f980f01fa85e3312"  # v7.20.2
-UPSTREAM_HEAD = "b154a28e7f842e9df610cff2ad81f96daefc2ded"
-SOURCE_PATHS = ("index.js", "adapter/openclaw", "lib", "scripts", "tests", "test", ".openclaw", "dist/control-ui")
+UPSTREAM_HEAD = "7720995f2fb05da5a0a12fb75e2566f3bfe3c527"
+SOURCE_PATHS = ("index.js", "adapter/openclaw", "engine", "lib", "scripts", "tests", "test", ".openclaw", "dist/control-ui")
 # Hermes pack exclusions, version assertions and an upstream trailing blank.
 REVIEWED_JS_BLOBS = {
-    "scripts/lib/deploy-integrity.mjs": "2255414cd747dbb0f5b19925f265dae62f04364a",
+    "scripts/lib/deploy-integrity.mjs": "c8aa7684120af6f2ac227802de697144d4038fec",
     "tests/db-adapter-timeouts.test.js": "019aa6650d7b272a13d3acdcdde53e2a34532f7b",
-    "tests/dev-openclaw-pin.test.js": "1d38a00442421576e4b013250db994977a8212e8",
-    "tests/release-750-compat.test.js": "dd89060e68286d56fc56674b967a5f5ab6ceb7a2",
+    "tests/dev-openclaw-pin.test.js": "2ff673b175ade22d643635724e85c66a99065fed",
+    "tests/release-750-compat.test.js": "5e7a81aaeeccdccfab6f9864091fd453e1911e62",
 }
 
 
@@ -64,7 +64,7 @@ def assert_active_upstream_file(path):
 
 
 def test_current_upstream_release_is_retained_at_exact_pin():
-    assert git("rev-parse", "v7.21.8^{}").strip() == UPSTREAM_HEAD
+    assert git("rev-parse", "v7.21.10^{}").strip() == UPSTREAM_HEAD
     for target in (UPSTREAM_BASE, UPSTREAM_HEAD):
         subprocess.run(["git", "merge-base", "--is-ancestor", target, "HEAD"], cwd=ROOT, check=True)
     assert upstream_delta()

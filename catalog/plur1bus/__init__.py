@@ -1,6 +1,6 @@
 """Installable Hermes memory-provider plugin for PLUR1BUS."""
 
-__version__ = "7.21.8.post2"
+__version__ = "7.21.10"
 
 if __name__ == "plur1bus_hermes":
     from .provider import Plur1busMemoryProvider
