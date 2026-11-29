@@ -13,8 +13,8 @@ SOURCE_PATHS = ("index.js", "adapter/openclaw", "engine", "lib", "scripts", "tes
 REVIEWED_JS_BLOBS = {
     "scripts/lib/deploy-integrity.mjs": "c8aa7684120af6f2ac227802de697144d4038fec",
     "tests/db-adapter-timeouts.test.js": "019aa6650d7b272a13d3acdcdde53e2a34532f7b",
-    "tests/dev-openclaw-pin.test.js": "2ff673b175ade22d643635724e85c66a99065fed",
-    "tests/release-750-compat.test.js": "5e7a81aaeeccdccfab6f9864091fd453e1911e62",
+    "tests/dev-openclaw-pin.test.js": "77706071b817d175c8dab9cf0292d4923f4b963e",
+    "tests/release-750-compat.test.js": "09e06f83d56e20c1e475b982f8edc3340df9881f",
 }
 
 
