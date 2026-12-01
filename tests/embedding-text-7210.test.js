@@ -174,7 +174,7 @@ describe("Konfiguration und Modus", () => {
     assert.equal(embeddingTextModeFor({ enabled: true }), "clean-v1");
     assert.equal(embeddingTextModeFor({ enabled: true, stripSpeaker: true }), "clean-v1-nospeaker");
     assert.equal(embeddingTextModeFor({ enabled: false }), "raw");
-    assert.deepEqual(EMBEDDING_TEXT_MODES, ["raw", "clean-v1", "clean-v1-nospeaker"]);
+    assert.deepEqual(EMBEDDING_TEXT_MODES, ["raw", "clean-v1", "clean-v1-nospeaker", "raw-group", "clean-v2-group", "clean-v2-group-nospeaker"]);
   });
 
   it("prepareEmbeddingText: bereinigt, nur Hülle → raw, aus → raw", () => {
@@ -261,11 +261,11 @@ describe("Verdrahtung in engine/", () => {
     assert.match(source, /if \(normalized\.embeddingTextMode == null \|\| normalized\.embeddingTextMode === ""\) normalized\.embeddingTextMode = "raw";/);
   });
 
-  it("Capture: Vektor aus dem bereinigten Text, gespeichert wird p.text", () => {
-    assert.match(source, /const embedInputs = new Map\(validPreps\.map\(\(p\) => \[p, prepareEmbeddingText\(p\.text, embeddingCleanTextCfg\)\]\)\);/);
+  it("Capture: Vektor aus dem bereinigten Text, gespeichert wird der Text vor der Bereinigung", () => {
+    assert.match(source, /prepareEmbeddingText\(prefix \+ p\.text, embeddingCleanTextCfg, Boolean\(prefix\)\)/);
     assert.match(source, /vector = await embeddings\.embed\(embedInput\.text, \{ agentId \}\);/);
     assert.match(source, /embeddingTextMode: p\.embeddingTextMode \|\| "raw",/);
-    assert.match(source, /text: p\.text,\n\s*summary,/);
+    assert.match(source, /text: prefix \+ p\.text,\n\s*summary,/);
   });
 
   it("memory_store (beide Pfade) und Merges betten bereinigt ein", () => {

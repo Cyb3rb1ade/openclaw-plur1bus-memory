@@ -22,6 +22,7 @@ import { isNeoRecordAccessible } from "../../lib/neo-arch.js";
 import { TimeoutError, withTimeout } from "../../lib/with-timeout.js";
 import { isAbortError } from "../../lib/abort.js";
 import { safeDebug, settleSafeWarning } from "../../lib/safe-logging.js";
+import { GROUP_SPEAKER_FIELDS, groupSpeakerBody, groupSpeakerFields, groupSpeakerKey } from "../../lib/group-speaker-context.js";
 import { deserializeEmotionalValence } from "../../lib/emotion.js";
 import { resolveHalfLifeDays } from "../../lib/memory-dynamics.js";
 import { PURGE_THROTTLE_MS, purgeThrottleMap } from "../runtime/debug-log.js";
@@ -526,6 +527,7 @@ class MemoryDB {
     if (normalized.storedBy == null) normalized.storedBy = "";
     if (normalized.sourceTurnId == null) normalized.sourceTurnId = "";
     if (normalized.sourceMessageRole == null) normalized.sourceMessageRole = "";
+    for (const field of GROUP_SPEAKER_FIELDS) normalized[field] ??= "";
     if (normalized.sourceTimestamp == null) normalized.sourceTimestamp = 0;
     if (normalized.sourceUrl == null) normalized.sourceUrl = "";
     if (normalized.evidenceQuote == null) normalized.evidenceQuote = "";
@@ -777,6 +779,7 @@ class MemoryDB {
             // vertraulich (lib/recall-context.js).
             { name: 'sensitivity', valueSql: "''" },
             { name: 'sensitivitySource', valueSql: "''" },
+            ...GROUP_SPEAKER_FIELDS.map((name) => ({ name, valueSql: "''" })),
           ];
 
           for (const col of allColumns) {
@@ -882,6 +885,7 @@ class MemoryDB {
             // lib/valid-time.js for the semantics; `0` = "no known bound in
             // that direction", not the Unix epoch.
             validFrom: 0,
+            ...groupSpeakerFields(),
             validUntil: 0,
             // 7.12.70 chunking; see the migration list above.
             chunkGroupId: "",
@@ -959,14 +963,19 @@ class MemoryDB {
     ) {
       entry.epistemicStatus = "untrusted";
     }
-    const guard = assertCardWriteAllowed({
+    const guardContext = {
       baseDbPath,
       agentId: entry.agentId || entry.storedBy || agentId,
       text: text || summary,
       scope: entry.scope || "agent-private",
       workspaceIdentity: entry.workspaceId || entry.workspaceKey || "",
       ownerUserId: entry.ownerUserId || "",
-    });
+    };
+    let guard = assertCardWriteAllowed(guardContext);
+    if (guard.allowed && entry.origin === "group") {
+      const body = groupSpeakerBody(entry).trim();
+      if (body && body !== text) guard = assertCardWriteAllowed({ ...guardContext, text: body });
+    }
     if (!guard.allowed) {
       const error = new Error("tombstone_blocked");
       error.action = "tombstone_blocked";
@@ -1124,6 +1133,10 @@ class MemoryDB {
         text: r.text,
         summary: r.summary || "",
         origin: r.origin || "dm",
+        ...(r.origin === "group" ? {
+          ...groupSpeakerFields(r), sourceMessageRole: r.sourceMessageRole || "", sessionKey: r.sessionKey || "",
+          embeddingTextMode: r.embeddingTextMode || "raw",
+        } : {}),
         category: r.category,
         importance: r.importance ?? 0.5,
         createdAt: r.createdAt,
@@ -1197,7 +1210,8 @@ class MemoryDB {
     const count = await this._read(this.table.countRows(), "MemoryDB.findMergeCandidate.countRows");
     if (count === 0) return null;
     const results = await this.vectorSearchActive(vector, 5);
-    const candidates = results
+    // Manual stores have no message attribution to carry into a replacement.
+    const candidates = results.filter((r) => !groupSpeakerKey(r))
       .map(r => ({
         entry: {
           id: r.id,

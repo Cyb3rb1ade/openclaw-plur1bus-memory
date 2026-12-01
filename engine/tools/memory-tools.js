@@ -19,6 +19,7 @@
  */
 
 import { classifySensitivityByRules } from "../../lib/sensitivity.js";
+import { groupSpeakerBody } from "../../lib/group-speaker-context.js";
 import { buildContextPolicy } from "../../lib/recall-context.js";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
@@ -806,7 +807,7 @@ export function createMemoryTools(ctx) {
                     // 7.21.2: KNOWLEDGE.md wird vom Host in jede Sitzung
                     // eingespielt, auch in Gruppen. Vertrauliches (nach Regeln,
                     // auch Altbestand) kommt dort nicht hinein; es bleibt in der Warteschlange.
-                    .filter(r => classifySensitivityByRules(r.text).sensitivity !== "confidential" && r.sensitivity !== "confidential")
+                    .filter(r => classifySensitivityByRules(groupSpeakerBody(r)).sensitivity !== "confidential" && r.sensitivity !== "confidential")
                     .map(r => ({ id: r.id, text: r.text, category: r.category || "fact", scope: r.scope || "agent-private", importance: r.importance ?? 0.5, pendingKey: keyById.get(r.id) }));
                   // Drop what can never be promoted (invalidated or gone from
                   // the table). Only the ids this query actually asked for —
@@ -815,7 +816,7 @@ export function createMemoryTools(ctx) {
                   // work that no longer exists.
                   // 7.21.2: Vertrauliches kann nie in KNOWLEDGE.md; aus der Warteschlange nehmen.
                   const confidentialPendingKeys = rows
-                    .filter(r => classifySensitivityByRules(r.text).sensitivity === "confidential" || r.sensitivity === "confidential")
+                    .filter(r => classifySensitivityByRules(groupSpeakerBody(r)).sensitivity === "confidential" || r.sensitivity === "confidential")
                     .map(r => keyById.get(r.id))
                     .filter(Boolean);
                   if (confidentialPendingKeys.length > 0) {

@@ -75,7 +75,7 @@ describe("engine-config.schema.json", () => {
   it("the schema carries every manifest key with type, description, readAt and x-tier", () => {
     const keys = engineConfigKeys();
     const manifestKeys = Object.keys(manifest.configSchema.properties);
-    assert.equal(keys.length, 57);
+    assert.equal(keys.length, 58);
     for (const key of ADAPTER_ONLY_TOP_LEVEL_KEYS) {
       assert.ok(manifestKeys.includes(key), `OpenClaw adapter-only key ${key}`);
     }
