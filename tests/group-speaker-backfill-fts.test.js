@@ -1,0 +1,108 @@
+import assert from "node:assert/strict";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { test } from "node:test";
+import { pathToFileURL } from "node:url";
+
+import { spawnSyncBounded } from "./helpers/run-sync.js";
+import { makeTempDir } from "./helpers/temp-dir.js";
+
+const driver = `
+  import assert from "node:assert/strict";
+  import { writeFileSync } from "node:fs";
+
+  const [lanceUrl, lexicalUrl, action, ...args] = process.argv.slice(1);
+  const lance = await import(lanceUrl);
+  const { buildLexicalFtsIndex } = await import(lexicalUrl);
+  const db = await lance.connect(process.cwd());
+  try {
+    if (action === "write") {
+      const rows = Array.from({ length: 8 }, (_, id) => ({
+        id: String(id), text: "legacy calibration", vector: [0, 1], stamp: 9007199254740993n + BigInt(id),
+      }));
+      const table = await db.createTable("memories", rows);
+      try {
+        await buildLexicalFtsIndex(table, { Index: lance.Index });
+        const [mode] = args;
+        const patched = rows.slice(0, 3).map((row) => ({
+          ...(mode === "full" ? row : { id: row.id }), text: "november legacy calibration", vector: [1, 0],
+        }));
+        const schema = await table.schema();
+        const data = lance.makeArrowTable(patched, {
+          schema: mode === "full" ? schema : schema.select(["id", "text", "vector"]),
+        });
+        const result = await table.mergeInsert("id").whenMatchedUpdateAll().execute(data);
+        assert.equal(result.numUpdatedRows, patched.length);
+      } finally {
+        table.close();
+      }
+    } else {
+      const table = await db.openTable("memories");
+      try {
+        if (action === "optimize") await table.optimize();
+        else if (action === "rebuild") await buildLexicalFtsIndex(table, { Index: lance.Index, replace: true });
+        else {
+          const [limit, term, count] = args;
+          try {
+            const rows = await table.query().fullTextSearch(term, { columns: "text" }).limit(Number(limit)).toArray();
+            assert.equal(rows.length, Number(count));
+            assert.equal(new Set(rows.map(({ id }) => id)).size, rows.length);
+            assert.ok(rows.every((row) => row.text.includes(term)));
+          } catch (error) {
+            writeFileSync("query-error.txt", error.message);
+            process.exitCode = 1;
+          }
+        }
+      } finally {
+        table.close();
+      }
+    }
+  } finally {
+    db.close();
+  }
+`;
+
+test("LanceDB FTS matrix for partial and full schema merges", (t) => {
+  const lanceUrl = pathToFileURL(createRequire(import.meta.url).resolve("@lancedb/lancedb")).href;
+  const lexicalUrl = new URL("../lib/recall-lexical-arm.js", import.meta.url).href;
+  const failures = [];
+  for (const mode of ["partial", "full"]) {
+    const dir = makeTempDir("group-speaker-fts-");
+    const errorPath = join(dir, "query-error.txt");
+    const run = (...args) => {
+      try {
+        return spawnSyncBounded(process.execPath, ["--input-type=module", "-e", driver, lanceUrl, lexicalUrl, ...args], {
+          cwd: dir, encoding: "utf8", timeout: 6_000,
+          env: { ...process.env, RUST_BACKTRACE: "0", TOKIO_WORKER_THREADS: "2", RAYON_NUM_THREADS: "2" },
+        });
+      } catch (error) {
+        if (error.code !== "ETIMEDOUT") throw error;
+        return { status: null, signal: "timeout", stderr: error.result.stderr };
+      }
+    };
+    const requireSuccess = (...args) => {
+      const result = run(...args);
+      assert.equal(result.status, 0, `${mode} ${args.join(" ")}: ${result.signal ?? ""} ${result.stderr}`);
+    };
+    requireSuccess("write", mode);
+    for (const stage of ["write", "optimize", "rebuild"]) {
+      if (stage !== "write") requireSuccess(stage);
+      const outcomes = [];
+      for (const limit of [5, 9, 30, 100]) {
+        for (const [term, count] of [["november", 3], ["legacy", Math.min(8, limit)]]) {
+          // A separate child per query keeps the rest of the matrix running
+          // even if Lance panics across the native boundary.
+          rmSync(errorPath, { force: true });
+          const result = run("search", String(limit), term, String(count));
+          const details = existsSync(errorPath) ? readFileSync(errorPath, "utf8") : result.stderr;
+          const reason = [result.signal, ...details.trim().split("\n").filter(Boolean).slice(0, 3)].filter(Boolean).join(" ");
+          outcomes.push(`${limit}/${term}=${result.status === 0 ? "OK" : reason || `exit ${result.status}`}`);
+          if (result.status !== 0 && (mode === "full" || stage === "rebuild")) failures.push(`${mode}/${stage} ${outcomes.at(-1)}`);
+        }
+      }
+      t.diagnostic(`${mode}/${stage} ${outcomes.join(" ")}`);
+    }
+  }
+  assert.deepEqual(failures, []);
+});

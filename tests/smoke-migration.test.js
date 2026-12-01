@@ -302,4 +302,30 @@ function makeMemoryDb(t, prefix) {
     assert.equal(modeRows.find((r) => r.id === "fresh-clean").text, "[Tue 2026-11-24 09:43 GMT+1] Ähm, captured with a clean vector", "der Text bleibt wörtlich");
     assert.equal(modeRows.find((r) => r.id === "fresh-1").embeddingTextMode, "raw", "store() ohne embeddingTextMode schreibt den Default");
   });
+
+  it("appends a raw full-schema row to the migrated table without writer defaults", async (t) => {
+    const fresh = makeMemoryDb(t, "plur1bus-migration-reference-");
+    const migrated = makeMemoryDb(t, "plur1bus-migration-legacy-");
+    const legacy = {
+      id: "legacy", text: "Old row", vector: Array(VECTOR_DIM).fill(0.1),
+      importance: 0.8, category: "fact", createdAt: Date.now(),
+    };
+    const db = await lancedb.connect(migrated.dbPath);
+    try {
+      const table = await db.createTable(TABLE_NAME, [legacy]);
+      await table.close();
+    } finally {
+      await db.close();
+    }
+
+    await fresh.store({ ...legacy, id: "reference" });
+    await migrated.init();
+    const schema = await fresh.table.schema();
+    const migratedColumns = new Set((await migrated.table.schema()).fields.map(({ name }) => name));
+    assert.deepEqual(schema.fields.map(({ name }) => name).filter((name) => !migratedColumns.has(name)), []);
+    const [reference] = await fresh.table.query().where("id = 'reference'").toArray();
+    const row = { ...reference, vector: Array.from(reference.vector) };
+    await migrated.table.add([row]);
+    assert.equal(await migrated.table.countRows("id = 'reference'"), 1);
+  });
 });
