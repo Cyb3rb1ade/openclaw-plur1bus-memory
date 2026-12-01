@@ -1,10 +1,15 @@
 #!/bin/bash
 # TTS Reply Helper - Generates MEDIA directive if TTS enabled
 # Usage: tts-auto.sh <agent-id> <response-text|--stdin>
+#        tts-auto.sh bernhardine "<german-text>" "<polish-text>"   (always German + Polish)
 # Selected ElevenLabs voice is kept across languages; legacy voices may use Piper.
 
 AGENT_ID="$1"
 case "$AGENT_ID" in main|bernhardine|heisenberg) ;; *) echo "ERR:invalid agent" >&2; exit 1;; esac
+
+if [ "$AGENT_ID" = bernhardine ]; then
+    exec "$(dirname "$0")/tts-bilingual.sh" "$@"
+fi
 
 RESPONSE_TEXT="$2"
 if [ "$RESPONSE_TEXT" = "--stdin" ]; then

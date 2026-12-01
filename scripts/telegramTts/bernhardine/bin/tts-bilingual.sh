@@ -7,8 +7,6 @@
 #   OK_PL:/path/to/pl.ogg
 
 AGENT_ID="$1"
-DE_TEXT="$2"
-PL_TEXT="$3"
 set -o pipefail
 [ "$AGENT_ID" = bernhardine ] || { echo "ERR:invalid agent" >&2; exit 1; }
 
@@ -19,6 +17,46 @@ GENERATOR="${WORKSPACE}/skills/telegram-tts-toggle/bin/tts-generate.sh"
 if ! "$MANAGER" is-enabled "$AGENT_ID" >/dev/null 2>&1; then
     exit 0
 fi
+
+validate_bilingual_input() {
+    python3 -c '
+import json, sys
+try:
+    raw = sys.stdin.buffer.read(500001)
+    if len(raw) > 500000:
+        raise ValueError()
+    if sys.argv[2] == "json":
+        versions = json.loads(raw)
+        if not isinstance(versions, list) or len(versions) != 2:
+            raise ValueError()
+        texts = {item["id"]: item["text"] for item in versions}
+    else:
+        de, pl = raw.decode("utf-8").split("\0")
+        texts = {"de": de, "pl": pl}
+    if set(texts) != {"de", "pl"} or any(
+        not isinstance(text, str) or not text.strip() or "\0" in text for text in texts.values()
+    ):
+        raise ValueError()
+    if sys.argv[1] == "json":
+        ordered = [{"id": lang, "text": texts[lang]} for lang in ("de", "pl")]
+        output = json.dumps(ordered, ensure_ascii=False, separators=(",", ":"))
+    else:
+        output = "".join(texts[lang] + "\0" for lang in ("de", "pl"))
+    sys.stdout.buffer.write(output.encode("utf-8"))
+except (ValueError, KeyError, TypeError):
+    sys.exit("ERR:DE+PL requires both nonempty German and Polish versions")
+' "$1" "$2"
+}
+
+read_bilingual_input() {
+    local format="$1"
+    shift 2
+    if [ "$#" -eq 1 ] && [ "$1" = "--stdin" ]; then
+        validate_bilingual_input "$format" json
+    else
+        printf '%s\0%s' "$1" "$2" | validate_bilingual_input "$format" positional
+    fi
+}
 
 mkdir -p /tmp/openclaw
 
@@ -40,40 +78,16 @@ esac
 case "$DE_VOICE" in
     el-*|el:*)
         bridge=(python3 /root/.openclaw/tools/plur1bus-speech-bridge.py bilingual "$AGENT_ID" "$DE_VOICE" "/tmp/openclaw/tts-response-${AGENT_ID}-${RUN_ID}")
-        if [ "$#" -eq 2 ] && [ "$DE_TEXT" = "--stdin" ]; then
-            "${bridge[@]}"
-        else
-            printf '%s\0%s' "$DE_TEXT" "$PL_TEXT" |
-              python3 -c 'import json,sys
-de, pl = sys.stdin.buffer.read().decode("utf-8").split("\0")
-sys.stdout.buffer.write(json.dumps([{"id":"de","text":de},{"id":"pl","text":pl}],ensure_ascii=False).encode("utf-8"))' |
-              "${bridge[@]}"
-        fi
+        payload=$(read_bilingual_input json "$@") || exit 1
+        printf '%s' "$payload" | "${bridge[@]}"
         exit $?
         ;;
 esac
 
-if [ "$#" -eq 2 ] && [ "$DE_TEXT" = "--stdin" ]; then
-    mapfile -d '' -t versions < <(python3 -c '
-import json, sys
-try:
-    versions = json.load(sys.stdin)
-    if not isinstance(versions, list) or len(versions) != 2:
-        sys.exit(1)
-    texts = {item["id"]: item["text"] for item in versions}
-    if set(texts) != {"de", "pl"} or any(not isinstance(text, str) or "\0" in text for text in texts.values()):
-        sys.exit(1)
-    sys.stdout.buffer.write(("".join(texts[id] + "\0" for id in ("de", "pl"))).encode("utf-8"))
-except (ValueError, KeyError, TypeError):
-    sys.exit(1)
-')
-    if [ "${#versions[@]}" -ne 2 ]; then
-        echo "ERR:invalid bilingual speech input" >&2
-        exit 1
-    fi
-    DE_TEXT="${versions[0]}"
-    PL_TEXT="${versions[1]}"
-fi
+mapfile -d '' -t versions < <(read_bilingual_input nul "$@")
+[ "${#versions[@]}" -eq 2 ] || exit 1
+DE_TEXT="${versions[0]}"
+PL_TEXT="${versions[1]}"
 
 requested=0
 generated=0
