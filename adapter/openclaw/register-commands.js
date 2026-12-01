@@ -16,7 +16,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { supersessionMetrics, resolveSupersessionConfig } from "../../lib/supersession-recall.js";
+import { supersessionMetrics, supersessionRecallSummary, resolveSupersessionConfig } from "../../lib/supersession-recall.js";
 import { buildControlPlaneProjection } from "../../lib/control-plane-projection.js";
 import { buildCriticalReplyCommand } from "../../lib/critical-reply-intent.js";
 import { CRITICAL_BUTTON_NAMESPACE, criticalDecisionLine, parseCriticalButtonPayload } from "../../lib/critical-buttons.js";
@@ -26,7 +26,7 @@ import { largestKnownAgentCount, readPluginConfigFile } from "../../lib/dashboar
 import { emotionEmoji } from "../../lib/emotion.js";
 import { EPISTEMIC_STATUSES, isLegalEpistemicTransition, normalizeEpistemicStatus } from "../../lib/epistemic-status.js";
 import { explainResults, renderExplanation } from "../../lib/explainability.js";
-import { catalogModelIds, grantModelPermission } from "../../lib/featureModels.js";
+import { catalogModelIds, configuredAgentIds, grantModelPermission } from "../../lib/featureModels.js";
 import { recordFeedback } from "../../lib/feedback-log.js";
 import { pickTone, resolveLocale, t } from "../../lib/i18n.js";
 import { INPUT_LIMITS, validateCommandArgs, validateCorrectionText, validateSemanticCommandArgs } from "../../lib/input-limits.js";
@@ -206,17 +206,9 @@ export function registerChatCommands(ctx) {
         // DB not available → cardCount stays null
         host.logger.debug(`memory-lancedb-namespaced: status card count unavailable for agent=${agentId}: ${describeError(error)}`);
       }
-      let supersession = null;
       const { mode } = resolveSupersessionConfig(cfg.recall?.supersession);
-      if (mode !== "off") {
-        try {
-          supersession = { mode, ...supersessionMetrics(baseDbPath, agentId) };
-        } catch {
-          host.logger.debug?.("plur1bus supersession: status metrics unavailable");
-        }
-      }
       const data = collectStatusData({
-        supersession,
+        supersession: mode === "off" ? { mode } : { mode, ...supersessionMetrics(baseDbPath, agentId, host.logger) },
         memoryStats: { cardCount, lastUpdateMinutes: null },
         emotional: mood ? { emoji: emotionEmoji(mood.dominant), label: t(`emotion.${mood.dominant}`, { lang, tone }), intensity: mood.intensity } : null,
         llmResultCache: llmResultCache.getMetrics(agentId),
@@ -661,6 +653,8 @@ export function registerChatCommands(ctx) {
           config: cfg,
           hostConfig: api.config,
           liveHostConfig: pendingCompactionModels.overlay(host.runtime?.config?.current?.() ?? null),
+          supersessionRecall: resolveSupersessionConfig(cfg.recall?.supersession).mode === "off"
+            ? null : supersessionRecallSummary(baseDbPath, configuredAgentIds(api.config)),
           obsidianVault: {
             configured: configuredObsidianWorkspaces.length > 0,
             configuredCount: configuredObsidianWorkspaces.length,

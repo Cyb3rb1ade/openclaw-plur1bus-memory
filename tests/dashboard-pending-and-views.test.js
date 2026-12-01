@@ -93,6 +93,17 @@ test("die Projektion liefert Kennungen und Zeitpunkt, nie Werte aus der Datei", 
   assert.doesNotMatch(JSON.stringify(full.pending), /SECRET/);
 });
 
+test("die Verkettung zeigt bis zum Reload die wirksame Frist und Betriebsart", async () => {
+  const config = { recall: { supersession: { timeoutMs: 150, mode: "off" } } };
+  const saved = resolveEffectiveConfig({ recall: { supersession: { timeoutMs: 250, mode: "shadow" } } });
+  const html = await render({ config, extra: { fileConfig: { status: "ok", config: saved, mtimeMs: Date.now() } } });
+  assert.match(html, /2 saved changes not yet running/);
+  assert.match(html, /Supersession timeout \(ms\)<span class="pending-mark"/);
+  assert.match(html, /Supersession mode<span class="pending-mark"/);
+  assert.match(html, /<output[^>]*>150 ms<\/output>/);
+  assert.match(html, /Supersession lookup is off/);
+});
+
 function host(agents = 3) {
   const entries = {};
   for (let i = 0; i < agents; i += 1) {

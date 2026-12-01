@@ -6,7 +6,11 @@ import { join } from "node:path";
 import { makeTempDir } from "./helpers/temp-dir.js";
 import { runSupersessionScan, parseSupersessionVerdict, selectSupersessionCandidates, supersessionScanReads } from "../lib/supersession-scan.js";
 import { openSupersessionStore, supersessionHash } from "../lib/supersession-store.js";
-import { applySupersession, resolveSupersessionConfig } from "../lib/supersession-recall.js";
+import { applySupersession, recordRenderedSupersession, resolveSupersessionConfig, supersessionMetrics, supersessionRecallSummary } from "../lib/supersession-recall.js";
+import { buildControlPlaneProjection } from "../lib/control-plane-projection.js";
+import { createControlUiHttpHandler } from "../lib/setup/control-ui-plugin-runtime.js";
+import { renderStatus } from "../lib/telegram-commands/status.js";
+import { readAtOf } from "../engine/config/engine-config-schema.js";
 import { buildSupersessionReport } from "../scripts/supersession-report.mjs";
 
 const sessionKey = "agent:main:telegram:default:direct:42";
@@ -158,6 +162,61 @@ test("the manifest and engine runtime have the same guarded defaults", () => {
   assert.equal(resolveSupersessionConfig().mode, "off");
   assert.equal(resolveSupersessionConfig({ mode: "bogus", timeoutMs: Infinity }).mode, "off");
   assert.equal(resolveSupersessionConfig({ timeoutMs: Infinity }).timeoutMs, 150);
+  assert.equal(readAtOf("recall.supersession.timeoutMs"), "construction");
+});
+
+test("lookup counters agree in status and dashboard, with weighted totals and the longest lookup", async () => {
+  const baseDir = fixture();
+  const [a, b] = [row(100, 0.8), row(200, 1)];
+  const store = openSupersessionStore(baseDir, "main", { write: true });
+  store.record("", a, b, verdict, "test-model", 1000);
+  store.close();
+  const options = { baseDir, agentId: "main", memoryCtx, sessionKey, namespace: "",
+    config: resolveSupersessionConfig({ mode: "on", timeoutMs: 2000 }) };
+  const baseline = [{ entry: a, score: 0.8 }];
+  const initial = supersessionRecallSummary(baseDir, ["main"]);
+  assert.equal(initial.total.avgMs, 0);
+  assert.equal(initial.total.timeoutRate, 0);
+  assert.equal(initial.total.maxMs, 0);
+  const fast = await applySupersession(baseline, { ...options, withReader: fn => fn(id => id === a.id ? a : b) });
+  recordRenderedSupersession(baseDir, "main", fast);
+  let releaseReader;
+  const reading = new Promise(resolve => { releaseReader = resolve; });
+  const slow = await applySupersession(baseline, { ...options, deadlineMs: 30, withReader: () => reading });
+  releaseReader(null);
+  assert.equal(slow.timedOut, true);
+  assert.strictEqual(slow.results, baseline);
+  const other = await applySupersession(baseline, { ...options, agentId: "worker", withReader: assert.fail });
+  const status = supersessionMetrics(baseDir, "main");
+  const summary = supersessionRecallSummary(baseDir, ["main", "idle", "main"]);
+  assert.deepEqual(summary.byAgent.map(({ agentId }) => agentId), ["idle", "main", "worker"]);
+  assert.deepEqual(summary.byAgent[1], { agentId: "main", ...status.recall });
+  const ms = fast.ms + slow.ms + other.ms;
+  const maxMs = Math.max(fast.ms, slow.ms, other.ms);
+  assert.deepEqual(summary.total, { recalls: 3, marked: 1, inserted: 1, plannedMarked: 1,
+    plannedInserted: 1, timeouts: 1, ms, maxMs, avgMs: ms / 3, timeoutRate: 1 / 3 });
+  assert.equal(supersessionRecallSummary(fixture()).total.recalls, 0, "keine Zahlen aus einer anderen Speicherwurzel");
+
+  const statusText = renderStatus({ supersession: { mode: "on", ...status } });
+  assert.match(renderStatus({ supersession: { mode: "off" } }), /Supersession lookup is off/);
+  assert.match(statusText, /since gateway start.*2 lookups/);
+  assert.match(statusText, /1 timeouts \(50\.0%\)/);
+  assert.ok(statusText.includes(`${status.recall.avgMs.toFixed(1)} ms average, ${status.recall.maxMs} ms max`));
+  const config = { recall: { supersession: { mode: "on" } } };
+  const projection = buildControlPlaneProjection({ config, supersessionRecall: {
+    byAgent: summary.byAgent.map(counts => ({ ...counts, text: a.text })),
+    total: { ...summary.total, model: "test-model" },
+  } });
+  assert.deepEqual(projection.supersessionRecall, summary);
+  assert.doesNotMatch(JSON.stringify(projection.supersessionRecall), /Stand 100|test-model|scope/);
+  assert.equal(buildControlPlaneProjection({ supersessionRecall: summary }).supersessionRecall, null);
+  const handler = createControlUiHttpHandler({ getProjection: async () => projection });
+  const response = { setHeader() {}, end(body) { this.body = body; } };
+  await handler({ method: "GET", url: "/plugins/memory-lancedb-namespaced/control" }, response);
+  assert.match(response.body, /Supersession since gateway start/);
+  assert.match(response.body, /<th[^>]*>Total<\/th><td>3<\/td><td>[\d.]+ ms<\/td><td>\d+ ms<\/td><td>1 \(33\.3%\)<\/td><td>1 \(1 planned\)<\/td><td>1 \(1 planned\)<\/td>/);
+  assert.match(response.body, /<th[^>]*>main<\/th><td>2<\/td>/);
+  assert.match(response.body, /<th[^>]*>idle<\/th><td>0<\/td>/);
 });
 
 test("Lance read adapter pages newer rows and ranks Arrow vectors without row writes", async (t) => {
