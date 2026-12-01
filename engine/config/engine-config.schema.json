@@ -1821,6 +1821,70 @@
             }
           }
         },
+        "supersession": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Read-only supersession scan and additive recall. Off by default. Shadow enables LLM verdicts and measures without changing recall output.",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "off",
+                "shadow",
+                "on"
+              ],
+              "default": "off"
+            },
+            "minConfidence": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "default": 0.9
+            },
+            "maxInserted": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 10,
+              "default": 2
+            },
+            "timeoutMs": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 250,
+              "default": 50
+            },
+            "maxCallsPerRun": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 20
+            },
+            "maxCallsPerDay": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "default": 100
+            },
+            "maxErrorRate": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "default": 0.5
+            },
+            "callTimeoutMs": {
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 60000,
+              "default": 20000
+            },
+            "jobTimeoutMs": {
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 300000,
+              "default": 240000
+            }
+          }
+        },
         "lexicalArm": {
           "type": "object",
           "additionalProperties": false,

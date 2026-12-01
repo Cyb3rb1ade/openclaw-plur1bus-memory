@@ -379,6 +379,7 @@ const ALL_FEATURES_DISABLED = Object.freeze({
   neo: { enabled: false },
   // emotion-refine haengt an Tier 3 (7.12.22).
   emotion: { t3: { enabled: false } },
+  recall: { supersession: { mode: "off" } },
 });
 
 function validCronConfigSnapshot({ pluginConfig = {}, runtimeConfig = {} } = {}) {
@@ -759,13 +760,14 @@ describe("runSetupFeatureCrons effective config snapshot", () => {
     }
   });
 
-  it("creates the exact twelve per-agent jobs without model, auth, token, or API overrides", async () => {
+  it("creates the exact thirteen per-agent jobs without model, auth, token, or API overrides", async () => {
     const cronAdds = [];
     const snapshot = validCronConfigSnapshot({
       pluginConfig: {
         personaVoice: { enabled: true },
         afterthought: { enabled: true },
         dailyConsolidation: { enabled: true },
+        recall: { supersession: { mode: "shadow" } },
         criticalPush: { enabled: true },
         merging: { enabled: true },
         skillMiner: { enabled: true, cron: "7 6 * * 2", timezone: null },
@@ -797,7 +799,7 @@ describe("runSetupFeatureCrons effective config snapshot", () => {
     });
 
     assert.strictEqual(result.exitCode, 0);
-    assert.strictEqual(cronAdds.length, 12);
+    assert.strictEqual(cronAdds.length, 13);
     const byName = new Map(cronAdds.map((args) => [args[args.indexOf("--name") + 1], args]));
     assert.deepStrictEqual([...byName.keys()], [
       "plur1bus persona-evolve main",
@@ -807,6 +809,7 @@ describe("runSetupFeatureCrons effective config snapshot", () => {
       "plur1bus embedding-drain main",
       "plur1bus emotion-refine main",
       "plur1bus post-turn-refine main",
+      "plur1bus supersession-scan main",
       "plur1bus classify-recent main",
       "plur1bus rem-dream main",
       "plur1bus skill-miner main",
@@ -828,6 +831,7 @@ describe("runSetupFeatureCrons effective config snapshot", () => {
     assert.strictEqual(schedule("plur1bus persona-evolve main", "--cron"), "15 4 * * *");
     assert.strictEqual(schedule("plur1bus afterthought main", "--every"), "60s");
     assert.strictEqual(schedule("plur1bus post-turn-refine main", "--every"), "1200s");
+    assert.strictEqual(schedule("plur1bus supersession-scan main", "--every"), "3600s");
     assert.strictEqual(schedule("plur1bus consolidate-daily main", "--cron"), "0 4 * * *");
     // Erster Agent auf der Basisminute, klar getrennt von gc-run um 04:45.
     assert.strictEqual(schedule("plur1bus auto-accept-stale main", "--cron"), "50 4 * * *");

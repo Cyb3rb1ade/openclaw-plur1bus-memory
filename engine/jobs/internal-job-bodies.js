@@ -1,5 +1,5 @@
 /**
- * engine/jobs/internal-job-bodies.js — the 18 internal job runners (PR-07).
+ * engine/jobs/internal-job-bodies.js — the internal job runners (PR-07).
  *
  * Was engine/commands/plur1bus-command.js:409-1178, the `/plur1bus internal
  * <job>` chain. Each branch is the job body for one name; its reply is the
@@ -7,6 +7,9 @@
  * so the registry records why the job did not run.
  */
 
+import { resolveSupersessionConfig } from "../../lib/supersession-recall.js";
+import { runSupersessionScan, supersessionScanReads } from "../../lib/supersession-scan.js";
+import { callLlmWithMetadata } from "../runtime/llm-calls.js";
 import { IMPORTANCE_STATUS } from "../../lib/importance-status.js";
 import { buildRefinePatch, classifyEncoding } from "../../lib/encoding-llm.js";
 import { buildRemPartitions, describeRemPartitionRun, resolveRemOutputRoot, runRemDream, writeRemDreamToVault } from "../../lib/dreaming/rem-dream.js";
@@ -793,6 +796,39 @@ export function createInternalJobBodies(ctx) {
         });
         host.logger.info(`plur1bus internal embedding-drain[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(result))}`);
         return formatJsonCommandResult({ job: "embedding-drain", ...result });
+      }
+      if (subKey === "supersession-scan") {
+        const config = resolveSupersessionConfig(cfg.recall?.supersession);
+        const skip = reason => jobCtx.skip(reason, formatJsonCommandResult({ job: subKey, skipped: true, reason }));
+        if (config.mode === "off") return skip("disabled");
+        if (!isLlmRouteAvailable(conflictResolutionLlmCfg)) return skip("no_llm_route");
+        const namespace = pool.authoritativeRouteDescriptor(internalAgent).namespace ?? "";
+        const result = await pool.withAuthoritativeReadDb(internalAgent, async (db) => {
+          if (await db.init() === false || !db.table || !db.schemaFieldNames?.has("sourceMessageRole")) return null;
+          return runSupersessionScan({
+            baseDir: baseDbPath,
+            agentId: internalAgent,
+            namespace,
+            memoryCtx: { workspaceAliases: memoryWorkspaceAliases },
+            config,
+            ...supersessionScanReads(db.table, db.schemaFieldNames),
+            // Same model selection as background conflict resolution, separate
+            // purpose and no cache: the free-form reason is deliberately discarded.
+            complete: (messages, signal) => callLlmWithMetadata(messages, withLlmCallContext(
+              { ...conflictResolutionLlmCfg, jsonMode: true, maxTokens: 200 },
+              internalAgent, "supersession-judgment",
+              { signal, runtimeLlm: commandCtx.runtimeContext?.llm },
+            )),
+            signal: jobCtx.signal,
+            logger: host.logger,
+          });
+        });
+        if (!result) return skip("no_eligible_store");
+        host.logger.info?.(`plur1bus internal supersession-scan[${internalAgent}]: ${JSON.stringify(result)}`);
+        if (result.skippedTables) {
+          return jobCtx.skip(result.reason, formatJsonCommandResult({ job: subKey, skipped: true, ...result }));
+        }
+        return formatJsonCommandResult({ job: subKey, ...result });
       }
       if (subKey === "post-turn-refine") {
         // 7.18.14: arbeitet die von agent_end eingereihten Light-Traeume

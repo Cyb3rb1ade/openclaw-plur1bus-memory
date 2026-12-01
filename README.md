@@ -5,8 +5,8 @@ automatically captures messages into a per-agent LanceDB store, retrieves
 relevant memories for later turns, and can mirror memory cards to an
 Obsidian vault for browsing and review.
 
-**PLUR1BUS 7.21.12** ·
-[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.21.12) ·
+**PLUR1BUS 7.21.13** ·
+[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.21.13) ·
 [GitHub Packages](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/pkgs/npm/plur1bus-memory) ·
 [ClawHub](https://clawhub.ai/plugins/@cyb3rb1ade/plur1bus-memory)
 
@@ -38,6 +38,11 @@ See the [OpenClaw compatibility contract](docs/compatibility-openclaw.md).
   speaker and group in a short searchable header, with details depending
   on what the host supplies.
   [Group speaker context](docs/configuration.md#sprecherkontext-in-gruppenerinnerungen)
+- **Superseded memories.** Off by default. When enabled, a background job
+  recognizes that a newer memory replaces an older one in the same chat.
+  Recall then marks the older one and puts the newer one in front of it.
+  No memory row is changed.
+  [Supersession](docs/supersession.md)
 - **Obsidian bridge.** The bridge mirrors cards as Markdown and supports
   reviewed changes from the vault. Write mode has confirmation, backup,
   and audit controls.
@@ -87,7 +92,7 @@ This behavior was checked with Telegram. Other channels are unverified.
 Install the pinned release through ClawHub.
 
 ```bash
-openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.21.12
+openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.21.13
 ```
 
 For GitHub Packages, use an npm configuration with read access to the
@@ -96,9 +101,9 @@ it through OpenClaw.
 
 ```bash
 npm pack --@cyb3rb1ade:registry=https://npm.pkg.github.com \
-  @cyb3rb1ade/plur1bus-memory@7.21.12
+  @cyb3rb1ade/plur1bus-memory@7.21.13
 openclaw plugins install \
-  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.21.12.tgz \
+  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.21.13.tgz \
   --force --accept-capabilities
 ```
 

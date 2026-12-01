@@ -3563,6 +3563,7 @@ export function createEngine(host, config, testOptions = {}) {
     "schicht15Enabled",
     "semanticCompressionCfg",
     "semanticLensCfg",
+    "baseDbPath",
     "sharedMemoryPool",
     "skillLedgerDirForAgent",
     "skillMinerEnabled",

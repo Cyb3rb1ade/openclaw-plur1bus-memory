@@ -26,6 +26,7 @@ docs/**
 !docs/selftest.md
 !docs/configuration.md
 !docs/group-speaker-backfill.md
+!docs/supersession.md
 !docs/compatibility-openclaw-2026.8.1-beta.3.md
 !docs/compatibility-openclaw.md
 !docs/engine-api.md
@@ -65,6 +66,7 @@ BREAKING_CHANGE_AUDIT.md
 !scripts/neo-origin-backfill.mjs
 !scripts/group-speaker-backfill.mjs
 !scripts/build-fts-index.mjs
+!scripts/supersession-report.mjs
 !scripts/embed-promoted-memories.mjs
 !scripts/install-memory-system.sh
 !scripts/snapshot-store.mjs

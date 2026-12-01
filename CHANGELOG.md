@@ -7,6 +7,12 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.21.13] — 2026-12-01
+
+### Hinzugefügt
+
+- **Verkettung von Erinnerungen.** Der stündliche Job prüft, ob neue Chat-Erinnerungen ältere Stände ablösen, und speichert Paarurteile samt Texthashes in einem privaten Sidecar. Voreinstellung ist `off`. `shadow` aktiviert die Paarprüfung und misst den Effekt im Recall. Mit `on` kennzeichnen der Prompt-Block und die Recall-Werkzeuge überholte Stände, sofern der neuere Stand im selben Ergebnis steht. `/state` zeigt die Kennzahlen. Das [Betreiber-Handbuch](docs/supersession.md) beschreibt Schalter und Prüfbericht.
+
 ## [7.21.12] — 2026-12-01
 
 ### Hinzugefügt

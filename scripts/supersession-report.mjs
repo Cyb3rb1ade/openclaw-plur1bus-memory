@@ -1,0 +1,110 @@
+#!/usr/bin/env node
+import { randomInt } from "node:crypto";
+import { existsSync } from "node:fs";
+import { parseArgs } from "node:util";
+import { resolveInside, safeAgentId, safeUuidList } from "../lib/sql-safety.js";
+import { openSupersessionStore, supersessionHash } from "../lib/supersession-store.js";
+
+const USAGE = "node scripts/supersession-report.mjs --base <baseDbPath> --agent <id> [--namespace <name>] [--count <1–100>]";
+const BATCH_SIZE = 50; // At most 100 unique memory IDs per LanceDB read.
+
+function excerpt(text) {
+  return Array.from(text.replace(/\s+/gu, " ").trim()).slice(0, 160).join("");
+}
+
+async function* checkedLinks(table, edges) {
+  async function* check(batch) {
+    const ids = [...new Set(batch.flatMap(edge => [edge.older, edge.newer]))];
+    const clause = safeUuidList(ids);
+    const rows = clause ? await table.query().where(`id IN (${clause})`).select(["id", "text"]).toArray() : [];
+    const texts = new Map(rows.map(row => [row.id, row.text]));
+    for (const edge of batch) {
+      const older = texts.get(edge.older);
+      const newer = texts.get(edge.newer);
+      const stale = typeof older !== "string" || typeof newer !== "string"
+        || supersessionHash(older) !== edge.oldHash || supersessionHash(newer) !== edge.newHash;
+      yield { edge, older, newer, stale };
+    }
+  }
+
+  let batch = [];
+  for (const edge of edges) {
+    batch.push(edge);
+    if (batch.length < BATCH_SIZE) continue;
+    yield* check(batch);
+    batch = [];
+  }
+  if (batch.length) yield* check(batch);
+}
+
+/**
+ * Count verdict revisions and check all latest replacement links in one agent namespace.
+ * @param {{base: string, agent: string, namespace?: string, count?: number}} options
+ * @returns {Promise<{countsByDay: object, staleLinks: number, sample: object[]}>}
+ */
+export async function buildSupersessionReport({ base, agent, namespace: rawNamespace = "", count = 20 }) {
+  if (!base || !Number.isInteger(count) || count < 1 || count > 100) throw new Error("invalid report arguments");
+  const agentId = safeAgentId(agent);
+  const namespace = rawNamespace ? safeAgentId(rawNamespace) : "";
+  const store = openSupersessionStore(base, agentId);
+  const report = { countsByDay: {}, staleLinks: 0, sample: [] };
+  try {
+    report.countsByDay = store?.countsByDay(namespace) ?? {};
+    const edges = store?.replacements(namespace);
+    const first = edges?.next();
+    if (!first || first.done) return report;
+    const path = namespace ? resolveInside(base, namespace, agentId) : resolveInside(base, agentId);
+    if (!existsSync(resolveInside(path, "memories.lance"))) throw new Error("memory table missing");
+    const { connect } = await import("@lancedb/lancedb");
+    const connection = await connect(path);
+    try {
+      const table = await connection.openTable("memories");
+      try {
+        function* allEdges() {
+          yield first.value;
+          yield* edges;
+        }
+        let seen = 0;
+        for await (const { edge, older, newer, stale } of checkedLinks(table, allEdges())) {
+          if (stale) report.staleLinks++;
+          seen++;
+          const slot = seen <= count ? seen - 1 : randomInt(seen);
+          if (slot >= count) continue;
+          report.sample[slot] = {
+            older: edge.older, newer: edge.newer, confidence: edge.confidence, model: edge.model,
+            judgedAt: new Date(edge.at).toISOString(), stale,
+            ...(!stale && { olderText: excerpt(older), newerText: excerpt(newer) }),
+          };
+        }
+      } finally {
+        table.close();
+      }
+    } finally {
+      connection.close();
+    }
+  } finally {
+    store?.close();
+  }
+  return report;
+}
+
+if (import.meta.main) {
+  try {
+    const { values } = parseArgs({ options: {
+      base: { type: "string" },
+      agent: { type: "string" },
+      namespace: { type: "string" },
+      count: { type: "string", default: "20" },
+      help: { type: "boolean" },
+    } });
+    if (values.help) console.log(USAGE);
+    else {
+      if (!/^[1-9]\d{0,2}$/.test(values.count)) throw new Error("invalid sample count");
+      const report = await buildSupersessionReport({ ...values, count: Number(values.count) });
+      console.log(JSON.stringify(report, null, 2));
+    }
+  } catch {
+    console.error(`Supersession report unavailable. ${USAGE}`);
+    process.exitCode = 1;
+  }
+}

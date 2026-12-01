@@ -245,6 +245,7 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       [afterSchema.properties.recall, "contextWeighting"],
       // Lexical (full-text) candidate arm, off by default, no schema defaults.
       [afterSchema.properties.recall, "lexicalArm"],
+      [afterSchema.properties.recall, "supersession"],
       [afterSchema, "captureGroupSpeakerContext"],
     ]) {
       assert.ok(Object.hasOwn(node.properties, key), key);
