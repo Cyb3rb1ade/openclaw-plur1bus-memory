@@ -206,9 +206,13 @@ export function registerChatCommands(ctx) {
         // DB not available → cardCount stays null
         host.logger.debug(`memory-lancedb-namespaced: status card count unavailable for agent=${agentId}: ${describeError(error)}`);
       }
-      const { mode } = resolveSupersessionConfig(cfg.recall?.supersession);
+      const { mode, backfill } = resolveSupersessionConfig(cfg.recall?.supersession);
       const data = collectStatusData({
-        supersession: mode === "off" ? { mode } : { mode, ...supersessionMetrics(baseDbPath, agentId, host.logger) },
+        supersession: mode === "off" ? { mode } : {
+          mode, ...supersessionMetrics(baseDbPath, agentId, host.logger, {
+            namespace: namespaceLayout?.activeWriteNamespace ?? "", enabled: backfill.enabled,
+          }),
+        },
         memoryStats: { cardCount, lastUpdateMinutes: null },
         emotional: mood ? { emoji: emotionEmoji(mood.dominant), label: t(`emotion.${mood.dominant}`, { lang, tone }), intensity: mood.intensity } : null,
         llmResultCache: llmResultCache.getMetrics(agentId),
@@ -649,12 +653,15 @@ export function registerChatCommands(ctx) {
           try { return describeVaultCandidates(cfg.obsidianBridge || {}).vaultPaths.length; }
           catch { return 0; }
         })();
+        const supersession = resolveSupersessionConfig(cfg.recall?.supersession);
         return buildControlPlaneProjection({
           config: cfg,
           hostConfig: api.config,
           liveHostConfig: pendingCompactionModels.overlay(host.runtime?.config?.current?.() ?? null),
-          supersessionRecall: resolveSupersessionConfig(cfg.recall?.supersession).mode === "off"
-            ? null : supersessionRecallSummary(baseDbPath, configuredAgentIds(api.config)),
+          supersessionRecall: supersession.mode === "off"
+            ? null : supersessionRecallSummary(baseDbPath, configuredAgentIds(api.config), {
+              namespace: namespaceLayout?.activeWriteNamespace ?? "", enabled: supersession.backfill.enabled, logger: host.logger,
+            }),
           obsidianVault: {
             configured: configuredObsidianWorkspaces.length > 0,
             configuredCount: configuredObsidianWorkspaces.length,

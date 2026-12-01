@@ -61,7 +61,7 @@ async function run(mode, options) {
       }
       const sidecar = openSupersessionStore(baseDbPath, agentId, { write: true });
       try {
-        sidecar.record("", await db.getById(olderId), await db.getById(newerId), { relation: "ERSETZT", confidence: 0.95 }, "test-model", Date.now());
+        sidecar.record("", await db.getById(olderId), await db.getById(newerId), { relation: "ERSETZT", confidence: 0.95 }, "test-model", Date.now(), options?.source);
       } finally {
         sidecar.close();
       }
@@ -116,4 +116,10 @@ test("an inserted replacement next to a full-text hit uses the normal full-text 
   const { block } = await run("on", { replacementText, fullTextMaxChars: 400 });
   assert.match(block, new RegExp(`id="${newerId}"[^>]*truncated="true"[^>]*><quoted-evidence>Das Projekt Aurora ist jetzt fertig`));
   assert.doesNotMatch(block, /jenseits der Kürzung|Kurzer Stand für Projekt Aurora/);
+});
+
+test("backfill verdicts use the same recall rendering and live ACL as scan verdicts", async () => {
+  const on = await run("on", { source: "backfill" });
+  assert.match(on.block, /supersession="überholt durch Stand/);
+  assert.deepEqual(await run("on", { source: "backfill", deny: true }), await run("off"));
 });

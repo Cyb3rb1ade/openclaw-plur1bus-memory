@@ -8,7 +8,9 @@
  */
 
 import { resolveSupersessionConfig } from "../../lib/supersession-recall.js";
-import { runSupersessionScan, supersessionScanReads } from "../../lib/supersession-scan.js";
+import { selectAgentsForCronSetup } from "../../lib/feature-cron-specs.js";
+import { isSafeAgentId } from "../../lib/sql-safety.js";
+import { openSupersessionBackfillAgents, runSupersessionScan, supersessionScanReads } from "../../lib/supersession-scan.js";
 import { callLlmWithMetadata } from "../runtime/llm-calls.js";
 import { IMPORTANCE_STATUS } from "../../lib/importance-status.js";
 import { buildRefinePatch, classifyEncoding } from "../../lib/encoding-llm.js";
@@ -36,6 +38,15 @@ import { ensureSharedPoolFtsIndexes, lexicalArmWantsIndex } from "../../lib/fts-
 import { readReplyOutcomeLog } from "../../lib/reply-outcome-tracking.js";
 import { activateSkillProposal } from "../../lib/telegram-commands/skill-commands.js";
 import { describeError, shortHash, summarizeJobResultForLog, summarizeAfterthoughtResultForLog, summarizePersonaResultForLog, summarizeReminderResultForLog } from "../../lib/log-redact.js";
+
+function scheduledSupersessionAgents(host) {
+  const hostConfig = host.runtime?.config?.current?.() || host.config?.();
+  const configured = hostConfig?.agents?.list ?? [{ id: "main", default: true }];
+  const bindings = hostConfig?.bindings ?? [];
+  return selectAgentsForCronSetup(configured.filter(agent => isSafeAgentId(agent?.id)).map(agent => ({
+    ...agent, isDefault: agent.default === true, bindings: bindings.filter(binding => binding?.agentId === agent.id).length,
+  }))).map(({ id }) => id);
+}
 
 /**
  * @param {Record<string, any>} ctx The command runner's context plus its factory-level helpers.
@@ -812,6 +823,15 @@ export function createInternalJobBodies(ctx) {
             memoryCtx: { workspaceAliases: memoryWorkspaceAliases },
             config,
             ...supersessionScanReads(db.table, db.schemaFieldNames),
+            backfillAgents: () => openSupersessionBackfillAgents({
+              baseDir: baseDbPath, agentId: internalAgent, namespace, backfill: config.backfill,
+              scheduled: scheduledSupersessionAgents(host), logger: host.logger,
+              hasBackfillRows: (agentId, window) => pool.withAuthoritativeReadDb(agentId, async db => {
+                if (await db.init() === false || !db.table || !db.schemaFieldNames) return false;
+                const reads = supersessionScanReads(db.table, db.schemaFieldNames);
+                return reads.vectorSearchAvailable && await reads.hasBackfillRows(window, agentId);
+              }),
+            }),
             // Same model selection as background conflict resolution, separate
             // purpose and no cache: the free-form reason is deliberately discarded.
             complete: (messages, signal) => callLlmWithMetadata(messages, withLlmCallContext(
