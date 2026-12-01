@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -429,8 +429,18 @@ test("dry run and apply read committed WAL data through a temporary snapshot", a
     writer.exec("BEGIN;");
     insert.run(...event(memory.text, { seq: 3, senderId: "99", senderName: "Uncommitted" }));
     assert.ok(statSync(f.transcriptPath + "-wal").size > 32);
-    const before = fileHashes(f.home);
-    const transcriptBefore = fileHashes(join(f.home, "agents"));
+    const transcriptDir = dirname(f.transcriptPath);
+    const transcriptState = () => {
+      if (process.platform !== "win32") return fileHashes(transcriptDir);
+      // SQLite locks parts of the SHM file on Windows. Compare DB/WAL
+      // metadata and sidecar presence without reading the open files.
+      return readdirSync(transcriptDir).sort().map((name) => {
+        const { size, mtimeNs } = statSync(join(transcriptDir, name), { bigint: true });
+        return name.endsWith("-shm") ? [name] : [name, size, mtimeNs];
+      });
+    };
+    const before = fileHashes(f.base);
+    const transcriptBefore = transcriptState();
     const temps = () => readdirSync(tmpdir()).filter((name) => name.startsWith("group-speaker-transcript-")).sort();
     const beforeTemps = temps();
     const dryRun = await cli(f);
@@ -438,7 +448,8 @@ test("dry run and apply read committed WAL data through a temporary snapshot", a
     assert.equal(dryRun.result.transcript.readMode, "wal-backup");
     assert.equal(dryRun.result.transcript.events, 1);
     assert.deepEqual(dryRun.result.examples.eligible[0].event, { session: "synthetic-session", seq: 2 });
-    assert.deepEqual(fileHashes(f.home), before);
+    assert.deepEqual(fileHashes(f.base), before);
+    assert.deepEqual(transcriptState(), transcriptBefore);
     assert.deepEqual(temps(), beforeTemps);
     const applied = await cli(f, ["--apply", "--snapshot", await snapshot(f)], {
       createEmbedder: async () => ({ dimensions: 2, embedBatch: async () => [[1, 0]] }),
@@ -446,20 +457,40 @@ test("dry run and apply read committed WAL data through a temporary snapshot", a
     assert.equal(applied.code, 0, applied.error);
     assert.equal(applied.result.written, 1);
     assert.equal(applied.result.transcript.readMode, "wal-backup");
-    assert.deepEqual(fileHashes(join(f.home, "agents")), transcriptBefore);
+    assert.deepEqual(transcriptState(), transcriptBefore);
     assert.deepEqual(temps(), beforeTemps);
 
     writer.exec("ROLLBACK; DROP TABLE transcript_events;");
-    const brokenSource = fileHashes(join(f.home, "agents"));
+    const brokenSource = transcriptState();
     const failed = await cli(f);
     assert.equal(failed.code, 1);
     assert.match(failed.error, /ERR_SQLITE_ERROR/);
-    assert.deepEqual(fileHashes(join(f.home, "agents")), brokenSource);
+    assert.deepEqual(transcriptState(), brokenSource);
     assert.deepEqual(temps(), beforeTemps);
   } finally {
     writer.close();
   }
 });
+
+test("a locked WAL transcript reports how to retry and removes the snapshot directory",
+  { skip: process.platform !== "win32" }, async () => {
+    const memory = row("A synthetic transcript with an exclusive SQLite lock.");
+    const f = await setup([memory], []);
+    const writer = new DatabaseSync(f.transcriptPath);
+    try {
+      writer.exec("PRAGMA locking_mode = EXCLUSIVE; PRAGMA journal_mode = WAL;");
+      writer.prepare("INSERT INTO transcript_events VALUES (?, ?, ?, ?, ?, ?, ?)").run(...event(memory.text));
+      assert.ok(statSync(f.transcriptPath + "-wal").size > 32);
+      const temps = () => readdirSync(tmpdir()).filter((name) => name.startsWith("group-speaker-transcript-")).sort();
+      const beforeTemps = temps();
+      const result = await cli(f);
+      assert.equal(result.code, 1, result.out);
+      assert.match(result.error, /Transkript ist gesperrt.*Gateway stoppen oder Transkript checkpointen/);
+      assert.deepEqual(temps(), beforeTemps);
+    } finally {
+      writer.close();
+    }
+  });
 
 test("apply is guarded, writes whole chunks and leaves roles, history and audit intact on retry", async () => {
   const turn = randomUUID();

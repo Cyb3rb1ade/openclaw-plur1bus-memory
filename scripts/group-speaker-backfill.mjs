@@ -260,23 +260,46 @@ function openImmutableTranscript(path) {
   return new sqlite.DatabaseSync(uri, { readOnly: true });
 }
 
+async function backupTranscript(path, snapshot) {
+  writeFileSync(snapshot, "", { flag: "wx", mode: 0o600 });
+  const source = new sqlite.DatabaseSync(path, { readOnly: true, timeout: 0 });
+  try {
+    // Take the read lock up front so a busy source fails here and writes
+    // from another connection cannot restart the backup.
+    source.exec("BEGIN");
+    const dataVersion = source.prepare("PRAGMA data_version");
+    const before = dataVersion.get().data_version;
+    await sqlite.backup(source, snapshot);
+    source.exec("ROLLBACK");
+    return dataVersion.get().data_version === before;
+  } finally {
+    source.close();
+  }
+}
+
 async function withWalSnapshot(path, wal, agentId, read) {
   if (typeof sqlite.backup !== "function") {
     throw new BackfillError(`transcript for ${agentId} has WAL data; use Node with node:sqlite.backup, or stop the gateway and use a checkpointed transcript`);
   }
+  const useLiveSource = process.platform === "win32";
+  if (useLiveSource) resolveInside(dirname(path), `${basename(path)}-shm`);
   const root = tmpdir();
   const dir = mkdtempSync(resolveInside(root, "group-speaker-transcript-"));
   try {
     const stage = resolveInside(dir, "source.sqlite");
     const stageWal = resolveInside(dir, "source.sqlite-wal");
-    const snapshot = resolveInside(dir, "snapshot.sqlite");
-    // Opening the live WAL with SQLite, even read-only, can update its SHM.
-    // Stage both files under a stable stamp and let SQLite recover committed
-    // frames and back up the staged database using its own transaction rules.
+    let snapshot = resolveInside(dir, "snapshot.sqlite");
     let stable = false;
     for (let attempt = 0; attempt < 3 && !stable; attempt++) {
-      const before = transcriptStamp(path, wal);
+      const before = useLiveSource ? null : transcriptStamp(path, wal);
       try {
+        if (useLiveSource) {
+          // Windows enforces SQLite's file locks during raw reads.
+          snapshot = resolveInside(dir, `snapshot-${attempt}.sqlite`);
+          stable = await backupTranscript(path, snapshot);
+          continue;
+        }
+        // Stage DB and WAL so SQLite cannot update the live SHM.
         await pipeline(createReadStream(path), createWriteStream(stage, { mode: 0o600 }));
         if (before.hasWal) {
           await pipeline(createReadStream(wal), createWriteStream(stageWal, { mode: 0o600 }));
@@ -284,19 +307,21 @@ async function withWalSnapshot(path, wal, agentId, read) {
           rmSync(stageWal, { force: true });
         }
       } catch (error) {
+        if (useLiveSource) {
+          const sqliteCode = error.errcode & 0xff; // SQLITE_BUSY / SQLITE_LOCKED, including extended codes.
+          if (sqliteCode === 5 || sqliteCode === 6 || error.code === "EBUSY" || error.code === "EPERM") continue;
+          throw error;
+        }
         if (error.code !== "ENOENT" || transcriptStamp(path, wal).key === before.key) throw error;
         continue;
       }
       stable = transcriptStamp(path, wal).key === before.key;
     }
-    if (!stable) throw new BackfillError(`transcript for ${agentId} kept changing during WAL snapshot; retry or use a checkpointed transcript`);
-    writeFileSync(snapshot, "", { flag: "wx", mode: 0o600 });
-    const source = new sqlite.DatabaseSync(stage, { readOnly: true });
-    try {
-      await sqlite.backup(source, snapshot);
-    } finally {
-      source.close();
+    if (!stable && useLiveSource) {
+      throw new BackfillError(`Transkript ist gesperrt oder ändert sich (${agentId}). Gateway stoppen oder Transkript checkpointen.`);
     }
+    if (!stable) throw new BackfillError(`transcript for ${agentId} kept changing during WAL snapshot; retry or use a checkpointed transcript`);
+    if (!useLiveSource) await backupTranscript(stage, snapshot);
     const db = openImmutableTranscript(snapshot);
     try {
       return read(db);

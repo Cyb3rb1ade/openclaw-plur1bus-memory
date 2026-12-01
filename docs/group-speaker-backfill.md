@@ -27,19 +27,23 @@ ihn wie die anderen Wartungsskripte aus `openclaw.json` auf. Die Quelle pro
 Agent ist `<agents-dir>/<id>/agent/openclaw-agent.sqlite`. `--all` wählt
 ausdrücklich alle Agententabellen unter dem Schreibpfad.
 
-Der Trockenlauf ändert den Bestand nicht und ruft keinen Embedding-Dienst
-auf. Liegen WAL-Daten vor, kopiert das Skript die Transkript-DB und das WAL
-in ein temporäres Verzeichnis mit Modus `0700`. Es prüft, ob beide Dateien
-während des Kopierens unverändert blieben, und liest eine mit
-`node:sqlite.backup` erstellte Momentaufnahme der bestätigten Transaktionen.
-Die Kopien haben Modus `0600` und werden nach dem Lesen auch bei einem
-Fehler entfernt. SQLite öffnet dabei nur die Kopie, sodass DB, WAL und SHM
-der Quelle unverändert bleiben. Das gilt auch beim Anwenden.
+Der Trockenlauf ändert den Speicherbestand nicht und ruft keinen
+Embedding-Dienst auf. Bei WAL-Daten liest das Skript eine mit
+`node:sqlite.backup` erstellte Momentaufnahme bestätigter Transaktionen.
+Unter Linux und macOS öffnet SQLite dazu Kopien von Transkript-DB und WAL.
+So bleiben DB, WAL und SHM der Quelle unverändert. Unter Windows öffnet
+SQLite die Quelle schreibgeschützt und verwendet seine eigenen Dateisperren.
+Dabei kann SQLite Lesemarken in der SHM-Datei ändern. Die temporären
+Dateien haben unter Unix Modus `0600`, ihr Verzeichnis `0700`. Sie werden
+auch bei einem Fehler entfernt. Das gilt auch beim Anwenden.
 
 Fehlt `node:sqlite.backup`, eine Node-Version mit dieser Schnittstelle
 verwenden oder den Gateway stoppen und ein checkpointetes Transkript
-bereitstellen. Ändert sich die Quelle bei allen Kopierversuchen, kann der
-Lauf wiederholt oder mit einem checkpointeten Transkript ausgeführt werden.
+bereitstellen. Das Skript versucht es höchstens dreimal. Unter Linux und
+macOS prüft es die Dateimetadaten. Unter Windows prüft es, ob eine andere
+SQLite-Verbindung während des Backups Änderungen bestätigt hat. Bleibt das
+Transkript gesperrt oder ändert es sich weiterhin, den Gateway stoppen oder
+das Transkript checkpointen.
 
 `--json` meldet je Agent und Rolle `eligible.byEvent` für Gruppenbelege aus
 dem Ereignis und `eligible.bySession` für Belege aus der Sitzungszuordnung.
