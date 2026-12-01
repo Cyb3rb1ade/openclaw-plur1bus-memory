@@ -22,6 +22,10 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 - **Testlauf legt den CI-Runner nicht mehr lahm.** `tests/group-speaker-backfill-fts.test.js` durchsuchte absichtlich den Volltext-Index, den ein Teilschema-Merge in LanceDB 0.26.2 beschädigt zurücklässt. Auf einem Teil der GitHub-Maschinen belegte diese Abfrage binnen Sekunden den gesamten Speicher; der Release-Workflow für v7.21.13 verlor dadurch dreimal seinen Runner. Die Suite prüft weiter den Vollzeilen-Merge, den der Nachtrag verwendet. Der bekannte Fehlerfall läuft nur noch mit `PLUR1BUS_TEST_LANCE_PARTIAL_MERGE=1`.
 
+### Sicherheit
+
+- **`ws` 8.23.1.** Ein Override schließt GHSA-37g9-w4hg-h9qr (Speichererschöpfung über automatische Pong-Antworten, betroffen 8.0.0 bis 8.22.2). `ws` ist optionale Peer-Abhängigkeit von `openai`. `npm audit --omit=dev` meldet wieder 0 Befunde.
+
 ## [7.21.14] — 2026-12-01
 
 ### Hinzugefügt
