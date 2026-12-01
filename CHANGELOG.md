@@ -7,6 +7,26 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.21.16] — 2026-12-01
+
+### Hinzugefügt
+
+- **Bestands-Nachtrag für die Verkettung.** Der stündliche Scan kann auch Erinnerungen vor seiner Wassermarke prüfen, beginnend mit den jüngsten Bestandszeilen. Der Nachtrag ist ab Werk aus. Er nutzt nach dem laufenden Scan ein eigenes Budget und speichert Fortschritt und Urteile im Sidecar. `/state` und das Dashboard zeigen den Fortschritt pro Agent.
+- **Trockenlauf und getrennte Stichproben.** `scripts/supersession-backfill.mjs` schätzt Aufrufe und Laufzeit ohne Modell. Der Urteilsbericht kann laufenden Scan und Bestands-Nachtrag einzeln auswerten. [Konfiguration und Ablauf](docs/supersession.md#bestands-nachtrag)
+- **Sitzungsschlüssel im Altbestand.** `scripts/session-key-backfill.mjs` ergänzt belegte Chat-Schlüssel aus den Host-Daten und macht diese Zeilen für die Verkettung erreichbar. Der Abruf gewichtet sie nach ihrem tatsächlichen Chat. Das Skript arbeitet im Trockenlauf, bis ein passender Snapshot vorliegt und der Gateway für `--apply` gestoppt ist. [Ablauf und Rückweg](docs/session-key-backfill.md)
+
+### Geändert
+
+- Der Reranker erhält Gruppen-Erinnerungen ohne den aus den Zeilen-Metadaten erzeugten Kopf (`reranker.groupHeader: "keep"` stellt das bisherige Verhalten wieder her), was im gepaarten GroupMemBench-Vergleich mit Kopf (711 Fragen, vier Domänen) insgesamt +1,5 Prozentpunkte (0,0 bis 3,0) brachte, bei Wissensänderungen +5,7 (1,3 bis 10,4), bei Zeitfragen +2,1 (−0,4 bis 4,9) und bei persönlichen Fragen −2,7 (−8,8 bis 2,0), bei denen gegenüber dem Speichern ohne Kopf ein Gewinn von +11,6 Punkten blieb.
+- **Bernhardines Sprachausgabe nachgezogen.** Die Fassung im Repo entspricht dem zweisprachigen Betrieb. Bei aktivem Vorlesen erzeugt Bernhardine je eine deutsche und eine polnische Sprachnachricht mit der gewählten ElevenLabs-Stimme. Beide Texte sind Pflicht.
+
+### Behoben
+
+- **Bestandsverkettung.** Der Nachtrag prüft passende Paare ab dem ersten Lauf und zählt die Zeilen beim Durchlaufen. Im Tagesverlauf werden Anteile freigegeben, die andere offene Nachträge in ihren verbleibenden Stundenläufen nicht mehr nutzen können. Das Nachtragsfenster ist konfigurierbar. Beide Scanpfade prüfen vor Modellaufrufen ihre Zeitreserve. Fristabbrüche lassen Paar und Wiederholung offen. Log, `/state` und Dashboard zählen Fehlversuche getrennt nach Ursache und Scanpfad.
+- **Sitzungsschlüssel im Altbestand.** Doppelte IDs bleiben unverändert und werden gezählt. Nach einem Schreibvorgang startet der Verkettungsnachtrag für den Agenten erneut und nutzt vorhandene Urteile weiter. Ein fehlgeschlagener Reset meldet nach Abschluss des Audits Exit-Code 3 und ist separat wiederholbar. Beide Offline-Nachträge warten bis zu 30 Sekunden auf den Deploy-Lock oder übernehmen die Sperrzusage des Aufrufers.
+- **Schutz für lokale TTS-Anpassungen.** Der Trockenlauf meldet abweichende Zieldateien, für die das Snapshot-Protokoll keine passende Installation belegt. `--apply` bricht vor dem ersten Schreibzugriff ab. Mit `--overwrite-local` werden die Dateien nach einem Backup ersetzt, mit `--keep-local` bleiben sie erhalten. Host-Bundles und Startskript werden anhand der erkannten Patchform geprüft.
+- **Reranking mit Gruppenkopf.** Besteht ein Dokument nur aus dem Gruppenkopf, erhält der Reranker den ursprünglichen Text.
+
 ## [7.21.15] — 2026-12-01
 
 ### Hinzugefügt

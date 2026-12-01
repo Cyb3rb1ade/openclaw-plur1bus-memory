@@ -2,7 +2,7 @@
   "id": "memory-lancedb-namespaced",
   "name": "PLUR1BUS Memory: Make your agent yours",
   "description": "PLUR1BUS neo-arch cognitive memory augment with per-agent LanceDB memory, OpenClaw-native turn journal, provenance, curation, recall, emotion-aware retrieval, ACL-scoped access, temporal reasoning, and meta-cognition.",
-  "version": "7.21.15",
+  "version": "7.21.16",
   "kind": "memory",
   "controlUi": {
     "entry": "dist/control-ui/jev-key/index.js"
@@ -1336,6 +1336,14 @@
             "minimum": 0,
             "description": "Cohere only (default 1400 when unset): each document sent to the reranker is cut to this many characters (minus whatever the query uses beyond 400 characters, never below 300), so query plus document stay under the 500 tokens Cohere bills as one document. Only the text sent to Cohere is cut; recall output and the local fallback see the full text. 0 = no cut; 1–99 count as 100."
           },
+          "groupHeader": {
+            "type": "string",
+            "enum": [
+              "strip",
+              "keep"
+            ],
+            "description": "Group header in recall documents sent to any reranker. The default strip removes a header that matches the row attribution before truncation. Use keep to send the header as before."
+          },
           "candidates": {
             "type": "number"
           },
@@ -2060,6 +2068,52 @@
                 "minimum": 100,
                 "maximum": 300000,
                 "default": 240000
+              },
+              "backfill": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Optional oldest-history coverage, newest first. Uses its own budget after the regular scan. Disabled unless explicitly enabled.",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "maxCallsPerDay": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1000
+                  },
+                  "maxCallsPerRun": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100
+                  },
+                  "maxMsPerRun": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 150000,
+                    "description": "Backfill time window in milliseconds. Defaults to 30000 and is capped at half of jobTimeoutMs and the remaining job time."
+                  },
+                  "minSimilarity": {
+                    "type": "number",
+                    "minimum": 0.01,
+                    "maximum": 1
+                  },
+                  "maxSimilarity": {
+                    "type": "number",
+                    "minimum": 0.01,
+                    "maximum": 1
+                  },
+                  "maxPairsPerRow": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 20
+                  },
+                  "maxAgeDays": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 36500
+                  }
+                }
               }
             }
           },

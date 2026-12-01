@@ -247,6 +247,8 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       [afterSchema.properties.recall, "lexicalArm"],
       [afterSchema.properties.recall, "supersession"],
       [afterSchema, "captureGroupSpeakerContext"],
+      // 7.21.16: group headers are stripped at runtime unless configured to stay.
+      [afterSchema.properties.reranker, "groupHeader"],
     ]) {
       assert.ok(Object.hasOwn(node.properties, key), key);
       delete node.properties[key];

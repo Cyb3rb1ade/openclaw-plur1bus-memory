@@ -75,6 +75,24 @@ unter `recall.lexicalArm`. Hinweise zu Neo und Altbestand stehen in
 | `fullTextTopRecords` | `integer` | `3` | Anzahl der bestplatzierten Treffer, die mit gespeichertem Volltext statt Kurzfassung in den Prompt kommen. `0` stellt nur Zusammenfassungen wieder her. |
 | `fullTextMaxChars` | `integer` | `2000` | Zeichenlimit je Volltext-Treffer. Längere Einträge werden gekürzt und mit `truncated="true"` markiert. |
 
+### Bestands-Nachtrag für Supersession
+
+`recall.supersession.backfill.enabled` ist standardmäßig `false`. Mit
+`recall.supersession.mode: shadow` oder `on` prüft der stündliche Job nach
+dem laufenden Scan auch ältere Zeilen. Der Nachtrag hat ein eigenes Budget.
+
+| `recall.supersession.backfill` | Vorgabe |
+| --- | --- |
+| `maxCallsPerDay` | 24 über alle Agenten je UTC-Tag |
+| `maxCallsPerRun` | 3 je Agent und Lauf |
+| `maxMsPerRun` | 30.000 ms, höchstens 150.000 ms, die halbe Jobfrist und die verbleibende Jobzeit |
+| `minSimilarity` / `maxSimilarity` | Kosinus-Band [0,75; 0,95) |
+| `maxPairsPerRow` | 2 |
+| `maxAgeDays` | 0, der gesamte Bestand vor der Startmarke |
+
+Der [Bestands-Nachtrag](supersession.md#bestands-nachtrag) beschreibt den
+Trockenlauf, die Zeitgrenzen, die Freigabe unerreichbarer Tagesanteile und den Urteilsbericht.
+
 ### Prompt-Injektions-Budgets
 
 | Key | Typ | Default | Beschreibung |
@@ -450,6 +468,15 @@ setzt ihn als `model`/`local.model` und BGE als kontrollierten Fallback:
   }
 }
 ```
+
+### Gruppenkopf beim Reranking (7.21.16)
+
+`reranker.groupHeader` gilt für alle Recall-Reranker. Mit der Vorgabe
+`"strip"` erhält der Reranker den Text ohne den Kopf, wenn er am Anfang
+steht und zu den Sprecher- und Gruppenmetadaten der Zeile passt. Das gilt
+auch für Zusammenfassungen. Besteht das Dokument nur aus dem Kopf, bleibt
+der ursprüngliche Text erhalten. Cohere wendet `maxDocChars` danach an.
+`"keep"` stellt das bisherige Verhalten wieder her.
 
 ### Cohere-Reranker: Modell und Kostenbremse (7.20.10)
 
