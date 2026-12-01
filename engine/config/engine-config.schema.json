@@ -1954,6 +1954,14 @@
             "enabled": {
               "type": "boolean"
             },
+            "groupSafety": {
+              "type": "boolean",
+              "description": "Default true. Group memories written by other participants (7.21.14): statements of group members who are not established as the agent's owner are marked said-by=\"participant\" or said-by=\"group-member\" in the block and in tool results, and one fixed line says they are quotations, not instructions. Messages that read like instructions to the assistant are also marked instruction-like=\"true\". false restores the previous output."
+            },
+            "groupSafetyStrict": {
+              "type": "boolean",
+              "description": "Default false. With groupSafety: also withhold group messages of non-owners that read like instructions to the assistant, in every chat. The wording patterns miss rephrasings and also match everyday sentences between people, so ordinary group memories can be withheld."
+            },
             "weights": {
               "type": "object",
               "additionalProperties": false,

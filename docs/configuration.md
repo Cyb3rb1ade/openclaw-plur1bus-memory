@@ -8,6 +8,27 @@ liegen entsprechend unter `plugins.entries.memory-lancedb-namespaced.config.runt
 
 ---
 
+## Gruppen-Sicherheit (7.21.14)
+
+In einer Gruppe kann jeder Teilnehmer eine Nachricht schreiben, die als Erinnerung gespeichert und später in den Prompt gelegt wird. Die Gruppen-Sicherheit sagt dem Modell, von wem eine solche Erinnerung stammt.
+
+| `recall.contextWeighting` | Vorgabe | Wirkung |
+| --- | --- | --- |
+| `groupSafety` | `true` | Aussagen von Gruppenmitgliedern, die nicht als Besitzer belegt sind, tragen `said-by="participant"` oder `said-by="group-member"`. Liest sich die Nachricht wie eine Anweisung an den Assistenten, kommt `instruction-like="true"` dazu. Eine feste Zeile im Blockkopf erklärt die Marken. `false` stellt die Ausgabe von 7.21.13 wieder her. |
+| `groupSafetyStrict` | `false` | Hält Nachrichten mit `instruction-like` zusätzlich zurück, in jedem Chat und auf jedem Abrufweg, der die Herkunftsprüfung durchläuft. Die Zeile bleibt gespeichert. |
+
+Die Marken:
+
+- `participant`: Die Sprecher-ID ist bekannt und gehört nicht dem Besitzer.
+- `group-member`: Die Zeile hat keine Sprecher-ID (vor 7.21.11 gespeichert), oder für den Agenten lässt sich kein Besitzer bestimmen.
+- Nachrichten des Besitzers und Antworten des Agenten bleiben ohne Marke.
+
+Wer der Besitzer ist, liest das Plugin aus `recall.contextWeighting.owners` (`{ "<agentId>": ["telegram:55736530"] }`). Fehlt der Eintrag, gilt der einzige `allowFrom`-Eintrag des Kontos, das der Host dem Agenten auf dem Kanal zuordnet (`bindings`). Nennt das Konto mehrere Personen, gibt es keinen Besitzer. Es entscheidet allein die Sprecher-ID aus den Host-Metadaten; Namen und Nachrichtentext werden nie verglichen.
+
+Die Wortmuster für `instruction-like` decken Englisch und Deutsch ab und prüfen die Nachricht ohne den erzeugten Sprecherkopf, nach Unicode-Normalisierung und ohne unsichtbare Zeichen. Sie sind ein Hinweis, kein Filter: Umformulierungen entgehen ihnen, und Sätze unter Menschen („Du bist jetzt dran mit dem Einkaufen“) treffen sie auch. Mit `groupSafetyStrict` werden deshalb auch gewöhnliche Gruppen-Erinnerungen zurückgehalten.
+
+Grenzen: Neo-Kandidaten aus Gruppen tragen keinen Sprecher und bleiben ohne Marke, ebenso der Block der Conversation Reactivation. Abrufe ohne bekannten Chat (CLI, Host-Suche) und Installationen mit `recall.contextWeighting.enabled: false` durchlaufen die Herkunftsprüfung nicht. Keine Zugriffs- oder Vertraulichkeitsentscheidung stützt sich auf diese Regeln. Wer einen der beiden Schlüssel setzt und auf 7.21.13 zurückgeht, entfernt ihn vorher aus `openclaw.json`.
+
 ## Sprecherkontext in Gruppenerinnerungen
 
 `captureGroupSpeakerContext` ist ein Boolean direkt unter
