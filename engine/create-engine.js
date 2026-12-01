@@ -22,6 +22,7 @@ import { dirname, join, resolve } from "node:path";
 import { MEMORY_ORIGINS, MEMORY_SCOPES, categorizeMemoryWithReason } from "../lib/categorize.js";
 import { computeMemoryImportance, shouldPromoteMemory } from "../lib/memory-fact-quality.js";
 import { hasMeaningfulDifference, isSafeDuplicate, validateMergedTextPreservesFacts } from "../lib/memory-merge-safety.js";
+import { groupSpeakerKey } from "../lib/group-speaker-context.js";
 import { featureModelOverrides } from "../lib/featureModels.js";
 import { createWorkspacePolicyStore } from "../lib/workspace-policy.js";
 import { createMemoryMaintenanceGate } from "../lib/memory-maintenance-gate.js";
@@ -2183,7 +2184,8 @@ export function createEngine(host, config, testOptions = {}) {
 
   function findSafeDuplicateForValidity(candidates, text, validityWindow) {
     return candidates.find((candidate) => (
-      isSafeDuplicate(candidate.entry.text, text)
+      !groupSpeakerKey(candidate.entry)
+      && isSafeDuplicate(candidate.entry.text, text)
       && stableValidTimeValue(candidate.entry.validFrom) === stableValidTimeValue(validityWindow.validFrom)
       && stableValidTimeValue(candidate.entry.validUntil) === stableValidTimeValue(validityWindow.validUntil)
     ));
@@ -2512,6 +2514,7 @@ export function createEngine(host, config, testOptions = {}) {
 
   function isExpectedMergeCandidate(entry, expectedEntry, candidateId, accessCtx) {
     if (!entry || entry.id !== candidateId || entry.text !== expectedEntry.text) return false;
+    if (groupSpeakerKey(entry)) return false;
     if (entry.status && entry.status !== "active") return false;
     if (!hasEquivalentEpistemicMetadata(entry, expectedEntry)) return false;
     if (stableValidTimeValue(entry.validFrom) !== stableValidTimeValue(expectedEntry.validFrom)) return false;

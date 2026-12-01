@@ -771,6 +771,13 @@
       "readAt": "construction",
       "x-tier": "advanced"
     },
+    "captureGroupSpeakerContext": {
+      "type": "boolean",
+      "default": true,
+      "readAt": "construction",
+      "x-tier": "advanced",
+      "description": "Store descriptive per-message speaker and group context in new group memories."
+    },
     "captureChunkingMode": {
       "type": "string",
       "enum": [

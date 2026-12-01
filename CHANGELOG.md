@@ -7,6 +7,15 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.21.11] — 2026-12-01
+
+Für den Rückweg auf 7.21.10 muss nach der Tabellenmigration der Snapshot von vor dem Upgrade zurückgespielt oder müssen die sechs neuen Spalten entfernt werden. [Rollback](docs/group-speaker-backfill.md#rollback)
+
+### Hinzugefügt
+
+- **Sprecher und Ort in neuen Gruppenerinnerungen.** Der Capture liest die Metadaten je Nachricht und speichert einen kurzen Kopf wie `Ada in „Build team“: …` auch in jedem Teilstück. Der Kopf bleibt bei der Embedding-Bereinigung erhalten und ist über den Volltextindex auf `text` auffindbar. Sechs leere Standardspalten halten Sprechername, Sprecher-ID, Sprecherart, Gruppentitel, Thread und Antwortbezug fest. Gleichlautende Aussagen verschiedener erkennbarer Sprecher bleiben getrennt. `captureGroupSpeakerContext` ist standardmäßig an. Der Bestand wird nicht nachgetragen, der Neo-Pfad bleibt beim bisherigen Format.
+- **Package-Version 7.21.11.**
+
 ## [7.21.10] — 2026-11-29
 
 **Volltextindex für neue Tabellen und gemeinsame Pools.** Keine neuen Konfigurationsschlüssel. Mit `recall.lexicalArm` auf `shadow` oder `on` legt die nächtliche Konsolidierung fehlende Indizes an (nur Indexdateien, Zeilen unverändert).

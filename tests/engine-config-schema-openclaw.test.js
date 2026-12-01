@@ -80,7 +80,7 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       assert.ok(!text.includes(word), `configSchema must not contain ${word}`);
     }
     for (const key of ENGINE_ONLY_ROOT_KEYS) assert.ok(!Object.hasOwn(manifest.configSchema, key), key);
-    assert.equal(Object.keys(manifest.configSchema.properties).length, 58);
+    assert.equal(Object.keys(manifest.configSchema.properties).length, 59);
   });
 
   it("adapter-only keys stay off the engine schema and on the OpenClaw manifest", () => {
@@ -245,6 +245,7 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       [afterSchema.properties.recall, "contextWeighting"],
       // Lexical (full-text) candidate arm, off by default, no schema defaults.
       [afterSchema.properties.recall, "lexicalArm"],
+      [afterSchema, "captureGroupSpeakerContext"],
     ]) {
       assert.ok(Object.hasOwn(node.properties, key), key);
       delete node.properties[key];
@@ -273,6 +274,9 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     assert.equal(afterHints["captureChunkingJev.apiKey"]?.sensitive, true);
     assert.equal(afterHints["captureChunkingJev.apiKey"]?.advanced, true);
     delete afterHints["captureChunkingJev.apiKey"];
+    assert.ok(!Object.hasOwn(before.uiHints, "captureGroupSpeakerContext"));
+    assert.ok(Object.hasOwn(afterHints, "captureGroupSpeakerContext"));
+    delete afterHints.captureGroupSpeakerContext;
     assert.deepStrictEqual(afterHints, before.uiHints);
     assert.deepStrictEqual(Object.keys(afterHints), Object.keys(before.uiHints));
     // Allow-list of cliCommands additions since 72b6697f (HM1-R5): exactly

@@ -8,6 +8,31 @@ liegen entsprechend unter `plugins.entries.memory-lancedb-namespaced.config.runt
 
 ---
 
+## Sprecherkontext in Gruppenerinnerungen
+
+`captureGroupSpeakerContext` ist ein Boolean direkt unter
+`plugins.entries.memory-lancedb-namespaced.config`. Die Vorgabe `true` ergänzt
+neu automatisch erfasste Gruppenerinnerungen um einen kurzen Kopf wie
+`Ada in „Build team“: …`. Der Kopf steht auch in jedem Teilstück und ist für
+Vektor- und Volltextsuche sichtbar. Den Anzeigenamen liefert die Nachricht
+selbst. Fehlt er, kann der Handle einspringen. Bei Antworten steht der Name
+des Agenten im Kopf. Fehlt der Gruppentitel oder die Themen-ID, übernimmt
+der Capture den jeweils neuesten Wert aus demselben Hook-Ereignis mit exakt
+passendem Sitzungsschlüssel. Nachrichten mit fremder Herkunft sind davon
+ausgenommen. IDs bleiben in den Spalten.
+Der eingebettete OpenClaw-Runner reicht vorhandene Nachrichtenmetadaten an den
+Hook weiter. Der CLI-Runner kann die auslösende Nachricht ohne diese Angaben
+übergeben. In diesem Fall bleibt der Nutzername leer.
+`embeddingTextMode` kennzeichnet die Bereinigung als `clean-v2-group` oder
+`clean-v2-group-nospeaker`. `raw-group` steht für ein wörtliches Embedding mit Kopf.
+
+`false` stellt für neue Captures das bisherige Verhalten wieder her. Bereits
+geschriebene Zeilen bleiben erhalten. Direktchats verwenden dieselbe
+Textaufbereitung wie bisher. Die Einstellung ändert keine Zugriffs- oder
+Vertraulichkeitsregeln. Der Volltext-Arm behält seine eigene Konfiguration
+unter `recall.lexicalArm`. Hinweise zu Neo und Altbestand stehen in
+[Gruppensprecher im Bestand](group-speaker-backfill.md).
+
 ## Recall-Pipeline
 
 | Key | Typ | Default | Beschreibung |

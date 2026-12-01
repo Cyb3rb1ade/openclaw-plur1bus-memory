@@ -2,7 +2,7 @@
   "id": "memory-lancedb-namespaced",
   "name": "PLUR1BUS Memory: Make your agent yours",
   "description": "PLUR1BUS neo-arch cognitive memory augment with per-agent LanceDB memory, OpenClaw-native turn journal, provenance, curation, recall, emotion-aware retrieval, ACL-scoped access, temporal reasoning, and meta-cognition.",
-  "version": "7.21.10",
+  "version": "7.21.11",
   "kind": "memory",
   "controlUi": {
     "entry": "dist/control-ui/jev-key/index.js"
@@ -190,6 +190,10 @@
     "autoCapture": {
       "label": "Automatic Capture",
       "help": "Capture durable memory from eligible conversations."
+    },
+    "captureGroupSpeakerContext": {
+      "label": "Group Speaker Context",
+      "help": "Add per-message speaker and group context to new group memories."
     },
     "autoRecall": {
       "label": "Automatic Recall",
@@ -964,6 +968,11 @@
         "type": "boolean",
         "default": true,
         "description": "Splits a captured message that contains several independent statements into separate memories with their own vectors, at structure (lists, headings, paragraphs) and, for long running text, at sentence boundaries; set it to false if store growth is a concern, because every extra row is processed again by the hourly emotion job, the importance job and cleanup."
+      },
+      "captureGroupSpeakerContext": {
+        "type": "boolean",
+        "default": true,
+        "description": "Store descriptive per-message speaker and group context in new group memories."
       },
       "captureChunkingMode": {
         "type": "string",

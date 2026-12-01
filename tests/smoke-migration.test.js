@@ -1,11 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { rm } from "node:fs/promises";
 
 import { MemoryDB } from "../index.js";
-import { makeTempDir } from "./helpers/temp-dir.js";
+import { forgetTempDir, makeTempDir } from "./helpers/temp-dir.js";
 
 let lancedb;
 try {
@@ -14,14 +12,28 @@ try {
   // LanceDB native bindings not available in this environment
 }
 
-const TEST_DB_PATH = makeTempDir("plur1bus-migration-smoke-");
 const VECTOR_DIM = 384;
 const TABLE_NAME = "memories";
 
+function makeMemoryDb(t, prefix) {
+  const dbPath = makeTempDir(prefix);
+  const memoryDb = new MemoryDB(dbPath, VECTOR_DIM);
+  t.after(async () => {
+    try {
+      await memoryDb.shutdown();
+    } finally {
+      await rm(dbPath, { recursive: true, force: true });
+      forgetTempDir(dbPath);
+    }
+  });
+  return memoryDb;
+}
+
 (lancedb ? describe : describe.skip)("Schema Migration Smoke", () => {
-  it("creates a v5.2.11-like table and migrates to v6", async () => {
+  it("creates a v5.2.11-like table and migrates to v6", async (t) => {
     // 1. Create v5.2.11-like table
-    const db = await lancedb.connect(TEST_DB_PATH);
+    const memoryDb = makeMemoryDb(t, "plur1bus-migration-smoke-");
+    const db = await lancedb.connect(memoryDb.dbPath);
     const oldData = [
       {
         id: "old-1",
@@ -32,11 +44,14 @@ const TABLE_NAME = "memories";
         createdAt: Date.now(),
       },
     ];
-    await db.createTable(TABLE_NAME, oldData, { mode: "overwrite" });
-    await db.close();
+    try {
+      const table = await db.createTable(TABLE_NAME, oldData, { mode: "overwrite" });
+      await table.close();
+    } finally {
+      await db.close();
+    }
 
     // 2. Initialize MemoryDB → triggers auto-migration
-    const memoryDb = new MemoryDB(TEST_DB_PATH, VECTOR_DIM);
     await memoryDb.init();
 
     // 3. Verify schema has all v6 columns
@@ -139,98 +154,34 @@ const TABLE_NAME = "memories";
     assert.strictEqual(oldRow.embeddingTextMode, "raw", "default embeddingTextMode = raw (Bestand: Vektor aus dem gespeicherten Text)");
     assert.strictEqual(oldRow.sensitivity, "", "default sensitivity = empty (Bestand: nicht eingestuft)");
     assert.strictEqual(oldRow.sensitivitySource, "", "default sensitivitySource = empty");
+    const speakerFields = ["speakerName", "speakerId", "speakerKind", "groupTitle", "threadId", "replyToId"];
+    for (const field of speakerFields) assert.equal(oldRow[field], "", `legacy ${field} must default to empty`);
 
     // 6. Verify idempotency: init() again should not throw
     await memoryDb.init();
     const rowsAfter = await memoryDb.table.query().toArray();
     assert.strictEqual(rowsAfter.length, 1, "row count still 1 after second init");
 
-    // 7. Store a new v6 memory (all columns required by LanceDB 2.0)
+    // 7. The normal store supplies defaults for callers with partial rows.
     const newId = "new-v6-1";
-    const now = Date.now();
-    await memoryDb.table.add([
-      {
-        id: newId,
-        text: "New v6 memory",
-        vector: new Float32Array(VECTOR_DIM).fill(0.2),
-        importance: 0.9,
-        category: "insight",
-        createdAt: now,
-        status: "active",
-        versionNumber: 1,
-        memoryStrength: 0.95,
-        emotionalDominant: "joy",
-        emotionalIntensity: 0.8,
-        summary: "",
-        origin: "dm",
-        mergedFrom: "[]",
-        expiresAt: 0,
-        agentId: "",
-        storedBy: "",
-        sourceTurnId: "",
-        sourceMessageRole: "",
-        sourceTimestamp: 0,
-        sourceUrl: "",
-        evidenceQuote: "",
-        scope: "agent-private",
-        ownerUserId: "",
-        type: "memory",
-        confirmed: false,
-        emotionalValence: "",
-        moodContextAtCapture: "",
-        emotionStatus: "final",
-        importanceStatus: "final",
-        replayCount: 0,
-        lastReplayed: 0,
-        retrievalCount: 0,
-        lastRetrievedAt: 0,
-        lastStrengthenedAt: 0,
-        lastDynamicsAt: 0,
-        halfLifeDays: 30,
-        memoryClass: "standard",
-        neverForget: 0,
-        coreMemoryScore: 0.0,
-        coreMemoryReason: "",
-        previousVersion: "",
-        supersededBy: "",
-        updateSource: "",
-        updateEvidence: "",
-        reconsolidationConfidence: 0.0,
-        versionCreatedAt: 0,
-        updatedAt: 0,
-        memoryKind: "memory",
-        reminderStatus: "",
-        remindAt: 0,
-        remindedAt: 0,
-        dispatchedAt: 0,
-        acknowledgedAt: 0,
-        cancelledAt: 0,
-        reminderKey: "",
-        dispatchCount: 0,
-        lastDispatchAttemptAt: 0,
-        nextDispatchAttemptAt: 0,
-        workspaceId: "",
-        workspaceKey: "",
-        epistemicStatus: "",
-        epistemicStatusUpdatedAt: 0,
-        epistemicStatusActor: "",
-        epistemicStatusReason: "",
-        previousEpistemicStatus: "",
-        validFrom: 0,
-        validUntil: 0,
-        chunkGroupId: "",
-        sessionKey: "",
-        embeddingTextMode: "raw",
-        sensitivity: "",
-        sensitivitySource: "",
-      },
-    ]);
+    await memoryDb.store({
+      id: newId,
+      text: "New v6 memory",
+      vector: new Float32Array(VECTOR_DIM).fill(0.2),
+      importance: 0.9,
+      category: "insight",
+      createdAt: Date.now(),
+      memoryStrength: 0.95,
+      emotionalDominant: "joy",
+      emotionalIntensity: 0.8,
+    });
 
     const allRows = await memoryDb.table.query().toArray();
     assert.strictEqual(allRows.length, 2, "should have 2 rows after insert");
     const newRow = allRows.find((r) => r.id === newId);
     assert.ok(newRow, "new row should exist");
     assert.strictEqual(newRow.emotionalDominant, "joy", "new row emotionalDominant set");
+    for (const field of speakerFields) assert.equal(newRow[field], "", `new direct row ${field} must default to empty`);
 
     // 8. Recall: search by text
     const recalled = await memoryDb.table.query().where("text LIKE '%Legacy%'").toArray();
@@ -264,9 +215,8 @@ const TABLE_NAME = "memories";
     assert.ok(rowAfterSecondInit.validUntil == knownValidUntil, "a further init() must not reset a previously-set validUntil back to 0");
   });
 
-  it("brand-new table persists all seven Phase 1/2 fields on the first store", async () => {
-    const freshDir = makeTempDir("plur1bus-migration-smoke-fresh-");
-    const memoryDb = new MemoryDB(freshDir, VECTOR_DIM);
+  it("brand-new table persists all seven Phase 1/2 fields on the first store", async (t) => {
+    const memoryDb = makeMemoryDb(t, "plur1bus-migration-smoke-fresh-");
 
     await memoryDb.init();
     const freshSchema = await memoryDb.table.schema();

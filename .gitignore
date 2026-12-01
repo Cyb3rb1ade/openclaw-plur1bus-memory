@@ -25,6 +25,7 @@ docs/**
 !docs/release-notes/**
 !docs/selftest.md
 !docs/configuration.md
+!docs/group-speaker-backfill.md
 !docs/compatibility-openclaw-2026.8.1-beta.3.md
 !docs/compatibility-openclaw.md
 !docs/engine-api.md

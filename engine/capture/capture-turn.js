@@ -40,7 +40,8 @@ import { isWorkspaceSubagent } from "../../lib/chat-model.js";
 import { normalizeMemorySessionKey } from "../../lib/query-echo.js";
 import { isContentFreeHostEnvelope } from "../../lib/recall-quality.js";
 import { prepareEmbeddingText } from "../../lib/embedding-text.js";
-import { trySafeWarn } from "../../lib/safe-logging.js";
+import { extractGroupSessionLocation, extractGroupSpeakerContext, groupSpeakerKey, groupSpeakerPrefix } from "../../lib/group-speaker-context.js";
+import { safeDebug, trySafeWarn } from "../../lib/safe-logging.js";
 import { appendDestructiveOpLog } from "../../lib/sql-safety.js";
 import { extractMediaOutputIds, stripMediaOutputIdToken } from "../../lib/speaker-segment-schema.js";
 import { enqueuePostTurnWork } from "../../lib/post-turn-queue.js";
@@ -466,12 +467,13 @@ export function createTurnCapture(ctx) {
           // Eingabe aus einer anderen Sitzung. Nur Kennzeichnung.
           const messageSource = isUser ? captureSourceFromProvenance(msg.provenance || msg.inputProvenance) : null;
 
+          const itemMeta = { role, messageSource, msg };
           if (typeof content === "string") {
             if (content && content.length > 20) {
               const sourceUrl = isUser ? extractUrl(content) : "";
               const cleaned = stripMediaOutputIdToken(content);
               extractMediaOutputIds(content).forEach((id) => mediaOutputIds.add(id));
-              items.push({ text: cleaned, role, isUserUrl: isUser && !!sourceUrl, sourceUrl, messageSource });
+              items.push({ ...itemMeta, text: cleaned, isUserUrl: isUser && !!sourceUrl, sourceUrl });
             }
             continue;
           }
@@ -484,7 +486,7 @@ export function createTurnCapture(ctx) {
                 const sourceUrl = isUser ? extractUrl(block.text) : "";
                 const cleaned = stripMediaOutputIdToken(block.text);
                 extractMediaOutputIds(block.text).forEach((id) => mediaOutputIds.add(id));
-                items.push({ text: cleaned, role, isUserUrl: isUser && !!sourceUrl, sourceUrl, messageSource });
+                items.push({ ...itemMeta, text: cleaned, isUserUrl: isUser && !!sourceUrl, sourceUrl });
                 continue;
               }
 
@@ -498,7 +500,7 @@ export function createTurnCapture(ctx) {
                   "]",
                 ].join("").trim();
                 if (stub.length > 20) {
-                  items.push({ text: stub, role, isUserUrl: true, sourceUrl: "", messageSource }); // Attachments wie URLs priorisieren
+                  items.push({ ...itemMeta, text: stub, isUserUrl: true, sourceUrl: "" }); // Attachments wie URLs priorisieren
                 }
               }
             }
@@ -551,24 +553,50 @@ export function createTurnCapture(ctx) {
         // Eine Nachricht mit eigener Herkunft (provenance) behält sie, wenn
         // der Zug sonst als dm gälte.
         const itemOrigin = (it) => (captureOrigin === "dm" && it?.messageSource ? it.messageSource : captureOrigin);
+        // 7.20.10: echter Sitzungsschlüssel des Hosts für den Session-Echo-Filter.
+        const captureSessionKey = normalizeMemorySessionKey(hookCtx?.sessionKey || event?.sessionKey);
+        const groupSpeakerEnabled = captureOrigin === "group" && cfg.captureGroupSpeakerContext !== false;
+        const sessionLocation = groupSpeakerEnabled ? extractGroupSessionLocation(event.messages, captureSessionKey) : null;
+        let speakerAgent;
+        const attributionByMessage = new Map();
+        const attribute = (it) => {
+          if (attributionByMessage.has(it.msg)) return attributionByMessage.get(it.msg);
+          if (it.role === "assistant" && !speakerAgent) {
+            speakerAgent = { id: hookCtx?.agentId || event?.agentId, name: hookCtx?.agentName };
+            try {
+              const agents = (host.runtime?.config?.current?.() || host.config?.())?.agents?.list;
+              if (!speakerAgent.name && Array.isArray(agents)) {
+                const agent = agents.find((entry) => entry?.id === speakerAgent.id);
+                speakerAgent.name = agent?.name || agent?.identity?.name;
+              }
+            } catch (error) {
+              safeDebug(host.logger, "auto-capture.group-speaker-agent", error);
+            }
+          }
+          const fields = extractGroupSpeakerContext(it.msg, speakerAgent, { sessionKey: captureSessionKey, sessionLocation });
+          const source = { ...fields, origin: captureOrigin, sourceMessageRole: it.role, sessionKey: captureSessionKey };
+          const attribution = { fields, speakerKey: groupSpeakerKey(source), prefix: groupSpeakerPrefix(source) };
+          attributionByMessage.set(it.msg, attribution);
+          return attribution;
+        };
 
         // Priorisierung: User-Nachrichten mit URLs zuerst (max 3), dann neueste (max 5)
         const userUrlItems = items.filter(it => it.isUserUrl);
         const seenTexts = new Set();
         const captureList = [];
         for (const it of [...userUrlItems.slice(-3), ...items.slice(-5)]) {
-          if (!seenTexts.has(it.text)) { seenTexts.add(it.text); captureList.push(it); }
+          const attribution = groupSpeakerEnabled ? attribute(it) : null;
+          const key = attribution ? JSON.stringify([attribution.speakerKey, it.text]) : it.text;
+          if (!seenTexts.has(key)) {
+            seenTexts.add(key);
+            captureList.push({ ...it, attribution });
+          }
           if (captureList.length >= 8) break;
         }
 
         let stored = 0;
         let skipped = 0;
         const captureTimestamp = Date.now();
-        // 7.20.10: Sitzung des Captures. Nur der echte Schlüssel des Hosts,
-        // kein sessionId-/runId-Ersatz: der Auto-Recall vergleicht mit
-        // ctx.sessionKey und lässt Treffer derselben Sitzung aus, die noch
-        // im Kontext stehen.
-        const captureSessionKey = normalizeMemorySessionKey(hookCtx?.sessionKey || event?.sessionKey);
 
         // Phase 1: Prepare texts (summarize/truncate) — alle parallel
         const textPrep = await Promise.all(captureList.map(async (it) => {
@@ -630,10 +658,12 @@ export function createTurnCapture(ctx) {
             host.logger.info(`memory-lancedb-namespaced: chunking split ${chunkPlan.split} of ${preppedOk.length} item(s) into ${chunkPlan.parts} part(s), ${chunkPlan.needsLlm} would need a model${decided} for agent=${agentId}`);
           }
         }
-        // 7.20.10: Vektor aus dem bereinigten Text (lib/embedding-text.js),
-        // gespeichert wird weiter p.text. Die Map ist nach Einbettungstext
-        // geschlüsselt; embeddingTextMode wandert in die Zeile.
-        const embedInputs = new Map(validPreps.map((p) => [p, prepareEmbeddingText(p.text, embeddingCleanTextCfg)]));
+        // Der Kopf kommt nach der Teilung vor jedes Stück. Die Einbettung
+        // bereinigt nur den Nachrichtentext und speichert ihren Modus mit.
+        const embedInputs = new Map(validPreps.map((p) => {
+          const prefix = p.it.attribution?.prefix || "";
+          return [p, prepareEmbeddingText(prefix + p.text, embeddingCleanTextCfg, Boolean(prefix))];
+        }));
         const textToVector = new Map();
         if (validPreps.length > 0 && typeof embeddings.embedBatch === "function") {
           const textsToEmbed = [...new Set(validPreps.map((p) => embedInputs.get(p).text))];
@@ -685,8 +715,11 @@ export function createTurnCapture(ctx) {
         const toStore = (await Promise.all(
           prepared.filter(p => p.ok).map(async (p) => {
             try {
-              const existing = await db.search(p.vector, 1, duplicateThreshold);
-              if (existing.length > 0) return null;
+              const existing = await db.search(p.vector, groupSpeakerEnabled ? 10 : 1, duplicateThreshold);
+              const isDuplicate = groupSpeakerEnabled
+                ? existing.some(({ entry }) => groupSpeakerKey(entry) === p.it.attribution?.speakerKey)
+                : existing.length > 0;
+              if (isDuplicate) return null;
               return p;
             } catch (err) {
               host.logger.warn(`memory-lancedb-namespaced: dedup-check failed: ${describeError(err)}`);
@@ -724,7 +757,8 @@ export function createTurnCapture(ctx) {
             // steht die Erinnerung in dieser Zeit ohnehin noch im
             // Kontextfenster.
             const importance = 0.5;
-            const summary = generateSummary(p.text, summaryMaxWords);
+            const prefix = p.it.attribution?.prefix || "";
+            const summary = prefix + generateSummary(p.text, summaryMaxWords);
             const evidenceQuote = p.it.text.slice(0, 200);
             const { emotion: captureEmotion, emotionStatus: captureEmotionStatus } = await classifyEmotionForStore(p.text, { agentId, signal, importance });
             throwIfCaptureAborted();
@@ -734,7 +768,7 @@ export function createTurnCapture(ctx) {
 
             const row = applyDynamicsDefaults({
               id: memoryId,
-              text: p.text,
+              text: prefix + p.text,
               summary,
               origin: itemOrigin(p.it),
               vector: p.vector,
@@ -749,6 +783,7 @@ export function createTurnCapture(ctx) {
               // Leer, wenn nicht aufgeteilt — die Recall-Seite faellt dann
               // auf sourceTurnId zurueck (lib/recall-pipeline.js).
               chunkGroupId: p.chunkGroupId || "",
+              ...p.it.attribution?.fields,
               sourceMessageRole: p.it.role || "",
               sessionKey: captureSessionKey,
               embeddingTextMode: p.embeddingTextMode || "raw",
