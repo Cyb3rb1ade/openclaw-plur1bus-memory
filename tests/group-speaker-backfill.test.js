@@ -473,7 +473,7 @@ test("dry run and apply read committed WAL data through a temporary snapshot", a
 });
 
 test("a locked WAL transcript reports how to retry and removes the snapshot directory",
-  { skip: process.platform !== "win32" }, async () => {
+  { skip: process.platform !== "win32" ? "exclusive file locks on an open SQLite database exist only on Windows" : false }, async () => {
     const memory = row("A synthetic transcript with an exclusive SQLite lock.");
     const f = await setup([memory], []);
     const writer = new DatabaseSync(f.transcriptPath);
