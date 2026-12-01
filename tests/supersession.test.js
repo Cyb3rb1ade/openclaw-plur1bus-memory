@@ -157,7 +157,7 @@ test("the manifest and engine runtime have the same guarded defaults", () => {
   assert.deepEqual(Object.fromEntries(Object.entries(schema.properties).map(([name, p]) => [name, p.default])), resolveSupersessionConfig());
   assert.equal(resolveSupersessionConfig().mode, "off");
   assert.equal(resolveSupersessionConfig({ mode: "bogus", timeoutMs: Infinity }).mode, "off");
-  assert.equal(resolveSupersessionConfig({ timeoutMs: Infinity }).timeoutMs, 50);
+  assert.equal(resolveSupersessionConfig({ timeoutMs: Infinity }).timeoutMs, 150);
 });
 
 test("Lance read adapter pages newer rows and ranks Arrow vectors without row writes", async (t) => {

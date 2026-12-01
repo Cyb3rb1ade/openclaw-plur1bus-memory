@@ -15,7 +15,7 @@ Die Modellwahl folgt der Hintergrund-Konfliktauflösung und verwendet den Zweck 
 | `mode` | `off` | `off` überspringt Scan und Recall-Zusatz. `shadow` aktiviert Modellurteile und zählt mögliche Änderungen im Recall. `on` gibt die Änderungen im Recall aus. |
 | `minConfidence` | 0,9 | Untergrenze für sichtbare ERSETZT-Kanten. |
 | `maxInserted` | 2 | Höchstens so viele zusätzliche Zeilen je Abruf. |
-| `timeoutMs` | 50 | Frist des Boosters, höchstens das verbleibende Recall-Budget. |
+| `timeoutMs` | 150 | Frist des Boosters, höchstens das verbleibende Recall-Budget. |
 | `maxCallsPerRun` | 20 | Harte Aufrufgrenze je Lauf. |
 | `maxCallsPerDay` | 100 | Harte Aufrufgrenze je UTC-Tag über alle Agenten derselben Speicherwurzel. |
 | `maxErrorRate` | 0,5 | Fehlerquote, oberhalb derer der Lauf nach mindestens drei Versuchen abbricht. |
