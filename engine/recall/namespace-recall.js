@@ -7,7 +7,7 @@
 
 import { applyContextWeighting } from "../../lib/recall-context.js";
 import { identityError, identityId, embedIdentityQueries, fuseIdentityResults } from "../../lib/providers/embedding-identity.js";
-import { applyAutoRecallPolicy, createAutoRecallPolicy, emitRetrievalLedger, mergeNamespaceRecallResults, namespaceTemporalFilterHit, runRecallPipeline } from "../../lib/recall-pipeline.js";
+import { applyAutoRecallPolicy, createAutoRecallPolicy, emitRetrievalLedger, mergeNamespaceRecallResults, namespaceTemporalFilterHit, rerankerDocumentText, runRecallPipeline } from "../../lib/recall-pipeline.js";
 import { applyRecallBudget, resolveRecallBudget } from "../../lib/recall-budget.js";
 import { createRecallDecisionTrace } from "../../lib/recall-decision-trace.js";
 import { createRecallPhaseTimer } from "../../lib/recall-phase-timer.js";
@@ -230,7 +230,8 @@ async function runMergedNamespaceRecall(
       const rerankSignal = AbortSignal.any([controller.signal, ...(baseParams.signal ? [baseParams.signal] : [])]);
       try {
         const original = merged.memories;
-        const ranking = await withTimeout(baseParams.reranker.rerank(baseParams.query, merged.memories.map(item => item.entry.text), merged.memories.length, { signal: rerankSignal }), remaining, "multi-identity rerank");
+        const docs = original.map(({ entry }) => rerankerDocumentText(entry, entry.text, baseParams.rerankerGroupHeader));
+        const ranking = await withTimeout(baseParams.reranker.rerank(baseParams.query, docs, original.length, { signal: rerankSignal }), remaining, "multi-identity rerank");
         const used = new Set();
         const ranked = ranking.filter(item => Number.isInteger(item.index) && item.index >= 0 && item.index < original.length && !used.has(item.index) && used.add(item.index)).map(item => original[item.index]);
         if (!used.size) throw new Error("reranker returned no valid indices");

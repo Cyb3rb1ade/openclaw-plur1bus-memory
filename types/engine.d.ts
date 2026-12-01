@@ -173,6 +173,8 @@ export interface RemoteRerankerConfig extends ProviderCredentialConfig {
   baseUrl?: string;
   protocol?: RerankProtocol;
   model?: string;
+  /** Group attribution header in recall documents sent to the reranker. Default "strip". */
+  groupHeader?: "strip" | "keep";
   candidates?: number;
   /** Own timer only when the caller passes no signal (the recall pipeline always does). Default 5000. */
   timeoutMs?: number;

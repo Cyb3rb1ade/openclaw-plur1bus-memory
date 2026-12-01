@@ -141,6 +141,7 @@ export function autoRecallParams(ctx, {
     candidateTopK,
     rerankerTimeoutMs: rerankerCfg.timeoutMs ?? 5000,
     rerankerFallbackOnError: rerankerCfg.fallbackOnError !== false,
+    rerankerGroupHeader: rerankerCfg.groupHeader,
     summaryMaxWords,
     querySummarizer,
     logger: host.logger,

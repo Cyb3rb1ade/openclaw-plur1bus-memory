@@ -137,6 +137,7 @@ export function registerMemoryCapability(internals, api) {
             candidateTopK,
             rerankerTimeoutMs: rerankerCfg.timeoutMs ?? 5000,
             rerankerFallbackOnError: rerankerCfg.fallbackOnError !== false,
+            rerankerGroupHeader: rerankerCfg.groupHeader,
             summaryMaxWords,
             logger: host.logger,
             agentId: forAgentId,
