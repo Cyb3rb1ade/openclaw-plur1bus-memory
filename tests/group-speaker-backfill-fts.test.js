@@ -70,10 +70,12 @@ test("LanceDB FTS matrix for partial and full schema merges", (t) => {
   for (const mode of ["partial", "full"]) {
     const dir = makeTempDir("group-speaker-fts-");
     const errorPath = join(dir, "query-error.txt");
-    const run = (...args) => {
+    // Steps that must succeed get a generous limit for slow runners. Only the
+    // searches against the known-bad partial index keep the short one.
+    const run = (timeout, ...args) => {
       try {
         return spawnSyncBounded(process.execPath, ["--input-type=module", "-e", driver, lanceUrl, lexicalUrl, ...args], {
-          cwd: dir, encoding: "utf8", timeout: 6_000,
+          cwd: dir, encoding: "utf8", timeout,
           env: { ...process.env, RUST_BACKTRACE: "0", TOKIO_WORKER_THREADS: "2", RAYON_NUM_THREADS: "2" },
         });
       } catch (error) {
@@ -82,7 +84,7 @@ test("LanceDB FTS matrix for partial and full schema merges", (t) => {
       }
     };
     const requireSuccess = (...args) => {
-      const result = run(...args);
+      const result = run(60_000, ...args);
       assert.equal(result.status, 0, `${mode} ${args.join(" ")}: ${result.signal ?? ""} ${result.stderr}`);
     };
     requireSuccess("write", mode);
@@ -94,7 +96,8 @@ test("LanceDB FTS matrix for partial and full schema merges", (t) => {
           // A separate child per query keeps the rest of the matrix running
           // even if Lance panics across the native boundary.
           rmSync(errorPath, { force: true });
-          const result = run("search", String(limit), term, String(count));
+          const mustPass = mode === "full" || stage === "rebuild";
+          const result = run(mustPass ? 60_000 : 6_000, "search", String(limit), term, String(count));
           const details = existsSync(errorPath) ? readFileSync(errorPath, "utf8") : result.stderr;
           const reason = [result.signal, ...details.trim().split("\n").filter(Boolean).slice(0, 3)].filter(Boolean).join(" ");
           outcomes.push(`${limit}/${term}=${result.status === 0 ? "OK" : reason || `exit ${result.status}`}`);
