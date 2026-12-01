@@ -2,15 +2,11 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
-  createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
-  renameSync, rmSync, statSync, writeFileSync,
+  existsSync, mkdirSync, readFileSync, renameSync,
 } from "node:fs";
-import { createRequire } from "node:module";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import * as sqlite from "node:sqlite";
-import { pipeline } from "node:stream/promises";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { zstdDecompressSync } from "node:zlib";
 
@@ -21,31 +17,31 @@ import { prepareEmbeddingText, resolveEmbeddingCleanTextConfig } from "../lib/em
 import {
   GROUP_SPEAKER_FIELDS, extractGroupSpeakerContext, groupSpeakerBody, groupSpeakerKey, groupSpeakerPrefix,
 } from "../lib/group-speaker-context.js";
-import { acquireJobLock, releaseJobLock } from "../lib/job-lock.js";
+import { releaseJobLock } from "../lib/job-lock.js";
 import { describeErrorForLog } from "../lib/safe-logging.js";
 import { resolvePromotionDbRoot } from "../lib/promoted-memory-reindex.js";
 import { identityId } from "../lib/providers/embedding-identity.js";
 import { normalizeMemorySessionKey } from "../lib/query-echo.js";
 import { chatContextFromSessionKey } from "../lib/recall-context.js";
-import { buildLexicalFtsIndex, LEXICAL_FTS_COLUMN } from "../lib/recall-lexical-arm.js";
 import { isRecallEntryLive } from "../lib/recall-pipeline.js";
 import { isContentFreeHostEnvelope } from "../lib/recall-quality.js";
 import { isInjectedContextText } from "../lib/neo-arch.js";
-import { compareStoreWithSnapshot, verifySnapshot } from "../lib/snapshot/store-snapshot.js";
 import { stripMediaOutputIdToken } from "../lib/speaker-segment-schema.js";
-import { appendDestructiveOpLog, isSafeAgentId, resolveInside, safeAgentId, safeUuid, safeUuidList } from "../lib/sql-safety.js";
+import { appendDestructiveOpLog, resolveInside, safeAgentId, safeUuid, safeUuidList } from "../lib/sql-safety.js";
 import { generateSummary } from "../lib/text-utils.js";
 import { defaultCreateEmbedder } from "./reembed-clean.mjs";
+import { HostSqliteSnapshotError, withHostSqliteSnapshot } from "./lib/host-sqlite-snapshot.mjs";
+import {
+  assertGatewayStopped, assertSnapshotMatches, BackfillError, checkSearchQueries, FTS_CHECK_LIMITS, maintainTable,
+  acquireMemoryBackfillDeployLock, acquireMemoryBackfillLock, mergeDataWithFullSchema, probeTerm, readConfig, selectAgents, verifiedSnapshotPath,
+} from "./lib/memory-backfill.mjs";
 import { detectGatewayRunning } from "./neo-origin-backfill.mjs";
 
 const SCRIPT = "group-speaker-backfill";
 const TABLE = "memories";
 const VERIFY_TABLE_FLAG = "--verify-table-queries";
-const FTS_CHECK_LIMITS = [30, 100];
 const RESTORE_INSTRUCTION = "Tabelle vor Gateway-Start aus dem Snapshot wiederherstellen";
 const execFileAsync = promisify(execFile);
-// Share the CommonJS Arrow constructors used by LanceDB's query results.
-const { RecordBatch, Struct, Table, makeData, vectorFromArray } = createRequire(import.meta.url)("apache-arrow");
 const ANCHOR_LENGTH = 40;
 const EXAMPLE_LIMIT = 5;
 const MAX_EVENT_BYTES = 32 * 1024 * 1024;
@@ -62,8 +58,6 @@ const USAGE = `node scripts/${SCRIPT}.mjs (--agent <id> | --all) [--json]
   [--window-minutes <n>] [--limit <n>] [--dry-run | --apply --snapshot <dir>]
   [--ambiguity-before-minutes <n>] [--ambiguity-after-minutes <n>]
   [--embedding-api-key-env <name>]`;
-
-class BackfillError extends Error {}
 
 function parseArgs(argv) {
   const options = { agents: [], windowMinutes: 20, ambiguityBeforeMinutes: 1440, ambiguityAfterMinutes: 20, limit: Infinity };
@@ -247,92 +241,6 @@ function transcriptEvent(event, record, agentId, maxChars, sessionGroups) {
   };
 }
 
-function transcriptStamp(path, wal) {
-  const walStat = statSync(wal, { bigint: true, throwIfNoEntry: false });
-  const mainStat = statSync(path, { bigint: true });
-  const stamp = (stat) => stat && [stat.ino, stat.dev, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
-  return { key: `${stamp(mainStat)}|${stamp(walStat)}`, hasWal: (walStat?.size ?? 0n) > 32n };
-}
-
-function openImmutableTranscript(path) {
-  const uri = pathToFileURL(path);
-  uri.searchParams.set("immutable", "1");
-  return new sqlite.DatabaseSync(uri, { readOnly: true });
-}
-
-async function backupTranscript(path, snapshot) {
-  writeFileSync(snapshot, "", { flag: "wx", mode: 0o600 });
-  const source = new sqlite.DatabaseSync(path, { readOnly: true, timeout: 0 });
-  try {
-    // Take the read lock up front so a busy source fails here and writes
-    // from another connection cannot restart the backup.
-    source.exec("BEGIN");
-    const dataVersion = source.prepare("PRAGMA data_version");
-    const before = dataVersion.get().data_version;
-    await sqlite.backup(source, snapshot);
-    source.exec("ROLLBACK");
-    return dataVersion.get().data_version === before;
-  } finally {
-    source.close();
-  }
-}
-
-async function withWalSnapshot(path, wal, agentId, read) {
-  if (typeof sqlite.backup !== "function") {
-    throw new BackfillError(`transcript for ${agentId} has WAL data; use Node with node:sqlite.backup, or stop the gateway and use a checkpointed transcript`);
-  }
-  const useLiveSource = process.platform === "win32";
-  if (useLiveSource) resolveInside(dirname(path), `${basename(path)}-shm`);
-  const root = tmpdir();
-  const dir = mkdtempSync(resolveInside(root, "group-speaker-transcript-"));
-  try {
-    const stage = resolveInside(dir, "source.sqlite");
-    const stageWal = resolveInside(dir, "source.sqlite-wal");
-    let snapshot = resolveInside(dir, "snapshot.sqlite");
-    let stable = false;
-    for (let attempt = 0; attempt < 3 && !stable; attempt++) {
-      const before = useLiveSource ? null : transcriptStamp(path, wal);
-      try {
-        if (useLiveSource) {
-          // Windows enforces SQLite's file locks during raw reads.
-          snapshot = resolveInside(dir, `snapshot-${attempt}.sqlite`);
-          stable = await backupTranscript(path, snapshot);
-          continue;
-        }
-        // Stage DB and WAL so SQLite cannot update the live SHM.
-        await pipeline(createReadStream(path), createWriteStream(stage, { mode: 0o600 }));
-        if (before.hasWal) {
-          await pipeline(createReadStream(wal), createWriteStream(stageWal, { mode: 0o600 }));
-        } else {
-          rmSync(stageWal, { force: true });
-        }
-      } catch (error) {
-        if (useLiveSource) {
-          const sqliteCode = error.errcode & 0xff; // SQLITE_BUSY / SQLITE_LOCKED, including extended codes.
-          if (sqliteCode === 5 || sqliteCode === 6 || error.code === "EBUSY" || error.code === "EPERM") continue;
-          throw error;
-        }
-        if (error.code !== "ENOENT" || transcriptStamp(path, wal).key === before.key) throw error;
-        continue;
-      }
-      stable = transcriptStamp(path, wal).key === before.key;
-    }
-    if (!stable && useLiveSource) {
-      throw new BackfillError(`Transkript ist gesperrt oder ändert sich (${agentId}). Gateway stoppen oder Transkript checkpointen.`);
-    }
-    if (!stable) throw new BackfillError(`transcript for ${agentId} kept changing during WAL snapshot; retry or use a checkpointed transcript`);
-    if (!useLiveSource) await backupTranscript(stage, snapshot);
-    const db = openImmutableTranscript(snapshot);
-    try {
-      return read(db);
-    } finally {
-      db.close();
-    }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
-
 function compareTranscriptEvents(a, b) {
   return b.time - a.time || a.ref.session.localeCompare(b.ref.session) || b.ref.seq - a.ref.seq;
 }
@@ -403,21 +311,10 @@ async function readTranscript(agentsDir, agentId, maxChars) {
   if (!existsSync(agentsDir)) return { stats: { ...stats, missing: true }, events: [] };
   const path = resolveInside(agentsDir, agentId, "agent", "openclaw-agent.sqlite");
   if (!existsSync(path)) return { stats: { ...stats, missing: true }, events: [] };
-  const wal = resolveInside(dirname(path), `${basename(path)}-wal`);
-  const before = transcriptStamp(path, wal);
-  if (before.hasWal) {
-    stats.readMode = "wal-backup";
-    return withWalSnapshot(path, wal, agentId, (db) => readTranscriptEvents(db, stats, agentId, maxChars));
-  }
-  stats.readMode = "immutable";
-  const db = openImmutableTranscript(path);
-  try {
-    const result = readTranscriptEvents(db, stats, agentId, maxChars);
-    if (transcriptStamp(path, wal).key !== before.key) throw new BackfillError(`transcript for ${agentId} changed while reading`);
-    return result;
-  } finally {
-    db.close();
-  }
+  return withHostSqliteSnapshot(path, agentId, (db, mode) => {
+    stats.readMode = mode;
+    return readTranscriptEvents(db, stats, agentId, maxChars);
+  }, { tempPrefix: "group-speaker-transcript-" });
 }
 
 function createTextMatcher(needle) {
@@ -638,54 +535,6 @@ function planRows(rows, events, agent, options) {
   return { counts, examples, selected };
 }
 
-function assertGatewayStopped(checkGateway) {
-  const state = checkGateway();
-  if (state?.running !== false || state.unreadable !== 0 || !["inactive", "failed"].includes(state.systemd)) {
-    throw new BackfillError("gateway is running or cannot be proved stopped (systemd and /proc); stop it before --apply");
-  }
-}
-
-function readConfig(home, apply) {
-  const path = resolveInside(home, "openclaw.json");
-  if (!apply && !existsSync(path)) return {};
-  try {
-    return JSON.parse(readFileSync(path, "utf8"));
-  } catch {
-    throw new BackfillError("openclaw.json is missing or unreadable");
-  }
-}
-
-function selectAgents(options) {
-  if (!options.all) return [...new Set(options.agents)];
-  return readdirSync(options.base, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && isSafeAgentId(entry.name) && !entry.name.startsWith("_"))
-    .map((entry) => safeAgentId(entry.name))
-    .filter((id) => existsSync(resolveInside(options.base, id, `${TABLE}.lance`)))
-    .sort();
-}
-
-async function verifiedSnapshotPath(options) {
-  const path = resolveInside(dirname(options.snapshot), basename(options.snapshot));
-  try {
-    await verifySnapshot({ dir: path });
-  } catch (error) {
-    throw new BackfillError(`snapshot verification failed (${describeErrorForLog(error)})`);
-  }
-  return path;
-}
-
-async function assertSnapshotMatches(options, path) {
-  try {
-    const match = await compareStoreWithSnapshot({
-      stateDir: options.home, baseDbPath: options.base, snapshotsDir: dirname(path), id: basename(path),
-    });
-    if (match.unchanged) return;
-  } catch (error) {
-    throw new BackfillError(`snapshot verification failed (${describeErrorForLog(error)})`);
-  }
-  throw new BackfillError("snapshot differs from the live store; take a fresh snapshot with the gateway stopped");
-}
-
 function rowAuditHash(row) {
   return sha256(JSON.stringify([row.text, row.summary, row.embeddingTextMode, ...GROUP_SPEAKER_FIELDS.map((field) => row[field])]));
 }
@@ -712,22 +561,6 @@ function finishAudit(pending, dir, file, runId, suffix = "") {
   return finalPath;
 }
 
-async function maintainTable(context) {
-  const { table, Index, checkGateway } = context;
-  assertGatewayStopped(checkGateway);
-  await table.optimize();
-  assertGatewayStopped(checkGateway);
-  const index = await buildLexicalFtsIndex(table, { Index });
-  if (!index.name) throw new BackfillError("full-text index could not be verified after maintenance");
-  return index.name;
-}
-
-function probeTerm(text) {
-  if (typeof text !== "string") return "";
-  // Match the simple tokenizer and its default 40-character token limit.
-  return text.match(/[\p{L}\p{N}]+/gu)?.find((term) => Array.from(term).length <= 40) || "";
-}
-
 async function checkTableQueries(agentDir, headId, bodyId) {
   const lance = await import("@lancedb/lancedb");
   const dir = resolveInside(dirname(agentDir), basename(agentDir));
@@ -746,21 +579,7 @@ async function checkTableQueries(agentDir, headId, bodyId) {
       if (!header || !head.text.startsWith(header) || terms.some((term) => !term)) {
         throw new BackfillError("sample row lacks a searchable heading or body");
       }
-      const rowCount = await table.countRows();
-      for (const limit of FTS_CHECK_LIMITS) {
-        for (const term of terms) {
-          const hits = await table.query().fullTextSearch(term, { columns: LEXICAL_FTS_COLUMN }).limit(limit).toArray();
-          if (!hits.length || hits.length > Math.min(limit, rowCount) || hits.some((hit) => typeof hit.text !== "string")) {
-            throw new BackfillError(`FTS returned invalid hits at limit ${limit}`);
-          }
-        }
-      }
-      const vector = Array.from(head.vector ?? []);
-      if (!vector.length || !vector.every(Number.isFinite)) throw new BackfillError("sample vector is missing or invalid");
-      const hits = await table.vectorSearch(vector).limit(5).toArray();
-      if (!hits.length || hits.some((hit) => !Number.isFinite(hit._distance))) {
-        throw new BackfillError("vector search returned no valid hits");
-      }
+      await checkSearchQueries(table, terms, head.vector);
     } finally {
       await table.close();
     }
@@ -865,31 +684,11 @@ async function embedUpdates(context, selected) {
   return updates;
 }
 
-async function mergeDataWithFullSchema(table, schema, updates) {
-  const patchedFields = new Set(UPDATE_FIELDS.filter((field) => field !== "id"));
-  const batches = [];
-  for (let i = 0; i < updates.length; i += 256) {
-    const patches = new Map(updates.slice(i, i + 256).map(({ patch }) => [patch.id, patch]));
-    const ids = safeUuidList([...patches.keys()], 256);
-    const originals = await table.query().where(`id IN (${ids})`).toArrow();
-    if (originals.numRows !== patches.size) throw new BackfillError("could not load all selected rows before merge");
-    for (const batch of originals.batches) {
-      const batchPatches = Array.from(batch.getChild("id"), (id) => patches.get(id));
-      // Reuse the Arrow data for untouched columns, including nested and
-      // 64-bit values. Partial-schema merges can break indexed FTS searches.
-      const children = schema.fields.map((field) => patchedFields.has(field.name)
-        ? vectorFromArray(batchPatches.map((patch) => patch[field.name]), field.type).data[0]
-        : batch.getChild(field.name).data[0]);
-      batches.push(new RecordBatch(schema, makeData({ type: new Struct(schema.fields), children })));
-    }
-  }
-  return new Table(schema, batches);
-}
-
 async function applyRows(context, selected, audit) {
   const { table, schema, version, checkGateway, embeddingModel } = context;
   const updates = await embedUpdates(context, selected);
-  const data = await mergeDataWithFullSchema(table, schema, updates);
+  const data = await mergeDataWithFullSchema(table, schema, updates.map(({ patch }) => patch),
+    UPDATE_FIELDS.filter((field) => field !== "id"));
   assertGatewayStopped(checkGateway);
   if (await table.version() !== version) throw new BackfillError("LanceDB table changed during planning; take a fresh snapshot and retry");
   const runId = randomUUID();
@@ -976,6 +775,7 @@ function printReport(stdout, report, json) {
     return;
   }
   stdout.write(`${report.mode}, ${report.windowMinutes} min, ambiguity -${report.ambiguityBeforeMinutes}/+${report.ambiguityAfterMinutes} min\n`);
+  if (report.deployLock) stdout.write(`Deploy lock ${JSON.stringify(report.deployLock)}\n`);
   for (const agent of report.agents) {
     stdout.write(`${agent.agent}: ${agent.rows} rows, ${agent.selected} selected, ${agent.written} written\n`);
     stdout.write(`  embedding model ${JSON.stringify(agent.embeddingModel)}, store identity ${agent.embeddingIdentityPresent ? "present" : "missing"}\n`);
@@ -1010,7 +810,7 @@ export async function runCli(argv, runtime = {}) {
     stderr.write(`${SCRIPT}: ${error instanceof BackfillError ? error.message : "invalid arguments"}\n${USAGE}\n`);
     return 2;
   }
-  let lock;
+  let lock, deployLock;
   try {
     if (options.apply) {
       assertGatewayStopped(checkGateway);
@@ -1028,12 +828,13 @@ export async function runCli(argv, runtime = {}) {
     let parent, dir;
     if (options.apply) {
       const snapshotPath = await verifiedSnapshotPath(options);
+      deployLock = acquireMemoryBackfillDeployLock(options.home);
       assertGatewayStopped(checkGateway);
       parent = dirname(options.base);
       dir = resolveInside(parent, ".adaptive-learning");
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       resolveInside(dir, "destructive-ops.jsonl");
-      lock = acquireJobLock(resolveInside(dir, `${SCRIPT}.${sha256(options.base).slice(0, 12)}.lock`), { staleMs: 60_000 });
+      lock = acquireMemoryBackfillLock(dir, sha256(options.base).slice(0, 12));
       await assertSnapshotMatches(options, snapshotPath);
     }
     const lance = await import("@lancedb/lancedb");
@@ -1049,13 +850,18 @@ export async function runCli(argv, runtime = {}) {
       options.limit -= result.selected;
     }
     report.limit = Number.isFinite(limit) ? limit : null;
+    if (deployLock) report.deployLock = deployLock.report;
     printReport(stdout, report, options.json);
     return 0;
   } catch (error) {
-    stderr.write(`${SCRIPT}: ${error instanceof BackfillError ? error.message : describeErrorForLog(error)}\n`);
+    stderr.write(`${SCRIPT}: ${error instanceof BackfillError || error instanceof HostSqliteSnapshotError ? error.message : describeErrorForLog(error)}\n`);
     return 1;
   } finally {
-    if (lock) releaseJobLock(lock);
+    try {
+      if (lock) releaseJobLock(lock);
+    } finally {
+      deployLock?.release?.();
+    }
   }
 }
 
@@ -1065,7 +871,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
     try {
       await checkTableQueries(...args);
     } catch (error) {
-      process.stderr.write(`${SCRIPT}: ${error instanceof BackfillError ? error.message : describeErrorForLog(error)}\n`);
+      process.stderr.write(`${SCRIPT}: ${error instanceof BackfillError || error instanceof HostSqliteSnapshotError ? error.message : describeErrorForLog(error)}\n`);
       process.exitCode = 1;
     }
   } else {
