@@ -18,6 +18,10 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 - **Längere Telegram-Sprachnachrichten.** Die Ausgabe verarbeitet bis zu 60.000 Zeichen je Sprachfassung. Über 2.000 Zeichen läuft ElevenLabs ohne Sprechregie. Bei kleineren Modellgrenzen werden die Audioteile erst nach erfolgreicher Erzeugung zusammengesetzt. Kürzungen meldet das Skript ohne den gesprochenen Text.
 
+### Behoben
+
+- **Testlauf legt den CI-Runner nicht mehr lahm.** `tests/group-speaker-backfill-fts.test.js` durchsuchte absichtlich den Volltext-Index, den ein Teilschema-Merge in LanceDB 0.26.2 beschädigt zurücklässt. Auf einem Teil der GitHub-Maschinen belegte diese Abfrage binnen Sekunden den gesamten Speicher; der Release-Workflow für v7.21.13 verlor dadurch dreimal seinen Runner. Die Suite prüft weiter den Vollzeilen-Merge, den der Nachtrag verwendet. Der bekannte Fehlerfall läuft nur noch mit `PLUR1BUS_TEST_LANCE_PARTIAL_MERGE=1`.
+
 ## [7.21.14] — 2026-12-01
 
 ### Hinzugefügt
