@@ -14,6 +14,10 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 - **Verkettung im Operator-Dashboard.** Die Recall-Karte bietet einen Fristregler von 10 bis 2.000 ms (Vorgabe 150 ms) und die Wahl zwischen `off`, `shadow` und `on`. Gespeicherte Änderungen wirken mit dem nächsten Laden des Plugins. Bis dahin zeigt die Karte den laufenden Wert und markiert die Änderung als `pending`.
 - **Nachschläge seit Gateway-Start.** Das Dashboard zeigt je Agent und insgesamt die Zahl der Nachschläge, ihre mittlere und längste Dauer, Timeouts mit Anteil sowie gekennzeichnete und eingefügte Erinnerungen. `/state` zeigt dieselben Kennzahlen für den aufrufenden Agenten.
 
+### Geändert
+
+- **Längere Telegram-Sprachnachrichten.** Die Ausgabe verarbeitet bis zu 60.000 Zeichen je Sprachfassung. Über 2.000 Zeichen läuft ElevenLabs ohne Sprechregie. Bei kleineren Modellgrenzen werden die Audioteile erst nach erfolgreicher Erzeugung zusammengesetzt. Kürzungen meldet das Skript ohne den gesprochenen Text.
+
 ## [7.21.14] — 2026-12-01
 
 ### Hinzugefügt

@@ -47,7 +47,7 @@ Die persönlichen Standardstimmen stehen oben. Die folgenden Aliase bleiben als 
 
 - Jede andere Stimme aus der ElevenLabs-Bibliothek: `el:<voice_id>`. Suchen: `/root/.openclaw/tools/elevenlabs-tts.py search <begriff> [male|female]`.
 - Modell für alle ElevenLabs-Stimmen: Standard `eleven_v4`. Anzeigen: `elevenlabs-tts.py models`, wechseln: `elevenlabs-tts.py set-model <id>` (z. B. `eleven_v3`, `eleven_flash_v2_5`). Nur auf ausdrücklichen Wunsch wechseln.
-- Kontingent: 40 000 Zeichen im Monat, Abfrage `elevenlabs-tts.py quota`. Je Antwort werden höchstens 2000 Zeichen vorgelesen.
+- Das aktuelle Kontingent zeigt `elevenlabs-tts.py quota`. Pro Sprachfassung werden bis zu 60.000 Zeichen vorgelesen.
 - Fällt ElevenLabs aus, wird kein Ersatzsprecher verwendet. Die Textantwort bleibt erhalten; der Fehler erscheint auf stderr. Piper bleibt nur für manuell gewählte alte Edge-Stimmen verfügbar.
 
 ## Commands
@@ -160,13 +160,14 @@ Pfad: `/root/.openclaw/workspace-bernhardine/skills/telegram-tts-toggle/bin/tts-
 
 ### Bilinguale Ausgabe
 
-`tts-bilingual.sh bernhardine "DEUTSCHER_TEXT" "POLNISCHER_TEXT"` erzeugt weiterhin zwei Audios, beide mit der gewählten ElevenLabs-Stimme Lucy. Gemischten Text in einer Audiodatei über `tts-auto.sh` ausgeben. Nur frische `OK_DE:`-/`OK_PL:`-Pfade anhängen; bei einem Teilfehler nur die tatsächlich erfolgreichen Pfade verwenden.
+`tts-bilingual.sh bernhardine --stdin` erzeugt weiterhin zwei Audios, beide mit der gewählten ElevenLabs-Stimme Lucy. Gemischten Text in einer Audiodatei über `tts-auto.sh` ausgeben. Nur frische `OK_DE:`-/`OK_PL:`-Pfade anhängen; bei einem Teilfehler nur die tatsächlich erfolgreichen Pfade verwenden.
 
 ### Auto-TTS nach jeder Telegram-Antwort
 
 **Schritt 1 — exec Tool-Call ausführen** (den Befehl selbst NICHT als Text schreiben, nur ausführen):
+Den Antworttext mit dem Schreibwerkzeug in einer temporären UTF-8-Datei ablegen. Im Befehl den Pfad dieser Datei einsetzen und sie nach dem Aufruf entfernen.
 ```bash
-/root/.openclaw/workspace-bernhardine/skills/telegram-tts-toggle/bin/tts-auto.sh bernhardine "ANTWORT_TEXT"
+/root/.openclaw/workspace-bernhardine/skills/telegram-tts-toggle/bin/tts-auto.sh bernhardine --stdin < 'PFAD_ZUR_TEXTDATEI'
 ```
 
 **Schritt 2 — MEDIA-Direktive in den Antworttext schreiben** (das hier IST Text, der ausgegeben werden muss):
@@ -203,7 +204,7 @@ MEDIA:/tmp/openclaw/tts-response-bernhardine.ogg
 
 - **Nur Telegram:** TTS funktioniert nur für Telegram-Nachrichten
 - **Text-Only:** Keine Bilder/Dateien/Code-Blöcke in Audio
-- **Max. Länge:** Antworten > 2000 Zeichen werden gekürzt
+- **Länge:** bis zu 60.000 Zeichen je Sprachfassung. Piper hat zusätzlich eine Bytegrenze. Kürzungen erscheinen auf stderr.
 - **Performance:** ~1s Generierungszeit pro 1s Audio
 
 ## Troubleshooting
@@ -235,7 +236,7 @@ openclaw doctor | grep Telegram
 
 ## Shared speech preparation
 
-Continue calling `tts-auto.sh <agent-id> "<final response>"`; Bernhardine uses one `tts-bilingual.sh bernhardine "<German>" "<Polish>"` invocation for separate language files. Always pass the exact agent ID. These wrappers preserve the configured speaker, model, toggles, and `OK:` / `OK_DE:` / `OK_PL:` contracts.
+Den fertigen Antworttext per stdin an `tts-auto.sh <agent-id> --stdin` übergeben. Die Ausgabe beginnt bei Erfolg mit `OK:`. Für zwei Sprachfassungen nimmt `tts-bilingual.sh bernhardine --stdin` eine per stdin umgeleitete UTF-8-Datei mit einem JSON-Array aus den Einträgen `{"id":"de","text":"…"}` und `{"id":"pl","text":"…"}` entgegen. Die erfolgreichen Dateien stehen hinter `OK_DE:` und `OK_PL:`.
 
 The ElevenLabs path prepares final visible words once, capped at 2,000 Unicode code points including the ellipsis. Do not add provider tags or bracketed stage directions to the response. Raw directives cause a text-only result. Do not clip or add punctuation after preparation, and do not invoke the provider directly.
 

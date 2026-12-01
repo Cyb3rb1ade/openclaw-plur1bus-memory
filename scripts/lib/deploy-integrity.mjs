@@ -183,6 +183,7 @@ export const DEPLOY_FILES = [
   "scripts/telegramTts/main/bin/tts-reply.sh",
   "scripts/telegramTts/patch-exec-speech-context.mjs",
   "scripts/telegramTts/speech-bridge.py",
+  "scripts/telegramTts/tts-limits.sh",
 
   "lib/recall-comparison.js",
   "scripts/compare-recall.mjs",
