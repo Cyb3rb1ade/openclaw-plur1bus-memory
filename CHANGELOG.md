@@ -7,6 +7,22 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.21.12] — 2026-12-01
+
+### Hinzugefügt
+
+- **Nachtrag für Gruppenerinnerungen.** `scripts/group-speaker-backfill.mjs` gleicht alte LanceDB-Zeilen mit den SQLite-Transkripten ab und ergänzt belegte Sprecher und Gruppen. Der Trockenlauf zählt die Treffer und Auslassungen. Beim Anwenden schützen ein passender Snapshot und der gestoppte Gateway den Bestand. Das Skript bettet die geänderten Texte neu ein, schreibt Teilstücke zusammen und aktualisiert den Volltextindex. [Ablauf und Rückweg](docs/group-speaker-backfill.md)
+
+### Behoben
+
+- Ein Doppelpunkt im Nachrichtentext wird ohne erkennbaren Capture-Kopf nicht mehr als Kopfende behandelt.
+- Der ältere Korrekturpfad übernimmt den Gruppenkopf in Text und Summary und berechnet den Vektor im passenden Modus. Der Write-Guard prüft beim Ändern einer Erinnerung auch den Textkörper.
+- **Package-Version 7.21.12.**
+
+### Dokumentation
+
+- README rewritten as a project front page; version history moved to [docs/release-history.md](docs/release-history.md).
+
 ## [7.21.11] — 2026-12-01
 
 Für den Rückweg auf 7.21.10 muss nach der Tabellenmigration der Snapshot von vor dem Upgrade zurückgespielt oder müssen die sechs neuen Spalten entfernt werden. [Rollback](docs/group-speaker-backfill.md#rollback)
@@ -3554,7 +3570,7 @@ Stapeln folgen als eigene Schritte, in dieser Reihenfolge.
 ### Geändert
 
 - **Jina v5 Text Nano ist die Vorgabe bei Neuinstallation.** Nach dem
-  Labortest (README, „Choosing embedding and reranking models“) bieten
+  [Labortest](docs/release-history.md#choosing-embedding-and-reranking-models) bieten
   Provider-Wizard und Shell-Installer `jinaai/jina-embeddings-v5-text-nano-retrieval`
   als Option 1 und Vorgabe an; OpenAI ist Option 2, E5 der schlüssellose
   Notnagel, Jina v3 bleibt für Bestandsinstallationen wählbar. Der Wizard
@@ -3611,14 +3627,14 @@ Stapeln folgen als eigene Schritte, in dieser Reihenfolge.
   Shell-Installer bieten `woxpas-ai/bge-reranker-v2-m3-onnx` als Option 1 und
   Vorgabe an, Cohere ist Option 2, Jina v2 bleibt unter den erweiterten
   Optionen. Die Auswahl läuft über den Schlüssel der Option, nicht über die
-  Position. Begründung in der README unter „Choosing embedding and reranking
-  models“: Auf den mehrsprachigen Benchmarks, die für Memory-Karten zählen,
+  Position. Die [Modellvergleiche](docs/release-history.md#choosing-embedding-and-reranking-models)
+  zeigen den Grund. Auf den mehrsprachigen Benchmarks, die für Memory-Karten zählen,
   liegt BGE vorn oder gleichauf (MIRACL 69,32 gegen 63,65) und braucht keine
   Lizenzzustimmung. Für bestehende Konfigurationen ändert sich nichts, der
   Laufzeit-Default war schon BGE.
 - **Doku nachgezogen.** `docs/configuration.md` zeigt BGE als Vorgabe und Jina
   v2 mit BGE-Fallback als Alternative; die Kompatibilitätstabelle nennt die
-  Rollen entsprechend. Die README-Gegenüberstellung nennt außerdem die
+  Rollen entsprechend. Die Gegenüberstellung nennt außerdem die
   empfohlene Embedding-Dimension für Jina v3 (1024, sparsam 512).
 
 ## [7.9.2] — 2026-09-05

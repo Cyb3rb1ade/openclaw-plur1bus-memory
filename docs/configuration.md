@@ -20,9 +20,17 @@ des Agenten im Kopf. Fehlt der Gruppentitel oder die Themen-ID, übernimmt
 der Capture den jeweils neuesten Wert aus demselben Hook-Ereignis mit exakt
 passendem Sitzungsschlüssel. Nachrichten mit fremder Herkunft sind davon
 ausgenommen. IDs bleiben in den Spalten.
-Der eingebettete OpenClaw-Runner reicht vorhandene Nachrichtenmetadaten an den
-Hook weiter. Der CLI-Runner kann die auslösende Nachricht ohne diese Angaben
-übergeben. In diesem Fall bleibt der Nutzername leer.
+
+| Host-Version | Angaben in neuen Gruppenerinnerungen |
+| --- | --- |
+| 2026.11.5 und neuer | Sprecher, Gruppentitel, Thread und Antwortbezug: `Ada in „Build team“: …` |
+| 2026.8.2 bis 2026.11.3 | Nur der Sprecher: `„Ada“: …` |
+
+Fehlende Angaben werden weggelassen. Die Tabelle gilt für den eingebetteten
+OpenClaw-Runner. Der CLI-Runner übergibt die auslösende Nachricht ohne diese
+Metadaten. Das Verhalten wurde mit Telegram geprüft. Andere Kanäle sind
+ungeprüft.
+
 `embeddingTextMode` kennzeichnet die Bereinigung als `clean-v2-group` oder
 `clean-v2-group-nospeaker`. `raw-group` steht für ein wörtliches Embedding mit Kopf.
 
@@ -104,6 +112,7 @@ Nicht-droppable Blöcke (Zeit, temporale Kontinuität, Reminder) werden von
 Ausgenommen sind Zitate, Inline-Code, Stellen mit einem Datum im Umkreis von
 60 Zeichen und Tags wie `n8n:latest`. Ein annotierter Record trägt
 `state-as-of="JJJJ-MM-TT"`, der Block dann eine Zeile `STATE AS OF: …`.
+Das Datum steht hinter dem Marker, etwa "aktuell [Stand 14.09.2026] 7.12.2".
 7.20.10 wendet das im Neo-Block (`<plur1bus-recall>`) und im LanceDB-Block
 (`<relevant-memories>`, auch Semantic-Lens-Zeilen) an. Dort ist der Anker
 `versionCreatedAt` einer Version, sonst `createdAt`; Träume und kanonische
@@ -1325,9 +1334,9 @@ Allow-List auf.
 `failed` ist der stabile Diagnosewert für einen gescheiterten Transport, kein
 fünfter Auswahlmodus. Erfolgreiche native Ergebnisse übernehmen ausschließlich
 die von OpenClaw zurückgegebenen Provider-/Modellwerte in die Diagnose; Prompts,
-Credentials und Auth-Header werden nicht aufgezeichnet. Native routes bypass
-the PLUR1BUS result cache; nur vollständige `direct-override`-Routen behalten
-den exakten PLUR1BUS-Ergebnis-Cache.
+Credentials und Auth-Header werden nicht aufgezeichnet.
+Native routes bypass the PLUR1BUS result cache.
+Vollständige `direct-override`-Routen nutzen den exakten PLUR1BUS-Ergebnis-Cache.
 
 A configured credential that is unresolved is unavailable. PLUR1BUS never
 substitutes native OpenClaw host credentials, erfindet keine Host-Credential-

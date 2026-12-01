@@ -1346,14 +1346,22 @@ class MemoryDB {
     if (isContentChangingUpdate(existing, patchObject)) {
       const { baseDbPath, agentId } = splitAgentDbPath(this.dbPath);
       const nextText = Object.hasOwn(patchObject, "text") ? patchObject.text : existing.text;
-      const guard = assertCardWriteAllowed({
+      const guardContext = {
         baseDbPath,
         agentId: existing.agentId || existing.storedBy || agentId,
         text: nextText || patchObject.summary || existing.summary || "",
         scope: existing.scope || "agent-private",
         workspaceIdentity: existing.workspaceId || existing.workspaceKey || "",
         ownerUserId: existing.ownerUserId || "",
-      });
+      };
+      let guard = assertCardWriteAllowed(guardContext);
+      if (guard.allowed && (existing.origin === "group" || patchObject.origin === "group")) {
+        const proposed = groupSpeakerBody({ ...existing, ...patchObject, text: guardContext.text });
+        const body = (proposed === guardContext.text
+          ? groupSpeakerBody({ ...existing, text: guardContext.text })
+          : proposed).trim();
+        if (body && body !== guardContext.text) guard = assertCardWriteAllowed({ ...guardContext, text: body });
+      }
       if (!guard.allowed) {
         const error = new Error("tombstone_blocked");
         error.action = "tombstone_blocked";

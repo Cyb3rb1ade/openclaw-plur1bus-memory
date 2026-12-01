@@ -89,6 +89,50 @@ export function createLightDreamLedgerWarnOnce(logger) {
   };
 }
 
+const CAPTURE_URL_PATTERN = /https?:\/\/[^\s]{10,}/;
+
+/**
+ * Extract the individual text and attachment items the capture can store.
+ * @param {object} msg Host transcript message.
+ * @param {Set<string>} [mediaOutputIds] Collector for media output references.
+ * @returns {object[]} Items before capture filtering, shortening and chunking.
+ */
+export function captureMessageItems(msg, mediaOutputIds) {
+  const role = msg?.role;
+  if (role !== "user" && role !== "assistant") return [];
+  const isUser = role === "user";
+  const messageSource = isUser ? captureSourceFromProvenance(msg.provenance || msg.inputProvenance) : null;
+  const itemMeta = { role, messageSource, msg };
+  const items = [];
+  const addText = (text) => {
+    if (typeof text !== "string" || text.length <= 20) return;
+    const sourceUrl = isUser ? (text.match(CAPTURE_URL_PATTERN)?.[0].slice(0, 500) || "") : "";
+    if (mediaOutputIds) extractMediaOutputIds(text).forEach((id) => mediaOutputIds.add(id));
+    items.push({ ...itemMeta, text: stripMediaOutputIdToken(text), isUserUrl: isUser && !!sourceUrl, sourceUrl });
+  };
+
+  const content = msg.content;
+  if (typeof content === "string") addText(content);
+  if (Array.isArray(content)) {
+    for (const block of content) {
+      if (!block || typeof block !== "object") continue;
+      if (block.type === "text") addText(block.text);
+      else if (isUser && block.type) {
+        const name = block.name || block.fileName || block.filename || "";
+        const mediaType = block.mediaType || block.mimeType || block.mime_type || "";
+        const stub = [
+          `[User schickte ${block.type}`,
+          name ? `: ${name}` : "",
+          mediaType ? ` (${mediaType})` : "",
+          "]",
+        ].join("").trim();
+        if (stub.length > 20) items.push({ ...itemMeta, text: stub, isUserUrl: true, sourceUrl: "" });
+      }
+    }
+  }
+  return items;
+}
+
 /**
  * Build the `agent_end` auto-capture handler from an already-resolved engine
  * context. Every binding the moved body closes over is destructured once,
@@ -449,63 +493,7 @@ export function createTurnCapture(ctx) {
         const turnId = event.turnId || event.runId || "";
         const items = [];      // {text, role, isUserUrl, sourceUrl}
         const mediaOutputIds = new Set();
-        const urlPattern = /https?:\/\/[^\s]{10,}/;
-
-        const extractUrl = (t) => {
-          const m = (t || "").match(urlPattern);
-          return m ? m[0].slice(0, 500) : "";
-        };
-
-        for (const msg of event.messages) {
-          if (!msg || typeof msg !== "object") continue;
-          const isUser = msg.role === "user";
-          const isAssistant = msg.role === "assistant";
-          if (!isUser && !isAssistant) continue;
-          const role = msg.role;
-          const content = msg.content;
-          // 7.20.10: Herkunft je Nachricht (provenance des Hosts), z. B. eine
-          // Eingabe aus einer anderen Sitzung. Nur Kennzeichnung.
-          const messageSource = isUser ? captureSourceFromProvenance(msg.provenance || msg.inputProvenance) : null;
-
-          const itemMeta = { role, messageSource, msg };
-          if (typeof content === "string") {
-            if (content && content.length > 20) {
-              const sourceUrl = isUser ? extractUrl(content) : "";
-              const cleaned = stripMediaOutputIdToken(content);
-              extractMediaOutputIds(content).forEach((id) => mediaOutputIds.add(id));
-              items.push({ ...itemMeta, text: cleaned, isUserUrl: isUser && !!sourceUrl, sourceUrl });
-            }
-            continue;
-          }
-
-          if (Array.isArray(content)) {
-            for (const block of content) {
-              if (!block || typeof block !== "object") continue;
-
-              if (block.type === "text" && typeof block.text === "string" && block.text.length > 20) {
-                const sourceUrl = isUser ? extractUrl(block.text) : "";
-                const cleaned = stripMediaOutputIdToken(block.text);
-                extractMediaOutputIds(block.text).forEach((id) => mediaOutputIds.add(id));
-                items.push({ ...itemMeta, text: cleaned, isUserUrl: isUser && !!sourceUrl, sourceUrl });
-                continue;
-              }
-
-              if (isUser && block.type && block.type !== "text") {
-                const name = block.name || block.fileName || block.filename || "";
-                const mediaType = block.mediaType || block.mimeType || block.mime_type || "";
-                const stub = [
-                  `[User schickte ${block.type}`,
-                  name ? `: ${name}` : "",
-                  mediaType ? ` (${mediaType})` : "",
-                  "]",
-                ].join("").trim();
-                if (stub.length > 20) {
-                  items.push({ ...itemMeta, text: stub, isUserUrl: true, sourceUrl: "" }); // Attachments wie URLs priorisieren
-                }
-              }
-            }
-          }
-        }
+        for (const msg of event.messages) items.push(...captureMessageItems(msg, mediaOutputIds));
 
         // Systemisch injizierten Kontext (Recall-Blöcke, Status-Reminder,
         // Cron) niemals re-capturen → bricht die Recall/Capture-Rückkopplung.

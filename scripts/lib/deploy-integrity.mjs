@@ -520,6 +520,7 @@ export const DEPLOY_FILES = [
   "scripts/sensitivity-backfill.mjs",
   // 7.21.5: origin.sessionKey fuer alte Neo-Kandidaten (Host-DBs nur lesend).
   "scripts/neo-origin-backfill.mjs",
+  "scripts/group-speaker-backfill.mjs",
   // Volltextindex fuer recall.lexicalArm einmalig je Agententabelle bauen.
   "scripts/build-fts-index.mjs",
   "scripts/repair-dreaming-cron.mjs",

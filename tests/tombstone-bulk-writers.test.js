@@ -120,6 +120,25 @@ describe("tombstone bulk writers", () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  it("MemoryDB.update blocks a forgotten group body behind its generated header", async () => {
+    const { baseDbPath } = base();
+    const body = "Original sentence removed from this namespace";
+    forgotten(baseDbPath, body);
+    const db = new MemoryDB(join(baseDbPath, "agent-a"), 4);
+    const row = {
+      id: UUID, text: "Ada in „Build team“: Initial sentence", origin: "group", speakerName: "Ada",
+      groupTitle: "Build team", embeddingTextMode: "raw-group", scope: "agent-private",
+    };
+    db.init = async () => true;
+    let updated = false;
+    db.table = {
+      query: () => ({ where: () => ({ limit: () => ({ toArray: async () => [row] }) }) }),
+      update: async () => { updated = true; },
+    };
+    await assert.rejects(() => db.update(UUID, { text: `Ada in „Build team“: ${body}` }), /tombstone_blocked/);
+    assert.equal(updated, false);
+  });
+
   it("blocks light-dream content rewrite but not same-text replay", () => {
     const { root, baseDbPath } = base();
     forgotten(baseDbPath, "rewritten dream text");

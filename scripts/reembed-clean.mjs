@@ -419,7 +419,13 @@ function agentWorkspaceDir(hostConfig, agentId) {
   return typeof fallback === "string" && fallback.trim() ? fallback.trim() : "";
 }
 
-async function defaultCreateEmbedder(pluginConfig, options) {
+/**
+ * Builds the configured maintenance embedder without a persistent cache.
+ * @param {object} pluginConfig
+ * @param {{embeddingApiKeyEnv?: string}} options
+ * @returns {Promise<object>}
+ */
+export async function defaultCreateEmbedder(pluginConfig, options) {
   const pluginDir = dirname(dirname(fileURLToPath(import.meta.url)));
   const [{ normalizeEmbeddingConfig }, { createEmbeddingProvider }] = await Promise.all([
     import(pathToFileURL(join(pluginDir, "lib", "providers", "config-normalize.js")).href),
@@ -438,6 +444,7 @@ async function defaultCreateEmbedder(pluginConfig, options) {
   return {
     model: normalized.model || "",
     dimensions: Number(provider.dimensions()),
+    identity: provider.identity,
     embedBatch: async (texts) => (typeof provider.embedBatch === "function"
       ? provider.embedBatch(texts, 3, { purpose: "reembedding" })
       : Promise.all(texts.map((t) => provider.embedPassage(t, { purpose: "reembedding" })))),

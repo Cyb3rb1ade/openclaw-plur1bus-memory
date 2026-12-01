@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createTurnCapture } from "../engine/capture/capture-turn.js";
 import { embeddingTextForStoredMode } from "../lib/embedding-text.js";
+import { groupSpeakerBody } from "../lib/group-speaker-context.js";
 import { bindHostNetwork } from "../lib/host-network.js";
 import { runMemoryCompaction } from "../lib/jobs/memory-compaction.js";
 import { dedupResults, projectRecallEntry } from "../lib/recall-pipeline.js";
@@ -15,6 +16,13 @@ const BODY = "The deployment uses a separate staging environment.";
 const GROUP_SESSION = "agent:main:telegram:group:-123:topic:7";
 const SPLIT_BODY = [BODY, "The support rota changes every Monday morning.", "The database backup is verified once a day.",
   "The continuous integration worker can be restarted independently."].join("\n\n");
+
+test("groupSpeakerBody strips only the header generated from the row metadata", () => {
+  const row = { origin: "group", speakerName: "Ada", groupTitle: "Build team", embeddingTextMode: "clean-v2-group" };
+  assert.equal(groupSpeakerBody({ ...row, text: "Frage: wie geht das" }), "Frage: wie geht das");
+  assert.equal(groupSpeakerBody({ origin: "group", embeddingTextMode: "raw-group", text: "Frage: wie geht das" }), "Frage: wie geht das");
+  assert.equal(groupSpeakerBody({ ...row, text: "Ada in „Build team“: Frage: wie geht das" }), "Frage: wie geht das");
+});
 
 function message(content, metadata, role = "user") {
   return { role, content, __openclaw: metadata };
