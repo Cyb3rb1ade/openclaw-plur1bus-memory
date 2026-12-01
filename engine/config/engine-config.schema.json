@@ -1850,7 +1850,7 @@
             "timeoutMs": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 250,
+              "maximum": 2000,
               "default": 50
             },
             "maxCallsPerRun": {

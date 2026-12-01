@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { makeTempDir } from "./helpers/temp-dir.js";
 import { runSupersessionScan, parseSupersessionVerdict, selectSupersessionCandidates, supersessionScanReads } from "../lib/supersession-scan.js";
 import { openSupersessionStore, supersessionHash } from "../lib/supersession-store.js";
 import { applySupersession, resolveSupersessionConfig } from "../lib/supersession-recall.js";
@@ -18,11 +19,10 @@ const row = (createdAt, similarity, overrides = {}) => ({
 });
 const verdict = { relation: "ERSETZT", confidence: 0.95, reason: "neuer Arbeitsstand" };
 
-function fixture(t) {
-  const baseDir = `.supersession-test-${randomUUID()}`;
-  mkdirSync(baseDir, { recursive: true });
-  t.after(() => rmSync(baseDir, { recursive: true, force: true }));
-  return baseDir;
+// The helper removes the directory when the test process exits. Removing it in
+// t.after fails on Windows while a timed-out recall still holds the sidecar open.
+function fixture() {
+  return makeTempDir("supersession-test-");
 }
 
 test("candidate ranking applies inclusive lower and exclusive upper cosine bounds, chronology, ACL and chunk grouping", async () => {

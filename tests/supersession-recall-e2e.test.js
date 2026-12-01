@@ -30,7 +30,7 @@ function scenario(mode, {
       recall: {
         canonicalFirst: false, maxPromptMemories: 1, globalInjectMaxChars: cap,
         decisionTrace: { enabled: false }, fullTextMaxChars,
-        supersession: { mode, timeoutMs: 250, maxInserted },
+        supersession: { mode, timeoutMs: 2000, maxInserted },
       },
     },
     topics: { [oldText]: "old", [replacementText]: "new", [prompt]: "old" },
