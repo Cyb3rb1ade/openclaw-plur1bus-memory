@@ -516,7 +516,7 @@ export interface CheckpointResult {
 
 export type JobName =
   | "persona-evolve" | "afterthought" | "consolidate-daily" | "auto-accept-stale"
-  | "embedding-drain" | "emotion-refine" | "post-turn-refine" | "classify-recent" | "rem-dream"
+  | "embedding-drain" | "emotion-refine" | "post-turn-refine" | "supersession-scan" | "classify-recent" | "rem-dream"
   | "skill-miner" | "discover-semantic-links" | "gc-run"
   | "reminder-dispatch" | "feedback-report" | "proactive-check" | "meta-reflect"
   | "skill-benefit-backfill" | "episodes-rebuild"

@@ -18,6 +18,10 @@ import { pathToFileURL } from "node:url";
  */
 export const DEPLOY_FILES = [
   "lib/providers/embedding-identity.js",
+  "lib/supersession-store.js",
+  "lib/supersession-scan.js",
+  "lib/supersession-recall.js",
+  "scripts/supersession-report.mjs",
   "index.js",
   "openclaw.plugin.json",
   // package.json wurde bis 7.2.1 nur fuer die Versionspruefung GELESEN, aber

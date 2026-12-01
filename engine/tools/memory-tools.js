@@ -24,6 +24,8 @@ import { buildContextPolicy } from "../../lib/recall-context.js";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { supersessionDate } from "../../lib/relevant-memory-context.js";
+import { applyAuthoritativeSupersession, recordRenderedSupersession } from "../../lib/supersession-recall.js";
 import { checkAccess } from "../../lib/acl-middleware.js";
 import { categorizeMemoryWithReason, MEMORY_CATEGORIES, MEMORY_ORIGINS, MEMORY_SCOPES } from "../../lib/categorize.js";
 import { serializeEmotionalValence } from "../../lib/emotion.js";
@@ -296,7 +298,13 @@ export function createMemoryTools(ctx) {
               const body = fullText ? c.text.trim() : libGenerateSummary(c.text.replace(/^#+\s+.+\n/, "").trim(), 80);
               lines.push(`[canonical|knowledge] ${head} — ${body} (score: ${c.score.toFixed(2)})`);
             }
-            for (const r of ordered) {
+            const toolResults = cfg.recall?.supersession?.mode === "off" ? ordered : await applyAuthoritativeSupersession(ordered, {
+              rawConfig: cfg.recall?.supersession, pool, baseDir: baseDbPath, agentId, memoryCtx,
+              sessionKey: toolCtx?.sessionKey, contextPolicy: _recallBaseParams.contextPolicy,
+              validAt: _recallBaseParams.validAt, deadlineMs: runtimeScheduler.config.recallTimeoutMs - phaseTimer.elapsedMs(),
+              logger: host.logger,
+            });
+            for (const r of toolResults) {
               let display = fullText
                 ? r.entry.text
                 : (r.entry.summary || libGenerateSummary(r.entry.text, summaryMaxWords));
@@ -305,7 +313,15 @@ export function createMemoryTools(ctx) {
                 display = `🌙 [Traum${dreamDate ? ` vom ${dreamDate}` : ""}] ${display} (geträumt, nicht geschehen)`;
               }
               const orig = DISPLAY_SOURCES.has(r.entry.origin) ? `|${r.entry.origin}` : "";
-              lines.push(`[${r.entry.category}${orig}] ${display} (score: ${r.score.toFixed(2)}, ID: ${r.entry.id}${formatKnownValidityLabel(r.entry)})`);
+              const scoreLabel = r.source === "supersession" ? "ersetzender Stand" : `score: ${r.score.toFixed(2)}`;
+              const replacementLabel = r.replacement ? `, überholt durch Stand vom ${supersessionDate(r.replacement.createdAt)}` : "";
+              lines.push(`[${r.entry.category}${orig}] ${display} (${scoreLabel}, ID: ${r.entry.id}${formatKnownValidityLabel(r.entry)}${replacementLabel})`);
+            }
+            if (toolResults !== ordered) {
+              recordRenderedSupersession(baseDbPath, agentId, {
+                marked: toolResults.filter(row => row.replacement).length,
+                inserted: toolResults.length - ordered.length,
+              });
             }
             if (traceEnabled && returnedTrace) {
               const summary = summarizeTrace(returnedTrace);

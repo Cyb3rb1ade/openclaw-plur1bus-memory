@@ -16,6 +16,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { supersessionMetrics, resolveSupersessionConfig } from "../../lib/supersession-recall.js";
 import { buildControlPlaneProjection } from "../../lib/control-plane-projection.js";
 import { buildCriticalReplyCommand } from "../../lib/critical-reply-intent.js";
 import { CRITICAL_BUTTON_NAMESPACE, criticalDecisionLine, parseCriticalButtonPayload } from "../../lib/critical-buttons.js";
@@ -205,7 +206,17 @@ export function registerChatCommands(ctx) {
         // DB not available → cardCount stays null
         host.logger.debug(`memory-lancedb-namespaced: status card count unavailable for agent=${agentId}: ${describeError(error)}`);
       }
+      let supersession = null;
+      const { mode } = resolveSupersessionConfig(cfg.recall?.supersession);
+      if (mode !== "off") {
+        try {
+          supersession = { mode, ...supersessionMetrics(baseDbPath, agentId) };
+        } catch {
+          host.logger.debug?.("plur1bus supersession: status metrics unavailable");
+        }
+      }
       const data = collectStatusData({
+        supersession,
         memoryStats: { cardCount, lastUpdateMinutes: null },
         emotional: mood ? { emoji: emotionEmoji(mood.dominant), label: t(`emotion.${mood.dominant}`, { lang, tone }), intensity: mood.intensity } : null,
         llmResultCache: llmResultCache.getMetrics(agentId),

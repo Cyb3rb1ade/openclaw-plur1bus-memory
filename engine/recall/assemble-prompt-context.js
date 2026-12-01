@@ -45,6 +45,7 @@ import { neoPreludeBudgetMs, readNeoPrelude } from "./neo-prelude.js";
 import { ABORTED, contextBlock, copyRecallResult, recallResult } from "./recall-result.js";
 import { autoRecallParams, autoRecallPolicyOptionsFor } from "./recall-params.js";
 import { isBackgroundTurn, shouldSkipAutoRecallForInternalTurn } from "../../lib/runtime-scheduler.js";
+import { applyAuthoritativeSupersession, recordRenderedSupersession, resolveSupersessionConfig } from "../../lib/supersession-recall.js";
 import { applySemanticLensToRecall } from "../../lib/semantic-lens-index.js";
 import { formatTimeContext, getLastActivity, recordActivity } from "../../lib/session-time.js";
 import { consumePlur1busStartNotice } from "../../lib/setup/feature-profiles.js";
@@ -125,6 +126,7 @@ export function createPromptContextAssembler(ctx) {
     schicht15Enabled,
     semanticCompressionCfg,
     semanticLensCfg,
+    baseDbPath,
     sharedMemoryPool,
     skillLedgerDirForAgent,
     skillMinerEnabled,
@@ -146,6 +148,7 @@ export function createPromptContextAssembler(ctx) {
   const keywordFallbackEnabled = cfg?.recall?.keywordFallback?.enabled !== false;
   // 7.21.1: recall.mergeTurnParts (Standard an).
   const mergeTurnPartsEnabled = cfg?.recall?.mergeTurnParts !== false;
+  const supersessionCfg = resolveSupersessionConfig(cfg?.recall?.supersession);
 
   return async function assemblePromptContext(event, hookCtx, opts = {}) {
     const assemblerEntryAt = Date.now();
@@ -218,6 +221,7 @@ export function createPromptContextAssembler(ctx) {
     // instead of passing for a clean recall. Kept out of the returned value
     // so what the scheduler caches is unchanged.
     let innerFailure = null;
+    let supplementRecall = null;
     const enqueuedAt = Date.now();
     const scheduledRecall = await runtimeScheduler.runRecall({
       background,
@@ -618,7 +622,7 @@ export function createPromptContextAssembler(ctx) {
         }
         items.push(item);
       }
-      for (const r of ordered) {
+      const recallPromptItem = (r) => {
         const sourceStage = r.source === "graph" || r.source === "both" ? "graph" : "vector";
         const item = {
           id: r.entry.id,
@@ -648,7 +652,7 @@ export function createPromptContextAssembler(ctx) {
           validUntil: r.entry.validUntil ?? 0,
           epistemicStatus: r.entry.epistemicStatus,
         };
-        if (traceEnabled) {
+        if (traceEnabled && r.source !== "supersession") {
           attachTraceToMemory(item, {
             sourceStage,
             score: r.score,
@@ -656,8 +660,9 @@ export function createPromptContextAssembler(ctx) {
             reason: sourceStage === "graph" ? "associative graph" : "vector recall",
           });
         }
-        items.push(item);
-      }
+        return item;
+      };
+      for (const r of ordered) items.push(recallPromptItem(r));
 
       const semanticLensResult = (ordered.length === 0 && canonicalHits.length === 0)
         ? { lensMemories: [] }
@@ -1017,6 +1022,11 @@ export function createPromptContextAssembler(ctx) {
       // Hirschhornsalz, ... auskuehlen lassen" an.
       const fullTextTopRecords = normalizeBoundedRecallInteger(recallCfg.fullTextTopRecords, 3, 0, 15);
       const fullTextMaxChars = normalizeBoundedRecallInteger(recallCfg.fullTextMaxChars, 2000, 400, 8000);
+      const useFullText = item => {
+        item.display = item.fullText;
+        item.displayMaxChars = fullTextMaxChars;
+        item.keepFullText = true;
+      };
       const fullTextIds = new Set();
       for (const item of framedItems) {
         if (fullTextIds.size >= fullTextTopRecords) break;
@@ -1026,9 +1036,7 @@ export function createPromptContextAssembler(ctx) {
       // would not survive a spread copy.
       for (const item of framedItems) {
         if (!fullTextIds.has(item.id)) continue;
-        item.display = item.fullText;
-        item.displayMaxChars = fullTextMaxChars;
-        item.keepFullText = true;
+        useFullText(item);
       }
 
       let promptItems = framedItems;
@@ -1063,7 +1071,7 @@ export function createPromptContextAssembler(ctx) {
         promptSemanticLensItems = [];
       }
       const memoryDeferrals = [];
-      const memoriesContext = formatRelevantMemoriesContext(promptItems, {
+      const memoryFormatOptions = {
         fadedThreshold: resolveFadedThreshold(recallCfg),
         // Inner cap on the <relevant-memories> block itself, independent of
         // (and hit first by) recall.globalInjectMaxChars — see
@@ -1085,7 +1093,8 @@ export function createPromptContextAssembler(ctx) {
           memoryDeferrals.push({ block: "memories", kind: "clipped", from, to, reason: "memories-cap" });
         },
         retrievalFallback: recallFallback || null,
-      });
+      };
+      const memoriesContext = formatRelevantMemoriesContext(promptItems, memoryFormatOptions);
       let personaDirective = null;
       let personaEmojiPalette = null;
       if (hookCtx?.workspaceDir && (cfg.personaVoice?.enabled ?? true) !== false) {
@@ -1242,7 +1251,11 @@ export function createPromptContextAssembler(ctx) {
         }
       } catch (_) { /* fail-open */ }
 
-      const fullMemoriesContext = [personaDirective, moodStyleDirective, reactionDirective, dreamEchoContext, openThreadsContext, contradictionDisclosureContext, memoriesContext, reactivationContext].filter(Boolean).join("\n\n");
+      const memoryContextFor = context => [
+        personaDirective, moodStyleDirective, reactionDirective, dreamEchoContext, openThreadsContext,
+        contradictionDisclosureContext, context, reactivationContext,
+      ].filter(Boolean).join("\n\n");
+      const fullMemoriesContext = memoryContextFor(memoriesContext);
 
       // Knowledge-update + conflict-review nudges (shared, localized helper;
       // conflict-log is read only once). #9 dedup + #11 i18n.
@@ -1391,6 +1404,59 @@ export function createPromptContextAssembler(ctx) {
         block.chars = block.text.length;
       }
       const capChars = cfg.recall?.globalInjectMaxChars ?? 17_000;
+      if (supersessionCfg.mode !== "off" && ordered.length) {
+        // The scheduler returns and caches the baseline. A supplement may
+        // only be published for this request, after a fresh ACL/hash check.
+        supplementRecall = async (value) => {
+          const started = performance.now();
+          const deadlineMs = Math.min(supersessionCfg.timeoutMs, runtimeScheduler.config.recallTimeoutMs - timer.elapsedMs());
+          if (!(deadlineMs > 0) || callerSignal.aborted) return;
+          const promptCandidates = [...promptItems, ...promptSemanticLensItems];
+          const rendered = collectRenderedMemoryIds(memoriesContext, promptCandidates);
+          const baseRows = ordered.filter(row => rendered.has(row.entry.id));
+          const reactivated = collectRenderedMemoryIds(reactivationContext, reactivationAdditions);
+          const existingIds = new Set([...rendered, ...reactivated]);
+          const augmented = await applyAuthoritativeSupersession(baseRows, {
+            config: supersessionCfg, pool, baseDir: baseDbPath, agentId, memoryCtx,
+            sessionKey: hookCtx?.sessionKey || event?.sessionKey, contextPolicy,
+            signal: callerSignal, deadlineMs: deadlineMs - (performance.now() - started),
+            existingIds,
+            exclusionReason: entry => autoRecallPolicy?.exclusionReason(entry),
+            logger: host.logger,
+          });
+          if (augmented === baseRows) return;
+          const replacements = new Map(augmented.filter(row => row.replacement).map(row => [row.entry.id, row.replacement]));
+          const insertions = new Map();
+          for (let i = 0; i < augmented.length - 1; i++) {
+            const row = augmented[i];
+            if (row.source !== "supersession") continue;
+            insertions.set(augmented[i + 1].entry.id, recallPromptItem(row));
+          }
+          const extend = items => items.flatMap(item => {
+            const replacement = replacements.get(item.id);
+            const insertion = insertions.get(item.id);
+            if (insertion && item.keepFullText) useFullText(insertion);
+            const extended = replacement ? { ...item, replacement } : item;
+            return insertion ? [insertion, extended] : [extended];
+          });
+          const supplementalItems = extend(promptItems);
+          const supplementalLens = extend(promptSemanticLensItems);
+          const text = formatRelevantMemoriesContext(supplementalItems, {
+            ...memoryFormatOptions, semanticLensMemories: supplementalLens, onTruncate: null,
+          });
+          const kept = collectRenderedMemoryIds(text, [...supplementalItems, ...supplementalLens]);
+          if (![...rendered, ...[...insertions.values()].map(item => item.id)].every(id => kept.has(id))
+            || ![...replacements.values()].every(({ id }) => kept.has(id) || reactivated.has(id))) return;
+          const index = value.blocks.findIndex(block => block.name === "memories");
+          const proposed = [...value.blocks];
+          proposed[index] = contextBlock("memories", memoryContextFor(text)
+            + value.blocks[index].text.slice(fullMemoriesContext.length), true);
+          if (planGlobalInjectBudget({ blocks: proposed, maxChars: capChars }).deferrals.length
+            || callerSignal.aborted || performance.now() - started >= deadlineMs) return;
+          value.blocks[index] = proposed[index];
+          recordRenderedSupersession(baseDbPath, agentId, { marked: replacements.size, inserted: insertions.size });
+        };
+      }
       const deferrals = [...memoryDeferrals, ...planGlobalInjectBudget({ blocks, maxChars: capChars }).deferrals];
       for (const deferral of deferrals) {
         emit(`recall.block-${deferral.kind}`, { agentId, ...deferral });
@@ -1426,6 +1492,13 @@ export function createPromptContextAssembler(ctx) {
       }
       // Always a copy: the scheduler caches the very object it resolved with.
       const value = copyRecallResult(scheduledRecall.value) ?? recallResult();
+      if (supplementRecall && !scheduledRecall.fromCache && !scheduledRecall.timedOut && !scheduledRecall.aborted) {
+        try {
+          await supplementRecall(value);
+        } catch {
+          host.logger.debug?.("plur1bus supersession recall: supplement unavailable");
+        }
+      }
       // A caller abort answered from the cache is still an abort: the blocks
       // are served (spec 3.2 — return what is already complete), but the
       // result never claims to be a clean recall.
