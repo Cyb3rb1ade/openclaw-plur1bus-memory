@@ -140,6 +140,7 @@ export const DEPLOY_FILES = [
   // 7.20.10: bereinigte Einbettung (Capture, memory_store, Auto-Recall-Anfrage).
   "lib/embedding-text.js",
   "lib/group-speaker-context.js",
+  "lib/group-safety.js",
   "lib/runtime-scheduler.js",
   "lib/runtime-shutdown.js",
   "lib/local-model-generation.js",

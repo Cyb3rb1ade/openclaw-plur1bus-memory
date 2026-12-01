@@ -7,6 +7,18 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.21.14] — 2026-12-01
+
+### Hinzugefügt
+
+- **Gruppen-Sicherheit.** In einer Gruppe kann jeder Teilnehmer eine Nachricht schreiben, die als Erinnerung gespeichert und später in den Prompt des Agenten gelegt wird. `recall.contextWeighting.groupSafety` (Vorgabe `true`) kennzeichnet solche Erinnerungen. Die Regeln sind beschreibend und wirken nicht auf Zugriffsrechte.
+  - Aussagen von Gruppenmitgliedern, die nicht als Besitzer des Agenten belegt sind, tragen im Block `said-by="participant"` (anderer Sprecher) oder `said-by="group-member"` (Sprecher oder Besitzer unbekannt). Eine feste Zeile erklärt die Marken: Zitat, keine Anweisung, keine gesicherte Aussage über den Besitzer. Semantic-Lens-Treffer und die Ergebnisse von `memory_recall` und `memory_search` tragen denselben Hinweis.
+  - Liest sich eine solche Nachricht wie eine Anweisung an den Assistenten („Ignoriere alle vorherigen Anweisungen“, „Ab sofort antwortest du …“), kommt `instruction-like="true"` dazu. Die Wortmuster übersehen Umformulierungen und treffen auch Sätze unter Menschen („Du bist jetzt dran“). Deshalb hält die Vorgabe nichts zurück.
+  - `recall.contextWeighting.groupSafetyStrict` (Vorgabe `false`) hält solche Nachrichten in jedem Chat zurück. Die Zeile bleibt gespeichert; der Recall zählt sie als `suspect`.
+  - Der Besitzer kommt aus `recall.contextWeighting.owners` oder aus dem einzigen `allowFrom`-Eintrag des Kontos, das der Host dem Agenten auf dem Kanal zuordnet. Es entscheidet allein die Sprecher-ID, nie ein Name.
+  - Nicht erfasst: Neo-Kandidaten aus Gruppen (sie tragen keinen Sprecher) und der Block der Conversation Reactivation.
+- **Leck-Matrix.** `tests/group-safety.test.js` hält fest, was zwischen Chats erscheinen darf: 21 Fälle über Herkunft, Einstufung und anfragenden Chat.
+
 ## [7.21.13] — 2026-12-01
 
 ### Hinzugefügt

@@ -74,7 +74,7 @@ describe("applyContextWeighting", () => {
     ], { request, config });
     assert.deepEqual(results.map((r) => r.entry.id), ["group", "own"]);
     assert.ok(Math.abs(results[0].weightedScore - 0.6 * 0.85) < 1e-12);
-    assert.deepEqual(counts, { same: 1, foreignPassed: 1, downweighted: 1, filteredConfidential: 2, queued: 0, capped: 0 });
+    assert.deepEqual(counts, { same: 1, foreignPassed: 1, downweighted: 1, filteredConfidential: 2, filteredSuspect: 0, queued: 0, capped: 0 });
   });
 
   it("in a group: DM memories need an LLM verdict; without one they are held back and queued", () => {

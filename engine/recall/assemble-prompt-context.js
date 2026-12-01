@@ -55,6 +55,7 @@ import { compressMemorySlotsForPrompt, generateSummary as libGenerateSummary } f
 import { hourInTimeZone } from "../../lib/time-window.js";
 import { describeError } from "../../lib/log-redact.js";
 import { applyContextWeightingToNeoLanes, buildContextPolicy, contextAllows, isSubagentCompletionTurn } from "../../lib/recall-context.js";
+import { groupQuoteMarks, ownerIdSet } from "../../lib/group-safety.js";
 
 /**
  * Build the `before_prompt_build` recall handler from an already-resolved
@@ -273,6 +274,9 @@ export function createPromptContextAssembler(ctx) {
       // 7.21.3: heartbeat/cron and subagent completions have no inbound message.
       backgroundTurn: background || isSubagentCompletionTurn(event, hookCtx),
     });
+    // 7.21.14: owner ids for the said-by marks of group statements; null = off.
+    const groupSafetyOwnerIds = contextPolicy && contextPolicy.config?.groupSafety !== false
+      ? ownerIdSet(contextPolicy.request.ownerPeerIds) : null;
     const contextCounts = { memories: null, neo: null, lens: 0, crr: 0 };
     let neoContext = "";
     let neoLanes = null;
@@ -651,6 +655,7 @@ export function createPromptContextAssembler(ctx) {
           validFrom: r.entry.validFrom ?? 0,
           validUntil: r.entry.validUntil ?? 0,
           epistemicStatus: r.entry.epistemicStatus,
+          ...groupQuoteMarks(r.entry, groupSafetyOwnerIds),
         };
         if (traceEnabled && r.source !== "supersession") {
           attachTraceToMemory(item, {
@@ -683,6 +688,7 @@ export function createPromptContextAssembler(ctx) {
         id: r.entry.id,
         category: r.entry.category,
         source: "semantic-lens",
+        ...groupQuoteMarks(r.entry, groupSafetyOwnerIds),
         display: r.entry.summary || libGenerateSummary(r.entry.text || "", summaryMaxWords),
         memoryClass: r.entry.memoryClass || "standard",
         memoryStrength: r.entry.memoryStrength ?? 1.0,
@@ -1591,7 +1597,7 @@ export function crrTimeoutMs(crrCfg) {
 }
 
 function logContextCounts(logger, agentId, policy, counts) {
-  const fmt = (c) => (c ? `same=${c.same} foreign=${c.foreignPassed} down=${c.downweighted} filtered=${c.filteredConfidential} queued=${c.queued} capped=${c.capped}` : "-");
+  const fmt = (c) => (c ? `same=${c.same} foreign=${c.foreignPassed} down=${c.downweighted} suspect=${c.filteredSuspect ?? 0} filtered=${c.filteredConfidential} queued=${c.queued} capped=${c.capped}` : "-");
   try {
     logger.info?.(`plur1bus-context: agent=${agentId || "default"} chat=${policy.request.kind} owner=${policy.request.ownerDirect ? (policy.request.backgroundTurn ? "yes(background)" : "yes") : "no"} memories[${fmt(counts.memories)}] neo[${fmt(counts.neo)}] lens-filtered=${counts.lens} crr-filtered=${counts.crr}`);
   } catch { /* logging is best-effort */ }

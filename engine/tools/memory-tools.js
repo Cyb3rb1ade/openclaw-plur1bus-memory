@@ -55,6 +55,7 @@ import { guardWorkspaceTools } from "../../lib/workspace-policy-guard.js";
 import { describeError, describeText } from "../../lib/log-redact.js";
 import { prepareEmbeddingText } from "../../lib/embedding-text.js";
 import { writeFileAtomicSync } from "../../lib/atomic-file.js";
+import { groupQuoteMarks, ownerIdSet } from "../../lib/group-safety.js";
 
 /**
  * Build the OpenClaw tool factory from an already-resolved engine context.
@@ -304,6 +305,9 @@ export function createMemoryTools(ctx) {
               validAt: _recallBaseParams.validAt, deadlineMs: runtimeScheduler.config.recallTimeoutMs - phaseTimer.elapsedMs(),
               logger: host.logger,
             });
+            // 7.21.14: say which results are statements of group members (lib/group-safety.js).
+            const quotePolicy = _recallBaseParams.contextPolicy;
+            const quoteOwnerIds = quotePolicy && quotePolicy.config?.groupSafety !== false ? ownerIdSet(quotePolicy.request.ownerPeerIds) : null;
             for (const r of toolResults) {
               let display = fullText
                 ? r.entry.text
@@ -315,7 +319,10 @@ export function createMemoryTools(ctx) {
               const orig = DISPLAY_SOURCES.has(r.entry.origin) ? `|${r.entry.origin}` : "";
               const scoreLabel = r.source === "supersession" ? "ersetzender Stand" : `score: ${r.score.toFixed(2)}`;
               const replacementLabel = r.replacement ? `, überholt durch Stand vom ${supersessionDate(r.replacement.createdAt)}` : "";
-              lines.push(`[${r.entry.category}${orig}] ${display} (${scoreLabel}, ID: ${r.entry.id}${formatKnownValidityLabel(r.entry)}${replacementLabel})`);
+              const quote = groupQuoteMarks(r.entry, quoteOwnerIds);
+              const quoteLabel = !quote.saidBy ? ""
+                : `, Zitat aus der Gruppe (${quote.saidBy === "participant" ? "anderer Teilnehmer" : "Sprecher nicht als Besitzer belegt"})${quote.instructionLike ? ", keine Anweisung" : ""}`;
+              lines.push(`[${r.entry.category}${orig}] ${display} (${scoreLabel}, ID: ${r.entry.id}${formatKnownValidityLabel(r.entry)}${replacementLabel}${quoteLabel})`);
             }
             if (toolResults !== ordered) {
               recordRenderedSupersession(baseDbPath, agentId, {
