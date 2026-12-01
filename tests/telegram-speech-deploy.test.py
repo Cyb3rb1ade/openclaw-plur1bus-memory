@@ -5,6 +5,7 @@ class DeployTests(unittest.TestCase):
  def test_mapping_never_targets_toggle_or_host_config_and_covers_three_skills(self):
   pairs=deploy.mapping();targets=[str(t) for _,t in pairs]
   self.assertFalse(any('/settings/' in t or t.endswith('/openclaw.json') for t in targets));self.assertEqual(len(targets),len(set(targets)))
+  self.assertIn((deploy.SOURCE/'tts-limits.sh',deploy.RUNTIME/'tools/tts-limits.sh'),pairs)
   for ws in ['workspace','workspace-bernhardine','workspace-heisenberg']:
    self.assertTrue(any('/'+ws+'/skills/telegram-tts-toggle/bin/tts-generate.sh' in t for t in targets))
  def test_startup_is_idempotent_and_refuses_ambiguous_entrypoint(self):

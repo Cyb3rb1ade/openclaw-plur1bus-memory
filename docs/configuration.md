@@ -1159,6 +1159,7 @@ schreiben, was dort nicht steht, gleich was ein Formular behauptet.
 | Karte | Einstellungen |
 | --- | --- |
 | jede Feature-Karte | der Feature-Schalter (`<feature>.enabled` bzw. `autoCapture`, `autoRecall`) |
+| Recall | `recall.candidateTopK`, `recall.maxPromptMemories`, `recall.supersession.timeoutMs` (10–2.000 ms, Vorgabe 150), `recall.supersession.mode` (`off`, `shadow`, `on`) |
 | Knowledge Promotion | `schicht15.maxPromotionsPerRun` |
 | Skill Miner | `skillMiner.autoApply` |
 | Merging | `merging.autoApply` |
@@ -1177,6 +1178,13 @@ Agent gegen `gc.maxMemoryCount`, der letzte GC-Lauf aus
 aktuelle Speicherdruck des Gateway-Prozesses gegen `runtime.rssWarningBytes`
 und `runtime.rssCriticalBytes`, und zwölf wirksame `runtime`-Grenzen.
 
+Unter den Feature-Karten zeigt **Supersession since gateway start** die
+Nachschläge je Agent und insgesamt, ihre mittlere und längste Dauer,
+Timeouts samt Anteil sowie Kennzeichnungen und Einfügungen. Die Zähler
+beginnen bei jedem Neustart des Gateway-Prozesses bei null. Bei `off`
+steht auf der Recall-Karte ein Hinweis. Einzelheiten stehen unter
+[Verkettung von Erinnerungen](supersession.md#operator-dashboard-und-state).
+
 **Gespeichert ist nicht gleich laufend.** Eine Änderung steht sofort in
 `openclaw.json`, wirkt aber erst nach dem Plugin-Reload des Hosts — rund eine
 Minute. Bis dahin zeigt die Seite weiter den laufenden Wert und markiert die
@@ -1188,7 +1196,8 @@ die Liste oben plus Speicherweise und Modellwahlen; gelesen wird ausschließlich
 `plugins.entries.memory-lancedb-namespaced.config`.
 
 Nicht schreibbar aus dem Reiter: `security.*`, `controlUi.writeActions`,
-`featureCronSetup.auto`, `dreaming.enabled` (Sidecar) und alle Schwellenwerte.
+`featureCronSetup.auto`, `dreaming.enabled` (Sidecar) und Schwellenwerte
+außerhalb der Liste oben.
 Jede Einstellung wird vor dem Schreiben gegen das Schema geprüft; ein
 abgelehnter Wert erreicht `openclaw.json` nie. Änderungen gehen durch
 OpenClaws reguläres Neuladen der Konfiguration.

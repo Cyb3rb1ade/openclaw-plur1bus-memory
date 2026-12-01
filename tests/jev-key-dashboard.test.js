@@ -192,6 +192,7 @@ function dashboardScript(html) {
   const button = { disabled: false, addEventListener: (event, fn) => { listeners[event] = fn; } };
   const form = {
     getAttribute: (name) => name === "action" ? PATH : null,
+    querySelector: () => null,
     querySelectorAll: () => [button],
     addEventListener() {},
   };

@@ -28,6 +28,7 @@ def digest(path):
 def mapping(runtime=RUNTIME):
     files = [(SOURCE/'elevenlabs-tts.py', runtime/'tools/elevenlabs-tts.py'),
              (SOURCE/'speech-bridge.py', runtime/'tools/plur1bus-speech-bridge.py'),
+             (SOURCE/'tts-limits.sh', runtime/'tools/tts-limits.sh'),
              (SOURCE/'patch-exec-speech-context.mjs', runtime/'patches/patch-exec-speech-context.mjs')]
     for agent, workspace in [('main','workspace'),('bernhardine','workspace-bernhardine'),('heisenberg','workspace-heisenberg')]:
         for source in sorted((SOURCE/agent).rglob('*')):

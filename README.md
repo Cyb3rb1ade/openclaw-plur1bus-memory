@@ -5,8 +5,8 @@ automatically captures messages into a per-agent LanceDB store, retrieves
 relevant memories for later turns, and can mirror memory cards to an
 Obsidian vault for browsing and review.
 
-**PLUR1BUS 7.21.14** ·
-[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.21.14) ·
+**PLUR1BUS 7.21.15** ·
+[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.21.15) ·
 [GitHub Packages](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/pkgs/npm/plur1bus-memory) ·
 [ClawHub](https://clawhub.ai/plugins/@cyb3rb1ade/plur1bus-memory)
 
@@ -95,7 +95,7 @@ This behavior was checked with Telegram. Other channels are unverified.
 Install the pinned release through ClawHub.
 
 ```bash
-openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.21.14
+openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.21.15
 ```
 
 For GitHub Packages, use an npm configuration with read access to the
@@ -104,9 +104,9 @@ it through OpenClaw.
 
 ```bash
 npm pack --@cyb3rb1ade:registry=https://npm.pkg.github.com \
-  @cyb3rb1ade/plur1bus-memory@7.21.14
+  @cyb3rb1ade/plur1bus-memory@7.21.15
 openclaw plugins install \
-  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.21.14.tgz \
+  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.21.15.tgz \
   --force --accept-capabilities
 ```
 
@@ -196,23 +196,48 @@ reviews marked `pending_setup` until configured.
 
 ## Measurements
 
-Measured with PLUR1BUS 7.21.10, answer model `gpt-6.2-sol`, judge
-`gpt-6.1-terra`, and reranker `rerank-v5.0-fast`. The measurement harness
-is in [bench/](bench/).
+Full run with PLUR1BUS 7.21.11 on 2026-12-01: every LOCOMO conversation,
+LongMemEval-S with the full history, and all four GroupMemBench domains.
+One recall per question in the production configuration (embeddings
+`text-embedding-3-large`, reranker `rerank-v5.0-fast`, full-text arm on,
+100 candidates, 30 memories in the prompt). Answer model `gpt-6.2-sol`,
+judge `gpt-6.1-terra`. The measurement harness is in [bench/](bench/).
 
-| Benchmark | Scope | Accuracy |
-| --- | --- | --- |
-| GroupMemBench, domain Technology | all six question types, 3 runs per question | 60.3 % (52.6 % before the full-text arm of 7.21.9) |
-| LOCOMO, categories 1–4 | 300 of 431 questions from 3 of the 10 conversations | 81.0 % (cat. 1 66.7 %, cat. 2 71.4 %, cat. 3 47.4 %, cat. 4 93.8 %) |
-| LongMemEval, oracle variant | 100 questions | 95.0 % |
+| Benchmark | Scope | Questions | Accuracy (95 % interval) |
+| --- | --- | ---: | --- |
+| LOCOMO | all ten conversations, categories 1–4 | 1,540 | 79.9 % (77.9–81.9) |
+| LongMemEval-S | full history per question | 500 | 93.6 % (91.4–95.6) |
+| GroupMemBench | four domains, six question types, three answers per question | 715 | 63.7 % (60.3–67.2) |
 
-These measurements cover subsets. The LongMemEval oracle variant includes
-only the relevant sessions. Published figures usually use the full-history
-variant. The answer model and measurement setup are specific to this run
-and the results have not been independently reproduced, so they provide
-no basis for a ranking.
+By category:
 
-A full run (all LOCOMO conversations, LongMemEval with full history, all GroupMemBench domains) is in progress; this section will be replaced by its results.
+- **LOCOMO:** cat. 1 63.1 % (282), cat. 2 79.4 % (321), cat. 3 42.7 % (96),
+  cat. 4 89.9 % (841). Category 5 (446 adversarial questions with a
+  separate answer field) is excluded.
+- **LongMemEval-S:** knowledge update 97.4 % (78), multi-session 86.5 %
+  (133), single-session assistant 96.4 % (56), preference 96.7 % (30),
+  user 98.6 % (70), temporal reasoning 94.0 % (133).
+- **GroupMemBench:** abstention 67.3 % (109), knowledge update 34.0 %
+  (107), multi-hop 73.8 % (182), temporal 76.7 % (162), term ambiguity
+  50.3 % (106), implicit user 69.4 % (49). By domain: Finance 63.2 %,
+  Healthcare 62.8 %, Manufacturing 65.6 %, Technology 63.4 %.
+
+The GroupMemBench figure is for group memories stored with speaker and
+group, as since 7.21.11. Stored without them, the same questions score
+64.7 %; the paired difference is −1.0 points (−3.7 to +1.7). Underneath,
+questions about a person gain (55.1 → 69.4 %) and questions about a
+changed fact lose (42.7 → 34.0 %). The loss arises in reranking and is
+being worked on.
+
+Intervals are percentile bootstraps over questions. On GroupMemBench, 12
+of 2,145 answers failed with an error of the answer model (four
+questions) and count as wrong.
+
+The answer model, the LLM judge and the setup are specific to this run,
+and the results have not been independently reproduced. Published
+figures of other systems differ in dataset variant, excluded questions,
+retrieval budget, answer model and judge, so these numbers provide no
+basis for a ranking.
 
 ## Operations
 
