@@ -5,8 +5,8 @@ automatically captures messages into a per-agent LanceDB store, retrieves
 relevant memories for later turns, and can mirror memory cards to an
 Obsidian vault for browsing and review.
 
-**PLUR1BUS 7.21.15** ·
-[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.21.15) ·
+**PLUR1BUS 7.21.16** ·
+[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.21.16) ·
 [GitHub Packages](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/pkgs/npm/plur1bus-memory) ·
 [ClawHub](https://clawhub.ai/plugins/@cyb3rb1ade/plur1bus-memory)
 
@@ -95,7 +95,7 @@ This behavior was checked with Telegram. Other channels are unverified.
 Install the pinned release through ClawHub.
 
 ```bash
-openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.21.15
+openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.21.16
 ```
 
 For GitHub Packages, use an npm configuration with read access to the
@@ -104,9 +104,9 @@ it through OpenClaw.
 
 ```bash
 npm pack --@cyb3rb1ade:registry=https://npm.pkg.github.com \
-  @cyb3rb1ade/plur1bus-memory@7.21.15
+  @cyb3rb1ade/plur1bus-memory@7.21.16
 openclaw plugins install \
-  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.21.15.tgz \
+  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.21.16.tgz \
   --force --accept-capabilities
 ```
 
@@ -226,8 +226,10 @@ The GroupMemBench figure is for group memories stored with speaker and
 group, as since 7.21.11. Stored without them, the same questions score
 64.7 %; the paired difference is −1.0 points (−3.7 to +1.7). Underneath,
 questions about a person gain (55.1 → 69.4 %) and questions about a
-changed fact lose (42.7 → 34.0 %). The loss arises in reranking and is
-being worked on.
+changed fact lose (42.7 → 34.0 %). Passing the text without the generated
+group header to the reranker, as in 7.21.16, gained 1.5 percentage points
+overall (0.0 to 3.0) and 5.7 points on changed facts (1.3 to 10.4) in the
+paired comparison against reranking with the header.
 
 Intervals are percentile bootstraps over questions. On GroupMemBench, 12
 of 2,145 answers failed with an error of the answer model (four

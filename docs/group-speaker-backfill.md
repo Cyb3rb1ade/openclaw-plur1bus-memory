@@ -118,6 +118,17 @@ gescannten Bestand.
 
 ## Anwenden
 
+Während `--apply` gilt die exklusive Sperre
+`<openclaw-home>/.locks/plur1bus-deploy.lock`. Ohne Vorbelegung wartet
+das Skript bis zu 30 Sekunden auf `flock`. Bei belegter Sperre oder
+fehlendem `flock` bricht es vor dem Schreibvorgang mit der jeweiligen
+Fehlermeldung ab. Wer dieselbe Sperre schon exklusiv hält, etwa mit
+`flock -x <Datei> <Kommando>` oder über einen offenen Deskriptor,
+übergibt dem Skript `PLUR1BUS_DEPLOY_LOCK_HELD=1` und hält die Sperre
+bis zu dessen Ende. Der Bericht meldet dann `deployLock: "held-by-caller"`.
+Wartende Läufe des Schutz-Crons können sich bei einem langen Nachtrag
+aufstauen und laufen nach der Freigabe nacheinander ab.
+
 Gateway und andere Wartungsschreiber stoppen. Der Backfill verlangt
 `inactive` oder `failed` für die systemd-User-Unit `openclaw-gateway`
 und eine lesbare Prozessliste ohne OpenClaw-Gateway oder eingebetteten

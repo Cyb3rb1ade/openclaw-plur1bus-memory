@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { zstdCompressSync } from "node:zlib";
 
@@ -13,7 +16,14 @@ import { groupSpeakerFields } from "../lib/group-speaker-context.js";
 import { buildLexicalFtsIndex } from "../lib/recall-lexical-arm.js";
 import { createSnapshot } from "../lib/snapshot/store-snapshot.js";
 import { runCli } from "../scripts/group-speaker-backfill.mjs";
+import { acquireMemoryBackfillDeployLock } from "../scripts/lib/memory-backfill.mjs";
 import { makeTempDir } from "./helpers/temp-dir.js";
+
+const flockAvailable = process.platform !== "win32" && spawnSync("flock", ["--version"], { stdio: "ignore" }).status === 0;
+if (!flockAvailable) {
+  // Isolated fixtures can exercise the write path using the caller-lock declaration.
+  process.env.PLUR1BUS_DEPLOY_LOCK_HELD = "1";
+}
 
 const TIME = 1_800_000_000_000;
 const GROUP_KEY = "agent:main:telegram:group:-42:topic:7";
@@ -667,3 +677,51 @@ test("a failed or terminated query worker rejects apply and leaves the pending a
   assert.match(terminated.error, /Tabelle vor Gateway-Start aus dem Snapshot wiederherstellen/);
   assert.equal(readdirSync(f.audit).filter((name) => name.endsWith(".pending.jsonl")).length, 1);
 });
+
+test("group-speaker apply uses the deploy flock and reclaims the shared store lock after one minute",
+  { skip: !flockAvailable && "flock is unavailable on this host" }, async () => {
+    const f = await setup([row("A synthetic group memory without transcript evidence.")], []);
+    mkdirSync(join(f.home, ".locks"));
+    mkdirSync(f.audit);
+    const storeTag = createHash("sha256").update(f.base).digest("hex").slice(0, 12);
+    const storeLock = join(f.audit, `group-speaker-backfill.${storeTag}.lock`);
+    writeFileSync(storeLock, "{}");
+    const stale = new Date(Date.now() - 70_000);
+    utimesSync(storeLock, stale, stale);
+    const snapshotDir = await snapshot(f);
+    const lockPath = join(f.home, ".locks", "plur1bus-deploy.lock");
+    const probe = () => spawnSync("flock", ["-xn", lockPath, process.execPath, "-e", ""], { stdio: "ignore" }).status;
+    const checks = [];
+    const result = await cli(f, ["--apply", "--snapshot", snapshotDir], {
+      checkGateway: () => { checks.push(probe()); return STOPPED(); },
+    });
+    assert.equal(result.code, 0, result.error);
+    assert.deepEqual(JSON.parse(result.out).deployLock, { held: true });
+    assert.deepEqual(checks.slice(1), Array(checks.length - 1).fill(1));
+    assert.equal(probe(), 0);
+  });
+
+test("the shared deploy lock waits for a preceding holder to release it",
+  { skip: !flockAvailable && "flock is unavailable on this host", timeout: 10_000 }, async (t) => {
+    const home = makeTempDir("group-speaker-deploy-lock-");
+    mkdirSync(join(home, ".locks"));
+    const lockPath = join(home, ".locks", "plur1bus-deploy.lock");
+    const ready = join(home, "ready");
+    const holder = spawn("flock", ["-x", lockPath, process.execPath, "-e",
+      'require("node:fs").writeFileSync(process.argv[1], "locked"); setTimeout(() => {}, 750)', ready], { stdio: "ignore" });
+    t.after(() => holder.kill());
+    const exited = once(holder, "exit");
+    for (let i = 0; i < 250 && !existsSync(ready); i++) {
+      const closed = await Promise.race([exited, sleep(20)]);
+      assert.equal(closed, undefined, "holder exited before creating the rendezvous file");
+    }
+    assert.equal(readFileSync(ready, "utf8"), "locked");
+    const lock = acquireMemoryBackfillDeployLock(home);
+    try {
+      assert.deepEqual(lock.report, { held: true });
+      assert.equal(spawnSync("flock", ["-xn", lockPath, process.execPath, "-e", ""], { stdio: "ignore" }).status, 1);
+    } finally {
+      lock.release();
+    }
+    assert.deepEqual(await exited, [0, null]);
+  });

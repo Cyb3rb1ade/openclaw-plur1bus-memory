@@ -28,6 +28,10 @@ class WrapperTests(unittest.TestCase):
   self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.base=pathlib.Path(self.tmp.name)
   self.env=dict(os.environ,TEST_LOG=str(self.base/'calls'),ELEVENLABS_API_KEY='test-secret',ELEVENLABS_MODEL='eleven_v4',PYTHONPATH=str(self.base),TYPESAFE_API_KEY='')
   fake=self.base/'external-tools';fake.mkdir();ff=fake/'ffmpeg';ff.write_text('#!/usr/bin/env python3\nimport os,pathlib,sys\nif os.getenv("FAIL_CONVERT"):sys.exit(1)\npathlib.Path(sys.argv[-1]).write_bytes(b"audio")\n');ff.chmod(0o755);self.env['PATH']=str(fake)+':'+os.environ['PATH']
+  edge=fake/'edge-tts'
+  edge.write_text('#!/bin/sh\ntouch "$EDGE_ATTEMPT"\nexit 1\n')
+  edge.chmod(0o755)
+  self.env['EDGE_ATTEMPT']=str(self.base/'edge-attempt')
   (self.base/'sitecustomize.py').write_text('''import urllib.request,json,os
 class Response:
  def __enter__(self):return self
@@ -132,15 +136,41 @@ subprocess.run=run
    if case=='stale':self.env['PLUR1BUS_SPEECH_RUN_ID']='exact-run';context['createdAt']=now-2000;context['expiresAt']=now-1000;file.write_text(json.dumps(context))
    r=self.run_script('main','tts-auto.sh','Danke');self.assertEqual(r.returncode,0,r.stderr)
   logged=[json.loads(l)['context'] for l in (self.base/'jev-calls').read_text().splitlines()];self.assertEqual(logged,[[{'role':'user','content':'Synthetic current user'}],[],[]])
- def test_mixed_text_keeps_speaker_and_unique_file(self):
+ def test_mixed_text_keeps_speaker_and_unique_files(self):
+  texts=['Guten Tag. Dzień dobry. Jetzt weiter po polsku.','Dzień dobry. Teraz po polsku.']
+  payload=json.dumps([{'id':'pl','text':texts[1]},{'id':'de','text':texts[0]}],ensure_ascii=False)
   paths=[]
   for _ in range(2):
-   r=self.run_script('bernhardine','tts-auto.sh','Guten Tag. Dzień dobry. Jetzt weiter po polsku.');self.assertEqual(r.returncode,0,r.stderr);paths.append(r.stdout.strip())
-  self.assertNotEqual(*paths);self.assertEqual(len(self.calls()),2);self.assertEqual(len(set(c['url'] for c in self.calls())),1)
+   r=self.run_script('bernhardine','tts-auto.sh','--stdin',input=payload)
+   self.assertEqual(r.returncode,0,r.stderr)
+   paths.extend(self.audio_paths(r.stdout,['OK_DE','OK_PL']))
+  self.assertEqual(len(set(paths)),4)
+  self.assertEqual([c['body']['text'] for c in self.calls()],texts*2)
+  self.assertEqual(len({c['url'] for c in self.calls()}),1)
+ def audio_paths(self,stdout,expected_labels):
+  outputs=[line.split(':',1) for line in stdout.splitlines()]
+  self.assertEqual([label for label,_ in outputs],expected_labels)
+  paths=[pathlib.Path(path) for _,path in outputs]
+  for path in paths:
+   self.assertEqual(path.parent,self.base/'audio')
+   self.assertEqual(path.suffix,'.ogg')
+   self.assertGreater(path.stat().st_size,0)
+  return paths
  def test_all_identities_exact_words_stdout_and_no_fallback(self):
-  for a in AGENTS:
-   r=self.run_script(a,'tts-auto.sh','**Danke** 🐈');self.assertEqual(r.returncode,0,r.stderr);self.assertTrue(r.stdout.startswith('OK:'),r.stdout);self.assertEqual(len(r.stdout.splitlines()),1);self.assertNotIn('test-secret',r.stdout+r.stderr)
-  self.assertEqual([c['body']['text'] for c in self.calls()],['Danke 🐈']*3)
+  voices={'main':'el:MainTestVoice123','bernhardine':'el:BernhardineTestVoice123','heisenberg':'el:HeisenbergTestVoice123'}
+  expected=[]
+  for agent,voice in voices.items():
+   with self.subTest(agent=agent):
+    self.assertEqual(self.manager(agent,'set-voice',agent,voice).returncode,0)
+    texts=['Danke 🐈','Dziękuję 🐈'] if agent=='bernhardine' else ['Danke 🐈']
+    labels=['OK_DE','OK_PL'] if agent=='bernhardine' else ['OK']
+    r=self.run_script(agent,'tts-auto.sh',*(f'**{text}**' for text in texts))
+    self.assertEqual(r.returncode,0,r.stderr)
+    self.audio_paths(r.stdout,labels)
+    self.assertNotIn('test-secret',r.stdout+r.stderr)
+    expected.extend((text,voice[3:]) for text in texts)
+  self.assertEqual([(c['body']['text'],c['url'].split('/text-to-speech/',1)[1].split('?',1)[0])
+                    for c in self.calls()],expected)
  def test_9500_characters_pass_through_without_jev(self):
   self.expressive_config('active')
   text='ä🐈'*4750
@@ -171,19 +201,21 @@ import os, pathlib, sys
 args=sys.argv
 assert '--text' not in args
 data=pathlib.Path(args[args.index('--file')+1]).read_bytes()
-pathlib.Path(os.environ['EDGE_INPUT']).write_bytes(data)
+voice=args[args.index('--voice')+1]
+(pathlib.Path(os.environ['EDGE_INPUT'])/voice).write_bytes(data)
 pathlib.Path(args[args.index('--write-media')+1]).write_bytes(b'audio')
 """)
   fake.chmod(0o755)
-  received=self.base/'edge-input';self.env['EDGE_INPUT']=str(received)
+  received=self.base/'edge-input';received.mkdir();self.env['EDGE_INPUT']=str(received)
   text='ä🐈'*29999+'ä.'
   self.assertGreater(len(text.encode()),131071)
   self.assertEqual(self.manager('bernhardine','set-voice','bernhardine','edge-katja').returncode,0)
-  payload=[{'id':'de','text':text},{'id':'pl','text':''}]
+  payload=[{'id':'de','text':text},{'id':'pl','text':'Dzień dobry.'}]
   r=self.run_script('bernhardine','tts-bilingual.sh','--stdin',input=json.dumps(payload,ensure_ascii=False))
   self.assertEqual(r.returncode,0,r.stderr)
-  self.assertTrue(r.stdout.startswith('OK_DE:'))
-  self.assertEqual(received.read_text(),text)
+  self.audio_paths(r.stdout,['OK_DE','OK_PL'])
+  self.assertEqual((received/'de-DE-KatjaNeural').read_text(),text)
+  self.assertEqual((received/'pl-PL-ZofiaNeural').read_text(),'Dzień dobry.')
   self.assertNotIn('speech_truncated',r.stderr)
  def test_piper_caps_utf8_argument_at_kernel_limit_and_reports_it(self):
   sherpa=self.base/'runtime/tools/sherpa-onnx-tts'
@@ -214,9 +246,30 @@ pathlib.Path(out).write_bytes(b'audio')
  def test_synth_and_conversion_failure_no_success(self):
   for key in ['FAIL_SYNTH','FAIL_CONVERT']:
    self.env[key]='1';r=self.run_script('main','tts-auto.sh','Hallo');self.assertNotEqual(r.returncode,0);self.assertEqual(r.stdout,'');self.env.pop(key)
- def test_empty_language_is_skipped_without_false_partial_failure(self):
-  r=self.run_script('bernhardine','tts-bilingual.sh','','Dzień dobry.');self.assertEqual(r.returncode,0,r.stderr);self.assertTrue(r.stdout.startswith('OK_PL:'),r.stdout);self.assertEqual(len(self.calls()),1)
+ def test_empty_or_missing_language_is_rejected_before_synthesis(self):
+  for voice in ['el-otto','edge-katja']:
+   self.assertEqual(self.manager('bernhardine','set-voice','bernhardine',voice).returncode,0)
+   for script,args,payload in [
+    ('tts-bilingual.sh',('','Dzień dobry.'),None),
+    ('tts-auto.sh',('Hallo.',' \t'),None),
+    ('tts-auto.sh',('Hallo.','\u00a0'),None),
+    ('tts-auto.sh',('Hallo.',),None),
+    ('tts-auto.sh',('--stdin',),[{'id':'de','text':'Hallo.'}]),
+    ('tts-bilingual.sh',('--stdin',),[{'id':'de','text':'Hallo.'},{'id':'pl','text':' \t'}]),
+    ('tts-auto.sh',('--stdin',),[{'id':'pl','text':'Dzień dobry.'},{'id':'de','text':''}]),
+   ]:
+    with self.subTest(voice=voice,script=script,args=args,payload=payload):
+     r=self.run_script('bernhardine',script,*args,input=None if payload is None else json.dumps(payload))
+     self.assertNotEqual(r.returncode,0)
+     self.assertEqual(r.stdout,'')
+     self.assertIn('requires both nonempty German and Polish versions',r.stderr)
+  self.assertEqual(self.calls(),[])
+  self.assertFalse((self.base/'edge-attempt').exists())
+  self.assertEqual(list((self.base/'audio').glob('*.ogg')),[])
  def test_partial_bilingual_success_and_one_speaker(self):
-  r=self.run_script('bernhardine','tts-bilingual.sh','Hallo','FAIL');self.assertNotEqual(r.returncode,0);self.assertTrue(r.stdout.startswith('OK_DE:'),r.stdout+r.stderr);self.assertNotIn('OK_PL:',r.stdout)
+  r=self.run_script('bernhardine','tts-auto.sh','Hallo','FAIL')
+  self.assertNotEqual(r.returncode,0)
+  self.audio_paths(r.stdout,['OK_DE'])
+  self.assertIn('ERR_PL:generation_failed',r.stderr)
   self.assertEqual([c['body']['text'] for c in self.calls()],['Hallo','FAIL']);self.assertEqual(len(set(c['url'] for c in self.calls())),1)
 if __name__=='__main__':unittest.main(verbosity=2)

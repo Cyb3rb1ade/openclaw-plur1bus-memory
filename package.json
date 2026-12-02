@@ -1,6 +1,6 @@
 {
   "name": "@cyb3rb1ade/plur1bus-memory",
-  "version": "7.21.15",
+  "version": "7.21.16",
   "description": "Persistent, per-agent memory for OpenClaw. Turns every conversation into lasting knowledge — recalls, learns, and grows with your agent.",
   "type": "module",
   "main": "./index.js",
@@ -30,6 +30,7 @@
     "docs/runbooks/",
     "docs/configuration.md",
     "docs/group-speaker-backfill.md",
+    "docs/session-key-backfill.md",
     "docs/supersession.md",
     "docs/compatibility-openclaw.md",
     "docs/engine-api.md",

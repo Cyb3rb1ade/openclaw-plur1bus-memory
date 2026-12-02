@@ -1,17 +1,20 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { makeTempDir } from "./helpers/temp-dir.js";
-import { runSupersessionScan, parseSupersessionVerdict, selectSupersessionCandidates, supersessionScanReads } from "../lib/supersession-scan.js";
-import { openSupersessionStore, supersessionHash } from "../lib/supersession-store.js";
+import { dryRunSupersessionBackfill, openSupersessionBackfillAgents, runSupersessionScan, parseSupersessionVerdict, selectSupersessionCandidates, supersessionScanReads } from "../lib/supersession-scan.js";
+import { openSupersessionStore, reserveBackfillCall, supersessionBackfillProgress, supersessionDirectory, supersessionHash } from "../lib/supersession-store.js";
 import { applySupersession, recordRenderedSupersession, resolveSupersessionConfig, supersessionMetrics, supersessionRecallSummary } from "../lib/supersession-recall.js";
 import { buildControlPlaneProjection } from "../lib/control-plane-projection.js";
 import { createControlUiHttpHandler } from "../lib/setup/control-ui-plugin-runtime.js";
 import { renderStatus } from "../lib/telegram-commands/status.js";
 import { readAtOf } from "../engine/config/engine-config-schema.js";
 import { buildSupersessionReport } from "../scripts/supersession-report.mjs";
+import { buildSupersessionBackfillEstimate } from "../scripts/supersession-backfill.mjs";
 
 const sessionKey = "agent:main:telegram:default:direct:42";
 const memoryCtx = { agentId: "main" };
@@ -158,7 +161,18 @@ test("the manifest and engine runtime have the same guarded defaults", () => {
   const schema = manifest.configSchema.properties.recall.properties.supersession;
   assert.equal(schema.additionalProperties, false);
   assert.deepEqual(schema.properties.mode.enum, ["off", "shadow", "on"]);
-  assert.deepEqual(Object.fromEntries(Object.entries(schema.properties).map(([name, p]) => [name, p.default])), resolveSupersessionConfig());
+  const { backfill: backfillSchema, ...scanSchema } = schema.properties;
+  const { backfill, ...scan } = resolveSupersessionConfig();
+  assert.deepEqual(Object.fromEntries(Object.entries(scanSchema).map(([name, p]) => [name, p.default])), scan);
+  assert.deepEqual(backfill, {
+    enabled: false, maxCallsPerDay: 24, maxCallsPerRun: 3, maxMsPerRun: 30_000, minSimilarity: 0.75, maxSimilarity: 0.95,
+    maxPairsPerRow: 2, maxAgeDays: 0,
+  });
+  assert.deepEqual(resolveSupersessionConfig({ backfill: { minSimilarity: 0.99, maxSimilarity: 0.9 } }).backfill, backfill);
+  assert.equal(backfillSchema.additionalProperties, false);
+  assert.equal(backfillSchema.properties.maxMsPerRun.maximum, 150_000);
+  assert.equal(resolveSupersessionConfig({ jobTimeoutMs: 40_000, backfill: { maxMsPerRun: 60_000 } }).backfill.maxMsPerRun, 20_000);
+  assert.ok([backfillSchema, ...Object.values(backfillSchema.properties)].every(field => !Object.hasOwn(field, "default")));
   assert.equal(resolveSupersessionConfig().mode, "off");
   assert.equal(resolveSupersessionConfig({ mode: "bogus", timeoutMs: Infinity }).mode, "off");
   assert.equal(resolveSupersessionConfig({ timeoutMs: Infinity }).timeoutMs, 150);
@@ -230,6 +244,9 @@ test("Lance read adapter pages newer rows and ranks Arrow vectors without row wr
       const reads = supersessionScanReads(table);
       const page = await reads.readNewer({ createdAt: 10, id: older.id }, 25);
       assert.deepEqual(page.map(entry => entry.id), [newer.id]);
+      for await (const candidate of reads.readOlder(page[0])) {
+        assert.ok(Math.abs(candidate._distance - 0.4) < 1e-6);
+      }
       assert.deepEqual((await selectSupersessionCandidates(page[0], reads.readOlder(page[0]), memoryCtx)).map(entry => entry.id), [older.id]);
       assert.equal(await table.countRows(), 3);
     } finally {
@@ -253,11 +270,24 @@ test("native reads cap both pages, preserve timestamp/UUID order and prefilter t
   try {
     const table = await connection.createTable("memories", [...tied.toReversed(), ...crowd, ...foreign, older]);
     try {
-      const { readNewer, readOlder } = supersessionScanReads(table);
+      const { readNewer, readOlder, readBackfill, readBackfillPair, hasBackfillRows, countBackfill } = supersessionScanReads(table);
       const page = await readNewer({ createdAt: 12, id: "ffffffff-ffff-ffff-ffff-ffffffffffff" }, 20);
       assert.deepEqual(page.map(entry => entry.id), tied.slice(0, 100).map(entry => entry.id));
       assert.equal(page[0].unused, undefined);
       assert.deepEqual((await readNewer(page.at(-1), 20)).map(entry => entry.id), tied.slice(100).map(entry => entry.id));
+      const window = { anchor: { createdAt: 20, id: "" }, oldestAt: 11 };
+      assert.equal(await countBackfill(window), crowd.length + foreign.length);
+      const tiedWindow = { ...window, anchor: { createdAt: 20, id: tied.at(-1).id } };
+      const reverse = await readBackfill(tiedWindow, null, null);
+      assert.deepEqual(reverse.map(entry => entry.id), tied.toReversed().slice(0, 100).map(entry => entry.id));
+      assert.ok(reverse[0].vector);
+      assert.equal(await hasBackfillRows(tiedWindow, "main"), true);
+      assert.equal(await hasBackfillRows(tiedWindow, "different"), false);
+      assert.equal(await hasBackfillRows({ ...tiedWindow, cursor: { createdAt: 11, id: "" } }, "main"), false);
+      assert.deepEqual((await readBackfillPair(older.id, reverse[0].id)).map(entry => entry.id), [older.id, reverse[0].id]);
+      const remaining = await readBackfill(tiedWindow, reverse.at(-1));
+      assert.deepEqual(remaining.slice(0, 2).map(entry => entry.id), tied.toReversed().slice(100).map(entry => entry.id));
+      assert.equal(remaining.length, 2 + crowd.length + foreign.length);
       const candidates = [];
       for await (const candidate of readOlder(page[0])) candidates.push(candidate);
       assert.equal(candidates.length, 20);
@@ -308,7 +338,7 @@ test("report counts verdicts by UTC day and class and checks stale edges outside
   const day = Date.UTC(2026, 11, 1);
   const sidecar = openSupersessionStore(baseDir, "main", { write: true });
   sidecar.record("", a, b, verdict, "test-model", day);
-  sidecar.record("", a, c, verdict, "test-model", day);
+  sidecar.record("", a, c, verdict, "test-model", day, "backfill");
   sidecar.record("", a, d, { ...verdict, relation: "ERGÄNZT" }, "test-model", day + 86_400_000);
   sidecar.record("other", c, d, verdict, "test-model", day);
   sidecar.close();
@@ -322,6 +352,10 @@ test("report counts verdicts by UTC day and class and checks stale edges outside
     assert.equal(report.sample.length, 1);
     assert.equal(report.sample[0].stale, true);
     assert.equal(report.sample[0].newerText, undefined);
+    const filtered = await buildSupersessionReport({ base: baseDir, agent: "main", countsSource: "scan", sampleSource: "backfill" });
+    assert.equal(filtered.countsByDay["2026-12-01"].ERSETZT, 1);
+    assert.equal(filtered.staleLinks, 1);
+    assert.deepEqual(filtered.sample.map(edge => [edge.source, edge.newer]), [["backfill", c.id]]);
   } finally {
     connection.close();
   }
@@ -353,4 +387,465 @@ test("first run sets the watermark and a capped run resumes without rejudging a 
   assert.equal(calls.length, 2);
   assert.deepEqual(new Set(calls.map(call => call.A.text)), new Set(olderRows.map(r => r.text)));
   assert.ok(calls.every(call => call.B.text === firstChunk.text));
+});
+
+test("historical scan resumes in reverse order after an abort, with independent budgets", async () => {
+  const baseDir = fixture();
+  const [a, b, historical, newestHistorical, recent] = [row(100, 0.8), row(200, 0.85), row(300, 1), row(400, 1), row(1_100_000, 1)];
+  const calls = [];
+  let now = 1_000_000;
+  let controller = new AbortController();
+  const options = {
+    baseDir, agentId: "main", namespace: "", memoryCtx, now: () => now,
+    config: resolveSupersessionConfig({
+      mode: "on", maxCallsPerRun: 1, maxCallsPerDay: 1,
+      backfill: { enabled: true, maxCallsPerRun: 2, maxCallsPerDay: 2 },
+    }),
+    readNewer: (cursor, cutoff) => recent.createdAt > cursor.createdAt && recent.createdAt <= cutoff ? [recent] : [],
+    readBackfill: (_window, cursor) => [newestHistorical, historical, b, a].filter(item => !cursor || item.createdAt < cursor.createdAt),
+    readOlder: newer => newer.id === historical.id || newer.id === recent.id ? [a, b] : [],
+    readBackfillPair: () => [a, historical],
+    complete: async messages => {
+      const pair = JSON.parse(messages[1].content);
+      calls.push([pair.A.text, pair.B.text]);
+      if (pair.A.text === a.text && pair.B.text === historical.text && calls.length === 3) controller.abort();
+      return { model: "test", text: JSON.stringify(verdict) };
+    },
+  };
+  assert.equal((await runSupersessionScan({ ...options, config: { ...options.config, backfill: { enabled: false } } })).reason, "initialized");
+  now += 1_000_000;
+  const first = await runSupersessionScan({ ...options, signal: controller.signal });
+  assert.equal(first.checked, 1);
+  assert.equal(first.backfill.checked, 1);
+  assert.equal(first.backfill.failed, 0);
+  assert.equal(first.backfill.reason, "aborted");
+  const progress = () => {
+    const store = openSupersessionStore(baseDir, "main");
+    try { return store.backfill(""); } finally { store.close(); }
+  };
+  assert.equal(progress().cursor.createdAt, newestHistorical.createdAt);
+  controller = new AbortController();
+  const capped = await runSupersessionScan({ ...options, signal: controller.signal });
+  assert.equal(capped.reason, "daily_limit");
+  assert.equal(capped.backfill.checked, 1);
+  assert.equal(capped.backfill.reason, "complete");
+  now += 86_400_000;
+  const resumed = await runSupersessionScan({ ...options, signal: controller.signal });
+  assert.equal(resumed.checked, 1);
+  assert.equal(resumed.backfill.checked, 0);
+  assert.deepEqual(calls, [
+    [b.text, recent.text], [b.text, historical.text], [a.text, historical.text],
+    [a.text, historical.text], [a.text, recent.text],
+  ]);
+  assert.equal(progress().cursor.createdAt, a.createdAt);
+  assert.equal(progress().checkedRows, 4);
+  assert.equal(progress().eligibleRows, 4);
+  assert.equal(progress().done, true);
+  assert.equal(supersessionMetrics(baseDir, "main").backfill.openFailures, 0);
+  assert.equal(supersessionMetrics(baseDir, "main").backfill.finalFailures, 0);
+});
+
+test("backfill dry run and scan share ACL, normalized cosine band, pair cap and hash dedupe", async () => {
+  const baseDir = fixture();
+  const newer = row(700, 1, { vector: [2, 0] });
+  const a = row(100, 0.89);
+  const aRevision = { ...a, text: "edited since original judgment" };
+  const b = row(200, 0.85);
+  const c = row(300, 0.76);
+  const excluded = [
+    row(401, 0.95), row(402, 0.73), row(403, 0.92, { sessionKey: sessionKey.replace("42", "43") }),
+    row(404, 0.92, { expiresAt: 500 }), row(405, 0.92, { ownerUserId: "user:v1:telegram:999" }),
+  ];
+  const newest = row(800, 1, { sessionKey: "" });
+  const store = openSupersessionStore(baseDir, "main", { write: true });
+  store.checkpoint("", { createdAt: 1_000, id: "" });
+  store.record("", a, newer, verdict, "test-model", 1_000);
+  store.record("", aRevision, newer, verdict, "test-model", 1_001);
+  const path = store.path;
+  store.close();
+  const bytes = readFileSync(path);
+  const options = {
+    baseDir, agentId: "main", namespace: "", memoryCtx, now: () => 1_000_000,
+    config: resolveSupersessionConfig({ mode: "on", backfill: { enabled: true } }),
+    countBackfill: () => 2,
+    readBackfill: (_window, cursor, _signal, inventory) => {
+      assert.equal(inventory, undefined, "no gateway inventory pass");
+      return cursor ? [] : [newest, newer];
+    },
+    readNewer: () => [],
+    readOlder: () => [a, b, c, ...excluded],
+  };
+  const estimate = await dryRunSupersessionBackfill({ ...options, complete: assert.fail });
+  assert.deepEqual(readFileSync(path), bytes);
+  assert.equal(estimate.historicalRows, 2);
+  assert.equal(estimate.eligibleRows, 1);
+  assert.equal(estimate.pairsInBand, 3);
+  assert.equal(estimate.similarityHistogram["0.85"], 2);
+  assert.equal(estimate.similarityHistogram["0.75"], 1);
+  assert.equal(estimate.estimatedCalls, 1);
+  assert.equal(estimate.estimatedDays, 1);
+  const called = [];
+  const result = await runSupersessionScan({
+    ...options,
+    complete: async messages => {
+      called.push(JSON.parse(messages[1].content).A.text);
+      return { text: JSON.stringify(verdict) };
+    },
+  });
+  assert.deepEqual(called, [b.text]);
+  assert.equal(result.backfill.checked, 1);
+  const progress = supersessionMetrics(baseDir, "main").backfill;
+  assert.equal(progress.checkedRows, 2);
+  assert.equal(progress.eligibleRows, 1);
+});
+
+test("reset revisits a newly keyed row behind a completed reverse cursor and reuses judgments", async () => {
+  const baseDir = fixture();
+  const older = row(100, 0.8);
+  const known = row(200, 1);
+  const unkeyed = row(300, 1, { sessionKey: "" });
+  const called = [];
+  const options = {
+    baseDir, agentId: "main", namespace: "", memoryCtx, now: () => 1_000_000,
+    config: resolveSupersessionConfig({ mode: "on", backfill: { enabled: true } }),
+    readNewer: () => [],
+    readBackfill: () => [unkeyed, known, older],
+    readOlder: newer => newer.id !== older.id ? [older] : [],
+    complete: async messages => {
+      called.push(JSON.parse(messages[1].content).B.text);
+      return { text: JSON.stringify(verdict) };
+    },
+  };
+  assert.equal((await runSupersessionScan(options)).backfill.checked, 1);
+  assert.equal(supersessionMetrics(baseDir, "main").backfill.done, true);
+  unkeyed.sessionKey = sessionKey;
+  assert.equal(supersessionBackfillProgress(baseDir, "main", { reset: true }), 1);
+  assert.equal((await runSupersessionScan(options)).backfill.checked, 1);
+  assert.deepEqual(called, [known.text, unkeyed.text]);
+});
+
+test("a failed historical pair is retried once on a later run and survives the row checkpoint", async () => {
+  const baseDir = fixture();
+  const [a, b, next, newer] = [row(100, 0.89), row(200, 0.85), row(300, 1), row(400, 1)];
+  const calls = [];
+  const options = {
+    baseDir, agentId: "main", namespace: "", memoryCtx, now: () => 1_000_000,
+    config: resolveSupersessionConfig({ mode: "on", backfill: { enabled: true, maxCallsPerRun: 1 } }),
+    readNewer: () => [],
+    readBackfill: (_window, cursor) => [newer, next].filter(row => !cursor || row.createdAt < cursor.createdAt),
+    readOlder: row => row.id === newer.id ? [a] : [b],
+    readBackfillPair: () => [a, newer],
+    complete: async messages => {
+      const { A } = JSON.parse(messages[1].content);
+      calls.push(A.text);
+      if (calls.length === 1) throw new Error("model unavailable");
+      return { text: A.text === a.text ? "bad JSON" : JSON.stringify(verdict) };
+    },
+  };
+  assert.equal((await runSupersessionScan(options)).backfill.failed, 1);
+  const first = supersessionMetrics(baseDir, "main").backfill;
+  assert.equal(first.cursorAt, newer.createdAt);
+  assert.equal(first.openFailures, 1);
+  assert.equal((await runSupersessionScan(options)).backfill.failed, 1);
+  await runSupersessionScan(options);
+  await runSupersessionScan(options);
+  assert.deepEqual(calls, [a.text, a.text, b.text]);
+  const progress = supersessionMetrics(baseDir, "main").backfill;
+  assert.equal(progress.openFailures, 0);
+  assert.equal(progress.finalFailures, 1);
+  assert.equal(progress.done, true);
+});
+
+test("durable progress and per-agent daily counters reach status and the dashboard", async () => {
+  const baseDir = fixture();
+  const store = openSupersessionStore(baseDir, "main", { write: true });
+  store.saveBackfill("active", { eligibleRows: 9, checkedRows: 10, cursor: { createdAt: 100 }, done: false });
+  store.close();
+  const dir = supersessionDirectory(baseDir);
+  const now = Date.now();
+  assert.equal(reserveBackfillCall(dir, "worker", now, 2), true);
+  assert.equal(reserveBackfillCall(dir, "main", now, 2), true);
+  assert.equal(reserveBackfillCall(dir, "main", now, 2), false);
+  const options = { namespace: "active", enabled: true };
+  const status = supersessionMetrics(baseDir, "main", null, options);
+  const summary = supersessionRecallSummary(baseDir, ["main", "worker"], options);
+  assert.deepEqual(summary.byAgent[0].backfill, status.backfill);
+  assert.match(renderStatus({ supersession: { mode: "on", ...status } }), /Backfill: 10 checked so far, 9 eligible, 1 calls today \(UTC\), cursor 1970-01-01T.*done no.*0 open \/ 0 final failures/);
+  const projection = buildControlPlaneProjection({ config: { recall: { supersession: { mode: "on" } } }, supersessionRecall: summary });
+  assert.deepEqual(projection.supersessionRecall.byAgent[0].backfill, status.backfill);
+  const handler = createControlUiHttpHandler({ getProjection: async () => projection });
+  const response = { setHeader() {}, end(body) { this.body = body; } };
+  await handler({ method: "GET", url: "/plugins/memory-lancedb-namespaced/control" }, response);
+  assert.match(response.body, /<td>10 checked, 9 eligible<\/td><td>1<\/td><td>1970-01-01T[^<]+<\/td><td>No<\/td><td>0 open \/ 0 final<\/td>/);
+});
+
+test("legacy verdict sources read as regular scan and migrate on the first write", async () => {
+  const baseDir = fixture();
+  const [a, b] = [row(100, 0.8), row(200, 1)];
+  const store = openSupersessionStore(baseDir, "main", { write: true });
+  store.record("", a, b, verdict, "test-model", 1000);
+  const path = store.path;
+  store.close();
+  const legacy = new DatabaseSync(path);
+  legacy.exec("ALTER TABLE verdicts DROP COLUMN source");
+  legacy.close();
+  const bytes = readFileSync(path);
+  const report = await buildSupersessionReport({ base: baseDir, agent: "main", countsSource: "scan", sampleSource: "backfill" });
+  assert.equal(report.countsByDay["1970-01-01"].ERSETZT, 1);
+  assert.deepEqual(report.sample, []);
+  assert.deepEqual(readFileSync(path), bytes);
+  const migrated = openSupersessionStore(baseDir, "main", { write: true });
+  try {
+    assert.equal(migrated.links("", a.id, 0.9)[0].source, "scan");
+  } finally {
+    migrated.close();
+  }
+});
+
+test("the operator estimate opens the configured namespace and never creates its absent sidecar", async () => {
+  const { connect } = await import("@lancedb/lancedb");
+  const root = fixture();
+  const base = join(root, "active");
+  const agentDir = join(base, "main");
+  mkdirSync(agentDir, { recursive: true });
+  const connection = await connect(agentDir);
+  try {
+    const table = await connection.createTable("memories", [row(100, 0.83), row(200, 1, { vector: [2, 0] })]);
+    table.close();
+  } finally {
+    connection.close();
+  }
+  const cfg = join(root, "config.json");
+  writeFileSync(cfg, JSON.stringify({
+    namespaces: { activeWriteNamespace: "active" }, recall: { supersession: { backfill: { maxCallsPerDay: 1 } } },
+  }));
+  const estimate = await buildSupersessionBackfillEstimate({ base, all: true, config: cfg });
+  assert.deepEqual(readdirSync(base), ["main"]);
+  const [agent] = estimate.agents;
+  assert.equal(agent.namespace, "active");
+  assert.equal(agent.assumedAnchor, true);
+  assert.equal(agent.historicalRows, 2);
+  assert.equal(agent.eligibleRows, 2);
+  assert.equal(agent.pairsInBand, 1);
+  assert.equal(agent.estimatedCalls, 1);
+  assert.equal(agent.maxCallsPerDay, 1);
+  assert.doesNotMatch(JSON.stringify(estimate), /Stand/);
+});
+
+test("the budget roster reserves space for unstarted agents and retries, and excludes finished and ineligible agents", async () => {
+  const baseDir = fixture();
+  for (const id of ["finished", "retry"]) {
+    const store = openSupersessionStore(baseDir, id, { write: true });
+    store.saveBackfill("active", { done: true });
+    if (id === "retry") store.rememberBackfillFailure("active", "fixture-pair");
+    store.close();
+  }
+  const checked = [];
+  const agents = await openSupersessionBackfillAgents({
+    baseDir, agentId: "main", namespace: "active", scheduled: ["finished", "empty", "new", "retry", "main"],
+    backfill: { maxAgeDays: 0 }, now: 100,
+    hasBackfillRows: async (id, window) => {
+      checked.push(id);
+      assert.equal(window.anchor.createdAt, 100);
+      return id === "new";
+    },
+  });
+  assert.deepEqual(checked, ["empty", "new"]);
+  assert.deepEqual(agents, ["main", "new", "retry"]);
+});
+
+test("the UTC backfill cap is divided among open agents and unused shares are released", () => {
+  const dir = supersessionDirectory(fixture(), true);
+  const now = 0;
+  const agents = ["worker", "main", "empty"];
+  const reserve = (agent, time = now, roster = agents) => reserveBackfillCall(dir, agent, time, 4, roster);
+  assert.equal(reserve("worker"), true);
+  assert.equal(reserve("worker"), false);
+  assert.equal(reserve("main"), true);
+  assert.equal(reserve("main"), false);
+  const open = ["worker", "main"];
+  assert.equal(reserve("worker", now, open), true);
+  assert.equal(reserve("worker", now, open), false);
+  assert.equal(reserve("main", now, open), true);
+  assert.equal(reserve("main", now, open), false);
+  // With fewer calls than open agents the extra slots rotate each day.
+  const moreAgents = ["a", "b", "c", "d", "e"];
+  assert.equal(reserve("a", 86_400_000, moreAgents), false);
+  assert.equal(reserve("e", 86_400_000, moreAgents), true);
+});
+
+
+test("operator estimate emits error types without printing invalid config contents", async () => {
+  const base = fixture();
+  const invalidConfig = join(base, "private-config.json");
+  writeFileSync(invalidConfig, "unparseable confidential chat config");
+  const errorPath = join(base, "cli.stderr");
+  const stderr = openSync(errorPath, "w");
+  try {
+    const result = spawnSync(process.execPath, ["scripts/supersession-backfill.mjs", "--base", base, "--all",
+      "--config", invalidConfig], { stdio: ["ignore", "ignore", stderr] });
+    assert.equal(result.status, 1);
+  } finally {
+    closeSync(stderr);
+  }
+  const diagnostics = readFileSync(errorPath, "utf8");
+  assert.match(diagnostics, /SyntaxError/);
+  assert.doesNotMatch(diagnostics, /confidential chat/);
+  mkdirSync(join(base, "main", "memories.lance"), { recursive: true });
+  const { agents } = await buildSupersessionBackfillEstimate({ base, all: true });
+  assert.equal(agents[0].error, "read_failed");
+  assert.match(agents[0].cause, /Error/);
+});
+
+test("unused shares from an absent agent become available during the UTC day", () => {
+  const dir = supersessionDirectory(fixture(), true);
+  const agents = ["absent", "main", "worker"];
+  const hour = 3_600_000;
+  const reserve = (agent, slot) => reserveBackfillCall(dir, agent, slot * hour, 18, agents, 3);
+  for (const agent of ["main", "worker"]) {
+    for (let i = 0; i < 6; i++) assert.equal(reserve(agent, 18 + Math.floor(i / 3)), true);
+    assert.equal(reserve(agent, 20), false);
+  }
+  assert.equal(reserve("main", 22), true);
+  assert.equal(reserve("worker", 22), true);
+  assert.equal(reserve("main", 22), true);
+  assert.equal(reserve("worker", 22), false);
+  for (let i = 0; i < 3; i++) assert.equal(reserve("worker", 23), true);
+  assert.equal(reserve("main", 23), false);
+});
+
+test("forward and backfill stop before a model call that no longer fits their deadline", async () => {
+  for (const backfill of [false, true]) {
+    const baseDir = fixture();
+    const [a, b, newer] = [row(100, 0.8), row(200, 0.85), row(300, 1)];
+    const store = openSupersessionStore(baseDir, "main", { write: true });
+    store.checkpoint("", { createdAt: 1, id: "" });
+    store.close();
+    let now = 1_000_000;
+    const called = [];
+    const result = await runSupersessionScan({
+      baseDir, agentId: "main", namespace: "", memoryCtx, now: () => now,
+      config: resolveSupersessionConfig({ mode: "on", jobTimeoutMs: backfill ? 60_000 : 12_000,
+        backfill: { enabled: backfill, maxMsPerRun: 12_000 } }),
+      readNewer: () => backfill ? [] : [newer],
+      readBackfill: () => [newer],
+      readOlder: () => [a, b],
+      complete: async () => {
+        called.push(now);
+        now += 6500;
+        return { text: JSON.stringify(verdict) };
+      },
+    });
+    const stats = backfill ? result.backfill : result;
+    assert.equal(stats.reason, "time_budget");
+    assert.equal(stats.checked, 1);
+    assert.equal(stats.failed, 0);
+    assert.equal(called.length, 1);
+    const after = openSupersessionStore(baseDir, "main");
+    try {
+      assert.equal(after.cursor("").createdAt, 1);
+      if (backfill) assert.equal(after.backfill("").cursor, null);
+    } finally { after.close(); }
+  }
+});
+
+test("deadline cancellation leaves the retry open and does not charge the day's reservation", async () => {
+  const baseDir = fixture();
+  const [a, b] = [row(100, 0.8), row(200, 1)];
+  const now = 1_000_000;
+  const options = {
+    baseDir, agentId: "main", namespace: "", memoryCtx, now: () => now,
+    config: resolveSupersessionConfig({ mode: "on", backfill: { enabled: true, maxCallsPerDay: 2 } }),
+    readNewer: () => [], readBackfill: () => [b], readOlder: () => [a],
+    readBackfillPair: () => [a, b],
+  };
+  await runSupersessionScan({ ...options, complete: async () => ({ text: "invalid" }) });
+  const controller = new AbortController();
+  const canceled = await runSupersessionScan({ ...options, signal: controller.signal, complete: async () => {
+    controller.abort();
+    throw new Error("transport canceled");
+  } });
+  assert.equal(canceled.backfill.reason, "aborted");
+  assert.equal(canceled.backfill.checked, 0);
+  assert.equal(canceled.backfill.failed, 0);
+  assert.equal(supersessionMetrics(baseDir, "main").backfill.openFailures, 1);
+  const resumed = await runSupersessionScan({ ...options, complete: async () => ({ text: JSON.stringify(verdict) }) });
+  assert.equal(resumed.backfill.checked, 1);
+  assert.equal(supersessionMetrics(baseDir, "main").backfill.finalFailures, 0);
+});
+
+test("failure causes are redacted and surfaced separately in the result, status and dashboard", async () => {
+  const baseDir = fixture();
+  const [a, b, c, forward, history] = [row(100, 0.8), row(200, 0.82), row(300, 0.85), row(400, 1), row(350, 1)];
+  const store = openSupersessionStore(baseDir, "main", { write: true });
+  store.checkpoint("", { createdAt: 1, id: "" });
+  store.close();
+  let called = 0;
+  const result = await runSupersessionScan({
+    baseDir, agentId: "main", namespace: "", memoryCtx, now: () => 1_000_000,
+    config: resolveSupersessionConfig({ mode: "on", callTimeoutMs: 100, maxErrorRate: 1,
+      backfill: { enabled: true, maxPairsPerRow: 3 } }),
+    readNewer: () => [forward], readBackfill: () => [history], readOlder: () => [a, b, c],
+    complete: async () => {
+      switch (called++ % 3) {
+        case 0: throw new Error("private provider content");
+        case 1: return { text: "private invalid output" };
+        default: return new Promise(resolve => setTimeout(resolve, 125));
+      }
+    },
+  });
+  const expected = { timeout: 1, provider: 1, invalid: 1 };
+  assert.deepEqual(result.failures, expected);
+  assert.deepEqual(result.backfill.failures, expected);
+  assert.doesNotMatch(JSON.stringify(result), /private/);
+  const options = { enabled: true };
+  const status = supersessionMetrics(baseDir, "main", null, options);
+  assert.deepEqual(status.scan.failures, expected);
+  assert.deepEqual(status.backfill.failures, expected);
+  assert.match(renderStatus({ supersession: { mode: "on", ...status } }), /Scan.*timeout 1, provider 1, invalid 1/);
+  assert.match(renderStatus({ supersession: { mode: "on", ...status } }), /Backfill.*timeout 1, provider 1, invalid 1/);
+  const summary = supersessionRecallSummary(baseDir, ["main"], options);
+  const projection = buildControlPlaneProjection({ config: { recall: { supersession: { mode: "on" } } }, supersessionRecall: summary });
+  const handler = createControlUiHttpHandler({ getProjection: async () => projection });
+  const response = { setHeader() {}, end(body) { this.body = body; } };
+  await handler({ method: "GET", url: "/plugins/memory-lancedb-namespaced/control" }, response);
+  assert.match(response.body, /Forward failures/);
+  assert.match(response.body, /Backfill failures/);
+  assert.equal([...response.body.matchAll(/timeout 1, provider 1, invalid 1/g)].length, 2);
+});
+
+test("crossing the scan or backfill deadline refunds the reservation and leaves the pair unjudged", async () => {
+  for (const backfill of [false, true]) {
+    const baseDir = fixture();
+    const [older, newer] = [row(100, 0.8), row(200, 1)];
+    const store = openSupersessionStore(baseDir, "main", { write: true });
+    store.checkpoint("", { createdAt: 1, id: "" });
+    store.close();
+    let now = 1_000_000;
+    const options = {
+      baseDir, agentId: "main", namespace: "", memoryCtx, now: () => now,
+      config: resolveSupersessionConfig({ mode: "on", maxCallsPerDay: 1, jobTimeoutMs: backfill ? 60_000 : 6_000,
+        backfill: { enabled: backfill, maxCallsPerDay: 1, maxMsPerRun: 6_000 } }),
+      readNewer: (cursor) => !backfill && cursor.createdAt < newer.createdAt ? [newer] : [],
+      readBackfill: () => [newer],
+      readOlder: () => [older],
+    };
+    const stats = result => backfill ? result.backfill : result;
+    const canceled = stats(await runSupersessionScan({ ...options, complete: async () => {
+      now += 6_000;
+      return { text: JSON.stringify(verdict) };
+    } }));
+    assert.equal(canceled.reason, "aborted");
+    assert.equal(canceled.checked, 0);
+    assert.deepEqual(canceled.failures, { timeout: 0, provider: 0, invalid: 0 });
+    const after = openSupersessionStore(baseDir, "main");
+    try {
+      assert.equal(after.hasJudgment("", older, newer), false);
+      assert.equal(after.backfillFailureCounts("").openFailures, 0);
+    } finally {
+      after.close();
+    }
+    const next = stats(await runSupersessionScan({ ...options, complete: async () => ({ text: JSON.stringify(verdict) }) }));
+    assert.equal(next.classes.ERSETZT, 1);
+  }
 });

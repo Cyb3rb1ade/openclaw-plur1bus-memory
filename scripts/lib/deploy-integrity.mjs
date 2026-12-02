@@ -22,6 +22,7 @@ export const DEPLOY_FILES = [
   "lib/supersession-scan.js",
   "lib/supersession-recall.js",
   "scripts/supersession-report.mjs",
+  "scripts/supersession-backfill.mjs",
   "index.js",
   "openclaw.plugin.json",
   // package.json wurde bis 7.2.1 nur fuer die Versionspruefung GELESEN, aber
@@ -527,6 +528,10 @@ export const DEPLOY_FILES = [
   // 7.21.5: origin.sessionKey fuer alte Neo-Kandidaten (Host-DBs nur lesend).
   "scripts/neo-origin-backfill.mjs",
   "scripts/group-speaker-backfill.mjs",
+  "scripts/session-key-backfill.mjs",
+  "scripts/lib/host-run-keys.mjs",
+  "scripts/lib/host-sqlite-snapshot.mjs",
+  "scripts/lib/memory-backfill.mjs",
   // Volltextindex fuer recall.lexicalArm einmalig je Agententabelle bauen.
   "scripts/build-fts-index.mjs",
   "scripts/repair-dreaming-cron.mjs",

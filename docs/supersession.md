@@ -20,7 +20,7 @@ Die Modellwahl folgt der Hintergrund-Konfliktauflösung und verwendet den Zweck 
 | `maxCallsPerDay` | 100 | Harte Aufrufgrenze je UTC-Tag über alle Agenten derselben Speicherwurzel. |
 | `maxErrorRate` | 0,5 | Fehlerquote, oberhalb derer der Lauf nach mindestens drei Versuchen abbricht. |
 | `callTimeoutMs` | 20.000 | Frist pro Modellaufruf in Millisekunden. |
-| `jobTimeoutMs` | 240.000 | Zeitbudget je Scan in Millisekunden. |
+| `jobTimeoutMs` | 240.000 | Gemeinsames Zeitbudget für laufenden Scan und Nachtrag in Millisekunden. |
 
 Im Prompt steht am älteren Datensatz `supersession="überholt durch Stand vom TT.MM.JJJJ"`, sofern der neuere Stand im selben Block erscheint. Ein bereits gerenderter Treffer, etwa aus Semantic Lens oder der Wiederaufnahme eines Gesprächs, zählt mit. `memory_recall` und `memory_search` zeigen den Hinweis, sofern der neuere Stand im Ergebnis steht. Das Datum entspricht der Erfassung in UTC. Recall folgt gültigen ERSETZT-Verknüpfungen bis zum neuesten erreichbaren Stand. Jeder Schritt braucht aktuelle Texthashes, die Request-ACL sowie die Lebenszyklus- und Herkunftsprüfung. Ohne Herkunftsgewichtung gilt nur der nachgewiesene gleiche Chat. Das normale Recall-Ergebnis dient als Fallback bei Fristüberschreitung und wenn der Zusatz bestehende Prompt-Einträge aus dem Block drängen würde.
 
@@ -32,7 +32,7 @@ Unter **Feature Controls → Recall** stehen der Regler **Supersession timeout (
 
 Unter den Feature-Karten zeigt **Supersession since gateway start** je Agent und insgesamt die Zahl der Nachschläge, die mittlere und längste Dauer, Timeouts mit Anteil sowie die Zahl der ausgegebenen und geplanten Kennzeichnungen und Einfügungen. Der Gesamtdurchschnitt und der Timeout-Anteil beziehen sich auf alle Nachschläge. `shadow` zählt geplante Änderungen, `on` auch die ausgegebenen. Bei `off` steht ein Hinweis auf der Recall-Karte. Ein Neustart des Gateway-Prozesses setzt alle Recall-Zähler zurück.
 
-`/state` zeigt dieselben Recall-Kennzahlen für den aufrufenden Agenten. Dazu kommen geprüfte und fehlerhafte Paarversuche, wegen fehlender Vektorsuche übersprungene Tabellenläufe, Klassenverteilung und Scan-Zeit.
+`/state` zeigt dieselben Recall-Kennzahlen für den aufrufenden Agenten. Dazu kommen geprüfte und fehlerhafte Paarversuche, wegen fehlender Vektorsuche übersprungene Tabellenläufe, Klassenverteilung und Scan-Zeit. Scan-Log, `/state` und Dashboard zählen Fehlversuche je Ursache und getrennt für laufenden Scan und Nachtrag. `timeout` steht für die Einzelfrist des Modellaufrufs, `provider` für einen Anbieterfehler und `invalid` für ein unlesbares Urteil. Die Anzeige enthält keine Texte. Das Log zeigt den einzelnen Lauf. `/state` und Dashboard lesen die seit Einführung der Ursachen erfassten Zähler aus dem Sidecar.
 
 ## Stichprobe im Shadow-Betrieb
 
@@ -43,6 +43,53 @@ node scripts/supersession-report.mjs --base <baseDbPath> --agent <id> --count 20
 ```
 
 Für einen benannten aktiven Speicher kommt `--namespace <name>` hinzu. `countsByDay` zählt alle Urteile je Klasse und UTC-Tag. `staleLinks` zählt unter den jeweils jüngsten ERSETZT-Urteilen pro Paar alle Verknüpfungen mit abweichenden Texthashes oder fehlenden Erinnerungen. `sample` enthält eine Zufallsstichprobe aus diesen jüngsten ERSETZT-Urteilen. Bei übereinstimmenden Texthashes erscheinen je Seite bis zu 160 Zeichen auf stdout. Der Bericht ist für Betreiber mit direktem Lesezugriff auf den Speicher gedacht. Prüfe vor `on` besonders Statusmeldungen, ausdrückliche Korrekturen und ähnliche Aussagen über verschiedene Vorgänge. Vergleiche Trefferzahlen, Fehlerquote und Recall-Zeit in `/state` und prüfe Direktchats und Gruppen mit unterschiedlicher Sichtbarkeit.
+
+## Bestands-Nachtrag
+
+Der Scan braucht auf beiden Seiten einen belegten Sitzungsschlüssel. Alte Chat-Erinnerungen ohne `sessionKey` werden erst nach dem [Sitzungsschlüssel-Nachtrag](session-key-backfill.md) erreichbar.
+
+Der stündliche Job prüft nach dem laufenden Scan auf Wunsch auch den Bestand. `recall.supersession.backfill.enabled` ist ab Werk aus. Der laufende Scan bekommt zuerst seine bisherigen 20 Aufrufe je Lauf, 100 je UTC-Tag und die volle Jobfrist. Der Nachtrag nutzt mit der Voreinstellung höchstens 30 Sekunden der danach verbleibenden Jobzeit. Er hat einen eigenen Tageszähler und höchstens drei Aufrufe je Lauf. `maxMsPerRun` begrenzt das Fenster auf höchstens die halbe Jobfrist und in jedem Lauf auf die tatsächlich verbleibende Zeit. Die Schemaobergrenze von 150.000 ms entspricht der Hälfte der maximalen Jobfrist von 300.000 ms. So bleibt der Nachtrag ein begrenzter Teil des gemeinsamen Budgets. Bei ausgelastetem Job kann der Nachtrag stehen bleiben. Ein einmaliger Betreiber-Lauf mit Modell müsste ebenfalls durch die interne Gateway-Route gehen und dieselben Grenzen einhalten. Er hätte einen zweiten Einstieg für dieselbe Arbeit. Das Betreiber-Skript bleibt deshalb beim lesenden Trockenlauf.
+
+Die Startmarke je Agent und aktivem Namespace ist nach der ersten Initialisierung fest. Für bestehende Sidecars aus 7.21.15 gilt die beim ersten 7.21.16-Scan gespeicherte Vorwärtsmarke, weil der ursprüngliche Startzeitpunkt dort fehlt. Damit kann ein Teil der bereits vorwärts gescannten Zeilen in den Nachtrag fallen. Der Nachtrag prüft den Bestand ab dem ersten Lauf rückwärts nach `(createdAt, id)`. Die Altersgrenze, falls gesetzt, wird beim Start des Nachtrags fixiert und bleibt auch beim Zurücksetzen der Marke erhalten. Der Job zählt beim Vorrücken der Marke, wie viele Zeilen er bisher geprüft und davon als geeignet eingestuft hat. Vor der Paarprüfung gelten der aktuelle Lebenszyklus, der nachgewiesene Chat und die kanonischen ACL-Bindungen. Der [Sitzungsschlüssel-Nachtrag](session-key-backfill.md) setzt nach einem Schreibvorgang die Rückwärtsmarken und den Abschlussstatus des Agenten in allen Namespaces zurück. Dadurch gelangen zuvor übersprungene Zeilen erneut in die Prüfung. Gespeicherte Urteile werden anhand von IDs und Texthashes wiederverwendet.
+
+Die vorhandene L2-Suche liefert höchstens 20 ältere Kandidaten aus demselben Chat. Bei Einheitsvektoren ist der Kosinus `1 − d²/2`, wobei LanceDB bei L2 bereits `d²` liefert. Der lokale Transformers-Embedder fordert Normalisierung an. Der OpenAI-kompatible Embedder prüft die Dimension der gelieferten Vektoren und normiert sie im Plugin nicht. Deshalb berechnet die Paarprüfung den Kosinus direkt aus beiden Vektoren samt ihren Normen. Das Band `[0,75; 0,95)` schließt den gemessenen Median von 0,83 ein. Die Untergrenze spart Aufrufe für schwächere Treffer, die Obergrenze für Beinahe-Duplikate. Die Messung belegt den Median, die beiden Grenzen sind Startwerte für den Trockenlauf. Je Zeile kommen höchstens zwei Paare in die Prüfung. Die L2-Vorauswahl bleibt begrenzt und kann bei verschiedenen Vektornormen oder vielen Beinahe-Duplikaten passende Paare außerhalb der Vorauswahl lassen.
+
+Pro Lauf bearbeitet der Nachtrag bis zu 40 Bestandszeilen. Die Auswertung einer bereits gestarteten nativen LanceDB-Abfrage kann erst bei ihrer Rückkehr fortfahren. Modellaufrufe laufen nacheinander unter derselben Einzelfrist und Fehlerquote wie im laufenden Scan. Beide Scans starten einen Aufruf nur, wenn mindestens fünf Sekunden und mindestens das gleitende Mittel der bisherigen Aufrufdauern dieses Laufs in ihre verbleibende Frist passen. Reicht die Zeit nicht, endet der Lauf mit `time_budget`. Bei einem Abbruch durch die Job- oder Fensterfrist bleibt das Paar offen. Die Wiederholung bleibt verfügbar. Der Job gibt die Aufrufreservierung für den ursprünglichen UTC-Tag atomar zurück. Wenn SQLite die Rückgabe verweigert, etwa bei einer konkurrierenden Schreibsperre, bleibt die Reservierung gezählt und es erscheint eine Warnung. Der Nachtrag merkt fehlgeschlagene Paare im Sidecar vor und versucht sie in einem späteren Lauf einmal erneut, sofern beide Zeilen noch zum Paar passen. Erstversuch und Wiederholung zählen zum selben Nachtragsbudget. Scheitert auch die Wiederholung, zählt das Paar als endgültig gescheitert. Urteile landen sofort im Sidecar. Die rückwärts laufende Marke rückt nach der Bearbeitung jeder Zeile vor. Der Nachtrag ist fertig, sobald die Marke den Bestand durchlaufen hat und keine Wiederholungen offen sind.
+
+Das UTC-Tagesbudget wird auf die Agenten mit offenem Nachtrag verteilt. Bei ungerader Teilung gehen die Restaufrufe nach Agenten-ID reihum, mit täglich versetztem Start. Hat ein Agent den Nachtrag abgeschlossen oder fehlt ihm ein geeigneter Bestand, stehen seine ungenutzten Aufrufe den übrigen Agenten zur Verfügung. Für jeden anderen offenen Agenten bleiben höchstens so viele Aufrufe reserviert, wie er an den noch folgenden UTC-Stundengrenzen mit `maxCallsPerRun` nutzen kann. Im letzten Stundenfenster kann der laufende Agent die Restaufrufe bis zu seiner Laufgrenze nutzen. Bereits verbrauchte Aufrufe zählen bis zum Tageswechsel.
+
+| `recall.supersession.backfill` | Standard | Wirkung |
+| --- | --- | --- |
+| `enabled` | `false` | Nachtrag mit `mode: shadow` oder `mode: on` aktivieren. Ausschalten pausiert den Fortschritt. |
+| `maxCallsPerDay` | 24 | Versuche je UTC-Tag über alle Agenten derselben Speicherwurzel, Bereich 1–1.000. |
+| `maxCallsPerRun` | 3 | Versuche je Agent und Lauf, Bereich 1–100. Die Zeitgrenze gilt zusätzlich. |
+| `maxMsPerRun` | 30.000 | Millisekunden für den Nachtrag, Bereich 1–150.000. Es gelten zusätzlich die halbe Jobfrist und die tatsächlich verbleibende Jobzeit als Grenzen. |
+| `minSimilarity` | 0,75 | Inklusive Kosinus-Untergrenze. |
+| `maxSimilarity` | 0,95 | Exklusive Kosinus-Obergrenze. Beide Werte liegen zwischen 0,01 und 1. Bei verkehrter Reihenfolge gelten die Vorgaben. |
+| `maxPairsPerRow` | 2 | Höchstens so viele der ähnlichsten Paare je Zeile, Bereich 1–20. |
+| `maxAgeDays` | 0 | Höchstalter von B ab Beginn des Nachtrags, Bereich 0–36.500 Tage. 0 umfasst den gesamten Bestand. Die Untergrenze bleibt nach Beginn für diesen Nachtrag fest. |
+
+### Trockenlauf und Stichprobe
+
+```bash
+node scripts/supersession-backfill.mjs --dry-run --all \
+  --base "$PLUR1BUS_STORE_DIR" --config "$PLUR1BUS_CONFIG_JSON"
+```
+
+`--agent main` beschränkt den Lauf auf diesen Agenten. `--base` ist der effektive Plugin-Pfad `baseDbPath`. Die Konfigurationsdatei enthält den Plugin-Block oder eine vollständige OpenClaw-Konfiguration als JSON. Daraus kommen der aktive Namespace, Workspace-Aliasse und die Grenzen des Nachtrags. Ein flacher Store mit Vorgabewerten kommt ohne `--config` aus. Fehlt die Wassermarke, nimmt der Trockenlauf seine Startzeit an und weist das mit `assumedAnchor` aus.
+
+Das Skript öffnet vorhandene Tabellen und Sidecars zum Lesen. Es ruft kein Modell auf. Die JSON-Ausgabe enthält je Agent die Zeilen im Zeitfenster, die davon nach Lebenszyklus und Herkunft geeigneten Zeilen sowie die Paare im Band. Die Histogrammschlüssel geben die inklusive Untergrenze der 0,05 breiten Intervalle an. `estimatedCalls` zählt die noch ausstehenden Paare nach Chunk-Gruppierung, Paargrenze und Abzug gespeicherter Urteile. Offene Wiederholungen gehen in die Schätzung ein. `estimatedDays` teilt die Aufrufe durch den kleineren Wert aus Tagesbudget und 24 Laufbudgets und rundet auf ganze Tage auf. Zeilenlimit, geteiltes Tagesbudget, Fehler und belegte Jobzeit können die Laufzeit verlängern.
+
+Der Job schreibt Urteile, Fortschritt und Aufrufzähler ausschließlich ins Sidecar. Vor dem Upgrade mit bestehendem Sidecar im Wartungsfenster einen Snapshot anlegen. Der erste schreibende Lauf ergänzt dort die Herkunft der Urteile und die Fortschrittstabellen. `/state` und das Dashboard zeigen bisher geprüfte und darunter geeignete Zeilen, die Marke, den Abschlussstatus, die heutigen Aufrufe sowie offene und endgültig gescheiterte Paare. Bei `mode: on` kann ein ausreichend sicheres Urteil sofort im Recall erscheinen. Mit `mode: shadow` lässt sich dieselbe Stichprobe vor der Ausgabe im Recall prüfen. Ausschalten hält weitere Prüfungen an. Gespeicherte Urteile bleiben für Recall und Bericht erhalten.
+
+```bash
+node scripts/supersession-report.mjs --base "$PLUR1BUS_STORE_DIR" \
+  --agent main --source backfill --count 20
+```
+
+`--source scan` wählt den laufenden Scan und schließt die bisherigen Urteile ein. Mit `--counts-source` und `--sample-source` lassen sich beide Filter einzeln setzen. Die Stichprobe bezieht sich jeweils auf die aktuellsten Urteile pro Paar.
+
+Für einen Rückweg auf 7.21.15 den Schlüssel `recall.supersession.backfill` aus der Konfiguration entfernen. Auch diese Version kann gespeicherte Nachtragsurteile im Recall verwenden. Mit `recall.supersession.mode: shadow` lässt sich ihre Ausgabe stoppen.
 
 ## Nächste Stufe
 
