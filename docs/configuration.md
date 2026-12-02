@@ -140,6 +140,48 @@ das verbleibende Budget, wird auch dort der ganze Block verworfen.
 Nicht-droppable Blöcke (Zeit, temporale Kontinuität, Reminder) werden von
 `globalInjectMaxChars` nie angetastet.
 
+### Erinnerungen gezielt aufklappen (7.21.17)
+
+`recall.expandTool.enabled` ist standardmäßig `true`. Mit `false` entfällt
+`memory_expand` und die Zeile `TRUNCATED RECALL` verweist wie zuvor allein
+auf `memory_recall` mit `full_text: true`. Setup schreibt den Schlüssel
+erst bei einer ausdrücklichen Konfiguration. Vor einem Rückweg auf 7.21.16
+einen gesetzten Schlüssel `recall.expandTool` aus `openclaw.json` entfernen.
+
+`memory_expand` erwartet die UUID eines gespeicherten Records im
+Erinnerungsblock oder in `memory_recall`/`memory_search`.
+
+- `full` (Vorgabe) zeigt den Volltext. Der ausgewählte Text kann das Budget
+  von 12.000 Zeichen abzüglich Kopf- und Statuszeilen ausschöpfen. Falls
+  Text übrig bleibt, nennt die Ausgabe die ID und den nächsten `offset`.
+  Der Offset ist eine nicht negative ganze Zahl und zählt Unicode-Zeichen
+  im gespeicherten Text ab 0. Ein Aufruf mit `offset` liest direkt die
+  angegebene ID. `Complete` meldet das Ende des Textes.
+- Bei der ersten Seite eines geteilten Capture-Zugs können weitere
+  zugängliche Zeilen des Zugs erscheinen. Eine gespeicherte Vollfassung
+  ersetzt ihre Teilstücke. Bei gleichem Erfassungszeitpunkt dient die
+  LanceDB-Zeilenfolge als Anhaltspunkt für ihre Reihenfolge.
+- `neighbors` zeigt den Record und davor und danach je `limit` Nachbarn in
+  der betreffenden Tabelle (Vorgabe 2, ganze Zahl von 1 bis 5). Es zählen
+  Nutzer- und Assistentenzeilen desselben Chats einschließlich Thema oder
+  Thread. Die Suche beginnt drei Tage um den Record und erweitert das
+  Fenster einmal auf 30 Tage je Richtung, wenn auf einer Seite Zeilen fehlen.
+  Bei Fristablauf zeigt das Werkzeug die bereits geprüften Treffer mit
+  einem Hinweis. Bei Altbestand ohne Sitzungsschlüssel erscheint der Record
+  allein. `neighbors` liefert den Gesprächszusammenhang. Ein echter
+  Antwortbezug braucht beim Erfassen ein neues Feld für die eigene
+  Transport-Nachrichten-ID.
+
+Jede Zeile durchläuft die Request-ACL, Lebenszyklus- und Herkunftsprüfung.
+Für Herkunft und Vertraulichkeit gilt dieselbe Policy wie bei `memory_recall`
+und `memory_search`, auch bei unbekanntem Chat oder deaktivierter
+Herkunftsgewichtung. Das Werkzeug verwendet vorhandene Vertraulichkeitsurteile.
+Es setzt keine Klassifizierung in Gang und schreibt weder Abrufdaten noch
+Erinnerungen. Für Vorschauen gilt `recall.fullTextMaxChars`. Kopfzeilen
+benennen die Records, gespeicherter Text steht eingerückt darunter. Bei
+aktiver Verkettung erscheint der Hinweis, wenn beide Stände in der Ausgabe
+stehen.
+
 ### Zustandsangaben datieren (7.20.10)
 
 | Key | Typ | Default | Beschreibung |

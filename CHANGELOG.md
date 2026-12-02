@@ -7,6 +7,15 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.21.17] — 2026-12-02
+
+### Hinzugefügt
+
+- **Erinnerungen gezielt aufklappen.** `memory_expand` liest den Volltext zur Record-ID und nennt bei langen Texten den Offset für die nächste Seite. `neighbors` zeigt Nachrichten desselben Chats und Themas in einem begrenzten Zeitfenster und gibt bei Fristablauf die bereits geprüften Treffer aus. Der automatische Recall nennt das Werkzeug bei gekürzten Records. Der Abruf nutzt dieselbe Herkunftsprüfung wie `memory_recall`, arbeitet ohne Modellaufrufe und schreibt keine Abrufdaten. [Werkzeug und Schalter](docs/configuration.md#erinnerungen-gezielt-aufklappen-72117)
+- **Werkzeugausgaben kennzeichnen gespeicherten Text.** `memory_expand`, `memory_recall` und `memory_search` zeigen zuerst die Kopfzeile und rücken jede Zeile des gespeicherten Texts ein. Dadurch können gespeicherte Zeilen keine weiteren Record-Köpfe oder Werkzeughinweise vortäuschen.
+
+**Upgrade-Hinweise.** Wer `recall.expandTool` gesetzt hat und auf 7.21.16 zurückgeht, muss den Schlüssel aus `openclaw.json` entfernen.
+
 ## [7.21.16] — 2026-12-01
 
 ### Hinzugefügt

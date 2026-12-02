@@ -5,8 +5,8 @@ automatically captures messages into a per-agent LanceDB store, retrieves
 relevant memories for later turns, and can mirror memory cards to an
 Obsidian vault for browsing and review.
 
-**PLUR1BUS 7.21.16** ·
-[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.21.16) ·
+**PLUR1BUS 7.21.17** ·
+[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.21.17) ·
 [GitHub Packages](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/pkgs/npm/plur1bus-memory) ·
 [ClawHub](https://clawhub.ai/plugins/@cyb3rb1ade/plur1bus-memory)
 
@@ -24,6 +24,9 @@ See the [OpenClaw compatibility contract](docs/compatibility-openclaw.md).
   turns and adds relevant memories to the context for later replies. Agents
   can also search or recall memory explicitly.
   [Recall architecture](docs/recall-architecture.md)
+- **Expand a recall record.** `memory_expand` uses its UUID to read the stored
+  text with continuation offsets or show nearby messages in the same chat and
+  topic. [Tool and configuration](docs/configuration.md#erinnerungen-gezielt-aufklappen-72117)
 - **Vector search, full-text search, and reranking.** Vector search supplies
   the base candidates. The optional full-text arm adds keyword matches
   from the LanceDB text index, and an optional reranker orders candidates.
@@ -95,7 +98,7 @@ This behavior was checked with Telegram. Other channels are unverified.
 Install the pinned release through ClawHub.
 
 ```bash
-openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.21.16
+openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.21.17
 ```
 
 For GitHub Packages, use an npm configuration with read access to the
@@ -104,9 +107,9 @@ it through OpenClaw.
 
 ```bash
 npm pack --@cyb3rb1ade:registry=https://npm.pkg.github.com \
-  @cyb3rb1ade/plur1bus-memory@7.21.16
+  @cyb3rb1ade/plur1bus-memory@7.21.17
 openclaw plugins install \
-  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.21.16.tgz \
+  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.21.17.tgz \
   --force --accept-capabilities
 ```
 
