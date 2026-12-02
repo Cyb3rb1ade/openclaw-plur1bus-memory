@@ -4,7 +4,7 @@
  * Hands the engine's tool factory to OpenClaw. `api.registerTool` is called
  * unguarded, exactly as index.js:7672 did, and the `names` metadata travels
  * with it verbatim: OpenClaw's allowlist discovery reads that array to learn
- * the five tool names a *factory* registration would otherwise hide
+ * the tool names a *factory* registration would otherwise hide
  * (tests/tool-registration-metadata.test.js pins it against
  * openclaw.plugin.json's `contracts.tools`).
  */
@@ -25,8 +25,12 @@ import { listPluginPublicArtifacts } from "../../lib/setup/feature-cron-plugin-r
  * @returns {void}
  */
 export function registerMemoryTools(ctx) {
+  const names = ["memory_recall", "memory_search", "memory_store", "memory_forget", "knowledge_update"];
+  // OpenClaw treats contracts.tools as the set of permitted names. Advertise
+  // the same subset here that the context-bound factory actually returns.
+  if (ctx.cfg?.recall?.expandTool?.enabled !== false) names.push("memory_expand");
   ctx.api.registerTool(ctx.toolFactory ?? createMemoryTools(ctx), {
-    names: ["memory_recall", "memory_search", "memory_store", "memory_forget", "knowledge_update"],
+    names,
   });
 }
 

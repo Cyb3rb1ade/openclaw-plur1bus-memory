@@ -48,7 +48,7 @@ describe("Engine", () => {
     const engine = createEngine(createStubHost({ stateDir: makeTempDir("ec-state-") }), config(makeTempDir("ec-db-")));
     assert.equal(engine.contract, "1.16.0");
     assert.equal(engine.jobs.list().length, 20);
-    assert.deepEqual(engine.tools.map((t) => t.name).sort(), ["knowledge_update", "memory_forget", "memory_recall", "memory_search", "memory_store"]);
+    assert.deepEqual(engine.tools.map((t) => t.name).sort(), ["knowledge_update", "memory_expand", "memory_forget", "memory_recall", "memory_search", "memory_store"]);
     const status = await engine.status();
     assert.equal(status.contract, "1.16.0");
     assert.deepEqual(status.jobs, { ledger: "ok", agents: [] });

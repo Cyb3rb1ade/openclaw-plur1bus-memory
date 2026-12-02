@@ -16,7 +16,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSyncBounded } from "./helpers/run-sync.js";
-import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -36,7 +36,19 @@ const SCRIPT = fileURLToPath(new URL("../scripts/gen-openclaw-config-schema.mjs"
 const PRE_E5_COMMIT = "72b6697f";
 
 const readManifest = (file = MANIFEST_FILE) => JSON.parse(readFileSync(file, "utf8"));
-const runGenerator = (args) => spawnSyncBounded(process.execPath, [SCRIPT, ...args], { cwd: REPO_ROOT, encoding: "utf8" });
+function runGenerator(args, outputPath) {
+  const stdout = openSync(outputPath, "w");
+  let result;
+  try {
+    result = spawnSyncBounded(process.execPath, [SCRIPT, ...args], {
+      cwd: REPO_ROOT, stdio: ["ignore", stdout, "inherit"],
+    });
+  } finally {
+    closeSync(stdout);
+  }
+  assert.ifError(result.error);
+  return { status: result.status, stdout: readFileSync(outputPath, "utf8") };
+}
 
 const SECRET_INPUTS = [
   "embedding.apiKey",
@@ -115,24 +127,26 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
   });
 
   it("--check passes on the repository and fails on a drifted copy", () => {
-    const clean = runGenerator(["--check"]);
-    assert.equal(clean.status, 0, clean.stdout + clean.stderr);
+    const dir = makeTempDir("plur1bus-manifest-");
+    const output = join(dir, "stdout.log");
+    const clean = runGenerator(["--check"], output);
+    assert.equal(clean.status, 0, clean.stdout);
 
-    const copy = join(makeTempDir("plur1bus-manifest-"), "openclaw.plugin.json");
+    const copy = join(dir, "openclaw.plugin.json");
     copyFileSync(MANIFEST_FILE, copy);
     const drifted = readManifest(copy);
     drifted.configSchema.properties.gc.default = "x";
     writeFileSync(copy, JSON.stringify(drifted, null, 2) + "\n");
 
-    const check = runGenerator(["--check", "--manifest", copy]);
+    const check = runGenerator(["--check", "--manifest", copy], output);
     assert.equal(check.status, 1);
     assert.match(check.stdout, /out of date/);
     assert.deepStrictEqual(readManifest(copy), drifted, "--check must not write");
 
-    const fix = runGenerator(["--manifest", copy]);
-    assert.equal(fix.status, 0, fix.stdout + fix.stderr);
+    const fix = runGenerator(["--manifest", copy], output);
+    assert.equal(fix.status, 0, fix.stdout);
     assert.equal(readFileSync(copy, "utf8"), readFileSync(MANIFEST_FILE, "utf8"));
-    assert.equal(runGenerator(["--check", "--manifest", copy]).status, 0);
+    assert.equal(runGenerator(["--check", "--manifest", copy], output).status, 0);
   });
 
   it("deriving is idempotent and leaves the input untouched", () => {
@@ -206,6 +220,8 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     delete afterSchema.properties.recall.properties.fullTextTopRecords;
     assert.ok(Object.hasOwn(afterSchema.properties.recall.properties, "fullTextMaxChars"));
     delete afterSchema.properties.recall.properties.fullTextMaxChars;
+    assert.ok(Object.hasOwn(afterSchema.properties.recall.properties, "expandTool"));
+    delete afterSchema.properties.recall.properties.expandTool;
     assert.ok(Object.hasOwn(afterSchema.properties, "captureChunkingJev"));
     delete afterSchema.properties.captureChunkingJev;
     assert.ok(Object.hasOwn(afterSchema.properties, "groupReasoningFilter"));
@@ -289,10 +305,12 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     const afterCli = after.cliCommands.filter((entry) => entry.name !== "plur1bus");
     // The release version moves with every release (HM1 Task 10); it must equal package.json, nothing else.
     assert.equal(after.version, JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version);
-    // Allow-list of contracts additions: the EmbeddingGemma 2 adapter id, registered first; every other contract stays as it was.
+    // Allow-list of contracts additions: the EmbeddingGemma 2 adapter and memory_expand.
     const afterContracts = structuredClone(after.contracts);
     assert.equal(afterContracts.embeddingProviders[0], "plur1bus-embeddinggemma-2");
     afterContracts.embeddingProviders.shift();
+    assert.equal(afterContracts.tools.filter(tool => tool === "memory_expand").length, 1);
+    afterContracts.tools = afterContracts.tools.filter(tool => tool !== "memory_expand");
     // 7.18.25 (ported): the Jev API key joins the SecretInput paths.
     const afterConfigContracts = structuredClone(after.configContracts);
     afterConfigContracts.secretInputs.paths = afterConfigContracts.secretInputs.paths

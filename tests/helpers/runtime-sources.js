@@ -67,6 +67,8 @@ const ENGINE_PATHS = Object.freeze({
   jobRegistry: "engine/jobs/job-registry.js",
   jobSpecs: "engine/jobs/job-specs.js",
   memoryTools: "engine/tools/memory-tools.js",
+  memoryExpand: "engine/tools/memory-expand.js",
+  memoryToolOutput: "engine/tools/memory-tool-output.js",
   minimalMaintenance: "engine/recall/minimal-maintenance.js",
   plur1busCommand: "engine/commands/plur1bus-command.js",
   recallResult: "engine/recall/recall-result.js",

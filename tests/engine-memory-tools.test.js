@@ -1,7 +1,7 @@
 /**
  * tests/engine-memory-tools.test.js — PR-03h.
  *
- * The five model-facing tools are a published contract
+ * The model-facing tools are a published contract
  * (openclaw.plugin.json contracts.tools), and the destructive-op gate is a
  * security boundary: a model-facing call carries no user-bound authorization.
  */
@@ -26,7 +26,7 @@ describe("engine/tools/memory-tools", () => {
     assert.doesNotMatch(source, /(?<![.\w$/-])api\s*\./);
   });
 
-  it("keeps all five model-facing tool names", () => {
+  it("keeps the existing model-facing tool names", () => {
     for (const name of ["memory_recall", "memory_search", "memory_store", "memory_forget", "knowledge_update"]) {
       assert.match(source, new RegExp(`"${name}"`), `${name} must survive the move`);
     }

@@ -1099,6 +1099,7 @@ export function createPromptContextAssembler(ctx) {
           memoryDeferrals.push({ block: "memories", kind: "clipped", from, to, reason: "memories-cap" });
         },
         retrievalFallback: recallFallback || null,
+        expandToolEnabled: recallCfg.expandTool?.enabled !== false,
       };
       const memoriesContext = formatRelevantMemoriesContext(promptItems, memoryFormatOptions);
       let personaDirective = null;

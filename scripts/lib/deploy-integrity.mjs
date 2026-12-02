@@ -120,6 +120,8 @@ export const DEPLOY_FILES = [
   "engine/store/memory-db.js",
   "engine/store/schema-version.js",
   "engine/tools/memory-tools.js",
+  "engine/tools/memory-expand.js",
+  "engine/tools/memory-tool-output.js",
   // ── core runtime ──────────────────────────────────────────────────────────
   "lib/neo-arch.js",
   // 7.20.10: von neo-arch.js importiert (Selbst-Echo im Auto-Recall).
