@@ -13,6 +13,7 @@ import { dryRunSupersessionBackfill, supersessionScanReads } from "../lib/supers
 const USAGE = "node scripts/supersession-backfill.mjs --base <baseDbPath> (--agent <id> | --all) [--config <JSON>] [--dry-run]";
 
 function errorType(error) {
+  if (Number.isInteger(error?.errcode)) return `sqlite_errcode=${error.errcode}`;
   return formatErrorForLog({ name: error?.name, code: error?.code, message: "read_failed" });
 }
 
@@ -83,7 +84,9 @@ export async function buildSupersessionBackfillEstimate({ base, agent, all, conf
     try {
       agents.push(await estimateAgent(root, agentId, options));
     } catch (error) {
-      agents.push({ agentId, error: "read_failed", cause: errorType(error) });
+      const sqliteCode = error?.errcode & 0xff;
+      agents.push({ agentId, error: sqliteCode === 5 || sqliteCode === 6 ? "sidecar_busy" : "read_failed",
+        cause: errorType(error) });
     }
   }
   return { agents };

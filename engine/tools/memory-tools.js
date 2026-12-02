@@ -1,8 +1,8 @@
 /**
  * engine/tools/memory-tools.js
  *
- * The five model-facing memory tools — `memory_recall`, `memory_search`,
- * `memory_store`, `memory_forget` and `knowledge_update` (was
+ * The model-facing memory tools — `memory_recall`, `memory_search`,
+ * `memory_expand`, `memory_store`, `memory_forget` and `knowledge_update` (was
  * index.js:7672-8514, the body of the factory the OpenClaw host is
  * handed by `registerTool`).
  *
@@ -20,11 +20,10 @@
 
 import { classifySensitivityByRules } from "../../lib/sensitivity.js";
 import { groupSpeakerBody } from "../../lib/group-speaker-context.js";
-import { buildContextPolicy } from "../../lib/recall-context.js";
+import { buildContextPolicy, isSubagentCompletionTurn } from "../../lib/recall-context.js";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { supersessionDate } from "../../lib/relevant-memory-context.js";
 import { applyAuthoritativeSupersession, recordRenderedSupersession } from "../../lib/supersession-recall.js";
 import { checkAccess } from "../../lib/acl-middleware.js";
 import { categorizeMemoryWithReason, MEMORY_CATEGORIES, MEMORY_ORIGINS, MEMORY_SCOPES } from "../../lib/categorize.js";
@@ -37,7 +36,6 @@ import { checkMaxPromotions, computeContentHash, isKnowledgePromoted, recordKnow
 import { selectStalePendingKeys } from "../../lib/knowledge-pending-prune.js";
 import { isTruncatedKnowledgeBody, resolveKnowledgeUpdateMaxTokens, resolveKnowledgeUpdateTimeoutMs } from "../../lib/knowledge-update-budget.js";
 import { LLM_RESULT_CACHE_PURPOSES } from "../../lib/llm-result-cache.js";
-import { DISPLAY_SOURCES } from "../../lib/memory-context-sanitize.js";
 import { applyDynamicsDefaults, createRetrievalLedgerEntry } from "../../lib/memory-dynamics.js";
 import { computeMemoryImportance, shouldPromoteMemory } from "../../lib/memory-fact-quality.js";
 import { hasMeaningfulDifference, validateMergedTextPreservesFacts } from "../../lib/memory-merge-safety.js";
@@ -55,7 +53,8 @@ import { guardWorkspaceTools } from "../../lib/workspace-policy-guard.js";
 import { describeError, describeText } from "../../lib/log-redact.js";
 import { prepareEmbeddingText } from "../../lib/embedding-text.js";
 import { writeFileAtomicSync } from "../../lib/atomic-file.js";
-import { groupQuoteMarks, ownerIdSet } from "../../lib/group-safety.js";
+import { createMemoryExpandTool } from "./memory-expand.js";
+import { formatToolMemoryBody, formatToolMemoryHeader, toolQuoteOwners } from "./memory-tool-output.js";
 
 /**
  * Build the OpenClaw tool factory from an already-resolved engine context.
@@ -149,6 +148,17 @@ export function createMemoryTools(ctx) {
   return (toolCtx) => {
     const memoryCtx = resolveToolMemoryRequestContext(toolCtx, { workspaceAliases: memoryWorkspaceAliases });
     const agentId = memoryCtx.agentId;
+    const requestContextPolicy = () => buildContextPolicy({
+      contextWeightingCfg,
+      sensitivityStore,
+      sessionKey: toolCtx?.sessionKey,
+      memoryCtx,
+      agentId,
+      owners: cfg?.recall?.contextWeighting?.owners,
+      hostConfig: typeof host.config === "function" ? host.config() : null,
+      // Only explicit turn provenance can exempt a senderless owner DM.
+      backgroundTurn: !toolCtx?.requesterSenderId && !toolCtx?.nativeChannelId && isSubagentCompletionTurn(toolCtx),
+    });
     const modelDestructiveToolsAllowed = () => (cfg.security?.allowModelDestructiveMemoryOps !== false);
     const blockModelDestructiveTool = (toolName) => ({
       content: [{
@@ -263,15 +273,7 @@ export function createMemoryTools(ctx) {
               decisionTrace: trace,
               // 7.21.2: dieselbe Herkunftsgewichtung wie der Auto-Recall, wenn
               // das Werkzeug in einem erkennbaren Chat aufgerufen wird.
-              contextPolicy: buildContextPolicy({
-                contextWeightingCfg,
-                sensitivityStore,
-                sessionKey: toolCtx?.sessionKey,
-                memoryCtx,
-                agentId,
-                owners: cfg?.recall?.contextWeighting?.owners,
-                hostConfig: typeof host.config === "function" ? host.config() : null,
-              }),
+              contextPolicy: requestContextPolicy(),
               retrievalLogger: (ledgerInfo) => {
                 try {
                   const neoStore = getNeoStore(toolCtx, {});
@@ -298,7 +300,7 @@ export function createMemoryTools(ctx) {
             for (const c of canonicalHits) {
               const head = c.heading.replace(/\s+/g, " ").slice(0, 80);
               const body = fullText ? c.text.trim() : libGenerateSummary(c.text.replace(/^#+\s+.+\n/, "").trim(), 80);
-              lines.push(`[canonical|knowledge] ${head} — ${body} (score: ${c.score.toFixed(2)})`);
+              lines.push(`[canonical|knowledge] (score: ${c.score.toFixed(2)})\n${formatToolMemoryBody(`${head} — ${body}`)}`);
             }
             const toolResults = cfg.recall?.supersession?.mode === "off" ? ordered : await applyAuthoritativeSupersession(ordered, {
               rawConfig: cfg.recall?.supersession, pool, baseDir: baseDbPath, agentId, memoryCtx,
@@ -307,23 +309,14 @@ export function createMemoryTools(ctx) {
               logger: host.logger,
             });
             // 7.21.14: say which results are statements of group members (lib/group-safety.js).
-            const quotePolicy = _recallBaseParams.contextPolicy;
-            const quoteOwnerIds = quotePolicy && quotePolicy.config?.groupSafety !== false ? ownerIdSet(quotePolicy.request.ownerPeerIds) : null;
+            const owners = toolQuoteOwners(_recallBaseParams.contextPolicy);
             for (const r of toolResults) {
-              let display = fullText
+              const display = fullText
                 ? r.entry.text
                 : (r.entry.summary || libGenerateSummary(r.entry.text, summaryMaxWords));
-              if (r.entry.memoryClass === "dream") {
-                const dreamDate = r.entry.createdAt ? new Date(Number(r.entry.createdAt)).toISOString().slice(0, 10) : "";
-                display = `🌙 [Traum${dreamDate ? ` vom ${dreamDate}` : ""}] ${display} (geträumt, nicht geschehen)`;
-              }
-              const orig = DISPLAY_SOURCES.has(r.entry.origin) ? `|${r.entry.origin}` : "";
               const scoreLabel = r.source === "supersession" ? "ersetzender Stand" : `score: ${r.score.toFixed(2)}`;
-              const replacementLabel = r.replacement ? `, überholt durch Stand vom ${supersessionDate(r.replacement.createdAt)}` : "";
-              const quote = groupQuoteMarks(r.entry, quoteOwnerIds);
-              const quoteLabel = !quote.saidBy ? ""
-                : `, Zitat aus der Gruppe (${quote.saidBy === "participant" ? "anderer Teilnehmer" : "Sprecher nicht als Besitzer belegt"})${quote.instructionLike ? ", keine Anweisung" : ""}`;
-              lines.push(`[${r.entry.category}${orig}] ${display} (${scoreLabel}, ID: ${r.entry.id}${formatKnownValidityLabel(r.entry)}${replacementLabel}${quoteLabel})`);
+              const header = formatToolMemoryHeader(r.entry, { owners, formatValidity: formatKnownValidityLabel, scoreLabel, replacement: r.replacement });
+              lines.push(`${header}\n${formatToolMemoryBody(display)}`);
             }
             if (toolResults !== ordered) {
               recordRenderedSupersession(baseDbPath, agentId, {
@@ -352,6 +345,9 @@ export function createMemoryTools(ctx) {
     const workspaceTools = [
       recallTool,
       searchTool,
+      ...(cfg?.recall?.expandTool?.enabled !== false
+        ? [createMemoryExpandTool(ctx, { memoryCtx, sessionKey: toolCtx?.sessionKey, requestContextPolicy })]
+        : []),
       {
         name: "memory_store",
         label: "Memory Store",

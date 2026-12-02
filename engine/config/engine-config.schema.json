@@ -1653,6 +1653,16 @@
           "default": 2000,
           "description": "7.18.16: character limit for each full-text recalled memory. Longer records are cut and marked truncated so the model fetches the rest with memory_recall full_text."
         },
+        "expandTool": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Register the read-only memory_expand tool and mention it in the truncated-record hint. Enabled when omitted."
+            }
+          }
+        },
         "maxPromptMemories": {
           "type": "number",
           "default": 12

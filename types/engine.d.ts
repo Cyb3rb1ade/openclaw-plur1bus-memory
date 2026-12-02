@@ -311,6 +311,10 @@ export interface HostRuntime {
  *  the contract does not have to move every time a key is added; see
  *  engine/config/engine-config.schema.json for the current shape. */
 export interface EngineConfig {
+  recall?: {
+    expandTool?: { enabled?: boolean };
+    [key: string]: unknown;
+  };
   [key: string]: unknown;
 }
 
@@ -677,6 +681,15 @@ export interface ToolSpec {
   name: string;
   description: string;
   parameters: Record<string, unknown>;
+}
+
+/** Parameters for the optional, read-only memory_expand tool. */
+export interface MemoryExpandParams {
+  /** UUID of a stored memory record. */
+  id: string;
+  mode?: "full" | "neighbors" | "reply";
+  /** Neighbors per direction. Defaults to 2, valid range 1–5. */
+  limit?: number;
 }
 
 export interface CommandSpec {

@@ -2315,7 +2315,8 @@ reference `api.` at all) and `scripts/typecheck.mjs` (`tsc --noEmit` over
 | `engine/jobs/run-state-migration.js` | migrates `run-state.json` REM completions into the ledger, once |
 | `engine/commands/plur1bus-command.js` | `/plur1bus` dispatch and the internal job runners |
 | `engine/commands/command-helpers.js` | shared command-body helpers |
-| `engine/tools/memory-tools.js` | the five model-facing tools |
+| `engine/tools/memory-tools.js` | the model-facing tool factory, including `memory_recall` and its alias `memory_search` |
+| `engine/tools/memory-expand.js` | `memory_expand` reads a memory by record UUID. See [modes and configuration](configuration.md#erinnerungen-gezielt-aufklappen-72117). |
 | `engine/store/agent-db-pool.js` | `EngineAgentDbPool` — per-agent `MemoryDB` leasing |
 | `engine/store/memory-db.js` | `MemoryDB` — the LanceDB-backed per-agent table |
 | `engine/store/lancedb-loader.js` | LanceDB's own dynamic import (the one `COMPUTED_IMPORT_ALLOW` file) |
@@ -2338,7 +2339,7 @@ reference `api.` at all) and `scripts/typecheck.mjs` (`tsc --noEmit` over
 | `adapter/openclaw/register-maintenance-hook.js` | `before_prompt_build` (auto-recall off) |
 | `adapter/openclaw/register-capture-hook.js` | `agent_end` auto-capture |
 | `adapter/openclaw/register-commands.js` | the `plur1bus_*` commands, `/state`, `/enable`, `/disable`, the control-UI descriptor and control-health pair, the critical-push claiming hooks, and the four `lib/setup/*-plugin-runtime.js` delegations |
-| `adapter/openclaw/register-tools.js` | the five model-facing tools |
+| `adapter/openclaw/register-tools.js` | registration and discovery metadata for the model-facing tools |
 | `adapter/openclaw/register-prompt-supplements.js` | the static system-prompt supplement and the Neo corpus supplement |
 | `adapter/openclaw/register-gateway.js` | a lone `gateway_start` (Neo warm-up) plus two `gateway_start`/`gateway_stop` pairs (Obsidian bridge, Neo service), the shutdown owner and the four after-lifecycle service registrations |
 | `adapter/openclaw/register-cron.js` | the unsafe direct feature-cron guard and the deferred feature-cron bootstrap |

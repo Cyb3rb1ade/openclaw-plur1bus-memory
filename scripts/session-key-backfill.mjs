@@ -397,7 +397,7 @@ async function runAgent({ agent, lance, options, audit, checkGateway, runMap }) 
       const duplicates = duplicateKeysById(rows);
       const report = { agent, rows: rows.length, written: 0,
         ...(options.apply ? { supersessionReset: { status: "none", namespaces: 0 } }
-          : { backfillProgressNamespaces: supersessionBackfillProgress(options.sidecarRoot, agent) }), counts: {
+          : { backfillProgressNamespaces: supersessionBackfillProgress(options.sidecarRoot, agent, { timeoutMs: 5_000 }) }), counts: {
         candidates: 0, resolved: 0, ambiguous: 0, originConflict: 0, nonChat: 0, wrongAgent: 0, noHit: 0,
         existingKey: 0, noRunId: 0, inactive: 0, unsupportedRole: 0, invalidId: 0, duplicateId: 0,
       }, resolvedByMethod: {}, resolvedByChatKind: { direct: 0, group: 0, channel: 0 },
