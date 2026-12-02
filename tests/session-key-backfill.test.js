@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
@@ -304,7 +304,8 @@ test("apply skips every row with a duplicate ID and resets all of the agent's ba
   // Older builds could leave a pending plan after reaching a duplicate ID.
   mkdirSync(f.audit);
   const runId = randomUUID();
-  const prefix = `session-key-backfill.main.${createHash("sha256").update(f.base).digest("hex").slice(0, 12)}`;
+  // The script hashes the resolved store path (macOS temp directories are symlinks).
+  const prefix = `session-key-backfill.main.${createHash("sha256").update(realpathSync(f.base)).digest("hex").slice(0, 12)}`;
   writeFileSync(join(f.audit, `${prefix}.pending.jsonl`), JSON.stringify({
     id: duplicate.id, oldSessionKey: "", sessionKey: DIRECT, runId, block: 0,
   }) + "\n");
