@@ -56,7 +56,7 @@ export async function buildSupersessionReport({
   const namespace = rawNamespace ? safeAgentId(rawNamespace) : "";
   const countsFilter = verdictSource(countsSource);
   const sampleFilter = verdictSource(sampleSource);
-  const store = openSupersessionStore(base, agentId);
+  const store = openSupersessionStore(base, agentId, { timeoutMs: 5_000 });
   const report = { countsByDay: {}, staleLinks: 0, sample: [] };
   try {
     report.countsByDay = store?.countsByDay(namespace, countsFilter) ?? {};

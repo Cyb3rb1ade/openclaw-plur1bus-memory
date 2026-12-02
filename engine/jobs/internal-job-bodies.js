@@ -835,7 +835,7 @@ export function createInternalJobBodies(ctx) {
             // Same model selection as background conflict resolution, separate
             // purpose and no cache: the free-form reason is deliberately discarded.
             complete: (messages, signal) => callLlmWithMetadata(messages, withLlmCallContext(
-              { ...conflictResolutionLlmCfg, jsonMode: true, maxTokens: 200 },
+              { ...conflictResolutionLlmCfg, jsonMode: true, maxTokens: 320 },
               internalAgent, "supersession-judgment",
               { signal, runtimeLlm: commandCtx.runtimeContext?.llm },
             )),
