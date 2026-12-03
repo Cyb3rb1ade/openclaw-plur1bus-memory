@@ -8,7 +8,11 @@ Je Lauf liefert LanceDB bis zu 100 neue Zeilen (B). Für jede geeignete Zeile su
 
 Die Modellwahl folgt der Hintergrund-Konfliktauflösung und verwendet den Zweck `supersession-judgment`. Pro Paar gehen höchstens 2.400 Zeichen je Text an die bestehende interne LLM-Route. Der Job speichert ausschließlich Klasse, Sicherheit, Modell, Urteilszeit, IDs und Texthashes. Die Modellbegründung wird verworfen. Ein globaler Zähler je Speicherwurzel und UTC-Tag reserviert jeden Aufruf vor dem Versand. Ab dem dritten Versuch bricht der Lauf bei Überschreiten der Fehlerquote ab. Eine SQLite-Datei je Agent unter `_supersession/agent-<id>.sqlite` (0600) hält die append-only Urteile und die Wassermarke. Die Agententabelle wird schreibgeschützt geöffnet.
 
-Für das Urteil stehen 320 Ausgabetokens zur Verfügung. Der Prompt verlangt eine Begründung mit höchstens 15 Wörtern. Die Prüfung erwartet reines JSON mit genau `relation`, `confidence` und `reason` und begrenzt die Antwort insgesamt auf 2.000 Zeichen. Innerhalb dieser Grenze akzeptiert sie auch lange und mehrzeilige Begründungen.
+Für das Urteil stehen 320 Ausgabetokens zur Verfügung. Der Prompt verlangt JSON mit `relation`, `confidence` und `reason` in dieser Reihenfolge und höchstens 15 Wörter für die Begründung. Die Prüfung begrenzt die gesamte Antwort auf 2.000 Zeichen. Ein gültiges Urteil enthält `relation` und `confidence` je einmal und darf zusätzlich einmal `reason` enthalten. Die Begründung darf darin auch lang oder mehrzeilig sein.
+
+Bei einem JSON-Syntaxfehler entfernt der Scan gegebenenfalls einen umschließenden Markdown-Codezaun und prüft den Ausschnitt zwischen der ersten öffnenden und der letzten schließenden geschweiften Klammer als strenges JSON. So kann er ein einzelnes vollständiges Urteil aus einem Codeblock oder aus Begleittext übernehmen.
+
+Bleibt der Ausschnitt syntaktisch ungültig, kann der Scan die beiden Urteilsfelder übernehmen. Der Text muss nach dem Entfernen des Codezauns und von Leerraum mit `{` beginnen. `relation` und `confidence` müssen als vollständige JSON-Felder am Anfang stehen, jeweils genau einmal und vor `reason`, falls dieses Feld vorkommt. Die Klasse muss exakt einer der fünf vorgegebenen Schreibweisen entsprechen. Die Sicherheit muss eine JSON-Zahl zwischen 0 und 1 einschließlich sein. Ein Abbruch nach der vollständigen Zahl ist zulässig. Hinweise auf weitere Objekte oder Urteilsfelder machen die Antwort mehrdeutig. Der Scan verwirft in diesem Fall das Urteil.
 
 ## Konfiguration
 
@@ -34,7 +38,22 @@ Unter **Feature Controls → Recall** stehen der Regler **Supersession timeout (
 
 Unter den Feature-Karten zeigt **Supersession since gateway start** je Agent und insgesamt die Zahl der Nachschläge, die mittlere und längste Dauer, Timeouts mit Anteil sowie die Zahl der ausgegebenen und geplanten Kennzeichnungen und Einfügungen. Der Gesamtdurchschnitt und der Timeout-Anteil beziehen sich auf alle Nachschläge. `shadow` zählt geplante Änderungen, `on` auch die ausgegebenen. Bei `off` steht ein Hinweis auf der Recall-Karte. Ein Neustart des Gateway-Prozesses setzt alle Recall-Zähler zurück.
 
-`/state` zeigt dieselben Recall-Kennzahlen für den aufrufenden Agenten. Dazu kommen geprüfte und fehlerhafte Paarversuche, wegen fehlender Vektorsuche übersprungene Tabellenläufe, Klassenverteilung und Scan-Zeit. Scan-Log, `/state` und Dashboard zählen Fehlversuche je Ursache und getrennt für laufenden Scan und Nachtrag. `timeout` steht für die Einzelfrist des Modellaufrufs, `provider` für einen Anbieterfehler und `invalid` für ein ungültiges Urteil. `/state` und Dashboard lesen diese Zähler aus dem Sidecar. Im Log des einzelnen Laufs schlüsselt `invalidReasons` die ungültigen Urteile weiter auf. `empty` steht für eine leere Antwort, `too_long` für eine Antwort über 2.000 Zeichen, `not_json` für einen JSON-Syntaxfehler und `shape` für eine falsche Objektform oder Schlüsselmenge. `relation`, `confidence` und `reason` benennen jeweils ein ungültiges Feld. Alle Zähler bleiben textfrei.
+`/state` zeigt dieselben Recall-Kennzahlen für den aufrufenden Agenten. Dazu kommen geprüfte und fehlerhafte Paarversuche, wegen fehlender Vektorsuche übersprungene Tabellenläufe, Klassenverteilung und Scan-Zeit. Scan-Log, `/state` und Dashboard zählen Fehlversuche je Ursache und getrennt für laufenden Scan und Nachtrag. `timeout` steht für die Einzelfrist des Modellaufrufs, `provider` für einen Anbieterfehler und `invalid` für ein ungültiges Urteil. `/state` und Dashboard lesen diese Zähler aus dem Sidecar.
+
+Im Log des einzelnen Laufs zählt `salvaged.extracted` die aus einem Codeblock oder Begleittext übernommenen Objekte mit Begründung. `salvaged.reason` zählt Urteile, bei denen nur die beiden Felder vor der Begründung übernommen wurden oder die Begründung in einem gültigen JSON-Objekt fehlt. Beide zählen als Erfolg, auch im Nachtrag. `invalidReasons` zählt ungültige Antworten je Fehlercode.
+
+| Code | Bedeutung |
+| --- | --- |
+| `empty`, `too_long` | Leere Antwort oder mehr als 2.000 Zeichen. |
+| `shape` | Falsche Objektform oder Schlüsselmenge. |
+| `relation`, `confidence`, `reason` | Ungültiger Feldwert. |
+| `duplicate_key` | Mehrfach vorkommender Urteilsschlüssel. |
+| `not_json_no_object` | Kein Objektanfang. |
+| `not_json_incomplete_fields` | Mindestens eines der beiden Urteilsfelder fehlt vor der Begründung, etwa nach einem Abbruch vor dem Schlüssel `confidence`. |
+| `not_json_malformed_fields` | Kein lesbares Urteil im Ausschnitt und kein gültiger Anfang für die Rettung. Dazu zählt eine unvollständige Zahl. |
+| `not_json_multiple_objects` | Weitere geschweifte Klammern lassen bei kaputtem JSON kein einzelnes Objekt erkennen. |
+
+Die Detailzähler enthalten keine Antworttexte und stehen nur im Laufergebnis und im Scan-Log. Sidecar und Urteilsbericht verwenden ihr bisheriges Format. 7.21.17 kann die unter 7.21.18 geschriebenen Sidecars lesen.
 
 ## Stichprobe im Shadow-Betrieb
 

@@ -7,6 +7,12 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.21.18] — 2026-12-03
+
+### Behoben
+
+- **Verkettung von Erinnerungen.** Der Scan übernimmt ein gültiges JSON-Urteil auch aus einem Codeblock oder zwischen Begleittext. Bei beschädigter oder abgeschnittener Begründung genügen zwei vollständige, eindeutige Urteilsfelder vor der Begründung, ebenso in einem gültigen JSON-Objekt ohne Begründung. Gerettete Urteile verbrauchen im Nachtrag keinen Fehlversuch. Das Scan-Log zählt beide Rettungswege und unterscheidet die verbleibenden Formatfehler. [Betreiber-Handbuch](docs/supersession.md)
+
 ## [7.21.17] — 2026-12-02
 
 ### Hinzugefügt

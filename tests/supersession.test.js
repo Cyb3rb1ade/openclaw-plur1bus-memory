@@ -27,15 +27,37 @@ const row = (createdAt, similarity, overrides = {}) => ({
   vector: [similarity, Math.sqrt(1 - similarity * similarity)], ...overrides,
 });
 const verdict = { relation: "ERSETZT", confidence: 0.95, reason: "neuer Arbeitsstand" };
+const strictVerdict = JSON.stringify(verdict);
+const verdictPrefix = '{"relation":"ERSETZT","confidence":0.95';
+const verdictWithoutReason = `${verdictPrefix}}`;
+const fencedVerdict = `\`\`\`json\n${strictVerdict}\n\`\`\``;
+const fencedVerdictWithoutReason = `\`\`\`json\n${verdictWithoutReason}\n\`\`\``;
+const brokenReason = `${verdictPrefix},"reason":"Stand "B" gilt"}`;
 const invalidVerdicts = [
   ["empty", null],
-  ["not_json", `\`\`\`json\n${JSON.stringify(verdict)}\n\`\`\``],
-  ["not_json", JSON.stringify(verdict).slice(0, -2)],
+  ["not_json_no_object", "private invalid output"],
+  ["not_json_incomplete_fields", '{"relation":"ERSETZT","confi'],
+  ["not_json_incomplete_fields", '{"confidence":0.95,"reason":"Stand "ERSETZT" gilt"}'],
+  ["not_json_incomplete_fields", '{"relation":"ERSETZT","reason":"erste\nzweite Zeile","confidence":0.95}'],
+  ["not_json_malformed_fields", '{"relation":"ERSETZT","confidence":0.95e'],
+  ["not_json_malformed_fields", `Vorwort ${brokenReason}`],
+  ["not_json_malformed_fields", `${verdictPrefix},"extra":`],
+  ["not_json_multiple_objects", `${strictVerdict}\n${strictVerdict}`],
+  ["not_json_multiple_objects", `${brokenReason}\n{`],
+  ["duplicate_key", `{"relation":"WIEDERHOLT",${strictVerdict.slice(1)}`],
+  ["duplicate_key", String.raw`{"relati\u006fn":"WIEDERHOLT",${strictVerdict.slice(1)}`],
+  ["duplicate_key", `${verdictPrefix},"confidence":0.8}`],
+  ["duplicate_key", `${brokenReason.slice(0, -1)},"confidence":0.8}`],
+  ["duplicate_key", `${strictVerdict} "relation":"WIEDERHOLT","confidence":0.8`],
   ["shape", "null"],
+  ["shape", `[${strictVerdict}]`],
   ["shape", JSON.stringify({ ...verdict, extra: true })],
   ["shape", JSON.stringify({ relation: verdict.relation, confidence: verdict.confidence, extra: true })],
+  ["shape", JSON.stringify({ relation: verdict.relation })],
   ["relation", JSON.stringify({ ...verdict, relation: "REPLACES" })],
+  ["relation", brokenReason.replace("ERSETZT", "ersetzt")],
   ["confidence", JSON.stringify({ ...verdict, confidence: "0.95" })],
+  ["confidence", brokenReason.replace("0.95", '"0.95"')],
   ["confidence", JSON.stringify({ ...verdict, confidence: 1.01 })],
   ["confidence", JSON.stringify(verdict).replace("0.95", "1e999")],
   ["reason", JSON.stringify({ ...verdict, reason: 17 })],
@@ -72,13 +94,64 @@ test("groups share a room across thread suffixes but never across chats", async 
   assert.deepEqual(await selectSupersessionCandidates(newer, [older, foreign], memoryCtx), [older]);
 });
 
-test("verdict parser requires a single strict JSON object with all three typed fields", () => {
-  for (const reason of [verdict.reason, "x".repeat(300), "erste Zeile\nzweite Zeile", ""]) {
+test("strict verdicts accept typed fields and preserve valid reasons", () => {
+  for (const reason of [verdict.reason, "x".repeat(300), "erste Zeile\nzweite Zeile", 'Text mit {"relation":"ERSETZT"}', ""]) {
     const valid = { ...verdict, reason };
     assert.deepEqual(parseSupersessionVerdict(JSON.stringify(valid)), valid);
   }
-  for (const [, bad] of invalidVerdicts) {
-    assert.equal(parseSupersessionVerdict(bad), null);
+});
+
+test("verdict parser extracts a fenced object or one with leading and trailing prose", () => {
+  for (const wrapped of [fencedVerdict, `Urteil:\n${strictVerdict}\nEnde.`, `Zum Feld "reason":\n${strictVerdict}`]) {
+    assert.deepEqual(parseSupersessionVerdict(wrapped), verdict);
+  }
+});
+
+test("verdict parser accepts a complete object with only the judgment fields", () => {
+  assert.deepEqual(parseSupersessionVerdict(verdictWithoutReason), { ...verdict, reason: "" });
+});
+
+test("verdict parser accepts a fenced object with only the judgment fields", () => {
+  assert.deepEqual(parseSupersessionVerdict(fencedVerdictWithoutReason), { ...verdict, reason: "" });
+});
+
+test("forward and backfill count complete verdicts without a reason only under salvaged.reason", async () => {
+  const baseDir = fixture();
+  const [older, historical, recent] = [row(100, 0.8), row(200, 1), row(300, 1)];
+  const store = openSupersessionStore(baseDir, "main", { write: true });
+  store.checkpoint("", { createdAt: 250, id: "" });
+  store.close();
+  const responses = [verdictWithoutReason, fencedVerdictWithoutReason];
+  const result = await runSupersessionScan({
+    baseDir, agentId: "main", namespace: "", memoryCtx, now: () => 1_000_000,
+    config: resolveSupersessionConfig({ mode: "on", backfill: { enabled: true } }),
+    readNewer: () => [recent], readBackfill: () => [historical], readOlder: () => [older],
+    complete: async () => ({ text: responses.shift() }),
+  });
+  for (const stats of [result, result.backfill]) {
+    assert.deepEqual(stats.salvaged, { extracted: 0, reason: 1 });
+    assert.equal(stats.failed, 0);
+  }
+});
+
+test("verdict parser recovers typed judgment fields before a broken or truncated reason", () => {
+  const expected = { ...verdict, reason: "" };
+  for (const broken of [
+    brokenReason,
+    `${verdictPrefix},"reason":"Der Begriff "relation" kommt vor"}`,
+    `${verdictPrefix},"reason":"erste\nzweite Zeile"}`,
+    verdictPrefix,
+    `${verdictPrefix},"rea`,
+    `\`\`\`json\n${brokenReason}\n\`\`\``,
+    '{"confidence":9.5e-1,"relation":"ERSETZT","reason":"abgeschnitten',
+  ]) {
+    assert.deepEqual(parseSupersessionVerdict(broken), expected);
+  }
+});
+
+test("verdict parser rejects ambiguous or invalid judgment fields", () => {
+  for (const [cause, bad] of invalidVerdicts) {
+    assert.equal(parseSupersessionVerdict(bad), null, cause);
   }
 });
 
@@ -97,7 +170,9 @@ test("forward and backfill report only stable codes for invalid verdicts", async
     });
     for (const stats of [result, result.backfill]) {
       assert.equal(stats.failures.invalid, 1);
+      assert.equal(stats.failed, 1);
       assert.deepEqual(stats.invalidReasons, { [cause]: 1 });
+      assert.deepEqual(stats.salvaged, { extracted: 0, reason: 0 });
     }
     assert.doesNotMatch(JSON.stringify(result), /neuer Arbeitsstand/);
   }
@@ -608,6 +683,46 @@ test("reset revisits a newly keyed row behind a completed reverse cursor and reu
   assert.deepEqual(called, [known.text, unkeyed.text]);
 });
 
+test("salvaged verdicts count as successes and leave no backfill retry", async () => {
+  const baseDir = fixture();
+  const [older, historical, recent] = [row(100, 0.8), row(200, 1), row(300, 1)];
+  const store = openSupersessionStore(baseDir, "main", { write: true });
+  store.checkpoint("", { createdAt: 250, id: "" });
+  store.close();
+  const responses = [fencedVerdict, brokenReason];
+  const options = {
+    baseDir, agentId: "main", namespace: "", memoryCtx, now: () => 1_000_000,
+    config: resolveSupersessionConfig({ mode: "on", backfill: { enabled: true } }),
+    readNewer: cursor => cursor.createdAt < recent.createdAt ? [recent] : [],
+    readBackfill: () => [historical], readOlder: () => [older],
+    complete: async () => ({ text: responses.shift() }),
+  };
+  const result = await runSupersessionScan(options);
+  assert.deepEqual(result.salvaged, { extracted: 1, reason: 0 });
+  assert.deepEqual(result.backfill.salvaged, { extracted: 0, reason: 1 });
+  for (const stats of [result, result.backfill]) {
+    assert.equal(stats.checked, 1);
+    assert.equal(stats.failed, 0);
+    assert.equal(stats.failures.invalid, 0);
+    assert.deepEqual(stats.invalidReasons, {});
+    assert.deepEqual(stats.classes, { ERSETZT: 1 });
+  }
+  assert.doesNotMatch(JSON.stringify(result), /Stand|Arbeitsstand/);
+  const progress = supersessionMetrics(baseDir, "main").backfill;
+  assert.equal(progress.openFailures, 0);
+  assert.equal(progress.finalFailures, 0);
+  assert.equal(progress.done, true);
+  assert.equal((await runSupersessionScan(options)).backfill.checked, 0);
+
+  const saved = openSupersessionStore(baseDir, "main");
+  try {
+    assert.deepEqual(saved.counts("backfill"), { ERSETZT: 1 });
+    assert.equal(saved.failureCounts("backfill"), undefined);
+  } finally {
+    saved.close();
+  }
+});
+
 test("a failed historical pair is retried once on a later run and survives the row checkpoint", async () => {
   const baseDir = fixture();
   const [a, b, next, newer] = [row(100, 0.89), row(200, 0.85), row(300, 1), row(400, 1)];
@@ -632,7 +747,7 @@ test("a failed historical pair is retried once on a later run and survives the r
   assert.equal(first.openFailures, 1);
   const retried = await runSupersessionScan(options);
   assert.equal(retried.backfill.failed, 1);
-  assert.deepEqual(retried.backfill.invalidReasons, { not_json: 1 });
+  assert.deepEqual(retried.backfill.invalidReasons, { not_json_no_object: 1 });
   await runSupersessionScan(options);
   await runSupersessionScan(options);
   assert.deepEqual(calls, [a.text, a.text, b.text]);
@@ -941,8 +1056,8 @@ test("failure causes are redacted and surfaced separately in the result, status 
   const expected = { timeout: 1, provider: 1, invalid: 1 };
   assert.deepEqual(result.failures, expected);
   assert.deepEqual(result.backfill.failures, expected);
-  assert.deepEqual(result.invalidReasons, { not_json: 1 });
-  assert.deepEqual(result.backfill.invalidReasons, { not_json: 1 });
+  assert.deepEqual(result.invalidReasons, { not_json_no_object: 1 });
+  assert.deepEqual(result.backfill.invalidReasons, { not_json_no_object: 1 });
   assert.doesNotMatch(JSON.stringify(result), /private/);
   const options = { enabled: true };
   const status = supersessionMetrics(baseDir, "main", null, options);
