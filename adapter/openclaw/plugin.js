@@ -650,9 +650,10 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
     });
   }
 
-  if (autoRecall) {
+  if (getMemoryTurnRoutes) {
     registerTurnRouteHooks({ api, host, autoRecall, getMemoryTurnRoutes, turnRouteState });
-
+  }
+  if (autoRecall) {
     registerRecallHook({
       api,
       ...internals.recallContext,
@@ -669,6 +670,12 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
       lightVoicePromptContext: createLightVoicePromptContext({ baseDbPath, automaticWorkspacePolicyDecision }),
       gcEnabled,
       getNeoStore,
+      getMemoryTurnRoutes,
+      hostRoutingLoader,
+      memoryWorkspaceAliases,
+      memoryAccountTopology: internals.recallContext.memoryAccountTopology,
+      provedTurnPrincipals,
+      owners: cfg?.recall?.contextWeighting?.owners,
       neoEnabled,
       pool,
       resolveCommandLocaleRecall,

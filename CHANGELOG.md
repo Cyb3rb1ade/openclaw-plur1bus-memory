@@ -7,6 +7,16 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.21.20] — 2026-12-03
+
+### Sicherheit
+
+- **Reminder im Ursprungsgespräch.** Die automatische Erfassung bindet Reminder an ihre Sitzung und, wenn nachgewiesen, an den Absender. In Gruppen, Kanälen und Hintergrundläufen entstehen keine Reminder mehr. Züge ohne Sitzungsschlüssel, etwa Engine-Abfragen ohne Sitzung, erzeugen und erhalten keine Reminder. Die Einspielung und die Chatbefehle für Liste und Abbruch prüfen dieselbe Herkunft. Alt-Reminder ohne Sitzungsschlüssel erscheinen nur im nachgewiesenen Direktchat des Besitzers. Ist kein Besitzer ermittelbar, etwa über `recall.contextWeighting.owners`, bleiben sie zurückgehalten. [Konfiguration](docs/configuration.md#reminder)
+
+### Behoben
+
+- **Nächtliche Wissensförderung.** Wenn nach der Auswahl keine Einträge ausstehen, überspringt `knowledge_update` im Hintergrundlauf auch mit Notiz den Modellaufruf und protokolliert den Grund. Die Kuratierung mit Notiz im nachgewiesenen Besitzer-Direktchat bleibt möglich. [Konfiguration](docs/configuration.md#wissensförderung-in-knowledgemd)
+
 ## [7.21.19] — 2026-12-03
 
 ### Sicherheit

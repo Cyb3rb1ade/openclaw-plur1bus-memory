@@ -23,11 +23,12 @@ import { buildNeoDoctorReport, migrateNeoWorkspaces, transitionRecordStatus } fr
 import { resolveCommandVaultPath } from "../../lib/obsidian-control-room.js";
 import { describeOwnedVaultConfirmation, isOwnedVaultConfirmed } from "../../lib/obsidian-vault-authority.js";
 import { runOverlayAuditCommand } from "../../lib/overlay-commands.js";
-import { cancelReminder, listReminders } from "../../lib/reminder-store.js";
+import { cancelReminder, findReminderRows, isActiveReminder, listReminders } from "../../lib/reminder-store.js";
+import { isReminderVisible, reminderVisibility } from "../../lib/reminder-visibility.js";
 import { createConfirmation } from "../../lib/security.js";
 import { PLUGIN_KEY, applyFeatureProfile, consumePlur1busStartNotice, describeProfileDiff, detectObsidianVaults, detectPendingFeatures, recommendedProfile, renderPlur1busStartStatus, safeProfile } from "../../lib/setup/feature-profiles.js";
 import { migrateLegacySharedRows, parseLegacyMigrationArgs } from "../../lib/shared-memory-migration.js";
-import { appendDestructiveOpLog } from "../../lib/sql-safety.js";
+import { appendDestructiveOpLog, selectSafeUuids } from "../../lib/sql-safety.js";
 import { withConfigLock } from "../../lib/telegram-commands/feature-toggle.js";
 import { activateSkillProposal, buildSkillReviewPayload, findProposalWorkspace, listActiveSkills, rejectSkillProposalWithWorkshop, showProposal } from "../../lib/telegram-commands/skill-commands.js";
 import { applyTemperamentToRawConfig, renderTemperamentOverview } from "../../lib/temperament-command.js";
@@ -874,32 +875,51 @@ export function createPlur1busCommandRunner(ctx) {
     if (actionKey === "reminders" || actionKey === "reminder") {
       const { lang, tone } = resolveCommandLocale(commandCtx);
       const subKey = sub?.toLowerCase() || "list";
-      const reminderAgent = commandCtx.agentId || "default";
-      const reminderWsKey = commandCtx.workspaceKey || commandCtx.workspaceDir || "default";
+      const reminderAgent = memoryCtx.agentId;
+      const reminderWsKey = memoryCtx.workspaceDir || commandCtx.workspaceDir || "default";
+      const visibility = reminderVisibility({
+        hookCtx: { ...commandCtx, sessionKey: memoryCtx.sessionKey }, memoryCtx, agentContext,
+        hasInbound: true, agentId: reminderAgent,
+        owners: cfg?.recall?.contextWeighting?.owners,
+        hostConfig: typeof host.config === "function" ? host.config() : null,
+      });
       if (subKey === "cancel" || subKey === "delete") {
         const denied = await checkAuth(memoryCtx, { destructive: true, chatKind: memoryCtx.chatKind }, commandCtx);
         if (denied) return denied;
         if (!id) return { text: t("reminder.cancel_usage", { lang, tone }) };
-        return pool.withDb(reminderAgent, async (rdb) => {
-          await rdb.init();
-          try {
+        const unknown = { text: t("reminder.cancel_unknown", { lang, tone }) };
+        if (!visibility || selectSafeUuids([id]).length === 0) return unknown;
+        try {
+          const visible = await pool.withAuthoritativeReadDb(reminderAgent, async (rdb) => {
+            if (await rdb.init() === false) return false;
+            const row = (await findReminderRows(rdb, [id])).get(id);
+            return row?.memoryKind === "reminder" && row.storedBy === reminderAgent && row.workspaceKey === reminderWsKey
+              && isActiveReminder(row) && isReminderVisible(row, visibility);
+          });
+          if (!visible) return unknown;
+          await pool.withDb(reminderAgent, async (rdb) => {
+            await rdb.init();
             await cancelReminder(rdb, id);
-            return { text: t("reminder.cancel_success", { lang, tone, vars: { id } }) };
-          } catch (e) {
-            return { text: t("reminder.cancel_failed", { lang, tone, vars: { id, error: e?.message || String(e) } }) };
-          }
-        });
+          });
+          appendDestructiveOpLog(memoryCtx.workspaceDir, {
+            event: "reminder.cancelled", source: "command", agentId: reminderAgent, memoryId: id,
+            timestamp: new Date().toISOString(),
+          });
+          return { text: t("reminder.cancel_success", { lang, tone, vars: { id } }) };
+        } catch (error) {
+          host.logger.warn(`plur1bus-reminder: cancel failed: ${describeError(error)}`);
+          return { text: t("reminder.cancel_failed", { lang, tone, vars: { id, error: describeError(error) } }) };
+        }
       }
       if (subKey === "list" || subKey === "show" || subKey === "help") {
-        return pool.withDb(reminderAgent, async (rdb) => {
-          await rdb.init();
-          let rows = [];
+        if (!visibility) return { text: t("reminder.list_none", { lang, tone }) };
+        return pool.withAuthoritativeReadDb(reminderAgent, async (rdb) => {
+          let active = [];
           try {
-            rows = await listReminders(rdb, reminderAgent, reminderWsKey);
+            if (await rdb.init() !== false) active = await listReminders(rdb, reminderAgent, reminderWsKey, visibility);
           } catch (e) {
             host.logger.warn(`plur1bus-reminder: list failed: ${describeError(e)}`);
           }
-          const active = rows.filter(r => !["cancelled", "acknowledged"].includes(r.reminderStatus));
           if (active.length === 0) return { text: t("reminder.list_none", { lang, tone }) };
           // remindAt kommt aus LanceDB als BigInt: `new Date(1n)` wirft
           // "Cannot convert a BigInt value to a number" — Bernhardines

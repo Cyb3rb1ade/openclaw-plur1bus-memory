@@ -18,7 +18,7 @@
  */
 
 import { classifySensitivityByRules } from "../../lib/sensitivity.js";
-import { buildContextPolicy, chatContextFromSessionKey, isOwnerDirectChat, isSubagentCompletionTurn } from "../../lib/recall-context.js";
+import { buildContextPolicy, chatContextFromSessionKey, isSubagentCompletionTurn, verifyOwnerDirectChat } from "../../lib/recall-context.js";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { applyAuthoritativeSupersession, recordRenderedSupersession } from "../../lib/supersession-recall.js";
@@ -784,23 +784,9 @@ export function createMemoryTools(ctx) {
           // Isolated heartbeat sessions append a suffix to the base chat key.
           const sessionKey = backgroundTurn ? memoryCtx.sessionKey.replace(/:heartbeat$/i, "") : memoryCtx.sessionKey;
           const chat = chatContextFromSessionKey(sessionKey);
-          let owner = null;
-          if (chat.kind === "direct") {
-            const [channel, accountId, , ...peer] = chat.chatKey.split(":");
-            const senderMatchesPeer = memoryCtx.channel.toLowerCase() === channel
-              && (!accountId || memoryCtx.accountId.toLowerCase() === accountId)
-              && memoryCtx.userId.toLowerCase() === peer.join(":");
-            if (senderMatchesPeer || backgroundTurn) {
-              const ownerContext = ownerChatContext();
-              // A host-configured main key can look like a direct chat and still carry group turns.
-              const mainKey = ownerContext.hostConfig?.session?.mainKey?.trim().toLowerCase() || "main";
-              if (sessionKey.toLowerCase() !== `agent:${agentId.toLowerCase()}:${mainKey}`) {
-                owner = isOwnerDirectChat({
-                  ...ownerContext, sessionKey, userPrincipal: memoryCtx.userPrincipal, backgroundTurn,
-                });
-              }
-            }
-          }
+          const owner = verifyOwnerDirectChat({
+            ...ownerChatContext(), memoryCtx, sessionKey, backgroundTurn,
+          });
           const allowed = (chat.kind === "unknown" && backgroundTurn) || owner === true;
           if (!allowed || memoryCtx.chatKind === "group") {
             const chatKind = memoryCtx.chatKind === "group" ? "group" : chat.kind;
@@ -817,12 +803,52 @@ export function createMemoryTools(ctx) {
             return { content: [{ type: "text", text: "knowledge_update: workspaceDir not available." }] };
           }
 
+          const workspaceKey = toolCtx.workspaceKey || toolCtx.workspaceDir || "default";
+          const noPending = () => {
+            host.logger.info(`memory-lancedb-namespaced: knowledge_update übersprungen (agent=${agentId}, reason=no_pending)`);
+            return { content: [{ type: "text", text: "No pending memories to integrate into KNOWLEDGE.md." }] };
+          };
+          const pendingForAgent = (readOnly) => readKnowledgePendingSnapshot(toolCtx.workspaceDir, { readOnly })
+            .pending.filter(p => p.sourceAgent === agentId);
+          const loadPending = async (db, agentPending) => {
+            const pendingIds = agentPending.map(p => p.memoryId);
+            const inList = safeUuidList(pendingIds, 100);
+            if (!pendingIds.length) return { texts: [], staleKeys: [] };
+            if (inList === null) {
+              host.logger.warn(`memory-lancedb-namespaced: knowledge_update — keine valid UUIDs in ${pendingIds.length} pending IDs`);
+              return { texts: [], staleKeys: [] };
+            }
+            try {
+              if (await db.init() === false) return { texts: [], staleKeys: [] };
+              const rows = await db.table.query().where(`id IN (${inList})`).toArray();
+              const keyById = new Map(agentPending.map(p => [p.memoryId, p.key]));
+              const staleKeys = selectStalePendingKeys({ pending: agentPending, rows, queriedIds: selectSafeUuids(pendingIds, 100) });
+              const stale = new Set(staleKeys);
+              const now = Date.now();
+              const texts = rows
+                .filter(r => keyById.has(r.id) && !stale.has(keyById.get(r.id))
+                  && isRecallEntryLive(r, now) && checkAccess(memoryCtx, r).allowed)
+                .map(r => ({ id: r.id, text: r.text, category: r.category || "fact", scope: r.scope || "agent-private", importance: r.importance ?? 0.5, pendingKey: keyById.get(r.id) }))
+                .filter(m => !isKnowledgePromoted(toolCtx.workspaceDir, workspaceKey, agentId, m.id, computeContentHash(m)));
+              return { texts, staleKeys };
+            } catch (fetchErr) {
+              host.logger.warn(`memory-lancedb-namespaced: knowledge_update DB fetch failed: ${String(fetchErr)}`);
+              return { texts: [], staleKeys: [] };
+            }
+          };
+
+          if (backgroundTurn) {
+            const pending = pendingForAgent(true);
+            if (pending.length === 0) return noPending();
+            const { texts, staleKeys } = await pool.withAuthoritativeReadDb(agentId, (db) => loadPending(db, pending));
+            if (texts.length === 0 && staleKeys.length === 0) return noPending();
+          }
+
           return pool.withWriteDb(agentId, async (db) => {
-          // Pending snapshot: hold only the short pending-file lock, then release
-          // before attempting the KNOWLEDGE.md lock.
-          const pendingSnapshot = readKnowledgePendingSnapshot(toolCtx.workspaceDir);
-          const agentPending = pendingSnapshot.pending.filter(p => p.sourceAgent === agentId);
-          const pendingIds = agentPending.map(p => p.memoryId);
+          // Take a fresh snapshot before the knowledge lock, in case another
+          // promotion completed between the read-only preflight and this run.
+          const agentPending = pendingForAgent(backgroundTurn);
+          if (backgroundTurn && agentPending.length === 0) return noPending();
 
           // Mutex via lock file, ownership protocol of lib/registry-lock.js (N1):
           // the lock carries a nonce, release deletes it only while it is still
@@ -842,41 +868,13 @@ export function createMemoryTools(ctx) {
               return { content: [{ type: "text", text: "knowledge_update: another update is already running (lock file exists). Try again in a moment." }] };
             }
 
-            // Fetch pending memories from DB
-            let pendingTexts = [];
-            if (pendingIds.length > 0) {
-              try {
-                await db.init();
-                const queriedIds = selectSafeUuids(pendingIds, 100);
-                const inList = safeUuidList(pendingIds, 100);
-                if (inList === null) {
-                  host.logger.warn(`memory-lancedb-namespaced: knowledge_update — keine valid UUIDs in ${pendingIds.length} pending IDs`);
-                } else {
-                  const rows = await db.table.query().where(`id IN (${inList})`).toArray();
-                  const keyById = new Map(agentPending.map(p => [p.memoryId, p.key]));
-                  const stalePendingKeys = selectStalePendingKeys({ pending: agentPending, rows, queriedIds });
-                  const staleKeys = new Set(stalePendingKeys);
-                  const now = Date.now();
-                  pendingTexts = rows
-                    .filter(r => keyById.has(r.id) && !staleKeys.has(keyById.get(r.id))
-                      && isRecallEntryLive(r, now) && checkAccess(memoryCtx, r).allowed)
-                    .map(r => ({ id: r.id, text: r.text, category: r.category || "fact", scope: r.scope || "agent-private", importance: r.importance ?? 0.5, pendingKey: keyById.get(r.id) }));
-                  if (stalePendingKeys.length > 0) {
-                    removeKnowledgePending(toolCtx.workspaceDir, stalePendingKeys);
-                    host.logger.info(`memory-lancedb-namespaced: knowledge_update — ${stalePendingKeys.length} nicht promotbare Warteschlangeneinträge entfernt (agent=${agentId})`);
-                  }
-                }
-              } catch (fetchErr) {
-                host.logger.warn(`memory-lancedb-namespaced: knowledge_update DB fetch failed: ${String(fetchErr)}`);
-              }
+            const { texts, staleKeys } = await loadPending(db, agentPending);
+            let pendingTexts = texts;
+            if (staleKeys.length > 0) {
+              removeKnowledgePending(toolCtx.workspaceDir, staleKeys);
+              host.logger.info(`memory-lancedb-namespaced: knowledge_update — ${staleKeys.length} nicht promotbare Warteschlangeneinträge entfernt (agent=${agentId})`);
             }
-
-            // Dedupe: filter already promoted memories (by memoryId + contentHash)
-            const workspaceKey = toolCtx.workspaceKey || toolCtx.workspaceDir || "default";
-            pendingTexts = pendingTexts.filter(m => !isKnowledgePromoted(toolCtx.workspaceDir, workspaceKey, agentId, m.id, computeContentHash(m)));
-            if (pendingTexts.length === 0 && !params?.note) {
-              return { content: [{ type: "text", text: "No pending memories to integrate into KNOWLEDGE.md." }] };
-            }
+            if (pendingTexts.length === 0 && (backgroundTurn || !params?.note)) return noPending();
 
             // Respect maxPromotionsPerRun
             if (schicht15MaxPromotions > 0) {
