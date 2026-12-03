@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, realpath, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -50,15 +50,23 @@ test("the prompt assembler caches blockless recall values unchanged", async (t) 
   assert.equal(runtimeScheduler.status().recall.cacheSize, 1);
 });
 
+function readSqlStrings(sql) {
+  // Match LanceDB's literal syntax: doubled quotes and literal backslashes.
+  return [...sql.matchAll(/'((?:[^']|'')*)'/g)].map(([, value]) => value.replace(/''/g, "'"));
+}
+
 function filterSql(rows, where) {
-  const values = [...where.matchAll(/'([^']*)'/g)].map((match) => match[1]);
-  if (where.startsWith("id IN")) return rows.filter((row) => values.includes(row.id));
-  const workspace = /workspaceKey = '([^']*)'/.exec(where)?.[1];
-  const session = /sessionKey = '([^']+)'/.exec(where)?.[1];
+  if (where.startsWith("id IN")) {
+    const ids = readSqlStrings(where);
+    return rows.filter((row) => ids.includes(row.id));
+  }
+  const workspaceClause = /workspaceKey (?:= |IN \()('(?:[^']|'')*'(?:, '(?:[^']|'')*')*)/.exec(where)?.[1];
+  const workspaceKeys = workspaceClause ? readSqlStrings(workspaceClause) : null;
+  const session = readSqlStrings(/sessionKey = ('(?:[^']|'')*')/.exec(where)?.[1] || "")[0];
   const key = /reminderKey = '([^']*)'/.exec(where)?.[1];
   return rows.filter((row) =>
     (!where.includes("memoryKind = 'reminder'") || row.memoryKind === "reminder")
-    && (!workspace || (row.workspaceKey === workspace && row.storedBy === agentId))
+    && (!workspaceKeys || (workspaceKeys.includes(row.workspaceKey) && row.storedBy === agentId))
     && (!key || row.reminderKey === key)
     && (!where.includes("remindAt <=") || (row.remindAt > 0 && row.remindAt <= Date.now()
       && ["scheduled", "due"].includes(row.reminderStatus)))
@@ -67,10 +75,9 @@ function filterSql(rows, where) {
   );
 }
 
-function fixture() {
-  const workspaceDir = makeTempDir("z11-reminder-origin-");
+function fixture({ workspaceDir = makeTempDir("z11-reminder-origin-"), workspaceKey = workspaceDir } = {}) {
   const pendingPath = join(workspaceDir, ".adaptive-learning", "reminders",
-    workspaceDir.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64), agentId, "pending-reminders.json");
+    workspaceKey.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64), agentId, "pending-reminders.json");
   const rows = [];
   const writes = [];
   const queries = [];
@@ -114,22 +121,22 @@ function fixture() {
   });
   const seed = (sessionKey, fields = {}) => {
     const row = {
-      id: randomUUID(), text: "Review the delivery schedule", agentId, storedBy: agentId, workspaceKey: workspaceDir,
+      id: randomUUID(), text: "Review the delivery schedule", agentId, storedBy: agentId, workspaceKey,
       memoryKind: "reminder", remindAt: dueAt, remindedAt: 0, reminderStatus: "scheduled", sessionKey, ...fields,
     };
     rows.push(row);
     return row;
   };
-  const queue = (row) => addPendingReminder(workspaceDir, workspaceDir, agentId, row);
+  const queue = (row) => addPendingReminder(workspaceDir, workspaceKey, agentId, row);
   const args = (sessionKey, userId, extra = {}) => ({
     event: { prompt }, hookCtx: { agentId, workspaceDir, sessionKey },
-    hasInbound: true, memoryCtx: resolve(sessionKey, userId), workspaceDir, workspaceKey: workspaceDir,
+    hasInbound: true, memoryCtx: resolve(sessionKey, userId), workspaceDir, workspaceKey,
     agentId, owners, logger: log, ...extra,
   });
   return { workspaceDir, pendingPath, rows, writes, db, pool, queries, resolve, seed, queue, args,
     onQuery: (fn) => { onQuery = fn; },
     pendingBytes: () => readFile(pendingPath),
-    pending: async () => (await readPendingReminders(workspaceDir, workspaceDir, agentId)).pending || {},
+    pending: async () => (await readPendingReminders(workspaceDir, workspaceKey, agentId)).pending || {},
     deliver: (sessionKey, userId, extra) => deliverReminderNudge(db, args(sessionKey, userId, extra)),
   };
 }
@@ -303,13 +310,7 @@ test("cancellation during the reminder read leaves the table and queue untouched
   assert.deepEqual(await f.pendingBytes(), before);
 });
 
-test("reminders list and cancel respect the delivery ACL and the destructive command check", async () => {
-  const f = fixture();
-  const future = Date.now() + 60_000;
-  const a = f.seed(ownerDm, { text: "Owner-only future reminder", remindAt: BigInt(future) });
-  const b = f.seed(otherDm, { text: "Other user's future reminder", remindAt: future });
-  const legacy = f.seed("", { text: "Legacy reminder", remindAt: future });
-  const notReminder = f.seed(ownerDm, { memoryKind: "memory" });
+function reminderCommands(f, workspace = { workspaceDir: f.workspaceDir }) {
   const command = createPlur1busCommandRunner({
     host: { logger: log }, pool: f.pool, cfg: { recall: { contextWeighting: { owners, enabled: false } } },
     checkArgsLength: () => null, checkAuth: (_ctx, _options, commandCtx) => commandCtx.denied ? { text: "Denied" } : null,
@@ -321,9 +322,21 @@ test("reminders list and cancel respect the delivery ACL and the destructive com
     isSensitiveChatRead: () => false,
     workspacePolicyGuard: { decision: () => ({ allowed: true }) },
   });
-  const run = (sub, sessionKey, user, denied) => command({ args: `reminders ${sub}`, denied }, [], {
+  return (sub, sessionKey = ownerDm, user = "42", denied) => command({
+    ...workspace, args: `reminders ${sub}`, denied,
+  }, [], {
     memoryCtx: f.resolve(sessionKey, user),
   });
+}
+
+test("reminders list and cancel respect the delivery ACL and the destructive command check", async () => {
+  const f = fixture();
+  const future = Date.now() + 60_000;
+  const a = f.seed(ownerDm, { text: "Owner-only future reminder", remindAt: BigInt(future) });
+  const b = f.seed(otherDm, { text: "Other user's future reminder", remindAt: future });
+  const legacy = f.seed("", { text: "Legacy reminder", remindAt: future });
+  const notReminder = f.seed(ownerDm, { memoryKind: "memory" });
+  const run = reminderCommands(f);
   const listed = await run("list", ownerDm, "42");
   assert.match(listed.text, /Owner-only future reminder/);
   assert.match(listed.text, /Legacy reminder/);
@@ -340,6 +353,67 @@ test("reminders list and cancel respect the delivery ACL and the destructive com
   assert.equal(b.reminderStatus, "scheduled");
   assert.equal(legacy.reminderStatus, "scheduled");
   assert.deepEqual(f.writes, [a.id]);
+});
+
+test("reminders list and cancel accept raw and resolved workspace keys", async (t) => {
+  const target = makeTempDir("z11-reminder-target-");
+  const workspaceDir = join(makeTempDir("z11-reminder-link-"), "workspace");
+  try {
+    await symlink(target, workspaceDir, "dir");
+  } catch (error) {
+    if (["EACCES", "EPERM", "ENOSYS", "ENOTSUP"].includes(error.code)) {
+      t.skip(`Directory symlinks unavailable (${error.code})`);
+      return;
+    }
+    throw error;
+  }
+  const f = fixture({ workspaceDir });
+  const canonicalDir = await realpath(target);
+  assert.notEqual(canonicalDir, workspaceDir);
+  assert.equal(f.resolve(ownerDm, "42").workspaceDir, canonicalDir);
+
+  const workspaceKey = "explicit-workspace-key";
+  const run = reminderCommands(f, { workspaceDir, workspaceKey });
+  const visible = [
+    f.seed(ownerDm, { text: "Raw workspace path", workspaceKey: workspaceDir }),
+    f.seed(ownerDm, { text: "Resolved workspace path", workspaceKey: canonicalDir }),
+    f.seed(ownerDm, { text: "Explicit workspace key", workspaceKey }),
+  ];
+  const foreign = f.seed(ownerDm, { text: "Unrelated workspace", workspaceKey: "unrelated" });
+  const listed = (await run("list")).text;
+  for (const row of visible) assert.ok(listed.includes(row.text), listed);
+  assert.ok(!listed.includes(foreign.text));
+  assert.doesNotMatch((await run(`cancel ${foreign.id}`)).text, /cancelled/);
+  for (const row of visible) {
+    assert.match((await run(`cancel ${row.id}`)).text, /cancelled/);
+    assert.equal(row.reminderStatus, "cancelled");
+  }
+  assert.deepEqual(f.writes, visible.map((row) => row.id));
+});
+
+test("a workspace key with backslashes and a quote survives reminder storage, delivery and commands", async () => {
+  const workspaceKey = String.raw`C:\Users\O'Connor\Workspace`;
+  const f = fixture({ workspaceKey });
+  const opts = {
+    agentId, workspaceKey, sessionKey: ownerDm, ownerUserId: f.resolve(ownerDm, "42").userPrincipal,
+    text: "Check the Windows workspace", remindAt: dueAt,
+  };
+  const row = await saveReminder(f.db, opts);
+  assert.equal(row.workspaceKey, workspaceKey);
+  assert.equal((await saveReminder(f.db, opts)).id, row.id);
+  assert.match(await f.deliver(ownerDm, "42"), /Check the Windows workspace/);
+  assert.equal(row.reminderStatus, "presented");
+
+  const queued = await saveReminder(f.db, { ...opts, text: "Queued Windows reminder", initialStatus: "pending" });
+  await f.queue(queued);
+  assert.match(await f.deliver(ownerDm, "42"), /Queued Windows reminder/);
+  assert.equal(queued.reminderStatus, "presented");
+  assert.deepEqual(await f.pending(), {});
+
+  const run = reminderCommands(f, { workspaceDir: f.workspaceDir, workspaceKey });
+  assert.match((await run("list")).text, /Check the Windows workspace/);
+  assert.match((await run(`cancel ${row.id}`)).text, /cancelled/);
+  assert.equal(row.reminderStatus, "cancelled");
 });
 
 function engineFixture(t, f) {

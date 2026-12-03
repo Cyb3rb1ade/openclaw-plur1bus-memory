@@ -876,7 +876,11 @@ export function createPlur1busCommandRunner(ctx) {
       const { lang, tone } = resolveCommandLocale(commandCtx);
       const subKey = sub?.toLowerCase() || "list";
       const reminderAgent = memoryCtx.agentId;
-      const reminderWsKey = memoryCtx.workspaceDir || commandCtx.workspaceDir || "default";
+      const reminderWorkspaceKeys = [...new Set(
+        [commandCtx.workspaceKey, commandCtx.workspaceDir, memoryCtx.workspaceDir]
+          .filter((key) => typeof key === "string" && key.trim()),
+      )];
+      if (reminderWorkspaceKeys.length === 0) reminderWorkspaceKeys.push("default");
       const visibility = reminderVisibility({
         hookCtx: { ...commandCtx, sessionKey: memoryCtx.sessionKey }, memoryCtx, agentContext,
         hasInbound: true, agentId: reminderAgent,
@@ -893,7 +897,7 @@ export function createPlur1busCommandRunner(ctx) {
           const visible = await pool.withAuthoritativeReadDb(reminderAgent, async (rdb) => {
             if (await rdb.init() === false) return false;
             const row = (await findReminderRows(rdb, [id])).get(id);
-            return row?.memoryKind === "reminder" && row.storedBy === reminderAgent && row.workspaceKey === reminderWsKey
+            return row?.memoryKind === "reminder" && row.storedBy === reminderAgent && reminderWorkspaceKeys.includes(row.workspaceKey)
               && isActiveReminder(row) && isReminderVisible(row, visibility);
           });
           if (!visible) return unknown;
@@ -916,7 +920,7 @@ export function createPlur1busCommandRunner(ctx) {
         return pool.withAuthoritativeReadDb(reminderAgent, async (rdb) => {
           let active = [];
           try {
-            if (await rdb.init() !== false) active = await listReminders(rdb, reminderAgent, reminderWsKey, visibility);
+            if (await rdb.init() !== false) active = await listReminders(rdb, reminderAgent, reminderWorkspaceKeys, visibility);
           } catch (e) {
             host.logger.warn(`plur1bus-reminder: list failed: ${describeError(e)}`);
           }
