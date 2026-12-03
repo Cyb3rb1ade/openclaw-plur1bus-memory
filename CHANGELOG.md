@@ -16,6 +16,8 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 ### Behoben
 
 - **Nächtliche Wissensförderung.** Wenn nach der Auswahl keine Einträge ausstehen, überspringt `knowledge_update` im Hintergrundlauf auch mit Notiz den Modellaufruf und protokolliert den Grund. Die Kuratierung mit Notiz im nachgewiesenen Besitzer-Direktchat bleibt möglich. [Konfiguration](docs/configuration.md#wissensförderung-in-knowledgemd)
+- **Reminder bei Workspace-Pfaden mit Backslash.** Die Reminder-Filter verdoppelten Backslashes, LanceDB liest sie wörtlich. Unter Windows fand eine Abfrage deshalb keinen gespeicherten Reminder. Die Filter lassen Backslashes jetzt stehen und verdoppeln nur Hochkommas.
+- **`/plur1bus reminders list` hinter einem Symlink.** Der Befehl verglich den aufgelösten Workspace-Pfad mit dem rohen, den die Erfassung speichert. Er akzeptiert jetzt beide Schreibweisen.
 
 ## [7.21.19] — 2026-12-03
 
