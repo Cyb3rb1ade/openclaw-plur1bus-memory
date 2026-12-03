@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readFile, realpath, symlink } from "node:fs/promises";
+import { realpathSync } from "node:fs";
+import { readFile, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -368,7 +369,7 @@ test("reminders list and cancel accept raw and resolved workspace keys", async (
     throw error;
   }
   const f = fixture({ workspaceDir });
-  const canonicalDir = await realpath(target);
+  const canonicalDir = realpathSync(workspaceDir);
   assert.notEqual(canonicalDir, workspaceDir);
   assert.equal(f.resolve(ownerDm, "42").workspaceDir, canonicalDir);
 
