@@ -1402,11 +1402,6 @@ Erinnerung (Job `auto-accept-stale`, Name aus Kompatibilitätsgründen
 beibehalten). Vorher wurden sie automatisch als Critical akzeptiert, sodass
 eine Fehlklassifikation ohne Antwort dauerhaft hervorgehoben blieb.
 
-`schicht15.maxPromotionsPerRun` begrenzt die KNOWLEDGE.md-Uebernahmen je
-24-Stunden-Fenster (0 = unbegrenzt). Bis 7.12.2 wurde die lebenslange Zahl
-verglichen, was einen Workspace nach dem Erreichen des Limits dauerhaft
-blockierte.
-
 `schicht15`, `skillMiner`, `criticalPush` und `emotion.t3` übernehmen insbesondere weder
 `merging.model` noch dessen Endpoint, Credential oder Header.
 
@@ -1536,6 +1531,38 @@ Memory-Plugin verpflichtend. OpenClaw registriert sonst den fail-closed
 `before_agent_reply`-Schutz der direkten Feature-Crons nicht. Der Installer
 stellt ausschließlich diese notwendige Berechtigung auch im Preserve-Modus
 sicher; sonstige Hook- und Feature-Entscheidungen bleiben erhalten.
+
+---
+
+## Wissensförderung in KNOWLEDGE.md
+
+Seit 7.21.19 darf `knowledge_update` im nachgewiesenen Direktchat mit dem
+Besitzer des Agenten sowie in einem vom Host als Cron oder Heartbeat
+gekennzeichneten Lauf ohne eingehende Nachricht ausgeführt werden. Der
+Hintergrundnachweis verwendet den Agenten-Hook, den OpenClaw mit der
+bestehenden Einstellung `hooks.allowConversationAccess: true` registriert.
+Die Besitzerprüfung braucht einen Direktchat-Schlüssel mit Kanal und Peer.
+Sie nutzt `recall.contextWeighting.owners` oder die Kanal-Allowlist mit genau
+einem Eintrag. `security.allowModelDestructiveMemoryOps` kann das Werkzeug
+deaktivieren.
+
+Das Log meldet abgelehnte Aufrufkontexte als Warnung, fehlende
+Hintergrundfreigaben mit einem festen Grundcode auf Debug-Ebene und nach
+erfolgreicher Übernahme die Anzahl der übernommenen Einträge auf Info-Ebene.
+
+Für die Übernahme kommen aktive, nicht abgelaufene agentenprivate und
+workspace-gebundene Zeilen infrage, die der Aufrufer lesen darf. Nutzergebundene
+Zeilen gelangen auch bei Merges nicht in die Warteschlange. Beim Verarbeiten
+der Warteschlange entfernt das Werkzeug fehlende, nutzergebundene, vertrauliche
+und entwertete Quellen. Aktuell nicht lesbare Zeilen bleiben für einen späteren
+berechtigten Aufruf in der Warteschlange. Bereits kuratierte Inhalte bleiben in
+der `KNOWLEDGE.md` und sind dort über den kanonischen Recall des Workspace
+abrufbar.
+
+`schicht15.maxPromotionsPerRun` begrenzt die Übernahmen in die KNOWLEDGE.md je
+24-Stunden-Fenster (0 = unbegrenzt). Bis 7.12.2 wurde die lebenslange Zahl
+verglichen, was einen Workspace nach dem Erreichen des Limits dauerhaft
+blockierte.
 
 ---
 

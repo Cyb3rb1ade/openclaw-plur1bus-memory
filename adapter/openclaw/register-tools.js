@@ -1,12 +1,8 @@
 /**
  * adapter/openclaw/register-tools.js
  *
- * Hands the engine's tool factory to OpenClaw. `api.registerTool` is called
- * unguarded, exactly as index.js:7672 did, and the `names` metadata travels
- * with it verbatim: OpenClaw's allowlist discovery reads that array to learn
- * the tool names a *factory* registration would otherwise hide
- * (tests/tool-registration-metadata.test.js pins it against
- * openclaw.plugin.json's `contracts.tools`).
+ * Hands the engine's tool factory to OpenClaw with the discovery metadata
+ * needed for the host's tool allowlists.
  */
 
 import { createMemoryTools } from "../../engine/tools/memory-tools.js";
@@ -18,10 +14,63 @@ import { resolveRuntimeRecallBudget, runMergedNamespaceRecall } from "../../engi
 import { createDreamingStatusProvider, readLightDreamRun } from "../../lib/dreaming/dreaming-status-provider.js";
 import { listPluginPublicArtifacts } from "../../lib/setup/feature-cron-plugin-runtime.js";
 
+const MAX_BACKGROUND_AUTHORIZATIONS = 512;
+
+function sessionIdentity(ctx) {
+  const fields = [ctx?.agentId, ctx?.sessionKey, ctx?.sessionId];
+  return fields.every((field) => typeof field === "string" && field.length > 0) ? JSON.stringify(fields) : "";
+}
+
+function rememberBackgroundAuthorization(entries, key, value) {
+  entries.set(key, value);
+  if (entries.size > MAX_BACKGROUND_AUTHORIZATIONS) entries.delete(entries.keys().next().value);
+}
+
+function registerKnowledgeBackgroundAuthorization(api, logger) {
+  const runs = new Map();
+  const calls = new Map();
+  const logMissingGrant = (reason) => {
+    logger?.debug?.(`memory-lancedb-namespaced: knowledge_update Hintergrundfreigabe fehlt (reason=${reason})`);
+  };
+  // The host gives the agent hook the actual trigger, while the tool factory
+  // only sees session and requester data. A session key can also be the
+  // destination of an inter-session message. Bind the trigger to the run and
+  // authorize only the specific tool call observed in that run.
+  api.on?.("before_agent_reply", (_event, ctx) => {
+    const identity = sessionIdentity(ctx);
+    if (!identity || !ctx?.runId || ctx.senderId) return;
+    if (ctx.trigger !== "cron" && ctx.trigger !== "heartbeat") return;
+    rememberBackgroundAuthorization(runs, ctx.runId, identity);
+  }, { eligibleTriggers: ["cron", "heartbeat"] });
+  api.on?.("before_tool_call", (event, ctx) => {
+    if (event.toolName !== "knowledge_update") return;
+    const identity = sessionIdentity(ctx);
+    if (!identity || !event.toolCallId) return logMissingGrant("identity_missing");
+    const key = JSON.stringify([identity, event.toolCallId]);
+    calls.delete(key);
+    if (ctx.requester?.senderId) return logMissingGrant("has_sender");
+    const runIdentity = runs.get(ctx.runId);
+    if (!runIdentity) return logMissingGrant("no_run_trigger");
+    if (runIdentity !== identity) return logMissingGrant("identity_mismatch");
+    rememberBackgroundAuthorization(calls, key, ctx.runId);
+  }, { matcher: ["knowledge_update"] });
+  api.on?.("agent_end", (event, ctx) => {
+    // A failed attempt can fall back to another model under the same run ID.
+    if (event.success !== false) runs.delete(ctx?.runId);
+  });
+  return (ctx, toolCallId) => {
+    const identity = sessionIdentity(ctx);
+    if (!identity || !toolCallId) return false;
+    const key = JSON.stringify([identity, toolCallId]);
+    const runId = calls.get(key);
+    calls.delete(key);
+    return runs.get(runId) === identity;
+  };
+}
+
 /**
  * @param {object} ctx Registration context: the engine's tool view plus
- *   `api`, and `toolFactory` — the engine's tool factory, shared with
- *   Engine.tools.
+ *   `api` and the optional engine `toolFactory`.
  * @returns {void}
  */
 export function registerMemoryTools(ctx) {
@@ -29,7 +78,12 @@ export function registerMemoryTools(ctx) {
   // OpenClaw treats contracts.tools as the set of permitted names. Advertise
   // the same subset here that the context-bound factory actually returns.
   if (ctx.cfg?.recall?.expandTool?.enabled !== false) names.push("memory_expand");
-  ctx.api.registerTool(ctx.toolFactory ?? createMemoryTools(ctx), {
+  const factory = ctx.toolFactory ?? createMemoryTools(ctx);
+  const authorizeBackground = registerKnowledgeBackgroundAuthorization(ctx.api, ctx.host?.logger);
+  ctx.api.registerTool((toolCtx) => factory({
+    ...toolCtx,
+    authorizeKnowledgeBackgroundCall: (toolCallId) => authorizeBackground(toolCtx, toolCallId),
+  }), {
     names,
   });
 }

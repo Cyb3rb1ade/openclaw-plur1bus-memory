@@ -21,6 +21,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statfsSync, writeFile
 import { dirname, join, resolve } from "node:path";
 import { MEMORY_ORIGINS, MEMORY_SCOPES, categorizeMemoryWithReason } from "../lib/categorize.js";
 import { computeMemoryImportance, shouldPromoteMemory } from "../lib/memory-fact-quality.js";
+import { isUserBoundKnowledgeSource } from "../lib/knowledge-pending-prune.js";
 import { hasMeaningfulDifference, isSafeDuplicate, validateMergedTextPreservesFacts } from "../lib/memory-merge-safety.js";
 import { groupSpeakerKey } from "../lib/group-speaker-context.js";
 import { featureModelOverrides } from "../lib/featureModels.js";
@@ -2558,6 +2559,7 @@ export function createEngine(host, config, testOptions = {}) {
     agentId,
     selectedCandidate,
     accessCtx,
+    replacementOwnerUserId,
     workspaceDir,
     writeKey,
     prepareReplacement,
@@ -2565,8 +2567,11 @@ export function createEngine(host, config, testOptions = {}) {
     const candidateId = safeUuid(selectedCandidate?.entry?.id);
     const selectedText = selectedCandidate?.entry?.text;
     const queueKey = JSON.stringify([agentId, candidateId]);
+    const preservesUserBinding = (entry) => !entry || !isUserBoundKnowledgeSource(entry)
+      || (replacementOwnerUserId && entry.ownerUserId === replacementOwnerUserId);
     return runDurableMergeQueued(queueKey, async () => {
       const authoritativeCandidate = await db.getById(candidateId);
+      if (!preservesUserBinding(authoritativeCandidate)) return null;
       if (!isExpectedMergeCandidate(authoritativeCandidate, selectedCandidate.entry, candidateId, accessCtx)) {
         const staleErr = new Error("merge candidate is stale, no longer active, or no longer authorized");
         host.logger.warn(`memory-lancedb-namespaced: durable merge revalidation failed for agent=${agentId} candidate=${candidateId}: reason=stale-candidate`);
@@ -2585,7 +2590,8 @@ export function createEngine(host, config, testOptions = {}) {
         host.logger.warn(`memory-lancedb-namespaced: durable merge post-prepare revalidation read failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId}: ${describeError(revalidationErr)}`);
         throw revalidationErr;
       }
-      if (!isExpectedMergeCandidate(candidateAfterPreparation, authoritativeCandidate, candidateId, accessCtx)) {
+      if (!preservesUserBinding(candidateAfterPreparation)
+          || !isExpectedMergeCandidate(candidateAfterPreparation, authoritativeCandidate, candidateId, accessCtx)) {
         const staleErr = new Error("stale merge candidate changed during replacement preparation");
         host.logger.warn(`memory-lancedb-namespaced: durable merge post-prepare revalidation failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId}: reason=stale-candidate-post-prepare`);
         throw staleErr;
@@ -2622,7 +2628,8 @@ export function createEngine(host, config, testOptions = {}) {
           host.logger.warn(`memory-lancedb-namespaced: durable merge pre-delete revalidation read failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId} archive=${archivePath}: ${describeError(revalidationErr)}`);
           throw revalidationErr;
         }
-        if (!isExpectedMergeCandidate(candidateBeforeDelete, authoritativeCandidate, candidateId, accessCtx)) {
+        if (!preservesUserBinding(candidateBeforeDelete)
+            || !isExpectedMergeCandidate(candidateBeforeDelete, authoritativeCandidate, candidateId, accessCtx)) {
           const staleErr = new Error("stale merge candidate changed before original deletion");
           host.logger.warn(`memory-lancedb-namespaced: durable merge pre-delete revalidation failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId} archive=${archivePath}: reason=stale-candidate-pre-delete`);
           throw staleErr;
@@ -2807,6 +2814,7 @@ export function createEngine(host, config, testOptions = {}) {
             agentId: storeAgentId,
             selectedCandidate: mergeCandidate,
             accessCtx: storeAccessCtx,
+            replacementOwnerUserId: ownerUserId,
             workspaceDir: storeCtx?.workspaceDir,
             writeKey: durableMergeWriteKey({
               workspaceKey: storeWorkspaceKey,
@@ -2874,7 +2882,8 @@ export function createEngine(host, config, testOptions = {}) {
           if (durableMerge) {
             const { mergedEntry, mergeResult, mergedImportance, authoritativeCandidate } = durableMerge;
             if (storeCtx.workspaceDir) appendCurationLog(storeCtx.workspaceDir, storeAgentId, { event: "memory.merged", timestamp: new Date().toISOString(), agentId: storeAgentId, memoryId: mergedEntry.id, text: mergeResult.mergedText.slice(0, 200), category, origin, reason: `merged_with:${authoritativeCandidate.id} (${mergeResult.reason || ""})`, relatedId: authoritativeCandidate.id });
-            if (storeCtx.workspaceDir && shouldPromoteMemory(category, mergedImportance, importanceResult.factQuality, schicht15MinImportance)) {
+            if (storeCtx.workspaceDir && !isUserBoundKnowledgeSource(mergedEntry)
+                && shouldPromoteMemory(category, mergedImportance, importanceResult.factQuality, schicht15MinImportance)) {
               trackKnowledgePending(storeCtx.workspaceDir, { sourceAgent: storeAgentId, memoryId: mergedEntry.id, category, importance: mergedImportance });
             }
             addTraceStoreDecision(trace, { action: "merge_allowed", memoryId: mergedEntry.id, reason: `merged_with:${authoritativeCandidate.id} (${mergeResult.reason || ""})` });
@@ -2909,7 +2918,8 @@ export function createEngine(host, config, testOptions = {}) {
         });
       }
       if (storeCtx.workspaceDir) appendCurationLog(storeCtx.workspaceDir, storeAgentId, { event: "memory.stored", timestamp: new Date().toISOString(), agentId: storeAgentId, memoryId: entry.id, text: params.text.slice(0, 200), category, origin, reason: "stored", relatedId: null });
-      if (storeCtx.workspaceDir && shouldPromoteMemory(category, importance, importanceResult.factQuality, schicht15MinImportance)) {
+      if (storeCtx.workspaceDir && !isUserBoundKnowledgeSource(entry)
+          && shouldPromoteMemory(category, importance, importanceResult.factQuality, schicht15MinImportance)) {
         trackKnowledgePending(storeCtx.workspaceDir, { sourceAgent: storeAgentId, memoryId: entry.id, category, importance });
       }
       addTraceStoreDecision(trace, { action: "stored_separately", memoryId: entry.id, reason: "stored" });
