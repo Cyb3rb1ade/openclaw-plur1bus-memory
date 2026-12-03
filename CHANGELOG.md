@@ -7,6 +7,12 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.21.19] — 2026-12-03
+
+### Sicherheit
+
+- **Wissensförderung.** `knowledge_update` ist dem nachgewiesenen Besitzer-Direktchat und absenderlosen Cron- und Heartbeat-Läufen des Agenten vorbehalten. Vor der Übernahme in die `KNOWLEDGE.md` gelten die Lese- und Lebenszyklusregeln des Recalls. Nutzergebundene Zeilen werden auch bei Merges von der Förderung ausgeschlossen und bei der Verarbeitung aus alten Warteschlangen entfernt. [Konfiguration](docs/configuration.md#wissensförderung-in-knowledgemd)
+
 ## [7.21.18] — 2026-12-03
 
 ### Behoben

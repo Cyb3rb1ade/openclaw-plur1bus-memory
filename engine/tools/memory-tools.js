@@ -13,27 +13,23 @@
  * Everything else is destructured once, at construction time, from the engine
  * context.
  *
- * The destructive-op gate (`security.allowModelDestructiveMemoryOps`) is a
- * security boundary and moves verbatim: a model-facing tool call carries no
- * user-bound authorization context, unlike the chat commands.
+ * The destructive-op gate (`security.allowModelDestructiveMemoryOps`)
+ * controls access to model-facing mutations.
  */
 
 import { classifySensitivityByRules } from "../../lib/sensitivity.js";
-import { groupSpeakerBody } from "../../lib/group-speaker-context.js";
-import { buildContextPolicy, isSubagentCompletionTurn } from "../../lib/recall-context.js";
+import { buildContextPolicy, chatContextFromSessionKey, isOwnerDirectChat, isSubagentCompletionTurn } from "../../lib/recall-context.js";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import { applyAuthoritativeSupersession, recordRenderedSupersession } from "../../lib/supersession-recall.js";
 import { checkAccess } from "../../lib/acl-middleware.js";
 import { categorizeMemoryWithReason, MEMORY_CATEGORIES, MEMORY_ORIGINS, MEMORY_SCOPES } from "../../lib/categorize.js";
 import { serializeEmotionalValence } from "../../lib/emotion.js";
 import { decideEpistemicStatusForCapture } from "../../lib/epistemic-capture.js";
-import { normalizeEpistemicStatus } from "../../lib/epistemic-status.js";
 import { stripFrontmatter, withFrontmatter } from "../../lib/frontmatter.js";
 import { validateMemoryText } from "../../lib/input-limits.js";
 import { checkMaxPromotions, computeContentHash, isKnowledgePromoted, recordKnowledgePromotion } from "../../lib/jobs/schicht15-tracker.js";
-import { selectStalePendingKeys } from "../../lib/knowledge-pending-prune.js";
+import { isUserBoundKnowledgeSource, selectStalePendingKeys } from "../../lib/knowledge-pending-prune.js";
 import { isTruncatedKnowledgeBody, resolveKnowledgeUpdateMaxTokens, resolveKnowledgeUpdateTimeoutMs } from "../../lib/knowledge-update-budget.js";
 import { LLM_RESULT_CACHE_PURPOSES } from "../../lib/llm-result-cache.js";
 import { applyDynamicsDefaults, createRetrievalLedgerEntry } from "../../lib/memory-dynamics.js";
@@ -42,9 +38,10 @@ import { hasMeaningfulDifference, validateMergedTextPreservesFacts } from "../..
 import { resolveToolMemoryRequestContext } from "../../lib/memory-request-context.js";
 import { addTraceStoreDecision, createRecallDecisionTrace, summarizeTrace, textPreview } from "../../lib/recall-decision-trace.js";
 import { createRecallPhaseTimer } from "../../lib/recall-phase-timer.js";
+import { isRecallEntryLive } from "../../lib/recall-pipeline.js";
 import { tryAcquireOwnedLock } from "../../lib/registry-lock.js";
 import { withAccessReadDbs } from "../../lib/shared-memory.js";
-import { safeUuidList, selectSafeUuids } from "../../lib/sql-safety.js";
+import { resolveInside, safeUuidList, selectSafeUuids } from "../../lib/sql-safety.js";
 import { archiveCard } from "../../lib/telegram-commands/memory-edit.js";
 import { generateSummary as libGenerateSummary } from "../../lib/text-utils.js";
 import { findBlockingTombstoneForCapture } from "../../lib/tombstone.js";
@@ -148,14 +145,17 @@ export function createMemoryTools(ctx) {
   return (toolCtx) => {
     const memoryCtx = resolveToolMemoryRequestContext(toolCtx, { workspaceAliases: memoryWorkspaceAliases });
     const agentId = memoryCtx.agentId;
-    const requestContextPolicy = () => buildContextPolicy({
-      contextWeightingCfg,
-      sensitivityStore,
+    const ownerChatContext = () => ({
       sessionKey: toolCtx?.sessionKey,
-      memoryCtx,
       agentId,
       owners: cfg?.recall?.contextWeighting?.owners,
       hostConfig: typeof host.config === "function" ? host.config() : null,
+    });
+    const requestContextPolicy = () => buildContextPolicy({
+      ...ownerChatContext(),
+      contextWeightingCfg,
+      sensitivityStore,
+      memoryCtx,
       // Only explicit turn provenance can exempt a senderless owner DM.
       backgroundTurn: !toolCtx?.requesterSenderId && !toolCtx?.nativeChannelId && isSubagentCompletionTurn(toolCtx),
     });
@@ -491,6 +491,7 @@ export function createMemoryTools(ctx) {
                   agentId,
                   selectedCandidate: mergeCandidate,
                   accessCtx: storeAccessCtx,
+                  replacementOwnerUserId: ownerUserId,
                   workspaceDir: toolCtx?.workspaceDir,
                   writeKey: durableMergeWriteKey({
                     workspaceKey,
@@ -568,7 +569,8 @@ export function createMemoryTools(ctx) {
                 if (durableMerge) {
                   const { mergedEntry, mergeResult, mergedImportance, authoritativeCandidate } = durableMerge;
                   if (toolCtx.workspaceDir) appendCurationLog(toolCtx.workspaceDir, agentId, { event: "memory.merged", timestamp: new Date().toISOString(), agentId, memoryId: mergedEntry.id, text: mergeResult.mergedText.slice(0, 200), category, origin, reason: `merged_with:${authoritativeCandidate.id} (${mergeResult.reason || ""})`, relatedId: authoritativeCandidate.id });
-                  if (toolCtx.workspaceDir && shouldPromoteMemory(category, mergedImportance, importanceResult.factQuality, schicht15MinImportance)) {
+                  if (toolCtx.workspaceDir && !isUserBoundKnowledgeSource(mergedEntry)
+                      && shouldPromoteMemory(category, mergedImportance, importanceResult.factQuality, schicht15MinImportance)) {
                     trackKnowledgePending(toolCtx.workspaceDir, { sourceAgent: agentId, memoryId: mergedEntry.id, category, importance: mergedImportance });
                   }
                   addTraceStoreDecision(trace, { action: "merge_allowed", memoryId: mergedEntry.id, reason: `merged_with:${authoritativeCandidate.id} (${mergeResult.reason || ""})` });
@@ -607,7 +609,8 @@ export function createMemoryTools(ctx) {
             }, Date.now(), halfLifeOverrides, { intensityHalfLifeFactor: emotionIntensityHalfLifeFactor, flashbulbEncodingEnabled });
             await db.store(entry);
             if (toolCtx.workspaceDir) appendCurationLog(toolCtx.workspaceDir, agentId, { event: "memory.stored", timestamp: new Date().toISOString(), agentId, memoryId: entry.id, text: params.text.slice(0, 200), category, origin, reason: "stored", relatedId: null });
-            if (toolCtx.workspaceDir && shouldPromoteMemory(category, importance, importanceResult.factQuality, schicht15MinImportance)) {
+            if (toolCtx.workspaceDir && !isUserBoundKnowledgeSource(entry)
+                && shouldPromoteMemory(category, importance, importanceResult.factQuality, schicht15MinImportance)) {
               trackKnowledgePending(toolCtx.workspaceDir, { sourceAgent: agentId, memoryId: entry.id, category, importance });
             }
             addTraceStoreDecision(trace, { action: "stored_separately", memoryId: entry.id, reason: "stored" });
@@ -764,16 +767,48 @@ export function createMemoryTools(ctx) {
       {
         name: "knowledge_update",
         label: "Knowledge Update",
-        description: "Curate important memories (decisions, high-importance facts) into KNOWLEDGE.md. Call this when you make an architecture decision, formulate a stable preference, complete a project, or store something with importance ≥ 0.85. Only available when Schicht 1.5 is enabled.",
+        description: "Curate important decisions and facts into KNOWLEDGE.md. Available in the agent owner's verified direct chat and in scheduled agent turns without an inbound message, when Schicht 1.5 is enabled.",
         parameters: {
           type: "object",
           properties: {
             note: { type: "string", description: "Optional context note for this update run" },
           },
         },
-        async execute(_toolCallId, params) {
+        async execute(toolCallId, params) {
           if (!modelDestructiveToolsAllowed()) {
             return blockModelDestructiveTool("knowledge_update");
+          }
+          const hasSender = Boolean(toolCtx.requesterSenderId);
+          const backgroundTurn = !hasSender && !toolCtx.nativeChannelId
+            && toolCtx.authorizeKnowledgeBackgroundCall?.(toolCallId) === true;
+          // Isolated heartbeat sessions append a suffix to the base chat key.
+          const sessionKey = backgroundTurn ? memoryCtx.sessionKey.replace(/:heartbeat$/i, "") : memoryCtx.sessionKey;
+          const chat = chatContextFromSessionKey(sessionKey);
+          let owner = null;
+          if (chat.kind === "direct") {
+            const [channel, accountId, , ...peer] = chat.chatKey.split(":");
+            const senderMatchesPeer = memoryCtx.channel.toLowerCase() === channel
+              && (!accountId || memoryCtx.accountId.toLowerCase() === accountId)
+              && memoryCtx.userId.toLowerCase() === peer.join(":");
+            if (senderMatchesPeer || backgroundTurn) {
+              const ownerContext = ownerChatContext();
+              // A host-configured main key can look like a direct chat and still carry group turns.
+              const mainKey = ownerContext.hostConfig?.session?.mainKey?.trim().toLowerCase() || "main";
+              if (sessionKey.toLowerCase() !== `agent:${agentId.toLowerCase()}:${mainKey}`) {
+                owner = isOwnerDirectChat({
+                  ...ownerContext, sessionKey, userPrincipal: memoryCtx.userPrincipal, backgroundTurn,
+                });
+              }
+            }
+          }
+          const allowed = (chat.kind === "unknown" && backgroundTurn) || owner === true;
+          if (!allowed || memoryCtx.chatKind === "group") {
+            const chatKind = memoryCtx.chatKind === "group" ? "group" : chat.kind;
+            const ownerStatus = owner === null ? "n/a" : owner ? "yes" : "no";
+            host.logger.warn(
+              `memory-lancedb-namespaced: knowledge_update abgelehnt (agent=${agentId}, chat=${chatKind === "channel" ? "unknown" : chatKind}, sender=${hasSender ? "yes" : "no"}, background=${backgroundTurn ? "yes" : "no"}, owner=${ownerStatus})`,
+            );
+            return { content: [{ type: "text", text: "knowledge_update is unavailable in this context." }] };
           }
           if (!schicht15Enabled || !schicht15LlmCfg) {
             return { content: [{ type: "text", text: "Schicht 1.5 is not enabled. Enable it in plugin config." }] };
@@ -795,10 +830,10 @@ export function createMemoryTools(ctx) {
           // OR age > 50 min). Before N1 a failed acquire fell through to the
           // `finally` below and unlinked the other holder's live lock, and a slow
           // but live holder lost its lock to the mtime-only 5-minute check.
-          const lockPath = join(toolCtx.workspaceDir, ".adaptive-learning", KNOWLEDGE_LOCK_FILE);
           let knowledgeLock = null;
           try {
             try {
+              const lockPath = resolveInside(toolCtx.workspaceDir, ".adaptive-learning", KNOWLEDGE_LOCK_FILE);
               knowledgeLock = tryAcquireOwnedLock(lockPath, { staleMs: 5 * 60 * 1000 });
             } catch (_) {
               return { content: [{ type: "text", text: "knowledge_update: lock file check failed. Try again." }] };
@@ -819,31 +854,13 @@ export function createMemoryTools(ctx) {
                 } else {
                   const rows = await db.table.query().where(`id IN (${inList})`).toArray();
                   const keyById = new Map(agentPending.map(p => [p.memoryId, p.key]));
-                  // Never promote an invalidated memory into canonical
-                  // KNOWLEDGE.md — that store has no per-chapter status once
-                  // written, so this is the only exclusion point available.
-                  pendingTexts = rows
-                    .filter(r => normalizeEpistemicStatus(r.epistemicStatus) !== "invalidated")
-                    // 7.21.2: KNOWLEDGE.md wird vom Host in jede Sitzung
-                    // eingespielt, auch in Gruppen. Vertrauliches (nach Regeln,
-                    // auch Altbestand) kommt dort nicht hinein; es bleibt in der Warteschlange.
-                    .filter(r => classifySensitivityByRules(groupSpeakerBody(r)).sensitivity !== "confidential" && r.sensitivity !== "confidential")
-                    .map(r => ({ id: r.id, text: r.text, category: r.category || "fact", scope: r.scope || "agent-private", importance: r.importance ?? 0.5, pendingKey: keyById.get(r.id) }));
-                  // Drop what can never be promoted (invalidated or gone from
-                  // the table). Only the ids this query actually asked for —
-                  // everything else stays queued. Without this the entries
-                  // pile up forever and keep the maintenance nudge counting
-                  // work that no longer exists.
-                  // 7.21.2: Vertrauliches kann nie in KNOWLEDGE.md; aus der Warteschlange nehmen.
-                  const confidentialPendingKeys = rows
-                    .filter(r => classifySensitivityByRules(groupSpeakerBody(r)).sensitivity === "confidential" || r.sensitivity === "confidential")
-                    .map(r => keyById.get(r.id))
-                    .filter(Boolean);
-                  if (confidentialPendingKeys.length > 0) {
-                    removeKnowledgePending(toolCtx.workspaceDir, confidentialPendingKeys);
-                    host.logger.info(`memory-lancedb-namespaced: knowledge_update — ${confidentialPendingKeys.length} vertrauliche Einträge nicht nach KNOWLEDGE.md (agent=${agentId})`);
-                  }
                   const stalePendingKeys = selectStalePendingKeys({ pending: agentPending, rows, queriedIds });
+                  const staleKeys = new Set(stalePendingKeys);
+                  const now = Date.now();
+                  pendingTexts = rows
+                    .filter(r => keyById.has(r.id) && !staleKeys.has(keyById.get(r.id))
+                      && isRecallEntryLive(r, now) && checkAccess(memoryCtx, r).allowed)
+                    .map(r => ({ id: r.id, text: r.text, category: r.category || "fact", scope: r.scope || "agent-private", importance: r.importance ?? 0.5, pendingKey: keyById.get(r.id) }));
                   if (stalePendingKeys.length > 0) {
                     removeKnowledgePending(toolCtx.workspaceDir, stalePendingKeys);
                     host.logger.info(`memory-lancedb-namespaced: knowledge_update — ${stalePendingKeys.length} nicht promotbare Warteschlangeneinträge entfernt (agent=${agentId})`);
@@ -875,8 +892,8 @@ export function createMemoryTools(ctx) {
             }
 
             // Build update prompt
-            const memDir = join(toolCtx.workspaceDir, "memory");
-            const knowledgePath = join(memDir, "KNOWLEDGE.md");
+            const memDir = resolveInside(toolCtx.workspaceDir, "memory");
+            const knowledgePath = resolveInside(toolCtx.workspaceDir, "memory", "KNOWLEDGE.md");
             let currentContent = "";
             try {
               if (existsSync(knowledgePath)) currentContent = readFileSync(knowledgePath, "utf8");
@@ -985,6 +1002,7 @@ export function createMemoryTools(ctx) {
             }
 
             const lineCount = finalContent.split("\n").length;
+            host.logger.info(`memory-lancedb-namespaced: knowledge_update erfolgreich (agent=${agentId}, promoted=${pendingTexts.length})`);
             return { content: [{ type: "text", text: `KNOWLEDGE.md updated (${pendingTexts.length} memories integrated, ${lineCount} lines total).` }] };
           } catch (err) {
             // Die Ursache stand bisher nur im strukturierten Teil, der nicht
