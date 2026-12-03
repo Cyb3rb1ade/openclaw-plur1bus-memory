@@ -5,8 +5,9 @@
  * imports what the host registration still uses and re-exports the public names.
  */
 
+import { applyContextWeighting } from "../../lib/recall-context.js";
 import { identityError, identityId, embedIdentityQueries, fuseIdentityResults } from "../../lib/providers/embedding-identity.js";
-import { emitRetrievalLedger, mergeNamespaceRecallResults, runRecallPipeline } from "../../lib/recall-pipeline.js";
+import { applyAutoRecallPolicy, createAutoRecallPolicy, emitRetrievalLedger, mergeNamespaceRecallResults, namespaceTemporalFilterHit, rerankerDocumentText, runRecallPipeline } from "../../lib/recall-pipeline.js";
 import { applyRecallBudget, resolveRecallBudget } from "../../lib/recall-budget.js";
 import { createRecallDecisionTrace } from "../../lib/recall-decision-trace.js";
 import { createRecallPhaseTimer } from "../../lib/recall-phase-timer.js";
@@ -34,10 +35,13 @@ function resolveRuntimeRecallBudget(query, ceiling, adaptiveBudget) {
   return Math.min(cap, Math.max(1, Math.floor(resolved.budget)));
 }
 
-function applyMergedRecallBudget(merged, budget) {
+function applyMergedRecallBudget(merged, budget, { canonicalOutsideBudget = false } = {}) {
   const effectiveBudget = normalizeBoundedRecallInteger(budget, 12, 1, 100);
   const canonical = Array.isArray(merged.canonical) ? merged.canonical.slice(0, effectiveBudget) : [];
-  const remainingBudget = Math.max(0, effectiveBudget - canonical.length);
+  // Beim automatischen Recall kommen kanonische Treffer (schon durch
+  // canonicalMaxItems begrenzt) zusaetzlich; bis 7.20.5 gingen sie vom
+  // Erinnerungsbudget ab und kosteten bei 4 Treffern 4 der 15 Plaetze.
+  const remainingBudget = canonicalOutsideBudget ? effectiveBudget : Math.max(0, effectiveBudget - canonical.length);
   const candidates = merged.memories || [];
   // 7.18.28: Reranker-Reihenfolge durch Merge und Budget erhalten.
   const preserveOrder = candidates.some((item) => Number.isFinite(item?.rerankScore));
@@ -60,7 +64,9 @@ function applyMergedRecallBudget(merged, budget) {
  *   `phaseTimer` — that timer is read by the scheduler's timeout log
  *   (`lib/runtime-scheduler.js`) and must keep seeing only the coarse
  *   "namespace-recall" block, exactly as it did before this option existed.
- * @returns {Promise<{queryVector: Array|undefined, canonical: Array, memories: Array, trace: Object|undefined}>}
+ * @returns {Promise<{queryVector: Array|undefined, canonical: Array, memories: Array, trace: Object|undefined, temporalRejected?: Array<{memoryId: string, namespace: string|null}>}>}
+ *   `temporalRejected`: the rows the cross-namespace time-filter net removed
+ *   (7.20.8), also those of the per-identity pre-merges.
  */
 async function runMergedNamespaceRecall(
   readDbs,
@@ -77,11 +83,16 @@ async function runMergedNamespaceRecall(
   const providers = baseParams.identityProviders ?? baseParams.embeddings.identityProviders;
   const multiIdentity = new Set(knownIdentities.map(identityId)).size > 1;
   const queryPromises = new Map();
+  // 7.20.10: the query vector comes from embeddingQuery (the prompt without
+  // host envelopes) when the automatic recall sets it, as in runRecallPipeline.
+  const identityQueryText = typeof baseParams.embeddingQuery === "string" && baseParams.embeddingQuery.trim()
+    ? baseParams.embeddingQuery
+    : baseParams.query;
   let identityQueries = null;
   if (multiIdentity) {
     const available = new Map(providers ?? []);
     if (baseParams.embeddings.identity) available.set(identityId(baseParams.embeddings.identity), baseParams.embeddings);
-    identityQueries = await embedIdentityQueries(baseParams.query, knownIdentities, available, {
+    identityQueries = await embedIdentityQueries(identityQueryText, knownIdentities, available, {
       signal: baseParams.signal, agentId: baseParams.agentId,
       budgetMs: Math.max(1, Math.min(baseParams.identityBudgetMs ?? 400, 400 - (phaseTimer?.elapsedMs?.() ?? 0))),
     });
@@ -111,7 +122,7 @@ async function runMergedNamespaceRecall(
       const routedEmbeddings = id ? {
         identity: db.identity,
         embedQuery: text => {
-          if (text !== baseParams.query) return (provider.embedQuery ?? provider.embed).call(provider, text, embedOptions);
+          if (text !== identityQueryText) return (provider.embedQuery ?? provider.embed).call(provider, text, embedOptions);
           if (identityQueries) return identityQueries.vectors.get(id);
           if (!queryPromises.has(id)) queryPromises.set(id, (provider.embedQuery ?? provider.embed).call(provider, text, embedOptions));
           return queryPromises.get(id);
@@ -171,25 +182,47 @@ async function runMergedNamespaceRecall(
       });
     }
     let fusionInput = namespaceResults;
+    // Was das Zeitfilter-Netz in den Vormischungen je Identität entfernt hat;
+    // die laufen ohne Trace, die Endmischung trägt es in den Trace ein.
+    const temporalRejected = [];
     if (multiIdentity) {
+      // 7.20.8: Das Zeitfilter-Netz entscheidet über alle Namensräume, auch
+      // über Identitäten hinweg; die Vormischung je Identität sieht nur ihre.
+      const temporalInWindow = namespaceTemporalFilterHit(namespaceResults);
       const groups = new Map();
       for (const result of namespaceResults) {
         const group = groups.get(result.identityId) ?? [];
         group.push(result);
         groups.set(result.identityId, group);
       }
-      fusionInput = fuseIdentityResults([...groups].map(([id, results]) => ({
-        ...mergeNamespaceRecallResults(results, { maxOut: 100, canonicalMaxItems: baseParams.canonicalMaxItems, dedupEnabled: baseParams.dedupEnabled, dedupJaccard: baseParams.dedupJaccard }),
-        identityId: id,
-      })), { k: baseParams.rrfK ?? baseParams.embeddings.rrfK ?? 60 });
+      fusionInput = fuseIdentityResults([...groups].map(([id, results]) => {
+        const preMerged = mergeNamespaceRecallResults(results, { maxOut: 100, canonicalMaxItems: baseParams.canonicalMaxItems, dedupEnabled: baseParams.dedupEnabled, dedupJaccard: baseParams.dedupJaccard, logger: baseParams.logger, temporalInWindow });
+        temporalRejected.push(...preMerged.temporalRejected);
+        return { ...preMerged, identityId: id };
+      }), { k: baseParams.rrfK ?? baseParams.embeddings.rrfK ?? 60 });
+      // 7.20.10 (main only): the per-identity pre-merges already ranked by
+      // the auto-recall quality weight, so the RRF score carries it. A
+      // weightedScore from one identity's vector space must not order the
+      // fused list (mergeNamespaceRecallResults prefers it over score).
+      if (baseParams.autoRecallPolicy) {
+        for (const result of fusionInput) {
+          if (Array.isArray(result.memories)) result.memories = result.memories.map(({ weightedScore: _weightedScore, ...item }) => item);
+        }
+      }
       fusionInput.push(...namespaceResults.map(({ namespace, sourceKind, trace }) => ({ namespace, sourceKind, trace })));
     }
+    // 7.21.2 (recall.contextWeighting): Herkunft gewichten braucht Nachrücker,
+    // deshalb erst nach der Gewichtung auf topN kappen.
+    const contextPolicy = baseParams.contextPolicy?.config?.enabled ? baseParams.contextPolicy : null;
     let merged = mergeNamespaceRecallResults(fusionInput, {
-      maxOut: multiIdentity && baseParams.reranker ? 100 : baseParams.topN,
+      maxOut: (multiIdentity && baseParams.reranker) || contextPolicy ? 100 : baseParams.topN,
+      canonicalOutsideLimit: baseParams.canonicalOutsideLimit === true,
       canonicalMaxItems: baseParams.canonicalMaxItems,
       dedupEnabled: baseParams.dedupEnabled,
       dedupJaccard: baseParams.dedupJaccard,
       trace,
+      logger: baseParams.logger,
+      temporalRejected,
     });
     if (multiIdentity && baseParams.reranker && merged.memories.length > 1) {
       const controller = new AbortController();
@@ -197,25 +230,55 @@ async function runMergedNamespaceRecall(
       const rerankSignal = AbortSignal.any([controller.signal, ...(baseParams.signal ? [baseParams.signal] : [])]);
       try {
         const original = merged.memories;
-        const ranking = await withTimeout(baseParams.reranker.rerank(baseParams.query, merged.memories.map(item => item.entry.text), merged.memories.length, { signal: rerankSignal }), remaining, "multi-identity rerank");
+        const docs = original.map(({ entry }) => rerankerDocumentText(entry, entry.text, baseParams.rerankerGroupHeader));
+        const ranking = await withTimeout(baseParams.reranker.rerank(baseParams.query, docs, original.length, { signal: rerankSignal }), remaining, "multi-identity rerank");
         const used = new Set();
         const ranked = ranking.filter(item => Number.isInteger(item.index) && item.index >= 0 && item.index < original.length && !used.has(item.index) && used.add(item.index)).map(item => original[item.index]);
         if (!used.size) throw new Error("reranker returned no valid indices");
         merged.memories = [...ranked, ...original.filter((_, index) => !used.has(index))];
+        // 7.20.10 (main only): with the auto-recall rules the final order is
+        // the score after rerank times the quality weight, as on the
+        // single-identity path (applyAutoRecallPolicy in runRecallPipeline).
+        if (baseParams.autoRecallPolicy) {
+          const relevance = new Map();
+          for (const item of ranking) {
+            if (Number.isInteger(item.index) && Number.isFinite(item.relevance_score) && !relevance.has(item.index)) relevance.set(item.index, item.relevance_score);
+          }
+          const scored = original.map((item, index) => (relevance.has(index) ? { ...item, rerankScore: relevance.get(index) } : item));
+          merged.memories = applyAutoRecallPolicy([...[...used].map((index) => scored[index]), ...scored.filter((_, index) => !used.has(index))], createAutoRecallPolicy(baseParams.autoRecallPolicy));
+        }
       } catch (error) {
         if (baseParams.signal?.aborted || baseParams.rerankerFallbackOnError === false) throw error;
         merged.degraded = { reason: "reranker-unavailable", capability: "recall", detail: "rank fusion used after reranker failure" };
         trySafeWarn(baseParams.logger, "namespace-recall.reranker", error);
       } finally { controller.abort(); }
     }
-    if (multiIdentity && baseParams.reranker) merged.memories = merged.memories.slice(0, Math.max(0, (baseParams.topN ?? 12) - merged.canonical.length));
+    if (contextPolicy) {
+      const keep = Math.max(0, (baseParams.topN ?? 12) - (baseParams.canonicalOutsideLimit === true ? 0 : merged.canonical.length));
+      const weighted = applyContextWeighting(merged.memories, {
+        request: contextPolicy.request,
+        config: contextPolicy.config,
+        sensitivityLookup: contextPolicy.sensitivityLookup,
+        enqueueClassification: contextPolicy.enqueueClassification,
+        limit: keep,
+      });
+      merged.memories = weighted.results.slice(0, keep);
+      merged.contextCounts = weighted.counts;
+    }
+    // Mit canonicalOutsideLimit (automatischer Recall, 7.20.6) zaehlen die
+    // kanonischen Treffer auch hier nicht gegen topN.
+    if (multiIdentity && baseParams.reranker) merged.memories = merged.memories.slice(0, Math.max(0, (baseParams.topN ?? 12) - (baseParams.canonicalOutsideLimit === true ? 0 : merged.canonical.length)));
     if (identityQueries?.failures.length) {
       merged.degraded = { reason: "embedding-unavailable", capability: "recall", identities: identityQueries.failures };
       trySafeWarn(baseParams.logger, "namespace-recall.embedding-unavailable", new Error(JSON.stringify(identityQueries.failures)));
     }
     if (baseParams.adaptiveBudget?.enabled !== false) {
-      merged = applyMergedRecallBudget(merged, baseParams.budget);
+      merged = applyMergedRecallBudget(merged, baseParams.budget, { canonicalOutsideBudget: baseParams.canonicalOutsideLimit === true });
     }
+    // 7.21.1: Lief ein Namensraum ohne Anfragevektor (Schlüsselwort-/
+    // Jüngste-Einträge-Rückfall), trägt das Ergebnis die Kennzeichnung.
+    const fallbackResult = namespaceResults.find((result) => result.fallback);
+    if (fallbackResult) merged.fallback = fallbackResult.fallback;
     emitRetrievalLedger({
       retrievalLogger: baseParams.retrievalLogger,
       logger: baseParams.logger,

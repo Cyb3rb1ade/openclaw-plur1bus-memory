@@ -1,7 +1,7 @@
 #!/bin/bash
 # Legacy compatibility wrapper for old prompts/memories.
 # Prefer tts-auto.sh for new calls.
-# Usage: tts-reply.sh <agent-id> "<response-text>"
+# Usage: tts-reply.sh <agent-id> <response-text|--stdin>
 
 set -e
 
@@ -16,7 +16,7 @@ case "$AGENT_ID" in
 esac
 
 AUTO="${WORKSPACE}/skills/telegram-tts-toggle/bin/tts-auto.sh"
-RESULT=$("$AUTO" "$AGENT_ID" "$RESPONSE_TEXT" 2>/dev/null || true)
+RESULT=$("$AUTO" "$AGENT_ID" "$RESPONSE_TEXT" || true)
 
 case "$RESULT" in
   OK:*)

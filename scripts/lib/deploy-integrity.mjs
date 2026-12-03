@@ -18,6 +18,11 @@ import { pathToFileURL } from "node:url";
  */
 export const DEPLOY_FILES = [
   "lib/providers/embedding-identity.js",
+  "lib/supersession-store.js",
+  "lib/supersession-scan.js",
+  "lib/supersession-recall.js",
+  "scripts/supersession-report.mjs",
+  "scripts/supersession-backfill.mjs",
   "index.js",
   "openclaw.plugin.json",
   // package.json wurde bis 7.2.1 nur fuer die Versionspruefung GELESEN, aber
@@ -32,6 +37,8 @@ export const DEPLOY_FILES = [
   "adapter/openclaw/register-turn-route.js",
   "adapter/openclaw/register-maintenance-hook.js",
   "adapter/openclaw/register-recall-hook.js",
+  "adapter/openclaw/register-recall-prewarm.js",
+  "adapter/openclaw/proved-turn-principals.js",
   "adapter/openclaw/register-capture-hook.js",
   "adapter/openclaw/register-commands.js",
   "adapter/openclaw/register-prompt-supplements.js",
@@ -48,6 +55,7 @@ export const DEPLOY_FILES = [
   // ── engine (host-neutral, engine-extraction M1a) ────────────────────────────
   "engine/admin/obsidian.js",
   "engine/capture/capture-turn.js",
+  "engine/capture/light-dream-identity.js",
   "engine/capture/post-turn-work.js",
   "engine/capture/turn-replay-guard.js",
   "engine/checkpoint/checkpoint-store.js",
@@ -112,8 +120,12 @@ export const DEPLOY_FILES = [
   "engine/store/memory-db.js",
   "engine/store/schema-version.js",
   "engine/tools/memory-tools.js",
+  "engine/tools/memory-expand.js",
+  "engine/tools/memory-tool-output.js",
   // ── core runtime ──────────────────────────────────────────────────────────
   "lib/neo-arch.js",
+  // 7.20.10: von neo-arch.js importiert (Selbst-Echo im Auto-Recall).
+  "lib/query-echo.js",
   "lib/neo-worker-runner.js",
   "lib/neo-worker-runtime.js",
   "lib/abort.js",
@@ -121,6 +133,17 @@ export const DEPLOY_FILES = [
   "lib/memory-merge-safety.js",
   "lib/contradiction-detector.js",
   "lib/recall-pipeline.js",
+  "lib/recall-keyword-fallback.js",
+  "lib/recall-turn-merge.js",
+  "lib/recall-context.js",
+  "lib/sensitivity.js",
+  "lib/sensitivity-queue.js",
+  // 7.20.10: von recall-pipeline.js importiert (Qualitätsgewicht im Auto-Recall).
+  "lib/recall-quality.js",
+  // 7.20.10: bereinigte Einbettung (Capture, memory_store, Auto-Recall-Anfrage).
+  "lib/embedding-text.js",
+  "lib/group-speaker-context.js",
+  "lib/group-safety.js",
   "lib/runtime-scheduler.js",
   "lib/runtime-shutdown.js",
   "lib/local-model-generation.js",
@@ -163,6 +186,7 @@ export const DEPLOY_FILES = [
   "scripts/telegramTts/main/bin/tts-reply.sh",
   "scripts/telegramTts/patch-exec-speech-context.mjs",
   "scripts/telegramTts/speech-bridge.py",
+  "scripts/telegramTts/tts-limits.sh",
 
   "lib/recall-comparison.js",
   "scripts/compare-recall.mjs",
@@ -213,6 +237,7 @@ export const DEPLOY_FILES = [
   "lib/memory-doctor.js",
   "lib/memory-dynamics.js",
   "lib/memory-fact-quality.js",
+  "lib/graph-edge-index.js",
   "lib/memory-graph.js",
   "lib/memory-merge-safety.js",
   "lib/memory-request-context.js",
@@ -231,6 +256,7 @@ export const DEPLOY_FILES = [
   "lib/score.js",
   "lib/semantic-input.js",
   "lib/semantic-lens-index.js",
+  "lib/semantic-lens-writer.js",
   "lib/sql-safety.js",
   "lib/text-utils.js",
   // ── setup/config contract + temporal (v6.7.0+) ─────────────────────────────
@@ -353,6 +379,7 @@ export const DEPLOY_FILES = [
   "lib/dreaming/dreaming-status-provider.js",
   "lib/chat-model.js",
   "lib/conversation-compaction-model.js",
+  "lib/agent-temperament.js",
   "lib/episode-watermark.js",
   "lib/episodes.js",
   "lib/jobs/auto-accept-stale-criticals.js",
@@ -370,11 +397,13 @@ export const DEPLOY_FILES = [
   "lib/jobs/skill-miner/benefit-backfill.js",
   "lib/metrics.js",
   // ── reminders / nudges ────────────────────────────────────────────────────
+  "lib/reminder-delivery.js",
   "lib/reminder-extraction.js",
   "lib/reminder-nudge.js",
   "lib/reminder-parser.js",
   "lib/reminder-pending.js",
   "lib/reminder-store.js",
+  "lib/reminder-visibility.js",
   // ── security / ACL / i18n ─────────────────────────────────────────────────
   "lib/acl-middleware.js",
   "lib/security.js",
@@ -477,6 +506,9 @@ export const DEPLOY_FILES = [
   "lib/proactive-nudge.js",
   "lib/query-refiner.js",
   "lib/temporal-parser.js",
+  // Volltext-Arm im Recall (recall.lexicalArm, Standard aus).
+  "lib/recall-lexical-arm.js",
+  "lib/fts-index-maintenance.js",
   // ── Operator- und Wartungsskripte ─────────────────────────────────────────
   // Das Paket liefert `scripts/` vollständig aus, das Manifest deckte davon
   // aber nur die vier Laufzeit-nahen Einträge oben ab. Alles andere blieb im
@@ -494,6 +526,18 @@ export const DEPLOY_FILES = [
   "scripts/migrate-neo-workspace-generations.mjs",
   "scripts/provider-wizard.mjs",
   "scripts/reindex-provider.mjs",
+  // 7.20.10: Bestand bereinigt neu einbetten (embeddingTextMode raw → clean-v1).
+  "scripts/reembed-clean.mjs",
+  "scripts/sensitivity-backfill.mjs",
+  // 7.21.5: origin.sessionKey fuer alte Neo-Kandidaten (Host-DBs nur lesend).
+  "scripts/neo-origin-backfill.mjs",
+  "scripts/group-speaker-backfill.mjs",
+  "scripts/session-key-backfill.mjs",
+  "scripts/lib/host-run-keys.mjs",
+  "scripts/lib/host-sqlite-snapshot.mjs",
+  "scripts/lib/memory-backfill.mjs",
+  // Volltextindex fuer recall.lexicalArm einmalig je Agententabelle bauen.
+  "scripts/build-fts-index.mjs",
   "scripts/repair-dreaming-cron.mjs",
   "scripts/repair-installed-plugin.mjs",
   "scripts/backfill-manual-core-markers.mjs",

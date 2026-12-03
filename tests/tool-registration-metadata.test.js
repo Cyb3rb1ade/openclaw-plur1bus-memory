@@ -1,13 +1,12 @@
 import { describe, it } from "node:test";
 import assert from "node:assert";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { readFileSync, rmSync } from "node:fs";
 import plugin from "../index.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
 const EXPECTED_TOOL_NAMES = [
   "knowledge_update",
+  "memory_expand",
   "memory_forget",
   "memory_recall",
   "memory_search",
@@ -53,8 +52,20 @@ describe("tool registration metadata", () => {
         [...(registration.options?.names || [])].sort(),
         EXPECTED_TOOL_NAMES,
       );
+      const manifest = JSON.parse(readFileSync(new URL("../openclaw.plugin.json", import.meta.url), "utf8"));
+      assert.deepEqual([...manifest.contracts.tools].sort(), EXPECTED_TOOL_NAMES);
     } finally {
       rmSync(baseDbPath, { recursive: true, force: true });
     }
+  });
+
+  it("omits memory_expand from the host factory and discovery names when disabled", () => {
+    const api = makeMockApi(makeTempDir("plur1bus-tool-meta-disabled-"));
+    api.pluginConfig.recall = { expandTool: { enabled: false } };
+    plugin.register(api);
+    const registration = api._registrations.find(entry => typeof entry.tool === "function");
+    const expected = EXPECTED_TOOL_NAMES.filter(name => name !== "memory_expand");
+    assert.deepEqual([...registration.options.names].sort(), expected);
+    assert.deepEqual(registration.tool({ agentId: "main", workspaceDir: api.pluginConfig.baseDbPath }).map(tool => tool.name).sort(), expected);
   });
 });

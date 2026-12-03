@@ -162,7 +162,7 @@ export interface ProviderCredentialConfig {
 export type RerankProtocol = "cohere" | "jina" | "voyage" | "tei";
 
 /** 1.15.0: `config.reranker` for the HTTP providers. Presets (default baseUrl / protocol / model / env):
- *  cohere — https://api.cohere.com/v2, cohere, rerank-v3.5, COHERE_API_KEY;
+ *  cohere — https://api.cohere.com/v2, cohere, rerank-v5.0-fast (until 7.21.0 rerank-v3.5), COHERE_API_KEY;
  *  jina — https://api.jina.ai/v1, jina, jina-reranker-v2-base-multilingual, JINA_API_KEY;
  *  voyage — https://api.voyageai.com/v1, voyage, rerank-2.5, VOYAGE_API_KEY;
  *  remote — no defaults: baseUrl required, protocol "cohere", key optional (keyless self-hosted servers).
@@ -174,6 +174,8 @@ export interface RemoteRerankerConfig extends ProviderCredentialConfig {
   baseUrl?: string;
   protocol?: RerankProtocol;
   model?: string;
+  /** Group attribution header in recall documents sent to the reranker. Default "strip". */
+  groupHeader?: "strip" | "keep";
   candidates?: number;
   /** Own timer only when the caller passes no signal (the recall pipeline always does). Default 5000. */
   timeoutMs?: number;
@@ -310,6 +312,10 @@ export interface HostRuntime {
  *  the contract does not have to move every time a key is added; see
  *  engine/config/engine-config.schema.json for the current shape. */
 export interface EngineConfig {
+  recall?: {
+    expandTool?: { enabled?: boolean };
+    [key: string]: unknown;
+  };
   [key: string]: unknown;
 }
 
@@ -517,7 +523,7 @@ export interface CheckpointResult {
 
 export type JobName =
   | "persona-evolve" | "afterthought" | "consolidate-daily" | "auto-accept-stale"
-  | "embedding-drain" | "emotion-refine" | "post-turn-refine" | "classify-recent" | "rem-dream"
+  | "embedding-drain" | "emotion-refine" | "post-turn-refine" | "supersession-scan" | "classify-recent" | "rem-dream"
   | "skill-miner" | "discover-semantic-links" | "gc-run"
   | "reminder-dispatch" | "feedback-report" | "proactive-check" | "meta-reflect"
   | "skill-benefit-backfill" | "episodes-rebuild"
@@ -676,6 +682,15 @@ export interface ToolSpec {
   name: string;
   description: string;
   parameters: Record<string, unknown>;
+}
+
+/** Parameters for the optional, read-only memory_expand tool. */
+export interface MemoryExpandParams {
+  /** UUID of a stored memory record. */
+  id: string;
+  mode?: "full" | "neighbors" | "reply";
+  /** Neighbors per direction. Defaults to 2, valid range 1–5. */
+  limit?: number;
 }
 
 export interface CommandSpec {

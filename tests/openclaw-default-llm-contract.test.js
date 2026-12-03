@@ -156,8 +156,8 @@ describe("current-behavior LLM documentation contract", () => {
     assert.doesNotMatch(docs, /runtime\.llm\.complete[^\n]*(?:executes|runs|tries)[^\n]*(?:fallback array|fallback chain)/i);
   });
 
-  it("labels named README chat models as explicit examples rather than defaults", () => {
-    assert.match(readme, /explicit override example[\s\S]{0,900}gpt-4o-mini/i);
+  it("labels the named chat model in the configuration guide as an explicit override", () => {
+    assert.match(configuration, /### Explizites Override-Beispiel[\s\S]{0,900}gpt-4o-mini/i);
     assert.doesNotMatch(readme, /gpt-4o-mini[^\n]*(?:default|fallback)/i);
   });
 });

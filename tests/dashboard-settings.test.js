@@ -1,6 +1,7 @@
 import { strict as assert } from "node:assert";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
 
 import {
   DASHBOARD_SETTINGS,
@@ -270,4 +271,87 @@ test("beide Recall-Regler erscheinen als Formular im Webinterface", async () => 
   const html = await render({ recall: { candidateTopK: 70, maxPromptMemories: 15 } }, true);
   assert.match(html, /name="setting" value="recall\.candidateTopK"[\s\S]*?<input type="number"[^>]*value="70"[^>]*min="5"[^>]*max="100"/);
   assert.match(html, /name="setting" value="recall\.maxPromptMemories"[\s\S]*?<input type="number"[^>]*value="15"[^>]*min="5"[^>]*max="100"/);
+});
+
+test("die Verkettung hat einen Fristregler und eine Betriebsart auf der Recall-Karte", async () => {
+  const timeout = dashboardSetting("recall.supersession.timeoutMs");
+  const mode = dashboardSetting("recall.supersession.mode");
+  assert.equal(timeout.card, "recall");
+  assert.equal(mode.card, "recall");
+  assert.equal(timeout.defaultValue, schemaNode(timeout.path).default);
+  assert.equal(timeout.max, schemaNode(timeout.path).maximum);
+  assert.equal(timeout.min, 10);
+  assert.deepEqual(mode.values, schemaNode(mode.path).enum);
+  const html = await render({}, true);
+  assert.match(html, /name="setting" value="recall\.supersession\.timeoutMs"[\s\S]*?<input type="range"[^>]*value="150"[^>]*min="10"[^>]*max="2000"[^>]*step="1"/);
+  assert.match(html, /<output[^>]*>150 ms<\/output>/);
+  assert.match(html, /name="setting" value="recall\.supersession\.mode"[\s\S]*?<option value="off" selected>off<\/option><option value="shadow">shadow<\/option><option value="on">on<\/option>/);
+  assert.match(html, /Supersession lookup is off/);
+  assert.doesNotMatch(html, /Supersession since gateway start/);
+  const output = { value: "150 ms" };
+  let updateValue;
+  const slider = { value: "151", addEventListener(event, callback) {
+    assert.equal(event, "input");
+    updateValue = callback;
+  } };
+  const form = {
+    querySelector: (selector) => selector === 'input[type="range"]' ? slider : output,
+    querySelectorAll: () => [],
+    addEventListener() {},
+  };
+  runInNewContext(html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1], {
+    document: { getElementById: () => null, querySelectorAll: () => [form] },
+  });
+  updateValue();
+  assert.equal(output.value, "151 ms");
+  const readonly = await render({}, false);
+  assert.match(readonly, /<input type="range"[^>]*disabled/);
+  assert.doesNotMatch(readonly, /name="setting" value="recall\.supersession\./);
+  const legacy = await render({ recall: { supersession: { timeoutMs: 5 } } }, true);
+  assert.match(legacy, /Running now: 5 ms/);
+});
+
+test("Verkettung speichert über den Host-Writer nur mit voller Schreibfreigabe und gültigen Werten", async () => {
+  const draft = host({ recall: { supersession: { minConfidence: 0.95 }, candidateTopK: 25 } });
+  const reloadModes = [];
+  const setSetting = mutatorFor(draft, {
+    api: { runtime: { config: { async mutateConfigFile(request) {
+      reloadModes.push(request.afterWrite.mode);
+      return request.mutate(draft);
+    } } } },
+  });
+  const change = (key, value, mode = "all") => applyControlUiWriteAction({
+    action: "setting.set", mode, deps: { setSetting },
+    form: new URLSearchParams({ setting: `recall.supersession.${key}`, value }),
+  });
+  for (const mode of ["off", "reranker"]) {
+    assert.equal((await change("timeoutMs", "150", mode)).code, "denied_mode");
+    assert.equal((await change("mode", "on", mode)).code, "denied_mode");
+  }
+  for (const invalid of ["9", "2001", "12.5", "1e2", "", "oops"]) {
+    assert.equal((await change("timeoutMs", invalid)).code, "denied_value");
+  }
+  assert.equal((await change("mode", "auto")).code, "denied_value");
+  for (const value of ["10", "151", "2000"]) assert.equal((await change("timeoutMs", value)).code, "setting_saved");
+  assert.equal((await change("mode", "shadow")).code, "setting_saved");
+  const tokens = createFormTokenStore();
+  const handler = createControlUiHttpHandler({
+    getProjection: async () => buildControlPlaneProjection(),
+    write: { mode: "all", tokens, applyAction: (request) => applyControlUiWriteAction({ ...request, deps: { setSetting } }) },
+  });
+  const token = tokens.issue();
+  const send = async (formToken, value) => {
+    const form = new URLSearchParams({ via: "fetch", action: "setting.set", form_token: formToken,
+      setting: "recall.supersession.timeoutMs", value });
+    const response = { setHeader() {}, end() {} };
+    await handler({ method: "GET", url: `/plugins/memory-lancedb-namespaced/control?${form}` }, response);
+    assert.equal(response.statusCode, 204);
+  };
+  await send("x".repeat(43), "180");
+  await send(token, "190");
+  await send(token, "200");
+  assert.deepEqual(reloadModes, ["auto", "auto", "auto", "auto", "auto"]);
+  assert.deepEqual(draft.plugins.entries["memory-lancedb-namespaced"].config.recall, {
+    supersession: { minConfidence: 0.95, timeoutMs: 190, mode: "shadow" }, candidateTopK: 25,
+  });
 });

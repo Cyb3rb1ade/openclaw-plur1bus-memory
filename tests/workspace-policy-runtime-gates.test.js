@@ -33,7 +33,7 @@ describe("workspace policy runtime gates", () => {
     assert.match(engine.createEngine, /maintenanceGate: memoryMaintenanceGate,/);
   });
 
-  it("guards the complete five-tool surface before execute", () => {
+  it("guards the complete tool surface before execute", () => {
     assert.match(memoryToolsSource, /guardWorkspaceTools\(workspaceTools, workspacePolicyGuard\.decision\(memoryCtx\)\)/);
   });
 

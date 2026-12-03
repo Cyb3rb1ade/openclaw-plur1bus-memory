@@ -1,5 +1,5 @@
 /**
- * engine/jobs/internal-job-bodies.js — the 18 internal job runners (PR-07).
+ * engine/jobs/internal-job-bodies.js — the internal job runners (PR-07).
  *
  * Was engine/commands/plur1bus-command.js:409-1178, the `/plur1bus internal
  * <job>` chain. Each branch is the job body for one name; its reply is the
@@ -7,6 +7,11 @@
  * so the registry records why the job did not run.
  */
 
+import { resolveSupersessionConfig } from "../../lib/supersession-recall.js";
+import { selectAgentsForCronSetup } from "../../lib/feature-cron-specs.js";
+import { isSafeAgentId } from "../../lib/sql-safety.js";
+import { openSupersessionBackfillAgents, runSupersessionScan, supersessionScanReads } from "../../lib/supersession-scan.js";
+import { callLlmWithMetadata } from "../runtime/llm-calls.js";
 import { IMPORTANCE_STATUS } from "../../lib/importance-status.js";
 import { buildRefinePatch, classifyEncoding } from "../../lib/encoding-llm.js";
 import { buildRemPartitions, describeRemPartitionRun, resolveRemOutputRoot, runRemDream, writeRemDreamToVault } from "../../lib/dreaming/rem-dream.js";
@@ -29,9 +34,19 @@ import { pruneGraphEdges } from "../../lib/memory-graph.js";
 import { createNeoStore, pruneHookNeoStoreFiles } from "../../lib/neo-arch.js";
 import { drainPostTurnWork } from "../../lib/post-turn-queue.js";
 import { createPostTurnWorkers } from "../capture/post-turn-work.js";
+import { ensureSharedPoolFtsIndexes, lexicalArmWantsIndex } from "../../lib/fts-index-maintenance.js";
 import { readReplyOutcomeLog } from "../../lib/reply-outcome-tracking.js";
 import { activateSkillProposal } from "../../lib/telegram-commands/skill-commands.js";
 import { describeError, shortHash, summarizeJobResultForLog, summarizeAfterthoughtResultForLog, summarizePersonaResultForLog, summarizeReminderResultForLog } from "../../lib/log-redact.js";
+
+function scheduledSupersessionAgents(host) {
+  const hostConfig = host.runtime?.config?.current?.() || host.config?.();
+  const configured = hostConfig?.agents?.list ?? [{ id: "main", default: true }];
+  const bindings = hostConfig?.bindings ?? [];
+  return selectAgentsForCronSetup(configured.filter(agent => isSafeAgentId(agent?.id)).map(agent => ({
+    ...agent, isDefault: agent.default === true, bindings: bindings.filter(binding => binding?.agentId === agent.id).length,
+  }))).map(({ id }) => id);
+}
 
 /**
  * @param {Record<string, any>} ctx The command runner's context plus its factory-level helpers.
@@ -60,6 +75,8 @@ export function createInternalJobBodies(ctx) {
     EMOTION_REFINE_DEADLINE_MS,
     EMOTION_REFINE_MAX_CONSECUTIVE_FAILURES,
     EMOTION_REFINE_MAX_ROWS,
+    EMOTION_REFINE_ROW_RETRY_MS,
+    emotionRefineRowFailures,
     encodingCallLlm,
     episodeExtractionLlmCfg,
     flashbulbEncodingEnabled,
@@ -222,6 +239,8 @@ export function createInternalJobBodies(ctx) {
         // Tabellen standen bei 352/845 Fragmenten mit Median 1 Zeile.
         let lancedbOptimize = null;
         const optimizePlan = resolveLancedbOptimizePlan(dcCfg.lancedbOptimize);
+        // 7.21.10: Volltextindex des Arms (recall.lexicalArm shadow/on) pflegen.
+        const ftsIndexWanted = lexicalArmWantsIndex(cfg);
         if (!optimizePlan.enabled) {
           lancedbOptimize = { skipped: true, reason: "disabled" };
         } else if (typeof memoryDbAdapter?.optimizeTable !== "function") {
@@ -231,12 +250,24 @@ export function createInternalJobBodies(ctx) {
             const outcome = await memoryDbAdapter.optimizeTable(internalAgent, {
               cleanupOlderThan: optimizePlan.cleanupOlderThan,
               timeoutMs: optimizePlan.timeoutMs,
+              // 7.21.10: fehlenden Volltextindex des Arms nach dem optimize anlegen.
+              ...(ftsIndexWanted ? { ensureFtsIndex: true } : {}),
             });
             lancedbOptimize = outcome?.ok
-              ? { ok: true, ms: outcome.ms, keepVersionsHours: optimizePlan.keepVersionsHours, ...summarizeLancedbOptimize(outcome.stats, outcome.before, outcome.after, { attempts: outcome.attempts }) }
+              ? { ok: true, ms: outcome.ms, keepVersionsHours: optimizePlan.keepVersionsHours, ...summarizeLancedbOptimize(outcome.stats, outcome.before, outcome.after, { attempts: outcome.attempts }), ...(outcome.ftsIndex ? { ftsIndex: outcome.ftsIndex } : {}) }
               : { ok: false, reason: outcome?.reason || "unknown" };
           } catch (optimizeErr) {
             lancedbOptimize = { ok: false, error: String(optimizeErr?.message || optimizeErr) };
+          }
+        }
+        // 7.21.10: gemeinsame Pools haben keinen naechtlichen optimize; ihr
+        // fehlender Volltextindex entsteht hier (fail-open, naechste Nacht neu).
+        let sharedFtsIndex = null;
+        if (ftsIndexWanted) {
+          try {
+            sharedFtsIndex = await ensureSharedPoolFtsIndexes({ baseDbPath, logger: host.logger });
+          } catch (ftsErr) {
+            sharedFtsIndex = { error: String(ftsErr?.message || ftsErr) };
           }
         }
         const result = {
@@ -249,6 +280,7 @@ export function createInternalJobBodies(ctx) {
           candidateIndex,
           vectorCompaction,
           lancedbOptimize,
+          ...(sharedFtsIndex ? { sharedFtsIndex } : {}),
         };
         host.logger.info(`plur1bus internal consolidate-daily[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(result))}`);
         return formatJsonCommandResult({ job: "consolidate-daily", ...result });
@@ -776,6 +808,48 @@ export function createInternalJobBodies(ctx) {
         host.logger.info(`plur1bus internal embedding-drain[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(result))}`);
         return formatJsonCommandResult({ job: "embedding-drain", ...result });
       }
+      if (subKey === "supersession-scan") {
+        const config = resolveSupersessionConfig(cfg.recall?.supersession);
+        const skip = reason => jobCtx.skip(reason, formatJsonCommandResult({ job: subKey, skipped: true, reason }));
+        if (config.mode === "off") return skip("disabled");
+        if (!isLlmRouteAvailable(conflictResolutionLlmCfg)) return skip("no_llm_route");
+        const namespace = pool.authoritativeRouteDescriptor(internalAgent).namespace ?? "";
+        const result = await pool.withAuthoritativeReadDb(internalAgent, async (db) => {
+          if (await db.init() === false || !db.table || !db.schemaFieldNames?.has("sourceMessageRole")) return null;
+          return runSupersessionScan({
+            baseDir: baseDbPath,
+            agentId: internalAgent,
+            namespace,
+            memoryCtx: { workspaceAliases: memoryWorkspaceAliases },
+            config,
+            ...supersessionScanReads(db.table, db.schemaFieldNames),
+            backfillAgents: () => openSupersessionBackfillAgents({
+              baseDir: baseDbPath, agentId: internalAgent, namespace, backfill: config.backfill,
+              scheduled: scheduledSupersessionAgents(host), logger: host.logger,
+              hasBackfillRows: (agentId, window) => pool.withAuthoritativeReadDb(agentId, async db => {
+                if (await db.init() === false || !db.table || !db.schemaFieldNames) return false;
+                const reads = supersessionScanReads(db.table, db.schemaFieldNames);
+                return reads.vectorSearchAvailable && await reads.hasBackfillRows(window, agentId);
+              }),
+            }),
+            // Same model selection as background conflict resolution, separate
+            // purpose and no cache: the free-form reason is deliberately discarded.
+            complete: (messages, signal) => callLlmWithMetadata(messages, withLlmCallContext(
+              { ...conflictResolutionLlmCfg, jsonMode: true, maxTokens: 320 },
+              internalAgent, "supersession-judgment",
+              { signal, runtimeLlm: commandCtx.runtimeContext?.llm },
+            )),
+            signal: jobCtx.signal,
+            logger: host.logger,
+          });
+        });
+        if (!result) return skip("no_eligible_store");
+        host.logger.info?.(`plur1bus internal supersession-scan[${internalAgent}]: ${JSON.stringify(result)}`);
+        if (result.skippedTables) {
+          return jobCtx.skip(result.reason, formatJsonCommandResult({ job: subKey, skipped: true, ...result }));
+        }
+        return formatJsonCommandResult({ job: subKey, ...result });
+      }
       if (subKey === "post-turn-refine") {
         // 7.18.14: arbeitet die von agent_end eingereihten Light-Traeume
         // und Episoden ab, ausserhalb jeder Turn-Identitaet
@@ -859,24 +933,41 @@ export function createInternalJobBodies(ctx) {
         const refineStartedAt = Date.now();
         const result = await pool.withDb(internalAgent, async (agentDb) => {
           if (!agentDb?.table && typeof agentDb?.init === "function") await agentDb.init();
-          const counts = { refined: 0, finalized: 0, failed: 0, poisoned: 0, pending: 0, scanned: 0, deadlineHit: false, ms: 0 };
+          const counts = { refined: 0, finalized: 0, failed: 0, poisoned: 0, deferred: 0, pending: 0, scanned: 0, deadlineHit: false, ms: 0 };
           if (!agentDb?.table || !agentDb.schemaFieldNames?.has("emotionStatus") || !agentDb.schemaFieldNames?.has("importanceStatus")) {
             return { ...counts, skipped: true, reason: "no_emotion_status_column" };
           }
           // pending_backfill bewusst ausgeschlossen: die rund 23.000 Bestandszeilen
           // gehören einem eigenen Batch-Skript, nicht diesem stündlichen Cron —
           // sonst entstünde eine LanceDB-Version je Zeile (siehe 13.09.2026).
+          // 27.11.2026: eine leere Antwort (callFailed) kann eine tote Route
+          // ODER eine verweigerte Zeile sein — OpenClaw löst eine
+          // Claude-5.x-Verweigerung als text "" auf, nicht als Wurf. Nur eine
+          // frische Zeile zählt zum Breaker; eine schon gescheiterte rückt
+          // nach hinten und wartet EMOTION_REFINE_ROW_RETRY_MS ab, sonst
+          // blockieren dieselben drei Zeilen am Kopf jeden Lauf.
+          const rowFailures = emotionRefineRowFailures.get(internalAgent) || new Map();
+          emotionRefineRowFailures.set(internalAgent, rowFailures);
           const rows = await agentDb.table.query()
             .where(`emotionStatus = 'pending_t3' OR importanceStatus = '${IMPORTANCE_STATUS.PENDING}'`)
-            .limit(EMOTION_REFINE_MAX_ROWS + 1)
+            .limit(EMOTION_REFINE_MAX_ROWS + 1 + rowFailures.size)
             .toArray();
           if (!encodingCallLlm) {
             counts.pending = rows.length;
             return { ...counts, skipped: true, reason: "no_llm_route" };
           }
-          counts.scanned = Math.min(rows.length, EMOTION_REFINE_MAX_ROWS);
+          const freshRows = [];
+          const retryRows = [];
+          for (const row of rows) {
+            const failure = rowFailures.get(String(row.id));
+            if (!failure) freshRows.push(row);
+            else if (refineStartedAt - failure.at >= EMOTION_REFINE_ROW_RETRY_MS) retryRows.push(row);
+            else counts.deferred++;
+          }
+          const batch = [...freshRows, ...retryRows].slice(0, EMOTION_REFINE_MAX_ROWS);
+          counts.scanned = batch.length;
           let consecutiveFailures = 0;
-          for (const row of rows.slice(0, EMOTION_REFINE_MAX_ROWS)) {
+          for (const row of batch) {
             if (Date.now() - refineStartedAt > EMOTION_REFINE_DEADLINE_MS) {
               counts.deadlineHit = true;
               break;
@@ -915,15 +1006,29 @@ export function createInternalJobBodies(ctx) {
               // übersprungen, separat gezählt, und beim nächsten Lauf erneut
               // versucht.
               if (encoding?.callFailed) {
+                const rowId = String(row.id);
+                const knownFailure = rowFailures.has(rowId);
+                rowFailures.delete(rowId);
+                rowFailures.set(rowId, { at: Date.now() });
+                while (rowFailures.size > EMOTION_REFINE_MAX_ROWS * 10) rowFailures.delete(rowFailures.keys().next().value);
                 counts.failed++;
-                if (++consecutiveFailures >= EMOTION_REFINE_MAX_CONSECUTIVE_FAILURES) break;
+                if (!knownFailure && ++consecutiveFailures >= EMOTION_REFINE_MAX_CONSECUTIVE_FAILURES) break;
               } else {
                 counts.poisoned++;
               }
               continue;
             }
             consecutiveFailures = 0;
-            await agentDb.update(row.id, patch);
+            rowFailures.delete(String(row.id));
+            try {
+              await agentDb.update(row.id, patch);
+            } catch (updateError) {
+              // 7.21.2: Tabelle noch ohne Spalte sensitivity (Migration läuft
+              // beim ersten MemoryDB.init): ohne das Urteil erneut schreiben.
+              if (!("sensitivity" in patch)) throw updateError;
+              const { sensitivity: _s, sensitivitySource: _src, ...withoutSensitivity } = patch;
+              await agentDb.update(row.id, withoutSensitivity);
+            }
             counts.refined++;
           }
           counts.pending = Math.max(0, rows.length - counts.refined - counts.finalized);

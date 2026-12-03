@@ -22,7 +22,7 @@ write "the host's `registerTool`" instead.
 | `register-capture-hook.js` | `agent_end` auto-capture, `before_compaction` checkpoint |
 | `plugin.js` | `register()` itself (Task 13b): validates the registration dependencies, builds `HostServices` with the OpenClaw-only `capabilities`, calls `createEngine(host, config)`, then makes every registration below in the old order; also the reply-outcome `agent_end` / `before_prompt_build` pair and `/wiki` |
 | `register-commands.js` | the 15 `plur1bus_*` commands, `/state`, `/enable`, `/disable`, the control-UI descriptor and control-health pair, the critical-push claiming hooks, the four `lib/setup/*-plugin-runtime.js` delegations, and `skill_proposal_changed` (`registerSkillProposalListener`) |
-| `register-tools.js` | the five model-facing tools, and the memory-slot runtime (`registerMemoryCapability`) |
+| `register-tools.js` | the model-facing tools, including optional `memory_expand`, and the memory-slot runtime (`registerMemoryCapability`) |
 | `register-prompt-supplements.js` | the static system-prompt supplement and the Neo corpus supplement |
 | `register-gateway.js` | a lone `gateway_start` (Neo warm-up) plus two `gateway_start`/`gateway_stop` pairs (Obsidian bridge, Neo service), the shutdown owner and the four after-lifecycle service registrations |
 | `register-cron.js` | the unsafe direct feature-cron guard and the deferred feature-cron bootstrap |

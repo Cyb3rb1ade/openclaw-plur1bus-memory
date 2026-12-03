@@ -111,6 +111,19 @@ function createTools(api, context) {
   return api._toolFactories.at(-1)(context);
 }
 
+function knowledgeOwnerChat(api, agentId, workspaceDir, workspaceKey) {
+  api.config = { ...api.config, channels: { telegram: { allowFrom: ["42"] } } };
+  return {
+    agentId,
+    workspaceDir,
+    workspaceKey,
+    sessionKey: `agent:${agentId}:telegram:default:direct:42`,
+    messageChannel: "telegram",
+    agentAccountId: "default",
+    requesterSenderId: "42",
+  };
+}
+
 async function seedMemory(pluginModule, baseDbPath, agentId, overrides = {}) {
   const db = new pluginModule.MemoryDB(join(baseDbPath, agentId), VECTOR_DIM);
   const id = overrides.id || "11111111-1111-4111-8111-111111111111";
@@ -1038,7 +1051,7 @@ test("Schicht 1.5 uses only its own config and the global target agent", async (
   }, runtimeLlm);
   pluginModule.default.register(api, { importRouting: async () => routingCapability });
 
-  const knowledgeTool = createTools(api, { agentId, workspaceDir, workspaceKey: "workspace-schicht" })
+  const knowledgeTool = createTools(api, knowledgeOwnerChat(api, agentId, workspaceDir, "workspace-schicht"))
     .find((tool) => tool.name === "knowledge_update");
   assert.ok(knowledgeTool);
   const result = await knowledgeTool.execute("knowledge-call", { note: "Keep the curated note." });
@@ -1068,7 +1081,7 @@ test("Schicht 1.5 sanitizes provider failures in responses and logs", async (t) 
   });
   pluginModule.default.register(api, { importRouting: async () => routingCapability });
 
-  const knowledgeTool = createTools(api, { agentId, workspaceDir, workspaceKey: "workspace-schicht-error" })
+  const knowledgeTool = createTools(api, knowledgeOwnerChat(api, agentId, workspaceDir, "workspace-schicht-error"))
     .find((tool) => tool.name === "knowledge_update");
   const result = await knowledgeTool.execute("knowledge-error-call", { note: "Trigger a safe failure." });
   const diagnostics = JSON.stringify({ result, logs: api.logger.calls });

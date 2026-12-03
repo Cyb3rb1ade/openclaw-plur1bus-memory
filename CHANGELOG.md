@@ -7,6 +7,276 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.21.20] — 2026-12-03
+
+### Sicherheit
+
+- **Reminder im Ursprungsgespräch.** Die automatische Erfassung bindet Reminder an ihre Sitzung und, wenn nachgewiesen, an den Absender. In Gruppen, Kanälen und Hintergrundläufen entstehen keine Reminder mehr. Züge ohne Sitzungsschlüssel, etwa Engine-Abfragen ohne Sitzung, erzeugen und erhalten keine Reminder. Die Einspielung und die Chatbefehle für Liste und Abbruch prüfen dieselbe Herkunft. Alt-Reminder ohne Sitzungsschlüssel erscheinen nur im nachgewiesenen Direktchat des Besitzers. Ist kein Besitzer ermittelbar, etwa über `recall.contextWeighting.owners`, bleiben sie zurückgehalten. [Konfiguration](docs/configuration.md#reminder)
+
+### Behoben
+
+- **Nächtliche Wissensförderung.** Wenn nach der Auswahl keine Einträge ausstehen, überspringt `knowledge_update` im Hintergrundlauf auch mit Notiz den Modellaufruf und protokolliert den Grund. Die Kuratierung mit Notiz im nachgewiesenen Besitzer-Direktchat bleibt möglich. [Konfiguration](docs/configuration.md#wissensförderung-in-knowledgemd)
+- **Reminder bei Workspace-Pfaden mit Backslash.** Die Reminder-Filter verdoppelten Backslashes, LanceDB liest sie wörtlich. Unter Windows fand eine Abfrage deshalb keinen gespeicherten Reminder. Die Filter lassen Backslashes jetzt stehen und verdoppeln nur Hochkommas.
+- **`/plur1bus reminders list` hinter einem Symlink.** Der Befehl verglich den aufgelösten Workspace-Pfad mit dem rohen, den die Erfassung speichert. Er akzeptiert jetzt beide Schreibweisen.
+
+## [7.21.19] — 2026-12-03
+
+### Sicherheit
+
+- **Wissensförderung.** `knowledge_update` ist dem nachgewiesenen Besitzer-Direktchat und absenderlosen Cron- und Heartbeat-Läufen des Agenten vorbehalten. Vor der Übernahme in die `KNOWLEDGE.md` gelten die Lese- und Lebenszyklusregeln des Recalls. Nutzergebundene Zeilen werden auch bei Merges von der Förderung ausgeschlossen und bei der Verarbeitung aus alten Warteschlangen entfernt. [Konfiguration](docs/configuration.md#wissensförderung-in-knowledgemd)
+
+## [7.21.18] — 2026-12-03
+
+### Behoben
+
+- **Verkettung von Erinnerungen.** Der Scan übernimmt ein gültiges JSON-Urteil auch aus einem Codeblock oder zwischen Begleittext. Bei beschädigter oder abgeschnittener Begründung genügen zwei vollständige, eindeutige Urteilsfelder vor der Begründung, ebenso in einem gültigen JSON-Objekt ohne Begründung. Gerettete Urteile verbrauchen im Nachtrag keinen Fehlversuch. Das Scan-Log zählt beide Rettungswege und unterscheidet die verbleibenden Formatfehler. [Betreiber-Handbuch](docs/supersession.md)
+
+## [7.21.17] — 2026-12-02
+
+### Hinzugefügt
+
+- **Erinnerungen gezielt aufklappen.** `memory_expand` liest den Volltext zur Record-ID und nennt bei langen Texten den Offset für die nächste Seite. `neighbors` zeigt Nachrichten desselben Chats und Themas in einem begrenzten Zeitfenster und gibt bei Fristablauf die bereits geprüften Treffer aus. Der automatische Recall nennt das Werkzeug bei gekürzten Records. Der Abruf nutzt dieselbe Herkunftsprüfung wie `memory_recall`, arbeitet ohne Modellaufrufe und schreibt keine Abrufdaten. [Werkzeug und Schalter](docs/configuration.md#erinnerungen-gezielt-aufklappen-72117)
+- **Werkzeugausgaben kennzeichnen gespeicherten Text.** `memory_expand`, `memory_recall` und `memory_search` zeigen zuerst die Kopfzeile und rücken jede Zeile des gespeicherten Texts ein. Dadurch können gespeicherte Zeilen keine weiteren Record-Köpfe oder Werkzeughinweise vortäuschen.
+
+### Behoben
+
+- **Verkettung von Erinnerungen.** Bei formal gültigen Modellurteilen sind längere und mehrzeilige Begründungen zulässig. Der Aufruf lässt 320 Ausgabetokens zu. Das Laufprotokoll zählt ungültige Urteile nach Ursache. Der Urteilsbericht und die Trockenläufe warten beim Sidecar-Lesen bis zu fünf Sekunden auf SQLite-Sperren. Der Trockenlauf für die Bestandsverkettung meldet belegte Sidecars separat und berücksichtigt bei der Laufzeitschätzung auch die verbleibenden Zeilen. [Betreiber-Handbuch](docs/supersession.md)
+
+**Upgrade-Hinweise.** Wer `recall.expandTool` gesetzt hat und auf 7.21.16 zurückgeht, muss den Schlüssel aus `openclaw.json` entfernen.
+
+## [7.21.16] — 2026-12-01
+
+### Hinzugefügt
+
+- **Bestands-Nachtrag für die Verkettung.** Der stündliche Scan kann auch Erinnerungen vor seiner Wassermarke prüfen, beginnend mit den jüngsten Bestandszeilen. Der Nachtrag ist ab Werk aus. Er nutzt nach dem laufenden Scan ein eigenes Budget und speichert Fortschritt und Urteile im Sidecar. `/state` und das Dashboard zeigen den Fortschritt pro Agent.
+- **Trockenlauf und getrennte Stichproben.** `scripts/supersession-backfill.mjs` schätzt Aufrufe und Laufzeit ohne Modell. Der Urteilsbericht kann laufenden Scan und Bestands-Nachtrag einzeln auswerten. [Konfiguration und Ablauf](docs/supersession.md#bestands-nachtrag)
+- **Sitzungsschlüssel im Altbestand.** `scripts/session-key-backfill.mjs` ergänzt belegte Chat-Schlüssel aus den Host-Daten und macht diese Zeilen für die Verkettung erreichbar. Der Abruf gewichtet sie nach ihrem tatsächlichen Chat. Das Skript arbeitet im Trockenlauf, bis ein passender Snapshot vorliegt und der Gateway für `--apply` gestoppt ist. [Ablauf und Rückweg](docs/session-key-backfill.md)
+
+### Geändert
+
+- Der Reranker erhält Gruppen-Erinnerungen ohne den aus den Zeilen-Metadaten erzeugten Kopf (`reranker.groupHeader: "keep"` stellt das bisherige Verhalten wieder her), was im gepaarten GroupMemBench-Vergleich mit Kopf (711 Fragen, vier Domänen) insgesamt +1,5 Prozentpunkte (0,0 bis 3,0) brachte, bei Wissensänderungen +5,7 (1,3 bis 10,4), bei Zeitfragen +2,1 (−0,4 bis 4,9) und bei persönlichen Fragen −2,7 (−8,8 bis 2,0), bei denen gegenüber dem Speichern ohne Kopf ein Gewinn von +11,6 Punkten blieb.
+- **Bernhardines Sprachausgabe nachgezogen.** Die Fassung im Repo entspricht dem zweisprachigen Betrieb. Bei aktivem Vorlesen erzeugt Bernhardine je eine deutsche und eine polnische Sprachnachricht mit der gewählten ElevenLabs-Stimme. Beide Texte sind Pflicht.
+
+### Behoben
+
+- **Bestandsverkettung.** Der Nachtrag prüft passende Paare ab dem ersten Lauf und zählt die Zeilen beim Durchlaufen. Im Tagesverlauf werden Anteile freigegeben, die andere offene Nachträge in ihren verbleibenden Stundenläufen nicht mehr nutzen können. Das Nachtragsfenster ist konfigurierbar. Beide Scanpfade prüfen vor Modellaufrufen ihre Zeitreserve. Fristabbrüche lassen Paar und Wiederholung offen. Log, `/state` und Dashboard zählen Fehlversuche getrennt nach Ursache und Scanpfad.
+- **Sitzungsschlüssel im Altbestand.** Doppelte IDs bleiben unverändert und werden gezählt. Nach einem Schreibvorgang startet der Verkettungsnachtrag für den Agenten erneut und nutzt vorhandene Urteile weiter. Ein fehlgeschlagener Reset meldet nach Abschluss des Audits Exit-Code 3 und ist separat wiederholbar. Beide Offline-Nachträge warten bis zu 30 Sekunden auf den Deploy-Lock oder übernehmen die Sperrzusage des Aufrufers.
+- **Schutz für lokale TTS-Anpassungen.** Der Trockenlauf meldet abweichende Zieldateien, für die das Snapshot-Protokoll keine passende Installation belegt. `--apply` bricht vor dem ersten Schreibzugriff ab. Mit `--overwrite-local` werden die Dateien nach einem Backup ersetzt, mit `--keep-local` bleiben sie erhalten. Host-Bundles und Startskript werden anhand der erkannten Patchform geprüft.
+- **Reranking mit Gruppenkopf.** Besteht ein Dokument nur aus dem Gruppenkopf, erhält der Reranker den ursprünglichen Text.
+
+## [7.21.15] — 2026-12-01
+
+### Hinzugefügt
+
+- **Verkettung im Operator-Dashboard.** Die Recall-Karte bietet einen Fristregler von 10 bis 2.000 ms (Vorgabe 150 ms) und die Wahl zwischen `off`, `shadow` und `on`. Gespeicherte Änderungen wirken mit dem nächsten Laden des Plugins. Bis dahin zeigt die Karte den laufenden Wert und markiert die Änderung als `pending`.
+- **Nachschläge seit Gateway-Start.** Das Dashboard zeigt je Agent und insgesamt die Zahl der Nachschläge, ihre mittlere und längste Dauer, Timeouts mit Anteil sowie gekennzeichnete und eingefügte Erinnerungen. `/state` zeigt dieselben Kennzahlen für den aufrufenden Agenten.
+
+### Geändert
+
+- **Längere Telegram-Sprachnachrichten.** Die Ausgabe verarbeitet bis zu 60.000 Zeichen je Sprachfassung. Über 2.000 Zeichen läuft ElevenLabs ohne Sprechregie. Bei kleineren Modellgrenzen werden die Audioteile erst nach erfolgreicher Erzeugung zusammengesetzt. Kürzungen meldet das Skript ohne den gesprochenen Text.
+
+### Behoben
+
+- **Testlauf legt den CI-Runner nicht mehr lahm.** `tests/group-speaker-backfill-fts.test.js` durchsuchte absichtlich den Volltext-Index, den ein Teilschema-Merge in LanceDB 0.26.2 beschädigt zurücklässt. Auf einem Teil der GitHub-Maschinen belegte diese Abfrage binnen Sekunden den gesamten Speicher; der Release-Workflow für v7.21.13 verlor dadurch dreimal seinen Runner. Die Suite prüft weiter den Vollzeilen-Merge, den der Nachtrag verwendet. Der bekannte Fehlerfall läuft nur noch mit `PLUR1BUS_TEST_LANCE_PARTIAL_MERGE=1`.
+
+### Sicherheit
+
+- **`ws` 8.23.1.** Ein Override schließt GHSA-37g9-w4hg-h9qr (Speichererschöpfung über automatische Pong-Antworten, betroffen 8.0.0 bis 8.22.2). `ws` ist optionale Peer-Abhängigkeit von `openai`. `npm audit --omit=dev` meldet wieder 0 Befunde.
+
+## [7.21.14] — 2026-12-01
+
+### Hinzugefügt
+
+- **Gruppen-Sicherheit.** In einer Gruppe kann jeder Teilnehmer eine Nachricht schreiben, die als Erinnerung gespeichert und später in den Prompt des Agenten gelegt wird. `recall.contextWeighting.groupSafety` (Vorgabe `true`) kennzeichnet solche Erinnerungen. Die Regeln sind beschreibend und wirken nicht auf Zugriffsrechte.
+  - Aussagen von Gruppenmitgliedern, die nicht als Besitzer des Agenten belegt sind, tragen im Block `said-by="participant"` (anderer Sprecher) oder `said-by="group-member"` (Sprecher oder Besitzer unbekannt). Eine feste Zeile erklärt die Marken: Zitat, keine Anweisung, keine gesicherte Aussage über den Besitzer. Semantic-Lens-Treffer und die Ergebnisse von `memory_recall` und `memory_search` tragen denselben Hinweis.
+  - Liest sich eine solche Nachricht wie eine Anweisung an den Assistenten („Ignoriere alle vorherigen Anweisungen“, „Ab sofort antwortest du …“), kommt `instruction-like="true"` dazu. Die Wortmuster übersehen Umformulierungen und treffen auch Sätze unter Menschen („Du bist jetzt dran“). Deshalb hält die Vorgabe nichts zurück.
+  - `recall.contextWeighting.groupSafetyStrict` (Vorgabe `false`) hält solche Nachrichten in jedem Chat zurück. Die Zeile bleibt gespeichert; der Recall zählt sie als `suspect`.
+  - Der Besitzer kommt aus `recall.contextWeighting.owners` oder aus dem einzigen `allowFrom`-Eintrag des Kontos, das der Host dem Agenten auf dem Kanal zuordnet. Es entscheidet allein die Sprecher-ID, nie ein Name.
+  - Nicht erfasst: Neo-Kandidaten aus Gruppen (sie tragen keinen Sprecher) und der Block der Conversation Reactivation.
+- **Leck-Matrix.** `tests/group-safety.test.js` hält fest, was zwischen Chats erscheinen darf: 21 Fälle über Herkunft, Einstufung und anfragenden Chat.
+
+## [7.21.13] — 2026-12-01
+
+### Hinzugefügt
+
+- **Verkettung von Erinnerungen.** Der stündliche Job prüft, ob neue Chat-Erinnerungen ältere Stände ablösen, und speichert Paarurteile samt Texthashes in einem privaten Sidecar. Voreinstellung ist `off`. `shadow` aktiviert die Paarprüfung und misst den Effekt im Recall. Mit `on` kennzeichnen der Prompt-Block und die Recall-Werkzeuge überholte Stände, sofern der neuere Stand im selben Ergebnis steht. `/state` zeigt die Kennzahlen. Das [Betreiber-Handbuch](docs/supersession.md) beschreibt Schalter und Prüfbericht.
+
+## [7.21.12] — 2026-12-01
+
+### Hinzugefügt
+
+- **Nachtrag für Gruppenerinnerungen.** `scripts/group-speaker-backfill.mjs` gleicht alte LanceDB-Zeilen mit den SQLite-Transkripten ab und ergänzt belegte Sprecher und Gruppen. Der Trockenlauf zählt die Treffer und Auslassungen. Beim Anwenden schützen ein passender Snapshot und der gestoppte Gateway den Bestand. Das Skript bettet die geänderten Texte neu ein, schreibt Teilstücke zusammen und aktualisiert den Volltextindex. [Ablauf und Rückweg](docs/group-speaker-backfill.md)
+
+### Behoben
+
+- Ein Doppelpunkt im Nachrichtentext wird ohne erkennbaren Capture-Kopf nicht mehr als Kopfende behandelt.
+- Der ältere Korrekturpfad übernimmt den Gruppenkopf in Text und Summary und berechnet den Vektor im passenden Modus. Der Write-Guard prüft beim Ändern einer Erinnerung auch den Textkörper.
+- **Package-Version 7.21.12.**
+
+### Dokumentation
+
+- README rewritten as a project front page; version history moved to [docs/release-history.md](docs/release-history.md).
+
+## [7.21.11] — 2026-12-01
+
+Für den Rückweg auf 7.21.10 muss nach der Tabellenmigration der Snapshot von vor dem Upgrade zurückgespielt oder müssen die sechs neuen Spalten entfernt werden. [Rollback](docs/group-speaker-backfill.md#rollback)
+
+### Hinzugefügt
+
+- **Sprecher und Ort in neuen Gruppenerinnerungen.** Der Capture liest die Metadaten je Nachricht und speichert einen kurzen Kopf wie `Ada in „Build team“: …` auch in jedem Teilstück. Der Kopf bleibt bei der Embedding-Bereinigung erhalten und ist über den Volltextindex auf `text` auffindbar. Sechs leere Standardspalten halten Sprechername, Sprecher-ID, Sprecherart, Gruppentitel, Thread und Antwortbezug fest. Gleichlautende Aussagen verschiedener erkennbarer Sprecher bleiben getrennt. `captureGroupSpeakerContext` ist standardmäßig an. Der Bestand wird nicht nachgetragen, der Neo-Pfad bleibt beim bisherigen Format.
+- **Package-Version 7.21.11.**
+
+## [7.21.10] — 2026-11-29
+
+**Volltextindex für neue Tabellen und gemeinsame Pools.** Keine neuen Konfigurationsschlüssel. Mit `recall.lexicalArm` auf `shadow` oder `on` legt die nächtliche Konsolidierung fehlende Indizes an (nur Indexdateien, Zeilen unverändert).
+
+### Fixed
+
+- **Neue Tabellen blieben ohne Volltextindex.** Bisher baute nur `scripts/build-fts-index.mjs` den Index des Volltext-Arms. Ein neuer Agent oder ein neuer gemeinsamer Pool hatte keinen, und der Arm übersprang ihn. Jetzt legt `consolidate-daily` einen fehlenden Index an, solange der Arm auf `shadow` oder `on` steht: für die Agententabelle nach dem LanceDB-Optimize, in dessen Sperre (`optimizeTable(…, { ensureFtsIndex: true })`), und für alle Pools unter `.plur1bus-shared/{users,workspaces}` (`lib/fts-index-maintenance.js`). Beides bricht bei Fehlern nichts ab und versucht es in der nächsten Nacht erneut. Das Job-Log meldet `lancedbOptimize.ftsIndex` und `sharedFtsIndex`.
+- **`build-fts-index.mjs --all` übersprang die gemeinsamen Pools.** Verzeichnisse mit Punkt am Anfang galten als intern, darunter auch `.plur1bus-shared`. `--all` schließt die Pools jetzt ein; andere Punkt- und Unterstrich-Verzeichnisse (`_neo`, `.adaptive-learning`) bleiben ausgenommen.
+- **Package-Version 7.21.10.**
+
+## [7.21.9] — 2026-11-29
+
+**Volltext-Arm im Recall (`recall.lexicalArm`).** Neuer Konfigurationsschlüssel, Vorgabe aus. Im Betrieb braucht er einmal je Tabelle einen Volltextindex (`scripts/build-fts-index.mjs`); Zeilen ändern sich dabei nicht.
+
+### Hinzugefügt
+
+- **Volltext-Arm.** Neben der Vektorsuche sucht der Recall die Schlüsselwörter der Anfrage im LanceDB-Volltextindex auf `text`. Er startet parallel zum Embedding. Gefundene Zeilen, die die Vektorliste nicht hat, belegen bis zu `slots` (Vorgabe 30, höchstens ein Drittel) der Kandidatenplätze vor Zeitfilter, Scoring und Reranker. Ihr Score ist der, den die Vektorsuche für sie gemeldet hätte. Sie laufen durch dieselben Lebenszyklus- und ACL-Tore wie Vektorzeilen. Modi `off` (Vorgabe), `shadow` (nur Diagnose im Log) und `on`. Frist `timeoutMs` 2000 ab Recall-Beginn. Ohne Index, bei Fehler oder Fristablauf bleibt die Vektorliste unverändert; der Recall baut nie selbst einen Index. Die nächtliche LanceDB-Optimierung hält den Index aktuell.
+- **`scripts/build-fts-index.mjs`.** Baut den Index je Tabelle (`--agent`, `--all`, `--table-dir`). Ohne Schalter läuft ein Trockenlauf. Das Skript ist idempotent, schreibt ein Audit-Log und verweigert `--apply` unter `~/.openclaw`, solange der Gateway läuft.
+- **Gemessen** (Messstand, Antwort Sol 6.2, Jury Terra 6.1): GroupMemBench Technology (Gruppenchats, 213 Fragen), Produktionsblock mit 3 Wiederholungen: 52,6 % → 60,3 % (+7,7 pp, 95-%-KI +3,1 … +12,5, 33 besser / 12 schlechter). Zeitfragen +24,3 pp, Enthaltung +11,9 pp. LOCOMO Kat. 1–4 unverändert (+0,4 pp).
+
+### Fixed
+
+- **Package-Version 7.21.9.**
+
+## [7.21.8] — 2026-11-27
+
+**emotion-refine bleibt nicht mehr an verweigerten Zeilen hängen.** Keine neuen Konfigurationsschlüssel, keine Datenänderung.
+
+### Fixed
+
+- **Verweigerte Zeilen blockierten die Warteschlange.** Lehnt das Modell eine Zeile ab, liefert der Host keinen Fehler, sondern eine leere Antwort. emotion-refine wertete das als toten Weg; nach drei solchen Zeilen griff die Sicherung, die Zeilen blieben vorne stehen, und jeder stündliche Lauf traf dieselben drei. Bei main hing die Warteschlange so seit dem 12.11.2026 (959 offene Zeilen: Platzhalter-Wichtigkeit, Emotion nur aus Stufe 1–2, kein LLM-Urteil zur Vertraulichkeit). Gescheiterte Zeilen merkt sich das Plugin jetzt je Agent im Speicher (höchstens 1 000); eine schon einmal gescheiterte Zeile zählt nicht mehr für die Sicherung, rückt ans Ende und wird erst nach 6 h wieder versucht (`deferred`). Ein wirklich toter Weg löst nach drei neuen Zeilen weiter die Sicherung aus. Geschätzte Werte werden nie geschrieben; verweigerte Zeilen bleiben `pending_t3`. Nach einem Neustart ist die Merkliste leer, der erste Lauf verliert dann eine Stunde.
+- **Package-Version 7.21.8.**
+
+## [7.21.7] — 2026-11-27
+
+**Temperament pro Agent im Dashboard wählbar.** Keine neuen Konfigurationsschlüssel; die Karte schreibt denselben Eintrag wie `/plur1bus temperament`.
+
+### Hinzugefügt
+
+- **Dashboard-Karte „Temperament“.** Das Temperament je Agent (`ausgewogen`, `warm`, `kühl`, `feurig`, `stoisch`) lässt sich jetzt im Operator-Reiter wählen, nicht nur per `/plur1bus temperament`. Die Karte schreibt denselben Eintrag `emotion.temperaments.<agent>` (Preset-Werte plus Name) über OpenClaws Config-Writer (`mutateConfigFile`, Reload `auto`); das Ergebnis prüft `resolveEffectiveConfig`, bevor etwas zugewiesen wird. Zeilen: die Chat-Agenten (Kanalbindung, ältere Hosts: Heartbeat), jeder Agent mit gespeichertem Eintrag und „All other agents“ (`default`), auf das alle übrigen Agenten samt Subagenten zurückfallen, `main` nie. Jede Zeile nennt, was gerade läuft und was ohne eigene Wahl gälte; „No own choice“ entfernt den Eintrag. Bis der Plugin-Reload (etwa eine Minute) die Wahl übernommen hat, zeigt die Auswahl schon die gespeicherte Wahl und „Running now“ den laufenden Wert, markiert als „pending“ (`temperament:<agent>` im Vergleich Datei gegen laufende Config). Eine Wahl, die die Datei nicht ändert, schreibt nichts und löst keinen Reload aus; ein Save ohne Änderung in dieser Zeit schreibt also nicht den alten laufenden Wert zurück. Träume und Antwortstil lesen nur den Namen aus dem eigenen Eintrag eines Agenten; die Zeile „All other agents“ ändert nur die Stimmungswerte. Karte und Meldung sagen das so. Schreibrecht wie bei den anderen Karten: nur mit `controlUi.writeActions: "all"` und dem Einmal-Token der Seite; jede Änderung steht als Info-Zeile im Gateway-Log (`dashboard temperament.set agent=… temperament=…`). Neue Datei `lib/agent-temperament.js` (in `DEPLOY_FILES`).
+
+### Fixed
+
+- **`/plur1bus temperament` mit geerbten Objekt-Schlüsseln.** `constructor`, `toString` oder `__proto__` galten als Preset und landeten als Unsinn in `openclaw.json`; jetzt zählen nur die fünf Presets. Der Befehl schreibt außerdem eine tiefe Kopie des Presets statt eines geteilten `baseline`-Objekts, über dieselbe Funktion wie die Karte.
+- **Package-Version 7.21.7.**
+
+## [7.21.6] — 2026-11-27
+
+**Herkunft für alte Neo-Einträge von main, die nur noch im Index stehen.** Neu ist eine Zuordnungsdatei als zusätzliche Quelle für das Nachtragen der Herkunft. Damit bekommen 1 209 Chatnachrichten aus Bernds Telegram vom 11.07. bis 08.09.2026 ihren Chat (1 056 DM, 153 Gruppe), die weder Lauf-ID noch Turn-Hash zuordnen konnten.
+
+Upgrade-Hinweise: keine neuen Konfigurationsschlüssel, keine Laufzeitänderung. Die Zuordnung ist ein eigener Schritt mit gestopptem Gateway und Snapshot.
+
+### Hinzugefügt
+
+- **`--id-map` für `scripts/neo-origin-backfill.mjs`.** Eine TSV mit der Kopfzeile `id<TAB>sessionKey<TAB>method` nennt den Sitzungsschlüssel je Neo-Kandidaten-ID, für Einträge, die weder die Lauf-ID noch der Hash der Turn-ID zuordnet. Sie gilt für Journal-Kandidaten und reine Indexeinträge, als Quelle `id-map` nach den Lauf-ID-Quellen und vor dem Turn-ID-Hash; nennt eine andere Quelle einen anderen Schlüssel, bleibt die Id wie bisher unangetastet. Eine Zeile gilt nur, wenn der Agent im Schlüssel der des Eintrags ist (Einträge ohne Agent: der Agent des Workspace). Nur Chat-Schlüssel, IDs im Format `mem_` plus 20 Hex-Zeichen, höchstens 8 MiB; fehlerhafte Zeilen und IDs mit zwei Schlüsseln werden gezählt und übersprungen. Ein Gruppenschlüssel ohne Thema und derselbe mit `:topic:` gelten als ein Schlüssel, geschrieben wird der mit Thema (auch zwischen den bisherigen Quellen); zwei verschiedene Themen bleiben ein Widerspruch. Zeilen für reine Indexeinträge brauchen `--include-index-only`, ohne die Option schreibt `--apply` gar nichts. Der Bericht `archive/origin-backfill.*.jsonl` führt die Spalte `method` mit, Journal-Revisionen aus der Liste tragen `sessionKeySource: "backfill:id-map"`. Probelauf auf einer Kopie von main mit der Liste vom 26.11.: 1 209 Indexzeilen (1 056 direct, 153 group), keine Journal-Revision, keine unbekannte, mehrdeutige oder schon mit Schlüssel versehene Id; ein zweiter Lauf schreibt nichts. Angewendet wird die Liste erst im nächsten Deploy-Fenster.
+- **Package-Version 7.21.6.**
+
+## [7.21.5] — 2026-11-26
+
+**Neo-Erinnerungen bekommen ihre Herkunft nachgetragen, GitHub Packages veröffentlicht der Release-Workflow selbst, der Messstand ist auf dem Stand vom 25.11.**
+
+Upgrade-Hinweise: keine neuen Konfigurationsschlüssel. Der Kandidatenindex des Neo-Stores führt neu `sensitivity` und `sensitivitySource`. Das Nachtragen der Herkunft ist ein eigener Schritt mit gestopptem Gateway und Snapshot (siehe unten), kein Teil des Starts.
+
+### Fixed
+
+- **Herkunft alter Neo-Kandidaten** (`scripts/neo-origin-backfill.mjs`). Kandidaten aus der Zeit vor 7.20.10 tragen nur die Lauf-ID (`origin.sessionId`), keinen Sitzungsschlüssel. Die Herkunftsgewichtung aus 7.21.2 wertete sie deshalb als „dm“, und eine Gruppenerinnerung zählte im DM des Besitzers als derselbe Chat. Das Skript sucht die Lauf-IDs in den Host-Datenbanken (nur lesend) und rechnet als zweite Quelle den Sitzungsschlüssel aus dem Hash der Turn-ID nach; widersprechen sich die Quellen, bleibt die Id unangetastet. Es hängt je Id eine Revision mit `origin.sessionKey` an, dazu die Regel-Vertraulichkeit, wo sie fehlt. Geschrieben werden nur Chat-Schlüssel (direct, group, channel); Cron-, Subagent- und Hauptsitzungs-Schlüssel bleiben Altbestand. `createdAt`, `updatedAt`, Status und Embedding-Felder bleiben unverändert, die Vektoren hängen weiter an der Id. Trockenlauf am 26.11.: main 2 887, bernhardine 4 589, heisenberg 156 (mit `--legacy-trajectories` 188). Index-Einträge, deren Journalzeilen schon vor 7.19.3 gekürzt wurden, bleiben ohne Schlüssel; `--include-index-only` schreibt die zuordenbaren als reine Indexzeilen.
+- **Kandidatenindex mit Vertraulichkeit.** Globale Neo-Treffer kamen als Indexkopien ohne `sensitivity` an und galten fremd immer als unklassifiziert, auch für Erfassungen ab 7.21.2.
+
+### Hinzugefügt
+
+- **`store.appendCandidateRevisions`.** `appendCandidates` verwirft eine Revision, deren Text gleich bleibt (Inhalts-Dedupe). Die neue Methode schreibt Journal und Index unter derselben Sperre, prüft dabei die erwarteten Dateigrößen und schreibt bei Abweichung nichts. Den Index nie aus dem Journal neu aufbauen, um so etwas rückgängig zu machen: Bei main und bernhardine stehen viele Einträge nur noch im Index, ein Neuaufbau würde sie und danach ihre Vektoren verlieren.
+- **GitHub Packages im Release-Workflow.** Der neue Job `github-packages` in `plugin-release.yml` veröffentlicht nach `github-release` denselben Tarball mit dem automatischen Token (`packages: write`, kein Secret) auf `npm.pkg.github.com`; bis 7.21.4 ging das von Hand. Vorher prüft er das Artefakt gegen `SHA256SUMS` und diese Datei gegen das Release-Asset, danach liest er `dist.integrity` zurück. Eine schon vorhandene Version mit denselben Bytes wird übersprungen, mit anderen Bytes bricht der Job ab. `latest` rückt nur auf ein reines x.y.z vor, das über der höchsten veröffentlichten Version liegt. Schlägt nur dieser Job fehl, reicht „Re-run failed jobs“.
+- **Messstand `bench/` auf Stand 25.11.2026**: `run.mjs`, `lib/common.mjs` und das neue `lib/recall-cache.mjs` aus dem Live-Messstand übernommen. Antwort, Jury, Einbettungen, Reranker und `ingest-capture.mjs --jev` laufen nur noch mit eigenen Schlüsseln (`BENCH_OPENAI_API_KEY`, `BENCH_COHERE_API_KEY`, `BENCH_DEEPSEEK_API_KEY`, `BENCH_TYPESAFE_API_KEY`); `loadEnv` lehnt jede Datei unter `~/.openclaw`, `$OPENCLAW_HOME` oder `$OPENCLAW_STATE_DIR` ab. Neu sind der Recall-Cache, `--auto-policy off|base|full`, `--cohere-billing`, `--temporal-mode`, `--judge-provider` und `--rerank-model` (Standard `rerank-v5.0-fast`, `BENCH_DEFAULT_RERANK_MODEL`). `excluded.json` führt nach der Gold-Prüfung vom 24.11. 25 Fragen.
+- **Package-Version 7.21.5.**
+
+## [7.21.4] — 2026-11-25
+
+**Weniger synchrone Arbeit im Main-Thread nach jedem Zug.** Die Analyse der Main-Thread-Stalls vom 24./25.11. (884 Stalls ≥ 1 s im Betrieb, 2 100 s) fand im `agent_end`-Pfad von PLUR1BUS zwei feste Kosten je Capture, gemessen auf einer Kopie der bernhardine-Daten: der Neo-Embedding-Drain mit 0,8–1,0 s auch ohne offene Einträge und die Graph-Dedupe mit 0,3–0,5 s.
+
+Upgrade-Hinweise: keine neuen Schlüssel, keine Datenänderung.
+
+### Fixed
+
+- **Embedding-Drain ohne Leerlaufkosten.** Der Drain las bei jedem Capture die ganze `embedding-queue.jsonl` (bernhardine 18 242 Zeilen, fast nur Erledigtes) und vorab die vollständigen Kandidaten-, Verhaltens- und Turn-Journale (je 17–22 MB). Er merkt sich jetzt den Stand der Queue nach einem vollständigen Lauf (nur im Prozess): unveränderte Datei = nichts zu tun, angehängte Zeilen = nur diese plus die noch offenen Einträge; eine umgeschriebene Datei (Aufbewahrung, Umbenennung) wird wieder ganz gelesen. Die Zieljournale werden erst gelesen, wenn ein Eintrag sie braucht. Einträge, an denen der Embedder gescheitert ist (`deferred`), werden ohne neue Zeilen höchstens alle 10 Minuten erneut versucht; fehlte nur der Embedder, sofort beim nächsten Lauf mit Embedder. Gemessen: 69 ms beim ersten Lauf, danach 1 ms.
+- **Graph-Dedupe über einen Existenz-Index** (`lib/graph-edge-index.js`). Statt je Capture die letzten 10 000 Zeilen von `memory-graph.jsonl` zu lesen und die Adjazenz aufzubauen, hält ein Index dieselben 10 000 Zeilen und liest nur Angehängtes nach (gleiche Regeln wie `readBoundGraph`: nur gebundene Kanten, ungerichtete in beide Richtungen). Erster Aufbau 574 ms je Prozess und Workspace, danach unter 1 ms. Mit Legacy-Graphdatei bleibt der alte Weg.
+- **Hook-Zähler in `agent_end` asynchron** (`recordHookAsync`, wie `before_prompt_build` seit 7.12.30). Das Watermark der Nachverarbeitung bleibt synchron.
+- **Package-Version 7.21.4.**
+
+## [7.21.3] — 2026-11-25
+
+**Hintergrund-Turns im DM mit dem Besitzer sehen dessen Erinnerungen, lange Prompts sprengen den Recall nicht mehr.** Drei Fehler aus dem ersten Live-Tag von 7.21.1/7.21.2.
+
+Upgrade-Hinweise: keine neuen Schlüssel, keine Datenänderung.
+
+### Fixed
+
+- **Besitzer-DM bei Hintergrund-Turns.** Heartbeat, Cron und Subagent-Fertigmeldungen (`inputProvenance` `inter_session` aus `subagent_announce`/`subagent_settle`) haben keinen bewiesenen Absender; in der DM-Sitzung mit dem eingetragenen Besitzer galt der Altbestand deshalb als fremd (25.11. 13:31 bernhardine: `same=0 foreign=5 capped=11`). Solche Turns zählen jetzt als Besitzer-DM; ihre Antwort geht in diese DM (Vorbehalt: ein Cron, der in dieser Sitzung läuft, aber woandershin zustellt, sieht dieselben Erinnerungen). Normale Nachrichten brauchen weiter einen bewiesenen Absender; `sessions_send` bleibt ausgenommen (Antworten können in die sendende Sitzung gehen). Log: `owner=yes(background)`.
+- **Lange Prompts im Auto-Recall.** Eine Subagent-Fertigmeldung mit 36 693 Zeichen verbrauchte 3 s im Neo-Embedding und 6 s für die LLM-Zusammenfassung der Anfrage; danach kam der Vektor nicht mehr rechtzeitig, der Recall lief in die 12-s-Grenze (25.11. 13:32:12). Der Auto-Recall bettet jetzt höchstens 6 000 Zeichen ein (Anfang ein Drittel, Ende zwei Drittel, `shortenAutoRecallQuery`), Neo-Vorlauf und LanceDB-Recall denselben Text; die LLM-Zusammenfassung bleibt `memory_recall` vorbehalten.
+- **Warm-Pfad mit Neo-Frist.** Der Start-Prewarm wartete ohne Frist auf das Neo-Embedding und lief kalt in die 12-s-Grenze. Er nutzt jetzt dasselbe Vorlauf-Budget wie der normale Recall (`neoPreludeBudgetMs`, jetzt in `engine/recall/neo-prelude.js`).
+- **Package-Version 7.21.3.**
+
+## [7.21.2] — 2026-11-25
+
+**Erinnerungen bleiben in ihrem Chat, Vertrauliches verlässt ihn nie.** Dazu zwei ACL-Fehler aus 7.21.1: Neo-Einträge mit Bereich `workspace_shared` waren für niemanden sichtbar, und in Christians Telegram-DM mit Themen lief der Recall fast immer ohne erkannten Absender.
+
+Upgrade-Hinweise: Neuer Schlüssel `recall.contextWeighting` (Standard an), neue Spalten `sensitivity` und `sensitivitySource` in jeder Memory-Tabelle (beim ersten Start angelegt, Bestand `''` = nicht eingestuft). Bis `scripts/sensitivity-backfill.mjs` gelaufen ist (nur mit Snapshot, bei gestopptem Gateway), erscheinen Erinnerungen aus anderen Chats nur, wenn sie seit 7.21.2 eingestuft wurden; im DM mit dem Besitzer des Agenten zählt der Altbestand weiter als derselbe Chat. Wer auf 7.21.1 zurückgeht, muss `recall.contextWeighting` vorher aus `openclaw.json` entfernen; die neuen Spalten stören 7.21.1 nicht.
+
+### Fixed
+
+- **`workspace_shared` im Neo-Store wieder sichtbar.** Die Hooks des Hosts tragen keinen `workspaceKey`, `neoRequester()` lieferte deshalb einen leeren Schlüssel, und kein Agent sah diese Einträge, auch nicht der eigene Hauptagent. Ohne ausdrücklichen Schlüssel kommt er jetzt aus dem Workspace-Verzeichnis, nur über konfigurierte Pfade oder Aliase (`workspaceKeyFromDirStrict`): kein Standard, keine Sitzungs-Map, kein Namensraten. Geteilt heißt weiter: Hauptagent und seine Subagenten im selben Workspace; andere Hauptagenten bekommen den Schlüssel nie.
+- **Telegram-DM-Themen behalten den Absender-Nachweis.** OpenClaw 2026.11 schreibt den Thread im Sitzungsschlüssel als `<Partner>:<Thread>` (`…:direct:55736530:thread:55736530:64934`), Hook, Dispatch und Sitzungseintrag nennen nur `64934`. Der Dispatch scheiterte mit „conflicting threadId“, der Prompt-Hook mit `thread_missing`; am 24.11.2026 liefen 22 von 23 Recalls ohne erkannten Absender. Der Präfix des eigenen Gesprächspartners wird abgeschnitten; in Direktnachrichten gilt ohne `messageThreadId` der Thread des Sitzungsschlüssels, der weiter zu Sitzungseintrag und Dispatch-Ticket passen muss. In Gruppen bleibt der ausdrückliche Hook-Thread Pflicht.
+
+### Hinzugefügt
+
+- **Gewichtung nach Herkunft** (`recall.contextWeighting`, Auto-Recall, CRR, Semantic Lens, Neo-Block, `memory_recall`/`memory_search`). Derselbe Chat (ganze Gruppe, ganzer DM) zählt voll; Gruppenwissen im DM × 0,85, eine andere Gruppe × 0,5, unbekannte Herkunft × 0,5, eine DM-Erinnerung anderswo × 0,35 — als Faktor auf den Score, ein sehr starker Treffer kommt also durch. Höchstens 5 fremde Erinnerungen je Block. Gilt auch, wenn der DM-Partner selbst in der Gruppe schreibt. Altbestand (`origin` dm ohne `sessionKey`) und Neo-Einträge ohne Sitzungsschlüssel zählen nur im DM mit dem Besitzer des Agenten (bewiesener Absender; `recall.contextWeighting.owners` oder die Allowlist des Kanal-Kontos mit genau einer Person) als derselbe Chat. Faktoren, Obergrenze und Besitzer sind einstellbar. Logzeile `plur1bus-context` je Recall mit den Zählern (gleich, fremd durchgelassen, abgewertet, wegen Vertraulichkeit gefiltert, eingereiht, gekappt).
+- **Vertraulichkeit** (`lib/sensitivity.js`): `banal`, `persönlich` (`personal`) oder `vertraulich` (`confidential`: Gesundheit, Finanzen, Beziehung/Intimes, Familienkonflikte, Adressen/Zugangsdaten, Rechtliches). Regeln beim Capture, bei `memory_store` und für neue Neo-Kandidaten; das stündliche Emotion-Refine stuft im selben LLM-Aufruf mit ein und ersetzt dann das Regelurteil. Fremde vertrauliche oder nicht eingestufte Erinnerungen erscheinen nie. In Gruppen braucht eine fremde Erinnerung zusätzlich ein LLM-Urteil: beim ersten Auftreten wird sie zurückgehalten und eingereiht, ein Hintergrund-Timer stuft die Warteschlange gebündelt ein (Route von `criticalPush`, sonst `merging`); die Urteile liegen in `_sensitivity/verdicts.jsonl`, ohne Erinnerungstext, die Zeilen bleiben unberührt.
+- **Vom Host eingespielte Dateien:** `knowledge_update` übernimmt nichts Vertrauliches nach `memory/KNOWLEDGE.md` (auch Altbestand, nach Regeln), das Traumtagebuch `DREAMS.md` lässt einen vertraulichen Traum aus. Offene Fäden und Traum-Echo erscheinen nicht in Gruppen. Der Obsidian-Spiegel bleibt unverändert.
+- **`scripts/sensitivity-backfill.mjs`:** stuft den Bestand nach Regeln ein (Trockenlauf Standard; `--apply` nur bei gestopptem Gateway und mit Snapshot). Schätzung am 25.11.2026: main 610 von 13 694 aktiven Zeilen vertraulich, bernhardine 1 418 von 24 051, heisenberg 68 von 1 211.
+- **Package-Version 7.21.2.**
+
+## [7.21.1] — 2026-11-25
+
+**Der Recall behält sein Budget, und der Block wird schlanker.** Anlass: Am 24.11.2026 fiel der erste Recall nach einem Neustart zweimal ganz weg (09:44 und 22:29, „recall timed out without cache“), und Bernd fand im Block zu viele alte eigene Antworten, Dubletten und einen falschen Betriebsalarm. Das Gateway-Log zeigt in beiden Fällen einen Stall des Main-Threads (`main-thread stall: elapsedMs=9944` bzw. `18388`) genau im Fenster des Neo-Vorlaufs; die Zeile `embed=17474ms(timeout)` war also kein langsames Embedding, der 4-s-Timer konnte nicht feuern.
+
+Upgrade-Hinweise: **Der Cohere-Reranker nutzt standardmäßig `rerank-v5.0-fast` statt `rerank-v3.5`.** Rerank 5 wird nach Eingabe-Tokens abgerechnet, nicht mehr je Suche; wer v3.5 behalten will, setzt `reranker.model: "rerank-v3.5"`. Neue Schlüssel `recall.keywordFallback`, `recall.mergeTurnParts`, `recall.qualityWeighting.staleAssistant` und `runtime.recallPrewarm`; alle mit Standard an, keiner wird von Setup oder Installer geschrieben. Der Standard von `conversationReactivationRecall.timeoutMs` steigt von 50 auf 250 ms. Wer auf 7.21.0 zurückgeht, muss gesetzte neue Schlüssel vorher aus `openclaw.json` entfernen.
+
+### Geändert
+
+- **Cohere-Standard `rerank-v5.0-fast`** (`DEFAULT_COHERE_RERANK_MODEL`, Provider-Wizard, Dashboard-/Setup-Text, Schema-Beschreibung). Abrechnung nach Eingabe-Tokens statt je Suche (0,02 $ je 1 Mio. Tokens laut Cohere); `reranker.maxDocChars` begrenzt die Kosten jetzt direkt. Gemessen mit Bench-Schlüssel (LOCOMO Kat. 1–4, 431 Fragen; LME 100; Breite 30/100): Belegtreffer in den Top 30 LOCOMO 418 statt 414 von 429, LME 100 von 100 wie v3.5; der volle Lauf kostete 3,66 Mio. Tokens (etwa 0,07 $). Antwortqualität (DeepSeek-Antwort und -Jury, Produktionsdarstellung, gleiche Auto-Recall-Regeln): LOCOMO 74,7 % statt 74,2 % (+0,5 pp, KI −2,6 … +3,5), LME 94 % statt 91 % (+3 pp, KI −1 … +8), beides nicht signifikant. `reranker.model: "rerank-v3.5"` behält das alte Modell.
+- **Neo-Vorlauf mit festem Budget.** Höchstens `min(neo.recall.global.embedTimeoutMs, runtime.recallTimeoutMs / 4)` ab Beginn des Recalls (bei 12 000 ms: 3 000 ms). Danach entfallen globale Suche und Lanes; die Logzeile `recall prelude` nennt `budget=…ms` und `(exceeded)`.
+- **Schlüsselwort-/Jüngste-Einträge-Rückfall.** Der Auto-Recall wartet auf den Anfragevektor nur, bis ein Viertel des Budgets übrig ist (mindestens 1,5 s, höchstens 3 s; ein Achtel des Budgets, wenn der Vorlauf das Embedding schon als langsam gesehen hat). Kommt er nicht oder scheitert das Embedding, sucht `lib/recall-keyword-fallback.js` nach bis zu sechs Wörtern der Nachricht und nach den Einträgen der letzten 7 Tage, mit denselben Toren wie der Vektorweg (Lebenszyklus, ACL, Echo, Qualitätsgewicht). Der Block trägt `retrieval="keyword-recent-fallback"` und einen Hinweis an das Modell, das Ergebnis meldet `embedding-unavailable`. `recall.keywordFallback.enabled: false` schaltet ihn ab.
+- **Warmstart.** `runtime.recallPrewarm`: 20 s nach `gateway_start` je Chat-Agent ein lesender Warm-Recall (Embedding-Verbindung, Neo-Vektor-Cache, LanceDB-Handles), ohne Reranker, ohne Schreiben, ohne Recall-Cache-Eintrag.
+- **CRR-Zeitlimit 250 ms** statt 50 ms (`conversationReactivationRecall.timeoutMs`, begrenzt auf 10–2000 ms). Am 24.11. lief CRR 20-mal ins Limit.
+- **Alte Assistenten-Antworten sinken** (`recall.qualityWeighting.staleAssistant`, nur Auto-Recall). Ohne Inhaltsanker ab 14 Tagen × 0,8, ab 60 × 0,65, ab 180 × 0,55; informative Antworten (Zahl, URL, Bezeichner oder Zitat, ab 200 Zeichen) erst nach 60 Tagen × 0,85; Floskeln ohne Inhalt × 0,6. Nutzeraussagen altern nie. Gelöscht wird nichts.
+- **Ein Eintrag je Zug** (`recall.mergeTurnParts`, nur Auto-Recall). Einträge mit gleicher `sourceTurnId` und Sprecherrolle werden für den Prompt zusammengelegt. Der Neo-Block wird gegen alle gerenderten Erinnerungen geprüft, nicht nur gegen globale Treffer, und ein Neo-Eintrag, dessen Wörter zu mindestens 80 % in einer Erinnerung stehen, fällt weg. Messung (Recall-Cache, gleiche Pipeline-Ergebnisse, Regeln nachträglich): Auf LOCOMO ändern beide Regeln keinen einzigen Recall (nur Nutzer-Sprecher, keine geteilten Züge); auf LME ändern sie 5 von 100 Recalls, Antwortqualität 91 % statt 90 % (nicht signifikant). Unterschiede zwischen Läufen mit identischem Recall lagen bei ±2 pp (Rauschen des Antwortmodells).
+
+### Fixed
+
+- **`operational-risk="high"` bei Textzitaten.** Ein einzelnes „cron“ irgendwo im Text machte eine Erinnerung operativ und zugleich hochriskant (Bernds zitierter SOUL-Auszug mit der Tabellenzeile „Cron/Background“). Schwache Begriffe (cron, service, gateway, live, deploy …) zählen jetzt nur mit einem Zustands- oder Handlungswort oder einem zweiten schwachen Begriff im selben Satz; das Risiko wird nur aus diesen Sätzen bestimmt, „cron“ allein ist kein Hochrisiko-Wort mehr.
+- **`acl.user.missing_principal` bei Light-Träumen.** Der Light-Traum band sich auf dem Adapter-Pfad an die rohe `senderId` des Hooks (Scope `user`), der Recall gewährt Scope `user` aber nur einem bewiesenen Principal; in Telegram-DMs mit Thread (`thread_missing`) und in Gruppen fehlt der, die Träume blieben unsichtbar. Der Recall merkt sich jetzt bewiesene Principals je Zug (`adapter/openclaw/proved-turn-principals.js`, nur im Speicher, 30 min), und der Light-Traum desselben Zugs bindet sich nur dann an den Nutzer, sonst an den Workspace des Agenten. Bestehende Zeilen bleiben unverändert.
+- **Kein Python-Bytecode im Release-Tarball.** `plugin-release.yml` packte nach der Testsuite und nahm `scripts/telegramTts/__pycache__` mit (im 7.21.0-Tarball zwei Einträge). Tests laufen jetzt mit `PYTHONDONTWRITEBYTECODE=1`, Reste werden vor `npm pack` entfernt, ein Tarball mit Bytecode bricht den Lauf ab.
+- **Package-Version 7.21.1** in `package.json`, `package-lock.json`, `openclaw.plugin.json` und den beiden Versions-Tests.
+
+## [7.21.0] — 2026-11-24
+
+**Releases kommen jetzt von `main` (Engine/Adapter-Layout).** 7.21.0 ist das erste Release, das aus `main` gebaut wird: ein Tag `v7.21.0` auf dem Merge-Commit von `main`, ausgeliefert wie bisher über den gepinnten Release-Checkout und `scripts/verify-plugin-deploy.mjs`. Die getrennte Release-Linie (`release/*`, Tags bis `v7.20.10`, das alte Ein-Datei-`index.js`) ist abgeschafft; es gibt keine `port(<version>)`-Commits mehr. Das Plugin ist jetzt `adapter/openclaw/plugin.js` (Registrierung) über `engine/create-engine.js` (Aufbau), `index.js` bleibt Einstiegspunkt; alle Laufzeitdateien stehen in `DEPLOY_FILES`.
+
+Gegenüber 7.20.10 kommt die gesamte bisher nur auf `main` liegende Engine-Arbeit hinzu (Abschnitte unten): Engine-Verträge 1.5–1.16 (typisierte MemoryOps, Admin-Ops, Embedding-Probe/Serve, Status/Modelle, Link/Import/Unimport/Rebind), das Job-Ledger unter `{baseDbPath}/_jobs` (REM-Abschlüsse aus der Neo-`run-state.json` werden einmalig übernommen, die Datei behält eine `.migrated`-Kopie), vollständige Embedding-Identitäten pro Store (Stores ohne Metadaten bleiben legacy), begrenzte LanceDB-Fragment-Kompaktierung im Prozess (`runtime.lancedbCompaction`, standardmäßig an) und EmbeddingGemma 2 als lokaler Standard für neu angelegte Stores. Verhaltensänderungen aus M1b-1 (§7) gehen damit erstmals in Betrieb: unvollständige Job-Läufe werden bis zu zweimal wiederholt, abgebrochene/zeitüberschrittene Recalls und Recall-Fehler sind sichtbar, der Reranker bekommt ein einziges Budget-Signal.
+
+Upgrade-Hinweise: Das Config-Schema hat nur Schlüssel hinzubekommen, bestehende Konfigurationen bleiben gültig. Wer auf 7.20.10 zurückgeht, muss neu gesetzte Schlüssel (z. B. `runtime.lancedbCompaction`, `apiKeyRef`, `reranker.protocol`) vorher aus `openclaw.json` entfernen, weil das 7.20.10-Schema sie ablehnt.
+
 ### Hinzugefügt
 
 - **Engine-Vertrag 1.17.0 — `admin.reembedding.validate`.** Die Fassade reicht den vorhandenen Schritt des Koordinators durch: `engine.admin.reembedding.validate({ id })` prüft Quellversionen, die Ziel-Generation (`validateGeneration`) und die semantische Recall-Probe mit dem Zielprovider und setzt den Datensatz von `validating` auf `ready_to_switch`. Schlägt etwas fehl, lehnt der Aufruf mit dem Grund ab und der Datensatz bleibt `validating`; umgeschaltet wird nichts. Eine Quelle ohne Erinnerungen (Tabelle eines Agenten existiert, ist aber leer) hat nichts abzurufen: dort ist die Generationsprüfung die ganze Validierung, statt dass die Migration mit „requires at least one source memory“ scheitert. Damit kann ein Host mit eigenem Switch (der Harness) eine Migration abschließen, statt in `validating` stehen zu bleiben. `switch`/`rollback` der Engine bleiben unverändert. Test-Seam `testOptions.internals.reembeddingTargetProvider` (wie `internals.embeddings`): ein Stub-Zielprovider, damit eine Migration ohne Modell-Download läuft. Typ und Konformanz (`AdminOps.reembedding.validate`), Schema-`x-contract`, `docs/engine-api.md`. Tests: `tests/engine-reembedding-validate.test.js` (echter LanceDB-Store im Temp-Verzeichnis: Fassade → Koordinator, plan → apply → validate → `ready_to_switch`, fehlgeschlagene Probe und Recall-Fehltreffer bleiben `validating`, leere Quelle). Package-Version bleibt 7.18.4.
@@ -27,6 +297,7 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ### Geändert
 
+- **Package-Version 7.21.0.** `package.json`, `package-lock.json`, `openclaw.plugin.json`, die beiden Versions-Tests und README/AGENTS.md nennen 7.21.0. Bis 7.20.10 trug `main` die Version des jeweils letzten Release-Linien-Tags; ältere Einträge „Package-Version bleibt 7.18.4“ beschreiben ihren damaligen Stand.
 - **Empfehlung angeglichen: EmbeddingGemma 2 (q8) ist die erste Option in Provider-Wizard und Shell-Installer.** Der Owner hat EmbeddingGemma 2 zum einheitlichen lokalen Standard erklärt. Der Wizard listet sie als Option 1 mit dem Zusatz „empfohlen“, der Installer ist auf `gemma2` vorbelegt (keine Lizenzabfrage, daher auch nicht-interaktiv ohne Rückfall). Jina v5 Nano bleibt wählbar (Option 2, weiterhin mit CC-BY-NC-Hinweis und Zustimmung), danach OpenAI, E5 und Jina v3; keine Option außer EmbeddingGemma 2 trägt noch das Wort „empfohlen“. Die Nummern der Wizard-Optionen verschieben sich entsprechend (Auswahl intern über den Schlüssel der Option). i18n de/en, README und `docs/configuration.md` angepasst; Tests prüfen Reihenfolge und Empfehlung.
 
 ### Fixed
@@ -45,6 +316,17 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 - `lib/registry-lock.js`: the tombstone-registry lock now carries an ownership nonce. Release only removes a lock that still holds our nonce (rename-aside, no check-then-unlink race), and a live holder is no longer reaped after 10 s: stale = age > `staleMs` and (holder pid dead or age > 10 × `staleMs`).
 - Lock audit N1: the same ownership protocol now covers every other file lock that released by unconditional delete or reaped a live holder by age alone. `lib/registry-lock.js` exports `tryAcquireOwnedLock` (non-blocking, returns a handle whose `release()` only removes our own lock). `lib/job-lock.js` (cron jobs, config lock, post-turn drain), the knowledge-pending lock and the `knowledge_update` lock use it; a refused `knowledge_update` acquire no longer unlinks the other holder's lock in its `finally`. `lib/proactive-governor.js` releases and reclaims via rename-aside + re-check instead of check-then-unlink. The neo workspace write lock (`.neo-write.lock` directory) carries a nonce in `owner.json`, releases only its own lock, re-verifies a takeover on a moved-aside name, and no longer reaps a live holder before 10 × `NEO_LOCK_STALE_MS`.
 - N1 fix round: locks now record the holder's process incarnation (`procStart`: monotonic process start plus the Linux boot id). A lock carrying our own pid but an earlier incarnation — a containerised gateway restarted as PID 1 after a crash — counts as dead instead of alive until 10 × `staleMs` (neo: reaped at once). job-lock refuses a second acquire of a path this process still holds. A lock that vanishes between the failed create and the stale check is retried instead of reported held; on Windows, delete-pending `EPERM`/`EACCES`/`EBUSY` is retried twice after 25 ms. The neo put-back recreates the directory with `mkdir` and links `owner.json` into it, so it never replaces a fresh holder's empty lock directory. `knowledge_update` no longer retries a busy lock five times with backoff; a concurrent update is refused at once.
+
+### Ported from 7.20.3–7.20.10
+
+- **7.20.3** — The Semantic Lens index is written every night (`lib/semantic-lens-writer.js`, called at the end of `runSemanticDiscoveryBatches` in `engine/runtime/semantic-discovery.js`); it never had a writer. Scans return plain vectors only with `withVectors` (`engine/store/memory-db.js`); LanceDB returns an Arrow vector and the old `Array.isArray` check made the nightly discovery skip every row since June. The discovery budget counts searches only. The Lens hydration ACL of 7.20.3 was already on `main` (8e753189).
+- **7.20.4** — Split messages reach the prompt whole: `projectRecallEntry` passes `chunkGroupId` and `sourceTurnId`, the chunk group key is `chunkGroupId` only, and small-to-big replaces a part by its whole message after the rerank (`lib/recall-pipeline.js`, unchanged from the release).
+- **7.20.5** — List parts find their whole message: parts and wholes are compared through `comparableChunkText` (`lib/memory-chunking.js`), which applies the list-marker rule of `findStructuralParts`.
+- **7.20.6** — Entity edges across capture runs: `withGraphSignals` (`lib/memory-graph.js`) derives topics/entities from the stored text (they are not stored in LanceDB); derived topics do not count for emotional edges, and `buildEdgesForSession` keeps one row per id. The capture (`engine/capture/capture-turn.js`) asks `getRecentForGraph` for the text and drops the rows of the running capture from the existing set. `getRecentForGraph` (`engine/store/memory-db.js`) reads growing `createdAt` windows (7/30/180 days, then the older rest appended) without the vector column and keeps the newest rows. Without a reranker answer the recall orders by vector relevance (`relevanceFallbackOrder` in `lib/recall-pipeline.js`; the combined score breaks ties, graph-only hits are capped below the best vector relevance, a single candidate carries its relevance too). `parseTemporal` gets the recall's `now`. The automatic recall sets `canonicalOutsideLimit` in `autoRecallParams` (`engine/recall/recall-params.js`, also used by the warm-only path): canonical hits come on top of `maxPromptMemories` in `mergeNamespaceRecallResults`, `applyMergedRecallBudget` and the main-only multi-identity rerank cut (`engine/recall/namespace-recall.js`); `memory_recall`/`memory_search` keep their `limit` as the total.
+- **7.20.7** — The `<relevant-memories>` block (`lib/relevant-memory-context.js`) carries one fixed line after the recall safety preamble: relative time words inside a record refer to that record's created-at, not to today. LOCOMO bench, multi-hop + temporal: +3.0 pp (p = 0.019).
+- **7.20.8** — The recall filters by `createdAt` only for questions about the conversation time. `classifyTemporalQuery` (`lib/temporal-parser.js`, the release file) needs a relative phrase (today, yesterday, N days/hours ago, last week/month, weekday) with a conversation cue in the same clause ("was haben wir gestern besprochen", "what did I tell you last week"), no future signal there and a message of at most 1,500 characters; the window is widened by 2 h on both sides. Event time, calendar dates and "after the X" anchors no longer filter and start no anchor lookup (per namespace one embedding and one table read before the ACL check less, on the warm-only path too). Parser fixes: media envelopes, code, URLs, paths, `file:line`, UUIDs and hex runs are removed before parsing; "seit gestern" / "since last week" are durations; "last week of October 2026" is October; a four-digit number is a year only with a preposition or standing alone. `runRecallPipeline` (`lib/recall-pipeline.js`) takes `temporalFilterMode` (`"intent"` default, `"legacy"` = 7.20.7 for the bench, `"off"`; no config key), does not classify queries over 20,000 characters, falls back to the system time for an invalid `now` and recalls unfiltered when the classifier throws. A recognized phrase that does not filter is logged as `temporal phrase not used as filter (kind=…, reason=…, inWindow k/n)` without query text (two different phrases at the cue: `reason=ambiguous-time`); a hard filter appends `kind=…` to the existing log lines. The 7.12.41 safety net decides over all namespaces: `mergeNamespaceRecallResults` drops the rows outside the window from namespaces it kept unfiltered when a namespace that filtered still has rows inside it; `runMergedNamespaceRecall` (`engine/recall/namespace-recall.js`) passes its logger. Main only: with several embedding identities that decision is computed once over all namespaces (`namespaceTemporalFilterHit`) and handed to every per-identity merge (`temporalInWindow`), so the net covers the union there as well; the rows those merges remove (`temporalRejected`) go into the decision trace of the final merge (stage `temporal-filter`).
+- **7.20.9** — The Neo prelude keeps the candidate vectors in memory: `searchNeoCandidatesGlobal` (`lib/neo-arch.js`, the release file) caches them per vector file (device, inode, birth time) with a hit only when offset and length match the current `vector-index.json`, reads misses sorted by offset in blocks of up to 16 MiB, compares four cached vectors with the disk when the file's size or times change, evicts only entries the last 4 searches did not use (the rest is read without caching) and keys the vector index cache on the inode. Dot products run four candidates at a time with bit-identical scores. `PLUR1BUS_NEO_VECTOR_CACHE_MAX_BYTES` (default 512 MiB per process, `0` = the 7.20.8 read path); `neoVectorCacheStats()` and `resetNeoVectorCache()` are exported. `runNeoGlobalSearch` (`engine/create-engine.js`) logs the counters at debug level as `plur1bus-neo: global vector cache …` and the capacity warning once per process.
+- **7.20.10** — Auto-recall without echoes, dated state, clean embeddings; nothing is deleted or archived. The release files are `lib/query-echo.js`, `lib/recall-quality.js`, `lib/embedding-text.js`, `scripts/reembed-clean.mjs` and the `lib/` hunks (`recall-pipeline.js`, `neo-arch.js`, `categorize.js`, `runtime-scheduler.js`, `temporal-provenance.js`, `relevant-memory-context.js`, writers that re-embed). (1) Echoes: `createAutoRecallPolicy`/`applyAutoRecallPolicy` leave out memories that only repeat the prompt and memories of the running conversation still in context (same `sessionKey`, created after the last `compactionSummary`, else within 6 h, never before the oldest message in context); CRR and the semantic lens do not bring them back; Neo routes with `excludeQueryEcho` and `sessionEcho` (new turns and candidates carry `origin.sessionKey`). (2) Quality weight (auto-recall only, `recall.qualityWeighting`, floor 0.35): final score = score after rerank × weight, `weightedScore` drives the namespace merge; trace stages `query-echo`, `session-echo`, `quality-weight`. (3) Neo: no `[visible …]` placeholder lines (`stripNeoHiddenPlaceholders`, also in the corpus snippet), lanes only by category (`NEO_AUTO_RECALL_LANES`, `strictLanes`, `neo.recall.maxReflections` default 4, optional `neo.recall.laneMinRelevance`), no behavior cards in the auto-recall, one slot per near-duplicate group filled with the newest member, re-routing after the dedupe, which compares only against the LanceDB records actually rendered (`collectRenderedMemoryIds`). (4) State dating: "[Stand DD.MM.YYYY]" after a state marker in the Neo and LanceDB block (`recall.volatileStateAnnotation`). (5) Capture: categories without non-durable phrases, pure questions are `conversation`/`open_question`, Unicode word boundaries in the Neo rules; subagent, helper and inter-session turns are tagged in `origin` (`CAPTURE_ORIGINS`, Neo `origin.sourceKind`) without filtering or a status change; content-free host envelopes are not captured. (6) Store raw, embed clean (`embedding.cleanText`, column `embeddingTextMode`): new rows embed a cleaned copy, re-embedding writers follow the row's mode, `scripts/reembed-clean.mjs` re-embeds the stock (dry-run default, `--apply` with the gateway stopped and a snapshot). (7) Cohere: v2 request without `return_documents`, each document cut to `reranker.maxDocChars` (default 1400). On main: the capture is `engine/capture/capture-turn.js`, both `memory_store` paths are `storeMemoryFromToolParams` (`engine/create-engine.js`) and `engine/tools/memory-tools.js`, the columns are in `engine/store/memory-db.js`, the policy options come from `autoRecallPolicyOptionsFor` and `autoRecallParams` (`engine/recall/recall-params.js`, `embeddingQuery` too), the lane options from `readNeoPrelude` (`engine/recall/neo-prelude.js`), the rest from `engine/recall/assemble-prompt-context.js`; the warm-only path passes the same embedding text, lane options and policy so it warms the entries the real recall reads. The Cohere preset of the remote reranker (`lib/providers/reranker-cohere.js`) cuts the documents and drops `return_documents` through a new `buildRequestBody` hook of `RemoteRerankerProvider`; other remote presets keep their request, and `reranker.maxDocChars` is normalized for `provider: "cohere"` only. `/share` re-embeds a clean row's cleaned text in the target identity too. The config keys are in `engine/config/engine-config.schema.json` (manifest regenerated). `scripts/reembed-clean.mjs` checks "inside the OpenClaw home" and "snapshot under `.snapshots`" with `path.relative` instead of a `/` prefix, so the production-path guard also holds on Windows (main CI runs there). Main only: with several embedding identities the identity query vectors come from `embeddingQuery`; the fused list drops the per-identity `weightedScore` (the RRF ranks already carry the weight), and after the multi-identity rerank the weight is applied to the rerank score as on the single-identity path. Upgrade notes: the new columns `sessionKey` and `embeddingTextMode` are added on the first start; afterwards older plugin versions cannot append to that table, so roll back only together with a snapshot. The new config keys (`reranker.maxDocChars`, `embedding.cleanText`, `recall.qualityWeighting`, `recall.volatileStateAnnotation`, `neo.recall.maxReflections`, `neo.recall.laneMinRelevance`) are unknown to 7.20.9 and older, whose schema then rejects the plugin config: set them only after the upgrade and remove them from `openclaw.json` before rolling back. None has a schema default, so setup and installer do not write them.
 
 ### Ported from 7.18.21–7.20.2
 
@@ -3385,7 +3667,7 @@ Stapeln folgen als eigene Schritte, in dieser Reihenfolge.
 ### Geändert
 
 - **Jina v5 Text Nano ist die Vorgabe bei Neuinstallation.** Nach dem
-  Labortest (README, „Choosing embedding and reranking models“) bieten
+  [Labortest](docs/release-history.md#choosing-embedding-and-reranking-models) bieten
   Provider-Wizard und Shell-Installer `jinaai/jina-embeddings-v5-text-nano-retrieval`
   als Option 1 und Vorgabe an; OpenAI ist Option 2, E5 der schlüssellose
   Notnagel, Jina v3 bleibt für Bestandsinstallationen wählbar. Der Wizard
@@ -3442,14 +3724,14 @@ Stapeln folgen als eigene Schritte, in dieser Reihenfolge.
   Shell-Installer bieten `woxpas-ai/bge-reranker-v2-m3-onnx` als Option 1 und
   Vorgabe an, Cohere ist Option 2, Jina v2 bleibt unter den erweiterten
   Optionen. Die Auswahl läuft über den Schlüssel der Option, nicht über die
-  Position. Begründung in der README unter „Choosing embedding and reranking
-  models“: Auf den mehrsprachigen Benchmarks, die für Memory-Karten zählen,
+  Position. Die [Modellvergleiche](docs/release-history.md#choosing-embedding-and-reranking-models)
+  zeigen den Grund. Auf den mehrsprachigen Benchmarks, die für Memory-Karten zählen,
   liegt BGE vorn oder gleichauf (MIRACL 69,32 gegen 63,65) und braucht keine
   Lizenzzustimmung. Für bestehende Konfigurationen ändert sich nichts, der
   Laufzeit-Default war schon BGE.
 - **Doku nachgezogen.** `docs/configuration.md` zeigt BGE als Vorgabe und Jina
   v2 mit BGE-Fallback als Alternative; die Kompatibilitätstabelle nennt die
-  Rollen entsprechend. Die README-Gegenüberstellung nennt außerdem die
+  Rollen entsprechend. Die Gegenüberstellung nennt außerdem die
   empfohlene Embedding-Dimension für Jina v3 (1024, sparsam 512).
 
 ## [7.9.2] — 2026-09-05

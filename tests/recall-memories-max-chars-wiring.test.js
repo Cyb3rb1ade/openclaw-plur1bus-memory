@@ -11,7 +11,7 @@ import { readRuntimeSources } from "./helpers/runtime-sources.js";
 describe("recall.memoriesMaxChars", () => {
   it("wird im Recall als maxTotalChars an formatRelevantMemoriesContext gereicht", () => {
     const source = readRuntimeSources().engine.assemblePromptContext;
-    const call = source.slice(source.indexOf("const memoriesContext = formatRelevantMemoriesContext(promptItems, {"));
+    const call = source.slice(source.indexOf("const memoryFormatOptions = {"));
     assert.match(call.slice(0, 600), /maxTotalChars: recallCfg\.memoriesMaxChars \?\? 12_000/);
   });
 
