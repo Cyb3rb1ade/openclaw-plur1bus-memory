@@ -11,6 +11,10 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 - **Engine-Vertrag 1.17.0 — `admin.reembedding.validate`.** Die Fassade reicht den vorhandenen Schritt des Koordinators durch: `engine.admin.reembedding.validate({ id })` prüft Quellversionen, die Ziel-Generation (`validateGeneration`) und die semantische Recall-Probe mit dem Zielprovider und setzt den Datensatz von `validating` auf `ready_to_switch`. Schlägt etwas fehl, lehnt der Aufruf mit dem Grund ab und der Datensatz bleibt `validating`; umgeschaltet wird nichts. Eine Quelle ohne Erinnerungen (Tabelle eines Agenten existiert, ist aber leer) hat nichts abzurufen: dort ist die Generationsprüfung die ganze Validierung, statt dass die Migration mit „requires at least one source memory“ scheitert. Damit kann ein Host mit eigenem Switch (der Harness) eine Migration abschließen, statt in `validating` stehen zu bleiben. `switch`/`rollback` der Engine bleiben unverändert. Test-Seam `testOptions.internals.reembeddingTargetProvider` (wie `internals.embeddings`): ein Stub-Zielprovider, damit eine Migration ohne Modell-Download läuft. Typ und Konformanz (`AdminOps.reembedding.validate`), Schema-`x-contract`, `docs/engine-api.md`. Tests: `tests/engine-reembedding-validate.test.js` (echter LanceDB-Store im Temp-Verzeichnis: Fassade → Koordinator, plan → apply → validate → `ready_to_switch`, fehlgeschlagene Probe und Recall-Fehltreffer bleiben `validating`, leere Quelle). Package-Version bleibt 7.18.4.
 
+### Geändert
+
+- Eine Re-Embedding-Migration, deren Quelltabellen alle leer sind, besteht die Validierung jetzt über den Generationscheck, statt mit „requires at least one source memory“ abzubrechen; das gilt auch für OpenClaws eigenen Ablauf.
+
 ## [7.21.20] — 2026-12-03
 
 ### Sicherheit
