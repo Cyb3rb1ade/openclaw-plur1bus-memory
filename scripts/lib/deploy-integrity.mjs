@@ -57,6 +57,7 @@ export const DEPLOY_FILES = [
   "engine/capture/capture-turn.js",
   "engine/capture/light-dream-identity.js",
   "engine/capture/post-turn-work.js",
+  "engine/capture/reminder-capture.js",
   "engine/capture/turn-replay-guard.js",
   "engine/checkpoint/checkpoint-store.js",
   "engine/commands/command-helpers.js",
@@ -397,11 +398,13 @@ export const DEPLOY_FILES = [
   "lib/jobs/skill-miner/benefit-backfill.js",
   "lib/metrics.js",
   // ── reminders / nudges ────────────────────────────────────────────────────
+  "lib/reminder-decider.js",
   "lib/reminder-delivery.js",
   "lib/reminder-extraction.js",
   "lib/reminder-nudge.js",
   "lib/reminder-parser.js",
   "lib/reminder-pending.js",
+  "lib/reminder-relative.js",
   "lib/reminder-store.js",
   "lib/reminder-visibility.js",
   // ── security / ACL / i18n ─────────────────────────────────────────────────

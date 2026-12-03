@@ -1536,11 +1536,29 @@ sicher; sonstige Hook- und Feature-Entscheidungen bleiben erhalten.
 
 ## Reminder
 
-Mit `reminders.autoExtract` erfasst das Plugin Zeitangaben aus der
-eingehenden Nutzernachricht und speichert den Ursprungssatz als Reminder.
-Gruppen, Kanäle sowie Cron-, Heartbeat- und andere interne Läufe sind von der
-Erfassung ausgeschlossen. Die Zeile erhält den Sitzungsschlüssel und den
-Absender-Principal, sofern der Host ihn für diesen Zug nachweist.
+Die automatische Erfassung prüft mit Jev bis zu sechs aufeinanderfolgende
+Nutzernachrichten im Direktchat. Ohne OpenClaw-Metadaten wird nur die
+eingehende Nachricht geprüft. Gruppen, Kanäle, Bots, Befehle und interne Läufe
+sind ausgeschlossen. Nur ein bestätigtes Jev-Urteil mit Termin erzeugt einen
+Reminder. Die Zeile erhält den Sitzungsschlüssel und den Absender-Principal,
+sofern der Host ihn für diesen Zug nachweist.
+`reminders.autoExtract: false` schaltet die automatische Erfassung ab.
+
+| Einstellung | Verhalten |
+|---|---|
+| `reminders.decider` | `auto` (Vorgabe) und `jev` nutzen Jev mit auflösbarem Schlüssel. Bei fehlendem Schlüssel oder einem Anfragefehler prüft der Regex-Parser die eingehende Nachricht. `parser` nutzt diesen Pfad direkt. |
+| `reminders.jev.apiKey` | Jev-Schlüssel als Klarwert oder vom Host aufgelöster SecretRef. |
+| `reminders.jev.apiKeyEnv` | Umgebungsvariable für den Schlüssel. Vorgabe ist `TYPESAFE_API_KEY`. |
+| `reminders.jev.model` | Vorgabe ist `jev-latest`. |
+| `reminders.jev.timeoutMs` | Zeitlimit je Jev-Anfrage in Millisekunden. Vorgabe sind 3.000 ms. |
+| `reminders.jev.yesThreshold`, `noThreshold` | Grenzen für ein positives bzw. negatives Urteil. Vorgaben sind 0,7 und 0,3. Liegt die untere Grenze über der oberen, gelten beide Vorgaben. |
+| `reminders.skipWhenAgentScheduled` | Bei `true` (Vorgabe) hat ein Automationsaufruf des Agenten im selben Lauf Vorrang. |
+
+Termine beziehen sich auf den Zeitstempel der Nachricht. Für Kalenderangaben
+gilt `timezone` aus der Plugin-Konfiguration, sonst die lokale Zeitzone des
+Servers. Jev erhält den Nachrichtentext und begrenzte Ausschnitte der vorherigen
+Nutzer- und Assistant-Nachricht. Zur Deduplizierung speichert das Plugin je Agent
+bis zu 2.000 Nachrichten-Hashes für höchstens 30 Tage.
 
 Fällige Reminder erscheinen im Prompt des nächsten Nutzerzugs im
 Ursprungsgespräch. Das gilt auch im Wartungspfad bei abgeschaltetem Auto-Recall.

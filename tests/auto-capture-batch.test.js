@@ -595,4 +595,43 @@ describe("auto-capture uses embedBatch when available", () => {
     assert.deepEqual(secondResults, [{ ok: true, background: false }],
       "the next capture should return exactly one successful result after reminder settlement");
   });
+
+  it("captures a short accepted reminder offer through agent_end only once", async (t) => {
+    const pluginModule = await loadFreshPluginModule();
+    const saved = [];
+    const requests = [];
+    t.mock.method(LocalTransformersEmbeddingProvider.prototype, "embedQuery", async () => makeVector());
+    t.mock.method(pluginModule.MemoryDB.prototype, "store", async (row) => {
+      saved.push(row);
+    });
+    t.mock.method(globalThis, "fetch", async (_url, init) => {
+      const { state, questions } = JSON.parse(init.body);
+      requests.push(JSON.parse(state));
+      const answers = Object.fromEntries(Object.keys(questions).map((id) => {
+        if (questions[id].type === "noul") return [id, { type: "noul", noul: id === "plan" ? 0 : 0.9 }];
+        const choice = id === "source" ? "offer_delay" : "none";
+        return [id, { type: "choice", choice, confidence: 1, probabilities: { [choice]: 1 } }];
+      }));
+      return Response.json({ answers });
+    });
+    const api = trackApi(t, makeMockApi(basePath, { reminders: { jev: { apiKey: "fixture-key" } } }));
+    pluginModule.default.register(api, CLASSIFIED_HOST);
+    const timestamp = Date.parse("2026-04-04T08:13:52.375Z");
+    const agentId = "short-reminder-agent";
+    const sessionKey = `agent:${agentId}:telegram:default:direct:42`;
+    const ctx = { agentId, workspaceDir: basePath, sessionKey };
+    const event = {
+      success: true, turnId: "short-reminder-turn", sessionKey,
+      messages: [{ role: "assistant", content: "In two hours?" }, { role: "user", content: "Yes!", timestamp }],
+    };
+    await api.emit("agent_end", event, ctx, { provedUserPrincipal: "telegram:default:42" });
+    await api.emit("agent_end", structuredClone(event), ctx, { provedUserPrincipal: "telegram:default:42" });
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0].previous_assistant_message, "In two hours?");
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].memoryKind, "reminder");
+    assert.equal(saved[0].remindAt, timestamp + 2 * 60 * 60_000);
+    assert.equal(saved[0].sessionKey, sessionKey);
+    assert.equal(saved[0].ownerUserId, "telegram:default:42");
+  });
 });

@@ -67,6 +67,10 @@
           "expected": "string"
         },
         {
+          "path": "reminders.jev.apiKey",
+          "expected": "string"
+        },
+        {
           "path": "captureChunkingJev.apiKey",
           "expected": "string"
         },
@@ -121,6 +125,12 @@
       "sensitive": true,
       "advanced": true,
       "help": "Webhook for reminder delivery; may carry a token. Plain value only, no SecretRef."
+    },
+    "reminders.jev.apiKey": {
+      "label": "Reminder Jev API Key",
+      "sensitive": true,
+      "advanced": true,
+      "help": "Optional TypeSafe credential for reminder detection. A nonempty key overrides apiKeyEnv."
     },
     "captureChunkingJev.apiKey": {
       "label": "Jev API Key",
@@ -763,9 +773,52 @@
           },
           "webhookUrl": {
             "type": "string"
+          },
+          "decider": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "jev",
+              "parser"
+            ],
+            "description": "Select Jev when a credential is available, or use the relative-time parser."
+          },
+          "jev": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "apiKey": {
+                "$ref": "#/$defs/secretInput"
+              },
+              "apiKeyEnv": {
+                "type": "string"
+              },
+              "model": {
+                "type": "string"
+              },
+              "timeoutMs": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 2147483647
+              },
+              "yesThreshold": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "noThreshold": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              }
+            }
+          },
+          "skipWhenAgentScheduled": {
+            "type": "boolean",
+            "default": true
           }
         },
-        "description": "How due reminders are delivered: kept pending for the host to pick up, posted to a webhook, or handed to a host callback."
+        "description": "Detect reminders in user turns and configure how due reminders are delivered."
       },
       "neo": {
         "type": "object",

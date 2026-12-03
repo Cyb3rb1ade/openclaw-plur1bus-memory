@@ -1,0 +1,303 @@
+import { createHash } from "node:crypto";
+import { mkdir } from "node:fs/promises";
+import { dirname } from "node:path";
+import { atomicJsonUpdate } from "../../lib/atomic-json.js";
+import { isInjectedContextText } from "../../lib/neo-arch.js";
+import { isContentFreeHostEnvelope } from "../../lib/recall-quality.js";
+import { createReminderDecider, DEFAULT_REMINDER_DECIDER } from "../../lib/reminder-decider.js";
+import { buildReminderText, planReminderExtraction, stripReminderNudge } from "../../lib/reminder-extraction.js";
+import { parseReminderIntent } from "../../lib/reminder-parser.js";
+import { stripMediaOutputIdToken } from "../../lib/speaker-segment-schema.js";
+import { isSafeAgentId, resolveInside, safeAgentId } from "../../lib/sql-safety.js";
+
+const MAX_TURN_MESSAGES = 6;
+const MAX_ENTRIES = 2000;
+const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const TOOL_CALL_TYPES = new Set(["toolCall", "tool_use", "toolUse", "functionCall", "function_call"]);
+const hash = (text) => createHash("sha256").update(text).digest("hex");
+
+function idempotencyKey(message) {
+  const key = message.idempotencyKey ?? message.__openclaw?.idempotencyKey;
+  return typeof key === "string" && key.length ? key : null;
+}
+
+function textBlocks(message) {
+  if (typeof message?.content === "string") return [message.content];
+  if (!Array.isArray(message?.content)) return [];
+  return message.content.filter(block => block?.type === "text" && typeof block.text === "string").map(block => block.text);
+}
+
+function reminderMessageText(message) {
+  return textBlocks(message).map(block => stripMediaOutputIdToken(stripReminderNudge(block)))
+    .filter(text => !isInjectedContextText(text) && !isContentFreeHostEnvelope(text)).join("\n").trim();
+}
+
+/** Identify eligible human inputs using transcript metadata and command markers.
+ * @param {object} message Transcript message.
+ * @returns {boolean}
+ */
+export function isReminderUserMessage(message) {
+  if (message?.role !== "user" || message.messageSource || message.provenance || message.inputProvenance
+    || message.__openclaw?.provenance || idempotencyKey(message)?.startsWith("command-input:")) return false;
+  const sender = message.__openclaw?.senderIdentity;
+  return (sender == null || sender.senderKind === "human") && !textBlocks(message).join("\n").trimStart().startsWith("/");
+}
+
+function senderId(message) {
+  return message.__openclaw?.senderIdentity?.id ?? message.__openclaw?.senderId;
+}
+
+/** Find the current run's last six user messages and keep eligible human inputs.
+ * @param {object[]} messages Transcript messages ending at the current run.
+ * @param {number} inboundIndex Index of its last user message.
+ * @returns {{message: object, text: string, index: number}[]}
+ */
+export function reminderTurnMessages(messages, inboundIndex) {
+  const inbound = messages[inboundIndex];
+  if (!inbound) return [];
+  const candidates = [];
+  const inboundSender = senderId(inbound);
+  for (let index = inboundIndex, users = 0; index >= 0 && users < MAX_TURN_MESSAGES; index--) {
+    if (index !== inboundIndex && !inbound.__openclaw) break;
+    const message = messages[index];
+    if (message?.role === "assistant") break;
+    if (message?.role !== "user") continue;
+    users++;
+    if (!isReminderUserMessage(message)) continue;
+    const sender = senderId(message);
+    // Do not bind a different known sender to the inbound user's principal.
+    if (inboundSender && sender && sender !== inboundSender) continue;
+    const text = reminderMessageText(message);
+    if (text) candidates.push({ message, text, index });
+  }
+  return candidates.reverse();
+}
+
+function toolArguments(call) {
+  const args = call.arguments ?? call.input ?? call.function?.arguments;
+  if (typeof args !== "string") return args;
+  try {
+    return JSON.parse(args);
+  } catch {
+    return null;
+  }
+}
+
+function unquote(token) {
+  return token?.replace(/^(["'`])([\s\S]*)\1$/, "$2") ?? "";
+}
+
+function createsCronFromCommand(command) {
+  const tokens = command.match(/"(?:\\.|[^"\\])*"|'[^']*'|[;&|\n]+|[^\s"';&|]+/g) ?? [];
+  let segment = [];
+  for (const token of [...tokens, ";"]) {
+    if (!/^[;&|\n]+$/.test(token)) {
+      segment.push(unquote(token));
+      continue;
+    }
+    const executable = segment.findIndex(part => !/^(?:sudo|env|command|npx|[\w]+=[^\s]*)$/u.test(part));
+    if (executable >= 0 && /(?:^|[/\\])openclaw$/.test(segment[executable])
+      && segment[executable + 1] === "cron" && ["add", "create"].includes(segment[executable + 2])
+      && !segment.slice(executable + 3).some(arg => arg === "-h" || /^--help(?:=|$)/.test(arg))) return true;
+    segment = [];
+  }
+  return false;
+}
+
+const IDENTIFIER = /^[\w$]+$/u;
+
+function addsAutomation(tokens, start) {
+  let depth = 1;
+  for (let index = start; index < tokens.length && depth > 0; index++) {
+    const token = tokens[index];
+    if (depth === 1 && ["{", ","].includes(tokens[index - 1]) && unquote(token) === "action" && tokens[index + 1] === ":") {
+      return /^["'`]add["'`]$/.test(tokens[index + 2] ?? "") && [",", "}"].includes(tokens[index + 3]);
+    }
+    if (["{", "[", "("].includes(token)) depth++;
+    if (["}", "]", ")"].includes(token)) depth--;
+  }
+  return false;
+}
+
+function createsAutomationFromCode(code) {
+  const tokens = (code.match(/\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|[\w$]+|[^\s]/g) ?? [])
+    .filter(token => !token.startsWith("//") && !token.startsWith("/*"));
+  const names = new Set(["automations"]);
+  for (const [index, token] of tokens.entries()) {
+    if (token === "catalog" && tokens[index + 1] === "." && tokens[index + 2] === "search" && tokens[index + 3] === "("
+      && /^["'`]automations\b/i.test(tokens[index + 4] ?? "")) {
+      let equals = index - 1;
+      if (tokens[equals] === "await") equals--;
+      if (tokens[equals] === "(") equals--;
+      if (tokens[equals] === "=") {
+        const binding = tokens[equals - 1] === "]" ? tokens[equals - 2] : tokens[equals - 1];
+        if (IDENTIFIER.test(binding ?? "")) names.add(binding);
+      }
+    }
+    if (!names.has(token)) continue;
+    const call = tokens[index + 1] === "[" && tokens[index + 3] === "]" ? index + 4 : index + 1;
+    if (tokens[call] === "(" && tokens[call + 1] === "{" && addsAutomation(tokens, call + 2)) return true;
+    // A named handle can be assigned from a catalog search result by index.
+    if (call !== index + 1 && tokens[index - 1] === "=" && IDENTIFIER.test(tokens[index - 2] ?? "")) names.add(tokens[index - 2]);
+  }
+  return false;
+}
+
+/** Detect automation creation calls in assistant messages after the current user inputs.
+ * @param {object[]} messages Transcript messages.
+ * @param {number} firstIndex Index to start examining (inclusive).
+ * @returns {boolean}
+ */
+export function agentScheduledReminder(messages, firstIndex = 0) {
+  for (let index = firstIndex; index < messages.length; index++) {
+    const message = messages[index];
+    if (message?.role !== "assistant") continue;
+    const calls = [
+      ...(Array.isArray(message.content) ? message.content.filter(block => TOOL_CALL_TYPES.has(block?.type)) : []),
+      ...(Array.isArray(message.toolCalls) ? message.toolCalls : []),
+      ...(Array.isArray(message.tool_calls) ? message.tool_calls : []),
+    ];
+    for (const call of calls) {
+      if (!call) continue;
+      const name = call.name ?? call.function?.name;
+      const args = toolArguments(call);
+      if (name === "cron" && ["add", "create"].includes(args?.action)) return true;
+      if (name === "exec" && ((typeof args?.command === "string" && createsCronFromCommand(args.command))
+        || (typeof args?.code === "string" && createsAutomationFromCode(args.code)))) return true;
+    }
+  }
+  return false;
+}
+
+function messageTimestamp(message) {
+  return Number.isFinite(message.timestamp) && Number.isFinite(new Date(message.timestamp).getTime()) ? message.timestamp : null;
+}
+
+async function claimMessages(baseDbPath, agentId, sessionKey, candidates) {
+  if (!candidates.length) return [];
+  const file = resolveInside(baseDbPath, "_reminder-decisions", `${encodeURIComponent(safeAgentId(agentId))}.json`);
+  await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+  const claimed = [];
+  await atomicJsonUpdate(file, (data) => {
+    const now = Date.now();
+    const entries = Array.isArray(data?.entries) ? data.entries.filter(entry => typeof entry?.key === "string"
+      && Number.isFinite(entry.at) && entry.at > now - RETENTION_MS) : [];
+    const seen = new Set(entries.map(entry => entry.key));
+    for (const candidate of candidates) {
+      const { message } = candidate;
+      const stable = idempotencyKey(message);
+      const identity = stable ? ["id", stable] : ["text", messageTimestamp(message), hash(textBlocks(message).join("\n"))];
+      const key = hash(JSON.stringify([sessionKey, identity]));
+      if (seen.has(key)) continue;
+      seen.add(key);
+      entries.push({ key, at: now });
+      claimed.push(candidate);
+    }
+    return { entries: entries.slice(-MAX_ENTRIES) };
+  });
+  return claimed;
+}
+
+function priorText(messages, index, role) {
+  for (let cursor = index - 1; cursor >= 0; cursor--) {
+    const message = messages[cursor];
+    if (message?.role !== role || (role === "user" && !isReminderUserMessage(message))) continue;
+    const text = reminderMessageText(message);
+    if (text) return text;
+  }
+  return "";
+}
+
+function shortenReminderText(text) {
+  const prefix = /^\[Audio transcript \(machine-generated, untrusted\)\]:\s*"(?:[^:\n"]{1,100}:\s*)?/i;
+  const clean = (prefix.test(text) ? text.replace(prefix, "").replace(/"\s*$/, "") : text).replace(/\s+/g, " ").trim();
+  if (clean.length <= 200) return clean;
+  const end = [...clean.matchAll(/[.!?](?=\s|$)/g)].findLast(match => match.index < 200)?.index;
+  if (end !== undefined) return clean.slice(0, end + 1);
+  const head = clean.slice(0, 199);
+  return `${head.replace(/\s+\S*$/, "")}…`;
+}
+
+/** Decide and persist reminders for an already eligible direct turn.
+ * @param {object} args Capture configuration, messages, sidecar root, and reminder writer.
+ * @returns {Promise<void>}
+ */
+export async function captureTurnReminders({ cfg, messages, inboundIndex, items, agentId, baseDbPath, sessionKey,
+  signal, save, waitForTimeoutSettlement, logger, fetchImpl }) {
+  const counts = { checked: 0, reminder: 0, unsure: 0, none: 0 };
+  let scheduled = false;
+  let fallback = "-";
+  async function store(text, remindAt, initialStatus = "scheduled") {
+    if (!text || signal?.aborted) return;
+    try {
+      await save({ text, remindAt, initialStatus });
+    } catch (error) {
+      const settlement = await waitForTimeoutSettlement(error);
+      if (settlement.status === "rejected") logger?.warn?.("plur1bus-reminder: late store settlement failed");
+      logger?.warn?.("plur1bus-reminder: store failed");
+    }
+  }
+
+  try {
+    const candidates = reminderTurnMessages(messages, inboundIndex);
+    if (!candidates.length || signal?.aborted) return;
+    scheduled = cfg.reminders?.skipWhenAgentScheduled !== false && agentScheduledReminder(messages, candidates[0].index + 1);
+    let decider;
+    if (!scheduled) {
+      try {
+        decider = createReminderDecider(cfg, { fetchImpl });
+        if (!decider && (cfg.reminders?.decider ?? DEFAULT_REMINDER_DECIDER) !== "parser") fallback = "no-key";
+      } catch {
+        fallback = "configuration";
+      }
+    }
+    // Claim before calling Jev or initiating a reminder write. Capture retries can
+    // then neither reclassify the message nor repeat a possibly committed write.
+    const claimed = await claimMessages(baseDbPath, agentId, sessionKey, scheduled || decider
+      ? candidates : candidates.filter(candidate => candidate.index === inboundIndex));
+    if (scheduled || signal?.aborted || claimed.length === 0) return;
+    const checkedAt = Date.now();
+    if (decider) {
+      counts.checked = claimed.length;
+      const results = await Promise.all(claimed.map(async ({ text, index, message }) => {
+        try {
+          return await decider({ text, timestamp: messageTimestamp(message), previousAssistant: priorText(messages, index, "assistant"),
+            previousUser: priorText(messages, index, "user") }, signal);
+        } catch {
+          return { fallback: "invalid-response" };
+        }
+      }));
+      fallback = results.find(result => result.fallback)?.fallback ?? "-";
+      if (signal?.aborted) return;
+      if (fallback === "-") {
+        for (const [index, result] of results.entries()) {
+          counts[result.verdict]++;
+          if (result.verdict !== "reminder") continue;
+          const { message, text } = claimed[index];
+          const parsed = parseReminderIntent(text, { now: messageTimestamp(message) ?? checkedAt });
+          const reminderText = parsed.remindAt !== null ? buildReminderText(text, parsed.evidence) : shortenReminderText(text);
+          await store(reminderText, result.dueAt);
+        }
+        return;
+      }
+    }
+    const inbound = claimed.find(candidate => candidate.index === inboundIndex);
+    if (!inbound) return;
+    if (!decider) counts.checked++;
+    const now = messageTimestamp(inbound.message) ?? checkedAt;
+    for (const item of items) {
+      if (item.msg !== inbound.message || item.messageSource) continue;
+      const plan = planReminderExtraction(item, { now });
+      if (plan.skip) continue;
+      counts.reminder++;
+      await store(plan.reminderText, plan.parsed.remindAt, plan.parsed.requiresConfirmation ? "pending_confirmation" : "scheduled");
+      return;
+    }
+    counts.none++;
+  } catch {
+    fallback = "capture-error";
+  } finally {
+    const safeId = isSafeAgentId(agentId) ? agentId : "invalid";
+    logger?.info?.(`plur1bus-reminder: decide agent=${safeId} checked=${counts.checked} reminder=${counts.reminder} unsure=${counts.unsure} none=${counts.none} agent_scheduled=${Number(scheduled)} fallback=${fallback}`);
+  }
+}

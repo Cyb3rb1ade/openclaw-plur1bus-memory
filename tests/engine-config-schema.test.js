@@ -3,7 +3,7 @@
  * the host-neutral config schema (manifest configSchema plus readAt, x-tier and
  * x-sensitive), and its loader. The owner's E5-R24 ruling adds the four
  * `*.headers` maps and reminders.webhookUrl to x-sensitive (masking) but not to
- * the secret inputs, which stay the eight `$ref secretInput` nodes.
+ * the secret inputs, which are declared by `$ref secretInput` nodes.
  *
  * Ruling E5-R3 (preflight R1): reembedding.activeGeneration stays readAt
  * "construction" — it picks the store layout at createEngine — so livePaths() is
@@ -12,6 +12,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { DEFAULT_REMINDER_DECIDER } from "../lib/reminder-decider.js";
 
 import {
   ENGINE_CONFIG_SCHEMA_FILE,
@@ -36,6 +37,7 @@ const ADAPTER_ONLY_RUNTIME_KEYS = new Set(["traceRegistrations"]);
 const SECRET_INPUTS = [
   "embedding.apiKey",
   "embedding.fallback.apiKey",
+  "reminders.jev.apiKey",
   "captureChunkingJev.apiKey",
   "reranker.apiKey",
   "merging.apiKey",
@@ -58,6 +60,7 @@ const SENSITIVE = [
   "embedding.fallback.apiKey",
   "embedding.routes",
   "reminders.webhookUrl",
+  "reminders.jev.apiKey",
   "captureChunkingJev.apiKey",
   "reranker.apiKey",
   "merging.apiKey",
@@ -151,7 +154,6 @@ describe("engine-config.schema.json", () => {
   it("secret inputs are the $ref secretInput nodes, a subset of x-sensitive", () => {
     assert.equal(SECRET_INPUT_REF, "#/$defs/secretInput");
     assert.deepEqual(secretInputPaths(), SECRET_INPUTS);
-    // Unchanged from the manifest's secret inputs before the E5-R24 ruling.
     assert.deepEqual(secretInputPaths(), manifest.configContracts.secretInputs.paths.map((e) => e.path));
     const sensitive = new Set(sensitivePaths());
     for (const path of secretInputPaths()) assert.ok(sensitive.has(path), `${path}: a secret input must be x-sensitive`);
@@ -162,6 +164,20 @@ describe("engine-config.schema.json", () => {
       assert.equal(schema.properties[key].properties.headers.type, "object", key);
       assert.equal(Object.hasOwn(schema.properties[key].properties.headers, "$ref"), false, key);
     }
+  });
+
+  it("defines the reminder routing modes and keeps the mode default in code", () => {
+    const { decider, jev, skipWhenAgentScheduled } = loadEngineConfigSchema().properties.reminders.properties;
+    assert.deepEqual(decider.enum, [DEFAULT_REMINDER_DECIDER, "jev", "parser"]);
+    assert.equal(Object.hasOwn(decider, "default"), false);
+    assert.equal(skipWhenAgentScheduled.default, true);
+    assert.equal(jev.additionalProperties, false);
+    assert.equal(jev.properties.timeoutMs.minimum, 1);
+    for (const threshold of ["yesThreshold", "noThreshold"]) {
+      assert.equal(jev.properties[threshold].minimum, 0);
+      assert.equal(jev.properties[threshold].maximum, 1);
+    }
+    assert.equal(redactSensitiveConfig({ reminders: { jev: { apiKey: "test-value" } } }).reminders.jev.apiKey, REDACTED_CONFIG_VALUE);
   });
 
   it("redactSensitiveConfig masks every x-sensitive value, including headers maps and the webhook URL", () => {

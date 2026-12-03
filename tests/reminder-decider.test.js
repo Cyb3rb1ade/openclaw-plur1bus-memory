@@ -1,0 +1,163 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { createReminderDecider, DEFAULT_REMINDER_DECIDER } from "../lib/reminder-decider.js";
+
+const zone = "Europe/Berlin";
+const timestamp = Date.parse("2026-03-28T15:00:00Z");
+const noulAnswers = ({ asks = 0.9, plan = 0.1, time = 0.9 } = {}) =>
+  Object.fromEntries(Object.entries({ asks, plan, time }).map(([id, noul]) => [id, { type: "noul", noul }]));
+
+function choiceAnswers(questions, overrides) {
+  const defaults = { source: "message", day: "tomorrow", hour: "12", minute: "00" };
+  return Object.fromEntries(Object.keys(questions).map(id => {
+    const value = overrides[id] ?? defaults[id] ?? "none";
+    const [choice, confidence, probabilities = { [choice]: confidence }] = Array.isArray(value) ? value : [value, 1];
+    return [id, { type: "choice", choice, confidence, probabilities }];
+  }));
+}
+
+function fixture({ screen, time = {}, settings = {}, timeZone, fetchImpl } = {}) {
+  const calls = [];
+  const cfg = { timezone: timeZone ?? zone, reminders: { jev: { apiKey: "fixture-key", ...settings } } };
+  const decide = createReminderDecider(cfg, { fetchImpl: fetchImpl ?? (async (url, init) => {
+    const request = JSON.parse(init.body);
+    calls.push({ url, init, request });
+    const answers = request.questions.asks ? noulAnswers(screen) : choiceAnswers(request.questions, time);
+    return Response.json({ answers });
+  }) });
+  return { calls, decide };
+}
+
+test("Jev sends the bounded state and only asks for time at a screen boundary", async () => {
+  const { calls, decide } = fixture({ screen: { asks: 0.15 }, settings: { model: "fixture-model" } });
+  const result = await decide({ text: "c".repeat(1501), timestamp, previousAssistant: "start" + "a".repeat(400),
+    previousUser: "u".repeat(300) + "end" });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].request.model, "fixture-model");
+  assert.equal(calls[0].init.redirect, "error");
+  assert.equal(calls[0].init.headers.Authorization, "Bearer fixture-key");
+  assert.deepEqual(Object.keys(calls[0].request.questions), ["asks", "plan", "time"]);
+  assert.deepEqual(Object.keys(calls[1].request.questions), ["source", "day", "week", "hour", "minute", "period"]);
+  assert.equal(calls[0].request.state, calls[1].request.state);
+  assert.deepEqual(JSON.parse(calls[0].request.state), {
+    now: "Samstag 2026-03-28T16:00:00+01:00", previous_assistant_message: "a".repeat(400),
+    previous_user_message: "u".repeat(300), user_message: "c".repeat(1500),
+  });
+  assert.equal(result.verdict, "none");
+  for (const [screen, expected] of [[{ asks: 0.149, plan: 0.499 }, 1], [{ asks: 0.149, plan: 0.5 }, 2]]) {
+    const run = fixture({ screen });
+    await run.decide({ text: "A note for tomorrow.", timestamp });
+    assert.equal(run.calls.length, expected);
+  }
+});
+
+test("Jev applies decision thresholds and requires a time for the plan rule", async () => {
+  const cases = [
+    [{ asks: 0.7 }, {}, {}, "reminder"],
+    [{ asks: 0.7 }, { day: "past" }, {}, "unsure"],
+    [{ asks: 0.699 }, {}, {}, "unsure"],
+    [{ asks: 0.3 }, {}, {}, "none"],
+    [{ asks: 0.301 }, {}, {}, "unsure"],
+    [{ asks: 0.1, plan: 0.7, time: 0.7 }, {}, {}, "unsure"],
+    [{ asks: 0.1, plan: 0.7, time: 0.699 }, {}, {}, "none"],
+    [{ asks: 0.1, plan: 0.7, time: 0.7 }, { day: "past" }, {}, "none"],
+    [{ asks: 0.8 }, {}, { yesThreshold: 0.85, noThreshold: 0.6 }, "unsure"],
+    [{ asks: 0.5 }, {}, { yesThreshold: 0.6, noThreshold: 0.5 }, "none"],
+  ];
+  for (const [screen, time, settings, verdict] of cases) {
+    const { decide } = fixture({ screen, time, settings });
+    assert.equal((await decide({ text: "Check the meter tomorrow.", timestamp })).verdict, verdict);
+  }
+});
+
+test("Jev combines probabilities for the same date and wall time, respecting week", async () => {
+  const time = {
+    day: ["tomorrow", 0.55, { tomorrow: 0.55, sunday: 0.32 }],
+    hour: ["12", 0.4, { "12": 0.4 }], period: ["noon", 0.3, { noon: 0.3 }],
+  };
+  const { decide } = fixture({ time });
+  assert.deepEqual(await decide({ text: "Check the mail tomorrow at noon.", timestamp }), {
+    verdict: "reminder", dueAt: Date.parse("2026-03-29T10:00:00Z"),
+  });
+  const next = fixture({ time: { ...time, week: "next", minute: "30" } });
+  const result = await next.decide({ text: "Check the mail tomorrow at noon.", timestamp });
+  assert.equal(result.dueAt, null);
+  const nextSunday = fixture({ time: { week: "next", day: "sunday" } });
+  assert.equal((await nextSunday.decide({ text: "Check the mail next Sunday.", timestamp })).dueAt,
+    Date.parse("2026-04-05T10:00:00Z"));
+  const precise = fixture({ time: { hour: ["11", 0.8], minute: "15", period: "morning" } });
+  assert.equal((await precise.decide({ text: "Set a reminder for 11:15 tomorrow.", timestamp })).dueAt,
+    Date.parse("2026-03-29T09:15:00Z"));
+});
+
+test("Jev resolves calendar time in the configured zone and rejects past or skipped wall times", async () => {
+  const cases = [
+    [zone, timestamp, { hour: "02", minute: "30" }, null],
+    [zone, Date.parse("2026-10-25T00:45:00Z"), { day: "today", hour: "02", minute: "30" }, "2026-10-25T01:30:00Z"],
+    ["America/New_York", timestamp, { hour: "08" }, "2026-03-29T12:00:00Z"],
+    [zone, timestamp, { day: "today", hour: "08" }, null],
+    [zone, timestamp, { day: "past", hour: "23" }, null],
+    [zone, timestamp, { day: "other", hour: "08", minute: "other", date: "date_1", exact_minute: "42" }, "2026-04-05T06:42:00Z"],
+  ];
+  for (const [timeZone, now, time, due] of cases) {
+    const text = time.date ? "Please remind me on 5 April at 08:42." : "Please check the heater.";
+    const { decide } = fixture({ timeZone, time });
+    assert.equal((await decide({ text, timestamp: now })).dueAt, due ? Date.parse(due) : null);
+  }
+});
+
+test("An explicit relative span wins in the message, even across a clock change", async () => {
+  const now = Date.parse("2026-03-29T00:55:00.250Z");
+  const cases = [
+    ["Erinnere mich in fünf Minuten. Um 19 Uhr bin ich weg.", 5],
+    ["Erinnere mich in einer Woche an die Pflanzen.", 10080],
+    ["Erinnere mich in vier Wochen an den Filter.", 40320],
+    ["Remind me in twelve weeks to check the lamp.", 120960],
+  ];
+  for (const [text, minutes] of cases) {
+    const { decide, calls } = fixture();
+    assert.deepEqual(await decide({ text, timestamp: now }), { verdict: "reminder", dueAt: now + minutes * 60_000 });
+    assert.equal(calls.length, 1);
+  }
+  const offer = fixture({ time: { source: "offer_delay" } });
+  assert.equal((await offer.decide({ text: "Yes, please.", previousAssistant: "Shall I remind you in two hours?", timestamp: now })).dueAt,
+    now + 120 * 60_000);
+});
+
+test("Jev returns fixed fallback codes for HTTP, malformed replies, transport, timeout and cancellation", async () => {
+  const cases = [
+    [async () => new Response("synthetic response", { status: 503 }), "http"],
+    [async () => new Response("?"), "invalid-response"],
+    [async () => Response.json({ answers: { asks: { type: "noul", noul: 2 } } }), "invalid-response"],
+    [async () => Response.json({ answers: noulAnswers() }), "invalid-response"],
+    [async () => { throw new Error("synthetic transport failure"); }, "transport"],
+  ];
+  for (const [fetchImpl, fallback] of cases) {
+    const { decide } = fixture({ fetchImpl });
+    assert.deepEqual(await decide({ text: "Check the heater tomorrow.", timestamp }), { fallback });
+  }
+  let signal;
+  const { decide } = fixture({ settings: { timeoutMs: 20 }, fetchImpl: async (_url, init) => {
+    signal = init.signal;
+    return { ok: true, json: () => new Promise(() => {}) };
+  } });
+  assert.deepEqual(await decide({ text: "Check the heater tomorrow.", timestamp }), { fallback: "timeout" });
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(await decide({ text: "Check the heater tomorrow.", timestamp }, AbortSignal.abort()), { fallback: "aborted" });
+});
+
+test("Auto and explicit Jev require a resolvable key, while parser suppresses the API", () => {
+  assert.equal(DEFAULT_REMINDER_DECIDER, "auto");
+  const apiKeyEnv = "PLUR1BUS_TEST_REMINDER_DECIDER_KEY";
+  const prior = process.env[apiKeyEnv];
+  try {
+    delete process.env[apiKeyEnv];
+    for (const decider of ["auto", "jev"]) assert.equal(createReminderDecider({ reminders: { decider, jev: { apiKeyEnv } } }), null);
+    process.env[apiKeyEnv] = "fixture-key";
+    assert.equal(typeof createReminderDecider({ reminders: { jev: { apiKeyEnv } } }), "function");
+    assert.equal(createReminderDecider({ reminders: { decider: "parser", jev: { apiKeyEnv } } }), null);
+  } finally {
+    if (prior === undefined) delete process.env[apiKeyEnv];
+    else process.env[apiKeyEnv] = prior;
+  }
+});
