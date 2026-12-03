@@ -26,6 +26,21 @@ PLUR1BUS is an OpenClaw v6 plugin that provides per-agent long-term memory using
 - **Telegram/Chat Commands** — user-facing inspection and editing without leaving the chat
 - **Background Jobs** — daily consolidation, critical-push classification, skill mining, REM dreaming
 
+## Engine consumers and layout
+
+- **Harness engine pin**: `PLUR1BUS-Harness` pins this repository by commit in
+  its own `packages/core/package.json`. That pin, the engine contract version
+  (`types/engine.d.ts`) and the Rust engine's references/goldens move together
+  in the Harness repo; never change contract, engine schema or recall
+  behaviour here without noting it for the Harness pin.
+- **Hermes**: the Hermes memory plugin lives on `codex/hermes-*` branches and
+  `X.Y.Z-hermes.N` tags, built on the retired release line. Keep those
+  branches.
+- **Layout**: code that touches the OpenClaw `api` goes to `adapter/openclaw/`;
+  `engine/` and `lib/` stay host-neutral (`lint-no-api-outside-adapter`,
+  `lint-engine-imports`), outbound HTTP goes through `hostFetch`
+  (`lib/host-network.js`), file modes through `lib/platform.js`.
+
 ## Embedding-Cache v2
 
 `lib/embedding-cache.js` provides the embedding cache with the following behavior:
