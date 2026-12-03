@@ -1534,6 +1534,30 @@ sicher; sonstige Hook- und Feature-Entscheidungen bleiben erhalten.
 
 ---
 
+## Reminder
+
+Mit `reminders.autoExtract` erfasst das Plugin Zeitangaben aus der
+eingehenden Nutzernachricht und speichert den Ursprungssatz als Reminder.
+Gruppen, Kanäle sowie Cron-, Heartbeat- und andere interne Läufe sind von der
+Erfassung ausgeschlossen. Die Zeile erhält den Sitzungsschlüssel und den
+Absender-Principal, sofern der Host ihn für diesen Zug nachweist.
+
+Fällige Reminder erscheinen im Prompt des nächsten Nutzerzugs im
+Ursprungsgespräch. Das gilt auch im Wartungspfad bei abgeschaltetem Auto-Recall.
+Threads gehören zum selben Chat. Bei einer geteilten Sitzung wird ein Reminder
+zurückgehalten, wenn gespeicherter und aktueller nachgewiesener Principal
+verschieden sind. `/plur1bus reminders list` zeigt alle sichtbaren aktiven
+Reminder unabhängig vom Termin. Für `cancel` gilt zusätzlich die
+Berechtigungsprüfung für schreibende Befehle.
+
+Alt-Reminder ohne Sitzungsschlüssel sind nur im nachgewiesenen Direktchat
+des Besitzers sichtbar. Dafür muss der Absender der Chat-Peer sein und der
+Besitzer über `recall.contextWeighting.owners` oder eine Kanal-Allowlist mit
+genau einem Eintrag bestimmbar sein. Diese Prüfung greift auch bei
+abgeschalteter Herkunftsgewichtung. Die bestehende Warteschlange bleibt lesbar.
+
+---
+
 ## Wissensförderung in KNOWLEDGE.md
 
 Seit 7.21.19 darf `knowledge_update` im nachgewiesenen Direktchat mit dem
@@ -1549,15 +1573,19 @@ deaktivieren.
 Das Log meldet abgelehnte Aufrufkontexte als Warnung, fehlende
 Hintergrundfreigaben mit einem festen Grundcode auf Debug-Ebene und nach
 erfolgreicher Übernahme die Anzahl der übernommenen Einträge auf Info-Ebene.
+Wenn nach den Filtern nichts aussteht, endet ein Hintergrundlauf auch mit
+Notiz ohne Modellaufruf und protokolliert `reason=no_pending` auf Info-Ebene.
+Im nachgewiesenen Besitzer-Direktchat genügt eine Notiz weiterhin für die
+Kuratierung.
 
 Für die Übernahme kommen aktive, nicht abgelaufene agentenprivate und
 workspace-gebundene Zeilen infrage, die der Aufrufer lesen darf. Nutzergebundene
-Zeilen gelangen auch bei Merges nicht in die Warteschlange. Beim Verarbeiten
-der Warteschlange entfernt das Werkzeug fehlende, nutzergebundene, vertrauliche
-und entwertete Quellen. Aktuell nicht lesbare Zeilen bleiben für einen späteren
-berechtigten Aufruf in der Warteschlange. Bereits kuratierte Inhalte bleiben in
-der `KNOWLEDGE.md` und sind dort über den kanonischen Recall des Workspace
-abrufbar.
+Zeilen gelangen auch bei Merges nicht in die Warteschlange. Das Werkzeug
+entfernt fehlende, nutzergebundene, vertrauliche und entwertete Quellen auch
+in Hintergrundläufen ohne förderbare Einträge.
+Aktuell nicht lesbare Zeilen bleiben für einen späteren berechtigten Aufruf
+in der Warteschlange. Bereits kuratierte Inhalte bleiben in der `KNOWLEDGE.md`
+und sind dort über den kanonischen Recall des Workspace abrufbar.
 
 `schicht15.maxPromotionsPerRun` begrenzt die Übernahmen in die KNOWLEDGE.md je
 24-Stunden-Fenster (0 = unbegrenzt). Bis 7.12.2 wurde die lebenslange Zahl

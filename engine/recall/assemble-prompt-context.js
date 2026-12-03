@@ -35,9 +35,7 @@ import { createRecallPhaseTimer } from "../../lib/recall-phase-timer.js";
 import { computeUseAssociative, createAutoRecallPolicy, normalizeMemorySessionKey, resolveSessionEchoCutoff } from "../../lib/recall-pipeline.js";
 import { cleanQueryForEmbedding, shortenAutoRecallQuery } from "../../lib/embedding-text.js";
 import { collectRenderedMemoryIds, formatRelevantMemoriesContext, resolveFadedThreshold } from "../../lib/relevant-memory-context.js";
-import { formatReminderNudge } from "../../lib/reminder-nudge.js";
-import { readPendingReminders, writePendingReminders } from "../../lib/reminder-pending.js";
-import { listDueReminders, presentReminder } from "../../lib/reminder-store.js";
+import { deliverReminderNudge } from "../../lib/reminder-delivery.js";
 import { readReplyOutcomeLog, recordPendingReplyOutcome, sessionKeyFrom } from "../../lib/reply-outcome-tracking.js";
 import { resolveCompactedAt } from "../checkpoint/checkpoint-store.js";
 import { emitEngineEvent } from "../events.js";
@@ -227,6 +225,14 @@ export function createPromptContextAssembler(ctx) {
     const scheduledRecall = await runtimeScheduler.runRecall({
       background,
       cacheKey,
+      // A reminder is authorized and consumed for the live turn only.
+      cacheValue: (value) => {
+        if (!Array.isArray(value?.blocks)) return value;
+        return {
+          ...value,
+          blocks: value.blocks.map((block) => block.name === "reminder" ? contextBlock("reminder", "", false) : block),
+        };
+      },
       priority: background ? "low" : "normal",
       phaseTimer,
       signal: callerSignal,
@@ -1319,35 +1325,14 @@ export function createPromptContextAssembler(ctx) {
           );
         }
         await recordActivity(agentId, wsKey, hookCtx?.workspaceDir);
-        // Check DB for due reminders
-        const dueFromDb = await listDueReminders(db, agentId, wsKey);
-        // Check pending file
-        const pendingData = await readPendingReminders(hookCtx?.workspaceDir, wsKey, agentId);
-        const dueFromPending = Object.values(pendingData.pending || {});
-        // Dedupe by id
-        const byId = new Map();
-        for (const r of [...dueFromDb, ...dueFromPending]) {
-          byId.set(r.id || r.reminderKey, r);
-        }
-        const allDue = [...byId.values()];
-        if (allDue.length > 0) {
-          // An aborted recall injects nothing, so it must not mark anything
-          // presented (or drop it from the pending file) either.
-          throwIfAborted(signal, "recall aborted");
-          reminderNudge = formatReminderNudge(allDue, { lang, tone });
-          for (const r of dueFromDb) {
-            await presentReminder(db, r.id).catch((err) => {
-              host.logger.warn?.(`plur1bus-reminder: present failed for ${r.id}: ${describeError(err)}`);
-            });
-          }
-          // Batch remove all from pending file in one write
-          if (dueFromPending.length > 0) {
-            for (const r of allDue) {
-              delete pendingData.pending[r.id || r.reminderKey];
-            }
-            await writePendingReminders(hookCtx?.workspaceDir, wsKey, agentId, pendingData);
-          }
-        }
+        reminderNudge = await deliverReminderNudge(db, {
+          event, hookCtx, memoryCtx, agentContext: opts.agentContext,
+          hasInbound: typeof event.prompt === "string" && Boolean(event.prompt.trim()),
+          agentId, workspaceDir: hookCtx?.workspaceDir, workspaceKey: wsKey,
+          owners: cfg?.recall?.contextWeighting?.owners,
+          hostConfig: typeof host.config === "function" ? host.config() : null,
+          lang, tone, logger: host.logger, signal,
+        });
       } catch (reminderErr) {
         if (signal.aborted) throw reminderErr;
         host.logger.warn(`plur1bus-reminder: nudge injection failed: ${String(reminderErr)}`);
@@ -1497,7 +1482,7 @@ export function createPromptContextAssembler(ctx) {
       if (scheduledRecall.timedOut && scheduledRecall.fromCache) {
         host.logger.warn(`memory-lancedb-namespaced: using cached recall after timeout for agent=${agentIdForCache}${background ? " (background)" : ""}`);
       }
-      // Always a copy: the scheduler caches the very object it resolved with.
+      // Always copy, including when the scheduler returns a cached result.
       const value = copyRecallResult(scheduledRecall.value) ?? recallResult();
       if (supplementRecall && !scheduledRecall.fromCache && !scheduledRecall.timedOut && !scheduledRecall.aborted) {
         try {

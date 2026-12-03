@@ -397,11 +397,13 @@ export const DEPLOY_FILES = [
   "lib/jobs/skill-miner/benefit-backfill.js",
   "lib/metrics.js",
   // ── reminders / nudges ────────────────────────────────────────────────────
+  "lib/reminder-delivery.js",
   "lib/reminder-extraction.js",
   "lib/reminder-nudge.js",
   "lib/reminder-parser.js",
   "lib/reminder-pending.js",
   "lib/reminder-store.js",
+  "lib/reminder-visibility.js",
   // ── security / ACL / i18n ─────────────────────────────────────────────────
   "lib/acl-middleware.js",
   "lib/security.js",

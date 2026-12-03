@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 
 import { registerMemoryTools } from "../adapter/openclaw/register-tools.js";
@@ -89,6 +89,8 @@ function fixture(t, { merging = false, mainKey } = {}) {
     return fn(db);
   });
 
+  t.mock.method(internals.pool, "withAuthoritativeReadDb", async (_agent, fn) => fn(db));
+
   const hooks = new Map();
   let factory;
   registerMemoryTools({
@@ -111,20 +113,20 @@ function fixture(t, { merging = false, mainKey } = {}) {
     return row.id;
   };
   return {
-    calls, warnings, debugLogs, infoLogs, db, rows, seed, tool, queue, queuePath, knowledgePath, workspaceIdentity,
+    calls, warnings, debugLogs, infoLogs, db, rows, seed, tool, queue, queuePath, knowledgePath, workspaceIdentity, workspaceDir,
     dbLeases: () => dbLeases,
     select: (id) => { selected = rows.get(id); },
     store: (path, params) => path === "memory_store"
       ? tool("memory_store").execute("store", params)
       : internals.storeMemoryFromToolParams({ ...owner, workspaceDir }, params),
-    async promote(ctx = owner, { trigger, callId = "promote", toolContext = ctx, toolHookFields } = {}) {
+    async promote(ctx = owner, { trigger, callId = "promote", toolContext = ctx, toolHookFields, note } = {}) {
       const runContext = { ...ctx, trigger, runId: "run-id", workspaceDir };
       if (trigger) await hooks.get("before_agent_reply")?.({}, runContext);
       await hooks.get("before_tool_call")?.(
         { toolName: "knowledge_update", toolCallId: callId },
         { ...runContext, ...toolHookFields },
       );
-      return tool("knowledge_update", toolContext).execute(callId, {});
+      return tool("knowledge_update", toolContext).execute(callId, { note });
     },
   };
 }
@@ -280,4 +282,61 @@ test("prunes a mixed old queue and excludes ACL-denied and inactive sources from
   const knowledge = readFileSync(f.knowledgePath, "utf8");
   for (const id of ids) assert.ok(!knowledge.includes(id), id);
   assert.deepEqual(new Set(f.queue()), new Set(ids.slice(7)));
+});
+
+for (const note of [undefined, "Wöchentliche Wartung"]) {
+  test(`empty scheduled knowledge_update skips without writes (note=${Boolean(note)})`, async (t) => {
+    const f = fixture(t);
+    const before = readdirSync(f.workspaceDir, { recursive: true });
+    const result = await f.promote(cron, { trigger: "cron", note });
+    assert.equal(result.content[0].text, "No pending memories to integrate into KNOWLEDGE.md.");
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.dbLeases(), 0);
+    assert.deepEqual(readdirSync(f.workspaceDir, { recursive: true }), before);
+    assert.deepEqual(f.infoLogs.filter((line) => line.includes("knowledge_update")), [
+      "memory-lancedb-namespaced: knowledge_update übersprungen (agent=curator, reason=no_pending)",
+    ]);
+  });
+}
+
+test("scheduled knowledge_update prunes a stale-only queue without curating the note", async (t) => {
+  const f = fixture(t);
+  f.seed({}, { missing: true });
+  f.seed({ ownerUserId: principal });
+  f.seed({ sensitivity: "confidential" });
+  f.seed({ epistemicStatus: "invalidated" });
+  const knowledgeBefore = "# Knowledge\n\n- An existing decision.\n";
+  mkdirSync(dirname(f.knowledgePath), { recursive: true });
+  writeFileSync(f.knowledgePath, knowledgeBefore);
+
+  const result = await f.promote(cron, { trigger: "cron", note: "Wöchentliche Wartung" });
+
+  assert.equal(result.content[0].text, "No pending memories to integrate into KNOWLEDGE.md.");
+  assert.deepEqual(f.queue(), []);
+  assert.equal(f.calls.length, 0);
+  assert.equal(readFileSync(f.knowledgePath, "utf8"), knowledgeBefore);
+  assert.deepEqual(f.infoLogs.filter((line) => line.includes("knowledge_update")), [
+    "memory-lancedb-namespaced: knowledge_update — 4 nicht promotbare Warteschlangeneinträge entfernt (agent=curator)",
+    "memory-lancedb-namespaced: knowledge_update übersprungen (agent=curator, reason=no_pending)",
+  ]);
+});
+
+test("scheduled knowledge_update with only unreadable entries leaves the queue untouched", async (t) => {
+  const f = fixture(t);
+  f.seed({ scope: "workspace", workspaceId: "other-workspace" });
+  const queueBefore = readFileSync(f.queuePath, "utf8");
+  const result = await f.promote(cron, { trigger: "cron", note: "Wöchentliche Wartung" });
+  assert.equal(result.content[0].text, "No pending memories to integrate into KNOWLEDGE.md.");
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.dbLeases(), 0);
+  assert.equal(readFileSync(f.queuePath, "utf8"), queueBefore);
+  assert.equal(existsSync(f.knowledgePath), false);
+});
+
+test("the proved owner can curate with a note and an empty queue", async (t) => {
+  const f = fixture(t);
+  const result = await f.promote(owner, { note: "Wöchentliche Wartung" });
+  assert.match(result.content[0].text, /0 memories integrated/);
+  assert.equal(f.calls.length, 1);
+  assert.equal(existsSync(f.knowledgePath), true);
 });

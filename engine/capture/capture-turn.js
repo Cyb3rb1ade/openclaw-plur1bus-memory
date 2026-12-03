@@ -35,6 +35,7 @@ import { createNeoStore, isInjectedContextText, turnEventsFromMessages, turnIden
 import { graphEdgeExistenceIndex } from "../../lib/graph-edge-index.js";
 import { planReminderExtraction } from "../../lib/reminder-extraction.js";
 import { saveReminder } from "../../lib/reminder-store.js";
+import { reminderTurnSession } from "../../lib/reminder-visibility.js";
 import { classifyCaptureSource, isBackgroundTurn, shouldSkipAutoCaptureForInternalTurn } from "../../lib/runtime-scheduler.js";
 import { isWorkspaceSubagent } from "../../lib/chat-model.js";
 import { normalizeMemorySessionKey } from "../../lib/query-echo.js";
@@ -900,49 +901,42 @@ export function createTurnCapture(ctx) {
         }
 
         // --- Reminder Extraction ---
-        for (const it of items) {
-          try {
-            throwIfCaptureAborted();
-            const plan = planReminderExtraction(it, {
-              enabled: reminderAutoExtract,
-              now: Date.now(),
-            });
-            if (!plan.skip) {
-              const parsed = plan.parsed;
-              const wsKey = hookCtx?.workspaceDir || "default";
-              const source = "user";
-              // Ursprungssatz statt blosser Zeitfloskel — sonst hat der
-              // Reminder kein Thema (siehe buildReminderText).
-              const reminderText = plan.reminderText;
+        // The proved principal is for this inbound message, never for earlier
+        // user messages in the session transcript.
+        const inboundMessage = event.messages.findLast((message) => message?.role === "user");
+        const reminderSession = !isGroupSession && !captureSource && reminderTurnSession({
+          event, hookCtx, memoryCtx, agentContext: opts.agentContext, hasInbound: Boolean(inboundMessage),
+        });
+        if (reminderSession && reminderAutoExtract) {
+          for (const it of items.filter((item) => item.msg === inboundMessage && !item.messageSource)) {
+            try {
+              throwIfCaptureAborted();
+              const plan = planReminderExtraction(it, { now: Date.now() });
+              if (plan.skip) continue;
+              const { parsed, reminderText } = plan;
+              await saveReminder(db, {
+                text: reminderText,
+                remindAt: parsed.remindAt,
+                agentId,
+                workspaceKey: hookCtx?.workspaceDir || "default",
+                sessionKey: captureSessionKey || reminderSession,
+                origin: itemOrigin(it),
+                ownerUserId: opts.provedUserPrincipal || opts.memoryCtx?.userPrincipal || "",
+                embeddings,
+                initialStatus: parsed.requiresConfirmation ? "pending_confirmation" : "scheduled",
+              });
               if (parsed.requiresConfirmation) {
-                await saveReminder(db, {
-                  text: reminderText,
-                  remindAt: parsed.remindAt,
-                  agentId,
-                  workspaceKey: wsKey,
-                  source,
-                  embeddings,
-                  initialStatus: "pending_confirmation",
-                });
                 host.logger.info(`plur1bus-reminder: stored pending-confirmation reminder for ${agentId}`);
               } else {
-                await saveReminder(db, {
-                  text: reminderText,
-                  remindAt: parsed.remindAt,
-                  agentId,
-                  workspaceKey: wsKey,
-                  source,
-                  embeddings,
-                });
                 host.logger.info(`plur1bus-reminder: stored reminder for ${agentId} at ${new Date(parsed.remindAt).toISOString()} (${parsed.timePrecision})`);
               }
+            } catch (reminderStoreErr) {
+              const settlement = await waitForTimeoutSettlement(reminderStoreErr);
+              if (settlement.status === "rejected") {
+                host.logger.warn(`plur1bus-reminder: late store settlement failed: ${String(settlement.error)}`);
+              }
+              host.logger.warn(`plur1bus-reminder: store failed: ${String(reminderStoreErr)}`);
             }
-          } catch (reminderStoreErr) {
-            const settlement = await waitForTimeoutSettlement(reminderStoreErr);
-            if (settlement.status === "rejected") {
-              host.logger.warn(`plur1bus-reminder: late store settlement failed: ${String(settlement.error)}`);
-            }
-            host.logger.warn(`plur1bus-reminder: store failed: ${String(reminderStoreErr)}`);
           }
         }
 

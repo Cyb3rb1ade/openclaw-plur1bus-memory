@@ -13,6 +13,7 @@ import { tryAcquireOwnedLock } from "../../lib/registry-lock.js";
 import { dbg } from "../runtime/debug-log.js";
 import { callLlm, withDeterministicLlmContext } from "../runtime/llm-calls.js";
 import { writeFileAtomicSync } from "../../lib/atomic-file.js";
+import { resolveInside } from "../../lib/sql-safety.js";
 
 // ============================================================================
 // Curation-Log
@@ -109,7 +110,7 @@ function releaseKnowledgePendingLock(handle) {
 
 function readKnowledgePendingUnlocked(workspaceDir) {
   try {
-    const p = join(workspaceDir, ".adaptive-learning", KNOWLEDGE_PENDING_FILE);
+    const p = resolveInside(workspaceDir, ".adaptive-learning", KNOWLEDGE_PENDING_FILE);
     if (existsSync(p)) return normalizeKnowledgePending(JSON.parse(readFileSync(p, "utf8")));
   } catch (_e) { dbg(_e); }
   return normalizeKnowledgePending({});
@@ -136,8 +137,15 @@ function readKnowledgePending(workspaceDir) {
   }
 }
 
-function readKnowledgePendingSnapshot(workspaceDir) {
-  return readKnowledgePending(workspaceDir);
+/**
+ * Read the pending queue. A read-only preflight sees a complete snapshot
+ * from the atomic file writer without creating a directory or lock.
+ * @param {string} workspaceDir
+ * @param {{readOnly?: boolean}} [opts]
+ * @returns {object}
+ */
+function readKnowledgePendingSnapshot(workspaceDir, { readOnly = false } = {}) {
+  return readOnly ? readKnowledgePendingUnlocked(workspaceDir) : readKnowledgePending(workspaceDir);
 }
 
 function trackKnowledgePending(workspaceDir, memory) {

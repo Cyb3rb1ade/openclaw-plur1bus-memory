@@ -1006,8 +1006,9 @@ export function createEngine(host, config, testOptions = {}) {
   const memoryAccountTopology = buildMemoryAccountTopology(hostMemoryConfig);
   const hostRoutingLoader = createHostRoutingLoader({ logger: host.logger, importRouting: host.routing });
   const classifyHostIncognitoSession = createHostIncognitoSessionClassifier({ logger: host.logger, importRouting: host.routing });
-  const turnRouteState = autoRecall ? { initPromise: null, registry: null } : null;
-  const getMemoryTurnRoutes = autoRecall ? async () => {
+  const needsTurnRoutes = autoRecall || neoEnabled || schicht15Enabled || gcEnabled;
+  const turnRouteState = needsTurnRoutes ? { initPromise: null, registry: null } : null;
+  const getMemoryTurnRoutes = needsTurnRoutes ? async () => {
     if (turnRouteState.registry) return turnRouteState.registry;
     if (!turnRouteState.initPromise) {
       turnRouteState.initPromise = (async () => {
@@ -1024,7 +1025,7 @@ export function createEngine(host, config, testOptions = {}) {
     }
     return turnRouteState.initPromise;
   } : null;
-  const clearInitializedTurnRoutes = autoRecall ? async () => {
+  const clearInitializedTurnRoutes = needsTurnRoutes ? async () => {
     if (!turnRouteState.initPromise) return;
     const turnRoutes = await turnRouteState.initPromise;
     turnRoutes?.clear();
