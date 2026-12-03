@@ -21,7 +21,9 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statfsSync, writeFile
 import { dirname, join, resolve } from "node:path";
 import { MEMORY_ORIGINS, MEMORY_SCOPES, categorizeMemoryWithReason } from "../lib/categorize.js";
 import { computeMemoryImportance, shouldPromoteMemory } from "../lib/memory-fact-quality.js";
+import { isUserBoundKnowledgeSource } from "../lib/knowledge-pending-prune.js";
 import { hasMeaningfulDifference, isSafeDuplicate, validateMergedTextPreservesFacts } from "../lib/memory-merge-safety.js";
+import { groupSpeakerKey } from "../lib/group-speaker-context.js";
 import { featureModelOverrides } from "../lib/featureModels.js";
 import { createWorkspacePolicyStore } from "../lib/workspace-policy.js";
 import { createMemoryMaintenanceGate } from "../lib/memory-maintenance-gate.js";
@@ -67,7 +69,10 @@ import { appendTombstoneToRegistry, backfillCommittedTombstone, buildTombstone, 
 import { decideEpistemicStatusForCapture } from "../lib/epistemic-capture.js";
 import { ensureEpistemicCutoff } from "../lib/epistemic-cutoff.js";
 import { addTraceStoreDecision, createRecallDecisionTrace, textPreview } from "../lib/recall-decision-trace.js";
-import { buildNeoWorkspaceAliases, createNeoStore, neoSessionKeysFromContext, searchNeoCandidatesGlobal, workspaceKeyFromContext } from "../lib/neo-arch.js";
+import { NEO_DEFAULT_MAX_REFLECTIONS, buildNeoWorkspaceAliases, createNeoStore, neoSessionKeysFromContext, resolveNeoLaneMinRelevance, searchNeoCandidatesGlobal, workspaceKeyFromContext, workspaceKeyFromDirStrict } from "../lib/neo-arch.js";
+import { resolveQualityWeightingConfig } from "../lib/recall-quality.js";
+import { prepareEmbeddingText, resolveEmbeddingCleanTextConfig } from "../lib/embedding-text.js";
+import { resolveVolatileStateAnnotationConfig } from "../lib/temporal-provenance.js";
 import { acquireSharedNeoWorkerRuntime } from "../lib/neo-worker-runtime.js";
 import { normalizeEmbeddingConfig, resolveLocalModelCacheDir } from "../lib/providers/config-normalize.js";
 import { applyLegacyProviderDefaults } from "../lib/providers/legacy-provider-migration.js";
@@ -110,6 +115,9 @@ import { dbg, getPluginLogger, runSpeakerProposalPipeline, setPluginLogger } fro
 import { DEFAULT_BASE_DB_PATH, DEFAULT_MODEL, EPISODED_TURN_ID_MEMORY, MAX_POSTPROCESSING_RETRIES, MAX_PROMPT_REPLY_OUTCOME_READ_BYTES } from "./runtime/constants.js";
 import { runSemanticDiscoveryBatches, selectSemanticDiscoveryWorkspaces } from "./runtime/semantic-discovery.js";
 import { callLlm, callMergeCheck, withDeterministicLlmContext } from "./runtime/llm-calls.js";
+import { resolveContextWeightingConfig } from "../lib/recall-context.js";
+import { createSensitivityStore } from "../lib/sensitivity-queue.js";
+import { classifySensitivityByRules } from "../lib/sensitivity.js";
 import { commandOption, generateSummary, makeQuerySummarizer, normalizedLlmErrorClass, resolveConfiguredApiKey, resolveEnvVars, resolveOptionalEnvVars, summarizeForCapture } from "./runtime/env-config.js";
 import { normalizeBoundedRecallInteger, resolveRuntimeRecallBudget, runMergedNamespaceRecall } from "./recall/namespace-recall.js";
 import { applyEpistemicStatusToLanceDb, waitForTimeoutSettlement } from "./store/memory-db.js";
@@ -879,6 +887,55 @@ export function createEngine(host, config, testOptions = {}) {
     // laeuft der Neo-Pfad ohne Vektor weiter (Lanes lexikalisch).
     embedTimeoutMs: Math.max(500, Number(neoGlobalRecallCfg.embedTimeoutMs) || 4000),
   };
+  // 7.20.10: Lane-Regeln des Auto-Recalls. maxReflections begrenzt die
+  // Assistant-Einträge (agent_private_reflections), laneMinRelevance ist ein
+  // Mindestwert für den Textbezug (max(Kosinus, Jaccard)) und standardmäßig aus.
+  const neoPromptRecallCfg = neoCfg.recall || {};
+  const neoMaxReflectionsRaw = Number(neoPromptRecallCfg.maxReflections);
+  const neoPromptRecall = {
+    maxReflections: Number.isFinite(neoMaxReflectionsRaw) && neoMaxReflectionsRaw >= 0
+      ? Math.min(20, Math.floor(neoMaxReflectionsRaw))
+      : NEO_DEFAULT_MAX_REFLECTIONS,
+    laneMinRelevance: resolveNeoLaneMinRelevance(neoPromptRecallCfg.laneMinRelevance),
+  };
+  // 7.20.10: Zustandsangaben im Recall-Block datieren ("[Stand TT.MM.JJJJ]"),
+  // recall.volatileStateAnnotation; der gespeicherte Text bleibt unverändert.
+  const volatileStateAnnotationCfg = resolveVolatileStateAnnotationConfig(cfg.recall?.volatileStateAnnotation);
+  // 7.20.10: Qualitätsgewicht im Auto-Recall (recall.qualityWeighting,
+  // Default an, Untergrenze 0,35). memory_recall/memory_search bleiben ungewichtet.
+  const qualityWeightingCfg = resolveQualityWeightingConfig(cfg.recall?.qualityWeighting);
+  // 7.21.2: Herkunftsgewichtung und Vertraulichkeit im Auto-Recall
+  // (recall.contextWeighting, lib/recall-context.js). LLM-Urteile über die
+  // Vertraulichkeit fremder Einträge liegen im Sidecar `_sensitivity`, die
+  // Warteschlange wird im Hintergrund gebündelt eingestuft.
+  const contextWeightingCfg = resolveContextWeightingConfig(cfg.recall?.contextWeighting);
+  const sensitivityStore = createSensitivityStore({ baseDir: baseDbPath, logger: host.logger });
+  const sensitivityLlmCfg = contextWeightingCfg.enabled
+    ? (createFeatureRoute("criticalPush", cfg.criticalPush || {}) || createFeatureRoute("merging", cfg.merging || {}))
+    : null;
+  const SENSITIVITY_INTERVAL_MS = Math.max(30_000, Number(cfg.recall?.contextWeighting?.classifier?.intervalMs) || 120_000);
+  const sensitivityTimer = sensitivityLlmCfg && cfg.recall?.contextWeighting?.classifier?.enabled !== false
+    ? setInterval(() => {
+      if (sensitivityStore.pending() === 0) return;
+      sensitivityStore.processBatch({
+        batchSize: cfg.recall?.contextWeighting?.classifier?.batchSize,
+        complete: (messages, agentId) => callLlm(messages, {
+          ...sensitivityLlmCfg,
+          maxTokens: 800,
+          callContext: { agentId: agentId || "main", purpose: "sensitivity-classification" },
+        }),
+      }).catch((error) => host.logger.warn?.(`plur1bus-sensitivity: batch failed: ${describeError(error)}`));
+    }, SENSITIVITY_INTERVAL_MS)
+    : null;
+  sensitivityTimer?.unref?.();
+  // 7.20.10: roh speichern, bereinigt einbetten (embedding.cleanText,
+  // Default an, Sprecherpräfix bleibt). Spalte embeddingTextMode.
+  const embeddingCleanTextCfg = resolveEmbeddingCleanTextConfig(cfg.embedding?.cleanText);
+  const neoFormatOptions = (idempotencyKey) => ({
+    idempotencyKey: idempotencyKey || undefined,
+    volatileStateAnnotation: volatileStateAnnotationCfg,
+    onError: (error) => host.logger.debug(`plur1bus-neo: state date falls back to UTC: ${describeError(error)}`),
+  });
   const NEO_RECALL_PRELUDE_LOG_MS = 2000;
   const runNeoGlobalSearch = (store, neoItems, queryVector, requester) => {
     if (!neoGlobalRecall.enabled || !Array.isArray(queryVector) || queryVector.length === 0) return null;
@@ -887,6 +944,10 @@ export function createEngine(host, config, testOptions = {}) {
     for (const hit of global.hits) neoItems.push(hit.item);
     const top = global.hits[0];
     host.logger.info(`plur1bus-neo: global candidate search scanned=${global.scanned} unique=${global.unique} eligible=${global.eligible} withVector=${global.withVector} hits=${global.hits.length}${top ? ` topSim=${top.similarity.toFixed(3)} topAgeDays=${top.ageDays.toFixed(1)}` : ""} index=${global.index}${global.indexLines ? `/${global.indexLines}` : ""} ms=${global.ms}`);
+    const cache = global.vectorCache;
+    if (cache) host.logger.debug(cache.disabled ? "plur1bus-neo: global vector cache disabled" : `plur1bus-neo: global vector cache hits=${cache.hits} misses=${cache.misses} loaded=${cache.loaded} uncached=${cache.uncached} overflow=${cache.overflow} evicted=${cache.evicted} refaults=${cache.refaults} verified=${cache.verified} verifyFailed=${cache.verifyFailed} coldReads=${cache.coldReads} coldBytes=${cache.coldBytes}`);
+    const capacity = cache?.capacityWarning;
+    if (capacity) host.logger.warn(`plur1bus-neo: global vector cache limit ${Math.round(capacity.maxBytes / 1048576)} MiB is smaller than the working set (wanted=${capacity.wanted} uncached=${capacity.overflow} refaults=${capacity.refaults}); vectors beyond the limit are read from disk on every recall. Raise PLUR1BUS_NEO_VECTOR_CACHE_MAX_BYTES (logged once per process).`);
     return new Set(global.hits.map((hit) => String(hit.item.id)));
   };
   // Der Wartungslauf nimmt sich die Warteschlange am Stueck vor. Die Frist
@@ -899,6 +960,12 @@ export function createEngine(host, config, testOptions = {}) {
   const EMOTION_REFINE_MAX_ROWS = 100;
   const EMOTION_REFINE_DEADLINE_MS = 240000;
   const EMOTION_REFINE_MAX_CONSECUTIVE_FAILURES = 3;
+  // 27.11.2026: Zeilen, deren Aufruf leer zurückkam (Claude-5.x-Verweigerung
+  // löst OpenClaw als text "" auf, nicht als Wurf), je Agent im Prozess
+  // gemerkt. Eine schon einmal gescheiterte Zeile löst den Breaker nicht mehr
+  // aus und wartet diese Frist ab, bevor sie erneut versucht wird.
+  const EMOTION_REFINE_ROW_RETRY_MS = 6 * 60 * 60 * 1000;
+  const emotionRefineRowFailures = new Map();
   // EMOTION_REFINE_ENCODING_MAX_TOKENS (19.09.2026): encodingCallLlm oben
   // (lib/encoding-llm.js) fragt seit der Acht-Dimensionen-Emotions-Label-
   // Map + Freitext-Grund eine deutlich längere Antwort ab als vorher — die
@@ -939,8 +1006,9 @@ export function createEngine(host, config, testOptions = {}) {
   const memoryAccountTopology = buildMemoryAccountTopology(hostMemoryConfig);
   const hostRoutingLoader = createHostRoutingLoader({ logger: host.logger, importRouting: host.routing });
   const classifyHostIncognitoSession = createHostIncognitoSessionClassifier({ logger: host.logger, importRouting: host.routing });
-  const turnRouteState = autoRecall ? { initPromise: null, registry: null } : null;
-  const getMemoryTurnRoutes = autoRecall ? async () => {
+  const needsTurnRoutes = autoRecall || neoEnabled || schicht15Enabled || gcEnabled;
+  const turnRouteState = needsTurnRoutes ? { initPromise: null, registry: null } : null;
+  const getMemoryTurnRoutes = needsTurnRoutes ? async () => {
     if (turnRouteState.registry) return turnRouteState.registry;
     if (!turnRouteState.initPromise) {
       turnRouteState.initPromise = (async () => {
@@ -957,7 +1025,7 @@ export function createEngine(host, config, testOptions = {}) {
     }
     return turnRouteState.initPromise;
   } : null;
-  const clearInitializedTurnRoutes = autoRecall ? async () => {
+  const clearInitializedTurnRoutes = needsTurnRoutes ? async () => {
     if (!turnRouteState.initPromise) return;
     const turnRoutes = await turnRouteState.initPromise;
     turnRoutes?.clear();
@@ -1242,8 +1310,14 @@ export function createEngine(host, config, testOptions = {}) {
   const neoRequester = (ctx = {}, event = {}) => ({
     requesterAgentId: [ctx?.agentId, event?.agentId].find(value => typeof value === "string" && value.trim()) || "",
     // ACL binding may not inherit routing defaults; an omitted trusted binding fails closed.
+    // 7.21.2: The host's hooks carry no workspaceKey, so workspace_shared
+    // records were invisible even to their own main agent. Without an
+    // explicit key the requester's key comes from its workspace directory,
+    // through configured paths/aliases only (workspaceKeyFromDirStrict).
     requesterWorkspaceKey: [ctx?.workspaceKey, event?.workspaceKey, ctx?.workspaceId, event?.workspaceId]
-      .find(value => typeof value === "string" && value.trim()) || "",
+      .find(value => typeof value === "string" && value.trim())
+      || workspaceKeyFromDirStrict([ctx?.workspaceDir, event?.workspaceDir].find(value => typeof value === "string" && value.trim()) || "", { workspaceAliases: neoWorkspaceAliases, rootDir: neoRoot })
+      || "",
     requesterOwnerId: [ctx?.ownerId, event?.ownerId, ctx?.userId, event?.userId].find(value => typeof value === "string" && value.trim()) || "",
   });
   const snapshotNeoContent = (content) => {
@@ -1267,6 +1341,11 @@ export function createEngine(host, config, testOptions = {}) {
       });
   };
   const snapshotNeoString = (value) => typeof value === "string" ? value : "";
+  // 7.20.10: Herkunft je Nachricht (nur kind/sourceRole) für die
+  // Kennzeichnung inter_session/subagent im Neo-Capture.
+  const snapshotNeoProvenance = (value) => (value && typeof value === "object"
+    ? { kind: snapshotNeoString(value.kind), sourceRole: snapshotNeoString(value.sourceRole) }
+    : undefined);
   const snapshotNeoMessages = (messages = []) => Array.isArray(messages)
     ? messages
         .filter(msg => msg && typeof msg === "object")
@@ -1274,6 +1353,7 @@ export function createEngine(host, config, testOptions = {}) {
           role: msg.role,
           content: snapshotNeoContent(msg.content),
           tool_call_id: msg.tool_call_id,
+          provenance: snapshotNeoProvenance(msg.provenance || msg.inputProvenance),
         }))
     : [];
   const recallInjectionKeys = new Set();
@@ -2106,7 +2186,8 @@ export function createEngine(host, config, testOptions = {}) {
 
   function findSafeDuplicateForValidity(candidates, text, validityWindow) {
     return candidates.find((candidate) => (
-      isSafeDuplicate(candidate.entry.text, text)
+      !groupSpeakerKey(candidate.entry)
+      && isSafeDuplicate(candidate.entry.text, text)
       && stableValidTimeValue(candidate.entry.validFrom) === stableValidTimeValue(validityWindow.validFrom)
       && stableValidTimeValue(candidate.entry.validUntil) === stableValidTimeValue(validityWindow.validUntil)
     ));
@@ -2435,6 +2516,7 @@ export function createEngine(host, config, testOptions = {}) {
 
   function isExpectedMergeCandidate(entry, expectedEntry, candidateId, accessCtx) {
     if (!entry || entry.id !== candidateId || entry.text !== expectedEntry.text) return false;
+    if (groupSpeakerKey(entry)) return false;
     if (entry.status && entry.status !== "active") return false;
     if (!hasEquivalentEpistemicMetadata(entry, expectedEntry)) return false;
     if (stableValidTimeValue(entry.validFrom) !== stableValidTimeValue(expectedEntry.validFrom)) return false;
@@ -2478,6 +2560,7 @@ export function createEngine(host, config, testOptions = {}) {
     agentId,
     selectedCandidate,
     accessCtx,
+    replacementOwnerUserId,
     workspaceDir,
     writeKey,
     prepareReplacement,
@@ -2485,8 +2568,11 @@ export function createEngine(host, config, testOptions = {}) {
     const candidateId = safeUuid(selectedCandidate?.entry?.id);
     const selectedText = selectedCandidate?.entry?.text;
     const queueKey = JSON.stringify([agentId, candidateId]);
+    const preservesUserBinding = (entry) => !entry || !isUserBoundKnowledgeSource(entry)
+      || (replacementOwnerUserId && entry.ownerUserId === replacementOwnerUserId);
     return runDurableMergeQueued(queueKey, async () => {
       const authoritativeCandidate = await db.getById(candidateId);
+      if (!preservesUserBinding(authoritativeCandidate)) return null;
       if (!isExpectedMergeCandidate(authoritativeCandidate, selectedCandidate.entry, candidateId, accessCtx)) {
         const staleErr = new Error("merge candidate is stale, no longer active, or no longer authorized");
         host.logger.warn(`memory-lancedb-namespaced: durable merge revalidation failed for agent=${agentId} candidate=${candidateId}: reason=stale-candidate`);
@@ -2505,7 +2591,8 @@ export function createEngine(host, config, testOptions = {}) {
         host.logger.warn(`memory-lancedb-namespaced: durable merge post-prepare revalidation read failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId}: ${describeError(revalidationErr)}`);
         throw revalidationErr;
       }
-      if (!isExpectedMergeCandidate(candidateAfterPreparation, authoritativeCandidate, candidateId, accessCtx)) {
+      if (!preservesUserBinding(candidateAfterPreparation)
+          || !isExpectedMergeCandidate(candidateAfterPreparation, authoritativeCandidate, candidateId, accessCtx)) {
         const staleErr = new Error("stale merge candidate changed during replacement preparation");
         host.logger.warn(`memory-lancedb-namespaced: durable merge post-prepare revalidation failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId}: reason=stale-candidate-post-prepare`);
         throw staleErr;
@@ -2542,7 +2629,8 @@ export function createEngine(host, config, testOptions = {}) {
           host.logger.warn(`memory-lancedb-namespaced: durable merge pre-delete revalidation read failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId} archive=${archivePath}: ${describeError(revalidationErr)}`);
           throw revalidationErr;
         }
-        if (!isExpectedMergeCandidate(candidateBeforeDelete, authoritativeCandidate, candidateId, accessCtx)) {
+        if (!preservesUserBinding(candidateBeforeDelete)
+            || !isExpectedMergeCandidate(candidateBeforeDelete, authoritativeCandidate, candidateId, accessCtx)) {
           const staleErr = new Error("stale merge candidate changed before original deletion");
           host.logger.warn(`memory-lancedb-namespaced: durable merge pre-delete revalidation failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId} archive=${archivePath}: reason=stale-candidate-pre-delete`);
           throw staleErr;
@@ -2638,7 +2726,9 @@ export function createEngine(host, config, testOptions = {}) {
     });
     try {
       return await pool.withWriteDb(storeAgentId, async (storeDb) => {
-      const vector = await embeddings.embed(params.text, { agentId: storeAgentId });
+      // 7.20.10: bereinigt einbetten, wörtlich speichern (lib/embedding-text.js).
+      const storeEmbedInput = prepareEmbeddingText(params.text, embeddingCleanTextCfg);
+      const vector = await embeddings.embed(storeEmbedInput.text, { agentId: storeAgentId });
       const categoryResult = params.category
         ? { category: params.category, reason: "caller-provided" }
         : categorizeMemoryWithReason(params.text);
@@ -2725,6 +2815,7 @@ export function createEngine(host, config, testOptions = {}) {
             agentId: storeAgentId,
             selectedCandidate: mergeCandidate,
             accessCtx: storeAccessCtx,
+            replacementOwnerUserId: ownerUserId,
             workspaceDir: storeCtx?.workspaceDir,
             writeKey: durableMergeWriteKey({
               workspaceKey: storeWorkspaceKey,
@@ -2782,16 +2873,18 @@ export function createEngine(host, config, testOptions = {}) {
                 return null;
               }
               const mergedImportance = Math.max(importance, authoritativeCandidate.importance ?? 0.5);
-              const mergedVector = await embeddings.embed(mergeResult.mergedText, { agentId: storeAgentId });
+              const mergedEmbedInput = prepareEmbeddingText(mergeResult.mergedText, embeddingCleanTextCfg);
+              const mergedVector = await embeddings.embed(mergedEmbedInput.text, { agentId: storeAgentId });
               const mergedValidTime = combineValidTimeForMerge(authoritativeCandidate, { validFrom: capturedValidFrom, validUntil: capturedValidUntil });
-              const mergedEntry = applyDynamicsDefaults({ id: replacementId, text: mergeResult.mergedText, summary: generateSummary(mergeResult.mergedText, summaryMaxWords), origin, vector: mergedVector, importance: mergedImportance, category, createdAt: Date.now(), mergedFrom: JSON.stringify(durableMergeLineage(authoritativeCandidate)), expiresAt, ...ownershipFields, ...durableMergeEpistemicMetadata(authoritativeCandidate), sourceTurnId: "", sourceMessageRole: "", sourceTimestamp: Date.now(), sourceUrl, evidenceQuote, scope, validFrom: mergedValidTime.validFrom, validUntil: mergedValidTime.validUntil }, Date.now(), halfLifeOverrides, { flashbulbEncodingEnabled });
+              const mergedEntry = applyDynamicsDefaults({ id: replacementId, text: mergeResult.mergedText, summary: generateSummary(mergeResult.mergedText, summaryMaxWords), origin, vector: mergedVector, importance: mergedImportance, category, createdAt: Date.now(), mergedFrom: JSON.stringify(durableMergeLineage(authoritativeCandidate)), expiresAt, ...ownershipFields, ...durableMergeEpistemicMetadata(authoritativeCandidate), sourceTurnId: "", sourceMessageRole: "", sourceTimestamp: Date.now(), sourceUrl, evidenceQuote, scope, validFrom: mergedValidTime.validFrom, validUntil: mergedValidTime.validUntil, embeddingTextMode: mergedEmbedInput.mode, sensitivity: classifySensitivityByRules(mergeResult.mergedText).sensitivity, sensitivitySource: "rules" }, Date.now(), halfLifeOverrides, { flashbulbEncodingEnabled });
               return { mergedEntry, mergeResult, mergedImportance };
             },
           });
           if (durableMerge) {
             const { mergedEntry, mergeResult, mergedImportance, authoritativeCandidate } = durableMerge;
             if (storeCtx.workspaceDir) appendCurationLog(storeCtx.workspaceDir, storeAgentId, { event: "memory.merged", timestamp: new Date().toISOString(), agentId: storeAgentId, memoryId: mergedEntry.id, text: mergeResult.mergedText.slice(0, 200), category, origin, reason: `merged_with:${authoritativeCandidate.id} (${mergeResult.reason || ""})`, relatedId: authoritativeCandidate.id });
-            if (storeCtx.workspaceDir && shouldPromoteMemory(category, mergedImportance, importanceResult.factQuality, schicht15MinImportance)) {
+            if (storeCtx.workspaceDir && !isUserBoundKnowledgeSource(mergedEntry)
+                && shouldPromoteMemory(category, mergedImportance, importanceResult.factQuality, schicht15MinImportance)) {
               trackKnowledgePending(storeCtx.workspaceDir, { sourceAgent: storeAgentId, memoryId: mergedEntry.id, category, importance: mergedImportance });
             }
             addTraceStoreDecision(trace, { action: "merge_allowed", memoryId: mergedEntry.id, reason: `merged_with:${authoritativeCandidate.id} (${mergeResult.reason || ""})` });
@@ -2810,7 +2903,7 @@ export function createEngine(host, config, testOptions = {}) {
 
       // 3. Normal store
       const summary = generateSummary(params.text, summaryMaxWords);
-      const entry = applyDynamicsDefaults({ id: randomUUID(), text: params.text, summary, origin, vector, importance, category, createdAt: Date.now(), mergedFrom: "[]", expiresAt, ...ownershipFields, sourceTurnId: "", sourceMessageRole: "", sourceTimestamp: Date.now(), sourceUrl, evidenceQuote, scope, validFrom: capturedValidFrom, validUntil: capturedValidUntil, epistemicStatus: decideEpistemicStatusForCapture({ text: params.text, sourceMessageRole: "", origin, cutoffFailed: !epistemicCutoffBoot.ok }) }, Date.now(), halfLifeOverrides, { flashbulbEncodingEnabled });
+      const entry = applyDynamicsDefaults({ id: randomUUID(), text: params.text, summary, origin, vector, importance, category, createdAt: Date.now(), mergedFrom: "[]", expiresAt, ...ownershipFields, sourceTurnId: "", sourceMessageRole: "", sourceTimestamp: Date.now(), sourceUrl, evidenceQuote, scope, validFrom: capturedValidFrom, validUntil: capturedValidUntil, embeddingTextMode: storeEmbedInput.mode, sensitivity: classifySensitivityByRules(params.text).sensitivity, sensitivitySource: "rules", epistemicStatus: decideEpistemicStatusForCapture({ text: params.text, sourceMessageRole: "", origin, cutoffFailed: !epistemicCutoffBoot.ok }) }, Date.now(), halfLifeOverrides, { flashbulbEncodingEnabled });
       await storeDb.store(entry);
       if (riCfg.enabled) {
         setImmediate(() => {
@@ -2826,7 +2919,8 @@ export function createEngine(host, config, testOptions = {}) {
         });
       }
       if (storeCtx.workspaceDir) appendCurationLog(storeCtx.workspaceDir, storeAgentId, { event: "memory.stored", timestamp: new Date().toISOString(), agentId: storeAgentId, memoryId: entry.id, text: params.text.slice(0, 200), category, origin, reason: "stored", relatedId: null });
-      if (storeCtx.workspaceDir && shouldPromoteMemory(category, importance, importanceResult.factQuality, schicht15MinImportance)) {
+      if (storeCtx.workspaceDir && !isUserBoundKnowledgeSource(entry)
+          && shouldPromoteMemory(category, importance, importanceResult.factQuality, schicht15MinImportance)) {
         trackKnowledgePending(storeCtx.workspaceDir, { sourceAgent: storeAgentId, memoryId: entry.id, category, importance });
       }
       addTraceStoreDecision(trace, { action: "stored_separately", memoryId: entry.id, reason: "stored" });
@@ -3042,6 +3136,8 @@ export function createEngine(host, config, testOptions = {}) {
     EMOTION_REFINE_DEADLINE_MS,
     EMOTION_REFINE_MAX_CONSECUTIVE_FAILURES,
     EMOTION_REFINE_MAX_ROWS,
+    EMOTION_REFINE_ROW_RETRY_MS,
+    emotionRefineRowFailures,
     encodingCallLlm,
     episodeExtractionLlmCfg,
     findNeoRecord,
@@ -3194,6 +3290,7 @@ export function createEngine(host, config, testOptions = {}) {
     // Operations already running are awaited first (E2 Task 3); new ones are
     // refused because `closing` is set synchronously below. Both steps stay
     // inside the budget race.
+    if (sensitivityTimer) clearInterval(sensitivityTimer);
     closing = Promise.race([
       Promise.resolve()
         .then(() => memoryOpsContext.drain())
@@ -3315,7 +3412,9 @@ export function createEngine(host, config, testOptions = {}) {
     neoEmbeddingDrainImpact,
     neoEmbeddingDrainMaxItems,
     neoEnabled,
+    neoFormatOptions,
     neoGlobalRecall,
+    neoPromptRecall,
     neoRequester,
     neoRoot,
     neoWorkerRuntime,
@@ -3394,6 +3493,13 @@ export function createEngine(host, config, testOptions = {}) {
     runSpeakerProposalPipeline,
     ...(testOptions.internals ?? {}),
     embeddings,
+    // 7.20.10: Auto-Recall-Regeln, Zustandsdatum, bereinigte Einbettung.
+    embeddingCleanTextCfg,
+    qualityWeightingCfg,
+    volatileStateAnnotationCfg,
+    // 7.21.2: Herkunftsgewichtung, Vertraulichkeit.
+    contextWeightingCfg,
+    sensitivityStore,
   };
 
   // Registration views (spec 3.1: views over EngineInternals are built once,
@@ -3442,7 +3548,9 @@ export function createEngine(host, config, testOptions = {}) {
     "mergingEnabled",
     "namespaceLayout",
     "neoEnabled",
+    "neoFormatOptions",
     "neoGlobalRecall",
+    "neoPromptRecall",
     "neoRequester",
     "neoWorkerRuntime",
     "overlayLlmCfg",
@@ -3466,6 +3574,7 @@ export function createEngine(host, config, testOptions = {}) {
     "schicht15Enabled",
     "semanticCompressionCfg",
     "semanticLensCfg",
+    "baseDbPath",
     "sharedMemoryPool",
     "skillLedgerDirForAgent",
     "skillMinerEnabled",
@@ -3477,6 +3586,11 @@ export function createEngine(host, config, testOptions = {}) {
     "traceEnabled",
     "traceInPrompt",
     "workspacePolicyGuard",
+    "embeddingCleanTextCfg",
+    "qualityWeightingCfg",
+    "volatileStateAnnotationCfg",
+    "contextWeightingCfg",
+    "sensitivityStore",
   ];
   const recallContextExtras = {
     MAX_PROMPT_REPLY_OUTCOME_READ_BYTES,
@@ -3510,6 +3624,7 @@ export function createEngine(host, config, testOptions = {}) {
     "duplicateThreshold",
     "embeddings",
     "emotionIntensityHalfLifeFactor",
+    "embeddingCleanTextCfg",
     "emotionalPool",
     "episodeExtractionLlmCfg",
     "epistemicCutoffBoot",
@@ -3574,6 +3689,7 @@ export function createEngine(host, config, testOptions = {}) {
     "durableMergeEpistemicMetadata",
     "durableMergeLineage",
     "durableMergeWriteKey",
+    "embeddingCleanTextCfg",
     "embeddings",
     "emotionIntensityHalfLifeFactor",
     "emotionalPool",
@@ -3613,6 +3729,8 @@ export function createEngine(host, config, testOptions = {}) {
     "traceEnabled",
     "withDurableMerge",
     "workspacePolicyGuard",
+    "contextWeightingCfg",
+    "sensitivityStore",
   ], {
     KNOWLEDGE_LOCK_FILE,
     appendConflictLog,

@@ -1,14 +1,23 @@
 #!/bin/bash
 # TTS Reply Helper - Generates MEDIA directive if TTS enabled
-# Usage: tts-auto.sh <agent-id> "<response-text>"
+# Usage: tts-auto.sh <agent-id> <response-text|--stdin>
+#        tts-auto.sh bernhardine "<german-text>" "<polish-text>"   (always German + Polish)
 # Selected ElevenLabs voice is kept across languages; legacy voices may use Piper.
 
 AGENT_ID="$1"
-RESPONSE_TEXT="$2"
 case "$AGENT_ID" in main|bernhardine|heisenberg) ;; *) echo "ERR:invalid agent" >&2; exit 1;; esac
 
+if [ "$AGENT_ID" = bernhardine ]; then
+    exec "$(dirname "$0")/tts-bilingual.sh" "$@"
+fi
+
+RESPONSE_TEXT="$2"
+if [ "$RESPONSE_TEXT" = "--stdin" ]; then
+    RESPONSE_TEXT=$(cat) || { echo "ERR:speech input failed" >&2; exit 1; }
+fi
+
 # Bail out if text is empty or whitespace-only (prevents silent audio)
-if [ -z "$(echo "$RESPONSE_TEXT" | tr -d '[:space:]')" ]; then
+if [ -z "$(printf '%s' "$RESPONSE_TEXT" | tr -d '[:space:]')" ]; then
     exit 0
 fi
 
@@ -46,7 +55,7 @@ fi
 VOICE=$($MANAGER get-voice "$AGENT_ID" 2>/dev/null || echo "thorsten")
 
 # Generate with the selected voice. Never send another speaker/language silently.
-if "$GENERATOR" "$RESPONSE_TEXT" "$VOICE" "${TMP_FILE}.wav" "$AGENT_ID" >/dev/null; then
+if printf '%s' "$RESPONSE_TEXT" | "$GENERATOR" --stdin "$VOICE" "${TMP_FILE}.wav" "$AGENT_ID" >/dev/null; then
     :
 else
     case "$VOICE" in
@@ -58,7 +67,7 @@ else
     esac
     FALLBACK="${FALLBACK_VOICE[$AGENT_ID]:-thorsten}"
     echo "WARN:TTS falling back to Piper ($FALLBACK) for $AGENT_ID" >&2
-    if ! "$GENERATOR" "$RESPONSE_TEXT" "$FALLBACK" "${TMP_FILE}.wav" "$AGENT_ID" >/dev/null; then
+    if ! printf '%s' "$RESPONSE_TEXT" | "$GENERATOR" --stdin "$FALLBACK" "${TMP_FILE}.wav" "$AGENT_ID" >/dev/null; then
         echo "ERR:TTS fallback failed for $AGENT_ID" >&2
         rm -f "${TMP_FILE}.wav"
         exit 1

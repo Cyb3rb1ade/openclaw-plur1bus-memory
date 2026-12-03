@@ -67,6 +67,19 @@ test("vergleicht nur die Werte, die das Dashboard schreiben darf", () => {
   assert.equal(pendingChanges(running, eff({ ...base, recall: { dedupJaccard: 0.1 } })).size, 0);
 });
 
+test("markiert Temperamente je Agent, auch die Zeile für alle anderen", () => {
+  const eff = (raw) => resolveEffectiveConfig(raw);
+  const warm = { preset: "warm", baseline: { joy: 0.35, trust: 0.5 }, sensitivity: 1.5, decayMultiplier: 1.3 };
+  const running = eff({ emotion: { temperaments: { bernhardine: warm, default: { preset: "feurig", sensitivity: 1.8, decayMultiplier: 1.5 } } } });
+  // Gleicher Inhalt in anderer Schlüsselreihenfolge ist keine Änderung.
+  const reordered = eff({ emotion: { temperaments: { default: { decayMultiplier: 1.5, sensitivity: 1.8, preset: "feurig" }, bernhardine: { ...warm } } } });
+  assert.equal(pendingChanges(running, reordered).size, 0);
+  const saved = eff({ emotion: { temperaments: { bernhardine: warm, main: { preset: "stoisch", sensitivity: 0.5, decayMultiplier: 0.6 } } } });
+  const projected = projectPendingChanges(running, { status: "ok", config: saved, mtimeMs: 7 });
+  assert.deepEqual(projected.ids, ["temperament:default", "temperament:main"]);
+  assert.doesNotMatch(JSON.stringify(projected), /stoisch|feurig/, "nur Kennungen, keine Werte");
+});
+
 test("die Projektion liefert Kennungen und Zeitpunkt, nie Werte aus der Datei", () => {
   const projected = projectPendingChanges(resolveEffectiveConfig({ autoRecall: true }), { status: "ok", config: resolveEffectiveConfig({ autoRecall: false }), mtimeMs: 1000 });
   assert.deepEqual(projected, { status: "ok", ids: ["feature.autoRecall"], count: 1, savedAt: 1000 });
@@ -78,6 +91,17 @@ test("die Projektion liefert Kennungen und Zeitpunkt, nie Werte aus der Datei", 
   });
   assert.deepEqual(full.pending.ids, ["feature.merging"]);
   assert.doesNotMatch(JSON.stringify(full.pending), /SECRET/);
+});
+
+test("die Verkettung zeigt bis zum Reload die wirksame Frist und Betriebsart", async () => {
+  const config = { recall: { supersession: { timeoutMs: 150, mode: "off" } } };
+  const saved = resolveEffectiveConfig({ recall: { supersession: { timeoutMs: 250, mode: "shadow" } } });
+  const html = await render({ config, extra: { fileConfig: { status: "ok", config: saved, mtimeMs: Date.now() } } });
+  assert.match(html, /2 saved changes not yet running/);
+  assert.match(html, /Supersession timeout \(ms\)<span class="pending-mark"/);
+  assert.match(html, /Supersession mode<span class="pending-mark"/);
+  assert.match(html, /<output[^>]*>150 ms<\/output>/);
+  assert.match(html, /Supersession lookup is off/);
 });
 
 function host(agents = 3) {

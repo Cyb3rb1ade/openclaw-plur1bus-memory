@@ -6,6 +6,35 @@
  * warm-only path hand `runMergedNamespaceRecall` the same object.
  */
 
+import { cleanQueryForEmbedding, shortenAutoRecallQuery } from "../../lib/embedding-text.js";
+import { normalizeMemorySessionKey, resolveSessionEchoCutoff } from "../../lib/recall-pipeline.js";
+
+/**
+ * The automatic recall's rules for one turn (7.20.10, createAutoRecallPolicy
+ * in lib/recall-pipeline.js): prompt echoes and memories of the running
+ * conversation that are still in context are left out, the rest is weighted
+ * by quality. The context boundary comes from `event.messages` (the last
+ * compaction, else the last 6 h). memory_recall/memory_search never pass it.
+ *
+ * @param {Record<string, any>} ctx The recall context (`qualityWeightingCfg`).
+ * @param {Record<string, any>} event The before_prompt_build event (`prompt`, `messages`, `sessionKey`).
+ * @param {Record<string, any>|undefined} hookCtx The hook context (`sessionKey`).
+ * @param {number} [now] Clock for the 6 h fallback window.
+ * @returns {{query: string, sessionKey: string, sessionContextSince: number, qualityWeighting: object, mergeTurnParts: boolean, now: number}}
+ */
+export function autoRecallPolicyOptionsFor(ctx, event, hookCtx, now = Date.now()) {
+  return {
+    query: event?.prompt,
+    sessionKey: normalizeMemorySessionKey(hookCtx?.sessionKey || event?.sessionKey),
+    sessionContextSince: resolveSessionEchoCutoff(event?.messages, { now }).since,
+    qualityWeighting: ctx.qualityWeightingCfg,
+    // 7.21.1: recall.mergeTurnParts (Standard an) und die Bezugszeit für das
+    // Alter der Assistenten-Antworten.
+    mergeTurnParts: ctx.cfg?.recall?.mergeTurnParts !== false,
+    now,
+  };
+}
+
 /**
  * The parameter object for `runMergedNamespaceRecall` / `runRecallPipeline`
  * on the automatic recall path. Engine-wide settings come from `ctx`; the
@@ -29,7 +58,16 @@
  * @param {Function|null} call.querySummarizer Long-query summarizer (an LLM call), or null.
  * @param {Function|null} call.retrievalLogger Retrieval-ledger writer, or null.
  * @param {boolean} [call.readOnly] Persist nothing (no canonical cache, no graph metrics).
- * @returns {Record<string, any>} The pipeline parameters.
+ * @param {object|null} [call.autoRecallPolicy] 7.20.10: autoRecallPolicyOptionsFor() of this turn.
+ * @param {number|null} [call.embedDeadlineAt] 7.21.1: latest instant (epoch ms)
+ *   the pipeline waits for the query vector before it falls back.
+ * @param {boolean} [call.keywordFallback] 7.21.1: keyword/recent fallback when
+ *   the query vector is late or the embedding fails (per-turn recall only).
+ * `lexicalArm` comes from `ctx.cfg.recall.lexicalArm` and is passed only in
+ * mode "shadow" or "on"; otherwise it is null and the pipeline runs as before.
+ * @returns {Record<string, any>} The pipeline parameters. `embeddingQuery`
+ *   (7.20.10) is the prompt without host envelopes (cleanQueryForEmbedding);
+ *   the query vector comes from it, rerank and echo check read `query`.
  */
 export function autoRecallParams(ctx, {
   query,
@@ -47,6 +85,10 @@ export function autoRecallParams(ctx, {
   querySummarizer,
   retrievalLogger,
   readOnly = false,
+  autoRecallPolicy = null,
+  embedDeadlineAt = null,
+  keywordFallback = false,
+  contextPolicy = null,
 }) {
   const {
     adaptiveBudgetCfg,
@@ -57,6 +99,7 @@ export function autoRecallParams(ctx, {
     canonicalMinScore,
     dedupEnabled,
     dedupJaccard,
+    embeddingCleanTextCfg,
     embeddings,
     host,
     maxPromptMemories,
@@ -68,8 +111,17 @@ export function autoRecallParams(ctx, {
     softBudgetFallback,
     summaryMaxWords,
   } = ctx;
+  // recall.lexicalArm (Standard aus): nur in "shadow"/"on" an die Pipeline.
+  const lexicalArmCfg = ctx.cfg?.recall?.lexicalArm;
+  const lexicalArmOn = Boolean(lexicalArmCfg && (lexicalArmCfg.mode === "shadow" || lexicalArmCfg.mode === "on"));
   return {
     query,
+    // Kanonische Treffer zusaetzlich zu maxPromptMemories (7.20.6).
+    canonicalOutsideLimit: true,
+    autoRecallPolicy,
+    // 7.20.10: Anfragevektor ohne Hüllen (Transkript-Umschlag,
+    // Zeitstempel, Metadaten); Rerank und Echo-Prüfung lesen weiter query.
+    embeddingQuery: shortenAutoRecallQuery(cleanQueryForEmbedding(query, embeddingCleanTextCfg)),
     phaseTimer: timer,
     softBudgetFallback,
     embeddings,
@@ -89,6 +141,7 @@ export function autoRecallParams(ctx, {
     candidateTopK,
     rerankerTimeoutMs: rerankerCfg.timeoutMs ?? 5000,
     rerankerFallbackOnError: rerankerCfg.fallbackOnError !== false,
+    rerankerGroupHeader: rerankerCfg.groupHeader,
     summaryMaxWords,
     querySummarizer,
     logger: host.logger,
@@ -110,5 +163,11 @@ export function autoRecallParams(ctx, {
     decisionTrace,
     retrievalLogger,
     readOnly,
+    embedDeadlineAt,
+    keywordFallback,
+    // 7.21.2: Herkunftsgewichtung (lib/recall-context.js), nur Auto-Recall.
+    contextPolicy,
+    // Volltext-Arm (lib/recall-lexical-arm.js), Standard aus.
+    lexicalArm: lexicalArmOn ? { ...lexicalArmCfg } : null,
   };
 }

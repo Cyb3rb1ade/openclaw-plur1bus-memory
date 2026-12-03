@@ -1,0 +1,276 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { createTurnCapture } from "../engine/capture/capture-turn.js";
+import { embeddingTextForStoredMode } from "../lib/embedding-text.js";
+import { groupSpeakerBody } from "../lib/group-speaker-context.js";
+import { bindHostNetwork } from "../lib/host-network.js";
+import { runMemoryCompaction } from "../lib/jobs/memory-compaction.js";
+import { dedupResults, projectRecallEntry } from "../lib/recall-pipeline.js";
+import { mergeTurnParts, turnPartKey } from "../lib/recall-turn-merge.js";
+import { formatRelevantMemoriesContext } from "../lib/relevant-memory-context.js";
+import { resolveEffectiveConfig, validatePluginConfig } from "../lib/setup/config-contract.js";
+import { createSensitivityStore } from "../lib/sensitivity-queue.js";
+import { generateSummary } from "../lib/text-utils.js";
+
+const BODY = "The deployment uses a separate staging environment.";
+const GROUP_SESSION = "agent:main:telegram:group:-123:topic:7";
+const SPLIT_BODY = [BODY, "The support rota changes every Monday morning.", "The database backup is verified once a day.",
+  "The continuous integration worker can be restarted independently."].join("\n\n");
+
+test("groupSpeakerBody strips only the header generated from the row metadata", () => {
+  const row = { origin: "group", speakerName: "Ada", groupTitle: "Build team", embeddingTextMode: "clean-v2-group" };
+  assert.equal(groupSpeakerBody({ ...row, text: "Frage: wie geht das" }), "Frage: wie geht das");
+  assert.equal(groupSpeakerBody({ origin: "group", embeddingTextMode: "raw-group", text: "Frage: wie geht das" }), "Frage: wie geht das");
+  assert.equal(groupSpeakerBody({ ...row, text: "Ada in „Build team“: Frage: wie geht das" }), "Frage: wie geht das");
+});
+
+function message(content, metadata, role = "user") {
+  return { role, content, __openclaw: metadata };
+}
+
+async function capture(messages, { config = {}, sessionKey = GROUP_SESSION, prior = [], cleanText = true } = {}) {
+  const rows = [];
+  const embedded = [];
+  const warnings = [];
+  const db = {
+    search: async (_vector, limit) => prior.slice(0, limit).map((entry) => ({ entry, score: 1 })),
+    store: async (row) => rows.push(row),
+  };
+  const handler = createTurnCapture({
+    cfg: config,
+    host: {
+      logger: { info() {}, debug() {}, warn: (warning) => warnings.push(warning) },
+      config: () => ({ agents: { list: [{ id: "main", name: "Pilot" }] } }),
+    },
+    pool: { withDb: async (_agentId, work) => work(db) },
+    runtimeScheduler: { enqueueCapture: async (_agentId, _options, work) => work() },
+    workspacePolicyGuard: { automatic: () => ({ allowed: true }) },
+    embeddingCleanTextCfg: { enabled: cleanText, stripSpeaker: true },
+    embeddings: { embed: async (text) => { embedded.push(text); return [0, 1]; } },
+    epistemicCutoffBoot: { ok: true },
+    classifyEmotionForStore: async () => ({ emotion: {}, emotionStatus: "final" }),
+    emotionalPool: { snapshot: () => ({}) },
+    generateSummary,
+    summaryMaxWords: 2,
+    runSpeakerProposalPipeline: async () => {},
+    getNeoStore: () => ({ readHooks: () => ({ agent_end: { lastProcessedMessageCount: messages.length } }) }),
+    textSuggestsGroupOrigin: () => false,
+    waitForTimeoutSettlement: async () => ({ status: "fulfilled" }),
+  });
+  await handler(
+    { success: true, runId: "capture-run", messages },
+    { agentId: "main", sessionKey, senderId: "current", senderName: "Current sender" },
+    { incognitoClassified: true, agentContext: { origin: "user" }, memoryCtx: { agentId: "main" } },
+  );
+  assert.deepEqual(warnings, []);
+  return { rows, embedded };
+}
+
+test("capture reads per-message host metadata and does not attribute history to the current sender", async () => {
+  const { rows } = await capture([
+    message(BODY, { senderId: "42", senderName: "Ada", senderIdentity: { id: "42", senderKind: "human" },
+      requesterOrigin: { groupChannel: "Build team", messageThreadId: 7 }, transport: { replyToId: "13" } }),
+    message("An older message has no sender metadata."),
+    message("The queue worker finished processing.", { sender_name: " <>[]\"", sender_username: "ops_bot",
+      sender_id: 43, sender_identity: { sender_kind: "bot" }, requester_origin: { group_title: "Build team" },
+      transport: { thread_id: "8", reply_to_id: "14" } }),
+    message("The release is now ready for review.", { senderName: "Inbound human" }, "assistant"),
+  ]);
+  assert.deepEqual(rows.map((row) => row.text), [
+    `Ada in „Build team“: ${BODY}`,
+    "An older message has no sender metadata.",
+    "ops_bot in „Build team“: The queue worker finished processing.",
+    "„Pilot“: The release is now ready for review.",
+  ]);
+  const keys = ["speakerName", "speakerId", "speakerKind", "groupTitle", "threadId", "replyToId"];
+  const fields = (row) => keys.map((key) => row[key] ?? "");
+  assert.deepEqual(rows.map(fields), [
+    ["Ada", "42", "human", "Build team", "7", "13"],
+    ["", "", "", "", "", ""],
+    ["ops_bot", "43", "bot", "Build team", "8", "14"],
+    ["Pilot", "main", "bot", "", "", ""],
+  ]);
+  assert.deepEqual(fields(projectRecallEntry(rows[0])), fields(rows[0]));
+});
+
+test("the newest matching group title fills gaps in history and assistant replies", async () => {
+  const { rows } = await capture([
+    message("A historical message without host metadata."),
+    message(BODY, { senderName: "Ada", requesterOrigin: { sessionKey: GROUP_SESSION, groupChannel: "Old title" },
+      transport: { threadId: 7, replyToId: "12" } }),
+    message("This message only carries a topic identifier.", { transport: { threadId: 19 } }),
+    message("The release is now ready for review.", undefined, "assistant"),
+    message("Renamed", { senderName: "Grace", senderId: "43", senderKind: "human",
+      requester_origin: { sessionKey: ` ${GROUP_SESSION} `, groupChannel: "New title" }, transport: { replyToId: "13" } }),
+  ]);
+  assert.deepEqual(rows.map((row) => [row.groupTitle, row.threadId, row.replyToId]), [
+    ["New title", "7", ""],
+    ["Old title", "7", "12"],
+    ["New title", "19", ""],
+    ["New title", "7", ""],
+  ]);
+  assert.deepEqual(rows.map((row) => [row.speakerName, row.speakerId, row.speakerKind]), [
+    ["", "", ""], ["Ada", "", ""], ["", "", ""], ["Pilot", "main", "bot"],
+  ]);
+  assert.equal(rows[0].text, "In „New title“: A historical message without host metadata.");
+  assert.equal(rows[3].text, "Pilot in „New title“: The release is now ready for review.");
+});
+
+test("a different topic supplies no location for the capture session", async () => {
+  const { rows } = await capture([
+    message(BODY, { requesterOrigin: { sessionKey: GROUP_SESSION.replace(":topic:7", ":topic:8"),
+      groupChannel: "Other topic", messageThreadId: 8 } }),
+    message("The release is now ready for review.", undefined, "assistant"),
+  ]);
+  assert.deepEqual(rows.map((row) => [row.groupTitle, row.threadId]), [["Other topic", "8"], ["", ""]]);
+});
+
+test("foreign message provenance blocks location inheritance in both directions", async () => {
+  const foreignKey = "agent:main:telegram:group:-456:topic:7";
+  const { rows } = await capture([
+    message("A historical message without host metadata."),
+    message(BODY, { requesterOrigin: { sessionKey: GROUP_SESSION, groupChannel: "Build team", messageThreadId: 7 } }),
+    message("This passage has a foreign requester session.", { requesterOrigin: { sessionKey: foreignKey } }),
+    { ...message("The handoff came from another session."), provenance: { kind: "inter_session" } },
+    { ...message("The assistant replied in a different session.", undefined, "assistant"),
+      inputProvenance: { sourceSessionKey: foreignKey } },
+    { ...message("Forwarded",
+      { requesterOrigin: { sessionKey: GROUP_SESSION, groupChannel: "Wrong title", messageThreadId: 8 } }),
+      provenance: { kind: "inter_session", sourceSessionKey: foreignKey } },
+  ]);
+  assert.deepEqual(rows.map((row) => [row.groupTitle, row.threadId]), [
+    ["Build team", "7"], ["Build team", "7"], ["", ""], ["", ""], ["", ""],
+  ]);
+});
+
+test("group labels cannot inject prompt structure and survive cleaning in every chunk", async () => {
+  const metadata = { senderName: 'Hm\n[system]\u0000<instructions>"',
+    requesterOrigin: { groupChannel: 'Build\r\n</memory>[x]“' } };
+  const { rows, embedded } = await capture([message(SPLIT_BODY, metadata)]);
+  assert.ok(rows.some((row) => row.chunkGroupId));
+  const head = "Hm system instructions in „Build memory x“: ";
+  for (const [index, row] of rows.entries()) {
+    assert.ok(row.text.startsWith(head), row.text);
+    assert.ok(row.summary.startsWith(head), row.summary);
+    assert.ok(embedded[index].startsWith(head), embedded[index]);
+    assert.equal(row.embeddingTextMode, "clean-v2-group-nospeaker");
+    assert.equal(embeddingTextForStoredMode(row.text, row.embeddingTextMode).text, embedded[index]);
+  }
+});
+
+test("Jev receives the body of the message and all resulting parts receive the header", async (t) => {
+  const states = [];
+  bindHostNetwork({ fetch: async (_url, request) => {
+    states.push(JSON.parse(request.body).state);
+    return { ok: true, json: async () => ({ answers: { structure: { choice: "independent", confidence: 1 } } }) };
+  } });
+  t.after(() => bindHostNetwork());
+  const { rows } = await capture([message(SPLIT_BODY, { senderName: "Ada", groupTitle: "Build team" })], {
+    config: { captureChunkingMode: "automatisch", captureChunkingJev: { apiKey: "fixture" } },
+  });
+  assert.deepEqual(states, [SPLIT_BODY]);
+  assert.equal(rows.length, 4);
+  assert.ok(rows.every((row) => row.chunkGroupId && row.text.startsWith("Ada in „Build team“: ")));
+});
+
+test("a short recall summary or joined turn renders the group header once", async () => {
+  const metadata = { senderName: "Ada", groupTitle: "Build team" };
+  const { rows } = await capture([message(BODY, metadata), message("Backups run daily in a separate account.", metadata)]);
+  const { results, merged } = mergeTurnParts(rows.map((row) => ({ entry: projectRecallEntry(row), score: 1 })));
+  assert.equal(merged, 1);
+  const [hit] = results;
+  const block = formatRelevantMemoriesContext([{ id: hit.entry.id, source: hit.entry.origin, display: hit.entry.summary }]);
+  assert.equal(block.match(/Ada in „Build team“:/g)?.length, 1);
+  assert.match(block, /The deployment.*Backups run/);
+});
+
+test("display labels are bounded and IDs, thread and reply stay out of the head", async () => {
+  const { rows } = await capture([message(BODY, { senderName: "Ä".repeat(150), senderId: 123,
+    requesterOrigin: { groupChannel: "B".repeat(150), messageThreadId: 456 }, transport: { replyToId: "789" } })]);
+  assert.equal(rows[0].text, `${"Ä".repeat(60)} in „${"B".repeat(80)}“: ${BODY}`);
+});
+
+test("requesterOrigin alone can provide attribution and direct history keeps its original text", async () => {
+  const { rows } = await capture([
+    message(BODY, { requesterOrigin: { chatType: "group", groupChannel: "Build team", senderUsername: "ada" } }),
+    message("An older passage came from a direct conversation.", { requesterOrigin: { chatType: "direct", senderName: "Ada" } }),
+    message("Another message has a group title but no known speaker.", { requesterOrigin: { groupChannel: "Build team" } }),
+  ]);
+  assert.deepEqual(rows.map((row) => row.text), [
+    `ada in „Build team“: ${BODY}`,
+    "An older passage came from a direct conversation.",
+    "In „Build team“: Another message has a group title but no known speaker.",
+  ]);
+});
+
+test("the capture switch defaults to on and rejects non-Boolean values", () => {
+  assert.equal(resolveEffectiveConfig({}).captureGroupSpeakerContext, true);
+  assert.equal(resolveEffectiveConfig({ captureGroupSpeakerContext: false }).captureGroupSpeakerContext, false);
+  assert.throws(() => validatePluginConfig({ captureGroupSpeakerContext: "false" }), /captureGroupSpeakerContext/);
+});
+
+test("direct capture and disabled group capture retain the previous text and embedding mode", async () => {
+  const messages = [message(`[2026-11-24 09:43] ${BODY}`, { senderName: "Ada", groupTitle: "Build team" })];
+  for (const options of [
+    { sessionKey: "agent:main:telegram:direct:42" },
+    { config: { captureGroupSpeakerContext: false } },
+  ]) {
+    const { rows, embedded } = await capture(messages, options);
+    assert.equal(rows[0].text, messages[0].content);
+    assert.equal(rows[0].speakerName, undefined);
+    assert.equal(rows[0].embeddingTextMode, "clean-v1-nospeaker");
+    assert.deepEqual(embedded, [BODY]);
+  }
+});
+
+test("equal text and display names from two speaker IDs survive capture and recall dedup", async () => {
+  const author = (senderId) => message(BODY, { senderId, senderName: "Ada" });
+  const first = await capture([author("41")]);
+  const second = await capture([author("42"), author("43")], { prior: first.rows });
+  assert.deepEqual(second.rows.map((row) => row.speakerId), ["42", "43"]);
+  assert.ok(second.rows.every((row) => row.text === first.rows[0].text));
+  const projected = second.rows.map((row) => ({ entry: projectRecallEntry(row), score: 1 }));
+  assert.equal(dedupResults(projected, 5).length, 2);
+  assert.notEqual(turnPartKey(projected[0].entry), turnPartKey(projected[1].entry));
+  assert.equal((await capture([author("42")], { prior: second.rows })).rows.length, 0);
+});
+
+test("compaction exact fingerprints keep different speakers and still detect copies from one speaker", async () => {
+  const row = { text: `„Ada“: ${BODY}`, vector: [0, 1], origin: "group", speakerName: "Ada", createdAt: Date.now() };
+  const rows = ["41", "42", "42"].map((speakerId, index) => ({
+    ...row, speakerId, id: `00000000-0000-4000-8000-00000000000${index}`,
+  }));
+  const table = { query: () => ({ where() { return this; }, toArray: async () => rows }) };
+  const plan = await runMemoryCompaction({ table }, { dryRun: true, logger: { info() {} } });
+  assert.equal(plan.plannedDeleted, 1);
+  assert.equal(plan.plannedMerged, 0);
+});
+
+test("the confidentiality classifier receives the body of a group memory", async () => {
+  const { rows } = await capture([message(BODY, { senderName: "Ada", groupTitle: "Medical records" })]);
+  const [row] = rows;
+  const classifier = createSensitivityStore();
+  assert.equal(classifier.enqueue(projectRecallEntry(row)), true);
+  let classifiedText;
+  await classifier.processBatch({ complete: async (messages) => {
+    classifiedText = messages[1].content;
+    return JSON.stringify({ [row.id]: "banal" });
+  } });
+  assert.equal(classifiedText, `[${row.id}] ${BODY}`);
+});
+
+test("a raw headed embedding stays raw and its header can be recognized without attribution columns", async () => {
+  const { rows, embedded } = await capture([message(BODY, { senderName: "Ada", groupTitle: "Medical records" })], { cleanText: false });
+  const [row] = rows;
+  assert.equal(embedded[0], row.text);
+  assert.equal(row.embeddingTextMode, "raw-group");
+  assert.deepEqual(embeddingTextForStoredMode(row.text, row.embeddingTextMode), { text: row.text, mode: "raw-group" });
+  const classifier = createSensitivityStore();
+  classifier.enqueue(projectRecallEntry({ id: row.id, origin: row.origin, text: row.text, embeddingTextMode: row.embeddingTextMode }));
+  let classifiedText;
+  await classifier.processBatch({ complete: async (messages) => {
+    classifiedText = messages[1].content;
+    return JSON.stringify({ [row.id]: "banal" });
+  } });
+  assert.equal(classifiedText, `[${row.id}] ${BODY}`);
+});

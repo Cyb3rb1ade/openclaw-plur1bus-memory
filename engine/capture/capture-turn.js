@@ -12,8 +12,10 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { deriveBudgetedSignal, isAbortError, isBudgetExhaustion, throwIfAborted } from "../../lib/abort.js";
-import { categorizeMemoryWithReason } from "../../lib/categorize.js";
+import { captureSourceFromProvenance, categorizeMemoryWithReason } from "../../lib/categorize.js";
 import { lightDream, writeLightDreamToVault } from "../../lib/dreaming/light-dream.js";
+import { lightDreamIdentity } from "./light-dream-identity.js";
+import { classifySensitivityByRules } from "../../lib/sensitivity.js";
 import { recordLightDreamRun } from "../../lib/dreaming/dreaming-status-provider.js";
 import { serializeEmotionalValence } from "../../lib/emotion.js";
 import { filterAlreadyEpisoded, mergeEpisodedTurnIds, resolveWatermarkAdvance } from "../../lib/episode-watermark.js";
@@ -30,10 +32,17 @@ import { buildEdgesForSession, buildEpisodeAnchorEdges, createGraphMetrics, extr
 import { resolveMemoryRequestContext } from "../../lib/memory-request-context.js";
 import { shouldTriggerReflection } from "../../lib/meta-cognition.js";
 import { createNeoStore, isInjectedContextText, turnEventsFromMessages, turnIdentityParams } from "../../lib/neo-arch.js";
+import { graphEdgeExistenceIndex } from "../../lib/graph-edge-index.js";
 import { planReminderExtraction } from "../../lib/reminder-extraction.js";
 import { saveReminder } from "../../lib/reminder-store.js";
-import { isBackgroundTurn, shouldSkipAutoCaptureForInternalTurn } from "../../lib/runtime-scheduler.js";
-import { trySafeWarn } from "../../lib/safe-logging.js";
+import { reminderTurnSession } from "../../lib/reminder-visibility.js";
+import { classifyCaptureSource, isBackgroundTurn, shouldSkipAutoCaptureForInternalTurn } from "../../lib/runtime-scheduler.js";
+import { isWorkspaceSubagent } from "../../lib/chat-model.js";
+import { normalizeMemorySessionKey } from "../../lib/query-echo.js";
+import { isContentFreeHostEnvelope } from "../../lib/recall-quality.js";
+import { prepareEmbeddingText } from "../../lib/embedding-text.js";
+import { extractGroupSessionLocation, extractGroupSpeakerContext, groupSpeakerKey, groupSpeakerPrefix } from "../../lib/group-speaker-context.js";
+import { safeDebug, trySafeWarn } from "../../lib/safe-logging.js";
 import { appendDestructiveOpLog } from "../../lib/sql-safety.js";
 import { extractMediaOutputIds, stripMediaOutputIdToken } from "../../lib/speaker-segment-schema.js";
 import { enqueuePostTurnWork } from "../../lib/post-turn-queue.js";
@@ -69,31 +78,8 @@ export function classifyLightDreamOutcome(dreamRun) {
  * @param {{warn?: (m: string) => void}} logger
  * @returns {(agentId: string) => void}
  */
-/**
- * The request context and ACL bindings a light dream writes its insights
- * under. A caller-resolved memory context (Engine.capture's Principal) is
- * used as is; only without one does the hook context get re-resolved
- * (`resolveFallback`, the adapter path — unchanged).
- * @param {object|null|undefined} memoryCtx
- * @param {() => object} resolveFallback
- * @returns {{requestContext: object|null, aclBindings: object|null}}
- */
-export function lightDreamIdentity(memoryCtx, resolveFallback) {
-  let requestContext = memoryCtx ?? null;
-  if (!requestContext) {
-    try {
-      requestContext = resolveFallback();
-    } catch (_) {
-      requestContext = null;
-    }
-  }
-  const aclBindings = requestContext
-    ? (requestContext.userPrincipal
-      ? { scope: "user", agentId: requestContext.agentId, workspaceIdentity: "", ownerUserId: requestContext.userPrincipal }
-      : { scope: "workspace", agentId: requestContext.agentId, workspaceIdentity: requestContext.workspaceIdentity, ownerUserId: "" })
-    : null;
-  return { requestContext, aclBindings };
-}
+// 7.21.1: moved to ./light-dream-identity.js (shared with post-turn-work.js).
+export { lightDreamIdentity } from "./light-dream-identity.js";
 
 export function createLightDreamLedgerWarnOnce(logger) {
   const warned = new Set();
@@ -102,6 +88,50 @@ export function createLightDreamLedgerWarnOnce(logger) {
     warned.add(agentId);
     logger.warn?.(`memory-lancedb-namespaced: light dream ledger unwritable for agent ${agentId}; dreaming is paused for this agent until it recovers`);
   };
+}
+
+const CAPTURE_URL_PATTERN = /https?:\/\/[^\s]{10,}/;
+
+/**
+ * Extract the individual text and attachment items the capture can store.
+ * @param {object} msg Host transcript message.
+ * @param {Set<string>} [mediaOutputIds] Collector for media output references.
+ * @returns {object[]} Items before capture filtering, shortening and chunking.
+ */
+export function captureMessageItems(msg, mediaOutputIds) {
+  const role = msg?.role;
+  if (role !== "user" && role !== "assistant") return [];
+  const isUser = role === "user";
+  const messageSource = isUser ? captureSourceFromProvenance(msg.provenance || msg.inputProvenance) : null;
+  const itemMeta = { role, messageSource, msg };
+  const items = [];
+  const addText = (text) => {
+    if (typeof text !== "string" || text.length <= 20) return;
+    const sourceUrl = isUser ? (text.match(CAPTURE_URL_PATTERN)?.[0].slice(0, 500) || "") : "";
+    if (mediaOutputIds) extractMediaOutputIds(text).forEach((id) => mediaOutputIds.add(id));
+    items.push({ ...itemMeta, text: stripMediaOutputIdToken(text), isUserUrl: isUser && !!sourceUrl, sourceUrl });
+  };
+
+  const content = msg.content;
+  if (typeof content === "string") addText(content);
+  if (Array.isArray(content)) {
+    for (const block of content) {
+      if (!block || typeof block !== "object") continue;
+      if (block.type === "text") addText(block.text);
+      else if (isUser && block.type) {
+        const name = block.name || block.fileName || block.filename || "";
+        const mediaType = block.mediaType || block.mimeType || block.mime_type || "";
+        const stub = [
+          `[User schickte ${block.type}`,
+          name ? `: ${name}` : "",
+          mediaType ? ` (${mediaType})` : "",
+          "]",
+        ].join("").trim();
+        if (stub.length > 20) items.push({ ...itemMeta, text: stub, isUserUrl: true, sourceUrl: "" });
+      }
+    }
+  }
+  return items;
 }
 
 /**
@@ -131,6 +161,7 @@ export function createTurnCapture(ctx) {
     dreamNarrativeCfg,
     dreamNarrativeLlmCfg,
     duplicateThreshold,
+    embeddingCleanTextCfg,
     embeddings,
     emotionIntensityHalfLifeFactor,
     emotionalPool,
@@ -272,6 +303,12 @@ export function createTurnCapture(ctx) {
       host.logger.info(`memory-lancedb-namespaced: skipping durable capture for internal/background turn (agent=${agentId})`);
       return undefined;
     }
+    // 7.20.10: Herkunft kennzeichnen (subagent/helper/inter_session), nicht
+    // filtern. Ein Fehler ergibt keine Kennzeichnung (Warnung im Log).
+    const captureSource = classifyCaptureSource(event, hookCtx, {
+      isWorkspaceSubagent: (id) => isWorkspaceSubagent(host.runtime?.config?.current?.() || host.config?.() || {}, id),
+      logger: host.logger,
+    });
     let memoryCtx = null;
     if (opts.memoryCtx) {
       memoryCtx = opts.memoryCtx;
@@ -323,7 +360,15 @@ export function createTurnCapture(ctx) {
             runner: event?.runner || event?.provider || "",
             background,
           };
-          neoStore.recordHook("agent_end", neoHookMeta);
+          // 7.21.4: Zaehler ohne synchrone Sperre im Main-Thread (wie
+          // before_prompt_build seit 7.12.30); das Watermark weiter unten
+          // bleibt synchron, der naechste Lauf liest es.
+          if (typeof neoStore.recordHookAsync === "function") {
+            neoStore.recordHookAsync("agent_end", neoHookMeta)
+              .catch((hookErr) => host.logger.debug(`plur1bus-neo: agent_end hook record skipped: ${String(hookErr?.message || hookErr)}`));
+          } else {
+            neoStore.recordHook("agent_end", neoHookMeta);
+          }
           const neoEvent = {
             workspaceKey: neoWorkspaceKey,
             workspaceId: snapshotNeoString(event?.workspaceId),
@@ -347,6 +392,7 @@ export function createTurnCapture(ctx) {
             sessionKey: snapshotNeoString(hookCtx?.sessionKey),
             sessionId: snapshotNeoString(hookCtx?.sessionId),
             runId: snapshotNeoString(hookCtx?.runId),
+            captureSource: captureSource || "",
           };
           const neoResult = await neoWorkerRuntime.runNeoAgentEnd(neoEvent, neoCtx, {
             rootDir: neoRoot,
@@ -448,68 +494,23 @@ export function createTurnCapture(ctx) {
         const turnId = event.turnId || event.runId || "";
         const items = [];      // {text, role, isUserUrl, sourceUrl}
         const mediaOutputIds = new Set();
-        const urlPattern = /https?:\/\/[^\s]{10,}/;
-
-        const extractUrl = (t) => {
-          const m = (t || "").match(urlPattern);
-          return m ? m[0].slice(0, 500) : "";
-        };
-
-        for (const msg of event.messages) {
-          if (!msg || typeof msg !== "object") continue;
-          const isUser = msg.role === "user";
-          const isAssistant = msg.role === "assistant";
-          if (!isUser && !isAssistant) continue;
-          const role = msg.role;
-          const content = msg.content;
-
-          if (typeof content === "string") {
-            if (content && content.length > 20) {
-              const sourceUrl = isUser ? extractUrl(content) : "";
-              const cleaned = stripMediaOutputIdToken(content);
-              extractMediaOutputIds(content).forEach((id) => mediaOutputIds.add(id));
-              items.push({ text: cleaned, role, isUserUrl: isUser && !!sourceUrl, sourceUrl });
-            }
-            continue;
-          }
-
-          if (Array.isArray(content)) {
-            for (const block of content) {
-              if (!block || typeof block !== "object") continue;
-
-              if (block.type === "text" && typeof block.text === "string" && block.text.length > 20) {
-                const sourceUrl = isUser ? extractUrl(block.text) : "";
-                const cleaned = stripMediaOutputIdToken(block.text);
-                extractMediaOutputIds(block.text).forEach((id) => mediaOutputIds.add(id));
-                items.push({ text: cleaned, role, isUserUrl: isUser && !!sourceUrl, sourceUrl });
-                continue;
-              }
-
-              if (isUser && block.type && block.type !== "text") {
-                const name = block.name || block.fileName || block.filename || "";
-                const mediaType = block.mediaType || block.mimeType || block.mime_type || "";
-                const stub = [
-                  `[User schickte ${block.type}`,
-                  name ? `: ${name}` : "",
-                  mediaType ? ` (${mediaType})` : "",
-                  "]",
-                ].join("").trim();
-                if (stub.length > 20) {
-                  items.push({ text: stub, role, isUserUrl: true, sourceUrl: "" }); // Attachments wie URLs priorisieren
-                }
-              }
-            }
-          }
-        }
+        for (const msg of event.messages) items.push(...captureMessageItems(msg, mediaOutputIds));
 
         // Systemisch injizierten Kontext (Recall-Blöcke, Status-Reminder,
         // Cron) niemals re-capturen → bricht die Recall/Capture-Rückkopplung.
         const beforeFilter = items.length;
+        let hostEnvelopes = 0;
         for (let i = items.length - 1; i >= 0; i--) {
           if (isInjectedContextText(items[i].text)) items.splice(i, 1);
+          // 7.20.10: reine Host-Hüllen ohne Nutzlast ("Continue the OpenClaw
+          // runtime event.", "Exec failed (…)"). Alles mit Inhalt bleibt.
+          else if (isContentFreeHostEnvelope(items[i].text)) {
+            items.splice(i, 1);
+            hostEnvelopes++;
+          }
         }
         if (items.length < beforeFilter) {
-          host.logger.info(`memory-lancedb-namespaced: filtered ${beforeFilter - items.length} injected-context item(s) before capture`);
+          host.logger.info(`memory-lancedb-namespaced: filtered ${beforeFilter - items.length} injected-context item(s) before capture${hostEnvelopes ? ` (${hostEnvelopes} content-free host envelope(s))` : ""}`);
         }
 
         if (items.length === 0) {
@@ -525,18 +526,60 @@ export function createTurnCapture(ctx) {
         const isGroupSession = ctxChatType === "group" || ctxChatType === "supergroup" || ctxChatType === "channel" ||
           String(event?.sessionKey || hookCtx?.sessionKey || "").includes(":group:") ||
           String(event?.sessionKey || hookCtx?.sessionKey || "").includes(":channel:");
+        // 7.20.10: Reihenfolge cron → Gruppensitzung → Herkunft aus
+        // classifyCaptureSource (subagent/helper/inter_session) → Gruppe laut
+        // Text → dm. Die Gruppe geht vor, weil sie den Kontext der Erinnerung
+        // anzeigt; eine Subagent-Sitzung ist nie eine Gruppensitzung.
         const captureOrigin = contextOrigin === "cron" || contextKind === "cron"
           ? "cron"
-          : isGroupSession || items.some((it) => textSuggestsGroupOrigin(it.text))
+          : isGroupSession
             ? "group"
-            : "dm";
+            : captureSource
+              ? captureSource
+              : items.some((it) => textSuggestsGroupOrigin(it.text))
+                ? "group"
+                : "dm";
+        // Eine Nachricht mit eigener Herkunft (provenance) behält sie, wenn
+        // der Zug sonst als dm gälte.
+        const itemOrigin = (it) => (captureOrigin === "dm" && it?.messageSource ? it.messageSource : captureOrigin);
+        // 7.20.10: echter Sitzungsschlüssel des Hosts für den Session-Echo-Filter.
+        const captureSessionKey = normalizeMemorySessionKey(hookCtx?.sessionKey || event?.sessionKey);
+        const groupSpeakerEnabled = captureOrigin === "group" && cfg.captureGroupSpeakerContext !== false;
+        const sessionLocation = groupSpeakerEnabled ? extractGroupSessionLocation(event.messages, captureSessionKey) : null;
+        let speakerAgent;
+        const attributionByMessage = new Map();
+        const attribute = (it) => {
+          if (attributionByMessage.has(it.msg)) return attributionByMessage.get(it.msg);
+          if (it.role === "assistant" && !speakerAgent) {
+            speakerAgent = { id: hookCtx?.agentId || event?.agentId, name: hookCtx?.agentName };
+            try {
+              const agents = (host.runtime?.config?.current?.() || host.config?.())?.agents?.list;
+              if (!speakerAgent.name && Array.isArray(agents)) {
+                const agent = agents.find((entry) => entry?.id === speakerAgent.id);
+                speakerAgent.name = agent?.name || agent?.identity?.name;
+              }
+            } catch (error) {
+              safeDebug(host.logger, "auto-capture.group-speaker-agent", error);
+            }
+          }
+          const fields = extractGroupSpeakerContext(it.msg, speakerAgent, { sessionKey: captureSessionKey, sessionLocation });
+          const source = { ...fields, origin: captureOrigin, sourceMessageRole: it.role, sessionKey: captureSessionKey };
+          const attribution = { fields, speakerKey: groupSpeakerKey(source), prefix: groupSpeakerPrefix(source) };
+          attributionByMessage.set(it.msg, attribution);
+          return attribution;
+        };
 
         // Priorisierung: User-Nachrichten mit URLs zuerst (max 3), dann neueste (max 5)
         const userUrlItems = items.filter(it => it.isUserUrl);
         const seenTexts = new Set();
         const captureList = [];
         for (const it of [...userUrlItems.slice(-3), ...items.slice(-5)]) {
-          if (!seenTexts.has(it.text)) { seenTexts.add(it.text); captureList.push(it); }
+          const attribution = groupSpeakerEnabled ? attribute(it) : null;
+          const key = attribution ? JSON.stringify([attribution.speakerKey, it.text]) : it.text;
+          if (!seenTexts.has(key)) {
+            seenTexts.add(key);
+            captureList.push({ ...it, attribution });
+          }
           if (captureList.length >= 8) break;
         }
 
@@ -604,9 +647,15 @@ export function createTurnCapture(ctx) {
             host.logger.info(`memory-lancedb-namespaced: chunking split ${chunkPlan.split} of ${preppedOk.length} item(s) into ${chunkPlan.parts} part(s), ${chunkPlan.needsLlm} would need a model${decided} for agent=${agentId}`);
           }
         }
+        // Der Kopf kommt nach der Teilung vor jedes Stück. Die Einbettung
+        // bereinigt nur den Nachrichtentext und speichert ihren Modus mit.
+        const embedInputs = new Map(validPreps.map((p) => {
+          const prefix = p.it.attribution?.prefix || "";
+          return [p, prepareEmbeddingText(prefix + p.text, embeddingCleanTextCfg, Boolean(prefix))];
+        }));
         const textToVector = new Map();
         if (validPreps.length > 0 && typeof embeddings.embedBatch === "function") {
-          const textsToEmbed = validPreps.map((p) => p.text);
+          const textsToEmbed = [...new Set(validPreps.map((p) => embedInputs.get(p).text))];
           try {
             for (let i = 0; i < textsToEmbed.length; i += batchSize) {
               throwIfCaptureAborted();
@@ -636,16 +685,17 @@ export function createTurnCapture(ctx) {
         // EINER Dedup-Gruppe, und DEFAULT_MAX_PER_GROUP = 2 haette hoechstens
         // zwei davon durchgelassen statt "Ganzes und bis zu zwei Teile".
         const prepared = await Promise.all(validPreps.map(async (p) => {
-          let vector = textToVector.get(p.text);
+          const embedInput = embedInputs.get(p);
+          let vector = textToVector.get(embedInput.text);
           if (!vector) {
             try {
-              vector = await embeddings.embed(p.text, { agentId });
+              vector = await embeddings.embed(embedInput.text, { agentId });
             } catch (err) {
               host.logger.warn(`memory-lancedb-namespaced: embed failed for capture item: ${describeError(err)}`);
               return { it: p.it, text: p.text, chunkGroupId: p.chunkGroupId || "", vector: null, ok: false };
             }
           }
-          return { it: p.it, text: p.text, chunkGroupId: p.chunkGroupId || "", vector, ok: true };
+          return { it: p.it, text: p.text, chunkGroupId: p.chunkGroupId || "", vector, embeddingTextMode: embedInput.mode, ok: true };
         }));
         throwIfCaptureAborted();
 
@@ -654,8 +704,11 @@ export function createTurnCapture(ctx) {
         const toStore = (await Promise.all(
           prepared.filter(p => p.ok).map(async (p) => {
             try {
-              const existing = await db.search(p.vector, 1, duplicateThreshold);
-              if (existing.length > 0) return null;
+              const existing = await db.search(p.vector, groupSpeakerEnabled ? 10 : 1, duplicateThreshold);
+              const isDuplicate = groupSpeakerEnabled
+                ? existing.some(({ entry }) => groupSpeakerKey(entry) === p.it.attribution?.speakerKey)
+                : existing.length > 0;
+              if (isDuplicate) return null;
               return p;
             } catch (err) {
               host.logger.warn(`memory-lancedb-namespaced: dedup-check failed: ${describeError(err)}`);
@@ -693,7 +746,8 @@ export function createTurnCapture(ctx) {
             // steht die Erinnerung in dieser Zeit ohnehin noch im
             // Kontextfenster.
             const importance = 0.5;
-            const summary = generateSummary(p.text, summaryMaxWords);
+            const prefix = p.it.attribution?.prefix || "";
+            const summary = prefix + generateSummary(p.text, summaryMaxWords);
             const evidenceQuote = p.it.text.slice(0, 200);
             const { emotion: captureEmotion, emotionStatus: captureEmotionStatus } = await classifyEmotionForStore(p.text, { agentId, signal, importance });
             throwIfCaptureAborted();
@@ -703,9 +757,9 @@ export function createTurnCapture(ctx) {
 
             const row = applyDynamicsDefaults({
               id: memoryId,
-              text: p.text,
+              text: prefix + p.text,
               summary,
-              origin: captureOrigin,
+              origin: itemOrigin(p.it),
               vector: p.vector,
               importance,
               importanceStatus: IMPORTANCE_STATUS.PENDING,
@@ -718,11 +772,17 @@ export function createTurnCapture(ctx) {
               // Leer, wenn nicht aufgeteilt — die Recall-Seite faellt dann
               // auf sourceTurnId zurueck (lib/recall-pipeline.js).
               chunkGroupId: p.chunkGroupId || "",
+              ...p.it.attribution?.fields,
               sourceMessageRole: p.it.role || "",
+              sessionKey: captureSessionKey,
+              embeddingTextMode: p.embeddingTextMode || "raw",
+              // 7.21.2: Vertraulichkeit nach Regeln (lib/sensitivity.js), kein LLM-Aufruf.
+              sensitivity: classifySensitivityByRules(p.text).sensitivity,
+              sensitivitySource: "rules",
               epistemicStatus: decideEpistemicStatusForCapture({
                 text: p.text,
                 sourceMessageRole: p.it.role || "",
-                origin: captureOrigin,
+                origin: itemOrigin(p.it),
                 cutoffFailed: !epistemicCutoffBoot.ok,
               }),
               sourceTimestamp: captureTimestamp,
@@ -743,7 +803,7 @@ export function createTurnCapture(ctx) {
             storedMemoryRows.push(row);
             stored++;
             if (opts.report) opts.report.stored = stored;
-            host.logger.info(`memory-lancedb-namespaced: stored memory [${category}|${captureOrigin}] for agent=${agentId}`);
+            host.logger.info(`memory-lancedb-namespaced: stored memory [${category}|${itemOrigin(p.it)}] for agent=${agentId}`);
           } catch (err) {
             const settlement = await waitForTimeoutSettlement(err);
             if (settlement.status === "rejected") {
@@ -841,49 +901,42 @@ export function createTurnCapture(ctx) {
         }
 
         // --- Reminder Extraction ---
-        for (const it of items) {
-          try {
-            throwIfCaptureAborted();
-            const plan = planReminderExtraction(it, {
-              enabled: reminderAutoExtract,
-              now: Date.now(),
-            });
-            if (!plan.skip) {
-              const parsed = plan.parsed;
-              const wsKey = hookCtx?.workspaceDir || "default";
-              const source = "user";
-              // Ursprungssatz statt blosser Zeitfloskel — sonst hat der
-              // Reminder kein Thema (siehe buildReminderText).
-              const reminderText = plan.reminderText;
+        // The proved principal is for this inbound message, never for earlier
+        // user messages in the session transcript.
+        const inboundMessage = event.messages.findLast((message) => message?.role === "user");
+        const reminderSession = !isGroupSession && !captureSource && reminderTurnSession({
+          event, hookCtx, memoryCtx, agentContext: opts.agentContext, hasInbound: Boolean(inboundMessage),
+        });
+        if (reminderSession && reminderAutoExtract) {
+          for (const it of items.filter((item) => item.msg === inboundMessage && !item.messageSource)) {
+            try {
+              throwIfCaptureAborted();
+              const plan = planReminderExtraction(it, { now: Date.now() });
+              if (plan.skip) continue;
+              const { parsed, reminderText } = plan;
+              await saveReminder(db, {
+                text: reminderText,
+                remindAt: parsed.remindAt,
+                agentId,
+                workspaceKey: hookCtx?.workspaceDir || "default",
+                sessionKey: captureSessionKey || reminderSession,
+                origin: itemOrigin(it),
+                ownerUserId: opts.provedUserPrincipal || opts.memoryCtx?.userPrincipal || "",
+                embeddings,
+                initialStatus: parsed.requiresConfirmation ? "pending_confirmation" : "scheduled",
+              });
               if (parsed.requiresConfirmation) {
-                await saveReminder(db, {
-                  text: reminderText,
-                  remindAt: parsed.remindAt,
-                  agentId,
-                  workspaceKey: wsKey,
-                  source,
-                  embeddings,
-                  initialStatus: "pending_confirmation",
-                });
                 host.logger.info(`plur1bus-reminder: stored pending-confirmation reminder for ${agentId}`);
               } else {
-                await saveReminder(db, {
-                  text: reminderText,
-                  remindAt: parsed.remindAt,
-                  agentId,
-                  workspaceKey: wsKey,
-                  source,
-                  embeddings,
-                });
                 host.logger.info(`plur1bus-reminder: stored reminder for ${agentId} at ${new Date(parsed.remindAt).toISOString()} (${parsed.timePrecision})`);
               }
+            } catch (reminderStoreErr) {
+              const settlement = await waitForTimeoutSettlement(reminderStoreErr);
+              if (settlement.status === "rejected") {
+                host.logger.warn(`plur1bus-reminder: late store settlement failed: ${String(settlement.error)}`);
+              }
+              host.logger.warn(`plur1bus-reminder: store failed: ${String(reminderStoreErr)}`);
             }
-          } catch (reminderStoreErr) {
-            const settlement = await waitForTimeoutSettlement(reminderStoreErr);
-            if (settlement.status === "rejected") {
-              host.logger.warn(`plur1bus-reminder: late store settlement failed: ${String(settlement.error)}`);
-            }
-            host.logger.warn(`plur1bus-reminder: store failed: ${String(reminderStoreErr)}`);
           }
         }
 
@@ -965,7 +1018,7 @@ export function createTurnCapture(ctx) {
                 channel: hookCtx?.channel ?? hookCtx?.messageProvider,
                 accountId: hookCtx?.accountId ?? hookCtx?.channelContext?.accountId,
                 chatId: hookCtx?.chatId,
-              }, { workspaceAliases: memoryWorkspaceAliases }));
+              }, { workspaceAliases: memoryWorkspaceAliases }), { provedUserPrincipal: opts.provedUserPrincipal });
               const lightDreamWork = () => lightDream({
                 turns: normalizedTurns,
                 neoStore,
@@ -1066,7 +1119,7 @@ export function createTurnCapture(ctx) {
             try {
               const queued = enqueuePostTurnWork(baseDbPath, agentId, {
                 neoWorkspaceKey: rememberNeoWorkspace(hookCtx, event),
-                ctx: postTurnContext(hookCtx),
+                ctx: postTurnContext({ ...hookCtx, provedUserPrincipal: opts.provedUserPrincipal }),
                 sessionKey: event?.sessionKey || hookCtx?.sessionKey || "",
                 digestHash,
                 turns: normalizedTurns,
@@ -1080,7 +1133,7 @@ export function createTurnCapture(ctx) {
               if (deferredWork.lightDream) {
                 postProcessing.push(runLightDreamPostTurn({
                   agentId,
-                  ctx: hookCtx,
+                  ctx: { ...hookCtx, provedUserPrincipal: opts.provedUserPrincipal },
                   neoStore,
                   db,
                   normalizedTurns,
@@ -1167,9 +1220,17 @@ export function createTurnCapture(ctx) {
               ownerUserId: row.ownerUserId || "",
             }));
 
-            // Lade existierende Edges für Deduplizierung
-            const existingEdges = neoStore.readGraphEdges(10_000);
-            const { adjacency: existingAdj } = readBoundGraph(existingEdges);
+            // Lade existierende Edges für Deduplizierung. 7.21.4: Index über
+            // dieselben letzten 10 000 Zeilen, liest nur Angehängtes nach
+            // (vorher 0,3-0,5 s synchron je Capture); mit Legacy-Graph wie bisher.
+            const edgeIndex = graphEdgeExistenceIndex(neoStore, 10_000);
+            let edgeExists;
+            if (edgeIndex) {
+              edgeExists = (edge) => edgeIndex.has(edge.source, edge.target, edge.type);
+            } else {
+              const { adjacency: existingAdj } = readBoundGraph(neoStore.readGraphEdges(10_000));
+              edgeExists = (edge) => Boolean(existingAdj.get(edge.source)?.find(e => e.target === edge.target && e.type === edge.type));
+            }
 
             // Lade recent existing memories für vollständigen Edge-Aufbau
             let recentExisting = [];
@@ -1178,8 +1239,10 @@ export function createTurnCapture(ctx) {
                 limit: 100,
                 sessionId: event?.sessionId || event?.sessionKey || event?.runId || "",
                 includeGlobalRecent: true,
+                // text: daraus leitet buildEdgesForSession die Themen ab,
+                // die in der Tabelle nicht gespeichert sind.
                 fields: [
-                  "id", "createdAt", "sessionId", "topics", "entities", "emotionalDominant", "emotionalIntensity",
+                  "id", "createdAt", "text", "sessionId", "topics", "entities", "emotionalDominant", "emotionalIntensity",
                   "status", "epistemicStatus", "expiresAt", "scope", "agentId", "storedBy", "workspaceId", "workspaceKey", "ownerUserId",
                 ],
               });
@@ -1187,10 +1250,13 @@ export function createTurnCapture(ctx) {
               host.logger.debug(`memory-graph: recent ownership projection failed: ${describeError(err)}`);
             }
 
-            // Baue neue Edges
+            // Baue neue Edges. getRecentForGraph liefert die eben
+            // gespeicherten Zeilen dieses Laufs mit; ohne diesen Filter
+            // stuenden sie doppelt im Bestand (7.20.6-Review).
+            const neueIds = new Set(newMemories.map((m) => String(m.id)));
             const allEdges = memoryCtx ? await buildEdgesForSession(
               newMemories.filter(m => m.vector),
-              [...recentExisting, ...newMemories],
+              [...recentExisting.filter((r) => !neueIds.has(String(r.id))), ...newMemories],
               db.table,
               host.logger,
               { requestContext: memoryCtx },
@@ -1212,12 +1278,7 @@ export function createTurnCapture(ctx) {
             const combinedEdges = [...allEdges, ...episodeEdges];
 
             // Dedupliziere gegen existierende Edges
-            const newUniqueEdges = combinedEdges.filter(edge => {
-              const existing = existingAdj.get(edge.source)?.find(e =>
-                e.target === edge.target && e.type === edge.type
-              );
-              return !existing;
-            });
+            const newUniqueEdges = combinedEdges.filter(edge => !edgeExists(edge));
 
             if (newUniqueEdges.length > 0) {
               neoStore.appendGraphEdges(newUniqueEdges);

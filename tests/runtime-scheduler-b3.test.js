@@ -92,6 +92,21 @@ describe("runtime scheduler B3 timeout admission and recall cache", () => {
     assert.equal(scheduler.status().capture.active, 0);
   });
 
+  it("returns the original recall value when preparing the cache entry throws", async () => {
+    const debugLogs = [];
+    const scheduler = schedulerWith({}, { logger: { debug: (line) => debugLogs.push(line) } });
+    const value = { blocks: [] };
+    const result = await scheduler.runRecall({
+      cacheKey: "agent-a:session-a:prompt-a",
+      cacheValue() { throw new Error("could not prepare cache entry"); },
+    }, async () => value);
+
+    assert.equal(result.ok, true);
+    assert.equal(result.value, value);
+    assert.equal(scheduler.status().recall.cacheSize, 0);
+    assert.equal(debugLogs.filter((line) => line.includes("recall.cacheValue")).length, 1);
+  });
+
   it("bounds and sweeps the real high-cardinality agent/session/prompt recall key shape", async () => {
     let nowMs = 1_000;
     const scheduler = schedulerWith({

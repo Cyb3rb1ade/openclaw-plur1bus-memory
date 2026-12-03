@@ -16,6 +16,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { supersessionMetrics, supersessionRecallSummary, resolveSupersessionConfig } from "../../lib/supersession-recall.js";
 import { buildControlPlaneProjection } from "../../lib/control-plane-projection.js";
 import { buildCriticalReplyCommand } from "../../lib/critical-reply-intent.js";
 import { CRITICAL_BUTTON_NAMESPACE, criticalDecisionLine, parseCriticalButtonPayload } from "../../lib/critical-buttons.js";
@@ -25,7 +26,7 @@ import { largestKnownAgentCount, readPluginConfigFile } from "../../lib/dashboar
 import { emotionEmoji } from "../../lib/emotion.js";
 import { EPISTEMIC_STATUSES, isLegalEpistemicTransition, normalizeEpistemicStatus } from "../../lib/epistemic-status.js";
 import { explainResults, renderExplanation } from "../../lib/explainability.js";
-import { catalogModelIds, grantModelPermission } from "../../lib/featureModels.js";
+import { catalogModelIds, configuredAgentIds, grantModelPermission } from "../../lib/featureModels.js";
 import { recordFeedback } from "../../lib/feedback-log.js";
 import { pickTone, resolveLocale, t } from "../../lib/i18n.js";
 import { INPUT_LIMITS, validateCommandArgs, validateCorrectionText, validateSemanticCommandArgs } from "../../lib/input-limits.js";
@@ -39,7 +40,7 @@ import { resolveEffectiveConfig } from "../../lib/setup/config-contract.js";
 import { boundTelegramAccountId } from "../../lib/setup/feature-cron-plan.js";
 import { createCompactionRunner, isPartitionId } from "../../lib/setup/control-ui-compaction.js";
 import { registerControlUiRuntime } from "../../lib/setup/control-ui-plugin-runtime.js";
-import { applyControlUiWriteAction, createCaptureChunkingMutator, createCompactionModelMutator, createPendingCompactionModels, createJevApiKeyMutator, createConfirmationStore, createEmbeddingProfileMutator, createFeatureModelMutator, createChatModelMutator, createFormTokenStore, createRerankerMutator, createSettingMutator, rerankerKeyConfigured } from "../../lib/setup/control-ui-write.js";
+import { applyControlUiWriteAction, createCaptureChunkingMutator, createCompactionModelMutator, createPendingCompactionModels, createJevApiKeyMutator, createConfirmationStore, createEmbeddingProfileMutator, createFeatureModelMutator, createChatModelMutator, createFormTokenStore, createRerankerMutator, createSettingMutator, createTemperamentMutator, rerankerKeyConfigured } from "../../lib/setup/control-ui-write.js";
 import { registerFeatureCronNativeDispatch, loadOpenClawPluginSdkRuntime } from "../../lib/setup/feature-cron-plugin-runtime.js";
 import { resolveAgentWorkspaceDir } from "../../lib/setup/memory-host-runtime.js";
 import { describeVaultCandidates, registerObsidianVaultRuntime } from "../../lib/setup/obsidian-vault-plugin-runtime.js";
@@ -205,7 +206,13 @@ export function registerChatCommands(ctx) {
         // DB not available → cardCount stays null
         host.logger.debug(`memory-lancedb-namespaced: status card count unavailable for agent=${agentId}: ${describeError(error)}`);
       }
+      const { mode, backfill } = resolveSupersessionConfig(cfg.recall?.supersession);
       const data = collectStatusData({
+        supersession: mode === "off" ? { mode } : {
+          mode, ...supersessionMetrics(baseDbPath, agentId, host.logger, {
+            namespace: namespaceLayout?.activeWriteNamespace ?? "", enabled: backfill.enabled,
+          }),
+        },
         memoryStats: { cardCount, lastUpdateMinutes: null },
         emotional: mood ? { emoji: emotionEmoji(mood.dominant), label: t(`emotion.${mood.dominant}`, { lang, tone }), intensity: mood.intensity } : null,
         llmResultCache: llmResultCache.getMetrics(agentId),
@@ -495,6 +502,9 @@ export function registerChatCommands(ctx) {
       loadModelSession: () => loadOpenClawPluginSdkRuntime("model-session-runtime"),
     });
     const setCompactionModel = createCompactionModelMutator({ api, pending: pendingCompactionModels });
+    // Same key as /plur1bus temperament; a plugin-config write, so the
+    // saved-vs-running marker covers the reload lag (no overlay needed).
+    const setTemperament = createTemperamentMutator({ api, validate: resolveEffectiveConfig });
     const setCaptureChunking = createCaptureChunkingMutator({ api });
     const setJevApiKey = createJevApiKeyMutator({ api });
     const setSetting = createSettingMutator({
@@ -548,6 +558,7 @@ export function registerChatCommands(ctx) {
           setFeatureModel,
           setChatModel,
           setCompactionModel,
+          setTemperament,
           setCaptureChunking,
           setJevApiKey,
           setSetting,
@@ -642,10 +653,15 @@ export function registerChatCommands(ctx) {
           try { return describeVaultCandidates(cfg.obsidianBridge || {}).vaultPaths.length; }
           catch { return 0; }
         })();
+        const supersession = resolveSupersessionConfig(cfg.recall?.supersession);
         return buildControlPlaneProjection({
           config: cfg,
           hostConfig: api.config,
           liveHostConfig: pendingCompactionModels.overlay(host.runtime?.config?.current?.() ?? null),
+          supersessionRecall: supersession.mode === "off"
+            ? null : supersessionRecallSummary(baseDbPath, configuredAgentIds(api.config), {
+              namespace: namespaceLayout?.activeWriteNamespace ?? "", enabled: supersession.backfill.enabled, logger: host.logger,
+            }),
           obsidianVault: {
             configured: configuredObsidianWorkspaces.length > 0,
             configuredCount: configuredObsidianWorkspaces.length,

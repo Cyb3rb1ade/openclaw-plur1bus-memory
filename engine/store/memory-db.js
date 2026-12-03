@@ -22,6 +22,7 @@ import { isNeoRecordAccessible } from "../../lib/neo-arch.js";
 import { TimeoutError, withTimeout } from "../../lib/with-timeout.js";
 import { isAbortError } from "../../lib/abort.js";
 import { safeDebug, settleSafeWarning } from "../../lib/safe-logging.js";
+import { GROUP_SPEAKER_FIELDS, groupSpeakerBody, groupSpeakerFields, groupSpeakerKey } from "../../lib/group-speaker-context.js";
 import { deserializeEmotionalValence } from "../../lib/emotion.js";
 import { resolveHalfLifeDays } from "../../lib/memory-dynamics.js";
 import { PURGE_THROTTLE_MS, purgeThrottleMap } from "../runtime/debug-log.js";
@@ -87,6 +88,21 @@ function normalizeVectorValue(vector) {
     return Array.from({ length: vector.length }, (_, index) => vector.get(index));
   }
   return vector;
+}
+
+/**
+ * Turn a LanceDB vector (Arrow Vector, typed array or plain array) into a plain array.
+ *
+ * @param {unknown} vector
+ * @returns {number[]|null} The vector, or null when absent or empty.
+ */
+export function plainScanVector(vector) {
+  if (!vector) return null;
+  let out = null;
+  if (Array.isArray(vector)) out = vector;
+  else if (ArrayBuffer.isView(vector)) out = Array.from(vector);
+  else if (typeof vector.toArray === "function") out = Array.from(vector.toArray());
+  return out && out.length > 0 ? out : null;
 }
 
 class MemoryDB {
@@ -511,6 +527,7 @@ class MemoryDB {
     if (normalized.storedBy == null) normalized.storedBy = "";
     if (normalized.sourceTurnId == null) normalized.sourceTurnId = "";
     if (normalized.sourceMessageRole == null) normalized.sourceMessageRole = "";
+    for (const field of GROUP_SPEAKER_FIELDS) normalized[field] ??= "";
     if (normalized.sourceTimestamp == null) normalized.sourceTimestamp = 0;
     if (normalized.sourceUrl == null) normalized.sourceUrl = "";
     if (normalized.evidenceQuote == null) normalized.evidenceQuote = "";
@@ -571,6 +588,15 @@ class MemoryDB {
     // never derived from createdAt/updatedAt (see lib/valid-time.js).
     if (normalized.validFrom == null) normalized.validFrom = 0;
     if (normalized.validUntil == null) normalized.validUntil = 0;
+    // 7.20.10: LanceDB lehnt Appends ab, denen eine Spalte fehlt; Tabellen
+    // ohne die Spalte filtert schemaFieldNames unten wieder heraus.
+    if (normalized.sessionKey == null) normalized.sessionKey = "";
+    // 7.20.10: Aus welchem Text der Vektor stammt (lib/embedding-text.js).
+    // Ohne Angabe: der gespeicherte Text ("raw").
+    if (normalized.embeddingTextMode == null || normalized.embeddingTextMode === "") normalized.embeddingTextMode = "raw";
+    // 7.21.2: Vertraulichkeit (lib/sensitivity.js); '' = nicht eingestuft.
+    if (normalized.sensitivity == null) normalized.sensitivity = "";
+    if (normalized.sensitivitySource == null) normalized.sensitivitySource = "";
     if (!this.schemaFieldNames) return normalized;
     const filtered = {};
     for (const [key, value] of Object.entries(normalized)) {
@@ -739,6 +765,21 @@ class MemoryDB {
             // created without it then refused every later append from this
             // instance ("missing=[chunkGroupId]", E1 Task 8 fix round 1).
             { name: 'chunkGroupId', valueSql: "''" },
+            // 7.20.10: Sitzungsschlüssel des Captures (ctx.sessionKey). Der
+            // Auto-Recall lässt Erinnerungen aus, die im laufenden Gespräch
+            // noch im Kontext stehen. '' = unbekannt (Bestand, memory_store).
+            { name: 'sessionKey', valueSql: "''" },
+            // 7.20.10: Text der Einbettung — 'raw' (gespeicherter Text) oder
+            // 'clean-v1'/'clean-v1-nospeaker' (lib/embedding-text.js). Bestand
+            // = 'raw'; scripts/reembed-clean.mjs bettet ihn bereinigt neu ein.
+            { name: 'embeddingTextMode', valueSql: "'raw'" },
+            // 7.21.2: Vertraulichkeit 'banal'|'personal'|'confidential' und
+            // wer sie bestimmt hat ('rules'|'llm'). Bestand = '' (nicht
+            // eingestuft); fremd und uneingestuft zählt im Auto-Recall als
+            // vertraulich (lib/recall-context.js).
+            { name: 'sensitivity', valueSql: "''" },
+            { name: 'sensitivitySource', valueSql: "''" },
+            ...GROUP_SPEAKER_FIELDS.map((name) => ({ name, valueSql: "''" })),
           ];
 
           for (const col of allColumns) {
@@ -844,9 +885,14 @@ class MemoryDB {
             // lib/valid-time.js for the semantics; `0` = "no known bound in
             // that direction", not the Unix epoch.
             validFrom: 0,
+            ...groupSpeakerFields(),
             validUntil: 0,
             // 7.12.70 chunking; see the migration list above.
             chunkGroupId: "",
+            sessionKey: "",
+            embeddingTextMode: "raw",
+            sensitivity: "",
+            sensitivitySource: "",
           },
         ]), "MemoryDB.createTable", "created-table", false);
         if (this.identity) {
@@ -917,14 +963,19 @@ class MemoryDB {
     ) {
       entry.epistemicStatus = "untrusted";
     }
-    const guard = assertCardWriteAllowed({
+    const guardContext = {
       baseDbPath,
       agentId: entry.agentId || entry.storedBy || agentId,
       text: text || summary,
       scope: entry.scope || "agent-private",
       workspaceIdentity: entry.workspaceId || entry.workspaceKey || "",
       ownerUserId: entry.ownerUserId || "",
-    });
+    };
+    let guard = assertCardWriteAllowed(guardContext);
+    if (guard.allowed && entry.origin === "group") {
+      const body = groupSpeakerBody(entry).trim();
+      if (body && body !== text) guard = assertCardWriteAllowed({ ...guardContext, text: body });
+    }
     if (!guard.allowed) {
       const error = new Error("tombstone_blocked");
       error.action = "tombstone_blocked";
@@ -971,20 +1022,47 @@ class MemoryDB {
     return teile.length > 0 ? teile.join(" AND ") : "true";
   }
 
-  async getRecentForGraph({ limit = 100, sessionId = "", includeGlobalRecent = true, fields = null } = {}) {
+  async getRecentForGraph({ limit = 100, sessionId = "", includeGlobalRecent = true, fields = null, now = Date.now() } = {}) {
     await this.init();
     if (!this.table) return [];
     try {
-      let rows = await this._read(
-        this.table.query()
-          .where(this._buildRecentGraphWhere())
-          .limit(limit * 2)
-          .toArray(),
-        "MemoryDB.getRecentForGraph",
-      );
+      // LanceDB sortiert nicht. Bis 7.20.5 las diese Funktion die ersten
+      // limit*2 Zeilen in Speicherreihenfolge — bei grossen Tabellen die
+      // aeltesten — und sortierte erst danach. Jetzt: wachsende Zeitfenster
+      // ueber createdAt, nur schlanke Spalten, bis genug Zeilen da sind.
+      const felder = this.schemaFieldNames;
+      const hat = (name) => !felder || felder.size === 0 || felder.has(name);
+      // Mit fields nur diese Spalten (plus Sortier- und Textfelder); ohne fields
+      // alle Spalten ausser dem Vektor, damit kein Aufrufer Besitzer- oder
+      // Statusfelder verliert. Ist das Schema unbekannt, bleibt es beim alten,
+      // kleinen Lesevorgang ohne Spaltenauswahl.
+      const bekannt = felder && felder.size > 0;
+      const spalten = Array.isArray(fields)
+        ? [...new Set(["id", "createdAt", "text", "sessionId", "sourceTurnId", ...fields])].filter(hat)
+        : bekannt ? [...felder].filter((name) => name !== "vector") : null;
+      let rows = [];
+      const grenze180 = Math.floor(now - 180 * 86_400_000);
+      for (const tage of [7, 30, 180, null]) {
+        // Der letzte Durchgang liest nur, was aelter als 180 Tage ist, und
+        // haengt es an: sonst ersetzte er das 180-Tage-Ergebnis und verloere
+        // bei mehr als 20 000 Zeilen genau die neuesten (7.20.6-Review).
+        const rest = tage === null && hat("createdAt") && spalten;
+        const where = !hat("createdAt")
+          ? this._buildRecentGraphWhere()
+          : rest
+            ? `${this._buildRecentGraphWhere()} AND (createdAt < ${grenze180} OR createdAt IS NULL)`
+            : tage === null
+              ? this._buildRecentGraphWhere()
+              : `${this._buildRecentGraphWhere()} AND createdAt >= ${Math.floor(now - tage * 86_400_000)}`;
+        let query = this.table.query().where(where);
+        if (spalten && typeof query.select === "function") query = query.select(spalten);
+        const gelesen = await this._read(query.limit(spalten ? 20_000 : limit * 2).toArray(), "MemoryDB.getRecentForGraph");
+        rows = rest ? [...rows, ...gelesen] : gelesen;
+        if (!spalten || rows.length >= limit || tage === null || !hat("createdAt")) break;
+      }
 
       // Sort by createdAt DESC
-      rows.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+      rows.sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
 
       // If includeGlobalRecent: take top N regardless of session
       // If not: filter to same session first, fill rest with global
@@ -1055,6 +1133,10 @@ class MemoryDB {
         text: r.text,
         summary: r.summary || "",
         origin: r.origin || "dm",
+        ...(r.origin === "group" ? {
+          ...groupSpeakerFields(r), sourceMessageRole: r.sourceMessageRole || "", sessionKey: r.sessionKey || "",
+          embeddingTextMode: r.embeddingTextMode || "raw",
+        } : {}),
         category: r.category,
         importance: r.importance ?? 0.5,
         createdAt: r.createdAt,
@@ -1128,7 +1210,8 @@ class MemoryDB {
     const count = await this._read(this.table.countRows(), "MemoryDB.findMergeCandidate.countRows");
     if (count === 0) return null;
     const results = await this.vectorSearchActive(vector, 5);
-    const candidates = results
+    // Manual stores have no message attribution to carry into a replacement.
+    const candidates = results.filter((r) => !groupSpeakerKey(r))
       .map(r => ({
         entry: {
           id: r.id,
@@ -1263,14 +1346,22 @@ class MemoryDB {
     if (isContentChangingUpdate(existing, patchObject)) {
       const { baseDbPath, agentId } = splitAgentDbPath(this.dbPath);
       const nextText = Object.hasOwn(patchObject, "text") ? patchObject.text : existing.text;
-      const guard = assertCardWriteAllowed({
+      const guardContext = {
         baseDbPath,
         agentId: existing.agentId || existing.storedBy || agentId,
         text: nextText || patchObject.summary || existing.summary || "",
         scope: existing.scope || "agent-private",
         workspaceIdentity: existing.workspaceId || existing.workspaceKey || "",
         ownerUserId: existing.ownerUserId || "",
-      });
+      };
+      let guard = assertCardWriteAllowed(guardContext);
+      if (guard.allowed && (existing.origin === "group" || patchObject.origin === "group")) {
+        const proposed = groupSpeakerBody({ ...existing, ...patchObject, text: guardContext.text });
+        const body = (proposed === guardContext.text
+          ? groupSpeakerBody({ ...existing, text: guardContext.text })
+          : proposed).trim();
+        if (body && body !== guardContext.text) guard = assertCardWriteAllowed({ ...guardContext, text: body });
+      }
       if (!guard.allowed) {
         const error = new Error("tombstone_blocked");
         error.action = "tombstone_blocked";
@@ -1322,11 +1413,14 @@ class MemoryDB {
     }
   }
 
-  normalizeActiveScanRow(r) {
+  normalizeActiveScanRow(r, { withVectors = false } = {}) {
     return {
       id: r.id,
       type: r.type || "memory",
-      vector: (Array.isArray(r.vector) && r.vector.length > 0) ? r.vector : null,
+      // LanceDB liefert ein Arrow-Vector-Objekt, kein Array. Der frühere
+      // Array.isArray-Test machte jeden Vektor zu null, die Link-Erkennung
+      // übersprang deshalb seit Juni jede Zeile (processed 0, skipped 500).
+      vector: withVectors ? plainScanVector(r.vector) : null,
       text: r.text || "",
       summary: r.summary || "",
       category: r.category || "",
@@ -1350,12 +1444,14 @@ class MemoryDB {
   }
 
   // Scan-Spalten sind für Active- und Collectable-Scan identisch.
-  _buildScanQuery(statusWhere) {
+  _buildScanQuery(statusWhere, { withVectors = false } = {}) {
     this._assertTrustedPath();
     let query = this.table.query().where(statusWhere);
     if (typeof query.select === "function") {
+      // Vektoren nur auf Anforderung: der GC scannt bis zu 150 000 Zeilen und
+      // braucht sie nicht, die Link-Erkennung schon.
       query = query.select([
-        "id", "type", "vector", "text", "summary", "category", "importance", "createdAt",
+        "id", "type", ...(withVectors ? ["vector"] : []), "text", "summary", "category", "importance", "createdAt",
         "scope", "agentId", "storedBy", "workspaceId", "workspaceKey", "memoryKind", "ownerUserId", "status",
         "updatedAt", "versionCreatedAt", "sourceTimestamp", "neverForget", "memoryClass",
       ]);
@@ -1363,7 +1459,7 @@ class MemoryDB {
     return query;
   }
 
-  buildActiveScanQuery() {
+  buildActiveScanQuery(options = {}) {
     // Fail-closed Whitelist: NUR "active" (oder legacy NULL/leer) gilt als aktiv.
     // Ein unbekannter/falsch geschriebener Status (z. B. "archvied") wird NICHT
     // als aktiv interpretiert. (Vorher: Negativliste != deleted/archived, die
@@ -1372,7 +1468,7 @@ class MemoryDB {
     // `superseded` ist hier bewusst NICHT enthalten: Recall, Shared Search und
     // die Vault-Notizen sollen keine überholten Fassungen sehen. Der GC braucht
     // sie trotzdem — dafür gibt es buildCollectableScanQuery().
-    return this._buildScanQuery("status IS NULL OR status = 'active' OR status = ''");
+    return this._buildScanQuery("status IS NULL OR status = 'active' OR status = ''", options);
   }
 
   /**
@@ -1403,14 +1499,14 @@ class MemoryDB {
         `${label}:${offset}`,
       );
       if (!rows || rows.length === 0) break;
-      yield rows.map((r) => this.normalizeActiveScanRow(r));
+      yield rows.map((r) => this.normalizeActiveScanRow(r, { withVectors: options.withVectors === true }));
       if (rows.length < batchSize) break;
       offset += rows.length;
     }
   }
 
   async *scanActiveBatches(options = {}) {
-    yield* this._scanBatches(() => this.buildActiveScanQuery(), "MemoryDB.scanActiveBatches", options);
+    yield* this._scanBatches(() => this.buildActiveScanQuery({ withVectors: options.withVectors === true }), "MemoryDB.scanActiveBatches", options);
   }
 
   async *scanCollectableBatches(options = {}) {

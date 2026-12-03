@@ -2,7 +2,7 @@
   "id": "memory-lancedb-namespaced",
   "name": "PLUR1BUS Memory: Make your agent yours",
   "description": "PLUR1BUS neo-arch cognitive memory augment with per-agent LanceDB memory, OpenClaw-native turn journal, provenance, curation, recall, emotion-aware retrieval, ACL-scoped access, temporal reasoning, and meta-cognition.",
-  "version": "7.18.4",
+  "version": "7.21.20",
   "kind": "memory",
   "controlUi": {
     "entry": "dist/control-ui/jev-key/index.js"
@@ -51,6 +51,7 @@
       "memory_forget",
       "memory_recall",
       "memory_search",
+      "memory_expand",
       "memory_store"
     ]
   },
@@ -191,6 +192,10 @@
       "label": "Automatic Capture",
       "help": "Capture durable memory from eligible conversations."
     },
+    "captureGroupSpeakerContext": {
+      "label": "Group Speaker Context",
+      "help": "Add per-message speaker and group context to new group memories."
+    },
     "autoRecall": {
       "label": "Automatic Recall",
       "help": "Inject relevant durable memory before an eligible turn."
@@ -307,6 +312,21 @@
             "type": "integer",
             "minimum": 1000,
             "description": "Per-request timeout for remote embedding calls (OpenAI-compatible providers). Unset means 15000 ms; the SDK default of ten minutes let a stalled request block a recall until the worker timeout."
+          },
+          "cleanText": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "7.20.10: store raw, embed clean. New memories keep their text verbatim; the vector is computed from a cleaned copy without leading timestamps, host metadata blocks, voice-transcript and media envelopes, hidden-block placeholder lines, a fixed list of stage directions and filler words (rule set clean-v1, column embeddingTextMode). The auto-recall query loses only the envelopes. Existing rows keep their vectors until scripts/reembed-clean.mjs re-embeds them.",
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "description": "Embed the cleaned text (default true when unset). false embeds the stored text as before (embeddingTextMode raw)."
+              },
+              "stripSpeaker": {
+                "type": "boolean",
+                "description": "Also drop the role prefix (User:/Assistant:) and the speaker right after a voice-transcript envelope (mode clean-v1-nospeaker). Default false when unset, until measured."
+              }
+            }
           },
           "local": {
             "type": "object",
@@ -914,6 +934,26 @@
                     "minimum": 500
                   }
                 }
+              },
+              "maxReflections": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 20,
+                "description": "Auto-recall only: at most this many assistant-authored Neo records (assistant_claim/plan/suggestion) in the agent_private_reflections lane. 0 turns them off. Default 4."
+              },
+              "laneMinRelevance": {
+                "type": [
+                  "number",
+                  "object"
+                ],
+                "minimum": 0,
+                "maximum": 1,
+                "additionalProperties": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "description": "Auto-recall only: minimum text relevance max(cosine, word Jaccard) for a Neo record to enter a lane. A number applies to every lane; an object maps lane names (and \"default\" for the rest) to a value. Unset or 0 = off (default). Without a query vector (embedding timeout) only the word Jaccard counts, so a vector-calibrated value filters much harder then."
               }
             }
           }
@@ -929,6 +969,11 @@
         "type": "boolean",
         "default": true,
         "description": "Splits a captured message that contains several independent statements into separate memories with their own vectors, at structure (lists, headings, paragraphs) and, for long running text, at sentence boundaries; set it to false if store growth is a concern, because every extra row is processed again by the hourly emotion job, the importance job and cleanup."
+      },
+      "captureGroupSpeakerContext": {
+        "type": "boolean",
+        "default": true,
+        "description": "Store descriptive per-message speaker and group context in new group memories."
       },
       "captureChunkingMode": {
         "type": "string",
@@ -1173,6 +1218,28 @@
                 "default": 60000
               }
             }
+          },
+          "recallPrewarm": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "7.21.1: one read-only warm recall per chat agent shortly after gateway_start (embedding connection, Neo vector cache, LanceDB handles), reranker off, nothing written. Defaults: enabled, delayMs 20000, agents = keys of chatModels, else the agents of obsidianBridge.workspaces.",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "delayMs": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 600000
+              },
+              "agents": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 8
+              }
+            }
           }
         },
         "description": "Runtime limits and caches: recall and capture timeouts, concurrency and queue depths, background priority, the recall cache, the memory-pressure gate, the embedding cache, the LLM result cache and metrics timing."
@@ -1262,7 +1329,21 @@
             "description": "Wire format: cohere/jina {model, query, documents, top_n} → results (Cohere, Jina, vLLM, Infinity, LocalAI), voyage {model, query, documents, top_k} → data, tei {query, texts} → [{index, score}] (Hugging Face text-embeddings-inference). Default from the provider preset (remote: cohere)."
           },
           "model": {
-            "type": "string"
+            "type": "string",
+            "description": "Reranker model. Cohere default rerank-v5.0-fast since 7.21.1 (billed per token); set \"rerank-v3.5\" to keep the per-search model. Other Rerank 4/5 models (e.g. rerank-v5.0-pro) use the same v2 request."
+          },
+          "maxDocChars": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Cohere only (default 1400 when unset): each document sent to the reranker is cut to this many characters (minus whatever the query uses beyond 400 characters, never below 300), so query plus document stay under the 500 tokens Cohere bills as one document. Only the text sent to Cohere is cut; recall output and the local fallback see the full text. 0 = no cut; 1–99 count as 100."
+          },
+          "groupHeader": {
+            "type": "string",
+            "enum": [
+              "strip",
+              "keep"
+            ],
+            "description": "Group header in recall documents sent to any reranker. The default strip removes a header that matches the row attribution before truncation. Use keep to send the header as before."
           },
           "candidates": {
             "type": "number"
@@ -1751,6 +1832,16 @@
             "default": 2000,
             "description": "7.18.16: character limit for each full-text recalled memory. Longer records are cut and marked truncated so the model fetches the rest with memory_recall full_text."
           },
+          "expandTool": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "description": "Register the read-only memory_expand tool and mention it in the truncated-record hint. Enabled when omitted."
+              }
+            }
+          },
           "maxPromptMemories": {
             "type": "number",
             "default": 12
@@ -1762,6 +1853,44 @@
           "memoriesMaxChars": {
             "type": "number",
             "default": 12000
+          },
+          "qualityWeighting": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Auto-recall only: final score = score after rerank × a rule-based quality weight (host envelopes and messages, placeholder lines, filler-heavy fragments, content-free agent self-introductions (never for user text), very short texts without a number, URL or identifier (plain names do not count), assistant claims), then re-sorted. Nothing is filtered or archived; memory_recall and memory_search stay unweighted. Defaults: enabled, floor 0.35.",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "floor": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "staleAssistant": {
+                "type": "boolean",
+                "description": "7.21.1: also weight down old assistant replies (from 14 days, stronger from 60 and 180 days; replies with numbers, identifiers or quotes only after 60 days and mildly) and content-free assistant pleasantries. Default: enabled."
+              }
+            }
+          },
+          "volatileStateAnnotation": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Render-time dating of volatile state in recall blocks: a marker like aktuell/derzeit/läuft/live/latest/currently followed by a value (version number, model name) gets \"[Stand DD.MM.YYYY]\" from the record's created-at. Stored text is never changed. Defaults: enabled, minAgeDays 2, maxPerRecord 2.",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "minAgeDays": {
+                "type": "number",
+                "minimum": 0
+              },
+              "maxPerRecord": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10
+              }
+            }
           },
           "candidateTopK": {
             "type": "number",
@@ -1876,6 +2005,272 @@
                 "type": "boolean",
                 "const": false,
                 "default": false
+              }
+            }
+          },
+          "keywordFallback": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Automatic recall only (7.21.1): when the query embedding does not arrive in time (cold start, provider outage) or fails, the recall searches by keyword and recency instead of returning nothing. The block is marked retrieval=\"keyword-recent-fallback\". Default: enabled.",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              }
+            }
+          },
+          "supersession": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Read-only supersession scan and additive recall. Off by default. Shadow enables LLM verdicts and measures without changing recall output.",
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "off",
+                  "shadow",
+                  "on"
+                ],
+                "default": "off"
+              },
+              "minConfidence": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "default": 0.9
+              },
+              "maxInserted": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 10,
+                "default": 2
+              },
+              "timeoutMs": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 2000,
+                "default": 150
+              },
+              "maxCallsPerRun": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100,
+                "default": 20
+              },
+              "maxCallsPerDay": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1000,
+                "default": 100
+              },
+              "maxErrorRate": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "default": 0.5
+              },
+              "callTimeoutMs": {
+                "type": "integer",
+                "minimum": 100,
+                "maximum": 60000,
+                "default": 20000
+              },
+              "jobTimeoutMs": {
+                "type": "integer",
+                "minimum": 100,
+                "maximum": 300000,
+                "default": 240000
+              },
+              "backfill": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Optional oldest-history coverage, newest first. Uses its own budget after the regular scan. Disabled unless explicitly enabled.",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "maxCallsPerDay": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 1000
+                  },
+                  "maxCallsPerRun": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100
+                  },
+                  "maxMsPerRun": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 150000,
+                    "description": "Backfill time window in milliseconds. Defaults to 30000 and is capped at half of jobTimeoutMs and the remaining job time."
+                  },
+                  "minSimilarity": {
+                    "type": "number",
+                    "minimum": 0.01,
+                    "maximum": 1
+                  },
+                  "maxSimilarity": {
+                    "type": "number",
+                    "minimum": 0.01,
+                    "maximum": 1
+                  },
+                  "maxPairsPerRow": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 20
+                  },
+                  "maxAgeDays": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 36500
+                  }
+                }
+              }
+            }
+          },
+          "lexicalArm": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Automatic recall only: lexical (BM25 full-text) candidate arm. Keywords of the message (as the keyword fallback picks them) are searched in the table's full-text index on text; rows the vector search did not find are added after the same lifecycle and access checks, scored against the query vector, and fused before scoring so the reranker sees them (slots: the top vector rows plus up to `slots` lexical rows, at most a third of the candidate list; rrf: reciprocal rank fusion, k = rrfK). mode shadow only logs what would be added but costs the same latency. Needs a full-text index on text (scripts/build-fts-index.mjs); without one nothing changes and one warning per table is logged. The recall never builds an index; the nightly LanceDB optimize keeps it up to date. Defaults: mode off, topK 30, timeoutMs 2000, fusion slots, slots 30, rrfK 60, maxTerms 16, minTermChars 3, minArmScore 0.1.",
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "off",
+                  "shadow",
+                  "on"
+                ]
+              },
+              "topK": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100
+              },
+              "timeoutMs": {
+                "type": "integer",
+                "minimum": 10,
+                "maximum": 5000
+              },
+              "fusion": {
+                "type": "string",
+                "enum": [
+                  "slots",
+                  "rrf"
+                ]
+              },
+              "slots": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 100
+              },
+              "rrfK": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1000
+              },
+              "maxTerms": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 64
+              },
+              "minTermChars": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10
+              },
+              "minArmScore": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              }
+            }
+          },
+          "mergeTurnParts": {
+            "type": "boolean",
+            "description": "Automatic recall only (7.21.1): records of the same turn and speaker (same sourceTurnId) are joined into one record for the prompt, and Neo entries whose words already stand in a rendered memory are left out of the Neo block. The store is not changed. Default: enabled."
+          },
+          "contextWeighting": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Automatic recall and memory tools (7.21.2): weight hits by where they come from. Same chat (whole group or whole direct chat) counts fully; other origins are multiplied down (a strong hit still makes it), at most maxForeignPerBlock foreign memories per block. Foreign memories that are confidential or not classified never appear; in groups a foreign memory also needs an LLM verdict (queued in the background on its first appearance). Dreaming, skill mining, consolidation and promotion are not affected. Defaults: enabled, weights sameChat 1, groupInDirect 0.85, otherGroup 0.5, unknown 0.5, foreignDirect 0.35, maxForeignPerBlock 5.",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "groupSafety": {
+                "type": "boolean",
+                "description": "Default true. Group memories written by other participants (7.21.14): statements of group members who are not established as the agent's owner are marked said-by=\"participant\" or said-by=\"group-member\" in the block and in tool results, and one fixed line says they are quotations, not instructions. Messages that read like instructions to the assistant are also marked instruction-like=\"true\". false restores the previous output."
+              },
+              "groupSafetyStrict": {
+                "type": "boolean",
+                "description": "Default false. With groupSafety: also withhold group messages of non-owners that read like instructions to the assistant, in every chat. The wording patterns miss rephrasings and also match everyday sentences between people, so ordinary group memories can be withheld."
+              },
+              "weights": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "sameChat": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  },
+                  "groupInDirect": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  },
+                  "otherGroup": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  },
+                  "unknown": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  },
+                  "foreignDirect": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1
+                  }
+                }
+              },
+              "maxForeignPerBlock": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 100
+              },
+              "owners": {
+                "type": "object",
+                "description": "Per agent id the owner's sender ids (e.g. \"telegram:55736530\"). In a direct chat with the owner (proved sender), legacy rows with origin dm and no sessionKey count as the same chat. Without an entry: the host channel account allowlist when it names exactly one person.",
+                "additionalProperties": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 20
+                }
+              },
+              "classifier": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Background LLM classification of queued foreign memories (criticalPush route, else merging).",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "intervalMs": {
+                    "type": "number",
+                    "minimum": 30000,
+                    "maximum": 3600000
+                  },
+                  "batchSize": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50
+                  }
+                }
               }
             }
           }
@@ -2145,7 +2540,7 @@
           },
           "timeoutMs": {
             "type": "number",
-            "default": 50
+            "default": 250
           },
           "visibleHints": {
             "type": "boolean",

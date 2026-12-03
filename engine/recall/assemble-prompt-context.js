@@ -26,24 +26,24 @@ import { isLlmRouteAvailable } from "../../lib/llm-router.js";
 import { createRetrievalLedgerEntry } from "../../lib/memory-dynamics.js";
 import { resolveMemoryRequestContext } from "../../lib/memory-request-context.js";
 import { buildMoodStyleDirective } from "../../lib/mood-style-directive.js";
-import { dedupeNeoLanesAgainstTexts, formatNeoRecallContext } from "../../lib/neo-arch.js";
+import { dedupeNeoLanesAgainstTexts, filterNeoItemsAgainstTexts, formatNeoRecallContext, routeNeoRecall } from "../../lib/neo-arch.js";
 import { OPEN_THREADS_SHOWN_FILE, collectOpenThreads, formatOpenThreadsContext, normalizeTopic } from "../../lib/open-threads.js";
 import { OverlayGenerator } from "../../lib/overlay-generator.js";
 import { findBestPattern } from "../../lib/pattern-surface.js";
 import { addTraceDecision, addTraceStoreDecision, attachTraceToMemory, createRecallDecisionTrace } from "../../lib/recall-decision-trace.js";
 import { createRecallPhaseTimer } from "../../lib/recall-phase-timer.js";
-import { computeUseAssociative } from "../../lib/recall-pipeline.js";
-import { formatRelevantMemoriesContext, resolveFadedThreshold } from "../../lib/relevant-memory-context.js";
-import { formatReminderNudge } from "../../lib/reminder-nudge.js";
-import { readPendingReminders, writePendingReminders } from "../../lib/reminder-pending.js";
-import { listDueReminders, presentReminder } from "../../lib/reminder-store.js";
+import { computeUseAssociative, createAutoRecallPolicy, normalizeMemorySessionKey, resolveSessionEchoCutoff } from "../../lib/recall-pipeline.js";
+import { cleanQueryForEmbedding, shortenAutoRecallQuery } from "../../lib/embedding-text.js";
+import { collectRenderedMemoryIds, formatRelevantMemoriesContext, resolveFadedThreshold } from "../../lib/relevant-memory-context.js";
+import { deliverReminderNudge } from "../../lib/reminder-delivery.js";
 import { readReplyOutcomeLog, recordPendingReplyOutcome, sessionKeyFrom } from "../../lib/reply-outcome-tracking.js";
 import { resolveCompactedAt } from "../checkpoint/checkpoint-store.js";
 import { emitEngineEvent } from "../events.js";
-import { readNeoPrelude } from "./neo-prelude.js";
+import { neoPreludeBudgetMs, readNeoPrelude } from "./neo-prelude.js";
 import { ABORTED, contextBlock, copyRecallResult, recallResult } from "./recall-result.js";
-import { autoRecallParams } from "./recall-params.js";
+import { autoRecallParams, autoRecallPolicyOptionsFor } from "./recall-params.js";
 import { isBackgroundTurn, shouldSkipAutoRecallForInternalTurn } from "../../lib/runtime-scheduler.js";
+import { applyAuthoritativeSupersession, recordRenderedSupersession, resolveSupersessionConfig } from "../../lib/supersession-recall.js";
 import { applySemanticLensToRecall } from "../../lib/semantic-lens-index.js";
 import { formatTimeContext, getLastActivity, recordActivity } from "../../lib/session-time.js";
 import { consumePlur1busStartNotice } from "../../lib/setup/feature-profiles.js";
@@ -52,6 +52,8 @@ import { formatTemporalContinuityContext } from "../../lib/temporal-context.js";
 import { compressMemorySlotsForPrompt, generateSummary as libGenerateSummary } from "../../lib/text-utils.js";
 import { hourInTimeZone } from "../../lib/time-window.js";
 import { describeError } from "../../lib/log-redact.js";
+import { applyContextWeightingToNeoLanes, buildContextPolicy, contextAllows, isSubagentCompletionTurn } from "../../lib/recall-context.js";
+import { groupQuoteMarks, ownerIdSet } from "../../lib/group-safety.js";
 
 /**
  * Build the `before_prompt_build` recall handler from an already-resolved
@@ -83,6 +85,7 @@ export function createPromptContextAssembler(ctx) {
     checkpointStore = null,
     dbg,
     detectReactionsCapabilityCached,
+    embeddingCleanTextCfg,
     embeddings,
     emotionalPool,
     jevEmotionRuntime,
@@ -96,7 +99,9 @@ export function createPromptContextAssembler(ctx) {
     mergingEnabled,
     namespaceLayout,
     neoEnabled,
+    neoFormatOptions,
     neoGlobalRecall,
+    neoPromptRecall,
     neoRequester,
     neoWorkerRuntime,
     normalizeBoundedRecallInteger,
@@ -120,6 +125,7 @@ export function createPromptContextAssembler(ctx) {
     schicht15Enabled,
     semanticCompressionCfg,
     semanticLensCfg,
+    baseDbPath,
     sharedMemoryPool,
     skillLedgerDirForAgent,
     skillMinerEnabled,
@@ -131,7 +137,17 @@ export function createPromptContextAssembler(ctx) {
     traceInPrompt,
     warmRecallPath = null,
     workspacePolicyGuard,
+    volatileStateAnnotationCfg,
+    // 7.21.2: Herkunftsgewichtung, Vertraulichkeits-Urteile.
+    contextWeightingCfg = null,
+    sensitivityStore = null,
   } = ctx;
+
+  // 7.21.1: recall.keywordFallback.enabled (Standard an).
+  const keywordFallbackEnabled = cfg?.recall?.keywordFallback?.enabled !== false;
+  // 7.21.1: recall.mergeTurnParts (Standard an).
+  const mergeTurnPartsEnabled = cfg?.recall?.mergeTurnParts !== false;
+  const supersessionCfg = resolveSupersessionConfig(cfg?.recall?.supersession);
 
   return async function assemblePromptContext(event, hookCtx, opts = {}) {
     const assemblerEntryAt = Date.now();
@@ -204,10 +220,19 @@ export function createPromptContextAssembler(ctx) {
     // instead of passing for a clean recall. Kept out of the returned value
     // so what the scheduler caches is unchanged.
     let innerFailure = null;
+    let supplementRecall = null;
     const enqueuedAt = Date.now();
     const scheduledRecall = await runtimeScheduler.runRecall({
       background,
       cacheKey,
+      // A reminder is authorized and consumed for the live turn only.
+      cacheValue: (value) => {
+        if (!Array.isArray(value?.blocks)) return value;
+        return {
+          ...value,
+          blocks: value.blocks.map((block) => block.name === "reminder" ? contextBlock("reminder", "", false) : block),
+        };
+      },
       priority: background ? "low" : "normal",
       phaseTimer,
       signal: callerSignal,
@@ -242,10 +267,31 @@ export function createPromptContextAssembler(ctx) {
       timer.end("prelude");
       return undefined;
     }
+    // 7.21.2 (recall.contextWeighting): Herkunft und Vertraulichkeit. Ohne
+    // erkennbaren Chat (CLI, Webchat, Engine ohne Sitzung) bleibt alles wie bisher.
+    const contextPolicy = buildContextPolicy({
+      contextWeightingCfg,
+      sensitivityStore,
+      sessionKey: hookCtx?.sessionKey || event?.sessionKey,
+      memoryCtx,
+      agentId: memoryCtx?.agentId || hookCtx?.agentId,
+      owners: cfg?.recall?.contextWeighting?.owners,
+      hostConfig: typeof host.config === "function" ? host.config() : null,
+      // 7.21.3: heartbeat/cron and subagent completions have no inbound message.
+      backgroundTurn: background || isSubagentCompletionTurn(event, hookCtx),
+    });
+    // 7.21.14: owner ids for the said-by marks of group statements; null = off.
+    const groupSafetyOwnerIds = contextPolicy && contextPolicy.config?.groupSafety !== false
+      ? ownerIdSet(contextPolicy.request.ownerPeerIds) : null;
+    const contextCounts = { memories: null, neo: null, lens: 0, crr: 0 };
     let neoContext = "";
     let neoLanes = null;
     let neoGlobalIds = null;
     let neoInjectionKey = null;
+    // 7.20.10: Pool und Optionen des Routings, damit nach der Dedupe gegen
+    // den LanceDB-Block neu geroutet werden kann (keine Lücken).
+    let neoRouteItems = null;
+    let neoRouteOptions = null;
     if (neoEnabled) {
       // 7.12.27: Der Warm-up bei gateway_start erreicht nur die erste
       // Plugin-Instanz; Instanzen, die der Host spaeter je Agent anlegt,
@@ -275,7 +321,12 @@ export function createPromptContextAssembler(ctx) {
         }
         recallPrelude.hookRecordMs = Date.now() - hookRecordStartedAt;
         if (injectionKey !== null && event?.prompt && event.prompt.length >= 5) {
+          // 7.21.1: Der Neo-Vorlauf hat ein festes Teilbudget ab Beginn des
+          // Recalls (höchstens neo.recall.global.embedTimeoutMs, höchstens ein
+          // Viertel von runtime.recallTimeoutMs); danach geht es ohne ihn weiter.
+          recallPrelude.budgetMs = neoPreludeBudgetMs(runtimeScheduler.config.recallTimeoutMs, neoGlobalRecall.embedTimeoutMs);
           const prelude = await readNeoPrelude({
+            deadlineAt: startedAt + recallPrelude.budgetMs,
             neoStore,
             requester,
             prompt: event.prompt,
@@ -285,11 +336,25 @@ export function createPromptContextAssembler(ctx) {
             runNeoGlobalSearch,
             logger: host.logger,
             prelude: recallPrelude,
+            embeddingQuery: shortenAutoRecallQuery(cleanQueryForEmbedding(event.prompt, embeddingCleanTextCfg)),
+            sessionEcho: {
+              sessionKey: normalizeMemorySessionKey(hookCtx?.sessionKey || event?.sessionKey),
+              since: resolveSessionEchoCutoff(event?.messages, { now: Date.now() }).since,
+            },
+            neoPromptRecall,
           });
           neoGlobalIds = prelude.neoGlobalIds;
-          neoLanes = prelude.neoLanes;
+          if (contextPolicy) {
+            const weightedNeo = applyContextWeightingToNeoLanes(prelude.neoLanes, contextPolicy);
+            neoLanes = weightedNeo.lanes;
+            contextCounts.neo = weightedNeo.counts;
+          } else {
+            neoLanes = prelude.neoLanes;
+          }
+          neoRouteItems = prelude.neoItems;
+          neoRouteOptions = prelude.routeOptions;
           const formatStartedAt = Date.now();
-          neoContext = formatNeoRecallContext(neoLanes, { idempotencyKey: injectionKey || undefined });
+          neoContext = formatNeoRecallContext(neoLanes, neoFormatOptions(injectionKey));
           recallPrelude.lanesMs += Date.now() - formatStartedAt;
         }
       } catch (neoErr) {
@@ -299,7 +364,7 @@ export function createPromptContextAssembler(ctx) {
     completed.neo = neoContext;
     {
       const preludeMs = Date.now() - recallPrelude.startedAt;
-      const preludeLine = `plur1bus-neo: recall prelude total=${preludeMs}ms identity=${recallPrelude.identityMs}ms hookRecord=${recallPrelude.hookRecordMs}ms window=${recallPrelude.windowMs}ms embed=${recallPrelude.embedMs}ms${recallPrelude.embedTimedOut ? "(timeout)" : ""} global=${recallPrelude.globalMs}ms lanes=${recallPrelude.lanesMs}ms authenticated=${memoryCtx?.userPrincipal ? "yes" : "no"} agent=${hookCtx?.agentId || "default"}`;
+      const preludeLine = `plur1bus-neo: recall prelude total=${preludeMs}ms identity=${recallPrelude.identityMs}ms hookRecord=${recallPrelude.hookRecordMs}ms window=${recallPrelude.windowMs}ms embed=${recallPrelude.embedMs}ms${recallPrelude.embedTimedOut ? "(timeout)" : ""} global=${recallPrelude.globalMs}ms lanes=${recallPrelude.lanesMs}ms${recallPrelude.budgetMs ? ` budget=${recallPrelude.budgetMs}ms${recallPrelude.budgetExceeded ? "(exceeded)" : ""}` : ""} authenticated=${memoryCtx?.userPrincipal ? "yes" : "no"} agent=${hookCtx?.agentId || "default"}`;
       if (preludeMs >= NEO_RECALL_PRELUDE_LOG_MS) host.logger.info(preludeLine);
       else host.logger.debug(preludeLine);
     }
@@ -477,9 +542,15 @@ export function createPromptContextAssembler(ctx) {
             maxCandidates: traceCfg.maxCandidates ?? 50,
           })
         : null;
+      // 7.20.10: Regeln nur für den Auto-Recall — Echo der Anfrage und des
+      // laufenden Gesprächs raus, Qualitätsgewicht. Die Grenze des
+      // Kontexts kommt aus event.messages (letzte Kompaktierung, sonst 6 h).
+      const autoRecallPolicyOptions = autoRecallPolicyOptionsFor(ctx, event, hookCtx);
+      const autoRecallPolicy = createAutoRecallPolicy(autoRecallPolicyOptions);
       // v1.9.0 — komplette Pipeline aus shared module
       const _autoRecallBaseParams = autoRecallParams(ctx, {
         query: event.prompt,
+        autoRecallPolicy: autoRecallPolicyOptions,
         timer,
         signal,
         workspaceDir: hookCtx?.workspaceDir,
@@ -506,8 +577,21 @@ export function createPromptContextAssembler(ctx) {
             })]);
           } catch (_e) { dbg(_e); }
         },
+        // 7.21.1: Der Anfragevektor darf nicht das ganze Budget kosten. Kommt
+        // er nicht rechtzeitig, sucht die Pipeline nach Schlüsselwort und
+        // jüngsten Einträgen (recall.keywordFallback, Standard an).
+        keywordFallback: keywordFallbackEnabled,
+        embedDeadlineAt: keywordFallbackEnabled
+          ? recallEmbedDeadline({
+            startedAt,
+            recallTimeoutMs: runtimeScheduler.config.recallTimeoutMs,
+            embedKnownSlow: recallPrelude.embedTimedOut === true || recallPrelude.budgetExceeded === true,
+          })
+          : null,
+        // 7.21.2: Herkunftsgewichtung des Erinnerungsblocks (namespace-recall).
+        contextPolicy,
       });
-      const { canonical: canonicalHits, memories: ordered, trace: pipelineTrace, degraded: identityDegraded } = await runMergedNamespaceRecall(
+      const { canonical: canonicalHits, memories: ordered, trace: pipelineTrace, degraded: identityDegraded, fallback: recallFallback, contextCounts: memoryContextCounts } = await runMergedNamespaceRecall(
         readDbs,
         _autoRecallBaseParams,
         trace,
@@ -521,8 +605,12 @@ export function createPromptContextAssembler(ctx) {
       );
       trace = pipelineTrace || trace;
       if (identityDegraded) innerFailure = identityDegraded;
+      if (memoryContextCounts) contextCounts.memories = memoryContextCounts;
+      if (recallFallback && !innerFailure) {
+        innerFailure = { reason: "embedding-unavailable", capability: "recall", detail: `keyword/recent fallback (${recallFallback.reason})` };
+      }
 
-      host.logger.info?.(`memory-lancedb-namespaced: injecting ${ordered.length} memories + ${canonicalHits.length} canonical for agent=${agentId || "default"}${reranker ? " (reranked)" : ""}`);
+      host.logger.info?.(`memory-lancedb-namespaced: injecting ${ordered.length} memories + ${canonicalHits.length} canonical for agent=${agentId || "default"}${recallFallback ? ` (keyword/recent fallback: ${recallFallback.reason})` : reranker ? " (reranked)" : ""}`);
 
       const items = [];
       for (const c of canonicalHits) {
@@ -544,7 +632,7 @@ export function createPromptContextAssembler(ctx) {
         }
         items.push(item);
       }
-      for (const r of ordered) {
+      const recallPromptItem = (r) => {
         const sourceStage = r.source === "graph" || r.source === "both" ? "graph" : "vector";
         const item = {
           id: r.entry.id,
@@ -573,8 +661,9 @@ export function createPromptContextAssembler(ctx) {
           validFrom: r.entry.validFrom ?? 0,
           validUntil: r.entry.validUntil ?? 0,
           epistemicStatus: r.entry.epistemicStatus,
+          ...groupQuoteMarks(r.entry, groupSafetyOwnerIds),
         };
-        if (traceEnabled) {
+        if (traceEnabled && r.source !== "supersession") {
           attachTraceToMemory(item, {
             sourceStage,
             score: r.score,
@@ -582,8 +671,9 @@ export function createPromptContextAssembler(ctx) {
             reason: sourceStage === "graph" ? "associative graph" : "vector recall",
           });
         }
-        items.push(item);
-      }
+        return item;
+      };
+      for (const r of ordered) items.push(recallPromptItem(r));
 
       const semanticLensResult = (ordered.length === 0 && canonicalHits.length === 0)
         ? { lensMemories: [] }
@@ -594,13 +684,17 @@ export function createPromptContextAssembler(ctx) {
             const memory = await db.getById(memoryId);
             // Authorize the raw ownership tuple before Lens projection or quotas.
             if (!memory || !checkAccess(memoryCtx, memory).allowed) return null;
+            // 7.21.2: fremde vertrauliche/unklassifizierte Einträge nicht über die Linse.
+            if (contextPolicy && !contextAllows(memory, contextPolicy)) { contextCounts.lens++; return null; }
             return memory;
           },
         });
-      const semanticLensItems = semanticLensResult.lensMemories.map((r) => ({
+      // 7.20.10: kein Echo über die Linse (gleiche Regeln wie der Auto-Recall).
+      const semanticLensItems = semanticLensResult.lensMemories.filter((r) => !autoRecallPolicy?.exclusionReason(r.entry)).map((r) => ({
         id: r.entry.id,
         category: r.entry.category,
         source: "semantic-lens",
+        ...groupQuoteMarks(r.entry, groupSafetyOwnerIds),
         display: r.entry.summary || libGenerateSummary(r.entry.text || "", summaryMaxWords),
         memoryClass: r.entry.memoryClass || "standard",
         memoryStrength: r.entry.memoryStrength ?? 1.0,
@@ -862,12 +956,18 @@ export function createPromptContextAssembler(ctx) {
               getMemoryById: async (memoryId) => {
                 const memory = await db.getById(memoryId);
                 if (!memory || !checkAccess(memoryCtx, memory).allowed) return null;
+                // 7.20.10: CRR holt über den Graphen nach, was nicht in
+                // baseRecallIds steht — dazu gehörten die Echos, die der
+                // Auto-Recall gerade entfernt hat.
+                if (autoRecallPolicy?.exclusionReason(memory)) return null;
+                // 7.21.2: auch CRR holt nichts Fremdes, Vertrauliches nach.
+                if (contextPolicy && !contextAllows(memory, contextPolicy)) { contextCounts.crr++; return null; }
                 return memory;
               },
               decisionTrace: traceEnabled ? trace : null,
             }),
             new Promise((_, reject) =>
-              setTimeout(() => reject(new Error("crr_timeout")), crrCfg.timeoutMs ?? 50)
+              setTimeout(() => reject(new Error("crr_timeout")), crrTimeoutMs(crrCfg))
             ),
           ]);
           reactivationContext = crrResult?.context || "";
@@ -934,6 +1034,11 @@ export function createPromptContextAssembler(ctx) {
       // Hirschhornsalz, ... auskuehlen lassen" an.
       const fullTextTopRecords = normalizeBoundedRecallInteger(recallCfg.fullTextTopRecords, 3, 0, 15);
       const fullTextMaxChars = normalizeBoundedRecallInteger(recallCfg.fullTextMaxChars, 2000, 400, 8000);
+      const useFullText = item => {
+        item.display = item.fullText;
+        item.displayMaxChars = fullTextMaxChars;
+        item.keepFullText = true;
+      };
       const fullTextIds = new Set();
       for (const item of framedItems) {
         if (fullTextIds.size >= fullTextTopRecords) break;
@@ -943,9 +1048,7 @@ export function createPromptContextAssembler(ctx) {
       // would not survive a spread copy.
       for (const item of framedItems) {
         if (!fullTextIds.has(item.id)) continue;
-        item.display = item.fullText;
-        item.displayMaxChars = fullTextMaxChars;
-        item.keepFullText = true;
+        useFullText(item);
       }
 
       let promptItems = framedItems;
@@ -980,12 +1083,15 @@ export function createPromptContextAssembler(ctx) {
         promptSemanticLensItems = [];
       }
       const memoryDeferrals = [];
-      const memoriesContext = formatRelevantMemoriesContext(promptItems, {
+      const memoryFormatOptions = {
         fadedThreshold: resolveFadedThreshold(recallCfg),
         // Inner cap on the <relevant-memories> block itself, independent of
         // (and hit first by) recall.globalInjectMaxChars — see
         // docs/configuration.md "Recall-Pipeline" for how the two relate.
         maxTotalChars: recallCfg.memoriesMaxChars ?? 12_000,
+        // 7.20.10: Zustandsangaben datieren ("[Stand TT.MM.JJJJ]").
+        volatileStateAnnotation: volatileStateAnnotationCfg,
+        onError: (error) => host.logger.debug(`memory-lancedb-namespaced: state date falls back to UTC: ${describeError(error)}`),
         overlays,
         matchedPattern,
         semanticLensMemories: promptSemanticLensItems,
@@ -998,7 +1104,10 @@ export function createPromptContextAssembler(ctx) {
         onTruncate: ({ from, to }) => {
           memoryDeferrals.push({ block: "memories", kind: "clipped", from, to, reason: "memories-cap" });
         },
-      });
+        retrievalFallback: recallFallback || null,
+        expandToolEnabled: recallCfg.expandTool?.enabled !== false,
+      };
+      const memoriesContext = formatRelevantMemoriesContext(promptItems, memoryFormatOptions);
       let personaDirective = null;
       let personaEmojiPalette = null;
       if (hookCtx?.workspaceDir && (cfg.personaVoice?.enabled ?? true) !== false) {
@@ -1040,7 +1149,10 @@ export function createPromptContextAssembler(ctx) {
 
       // Open-threads injection: load reply-outcome log fail-open, derive context once per day.
       let openThreadsContext = null;
-      if (hookCtx?.workspaceDir) {
+      // 7.21.2: offene Fäden und Traum-Echo stammen aus den eigenen Gesprächen,
+      // ohne Einstufung; in Gruppen zählen sie als fremd und unklassifiziert.
+      const inGroupChat = contextPolicy?.request?.kind === "group" || contextPolicy?.request?.kind === "channel";
+      if (hookCtx?.workspaceDir && !inGroupChat) {
         try {
           const resolvedWorkspaceDir = resolve(hookCtx.workspaceDir);
           const outcomesPath = join(resolvedWorkspaceDir, ".adaptive-learning", "reply-outcomes.jsonl");
@@ -1077,7 +1189,7 @@ export function createPromptContextAssembler(ctx) {
 
       // Dream-Echo injection (Humanization F1): 1x/Tag, Governor-gebremst.
       let dreamEchoContext = null;
-      if (hookCtx?.workspaceDir && (cfg.dreamEcho?.enabled ?? true) !== false) {
+      if (hookCtx?.workspaceDir && !inGroupChat && (cfg.dreamEcho?.enabled ?? true) !== false) {
         try {
           const echoCooldownPath = join(resolve(hookCtx.workspaceDir), ".dream-echo-shown.json");
           let echoCooldownOk = true;
@@ -1152,7 +1264,11 @@ export function createPromptContextAssembler(ctx) {
         }
       } catch (_) { /* fail-open */ }
 
-      const fullMemoriesContext = [personaDirective, moodStyleDirective, reactionDirective, dreamEchoContext, openThreadsContext, contradictionDisclosureContext, memoriesContext, reactivationContext].filter(Boolean).join("\n\n");
+      const memoryContextFor = context => [
+        personaDirective, moodStyleDirective, reactionDirective, dreamEchoContext, openThreadsContext,
+        contradictionDisclosureContext, context, reactivationContext,
+      ].filter(Boolean).join("\n\n");
+      const fullMemoriesContext = memoryContextFor(memoriesContext);
 
       // Knowledge-update + conflict-review nudges (shared, localized helper;
       // conflict-log is read only once). #9 dedup + #11 i18n.
@@ -1209,35 +1325,14 @@ export function createPromptContextAssembler(ctx) {
           );
         }
         await recordActivity(agentId, wsKey, hookCtx?.workspaceDir);
-        // Check DB for due reminders
-        const dueFromDb = await listDueReminders(db, agentId, wsKey);
-        // Check pending file
-        const pendingData = await readPendingReminders(hookCtx?.workspaceDir, wsKey, agentId);
-        const dueFromPending = Object.values(pendingData.pending || {});
-        // Dedupe by id
-        const byId = new Map();
-        for (const r of [...dueFromDb, ...dueFromPending]) {
-          byId.set(r.id || r.reminderKey, r);
-        }
-        const allDue = [...byId.values()];
-        if (allDue.length > 0) {
-          // An aborted recall injects nothing, so it must not mark anything
-          // presented (or drop it from the pending file) either.
-          throwIfAborted(signal, "recall aborted");
-          reminderNudge = formatReminderNudge(allDue, { lang, tone });
-          for (const r of dueFromDb) {
-            await presentReminder(db, r.id).catch((err) => {
-              host.logger.warn?.(`plur1bus-reminder: present failed for ${r.id}: ${describeError(err)}`);
-            });
-          }
-          // Batch remove all from pending file in one write
-          if (dueFromPending.length > 0) {
-            for (const r of allDue) {
-              delete pendingData.pending[r.id || r.reminderKey];
-            }
-            await writePendingReminders(hookCtx?.workspaceDir, wsKey, agentId, pendingData);
-          }
-        }
+        reminderNudge = await deliverReminderNudge(db, {
+          event, hookCtx, memoryCtx, agentContext: opts.agentContext,
+          hasInbound: typeof event.prompt === "string" && Boolean(event.prompt.trim()),
+          agentId, workspaceDir: hookCtx?.workspaceDir, workspaceKey: wsKey,
+          owners: cfg?.recall?.contextWeighting?.owners,
+          hostConfig: typeof host.config === "function" ? host.config() : null,
+          lang, tone, logger: host.logger, signal,
+        });
       } catch (reminderErr) {
         if (signal.aborted) throw reminderErr;
         host.logger.warn(`plur1bus-reminder: nudge injection failed: ${String(reminderErr)}`);
@@ -1245,18 +1340,47 @@ export function createPromptContextAssembler(ctx) {
       throwIfAborted(signal, "recall aborted");
       // 7.12.27: Globale Neo-Treffer, die als LanceDB-Erinnerung schon im
       // selben Prompt stehen, nicht doppelt injizieren.
-      if (neoLanes && neoGlobalIds?.size > 0 && Array.isArray(ordered) && ordered.length > 0) {
+      // 7.21.1 (recall.mergeTurnParts): gegen ALLE Neo-Einträge, nicht nur die
+      // globalen Treffer, und mit Enthaltensein — Bernds Antwort von 22:32
+      // stand als Reflexion im Neo-Block und als Erinnerung im Hauptblock.
+      const neoDedupeAll = mergeTurnPartsEnabled;
+      if (neoLanes && (neoGlobalIds?.size > 0 || neoDedupeAll) && Array.isArray(ordered) && ordered.length > 0) {
         try {
-          const memoryTexts = ordered.map((row) => row?.entry?.text || row?.text || "").filter(Boolean);
-          const deduped = dedupeNeoLanesAgainstTexts(neoLanes, memoryTexts, { onlyIds: neoGlobalIds, threshold: neoGlobalRecall.dedupeThreshold });
+          // 7.20.10 (B3): nur gegen Erinnerungen, die im Block tatsächlich
+          // stehen. Bis 7.20.9 zählten alle 30 Treffer, auch die hinter der
+          // Kürzung (memoriesMaxChars) — ein Neo-Treffer fehlte dann in beiden Blöcken.
+          const renderedMemoryIds = collectRenderedMemoryIds(memoriesContext, ordered);
+          const memoryTexts = ordered
+            .filter((row) => renderedMemoryIds.has(row?.entry?.id))
+            .map((row) => row?.entry?.text || row?.text || "")
+            .filter(Boolean);
+          const dedupeOptions = neoDedupeAll
+            ? { onlyIds: null, threshold: neoGlobalRecall.dedupeThreshold, containment: true }
+            : { onlyIds: neoGlobalIds, threshold: neoGlobalRecall.dedupeThreshold };
+          const deduped = dedupeNeoLanesAgainstTexts(neoLanes, memoryTexts, dedupeOptions);
           if (deduped.dropped > 0) {
-            neoContext = formatNeoRecallContext(deduped.lanes, { idempotencyKey: neoInjectionKey || undefined });
-            host.logger.info(`plur1bus-neo: global candidate search dropped ${deduped.dropped} hit(s) already injected as memories`);
+            let lanesForPrompt = deduped.lanes;
+            let rerouteNote = "";
+            // 7.20.10: Bis 7.20.9 blieben die Plätze der verworfenen Treffer
+            // leer. Jetzt fliegen alle globalen Treffer mit diesem Text aus
+            // dem Pool, und das Routing füllt die Lanes neu auf.
+            if (Array.isArray(neoRouteItems) && neoRouteOptions) {
+              const rerouteStartedAt = Date.now();
+              const filtered = filterNeoItemsAgainstTexts(neoRouteItems, memoryTexts, dedupeOptions);
+              lanesForPrompt = routeNeoRecall(filtered.items, event.prompt, neoRouteOptions);
+              // 7.21.2: das neue Routing läuft wieder durch die Herkunftsregeln.
+              if (contextPolicy) lanesForPrompt = applyContextWeightingToNeoLanes(lanesForPrompt, contextPolicy).lanes;
+              const routedCount = Object.values(lanesForPrompt).reduce((sum, rows) => sum + (rows?.length || 0), 0);
+              rerouteNote = ` rerouted=${routedCount} ms=${Date.now() - rerouteStartedAt}`;
+            }
+            neoContext = formatNeoRecallContext(lanesForPrompt, neoFormatOptions(neoInjectionKey));
+            host.logger.info(`plur1bus-neo: ${neoDedupeAll ? "neo recall" : "global candidate search"} dropped ${deduped.dropped} hit(s) already injected as memories${rerouteNote}`);
           }
         } catch (dedupeErr) {
           host.logger.debug(`plur1bus-neo: global dedupe skipped: ${String(dedupeErr)}`);
         }
       }
+      if (contextPolicy) logContextCounts(host.logger, agentId, contextPolicy, contextCounts);
       const blocks = [
         contextBlock("neo", neoContext, true),
         contextBlock("start", startNoticeContext, true),
@@ -1272,6 +1396,59 @@ export function createPromptContextAssembler(ctx) {
         block.chars = block.text.length;
       }
       const capChars = cfg.recall?.globalInjectMaxChars ?? 17_000;
+      if (supersessionCfg.mode !== "off" && ordered.length) {
+        // The scheduler returns and caches the baseline. A supplement may
+        // only be published for this request, after a fresh ACL/hash check.
+        supplementRecall = async (value) => {
+          const started = performance.now();
+          const deadlineMs = Math.min(supersessionCfg.timeoutMs, runtimeScheduler.config.recallTimeoutMs - timer.elapsedMs());
+          if (!(deadlineMs > 0) || callerSignal.aborted) return;
+          const promptCandidates = [...promptItems, ...promptSemanticLensItems];
+          const rendered = collectRenderedMemoryIds(memoriesContext, promptCandidates);
+          const baseRows = ordered.filter(row => rendered.has(row.entry.id));
+          const reactivated = collectRenderedMemoryIds(reactivationContext, reactivationAdditions);
+          const existingIds = new Set([...rendered, ...reactivated]);
+          const augmented = await applyAuthoritativeSupersession(baseRows, {
+            config: supersessionCfg, pool, baseDir: baseDbPath, agentId, memoryCtx,
+            sessionKey: hookCtx?.sessionKey || event?.sessionKey, contextPolicy,
+            signal: callerSignal, deadlineMs: deadlineMs - (performance.now() - started),
+            existingIds,
+            exclusionReason: entry => autoRecallPolicy?.exclusionReason(entry),
+            logger: host.logger,
+          });
+          if (augmented === baseRows) return;
+          const replacements = new Map(augmented.filter(row => row.replacement).map(row => [row.entry.id, row.replacement]));
+          const insertions = new Map();
+          for (let i = 0; i < augmented.length - 1; i++) {
+            const row = augmented[i];
+            if (row.source !== "supersession") continue;
+            insertions.set(augmented[i + 1].entry.id, recallPromptItem(row));
+          }
+          const extend = items => items.flatMap(item => {
+            const replacement = replacements.get(item.id);
+            const insertion = insertions.get(item.id);
+            if (insertion && item.keepFullText) useFullText(insertion);
+            const extended = replacement ? { ...item, replacement } : item;
+            return insertion ? [insertion, extended] : [extended];
+          });
+          const supplementalItems = extend(promptItems);
+          const supplementalLens = extend(promptSemanticLensItems);
+          const text = formatRelevantMemoriesContext(supplementalItems, {
+            ...memoryFormatOptions, semanticLensMemories: supplementalLens, onTruncate: null,
+          });
+          const kept = collectRenderedMemoryIds(text, [...supplementalItems, ...supplementalLens]);
+          if (![...rendered, ...[...insertions.values()].map(item => item.id)].every(id => kept.has(id))
+            || ![...replacements.values()].every(({ id }) => kept.has(id) || reactivated.has(id))) return;
+          const index = value.blocks.findIndex(block => block.name === "memories");
+          const proposed = [...value.blocks];
+          proposed[index] = contextBlock("memories", memoryContextFor(text)
+            + value.blocks[index].text.slice(fullMemoriesContext.length), true);
+          if (planGlobalInjectBudget({ blocks: proposed, maxChars: capChars }).deferrals.length
+            || callerSignal.aborted || performance.now() - started >= deadlineMs) return;
+          value.blocks[index] = proposed[index];
+          recordRenderedSupersession(baseDbPath, agentId, { marked: replacements.size, inserted: insertions.size });
+        };
+      }
       const deferrals = [...memoryDeferrals, ...planGlobalInjectBudget({ blocks, maxChars: capChars }).deferrals];
       for (const deferral of deferrals) {
         emit(`recall.block-${deferral.kind}`, { agentId, ...deferral });
@@ -1305,8 +1482,15 @@ export function createPromptContextAssembler(ctx) {
       if (scheduledRecall.timedOut && scheduledRecall.fromCache) {
         host.logger.warn(`memory-lancedb-namespaced: using cached recall after timeout for agent=${agentIdForCache}${background ? " (background)" : ""}`);
       }
-      // Always a copy: the scheduler caches the very object it resolved with.
+      // Always copy, including when the scheduler returns a cached result.
       const value = copyRecallResult(scheduledRecall.value) ?? recallResult();
+      if (supplementRecall && !scheduledRecall.fromCache && !scheduledRecall.timedOut && !scheduledRecall.aborted) {
+        try {
+          await supplementRecall(value);
+        } catch {
+          host.logger.debug?.("plur1bus supersession recall: supplement unavailable");
+        }
+      }
       // A caller abort answered from the cache is still an abort: the blocks
       // are served (spec 3.2 — return what is already complete), but the
       // result never claims to be a clean recall.
@@ -1358,4 +1542,49 @@ export function createPromptContextAssembler(ctx) {
     emit("recall.completed", { agentId: agentIdForCache, timing, degraded: result.degraded });
     return result;
   };
+}
+
+// 7.21.3: neoPreludeBudgetMs lives in neo-prelude.js (the warm path uses it too).
+export { neoPreludeBudgetMs };
+
+/**
+ * 7.21.1: Latest instant the store recall waits for its query vector. A
+ * quarter of the budget (at least 1.5 s or half a small budget, at most 3 s)
+ * stays for the keyword fallback and the
+ * rest of the assembly. When the prelude already saw the embedding time out,
+ * the pipeline waits only a short grace (an eighth of the budget, 200 ms–1.5 s)
+ * — the vector is known to be slow and the shared request is still running.
+ *
+ * @param {{startedAt: number, recallTimeoutMs: number, embedKnownSlow?: boolean, now?: number}} args
+ * @returns {number} epoch ms
+ */
+export function recallEmbedDeadline({ startedAt, recallTimeoutMs, embedKnownSlow = false, now = Date.now() }) {
+  const budget = Number.isFinite(recallTimeoutMs) && recallTimeoutMs > 0 ? recallTimeoutMs : 12_000;
+  // Reserve: a quarter of the budget, at least 1.5 s (half of a small
+  // budget), at most 3 s — the fallback's first LanceDB scan can be cold.
+  const reserve = Math.min(3_000, Math.max(Math.round(budget * 0.25), Math.min(1_500, Math.round(budget * 0.5))));
+  const deadline = startedAt + budget - reserve;
+  if (!embedKnownSlow) return deadline;
+  const grace = Math.min(1_500, Math.max(200, Math.round(budget * 0.125)));
+  return Math.min(deadline, now + grace);
+}
+
+/** 7.21.1: CRR timeout, default 250 ms (was 50), clamped to 10–2000 ms. */
+export const CRR_DEFAULT_TIMEOUT_MS = 250;
+
+/**
+ * @param {{timeoutMs?: number}} crrCfg conversationReactivationRecall config.
+ * @returns {number} milliseconds
+ */
+export function crrTimeoutMs(crrCfg) {
+  const raw = Number(crrCfg?.timeoutMs);
+  if (!Number.isFinite(raw) || raw <= 0) return CRR_DEFAULT_TIMEOUT_MS;
+  return Math.min(2_000, Math.max(10, Math.round(raw)));
+}
+
+function logContextCounts(logger, agentId, policy, counts) {
+  const fmt = (c) => (c ? `same=${c.same} foreign=${c.foreignPassed} down=${c.downweighted} suspect=${c.filteredSuspect ?? 0} filtered=${c.filteredConfidential} queued=${c.queued} capped=${c.capped}` : "-");
+  try {
+    logger.info?.(`plur1bus-context: agent=${agentId || "default"} chat=${policy.request.kind} owner=${policy.request.ownerDirect ? (policy.request.backgroundTurn ? "yes(background)" : "yes") : "no"} memories[${fmt(counts.memories)}] neo[${fmt(counts.neo)}] lens-filtered=${counts.lens} crr-filtered=${counts.crr}`);
+  } catch { /* logging is best-effort */ }
 }

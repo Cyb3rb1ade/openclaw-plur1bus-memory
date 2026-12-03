@@ -203,7 +203,7 @@ export function baseConfig(baseDbPath, overrides = {}) {
 
 /**
  * @param {object} scenario
- * @param {{freezeClock?: boolean, recallTimingSink?: ((entry: {agentId: string, phases: object, totalMs: number, namespacePhases: object[]}) => void)|null, onTiming?: ((entry: {setupMs: number, recallMs: number, totalMs: number}) => void)|null, hostEvents?: {emit: (name: string, payload: unknown) => void}|null}} [options]
+ * @param {{freezeClock?: boolean, recallTimingSink?: ((entry: {agentId: string, phases: object, totalMs: number, namespacePhases: object[]}) => void)|null, onTiming?: ((entry: {setupMs: number, recallMs: number, totalMs: number}) => void)|null, hostEvents?: {emit: (name: string, payload: unknown) => void}|null, prepare?: Function}} [options]
  *   `freezeClock: false` keeps the real clock, which the latency probe needs;
  *   the golden test leaves it on. `recallTimingSink`, when given, is not a
  *   plugin option at all any more (`RecallResult.timing` replaced it) — it is
@@ -245,7 +245,7 @@ export function baseConfig(baseDbPath, overrides = {}) {
  * @returns {Promise<string|null>} the exact prependContext, or null when the
  *   handler returned undefined.
  */
-export async function runScenario(scenario, { freezeClock: useFrozenClock = true, recallTimingSink = null, onTiming = null, hostEvents = null, embedderProbe = null, callerSignal = null, abortAfterMs = null } = {}) {
+export async function runScenario(scenario, { freezeClock: useFrozenClock = true, recallTimingSink = null, onTiming = null, hostEvents = null, embedderProbe = null, callerSignal = null, abortAfterMs = null, prepare = null } = {}) {
   const topics = new Map(Object.entries(scenario.topics || {}));
   const topicOf = (text) => topics.get(String(text)) ?? String(text);
   const previousHome = process.env.OPENCLAW_HOME;
@@ -292,6 +292,8 @@ export async function runScenario(scenario, { freezeClock: useFrozenClock = true
         createdAt: FROZEN_NOW - (memory.ageDays ?? 1) * 86_400_000,
         storedBy: scenario.agentId,
         workspaceKey: scenario.workspaceKey,
+        // 7.21.2: optional row fields (origin, sessionKey, sensitivity …).
+        ...(memory.fields || {}),
       });
     }
     const api = makeApi(baseConfig(baseDbPath, scenario.config));
@@ -302,6 +304,7 @@ export async function runScenario(scenario, { freezeClock: useFrozenClock = true
     }].filter(Boolean);
     const events = listeners.length ? { emit: (name, payload) => { for (const l of listeners) l.emit(name, payload); } } : null;
     plugin.register(api, { importRouting: async () => routingCapability, ...(events ? { hostEvents: events } : {}), engineInternals: { embeddings: engineEmbeddings } });
+    await prepare?.({ baseDbPath, db, tools: api.toolFactory, workspaceDir });
     const hooks = api.handlers.get("before_prompt_build");
     const hook = hooks?.at(-1);
     if (typeof hook !== "function") throw new Error(`${scenario.name}: before_prompt_build not registered`);

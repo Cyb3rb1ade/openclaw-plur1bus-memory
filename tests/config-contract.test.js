@@ -9,6 +9,7 @@ import {
   validatePluginConfig,
 } from "../lib/setup/config-contract.js";
 import { isQuietHour, validateHourWindow, validateTimeZone } from "../lib/time-window.js";
+import { applyFeatureProfile, recommendedProfile, safeProfile } from "../lib/setup/feature-profiles.js";
 
 function assertConfigError(run, configPath, pattern = /invalid/i) {
   assert.throws(run, (error) => {
@@ -22,6 +23,16 @@ function assertConfigError(run, configPath, pattern = /invalid/i) {
 }
 
 describe("manifest-derived configuration contract", () => {
+  it("accepts the expand tool switch without materializing it in setup defaults", () => {
+    assert.doesNotThrow(() => validatePluginConfig({ recall: { expandTool: { enabled: false } } }));
+    assert.throws(() => validatePluginConfig({ recall: { expandTool: { enabled: "false" } } }), ConfigContractError);
+    assert.equal(Object.hasOwn(manifestConfigDefaults().recall, "expandTool"), false);
+    for (const profile of [recommendedProfile(), safeProfile()]) {
+      const { config } = applyFeatureProfile({}, profile).plugins.entries["memory-lancedb-namespaced"];
+      assert.equal(Object.hasOwn(config.recall ?? {}, "expandTool"), false, profile.setupProfile);
+    }
+  });
+
   it("materializes safe manifest defaults without implicit Full Experience", () => {
     const cfg = manifestConfigDefaults();
 

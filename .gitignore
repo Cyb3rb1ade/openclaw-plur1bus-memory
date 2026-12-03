@@ -25,6 +25,9 @@ docs/**
 !docs/release-notes/**
 !docs/selftest.md
 !docs/configuration.md
+!docs/group-speaker-backfill.md
+!docs/session-key-backfill.md
+!docs/supersession.md
 !docs/compatibility-openclaw-2026.8.1-beta.3.md
 !docs/compatibility-openclaw.md
 !docs/engine-api.md
@@ -59,6 +62,14 @@ BREAKING_CHANGE_AUDIT.md
 !scripts/auto-capture-lancedb.mjs
 !scripts/build-code-index.mjs
 !scripts/reindex-provider.mjs
+!scripts/reembed-clean.mjs
+!scripts/sensitivity-backfill.mjs
+!scripts/neo-origin-backfill.mjs
+!scripts/group-speaker-backfill.mjs
+!scripts/session-key-backfill.mjs
+!scripts/build-fts-index.mjs
+!scripts/supersession-report.mjs
+!scripts/supersession-backfill.mjs
 !scripts/embed-promoted-memories.mjs
 !scripts/install-memory-system.sh
 !scripts/snapshot-store.mjs
