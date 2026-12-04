@@ -5,6 +5,9 @@
 
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import http from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 
 import {
   SECRET_REF_TTL_MS,
@@ -12,6 +15,7 @@ import {
   bindHostNetwork,
   createSecretRefCache,
   hostFetch,
+  hostLoopbackFetch,
   isHostFetchBound,
   isHostSecretStoreBound,
   normalizeApiKeyRef,
@@ -84,6 +88,34 @@ describe("hostFetch", () => {
     applyHostFetchToTransformers(mod);
     assert.equal(mod.env.fetch, hostFetch);
   });
+});
+
+it("loopback sends the Bearer key to allowed model and inference paths", async t => {
+  const calls = [];
+  const request = t.mock.method(http, "request", (url, opts, callback) => {
+    calls.push({ path: url.pathname, method: opts.method, headers: opts.headers, agent: opts.agent });
+    const req = new EventEmitter();
+    req.end = () => {
+      const res = new EventEmitter();
+      res.statusCode = 200;
+      callback(res);
+      res.emit("end");
+    };
+    return req;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { request.mock.restore(); syncBuiltinESMExports(); });
+
+  const base = "http://127.0.0.1:32123";
+  const headers = { Authorization: "Bearer fixture-key", Cookie: "not-forwarded" };
+  assert.equal((await hostLoopbackFetch(base + "/v1/models", { headers })).status, 200);
+  assert.equal((await hostLoopbackFetch(base + "/v1/systemone", { method: "POST", headers })).status, 200);
+  await assert.rejects(hostLoopbackFetch(base + "/v1/models", { method: "POST", headers }), /Unsafe loopback address/);
+  await assert.rejects(hostLoopbackFetch("http://localhost:32123/v1/models", { headers }), /Unsafe loopback address/);
+  assert.deepEqual(calls, [
+    { path: "/v1/models", method: "GET", headers: { Authorization: "Bearer fixture-key" }, agent: false },
+    { path: "/v1/systemone", method: "POST", headers: { "Content-Type": "application/json", Authorization: "Bearer fixture-key" }, agent: false },
+  ]);
 });
 
 describe("resolveHostSecret", () => {

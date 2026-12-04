@@ -2,7 +2,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { spawn } from "node:child_process";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { registerLocalDecision, createReminderDecisionController } from "../adapter/openclaw/register-local-decision.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { createDecisionSupervisor } from "../adapter/openclaw/local-decision-supervisor.js";
@@ -15,20 +19,46 @@ async function until(predicate) {
   assert.fail("runtime state did not settle");
 }
 
+async function modelFixture(t) {
+  const dir = await mkdtemp(join(tmpdir(), "decision-supervisor-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return realpath(dir);
+}
+
 test("supervisor shares a healthy process, retries crashes three times, and stops before switching", async t => {
+  const modelDir = await modelFixture(t);
+  const gguf = join(modelDir, "fixture-model");
   const processes = [];
+  const keyFiles = [];
+  const keys = new Set();
+  const logs = [];
   let active = 0;
   let healthy = false;
   const supervisor = createDecisionSupervisor({
     getPort: async () => 32123, restartDelay: 5, probeInterval: 5, startupTimeout: 1_000,
+    logger: Object.fromEntries(["info", "warn", "debug", "error"].map(level => [level, line => logs.push(line)])),
     fetchImpl: async (url, opts) => {
-      assert.equal(url, "http://127.0.0.1:32123/health");
       assert.equal(opts.redirect, "error");
+      if (url === "http://127.0.0.1:32123/v1/models") {
+        const key = readFileSync(keyFiles.at(-1), "utf8").trim();
+        return new Response(null, { status: opts.headers?.Authorization === "Bearer " + key ? 200 : 401 });
+      }
+      assert.equal(url, "http://127.0.0.1:32123/health");
       return Response.json({ status: healthy ? "ok" : "loading model" }, { status: healthy ? 200 : 503 });
     },
     spawnImpl: (path, args, opts) => {
       assert.equal(path, "fixture-server");
-      assert.deepEqual(args, ["-m", "fixture-model", "--host", "127.0.0.1", "--port", "32123", "-t", "2", "-b", "8192", "-ub", "8192"]);
+      assert.deepEqual(args.slice(0, 12), ["-m", gguf, "--host", "127.0.0.1", "--port", "32123", "-t", "2", "-b", "8192", "-ub", "8192"]);
+      const keyFile = args[args.indexOf("--api-key-file") + 1];
+      assert.equal(dirname(keyFile), modelDir);
+      assert.ok(args.includes("--no-webui") && args.includes("--no-slots"));
+      if (process.platform !== "win32") assert.equal(statSync(keyFile).mode & 0o777, 0o600);
+      const key = readFileSync(keyFile, "utf8").trim();
+      assert.ok(/^[a-f0-9]{64}$/.test(key), "key must contain 32 random bytes");
+      assert.ok(!args.some(arg => arg.includes(key)), "key must stay out of process arguments");
+      assert.ok(!keys.has(key), "each launch must use a new key");
+      keys.add(key);
+      keyFiles.push(keyFile);
       assert.equal(opts.stdio, "ignore");
       assert.equal(opts.shell, false);
       assert.equal(active++, 0);
@@ -41,24 +71,79 @@ test("supervisor shares a healthy process, retries crashes three times, and stop
   });
   t.after(() => supervisor.stop());
   const spec = { key: "fixture", model: "fixture", threads: 2,
-    prepare: async () => ({ executable: "fixture-server", gguf: "fixture-model" }) };
+    prepare: async () => ({ executable: "fixture-server", gguf }) };
   supervisor.select(spec);
   supervisor.select({ ...spec });
   await until(() => processes.length === 1);
   assert.equal(supervisor.snapshot().state, "starting");
   healthy = true;
-  assert.equal(await supervisor.endpoint(spec.key), "http://127.0.0.1:32123");
+  const endpoint = await supervisor.endpoint(spec.key);
+  assert.equal(endpoint?.address, "http://127.0.0.1:32123");
+  assert.ok(keys.has(endpoint.apiKey), "endpoint exposes the active key to the decider");
   for (let cycle = 1; cycle <= 4; cycle++) {
     processes.at(-1).crash(1);
     await until(() => cycle < 4 ? supervisor.snapshot().state === "running" && processes.length === cycle + 1
       : supervisor.snapshot().state === "failed");
   }
-  assert.equal(await supervisor.endpoint(spec.key), null);
+  assert.ok((await supervisor.endpoint(spec.key)) === null, "failed runtime must withhold its endpoint");
   supervisor.select({ ...spec, key: "other" });
-  assert.equal(await supervisor.endpoint("other"), "http://127.0.0.1:32123");
+  assert.equal((await supervisor.endpoint("other"))?.address, "http://127.0.0.1:32123");
   await supervisor.stop();
   assert.equal(active, 0);
   assert.equal(supervisor.snapshot().state, "idle");
+  assert.equal(keyFiles.some(existsSync), false);
+  assert.ok(logs.length > 0);
+  assert.ok(logs.every(line => [...keys].every(key => !line.includes(key))), "key must stay out of logs");
+});
+
+test("health from an unrelated process does not publish an endpoint", async t => {
+  const modelDir = await modelFixture(t);
+  let probedModels = false;
+  let keyFile;
+  const supervisor = createDecisionSupervisor({
+    getPort: async () => 32123, startupTimeout: 100, restartDelay: 60_000, probeInterval: 5,
+    fetchImpl: async url => {
+      if (url.endsWith("/health")) return Response.json({ status: "ok" });
+      probedModels = url.endsWith("/v1/models");
+      return new Response(null, { status: 404 });
+    },
+    spawnImpl: (_file, args) => {
+      keyFile = args[args.indexOf("--api-key-file") + 1];
+      const child = new EventEmitter();
+      child.kill = () => child.emit("close", 0);
+      return child;
+    },
+  });
+  t.after(() => supervisor.stop());
+  supervisor.select({ key: "fixture", model: "fixture", threads: 2,
+    prepare: async () => ({ executable: "fixture-server", gguf: join(modelDir, "fixture-model") }) });
+  assert.ok((await supervisor.endpoint("fixture")) === null, "health alone must not publish the endpoint");
+  assert.equal(probedModels, true);
+  assert.equal(supervisor.snapshot().errorCode, "health_timeout");
+  assert.equal(existsSync(keyFile), false);
+});
+
+test("preparation has its own ten-minute budget and leaves the full startup budget", async t => {
+  const modelDir = await modelFixture(t);
+  const timeouts = [];
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", ms => { timeouts.push(ms); return timeout(ms); });
+  const supervisor = createDecisionSupervisor({
+    getPort: async () => 32123, startupTimeout: 100,
+    fetchImpl: async () => Response.json({ status: "ok" }),
+    spawnImpl: () => {
+      const child = new EventEmitter();
+      child.kill = () => child.emit("close", 0);
+      return child;
+    },
+  });
+  t.after(() => supervisor.stop());
+  supervisor.select({ key: "fixture", model: "fixture", threads: 2, prepare: async signal => {
+    await delay(120, undefined, { signal });
+    return { executable: "fixture-server", gguf: join(modelDir, "fixture-model") };
+  } });
+  assert.equal((await supervisor.endpoint("fixture"))?.address, "http://127.0.0.1:32123");
+  assert.deepEqual(timeouts.slice(0, 2), [600_000, 100]);
 });
 
 function gatewayHarness(root, cfg, createController) {
@@ -72,18 +157,19 @@ function gatewayHarness(root, cfg, createController) {
   return { runtime, hooks, service: services[0] };
 }
 
-function fixtureController(cfg, supervisor) {
+function fixtureController(cfg, supervisor, modelDir) {
   return createReminderDecisionController({
     cfg, runtime: {}, supervisor,
     preparation: {
       status: () => ({ state: "ready" }),
-      prepare: async () => ({ executable: process.execPath, gguf: "test.gguf" }),
+      prepare: async () => ({ executable: process.execPath, gguf: join(modelDir, "test.gguf") }),
       stop: async () => {},
     },
   });
 }
 
 test("manual restart and reapplying the selection each reset an exhausted restart budget", async t => {
+  const modelDir = await modelFixture(t);
   const children = [];
   const supervisor = createDecisionSupervisor({
     now: () => 100, getPort: async () => 32123, restartDelay: 1,
@@ -95,7 +181,7 @@ test("manual restart and reapplying the selection each reset an exhausted restar
       return child;
     },
   });
-  const controller = fixtureController({ reminders: { decider: "local", local: { model: "d1-2b", threads: 2 } } }, supervisor);
+  const controller = fixtureController({ reminders: { decider: "local", local: { model: "d1-2b", threads: 2 } } }, supervisor, modelDir);
   t.after(() => controller.stop());
   const restart = { operation: "restart" };
   const writes = [];
@@ -118,26 +204,27 @@ test("manual restart and reapplying the selection each reset an exhausted restar
     }
     assert.equal(children.length, first + 3);
     assert.equal(controller.snapshot().route, "parser");
-    assert.equal(await controller.forCapture().localDecision.endpoint(), null);
+    assert.ok((await controller.forCapture().localDecision.endpoint()) === null, "failed runtime must withhold its endpoint");
   }
   await exhaustBudget();
   assert.deepEqual(await controller.apply(restart), { ok: false, code: "config_write_unavailable" });
   assert.equal(supervisor.snapshot().state, "failed");
   assert.deepEqual(await controller.apply(restart, write), { ok: true, code: "restart_started" });
-  assert.equal(await controller.forCapture().localDecision.endpoint(), "http://127.0.0.1:32123");
+  assert.equal((await controller.forCapture().localDecision.endpoint())?.address, "http://127.0.0.1:32123");
   assert.equal(children.length, 5);
   assert.deepEqual(writes, []);
 
   await exhaustBudget();
   const selection = { choice: "local", model: "d1-2b", threads: 2 };
   assert.deepEqual(await controller.apply({ operation: "switch", ...selection }, write), { ok: true, code: "restart_started" });
-  assert.equal(await controller.forCapture().localDecision.endpoint(), "http://127.0.0.1:32123");
+  assert.equal((await controller.forCapture().localDecision.endpoint())?.address, "http://127.0.0.1:32123");
   assert.equal(children.length, 9);
   assert.deepEqual(writes, [selection]);
   assert.deepEqual(supervisor.snapshot(), { model: "d1-2b", state: "running", errorCode: null });
 });
 
 test("Gateway reload retains the same running supervisor and actual gateway_stop releases it", async t => {
+  const modelDir = await modelFixture(t);
   let starts = 0;
   let stops = 0;
   const cfg = { reminders: { decider: "local" } };
@@ -150,7 +237,7 @@ test("Gateway reload retains the same running supervisor and actual gateway_stop
       child.kill = () => { stops++; child.emit("close", 0); };
       return child;
     },
-  }));
+  }), modelDir);
   const first = gatewayHarness("/fixture-decision-reload", cfg, makeController);
   t.after(() => first.hooks.get("gateway_stop")());
   first.service.start();
@@ -159,7 +246,7 @@ test("Gateway reload retains the same running supervisor and actual gateway_stop
   await first.service.stop();
   const replacement = gatewayHarness("/fixture-decision-reload", cfg, makeController);
   replacement.service.start();
-  assert.equal(await replacement.runtime.forCapture().localDecision.endpoint(), address);
+  assert.ok((await replacement.runtime.forCapture().localDecision.endpoint()) === address, "reload must retain the endpoint");
   assert.equal(starts, 1);
   assert.equal(stops, 0);
   await replacement.hooks.get("gateway_stop")();
@@ -167,7 +254,7 @@ test("Gateway reload retains the same running supervisor and actual gateway_stop
   assert.equal(replacement.runtime.forCapture(), undefined);
 });
 
-test("Node loopback fixture exposes health and exits on Gateway stop", async t => {
+test("Node loopback fixture authenticates models and exits on Gateway stop", async t => {
   const probe = createServer();
   try {
     await new Promise((resolve, reject) => {
@@ -181,26 +268,33 @@ test("Node loopback fixture exposes health and exits on Gateway stop", async t =
   }
   await new Promise(resolve => probe.close(resolve));
 
+  const modelDir = await modelFixture(t);
   const children = [];
   const cfg = { reminders: { decider: "local" } };
   const makeController = () => fixtureController(cfg, createDecisionSupervisor({
     restartDelay: 10, probeInterval: 10, startupTimeout: 5_000,
     spawnImpl: (_file, args, opts) => {
+      const keyFile = args.includes("--api-key-file") ? args[args.indexOf("--api-key-file") + 1] : "";
       const script = `const http = require("node:http");
+        const key = process.argv[2] && require("node:fs").readFileSync(process.argv[2], "utf8").trim();
         http.createServer((req, res) => {
+          if (req.url === "/v1/models" && (!key || req.headers.authorization !== "Bearer " + key)) {
+            res.writeHead(401);
+            return res.end();
+          }
           res.setHeader("content-type", "application/json");
           res.end(JSON.stringify({ status: "ok" }));
         }).listen(Number(process.argv[1]), "127.0.0.1");`;
-      const child = spawn(process.execPath, ["-e", script, args[5]], { ...opts, cwd: process.cwd() });
+      const child = spawn(process.execPath, ["-e", script, args[5], keyFile], { ...opts, cwd: process.cwd() });
       children.push(child);
       return child;
     },
-  }));
+  }), modelDir);
   const gateway = gatewayHarness("/fixture-node-decision", cfg, makeController);
   t.after(() => gateway.hooks.get("gateway_stop")());
   gateway.service.start();
-  const address = await gateway.runtime.forCapture().localDecision.endpoint();
-  assert.ok(address?.startsWith("http://127.0.0.1:"));
+  const endpoint = await gateway.runtime.forCapture().localDecision.endpoint();
+  assert.ok(endpoint?.address.startsWith("http://127.0.0.1:"));
   assert.equal(children.length, 1);
   await gateway.hooks.get("gateway_stop")();
   assert.ok(children[0].exitCode !== null || children[0].signalCode !== null);

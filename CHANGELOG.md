@@ -13,6 +13,17 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 - **Gruppenbeiträge, die nicht an den Agenten gerichtet sind, zählen im Recall weniger.** Die Erfassung hält je Gruppennachricht fest, ob sie den Agenten anspricht: Erwähnung durch den Host, `@Username` oder Name als eigenes Wort, Antwort auf eine Nachricht des Agenten, Befehl an den Bot oder vom Agenten im selben Lauf beantwortet. Beiträge, die sicher nicht gerichtet sind, werden weiter gespeichert, ihr Herkunftsgewicht wird aber mit `recall.contextWeighting.unaddressedGroup` (Vorgabe 0,8, 1 = aus) multipliziert. Das gilt für Auto-Recall, `memory_recall`, die Neo-Lanes, CRR und Semantic Lens, nicht für Dreaming, Konsolidierung oder Wissensförderung. Antworten des Agenten und nicht eingestufte Zeilen behalten ihr Gewicht. [Konfiguration](docs/configuration.md#herkunft-und-vertraulichkeit-7212)
 
+### Korrigiert
+
+- Die Erfassung erkennt Namensansprachen anhand der Anzeigenamen. Eine Agenten-ID wie `main`, ein Name in einer E-Mail-Adresse oder am Anfang eines Wortes mit Bindestrich löst keine Namensansprache aus.
+- Wenn die Erfassung eine bestehende Zeile nachträglich als angesprochen markiert, zählt das als Tabellenschreibvorgang.
+
+### Sicherheit
+
+- Der verwaltete Modellserver erhält bei jedem Start einen neuen Schlüssel in einer privaten Datei. Web-Oberfläche und Slot-Anzeige sind abgeschaltet. Der Endpunkt wird erst nach erfolgreicher Statusprüfung und authentifizierter Modellabfrage freigegeben.
+- Ein Download bricht nach 60 Sekunden Wartezeit auf Daten oder Antwort-Header ab und behält die Teildatei für die Fortsetzung.
+- Das Prüfen und Entpacken der Modelldateien hat eine eigene Frist von zehn Minuten. Die 60 Sekunden für den Serverstart beginnen danach.
+
 ### Hinweise für Betreiber
 
 - Neue Spalte `addressedToAgent` (`"true"`, `"false"` oder leer) entsteht beim nächsten Schreiben in jede Agenten-Tabelle.

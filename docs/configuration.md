@@ -1602,7 +1602,15 @@ passende llama.cpp-Archiv (b12971) von GitHub. Rechne zusätzlich mit bis zu
 Bibliotheken. Beide Downloads müssen exakt zur fest hinterlegten Größe und
 SHA-256-Prüfsumme passen. Das Plugin prüft die Archiveinträge, entpackt mit
 dem Systemprogramm `tar` und startet `llama-server` auf `127.0.0.1` aus
-`<baseDbPath>/_local-decision/`. Abgebrochene Downloads lassen sich
+`<baseDbPath>/_local-decision/`. Bei jedem Start erzeugt das Plugin einen
+neuen Bearer-Schlüssel und speichert ihn mit Modus `0600` im privaten
+Modellverzeichnis. Beim Stopp wird die Schlüsseldatei gelöscht. Web-Oberfläche
+und Slot-Anzeige sind deaktiviert. Der Endpunkt steht nach der Statusprüfung
+und einer erfolgreichen Modellabfrage mit Schlüssel zur Verfügung.
+
+Die Dateiüberprüfung und das Entpacken haben bis zu zehn Minuten Zeit.
+Danach bleiben dem Server 60 Sekunden für den Start. Downloads brechen ab,
+wenn Antwort-Header oder weitere Daten 60 Sekunden ausbleiben. Sie lassen sich
 fortsetzen, sofern der Downloadserver HTTP-Range unterstützt. Die
 Modellprüfung läuft nach der Antwort des Agenten und verarbeitet Nachrichten
 eines Zugs nacheinander. Bei Start- oder Anfragefehlern greift der Zeitparser.

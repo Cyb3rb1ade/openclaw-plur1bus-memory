@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createTurnCapture } from "../engine/capture/capture-turn.js";
 import { embeddingTextForStoredMode } from "../lib/embedding-text.js";
-import { groupSpeakerBody } from "../lib/group-speaker-context.js";
+import { groupAddressingByMessage, groupSpeakerBody } from "../lib/group-speaker-context.js";
 import { bindHostNetwork } from "../lib/host-network.js";
 import { runMemoryCompaction } from "../lib/jobs/memory-compaction.js";
 import { dedupResults, projectRecallEntry } from "../lib/recall-pipeline.js";
@@ -28,7 +28,10 @@ function message(content, metadata, role = "user") {
   return { role, content, __openclaw: metadata };
 }
 
-async function capture(messages, { config = {}, sessionKey = GROUP_SESSION, prior = [], cleanText = true, hostFacts, updates = [], durationMs } = {}) {
+async function capture(messages, {
+  config = {}, sessionKey = GROUP_SESSION, prior = [], cleanText = true, hostFacts, updates = [], durationMs,
+  hostAgent = { id: "main", name: "Pilot" }, agentName, noteTableWrite,
+} = {}) {
   const rows = [];
   const embedded = [];
   const warnings = [];
@@ -41,7 +44,7 @@ async function capture(messages, { config = {}, sessionKey = GROUP_SESSION, prio
     cfg: config,
     host: {
       logger: { info() {}, debug() {}, warn: (warning) => warnings.push(warning) },
-      config: () => ({ agents: { list: [{ id: "main", name: "Pilot" }] } }),
+      config: () => ({ agents: { list: [hostAgent] } }),
     },
     pool: { withDb: async (_agentId, work) => work(db) },
     runtimeScheduler: { enqueueCapture: async (_agentId, _options, work) => work() },
@@ -57,10 +60,11 @@ async function capture(messages, { config = {}, sessionKey = GROUP_SESSION, prio
     getNeoStore: () => ({ readHooks: () => ({ agent_end: { lastProcessedMessageCount: messages.length } }) }),
     textSuggestsGroupOrigin: () => false,
     waitForTimeoutSettlement: async () => ({ status: "fulfilled" }),
+    noteTableWrite,
   });
   await handler(
     { success: true, runId: "capture-run", messages, durationMs },
-    { agentId: "main", sessionKey, senderId: "current", senderName: "Current sender" },
+    { agentId: "main", agentName, sessionKey, senderId: "current", senderName: "Current sender" },
     { incognitoClassified: true, agentContext: { origin: "user" }, memoryCtx: { agentId: "main" }, groupAddressFacts: hostFacts },
   );
   assert.deepEqual(warnings, []);
@@ -309,6 +313,33 @@ test("capture marks address per original message, including the inbound answered
 });
 
 
+test("capture distinguishes configured names from the agent ID", async () => {
+  const { rows: unnamed } = await capture([message("The main branch contains the fix.")], { hostAgent: { id: "main" } });
+  assert.equal(unnamed[0].addressedToAgent, false);
+
+  const { rows } = await capture(["Bert", "Bernd", "Benny"].map(name => message(`${name}, the build is ready.`)), {
+    agentName: "Bert", hostAgent: { id: "main", name: "Bernd", identity: { name: "Benny" } },
+  });
+  assert.deepEqual(rows.map(row => row.addressedToAgent), [true, true, true]);
+});
+
+test("group addressing recognizes names followed by punctuation but not email addresses or compounds", () => {
+  const cases = [
+    ["Write to bernd@x.de about the release.", false],
+    ["Write to info@bernd.example about the release.", false],
+    ["I have scheduled the Bernd-Test for tomorrow.", false],
+    ["Bernd, the build is ready.", true],
+    ["Bernd: please check the build.", true],
+    ["Bernd! The build is ready.", true],
+    ["@Bernd hi", true],
+  ];
+  const messages = cases.map(([text]) => message(text));
+  const addressing = groupAddressingByMessage(messages, { sessionKey: GROUP_SESSION, names: ["Bernd"] });
+  for (const [index, [text, expected]] of cases.entries()) {
+    assert.equal(addressing.get(messages[index]), expected, text);
+  }
+});
+
 test("capture joins the dispatch fact to a single message even with no visible answer", async () => {
   const { rows } = await capture([
     message("The dashboard will get a new home next week.", { transport: { messageId: "40" } }),
@@ -324,12 +355,14 @@ test("capture upgrades a matching row already stored in the same answered run", 
     sessionKey: GROUP_SESSION, sourceMessageRole: "user", addressedToAgent: false,
   };
   const updates = [];
+  const writes = [];
   const { rows } = await capture([
     message(BODY),
     message("I will take a look at the staging environment.", {}, "assistant"),
-  ], { prior: [prior], updates });
+  ], { prior: [prior], updates, noteTableWrite: id => writes.push(id) });
   assert.deepEqual(updates, [{ id: "stored-row", patch: { addressedToAgent: true } }]);
   assert.ok(!rows.some(row => row.text === BODY));
+  assert.deepEqual(writes, Array(rows.length + 1).fill("main"));
 });
 
 test("an assistant reply from before the host run does not mark the inbound as answered", async () => {

@@ -379,7 +379,7 @@ export function createTurnCapture(ctx) {
       const addressing = event.success && !cronCapture ? groupAddressingByMessage(messages, {
         sessionKey: captureSessionKey,
         chatType: ctxChatType,
-        names: [speakerAgent.name || speakerAgent.id, hostAgent?.identity?.name],
+        names: [hookCtx?.agentName, hostAgent?.name, hostAgent?.identity?.name],
         hostFacts: opts.groupAddressFacts,
         runStartedAt,
       }) : new Map();
@@ -795,6 +795,7 @@ export function createTurnCapture(ctx) {
           try {
             throwIfCaptureAborted();
             await db.update(id, { addressedToAgent: true });
+            try { noteTableWrite?.(agentId); } catch { /* best-effort */ }
           } catch (error) {
             if (isAbortError(error) || signal?.aborted) throw error;
             storeFailed++;
