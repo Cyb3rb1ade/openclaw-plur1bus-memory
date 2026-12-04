@@ -7,6 +7,10 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+### Hinzugefügt
+
+- **Lokale Reminder-Erkennung im Dashboard.** LiquidAI d1-2B und Kev-4B lassen sich mit der passenden, geprüften llama.cpp-Laufzeit herunterladen und ohne Gateway-Neustart auswählen. Das Plugin verwaltet den Modellserver auf Loopback. Die CLI unterstützt dieselben Aktionen. [Konfiguration](docs/configuration.md#lokales-decision-modell)
+
 ## [7.21.21] — 2026-12-04
 
 ### Hinzugefügt

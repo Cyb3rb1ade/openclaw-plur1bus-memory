@@ -269,6 +269,7 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       [afterSchema.properties.reminders, "delivery"],
       [afterSchema.properties.reminders, "deliveryMaxLateMinutes"],
       [afterSchema.properties.reminders, "decider"],
+      [afterSchema.properties.reminders, "local"],
       [afterSchema.properties.reminders, "jev"],
       [afterSchema.properties.reminders, "skipWhenAgentScheduled"],
       [afterSchema.properties.reminders, "ask"],
@@ -308,9 +309,9 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     assert.deepStrictEqual(afterHints, before.uiHints);
     assert.deepStrictEqual(Object.keys(afterHints), Object.keys(before.uiHints));
     // Allow-list of cliCommands additions since 72b6697f (HM1-R5): exactly
-    // the maintenance root `plur1bus` (`openclaw plur1bus selftest`).
+    // the maintenance root `plur1bus` with selftest and Decision management.
     const selftestRoot = after.cliCommands.filter((entry) => entry.name === "plur1bus");
-    assert.deepStrictEqual(selftestRoot, [{ name: "plur1bus", description: "PLUR1BUS maintenance commands (selftest)", hasSubcommands: true }]);
+    assert.deepStrictEqual(selftestRoot, [{ name: "plur1bus", description: "PLUR1BUS maintenance commands (selftest and decision)", hasSubcommands: true }]);
     const afterCli = after.cliCommands.filter((entry) => entry.name !== "plur1bus");
     // The release version moves with every release (HM1 Task 10); it must equal package.json, nothing else.
     assert.equal(after.version, JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version);

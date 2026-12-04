@@ -23,7 +23,14 @@ import { DEFAULT_CAPTURE_TIMEOUT_MS } from "../../lib/runtime-scheduler.js";
 export function registerCaptureHook(ctx) {
   const handler = ctx.captureTurn ?? createTurnCapture(ctx);
   const captureTimeoutMs = ctx.runtimeScheduler?.config?.captureTimeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS;
-  const jobTimeoutMs = reminderCaptureJobTimeoutMs(ctx.cfg ?? {}, captureTimeoutMs);
+  const cfg = ctx.cfg ?? {};
+  const configuredBudget = reminderCaptureJobTimeoutMs(cfg, captureTimeoutMs);
+  // The host hook envelope is registered once. Reserve enough for a later
+  // dashboard switch while the capture queue still budgets each turn separately.
+  const liveBudget = ctx.liveReminderSelection
+    ? reminderCaptureJobTimeoutMs({ reminders: { ...cfg.reminders, decider: "local" } }, captureTimeoutMs)
+    : captureTimeoutMs;
+  const jobTimeoutMs = Math.max(configuredBudget, liveBudget);
   ctx.api.on("agent_end", handler, { timeoutMs: jobTimeoutMs > captureTimeoutMs ? jobTimeoutMs + 5_000 : DEFAULT_CAPTURE_TIMEOUT_MS });
 
   if (ctx.checkpointStore) {

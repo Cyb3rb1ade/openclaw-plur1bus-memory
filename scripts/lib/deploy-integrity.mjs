@@ -34,10 +34,13 @@ export const DEPLOY_FILES = [
   // Versionsangaben im selben Verzeichnis fuehren jede Diagnose in die Irre.
   "package.json",
   // ── adapter (OpenClaw-only, engine-extraction M1a) ──────────────────────────
+  "adapter/openclaw/local-decision-archive.js",
+  "adapter/openclaw/local-decision-supervisor.js",
   "adapter/openclaw/register-turn-route.js",
   "adapter/openclaw/register-maintenance-hook.js",
   "adapter/openclaw/register-recall-hook.js",
   "adapter/openclaw/register-recall-prewarm.js",
+  "adapter/openclaw/register-local-decision.js",
   "adapter/openclaw/register-reminder-delivery.js",
   "adapter/openclaw/register-reminder-questions.js",
   "adapter/openclaw/proved-turn-principals.js",
@@ -149,6 +152,9 @@ export const DEPLOY_FILES = [
   "lib/group-safety.js",
   "lib/runtime-scheduler.js",
   "lib/runtime-shutdown.js",
+  "lib/local-decision/artifacts.js",
+  "lib/local-decision/download.js",
+  "lib/local-decision/preparation.js",
   "lib/local-model-generation.js",
   "lib/recall-budget.js",
   "lib/with-timeout.js",

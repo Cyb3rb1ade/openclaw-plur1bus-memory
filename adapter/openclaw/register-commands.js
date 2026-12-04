@@ -45,6 +45,7 @@ import { registerFeatureCronNativeDispatch, loadOpenClawPluginSdkRuntime } from 
 import { resolveAgentWorkspaceDir } from "../../lib/setup/memory-host-runtime.js";
 import { describeVaultCandidates, registerObsidianVaultRuntime } from "../../lib/setup/obsidian-vault-plugin-runtime.js";
 import { registerReembeddingRuntime } from "../../lib/setup/reembedding-plugin-runtime.js";
+import { registerDecisionCli } from "./register-local-decision.js";
 import { registerSelftestRuntime } from "../../lib/setup/selftest-plugin-runtime.js";
 import { registerWorkspacePolicyRuntime } from "../../lib/setup/workspace-policy-plugin-runtime.js";
 import { safeUuid } from "../../lib/sql-safety.js";
@@ -107,6 +108,7 @@ export function registerChatCommands(ctx) {
     memoryWorkspaceAliases,
     mergingEnabled,
     modelPreparationCoordinator,
+    reminderDecisionRuntime,
     namespaceLayout,
     normalizedEmbeddingCfg,
     obsidianVaultsConfirmed,
@@ -137,7 +139,7 @@ export function registerChatCommands(ctx) {
   // `openclaw plur1bus selftest` (HM1-R5) runs in the CLI process without a
   // Gateway, so it only needs registerCli — on every registration mode.
   if (typeof api.registerCli === "function") {
-    registerSelftestRuntime({ api });
+    registerSelftestRuntime({ api, registerMaintenanceCommands: registerDecisionCli });
   }
 
   if (typeof api.registerGatewayMethod === "function" && typeof api.registerCli === "function") {
@@ -561,6 +563,7 @@ export function registerChatCommands(ctx) {
           setTemperament,
           setCaptureChunking,
           setJevApiKey,
+          reminderDecisionAction: reminderDecisionRuntime?.apply,
           setSetting,
           setEmbeddingProfile,
           rerankerKeyConfigured: keyConfigured,
@@ -697,6 +700,7 @@ export function registerChatCommands(ctx) {
             dimensions: dimensions || vectorDim,
           }),
           modelPreparation: modelPreparationCoordinator?.snapshot() || null,
+          reminderDecision: reminderDecisionRuntime?.snapshot(),
           namespaces: namespaceLayout.mode === "named"
             ? namespaceLayout.recallReadNamespaces.map((id) => ({ id, dimensions: vectorDim }))
             : [{ id: "legacy-flat", dimensions: vectorDim }],

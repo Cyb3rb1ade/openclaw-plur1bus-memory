@@ -167,8 +167,14 @@ describe("engine-config.schema.json", () => {
   });
 
   it("defines the reminder routing modes and keeps the mode default in code", () => {
-    const { decider, delivery, deliveryMaxLateMinutes, jev, skipWhenAgentScheduled } = loadEngineConfigSchema().properties.reminders.properties;
-    assert.deepEqual(decider.enum, [DEFAULT_REMINDER_DECIDER, "jev", "parser"]);
+    const { decider, delivery, deliveryMaxLateMinutes, jev, local, skipWhenAgentScheduled } = loadEngineConfigSchema().properties.reminders.properties;
+    assert.deepEqual(decider.enum, [DEFAULT_REMINDER_DECIDER, "jev", "typesafe", "local", "parser"]);
+    assert.equal(local.additionalProperties, false);
+    assert.deepEqual(local.properties.model.enum, ["d1-2b", "kev-4b"]);
+    assert.equal(local.properties.model.default, "d1-2b");
+    assert.equal(local.properties.threads.type, "integer");
+    assert.equal(local.properties.threads.minimum, 1);
+    assert.equal(local.properties.threads.maximum, 1024);
     assert.equal(Object.hasOwn(decider, "default"), false);
     assert.deepEqual(delivery.enum, ["telegram", "prompt"]);
     assert.equal(delivery.default, "telegram");
