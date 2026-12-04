@@ -3,6 +3,7 @@
  * scripts/lib/installer-config.mjs — tested installer helpers for PLUR1BUS config policy.
  */
 
+import { readFileSync } from "node:fs";
 import {
   PLUGIN_KEY,
   applyFeatureProfile,
@@ -228,7 +229,7 @@ export function createFeatureUpdatePlan(input = {}) {
 
 /**
  * Build a secret-free installer ledger event.
- * @param {object} input - Event metadata and before/after plugin configs.
+ * @param {object} input - Event metadata, before/after configs and optional reminder choice and status.
  * @returns {object} JSON-serializable append-only installer event.
  */
 export function buildInstallLogEvent(input = {}) {
@@ -240,6 +241,10 @@ export function buildInstallLogEvent(input = {}) {
     mode: input.featureMode || "preserve",
   });
 
+  const { choice, status } = input.reminderModel || {};
+  const reminderModel = ["none", "jev", "parser", "d1-2b", "kev-4b"].includes(choice)
+    && ["default", "configured", "skipped", "failed"].includes(status) ? { choice, status } : null;
+
   return {
     kind: INSTALL_LOG_KIND,
     schemaVersion: INSTALL_LOG_SCHEMA_VERSION,
@@ -248,6 +253,7 @@ export function buildInstallLogEvent(input = {}) {
     installMode: input.installMode || "install",
     featureMode: input.featureMode || "preserve",
     detectedBy: input.detectedBy || { config: false, log: false },
+    ...(reminderModel ? { reminderModel } : {}),
     featureSummary: {
       active: after.active.map((feature) => feature.key),
       disabled: after.disabled.map((feature) => feature.key),
@@ -283,7 +289,7 @@ function writeJson(value) {
 
 function main() {
   const command = process.argv[2];
-  const input = readJsonEnv("PLUR1BUS_INSTALLER_INPUT", {});
+  const input = process.argv[3] === "--stdin" ? JSON.parse(readFileSync(0, "utf8")) : readJsonEnv("PLUR1BUS_INSTALLER_INPUT", {});
 
   if (command === "complete-plugin-entry") {
     writeJson(applyInstallerFeaturePolicy(input.pluginEntry || {}, {

@@ -122,6 +122,25 @@ Installers, bootstraps, and the install feed are maintained in
 The installer uses the [plugin selftest](docs/selftest.md) to verify the
 installation.
 
+### Reminder detection in the Bash installer
+
+In the OpenClaw source layout used by `scripts/install-memory-system.sh`, the
+installer offers Jev (TypeSafe), LiquidAI d1-2B, Kev-4B, or the time parser after
+embedding setup. The interactive default is Jev when a TypeSafe key is available
+and d1-2B on supported systems otherwise. d1-2B requires explicit acceptance of
+its licence. Without an explicit selection, unattended installs use the plugin
+default and skip the download.
+
+```bash
+bash scripts/install-memory-system.sh --non-interactive --reminder-model d1-2b --accept-lfm-licence /path/to/openclaw-state
+```
+
+Use `--dry-run` to preview the changes. `--update-plugin-only` applies a Reminder
+change only with an explicit `--reminder-model` selection. Local models use the
+running Gateway after the installer selftest and restart. You can finish a failed
+model setup later from the dashboard or CLI.
+[Reminder configuration and model licences](docs/configuration.md#reminder)
+
 ### Activate a manual installation
 
 Select PLUR1BUS as the memory slot owner and enable the entry in

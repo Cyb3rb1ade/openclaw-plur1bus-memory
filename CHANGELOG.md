@@ -9,6 +9,10 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [7.21.23] — 2026-12-04
 
+### Hinzugefügt
+
+- **Reminder-Erkennung im Bash-Installer.** Nach der Embedding-Wahl bietet der Installer Jev (TypeSafe), LiquidAI d1-2B, Kev-4B und den Zeitparser an. Lokale Modelle werden nach Platzprüfung, Selftest und Gateway-Neustart über die Plugin-CLI eingerichtet. `--reminder-model` und `--accept-lfm-licence` erlauben die Auswahl ohne Dialog. [Konfiguration](docs/configuration.md#auswahl-im-bash-installer)
+
 ### Geändert
 
 - **Gruppenbeiträge, die nicht an den Agenten gerichtet sind, zählen im Recall weniger.** Die Erfassung hält je Gruppennachricht fest, ob sie den Agenten anspricht: Erwähnung durch den Host, `@Username` oder Name als eigenes Wort, Antwort auf eine Nachricht des Agenten, Befehl an den Bot oder vom Agenten im selben Lauf beantwortet. Beiträge, die sicher nicht gerichtet sind, werden weiter gespeichert, ihr Herkunftsgewicht wird aber mit `recall.contextWeighting.unaddressedGroup` (Vorgabe 0,8, 1 = aus) multipliziert. Das gilt für Auto-Recall, `memory_recall`, die Neo-Lanes, CRR und Semantic Lens, nicht für Dreaming, Konsolidierung oder Wissensförderung. Antworten des Agenten und nicht eingestufte Zeilen behalten ihr Gewicht. [Konfiguration](docs/configuration.md#herkunft-und-vertraulichkeit-7212)

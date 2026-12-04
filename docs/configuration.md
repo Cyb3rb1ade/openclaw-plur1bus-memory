@@ -1578,6 +1578,38 @@ Servers. Das Decision-Modell erhält den Nachrichtentext und begrenzte Ausschnit
 Nutzer- und Assistant-Nachricht. Zur Deduplizierung speichert das Plugin je Agent
 bis zu 2.000 Nachrichten-Hashes für höchstens 30 Tage.
 
+### Auswahl im Bash-Installer
+
+Nach der Embedding-Wahl bietet `scripts/install-memory-system.sh` vier Optionen
+für die Reminder-Erkennung an.
+Mit einem vorhandenen TypeSafe-Schlüssel ist Jev die Vorgabe. Die Eingabetaste
+übernimmt den hinterlegten Schlüssel oder einen Verweis auf `TYPESAFE_API_KEY`.
+Beim Verweis muss die Variable dem Gateway zur Verfügung stehen, etwa in der
+`.env` im OpenClaw-Zustandsverzeichnis. Einen eingegebenen Schlüssel speichert
+der Installer in `reminders.jev.apiKey`. Jev setzt den Modus auf
+`auto`. Eine bisherige eigene Jev-Adresse samt zugehörigem Modell und Zugangsdaten
+wird bei dieser Wahl durch den TypeSafe-Zugang ersetzt.
+
+Ohne TypeSafe-Schlüssel ist d1-2B die Vorgabe, sofern es für das Ziel ein passendes
+llama.cpp-Paket gibt. Der Download beginnt erst nach ausdrücklicher Annahme der
+LFM-Lizenz. Auf anderen Plattformen steht der Zeitparser zur Wahl.
+
+Mit `--non-interactive` oder `--accept-defaults` gilt ohne Modellwahl die
+Plugin-Vorgabe `auto` bei einer Neuinstallation. Bei einer bestehenden Installation
+bleibt die konfigurierte Auswahl erhalten. Die Option
+`--reminder-model jev|d1-2b|kev-4b|parser|none` wählt den Modus ausdrücklich.
+`none` übernimmt die bisherige Einstellung oder die Plugin-Vorgabe. Bei d1-2B
+bestätigt `--accept-lfm-licence` oder `PLUR1BUS_ACCEPT_LFM_LICENSE=1` die Lizenz
+auch ohne Dialog. `--update-plugin-only` fragt nichts und übernimmt ohne
+Modellwahl die vorhandene Konfiguration. `--dry-run` zeigt den Plan.
+
+Für ein lokales Modell prüft der Installer im OpenClaw-Zustandsverzeichnis
+1,3 GB beziehungsweise 3,2 GB freien Platz. Wähle dafür auf dem Zielhost
+vorher das OpenClaw-Profil des Gateway-Dienstes. Nach Selftest und Neustart
+lädt und aktiviert der Installer das Modell über diesen Gateway. Bei einem Fehler
+bleibt das Plugin installiert. Über die Karte **Reminder-Erkennung** oder die
+unten genannten CLI-Befehle lässt sich die Einrichtung nachholen.
+
 ### Lokales Decision-Modell
 
 Öffne im PLUR1BUS-Dashboard die Karte **Reminder-Erkennung**. Wähle beim
