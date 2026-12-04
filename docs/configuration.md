@@ -1574,6 +1574,8 @@ und klicke **Übernehmen**. Die Auswahl gilt ohne Gateway-Neustart. Bei
 **Automatisch** kann das geladene Modell direkt verwendet werden, wenn kein
 TypeSafe-Schlüssel auflösbar ist. **Entfernen** stoppt den zugehörigen Server,
 löscht die Dateien des Modells und setzt die Auswahl auf **Automatisch**.
+Zeigt der Modellserver den Status **Fehler**, startest du ihn mit
+**Neu starten** oder durch erneutes **Übernehmen** derselben Auswahl.
 Die Karte benötigt für Änderungen `controlUi.writeActions: "all"`.
 
 | Modell (Q4_K_M) | GGUF | Laufzeit je Nachricht auf 6 CPU-Threads | Lizenz |
@@ -1604,6 +1606,7 @@ ausführen. `status` braucht `operator.read`. Änderungen brauchen
 openclaw plur1bus decision status
 openclaw plur1bus decision download --model d1-2b --accept-license --wait
 openclaw plur1bus decision switch --mode local --model d1-2b
+openclaw plur1bus decision restart
 openclaw plur1bus decision remove --model d1-2b
 ```
 

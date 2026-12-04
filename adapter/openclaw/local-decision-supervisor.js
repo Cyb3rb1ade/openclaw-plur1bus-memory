@@ -168,6 +168,13 @@ export function createDecisionSupervisor({
 
   return {
     select,
+    restart() {
+      if (selected?.state !== "failed") return false;
+      selected.restartTimes = [];
+      selected.errorCode = null;
+      start(selected);
+      return true;
+    },
     snapshot: () => selected ? { model: selected.spec.model, state: selected.state, errorCode: selected.errorCode }
       : { model: null, state: "idle", errorCode: null },
     async endpoint(key, signal) {

@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { Readable } from "node:stream";
 import { Command } from "commander";
 import { createReminderDecisionController, registerDecisionCli, registerLocalDecision } from "../adapter/openclaw/register-local-decision.js";
 import { applyControlUiWriteAction, createFormTokenStore } from "../lib/setup/control-ui-write.js";
@@ -17,6 +18,7 @@ test("dashboard write rights and a live switch share the same controller", async
     },
     supervisor: {
       select(spec) { active = spec; },
+      restart: () => false,
       snapshot: () => ({ model: active?.model, state: active ? "running" : "idle" }),
       endpoint: async () => "http://127.0.0.1:12345",
       async stop() { active = null; calls.push("stop"); },
@@ -51,9 +53,69 @@ test("dashboard write rights and a live switch share the same controller", async
   assert.match(writable, /LFM Open License/);
   assert.match(writable, /reminderDecision\.download/);
   assert.match(writable, /läuft/);
+  assert.doesNotMatch(writable, /reminderDecision\.restart/);
   await controller.apply({ operation: "remove", model: "d1-2b" }, async patch => { calls.push(patch.choice); });
   assert.equal(controller.forCapture().reminders.decider, "auto");
   assert.deepEqual(calls.slice(-3), ["stop", "auto", "remove"]);
+});
+
+test("dashboard offers restart for a failed runtime and requires write mode and a fresh form token", async () => {
+  const failedModel = { id: "d1-2b", label: "d1-2B", state: "ready", runtimeState: "failed", runtimeError: "runtime_exit" };
+  const projection = { reminderDecision: {
+    writable: true, supported: true, enabled: true, mode: "local", route: "parser", selectedModel: "d1-2b",
+    models: [failedModel, { id: "kev-4b", label: "Kev-4B", state: "failed" }],
+  } };
+  const actions = [];
+  function handlerFor(mode) {
+    return createControlUiHttpHandler({
+      getProjection: async () => projection,
+      write: {
+        mode, tokens: createFormTokenStore(),
+        applyAction: input => applyControlUiWriteAction({
+          ...input,
+          deps: { reminderDecisionAction: async request => {
+            actions.push(request);
+            return { ok: true, code: "restart_started" };
+          } },
+        }),
+      },
+    });
+  }
+  async function request(handler, action, formToken) {
+    const req = action ? Readable.from([Buffer.from(new URLSearchParams({ action, form_token: formToken }).toString())])
+      : { method: "GET" };
+    if (action) Object.assign(req, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" } });
+    const response = { setHeader(name, value) { this[name] = value; }, end(body) { this.body = body; } };
+    await handler(req, response);
+    return response;
+  }
+  const action = "reminderDecision.restart";
+  const writable = handlerFor("all");
+  const html = (await request(writable)).body;
+  assert.match(html, /Laufzeit \(gemessen mit 6 Threads\)/);
+  assert.equal((html.match(/value="reminderDecision\.restart"/g) ?? []).length, 1);
+  const restartForm = html.match(/<form[^>]*>[^<]*<input[^>]*>[^<]*<input[^>]*value="reminderDecision\.restart"[^>]*>[\s\S]*?<\/form>/)?.[0];
+  assert.match(restartForm, /<button type="submit">Neu starten<\/button>/);
+  const token = /name="form_token" value="([^"]+)"/.exec(restartForm)?.[1];
+  assert.ok(token);
+  projection.reminderDecision.writable = false;
+  assert.doesNotMatch((await request(writable)).body, /reminderDecision\.restart/);
+  projection.reminderDecision.writable = true;
+  const restricted = handlerFor("reranker");
+  const restrictedHtml = (await request(restricted)).body;
+  assert.doesNotMatch(restrictedHtml, /reminderDecision\.restart/);
+  const restrictedToken = /name="form_token" value="([^"]+)"/.exec(restrictedHtml)?.[1];
+  assert.ok(restrictedToken);
+  assert.match((await request(restricted, action, restrictedToken)).location, /\?result=denied_mode$/);
+  assert.match((await request(writable, action, "invalid-token")).location, /\?result=denied_token$/);
+  assert.deepEqual(actions, []);
+  const params = new URLSearchParams({ action, form_token: token, via: "fetch" });
+  const iframe = { setHeader() {}, end() {} };
+  await writable({ method: "GET", url: `/plugins/memory-lancedb-namespaced/control?${params}` }, iframe);
+  assert.equal(iframe.statusCode, 204);
+  assert.match((await request(writable)).body, /Der Modellserver wird neu gestartet\./);
+  assert.match((await request(writable, action, token)).location, /\?result=denied_token$/);
+  assert.deepEqual(actions, [{ operation: "restart" }]);
 });
 
 test("CLI flags call the same scoped gateway actions", async () => {
@@ -62,7 +124,7 @@ test("CLI flags call the same scoped gateway actions", async () => {
   for (const args of [
     ["status"], ["download", "--model", "d1-2b", "--accept-license"],
     ["switch", "--mode", "local", "--model", "d1-2b", "--threads", "4"],
-    ["remove", "--model", "d1-2b"],
+    ["remove", "--model", "d1-2b"], ["restart"],
   ]) {
     const program = new Command();
     registerDecisionCli(program.command("plur1bus"), {
@@ -76,7 +138,9 @@ test("CLI flags call the same scoped gateway actions", async () => {
   assert.deepEqual(rpc[1][3].scopes, ["operator.write"]);
   assert.deepEqual(rpc[1][2], { operation: "download", model: "d1-2b", acceptLicense: true });
   assert.equal(rpc[2][2].threads, 4);
-  assert.equal(output.length, 4);
+  assert.deepEqual(rpc[4][2], { operation: "restart" });
+  assert.deepEqual(rpc[4][3].scopes, ["operator.write"]);
+  assert.equal(output.length, 5);
 });
 
 test("gateway action persists only reminder selection and applies it in the current generation", async t => {

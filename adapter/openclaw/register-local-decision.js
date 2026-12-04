@@ -19,6 +19,7 @@ const REQUEST_FIELDS = {
   download: ["operation", "model", "acceptLicense"],
   remove: ["operation", "model"],
   switch: ["operation", "choice", "model", "threads"],
+  restart: ["operation"],
 };
 const ACTION_ERRORS = new Set(["denied_value", "not_ready", "unsupported_platform", "download_busy",
   "non_commercial_license_acknowledgement_required", "config_write_unavailable", "runtime_unavailable"]);
@@ -87,6 +88,10 @@ export function createReminderDecisionController({
     try {
       if (stopped) throw decisionError("runtime_unavailable");
       const { operation, choice, model, threads, acceptLicense } = validateRequest(raw);
+      if (operation === "restart") {
+        if (!writeConfig) throw decisionError("config_write_unavailable");
+        return { ok: true, code: supervisor.restart() ? "restart_started" : "restart_unchanged" };
+      }
       const id = model ?? selection().preferred;
       if (operation === "download") {
         await preparation.download(id, acceptLicense, reconcile);
@@ -96,7 +101,7 @@ export function createReminderDecisionController({
         if (choice === "local" && preparation.status(id).state !== "ready") throw decisionError("not_ready");
         await change({ choice, model: model ?? (choice === "local" ? id : undefined), threads }, writeConfig);
         reconcile();
-        return { ok: true, code: "switched" };
+        return { ok: true, code: supervisor.restart() ? "restart_started" : "switched" };
       }
       if (!writeConfig) throw decisionError("config_write_unavailable");
       suspended = true;
@@ -287,7 +292,7 @@ export function registerDecisionCli(root, {
 } = {}) {
   root.command("decision")
     .description("Manage the gateway's local reminder Decision model")
-    .argument("<operation>", "status, download, switch, or remove")
+    .argument("<operation>", "status, download, switch, restart, or remove")
     .option("--model <id>", "d1-2b or kev-4b (defaults to the configured model)")
     .option("--mode <mode>", "auto, typesafe, local, parser, or jev (configured endpoint)")
     .option("--threads <n>", "number of local inference threads")

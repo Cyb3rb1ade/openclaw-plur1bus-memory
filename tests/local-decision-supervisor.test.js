@@ -83,6 +83,60 @@ function fixtureController(cfg, supervisor) {
   });
 }
 
+test("manual restart and reapplying the selection each reset an exhausted restart budget", async t => {
+  const children = [];
+  const supervisor = createDecisionSupervisor({
+    now: () => 100, getPort: async () => 32123, restartDelay: 1,
+    fetchImpl: async () => Response.json({ status: "ok" }),
+    spawnImpl: () => {
+      const child = new EventEmitter();
+      child.kill = () => child.emit("close", 0);
+      children.push(child);
+      return child;
+    },
+  });
+  const controller = fixtureController({ reminders: { decider: "local", local: { model: "d1-2b", threads: 2 } } }, supervisor);
+  t.after(() => controller.stop());
+  const restart = { operation: "restart" };
+  const writes = [];
+  const write = async patch => { writes.push(patch); };
+
+  assert.deepEqual(await controller.apply(restart, write), { ok: true, code: "restart_unchanged" });
+  assert.equal(children.length, 0);
+  controller.reconcile();
+  await until(() => supervisor.snapshot().state === "running");
+  assert.deepEqual(await controller.apply(restart, write), { ok: true, code: "restart_unchanged" });
+
+  async function exhaustBudget() {
+    const first = children.length;
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      children.at(-1).emit("close", 1);
+      if (attempt === 1) {
+        assert.deepEqual(await controller.apply(restart, write), { ok: true, code: "restart_unchanged" });
+      }
+      await until(() => supervisor.snapshot().state === (attempt <= 3 ? "running" : "failed"));
+    }
+    assert.equal(children.length, first + 3);
+    assert.equal(controller.snapshot().route, "parser");
+    assert.equal(await controller.forCapture().localDecision.endpoint(), null);
+  }
+  await exhaustBudget();
+  assert.deepEqual(await controller.apply(restart), { ok: false, code: "config_write_unavailable" });
+  assert.equal(supervisor.snapshot().state, "failed");
+  assert.deepEqual(await controller.apply(restart, write), { ok: true, code: "restart_started" });
+  assert.equal(await controller.forCapture().localDecision.endpoint(), "http://127.0.0.1:32123");
+  assert.equal(children.length, 5);
+  assert.deepEqual(writes, []);
+
+  await exhaustBudget();
+  const selection = { choice: "local", model: "d1-2b", threads: 2 };
+  assert.deepEqual(await controller.apply({ operation: "switch", ...selection }, write), { ok: true, code: "restart_started" });
+  assert.equal(await controller.forCapture().localDecision.endpoint(), "http://127.0.0.1:32123");
+  assert.equal(children.length, 9);
+  assert.deepEqual(writes, [selection]);
+  assert.deepEqual(supervisor.snapshot(), { model: "d1-2b", state: "running", errorCode: null });
+});
+
 test("Gateway reload retains the same running supervisor and actual gateway_stop releases it", async t => {
   let starts = 0;
   let stops = 0;
