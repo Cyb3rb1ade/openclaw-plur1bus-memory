@@ -31,6 +31,13 @@
 #   - rsync (für Dateiübertragung)
 #   - ssh/scp (bei Remote-Ziel)
 #   - python3 (für Versions-Anzeige im Auswahlmenü)
+#   - Bash 4 oder neuer (assoziative Arrays, mapfile); macOS bringt nur Bash 3.2 mit
+
+if [ -z "${BASH_VERSINFO:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+  echo "install-memory-system.sh braucht Bash 4 oder neuer (gefunden: ${BASH_VERSION:-unbekannt})." >&2
+  echo "Unter macOS: brew install bash, danach mit \"\$(brew --prefix)/bin/bash\" $0 … starten." >&2
+  exit 1
+fi
 
 set -euo pipefail
 

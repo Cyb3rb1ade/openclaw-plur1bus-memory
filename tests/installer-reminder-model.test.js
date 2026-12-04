@@ -8,9 +8,10 @@ import { makeTempDir } from "./helpers/temp-dir.js";
 const repo = process.cwd();
 const jq = spawnSync("sh", ["-c", "command -v jq"], { encoding: "utf8" }).stdout?.trim();
 const pluginId = "memory-lancedb-namespaced";
-const supported = process.platform !== "win32" && jq
-  && spawnSync("sh", ["-c", "command -v bash"]).status === 0;
-const installerTest = (name, fn) => test(name, { skip: !supported }, fn);
+const bashMajor = Number(spawnSync("bash", ["-c", "echo ${BASH_VERSINFO[0]}"], { encoding: "utf8" }).stdout?.trim());
+const supported = process.platform !== "win32" && jq && bashMajor >= 4;
+// The installer needs Bash 4 (associative arrays, mapfile); macOS ships Bash 3.2.
+const installerTest = (name, fn) => test(name, { skip: supported ? false : "needs a POSIX host with jq and Bash 4 or newer" }, fn);
 
 function install(t, { args = [], input, reminders, env = {}, configEnv, gateway, dotenv, remote = false } = {}) {
   const dir = makeTempDir("reminder-installer-");

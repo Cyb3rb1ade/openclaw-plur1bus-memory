@@ -28,6 +28,10 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 - Ein Download bricht nach 60 Sekunden Wartezeit auf Daten oder Antwort-Header ab und behält die Teildatei für die Fortsetzung.
 - Das Prüfen und Entpacken der Modelldateien hat eine eigene Frist von zehn Minuten. Die 60 Sekunden für den Serverstart beginnen danach.
 
+### Behoben
+
+- **Installer unter macOS.** `install-memory-system.sh` braucht Bash 4 oder neuer (assoziative Arrays, `mapfile`); mit dem vorinstallierten Bash 3.2 von macOS brach er bisher mitten im Lauf ab. Er prüft die Version jetzt am Anfang und nennt den Weg über `brew install bash`.
+
 ### Hinweise für Betreiber
 
 - Neue Spalte `addressedToAgent` (`"true"`, `"false"` oder leer) entsteht beim nächsten Schreiben in jede Agenten-Tabelle.
