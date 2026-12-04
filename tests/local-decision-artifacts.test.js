@@ -68,6 +68,67 @@ test("interrupted download resumes with a verified HTTP range", async t => {
   assert.equal(await readFile(path, "utf8"), content);
 });
 
+test("each download read gets a fresh idle deadline and preserves written bytes", async t => {
+  const path = await fixture(t);
+  const idleTimers = [];
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", ms => {
+    if (ms !== 60_000) return timeout(ms);
+    const timer = new AbortController();
+    idleTimers.push(timer);
+    return timer.signal;
+  });
+  const chunks = [content.slice(0, 7), content.slice(7, 10)];
+  const prefix = chunks.join("");
+  const rest = content.slice(prefix.length);
+  const encoder = new TextEncoder();
+  let push;
+  const stream = new ReadableStream({ start(controller) { push = controller; } });
+  const controller = new AbortController();
+  const guard = setTimeout(() => controller.abort(), 1_000);
+  t.after(() => clearTimeout(guard));
+  const pending = downloadPinnedArtifact(artifact, path, {
+    fetchImpl: async () => new Response(stream),
+    signal: controller.signal,
+    onProgress: bytes => {
+      if (bytes === 0) setImmediate(() => push.enqueue(encoder.encode(chunks[0])));
+      if (bytes === chunks[0].length) setImmediate(() => {
+        idleTimers.at(-2)?.abort();
+        push.enqueue(encoder.encode(chunks[1]));
+      });
+      if (bytes === prefix.length) setImmediate(() => idleTimers.at(-1)?.abort());
+    },
+  });
+  await assert.rejects(pending, { code: "download_idle_timeout" });
+  assert.ok(idleTimers.length >= 3);
+  assert.equal(await readFile(path + ".part", "utf8"), prefix);
+  await downloadPinnedArtifact(artifact, path, {
+    fetchImpl: async (_url, init) => {
+      assert.equal(init.headers.Range, "bytes=10-");
+      return new Response(rest, { status: 206, headers: { "content-range": "bytes 10-14/15" } });
+    },
+  });
+  assert.equal(await readFile(path, "utf8"), content);
+});
+
+test("the download idle deadline also bounds the wait for response headers", async t => {
+  const path = await fixture(t);
+  const timeout = AbortSignal.timeout;
+  t.mock.method(AbortSignal, "timeout", ms => timeout(ms === 60_000 ? 10 : ms));
+  const controller = new AbortController();
+  const guard = setTimeout(() => controller.abort(), 1_000);
+  t.after(() => clearTimeout(guard));
+  let requestSignal;
+  await assert.rejects(downloadPinnedArtifact(artifact, path, {
+    signal: controller.signal,
+    fetchImpl: async (_url, init) => {
+      requestSignal = init.signal;
+      return new Promise(() => {});
+    },
+  }), { code: "download_idle_timeout" });
+  assert.equal(requestSignal.aborted, true);
+});
+
 test("HTTP redirect is rejected before fetching the target", async t => {
   const path = await fixture(t);
   let requests = 0;

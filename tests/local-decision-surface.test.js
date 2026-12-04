@@ -20,7 +20,7 @@ test("dashboard write rights and a live switch share the same controller", async
       select(spec) { active = spec; },
       restart: () => false,
       snapshot: () => ({ model: active?.model, state: active ? "running" : "idle" }),
-      endpoint: async () => "http://127.0.0.1:12345",
+      endpoint: async () => ({ address: "http://127.0.0.1:12345", apiKey: "managed-fixture" }),
       async stop() { active = null; calls.push("stop"); },
     },
   });
@@ -34,6 +34,8 @@ test("dashboard write rights and a live switch share the same controller", async
   assert.equal((await applyControlUiWriteAction({ ...control, mode: "all" })).ok, true);
   assert.equal(controller.forCapture().reminders.decider, "local");
   assert.equal(controller.forCapture().localDecision.ready, true);
+  assert.deepEqual(await controller.forCapture().localDecision.endpoint(),
+    { address: "http://127.0.0.1:12345", apiKey: "managed-fixture" });
   assert.equal(active.threads, 3);
   assert.equal(calls[0].model, "d1-2b");
   assert.equal((await controller.apply({ operation: "switch", choice: "local", model: "kev-4b" }, async () => {})).code, "not_ready");
@@ -57,6 +59,18 @@ test("dashboard write rights and a live switch share the same controller", async
   await controller.apply({ operation: "remove", model: "d1-2b" }, async patch => { calls.push(patch.choice); });
   assert.equal(controller.forCapture().reminders.decider, "auto");
   assert.deepEqual(calls.slice(-3), ["stop", "auto", "remove"]);
+});
+
+test("dashboard explains why an idle download stopped", async () => {
+  const handler = createControlUiHttpHandler({ getProjection: async () => ({
+    reminderDecision: {
+      supported: true, mode: "auto", selectedModel: "d1-2b",
+      models: [{ id: "d1-2b", label: "d1-2B", state: "failed", errorCode: "download_idle_timeout" }],
+    },
+  }) });
+  let html;
+  await handler({ method: "GET", headers: { host: "localhost" } }, { setHeader() {}, end(body) { html = body; } });
+  assert.ok(html.includes("60 Sekunden ohne Antwort oder Daten"));
 });
 
 test("dashboard offers restart for a failed runtime and requires write mode and a fresh form token", async () => {

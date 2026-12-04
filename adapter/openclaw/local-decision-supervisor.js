@@ -1,4 +1,7 @@
 import { spawn } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
+import { rmSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { createServer } from "node:net";
 import { availableParallelism } from "node:os";
 import { dirname } from "node:path";
@@ -6,8 +9,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { raceAbort } from "../../lib/abort.js";
 import { hostLoopbackFetch } from "../../lib/host-network.js";
 import { decisionError } from "../../lib/local-decision/download.js";
+import { resolveInside } from "../../lib/sql-safety.js";
 
 const HOST = "127.0.0.1";
+const PREPARATION_TIMEOUT_MS = 10 * 60_000;
 const RETRY_WINDOW_MS = 10 * 60_000;
 const MAX_RESTARTS = 3;
 const SERVER_ENV = ["SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE"];
@@ -36,7 +41,10 @@ function childEnvironment(executable) {
   return env;
 }
 
-/** Own at most one llama-server and expose its address only after a healthy probe. */
+/**
+ * Own at most one llama-server. Its endpoint supplies the address and the
+ * per-start Bearer key after health and authenticated model probes pass.
+ */
 export function createDecisionSupervisor({
   logger, spawnImpl = spawn, getPort = freePort, fetchImpl = hostLoopbackFetch,
   now = Date.now, restartDelay = 1_000, probeInterval = 250, startupTimeout = 60_000,
@@ -46,7 +54,7 @@ export function createDecisionSupervisor({
 
   function retry(session, code) {
     if (session.controller.signal.aborted) return;
-    session.address = null;
+    session.endpoint = null;
     session.errorCode = code;
     session.restartTimes = session.restartTimes.filter(at => now() - at < RETRY_WINDOW_MS);
     if (session.restartTimes.length >= MAX_RESTARTS || code === "artifact_invalid") {
@@ -79,16 +87,34 @@ export function createDecisionSupervisor({
     const signal = session.controller.signal;
     let child;
     let healthy = false;
+    let keyFile;
+    const removeKeyFile = () => {
+      if (!keyFile) return;
+      try {
+        rmSync(keyFile, { force: true });
+        keyFile = undefined;
+      } catch {
+        logger?.warn?.("plur1bus local decision: key_file_cleanup_failed");
+      }
+    };
     try {
       await retiring;
       signal.throwIfAborted();
+      const preparation = AbortSignal.any([signal, AbortSignal.timeout(PREPARATION_TIMEOUT_MS)]);
+      const { executable, gguf } = await session.spec.prepare(preparation);
+      preparation.throwIfAborted();
       const startup = AbortSignal.any([signal, AbortSignal.timeout(startupTimeout)]);
-      const { executable, gguf } = await session.spec.prepare(startup);
-      const port = await getPort(startup);
+      const apiKey = randomBytes(32).toString("hex");
+      const file = resolveInside(dirname(gguf), `.llama-key-${randomUUID()}`);
+      const handle = await open(file, "wx", 0o600);
+      keyFile = file;
+      try { await handle.writeFile(apiKey + "\n"); } finally { await handle.close(); }
+      const port = await raceAbort(getPort(startup), startup);
       startup.throwIfAborted();
       const address = `http://${HOST}:${port}`;
       const subprocess = spawnImpl(executable, ["-m", gguf, "--host", HOST, "--port", String(port),
-        "-t", String(session.spec.threads), "-b", "8192", "-ub", "8192"], {
+        "-t", String(session.spec.threads), "-b", "8192", "-ub", "8192",
+        "--api-key-file", keyFile, "--no-webui", "--no-slots"], {
         cwd: dirname(executable), env: childEnvironment(executable), stdio: "ignore", shell: false, windowsHide: true,
       });
       child = { process: subprocess, done: false };
@@ -97,6 +123,7 @@ export function createDecisionSupervisor({
       const exitKill = () => {
         try { if (!child.done) subprocess.kill("SIGKILL"); }
         catch { logger?.warn?.("plur1bus local decision: runtime_kill_failed"); }
+        finally { removeKeyFile(); }
       };
       process.once("exit", exitKill);
       let exitError = false;
@@ -104,6 +131,7 @@ export function createDecisionSupervisor({
       child.closed = new Promise(resolve => subprocess.once("close", code => {
         child.done = true;
         childSignal.abort();
+        removeKeyFile();
         process.removeListener("exit", exitKill);
         resolve();
         if (signal.aborted) return;
@@ -114,13 +142,20 @@ export function createDecisionSupervisor({
       while (!waiting.aborted) {
         try {
           const probe = AbortSignal.any([waiting, AbortSignal.timeout(1_000)]);
-          const response = await raceAbort(fetchImpl(address + "/health", { redirect: "error", signal: probe }), probe);
-          if (response.ok && (await response.json()).status === "ok" && !waiting.aborted) {
-            healthy = true;
-            session.address = address;
-            session.state = "running";
-            session.errorCode = null;
-            return;
+          const options = { redirect: "error", signal: probe };
+          const response = await raceAbort(fetchImpl(address + "/health", options), probe);
+          if (response.ok && (await raceAbort(response.json(), probe))?.status === "ok") {
+            probe.throwIfAborted();
+            const models = await raceAbort(fetchImpl(address + "/v1/models", {
+              ...options, headers: { Authorization: `Bearer ${apiKey}` },
+            }), probe);
+            if (models.status === 200 && !probe.aborted) {
+              healthy = true;
+              session.endpoint = { address, apiKey };
+              session.state = "running";
+              session.errorCode = null;
+              return;
+            }
           }
         } catch {
           if (waiting.aborted) break;
@@ -130,7 +165,7 @@ export function createDecisionSupervisor({
       }
       throw decisionError(child.done ? "runtime_exit" : "health_timeout");
     } catch (error) {
-      await stopChild(child);
+      try { await stopChild(child); } finally { removeKeyFile(); }
       if (signal.aborted) return;
       const code = ["runtime_exit", "health_timeout", "artifact_invalid"].includes(error?.code)
         ? error.code : "runtime_start_failed";
@@ -161,7 +196,7 @@ export function createDecisionSupervisor({
       })();
     }
     if (spec) {
-      selected = { spec, controller: new AbortController(), restartTimes: [], address: null, errorCode: null };
+      selected = { spec, controller: new AbortController(), restartTimes: [], endpoint: null, errorCode: null };
       start(selected);
     }
   }
@@ -181,7 +216,7 @@ export function createDecisionSupervisor({
       const session = selected;
       if (!session || session.spec.key !== key || signal?.aborted) return null;
       if (session.state === "starting") await raceAbort(session.launch, signal);
-      return session === selected && !signal?.aborted ? session.address : null;
+      return session === selected && !signal?.aborted ? session.endpoint : null;
     },
     async stop() { select(null); await retiring; },
   };

@@ -831,3 +831,26 @@ describe("conversation-reactivation-recall", () => {
     });
   });
 });
+
+it("CRR gives normal-weight matches priority and still fills spare places with unaddressed rows", async () => {
+  const input = {
+    prompt: "dashboard architecture decisions",
+    baseRecallIds: new Set(),
+    semanticLens: {
+      communities: [{ id: "c1", representativeMemoryIds: ["ambient", "addressed"] }],
+      memories: [
+        { id: "ambient", text: "Dashboard architecture research", origin: "group", addressedToAgent: false },
+        { id: "addressed", text: "Dashboard architecture review", origin: "group", addressedToAgent: true },
+      ],
+    },
+    contextWeighting: { enabled: true, unaddressedGroup: 0.8 },
+  };
+  for (const [limit, ids] of [[1, ["addressed"]], [2, ["addressed", "ambient"]]]) {
+    const result = await selectReactivationMemories({ ...input, cfg: { maxReactivationMemories: limit } });
+    assert.deepEqual(result.memories.map(memory => memory.id), ids);
+  }
+  const neutral = await selectReactivationMemories({
+    ...input, cfg: { maxReactivationMemories: 1 }, contextWeighting: { enabled: true, unaddressedGroup: 1 },
+  });
+  assert.deepEqual(neutral.memories.map(memory => memory.id), ["ambient"]);
+});

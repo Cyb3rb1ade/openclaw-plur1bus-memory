@@ -357,8 +357,10 @@ describe("installer install log planning", () => {
       featureMode: "preserve",
       detectedBy: { config: true, log: true },
       beforeConfig: { reranker: { enabled: false } },
+      reminderModel: { choice: "jev", status: "configured", apiKey: "sk-secret" },
       afterConfig: {
         embedding: { apiKey: "sk-secret" },
+        reminders: { jev: { apiKey: "sk-secret" } },
         reranker: { enabled: false },
         temporalContext: { enabled: true },
       },
@@ -368,6 +370,7 @@ describe("installer install log planning", () => {
     const serialized = JSON.stringify(event);
     assert.equal(event.kind, "plur1bus_install");
     assert.equal(event.packageVersion, "6.8.1");
+    assert.deepEqual(event.reminderModel, { choice: "jev", status: "configured" });
     assert.equal(event.dataSafety.memoryDataDeleted, false);
     assert.ok(event.featureSummary.active.includes("temporalContext"));
     assert.ok(event.featureSummary.disabled.includes("reranker"));

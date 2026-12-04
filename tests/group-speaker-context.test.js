@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createTurnCapture } from "../engine/capture/capture-turn.js";
 import { embeddingTextForStoredMode } from "../lib/embedding-text.js";
-import { groupSpeakerBody } from "../lib/group-speaker-context.js";
+import { groupAddressingByMessage, groupSpeakerBody } from "../lib/group-speaker-context.js";
 import { bindHostNetwork } from "../lib/host-network.js";
 import { runMemoryCompaction } from "../lib/jobs/memory-compaction.js";
 import { dedupResults, projectRecallEntry } from "../lib/recall-pipeline.js";
@@ -28,19 +28,23 @@ function message(content, metadata, role = "user") {
   return { role, content, __openclaw: metadata };
 }
 
-async function capture(messages, { config = {}, sessionKey = GROUP_SESSION, prior = [], cleanText = true } = {}) {
+async function capture(messages, {
+  config = {}, sessionKey = GROUP_SESSION, prior = [], cleanText = true, hostFacts, updates = [], durationMs,
+  hostAgent = { id: "main", name: "Pilot" }, agentName, noteTableWrite,
+} = {}) {
   const rows = [];
   const embedded = [];
   const warnings = [];
   const db = {
     search: async (_vector, limit) => prior.slice(0, limit).map((entry) => ({ entry, score: 1 })),
     store: async (row) => rows.push(row),
+    update: async (id, patch) => updates.push({ id, patch }),
   };
   const handler = createTurnCapture({
     cfg: config,
     host: {
       logger: { info() {}, debug() {}, warn: (warning) => warnings.push(warning) },
-      config: () => ({ agents: { list: [{ id: "main", name: "Pilot" }] } }),
+      config: () => ({ agents: { list: [hostAgent] } }),
     },
     pool: { withDb: async (_agentId, work) => work(db) },
     runtimeScheduler: { enqueueCapture: async (_agentId, _options, work) => work() },
@@ -56,11 +60,12 @@ async function capture(messages, { config = {}, sessionKey = GROUP_SESSION, prio
     getNeoStore: () => ({ readHooks: () => ({ agent_end: { lastProcessedMessageCount: messages.length } }) }),
     textSuggestsGroupOrigin: () => false,
     waitForTimeoutSettlement: async () => ({ status: "fulfilled" }),
+    noteTableWrite,
   });
   await handler(
-    { success: true, runId: "capture-run", messages },
-    { agentId: "main", sessionKey, senderId: "current", senderName: "Current sender" },
-    { incognitoClassified: true, agentContext: { origin: "user" }, memoryCtx: { agentId: "main" } },
+    { success: true, runId: "capture-run", messages, durationMs },
+    { agentId: "main", agentName, sessionKey, senderId: "current", senderName: "Current sender" },
+    { incognitoClassified: true, agentContext: { origin: "user" }, memoryCtx: { agentId: "main" }, groupAddressFacts: hostFacts },
   );
   assert.deepEqual(warnings, []);
   return { rows, embedded };
@@ -238,7 +243,7 @@ test("equal text and display names from two speaker IDs survive capture and reca
 test("compaction exact fingerprints keep different speakers and still detect copies from one speaker", async () => {
   const row = { text: `„Ada“: ${BODY}`, vector: [0, 1], origin: "group", speakerName: "Ada", createdAt: Date.now() };
   const rows = ["41", "42", "42"].map((speakerId, index) => ({
-    ...row, speakerId, id: `00000000-0000-4000-8000-00000000000${index}`,
+    ...row, speakerId, id: `00000000-0000-4000-8000-00000000000${index}`, addressedToAgent: index === 1,
   }));
   const table = { query: () => ({ where() { return this; }, toArray: async () => rows }) };
   const plan = await runMemoryCompaction({ table }, { dryRun: true, logger: { info() {} } });
@@ -273,4 +278,97 @@ test("a raw headed embedding stays raw and its header can be recognized without 
     return JSON.stringify({ [row.id]: "banal" });
   } });
   assert.equal(classifiedText, `[${row.id}] ${BODY}`);
+});
+
+test("capture marks address per original message, including the inbound answered in this run", async () => {
+  const cases = [
+    [message(BODY, { wasMentioned: true }), true],
+    [message("Please check the staging queue, @pilot_bot.", { botUsername: "Pilot_Bot" }), true],
+    [message("The staging queue is clear, PILOT."), true],
+    [message("The staging queue has an autopilot."), false],
+    [message("/status@Pilot_Bot please show the active revision.", { botUsername: "pilot_bot" }), true],
+    [message("/status@Pilot_Bot_old please show the active revision.", { botUsername: "pilot_bot" }), false],
+    [message("This is an ordinary group message."), false],
+    [message(BODY, { requesterOrigin: { chatType: "direct" } }), null],
+    [message(BODY, { requesterOrigin: { sessionKey: "agent:main:telegram:group:-999" } }), null],
+  ];
+  for (const [msg, expected] of cases) {
+    const { rows } = await capture([msg], { config: { captureGroupSpeakerContext: false } });
+    assert.equal(rows[0]?.addressedToAgent ?? null, expected, msg.content);
+  }
+  for (const sessionKey of ["agent:main:telegram:direct:42", "agent:main:main"]) {
+    const { rows } = await capture([message(BODY, { wasMentioned: true })], { sessionKey });
+    assert.equal(rows[0]?.addressedToAgent ?? null, null);
+  }
+
+  const { rows } = await capture([
+    message("The report was posted this morning.", { transport: { replyToId: "20" } }),
+    message("The updated report is on the intranet.", { transport: { messageId: "21" } }, "assistant"),
+    message("The draft includes the sprint schedule.", { transport: { replyToId: "21" } }),
+    message("One more item for the agenda tomorrow."),
+    message("I can add that item to the agenda.", {}, "assistant"),
+  ]);
+  assert.deepEqual(rows.map(row => row.addressedToAgent), [false, true, true, true, true]);
+  assert.equal(projectRecallEntry(rows[0]).addressedToAgent, false);
+});
+
+
+test("capture distinguishes configured names from the agent ID", async () => {
+  const { rows: unnamed } = await capture([message("The main branch contains the fix.")], { hostAgent: { id: "main" } });
+  assert.equal(unnamed[0].addressedToAgent, false);
+
+  const { rows } = await capture(["Bert", "Bernd", "Benny"].map(name => message(`${name}, the build is ready.`)), {
+    agentName: "Bert", hostAgent: { id: "main", name: "Bernd", identity: { name: "Benny" } },
+  });
+  assert.deepEqual(rows.map(row => row.addressedToAgent), [true, true, true]);
+});
+
+test("group addressing recognizes names followed by punctuation but not email addresses or compounds", () => {
+  const cases = [
+    ["Write to bernd@x.de about the release.", false],
+    ["Write to info@bernd.example about the release.", false],
+    ["I have scheduled the Bernd-Test for tomorrow.", false],
+    ["Bernd, the build is ready.", true],
+    ["Bernd: please check the build.", true],
+    ["Bernd! The build is ready.", true],
+    ["@Bernd hi", true],
+  ];
+  const messages = cases.map(([text]) => message(text));
+  const addressing = groupAddressingByMessage(messages, { sessionKey: GROUP_SESSION, names: ["Bernd"] });
+  for (const [index, [text, expected]] of cases.entries()) {
+    assert.equal(addressing.get(messages[index]), expected, text);
+  }
+});
+
+test("capture joins the dispatch fact to a single message even with no visible answer", async () => {
+  const { rows } = await capture([
+    message("The dashboard will get a new home next week.", { transport: { messageId: "40" } }),
+    message("Please check the dashboard next week.", { transport: { messageId: "41" } }),
+    message("NO_REPLY", undefined, "assistant"),
+  ], { hostFacts: id => id === "41" ? { wasMentioned: true } : undefined });
+  assert.deepEqual(rows.map(row => row.addressedToAgent), [false, true]);
+});
+
+test("capture upgrades a matching row already stored in the same answered run", async () => {
+  const prior = {
+    id: "stored-row", text: BODY, origin: "group", sourceTurnId: "capture-run",
+    sessionKey: GROUP_SESSION, sourceMessageRole: "user", addressedToAgent: false,
+  };
+  const updates = [];
+  const writes = [];
+  const { rows } = await capture([
+    message(BODY),
+    message("I will take a look at the staging environment.", {}, "assistant"),
+  ], { prior: [prior], updates, noteTableWrite: id => writes.push(id) });
+  assert.deepEqual(updates, [{ id: "stored-row", patch: { addressedToAgent: true } }]);
+  assert.ok(!rows.some(row => row.text === BODY));
+  assert.deepEqual(writes, Array(rows.length + 1).fill("main"));
+});
+
+test("an assistant reply from before the host run does not mark the inbound as answered", async () => {
+  const { rows } = await capture([
+    message("The prototype can be tested at the office tomorrow."),
+    { ...message("The prototype test was already booked.", {}, "assistant"), timestamp: Date.now() - 60_000 },
+  ], { durationMs: 200 });
+  assert.deepEqual(rows.map(row => row.addressedToAgent), [false, true]);
 });

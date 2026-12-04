@@ -31,6 +31,13 @@
 #   - rsync (für Dateiübertragung)
 #   - ssh/scp (bei Remote-Ziel)
 #   - python3 (für Versions-Anzeige im Auswahlmenü)
+#   - Bash 4 oder neuer (assoziative Arrays, mapfile); macOS bringt nur Bash 3.2 mit
+
+if [ -z "${BASH_VERSINFO:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+  echo "install-memory-system.sh braucht Bash 4 oder neuer (gefunden: ${BASH_VERSION:-unbekannt})." >&2
+  echo "Unter macOS: brew install bash, danach mit \"\$(brew --prefix)/bin/bash\" $0 … starten." >&2
+  exit 1
+fi
 
 set -euo pipefail
 
@@ -73,10 +80,12 @@ Ziele:
 
 Optionen:
   --dry-run              Vorschau ohne Änderungen
-  --update-plugin-only   Nur Plugin-Dateien und Registry aktualisieren; Memory-Daten, Embeddings und Provider-Config bleiben erhalten
+  --update-plugin-only   Plugin-Dateien und Registry aktualisieren; Reminder nur bei ausdrücklicher Modellwahl ändern
   --rollback             Letzten Snapshot wiederherstellen
   --accept-defaults      Keine Prompts; Recommended/Full-Experience-Defaults verwenden
   --non-interactive      Alias für --accept-defaults
+  --reminder-model MODE  jev, d1-2b, kev-4b, parser oder none (vorhandene Einstellung/Vorgabe)
+  --accept-lfm-licence   LFM-Lizenz für d1-2B ausdrücklich akzeptieren (auch PLUR1BUS_ACCEPT_LFM_LICENSE=1)
   --legacy-host-cron     Legacy-User-Crontab-Jobs für GC/KNOWLEDGE explizit einrichten
   -h, --help             Diese Hilfe anzeigen
 EOF
@@ -136,7 +145,7 @@ confirm() {
     [[ "$default" =~ ^[Yy]$ ]]
     return $?
   fi
-  read -rp "$prompt [y/n, default=$default]: " yn
+  read -rp "$prompt [y/n, default=$default]: " yn || return 1
   yn="${yn:-$default}"
   [[ "$yn" =~ ^[Yy]$ ]]
 }
@@ -157,7 +166,7 @@ prompt_choice() {
     return 0
   fi
   while true; do
-    read -rp "  $prompt_text [${default_val}] (${choices[*]}): " val
+    read -rp "  $prompt_text [${default_val}] (${choices[*]}): " val || return 1
     val="${val:-$default_val}"
     valid=0
     for choice in "${choices[@]}"; do
@@ -189,7 +198,7 @@ prompt_secret() {
     printf -v "$var_name" '%s' "$default_hint"
     return 0
   fi
-  read -rs val
+  read -rs val || return 1
   echo
   val="${val:-$default_hint}"
   printf -v "$var_name" '%s' "$val"
@@ -298,6 +307,250 @@ refresh_plugin_registry() {
   fi
 }
 
+# ─── Reminder-Erkennung ──────────────────────────────────────────────────────
+
+reminder_runtime_supported() {
+  # Das Artefaktverzeichnis stammt aus dem Quell-Plugin, die Plattformprüfung
+  # läuft auf dem Ziel (auch bei einer Installation per SSH).
+  local artifacts="$PLUGIN_SRC/lib/local-decision/artifacts.js"
+  [[ -f "$artifacts" ]] || return 1
+  {
+    cat "$artifacts"
+    printf '\nconsole.log(runtimeArtifact() ? "yes" : "no");\n'
+  } | run_target 'node --input-type=module -' 2>/dev/null | grep -Fxq yes
+}
+
+target_dotenv_has() {
+  local dotenv
+  printf -v dotenv '%q' "$TARGET_DIR/.env"
+  run_target "node -e '
+    const fs = require(\"node:fs\");
+    const name = process.argv[2];
+    const path = process.argv[1];
+    const stat = fs.statSync(path, {throwIfNoEntry: false});
+    if (!stat?.isFile() || stat.size > 1048576) process.exit(1);
+    const env = require(\"node:util\").parseEnv(fs.readFileSync(path, \"utf8\"));
+    process.exitCode = env[name]?.trim() ? 0 : 1;
+  ' $dotenv $1" </dev/null >/dev/null 2>&1
+}
+
+show_lfm_license() {
+  info "LFM Open License v1.0: Kommerzielle Nutzung nur unter 10 Mio. USD Jahresumsatz."
+  info "https://huggingface.co/LiquidAI/d1-2B-GGUF/blob/4a181094d1b6addfaa3a0956f78e7ab2aa406a0c/LICENSE"
+}
+
+select_reminder_model() {
+  local selection default_choice=4 recommendation="" key_available=0
+  local choices=(1 4)
+  if [[ -z "$REMINDER_MODEL" && ( "$NON_INTERACTIVE" == "1" || "$UPDATE_ONLY" == "1" ) ]]; then
+    REMINDER_MODEL=none
+  fi
+  if [[ "$DRY_RUN" == "1" ]]; then
+    case "$REMINDER_MODEL" in
+      "") dryrun "Würde nach dem Embedding die Reminder-Erkennung abfragen und die Auswahl anwenden." ;;
+      none) dryrun "Reminder-Erkennung: Plugin-Vorgabe oder vorhandene Einstellung beibehalten." ;;
+      jev|parser) dryrun "Würde die Reminder-Erkennung auf $REMINDER_MODEL einstellen." ;;
+      d1-2b|kev-4b)
+        if [[ "$REMINDER_MODEL" == "d1-2b" && "$ACCEPT_LFM_LICENSE" == "0" ]]; then
+          dryrun "d1-2b benötigt die Bestätigung der LFM-Lizenz."
+          show_lfm_license
+        fi
+        dryrun "Würde Plattform und freien Platz prüfen, den Gateway starten und $REMINDER_MODEL nach Selftest per Decision-CLI herunterladen und aktivieren."
+        ;;
+    esac
+    return 0
+  fi
+
+  if [[ -z "$REMINDER_MODEL" ]]; then
+    local quoted_config
+    printf -v quoted_config '%q' "$TARGET_CONFIG"
+    if run_target 'case ${TYPESAFE_API_KEY:-} in *[![:space:]]*) exit 0 ;; *) exit 1 ;; esac' 2>/dev/null || target_dotenv_has TYPESAFE_API_KEY ||
+      run_target "jq -e '(.plugins.entries[\"memory-lancedb-namespaced\"].config.reminders.jev // {}) as \$jev
+        | [.env.TYPESAFE_API_KEY, .env.vars.TYPESAFE_API_KEY,
+          (if (\$jev.baseUrl // \"\") == \"\" then \$jev.apiKey else null end)]
+        | any(.[]; type == \"object\" or (type == \"string\" and test(\"\\\\S\")))' $quoted_config >/dev/null" 2>/dev/null; then
+      key_available=1
+    fi
+    if reminder_runtime_supported; then
+      choices=(1 2 3 4)
+      default_choice=2
+    fi
+    [[ "$key_available" == "0" ]] || default_choice=1
+    step "Reminder-Erkennung"
+    info "Ein Decision-Modell erkennt Erinnerungsbitten in Nutzernachrichten."
+    [[ "$key_available" == "0" ]] || recommendation=" (empfohlen)"
+    info "  1) Jev (TypeSafe)$recommendation – schnell, Cloud, mit TypeSafe-Schlüssel."
+    if [[ "${#choices[@]}" == "4" ]]; then
+      recommendation=""
+      [[ "$key_available" == "1" ]] || recommendation=" (empfohlen ohne TypeSafe-Schlüssel)"
+      info "  2) LiquidAI d1-2B$recommendation – 1,1 GB, rund 10 s je Nachricht auf 6 CPU-Threads."
+      show_lfm_license
+      info "  3) Kev-4B – Apache-2.0, 3 GB, etwa fünfmal langsamer als d1-2B."
+    else
+      warn "Für das Ziel gibt es kein passendes llama.cpp-Paket. Lokale Modelle werden nicht angeboten."
+    fi
+    info "  4) Nur Zeitparser – keine Erkennung per Modell."
+    if ! prompt_choice selection "Reminder-Erkennung" "$default_choice" "${choices[@]}"; then
+      REMINDER_MODEL=none
+      return 0
+    fi
+    case "$selection" in
+      1) REMINDER_MODEL=jev ;;
+      2) REMINDER_MODEL=d1-2b ;;
+      3) REMINDER_MODEL=kev-4b ;;
+      4) REMINDER_MODEL=parser ;;
+    esac
+  fi
+
+  if [[ "$REMINDER_MODEL" == "jev" && "$NON_INTERACTIVE" == "0" && "$UPDATE_ONLY" == "0" ]]; then
+    info 'Eingabetaste übernimmt einen vorhandenen Jev-Schlüssel oder den Verweis auf TYPESAFE_API_KEY.'
+    prompt_secret REMINDER_API_KEY "TypeSafe API Key" || REMINDER_API_KEY=""
+  fi
+  if [[ "$REMINDER_MODEL" == "d1-2b" && "$ACCEPT_LFM_LICENSE" == "0" ]]; then
+    if [[ "$NON_INTERACTIVE" == "0" && "$UPDATE_ONLY" == "0" ]]; then
+      [[ -n "${selection:-}" ]] || show_lfm_license
+      if confirm "LFM Open License v1.0 für d1-2B ausdrücklich akzeptieren?" "n"; then
+        ACCEPT_LFM_LICENSE=1
+      fi
+    fi
+    if [[ "$ACCEPT_LFM_LICENSE" == "0" ]]; then
+      warn "d1-2B übersprungen (LFM-Lizenz nicht bestätigt). Für die Installation ohne Dialog: --accept-lfm-licence oder PLUR1BUS_ACCEPT_LFM_LICENSE=1."
+      REMINDER_STATUS=skipped
+    fi
+  fi
+}
+
+patch_reminder_settings() {
+  jq --arg model "$REMINDER_MODEL" --rawfile key <(printf '%s' "$REMINDER_API_KEY") '
+    if $model == "parser" then .decider = "parser"
+    elif $model == "jev" then
+      .decider = "auto"
+      | .jev |= (
+          (. // {})
+          | if (.baseUrl // "") != "" then del(.baseUrl, .model, .apiKey, .apiKeyEnv) else . end
+          | if $key == "${TYPESAFE_API_KEY}" then del(.apiKey) | .apiKeyEnv = "TYPESAFE_API_KEY"
+            elif ($key | test("\\S")) then del(.apiKeyEnv) | .apiKey = $key
+            elif (.apiKey // "") == "" and (.apiKeyEnv // "") == "" then .apiKeyEnv = "TYPESAFE_API_KEY"
+            else . end)
+    else . end'
+}
+
+update_reminder_settings() {
+  local quoted_config settings
+  printf -v quoted_config '%q' "$TARGET_CONFIG"
+  settings=$(run_target "jq -e '.plugins.entries[\"memory-lancedb-namespaced\"].config | objects' $quoted_config" 2>/dev/null |
+    jq '.reminders // {}' | patch_reminder_settings) || return 1
+  # Die neuen Einstellungen kommen über stdin, damit Schlüssel nicht in
+  # Argumentlisten stehen. Die Zieldatei bleibt bei einem Schreibfehler erhalten.
+  run_target "
+    config=$quoted_config
+    tmp=\$(mktemp \"\$config.tmp.XXXXXX\") || exit 1
+    trap 'rm -f \"\$tmp\"' EXIT
+    jq --slurpfile reminders /dev/stdin '
+      .plugins.entries[\"memory-lancedb-namespaced\"].config.reminders = \$reminders[0]
+    ' \"\$config\" > \"\$tmp\" && mv \"\$tmp\" \"\$config\"
+  " <<< "$settings" >/dev/null 2>&1
+}
+
+run_reminder_cli() {
+  local state args
+  printf -v state '%q' "$TARGET_DIR"
+  printf -v args ' %q' "$@"
+  # Ein URL-Override aus gateway.env darf das gewählte lokale Profil nicht umgehen.
+  run_target "cd $state && OPENCLAW_GATEWAY_URL= openclaw$args" </dev/null 2>/dev/null
+}
+
+reminder_cli_json() {
+  # OpenClaw kann vor dem JSON-Bericht Plugin-Startmeldungen ausgeben.
+  run_reminder_cli "$@" | sed -n '/^{/,$p'
+}
+
+check_reminder_cli_json() {
+  local filter="$1"
+  shift
+  reminder_cli_json "$@" | jq -e "$filter" >/dev/null 2>&1
+}
+
+reminder_gateway_matches_target() {
+  local config
+  printf -v config '%q' "$TARGET_CONFIG"
+  run_target 'test -z "${OPENCLAW_GATEWAY_URL:-}"' >/dev/null 2>&1 || return 1
+  if target_dotenv_has OPENCLAW_GATEWAY_URL; then return 1; fi
+  run_target "jq -e '(.gateway.mode // \"local\") == \"local\"
+    and ((.env.OPENCLAW_GATEWAY_URL // \"\") == \"\")
+    and ((.env.vars.OPENCLAW_GATEWAY_URL // \"\") == \"\")
+    and (has(\"\$include\") | not) and ((.gateway // {}) | has(\"\$include\") | not)' $config" >/dev/null 2>&1 || return 1
+  # Prüfe die vom CLI und Service tatsächlich aufgelösten Pfade. Erzwungene
+  # Pfade würden auch einen Gateway für ein anderes Profil passend erscheinen lassen.
+  reminder_cli_json gateway status --json --no-probe |
+    jq -e --arg config "$TARGET_CONFIG" --arg state "$TARGET_DIR" '
+      .config.cli.path == $config and .config.daemon.path == $config
+      and .service.loaded == true and .service.targetRole != "diagnostic-only" and .portCli == null
+      and (.service.command.environment.OPENCLAW_STATE_DIR // $state) == $state
+    ' >/dev/null 2>&1
+}
+
+reminder_setup_failed() {
+  REMINDER_STATUS=failed
+  warn "Reminder-Erkennung: $1"
+  warn 'Nachholen im Dashboard auf der Karte „Reminder-Erkennung“ oder per CLI für dieselbe OpenClaw-Instanz:'
+  local accept=""
+  if [[ "$REMINDER_MODEL" == "d1-2b" ]]; then
+    accept=" --accept-license"
+    info "--accept-license nur verwenden, wenn du die LFM-Lizenz akzeptierst."
+  fi
+  info "  openclaw plur1bus decision download --model $REMINDER_MODEL$accept --wait"
+  info "  openclaw plur1bus decision switch --mode local --model $REMINDER_MODEL"
+}
+
+prepare_local_reminder_model() {
+  local min_bytes=1300000000 required="1,3 GB" quoted_state free_bytes
+  local license=(--accept-license)
+  if [[ "$REMINDER_MODEL" == "kev-4b" ]]; then
+    min_bytes=3200000000
+    required="3,2 GB"
+    license=()
+  fi
+  if ! reminder_runtime_supported; then
+    reminder_setup_failed "Für das Ziel gibt es kein passendes llama.cpp-Paket."
+    return 0
+  fi
+  printf -v quoted_state '%q' "$TARGET_DIR"
+  free_bytes=$(run_target "node -e 'const fs = require(\"node:fs\").statfsSync(process.argv[1], {bigint: true}); console.log(String(fs.bavail * fs.bsize));' $quoted_state" 2>/dev/null) || free_bytes=""
+  if [[ ! "$free_bytes" =~ ^[0-9]+$ ]] || (( free_bytes < min_bytes )); then
+    reminder_setup_failed "Im OpenClaw-Zustandsverzeichnis sind $required freier Platz nötig. Nicht genug freier Platz ermittelt."
+    return 0
+  fi
+  if ! reminder_gateway_matches_target; then
+    reminder_setup_failed "Die Gateway-Konfiguration für dieses Ziel konnte nicht bestätigt werden. Wähle die passende OpenClaw-Instanz."
+    return 0
+  fi
+  if ! check_reminder_cli_json '.schema == "plur1bus.selftest/1" and .ok == true' plur1bus selftest --json --state-dir "$TARGET_DIR"; then
+    reminder_setup_failed "PLUR1BUS Selftest fehlgeschlagen. Prüfe den Plugin-Status."
+    return 0
+  fi
+  if ! run_reminder_cli gateway restart >/dev/null; then
+    reminder_setup_failed "Gateway konnte nicht neu gestartet werden. Starte ihn vor dem Nachholen."
+    return 0
+  fi
+  REMINDER_GATEWAY_RESTARTED=1
+  if ! check_reminder_cli_json ".supported == true and .writable == true and any(.models[]?; .id == \"$REMINDER_MODEL\")" plur1bus decision status; then
+    reminder_setup_failed "Decision-Status nicht verfügbar. Prüfe den laufenden Gateway und seine Schreibrechte."
+    return 0
+  fi
+  info "Lade $REMINDER_MODEL über den Gateway und warte auf die Modellprüfung."
+  if ! check_reminder_cli_json '.ok == true' plur1bus decision download --model "$REMINDER_MODEL" "${license[@]}" --wait; then
+    reminder_setup_failed "Download fehlgeschlagen."
+    return 0
+  fi
+  if ! check_reminder_cli_json '.ok == true' plur1bus decision switch --mode local --model "$REMINDER_MODEL"; then
+    reminder_setup_failed "Umschalten fehlgeschlagen."
+    return 0
+  fi
+  REMINDER_STATUS=configured
+  ok "Reminder-Erkennung mit $REMINDER_MODEL aktiviert."
+}
+
 # ─── Argument-Parsing ─────────────────────────────────────────────────────────
 
 DRY_RUN=0
@@ -305,20 +558,37 @@ UPDATE_ONLY=0
 ROLLBACK=0
 LEGACY_HOST_CRON=0
 NON_INTERACTIVE=0
+REMINDER_MODEL=""
+REMINDER_STATUS=default
+REMINDER_GATEWAY_RESTARTED=0
+REMINDER_API_KEY=""
+ACCEPT_LFM_LICENSE=0
+[[ "${PLUR1BUS_ACCEPT_LFM_LICENSE:-0}" != "1" ]] || ACCEPT_LFM_LICENSE=1
 TARGET=""
 
-for arg in "$@"; do
-  case "$arg" in
+while (($#)); do
+  case "$1" in
     -h|--help)          usage; exit 0 ;;
     --dry-run)            DRY_RUN=1 ;;
     --update-plugin-only) UPDATE_ONLY=1 ;;
     --rollback)           ROLLBACK=1 ;;
     --accept-defaults|--non-interactive) NON_INTERACTIVE=1 ;;
     --legacy-host-cron)    LEGACY_HOST_CRON=1 ;;
-    --*)                  error "Unbekannte Option: $arg"; usage; exit 2 ;;
-    *) TARGET="$arg" ;;
+    --accept-lfm-licence)  ACCEPT_LFM_LICENSE=1 ;;
+    --reminder-model)
+      case "${2:-}" in
+        jev|d1-2b|kev-4b|parser|none) REMINDER_MODEL="$2"; shift ;;
+        *) error "--reminder-model erwartet jev, d1-2b, kev-4b, parser oder none."; exit 2 ;;
+      esac ;;
+    --*)                  error "Unbekannte Option: $1"; usage; exit 2 ;;
+    *) TARGET="$1" ;;
   esac
+  shift
 done
+
+if [[ "$UPDATE_ONLY" == "1" ]]; then
+  NON_INTERACTIVE=1
+fi
 
 # ─── Auto-Erkennung lokaler OpenClaw-Instanzen ────────────────────────────────
 
@@ -364,8 +634,8 @@ if [[ -z "$TARGET" ]]; then
     echo -e "${BOLD}Gefundene OpenClaw-Installation:${RESET}"
     echo "  ${FOUND_INSTALLS[0]}"
     echo
-    if [[ "$NON_INTERACTIVE" == "1" ]]; then
-      info "Non-interactive: verwende gefundene Installation ${FOUND_INSTALLS[0]}"
+    if [[ "$NON_INTERACTIVE" == "1" || "$DRY_RUN" == "1" ]]; then
+      info "Verwende gefundene Installation ${FOUND_INSTALLS[0]}"
       TARGET="${FOUND_INSTALLS[0]}"
     else
       read -rp "Diese Installation verwenden? [Y/n]: " yn
@@ -393,9 +663,9 @@ except: print('?')
     done
     echo "  [m] Pfad manuell eingeben"
     echo
-    if [[ "$NON_INTERACTIVE" == "1" ]]; then
+    if [[ "$NON_INTERACTIVE" == "1" || "$DRY_RUN" == "1" ]]; then
       TARGET="${FOUND_INSTALLS[0]}"
-      info "Non-interactive: verwende erste gefundene Installation $TARGET"
+      info "Verwende erste gefundene Installation $TARGET"
     else
       while true; do
         read -rp "Auswahl [1-${#FOUND_INSTALLS[@]}]: " sel
@@ -430,6 +700,8 @@ else
   TARGET_DIR="$(realpath -m "$TARGET" 2>/dev/null || echo "$TARGET")"
 fi
 
+TARGET_CONFIG="$TARGET_DIR/openclaw.json"
+
 # ─── Header ───────────────────────────────────────────────────────────────────
 
 echo -e "\n${BOLD}╔══════════════════════════════════════════════════════════╗${RESET}"
@@ -443,7 +715,7 @@ else
   info "Ziel:    $TARGET_DIR (lokal)"
 fi
 [[ "$DRY_RUN" == "1" ]] && warn "DRY-RUN-Modus — keine Änderungen werden vorgenommen."
-[[ "$UPDATE_ONLY" == "1" ]] && warn "UPDATE-PLUGIN-ONLY-Modus — nur Plugin-Dateien werden aktualisiert."
+[[ "$UPDATE_ONLY" == "1" ]] && info "UPDATE-PLUGIN-ONLY-Modus — Reminder-Änderungen nur bei ausdrücklicher Modellwahl."
 [[ "$ROLLBACK" == "1" ]] && warn "ROLLBACK-Modus — stellt letzten Snapshot wieder her."
 [[ "$LEGACY_HOST_CRON" == "1" ]] && warn "LEGACY-HOST-CRON-Modus — User-Crontab-Jobs werden explizit eingerichtet."
 echo
@@ -527,15 +799,31 @@ if [[ "$UPDATE_ONLY" == "1" ]]; then
     ok "Plugin aktualisiert: $EXTENSIONS_DIR/memory-lancedb-namespaced/"
   fi
   refresh_plugin_registry
+  if [[ -n "$REMINDER_MODEL" ]]; then
+    select_reminder_model
+    if [[ "$DRY_RUN" == "0" && "$REMINDER_STATUS" != "skipped" ]]; then
+      case "$REMINDER_MODEL" in
+        jev|parser)
+          if update_reminder_settings; then
+            ok "Reminder-Erkennung auf $REMINDER_MODEL eingestellt."
+          else
+            warn 'Reminder-Einstellungen konnten nicht geschrieben werden. Prüfe openclaw.json oder nutze die Dashboard-Karte „Reminder-Erkennung“.'
+          fi ;;
+        d1-2b|kev-4b) prepare_local_reminder_model ;;
+      esac
+    fi
+  fi
 
   echo
   echo -e "${BOLD}Plugin-Update abgeschlossen.${RESET}"
   echo
-  echo "  Gateway neu starten:"
-  if [[ "$IS_REMOTE" == "1" ]]; then
-    echo "    ssh $SSH_HOST 'systemctl --user restart openclaw-gateway.service'"
-  else
-    echo "    systemctl --user restart openclaw-gateway.service"
+  if [[ "$REMINDER_GATEWAY_RESTARTED" == "0" ]]; then
+    echo "  Gateway neu starten:"
+    if [[ "$IS_REMOTE" == "1" ]]; then
+      echo "    ssh $SSH_HOST 'systemctl --user restart openclaw-gateway.service'"
+    else
+      echo "    systemctl --user restart openclaw-gateway.service"
+    fi
   fi
   echo
   exit 0
@@ -579,7 +867,6 @@ if [[ "$IS_REMOTE" == "1" ]]; then
 fi
 
 # Ziel-openclaw.json vorhanden?
-TARGET_CONFIG="$TARGET_DIR/openclaw.json"
 if ! run_target "test -f '$TARGET_CONFIG'" 2>/dev/null; then
   error "Keine openclaw.json gefunden unter $TARGET_CONFIG"
   error "Ist das ein gültiges OpenClaw-Verzeichnis?"
@@ -649,16 +936,16 @@ DEFAULT_CHAT_FALLBACK=$(run_target "jq -r '.agents.defaults.model.fallbacks[0] /
 INSTALL_LOG_CONTENT=$(read_target_file "$INSTALL_LOG_PATH" || true)
 
 FEATURE_PLAN_INPUT=$(jq -n \
-  --argjson existing "$EXISTING_PLUGIN_ENTRY" \
+  --slurpfile existing <(printf '%s' "$EXISTING_PLUGIN_ENTRY") \
   --arg log "$INSTALL_LOG_CONTENT" \
-  '{
+  '($existing[0]) as $existing | {
     existingPluginEntry: (if $existing == null then null else $existing end),
     existingPluginConfig: (if $existing == null then null else ($existing.config // {}) end),
     proposedPluginConfig: (if $existing == null then {} else ($existing.config // {}) end),
     installLogContent: $log,
     mode: "preserve"
   }')
-FEATURE_UPDATE_PLAN=$(PLUR1BUS_INSTALLER_INPUT="$FEATURE_PLAN_INPUT" node "$INSTALLER_CONFIG_HELPER" feature-plan)
+FEATURE_UPDATE_PLAN=$(node "$INSTALLER_CONFIG_HELPER" feature-plan --stdin <<< "$FEATURE_PLAN_INPUT")
 eval "$(printf '%s' "$FEATURE_UPDATE_PLAN" | jq -r '@sh "FEATURE_UPDATE_IS_UPDATE=\(.isUpdate) DETECTED_BY_CONFIG=\(.detectedBy.config) DETECTED_BY_LOG=\(.detectedBy.log) NEW_FEATURE_COUNT=\(.newlyActivated | length) PRESERVED_DISABLED_COUNT=\(.preservedDisabled | length)"')"
 
 if [[ "$FEATURE_UPDATE_IS_UPDATE" == "true" ]]; then
@@ -860,7 +1147,11 @@ case "$EMBEDDING_PROVIDER_MODE" in
     prompt_input EMBEDDING_DIMENSIONS "Embedding-Dimension (muss zur DB passen)" "$EMBEDDING_DIMENSIONS"
     ;;
 esac
+fi
 
+select_reminder_model
+
+if [[ "$KEEP_EXISTING_MEMORY_CONFIG" != "1" ]]; then
 echo ""
 info "Reranker-Auswahl:"
 info "  1) Local BGE reranker-v2-m3 — empfohlen: frei, mehrsprachig, Apache 2.0, verifizierter ~570-MB-ONNX-Download."
@@ -1058,7 +1349,7 @@ fi
 
 # ─── Schritt 3b: Feature-Cron-Plan (Vorschau) ─────────────────────────────────
 # Nur advisory: der Gateway läuft an dieser Stelle noch mit der alten Config
-# (Neustart folgt erst in Schritt 10), daher hier ausschließlich --dry-run.
+# (ein Neustart folgt frühestens nach der Registry-Aktualisierung), daher nur --dry-run.
 # setup-feature-crons.mjs selbst ist best-effort (exit 0 immer) — schlägt
 # also nie den Installer fehl, egal ob openclaw/Gateway erreichbar sind.
 
@@ -1178,7 +1469,9 @@ else
       ;;
     new)
       prompt_input OBSIDIAN_VAULT_PATH "Pfad fuer den neuen Vault" "$HOME/Documents/PLUR1BUS"
-      if [[ -n "$OBSIDIAN_VAULT_PATH" ]]; then
+      if [[ "$DRY_RUN" == "1" ]]; then
+        dryrun "Würde Vault anlegen: $OBSIDIAN_VAULT_PATH"
+      elif [[ -n "$OBSIDIAN_VAULT_PATH" ]]; then
         mkdir -p "$OBSIDIAN_VAULT_PATH/.obsidian"
         if [[ ! -f "$OBSIDIAN_VAULT_PATH/.obsidian/app.json" ]]; then
           printf '{\n  "attachmentFolderPath": "attachments"\n}\n' \
@@ -1309,28 +1602,38 @@ else
     }')
 fi
 
-PLUGIN_POLICY_INPUT=$(jq -n \
-  --argjson pluginEntry "$PLUGIN_CONFIG" \
-  --arg mode "$FEATURE_POLICY_MODE" \
-  '{pluginEntry: $pluginEntry, mode: $mode}')
-PLUGIN_CONFIG=$(PLUR1BUS_INSTALLER_INPUT="$PLUGIN_POLICY_INPUT" node "$INSTALLER_CONFIG_HELPER" complete-plugin-entry)
+PLUGIN_POLICY_INPUT=$(jq --arg mode "$FEATURE_POLICY_MODE" '{pluginEntry: ., mode: $mode}' <<< "$PLUGIN_CONFIG")
+PLUGIN_CONFIG=$(node "$INSTALLER_CONFIG_HELPER" complete-plugin-entry --stdin <<< "$PLUGIN_POLICY_INPUT")
+# Bei einer Neukonfiguration der Embeddings gelten die bisherigen Reminder-
+# Einstellungen weiter. Eine lokale Modellwahl schreibt erst der Gateway.
+EXISTING_REMINDERS=$(jq '.config.reminders // null' <<< "$EXISTING_PLUGIN_ENTRY")
+if [[ "$EXISTING_REMINDERS" != "null" ]]; then
+  PLUGIN_CONFIG=$(jq --slurpfile old <(printf '%s' "$EXISTING_REMINDERS") \
+    '.config.reminders = ((.config.reminders // {}) * $old[0])' <<< "$PLUGIN_CONFIG")
+fi
+if [[ "$DRY_RUN" == "0" && ( "$REMINDER_MODEL" == "jev" || "$REMINDER_MODEL" == "parser" ) ]]; then
+  REMINDER_CONFIG=$(jq '.config.reminders // {}' <<< "$PLUGIN_CONFIG" | patch_reminder_settings)
+  PLUGIN_CONFIG=$(jq --slurpfile reminders <(printf '%s' "$REMINDER_CONFIG") \
+    '.config.reminders = $reminders[0]' <<< "$PLUGIN_CONFIG")
+  REMINDER_STATUS=configured
+fi
 eval "$(printf '%s' "$PLUGIN_CONFIG" | jq -r '@sh "FINAL_MERGING_ENABLED=\(.config.merging.enabled // false)"')"
 
 FINAL_FEATURE_PLAN_INPUT=$(jq -n \
-  --argjson existing "$EXISTING_PLUGIN_ENTRY" \
-  --argjson pluginEntry "$PLUGIN_CONFIG" \
+  --slurpfile existing <(printf '%s' "$EXISTING_PLUGIN_ENTRY") \
+  --slurpfile pluginEntry <(printf '%s' "$PLUGIN_CONFIG") \
   --arg log "$INSTALL_LOG_CONTENT" \
   --arg mode "$FEATURE_POLICY_MODE" \
-  '{
+  '($existing[0]) as $existing | {
     existingPluginEntry: (if $existing == null then null else $existing end),
     existingPluginConfig: (if $existing == null then {} else ($existing.config // {}) end),
-    proposedPluginConfig: ($pluginEntry.config // {}),
+    proposedPluginConfig: ($pluginEntry[0].config // {}),
     installLogContent: $log,
     mode: $mode
   }')
-FEATURE_UPDATE_PLAN=$(PLUR1BUS_INSTALLER_INPUT="$FINAL_FEATURE_PLAN_INPUT" node "$INSTALLER_CONFIG_HELPER" feature-plan)
+FEATURE_UPDATE_PLAN=$(node "$INSTALLER_CONFIG_HELPER" feature-plan --stdin <<< "$FINAL_FEATURE_PLAN_INPUT")
 
-# jq-Patch-Script (wird remote oder lokal ausgeführt)
+# Lokaler jq-Patch mit dem fertigen Plugin-Eintrag als Objekt
 JQ_PATCH=$(cat <<'JQEOF'
 # Plugin-Entry + Allow-Eintrag + Slots
 .plugins.allow = ((.plugins.allow // []) | if index("memory-lancedb-namespaced") then . else . + ["memory-lancedb-namespaced"] end)
@@ -1346,7 +1649,7 @@ if [[ "$DRY_RUN" == "1" ]]; then
   dryrun "  - kein Backend-Wechsel: bestehende Legacy-Backends bleiben unverändert"
   dryrun "  - hooks.allowConversationAccess=true wird verbindlich sichergestellt; sonstige explizite Hooks bleiben erhalten"
   if [[ "$KEEP_EXISTING_MEMORY_CONFIG" == "1" ]]; then
-    dryrun "  - plugins.entries.memory-lancedb-namespaced bleibt inhaltlich erhalten"
+    dryrun "  - bestehende Memory-Provider- und Embedding-Einstellungen übernehmen"
   else
     dryrun "  - plugins.entries.memory-lancedb-namespaced wird aus User-Auswahl neu geschrieben"
   fi
@@ -1377,8 +1680,8 @@ NODEOF
   else
     # Lokal: via jq
     TMPFILE=$(mktemp)
-    jq --argjson plugin_config "$PLUGIN_CONFIG" \
-      "$JQ_PATCH" \
+    jq --slurpfile plugin_entries <(printf '%s' "$PLUGIN_CONFIG") \
+      "\$plugin_entries[0] as \$plugin_config | $JQ_PATCH" \
       "$TARGET_CONFIG" > "$TMPFILE" && mv "$TMPFILE" "$TARGET_CONFIG"
   fi
   ok "openclaw.json gepatcht"
@@ -1894,6 +2197,11 @@ ensure_openclaw_cron_job \
 
 step "Schritt 10: OpenClaw Plugin-Registry aktualisieren"
 refresh_plugin_registry
+if [[ "$DRY_RUN" == "0" && "$REMINDER_STATUS" != "skipped" ]]; then
+  case "$REMINDER_MODEL" in
+    d1-2b|kev-4b) prepare_local_reminder_model ;;
+  esac
+fi
 
 # ─── Schritt 11: Abschluss ────────────────────────────────────────────────────
 
@@ -1908,9 +2216,16 @@ if [[ "$DRY_RUN" == "1" ]]; then
   exit 0
 fi
 
+case "$REMINDER_STATUS" in
+  configured) REMINDER_SUMMARY="$REMINDER_MODEL" ;;
+  failed|skipped) REMINDER_SUMMARY="$REMINDER_MODEL ausstehend. Öffne im Dashboard die Karte „Reminder-Erkennung“." ;;
+  *) REMINDER_SUMMARY="Automatisch (Plugin-Vorgabe) oder vorhandene Einstellung" ;;
+esac
+
 if [[ "$NON_INTERACTIVE" == "1" ]]; then
   NOTICE_PATH="$TARGET_DIR/state/plur1bus-pending-notice.json"
   NOTICE_TEXT=$'+++ PLUR1BUS — Make your agent yours! +++\n\nPlease complete the installation by running:\n\n/plur1bus start'
+  NOTICE_TEXT+=$'\n\nReminder-Erkennung: '"$REMINDER_SUMMARY"
   NOTICE_JSON=$(NOTICE_TEXT="$NOTICE_TEXT" node -e 'console.log(JSON.stringify({ kind: "plur1bus_start_notice", text: process.env.NOTICE_TEXT, createdAt: new Date().toISOString(), ttlMs: 604800000 }, null, 2))')
   run_target "mkdir -p '$TARGET_DIR/state'"
   write_target_file "$NOTICE_PATH" "$NOTICE_JSON"
@@ -1920,34 +2235,41 @@ fi
 PACKAGE_VERSION=$(node -e "try { console.log(JSON.parse(require('fs').readFileSync('$SOURCE_DIR/package.json', 'utf8')).version || '') } catch { console.log('') }")
 INSTALL_MODE="install"
 [[ "$FEATURE_UPDATE_IS_UPDATE" == "true" ]] && INSTALL_MODE="update"
-EXISTING_PLUGIN_CONFIG_JSON=$(jq -cn --argjson existing "$EXISTING_PLUGIN_ENTRY" 'if $existing == null then {} else ($existing.config // {}) end')
 INSTALL_EVENT_INPUT=$(jq -n \
   --arg packageVersion "$PACKAGE_VERSION" \
   --arg installMode "$INSTALL_MODE" \
   --arg featureMode "$FEATURE_POLICY_MODE" \
-  --argjson pluginConfig "$PLUGIN_CONFIG" \
-  --argjson featurePlan "$FEATURE_UPDATE_PLAN" \
-  --argjson beforeConfig "$EXISTING_PLUGIN_CONFIG_JSON" \
+  --arg reminderChoice "$REMINDER_MODEL" \
+  --arg reminderStatus "$REMINDER_STATUS" \
+  --slurpfile after <(jq '(.config // {}) | del(.reminders.jev.apiKey)' <<< "$PLUGIN_CONFIG") \
+  --slurpfile before <(jq '(.config // {}) | del(.reminders.jev.apiKey)' <<< "$EXISTING_PLUGIN_ENTRY") \
+  --argjson detectedBy "$(jq '.detectedBy' <<< "$FEATURE_UPDATE_PLAN")" \
   '{
     packageVersion: $packageVersion,
     installMode: $installMode,
     featureMode: $featureMode,
-    detectedBy: $featurePlan.detectedBy,
-    beforeConfig: $beforeConfig,
-    afterConfig: ($pluginConfig.config // {})
+    reminderModel: {choice: $reminderChoice, status: $reminderStatus},
+    detectedBy: $detectedBy,
+    beforeConfig: $before[0],
+    afterConfig: $after[0]
   }')
-INSTALL_EVENT=$(PLUR1BUS_INSTALLER_INPUT="$INSTALL_EVENT_INPUT" node "$INSTALLER_CONFIG_HELPER" install-event | jq -c .)
+INSTALL_EVENT=$(node "$INSTALLER_CONFIG_HELPER" install-event --stdin <<< "$INSTALL_EVENT_INPUT" | jq -c .)
 run_target "mkdir -p '$TARGET_DIR/state'"
 append_target_file "$INSTALL_LOG_PATH" "$INSTALL_EVENT"
 ok "PLUR1BUS Install-Log aktualisiert: $INSTALL_LOG_PATH"
+info "Reminder-Erkennung: $REMINDER_SUMMARY"
 
 echo -e "${BOLD}Nächste Schritte:${RESET}"
 echo
-echo "  1. Gateway neu starten:"
-if [[ "$IS_REMOTE" == "1" ]]; then
-  echo "     ssh $SSH_HOST 'systemctl --user restart openclaw-gateway.service'"
+if [[ "$REMINDER_GATEWAY_RESTARTED" == "1" ]]; then
+  echo "  1. Gateway wurde neu gestartet."
 else
-  echo "     systemctl --user restart openclaw-gateway.service"
+  echo "  1. Gateway neu starten:"
+  if [[ "$IS_REMOTE" == "1" ]]; then
+    echo "     ssh $SSH_HOST 'systemctl --user restart openclaw-gateway.service'"
+  else
+    echo "     systemctl --user restart openclaw-gateway.service"
+  fi
 fi
 echo
 echo "  2. Plugin-Status prüfen:"

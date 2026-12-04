@@ -39,3 +39,19 @@ test("explicit licence, progress, durable readiness and scoped removal", async t
   assert.equal(restored.status("d1-2b").state, "missing");
   assert.equal(await readFile(join(stateRoot, "keep"), "utf8"), "fixture");
 });
+
+test("an idle timeout is persisted and releases the download slot", async t => {
+  const stateRoot = await mkdtemp(join(tmpdir(), "decision-preparation-"));
+  t.after(() => rm(stateRoot, { recursive: true, force: true }));
+  const deps = {
+    stateRoot,
+    runtime: { file: "server.tar.gz", size: 2, sha256: "fixture" },
+    download: async () => { throw Object.assign(new Error("idle"), { code: "download_idle_timeout" }); },
+  };
+  const prep = createDecisionPreparation(deps);
+  await (await prep.download("d1-2b", true)).done;
+  const snapshot = createDecisionPreparation(deps).status("d1-2b");
+  assert.equal(snapshot.state, "failed");
+  assert.equal(snapshot.errorCode, "download_idle_timeout");
+  await (await prep.download("kev-4b")).done;
+});

@@ -32,7 +32,7 @@ import { registerOpenClawMemoryEmbeddingProviders } from "../../lib/providers/op
 import { isBackgroundTurn, shouldSkipAutoRecallForInternalTurn } from "../../lib/runtime-scheduler.js";
 import { withLlmCallContext } from "../../lib/llm-result-cache.js";
 import { completePendingReplyOutcomes, lastMessageText, recordAgentReplyForOutcome, sessionKeyFrom } from "../../lib/reply-outcome-tracking.js";
-import { registerTurnRouteHooks } from "./register-turn-route.js";
+import { createGroupAddressFacts, registerGroupAddressObserver, registerTurnRouteHooks } from "./register-turn-route.js";
 import { registerMaintenanceHook } from "./register-maintenance-hook.js";
 import { registerRecallHook } from "./register-recall-hook.js";
 import { agentContextFromCommand } from "./turn-principal.js";
@@ -575,6 +575,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
   // Auto-Capture: Speichere User-Nachrichten automatisch
   // ========================================================================
 
+  const groupAddressFacts = autoCapture ? createGroupAddressFacts() : null;
   if (autoCapture) {
     host.logger.info(`memory-lancedb-namespaced: enabling autoCapture`);
 
@@ -591,6 +592,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
         try {
           return await captureTurn(event, hookCtx, {
             ...opts,
+            groupAddressFacts: groupAddressFacts.forSession(hookCtx?.sessionKey || event?.sessionKey),
             reminderRuntime: reminderDecisionRuntime?.forCapture(),
             provedUserPrincipal: opts.provedUserPrincipal ?? provedTurnPrincipals.userPrincipalFor(event, hookCtx),
             onReminderSaved: reminderDelivery.onSaved,
@@ -678,7 +680,9 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
   }
 
   if (getMemoryTurnRoutes) {
-    registerTurnRouteHooks({ api, host, autoRecall, getMemoryTurnRoutes, turnRouteState });
+    registerTurnRouteHooks({ api, host, autoRecall, getMemoryTurnRoutes, turnRouteState, observeGroupAddress: groupAddressFacts?.observe });
+  } else if (groupAddressFacts) {
+    registerGroupAddressObserver(api, groupAddressFacts.observe);
   }
   if (autoRecall) {
     registerRecallHook({

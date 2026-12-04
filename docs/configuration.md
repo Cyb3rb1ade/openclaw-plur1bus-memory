@@ -279,11 +279,24 @@ für CLI und Webchat). Derselbe Chat ist die ganze Gruppe bzw. der ganze DM.
 | `contextWeighting.weights.otherGroup` | `number` | `0.5` | Erinnerung aus einer anderen Gruppe. |
 | `contextWeighting.weights.unknown` | `number` | `0.5` | Herkunft unbekannt. |
 | `contextWeighting.weights.foreignDirect` | `number` | `0.35` | DM-Erinnerung in einer Gruppe oder einem anderen DM. |
+| `contextWeighting.unaddressedGroup` | `number` (0–1) | `0.8` | Zusätzlicher Faktor für Gruppenbeiträge ohne Ansprache. Mit `1` entfällt dieser Faktor. |
 | `contextWeighting.maxForeignPerBlock` | `integer` (0–100) | `5` | Höchstens so viele fremde Erinnerungen je Block. |
 | `contextWeighting.owners` | `{agentId: string[]}` | – | Besitzer je Agent (`telegram:<id>`); ohne Eintrag die Allowlist des Kanal-Kontos, wenn sie genau eine Person nennt. Im DM mit dem Besitzer (bewiesener Absender) zählt Altbestand ohne `sessionKey` als derselbe Chat. |
 | `contextWeighting.classifier.enabled` | `boolean` | `true` | Hintergrund-Einstufung eingereihter fremder Erinnerungen per LLM (Route von `criticalPush`, sonst `merging`). |
 | `contextWeighting.classifier.intervalMs` | `number` | `120000` | Abstand der Läufe (mindestens 30 s). |
 | `contextWeighting.classifier.batchSize` | `integer` (1–50) | `20` | Erinnerungen je LLM-Aufruf. |
+
+Capture speichert Gruppenbeiträge auch ohne Ansprache. Als Ansprache gelten
+eine vom Host gemeldete Erwähnung, der Bot-Username (auch in einem Befehl),
+der Agentenname als eigenes Wort oder eine nachweisbare Antwort auf den
+Agenten. Beantwortet der Agent die eingehende Nachricht im selben Lauf,
+zählt sie ebenfalls als angesprochen. Seine eigenen Antworten und Zeilen
+ohne Einstufung erhalten den Zusatzfaktor 1. Der Faktor multipliziert das
+Herkunftsgewicht. Gruppenwissen ohne Ansprache erhält im Direktchat bei
+Standardwerten `0.85 × 0.8 = 0.68`. CRR und Semantic Lens haben keine
+vergleichbaren Relevanzwerte und besetzen ihre begrenzten Plätze zuerst mit
+Treffern ohne diese Abwertung. Dreaming, Skill-Mining, Konsolidierung und
+Wissensförderung verwenden das Merkmal nicht.
 
 Vertraulich (`confidential`) sind Gesundheit, Finanzen, Beziehung/Intimes,
 Familienkonflikte, Adressen/Zugangsdaten und Rechtliches; `personal` ist harmlos
@@ -1565,6 +1578,38 @@ Servers. Das Decision-Modell erhält den Nachrichtentext und begrenzte Ausschnit
 Nutzer- und Assistant-Nachricht. Zur Deduplizierung speichert das Plugin je Agent
 bis zu 2.000 Nachrichten-Hashes für höchstens 30 Tage.
 
+### Auswahl im Bash-Installer
+
+Nach der Embedding-Wahl bietet `scripts/install-memory-system.sh` vier Optionen
+für die Reminder-Erkennung an.
+Mit einem vorhandenen TypeSafe-Schlüssel ist Jev die Vorgabe. Die Eingabetaste
+übernimmt den hinterlegten Schlüssel oder einen Verweis auf `TYPESAFE_API_KEY`.
+Beim Verweis muss die Variable dem Gateway zur Verfügung stehen, etwa in der
+`.env` im OpenClaw-Zustandsverzeichnis. Einen eingegebenen Schlüssel speichert
+der Installer in `reminders.jev.apiKey`. Jev setzt den Modus auf
+`auto`. Eine bisherige eigene Jev-Adresse samt zugehörigem Modell und Zugangsdaten
+wird bei dieser Wahl durch den TypeSafe-Zugang ersetzt.
+
+Ohne TypeSafe-Schlüssel ist d1-2B die Vorgabe, sofern es für das Ziel ein passendes
+llama.cpp-Paket gibt. Der Download beginnt erst nach ausdrücklicher Annahme der
+LFM-Lizenz. Auf anderen Plattformen steht der Zeitparser zur Wahl.
+
+Mit `--non-interactive` oder `--accept-defaults` gilt ohne Modellwahl die
+Plugin-Vorgabe `auto` bei einer Neuinstallation. Bei einer bestehenden Installation
+bleibt die konfigurierte Auswahl erhalten. Die Option
+`--reminder-model jev|d1-2b|kev-4b|parser|none` wählt den Modus ausdrücklich.
+`none` übernimmt die bisherige Einstellung oder die Plugin-Vorgabe. Bei d1-2B
+bestätigt `--accept-lfm-licence` oder `PLUR1BUS_ACCEPT_LFM_LICENSE=1` die Lizenz
+auch ohne Dialog. `--update-plugin-only` fragt nichts und übernimmt ohne
+Modellwahl die vorhandene Konfiguration. `--dry-run` zeigt den Plan.
+
+Für ein lokales Modell prüft der Installer im OpenClaw-Zustandsverzeichnis
+1,3 GB beziehungsweise 3,2 GB freien Platz. Wähle dafür auf dem Zielhost
+vorher das OpenClaw-Profil des Gateway-Dienstes. Nach Selftest und Neustart
+lädt und aktiviert der Installer das Modell über diesen Gateway. Bei einem Fehler
+bleibt das Plugin installiert. Über die Karte **Reminder-Erkennung** oder die
+unten genannten CLI-Befehle lässt sich die Einrichtung nachholen.
+
 ### Lokales Decision-Modell
 
 Öffne im PLUR1BUS-Dashboard die Karte **Reminder-Erkennung**. Wähle beim
@@ -1589,7 +1634,15 @@ passende llama.cpp-Archiv (b12971) von GitHub. Rechne zusätzlich mit bis zu
 Bibliotheken. Beide Downloads müssen exakt zur fest hinterlegten Größe und
 SHA-256-Prüfsumme passen. Das Plugin prüft die Archiveinträge, entpackt mit
 dem Systemprogramm `tar` und startet `llama-server` auf `127.0.0.1` aus
-`<baseDbPath>/_local-decision/`. Abgebrochene Downloads lassen sich
+`<baseDbPath>/_local-decision/`. Bei jedem Start erzeugt das Plugin einen
+neuen Bearer-Schlüssel und speichert ihn mit Modus `0600` im privaten
+Modellverzeichnis. Beim Stopp wird die Schlüsseldatei gelöscht. Web-Oberfläche
+und Slot-Anzeige sind deaktiviert. Der Endpunkt steht nach der Statusprüfung
+und einer erfolgreichen Modellabfrage mit Schlüssel zur Verfügung.
+
+Die Dateiüberprüfung und das Entpacken haben bis zu zehn Minuten Zeit.
+Danach bleiben dem Server 60 Sekunden für den Start. Downloads brechen ab,
+wenn Antwort-Header oder weitere Daten 60 Sekunden ausbleiben. Sie lassen sich
 fortsetzen, sofern der Downloadserver HTTP-Range unterstützt. Die
 Modellprüfung läuft nach der Antwort des Agenten und verarbeitet Nachrichten
 eines Zugs nacheinander. Bei Start- oder Anfragefehlern greift der Zeitparser.

@@ -5,8 +5,8 @@ automatically captures messages into a per-agent LanceDB store, retrieves
 relevant memories for later turns, and can mirror memory cards to an
 Obsidian vault for browsing and review.
 
-**PLUR1BUS 7.21.22** ·
-[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.21.22) ·
+**PLUR1BUS 7.21.23** ·
+[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.21.23) ·
 [GitHub Packages](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/pkgs/npm/plur1bus-memory) ·
 [ClawHub](https://clawhub.ai/plugins/@cyb3rb1ade/plur1bus-memory)
 
@@ -98,7 +98,7 @@ This behavior was checked with Telegram. Other channels are unverified.
 Install the pinned release through ClawHub.
 
 ```bash
-openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.21.22
+openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.21.23
 ```
 
 For GitHub Packages, use an npm configuration with read access to the
@@ -107,9 +107,9 @@ it through OpenClaw.
 
 ```bash
 npm pack --@cyb3rb1ade:registry=https://npm.pkg.github.com \
-  @cyb3rb1ade/plur1bus-memory@7.21.22
+  @cyb3rb1ade/plur1bus-memory@7.21.23
 openclaw plugins install \
-  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.21.22.tgz \
+  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.21.23.tgz \
   --force --accept-capabilities
 ```
 
@@ -121,6 +121,25 @@ Installers, bootstraps, and the install feed are maintained in
 [PLUR1BUS-Host-Addons](https://github.com/Cyb3rb1ade/PLUR1BUS-Host-Addons).
 The installer uses the [plugin selftest](docs/selftest.md) to verify the
 installation.
+
+### Reminder detection in the Bash installer
+
+In the OpenClaw source layout used by `scripts/install-memory-system.sh`, the
+installer offers Jev (TypeSafe), LiquidAI d1-2B, Kev-4B, or the time parser after
+embedding setup. The interactive default is Jev when a TypeSafe key is available
+and d1-2B on supported systems otherwise. d1-2B requires explicit acceptance of
+its licence. Without an explicit selection, unattended installs use the plugin
+default and skip the download.
+
+```bash
+bash scripts/install-memory-system.sh --non-interactive --reminder-model d1-2b --accept-lfm-licence /path/to/openclaw-state
+```
+
+Use `--dry-run` to preview the changes. `--update-plugin-only` applies a Reminder
+change only with an explicit `--reminder-model` selection. Local models use the
+running Gateway after the installer selftest and restart. You can finish a failed
+model setup later from the dashboard or CLI.
+[Reminder configuration and model licences](docs/configuration.md#reminder)
 
 ### Activate a manual installation
 

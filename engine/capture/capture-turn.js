@@ -41,7 +41,7 @@ import { isWorkspaceSubagent } from "../../lib/chat-model.js";
 import { normalizeMemorySessionKey } from "../../lib/query-echo.js";
 import { isContentFreeHostEnvelope } from "../../lib/recall-quality.js";
 import { prepareEmbeddingText } from "../../lib/embedding-text.js";
-import { extractGroupSessionLocation, extractGroupSpeakerContext, groupSpeakerKey, groupSpeakerPrefix } from "../../lib/group-speaker-context.js";
+import { extractGroupSessionLocation, extractGroupSpeakerContext, groupAddressingByMessage, groupSpeakerKey, groupSpeakerPrefix } from "../../lib/group-speaker-context.js";
 import { safeDebug, trySafeWarn } from "../../lib/safe-logging.js";
 import { appendDestructiveOpLog } from "../../lib/sql-safety.js";
 import { extractMediaOutputIds, stripMediaOutputIdToken } from "../../lib/speaker-segment-schema.js";
@@ -258,6 +258,9 @@ export function createTurnCapture(ctx) {
   const warnLightDreamLedgerUnwritable = createLightDreamLedgerWarnOnce(host.logger);
 
   return async function captureTurn(event, hookCtx, opts = {}) {
+    const runStartedAt = Number.isFinite(event?.durationMs) && event.durationMs >= 0
+      ? Date.now() - event.durationMs
+      : 0;
     const deferPostTurnLlm = typeof opts.deferPostTurnLlm === "boolean"
       ? shouldDeferPostTurnLlm(cfg, host, opts.deferPostTurnLlm)
       : configuredDeferPostTurnLlm;
@@ -356,6 +359,30 @@ export function createTurnCapture(ctx) {
       // jedes Mal abgebrochen — beobachtet am 2026-08-20 fuer bernhardine:
       // "found 276 texts to capture" gefolgt vom Timeout ~30ms spaeter.
       // Jetzt laeuft er nach der Erfassung mit dem, was uebrig bleibt.
+      const captureSessionKey = normalizeMemorySessionKey(hookCtx?.sessionKey || event?.sessionKey);
+      const ctxChatType = String(event?.chatType || hookCtx?.chatType || "").toLowerCase();
+      const contextOrigin = String(event?.origin || event?.source || hookCtx?.origin || hookCtx?.source || "").toLowerCase();
+      const contextKind = String(event?.kind || event?.type || hookCtx?.kind || hookCtx?.type || "").toLowerCase();
+      const cronCapture = contextOrigin === "cron" || contextKind === "cron";
+      const messages = Array.isArray(event.messages) ? event.messages : [];
+      let hostAgent;
+      try {
+        const agents = (host.runtime?.config?.current?.() || host.config?.())?.agents?.list;
+        hostAgent = Array.isArray(agents) ? agents.find(entry => entry?.id === agentId) : undefined;
+      } catch (error) {
+        safeDebug(host.logger, "auto-capture.group-speaker-agent", error);
+      }
+      const speakerAgent = {
+        id: hookCtx?.agentId || event?.agentId,
+        name: hookCtx?.agentName || hostAgent?.name || hostAgent?.identity?.name,
+      };
+      const addressing = event.success && !cronCapture ? groupAddressingByMessage(messages, {
+        sessionKey: captureSessionKey,
+        chatType: ctxChatType,
+        names: [hookCtx?.agentName, hostAgent?.name, hostAgent?.identity?.name],
+        hostFacts: opts.groupAddressFacts,
+        runStartedAt,
+      }) : new Map();
       let runNeoEmbeddingDrain = null;
       if (neoEnabled) {
         try {
@@ -388,7 +415,7 @@ export function createTurnCapture(ctx) {
             runId: snapshotNeoString(event?.runId),
             runner: snapshotNeoString(event?.runner),
             provider: snapshotNeoString(event?.provider),
-            messages: snapshotNeoMessages(event?.messages),
+            messages: snapshotNeoMessages(messages, addressing),
           };
           const neoCtx = {
             agentId,
@@ -499,7 +526,7 @@ export function createTurnCapture(ctx) {
         }
         // Extrahiere Text aus User- und Assistant-Nachrichten + Provenance
         const maxChars = cfg.captureMaxChars || 15000;
-        const turnId = event.turnId || event.runId || "";
+        const turnId = event.turnId || event.runId || (addressing.size ? hookCtx?.runId : "") || "";
         const items = [];      // {text, role, isUserUrl, sourceUrl}
         const mediaOutputIds = new Set();
         for (const msg of event.messages) items.push(...captureMessageItems(msg, mediaOutputIds));
@@ -521,10 +548,7 @@ export function createTurnCapture(ctx) {
           host.logger.info(`memory-lancedb-namespaced: filtered ${beforeFilter - items.length} injected-context item(s) before capture${hostEnvelopes ? ` (${hostEnvelopes} content-free host envelope(s))` : ""}`);
         }
 
-        const contextOrigin = String(event?.origin || event?.source || hookCtx?.origin || hookCtx?.source || "").toLowerCase();
-        const contextKind = String(event?.kind || event?.type || hookCtx?.kind || hookCtx?.type || "").toLowerCase();
         // v2.2.0: hookCtx.chatType direkt prüfen (zuverlässiger als Text-Heuristik)
-        const ctxChatType = String(event?.chatType || hookCtx?.chatType || "").toLowerCase();
         const isGroupSession = ctxChatType === "group" || ctxChatType === "supergroup" || ctxChatType === "channel" ||
           String(event?.sessionKey || hookCtx?.sessionKey || "").includes(":group:") ||
           String(event?.sessionKey || hookCtx?.sessionKey || "").includes(":channel:");
@@ -532,7 +556,7 @@ export function createTurnCapture(ctx) {
         // classifyCaptureSource (subagent/helper/inter_session) → Gruppe laut
         // Text → dm. Die Gruppe geht vor, weil sie den Kontext der Erinnerung
         // anzeigt; eine Subagent-Sitzung ist nie eine Gruppensitzung.
-        const captureOrigin = contextOrigin === "cron" || contextKind === "cron"
+        const captureOrigin = cronCapture
           ? "cron"
           : isGroupSession
             ? "group"
@@ -543,9 +567,10 @@ export function createTurnCapture(ctx) {
                 : "dm";
         // Eine Nachricht mit eigener Herkunft (provenance) behält sie, wenn
         // der Zug sonst als dm gälte.
-        const itemOrigin = (it) => (captureOrigin === "dm" && it?.messageSource ? it.messageSource : captureOrigin);
-        // 7.20.10: echter Sitzungsschlüssel des Hosts für den Session-Echo-Filter.
-        const captureSessionKey = normalizeMemorySessionKey(hookCtx?.sessionKey || event?.sessionKey);
+        const itemOrigin = (it) => {
+          if (addressing.has(it.msg)) return "group";
+          return captureOrigin === "dm" && it.messageSource ? it.messageSource : captureOrigin;
+        };
         const captureReminders = async () => {
           if (!reminderAutoExtract || background || isGroupSession || captureSource) return;
           const inboundIndex = event.messages.findLastIndex((message) => message?.role === "user");
@@ -590,22 +615,9 @@ export function createTurnCapture(ctx) {
         host.logger.info(`memory-lancedb-namespaced: found ${items.length} texts to capture for agent=${agentId}${background ? " (background)" : ""}`);
         const groupSpeakerEnabled = captureOrigin === "group" && cfg.captureGroupSpeakerContext !== false;
         const sessionLocation = groupSpeakerEnabled ? extractGroupSessionLocation(event.messages, captureSessionKey) : null;
-        let speakerAgent;
         const attributionByMessage = new Map();
         const attribute = (it) => {
           if (attributionByMessage.has(it.msg)) return attributionByMessage.get(it.msg);
-          if (it.role === "assistant" && !speakerAgent) {
-            speakerAgent = { id: hookCtx?.agentId || event?.agentId, name: hookCtx?.agentName };
-            try {
-              const agents = (host.runtime?.config?.current?.() || host.config?.())?.agents?.list;
-              if (!speakerAgent.name && Array.isArray(agents)) {
-                const agent = agents.find((entry) => entry?.id === speakerAgent.id);
-                speakerAgent.name = agent?.name || agent?.identity?.name;
-              }
-            } catch (error) {
-              safeDebug(host.logger, "auto-capture.group-speaker-agent", error);
-            }
-          }
           const fields = extractGroupSpeakerContext(it.msg, speakerAgent, { sessionKey: captureSessionKey, sessionLocation });
           const source = { ...fields, origin: captureOrigin, sourceMessageRole: it.role, sessionKey: captureSessionKey };
           const attribution = { fields, speakerKey: groupSpeakerKey(source), prefix: groupSpeakerPrefix(source) };
@@ -745,14 +757,25 @@ export function createTurnCapture(ctx) {
 
         // Phase 2: Dedup-Checks parallel (schnell mit ANN-Index)
         let dedupFailed = 0;
+        const answeredRows = new Set();
         const toStore = (await Promise.all(
           prepared.filter(p => p.ok).map(async (p) => {
             try {
               const existing = await db.search(p.vector, groupSpeakerEnabled ? 10 : 1, duplicateThreshold);
-              const isDuplicate = groupSpeakerEnabled
-                ? existing.some(({ entry }) => groupSpeakerKey(entry) === p.it.attribution?.speakerKey)
-                : existing.length > 0;
-              if (isDuplicate) return null;
+              const duplicates = groupSpeakerEnabled
+                ? existing.filter(({ entry }) => groupSpeakerKey(entry) === p.it.attribution?.speakerKey)
+                : existing;
+              if (duplicates.length > 0) {
+                if (turnId && addressing.get(p.it.msg) === true && p.it.role === "user") {
+                  const text = (p.it.attribution?.prefix || "") + p.text;
+                  for (const { entry } of duplicates) {
+                    if (entry.addressedToAgent === false && entry.sourceTurnId === turnId
+                      && entry.sessionKey === captureSessionKey && entry.sourceMessageRole === "user"
+                      && entry.text === text) answeredRows.add(entry.id);
+                  }
+                }
+                return null;
+              }
               return p;
             } catch (err) {
               host.logger.warn(`memory-lancedb-namespaced: dedup-check failed: ${describeError(err)}`);
@@ -768,6 +791,17 @@ export function createTurnCapture(ctx) {
         // Phase 3: Writes sequentiell (LanceDB-Versioning erfordert serielle Writes)
         const storedMemoryRows = [];
         let storeFailed = 0;
+        for (const id of answeredRows) {
+          try {
+            throwIfCaptureAborted();
+            await db.update(id, { addressedToAgent: true });
+            try { noteTableWrite?.(agentId); } catch { /* best-effort */ }
+          } catch (error) {
+            if (isAbortError(error) || signal?.aborted) throw error;
+            storeFailed++;
+            safeDebug(host.logger, "auto-capture.group-addressing-update", error);
+          }
+        }
         // E4.3: the row ids are fixed here and announced before the first row
         // is written, so a process killed anywhere from here on leaves the
         // turn pending with these ids and its replay removes them first.
@@ -819,6 +853,7 @@ export function createTurnCapture(ctx) {
               ...p.it.attribution?.fields,
               sourceMessageRole: p.it.role || "",
               sessionKey: captureSessionKey,
+              addressedToAgent: addressing.get(p.it.msg) ?? null,
               embeddingTextMode: p.embeddingTextMode || "raw",
               // 7.21.2: Vertraulichkeit nach Regeln (lib/sensitivity.js), kein LLM-Aufruf.
               sensitivity: classifySensitivityByRules(p.text).sensitivity,

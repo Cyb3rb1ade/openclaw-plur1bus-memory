@@ -188,3 +188,16 @@ describe("semantic lens index", () => {
     assert.equal(readFileSync(cardPath, "utf8"), before);
   });
 });
+
+it("Semantic Lens fills its quota with normal-weight matches before unaddressed group matches", async () => {
+  const base = [{ entry: { id: "base1", summary: "Base bridge one two alpha representative" }, score: 0.9 }];
+  const rows = new Map(memoryById);
+  rows.set("bridge1", { ...rows.get("bridge1"), origin: "group", addressedToAgent: false });
+  const result = await applySemanticLensToRecall(base, {
+    index: sampleIndex(),
+    memoryById: rows,
+    semanticLens: { maxLensMemories: 1 },
+    contextWeighting: { enabled: true, unaddressedGroup: 0.8 },
+  });
+  assert.deepEqual(result.lensMemories.map(row => row.entry.id), ["bridge2"]);
+});
