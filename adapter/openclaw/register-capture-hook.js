@@ -12,6 +12,7 @@
 
 import { createTurnCapture } from "../../engine/capture/capture-turn.js";
 import { reminderCaptureJobTimeoutMs } from "../../engine/capture/reminder-capture.js";
+import { DEFAULT_CAPTURE_TIMEOUT_MS } from "../../lib/runtime-scheduler.js";
 
 /**
  * @param {Record<string, any>} ctx Registration context: the engine's capture
@@ -21,9 +22,9 @@ import { reminderCaptureJobTimeoutMs } from "../../engine/capture/reminder-captu
  */
 export function registerCaptureHook(ctx) {
   const handler = ctx.captureTurn ?? createTurnCapture(ctx);
-  const captureTimeoutMs = ctx.runtimeScheduler?.config.captureTimeoutMs ?? 60_000;
+  const captureTimeoutMs = ctx.runtimeScheduler?.config?.captureTimeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS;
   const jobTimeoutMs = reminderCaptureJobTimeoutMs(ctx.cfg ?? {}, captureTimeoutMs);
-  ctx.api.on("agent_end", handler, { timeoutMs: jobTimeoutMs > captureTimeoutMs ? jobTimeoutMs + 5_000 : 60_000 });
+  ctx.api.on("agent_end", handler, { timeoutMs: jobTimeoutMs > captureTimeoutMs ? jobTimeoutMs + 5_000 : DEFAULT_CAPTURE_TIMEOUT_MS });
 
   if (ctx.checkpointStore) {
     ctx.api.on("before_compaction", (event, hookCtx) => {

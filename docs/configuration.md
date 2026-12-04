@@ -1552,9 +1552,10 @@ sofern der Host ihn für diesen Zug nachweist.
 | `reminders.jev.baseUrl` | HTTP(S)-Adresse des System-One-Endpunkts. Bei einer Basisadresse hängt das Plugin `/v1/systemone` an den Pfad an. |
 | `reminders.jev.model` | Vorgabe ist `jev-latest`. |
 | `reminders.jev.timeoutMs` | Zeitlimit je Modellanfrage. Vorgabe sind 3.000 ms für TypeSafe und 60.000 ms für die eigene Adresse. |
-| `reminders.jev.yesThreshold`, `noThreshold` | Grenzen für ein positives bzw. negatives Urteil. Vorgaben sind 0,7 und 0,3. Liegt die untere Grenze über der oberen, gelten beide Vorgaben. |
+| `reminders.jev.yesThreshold`, `noThreshold` | Die obere Grenze liegt standardmäßig bei 0,7. Für die untere Grenze gelten 0,3 bei TypeSafe und 0,45 am eigenen Endpunkt. Explizit konfigurierte Werte haben Vorrang. |
 | `reminders.skipWhenAgentScheduled` | Bei `true` (Vorgabe) hat ein Automationsaufruf des Agenten im selben Lauf Vorrang. |
 | `reminders.delivery` | `telegram` (Vorgabe) sendet fällige Reminder in den ursprünglichen Telegram-Direktchat mit eindeutig gebundenem Bot-Konto. `prompt` verwendet ausschließlich Prompt-Hinweise. |
+| `reminders.deliveryMaxLateMinutes` | Der erste Telegram-Versuch ist bis einschließlich 120 Minuten nach dem Termin möglich. Ältere Reminder erscheinen beim nächsten passenden Nutzerzug im Prompt. `0` hebt die Grenze auf. Begonnene Zustellversuche behalten ihre bisherigen Wiederholungen. |
 
 Termine beziehen sich auf den Zeitstempel der Nachricht. Für Kalenderangaben
 gilt `timezone` aus der Plugin-Konfiguration, sonst die lokale Zeitzone des
@@ -1564,17 +1565,25 @@ bis zu 2.000 Nachrichten-Hashes für höchstens 30 Tage.
 
 ### Lokales Decision-Modell
 
-Ein kompatibles GGUF-Modell lässt sich ab llama.cpp b11960 zum Beispiel mit
-`llama-server -m <modell.gguf> --host 127.0.0.1 --port 8080` starten. Setze
+Empfohlen ist `LiquidAI/d1-2B-GGUF` in Q4_K_M (1,1 GB). Das Modell steht
+unter der LFM Open License, die kommerzielle Nutzung bis 10 Mio. USD
+Jahresumsatz erlaubt. Das Plugin lädt und startet das Modell nicht.
+Starte den Server mit llama.cpp ab b11960.
+
+```bash
+llama-server -hf LiquidAI/d1-2B-GGUF:Q4_K_M --host 127.0.0.1 --port 8080 -b 8192 -ub 8192
+```
+
+Setze
 `reminders.jev.baseUrl` auf `http://127.0.0.1:8080` oder
 `http://127.0.0.1:8080/v1/systemone`. Mit `reminders.decider: "jev"` ist diese
 Adresse auch bei vorhandenem TypeSafe-Schlüssel ausgewählt. Der eigene Endpunkt
 braucht keinen Schlüssel. Falls er einen verlangt, verwende `apiKey` oder
 `apiKeyEnv` ausdrücklich für diesen Endpunkt. `TYPESAFE_API_KEY` aus der
-Umgebung bleibt dem TypeSafe-Standardendpunkt vorbehalten. Auf der CPU dauert
-eine Anfrage je nach Modell etwa 5 bis 40 Sekunden. Pro Nachricht sind bis zu
-zwei Anfragen möglich. Bei eigener Adresse prüft das Plugin die Nachrichten
-eines Zugs nacheinander.
+Umgebung bleibt dem TypeSafe-Standardendpunkt vorbehalten. Auf sechs
+CPU-Threads dauerte die Prüfung rund 10 Sekunden je Nachricht. Bei Bedarf
+kamen rund 20 Sekunden für die Terminbestimmung hinzu. Das Plugin prüft die
+Nachrichten eines Zugs nacheinander nach der Antwort des Agenten.
 
 ### Rückfrage und Lernen
 
@@ -1616,7 +1625,8 @@ bleiben fest konfiguriert.
 Ein Zeitgeber im OpenClaw-Gateway plant Telegram-Nachrichten zum gespeicherten
 Termin. Threads gehören zum selben Chat. Nach der Zustellung erhält der Agent
 beim nächsten Nutzerzug im Ursprungsgespräch einmalig einen Hinweis mit dem
-Zustellzeitpunkt. Für andere Kanäle und nach drei erfolglosen Versandversuchen
+Zustelldatum und der Uhrzeit in der Plugin-Zeitzone, sonst in Serverzeit.
+Für andere Kanäle und nach drei erfolglosen Versandversuchen
 erscheint der fällige Reminder im Prompt. Die Versuche liegen mindestens zwei
 Minuten auseinander. Bleibt das Ergebnis eines bereits begonnenen Versands
 ungeklärt, bleibt dessen Zustand gespeichert und der Versand wird nicht erneut

@@ -559,6 +559,12 @@
           ],
           "default": "pending_only"
         },
+        "deliveryMaxLateMinutes": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 120,
+          "description": "Maximum lateness in minutes for a first Telegram attempt. Zero disables the limit."
+        },
         "webhookUrl": {
           "type": "string",
           "x-sensitive": true

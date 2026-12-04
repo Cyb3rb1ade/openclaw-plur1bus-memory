@@ -151,7 +151,7 @@ export function createPromptContextAssembler(ctx) {
   const mergeTurnPartsEnabled = cfg?.recall?.mergeTurnParts !== false;
   const supersessionCfg = resolveSupersessionConfig(cfg?.recall?.supersession);
   const maintainShortPrompt = createMinimalMaintenance({
-    ...ctx, stateDir: host?.stateDir, owners: cfg?.recall?.contextWeighting?.owners,
+    ...ctx, stateDir: host?.stateDir, owners: cfg?.recall?.contextWeighting?.owners, timeZone: cfg?.timezone,
   });
 
   return async function assemblePromptContext(event, hookCtx, opts = {}) {
@@ -385,7 +385,7 @@ export function createPromptContextAssembler(ctx) {
       agentId: memoryCtx.agentId, workspaceDir: hookCtx?.workspaceDir, workspaceKey: hookCtx?.workspaceDir || "default",
       owners: cfg?.recall?.contextWeighting?.owners,
       hostConfig: typeof host.config === "function" ? host.config() : null,
-      logger: host.logger, signal, canDispatch: canDispatchReminder,
+      logger: host.logger, signal, canDispatch: canDispatchReminder, timeZone: cfg?.timezone,
     };
     // Skip heavy LanceDB recall for internal dreaming/sleep magic messages —
     // these cron turns don't need memory context and the recall would block

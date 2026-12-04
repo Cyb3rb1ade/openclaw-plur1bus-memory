@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { registerCaptureHook } from "../adapter/openclaw/register-capture-hook.js";
 import { agentScheduledReminder, captureTurnReminders, isReminderUserMessage, reminderCaptureJobTimeoutMs, reminderTurnMessages } from "../engine/capture/reminder-capture.js";
 import { recordReminderAnswer } from "../lib/reminder-learning.js";
 import { captureMessageItems } from "../engine/capture/capture-turn.js";
@@ -228,7 +229,19 @@ test("local decisions run in sequence, and empty or copied turns do not log", as
   await f.run([user("/list"), assistant()]);
   assert.equal(f.logs.length, 1);
   assert.equal(reminderCaptureJobTimeoutMs({ reminders }, 60_000), 780_000);
+  assert.equal(reminderCaptureJobTimeoutMs({ reminders }), 780_000);
   assert.equal(reminderCaptureJobTimeoutMs({ reminders: { ...reminders, decider: "parser" } }, 60_000), 60_000);
+});
+
+test("the adapter registers capture with a default budget when the scheduler has no config", () => {
+  const captureTurn = () => {};
+  const hooks = [];
+  registerCaptureHook({
+    api: { on: (...args) => hooks.push(args) },
+    captureTurn,
+    runtimeScheduler: {},
+  });
+  assert.deepEqual(hooks, [["agent_end", captureTurn, { timeoutMs: 60_000 }]]);
 });
 
 test("capture forwards all three paths to the question handoff with source and proposal", async () => {

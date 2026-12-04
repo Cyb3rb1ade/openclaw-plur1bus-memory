@@ -422,7 +422,7 @@ test("a workspace key with backslashes and a quote survives reminder storage, de
   assert.equal(row.reminderStatus, "cancelled");
 });
 
-function engineFixture(t, f) {
+function engineFixture(t, f, config = {}) {
   const stateDir = makeTempDir("z11-reminder-state-");
   const host = createStubHost({ stateDir, logger: log, workspaceDir: async () => f.workspaceDir });
   const engine = createEngine(host, {
@@ -432,6 +432,7 @@ function engineFixture(t, f) {
     merging: { enabled: false }, schicht15: { enabled: false }, obsidianBridge: { enabled: false },
     dreaming: { enabled: false }, skillMiner: { enabled: false },
     recall: { contextWeighting: { enabled: false, owners } },
+    ...config,
   }, { internals: { embeddings: hashEmbedder() } });
   t.after(() => engine.close());
   const internals = internalsOf(engine);
@@ -566,11 +567,11 @@ test("list defaults to open entries, and list all adds delivered entries under t
 
 test("short prompts surface a bound Telegram delivery once without running embedding recall", async (t) => {
   const f = fixture();
-  const { internals } = engineFixture(t, f);
+  const { internals } = engineFixture(t, f, { timezone: "Europe/Berlin" });
   const embedQuery = t.mock.fn(() => { throw new Error("Unexpected recall embedding"); });
   const assemble = createPromptContextAssembler({ ...internals.recallContext, embeddings: { embedQuery } });
   const row = f.seed(ownerDm, { reminderStatus: "dispatched", reminderDeliveryChannel: "telegram",
-    dispatchedAt: BigInt(dueAt + 1_000), text: "Check <the meter>" });
+    dispatchedAt: BigInt(Date.parse("2026-03-29T23:30:00Z")), text: "Check <the meter>" });
   const ordinary = f.seed(ownerDm, { text: "Read the note" });
   const forSession = sessionKey => assemble({ prompt: "OK", messages: [] },
     { agentId, workspaceDir: f.workspaceDir, sessionKey },
@@ -580,7 +581,7 @@ test("short prompts surface a bound Telegram delivery once without running embed
   const reminder = result.blocks.find(block => block.name === "reminder").text;
   assert.match(reminder, /Read the note/);
   assert.match(reminder, /already been delivered via Telegram/);
-  assert.ok(reminder.includes(new Date(Number(row.dispatchedAt)).toISOString()));
+  assert.match(reminder, /Mar 30, 2026, 1:30 AM/);
   assert.match(reminder, /Check &lt;the meter&gt;/);
   assert.doesNotMatch(reminder.split("already been delivered")[0], /the meter/);
   assert.equal(row.reminderStatus, "presented");

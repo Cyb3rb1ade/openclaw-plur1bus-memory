@@ -707,6 +707,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
       schicht15Enabled,
       stateDir: host.stateDir,
       temporalContextEnabled,
+      timeZone: cfg.timezone,
     });
   }
 

@@ -115,6 +115,7 @@ const ADAPTER_PATHS = Object.freeze({
   recallHook: "adapter/openclaw/register-recall-hook.js",
   recallPrewarm: "adapter/openclaw/register-recall-prewarm.js",
   reminderDelivery: "adapter/openclaw/register-reminder-delivery.js",
+  reminderQuestions: "adapter/openclaw/register-reminder-questions.js",
   provedTurnPrincipals: "adapter/openclaw/proved-turn-principals.js",
   tools: "adapter/openclaw/register-tools.js",
   turnRoute: "adapter/openclaw/register-turn-route.js",

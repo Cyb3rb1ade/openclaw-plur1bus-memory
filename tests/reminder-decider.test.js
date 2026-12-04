@@ -232,6 +232,33 @@ test("System One request deadlines are 3 s, 60 s or the explicit override", asyn
   }
 });
 
+test("the lower threshold follows the selected endpoint unless explicitly set", async (t) => {
+  const baseUrl = "http://127.0.0.1:8080";
+  const prior = process.env.TYPESAFE_API_KEY;
+  t.after(() => {
+    if (prior === undefined) delete process.env.TYPESAFE_API_KEY;
+    else process.env.TYPESAFE_API_KEY = prior;
+  });
+  process.env.TYPESAFE_API_KEY = "fixture-cloud";
+  const fetchImpl = async () => Response.json({ answers: noulAnswers({ asks: 0.4 }) });
+  for (const [decider, jev, verdict] of [
+    ["jev", { baseUrl }, "none"],
+    ["jev", { baseUrl, noThreshold: 0.3 }, "unsure"],
+    ["jev", { baseUrl, yesThreshold: 0.4 }, "reminder"],
+    ["auto", { baseUrl }, "unsure"],
+    ["jev", { noThreshold: 0.45 }, "none"],
+    ["jev", {}, "unsure"],
+  ]) {
+    const decide = createReminderDecider({ reminders: { decider, jev } }, { fetchImpl });
+    const result = await decide({ text: "Check the meter in five minutes.", timestamp });
+    assert.equal(result.verdict, verdict, JSON.stringify({ decider, jev }));
+  }
+  const decide = createReminderDecider({ reminders: { decider: "jev", jev: { baseUrl, noThreshold: 0.8 } } }, {
+    fetchImpl: async () => Response.json({ answers: noulAnswers({ asks: 0.55 }) }),
+  });
+  assert.equal((await decide({ text: "Check the meter in five minutes.", timestamp })).verdict, "none");
+});
+
 test("the local endpoint goes through the host fetch port", async (t) => {
   const calls = [];
   bindHostNetwork({ fetch: async (url, init) => {

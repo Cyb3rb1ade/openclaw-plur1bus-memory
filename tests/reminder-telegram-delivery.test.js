@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import { registerGatewayShutdownServices } from "../adapter/openclaw/register-gateway.js";
 import { registerReminderDelivery, reminderTelegramTarget } from "../adapter/openclaw/register-reminder-delivery.js";
 import { channelIdentityUserPrincipal } from "../lib/memory-request-context.js";
 import { claimTelegramDispatch } from "../lib/reminder-store.js";
+import { makeTempDir } from "./helpers/temp-dir.js";
 
 const start = Date.parse("2026-03-03T08:00:00Z");
+const minute = 60_000;
 const agentId = "main";
 const sessionKey = "agent:main:telegram:fixture-bot:direct:42";
 const binding = { agentId, match: { channel: "telegram", accountId: "fixture-bot" } };
@@ -26,21 +29,28 @@ function fixture(rows, send = async () => {}) {
   const timers = new Map();
   const calls = [];
   const warnings = [];
+  const scans = [];
   let reads = 0;
   let now = start;
   const db = {
     init: async () => true,
     table: {
-      query: () => ({
-        where(sql) {
-          assert.match(sql, /memoryKind = 'reminder' AND storedBy = 'main'/);
-          return this;
-        },
-        async toArray() {
-          reads++;
-          return rows.map(row => ({ ...row }));
-        },
-      }),
+      query: () => {
+        let cutoff;
+        return {
+          where(sql) {
+            assert.match(sql, /memoryKind = 'reminder' AND storedBy = 'main'/);
+            cutoff = Number(/remindAt >= (\d+)/.exec(sql)?.[1] ?? 0);
+            return this;
+          },
+          async toArray() {
+            reads++;
+            const candidates = rows.filter(row => row.reminderStatus !== "scheduled" || Number(row.remindAt) >= cutoff);
+            scans.push(candidates.map(row => row.id));
+            return candidates.map(row => ({ ...row }));
+          },
+        };
+      },
       async update({ where, values }) {
         const id = /id = '([^']+)'/.exec(where)?.[1];
         if (!id) {
@@ -68,7 +78,7 @@ function fixture(rows, send = async () => {}) {
     withAuthoritativeReadDb: (_agent, run) => run(db),
     withWriteDb: (_agent, run) => run(db),
   };
-  const baseDbPath = `fixture-${randomUUID()}`;
+  const baseDbPath = join(makeTempDir("reminder-telegram-"), "db");
   function attach({ cfg = {}, hostConfig = config, automaticWorkspacePolicyDecision, interactive = false } = {}) {
     const hooks = new Map();
     let service;
@@ -116,7 +126,7 @@ function fixture(rows, send = async () => {}) {
     }
     now = at;
   }
-  return { attach, advance, db, calls, timers, nextAt, warnings, reads: () => reads };
+  return { attach, advance, db, calls, timers, nextAt, warnings, scans, reads: () => reads };
 }
 
 test("Telegram targets use the original direct chat, proved sender and unique agent binding", () => {
@@ -206,6 +216,55 @@ test("failed sends retry at two-minute intervals, at most three attempts in all"
   assert.equal(f.calls.length, 3);
   assert.match(f.calls[0].text, /^⏰ Reminder:/);
   assert.deepEqual(f.warnings, Array(3).fill("plur1bus-reminder: code=telegram_send_failed"));
+  await plugin.stop();
+});
+
+test("the first Telegram attempt includes exactly 120 minutes and leaves older pre-update rows to the prompt", async () => {
+  const boundary = reminder({ remindAt: BigInt(start - 120 * minute) });
+  const beforeUpdate = reminder({ remindAt: start - 120 * minute - 1 });
+  const f = fixture([boundary, beforeUpdate]);
+  const plugin = f.attach();
+  plugin.start();
+  assert.equal(plugin.delivery.canDispatch(agentId, boundary), true);
+  assert.equal(plugin.delivery.canDispatch(agentId, beforeUpdate), false);
+  await f.advance(start + 5 * minute);
+  assert.equal(f.calls.length, 1);
+  assert.equal(boundary.reminderStatus, "dispatched");
+  assert.equal(beforeUpdate.reminderStatus, "scheduled");
+  assert.equal(f.scans.length, 2);
+  assert.ok(f.scans.every(ids => !ids.includes(beforeUpdate.id)));
+  await plugin.stop();
+});
+
+test("after a long outage, restart skips first attempts and resumes a previously started retry", async () => {
+  const unsent = reminder({ remindAt: start + minute });
+  const started = reminder();
+  const f = fixture([unsent, started], async () => { throw new Error("fixture rejection"); });
+  const original = f.attach();
+  original.start();
+  await f.advance(start);
+  assert.equal(started.dispatchCount, 1);
+  await original.stop();
+
+  const restartAt = start + 24 * 60 * minute;
+  await f.advance(restartAt);
+  const restarted = f.attach();
+  restarted.start();
+  await f.advance(restartAt + 2 * minute);
+  assert.equal(f.calls.length, 3);
+  assert.equal(unsent.reminderStatus, "scheduled");
+  assert.equal(started.dispatchCount, 3);
+  assert.equal(restarted.delivery.canDispatch(agentId, unsent), false);
+  await restarted.stop();
+});
+
+test("zero disables the first-attempt age limit", async () => {
+  const old = reminder({ remindAt: start - 24 * 60 * minute });
+  const f = fixture([old]);
+  const plugin = f.attach({ cfg: { reminders: { deliveryMaxLateMinutes: 0 } } });
+  plugin.start();
+  await f.advance(start);
+  assert.equal(old.reminderStatus, "dispatched");
   await plugin.stop();
 });
 

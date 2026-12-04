@@ -36,7 +36,7 @@ import { graphEdgeExistenceIndex } from "../../lib/graph-edge-index.js";
 import { captureTurnReminders, reminderCaptureJobTimeoutMs } from "./reminder-capture.js";
 import { saveReminder } from "../../lib/reminder-store.js";
 import { reminderTurnSession } from "../../lib/reminder-visibility.js";
-import { classifyCaptureSource, isBackgroundTurn, shouldSkipAutoCaptureForInternalTurn } from "../../lib/runtime-scheduler.js";
+import { classifyCaptureSource, DEFAULT_CAPTURE_TIMEOUT_MS, isBackgroundTurn, shouldSkipAutoCaptureForInternalTurn } from "../../lib/runtime-scheduler.js";
 import { isWorkspaceSubagent } from "../../lib/chat-model.js";
 import { normalizeMemorySessionKey } from "../../lib/query-echo.js";
 import { isContentFreeHostEnvelope } from "../../lib/recall-quality.js";
@@ -333,7 +333,7 @@ export function createTurnCapture(ctx) {
     if (!workspacePolicyGuard.automatic(memoryCtx).allowed) return undefined;
 
     // Rückgabe des Capture-Promises ermöglicht Tests, auf Abschluss zu warten.
-    const normalTimeoutMs = runtimeScheduler.config.captureTimeoutMs;
+    const normalTimeoutMs = runtimeScheduler.config?.captureTimeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS;
     const localBudgetMs = reminderCaptureJobTimeoutMs(cfg, normalTimeoutMs);
     const timeoutMs = localBudgetMs > normalTimeoutMs && !captureSource && reminderTurnSession({
       event, hookCtx, memoryCtx, agentContext: opts.agentContext,
@@ -429,7 +429,7 @@ export function createTurnCapture(ctx) {
               // Ohne Frist lief er bis zum Worker-Abbruch (55 s) und der
               // Hook kehrte erst nach ~62 s zurueck — jenseits der 60 s
               // des Hosts; bei Bernhardine an jedem Turn (09.09.2026).
-              const remainingMs = runtimeScheduler.config.captureTimeoutMs
+              const remainingMs = normalTimeoutMs
                 - (Date.now() - captureStartedAt) - NEO_HOOK_DRAIN_MARGIN_MS;
               if (remainingMs < NEO_HOOK_DRAIN_MIN_MS) {
                 host.logger.info(`plur1bus-neo: embedding queue drain skipped — ${Math.max(0, remainingMs)}ms left in the capture budget`);

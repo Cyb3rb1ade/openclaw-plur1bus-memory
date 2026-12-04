@@ -167,11 +167,14 @@ describe("engine-config.schema.json", () => {
   });
 
   it("defines the reminder routing modes and keeps the mode default in code", () => {
-    const { decider, delivery, jev, skipWhenAgentScheduled } = loadEngineConfigSchema().properties.reminders.properties;
+    const { decider, delivery, deliveryMaxLateMinutes, jev, skipWhenAgentScheduled } = loadEngineConfigSchema().properties.reminders.properties;
     assert.deepEqual(decider.enum, [DEFAULT_REMINDER_DECIDER, "jev", "parser"]);
     assert.equal(Object.hasOwn(decider, "default"), false);
     assert.deepEqual(delivery.enum, ["telegram", "prompt"]);
     assert.equal(delivery.default, "telegram");
+    assert.equal(deliveryMaxLateMinutes.type, "integer");
+    assert.equal(deliveryMaxLateMinutes.minimum, 0);
+    assert.equal(deliveryMaxLateMinutes.default, 120);
     const allowed = new RegExp(jev.properties.baseUrl.pattern);
     assert.ok(allowed.test("http://127.0.0.1:8080/v1/systemone"));
     assert.ok(!allowed.test("ftp://127.0.0.1:8080/v1/systemone"));

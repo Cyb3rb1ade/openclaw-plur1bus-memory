@@ -56,6 +56,7 @@ export function createMinimalMaintenance(ctx) {
     schicht15Enabled,
     stateDir,
     temporalContextEnabled,
+    timeZone,
   } = ctx;
 
   return async function minimalMaintenance(event, hookCtx, opts = {}) {
@@ -97,7 +98,7 @@ export function createMinimalMaintenance(ctx) {
           return deliverReminderNudge(db, {
             ...turn, memoryCtx, agentId, workspaceDir: wsKey, workspaceKey: wsKey,
             owners, hostConfig: typeof host.config === "function" ? host.config() : null,
-            lang, tone, logger: host.logger, canDispatch: canDispatchReminder,
+            lang, tone, timeZone, logger: host.logger, canDispatch: canDispatchReminder,
             withWriteDb: (markPresented) => pool.withDb(agentId, async (writer) => {
               await writer.init();
               await markPresented(writer);

@@ -8,6 +8,7 @@ import { createReminderDecider, customReminderRequestTimeout, DEFAULT_REMINDER_D
 import { readReminderAnswers, selectReminderExamples, suppressReminderPlans } from "../../lib/reminder-learning.js";
 import { buildReminderText, planReminderExtraction, stripReminderNudge } from "../../lib/reminder-extraction.js";
 import { parseReminderIntent } from "../../lib/reminder-parser.js";
+import { DEFAULT_CAPTURE_TIMEOUT_MS } from "../../lib/runtime-scheduler.js";
 import { stripMediaOutputIdToken } from "../../lib/speaker-segment-schema.js";
 import { isSafeAgentId, resolveInside, safeAgentId } from "../../lib/sql-safety.js";
 
@@ -225,7 +226,7 @@ function shortenReminderText(text) {
 }
 
 /** Extend a capture job's budget for up to two local decisions per candidate. */
-export function reminderCaptureJobTimeoutMs(cfg, captureTimeoutMs) {
+export function reminderCaptureJobTimeoutMs(cfg = {}, captureTimeoutMs = DEFAULT_CAPTURE_TIMEOUT_MS) {
   const requestMs = cfg.reminders?.autoExtract === false ? null : customReminderRequestTimeout(cfg.reminders);
   if (requestMs === null) return captureTimeoutMs;
   return Math.min(2_147_478_647, captureTimeoutMs + MAX_TURN_MESSAGES * 2 * requestMs);

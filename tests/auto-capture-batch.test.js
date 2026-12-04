@@ -1,7 +1,6 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { channelIdentityUserPrincipal } from "../lib/memory-request-context.js";
 import { LocalTransformersEmbeddingProvider } from "../lib/providers/embedding-local-transformers.js";
@@ -112,7 +111,8 @@ describe("auto-capture uses embedBatch when available", () => {
   let originalEmbed;
 
   before(() => {
-    basePath = makeTempDir("plur1bus-auto-capture-batch-");
+    // The epistemic cutoff lives beside the DB path.
+    basePath = join(makeTempDir("plur1bus-auto-capture-batch-"), "db");
     originalOpenClawHome = process.env.OPENCLAW_HOME;
     openclawHome = makeTempDir("openclaw-test-");
     process.env.OPENCLAW_HOME = openclawHome;

@@ -84,6 +84,8 @@ export function registerReminderDelivery({
   let stopped = false;
   const full = !api.registrationMode || api.registrationMode === "full";
   const deliveryEnabled = cfg.reminders?.delivery !== "prompt";
+  const maxLateMinutes = cfg.reminders?.deliveryMaxLateMinutes ?? 120;
+  const firstAttemptCutoff = (now) => maxLateMinutes === 0 ? 0 : Math.max(0, now - maxLateMinutes * 60_000);
   const reconcileQuestions = full && typeof api.registerInteractiveHandler === "function";
   let canSend = false;
   const config = () => api.config;
@@ -117,7 +119,9 @@ export function registerReminderDelivery({
     try {
       const claim = await pool.withWriteDb(agentId, async (db) => {
         await db.init();
-        return stopped || !targetFor(agentId, row) ? null : claimTelegramDispatch(db, row, clock());
+        if (stopped || !targetFor(agentId, row)) return null;
+        const now = clock();
+        return claimTelegramDispatch(db, row, now, firstAttemptCutoff(now));
       });
       if (!claim || stopped) return 0;
       const cfgNow = config();
@@ -161,14 +165,15 @@ export function registerReminderDelivery({
       const expireBefore = reconcileQuestions ? reminderQuestionCutoff(cfg, now) : null;
       const rows = await pool.withAuthoritativeReadDb(agentId, async (db) => {
         if (await db.init() === false || !db.table) return [];
-        return listTelegramDispatchCandidates(db, agentId, { delivery, expireBefore });
+        return listTelegramDispatchCandidates(db, agentId, { delivery, expireBefore, firstAttemptNotBefore: firstAttemptCutoff(now) });
       });
       if (stopped) return;
       const due = [];
       for (const row of delivery ? rows : []) {
-        const at = nextTelegramAttemptAt(row);
+        const now = clock();
+        const at = nextTelegramAttemptAt(row, firstAttemptCutoff(now));
         if (!at || !targetFor(agentId, row)) continue;
-        if (at <= clock()) due.push(row);
+        if (at <= now) due.push(row);
         else next = Math.min(next, at);
       }
 
@@ -212,7 +217,7 @@ export function registerReminderDelivery({
 
   function onSaved(agentId, row) {
     if (!canSend) return;
-    const at = nextTelegramAttemptAt(row);
+    const at = nextTelegramAttemptAt(row, firstAttemptCutoff(clock()));
     if (!at || !targetFor(agentId, row)) return;
     const entry = startAgent(agentId);
     if (entry.running) entry.savedAt = Math.min(entry.savedAt, at);
@@ -228,7 +233,8 @@ export function registerReminderDelivery({
     entries.clear();
   }
 
-  const scheduler = { stop, onSaved, canDispatch: (agentId, row) => canSend && Boolean(targetFor(agentId, row)) };
+  const scheduler = { stop, onSaved, canDispatch: (agentId, row) =>
+    canSend && nextTelegramAttemptAt(row, firstAttemptCutoff(clock())) > 0 && Boolean(targetFor(agentId, row)) };
   function activate() {
     if (started || stopped) return;
     started = true;
