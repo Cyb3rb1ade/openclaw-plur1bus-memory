@@ -7,9 +7,16 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.21.23] — 2026-12-04
+
 ### Geändert
 
-- Gruppenbeiträge ohne Ansprache werden weiter gespeichert und beim Recall mit dem zusätzlichen Faktor `0.8` gewichtet. Antworten des Agenten und Beiträge ohne Einstufung erhalten den Zusatzfaktor 1. Über `recall.contextWeighting.unaddressedGroup` lässt sich der Faktor einstellen. [Konfiguration](docs/configuration.md#herkunft-und-vertraulichkeit-7212)
+- **Gruppenbeiträge, die nicht an den Agenten gerichtet sind, zählen im Recall weniger.** Die Erfassung hält je Gruppennachricht fest, ob sie den Agenten anspricht: Erwähnung durch den Host, `@Username` oder Name als eigenes Wort, Antwort auf eine Nachricht des Agenten, Befehl an den Bot oder vom Agenten im selben Lauf beantwortet. Beiträge, die sicher nicht gerichtet sind, werden weiter gespeichert, ihr Herkunftsgewicht wird aber mit `recall.contextWeighting.unaddressedGroup` (Vorgabe 0,8, 1 = aus) multipliziert. Das gilt für Auto-Recall, `memory_recall`, die Neo-Lanes, CRR und Semantic Lens, nicht für Dreaming, Konsolidierung oder Wissensförderung. Antworten des Agenten und nicht eingestufte Zeilen behalten ihr Gewicht. [Konfiguration](docs/configuration.md#herkunft-und-vertraulichkeit-7212)
+
+### Hinweise für Betreiber
+
+- Neue Spalte `addressedToAgent` (`"true"`, `"false"` oder leer) entsteht beim nächsten Schreiben in jede Agenten-Tabelle.
+- Bestehende Gruppenzeilen bleiben ohne Einstufung; aus den gespeicherten Feldern lässt sie sich nicht zuverlässig ableiten.
 
 ## [7.21.22] — 2026-12-04
 
