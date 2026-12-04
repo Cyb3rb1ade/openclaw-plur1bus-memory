@@ -1626,12 +1626,12 @@ FINAL_FEATURE_PLAN_INPUT=$(jq -n \
   }')
 FEATURE_UPDATE_PLAN=$(node "$INSTALLER_CONFIG_HELPER" feature-plan --stdin <<< "$FINAL_FEATURE_PLAN_INPUT")
 
-# jq-Patch-Script (wird remote oder lokal ausgeführt)
+# Lokaler jq-Patch mit dem fertigen Plugin-Eintrag als Objekt
 JQ_PATCH=$(cat <<'JQEOF'
 # Plugin-Entry + Allow-Eintrag + Slots
 .plugins.allow = ((.plugins.allow // []) | if index("memory-lancedb-namespaced") then . else . + ["memory-lancedb-namespaced"] end)
 | .plugins.slots.memory = (.plugins.slots.memory // "memory-core")
-| .plugins.entries["memory-lancedb-namespaced"] = $plugin_config[0]
+| .plugins.entries["memory-lancedb-namespaced"] = $plugin_config
 JQEOF
 )
 
@@ -1673,8 +1673,8 @@ NODEOF
   else
     # Lokal: via jq
     TMPFILE=$(mktemp)
-    jq --slurpfile plugin_config <(printf '%s' "$PLUGIN_CONFIG") \
-      "$JQ_PATCH" \
+    jq --slurpfile plugin_entries <(printf '%s' "$PLUGIN_CONFIG") \
+      "\$plugin_entries[0] as \$plugin_config | $JQ_PATCH" \
       "$TARGET_CONFIG" > "$TMPFILE" && mv "$TMPFILE" "$TARGET_CONFIG"
   fi
   ok "openclaw.json gepatcht"
