@@ -266,6 +266,7 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       [afterSchema, "captureGroupSpeakerContext"],
       // 7.21.16: group headers are stripped at runtime unless configured to stay.
       [afterSchema.properties.reranker, "groupHeader"],
+      [afterSchema.properties.reminders, "delivery"],
       [afterSchema.properties.reminders, "decider"],
       [afterSchema.properties.reminders, "jev"],
       [afterSchema.properties.reminders, "skipWhenAgentScheduled"],

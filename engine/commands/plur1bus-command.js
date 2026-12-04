@@ -915,22 +915,25 @@ export function createPlur1busCommandRunner(ctx) {
           return { text: t("reminder.cancel_failed", { lang, tone, vars: { id, error: describeError(error) } }) };
         }
       }
-      if (subKey === "list" || subKey === "show" || subKey === "help") {
-        if (!visibility) return { text: t("reminder.list_none", { lang, tone }) };
+      if (subKey === "help") return { text: t("reminder.help", { lang, tone }) };
+      if (subKey === "list" || subKey === "show") {
+        const includeDelivered = id?.toLowerCase() === "all";
+        const view = includeDelivered ? "all" : "open";
+        if (!visibility) return { text: t(`reminder.list_none_${view}`, { lang, tone }) };
         return pool.withAuthoritativeReadDb(reminderAgent, async (rdb) => {
           let active = [];
           try {
-            if (await rdb.init() !== false) active = await listReminders(rdb, reminderAgent, reminderWorkspaceKeys, visibility);
+            if (await rdb.init() !== false) active = await listReminders(rdb, reminderAgent, reminderWorkspaceKeys, visibility, { includeDelivered });
           } catch (e) {
             host.logger.warn(`plur1bus-reminder: list failed: ${describeError(e)}`);
           }
-          if (active.length === 0) return { text: t("reminder.list_none", { lang, tone }) };
+          if (active.length === 0) return { text: t(`reminder.list_none_${view}`, { lang, tone }) };
           // remindAt kommt aus LanceDB als BigInt: `new Date(1n)` wirft
           // "Cannot convert a BigInt value to a number" — Bernhardines
           // /reminder list fiel am 09.09.2026 genau daran.
           const remindAtMs = (r) => Number(r.remindAt || 0);
           active.sort((a, b) => remindAtMs(a) - remindAtMs(b));
-          const lines = [t("reminder.list_header", { lang, tone })];
+          const lines = [t(`reminder.list_header_${view}`, { lang, tone })];
           for (const r of active) {
             const when = remindAtMs(r) ? new Date(remindAtMs(r)).toISOString().replace("T", " ").slice(0, 16) : "?";
             lines.push(t("reminder.list_item", { lang, tone, vars: {

@@ -6,7 +6,7 @@
  * plus two `gateway_start`/`gateway_stop` pairs (the Obsidian bridge, was
  * index.js:7023-7032, and the Neo maintenance service, was
  * index.js:10319-10341), and the shutdown owner plus its four
- * after-lifecycle service registrations (was index.js:13453-13491). A third
+ * original after-lifecycle service registrations (was index.js:13453-13491). A third
  * `gateway_start`/`gateway_stop` pair — the control-health probe — moved with
  * the command surface into `register-commands.js` instead, since it lives
  * inside the same `registerGatewayMethod` block that builds the control-UI
@@ -125,17 +125,18 @@ export function registerNeoServiceLifecycle(ctx) {
 }
 
 /**
- * Register lifecycle ownership and the four services that depend on it.
+ * Register lifecycle ownership and the services that depend on it.
  * Must be the last statement of `register()`.
  *
  * @param {object} ctx Registration context: `api`, the engine's `closeResources`,
- *   and the five members the after-lifecycle services read.
+ *   and the resources the after-lifecycle services read.
  * @returns {void}
  */
 export function registerGatewayShutdownServices(ctx) {
   const {
     api,
     closeResources,
+    reminderDelivery,
     coordinatesLocalModelGeneration,
     embeddings,
     modelPreparationCoordinator,
@@ -146,7 +147,15 @@ export function registerGatewayShutdownServices(ctx) {
   // The engine owns the closer (engine/lifecycle/close-resources.js,
   // built in createEngine() over the same resources this call used to list);
   // Engine.close() and the host's cleanup share its one promise.
-  const gatewayShutdownRegistered = registerGatewayShutdown(api, { closeResources });
+  const gatewayShutdownRegistered = registerGatewayShutdown(api, {
+    closeResources: reminderDelivery ? async () => {
+      try {
+        await reminderDelivery.stop();
+      } finally {
+        await closeResources();
+      }
+    } : closeResources,
+  });
   registerLocalModelOwnershipServiceAfterLifecycle(api, {
     enabled: coordinatesLocalModelGeneration
       && typeof embeddings?.activateSharedModelOwner === "function",
@@ -167,4 +176,8 @@ export function registerGatewayShutdownServices(ctx) {
     lifecycleRegistered: gatewayShutdownRegistered,
     recovery: reembeddingSwitchRecovery,
   });
+  if (gatewayShutdownRegistered && reminderDelivery?.service) {
+    api.on?.("gateway_stop", reminderDelivery.gatewayStopped);
+    api.registerService?.(reminderDelivery.service);
+  }
 }

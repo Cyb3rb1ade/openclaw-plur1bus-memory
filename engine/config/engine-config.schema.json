@@ -544,6 +544,12 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "delivery": {
+          "type": "string",
+          "enum": ["telegram", "prompt"],
+          "default": "telegram",
+          "description": "Deliver due reminders in bound Telegram direct chats, or use prompt delivery only."
+        },
         "deliveryMode": {
           "type": "string",
           "enum": [
@@ -564,7 +570,7 @@
             "jev",
             "parser"
           ],
-          "description": "Select Jev when a credential is available, or use the relative-time parser."
+          "description": "Select TypeSafe Jev, a custom System One endpoint, or the relative-time parser."
         },
         "jev": {
           "type": "object",
@@ -576,6 +582,11 @@
             },
             "apiKeyEnv": {
               "type": "string"
+            },
+            "baseUrl": {
+              "type": "string",
+              "pattern": "^https?://",
+              "description": "HTTP(S) System One endpoint or base URL, with /v1/systemone appended as needed."
             },
             "model": {
               "type": "string"

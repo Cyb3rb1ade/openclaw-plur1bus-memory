@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createReminderDecider, DEFAULT_REMINDER_DECIDER } from "../lib/reminder-decider.js";
+import { bindHostNetwork, resetHostNetwork } from "../lib/host-network.js";
 
 const zone = "Europe/Berlin";
 const timestamp = Date.parse("2026-03-28T15:00:00Z");
@@ -160,4 +161,85 @@ test("Auto and explicit Jev require a resolvable key, while parser suppresses th
     if (prior === undefined) delete process.env[apiKeyEnv];
     else process.env[apiKeyEnv] = prior;
   }
+});
+
+test("System One URLs, routing priority, and credential scope", async (t) => {
+  const prior = { TYPESAFE_API_KEY: process.env.TYPESAFE_API_KEY, PLUR1BUS_TEST_LOCAL_DECISION: process.env.PLUR1BUS_TEST_LOCAL_DECISION };
+  t.after(() => {
+    for (const [name, value] of Object.entries(prior)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push([url, init.headers.Authorization, init.redirect]);
+    const { questions } = JSON.parse(init.body);
+    const answers = questions.asks ? noulAnswers() : choiceAnswers(questions, {});
+    if (url.startsWith("http://127.0.0.1")) {
+      for (const answer of Object.values(answers)) delete answer.type;
+    }
+    return Response.json({ answers, usage: { input_tokens: 3, output_tokens: 2 } });
+  };
+  const host = "http://127.0.0.1:8080";
+  const direct = host + "/v1/systemone";
+  const run = async (decider, jev, url, key) => {
+    calls.length = 0;
+    const decide = createReminderDecider({ timezone: zone, reminders: { decider, jev } }, { fetchImpl });
+    assert.equal((await decide({ text: "Please remind me to check the meter tomorrow.", timestamp })).verdict, "reminder");
+    assert.deepEqual(calls, Array(2).fill([url, key, "error"]));
+  };
+  delete process.env.TYPESAFE_API_KEY;
+  await run("auto", { baseUrl: host }, direct);
+  await run("auto", { baseUrl: direct }, direct);
+  await run("jev", { baseUrl: host + "/proxy/" }, host + "/proxy/v1/systemone");
+  await run("jev", { baseUrl: "https://decision.example.test" }, "https://decision.example.test/v1/systemone");
+  process.env.TYPESAFE_API_KEY = "fixture-cloud";
+  process.env.PLUR1BUS_TEST_LOCAL_DECISION = "fixture-local-env";
+  await run("auto", { baseUrl: host, apiKey: "fixture-local-explicit" }, "https://api.typesafe.ai/v1/systemone", "Bearer fixture-cloud");
+  await run("jev", { baseUrl: host }, direct);
+  await run("jev", { baseUrl: host, apiKeyEnv: "TYPESAFE_API_KEY" }, direct);
+  await run("jev", { baseUrl: host, apiKey: process.env.TYPESAFE_API_KEY }, direct);
+  await run("jev", { baseUrl: host, apiKey: "fixture-local-explicit" }, direct, "Bearer fixture-local-explicit");
+  await run("jev", { baseUrl: host, apiKeyEnv: "PLUR1BUS_TEST_LOCAL_DECISION" }, direct, "Bearer fixture-local-env");
+  await run("jev", {}, "https://api.typesafe.ai/v1/systemone", "Bearer fixture-cloud");
+  assert.equal(createReminderDecider({ reminders: { decider: "parser", jev: { baseUrl: host } } }, { fetchImpl }), null);
+  for (const baseUrl of ["ftp://host.test", "file:///tmp/fixture", "http:fixture", "http://user:password@fixture.test", "/v1/systemone"]) {
+    assert.throws(() => createReminderDecider({ reminders: { decider: "jev", jev: { baseUrl } } }, { fetchImpl }), /Invalid reminder Decision endpoint/);
+  }
+});
+
+test("System One request deadlines are 3 s, 60 s or the explicit override", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const [settings, timeout] of [
+    [{ apiKey: "fixture-key" }, 3_000],
+    [{ baseUrl: "http://127.0.0.1:8080" }, 60_000],
+    [{ baseUrl: "http://127.0.0.1:8080", timeoutMs: 43_000 }, 43_000],
+  ]) {
+    let signal;
+    const decide = createReminderDecider({ reminders: { decider: "jev", jev: settings } }, {
+      fetchImpl: (_url, init) => {
+        signal = init.signal;
+        return new Promise(() => {});
+      },
+    });
+    const running = decide({ text: "Remind me to check the valve.", timestamp });
+    t.mock.timers.tick(timeout - 1);
+    assert.equal(signal.aborted, false);
+    t.mock.timers.tick(1);
+    assert.deepEqual(await running, { fallback: "timeout" });
+    assert.equal(signal.aborted, true);
+  }
+});
+
+test("the local endpoint goes through the host fetch port", async (t) => {
+  const calls = [];
+  bindHostNetwork({ fetch: async (url, init) => {
+    calls.push({ url, authorization: init.headers.Authorization });
+    return Response.json({ answers: noulAnswers({ asks: 0.1, plan: 0.1 }) });
+  } });
+  t.after(resetHostNetwork);
+  const decide = createReminderDecider({ reminders: { decider: "jev", jev: { baseUrl: "http://127.0.0.1:8080" } } });
+  assert.equal((await decide({ text: "The test lamp is on.", timestamp })).verdict, "none");
+  assert.deepEqual(calls, [{ url: "http://127.0.0.1:8080/v1/systemone", authorization: undefined }]);
 });

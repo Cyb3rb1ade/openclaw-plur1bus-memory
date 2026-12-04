@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import { atomicJsonUpdate } from "../../lib/atomic-json.js";
 import { isInjectedContextText } from "../../lib/neo-arch.js";
 import { isContentFreeHostEnvelope } from "../../lib/recall-quality.js";
-import { createReminderDecider, DEFAULT_REMINDER_DECIDER } from "../../lib/reminder-decider.js";
+import { createReminderDecider, customReminderRequestTimeout, DEFAULT_REMINDER_DECIDER } from "../../lib/reminder-decider.js";
 import { buildReminderText, planReminderExtraction, stripReminderNudge } from "../../lib/reminder-extraction.js";
 import { parseReminderIntent } from "../../lib/reminder-parser.js";
 import { stripMediaOutputIdToken } from "../../lib/speaker-segment-schema.js";
@@ -44,7 +44,8 @@ export function isReminderUserMessage(message) {
 }
 
 function senderId(message) {
-  return message.__openclaw?.senderIdentity?.id ?? message.__openclaw?.senderId;
+  const identityId = message.__openclaw?.senderIdentity?.id;
+  return identityId == null || identityId === "" ? message.__openclaw?.senderId : identityId;
 }
 
 /** Find the current run's last six user messages and keep eligible human inputs.
@@ -65,8 +66,8 @@ export function reminderTurnMessages(messages, inboundIndex) {
     users++;
     if (!isReminderUserMessage(message)) continue;
     const sender = senderId(message);
-    // Do not bind a different known sender to the inbound user's principal.
-    if (inboundSender && sender && sender !== inboundSender) continue;
+    // An inbound principal applies only to candidates with the same sender ID.
+    if (inboundSender != null && inboundSender !== "" && sender !== inboundSender) continue;
     const text = reminderMessageText(message);
     if (text) candidates.push({ message, text, index });
   }
@@ -218,6 +219,13 @@ function shortenReminderText(text) {
   return `${head.replace(/\s+\S*$/, "")}…`;
 }
 
+/** Extend a capture job's budget for up to two local decisions per candidate. */
+export function reminderCaptureJobTimeoutMs(cfg, captureTimeoutMs) {
+  const requestMs = cfg.reminders?.autoExtract === false ? null : customReminderRequestTimeout(cfg.reminders);
+  if (requestMs === null) return captureTimeoutMs;
+  return Math.min(2_147_478_647, captureTimeoutMs + MAX_TURN_MESSAGES * 2 * requestMs);
+}
+
 /** Decide and persist reminders for an already eligible direct turn.
  * @param {object} args Capture configuration, messages, sidecar root, and reminder writer.
  * @returns {Promise<void>}
@@ -243,12 +251,13 @@ export async function captureTurnReminders({ cfg, messages, inboundIndex, items,
     if (!candidates.length || signal?.aborted) return;
     scheduled = cfg.reminders?.skipWhenAgentScheduled !== false && agentScheduledReminder(messages, candidates[0].index + 1);
     let decider;
+    let configurationFallback = "-";
     if (!scheduled) {
       try {
         decider = createReminderDecider(cfg, { fetchImpl });
-        if (!decider && (cfg.reminders?.decider ?? DEFAULT_REMINDER_DECIDER) !== "parser") fallback = "no-key";
+        if (!decider && (cfg.reminders?.decider ?? DEFAULT_REMINDER_DECIDER) !== "parser") configurationFallback = "no-key";
       } catch {
-        fallback = "configuration";
+        configurationFallback = "configuration";
       }
     }
     // Claim before calling Jev or initiating a reminder write. Capture retries can
@@ -256,17 +265,28 @@ export async function captureTurnReminders({ cfg, messages, inboundIndex, items,
     const claimed = await claimMessages(baseDbPath, agentId, sessionKey, scheduled || decider
       ? candidates : candidates.filter(candidate => candidate.index === inboundIndex));
     if (scheduled || signal?.aborted || claimed.length === 0) return;
+    fallback = configurationFallback;
     const checkedAt = Date.now();
     if (decider) {
-      counts.checked = claimed.length;
-      const results = await Promise.all(claimed.map(async ({ text, index, message }) => {
+      const check = async ({ text, index, message }) => {
+        counts.checked++;
         try {
           return await decider({ text, timestamp: messageTimestamp(message), previousAssistant: priorText(messages, index, "assistant"),
             previousUser: priorText(messages, index, "user") }, signal);
         } catch {
           return { fallback: "invalid-response" };
         }
-      }));
+      };
+      let results;
+      if (cfg.reminders?.jev?.baseUrl) {
+        results = [];
+        for (const candidate of claimed) {
+          if (signal?.aborted) return;
+          results.push(await check(candidate));
+        }
+      } else {
+        results = await Promise.all(claimed.map(check));
+      }
       fallback = results.find(result => result.fallback)?.fallback ?? "-";
       if (signal?.aborted) return;
       if (fallback === "-") {
@@ -297,7 +317,9 @@ export async function captureTurnReminders({ cfg, messages, inboundIndex, items,
   } catch {
     fallback = "capture-error";
   } finally {
-    const safeId = isSafeAgentId(agentId) ? agentId : "invalid";
-    logger?.info?.(`plur1bus-reminder: decide agent=${safeId} checked=${counts.checked} reminder=${counts.reminder} unsure=${counts.unsure} none=${counts.none} agent_scheduled=${Number(scheduled)} fallback=${fallback}`);
+    if (counts.checked > 0 || scheduled || fallback !== "-") {
+      const safeId = isSafeAgentId(agentId) ? agentId : "invalid";
+      logger?.info?.(`plur1bus-reminder: decide agent=${safeId} checked=${counts.checked} reminder=${counts.reminder} unsure=${counts.unsure} none=${counts.none} agent_scheduled=${Number(scheduled)} fallback=${fallback}`);
+    }
   }
 }

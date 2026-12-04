@@ -33,7 +33,7 @@ import { resolveMemoryRequestContext } from "../../lib/memory-request-context.js
 import { shouldTriggerReflection } from "../../lib/meta-cognition.js";
 import { createNeoStore, isInjectedContextText, turnEventsFromMessages, turnIdentityParams } from "../../lib/neo-arch.js";
 import { graphEdgeExistenceIndex } from "../../lib/graph-edge-index.js";
-import { captureTurnReminders } from "./reminder-capture.js";
+import { captureTurnReminders, reminderCaptureJobTimeoutMs } from "./reminder-capture.js";
 import { saveReminder } from "../../lib/reminder-store.js";
 import { reminderTurnSession } from "../../lib/reminder-visibility.js";
 import { classifyCaptureSource, isBackgroundTurn, shouldSkipAutoCaptureForInternalTurn } from "../../lib/runtime-scheduler.js";
@@ -333,7 +333,13 @@ export function createTurnCapture(ctx) {
     if (!workspacePolicyGuard.automatic(memoryCtx).allowed) return undefined;
 
     // Rückgabe des Capture-Promises ermöglicht Tests, auf Abschluss zu warten.
-    return runtimeScheduler.enqueueCapture(agentId, { background, ...(opts.signal ? { signal: opts.signal } : {}) }, detachPostTurnWork(async (signal) => {
+    const normalTimeoutMs = runtimeScheduler.config.captureTimeoutMs;
+    const localBudgetMs = reminderCaptureJobTimeoutMs(cfg, normalTimeoutMs);
+    const timeoutMs = localBudgetMs > normalTimeoutMs && !captureSource && reminderTurnSession({
+      event, hookCtx, memoryCtx, agentContext: opts.agentContext,
+      hasInbound: event.messages?.some((message) => message?.role === "user"),
+    }) ? localBudgetMs : normalTimeoutMs;
+    return runtimeScheduler.enqueueCapture(agentId, { background, timeoutMs, ...(opts.signal ? { signal: opts.signal } : {}) }, detachPostTurnWork(async (signal) => {
       const captureStartedAt = Date.now();
       const throwIfCaptureAborted = () => {
         if (!signal?.aborted) return;
@@ -552,7 +558,7 @@ export function createTurnCapture(ctx) {
               // A short acceptance can be the first write to this agent's table.
               if (!db.table) await db.init();
               if (signal?.aborted) return;
-              await saveReminder(db, {
+              const saved = await saveReminder(db, {
                 ...reminder,
                 agentId,
                 workspaceKey: hookCtx?.workspaceDir || "default",
@@ -561,6 +567,7 @@ export function createTurnCapture(ctx) {
                 ownerUserId: opts.provedUserPrincipal || opts.memoryCtx?.userPrincipal || "",
                 embeddings,
               });
+              opts.onReminderSaved?.(agentId, saved);
             },
           });
         };

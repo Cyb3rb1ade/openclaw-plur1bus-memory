@@ -1546,13 +1546,15 @@ sofern der Host ihn für diesen Zug nachweist.
 
 | Einstellung | Verhalten |
 |---|---|
-| `reminders.decider` | `auto` (Vorgabe) und `jev` nutzen Jev mit auflösbarem Schlüssel. Bei fehlendem Schlüssel oder einem Anfragefehler prüft der Regex-Parser die eingehende Nachricht. `parser` nutzt diesen Pfad direkt. |
+| `reminders.decider` | `auto` (Vorgabe) wählt zuerst TypeSafe mit auflösbarem Schlüssel, dann die konfigurierte `baseUrl`, dann den Zeitparser. `jev` wählt bei gesetzter `baseUrl` diesen Endpunkt, ansonsten TypeSafe. `parser` nutzt direkt den Zeitparser. Bei einem Anfragefehler prüft der Zeitparser die eingehende Nachricht. |
 | `reminders.jev.apiKey` | Jev-Schlüssel als Klarwert oder vom Host aufgelöster SecretRef. |
-| `reminders.jev.apiKeyEnv` | Umgebungsvariable für den Schlüssel. Vorgabe ist `TYPESAFE_API_KEY`. |
+| `reminders.jev.apiKeyEnv` | Umgebungsvariable für den Schlüssel. Ohne eigene Adresse ist `TYPESAFE_API_KEY` die Vorgabe. |
+| `reminders.jev.baseUrl` | HTTP(S)-Adresse des System-One-Endpunkts. Bei einer Basisadresse hängt das Plugin `/v1/systemone` an den Pfad an. |
 | `reminders.jev.model` | Vorgabe ist `jev-latest`. |
-| `reminders.jev.timeoutMs` | Zeitlimit je Jev-Anfrage in Millisekunden. Vorgabe sind 3.000 ms. |
+| `reminders.jev.timeoutMs` | Zeitlimit je Modellanfrage. Vorgabe sind 3.000 ms für TypeSafe und 60.000 ms für die eigene Adresse. |
 | `reminders.jev.yesThreshold`, `noThreshold` | Grenzen für ein positives bzw. negatives Urteil. Vorgaben sind 0,7 und 0,3. Liegt die untere Grenze über der oberen, gelten beide Vorgaben. |
 | `reminders.skipWhenAgentScheduled` | Bei `true` (Vorgabe) hat ein Automationsaufruf des Agenten im selben Lauf Vorrang. |
+| `reminders.delivery` | `telegram` (Vorgabe) sendet fällige Reminder in den ursprünglichen Telegram-Direktchat mit eindeutig gebundenem Bot-Konto. `prompt` verwendet ausschließlich Prompt-Hinweise. |
 
 Termine beziehen sich auf den Zeitstempel der Nachricht. Für Kalenderangaben
 gilt `timezone` aus der Plugin-Konfiguration, sonst die lokale Zeitzone des
@@ -1560,13 +1562,38 @@ Servers. Jev erhält den Nachrichtentext und begrenzte Ausschnitte der vorherige
 Nutzer- und Assistant-Nachricht. Zur Deduplizierung speichert das Plugin je Agent
 bis zu 2.000 Nachrichten-Hashes für höchstens 30 Tage.
 
-Fällige Reminder erscheinen im Prompt des nächsten Nutzerzugs im
-Ursprungsgespräch. Das gilt auch im Wartungspfad bei abgeschaltetem Auto-Recall.
-Threads gehören zum selben Chat. Bei einer geteilten Sitzung wird ein Reminder
-zurückgehalten, wenn gespeicherter und aktueller nachgewiesener Principal
-verschieden sind. `/plur1bus reminders list` zeigt alle sichtbaren aktiven
-Reminder unabhängig vom Termin. Für `cancel` gilt zusätzlich die
-Berechtigungsprüfung für schreibende Befehle.
+### Lokales Decision-Modell
+
+Ein kompatibles GGUF-Modell lässt sich ab llama.cpp b11960 zum Beispiel mit
+`llama-server -m <modell.gguf> --host 127.0.0.1 --port 8080` starten. Setze
+`reminders.jev.baseUrl` auf `http://127.0.0.1:8080` oder
+`http://127.0.0.1:8080/v1/systemone`. Mit `reminders.decider: "jev"` ist diese
+Adresse auch bei vorhandenem TypeSafe-Schlüssel ausgewählt. Der eigene Endpunkt
+braucht keinen Schlüssel. Falls er einen verlangt, verwende `apiKey` oder
+`apiKeyEnv` ausdrücklich für diesen Endpunkt. `TYPESAFE_API_KEY` aus der
+Umgebung bleibt dem TypeSafe-Standardendpunkt vorbehalten. Auf der CPU dauert
+eine Anfrage je nach Modell etwa 5 bis 40 Sekunden. Pro Nachricht sind bis zu
+zwei Anfragen möglich. Bei eigener Adresse prüft das Plugin die Nachrichten
+eines Zugs nacheinander.
+
+### Zustellung und Liste
+
+Ein Zeitgeber im OpenClaw-Gateway plant Telegram-Nachrichten zum gespeicherten
+Termin. Threads gehören zum selben Chat. Nach der Zustellung erhält der Agent
+beim nächsten Nutzerzug im Ursprungsgespräch einmalig einen Hinweis mit dem
+Zustellzeitpunkt. Für andere Kanäle und nach drei erfolglosen Versandversuchen
+erscheint der fällige Reminder im Prompt. Die Versuche liegen mindestens zwei
+Minuten auseinander. Bleibt das Ergebnis eines bereits begonnenen Versands
+ungeklärt, bleibt dessen Zustand gespeichert und der Versand wird nicht erneut
+angestoßen. Prompt-Hinweise erscheinen auch bei kurzen Nachrichten und bei
+abgeschaltetem Auto-Recall. `deliveryMode` und `webhookUrl` konfigurieren den
+separaten Dispatch-Job.
+
+Bei einer geteilten Sitzung wird ein Reminder zurückgehalten, wenn gespeicherter
+und aktueller nachgewiesener Principal verschieden sind.
+`/plur1bus reminders list` zeigt die sichtbaren offenen Reminder unabhängig vom
+Termin. `/plur1bus reminders list all` zeigt auch bereits zugestellte Reminder.
+Für `cancel` gilt zusätzlich die Berechtigungsprüfung für schreibende Befehle.
 
 Alt-Reminder ohne Sitzungsschlüssel sind nur im nachgewiesenen Direktchat
 des Besitzers sichtbar. Dafür muss der Absender der Chat-Peer sein und der

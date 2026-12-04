@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { agentScheduledReminder, captureTurnReminders, isReminderUserMessage, reminderTurnMessages } from "../engine/capture/reminder-capture.js";
+import { agentScheduledReminder, captureTurnReminders, isReminderUserMessage, reminderCaptureJobTimeoutMs, reminderTurnMessages } from "../engine/capture/reminder-capture.js";
 import { captureMessageItems } from "../engine/capture/capture-turn.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
@@ -160,7 +160,7 @@ test("Jev failures fall back to the inbound parser path and keep its item gates"
     await run();
     assert.deepEqual(saved, [{ text: messages[1].content, remindAt: now + 720_000, initialStatus: "scheduled" }]);
     assert.equal(seen.length, scenario.calls);
-    assert.equal(logs.length, 2);
+    assert.equal(logs.length, 1);
     assert.ok(logs[0].endsWith(`fallback=${scenario.fallback}`));
   }
   const noTopic = fixture([user("In einer halben Stunde.")], { reminders: { decider: "parser" } });
@@ -189,4 +189,43 @@ test("message sidecar limits its age and size", async () => {
   assert.equal(retained.length, 2000);
   assert.equal(retained[0].key, "key-1");
   assert.match(retained.at(-1).key, /^[a-f0-9]{64}$/);
+});
+
+test("known inbound sender requires the same sender on earlier messages", () => {
+  const messages = [
+    user("same sender"),
+    user("missing sender ID", { __openclaw: { senderIdentity: { senderKind: "human" } } }),
+    user("missing metadata", { __openclaw: undefined }),
+    user("incoming"),
+  ];
+  assert.deepEqual(reminderTurnMessages(messages, 3).map(row => row.text), ["same sender", "incoming"]);
+});
+
+test("local decisions run in sequence, and empty or copied turns do not log", async () => {
+  const messages = [user("Check the blue lamp tomorrow."), user("Please also check the filter tomorrow.")];
+  const reminders = { decider: "jev", jev: { baseUrl: "http://127.0.0.1:8080" } };
+  const first = Promise.withResolvers();
+  const waiting = Promise.withResolvers();
+  const f = fixture(messages, { reminders, fetchImpl: async (state, questions) => {
+    if (state.user_message === messages[0].content && questions.asks) {
+      waiting.resolve();
+      await first.promise;
+    }
+    return questions.asks ? screen(0.9) : timing(questions);
+  } });
+  const running = f.run();
+  await waiting.promise;
+  assert.deepEqual(f.seen.map(call => call.stage), ["screen"]);
+  first.resolve();
+  await running;
+  assert.deepEqual(f.seen.map(call => [call.state.user_message, call.stage]), [
+    [messages[0].content, "screen"], [messages[0].content, "time"],
+    [messages[1].content, "screen"], [messages[1].content, "time"],
+  ]);
+  assert.equal(f.saved.length, 2);
+  await f.run();
+  await f.run([user("/list"), assistant()]);
+  assert.equal(f.logs.length, 1);
+  assert.equal(reminderCaptureJobTimeoutMs({ reminders }, 60_000), 780_000);
+  assert.equal(reminderCaptureJobTimeoutMs({ reminders: { ...reminders, decider: "parser" } }, 60_000), 60_000);
 });

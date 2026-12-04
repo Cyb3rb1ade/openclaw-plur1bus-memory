@@ -570,6 +570,7 @@ class MemoryDB {
     if (normalized.workspaceKey == null) normalized.workspaceKey = "";
     if (normalized.memoryKind == null) normalized.memoryKind = "memory";
     if (normalized.reminderStatus == null) normalized.reminderStatus = "";
+    if (normalized.reminderDeliveryChannel == null) normalized.reminderDeliveryChannel = "";
     if (normalized.remindAt == null) normalized.remindAt = 0;
     if (normalized.remindedAt == null) normalized.remindedAt = 0;
     if (normalized.dispatchedAt == null) normalized.dispatchedAt = 0;
@@ -736,6 +737,7 @@ class MemoryDB {
             { name: 'updatedAt', valueSql: '0' },
             { name: 'memoryKind', valueSql: "'memory'" },
             { name: 'reminderStatus', valueSql: "''" },
+            { name: 'reminderDeliveryChannel', valueSql: "''" },
             { name: 'remindAt', valueSql: '0' },
             { name: 'remindedAt', valueSql: '0' },
             { name: 'dispatchedAt', valueSql: '0' },
@@ -864,6 +866,7 @@ class MemoryDB {
             workspaceKey: "",
             memoryKind: "memory",
             reminderStatus: "",
+            reminderDeliveryChannel: "",
             remindAt: 0,
             remindedAt: 0,
             dispatchedAt: 0,

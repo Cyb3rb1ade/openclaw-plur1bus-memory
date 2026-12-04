@@ -38,6 +38,7 @@ export const DEPLOY_FILES = [
   "adapter/openclaw/register-maintenance-hook.js",
   "adapter/openclaw/register-recall-hook.js",
   "adapter/openclaw/register-recall-prewarm.js",
+  "adapter/openclaw/register-reminder-delivery.js",
   "adapter/openclaw/proved-turn-principals.js",
   "adapter/openclaw/register-capture-hook.js",
   "adapter/openclaw/register-commands.js",
