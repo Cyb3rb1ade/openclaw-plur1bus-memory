@@ -7,19 +7,31 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.21.21] — 2026-12-04
+
 ### Hinzugefügt
 
-- **Telegram-Rückfragen für Reminder.** Bei einem unsicheren Urteil kann das Plugin im Ursprungsgespräch nachfragen und einen Termin per Knopfdruck setzen. Frühere Knopf-Antworten desselben Besitzers können dem Decision-Modell als Beispiele dienen. Wiederholt abgelehnte Rückfragen zu eigenen Vorhaben pausieren. [Konfiguration](docs/configuration.md#reminder)
-
-- **Lokale Decision-Modelle und Telegram-Zustellung für Reminder.** Die Erkennung unterstützt eine eigene System-One-Adresse, etwa für llama.cpp. Das Gateway kann fällige Reminder im ursprünglichen Telegram-Direktchat zustellen. Der Agent erhält im nächsten Nutzerzug einen Zustellhinweis. Die Reminder-Liste zeigt standardmäßig offene Einträge und mit `list all` auch zugestellte. [Konfiguration](docs/configuration.md#reminder)
-
-- **Reminder-Erkennung mit Jev.** Mit Jev-Schlüssel prüft die Erfassung bis zu sechs Nutzernachrichten im Direktchat. Sie speichert klare Erinnerungsbitten mit aufgelöstem Termin und lässt Automationen des Agenten aus demselben Lauf vorgehen. Ohne Schlüssel oder bei einem Anfragefehler greift der bisherige Zeitparser. [Konfiguration](docs/configuration.md#reminder)
-
-- **Engine-Vertrag 1.17.0 — `admin.reembedding.validate`.** Die Fassade reicht den vorhandenen Schritt des Koordinators durch: `engine.admin.reembedding.validate({ id })` prüft Quellversionen, die Ziel-Generation (`validateGeneration`) und die semantische Recall-Probe mit dem Zielprovider und setzt den Datensatz von `validating` auf `ready_to_switch`. Schlägt etwas fehl, lehnt der Aufruf mit dem Grund ab und der Datensatz bleibt `validating`; umgeschaltet wird nichts. Eine Quelle ohne Erinnerungen (Tabelle eines Agenten existiert, ist aber leer) hat nichts abzurufen: dort ist die Generationsprüfung die ganze Validierung, statt dass die Migration mit „requires at least one source memory“ scheitert. Damit kann ein Host mit eigenem Switch (der Harness) eine Migration abschließen, statt in `validating` stehen zu bleiben. `switch`/`rollback` der Engine bleiben unverändert. Test-Seam `testOptions.internals.reembeddingTargetProvider` (wie `internals.embeddings`): ein Stub-Zielprovider, damit eine Migration ohne Modell-Download läuft. Typ und Konformanz (`AdminOps.reembedding.validate`), Schema-`x-contract`, `docs/engine-api.md`. Tests: `tests/engine-reembedding-validate.test.js` (echter LanceDB-Store im Temp-Verzeichnis: Fassade → Koordinator, plan → apply → validate → `ready_to_switch`, fehlgeschlagene Probe und Recall-Fehltreffer bleiben `validating`, leere Quelle). Package-Version bleibt 7.18.4.
+- **Reminder-Erkennung mit einem Decision-Modell.** Bisher wurde jede Nutzernachricht mit einer relativen Zeitangabe zum Reminder, auch Fragen wie „Welches Datum ist in 1000 Tagen?“. Jetzt beurteilt Jev (TypeSafe) im Direktchat bis zu sechs Nutzernachrichten eines Zugs: ob der Nutzer um eine Erinnerung bittet und zu welchem Termin. Feste Zeiten („morgen früh um acht“) und Zahlwörter („in sieben Tagen“) werden aufgelöst, jede Nachricht wird nur einmal beurteilt. Hat der Agent im selben Lauf selbst eine Automation angelegt, legt das Plugin keinen Reminder an (`reminders.skipWhenAgentScheduled`). Ohne Schlüssel oder bei einem Fehler entscheidet der bisherige Zeitparser. Gemessen an 1.231 echten Direktnachrichten: 11 von 11 Erinnerungsbitten erkannt, 6 direkt mit Termin und 5 über eine Rückfrage, kein falscher Reminder; der bisherige Parser fand eine. [Konfiguration](docs/configuration.md#reminder)
+- **Lokale Decision-Modelle.** `reminders.jev.baseUrl` richtet die Erkennung auf eine eigene System-One-Adresse, etwa llama.cpp mit LiquidAI d1-2B. Ein TypeSafe-Schlüssel aus der Umgebung geht nie an eine fremde Adresse. Mit eigener Adresse gilt als untere Schwelle 0,45 statt 0,3. Die Doku nennt Modell, Startbefehl, gemessene Laufzeit und Lizenz.
+- **Pünktliche Zustellung per Telegram.** Ein fälliger Reminder aus einem Telegram-Direktchat kommt zum Termin als eigene Nachricht in dieses Gespräch, höchstens einmal. Der Agent erfährt es beim nächsten Nutzerzug mit Datum und Ortszeit. Reminder, die mehr als `reminders.deliveryMaxLateMinutes` (120) überfällig sind, erscheinen wie bisher im Prompt. `reminders.delivery: "prompt"` stellt das bisherige Verhalten her.
+- **Rückfrage per Knopf.** Bei einem unsicheren Urteil fragt das Plugin im Ursprungsgespräch nach, mit „Ja“/„Nein“ oder Terminvorschlägen. Die Knopf-Antworten desselben Besitzers bekommt das Decision-Modell später als Beispiele; wiederholt abgelehnte Rückfragen zu eigenen Vorhaben pausieren. Höchstens fünf Rückfragen je Gespräch und Tag, offene Fragen verfallen nach zwölf Stunden. [Konfiguration](docs/configuration.md#reminder)
+- **Engine-Vertrag 1.17.0 — `admin.reembedding.validate`.** Die Fassade reicht den vorhandenen Schritt des Koordinators durch: `engine.admin.reembedding.validate({ id })` prüft Quellversionen, die Ziel-Generation (`validateGeneration`) und die semantische Recall-Probe mit dem Zielprovider und setzt den Datensatz von `validating` auf `ready_to_switch`. Schlägt etwas fehl, lehnt der Aufruf mit dem Grund ab und der Datensatz bleibt `validating`; umgeschaltet wird nichts. Eine Quelle ohne Erinnerungen (Tabelle eines Agenten existiert, ist aber leer) hat nichts abzurufen: dort ist die Generationsprüfung die ganze Validierung, statt dass die Migration mit „requires at least one source memory“ scheitert. Damit kann ein Host mit eigenem Switch (der Harness) eine Migration abschließen, statt in `validating` stehen zu bleiben. `switch`/`rollback` der Engine bleiben unverändert. Test-Seam `testOptions.internals.reembeddingTargetProvider` (wie `internals.embeddings`): ein Stub-Zielprovider, damit eine Migration ohne Modell-Download läuft. Typ und Konformanz (`AdminOps.reembedding.validate`), Schema-`x-contract`, `docs/engine-api.md`. Tests: `tests/engine-reembedding-validate.test.js` (echter LanceDB-Store im Temp-Verzeichnis: Fassade → Koordinator, plan → apply → validate → `ready_to_switch`, fehlgeschlagene Probe und Recall-Fehltreffer bleiben `validating`, leere Quelle).
 
 ### Geändert
 
+- **`/plur1bus reminders list`** zeigt nur noch offene Reminder, `list all` auch zugestellte.
 - Eine Re-Embedding-Migration, deren Quelltabellen alle leer sind, besteht die Validierung jetzt über den Generationscheck, statt mit „requires at least one source memory“ abzubrechen; das gilt auch für OpenClaws eigenen Ablauf.
+
+### Behoben
+
+- **Reminder bei sehr kurzen Nachrichten.** Fällige Reminder und Zustellhinweise fielen bei Nutzernachrichten unter fünf Zeichen weg. Jetzt entfällt dort nur der Recall.
+
+### Hinweise für Betreiber
+
+- Zwei neue Spalten (`reminderDeliveryChannel`, `reminderQuestionText`) entstehen beim ersten Öffnen jeder Agenten-Tabelle.
+- Neu unter `{baseDbPath}/_reminder-decisions/`: Hashes bereits beurteilter Nachrichten und das Antwortbuch der Rückfragen (Modus 0600).
+- Jev bzw. das lokale Modell erhält den Nachrichtentext und kurze Ausschnitte der vorherigen Nutzer- und Assistant-Nachricht.
+- Bestehende Reminder werden nicht migriert.
 
 ## [7.21.20] — 2026-12-03
 
