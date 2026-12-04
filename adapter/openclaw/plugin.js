@@ -44,6 +44,8 @@ import { registerMemoryTools, registerMemoryCapability } from "./register-tools.
 import { registerDeferredFeatureCronBootstrap, registerUnsafeDirectCronGuard } from "./register-cron.js";
 import { registerGatewayShutdownServices, registerNeoServiceLifecycle, registerNeoWorkerWarmUp, registerObsidianBridgeLifecycle } from "./register-gateway.js";
 import { registerRecallPrewarm } from "./register-recall-prewarm.js";
+import { registerReminderDelivery } from "./register-reminder-delivery.js";
+import { registerReminderQuestions } from "./register-reminder-questions.js";
 import { createProvedTurnPrincipals } from "./proved-turn-principals.js";
 import { CORRECTION_PREVIEW_CHARS } from "../../engine/runtime/constants.js";
 import { callLlm } from "../../engine/runtime/llm-calls.js";
@@ -303,6 +305,10 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
   registerNeoWorkerWarmUp({ api, host, neoWorkerRuntime });
   // 4b. 7.21.1: read-only warm recall per chat agent shortly after the start.
   registerRecallPrewarm({ api, host, engine, cfg });
+  const reminderDelivery = registerReminderDelivery({
+    api, host, cfg, pool, baseDbPath, automaticWorkspacePolicyDecision,
+  });
+  const askReminderQuestion = registerReminderQuestions({ api, host, cfg, pool, baseDbPath, reminderDelivery });
   // 7.21.1: recall → capture hand-over of proved user principals per turn.
   const provedTurnPrincipals = createProvedTurnPrincipals();
   // 4a. 7.19.0: the independent Jev mood owner (lib/jevEmotionRuntime.js),
@@ -575,10 +581,26 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
     registerCaptureHook({
       api,
       ...internals.captureContext,
-      captureTurn: (event, hookCtx, opts = {}) => captureTurn(event, hookCtx, {
-        ...opts,
-        provedUserPrincipal: opts.provedUserPrincipal ?? provedTurnPrincipals.userPrincipalFor(event, hookCtx),
-      }),
+      captureTurn: async (event, hookCtx, opts = {}) => {
+        const sends = [];
+        let capturing = true;
+        try {
+          return await captureTurn(event, hookCtx, {
+            ...opts,
+            provedUserPrincipal: opts.provedUserPrincipal ?? provedTurnPrincipals.userPrincipalFor(event, hookCtx),
+            onReminderSaved: reminderDelivery.onSaved,
+            onReminderQuestion: askReminderQuestion && (async (question) => {
+              const send = await askReminderQuestion(question);
+              if (!send) return;
+              if (capturing) sends.push(send);
+              else await send(); // A write that settles after capture timed out is cancelled by its signal.
+            }),
+          });
+        } finally {
+          capturing = false;
+          await Promise.all(sends.map(send => send()));
+        }
+      },
     });
   }
 
@@ -657,16 +679,19 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
     registerRecallHook({
       api,
       ...internals.recallContext,
+      canDispatchReminder: reminderDelivery.canDispatch,
       provedTurnPrincipals,
       lightVoicePromptContext: createLightVoicePromptContext({ baseDbPath, automaticWorkspacePolicyDecision, policyNeedsWorkspaceDir: true }),
     });
-  } else if (neoEnabled || schicht15Enabled || gcEnabled) {
-    // Auto-recall is off — record hook dispatch and run non-recall maintenance/nudges only.
+  } else {
+    // Reminder notices are still available when auto-recall is off.
     registerMaintenanceHook({
       api,
       host,
       automaticWorkspacePolicyDecision,
       buildMaintenanceNudges,
+      canDispatchReminder: reminderDelivery.canDispatch,
+      remindersOnly: !neoEnabled && !schicht15Enabled && !gcEnabled,
       lightVoicePromptContext: createLightVoicePromptContext({ baseDbPath, automaticWorkspacePolicyDecision }),
       gcEnabled,
       getNeoStore,
@@ -682,6 +707,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
       schicht15Enabled,
       stateDir: host.stateDir,
       temporalContextEnabled,
+      timeZone: cfg.timezone,
     });
   }
 
@@ -718,6 +744,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
   registerGatewayShutdownServices({
     api,
     closeResources,
+    reminderDelivery,
     coordinatesLocalModelGeneration,
     embeddings,
     modelPreparationCoordinator,

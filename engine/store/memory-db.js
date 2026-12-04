@@ -570,12 +570,14 @@ class MemoryDB {
     if (normalized.workspaceKey == null) normalized.workspaceKey = "";
     if (normalized.memoryKind == null) normalized.memoryKind = "memory";
     if (normalized.reminderStatus == null) normalized.reminderStatus = "";
+    if (normalized.reminderDeliveryChannel == null) normalized.reminderDeliveryChannel = "";
     if (normalized.remindAt == null) normalized.remindAt = 0;
     if (normalized.remindedAt == null) normalized.remindedAt = 0;
     if (normalized.dispatchedAt == null) normalized.dispatchedAt = 0;
     if (normalized.acknowledgedAt == null) normalized.acknowledgedAt = 0;
     if (normalized.cancelledAt == null) normalized.cancelledAt = 0;
     if (normalized.reminderKey == null) normalized.reminderKey = "";
+    if (normalized.reminderQuestionText == null) normalized.reminderQuestionText = "";
     if (normalized.dispatchCount == null) normalized.dispatchCount = 0;
     if (normalized.lastDispatchAttemptAt == null) normalized.lastDispatchAttemptAt = 0;
     if (normalized.nextDispatchAttemptAt == null) normalized.nextDispatchAttemptAt = 0;
@@ -736,12 +738,14 @@ class MemoryDB {
             { name: 'updatedAt', valueSql: '0' },
             { name: 'memoryKind', valueSql: "'memory'" },
             { name: 'reminderStatus', valueSql: "''" },
+            { name: 'reminderDeliveryChannel', valueSql: "''" },
             { name: 'remindAt', valueSql: '0' },
             { name: 'remindedAt', valueSql: '0' },
             { name: 'dispatchedAt', valueSql: '0' },
             { name: 'acknowledgedAt', valueSql: '0' },
             { name: 'cancelledAt', valueSql: '0' },
             { name: 'reminderKey', valueSql: "''" },
+            { name: 'reminderQuestionText', valueSql: "''" },
             { name: 'dispatchCount', valueSql: '0' },
             { name: 'lastDispatchAttemptAt', valueSql: '0' },
             { name: 'nextDispatchAttemptAt', valueSql: '0' },
@@ -864,12 +868,14 @@ class MemoryDB {
             workspaceKey: "",
             memoryKind: "memory",
             reminderStatus: "",
+            reminderDeliveryChannel: "",
             remindAt: 0,
             remindedAt: 0,
             dispatchedAt: 0,
             acknowledgedAt: 0,
             cancelledAt: 0,
             reminderKey: "",
+            reminderQuestionText: "",
             dispatchCount: 0,
             lastDispatchAttemptAt: 0,
             nextDispatchAttemptAt: 0,

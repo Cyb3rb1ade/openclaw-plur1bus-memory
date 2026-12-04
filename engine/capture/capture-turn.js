@@ -33,10 +33,10 @@ import { resolveMemoryRequestContext } from "../../lib/memory-request-context.js
 import { shouldTriggerReflection } from "../../lib/meta-cognition.js";
 import { createNeoStore, isInjectedContextText, turnEventsFromMessages, turnIdentityParams } from "../../lib/neo-arch.js";
 import { graphEdgeExistenceIndex } from "../../lib/graph-edge-index.js";
-import { planReminderExtraction } from "../../lib/reminder-extraction.js";
+import { captureTurnReminders, reminderCaptureJobTimeoutMs } from "./reminder-capture.js";
 import { saveReminder } from "../../lib/reminder-store.js";
 import { reminderTurnSession } from "../../lib/reminder-visibility.js";
-import { classifyCaptureSource, isBackgroundTurn, shouldSkipAutoCaptureForInternalTurn } from "../../lib/runtime-scheduler.js";
+import { classifyCaptureSource, DEFAULT_CAPTURE_TIMEOUT_MS, isBackgroundTurn, shouldSkipAutoCaptureForInternalTurn } from "../../lib/runtime-scheduler.js";
 import { isWorkspaceSubagent } from "../../lib/chat-model.js";
 import { normalizeMemorySessionKey } from "../../lib/query-echo.js";
 import { isContentFreeHostEnvelope } from "../../lib/recall-quality.js";
@@ -333,7 +333,13 @@ export function createTurnCapture(ctx) {
     if (!workspacePolicyGuard.automatic(memoryCtx).allowed) return undefined;
 
     // Rückgabe des Capture-Promises ermöglicht Tests, auf Abschluss zu warten.
-    return runtimeScheduler.enqueueCapture(agentId, { background, ...(opts.signal ? { signal: opts.signal } : {}) }, detachPostTurnWork(async (signal) => {
+    const normalTimeoutMs = runtimeScheduler.config?.captureTimeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS;
+    const localBudgetMs = reminderCaptureJobTimeoutMs(cfg, normalTimeoutMs);
+    const timeoutMs = localBudgetMs > normalTimeoutMs && !captureSource && reminderTurnSession({
+      event, hookCtx, memoryCtx, agentContext: opts.agentContext,
+      hasInbound: event.messages?.some((message) => message?.role === "user"),
+    }) ? localBudgetMs : normalTimeoutMs;
+    return runtimeScheduler.enqueueCapture(agentId, { background, timeoutMs, ...(opts.signal ? { signal: opts.signal } : {}) }, detachPostTurnWork(async (signal) => {
       const captureStartedAt = Date.now();
       const throwIfCaptureAborted = () => {
         if (!signal?.aborted) return;
@@ -423,7 +429,7 @@ export function createTurnCapture(ctx) {
               // Ohne Frist lief er bis zum Worker-Abbruch (55 s) und der
               // Hook kehrte erst nach ~62 s zurueck — jenseits der 60 s
               // des Hosts; bei Bernhardine an jedem Turn (09.09.2026).
-              const remainingMs = runtimeScheduler.config.captureTimeoutMs
+              const remainingMs = normalTimeoutMs
                 - (Date.now() - captureStartedAt) - NEO_HOOK_DRAIN_MARGIN_MS;
               if (remainingMs < NEO_HOOK_DRAIN_MIN_MS) {
                 host.logger.info(`plur1bus-neo: embedding queue drain skipped — ${Math.max(0, remainingMs)}ms left in the capture budget`);
@@ -513,12 +519,6 @@ export function createTurnCapture(ctx) {
           host.logger.info(`memory-lancedb-namespaced: filtered ${beforeFilter - items.length} injected-context item(s) before capture${hostEnvelopes ? ` (${hostEnvelopes} content-free host envelope(s))` : ""}`);
         }
 
-        if (items.length === 0) {
-          host.logger.info(`memory-lancedb-namespaced: no texts to capture`);
-          return;
-        }
-
-        host.logger.info(`memory-lancedb-namespaced: found ${items.length} texts to capture for agent=${agentId}${background ? " (background)" : ""}`);
         const contextOrigin = String(event?.origin || event?.source || hookCtx?.origin || hookCtx?.source || "").toLowerCase();
         const contextKind = String(event?.kind || event?.type || hookCtx?.kind || hookCtx?.type || "").toLowerCase();
         // v2.2.0: hookCtx.chatType direkt prüfen (zuverlässiger als Text-Heuristik)
@@ -544,6 +544,48 @@ export function createTurnCapture(ctx) {
         const itemOrigin = (it) => (captureOrigin === "dm" && it?.messageSource ? it.messageSource : captureOrigin);
         // 7.20.10: echter Sitzungsschlüssel des Hosts für den Session-Echo-Filter.
         const captureSessionKey = normalizeMemorySessionKey(hookCtx?.sessionKey || event?.sessionKey);
+        const captureReminders = async () => {
+          if (!reminderAutoExtract || background || isGroupSession || captureSource) return;
+          const inboundIndex = event.messages.findLastIndex((message) => message?.role === "user");
+          const reminderSession = reminderTurnSession({
+            event, hookCtx, memoryCtx, agentContext: opts.agentContext, hasInbound: inboundIndex >= 0,
+          });
+          if (!reminderSession) return;
+          const scope = {
+            agentId,
+            workspaceKey: hookCtx?.workspaceDir || "default",
+            sessionKey: captureSessionKey || reminderSession,
+            origin: captureOrigin,
+            ownerUserId: opts.provedUserPrincipal || opts.memoryCtx?.userPrincipal || "",
+          };
+          const save = async (reminder) => {
+            // A short acceptance can be the first write to this agent's table.
+            if (!db.table) await db.init();
+            if (signal?.aborted) return null;
+            return saveReminder(db, {
+              ...reminder, ...scope, embeddings,
+              ...(reminder.question ? { waitForQuestionWrite: waitForTimeoutSettlement } : {}),
+            });
+          };
+          await captureTurnReminders({
+            cfg, messages: event.messages, inboundIndex, items, agentId, baseDbPath,
+            sessionKey: scope.sessionKey, ownerUserId: scope.ownerUserId, signal, waitForTimeoutSettlement, logger: host.logger,
+            save: async (reminder) => {
+              const saved = await save(reminder);
+              if (saved) opts.onReminderSaved?.(agentId, saved);
+            },
+            ask: opts.onReminderQuestion ? async (reminder) => opts.onReminderQuestion({
+              row: { ...scope, ...reminder, storedBy: agentId }, db, signal, save: () => save(reminder),
+            }) : undefined,
+          });
+        };
+        if (items.length === 0) {
+          // Short replies can accept an earlier reminder offer.
+          await captureReminders();
+          host.logger.info(`memory-lancedb-namespaced: no texts to capture`);
+          return;
+        }
+        host.logger.info(`memory-lancedb-namespaced: found ${items.length} texts to capture for agent=${agentId}${background ? " (background)" : ""}`);
         const groupSpeakerEnabled = captureOrigin === "group" && cfg.captureGroupSpeakerContext !== false;
         const sessionLocation = groupSpeakerEnabled ? extractGroupSessionLocation(event.messages, captureSessionKey) : null;
         let speakerAgent;
@@ -900,45 +942,7 @@ export function createTurnCapture(ctx) {
           }
         }
 
-        // --- Reminder Extraction ---
-        // The proved principal is for this inbound message, never for earlier
-        // user messages in the session transcript.
-        const inboundMessage = event.messages.findLast((message) => message?.role === "user");
-        const reminderSession = !isGroupSession && !captureSource && reminderTurnSession({
-          event, hookCtx, memoryCtx, agentContext: opts.agentContext, hasInbound: Boolean(inboundMessage),
-        });
-        if (reminderSession && reminderAutoExtract) {
-          for (const it of items.filter((item) => item.msg === inboundMessage && !item.messageSource)) {
-            try {
-              throwIfCaptureAborted();
-              const plan = planReminderExtraction(it, { now: Date.now() });
-              if (plan.skip) continue;
-              const { parsed, reminderText } = plan;
-              await saveReminder(db, {
-                text: reminderText,
-                remindAt: parsed.remindAt,
-                agentId,
-                workspaceKey: hookCtx?.workspaceDir || "default",
-                sessionKey: captureSessionKey || reminderSession,
-                origin: itemOrigin(it),
-                ownerUserId: opts.provedUserPrincipal || opts.memoryCtx?.userPrincipal || "",
-                embeddings,
-                initialStatus: parsed.requiresConfirmation ? "pending_confirmation" : "scheduled",
-              });
-              if (parsed.requiresConfirmation) {
-                host.logger.info(`plur1bus-reminder: stored pending-confirmation reminder for ${agentId}`);
-              } else {
-                host.logger.info(`plur1bus-reminder: stored reminder for ${agentId} at ${new Date(parsed.remindAt).toISOString()} (${parsed.timePrecision})`);
-              }
-            } catch (reminderStoreErr) {
-              const settlement = await waitForTimeoutSettlement(reminderStoreErr);
-              if (settlement.status === "rejected") {
-                host.logger.warn(`plur1bus-reminder: late store settlement failed: ${String(settlement.error)}`);
-              }
-              host.logger.warn(`plur1bus-reminder: store failed: ${String(reminderStoreErr)}`);
-            }
-          }
-        }
+        await captureReminders();
 
         throwIfCaptureAborted();
 

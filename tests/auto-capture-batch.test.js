@@ -1,8 +1,8 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { channelIdentityUserPrincipal } from "../lib/memory-request-context.js";
 import { LocalTransformersEmbeddingProvider } from "../lib/providers/embedding-local-transformers.js";
 import { withTimeout } from "../lib/with-timeout.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
@@ -111,7 +111,8 @@ describe("auto-capture uses embedBatch when available", () => {
   let originalEmbed;
 
   before(() => {
-    basePath = makeTempDir("plur1bus-auto-capture-batch-");
+    // The epistemic cutoff lives beside the DB path.
+    basePath = join(makeTempDir("plur1bus-auto-capture-batch-"), "db");
     originalOpenClawHome = process.env.OPENCLAW_HOME;
     openclawHome = makeTempDir("openclaw-test-");
     process.env.OPENCLAW_HOME = openclawHome;
@@ -594,5 +595,116 @@ describe("auto-capture uses embedBatch when available", () => {
     const secondResults = await secondRun;
     assert.deepEqual(secondResults, [{ ok: true, background: false }],
       "the next capture should return exactly one successful result after reminder settlement");
+  });
+
+  it("captures a short accepted reminder offer through agent_end only once", async (t) => {
+    const pluginModule = await loadFreshPluginModule();
+    const saved = [];
+    const requests = [];
+    t.mock.method(LocalTransformersEmbeddingProvider.prototype, "embedQuery", async () => makeVector());
+    t.mock.method(pluginModule.MemoryDB.prototype, "store", async (row) => {
+      saved.push(row);
+    });
+    t.mock.method(globalThis, "fetch", async (_url, init) => {
+      const { state, questions } = JSON.parse(init.body);
+      requests.push(JSON.parse(state));
+      const answers = Object.fromEntries(Object.keys(questions).map((id) => {
+        if (questions[id].type === "noul") return [id, { type: "noul", noul: id === "plan" ? 0 : 0.9 }];
+        const choice = id === "source" ? "offer_delay" : "none";
+        return [id, { type: "choice", choice, confidence: 1, probabilities: { [choice]: 1 } }];
+      }));
+      return Response.json({ answers });
+    });
+    const api = trackApi(t, makeMockApi(basePath, { reminders: { jev: { apiKey: "fixture-key" } } }));
+    pluginModule.default.register(api, CLASSIFIED_HOST);
+    const timestamp = Date.parse("2026-04-04T08:13:52.375Z");
+    const agentId = "short-reminder-agent";
+    const sessionKey = `agent:${agentId}:telegram:default:direct:42`;
+    const ctx = { agentId, workspaceDir: basePath, sessionKey };
+    const event = {
+      success: true, turnId: "short-reminder-turn", sessionKey,
+      messages: [{ role: "assistant", content: "In two hours?" }, { role: "user", content: "Yes!", timestamp }],
+    };
+    await api.emit("agent_end", event, ctx, { provedUserPrincipal: "telegram:default:42" });
+    await api.emit("agent_end", structuredClone(event), ctx, { provedUserPrincipal: "telegram:default:42" });
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0].previous_assistant_message, "In two hours?");
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].memoryKind, "reminder");
+    assert.equal(saved[0].remindAt, timestamp + 2 * 60 * 60_000);
+    assert.equal(saved[0].sessionKey, sessionKey);
+    assert.equal(saved[0].ownerUserId, "telegram:default:42");
+  });
+
+  it("saves an unsure Telegram question before sending it through the adapter after capture", async (t) => {
+    const pluginModule = await loadFreshPluginModule();
+    const writes = [];
+    const outbound = [];
+    const interactive = [];
+    const logs = [];
+    const committing = deferred();
+    const commit = deferred();
+    t.after(() => commit.resolve());
+    t.mock.method(LocalTransformersEmbeddingProvider.prototype, "embedQuery", async () => makeVector());
+    t.mock.method(LocalTransformersEmbeddingProvider.prototype, "embedBatch", async texts => texts.map(() => makeVector()));
+    t.mock.method(pluginModule.MemoryDB.prototype, "store", async row => {
+      if (row.memoryKind !== "reminder") return;
+      committing.resolve();
+      await commit.promise;
+      writes.push(row);
+    });
+    t.mock.method(globalThis, "fetch", async (_url, init) => {
+      const { questions } = JSON.parse(init.body);
+      const answers = Object.fromEntries(Object.keys(questions).map(id => {
+        if (questions[id].type === "noul") return [id, { type: "noul", noul: id === "asks" ? 0.9 : 0 }];
+        const choice = id === "source" ? "message" : id === "day" ? "past" : "none";
+        return [id, { type: "choice", choice, confidence: 1, probabilities: { [choice]: 1 } }];
+      }));
+      return Response.json({ answers });
+    });
+
+    const agentId = "question-fixture-agent";
+    const sessionKey = `agent:${agentId}:telegram:fixture-bot:direct:42`;
+    const api = trackApi(t, makeMockApi(basePath, {
+      language: "de", reminders: { jev: { apiKey: "fixture-key" } },
+    }));
+    const collectReminderLog = line => { if (line.startsWith("plur1bus-reminder:")) logs.push(line); };
+    api.logger.warn = collectReminderLog;
+    api.logger.info = collectReminderLog;
+    api.config = { bindings: [{ agentId, match: { channel: "telegram", accountId: "fixture-bot" } }] };
+    api.registerInteractiveHandler = registration => interactive.push(registration);
+    api.runtime = { channel: { outbound: { loadAdapter: async channel => {
+      assert.equal(channel, "telegram");
+      return { sendPayload: async args => {
+        assert.equal(writes.length, 1);
+        outbound.push(args);
+      } };
+    } } } };
+    pluginModule.default.register(api, CLASSIFIED_HOST);
+    assert.ok(interactive.some(entry => entry.channel === "telegram" && entry.namespace === "plurr"));
+    const ctx = { agentId, workspaceDir: basePath, sessionKey };
+    const event = {
+      success: true, turnId: "question-fixture-turn", sessionKey,
+      messages: [
+        { role: "user", content: "Bitte erinnere mich an den blauen Helm.", timestamp: Date.now() },
+        { role: "assistant", content: "Ich habe die Bitte verstanden." },
+      ],
+    };
+    const opts = { provedUserPrincipal: channelIdentityUserPrincipal("telegram", "42", "fixture-bot") };
+    const captured = api.emit("agent_end", event, ctx, opts);
+    await Promise.race([committing.promise, captured.then(result => assert.fail(`Capture did not save a question: ${JSON.stringify({ result, logs })}`))]);
+    assert.equal(outbound.length, 0);
+    commit.resolve();
+    await captured;
+    await api.emit("agent_end", structuredClone(event), ctx, opts);
+
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].reminderStatus, "pending_confirmation");
+    assert.equal(writes[0].remindAt, 0);
+    assert.equal(writes[0].sessionKey, sessionKey);
+    assert.equal(writes[0].ownerUserId, opts.provedUserPrincipal);
+    assert.equal(outbound.length, 1);
+    assert.deepEqual([outbound[0].to, outbound[0].accountId], ["42", "fixture-bot"]);
+    assert.deepEqual(outbound[0].payload.channelData.telegram.buttons[0].map(button => button.text), ["In 1 Std.", "Morgen 9:00", "Nein"]);
   });
 });

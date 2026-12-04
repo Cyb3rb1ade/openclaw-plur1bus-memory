@@ -70,7 +70,8 @@ function filterSql(rows, where) {
     && (!workspaceKeys || (workspaceKeys.includes(row.workspaceKey) && row.storedBy === agentId))
     && (!key || row.reminderKey === key)
     && (!where.includes("remindAt <=") || (row.remindAt > 0 && row.remindAt <= Date.now()
-      && ["scheduled", "due"].includes(row.reminderStatus)))
+      && (["scheduled", "due"].includes(row.reminderStatus)
+        || (where.includes("reminderStatus IN ('dispatched', 'failed')") && ["dispatched", "failed"].includes(row.reminderStatus)))))
     && (!session || row.sessionKey === session || row.sessionKey?.startsWith(session + ":")
       || (!row.sessionKey && where.includes("sessionKey IS NULL"))),
   );
@@ -107,8 +108,12 @@ function fixture({ workspaceDir = makeTempDir("z11-reminder-origin-"), workspace
       countRows: async (where = "") => filterSql(rows, where).length,
       async update({ where, values }) {
         const id = /id = '([^']+)'/.exec(where)[1];
+        const row = rows.find((row) => row.id === id);
+        const expected = /reminderStatus = '([^']+)'/.exec(where)?.[1];
+        if (!row || (expected && row.reminderStatus !== expected)) return { rowsUpdated: 0 };
         writes.push(id);
-        Object.assign(rows.find((row) => row.id === id), values);
+        Object.assign(row, values);
+        return { rowsUpdated: 1 };
       },
     },
   };
@@ -342,7 +347,7 @@ test("reminders list and cancel respect the delivery ACL and the destructive com
   assert.match(listed.text, /Owner-only future reminder/);
   assert.match(listed.text, /Legacy reminder/);
   assert.doesNotMatch(listed.text, /Other user's/);
-  assert.match((await run("list", groupA, "42")).text, /No active reminders/);
+  assert.match((await run("list", groupA, "42")).text, /No open reminders/);
   assert.doesNotMatch((await run("list", otherDm, "43")).text, /Legacy reminder/);
   const unknown = await run(`cancel ${randomUUID()}`, ownerDm, "42");
   for (const id of [b.id, notReminder.id]) assert.deepEqual(await run(`cancel ${id}`, ownerDm, "42"), unknown);
@@ -412,12 +417,12 @@ test("a workspace key with backslashes and a quote survives reminder storage, de
   assert.deepEqual(await f.pending(), {});
 
   const run = reminderCommands(f, { workspaceDir: f.workspaceDir, workspaceKey });
-  assert.match((await run("list")).text, /Check the Windows workspace/);
+  assert.match((await run("list all")).text, /Check the Windows workspace/);
   assert.match((await run(`cancel ${row.id}`)).text, /cancelled/);
   assert.equal(row.reminderStatus, "cancelled");
 });
 
-function engineFixture(t, f) {
+function engineFixture(t, f, config = {}) {
   const stateDir = makeTempDir("z11-reminder-state-");
   const host = createStubHost({ stateDir, logger: log, workspaceDir: async () => f.workspaceDir });
   const engine = createEngine(host, {
@@ -427,6 +432,7 @@ function engineFixture(t, f) {
     merging: { enabled: false }, schicht15: { enabled: false }, obsidianBridge: { enabled: false },
     dreaming: { enabled: false }, skillMiner: { enabled: false },
     recall: { contextWeighting: { enabled: false, owners } },
+    ...config,
   }, { internals: { embeddings: hashEmbedder() } });
   t.after(() => engine.close());
   const internals = internalsOf(engine);
@@ -534,4 +540,63 @@ test("full and minimal prompt recall independently exclude internal turns and de
   const ownerMinimal = await minimal(event, hook);
   assert.match(ownerMinimal.blocks.find((block) => block.name === "reminder")?.text || "", /Another legacy reminder/);
   assert.deepEqual(f.writes, [row.id, second.id]);
+});
+
+test("list defaults to open entries, and list all adds delivered entries under the same visibility gate", async () => {
+  const f = fixture();
+  const open = ["scheduled", "due", "failed", "pending_confirmation", "pending", "dispatching"];
+  for (const status of [...open, "dispatched", "presented", "cancelled", "acknowledged"]) {
+    f.seed(ownerDm, { reminderStatus: status, text: `Fixture row ${status}` });
+  }
+  f.seed(otherDm, { reminderStatus: "presented", text: "Another chat's delivered reminder" });
+  f.seed(ownerDm, { reminderStatus: "dispatched", text: "Another sender's delivered reminder",
+    ownerUserId: f.resolve(otherDm, "43").userPrincipal });
+  const run = reminderCommands(f);
+  const openList = (await run("list", ownerDm, "42")).text;
+  for (const status of open) {
+    const label = status === "pending_confirmation" ? "awaiting answer" : status;
+    assert.ok(openList.includes(`[${label}]`), label);
+  }
+  assert.doesNotMatch(openList, /\[(dispatched|presented|cancelled|acknowledged)\]/);
+  const all = (await run("list all", ownerDm, "42")).text;
+  assert.match(all, /\[dispatched\]/);
+  assert.match(all, /\[presented\]/);
+  assert.doesNotMatch(all, /Another |\[(cancelled|acknowledged)\]/);
+  assert.match((await run("help", ownerDm, "42")).text, /reminders list all/);
+});
+
+test("short prompts surface a bound Telegram delivery once without running embedding recall", async (t) => {
+  const f = fixture();
+  const { internals } = engineFixture(t, f, { timezone: "Europe/Berlin" });
+  const embedQuery = t.mock.fn(() => { throw new Error("Unexpected recall embedding"); });
+  const assemble = createPromptContextAssembler({ ...internals.recallContext, embeddings: { embedQuery } });
+  const row = f.seed(ownerDm, { reminderStatus: "dispatched", reminderDeliveryChannel: "telegram",
+    dispatchedAt: BigInt(Date.parse("2026-03-29T23:30:00Z")), text: "Check <the meter>" });
+  const ordinary = f.seed(ownerDm, { text: "Read the note" });
+  const forSession = sessionKey => assemble({ prompt: "OK", messages: [] },
+    { agentId, workspaceDir: f.workspaceDir, sessionKey },
+    { memoryCtx: f.resolve(sessionKey, "42"), signal: AbortSignal.timeout(60_000) });
+  assert.ok(!(await forSession(otherDm)).blocks.some(block => block.name === "reminder" && block.text));
+  const result = await forSession(ownerDm + ":thread:7");
+  const reminder = result.blocks.find(block => block.name === "reminder").text;
+  assert.match(reminder, /Read the note/);
+  assert.match(reminder, /already been delivered via Telegram/);
+  assert.match(reminder, /Mar 30, 2026, 1:30 AM/);
+  assert.match(reminder, /Check &lt;the meter&gt;/);
+  assert.doesNotMatch(reminder.split("already been delivered")[0], /the meter/);
+  assert.equal(row.reminderStatus, "presented");
+  assert.equal(ordinary.reminderStatus, "presented");
+  assert.ok(!(await forSession(ownerDm)).blocks.some(block => block.name === "reminder" && block.text));
+  assert.equal(embedQuery.mock.callCount(), 0);
+});
+
+test("a prompt waits for a planned Telegram dispatch and takes over after the final failure", async () => {
+  const f = fixture();
+  const row = f.seed(ownerDm, { reminderStatus: "failed", reminderDeliveryChannel: "telegram",
+    dispatchCount: 1, nextDispatchAttemptAt: Date.now() + 120_000 });
+  assert.equal(await f.deliver(ownerDm, "42", { canDispatch: () => true }), "");
+  row.dispatchCount = 3;
+  row.nextDispatchAttemptAt = 0;
+  assert.match(await f.deliver(ownerDm, "42", { canDispatch: () => true }), /Review the delivery schedule/);
+  assert.equal(row.reminderStatus, "presented");
 });

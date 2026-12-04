@@ -53,6 +53,7 @@ function runGenerator(args, outputPath) {
 const SECRET_INPUTS = [
   "embedding.apiKey",
   "embedding.fallback.apiKey",
+  "reminders.jev.apiKey",
   "captureChunkingJev.apiKey",
   "reranker.apiKey",
   "merging.apiKey",
@@ -265,6 +266,13 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       [afterSchema, "captureGroupSpeakerContext"],
       // 7.21.16: group headers are stripped at runtime unless configured to stay.
       [afterSchema.properties.reranker, "groupHeader"],
+      [afterSchema.properties.reminders, "delivery"],
+      [afterSchema.properties.reminders, "deliveryMaxLateMinutes"],
+      [afterSchema.properties.reminders, "decider"],
+      [afterSchema.properties.reminders, "jev"],
+      [afterSchema.properties.reminders, "skipWhenAgentScheduled"],
+      [afterSchema.properties.reminders, "ask"],
+      [afterSchema.properties.reminders, "learn"],
     ]) {
       assert.ok(Object.hasOwn(node.properties, key), key);
       delete node.properties[key];
@@ -288,11 +296,12 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       assert.equal(afterHints[path]?.advanced, true, path);
       delete afterHints[path];
     }
-    // 7.18.25 (ported): the Jev API key is a SecretInput, sensitive and advanced.
-    assert.ok(!Object.hasOwn(before.uiHints, "captureChunkingJev.apiKey"));
-    assert.equal(afterHints["captureChunkingJev.apiKey"]?.sensitive, true);
-    assert.equal(afterHints["captureChunkingJev.apiKey"]?.advanced, true);
-    delete afterHints["captureChunkingJev.apiKey"];
+    for (const path of ["captureChunkingJev.apiKey", "reminders.jev.apiKey"]) {
+      assert.ok(!Object.hasOwn(before.uiHints, path));
+      assert.equal(afterHints[path]?.sensitive, true);
+      assert.equal(afterHints[path]?.advanced, true);
+      delete afterHints[path];
+    }
     assert.ok(!Object.hasOwn(before.uiHints, "captureGroupSpeakerContext"));
     assert.ok(Object.hasOwn(afterHints, "captureGroupSpeakerContext"));
     delete afterHints.captureGroupSpeakerContext;
@@ -311,10 +320,9 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     afterContracts.embeddingProviders.shift();
     assert.equal(afterContracts.tools.filter(tool => tool === "memory_expand").length, 1);
     afterContracts.tools = afterContracts.tools.filter(tool => tool !== "memory_expand");
-    // 7.18.25 (ported): the Jev API key joins the SecretInput paths.
     const afterConfigContracts = structuredClone(after.configContracts);
     afterConfigContracts.secretInputs.paths = afterConfigContracts.secretInputs.paths
-      .filter((entry) => entry.path !== "captureChunkingJev.apiKey");
+      .filter((entry) => !["captureChunkingJev.apiKey", "reminders.jev.apiKey"].includes(entry.path));
     const allowed = { cliCommands: afterCli, contracts: afterContracts, configContracts: afterConfigContracts };
     for (const key of Object.keys(before)) {
       if (key === "configSchema" || key === "uiHints" || key === "version") continue;

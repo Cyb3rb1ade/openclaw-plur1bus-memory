@@ -36,6 +36,7 @@ import { computeUseAssociative, createAutoRecallPolicy, normalizeMemorySessionKe
 import { cleanQueryForEmbedding, shortenAutoRecallQuery } from "../../lib/embedding-text.js";
 import { collectRenderedMemoryIds, formatRelevantMemoriesContext, resolveFadedThreshold } from "../../lib/relevant-memory-context.js";
 import { deliverReminderNudge } from "../../lib/reminder-delivery.js";
+import { createMinimalMaintenance } from "./minimal-maintenance.js";
 import { readReplyOutcomeLog, recordPendingReplyOutcome, sessionKeyFrom } from "../../lib/reply-outcome-tracking.js";
 import { resolveCompactedAt } from "../checkpoint/checkpoint-store.js";
 import { emitEngineEvent } from "../events.js";
@@ -80,6 +81,7 @@ export function createPromptContextAssembler(ctx) {
     NEO_RECALL_PRELUDE_LOG_MS,
     automaticWorkspacePolicyDecision,
     buildMaintenanceNudges,
+    canDispatchReminder,
     callLlm,
     cfg,
     checkpointStore = null,
@@ -148,6 +150,9 @@ export function createPromptContextAssembler(ctx) {
   // 7.21.1: recall.mergeTurnParts (Standard an).
   const mergeTurnPartsEnabled = cfg?.recall?.mergeTurnParts !== false;
   const supersessionCfg = resolveSupersessionConfig(cfg?.recall?.supersession);
+  const maintainShortPrompt = createMinimalMaintenance({
+    ...ctx, stateDir: host?.stateDir, owners: cfg?.recall?.contextWeighting?.owners, timeZone: cfg?.timezone,
+  });
 
   return async function assemblePromptContext(event, hookCtx, opts = {}) {
     const assemblerEntryAt = Date.now();
@@ -267,6 +272,10 @@ export function createPromptContextAssembler(ctx) {
       timer.end("prelude");
       return undefined;
     }
+    if (typeof event.prompt === "string" && event.prompt.length < 5 && event.prompt.trim()) {
+      timer.end("prelude");
+      return maintainShortPrompt(event, hookCtx, { memoryCtx, agentContext: opts.agentContext, signal });
+    }
     // 7.21.2 (recall.contextWeighting): Herkunft und Vertraulichkeit. Ohne
     // erkennbaren Chat (CLI, Webchat, Engine ohne Sitzung) bleibt alles wie bisher.
     const contextPolicy = buildContextPolicy({
@@ -370,6 +379,14 @@ export function createPromptContextAssembler(ctx) {
     }
     timer.end("prelude");
     if (!event.prompt || event.prompt.length < 5) return neoContext ? recallResult({ blocks: [contextBlock("neo", neoContext, true)] }) : undefined;
+    const reminderArgs = {
+      event, hookCtx, memoryCtx, agentContext: opts.agentContext,
+      hasInbound: typeof event.prompt === "string" && Boolean(event.prompt.trim()),
+      agentId: memoryCtx.agentId, workspaceDir: hookCtx?.workspaceDir, workspaceKey: hookCtx?.workspaceDir || "default",
+      owners: cfg?.recall?.contextWeighting?.owners,
+      hostConfig: typeof host.config === "function" ? host.config() : null,
+      logger: host.logger, signal, canDispatch: canDispatchReminder, timeZone: cfg?.timezone,
+    };
     // Skip heavy LanceDB recall for internal dreaming/sleep magic messages —
     // these cron turns don't need memory context and the recall would block
     // the event loop for each workspace, causing lane timeouts.
@@ -1325,17 +1342,10 @@ export function createPromptContextAssembler(ctx) {
           );
         }
         await recordActivity(agentId, wsKey, hookCtx?.workspaceDir);
-        reminderNudge = await deliverReminderNudge(db, {
-          event, hookCtx, memoryCtx, agentContext: opts.agentContext,
-          hasInbound: typeof event.prompt === "string" && Boolean(event.prompt.trim()),
-          agentId, workspaceDir: hookCtx?.workspaceDir, workspaceKey: wsKey,
-          owners: cfg?.recall?.contextWeighting?.owners,
-          hostConfig: typeof host.config === "function" ? host.config() : null,
-          lang, tone, logger: host.logger, signal,
-        });
+        reminderNudge = await deliverReminderNudge(db, { ...reminderArgs, lang, tone });
       } catch (reminderErr) {
         if (signal.aborted) throw reminderErr;
-        host.logger.warn(`plur1bus-reminder: nudge injection failed: ${String(reminderErr)}`);
+        host.logger.warn("plur1bus-reminder: code=prompt_failed");
       }
       throwIfAborted(signal, "recall aborted");
       // 7.12.27: Globale Neo-Treffer, die als LanceDB-Erinnerung schon im

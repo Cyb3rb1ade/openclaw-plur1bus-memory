@@ -544,6 +544,12 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "delivery": {
+          "type": "string",
+          "enum": ["telegram", "prompt"],
+          "default": "telegram",
+          "description": "Deliver due reminders in bound Telegram direct chats, or use prompt delivery only."
+        },
         "deliveryMode": {
           "type": "string",
           "enum": [
@@ -553,14 +559,90 @@
           ],
           "default": "pending_only"
         },
+        "deliveryMaxLateMinutes": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 120,
+          "description": "Maximum lateness in minutes for a first Telegram attempt. Zero disables the limit."
+        },
         "webhookUrl": {
           "type": "string",
           "x-sensitive": true
+        },
+        "decider": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "jev",
+            "parser"
+          ],
+          "description": "Select TypeSafe Jev, a custom System One endpoint, or the relative-time parser."
+        },
+        "jev": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "apiKey": {
+              "$ref": "#/$defs/secretInput",
+              "x-sensitive": true
+            },
+            "apiKeyEnv": {
+              "type": "string"
+            },
+            "baseUrl": {
+              "type": "string",
+              "pattern": "^https?://",
+              "description": "HTTP(S) System One endpoint or base URL, with /v1/systemone appended as needed."
+            },
+            "model": {
+              "type": "string"
+            },
+            "timeoutMs": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            },
+            "yesThreshold": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "noThreshold": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          }
+        },
+        "ask": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Clarify uncertain reminders in a bound Telegram direct chat.",
+          "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "ownPlans": { "type": "boolean", "default": true },
+            "maxPerDay": { "type": "integer", "minimum": 0, "default": 5 },
+            "expireHours": { "type": "integer", "minimum": 1, "default": 12 },
+            "ownPlansMuteAfter": { "type": "integer", "minimum": 0, "default": 3 }
+          }
+        },
+        "learn": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Learn from the owner's Telegram reminder button responses.",
+          "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "examples": { "type": "integer", "minimum": 0, "maximum": 6, "default": 6 }
+          }
+        },
+        "skipWhenAgentScheduled": {
+          "type": "boolean",
+          "default": true
         }
       },
       "readAt": "construction",
       "x-tier": "advanced",
-      "description": "How due reminders are delivered: kept pending for the host to pick up, posted to a webhook, or handed to a host callback."
+      "description": "Detect reminders in user turns and configure how due reminders are delivered."
     },
     "neo": {
       "type": "object",
