@@ -577,6 +577,7 @@ class MemoryDB {
     if (normalized.acknowledgedAt == null) normalized.acknowledgedAt = 0;
     if (normalized.cancelledAt == null) normalized.cancelledAt = 0;
     if (normalized.reminderKey == null) normalized.reminderKey = "";
+    if (normalized.reminderQuestionText == null) normalized.reminderQuestionText = "";
     if (normalized.dispatchCount == null) normalized.dispatchCount = 0;
     if (normalized.lastDispatchAttemptAt == null) normalized.lastDispatchAttemptAt = 0;
     if (normalized.nextDispatchAttemptAt == null) normalized.nextDispatchAttemptAt = 0;
@@ -744,6 +745,7 @@ class MemoryDB {
             { name: 'acknowledgedAt', valueSql: '0' },
             { name: 'cancelledAt', valueSql: '0' },
             { name: 'reminderKey', valueSql: "''" },
+            { name: 'reminderQuestionText', valueSql: "''" },
             { name: 'dispatchCount', valueSql: '0' },
             { name: 'lastDispatchAttemptAt', valueSql: '0' },
             { name: 'nextDispatchAttemptAt', valueSql: '0' },
@@ -873,6 +875,7 @@ class MemoryDB {
             acknowledgedAt: 0,
             cancelledAt: 0,
             reminderKey: "",
+            reminderQuestionText: "",
             dispatchCount: 0,
             lastDispatchAttemptAt: 0,
             nextDispatchAttemptAt: 0,

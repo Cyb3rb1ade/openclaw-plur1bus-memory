@@ -9,6 +9,8 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ### Hinzugefügt
 
+- **Telegram-Rückfragen für Reminder.** Bei einem unsicheren Urteil kann das Plugin im Ursprungsgespräch nachfragen und einen Termin per Knopfdruck setzen. Frühere Knopf-Antworten desselben Besitzers können dem Decision-Modell als Beispiele dienen. Wiederholt abgelehnte Rückfragen zu eigenen Vorhaben pausieren. [Konfiguration](docs/configuration.md#reminder)
+
 - **Lokale Decision-Modelle und Telegram-Zustellung für Reminder.** Die Erkennung unterstützt eine eigene System-One-Adresse, etwa für llama.cpp. Das Gateway kann fällige Reminder im ursprünglichen Telegram-Direktchat zustellen. Der Agent erhält im nächsten Nutzerzug einen Zustellhinweis. Die Reminder-Liste zeigt standardmäßig offene Einträge und mit `list all` auch zugestellte. [Konfiguration](docs/configuration.md#reminder)
 
 - **Reminder-Erkennung mit Jev.** Mit Jev-Schlüssel prüft die Erfassung bis zu sechs Nutzernachrichten im Direktchat. Sie speichert klare Erinnerungsbitten mit aufgelöstem Termin und lässt Automationen des Agenten aus demselben Lauf vorgehen. Ohne Schlüssel oder bei einem Anfragefehler greift der bisherige Zeitparser. [Konfiguration](docs/configuration.md#reminder)

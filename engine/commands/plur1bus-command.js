@@ -939,7 +939,8 @@ export function createPlur1busCommandRunner(ctx) {
             lines.push(t("reminder.list_item", { lang, tone, vars: {
               when,
               text: String(r.text || "").slice(0, 80),
-              status: r.reminderStatus || "scheduled",
+              status: r.reminderStatus === "pending_confirmation"
+                ? t("reminder.awaiting_answer", { lang, tone }) : r.reminderStatus || "scheduled",
               id: r.id,
             } }));
           }

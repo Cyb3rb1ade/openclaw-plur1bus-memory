@@ -243,3 +243,23 @@ test("the local endpoint goes through the host fetch port", async (t) => {
   assert.equal((await decide({ text: "The test lamp is on.", timestamp })).verdict, "none");
   assert.deepEqual(calls, [{ url: "http://127.0.0.1:8080/v1/systemone", authorization: undefined }]);
 });
+
+test("only an earlier decision changes the state and the three screen instructions", async () => {
+  const { calls, decide } = fixture({ screen: { asks: 0.6 } });
+  const input = { text: "The blue kettle is still on.", timestamp };
+  await decide(input);
+  await decide({ ...input, earlierDecisions: [] });
+  const examples = [{ text: "Check the blue kettle after lunch.", decision: "no reminder" }];
+  await decide({ ...input, earlierDecisions: examples });
+  const [plainScreen, plainTime, emptyScreen, emptyTime, learnedScreen, learnedTime] = calls.map(call => call.request);
+  assert.equal(JSON.stringify(plainScreen), JSON.stringify(emptyScreen));
+  assert.equal(JSON.stringify(plainTime), JSON.stringify(emptyTime));
+  assert.deepEqual(JSON.parse(learnedScreen.state), { ...JSON.parse(plainScreen.state), earlier_decisions: examples });
+  assert.equal(learnedScreen.state, learnedTime.state);
+  assert.deepEqual(learnedTime.questions, plainTime.questions);
+  for (const id of ["asks", "plan", "time"]) {
+    assert.equal(learnedScreen.questions[id].instructions,
+      plainScreen.questions[id].instructions + " Consider earlier_decisions from the same user for similar messages.");
+    assert.deepEqual(learnedScreen.questions[id].criteria, plainScreen.questions[id].criteria);
+  }
+});

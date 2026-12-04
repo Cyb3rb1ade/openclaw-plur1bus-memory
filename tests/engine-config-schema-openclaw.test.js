@@ -270,6 +270,8 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       [afterSchema.properties.reminders, "decider"],
       [afterSchema.properties.reminders, "jev"],
       [afterSchema.properties.reminders, "skipWhenAgentScheduled"],
+      [afterSchema.properties.reminders, "ask"],
+      [afterSchema.properties.reminders, "learn"],
     ]) {
       assert.ok(Object.hasOwn(node.properties, key), key);
       delete node.properties[key];

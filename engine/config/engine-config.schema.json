@@ -608,6 +608,27 @@
             }
           }
         },
+        "ask": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Clarify uncertain reminders in a bound Telegram direct chat.",
+          "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "ownPlans": { "type": "boolean", "default": true },
+            "maxPerDay": { "type": "integer", "minimum": 0, "default": 5 },
+            "expireHours": { "type": "integer", "minimum": 1, "default": 12 },
+            "ownPlansMuteAfter": { "type": "integer", "minimum": 0, "default": 3 }
+          }
+        },
+        "learn": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Learn from the owner's Telegram reminder button responses.",
+          "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "examples": { "type": "integer", "minimum": 0, "maximum": 6, "default": 6 }
+          }
+        },
         "skipWhenAgentScheduled": {
           "type": "boolean",
           "default": true

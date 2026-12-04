@@ -185,6 +185,22 @@ describe("engine-config.schema.json", () => {
     assert.equal(redactSensitiveConfig({ reminders: { jev: { apiKey: "test-value" } } }).reminders.jev.apiKey, REDACTED_CONFIG_VALUE);
   });
 
+  it("defines the reminder question and learning settings and their defaults", () => {
+    const { ask, learn } = loadEngineConfigSchema().properties.reminders.properties;
+    for (const [section, defaults] of [
+      [ask, { enabled: true, ownPlans: true, maxPerDay: 5, expireHours: 12, ownPlansMuteAfter: 3 }],
+      [learn, { enabled: true, examples: 6 }],
+    ]) {
+      assert.equal(section.additionalProperties, false);
+      assert.deepEqual(Object.fromEntries(Object.entries(section.properties).map(([key, spec]) => [key, spec.default])), defaults);
+    }
+    assert.equal(ask.properties.maxPerDay.minimum, 0);
+    assert.equal(ask.properties.expireHours.minimum, 1);
+    assert.equal(ask.properties.ownPlansMuteAfter.minimum, 0);
+    assert.equal(learn.properties.examples.minimum, 0);
+    assert.equal(learn.properties.examples.maximum, 6);
+  });
+
   it("redactSensitiveConfig masks every x-sensitive value, including headers maps and the webhook URL", () => {
     const secretRef = { source: "env", provider: "default", id: "PLUR1BUS_OPENAI_API_KEY" };
     const config = {

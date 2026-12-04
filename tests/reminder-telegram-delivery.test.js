@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { setImmediate } from "node:timers/promises";
 import { test } from "node:test";
 
 import { registerGatewayShutdownServices } from "../adapter/openclaw/register-gateway.js";
@@ -43,7 +42,15 @@ function fixture(rows, send = async () => {}) {
         },
       }),
       async update({ where, values }) {
-        const id = /id = '([^']+)'/.exec(where)[1];
+        const id = /id = '([^']+)'/.exec(where)?.[1];
+        if (!id) {
+          assert.match(where, /memoryKind = 'reminder'.*pending_confirmation.*starts_with\(reminderKey, 'ask:'\)/);
+          const cutoff = Number(/createdAt <= (\d+)/.exec(where)[1]);
+          const expired = rows.filter(row => row.reminderStatus === "pending_confirmation"
+            && row.reminderKey?.startsWith("ask:") && row.createdAt <= cutoff);
+          for (const row of expired) Object.assign(row, values);
+          return { rowsUpdated: expired.length };
+        }
         const expectedStatus = /reminderStatus = '([^']+)'/.exec(where)?.[1];
         const expectedAttempt = /lastDispatchAttemptAt = (\d+)/.exec(where)?.[1];
         const expectedCount = /dispatchCount = (\d+)/.exec(where)?.[1];
@@ -62,11 +69,12 @@ function fixture(rows, send = async () => {}) {
     withWriteDb: (_agent, run) => run(db),
   };
   const baseDbPath = `fixture-${randomUUID()}`;
-  function attach({ cfg = {}, hostConfig = config, automaticWorkspacePolicyDecision } = {}) {
+  function attach({ cfg = {}, hostConfig = config, automaticWorkspacePolicyDecision, interactive = false } = {}) {
     const hooks = new Map();
     let service;
     const api = {
       config: hostConfig,
+      ...(interactive ? { registerInteractiveHandler() {} } : {}),
       on: (hook, fn) => hooks.set(hook, [...(hooks.get(hook) ?? []), fn]),
       registerService: (value) => { service = value; },
       runtime: { channel: { outbound: { async loadAdapter(channel) {
@@ -103,9 +111,8 @@ function fixture(rows, send = async () => {}) {
         if (timer.at !== next) continue;
         assert.equal(handle.unrefed, true);
         timers.delete(handle);
-        timer.fn();
+        await timer.fn();
       }
-      await setImmediate();
     }
     now = at;
   }
@@ -261,5 +268,28 @@ test("gateway withholds delivery when automatic memory is disabled for the origi
   assert.equal(plugin.delivery.canDispatch(agentId, row), false);
   assert.equal(f.calls.length, 0);
   assert.equal(row.reminderStatus, "scheduled");
+  await plugin.stop();
+});
+
+test("five-minute reconciliation cancels expired R4 questions even in prompt mode", async () => {
+  const old = reminder({
+    remindAt: 0, reminderStatus: "pending_confirmation", createdAt: start - 60 * 60_000,
+    reminderKey: "ask:request:" + "a".repeat(64), reminderQuestionText: "Bitte die Lampe im Flur prüfen.",
+  });
+  const fresh = reminder({ ...old, id: randomUUID(), remindAt: start, createdAt: old.createdAt + 1,
+    reminderKey: "ask:request:" + "b".repeat(64) });
+  const legacy = reminder({ ...old, id: randomUUID(), reminderKey: "legacy" });
+  const f = fixture([old, fresh, legacy]);
+  const plugin = f.attach({ cfg: { reminders: { delivery: "prompt", ask: { expireHours: 1 } } }, interactive: true });
+  plugin.start();
+  await f.advance(start);
+  assert.equal(old.reminderStatus, "cancelled");
+  assert.equal(old.reminderQuestionText, "");
+  assert.equal(fresh.reminderStatus, "pending_confirmation");
+  assert.equal(legacy.reminderStatus, "pending_confirmation");
+  await f.advance(start + 300_000);
+  assert.equal(fresh.reminderStatus, "cancelled");
+  assert.equal(legacy.reminderStatus, "pending_confirmation");
+  assert.equal(f.calls.length, 0);
   await plugin.stop();
 });

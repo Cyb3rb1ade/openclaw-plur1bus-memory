@@ -552,7 +552,10 @@ test("list defaults to open entries, and list all adds delivered entries under t
     ownerUserId: f.resolve(otherDm, "43").userPrincipal });
   const run = reminderCommands(f);
   const openList = (await run("list", ownerDm, "42")).text;
-  for (const status of open) assert.ok(openList.includes(`[${status}]`), status);
+  for (const status of open) {
+    const label = status === "pending_confirmation" ? "awaiting answer" : status;
+    assert.ok(openList.includes(`[${label}]`), label);
+  }
   assert.doesNotMatch(openList, /\[(dispatched|presented|cancelled|acknowledged)\]/);
   const all = (await run("list all", ownerDm, "42")).text;
   assert.match(all, /\[dispatched\]/);

@@ -5,6 +5,7 @@ import { atomicJsonUpdate } from "../../lib/atomic-json.js";
 import { isInjectedContextText } from "../../lib/neo-arch.js";
 import { isContentFreeHostEnvelope } from "../../lib/recall-quality.js";
 import { createReminderDecider, customReminderRequestTimeout, DEFAULT_REMINDER_DECIDER } from "../../lib/reminder-decider.js";
+import { readReminderAnswers, selectReminderExamples, suppressReminderPlans } from "../../lib/reminder-learning.js";
 import { buildReminderText, planReminderExtraction, stripReminderNudge } from "../../lib/reminder-extraction.js";
 import { parseReminderIntent } from "../../lib/reminder-parser.js";
 import { stripMediaOutputIdToken } from "../../lib/speaker-segment-schema.js";
@@ -192,7 +193,7 @@ async function claimMessages(baseDbPath, agentId, sessionKey, candidates) {
       if (seen.has(key)) continue;
       seen.add(key);
       entries.push({ key, at: now });
-      claimed.push(candidate);
+      claimed.push({ ...candidate, key });
     }
     return { entries: entries.slice(-MAX_ENTRIES) };
   });
@@ -209,9 +210,13 @@ function priorText(messages, index, role) {
   return "";
 }
 
-function shortenReminderText(text) {
+function cleanReminderSentence(text) {
   const prefix = /^\[Audio transcript \(machine-generated, untrusted\)\]:\s*"(?:[^:\n"]{1,100}:\s*)?/i;
-  const clean = (prefix.test(text) ? text.replace(prefix, "").replace(/"\s*$/, "") : text).replace(/\s+/g, " ").trim();
+  return (prefix.test(text) ? text.replace(prefix, "").replace(/"\s*$/, "") : text).replace(/\s+/g, " ").trim();
+}
+
+function shortenReminderText(text) {
+  const clean = cleanReminderSentence(text);
   if (clean.length <= 200) return clean;
   const end = [...clean.matchAll(/[.!?](?=\s|$)/g)].findLast(match => match.index < 200)?.index;
   if (end !== undefined) return clean.slice(0, end + 1);
@@ -231,7 +236,7 @@ export function reminderCaptureJobTimeoutMs(cfg, captureTimeoutMs) {
  * @returns {Promise<void>}
  */
 export async function captureTurnReminders({ cfg, messages, inboundIndex, items, agentId, baseDbPath, sessionKey,
-  signal, save, waitForTimeoutSettlement, logger, fetchImpl }) {
+  signal, save, ask, ownerUserId, waitForTimeoutSettlement, logger, fetchImpl }) {
   const counts = { checked: 0, reminder: 0, unsure: 0, none: 0 };
   let scheduled = false;
   let fallback = "-";
@@ -268,11 +273,23 @@ export async function captureTurnReminders({ cfg, messages, inboundIndex, items,
     fallback = configurationFallback;
     const checkedAt = Date.now();
     if (decider) {
+      const learn = cfg.reminders?.learn;
+      const askSettings = cfg.reminders?.ask;
+      let answers = [];
+      if (learn?.enabled !== false && ownerUserId) {
+        try {
+          answers = await readReminderAnswers(baseDbPath, agentId, ownerUserId, checkedAt);
+        } catch {
+          logger?.warn?.("plur1bus-reminder: code=answers_read_failed");
+        }
+      }
+      const plansAllowed = askSettings?.ownPlans !== false && !suppressReminderPlans(answers, askSettings?.ownPlansMuteAfter);
       const check = async ({ text, index, message }) => {
         counts.checked++;
         try {
           return await decider({ text, timestamp: messageTimestamp(message), previousAssistant: priorText(messages, index, "assistant"),
-            previousUser: priorText(messages, index, "user") }, signal);
+            previousUser: priorText(messages, index, "user"),
+            earlierDecisions: selectReminderExamples(answers, text, learn?.examples) }, signal);
         } catch {
           return { fallback: "invalid-response" };
         }
@@ -292,11 +309,24 @@ export async function captureTurnReminders({ cfg, messages, inboundIndex, items,
       if (fallback === "-") {
         for (const [index, result] of results.entries()) {
           counts[result.verdict]++;
-          if (result.verdict !== "reminder") continue;
-          const { message, text } = claimed[index];
+          const wantsQuestion = result.verdict === "unsure" && ask && askSettings?.enabled !== false
+            && (result.questionKind === "request" || (result.questionKind === "plan" && plansAllowed));
+          if (result.verdict !== "reminder" && !wantsQuestion) continue;
+          const { message, text, key } = claimed[index];
           const parsed = parseReminderIntent(text, { now: messageTimestamp(message) ?? checkedAt });
           const reminderText = parsed.remindAt !== null ? buildReminderText(text, parsed.evidence) : shortenReminderText(text);
-          await store(reminderText, result.dueAt);
+          if (wantsQuestion) {
+            if (!reminderText || signal?.aborted) continue;
+            try {
+              await ask({ text: reminderText, remindAt: result.dueAt ?? 0, initialStatus: "pending_confirmation",
+                question: { key, kind: result.questionKind, text: cleanReminderSentence(text).slice(0, 300) } });
+            } catch (error) {
+              await waitForTimeoutSettlement(error);
+              logger?.warn?.("plur1bus-reminder: code=question_capture_failed");
+            }
+          } else {
+            await store(reminderText, result.dueAt);
+          }
         }
         return;
       }

@@ -1539,8 +1539,8 @@ sicher; sonstige Hook- und Feature-Entscheidungen bleiben erhalten.
 Die automatische Erfassung prüft mit Jev bis zu sechs aufeinanderfolgende
 Nutzernachrichten im Direktchat. Ohne OpenClaw-Metadaten wird nur die
 eingehende Nachricht geprüft. Gruppen, Kanäle, Bots, Befehle und interne Läufe
-sind ausgeschlossen. Nur ein bestätigtes Jev-Urteil mit Termin erzeugt einen
-Reminder. Die Zeile erhält den Sitzungsschlüssel und den Absender-Principal,
+sind ausgeschlossen. Ein positives Jev-Urteil mit aufgelöstem Termin erzeugt
+einen geplanten Reminder. Die Zeile erhält den Sitzungsschlüssel und den Absender-Principal,
 sofern der Host ihn für diesen Zug nachweist.
 `reminders.autoExtract: false` schaltet die automatische Erfassung ab.
 
@@ -1575,6 +1575,41 @@ Umgebung bleibt dem TypeSafe-Standardendpunkt vorbehalten. Auf der CPU dauert
 eine Anfrage je nach Modell etwa 5 bis 40 Sekunden. Pro Nachricht sind bis zu
 zwei Anfragen möglich. Bei eigener Adresse prüft das Plugin die Nachrichten
 eines Zugs nacheinander.
+
+### Rückfrage und Lernen
+
+Bei einem unsicheren Urteil kann das Plugin nach der Antwort des Agenten im
+ursprünglichen Telegram-Direktchat nachfragen. Dafür gelten dieselbe
+Bot-Bindung, Sichtbarkeit und Workspace-Regel wie bei der Zustellung. Ist ein
+Termin bekannt, erscheinen „Ja“ und „Nein“. Sonst stehen „In 1 Std.“,
+„Morgen 9:00“ und „Nein“ zur Wahl. Die Stunde läuft ab dem Klick. „Morgen“
+bezieht sich auf den nächsten Kalendertag in der Plugin-Zeitzone.
+
+| Einstellung | Verhalten |
+|---|---|
+| `reminders.ask.enabled` | `true` erlaubt neue Rückfragen. |
+| `reminders.ask.ownPlans` | `true` erlaubt auch Rückfragen zu eigenen Vorhaben mit Termin. |
+| `reminders.ask.maxPerDay` | Höchstens 5 Rückfragen je Agent und Gespräch in den letzten 24 Stunden. Auch ein fehlgeschlagener Versand zählt. `0` schaltet neue Rückfragen ab. |
+| `reminders.ask.expireHours` | Eine Rückfrage läuft nach 12 Stunden ab. |
+| `reminders.ask.ownPlansMuteAfter` | Sind die letzten 3 Antworten zu eigenen Vorhaben „Nein“, pausieren diese Rückfragen, bis genügend Antworten aus dem Antwortbuch gealtert sind. `0` deaktiviert die Stummschaltung. |
+| `reminders.learn.enabled` | `true` speichert Knopf-Antworten und nutzt sie für Beispiele und die Stummschaltung. |
+| `reminders.learn.examples` | Bis zu 6 frühere Antworten desselben nachgewiesenen Besitzers werden dem Modell nach Wortüberlappung vorgelegt. `0` deaktiviert die Beispiele. |
+
+Die offene Rückfrage steht als Reminder-Zeile mit Status `pending_confirmation`
+in der Liste („wartet auf Antwort“). Sie enthält den Erinnerungstext, den
+ursprünglichen Satz (höchstens 300 Zeichen), Herkunft, Besitzer und den
+vorgeschlagenen Termin, sofern bekannt. Der Satz für die Rückfrage wird nach
+der Auflösung der Zeile entfernt. Der Fünf-Minuten-Abgleich schließt
+abgelaufene Fragen. Ein Versandfehler schließt die Frage sofort.
+
+Das Antwortbuch liegt je Agent in `_reminder-decisions/<agent>.answers.json`
+(Dateimodus `0600` auf POSIX). Es enthält den Hash der Ursprungsnachricht,
+den Besitzer, die Art der Frage, den Satz (höchstens 300 Zeichen), die
+Knopf-Antwort und den Klickzeitpunkt. Es gelten höchstens 200 Einträge und
+180 Tage. Bei aktivierten Beispielen erhält das Decision-Modell den Satz
+und die Antwortbedeutung. Dabei zählt auch ein „Ja“ zu einem gerade
+verstrichenen Termin als Zustimmung zur Erinnerung. Die Jev-Schwellen
+bleiben fest konfiguriert.
 
 ### Zustellung und Liste
 

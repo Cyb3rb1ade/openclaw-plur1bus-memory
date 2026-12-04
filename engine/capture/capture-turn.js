@@ -551,24 +551,32 @@ export function createTurnCapture(ctx) {
             event, hookCtx, memoryCtx, agentContext: opts.agentContext, hasInbound: inboundIndex >= 0,
           });
           if (!reminderSession) return;
+          const scope = {
+            agentId,
+            workspaceKey: hookCtx?.workspaceDir || "default",
+            sessionKey: captureSessionKey || reminderSession,
+            origin: captureOrigin,
+            ownerUserId: opts.provedUserPrincipal || opts.memoryCtx?.userPrincipal || "",
+          };
+          const save = async (reminder) => {
+            // A short acceptance can be the first write to this agent's table.
+            if (!db.table) await db.init();
+            if (signal?.aborted) return null;
+            return saveReminder(db, {
+              ...reminder, ...scope, embeddings,
+              ...(reminder.question ? { waitForQuestionWrite: waitForTimeoutSettlement } : {}),
+            });
+          };
           await captureTurnReminders({
             cfg, messages: event.messages, inboundIndex, items, agentId, baseDbPath,
-            sessionKey: captureSessionKey || reminderSession, signal, waitForTimeoutSettlement, logger: host.logger,
+            sessionKey: scope.sessionKey, ownerUserId: scope.ownerUserId, signal, waitForTimeoutSettlement, logger: host.logger,
             save: async (reminder) => {
-              // A short acceptance can be the first write to this agent's table.
-              if (!db.table) await db.init();
-              if (signal?.aborted) return;
-              const saved = await saveReminder(db, {
-                ...reminder,
-                agentId,
-                workspaceKey: hookCtx?.workspaceDir || "default",
-                sessionKey: captureSessionKey || reminderSession,
-                origin: captureOrigin,
-                ownerUserId: opts.provedUserPrincipal || opts.memoryCtx?.userPrincipal || "",
-                embeddings,
-              });
-              opts.onReminderSaved?.(agentId, saved);
+              const saved = await save(reminder);
+              if (saved) opts.onReminderSaved?.(agentId, saved);
             },
+            ask: opts.onReminderQuestion ? async (reminder) => opts.onReminderQuestion({
+              row: { ...scope, ...reminder, storedBy: agentId }, db, signal, save: () => save(reminder),
+            }) : undefined,
           });
         };
         if (items.length === 0) {

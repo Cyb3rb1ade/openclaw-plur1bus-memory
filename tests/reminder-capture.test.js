@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { agentScheduledReminder, captureTurnReminders, isReminderUserMessage, reminderCaptureJobTimeoutMs, reminderTurnMessages } from "../engine/capture/reminder-capture.js";
+import { recordReminderAnswer } from "../lib/reminder-learning.js";
 import { captureMessageItems } from "../engine/capture/capture-turn.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
@@ -228,4 +229,67 @@ test("local decisions run in sequence, and empty or copied turns do not log", as
   assert.equal(f.logs.length, 1);
   assert.equal(reminderCaptureJobTimeoutMs({ reminders }, 60_000), 780_000);
   assert.equal(reminderCaptureJobTimeoutMs({ reminders: { ...reminders, decider: "parser" } }, 60_000), 60_000);
+});
+
+test("capture forwards all three paths to the question handoff with source and proposal", async () => {
+  const messages = [
+    user("Bitte erinnere mich an den blauen Helm."),
+    user("Den Schlauch morgen prüfen."),
+    user("Morgen pumpe ich den Reifen auf."),
+    assistant(textBlock("Alles klar.")),
+  ];
+  const f = fixture(messages, { fetchImpl: async (state, questions) => {
+    const text = state.user_message;
+    if (questions.asks) {
+      if (text.includes("Helm")) return screen(0.9);
+      if (text.includes("Schlauch")) return screen(0.5);
+      return screen(0.1, 0.9);
+    }
+    return timing(questions, text.includes("Helm") ? { day: "past" } : {});
+  } });
+  const asked = [];
+  const handoff = { ask: async question => asked.push(question) };
+  await f.run(messages, handoff);
+  await f.run(messages, handoff);
+  assert.deepEqual(asked.map(question => [question.question.kind, question.remindAt > 0]), [
+    ["request", false], ["request", true], ["plan", true],
+  ]);
+  assert.deepEqual(asked.map(question => question.question.text), messages.slice(0, 3).map(message => message.content));
+  assert.equal(new Set(asked.map(question => question.question.key)).size, 3);
+  assert.ok(asked.every(question => question.initialStatus === "pending_confirmation"));
+  assert.deepEqual(f.saved, []);
+
+  const cronRun = fixture(messages.slice(0, 1).concat(assistant(toolCall("cron", { action: "add" }))));
+  await cronRun.run(undefined, handoff);
+  assert.equal(asked.length, 3);
+  assert.equal(cronRun.seen.length, 0);
+});
+
+test("capture mutes only own plans for the owner and can suppress examples without losing the mute", async () => {
+  const messages = [user("Morgen pumpe ich den Reifen auf."), user("Bitte erinnere mich an die Fahrradlampe.")];
+  const ownerUserId = "fixture-owner";
+  const runCase = async ({ ask, learn, owner = ownerUserId, expected, personalized }) => {
+    const f = fixture(messages, { reminders: { ask, learn }, fetchImpl: async (state, questions) => {
+      const plan = state.user_message.includes("Reifen");
+      return questions.asks ? (plan ? screen(0.1, 0.9) : screen(0.9))
+        : timing(questions, plan ? {} : { day: "past" });
+    } });
+    for (let i = 0; i < 3; i++) {
+      const at = Date.now() - i;
+      await recordReminderAnswer(f.baseDbPath, "fixture", {
+        key: String(i).padStart(64, "0"), ownerUserId, kind: "plan", answer: "no", at, text: "Morgen den Reifen aufpumpen.",
+      });
+    }
+    const asked = [];
+    await f.run(messages, { ownerUserId: owner, ask: async props => asked.push(props.question.kind) });
+    assert.deepEqual(asked, expected);
+    assert.ok(f.seen.every(({ state }) => Object.hasOwn(state, "earlier_decisions") === personalized));
+  };
+  await runCase({ expected: ["request"], personalized: true });
+  await runCase({ owner: "fixture-second-owner", expected: ["plan", "request"], personalized: false });
+  await runCase({ ask: { ownPlansMuteAfter: 0 }, expected: ["plan", "request"], personalized: true });
+  await runCase({ ask: { ownPlansMuteAfter: 0, ownPlans: false }, expected: ["request"], personalized: true });
+  await runCase({ ask: { enabled: false }, expected: [], personalized: true });
+  await runCase({ learn: { examples: 0 }, expected: ["request"], personalized: false });
+  await runCase({ learn: { enabled: false }, expected: ["plan", "request"], personalized: false });
 });

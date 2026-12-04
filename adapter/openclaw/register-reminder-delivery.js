@@ -1,6 +1,7 @@
 import { resolveLocale, t } from "../../lib/i18n.js";
+import { pruneReminderAnswers } from "../../lib/reminder-learning.js";
 import { channelIdentityUserPrincipal } from "../../lib/memory-request-context.js";
-import { claimTelegramDispatch, finishTelegramDispatch, listTelegramDispatchCandidates, nextTelegramAttemptAt } from "../../lib/reminder-store.js";
+import { claimTelegramDispatch, expireReminderQuestions, finishTelegramDispatch, listTelegramDispatchCandidates, nextTelegramAttemptAt, reminderQuestionSource } from "../../lib/reminder-store.js";
 import { isReminderVisible, normalizeReminderSessionKey } from "../../lib/reminder-visibility.js";
 import { boundTelegramAccountId } from "../../lib/setup/feature-cron-plan.js";
 import { isSafeAgentId } from "../../lib/sql-safety.js";
@@ -41,6 +42,14 @@ export async function sendReminderTelegram({ config, target, payload, loadAdapte
   await adapter.sendPayload({ cfg: config, ...target, text: payload.text, payload });
 }
 
+/**
+ * Compute the oldest allowed creation time for an open question.
+ * @returns {number}
+ */
+export function reminderQuestionCutoff(cfg, now) {
+  return Math.max(0, Math.floor(now - (cfg.reminders?.ask?.expireHours ?? 12) * 3_600_000));
+}
+
 function configuredAgents(config, cfg) {
   return new Set([
     "main",
@@ -62,7 +71,7 @@ function ambiguousSendFailure(error) {
 /**
  * Register the gateway timer and expose the internal capture and prompt handoffs.
  * @param {object} ctx OpenClaw registration, host logger, engine writer/read pool and config.
- * @returns {{onSaved: Function, canDispatch: Function, stop: Function, gatewayStopped: Function|null, service: object|null}}
+ * @returns {{onSaved: Function, canDispatch: Function, questionTarget: Function, stop: Function, gatewayStopped: Function|null, service: object|null}}
  */
 export function registerReminderDelivery({
   api, host, cfg, pool, baseDbPath, automaticWorkspacePolicyDecision,
@@ -73,7 +82,10 @@ export function registerReminderDelivery({
   const gatewayKey = host.stateDir ?? baseDbPath;
   let started = false;
   let stopped = false;
-  const enabled = cfg.reminders?.delivery !== "prompt";
+  const full = !api.registrationMode || api.registrationMode === "full";
+  const deliveryEnabled = cfg.reminders?.delivery !== "prompt";
+  const reconcileQuestions = full && typeof api.registerInteractiveHandler === "function";
+  let canSend = false;
   const config = () => api.config;
   const warn = (code) => host.logger.warn?.(`plur1bus-reminder: code=${code}`);
   function targetFor(agentId, row, hostConfig = config()) {
@@ -95,6 +107,7 @@ export function registerReminderDelivery({
       if (!entry.running && !stopped) {
         // Publish the in-flight task before reconciliation can finish.
         entry.running = Promise.resolve().then(() => reconcile(agentId, entry));
+        return entry.running;
       }
     }, Math.max(0, at - clock()));
     entry.timer?.unref?.();
@@ -141,14 +154,18 @@ export function registerReminderDelivery({
     const nextCheck = clock() + RECONCILE_MS;
     let next = nextCheck;
     try {
-      if (stopped || !boundTelegramAccountId(agentId, config())) return;
+      if (stopped) return;
+      const delivery = canSend && Boolean(boundTelegramAccountId(agentId, config()));
+      if (!delivery && !reconcileQuestions) return;
+      const now = clock();
+      const expireBefore = reconcileQuestions ? reminderQuestionCutoff(cfg, now) : null;
       const rows = await pool.withAuthoritativeReadDb(agentId, async (db) => {
         if (await db.init() === false || !db.table) return [];
-        return listTelegramDispatchCandidates(db, agentId);
+        return listTelegramDispatchCandidates(db, agentId, { delivery, expireBefore });
       });
       if (stopped) return;
       const due = [];
-      for (const row of rows) {
+      for (const row of delivery ? rows : []) {
         const at = nextTelegramAttemptAt(row);
         if (!at || !targetFor(agentId, row)) continue;
         if (at <= clock()) due.push(row);
@@ -159,6 +176,21 @@ export function registerReminderDelivery({
       // the other reminders in the batch.
       for (const retryAt of await Promise.all(due.map(row => dispatch(agentId, row)))) {
         if (retryAt) next = Math.min(next, retryAt);
+      }
+      if (stopped) return;
+      if (expireBefore !== null && rows.some(row => row.reminderStatus === "pending_confirmation"
+          && Number(row.createdAt) <= expireBefore && reminderQuestionSource(row))) {
+        await pool.withWriteDb(agentId, async (db) => {
+          if (await db.init() !== false && db.table) await expireReminderQuestions(db, agentId, now, expireBefore);
+        });
+      }
+      if (reconcileQuestions && now >= entry.checkAnswerBookAt) {
+        entry.checkAnswerBookAt = now + 86_400_000;
+        try {
+          await pruneReminderAnswers(baseDbPath, agentId, now);
+        } catch {
+          warn("answer_book_retention_failed");
+        }
       }
     } catch {
       warn("telegram_reconcile_failed");
@@ -172,13 +204,14 @@ export function registerReminderDelivery({
 
   function startAgent(agentId) {
     if (entries.has(agentId)) return entries.get(agentId);
-    const entry = { timer: null, wakeAt: Infinity, running: null, savedAt: Infinity };
+    const entry = { timer: null, wakeAt: Infinity, running: null, savedAt: Infinity, checkAnswerBookAt: 0 };
     entries.set(agentId, entry);
     arm(agentId, entry, clock());
     return entry;
   }
 
   function onSaved(agentId, row) {
+    if (!canSend) return;
     const at = nextTelegramAttemptAt(row);
     if (!at || !targetFor(agentId, row)) return;
     const entry = startAgent(agentId);
@@ -195,8 +228,7 @@ export function registerReminderDelivery({
     entries.clear();
   }
 
-  const scheduler = { stop, onSaved, canDispatch: (agentId, row) => Boolean(targetFor(agentId, row)) };
-  const full = !api.registrationMode || api.registrationMode === "full";
+  const scheduler = { stop, onSaved, canDispatch: (agentId, row) => canSend && Boolean(targetFor(agentId, row)) };
   function activate() {
     if (started || stopped) return;
     started = true;
@@ -204,10 +236,11 @@ export function registerReminderDelivery({
     // Cancels the old timers synchronously. Its in-flight claims remain
     // protected until their result is recorded or left as dispatching.
     previous?.stop().catch(() => warn("telegram_previous_shutdown_failed"));
-    if (!enabled || typeof api.runtime?.channel?.outbound?.loadAdapter !== "function") return;
+    canSend = deliveryEnabled && typeof api.runtime?.channel?.outbound?.loadAdapter === "function";
+    if (!canSend && !reconcileQuestions) return;
     schedulers.set(baseDbPath, scheduler);
     for (const agentId of configuredAgents(config(), cfg)) {
-      if (boundTelegramAccountId(agentId, config())) startAgent(agentId);
+      if (reconcileQuestions || boundTelegramAccountId(agentId, config())) startAgent(agentId);
     }
   }
 
@@ -227,7 +260,8 @@ export function registerReminderDelivery({
       start: () => { if (gatewayStarts.has(gatewayKey)) activate(); },
       stop,
     } : null,
-    onSaved: (agentId, row) => schedulers.get(baseDbPath)?.onSaved(agentId, row),
-    canDispatch: (agentId, row) => enabled && schedulers.get(baseDbPath)?.canDispatch(agentId, row) === true,
+    questionTarget: targetFor,
+    onSaved: (agentId, row) => { if (deliveryEnabled) schedulers.get(baseDbPath)?.onSaved(agentId, row); },
+    canDispatch: (agentId, row) => deliveryEnabled && schedulers.get(baseDbPath)?.canDispatch(agentId, row) === true,
   };
 }
