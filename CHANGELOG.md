@@ -7,6 +7,19 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.21.22] — 2026-12-04
+
+### Hinzugefügt
+
+- **Lokales Decision-Modell aus dem Dashboard.** Installationen ohne TypeSafe-Schlüssel können die Reminder-Erkennung jetzt auf ein lokales Modell umstellen, ohne Kommandozeile und ohne Dateien zu bearbeiten. Die Karte „Reminder-Erkennung“ lädt LiquidAI d1-2B (empfohlen, 1,1 GB) oder Kev-4B (Apache-2.0, 3 GB) zusammen mit dem passenden llama.cpp-Server (Release b12971) für Linux, macOS und Windows auf x64 und ARM. Versionen, Größen und SHA-256 sind im Plugin festgelegt; eine Datei, die nicht passt, wird verworfen. d1-2B steht unter der LFM Open License v1.0 und wird erst nach Bestätigung geladen. Das Plugin entpackt ohne Shell, startet `llama-server` nur auf 127.0.0.1, standardmäßig mit höchstens vier Threads, startet ihn nach einem Absturz bis zu dreimal neu und fällt danach auf den Zeitparser zurück („Neu starten“ setzt das zurück). Mit dem Gateway endet auch der Modellserver. Die Auswahl wirkt ohne Gateway-Neustart. Mit einem auflösbaren TypeSafe-Schlüssel bleibt Jev unter „Automatisch“ vorn. [Konfiguration](docs/configuration.md#lokales-decision-modell)
+- **CLI für Installer.** `openclaw plur1bus decision status|download|switch|restart|remove` bietet dieselben Aktionen, etwa `openclaw plur1bus decision download --model d1-2b --accept-license --wait` und `openclaw plur1bus decision switch --mode local --model d1-2b`.
+
+### Hinweise für Betreiber
+
+- Modell und Laufzeit liegen unter `{baseDbPath}/_local-decision/` (Modus 0700). Entfernen löscht nur dieses Verzeichnis.
+- Gemessen auf 6 CPU-Threads: d1-2B rund 10 s je Nachricht, weitere rund 20 s, wenn ein Termin bestimmt werden muss; Kev-4B etwa fünfmal so lange. Die Prüfung läuft nach der Antwort des Agenten.
+- Nicht unterstützt sind Plattformen ohne passendes llama.cpp-Paket (etwa musl/Alpine); dort bleibt die eigene Adresse `reminders.jev.baseUrl`.
+
 ## [7.21.21] — 2026-12-04
 
 ### Hinzugefügt

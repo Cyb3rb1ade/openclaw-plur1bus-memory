@@ -1536,54 +1536,97 @@ sicher; sonstige Hook- und Feature-Entscheidungen bleiben erhalten.
 
 ## Reminder
 
-Die automatische Erfassung prüft mit Jev bis zu sechs aufeinanderfolgende
+Die automatische Erfassung prüft mit einem Decision-Modell bis zu sechs aufeinanderfolgende
 Nutzernachrichten im Direktchat. Ohne OpenClaw-Metadaten wird nur die
 eingehende Nachricht geprüft. Gruppen, Kanäle, Bots, Befehle und interne Läufe
-sind ausgeschlossen. Ein positives Jev-Urteil mit aufgelöstem Termin erzeugt
+sind ausgeschlossen. Ein positives Modellurteil mit aufgelöstem Termin erzeugt
 einen geplanten Reminder. Die Zeile erhält den Sitzungsschlüssel und den Absender-Principal,
 sofern der Host ihn für diesen Zug nachweist.
 `reminders.autoExtract: false` schaltet die automatische Erfassung ab.
 
 | Einstellung | Verhalten |
 |---|---|
-| `reminders.decider` | `auto` (Vorgabe) wählt zuerst TypeSafe mit auflösbarem Schlüssel, dann die konfigurierte `baseUrl`, dann den Zeitparser. `jev` wählt bei gesetzter `baseUrl` diesen Endpunkt, ansonsten TypeSafe. `parser` nutzt direkt den Zeitparser. Bei einem Anfragefehler prüft der Zeitparser die eingehende Nachricht. |
+| `reminders.decider` | `auto` (Vorgabe) wählt TypeSafe mit auflösbarem Schlüssel, dann ein bereitgestelltes lokales Modell, dann eine konfigurierte `baseUrl`, zuletzt den Zeitparser. `local` wählt das verwaltete Modell, `typesafe` den TypeSafe-Endpunkt und `parser` den Zeitparser. `jev` verwendet eine gesetzte `baseUrl` und fällt ohne eigene Adresse auf TypeSafe. Bei einem Anfragefehler prüft der Zeitparser die eingehende Nachricht. |
+| `reminders.local.model` | Bevorzugtes verwaltetes Modell, `d1-2b` (Vorgabe) oder `kev-4b`. Wenn das bevorzugte Modell fehlt, kann `auto` das andere bereits geladene Modell verwenden. |
+| `reminders.local.threads` | CPU-Threads für den verwalteten Server, 1 bis 1.024. Vorgabe ist `max(1, min(4, verfügbare Kerne − 2))`. |
 | `reminders.jev.apiKey` | Jev-Schlüssel als Klarwert oder vom Host aufgelöster SecretRef. |
 | `reminders.jev.apiKeyEnv` | Umgebungsvariable für den Schlüssel. Ohne eigene Adresse ist `TYPESAFE_API_KEY` die Vorgabe. |
 | `reminders.jev.baseUrl` | HTTP(S)-Adresse des System-One-Endpunkts. Bei einer Basisadresse hängt das Plugin `/v1/systemone` an den Pfad an. |
 | `reminders.jev.model` | Vorgabe ist `jev-latest`. |
-| `reminders.jev.timeoutMs` | Zeitlimit je Modellanfrage. Vorgabe sind 3.000 ms für TypeSafe und 60.000 ms für die eigene Adresse. |
-| `reminders.jev.yesThreshold`, `noThreshold` | Die obere Grenze liegt standardmäßig bei 0,7. Für die untere Grenze gelten 0,3 bei TypeSafe und 0,45 am eigenen Endpunkt. Explizit konfigurierte Werte haben Vorrang. |
+| `reminders.jev.timeoutMs` | Zeitlimit je Modellanfrage. Vorgabe sind 3.000 ms für TypeSafe und 60.000 ms für die eigene Adresse. Für das verwaltete Modell gelten 60.000 ms. |
+| `reminders.jev.yesThreshold`, `noThreshold` | Die obere Grenze liegt standardmäßig bei 0,7. Für die untere Grenze gelten 0,3 bei TypeSafe und 0,45 am eigenen Endpunkt. Explizit konfigurierte Werte haben bei TypeSafe und der eigenen Adresse Vorrang. Das verwaltete Modell verwendet als untere Grenze 0,45. |
 | `reminders.skipWhenAgentScheduled` | Bei `true` (Vorgabe) hat ein Automationsaufruf des Agenten im selben Lauf Vorrang. |
 | `reminders.delivery` | `telegram` (Vorgabe) sendet fällige Reminder in den ursprünglichen Telegram-Direktchat mit eindeutig gebundenem Bot-Konto. `prompt` verwendet ausschließlich Prompt-Hinweise. |
 | `reminders.deliveryMaxLateMinutes` | Der erste Telegram-Versuch ist bis einschließlich 120 Minuten nach dem Termin möglich. Ältere Reminder erscheinen beim nächsten passenden Nutzerzug im Prompt. `0` hebt die Grenze auf. Begonnene Zustellversuche behalten ihre bisherigen Wiederholungen. |
 
 Termine beziehen sich auf den Zeitstempel der Nachricht. Für Kalenderangaben
 gilt `timezone` aus der Plugin-Konfiguration, sonst die lokale Zeitzone des
-Servers. Jev erhält den Nachrichtentext und begrenzte Ausschnitte der vorherigen
+Servers. Das Decision-Modell erhält den Nachrichtentext und begrenzte Ausschnitte der vorherigen
 Nutzer- und Assistant-Nachricht. Zur Deduplizierung speichert das Plugin je Agent
 bis zu 2.000 Nachrichten-Hashes für höchstens 30 Tage.
 
 ### Lokales Decision-Modell
 
-Empfohlen ist `LiquidAI/d1-2B-GGUF` in Q4_K_M (1,1 GB). Das Modell steht
-unter der LFM Open License, die kommerzielle Nutzung bis 10 Mio. USD
-Jahresumsatz erlaubt. Das Plugin lädt und startet das Modell nicht.
-Starte den Server mit llama.cpp ab b11960.
+Öffne im PLUR1BUS-Dashboard die Karte **Reminder-Erkennung**. Wähle beim
+gewünschten Modell **Herunterladen**. Für d1-2B bestätigst du vorher die
+Lizenzbedingungen. Sobald der Status **bereit** ist, wähle **Lokales Modell**
+und klicke **Übernehmen**. Die Auswahl gilt ohne Gateway-Neustart. Bei
+**Automatisch** kann das geladene Modell direkt verwendet werden, wenn kein
+TypeSafe-Schlüssel auflösbar ist. **Entfernen** stoppt den zugehörigen Server,
+löscht die Dateien des Modells und setzt die Auswahl auf **Automatisch**.
+Zeigt der Modellserver den Status **Fehler**, startest du ihn mit
+**Neu starten** oder durch erneutes **Übernehmen** derselben Auswahl.
+Die Karte benötigt für Änderungen `controlUi.writeActions: "all"`.
+
+| Modell (Q4_K_M) | GGUF | Laufzeit je Nachricht auf 6 CPU-Threads | Lizenz |
+|---|---:|---|---|
+| LiquidAI d1-2B (empfohlen) | 1,10 GB | ca. 10 s, bei Terminbestimmung weitere 20 s | [LFM Open License v1.0](https://huggingface.co/LiquidAI/d1-2B-GGUF/blob/4a181094d1b6addfaa3a0956f78e7ab2aa406a0c/LICENSE), kommerziell nur unter 10 Mio. USD Jahresumsatz |
+| Kev-4B | 3,03 GB | etwa fünfmal so lang | Apache-2.0 |
+
+Das Plugin lädt auf Anforderung ein GGUF von Hugging Face und das zur Plattform
+passende llama.cpp-Archiv (b12971) von GitHub. Rechne zusätzlich mit bis zu
+26 MB für das Archiv sowie Platz für das entpackte Programm und seine
+Bibliotheken. Beide Downloads müssen exakt zur fest hinterlegten Größe und
+SHA-256-Prüfsumme passen. Das Plugin prüft die Archiveinträge, entpackt mit
+dem Systemprogramm `tar` und startet `llama-server` auf `127.0.0.1` aus
+`<baseDbPath>/_local-decision/`. Abgebrochene Downloads lassen sich
+fortsetzen, sofern der Downloadserver HTTP-Range unterstützt. Die
+Modellprüfung läuft nach der Antwort des Agenten und verarbeitet Nachrichten
+eines Zugs nacheinander. Bei Start- oder Anfragefehlern greift der Zeitparser.
+
+Unterstützt werden Linux mit glibc (x64 und arm64), macOS (Intel und Apple
+Silicon) und Windows 10 oder neuer (x64 und arm64) mit verfügbarem `tar`.
+Linux mit musl, etwa Alpine, und FreeBSD benötigen einen eigenen Server.
+
+Installer können dieselben Aktionen über die CLI des laufenden Gateways
+ausführen. `status` braucht `operator.read`. Änderungen brauchen
+`operator.write`, und `download --wait` fragt zusätzlich den Status ab.
+
+```bash
+openclaw plur1bus decision status
+openclaw plur1bus decision download --model d1-2b --accept-license --wait
+openclaw plur1bus decision switch --mode local --model d1-2b
+openclaw plur1bus decision restart
+openclaw plur1bus decision remove --model d1-2b
+```
+
+Für Kev-4B verwende `--model kev-4b`. Die Bestätigung ist nur für d1-2B
+erforderlich. Weitere Modi sind `auto`, `typesafe`, `parser` und `jev`
+(eigene Adresse, wenn konfiguriert). Beim Umschalten kann `--threads <n>`
+mitgegeben werden.
+
+Für einen **eigenen Server** starte zum Beispiel llama.cpp ab b11960.
 
 ```bash
 llama-server -hf LiquidAI/d1-2B-GGUF:Q4_K_M --host 127.0.0.1 --port 8080 -b 8192 -ub 8192
 ```
 
-Setze
-`reminders.jev.baseUrl` auf `http://127.0.0.1:8080` oder
-`http://127.0.0.1:8080/v1/systemone`. Mit `reminders.decider: "jev"` ist diese
-Adresse auch bei vorhandenem TypeSafe-Schlüssel ausgewählt. Der eigene Endpunkt
-braucht keinen Schlüssel. Falls er einen verlangt, verwende `apiKey` oder
-`apiKeyEnv` ausdrücklich für diesen Endpunkt. `TYPESAFE_API_KEY` aus der
-Umgebung bleibt dem TypeSafe-Standardendpunkt vorbehalten. Auf sechs
-CPU-Threads dauerte die Prüfung rund 10 Sekunden je Nachricht. Bei Bedarf
-kamen rund 20 Sekunden für die Terminbestimmung hinzu. Das Plugin prüft die
-Nachrichten eines Zugs nacheinander nach der Antwort des Agenten.
+Setze `reminders.jev.baseUrl` auf `http://127.0.0.1:8080` oder
+`http://127.0.0.1:8080/v1/systemone`. Mit `reminders.decider: "jev"` hat
+diese Adresse Vorrang. Falls der Endpunkt einen Schlüssel verlangt, gib ihn
+über `apiKey` oder `apiKeyEnv` für diesen Endpunkt an. Den
+`TYPESAFE_API_KEY` aus der Umgebung verwendet das Plugin ausschließlich
+für den TypeSafe-Endpunkt.
 
 ### Rückfrage und Lernen
 

@@ -1,0 +1,188 @@
+import { spawn } from "node:child_process";
+import { createServer } from "node:net";
+import { availableParallelism } from "node:os";
+import { dirname } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { raceAbort } from "../../lib/abort.js";
+import { hostLoopbackFetch } from "../../lib/host-network.js";
+import { decisionError } from "../../lib/local-decision/download.js";
+
+const HOST = "127.0.0.1";
+const RETRY_WINDOW_MS = 10 * 60_000;
+const MAX_RESTARTS = 3;
+const SERVER_ENV = ["SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE"];
+
+/** Use at most four available cores by default and leave two for the host. */
+export function decisionThreads(threads, cores = availableParallelism()) {
+  return Number.isInteger(threads) && threads > 0 && threads <= 1024 ? threads : Math.max(1, Math.min(4, cores - 2));
+}
+
+function freePort(signal) {
+  return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
+    const server = createServer();
+    server.once("error", reject);
+    server.listen({ host: HOST, port: 0, exclusive: true }, () => {
+      const { port } = server.address();
+      server.close(error => error ? reject(error) : resolve(port));
+    });
+  });
+}
+
+function childEnvironment(executable) {
+  const env = Object.fromEntries(SERVER_ENV.filter(key => process.env[key] !== undefined)
+    .map(key => [key, process.env[key]]));
+  if (process.platform === "linux") env.LD_LIBRARY_PATH = dirname(executable);
+  return env;
+}
+
+/** Own at most one llama-server and expose its address only after a healthy probe. */
+export function createDecisionSupervisor({
+  logger, spawnImpl = spawn, getPort = freePort, fetchImpl = hostLoopbackFetch,
+  now = Date.now, restartDelay = 1_000, probeInterval = 250, startupTimeout = 60_000,
+} = {}) {
+  let selected = null;
+  let retiring = Promise.resolve();
+
+  function retry(session, code) {
+    if (session.controller.signal.aborted) return;
+    session.address = null;
+    session.errorCode = code;
+    session.restartTimes = session.restartTimes.filter(at => now() - at < RETRY_WINDOW_MS);
+    if (session.restartTimes.length >= MAX_RESTARTS || code === "artifact_invalid") {
+      session.state = "failed";
+      return;
+    }
+    session.state = "restarting";
+    const pause = restartDelay * 2 ** session.restartTimes.length;
+    session.timer = setTimeout(() => {
+      if (session.controller.signal.aborted) return;
+      session.restartTimes.push(now());
+      start(session);
+    }, pause);
+    session.timer.unref?.();
+  }
+
+  async function stopChild(child) {
+    if (!child || child.done) return;
+    child.process.kill("SIGTERM");
+    const killer = setTimeout(() => {
+      if (!child.done) {
+        try { child.process.kill("SIGKILL"); }
+        catch { logger?.warn?.("plur1bus local decision: runtime_kill_failed"); }
+      }
+    }, 3_000);
+    try { await child.closed; } finally { clearTimeout(killer); }
+  }
+
+  async function launch(session) {
+    const signal = session.controller.signal;
+    let child;
+    let healthy = false;
+    try {
+      await retiring;
+      signal.throwIfAborted();
+      const startup = AbortSignal.any([signal, AbortSignal.timeout(startupTimeout)]);
+      const { executable, gguf } = await session.spec.prepare(startup);
+      const port = await getPort(startup);
+      startup.throwIfAborted();
+      const address = `http://${HOST}:${port}`;
+      const subprocess = spawnImpl(executable, ["-m", gguf, "--host", HOST, "--port", String(port),
+        "-t", String(session.spec.threads), "-b", "8192", "-ub", "8192"], {
+        cwd: dirname(executable), env: childEnvironment(executable), stdio: "ignore", shell: false, windowsHide: true,
+      });
+      child = { process: subprocess, done: false };
+      session.child = child;
+      const childSignal = new AbortController();
+      const exitKill = () => {
+        try { if (!child.done) subprocess.kill("SIGKILL"); }
+        catch { logger?.warn?.("plur1bus local decision: runtime_kill_failed"); }
+      };
+      process.once("exit", exitKill);
+      let exitError = false;
+      subprocess.once("error", () => { exitError = true; });
+      child.closed = new Promise(resolve => subprocess.once("close", code => {
+        child.done = true;
+        childSignal.abort();
+        process.removeListener("exit", exitKill);
+        resolve();
+        if (signal.aborted) return;
+        logger?.warn?.(`plur1bus local decision: ${exitError ? "spawn_failed" : "runtime_exit"} code=${Number.isInteger(code) ? code : "-"}`);
+        if (healthy) retry(session, "runtime_exit");
+      }));
+      const waiting = AbortSignal.any([startup, childSignal.signal]);
+      while (!waiting.aborted) {
+        try {
+          const probe = AbortSignal.any([waiting, AbortSignal.timeout(1_000)]);
+          const response = await raceAbort(fetchImpl(address + "/health", { redirect: "error", signal: probe }), probe);
+          if (response.ok && (await response.json()).status === "ok" && !waiting.aborted) {
+            healthy = true;
+            session.address = address;
+            session.state = "running";
+            session.errorCode = null;
+            return;
+          }
+        } catch {
+          if (waiting.aborted) break;
+        }
+        try { await delay(probeInterval, undefined, { signal: waiting }); }
+        catch (error) { if (!waiting.aborted) throw error; }
+      }
+      throw decisionError(child.done ? "runtime_exit" : "health_timeout");
+    } catch (error) {
+      await stopChild(child);
+      if (signal.aborted) return;
+      const code = ["runtime_exit", "health_timeout", "artifact_invalid"].includes(error?.code)
+        ? error.code : "runtime_start_failed";
+      logger?.warn?.(`plur1bus local decision: ${code}`);
+      retry(session, code);
+    }
+  }
+
+  function start(session) {
+    session.state = "starting";
+    session.launch = launch(session);
+  }
+
+  function select(spec) {
+    if ((spec?.key ?? null) === (selected?.spec.key ?? null)) return;
+    if (selected) {
+      const previous = selected;
+      selected = null;
+      clearTimeout(previous.timer);
+      previous.controller.abort();
+      const pending = retiring;
+      retiring = (async () => {
+        await pending;
+        // A running process has finished launch; a starting one handles its
+        // abort and settles first. Either way, wait for the OS close event.
+        await previous.launch;
+        await stopChild(previous.child);
+      })();
+    }
+    if (spec) {
+      selected = { spec, controller: new AbortController(), restartTimes: [], address: null, errorCode: null };
+      start(selected);
+    }
+  }
+
+  return {
+    select,
+    restart() {
+      if (selected?.state !== "failed") return false;
+      selected.restartTimes = [];
+      selected.errorCode = null;
+      start(selected);
+      return true;
+    },
+    snapshot: () => selected ? { model: selected.spec.model, state: selected.state, errorCode: selected.errorCode }
+      : { model: null, state: "idle", errorCode: null },
+    async endpoint(key, signal) {
+      const session = selected;
+      if (!session || session.spec.key !== key || signal?.aborted) return null;
+      if (session.state === "starting") await raceAbort(session.launch, signal);
+      return session === selected && !signal?.aborted ? session.address : null;
+    },
+    async stop() { select(null); await retiring; },
+  };
+}

@@ -2,7 +2,7 @@
   "id": "memory-lancedb-namespaced",
   "name": "PLUR1BUS Memory: Make your agent yours",
   "description": "PLUR1BUS neo-arch cognitive memory augment with per-agent LanceDB memory, OpenClaw-native turn journal, provenance, curation, recall, emotion-aware retrieval, ACL-scoped access, temporal reasoning, and meta-cognition.",
-  "version": "7.21.21",
+  "version": "7.21.22",
   "kind": "memory",
   "controlUi": {
     "entry": "dist/control-ui/jev-key/index.js"
@@ -10,7 +10,7 @@
   "cliCommands": [
     {
       "name": "plur1bus",
-      "description": "PLUR1BUS maintenance commands (selftest)",
+      "description": "PLUR1BUS maintenance commands (selftest and decision)",
       "hasSubcommands": true
     },
     {
@@ -794,9 +794,31 @@
             "enum": [
               "auto",
               "jev",
+              "typesafe",
+              "local",
               "parser"
             ],
-            "description": "Select TypeSafe Jev, a custom System One endpoint, or the relative-time parser."
+            "description": "Auto prefers TypeSafe Jev, then a prepared local model, then a custom System One endpoint, then the parser. Jev uses the configured endpoint when present. Typesafe selects the cloud endpoint."
+          },
+          "local": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "model": {
+                "type": "string",
+                "enum": [
+                  "d1-2b",
+                  "kev-4b"
+                ],
+                "default": "d1-2b"
+              },
+              "threads": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1024,
+                "description": "Managed Decision server threads. Defaults to max(1, min(4, available cores minus 2))."
+              }
+            }
           },
           "jev": {
             "type": "object",

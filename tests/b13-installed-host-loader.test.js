@@ -111,6 +111,7 @@ it("loads reply_dispatch routing through the exact OpenClaw 2026.8.33 plugin loa
         "plur1bus-model-preparation",
         "plur1bus-reembedding-switch-recovery",
         "plur1bus-reminder-delivery",
+        "plur1bus-local-decision",
       ],
       "service order must start local ownership before IPC and stop IPC before local ownership",
     );

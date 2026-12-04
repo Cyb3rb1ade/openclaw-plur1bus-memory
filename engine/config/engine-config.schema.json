@@ -574,9 +574,31 @@
           "enum": [
             "auto",
             "jev",
+            "typesafe",
+            "local",
             "parser"
           ],
-          "description": "Select TypeSafe Jev, a custom System One endpoint, or the relative-time parser."
+          "description": "Auto prefers TypeSafe Jev, then a prepared local model, then a custom System One endpoint, then the parser. Jev uses the configured endpoint when present. Typesafe selects the cloud endpoint."
+        },
+        "local": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "model": {
+              "type": "string",
+              "enum": [
+                "d1-2b",
+                "kev-4b"
+              ],
+              "default": "d1-2b"
+            },
+            "threads": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1024,
+              "description": "Managed Decision server threads. Defaults to max(1, min(4, available cores minus 2))."
+            }
+          }
         },
         "jev": {
           "type": "object",

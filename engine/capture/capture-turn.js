@@ -334,7 +334,9 @@ export function createTurnCapture(ctx) {
 
     // Rückgabe des Capture-Promises ermöglicht Tests, auf Abschluss zu warten.
     const normalTimeoutMs = runtimeScheduler.config?.captureTimeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS;
-    const localBudgetMs = reminderCaptureJobTimeoutMs(cfg, normalTimeoutMs);
+    const reminderCfg = opts.reminderRuntime ? { ...cfg, reminders: opts.reminderRuntime.reminders } : cfg;
+    const localDecision = opts.reminderRuntime?.localDecision;
+    const localBudgetMs = reminderCaptureJobTimeoutMs(reminderCfg, normalTimeoutMs, localDecision?.ready);
     const timeoutMs = localBudgetMs > normalTimeoutMs && !captureSource && reminderTurnSession({
       event, hookCtx, memoryCtx, agentContext: opts.agentContext,
       hasInbound: event.messages?.some((message) => message?.role === "user"),
@@ -568,7 +570,7 @@ export function createTurnCapture(ctx) {
             });
           };
           await captureTurnReminders({
-            cfg, messages: event.messages, inboundIndex, items, agentId, baseDbPath,
+            cfg: reminderCfg, localDecision, messages: event.messages, inboundIndex, items, agentId, baseDbPath,
             sessionKey: scope.sessionKey, ownerUserId: scope.ownerUserId, signal, waitForTimeoutSettlement, logger: host.logger,
             save: async (reminder) => {
               const saved = await save(reminder);

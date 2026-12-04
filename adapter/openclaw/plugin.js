@@ -44,6 +44,7 @@ import { registerMemoryTools, registerMemoryCapability } from "./register-tools.
 import { registerDeferredFeatureCronBootstrap, registerUnsafeDirectCronGuard } from "./register-cron.js";
 import { registerGatewayShutdownServices, registerNeoServiceLifecycle, registerNeoWorkerWarmUp, registerObsidianBridgeLifecycle } from "./register-gateway.js";
 import { registerRecallPrewarm } from "./register-recall-prewarm.js";
+import { registerLocalDecision } from "./register-local-decision.js";
 import { registerReminderDelivery } from "./register-reminder-delivery.js";
 import { registerReminderQuestions } from "./register-reminder-questions.js";
 import { createProvedTurnPrincipals } from "./proved-turn-principals.js";
@@ -305,6 +306,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
   registerNeoWorkerWarmUp({ api, host, neoWorkerRuntime });
   // 4b. 7.21.1: read-only warm recall per chat agent shortly after the start.
   registerRecallPrewarm({ api, host, engine, cfg });
+  const reminderDecisionRuntime = registerLocalDecision({ api, cfg, stateRoot: baseDbPath, logger: host.logger });
   const reminderDelivery = registerReminderDelivery({
     api, host, cfg, pool, baseDbPath, automaticWorkspacePolicyDecision,
   });
@@ -461,6 +463,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
         memoryWorkspaceAliases,
         mergingEnabled,
         modelPreparationCoordinator,
+        reminderDecisionRuntime,
         namespaceLayout,
         normalizedEmbeddingCfg,
         obsidianVaultsConfirmed,
@@ -581,12 +584,14 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
     registerCaptureHook({
       api,
       ...internals.captureContext,
+      liveReminderSelection: Boolean(reminderDecisionRuntime),
       captureTurn: async (event, hookCtx, opts = {}) => {
         const sends = [];
         let capturing = true;
         try {
           return await captureTurn(event, hookCtx, {
             ...opts,
+            reminderRuntime: reminderDecisionRuntime?.forCapture(),
             provedUserPrincipal: opts.provedUserPrincipal ?? provedTurnPrincipals.userPrincipalFor(event, hookCtx),
             onReminderSaved: reminderDelivery.onSaved,
             onReminderQuestion: askReminderQuestion && (async (question) => {
@@ -745,6 +750,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
     api,
     closeResources,
     reminderDelivery,
+    reminderDecisionRuntime,
     coordinatesLocalModelGeneration,
     embeddings,
     modelPreparationCoordinator,
