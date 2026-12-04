@@ -93,7 +93,7 @@ test("archive preflight rejects absolute paths, traversal and links out of the a
 });
 
 test("system tar extracts a fixture and preserves a contained library link", {
-  skip: process.platform === "win32",
+  skip: process.platform === "win32" && "the fixture uses POSIX symlinks and a tar.gz archive",
 }, async t => {
   const archive = await fixture(t);
   const dir = dirname(archive);
