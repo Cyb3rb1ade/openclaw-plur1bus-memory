@@ -2334,10 +2334,16 @@
           "contextWeighting": {
             "type": "object",
             "additionalProperties": false,
-            "description": "Automatic recall and memory tools (7.21.2): weight hits by where they come from. Same chat (whole group or whole direct chat) counts fully; other origins are multiplied down (a strong hit still makes it), at most maxForeignPerBlock foreign memories per block. Foreign memories that are confidential or not classified never appear; in groups a foreign memory also needs an LLM verdict (queued in the background on its first appearance). Dreaming, skill mining, consolidation and promotion are not affected. Defaults: enabled, weights sameChat 1, groupInDirect 0.85, otherGroup 0.5, unknown 0.5, foreignDirect 0.35, maxForeignPerBlock 5.",
+            "description": "Automatic recall and memory tools (7.21.2): weight hits by where they come from. Same chat defaults to full weight. Other origins are multiplied down, with at most maxForeignPerBlock foreign memories per block. Group messages explicitly marked as unaddressed receive the additional unaddressedGroup multiplier. Foreign memories that are confidential or not classified never appear; in groups a foreign memory also needs an LLM verdict (queued in the background on its first appearance). Dreaming, skill mining, consolidation and promotion are not affected. Defaults: enabled, weights sameChat 1, groupInDirect 0.85, otherGroup 0.5, unknown 0.5, foreignDirect 0.35, maxForeignPerBlock 5.",
             "properties": {
               "enabled": {
                 "type": "boolean"
+              },
+              "unaddressedGroup": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "description": "Additional multiplier for group memories explicitly marked as not addressed to the agent. Default: 0.8. Use 1 to disable this multiplier."
               },
               "groupSafety": {
                 "type": "boolean",

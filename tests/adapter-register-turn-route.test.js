@@ -10,7 +10,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
-import { registerTurnRouteHooks } from "../adapter/openclaw/register-turn-route.js";
+import { createGroupAddressFacts, registerGroupAddressObserver, registerTurnRouteHooks } from "../adapter/openclaw/register-turn-route.js";
 import { createStubHost } from "../lib/host-services.js";
 
 function makeApi() {
@@ -75,4 +75,21 @@ describe("registerTurnRouteHooks", () => {
     await end.handler({}, { runId: "r2" });
     assert.deepEqual(cleared, ["r2"]);
   });
+});
+
+
+it("associates reply-dispatch facts only with the original session and message", () => {
+  const handlers = new Map();
+  const facts = createGroupAddressFacts();
+  registerGroupAddressObserver({ on: (name, handler) => handlers.set(name, handler) }, facts.observe);
+  const sessionKey = "agent:main:telegram:group:-42";
+  assert.equal(handlers.get("reply_dispatch")({
+    sessionKey,
+    ctx: { ChatType: "group", MessageSid: "31", WasMentioned: true, BotUsername: "test_bot",
+      ReplyToId: "24", ReplyChain: [{ messageId: "24", senderUsername: "test_bot" }] },
+  }), undefined);
+  assert.deepEqual(facts.forSession(sessionKey)("31"),
+    { isGroup: true, wasMentioned: true, botUsername: "test_bot", replyToAgent: true });
+  assert.equal(facts.forSession(sessionKey)("32"), undefined);
+  assert.equal(facts.forSession("agent:main:telegram:group:-99")("31"), undefined);
 });

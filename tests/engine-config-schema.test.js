@@ -166,6 +166,15 @@ describe("engine-config.schema.json", () => {
     }
   });
 
+  it("bounds the address factor in the engine schema and OpenClaw manifest", () => {
+    const field = schema => schema.properties.recall.properties.contextWeighting.properties.unaddressedGroup;
+    const definition = field(loadEngineConfigSchema());
+    assert.equal(definition.type, "number");
+    assert.equal(definition.minimum, 0);
+    assert.equal(definition.maximum, 1);
+    assert.deepEqual(definition, field(manifest.configSchema));
+  });
+
   it("defines the reminder routing modes and keeps the mode default in code", () => {
     const { decider, delivery, deliveryMaxLateMinutes, jev, local, skipWhenAgentScheduled } = loadEngineConfigSchema().properties.reminders.properties;
     assert.deepEqual(decider.enum, [DEFAULT_REMINDER_DECIDER, "jev", "typesafe", "local", "parser"]);

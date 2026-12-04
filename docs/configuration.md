@@ -279,11 +279,24 @@ für CLI und Webchat). Derselbe Chat ist die ganze Gruppe bzw. der ganze DM.
 | `contextWeighting.weights.otherGroup` | `number` | `0.5` | Erinnerung aus einer anderen Gruppe. |
 | `contextWeighting.weights.unknown` | `number` | `0.5` | Herkunft unbekannt. |
 | `contextWeighting.weights.foreignDirect` | `number` | `0.35` | DM-Erinnerung in einer Gruppe oder einem anderen DM. |
+| `contextWeighting.unaddressedGroup` | `number` (0–1) | `0.8` | Zusätzlicher Faktor für Gruppenbeiträge ohne Ansprache. Mit `1` entfällt dieser Faktor. |
 | `contextWeighting.maxForeignPerBlock` | `integer` (0–100) | `5` | Höchstens so viele fremde Erinnerungen je Block. |
 | `contextWeighting.owners` | `{agentId: string[]}` | – | Besitzer je Agent (`telegram:<id>`); ohne Eintrag die Allowlist des Kanal-Kontos, wenn sie genau eine Person nennt. Im DM mit dem Besitzer (bewiesener Absender) zählt Altbestand ohne `sessionKey` als derselbe Chat. |
 | `contextWeighting.classifier.enabled` | `boolean` | `true` | Hintergrund-Einstufung eingereihter fremder Erinnerungen per LLM (Route von `criticalPush`, sonst `merging`). |
 | `contextWeighting.classifier.intervalMs` | `number` | `120000` | Abstand der Läufe (mindestens 30 s). |
 | `contextWeighting.classifier.batchSize` | `integer` (1–50) | `20` | Erinnerungen je LLM-Aufruf. |
+
+Capture speichert Gruppenbeiträge auch ohne Ansprache. Als Ansprache gelten
+eine vom Host gemeldete Erwähnung, der Bot-Username (auch in einem Befehl),
+der Agentenname als eigenes Wort oder eine nachweisbare Antwort auf den
+Agenten. Beantwortet der Agent die eingehende Nachricht im selben Lauf,
+zählt sie ebenfalls als angesprochen. Seine eigenen Antworten und Zeilen
+ohne Einstufung erhalten den Zusatzfaktor 1. Der Faktor multipliziert das
+Herkunftsgewicht. Gruppenwissen ohne Ansprache erhält im Direktchat bei
+Standardwerten `0.85 × 0.8 = 0.68`. CRR und Semantic Lens haben keine
+vergleichbaren Relevanzwerte und besetzen ihre begrenzten Plätze zuerst mit
+Treffern ohne diese Abwertung. Dreaming, Skill-Mining, Konsolidierung und
+Wissensförderung verwenden das Merkmal nicht.
 
 Vertraulich (`confidential`) sind Gesundheit, Finanzen, Beziehung/Intimes,
 Familienkonflikte, Adressen/Zugangsdaten und Rechtliches; `personal` ist harmlos

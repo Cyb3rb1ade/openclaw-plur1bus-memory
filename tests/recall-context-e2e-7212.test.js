@@ -50,3 +50,19 @@ describe("context weighting end to end", () => {
     assert.match(out, /Gruppenreise Lissabon|Die Gruppe plant/);
   });
 });
+
+it("the registered memory_recall tool weights group memories before applying limit", async () => {
+  const s = scenario(GROUP);
+  const fields = { origin: "group", sessionKey: GROUP, sensitivity: "banal", sensitivitySource: "rules" };
+  s.memories[0].fields = { ...fields, addressedToAgent: false };
+  s.memories[1].fields = { ...fields, addressedToAgent: true };
+  await runScenario(s, {
+    async prepare({ tools, workspaceDir }) {
+      const tool = tools({ ...s.ctx, workspaceDir }).find(item => item.name === "memory_recall");
+      const result = await tool.execute("test", { query: s.event.prompt, limit: 1, full_text: true });
+      const output = result.content[0].text;
+      assert.match(output, /Eva fliegt/);
+      assert.doesNotMatch(output, /Die Gruppe plant/);
+    },
+  });
+});

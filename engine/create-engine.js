@@ -1346,13 +1346,14 @@ export function createEngine(host, config, testOptions = {}) {
   const snapshotNeoProvenance = (value) => (value && typeof value === "object"
     ? { kind: snapshotNeoString(value.kind), sourceRole: snapshotNeoString(value.sourceRole) }
     : undefined);
-  const snapshotNeoMessages = (messages = []) => Array.isArray(messages)
+  const snapshotNeoMessages = (messages = [], addressing) => Array.isArray(messages)
     ? messages
         .filter(msg => msg && typeof msg === "object")
         .map(msg => ({
           role: msg.role,
           content: snapshotNeoContent(msg.content),
           tool_call_id: msg.tool_call_id,
+          addressedToAgent: addressing?.get(msg),
           provenance: snapshotNeoProvenance(msg.provenance || msg.inputProvenance),
         }))
     : [];

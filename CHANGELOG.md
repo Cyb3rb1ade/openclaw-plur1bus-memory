@@ -7,6 +7,10 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+### Geändert
+
+- Gruppenbeiträge ohne Ansprache werden weiter gespeichert und beim Recall mit dem zusätzlichen Faktor `0.8` gewichtet. Antworten des Agenten und Beiträge ohne Einstufung erhalten den Zusatzfaktor 1. Über `recall.contextWeighting.unaddressedGroup` lässt sich der Faktor einstellen. [Konfiguration](docs/configuration.md#herkunft-und-vertraulichkeit-7212)
+
 ## [7.21.22] — 2026-12-04
 
 ### Hinzugefügt

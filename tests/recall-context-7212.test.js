@@ -205,3 +205,53 @@ describe("rules are deterministic and cheap", () => {
     assert.equal(classifySensitivityByRules("Mein Kontostand ist im Minus, die Bank droht mit Inkasso.").sensitivity, "confidential");
   });
 });
+
+describe("unaddressed group weighting", () => {
+  const hit = (id, sessionKey, addressedToAgent, score = 1) => ({
+    entry: { id, origin: "group", sessionKey, addressedToAgent, sensitivity: "banal", sensitivitySource: "llm" },
+    score,
+  });
+
+  it("ranks within the same chat and multiplies foreign factors, leaving legacy and addressed rows whole", () => {
+    const rows = [hit("ambient", GROUP, false), hit("addressed", GROUP, true, 0.9), hit("legacy", GROUP, undefined, 0.85),
+      hit("other", GROUP_B, false)];
+    const { results } = applyContextWeighting(rows, { request: chatContextFromSessionKey(GROUP), config });
+    assert.deepEqual(results.map(r => [r.entry.id, r.contextWeight]), [["addressed", 1], ["legacy", 1], ["ambient", 0.8], ["other", 0.4]]);
+    const dm = applyContextWeighting(rows.slice(0, 1), { request: chatContextFromSessionKey(DM_CHRISTIAN), config });
+    assert.ok(Math.abs(dm.results[0].contextWeight - 0.68) < 1e-12);
+  });
+
+  it("uses a neutral factor of 1, accepts 0, and defaults for out-of-range values", () => {
+    const rows = [hit("ambient", GROUP, false)];
+    const request = chatContextFromSessionKey(GROUP);
+    for (const [unaddressedGroup, weight] of [[1, 1], [0, 0], [1.01, 0.8], [-0.01, 0.8], [null, 0.8]]) {
+      const result = applyContextWeighting(rows, { request, config: resolveContextWeightingConfig({ unaddressedGroup }) });
+      assert.equal(result.results[0].contextWeight, weight);
+    }
+    const dm = { ...rows[0], entry: { ...rows[0].entry, origin: "dm", sessionKey: DM_CHRISTIAN } };
+    assert.equal(applyContextWeighting([dm], { request: chatContextFromSessionKey(DM_CHRISTIAN), config }).results[0].contextWeight, 1);
+  });
+
+  it("forwards the tri-state field from Neo candidate origins to lane ranking", () => {
+    const lanes = { personal: [
+      { item: { id: "ambient", origin: { sessionKey: GROUP, addressedToAgent: false } }, score: 1 },
+      { item: { id: "legacy", origin: { sessionKey: GROUP } }, score: 0.9 },
+    ] };
+    const result = applyContextWeightingToNeoLanes(lanes, { request: chatContextFromSessionKey(GROUP), config });
+    assert.deepEqual(result.lanes.personal.map(r => [r.item.id, r.score]), [["legacy", 0.9], ["ambient", 0.8]]);
+  });
+});
+
+it("keeps the Neo address verdict in the candidate index without changing salience or dream eligibility", async () => {
+  const { turnEventsFromMessages, memoryCandidatesFromTurns, candidateIndexEntry } = await import("../lib/neo-arch.js");
+  const source = { role: "user", content: "The dashboard project uses an isolated build runner." };
+  const ctx = { sessionKey: GROUP, originSessionKey: GROUP };
+  const [unaddressed] = turnEventsFromMessages([{ ...source, addressedToAgent: false }], ctx);
+  const [legacy] = turnEventsFromMessages([source], ctx);
+  const [markedCandidate] = memoryCandidatesFromTurns([unaddressed]);
+  const [legacyCandidate] = memoryCandidatesFromTurns([legacy]);
+  assert.equal(candidateIndexEntry(markedCandidate).origin.addressedToAgent, false);
+  assert.equal(unaddressed.id, legacy.id);
+  assert.deepEqual(unaddressed.visibility, legacy.visibility);
+  assert.equal(markedCandidate.salience, legacyCandidate.salience);
+});

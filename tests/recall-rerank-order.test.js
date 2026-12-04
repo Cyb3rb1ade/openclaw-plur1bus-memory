@@ -21,6 +21,7 @@ import { existsSync, mkdirSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getKnowledgeChunks, mergeNamespaceRecallResults, runRecallPipeline } from "../lib/recall-pipeline.js";
 import { applyRecallBudget } from "../lib/recall-budget.js";
+import { chatContextFromSessionKey, resolveContextWeightingConfig } from "../lib/recall-context.js";
 import { runMergedNamespaceRecall } from "../engine/recall/namespace-recall.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
@@ -204,4 +205,18 @@ describe("F2: KNOWLEDGE.md-Cache nach teilweisem Embedding-Fehler", () => {
     const third = await getKnowledgeChunks(ws, { async embed() { throw new Error("darf nicht aufgerufen werden"); } }, logger, {});
     assert.deepEqual(third.map((c) => c.heading), ["Alpha", "Beta"], "vollstaendiger Cache wird weiter genutzt");
   });
+});
+
+it("applies the group address factor before the namespace topN cut", async () => {
+  const sessionKey = "agent:a:telegram:group:-42";
+  const rows = [
+    zeile("ambient", 0.01, { origin: "group", sessionKey, addressedToAgent: "false" }),
+    zeile("addressed", 0.10, { origin: "group", sessionKey, addressedToAgent: "true" }),
+  ];
+  const dbs = [{ sourceKind: "private", db: { table: tabelle(rows) } }];
+  for (const [unaddressedGroup, winner] of [[0.8, "addressed"], [1, "ambient"]]) {
+    const contextPolicy = { request: chatContextFromSessionKey(sessionKey), config: resolveContextWeightingConfig({ unaddressedGroup }) };
+    const result = await runMergedNamespaceRecall(dbs, { ...basis, topN: 1, budget: 1, contextPolicy });
+    assert.deepEqual(ids(result), [winner]);
+  }
 });

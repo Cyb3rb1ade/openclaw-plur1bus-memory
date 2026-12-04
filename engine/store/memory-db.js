@@ -22,7 +22,7 @@ import { isNeoRecordAccessible } from "../../lib/neo-arch.js";
 import { TimeoutError, withTimeout } from "../../lib/with-timeout.js";
 import { isAbortError } from "../../lib/abort.js";
 import { safeDebug, settleSafeWarning } from "../../lib/safe-logging.js";
-import { GROUP_SPEAKER_FIELDS, groupSpeakerBody, groupSpeakerFields, groupSpeakerKey } from "../../lib/group-speaker-context.js";
+import { GROUP_SPEAKER_FIELDS, groupSpeakerBody, groupSpeakerFields, groupSpeakerKey, readAddressedToAgent } from "../../lib/group-speaker-context.js";
 import { deserializeEmotionalValence } from "../../lib/emotion.js";
 import { resolveHalfLifeDays } from "../../lib/memory-dynamics.js";
 import { PURGE_THROTTLE_MS, purgeThrottleMap } from "../runtime/debug-log.js";
@@ -528,6 +528,9 @@ class MemoryDB {
     if (normalized.sourceTurnId == null) normalized.sourceTurnId = "";
     if (normalized.sourceMessageRole == null) normalized.sourceMessageRole = "";
     for (const field of GROUP_SPEAKER_FIELDS) normalized[field] ??= "";
+    // A text column supports the three states even on single-row LanceDB writes.
+    const addressed = readAddressedToAgent(normalized.addressedToAgent);
+    normalized.addressedToAgent = addressed === null ? "" : String(addressed);
     if (normalized.sourceTimestamp == null) normalized.sourceTimestamp = 0;
     if (normalized.sourceUrl == null) normalized.sourceUrl = "";
     if (normalized.evidenceQuote == null) normalized.evidenceQuote = "";
@@ -784,6 +787,7 @@ class MemoryDB {
             { name: 'sensitivity', valueSql: "''" },
             { name: 'sensitivitySource', valueSql: "''" },
             ...GROUP_SPEAKER_FIELDS.map((name) => ({ name, valueSql: "''" })),
+            { name: "addressedToAgent", valueSql: "''" },
           ];
 
           for (const col of allColumns) {
@@ -892,6 +896,7 @@ class MemoryDB {
             // that direction", not the Unix epoch.
             validFrom: 0,
             ...groupSpeakerFields(),
+            addressedToAgent: "",
             validUntil: 0,
             // 7.12.70 chunking; see the migration list above.
             chunkGroupId: "",
@@ -1141,6 +1146,7 @@ class MemoryDB {
         origin: r.origin || "dm",
         ...(r.origin === "group" ? {
           ...groupSpeakerFields(r), sourceMessageRole: r.sourceMessageRole || "", sessionKey: r.sessionKey || "",
+          sourceTurnId: r.sourceTurnId || "", addressedToAgent: readAddressedToAgent(r.addressedToAgent),
           embeddingTextMode: r.embeddingTextMode || "raw",
         } : {}),
         category: r.category,
@@ -1384,7 +1390,12 @@ class MemoryDB {
       const values = {};
       for (const [key, value] of Object.entries(patchObject)) {
         if (key === "id" || !schemaFields.has(key)) continue;
-        values[key] = key === "vector" ? normalizeVectorValue(value) : value;
+        if (key === "addressedToAgent") {
+          const addressed = readAddressedToAgent(value);
+          values[key] = addressed === null ? "" : String(addressed);
+        } else {
+          values[key] = key === "vector" ? normalizeVectorValue(value) : value;
+        }
       }
       if (Object.keys(values).length > 0) {
         await this._write(

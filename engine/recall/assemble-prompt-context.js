@@ -696,6 +696,7 @@ export function createPromptContextAssembler(ctx) {
         ? { lensMemories: [] }
         : await applySemanticLensToRecall(ordered, {
           semanticLens: semanticLensCfg,
+          contextWeighting: contextPolicy?.config,
           workspaceDir: hookCtx?.workspaceDir,
           getMemoryById: async (memoryId) => {
             const memory = await db.getById(memoryId);
@@ -964,6 +965,7 @@ export function createPromptContextAssembler(ctx) {
               neoStore,
               graphEdges,
               cfg: crrCfg,
+              contextWeighting: contextPolicy?.config,
               agentId,
               sessionKey: hookCtx?.sessionKey || event?.sessionKey || event?.sessionId || event?.runId || "",
               now: Date.now(),
