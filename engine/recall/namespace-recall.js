@@ -6,10 +6,11 @@
  */
 
 import { applyContextWeighting } from "../../lib/recall-context.js";
+import { evaluateAdaptiveRecallWidth, normalizeAdaptiveWidthConfig } from "../../lib/recall-adaptive-width.js";
 import { identityError, identityId, embedIdentityQueries, fuseIdentityResults } from "../../lib/providers/embedding-identity.js";
-import { applyAutoRecallPolicy, createAutoRecallPolicy, emitRetrievalLedger, mergeNamespaceRecallResults, namespaceTemporalFilterHit, rerankerDocumentText, runRecallPipeline } from "../../lib/recall-pipeline.js";
+import { applyAutoRecallPolicy, createAutoRecallPolicy, dedupResults, emitRetrievalLedger, mergeNamespaceRecallResults, namespaceTemporalFilterHit, rerankerDocumentText, runRecallPipeline } from "../../lib/recall-pipeline.js";
 import { applyRecallBudget, resolveRecallBudget } from "../../lib/recall-budget.js";
-import { createRecallDecisionTrace } from "../../lib/recall-decision-trace.js";
+import { addTraceGuard, createRecallDecisionTrace } from "../../lib/recall-decision-trace.js";
 import { createRecallPhaseTimer } from "../../lib/recall-phase-timer.js";
 import { withTimeout, TimeoutError } from "../../lib/with-timeout.js";
 import { isAbortError } from "../../lib/abort.js";
@@ -36,7 +37,7 @@ function resolveRuntimeRecallBudget(query, ceiling, adaptiveBudget) {
 }
 
 function applyMergedRecallBudget(merged, budget, { canonicalOutsideBudget = false } = {}) {
-  const effectiveBudget = normalizeBoundedRecallInteger(budget, 12, 1, 100);
+  const effectiveBudget = normalizeBoundedRecallInteger(budget, 12, 1, 120);
   const canonical = Array.isArray(merged.canonical) ? merged.canonical.slice(0, effectiveBudget) : [];
   // Beim automatischen Recall kommen kanonische Treffer (schon durch
   // canonicalMaxItems begrenzt) zusaetzlich; bis 7.20.5 gingen sie vom
@@ -107,6 +108,11 @@ async function runMergedNamespaceRecall(
       : providerEmbeddings.embed(text, embedOptions),
     embed: (text) => providerEmbeddings.embed(text, embedOptions),
   });
+  const adaptiveWidthConfig = baseParams.adaptiveWidth
+    ? normalizeAdaptiveWidthConfig(baseParams.adaptiveWidth)
+    : null;
+  const adaptiveWidthActive = Boolean(adaptiveWidthConfig?.active);
+  const adaptiveWidthOn = adaptiveWidthConfig?.mode === "on";
   const timerConfig = phaseTimer?.summary?.() || {};
   phaseTimer?.start("namespace-recall");
   const outerElapsedMs = phaseTimer?.elapsedMs?.();
@@ -155,7 +161,7 @@ async function runMergedNamespaceRecall(
         canonicalEnabled: index === canonicalSourceIndex ? baseParams.canonicalEnabled : false,
         retrievalLogger: null,
         deferFinalCap: true,
-        candidateHardLimit: 100,
+        candidateHardLimit: adaptiveWidthOn ? Math.max(100, adaptiveWidthConfig.maxExpandedMemories) : 100,
         now: requestNow,
       });
       if (typeof onNamespacePhases === "function") {
@@ -214,11 +220,14 @@ async function runMergedNamespaceRecall(
     // 7.21.2 (recall.contextWeighting): Herkunft gewichten braucht Nachrücker,
     // deshalb erst nach der Gewichtung auf topN kappen.
     const contextPolicy = baseParams.contextPolicy?.config?.enabled ? baseParams.contextPolicy : null;
+    const preMergeCap = adaptiveWidthOn
+      ? Math.max(100, adaptiveWidthConfig.maxExpandedMemories)
+      : (adaptiveWidthActive || (multiIdentity && baseParams.reranker) || contextPolicy ? 100 : baseParams.topN);
     let merged = mergeNamespaceRecallResults(fusionInput, {
-      maxOut: (multiIdentity && baseParams.reranker) || contextPolicy ? 100 : baseParams.topN,
+      maxOut: preMergeCap,
       canonicalOutsideLimit: baseParams.canonicalOutsideLimit === true,
       canonicalMaxItems: baseParams.canonicalMaxItems,
-      dedupEnabled: baseParams.dedupEnabled,
+      dedupEnabled: adaptiveWidthActive ? false : baseParams.dedupEnabled,
       dedupJaccard: baseParams.dedupJaccard,
       trace,
       logger: baseParams.logger,
@@ -253,27 +262,77 @@ async function runMergedNamespaceRecall(
         trySafeWarn(baseParams.logger, "namespace-recall.reranker", error);
       } finally { controller.abort(); }
     }
-    if (contextPolicy) {
-      const keep = Math.max(0, (baseParams.topN ?? 12) - (baseParams.canonicalOutsideLimit === true ? 0 : merged.canonical.length));
-      const weighted = applyContextWeighting(merged.memories, {
-        request: contextPolicy.request,
-        config: contextPolicy.config,
-        sensitivityLookup: contextPolicy.sensitivityLookup,
-        enqueueClassification: contextPolicy.enqueueClassification,
-        limit: keep,
-      });
-      merged.memories = weighted.results.slice(0, keep);
-      merged.contextCounts = weighted.counts;
+    const baseTopN = baseParams.topN ?? 12;
+    const dedupJaccard = Number.isFinite(baseParams.dedupJaccard) ? baseParams.dedupJaccard : 0.78;
+    let adaptiveWidthOutcome = null;
+    if (adaptiveWidthOn) {
+      if (contextPolicy) {
+        const preKeep = Math.max(baseTopN, adaptiveWidthConfig.maxExpandedMemories);
+        const weighted = applyContextWeighting(merged.memories, {
+          request: contextPolicy.request,
+          config: contextPolicy.config,
+          sensitivityLookup: contextPolicy.sensitivityLookup,
+          enqueueClassification: contextPolicy.enqueueClassification,
+          limit: preKeep,
+        });
+        merged.memories = weighted.results;
+        merged.contextCounts = weighted.counts;
+      }
+      adaptiveWidthOutcome = evaluateAdaptiveRecallWidth(merged.memories, baseTopN, adaptiveWidthConfig);
+      const effectiveSlots = Math.max(
+        0,
+        adaptiveWidthOutcome.effectiveTopN - (baseParams.canonicalOutsideLimit === true ? 0 : merged.canonical.length),
+      );
+      merged.memories = baseParams.dedupEnabled !== false
+        ? dedupResults(merged.memories, effectiveSlots, dedupJaccard, { maxPerGroup: adaptiveWidthOutcome.effectiveMaxPerGroup })
+        : merged.memories.slice(0, effectiveSlots);
+      merged.adaptiveWidth = adaptiveWidthOutcome;
+    } else {
+      if (adaptiveWidthActive) {
+        adaptiveWidthOutcome = evaluateAdaptiveRecallWidth(merged.memories, baseTopN, adaptiveWidthConfig);
+        const shadowCap = (multiIdentity && baseParams.reranker) || contextPolicy
+          ? 100
+          : Math.max(0, baseTopN - (baseParams.canonicalOutsideLimit === true ? 0 : merged.canonical.length));
+        merged.memories = baseParams.dedupEnabled !== false
+          ? dedupResults(merged.memories, shadowCap, dedupJaccard)
+          : merged.memories.slice(0, shadowCap);
+        merged.adaptiveWidth = adaptiveWidthOutcome;
+      }
+      if (contextPolicy) {
+        const keep = Math.max(0, baseTopN - (baseParams.canonicalOutsideLimit === true ? 0 : merged.canonical.length));
+        const weighted = applyContextWeighting(merged.memories, {
+          request: contextPolicy.request,
+          config: contextPolicy.config,
+          sensitivityLookup: contextPolicy.sensitivityLookup,
+          enqueueClassification: contextPolicy.enqueueClassification,
+          limit: keep,
+        });
+        merged.memories = weighted.results.slice(0, keep);
+        merged.contextCounts = weighted.counts;
+      }
+      // Mit canonicalOutsideLimit (automatischer Recall, 7.20.6) zaehlen die
+      // kanonischen Treffer auch hier nicht gegen topN.
+      if (multiIdentity && baseParams.reranker) merged.memories = merged.memories.slice(0, Math.max(0, baseTopN - (baseParams.canonicalOutsideLimit === true ? 0 : merged.canonical.length)));
     }
-    // Mit canonicalOutsideLimit (automatischer Recall, 7.20.6) zaehlen die
-    // kanonischen Treffer auch hier nicht gegen topN.
-    if (multiIdentity && baseParams.reranker) merged.memories = merged.memories.slice(0, Math.max(0, (baseParams.topN ?? 12) - (baseParams.canonicalOutsideLimit === true ? 0 : merged.canonical.length)));
+    if (adaptiveWidthOutcome) {
+      baseParams.logger?.info?.(`namespace-recall: adaptive width mode=${adaptiveWidthOutcome.mode} triggered=${adaptiveWidthOutcome.triggered} widened=${adaptiveWidthOutcome.widened} topN=${baseTopN}->${adaptiveWidthOutcome.effectiveTopN} maxPerGroup=${adaptiveWidthOutcome.effectiveMaxPerGroup} tail=${adaptiveWidthOutcome.qualifyingTailCount} ratio=${adaptiveWidthOutcome.tailRatio.toFixed(3)} reason=${adaptiveWidthOutcome.reason}`);
+      if (trace) {
+        addTraceGuard(trace, {
+          name: "adaptive-width",
+          passed: adaptiveWidthOutcome.triggered,
+          reason: `${adaptiveWidthOutcome.mode}: ${adaptiveWidthOutcome.reason} (tail=${adaptiveWidthOutcome.qualifyingTailCount}, ratio=${adaptiveWidthOutcome.tailRatio.toFixed(3)}, effectiveTopN=${adaptiveWidthOutcome.effectiveTopN}, maxPerGroup=${adaptiveWidthOutcome.effectiveMaxPerGroup})`,
+        });
+      }
+    }
     if (identityQueries?.failures.length) {
       merged.degraded = { reason: "embedding-unavailable", capability: "recall", identities: identityQueries.failures };
       trySafeWarn(baseParams.logger, "namespace-recall.embedding-unavailable", new Error(JSON.stringify(identityQueries.failures)));
     }
     if (baseParams.adaptiveBudget?.enabled !== false) {
-      merged = applyMergedRecallBudget(merged, baseParams.budget, { canonicalOutsideBudget: baseParams.canonicalOutsideLimit === true });
+      const budgetCap = adaptiveWidthOutcome?.widened
+        ? Math.max(baseParams.budget ?? 12, adaptiveWidthOutcome.effectiveTopN)
+        : baseParams.budget;
+      merged = applyMergedRecallBudget(merged, budgetCap, { canonicalOutsideBudget: baseParams.canonicalOutsideLimit === true });
     }
     // 7.21.1: Lief ein Namensraum ohne Anfragevektor (Schlüsselwort-/
     // Jüngste-Einträge-Rückfall), trägt das Ergebnis die Kennzeichnung.

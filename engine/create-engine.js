@@ -116,6 +116,7 @@ import { DEFAULT_BASE_DB_PATH, DEFAULT_MODEL, EPISODED_TURN_ID_MEMORY, MAX_POSTP
 import { runSemanticDiscoveryBatches, selectSemanticDiscoveryWorkspaces } from "./runtime/semantic-discovery.js";
 import { callLlm, callMergeCheck, withDeterministicLlmContext } from "./runtime/llm-calls.js";
 import { resolveContextWeightingConfig } from "../lib/recall-context.js";
+import { normalizeAdaptiveWidthConfig } from "../lib/recall-adaptive-width.js";
 import { createSensitivityStore } from "../lib/sensitivity-queue.js";
 import { classifySensitivityByRules } from "../lib/sensitivity.js";
 import { commandOption, generateSummary, makeQuerySummarizer, normalizedLlmErrorClass, resolveConfiguredApiKey, resolveEnvVars, resolveOptionalEnvVars, summarizeForCapture } from "./runtime/env-config.js";
@@ -417,6 +418,7 @@ export function createEngine(host, config, testOptions = {}) {
   const candidateTopK     = normalizeBoundedRecallInteger(recallCfg.candidateTopK, 40, 1, 100);
   const queryRefinerEnabled = recallCfg.queryRefinement?.enabled !== false;
   const adaptiveBudgetCfg = recallCfg.adaptiveBudget || {};
+  const adaptiveWidthCfg = normalizeAdaptiveWidthConfig(recallCfg.adaptiveWidth);
   const semanticCompressionCfg = recallCfg.semanticCompression || {};
   const halfLifeOverrides = recallCfg.halfLifeDaysMap   || {};
   const softBudgetMs      = recallCfg.softBudgetMs      ?? 35_000;
@@ -3326,6 +3328,7 @@ export function createEngine(host, config, testOptions = {}) {
     TTL_MAP,
     activeEmbeddingFingerprintId,
     adaptiveBudgetCfg,
+    adaptiveWidthCfg,
     autoCapture,
     autoRecall,
     autoRecallMinScore,
@@ -3528,6 +3531,7 @@ export function createEngine(host, config, testOptions = {}) {
     "NEO_EMBED_TIMEOUT",
     "NEO_RECALL_PRELUDE_LOG_MS",
     "adaptiveBudgetCfg",
+    "adaptiveWidthCfg",
     "autoRecallMinScore",
     "automaticWorkspacePolicyDecision",
     "candidateTopK",
@@ -3682,6 +3686,7 @@ export function createEngine(host, config, testOptions = {}) {
   internals.toolContext ??= viewOf([
     "TTL_MAP",
     "adaptiveBudgetCfg",
+    "adaptiveWidthCfg",
     "baseDbPath",
     "candidateTopK",
     "candidateVisibleForStore",
