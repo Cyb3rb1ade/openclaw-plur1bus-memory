@@ -344,6 +344,17 @@ describe("legacy workspace_shared migration", () => {
     assert.equal(lstatSync(result.reportPath).mode & 0o777, 0o600);
   });
 
+  it("refuses a legacy share if the physical message origin changes after the pinned snapshot", requiresDirectoryCapabilities, async () => {
+    const sourceRows = [row(undefined, {sourceMessageId: "msg-" + "a".repeat(64)})];
+    const f = fixture(sourceRows, {onEmbed() { sourceRows[0].sourceMessageId = "msg-" + "b".repeat(64); }});
+    const result = await migrateLegacySharedRows({
+      ...f, agentId: "agent-a", workspaceAliases: aliases(), apply: true, reportDir: reportRoot(),
+    });
+    assert.equal(result.migrated, 0);
+    assert.equal(f.targetRows.length, 0);
+    assert.equal(f.sourceUpdateCalls.length, 0);
+  });
+
   it("does not mark a source when target readback fails and retries idempotently", requiresDirectoryCapabilities, async () => {
     const sourceRows = [row()];
     const first = fixture(sourceRows, { readbackFails: true });

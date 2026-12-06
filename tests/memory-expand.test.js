@@ -396,3 +396,43 @@ test("the switch hides the tool and restores the previous truncated-record hint"
   assert.equal(off.split("\n").find(line => line.startsWith("TRUNCATED RECALL")),
     "TRUNCATED RECALL: Records marked truncated show only part of the stored memory. Before quoting or relying on details from one (recipes, amounts, steps, numbers, code, wording), call memory_recall with full_text: true for that topic and use the complete text.");
 });
+
+test("full expands an exact message without a capture turn and omits similarly worded messages", async () => {
+  const sourceMessageId = "msg-" + "a".repeat(64);
+  const alternate = "msg-" + "b".repeat(64);
+  const { run, calls } = toolFixture([
+    row(1, "The archive receipt is ready.", { sourceMessageId }),
+    row(2, "archive receipt", { sourceMessageId, chunkGroupId: "cg-a" }),
+    row(3, "An unrelated archive receipt", { sourceMessageId: alternate }),
+    row(4, "archive receipt", { sourceMessageId: alternate, chunkGroupId: "cg-a" }),
+    row(5, "This archive receipt is revised.", { sourceMessageId, previousVersion: id(8), versionNumber: 2 }),
+  ]);
+  const text = await run({ id: id(2) });
+  assert.deepEqual(outputIds(text), [id(1)]);
+  assert.ok(calls.some(([type, where]) => type === "where" && where.includes("sourceMessageId")));
+  assert.doesNotMatch(text, /unrelated|revised/);
+});
+
+test("both registered recall tools retain separate sources with the same words and capture turn", async () => {
+  const { runTool } = toolFixture(["a", "b"].map((key, i) => row(i + 1, "The archive receipt is ready.", {
+    sourceMessageId: "msg-" + key.repeat(64),
+    sourceTurnId: "shared-turn",
+  })));
+  for (const tool of ["memory_recall", "memory_search"]) {
+    const output = await runTool(tool, { query: "archive receipt", full_text: true });
+    assert.deepEqual(outputIds(output).sort(), [id(1), id(2)], tool);
+  }
+});
+
+test("full keeps separate capture editions even when they share a transport ID", async () => {
+  const sourceMessageId = "msg-" + "e".repeat(64);
+  const { run } = toolFixture([
+    row(1, "Release due Friday.", { sourceMessageId, sourceTurnId: "before-edit" }),
+    row(2, "Release due Monday.", { sourceMessageId, sourceTurnId: "after-edit" }),
+    row(3, "Release due", { sourceMessageId, sourceTurnId: "", chunkGroupId: "undated" }),
+    row(4, "Release due", { sourceMessageId, sourceTurnId: "after-edit", chunkGroupId: "later" }),
+  ]);
+  assert.deepEqual(outputIds(await run({ id: id(1) })), [id(1)]);
+  assert.deepEqual(outputIds(await run({ id: id(3) })), [id(3)]);
+  assert.deepEqual(outputIds(await run({ id: id(4) })), [id(2)]);
+});

@@ -11,7 +11,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { deriveBudgetedSignal, isAbortError, isBudgetExhaustion, throwIfAborted } from "../../lib/abort.js";
+import { deriveBudgetedSignal, isAbortError, isBudgetExhaustion, raceAbort, throwIfAborted } from "../../lib/abort.js";
 import { captureSourceFromProvenance, categorizeMemoryWithReason } from "../../lib/categorize.js";
 import { lightDream, writeLightDreamToVault } from "../../lib/dreaming/light-dream.js";
 import { lightDreamIdentity } from "./light-dream-identity.js";
@@ -39,9 +39,10 @@ import { reminderTurnSession } from "../../lib/reminder-visibility.js";
 import { classifyCaptureSource, DEFAULT_CAPTURE_TIMEOUT_MS, isBackgroundTurn, shouldSkipAutoCaptureForInternalTurn } from "../../lib/runtime-scheduler.js";
 import { isWorkspaceSubagent } from "../../lib/chat-model.js";
 import { normalizeMemorySessionKey } from "../../lib/query-echo.js";
+import { sourceMessageIdForCapture } from "../../lib/source-message-id.js";
 import { isContentFreeHostEnvelope } from "../../lib/recall-quality.js";
 import { prepareEmbeddingText } from "../../lib/embedding-text.js";
-import { extractGroupSessionLocation, extractGroupSpeakerContext, groupAddressingByMessage, groupSpeakerKey, groupSpeakerPrefix } from "../../lib/group-speaker-context.js";
+import { extractGroupSessionLocation, extractGroupSpeakerContext, groupAddressingByMessage, groupSpeakerBody, groupSpeakerKey, groupSpeakerPrefix } from "../../lib/group-speaker-context.js";
 import { safeDebug, trySafeWarn } from "../../lib/safe-logging.js";
 import { appendDestructiveOpLog } from "../../lib/sql-safety.js";
 import { extractMediaOutputIds, stripMediaOutputIdToken } from "../../lib/speaker-segment-schema.js";
@@ -92,18 +93,49 @@ export function createLightDreamLedgerWarnOnce(logger) {
 
 const CAPTURE_URL_PATTERN = /https?:\/\/[^\s]{10,}/;
 
+// Multiple capture slots or engine instances may share an agent's database.
+// Acquire all the current turn's proven sources together, before looking up
+// siblings. Waiters hold no keys, so overlapping turns cannot deadlock.
+const activeSourceWrites = new Map();
+
+async function reserveCaptureSources(db, prepared, signal) {
+  const keys = new Set();
+  for (const item of prepared) {
+    if (item.ok && item.it.sourceMessageId) {
+      keys.add(JSON.stringify([db.dbPath ?? "", item.it.sourceMessageId]));
+    }
+  }
+  if (!keys.size) return;
+  for (;;) {
+    throwIfAborted(signal);
+    const waiting = new Set();
+    for (const key of keys) {
+      if (activeSourceWrites.has(key)) waiting.add(activeSourceWrites.get(key));
+    }
+    if (!waiting.size) break;
+    await raceAbort(Promise.all(waiting), signal);
+  }
+  const done = Promise.withResolvers();
+  for (const key of keys) activeSourceWrites.set(key, done.promise);
+  return () => {
+    for (const key of keys) activeSourceWrites.delete(key);
+    done.resolve();
+  };
+}
+
 /**
  * Extract the individual text and attachment items the capture can store.
  * @param {object} msg Host transcript message.
  * @param {Set<string>} [mediaOutputIds] Collector for media output references.
+ * @param {string} [sourceMessageId] Proven origin of the entire host message.
  * @returns {object[]} Items before capture filtering, shortening and chunking.
  */
-export function captureMessageItems(msg, mediaOutputIds) {
+export function captureMessageItems(msg, mediaOutputIds, sourceMessageId = "") {
   const role = msg?.role;
   if (role !== "user" && role !== "assistant") return [];
   const isUser = role === "user";
   const messageSource = isUser ? captureSourceFromProvenance(msg.provenance || msg.inputProvenance) : null;
-  const itemMeta = { role, messageSource, msg };
+  const itemMeta = { role, messageSource, msg, sourceMessageId };
   const items = [];
   const addText = (text) => {
     if (typeof text !== "string" || text.length <= 20) return;
@@ -501,6 +533,7 @@ export function createTurnCapture(ctx) {
       // as storing: an abort or failure before that point is swallowed below,
       // and the replay guard must not record such a turn (Q3, E4 Task 5).
       let rowsSettled = false;
+      let releaseSources;
       try {
         throwIfCaptureAborted();
         // E4.3: rows an earlier capture of this same turn wrote and never
@@ -529,7 +562,13 @@ export function createTurnCapture(ctx) {
         const turnId = event.turnId || event.runId || (addressing.size ? hookCtx?.runId : "") || "";
         const items = [];      // {text, role, isUserUrl, sourceUrl}
         const mediaOutputIds = new Set();
-        for (const msg of event.messages) items.push(...captureMessageItems(msg, mediaOutputIds));
+        const transcriptSources = await opts.resolveTranscriptSources?.(event.messages, hookCtx);
+        throwIfCaptureAborted();
+        for (const msg of event.messages) {
+          const sourceMessageId = sourceMessageIdForCapture(msg, {agentId, sessionKey: captureSessionKey})
+            || transcriptSources?.get(msg) || "";
+          items.push(...captureMessageItems(msg, mediaOutputIds, sourceMessageId));
+        }
 
         // Systemisch injizierten Kontext (Recall-Blöcke, Status-Reminder,
         // Cron) niemals re-capturen → bricht die Recall/Capture-Rückkopplung.
@@ -631,7 +670,7 @@ export function createTurnCapture(ctx) {
         const captureList = [];
         for (const it of [...userUrlItems.slice(-3), ...items.slice(-5)]) {
           const attribution = groupSpeakerEnabled ? attribute(it) : null;
-          const key = attribution ? JSON.stringify([attribution.speakerKey, it.text]) : it.text;
+          const key = JSON.stringify([it.sourceMessageId, attribution?.speakerKey ?? "", it.text]);
           if (!seenTexts.has(key)) {
             seenTexts.add(key);
             captureList.push({ ...it, attribution });
@@ -755,23 +794,38 @@ export function createTurnCapture(ctx) {
         }));
         throwIfCaptureAborted();
 
+        releaseSources = await reserveCaptureSources(db, prepared, signal);
+        throwIfCaptureAborted();
         // Phase 2: Dedup-Checks parallel (schnell mit ANN-Index)
         let dedupFailed = 0;
         const answeredRows = new Set();
+        const sourceRows = new Map();
         const toStore = (await Promise.all(
           prepared.filter(p => p.ok).map(async (p) => {
             try {
-              const existing = await db.search(p.vector, groupSpeakerEnabled ? 10 : 1, duplicateThreshold);
-              const duplicates = groupSpeakerEnabled
-                ? existing.filter(({ entry }) => groupSpeakerKey(entry) === p.it.attribution?.speakerKey)
-                : existing;
+              const sourceId = p.it.sourceMessageId;
+              let duplicates;
+              if (sourceId) {
+                if (!sourceRows.has(sourceId)) {
+                  sourceRows.set(sourceId, db.findCaptureRowsBySourceMessageId(sourceId));
+                }
+                // A later turn can supply a new group title for the same
+                // original. Compare the body without the generated header.
+                duplicates = (await sourceRows.get(sourceId)).filter(row =>
+                  groupSpeakerBody(row, { allowEmbeddingModeFallback: false }) === p.text);
+              } else {
+                const existing = await db.search(p.vector, groupSpeakerEnabled ? 10 : 1, duplicateThreshold);
+                duplicates = existing.map(hit => hit.entry).filter(entry =>
+                  !groupSpeakerEnabled || groupSpeakerKey(entry) === p.it.attribution?.speakerKey);
+              }
               if (duplicates.length > 0) {
                 if (turnId && addressing.get(p.it.msg) === true && p.it.role === "user") {
                   const text = (p.it.attribution?.prefix || "") + p.text;
-                  for (const { entry } of duplicates) {
-                    if (entry.addressedToAgent === false && entry.sourceTurnId === turnId
+                  for (const entry of duplicates) {
+                    if ((entry.sourceMessageId || "") === sourceId
+                      && entry.addressedToAgent === false && entry.sourceTurnId === turnId
                       && entry.sessionKey === captureSessionKey && entry.sourceMessageRole === "user"
-                      && entry.text === text) answeredRows.add(entry.id);
+                      && (sourceId || entry.text === text)) answeredRows.add(entry.id);
                   }
                 }
                 return null;
@@ -847,6 +901,7 @@ export function createTurnCapture(ctx) {
               expiresAt: 0,
               storedBy: agentId,
               sourceTurnId: turnId || "",
+              sourceMessageId: p.it.sourceMessageId,
               // Leer, wenn nicht aufgeteilt — die Recall-Seite faellt dann
               // auf sourceTurnId zurueck (lib/recall-pipeline.js).
               chunkGroupId: p.chunkGroupId || "",
@@ -899,6 +954,8 @@ export function createTurnCapture(ctx) {
             host.logger.warn(`memory-lancedb-namespaced: failed to store capture: ${describeError(err)}`);
           }
         }
+        releaseSources?.();
+        releaseSources = undefined;
         throwIfCaptureAborted();
 
         host.logger.info(`memory-lancedb-namespaced: capture complete - stored=${stored}, skipped=${skipped}${background ? " (background)" : ""}`);
@@ -1355,6 +1412,8 @@ export function createTurnCapture(ctx) {
         } else {
           host.logger.warn(`memory-lancedb-namespaced: capture failed for agent=${agentId}: ${describeError(err)}`);
         }
+      } finally {
+        releaseSources?.();
       }
       });
       } finally {

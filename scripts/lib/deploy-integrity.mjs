@@ -45,6 +45,7 @@ export const DEPLOY_FILES = [
   "adapter/openclaw/register-reminder-questions.js",
   "adapter/openclaw/proved-turn-principals.js",
   "adapter/openclaw/register-capture-hook.js",
+  "adapter/openclaw/capture-transcript-sources.js",
   "adapter/openclaw/register-commands.js",
   "adapter/openclaw/register-prompt-supplements.js",
   "adapter/openclaw/register-tools.js",
@@ -149,6 +150,7 @@ export const DEPLOY_FILES = [
   // 7.20.10: bereinigte Einbettung (Capture, memory_store, Auto-Recall-Anfrage).
   "lib/embedding-text.js",
   "lib/group-speaker-context.js",
+  "lib/source-message-id.js",
   "lib/group-safety.js",
   "lib/runtime-scheduler.js",
   "lib/runtime-shutdown.js",

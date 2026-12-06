@@ -65,7 +65,7 @@ describe("mergeTurnParts", () => {
     const list = [
       r("a", "t1", "assistant", "Das liegt nicht am Ranking."),
       r("b", "t2", "user", "Komisch. Ist das bei Bernhardine auch so?"),
-      r("c", "t1", "assistant", "Doch, in deiner vorletzten Nachricht kam der Block an."),
+      r("c", "t1", "assistant", "Doch, in deiner vorletzten Nachricht kam der Block an.", { createdAt: NOW + 1_000 }),
       r("d", "t1", "user", "Aber auch diesmal kein Recall?"),
     ];
     const { results, merged } = mergeTurnParts(list);

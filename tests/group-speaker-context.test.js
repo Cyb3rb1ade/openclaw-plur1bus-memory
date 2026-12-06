@@ -8,6 +8,7 @@ import { runMemoryCompaction } from "../lib/jobs/memory-compaction.js";
 import { dedupResults, projectRecallEntry } from "../lib/recall-pipeline.js";
 import { mergeTurnParts, turnPartKey } from "../lib/recall-turn-merge.js";
 import { formatRelevantMemoriesContext } from "../lib/relevant-memory-context.js";
+import { createBackgroundMemoryScheduler } from "../lib/runtime-scheduler.js";
 import { resolveEffectiveConfig, validatePluginConfig } from "../lib/setup/config-contract.js";
 import { createSensitivityStore } from "../lib/sensitivity-queue.js";
 import { generateSummary } from "../lib/text-utils.js";
@@ -30,13 +31,14 @@ function message(content, metadata, role = "user") {
 
 async function capture(messages, {
   config = {}, sessionKey = GROUP_SESSION, prior = [], cleanText = true, hostFacts, updates = [], durationMs,
-  hostAgent = { id: "main", name: "Pilot" }, agentName, noteTableWrite,
+  hostAgent = { id: "main", name: "Pilot" }, agentName, noteTableWrite, runId = "capture-run", dbOverride, scheduler,
 } = {}) {
   const rows = [];
   const embedded = [];
   const warnings = [];
   const db = {
     search: async (_vector, limit) => prior.slice(0, limit).map((entry) => ({ entry, score: 1 })),
+    findCaptureRowsBySourceMessageId: async id => prior.filter(row => row.sourceMessageId === id),
     store: async (row) => rows.push(row),
     update: async (id, patch) => updates.push({ id, patch }),
   };
@@ -46,8 +48,8 @@ async function capture(messages, {
       logger: { info() {}, debug() {}, warn: (warning) => warnings.push(warning) },
       config: () => ({ agents: { list: [hostAgent] } }),
     },
-    pool: { withDb: async (_agentId, work) => work(db) },
-    runtimeScheduler: { enqueueCapture: async (_agentId, _options, work) => work() },
+    pool: { withDb: async (_agentId, work) => work(dbOverride ?? db) },
+    runtimeScheduler: scheduler ?? { enqueueCapture: async (_agentId, _options, work) => work() },
     workspacePolicyGuard: { automatic: () => ({ allowed: true }) },
     embeddingCleanTextCfg: { enabled: cleanText, stripSpeaker: true },
     embeddings: { embed: async (text) => { embedded.push(text); return [0, 1]; } },
@@ -63,13 +65,46 @@ async function capture(messages, {
     noteTableWrite,
   });
   await handler(
-    { success: true, runId: "capture-run", messages, durationMs },
+    { success: true, runId, messages, durationMs },
     { agentId: "main", agentName, sessionKey, senderId: "current", senderName: "Current sender" },
     { incognitoClassified: true, agentContext: { origin: "user" }, memoryCtx: { agentId: "main" }, groupAddressFacts: hostFacts },
   );
   assert.deepEqual(warnings, []);
   return { rows, embedded };
 }
+
+test("concurrent captures store each original once while an unrelated original commits independently", async () => {
+  const scheduler = createBackgroundMemoryScheduler({
+    config: { maxConcurrentCapturePerAgent: 3, pressureGateEnabled: false },
+  });
+  const blocked = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const sharedRows = [];
+  const db = {
+    findCaptureRowsBySourceMessageId: async id => sharedRows.filter(row => row.sourceMessageId === id),
+    async store(row) {
+      if (row.sourceTurnId === "first") {
+        blocked.resolve();
+        await release.promise;
+      }
+      sharedRows.push(row);
+    },
+  };
+  function run(id, runId) {
+    return capture([message(BODY, { transport: { messageId: id } })], { scheduler, dbOverride: db, runId });
+  }
+  const first = run("901", "first");
+  await blocked.promise;
+  const replay = run("901", "second");
+  try {
+    await run("902", "unrelated");
+    assert.deepEqual(sharedRows.map(row => row.sourceTurnId), ["unrelated"]);
+  } finally {
+    release.resolve();
+    await Promise.all([first, replay]);
+  }
+  assert.deepEqual(sharedRows.map(row => row.sourceTurnId).sort(), ["first", "unrelated"]);
+});
 
 test("capture reads per-message host metadata and does not attribute history to the current sender", async () => {
   const { rows } = await capture([
@@ -178,15 +213,18 @@ test("Jev receives the body of the message and all resulting parts receive the h
   assert.ok(rows.every((row) => row.chunkGroupId && row.text.startsWith("Ada in „Build team“: ")));
 });
 
-test("a short recall summary or joined turn renders the group header once", async () => {
+test("separately rendered group records retain one header when their capture time cannot order the texts", async () => {
   const metadata = { senderName: "Ada", groupTitle: "Build team" };
   const { rows } = await capture([message(BODY, metadata), message("Backups run daily in a separate account.", metadata)]);
-  const { results, merged } = mergeTurnParts(rows.map((row) => ({ entry: projectRecallEntry(row), score: 1 })));
-  assert.equal(merged, 1);
-  const [hit] = results;
-  const block = formatRelevantMemoriesContext([{ id: hit.entry.id, source: hit.entry.origin, display: hit.entry.summary }]);
-  assert.equal(block.match(/Ada in „Build team“:/g)?.length, 1);
-  assert.match(block, /The deployment.*Backups run/);
+  assert.equal(rows[0].createdAt, rows[1].createdAt);
+  const ranked = rows.toReversed().map(row => ({ entry: projectRecallEntry(row), score: 1 }));
+  const { results, merged } = mergeTurnParts(ranked);
+  assert.equal(merged, 0);
+  assert.deepEqual(results.map(hit => hit.entry.text), ranked.map(hit => hit.entry.text));
+  for (const hit of results) {
+    const block = formatRelevantMemoriesContext([{ id: hit.entry.id, source: hit.entry.origin, display: hit.entry.summary }]);
+    assert.equal(block.match(/Ada in „Build team“:/g)?.length, 1);
+  }
 });
 
 test("display labels are bounded and IDs, thread and reply stay out of the head", async () => {
@@ -371,4 +409,56 @@ test("an assistant reply from before the host run does not mark the inbound as a
     { ...message("The prototype test was already booked.", {}, "assistant"), timestamp: Date.now() - 60_000 },
   ], { durationMs: 200 });
   assert.deepEqual(rows.map(row => row.addressedToAgent), [false, true]);
+});
+
+test("original text blocks share provenance while identical messages and other chats stay distinct", async () => {
+  const first = message([
+    { type: "text", text: BODY },
+    { type: "text", text: "A second independent text block of the very same message." },
+  ], { transport: { messageId: "801" } });
+  const second = message(BODY, { transport: { messageId: "802" } });
+  const { rows } = await capture([first, second]);
+  assert.equal(rows.length, 3);
+  assert.match(rows[0].sourceMessageId, /^msg-[a-f0-9]{64}$/);
+  assert.equal(rows[0].sourceMessageId, rows[1].sourceMessageId);
+  assert.notEqual(rows[0].sourceMessageId, rows[2].sourceMessageId);
+  assert.equal(rows[0].sourceTurnId, rows[2].sourceTurnId);
+  const other = await capture([first], {sessionKey: "agent:main:telegram:group:-999"});
+  assert.notEqual(other.rows[0].sourceMessageId, rows[0].sourceMessageId);
+  assert.equal((await capture([first, second], {prior: rows.toReversed()})).rows.length, 0);
+  const later = await capture([second], {prior: rows.slice(0, 2)});
+  assert.deepEqual(later.rows.map(row => row.sourceMessageId), [rows[2].sourceMessageId]);
+});
+
+test("a later group title does not duplicate an already captured original statement", async () => {
+  const original = message(BODY, { transport: { messageId: "801" }, senderName: "Ada" });
+  const first = await capture([original]);
+  assert.equal(first.rows[0].text, `„Ada“: ${BODY}`);
+  const recent = message("The staging restart succeeded.", {
+    transport: { messageId: "802" }, requesterOrigin: { sessionKey: GROUP_SESSION, groupChannel: "Release Desk" },
+  });
+  const again = await capture([original, recent], { prior: first.rows });
+  assert.deepEqual(again.rows.map(row => row.text), ["In „Release Desk“: The staging restart succeeded."]);
+});
+
+test("every Jev storage decision carries one opaque original key through the independent chunk plan", async t => {
+  const m = message(SPLIT_BODY, {transport: {messageId: "same-host-id"}});
+  let choice;
+  bindHostNetwork({fetch: async () => ({
+    ok: true, json: async () => ({ answers: { structure: { choice, confidence: 1 } } }),
+  })});
+  t.after(() => bindHostNetwork());
+  const keys = new Set();
+  for(const [verdict, expectedCount] of [["coherent", 1], ["independent", 4], ["mixed", 5]]) {
+    choice = verdict;
+    const { rows } = await capture([m], {
+      config: {captureChunkingMode: "automatisch", captureChunkingJev: {apiKey: "fixture"}},
+    });
+    assert.equal(rows.length, expectedCount, verdict);
+    for (const row of rows) {
+      assert.match(row.sourceMessageId, /^msg-[a-f0-9]{64}$/);
+      keys.add(row.sourceMessageId);
+    }
+  }
+  assert.equal(keys.size, 1);
 });

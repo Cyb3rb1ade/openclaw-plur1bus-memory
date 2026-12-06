@@ -14,7 +14,8 @@ import { normalizeImportanceStatus } from "../../lib/importance-status.js";
 import { transitionEpistemicStatus } from "../../lib/epistemic-status.js";
 import { buildValidTimeClosePatch } from "../../lib/valid-time.js";
 import { checkAccess } from "../../lib/acl-middleware.js";
-import { appendDestructiveOpLog, resolveInside, safeStatus, safeTimestamp, safeUuid } from "../../lib/sql-safety.js";
+import { appendDestructiveOpLog, resolveInside, safeStatus, safeTimestamp, safeUuid, sqlString } from "../../lib/sql-safety.js";
+import { isSourceMessageId } from "../../lib/source-message-id.js";
 import { coerceNewWriteEpistemicStatus } from "../../lib/epistemic-capture.js";
 import { readEpistemicCutoff } from "../../lib/epistemic-cutoff.js";
 import { assertCardWriteAllowed, isContentChangingUpdate, splitAgentDbPath } from "../../lib/tombstone-write-guard.js";
@@ -71,6 +72,14 @@ async function waitForTimeoutSettlement(error) {
   return waited
     ? { waited, status: "rejected", error: currentError }
     : { waited: false, status: "unavailable", error };
+}
+
+// Only capture creates a direct message link. Rewrites detach it; other patches leave it alone.
+function patchExistingRow(existing, patch) {
+  const values = patch && typeof patch === "object" ? { ...patch } : {};
+  delete values.sourceMessageId;
+  if ("sourceMessageId" in existing && isContentChangingUpdate(existing, values)) values.sourceMessageId = "";
+  return values;
 }
 
 function normalizeVectorValue(vector) {
@@ -161,6 +170,7 @@ class MemoryDB {
     this.backgroundDiagnosticErrorOverflow = 0;
     this.initCleanupErrors = [];
     this.schemaFieldNames = null;
+    this.captureSourceIndex = null;
     this._writeCounter = 0;
     this._reindexing = false;
     this._lastReindexAt = 0;
@@ -297,6 +307,7 @@ class MemoryDB {
     this.table = null;
     this.db = null;
     this.schemaFieldNames = null;
+    this.captureSourceIndex = null;
 
     const completion = (async () => {
       let rawStatus = "fulfilled";
@@ -437,6 +448,7 @@ class MemoryDB {
       this.table = null;
       this.db = null;
       this.schemaFieldNames = null;
+      this.captureSourceIndex = null;
     }
     return errors;
   }
@@ -526,6 +538,10 @@ class MemoryDB {
     if (normalized.agentId == null) normalized.agentId = "";
     if (normalized.storedBy == null) normalized.storedBy = "";
     if (normalized.sourceTurnId == null) normalized.sourceTurnId = "";
+    normalized.sourceMessageId = isSourceMessageId(normalized.sourceMessageId) ? normalized.sourceMessageId : "";
+    if (normalized.sourceMessageId && this.schemaFieldNames && !this.schemaFieldNames.has("sourceMessageId")) {
+      throw new Error("Cannot preserve message provenance: sourceMessageId column missing");
+    }
     if (normalized.sourceMessageRole == null) normalized.sourceMessageRole = "";
     for (const field of GROUP_SPEAKER_FIELDS) normalized[field] ??= "";
     // A text column supports the three states even on single-row LanceDB writes.
@@ -700,6 +716,7 @@ class MemoryDB {
             { name: 'agentId', type: textField.type, valueSql: "''", securityCritical: true },
             { name: 'storedBy', valueSql: "''" },
             { name: 'sourceTurnId', valueSql: "''" },
+            { name: 'sourceMessageId', valueSql: "''" },
             { name: 'sourceMessageRole', valueSql: "''" },
             { name: 'sourceTimestamp', valueSql: '0' },
             { name: 'sourceUrl', valueSql: "''" },
@@ -835,6 +852,7 @@ class MemoryDB {
             agentId: "",
             storedBy: "",
             sourceTurnId: "",
+            sourceMessageId: "",
             sourceMessageRole: "",
             sourceTimestamp: 0,
             sourceUrl: "",
@@ -1144,6 +1162,9 @@ class MemoryDB {
         text: r.text,
         summary: r.summary || "",
         origin: r.origin || "dm",
+        ...(isSourceMessageId(r.sourceMessageId) ? {
+          sourceMessageId: r.sourceMessageId, sessionKey: r.sessionKey || "", sourceMessageRole: r.sourceMessageRole || "",
+        } : {}),
         ...(r.origin === "group" ? {
           ...groupSpeakerFields(r), sourceMessageRole: r.sourceMessageRole || "", sessionKey: r.sessionKey || "",
           sourceTurnId: r.sourceTurnId || "", addressedToAgent: readAddressedToAgent(r.addressedToAgent),
@@ -1217,6 +1238,50 @@ class MemoryDB {
       .map((r) => ({ entry: r, score: distanceToScore(r._distance) }));
   }
 
+  async _ensureCaptureSourceIndex() {
+    const hasIndex = async () => (await this._read(this.table.listIndices(), "MemoryDB.captureSource.indices"))
+      .some(index => index.columns.length === 1 && index.columns[0] === "sourceMessageId" && index.indexType.toLowerCase() === "btree");
+    if (await hasIndex()) return;
+    const lance = this.lancedbProvider ? await this.lancedbProvider() : await getLanceDB();
+    try {
+      await this._write(this.table.createIndex("sourceMessageId", {
+        config: lance.Index.btree(), replace: false,
+      }), "MemoryDB.captureSource.createIndex");
+    } catch (error) {
+      // Another writable handle may have finished the same index concurrently.
+      if (error instanceof TimeoutError || !(await hasIndex())) throw error;
+    }
+  }
+
+  /**
+   * Read all physical siblings of a captured original from this leased store.
+   * @param {string} sourceMessageId Opaque conversation- or transcript-scoped key.
+   * @returns {Promise<object[]>} Matching source rows with their text and capture attribution; vectors are omitted.
+   */
+  async findCaptureRowsBySourceMessageId(sourceMessageId) {
+    if (!isSourceMessageId(sourceMessageId)) return [];
+    await this.init();
+    if (!this.schemaFieldNames?.has("sourceMessageId")) {
+      if (this.readOnly) return [];
+      throw new Error("Cannot verify message provenance: sourceMessageId column missing");
+    }
+    if (!this.readOnly) {
+      const ready = this.captureSourceIndex ??= this._ensureCaptureSourceIndex();
+      try {
+        await ready;
+      } catch (error) {
+        if (this.captureSourceIndex === ready) this.captureSourceIndex = null;
+        throw error;
+      }
+    }
+    this._assertTrustedPath();
+    const fields = ["id", "text", "sourceMessageId", "sourceTurnId", "sourceMessageRole", "chunkGroupId",
+      "sessionKey", "status", "origin", "addressedToAgent", "embeddingTextMode", ...GROUP_SPEAKER_FIELDS];
+    const rows = await this._read(this.table.query().where(`sourceMessageId = ${sqlString(sourceMessageId)}`)
+      .select(fields.filter(field => this.schemaFieldNames.has(field))).toArray(), "MemoryDB.captureSource.rows");
+    return rows.map(row => ({ ...row, addressedToAgent: readAddressedToAgent(row.addressedToAgent) }));
+  }
+
   async findMergeCandidate(vector, mergeThreshold, duplicateThreshold) {
     await this.init();
     const count = await this._read(this.table.countRows(), "MemoryDB.findMergeCandidate.countRows");
@@ -1227,6 +1292,7 @@ class MemoryDB {
       .map(r => ({
         entry: {
           id: r.id,
+          sourceMessageId: r.sourceMessageId || "",
           text: r.text,
           importance: r.importance ?? 0.5,
           agentId: r.agentId || "",
@@ -1331,7 +1397,7 @@ class MemoryDB {
     if (String(rows[0].status || "") === "deleted") {
       return { ok: true, alreadyTombstoned: true, id: safe };
     }
-    const values = { ...(patch || {}) };
+    const values = patchExistingRow(rows[0], patch);
     values.status = safeStatus("deleted");
     values.epistemicStatus = "invalidated";
     await this._write(this.table.update({ where: `id = "${safe}"`, values }), `MemoryDB.tombstone:${safe}`);
@@ -1354,7 +1420,7 @@ class MemoryDB {
       throw new Error(`Memory not found: ${id}`);
     }
     const existing = rows[0];
-    const patchObject = patch && typeof patch === "object" ? patch : {};
+    const patchObject = patchExistingRow(existing, patch);
     if (isContentChangingUpdate(existing, patchObject)) {
       const { baseDbPath, agentId } = splitAgentDbPath(this.dbPath);
       const nextText = Object.hasOwn(patchObject, "text") ? patchObject.text : existing.text;
