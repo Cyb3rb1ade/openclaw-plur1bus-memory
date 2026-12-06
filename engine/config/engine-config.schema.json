@@ -2103,6 +2103,21 @@
           "type": "boolean",
           "description": "Automatic recall only (7.21.1): records of the same turn and speaker (same sourceTurnId) are joined into one record for the prompt, and Neo entries whose words already stand in a rendered memory are left out of the Neo block. The store is not changed. Default: enabled."
         },
+        "scopeDisambiguation": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Recall (default on): when the query names a scope or property anchor, candidates that carry the same anchor in their text or thread/group metadata receive one capped score bonus before the final cut. The bonus adds no rows and does not bypass ACL or origin limits. Defaults: enabled, boost 0.06.",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "boost": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 0.25
+            }
+          }
+        },
         "contextWeighting": {
           "type": "object",
           "additionalProperties": false,

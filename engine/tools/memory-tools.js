@@ -276,6 +276,7 @@ export function createMemoryTools(ctx) {
               // 7.21.2: dieselbe Herkunftsgewichtung wie der Auto-Recall, wenn
               // das Werkzeug in einem erkennbaren Chat aufgerufen wird.
               contextPolicy: requestContextPolicy(),
+              scopeDisambiguation: cfg.recall?.scopeDisambiguation,
               retrievalLogger: (ledgerInfo) => {
                 try {
                   const neoStore = getNeoStore(toolCtx, {});
