@@ -140,6 +140,7 @@ export const DEPLOY_FILES = [
   "lib/memory-merge-safety.js",
   "lib/contradiction-detector.js",
   "lib/recall-pipeline.js",
+  "lib/knowledge-lexical.js",
   "lib/recall-keyword-fallback.js",
   "lib/recall-turn-merge.js",
   "lib/recall-context.js",

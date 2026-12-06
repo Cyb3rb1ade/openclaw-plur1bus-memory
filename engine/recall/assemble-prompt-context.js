@@ -17,8 +17,9 @@ import { ContradictionDetector } from "../../lib/contradiction-detector.js";
 import { runConversationReactivationRecall } from "../../lib/conversation-reactivation-recall.js";
 import { inferEmotionalValenceAsync } from "../../lib/emotion.js";
 import { extractMessageText, formatMoodFile } from "../../lib/emotional-state.js";
-import { planGlobalInjectBudget } from "../../lib/inject-budget.js";
+import { DEFAULT_MEMORY_DISPLAY_CHARS, planGlobalInjectBudget } from "../../lib/inject-budget.js";
 import { InterpretationOverlayStore } from "../../lib/interpretation-overlay.js";
+import { selectQueryMatchedExcerpt } from "../../lib/knowledge-lexical.js";
 import { renderSkillProposalNudge } from "../../lib/jobs/skill-miner/nudge-renderer.js";
 import { getPendingProposals, lastPresentationAgeMs, recordPresentation } from "../../lib/jobs/skill-miner/proposal-writer.js";
 import { withLlmCallContext } from "../../lib/llm-result-cache.js";
@@ -50,7 +51,7 @@ import { formatTimeContext, getLastActivity, recordActivity } from "../../lib/se
 import { consumePlur1busStartNotice } from "../../lib/setup/feature-profiles.js";
 import { withAccessReadDbs } from "../../lib/shared-memory.js";
 import { formatTemporalContinuityContext } from "../../lib/temporal-context.js";
-import { compressMemorySlotsForPrompt, generateSummary as libGenerateSummary } from "../../lib/text-utils.js";
+import { compressMemorySlotsForPrompt, generateSummary as libGenerateSummary, sliceUtf16Safe } from "../../lib/text-utils.js";
 import { hourInTimeZone } from "../../lib/time-window.js";
 import { describeError } from "../../lib/log-redact.js";
 import { applyContextWeightingToNeoLanes, buildContextPolicy, contextAllows, isSubagentCompletionTurn } from "../../lib/recall-context.js";
@@ -631,8 +632,8 @@ export function createPromptContextAssembler(ctx) {
 
       const items = [];
       for (const c of canonicalHits) {
-        const head = c.heading.replace(/\s+/g, " ").slice(0, 80);
-        const snippet = libGenerateSummary(c.text.replace(/^#+\s+.+\n/, "").trim(), 60);
+        const head = sliceUtf16Safe(c.heading.replace(/\s+/g, " "), 0, 80);
+        const snippet = c.excerpt ?? libGenerateSummary(c.text.replace(/^#+\s+.+\n/, "").trim(), 60);
         // Canonical-Sections haben kein eigenes createdAt — als Alter dient die
         // mtime von KNOWLEDGE.md. `authoritative` nimmt sie vom Operational-Guard
         // aus: kanonische Docs sind die Referenz, gegen die verifiziert wird.
@@ -649,7 +650,9 @@ export function createPromptContextAssembler(ctx) {
         }
         items.push(item);
       }
+      const entryById = new Map();
       const recallPromptItem = (r) => {
+        if (r?.entry?.id) entryById.set(r.entry.id, r.entry);
         const sourceStage = r.source === "graph" || r.source === "both" ? "graph" : "vector";
         const item = {
           id: r.entry.id,
@@ -1063,11 +1066,23 @@ export function createPromptContextAssembler(ctx) {
         if (fullTextIds.size >= fullTextTopRecords) break;
         if (item?.fullText && item.memoryClass !== "dream" && item.category !== "canonical") fullTextIds.add(item.id);
       }
+      const excerptQuery = cleanQueryForEmbedding(event.prompt, embeddingCleanTextCfg) || event.prompt;
+      const applyQueryExcerpt = (item, entry) => {
+        if (!entry || item.memoryClass === "dream" || item.category === "canonical") return;
+        const matched = selectQueryMatchedExcerpt(entry, excerptQuery, DEFAULT_MEMORY_DISPLAY_CHARS);
+        if (matched) {
+          item.display = matched;
+          item.excerpted = true;
+        }
+      };
       // In place: an attached decision trace is a non-enumerable symbol and
       // would not survive a spread copy.
       for (const item of framedItems) {
-        if (!fullTextIds.has(item.id)) continue;
-        useFullText(item);
+        if (fullTextIds.has(item.id)) {
+          useFullText(item);
+        } else {
+          applyQueryExcerpt(item, entryById.get(item.id));
+        }
       }
 
       let promptItems = framedItems;
@@ -1439,7 +1454,10 @@ export function createPromptContextAssembler(ctx) {
           const extend = items => items.flatMap(item => {
             const replacement = replacements.get(item.id);
             const insertion = insertions.get(item.id);
-            if (insertion && item.keepFullText) useFullText(insertion);
+            if (insertion) {
+              if (item.keepFullText) useFullText(insertion);
+              else applyQueryExcerpt(insertion, entryById.get(insertion.id));
+            }
             const extended = replacement ? { ...item, replacement } : item;
             return insertion ? [insertion, extended] : [extended];
           });

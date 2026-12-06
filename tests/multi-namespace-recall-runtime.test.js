@@ -282,6 +282,58 @@ describe("multi-namespace registered recall", namespaceRoutingOptions, () => {
     for (const stop of api.handlers.get("gateway_stop") || []) await stop();
   });
 
+  it("quotes the requested decision from a long knowledge section through the hook and both tools", async (t) => {
+    const baseDbPath = makeTempDir("plur1bus-knowledge-passages-db-");
+    const workspaceDir = makeTempDir("plur1bus-knowledge-passages-workspace-");
+    const api = makeApi(baseDbPath);
+    t.after(async () => {
+      for (const stop of api.handlers.get("gateway_stop") || []) await stop();
+      rmSync(baseDbPath, { recursive: true, force: true });
+      rmSync(workspaceDir, { recursive: true, force: true });
+    });
+    const embed = async (text) => {
+      const result = Array(VECTOR_DIM).fill(0);
+      result[/archive|Archivierung/i.test(text) ? 0 : /rollback/i.test(text) ? 1 : 2] = 1;
+      return result;
+    };
+    t.mock.method(LocalTransformersEmbeddingProvider.prototype, "embedQuery", embed);
+    t.mock.method(LocalTransformersEmbeddingProvider.prototype, "embedPassage", embed);
+    const rollback = "For a rollback, restore the last signed release.";
+    const archive = "Die Archivierung beginnt nach 300.000 aktiven Einträgen pro Agent.";
+    const routine = "Die tägliche Wartung prüft die Integrität der gespeicherten Daten.";
+    const body = [rollback, ...Array(100).fill(routine), archive].join("\n\n");
+    assert(body.indexOf(archive) > 4000);
+    mkdirSync(join(workspaceDir, "memory"), { recursive: true });
+    writeFileSync(join(workspaceDir, "memory", "KNOWLEDGE.md"), `# Betriebsentscheidungen\n\n${body}\n`);
+    await storeFixture(
+      join(baseDbPath, "active", AGENT_ID),
+      "11111111-1111-4111-8111-111111111111", routine, routine,
+    );
+    plugin.register(api, { importRouting: async () => routingCapability });
+    const context = { agentId: AGENT_ID, workspaceDir, workspaceKey: "namespace-workspace", userId: "namespace-owner" };
+    const tools = api.toolFactory(context);
+    const recall = tools.find(tool => tool.name === "memory_recall");
+    const search = tools.find(tool => tool.name === "memory_search");
+    const hook = api.handlers.get("before_prompt_build").at(-1);
+    for (const [query, wanted] of [
+      ["Wann beginnt die Archivierung pro Agent?", archive],
+      ["Which release should we restore for a rollback?", rollback],
+    ]) {
+      const prompt = await hook(
+        { prompt: query, messages: [{ role: "user", content: query }] },
+        { ...context, sessionKey: "agent:namespace-recall-agent:direct:operator" },
+      );
+      assert.ok(prompt?.prependContext?.includes(wanted), `Missing answer to "${query}" in ${prompt?.prependContext ?? "(no prompt)"}`);
+      for (const tool of [recall, search]) {
+        const response = await tool.execute("knowledge-passage", { query, limit: 5 });
+        assert(response.content[0].text.includes(wanted), tool.name + " quotes the requested decision");
+      }
+    }
+    const full = await recall.execute("knowledge-section", { query: "Wie läuft die Archivierung?", full_text: true });
+    assert(full.content[0].text.includes(rollback) && full.content[0].text.includes(archive),
+      "full_text retrieves both ends of the original section");
+  });
+
   it("waits for every namespace pipeline before reporting a query failure", async (t) => {
     const baseDbPath = makeTempDir("plur1bus-namespace-settlement-");
     const workspaceDir = makeTempDir("plur1bus-namespace-settlement-workspace-");
