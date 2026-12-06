@@ -29,6 +29,8 @@ import { decideEpistemicStatusForCapture } from "../../lib/epistemic-capture.js"
 import { stripFrontmatter, withFrontmatter } from "../../lib/frontmatter.js";
 import { validateMemoryText } from "../../lib/input-limits.js";
 import { checkMaxPromotions, computeContentHash, isKnowledgePromoted, recordKnowledgePromotion } from "../../lib/jobs/schicht15-tracker.js";
+import { DEFAULT_MEMORY_DISPLAY_CHARS } from "../../lib/inject-budget.js";
+import { selectQueryMatchedExcerpt } from "../../lib/knowledge-lexical.js";
 import { isUserBoundKnowledgeSource, selectStalePendingKeys } from "../../lib/knowledge-pending-prune.js";
 import { isTruncatedKnowledgeBody, resolveKnowledgeUpdateMaxTokens, resolveKnowledgeUpdateTimeoutMs } from "../../lib/knowledge-update-budget.js";
 import { LLM_RESULT_CACHE_PURPOSES } from "../../lib/llm-result-cache.js";
@@ -43,7 +45,7 @@ import { tryAcquireOwnedLock } from "../../lib/registry-lock.js";
 import { withAccessReadDbs } from "../../lib/shared-memory.js";
 import { resolveInside, safeUuidList, selectSafeUuids } from "../../lib/sql-safety.js";
 import { archiveCard } from "../../lib/telegram-commands/memory-edit.js";
-import { generateSummary as libGenerateSummary } from "../../lib/text-utils.js";
+import { generateSummary as libGenerateSummary, sliceUtf16Safe } from "../../lib/text-utils.js";
 import { findBlockingTombstoneForCapture } from "../../lib/tombstone.js";
 import { combineValidTimeForMerge, hasDisjointValidityWindows, normalizeCapturedTimestamp, normalizeCapturedValidityWindow, validateValidTimeInputFields } from "../../lib/valid-time.js";
 import { guardWorkspaceTools } from "../../lib/workspace-policy-guard.js";
@@ -298,8 +300,8 @@ export function createMemoryTools(ctx) {
             const fullText = params.full_text === true;
             const lines = [];
             for (const c of canonicalHits) {
-              const head = c.heading.replace(/\s+/g, " ").slice(0, 80);
-              const body = fullText ? c.text.trim() : libGenerateSummary(c.text.replace(/^#+\s+.+\n/, "").trim(), 80);
+              const head = sliceUtf16Safe(c.heading.replace(/\s+/g, " "), 0, 80);
+              const body = fullText ? c.text.trim() : c.excerpt ?? libGenerateSummary(c.text.replace(/^#+\s+.+\n/, "").trim(), 80);
               lines.push(`[canonical|knowledge] (score: ${c.score.toFixed(2)})\n${formatToolMemoryBody(`${head} — ${body}`)}`);
             }
             const toolResults = cfg.recall?.supersession?.mode === "off" ? ordered : await applyAuthoritativeSupersession(ordered, {
@@ -311,9 +313,12 @@ export function createMemoryTools(ctx) {
             // 7.21.14: say which results are statements of group members (lib/group-safety.js).
             const owners = toolQuoteOwners(_recallBaseParams.contextPolicy);
             for (const r of toolResults) {
+              const excerpt = !fullText && r.entry.memoryClass !== "dream"
+                ? selectQueryMatchedExcerpt(r.entry, params.query, DEFAULT_MEMORY_DISPLAY_CHARS)
+                : null;
               const display = fullText
                 ? r.entry.text
-                : (r.entry.summary || libGenerateSummary(r.entry.text, summaryMaxWords));
+                : (excerpt ?? (r.entry.summary || libGenerateSummary(r.entry.text, summaryMaxWords)));
               const scoreLabel = r.source === "supersession" ? "ersetzender Stand" : `score: ${r.score.toFixed(2)}`;
               const header = formatToolMemoryHeader(r.entry, { owners, formatValidity: formatKnownValidityLabel, scoreLabel, replacement: r.replacement });
               lines.push(`${header}\n${formatToolMemoryBody(display)}`);

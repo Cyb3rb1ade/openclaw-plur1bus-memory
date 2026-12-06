@@ -1807,6 +1807,11 @@ Aktuell nicht lesbare Zeilen bleiben für einen späteren berechtigten Aufruf
 in der Warteschlange. Bereits kuratierte Inhalte bleiben in der `KNOWLEDGE.md`
 und sind dort über den kanonischen Recall des Workspace abrufbar.
 
+Der automatische Recall zeigt bei langen Abschnitten eine zur Frage passende
+Originalstelle. Überschrift und Zitat teilen sich im Prompt 400 Zeichen. Auch
+`memory_recall` und `memory_search` zeigen den passenden Ausschnitt. Mit
+`full_text: true` geben beide Werkzeuge den vollständigen gefundenen Abschnitt aus.
+
 `schicht15.maxPromotionsPerRun` begrenzt die Übernahmen in die KNOWLEDGE.md je
 24-Stunden-Fenster (0 = unbegrenzt). Bis 7.12.2 wurde die lebenslange Zahl
 verglichen, was einen Workspace nach dem Erreichen des Limits dauerhaft
