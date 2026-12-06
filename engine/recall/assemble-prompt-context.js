@@ -678,9 +678,11 @@ export function createPromptContextAssembler(ctx) {
           validFrom: r.entry.validFrom ?? 0,
           validUntil: r.entry.validUntil ?? 0,
           epistemicStatus: r.entry.epistemicStatus,
+          ...(r.replacement && { replacement: r.replacement }),
+          ...(r.conflictWith && { conflictWith: r.conflictWith }),
           ...groupQuoteMarks(r.entry, groupSafetyOwnerIds),
         };
-        if (traceEnabled && r.source !== "supersession") {
+        if (traceEnabled && !String(r.source || "").startsWith("supersession")) {
           attachTraceToMemory(item, {
             sourceStage,
             score: r.score,
@@ -1423,6 +1425,7 @@ export function createPromptContextAssembler(ctx) {
           const augmented = await applyAuthoritativeSupersession(baseRows, {
             config: supersessionCfg, pool, baseDir: baseDbPath, agentId, memoryCtx,
             sessionKey: hookCtx?.sessionKey || event?.sessionKey, contextPolicy,
+            query: event.prompt,
             signal: callerSignal, deadlineMs: deadlineMs - (performance.now() - started),
             existingIds,
             exclusionReason: entry => autoRecallPolicy?.exclusionReason(entry),
@@ -1430,27 +1433,60 @@ export function createPromptContextAssembler(ctx) {
           });
           if (augmented === baseRows) return;
           const replacements = new Map(augmented.filter(row => row.replacement).map(row => [row.entry.id, row.replacement]));
-          const insertions = new Map();
-          for (let i = 0; i < augmented.length - 1; i++) {
-            const row = augmented[i];
-            if (row.source !== "supersession") continue;
-            insertions.set(augmented[i + 1].entry.id, recallPromptItem(row));
+          const conflicts = new Map(augmented.filter(row => row.conflictWith).map(row => [row.entry.id, row.conflictWith]));
+          const baseIds = new Set(baseRows.map(row => row.entry.id));
+          const beforeInsertions = new Map();
+          const afterInsertions = new Map();
+          const insertedIds = [];
+          let pendingBefore = [];
+          let lastBaseId = null;
+          for (const row of augmented) {
+            if (baseIds.has(row.entry.id)) {
+              if (pendingBefore.length) {
+                beforeInsertions.set(row.entry.id, pendingBefore);
+                pendingBefore = [];
+              }
+              lastBaseId = row.entry.id;
+              continue;
+            }
+            const item = recallPromptItem(row);
+            insertedIds.push(item.id);
+            if (row.source === "supersession") {
+              pendingBefore.push(item);
+            } else if (lastBaseId) {
+              const list = afterInsertions.get(lastBaseId) ?? [];
+              list.push(item);
+              afterInsertions.set(lastBaseId, list);
+            }
           }
+          const applyMarks = item => {
+            const replacement = replacements.get(item.id) ?? item.replacement;
+            const conflictWith = conflicts.get(item.id) ?? item.conflictWith;
+            return (replacement || conflictWith)
+              ? { ...item, ...(replacement && { replacement }), ...(conflictWith && { conflictWith }) }
+              : item;
+          };
           const extend = items => items.flatMap(item => {
-            const replacement = replacements.get(item.id);
-            const insertion = insertions.get(item.id);
-            if (insertion && item.keepFullText) useFullText(insertion);
-            const extended = replacement ? { ...item, replacement } : item;
-            return insertion ? [insertion, extended] : [extended];
+            const before = (beforeInsertions.get(item.id) ?? []).map(entry => {
+              const marked = applyMarks(entry);
+              if (item.keepFullText) useFullText(marked);
+              return marked;
+            });
+            const after = (afterInsertions.get(item.id) ?? []).map(applyMarks);
+            return [...before, applyMarks(item), ...after];
           });
           const supplementalItems = extend(promptItems);
           const supplementalLens = extend(promptSemanticLensItems);
           const text = formatRelevantMemoriesContext(supplementalItems, {
-            ...memoryFormatOptions, semanticLensMemories: supplementalLens, onTruncate: null,
+            ...memoryFormatOptions,
+            semanticLensMemories: supplementalLens,
+            externalVisibleIds: reactivated,
+            onTruncate: null,
           });
           const kept = collectRenderedMemoryIds(text, [...supplementalItems, ...supplementalLens]);
-          if (![...rendered, ...[...insertions.values()].map(item => item.id)].every(id => kept.has(id))
-            || ![...replacements.values()].every(({ id }) => kept.has(id) || reactivated.has(id))) return;
+          if (![...rendered, ...insertedIds].every(id => kept.has(id))
+            || ![...replacements.values()].every(({ id }) => kept.has(id) || reactivated.has(id))
+            || ![...conflicts.values()].every(({ id }) => kept.has(id) || reactivated.has(id))) return;
           const index = value.blocks.findIndex(block => block.name === "memories");
           const proposed = [...value.blocks];
           proposed[index] = contextBlock("memories", memoryContextFor(text)
@@ -1458,7 +1494,10 @@ export function createPromptContextAssembler(ctx) {
           if (planGlobalInjectBudget({ blocks: proposed, maxChars: capChars }).deferrals.length
             || callerSignal.aborted || performance.now() - started >= deadlineMs) return;
           value.blocks[index] = proposed[index];
-          recordRenderedSupersession(baseDbPath, agentId, { marked: replacements.size, inserted: insertions.size });
+          recordRenderedSupersession(baseDbPath, agentId, {
+            marked: new Set([...replacements.keys(), ...conflicts.keys()]).size,
+            inserted: insertedIds.length,
+          });
         };
       }
       const deferrals = [...memoryDeferrals, ...planGlobalInjectBudget({ blocks, maxChars: capChars }).deferrals];

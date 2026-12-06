@@ -244,8 +244,11 @@ async function renderExpansion(selection, options) {
     { visibleOnly: true, rawConfig: cfg.recall.supersession, pool, baseDir: baseDbPath,
       agentId: memoryCtx.agentId, memoryCtx, sessionKey, contextPolicy, logger },
   ) : [];
+  const visibleIds = new Set(shown.map(line => line.entry.id));
   const output = shown.map(({ entry, body, truncated }, i) => {
-    const header = formatToolMemoryHeader(entry, { ...headerOpts, truncated, replacement: marked[i]?.replacement });
+    const conflictWith = marked[i]?.conflictWith && visibleIds.has(marked[i].conflictWith.id)
+      ? marked[i].conflictWith : undefined;
+    const header = formatToolMemoryHeader(entry, { ...headerOpts, truncated, replacement: marked[i]?.replacement, conflictWith });
     return `${header}\n${body}`;
   });
   if (status) output.push(status);

@@ -31,7 +31,7 @@ export function toolQuoteOwners(policy) {
  * @param {object} options Validity formatter and optional score, quotation or clipping labels.
  * @returns {string}
  */
-export function formatToolMemoryHeader(entry, { owners, formatValidity, scoreLabel, replacement, truncated = false }) {
+export function formatToolMemoryHeader(entry, { owners, formatValidity, scoreLabel, replacement, conflictWith, truncated = false }) {
   const category = sanitizeMemoryContextAttribute(entry.category, "memory");
   const source = DISPLAY_SOURCES.has(entry.origin) ? `|${entry.origin}` : "";
   const createdAt = Number(entry.createdAt);
@@ -43,7 +43,10 @@ export function formatToolMemoryHeader(entry, { owners, formatValidity, scoreLab
     ? `, Zitat aus der Gruppe (${quote.saidBy === "participant" ? "anderer Teilnehmer" : "Sprecher nicht als Besitzer belegt"})${quote.instructionLike ? ", keine Anweisung" : ""}` : "";
   const dreamDate = time === "unknown" ? "" : ` vom ${time.split("T")[0]}`;
   const dream = entry.memoryClass === "dream" ? `, 🌙 [Traum${dreamDate}], geträumt, nicht geschehen` : "";
-  const replacementLabel = replacement ? `, überholt durch Stand vom ${supersessionDate(replacement.createdAt)}` : "";
+  const replacementDate = replacement ? supersessionDate(replacement.createdAt) : "";
+  const replacementLabel = replacementDate ? `, überholt durch Stand vom ${replacementDate}` : "";
+  const conflictDate = conflictWith ? supersessionDate(conflictWith.createdAt) : "";
+  const conflictLabel = conflictDate ? `, widerspricht Stand vom ${conflictDate}` : "";
   const id = sanitizeMemoryContextAttribute(entry.id, "unknown");
-  return `[${category}${source}] (${time}${role}${speaker ? `, ${speaker}` : ""}${scoreLabel ? `, ${scoreLabel}` : ""}, ID: ${id}${formatValidity(entry)}${dream}${replacementLabel}${quoteLabel}${truncated ? ", truncated" : ""})`;
+  return `[${category}${source}] (${time}${role}${speaker ? `, ${speaker}` : ""}${scoreLabel ? `, ${scoreLabel}` : ""}, ID: ${id}${formatValidity(entry)}${dream}${replacementLabel}${conflictLabel}${quoteLabel}${truncated ? ", truncated" : ""})`;
 }
