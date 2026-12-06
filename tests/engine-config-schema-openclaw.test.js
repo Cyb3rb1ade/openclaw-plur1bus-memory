@@ -263,6 +263,7 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       // Lexical (full-text) candidate arm, off by default, no schema defaults.
       [afterSchema.properties.recall, "lexicalArm"],
       [afterSchema.properties.recall, "supersession"],
+      [afterSchema.properties.recall, "scopeDisambiguation"],
       [afterSchema, "captureGroupSpeakerContext"],
       // 7.21.16: group headers are stripped at runtime unless configured to stay.
       [afterSchema.properties.reranker, "groupHeader"],

@@ -20,6 +20,7 @@ export const DEPLOY_FILES = [
   "lib/providers/embedding-identity.js",
   "lib/supersession-store.js",
   "lib/supersession-scan.js",
+  "lib/subject-scope-anchors.js",
   "lib/supersession-recall.js",
   "scripts/supersession-report.mjs",
   "scripts/supersession-backfill.mjs",

@@ -169,5 +169,7 @@ export function autoRecallParams(ctx, {
     contextPolicy,
     // Volltext-Arm (lib/recall-lexical-arm.js), Standard aus.
     lexicalArm: lexicalArmOn ? { ...lexicalArmCfg } : null,
+    // recall.scopeDisambiguation, Standard an (lib/subject-scope-anchors.js).
+    scopeDisambiguation: ctx.cfg?.recall?.scopeDisambiguation,
   };
 }

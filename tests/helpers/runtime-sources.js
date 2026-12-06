@@ -15,9 +15,9 @@
  *   assert.match(engine.captureTurn, /…/);
  *   assert.ok(all.some((source) => /…/.test(source)));
  *
- * `all` is `[index, ...every engine module, ...every adapter module]`, in that
- * order, and is what a guard should reduce over when a call site may live in
- * any of them.
+ * `all` is `[index, ...every engine module, ...every adapter module, ...LIB_PATHS]`,
+ * in that order, and is what a guard should reduce over when a call site may
+ * live in any of them.
  *
  * The map is checked against the tree on every call: adding a module under
  * `engine/` or `adapter/openclaw/` without listing it here throws, so a new
@@ -103,6 +103,11 @@ const ENGINE_PATHS = Object.freeze({
   closeResources: "engine/lifecycle/close-resources.js",
 });
 
+/** Lib modules that source guards should see alongside engine and adapter. */
+const LIB_PATHS = Object.freeze({
+  subjectScopeAnchors: "lib/subject-scope-anchors.js",
+});
+
 /** OpenClaw adapter modules, by short name. */
 const ADAPTER_PATHS = Object.freeze({
   captureHook: "adapter/openclaw/register-capture-hook.js",
@@ -174,11 +179,14 @@ export function readRuntimeSources() {
   for (const [name, path] of Object.entries(ENGINE_PATHS)) engine[name] = read(path);
   const adapter = {};
   for (const [name, path] of Object.entries(ADAPTER_PATHS)) adapter[name] = read(path);
+  const lib = {};
+  for (const [name, path] of Object.entries(LIB_PATHS)) lib[name] = read(path);
   return {
     index,
     engine,
     adapter,
-    all: [index, ...Object.values(engine), ...Object.values(adapter)],
+    lib,
+    all: [index, ...Object.values(engine), ...Object.values(adapter), ...Object.values(lib)],
   };
 }
 
