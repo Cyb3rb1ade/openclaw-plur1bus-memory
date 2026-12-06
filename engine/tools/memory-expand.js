@@ -31,7 +31,7 @@ const RELATED_COLUMNS = [
   "origin", "category", "createdAt", "sessionKey", "sourceTurnId", "sourceMessageRole", "chunkGroupId",
   "sensitivity", "sensitivitySource", "embeddingTextMode", "sourceMessageId", "sourceAgentId", "sourceMemoryId",
   "shareIdempotencyKey", "shareProvenance", "versionNumber", "previousVersion", "supersededBy", "updateSource",
-  "updateEvidence", "addressedToAgent", ...GROUP_SPEAKER_FIELDS,
+  "updateEvidence", "importanceStatus", "mergedFrom", "addressedToAgent", ...GROUP_SPEAKER_FIELDS,
 ];
 
 const textResult = text => ({ content: [{ type: "text", text }] });

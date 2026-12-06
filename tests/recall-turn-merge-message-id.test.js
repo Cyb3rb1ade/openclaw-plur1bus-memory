@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mergeTurnParts, sameCaptureTurn, sameMessageBoundary } from "../lib/recall-turn-merge.js";
+import { buildBackfillRow } from "../scripts/importance-backfill.mjs";
+import { isTextPreservingMaintenanceUpdate, mergeTurnParts, sameCaptureTurn, sameMessageBoundary } from "../lib/recall-turn-merge.js";
 
 const MESSAGE = "msg-" + "a".repeat(64);
 const SECOND_MESSAGE = "msg-" + "b".repeat(64);
@@ -142,6 +143,117 @@ test("equal or absent capture times never turn retrieval rank into a statement o
     const later = hit("later", sourceMessageId, "Stored later.", { createdAt: 20 });
     unchanged([later, tied, first]);
   }
+});
+
+const AT = 1_700_000_100_000;
+const CREATED = AT - 1_000;
+
+function evidence(overrides = {}) {
+  return JSON.stringify({
+    previousImportance: 0.4,
+    previousHalfLifeDays: 30,
+    previousEmotionalValence: "joy:0.30,anger:0.10",
+    previousEmotionalDominant: "joy",
+    at: AT,
+    ...overrides,
+  });
+}
+
+function maintenance(extra = {}) {
+  return {
+    updateSource: "importance-v2",
+    updateEvidence: evidence(),
+    importanceStatus: "final",
+    origin: "dm",
+    createdAt: CREATED,
+    versionNumber: 1,
+    mergedFrom: "[]",
+    status: "active",
+    ...extra,
+  };
+}
+
+test("joins one-sided and two-sided importance-v2 parts of the same original message", () => {
+  const early = hit("early", MESSAGE, "First sentence.", maintenance());
+  const plain = hit("late", MESSAGE, "Second sentence.", { createdAt: CREATED + 1, updateSource: "auto-capture" });
+  assert.equal(sameMessageBoundary(early.entry, plain.entry), true);
+  const oneSided = mergeTurnParts([plain, early]);
+  assert.equal(oneSided.merged, 1);
+  assert.equal(oneSided.results[0].entry.text, "First sentence.\n\nSecond sentence.");
+  const other = hit("other", MESSAGE, "Second sentence.", maintenance({
+    createdAt: CREATED + 1,
+    updateEvidence: evidence({ previousImportance: 0.2, previousHalfLifeDays: null }),
+  }));
+  assert.notEqual(early.entry.updateEvidence, other.entry.updateEvidence);
+  assert.equal(sameMessageBoundary(early.entry, other.entry), true);
+  assert.equal(mergeTurnParts([other, early]).merged, 1);
+  assert.equal(isTextPreservingMaintenanceUpdate(maintenance({ origin: "group" })), true);
+  assert.equal(isTextPreservingMaintenanceUpdate(maintenance({
+    updateEvidence: evidence({
+      previousImportance: null,
+      previousHalfLifeDays: null,
+      previousEmotionalValence: "",
+      previousEmotionalDominant: null,
+    }),
+  })), true);
+});
+
+test("rejects content revisions and manipulated importance-v2 evidence", () => {
+  const original = hit("a", MESSAGE, "Original.");
+  const reordered = JSON.stringify({
+    at: AT,
+    previousImportance: 0.4,
+    previousHalfLifeDays: 30,
+    previousEmotionalValence: null,
+    previousEmotionalDominant: null,
+  });
+  const bad = [
+    maintenance({ updateEvidence: "changed" }),
+    maintenance({ updateEvidence: " " + evidence() }),
+    maintenance({ updateEvidence: evidence({ extra: true }) }),
+    maintenance({ updateEvidence: reordered }),
+    maintenance({ updateEvidence: evidence({ previousImportance: "0.5" }) }),
+    maintenance({ updateEvidence: evidence({ previousEmotionalValence: "joy:0.30,joy:0.30" }) }),
+    maintenance({ updateEvidence: evidence({ previousEmotionalDominant: "unclear" }) }),
+    maintenance({ updateEvidence: JSON.stringify({ previousImportance: 0.5, phase: 1 }) }),
+    maintenance({ updateEvidence: evidence({ at: CREATED - 1 }) }),
+    maintenance({ updateEvidence: evidence({ at: Date.now() + 60_000 }) }),
+    maintenance({ versionNumber: 2 }),
+    maintenance({ previousVersion: "old" }),
+    maintenance({ supersededBy: "next" }),
+    maintenance({ mergedFrom: "[\"older\"]" }),
+    maintenance({ updateSource: "user_correction", updateEvidence: "Revised export configuration." }),
+    maintenance({ updateSource: "correct" }),
+    maintenance({ importanceStatus: "pending" }),
+    maintenance({ origin: "cron" }),
+    maintenance({ status: "archived" }),
+  ];
+  for (const revision of bad) {
+    const row = hit("b", MESSAGE, "Edited.", revision);
+    assert.equal(isTextPreservingMaintenanceUpdate(row.entry), false, revision.updateEvidence || revision.updateSource);
+    assert.equal(sameMessageBoundary(original.entry, row.entry), false);
+    unchanged([original, row]);
+  }
+});
+
+test("accepts the importance backfill serializer as a text-preserving update", () => {
+  const base = {
+    id: "x", text: "Hallo", importance: 0.4, halfLifeDays: 30,
+    emotionalValence: "joy:0.30", emotionalDominant: "joy",
+    origin: "dm", createdAt: CREATED, versionNumber: 1, mergedFrom: "[]",
+    sourceMessageId: MESSAGE, sourceTurnId: "turn", sourceMessageRole: "user",
+    agentId: "alpha", sessionKey: "agent:alpha:telegram:direct:19",
+  };
+  const patched = buildBackfillRow(base, {
+    ok: true, importance: 0.6, emotion: { emotionalDominant: "trust", emotionalIntensity: 0.2 }, reason: "",
+  }, AT);
+  assert.equal(isTextPreservingMaintenanceUpdate(patched, AT), true);
+  const plain = {
+    ...base, id: "y", text: "Zweiter Satz.", createdAt: CREATED + 1,
+    updateSource: "auto-capture", updateEvidence: "",
+  };
+  assert.equal(sameMessageBoundary(patched, plain), true);
+  assert.equal(mergeTurnParts([{ entry: plain }, { entry: patched }]).merged, 1);
 });
 
 test("when time is ambiguous only an actual covering record can supply the whole text", () => {

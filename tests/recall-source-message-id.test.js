@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { connect } from "@lancedb/lancedb";
-import { dedupResults, expandChunkPartsToWholes, isWholeOf, mergeNamespaceRecallResults, projectRecallEntry } from "../lib/recall-pipeline.js";
+import { dedupResults, expandChunkPartsToWholes, isWholeOf, mergeNamespaceRecallResults, projectRecallEntry, uniqueCoveringWhole } from "../lib/recall-pipeline.js";
 
 const messageId = letter => "msg-" + letter.repeat(64);
 const firstId = messageId("a");
@@ -171,4 +171,51 @@ test("transport edits sharing a message ID and repeated phrase remain separate a
   const table = candidates(edit, old);
   assert.deepEqual(ids(await expandChunkPartsToWholes([earlierPart, laterPart, undated].map(hit), table)), ["old", "edit", "p3"]);
   assert.deepEqual(ids(dedupResults([old, edit].map(hit), 5)), ["old", "edit"]);
+});
+
+const WEIGHT_AT = 1_700_000_100_000;
+const weightEvidence = (overrides = {}) => JSON.stringify({
+  previousImportance: 0.4,
+  previousHalfLifeDays: 30,
+  previousEmotionalValence: "joy:0.30",
+  previousEmotionalDominant: "joy",
+  at: WEIGHT_AT,
+  ...overrides,
+});
+const weightFields = (extra = {}) => ({
+  updateSource: "importance-v2",
+  updateEvidence: weightEvidence(),
+  importanceStatus: "final",
+  mergedFrom: "[]",
+  createdAt: WEIGHT_AT - 1_000,
+  versionNumber: 1,
+  ...extra,
+});
+
+test("importance-v2 weight updates stay on the source message for covering wholes and dedup", () => {
+  const whole = row("whole", "Text block one: receipt A", firstId, weightFields());
+  const chunk = part("p", "receipt A", firstId);
+  const weightedChunk = part("pw", "receipt A", firstId, weightFields({ createdAt: WEIGHT_AT - 500 }));
+  const projectedWhole = projectRecallEntry(whole);
+  const projectedChunk = projectRecallEntry(chunk);
+  assert.equal(projectedWhole.importanceStatus, "final");
+  assert.equal(projectedWhole.mergedFrom, "[]");
+  assert.equal(projectedWhole.updateSource, "importance-v2");
+  assert.equal(isWholeOf(projectedWhole, projectedChunk), true);
+  assert.equal(isWholeOf(projectRecallEntry(row("plain", whole.text, firstId)), projectRecallEntry(weightedChunk)), true);
+  assert.equal(uniqueCoveringWhole(projectedChunk, [projectedWhole])?.id, "whole");
+  const copy = row("copy", "same words", firstId, weightFields({ createdAt: WEIGHT_AT - 500 }));
+  assert.deepEqual(ids(dedupResults([hit(row("orig", "same words", firstId)), hit(copy)], 5)), ["orig"]);
+  assert.deepEqual(ids(dedupResults([
+    hit(row("left", "same words", firstId, weightFields())),
+    hit(row("right", "same words", firstId, weightFields({ updateEvidence: weightEvidence({ previousImportance: 0.2 }) }))),
+  ], 5)), ["left"]);
+  const forged = row("forged", "same words", firstId, weightFields({ updateEvidence: "changed" }));
+  const forgedWhole = row("forged-whole", whole.text, firstId, weightFields({ updateEvidence: "changed" }));
+  assert.equal(isWholeOf(projectRecallEntry(forgedWhole), projectedChunk), false);
+  assert.deepEqual(ids(dedupResults([hit(row("orig", "same words", firstId)), hit(forged)], 5)), ["orig", "forged"]);
+  const corrected = row("corrected", whole.text, firstId, {
+    updateSource: "user_correction", updateEvidence: "Revised export configuration.", versionNumber: 2, previousVersion: "orig",
+  });
+  assert.equal(isWholeOf(projectRecallEntry(corrected), projectedChunk), false);
 });
