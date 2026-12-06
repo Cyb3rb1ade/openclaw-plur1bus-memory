@@ -33,10 +33,11 @@ export function registerCaptureHook(ctx) {
     : captureTimeoutMs;
   const jobTimeoutMs = Math.max(configuredBudget, liveBudget);
   let onCapture = handler;
-  const session = ctx.api.runtime?.agent?.session;
-  if (typeof session?.getSessionEntryAsync === "function" && typeof session.resolveStorePath === "function") {
-    const resolveTranscriptSources = createCaptureTranscriptSources({api: ctx.api});
-    onCapture = (event, hookCtx, opts) => handler(event, hookCtx, {...opts, resolveTranscriptSources});
+  // Restricted registration exposes a throwing runtime proxy. The reader checks
+  // the session API only when an admitted capture actually asks for provenance.
+  if ("runtime" in ctx.api) {
+    const resolveTranscriptSources = createCaptureTranscriptSources({ api: ctx.api });
+    onCapture = (event, hookCtx, opts) => handler(event, hookCtx, { ...opts, resolveTranscriptSources });
   }
   ctx.api.on("agent_end", onCapture, { timeoutMs: jobTimeoutMs > captureTimeoutMs ? jobTimeoutMs + 5_000 : DEFAULT_CAPTURE_TIMEOUT_MS });
 

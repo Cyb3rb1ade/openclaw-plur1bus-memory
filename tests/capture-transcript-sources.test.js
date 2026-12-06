@@ -145,11 +145,20 @@ test("a revoked audience or unreadable active projection cannot disclose a cache
 test("normal capture registration preserves hook options and supplies its optional reader", async () => {
   let registered;
   const {api} = host([], {getEntry: async () => undefined});
+  const runtime = api.runtime;
+  let captureStarted = false;
+  Object.defineProperty(api, "runtime", {
+    get() {
+      assert.ok(captureStarted, "registration must not access the runtime");
+      return runtime;
+    },
+  });
   api.on = (name, run) => { if (name === "agent_end") registered = run; };
   registerCaptureHook({api, captureTurn: async (event, scope, options) => {
     assert.equal(typeof options.resolveTranscriptSources, "function");
     assert.equal(options.extra, 1);
     return options.resolveTranscriptSources(event.messages, scope);
   }});
+  captureStarted = true;
   assert.equal((await registered({messages: [assistant(1)]}, ctx, {extra: 1})).size, 0);
 });
