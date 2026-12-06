@@ -260,10 +260,44 @@ Antworten ohne Inhaltsanker oder unter 200 Zeichen sinken mit dem Alter
 Bezeichner oder Zitat und mindestens 200 Zeichen gelten als informativ und
 sinken erst nach 60 Tagen, dann × 0,85. Floskeln ohne Inhalt („Danke fürs
 Teilen!“, „Gute Nachrichten: …“, „Game-Changer“, bis 400 Zeichen) × 0,6.
-Nutzeraussagen altern nie. Mit `mergeTurnParts` werden Einträge mit gleicher
-`sourceTurnId` und gleicher Sprecherrolle für den Prompt zu einem Eintrag
-zusammengelegt (Teile, die ein anderer Teil enthält, entfallen); Teilstücke
-einer Chunk-Gruppe und Träume nicht. Gespeichert wird nichts davon.
+Nutzeraussagen altern nie. Mit `mergeTurnParts` kann der Prompt zusammengehörige
+Einträge gemeinsam zeigen. Bei bekannter Nachrichtenherkunft berücksichtigt
+der Recall diese auch bei gleicher Turn-ID und Sprecherrolle.
+
+### Ursprungsnachricht und Versionierung (7.22.0)
+
+`sourceMessageId` bezeichnet die Nachricht, aus der eine Speicherzeile stammt.
+Der normale Capture bestimmt den Schlüssel vor der Textaufbereitung und vor
+der Jev-Entscheidung. Speichert Jev das Ganze und die Teile, tragen beide den
+gleichen Schlüssel. Im Modus `geteilt` verbindet er die gespeicherten Teile.
+Dieser Modus legt weiterhin keine zusätzliche Volltextzeile an.
+
+Für Hostnachrichten verwendet die Erfassung die Transportkennung im Kontext
+des Gesprächs. Wenn der Host die erforderliche Schnittstelle anbietet, kann
+der Adapter die physische Eintrags-ID der aktiven Sitzung auflösen. Je Abruf
+liest er bis zu 64 Nachrichten und 256 KiB mit einem Zeitbudget von 750 ms.
+Bei einem kalten Start, einem gescheiterten Abgleich oder einer mehrdeutigen
+Zuordnung kann das Feld auch bei einer neuen Erinnerung leer bleiben.
+
+Der Recall kann ein Teilstück über seine Quelle zum passenden gespeicherten
+Ganzen auflösen. Zwei Nachrichten desselben Turns können denselben Satz
+enthalten und trotzdem unterschiedliche Ursprünge haben. Lassen sich die
+Reihenfolge mehrerer Blöcke oder die Aufnahmefassung einer editierten
+Nachricht nicht zuverlässig zuordnen, bleiben die einzelnen Belege sichtbar. Der anfragende
+Agent muss das ausgewählte Ganze lesen dürfen. Ein bereits gekürzter oder
+zusammengefasster Speichertext bleibt auch mit Herkunftsangabe gekürzt oder
+zusammengefasst.
+
+Eine Korrektur derselben Erinnerung verwendet weiterhin `previousVersion`
+und `supersededBy`. Eine spätere Nachricht mit einem geänderten Sachstand
+hat ihre eigene Nachrichtenherkunft. Die fachliche Gültigkeit wird weiterhin
+mit `validFrom` und `validUntil` beschrieben. Beruht eine neue Fassung auf
+einer redaktionellen Korrektur oder mehreren zusammengeführten Erinnerungen,
+lässt sich ihr Ursprung über die Versions- oder Merge-Historie verfolgen.
+
+Bestehende Tabellen erhalten die zusätzliche Textspalte beim Öffnen über
+den Schreibpfad. Für alte Zeilen ohne belegte Nachrichtenidentität bedeutet
+der leere Wert „unbekannt“. Der Recall kann solche Bestände weiterhin lesen.
 
 ### Herkunft und Vertraulichkeit (7.21.2)
 

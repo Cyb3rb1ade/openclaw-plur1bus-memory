@@ -10,6 +10,7 @@
  * that reactivation recall's compactedAt gate falls back to.
  */
 
+import { createCaptureTranscriptSources } from "./capture-transcript-sources.js";
 import { createTurnCapture } from "../../engine/capture/capture-turn.js";
 import { reminderCaptureJobTimeoutMs } from "../../engine/capture/reminder-capture.js";
 import { DEFAULT_CAPTURE_TIMEOUT_MS } from "../../lib/runtime-scheduler.js";
@@ -31,7 +32,14 @@ export function registerCaptureHook(ctx) {
     ? reminderCaptureJobTimeoutMs({ reminders: { ...cfg.reminders, decider: "local" } }, captureTimeoutMs)
     : captureTimeoutMs;
   const jobTimeoutMs = Math.max(configuredBudget, liveBudget);
-  ctx.api.on("agent_end", handler, { timeoutMs: jobTimeoutMs > captureTimeoutMs ? jobTimeoutMs + 5_000 : DEFAULT_CAPTURE_TIMEOUT_MS });
+  let onCapture = handler;
+  // Restricted registration exposes a throwing runtime proxy. The reader checks
+  // the session API only when an admitted capture actually asks for provenance.
+  if ("runtime" in ctx.api) {
+    const resolveTranscriptSources = createCaptureTranscriptSources({ api: ctx.api });
+    onCapture = (event, hookCtx, opts) => handler(event, hookCtx, { ...opts, resolveTranscriptSources });
+  }
+  ctx.api.on("agent_end", onCapture, { timeoutMs: jobTimeoutMs > captureTimeoutMs ? jobTimeoutMs + 5_000 : DEFAULT_CAPTURE_TIMEOUT_MS });
 
   if (ctx.checkpointStore) {
     ctx.api.on("before_compaction", (event, hookCtx) => {

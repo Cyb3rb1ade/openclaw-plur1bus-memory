@@ -106,6 +106,7 @@ const ENGINE_PATHS = Object.freeze({
 /** OpenClaw adapter modules, by short name. */
 const ADAPTER_PATHS = Object.freeze({
   captureHook: "adapter/openclaw/register-capture-hook.js",
+  captureTranscriptSources: "adapter/openclaw/capture-transcript-sources.js",
   commands: "adapter/openclaw/register-commands.js",
   cron: "adapter/openclaw/register-cron.js",
   gateway: "adapter/openclaw/register-gateway.js",

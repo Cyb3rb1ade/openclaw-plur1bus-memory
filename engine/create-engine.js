@@ -2491,7 +2491,7 @@ export function createEngine(host, config, testOptions = {}) {
   }
 
   function isExpectedMergeReplacement(entry, replacementId, candidateId, expectedEntry, expectedCandidate) {
-    if (!entry || entry.id !== replacementId || entry.text !== expectedEntry.text) return false;
+    if (!entry || entry.id !== replacementId || entry.text !== expectedEntry.text || entry.sourceMessageId) return false;
     if (entry.status && entry.status !== "active") return false;
     const stableFields = [
       "agentId",
@@ -2522,6 +2522,7 @@ export function createEngine(host, config, testOptions = {}) {
 
   function isExpectedMergeCandidate(entry, expectedEntry, candidateId, accessCtx) {
     if (!entry || entry.id !== candidateId || entry.text !== expectedEntry.text) return false;
+    if ((entry.sourceMessageId || "") !== (expectedEntry.sourceMessageId || "")) return false;
     if (groupSpeakerKey(entry)) return false;
     if (entry.status && entry.status !== "active") return false;
     if (!hasEquivalentEpistemicMetadata(entry, expectedEntry)) return false;
@@ -2604,7 +2605,7 @@ export function createEngine(host, config, testOptions = {}) {
         throw staleErr;
       }
 
-      const mergedEntry = { ...preparedResult.mergedEntry, id: safeUuid(replacementId) };
+      const mergedEntry = { ...preparedResult.mergedEntry, id: safeUuid(replacementId), sourceMessageId: "" };
       const prepared = { ...preparedResult, mergedEntry };
       let archivePath = "";
       try {

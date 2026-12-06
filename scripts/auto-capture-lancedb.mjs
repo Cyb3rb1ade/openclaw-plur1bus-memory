@@ -30,6 +30,8 @@ import { homedir } from "node:os";
 import { resolveInside, safeAgentId, safeUuid, sqlString } from "../lib/sql-safety.js";
 import { decideEpistemicStatusForCapture } from "../lib/epistemic-capture.js";
 import { readEpistemicCutoff } from "../lib/epistemic-cutoff.js";
+import { GROUP_SPEAKER_FIELDS, groupSpeakerBody } from "../lib/group-speaker-context.js";
+import { sourceMessageIdForCapture } from "../lib/source-message-id.js";
 import { assertCardWriteAllowed } from "../lib/tombstone-write-guard.js";
 
 // ─── Config ─────────────────────────────────────────────────────────────────
@@ -181,29 +183,73 @@ export function createEmbeddings(modules, pluginConfig = readPluginConfig()) {
 }
 
 // ─── LanceDB ─────────────────────────────────────────────────────────────────
+// Keep the CLI's writable columns in sync for first use and for databases
+// created by older versions of this importer. Defaults describe legacy rows.
+const CAPTURE_ROW_DEFAULTS = {
+  type: "memory",
+  confirmed: false,
+  emotionalValence: "",
+  emotionalIntensity: 0,
+  emotionalDominant: "neutral",
+  moodContextAtCapture: "",
+  replayCount: 0,
+  lastReplayed: 0,
+  retrievalCount: 0,
+  lastRetrievedAt: 0,
+  memoryStrength: 1.0,
+  halfLifeDays: 30,
+  lastStrengthenedAt: 0,
+  lastDynamicsAt: 0,
+  memoryClass: "standard",
+  neverForget: 0,
+  coreMemoryScore: 0.0,
+  coreMemoryReason: "",
+  versionNumber: 1,
+  previousVersion: "",
+  supersededBy: "",
+  updateSource: "",
+  updateEvidence: "",
+  reconsolidationConfidence: 0.0,
+  status: "active",
+  versionCreatedAt: 0,
+  updatedAt: 0,
+  memoryKind: "memory",
+  reminderStatus: "",
+  remindAt: 0,
+  remindedAt: 0,
+  dispatchedAt: 0,
+  acknowledgedAt: 0,
+  cancelledAt: 0,
+  reminderKey: "",
+  dispatchCount: 0,
+  lastDispatchAttemptAt: 0,
+  nextDispatchAttemptAt: 0,
+  workspaceKey: "",
+};
+
 async function getOrCreateTable(dbPath, dim) {
   const db = await lancedb.connect(dbPath);
   const tables = await db.tableNames();
   if (tables.includes("memories")) {
     const tbl = await db.openTable("memories");
-    try {
-      const schema = await tbl.schema();
-      const fields = schema.fields.map(f => f.name);
-      const newCols = [
-        ["sourceTurnId", "''"],
-        ["sourceMessageRole", "''"],
-        ["sourceTimestamp", "0"],
-        ["sourceUrl", "''"],
-        ["evidenceQuote", "''"],
-        ["scope", "'agent-private'"],
-        ["workspaceKey", "''"],
-      ];
-      for (const [name, sql] of newCols) {
-        if (!fields.includes(name)) {
-          try { await tbl.addColumns([{ name, valueSql: sql }]); } catch (_) {}
-        }
+    const { fields } = await tbl.schema();
+    const defaults = {
+      sourceTurnId: "", sourceMessageId: "", sourceMessageRole: "", sourceTimestamp: 0,
+      sourceUrl: "", evidenceQuote: "", scope: "agent-private", epistemicStatus: "",
+      ...CAPTURE_ROW_DEFAULTS,
+    };
+    const columns = Object.entries(defaults)
+      .filter(([name]) => !fields.some(field => field.name === name))
+      .map(([name, value]) => ({ name, valueSql: typeof value === "string" ? sqlString(value) : String(value) }));
+    if (columns.length) {
+      try {
+        await tbl.addColumns(columns);
+      } catch (error) {
+        // Another writer may have completed the exact same migration.
+        const latest = (await tbl.schema()).fields;
+        if (!columns.every(column => latest.some(field => field.name === column.name))) throw error;
       }
-    } catch (_) {}
+    }
     return tbl;
   }
   return db.createTable("memories", [
@@ -220,12 +266,14 @@ async function getOrCreateTable(dbPath, dim) {
       expiresAt: 0,
       storedBy: "system",
       sourceTurnId: "",
+      sourceMessageId: "",
       sourceMessageRole: "",
       sourceTimestamp: 0,
       sourceUrl: "",
       evidenceQuote: "",
       scope: "agent-private",
-      workspaceKey: "",
+      epistemicStatus: "",
+      ...CAPTURE_ROW_DEFAULTS,
     },
   ]);
 }
@@ -784,7 +832,7 @@ function persistAcknowledgedCheckpoints(agentId, stateFiles, fileRuns) {
   if (changed) saveState(agentId, { files: stateFiles });
 }
 
-async function findDurableCaptureRow(table, expected) {
+async function findDurableCaptureRow(table, expected, { allowLegacySource = false } = {}) {
   const id = safeUuid(expected.id);
   const rows = await table.query().where(`id = ${sqlString(id)}`).limit(2).toArray();
   if (!Array.isArray(rows) || rows.length === 0) return false;
@@ -803,6 +851,7 @@ async function findDurableCaptureRow(table, expected) {
   if (row.id !== id
     || row.text !== expected.text
     || row.storedBy !== expected.storedBy
+    || ((row.sourceMessageId || "") !== (expected.sourceMessageId || "") && !(allowLegacySource && !row.sourceMessageId))
     || !vectorMatches
     || (row.status !== undefined && row.status !== "active")) {
     throw new Error(`capture durability verification mismatch for ${id}`);
@@ -831,6 +880,7 @@ function buildCaptureRow(agentId, entry, captureTimestamp) {
     expiresAt: 0,
     storedBy: agentId,
     sourceTurnId: it.sourceTurnId || "",
+    sourceMessageId: it.sourceMessageId || "",
     sourceMessageRole: it.role || "",
     epistemicStatus: decideEpistemicStatusForCapture({
       text: trimmed,
@@ -842,46 +892,25 @@ function buildCaptureRow(agentId, entry, captureTimestamp) {
     sourceUrl: it.sourceUrl || "",
     evidenceQuote,
     scope: "agent-private",
-    type: "memory",
-    confirmed: false,
-    emotionalValence: "",
-    emotionalIntensity: 0,
-    emotionalDominant: "neutral",
-    moodContextAtCapture: "",
-    replayCount: 0,
-    lastReplayed: 0,
-    retrievalCount: 0,
-    lastRetrievedAt: 0,
-    memoryStrength: 1.0,
-    halfLifeDays: 30,
-    lastStrengthenedAt: 0,
-    lastDynamicsAt: 0,
-    memoryClass: "standard",
-    neverForget: 0,
-    coreMemoryScore: 0.0,
-    coreMemoryReason: "",
-    versionNumber: 1,
-    previousVersion: "",
-    supersededBy: "",
+    ...CAPTURE_ROW_DEFAULTS,
     updateSource: "auto-capture",
-    updateEvidence: "",
-    reconsolidationConfidence: 0.0,
-    status: "active",
     versionCreatedAt: captureTimestamp,
     updatedAt: captureTimestamp,
-    memoryKind: "memory",
-    reminderStatus: "",
-    remindAt: 0,
-    remindedAt: 0,
-    dispatchedAt: 0,
-    acknowledgedAt: 0,
-    cancelledAt: 0,
-    reminderKey: "",
-    dispatchCount: 0,
-    lastDispatchAttemptAt: 0,
-    nextDispatchAttemptAt: 0,
-    workspaceKey: "",
   };
+}
+
+// Use the header from the very same open file, including resumed reads
+// that start after the header. A filename or a reply parent is not an entry ID.
+function readTranscriptSessionId(file) {
+  const prefix = readFingerprintChunk(file.descriptor, 0, Math.min(file.size, 8192));
+  const end = prefix.indexOf(10);
+  if (end < 0) return "";
+  try {
+    const first = JSON.parse(prefix.subarray(0, end).toString("utf8"));
+    return first?.type === "session" && typeof first.id === "string" ? first.id : "";
+  } catch {
+    return ""; // Historical files can begin with a plain message or a damaged line.
+  }
 }
 
 async function readSessionFileRunInput(agentId, sessionsDir, name, stateFiles) {
@@ -909,7 +938,8 @@ async function readSessionFileRunInput(agentId, sessionsDir, name, stateFiles) {
       ? await readSessionLinesSinceOffset(path, lastOffset, { descriptor })
       : { records: [], nextOffset: lastOffset };
     return {
-      file: { name, path, size: openFile.size, identity: openFile.identity },
+      file: { name, path, size: openFile.size, identity: openFile.identity,
+        transcriptSessionId: slice.records.length ? readTranscriptSessionId(openFile) : "" },
       lastOffset,
       slice,
     };
@@ -964,6 +994,11 @@ async function captureAgent(agentId, embeddings) {
     for (const it of items) {
       const record = recordByMessage.get(it._sourceMessage);
       if (!record) continue;
+      const envelope = it._sourceMessage;
+      it.sourceMessageId = sourceMessageIdForCapture(envelope.message || envelope, {
+        agentId: safeAgent, transcriptSessionId: file.transcriptSessionId,
+        transcriptEntryId: envelope.type === "message" && envelope.message ? envelope.id : "",
+      });
       it._sourceFile = file.name;
       it._fileIdentity = file.identity;
       it._checkpointOffset = record.endOffset;
@@ -987,7 +1022,11 @@ async function captureAgent(agentId, embeddings) {
   const seen = new Set();
   const toCapture = [];
   for (const it of [...userUrlItems.slice(-10), ...allItems.slice(-50)]) {
-    if (!seen.has(it.text)) { seen.add(it.text); toCapture.push(it); }
+    const key = JSON.stringify([it.sourceMessageId, it.text]);
+    if (!seen.has(key)) {
+      seen.add(key);
+      toCapture.push(it);
+    }
     if (toCapture.length >= 50) break;
   }
 
@@ -1010,15 +1049,36 @@ async function captureAgent(agentId, embeddings) {
       id: deterministicCaptureId(safeAgent, it, trimmed),
     };
   });
+  // Verified sources can safely repeat a statement verbatim. Only another
+  // row from that same source with the same text can stand in for this one.
+  const knownIds = [...new Set(prepared.map(entry => entry.it.sourceMessageId).filter(Boolean))];
+  const sourceRows = new Map();
+  if (knownIds.length) {
+    const fields = (await table.schema()).fields.map(field => field.name);
+    const projection = ["id", "sourceMessageId", "text", "storedBy", "status", "sourceMessageRole",
+      "origin", ...GROUP_SPEAKER_FIELDS].filter(name => fields.includes(name));
+    const rows = await table.query().where(`sourceMessageId IN (${knownIds.map(sqlString).join(", ")})`)
+      .select(projection).toArray();
+    for (const row of rows) {
+      if (row.storedBy === safeAgent && (!row.status || row.status === "active")) {
+        const siblings = sourceRows.get(row.sourceMessageId) ?? [];
+        siblings.push(row);
+        sourceRows.set(row.sourceMessageId, siblings);
+      }
+    }
+  }
   const pendingEmbedding = [];
   for (const entry of prepared) {
     try {
+      const existing = sourceRows.get(entry.it.sourceMessageId)?.find(row =>
+        row.sourceMessageRole === entry.it.role && (row.text === entry.trimmed
+          || groupSpeakerBody(row, { allowEmbeddingModeFallback: false }) === entry.it.rawText));
+      // Check that the actual persisted row can serve as a durable receipt,
+      // including its source and vector, before advancing the checkpoint.
       if (await findDurableCaptureRow(table, {
-        ...entry,
-        storedBy: safeAgent,
-        text: entry.trimmed,
-        dim: embeddings.dim,
-      })) {
+        id: existing?.id ?? entry.id, text: existing?.text ?? entry.trimmed,
+        storedBy: safeAgent, sourceMessageId: entry.it.sourceMessageId, dim: embeddings.dim,
+      }, { allowLegacySource: !existing })) {
         entry.it._record.acknowledged = true;
       } else {
         pendingEmbedding.push(entry);
@@ -1057,27 +1117,24 @@ async function captureAgent(agentId, embeddings) {
   }
 
   const unresolvedDuplicateChecks = new Set();
-  const existingDuplicates = await findExistingDuplicateIndexes(
-    table,
-    preparedWithVectors.map((entry) => entry.vector),
-    {
-      duplicateThreshold: DUPLICATE_THRESHOLD,
-      distanceToScoreFn: distanceToScore,
-      onWarn: (message) => console.warn(`[${safeAgent}] ${message}`),
-      unresolvedIndexes: unresolvedDuplicateChecks,
-    },
-  );
+  const legacy = preparedWithVectors.filter(entry => !entry.it.sourceMessageId);
+  const existingDuplicates = await findExistingDuplicateIndexes(table, legacy.map(entry => entry.vector), {
+    duplicateThreshold: DUPLICATE_THRESHOLD, distanceToScoreFn: distanceToScore,
+    onWarn: message => console.warn(`[${safeAgent}] ${message}`),
+    unresolvedIndexes: unresolvedDuplicateChecks,
+  });
+  const blockedEntries = new Set([...unresolvedDuplicateChecks].map(index => legacy[index]));
+  const priorEntries = new Set([...existingDuplicates].map(index => legacy[index]));
 
   const canonicalEntries = [];
   const duplicateDependencies = [];
-  for (let i = 0; i < preparedWithVectors.length; i++) {
-    const entry = preparedWithVectors[i];
-    if (unresolvedDuplicateChecks.has(i)) continue;
-    if (existingDuplicates.has(i)) {
+  for (const entry of preparedWithVectors) {
+    if (blockedEntries.has(entry)) continue;
+    if (priorEntries.has(entry)) {
       entry.it._record.acknowledged = true;
       continue;
     }
-    const canonical = canonicalEntries.find((candidate) => isDuplicateDistance(
+    const canonical = !entry.it.sourceMessageId && canonicalEntries.find((candidate) => !candidate.it.sourceMessageId && isDuplicateDistance(
       squaredL2Distance(candidate.vector, entry.vector),
       { duplicateThreshold: DUPLICATE_THRESHOLD, distanceToScoreFn: distanceToScore },
     ));

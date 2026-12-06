@@ -7,6 +7,17 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.22.0] — 2026-12-06
+
+### Hinzugefügt
+
+- **Nachrichtenherkunft in LanceDB.** Bei belegbarer Nachrichtenidentität erhalten Original und Teilstücke dieselbe `sourceMessageId`. Der Recall kann damit die passende vollständige Erinnerung finden, auch wenn zwei Nachrichten desselben Turns denselben Satz enthalten. Bestehende Zeilen erhalten bei der Migration einen leeren Wert. [Nachrichtenherkunft und Versionierung](docs/configuration.md#ursprungsnachricht-und-versionierung-7220)
+- Beim Import von Sitzungstranskripten bleiben gleichlautende Aussagen mit unterschiedlichen belegten Nachrichtenkennungen als eigene Quellen erhalten.
+
+### Geändert
+
+- Metadatenänderungen bewahren die Nachrichtenherkunft. Korrigierte und zusammengeführte Inhalte lassen sich über ihre Versions- und Merge-Verweise zu den früheren Fassungen zurückverfolgen.
+
 ## [7.21.23] — 2026-12-04
 
 ### Hinzugefügt

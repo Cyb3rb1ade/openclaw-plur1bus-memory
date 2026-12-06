@@ -3,7 +3,8 @@ import { GROUP_SPEAKER_FIELDS, groupSpeakerBody } from "../../lib/group-speaker-
 import { validateInput } from "../../lib/input-limits.js";
 import { planChunks } from "../../lib/memory-chunking.js";
 import { applyContextWeighting, chatContextFromSessionKey, originRelation } from "../../lib/recall-context.js";
-import { chunkGroupKey, isRecallEntryLive, isWholeOf, projectRecallEntry } from "../../lib/recall-pipeline.js";
+import { chunkGroupKey, isRecallEntryLive, projectRecallEntry, uniqueCoveringWhole } from "../../lib/recall-pipeline.js";
+import { sameCaptureTurn, sameMessageBoundary } from "../../lib/recall-turn-merge.js";
 import { normalizeMemorySessionKey } from "../../lib/query-echo.js";
 import { safeDebug } from "../../lib/safe-logging.js";
 import { safeTimestamp, safeUuid, selectSafeUuids, sqlString } from "../../lib/sql-safety.js";
@@ -28,7 +29,9 @@ const RELATED_COLUMNS = [
   "id", "text", "scope", "storedBy", "agentId", "workspaceId", "workspaceKey", "ownerUserId",
   "status", "expiresAt", "epistemicStatus", "memoryClass", "memoryKind", "validFrom", "validUntil",
   "origin", "category", "createdAt", "sessionKey", "sourceTurnId", "sourceMessageRole", "chunkGroupId",
-  "sensitivity", "sensitivitySource", "embeddingTextMode", ...GROUP_SPEAKER_FIELDS,
+  "sensitivity", "sensitivitySource", "embeddingTextMode", "sourceMessageId", "sourceAgentId", "sourceMemoryId",
+  "shareIdempotencyKey", "shareProvenance", "versionNumber", "previousVersion", "supersededBy", "updateSource",
+  "updateEvidence", "addressedToAgent", ...GROUP_SPEAKER_FIELDS,
 ];
 
 const textResult = text => ({ content: [{ type: "text", text }] });
@@ -65,17 +68,17 @@ function relatedTimeoutMs(deadline) {
   return remaining;
 }
 
-function mayReplacePart(whole, part) {
-  return whole.sourceMessageRole === part.sourceMessageRole && isWholeOf(whole, part)
-    && !hasDisjointValidityWindows(whole, part);
-}
-
 async function expandTurn(anchor, table, columns, projectAllowed, deadline) {
   const turn = anchor.sourceTurnId;
   const group = chunkGroupKey(anchor);
+  const messageId = anchor.sourceMessageId;
   const predicates = [];
-  if (turn && columns.has("sourceTurnId")) predicates.push(`sourceTurnId = ${sqlString(turn)}`);
-  if (group && columns.has("chunkGroupId")) predicates.push(`chunkGroupId = ${sqlString(group)}`);
+  if (messageId) {
+    if (columns.has("sourceMessageId")) predicates.push(`sourceMessageId = ${sqlString(messageId)}`);
+  } else {
+    if (turn && columns.has("sourceTurnId")) predicates.push(`sourceTurnId = ${sqlString(turn)}`);
+    if (group && columns.has("chunkGroupId")) predicates.push(`chunkGroupId = ${sqlString(group)}`);
+  }
   if (!predicates.length) return { entries: [anchor], focus: anchor };
   const session = sessionOf(anchor);
   const sessionFilter = columns.has("sessionKey")
@@ -88,7 +91,14 @@ async function expandTurn(anchor, table, columns, projectAllowed, deadline) {
       relatedTimeoutMs(deadline);
       const entry = projectAllowed(raw);
       if (!entry || sessionOf(entry) !== session || entry.storedBy !== anchor.storedBy || entry.agentId !== anchor.agentId) continue;
-      if (!(turn && entry.sourceTurnId === turn) && !(group && chunkGroupKey(entry) === group)) continue;
+      if (messageId) {
+        if (!sameMessageBoundary(anchor, entry)) continue;
+      } else {
+        if (entry.sourceMessageId || entry.invalidSourceMessageId) continue;
+        if (!(turn && entry.sourceTurnId === turn) && !(group && chunkGroupKey(entry) === group)) continue;
+        // A legacy turn can also contain the response. It is displayed as a separate row.
+        if (!sameMessageBoundary({ ...anchor, sourceMessageRole: entry.sourceMessageRole }, entry)) continue;
+      }
       related.set(entry.id, entry);
       if (related.size > MAX_TURN_ROWS) { clipped = true; break; }
     }
@@ -96,11 +106,22 @@ async function expandTurn(anchor, table, columns, projectAllowed, deadline) {
   }
   const inOrder = [...related.values()].sort((a, b) => timeOf(a) - timeOf(b)
     || (a.rowOrder < b.rowOrder ? -1 : a.rowOrder > b.rowOrder ? 1 : compare(a, b)));
-  if (!group && !inOrder.some(entry => mayReplacePart(anchor, entry))) return { entries: [anchor], focus: anchor };
-  const focus = inOrder.find(entry => mayReplacePart(entry, anchor)) ?? anchor;
+  const wholes = inOrder.filter(entry => !chunkGroupKey(entry));
+  const matches = new Map();
+  // A truncated enumeration cannot prove that the covering whole is unique.
+  if (!clipped) {
+    for (const entry of inOrder) {
+      if (chunkGroupKey(entry)) matches.set(entry.id, uniqueCoveringWhole(entry, wholes));
+    }
+  }
+  if (!messageId && !group && ![...matches.values()].some(whole => whole?.id === anchor.id)) return { entries: [anchor], focus: anchor };
+  const focus = matches.get(anchor.id) ?? anchor;
+  // An ID can survive edits. A unique covering text is citable without a turn, while siblings need a shared capture.
+  if (messageId && !turn) return { entries: [focus], focus, clipped };
   const entries = [];
   for (const entry of inOrder) {
-    if (chunkGroupKey(entry) && inOrder.some(whole => mayReplacePart(whole, entry))) continue;
+    if (messageId && entry.id !== focus.id && !sameCaptureTurn(anchor, entry)) continue;
+    if (matches.get(entry.id)) continue;
     if (entry.id !== focus.id && entry.text === focus.text && entry.sourceMessageRole === focus.sourceMessageRole
       && chunkGroupKey(entry) === chunkGroupKey(focus) && !hasDisjointValidityWindows(entry, focus)) continue;
     if (entries.some(kept => kept.text === entry.text && kept.sourceMessageRole === entry.sourceMessageRole
@@ -160,7 +181,8 @@ async function expandNeighbors(anchor, limit, table, columns, projectAllowed, de
 function canExpandTurn(anchor) {
   // Capture stamps the group on parts only. A whole row can have stored parts
   // if the same planner used by both capture modes can split its message body.
-  return Boolean(chunkGroupKey(anchor) || (anchor.sourceTurnId && planChunks(groupSpeakerBody(anchor)).parts.length >= 2));
+  return sameMessageBoundary(anchor, anchor) && Boolean(anchor.sourceMessageId || chunkGroupKey(anchor)
+    || (anchor.sourceTurnId && planChunks(groupSpeakerBody(anchor)).parts.length >= 2));
 }
 
 function continuation(id, offset) {

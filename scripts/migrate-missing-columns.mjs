@@ -33,6 +33,7 @@ const ALL_COLUMNS = [
   { name: "expiresAt", valueSql: "0" },
   { name: "storedBy", valueSql: "''" },
   { name: "sourceTurnId", valueSql: "''" },
+  { name: "sourceMessageId", valueSql: "''" },
   { name: "sourceMessageRole", valueSql: "''" },
   { name: "sourceTimestamp", valueSql: "0" },
   { name: "sourceUrl", valueSql: "''" },
