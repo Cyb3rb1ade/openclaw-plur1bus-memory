@@ -307,9 +307,17 @@ export function createMemoryTools(ctx) {
             const toolResults = cfg.recall?.supersession?.mode === "off" ? ordered : await applyAuthoritativeSupersession(ordered, {
               rawConfig: cfg.recall?.supersession, pool, baseDir: baseDbPath, agentId, memoryCtx,
               sessionKey: toolCtx?.sessionKey, contextPolicy: _recallBaseParams.contextPolicy,
+              query: params.query,
               validAt: _recallBaseParams.validAt, deadlineMs: runtimeScheduler.config.recallTimeoutMs - phaseTimer.elapsedMs(),
               logger: host.logger,
             });
+            const SUPERSESSION_SOURCE_LABELS = {
+              supersession: "ersetzender Stand",
+              "supersession-predecessor": "früherer Stand",
+              "supersession-contradiction": "widersprüchlicher Stand",
+              "supersession-supplement": "ergänzender Stand",
+            };
+            const toolVisibleIds = new Set(toolResults.map(row => row.entry.id));
             // 7.21.14: say which results are statements of group members (lib/group-safety.js).
             const owners = toolQuoteOwners(_recallBaseParams.contextPolicy);
             for (const r of toolResults) {
@@ -319,13 +327,15 @@ export function createMemoryTools(ctx) {
               const display = fullText
                 ? r.entry.text
                 : (excerpt ?? (r.entry.summary || libGenerateSummary(r.entry.text, summaryMaxWords)));
-              const scoreLabel = r.source === "supersession" ? "ersetzender Stand" : `score: ${r.score.toFixed(2)}`;
-              const header = formatToolMemoryHeader(r.entry, { owners, formatValidity: formatKnownValidityLabel, scoreLabel, replacement: r.replacement });
+              const scoreLabel = SUPERSESSION_SOURCE_LABELS[r.source] ?? `score: ${r.score.toFixed(2)}`;
+              const replacement = r.replacement && toolVisibleIds.has(r.replacement.id) ? r.replacement : undefined;
+              const conflictWith = r.conflictWith && toolVisibleIds.has(r.conflictWith.id) ? r.conflictWith : undefined;
+              const header = formatToolMemoryHeader(r.entry, { owners, formatValidity: formatKnownValidityLabel, scoreLabel, replacement, conflictWith });
               lines.push(`${header}\n${formatToolMemoryBody(display)}`);
             }
             if (toolResults !== ordered) {
               recordRenderedSupersession(baseDbPath, agentId, {
-                marked: toolResults.filter(row => row.replacement).length,
+                marked: toolResults.filter(row => row.replacement || row.conflictWith).length,
                 inserted: toolResults.length - ordered.length,
               });
             }

@@ -2005,6 +2005,26 @@
               "maximum": 300000,
               "default": 240000
             },
+            "predecessorMode": {
+              "type": "string",
+              "enum": [
+                "auto",
+                "always",
+                "off"
+              ],
+              "default": "auto",
+              "description": "Whether recall inserts verified ERSETZT predecessors when a newer record is retrieved: auto (only on change/history queries), always, or off."
+            },
+            "includeContradictions": {
+              "type": "boolean",
+              "default": true,
+              "description": "Insert and mark verified WIDERSPRICHT counterparts within maxInserted during recall."
+            },
+            "includeSupplements": {
+              "type": "boolean",
+              "default": true,
+              "description": "Fill remaining maxInserted recall slots after ERSETZT and WIDERSPRICHT with high-confidence ERGÄNZT counterparts."
+            },
             "backfill": {
               "type": "object",
               "additionalProperties": false,
