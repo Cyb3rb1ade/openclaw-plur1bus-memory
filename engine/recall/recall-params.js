@@ -7,6 +7,7 @@
  */
 
 import { cleanQueryForEmbedding, shortenAutoRecallQuery } from "../../lib/embedding-text.js";
+import { normalizeAdaptiveWidthConfig } from "../../lib/recall-adaptive-width.js";
 import { normalizeMemorySessionKey, resolveSessionEchoCutoff } from "../../lib/recall-pipeline.js";
 
 /**
@@ -65,6 +66,8 @@ export function autoRecallPolicyOptionsFor(ctx, event, hookCtx, now = Date.now()
  *   the query vector is late or the embedding fails (per-turn recall only).
  * `lexicalArm` comes from `ctx.cfg.recall.lexicalArm` and is passed only in
  * mode "shadow" or "on"; otherwise it is null and the pipeline runs as before.
+ * `adaptiveWidth` comes from `ctx.adaptiveWidthCfg` / `ctx.cfg.recall.adaptiveWidth`
+ * and is passed only in mode "shadow" or "on".
  * @returns {Record<string, any>} The pipeline parameters. `embeddingQuery`
  *   (7.20.10) is the prompt without host envelopes (cleanQueryForEmbedding);
  *   the query vector comes from it, rerank and echo check read `query`.
@@ -114,6 +117,7 @@ export function autoRecallParams(ctx, {
   // recall.lexicalArm (Standard aus): nur in "shadow"/"on" an die Pipeline.
   const lexicalArmCfg = ctx.cfg?.recall?.lexicalArm;
   const lexicalArmOn = Boolean(lexicalArmCfg && (lexicalArmCfg.mode === "shadow" || lexicalArmCfg.mode === "on"));
+  const adaptiveWidthCfg = normalizeAdaptiveWidthConfig(ctx.adaptiveWidthCfg ?? ctx.cfg?.recall?.adaptiveWidth);
   return {
     query,
     // Kanonische Treffer zusaetzlich zu maxPromptMemories (7.20.6).
@@ -171,5 +175,7 @@ export function autoRecallParams(ctx, {
     lexicalArm: lexicalArmOn ? { ...lexicalArmCfg } : null,
     // recall.scopeDisambiguation, Standard an (lib/subject-scope-anchors.js).
     scopeDisambiguation: ctx.cfg?.recall?.scopeDisambiguation,
+    // Selektive Kontextverbreiterung (lib/recall-adaptive-width.js), Standard aus.
+    adaptiveWidth: adaptiveWidthCfg.active ? adaptiveWidthCfg : null,
   };
 }

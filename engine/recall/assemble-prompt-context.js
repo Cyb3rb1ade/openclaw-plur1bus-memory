@@ -36,6 +36,7 @@ import { createRecallPhaseTimer } from "../../lib/recall-phase-timer.js";
 import { computeUseAssociative, createAutoRecallPolicy, normalizeMemorySessionKey, resolveSessionEchoCutoff } from "../../lib/recall-pipeline.js";
 import { cleanQueryForEmbedding, shortenAutoRecallQuery } from "../../lib/embedding-text.js";
 import { collectRenderedMemoryIds, formatRelevantMemoriesContext, resolveFadedThreshold } from "../../lib/relevant-memory-context.js";
+import { normalizeAdaptiveWidthConfig } from "../../lib/recall-adaptive-width.js";
 import { deliverReminderNudge } from "../../lib/reminder-delivery.js";
 import { createMinimalMaintenance } from "./minimal-maintenance.js";
 import { readReplyOutcomeLog, recordPendingReplyOutcome, sessionKeyFrom } from "../../lib/reply-outcome-tracking.js";
@@ -609,7 +610,7 @@ export function createPromptContextAssembler(ctx) {
         // 7.21.2: Herkunftsgewichtung des Erinnerungsblocks (namespace-recall).
         contextPolicy,
       });
-      const { canonical: canonicalHits, memories: ordered, trace: pipelineTrace, degraded: identityDegraded, fallback: recallFallback, contextCounts: memoryContextCounts } = await runMergedNamespaceRecall(
+      const { canonical: canonicalHits, memories: ordered, trace: pipelineTrace, degraded: identityDegraded, fallback: recallFallback, contextCounts: memoryContextCounts, adaptiveWidth: adaptiveWidthResult } = await runMergedNamespaceRecall(
         readDbs,
         _autoRecallBaseParams,
         trace,
@@ -1142,7 +1143,16 @@ export function createPromptContextAssembler(ctx) {
         },
         retrievalFallback: recallFallback || null,
         expandToolEnabled: recallCfg.expandTool?.enabled !== false,
+        adaptiveWidth: adaptiveWidthResult || null,
       };
+      const capChars = cfg.recall?.globalInjectMaxChars ?? 17_000;
+      if (adaptiveWidthResult?.widened === true) {
+        const adaptiveCfg = normalizeAdaptiveWidthConfig(recallCfg.adaptiveWidth);
+        memoryFormatOptions.maxTotalChars = Math.max(
+          memoryFormatOptions.maxTotalChars,
+          Math.min(capChars, adaptiveCfg.maxExpandedChars),
+        );
+      }
       const memoriesContext = formatRelevantMemoriesContext(promptItems, memoryFormatOptions);
       let personaDirective = null;
       let personaEmojiPalette = null;
@@ -1424,7 +1434,6 @@ export function createPromptContextAssembler(ctx) {
         block.text += hint;
         block.chars = block.text.length;
       }
-      const capChars = cfg.recall?.globalInjectMaxChars ?? 17_000;
       if (supersessionCfg.mode !== "off" && ordered.length) {
         // The scheduler returns and caches the baseline. A supplement may
         // only be published for this request, after a fresh ACL/hash check.

@@ -262,6 +262,8 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       [afterSchema.properties.recall, "contextWeighting"],
       // Lexical (full-text) candidate arm, off by default, no schema defaults.
       [afterSchema.properties.recall, "lexicalArm"],
+      // Selective adaptive recall width, off by default, no schema defaults.
+      [afterSchema.properties.recall, "adaptiveWidth"],
       [afterSchema.properties.recall, "supersession"],
       [afterSchema.properties.recall, "scopeDisambiguation"],
       [afterSchema, "captureGroupSpeakerContext"],

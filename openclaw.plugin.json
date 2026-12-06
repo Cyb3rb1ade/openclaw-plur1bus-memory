@@ -2347,6 +2347,51 @@
               }
             }
           },
+          "adaptiveWidth": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Automatic recall only: selectively widens topN, memoriesMaxChars (up to globalInjectMaxChars), and dedup maxPerGroup when post-rerank scores show a flat tail distribution or multiple high-scoring chunks from one source. Defaults: mode off, maxExpandedMemories 50, maxExpandedChars 32000, minCandidateScore 0.35, minTailRatio 0.55, minQualifyingTailCount 6, expandedMaxPerGroup 4.",
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "off",
+                  "shadow",
+                  "on"
+                ]
+              },
+              "maxExpandedMemories": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 120
+              },
+              "maxExpandedChars": {
+                "type": "integer",
+                "minimum": 4000,
+                "maximum": 100000
+              },
+              "minCandidateScore": {
+                "type": "number",
+                "minimum": 0.05,
+                "maximum": 0.99
+              },
+              "minTailRatio": {
+                "type": "number",
+                "minimum": 0.1,
+                "maximum": 1
+              },
+              "minQualifyingTailCount": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 50
+              },
+              "expandedMaxPerGroup": {
+                "type": "integer",
+                "minimum": 2,
+                "maximum": 8
+              }
+            }
+          },
           "mergeTurnParts": {
             "type": "boolean",
             "description": "Automatic recall only (7.21.1): records of the same turn and speaker (same sourceTurnId) are joined into one record for the prompt, and Neo entries whose words already stand in a rendered memory are left out of the Neo block. The store is not changed. Default: enabled."
