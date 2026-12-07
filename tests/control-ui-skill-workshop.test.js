@@ -86,7 +86,7 @@ describe("7.12.48: mined skills in the projection", () => {
     assert.ok(card.description.length <= 600);
     assert.ok(card.instructions.length <= 4000);
     assert.equal(long.mode, "host");
-    assert.equal(long.hostMode, "auto");
+    assert.equal(long.hostMode, "propose");
     assert.equal(long.available, false);
     const junk = projectSkillWorkshop({ workspaces: [{ id: "w", agents: [{ agentId: "../evil", proposals: [{ id: ID, status: "active" }] }, { agentId: "main", proposals: [{ id: "not-a-uuid", status: "active" }, { id: ID, status: "weird" }] }] }] });
     assert.deepEqual(junk.workspaces[0].agents.map((agent) => agent.agentId), ["main"]);

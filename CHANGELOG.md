@@ -7,6 +7,12 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.23.2] — 2026-12-08
+
+### Sicherheit
+
+- **Skill-Miner Auto-Apply fail-closed gehärtet.** Fehlt `skills.workshop.autonomous.mode` im Host oder ist der Wert unbekannt, fällt `skillMiner.autoApply: "host"` jetzt fail-closed auf `"propose"` statt `"auto"` zurück. Unbeaufsichtigtes Auto-Apply über den Skill-Miner oder `activateSkillProposal` akzeptiert nur noch geprüfte Direktchat-Evidenz (`corroborated`/`trusted`); Entwürfe aus Gruppenchats, bloß `observed`-Belegen oder ungeprüften Legacy-Zeilen bleiben auf `pending_review` und erfordern eine ausdrückliche Owner-Freigabe.
+
 ## [7.23.1] — 2026-12-07
 
 ### Korrigiert

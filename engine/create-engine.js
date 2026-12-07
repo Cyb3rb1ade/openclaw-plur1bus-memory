@@ -530,13 +530,12 @@ export function createEngine(host, config, testOptions = {}) {
   if (skillMinerLlmCfg) {
     host.logger.info(`memory-lancedb-namespaced: skillMiner enabled (route: ${skillMinerLlmCfg.kind})`);
   }
-  // 7.12.48: Auto-Apply geminter Skills. "host" folgt dem Selbstlern-Modus
-  // des Hosts (skills.workshop.autonomous.mode, ungesetzt = auto), damit
-  // eine Installation, die dem Host nur Vorschlaege erlaubt, auch vom Miner
-  // nur Vorschlaege bekommt.
+  // 7.12.48 + 7.23.2: Auto-Apply geminter Skills. "host" folgt dem Selbstlern-Modus
+  // des Hosts (skills.workshop.autonomous.mode); fehlt der Wert oder ist er unbekannt,
+  // greift fail-closed "propose" (Entwuerfe warten auf Freigabe statt sofortiger Installation).
   const hostSkillWorkshopMode = () => {
     const mode = (host.runtime?.config?.current?.() || host.config())?.skills?.workshop?.autonomous?.mode;
-    return mode === "off" || mode === "propose" ? mode : "auto";
+    return mode === "auto" || mode === "off" || mode === "propose" ? mode : "propose";
   };
   const skillMinerAutoApplyMode = skillMinerCfg.autoApply === "on" || skillMinerCfg.autoApply === "off"
     ? skillMinerCfg.autoApply

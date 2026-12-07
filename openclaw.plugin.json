@@ -2,7 +2,7 @@
   "id": "memory-lancedb-namespaced",
   "name": "PLUR1BUS Memory: Make your agent yours",
   "description": "PLUR1BUS neo-arch cognitive memory augment with per-agent LanceDB memory, OpenClaw-native turn journal, provenance, curation, recall, emotion-aware retrieval, ACL-scoped access, temporal reasoning, and meta-cognition.",
-  "version": "7.23.1",
+  "version": "7.23.2",
   "kind": "memory",
   "controlUi": {
     "entry": "dist/control-ui/jev-key/index.js"
@@ -212,7 +212,7 @@
     },
     "skillMiner.enabled": {
       "label": "Skill Miner",
-      "help": "Mine skills from memory evidence into the OpenClaw Skill Workshop; applied automatically when self-learning is on (skillMiner.autoApply)."
+      "help": "Mine skills from memory evidence into the OpenClaw Skill Workshop; defaults fail-closed to pending review unless self-learning is explicitly enabled and evidence is reviewed direct-chat input."
     },
     "featureCronSetup.auto": {
       "label": "Automatic Feature Cron Setup",

@@ -1651,7 +1651,7 @@
             "off"
           ],
           "default": "host",
-          "description": "Apply mined skills through the OpenClaw Skill Workshop without a manual review: \"host\" follows skills.workshop.autonomous.mode (auto applies, propose/off leaves drafts pending), \"on\" always applies, \"off\" always waits for approval in the PLUR1BUS dashboard or /plur1bus skills."
+          "description": "Apply mined skills through the OpenClaw Skill Workshop without a manual review: \"host\" follows skills.workshop.autonomous.mode (explicit \"auto\" applies reviewed direct-chat evidence; missing, \"propose\", or \"off\" leaves drafts pending), \"on\" applies only reviewed direct-chat evidence, \"off\" always waits for approval in the PLUR1BUS dashboard or /plur1bus skills."
         },
         "model": {
           "type": "string",

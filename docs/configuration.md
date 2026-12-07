@@ -1083,7 +1083,7 @@ Workshop.
 
 | Schlüssel | Typ | Default | Wirkung |
 | --- | --- | --- | --- |
-| `skillMiner.autoApply` | `"host" \| "on" \| "off"` | `"host"` | `host` folgt `skills.workshop.autonomous.mode` des Hosts (ungesetzt = `auto` → sofort anwenden; `propose`/`off` → Entwurf bleibt offen). `on` wendet immer an, `off` nie. |
+| `skillMiner.autoApply` | `"host" \| "on" \| "off"` | `"host"` | `host` folgt `skills.workshop.autonomous.mode` des Hosts (ungesetzt/unbekannt → fail-closed `propose`; nur explizites `auto` wendet geprüfte Direktchat-Evidenz automatisch an). `on` wendet nur geprüfte Direktchat-Evidenz an, `off` wartet immer auf Freigabe. |
 
 Angewandt wird über denselben Weg wie eine manuelle Freigabe: Workshop-Entwurf
 prüfen, hash-gebunden anwenden, Belegerinnerungen auf `corroborated` heben.
