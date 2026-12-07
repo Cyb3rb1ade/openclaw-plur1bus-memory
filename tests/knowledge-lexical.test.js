@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { it } from "node:test";
 import { parseKnowledgeMd, searchCanonical } from "../lib/recall-pipeline.js";
+import { forgetTempDir, makeTempDir } from "./helpers/temp-dir.js";
 
 const intro = "Anfragen übernehmen wir täglich im Team, mit einer Referenznummer im Protokoll.";
 const filler = Array.from({ length: 60 }, (_, i) => `- Routine ${i}. Die nächste Übergabe kommt ins Archiv.`).join("\n");
 
 function setup(t, source, vectorFor, context = { agentId: "sample" }) {
-  const workspace = mkdtempSync(join(tmpdir(), "plur-lex-"));
-  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const workspace = makeTempDir("plur-lex-");
+  t.after(() => {
+    rmSync(workspace, { recursive: true, force: true });
+    forgetTempDir(workspace);
+  });
   mkdirSync(join(workspace, "memory"));
   writeFileSync(join(workspace, "memory", "KNOWLEDGE.md"), source);
 

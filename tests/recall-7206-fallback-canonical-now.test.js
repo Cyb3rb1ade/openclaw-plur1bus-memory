@@ -96,10 +96,11 @@ describe("kanonische Treffer und Erinnerungsplaetze", () => {
     assert.equal((engineSources.match(/canonicalOutsideLimit: true,/g) || []).length, 1);
     assert.match(params, /export function autoRecallParams\([\s\S]*?return \{\s*query,\s*\/\/[^\n]*\n\s*canonicalOutsideLimit: true,/);
     assert.match(namespaceRecall, /canonicalOutsideLimit: baseParams\.canonicalOutsideLimit === true,/);
-    assert.match(namespaceRecall, /applyMergedRecallBudget\(merged, baseParams\.budget, \{ canonicalOutsideBudget: baseParams\.canonicalOutsideLimit === true \}\)/);
+    assert.match(namespaceRecall, /const budgetCap =[\s\S]*?: baseParams\.budget;\s*\n\s*merged = applyMergedRecallBudget\(merged, budgetCap, \{ canonicalOutsideBudget: baseParams\.canonicalOutsideLimit === true \}\)/);
     // Nur auf main: der Multi-Identity-Rerank kappt danach auf topN und zieht
     // die kanonischen Treffer mit der Option nicht ab.
-    assert.match(namespaceRecall, /\(baseParams\.topN \?\? 12\) - \(baseParams\.canonicalOutsideLimit === true \? 0 : merged\.canonical\.length\)/);
+    assert.match(namespaceRecall, /const baseTopN = baseParams\.topN \?\? 12;/);
+    assert.match(namespaceRecall, /if \(multiIdentity && baseParams\.reranker\)[^\n]*baseTopN - \(baseParams\.canonicalOutsideLimit === true \? 0 : merged\.canonical\.length\)/);
   });
 });
 

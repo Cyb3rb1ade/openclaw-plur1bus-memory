@@ -7,6 +7,12 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.23.1] — 2026-12-07
+
+### Korrigiert
+
+- **Testsuite nach 7.23.0-Merge.** Der Source-Guard in `tests/recall-7206-fallback-canonical-now.test.js` erkennt nun `budgetCap` und `baseTopN` in `engine/recall/namespace-recall.js`; `tests/knowledge-lexical.test.js` nutzt den aufräumenden `makeTempDir`-Helfer statt `mkdtempSync`.
+
 ## [7.23.0] — 2026-12-07
 
 ### Hinzugefügt
