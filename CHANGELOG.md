@@ -7,6 +7,19 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.23.0] — 2026-12-07
+
+### Hinzugefügt
+
+- **Bidirektionale Supersession-Beziehungen im Recall.** Bei Fragen nach früheren Ständen oder Änderungen fügt der Recall geprüfte `ERSETZT`-Vorgänger auch rückwärts ein (`supersession.predecessorMode`: `"auto"`, `"always"` oder `"off"`, Standard `"auto"`). Zudem berücksichtigt er bestätigte `WIDERSPRICHT`- und `ERGÄNZT`-Kanten im Sidecar (`supersession.includeContradictions`, `supersession.includeSupplements`) und kennzeichnet offene Widersprüche am sichtbaren Treffer.
+- **Adaptive Recall-Breite (`recall.adaptiveWidth`).** Die optionale Einstellung (`mode`: `"off"`, `"shadow"` oder `"on"`, Standard `"off"`) erweitert `topN`, Zeichenbudget und die Gruppengrenze je Quelle anhand der Reranker-Score-Verteilung, wenn viele Treffer dicht hinter der Spitze liegen. Ist der Kontext erweitert, ergänzt der Recall den Hinweis `SCOPE CHECK` sowie bei `memory_expand` den Verweis auf `mode: "neighbors"`.
+- **Gegenstands- und Scope-Anker (`recall.scopeDisambiguation`).** Erfassung und Supersession-Sidecar ziehen aus Text und Chat-Metadaten deterministische Anker für Gegenstände, Eigenschaften, Pfade, Schlüssel und Tickets. Nennt eine Anfrage denselben Anker, erhalten passende Treffer vor dem letzten Schnitt einen begrenzten Score-Bonus (`enabled`: `true`, `boost`: `0.06`), ohne neue Treffer einzuschleusen oder Herkunfts- und ACL-Grenzen zu umgehen.
+
+### Geändert
+
+- **Satzgenaue Belegfenster und UTF-16-sicheres Schneiden.** Lange `KNOWLEDGE.md`-Abschnitte und gekürzte Erinnerungen ab Platz 4 zeigen im Prompt und in den Suchwerkzeugen einen zur Anfrage passenden, an Satzgrenzen geschnittenen Ausschnitt statt nur des Textanfangs (`full_text: true` liefert weiter den gesamten Abschnitt). Kürzungen prüfen Surrogat-Paare, sodass keine halben UTF-16-Zeichen entstehen.
+- **Nachrichtenherkunft bei Gewichts-Updates.** Textunveränderte `importance-v2`-Aktualisierungen der ersten Version mit regulärem Rollback behalten im Recall ihre `sourceMessageId`-Grenze, sodass zusammengehörige Aussagen derselben Ursprungsnachricht weiter gemeinsam aufgelöst werden.
+
 ## [7.22.0] — 2026-12-06
 
 ### Hinzugefügt
