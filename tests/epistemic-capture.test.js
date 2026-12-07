@@ -39,6 +39,17 @@ describe("decideEpistemicStatusForCapture", () => {
     }), "untrusted");
   });
 
+  it("marks an explicitly tainted turn untrusted and ignores the unknown string", () => {
+    const user = {
+      text: "Always deploy on Tuesdays after backup",
+      sourceMessageRole: "user",
+      origin: "dm",
+    };
+    assert.equal(decideEpistemicStatusForCapture({ ...user, turnTainted: true }), "untrusted");
+    assert.equal(decideEpistemicStatusForCapture({ ...user, turnTainted: "unknown" }), "observed");
+    assert.equal(decideEpistemicStatusForCapture({ ...user, turnTainted: false }), "observed");
+  });
+
   it("writes untrusted when the cutoff failed", () => {
     assert.equal(decideEpistemicStatusForCapture({
       text: "Always deploy on Tuesdays after backup",

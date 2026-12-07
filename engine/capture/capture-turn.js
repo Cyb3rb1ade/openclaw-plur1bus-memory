@@ -20,7 +20,7 @@ import { recordLightDreamRun } from "../../lib/dreaming/dreaming-status-provider
 import { serializeEmotionalValence } from "../../lib/emotion.js";
 import { filterAlreadyEpisoded, mergeEpisodedTurnIds, resolveWatermarkAdvance } from "../../lib/episode-watermark.js";
 import { extractEpisodesWithState, writeEpisodeToVault } from "../../lib/episodes.js";
-import { decideEpistemicStatusForCapture } from "../../lib/epistemic-capture.js";
+import { decideEpistemicStatusForCapture, isExplicitTurnTaint } from "../../lib/epistemic-capture.js";
 import { IMPORTANCE_STATUS } from "../../lib/importance-status.js";
 import { runReflectionJob } from "../../lib/jobs/reflection-job.js";
 import { withLlmCallContext } from "../../lib/llm-result-cache.js";
@@ -460,6 +460,7 @@ export function createTurnCapture(ctx) {
             sessionId: snapshotNeoString(hookCtx?.sessionId),
             runId: snapshotNeoString(hookCtx?.runId),
             captureSource: captureSource || "",
+            turnTainted: isExplicitTurnTaint(hookCtx?.turnTainted) || isExplicitTurnTaint(event?.turnTainted),
           };
           const neoResult = await neoWorkerRuntime.runNeoAgentEnd(neoEvent, neoCtx, {
             rootDir: neoRoot,
@@ -918,6 +919,7 @@ export function createTurnCapture(ctx) {
                 sourceMessageRole: p.it.role || "",
                 origin: itemOrigin(p.it),
                 cutoffFailed: !epistemicCutoffBoot.ok,
+                turnTainted: isExplicitTurnTaint(hookCtx?.turnTainted) || isExplicitTurnTaint(event?.turnTainted),
               }),
               sourceTimestamp: captureTimestamp,
               sourceUrl: p.it.sourceUrl || "",
@@ -1065,6 +1067,7 @@ export function createTurnCapture(ctx) {
           const normalizedTurns = turnEventsFromMessages(newMessages, {
             ...turnIdentityParams(event, hookCtx, rememberNeoWorkspace(hookCtx, event)),
             createdAt: new Date().toISOString(),
+            turnTainted: isExplicitTurnTaint(hookCtx?.turnTainted) || isExplicitTurnTaint(event?.turnTainted),
           });
 
           // Idempotenz: Session-Digest für Dreams/Episoden (nur neue Turns)

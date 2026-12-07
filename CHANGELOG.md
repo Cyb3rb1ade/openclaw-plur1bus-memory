@@ -17,6 +17,7 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ### Geändert
 
+- **Belastete Turns (OpenClaw 2026.12.4).** `ctx.turnTainted === true` schreibt Auto-Capture und Neo-Kandidaten als untrusted. Der String `"unknown"` und ein fehlendes Feld bleiben unverändert.
 - **Satzgenaue Belegfenster und UTF-16-sicheres Schneiden.** Lange `KNOWLEDGE.md`-Abschnitte und gekürzte Erinnerungen ab Platz 4 zeigen im Prompt und in den Suchwerkzeugen einen zur Anfrage passenden, an Satzgrenzen geschnittenen Ausschnitt statt nur des Textanfangs (`full_text: true` liefert weiter den gesamten Abschnitt). Kürzungen prüfen Surrogat-Paare, sodass keine halben UTF-16-Zeichen entstehen.
 - **Nachrichtenherkunft bei Gewichts-Updates.** Textunveränderte `importance-v2`-Aktualisierungen der ersten Version mit regulärem Rollback behalten im Recall ihre `sourceMessageId`-Grenze, sodass zusammengehörige Aussagen derselben Ursprungsnachricht weiter gemeinsam aufgelöst werden.
 
