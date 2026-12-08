@@ -235,6 +235,7 @@ export function createTurnCapture(ctx) {
     summarizeForCapture,
     summaryMaxWords,
     textSuggestsGroupOrigin,
+    useStoreBatch = true,
     vectorDim,
     waitForTimeoutSettlement,
     workspacePolicyGuard,
@@ -983,7 +984,7 @@ function deriveTurnContextLead(eventMessages, targetMsg) {
           return { row, p, category };
         };
 
-        if (typeof db.storeBatch === "function") {
+        if (useStoreBatch && typeof db.storeBatch === "function") {
           // Prepare emotions in parallel before writing the batch (preserves abort & error isolation).
           const builtCandidates = await Promise.all(toStore.map(async (p, storeIndex) => {
             try {
@@ -1012,7 +1013,7 @@ function deriveTurnContextLead(eventMessages, targetMsg) {
           }
 
           let batchStored = false;
-          if (readyRows.length > 0) {
+          if (readyRows.length > 1) {
             try {
               throwIfCaptureAborted();
               await db.storeBatch(readyRows.map((c) => c.row));

@@ -3697,6 +3697,8 @@ export function createEngine(host, config, testOptions = {}) {
     summarizeForCapture,
     textSuggestsGroupOrigin,
     waitForTimeoutSettlement,
+    // Keep per-row commit ordering when a test injects a per-row classifyEmotionForStore fault hook (E4.3).
+    useStoreBatch: typeof testOptions.internals?.classifyEmotionForStore !== "function",
   });
   internals.toolContext ??= viewOf([
     "TTL_MAP",

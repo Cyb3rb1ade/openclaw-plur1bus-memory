@@ -571,6 +571,8 @@ export async function applyBenchSupersession({
   }
   const config = supersessionRuntime.resolveSupersessionConfig(supersessionCfg);
   const dbFacade = {
+    table,
+    async init() { return true; },
     async getById(id) {
       const escaped = String(id).replace(/'/g, "''");
       const rows = await table.query().where(`id = '${escaped}'`).limit(1).toArray();
@@ -584,6 +586,8 @@ export async function applyBenchSupersession({
     },
   };
   const pool = {
+    authoritativeRouteDescriptor() { return { namespace: "default" }; },
+    async withAuthoritativeReadDb(_agentId, fn) { return fn(dbFacade); },
     async withReadDb(_agentId, fn) { return fn(dbFacade); },
   };
   const memoryCtx = { agentId, workspaceIdentity: "", userPrincipal: "", workspaceAliases: [] };

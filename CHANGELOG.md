@@ -7,6 +7,47 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.24.0] — 2026-12-08
+
+### Hinzugefügt
+
+- **Kontextuelle Einbettung und Chunk-Kopplung (opt-in).** `embedding.cleanText.contextual` (`clean-v2-contextual`, `clean-v2-contextual-nospeaker`) und `contextualChunks` ergänzen einen deterministischen Kontextkopf (`Datum`, `Sprecher`, `Gruppe`/`Thread`, `Parent-Lead`) ausschließlich für Embedding- und Graph-Extraktion, ohne `row.text` oder `sourceMessageId` zu verändern.
+- **Erweiterte Recall-Schalter (opt-in, Default aus).**
+  - `recall.scopeArm`: deterministischer Scope-Zweitarm vor dem Reranker (ACL-gefiltert) zum Nachladen fehlender Updates im selben Scope.
+  - `recall.neighborExpansion` (`window: 1|2`): Post-Rerank-Nachladung benachbarter Turns innerhalb derselben `sessionKey` (mit ACL-Prüfung).
+  - `recall.adaptiveWidth.minAnchorScore` (Standard `0.50` auf Roh-Rerank-Score): verhindert Verbreiterung bei flachen Niedrig-Score-Abstention-Kurven; `evaluateAdaptiveRecallWidth` läuft jetzt vor `applyScopeDisambiguation`.
+  - `chronologicalGrouping` und `relativeFreshness` im `<relevant-memories>`-Renderer (`lib/relevant-memory-context.js`): gruppiert Einträge je Scope chronologisch (älteste bis neueste) und markiert den aktuellen Stand relativ zum Scope statt pauschal als veraltet.
+  - `supersession.includeExplicitStores` (Default `false`) und `recall.temporalSoftBoost` (gedeckelt `0..0.08`).
+- **Opt-in `embedding.encodingFormat`.** Unterstützt `"base64"` neben dem Default `"float"`, strikt begrenzt auf native OpenAI-Endpunkte (`https://api.openai.com` bzw. Standard-Endpunkt).
+- **Benchmark-Harness-Abgleich (`bench/`).** `bench/run.mjs` unterstützt `--lexical-arm`, `--adaptive-width` inkl. `--adaptive-min-anchor-score`, `--scope-arm`, `--neighbor-expansion`, `--scope-disambiguation`, `--chronological-render` und read-only fail-open `--supersession`; `--render prod`/`prod2` nutzt `selectQueryMatchedExcerpt` ab Rang 4 und UTF-16-sicheres Schneiden. `bench/report.mjs` löst den Ausgabepfad über `--out`, `$BENCH_RESULTS_DIR` oder `$BENCH_HOME` auf und liest die Version aus `package.json`; `bench/recall-budget-probe.mjs` verweist für `softBudgetMs` auf `engine/create-engine.js`.
+
+### Geändert
+
+- **Store-, Cache- und Neo-Hot-Path-Effizienz (qualitätsneutral).**
+  - `MemoryDB` bietet `storeBatch` (1× `readEpistemicCutoff`, Tombstone-Guard, 1× `table.add`) und gechunktes `getByIds`, legt idempotente Skalarindizes (`id` BTree, `memoryKind` Bitmap) an, projiziert `validFrom`/`validUntil`/`importanceStatus`/`chunkGroupId` in `search()` und cacht `_hasRowsKnownTrue` ausschließlich bei `true` (nie `false`).
+  - `engine/capture/capture-turn.js` nutzt `db.storeBatch` mit paralleler Emotionsklassifizierung und automatischem Einzel-Row-Fallback (inkl. Wahrung der E4.3-Crash-Replay-Semantik).
+  - `lib/embedding-cache.js` speichert Vektoren im binären `Float64`-BLOB-Format (`F64\0`, bit-identisch zu `number[]`) mit JSON-Lesefallback, gebündelten `IN (...)`-Lookups, gedrosselten `accessed_at`-Updates und Intra-Batch-Deduplizierung.
+  - `lib/llm-router.js` bindet `route.resultCache` jetzt auch auf `OPENCLAW_DEFAULT`/`OPENCLAW_OVERRIDE` ein; `lib/llm-call.js` cacht OpenAI-Clients begrenzt pro Credential-Hash; `lib/llm-result-cache.js` behandelt transiente SQLite-Fehler (`SQLITE_BUSY`/`SQLITE_LOCKED`) per exponentiellem Backoff statt dauerhafter Deaktivierung.
+  - `lib/neo-arch.js` lädt Sidecar-Vektoren gebündelt mit `Float32Array`/Norm-Cache, berechnet Query-Tokens und Cosine einmal pro Item, schreibt Capture-Batches unter einem Lock und räumt unvollständige Sidecar-Dateien bei Kompaktierungsfehlern auf.
+  - `lib/supersession-store.js` poolt Read-Only-Handles mit `dev`/`ino`-Prüfung und bietet `getLatestLinksForIds`; `lib/supersession-recall.js`, `lib/conversation-reactivation-recall.js`, `lib/semantic-lens-index.js` und `engine/tools/memory-tools.js` nutzen Batch-Hydration (`getByIds`) statt N+1-Abfragen.
+  - `lib/reminder-store.js` projiziert ohne `vector`-Spalte und spart Scans bei 0 fälligen Erinnerungen; `lib/jobs/memory-dynamics-maintenance.js` bündelt mehrfache Reinforcements je `memoryId`; `lib/epistemic-cutoff.js`, `lib/semantic-lens-index.js`, `lib/recall-pipeline.js` (`knowledge-cache.json`) und `engine/jobs/job-ledger.js` prüfen Dateimetadaten statt wiederholt komplett neu zu parsen; `lib/control-plane-health.js`, `lib/control-plane-storage.js` und `lib/obsidian/semantic-link-discoverer.js` arbeiten mit begrenzter Parallelität bzw. Streaming.
+- **Recall-, Graph- und Kompaktionsverbesserungen.**
+  - `lib/recall-pipeline.js` nutzt `selectQueryMatchedExcerpt` (bis 1.400 Zeichen) vor dem Reranker, gibt dem `lexicalArm` in `relevanceFallbackOrder` einen begrenzten RRF-Anteil, schützt `expandChunkPartsToWholes` mit `withTimeout`, startet `knowledge-cache` parallel zu `vector_search` und traversiert Graph-Kanten seed-basiert über alle Kanten inkl. Episoden-Anker-Autorisierung.
+  - `lib/memory-graph.js` extrahiert Unicode-Entitäten (`\p{Lu}\p{L}+`) mit konfigurierbarem `semanticThreshold`; `lib/recall-lexical-arm.js` behält 2-Zeichen-Akronyme, setzt `minArmScore = 0` bei aktivem Reranker und bietet opt-in `germanVariants`; `lib/query-refiner.js` ergänzt `minTopScore` und Top-Entitäten; `lib/memory-dynamics.js` erlaubt Promotion stabiler Fakten (`importance >= 0.75`, `sessionCount >= 3`, `retrievalCount >= 3`); `lib/jobs/memory-compaction.js` schließt Geschwister-Chunks derselben Nachricht vom Clustering aus.
+  - `engine/recall/assemble-prompt-context.js` und `engine/recall/neo-prelude.js` starten `embedQuery` vor synchronen Reads, parallelisieren `readDbs.init()`, nutzen `rerankScore` im Taste-Gate, vermeiden doppeltes `loadAllOverlays`/`session-time`-Lesen, richten `capChars` an `adaptiveWidth.maxExpandedChars` aus und schützen `ERSETZT`-Ergänzungen bei knappem Prompt-Budget.
+
+### Korrigiert
+
+- **Job-Ledger, `afterthought` und `emotion-refine`.** `engine/jobs/job-ledger.js` nutzt `Set`-Indizes und kompaktiert alte Routine-`afterthought`-Zeilen atomar; `afterthought` meldet `quiet_hours` sauber über `jobCtx.skip(...)`; `emotion-refine` parkt vergiftete Zeilen mit Backoff statt den Route-Breaker auszulösen und schützt DB-Abfragen per Timeout.
+- **OpenClaw-Host-Kompatibilität und Hooks.** Verbliebene `getSessionEntry`-Aufrufe auf `getSessionEntryAsync` umgestellt; entfernten Host-Hook `skill_proposal_changed` aus `register-commands.js` und `plugin.js` entfernt; `afterthought`-Reflexion setzt `busy` bei `agent_end` mit `success === false` zurück und serialisiert State-RMW über `.afterthought-reflection.lock`; `captureTimeoutMs > 60_000` wird in `register-capture-hook.js` nicht mehr gekappt; `register-turn-route.js` normalisiert `String(messageId)`.
+- **Skill-Workshop-Upgrade und Ressourcen-Leaks.** Offene Update-Proposals aus `< 7.23.4` ohne `baseContentHash` stürzen nicht mehr ab; `runtimePromise` wird bei Fehlern zurückgesetzt; doppelte `skills.workshop.list`/`read`-Aufrufe entfallen. `lib/runtime-scheduler.js` räumt `captureStates` und Abort-Listener auf; `lib/sensitivity-queue.js` löscht Einträge erst nach erfolgreichem Parse und Write; `lib/jevEmotionRuntime.js` trimmt alte Sessions/Histories; `lib/bounded-cache.js` deckelt `evictionErrors` und ruft `onEvict` beim Überschreiben auf.
+- **LanceDB-Retry, SQL-NULL-Sicherheit und latente Defekte.** `lib/db-adapter.js` strippt interne Retry-Optionen aus `lanceOpts`, ruft vor Retries `table.checkoutLatest()` auf und prüft `epistemicStatus`/`status` SQL-NULL-sicher; `lib/feature-definitions.js` setzt `semanticCompression` auf Default `false`; `lib/contradiction-detector.js` und `lib/retroactive-interference.js` respektieren disjunkte Gültigkeitsfenster, Ownership und Geschwister-Chunks; `engine/tools/memory-tools.js` nutzt `withTimeout` statt roher Timer.
+
+### Sicherheit
+
+- **Skill-Miner-Chunking-Bypass geschlossen (`lib/jobs/skill-miner/evidence-aggregator.js`).** Unabhängige Nachrichtenherkunft wird per Union-Find über `sourceMessageId`/`sourceTurnId`/`chunkGroupId` dedupliziert; anonyme Zeilen ohne ID/Provenienz zählen nicht mehr als unabhängige Auto-Apply-Belege.
+- **`memory_forget`-Härtung (`engine/tools/memory-tools.js`).** Sitzungslose Aufrufe blockieren jetzt auch Legacy-DMs (`cardChat.chatKey || cardOrigin === "dm"`); das Pre-Filter-Limit steigt auf 25 vor Kappung auf 5 autorisierte Treffer, mit klarnamenfreien Disambiguierungs-Metadaten für autorisierte `sameChat`-Treffer.
+
 ## [7.23.5] — 2026-12-08
 
 ### Sicherheit

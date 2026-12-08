@@ -337,9 +337,9 @@ describe("legacy dreaming sidecar compatibility switch", () => {
   });
 
   it("keeps every other feature on by default", () => {
-    // Opt-in by their own schema defaults: these three are off until switched
+    // Opt-in by their own schema defaults: these four are off until switched
     // on, and the dashboard says so on their cards.
-    const optIn = new Set(["conversationReactivationRecall", "morningReview", "eveningReview"]);
+    const optIn = new Set(["conversationReactivationRecall", "morningReview", "eveningReview", "semanticCompression"]);
     for (const entry of FEATURE_DEFINITIONS) {
       if (entry.name === "dreamingSidecarCompat") continue;
       assert.equal(entry.defaultValue, optIn.has(entry.name) ? false : true, `${entry.name} default`);

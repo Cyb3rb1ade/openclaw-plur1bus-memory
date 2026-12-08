@@ -208,9 +208,11 @@ describe("Schreibpfade vertragen die neue Spalte", () => {
   const quelle = readRuntimeSources().engine.memoryDb;
   const safeUpdate = readFileSync(new URL("../lib/safe-update.js", import.meta.url), "utf8");
 
-  it("setzt den Standardwert zentral in store(), nicht je Zeilenbauer", () => {
-    const storeBlock = quelle.slice(quelle.indexOf("async store(entry) {"), quelle.indexOf("const guard = assertCardWriteAllowed({"));
-    assert.match(storeBlock, /entry\.chunkGroupId == null\) entry\.chunkGroupId = ""/);
+  it("setzt den Standardwert zentral in store()/storeBatch(), nicht je Zeilenbauer", () => {
+    const prepBlock = quelle.slice(quelle.indexOf("_prepareEntryForStore("), quelle.indexOf("const guard = assertCardWriteAllowed({"));
+    assert.match(prepBlock, /entry\.chunkGroupId == null\) entry\.chunkGroupId = ""/);
+    const storeBlock = quelle.slice(quelle.indexOf("async store(entry) {"), quelle.indexOf("async storeBatch(entries) {"));
+    assert.match(storeBlock, /this\._prepareEntryForStore\(/);
   });
 
   it("traegt die Gruppe ueber eine neue Version hinweg weiter", () => {

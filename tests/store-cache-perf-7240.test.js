@@ -1,9 +1,9 @@
 import test, { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, rmSync, writeFileSync, existsSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { makeTempDir } from "./helpers/temp-dir.js";
 
 import { completeFeatureLlm, resolveFeatureLlmRoute, LLM_ROUTE_KINDS } from "../lib/llm-router.js";
 import { callLlm } from "../lib/llm-call.js";
@@ -25,7 +25,7 @@ import { measureControlHealthStorage } from "../lib/control-plane-storage.js";
 import { loadLanceDbVectorSidecar } from "../lib/obsidian/semantic-link-discoverer.js";
 
 function tempDir(prefix = "plur1bus-7240-") {
-  return mkdtempSync(join(tmpdir(), prefix));
+  return makeTempDir(prefix);
 }
 
 describe("Track 2 v7.24.0 — LLM router cache, client cache, and transient SQLite backoff", () => {

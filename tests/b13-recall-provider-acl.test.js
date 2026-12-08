@@ -267,7 +267,7 @@ describe("B13 recall provider and graph ACL", () => {
     });
 
     assert.deepEqual(result.memories.map((item) => item.entry.id), [IDS.seed, IDS.high, IDS.low]);
-    assert.equal(queryLog.length, 2, "one bounded endpoint read plus one hydration read");
+    assert.equal(queryLog.length, 1, "one bounded endpoint read reused for hydration");
     assert.equal(queryLog[0].has(IDS.disconnectedOne), false, "unreachable endpoints must not be resolved");
     assert.equal(queryLog[0].has(IDS.disconnectedTwo), false, "unreachable endpoints must not be resolved");
     assert.deepEqual(embeddingCalls.map(([text]) => text), ["graph acl", "allowed high", "allowed low"]);
