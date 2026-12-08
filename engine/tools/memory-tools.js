@@ -18,7 +18,7 @@
  */
 
 import { classifySensitivityByRules } from "../../lib/sensitivity.js";
-import { buildContextPolicy, chatContextFromSessionKey, isSubagentCompletionTurn, verifyOwnerDirectChat } from "../../lib/recall-context.js";
+import { buildContextPolicy, chatContextFromSessionKey, contextAllows, isSubagentCompletionTurn, originRelation, resolveContextWeightingConfig, verifyOwnerDirectChat } from "../../lib/recall-context.js";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { applyAuthoritativeSupersession, recordRenderedSupersession } from "../../lib/supersession-recall.js";
@@ -654,11 +654,60 @@ export function createMemoryTools(ctx) {
               return blockModelDestructiveTool("memory_forget");
             }
             return await pool.withWriteDb(agentId, async (db) => {
-            // Fail-closed Scope-Gate: jeder Treffer (ID, aktiv, gelöscht) wird
-            // vor Archivierung, Tombstone oder Audit-Recovery ACL-geprüft.
+            // Fail-closed Scope-, Vertraulichkeits- und Lösch-Autorisierung:
+            // jeder Treffer (ID, aktive Suche, gelöschte Audit-Recovery) muss
+            // Scope-ACL, Cross-Chat-Vertraulichkeit (recall-context.js) und die
+            // strengere Fremdchat-Löschberechtigung bestehen, bevor gezählt,
+            // gemeldet, archiviert oder getombstoned wird.
+            const forgetBackgroundTurn = !toolCtx?.requesterSenderId
+              && !toolCtx?.nativeChannelId
+              && isSubagentCompletionTurn(toolCtx);
+            const activePolicy = requestContextPolicy() || buildContextPolicy({
+              ...ownerChatContext(),
+              contextWeightingCfg: resolveContextWeightingConfig({ enabled: true }),
+              sensitivityStore,
+              memoryCtx,
+              backgroundTurn: forgetBackgroundTurn,
+            });
+            const forgetPolicy = activePolicy ? { ...activePolicy, enqueueClassification: null } : null;
+            const forgetOwnerDirect = forgetPolicy
+              ? verifyOwnerDirectChat({
+                ...ownerChatContext(),
+                memoryCtx,
+                sessionKey: toolCtx?.sessionKey,
+                backgroundTurn: forgetBackgroundTurn,
+              }) === true
+              : false;
+            const callerIsGroupOrChannel = memoryCtx.chatKind === "group"
+              || memoryCtx.chatKind === "channel"
+              || forgetPolicy?.request?.kind === "group"
+              || forgetPolicy?.request?.kind === "channel";
+            const auditContext = {
+              actorPrincipal: memoryCtx.userPrincipal || "",
+              chatKind: forgetPolicy?.request?.kind || memoryCtx.chatKind || "unknown",
+            };
             const cardAllowedForForget = (card) => {
               if (!card) return false;
-              return checkAccess(memoryCtx, card).allowed;
+              if (!checkAccess(memoryCtx, card).allowed) return false;
+              const cardChat = chatContextFromSessionKey(card.sessionKey);
+              const cardOrigin = String(card.origin || "").trim().toLowerCase();
+              if (callerIsGroupOrChannel && (cardChat.kind === "direct" || (!cardChat.chatKey && cardOrigin === "dm"))) {
+                return false;
+              }
+              if (forgetPolicy) {
+                const relation = originRelation(card, forgetPolicy.request);
+                if (relation === "sameChat") return true;
+                // Foreign-chat records require both recall confidentiality clearance
+                // and a verified owner direct chat; groups/channels/non-owners and
+                // foreign private DMs are never cross-deletable.
+                if (callerIsGroupOrChannel || !forgetOwnerDirect || relation === "foreignDirect") {
+                  return false;
+                }
+                return contextAllows(card, forgetPolicy);
+              }
+              // Sessionless caller context fails closed on chat-bound records.
+              if (cardChat.chatKey) return false;
+              return true;
             };
             if (params.memoryId) {
               // Kanonischer Tombstone-Vorgang (Archive-First, kein physischer Delete).
@@ -666,10 +715,9 @@ export function createMemoryTools(ctx) {
               // (tombstoneMemoryWithAudit trägt fehlendes Audit nach) — kein
               // früher Return, der die Audit-Recovery umgehen würde.
               const card = await db.getById(params.memoryId);
-              // Bewusst dieselbe Meldung wie bei ACL-Verweigerung unten: ein
-              // eigener "not found"-Text wäre ein Existenz-Orakel für fremde IDs.
-              if (!card) return { content: [{ type: "text", text: "No matching memory found." }] };
-              if (!cardAllowedForForget(card)) {
+              // Bewusst dieselbe Meldung wie bei ACL-/Vertraulichkeitsverweigerung:
+              // ein eigener "not found"-Text wäre ein Existenz-Orakel für fremde IDs.
+              if (!card || !cardAllowedForForget(card)) {
                 return { content: [{ type: "text", text: "No matching memory found." }] };
               }
               let archivePath = "";
@@ -688,6 +736,7 @@ export function createMemoryTools(ctx) {
                   source: "memory_forget",
                   via: "id",
                   archivePath,
+                  ...auditContext,
                 });
               } catch (err) {
                 host.logger.warn(`memory-lancedb-namespaced: memory_forget tombstone failed for agent=${agentId} memory=${params.memoryId}: ${describeError(err)}`);
@@ -699,16 +748,24 @@ export function createMemoryTools(ctx) {
               const vector = typeof embeddings.embedQuery === "function"
                 ? await embeddings.embedQuery(params.query, { agentId })
                 : await embeddings.embed(params.query, { agentId });
-              // Aktive Treffer vor Zählung/Anzeige ACL-filtern; unberechtigte
-              // Treffer werden wie "No matching memory found" behandelt.
-              const results = (await db.search(vector, 5, forgetThreshold))
-                .filter((r) => cardAllowedForForget(r.entry));
+              // Aktive Treffer vor Zählung/Anzeige gegen den vollständigen
+              // Datensatz auf Scope-ACL, Vertraulichkeit und Löschrecht prüfen;
+              // unberechtigte Treffer werden wie "No matching memory found" behandelt.
+              const rawResults = await db.search(vector, 5, forgetThreshold);
+              const results = [];
+              for (const hit of rawResults) {
+                const candidateCard = await db.getById(hit.entry.id);
+                if (cardAllowedForForget(candidateCard)) {
+                  results.push({ ...hit, card: candidateCard });
+                }
+              }
               if (results.length === 0) {
                 // Audit-Recovery: die Query kann eine bereits gelöschte Karte
                 // treffen (z. B. nach einem Forget mit fehlgeschlagenem Audit).
                 // Gelöschte Kandidaten gezielt auflösen, mit forgetThreshold
-                // bewertet, ACL-geprüft, und recovery-fähig machen. KEIN Klartext
-                // gelöschter Inhalte in Kandidatenlisten oder Erfolgsmeldungen.
+                // bewertet, ACL- und vertraulichkeitsgeprüft, und recovery-fähig
+                // machen. KEIN Klartext gelöschter Inhalte in Kandidatenlisten
+                // oder Erfolgsmeldungen.
                 const deleted = await db.searchDeleted(vector, 5, forgetThreshold);
                 const accessibleIds = [];
                 for (const deletedRow of deleted) {
@@ -723,7 +780,7 @@ export function createMemoryTools(ctx) {
                 }
                 const deletedId = accessibleIds[0];
                 const deletedCard = await db.getById(deletedId);
-                if (!deletedCard) {
+                if (!deletedCard || !cardAllowedForForget(deletedCard)) {
                   return { content: [{ type: "text", text: "No matching memory found." }] };
                 }
                 try {
@@ -735,6 +792,7 @@ export function createMemoryTools(ctx) {
                     via: "query",
                     query: params.query.slice(0, 200),
                     archivePath: "",
+                    ...auditContext,
                   });
                 } catch (err) {
                   host.logger.warn(`memory-lancedb-namespaced: memory_forget recovery failed for agent=${agentId} memory=${deletedId}: ${describeError(err)}`);
@@ -743,35 +801,35 @@ export function createMemoryTools(ctx) {
                 return { content: [{ type: "text", text: `Forgotten (audit recovered for ${deletedId}).` }] };
               }
               if (results.length > 1) {
-                const list = results.map((r) => `${r.entry.id}: ${r.entry.text}`).join("\n");
+                const list = results.map((r) => r.card.id).join("\n");
                 return { content: [{ type: "text", text: `Found ${results.length} candidates. Specify memoryId:\n${list}` }] };
               }
-              const targetId = results[0].entry.id;
+              const card = results[0].card;
+              const targetId = card.id;
               let archivePath = "";
-              let card;
               try {
-                card = await db.getById(targetId);
-                if (String(card?.status || "") !== "deleted") {
-                  archivePath = archiveCard(card || results[0].entry, agentId || "default");
+                if (String(card.status || "") !== "deleted") {
+                  archivePath = archiveCard(card, agentId || "default");
                 }
               } catch (archiveErr) {
                 return { content: [{ type: "text", text: `Archive failed — NOT tombstoned: ${String(archiveErr)}` }] };
               }
               try {
                 await tombstoneMemoryWithAudit({
-                  db, card: card || results[0].entry, agentId,
+                  db, card, agentId,
                   workspaceDir: toolCtx?.workspaceDir,
                   baseDbPath,
                   source: "memory_forget",
                   via: "query",
                   query: params.query.slice(0, 200),
                   archivePath,
+                  ...auditContext,
                 });
               } catch (err) {
                 host.logger.warn(`memory-lancedb-namespaced: memory_forget tombstone failed for agent=${agentId} memory=${targetId}: ${describeError(err)}`);
                 return { content: [{ type: "text", text: `Memory forget failed for ${targetId}: ${String(err)}` }] };
               }
-              return { content: [{ type: "text", text: `Forgotten: "${results[0].entry.text}" (tombstoned).` }] };
+              return { content: [{ type: "text", text: `Forgotten: ${targetId} (tombstoned).` }] };
             }
             return { content: [{ type: "text", text: "Provide query or memoryId." }] };
             });

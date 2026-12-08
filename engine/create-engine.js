@@ -2336,6 +2336,8 @@ export function createEngine(host, config, testOptions = {}) {
     archivePath,
     actor = "memory_forget",
     actorType = "tool",
+    actorPrincipal = "",
+    chatKind = "",
     reason = "memory_forget tool",
     blockRecapture = false,
   }) {
@@ -2378,6 +2380,8 @@ export function createEngine(host, config, testOptions = {}) {
         query,
         archivePath,
         tombstoneId: tombstone.tombstoneId,
+        ...(actorPrincipal ? { actorPrincipal } : {}),
+        ...(chatKind ? { chatKind } : {}),
         result: already ? "already_tombstoned" : "committed",
         timestamp: new Date().toISOString(),
       });
@@ -2397,6 +2401,8 @@ export function createEngine(host, config, testOptions = {}) {
         query,
         archivePath,
         tombstoneId: tombstone.tombstoneId,
+        ...(actorPrincipal ? { actorPrincipal } : {}),
+        ...(chatKind ? { chatKind } : {}),
         result: "failed",
         errorClass: errorClass || "Error",
         timestamp: new Date().toISOString(),

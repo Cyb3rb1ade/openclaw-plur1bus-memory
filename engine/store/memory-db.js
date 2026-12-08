@@ -1162,6 +1162,9 @@ class MemoryDB {
         text: r.text,
         summary: r.summary || "",
         origin: r.origin || "dm",
+        sessionKey: r.sessionKey || "",
+        sensitivity: r.sensitivity || "",
+        sensitivitySource: r.sensitivitySource || "",
         ...(isSourceMessageId(r.sourceMessageId) ? {
           sourceMessageId: r.sourceMessageId, sessionKey: r.sessionKey || "", sourceMessageRole: r.sourceMessageRole || "",
         } : {}),

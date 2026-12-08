@@ -8,7 +8,12 @@ import { runSkillMiner } from "../lib/jobs/skill-miner.js";
 import {
   assessAutoApplyEvidenceEligibility,
   isAutoApplyAuthorizedProposal,
+  isAutoApplyEligibleEvidenceRow,
 } from "../lib/jobs/skill-miner/evidence-aggregator.js";
+import {
+  prepareSkillEvidenceGroups,
+  prioritizeAutoApplyGroups,
+} from "../lib/jobs/skill-miner/candidate-matching.js";
 import { readProposals, writeProposal } from "../lib/jobs/skill-miner/proposal-writer.js";
 import { createOpenClawSkillWorkshopClient } from "../lib/setup/skill-workshop-plugin-runtime.js";
 import { activateSkillProposal } from "../lib/telegram-commands/skill-commands.js";
@@ -731,6 +736,77 @@ describe("autoApplyEvidence direct-repeated security boundaries", () => {
       isAutoApplyAuthorizedProposal({
         evidence: { ...repeatedProposal.evidence, memoryIds: ["m1", "m1"] },
       }, { policy: "direct-repeated" }),
+      false,
+    );
+  });
+
+  it("isolates clean direct-DM cohorts from mixed legacy/group rows and prioritizes them ahead of review-only clusters when autoApply is enabled", () => {
+    const now = Date.now();
+    const cleanRow = (id, text) => ({
+      id,
+      text,
+      category: "user_preference",
+      origin: "dm",
+      rawOrigin: "dm",
+      sourceMessageRole: "user",
+      epistemicStatus: "observed",
+      retrievalCount: 3,
+      contradictory: false,
+      scope: "agent-private",
+      agentId: "main",
+      storedBy: "main",
+      createdAt: now,
+    });
+    const legacyRow = (id, text, origin = "dm") => ({
+      id,
+      text,
+      category: "fact",
+      origin,
+      rawOrigin: origin,
+      sourceMessageRole: "",
+      epistemicStatus: "",
+      retrievalCount: 4,
+      contradictory: false,
+      scope: "agent-private",
+      agentId: "main",
+      storedBy: "main",
+      createdAt: now - 10_000,
+    });
+
+    // High-volume legacy cluster that would otherwise consume the LLM budget first
+    const memories = [
+      ...Array.from({ length: 10 }, (_, i) => legacyRow(`legacy-${i}`, `legacy deployment checklist server audit token${i}`)),
+      // Clean repeated direct-DM topic sharing a keyword ("briefing") with old group & legacy rows
+      cleanRow("dm-1", "Erstelle morgens das kompakte Briefing mit Gasspeicher und Wetter fuer Hohne"),
+      cleanRow("dm-2", "Morgen-Briefing immer mit Gasspeicher Fuellstand und 7-Tage Wetter Hohne pruefen"),
+      legacyRow("grp-poison", "Gruppenchat Nachricht ueber Briefing Wetter Hohne", "group"),
+      legacyRow("old-poison", "Alte Legacy Notiz ueber Briefing Gasspeicher Hohne", "dm"),
+    ];
+
+    assert.equal(isAutoApplyEligibleEvidenceRow(memories[10], { policy: "direct-repeated" }), true);
+    assert.equal(isAutoApplyEligibleEvidenceRow(memories[10], { policy: "reviewed" }), false);
+    assert.equal(isAutoApplyEligibleEvidenceRow(memories[12], { policy: "direct-repeated" }), false);
+    assert.equal(isAutoApplyEligibleEvidenceRow(memories[13], { policy: "direct-repeated" }), false);
+
+    const prepared = prepareSkillEvidenceGroups(memories, []);
+    const prioritized = prioritizeAutoApplyGroups(memories, prepared, { policy: "direct-repeated" });
+    assert.ok(prioritized.length > 0);
+
+    // First cohort must be purely clean direct-DM observed user rows (zero group/legacy poison)
+    const first = prioritized[0];
+    assert.deepEqual(
+      first.memories.map((m) => m.id).sort(),
+      ["dm-1", "dm-2"],
+    );
+    assert.equal(
+      assessAutoApplyEvidenceEligibility(first.memories, { policy: "direct-repeated" }).eligible,
+      true,
+    );
+
+    // Under default "reviewed" policy, observed rows must NOT be promoted into an auto-apply cohort
+    const reviewedOnly = prioritizeAutoApplyGroups(memories, prepared, { policy: "reviewed" });
+    assert.equal(
+      assessAutoApplyEvidenceEligibility(reviewedOnly[0].memories, { policy: "reviewed" }).eligible,
       false,
     );
   });
