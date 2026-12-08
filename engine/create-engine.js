@@ -536,7 +536,9 @@ export function createEngine(host, config, testOptions = {}) {
   // greift fail-closed "propose" (Entwuerfe warten auf Freigabe statt sofortiger Installation).
   const hostSkillWorkshopMode = () => {
     const hostCfg = host.runtime?.config?.current?.() || host.config();
-    const mode = hostCfg?.plugins?.entries?.["skill-workshop"]?.config?.autonomous?.mode
+    const workshopEntry = hostCfg?.plugins?.entries?.["skill-workshop"];
+    if (workshopEntry?.enabled === false) return "off";
+    const mode = workshopEntry?.config?.autonomous?.mode
       ?? hostCfg?.skills?.workshop?.autonomous?.mode;
     return mode === "auto" || mode === "off" || mode === "propose" ? mode : "propose";
   };

@@ -9,7 +9,7 @@ import {
   assessAutoApplyEvidenceEligibility,
   isAutoApplyAuthorizedProposal,
 } from "../lib/jobs/skill-miner/evidence-aggregator.js";
-import { readProposals } from "../lib/jobs/skill-miner/proposal-writer.js";
+import { readProposals, writeProposal } from "../lib/jobs/skill-miner/proposal-writer.js";
 import { createOpenClawSkillWorkshopClient } from "../lib/setup/skill-workshop-plugin-runtime.js";
 import { activateSkillProposal } from "../lib/telegram-commands/skill-commands.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
@@ -134,11 +134,12 @@ function mockDbWith(rows) {
 }
 
 describe("OpenClaw 2026.12.4 Skill Workshop compatibility", () => {
-  it("reads plugins.entries['skill-workshop'].config.autonomous.mode first and still fails closed to propose", () => {
+  it("reads plugins.entries['skill-workshop'].config.autonomous.mode first, respects enabled:false, and still fails closed to propose", () => {
     const src = readFileSync(new URL("../engine/create-engine.js", import.meta.url), "utf8");
     const match = src.match(/const hostSkillWorkshopMode = \(\) => \{[\s\S]*?\};/u);
     assert.ok(match, "hostSkillWorkshopMode must exist");
-    assert.match(match[0], /plugins\?\.entries\?\.\["skill-workshop"\]\?\.config\?\.autonomous\?\.mode/u);
+    assert.match(match[0], /plugins\?\.entries\?\.\["skill-workshop"\]/u);
+    assert.match(match[0], /workshopEntry\?\.enabled === false\) return "off"/u);
     assert.match(match[0], /skills\?\.workshop\?\.autonomous\?\.mode/u);
     assert.match(match[0], /mode === "auto" \|\| mode === "off" \|\| mode === "propose" \? mode : "propose"/u);
   });
@@ -379,6 +380,235 @@ describe("OpenClaw 2026.12.4 Skill Workshop compatibility", () => {
     assert.equal(proposals[1].openClawWorkshop.operation, "update");
     assert.equal(proposals[1].openClawWorkshop.baseContentHash, createHash("sha256").update(v1Content).digest("hex"));
   });
+
+  it("recovers activation_partial proposals after applyDraft deleted the draft directory", async (t) => {
+    const workspaceDir = makeTempDir("oc-202612-partial-ws-");
+    const agentRoot = makeTempDir("oc-202612-partial-root-");
+    const rootDir = join(agentRoot, "workshop-skills");
+    t.after(() => {
+      rmSync(workspaceDir, { recursive: true, force: true });
+      rmSync(agentRoot, { recursive: true, force: true });
+    });
+    const { client, skills } = createOpenClaw202612Harness(rootDir);
+    const evidenceId = "11111111-2222-4333-8444-555555555501";
+    const proposal = {
+      id: "55555555-5555-4555-8555-555555555555",
+      agentId: "main",
+      skillName: "crash-safe-skill",
+      skillTitle: "Crash Safe Skill",
+      description: "Verify partial activation retry after draft removal.",
+      instructions: "Run step 1 and step 2.",
+      status: "pending_review",
+      evidence: {
+        memoryIds: [evidenceId],
+        grade: "corroborated",
+        autoApplyEligible: true,
+        autoApplyEligibilityReason: "trusted_direct_evidence",
+      },
+    };
+    const staged = await client.createProposal({ agentId: "main", proposal });
+    writeProposal(workspaceDir, {
+      ...proposal,
+      openClawWorkshop: {
+        proposalId: staged.proposalId,
+        revisionHash: staged.revisionHash,
+        status: "pending",
+      },
+    });
+
+    // First activation applies draft (OpenClaw deletes .drafts/<id>), then fails evidence promotion.
+    let failOnce = true;
+    const record = { id: evidenceId, agentId: "main", scope: "agent-private", epistemicStatus: "observed" };
+    const first = await activateSkillProposal(workspaceDir, proposal.id, {
+      agentId: "main",
+      skillWorkshop: client,
+      loadEvidenceRecord: async () => record,
+      applyEpistemicStatus: async () => {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error("transient lancedb lock");
+        }
+        record.epistemicStatus = "corroborated";
+        return { ok: true };
+      },
+    });
+    assert.equal(first.partial, true);
+    assert.equal(readProposals(workspaceDir)[0].status, "activation_partial");
+    assert.equal(existsSync(join(rootDir, ".drafts", staged.proposalId)), false, "applyDraft removes draft dir");
+
+    // Even if the live skill is later edited, retrying activation_partial completes evidence promotion.
+    skills.set("crash-safe-skill", `${skills.get("crash-safe-skill")}\n# later edit\n`);
+    const second = await activateSkillProposal(workspaceDir, proposal.id, {
+      agentId: "main",
+      skillWorkshop: client,
+      loadEvidenceRecord: async () => record,
+      applyEpistemicStatus: async () => {
+        record.epistemicStatus = "corroborated";
+        return { ok: true };
+      },
+    });
+    assert.equal(second.ok, true);
+    assert.equal(second.status, "active");
+    assert.equal(readProposals(workspaceDir)[0].status, "active");
+
+    // Also verify crash between applyDraft and local patchProposal (binding still says pending, live hash matches).
+    const crashProposal = {
+      ...proposal,
+      id: "66666666-6666-4666-8666-666666666666",
+      skillName: "crash-mid-apply",
+    };
+    const staged2 = await client.createProposal({ agentId: "main", proposal: crashProposal });
+    writeProposal(workspaceDir, {
+      ...crashProposal,
+      openClawWorkshop: { proposalId: staged2.proposalId, revisionHash: staged2.revisionHash, status: "pending" },
+    });
+    await client.applyProposal({
+      agentId: "main",
+      proposalId: staged2.proposalId,
+      expectedRevisionHash: staged2.revisionHash,
+    });
+    const inspectedApplied = await client.inspectProposal({
+      agentId: "main",
+      proposalId: staged2.proposalId,
+      skillName: "crash-mid-apply",
+    });
+    assert.equal(inspectedApplied.status, "applied");
+    assert.equal(inspectedApplied.revisionHash, staged2.revisionHash);
+    const recovered = await activateSkillProposal(workspaceDir, crashProposal.id, {
+      agentId: "main",
+      skillWorkshop: client,
+      workshopSkillPath: (name) => join(rootDir, name, "SKILL.md"),
+      loadEvidenceRecord: async () => ({ ...record, epistemicStatus: "corroborated" }),
+    });
+    assert.equal(recovered.ok, true);
+    assert.equal(recovered.status, "active");
+  });
+
+  it("prevents delayed applyProposal from clobbering concurrent live skill edits or newly created live skills", async (t) => {
+    const workspaceDir = makeTempDir("oc-202612-clobber-ws-");
+    const rootDir = makeTempDir("oc-202612-clobber-root-");
+    t.after(() => {
+      rmSync(workspaceDir, { recursive: true, force: true });
+      rmSync(rootDir, { recursive: true, force: true });
+    });
+    const v1 = "---\nname: guarded-skill\ndescription: \"Guarded skill\"\n---\n\n# Guarded\n\nStep 1.\n";
+    const v1Manual = "---\nname: guarded-skill\ndescription: \"Guarded skill\"\n---\n\n# Guarded\n\nStep 1 + manual edit.\n";
+    const { client, skills } = createOpenClaw202612Harness(rootDir, {
+      liveSkills: { "guarded-skill": v1 },
+    });
+
+    // Case 1: Delayed update draft must fail closed if live skill changed before approval.
+    const updateDraft = await client.updateProposal({
+      agentId: "main",
+      proposal: {
+        id: "77777777-7777-4777-8777-777777777777",
+        agentId: "main",
+        updateOf: "base-id",
+        skillName: "guarded-skill",
+        instructions: "Add Step 2.",
+        evidence: { memoryIds: ["m1", "m2"], grade: "corroborated", score: 5 },
+      },
+    });
+    skills.set("guarded-skill", v1Manual);
+    writeFileSync(join(rootDir, "guarded-skill", "SKILL.md"), v1Manual, "utf8");
+    await assert.rejects(
+      client.applyProposal({
+        agentId: "main",
+        proposalId: updateDraft.proposalId,
+        expectedRevisionHash: updateDraft.revisionHash,
+        expectedOperation: "update",
+        expectedBaseContentHash: updateDraft.baseContentHash,
+      }),
+      /base content changed/i,
+    );
+    assert.equal(skills.get("guarded-skill"), v1Manual, "live manual edit must stay intact");
+
+    // Case 2: Delayed create draft must fail closed if a live skill of the same name appeared before approval.
+    const createDraft = await client.createProposal({
+      agentId: "main",
+      proposal: {
+        id: "88888888-8888-4888-8888-888888888888",
+        agentId: "main",
+        skillName: "late-collision-skill",
+        skillTitle: "Late Collision",
+        description: "Test no-clobber on delayed create.",
+        instructions: "Run check.",
+        evidence: { memoryIds: ["m1", "m2"], grade: "corroborated", score: 5 },
+      },
+    });
+    const externalLive = "---\nname: late-collision-skill\ndescription: \"Created by OpenClaw\"\n---\n\n# External\n";
+    skills.set("late-collision-skill", externalLive);
+    mkdirSync(join(rootDir, "late-collision-skill"), { recursive: true });
+    writeFileSync(join(rootDir, "late-collision-skill", "SKILL.md"), externalLive, "utf8");
+    await assert.rejects(
+      client.applyProposal({
+        agentId: "main",
+        proposalId: createDraft.proposalId,
+        expectedRevisionHash: createDraft.revisionHash,
+        expectedOperation: "create",
+      }),
+      /already exists/i,
+    );
+    assert.equal(skills.get("late-collision-skill"), externalLive, "externally created skill must not be overwritten");
+  });
+
+  it("cleans up staged draft directories on read failure and rejects oversized SKILL.md before staging", async (t) => {
+    const rootDir = makeTempDir("oc-202612-cleanup-");
+    t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+    mkdirSync(rootDir, { recursive: true });
+    const failingClient = createOpenClawSkillWorkshopClient({
+      loadGatewayRuntime: async () => ({
+        async callGatewayFromCli(method) {
+          if (method.startsWith("skills.proposals.")) throw new Error(RETIRED_ERROR);
+          if (method === "skills.workshop.list") {
+            return { agentId: "main", mode: "auto", root: rootDir, skills: [], archived: [], drafts: [] };
+          }
+          if (method === "skills.workshop.read") {
+            throw new Error("gateway read timeout");
+          }
+          throw new Error(`Unexpected ${method}`);
+        },
+      }),
+    });
+    await assert.rejects(
+      failingClient.createProposal({
+        agentId: "main",
+        proposal: {
+          id: "99999999-9999-4999-8999-999999999999",
+          skillName: "cleanup-on-error",
+          description: "Should clean up staged dir on read failure.",
+          instructions: "Step 1.",
+          evidence: { memoryIds: ["m1"] },
+        },
+      }),
+      /gateway read timeout/i,
+    );
+    assert.deepEqual(
+      existsSync(join(rootDir, ".drafts")) ? readDirNames(join(rootDir, ".drafts")) : [],
+      [],
+      "failed staging must not leave orphaned draft directories",
+    );
+
+    const { client } = createOpenClaw202612Harness(rootDir);
+    await assert.rejects(
+      client.createProposal({
+        agentId: "main",
+        proposal: {
+          id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          skillName: "oversized-skill",
+          description: "Too large.",
+          instructions: "x".repeat(41_000),
+          evidence: { memoryIds: ["m1"] },
+        },
+      }),
+      /exceeds 40000 bytes/i,
+    );
+    assert.deepEqual(
+      existsSync(join(rootDir, ".drafts")) ? readDirNames(join(rootDir, ".drafts")) : [],
+      [],
+      "oversized draft must be rejected before writing to disk",
+    );
+  });
 });
 
 describe("autoApplyEvidence direct-repeated security boundaries", () => {
@@ -449,6 +679,34 @@ describe("autoApplyEvidence direct-repeated security boundaries", () => {
       ], { policy: "direct-repeated" }).reason,
       "injected_or_untrusted_text",
     );
+    assert.equal(
+      assessAutoApplyEvidenceEligibility([
+        cleanObserved({ sourceSessionKey: "agent:main:telegram:direct:1", sessionKey: "agent:main:telegram:group:-1001" }),
+        cleanObserved(),
+      ], { policy: "direct-repeated" }).reason,
+      "group_evidence",
+    );
+    for (const nonDirectKey of [
+      "agent:main:cron:nightly",
+      "agent:main:subagent:worker-1",
+      "agent:main:hook:webhook",
+      "agent:main:acp:session-1",
+    ]) {
+      assert.equal(
+        assessAutoApplyEvidenceEligibility([
+          cleanObserved({ sessionKey: nonDirectKey }),
+          cleanObserved(),
+        ], { policy: "direct-repeated" }).reason,
+        "non_direct_user_evidence",
+      );
+    }
+    assert.equal(
+      assessAutoApplyEvidenceEligibility([
+        cleanObserved({ id: "dup-1" }),
+        cleanObserved({ id: "dup-1" }),
+      ], { policy: "direct-repeated" }).reason,
+      "insufficient_repeated_evidence",
+    );
   });
 
   it("gates isAutoApplyAuthorizedProposal on explicit policy and repeated evidence metadata", () => {
@@ -466,6 +724,12 @@ describe("autoApplyEvidence direct-repeated security boundaries", () => {
     assert.equal(
       isAutoApplyAuthorizedProposal({
         evidence: { ...repeatedProposal.evidence, memoryIds: ["m1"] },
+      }, { policy: "direct-repeated" }),
+      false,
+    );
+    assert.equal(
+      isAutoApplyAuthorizedProposal({
+        evidence: { ...repeatedProposal.evidence, memoryIds: ["m1", "m1"] },
       }, { policy: "direct-repeated" }),
       false,
     );
