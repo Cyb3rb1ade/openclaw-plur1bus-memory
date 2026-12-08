@@ -7,6 +7,16 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.25.2] — 2026-12-08
+
+### Sicherheit
+
+- **Re-Embedding-RPCs auf `operator.admin` getrennt.** `lib/setup/control-ui-plugin-runtime.js` entfernt `reembedding.plan`, `reembedding.apply`, `reembedding.resume`, `reembedding.switch` und `reembedding.rollback` aus dem `operator.write`-RPC `plur1bus.control.action` (`denied_action`) und registriert dafür ausschließlich bei `controlUi.writeActions === "all"` den eigenen `operator.admin`-RPC `plur1bus.control.adminAction`, deckungsgleich mit `lib/setup/reembedding-plugin-runtime.js`.
+
+### Geändert
+
+- **Admin-Gating in der nativen OpenClaw-SPA.** `dist/control-ui/jev-key/{app,views,i18n}.js` prüfen `host.connection.canAdmin` (fail-closed), zeigen bei fehlender Admin-Berechtigung einen zweisprachigen Hinweis (`operator.admin`) im Re-Embedding-Bereich und senden Re-Embedding-Aktionen ausschließlich an `plur1bus.control.adminAction`.
+
 ## [7.25.1] — 2026-12-08
 
 ### Hinzugefügt
