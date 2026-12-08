@@ -174,6 +174,10 @@ class MemoryDB {
     this._writeCounter = 0;
     this._reindexing = false;
     this._lastReindexAt = 0;
+    // Only ever caches `true` (never `false`), so cross-process writes stay
+    // immediately visible under readConsistencyInterval: 0.
+    this._hasRowsKnownTrue = false;
+    this._scalarIndexesEnsured = false;
     this.isShuttingDown = false;
     this.isShutdown = false;
   }
@@ -449,6 +453,8 @@ class MemoryDB {
       this.db = null;
       this.schemaFieldNames = null;
       this.captureSourceIndex = null;
+      this._hasRowsKnownTrue = false;
+      this._scalarIndexesEnsured = false;
     }
     return errors;
   }
@@ -937,6 +943,9 @@ class MemoryDB {
           await this._write(this.table.delete('id = "__schema__"'), "MemoryDB.deleteSchemaRow");
         }
         await this.refreshSchemaFields();
+        if (!this.readOnly && this.table) {
+          await this.ensureScalarIndexes();
+        }
       } catch (error) {
         if (this._deferTimedOutInitCleanup(error)) throw error;
         const cleanupErrors = await this._closeHandles("failed-init");
@@ -965,9 +974,55 @@ class MemoryDB {
     }
   }
 
-  async store(entry) {
-    this._assertWritable("store");
-    await this.init();
+  async ensureScalarIndexes() {
+    if (this.readOnly || !this.table || this._scalarIndexesEnsured) return;
+    if (typeof this.table.listIndices !== "function" || typeof this.table.createIndex !== "function") return;
+    try {
+      const lance = this.lancedbProvider ? await this.lancedbProvider() : await getLanceDB();
+      const indexApi = lance?.Index;
+      if (!indexApi) return;
+      const existing = await this._read(this.table.listIndices(), "MemoryDB.scalarIndexes.list");
+      const indices = Array.isArray(existing) ? existing : [];
+      const hasColIndex = (col, type) => indices.some(
+        (idx) => Array.isArray(idx?.columns) && idx.columns.length === 1 && idx.columns[0] === col
+          && String(idx.indexType || "").toLowerCase() === type,
+      );
+      let allReady = true;
+      if (this.schemaFieldNames?.has("id") && typeof indexApi.btree === "function" && !hasColIndex("id", "btree")) {
+        try {
+          await this._write(this.table.createIndex("id", { config: indexApi.btree(), replace: false }), "MemoryDB.scalarIndexes.id");
+        } catch (err) {
+          if (err instanceof TimeoutError) throw err;
+          allReady = false;
+        }
+      }
+      if (this.schemaFieldNames?.has("memoryKind") && typeof indexApi.bitmap === "function" && !hasColIndex("memoryKind", "bitmap")) {
+        try {
+          await this._write(this.table.createIndex("memoryKind", { config: indexApi.bitmap(), replace: false }), "MemoryDB.scalarIndexes.memoryKind");
+        } catch (err) {
+          if (err instanceof TimeoutError) throw err;
+          allReady = false;
+        }
+      }
+      if (allReady) this._scalarIndexesEnsured = true;
+    } catch (err) {
+      if (err instanceof TimeoutError) throw err;
+      // Non-fatal: older tables/mocks without scalar index support continue with flat scans.
+      this.logger?.debug?.(`memory-lancedb-namespaced: scalar index setup skipped: ${describeError(err)}`);
+    }
+  }
+
+  async _hasAnyRows(opName) {
+    if (this._hasRowsKnownTrue) return true;
+    const count = await this._read(this.table.countRows(), opName);
+    if (count > 0) {
+      this._hasRowsKnownTrue = true;
+      return true;
+    }
+    return false;
+  }
+
+  _prepareEntryForStore(entry, baseDbPath, agentId, cutoffState) {
     const text = typeof entry?.text === "string" ? entry.text.trim() : "";
     const summary = typeof entry?.summary === "string" ? entry.summary.trim() : "";
     if (!text && !summary) {
@@ -984,8 +1039,6 @@ class MemoryDB {
     // hierher, an dieselbe Stelle, an der schon epistemicStatus nachgezogen
     // wird. Leer heisst "nicht aufgeteilt"; wer eine Gruppe hat, behaelt sie.
     if (entry && entry.chunkGroupId == null) entry.chunkGroupId = "";
-    const { baseDbPath, agentId } = splitAgentDbPath(this.dbPath);
-    const cutoffState = readEpistemicCutoff(baseDbPath);
     if (
       (cutoffState.reason === "cutoff_missing_after_upgrade" || cutoffState.reason === "cutoff_read_error")
       && entry.epistemicStatus === "observed"
@@ -1011,13 +1064,43 @@ class MemoryDB {
       error.reason = "tombstone_blocked";
       throw error;
     }
-    await this._write(this.table.add([this.normalizeEntryForTable(entry)]), "MemoryDB.store");
+    return this.normalizeEntryForTable(entry);
+  }
+
+  async store(entry) {
+    this._assertWritable("store");
+    await this.init();
+    const { baseDbPath, agentId } = splitAgentDbPath(this.dbPath);
+    const cutoffState = readEpistemicCutoff(baseDbPath);
+    const normalized = this._prepareEntryForStore(entry, baseDbPath, agentId, cutoffState);
+    await this._write(this.table.add([normalized]), "MemoryDB.store");
+    this._hasRowsKnownTrue = true;
     this._writeCounter++;
     if (this._writeCounter % REINDEX_WRITE_THRESHOLD === 0) {
       this._maybeReindex().catch((err) => {
         this.logger?.warn?.(`memory-lancedb-namespaced: reindex scheduling failed: ${describeError(err)}`);
       });
     }
+  }
+
+  async storeBatch(entries) {
+    this._assertWritable("storeBatch");
+    await this.init();
+    if (!Array.isArray(entries) || entries.length === 0) return [];
+    const { baseDbPath, agentId } = splitAgentDbPath(this.dbPath);
+    const cutoffState = readEpistemicCutoff(baseDbPath);
+    const normalizedRows = entries.map((entry) => this._prepareEntryForStore(entry, baseDbPath, agentId, cutoffState));
+    await this._write(this.table.add(normalizedRows), "MemoryDB.storeBatch");
+    this._hasRowsKnownTrue = true;
+    const prevBucket = Math.floor(this._writeCounter / REINDEX_WRITE_THRESHOLD);
+    this._writeCounter += normalizedRows.length;
+    const nextBucket = Math.floor(this._writeCounter / REINDEX_WRITE_THRESHOLD);
+    if (nextBucket > prevBucket) {
+      this._maybeReindex().catch((err) => {
+        this.logger?.warn?.(`memory-lancedb-namespaced: reindex scheduling failed: ${describeError(err)}`);
+      });
+    }
+    return entries;
   }
 
   /**
@@ -1132,6 +1215,8 @@ class MemoryDB {
     this._reindexing = true;
     try {
       const count = await this._read(this.table.countRows(), "MemoryDB.countRows");
+      if (count > 0) this._hasRowsKnownTrue = true;
+      await this.ensureScalarIndexes();
       if (count < REINDEX_MIN_ROWS) return;
       const lance = await getLanceDB();
       await this._write(this.table.createIndex("vector", {
@@ -1151,8 +1236,7 @@ class MemoryDB {
 
   async search(vector, limit = 5, minScore = 0.3) {
     await this.init();
-    const count = await this._read(this.table.countRows(), "MemoryDB.search.countRows");
-    if (count === 0) return [];
+    if (!(await this._hasAnyRows("MemoryDB.search.countRows"))) return [];
     const results = await this.vectorSearchActive(vector, limit);
     const mapped = results.map((r) => ({
       entry: {
@@ -1222,6 +1306,10 @@ class MemoryDB {
         lastDispatchAttemptAt: r.lastDispatchAttemptAt ?? 0,
         nextDispatchAttemptAt: r.nextDispatchAttemptAt ?? 0,
         epistemicStatus: r.epistemicStatus || "",
+        validFrom: r.validFrom ?? 0,
+        validUntil: r.validUntil ?? 0,
+        importanceStatus: r.importanceStatus || "",
+        chunkGroupId: r.chunkGroupId || "",
       },
       score: distanceToScore(r._distance),
     }));
@@ -1230,8 +1318,7 @@ class MemoryDB {
 
   async findSimilar(vector, text, threshold = 0.95) {
     await this.init();
-    const count = await this._read(this.table.countRows(), "MemoryDB.findSimilar.countRows");
-    if (count === 0) return [];
+    if (!(await this._hasAnyRows("MemoryDB.findSimilar.countRows"))) return [];
     const results = await this.vectorSearchActive(vector, 10);
     return results
       .filter((r) => {
@@ -1287,8 +1374,7 @@ class MemoryDB {
 
   async findMergeCandidate(vector, mergeThreshold, duplicateThreshold) {
     await this.init();
-    const count = await this._read(this.table.countRows(), "MemoryDB.findMergeCandidate.countRows");
-    if (count === 0) return null;
+    if (!(await this._hasAnyRows("MemoryDB.findMergeCandidate.countRows"))) return null;
     const results = await this.vectorSearchActive(vector, 5);
     // Manual stores have no message attribution to carry into a replacement.
     const candidates = results.filter((r) => !groupSpeakerKey(r))
@@ -1329,7 +1415,7 @@ class MemoryDB {
         // AND binds tighter than OR in SQL, so appending the epistemicStatus
         // clause unparenthesized here would let an invalidated row with
         // status='active' through.
-        return await this._read(builder.where("(status = 'active' OR status IS NULL) AND epistemicStatus != 'invalidated'").limit(limit).toArray(), "MemoryDB.vectorSearchActive");
+        return await this._read(builder.where("(status = 'active' OR status = '' OR status IS NULL) AND (epistemicStatus IS NULL OR epistemicStatus != 'invalidated')").limit(limit).toArray(), "MemoryDB.vectorSearchActive");
       }
     } catch (err) {
       // Older LanceDB/query-builder surfaces and old schemas fall back here.
@@ -1350,8 +1436,7 @@ class MemoryDB {
   async searchDeleted(vector, limit, minScore = 0.3) {
     this._assertTrustedPath();
     await this.init();
-    const count = await this._read(this.table.countRows(), "MemoryDB.searchDeleted.countRows");
-    if (count === 0) return [];
+    if (!(await this._hasAnyRows("MemoryDB.searchDeleted.countRows"))) return [];
     const fetchLimit = Math.max(limit, Math.min(limit * 3, 100));
     let rows = null;
     try {
@@ -1378,6 +1463,7 @@ class MemoryDB {
     // safeUuid wirft Error wenn id nicht exakt UUID-Format hat
     const safe = safeUuid(id);
     await this._write(this.table.delete(`id = "${safe}"`), `MemoryDB.delete:${safe}`);
+    this._hasRowsKnownTrue = false;
   }
 
   /**
@@ -1412,6 +1498,45 @@ class MemoryDB {
     const safe = safeUuid(id);
     const rows = await this._read(this.table.query().where(`id = "${safe}"`).limit(1).toArray(), `MemoryDB.getById:${safe}`);
     return rows && rows.length > 0 ? rows[0] : null;
+  }
+
+  /**
+   * Batch lookup of memories by ID using chunked SQL `IN (...)` queries.
+   * @param {string[]} ids
+   * @returns {Promise<Map<string, object>>}
+   */
+  async getByIds(ids) {
+    await this.init();
+    const result = new Map();
+    if (!this.table || !Array.isArray(ids) || ids.length === 0) return result;
+    const safeIds = [];
+    const seen = new Set();
+    for (const raw of ids) {
+      if (typeof raw !== "string" || !raw) continue;
+      let safe;
+      try {
+        safe = safeUuid(raw);
+      } catch {
+        continue;
+      }
+      if (seen.has(safe)) continue;
+      seen.add(safe);
+      safeIds.push(safe);
+    }
+    if (safeIds.length === 0) return result;
+    const CHUNK_SIZE = 50;
+    for (let i = 0; i < safeIds.length; i += CHUNK_SIZE) {
+      const chunk = safeIds.slice(i, i + CHUNK_SIZE);
+      const inList = chunk.map((id) => sqlString(id)).join(", ");
+      const rows = await this._read(
+        this.table.query().where(`id IN (${inList})`).limit(chunk.length).toArray(),
+        `MemoryDB.getByIds:${chunk.length}`,
+      );
+      for (const row of rows || []) {
+        if (row?.id) result.set(row.id, row);
+      }
+    }
+    return result;
   }
 
   async update(id, patch) {

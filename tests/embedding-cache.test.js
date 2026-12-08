@@ -18,7 +18,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createEmbeddingCache } from "../lib/embedding-cache.js";
+import { createEmbeddingCache, decodeVectorBlob } from "../lib/embedding-cache.js";
 import { normalizeEmbeddingConfig } from "../lib/providers/config-normalize.js";
 import { OpenAIEmbeddingProvider } from "../lib/providers/embedding-openai.js";
 import { LocalTransformersEmbeddingProvider } from "../lib/providers/embedding-local-transformers.js";
@@ -731,8 +731,8 @@ describeSqlite("embedding-cache v2 size limits", () => {
     const agentRow = agentDb.prepare("SELECT vector FROM embeddings LIMIT 1").get();
     const sharedRow = sharedDb.prepare("SELECT vector FROM embeddings LIMIT 1").get();
 
-    assert.deepStrictEqual(JSON.parse(Buffer.from(agentRow.vector).toString()), [1]);
-    assert.deepStrictEqual(JSON.parse(Buffer.from(sharedRow.vector).toString()), [2]);
+    assert.deepStrictEqual(decodeVectorBlob(agentRow.vector), [1]);
+    assert.deepStrictEqual(decodeVectorBlob(sharedRow.vector), [2]);
 
     agentDb.close();
     sharedDb.close();
@@ -827,7 +827,7 @@ describeSqlite("embedding-cache v2 size limits", () => {
     const rows = database.prepare("SELECT vector FROM embeddings").all();
     database.close();
     assert.strictEqual(rows.length, 1, "oversized rejection must not erase the existing cache row");
-    assert.deepStrictEqual(JSON.parse(Buffer.from(rows[0].vector).toString("utf8")), [1]);
+    assert.deepStrictEqual(decodeVectorBlob(rows[0].vector), [1]);
     assert.deepStrictEqual(cache.getMetrics(), {
       requests: 0,
       hits: 0,
@@ -881,7 +881,7 @@ describeSqlite("embedding-cache v2 size limits", () => {
     const row = database.prepare("SELECT vector FROM embeddings WHERE debug_text = ?").get("rollback-seed");
     database.close();
 
-    assert.deepStrictEqual(JSON.parse(Buffer.from(row.vector).toString("utf8")), [1]);
+    assert.deepStrictEqual(decodeVectorBlob(row.vector), [1]);
     assert.strictEqual(metrics.persistWrites, 0, "rolled-back writes must not be credited");
     assert.strictEqual(metrics.persistWriteSkipped, 1);
     assert.ok(physicalDbSize(dbPath) <= hardLimit, "rollback must restore the physical hard bound");

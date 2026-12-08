@@ -347,8 +347,11 @@ test("native default dispatch omits model and direct-only options", async () => 
   const timer = createTimerHarness();
   const resultCache = {
     calls: 0,
-    getOrCompute() {
+    lastRequest: null,
+    getOrCompute(req, compute) {
       this.calls += 1;
+      this.lastRequest = req;
+      return compute();
     },
   };
   let receivedParams;
@@ -397,7 +400,10 @@ test("native default dispatch omits model and direct-only options", async () => 
   assert.equal(Object.hasOwn(receivedParams, "jsonMode"), false);
   assert.equal(Object.hasOwn(receivedParams, "disableThinking"), false);
   assert.equal(Object.hasOwn(receivedParams, "resultCache"), false);
-  assert.equal(resultCache.calls, 0);
+  assert.equal(resultCache.calls, 1);
+  assert.equal(resultCache.lastRequest.scopeId, "agent-a");
+  assert.equal(resultCache.lastRequest.purpose, "capture-summary");
+  assert.equal(resultCache.lastRequest.endpoint, `openclaw-native:${LLM_ROUTE_KINDS.OPENCLAW_DEFAULT}`);
   assert.deepEqual(result, {
     status: "ok",
     text: "host answer",
