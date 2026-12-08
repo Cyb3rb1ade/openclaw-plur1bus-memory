@@ -41,7 +41,7 @@ import { isWorkspaceSubagent } from "../../lib/chat-model.js";
 import { normalizeMemorySessionKey } from "../../lib/query-echo.js";
 import { sourceMessageIdForCapture } from "../../lib/source-message-id.js";
 import { isContentFreeHostEnvelope } from "../../lib/recall-quality.js";
-import { prepareEmbeddingText } from "../../lib/embedding-text.js";
+import { applyContextualEmbeddingHeader, buildContextualEmbeddingHeader, prepareEmbeddingText } from "../../lib/embedding-text.js";
 import { extractGroupSessionLocation, extractGroupSpeakerContext, groupAddressingByMessage, groupSpeakerBody, groupSpeakerKey, groupSpeakerPrefix } from "../../lib/group-speaker-context.js";
 import { safeDebug, trySafeWarn } from "../../lib/safe-logging.js";
 import { appendDestructiveOpLog } from "../../lib/sql-safety.js";
@@ -724,16 +724,47 @@ export function createTurnCapture(ctx) {
         //   true + captureChunkingMode "beides" (Vorgabe) -> Ganzes und Teile
         //   true + captureChunkingMode "geteilt"       -> nur die Teile
         // Gemessen an 100 schweren Faellen: 36 % / 64 % / 49 %.
+function extractPlainMessageText(msg) {
+  if (!msg) return "";
+  if (typeof msg.content === "string") return msg.content;
+  if (Array.isArray(msg.content)) {
+    return msg.content
+      .map((part) => (typeof part === "string" ? part : typeof part?.text === "string" ? part.text : ""))
+      .filter(Boolean)
+      .join(" ");
+  }
+  return "";
+}
+
+function deriveTurnContextLead(eventMessages, targetMsg) {
+  if (!Array.isArray(eventMessages) || !targetMsg) return "";
+  const idx = eventMessages.indexOf(targetMsg);
+  if (idx <= 0) return "";
+  const snippets = [];
+  for (let i = idx - 1; i >= 0 && snippets.length < 2; i--) {
+    const prev = eventMessages[i];
+    if (!prev || !["user", "assistant"].includes(prev.role)) continue;
+    const raw = extractPlainMessageText(prev).replace(/\s+/g, " ").trim();
+    if (!raw || raw.length < 12 || isInjectedContextText(raw)) continue;
+    const label = prev.role === "assistant" ? "Assistant" : "User";
+    snippets.unshift(`${label}: ${raw.slice(0, 72)}`);
+  }
+  return snippets.join(" / ");
+}
+
+        const contextualEmbeddingEnabled = embeddingCleanTextCfg?.contextual === true || cfg.captureContextualEmbedding === true;
         const chunkPlan = jevChunkDecider
           ? await expandForCaptureDecided(preppedOk, {
             enabled: cfg.captureChunking !== false,
             makeGroupId: randomUUID,
             decide: jevChunkDecider,
+            contextualChunks: contextualEmbeddingEnabled,
           })
           : expandForCapture(preppedOk, {
             enabled: cfg.captureChunking !== false,
             keepWhole: cfg.captureChunkingMode !== "geteilt",
             makeGroupId: randomUUID,
+            contextualChunks: contextualEmbeddingEnabled,
           });
         throwIfCaptureAborted();
         const validPreps = chunkPlan.items;
@@ -745,9 +776,33 @@ export function createTurnCapture(ctx) {
         }
         // Der Kopf kommt nach der Teilung vor jedes Stück. Die Einbettung
         // bereinigt nur den Nachrichtentext und speichert ihren Modus mit.
+        const contextLeadByMsg = new Map();
         const embedInputs = new Map(validPreps.map((p) => {
           const prefix = p.it.attribution?.prefix || "";
-          return [p, prepareEmbeddingText(prefix + p.text, embeddingCleanTextCfg, Boolean(prefix))];
+          let contextualHeader = "";
+          if (contextualEmbeddingEnabled) {
+            const isShort = p.text.length <= 280;
+            let contextLead = "";
+            if (isShort && p.it?.msg) {
+              if (!contextLeadByMsg.has(p.it.msg)) {
+                contextLeadByMsg.set(p.it.msg, deriveTurnContextLead(event.messages, p.it.msg));
+              }
+              contextLead = contextLeadByMsg.get(p.it.msg) || "";
+            }
+            const groupTitle = p.it.attribution?.fields?.groupTitle || sessionLocation?.groupTitle || "";
+            if (p.parentContext || contextLead || (isShort && groupTitle)) {
+              contextualHeader = buildContextualEmbeddingHeader({
+                groupTitle: prefix ? "" : groupTitle,
+                parentLead: p.parentContext || "",
+                contextLead,
+              });
+            }
+          }
+          const baseEmbed = prepareEmbeddingText(prefix + p.text, embeddingCleanTextCfg, Boolean(prefix));
+          const embedInput = contextualHeader
+            ? applyContextualEmbeddingHeader(baseEmbed, contextualHeader, embeddingCleanTextCfg)
+            : baseEmbed;
+          return [p, { ...embedInput, contextualHeader }];
         }));
         const textToVector = new Map();
         if (validPreps.length > 0 && typeof embeddings.embedBatch === "function") {
@@ -756,14 +811,15 @@ export function createTurnCapture(ctx) {
             for (let i = 0; i < textsToEmbed.length; i += batchSize) {
               throwIfCaptureAborted();
               const batch = textsToEmbed.slice(i, i + batchSize);
-              const batchVectors = await embeddings.embedBatch(batch, 3, { agentId });
+              const batchVectors = await embeddings.embedBatch(batch, 3, { agentId, signal });
               throwIfCaptureAborted();
               for (let j = 0; j < batch.length; j++) {
                 textToVector.set(batch[j], batchVectors[j]);
               }
             }
             host.logger.info(`memory-lancedb-namespaced: embedded ${textsToEmbed.length} capture item(s) in batch for agent=${agentId}${background ? " (background)" : ""}`);
-          } catch {
+          } catch (batchErr) {
+            if (signal?.aborted) throw batchErr;
             // Provider errors may contain capture text or unsafe coercion hooks.
             host.logger.warn("memory-lancedb-namespaced: batch embed failed, falling back to individual embeddings operation=capture stage=batch-embedding errorCode=batch-embedding-failed");
             textToVector.clear();
@@ -772,26 +828,23 @@ export function createTurnCapture(ctx) {
         throwIfCaptureAborted();
 
         // Phase 1c: Einzel-Embedding-Fallback für nicht gebatchte/fehlgeschlagene Items.
-        // chunkGroupId MUSS hier mitgereicht werden. Bis 7.12.70 baute diese
-        // Phase ein frisches Objekt aus nur { it, text, vector, ok } und warf
-        // das von expandForCapture gesetzte Gruppenkennzeichen weg — der
-        // Zeilenbau weiter unten las `p.chunkGroupId` und bekam immer "".
-        // Folge: Ganzes und Teile fielen beide auf denselben sourceTurnId
-        // zurueck (alle Zeilen eines Capture-Laufs teilen ihn), landeten in
-        // EINER Dedup-Gruppe, und DEFAULT_MAX_PER_GROUP = 2 haette hoechstens
-        // zwei davon durchgelassen statt "Ganzes und bis zu zwei Teile".
         const prepared = await Promise.all(validPreps.map(async (p) => {
           const embedInput = embedInputs.get(p);
           let vector = textToVector.get(embedInput.text);
           if (!vector) {
             try {
-              vector = await embeddings.embed(embedInput.text, { agentId });
+              if (signal) {
+                vector = await embeddings.embed(embedInput.text, { agentId, signal });
+              } else {
+                vector = await embeddings.embed(embedInput.text, { agentId });
+              }
             } catch (err) {
+              if (signal?.aborted) throw err;
               host.logger.warn(`memory-lancedb-namespaced: embed failed for capture item: ${describeError(err)}`);
               return { it: p.it, text: p.text, chunkGroupId: p.chunkGroupId || "", vector: null, ok: false };
             }
           }
-          return { it: p.it, text: p.text, chunkGroupId: p.chunkGroupId || "", vector, embeddingTextMode: embedInput.mode, ok: true };
+          return { it: p.it, text: p.text, chunkGroupId: p.chunkGroupId || "", contextualHeader: embedInput.contextualHeader || "", vector, embeddingTextMode: embedInput.mode, ok: true };
         }));
         throwIfCaptureAborted();
 
@@ -868,92 +921,156 @@ export function createTurnCapture(ctx) {
             host.logger.warn(`memory-lancedb-namespaced: replay guard plan failed for agent=${agentId}: ${String(planErr)}`);
           }
         }
-        for (const [storeIndex, p] of toStore.entries()) {
-          try {
-            throwIfCaptureAborted();
-            const categoryResult = categorizeMemoryWithReason(p.text);
-            const category = categoryResult.category;
-            // Bis der stündliche Cron geurteilt hat, zählt die neutrale
-            // 0.5. Ein geschätzter Zwischenwert wäre wieder die
-            // Heuristik, die hier abgelöst wird. In derselben Session
-            // steht die Erinnerung in dieser Zeit ohnehin noch im
-            // Kontextfenster.
-            const importance = 0.5;
-            const prefix = p.it.attribution?.prefix || "";
-            const summary = prefix + generateSummary(p.text, summaryMaxWords);
-            const evidenceQuote = p.it.text.slice(0, 200);
-            const { emotion: captureEmotion, emotionStatus: captureEmotionStatus } = await classifyEmotionForStore(p.text, { agentId, signal, importance });
-            throwIfCaptureAborted();
-            const captureMoodContext = emotionalPool.snapshot(agentId);
-            const graphSignals = extractGraphSignals(p.text, { category, sourceUrl: p.it.sourceUrl, role: p.it.role });
-            const memoryId = plannedIds[storeIndex];
+        const captureMoodContext = emotionalPool.snapshot(agentId);
+        const buildRowCandidate = async (p, storeIndex) => {
+          throwIfCaptureAborted();
+          const categoryResult = categorizeMemoryWithReason(p.text);
+          const category = categoryResult.category;
+          const importance = 0.5;
+          const prefix = p.it.attribution?.prefix || "";
+          const summary = prefix + generateSummary(p.text, summaryMaxWords);
+          const evidenceQuote = p.it.text.slice(0, 200);
+          const { emotion: captureEmotion, emotionStatus: captureEmotionStatus } = await classifyEmotionForStore(p.text, { agentId, signal, importance });
+          throwIfCaptureAborted();
+          const graphText = p.contextualHeader ? `${p.contextualHeader}\n${p.text}` : p.text;
+          const graphSignals = extractGraphSignals(graphText, { category, sourceUrl: p.it.sourceUrl, role: p.it.role });
+          const memoryId = plannedIds[storeIndex];
 
-            const row = applyDynamicsDefaults({
-              id: memoryId,
-              text: prefix + p.text,
-              summary,
-              origin: itemOrigin(p.it),
-              vector: p.vector,
-              importance,
-              importanceStatus: IMPORTANCE_STATUS.PENDING,
-              category,
-              createdAt: captureTimestamp,
-              mergedFrom: "[]",
-              expiresAt: 0,
-              storedBy: agentId,
-              sourceTurnId: turnId || "",
-              sourceMessageId: p.it.sourceMessageId,
-              // Leer, wenn nicht aufgeteilt — die Recall-Seite faellt dann
-              // auf sourceTurnId zurueck (lib/recall-pipeline.js).
-              chunkGroupId: p.chunkGroupId || "",
-              ...p.it.attribution?.fields,
+          const row = applyDynamicsDefaults({
+            id: memoryId,
+            text: prefix + p.text,
+            summary,
+            origin: itemOrigin(p.it),
+            vector: p.vector,
+            importance,
+            importanceStatus: IMPORTANCE_STATUS.PENDING,
+            category,
+            createdAt: captureTimestamp,
+            mergedFrom: "[]",
+            expiresAt: 0,
+            storedBy: agentId,
+            sourceTurnId: turnId || "",
+            sourceMessageId: p.it.sourceMessageId,
+            chunkGroupId: p.chunkGroupId || "",
+            ...p.it.attribution?.fields,
+            sourceMessageRole: p.it.role || "",
+            sessionKey: captureSessionKey,
+            addressedToAgent: addressing.get(p.it.msg) ?? null,
+            embeddingTextMode: p.embeddingTextMode || "raw",
+            sensitivity: classifySensitivityByRules(p.text).sensitivity,
+            sensitivitySource: "rules",
+            epistemicStatus: decideEpistemicStatusForCapture({
+              text: p.text,
               sourceMessageRole: p.it.role || "",
-              sessionKey: captureSessionKey,
-              addressedToAgent: addressing.get(p.it.msg) ?? null,
-              embeddingTextMode: p.embeddingTextMode || "raw",
-              // 7.21.2: Vertraulichkeit nach Regeln (lib/sensitivity.js), kein LLM-Aufruf.
-              sensitivity: classifySensitivityByRules(p.text).sensitivity,
-              sensitivitySource: "rules",
-              epistemicStatus: decideEpistemicStatusForCapture({
-                text: p.text,
-                sourceMessageRole: p.it.role || "",
-                origin: itemOrigin(p.it),
-                cutoffFailed: !epistemicCutoffBoot.ok,
-                turnTainted: isExplicitTurnTaint(hookCtx?.turnTainted) || isExplicitTurnTaint(event?.turnTainted),
-              }),
-              sourceTimestamp: captureTimestamp,
-              sourceUrl: p.it.sourceUrl || "",
-              evidenceQuote,
-              scope: "agent-private",
-              emotionalValence: serializeEmotionalValence(captureEmotion),
-              emotionalIntensity: captureEmotion.emotionalIntensity,
-              emotionalDominant: captureEmotion.emotionalDominant,
-              moodContextAtCapture: serializeEmotionalValence(captureMoodContext),
-              emotionStatus: captureEmotionStatus,
-              topics: graphSignals.topics,
-              entities: graphSignals.entities,
-              people: graphSignals.people,
-              projects: graphSignals.projects,
-            }, captureTimestamp, halfLifeOverrides, { intensityHalfLifeFactor: emotionIntensityHalfLifeFactor, flashbulbEncodingEnabled });
-            await db.store(row);
-            storedMemoryRows.push(row);
-            stored++;
-            if (opts.report) opts.report.stored = stored;
-            host.logger.info(`memory-lancedb-namespaced: stored memory [${category}|${itemOrigin(p.it)}] for agent=${agentId}`);
-          } catch (err) {
-            const settlement = await waitForTimeoutSettlement(err);
-            if (settlement.status === "rejected") {
-              host.logger.warn(`memory-lancedb-namespaced: late capture store settlement failed: ${String(settlement.error)}`);
+              origin: itemOrigin(p.it),
+              cutoffFailed: !epistemicCutoffBoot.ok,
+              turnTainted: isExplicitTurnTaint(hookCtx?.turnTainted) || isExplicitTurnTaint(event?.turnTainted),
+            }),
+            sourceTimestamp: captureTimestamp,
+            sourceUrl: p.it.sourceUrl || "",
+            evidenceQuote,
+            scope: "agent-private",
+            emotionalValence: serializeEmotionalValence(captureEmotion),
+            emotionalIntensity: captureEmotion.emotionalIntensity,
+            emotionalDominant: captureEmotion.emotionalDominant,
+            moodContextAtCapture: serializeEmotionalValence(captureMoodContext),
+            emotionStatus: captureEmotionStatus,
+            topics: graphSignals.topics,
+            entities: graphSignals.entities,
+            people: graphSignals.people,
+            projects: graphSignals.projects,
+          }, captureTimestamp, halfLifeOverrides, { intensityHalfLifeFactor: emotionIntensityHalfLifeFactor, flashbulbEncodingEnabled });
+          return { row, p, category };
+        };
+
+        if (typeof db.storeBatch === "function") {
+          // Prepare emotions in parallel before writing the batch (preserves abort & error isolation).
+          const builtCandidates = await Promise.all(toStore.map(async (p, storeIndex) => {
+            try {
+              return { ok: true, ...(await buildRowCandidate(p, storeIndex)) };
+            } catch (err) {
+              return { ok: false, err, p };
             }
-            // Ist das Budget alle, scheitert jeder weitere Eintrag am selben
-            // Abbruch. Frueher stand deshalb je Restposten eine eigene
-            // Fehlerzeile im Log (09.09.2026: vier Stueck fuer bernhardine),
-            // was nach Datenverlust aussah, obwohl das Bereits-Gespeicherte
-            // steht und der Rest beim naechsten Turn drankommt. Einmal
-            // abbrechen, der aeussere Block meldet den Zaehlstand.
-            if (isAbortError(err)) throw err;
-            storeFailed++;
-            host.logger.warn(`memory-lancedb-namespaced: failed to store capture: ${describeError(err)}`);
+          }));
+          throwIfCaptureAborted();
+
+          const abortCandidate = builtCandidates.find((c) => !c.ok && isAbortError(c.err));
+          if (abortCandidate) throw abortCandidate.err;
+
+          const readyRows = [];
+          for (const cand of builtCandidates) {
+            if (cand.ok) {
+              readyRows.push(cand);
+            } else {
+              const settlement = await waitForTimeoutSettlement(cand.err);
+              if (settlement.status === "rejected") {
+                host.logger.warn(`memory-lancedb-namespaced: late capture store settlement failed: ${String(settlement.error)}`);
+              }
+              storeFailed++;
+              host.logger.warn(`memory-lancedb-namespaced: failed to store capture: ${describeError(cand.err)}`);
+            }
+          }
+
+          let batchStored = false;
+          if (readyRows.length > 0) {
+            try {
+              throwIfCaptureAborted();
+              await db.storeBatch(readyRows.map((c) => c.row));
+              for (const c of readyRows) {
+                storedMemoryRows.push(c.row);
+                stored++;
+                if (opts.report) opts.report.stored = stored;
+                host.logger.info(`memory-lancedb-namespaced: stored memory [${c.category}|${itemOrigin(c.p.it)}] for agent=${agentId}`);
+              }
+              batchStored = true;
+            } catch (err) {
+              const settlement = await waitForTimeoutSettlement(err);
+              if (settlement.status === "rejected") {
+                host.logger.warn(`memory-lancedb-namespaced: late capture store settlement failed: ${String(settlement.error)}`);
+              }
+              if (isAbortError(err) || signal?.aborted) throw err;
+              host.logger.warn(`memory-lancedb-namespaced: storeBatch failed, falling back to single-row store: ${describeError(err)}`);
+            }
+          }
+          if (!batchStored) {
+            for (const c of readyRows) {
+              try {
+                throwIfCaptureAborted();
+                await db.store(c.row);
+                storedMemoryRows.push(c.row);
+                stored++;
+                if (opts.report) opts.report.stored = stored;
+                host.logger.info(`memory-lancedb-namespaced: stored memory [${c.category}|${itemOrigin(c.p.it)}] for agent=${agentId}`);
+              } catch (err) {
+                const settlement = await waitForTimeoutSettlement(err);
+                if (settlement.status === "rejected") {
+                  host.logger.warn(`memory-lancedb-namespaced: late capture store settlement failed: ${String(settlement.error)}`);
+                }
+                if (isAbortError(err)) throw err;
+                storeFailed++;
+                host.logger.warn(`memory-lancedb-namespaced: failed to store capture: ${describeError(err)}`);
+              }
+            }
+          }
+        } else {
+          // Single-row fallback preserves per-row commit ordering (required by crash-window replay tests).
+          for (const [storeIndex, p] of toStore.entries()) {
+            try {
+              const c = await buildRowCandidate(p, storeIndex);
+              await db.store(c.row);
+              storedMemoryRows.push(c.row);
+              stored++;
+              if (opts.report) opts.report.stored = stored;
+              host.logger.info(`memory-lancedb-namespaced: stored memory [${c.category}|${itemOrigin(c.p.it)}] for agent=${agentId}`);
+            } catch (err) {
+              const settlement = await waitForTimeoutSettlement(err);
+              if (settlement.status === "rejected") {
+                host.logger.warn(`memory-lancedb-namespaced: late capture store settlement failed: ${String(settlement.error)}`);
+              }
+              if (isAbortError(err)) throw err;
+              storeFailed++;
+              host.logger.warn(`memory-lancedb-namespaced: failed to store capture: ${describeError(err)}`);
+            }
           }
         }
         releaseSources?.();

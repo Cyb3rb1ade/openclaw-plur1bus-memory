@@ -31,7 +31,7 @@ import { dedupeNeoLanesAgainstTexts, filterNeoItemsAgainstTexts, formatNeoRecall
 import { OPEN_THREADS_SHOWN_FILE, collectOpenThreads, formatOpenThreadsContext, normalizeTopic } from "../../lib/open-threads.js";
 import { OverlayGenerator } from "../../lib/overlay-generator.js";
 import { findBestPattern } from "../../lib/pattern-surface.js";
-import { addTraceDecision, addTraceStoreDecision, attachTraceToMemory, createRecallDecisionTrace } from "../../lib/recall-decision-trace.js";
+import { addTraceDecision, addTraceStoreDecision, attachTraceToMemory, createRecallDecisionTrace, getMemoryTrace } from "../../lib/recall-decision-trace.js";
 import { createRecallPhaseTimer } from "../../lib/recall-phase-timer.js";
 import { computeUseAssociative, createAutoRecallPolicy, normalizeMemorySessionKey, resolveSessionEchoCutoff } from "../../lib/recall-pipeline.js";
 import { cleanQueryForEmbedding, shortenAutoRecallQuery } from "../../lib/embedding-text.js";
@@ -423,13 +423,12 @@ export function createPromptContextAssembler(ctx) {
     }
     try {
       await db.init();
-      // Init additional read namespaces (skip write-db instance — already inited above)
-      const initializedReadDbs = [];
-      for (const entry of readDbs) {
+      // Init additional read namespaces in parallel (skip write-db instance — already inited above)
+      const initResults = await Promise.all(readDbs.map(async (entry) => {
         const initialized = entry.db === db ? true : await entry.db.init();
-        if (initialized !== false && entry.db.table) initializedReadDbs.push(entry);
-      }
-      readDbs = initializedReadDbs;
+        return initialized !== false && entry.db.table ? entry : null;
+      }));
+      readDbs = initResults.filter(Boolean);
       // v5.5.0 — Fast-Bernd IPC: merge pending voice turns + export state
       let voiceMessages = event.messages || [];
       if (hookCtx?.workspaceDir) {
@@ -610,6 +609,11 @@ export function createPromptContextAssembler(ctx) {
         // 7.21.2: Herkunftsgewichtung des Erinnerungsblocks (namespace-recall).
         contextPolicy,
       });
+      const rCfg = cfg.recall || {};
+      if (rCfg.scopeArm) _autoRecallBaseParams.scopeArm = rCfg.scopeArm;
+      if (rCfg.neighborExpansion) _autoRecallBaseParams.neighborExpansion = rCfg.neighborExpansion;
+      if (Number.isFinite(rCfg.temporalSoftBoost)) _autoRecallBaseParams.temporalSoftBoost = rCfg.temporalSoftBoost;
+      if (neoEnabled) _autoRecallBaseParams.neoStore = getNeoStore(hookCtx, event);
       const { canonical: canonicalHits, memories: ordered, trace: pipelineTrace, degraded: identityDegraded, fallback: recallFallback, contextCounts: memoryContextCounts, adaptiveWidth: adaptiveWidthResult } = await runMergedNamespaceRecall(
         readDbs,
         _autoRecallBaseParams,
@@ -666,7 +670,9 @@ export function createPromptContextAssembler(ctx) {
           memoryStrength: r.entry.memoryStrength ?? 1.0,
           graphSource: r.source,
           depth: r.depth,
-          relevanceScore: r.score,
+          relevanceScore: Number.isFinite(r.rerankScore) ? r.rerankScore : r.score,
+          groupTitle: r.entry.groupTitle || "",
+          sessionKey: r.entry.sessionKey || "",
           versionNumber: r.entry.versionNumber ?? 1,
           previousVersion: r.entry.previousVersion || "",
           supersededBy: r.entry.supersededBy || "",
@@ -794,30 +800,32 @@ export function createPromptContextAssembler(ctx) {
           host.logger.warn?.(`continuity-engine: overlay load failed: ${describeError(e)}`);
         }
         // Enrich loaded overlays with contradiction flags from persisted records.
-        try {
-          const detector = new ContradictionDetector({ workspaceDir: hookCtx.workspaceDir });
-          const allActive = await overlayStore.loadAllOverlays(targetIds, {
-            includeProvisional: false,
-            includeSuperseded: false,
-            includeDisabled: false,
-            maxAgeDays: overlayCfg.maxAgeDays ?? 30,
-          });
-          const activeIds = new Set(allActive.map((o) => o.id));
-          await detector.flagContradictoryOverlays(overlays, activeIds);
-          if (traceEnabled && trace) {
-            for (const ov of overlays) {
-              if (ov.contradiction) {
-                addTraceDecision(trace, {
-                  memoryId: ov.targetMemoryId || ov.id,
-                  action: "rejection",
-                  stage: "overlay-contradiction",
-                  reason: "contradiction_detected",
-                });
+        // Skip the second disk read when no target overlays were found.
+        if (overlays.length > 0) {
+          try {
+            const detector = new ContradictionDetector({ workspaceDir: hookCtx.workspaceDir });
+            const activeIds = new Set(
+              overlays
+                .filter((o) => o && o.status !== "provisional" && o.status !== "superseded" && o.status !== "disabled")
+                .map((o) => o.id)
+                .filter(Boolean),
+            );
+            await detector.flagContradictoryOverlays(overlays, activeIds);
+            if (traceEnabled && trace) {
+              for (const ov of overlays) {
+                if (ov.contradiction) {
+                  addTraceDecision(trace, {
+                    memoryId: ov.targetMemoryId || ov.id,
+                    action: "rejection",
+                    stage: "overlay-contradiction",
+                    reason: "contradiction_detected",
+                  });
+                }
               }
             }
+          } catch (e) {
+            host.logger.warn?.(`continuity-engine: contradiction enrichment failed: ${describeError(e)}`);
           }
-        } catch (e) {
-          host.logger.warn?.(`continuity-engine: contradiction enrichment failed: ${describeError(e)}`);
         }
         if (autoCreateOverlays && overlayGenerator && overlayStore) {
           const emotionalState = emotionalPool.get(agentId);
@@ -866,7 +874,7 @@ export function createPromptContextAssembler(ctx) {
       // K1-06: detect contradictory factual memories among recalled items.
       let memoryTextContradictions = [];
       const contraCfg = cfg?.continuityEngine?.contradictionDetection || {};
-      if (contraCfg.enabled !== false && hookCtx?.workspaceDir) {
+      if (contraCfg.enabled === true && hookCtx?.workspaceDir) {
         try {
           const memoryContradictionCallCfg = mergingEnabled ? withLlmCallContext(
             memoryTextContradictionLlmCfg,
@@ -1089,35 +1097,47 @@ export function createPromptContextAssembler(ctx) {
       }
 
       let promptItems = framedItems;
-      let promptSemanticLensItems = semanticLensItems;
-      if (semanticCompressionCfg.enabled !== false) {
-        const allPromptItems = [...framedItems, ...semanticLensItems];
-        const compressibleItems = allPromptItems.filter((item) => !item.keepFullText);
-        const tokenBudget = normalizeBoundedRecallInteger(
-          semanticCompressionCfg.tokenBudget,
-          240,
-          1,
-          1000,
-        );
-        const compressedSlots = compressMemorySlotsForPrompt(
-          compressibleItems.map((item) => ({
-            entry: {
-              id: item.id,
-              text: item.display || "",
-              summary: item.display || "",
-              category: item.category,
-              memoryClass: item.memoryClass,
-            },
-          })),
-          tokenBudget,
-        );
-        let compressedIndex = 0;
-        promptItems = allPromptItems.flatMap((item) => {
-          if (item.keepFullText) return [item];
-          const slot = compressedSlots[compressedIndex++];
-          return slot ? [{ ...item, display: slot }] : [];
-        });
-        promptSemanticLensItems = [];
+      const promptSemanticLensItems = semanticLensItems;
+      if (semanticCompressionCfg.enabled === true) {
+        const wordCountOf = (str) => String(str || "").trim().split(/\s+/).filter(Boolean).length;
+        const canCompressItem = (item) => !item.keepFullText
+          && item.category !== "canonical"
+          && item.excerpted !== true;
+        const compressibleItems = framedItems.filter(canCompressItem);
+        if (compressibleItems.length > 0) {
+          const tokenBudget = normalizeBoundedRecallInteger(
+            semanticCompressionCfg.tokenBudget,
+            240,
+            1,
+            1000,
+          );
+          const minSlotWords = Math.min(30, tokenBudget);
+          const compressedSlots = compressMemorySlotsForPrompt(
+            compressibleItems.map((item) => ({
+              entry: {
+                id: item.id,
+                text: item.display || "",
+                summary: item.display || "",
+                category: item.category,
+                memoryClass: item.memoryClass,
+              },
+            })),
+            tokenBudget,
+          );
+          let compressedIndex = 0;
+          promptItems = framedItems.flatMap((item) => {
+            if (!canCompressItem(item)) return [item];
+            const slot = compressedSlots[compressedIndex++];
+            if (!slot) return [];
+            if (tokenBudget >= 30 && wordCountOf(item.display) >= 30 && wordCountOf(slot) < minSlotWords) {
+              return [item];
+            }
+            const existingTrace = getMemoryTrace(item);
+            const updated = { ...item, display: slot };
+            if (existingTrace) attachTraceToMemory(updated, existingTrace);
+            return [updated];
+          });
+        }
       }
       const memoryDeferrals = [];
       const memoryFormatOptions = {
@@ -1144,14 +1164,17 @@ export function createPromptContextAssembler(ctx) {
         retrievalFallback: recallFallback || null,
         expandToolEnabled: recallCfg.expandTool?.enabled !== false,
         adaptiveWidth: adaptiveWidthResult || null,
+        chronologicalGrouping: recallCfg.chronologicalGrouping === true,
+        relativeFreshness: recallCfg.relativeFreshness === true,
       };
-      const capChars = cfg.recall?.globalInjectMaxChars ?? 17_000;
+      let capChars = cfg.recall?.globalInjectMaxChars ?? 17_000;
       if (adaptiveWidthResult?.widened === true) {
         const adaptiveCfg = normalizeAdaptiveWidthConfig(recallCfg.adaptiveWidth);
         memoryFormatOptions.maxTotalChars = Math.max(
           memoryFormatOptions.maxTotalChars,
-          Math.min(capChars, adaptiveCfg.maxExpandedChars),
+          adaptiveCfg.maxExpandedChars,
         );
+        capChars = Math.max(capChars, adaptiveCfg.maxExpandedChars);
       }
       const memoriesContext = formatRelevantMemoriesContext(promptItems, memoryFormatOptions);
       let personaDirective = null;
@@ -1360,8 +1383,8 @@ export function createPromptContextAssembler(ctx) {
         const wsKey = hookCtx?.workspaceDir || "default";
         // Capture previous activity before recording the current turn
         const previousUserTurnAt = await getLastActivity(agentId, wsKey, hookCtx?.workspaceDir);
-        // Inject time context BEFORE recording activity
-        timeContext = await formatTimeContext(agentId, wsKey, hookCtx?.workspaceDir, lang);
+        // Inject time context BEFORE recording activity (pass pre-read timestamp to avoid redundant disk parses)
+        timeContext = await formatTimeContext(agentId, wsKey, hookCtx?.workspaceDir, lang, { lastActivityAt: previousUserTurnAt });
         if (temporalContextEnabled) {
           temporalContinuityContext = await formatTemporalContinuityContext(
             agentId,
@@ -1507,23 +1530,65 @@ export function createPromptContextAssembler(ctx) {
           });
           const supplementalItems = extend(promptItems);
           const supplementalLens = extend(promptSemanticLensItems);
-          const text = formatRelevantMemoriesContext(supplementalItems, {
+          const renderSupplement = (itemsToRender) => formatRelevantMemoriesContext(itemsToRender, {
             ...memoryFormatOptions,
             semanticLensMemories: supplementalLens,
             externalVisibleIds: reactivated,
             onTruncate: null,
           });
-          const kept = collectRenderedMemoryIds(text, [...supplementalItems, ...supplementalLens]);
-          if (![...rendered, ...insertedIds].every(id => kept.has(id))
-            || ![...replacements.values()].every(({ id }) => kept.has(id) || reactivated.has(id))
-            || ![...conflicts.values()].every(({ id }) => kept.has(id) || reactivated.has(id))) return;
           const index = value.blocks.findIndex(block => block.name === "memories");
-          const proposed = [...value.blocks];
-          proposed[index] = contextBlock("memories", memoryContextFor(text)
-            + value.blocks[index].text.slice(fullMemoriesContext.length), true);
-          if (planGlobalInjectBudget({ blocks: proposed, maxChars: capChars }).deferrals.length
-            || callerSignal.aborted || performance.now() - started >= deadlineMs) return;
-          value.blocks[index] = proposed[index];
+          const suffix = value.blocks[index].text.slice(fullMemoriesContext.length);
+          const fitsBudget = (candidateText, candidateItems) => {
+            const kept = collectRenderedMemoryIds(candidateText, [...candidateItems, ...supplementalLens]);
+            const replacementsVisible = [...replacements.values()].every(({ id }) => kept.has(id) || reactivated.has(id));
+            const conflictsVisible = [...conflicts.values()].every(({ id }) => kept.has(id) || reactivated.has(id));
+            const insertedVisible = insertedIds.every(id => kept.has(id));
+            if (!replacementsVisible || !conflictsVisible || !insertedVisible) return null;
+            const proposed = [...value.blocks];
+            proposed[index] = contextBlock("memories", memoryContextFor(candidateText) + suffix, true);
+            if (planGlobalInjectBudget({ blocks: proposed, maxChars: capChars }).deferrals.length) return null;
+            return { proposed, kept };
+          };
+
+          let candidateItems = supplementalItems;
+          let text = renderSupplement(candidateItems);
+          let accepted = fitsBudget(text, candidateItems);
+
+          // Budget protection: if an ERSETZT replacement ran out of room, first trim the
+          // superseded older record(s) to a compact stub, then drop lowest-ranked tail records
+          // rather than silently discarding the authoritative replacement.
+          if (!accepted && replacements.size > 0) {
+            const protectedIds = new Set([
+              ...insertedIds,
+              ...[...replacements.values()].map(r => r.id),
+              ...[...conflicts.keys()],
+              ...[...conflicts.values()].map(c => c.id),
+            ]);
+            // Step 1: compact superseded older items first
+            candidateItems = candidateItems.map(item => {
+              if (!replacements.has(item.id)) return item;
+              return { ...item, keepFullText: false, displayMaxChars: 180 };
+            });
+            text = renderSupplement(candidateItems);
+            accepted = fitsBudget(text, candidateItems);
+            // Step 2: if still over budget, displace lowest-ranked unprotected tail items
+            while (!accepted) {
+              let dropIdx = -1;
+              for (let i = candidateItems.length - 1; i >= 0; i--) {
+                if (!protectedIds.has(candidateItems[i].id) && !replacements.has(candidateItems[i].id)) {
+                  dropIdx = i;
+                  break;
+                }
+              }
+              if (dropIdx < 0) break;
+              candidateItems = [...candidateItems.slice(0, dropIdx), ...candidateItems.slice(dropIdx + 1)];
+              text = renderSupplement(candidateItems);
+              accepted = fitsBudget(text, candidateItems);
+            }
+          }
+
+          if (!accepted || callerSignal.aborted || performance.now() - started >= deadlineMs) return;
+          value.blocks[index] = accepted.proposed[index];
           recordRenderedSupersession(baseDbPath, agentId, {
             marked: new Set([...replacements.keys(), ...conflicts.keys()]).size,
             inserted: insertedIds.length,

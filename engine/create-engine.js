@@ -1574,6 +1574,7 @@ export function createEngine(host, config, testOptions = {}) {
       }))
     : new OpenAIEmbeddingProvider({
         ...normalizedEmbeddingCfg,
+        ...(embeddingCfg.encodingFormat ? { encodingFormat: embeddingCfg.encodingFormat } : {}),
         apiKey: normalizedEmbeddingCfg.apiKey,
         apiKeyEnv: normalizedEmbeddingCfg.apiKeyEnv,
         credentialResolver,
