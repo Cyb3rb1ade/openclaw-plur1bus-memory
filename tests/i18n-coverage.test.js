@@ -13,12 +13,15 @@ import assert from "node:assert";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { dictionary } from "../lib/i18n-dictionary.js";
+import { createTranslator } from "../dist/control-ui/jev-key/i18n.js";
 
 const SRC_DIRS = ["lib", "."];
 const SRC_EXTS = new Set([".js"]);
 const EXCLUDE_FILES = new Set(["i18n-dictionary.js"]);
 // Test files may intentionally reference non-existent keys (fallback tests).
-const EXCLUDE_DIRS = new Set(["tests"]);
+// Browser-only Control UI SPA modules under dist/ use their own EN/DE catalog
+// (`dist/control-ui/jev-key/i18n.js`), verified in the second test below.
+const EXCLUDE_DIRS = new Set(["tests", "dist"]);
 // Deliberately missing keys used in fallback-behaviour tests.
 const ALLOWED_MISSING_KEYS = new Set(["nonexistent.key.12345"]);
 
@@ -91,6 +94,32 @@ describe("i18n coverage guard", () => {
         .map((m) => `  - "${m.key}" used in: ${m.files.join(", ")}`)
         .join("\n");
       assert.fail(`Missing dictionary keys (no en.default):\n${report}`);
+    }
+  });
+
+  it("every Control UI SPA t() key exists in dist/control-ui/jev-key/i18n.js (EN & DE)", () => {
+    const spaDir = "dist/control-ui/jev-key";
+    const files = readdirSync(spaDir)
+      .filter((entry) => entry.endsWith(".js") && entry !== "i18n.js")
+      .map((entry) => join(spaDir, entry));
+
+    const en = createTranslator("en").t;
+    const de = createTranslator("de").t;
+    const missing = [];
+
+    for (const path of files) {
+      const source = readFileSync(path, "utf8");
+      for (const key of extractTKeys(source)) {
+        if (en(key) === key) missing.push({ lang: "en", key, path });
+        if (de(key) === key) missing.push({ lang: "de", key, path });
+      }
+    }
+
+    if (missing.length > 0) {
+      const report = missing
+        .map((m) => `  - [${m.lang}] "${m.key}" used in: ${m.path}`)
+        .join("\n");
+      assert.fail(`Missing Control UI SPA i18n keys:\n${report}`);
     }
   });
 });
