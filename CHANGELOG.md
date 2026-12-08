@@ -7,6 +7,20 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.25.1] — 2026-12-08
+
+### Hinzugefügt
+
+- **Vollständige deutsche Übersetzung der nativen OpenClaw-2026.12-SPA (`dist/control-ui/jev-key/catalog-de.js`).** Alle 34 Feature-Cards, alle 205 Schalter-Labels und Hilfetexte, Einheiten, Enum-Optionen, Speichermodi, Reranker- und Embedding-Profile, 21 LLM-Hintergrundaufgaben, Agenten-Temperamente, Zugangsdaten-Status, Gateway-Signale und alle 56 RPC-Toast-Meldungen erscheinen auf Deutsch ohne englische Textreste. Die Desktop-Sidebar ist auf `258px` verbreitert, sodass `Übersicht & Gesundheit` neben Zähler-Badges nicht mehr abgeschnitten wird.
+
+### Geändert
+
+- **Alle 29 regulären PLUR1BUS-Features und 5 `v7.24.0`-Schalter standardmäßig aktiv.** `engine/config/engine-config.schema.json`, `openclaw.plugin.json`, `lib/feature-definitions.js`, `lib/dashboard-settings.js` und `recommendedProfile()` in `lib/setup/feature-profiles.js` setzen `merging.enabled`, `dailyConsolidation.enabled`, `skillMiner.enabled`, `obsidianBridge.enabled`, `reranker.enabled`, `emotion.t3.enabled`, `schicht15.enabled`, `recall.decisionTrace.enabled`, `recall.semanticCompression.enabled`, `conversationReactivationRecall.enabled`, `obsidianBridge.morningReview.enabled`, `obsidianBridge.eveningReview.enabled` sowie `recall.scopeArm.enabled`, `recall.neighborExpansion.enabled`, `recall.chronologicalGrouping`, `recall.relativeFreshness` und `embedding.cleanText.contextual` auf Default `true`. Der Legacy-Sidecar-Schalter `dreaming.enabled` bleibt `false`; sämtliche Sicherheits-Gates (`merging.autoApply: false`, `obsidianBridge.dryRun: true`, `requireVaultPathConfirmation: true`, `morningReview`/`eveningReview` `status: "pending_setup"`, `emotion.t3.onlyWhenProviderAvailable: true`, `fallbackOnError: true`) bleiben unverändert bestehen.
+
+### Korrigiert
+
+- **Boot-Warnungen, Kontext-Einbettung und Selftest-Isolation.** `detectPendingFeatures()` prüft `rawPluginConfig`, damit standardmäßig aktive, aber noch nicht konfigurierte Obsidian- oder Review-Funktionen keine unnötigen Boot-Warnungen auslösen. `resolveEmbeddingCleanTextConfig()` unterdrückt `contextual`, wenn `embedding.cleanText.enabled` explizit `false` ist. `lib/selftest/selftest-host.js` schaltet `dailyConsolidation`, `schicht15` und `emotion.t3` im Selftest explizit ab.
+
 ## [7.25.0] — 2026-12-08
 
 ### Hinzugefügt
