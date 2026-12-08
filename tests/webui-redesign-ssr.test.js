@@ -533,4 +533,216 @@ describe("2026 WebUI Redesign: SSR bug fixes and visual workspace", () => {
     listeners.message({ source: parent, origin: "http://127.0.0.1:18789", data: { type: "plur1bus-jev-key-result", requestId, code: "jev_key_saved" } });
     assert.deepEqual(navigation, [`${CONTROL_UI_PATH}?tab=features&q=recall&result=jev_key_saved`]);
   });
+
+  it("Phase 3: renders all 5 pure inline SVG charts and ? help popovers in both writable and zero-JS read-only modes without title attributes", async () => {
+    const projection = buildControlPlaneProjection({
+      config: resolveEffectiveConfig({ gc: { maxMemoryCount: 40000, maxDbSizeMb: 2048 } }),
+      capabilities: { reranker: true },
+      providers: {
+        embedding: { provider: "local-transformers", model: "jinaai/jina-embeddings-v5-text-nano-retrieval", dimensions: 768 },
+        reranker: { provider: "local-transformers", model: "jinaai/jina-reranker-v2-base-multilingual" },
+      },
+      health: {
+        status: "ready",
+        observedAt: 10_000,
+        namespaces: [],
+        cards: {
+          byAgent: [{ id: "main", cards: 32000 }, { id: "bernhardine", cards: 8500 }],
+          byWorkspace: [],
+          byUser: [],
+          byPrimaryAgent: [{ id: "main", cards: 32000 }],
+        },
+        storage: { bytes: 512, complete: true },
+        lastError: null,
+      },
+      gcReport: {
+        runs: 2,
+        lastRun: {
+          at: 9_000,
+          totalArchived: 4,
+          totalSkipped: 0,
+          agents: [
+            { agentId: "main", memoryCount: 32000, dbSizeMb: 610.5, archived: 4, ok: true },
+            { agentId: "bernhardine", memoryCount: 8500, dbSizeMb: 180.2, archived: 0, ok: true },
+          ],
+        },
+      },
+    });
+    projection.supersessionRecall = {
+      total: { recalls: 20, avgMs: 42.5, maxMs: 90, timeouts: 1, timeoutRate: 0.05, marked: 3, plannedMarked: 4, inserted: 1, plannedInserted: 2 },
+      byAgent: [{
+        agentId: "main",
+        recalls: 20,
+        avgMs: 42.5,
+        maxMs: 90,
+        timeouts: 1,
+        timeoutRate: 0.05,
+        marked: 3,
+        plannedMarked: 4,
+        inserted: 1,
+        plannedInserted: 2,
+        backfill: { checkedRows: 50, eligibleRows: 100, enabled: true, callsToday: 12, cursorAt: 10_000, done: false, openFailures: 0, finalFailures: 0 },
+      }],
+    };
+
+    // 1. Read-only mode: all 5 inline SVGs + ? help popovers render cleanly with ZERO script, ZERO form, ZERO live refresh bar, ZERO title=
+    const roHandler = createControlUiHttpHandler({ getProjection: async () => projection, now: () => 12_000 });
+    const roRes = collectingResponse();
+    await roHandler({ method: "GET", url: CONTROL_UI_PATH, headers: { host: "127.0.0.1:18789" } }, roRes);
+    const roHtml = roRes.body;
+    assert.match(roRes.getHeader("content-security-policy"), /default-src 'none'/);
+    assert.doesNotMatch(roHtml, /<script|<form|fetch\s*\(/i);
+    assert.doesNotMatch(roHtml, /plur1bus-refresh-select/);
+    assert.doesNotMatch(roHtml, /title="/, "no SVG chart or ? help tip may emit a title attribute");
+    assert.match(roHtml, /class="viz-svg viz-pipeline"/);
+    assert.match(roHtml, /class="viz-svg viz-donut"/);
+    assert.match(roHtml, /id="viz-partitions-title"/);
+    assert.match(roHtml, /class="viz-svg viz-gauge"/);
+    assert.match(roHtml, /class="viz-sup-wrap"/);
+    assert.match(roHtml, /class="help-tip" tabindex="0" role="note"/);
+    assert.match(roHtml, /class="help-popover"/);
+    assert.match(roHtml, /class="help-effect"/);
+    assert.match(roHtml, /data-jump-card="capture"/);
+    assert.match(roHtml, /data-jump-card="emotion-t3"/);
+    assert.match(roHtml, /id="feature-card-emotion-t3"/);
+    assert.doesNotMatch(roHtml, /Emotion unknown/);
+    assert.doesNotMatch(roHtml, /Recall &amp; Lexic…/);
+    assert.match(roHtml, /Recall \+ FTS/);
+    assert.match(roHtml, /data-jump-feature-state="enabled"/);
+    assert.match(roHtml, /data-filter-partition="main"/);
+
+    // 2. Writable mode: emits live auto-refresh selector, partition sort button, clickable chart attributes, and ? help popovers
+    const rwHandler = createControlUiHttpHandler({
+      getProjection: async () => projection,
+      now: () => 12_000,
+      write: { mode: "all", tokens: createFormTokenStore(), applyAction: async () => ({ ok: true, code: "setting_saved" }) },
+    });
+    const rwRes = collectingResponse();
+    await rwHandler({ method: "GET", url: CONTROL_UI_PATH, headers: { host: "127.0.0.1:18789" } }, rwRes);
+    const rwHtml = rwRes.body;
+    assert.match(rwHtml, /id="plur1bus-refresh-select"/);
+    assert.match(rwHtml, /<option value="5">5s<\/option><option value="15">15s<\/option><option value="30">30s<\/option><option value="off">Off<\/option>/);
+    assert.match(rwHtml, /data-partition-sort="cards-desc"/);
+    assert.match(rwHtml, /id="feature-card-capture"/);
+
+    // 3. Minimal credentials-only render STILL has zero title= attributes despite KPI/charts/help tips
+    const credHandler = createControlUiHttpHandler({
+      getProjection: async () => ({ schemaVersion: 2, credentials: { embedding: { status: "configured", source: "store" } } }),
+    });
+    const credRes = collectingResponse();
+    await credHandler({ method: "GET", url: CONTROL_UI_PATH }, credRes);
+    assert.doesNotMatch(credRes.body, /title="/, "credentials-only render stays 100% free of title attributes");
+  });
+
+  it("Phase 3: client script supports selectable live auto-refresh with sessionStorage persistence, dirty guard, and ? popover tap/Escape toggle", async () => {
+    const handler = createControlUiHttpHandler({
+      getProjection: async () => buildControlPlaneProjection({ config: resolveEffectiveConfig({}) }),
+      write: { mode: "all", tokens: createFormTokenStore(), applyAction: async () => ({ ok: true, code: "setting_saved" }) },
+    });
+    const res = collectingResponse();
+    await handler({ method: "GET", url: CONTROL_UI_PATH, headers: { host: "127.0.0.1:18789" } }, res);
+    const scriptSrc = res.body.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)?.[1];
+    assert.ok(scriptSrc);
+
+    const store = new Map();
+    const docListeners = {};
+    const intervals = [];
+    const cleared = [];
+    const navigation = [];
+    const refreshListeners = {};
+    const dotClasses = new Set(["is-paused"]);
+    const refreshSelect = {
+      id: "plur1bus-refresh-select",
+      value: "auto",
+      addEventListener: (ev, fn) => { refreshListeners[ev] = fn; },
+    };
+    const liveDot = {
+      classList: { toggle: (cls, force) => { if (force) dotClasses.add(cls); else dotClasses.delete(cls); } },
+    };
+    const liveElapsed = { textContent: "Updated just now" };
+    const tipClasses = new Set();
+    const tipListeners = {};
+    const helpTip = {
+      classList: {
+        contains: (c) => tipClasses.has(c),
+        add: (c) => tipClasses.add(c),
+        remove: (c) => tipClasses.delete(c),
+        toggle: (c, f) => { if (f) tipClasses.add(c); else tipClasses.delete(c); },
+      },
+      querySelector: () => null,
+      addEventListener: (ev, fn) => { tipListeners[ev] = fn; },
+    };
+
+    const doc = {
+      hidden: false,
+      activeElement: refreshSelect,
+      documentElement: { setAttribute() {}, style: { setProperty() {} } },
+      addEventListener: (ev, fn) => { (docListeners[ev] ||= []).push(fn); },
+      getElementById: (id) => (
+        id === "plur1bus-refresh-select" ? refreshSelect
+          : id === "plur1bus-live-dot" ? liveDot
+            : id === "plur1bus-live-elapsed" ? liveElapsed
+              : null
+      ),
+      querySelector: () => null,
+      querySelectorAll: (sel) => (sel === ".help-tip" ? [helpTip] : []),
+    };
+
+    runInNewContext(scriptSrc, {
+      document: doc,
+      window: {
+        innerWidth: 1440,
+        parent: null,
+        location: { origin: "http://127.0.0.1:18789", search: "?tab=overview", hash: "", replace: (url) => navigation.push(url) },
+        addEventListener() {},
+      },
+      sessionStorage: {
+        getItem: (k) => store.get(k) ?? null,
+        setItem: (k, v) => store.set(k, String(v)),
+        removeItem: (k) => store.delete(k),
+      },
+      URLSearchParams,
+      FormData: class { *[Symbol.iterator]() {} },
+      fetch: async () => {},
+      console,
+      Date,
+      setTimeout: () => 1,
+      clearTimeout() {},
+      setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
+      clearInterval: (id) => { cleared.push(id); },
+    });
+
+    // Switch live refresh from auto -> 5s
+    refreshSelect.value = "5";
+    refreshListeners.change();
+    assert.equal(store.get("plur1bus:refreshMode"), "5");
+    assert.equal(dotClasses.has("is-paused"), false);
+    const fiveSec = intervals.find((entry) => entry.ms === 5000);
+    assert.ok(fiveSec, "must schedule a 5000ms interval");
+
+    // Firing while focused on #plur1bus-refresh-select still refreshes cleanly
+    fiveSec.fn();
+    assert.deepEqual(navigation, [`${CONTROL_UI_PATH}?tab=overview`]);
+
+    // Changing refresh select must NOT mark form dirty, whereas editing another input MUST pause refresh
+    docListeners.input.forEach((fn) => fn({ target: { tagName: "SELECT", id: "plur1bus-refresh-select" } }));
+    fiveSec.fn();
+    assert.equal(navigation.length, 2);
+    docListeners.input.forEach((fn) => fn({ target: { tagName: "INPUT", type: "number", id: "setting-x" } }));
+    fiveSec.fn();
+    assert.equal(navigation.length, 2, "dirty form pauses auto-refresh");
+
+    // Switching to Off clears timer and pauses indicator
+    refreshSelect.value = "off";
+    refreshListeners.change();
+    assert.equal(store.get("plur1bus:refreshMode"), "off");
+    assert.equal(dotClasses.has("is-paused"), true);
+    assert.ok(cleared.length >= 1);
+
+    // ? help popover opens on click and closes on Escape
+    tipListeners.click({ preventDefault() {}, stopPropagation() {} });
+    assert.equal(tipClasses.has("is-open"), true);
+    docListeners.keydown.forEach((fn) => fn({ key: "Escape" }));
+    assert.equal(tipClasses.has("is-open"), false);
+  });
 });

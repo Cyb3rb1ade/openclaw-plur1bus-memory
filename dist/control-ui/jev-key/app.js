@@ -17,6 +17,7 @@ import {
   renderBadge,
   renderEmbeddingsView,
   renderFeaturesView,
+  renderHelpTip,
   renderModelsView,
   renderOverviewView,
   renderRemindersView,
@@ -29,6 +30,65 @@ const ACTIVE_POLL_MS = 3_000;
 const IDLE_POLL_MS = 20_000;
 const TOAST_TTL_MS = 6_500;
 const RELOAD_STALE_MS = 90_000;
+const MAX_TELEMETRY_SAMPLES = 24;
+const CADENCE_STORAGE_KEY = "plur1bus:liveCadence";
+export const LIVE_CADENCE_OPTIONS = Object.freeze(["auto", "3000", "10000", "30000", "paused"]);
+
+/**
+ * Compute next poll interval in milliseconds for the user's selected cadence.
+ * Returns `null` when live auto-reload is paused.
+ */
+export function resolvePollDelayMs(cadence, status, controlUi) {
+  if (cadence === "paused") return null;
+  if (cadence === "3000") return 3_000;
+  if (cadence === "10000") return 10_000;
+  if (cadence === "30000") return 30_000;
+  return isLiveActivityActive(status, controlUi) ? ACTIVE_POLL_MS : IDLE_POLL_MS;
+}
+
+function readSavedCadence(win) {
+  try {
+    const raw = win?.sessionStorage?.getItem?.(CADENCE_STORAGE_KEY);
+    return LIVE_CADENCE_OPTIONS.includes(raw) ? raw : "auto";
+  } catch {
+    return "auto";
+  }
+}
+
+function saveCadence(win, cadence) {
+  try {
+    win?.sessionStorage?.setItem?.(CADENCE_STORAGE_KEY, cadence);
+  } catch {
+    // Storage may be unavailable in restricted contexts.
+  }
+}
+
+function recordTelemetrySample(list, snapshot) {
+  if (!snapshot?.status) return list;
+  const byAgent = Array.isArray(snapshot.status.memoryHealth?.cards?.byAgent)
+    ? snapshot.status.memoryHealth.cards.byAgent
+    : [];
+  const totalCards = byAgent.reduce((sum, e) => sum + (Number.isSafeInteger(e?.cards) ? e.cards : 0), 0);
+  const runningFeatures = (Array.isArray(snapshot.featureCards) ? snapshot.featureCards : [])
+    .filter((c) => c.effective === true).length;
+  const pendingCount = Array.isArray(snapshot.pendingIds) ? snapshot.pendingIds.length : 0;
+  const watch = snapshot.status.healthWatch || {};
+  const llmFail = (Array.isArray(watch.llm?.failures) ? watch.llm.failures : []).reduce((s, r) => s + (Number(r.count) || 0), 0);
+  const gwSig = (Array.isArray(watch.gateway?.signals) ? watch.gateway.signals : []).reduce((s, r) => s + (Number(r.count) || 0), 0);
+  const next = [
+    ...list,
+    { ts: Date.now(), totalCards, runningFeatures, pendingCount, signalsCount: llmFail + gwSig },
+  ];
+  return next.length > MAX_TELEMETRY_SAMPLES ? next.slice(-MAX_TELEMETRY_SAMPLES) : next;
+}
+
+function formatElapsedLabel(lastFetchedAt, nowMs, t) {
+  if (!lastFetchedAt) return t("liveStatusFetching");
+  const sec = Math.max(0, Math.floor((nowMs - lastFetchedAt) / 1000));
+  if (sec < 3) return t("liveUpdatedJustNow");
+  if (sec < 60) return t("liveUpdatedSec", { s: sec });
+  return t("liveUpdatedMin", { m: Math.floor(sec / 60) });
+}
 
 const NAV_ITEMS = Object.freeze([
   { id: "overview", labelKey: "navOverview" },
@@ -293,10 +353,12 @@ export function mountPlur1busApp(container, initialContext = {}) {
   let host = ctx?.host || null;
   let disposed = false;
   let pollTimer = null;
+  let elapsedTimer = null;
   let fetchInFlight = null;
   let nextToastId = 1;
   const toastTimers = new Map();
   let unsubscribeHost = null;
+  let liveElapsedNode = null;
 
   const releaseStyles = injectNativeStyles(doc);
   const root = el(doc, "div", { className: "plur1bus-app", tabindex: "-1" });
@@ -315,12 +377,16 @@ export function mountPlur1busApp(container, initialContext = {}) {
     refreshing: false,
     error: null,
     lastFetchedAt: 0,
+    liveCadence: readSavedCadence(win),
+    telemetry: [],
     snapshot: normalizeStatusPayload(null),
     // UI state preserved across refreshes
     partitionTab: "agents",
     partitionQuery: "",
     partitionHideZero: false,
     partitionSort: "cards",
+    partitionSortDir: "desc",
+    partitionChartMetric: "cards",
     featureCategory: "all",
     featureFilter: "all",
     featureQuery: typeof ctx?.props?.q === "string" ? ctx.props.q : "",
@@ -419,6 +485,9 @@ export function mountPlur1busApp(container, initialContext = {}) {
   function isUserEditing() {
     const active = doc.activeElement;
     if (!active || !root.contains(active)) return false;
+    if (typeof active.getAttribute === "function" && active.getAttribute("data-live-cadence") === "true") {
+      return false;
+    }
     const tag = String(active.tagName || "").toUpperCase();
     return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
   }
@@ -433,8 +502,8 @@ export function mountPlur1busApp(container, initialContext = {}) {
   function schedulePoll() {
     clearPollTimer();
     if (disposed || ctx?.signal?.aborted || host?.signal?.aborted) return;
-    const live = isLiveActivityActive(state.snapshot.status, state.snapshot.controlUi);
-    const delay = live ? ACTIVE_POLL_MS : IDLE_POLL_MS;
+    const delay = resolvePollDelayMs(state.liveCadence, state.snapshot.status, state.snapshot.controlUi);
+    if (delay === null) return;
     pollTimer = setTimeout(() => {
       pollTimer = null;
       if (disposed) return;
@@ -445,6 +514,16 @@ export function mountPlur1busApp(container, initialContext = {}) {
       fetchStatus({ silent: true });
     }, delay);
     pollTimer?.unref?.();
+  }
+
+  function startElapsedTicker() {
+    if (elapsedTimer) clearInterval(elapsedTimer);
+    elapsedTimer = setInterval(() => {
+      if (disposed || !liveElapsedNode || !state.lastFetchedAt) return;
+      const { t } = createTranslator(effectiveLang());
+      liveElapsedNode.textContent = formatElapsedLabel(state.lastFetchedAt, Date.now(), t);
+    }, 1000);
+    elapsedTimer?.unref?.();
   }
 
   async function fetchStatus({ silent = false } = {}) {
@@ -466,6 +545,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
         const res = await host.request("plur1bus.control.status", {});
         if (disposed) return null;
         state.snapshot = normalizeStatusPayload(res);
+        state.telemetry = recordTelemetrySample(state.telemetry, state.snapshot);
         state.error = state.snapshot.status ? null : "Invalid PLUR1BUS control status response.";
         state.lastFetchedAt = Date.now();
         state.loading = false;
@@ -566,6 +646,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
     state.tab = tabId;
     if (typeof opts.q === "string") state.featureQuery = opts.q;
     if (typeof opts.cat === "string") state.featureCategory = opts.cat;
+    if (typeof opts.filter === "string") state.featureFilter = opts.filter;
     if (typeof opts.agent === "string") state.selectedAgent = opts.agent;
     if (typeof opts.skillsTab === "string") state.skillsTab = opts.skillsTab;
     if (typeof opts.skillsQuery === "string") state.skillsQuery = opts.skillsQuery;
@@ -808,7 +889,10 @@ export function mountPlur1busApp(container, initialContext = {}) {
       },
         el(doc, "div", { className: "pb-banner-row" },
           el(doc, "div", null,
-            el(doc, "strong", { text: heading }),
+            el(doc, "div", { className: "pb-title-with-help" },
+              el(doc, "strong", { text: heading }),
+              renderHelpTip(doc, { label: heading, body: t("helpPendingBar"), effect: t("effectReload"), t }),
+            ),
             el(doc, "div", { className: "pb-muted", text: detail }),
           ),
           el(doc, "button", {
@@ -897,18 +981,57 @@ export function mountPlur1busApp(container, initialContext = {}) {
       ),
     );
 
-    // Topbar
+    // Topbar with Live Auto-Reload Control Bar
     const activeNav = NAV_ITEMS.find((n) => n.id === state.tab) || NAV_ITEMS[0];
+    const dotClass = state.refreshing
+      ? "pb-live-dot is-fetching"
+      : (state.liveCadence === "paused" || !gates.connected)
+        ? "pb-live-dot is-paused"
+        : "pb-live-dot";
+    const cadenceOptions = [
+      ["auto", t("liveAuto")],
+      ["3000", t("live3s")],
+      ["10000", t("live10s")],
+      ["30000", t("live30s")],
+      ["paused", t("livePaused")],
+    ];
+    const cadenceSelect = el(doc, "select", {
+      className: "pb-live-select",
+      "data-live-cadence": "true",
+      "aria-label": t("liveCadenceLabel"),
+      onChange: (e) => {
+        const nextVal = LIVE_CADENCE_OPTIONS.includes(e.target.value) ? e.target.value : "auto";
+        state.liveCadence = nextVal;
+        saveCadence(win, nextVal);
+        schedulePoll();
+        render();
+      },
+    }, cadenceOptions.map(([val, label]) => el(doc, "option", {
+      value: val,
+      selected: state.liveCadence === val,
+      text: label,
+    })));
+    liveElapsedNode = el(doc, "span", {
+      className: "pb-live-elapsed",
+      "data-live-elapsed": "true",
+      text: state.liveCadence === "paused"
+        ? t("liveStatusPaused")
+        : formatElapsedLabel(state.lastFetchedAt, nowMs, t),
+    });
+    const liveBar = el(doc, "div", { className: "pb-live-bar", "data-live-bar": "true" },
+      el(doc, "span", { className: dotClass, "aria-hidden": "true" }),
+      cadenceSelect,
+      liveElapsedNode,
+      renderHelpTip(doc, { label: t("liveCadenceLabel"), body: t("helpLiveBar"), effect: t("effectReadOnly"), align: "right", t }),
+    );
+
     const topbar = el(doc, "header", { className: "pb-topbar" },
       el(doc, "div", { className: "pb-topbar-left" },
         el(doc, "h2", { className: "pb-page-title", text: t(activeNav.labelKey) }),
-        liveActive
-          ? renderBadge(doc, "running", lang, t("liveUpdating"))
-          : state.lastFetchedAt
-            ? el(doc, "span", { className: "pb-muted pb-num", style: { fontSize: "12px" }, text: t("lastUpdated", { age: formatRelativeAge(state.lastFetchedAt, nowMs, lang) }) })
-            : null,
+        liveActive ? renderBadge(doc, "running", lang, t("liveStatusLive")) : null,
       ),
       el(doc, "div", { className: "pb-topbar-right" },
+        liveBar,
         el(doc, "button", {
           type: "button",
           className: "pb-cmdk-trigger",
@@ -976,6 +1099,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
         canWriteAll: gates.canWriteAll,
         canWriteReranker: gates.canWriteReranker,
         busyKeys: state.busyKeys,
+        telemetry: state.telemetry,
         runAction,
         confirmAction,
         navigateTab,
@@ -1066,6 +1190,10 @@ export function mountPlur1busApp(container, initialContext = {}) {
     if (disposed) return;
     disposed = true;
     clearPollTimer();
+    if (elapsedTimer) {
+      clearInterval(elapsedTimer);
+      elapsedTimer = null;
+    }
     for (const timer of toastTimers.values()) clearTimeout(timer);
     toastTimers.clear();
     doc.removeEventListener("keydown", onKeyDown);
@@ -1093,6 +1221,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
   }
 
   render();
+  startElapsedTicker();
   fetchStatus({ silent: false });
 
   return {

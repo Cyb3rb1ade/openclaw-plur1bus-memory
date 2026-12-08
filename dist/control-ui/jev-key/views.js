@@ -2,7 +2,7 @@
  * dist/control-ui/jev-key/views.js
  *
  * Pure DOM view renderers & 2026 UI primitives for the native PLUR1BUS SPA.
- * 100% XSS-safe (textContent / DOM APIs only; zero untrusted innerHTML).
+ * 100% XSS-safe (textContent and DOM APIs only; zero raw HTML parsing).
  */
 
 import {
@@ -12,6 +12,14 @@ import {
   formatRelativeAge,
   statusLabel,
 } from "./i18n.js";
+import {
+  renderCapacityGauges,
+  renderFeatureDonut,
+  renderPartitionBarChart,
+  renderPipelineDiagram,
+  renderSparkline,
+  renderSupersessionChart,
+} from "./charts.js";
 
 export const VIEW_IDS = Object.freeze([
   "overview",
@@ -166,6 +174,97 @@ export function badgeTone(state) {
 export function renderBadge(doc, state, lang, labelOverride = "") {
   const text = labelOverride || statusLabel(state, lang);
   return el(doc, "span", { className: `pb-badge ${badgeTone(state)}`, text });
+}
+
+/**
+ * Accessible `?` Help/Info trigger + XSS-safe hover/focus/click popover.
+ * Auto-clamps left/right alignment against the viewport edge and closes cleanly
+ * on Escape or outside click.
+ */
+export function renderHelpTip(doc, { label = "", body = "", effect = "", align = "left", t } = {}) {
+  if (!body && !effect) return null;
+  const aria = typeof t === "function" ? t("helpLabel", { topic: label || "Info" }) : `Info: ${label || "Info"}`;
+  const effectPrefix = typeof t === "function" ? t("helpEffectPrefix") : "Effect";
+
+  const popover = el(doc, "div", { className: "pb-help-popover", role: "tooltip" },
+    label ? el(doc, "div", { className: "pb-help-title", text: label }) : null,
+    body ? el(doc, "div", { className: "pb-help-body", text: body }) : null,
+    effect ? el(doc, "div", { className: "pb-help-effect", text: `${effectPrefix}: ${effect}` }) : null,
+  );
+
+  const btn = el(doc, "button", {
+    type: "button",
+    className: "pb-help-tip",
+    "aria-label": aria,
+    "aria-expanded": "false",
+    "aria-haspopup": "dialog",
+    "data-help-tip": label || "info",
+    text: "?",
+  });
+
+  const wrap = el(doc, "span", {
+    className: `pb-help-wrap${align === "right" ? " is-align-right" : ""}`,
+  }, btn, popover);
+
+  const clampEdge = () => {
+    if (align === "right") return;
+    const winW = doc?.defaultView?.innerWidth || 0;
+    const rect = typeof wrap.getBoundingClientRect === "function" ? wrap.getBoundingClientRect() : null;
+    if (rect && winW > 0) {
+      wrap.classList.toggle("is-align-right", rect.left + 300 > winW);
+    }
+  };
+
+  let cleanupDoc = null;
+  const close = () => {
+    wrap.classList.remove("is-open");
+    btn.setAttribute("aria-expanded", "false");
+    if (cleanupDoc) {
+      cleanupDoc();
+      cleanupDoc = null;
+    }
+  };
+
+  btn.addEventListener("mouseenter", clampEdge);
+  btn.addEventListener("focus", clampEdge);
+  btn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const willOpen = !wrap.classList.contains("is-open");
+    // Close any sibling open popovers cleanly
+    if (typeof doc.querySelectorAll === "function") {
+      for (const other of doc.querySelectorAll(".pb-help-wrap")) {
+        if (other !== wrap && other.classList.contains("is-open")) {
+          other.classList.remove("is-open");
+          other.querySelector?.(".pb-help-tip")?.setAttribute?.("aria-expanded", "false");
+        }
+      }
+    }
+    if (!willOpen) {
+      close();
+      return;
+    }
+    clampEdge();
+    wrap.classList.add("is-open");
+    btn.setAttribute("aria-expanded", "true");
+    const onOutside = (e) => {
+      if (!wrap.contains(e.target)) close();
+    };
+    const onKey = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        close();
+        btn.focus?.();
+      }
+    };
+    doc.addEventListener("click", onOutside, true);
+    doc.addEventListener("keydown", onKey, true);
+    cleanupDoc = () => {
+      doc.removeEventListener("click", onOutside, true);
+      doc.removeEventListener("keydown", onKey, true);
+    };
+  });
+
+  return wrap;
 }
 
 export function renderProgress(doc, value, max, tone = "") {
@@ -396,6 +495,14 @@ export function renderSettingControl(doc, setting, ctx, { models = [] } = {}) {
   const help = setting.help || setting.hint || "";
   const labelRow = el(doc, "div", { className: "pb-setting-label" },
     setting.label || setting.id,
+    help
+      ? renderHelpTip(doc, {
+          label: setting.label || setting.id,
+          body: help,
+          effect: t("effectReload"),
+          t,
+        })
+      : null,
     isPending ? el(doc, "span", { className: "pb-pending-chip", text: t("pendingBadge") }) : null,
   );
 
@@ -543,7 +650,7 @@ export function renderSettingControl(doc, setting, ctx, { models = [] } = {}) {
  * VIEW 1: Overview & Health
  * -------------------------------------------------------------------------- */
 export function renderOverviewView(doc, ctx) {
-  const { status, controlUi, state, setState, t, lang, nowMs, canWriteAll, busyKeys, runAction, navigateTab } = ctx;
+  const { status, controlUi, state, setState, t, lang, nowMs, canWriteAll, busyKeys, runAction, navigateTab, telemetry = [] } = ctx;
   const health = status.memoryHealth || {};
   const cards = health.cards || {};
   const byAgent = Array.isArray(cards.byAgent) ? cards.byAgent : [];
@@ -551,6 +658,15 @@ export function renderOverviewView(doc, ctx) {
   const byWorkspace = Array.isArray(cards.byWorkspace) ? cards.byWorkspace : [];
   const byUser = Array.isArray(cards.byUser) ? cards.byUser : [];
   const totalCards = byAgent.reduce((sum, entry) => sum + (Number.isSafeInteger(entry?.cards) ? entry.cards : 0), 0);
+
+  const ops = status.operations || {};
+  const gc = ops.gc || {};
+  const pressure = ops.pressure || null;
+  const gcByAgent = new Map(
+    (Array.isArray(gc.agents) ? gc.agents : [])
+      .filter((g) => g && typeof g.id === "string")
+      .map((g) => [g.id, g]),
+  );
 
   const featureCards = ctx.featureCards;
   const runningFeat = featureCards.filter((c) => c.effective === true).length;
@@ -562,36 +678,141 @@ export function renderOverviewView(doc, ctx) {
   const gwSignalCount = (Array.isArray(watch.gateway?.signals) ? watch.gateway.signals : []).reduce((s, r) => s + (Number(r.count) || 0), 0);
   const totalSignals = llmFailCount + gwSignalCount;
 
+  const cardsSeries = telemetry.map((p) => p.totalCards);
+  const featSeries = telemetry.map((p) => p.runningFeatures);
+  const pendSeries = telemetry.map((p) => p.pendingCount);
+  const sigSeries = telemetry.map((p) => p.signalsCount);
+
   const kpiGrid = el(doc, "section", { className: "pb-kpi-grid", "aria-label": t("navOverview") },
     el(doc, "article", { className: "pb-kpi" },
-      el(doc, "span", { className: "pb-kpi-label", text: t("kpiHealth") }),
+      el(doc, "div", { className: "pb-kpi-head" },
+        el(doc, "span", { className: "pb-kpi-label", text: t("kpiHealth") }),
+        renderHelpTip(doc, { label: t("kpiHealth"), body: t("helpKpiHealth"), effect: t("effectReadOnly"), t }),
+      ),
       el(doc, "div", { className: "pb-row", style: { marginTop: "4px" } }, renderBadge(doc, health.status || "unavailable", lang)),
       el(doc, "span", { className: "pb-kpi-sub", text: t("kpiObserved", { age: formatRelativeAge(health.observedAt, nowMs, lang) }) }),
     ),
     el(doc, "article", { className: "pb-kpi" },
-      el(doc, "span", { className: "pb-kpi-label", text: t("kpiCards") }),
-      el(doc, "span", { className: "pb-kpi-value", text: formatNumber(totalCards, lang) }),
+      el(doc, "div", { className: "pb-kpi-head" },
+        el(doc, "span", { className: "pb-kpi-label", text: t("kpiCards") }),
+        renderHelpTip(doc, { label: t("kpiCards"), body: t("helpKpiCards"), effect: t("effectReadOnly"), t }),
+      ),
+      el(doc, "div", { className: "pb-kpi-main" },
+        el(doc, "span", { className: "pb-kpi-value", text: formatNumber(totalCards, lang) }),
+        renderSparkline(doc, { values: cardsSeries.length ? cardsSeries : [totalCards], tone: "accent", ariaLabel: t("kpiCards") }),
+      ),
       el(doc, "span", { className: "pb-kpi-sub", text: t("kpiAgentsTracked", { n: byAgent.length }) }),
     ),
     el(doc, "article", { className: "pb-kpi" },
-      el(doc, "span", { className: "pb-kpi-label", text: t("kpiStorage") }),
+      el(doc, "div", { className: "pb-kpi-head" },
+        el(doc, "span", { className: "pb-kpi-label", text: t("kpiStorage") }),
+        renderHelpTip(doc, { label: t("kpiStorage"), body: t("helpKpiStorage"), effect: t("effectReadOnly"), align: "right", t }),
+      ),
       el(doc, "span", { className: "pb-kpi-value", text: formatBytes(health.storage?.bytes, lang) }),
       el(doc, "span", { className: "pb-kpi-sub", text: health.storage?.complete === true ? t("kpiCompleteScan") : t("kpiLowerBound") }),
     ),
     el(doc, "article", { className: "pb-kpi" },
-      el(doc, "span", { className: "pb-kpi-label", text: t("kpiFeatures") }),
-      el(doc, "span", { className: "pb-kpi-value", text: `${runningFeat} / ${featureCards.length}` }),
+      el(doc, "div", { className: "pb-kpi-head" },
+        el(doc, "span", { className: "pb-kpi-label", text: t("kpiFeatures") }),
+        renderHelpTip(doc, { label: t("kpiFeatures"), body: t("helpKpiFeatures"), effect: t("effectReadOnly"), t }),
+      ),
+      el(doc, "div", { className: "pb-kpi-main" },
+        el(doc, "span", { className: "pb-kpi-value", text: `${runningFeat} / ${featureCards.length}` }),
+        renderSparkline(doc, { values: featSeries.length ? featSeries : [runningFeat], tone: "ok", ariaLabel: t("kpiFeatures") }),
+      ),
       el(doc, "span", { className: "pb-kpi-sub", text: t("kpiFeaturesDetail", { blocked: blockedFeat, off: offFeat }) }),
     ),
     el(doc, "article", { className: "pb-kpi" },
-      el(doc, "span", { className: "pb-kpi-label", text: t("kpiPending") }),
-      el(doc, "span", { className: "pb-kpi-value", text: formatNumber(ctx.pendingIds.length, lang) }),
+      el(doc, "div", { className: "pb-kpi-head" },
+        el(doc, "span", { className: "pb-kpi-label", text: t("kpiPending") }),
+        renderHelpTip(doc, { label: t("kpiPending"), body: t("helpKpiPending"), effect: t("effectReload"), t }),
+      ),
+      el(doc, "div", { className: "pb-kpi-main" },
+        el(doc, "span", { className: "pb-kpi-value", text: formatNumber(ctx.pendingIds.length, lang) }),
+        renderSparkline(doc, { values: pendSeries.length ? pendSeries : [ctx.pendingIds.length], tone: ctx.pendingIds.length ? "warn" : "info", ariaLabel: t("kpiPending") }),
+      ),
       el(doc, "span", { className: "pb-kpi-sub", text: ctx.pendingIds.length ? t("kpiAwaitingReload") : t("kpiSynced") }),
     ),
     el(doc, "article", { className: "pb-kpi" },
-      el(doc, "span", { className: "pb-kpi-label", text: t("kpiErrors") }),
-      el(doc, "span", { className: "pb-kpi-value", text: formatNumber(totalSignals, lang) }),
+      el(doc, "div", { className: "pb-kpi-head" },
+        el(doc, "span", { className: "pb-kpi-label", text: t("kpiErrors") }),
+        renderHelpTip(doc, { label: t("kpiErrors"), body: t("helpKpiErrors"), effect: t("effectReadOnly"), align: "right", t }),
+      ),
+      el(doc, "div", { className: "pb-kpi-main" },
+        el(doc, "span", { className: "pb-kpi-value", text: formatNumber(totalSignals, lang) }),
+        renderSparkline(doc, { values: sigSeries.length ? sigSeries : [totalSignals], tone: totalSignals > 0 ? "danger" : "ok", ariaLabel: t("kpiErrors") }),
+      ),
       el(doc, "span", { className: "pb-kpi-sub", text: totalSignals === 0 ? t("kpiAllClear") : `LLM ${llmFailCount} · GW ${gwSignalCount}` }),
+    ),
+  );
+
+  // Full-width Interactive Memory Pipeline Architecture Panel
+  const pipelinePanel = el(doc, "section", { className: "pb-panel", "data-chart-panel": "pipeline" },
+    el(doc, "div", { className: "pb-panel-head" },
+      el(doc, "div", null,
+        el(doc, "h2", { className: "pb-panel-title pb-title-with-help" },
+          t("chartPipelineTitle"),
+          renderHelpTip(doc, { label: t("chartPipelineTitle"), body: t("helpPipeline"), effect: t("effectReadOnly"), t }),
+        ),
+        el(doc, "p", { className: "pb-panel-desc", text: t("chartPipelineDesc") }),
+      ),
+    ),
+    renderPipelineDiagram(doc, {
+      status,
+      featureCards,
+      settingsByCard: ctx.settingsByCard,
+      pendingSet: ctx.pendingSet,
+      t,
+      lang,
+      onNodeClick: (target) => {
+        if (!target) return;
+        if (target.scrollToPartitions) {
+          doc.querySelector?.('[data-partitions-panel="true"]')?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+          return;
+        }
+        navigateTab(target.tab, target);
+      },
+    }),
+  );
+
+  // Desktop 2-Column Bento Row: Feature Status Donut + Top Agent Partitions Chart
+  const bentoChartsRow = el(doc, "div", { className: "pb-bento-2" },
+    el(doc, "section", { className: "pb-panel", "data-chart-panel": "donut" },
+      el(doc, "div", { className: "pb-panel-head" },
+        el(doc, "h2", { className: "pb-panel-title pb-title-with-help" },
+          t("chartDonutTitle"),
+          renderHelpTip(doc, { label: t("chartDonutTitle"), body: t("helpDonut"), effect: t("effectReadOnly"), t }),
+        ),
+      ),
+      renderFeatureDonut(doc, {
+        featureCards,
+        settingsByCard: ctx.settingsByCard,
+        pendingSet: ctx.pendingSet,
+        t,
+        onSelectFilter: (filterId) => navigateTab("features", { filter: filterId, cat: "all", q: "" }),
+      }),
+    ),
+    el(doc, "section", { className: "pb-panel", "data-chart-panel": "partitions-bar" },
+      el(doc, "div", { className: "pb-panel-head" },
+        el(doc, "h2", { className: "pb-panel-title pb-title-with-help" },
+          t("chartPartitionsTitle"),
+          renderHelpTip(doc, { label: t("chartPartitionsTitle"), body: t("helpPartitionsChart"), effect: t("effectReadOnly"), align: "right", t }),
+        ),
+      ),
+      renderPartitionBarChart(doc, {
+        byAgent,
+        gcAgents: gc.agents || [],
+        storageComplete: health.storage?.complete === true,
+        metric: state.partitionChartMetric || "cards",
+        selectedQuery: state.partitionQuery || "",
+        onMetricChange: (m) => setState({ partitionChartMetric: m }),
+        onSelectAgent: (agentId) => {
+          const same = (state.partitionQuery || "").trim().toLowerCase() === agentId.toLowerCase();
+          setState({ partitionTab: "agents", partitionQuery: same ? "" : agentId });
+        },
+        t,
+        lang,
+      }),
     ),
   );
 
@@ -680,32 +901,73 @@ export function renderOverviewView(doc, ctx) {
     ),
   );
 
-  // Partitions (Searchable, Sortable, Hide 0-card, Inline Compaction + byUser)
+  // Partitions (Searchable, Click-Sortable Columns, Hide 0-card, Inline Compaction + byUser)
   const compaction = controlUi?.compaction || null;
   const activeCompaction = typeof compaction?.active === "string" && compaction.active ? compaction.active : null;
   const partTab = state.partitionTab || "agents";
   const partQuery = (state.partitionQuery || "").trim().toLowerCase();
   const hideZero = state.partitionHideZero === true;
   const sortBy = state.partitionSort || "cards";
+  const sortDir = state.partitionSortDir === "asc" ? "asc" : "desc";
+
+  const toggleSort = (col) => {
+    if (sortBy === col) {
+      setState({ partitionSortDir: sortDir === "desc" ? "asc" : "desc" });
+    } else {
+      setState({ partitionSort: col, partitionSortDir: col === "name" ? "asc" : "desc" });
+    }
+  };
+
+  const renderSortTh = (col, label) => {
+    const active = sortBy === col;
+    const ariaSort = active ? (sortDir === "asc" ? "ascending" : "descending") : "none";
+    const arrow = active ? (sortDir === "asc" ? " ▲" : " ▼") : "";
+    return el(doc, "th", { "aria-sort": ariaSort },
+      el(doc, "button", {
+        type: "button",
+        className: `pb-sort-btn${active ? " is-active" : ""}`,
+        "data-sort-col": col,
+        text: `${label}${arrow}`,
+        onClick: () => toggleSort(col),
+      }),
+    );
+  };
 
   const sourceList = partTab === "primary" ? byPrimary
     : partTab === "workspaces" ? byWorkspace
       : partTab === "users" ? byUser : byAgent;
-  const filteredParts = sourceList
+  const enrichedParts = sourceList
     .filter((entry) => {
       if (!entry || typeof entry.id !== "string") return false;
       if (hideZero && entry.cards === 0) return false;
       if (partQuery && !entry.id.toLowerCase().includes(partQuery)) return false;
       return true;
     })
-    .slice()
-    .sort((a, b) => sortBy === "name"
-      ? COLLATOR.compare(a.id, b.id)
-      : ((b.cards ?? -1) - (a.cards ?? -1)) || COLLATOR.compare(a.id, b.id));
+    .map((entry) => {
+      const g = partTab === "agents" ? gcByAgent.get(entry.id) : null;
+      return {
+        ...entry,
+        dbSizeMb: typeof g?.dbSizeMb === "number" && Number.isFinite(g.dbSizeMb) ? g.dbSizeMb : null,
+        usedPct: Number.isSafeInteger(g?.usedPct) ? g.usedPct : null,
+      };
+    });
 
-  const partitionsPanel = el(doc, "section", { className: "pb-panel" },
+  const dirMul = sortDir === "asc" ? 1 : -1;
+  const filteredParts = enrichedParts.slice().sort((a, b) => {
+    let cmp = 0;
+    if (sortBy === "name") cmp = COLLATOR.compare(a.id, b.id);
+    else if (sortBy === "storage") cmp = (a.dbSizeMb ?? -1) - (b.dbSizeMb ?? -1);
+    else if (sortBy === "headroom") cmp = (a.usedPct ?? -1) - (b.usedPct ?? -1);
+    else cmp = (a.cards ?? -1) - (b.cards ?? -1);
+    return cmp !== 0 ? cmp * dirMul : COLLATOR.compare(a.id, b.id);
+  });
+
+  const partitionsPanel = el(doc, "section", { className: "pb-panel", "data-partitions-panel": "true" },
     el(doc, "div", { className: "pb-panel-head" },
-      el(doc, "h2", { className: "pb-panel-title", text: t("sectionPartitions") }),
+      el(doc, "h2", { className: "pb-panel-title pb-title-with-help" },
+        t("sectionPartitions"),
+        renderHelpTip(doc, { label: t("sectionPartitions"), body: t("helpPartitionsTable"), effect: t("effectCompaction"), t }),
+      ),
       el(doc, "div", { className: "pb-pills" }, [
         ["agents", t("partitionsTabAgents", { n: byAgent.length })],
         ["primary", t("partitionsTabPrimary", { n: byPrimary.length })],
@@ -739,12 +1001,12 @@ export function renderOverviewView(doc, ctx) {
         ),
         renderSegmented(doc, {
           ariaLabel: "Sort partitions",
-          value: sortBy,
+          value: sortBy === "name" ? "name" : "cards",
           options: [
             { value: "cards", label: t("partitionsSortCards") },
             { value: "name", label: t("partitionsSortName") },
           ],
-          onChange: (val) => setState({ partitionSort: val }),
+          onChange: (val) => setState({ partitionSort: val, partitionSortDir: val === "name" ? "asc" : "desc" }),
         }),
       ),
     ),
@@ -752,18 +1014,32 @@ export function renderOverviewView(doc, ctx) {
       ? el(doc, "div", { className: "pb-table-wrap" },
           el(doc, "table", { className: "pb-table" },
             el(doc, "thead", null, el(doc, "tr", null,
-              el(doc, "th", { text: "Partition" }),
-              el(doc, "th", { text: "Cards" }),
-              partTab === "agents" ? el(doc, "th", { text: "Maintenance" }) : null,
+              renderSortTh("name", t("colPartition")),
+              renderSortTh("cards", t("colCards")),
+              partTab === "agents" ? renderSortTh("storage", t("colStorage")) : null,
+              partTab === "agents" ? renderSortTh("headroom", t("colHeadroom")) : null,
+              partTab === "agents" ? el(doc, "th", { text: t("colMaintenance") }) : null,
             )),
             el(doc, "tbody", null, filteredParts.map((entry) => {
               const cState = compaction?.byPartition?.[entry.id] || null;
               const isRunning = cState?.status === "running" || activeCompaction === entry.id;
               const busyKey = `compact:${entry.id}`;
               const canCompact = partTab === "agents" && canWriteAll && PARTITION_ID_RE.test(entry.id);
+              const hrTone = entry.usedPct === null ? "" : entry.usedPct >= 90 ? "is-danger" : entry.usedPct >= 70 ? "is-warn" : "is-ok";
               return el(doc, "tr", null,
                 el(doc, "td", null, el(doc, "code", { text: entry.id })),
                 el(doc, "td", { className: "pb-num", text: entry.cards === null ? t("statusUnavailable") : formatNumber(entry.cards, lang) }),
+                partTab === "agents"
+                  ? el(doc, "td", { className: "pb-num", text: entry.dbSizeMb !== null ? `${entry.dbSizeMb.toFixed(1)} MB` : "—" })
+                  : null,
+                partTab === "agents"
+                  ? el(doc, "td", { style: { minWidth: "110px" } }, entry.usedPct === null
+                      ? "—"
+                      : el(doc, "div", { className: "pb-row" },
+                          el(doc, "div", { style: { flex: "1 1 56px" } }, renderProgress(doc, entry.usedPct, 100, hrTone)),
+                          el(doc, "span", { className: "pb-num pb-text-sm", text: `${entry.usedPct}%` }),
+                        ))
+                  : null,
                 partTab === "agents"
                   ? el(doc, "td", null, el(doc, "div", { className: "pb-row" },
                       canCompact
@@ -794,10 +1070,7 @@ export function renderOverviewView(doc, ctx) {
       : null,
   );
 
-  // Capacity & Runtime panel
-  const ops = status.operations || {};
-  const gc = ops.gc || {};
-  const pressure = ops.pressure || null;
+  // Capacity & Runtime panel (with Radial Headroom Gauges)
   const runtimeRows = Array.isArray(ops.runtime) ? ops.runtime : [];
   const gcLast = gc.lastRun || null;
   const gcSummaryText = gcLast?.at
@@ -810,14 +1083,18 @@ export function renderOverviewView(doc, ctx) {
       })
     : t("gcNoRun");
 
-  const capacityPanel = el(doc, "section", { className: "pb-panel" },
+  const capacityPanel = el(doc, "section", { className: "pb-panel", "data-chart-panel": "gauges" },
     el(doc, "div", { className: "pb-panel-head" },
       el(doc, "div", null,
-        el(doc, "h2", { className: "pb-panel-title", text: t("sectionCapacity") }),
+        el(doc, "h2", { className: "pb-panel-title pb-title-with-help" },
+          t("sectionCapacity"),
+          renderHelpTip(doc, { label: t("chartGaugesTitle"), body: t("helpGauges"), effect: t("effectReadOnly"), t }),
+        ),
         el(doc, "p", { className: "pb-panel-desc", text: gcSummaryText }),
       ),
       renderBadge(doc, gc.enabled === false ? "disabled" : "enabled", lang),
     ),
+    renderCapacityGauges(doc, { gc, pressure, t, lang }),
     (gc.minMemoryStrength !== null && gc.minMemoryStrength !== undefined) || (gc.maxDbSizeMb !== null && gc.maxDbSizeMb !== undefined)
       ? el(doc, "div", { className: "pb-muted", text: t("gcPolicyMeta", {
           strength: gc.minMemoryStrength ?? "—",
@@ -901,10 +1178,12 @@ export function renderOverviewView(doc, ctx) {
 
   return el(doc, "div", { style: { display: "flex", flexDirection: "column", gap: "18px" } },
     kpiGrid,
+    pipelinePanel,
+    bentoChartsRow,
     providerSummary,
-    healthWatchPanel,
-    partitionsPanel,
     capacityPanel,
+    partitionsPanel,
+    healthWatchPanel,
     nsPanel,
   );
 }
@@ -943,6 +1222,7 @@ function renderCaptureInlineControls(doc, ctx) {
     el(doc, "div", { className: "pb-setting-row" },
       el(doc, "div", { className: "pb-setting-label" },
         t("storageModeTitle"),
+        renderHelpTip(doc, { label: t("storageModeTitle"), body: t("helpCaptureChunking"), effect: t("effectReload"), t }),
         pendingSet.has("capture.chunking") ? el(doc, "span", { className: "pb-pending-chip", text: t("pendingBadge") }) : null,
       ),
       el(doc, "div", { className: "pb-setting-help", text: t("storageModeHint") }),
@@ -972,6 +1252,7 @@ function renderCaptureInlineControls(doc, ctx) {
       el(doc, "div", { className: "pb-setting-inline" },
         el(doc, "div", { className: "pb-setting-label" },
           t("jevKeyTitle"),
+          renderHelpTip(doc, { label: t("jevKeyTitle"), body: t("helpJevKey"), effect: t("effectReload"), t }),
           pendingSet.has("capture.jevKey") ? el(doc, "span", { className: "pb-pending-chip", text: t("pendingBadge") }) : null,
         ),
         renderBadge(doc, keyPresent ? "configured" : "missing", lang, keyPresent ? t("jevKeyConfigured") : t("jevKeyMissing")),
@@ -1051,6 +1332,7 @@ function renderRerankerInlineControls(doc, ctx) {
   return el(doc, "div", { className: "pb-settings-list" },
     el(doc, "div", { className: "pb-setting-label" },
       t("rerankerTitle"),
+      renderHelpTip(doc, { label: t("rerankerTitle"), body: t("helpReranker"), effect: t("effectReload"), t }),
       pendingSet.has("reranker") ? el(doc, "span", { className: "pb-pending-chip", text: t("pendingBadge") }) : null,
     ),
     el(doc, "ul", { className: "pb-choice-list" }, choices.map((choice) => {
@@ -1194,7 +1476,17 @@ export function renderFeaturesView(doc, ctx) {
         return el(doc, "article", { className: "pb-card", "data-card-id": card.id },
           el(doc, "div", { className: "pb-card-head" },
             el(doc, "div", null,
-              el(doc, "h3", { className: "pb-card-title", text: card.label || card.id }),
+              el(doc, "h3", { className: "pb-card-title pb-title-with-help" },
+                card.label || card.id,
+                card.purpose
+                  ? renderHelpTip(doc, {
+                      label: card.label || card.id,
+                      body: card.purpose,
+                      effect: t("effectReload"),
+                      t,
+                    })
+                  : null,
+              ),
               card.purpose ? el(doc, "div", { className: "pb-setting-help", text: card.purpose }) : null,
             ),
             renderBadge(doc, badgeState, lang),
@@ -1256,9 +1548,12 @@ export function renderFeaturesView(doc, ctx) {
           ]
         : null,
     );
-    supPanel = el(doc, "section", { className: "pb-panel" },
+    supPanel = el(doc, "section", { className: "pb-panel", "data-chart-panel": "supersession" },
       el(doc, "div", { className: "pb-panel-head" },
-        el(doc, "h2", { className: "pb-panel-title", text: t("supersessionTitle") }),
+        el(doc, "h2", { className: "pb-panel-title pb-title-with-help" },
+          t("supersessionTitle"),
+          renderHelpTip(doc, { label: t("supersessionTitle"), body: t("helpSupersession"), effect: t("effectReadOnly"), t }),
+        ),
         el(doc, "input", {
           type: "search",
           className: "pb-input",
@@ -1269,6 +1564,7 @@ export function renderFeaturesView(doc, ctx) {
           onInput: (e) => setState({ supersessionQuery: e.target.value }, { preserveFocusKey: "sup-search" }),
         }),
       ),
+      renderSupersessionChart(doc, { supersessionRecall: sup, t, lang }),
       el(doc, "div", { className: "pb-table-wrap" },
         el(doc, "table", { className: "pb-table" },
           el(doc, "thead", null, el(doc, "tr", null,
@@ -1644,7 +1940,10 @@ export function renderSkillsView(doc, ctx) {
   const header = el(doc, "section", { className: "pb-panel" },
     el(doc, "div", { className: "pb-panel-head" },
       el(doc, "div", null,
-        el(doc, "h2", { className: "pb-panel-title", text: t("skillsTitle") }),
+        el(doc, "h2", { className: "pb-panel-title pb-title-with-help" },
+          t("skillsTitle"),
+          renderHelpTip(doc, { label: t("skillsTitle"), body: t("helpSkills"), effect: t("effectWorkshop"), t }),
+        ),
         el(doc, "p", { className: "pb-panel-desc", text: t("skillsDesc") }),
       ),
       renderBadge(doc, available ? "ready" : "unavailable", lang, `auto-apply: ${sw.mode || "host"}`),
@@ -1804,8 +2103,9 @@ export function renderEmbeddingsView(doc, ctx) {
   const prepPanel = el(doc, "section", { className: "pb-panel" },
     el(doc, "div", { className: "pb-panel-head" },
       el(doc, "div", null,
-        el(doc, "h2", { className: "pb-panel-title" },
+        el(doc, "h2", { className: "pb-panel-title pb-title-with-help" },
           t("embModelPrepTitle"),
+          renderHelpTip(doc, { label: t("embModelPrepTitle"), body: t("helpModelPrep"), effect: t("effectReload"), t }),
           (pendingSet.has("embedding.profile") || pendingSet.has("modelPreparation.profile"))
             ? el(doc, "span", { className: "pb-pending-chip", text: t("pendingBadge") })
             : null,
@@ -1984,7 +2284,17 @@ export function renderEmbeddingsView(doc, ctx) {
   const reembedPanel = el(doc, "section", { className: "pb-panel" },
     el(doc, "div", { className: "pb-panel-head" },
       el(doc, "div", null,
-        el(doc, "h2", { className: "pb-panel-title", text: t("embReembedTitle") }),
+        el(doc, "h2", { className: "pb-panel-title pb-title-with-help" },
+          t("embReembedTitle"),
+          renderHelpTip(doc, {
+            label: t("embReembedTitle"),
+            body: t("helpReembed"),
+            effect: migState === "ready_to_switch"
+              ? t("effectMigrationSwitch")
+              : (migState === "planned" || migState === "running" ? t("effectMigrationCopy") : t("effectDryRun")),
+            t,
+          }),
+        ),
         el(doc, "p", { className: "pb-panel-desc", text: t("embReembedDesc") }),
       ),
       renderBadge(doc, migState || "next", lang),
@@ -2098,7 +2408,10 @@ export function renderRemindersView(doc, ctx) {
     decisionPanel = el(doc, "section", { className: "pb-panel" },
       el(doc, "div", { className: "pb-panel-head" },
         el(doc, "div", null,
-          el(doc, "h2", { className: "pb-panel-title", text: t("remTitle") }),
+          el(doc, "h2", { className: "pb-panel-title pb-title-with-help" },
+            t("remTitle"),
+            renderHelpTip(doc, { label: t("remTitle"), body: t("helpReminders"), effect: t("effectImmediate"), t }),
+          ),
           el(doc, "p", { className: "pb-panel-desc", text: t("remSubtitle") }),
           el(doc, "div", { className: "pb-muted", style: { marginTop: "4px" }, text: statusLine }),
         ),
@@ -2364,7 +2677,10 @@ export function renderWorkspacesView(doc, ctx) {
   const credPanel = el(doc, "section", { className: "pb-panel" },
     el(doc, "div", { className: "pb-panel-head" },
       el(doc, "div", null,
-        el(doc, "h2", { className: "pb-panel-title", text: t("credTitle") }),
+        el(doc, "h2", { className: "pb-panel-title pb-title-with-help" },
+          t("credTitle"),
+          renderHelpTip(doc, { label: t("credTitle"), body: t("helpCredentials"), effect: t("effectReadOnly"), t }),
+        ),
         el(doc, "p", { className: "pb-panel-desc", text: t("credDesc") }),
       ),
       el(doc, "div", { className: "pb-row" },

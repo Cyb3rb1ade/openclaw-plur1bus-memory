@@ -11,6 +11,7 @@ import {
   mountPlur1busApp,
   normalizeStatusPayload,
   resolveHostUrls,
+  resolvePollDelayMs,
 } from "../dist/control-ui/jev-key/app.js";
 import { NATIVE_STYLES, STYLE_ELEMENT_ID } from "../dist/control-ui/jev-key/styles.js";
 import { FALLBACK_RERANKER_CHOICES } from "../dist/control-ui/jev-key/views.js";
@@ -251,11 +252,17 @@ class FakeElement {
 
 function createFakeDom() {
   const docListeners = new Map();
+  const storageMap = new Map();
   const doc = {
     hidden: false,
     activeElement: null,
     defaultView: null,
     createElement(tag) { return new FakeElement(tag, doc); },
+    createElementNS(ns, tag) {
+      const el = new FakeElement(tag, doc);
+      el.namespaceURI = ns;
+      return el;
+    },
     createTextNode(text) { return new FakeTextNode(text, doc); },
     addEventListener(type, fn) {
       const key = String(type).toLowerCase();
@@ -275,6 +282,9 @@ function createFakeDom() {
     getElementById(id) {
       return doc.documentElement.querySelector(`#${id}`);
     },
+    querySelector(sel) {
+      return doc.documentElement.querySelector(sel);
+    },
     querySelectorAll(sel) {
       return doc.documentElement.querySelectorAll(sel);
     },
@@ -285,8 +295,14 @@ function createFakeDom() {
   doc.documentElement.appendChild(doc.head);
   doc.documentElement.appendChild(doc.body);
   const win = {
+    innerWidth: 1440,
     scrollY: 0,
     scrollTo(_x, y) { this.scrollY = y; },
+    sessionStorage: {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => { storageMap.set(String(k), String(v)); },
+      removeItem: (k) => { storageMap.delete(String(k)); },
+    },
     navigator: { language: "en-US", clipboard: { writeText: async () => {} } },
     document: doc,
   };
@@ -341,6 +357,7 @@ function buildRichMockPayload({
         ],
         recall: [
           { id: "feature.autoRecall", label: "Auto Recall", type: "boolean", tier: "primary", value: true },
+          { id: "recall.lexicalArm.mode", label: "Lexical arm mode", type: "enum", tier: "primary", value: "on", values: ["off", "shadow", "on"] },
           { id: "recall.supersession.mode", label: "Supersession mode", type: "enum", tier: "primary", value: "on", values: ["off", "shadow", "on"] },
           { id: "recall.maxResults", label: "Max results", type: "number", tier: "advanced", range: true, value: 8, min: 1, max: 30, integer: true, unit: "cards" },
         ],
@@ -868,7 +885,8 @@ describe("Native Control UI SPA views, write gating, RPCs & 2026 UX", () => {
     // Pending-reload bar expands exact keys
     const pendingBar = container.querySelector('[data-pending-bar="true"]');
     assert.ok(pendingBar);
-    const showDiffBtn = pendingBar.querySelectorAll("button")[0];
+    const showDiffBtn = pendingBar.querySelectorAll("button").find((b) => b.textContent.includes("Show changed keys"));
+    assert.ok(showDiffBtn);
     showDiffBtn.click();
     assert.ok(container.textContent.includes("chat:main"));
     assert.ok(container.textContent.includes("embedding.profile"));
@@ -1148,6 +1166,160 @@ describe("Native Control UI SPA views, write gating, RPCs & 2026 UX", () => {
       assert.ok(items.some((i) => i.kind === "setting"));
       assert.ok(items.some((i) => i.kind === "agent"));
       assert.ok(items.some((i) => i.kind === "skill"));
+    } finally {
+      handle.dispose();
+    }
+  });
+
+  it("Phase 3: renders zero-innerHTML createElementNS SVG charts, interactive pipeline/donut/partition clicks, gauges, supersession chart & sortable table", async () => {
+    // 1. Static XSS check: zero innerHTML/outerHTML/insertAdjacentHTML across all native SPA modules
+    for (const file of ["index.js", "app.js", "charts.js", "views.js", "styles.js", "i18n.js"]) {
+      const src = readFileSync(resolve("dist/control-ui/jev-key", file), "utf8");
+      assert.equal(/\b(innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/.test(src), false, `${file} must never use unsafe HTML sinks`);
+    }
+
+    const { doc } = createFakeDom();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const mock = createMockHost();
+    const handle = mountPlur1busApp(container, { host: mock.host, props: { tab: "overview" } });
+    try {
+      await flushMicrotasks();
+
+      // SVG charts created via createElementNS("http://www.w3.org/2000/svg", ...)
+      const svgs = container.querySelectorAll("svg");
+      assert.ok(svgs.length >= 8, "expected pipeline, donut, partition bars, capacity gauges, and KPI sparklines");
+      assert.equal(svgs.every((s) => s.namespaceURI === "http://www.w3.org/2000/svg"), true);
+
+      // Pipeline diagram renders all 10 architecture nodes, reads recall.lexicalArm.mode accurately, and avoids title ellipsis
+      const pipeNodes = container.querySelectorAll("[data-pipeline-node]");
+      assert.equal(pipeNodes.length, 10);
+      const recallNode = container.querySelector('[data-pipeline-node="recall"]');
+      assert.ok(recallNode.textContent.includes("Recall + FTS"), "recall pipeline title must not truncate");
+      assert.ok(recallNode.textContent.includes("lexical on"), "recall.lexicalArm.mode=on must display lexical on");
+      for (const node of pipeNodes) {
+        const titleText = node.querySelectorAll("text")[0]?.textContent || "";
+        assert.equal(titleText.includes("…"), false, `pipeline title "${titleText}" must not be truncated`);
+      }
+      const embNode = container.querySelector('[data-pipeline-node="embedding"]');
+      embNode.click();
+      assert.equal(mock.navCalls.at(-1).target.params.tab, "embeddings");
+
+      // Return to overview & test Feature Donut click-to-filter
+      container.querySelector('[data-nav-tab="overview"]').click();
+      const blockedLegend = container.querySelector('[data-donut-legend="off"]');
+      assert.ok(blockedLegend);
+      blockedLegend.click();
+      assert.equal(mock.navCalls.at(-1).target.params.tab, "features");
+      // Verify Supersession SVG chart is rendered on Features tab
+      assert.ok(container.querySelector('[data-supersession-bar="main"]'));
+
+      // Return to overview & test Partition Bar Chart Cards <-> Storage toggle & bar click filter
+      container.querySelector('[data-nav-tab="overview"]').click();
+      const storageMetricBtn = container.querySelector('[data-chart-metric="storage"]');
+      assert.ok(storageMetricBtn);
+      storageMetricBtn.click();
+      assert.equal(container.querySelector('[data-chart-metric="storage"]').getAttribute("aria-checked"), "true");
+
+      const mainBar = container.querySelector('[data-partition-bar="main"]');
+      assert.ok(mainBar);
+      mainBar.click();
+      const partSearch = container.querySelector('[data-focus-key="partition-search"]');
+      assert.equal(partSearch.value, "main", "clicking partition bar filters table below");
+      // Clicking again clears filter
+      container.querySelector('[data-partition-bar="main"]').click();
+      assert.equal(container.querySelector('[data-focus-key="partition-search"]').value, "");
+
+      // Capacity radial gauges rendered for RSS + top GC agent
+      assert.ok(container.querySelector('[data-gauge-id="rss"]'));
+      assert.ok(container.querySelector('[data-gauge-id="gc:main"]'));
+
+      // Sortable Agent Partitions table headers toggle aria-sort & reorder rows
+      const nameSortBtn = container.querySelector('[data-sort-col="name"]');
+      assert.ok(nameSortBtn);
+      nameSortBtn.click();
+      assert.equal(container.querySelector('[data-sort-col="name"]').parentNode.getAttribute("aria-sort"), "ascending");
+      container.querySelector('[data-sort-col="name"]').click();
+      assert.equal(container.querySelector('[data-sort-col="name"]').parentNode.getAttribute("aria-sort"), "descending");
+      const storageSortBtn = container.querySelector('[data-sort-col="storage"]');
+      assert.ok(storageSortBtn);
+      storageSortBtn.click();
+      assert.equal(container.querySelector('[data-sort-col="storage"]').parentNode.getAttribute("aria-sort"), "descending");
+    } finally {
+      handle.dispose();
+    }
+  });
+
+  it("Phase 3: supports Live Auto-Reload cadence persistence, KPI sparkline growth across polls, and accessible DE/EN ? help popovers", async () => {
+    const { doc, win } = createFakeDom();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    let pollCount = 0;
+    const mock = createMockHost({
+      statusPayload: () => {
+        pollCount += 1;
+        const p = buildRichMockPayload();
+        p.status.memoryHealth.cards.byAgent[0].cards = 420 + pollCount * 5;
+        return p;
+      },
+    });
+    const handle = mountPlur1busApp(container, { host: mock.host, props: { tab: "overview" } });
+    try {
+      await flushMicrotasks();
+
+      // 1. Live Auto-Reload Control Bar & cadence selector persistence
+      const cadence = container.querySelector('[data-live-cadence="true"]');
+      assert.ok(cadence);
+      assert.ok(container.querySelector('[data-live-elapsed="true"]'));
+      cadence.value = "10000";
+      cadence.dispatchEvent({ type: "change" });
+      assert.equal(win.sessionStorage.getItem("plur1bus:liveCadence"), "10000");
+
+      const pausedSel = container.querySelector('[data-live-cadence="true"]');
+      pausedSel.value = "paused";
+      pausedSel.dispatchEvent({ type: "change" });
+      assert.equal(win.sessionStorage.getItem("plur1bus:liveCadence"), "paused");
+      assert.ok(container.querySelector(".pb-live-dot").classList.contains("is-paused"));
+
+      // Verify resolvePollDelayMs across all 5 modes
+      const sample = buildRichMockPayload();
+      assert.equal(resolvePollDelayMs("paused", sample.status, sample.controlUi), null);
+      assert.equal(resolvePollDelayMs("3000", sample.status, sample.controlUi), 3000);
+      assert.equal(resolvePollDelayMs("10000", sample.status, sample.controlUi), 10000);
+      assert.equal(resolvePollDelayMs("30000", sample.status, sample.controlUi), 30000);
+      assert.equal(resolvePollDelayMs("auto", sample.status, sample.controlUi), 20000);
+      assert.equal(resolvePollDelayMs("auto", sample.status, { ...sample.controlUi, compaction: { active: "main" } }), 3000);
+
+      // 2. KPI Sparklines accumulate session telemetry samples across polls
+      const sparkBefore = container.querySelectorAll("[data-sparkline-samples]");
+      assert.equal(sparkBefore.length, 4);
+      assert.equal(sparkBefore[0].getAttribute("data-sparkline-samples"), "1");
+      const refreshBtn = container.querySelectorAll("button").find((b) => b.textContent === "Refresh");
+      refreshBtn.click();
+      await flushMicrotasks();
+      const sparkAfter = container.querySelectorAll("[data-sparkline-samples]");
+      assert.equal(sparkAfter[0].getAttribute("data-sparkline-samples"), "2");
+
+      // 3. Accessible ? Help/Info popovers: click toggle, Escape close, and EN/DE localization
+      const helpTips = container.querySelectorAll(".pb-help-tip");
+      assert.ok(helpTips.length >= 10, "expected ? help triggers across KPIs, charts, live bar, and tables");
+      const firstTip = helpTips[0];
+      const firstWrap = firstTip.parentNode;
+      assert.equal(firstTip.getAttribute("aria-expanded"), "false");
+      firstTip.click();
+      assert.equal(firstWrap.classList.contains("is-open"), true);
+      assert.equal(firstTip.getAttribute("aria-expanded"), "true");
+      assert.ok(firstWrap.textContent.includes("Effect:"));
+
+      // Escape closes open popover cleanly
+      doc.dispatchEvent({ type: "keydown", key: "Escape" });
+      assert.equal(firstWrap.classList.contains("is-open"), false);
+      assert.equal(firstTip.getAttribute("aria-expanded"), "false");
+
+      // Switch to German and verify localized ? help popover & Wirkung label
+      container.querySelector('[data-lang-btn="de"]').click();
+      const deTipWrap = container.querySelector(".pb-help-wrap");
+      assert.ok(deTipWrap.textContent.includes("Wirkung:"));
     } finally {
       handle.dispose();
     }
