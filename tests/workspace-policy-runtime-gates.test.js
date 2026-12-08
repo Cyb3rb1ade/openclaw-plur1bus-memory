@@ -74,7 +74,7 @@ describe("workspace policy runtime gates", () => {
     // adapter/openclaw/register-commands.js; all three anchors left index.js
     // (1 -> 0, 2 -> 0, 1 -> 0), so the guard follows them there.
     assert.match(commandsSource, /registerWorkspacePolicyRuntime\(\{/);
-    assert.match(commandsSource, /getSessionEntry\(\{\s*agentId,\s*sessionKey,/);
+    assert.match(commandsSource, /getSessionEntryAsync\(\{\s*agentId,\s*sessionKey,/);
     assert.match(commandsSource, /spawnedWorkspaceDir/);
   });
 });

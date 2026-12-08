@@ -49,12 +49,10 @@ describe("Akteursstufe system:skill-workshop", () => {
     assert.equal(patch.epistemicStatusActor, "openclaw-skill-workshop");
   });
 
-  it("der Lebenszyklus-Pfad übergibt genau diese Stufe", () => {
-    // Task 13b: the skill_proposal_changed listener moved from index.js into
-    // adapter/openclaw/register-commands.js (registerSkillProposalListener);
-    // the legacy-tier ban covers every runtime source.
+  it("verbannt die ungültige Altstufe actorTier: \"system\" und den entfernten Hook skill_proposal_changed", () => {
     const { adapter, all } = readRuntimeSources();
-    assert.match(adapter.commands, /actor: "openclaw-skill-workshop",[\s\S]{0,400}?actorTier: "system:skill-workshop"/u);
+    assert.doesNotMatch(adapter.commands, /skill_proposal_changed/u);
+    assert.doesNotMatch(adapter.plugin, /registerSkillProposalListener/u);
     for (const source of all) assert.doesNotMatch(source, /actorTier: "system"(?!:)/u);
   });
 });

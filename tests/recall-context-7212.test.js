@@ -187,7 +187,7 @@ describe("sensitivity queue", () => {
     store.enqueue({ id: "b1", text: "c d" }, "bernhardine");
     store.enqueue({ id: "m2", text: "e f" }, "main");
     const seen = [];
-    await store.processBatch({ complete: async (messages, agentId) => { seen.push([agentId, messages[1].content.match(/\[(\w+)\]/g).join(",")]); return "{}"; } });
+    await store.processBatch({ complete: async (messages, agentId) => { seen.push([agentId, messages[1].content.match(/\[(\w+)\]/g).join(",")]); return '{"m1":"banal","m2":"banal"}'; } });
     assert.deepEqual(seen, [["main", "[m1],[m2]"]]);
     assert.equal(store.pending(), 1);
   });

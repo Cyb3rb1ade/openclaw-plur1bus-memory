@@ -24,13 +24,21 @@ export function registerAfterthoughtActivityHooks({ api, observe, enabled = true
       if (!ctx.workspaceDir || !sessionKey || !ctx.agentId || !isAllowed(event, ctx)) return;
       const prompt = userText(event);
       if (isBackgroundTurn(event, ctx) || isInternalOutcome({ ...ctx, ...event, sessionKey, userPrompt: prompt })) return;
-      if (phase === "end" && (event.success === false || !prompt)) return;
+      let effectivePhase = phase;
+      if (phase === "end") {
+        if (event.success === false) {
+          // Reset busy without arming reflection when a turn fails/aborts.
+          effectivePhase = "cancel";
+        } else if (!prompt) {
+          return;
+        }
+      }
       if (typeof classifyIncognito !== "function" || await classifyIncognito(sessionKey)) return;
       safeAgentId(ctx.agentId);
       if (!validateInput(sessionKey, { name: "sessionKey", maxLength: 1024, required: true }).ok) return;
       const sessionId = ctx.sessionId ?? event.sessionId ?? (typeof resolveSession === "function" ? (await resolveSession({ agentId: ctx.agentId, sessionKey }))?.sessionId : null);
       if (!sessionId) return;
-      observe(ctx.workspaceDir, { sessionKey, sessionId, phase, runId: ctx.runId ?? event.runId });
+      await observe(ctx.workspaceDir, { sessionKey, sessionId, phase: effectivePhase, runId: ctx.runId ?? event.runId });
     } catch (error) {
       safeWarn(api.logger, "afterthought.activity", error);
     }

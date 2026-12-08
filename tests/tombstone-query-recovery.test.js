@@ -23,6 +23,8 @@ const VECTOR_DIM = 384;
 
 const textVector = (text) => sha256TextVector(text, VECTOR_DIM);
 
+const OWNER_ID = "owner-1";
+
 function makeMockApi(baseDbPath) {
   const noop = () => {};
   return {
@@ -37,6 +39,7 @@ function makeMockApi(baseDbPath) {
       neo: { enabled: false },
       gc: { enabled: false },
     },
+    config: { channels: { telegram: { allowFrom: [OWNER_ID] } } },
     logger: { info: noop, warn: noop, error: noop, debug: noop },
     resolvePath: (path) => path,
     registerCommand: noop,
@@ -91,7 +94,15 @@ describe("query audit recovery respektiert forgetThreshold ohne Klartext", () =>
     const cosine = textVector(unrelatedQuery).reduce((sum, v, i) => sum + v * exactVector[i], 0);
     assert.ok(cosine < 0.5, `fixture vectors must be dissimilar (cosine ${cosine})`);
 
-    const tools = api._toolFactory({ agentId, workspaceDir });
+    const tools = api._toolFactory({
+      agentId,
+      workspaceDir,
+      sessionKey: `agent:${agentId}:telegram:default:direct:${OWNER_ID}`,
+      chatKind: "direct",
+      messageChannel: "telegram",
+      agentAccountId: "default",
+      requesterSenderId: OWNER_ID,
+    });
     const storeTool = tools.find((t) => t.name === "memory_store");
     const forgetTool = tools.find((t) => t.name === "memory_forget");
 
