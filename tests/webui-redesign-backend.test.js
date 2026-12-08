@@ -445,4 +445,69 @@ describe("Reranker full 6 providers, 18 embedding profiles & re-embedding resume
     assert.equal(settingValue({ morningReview: { enabled: true } }, setting), true);
     assert.equal(settingValue({ obsidianBridge: { morningReview: { enabled: false } }, morningReview: { enabled: true } }, setting), false);
   });
+
+  it("exposes and validates all 17 new v7.24.0 recall and embedding switches", async () => {
+    const v7240Ids = [
+      "embedding.cleanText.contextual",
+      "embedding.encodingFormat",
+      "recall.scopeArm.enabled",
+      "recall.scopeArm.maxScopes",
+      "recall.scopeArm.maxCandidates",
+      "recall.scopeArm.timeoutMs",
+      "recall.neighborExpansion.enabled",
+      "recall.neighborExpansion.window",
+      "recall.neighborExpansion.maxAnchorRecords",
+      "recall.neighborExpansion.maxAddedRecords",
+      "recall.neighborExpansion.timeoutMs",
+      "recall.chronologicalGrouping",
+      "recall.relativeFreshness",
+      "recall.temporalSoftBoost",
+      "recall.lexicalArm.germanVariants",
+      "recall.adaptiveWidth.minAnchorScore",
+      "recall.supersession.includeExplicitStores",
+    ];
+    assert.equal(DASHBOARD_SETTINGS.length, 205);
+    for (const id of v7240Ids) {
+      const setting = dashboardSetting(id);
+      assert.ok(setting, `missing v7.24.0 switch ${id}`);
+      assert.ok(schemaNode(setting.path), `schema missing ${id}`);
+    }
+    assert.equal(dashboardSetting("recall.temporalSoftBoost").integer, false);
+    assert.equal(dashboardSetting("recall.adaptiveWidth.minAnchorScore").integer, false);
+    assert.equal(dashboardSetting("embedding.cleanText.contextual").tier, "primary");
+    assert.equal(dashboardSetting("embedding.encodingFormat").tier, "advanced");
+
+    const { api, draft } = makeMutateApi({});
+    const mutate = createSettingMutator({ api, validate: resolveEffectiveConfig });
+    await mutate({ id: "embedding.cleanText.contextual", value: "true" });
+    await mutate({ id: "embedding.encodingFormat", value: "base64" });
+    await mutate({ id: "recall.scopeArm.enabled", value: "true" });
+    await mutate({ id: "recall.scopeArm.maxScopes", value: "3" });
+    await mutate({ id: "recall.neighborExpansion.enabled", value: "true" });
+    await mutate({ id: "recall.neighborExpansion.window", value: "2" });
+    await mutate({ id: "recall.chronologicalGrouping", value: "true" });
+    await mutate({ id: "recall.relativeFreshness", value: "true" });
+    await mutate({ id: "recall.temporalSoftBoost", value: "0.05" });
+    await mutate({ id: "recall.lexicalArm.germanVariants", value: "true" });
+    await mutate({ id: "recall.adaptiveWidth.minAnchorScore", value: "0.65" });
+    await mutate({ id: "recall.supersession.includeExplicitStores", value: "true" });
+
+    const cfg = draft.plugins.entries["memory-lancedb-namespaced"].config;
+    assert.equal(cfg.embedding.cleanText.contextual, true);
+    assert.equal(cfg.embedding.encodingFormat, "base64");
+    assert.equal(cfg.recall.scopeArm.enabled, true);
+    assert.equal(cfg.recall.scopeArm.maxScopes, 3);
+    assert.equal(cfg.recall.neighborExpansion.enabled, true);
+    assert.equal(cfg.recall.neighborExpansion.window, 2);
+    assert.equal(cfg.recall.chronologicalGrouping, true);
+    assert.equal(cfg.recall.relativeFreshness, true);
+    assert.equal(cfg.recall.temporalSoftBoost, 0.05);
+    assert.equal(cfg.recall.lexicalArm.germanVariants, true);
+    assert.equal(cfg.recall.adaptiveWidth.minAnchorScore, 0.65);
+    assert.equal(cfg.recall.supersession.includeExplicitStores, true);
+
+    // Bounds enforcement for float switches
+    await assert.rejects(() => mutate({ id: "recall.temporalSoftBoost", value: "0.2" }));
+    await assert.rejects(() => mutate({ id: "recall.adaptiveWidth.minAnchorScore", value: "1.1" }));
+  });
 });
