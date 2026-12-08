@@ -4,6 +4,7 @@ import { runInNewContext } from "node:vm";
 
 import {
   CONTROL_UI_ACTION_METHOD,
+  CONTROL_UI_ADMIN_ACTION_METHOD,
   CONTROL_UI_GATEWAY_METHOD,
   CONTROL_UI_JEV_KEY_METHOD,
   CONTROL_UI_PATH,
@@ -100,6 +101,7 @@ describe("2026 WebUI Redesign: Gateway RPC contracts", () => {
       return { ok: true, code: "reranker_switched" };
     });
     assert.ok(rerankerMethods.has(CONTROL_UI_ACTION_METHOD));
+    assert.equal(rerankerMethods.has(CONTROL_UI_ADMIN_ACTION_METHOD), false, "adminAction must NOT register in reranker mode");
     assert.equal(rerankerMethods.has(CONTROL_UI_JEV_KEY_METHOD), false);
     assert.deepEqual(rerankerMethods.get(CONTROL_UI_ACTION_METHOD).meta, { scope: "operator.write" });
 
@@ -171,6 +173,96 @@ describe("2026 WebUI Redesign: Gateway RPC contracts", () => {
     assert.equal(failed.body.ok, false);
     assert.equal(failed.body.code, "failed");
     assert.doesNotMatch(JSON.stringify(failed), /sk-secret-must-never-leak|boom/);
+  });
+
+  it("isolates all 5 reembedding.* actions exclusively behind operator.admin (plur1bus.control.adminAction)", async () => {
+    const calls = [];
+    const registerFor = (mode) => {
+      const methods = new Map();
+      registerControlUiRuntime({
+        api: {
+          registerGatewayMethod: (name, handler, meta) => methods.set(name, { handler, meta }),
+          registerHttpRoute() {},
+          registerControlUiDescriptor() {},
+          logger: { warn() {} },
+        },
+        getProjection: async () => ({ schemaVersion: 2 }),
+        write: mode === "off"
+          ? null
+          : {
+              mode,
+              tokens: createFormTokenStore(),
+              applyAction: async (req) => {
+                if (req.form.get("migration") === "boom") throw new Error("secret-admin-error-leak");
+                calls.push(req);
+                return { ok: true, code: "reembedding_planned" };
+              },
+            },
+      });
+      return methods;
+    };
+
+    const callMethod = async (methods, methodName, params) => {
+      let out;
+      await methods.get(methodName).handler({
+        params,
+        respond: (ok, body, err) => { out = { ok, body, err }; },
+      });
+      return out;
+    };
+
+    assert.equal(CONTROL_UI_ADMIN_ACTION_METHOD, "plur1bus.control.adminAction");
+
+    // Never registered in read-only or reranker-only mode
+    assert.equal(registerFor("off").has(CONTROL_UI_ADMIN_ACTION_METHOD), false);
+    assert.equal(registerFor("reranker").has(CONTROL_UI_ADMIN_ACTION_METHOD), false);
+
+    // Registered strictly with operator.admin scope in mode === "all"
+    const allMethods = registerFor("all");
+    assert.ok(allMethods.has(CONTROL_UI_ADMIN_ACTION_METHOD));
+    assert.deepEqual(allMethods.get(CONTROL_UI_ADMIN_ACTION_METHOD).meta, { scope: "operator.admin" });
+    assert.deepEqual(allMethods.get(CONTROL_UI_ACTION_METHOD).meta, { scope: "operator.write" });
+
+    // operator.write RPC MUST reject all 5 reembedding.* actions
+    const adminActions = [
+      "reembedding.plan",
+      "reembedding.apply",
+      "reembedding.resume",
+      "reembedding.switch",
+      "reembedding.rollback",
+    ];
+    for (const action of adminActions) {
+      const denied = await callMethod(allMethods, CONTROL_UI_ACTION_METHOD, { action, payload: { migration: "mig-1" } });
+      assert.equal(denied.body.ok, false, `operator.write must reject ${action}`);
+      assert.equal(denied.body.code, "denied_action", `operator.write must return denied_action for ${action}`);
+    }
+    assert.equal(calls.length, 0, "no reembedding action may reach write.applyAction via operator.write");
+
+    // operator.admin RPC MUST reject non-reembedding actions
+    for (const nonAdminAction of ["setting.set", "reranker.set", "capture.jevKey.save", "compaction.start", "embedding.profile"]) {
+      const denied = await callMethod(allMethods, CONTROL_UI_ADMIN_ACTION_METHOD, { action: nonAdminAction });
+      assert.equal(denied.body.ok, false, `operator.admin must reject ${nonAdminAction}`);
+      assert.equal(denied.body.code, "denied_action", `operator.admin must return denied_action for ${nonAdminAction}`);
+    }
+    assert.equal(calls.length, 0);
+
+    // operator.admin RPC executes all 5 valid reembedding.* actions
+    for (const action of adminActions) {
+      const ok = await callMethod(allMethods, CONTROL_UI_ADMIN_ACTION_METHOD, { action, payload: { migration: "mig-42" } });
+      assert.equal(ok.body.ok, true, `operator.admin executes ${action}`);
+      assert.equal(ok.body.code, "reembedding_planned");
+    }
+    assert.equal(calls.length, 5);
+    assert.equal(calls[4].action, "reembedding.rollback");
+    assert.equal(calls[4].form.get("migration"), "mig-42");
+
+    // Strict payload validation and secret-safe error redaction apply to adminAction too
+    assert.equal((await callMethod(allMethods, CONTROL_UI_ADMIN_ACTION_METHOD, { action: "reembedding.plan", extra: 1 })).body.code, "denied_value");
+    assert.equal((await callMethod(allMethods, CONTROL_UI_ADMIN_ACTION_METHOD, { action: "reembedding.apply", payload: { constructor: "x" } })).body.code, "denied_value");
+    const errRes = await callMethod(allMethods, CONTROL_UI_ADMIN_ACTION_METHOD, { action: "reembedding.apply", payload: { migration: "boom" } });
+    assert.equal(errRes.body.ok, false);
+    assert.equal(errRes.body.code, "failed");
+    assert.doesNotMatch(JSON.stringify(errRes), /secret-admin-error-leak/);
   });
 });
 

@@ -37,6 +37,15 @@ const RELOAD_STALE_MS = 90_000;
 const MAX_TELEMETRY_SAMPLES = 24;
 const CADENCE_STORAGE_KEY = "plur1bus:liveCadence";
 export const LIVE_CADENCE_OPTIONS = Object.freeze(["auto", "3000", "10000", "30000", "paused"]);
+export const CONTROL_UI_ACTION_METHOD = "plur1bus.control.action";
+export const CONTROL_UI_ADMIN_ACTION_METHOD = "plur1bus.control.adminAction";
+export const ADMIN_CONTROL_ACTIONS = new Set([
+  "reembedding.plan",
+  "reembedding.apply",
+  "reembedding.resume",
+  "reembedding.switch",
+  "reembedding.rollback",
+]);
 
 /**
  * Compute next poll interval in milliseconds for the user's selected cadence.
@@ -438,16 +447,25 @@ export function mountPlur1busApp(container, initialContext = {}) {
     return host?.connection ? host.connection.canWrite === true : false;
   }
 
+  function hostCanAdmin() {
+    if (!host?.connection) return false;
+    if (typeof host.connection.canAdmin === "boolean") return host.connection.canAdmin;
+    return Array.isArray(host.connection.scopes) && host.connection.scopes.includes("operator.admin");
+  }
+
   function computeWriteGates() {
     const connected = isConnected();
     const canWrite = hostCanWrite();
+    const canAdmin = hostCanAdmin();
     const mode = state.snapshot.writeMode;
     return {
       connected,
       canWrite,
+      canAdmin,
       writeMode: mode,
       canWriteReranker: connected && canWrite && (mode === "reranker" || mode === "all"),
       canWriteAll: connected && canWrite && mode === "all",
+      canAdminAll: connected && canAdmin && mode === "all",
     };
   }
 
@@ -583,16 +601,30 @@ export function mountPlur1busApp(container, initialContext = {}) {
   async function runAction(busyKey, action, payload = {}) {
     if (disposed) return { ok: false, code: "disposed" };
     const gates = computeWriteGates();
-    const allowed = action === "reranker.set" ? gates.canWriteReranker : gates.canWriteAll;
-    if (!allowed || typeof host?.request !== "function") {
-      pushToast(createTranslator(effectiveLang()).t("readOnlyBanner"), "is-warn");
-      return { ok: false, code: "denied_mode" };
+    const isAdminAction = ADMIN_CONTROL_ACTIONS.has(action);
+    const { t } = createTranslator(effectiveLang());
+
+    if (isAdminAction) {
+      if (!gates.canAdminAll || typeof host?.request !== "function") {
+        const toastKey = !gates.connected
+          ? "disconnectedBanner"
+          : (!gates.canAdmin ? "adminRequired" : "readOnlyBanner");
+        pushToast(t(toastKey), "is-danger");
+        return { ok: false, code: !gates.canAdmin ? "denied_admin" : "denied_mode" };
+      }
+    } else {
+      const allowed = action === "reranker.set" ? gates.canWriteReranker : gates.canWriteAll;
+      if (!allowed || typeof host?.request !== "function") {
+        pushToast(t("readOnlyBanner"), "is-warn");
+        return { ok: false, code: "denied_mode" };
+      }
     }
 
+    const rpcMethod = isAdminAction ? CONTROL_UI_ADMIN_ACTION_METHOD : CONTROL_UI_ACTION_METHOD;
     state.busyKeys.add(busyKey);
     render();
     try {
-      const res = await host.request("plur1bus.control.action", { action, payload });
+      const res = await host.request(rpcMethod, { action, payload });
       if (disposed) return res;
       state.busyKeys.delete(busyKey);
       const ok = res?.ok === true;
@@ -1103,6 +1135,8 @@ export function mountPlur1busApp(container, initialContext = {}) {
         hostUrls,
         canWriteAll: gates.canWriteAll,
         canWriteReranker: gates.canWriteReranker,
+        canAdmin: gates.canAdmin,
+        canAdminAll: gates.canAdminAll,
         busyKeys: state.busyKeys,
         telemetry: state.telemetry,
         runAction,

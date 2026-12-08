@@ -6,7 +6,10 @@ import vm from "node:vm";
 
 import bridge from "../dist/control-ui/jev-key/index.js";
 import {
+  ADMIN_CONTROL_ACTIONS,
   buildCommandPaletteItems,
+  CONTROL_UI_ACTION_METHOD,
+  CONTROL_UI_ADMIN_ACTION_METHOD,
   isLiveActivityActive,
   mountPlur1busApp,
   normalizeStatusPayload,
@@ -606,10 +609,12 @@ function buildRichMockPayload({
 function createMockHost({
   connected = true,
   canWrite = true,
+  canAdmin = false,
   basePath = "",
   locale = "en",
   statusPayload = buildRichMockPayload(),
   onAction = async (params) => ({ ok: true, code: "ok", message: `Applied ${params.action}` }),
+  onAdminAction = null,
 } = {}) {
   const rpcCalls = [];
   const navCalls = [];
@@ -623,7 +628,7 @@ function createMockHost({
     basePath,
     locale,
     signal: ac.signal,
-    connection: { connected, canWrite },
+    connection: { connected, canWrite, canAdmin },
     navigation: {
       openPage(target, opts) { navCalls.push({ target, opts }); },
     },
@@ -644,6 +649,9 @@ function createMockHost({
       }
       if (method === "plur1bus.control.action") {
         return onAction(params);
+      }
+      if (method === "plur1bus.control.adminAction") {
+        return (onAdminAction || onAction)(params);
       }
       return { code: "failed" };
     },
@@ -1007,6 +1015,7 @@ describe("Native Control UI SPA views, write gating, RPCs & 2026 UX", () => {
     const container = doc.createElement("div");
     doc.body.appendChild(container);
     const mock = createMockHost({
+      canAdmin: true,
       statusPayload: buildRichMockPayload({
         reembeddingConfirmed: false,
         migration: {
@@ -1089,6 +1098,7 @@ describe("Native Control UI SPA views, write gating, RPCs & 2026 UX", () => {
       const container = doc.createElement("div");
       doc.body.appendChild(container);
       const mock = createMockHost({
+        canAdmin: true,
         statusPayload: buildRichMockPayload({
           reembeddingConfirmed: false,
           migration: { id: `mig-${migState}`, state: migState, processed: 100, total: 420, targetDimensions: 768 },
@@ -1102,7 +1112,15 @@ describe("Native Control UI SPA views, write gating, RPCs & 2026 UX", () => {
         assert.ok(planBtn, `recovery reembedding.plan button must render for expired ${migState}`);
         planBtn.click();
         await flushMicrotasks();
-        assert.ok(mock.rpcCalls.some((c) => c.params?.action === "reembedding.plan"), `reembedding.plan dispatched for ${migState}`);
+        assert.ok(
+          mock.rpcCalls.some((c) => c.method === CONTROL_UI_ADMIN_ACTION_METHOD && c.params?.action === "reembedding.plan"),
+          `reembedding.plan must dispatch via ${CONTROL_UI_ADMIN_ACTION_METHOD} for ${migState}`,
+        );
+        assert.equal(
+          mock.rpcCalls.some((c) => c.method === CONTROL_UI_ACTION_METHOD && String(c.params?.action || "").startsWith("reembedding.")),
+          false,
+          `reembedding.* must never use ${CONTROL_UI_ACTION_METHOD}`,
+        );
       } finally {
         handle.dispose();
       }
@@ -1438,6 +1456,212 @@ describe("Native Control UI SPA views, write gating, RPCs & 2026 UX", () => {
       assert.ok(container.textContent.includes("kein Schlüssel nötig"));
     } finally {
       handle.dispose();
+    }
+  });
+
+  it("v7.25.2 security: gates all 5 reembedding.* actions behind operator.admin (canAdmin) and routes exclusively to plur1bus.control.adminAction", async () => {
+    const expectedAdminActions = [
+      "reembedding.plan",
+      "reembedding.apply",
+      "reembedding.resume",
+      "reembedding.switch",
+      "reembedding.rollback",
+    ];
+    assert.equal(CONTROL_UI_ADMIN_ACTION_METHOD, "plur1bus.control.adminAction");
+    assert.deepEqual([...ADMIN_CONTROL_ACTIONS].sort(), expectedAdminActions.slice().sort());
+
+    const reembedBtnLabels = new Set([
+      "Start dry run (Plan)",
+      "Start copy & validate",
+      "Resume / Validate",
+      "Switch active generation",
+      "Plan rollback",
+    ]);
+
+    // 1. canWrite: true, canAdmin: false -> zero re-embedding buttons across ALL lifecycle states (including expired recovery),
+    //    shows localized EN & DE operator.admin notice, and keeps non-admin operator.write controls working on plur1bus.control.action.
+    const nonAdminScenarios = [
+      { migration: null, reembeddingConfirmed: true },
+      { migration: { id: "mig-p", state: "planned", processed: 0, total: 100, targetDimensions: 768 }, reembeddingConfirmed: true },
+      { migration: { id: "mig-pe", state: "planned", processed: 0, total: 100, targetDimensions: 768 }, reembeddingConfirmed: false },
+      { migration: { id: "mig-r", state: "running", processed: 20, total: 100, targetDimensions: 768 }, reembeddingConfirmed: true },
+      { migration: { id: "mig-re", state: "running", processed: 20, total: 100, targetDimensions: 768 }, reembeddingConfirmed: false },
+      { migration: { id: "mig-v", state: "validating", processed: 100, total: 100, targetDimensions: 768 }, reembeddingConfirmed: false },
+      { migration: { id: "mig-s", state: "ready_to_switch", processed: 100, total: 100, targetDimensions: 768 }, reembeddingConfirmed: true },
+      { migration: { id: "mig-se", state: "ready_to_switch", processed: 100, total: 100, targetDimensions: 768 }, reembeddingConfirmed: false },
+      { migration: { id: "mig-c", state: "completed", processed: 100, total: 100, targetDimensions: 768 }, reembeddingConfirmed: true },
+    ];
+
+    for (const scenario of nonAdminScenarios) {
+      const { doc } = createFakeDom();
+      const container = doc.createElement("div");
+      doc.body.appendChild(container);
+      const mock = createMockHost({
+        canWrite: true,
+        canAdmin: false,
+        statusPayload: buildRichMockPayload({
+          writeMode: "all",
+          reembeddingConfirmed: scenario.reembeddingConfirmed,
+          migration: scenario.migration,
+        }),
+      });
+      const handle = mountPlur1busApp(container, { host: mock.host, props: { tab: "embeddings" } });
+      try {
+        await flushMicrotasks();
+        const forbiddenBtns = container.querySelectorAll("button").filter((b) => reembedBtnLabels.has(b.textContent));
+        assert.equal(
+          forbiddenBtns.length,
+          0,
+          `non-admin session must not render re-embedding buttons for state=${scenario.migration?.state ?? "none"} confirmed=${scenario.reembeddingConfirmed}`,
+        );
+        const noticeEn = container.querySelector('[data-admin-required="true"]');
+        assert.ok(noticeEn, "non-admin write session must render operator.admin notice");
+        assert.ok(noticeEn.textContent.includes("operator.admin"));
+
+        // Verify German localization of the notice
+        container.querySelector('[data-lang-btn="de"]').click();
+        const noticeDe = container.querySelector('[data-admin-required="true"]');
+        assert.ok(noticeDe);
+        assert.ok(noticeDe.textContent.includes("Erfordert Administratorrechte (operator.admin)"));
+      } finally {
+        handle.dispose();
+      }
+    }
+
+    // Verify non-admin write session still executes embedding.profile & setting.set via plur1bus.control.action
+    {
+      const { doc } = createFakeDom();
+      const container = doc.createElement("div");
+      doc.body.appendChild(container);
+      const mock = createMockHost({
+        canWrite: true,
+        canAdmin: false,
+        statusPayload: buildRichMockPayload({ writeMode: "all" }),
+      });
+      const handle = mountPlur1busApp(container, { host: mock.host, props: { tab: "embeddings" } });
+      try {
+        await flushMicrotasks();
+        const e5Card = container.querySelectorAll(".pb-card").find((c) => c.textContent.includes("E5 Multilingual Small"));
+        const prepBtn = e5Card.querySelectorAll("button").find((b) => b.textContent === "Prepare target");
+        assert.ok(prepBtn && !prepBtn.disabled, "Model Preparation must remain enabled for operator.write without operator.admin");
+        prepBtn.click();
+        await flushMicrotasks();
+
+        container.querySelector('[data-nav-tab="features"]').click();
+        const dtSwitch = container.querySelector('[data-setting-id="feature.decisionTrace"]').querySelector('[role="switch"]');
+        assert.equal(dtSwitch.disabled, false);
+        dtSwitch.click();
+        await flushMicrotasks();
+
+        assert.ok(mock.rpcCalls.some((c) => c.method === CONTROL_UI_ACTION_METHOD && c.params?.action === "embedding.profile"));
+        assert.ok(mock.rpcCalls.some((c) => c.method === CONTROL_UI_ACTION_METHOD && c.params?.action === "setting.set"));
+        assert.equal(mock.rpcCalls.some((c) => c.method === CONTROL_UI_ADMIN_ACTION_METHOD), false);
+      } finally {
+        handle.dispose();
+      }
+    }
+
+    // 2. Client-side runAction guard: if canAdmin drops to false before click, refuse with localized adminRequired toast & zero RPCs
+    for (const [lang, expectedText] of [
+      ["en", "operator.admin"],
+      ["de", "Administratorrechte (operator.admin)"],
+    ]) {
+      const { doc } = createFakeDom();
+      const container = doc.createElement("div");
+      doc.body.appendChild(container);
+      const mock = createMockHost({
+        canWrite: true,
+        canAdmin: true,
+        statusPayload: buildRichMockPayload({ writeMode: "all", language: lang, migration: null }),
+      });
+      const handle = mountPlur1busApp(container, { host: mock.host, props: { tab: "embeddings" } });
+      try {
+        await flushMicrotasks();
+        const planBtn = container.querySelectorAll("button").find((b) => b.textContent.includes("Plan"));
+        assert.ok(planBtn);
+        // Simulate live permission downgrade before click
+        mock.host.connection.canAdmin = false;
+        planBtn.click();
+        await flushMicrotasks();
+
+        assert.equal(mock.rpcCalls.some((c) => c.method === CONTROL_UI_ADMIN_ACTION_METHOD), false, "must not call adminAction when !canAdmin");
+        assert.equal(mock.rpcCalls.some((c) => c.method === CONTROL_UI_ACTION_METHOD), false, "must not fall back to control.action when !canAdmin");
+        const toast = container.querySelector(".pb-toast");
+        assert.ok(toast, "must display error toast on refused admin action");
+        assert.equal(toast.classList.contains("is-danger"), true, "refused admin action toast must use is-danger tone");
+        assert.ok(toast.textContent.includes(expectedText), `expected "${expectedText}" in toast, got: ${toast.textContent}`);
+      } finally {
+        handle.dispose();
+      }
+    }
+
+    // 3. canWrite: true, canAdmin: true, writeMode: "all" -> all 5 reembedding.* actions call plur1bus.control.adminAction (NEVER plur1bus.control.action)
+    const adminFlows = [
+      { action: "reembedding.plan", migration: null, btnText: "Start dry run (Plan)", confirm: false },
+      { action: "reembedding.apply", migration: { id: "mig-apply", state: "planned", processed: 0, total: 100, targetDimensions: 768 }, btnText: "Start copy & validate", confirm: false },
+      { action: "reembedding.resume", migration: { id: "mig-resume", state: "running", processed: 50, total: 100, targetDimensions: 768 }, btnText: "Resume / Validate", confirm: false },
+      { action: "reembedding.switch", migration: { id: "mig-switch", state: "ready_to_switch", processed: 100, total: 100, targetDimensions: 768 }, btnText: "Switch active generation", confirm: true },
+      { action: "reembedding.rollback", migration: { id: "mig-rollback", state: "completed", processed: 100, total: 100, targetDimensions: 768 }, btnText: "Plan rollback", confirm: true },
+    ];
+
+    for (const flow of adminFlows) {
+      const { doc } = createFakeDom();
+      const container = doc.createElement("div");
+      doc.body.appendChild(container);
+      const mock = createMockHost({
+        canWrite: true,
+        canAdmin: true,
+        statusPayload: buildRichMockPayload({
+          writeMode: "all",
+          reembeddingConfirmed: true,
+          migration: flow.migration,
+        }),
+      });
+      const handle = mountPlur1busApp(container, { host: mock.host, props: { tab: "embeddings" } });
+      try {
+        await flushMicrotasks();
+        assert.equal(container.querySelector('[data-admin-required="true"]'), null, "admin session must not show admin-required warning");
+        const btn = container.querySelectorAll("button").find((b) => b.textContent === flow.btnText);
+        assert.ok(btn && !btn.disabled, `expected enabled "${flow.btnText}" button for ${flow.action}`);
+        btn.click();
+        if (flow.confirm) {
+          const confirmBtn = container.querySelector('[role="dialog"]').querySelectorAll("button").find((b) => b.textContent === "Confirm");
+          assert.ok(confirmBtn, `expected confirmation dialog for ${flow.action}`);
+          confirmBtn.click();
+        }
+        await flushMicrotasks();
+
+        const adminCall = mock.rpcCalls.find((c) => c.method === CONTROL_UI_ADMIN_ACTION_METHOD && c.params?.action === flow.action);
+        assert.ok(adminCall, `${flow.action} must invoke ${CONTROL_UI_ADMIN_ACTION_METHOD}`);
+        assert.equal(
+          mock.rpcCalls.some((c) => c.method === CONTROL_UI_ACTION_METHOD),
+          false,
+          `${flow.action} must NEVER invoke ${CONTROL_UI_ACTION_METHOD}`,
+        );
+      } finally {
+        handle.dispose();
+      }
+    }
+
+    // 4. Even with canAdmin: true, writeMode !== "all" keeps re-embedding controls locked
+    for (const mode of ["off", "reranker"]) {
+      const { doc } = createFakeDom();
+      const container = doc.createElement("div");
+      doc.body.appendChild(container);
+      const mock = createMockHost({
+        canWrite: true,
+        canAdmin: true,
+        statusPayload: buildRichMockPayload({ writeMode: mode, migration: null }),
+      });
+      const handle = mountPlur1busApp(container, { host: mock.host, props: { tab: "embeddings" } });
+      try {
+        await flushMicrotasks();
+        const btns = container.querySelectorAll("button").filter((b) => reembedBtnLabels.has(b.textContent));
+        assert.equal(btns.length, 0, `writeMode="${mode}" must hide re-embedding buttons even when canAdmin=true`);
+        assert.equal(container.querySelector('[data-admin-required="true"]'), null);
+      } finally {
+        handle.dispose();
+      }
     }
   });
 });

@@ -2089,7 +2089,7 @@ export function renderSkillsView(doc, ctx) {
  * VIEW 5: Embeddings & Migration
  * -------------------------------------------------------------------------- */
 export function renderEmbeddingsView(doc, ctx) {
-  const { status, controlUi, state, setState, t, lang, pendingSet, canWriteAll, busyKeys, runAction, confirmAction } = ctx;
+  const { status, controlUi, state, setState, t, lang, pendingSet, canWriteAll, canAdminAll, busyKeys, runAction, confirmAction } = ctx;
   const dimProfiles = Array.isArray(status.embeddingDimensionProfiles) ? status.embeddingDimensionProfiles : [];
   const prep = status.modelPreparation || null;
   const workflow = status.reembeddingWorkflow || {};
@@ -2252,7 +2252,16 @@ export function renderEmbeddingsView(doc, ctx) {
     }
   };
 
-  if (canWriteAll) {
+  const adminNoticeNode = (!canAdminAll && canWriteAll)
+    ? el(doc, "div", {
+        className: "pb-banner is-info",
+        role: "status",
+        "data-admin-required": "true",
+        text: t("embAdminRequired"),
+      })
+    : null;
+
+  if (canAdminAll) {
     if (!migration?.id || ["completed", "failed", "rolled_back"].includes(migState)) {
       if (prepReady) {
         actionNodes.push(el(doc, "button", {
@@ -2363,6 +2372,7 @@ export function renderEmbeddingsView(doc, ctx) {
             : null,
         )
       : el(doc, "div", { className: "pb-empty", text: t("embNoMigration") }),
+    adminNoticeNode,
     actionNodes.length ? el(doc, "div", { className: "pb-row" }, ...actionNodes) : null,
   );
 
