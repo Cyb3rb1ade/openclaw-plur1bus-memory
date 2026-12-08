@@ -244,6 +244,44 @@ jetzt 25 Fragen. Die übrigen 18 Musterantworten stimmen; diese Fragen
 scheitern an fehlenden Belegen oder an Teilantworten, die die Jury zu Recht
 ablehnt.
 
+## Messstand ab 7.24.0 (Abgleich zu 7.23.0–7.24.0)
+
+`run.mjs` unterstützt jetzt die produktiven Recall- und Render-Schalter seit
+7.21.9, 7.23.0 und 7.24.0; nicht gesetzte Schalter bleiben weg, sodass bestehende
+Recall-Cache-Schlüssel unverändert weiter treffen:
+
+- `--lexical-arm on|shadow|off` (optional `--lexical-top-k`, `--lexical-slots`,
+  `--lexical-timeout-ms`, `--lexical-fusion slots|rrf`, `--lexical-max-terms`,
+  `--lexical-min-arm-score`): BM25-Volltext-Arm (`recall.lexicalArm`, ab 7.21.9).
+- `--adaptive-width off|shadow|on` mit `--adaptive-min-anchor-score F` (optional
+  `--adaptive-max-memories`, `--adaptive-max-chars`): selektive Verbreiterung
+  (`recall.adaptiveWidth`, ab 7.23.0; `minAnchorScore` ab 7.24.0). Bei `on`
+  übernimmt `run.mjs` das verbreiterte `topN`, die gelockerte Gruppengrenze und
+  das größere Zeichenbudget.
+- `--scope-arm on|off` (optional `--scope-arm-max-candidates N`): deterministische
+  Scope-Zweitkandidatensuche (`recall.scopeArm`, ab 7.24.0).
+- `--neighbor-expansion 0|1|2` (optional `--neighbor-max-anchors`,
+  `--neighbor-max-added`): Post-Rerank-Nachladung benachbarter Session-Turns
+  (`recall.neighborExpansion`, ab 7.24.0).
+- `--scope-disambiguation on|off`: Gegenstands- und Scope-Anker
+  (`recall.scopeDisambiguation`, ab 7.23.0; ohne Schalter gilt der Plugin-Default).
+- `--chronological-render`: aktiviert `chronologicalGrouping` und
+  `relativeFreshness` im `prod`/`prod2`-Renderer (ab 7.24.0).
+- `--supersession off|shadow|on` (optional `--supersession-dir`,
+  `--supersession-timeout-ms`, `--supersession-max-inserted`,
+  `--supersession-predecessor-mode auto|always|off`): wendet
+  `applyAuthoritativeSupersession` lesend nach dem Merge an, sofern ein
+  Sidecar unter dem Store- bzw. angegebenen Verzeichnis liegt (fail-open).
+- `--render prod`/`prod2` nutzt ab 7.23.0 `selectQueryMatchedExcerpt` für
+  gekürzte Erinnerungen ab Platz 4 und schneidet durchgängig UTF-16-sicher,
+  sodass Surrogat-Paare (Emojis) an der 400-Zeichen-Grenze ganz bleiben.
+
+`report.mjs` schreibt nicht mehr auf einen fest verdrahteten Pfad, sondern nach
+`--out PFAD`, sonst `$BENCH_RESULTS_DIR/REPORT.md` oder
+`($BENCH_HOME || bench)/results/REPORT.md` (`--no-write` gibt nur auf stdout
+aus) und liest die Paketversion aus `package.json`. `recall-budget-probe.mjs`
+verweist für den `softBudgetMs`-Default jetzt auf `engine/create-engine.js`.
+
 ## Vergleichbarkeit mit anderen Systemen
 
 Gemeldete LOCOMO-Werte liegen zwischen 58 % und 96 %, und die Anbieter streiten
