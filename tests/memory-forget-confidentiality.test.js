@@ -236,9 +236,11 @@ describe("memory_forget cross-chat confidentiality & deletion authorization", ()
     assert.equal((await foreignDmForget.execute("f-2", { query: ownerMemText })).content[0].text, "No matching memory found.");
     assert.equal((await foreignDmForget.execute("f-3", { memoryId: legacyDmId })).content[0].text, "No matching memory found.");
 
-    // Sessionless caller fails closed on chat-bound records
+    // Sessionless caller fails closed on chat-bound AND legacy DM records
     const sessionlessForget = forgetToolFor({});
     assert.equal((await sessionlessForget.execute("s-1", { memoryId: ownerMemId })).content[0].text, "No matching memory found.");
+    assert.equal((await sessionlessForget.execute("s-2", { memoryId: legacyDmId })).content[0].text, "No matching memory found.");
+    assert.equal((await sessionlessForget.execute("s-3", { query: legacyDmText })).content[0].text, "No matching memory found.");
 
     assert.equal((await readMemory(ownerMemId)).status, "active");
     assert.equal((await readMemory(legacyDmId)).status, "active");
@@ -281,11 +283,11 @@ describe("memory_forget cross-chat confidentiality & deletion authorization", ()
       requesterSenderId: OWNER_ID,
     });
 
-    // Multi-match response returns IDs only — never raw memory text
+    // Multi-match response returns IDs + safe disambiguation metadata — never raw memory text
     const multiRes = await ownerForget.execute("own-multi", { query: multiAnchor });
     assert.match(multiRes.content[0].text, /Found 2 candidates\. Specify memoryId:/);
-    assert.match(multiRes.content[0].text, new RegExp(multiId1));
-    assert.match(multiRes.content[0].text, new RegExp(multiId2));
+    assert.match(multiRes.content[0].text, new RegExp(`${multiId1} \\(\\d{4}-\\d{2}-\\d{2}, fact`));
+    assert.match(multiRes.content[0].text, new RegExp(`${multiId2} \\(\\d{4}-\\d{2}-\\d{2}, fact`));
     assert.doesNotMatch(multiRes.content[0].text, /multi match owner note/);
 
     // Single-match response returns authorized ID only — never raw memory text
@@ -360,5 +362,39 @@ describe("memory_forget cross-chat confidentiality & deletion authorization", ()
 
     const res = await forgetTool.execute("disabled-own", { memoryId: randomUUID() });
     assert.match(res.content[0].text, /allowModelDestructiveMemoryOps=true/);
+  });
+
+  it("finds authorized same-chat hit behind >5 unauthorized foreign-DM hits via expanded pre-filter limit", async () => {
+    const sharedTopic = `shared query topic beyond five ${randomUUID()}`;
+    const sharedVec = textVector(sharedTopic);
+    for (let i = 0; i < 6; i++) {
+      await seedRow({
+        id: randomUUID(),
+        text: `foreign private row ${i} ${sharedTopic}`,
+        origin: "dm",
+        sessionKey: FOREIGN_DM_SESSION,
+        sensitivity: "confidential",
+        vector: sharedVec,
+      });
+    }
+    const ownId = randomUUID();
+    await seedRow({
+      id: ownId,
+      text: `owner target row ${sharedTopic}`,
+      origin: "dm",
+      sessionKey: OWNER_DM_SESSION,
+      vector: sharedVec,
+    });
+
+    const ownerForget = forgetToolFor({
+      sessionKey: OWNER_DM_SESSION,
+      chatKind: "direct",
+      messageChannel: "telegram",
+      agentAccountId: "default",
+      requesterSenderId: OWNER_ID,
+    });
+    const res = await ownerForget.execute("beyond-five", { query: sharedTopic });
+    assert.equal(res.content[0].text, `Forgotten: ${ownId} (tombstoned).`);
+    assert.equal((await readMemory(ownId)).status, "deleted");
   });
 });

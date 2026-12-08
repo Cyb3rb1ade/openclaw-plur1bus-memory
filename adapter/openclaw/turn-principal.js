@@ -27,7 +27,13 @@ export function createTurnPrincipalResolver({ host, hostRoutingLoader, getMemory
         sessionKey: hookCtx?.sessionKey ?? event?.sessionKey,
         sessionId: hookCtx?.sessionId ?? event?.sessionId,
       }, {
-        getSessionEntry: ({ agentId, sessionKey, readConsistency }) => host.runtime.agent.session.getSessionEntry({ agentId, sessionKey, readConsistency }),
+        getSessionEntry: async ({ agentId, sessionKey, readConsistency }) => {
+          const sessionApi = host.runtime?.agent?.session;
+          if (typeof sessionApi?.getSessionEntryAsync === "function") {
+            return await sessionApi.getSessionEntryAsync({ agentId, sessionKey, readConsistency });
+          }
+          return sessionApi?.getSessionEntry?.({ agentId, sessionKey, readConsistency });
+        },
         workspaceAliases: memoryWorkspaceAliases,
         accountTopology: memoryAccountTopology,
         turnRoutes,

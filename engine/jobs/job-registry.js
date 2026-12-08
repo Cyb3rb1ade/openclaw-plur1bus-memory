@@ -69,6 +69,36 @@ function priorIncompleteStreak(rows, job, pendingKeys) {
   return streak;
 }
 
+function buildCompletedKeys(rows) {
+  const keys = new Set();
+  for (const row of rows) {
+    if (Array.isArray(row?.keys)) {
+      for (const key of row.keys) keys.add(key);
+    }
+  }
+  return keys;
+}
+
+function buildAbandonedKeys(rows) {
+  const keys = new Set();
+  for (const row of rows) {
+    if (row?.outcome === "abandoned" && Array.isArray(row?.pendingKeys)) {
+      for (const key of row.pendingKeys) keys.add(key);
+    }
+  }
+  return keys;
+}
+
+function countBreakerSessions(rows, sweep) {
+  let count = 0;
+  for (const row of rows) {
+    if (row.sweep === sweep && row.llmSession === true && BREAKER_PHASES.has(row.phase)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 /**
  * @param {{host: object, jobsRoot?: string|null, idFactory?: () => string, createLedger?: typeof createJobLedger}} options
  */
@@ -176,7 +206,7 @@ export function createJobRegistry({ host, jobsRoot = null, idFactory = () => ran
     owners.set(name, { body, defaultInput });
   }
 
-  function jobContext(inflight, { signal, input, snapshot, ledger }) {
+  function jobContext(inflight, { signal, input, snapshot, completedKeys, abandonedKeys, ledger }) {
     return Object.freeze({
       agentId: inflight.agentId,
       trigger: inflight.trigger,
@@ -195,11 +225,11 @@ export function createJobRegistry({ host, jobsRoot = null, idFactory = () => ran
         inflight.diaryTimezone = timezone ?? null;
         inflight.diaryDisabled = disabled === true;
       },
-      // Served from the one readAll() snapshot taken at the start of this
-      // run() (after recovery), not a fresh ledger read per call — this
-      // run's own row is not appended yet, so it is correctly absent here.
-      hasCompletedKey: (key) => snapshot.some((row) => Array.isArray(row.keys) && row.keys.includes(key)),
-      isAbandonedKey: (key) => snapshot.some((row) => row.outcome === "abandoned" && Array.isArray(row.pendingKeys) && row.pendingKeys.includes(key)),
+      // Served from the one snapshot/index taken at the start of this run()
+      // (after recovery), not a fresh ledger read per call — this run's own
+      // row is not appended yet, so it is correctly absent here.
+      hasCompletedKey: (key) => completedKeys.has(key),
+      isAbandonedKey: (key) => abandonedKeys.has(key),
       noteAbandonedKey: (key) => { if (key && !inflight.abandonedKeys.includes(key)) inflight.abandonedKeys.push(String(key)); },
       // Rows migrated during this run are appended to the ledger AND pushed
       // onto this same `snapshot` array (by reference) so a migration that
@@ -243,7 +273,14 @@ export function createJobRegistry({ host, jobsRoot = null, idFactory = () => ran
             agentId: inflight.agentId,
             appendRow: (row) => {
               ledger.append(row);
-              snapshot.push({ v: LEDGER_VERSION, ...row });
+              const materialized = { v: LEDGER_VERSION, ...row };
+              snapshot.push(materialized);
+              if (Array.isArray(materialized.keys)) {
+                for (const completedKey of materialized.keys) completedKeys.add(completedKey);
+              }
+              if (materialized.outcome === "abandoned" && Array.isArray(materialized.pendingKeys)) {
+                for (const pendingKey of materialized.pendingKeys) abandonedKeys.add(pendingKey);
+              }
             },
             clock,
             logger: host.logger,
@@ -380,6 +417,8 @@ export function createJobRegistry({ host, jobsRoot = null, idFactory = () => ran
     // count below is served from this snapshot, not a fresh ledger read per
     // call (owner addendum, PR-08 = a).
     let snapshot = [];
+    let completedKeys = new Set();
+    let abandonedKeys = new Set();
     if (jobsRoot) {
       let markerWritten = false;
       try {
@@ -387,7 +426,16 @@ export function createJobRegistry({ host, jobsRoot = null, idFactory = () => ran
         recoverOnce(agentId, ledger);
         ledger.writeMarker(inflight);
         markerWritten = true;
-        snapshot = ledger.readAll();
+        if (typeof ledger.snapshot === "function") {
+          const snap = ledger.snapshot();
+          snapshot = snap.rows;
+          completedKeys = snap.completedKeys instanceof Set ? new Set(snap.completedKeys) : buildCompletedKeys(snapshot);
+          abandonedKeys = snap.abandonedKeys instanceof Set ? new Set(snap.abandonedKeys) : buildAbandonedKeys(snapshot);
+        } else {
+          snapshot = ledger.readAll();
+          completedKeys = buildCompletedKeys(snapshot);
+          abandonedKeys = buildAbandonedKeys(snapshot);
+        }
       } catch (writeError) {
         // A throw after the marker was actually written (e.g. readAll()
         // fails on a subsequent read) must not leave a marker with no row
@@ -448,7 +496,7 @@ export function createJobRegistry({ host, jobsRoot = null, idFactory = () => ran
     if (ledger && BREAKER_PHASES.has(spec.phase) && !preSkip) {
       const sweep = sweepKey(inflight.startedAt);
       const sessionKey = `${agentId}\u0000${sweep}`;
-      const sessions = snapshot.filter((row) => row.sweep === sweep && row.llmSession === true && BREAKER_PHASES.has(row.phase)).length
+      const sessions = countBreakerSessions(snapshot, sweep)
         + (inflightSessions.get(sessionKey) ?? 0);
       if (sessions >= BREAKER_LIMIT) {
         return finish(inflight, jobExit("skipped", "circuit_open", {
@@ -471,7 +519,7 @@ export function createJobRegistry({ host, jobsRoot = null, idFactory = () => ran
         if (resolved?.preSkip) {
           exit = jobExit("skipped", resolved.preSkip.reason, resolved.preSkip.output);
         } else {
-          const value = await owner.body(name, jobContext(inflight, { signal, input: resolved, snapshot, ledger }));
+          const value = await owner.body(name, jobContext(inflight, { signal, input: resolved, snapshot, completedKeys, abandonedKeys, ledger }));
           exit = value && value[EXIT] ? value : jobExit("completed", undefined, value);
         }
       }
@@ -501,7 +549,7 @@ export function createJobRegistry({ host, jobsRoot = null, idFactory = () => ran
 
   /** @returns {BreakerState} */
   function breakerFor(agentId, sweep, rows) {
-    const sessions = rows.filter((row) => row.sweep === sweep && row.llmSession === true && BREAKER_PHASES.has(row.phase)).length
+    const sessions = countBreakerSessions(rows, sweep)
       + (inflightSessions.get(`${agentId}\u0000${sweep}`) ?? 0);
     return { sweep, sessions, limit: BREAKER_LIMIT, open: sessions >= BREAKER_LIMIT };
   }
@@ -549,7 +597,7 @@ export function createJobRegistry({ host, jobsRoot = null, idFactory = () => ran
         if (statError?.code !== "ENOENT") throw statError;
       }
       if (stat) {
-        const key = `${stat.size}:${stat.mtimeMs}`;
+        const key = `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
         const cached = ledgerHealthCache.get(agentId);
         if (cached && cached.key === key) {
           ({ rows, unreadable: unreadableLines } = cached);

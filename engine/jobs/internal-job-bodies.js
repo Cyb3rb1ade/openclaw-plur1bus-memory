@@ -38,6 +38,7 @@ import { ensureSharedPoolFtsIndexes, lexicalArmWantsIndex } from "../../lib/fts-
 import { readReplyOutcomeLog } from "../../lib/reply-outcome-tracking.js";
 import { activateSkillProposal } from "../../lib/telegram-commands/skill-commands.js";
 import { describeError, shortHash, summarizeJobResultForLog, summarizeAfterthoughtResultForLog, summarizePersonaResultForLog, summarizeReminderResultForLog } from "../../lib/log-redact.js";
+import { withTimeout } from "../../lib/with-timeout.js";
 
 function scheduledSupersessionAgents(host) {
   const hostConfig = host.runtime?.config?.current?.() || host.config?.();
@@ -653,11 +654,15 @@ export function createInternalJobBodies(ctx) {
           ? { sent: result?.sent === true, skipped: result?.skipped === true, reason: result?.reason }
           : summarizeAfterthoughtResultForLog(result);
         host.logger.info(`plur1bus internal afterthought[${internalAgent}]: ${JSON.stringify(afterthoughtLog)}`);
-        return cronInternal
+        const afterthoughtReply = cronInternal
           // Der Gesprächs-Nachgedanke stellt selbst in die Sitzung zu; die
           // Cron-Antwort trägt dann keinen Text mehr.
           ? formatAfterthoughtCronReply(conversationHost ? { ...result, text: undefined } : result)
           : formatJsonCommandResult({ job: "afterthought", ...result });
+        if (result?.skipped === true) {
+          return jobCtx.skip(result.reason || "skipped", afterthoughtReply);
+        }
+        return afterthoughtReply;
       }
       if (subKey === "persona-evolve") {
         if ((cfg.personaVoice?.enabled ?? true) === false
@@ -954,10 +959,13 @@ export function createInternalJobBodies(ctx) {
           // blockieren dieselben drei Zeilen am Kopf jeden Lauf.
           const rowFailures = emotionRefineRowFailures.get(internalAgent) || new Map();
           emotionRefineRowFailures.set(internalAgent, rowFailures);
-          const rows = await agentDb.table.query()
+          const pendingQuery = agentDb.table.query()
             .where(`emotionStatus = 'pending_t3' OR importanceStatus = '${IMPORTANCE_STATUS.PENDING}'`)
             .limit(EMOTION_REFINE_MAX_ROWS + 1 + rowFailures.size)
             .toArray();
+          const rows = typeof agentDb._read === "function"
+            ? await agentDb._read(pendingQuery, `emotion-refine.query:${internalAgent}`)
+            : await withTimeout(pendingQuery, Math.min(30_000, EMOTION_REFINE_DEADLINE_MS || 30_000), `emotion-refine.query:${internalAgent}`);
           if (!encodingCallLlm) {
             counts.pending = rows.length;
             return { ...counts, skipped: true, reason: "no_llm_route" };
@@ -966,9 +974,15 @@ export function createInternalJobBodies(ctx) {
           const retryRows = [];
           for (const row of rows) {
             const failure = rowFailures.get(String(row.id));
-            if (!failure) freshRows.push(row);
-            else if (refineStartedAt - failure.at >= EMOTION_REFINE_ROW_RETRY_MS) retryRows.push(row);
-            else counts.deferred++;
+            if (!failure) {
+              freshRows.push(row);
+            } else {
+              const backoffMs = failure.kind === "poisoned"
+                ? EMOTION_REFINE_ROW_RETRY_MS * Math.min(16, 2 ** Math.max(0, (failure.count || 1) - 1))
+                : EMOTION_REFINE_ROW_RETRY_MS;
+              if (refineStartedAt - failure.at >= backoffMs) retryRows.push(row);
+              else counts.deferred++;
+            }
           }
           const batch = [...freshRows, ...retryRows].slice(0, EMOTION_REFINE_MAX_ROWS);
           counts.scanned = batch.length;
@@ -1011,15 +1025,22 @@ export function createInternalJobBodies(ctx) {
               // nichts dahinter je wieder bewertet. Sie wird einfach
               // übersprungen, separat gezählt, und beim nächsten Lauf erneut
               // versucht.
+              const rowId = String(row.id);
+              const existingFailure = rowFailures.get(rowId);
               if (encoding?.callFailed) {
-                const rowId = String(row.id);
-                const knownFailure = rowFailures.has(rowId);
+                const knownFailure = Boolean(existingFailure);
                 rowFailures.delete(rowId);
-                rowFailures.set(rowId, { at: Date.now() });
+                rowFailures.set(rowId, { at: Date.now(), kind: "call_failed", count: (existingFailure?.count || 0) + 1 });
                 while (rowFailures.size > EMOTION_REFINE_MAX_ROWS * 10) rowFailures.delete(rowFailures.keys().next().value);
                 counts.failed++;
                 if (!knownFailure && ++consecutiveFailures >= EMOTION_REFINE_MAX_CONSECUTIVE_FAILURES) break;
               } else {
+                // Vergiftete Zeile (unparsbare Antwort / Modell-Verweigerung):
+                // Breaker nicht auslösen, aber mit Backoff in rowFailures
+                // parken, damit sie nicht jeden Stundentakt erneut verfeuert.
+                rowFailures.delete(rowId);
+                rowFailures.set(rowId, { at: Date.now(), kind: "poisoned", count: (existingFailure?.count || 0) + 1 });
+                while (rowFailures.size > EMOTION_REFINE_MAX_ROWS * 10) rowFailures.delete(rowFailures.keys().next().value);
                 counts.poisoned++;
               }
               continue;

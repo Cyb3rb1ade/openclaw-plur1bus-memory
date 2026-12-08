@@ -112,7 +112,9 @@ export function createAfterthoughtHost({
   async function inspect(session) {
     const target = scope(session);
     const runtime = await runtimes();
-    const entry = runtime.sessionRuntime.getSessionEntry({ ...target, readConsistency: "latest" });
+    const entry = typeof runtime.sessionRuntime.getSessionEntryAsync === "function"
+      ? await runtime.sessionRuntime.getSessionEntryAsync({ ...target, readConsistency: "latest" })
+      : await runtime.sessionRuntime.getSessionEntry({ ...target, readConsistency: "latest" });
     if (!entry || entry.sessionId !== session.sessionId) throw new Error("session_changed");
     if (typeof api?.runtime?.gateway?.readSessionFacts !== "function") throw new Error("host_unavailable");
     const result = await api.runtime.gateway.readSessionFacts({ sessionKeys: [session.sessionKey] });

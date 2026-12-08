@@ -46,7 +46,9 @@ export function createGroupAddressFacts() {
   }
   function forSession(value) {
     const sessionKey = normalizeMemorySessionKey(value);
-    return messageId => inboundFacts.get(JSON.stringify([sessionKey, messageId]));
+    return messageId => (messageId === undefined || messageId === null || messageId === ""
+      ? undefined
+      : inboundFacts.get(JSON.stringify([sessionKey, String(messageId)])));
   }
   return { observe, forSession };
 }

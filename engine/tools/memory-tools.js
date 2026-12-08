@@ -52,6 +52,7 @@ import { guardWorkspaceTools } from "../../lib/workspace-policy-guard.js";
 import { describeError, describeText } from "../../lib/log-redact.js";
 import { prepareEmbeddingText } from "../../lib/embedding-text.js";
 import { writeFileAtomicSync } from "../../lib/atomic-file.js";
+import { withTimeout } from "../../lib/with-timeout.js";
 import { createMemoryExpandTool } from "./memory-expand.js";
 import { formatToolMemoryBody, formatToolMemoryHeader, toolQuoteOwners } from "./memory-tool-output.js";
 
@@ -530,10 +531,11 @@ export function createMemoryTools(ctx) {
                       addTraceStoreDecision(trace, { action: "merge_aborted", memoryId: authoritativeCandidate.id, reason: "meaningful difference" });
                     } else {
                       try {
-                        mergeResult = await Promise.race([
+                        mergeResult = await withTimeout(
                           callMergeCheck(authoritativeCandidate.text, params.text, mergingLlmCfg, agentId),
-                          new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 30000)),
-                        ]);
+                          30_000,
+                          "memory_store.mergeCheck",
+                        );
                       } catch (mergeErr) {
                         host.logger.warn("memory-lancedb-namespaced: merge check skipped", {
                           errorClass: normalizedLlmErrorClass(mergeErr),
@@ -705,9 +707,47 @@ export function createMemoryTools(ctx) {
                 }
                 return contextAllows(card, forgetPolicy);
               }
-              // Sessionless caller context fails closed on chat-bound records.
-              if (cardChat.chatKey) return false;
+              // Sessionless caller context fails closed on chat-bound and legacy DM records.
+              if (cardChat.chatKey || cardOrigin === "dm") return false;
               return true;
+            };
+            const FORGET_QUERY_PREFILTER_LIMIT = 25;
+            const FORGET_QUERY_MAX_RESULTS = 5;
+            const loadCardsByIds = async (ids) => {
+              const uniqueIds = [...new Set(ids.filter(Boolean))];
+              if (uniqueIds.length === 0) return new Map();
+              if (typeof db.getByIds === "function") {
+                const loaded = await db.getByIds(uniqueIds);
+                if (loaded instanceof Map) return loaded;
+              }
+              const fetched = await Promise.all(uniqueIds.map(async (id) => [id, await db.getById(id)]));
+              return new Map(fetched.filter(([, card]) => Boolean(card)));
+            };
+            const formatForgetCandidateLine = (hit) => {
+              const card = hit.card;
+              // Safe disambiguation metadata (no raw plaintext) only for
+              // authorized active sameChat hits; foreign/deleted stay ID-only.
+              if (!forgetPolicy || originRelation(card, forgetPolicy.request) !== "sameChat") {
+                return card.id;
+              }
+              const meta = [];
+              const createdAt = Number(card.createdAt);
+              if (Number.isFinite(createdAt) && createdAt > 0) {
+                meta.push(new Date(createdAt).toISOString().slice(0, 10));
+              }
+              if (card.category) meta.push(String(card.category));
+              const chunkTotal = Number(card.chunkTotal);
+              if (Number.isFinite(chunkTotal) && chunkTotal > 1) {
+                const chunkIndex = Number(card.chunkIndex);
+                const part = Number.isFinite(chunkIndex) ? chunkIndex + 1 : 1;
+                meta.push(`chunk ${part}/${chunkTotal}`);
+              } else if (card.chunkGroupId) {
+                meta.push("chunked");
+              }
+              if (Number.isFinite(hit.score)) {
+                meta.push(`score=${hit.score.toFixed(2)}`);
+              }
+              return meta.length > 0 ? `${card.id} (${meta.join(", ")})` : card.id;
             };
             if (params.memoryId) {
               // Kanonischer Tombstone-Vorgang (Archive-First, kein physischer Delete).
@@ -751,12 +791,25 @@ export function createMemoryTools(ctx) {
               // Aktive Treffer vor Zählung/Anzeige gegen den vollständigen
               // Datensatz auf Scope-ACL, Vertraulichkeit und Löschrecht prüfen;
               // unberechtigte Treffer werden wie "No matching memory found" behandelt.
-              const rawResults = await db.search(vector, 5, forgetThreshold);
+              const rawResults = await db.search(vector, FORGET_QUERY_PREFILTER_LIMIT, forgetThreshold);
+              const candidateHits = rawResults.filter((hit) => {
+                const entry = hit?.entry;
+                if (!entry?.id) return false;
+                // Fast pre-check when search projected ACL/chat fields; full
+                // authoritative verification still runs on hydrated cards below.
+                const hasProjectedAuthFields = entry.scope !== undefined
+                  && entry.origin !== undefined
+                  && entry.sessionKey !== undefined
+                  && entry.sensitivity !== undefined;
+                return !hasProjectedAuthFields || cardAllowedForForget(entry);
+              });
+              const hydratedActive = await loadCardsByIds(candidateHits.map((hit) => hit.entry.id));
               const results = [];
-              for (const hit of rawResults) {
-                const candidateCard = await db.getById(hit.entry.id);
+              for (const hit of candidateHits) {
+                const candidateCard = hydratedActive.get(hit.entry.id);
                 if (cardAllowedForForget(candidateCard)) {
                   results.push({ ...hit, card: candidateCard });
+                  if (results.length >= FORGET_QUERY_MAX_RESULTS) break;
                 }
               }
               if (results.length === 0) {
@@ -766,23 +819,23 @@ export function createMemoryTools(ctx) {
                 // bewertet, ACL- und vertraulichkeitsgeprüft, und recovery-fähig
                 // machen. KEIN Klartext gelöschter Inhalte in Kandidatenlisten
                 // oder Erfolgsmeldungen.
-                const deleted = await db.searchDeleted(vector, 5, forgetThreshold);
-                const accessibleIds = [];
+                const deleted = await db.searchDeleted(vector, FORGET_QUERY_PREFILTER_LIMIT, forgetThreshold);
+                const hydratedDeleted = await loadCardsByIds(deleted.map((row) => row?.id));
+                const accessibleDeleted = [];
                 for (const deletedRow of deleted) {
-                  const deletedCard = await db.getById(deletedRow.id);
-                  if (cardAllowedForForget(deletedCard)) accessibleIds.push(deletedRow.id);
+                  const deletedCard = hydratedDeleted.get(deletedRow?.id);
+                  if (cardAllowedForForget(deletedCard)) {
+                    accessibleDeleted.push({ id: deletedRow.id, card: deletedCard });
+                    if (accessibleDeleted.length >= FORGET_QUERY_MAX_RESULTS) break;
+                  }
                 }
-                if (accessibleIds.length === 0) {
+                if (accessibleDeleted.length === 0) {
                   return { content: [{ type: "text", text: "No matching memory found." }] };
                 }
-                if (accessibleIds.length > 1) {
-                  return { content: [{ type: "text", text: `Found ${accessibleIds.length} already-forgotten candidates. Specify memoryId:\n${accessibleIds.join("\n")}` }] };
+                if (accessibleDeleted.length > 1) {
+                  return { content: [{ type: "text", text: `Found ${accessibleDeleted.length} already-forgotten candidates. Specify memoryId:\n${accessibleDeleted.map((item) => item.id).join("\n")}` }] };
                 }
-                const deletedId = accessibleIds[0];
-                const deletedCard = await db.getById(deletedId);
-                if (!deletedCard || !cardAllowedForForget(deletedCard)) {
-                  return { content: [{ type: "text", text: "No matching memory found." }] };
-                }
+                const { id: deletedId, card: deletedCard } = accessibleDeleted[0];
                 try {
                   await tombstoneMemoryWithAudit({
                     db, card: deletedCard, agentId,
@@ -801,7 +854,7 @@ export function createMemoryTools(ctx) {
                 return { content: [{ type: "text", text: `Forgotten (audit recovered for ${deletedId}).` }] };
               }
               if (results.length > 1) {
-                const list = results.map((r) => r.card.id).join("\n");
+                const list = results.map((r) => formatForgetCandidateLine(r)).join("\n");
                 return { content: [{ type: "text", text: `Found ${results.length} candidates. Specify memoryId:\n${list}` }] };
               }
               const card = results[0].card;
@@ -894,7 +947,10 @@ export function createMemoryTools(ctx) {
             }
             try {
               if (await db.init() === false) return { texts: [], staleKeys: [] };
-              const rows = await db.table.query().where(`id IN (${inList})`).toArray();
+              const pendingQuery = db.table.query().where(`id IN (${inList})`).toArray();
+              const rows = typeof db._read === "function"
+                ? await db._read(pendingQuery, `knowledge_update.pending:${agentId}`)
+                : await withTimeout(pendingQuery, 30_000, `knowledge_update.pending:${agentId}`);
               const keyById = new Map(agentPending.map(p => [p.memoryId, p.key]));
               const staleKeys = selectStalePendingKeys({ pending: agentPending, rows, queriedIds: selectSafeUuids(pendingIds, 100) });
               const stale = new Set(staleKeys);

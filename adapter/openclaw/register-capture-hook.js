@@ -39,7 +39,13 @@ export function registerCaptureHook(ctx) {
     const resolveTranscriptSources = createCaptureTranscriptSources({ api: ctx.api });
     onCapture = (event, hookCtx, opts) => handler(event, hookCtx, { ...opts, resolveTranscriptSources });
   }
-  ctx.api.on("agent_end", onCapture, { timeoutMs: jobTimeoutMs > captureTimeoutMs ? jobTimeoutMs + 5_000 : DEFAULT_CAPTURE_TIMEOUT_MS });
+  const hookTimeoutMs = Math.max(
+    DEFAULT_CAPTURE_TIMEOUT_MS,
+    jobTimeoutMs > captureTimeoutMs || jobTimeoutMs > DEFAULT_CAPTURE_TIMEOUT_MS
+      ? jobTimeoutMs + 5_000
+      : DEFAULT_CAPTURE_TIMEOUT_MS,
+  );
+  ctx.api.on("agent_end", onCapture, { timeoutMs: hookTimeoutMs });
 
   if (ctx.checkpointStore) {
     ctx.api.on("before_compaction", (event, hookCtx) => {

@@ -21,6 +21,8 @@ const VECTOR_DIM = 384;
 
 const textVector = (text) => sha256TextVector(text, VECTOR_DIM);
 
+const OWNER_ID = "owner-1";
+
 function makeMockApi(baseDbPath) {
   const noop = () => {};
   return {
@@ -35,6 +37,7 @@ function makeMockApi(baseDbPath) {
       neo: { enabled: false },
       gc: { enabled: false },
     },
+    config: { channels: { telegram: { allowFrom: [OWNER_ID] } } },
     logger: { info: noop, warn: noop, error: noop, debug: noop },
     resolvePath: (path) => path,
     registerCommand: noop,
@@ -94,7 +97,15 @@ describe("memory_forget Scope-Enforcement (workspace/user)", () => {
     const wsB = makeTempDir("plur1bus-scope-wsb-");
     const text = `workspace scoped target ${randomUUID()}`;
 
-    const toolsA = toolsFor({ agentId, workspaceDir: wsA });
+    const toolsA = toolsFor({
+      agentId,
+      workspaceDir: wsA,
+      sessionKey: `agent:${agentId}:telegram:default:direct:${OWNER_ID}`,
+      chatKind: "direct",
+      messageChannel: "telegram",
+      agentAccountId: "default",
+      requesterSenderId: OWNER_ID,
+    });
     const storeTool = toolsA.find((t) => t.name === "memory_store");
     const stored = await storeTool.execute("store", { text, category: "fact", scope: "workspace" });
     assert.equal(stored.details.action, "stored");
@@ -126,7 +137,15 @@ describe("memory_forget Scope-Enforcement (workspace/user)", () => {
     const wsB = makeTempDir("plur1bus-scope-recb-");
     const text = `recovery scoped target ${randomUUID()}`;
 
-    const toolsA = toolsFor({ agentId, workspaceDir: wsA });
+    const toolsA = toolsFor({
+      agentId,
+      workspaceDir: wsA,
+      sessionKey: `agent:${agentId}:telegram:default:direct:${OWNER_ID}`,
+      chatKind: "direct",
+      messageChannel: "telegram",
+      agentAccountId: "default",
+      requesterSenderId: OWNER_ID,
+    });
     const storeTool = toolsA.find((t) => t.name === "memory_store");
     const forgetA = toolsA.find((t) => t.name === "memory_forget");
     const stored = await storeTool.execute("store", { text, category: "fact", scope: "workspace" });

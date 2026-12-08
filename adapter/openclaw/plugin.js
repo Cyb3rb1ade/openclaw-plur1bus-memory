@@ -37,7 +37,7 @@ import { registerMaintenanceHook } from "./register-maintenance-hook.js";
 import { registerRecallHook } from "./register-recall-hook.js";
 import { agentContextFromCommand } from "./turn-principal.js";
 import { registerCaptureHook } from "./register-capture-hook.js";
-import { registerChatCommands, registerSkillProposalListener } from "./register-commands.js";
+import { registerChatCommands } from "./register-commands.js";
 import { registerPromptSupplements } from "./register-prompt-supplements.js";
 import { createLightVoicePromptContext, registerVoiceModelOverride } from "./register-voice-mode.js";
 import { registerMemoryTools, registerMemoryCapability } from "./register-tools.js";
@@ -321,8 +321,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
       if (options) api.on(hookName, handler, options); else api.on(hookName, handler);
     }
   }
-  // 5. skill_proposal_changed.
-  registerSkillProposalListener({ api, ...internals });
+  // 5. (removed in v7.24.0: OpenClaw dropped the `skill_proposal_changed` host hook).
   // 6. Obsidian bridge lifecycle.
   if (obsidianBridgeEnabled) {
     registerObsidianBridgeLifecycle({ api, bridgeService, host, obsidianBridgeCfg });
@@ -567,7 +566,13 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
     observe: observeAfterthoughtActivity,
     classifyIncognito: internals.classifyHostIncognitoSession,
     isAllowed: (event, ctx) => automaticWorkspacePolicyDecision(event, ctx).allowed,
-    resolveSession: ({ agentId, sessionKey }) => host.runtime?.agent?.session?.getSessionEntry?.({ agentId, sessionKey, readConsistency: "latest" }),
+    resolveSession: async ({ agentId, sessionKey }) => {
+      const sessionApi = host.runtime?.agent?.session;
+      if (typeof sessionApi?.getSessionEntryAsync === "function") {
+        return await sessionApi.getSessionEntryAsync({ agentId, sessionKey, readConsistency: "latest" });
+      }
+      return sessionApi?.getSessionEntry?.({ agentId, sessionKey, readConsistency: "latest" });
+    },
   };
   registerAfterthoughtActivityHooks({ ...afterthoughtActivityOptions, phases: ["start"] });
 

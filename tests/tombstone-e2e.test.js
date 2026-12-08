@@ -18,6 +18,8 @@ function makeVector() {
   return vector;
 }
 
+const OWNER_ID = "owner-1";
+
 function makeMockApi(baseDbPath) {
   const noop = () => {};
   return {
@@ -31,6 +33,7 @@ function makeMockApi(baseDbPath) {
       neo: { enabled: false },
       gc: { enabled: false },
     },
+    config: { channels: { telegram: { allowFrom: [OWNER_ID] } } },
     logger: { info: noop, warn: noop, error: noop, debug: noop },
     resolvePath: (path) => path,
     registerCommand: noop,
@@ -63,7 +66,15 @@ describe("tombstone end-to-end (real plugin store → forget → re-store)", () 
   });
 
   function toolsFor(agentId, workspaceDir) {
-    return api._toolFactory({ agentId, workspaceDir });
+    return api._toolFactory({
+      agentId,
+      workspaceDir,
+      sessionKey: `agent:${agentId}:telegram:default:direct:${OWNER_ID}`,
+      chatKind: "direct",
+      messageChannel: "telegram",
+      agentAccountId: "default",
+      requesterSenderId: OWNER_ID,
+    });
   }
 
   async function store(agentId, workspaceDir, text) {

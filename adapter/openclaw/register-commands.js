@@ -31,7 +31,7 @@ import { recordFeedback } from "../../lib/feedback-log.js";
 import { pickTone, resolveLocale, t } from "../../lib/i18n.js";
 import { INPUT_LIMITS, validateCommandArgs, validateCorrectionText, validateSemanticCommandArgs } from "../../lib/input-limits.js";
 import { sanitizeMemoryTextForPrompt } from "../../lib/memory-context-sanitize.js";
-import { resolveHostCommandMemoryContext, resolveSessionOwnerMemoryContext, resolveMemoryRequestContext } from "../../lib/memory-request-context.js";
+import { resolveHostCommandMemoryContext, resolveSessionOwnerMemoryContext } from "../../lib/memory-request-context.js";
 import { embeddingDimensionProfiles } from "../../lib/providers/dimensions.js";
 import { checkRuntimePressure } from "../../lib/runtime-pressure-gate.js";
 import { createConfirmation, isAuthorized } from "../../lib/security.js";
@@ -52,13 +52,10 @@ import { safeUuid } from "../../lib/sql-safety.js";
 import { listFeatures, renderFeatureList, renderToggleResult, toggleFeature } from "../../lib/telegram-commands/feature-toggle.js";
 import { parseCorrection, renderCandidateChoice, resolveCandidates, shareFailureCode } from "../../lib/telegram-commands/memory-edit.js";
 import { formatResults as formatMemoryResults, parseMemoryFeedback, parseQuery as parseMemoryQuery, queryMemoryAcrossAccessPools } from "../../lib/telegram-commands/memory-query.js";
-import { activateSkillProposal, rejectSkillProposal, rejectSkillProposalWithWorkshop, retireActiveSkill, createSkillWorkshopLifecycleSynchronizer } from "../../lib/telegram-commands/skill-commands.js";
+import { activateSkillProposal, rejectSkillProposal, rejectSkillProposalWithWorkshop, retireActiveSkill } from "../../lib/telegram-commands/skill-commands.js";
 import { runSpeakerClearCommand, runSpeakerConfirmCommand, runSpeakerListCommand, runSpeakerNameCommand, runSpeakerProposalsCommand, runSpeakerRejectCommand } from "../../lib/telegram-commands/speaker-mapping.js";
 import { collectStatusData } from "../../lib/telegram-commands/status-data.js";
 import { renderStatus } from "../../lib/telegram-commands/status.js";
-import { resolve } from "node:path";
-import { markProposalStatus, patchProposal } from "../../lib/jobs/skill-miner/proposal-writer.js";
-import { listNeoWorkspaceKeys } from "../../lib/neo-arch.js";
 import { safeDebug, safeWarn } from "../../lib/safe-logging.js";
 import { createGatewayLogWatch, resolveGatewayLogFiles, scanGatewayLog } from "../../lib/health-watch.js";
 import { registerVoiceModeSwitch } from "./register-voice-mode.js";
@@ -408,10 +405,15 @@ export function registerChatCommands(ctx) {
     // Bind conversation identity to the persisted session, not to the id
     // the host minted for this one call (see resolveHostCommandMemoryContext).
     resolveSessionEntry: async ({ agentId, sessionKey }) => {
-      const getSessionEntry = host.runtime?.agent?.session?.getSessionEntry;
-      if (typeof getSessionEntry !== "function") return { available: false };
+      const sessionApi = host.runtime?.agent?.session;
+      const readSessionEntry = typeof sessionApi?.getSessionEntryAsync === "function"
+        ? (params) => sessionApi.getSessionEntryAsync(params)
+        : (typeof sessionApi?.getSessionEntry === "function"
+          ? (params) => sessionApi.getSessionEntry(params)
+          : null);
+      if (!readSessionEntry) return { available: false };
       try {
-        return { available: true, entry: getSessionEntry({ agentId, sessionKey, readConsistency: "latest" }) ?? null };
+        return { available: true, entry: (await readSessionEntry({ agentId, sessionKey, readConsistency: "latest" })) ?? null };
       } catch {
         // A lookup that throws is not evidence of anything; keep today's binding.
         return { available: false };
@@ -425,11 +427,21 @@ export function registerChatCommands(ctx) {
   // driven from the CLI for that conversation. Other session kinds keep
   // the plain agent/workspace context.
   const resolveSessionPolicyMemoryContext = async ({ sessionKey, agentId: suppliedAgentId }) => {
-    const sessionEntryFor = (agentId) => host.runtime.agent.session.getSessionEntry({
-      agentId,
-      sessionKey,
-      readConsistency: "latest",
-    });
+    const sessionEntryFor = async (agentId) => {
+      const sessionApi = host.runtime?.agent?.session;
+      if (typeof sessionApi?.getSessionEntryAsync === "function") {
+        return await sessionApi.getSessionEntryAsync({
+          agentId,
+          sessionKey,
+          readConsistency: "latest",
+        });
+      }
+      return await sessionApi.getSessionEntry({
+        agentId,
+        sessionKey,
+        readConsistency: "latest",
+      });
+    };
     return resolveSessionOwnerMemoryContext({
       sessionKey,
       agentId: suppliedAgentId,
@@ -438,13 +450,13 @@ export function registerChatCommands(ctx) {
       workspaceAliases: memoryWorkspaceAliases,
       requireWorkspace: true,
       resolveAgentWorkspaceDir: async (_config, agentId) => {
-        const sessionEntry = sessionEntryFor(agentId);
+        const sessionEntry = await sessionEntryFor(agentId);
         return sessionEntry?.spawnedCwd
           || sessionEntry?.spawnedWorkspaceDir
           || sessionEntry?.worktree?.canonicalWorkspaceDir
           || await host.runtime.agent.resolveAgentWorkspaceDir(api.config, agentId);
       },
-      resolveSessionEntry: async ({ agentId }) => ({ available: true, entry: sessionEntryFor(agentId) }),
+      resolveSessionEntry: async ({ agentId }) => ({ available: true, entry: await sessionEntryFor(agentId) }),
     });
   };
 
@@ -1502,89 +1514,4 @@ export function registerChatCommands(ctx) {
     resolveDenialLocale,
     resolveRegisteredMemoryContext,
   };
-}
-
-/**
- * Keep the local skill-proposal ledger in step with OpenClaw's Skill Workshop
- * (`skill_proposal_changed`; was inline in index.js register()). Optional host
- * capability: registers nothing without `api.on`.
- *
- * @param {Record<string, any>} ctx Registration context: EngineInternals plus `api`.
- * @returns {void}
- */
-export function registerSkillProposalListener(ctx) {
-  const {
-    api,
-    host,
-    memoryWorkspaceAliases,
-    neoRoot,
-    pool,
-  } = ctx;
-  if (typeof api.on === "function") {
-    const synchronizeSkillWorkshopLifecycle = createSkillWorkshopLifecycleSynchronizer({
-      resolveProposalWorkspaces: ({ eventWorkspaceDir }) => [
-        eventWorkspaceDir,
-        ...listNeoWorkspaceKeys(neoRoot).map((workspaceKey) =>
-          resolve(neoRoot, "workspaces", workspaceKey)),
-      ],
-      onApplied: async ({ workspaceDir, eventWorkspaceDir, agentId, localProposal, workshopEvent }) => {
-        const lifecycleMemoryCtx = resolveMemoryRequestContext({
-          agentId,
-          workspaceDir: eventWorkspaceDir,
-        }, { workspaceAliases: memoryWorkspaceAliases });
-        return activateSkillProposal(workspaceDir, localProposal.id, {
-          agentId,
-          logger: host.logger,
-          committedWorkshopEvent: workshopEvent,
-          memoryCtx: lifecycleMemoryCtx,
-          loadEvidenceRecord: async (memoryId) => pool.withAuthoritativeReadDb(
-            agentId,
-            async (db) => db.getById(memoryId),
-          ),
-          applyEpistemicStatus: async (memoryId, nextStatus) => pool.withWriteDb(
-            agentId,
-            (db) => applyEpistemicStatusToLanceDb(db, memoryId, nextStatus, {
-              ctx: lifecycleMemoryCtx,
-              actor: "openclaw-skill-workshop",
-              // "system" was never a legal tier, so every evidence
-              // transition of an externally applied skill failed and the
-              // local record stayed at activation_partial for good.
-              actorTier: "system:skill-workshop",
-              authorized: false,
-              workspaceDir: eventWorkspaceDir,
-              reason: "skill-workshop-lifecycle",
-            }),
-          ),
-        });
-      },
-      onRejected: async ({ workspaceDir, localProposal }) => {
-        const marked = markProposalStatus(workspaceDir, localProposal.id, "rejected");
-        if (!marked.ok) return marked;
-        return patchProposal(workspaceDir, localProposal.id, {
-          openClawWorkshop: {
-            ...localProposal.openClawWorkshop,
-            status: "rejected",
-          },
-        });
-      },
-    });
-    api.on(
-      "skill_proposal_changed",
-      async (event, context) => {
-        try {
-          return await synchronizeSkillWorkshopLifecycle(event, context);
-        } catch (error) {
-          safeWarn(host.logger, "skill-workshop-lifecycle", error, {
-            proposalId: event?.proposal?.id,
-            action: event?.action,
-          });
-          throw error;
-        }
-      },
-      {
-        registrationId: "plur1bus-skill-workshop-lifecycle-v1",
-        timeoutMs: 30_000,
-      },
-    );
-  }
 }

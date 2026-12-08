@@ -635,12 +635,47 @@ describe("autoApplyEvidence direct-repeated security boundaries", () => {
 
   it("allows >=2 clean direct-DM user observed rows only under explicit direct-repeated policy", () => {
     assert.deepEqual(
-      assessAutoApplyEvidenceEligibility([cleanObserved(), cleanObserved()], { policy: "direct-repeated" }),
+      assessAutoApplyEvidenceEligibility([cleanObserved({ id: "obs-1" }), cleanObserved({ id: "obs-2" })], { policy: "direct-repeated" }),
       { eligible: true, reason: "repeated_direct_user_evidence" },
     );
     assert.deepEqual(
-      assessAutoApplyEvidenceEligibility([cleanObserved()], { policy: "direct-repeated" }),
+      assessAutoApplyEvidenceEligibility([cleanObserved({ id: "obs-1" })], { policy: "direct-repeated" }),
       { eligible: false, reason: "insufficient_repeated_evidence" },
+    );
+    // R-NEU-3: rows without any verifiable id or provenance must never count as independent evidence.
+    assert.deepEqual(
+      assessAutoApplyEvidenceEligibility([cleanObserved(), cleanObserved()], { policy: "direct-repeated" }),
+      { eligible: false, reason: "insufficient_repeated_evidence" },
+    );
+    // Live chunking bypass: two chunks from the same message/turn/chunkGroup count as 1 origin.
+    assert.deepEqual(
+      assessAutoApplyEvidenceEligibility([
+        cleanObserved({ id: "chunk-1", sourceMessageId: "msg-42" }),
+        cleanObserved({ id: "chunk-2", sourceMessageId: "msg-42" }),
+      ], { policy: "direct-repeated" }),
+      { eligible: false, reason: "insufficient_repeated_evidence" },
+    );
+    assert.deepEqual(
+      assessAutoApplyEvidenceEligibility([
+        cleanObserved({ id: "chunk-1", sourceTurnId: "turn-7" }),
+        cleanObserved({ id: "chunk-2", sourceTurnId: "turn-7" }),
+      ], { policy: "direct-repeated" }),
+      { eligible: false, reason: "insufficient_repeated_evidence" },
+    );
+    assert.deepEqual(
+      assessAutoApplyEvidenceEligibility([
+        cleanObserved({ id: "chunk-1", chunkGroupId: "cg-9" }),
+        cleanObserved({ id: "chunk-2", chunkGroupId: "cg-9" }),
+      ], { policy: "direct-repeated" }),
+      { eligible: false, reason: "insufficient_repeated_evidence" },
+    );
+    // Two chunks from two distinct messages pass.
+    assert.deepEqual(
+      assessAutoApplyEvidenceEligibility([
+        cleanObserved({ id: "chunk-1", sourceMessageId: "msg-1", chunkGroupId: "cg-1" }),
+        cleanObserved({ id: "chunk-2", sourceMessageId: "msg-2", chunkGroupId: "cg-2" }),
+      ], { policy: "direct-repeated" }),
+      { eligible: true, reason: "repeated_direct_user_evidence" },
     );
   });
 
