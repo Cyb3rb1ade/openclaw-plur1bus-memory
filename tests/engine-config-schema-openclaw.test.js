@@ -284,6 +284,9 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     // 7.21.1: the CRR timeout default moved from 50 to 250 ms.
     assert.equal(afterSchema.properties.conversationReactivationRecall.properties.timeoutMs.default, 250);
     afterSchema.properties.conversationReactivationRecall.properties.timeoutMs.default = 50;
+    // 7.23.2: skillMiner.autoApply documents fail-closed host default and direct-evidence gate.
+    assert.match(afterSchema.properties.skillMiner.properties.autoApply.description, /missing, "propose", or "off" leaves drafts pending/);
+    afterSchema.properties.skillMiner.properties.autoApply.description = before.configSchema.properties.skillMiner.properties.autoApply.description;
 
     assert.deepStrictEqual(stripAnnotations(afterSchema), stripAnnotations(before.configSchema));
     assert.deepStrictEqual(Object.keys(afterSchema.properties), Object.keys(before.configSchema.properties));
@@ -309,6 +312,8 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     assert.ok(!Object.hasOwn(before.uiHints, "captureGroupSpeakerContext"));
     assert.ok(Object.hasOwn(afterHints, "captureGroupSpeakerContext"));
     delete afterHints.captureGroupSpeakerContext;
+    assert.match(afterHints["skillMiner.enabled"]?.help || "", /fail-closed to pending review/);
+    afterHints["skillMiner.enabled"] = structuredClone(before.uiHints["skillMiner.enabled"]);
     assert.deepStrictEqual(afterHints, before.uiHints);
     assert.deepStrictEqual(Object.keys(afterHints), Object.keys(before.uiHints));
     // Allow-list of cliCommands additions since 72b6697f (HM1-R5): exactly

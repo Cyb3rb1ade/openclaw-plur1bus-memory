@@ -7,6 +7,12 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.23.3] — 2026-12-08
+
+### Korrigiert
+
+- **Manifest-Schema-Abgleich nach 7.23.2.** `openclaw.plugin.json` über `npm run gen:config-schema` mit der aktualisierten `skillMiner.autoApply`-Beschreibung aus `engine/config/engine-config.schema.json` synchronisiert und den Baseline-Test in `tests/engine-config-schema-openclaw.test.js` nachgezogen.
+
 ## [7.23.2] — 2026-12-08
 
 ### Sicherheit
