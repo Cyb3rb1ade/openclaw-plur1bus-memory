@@ -7,6 +7,24 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.25.0] — 2026-12-08
+
+### Hinzugefügt
+
+- **Neues Webinterface im Dual-Aufbau.** Die OpenClaw-Control-UI-Erweiterung nutzt auf OpenClaw 2026.12 eine native Single-Page-App (`dist/control-ui/jev-key/`, registriert über `host.ui.registerPage` und `host.ui.registerNavigation` unter der ID `plur1bus`), während die bisherige Route `/plugins/memory-lancedb-namespaced/control` als modularisierter SSR-Fallback (`lib/setup/control-ui/`) bestehen bleibt. Beide Oberflächen teilen sich den schreibenden Gateway-RPC `plur1bus.control.action` (`operator.write`), der nur bei `controlUi.writeActions !== "off"` registriert wird.
+- **Interaktive SVG-Visualisierungen und Live-Steuerung ohne externe Abhängigkeiten.** Die Übersicht und Detailansichten enthalten eine klickbare Memory-Pipeline-Architekturgrafik, ein Feature-Status-Donut-Diagramm, ein horizontales Balkendiagramm der größten Agent-Partitionen (`Cards` / `MB`), radiale GC-Headroom-Gauges, Balken für Supersession-Latenz und Backfill-Fortschritt sowie KPI-Sparklines aus den laufenden Polls. Die Kopfzeile bietet ein wählbares Auto-Reload-Intervall (`Auto`, `3s`, `10s`, `30s`, `Pausiert`) sowie zweisprachige `?`-Hilfe-Popovers (DE/EN) mit Wirkungs-Hinweis.
+- **205 gegen das Konfigurationsschema geprüfte Dashboard-Schalter über 34 Feature-Cards.** Alle 17 in `7.24.0` eingeführten Recall- und Embedding-Schalter (`embedding.cleanText.contextual`, `embedding.encodingFormat`, `recall.scopeArm.*`, `recall.neighborExpansion.*`, `recall.chronologicalGrouping`, `recall.relativeFreshness`, `recall.temporalSoftBoost`, `recall.lexicalArm.germanVariants`, `recall.adaptiveWidth.minAnchorScore`, `recall.supersession.includeExplicitStores`) sowie `emotion.jev.*`, `recall.lexicalArm.*`, `recall.adaptiveWidth.*`, `runtime.*`, `obsidianBridge.*` und `reminders.*` sind direkt schaltbar. Alle 6 Reranker-Provider und alle 18 gepinnten Embedding-Profile (mit expliziter CC-BY-NC-4.0-Bestätigung) lassen sich über das Dashboard konfigurieren.
+
+### Geändert
+
+- **Modularisierung des Control-UI-Laufzeitcodes.** `lib/setup/control-ui-plugin-runtime.js` lagert Rendering, Styling, Formatierung, Icons, SVG-Diagramme und das Nonce-gebundene Client-Skript in eigene Module unter `lib/setup/control-ui/` aus; sämtliche neuen SPA- und SSR-Module sind in `DEPLOY_FILES` (`scripts/lib/deploy-integrity.mjs`) eingetragen.
+
+### Korrigiert
+
+- **Wiederherstellung ausgeblendeter Modell-Panels.** `lib/chat-model.js`, `lib/conversation-compaction-model.js` und `lib/featureModels.js` erkennen Chat-Agenten neben `heartbeat` nun auch über `hostConfig.bindings` und den Fallback `agents.list`, sodass die Panels für `Chat Model`, `Conversation Compaction Model` und `Subagent Models` auf OpenClaw 2026.12 wieder erscheinen und schreiben können. `releaseSessionPins()` nutzt bevorzugt `listSessionEntriesAsync()`.
+- **Feature-Status, Legacy-Review-Aliase und Reranker-Schutz.** `lib/dashboard-settings.js` und `lib/control-plane-projection.js` lesen `decisionTrace`, `semanticCompression`, `morningReview` und `eveningReview` über kanonische Pfade und migrieren ältere Top-Level-Review-Aliase beim Speichern unter `obsidianBridge.*`. Beim Einschalten von `reranker.enabled` mit `provider: "disabled"` wird automatisch auf `local-transformers` umgestellt; die Credential-Prüfung berücksichtigt `reranker.apiKeyRef`, Standard-Umgebungsvariablen und `reminders.jev.apiKey`.
+- **Re-Embedding-Ablauf, Lizenzanzeige und Diagnose.** `adapter/openclaw/register-commands.js` und `lib/setup/control-ui-write.js` führen `apply` und `resume` über `applyAndValidate` aus, unterstützen `rollback` und bieten bei abgelaufenen Bestätigungs-Tokens in allen aktiven Zuständen einen neuen Trockenlauf an. `EmbeddingGemma 2` zeigt die `Apache-2.0`-Lizenz an, `pendingChanges()` erfasst auch Reranker-, Chat-Modell-, Embedding-Profil- und Jev-Key-Änderungen, die Projektion reicht `liveHostConfig` durch, und `lib/setup/obsidian-vault-plugin-runtime.js` meldet Fehler strukturiert über `respond()`.
+
 ## [7.24.0] — 2026-12-08
 
 ### Hinzugefügt
