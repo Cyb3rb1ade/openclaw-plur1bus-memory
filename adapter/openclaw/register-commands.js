@@ -535,7 +535,13 @@ export function registerChatCommands(ctx) {
     });
     const setReranker = createRerankerMutator({ api });
     const setEmbeddingProfile = createEmbeddingProfileMutator({ api });
-    const keyConfigured = () => rerankerKeyConfigured(cfg, process.env);
+    const keyConfigured = (provider = null) => rerankerKeyConfigured(cfg, process.env, provider);
+    const keyStatus = () => ({
+      cohere: keyConfigured("cohere"),
+      jina: keyConfigured("jina"),
+      voyage: keyConfigured("voyage"),
+      remote: true,
+    });
     // LanceDB fragment compaction per private partition, one at a time.
     // Only ids the health scan listed are accepted. The db-adapter owns
     // optimizeTable (the pool leases raw MemoryDB instances, which do
@@ -560,6 +566,8 @@ export function registerChatCommands(ctx) {
       mode: controlUiWriteMode,
       tokens: createFormTokenStore(),
       rerankerKeyConfigured: keyConfigured,
+      rerankerKeyStatus: keyStatus,
+      hasReembeddingConfirmation: (migrationId) => confirmations.has(migrationId),
       compactionStatus: () => compaction.status(),
       applyAction: ({ action, form, mode }) => applyControlUiWriteAction({
         action,
@@ -579,6 +587,7 @@ export function registerChatCommands(ctx) {
           setSetting,
           setEmbeddingProfile,
           rerankerKeyConfigured: keyConfigured,
+          rerankerKeyStatus: keyStatus,
           preparedTarget: () => {
             const snapshot = modelPreparationCoordinator?.snapshot() || null;
             return snapshot?.state === "ready"
@@ -586,9 +595,25 @@ export function registerChatCommands(ctx) {
               : null;
           },
           nextMigrationId: () => `ui-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`,
+          migrationState: (id) => reembeddingStateStore.get(id)?.state ?? null,
           planReembedding: (request) => reembeddingCoordinator.plan(request),
-          applyReembedding: (request) => reembeddingCoordinator.apply(request),
+          applyReembedding: async (request) => {
+            const migration = await reembeddingCoordinator.apply(request);
+            return migration?.state === "validating"
+              ? reembeddingCoordinator.validate({ id: request.id })
+              : migration;
+          },
+          resumeReembedding: async (request) => {
+            const migration = await reembeddingCoordinator.resume(request);
+            return migration?.state === "validating"
+              ? reembeddingCoordinator.validate({ id: request.id })
+              : migration;
+          },
+          validateReembedding: (request) => reembeddingCoordinator.validate(request),
           switchReembedding: (request) => reembeddingSwitchRuntime.switchGeneration(request),
+          rollbackReembedding: async (request) => (
+            reembeddingCoordinator.plan(await reembeddingSwitchRuntime.planManualRollback(request))
+          ),
           startCompaction: (request) => compaction.start(request),
           // 7.12.48: geminte Skills aus dem Dashboard freigeben,
           // ablehnen oder zurueckziehen.

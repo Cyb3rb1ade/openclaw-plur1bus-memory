@@ -1,0 +1,1121 @@
+/**
+ * dist/control-ui/jev-key/app.js
+ *
+ * Native OpenClaw Control UI SPA for PLUR1BUS.
+ * Zero external dependencies, plain browser ESM, Light DOM safe.
+ */
+
+import {
+  createTranslator,
+  formatRelativeAge,
+  normalizeLang,
+} from "./i18n.js";
+import { injectNativeStyles } from "./styles.js";
+import {
+  el,
+  FALLBACK_CARD_CATEGORY,
+  renderBadge,
+  renderEmbeddingsView,
+  renderFeaturesView,
+  renderModelsView,
+  renderOverviewView,
+  renderRemindersView,
+  renderSkillsView,
+  renderWorkspacesView,
+  VIEW_IDS,
+} from "./views.js";
+
+const ACTIVE_POLL_MS = 3_000;
+const IDLE_POLL_MS = 20_000;
+const TOAST_TTL_MS = 6_500;
+const RELOAD_STALE_MS = 90_000;
+
+const NAV_ITEMS = Object.freeze([
+  { id: "overview", labelKey: "navOverview" },
+  { id: "features", labelKey: "navFeatures" },
+  { id: "models", labelKey: "navModels" },
+  { id: "skills", labelKey: "navSkills" },
+  { id: "embeddings", labelKey: "navEmbeddings" },
+  { id: "reminders", labelKey: "navReminders" },
+  { id: "workspaces", labelKey: "navWorkspaces" },
+]);
+
+/**
+ * Resolve same-origin OpenClaw host navigation URLs respecting host.basePath.
+ * @param {object} host
+ * @returns {{ config: string, secrets: string }}
+ */
+export function resolveHostUrls(host) {
+  let base = typeof host?.basePath === "string" ? host.basePath.trim() : "";
+  if (base === "/") base = "";
+  if (base && !base.startsWith("/")) base = `/${base}`;
+  base = base.replace(/\/+$/, "");
+  // Reject protocol-relative or suspicious base paths.
+  if (base.startsWith("//") || /[\u0000-\u001f\u007f]/.test(base)) base = "";
+  return {
+    config: `${base}/settings/general`,
+    secrets: `${base}/settings/secrets`,
+  };
+}
+
+/**
+ * Normalize responses from `plur1bus.control.status` across both current
+ * `{ status, controlUi }` and older `{ status }` (or direct status) servers.
+ * @param {unknown} raw
+ */
+export function normalizeStatusPayload(raw) {
+  const envelope = raw && typeof raw === "object" ? raw : {};
+  const status = envelope.status && typeof envelope.status === "object"
+    ? envelope.status
+    : (envelope.schemaVersion || envelope.features || envelope.featureCards ? envelope : null);
+  const controlUi = envelope.controlUi && typeof envelope.controlUi === "object"
+    ? envelope.controlUi
+    : null;
+
+  const writeMode = controlUi?.writeMode === "all" || controlUi?.writeMode === "reranker"
+    ? controlUi.writeMode
+    : "off";
+
+  // Build unified settings map grouped by card id.
+  // Live values come from `status.settings.byCard`; metadata enrichment comes
+  // from `controlUi.settingsCatalog` when present.
+  const catalogById = new Map();
+  if (Array.isArray(controlUi?.settingsCatalog)) {
+    for (const item of controlUi.settingsCatalog) {
+      if (item && typeof item.id === "string") catalogById.set(item.id, item);
+    }
+  }
+
+  const settingsByCard = new Map();
+  const seenSettingIds = new Set();
+  const rawByCard = status?.settings?.byCard && typeof status.settings.byCard === "object"
+    ? status.settings.byCard
+    : {};
+
+  for (const [cardId, list] of Object.entries(rawByCard)) {
+    if (!Array.isArray(list)) continue;
+    const mergedList = [];
+    for (const entry of list) {
+      if (!entry || typeof entry.id !== "string") continue;
+      seenSettingIds.add(entry.id);
+      const cat = catalogById.get(entry.id);
+      mergedList.push({
+        ...(cat || {}),
+        ...entry,
+        card: entry.card || cat?.card || cardId,
+        tier: entry.tier || cat?.tier || "primary",
+        help: entry.help || entry.hint || cat?.help || cat?.hint || "",
+        unit: entry.unit || cat?.unit || "",
+        valueLabels: entry.valueLabels || cat?.valueLabels || null,
+      });
+    }
+    if (mergedList.length) settingsByCard.set(cardId, mergedList);
+  }
+
+  // Include any catalog-only entries not present in status.settings.byCard
+  for (const cat of catalogById.values()) {
+    if (seenSettingIds.has(cat.id)) continue;
+    const cardId = cat.card || "runtime";
+    if (!settingsByCard.has(cardId)) settingsByCard.set(cardId, []);
+    settingsByCard.get(cardId).push({
+      ...cat,
+      value: cat.defaultValue ?? null,
+    });
+  }
+
+  const allSettings = [...settingsByCard.values()].flat();
+
+  // Merge feature cards from status.featureCards + controlUi.featureCards metadata.
+  const cardMetaById = new Map();
+  if (Array.isArray(controlUi?.featureCards)) {
+    for (const c of controlUi.featureCards) {
+      if (c && typeof c.id === "string") cardMetaById.set(c.id, c);
+    }
+  }
+  const rawCards = Array.isArray(status?.featureCards)
+    ? status.featureCards
+    : (Array.isArray(controlUi?.featureCards) ? controlUi.featureCards : []);
+  const featureCards = rawCards.map((card) => {
+    const meta = cardMetaById.get(card.id);
+    return {
+      ...(meta || {}),
+      ...card,
+      category: card.category || meta?.category || FALLBACK_CARD_CATEGORY[card.id] || "runtime",
+    };
+  });
+
+  // Pending reload state (handles both `status.pending` and alias `status.pendingChanges`)
+  const rawPending = status?.pending || status?.pendingChanges || null;
+  const pendingIds = Array.isArray(rawPending?.ids)
+    ? rawPending.ids.filter((id) => typeof id === "string" && id)
+    : Array.isArray(rawPending)
+      ? rawPending.filter((id) => typeof id === "string" && id)
+      : [];
+  const pendingSet = new Set(pendingIds);
+  const pendingStatus = typeof rawPending?.status === "string" ? rawPending.status : (pendingIds.length ? "ok" : "unknown");
+  const pendingSavedAt = typeof rawPending?.savedAt === "number" && Number.isFinite(rawPending.savedAt)
+    ? rawPending.savedAt
+    : null;
+
+  return {
+    status,
+    controlUi,
+    writeMode,
+    featureCards,
+    settingsByCard,
+    allSettings,
+    pendingIds,
+    pendingSet,
+    pendingStatus,
+    pendingSavedAt,
+  };
+}
+
+/**
+ * Determine whether live high-frequency (3s) polling should be active.
+ * @param {object|null} status
+ * @param {object|null} controlUi
+ * @returns {boolean}
+ */
+export function isLiveActivityActive(status, controlUi) {
+  if (!status || typeof status !== "object") return false;
+  if (controlUi?.compaction?.active) return true;
+  const prepState = status.modelPreparation?.state;
+  if (prepState === "downloading" || prepState === "validating") return true;
+  const migState = status.reembeddingWorkflow?.migration?.state || status.migration?.state;
+  if (migState === "running" || migState === "validating" || migState === "switching" || migState === "rolling_back") {
+    return true;
+  }
+  const rdModels = Array.isArray(status.reminderDecision?.models) ? status.reminderDecision.models : [];
+  if (rdModels.some((m) => m?.state === "downloading" || m?.state === "validating")) return true;
+  return false;
+}
+
+/**
+ * Build searchable items for the Cmd/Ctrl+K Command Palette.
+ */
+export function buildCommandPaletteItems({ status, featureCards = [], allSettings = [], t }) {
+  const items = [];
+
+  for (const nav of NAV_ITEMS) {
+    items.push({
+      kind: "view",
+      group: t("cmdKViews"),
+      title: t(nav.labelKey),
+      subtitle: nav.id,
+      search: `${t(nav.labelKey)} ${nav.id}`.toLowerCase(),
+      target: { tab: nav.id },
+    });
+  }
+
+  for (const card of featureCards) {
+    items.push({
+      kind: "feature",
+      group: t("cmdKFeatures"),
+      title: card.label || card.id,
+      subtitle: card.purpose || card.category || card.id,
+      search: `${card.label || ""} ${card.id} ${card.purpose || ""} ${card.category || ""}`.toLowerCase(),
+      target: { tab: "features", featureQuery: card.label || card.id, featureCategory: "all" },
+    });
+  }
+
+  for (const setting of allSettings) {
+    const destTab = setting.card === "reminders"
+      ? "reminders"
+      : setting.card === "llm-tasks"
+        ? "models"
+        : "features";
+    items.push({
+      kind: "setting",
+      group: t("cmdKSettings"),
+      title: setting.label || setting.id,
+      subtitle: `${setting.id}${setting.tier === "advanced" ? " · advanced" : ""}`,
+      search: `${setting.label || ""} ${setting.id} ${setting.card || ""} ${setting.help || setting.hint || ""}`.toLowerCase(),
+      target: {
+        tab: destTab,
+        featureQuery: destTab === "features" ? setting.id : "",
+        featureCategory: "all",
+        openDrawer: setting.tier === "advanced" && setting.card ? `adv:${setting.card}` : null,
+        focusSettingId: setting.id,
+      },
+    });
+  }
+
+  const agentIds = new Set([
+    ...(Array.isArray(status?.chatModels?.agents) ? status.chatModels.agents.map((a) => a.id) : []),
+    ...(Array.isArray(status?.featureModels?.agents) ? status.featureModels.agents.map((a) => a.id) : []),
+  ]);
+  for (const id of agentIds) {
+    const label = status?.chatModels?.agents?.find((a) => a.id === id)?.label
+      || status?.featureModels?.agents?.find((a) => a.id === id)?.label
+      || id;
+    items.push({
+      kind: "agent",
+      group: t("cmdKAgents"),
+      title: label !== id ? `${label} (${id})` : id,
+      subtitle: "Models & Temperament",
+      search: `${label} ${id} agent model temperament`.toLowerCase(),
+      target: { tab: "models", selectedAgent: id },
+    });
+  }
+
+  for (const ws of Array.isArray(status?.skillWorkshop?.workspaces) ? status.skillWorkshop.workspaces : []) {
+    for (const ag of Array.isArray(ws.agents) ? ws.agents : []) {
+      for (const prop of Array.isArray(ag.proposals) ? ag.proposals : []) {
+        items.push({
+          kind: "skill",
+          group: t("cmdKSkills"),
+          title: prop.title || prop.skillName || prop.id,
+          subtitle: `${ag.agentId} · ${prop.status || "pending_review"}`,
+          search: `${prop.title || ""} ${prop.skillName || ""} ${prop.category || ""} ${ag.agentId}`.toLowerCase(),
+          target: { tab: "skills", skillsTab: "all", skillsQuery: prop.skillName || prop.title || "" },
+        });
+      }
+    }
+  }
+
+  return items;
+}
+
+/**
+ * Mount the native PLUR1BUS Control UI SPA into an OpenClaw Light DOM container.
+ * @param {HTMLElement} container
+ * @param {object} initialContext OpenClaw native page mount context `{ host, signal, props, presented, reportError }`
+ */
+export function mountPlur1busApp(container, initialContext = {}) {
+  const doc = container?.ownerDocument || (typeof document !== "undefined" ? document : null);
+  const win = doc?.defaultView || (typeof window !== "undefined" ? window : null);
+  if (!container || !doc) {
+    return { update() {}, focus() {}, dispose() {} };
+  }
+
+  let ctx = initialContext;
+  let host = ctx?.host || null;
+  let disposed = false;
+  let pollTimer = null;
+  let fetchInFlight = null;
+  let nextToastId = 1;
+  const toastTimers = new Map();
+  let unsubscribeHost = null;
+
+  const releaseStyles = injectNativeStyles(doc);
+  const root = el(doc, "div", { className: "plur1bus-app", tabindex: "-1" });
+  container.textContent = "";
+  container.appendChild(root);
+
+  const initialTab = VIEW_IDS.includes(ctx?.props?.tab) ? ctx.props.tab : "overview";
+  const initialAgent = typeof ctx?.props?.agent === "string" && ctx.props.agent ? ctx.props.agent : "all";
+
+  const state = {
+    tab: initialTab,
+    selectedAgent: initialAgent,
+    langOverride: null,
+    // Loading & RPC snapshot
+    loading: true,
+    refreshing: false,
+    error: null,
+    lastFetchedAt: 0,
+    snapshot: normalizeStatusPayload(null),
+    // UI state preserved across refreshes
+    partitionTab: "agents",
+    partitionQuery: "",
+    partitionHideZero: false,
+    partitionSort: "cards",
+    featureCategory: "all",
+    featureFilter: "all",
+    featureQuery: typeof ctx?.props?.q === "string" ? ctx.props.q : "",
+    supersessionQuery: "",
+    taskQuery: "",
+    taskOnlyOverrides: false,
+    skillsTab: "",
+    skillsQuery: "",
+    wsQuery: "",
+    rerankerBaseUrl: "",
+    rerankerProtocol: "cohere",
+    rerankerModel: "",
+    remMode: undefined,
+    remModel: undefined,
+    remThreads: undefined,
+    openDrawers: new Set(),
+    embFamilyPick: {},
+    embLicenseAck: new Set(),
+    remLicenseAck: new Set(),
+    pendingExpanded: false,
+    // Overlays
+    cmdKOpen: false,
+    cmdKQuery: "",
+    cmdKIndex: 0,
+    confirmDialog: null,
+    // Live feedback
+    toasts: [],
+    busyKeys: new Set(),
+  };
+
+  function effectiveLang() {
+    if (state.langOverride) return state.langOverride;
+    const serverLang = state.snapshot.status?.language;
+    if (serverLang === "de" || serverLang === "en") return serverLang;
+    return normalizeLang(host?.locale || win?.navigator?.language || "en");
+  }
+
+  function isConnected() {
+    return host?.connection ? host.connection.connected !== false : true;
+  }
+
+  function hostCanWrite() {
+    return host?.connection ? host.connection.canWrite === true : false;
+  }
+
+  function computeWriteGates() {
+    const connected = isConnected();
+    const canWrite = hostCanWrite();
+    const mode = state.snapshot.writeMode;
+    return {
+      connected,
+      canWrite,
+      writeMode: mode,
+      canWriteReranker: connected && canWrite && (mode === "reranker" || mode === "all"),
+      canWriteAll: connected && canWrite && mode === "all",
+    };
+  }
+
+  function syncUrl() {
+    try {
+      if (typeof host?.navigation?.openPage === "function") {
+        const params = { tab: state.tab };
+        if (state.tab === "models" && state.selectedAgent && state.selectedAgent !== "all") {
+          params.agent = state.selectedAgent;
+        }
+        host.navigation.openPage({ id: "plur1bus", params }, { replace: true });
+      }
+    } catch {
+      // Navigation sync is best-effort only.
+    }
+  }
+
+  function pushToast(text, tone = "is-ok") {
+    if (!text) return;
+    const id = nextToastId++;
+    state.toasts = [...state.toasts.slice(-3), { id, text: String(text), tone }];
+    renderToastsOnly();
+    const timer = setTimeout(() => {
+      dismissToast(id);
+    }, TOAST_TTL_MS);
+    timer?.unref?.();
+    toastTimers.set(id, timer);
+  }
+
+  function dismissToast(id) {
+    const timer = toastTimers.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      toastTimers.delete(id);
+    }
+    const before = state.toasts.length;
+    state.toasts = state.toasts.filter((toast) => toast.id !== id);
+    if (state.toasts.length !== before && !disposed) renderToastsOnly();
+  }
+
+  function isUserEditing() {
+    const active = doc.activeElement;
+    if (!active || !root.contains(active)) return false;
+    const tag = String(active.tagName || "").toUpperCase();
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+  }
+
+  function clearPollTimer() {
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function schedulePoll() {
+    clearPollTimer();
+    if (disposed || ctx?.signal?.aborted || host?.signal?.aborted) return;
+    const live = isLiveActivityActive(state.snapshot.status, state.snapshot.controlUi);
+    const delay = live ? ACTIVE_POLL_MS : IDLE_POLL_MS;
+    pollTimer = setTimeout(() => {
+      pollTimer = null;
+      if (disposed) return;
+      if (doc.hidden || !isConnected() || isUserEditing() || state.cmdKOpen || state.confirmDialog || state.busyKeys.size > 0) {
+        schedulePoll();
+        return;
+      }
+      fetchStatus({ silent: true });
+    }, delay);
+    pollTimer?.unref?.();
+  }
+
+  async function fetchStatus({ silent = false } = {}) {
+    if (disposed) return null;
+    if (typeof host?.request !== "function") {
+      state.loading = false;
+      state.error = "OpenClaw host request bridge is unavailable.";
+      render();
+      return null;
+    }
+    if (fetchInFlight && silent) return fetchInFlight;
+
+    if (!silent && !state.snapshot.status) state.loading = true;
+    state.refreshing = true;
+    if (!silent) render();
+
+    const run = (async () => {
+      try {
+        const res = await host.request("plur1bus.control.status", {});
+        if (disposed) return null;
+        state.snapshot = normalizeStatusPayload(res);
+        state.error = state.snapshot.status ? null : "Invalid PLUR1BUS control status response.";
+        state.lastFetchedAt = Date.now();
+        state.loading = false;
+        state.refreshing = false;
+        render();
+        schedulePoll();
+        return state.snapshot;
+      } catch (err) {
+        if (disposed) return null;
+        state.loading = false;
+        state.refreshing = false;
+        const msg = err && typeof err.message === "string" && err.message ? err.message : "Request failed";
+        if (!state.snapshot.status) {
+          state.error = msg;
+        } else if (!silent) {
+          pushToast(msg, "is-danger");
+        }
+        render();
+        schedulePoll();
+        return null;
+      } finally {
+        if (fetchInFlight === run) fetchInFlight = null;
+      }
+    })();
+    fetchInFlight = run;
+    return run;
+  }
+
+  async function runAction(busyKey, action, payload = {}) {
+    if (disposed) return { ok: false, code: "disposed" };
+    const gates = computeWriteGates();
+    const allowed = action === "reranker.set" ? gates.canWriteReranker : gates.canWriteAll;
+    if (!allowed || typeof host?.request !== "function") {
+      pushToast(createTranslator(effectiveLang()).t("readOnlyBanner"), "is-warn");
+      return { ok: false, code: "denied_mode" };
+    }
+
+    state.busyKeys.add(busyKey);
+    render();
+    try {
+      const res = await host.request("plur1bus.control.action", { action, payload });
+      if (disposed) return res;
+      state.busyKeys.delete(busyKey);
+      const ok = res?.ok === true;
+      const message = typeof res?.message === "string" && res.message
+        ? res.message
+        : (ok ? "Saved." : (res?.code || "Action failed."));
+      pushToast(message, ok ? "is-ok" : "is-warn");
+      if (ok) {
+        // Clear draft reminder fields when switch succeeded so refreshed values lead.
+        if (action === "reminderDecision.switch") {
+          state.remMode = undefined;
+          state.remModel = undefined;
+          state.remThreads = undefined;
+        }
+        await fetchStatus({ silent: true });
+      } else {
+        render();
+      }
+      return res;
+    } catch (err) {
+      if (disposed) return { ok: false, code: "disposed" };
+      state.busyKeys.delete(busyKey);
+      const msg = err && typeof err.message === "string" && err.message ? err.message : "Action failed.";
+      pushToast(msg, "is-danger");
+      render();
+      return { ok: false, code: "failed", message: msg };
+    }
+  }
+
+  function confirmAction({ title, body, danger = false, onConfirm }) {
+    state.confirmDialog = { title, body, danger, onConfirm };
+    renderOverlaysOnly();
+  }
+
+  function copyText(text, buttonEl) {
+    const lang = effectiveLang();
+    const { t } = createTranslator(lang);
+    const showCopied = () => {
+      if (buttonEl) {
+        const orig = buttonEl.textContent;
+        buttonEl.textContent = t("obsCopied");
+        setTimeout(() => {
+          if (!disposed && buttonEl.isConnected) buttonEl.textContent = orig;
+        }, 1800);
+      }
+      pushToast(t("obsCopied"), "is-ok");
+    };
+    if (win?.navigator?.clipboard?.writeText) {
+      win.navigator.clipboard.writeText(text).then(showCopied).catch(() => pushToast("Clipboard unavailable", "is-warn"));
+    } else {
+      pushToast("Clipboard unavailable", "is-warn");
+    }
+  }
+
+  function navigateTab(tabId, opts = {}) {
+    if (!VIEW_IDS.includes(tabId)) return;
+    state.tab = tabId;
+    if (typeof opts.q === "string") state.featureQuery = opts.q;
+    if (typeof opts.cat === "string") state.featureCategory = opts.cat;
+    if (typeof opts.agent === "string") state.selectedAgent = opts.agent;
+    if (typeof opts.skillsTab === "string") state.skillsTab = opts.skillsTab;
+    if (typeof opts.skillsQuery === "string") state.skillsQuery = opts.skillsQuery;
+    syncUrl();
+    render();
+  }
+
+  function setState(patch, opts = {}) {
+    Object.assign(state, patch);
+    if (opts.syncUrl) syncUrl();
+    if (opts.silent) return;
+    render({ preserveFocusKey: opts.preserveFocusKey || null });
+  }
+
+  // Dedicated overlay & toast containers to avoid unnecessary workspace re-renders
+  let toastContainer = null;
+  let overlayContainer = null;
+
+  function renderToastsOnly() {
+    if (!toastContainer) return;
+    toastContainer.textContent = "";
+    const lang = effectiveLang();
+    const { t } = createTranslator(lang);
+    for (const toast of state.toasts) {
+      toastContainer.appendChild(el(doc, "div", {
+        className: `pb-toast ${toast.tone}`,
+        role: "status",
+      },
+        el(doc, "span", { text: toast.text }),
+        el(doc, "button", {
+          type: "button",
+          className: "pb-btn pb-btn-sm pb-btn-ghost",
+          "aria-label": t("close"),
+          text: "×",
+          onClick: () => dismissToast(toast.id),
+        }),
+      ));
+    }
+  }
+
+  function applyPaletteTarget(target) {
+    state.cmdKOpen = false;
+    state.cmdKQuery = "";
+    state.cmdKIndex = 0;
+    if (target.openDrawer) state.openDrawers.add(target.openDrawer);
+    if (target.tab) state.tab = target.tab;
+    if (target.featureQuery !== undefined) state.featureQuery = target.featureQuery;
+    if (target.featureCategory !== undefined) state.featureCategory = target.featureCategory;
+    if (target.selectedAgent !== undefined) state.selectedAgent = target.selectedAgent;
+    if (target.skillsTab !== undefined) state.skillsTab = target.skillsTab;
+    if (target.skillsQuery !== undefined) state.skillsQuery = target.skillsQuery;
+    syncUrl();
+    render();
+    if (target.focusSettingId) {
+      const targetRow = root.querySelector(`[data-setting-id="${target.focusSettingId.replace(/"/g, '\\"')}"]`);
+      targetRow?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+    }
+  }
+
+  function renderOverlaysOnly() {
+    if (!overlayContainer) return;
+    overlayContainer.textContent = "";
+    const lang = effectiveLang();
+    const { t } = createTranslator(lang);
+
+    if (state.confirmDialog) {
+      const dlg = state.confirmDialog;
+      const closeModal = () => {
+        state.confirmDialog = null;
+        renderOverlaysOnly();
+      };
+      const confirmBtn = el(doc, "button", {
+        type: "button",
+        className: `pb-btn ${dlg.danger ? "pb-btn-danger" : "pb-btn-primary"}`,
+        text: t("confirm"),
+        onClick: () => {
+          const fn = dlg.onConfirm;
+          closeModal();
+          if (typeof fn === "function") fn();
+        },
+      });
+      const backdrop = el(doc, "div", {
+        className: "pb-backdrop",
+        role: "dialog",
+        "aria-modal": "true",
+        "aria-label": dlg.title,
+        onClick: (e) => { if (e.target === backdrop) closeModal(); },
+      },
+        el(doc, "div", { className: "pb-modal" },
+          el(doc, "h3", { className: "pb-panel-title", text: dlg.title }),
+          el(doc, "p", { className: "pb-panel-desc", text: dlg.body }),
+          el(doc, "div", { className: "pb-row", style: { justifyContent: "flex-end", marginTop: "6px" } },
+            el(doc, "button", { type: "button", className: "pb-btn", text: t("cancel"), onClick: closeModal }),
+            confirmBtn,
+          ),
+        ),
+      );
+      overlayContainer.appendChild(backdrop);
+      confirmBtn.focus?.();
+      return;
+    }
+
+    if (state.cmdKOpen) {
+      const allItems = buildCommandPaletteItems({
+        status: state.snapshot.status,
+        featureCards: state.snapshot.featureCards,
+        allSettings: state.snapshot.allSettings,
+        t,
+      });
+
+      const resultsEl = el(doc, "div", { className: "pb-cmdk-results", role: "listbox" });
+      let currentFiltered = [];
+
+      const renderList = () => {
+        resultsEl.textContent = "";
+        const needle = state.cmdKQuery.trim().toLowerCase();
+        currentFiltered = allItems.filter((it) => !needle || it.search.includes(needle)).slice(0, 30);
+        if (state.cmdKIndex >= currentFiltered.length) state.cmdKIndex = 0;
+
+        if (!currentFiltered.length) {
+          resultsEl.appendChild(el(doc, "div", { className: "pb-empty", text: t("cmdKNoResults") }));
+          return;
+        }
+        currentFiltered.forEach((item, idx) => {
+          const active = idx === state.cmdKIndex;
+          const btn = el(doc, "button", {
+            type: "button",
+            role: "option",
+            "aria-selected": active ? "true" : "false",
+            className: `pb-cmdk-item${active ? " is-active" : ""}`,
+            onClick: () => applyPaletteTarget(item.target),
+          },
+            el(doc, "span", null,
+              el(doc, "div", { style: { fontWeight: "600" }, text: item.title }),
+              item.subtitle ? el(doc, "div", { className: "pb-muted", text: item.subtitle }) : null,
+            ),
+            el(doc, "span", { className: "pb-nav-pill", text: item.group }),
+          );
+          resultsEl.appendChild(btn);
+        });
+      };
+
+      const searchInput = el(doc, "input", {
+        type: "search",
+        className: "pb-input",
+        placeholder: t("cmdKPlaceholder"),
+        value: state.cmdKQuery,
+        "aria-label": t("cmdKTitle"),
+        onInput: (e) => {
+          state.cmdKQuery = e.target.value;
+          state.cmdKIndex = 0;
+          renderList();
+        },
+        onKeydown: (e) => {
+          if (e.key === "Escape") {
+            e.preventDefault();
+            state.cmdKOpen = false;
+            renderOverlaysOnly();
+          } else if (e.key === "ArrowDown" && currentFiltered.length) {
+            e.preventDefault();
+            state.cmdKIndex = (state.cmdKIndex + 1) % currentFiltered.length;
+            renderList();
+          } else if (e.key === "ArrowUp" && currentFiltered.length) {
+            e.preventDefault();
+            state.cmdKIndex = (state.cmdKIndex - 1 + currentFiltered.length) % currentFiltered.length;
+            renderList();
+          } else if (e.key === "Enter" && currentFiltered[state.cmdKIndex]) {
+            e.preventDefault();
+            applyPaletteTarget(currentFiltered[state.cmdKIndex].target);
+          }
+        },
+      });
+
+      renderList();
+      const backdrop = el(doc, "div", {
+        className: "pb-backdrop",
+        role: "dialog",
+        "aria-modal": "true",
+        "aria-label": t("cmdKTitle"),
+        onClick: (e) => {
+          if (e.target === backdrop) {
+            state.cmdKOpen = false;
+            renderOverlaysOnly();
+          }
+        },
+      },
+        el(doc, "div", { className: "pb-modal" },
+          el(doc, "div", { className: "pb-banner-row" },
+            el(doc, "strong", { text: t("cmdKTitle") }),
+            el(doc, "button", {
+              type: "button",
+              className: "pb-btn pb-btn-sm pb-btn-ghost",
+              text: "Esc",
+              onClick: () => { state.cmdKOpen = false; renderOverlaysOnly(); },
+            }),
+          ),
+          searchInput,
+          resultsEl,
+        ),
+      );
+      overlayContainer.appendChild(backdrop);
+      searchInput.focus?.();
+    }
+  }
+
+  function renderBanners(t, lang, nowMs, gates, hostUrls) {
+    const banners = [];
+    if (!gates.connected) {
+      banners.push(el(doc, "div", { className: "pb-banner is-danger", role: "alert", text: t("disconnectedBanner") }));
+    } else if (gates.writeMode === "off") {
+      banners.push(el(doc, "div", { className: "pb-banner is-info" },
+        el(doc, "div", { className: "pb-banner-row" },
+          el(doc, "span", { text: t("readOnlyBanner") }),
+          el(doc, "a", { className: "pb-btn pb-btn-sm", href: hostUrls.config, text: t("openConfig") }),
+        ),
+      ));
+    } else if (!gates.canWrite) {
+      banners.push(el(doc, "div", { className: "pb-banner is-warn", text: t("noWriteScopeBanner") }));
+    } else if (gates.writeMode === "reranker") {
+      banners.push(el(doc, "div", { className: "pb-banner is-info" },
+        el(doc, "div", { className: "pb-banner-row" },
+          el(doc, "span", { text: t("rerankerOnlyBanner") }),
+          el(doc, "a", { className: "pb-btn pb-btn-sm", href: hostUrls.config, text: t("openConfig") }),
+        ),
+      ));
+    }
+
+    // Sticky Pending-Reload diff bar
+    const { pendingIds, pendingStatus, pendingSavedAt } = state.snapshot;
+    if (pendingIds.length > 0) {
+      const stale = pendingSavedAt !== null && (nowMs - pendingSavedAt) > RELOAD_STALE_MS;
+      const age = pendingSavedAt !== null ? formatRelativeAge(pendingSavedAt, nowMs, lang) : "—";
+      const heading = pendingIds.length === 1
+        ? t("pendingSingle")
+        : t("pendingPlural", { n: pendingIds.length });
+      const detail = stale ? t("pendingStale", { age }) : t("pendingFresh", { age });
+      banners.push(el(doc, "div", {
+        className: `pb-banner ${stale ? "is-danger" : "is-warn"}`,
+        "data-pending-bar": "true",
+      },
+        el(doc, "div", { className: "pb-banner-row" },
+          el(doc, "div", null,
+            el(doc, "strong", { text: heading }),
+            el(doc, "div", { className: "pb-muted", text: detail }),
+          ),
+          el(doc, "button", {
+            type: "button",
+            className: "pb-btn pb-btn-sm",
+            text: state.pendingExpanded ? t("pendingHideDiff") : t("pendingShowDiff", { n: pendingIds.length }),
+            onClick: () => setState({ pendingExpanded: !state.pendingExpanded }),
+          }),
+        ),
+        state.pendingExpanded
+          ? el(doc, "ul", { className: "pb-pending-list" },
+              pendingIds.map((id) => el(doc, "li", null, el(doc, "code", { text: id }))),
+            )
+          : null,
+      ));
+    } else if (pendingStatus === "unreadable") {
+      banners.push(el(doc, "div", { className: "pb-banner is-warn", text: t("pendingUnreadable") }));
+    }
+
+    return banners;
+  }
+
+  function render({ preserveFocusKey = null } = {}) {
+    if (disposed) return;
+
+    // Preserve scroll and active input caret across full re-renders
+    const prevScrollY = typeof win?.scrollY === "number" ? win.scrollY : 0;
+    const prevContainerTop = typeof container.scrollTop === "number" ? container.scrollTop : 0;
+    let focusSelection = null;
+    if (preserveFocusKey) {
+      const cur = root.querySelector(`[data-focus-key="${preserveFocusKey}"]`);
+      if (cur && typeof cur.selectionStart === "number") {
+        focusSelection = { start: cur.selectionStart, end: cur.selectionEnd };
+      }
+    }
+
+    const lang = effectiveLang();
+    const { t } = createTranslator(lang);
+    const nowMs = Date.now();
+    const gates = computeWriteGates();
+    const hostUrls = resolveHostUrls(host);
+    const snap = state.snapshot;
+    const status = snap.status;
+    const liveActive = isLiveActivityActive(status, snap.controlUi);
+    const pendingSkillsCount = Number(status?.skillWorkshop?.counts?.pending) || 0;
+
+    // Left Sidebar
+    const sidebar = el(doc, "aside", { className: "pb-sidebar", "aria-label": "PLUR1BUS navigation" },
+      el(doc, "div", { className: "pb-brand" },
+        el(doc, "h1", { className: "pb-brand-title" },
+          el(doc, "span", { className: "pb-brand-dot", "aria-hidden": "true" }),
+          t("appTitle"),
+        ),
+        renderBadge(doc, status?.memoryHealth?.status || (state.loading ? "running" : "unavailable"), lang),
+      ),
+      el(doc, "nav", { className: "pb-nav", role: "tablist", "aria-label": "Workspace views" },
+        NAV_ITEMS.map((item) => {
+          const active = state.tab === item.id;
+          let pill = null;
+          if (item.id === "skills" && pendingSkillsCount > 0) {
+            pill = el(doc, "span", { className: "pb-nav-pill is-warn", text: String(pendingSkillsCount) });
+          } else if (item.id === "features" && snap.pendingIds.length > 0) {
+            pill = el(doc, "span", { className: "pb-nav-pill is-warn", text: String(snap.pendingIds.length) });
+          } else if (item.id === "overview" && status?.memoryHealth?.cards?.byAgent?.length) {
+            pill = el(doc, "span", { className: "pb-nav-pill", text: String(status.memoryHealth.cards.byAgent.length) });
+          }
+          return el(doc, "button", {
+            type: "button",
+            role: "tab",
+            "aria-selected": active ? "true" : "false",
+            "data-nav-tab": item.id,
+            className: `pb-nav-btn${active ? " is-active" : ""}`,
+            onClick: () => navigateTab(item.id),
+          },
+            el(doc, "span", { className: "pb-nav-label", text: t(item.labelKey) }),
+            pill,
+          );
+        }),
+      ),
+      el(doc, "div", { className: "pb-sidebar-footer" },
+        el(doc, "div", { className: "pb-host-links" },
+          el(doc, "a", { className: "pb-host-link", href: hostUrls.config, text: t("openConfig") }),
+          el(doc, "a", { className: "pb-host-link", href: hostUrls.secrets, text: t("openSecrets") }),
+        ),
+        el(doc, "div", { className: "pb-muted", style: { fontSize: "11.5px" }, text: `mode: ${gates.writeMode}` }),
+      ),
+    );
+
+    // Topbar
+    const activeNav = NAV_ITEMS.find((n) => n.id === state.tab) || NAV_ITEMS[0];
+    const topbar = el(doc, "header", { className: "pb-topbar" },
+      el(doc, "div", { className: "pb-topbar-left" },
+        el(doc, "h2", { className: "pb-page-title", text: t(activeNav.labelKey) }),
+        liveActive
+          ? renderBadge(doc, "running", lang, t("liveUpdating"))
+          : state.lastFetchedAt
+            ? el(doc, "span", { className: "pb-muted pb-num", style: { fontSize: "12px" }, text: t("lastUpdated", { age: formatRelativeAge(state.lastFetchedAt, nowMs, lang) }) })
+            : null,
+      ),
+      el(doc, "div", { className: "pb-topbar-right" },
+        el(doc, "button", {
+          type: "button",
+          className: "pb-cmdk-trigger",
+          "data-cmdk-open": "true",
+          onClick: () => {
+            state.cmdKOpen = true;
+            state.cmdKQuery = "";
+            state.cmdKIndex = 0;
+            renderOverlaysOnly();
+          },
+        },
+          el(doc, "span", { text: t("cmdKHint") }),
+          el(doc, "kbd", { text: "⌘K" }),
+        ),
+        el(doc, "div", { className: "pb-segmented", role: "group", "aria-label": "Language" },
+          ["en", "de"].map((code) => el(doc, "button", {
+            type: "button",
+            className: `pb-seg-btn${lang === code ? " is-active" : ""}`,
+            "data-lang-btn": code,
+            text: code.toUpperCase(),
+            onClick: () => setState({ langOverride: code }),
+          })),
+        ),
+        el(doc, "button", {
+          type: "button",
+          className: "pb-btn pb-btn-sm",
+          disabled: state.refreshing,
+          text: state.refreshing ? t("refreshing") : t("refresh"),
+          onClick: () => fetchStatus({ silent: false }),
+        }),
+      ),
+    );
+
+    // Active View Body
+    let viewNode;
+    if (state.loading && !status) {
+      viewNode = el(doc, "div", { className: "pb-empty", role: "status", text: t("loading") });
+    } else if (state.error && !status) {
+      viewNode = el(doc, "section", { className: "pb-panel" },
+        el(doc, "h3", { className: "pb-panel-title", text: t("loadFailedTitle") }),
+        el(doc, "p", { className: "pb-panel-desc", text: `${t("loadFailedHint")} (${state.error})` }),
+        el(doc, "div", { className: "pb-row" },
+          el(doc, "button", {
+            type: "button",
+            className: "pb-btn pb-btn-primary",
+            text: t("retry"),
+            onClick: () => fetchStatus({ silent: false }),
+          }),
+        ),
+      );
+    } else {
+      const viewCtx = {
+        status: status || {},
+        controlUi: snap.controlUi,
+        featureCards: snap.featureCards,
+        settingsByCard: snap.settingsByCard,
+        pendingIds: snap.pendingIds,
+        pendingSet: snap.pendingSet,
+        state,
+        setState,
+        t,
+        lang,
+        nowMs,
+        hostUrls,
+        canWriteAll: gates.canWriteAll,
+        canWriteReranker: gates.canWriteReranker,
+        busyKeys: state.busyKeys,
+        runAction,
+        confirmAction,
+        navigateTab,
+        copyText,
+      };
+      if (state.tab === "features") viewNode = renderFeaturesView(doc, viewCtx);
+      else if (state.tab === "models") viewNode = renderModelsView(doc, viewCtx);
+      else if (state.tab === "skills") viewNode = renderSkillsView(doc, viewCtx);
+      else if (state.tab === "embeddings") viewNode = renderEmbeddingsView(doc, viewCtx);
+      else if (state.tab === "reminders") viewNode = renderRemindersView(doc, viewCtx);
+      else if (state.tab === "workspaces") viewNode = renderWorkspacesView(doc, viewCtx);
+      else viewNode = renderOverviewView(doc, viewCtx);
+    }
+
+    const content = el(doc, "main", { className: "pb-content" },
+      ...renderBanners(t, lang, nowMs, gates, hostUrls),
+      viewNode,
+    );
+
+    const shell = el(doc, "div", { className: "pb-shell" },
+      sidebar,
+      el(doc, "div", { className: "pb-main" }, topbar, content),
+    );
+
+    overlayContainer = el(doc, "div", { "data-pb-overlays": "true" });
+    toastContainer = el(doc, "div", { className: "pb-toasts", "aria-live": "polite" });
+
+    root.textContent = "";
+    root.appendChild(shell);
+    root.appendChild(overlayContainer);
+    root.appendChild(toastContainer);
+
+    renderOverlaysOnly();
+    renderToastsOnly();
+
+    // Restore focus / scroll seamlessly
+    if (preserveFocusKey) {
+      const nextInput = root.querySelector(`[data-focus-key="${preserveFocusKey}"]`);
+      if (nextInput) {
+        nextInput.focus?.();
+        if (focusSelection && typeof nextInput.setSelectionRange === "function") {
+          try { nextInput.setSelectionRange(focusSelection.start, focusSelection.end); } catch {}
+        }
+      }
+    }
+    if (prevContainerTop > 0 && typeof container.scrollTop === "number") {
+      container.scrollTop = prevContainerTop;
+    } else if (prevScrollY > 0 && typeof win?.scrollTo === "function") {
+      win.scrollTo(0, prevScrollY);
+    }
+  }
+
+  // Global keyboard shortcuts (Cmd/Ctrl+K & Escape)
+  const onKeyDown = (event) => {
+    if (disposed) return;
+    const key = typeof event.key === "string" ? event.key.toLowerCase() : "";
+    if ((event.metaKey || event.ctrlKey) && key === "k") {
+      event.preventDefault();
+      state.confirmDialog = null;
+      state.cmdKOpen = !state.cmdKOpen;
+      state.cmdKQuery = "";
+      state.cmdKIndex = 0;
+      renderOverlaysOnly();
+    } else if (key === "escape" && (state.cmdKOpen || state.confirmDialog)) {
+      event.preventDefault();
+      state.cmdKOpen = false;
+      state.confirmDialog = null;
+      renderOverlaysOnly();
+    }
+  };
+  doc.addEventListener("keydown", onKeyDown);
+
+  // Subscribe to OpenClaw host connection state if supported
+  if (typeof host?.subscribe === "function") {
+    try {
+      const maybeUnsub = host.subscribe("connection", () => {
+        if (disposed) return;
+        if (isConnected()) fetchStatus({ silent: true });
+        else render();
+      });
+      if (typeof maybeUnsub === "function") unsubscribeHost = maybeUnsub;
+    } catch {
+      // Optional host subscription
+    }
+  }
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    clearPollTimer();
+    for (const timer of toastTimers.values()) clearTimeout(timer);
+    toastTimers.clear();
+    doc.removeEventListener("keydown", onKeyDown);
+    if (typeof unsubscribeHost === "function") {
+      try { unsubscribeHost(); } catch {}
+      unsubscribeHost = null;
+    }
+    releaseStyles();
+    root.remove();
+  };
+
+  if (ctx?.signal && typeof ctx.signal.addEventListener === "function") {
+    if (ctx.signal.aborted) {
+      dispose();
+      return { update() {}, focus() {}, dispose() {} };
+    }
+    ctx.signal.addEventListener("abort", dispose, { once: true });
+  }
+  if (host?.signal && typeof host.signal.addEventListener === "function") {
+    if (host.signal.aborted) {
+      dispose();
+      return { update() {}, focus() {}, dispose() {} };
+    }
+    host.signal.addEventListener("abort", dispose, { once: true });
+  }
+
+  render();
+  fetchStatus({ silent: false });
+
+  return {
+    update(nextContext) {
+      if (disposed) return;
+      ctx = nextContext || ctx;
+      if (ctx?.host) host = ctx.host;
+      const nextTab = ctx?.props?.tab;
+      const nextAgent = ctx?.props?.agent;
+      let changed = false;
+      if (typeof nextTab === "string" && VIEW_IDS.includes(nextTab) && nextTab !== state.tab) {
+        state.tab = nextTab;
+        changed = true;
+      }
+      if (typeof nextAgent === "string" && nextAgent && nextAgent !== state.selectedAgent) {
+        state.selectedAgent = nextAgent;
+        changed = true;
+      }
+      if (changed) render();
+    },
+    focus() {
+      if (!disposed) root.focus?.();
+    },
+    dispose,
+  };
+}

@@ -1,0 +1,2388 @@
+/**
+ * dist/control-ui/jev-key/views.js
+ *
+ * Pure DOM view renderers & 2026 UI primitives for the native PLUR1BUS SPA.
+ * 100% XSS-safe (textContent / DOM APIs only; zero untrusted innerHTML).
+ */
+
+import {
+  formatBytes,
+  formatDecisionError,
+  formatNumber,
+  formatRelativeAge,
+  statusLabel,
+} from "./i18n.js";
+
+export const VIEW_IDS = Object.freeze([
+  "overview",
+  "features",
+  "models",
+  "skills",
+  "embeddings",
+  "reminders",
+  "workspaces",
+]);
+
+export const CATEGORY_IDS = Object.freeze([
+  "all",
+  "core",
+  "recall",
+  "emotion",
+  "consolidation",
+  "obsidian",
+  "runtime",
+]);
+
+// Fallback card -> category map if connected to an older backend without category metadata.
+export const FALLBACK_CARD_CATEGORY = Object.freeze({
+  capture: "core",
+  embedding: "core",
+  neo: "core",
+  recall: "recall",
+  reranker: "recall",
+  "semantic-lens": "recall",
+  "query-refinement": "recall",
+  "decision-trace": "recall",
+  "semantic-compression": "recall",
+  "temporal-context": "recall",
+  reactivation: "recall",
+  contradiction: "recall",
+  "emotion-t3": "emotion",
+  "persona-voice": "emotion",
+  "style-directive": "emotion",
+  "reaction-nudge": "emotion",
+  "reply-outcome": "emotion",
+  "dream-echo": "consolidation",
+  rem: "consolidation",
+  "daily-consolidation": "consolidation",
+  merging: "consolidation",
+  "knowledge-promotion": "consolidation",
+  "skill-miner": "consolidation",
+  afterthought: "consolidation",
+  continuity: "consolidation",
+  "meta-cognition": "consolidation",
+  obsidian: "obsidian",
+  "morning-review": "obsidian",
+  "evening-review": "obsidian",
+  gc: "runtime",
+  "feature-cron": "runtime",
+  "critical-push": "runtime",
+  reminders: "runtime",
+  runtime: "runtime",
+});
+
+export const FALLBACK_CAPTURE_CHUNKING = Object.freeze([
+  { id: "automatisch", label: "Automatic (Jev)", detail: "Jev decides per message: coherent pieces stay whole, independent points split, uncertain cases keep both." },
+  { id: "beides", label: "Both", detail: "Keeps the whole message and stores its parts alongside (best recall: 64%)." },
+  { id: "geteilt", label: "Parts only", detail: "Stores only split parts; saves storage but reduces context (49%)." },
+  { id: "ganz", label: "Whole", detail: "No splitting; message stays as one row (36%)." },
+]);
+
+export const FALLBACK_RERANKER_CHOICES = Object.freeze([
+  { id: "local-bge", label: "Local BGE", detail: "Multilingual, bundled, local, no API key.", provider: "local-transformers", model: "woxpas-ai/bge-reranker-v2-m3-onnx", needsKey: false },
+  { id: "local-jina", label: "Local JinaAI", detail: "Multilingual Jina reranker v2, local, no API key.", provider: "local-transformers", model: "jinaai/jina-reranker-v2-base-multilingual", needsKey: false },
+  { id: "cohere", label: "Cohere", detail: "Hosted reranking via Cohere API.", provider: "cohere", model: null, needsKey: true },
+  { id: "jina", label: "JinaAI (Hosted)", detail: "Hosted JinaAI reranking API.", provider: "jina", model: null, needsKey: true },
+  { id: "voyage", label: "Voyage AI", detail: "Hosted Voyage reranking API.", provider: "voyage", model: null, needsKey: true },
+  { id: "remote", label: "Custom Remote", detail: "Custom OpenAI/Cohere/Jina/TEI compatible reranker endpoint.", provider: "remote", model: null, needsKey: false },
+  { id: "disabled", label: "Off", detail: "No reranking; raw vector similarity order.", provider: "disabled", model: null, needsKey: false },
+]);
+
+export const FALLBACK_EMBEDDING_PROFILES = Object.freeze([
+  ...[768, 512, 256, 128, 64, 32].map((d) => ({
+    profile: `jina-v5-nano-${d}`, family: "JinaAI v5 Text Nano", label: `JinaAI v5 Text Nano (${d}d)`,
+    dimensions: d, license: "CC-BY-NC-4.0", requiresLicenseAck: true, recommended: d === 768,
+    description: "Fastest & sharpest local retrieval model in PLUR1BUS benchmarks. Non-commercial license.",
+  })),
+  ...[1024, 768, 512, 256, 128, 64, 32].map((d) => ({
+    profile: `jina-v3-multilingual-${d}`, family: "JinaAI v3 Multilingual", label: `JinaAI v3 Multilingual (${d}d)`,
+    dimensions: d, license: "CC-BY-NC-4.0", requiresLicenseAck: true, recommended: false,
+    description: "89-language Matryoshka model kept for existing installs. Non-commercial license.",
+  })),
+  ...[768, 512, 256, 128].map((d) => ({
+    profile: `embeddinggemma-2-${d}`, family: "EmbeddingGemma 2", label: `EmbeddingGemma 2 (${d}d)`,
+    dimensions: d, license: "Apache-2.0", requiresLicenseAck: false, recommended: false,
+    description: "Apache-2.0 commercially usable, 8K context, ~350 MB.",
+  })),
+  {
+    profile: "e5-multilingual-384", family: "E5 Multilingual", label: "E5 Multilingual (384d)",
+    dimensions: 384, license: "MIT", requiresLicenseAck: false, recommended: false,
+    description: "Compact keyless multilingual baseline, commercially usable.",
+  },
+]);
+
+export const CREDENTIAL_META = Object.freeze([
+  ["embedding", "Embedding", "embedding.apiKey", "Turns text into vectors for storage and recall."],
+  ["embeddingFallback", "Embedding fallback", "embedding.fallback.apiKey", "Fallback embedding provider during primary outage."],
+  ["reranker", "Reranker", "reranker.apiKey", "Re-orders recall candidates for relevance."],
+  ["merging", "Merging", "merging.apiKey", "Decides whether similar memories describe the same fact."],
+  ["knowledgePromotion", "Knowledge promotion", "schicht15.apiKey", "Promotes recurring findings into KNOWLEDGE.md."],
+  ["skillMiner", "Skill Miner", "skillMiner.apiKey", "Extracts reusable workflow skills from conversations."],
+  ["criticalPush", "Critical push", "criticalPush.apiKey", "Classifies and pushes urgent memory findings."],
+  ["emotionTier3", "Emotion Tier 3", "emotion.t3.apiKey", "Deep affective turn analysis."],
+  ["remindersJev", "Reminders Jev", "reminders.jev.apiKey", "Hosted TypeSafe Jev reminder decision endpoint."],
+  ["captureChunkingJev", "Capture Chunking Jev", "captureChunkingJev.apiKey", "Hosted TypeSafe Jev turn-splitting classifier."],
+]);
+
+const PARTITION_ID_RE = /^[a-z][a-z0-9_-]{0,63}$/i;
+const SAFE_HTTP_URL_RE = /^https:\/\/huggingface\.co\//i;
+const COLLATOR = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
+const PROVIDER_LABELS = Object.freeze({
+  anthropic: "Anthropic", openai: "OpenAI", google: "Google",
+  "google-gemini-cli": "Google Gemini CLI", nvidia: "NVIDIA", xai: "xAI",
+  moonshot: "Moonshot", "kimi-coding": "Kimi Coding", "copilot-proxy": "Copilot Proxy",
+  perplexity: "Perplexity", deepseek: "DeepSeek",
+});
+
+export function el(doc, tag, attrs = null, ...children) {
+  const node = doc.createElement(tag);
+  if (attrs) {
+    for (const [key, val] of Object.entries(attrs)) {
+      if (val === undefined || val === null || val === false) continue;
+      if (key === "className") node.className = String(val);
+      else if (key === "text") node.textContent = String(val);
+      else if (key === "style" && typeof val === "object") Object.assign(node.style, val);
+      else if (key.startsWith("on") && typeof val === "function") node.addEventListener(key.slice(2).toLowerCase(), val);
+      else if (key === "disabled" || key === "checked" || key === "open" || key === "required" || key === "selected") node[key] = Boolean(val);
+      else if (key === "value") node.value = String(val);
+      else node.setAttribute(key, val === true ? "" : String(val));
+    }
+  }
+  for (const child of children.flat(Infinity)) {
+    if (child === null || child === undefined || child === false) continue;
+    node.appendChild(typeof child === "string" || typeof child === "number" ? doc.createTextNode(String(child)) : child);
+  }
+  return node;
+}
+
+export function badgeTone(state) {
+  if (["ready", "enabled", "complete", "configured", "active", "ok"].includes(state)) return "is-ok";
+  if (["degraded", "current", "attention", "missing", "pending_review", "activation_partial", "downloading", "validating", "warning", "interrupted", "next"].includes(state)) return "is-warn";
+  if (["failed", "disabled", "unavailable", "invalid", "critical", "blocked"].includes(state)) return "is-danger";
+  if (["host_route", "running", "switching", "rolling_back"].includes(state)) return "is-info";
+  return "is-muted";
+}
+
+export function renderBadge(doc, state, lang, labelOverride = "") {
+  const text = labelOverride || statusLabel(state, lang);
+  return el(doc, "span", { className: `pb-badge ${badgeTone(state)}`, text });
+}
+
+export function renderProgress(doc, value, max, tone = "") {
+  const safeMax = Number.isFinite(max) && max > 0 ? max : 100;
+  const safeVal = Number.isFinite(value) && value >= 0 ? Math.min(value, safeMax) : 0;
+  const pct = Math.round((safeVal / safeMax) * 100);
+  return el(doc, "div", { className: "pb-progress", role: "progressbar", "aria-valuenow": pct, "aria-valuemin": 0, "aria-valuemax": 100 },
+    el(doc, "div", { className: `pb-progress-fill ${tone}`, style: { width: `${pct}%` } }),
+  );
+}
+
+export function renderSwitch(doc, { checked, disabled, busy, ariaLabel, onToggle }) {
+  return el(doc, "button", {
+    type: "button",
+    role: "switch",
+    className: "pb-switch",
+    "aria-checked": checked ? "true" : "false",
+    "aria-label": ariaLabel,
+    "aria-busy": busy ? "true" : undefined,
+    disabled: Boolean(disabled || busy),
+    onClick: () => { if (!disabled && !busy) onToggle(!checked); },
+  }, el(doc, "span", { className: "pb-switch-thumb" }));
+}
+
+export function renderSegmented(doc, { options, value, disabled, busy, ariaLabel, onChange }) {
+  return el(doc, "div", { className: "pb-segmented", role: "radiogroup", "aria-label": ariaLabel },
+    options.map((opt) => {
+      const active = opt.value === value;
+      return el(doc, "button", {
+        type: "button",
+        role: "radio",
+        "aria-checked": active ? "true" : "false",
+        className: `pb-seg-btn${active ? " is-active" : ""}`,
+        disabled: Boolean(disabled || busy),
+        text: opt.label,
+        onClick: () => { if (!disabled && !busy && !active) onChange(opt.value); },
+      });
+    }),
+  );
+}
+
+function groupModels(models = []) {
+  const groups = new Map();
+  for (const model of Array.isArray(models) ? models : []) {
+    if (!model || typeof model.id !== "string" || !model.id.includes("/")) continue;
+    const provider = model.provider || model.id.slice(0, model.id.indexOf("/"));
+    if (!groups.has(provider)) groups.set(provider, []);
+    groups.get(provider).push(model);
+  }
+  return [...groups.entries()]
+    .sort(([a], [b]) => COLLATOR.compare(a, b))
+    .map(([provider, list]) => ({
+      provider,
+      label: PROVIDER_LABELS[provider] || provider,
+      models: [...list].sort((a, b) => COLLATOR.compare(a.catalogName || a.label || a.id, b.catalogName || b.label || b.id)),
+    }));
+}
+
+function formatModelDisplay(model, permissions = false) {
+  if (!model) return "";
+  const name = model.catalogName || model.label || model.id;
+  const alias = model.alias || (model.label && model.label !== model.id && model.label !== name ? model.label : "");
+  const suffix = permissions && model.requiresPermission ? " †" : "";
+  return `${name}${alias && alias !== name ? ` (${alias})` : ""}${suffix}`;
+}
+
+export function renderModelCombobox(doc, {
+  models = [],
+  value = "",
+  emptyLabel = "Default",
+  disabled = false,
+  busy = false,
+  permissions = false,
+  ariaLabel = "Model",
+  t,
+  onSelect,
+}) {
+  const safeModels = Array.isArray(models) ? models : [];
+  const selectedModel = value ? safeModels.find((m) => m.id === value) : null;
+  const display = value
+    ? (selectedModel ? formatModelDisplay(selectedModel, permissions) : `${value} (${t("notSet")})`)
+    : emptyLabel;
+
+  const wrap = el(doc, "div", { className: "pb-combo" });
+  let popover = null;
+  let cleanupOutside = null;
+  let highlightIndex = -1;
+
+  const close = () => {
+    if (popover) {
+      popover.remove();
+      popover = null;
+    }
+    if (cleanupOutside) {
+      cleanupOutside();
+      cleanupOutside = null;
+    }
+    trigger.setAttribute("aria-expanded", "false");
+  };
+
+  const trigger = el(doc, "button", {
+    type: "button",
+    className: "pb-combo-trigger",
+    "aria-label": ariaLabel,
+    "aria-haspopup": "listbox",
+    "aria-expanded": "false",
+    disabled: Boolean(disabled || busy),
+    onClick: () => {
+      if (popover) {
+        close();
+        return;
+      }
+      open();
+    },
+  },
+    el(doc, "span", { className: "pb-combo-value", text: busy ? t("saving") : display }),
+    el(doc, "span", { className: "pb-muted", text: "▾", "aria-hidden": "true" }),
+  );
+
+  const open = () => {
+    const search = el(doc, "input", {
+      type: "search",
+      className: "pb-input",
+      placeholder: t("modelsSearchPlaceholder", { n: safeModels.length }),
+      "aria-label": ariaLabel,
+    });
+    const listEl = el(doc, "div", { className: "pb-combo-list", role: "listbox" });
+    let flatItems = [];
+
+    const renderOptions = (query) => {
+      listEl.textContent = "";
+      flatItems = [];
+      highlightIndex = -1;
+      const q = query.trim().toLowerCase();
+
+      if (!q || emptyLabel.toLowerCase().includes(q)) {
+        const emptyOpt = el(doc, "button", {
+          type: "button",
+          role: "option",
+          "aria-selected": value === "" ? "true" : "false",
+          className: `pb-combo-opt${value === "" ? " is-selected" : ""}`,
+          onClick: () => { close(); if (value !== "") onSelect(""); },
+        }, el(doc, "span", { text: emptyLabel }));
+        listEl.appendChild(emptyOpt);
+        flatItems.push(emptyOpt);
+      }
+
+      const groups = groupModels(safeModels);
+      for (const group of groups) {
+        const matched = group.models.filter((m) => {
+          if (!q) return true;
+          const hay = `${m.id} ${m.catalogName || ""} ${m.label || ""} ${m.alias || ""} ${group.label}`.toLowerCase();
+          return hay.includes(q);
+        });
+        if (!matched.length) continue;
+        listEl.appendChild(el(doc, "div", { className: "pb-combo-group", text: group.label }));
+        for (const m of matched) {
+          const isSel = m.id === value;
+          const optBtn = el(doc, "button", {
+            type: "button",
+            role: "option",
+            "aria-selected": isSel ? "true" : "false",
+            className: `pb-combo-opt${isSel ? " is-selected" : ""}`,
+            onClick: () => { close(); if (m.id !== value) onSelect(m.id); },
+          },
+            el(doc, "span", { text: formatModelDisplay(m, permissions) }),
+            el(doc, "span", { className: "pb-combo-opt-sub", text: m.id }),
+          );
+          listEl.appendChild(optBtn);
+          flatItems.push(optBtn);
+        }
+      }
+
+      if (!flatItems.length) {
+        listEl.appendChild(el(doc, "div", { className: "pb-muted", style: { padding: "8px" }, text: t("modelsNoMatch") }));
+      }
+    };
+
+    const setHighlight = (idx) => {
+      if (!flatItems.length) return;
+      highlightIndex = ((idx % flatItems.length) + flatItems.length) % flatItems.length;
+      flatItems.forEach((btn, i) => btn.classList.toggle("is-highlighted", i === highlightIndex));
+      flatItems[highlightIndex]?.scrollIntoView?.({ block: "nearest" });
+    };
+
+    search.addEventListener("input", () => renderOptions(search.value));
+    search.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") { event.preventDefault(); close(); trigger.focus(); }
+      else if (event.key === "ArrowDown") { event.preventDefault(); setHighlight(highlightIndex + 1); }
+      else if (event.key === "ArrowUp") { event.preventDefault(); setHighlight(highlightIndex - 1); }
+      else if (event.key === "Enter" && highlightIndex >= 0 && flatItems[highlightIndex]) {
+        event.preventDefault();
+        flatItems[highlightIndex].click();
+      }
+    });
+
+    renderOptions("");
+    popover = el(doc, "div", { className: "pb-combo-popover" }, search, listEl);
+    wrap.appendChild(popover);
+    trigger.setAttribute("aria-expanded", "true");
+    search.focus();
+
+    const onDocDown = (event) => {
+      if (!wrap.contains(event.target)) close();
+    };
+    doc.addEventListener("pointerdown", onDocDown, true);
+    cleanupOutside = () => doc.removeEventListener("pointerdown", onDocDown, true);
+  };
+
+  wrap.appendChild(trigger);
+  return wrap;
+}
+
+function settingOptionLabel(setting, candidate, t) {
+  if (setting.valueLabels && Object.hasOwn(setting.valueLabels, String(candidate))) {
+    return String(setting.valueLabels[String(candidate)]);
+  }
+  if (candidate === true) return t("on");
+  if (candidate === false) return t("off");
+  return String(candidate);
+}
+
+export function renderSettingControl(doc, setting, ctx, { models = [] } = {}) {
+  const { t, pendingSet, canWriteAll, busyKeys, runAction } = ctx;
+  const busyKey = `setting:${setting.id}`;
+  const isBusy = busyKeys.has(busyKey);
+  const isPending = pendingSet.has(setting.id);
+  const help = setting.help || setting.hint || "";
+  const labelRow = el(doc, "div", { className: "pb-setting-label" },
+    setting.label || setting.id,
+    isPending ? el(doc, "span", { className: "pb-pending-chip", text: t("pendingBadge") }) : null,
+  );
+
+  if (setting.type === "boolean") {
+    return el(doc, "div", { className: "pb-setting-row", "data-setting-id": setting.id },
+      el(doc, "div", { className: "pb-setting-inline" },
+        el(doc, "div", null, labelRow, help ? el(doc, "div", { className: "pb-setting-help", text: help }) : null),
+        renderSwitch(doc, {
+          checked: setting.value === true,
+          disabled: !canWriteAll,
+          busy: isBusy,
+          ariaLabel: setting.label || setting.id,
+          onToggle: (next) => runAction(busyKey, "setting.set", { setting: setting.id, value: String(next) }),
+        }),
+      ),
+    );
+  }
+
+  if (setting.type === "enum" && Array.isArray(setting.values) && setting.values.length <= 4) {
+    return el(doc, "div", { className: "pb-setting-row", "data-setting-id": setting.id },
+      labelRow,
+      help ? el(doc, "div", { className: "pb-setting-help", text: help }) : null,
+      renderSegmented(doc, {
+        options: setting.values.map((v) => ({ value: v, label: settingOptionLabel(setting, v, t) })),
+        value: setting.value,
+        disabled: !canWriteAll,
+        busy: isBusy,
+        ariaLabel: setting.label || setting.id,
+        onChange: (next) => runAction(busyKey, "setting.set", { setting: setting.id, value: String(next) }),
+      }),
+    );
+  }
+
+  if (setting.type === "model") {
+    return el(doc, "div", { className: "pb-setting-row", "data-setting-id": setting.id },
+      labelRow,
+      help ? el(doc, "div", { className: "pb-setting-help", text: help }) : null,
+      renderModelCombobox(doc, {
+        models,
+        value: typeof setting.value === "string" ? setting.value : "",
+        emptyLabel: t("modelsNoHostDefault"),
+        disabled: !canWriteAll,
+        busy: isBusy,
+        permissions: true,
+        ariaLabel: setting.label || setting.id,
+        t,
+        onSelect: (next) => runAction(busyKey, "setting.set", { setting: setting.id, value: next }),
+      }),
+    );
+  }
+
+  if (setting.type === "number" && setting.range) {
+    const min = Number.isFinite(setting.min) ? setting.min : 0;
+    const max = Number.isFinite(setting.max) ? setting.max : 1000;
+    const numericVal = typeof setting.value === "number" && Number.isFinite(setting.value) ? setting.value : min;
+    const clamped = Math.max(min, Math.min(max, numericVal));
+    const unit = setting.unit ? ` ${setting.unit}` : (setting.id.endsWith("Ms") ? " ms" : "");
+    const out = el(doc, "output", { className: "pb-mono pb-num", style: { whiteSpace: "nowrap" }, text: `${clamped}${unit}` });
+    const range = el(doc, "input", {
+      type: "range",
+      className: "pb-range",
+      min,
+      max,
+      step: setting.integer === false ? "any" : "1",
+      value: clamped,
+      disabled: !canWriteAll || isBusy,
+      "aria-label": setting.label || setting.id,
+      onInput: (e) => { out.textContent = `${e.target.value}${unit}`; },
+    });
+    const saveBtn = el(doc, "button", {
+      type: "button",
+      className: "pb-btn pb-btn-sm",
+      disabled: !canWriteAll || isBusy,
+      text: isBusy ? t("saving") : t("save"),
+      onClick: () => runAction(busyKey, "setting.set", { setting: setting.id, value: String(range.value) }),
+    });
+    return el(doc, "div", { className: "pb-setting-row", "data-setting-id": setting.id },
+      labelRow,
+      help ? el(doc, "div", { className: "pb-setting-help", text: help }) : null,
+      el(doc, "div", { className: "pb-setting-control" }, range, out, saveBtn),
+    );
+  }
+
+  if (setting.type === "number") {
+    const unit = setting.unit ? ` ${setting.unit}` : "";
+    const input = el(doc, "input", {
+      type: "number",
+      className: "pb-input pb-num",
+      value: setting.value === null || setting.value === undefined ? "" : String(setting.value),
+      min: Number.isFinite(setting.min) ? setting.min : undefined,
+      max: Number.isFinite(setting.max) ? setting.max : undefined,
+      step: setting.integer === false ? "any" : "1",
+      disabled: !canWriteAll || isBusy,
+      "aria-label": setting.label || setting.id,
+    });
+    const submit = () => {
+      if (typeof input.reportValidity === "function" && !input.reportValidity()) return;
+      runAction(busyKey, "setting.set", { setting: setting.id, value: String(input.value) });
+    };
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); submit(); } });
+    return el(doc, "div", { className: "pb-setting-row", "data-setting-id": setting.id },
+      labelRow,
+      help ? el(doc, "div", { className: "pb-setting-help", text: help }) : null,
+      el(doc, "div", { className: "pb-setting-control" },
+        input,
+        unit ? el(doc, "span", { className: "pb-muted", text: unit.trim() }) : null,
+        el(doc, "button", {
+          type: "button",
+          className: "pb-btn pb-btn-sm",
+          disabled: !canWriteAll || isBusy,
+          text: isBusy ? t("saving") : t("save"),
+          onClick: submit,
+        }),
+      ),
+    );
+  }
+
+  // Fallback select for large enums / strings
+  const select = el(doc, "select", {
+    className: "pb-select",
+    disabled: !canWriteAll || isBusy,
+    "aria-label": setting.label || setting.id,
+  }, (Array.isArray(setting.values) ? setting.values : []).map((candidate) => el(doc, "option", {
+    value: String(candidate),
+    selected: candidate === setting.value,
+    text: settingOptionLabel(setting, candidate, t),
+  })));
+  return el(doc, "div", { className: "pb-setting-row", "data-setting-id": setting.id },
+    labelRow,
+    help ? el(doc, "div", { className: "pb-setting-help", text: help }) : null,
+    el(doc, "div", { className: "pb-setting-control" },
+      select,
+      el(doc, "button", {
+        type: "button",
+        className: "pb-btn pb-btn-sm",
+        disabled: !canWriteAll || isBusy,
+        text: isBusy ? t("saving") : t("save"),
+        onClick: () => runAction(busyKey, "setting.set", { setting: setting.id, value: String(select.value) }),
+      }),
+    ),
+  );
+}
+
+/* --------------------------------------------------------------------------
+ * VIEW 1: Overview & Health
+ * -------------------------------------------------------------------------- */
+export function renderOverviewView(doc, ctx) {
+  const { status, controlUi, state, setState, t, lang, nowMs, canWriteAll, busyKeys, runAction, navigateTab } = ctx;
+  const health = status.memoryHealth || {};
+  const cards = health.cards || {};
+  const byAgent = Array.isArray(cards.byAgent) ? cards.byAgent : [];
+  const byPrimary = Array.isArray(cards.byPrimaryAgent) ? cards.byPrimaryAgent : [];
+  const byWorkspace = Array.isArray(cards.byWorkspace) ? cards.byWorkspace : [];
+  const byUser = Array.isArray(cards.byUser) ? cards.byUser : [];
+  const totalCards = byAgent.reduce((sum, entry) => sum + (Number.isSafeInteger(entry?.cards) ? entry.cards : 0), 0);
+
+  const featureCards = ctx.featureCards;
+  const runningFeat = featureCards.filter((c) => c.effective === true).length;
+  const blockedFeat = featureCards.filter((c) => c.configured === true && c.effective !== true).length;
+  const offFeat = featureCards.length - runningFeat - blockedFeat;
+
+  const watch = status.healthWatch || {};
+  const llmFailCount = (Array.isArray(watch.llm?.failures) ? watch.llm.failures : []).reduce((s, r) => s + (Number(r.count) || 0), 0);
+  const gwSignalCount = (Array.isArray(watch.gateway?.signals) ? watch.gateway.signals : []).reduce((s, r) => s + (Number(r.count) || 0), 0);
+  const totalSignals = llmFailCount + gwSignalCount;
+
+  const kpiGrid = el(doc, "section", { className: "pb-kpi-grid", "aria-label": t("navOverview") },
+    el(doc, "article", { className: "pb-kpi" },
+      el(doc, "span", { className: "pb-kpi-label", text: t("kpiHealth") }),
+      el(doc, "div", { className: "pb-row", style: { marginTop: "4px" } }, renderBadge(doc, health.status || "unavailable", lang)),
+      el(doc, "span", { className: "pb-kpi-sub", text: t("kpiObserved", { age: formatRelativeAge(health.observedAt, nowMs, lang) }) }),
+    ),
+    el(doc, "article", { className: "pb-kpi" },
+      el(doc, "span", { className: "pb-kpi-label", text: t("kpiCards") }),
+      el(doc, "span", { className: "pb-kpi-value", text: formatNumber(totalCards, lang) }),
+      el(doc, "span", { className: "pb-kpi-sub", text: t("kpiAgentsTracked", { n: byAgent.length }) }),
+    ),
+    el(doc, "article", { className: "pb-kpi" },
+      el(doc, "span", { className: "pb-kpi-label", text: t("kpiStorage") }),
+      el(doc, "span", { className: "pb-kpi-value", text: formatBytes(health.storage?.bytes, lang) }),
+      el(doc, "span", { className: "pb-kpi-sub", text: health.storage?.complete === true ? t("kpiCompleteScan") : t("kpiLowerBound") }),
+    ),
+    el(doc, "article", { className: "pb-kpi" },
+      el(doc, "span", { className: "pb-kpi-label", text: t("kpiFeatures") }),
+      el(doc, "span", { className: "pb-kpi-value", text: `${runningFeat} / ${featureCards.length}` }),
+      el(doc, "span", { className: "pb-kpi-sub", text: t("kpiFeaturesDetail", { blocked: blockedFeat, off: offFeat }) }),
+    ),
+    el(doc, "article", { className: "pb-kpi" },
+      el(doc, "span", { className: "pb-kpi-label", text: t("kpiPending") }),
+      el(doc, "span", { className: "pb-kpi-value", text: formatNumber(ctx.pendingIds.length, lang) }),
+      el(doc, "span", { className: "pb-kpi-sub", text: ctx.pendingIds.length ? t("kpiAwaitingReload") : t("kpiSynced") }),
+    ),
+    el(doc, "article", { className: "pb-kpi" },
+      el(doc, "span", { className: "pb-kpi-label", text: t("kpiErrors") }),
+      el(doc, "span", { className: "pb-kpi-value", text: formatNumber(totalSignals, lang) }),
+      el(doc, "span", { className: "pb-kpi-sub", text: totalSignals === 0 ? t("kpiAllClear") : `LLM ${llmFailCount} · GW ${gwSignalCount}` }),
+    ),
+  );
+
+  // Active Embedding & Reranker summary
+  const emb = status.providers?.embedding || {};
+  const rr = status.providers?.reranker || null;
+  const providerSummary = el(doc, "div", { className: "pb-grid-2" },
+    el(doc, "article", { className: "pb-card" },
+      el(doc, "div", { className: "pb-card-head" },
+        el(doc, "h3", { className: "pb-card-title", text: t("sectionEmbeddingSpace") }),
+        el(doc, "button", { type: "button", className: "pb-btn pb-btn-sm pb-btn-ghost", text: t("navEmbeddings"), onClick: () => navigateTab("embeddings") }),
+      ),
+      el(doc, "dl", { className: "pb-dl" },
+        el(doc, "dt", { text: "Provider" }), el(doc, "dd", { text: emb.provider || "—" }),
+        el(doc, "dt", { text: "Model" }), el(doc, "dd", { text: emb.model || "—" }),
+        el(doc, "dt", { text: "Dimensions" }), el(doc, "dd", { className: "pb-num", text: emb.dimensions ?? "—" }),
+        el(doc, "dt", { text: "Fingerprint" }), el(doc, "dd", null, el(doc, "code", { text: emb.fingerprint || "—" })),
+      ),
+    ),
+    el(doc, "article", { className: "pb-card" },
+      el(doc, "div", { className: "pb-card-head" },
+        el(doc, "h3", { className: "pb-card-title", text: t("sectionReranking") }),
+        el(doc, "button", { type: "button", className: "pb-btn pb-btn-sm pb-btn-ghost", text: t("switchBtn"), onClick: () => navigateTab("features", { q: "Reranker" }) }),
+      ),
+      rr
+        ? el(doc, "dl", { className: "pb-dl" },
+            el(doc, "dt", { text: "Provider" }), el(doc, "dd", { text: rr.provider || "—" }),
+            el(doc, "dt", { text: "Model" }), el(doc, "dd", { text: rr.model || "—" }),
+            rr.revision ? [el(doc, "dt", { text: "Revision" }), el(doc, "dd", null, el(doc, "code", { text: rr.revision }))] : null,
+          )
+        : el(doc, "p", { className: "pb-muted", text: t("statusDisabled") }),
+    ),
+  );
+
+  // Health & Gateway Watch
+  const llmRows = Array.isArray(watch.llm?.failures) ? watch.llm.failures : [];
+  const gwRows = Array.isArray(watch.gateway?.signals) ? watch.gateway.signals : [];
+  const healthWatchPanel = el(doc, "section", { className: "pb-panel" },
+    el(doc, "div", { className: "pb-panel-head" },
+      el(doc, "h2", { className: "pb-panel-title", text: t("sectionHealthWatch") }),
+      renderBadge(doc, watch.status || "ready", lang),
+    ),
+    el(doc, "div", { className: "pb-grid-2" },
+      el(doc, "article", { className: "pb-card" },
+        el(doc, "div", { className: "pb-card-head" },
+          el(doc, "h3", { className: "pb-card-title", text: t("sectionLlmFailures") }),
+          renderBadge(doc, watch.llm?.state || "ready", lang),
+        ),
+        llmRows.length
+          ? el(doc, "div", { className: "pb-table-wrap" },
+              el(doc, "table", { className: "pb-table" },
+                el(doc, "thead", null, el(doc, "tr", null, ["Feature", "Agent", "Cause", "Count", "Last"].map((h) => el(doc, "th", { text: h })))),
+                el(doc, "tbody", null, llmRows.map((row) => el(doc, "tr", null,
+                  el(doc, "td", null, el(doc, "code", { text: row.feature || "—" })),
+                  el(doc, "td", null, row.agentId ? el(doc, "code", { text: row.agentId }) : "—"),
+                  el(doc, "td", { text: row.hint || "unknown" }),
+                  el(doc, "td", { className: "pb-num", text: formatNumber(row.count, lang) }),
+                  el(doc, "td", { text: formatRelativeAge(row.lastAt, nowMs, lang) }),
+                ))),
+              ),
+            )
+          : el(doc, "div", { className: "pb-empty", text: t("llmFailuresEmpty") }),
+      ),
+      el(doc, "article", { className: "pb-card" },
+        el(doc, "div", { className: "pb-card-head" },
+          el(doc, "h3", { className: "pb-card-title", text: t("sectionGatewaySignals") }),
+          renderBadge(doc, watch.gateway?.state || "unavailable", lang),
+        ),
+        watch.gateway?.attempted && !watch.gateway?.readable
+          ? el(doc, "div", { className: "pb-banner is-warn", text: t("gatewayLogUnreadable") })
+          : null,
+        gwRows.length
+          ? el(doc, "div", { className: "pb-table-wrap" },
+              el(doc, "table", { className: "pb-table" },
+                el(doc, "thead", null, el(doc, "tr", null, ["Signal", "Count", "Last", "State"].map((h) => el(doc, "th", { text: h })))),
+                el(doc, "tbody", null, gwRows.map((row) => el(doc, "tr", null,
+                  el(doc, "td", { text: row.label || row.id || "—" }),
+                  el(doc, "td", { className: "pb-num", text: formatNumber(row.count, lang) }),
+                  el(doc, "td", { text: formatRelativeAge(row.lastAt, nowMs, lang) }),
+                  el(doc, "td", null, renderBadge(doc, row.state || "unavailable", lang)),
+                ))),
+              ),
+            )
+          : el(doc, "div", { className: "pb-empty", text: t("gatewaySignalsEmpty") }),
+      ),
+    ),
+  );
+
+  // Partitions (Searchable, Sortable, Hide 0-card, Inline Compaction + byUser)
+  const compaction = controlUi?.compaction || null;
+  const activeCompaction = typeof compaction?.active === "string" && compaction.active ? compaction.active : null;
+  const partTab = state.partitionTab || "agents";
+  const partQuery = (state.partitionQuery || "").trim().toLowerCase();
+  const hideZero = state.partitionHideZero === true;
+  const sortBy = state.partitionSort || "cards";
+
+  const sourceList = partTab === "primary" ? byPrimary
+    : partTab === "workspaces" ? byWorkspace
+      : partTab === "users" ? byUser : byAgent;
+  const filteredParts = sourceList
+    .filter((entry) => {
+      if (!entry || typeof entry.id !== "string") return false;
+      if (hideZero && entry.cards === 0) return false;
+      if (partQuery && !entry.id.toLowerCase().includes(partQuery)) return false;
+      return true;
+    })
+    .slice()
+    .sort((a, b) => sortBy === "name"
+      ? COLLATOR.compare(a.id, b.id)
+      : ((b.cards ?? -1) - (a.cards ?? -1)) || COLLATOR.compare(a.id, b.id));
+
+  const partitionsPanel = el(doc, "section", { className: "pb-panel" },
+    el(doc, "div", { className: "pb-panel-head" },
+      el(doc, "h2", { className: "pb-panel-title", text: t("sectionPartitions") }),
+      el(doc, "div", { className: "pb-pills" }, [
+        ["agents", t("partitionsTabAgents", { n: byAgent.length })],
+        ["primary", t("partitionsTabPrimary", { n: byPrimary.length })],
+        ["workspaces", t("partitionsTabWorkspaces", { n: byWorkspace.length })],
+        ["users", t("partitionsTabUsers", { n: byUser.length })],
+      ].map(([id, label]) => el(doc, "button", {
+        type: "button",
+        className: `pb-pill${partTab === id ? " is-active" : ""}`,
+        text: label,
+        onClick: () => setState({ partitionTab: id }),
+      }))),
+    ),
+    el(doc, "div", { className: "pb-toolbar" },
+      el(doc, "input", {
+        type: "search",
+        className: "pb-input",
+        style: { maxWidth: "280px" },
+        placeholder: t("partitionsSearch"),
+        value: state.partitionQuery || "",
+        onInput: (e) => setState({ partitionQuery: e.target.value }, { preserveFocusKey: "partition-search" }),
+        "data-focus-key": "partition-search",
+      }),
+      el(doc, "div", { className: "pb-row" },
+        el(doc, "label", { className: "pb-checkbox-label" },
+          el(doc, "input", {
+            type: "checkbox",
+            checked: hideZero,
+            onChange: (e) => setState({ partitionHideZero: e.target.checked }),
+          }),
+          t("partitionsHideZero"),
+        ),
+        renderSegmented(doc, {
+          ariaLabel: "Sort partitions",
+          value: sortBy,
+          options: [
+            { value: "cards", label: t("partitionsSortCards") },
+            { value: "name", label: t("partitionsSortName") },
+          ],
+          onChange: (val) => setState({ partitionSort: val }),
+        }),
+      ),
+    ),
+    filteredParts.length
+      ? el(doc, "div", { className: "pb-table-wrap" },
+          el(doc, "table", { className: "pb-table" },
+            el(doc, "thead", null, el(doc, "tr", null,
+              el(doc, "th", { text: "Partition" }),
+              el(doc, "th", { text: "Cards" }),
+              partTab === "agents" ? el(doc, "th", { text: "Maintenance" }) : null,
+            )),
+            el(doc, "tbody", null, filteredParts.map((entry) => {
+              const cState = compaction?.byPartition?.[entry.id] || null;
+              const isRunning = cState?.status === "running" || activeCompaction === entry.id;
+              const busyKey = `compact:${entry.id}`;
+              const canCompact = partTab === "agents" && canWriteAll && PARTITION_ID_RE.test(entry.id);
+              return el(doc, "tr", null,
+                el(doc, "td", null, el(doc, "code", { text: entry.id })),
+                el(doc, "td", { className: "pb-num", text: entry.cards === null ? t("statusUnavailable") : formatNumber(entry.cards, lang) }),
+                partTab === "agents"
+                  ? el(doc, "td", null, el(doc, "div", { className: "pb-row" },
+                      canCompact
+                        ? el(doc, "button", {
+                            type: "button",
+                            className: "pb-btn pb-btn-sm",
+                            disabled: Boolean(activeCompaction || busyKeys.has(busyKey)),
+                            text: isRunning ? t("partitionsCompacting") : t("partitionsCompact"),
+                            onClick: () => runAction(busyKey, "compaction.start", { partition: entry.id }),
+                          })
+                        : null,
+                      cState?.status === "done"
+                        ? renderBadge(doc, "complete", lang, cState.summary || t("partitionsCompacted"))
+                        : cState?.status === "failed"
+                          ? renderBadge(doc, "failed", lang, t("partitionsCompactionFailed"))
+                          : isRunning
+                            ? renderBadge(doc, "running", lang, t("partitionsCompacting"))
+                            : null,
+                    ))
+                  : null,
+              );
+            })),
+          ),
+        )
+      : el(doc, "div", { className: "pb-empty", text: t("partitionsEmpty") }),
+    (partTab === "workspaces" || partTab === "users") && filteredParts.length > 0 && filteredParts.every((p) => p.cards === 0)
+      ? el(doc, "p", { className: "pb-muted", text: t("partitionsZeroHint") })
+      : null,
+  );
+
+  // Capacity & Runtime panel
+  const ops = status.operations || {};
+  const gc = ops.gc || {};
+  const pressure = ops.pressure || null;
+  const runtimeRows = Array.isArray(ops.runtime) ? ops.runtime : [];
+  const gcLast = gc.lastRun || null;
+  const gcSummaryText = gcLast?.at
+    ? t("gcLastRun", {
+        age: formatRelativeAge(gcLast.at, nowMs, lang),
+        archived: formatNumber(gcLast.totalArchived, lang),
+        skipped: formatNumber(gcLast.totalSkipped, lang),
+        agents: formatNumber(gcLast.agentsChecked, lang),
+        runs: formatNumber(gcLast.runs, lang),
+      })
+    : t("gcNoRun");
+
+  const capacityPanel = el(doc, "section", { className: "pb-panel" },
+    el(doc, "div", { className: "pb-panel-head" },
+      el(doc, "div", null,
+        el(doc, "h2", { className: "pb-panel-title", text: t("sectionCapacity") }),
+        el(doc, "p", { className: "pb-panel-desc", text: gcSummaryText }),
+      ),
+      renderBadge(doc, gc.enabled === false ? "disabled" : "enabled", lang),
+    ),
+    (gc.minMemoryStrength !== null && gc.minMemoryStrength !== undefined) || (gc.maxDbSizeMb !== null && gc.maxDbSizeMb !== undefined)
+      ? el(doc, "div", { className: "pb-muted", text: t("gcPolicyMeta", {
+          strength: gc.minMemoryStrength ?? "—",
+          sizeMb: gc.maxDbSizeMb ? `${gc.maxDbSizeMb} MB` : "—",
+        }) })
+      : null,
+    Array.isArray(gc.agents) && gc.agents.length
+      ? el(doc, "div", { className: "pb-table-wrap" },
+          el(doc, "table", { className: "pb-table" },
+            el(doc, "thead", null, el(doc, "tr", null, ["Agent", "Cards", "Cap", "Used", "DB Size", "Active @ GC", "Archived"].map((h) => el(doc, "th", { text: h })))),
+            el(doc, "tbody", null, gc.agents.map((row) => {
+              const pct = Number.isSafeInteger(row.usedPct) ? row.usedPct : null;
+              const tone = pct === null ? "" : pct >= 90 ? "is-danger" : pct >= 75 ? "is-warn" : "is-ok";
+              return el(doc, "tr", null,
+                el(doc, "td", null, el(doc, "code", { text: row.id })),
+                el(doc, "td", { className: "pb-num", text: formatNumber(row.cards, lang) }),
+                el(doc, "td", { className: "pb-num", text: gc.maxMemoryCount ? formatNumber(gc.maxMemoryCount, lang) : "—" }),
+                el(doc, "td", { style: { minWidth: "140px" } }, pct === null ? "—" : el(doc, "div", { className: "pb-row" },
+                  el(doc, "div", { style: { flex: "1 1 70px" } }, renderProgress(doc, pct, 100, tone)),
+                  el(doc, "span", { className: "pb-num pb-text-sm", text: `${pct}%` }),
+                )),
+                el(doc, "td", { className: "pb-num", text: typeof row.dbSizeMb === "number" ? `${row.dbSizeMb.toFixed(1)} MB` : "—" }),
+                el(doc, "td", { className: "pb-num", text: row.activeAtGc === null ? "—" : formatNumber(row.activeAtGc, lang) }),
+                el(doc, "td", { className: "pb-num", text: row.archivedLastRun === null ? "—" : formatNumber(row.archivedLastRun, lang) }),
+              );
+            })),
+          ),
+        )
+      : el(doc, "div", { className: "pb-empty", text: t("gcNoCap") }),
+    el(doc, "div", { className: "pb-grid-2" },
+      el(doc, "article", { className: "pb-card" },
+        el(doc, "div", { className: "pb-card-head" },
+          el(doc, "h3", { className: "pb-card-title", text: t("sectionPressure") }),
+          pressure ? renderBadge(doc, pressure.level === "ok" ? "ready" : pressure.level === "warning" ? "degraded" : pressure.level === "critical" ? "failed" : "unavailable", lang) : null,
+        ),
+        pressure
+          ? el(doc, "div", { style: { display: "flex", flexDirection: "column", gap: "10px" } },
+              pressure.criticalBytes ? renderProgress(doc, pressure.rssBytes, pressure.criticalBytes, pressure.level === "critical" ? "is-danger" : pressure.level === "warning" ? "is-warn" : "is-ok") : null,
+              el(doc, "dl", { className: "pb-dl" },
+                el(doc, "dt", { text: "RSS" }), el(doc, "dd", { className: "pb-num", text: formatBytes(pressure.rssBytes, lang) }),
+                el(doc, "dt", { text: "Heap used" }), el(doc, "dd", { className: "pb-num", text: formatBytes(pressure.heapUsedBytes, lang) }),
+                el(doc, "dt", { text: "Warning" }), el(doc, "dd", { className: "pb-num", text: formatBytes(pressure.warningBytes, lang) }),
+                el(doc, "dt", { text: "Critical" }), el(doc, "dd", { className: "pb-num", text: formatBytes(pressure.criticalBytes, lang) }),
+                el(doc, "dt", { text: "Gate" }), el(doc, "dd", { text: pressure.gateEnabled === false ? t("pressureGateOff") : t("pressureGateOn") }),
+              ),
+            )
+          : el(doc, "div", { className: "pb-empty", text: t("statusUnavailable") }),
+      ),
+      el(doc, "article", { className: "pb-card" },
+        el(doc, "div", { className: "pb-card-head" },
+          el(doc, "h3", { className: "pb-card-title", text: t("sectionRuntimeLimits") }),
+          el(doc, "button", { type: "button", className: "pb-btn pb-btn-sm pb-btn-ghost", text: t("catRuntime"), onClick: () => navigateTab("features", { cat: "runtime" }) }),
+        ),
+        runtimeRows.length
+          ? el(doc, "dl", { className: "pb-dl" }, runtimeRows.flatMap((row) => [
+              el(doc, "dt", { text: row.label || row.key }),
+              el(doc, "dd", { className: "pb-num", text: typeof row.value === "boolean" ? (row.value ? t("on") : t("off")) : (row.value === null || row.value === undefined ? "—" : `${formatNumber(row.value, lang) === "—" ? row.value : formatNumber(row.value, lang)}${row.unit ? ` ${row.unit}` : ""}`) }),
+            ]))
+          : el(doc, "div", { className: "pb-empty", text: t("statusUnavailable") }),
+      ),
+    ),
+  );
+
+  // Namespaces compact panel
+  const nsRows = Array.isArray(health.namespaces) ? health.namespaces : [];
+  const nsPanel = el(doc, "section", { className: "pb-panel" },
+    el(doc, "h2", { className: "pb-panel-title", text: t("sectionNamespaces") }),
+    nsRows.length
+      ? el(doc, "div", { className: "pb-table-wrap" },
+          el(doc, "table", { className: "pb-table" },
+            el(doc, "thead", null, el(doc, "tr", null, ["Namespace", "Dimensions", "Cards"].map((h) => el(doc, "th", { text: h })))),
+            el(doc, "tbody", null, nsRows.map((ns) => el(doc, "tr", null,
+              el(doc, "td", null, el(doc, "code", { text: ns.id })),
+              el(doc, "td", { className: "pb-num", text: formatNumber(ns.dimensions, lang) }),
+              el(doc, "td", { className: "pb-num", text: formatNumber(ns.rows, lang) }),
+            ))),
+          ),
+        )
+      : el(doc, "div", { className: "pb-empty", text: t("statusUnavailable") }),
+  );
+
+  return el(doc, "div", { style: { display: "flex", flexDirection: "column", gap: "18px" } },
+    kpiGrid,
+    providerSummary,
+    healthWatchPanel,
+    partitionsPanel,
+    capacityPanel,
+    nsPanel,
+  );
+}
+
+/* --------------------------------------------------------------------------
+ * VIEW 2: Features & Switches
+ * -------------------------------------------------------------------------- */
+function renderCaptureInlineControls(doc, ctx) {
+  const { status, t, lang, pendingSet, canWriteAll, busyKeys, runAction } = ctx;
+  const cc = status.captureChunking || {};
+  const activeMode = cc.mode || "beides";
+  const keyPresent = cc.jevKey === true;
+  const keySource = cc.jevKeySource || "missing";
+  const busyKey = "capture.chunking";
+
+  const keyInput = el(doc, "input", {
+    type: "password",
+    className: "pb-input",
+    autocomplete: "new-password",
+    maxlength: "1024",
+    placeholder: t("jevKeyPlaceholder"),
+    disabled: !canWriteAll || busyKeys.has("jevKey"),
+    "aria-label": t("jevKeyTitle"),
+  });
+
+  const submitKey = () => {
+    const val = keyInput.value;
+    if (!val.trim()) return;
+    runAction("jevKey", "capture.jevKey.save", { api_key: val }).then((res) => {
+      if (res?.ok) keyInput.value = "";
+    });
+  };
+  keyInput.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); submitKey(); } });
+
+  return el(doc, "div", { className: "pb-settings-list" },
+    el(doc, "div", { className: "pb-setting-row" },
+      el(doc, "div", { className: "pb-setting-label" },
+        t("storageModeTitle"),
+        pendingSet.has("capture.chunking") ? el(doc, "span", { className: "pb-pending-chip", text: t("pendingBadge") }) : null,
+      ),
+      el(doc, "div", { className: "pb-setting-help", text: t("storageModeHint") }),
+      activeMode === "automatisch" && !keyPresent
+        ? el(doc, "div", { className: "pb-banner is-warn", text: t("jevNoKeyWarning") })
+        : null,
+      el(doc, "ul", { className: "pb-choice-list" }, FALLBACK_CAPTURE_CHUNKING.map((choice) => {
+        const isCurrent = choice.id === activeMode;
+        return el(doc, "li", { className: `pb-choice-item${isCurrent ? " is-current" : ""}` },
+          el(doc, "div", { style: { flex: "1 1 200px" } },
+            el(doc, "div", { className: "pb-setting-label", text: choice.label }),
+            el(doc, "div", { className: "pb-setting-help", text: choice.detail }),
+          ),
+          isCurrent
+            ? renderBadge(doc, "current", lang)
+            : el(doc, "button", {
+                type: "button",
+                className: "pb-btn pb-btn-sm",
+                disabled: !canWriteAll || busyKeys.has(busyKey),
+                text: busyKeys.has(busyKey) ? t("saving") : t("switchBtn"),
+                onClick: () => runAction(busyKey, "capture.chunking", { choice: choice.id }),
+              }),
+        );
+      })),
+    ),
+    el(doc, "div", { className: "pb-setting-row", style: { paddingTop: "8px", borderTop: "1px dashed var(--pb-border)" } },
+      el(doc, "div", { className: "pb-setting-inline" },
+        el(doc, "div", { className: "pb-setting-label" },
+          t("jevKeyTitle"),
+          pendingSet.has("capture.jevKey") ? el(doc, "span", { className: "pb-pending-chip", text: t("pendingBadge") }) : null,
+        ),
+        renderBadge(doc, keyPresent ? "configured" : "missing", lang, keyPresent ? t("jevKeyConfigured") : t("jevKeyMissing")),
+      ),
+      keyPresent
+        ? el(doc, "div", { className: "pb-muted", text: keySource === "config" ? t("jevKeySourceConfig") : t("jevKeySourceEnv") })
+        : null,
+      el(doc, "div", { className: "pb-setting-help", text: t("jevKeyHint") }),
+      canWriteAll
+        ? el(doc, "div", { className: "pb-setting-control", style: { flexWrap: "wrap" } },
+            keyInput,
+            el(doc, "button", {
+              type: "button",
+              className: "pb-btn pb-btn-sm pb-btn-primary",
+              disabled: busyKeys.has("jevKey"),
+              text: t("jevKeySave"),
+              onClick: submitKey,
+            }),
+            keySource === "config"
+              ? el(doc, "button", {
+                  type: "button",
+                  className: "pb-btn pb-btn-sm pb-btn-danger",
+                  disabled: busyKeys.has("jevKey"),
+                  text: t("jevKeyRemove"),
+                  onClick: () => runAction("jevKey", "capture.jevKey.remove", {}),
+                })
+              : null,
+          )
+        : null,
+    ),
+  );
+}
+
+function renderRerankerInlineControls(doc, ctx) {
+  const { status, controlUi, state, setState, t, lang, pendingSet, canWriteReranker, busyKeys, runAction } = ctx;
+  const choices = Array.isArray(controlUi?.rerankerChoices) && controlUi.rerankerChoices.length
+    ? controlUi.rerankerChoices
+    : FALLBACK_RERANKER_CHOICES;
+  const rr = status.providers?.reranker || null;
+  const keysMap = controlUi?.rerankerKeys || {};
+  const hasKeyFor = (provider) => {
+    if (typeof keysMap === "boolean") return keysMap;
+    if (keysMap && typeof keysMap === "object" && Object.hasOwn(keysMap, provider)) return keysMap[provider] === true;
+    return status.credentials?.reranker?.status === "configured";
+  };
+
+  const activeId = (() => {
+    if (!rr?.provider) return "disabled";
+    const found = choices.find((c) => c.provider === rr.provider && (!c.model || c.model === rr.model));
+    return found ? found.id : rr.provider;
+  })();
+
+  const remoteUrl = el(doc, "input", {
+    type: "url",
+    className: "pb-input",
+    placeholder: "https://rerank.example.com/v1/rerank",
+    value: state.rerankerBaseUrl || "",
+    disabled: !canWriteReranker,
+    onInput: (e) => setState({ rerankerBaseUrl: e.target.value }, { silent: true }),
+  });
+  const remoteProtocol = el(doc, "select", {
+    className: "pb-select",
+    disabled: !canWriteReranker,
+    onChange: (e) => setState({ rerankerProtocol: e.target.value }, { silent: true }),
+  }, ["cohere", "jina", "voyage", "tei"].map((p) => el(doc, "option", { value: p, selected: (state.rerankerProtocol || "cohere") === p, text: p })));
+  const remoteModel = el(doc, "input", {
+    type: "text",
+    className: "pb-input",
+    placeholder: "reranker-model-id",
+    value: state.rerankerModel || "",
+    disabled: !canWriteReranker,
+    onInput: (e) => setState({ rerankerModel: e.target.value }, { silent: true }),
+  });
+
+  const busyKey = "reranker.set";
+  const showCustomModelOrEndpoint = canWriteReranker;
+  return el(doc, "div", { className: "pb-settings-list" },
+    el(doc, "div", { className: "pb-setting-label" },
+      t("rerankerTitle"),
+      pendingSet.has("reranker") ? el(doc, "span", { className: "pb-pending-chip", text: t("pendingBadge") }) : null,
+    ),
+    el(doc, "ul", { className: "pb-choice-list" }, choices.map((choice) => {
+      const isCurrent = choice.id === activeId;
+      const needsKey = choice.needsKey === true && !hasKeyFor(choice.provider);
+      const isHostedOrRemote = choice.id === "remote" || choice.id === "cohere" || choice.id === "jina" || choice.id === "voyage";
+      return el(doc, "li", { className: `pb-choice-item${isCurrent ? " is-current" : ""}` },
+        el(doc, "div", { style: { flex: "1 1 200px" } },
+          el(doc, "div", { className: "pb-setting-label", text: choice.label || choice.id }),
+          el(doc, "div", { className: "pb-setting-help", text: choice.detail || "" }),
+          needsKey ? el(doc, "div", { className: "pb-muted", style: { color: "var(--pb-warn)" }, text: t("rerankerNeedsKey") }) : null,
+        ),
+        isCurrent
+          ? renderBadge(doc, "current", lang)
+          : el(doc, "button", {
+              type: "button",
+              className: "pb-btn pb-btn-sm",
+              disabled: !canWriteReranker || needsKey || busyKeys.has(busyKey),
+              text: busyKeys.has(busyKey) ? t("saving") : t("switchBtn"),
+              onClick: () => {
+                const payload = { choice: choice.id };
+                if (choice.id === "remote") {
+                  if (remoteUrl.value.trim()) payload.baseUrl = remoteUrl.value.trim();
+                  if (remoteProtocol.value) payload.protocol = remoteProtocol.value;
+                }
+                if (isHostedOrRemote && remoteModel.value.trim()) {
+                  payload.model = remoteModel.value.trim();
+                }
+                runAction(busyKey, "reranker.set", payload);
+              },
+            }),
+      );
+    })),
+    showCustomModelOrEndpoint
+      ? el(doc, "details", { className: "pb-adv-drawer" },
+          el(doc, "summary", { text: t("rerankerCustomEndpoint") }),
+          el(doc, "div", { className: "pb-adv-body" },
+            el(doc, "div", { className: "pb-setting-row" }, el(doc, "span", { className: "pb-setting-label", text: t("rerankerBaseUrl") }), remoteUrl),
+            el(doc, "div", { className: "pb-setting-row" }, el(doc, "span", { className: "pb-setting-label", text: t("rerankerProtocol") }), remoteProtocol),
+            el(doc, "div", { className: "pb-setting-row" }, el(doc, "span", { className: "pb-setting-label", text: t("rerankerModel") }), remoteModel),
+          ),
+        )
+      : null,
+  );
+}
+
+export function renderFeaturesView(doc, ctx) {
+  const { status, state, setState, t, lang, pendingSet, featureCards, settingsByCard } = ctx;
+  const activeCat = state.featureCategory || "all";
+  const activeFilter = state.featureFilter || "all";
+  const query = (state.featureQuery || "").trim().toLowerCase();
+
+  const catLabels = {
+    all: t("catAll"),
+    core: t("catCore"),
+    recall: t("catRecall"),
+    emotion: t("catEmotion"),
+    consolidation: t("catConsolidation"),
+    obsidian: t("catObsidian"),
+    runtime: t("catRuntime"),
+  };
+
+  let runningCount = 0;
+  let blockedCount = 0;
+  let offCount = 0;
+  for (const card of featureCards) {
+    if (card.effective === true) runningCount += 1;
+    else if (card.configured === true) blockedCount += 1;
+    else offCount += 1;
+  }
+
+  const filtered = featureCards.filter((card) => {
+    const cat = card.category || FALLBACK_CARD_CATEGORY[card.id] || "runtime";
+    if (activeCat !== "all" && cat !== activeCat) return false;
+    const cardState = card.effective === true ? "running" : card.configured === true ? "blocked" : "off";
+    const cardSettings = settingsByCard.get(card.id) || [];
+    const hasPending = cardSettings.some((s) => pendingSet.has(s.id))
+      || (card.id === "capture" && (pendingSet.has("capture.chunking") || pendingSet.has("capture.jevKey")))
+      || (card.id === "reranker" && pendingSet.has("reranker"))
+      || (card.id === "embedding" && (pendingSet.has("embedding.profile") || pendingSet.has("modelPreparation.profile")));
+    if (activeFilter === "running" && cardState !== "running") return false;
+    if (activeFilter === "blocked" && cardState !== "blocked") return false;
+    if (activeFilter === "off" && cardState !== "off") return false;
+    if (activeFilter === "pending" && !hasPending) return false;
+    if (query) {
+      const hay = [
+        card.id, card.label, card.purpose || "", cat,
+        ...cardSettings.map((s) => `${s.id} ${s.label || ""} ${s.help || s.hint || ""}`),
+      ].join(" ").toLowerCase();
+      if (!hay.includes(query)) return false;
+    }
+    return true;
+  });
+
+  const toolbar = el(doc, "section", { className: "pb-panel" },
+    el(doc, "div", { className: "pb-pills", role: "tablist", "aria-label": "Feature categories" },
+      CATEGORY_IDS.map((cat) => el(doc, "button", {
+        type: "button",
+        role: "tab",
+        "aria-selected": activeCat === cat ? "true" : "false",
+        className: `pb-pill${activeCat === cat ? " is-active" : ""}`,
+        text: catLabels[cat],
+        onClick: () => setState({ featureCategory: cat }),
+      })),
+    ),
+    el(doc, "div", { className: "pb-toolbar" },
+      el(doc, "input", {
+        type: "search",
+        className: "pb-input",
+        style: { maxWidth: "320px" },
+        placeholder: t("featuresSearch"),
+        value: state.featureQuery || "",
+        "data-focus-key": "features-search",
+        onInput: (e) => setState({ featureQuery: e.target.value }, { preserveFocusKey: "features-search" }),
+      }),
+      el(doc, "div", { className: "pb-pills" }, [
+        ["all", t("filterAll")],
+        ["running", t("filterRunning")],
+        ["blocked", t("filterBlocked")],
+        ["off", t("filterOff")],
+        ["pending", t("filterPending")],
+      ].map(([id, label]) => el(doc, "button", {
+        type: "button",
+        className: `pb-pill${activeFilter === id ? " is-active" : ""}`,
+        text: label,
+        onClick: () => setState({ featureFilter: id }),
+      }))),
+    ),
+    el(doc, "div", { className: "pb-muted pb-num", text: t("featuresCount", { shown: filtered.length, total: featureCards.length, running: runningCount, blocked: blockedCount, off: offCount }) }),
+  );
+
+  const grid = filtered.length
+    ? el(doc, "div", { className: "pb-grid-2" }, filtered.map((card) => {
+        const badgeState = card.effective === true ? "enabled" : card.configured === true ? "degraded" : "disabled";
+        const allSettings = settingsByCard.get(card.id) || [];
+        const primary = allSettings.filter((s) => s.tier !== "advanced");
+        const advanced = allSettings.filter((s) => s.tier === "advanced");
+        const drawerKey = `adv:${card.id}`;
+        const drawerOpen = state.openDrawers.has(drawerKey) || (query.length > 0 && advanced.some((s) => `${s.id} ${s.label || ""}`.toLowerCase().includes(query)));
+
+        return el(doc, "article", { className: "pb-card", "data-card-id": card.id },
+          el(doc, "div", { className: "pb-card-head" },
+            el(doc, "div", null,
+              el(doc, "h3", { className: "pb-card-title", text: card.label || card.id }),
+              card.purpose ? el(doc, "div", { className: "pb-setting-help", text: card.purpose }) : null,
+            ),
+            renderBadge(doc, badgeState, lang),
+          ),
+          card.reason
+            ? el(doc, "div", { className: "pb-text-sm" }, `${t("blockedBy")}: `, el(doc, "code", { text: card.reason }))
+            : null,
+          Array.isArray(card.dependencies) && card.dependencies.length
+            ? el(doc, "div", { className: "pb-muted" }, `${t("dependsOn")}: `, ...card.dependencies.flatMap((d, idx) => [idx ? " " : null, el(doc, "code", { text: d })]))
+            : null,
+          primary.length
+            ? el(doc, "div", { className: "pb-settings-list" }, primary.map((s) => renderSettingControl(doc, s, ctx)))
+            : null,
+          card.id === "capture" ? renderCaptureInlineControls(doc, ctx) : null,
+          card.id === "reranker" ? renderRerankerInlineControls(doc, ctx) : null,
+          advanced.length
+            ? el(doc, "details", {
+                className: "pb-adv-drawer",
+                open: drawerOpen,
+                onToggle: (e) => {
+                  if (e.target.open) state.openDrawers.add(drawerKey);
+                  else state.openDrawers.delete(drawerKey);
+                },
+              },
+                el(doc, "summary", { text: t("advancedSettings", { n: advanced.length }) }),
+                el(doc, "div", { className: "pb-adv-body" }, advanced.map((s) => renderSettingControl(doc, s, ctx))),
+              )
+            : null,
+        );
+      }))
+    : el(doc, "div", { className: "pb-empty", text: t("featuresEmpty") });
+
+  // Supersession Recall table
+  const sup = status.supersessionRecall || null;
+  let supPanel = null;
+  if (sup?.total && Array.isArray(sup.byAgent)) {
+    const sq = (state.supersessionQuery || "").trim().toLowerCase();
+    const showBackfill = sup.byAgent.some((r) => r?.backfill);
+    const rows = sup.byAgent.filter((r) => !sq || String(r.agentId || "").toLowerCase().includes(sq));
+    const safeFixed = (n, d = 1) => (typeof n === "number" && Number.isFinite(n) ? n.toFixed(d) : "0.0");
+    const safeIso = (ts) => {
+      if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) return "—";
+      const dt = new Date(ts);
+      return Number.isNaN(dt.getTime()) ? "—" : dt.toISOString().slice(0, 16).replace("T", " ");
+    };
+    const renderSupRow = (label, row) => el(doc, "tr", null,
+      el(doc, "th", { scope: "row" }, el(doc, "code", { text: label })),
+      el(doc, "td", { className: "pb-num", text: formatNumber(row.recalls ?? 0, lang) }),
+      el(doc, "td", { className: "pb-num", text: `${safeFixed(row.avgMs)} ms` }),
+      el(doc, "td", { className: "pb-num", text: `${formatNumber(row.maxMs ?? 0, lang)} ms` }),
+      el(doc, "td", { className: "pb-num", text: `${formatNumber(row.timeouts ?? 0, lang)} (${safeFixed((row.timeoutRate ?? 0) * 100)}%)` }),
+      el(doc, "td", { className: "pb-num", text: `${row.marked ?? 0} (${row.plannedMarked ?? 0})` }),
+      el(doc, "td", { className: "pb-num", text: `${row.inserted ?? 0} (${row.plannedInserted ?? 0})` }),
+      showBackfill
+        ? [
+            el(doc, "td", { className: "pb-num", text: row.backfill ? `${row.backfill.checkedRows ?? 0}/${row.backfill.eligibleRows ?? 0}` : "—" }),
+            el(doc, "td", { className: "pb-num", text: row.backfill ? formatNumber(row.backfill.callsToday ?? 0, lang) : "—" }),
+            el(doc, "td", { className: "pb-mono pb-text-sm", text: row.backfill ? safeIso(row.backfill.cursorAt) : "—" }),
+          ]
+        : null,
+    );
+    supPanel = el(doc, "section", { className: "pb-panel" },
+      el(doc, "div", { className: "pb-panel-head" },
+        el(doc, "h2", { className: "pb-panel-title", text: t("supersessionTitle") }),
+        el(doc, "input", {
+          type: "search",
+          className: "pb-input",
+          style: { maxWidth: "240px" },
+          placeholder: t("supersessionSearch"),
+          value: state.supersessionQuery || "",
+          "data-focus-key": "sup-search",
+          onInput: (e) => setState({ supersessionQuery: e.target.value }, { preserveFocusKey: "sup-search" }),
+        }),
+      ),
+      el(doc, "div", { className: "pb-table-wrap" },
+        el(doc, "table", { className: "pb-table" },
+          el(doc, "thead", null, el(doc, "tr", null,
+            ["Agent", "Lookups", "Avg", "Max", "Timeouts", "Marked", "Inserted", ...(showBackfill ? ["Backfill", "Calls/d", "Cursor UTC"] : [])].map((h) => el(doc, "th", { text: h })),
+          )),
+          el(doc, "tbody", null, rows.map((r) => renderSupRow(r.agentId, r))),
+          el(doc, "tfoot", null, renderSupRow("Total", sup.total)),
+        ),
+      ),
+    );
+  }
+
+  return el(doc, "div", { style: { display: "flex", flexDirection: "column", gap: "16px" } }, toolbar, grid, supPanel);
+}
+
+/* --------------------------------------------------------------------------
+ * VIEW 3: Models & Agents
+ * -------------------------------------------------------------------------- */
+export function renderModelsView(doc, ctx) {
+  const { status, state, setState, t, pendingSet, canWriteAll, busyKeys, runAction, settingsByCard } = ctx;
+  const featureModels = status.featureModels || {};
+  const fmAgents = Array.isArray(featureModels.agents) ? featureModels.agents : [];
+  const chatAgents = Array.isArray(status.chatModels?.agents) ? status.chatModels.agents : [];
+  const compAgents = Array.isArray(status.compactionModels?.agents) ? status.compactionModels.agents : [];
+  const compShared = status.compactionModels?.shared || "";
+  const subWorkspaces = Array.isArray(status.subagentModels?.workspaces) ? status.subagentModels.workspaces : [];
+  const tempPresets = Array.isArray(status.temperaments?.presets) ? status.temperaments.presets : [];
+  const tempAgents = Array.isArray(status.temperaments?.agents) ? status.temperaments.agents : [];
+
+  const allAgentIds = [...new Set([
+    ...chatAgents.map((a) => a.id),
+    ...fmAgents.map((a) => a.id),
+    ...tempAgents.filter((a) => a.id !== "default").map((a) => a.id),
+  ])];
+  const selectedAgent = state.selectedAgent && allAgentIds.includes(state.selectedAgent) ? state.selectedAgent : "all";
+  const matchesAgent = (id) => selectedAgent === "all" || id === selectedAgent;
+
+  const fullCatalog = [...new Map(
+    [...fmAgents, ...chatAgents].flatMap((a) => (Array.isArray(a.models) ? a.models : [])).map((m) => [m.id, m]),
+  ).values()];
+
+  const hostDefaultSetting = (settingsByCard.get("llm-tasks") || []).find((s) => s.id === "llmRouter.defaultModel") || null;
+
+  // Agent selector pill bar
+  const agentBar = el(doc, "section", { className: "pb-panel" },
+    el(doc, "div", { className: "pb-pills", role: "tablist", "aria-label": "Filter by agent" },
+      el(doc, "button", {
+        type: "button",
+        className: `pb-pill${selectedAgent === "all" ? " is-active" : ""}`,
+        text: t("modelsAgentAll"),
+        onClick: () => setState({ selectedAgent: "all" }, { syncUrl: true }),
+      }),
+      allAgentIds.map((id) => {
+        const label = chatAgents.find((a) => a.id === id)?.label || fmAgents.find((a) => a.id === id)?.label || id;
+        return el(doc, "button", {
+          type: "button",
+          className: `pb-pill${selectedAgent === id ? " is-active" : ""}`,
+          text: label !== id ? `${label} (${id})` : id,
+          onClick: () => setState({ selectedAgent: id }, { syncUrl: true }),
+        });
+      }),
+    ),
+  );
+
+  // Global background default
+  const globalPanel = hostDefaultSetting
+    ? el(doc, "section", { className: "pb-panel" },
+        el(doc, "div", { className: "pb-panel-head" },
+          el(doc, "div", null,
+            el(doc, "h2", { className: "pb-panel-title", text: t("modelsGlobalDefault") }),
+            el(doc, "p", { className: "pb-panel-desc", text: t("modelsGlobalDefaultDesc") }),
+          ),
+        ),
+        renderSettingControl(doc, hostDefaultSetting, ctx, { models: fullCatalog }),
+      )
+    : null;
+
+  // Chat Model + Compaction Model 2-col
+  const filteredChat = chatAgents.filter((a) => matchesAgent(a.id));
+  const chatPanel = el(doc, "section", { className: "pb-panel" },
+    el(doc, "div", { className: "pb-panel-head" },
+      el(doc, "div", null,
+        el(doc, "h2", { className: "pb-panel-title", text: t("modelsChatTitle") }),
+        el(doc, "p", { className: "pb-panel-desc", text: t("modelsChatDesc") }),
+      ),
+    ),
+    filteredChat.length
+      ? el(doc, "div", { className: "pb-grid-2" }, filteredChat.map((agent) => {
+          const busyKey = `chat.model:${agent.id}`;
+          return el(doc, "article", { className: "pb-card" },
+            el(doc, "div", { className: "pb-card-head" },
+              el(doc, "h3", { className: "pb-card-title" },
+                agent.label || agent.id,
+                agent.label && agent.label !== agent.id ? [" ", el(doc, "code", { text: agent.id })] : null,
+                (pendingSet.has(`chat:${agent.id}`) || pendingSet.has(`chatModel:${agent.id}`))
+                  ? el(doc, "span", { className: "pb-pending-chip", text: t("pendingBadge") })
+                  : null,
+              ),
+            ),
+            el(doc, "div", { className: "pb-muted", text: t("modelsRunningNow", { val: agent.running || t("none") }) }),
+            renderModelCombobox(doc, {
+              models: agent.models || fullCatalog,
+              value: agent.chosen || "",
+              emptyLabel: t("modelsProfileDefault"),
+              disabled: !canWriteAll,
+              busy: busyKeys.has(busyKey),
+              ariaLabel: `Chat model for ${agent.id}`,
+              t,
+              onSelect: (model) => runAction(busyKey, "chat.model", { agent: agent.id, chat_model: model }),
+            }),
+          );
+        }))
+      : el(doc, "div", { className: "pb-empty", text: t("modelsEmptyChat") }),
+  );
+
+  const filteredComp = compAgents.filter((a) => matchesAgent(a.id));
+  const compPanel = filteredComp.length
+    ? el(doc, "section", { className: "pb-panel" },
+        el(doc, "div", { className: "pb-panel-head" },
+          el(doc, "div", null,
+            el(doc, "h2", { className: "pb-panel-title", text: t("modelsCompactionTitle") }),
+            el(doc, "p", { className: "pb-panel-desc", text: t("modelsCompactionDesc") }),
+          ),
+        ),
+        el(doc, "div", { className: "pb-grid-2" }, filteredComp.map((agent) => {
+          const busyKey = `compaction.model:${agent.id}`;
+          return el(doc, "article", { className: "pb-card" },
+            el(doc, "h3", { className: "pb-card-title" }, agent.label || agent.id, agent.label && agent.label !== agent.id ? [" ", el(doc, "code", { text: agent.id })] : null),
+            el(doc, "div", { className: "pb-muted", text: t("modelsWithoutChoice", { val: compShared || "session model" }) }),
+            renderModelCombobox(doc, {
+              models: agent.models || fullCatalog,
+              value: agent.chosen || "",
+              emptyLabel: t("modelsNoOwnModel"),
+              disabled: !canWriteAll,
+              busy: busyKeys.has(busyKey),
+              ariaLabel: `Compaction model for ${agent.id}`,
+              t,
+              onSelect: (model) => runAction(busyKey, "compaction.model", { agent: agent.id, compaction_model: model }),
+            }),
+          );
+        })),
+      )
+    : null;
+
+  // Temperaments
+  const filteredTemp = tempAgents.filter((a) => a.id === "default" || matchesAgent(a.id));
+  const tempPanel = filteredTemp.length && tempPresets.length
+    ? el(doc, "section", { className: "pb-panel" },
+        el(doc, "div", { className: "pb-panel-head" },
+          el(doc, "div", null,
+            el(doc, "h2", { className: "pb-panel-title", text: t("modelsTemperamentTitle") }),
+            el(doc, "p", { className: "pb-panel-desc", text: t("modelsTemperamentDesc") }),
+          ),
+        ),
+        el(doc, "div", { className: "pb-grid-2" }, filteredTemp.map((agent) => {
+          const busyKey = `temperament:${agent.id}`;
+          const chosen = typeof agent.chosen === "string" ? agent.chosen : "";
+          const known = tempPresets.some((p) => p.id === chosen);
+          const select = el(doc, "select", {
+            className: "pb-select",
+            disabled: !canWriteAll || busyKeys.has(busyKey),
+            "aria-label": `Temperament for ${agent.id}`,
+            onChange: (e) => {
+              if (e.target.value !== "custom") {
+                runAction(busyKey, "temperament.set", { agent: agent.id, temperament: e.target.value });
+              }
+            },
+          },
+            el(doc, "option", { value: "", selected: !chosen, text: t("modelsNoOwnChoice") }),
+            chosen && !known ? el(doc, "option", { value: "custom", selected: true, disabled: true, text: "Custom values (openclaw.json)" }) : null,
+            tempPresets.map((preset) => el(doc, "option", { value: preset.id, selected: preset.id === chosen, text: preset.label || preset.id })),
+          );
+          return el(doc, "article", { className: "pb-card" },
+            el(doc, "div", { className: "pb-card-head" },
+              el(doc, "h3", { className: "pb-card-title" },
+                agent.label || agent.id,
+                agent.label && agent.label !== agent.id ? [" ", el(doc, "code", { text: agent.id })] : null,
+                pendingSet.has(`temperament:${agent.id}`) ? el(doc, "span", { className: "pb-pending-chip", text: t("pendingBadge") }) : null,
+              ),
+            ),
+            el(doc, "div", { className: "pb-muted", text: t("modelsRunningNow", { val: agent.running || "—" }) }),
+            select,
+            el(doc, "div", { className: "pb-setting-help", text: t("modelsWithoutChoice", { val: agent.fallback || "—" }) }),
+          );
+        })),
+        el(doc, "details", { className: "pb-adv-drawer" },
+          el(doc, "summary", { text: t("modelsTemperamentLegend") }),
+          el(doc, "dl", { className: "pb-dl", style: { marginTop: "8px" } }, tempPresets.flatMap((p) => [
+            el(doc, "dt", { text: p.id }),
+            el(doc, "dd", { text: p.legend || p.label }),
+          ])),
+        ),
+      )
+    : null;
+
+  // Subagents
+  const filteredSubs = subWorkspaces.filter((ws) => Array.isArray(ws.agents) && ws.agents.length > 0 && (selectedAgent === "all" || ws.id === selectedAgent));
+  const subPanel = filteredSubs.length
+    ? el(doc, "section", { className: "pb-panel" },
+        el(doc, "div", { className: "pb-panel-head" },
+          el(doc, "div", null,
+            el(doc, "h2", { className: "pb-panel-title", text: t("modelsSubagentsTitle") }),
+            el(doc, "p", { className: "pb-panel-desc", text: t("modelsSubagentsDesc") }),
+          ),
+        ),
+        filteredSubs.map((ws) => el(doc, "details", { className: "pb-adv-drawer", open: filteredSubs.length === 1 },
+          el(doc, "summary", { text: `${ws.label || ws.id} (${ws.agents.length})` }),
+          el(doc, "div", { className: "pb-grid-2", style: { marginTop: "10px" } }, ws.agents.map((sub) => {
+            const busyKey = `chat.model:${sub.id}`;
+            return el(doc, "article", { className: "pb-card" },
+              el(doc, "div", { className: "pb-card-title" }, sub.label || sub.id, sub.label !== sub.id ? [" ", el(doc, "code", { text: sub.id })] : null),
+              el(doc, "div", { className: "pb-muted", text: t("modelsRunningNow", { val: sub.running || t("none") }) }),
+              renderModelCombobox(doc, {
+                models: sub.models || fullCatalog,
+                value: sub.chosen || "",
+                emptyLabel: t("modelsProfileDefault"),
+                disabled: !canWriteAll,
+                busy: busyKeys.has(busyKey),
+                ariaLabel: `Subagent chat model for ${sub.id}`,
+                t,
+                onSelect: (model) => runAction(busyKey, "chat.model", { agent: sub.id, chat_model: model }),
+              }),
+            );
+          })),
+        )),
+      )
+    : null;
+
+  // 21-task LLM Matrix
+  const visibleFmAgents = fmAgents.filter((a) => matchesAgent(a.id));
+  const activeTaskAgent = visibleFmAgents[0] || fmAgents[0] || null;
+  const tasks = Array.isArray(activeTaskAgent?.features) ? activeTaskAgent.features : [];
+  const taskQuery = (state.taskQuery || "").trim().toLowerCase();
+  const onlyOverrides = state.taskOnlyOverrides === true;
+
+  const filteredTasks = tasks.filter((task) => {
+    if (taskQuery && !`${task.id} ${task.label || ""} ${task.card || ""}`.toLowerCase().includes(taskQuery)) return false;
+    if (onlyOverrides) {
+      return visibleFmAgents.some((a) => (a.features || []).some((f) => f.id === task.id && f.model));
+    }
+    return true;
+  });
+
+  const tasksPanel = visibleFmAgents.length
+    ? el(doc, "section", { className: "pb-panel" },
+        el(doc, "div", { className: "pb-panel-head" },
+          el(doc, "div", null,
+            el(doc, "h2", { className: "pb-panel-title", text: t("modelsTasksTitle") }),
+            el(doc, "p", { className: "pb-panel-desc", text: t("modelsTasksDesc") }),
+          ),
+          el(doc, "div", { className: "pb-row" },
+            el(doc, "input", {
+              type: "search",
+              className: "pb-input",
+              style: { maxWidth: "220px" },
+              placeholder: t("modelsTasksFilter"),
+              value: state.taskQuery || "",
+              "data-focus-key": "task-search",
+              onInput: (e) => setState({ taskQuery: e.target.value }, { preserveFocusKey: "task-search" }),
+            }),
+            el(doc, "label", { className: "pb-checkbox-label" },
+              el(doc, "input", { type: "checkbox", checked: onlyOverrides, onChange: (e) => setState({ taskOnlyOverrides: e.target.checked }) }),
+              t("modelsOnlyOverrides"),
+            ),
+          ),
+        ),
+        // Per-agent default (*) row
+        el(doc, "div", { className: "pb-grid-3" }, visibleFmAgents.map((agent) => {
+          const busyKey = `fm:${agent.id}.*`;
+          return el(doc, "article", { className: "pb-card" },
+            el(doc, "div", { className: "pb-card-title" },
+              `${agent.label || agent.id} — Default (*)`,
+              pendingSet.has(`model:${agent.id}.*`) ? el(doc, "span", { className: "pb-pending-chip", text: t("pendingBadge") }) : null,
+            ),
+            el(doc, "div", { className: "pb-muted", text: `Chat fallback: ${agent.defaultModel || "—"}` }),
+            renderModelCombobox(doc, {
+              models: agent.models || fullCatalog,
+              value: agent.agentDefault || "",
+              emptyLabel: t("modelsNoAgentDefault"),
+              disabled: !canWriteAll,
+              busy: busyKeys.has(busyKey),
+              permissions: true,
+              ariaLabel: `Default background model for ${agent.id}`,
+              t,
+              onSelect: (model) => runAction(busyKey, "feature.model", { agent: agent.id, feature: "*", model }),
+            }),
+          );
+        })),
+        // Per-task rows
+        el(doc, "div", { className: "pb-table-wrap" },
+          el(doc, "table", { className: "pb-table" },
+            el(doc, "thead", null, el(doc, "tr", null,
+              el(doc, "th", { text: "Task" }),
+              ...visibleFmAgents.map((a) => el(doc, "th", { text: a.label || a.id })),
+            )),
+            el(doc, "tbody", null, filteredTasks.map((task) => el(doc, "tr", null,
+              el(doc, "th", { scope: "row" },
+                el(doc, "div", { text: task.label || task.id }),
+                el(doc, "div", { className: "pb-muted", text: task.card || task.id }),
+              ),
+              ...visibleFmAgents.map((agent) => {
+                const feat = (agent.features || []).find((f) => f.id === task.id) || {};
+                const busyKey = `fm:${agent.id}.${task.id}`;
+                const pending = pendingSet.has(`model:${agent.id}.${task.id}`);
+                return el(doc, "td", { style: { minWidth: "220px" } },
+                  renderModelCombobox(doc, {
+                    models: agent.models || fullCatalog,
+                    value: feat.model || "",
+                    emptyLabel: t("modelsInherit"),
+                    disabled: !canWriteAll,
+                    busy: busyKeys.has(busyKey),
+                    permissions: true,
+                    ariaLabel: `${task.label || task.id} for ${agent.id}`,
+                    t,
+                    onSelect: (model) => runAction(busyKey, "feature.model", { agent: agent.id, feature: task.id, model }),
+                  }),
+                  el(doc, "div", { className: "pb-muted", style: { marginTop: "4px" } },
+                    feat.inheritedModel ? t("modelsInherits", { val: feat.inheritedModel }) : t("modelsInherit"),
+                    pending ? el(doc, "span", { className: "pb-pending-chip", text: t("pendingBadge") }) : null,
+                  ),
+                );
+              }),
+            ))),
+          ),
+        ),
+      )
+    : null;
+
+  return el(doc, "div", { style: { display: "flex", flexDirection: "column", gap: "16px" } },
+    agentBar,
+    globalPanel,
+    chatPanel,
+    compPanel,
+    tempPanel,
+    subPanel,
+    tasksPanel,
+  );
+}
+
+/* --------------------------------------------------------------------------
+ * VIEW 4: Skills & Curation
+ * -------------------------------------------------------------------------- */
+export function renderSkillsView(doc, ctx) {
+  const { status, state, setState, t, lang, canWriteAll, busyKeys, runAction, confirmAction } = ctx;
+  const sw = status.skillWorkshop || {};
+  const counts = sw.counts || { pending: 0, active: 0, rejected: 0 };
+  const available = sw.available === true;
+  const defaultTab = (Number(counts.pending) || 0) > 0 ? "pending" : "all";
+  const tab = state.skillsTab || defaultTab;
+  const query = (state.skillsQuery || "").trim().toLowerCase();
+
+  const flatProposals = [];
+  for (const ws of Array.isArray(sw.workspaces) ? sw.workspaces : []) {
+    for (const ag of Array.isArray(ws.agents) ? ws.agents : []) {
+      for (const prop of Array.isArray(ag.proposals) ? ag.proposals : []) {
+        flatProposals.push({ workspace: ws.id, agentId: ag.agentId, proposal: prop });
+      }
+    }
+  }
+
+  const filtered = flatProposals.filter(({ workspace, agentId, proposal }) => {
+    const isPending = proposal.status === "pending_review" || proposal.status === "activation_partial";
+    if (tab === "pending" && !isPending) return false;
+    if (tab === "active" && proposal.status !== "active") return false;
+    if (tab === "declined") return false;
+    if (query) {
+      const hay = `${workspace} ${agentId} ${proposal.title || ""} ${proposal.skillName || ""} ${proposal.category || ""} ${proposal.description || ""}`.toLowerCase();
+      if (!hay.includes(query)) return false;
+    }
+    return true;
+  });
+
+  const header = el(doc, "section", { className: "pb-panel" },
+    el(doc, "div", { className: "pb-panel-head" },
+      el(doc, "div", null,
+        el(doc, "h2", { className: "pb-panel-title", text: t("skillsTitle") }),
+        el(doc, "p", { className: "pb-panel-desc", text: t("skillsDesc") }),
+      ),
+      renderBadge(doc, available ? "ready" : "unavailable", lang, `auto-apply: ${sw.mode || "host"}`),
+    ),
+    !available ? el(doc, "div", { className: "pb-banner is-warn", text: t("skillsUnavailable") }) : null,
+    el(doc, "div", { className: "pb-toolbar" },
+      el(doc, "div", { className: "pb-pills" }, [
+        ["pending", t("skillsTabPending", { n: counts.pending || 0 })],
+        ["active", t("skillsTabActive", { n: counts.active || 0 })],
+        ["declined", t("skillsTabDeclined", { n: counts.rejected || 0 })],
+        ["all", t("skillsTabAll", { n: flatProposals.length })],
+      ].map(([id, label]) => el(doc, "button", {
+        type: "button",
+        className: `pb-pill${tab === id ? " is-active" : ""}`,
+        text: label,
+        onClick: () => setState({ skillsTab: id }),
+      }))),
+      el(doc, "input", {
+        type: "search",
+        className: "pb-input",
+        style: { maxWidth: "300px" },
+        placeholder: t("skillsSearch"),
+        value: state.skillsQuery || "",
+        "data-focus-key": "skills-search",
+        onInput: (e) => setState({ skillsQuery: e.target.value }, { preserveFocusKey: "skills-search" }),
+      }),
+    ),
+  );
+
+  if (tab === "declined") {
+    return el(doc, "div", { style: { display: "flex", flexDirection: "column", gap: "16px" } },
+      header,
+      el(doc, "div", { className: "pb-empty", text: t("skillsDeclinedNote", { n: counts.rejected || 0 }) }),
+    );
+  }
+
+  const cards = filtered.length
+    ? el(doc, "div", { className: "pb-grid-2" }, filtered.map(({ workspace, agentId, proposal }) => {
+        const busyKey = `skill:${agentId}:${proposal.id}`;
+        const busy = busyKeys.has(busyKey);
+        const st = proposal.status || "pending_review";
+        const conf = Number.isFinite(proposal.confidence) ? `${Math.round(proposal.confidence * 100)}%` : "—";
+        const actions = [];
+        if (canWriteAll && available) {
+          if (st === "pending_review" && proposal.bound) {
+            actions.push(el(doc, "button", {
+              type: "button", className: "pb-btn pb-btn-sm pb-btn-primary", disabled: busy, text: t("skillsApprove"),
+              onClick: () => runAction(busyKey, "skill.approve", { agent: agentId, proposal: proposal.id }),
+            }));
+          }
+          if (st === "activation_partial") {
+            actions.push(el(doc, "button", {
+              type: "button", className: "pb-btn pb-btn-sm pb-btn-primary", disabled: busy, text: t("skillsFinishApproval"),
+              onClick: () => runAction(busyKey, "skill.approve", { agent: agentId, proposal: proposal.id }),
+            }));
+          }
+          if (st === "pending_review") {
+            actions.push(el(doc, "button", {
+              type: "button", className: "pb-btn pb-btn-sm pb-btn-danger", disabled: busy, text: t("skillsDecline"),
+              onClick: () => confirmAction({
+                title: t("skillsConfirmDeclineTitle"),
+                body: t("skillsConfirmDeclineBody", { name: proposal.title || proposal.skillName, agent: agentId }),
+                danger: true,
+                onConfirm: () => runAction(busyKey, "skill.reject", { agent: agentId, proposal: proposal.id }),
+              }),
+            }));
+          } else {
+            actions.push(el(doc, "button", {
+              type: "button", className: "pb-btn pb-btn-sm pb-btn-danger", disabled: busy, text: t("skillsWithdraw"),
+              onClick: () => confirmAction({
+                title: t("skillsConfirmWithdrawTitle"),
+                body: t("skillsConfirmWithdrawBody", { name: proposal.title || proposal.skillName, agent: agentId }),
+                danger: true,
+                onConfirm: () => runAction(busyKey, "skill.retire", { agent: agentId, proposal: proposal.id }),
+              }),
+            }));
+          }
+        }
+        return el(doc, "article", { className: "pb-card" },
+          el(doc, "div", { className: "pb-card-head" },
+            el(doc, "div", null,
+              el(doc, "h3", { className: "pb-card-title", text: proposal.title || proposal.skillName }),
+              el(doc, "div", { className: "pb-muted" }, el(doc, "code", { text: workspace }), " / ", el(doc, "code", { text: agentId }), " · ", el(doc, "code", { text: proposal.skillName })),
+            ),
+            renderBadge(doc, st, lang),
+          ),
+          el(doc, "div", { className: "pb-text-sm", text: proposal.description || "" }),
+          proposal.benefit ? el(doc, "div", { className: "pb-muted" }, el(doc, "strong", { text: `${t("skillsBenefit")}: ` }), proposal.benefit) : null,
+          el(doc, "div", { className: "pb-muted pb-num", text: `${proposal.category || "workflow"} · ${proposal.memories ?? 0} memories · confidence ${conf} · ${(proposal.discoveredAt || "").slice(0, 10) || "—"}` }),
+          st === "pending_review" && !proposal.bound ? el(doc, "div", { className: "pb-muted", text: t("skillsUnboundNote") }) : null,
+          el(doc, "details", { className: "pb-adv-drawer" },
+            el(doc, "summary", { text: t("skillsInstructions") }),
+            el(doc, "pre", { className: "pb-pre", text: proposal.instructions || "—" }),
+          ),
+          actions.length ? el(doc, "div", { className: "pb-row" }, ...actions) : null,
+        );
+      }))
+    : el(doc, "div", { className: "pb-empty", text: t("skillsEmpty") });
+
+  return el(doc, "div", { style: { display: "flex", flexDirection: "column", gap: "16px" } }, header, cards);
+}
+
+/* --------------------------------------------------------------------------
+ * VIEW 5: Embeddings & Migration
+ * -------------------------------------------------------------------------- */
+export function renderEmbeddingsView(doc, ctx) {
+  const { status, controlUi, state, setState, t, lang, pendingSet, canWriteAll, busyKeys, runAction, confirmAction } = ctx;
+  const dimProfiles = Array.isArray(status.embeddingDimensionProfiles) ? status.embeddingDimensionProfiles : [];
+  const prep = status.modelPreparation || null;
+  const workflow = status.reembeddingWorkflow || {};
+  const migration = workflow.migration || null;
+  const steps = Array.isArray(workflow.steps) ? workflow.steps : [];
+
+  const catalog = Array.isArray(controlUi?.embeddingProfiles) && controlUi.embeddingProfiles.length
+    ? controlUi.embeddingProfiles
+    : FALLBACK_EMBEDDING_PROFILES;
+
+  // Group 18 pinned profiles by display family label
+  const families = new Map();
+  for (const item of catalog) {
+    const id = item.profile || item.id;
+    const fam = item.familyLabel || item.family || "Local Embedding";
+    if (!families.has(fam)) families.set(fam, []);
+    families.get(fam).push({ ...item, profile: id });
+  }
+
+  // 1. Dimension comparison table (no dead selects!)
+  const spacePanel = el(doc, "section", { className: "pb-panel" },
+    el(doc, "h2", { className: "pb-panel-title", text: t("embSpaceTitle") }),
+    dimProfiles.length
+      ? el(doc, "div", { className: "pb-table-wrap" },
+          el(doc, "table", { className: "pb-table" },
+            el(doc, "thead", null, el(doc, "tr", null, ["Provider", "Model", "Dimensions / Presets", "License", "Status"].map((h) => el(doc, "th", { text: h })))),
+            el(doc, "tbody", null, dimProfiles.map((p) => el(doc, "tr", null,
+              el(doc, "td", null, el(doc, "code", { text: p.provider })),
+              el(doc, "td", { text: p.model }),
+              el(doc, "td", { className: "pb-num", text: Array.isArray(p.presets) && p.presets.length ? p.presets.join(" · ") : (p.mode === "probe_required" ? "runtime probe" : "—") }),
+              el(doc, "td", { text: p.license || (p.commercialUse === false ? "Non-commercial" : "—") }),
+              el(doc, "td", null, renderBadge(doc, p.current ? "current" : p.mode, lang)),
+            ))),
+          ),
+        )
+      : el(doc, "div", { className: "pb-empty", text: t("statusUnavailable") }),
+  );
+
+  // 2. Model Preparation (18 Pinned Profiles grouped by family + explicit license ack)
+  const prepProgress = prep && Number(prep.bytesTotal) > 0
+    ? el(doc, "div", { style: { display: "flex", flexDirection: "column", gap: "6px" } },
+        el(doc, "div", { className: "pb-setting-inline pb-text-sm" },
+          el(doc, "strong", { text: `${prep.profileId} (${prep.dimensions}d)` }),
+          el(doc, "span", { className: "pb-num pb-muted", text: `${formatBytes(prep.bytesCompleted, lang)} / ${formatBytes(prep.bytesTotal, lang)} (${prep.artifactsCompleted ?? 0}/${prep.artifactsTotal ?? 0})` }),
+        ),
+        renderProgress(doc, prep.bytesCompleted, prep.bytesTotal, prep.state === "ready" ? "is-ok" : "is-warn"),
+      )
+    : null;
+
+  const prepPanel = el(doc, "section", { className: "pb-panel" },
+    el(doc, "div", { className: "pb-panel-head" },
+      el(doc, "div", null,
+        el(doc, "h2", { className: "pb-panel-title" },
+          t("embModelPrepTitle"),
+          (pendingSet.has("embedding.profile") || pendingSet.has("modelPreparation.profile"))
+            ? el(doc, "span", { className: "pb-pending-chip", text: t("pendingBadge") })
+            : null,
+        ),
+        el(doc, "p", { className: "pb-panel-desc", text: t("embModelPrepDesc") }),
+      ),
+      renderBadge(doc, prep?.state || "not_configured", lang),
+    ),
+    prepProgress,
+    prep?.errorCode ? el(doc, "div", { className: "pb-banner is-danger", text: t("embFailureCode", { code: prep.errorCode }) }) : null,
+    el(doc, "div", { className: "pb-grid-2" }, [...families.entries()].map(([familyName, entries]) => {
+      const sorted = entries.slice().sort((a, b) => (b.dimensions || 0) - (a.dimensions || 0));
+      const selectedProfileId = state.embFamilyPick[familyName]
+        || sorted.find((e) => e.profile === prep?.profileId)?.profile
+        || sorted.find((e) => e.recommended)?.profile
+        || sorted[0].profile;
+      const chosen = sorted.find((e) => e.profile === selectedProfileId) || sorted[0];
+      const isCurrent = prep?.profileId === chosen.profile
+        && ["ready", "downloading", "validating"].includes(prep?.state);
+      const needsLicense = chosen.requiresLicenseAck === true || chosen.license === "CC-BY-NC-4.0";
+      const licenseChecked = state.embLicenseAck.has(familyName);
+      const busyKey = `emb.prep:${familyName}`;
+
+      return el(doc, "article", { className: "pb-card" },
+        el(doc, "div", { className: "pb-card-head" },
+          el(doc, "div", null,
+            el(doc, "h3", { className: "pb-card-title", text: familyName }),
+            el(doc, "div", { className: "pb-setting-help", text: chosen.description || "" }),
+          ),
+          isCurrent
+            ? renderBadge(doc, "current", lang, t("embCurrentTarget"))
+            : chosen.recommended
+              ? renderBadge(doc, "ready", lang, t("embRecommended"))
+              : null,
+        ),
+        el(doc, "div", { className: "pb-setting-row" },
+          el(doc, "span", { className: "pb-muted", text: `${t("embSelectDim")} · ${chosen.license || "Open"}${chosen.sizeMb ? ` · ~${chosen.sizeMb} MB` : ""}` }),
+          renderSegmented(doc, {
+            ariaLabel: `${familyName} dimensions`,
+            value: chosen.profile,
+            options: sorted.map((e) => ({ value: e.profile, label: `${e.dimensions}d` })),
+            onChange: (profId) => {
+              state.embFamilyPick[familyName] = profId;
+              setState({});
+            },
+          }),
+        ),
+        needsLicense && canWriteAll && !isCurrent
+          ? el(doc, "label", { className: "pb-checkbox-label" },
+              el(doc, "input", {
+                type: "checkbox",
+                checked: licenseChecked,
+                onChange: (e) => {
+                  if (e.target.checked) state.embLicenseAck.add(familyName);
+                  else state.embLicenseAck.delete(familyName);
+                  setState({});
+                },
+              }),
+              t("embLicenseRequired"),
+            )
+          : null,
+        canWriteAll && !isCurrent
+          ? el(doc, "div", { className: "pb-row" },
+              el(doc, "button", {
+                type: "button",
+                className: "pb-btn pb-btn-sm pb-btn-primary",
+                disabled: Boolean(busyKeys.has(busyKey) || (needsLicense && !licenseChecked)),
+                text: busyKeys.has(busyKey) ? t("saving") : t("embPrepare"),
+                onClick: () => runAction(busyKey, "embedding.profile", {
+                  profile: chosen.profile,
+                  ...(needsLicense ? { accept_license: "yes" } : {}),
+                }),
+              }),
+            )
+          : null,
+      );
+    })),
+  );
+
+  // 3. Re-Embedding Workflow Pipeline
+  const migState = migration?.state || null;
+  const hasConfirmation = (() => {
+    const raw = controlUi?.reembeddingConfirmed;
+    if (typeof raw === "boolean") return raw;
+    if (Array.isArray(raw) && migration?.id) return raw.includes(migration.id);
+    if (raw && typeof raw === "object" && migration?.id) return raw[migration.id] === true;
+    return true; // Optimistic fallback on older backends that omit reembeddingConfirmed
+  })();
+  const prepReady = prep?.state === "ready" && typeof prep?.targetFingerprintId === "string" && prep.targetFingerprintId.length > 0;
+
+  const actionNodes = [];
+  const pushExpiredRecovery = () => {
+    actionNodes.push(el(doc, "div", { className: "pb-banner is-warn", text: t("embExpiredConfirm") }));
+    if (prepReady) {
+      actionNodes.push(el(doc, "button", {
+        type: "button",
+        className: "pb-btn",
+        disabled: busyKeys.has("reembed"),
+        text: t("embPlanBtn"),
+        onClick: () => runAction("reembed", "reembedding.plan", {}),
+      }));
+    }
+  };
+
+  if (canWriteAll) {
+    if (!migration?.id || ["completed", "failed", "rolled_back"].includes(migState)) {
+      if (prepReady) {
+        actionNodes.push(el(doc, "button", {
+          type: "button",
+          className: "pb-btn pb-btn-primary",
+          disabled: busyKeys.has("reembed"),
+          text: t("embPlanBtn"),
+          onClick: () => runAction("reembed", "reembedding.plan", {}),
+        }));
+      } else {
+        actionNodes.push(el(doc, "span", { className: "pb-muted", text: t("embNeedPrepared") }));
+      }
+      if (migState === "completed" && migration?.id) {
+        actionNodes.push(el(doc, "button", {
+          type: "button",
+          className: "pb-btn pb-btn-danger",
+          disabled: busyKeys.has("reembed"),
+          text: t("embRollbackBtn"),
+          onClick: () => confirmAction({
+            title: t("embConfirmRollbackTitle"),
+            body: t("embConfirmRollbackBody", { id: migration.id }),
+            danger: true,
+            onConfirm: () => runAction("reembed", "reembedding.rollback", { migration: migration.id }),
+          }),
+        }));
+      }
+    } else if (migState === "planned" || migState === "confirmed") {
+      if (hasConfirmation) {
+        actionNodes.push(el(doc, "button", {
+          type: "button",
+          className: "pb-btn pb-btn-primary",
+          disabled: busyKeys.has("reembed"),
+          text: t("embApplyBtn"),
+          onClick: () => runAction("reembed", "reembedding.apply", { migration: migration.id }),
+        }));
+      } else {
+        pushExpiredRecovery();
+      }
+    } else if (migState === "running" || migState === "validating") {
+      if (hasConfirmation) {
+        actionNodes.push(el(doc, "button", {
+          type: "button",
+          className: "pb-btn pb-btn-primary",
+          disabled: busyKeys.has("reembed"),
+          text: t("embResumeBtn"),
+          onClick: () => runAction("reembed", "reembedding.resume", { migration: migration.id }),
+        }));
+      } else {
+        pushExpiredRecovery();
+      }
+    } else if (migState === "ready_to_switch") {
+      if (hasConfirmation) {
+        actionNodes.push(el(doc, "button", {
+          type: "button",
+          className: "pb-btn pb-btn-primary",
+          disabled: busyKeys.has("reembed"),
+          text: t("embSwitchBtn"),
+          onClick: () => confirmAction({
+            title: t("embConfirmSwitchTitle"),
+            body: t("embConfirmSwitchBody", { id: migration.id, dims: migration.targetDimensions ?? "?" }),
+            danger: false,
+            onConfirm: () => runAction("reembed", "reembedding.switch", { migration: migration.id }),
+          }),
+        }));
+      } else {
+        pushExpiredRecovery();
+      }
+    }
+  }
+
+  const reembedPanel = el(doc, "section", { className: "pb-panel" },
+    el(doc, "div", { className: "pb-panel-head" },
+      el(doc, "div", null,
+        el(doc, "h2", { className: "pb-panel-title", text: t("embReembedTitle") }),
+        el(doc, "p", { className: "pb-panel-desc", text: t("embReembedDesc") }),
+      ),
+      renderBadge(doc, migState || "next", lang),
+    ),
+    steps.length
+      ? el(doc, "ol", { className: "pb-stepper" }, steps.map((step) => el(doc, "li", { className: `pb-step is-${step.state || "pending"}` },
+          el(doc, "span", { className: "pb-step-title", text: step.label || step.id }),
+          renderBadge(doc, step.state || "pending", lang),
+        )))
+      : null,
+    migration?.id
+      ? el(doc, "article", { className: "pb-card" },
+          el(doc, "dl", { className: "pb-dl" },
+            el(doc, "dt", { text: "Migration ID" }), el(doc, "dd", null, el(doc, "code", { text: migration.id })),
+            el(doc, "dt", { text: "State" }), el(doc, "dd", null, renderBadge(doc, migration.state, lang)),
+            el(doc, "dt", { text: "Progress" }), el(doc, "dd", { className: "pb-num", text: `${formatNumber(migration.processed ?? 0, lang)} / ${formatNumber(migration.total ?? 0, lang)}` }),
+            el(doc, "dt", { text: "Target dims" }), el(doc, "dd", { className: "pb-num", text: migration.targetDimensions ?? "—" }),
+            el(doc, "dt", { text: "Target fingerprint" }), el(doc, "dd", null, el(doc, "code", { text: migration.targetFingerprint || "—" })),
+            el(doc, "dt", { text: "Estimate" }), el(doc, "dd", { text: formatBytes(migration.estimatedBytes, lang) }),
+          ),
+          Number(migration.total) > 0 ? renderProgress(doc, migration.processed, migration.total, migState === "completed" ? "is-ok" : "is-warn") : null,
+          migration.failureCode
+            ? el(doc, "div", { className: "pb-banner is-danger", text: t("embFailureCode", { code: migration.failureCode }) })
+            : null,
+        )
+      : el(doc, "div", { className: "pb-empty", text: t("embNoMigration") }),
+    actionNodes.length ? el(doc, "div", { className: "pb-row" }, ...actionNodes) : null,
+  );
+
+  return el(doc, "div", { style: { display: "flex", flexDirection: "column", gap: "16px" } },
+    spacePanel,
+    prepPanel,
+    reembedPanel,
+  );
+}
+
+/* --------------------------------------------------------------------------
+ * VIEW 6: Reminders & Decision
+ * -------------------------------------------------------------------------- */
+export function renderRemindersView(doc, ctx) {
+  const { status, state, setState, t, lang, canWriteAll, busyKeys, runAction, confirmAction, settingsByCard } = ctx;
+  const rd = status.reminderDecision || null;
+  const remSettings = settingsByCard.get("reminders") || [];
+
+  const modeLabel = (m) => ({
+    auto: t("remModeAuto"),
+    typesafe: t("remModeTypesafe"),
+    jev: t("remModeJev"),
+    custom: t("remModeJev"),
+    local: t("remModeLocal"),
+    parser: t("remModeParser"),
+  }[m] || m || "—");
+
+  let decisionPanel = null;
+  if (rd) {
+    const models = Array.isArray(rd.models) ? rd.models : [];
+    const readyModels = models.filter((m) => m.state === "ready");
+    const downloadBusy = models.some((m) => m.state === "downloading" || m.state === "validating");
+    const writable = rd.writable === true && canWriteAll;
+    const currentMode = rd.mode === "jev" && !rd.customConfigured ? "typesafe" : (rd.mode || "auto");
+    const draftMode = state.remMode ?? currentMode;
+    const modeChoices = ["auto", "typesafe", "local", "parser", ...(currentMode === "jev" ? ["jev"] : [])];
+
+    const modeSelect = el(doc, "select", {
+      className: "pb-select",
+      disabled: !writable || busyKeys.has("rem.switch"),
+      "aria-label": t("remModeLabel"),
+      onChange: (e) => setState({ remMode: e.target.value }),
+    }, modeChoices.map((m) => el(doc, "option", {
+      value: m,
+      selected: m === draftMode,
+      disabled: m === "local" && readyModels.length === 0,
+      text: modeLabel(m),
+    })));
+
+    const modelPool = readyModels.length ? readyModels : models;
+    const modelActive = draftMode === "local" || draftMode === "auto";
+    const defaultModel = state.remModel ?? (readyModels.find((m) => m.id === rd.selectedModel)?.id || readyModels[0]?.id || rd.selectedModel || models[0]?.id || "");
+    const modelSelect = el(doc, "select", {
+      className: "pb-select",
+      disabled: !writable || !modelActive || readyModels.length === 0 || busyKeys.has("rem.switch"),
+      "aria-label": t("remModelLabel"),
+      onChange: (e) => setState({ remModel: e.target.value }, { silent: true }),
+    }, modelPool.map((m) => el(doc, "option", { value: m.id, selected: m.id === defaultModel, text: m.label || m.id })));
+
+    const threadVal = Number.isSafeInteger(rd.threads) ? String(rd.threads) : "";
+    const threadsInput = el(doc, "input", {
+      type: "number",
+      className: "pb-input pb-num",
+      min: "1",
+      max: "1024",
+      step: "1",
+      value: state.remThreads ?? threadVal,
+      disabled: !writable || busyKeys.has("rem.switch"),
+      "aria-label": t("remThreadsLabel"),
+      onInput: (e) => setState({ remThreads: e.target.value }, { silent: true }),
+    });
+
+    const applySelection = () => {
+      if (typeof threadsInput.reportValidity === "function" && !threadsInput.reportValidity()) return;
+      const payload = { choice: modeSelect.value };
+      if (!modelSelect.disabled && modelSelect.value) payload.model = modelSelect.value;
+      if (threadsInput.value.trim()) payload.threads = threadsInput.value.trim();
+      runAction("rem.switch", "reminderDecision.switch", payload);
+    };
+
+    const statusLine = rd.enabled === false
+      ? t("remAutoExtractOff")
+      : `${t("remActiveRoute", { mode: modeLabel(currentMode), route: modeLabel(rd.route) })}${rd.typesafeAvailable ? "" : ` · ${t("remNoTypesafeKey")}`}`;
+
+    decisionPanel = el(doc, "section", { className: "pb-panel" },
+      el(doc, "div", { className: "pb-panel-head" },
+        el(doc, "div", null,
+          el(doc, "h2", { className: "pb-panel-title", text: t("remTitle") }),
+          el(doc, "p", { className: "pb-panel-desc", text: t("remSubtitle") }),
+          el(doc, "div", { className: "pb-muted", style: { marginTop: "4px" }, text: statusLine }),
+        ),
+        renderBadge(doc, rd.enabled === false ? "disabled" : "ready", lang, modeLabel(rd.route)),
+      ),
+      !rd.supported ? el(doc, "div", { className: "pb-banner is-warn", text: t("remUnsupported") }) : null,
+      writable
+        ? el(doc, "div", { className: "pb-grid-3", style: { alignItems: "end" } },
+            el(doc, "div", { className: "pb-setting-row" }, el(doc, "label", { className: "pb-setting-label", text: t("remModeLabel") }), modeSelect),
+            el(doc, "div", { className: "pb-setting-row" }, el(doc, "label", { className: "pb-setting-label", text: t("remModelLabel") }), modelSelect),
+            el(doc, "div", { className: "pb-setting-row" },
+              el(doc, "label", { className: "pb-setting-label", text: t("remThreadsLabel") }),
+              el(doc, "div", { className: "pb-setting-control" },
+                threadsInput,
+                el(doc, "button", {
+                  type: "button",
+                  className: "pb-btn pb-btn-primary",
+                  disabled: busyKeys.has("rem.switch"),
+                  text: busyKeys.has("rem.switch") ? t("saving") : t("remApply"),
+                  onClick: applySelection,
+                }),
+              ),
+            ),
+          )
+        : null,
+      el(doc, "div", { className: "pb-table-wrap" },
+        el(doc, "table", { className: "pb-table" },
+          el(doc, "thead", null, el(doc, "tr", null, ["Model", "Size", "Latency (6 threads)", "License", "Status", "Actions"].map((h) => el(doc, "th", { text: h })))),
+          el(doc, "tbody", null, models.map((m) => {
+            const licOk = !m.requiresLicense || Boolean(m.acceptedAt) || state.remLicenseAck.has(m.id);
+            const downloadable = writable && rd.supported && !downloadBusy && m.state !== "ready";
+            const removable = writable && rd.supported && m.state !== "missing";
+            const restartable = writable && rd.supported && m.runtimeState === "failed";
+            const busyKey = `rem.model:${m.id}`;
+
+            let statusCell;
+            if (m.state === "downloading") {
+              const pct = Math.min(100, Math.floor(100 * ((m.bytesCompleted || 0) / (m.bytesTotal || 1))));
+              statusCell = el(doc, "div", { style: { minWidth: "150px", display: "flex", flexDirection: "column", gap: "4px" } },
+                el(doc, "span", { className: "pb-num pb-text-sm", text: `${pct}% (${formatBytes(m.bytesCompleted, lang)} / ${formatBytes(m.bytesTotal, lang)})` }),
+                renderProgress(doc, m.bytesCompleted, m.bytesTotal, "is-warn"),
+              );
+            } else if (m.state === "failed" || m.runtimeState === "failed") {
+              statusCell = el(doc, "div", null,
+                renderBadge(doc, "failed", lang),
+                el(doc, "div", { className: "pb-muted", text: formatDecisionError(m.runtimeError || m.errorCode, lang) }),
+              );
+            } else {
+              const st = m.runtimeState === "running" ? "running" : (m.runtimeState || m.state || "missing");
+              statusCell = renderBadge(doc, st, lang);
+            }
+
+            const licenseNode = typeof m.licenseUrl === "string" && SAFE_HTTP_URL_RE.test(m.licenseUrl)
+              ? el(doc, "a", { href: m.licenseUrl, target: "_blank", rel: "noopener noreferrer", text: m.license || "License" })
+              : el(doc, "span", { text: m.license || "—" });
+
+            return el(doc, "tr", null,
+              el(doc, "th", { scope: "row" }, `${m.label || m.id}${m.id === "d1-2b" ? ` (${t("embRecommended")})` : ""}`),
+              el(doc, "td", { className: "pb-num", text: formatBytes(m.size, lang) }),
+              el(doc, "td", { className: "pb-num pb-text-sm", text: `~${m.seconds ?? "?"} s / +${m.timeSeconds ?? "?"} s` }),
+              el(doc, "td", null, licenseNode),
+              el(doc, "td", null, statusCell),
+              el(doc, "td", null, el(doc, "div", { style: { display: "flex", flexDirection: "column", gap: "6px" } },
+                downloadable && m.requiresLicense && !m.acceptedAt
+                  ? el(doc, "label", { className: "pb-checkbox-label" },
+                      el(doc, "input", {
+                        type: "checkbox",
+                        checked: state.remLicenseAck.has(m.id),
+                        onChange: (e) => {
+                          if (e.target.checked) state.remLicenseAck.add(m.id);
+                          else state.remLicenseAck.delete(m.id);
+                          setState({});
+                        },
+                      }),
+                      t("remLicenseCheck"),
+                    )
+                  : null,
+                el(doc, "div", { className: "pb-row" },
+                  downloadable
+                    ? el(doc, "button", {
+                        type: "button",
+                        className: "pb-btn pb-btn-sm pb-btn-primary",
+                        disabled: busyKeys.has(busyKey) || !licOk,
+                        text: m.state === "interrupted" ? t("remResumeDownload") : t("remDownload"),
+                        onClick: () => runAction(busyKey, "reminderDecision.download", {
+                          model: m.id,
+                          ...(m.requiresLicense ? { accept_license: "yes" } : {}),
+                        }),
+                      })
+                    : null,
+                  restartable
+                    ? el(doc, "button", {
+                        type: "button",
+                        className: "pb-btn pb-btn-sm",
+                        disabled: busyKeys.has(busyKey),
+                        text: t("remRestart"),
+                        onClick: () => runAction(busyKey, "reminderDecision.restart", {}),
+                      })
+                    : null,
+                  removable
+                    ? el(doc, "button", {
+                        type: "button",
+                        className: "pb-btn pb-btn-sm pb-btn-danger",
+                        disabled: busyKeys.has(busyKey),
+                        text: t("remRemove"),
+                        onClick: () => confirmAction({
+                          title: t("remConfirmRemoveTitle"),
+                          body: t("remConfirmRemoveBody", { model: m.label || m.id }),
+                          danger: true,
+                          onConfirm: () => runAction(busyKey, "reminderDecision.remove", { model: m.id }),
+                        }),
+                      })
+                    : null,
+                ),
+              )),
+            );
+          })),
+        ),
+      ),
+    );
+  }
+
+  const settingsPanel = remSettings.length
+    ? el(doc, "section", { className: "pb-panel" },
+        el(doc, "h2", { className: "pb-panel-title", text: t("remSettingsTitle") }),
+        el(doc, "div", { className: "pb-grid-2" }, remSettings.map((s) => el(doc, "article", { className: "pb-card" }, renderSettingControl(doc, s, ctx)))),
+      )
+    : null;
+
+  return el(doc, "div", { style: { display: "flex", flexDirection: "column", gap: "16px" } },
+    decisionPanel || el(doc, "div", { className: "pb-empty", text: t("statusUnavailable") }),
+    settingsPanel,
+  );
+}
+
+/* --------------------------------------------------------------------------
+ * VIEW 7: Workspaces, Obsidian & Credentials
+ * -------------------------------------------------------------------------- */
+export function renderWorkspacesView(doc, ctx) {
+  const { status, state, setState, t, lang, hostUrls, copyText } = ctx;
+  const matrix = status.workspaceMatrix || {};
+  const overrides = Array.isArray(matrix.overrides) ? matrix.overrides : [];
+  const effects = Array.isArray(matrix.disabledWorkspaceEffects) ? matrix.disabledWorkspaceEffects : [];
+  const wq = (state.wsQuery || "").trim().toLowerCase();
+  const filteredWs = overrides.filter((o) => !wq || `${o.agentId} ${o.workspace}`.toLowerCase().includes(wq));
+
+  const wsPanel = el(doc, "section", { className: "pb-panel" },
+    el(doc, "div", { className: "pb-panel-head" },
+      el(doc, "div", null,
+        el(doc, "h2", { className: "pb-panel-title", text: t("wsMatrixTitle") }),
+        el(doc, "p", { className: "pb-panel-desc", text: t("wsMatrixDesc") }),
+      ),
+      renderBadge(doc, matrix.defaultEnabled === false ? "disabled" : "enabled", lang),
+    ),
+    overrides.length
+      ? [
+          el(doc, "input", {
+            type: "search",
+            className: "pb-input",
+            style: { maxWidth: "280px" },
+            placeholder: t("wsSearch"),
+            value: state.wsQuery || "",
+            "data-focus-key": "ws-search",
+            onInput: (e) => setState({ wsQuery: e.target.value }, { preserveFocusKey: "ws-search" }),
+          }),
+          el(doc, "div", { className: "pb-table-wrap" },
+            el(doc, "table", { className: "pb-table" },
+              el(doc, "thead", null, el(doc, "tr", null, ["Agent", "Workspace", "PLUR1BUS", "Revision"].map((h) => el(doc, "th", { text: h })))),
+              el(doc, "tbody", null, filteredWs.map((o) => el(doc, "tr", null,
+                el(doc, "td", null, el(doc, "code", { text: o.agentId })),
+                el(doc, "td", null, el(doc, "code", { text: o.workspace })),
+                el(doc, "td", null, renderBadge(doc, o.enabled === false ? "disabled" : "enabled", lang)),
+                el(doc, "td", { className: "pb-num", text: String(o.revision ?? 0) }),
+              ))),
+            ),
+          ),
+        ]
+      : el(doc, "div", { className: "pb-empty", text: t("wsEmpty") }),
+    effects.length
+      ? el(doc, "div", { className: "pb-muted" },
+          el(doc, "strong", { text: `${t("wsPausedEffects")}: ` }),
+          ...effects.flatMap((ef, i) => [i ? " · " : null, el(doc, "code", { text: ef })]),
+        )
+      : null,
+  );
+
+  // Obsidian Vault Bridge
+  const vault = status.obsidianVault || {};
+  const activeNoReceipt = vault.configured === true && vault.confirmationRequired === false;
+  const vaultState = vault.confirmed === true || activeNoReceipt ? "ready" : vault.configured === true ? "degraded" : "unavailable";
+  const cmds = Array.isArray(vault.commands) ? vault.commands : [];
+
+  const obsPanel = el(doc, "section", { className: "pb-panel" },
+    el(doc, "div", { className: "pb-panel-head" },
+      el(doc, "div", null,
+        el(doc, "h2", { className: "pb-panel-title", text: t("obsTitle") }),
+        el(doc, "p", { className: "pb-panel-desc", text: `${vault.configuredCount ?? (vault.configured ? 1 : 0)} configured · ${vault.candidates ?? 0} detected. ${t("obsPathNote")}` }),
+      ),
+      renderBadge(doc, vaultState, lang),
+    ),
+    cmds.length
+      ? el(doc, "div", { className: "pb-table-wrap" },
+          el(doc, "table", { className: "pb-table" },
+            el(doc, "thead", null, el(doc, "tr", null, ["Command", "Purpose", ""].map((h) => el(doc, "th", { text: h })))),
+            el(doc, "tbody", null, cmds.map((c) => {
+              const btn = el(doc, "button", {
+                type: "button",
+                className: "pb-btn pb-btn-sm",
+                text: t("obsCopy"),
+                onClick: () => copyText(c.command || "", btn),
+              });
+              return el(doc, "tr", null,
+                el(doc, "td", null, el(doc, "code", { text: c.command || "" })),
+                el(doc, "td", { text: c.purpose || "" }),
+                el(doc, "td", null, btn),
+              );
+            })),
+          ),
+        )
+      : null,
+  );
+
+  // Credential Readiness (all 8+ projected + captureChunkingJev + remindersJev)
+  const creds = status.credentials || {};
+  const cc = status.captureChunking || {};
+  const credRows = CREDENTIAL_META.map(([key, label, defPath, purpose]) => {
+    let info = creds[key];
+    if (!info && key === "captureChunkingJev") {
+      info = {
+        status: cc.jevKey === true ? "configured" : "missing",
+        source: cc.jevKeySource === "config" ? "plaintext" : cc.jevKeySource === "environment" ? "env" : null,
+        path: defPath,
+      };
+    }
+    if (!info && key === "remindersJev") {
+      const rd = status.reminderDecision;
+      if (rd) {
+        info = {
+          status: rd.typesafeAvailable ? "configured" : "missing",
+          source: rd.typesafeAvailable ? "env" : null,
+          path: defPath,
+        };
+      }
+    }
+    if (!info) return null;
+    const rawSource = typeof info.source === "string" && info.source ? info.source : null;
+    const badgeKey = rawSource === "host_route" ? "host_route" : (info.status || "missing");
+    const sourceText = rawSource === "host_route" ? "OpenClaw default route"
+      : rawSource === "env_default" ? "environment (default)"
+        : rawSource || (info.status === "not_required" ? "no key needed" : "—");
+    const pathText = rawSource === "env_default" ? `env ${info.path || defPath}` : (info.path || defPath);
+    return el(doc, "tr", null,
+      el(doc, "th", { scope: "row" },
+        el(doc, "div", { text: label }),
+        el(doc, "div", { className: "pb-setting-help", text: purpose }),
+        el(doc, "code", { text: pathText }),
+      ),
+      el(doc, "td", null, renderBadge(doc, badgeKey, lang)),
+      el(doc, "td", { text: sourceText }),
+    );
+  }).filter(Boolean);
+
+  const credPanel = el(doc, "section", { className: "pb-panel" },
+    el(doc, "div", { className: "pb-panel-head" },
+      el(doc, "div", null,
+        el(doc, "h2", { className: "pb-panel-title", text: t("credTitle") }),
+        el(doc, "p", { className: "pb-panel-desc", text: t("credDesc") }),
+      ),
+      el(doc, "div", { className: "pb-row" },
+        el(doc, "a", { className: "pb-btn pb-btn-sm", href: hostUrls.config, text: t("openConfig") }),
+        el(doc, "a", { className: "pb-btn pb-btn-sm pb-btn-primary", href: hostUrls.secrets, text: t("openSecrets") }),
+      ),
+    ),
+    el(doc, "div", { className: "pb-table-wrap" },
+      el(doc, "table", { className: "pb-table" },
+        el(doc, "thead", null, el(doc, "tr", null, ["Capability", "Status", "Source"].map((h) => el(doc, "th", { text: h })))),
+        el(doc, "tbody", null, credRows),
+      ),
+    ),
+  );
+
+  return el(doc, "div", { style: { display: "flex", flexDirection: "column", gap: "16px" } },
+    wsPanel,
+    obsPanel,
+    credPanel,
+  );
+}

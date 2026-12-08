@@ -54,9 +54,11 @@ test("Schalter kommen aus den Feature-Definitionen, ohne den Sidecar-Schalter", 
   const toggles = DASHBOARD_SETTINGS.filter((setting) => setting.id.startsWith("feature."));
   assert.equal(toggles.some((setting) => setting.id === "feature.dreamingSidecarCompat"), false);
   assert.equal(toggles.some((setting) => setting.id === "feature.autoCapture"), true);
-  assert.equal(toggles.length, FEATURE_DEFINITIONS.length - 3, "alle ausser dem Sidecar und den zwei Pfaden ohne Schema");
-  assert.equal(dashboardSetting("feature.decisionTrace"), null, "trace.enabled steht nicht im Schema");
-  assert.equal(dashboardSetting("feature.semanticCompression"), null);
+  assert.equal(toggles.length, FEATURE_DEFINITIONS.length - 1, "alle ausser dem Sidecar-Schalter");
+  assert.deepEqual([...dashboardSetting("feature.decisionTrace").path], ["recall", "decisionTrace", "enabled"]);
+  assert.equal(dashboardSetting("feature.decisionTrace").defaultValue, false);
+  assert.deepEqual([...dashboardSetting("feature.semanticCompression").path], ["recall", "semanticCompression", "enabled"]);
+  assert.equal(dashboardSetting("feature.semanticCompression").defaultValue, false);
   const nudge = dashboardSetting("feature.reactionNudge");
   assert.equal(nudge.type, "enum");
   assert.deepEqual([...nudge.values], ["auto", true, false]);

@@ -55,10 +55,8 @@ const projectionFor = (config = {}) => buildControlPlaneProjection({
 });
 
 test("the reranker choices are the values the config schema accepts", () => {
-  // 7.5.1 to 7.5.5 told operators to set reranker.provider to "jina", which
-  // the schema rejects. Jina reranking is a local model, not a provider.
   const providers = new Set(RERANKER_CHOICES.map((choice) => choice.provider));
-  assert.deepEqual([...providers].sort(), ["cohere", "disabled", "local-transformers"]);
+  assert.deepEqual([...providers].sort(), ["cohere", "disabled", "jina", "local-transformers", "remote", "voyage"]);
   const jina = rerankerChoice("local-jina");
   assert.equal(jina.provider, "local-transformers");
   assert.match(jina.model, /^jinaai\/jina-reranker-v2/);
