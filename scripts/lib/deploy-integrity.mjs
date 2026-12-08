@@ -391,6 +391,7 @@ export const DEPLOY_FILES = [
   "dist/control-ui/jev-key/styles.js",
   "dist/control-ui/jev-key/views.js",
   "dist/control-ui/jev-key/i18n.js",
+  "dist/control-ui/jev-key/catalog-de.js",
   "lib/internal-cron-reply.js",
   "lib/time-window.js",
   "lib/persona-voice.js",

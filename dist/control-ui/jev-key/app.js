@@ -8,7 +8,11 @@
 import {
   createTranslator,
   formatRelativeAge,
+  localizeCard,
+  localizeRpcResult,
+  localizeSetting,
   normalizeLang,
+  statusLabel,
 } from "./i18n.js";
 import { injectNativeStyles } from "./styles.js";
 import {
@@ -254,7 +258,7 @@ export function isLiveActivityActive(status, controlUi) {
 /**
  * Build searchable items for the Cmd/Ctrl+K Command Palette.
  */
-export function buildCommandPaletteItems({ status, featureCards = [], allSettings = [], t }) {
+export function buildCommandPaletteItems({ status, featureCards = [], allSettings = [], t, lang = "en" }) {
   const items = [];
 
   for (const nav of NAV_ITEMS) {
@@ -269,17 +273,19 @@ export function buildCommandPaletteItems({ status, featureCards = [], allSetting
   }
 
   for (const card of featureCards) {
+    const loc = localizeCard(card, lang);
     items.push({
       kind: "feature",
       group: t("cmdKFeatures"),
-      title: card.label || card.id,
-      subtitle: card.purpose || card.category || card.id,
-      search: `${card.label || ""} ${card.id} ${card.purpose || ""} ${card.category || ""}`.toLowerCase(),
-      target: { tab: "features", featureQuery: card.label || card.id, featureCategory: "all" },
+      title: loc.label || card.label || card.id,
+      subtitle: loc.purpose || card.purpose || card.category || card.id,
+      search: `${loc.label} ${card.label || ""} ${card.id} ${loc.purpose} ${card.purpose || ""} ${card.category || ""}`.toLowerCase(),
+      target: { tab: "features", featureQuery: loc.label || card.label || card.id, featureCategory: "all" },
     });
   }
 
   for (const setting of allSettings) {
+    const loc = localizeSetting(setting, lang);
     const destTab = setting.card === "reminders"
       ? "reminders"
       : setting.card === "llm-tasks"
@@ -288,9 +294,9 @@ export function buildCommandPaletteItems({ status, featureCards = [], allSetting
     items.push({
       kind: "setting",
       group: t("cmdKSettings"),
-      title: setting.label || setting.id,
-      subtitle: `${setting.id}${setting.tier === "advanced" ? " · advanced" : ""}`,
-      search: `${setting.label || ""} ${setting.id} ${setting.card || ""} ${setting.help || setting.hint || ""}`.toLowerCase(),
+      title: loc.label || setting.label || setting.id,
+      subtitle: `${setting.id}${setting.tier === "advanced" ? ` · ${t("lblAdvancedTag")}` : ""}`,
+      search: `${loc.label} ${setting.label || ""} ${setting.id} ${setting.card || ""} ${loc.help} ${setting.help || setting.hint || ""}`.toLowerCase(),
       target: {
         tab: destTab,
         featureQuery: destTab === "features" ? setting.id : "",
@@ -313,7 +319,7 @@ export function buildCommandPaletteItems({ status, featureCards = [], allSetting
       kind: "agent",
       group: t("cmdKAgents"),
       title: label !== id ? `${label} (${id})` : id,
-      subtitle: "Models & Temperament",
+      subtitle: t("lblModelsTemperamentSub"),
       search: `${label} ${id} agent model temperament`.toLowerCase(),
       target: { tab: "models", selectedAgent: id },
     });
@@ -326,7 +332,7 @@ export function buildCommandPaletteItems({ status, featureCards = [], allSetting
           kind: "skill",
           group: t("cmdKSkills"),
           title: prop.title || prop.skillName || prop.id,
-          subtitle: `${ag.agentId} · ${prop.status || "pending_review"}`,
+          subtitle: `${ag.agentId} · ${statusLabel(prop.status || "pending_review", lang)}`,
           search: `${prop.title || ""} ${prop.skillName || ""} ${prop.category || ""} ${ag.agentId}`.toLowerCase(),
           target: { tab: "skills", skillsTab: "all", skillsQuery: prop.skillName || prop.title || "" },
         });
@@ -590,9 +596,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
       if (disposed) return res;
       state.busyKeys.delete(busyKey);
       const ok = res?.ok === true;
-      const message = typeof res?.message === "string" && res.message
-        ? res.message
-        : (ok ? "Saved." : (res?.code || "Action failed."));
+      const message = localizeRpcResult(res, effectiveLang());
       pushToast(message, ok ? "is-ok" : "is-warn");
       if (ok) {
         // Clear draft reminder fields when switch succeeded so refreshed values lead.
@@ -609,7 +613,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
     } catch (err) {
       if (disposed) return { ok: false, code: "disposed" };
       state.busyKeys.delete(busyKey);
-      const msg = err && typeof err.message === "string" && err.message ? err.message : "Action failed.";
+      const msg = err && typeof err.message === "string" && err.message ? err.message : createTranslator(effectiveLang()).t("lblActionFailedToast");
       pushToast(msg, "is-danger");
       render();
       return { ok: false, code: "failed", message: msg };
@@ -635,9 +639,9 @@ export function mountPlur1busApp(container, initialContext = {}) {
       pushToast(t("obsCopied"), "is-ok");
     };
     if (win?.navigator?.clipboard?.writeText) {
-      win.navigator.clipboard.writeText(text).then(showCopied).catch(() => pushToast("Clipboard unavailable", "is-warn"));
+      win.navigator.clipboard.writeText(text).then(showCopied).catch(() => pushToast(t("lblClipboardUnavailable"), "is-warn"));
     } else {
-      pushToast("Clipboard unavailable", "is-warn");
+      pushToast(t("lblClipboardUnavailable"), "is-warn");
     }
   }
 
@@ -755,6 +759,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
         featureCards: state.snapshot.featureCards,
         allSettings: state.snapshot.allSettings,
         t,
+        lang,
       });
 
       const resultsEl = el(doc, "div", { className: "pb-cmdk-results", role: "listbox" });
@@ -977,7 +982,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
           el(doc, "a", { className: "pb-host-link", href: hostUrls.config, text: t("openConfig") }),
           el(doc, "a", { className: "pb-host-link", href: hostUrls.secrets, text: t("openSecrets") }),
         ),
-        el(doc, "div", { className: "pb-muted", style: { fontSize: "11.5px" }, text: `mode: ${gates.writeMode}` }),
+        el(doc, "div", { className: "pb-muted", style: { fontSize: "11.5px" }, text: t("lblModePrefix", { mode: gates.writeMode }) }),
       ),
     );
 

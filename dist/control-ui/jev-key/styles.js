@@ -83,7 +83,7 @@ export const NATIVE_STYLES = `
 /* Shell Layout */
 .plur1bus-app .pb-shell {
   display: grid;
-  grid-template-columns: 236px minmax(0, 1fr);
+  grid-template-columns: 258px minmax(0, 1fr);
   min-height: 100%;
   max-width: 1520px;
   margin: 0 auto;
@@ -143,14 +143,14 @@ export const NATIVE_STYLES = `
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 9px 11px;
+  gap: 6px;
+  padding: 9px 10px;
   border: 1px solid transparent;
   border-radius: var(--pb-radius-sm);
   background: transparent;
   color: var(--pb-text);
   font: inherit;
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 500;
   text-align: left;
   cursor: pointer;

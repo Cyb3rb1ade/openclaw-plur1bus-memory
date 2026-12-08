@@ -10,6 +10,23 @@ import {
   formatDecisionError,
   formatNumber,
   formatRelativeAge,
+  localizeCard,
+  localizeChunkingChoice,
+  localizeCredential,
+  localizeDependency,
+  localizeEmbeddingProfile,
+  localizeFeatureReason,
+  localizeGatewaySignal,
+  localizeLlmFailureHint,
+  localizeLlmTask,
+  localizeObsidianCommand,
+  localizeOpsRuntime,
+  localizePausedHook,
+  localizeReembeddingStep,
+  localizeRerankerChoice,
+  localizeSetting,
+  localizeTemperamentPreset,
+  localizeValueLabel,
   statusLabel,
 } from "./i18n.js";
 import {
@@ -478,26 +495,19 @@ export function renderModelCombobox(doc, {
   return wrap;
 }
 
-function settingOptionLabel(setting, candidate, t) {
-  if (setting.valueLabels && Object.hasOwn(setting.valueLabels, String(candidate))) {
-    return String(setting.valueLabels[String(candidate)]);
-  }
-  if (candidate === true) return t("on");
-  if (candidate === false) return t("off");
-  return String(candidate);
-}
-
 export function renderSettingControl(doc, setting, ctx, { models = [] } = {}) {
-  const { t, pendingSet, canWriteAll, busyKeys, runAction } = ctx;
+  const { t, lang, pendingSet, canWriteAll, busyKeys, runAction } = ctx;
   const busyKey = `setting:${setting.id}`;
   const isBusy = busyKeys.has(busyKey);
   const isPending = pendingSet.has(setting.id);
-  const help = setting.help || setting.hint || "";
+  const loc = localizeSetting(setting, lang);
+  const labelText = loc.label || setting.label || setting.id;
+  const help = loc.help || "";
   const labelRow = el(doc, "div", { className: "pb-setting-label" },
-    setting.label || setting.id,
+    labelText,
     help
       ? renderHelpTip(doc, {
-          label: setting.label || setting.id,
+          label: labelText,
           body: help,
           effect: t("effectReload"),
           t,
@@ -514,7 +524,7 @@ export function renderSettingControl(doc, setting, ctx, { models = [] } = {}) {
           checked: setting.value === true,
           disabled: !canWriteAll,
           busy: isBusy,
-          ariaLabel: setting.label || setting.id,
+          ariaLabel: labelText,
           onToggle: (next) => runAction(busyKey, "setting.set", { setting: setting.id, value: String(next) }),
         }),
       ),
@@ -526,11 +536,11 @@ export function renderSettingControl(doc, setting, ctx, { models = [] } = {}) {
       labelRow,
       help ? el(doc, "div", { className: "pb-setting-help", text: help }) : null,
       renderSegmented(doc, {
-        options: setting.values.map((v) => ({ value: v, label: settingOptionLabel(setting, v, t) })),
+        options: setting.values.map((v) => ({ value: v, label: localizeValueLabel(setting, v, lang, t) })),
         value: setting.value,
         disabled: !canWriteAll,
         busy: isBusy,
-        ariaLabel: setting.label || setting.id,
+        ariaLabel: labelText,
         onChange: (next) => runAction(busyKey, "setting.set", { setting: setting.id, value: String(next) }),
       }),
     );
@@ -547,7 +557,7 @@ export function renderSettingControl(doc, setting, ctx, { models = [] } = {}) {
         disabled: !canWriteAll,
         busy: isBusy,
         permissions: true,
-        ariaLabel: setting.label || setting.id,
+        ariaLabel: labelText,
         t,
         onSelect: (next) => runAction(busyKey, "setting.set", { setting: setting.id, value: next }),
       }),
@@ -559,7 +569,7 @@ export function renderSettingControl(doc, setting, ctx, { models = [] } = {}) {
     const max = Number.isFinite(setting.max) ? setting.max : 1000;
     const numericVal = typeof setting.value === "number" && Number.isFinite(setting.value) ? setting.value : min;
     const clamped = Math.max(min, Math.min(max, numericVal));
-    const unit = setting.unit ? ` ${setting.unit}` : (setting.id.endsWith("Ms") ? " ms" : "");
+    const unit = loc.unit ? ` ${loc.unit}` : (setting.id.endsWith("Ms") ? " ms" : "");
     const out = el(doc, "output", { className: "pb-mono pb-num", style: { whiteSpace: "nowrap" }, text: `${clamped}${unit}` });
     const range = el(doc, "input", {
       type: "range",
@@ -569,7 +579,7 @@ export function renderSettingControl(doc, setting, ctx, { models = [] } = {}) {
       step: setting.integer === false ? "any" : "1",
       value: clamped,
       disabled: !canWriteAll || isBusy,
-      "aria-label": setting.label || setting.id,
+      "aria-label": labelText,
       onInput: (e) => { out.textContent = `${e.target.value}${unit}`; },
     });
     const saveBtn = el(doc, "button", {
@@ -587,7 +597,7 @@ export function renderSettingControl(doc, setting, ctx, { models = [] } = {}) {
   }
 
   if (setting.type === "number") {
-    const unit = setting.unit ? ` ${setting.unit}` : "";
+    const unit = loc.unit ? ` ${loc.unit}` : "";
     const input = el(doc, "input", {
       type: "number",
       className: "pb-input pb-num",
@@ -596,7 +606,7 @@ export function renderSettingControl(doc, setting, ctx, { models = [] } = {}) {
       max: Number.isFinite(setting.max) ? setting.max : undefined,
       step: setting.integer === false ? "any" : "1",
       disabled: !canWriteAll || isBusy,
-      "aria-label": setting.label || setting.id,
+      "aria-label": labelText,
     });
     const submit = () => {
       if (typeof input.reportValidity === "function" && !input.reportValidity()) return;
@@ -624,11 +634,11 @@ export function renderSettingControl(doc, setting, ctx, { models = [] } = {}) {
   const select = el(doc, "select", {
     className: "pb-select",
     disabled: !canWriteAll || isBusy,
-    "aria-label": setting.label || setting.id,
+    "aria-label": labelText,
   }, (Array.isArray(setting.values) ? setting.values : []).map((candidate) => el(doc, "option", {
     value: String(candidate),
     selected: candidate === setting.value,
-    text: settingOptionLabel(setting, candidate, t),
+    text: localizeValueLabel(setting, candidate, lang, t),
   })));
   return el(doc, "div", { className: "pb-setting-row", "data-setting-id": setting.id },
     labelRow,
@@ -826,10 +836,10 @@ export function renderOverviewView(doc, ctx) {
         el(doc, "button", { type: "button", className: "pb-btn pb-btn-sm pb-btn-ghost", text: t("navEmbeddings"), onClick: () => navigateTab("embeddings") }),
       ),
       el(doc, "dl", { className: "pb-dl" },
-        el(doc, "dt", { text: "Provider" }), el(doc, "dd", { text: emb.provider || "—" }),
-        el(doc, "dt", { text: "Model" }), el(doc, "dd", { text: emb.model || "—" }),
-        el(doc, "dt", { text: "Dimensions" }), el(doc, "dd", { className: "pb-num", text: emb.dimensions ?? "—" }),
-        el(doc, "dt", { text: "Fingerprint" }), el(doc, "dd", null, el(doc, "code", { text: emb.fingerprint || "—" })),
+        el(doc, "dt", { text: t("lblProvider") }), el(doc, "dd", { text: emb.provider || "—" }),
+        el(doc, "dt", { text: t("lblModel") }), el(doc, "dd", { text: emb.model || "—" }),
+        el(doc, "dt", { text: t("lblDimensions") }), el(doc, "dd", { className: "pb-num", text: emb.dimensions ?? "—" }),
+        el(doc, "dt", { text: t("lblFingerprint") }), el(doc, "dd", null, el(doc, "code", { text: emb.fingerprint || "—" })),
       ),
     ),
     el(doc, "article", { className: "pb-card" },
@@ -839,9 +849,9 @@ export function renderOverviewView(doc, ctx) {
       ),
       rr
         ? el(doc, "dl", { className: "pb-dl" },
-            el(doc, "dt", { text: "Provider" }), el(doc, "dd", { text: rr.provider || "—" }),
-            el(doc, "dt", { text: "Model" }), el(doc, "dd", { text: rr.model || "—" }),
-            rr.revision ? [el(doc, "dt", { text: "Revision" }), el(doc, "dd", null, el(doc, "code", { text: rr.revision }))] : null,
+            el(doc, "dt", { text: t("lblProvider") }), el(doc, "dd", { text: rr.provider || "—" }),
+            el(doc, "dt", { text: t("lblModel") }), el(doc, "dd", { text: rr.model || "—" }),
+            rr.revision ? [el(doc, "dt", { text: t("lblRevision") }), el(doc, "dd", null, el(doc, "code", { text: rr.revision }))] : null,
           )
         : el(doc, "p", { className: "pb-muted", text: t("statusDisabled") }),
     ),
@@ -864,11 +874,11 @@ export function renderOverviewView(doc, ctx) {
         llmRows.length
           ? el(doc, "div", { className: "pb-table-wrap" },
               el(doc, "table", { className: "pb-table" },
-                el(doc, "thead", null, el(doc, "tr", null, ["Feature", "Agent", "Cause", "Count", "Last"].map((h) => el(doc, "th", { text: h })))),
+                el(doc, "thead", null, el(doc, "tr", null, [t("colFeature"), t("colAgent"), t("colCause"), t("colCount"), t("colLast")].map((h) => el(doc, "th", { text: h })))),
                 el(doc, "tbody", null, llmRows.map((row) => el(doc, "tr", null,
                   el(doc, "td", null, el(doc, "code", { text: row.feature || "—" })),
                   el(doc, "td", null, row.agentId ? el(doc, "code", { text: row.agentId }) : "—"),
-                  el(doc, "td", { text: row.hint || "unknown" }),
+                  el(doc, "td", { text: localizeLlmFailureHint(row.hint, lang) }),
                   el(doc, "td", { className: "pb-num", text: formatNumber(row.count, lang) }),
                   el(doc, "td", { text: formatRelativeAge(row.lastAt, nowMs, lang) }),
                 ))),
@@ -887,9 +897,9 @@ export function renderOverviewView(doc, ctx) {
         gwRows.length
           ? el(doc, "div", { className: "pb-table-wrap" },
               el(doc, "table", { className: "pb-table" },
-                el(doc, "thead", null, el(doc, "tr", null, ["Signal", "Count", "Last", "State"].map((h) => el(doc, "th", { text: h })))),
+                el(doc, "thead", null, el(doc, "tr", null, [t("colSignal"), t("colCount"), t("colLast"), t("colState")].map((h) => el(doc, "th", { text: h })))),
                 el(doc, "tbody", null, gwRows.map((row) => el(doc, "tr", null,
-                  el(doc, "td", { text: row.label || row.id || "—" }),
+                  el(doc, "td", { text: localizeGatewaySignal(row, lang) }),
                   el(doc, "td", { className: "pb-num", text: formatNumber(row.count, lang) }),
                   el(doc, "td", { text: formatRelativeAge(row.lastAt, nowMs, lang) }),
                   el(doc, "td", null, renderBadge(doc, row.state || "unavailable", lang)),
@@ -1104,7 +1114,7 @@ export function renderOverviewView(doc, ctx) {
     Array.isArray(gc.agents) && gc.agents.length
       ? el(doc, "div", { className: "pb-table-wrap" },
           el(doc, "table", { className: "pb-table" },
-            el(doc, "thead", null, el(doc, "tr", null, ["Agent", "Cards", "Cap", "Used", "DB Size", "Active @ GC", "Archived"].map((h) => el(doc, "th", { text: h })))),
+            el(doc, "thead", null, el(doc, "tr", null, [t("colAgent"), t("colCards"), t("colCap"), t("colUsed"), t("colDbSize"), t("colActiveAtGc"), t("colArchived")].map((h) => el(doc, "th", { text: h })))),
             el(doc, "tbody", null, gc.agents.map((row) => {
               const pct = Number.isSafeInteger(row.usedPct) ? row.usedPct : null;
               const tone = pct === null ? "" : pct >= 90 ? "is-danger" : pct >= 75 ? "is-warn" : "is-ok";
@@ -1135,10 +1145,10 @@ export function renderOverviewView(doc, ctx) {
               pressure.criticalBytes ? renderProgress(doc, pressure.rssBytes, pressure.criticalBytes, pressure.level === "critical" ? "is-danger" : pressure.level === "warning" ? "is-warn" : "is-ok") : null,
               el(doc, "dl", { className: "pb-dl" },
                 el(doc, "dt", { text: "RSS" }), el(doc, "dd", { className: "pb-num", text: formatBytes(pressure.rssBytes, lang) }),
-                el(doc, "dt", { text: "Heap used" }), el(doc, "dd", { className: "pb-num", text: formatBytes(pressure.heapUsedBytes, lang) }),
-                el(doc, "dt", { text: "Warning" }), el(doc, "dd", { className: "pb-num", text: formatBytes(pressure.warningBytes, lang) }),
-                el(doc, "dt", { text: "Critical" }), el(doc, "dd", { className: "pb-num", text: formatBytes(pressure.criticalBytes, lang) }),
-                el(doc, "dt", { text: "Gate" }), el(doc, "dd", { text: pressure.gateEnabled === false ? t("pressureGateOff") : t("pressureGateOn") }),
+                el(doc, "dt", { text: t("lblHeapUsed") }), el(doc, "dd", { className: "pb-num", text: formatBytes(pressure.heapUsedBytes, lang) }),
+                el(doc, "dt", { text: t("lblWarning") }), el(doc, "dd", { className: "pb-num", text: formatBytes(pressure.warningBytes, lang) }),
+                el(doc, "dt", { text: t("lblCritical") }), el(doc, "dd", { className: "pb-num", text: formatBytes(pressure.criticalBytes, lang) }),
+                el(doc, "dt", { text: t("lblGate") }), el(doc, "dd", { text: pressure.gateEnabled === false ? t("pressureGateOff") : t("pressureGateOn") }),
               ),
             )
           : el(doc, "div", { className: "pb-empty", text: t("statusUnavailable") }),
@@ -1149,10 +1159,18 @@ export function renderOverviewView(doc, ctx) {
           el(doc, "button", { type: "button", className: "pb-btn pb-btn-sm pb-btn-ghost", text: t("catRuntime"), onClick: () => navigateTab("features", { cat: "runtime" }) }),
         ),
         runtimeRows.length
-          ? el(doc, "dl", { className: "pb-dl" }, runtimeRows.flatMap((row) => [
-              el(doc, "dt", { text: row.label || row.key }),
-              el(doc, "dd", { className: "pb-num", text: typeof row.value === "boolean" ? (row.value ? t("on") : t("off")) : (row.value === null || row.value === undefined ? "—" : `${formatNumber(row.value, lang) === "—" ? row.value : formatNumber(row.value, lang)}${row.unit ? ` ${row.unit}` : ""}`) }),
-            ]))
+          ? el(doc, "dl", { className: "pb-dl" }, runtimeRows.flatMap((row) => {
+              const locOp = localizeOpsRuntime(row, lang);
+              const valText = typeof row.value === "boolean"
+                ? (row.value ? t("on") : t("off"))
+                : (row.value === null || row.value === undefined
+                  ? "—"
+                  : `${formatNumber(row.value, lang) === "—" ? localizeValueLabel(null, row.value, lang, t) : formatNumber(row.value, lang)}${locOp.unit ? ` ${locOp.unit}` : ""}`);
+              return [
+                el(doc, "dt", { text: locOp.label }),
+                el(doc, "dd", { className: "pb-num", text: valText }),
+              ];
+            }))
           : el(doc, "div", { className: "pb-empty", text: t("statusUnavailable") }),
       ),
     ),
@@ -1165,7 +1183,7 @@ export function renderOverviewView(doc, ctx) {
     nsRows.length
       ? el(doc, "div", { className: "pb-table-wrap" },
           el(doc, "table", { className: "pb-table" },
-            el(doc, "thead", null, el(doc, "tr", null, ["Namespace", "Dimensions", "Cards"].map((h) => el(doc, "th", { text: h })))),
+            el(doc, "thead", null, el(doc, "tr", null, [t("colNamespace"), t("lblDimensions"), t("colCards")].map((h) => el(doc, "th", { text: h })))),
             el(doc, "tbody", null, nsRows.map((ns) => el(doc, "tr", null,
               el(doc, "td", null, el(doc, "code", { text: ns.id })),
               el(doc, "td", { className: "pb-num", text: formatNumber(ns.dimensions, lang) }),
@@ -1231,10 +1249,11 @@ function renderCaptureInlineControls(doc, ctx) {
         : null,
       el(doc, "ul", { className: "pb-choice-list" }, FALLBACK_CAPTURE_CHUNKING.map((choice) => {
         const isCurrent = choice.id === activeMode;
+        const locChoice = localizeChunkingChoice(choice, lang);
         return el(doc, "li", { className: `pb-choice-item${isCurrent ? " is-current" : ""}` },
           el(doc, "div", { style: { flex: "1 1 200px" } },
-            el(doc, "div", { className: "pb-setting-label", text: choice.label }),
-            el(doc, "div", { className: "pb-setting-help", text: choice.detail }),
+            el(doc, "div", { className: "pb-setting-label", text: locChoice.label }),
+            el(doc, "div", { className: "pb-setting-help", text: locChoice.detail }),
           ),
           isCurrent
             ? renderBadge(doc, "current", lang)
@@ -1339,10 +1358,11 @@ function renderRerankerInlineControls(doc, ctx) {
       const isCurrent = choice.id === activeId;
       const needsKey = choice.needsKey === true && !hasKeyFor(choice.provider);
       const isHostedOrRemote = choice.id === "remote" || choice.id === "cohere" || choice.id === "jina" || choice.id === "voyage";
+      const locRr = localizeRerankerChoice(choice, lang);
       return el(doc, "li", { className: `pb-choice-item${isCurrent ? " is-current" : ""}` },
         el(doc, "div", { style: { flex: "1 1 200px" } },
-          el(doc, "div", { className: "pb-setting-label", text: choice.label || choice.id }),
-          el(doc, "div", { className: "pb-setting-help", text: choice.detail || "" }),
+          el(doc, "div", { className: "pb-setting-label", text: locRr.label }),
+          el(doc, "div", { className: "pb-setting-help", text: locRr.detail }),
           needsKey ? el(doc, "div", { className: "pb-muted", style: { color: "var(--pb-warn)" }, text: t("rerankerNeedsKey") }) : null,
         ),
         isCurrent
@@ -1418,9 +1438,13 @@ export function renderFeaturesView(doc, ctx) {
     if (activeFilter === "off" && cardState !== "off") return false;
     if (activeFilter === "pending" && !hasPending) return false;
     if (query) {
+      const locCard = localizeCard(card, lang);
       const hay = [
-        card.id, card.label, card.purpose || "", cat,
-        ...cardSettings.map((s) => `${s.id} ${s.label || ""} ${s.help || s.hint || ""}`),
+        card.id, card.label, card.purpose || "", locCard.label, locCard.purpose, cat,
+        ...cardSettings.map((s) => {
+          const ls = localizeSetting(s, lang);
+          return `${s.id} ${s.label || ""} ${s.help || s.hint || ""} ${ls.label} ${ls.help}`;
+        }),
       ].join(" ").toLowerCase();
       if (!hay.includes(query)) return false;
     }
@@ -1471,31 +1495,35 @@ export function renderFeaturesView(doc, ctx) {
         const primary = allSettings.filter((s) => s.tier !== "advanced");
         const advanced = allSettings.filter((s) => s.tier === "advanced");
         const drawerKey = `adv:${card.id}`;
-        const drawerOpen = state.openDrawers.has(drawerKey) || (query.length > 0 && advanced.some((s) => `${s.id} ${s.label || ""}`.toLowerCase().includes(query)));
+        const drawerOpen = state.openDrawers.has(drawerKey) || (query.length > 0 && advanced.some((s) => {
+          const ls = localizeSetting(s, lang);
+          return `${s.id} ${s.label || ""} ${ls.label}`.toLowerCase().includes(query);
+        }));
+        const locCard = localizeCard(card, lang);
 
         return el(doc, "article", { className: "pb-card", "data-card-id": card.id },
           el(doc, "div", { className: "pb-card-head" },
             el(doc, "div", null,
               el(doc, "h3", { className: "pb-card-title pb-title-with-help" },
-                card.label || card.id,
-                card.purpose
+                locCard.label || card.label || card.id,
+                locCard.purpose
                   ? renderHelpTip(doc, {
-                      label: card.label || card.id,
-                      body: card.purpose,
+                      label: locCard.label || card.label || card.id,
+                      body: locCard.purpose,
                       effect: t("effectReload"),
                       t,
                     })
                   : null,
               ),
-              card.purpose ? el(doc, "div", { className: "pb-setting-help", text: card.purpose }) : null,
+              locCard.purpose ? el(doc, "div", { className: "pb-setting-help", text: locCard.purpose }) : null,
             ),
             renderBadge(doc, badgeState, lang),
           ),
           card.reason
-            ? el(doc, "div", { className: "pb-text-sm" }, `${t("blockedBy")}: `, el(doc, "code", { text: card.reason }))
+            ? el(doc, "div", { className: "pb-text-sm" }, `${t("blockedBy")}: `, el(doc, "code", { text: localizeFeatureReason(card.reason, lang) }))
             : null,
           Array.isArray(card.dependencies) && card.dependencies.length
-            ? el(doc, "div", { className: "pb-muted" }, `${t("dependsOn")}: `, ...card.dependencies.flatMap((d, idx) => [idx ? " " : null, el(doc, "code", { text: d })]))
+            ? el(doc, "div", { className: "pb-muted" }, `${t("dependsOn")}: `, ...card.dependencies.flatMap((d, idx) => [idx ? " " : null, el(doc, "code", { text: localizeDependency(d, lang) })]))
             : null,
           primary.length
             ? el(doc, "div", { className: "pb-settings-list" }, primary.map((s) => renderSettingControl(doc, s, ctx)))
@@ -1568,10 +1596,10 @@ export function renderFeaturesView(doc, ctx) {
       el(doc, "div", { className: "pb-table-wrap" },
         el(doc, "table", { className: "pb-table" },
           el(doc, "thead", null, el(doc, "tr", null,
-            ["Agent", "Lookups", "Avg", "Max", "Timeouts", "Marked", "Inserted", ...(showBackfill ? ["Backfill", "Calls/d", "Cursor UTC"] : [])].map((h) => el(doc, "th", { text: h })),
+            [t("colAgent"), t("colLookups"), t("colAvg"), t("colMax"), t("colTimeouts"), t("colMarked"), t("colInserted"), ...(showBackfill ? [t("chartBackfillShort"), t("colCallsPerDay"), t("colCursorUtc")] : [])].map((h) => el(doc, "th", { text: h })),
           )),
           el(doc, "tbody", null, rows.map((r) => renderSupRow(r.agentId, r))),
-          el(doc, "tfoot", null, renderSupRow("Total", sup.total)),
+          el(doc, "tfoot", null, renderSupRow(t("lblTotal"), sup.total)),
         ),
       ),
     );
@@ -1584,7 +1612,7 @@ export function renderFeaturesView(doc, ctx) {
  * VIEW 3: Models & Agents
  * -------------------------------------------------------------------------- */
 export function renderModelsView(doc, ctx) {
-  const { status, state, setState, t, pendingSet, canWriteAll, busyKeys, runAction, settingsByCard } = ctx;
+  const { status, state, setState, t, lang, pendingSet, canWriteAll, busyKeys, runAction, settingsByCard } = ctx;
   const featureModels = status.featureModels || {};
   const fmAgents = Array.isArray(featureModels.agents) ? featureModels.agents : [];
   const chatAgents = Array.isArray(status.chatModels?.agents) ? status.chatModels.agents : [];
@@ -1693,7 +1721,7 @@ export function renderModelsView(doc, ctx) {
           const busyKey = `compaction.model:${agent.id}`;
           return el(doc, "article", { className: "pb-card" },
             el(doc, "h3", { className: "pb-card-title" }, agent.label || agent.id, agent.label && agent.label !== agent.id ? [" ", el(doc, "code", { text: agent.id })] : null),
-            el(doc, "div", { className: "pb-muted", text: t("modelsWithoutChoice", { val: compShared || "session model" }) }),
+            el(doc, "div", { className: "pb-muted", text: t("modelsWithoutChoice", { val: compShared || t("lblSessionModel") }) }),
             renderModelCombobox(doc, {
               models: agent.models || fullCatalog,
               value: agent.chosen || "",
@@ -1734,14 +1762,18 @@ export function renderModelsView(doc, ctx) {
             },
           },
             el(doc, "option", { value: "", selected: !chosen, text: t("modelsNoOwnChoice") }),
-            chosen && !known ? el(doc, "option", { value: "custom", selected: true, disabled: true, text: "Custom values (openclaw.json)" }) : null,
-            tempPresets.map((preset) => el(doc, "option", { value: preset.id, selected: preset.id === chosen, text: preset.label || preset.id })),
+            chosen && !known ? el(doc, "option", { value: "custom", selected: true, disabled: true, text: t("lblCustomValues") }) : null,
+            tempPresets.map((preset) => {
+              const locPreset = localizeTemperamentPreset(preset, lang);
+              return el(doc, "option", { value: preset.id, selected: preset.id === chosen, text: locPreset.label });
+            }),
           );
+          const agentHeading = agent.id === "default" ? t("lblAllOtherAgents") : (agent.label || agent.id);
           return el(doc, "article", { className: "pb-card" },
             el(doc, "div", { className: "pb-card-head" },
               el(doc, "h3", { className: "pb-card-title" },
-                agent.label || agent.id,
-                agent.label && agent.label !== agent.id ? [" ", el(doc, "code", { text: agent.id })] : null,
+                agentHeading,
+                agent.id !== "default" && agent.label && agent.label !== agent.id ? [" ", el(doc, "code", { text: agent.id })] : null,
                 pendingSet.has(`temperament:${agent.id}`) ? el(doc, "span", { className: "pb-pending-chip", text: t("pendingBadge") }) : null,
               ),
             ),
@@ -1752,10 +1784,13 @@ export function renderModelsView(doc, ctx) {
         })),
         el(doc, "details", { className: "pb-adv-drawer" },
           el(doc, "summary", { text: t("modelsTemperamentLegend") }),
-          el(doc, "dl", { className: "pb-dl", style: { marginTop: "8px" } }, tempPresets.flatMap((p) => [
-            el(doc, "dt", { text: p.id }),
-            el(doc, "dd", { text: p.legend || p.label }),
-          ])),
+          el(doc, "dl", { className: "pb-dl", style: { marginTop: "8px" } }, tempPresets.flatMap((p) => {
+            const locPreset = localizeTemperamentPreset(p, lang);
+            return [
+              el(doc, "dt", { text: p.id }),
+              el(doc, "dd", { text: locPreset.legend }),
+            ];
+          })),
         ),
       )
     : null;
@@ -1801,7 +1836,8 @@ export function renderModelsView(doc, ctx) {
   const onlyOverrides = state.taskOnlyOverrides === true;
 
   const filteredTasks = tasks.filter((task) => {
-    if (taskQuery && !`${task.id} ${task.label || ""} ${task.card || ""}`.toLowerCase().includes(taskQuery)) return false;
+    const locTask = localizeLlmTask(task, lang);
+    if (taskQuery && !`${task.id} ${task.label || ""} ${task.card || ""} ${locTask.label} ${locTask.cardLabel}`.toLowerCase().includes(taskQuery)) return false;
     if (onlyOverrides) {
       return visibleFmAgents.some((a) => (a.features || []).some((f) => f.id === task.id && f.model));
     }
@@ -1836,10 +1872,10 @@ export function renderModelsView(doc, ctx) {
           const busyKey = `fm:${agent.id}.*`;
           return el(doc, "article", { className: "pb-card" },
             el(doc, "div", { className: "pb-card-title" },
-              `${agent.label || agent.id} — Default (*)`,
+              t("lblAgentDefaultTitle", { agent: agent.label || agent.id }),
               pendingSet.has(`model:${agent.id}.*`) ? el(doc, "span", { className: "pb-pending-chip", text: t("pendingBadge") }) : null,
             ),
-            el(doc, "div", { className: "pb-muted", text: `Chat fallback: ${agent.defaultModel || "—"}` }),
+            el(doc, "div", { className: "pb-muted", text: t("lblChatFallback", { val: agent.defaultModel || "—" }) }),
             renderModelCombobox(doc, {
               models: agent.models || fullCatalog,
               value: agent.agentDefault || "",
@@ -1857,37 +1893,40 @@ export function renderModelsView(doc, ctx) {
         el(doc, "div", { className: "pb-table-wrap" },
           el(doc, "table", { className: "pb-table" },
             el(doc, "thead", null, el(doc, "tr", null,
-              el(doc, "th", { text: "Task" }),
+              el(doc, "th", { text: t("colTask") }),
               ...visibleFmAgents.map((a) => el(doc, "th", { text: a.label || a.id })),
             )),
-            el(doc, "tbody", null, filteredTasks.map((task) => el(doc, "tr", null,
-              el(doc, "th", { scope: "row" },
-                el(doc, "div", { text: task.label || task.id }),
-                el(doc, "div", { className: "pb-muted", text: task.card || task.id }),
-              ),
-              ...visibleFmAgents.map((agent) => {
-                const feat = (agent.features || []).find((f) => f.id === task.id) || {};
-                const busyKey = `fm:${agent.id}.${task.id}`;
-                const pending = pendingSet.has(`model:${agent.id}.${task.id}`);
-                return el(doc, "td", { style: { minWidth: "220px" } },
-                  renderModelCombobox(doc, {
-                    models: agent.models || fullCatalog,
-                    value: feat.model || "",
-                    emptyLabel: t("modelsInherit"),
-                    disabled: !canWriteAll,
-                    busy: busyKeys.has(busyKey),
-                    permissions: true,
-                    ariaLabel: `${task.label || task.id} for ${agent.id}`,
-                    t,
-                    onSelect: (model) => runAction(busyKey, "feature.model", { agent: agent.id, feature: task.id, model }),
-                  }),
-                  el(doc, "div", { className: "pb-muted", style: { marginTop: "4px" } },
-                    feat.inheritedModel ? t("modelsInherits", { val: feat.inheritedModel }) : t("modelsInherit"),
-                    pending ? el(doc, "span", { className: "pb-pending-chip", text: t("pendingBadge") }) : null,
-                  ),
-                );
-              }),
-            ))),
+            el(doc, "tbody", null, filteredTasks.map((task) => {
+              const locTask = localizeLlmTask(task, lang);
+              return el(doc, "tr", null,
+                el(doc, "th", { scope: "row" },
+                  el(doc, "div", { text: locTask.label }),
+                  el(doc, "div", { className: "pb-muted", text: locTask.cardLabel }),
+                ),
+                ...visibleFmAgents.map((agent) => {
+                  const feat = (agent.features || []).find((f) => f.id === task.id) || {};
+                  const busyKey = `fm:${agent.id}.${task.id}`;
+                  const pending = pendingSet.has(`model:${agent.id}.${task.id}`);
+                  return el(doc, "td", { style: { minWidth: "220px" } },
+                    renderModelCombobox(doc, {
+                      models: agent.models || fullCatalog,
+                      value: feat.model || "",
+                      emptyLabel: t("modelsInherit"),
+                      disabled: !canWriteAll,
+                      busy: busyKeys.has(busyKey),
+                      permissions: true,
+                      ariaLabel: `${locTask.label} (${agent.id})`,
+                      t,
+                      onSelect: (model) => runAction(busyKey, "feature.model", { agent: agent.id, feature: task.id, model }),
+                    }),
+                    el(doc, "div", { className: "pb-muted", style: { marginTop: "4px" } },
+                      feat.inheritedModel ? t("modelsInherits", { val: feat.inheritedModel }) : t("modelsInherit"),
+                      pending ? el(doc, "span", { className: "pb-pending-chip", text: t("pendingBadge") }) : null,
+                    ),
+                  );
+                }),
+              );
+            })),
           ),
         ),
       )
@@ -1946,7 +1985,7 @@ export function renderSkillsView(doc, ctx) {
         ),
         el(doc, "p", { className: "pb-panel-desc", text: t("skillsDesc") }),
       ),
-      renderBadge(doc, available ? "ready" : "unavailable", lang, `auto-apply: ${sw.mode || "host"}`),
+      renderBadge(doc, available ? "ready" : "unavailable", lang, t("lblAutoApplyBadge", { mode: localizeValueLabel(null, sw.mode || "host", lang, t) })),
     ),
     !available ? el(doc, "div", { className: "pb-banner is-warn", text: t("skillsUnavailable") }) : null,
     el(doc, "div", { className: "pb-toolbar" },
@@ -2032,7 +2071,7 @@ export function renderSkillsView(doc, ctx) {
           ),
           el(doc, "div", { className: "pb-text-sm", text: proposal.description || "" }),
           proposal.benefit ? el(doc, "div", { className: "pb-muted" }, el(doc, "strong", { text: `${t("skillsBenefit")}: ` }), proposal.benefit) : null,
-          el(doc, "div", { className: "pb-muted pb-num", text: `${proposal.category || "workflow"} · ${proposal.memories ?? 0} memories · confidence ${conf} · ${(proposal.discoveredAt || "").slice(0, 10) || "—"}` }),
+          el(doc, "div", { className: "pb-muted pb-num", text: t("lblSkillMeta", { cat: proposal.category || "workflow", memories: proposal.memories ?? 0, conf, date: (proposal.discoveredAt || "").slice(0, 10) || "—" }) }),
           st === "pending_review" && !proposal.bound ? el(doc, "div", { className: "pb-muted", text: t("skillsUnboundNote") }) : null,
           el(doc, "details", { className: "pb-adv-drawer" },
             el(doc, "summary", { text: t("skillsInstructions") }),
@@ -2076,12 +2115,12 @@ export function renderEmbeddingsView(doc, ctx) {
     dimProfiles.length
       ? el(doc, "div", { className: "pb-table-wrap" },
           el(doc, "table", { className: "pb-table" },
-            el(doc, "thead", null, el(doc, "tr", null, ["Provider", "Model", "Dimensions / Presets", "License", "Status"].map((h) => el(doc, "th", { text: h })))),
+            el(doc, "thead", null, el(doc, "tr", null, [t("lblProvider"), t("lblModel"), t("colDimsPresets"), t("colLicense"), t("colStatus")].map((h) => el(doc, "th", { text: h })))),
             el(doc, "tbody", null, dimProfiles.map((p) => el(doc, "tr", null,
               el(doc, "td", null, el(doc, "code", { text: p.provider })),
               el(doc, "td", { text: p.model }),
-              el(doc, "td", { className: "pb-num", text: Array.isArray(p.presets) && p.presets.length ? p.presets.join(" · ") : (p.mode === "probe_required" ? "runtime probe" : "—") }),
-              el(doc, "td", { text: p.license || (p.commercialUse === false ? "Non-commercial" : "—") }),
+              el(doc, "td", { className: "pb-num", text: Array.isArray(p.presets) && p.presets.length ? p.presets.join(" · ") : (p.mode === "probe_required" ? t("lblRuntimeProbe") : "—") }),
+              el(doc, "td", { text: p.license || (p.commercialUse === false ? t("lblNonCommercial") : "—") }),
               el(doc, "td", null, renderBadge(doc, p.current ? "current" : p.mode, lang)),
             ))),
           ),
@@ -2129,17 +2168,20 @@ export function renderEmbeddingsView(doc, ctx) {
       const licenseChecked = state.embLicenseAck.has(familyName);
       const busyKey = `emb.prep:${familyName}`;
 
+      const locEmb = localizeEmbeddingProfile(chosen, lang);
       return el(doc, "article", { className: "pb-card" },
         el(doc, "div", { className: "pb-card-head" },
           el(doc, "div", null,
-            el(doc, "h3", { className: "pb-card-title", text: familyName }),
-            el(doc, "div", { className: "pb-setting-help", text: chosen.description || "" }),
+            el(doc, "h3", { className: "pb-card-title", text: locEmb.familyLabel || familyName }),
+            el(doc, "div", { className: "pb-setting-help", text: locEmb.description }),
           ),
           isCurrent
             ? renderBadge(doc, "current", lang, t("embCurrentTarget"))
             : chosen.recommended
               ? renderBadge(doc, "ready", lang, t("embRecommended"))
-              : null,
+              : chosen.defaultForNewStores
+                ? renderBadge(doc, "info", lang, t("lblDefaultNewStores"))
+                : null,
         ),
         el(doc, "div", { className: "pb-setting-row" },
           el(doc, "span", { className: "pb-muted", text: `${t("embSelectDim")} · ${chosen.license || "Open"}${chosen.sizeMb ? ` · ~${chosen.sizeMb} MB` : ""}` }),
@@ -2301,19 +2343,19 @@ export function renderEmbeddingsView(doc, ctx) {
     ),
     steps.length
       ? el(doc, "ol", { className: "pb-stepper" }, steps.map((step) => el(doc, "li", { className: `pb-step is-${step.state || "pending"}` },
-          el(doc, "span", { className: "pb-step-title", text: step.label || step.id }),
+          el(doc, "span", { className: "pb-step-title", text: localizeReembeddingStep(step, lang) }),
           renderBadge(doc, step.state || "pending", lang),
         )))
       : null,
     migration?.id
       ? el(doc, "article", { className: "pb-card" },
           el(doc, "dl", { className: "pb-dl" },
-            el(doc, "dt", { text: "Migration ID" }), el(doc, "dd", null, el(doc, "code", { text: migration.id })),
-            el(doc, "dt", { text: "State" }), el(doc, "dd", null, renderBadge(doc, migration.state, lang)),
-            el(doc, "dt", { text: "Progress" }), el(doc, "dd", { className: "pb-num", text: `${formatNumber(migration.processed ?? 0, lang)} / ${formatNumber(migration.total ?? 0, lang)}` }),
-            el(doc, "dt", { text: "Target dims" }), el(doc, "dd", { className: "pb-num", text: migration.targetDimensions ?? "—" }),
-            el(doc, "dt", { text: "Target fingerprint" }), el(doc, "dd", null, el(doc, "code", { text: migration.targetFingerprint || "—" })),
-            el(doc, "dt", { text: "Estimate" }), el(doc, "dd", { text: formatBytes(migration.estimatedBytes, lang) }),
+            el(doc, "dt", { text: t("lblMigrationId") }), el(doc, "dd", null, el(doc, "code", { text: migration.id })),
+            el(doc, "dt", { text: t("colState") }), el(doc, "dd", null, renderBadge(doc, migration.state, lang)),
+            el(doc, "dt", { text: t("lblProgress") }), el(doc, "dd", { className: "pb-num", text: `${formatNumber(migration.processed ?? 0, lang)} / ${formatNumber(migration.total ?? 0, lang)}` }),
+            el(doc, "dt", { text: t("lblTargetDims") }), el(doc, "dd", { className: "pb-num", text: migration.targetDimensions ?? "—" }),
+            el(doc, "dt", { text: t("lblTargetFingerprint") }), el(doc, "dd", null, el(doc, "code", { text: migration.targetFingerprint || "—" })),
+            el(doc, "dt", { text: t("lblEstimate") }), el(doc, "dd", { text: formatBytes(migration.estimatedBytes, lang) }),
           ),
           Number(migration.total) > 0 ? renderProgress(doc, migration.processed, migration.total, migState === "completed" ? "is-ok" : "is-warn") : null,
           migration.failureCode
@@ -2439,7 +2481,7 @@ export function renderRemindersView(doc, ctx) {
         : null,
       el(doc, "div", { className: "pb-table-wrap" },
         el(doc, "table", { className: "pb-table" },
-          el(doc, "thead", null, el(doc, "tr", null, ["Model", "Size", "Latency (6 threads)", "License", "Status", "Actions"].map((h) => el(doc, "th", { text: h })))),
+          el(doc, "thead", null, el(doc, "tr", null, [t("lblModel"), t("colSize"), t("colLatency6t"), t("colLicense"), t("colStatus"), t("colActions")].map((h) => el(doc, "th", { text: h })))),
           el(doc, "tbody", null, models.map((m) => {
             const licOk = !m.requiresLicense || Boolean(m.acceptedAt) || state.remLicenseAck.has(m.id);
             const downloadable = writable && rd.supported && !downloadBusy && m.state !== "ready";
@@ -2579,7 +2621,7 @@ export function renderWorkspacesView(doc, ctx) {
           }),
           el(doc, "div", { className: "pb-table-wrap" },
             el(doc, "table", { className: "pb-table" },
-              el(doc, "thead", null, el(doc, "tr", null, ["Agent", "Workspace", "PLUR1BUS", "Revision"].map((h) => el(doc, "th", { text: h })))),
+              el(doc, "thead", null, el(doc, "tr", null, [t("colAgent"), t("colWorkspace"), "PLUR1BUS", t("lblRevision")].map((h) => el(doc, "th", { text: h })))),
               el(doc, "tbody", null, filteredWs.map((o) => el(doc, "tr", null,
                 el(doc, "td", null, el(doc, "code", { text: o.agentId })),
                 el(doc, "td", null, el(doc, "code", { text: o.workspace })),
@@ -2593,7 +2635,7 @@ export function renderWorkspacesView(doc, ctx) {
     effects.length
       ? el(doc, "div", { className: "pb-muted" },
           el(doc, "strong", { text: `${t("wsPausedEffects")}: ` }),
-          ...effects.flatMap((ef, i) => [i ? " · " : null, el(doc, "code", { text: ef })]),
+          ...effects.flatMap((ef, i) => [i ? " · " : null, el(doc, "code", { text: localizePausedHook(ef, lang) })]),
         )
       : null,
   );
@@ -2608,14 +2650,14 @@ export function renderWorkspacesView(doc, ctx) {
     el(doc, "div", { className: "pb-panel-head" },
       el(doc, "div", null,
         el(doc, "h2", { className: "pb-panel-title", text: t("obsTitle") }),
-        el(doc, "p", { className: "pb-panel-desc", text: `${vault.configuredCount ?? (vault.configured ? 1 : 0)} configured · ${vault.candidates ?? 0} detected. ${t("obsPathNote")}` }),
+        el(doc, "p", { className: "pb-panel-desc", text: `${t("lblObsidianCounts", { configured: vault.configuredCount ?? (vault.configured ? 1 : 0), candidates: vault.candidates ?? 0 })} ${t("obsPathNote")}` }),
       ),
       renderBadge(doc, vaultState, lang),
     ),
     cmds.length
       ? el(doc, "div", { className: "pb-table-wrap" },
           el(doc, "table", { className: "pb-table" },
-            el(doc, "thead", null, el(doc, "tr", null, ["Command", "Purpose", ""].map((h) => el(doc, "th", { text: h })))),
+            el(doc, "thead", null, el(doc, "tr", null, [t("colCommand"), t("colPurpose"), ""].map((h) => el(doc, "th", { text: h })))),
             el(doc, "tbody", null, cmds.map((c) => {
               const btn = el(doc, "button", {
                 type: "button",
@@ -2625,7 +2667,7 @@ export function renderWorkspacesView(doc, ctx) {
               });
               return el(doc, "tr", null,
                 el(doc, "td", null, el(doc, "code", { text: c.command || "" })),
-                el(doc, "td", { text: c.purpose || "" }),
+                el(doc, "td", { text: localizeObsidianCommand(c, lang) }),
                 el(doc, "td", null, btn),
               );
             })),
@@ -2657,16 +2699,22 @@ export function renderWorkspacesView(doc, ctx) {
       }
     }
     if (!info) return null;
+    const locCred = localizeCredential(key, label, purpose, lang);
     const rawSource = typeof info.source === "string" && info.source ? info.source : null;
     const badgeKey = rawSource === "host_route" ? "host_route" : (info.status || "missing");
-    const sourceText = rawSource === "host_route" ? "OpenClaw default route"
-      : rawSource === "env_default" ? "environment (default)"
-        : rawSource || (info.status === "not_required" ? "no key needed" : "—");
+    const sourceText = rawSource === "host_route" ? t("srcHostRoute")
+      : rawSource === "env_default" ? t("srcEnvDefault")
+        : rawSource === "plaintext" ? t("srcPlaintext")
+          : rawSource === "env" ? t("srcEnv")
+            : rawSource === "store" ? t("srcStore")
+              : rawSource === "file" ? t("srcFile")
+                : rawSource === "exec" ? t("srcExec")
+                  : rawSource || (info.status === "not_required" ? t("srcNoKeyNeeded") : "—");
     const pathText = rawSource === "env_default" ? `env ${info.path || defPath}` : (info.path || defPath);
     return el(doc, "tr", null,
       el(doc, "th", { scope: "row" },
-        el(doc, "div", { text: label }),
-        el(doc, "div", { className: "pb-setting-help", text: purpose }),
+        el(doc, "div", { text: locCred.label }),
+        el(doc, "div", { className: "pb-setting-help", text: locCred.purpose }),
         el(doc, "code", { text: pathText }),
       ),
       el(doc, "td", null, renderBadge(doc, badgeKey, lang)),
@@ -2690,7 +2738,7 @@ export function renderWorkspacesView(doc, ctx) {
     ),
     el(doc, "div", { className: "pb-table-wrap" },
       el(doc, "table", { className: "pb-table" },
-        el(doc, "thead", null, el(doc, "tr", null, ["Capability", "Status", "Source"].map((h) => el(doc, "th", { text: h })))),
+        el(doc, "thead", null, el(doc, "tr", null, [t("colCapability"), t("colStatus"), t("colSource")].map((h) => el(doc, "th", { text: h })))),
         el(doc, "tbody", null, credRows),
       ),
     ),

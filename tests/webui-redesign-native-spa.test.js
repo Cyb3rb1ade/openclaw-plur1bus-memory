@@ -15,9 +15,22 @@ import {
 } from "../dist/control-ui/jev-key/app.js";
 import { NATIVE_STYLES, STYLE_ELEMENT_ID } from "../dist/control-ui/jev-key/styles.js";
 import { FALLBACK_RERANKER_CHOICES } from "../dist/control-ui/jev-key/views.js";
-import { EMBEDDING_PREPARATION_CATALOG, RERANKER_CHOICES } from "../lib/setup/control-ui-write.js";
-import { describeDashboardSettingsCatalog } from "../lib/dashboard-settings.js";
+import {
+  CAPTURE_CHUNKING_DE,
+  EMBEDDING_FAMILIES_DE,
+  FEATURE_CARDS_DE,
+  GATEWAY_SIGNALS_DE,
+  LLM_TASKS_DE,
+  RERANKER_CHOICES_DE,
+  RPC_RESULTS_DE,
+  SETTINGS_DE,
+  UNITS_DE,
+  VALUE_LABELS_DE,
+} from "../dist/control-ui/jev-key/catalog-de.js";
+import { CAPTURE_CHUNKING_CHOICES, EMBEDDING_PREPARATION_CATALOG, RERANKER_CHOICES } from "../lib/setup/control-ui-write.js";
+import { DASHBOARD_SETTINGS, describeDashboardSettingsCatalog } from "../lib/dashboard-settings.js";
 import { FEATURE_CARD_DEFINITIONS } from "../lib/control-plane-projection.js";
+import { GATEWAY_LOG_SIGNALS } from "../lib/health-watch.js";
 
 const ENTRY_PATH = resolve("dist/control-ui/jev-key/index.js");
 
@@ -1172,8 +1185,8 @@ describe("Native Control UI SPA views, write gating, RPCs & 2026 UX", () => {
   });
 
   it("Phase 3: renders zero-innerHTML createElementNS SVG charts, interactive pipeline/donut/partition clicks, gauges, supersession chart & sortable table", async () => {
-    // 1. Static XSS check: zero innerHTML/outerHTML/insertAdjacentHTML across all native SPA modules
-    for (const file of ["index.js", "app.js", "charts.js", "views.js", "styles.js", "i18n.js"]) {
+    // 1. Static XSS check: zero unsafe HTML sinks across all native SPA modules
+    for (const file of ["index.js", "app.js", "charts.js", "views.js", "styles.js", "i18n.js", "catalog-de.js"]) {
       const src = readFileSync(resolve("dist/control-ui/jev-key", file), "utf8");
       assert.equal(/\b(innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/.test(src), false, `${file} must never use unsafe HTML sinks`);
     }
@@ -1320,6 +1333,109 @@ describe("Native Control UI SPA views, write gating, RPCs & 2026 UX", () => {
       container.querySelector('[data-lang-btn="de"]').click();
       const deTipWrap = container.querySelector(".pb-help-wrap");
       assert.ok(deTipWrap.textContent.includes("Wirkung:"));
+    } finally {
+      handle.dispose();
+    }
+  });
+
+  it("v7.25.1 DE completeness: translates 100% of all 205 settings, 34 feature cards, choices, tasks, signals, and RPC toasts", async () => {
+    // 1. Every single one of all 205 DASHBOARD_SETTINGS has non-empty German label & help
+    assert.ok(DASHBOARD_SETTINGS.length >= 205);
+    const missingSettings = DASHBOARD_SETTINGS
+      .filter((s) => !SETTINGS_DE[s.id]?.label?.trim() || !SETTINGS_DE[s.id]?.help?.trim())
+      .map((s) => s.id);
+    assert.deepEqual(missingSettings, [], `Missing German translations for settings: ${missingSettings.join(", ")}`);
+
+    // 2. Every single one of all 34 FEATURE_CARD_DEFINITIONS has non-empty German label & purpose
+    assert.equal(FEATURE_CARD_DEFINITIONS.length, 34);
+    const missingCards = FEATURE_CARD_DEFINITIONS
+      .filter((c) => !FEATURE_CARDS_DE[c.id]?.label?.trim() || !FEATURE_CARDS_DE[c.id]?.purpose?.trim())
+      .map((c) => c.id);
+    assert.deepEqual(missingCards, [], `Missing German translations for feature cards: ${missingCards.join(", ")}`);
+
+    // 3. Every unit and valueLabel across DASHBOARD_SETTINGS is covered
+    for (const s of DASHBOARD_SETTINGS) {
+      if (s.unit) assert.ok(UNITS_DE[s.unit], `Missing UNITS_DE for "${s.unit}"`);
+      if (s.valueLabels) {
+        for (const [k, v] of Object.entries(s.valueLabels)) {
+          assert.ok(VALUE_LABELS_DE[v] || VALUE_LABELS_DE[k], `Missing VALUE_LABELS_DE for "${k}: ${v}"`);
+        }
+      }
+    }
+
+    // 4. All 4 Capture Chunking choices, 7 Rerankers, 4 Embedding families, 4 Gateway signals & 21 LLM tasks covered
+    for (const c of CAPTURE_CHUNKING_CHOICES) {
+      assert.ok(CAPTURE_CHUNKING_DE[c.id]?.label && CAPTURE_CHUNKING_DE[c.id]?.detail, `Missing CAPTURE_CHUNKING_DE.${c.id}`);
+    }
+    for (const r of RERANKER_CHOICES) {
+      assert.ok(RERANKER_CHOICES_DE[r.id]?.label && RERANKER_CHOICES_DE[r.id]?.detail, `Missing RERANKER_CHOICES_DE.${r.id}`);
+    }
+    for (const fam of new Set(EMBEDDING_PREPARATION_CATALOG.map((e) => e.family))) {
+      assert.ok(EMBEDDING_FAMILIES_DE[fam]?.familyLabel && EMBEDDING_FAMILIES_DE[fam]?.description, `Missing EMBEDDING_FAMILIES_DE.${fam}`);
+    }
+    for (const sig of GATEWAY_LOG_SIGNALS) {
+      assert.ok(GATEWAY_SIGNALS_DE[sig.id], `Missing GATEWAY_SIGNALS_DE.${sig.id}`);
+    }
+    assert.equal(Object.keys(LLM_TASKS_DE).length, 21);
+    for (const code of [
+      "setting_saved", "reranker_switched", "capture_chunking_switched", "jev_key_saved",
+      "chat_model_saved", "compaction_model_saved", "temperament_saved", "feature_model_saved",
+      "embedding_profile_switched", "reembedding_planned", "compaction_started",
+      "skill_approved", "denied_mode", "failed",
+    ]) {
+      assert.ok(RPC_RESULTS_DE[code], `Missing RPC_RESULTS_DE.${code}`);
+    }
+
+    // 5. Desktop sidebar widened to >= 256px so "Übersicht & Gesundheit" never clips beside badges
+    assert.ok(NATIVE_STYLES.includes("grid-template-columns: 258px minmax(0, 1fr)"));
+
+    // 6. Live DE DOM check across Overview, Features (with DE RPC toast), Models, and Workspaces
+    const { doc } = createFakeDom();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const dePayload = buildRichMockPayload({ language: "de" });
+    dePayload.status.healthWatch.gateway.signals = [
+      { id: "agent-db-cleanup", label: "Agent database cleanup failed", count: 1, lastAt: Date.now() - 10_000, state: "failed" },
+    ];
+    const mock = createMockHost({
+      locale: "de-DE",
+      statusPayload: dePayload,
+      onAction: async () => ({ ok: true, code: "setting_saved", message: "English fallback message" }),
+    });
+    const handle = mountPlur1busApp(container, { host: mock.host, props: { tab: "overview" } });
+    try {
+      await flushMicrotasks();
+      assert.ok(container.textContent.includes("Bereinigung der Agent-Datenbank fehlgeschlagen"));
+      assert.ok(container.textContent.includes("Fingerabdruck"));
+
+      // Features view renders German feature card titles/purposes, settings, capture modes, rerankers & DE toast
+      container.querySelector('[data-nav-tab="features"]').click();
+      assert.ok(container.textContent.includes("Entscheidungs-Spur"));
+      assert.ok(container.textContent.includes("Speichert jede abgeschlossene Gesprächsrunde als Erinnerung."));
+      assert.ok(container.textContent.includes("Supersession-Modus"));
+      assert.ok(container.textContent.includes("Lexikalischer Suchzweig"));
+      assert.ok(container.textContent.includes("Automatisch (Jev)"));
+      assert.ok(container.textContent.includes("Lokal BGE"));
+      assert.ok(container.textContent.includes("Eigener HTTP-Reranker"));
+
+      const dtSwitch = container.querySelector('[data-setting-id="feature.decisionTrace"]').querySelector('[role="switch"]');
+      dtSwitch.click();
+      await flushMicrotasks();
+      const toastText = container.querySelector(".pb-toast")?.textContent || "";
+      assert.ok(toastText.includes("In openclaw.json gespeichert"), `Expected German RPC toast, got: ${toastText}`);
+
+      // Models view renders German global default, German LLM tasks, and German temperaments
+      container.querySelector('[data-nav-tab="models"]').click();
+      assert.ok(container.textContent.includes("Standardmodell für alle Agenten"));
+      assert.ok(container.textContent.includes("Merge-Entscheidungen"));
+      assert.ok(container.textContent.includes("Skill-Extraktion"));
+      assert.ok(container.textContent.includes("Alle übrigen Agenten"));
+
+      // Workspaces view renders German credentials & sources
+      container.querySelector('[data-nav-tab="workspaces"]').click();
+      assert.ok(container.textContent.includes("OpenClaw-Standardroute"));
+      assert.ok(container.textContent.includes("Umgebung (Standard)"));
+      assert.ok(container.textContent.includes("kein Schlüssel nötig"));
     } finally {
       handle.dispose();
     }

@@ -10,7 +10,7 @@
  * - Theme-aware across Dark & Light via OpenClaw / `.plur1bus-app` CSS variables.
  */
 
-import { formatBytes, formatNumber } from "./i18n.js";
+import { formatBytes, formatNumber, localizeValueLabel } from "./i18n.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 let sparklineGradSeq = 1;
@@ -161,14 +161,23 @@ export function renderPipelineDiagram(doc, {
     ? "running"
     : vault.configured === true ? "blocked" : cardNodeState(obsidianCard, pendingSet);
 
+  const chunkLabel = chunkMode === "automatisch"
+    ? t("pipeAutoJev")
+    : chunkMode === "geteilt"
+      ? t("pipeChunkParts")
+      : chunkMode === "ganz"
+        ? t("pipeChunkWhole")
+        : t("pipeChunkBoth");
+  const supModeLabel = localizeValueLabel(null, supMode, lang, t);
+
   const nodes = [
     {
       id: "capture",
       x: 16, y: 24, w: 126, h: 66,
       title: t("pipeCapture"),
-      metric: chunkMode === "automatisch" ? "auto (Jev)" : chunkMode,
+      metric: chunkLabel,
       state: cardNodeState(captureCard, pendingSet, ["capture.chunking", "capture.jevKey"]),
-      detail: `${t("pipeCaptureDetail")} · ${chunkMode}`,
+      detail: `${t("pipeCaptureDetail")} · ${chunkLabel}`,
       target: { tab: "features", q: "Capture" },
     },
     {
@@ -202,11 +211,11 @@ export function renderPipelineDiagram(doc, {
       id: "supersession",
       x: 608, y: 24, w: 126, h: 66,
       title: t("pipeSupersession"),
-      metric: `mode: ${supMode}`,
+      metric: t("pipeModePrefix", { mode: supModeLabel.toLowerCase() }),
       state: supState,
       detail: status.supersessionRecall?.total
-        ? `${t("pipeSupersessionDetail")} · ${supMode} · ${Number(status.supersessionRecall.total.avgMs || 0).toFixed(1)} ms avg`
-        : `${t("pipeSupersessionDetail")} · ${supMode}`,
+        ? `${t("pipeSupersessionDetail")} · ${supModeLabel} · ${Number(status.supersessionRecall.total.avgMs || 0).toFixed(1)} ms ${t("colAvg")}`
+        : `${t("pipeSupersessionDetail")} · ${supModeLabel}`,
       target: { tab: "features", q: "supersession" },
     },
     {
@@ -243,7 +252,7 @@ export function renderPipelineDiagram(doc, {
       title: t("pipeSkillMiner"),
       metric: pendingSkills > 0 ? t("pipeSkillsPending", { n: pendingSkills }) : t("pipeSkillsActive", { n: activeSkills }),
       state: pendingSkills > 0 ? "pending" : cardNodeState(skillCard, pendingSet),
-      detail: `${pendingSkills} pending · ${activeSkills} active`,
+      detail: t("pipeSkillsDetail", { pending: pendingSkills, active: activeSkills }),
       target: { tab: "skills" },
     },
     {
@@ -757,7 +766,7 @@ export function renderCapacityGauges(doc, { gc = {}, pressure = null, t, lang = 
       title: t("gaugeProcessRss"),
       pct,
       sub: `${formatBytes(pressure.rssBytes, lang)} / ${formatBytes(pressure.criticalBytes, lang)}`,
-      detail: `RSS ${formatBytes(pressure.rssBytes, lang)} · Heap ${formatBytes(pressure.heapUsedBytes, lang)} · Critical ${formatBytes(pressure.criticalBytes, lang)}`,
+      detail: `RSS ${formatBytes(pressure.rssBytes, lang)} · ${t("lblHeapUsed")} ${formatBytes(pressure.heapUsedBytes, lang)} · ${t("lblCritical")} ${formatBytes(pressure.criticalBytes, lang)}`,
     });
   }
 
@@ -781,7 +790,7 @@ export function renderCapacityGauges(doc, { gc = {}, pressure = null, t, lang = 
       sub: gc.maxMemoryCount
         ? `${formatNumber(ag.cards, lang)} / ${formatNumber(gc.maxMemoryCount, lang)}`
         : (typeof ag.dbSizeMb === "number" ? `${ag.dbSizeMb.toFixed(1)} MB` : formatNumber(ag.cards, lang)),
-      detail: `${ag.id}: ${formatNumber(ag.cards, lang)} ${t("pipeCardsShort")}${typeof ag.dbSizeMb === "number" ? ` · ${ag.dbSizeMb.toFixed(1)} MB` : ""}${ag.archivedLastRun !== null && ag.archivedLastRun !== undefined ? ` · ${ag.archivedLastRun} archived` : ""}`,
+      detail: `${ag.id}: ${formatNumber(ag.cards, lang)} ${t("pipeCardsShort")}${typeof ag.dbSizeMb === "number" ? ` · ${ag.dbSizeMb.toFixed(1)} MB` : ""}${ag.archivedLastRun !== null && ag.archivedLastRun !== undefined ? ` · ${t("gaugeArchivedShort", { n: ag.archivedLastRun })}` : ""}`,
     });
   }
 

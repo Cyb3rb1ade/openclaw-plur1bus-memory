@@ -5,6 +5,28 @@
  * Zero external dependencies; strictly plain browser ESM.
  */
 
+import {
+  CAPTURE_CHUNKING_DE,
+  CREDENTIALS_DE,
+  DEPENDENCIES_DE,
+  EMBEDDING_FAMILIES_DE,
+  FEATURE_CARDS_DE,
+  FEATURE_REASONS_DE,
+  GATEWAY_SIGNALS_DE,
+  LLM_FAILURE_HINTS_DE,
+  LLM_TASKS_DE,
+  OBSIDIAN_COMMANDS_DE,
+  OPS_RUNTIME_DE,
+  PAUSED_HOOKS_DE,
+  REEMBEDDING_STEPS_DE,
+  RERANKER_CHOICES_DE,
+  RPC_RESULTS_DE,
+  SETTINGS_DE,
+  TEMPERAMENTS_DE,
+  UNITS_DE,
+  VALUE_LABELS_DE,
+} from "./catalog-de.js";
+
 const MESSAGES = Object.freeze({
   en: Object.freeze({
     appTitle: "PLUR1BUS",
@@ -389,6 +411,87 @@ const MESSAGES = Object.freeze({
     helpReminders: "Decides whether incoming messages contain reminders using TypeSafe Jev, a local GGUF model, or the built-in time parser.",
     helpPendingBar: "Shows keys where openclaw.json differs from the running plugin snapshot until OpenClaw finishes reloading.",
     helpCredentials: "Shows whether each provider has a reachable API key or uses OpenClaw's host route. Secret values are never projected.",
+    // Table headers, metadata labels & dynamic chrome (EN)
+    lblProvider: "Provider",
+    lblModel: "Model",
+    lblDimensions: "Dimensions",
+    lblFingerprint: "Fingerprint",
+    lblRevision: "Revision",
+    colFeature: "Feature",
+    colAgent: "Agent",
+    colCause: "Cause",
+    colCount: "Count",
+    colLast: "Last",
+    colSignal: "Signal",
+    colState: "State",
+    colCap: "Cap",
+    colUsed: "Used",
+    colDbSize: "DB Size",
+    colActiveAtGc: "Active @ GC",
+    colArchived: "Archived",
+    lblHeapUsed: "Heap used",
+    lblWarning: "Warning",
+    lblCritical: "Critical",
+    lblGate: "Gate",
+    colNamespace: "Namespace",
+    colLookups: "Lookups",
+    colAvg: "Avg",
+    colMax: "Max",
+    colTimeouts: "Timeouts",
+    colMarked: "Marked",
+    colInserted: "Inserted",
+    colCallsPerDay: "Calls/d",
+    colCursorUtc: "Cursor UTC",
+    lblTotal: "Total",
+    lblSessionModel: "session model",
+    lblCustomValues: "Custom values (openclaw.json)",
+    lblChatFallback: "Chat fallback: {val}",
+    lblAgentDefaultTitle: "{agent} — Default (*)",
+    colTask: "Task",
+    colDimsPresets: "Dimensions / Presets",
+    colLicense: "License",
+    colStatus: "Status",
+    lblRuntimeProbe: "runtime probe",
+    lblNonCommercial: "Non-commercial",
+    lblDefaultNewStores: "Default for new stores",
+    lblMigrationId: "Migration ID",
+    lblProgress: "Progress",
+    lblTargetDims: "Target dims",
+    lblTargetFingerprint: "Target fingerprint",
+    lblEstimate: "Estimate",
+    colSize: "Size",
+    colLatency6t: "Latency (6 threads)",
+    colActions: "Actions",
+    colWorkspace: "Workspace",
+    colCommand: "Command",
+    colPurpose: "Purpose",
+    colCapability: "Capability",
+    colSource: "Source",
+    srcHostRoute: "OpenClaw default route",
+    srcEnvDefault: "environment (default)",
+    srcNoKeyNeeded: "no key needed",
+    srcPlaintext: "openclaw.json",
+    srcEnv: "environment",
+    srcStore: "OpenClaw Secrets",
+    srcFile: "secret file",
+    srcExec: "secret command",
+    lblAutoApplyBadge: "auto-apply: {mode}",
+    lblSkillMeta: "{cat} · {memories} memories · confidence {conf} · {date}",
+    lblObsidianCounts: "{configured} configured · {candidates} detected.",
+    lblModePrefix: "mode: {mode}",
+    pipeModePrefix: "mode: {mode}",
+    pipeAutoJev: "auto (Jev)",
+    pipeChunkBoth: "both",
+    pipeChunkParts: "parts only",
+    pipeChunkWhole: "whole",
+    pipeSkillsDetail: "{pending} pending · {active} active",
+    gaugeArchivedShort: "{n} archived",
+    lblSavedToast: "Saved.",
+    lblActionFailedToast: "Action failed.",
+    lblClipboardUnavailable: "Clipboard unavailable",
+    lblModelsTemperamentSub: "Models & Temperament",
+    lblAdvancedTag: "advanced",
+    lblAllOtherAgents: "All other agents",
   }),
   de: Object.freeze({
     appTitle: "PLUR1BUS",
@@ -763,6 +866,87 @@ const MESSAGES = Object.freeze({
     helpReminders: "Prüft eingehende Nachrichten auf Erinnerungen per TypeSafe Jev, lokalem GGUF-Modell oder Zeitparser.",
     helpPendingBar: "Zeigt Schlüssel, bei denen openclaw.json vom laufenden Plugin abweicht, bis der Reload abgeschlossen ist.",
     helpCredentials: "Zeigt nur Vorhandensein und Quelle von Zugangsdaten (oder Host-Route). Geheime Werte werden niemals übertragen.",
+    // Table headers, metadata labels & dynamic chrome (DE)
+    lblProvider: "Anbieter",
+    lblModel: "Modell",
+    lblDimensions: "Dimensionen",
+    lblFingerprint: "Fingerabdruck",
+    lblRevision: "Revision",
+    colFeature: "Funktion",
+    colAgent: "Agent",
+    colCause: "Ursache",
+    colCount: "Anzahl",
+    colLast: "Zuletzt",
+    colSignal: "Signal",
+    colState: "Status",
+    colCap: "Limit",
+    colUsed: "Auslastung",
+    colDbSize: "DB-Größe",
+    colActiveAtGc: "Aktiv bei GC",
+    colArchived: "Archiviert",
+    lblHeapUsed: "Heap belegt",
+    lblWarning: "Warnung",
+    lblCritical: "Kritisch",
+    lblGate: "Schutz",
+    colNamespace: "Namespace",
+    colLookups: "Abfragen",
+    colAvg: "Ø",
+    colMax: "Max",
+    colTimeouts: "Timeouts",
+    colMarked: "Markiert",
+    colInserted: "Eingefügt",
+    colCallsPerDay: "Aufrufe/Tag",
+    colCursorUtc: "Cursor UTC",
+    lblTotal: "Gesamt",
+    lblSessionModel: "Sitzungsmodell",
+    lblCustomValues: "Eigene Werte (openclaw.json)",
+    lblChatFallback: "Chat-Rückfall: {val}",
+    lblAgentDefaultTitle: "{agent} — Standard (*)",
+    colTask: "Aufgabe",
+    colDimsPresets: "Dimensionen / Profile",
+    colLicense: "Lizenz",
+    colStatus: "Status",
+    lblRuntimeProbe: "Laufzeit-Prüfung",
+    lblNonCommercial: "Nicht-kommerziell",
+    lblDefaultNewStores: "Standard für neue Speicher",
+    lblMigrationId: "Migrations-ID",
+    lblProgress: "Fortschritt",
+    lblTargetDims: "Ziel-Dimensionen",
+    lblTargetFingerprint: "Ziel-Fingerabdruck",
+    lblEstimate: "Schätzung",
+    colSize: "Größe",
+    colLatency6t: "Latenz (6 Threads)",
+    colActions: "Aktionen",
+    colWorkspace: "Workspace",
+    colCommand: "Befehl",
+    colPurpose: "Zweck",
+    colCapability: "Funktion",
+    colSource: "Quelle",
+    srcHostRoute: "OpenClaw-Standardroute",
+    srcEnvDefault: "Umgebung (Standard)",
+    srcNoKeyNeeded: "kein Schlüssel nötig",
+    srcPlaintext: "openclaw.json",
+    srcEnv: "Umgebungsvariable",
+    srcStore: "OpenClaw Secrets",
+    srcFile: "Schlüsseldatei",
+    srcExec: "Schlüssel-Befehl",
+    lblAutoApplyBadge: "Auto-Apply: {mode}",
+    lblSkillMeta: "{cat} · {memories} Erinnerungen · Sicherheit {conf} · {date}",
+    lblObsidianCounts: "{configured} eingerichtet · {candidates} erkannt.",
+    lblModePrefix: "Modus: {mode}",
+    pipeModePrefix: "Modus: {mode}",
+    pipeAutoJev: "Automatisch (Jev)",
+    pipeChunkBoth: "Beides",
+    pipeChunkParts: "Nur Teile",
+    pipeChunkWhole: "Ganz",
+    pipeSkillsDetail: "{pending} ausstehend · {active} aktiv",
+    gaugeArchivedShort: "{n} archiviert",
+    lblSavedToast: "Gespeichert.",
+    lblActionFailedToast: "Aktion fehlgeschlagen.",
+    lblClipboardUnavailable: "Zwischenablage nicht verfügbar",
+    lblModelsTemperamentSub: "Modelle & Temperament",
+    lblAdvancedTag: "Erweitert",
+    lblAllOtherAgents: "Alle übrigen Agenten",
   }),
 });
 
@@ -890,4 +1074,199 @@ export function statusLabel(state, lang = "en") {
   };
   const key = map[state];
   return key ? t(key) : String(state || "unknown").replaceAll("_", " ");
+}
+
+/* --------------------------------------------------------------------------
+ * Backend Entity Localization Helpers (EN passthrough / DE full catalog)
+ * -------------------------------------------------------------------------- */
+export function localizeCard(card, lang = "en") {
+  if (!card) return { label: "", purpose: "" };
+  if (normalizeLang(lang) === "de" && Object.hasOwn(FEATURE_CARDS_DE, card.id)) {
+    return FEATURE_CARDS_DE[card.id];
+  }
+  return { label: card.label || card.id || "", purpose: card.purpose || "" };
+}
+
+export function localizeUnit(unit, lang = "en") {
+  if (!unit) return "";
+  if (normalizeLang(lang) === "de" && Object.hasOwn(UNITS_DE, unit)) {
+    return UNITS_DE[unit];
+  }
+  return unit;
+}
+
+export function localizeSetting(setting, lang = "en") {
+  if (!setting) return { label: "", help: "", unit: "" };
+  const rawHelp = setting.help || setting.hint || "";
+  if (normalizeLang(lang) === "de" && Object.hasOwn(SETTINGS_DE, setting.id)) {
+    const entry = SETTINGS_DE[setting.id];
+    return {
+      label: entry.label || setting.label || setting.id,
+      help: entry.help || rawHelp,
+      unit: localizeUnit(setting.unit || "", "de"),
+    };
+  }
+  return {
+    label: setting.label || setting.id || "",
+    help: rawHelp,
+    unit: setting.unit || "",
+  };
+}
+
+export function localizeValueLabel(setting, candidate, lang = "en", t = null) {
+  const translate = typeof t === "function" ? t : createTranslator(lang).t;
+  const isDe = normalizeLang(lang) === "de";
+  const keyStr = String(candidate);
+  if (setting?.valueLabels && Object.hasOwn(setting.valueLabels, keyStr)) {
+    const enLabel = String(setting.valueLabels[keyStr]);
+    if (isDe) {
+      if (Object.hasOwn(VALUE_LABELS_DE, enLabel)) return VALUE_LABELS_DE[enLabel];
+      if (Object.hasOwn(VALUE_LABELS_DE, keyStr)) return VALUE_LABELS_DE[keyStr];
+    }
+    return enLabel;
+  }
+  if (candidate === true) return translate("on");
+  if (candidate === false) return translate("off");
+  if (isDe && Object.hasOwn(VALUE_LABELS_DE, keyStr)) return VALUE_LABELS_DE[keyStr];
+  return keyStr;
+}
+
+export function localizeChunkingChoice(choice, lang = "en") {
+  if (!choice) return { label: "", detail: "" };
+  if (normalizeLang(lang) === "de" && Object.hasOwn(CAPTURE_CHUNKING_DE, choice.id)) {
+    return CAPTURE_CHUNKING_DE[choice.id];
+  }
+  return { label: choice.label || choice.id || "", detail: choice.detail || "" };
+}
+
+export function localizeRerankerChoice(choice, lang = "en") {
+  if (!choice) return { label: "", detail: "" };
+  if (normalizeLang(lang) === "de" && Object.hasOwn(RERANKER_CHOICES_DE, choice.id)) {
+    return RERANKER_CHOICES_DE[choice.id];
+  }
+  return { label: choice.label || choice.id || "", detail: choice.detail || "" };
+}
+
+export function localizeEmbeddingProfile(entry, lang = "en") {
+  if (!entry) return { familyLabel: "", description: "" };
+  if (normalizeLang(lang) === "de") {
+    const fam = EMBEDDING_FAMILIES_DE[entry.family];
+    if (fam) {
+      let desc = fam.description;
+      if (entry.recommended && fam.recommendedSuffix) {
+        desc = `${desc} ${fam.recommendedSuffix.replace("{d}", String(entry.dimensions ?? ""))}`;
+      } else if (entry.defaultForNewStores && fam.defaultSuffix) {
+        desc = `${desc} ${fam.defaultSuffix.replace("{d}", String(entry.dimensions ?? ""))}`;
+      }
+      return { familyLabel: fam.familyLabel, description: desc };
+    }
+  }
+  return {
+    familyLabel: entry.familyLabel || entry.family || "Local Embedding",
+    description: entry.description || "",
+  };
+}
+
+export function localizeLlmTask(task, lang = "en") {
+  if (!task) return { label: "", cardLabel: "" };
+  const isDe = normalizeLang(lang) === "de";
+  const label = isDe && Object.hasOwn(LLM_TASKS_DE, task.id)
+    ? LLM_TASKS_DE[task.id]
+    : (task.label || task.id || "");
+  const cardLabel = isDe && task.card && Object.hasOwn(FEATURE_CARDS_DE, task.card)
+    ? FEATURE_CARDS_DE[task.card].label
+    : (task.card || task.id || "");
+  return { label, cardLabel };
+}
+
+export function localizeTemperamentPreset(preset, lang = "en") {
+  if (!preset) return { label: "", legend: "" };
+  if (normalizeLang(lang) === "de" && Object.hasOwn(TEMPERAMENTS_DE, preset.id)) {
+    return TEMPERAMENTS_DE[preset.id];
+  }
+  return { label: preset.label || preset.id || "", legend: preset.legend || preset.label || "" };
+}
+
+export function localizeCredential(key, fallbackLabel, fallbackPurpose, lang = "en") {
+  if (normalizeLang(lang) === "de" && Object.hasOwn(CREDENTIALS_DE, key)) {
+    return CREDENTIALS_DE[key];
+  }
+  return { label: fallbackLabel, purpose: fallbackPurpose };
+}
+
+export function localizeGatewaySignal(row, lang = "en") {
+  if (!row) return "—";
+  if (normalizeLang(lang) === "de" && row.id && Object.hasOwn(GATEWAY_SIGNALS_DE, row.id)) {
+    return GATEWAY_SIGNALS_DE[row.id];
+  }
+  return row.label || row.id || "—";
+}
+
+export function localizeLlmFailureHint(hint, lang = "en") {
+  const key = typeof hint === "string" && hint ? hint : "unknown";
+  if (normalizeLang(lang) === "de" && Object.hasOwn(LLM_FAILURE_HINTS_DE, key)) {
+    return LLM_FAILURE_HINTS_DE[key];
+  }
+  return key;
+}
+
+export function localizeOpsRuntime(row, lang = "en") {
+  if (!row) return { label: "", unit: "" };
+  if (normalizeLang(lang) === "de") {
+    return {
+      label: Object.hasOwn(OPS_RUNTIME_DE, row.key) ? OPS_RUNTIME_DE[row.key] : (row.label || row.key || ""),
+      unit: localizeUnit(row.unit || "", "de"),
+    };
+  }
+  return { label: row.label || row.key || "", unit: row.unit || "" };
+}
+
+export function localizeObsidianCommand(cmd, lang = "en") {
+  if (!cmd) return "";
+  if (normalizeLang(lang) === "de" && cmd.id && Object.hasOwn(OBSIDIAN_COMMANDS_DE, cmd.id)) {
+    return OBSIDIAN_COMMANDS_DE[cmd.id];
+  }
+  return cmd.purpose || "";
+}
+
+export function localizeReembeddingStep(step, lang = "en") {
+  if (!step) return "";
+  if (normalizeLang(lang) === "de" && step.id && Object.hasOwn(REEMBEDDING_STEPS_DE, step.id)) {
+    return REEMBEDDING_STEPS_DE[step.id];
+  }
+  return step.label || step.id || "";
+}
+
+export function localizeFeatureReason(reason, lang = "en") {
+  if (!reason) return "";
+  if (normalizeLang(lang) === "de" && Object.hasOwn(FEATURE_REASONS_DE, reason)) {
+    return FEATURE_REASONS_DE[reason];
+  }
+  return reason;
+}
+
+export function localizeDependency(dep, lang = "en") {
+  if (!dep) return "";
+  if (normalizeLang(lang) === "de" && Object.hasOwn(DEPENDENCIES_DE, dep)) {
+    return DEPENDENCIES_DE[dep];
+  }
+  return dep;
+}
+
+export function localizePausedHook(hook, lang = "en") {
+  if (!hook) return "";
+  if (normalizeLang(lang) === "de" && Object.hasOwn(PAUSED_HOOKS_DE, hook)) {
+    return PAUSED_HOOKS_DE[hook];
+  }
+  return hook;
+}
+
+export function localizeRpcResult(res, lang = "en") {
+  const { t } = createTranslator(lang);
+  const code = typeof res?.code === "string" ? res.code : "";
+  if (normalizeLang(lang) === "de" && code && Object.hasOwn(RPC_RESULTS_DE, code)) {
+    return RPC_RESULTS_DE[code];
+  }
+  if (typeof res?.message === "string" && res.message) return res.message;
+  return res?.ok === true ? t("lblSavedToast") : (code || t("lblActionFailedToast"));
 }
