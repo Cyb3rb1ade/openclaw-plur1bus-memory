@@ -7,6 +7,16 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.23.5] — 2026-12-08
+
+### Sicherheit
+
+- **`memory_forget` erzwingt Cross-Chat-Vertraulichkeit und trennt Lösch- von Leserechten.** Alle drei Pfade (ID-Auflösung, aktive semantische Suche auf vollständig geladenen Datensätzen und Audit-Recovery gelöschter Karten) prüfen vor Zählung, Ausgabe oder Tombstone neben der Scope-ACL auch die Chat-Herkunft und Vertraulichkeitsrichtlinie (`lib/recall-context.js`). Gruppen-, Kanal-, Fremd-DM- und sitzungslose Aufrufe können fremde Privat-DM-Einträge weder entdecken noch löschen; fremde nicht-vertrauliche Gruppen-Einträge dürfen nur aus einem verifizierten Owner-Direktchat gelöscht werden. Antworten geben nur noch autorisierte IDs ohne Erinnerungs-Klartext zurück; das Lösch-Audit protokolliert den gehashten Principal (`actorPrincipal`) und `chatKind`.
+
+### Korrigiert
+
+- **Skill-Miner Auto-Apply-Kohortenpriorisierung.** Bei aktiviertem `autoApply` bildet der Skill-Miner saubere, unbefleckte Kohorten aus einzeln Auto-Apply-fähigen Belegen (mindestens zwei unabhängige Einträge) und prüft Auto-Apply-fähige Gruppen vor gemischten oder Altbestands-Gruppen, damit das LLM-Budget pro Lauf nicht von Alt-/Gruppen-Clustern ausgehungert wird.
+
 ## [7.23.4] — 2026-12-08
 
 ### Korrigiert
