@@ -81,6 +81,14 @@
           "minimum": 1000,
           "description": "Per-request timeout for remote embedding calls (OpenAI-compatible providers). Unset means 15000 ms; the SDK default of ten minutes let a stalled request block a recall until the worker timeout."
         },
+        "encodingFormat": {
+          "type": "string",
+          "enum": [
+            "float",
+            "base64"
+          ],
+          "description": "Optional OpenAI embedding response encoding format (default float). base64 is opt-in and only used on native OpenAI endpoints."
+        },
         "cleanText": {
           "type": "object",
           "additionalProperties": false,
@@ -93,6 +101,10 @@
             "stripSpeaker": {
               "type": "boolean",
               "description": "Also drop the role prefix (User:/Assistant:) and the speaker right after a voice-transcript envelope (mode clean-v1-nospeaker). Default false when unset, until measured."
+            },
+            "contextual": {
+              "type": "boolean",
+              "description": "Opt-in deterministic contextual header (parent/channel/recent-turn context) prepended only to the embedding text for short replies and split chunks; stored row.text stays verbatim. Default false."
             }
           }
         },
@@ -2034,6 +2046,11 @@
               "default": true,
               "description": "Fill remaining maxInserted recall slots after ERSETZT and WIDERSPRICHT with high-confidence ERGÄNZT counterparts."
             },
+            "includeExplicitStores": {
+              "type": "boolean",
+              "default": false,
+              "description": "Optionally include explicit memory_store updates in the same DM/private scope when scanning for supersession."
+            },
             "backfill": {
               "type": "object",
               "additionalProperties": false,
@@ -2105,6 +2122,10 @@
               "type": "number",
               "minimum": 0,
               "maximum": 1
+            },
+            "germanVariants": {
+              "type": "boolean",
+              "description": "Optional query-side German inflection and hyphen-split variants for long words (>=10 chars) within maxTerms. Default false."
             }
           }
         },
@@ -2131,6 +2152,12 @@
               "minimum": 4000,
               "maximum": 100000
             },
+            "minAnchorScore": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 0.99,
+              "description": "Minimum raw post-rerank anchor score required before widening to protect abstention accuracy on flat low-score distributions. Default 0.50."
+            },
             "minCandidateScore": {
               "type": "number",
               "minimum": 0.05,
@@ -2152,6 +2179,75 @@
               "maximum": 8
             }
           }
+        },
+        "scopeArm": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Optional deterministic scope secondary arm before reranking (default off, no LLM, ACL-filtered).",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "maxScopes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4
+            },
+            "maxCandidates": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 40
+            },
+            "timeoutMs": {
+              "type": "integer",
+              "minimum": 50,
+              "maximum": 3000
+            }
+          }
+        },
+        "neighborExpansion": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Optional post-rerank session neighbor expansion (±1 or ±2 adjacent turns in the same sessionKey, ACL-filtered, default off).",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "window": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2
+            },
+            "maxAnchorRecords": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 20
+            },
+            "maxAddedRecords": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 30
+            },
+            "timeoutMs": {
+              "type": "integer",
+              "minimum": 50,
+              "maximum": 3000
+            }
+          }
+        },
+        "chronologicalGrouping": {
+          "type": "boolean",
+          "description": "Optional chronological ordering within each channel/session scope group in <relevant-memories>. Default false."
+        },
+        "relativeFreshness": {
+          "type": "boolean",
+          "description": "Optional relative scope-recency markers (latest-in-scope vs superseded-by-later-entry-in-context) instead of blanket stale labels for grouped memories. Default false."
+        },
+        "temporalSoftBoost": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 0.08,
+          "description": "Optional capped bi-temporal soft boost (0 to 0.08) for non-hard temporal query ranges. Default 0."
         },
         "mergeTurnParts": {
           "type": "boolean",

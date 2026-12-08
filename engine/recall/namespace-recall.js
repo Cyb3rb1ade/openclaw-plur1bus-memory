@@ -113,6 +113,7 @@ async function runMergedNamespaceRecall(
     : null;
   const adaptiveWidthActive = Boolean(adaptiveWidthConfig?.active);
   const adaptiveWidthOn = adaptiveWidthConfig?.mode === "on";
+  const contextPolicy = baseParams.contextPolicy?.config?.enabled ? baseParams.contextPolicy : null;
   const timerConfig = phaseTimer?.summary?.() || {};
   phaseTimer?.start("namespace-recall");
   const outerElapsedMs = phaseTimer?.elapsedMs?.();
@@ -154,6 +155,8 @@ async function runMergedNamespaceRecall(
         ...baseParams,
         embeddings: routedEmbeddings,
         ...(multiIdentity ? { reranker: null } : {}),
+        // Evaluate adaptiveWidth once on the merged namespace result below (avoid double evaluation).
+        adaptiveWidth: readDbs.length > 1 || contextPolicy || multiIdentity ? null : baseParams.adaptiveWidth,
         dbTable: db.table,
         phaseTimer: childTimer,
         decisionTrace: childTrace,
@@ -219,7 +222,6 @@ async function runMergedNamespaceRecall(
     }
     // 7.21.2 (recall.contextWeighting): Herkunft gewichten braucht Nachrücker,
     // deshalb erst nach der Gewichtung auf topN kappen.
-    const contextPolicy = baseParams.contextPolicy?.config?.enabled ? baseParams.contextPolicy : null;
     const preMergeCap = adaptiveWidthOn
       ? Math.max(100, adaptiveWidthConfig.maxExpandedMemories)
       : (adaptiveWidthActive || (multiIdentity && baseParams.reranker) || contextPolicy ? 100 : baseParams.topN);
@@ -239,7 +241,10 @@ async function runMergedNamespaceRecall(
       const rerankSignal = AbortSignal.any([controller.signal, ...(baseParams.signal ? [baseParams.signal] : [])]);
       try {
         const original = merged.memories;
-        const docs = original.map(({ entry }) => rerankerDocumentText(entry, entry.text, baseParams.rerankerGroupHeader));
+        const docs = original.map(({ entry }) => {
+          const baseText = entry.text || entry.summary || "";
+          return rerankerDocumentText(entry, baseText, baseParams.rerankerGroupHeader, baseParams.summaryMaxWords, baseParams.query);
+        });
         const ranking = await withTimeout(baseParams.reranker.rerank(baseParams.query, docs, original.length, { signal: rerankSignal }), remaining, "multi-identity rerank");
         const used = new Set();
         const ranked = ranking.filter(item => Number.isInteger(item.index) && item.index >= 0 && item.index < original.length && !used.has(item.index) && used.add(item.index)).map(item => original[item.index]);
@@ -264,6 +269,9 @@ async function runMergedNamespaceRecall(
     }
     const baseTopN = baseParams.topN ?? 12;
     const dedupJaccard = Number.isFinite(baseParams.dedupJaccard) ? baseParams.dedupJaccard : 0.78;
+    const singleChildAdaptive = (readDbs.length === 1 && !contextPolicy && !multiIdentity)
+      ? (namespaceResults[0]?.adaptiveWidth ?? null)
+      : null;
     let adaptiveWidthOutcome = null;
     if (adaptiveWidthOn) {
       if (contextPolicy) {
@@ -278,7 +286,7 @@ async function runMergedNamespaceRecall(
         merged.memories = weighted.results;
         merged.contextCounts = weighted.counts;
       }
-      adaptiveWidthOutcome = evaluateAdaptiveRecallWidth(merged.memories, baseTopN, adaptiveWidthConfig);
+      adaptiveWidthOutcome = singleChildAdaptive ?? evaluateAdaptiveRecallWidth(merged.memories, baseTopN, adaptiveWidthConfig);
       const effectiveSlots = Math.max(
         0,
         adaptiveWidthOutcome.effectiveTopN - (baseParams.canonicalOutsideLimit === true ? 0 : merged.canonical.length),
@@ -289,7 +297,7 @@ async function runMergedNamespaceRecall(
       merged.adaptiveWidth = adaptiveWidthOutcome;
     } else {
       if (adaptiveWidthActive) {
-        adaptiveWidthOutcome = evaluateAdaptiveRecallWidth(merged.memories, baseTopN, adaptiveWidthConfig);
+        adaptiveWidthOutcome = singleChildAdaptive ?? evaluateAdaptiveRecallWidth(merged.memories, baseTopN, adaptiveWidthConfig);
         const shadowCap = (multiIdentity && baseParams.reranker) || contextPolicy
           ? 100
           : Math.max(0, baseTopN - (baseParams.canonicalOutsideLimit === true ? 0 : merged.canonical.length));

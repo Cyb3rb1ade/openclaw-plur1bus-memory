@@ -64,6 +64,15 @@ export function neoPreludeBudgetMs(recallTimeoutMs, embedTimeoutMs) {
  *   pool again after its dedupe against the LanceDB block.
  */
 export async function readNeoPrelude({ neoStore, requester, prompt, embeddings, embedTimeoutMs, timeoutSymbol, runNeoGlobalSearch, logger, prelude, embeddingQuery, sessionEcho, neoPromptRecall, deadlineAt = null }) {
+  // Kick off the query embedding BEFORE the synchronous disk scan of neo candidates
+  // so network/IPC latency overlaps with local disk I/O.
+  const embedStartedAt = Date.now();
+  const neoEmbedQuery = typeof embeddingQuery === "string" && embeddingQuery.trim() ? embeddingQuery : prompt;
+  const embedPromise = Promise.resolve().then(() => (
+    typeof embeddings.embedQuery === "function"
+      ? embeddings.embedQuery(neoEmbedQuery, { agentId: requester.requesterAgentId })
+      : embeddings.embed(neoEmbedQuery, { agentId: requester.requesterAgentId })
+  ));
   const windowStartedAt = Date.now();
   // 7.20.10: keine Behavior Cards mehr im Auto-Recall (Lane
   // behavior_cards enthielt nur Überlauf; die Karten haben keinen
@@ -71,16 +80,11 @@ export async function readNeoPrelude({ neoStore, requester, prompt, embeddings, 
   const neoItems = [...neoStore.readCandidates(500, requester)];
   prelude.windowMs = Date.now() - windowStartedAt;
   let queryVector = null;
-  const embedStartedAt = Date.now();
   // 7.21.1: Hat die Frist die Wartezeit gekürzt und läuft das Embedding in
   // diese Frist, ist das Budget erschöpft — auch wenn der Timer eine
   // Millisekunde vor der Frist feuert.
   let cutByDeadline = false;
   try {
-    // 7.20.10: derselbe Einbettungstext wie im LanceDB-Recall
-    // (embeddingQuery), damit der Embedding-Cache trifft.
-    const neoEmbedQuery = typeof embeddingQuery === "string" && embeddingQuery.trim() ? embeddingQuery : prompt;
-    const embedPromise = Promise.resolve(typeof embeddings.embedQuery === "function" ? embeddings.embedQuery(neoEmbedQuery, { agentId: requester.requesterAgentId }) : embeddings.embed(neoEmbedQuery, { agentId: requester.requesterAgentId }));
     let embedTimer = null;
     const waitMs = Number.isFinite(deadlineAt) ? Math.max(0, Math.min(embedTimeoutMs, deadlineAt - Date.now())) : embedTimeoutMs;
     cutByDeadline = Number.isFinite(deadlineAt) && waitMs < embedTimeoutMs;

@@ -277,6 +277,14 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       [afterSchema.properties.reminders, "skipWhenAgentScheduled"],
       [afterSchema.properties.reminders, "ask"],
       [afterSchema.properties.reminders, "learn"],
+      // 7.24.0: opt-in base64 embedding encodingFormat, scopeArm, neighborExpansion,
+      // chronological/relativeFreshness rendering, and capped bi-temporal soft boost.
+      [afterSchema.properties.embedding, "encodingFormat"],
+      [afterSchema.properties.recall, "scopeArm"],
+      [afterSchema.properties.recall, "neighborExpansion"],
+      [afterSchema.properties.recall, "chronologicalGrouping"],
+      [afterSchema.properties.recall, "relativeFreshness"],
+      [afterSchema.properties.recall, "temporalSoftBoost"],
     ]) {
       assert.ok(Object.hasOwn(node.properties, key), key);
       delete node.properties[key];
