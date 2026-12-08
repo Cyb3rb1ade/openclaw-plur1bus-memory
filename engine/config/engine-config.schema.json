@@ -1651,7 +1651,16 @@
             "off"
           ],
           "default": "host",
-          "description": "Apply mined skills through the OpenClaw Skill Workshop without a manual review: \"host\" follows skills.workshop.autonomous.mode (explicit \"auto\" applies reviewed direct-chat evidence; missing, \"propose\", or \"off\" leaves drafts pending), \"on\" applies only reviewed direct-chat evidence, \"off\" always waits for approval in the PLUR1BUS dashboard or /plur1bus skills."
+          "description": "Apply mined skills through the OpenClaw Skill Workshop without a manual review: \"host\" follows plugins.entries[\"skill-workshop\"].config.autonomous.mode (fallback: skills.workshop.autonomous.mode; explicit \"auto\" applies eligible direct-chat evidence; missing, \"propose\", or \"off\" leaves drafts pending), \"on\" applies eligible direct-chat evidence, \"off\" always waits for approval in the PLUR1BUS dashboard or /plur1bus skills."
+        },
+        "autoApplyEvidence": {
+          "type": "string",
+          "enum": [
+            "reviewed",
+            "direct-repeated"
+          ],
+          "default": "reviewed",
+          "description": "Evidence bar required for unattended Skill Miner auto-apply. \"reviewed\" (default, fail-closed) requires corroborated or trusted direct-chat user evidence only. \"direct-repeated\" (explicit single-owner opt-in) additionally allows at least two independent, non-contradictory, untainted direct 1:1 DM user observed memories; group/channel, non-DM, non-user, legacy, or prompt-injection-like rows remain permanently blocked."
         },
         "model": {
           "type": "string",

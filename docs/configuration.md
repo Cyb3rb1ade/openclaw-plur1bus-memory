@@ -1083,7 +1083,8 @@ Workshop.
 
 | Schlüssel | Typ | Default | Wirkung |
 | --- | --- | --- | --- |
-| `skillMiner.autoApply` | `"host" \| "on" \| "off"` | `"host"` | `host` folgt `skills.workshop.autonomous.mode` des Hosts (ungesetzt/unbekannt → fail-closed `propose`; nur explizites `auto` wendet geprüfte Direktchat-Evidenz automatisch an). `on` wendet nur geprüfte Direktchat-Evidenz an, `off` wartet immer auf Freigabe. |
+| `skillMiner.autoApply` | `"host" \| "on" \| "off"` | `"host"` | `host` folgt `plugins.entries["skill-workshop"].config.autonomous.mode` des Hosts (Fallback `skills.workshop.autonomous.mode`; ungesetzt/unbekannt → fail-closed `propose`; nur explizites `auto` wendet zulässige Direktchat-Evidenz automatisch an). `on` wendet zulässige Direktchat-Evidenz an, `off` wartet immer auf Freigabe. |
+| `skillMiner.autoApplyEvidence` | `"reviewed" \| "direct-repeated"` | `"reviewed"` | Evidenzstufe für unbeaufsichtigtes Auto-Apply. `reviewed` (Default, fail-closed) verlangt `corroborated`/`trusted`-Direktchat-Belege. `direct-repeated` (explizites Opt-in) erlaubt zusätzlich mindestens zwei unabhängige, widerspruchsfreie, unbefleckte 1:1-DM-Nutzerbelege (`observed`); Gruppen-, Kanal-, Nicht-DM-, Nicht-Nutzer-, Alt- oder Injection-Belege bleiben immer gesperrt. |
 
 Angewandt wird über denselben Weg wie eine manuelle Freigabe: Workshop-Entwurf
 prüfen, hash-gebunden anwenden, Belegerinnerungen auf `corroborated` heben.

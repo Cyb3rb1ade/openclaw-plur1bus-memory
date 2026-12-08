@@ -284,9 +284,13 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     // 7.21.1: the CRR timeout default moved from 50 to 250 ms.
     assert.equal(afterSchema.properties.conversationReactivationRecall.properties.timeoutMs.default, 250);
     afterSchema.properties.conversationReactivationRecall.properties.timeoutMs.default = 50;
-    // 7.23.2: skillMiner.autoApply documents fail-closed host default and direct-evidence gate.
+    // 7.23.2 + 7.23.4: skillMiner.autoApply documents fail-closed host default and direct-evidence gate,
+    // and skillMiner.autoApplyEvidence defaults fail-closed to "reviewed" with explicit "direct-repeated" opt-in.
     assert.match(afterSchema.properties.skillMiner.properties.autoApply.description, /missing, "propose", or "off" leaves drafts pending/);
     afterSchema.properties.skillMiner.properties.autoApply.description = before.configSchema.properties.skillMiner.properties.autoApply.description;
+    assert.deepStrictEqual(afterSchema.properties.skillMiner.properties.autoApplyEvidence?.enum, ["reviewed", "direct-repeated"]);
+    assert.equal(afterSchema.properties.skillMiner.properties.autoApplyEvidence?.default, "reviewed");
+    delete afterSchema.properties.skillMiner.properties.autoApplyEvidence;
 
     assert.deepStrictEqual(stripAnnotations(afterSchema), stripAnnotations(before.configSchema));
     assert.deepStrictEqual(Object.keys(afterSchema.properties), Object.keys(before.configSchema.properties));

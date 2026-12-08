@@ -113,6 +113,7 @@ export function createInternalJobBodies(ctx) {
     skillActivationDeps,
     skillLedgerDirsFor,
     skillMinerAutoApplyEffective,
+    skillMinerAutoApplyEvidence,
     skillMinerCfg,
     skillMinerEnabled,
     skillMinerLlmCfg,
@@ -529,6 +530,7 @@ export function createInternalJobBodies(ctx) {
                 skillWorkshop: openClawSkillWorkshop,
                 requireSkillWorkshop: openClawSkillWorkshop !== null,
                 autoApply: openClawSkillWorkshop !== null && skillMinerAutoApplyEffective(),
+                autoApplyEvidence: skillMinerAutoApplyEvidence,
                 activateProposal: (proposal) => activateSkillProposal(skillWorkspaceDir, proposal.id, {
                   ...skillActivationDeps(internalAgent, {
                     actor: "plur1bus-skill-miner",
@@ -537,6 +539,7 @@ export function createInternalJobBodies(ctx) {
                     memoryCtx,
                   }),
                   autoApply: true,
+                  autoApplyEvidence: skillMinerAutoApplyEvidence,
                 }),
                 llmCfg: withLlmCallContext(
                   skillMinerLlmCfg,
