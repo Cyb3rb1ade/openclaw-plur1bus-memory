@@ -40,7 +40,7 @@ test("liest genau den Plugin-Teilbaum und meldet Fehler als Zustand, nicht als A
   const ok = readPluginConfigFile({ path: file });
   assert.equal(ok.status, "ok");
   assert.equal(ok.config.autoRecall, false);
-  assert.equal(ok.config.merging.enabled, false, "der Teilbaum ist normalisiert wie der laufende");
+  assert.equal(ok.config.merging.enabled, true, "der Teilbaum ist normalisiert wie der laufende");
   assert.ok(Number.isFinite(ok.mtimeMs));
   assert.doesNotMatch(JSON.stringify({ status: ok.status, mtimeMs: ok.mtimeMs }), /SECRET/);
   assert.equal(readPluginConfigFile({ path: configFile("{kaputt").file }).status, "unreadable");

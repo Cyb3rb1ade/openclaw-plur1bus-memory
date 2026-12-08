@@ -142,6 +142,7 @@ describe("installer feature config policy", () => {
       provider: "openai",
       apiKey: "${OPENAI_API_KEY}",
       model: "text-embedding-3-large",
+      cleanText: { contextual: true },
     });
   });
 
@@ -303,7 +304,7 @@ describe("installer install log planning", () => {
 
     assert.equal(plan.isUpdate, true);
     assert.equal(plan.detectedBy.log, true);
-    assert.equal(plan.newlyActivated.some((feature) => feature.key === "dailyConsolidation"), false);
+    assert.equal(plan.newlyActivated.some((feature) => feature.key === "dailyConsolidation"), true);
     assert.ok(plan.preservedDisabled.some((feature) => feature.key === "reranker"));
     assert.ok(plan.preservedDisabled.some((feature) => feature.key === "temporalContext"));
     assert.equal(plan.after.missing.length, 0);

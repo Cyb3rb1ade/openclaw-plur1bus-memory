@@ -104,8 +104,8 @@ describe("Schema-Default-Typen (Recall)", () => {
 describe("Schema-Default-Typen (Recall Decision Trace)", () => {
   it("recall.decisionTrace ist ein striktes Objekt", () =>
     assertStrictObjectNode("recall.decisionTrace"));
-  it("recall.decisionTrace.enabled ist false", () =>
-    assertBooleanDefault("recall.decisionTrace.enabled", false));
+  it("recall.decisionTrace.enabled ist true", () =>
+    assertBooleanDefault("recall.decisionTrace.enabled", true));
   it("recall.decisionTrace.includeInPrompt ist false", () =>
     assertBooleanDefault("recall.decisionTrace.includeInPrompt", false));
   it("recall.decisionTrace.maxCandidates ist 50", () =>
@@ -179,8 +179,8 @@ describe("Schema-Default-Typen (Semantic Lens)", () => {
 });
 
 describe("Schema-Default-Typen (Conversation Reactivation Recall)", () => {
-  it("conversationReactivationRecall.enabled ist false", () =>
-    assertBooleanDefault("conversationReactivationRecall.enabled", false));
+  it("conversationReactivationRecall.enabled ist true", () =>
+    assertBooleanDefault("conversationReactivationRecall.enabled", true));
   it("conversationReactivationRecall.idleThresholdMinutes ist eine Zahl", () =>
     assertNumberDefault("conversationReactivationRecall.idleThresholdMinutes", 45));
   it("conversationReactivationRecall.cooldownMinutes ist eine Zahl", () =>
@@ -409,22 +409,22 @@ describe("Schema-Default-Typen (Obsidian Bridge Graph Links)", () => {
 });
 
 describe("Schema-Default-Typen (Core Features)", () => {
-  it("reranker.enabled ist default false", () =>
-    assertBooleanDefault("reranker.enabled", false));
-  it("merging.enabled ist default false", () =>
-    assertBooleanDefault("merging.enabled", false));
+  it("reranker.enabled ist default true", () =>
+    assertBooleanDefault("reranker.enabled", true));
+  it("merging.enabled ist default true", () =>
+    assertBooleanDefault("merging.enabled", true));
   it("merging.autoApply ist default false", () =>
     assertBooleanDefault("merging.autoApply", false));
-  it("schicht15.enabled ist default false", () =>
-    assertBooleanDefault("schicht15.enabled", false));
+  it("schicht15.enabled ist default true", () =>
+    assertBooleanDefault("schicht15.enabled", true));
   it("schicht15.maxPromotionsPerRun ist 0", () =>
     assertNumberDefault("schicht15.maxPromotionsPerRun", 0));
-  it("skillMiner.enabled ist default false", () =>
-    assertBooleanDefault("skillMiner.enabled", false));
-  it("dailyConsolidation.enabled ist default false", () =>
-    assertBooleanDefault("dailyConsolidation.enabled", false));
-  it("obsidianBridge.enabled ist default false", () =>
-    assertBooleanDefault("obsidianBridge.enabled", false));
+  it("skillMiner.enabled ist default true", () =>
+    assertBooleanDefault("skillMiner.enabled", true));
+  it("dailyConsolidation.enabled ist default true", () =>
+    assertBooleanDefault("dailyConsolidation.enabled", true));
+  it("obsidianBridge.enabled ist default true", () =>
+    assertBooleanDefault("obsidianBridge.enabled", true));
   it("obsidianBridge.requireVaultPathConfirmation ist default true", () =>
     assertBooleanDefault("obsidianBridge.requireVaultPathConfirmation", true));
   it("obsidianBridge.autoApplyLowRisk ist default false", () =>
@@ -477,10 +477,10 @@ describe("Schema-Default-Typen (Core Features)", () => {
     assertBooleanDefault("obsidianBridge.semanticGraph.writeDerivedEdges", true));
   it("obsidianBridge.soulPatch.promptForLegacyMigration ist default true", () =>
     assertBooleanDefault("obsidianBridge.soulPatch.promptForLegacyMigration", true));
-  it("canonical nested morningReview.enabled ist default false", () =>
-    assertBooleanDefault("obsidianBridge.morningReview.enabled", false));
-  it("canonical nested eveningReview.enabled ist default false", () =>
-    assertBooleanDefault("obsidianBridge.eveningReview.enabled", false));
+  it("canonical nested morningReview.enabled ist default true", () =>
+    assertBooleanDefault("obsidianBridge.morningReview.enabled", true));
+  it("canonical nested eveningReview.enabled ist default true", () =>
+    assertBooleanDefault("obsidianBridge.eveningReview.enabled", true));
   it("legacy review aliases do not materialize competing defaults", () => {
     assert.strictEqual(getDefault("morningReview.enabled"), undefined);
     assert.strictEqual(getDefault("eveningReview.enabled"), undefined);
@@ -493,8 +493,8 @@ describe("Schema-Default-Typen (Emotion)", () => {
   });
   it("emotion.t2.enabled ist true", () =>
     assertBooleanDefault("emotion.t2.enabled", true));
-  it("emotion.t3.enabled ist false", () =>
-    assertBooleanDefault("emotion.t3.enabled", false));
+  it("emotion.t3.enabled ist true", () =>
+    assertBooleanDefault("emotion.t3.enabled", true));
   // v6.9.2: Emotionale-Dynamik-Keys müssen im Schema stehen, sonst lehnt der
   // Gateway-Start jede Config mit diesen Keys ab (additionalProperties: false).
   it("emotion.t3.escalationConfidence ist default 0.85", () =>

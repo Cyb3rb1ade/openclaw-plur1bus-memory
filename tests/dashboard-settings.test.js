@@ -56,9 +56,9 @@ test("Schalter kommen aus den Feature-Definitionen, ohne den Sidecar-Schalter", 
   assert.equal(toggles.some((setting) => setting.id === "feature.autoCapture"), true);
   assert.equal(toggles.length, FEATURE_DEFINITIONS.length - 1, "alle ausser dem Sidecar-Schalter");
   assert.deepEqual([...dashboardSetting("feature.decisionTrace").path], ["recall", "decisionTrace", "enabled"]);
-  assert.equal(dashboardSetting("feature.decisionTrace").defaultValue, false);
+  assert.equal(dashboardSetting("feature.decisionTrace").defaultValue, true);
   assert.deepEqual([...dashboardSetting("feature.semanticCompression").path], ["recall", "semanticCompression", "enabled"]);
-  assert.equal(dashboardSetting("feature.semanticCompression").defaultValue, false);
+  assert.equal(dashboardSetting("feature.semanticCompression").defaultValue, true);
   const nudge = dashboardSetting("feature.reactionNudge");
   assert.equal(nudge.type, "enum");
   assert.deepEqual([...nudge.values], ["auto", true, false]);
@@ -77,7 +77,8 @@ test("liest den laufenden Wert so, wie ihn der Laufzeitpfad auslegt", () => {
   assert.equal(settingValue({ merging: { threshold: 0.5 } }, merging), true);
   assert.equal(settingValue({ reactionNudge: { enabled: false } }, dashboardSetting("feature.reactionNudge")), false);
   assert.equal(settingValue({}, dashboardSetting("feature.reactionNudge")), "auto");
-  assert.equal(settingValue({}, dashboardSetting("feature.conversationReactivationRecall")), false, "bewusst aus");
+  assert.equal(settingValue({}, dashboardSetting("feature.conversationReactivationRecall")), true, "v7.25.1 standardmaessig an");
+  assert.equal(settingValue({ conversationReactivationRecall: { enabled: false } }, dashboardSetting("feature.conversationReactivationRecall")), false);
   assert.equal(settingValue({ gc: { maxMemoryCount: 150000 } }, dashboardSetting("gc.maxMemoryCount")), 150000);
   assert.equal(settingValue({}, dashboardSetting("gc.maxMemoryCount")), null, "kein Wert, keine erfundene Vorgabe");
   assert.equal(settingValue({ llmRouter: { defaultModel: "anthropic/x" } }, dashboardSetting("llmRouter.defaultModel")), "anthropic/x");

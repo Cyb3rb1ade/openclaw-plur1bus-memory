@@ -33,21 +33,28 @@ describe("manifest-derived configuration contract", () => {
     }
   });
 
-  it("materializes safe manifest defaults without implicit Full Experience", () => {
+  it("materializes v7.25.1 all-on manifest defaults behind safety gates", () => {
     const cfg = manifestConfigDefaults();
 
     assert.equal(cfg.autoCapture, true);
     assert.equal(cfg.autoRecall, true);
-    assert.equal(cfg.reranker.enabled, false);
+    assert.equal(cfg.reranker.enabled, true);
     assert.equal(cfg.reranker.timeoutMs, 5000);
-    assert.equal(cfg.merging.enabled, false);
+    assert.equal(cfg.reranker.fallbackOnError, true);
+    assert.equal(cfg.merging.enabled, true);
     assert.equal(cfg.merging.autoApply, false);
-    assert.equal(cfg.skillMiner.enabled, false);
-    assert.equal(cfg.dailyConsolidation.enabled, false);
-    assert.equal(cfg.obsidianBridge.enabled, false);
-    assert.equal(cfg.obsidianBridge.morningReview.enabled, false);
-    assert.equal(cfg.obsidianBridge.eveningReview.enabled, false);
-    assert.equal(cfg.emotion.t3.enabled, false);
+    assert.equal(cfg.skillMiner.enabled, true);
+    assert.equal(cfg.dailyConsolidation.enabled, true);
+    assert.equal(cfg.obsidianBridge.enabled, true);
+    assert.equal(cfg.obsidianBridge.dryRun, true);
+    assert.equal(cfg.obsidianBridge.requireVaultPathConfirmation, true);
+    assert.equal(cfg.obsidianBridge.morningReview.enabled, true);
+    assert.equal(cfg.obsidianBridge.morningReview.status, "pending_setup");
+    assert.equal(cfg.obsidianBridge.eveningReview.enabled, true);
+    assert.equal(cfg.obsidianBridge.eveningReview.status, "pending_setup");
+    assert.equal(cfg.emotion.t3.enabled, true);
+    assert.equal(cfg.emotion.t3.onlyWhenProviderAvailable, true);
+    assert.equal(cfg.dreaming.enabled, false);
     assert.equal(cfg.runtime.recallCacheTtlMs, 120_000);
     assert.equal(cfg.runtime.recallCacheMaxEntries, 128);
   });

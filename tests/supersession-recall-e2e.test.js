@@ -29,7 +29,8 @@ function scenario(mode, {
       ...(crr && { semanticLens: { enabled: false }, conversationReactivationRecall: { enabled: true, timeoutMs: 2000 } }),
       recall: {
         canonicalFirst: false, maxPromptMemories: 1, globalInjectMaxChars: cap,
-        decisionTrace: { enabled: false }, fullTextMaxChars,
+        decisionTrace: { enabled: false }, semanticCompression: { enabled: false },
+        chronologicalGrouping: false, relativeFreshness: false, fullTextMaxChars,
         supersession: { mode, timeoutMs: 2000, maxInserted },
       },
     },

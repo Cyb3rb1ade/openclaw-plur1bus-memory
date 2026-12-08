@@ -17,6 +17,7 @@ import { makeTempDir } from "./helpers/temp-dir.js";
 const config = (baseDbPath) => ({
   baseDbPath,
   embedding: { provider: "local-transformers", local: { dimensions: 384 } },
+  reranker: { enabled: false },
   autoCapture: false, autoRecall: true,
   neo: { enabled: false }, gc: { enabled: false }, obsidianBridge: { enabled: false },
   merging: { enabled: false }, dreaming: { enabled: false }, skillMiner: { enabled: false },

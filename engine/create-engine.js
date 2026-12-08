@@ -336,10 +336,10 @@ export function createEngine(host, config, testOptions = {}) {
 
   // Explicit-profile setup notices: protected receipts are the runtime truth;
   // the safety-gate config bit alone does not mean confirmation is still pending.
-  const applyBlocked = isApplyBlocked(cfg, { vaultConfirmed: obsidianVaultsConfirmed });
+  const applyBlocked = isApplyBlocked(cfg, { vaultConfirmed: obsidianVaultsConfirmed, rawConfig: rawPluginConfig });
   if (applyBlocked.blocked) {
     if (applyBlocked.reason === "pending_setup") {
-      const pending = detectPendingFeatures(cfg, { vaultConfirmed: obsidianVaultsConfirmed });
+      const pending = detectPendingFeatures(cfg, { vaultConfirmed: obsidianVaultsConfirmed, rawConfig: rawPluginConfig });
       for (const p of pending) {
         // A feature the operator explicitly switched on and left unconfigured
         // is worth a warning. One that is merely on by default is not: with

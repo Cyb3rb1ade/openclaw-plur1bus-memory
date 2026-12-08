@@ -204,15 +204,24 @@ describe("feature-profiles", () => {
     assert.strictEqual(cfg.reranker.timeoutMs, 5000, "Recommended safety timeout restored");
   });
 
-  it("manifest defaults remain safe when no explicit profile was selected", () => {
+  it("manifest defaults activate PLUR1BUS features behind safety gates (v7.25.1)", () => {
     const cfg = manifestConfigDefaults();
-    assert.strictEqual(cfg.reranker.enabled, false);
-    assert.strictEqual(cfg.merging.enabled, false);
+    assert.strictEqual(cfg.reranker.enabled, true);
+    assert.strictEqual(cfg.reranker.fallbackOnError, true);
+    assert.strictEqual(cfg.merging.enabled, true);
     assert.strictEqual(cfg.merging.autoApply, false);
-    assert.strictEqual(cfg.skillMiner.enabled, false);
-    assert.strictEqual(cfg.dailyConsolidation.enabled, false);
-    assert.strictEqual(cfg.obsidianBridge.enabled, false);
-    assert.strictEqual(cfg.emotion.t3.enabled, false);
+    assert.strictEqual(cfg.skillMiner.enabled, true);
+    assert.strictEqual(cfg.dailyConsolidation.enabled, true);
+    assert.strictEqual(cfg.obsidianBridge.enabled, true);
+    assert.strictEqual(cfg.obsidianBridge.dryRun, true);
+    assert.strictEqual(cfg.obsidianBridge.requireVaultPathConfirmation, true);
+    assert.strictEqual(cfg.obsidianBridge.morningReview.enabled, true);
+    assert.strictEqual(cfg.obsidianBridge.morningReview.status, "pending_setup");
+    assert.strictEqual(cfg.obsidianBridge.eveningReview.enabled, true);
+    assert.strictEqual(cfg.obsidianBridge.eveningReview.status, "pending_setup");
+    assert.strictEqual(cfg.emotion.t3.enabled, true);
+    assert.strictEqual(cfg.emotion.t3.onlyWhenProviderAvailable, true);
+    assert.strictEqual(cfg.dreaming.enabled, false);
     assert.strictEqual(cfg.runtime.recallCacheTtlMs, 120000);
     assert.strictEqual(cfg.runtime.recallCacheMaxEntries, 128);
   });
@@ -232,7 +241,7 @@ describe("feature-profiles", () => {
     assert.strictEqual(cfg.obsidianBridge.soulPatch.force, false);
   });
 
-  it("applyFullExperiencePolicy delegates to manifest-safe effective config without stripping history", () => {
+  it("applyFullExperiencePolicy delegates to manifest effective config without stripping history", () => {
     const cfg = applyFullExperiencePolicy({
       reranker: { enabled: false },
       runtime: { embeddingCacheEnabled: false, llmResultCacheEnabled: false },
@@ -243,7 +252,8 @@ describe("feature-profiles", () => {
     assert.strictEqual(cfg.runtime.embeddingCacheEnabled, false);
     assert.strictEqual(cfg.runtime.llmResultCacheEnabled, false);
     assert.strictEqual(cfg.temporalContext.enabled, false);
-    assert.strictEqual(cfg.merging.enabled, false);
+    assert.strictEqual(cfg.merging.enabled, true);
+    assert.strictEqual(cfg.merging.autoApply, false);
     assert.strictEqual(cfg.featuresConfirmedAt, "2026-06-03");
   });
 
@@ -253,7 +263,7 @@ describe("feature-profiles", () => {
     const cfg = applyFullExperiencePolicy({
       emotion: { t3: { enabled: false } },
     });
-    assert.strictEqual(cfg.reranker.enabled, false, "reranker stays at its manifest default");
+    assert.strictEqual(cfg.reranker.enabled, true, "reranker stays at its manifest default");
     assert.strictEqual(cfg.emotion.t3.enabled, false, "explicit emotion.t3 opt-out must be preserved");
     // The fail-soft defaults should still be filled in around the opt-out.
     assert.strictEqual(cfg.emotion.t3.fallbackOnError, true);
@@ -264,7 +274,7 @@ describe("feature-profiles", () => {
     const cfg = applyFullExperiencePolicy({
       emotion: { t2: { enabled: false } },
     });
-    assert.strictEqual(cfg.reranker.enabled, false);
+    assert.strictEqual(cfg.reranker.enabled, true);
     assert.strictEqual(cfg.emotion.t2.enabled, false, "explicit emotion.t2 opt-out must be preserved");
   });
 
@@ -272,14 +282,14 @@ describe("feature-profiles", () => {
     const cfg = applyFullExperiencePolicy({
       metaCognition: { enabled: false },
     });
-    assert.strictEqual(cfg.reranker.enabled, false, "reranker stays at its manifest default");
+    assert.strictEqual(cfg.reranker.enabled, true, "reranker stays at its manifest default");
     assert.strictEqual(cfg.metaCognition.enabled, false, "explicit metaCognition opt-out must be preserved");
     // fail-soft defaults still fill in around the opt-out.
     assert.strictEqual(cfg.metaCognition.llmReportMode, "budgeted");
     assert.strictEqual(cfg.metaCognition.fallbackOnError, true);
   });
 
-  it("applyFullExperiencePolicy cannot force implicit Full Experience", () => {
+  it("applyFullExperiencePolicy cannot force implicit Full Experience over explicit opt-outs", () => {
     const cfg = applyFullExperiencePolicy(
       {
         baseDbPath: "/custom-memory",
@@ -292,10 +302,14 @@ describe("feature-profiles", () => {
     assert.strictEqual(cfg.reranker.enabled, false);
     assert.strictEqual(cfg.reranker.timeoutMs, 9999);
     assert.strictEqual(cfg.temporalContext.enabled, false);
-    assert.strictEqual(cfg.skillMiner.enabled, false);
-    assert.strictEqual(cfg.dailyConsolidation.enabled, false);
+    assert.strictEqual(cfg.skillMiner.enabled, true);
+    assert.strictEqual(cfg.dailyConsolidation.enabled, true);
     assert.strictEqual(cfg.baseDbPath, "/custom-memory");
-    assert.deepStrictEqual(cfg.embedding, { provider: "openai", model: "custom-embedding" });
+    assert.deepStrictEqual(cfg.embedding, {
+      provider: "openai",
+      model: "custom-embedding",
+      cleanText: { contextual: true },
+    });
   });
 
   it("explicit Recommended preserves non-feature config and explicit opt-outs", () => {
@@ -317,7 +331,11 @@ describe("feature-profiles", () => {
     const cfg = merged.plugins.entries["memory-lancedb-namespaced"].config;
     assert.strictEqual(cfg.reranker.enabled, false);
     assert.strictEqual(cfg.baseDbPath, "/custom-memory");
-    assert.deepStrictEqual(cfg.embedding, { provider: "local-transformers", local: { dimensions: 384 } });
+    assert.deepStrictEqual(cfg.embedding, {
+      provider: "local-transformers",
+      local: { dimensions: 384 },
+      cleanText: { contextual: true },
+    });
   });
 
   it("repeated Recommended restores mandatory safety gates while preserving feature opt-outs", () => {

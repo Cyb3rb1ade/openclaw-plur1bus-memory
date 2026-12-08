@@ -168,6 +168,7 @@ export function baseConfig(baseDbPath, overrides = {}) {
   return {
     baseDbPath,
     embedding: { provider: "local-transformers", local: { dimensions: VECTOR_DIM } },
+    reranker: { enabled: false },
     autoCapture: false,
     autoRecall: true,
     merging: { enabled: false },
@@ -183,6 +184,8 @@ export function baseConfig(baseDbPath, overrides = {}) {
     emotion: { t3: { enabled: false } },
     dreaming: { enabled: false },
     skillMiner: { enabled: false },
+    dailyConsolidation: { enabled: false },
+    schicht15: { enabled: false },
     runtime: { recallTimeoutMs: 10_000 },
     // The style directive's time-of-day hint reads the hour in this zone; the
     // default (null) is the host's local zone, which made the recorded output
@@ -195,6 +198,11 @@ export function baseConfig(baseDbPath, overrides = {}) {
       canonicalMaxItems: 1,
       maxPromptMemories: 5,
       decisionTrace: { enabled: false, includeInPrompt: false },
+      semanticCompression: { enabled: false },
+      scopeArm: { enabled: false },
+      neighborExpansion: { enabled: false },
+      chronologicalGrouping: false,
+      relativeFreshness: false,
       globalInjectMaxChars: 17_000,
     },
     ...overrides,

@@ -419,9 +419,10 @@ describe("v7.24.0 Track 3 — Lexical, Query-Refiner, Promotion, Latent Defects 
     assert.equal(generalRow.isCandidate, false);
   });
 
-  it("feature-definitions has semanticCompression defaultValue false", () => {
+  it("feature-definitions has semanticCompression canonical path and v7.25.1 defaultValue true", () => {
     const def = FEATURE_DEFINITIONS.find((f) => f.name === "semanticCompression");
-    assert.equal(def?.defaultValue, false);
+    assert.deepEqual([...def.path], ["recall", "semanticCompression", "enabled"]);
+    assert.equal(def?.defaultValue, true);
   });
 
   it("contradiction-detector skips disjoint validity windows and unrelated pairs before LLM", async () => {

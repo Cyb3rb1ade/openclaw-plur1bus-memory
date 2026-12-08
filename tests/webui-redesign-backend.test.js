@@ -15,7 +15,10 @@ import { FEATURE_CARD_DEFINITIONS, buildControlPlaneProjection } from "../lib/co
 import { createChatModelMutator, projectChatModels, projectSubagentModels } from "../lib/chat-model.js";
 import { createCompactionModelMutator, projectCompactionModels } from "../lib/conversation-compaction-model.js";
 import { dashboardAgentIds, projectFeatureModels } from "../lib/featureModels.js";
-import { resolveEffectiveConfig } from "../lib/setup/config-contract.js";
+import { FEATURE_DEFINITIONS } from "../lib/feature-definitions.js";
+import { resolveEmbeddingCleanTextConfig } from "../lib/embedding-text.js";
+import { detectPendingFeatures, recommendedProfile, safeProfile } from "../lib/setup/feature-profiles.js";
+import { manifestConfigDefaults, resolveEffectiveConfig } from "../lib/setup/config-contract.js";
 import {
   EMBEDDING_PREPARATION_CATALOG,
   RERANKER_CHOICES,
@@ -67,30 +70,30 @@ function makeMutateApi(initialConfig = {}, extraDraft = {}) {
 describe("WebUI redesign backend switches & canonical feature fixes", () => {
   it("resolves canonicalFeatureSpec for decisionTrace, semanticCompression, morningReview, eveningReview", () => {
     assert.deepEqual([...canonicalFeatureSpec("decisionTrace").path], ["recall", "decisionTrace", "enabled"]);
-    assert.equal(canonicalFeatureSpec("decisionTrace").defaultValue, false);
+    assert.equal(canonicalFeatureSpec("decisionTrace").defaultValue, true);
     assert.deepEqual([...canonicalFeatureSpec("semanticCompression").path], ["recall", "semanticCompression", "enabled"]);
-    assert.equal(canonicalFeatureSpec("semanticCompression").defaultValue, false);
+    assert.equal(canonicalFeatureSpec("semanticCompression").defaultValue, true);
     assert.deepEqual([...canonicalFeatureSpec("morningReview").path], ["obsidianBridge", "morningReview", "enabled"]);
-    assert.equal(canonicalFeatureSpec("morningReview").defaultValue, false);
+    assert.equal(canonicalFeatureSpec("morningReview").defaultValue, true);
     assert.deepEqual([...canonicalFeatureSpec("eveningReview").path], ["obsidianBridge", "eveningReview", "enabled"]);
-    assert.equal(canonicalFeatureSpec("eveningReview").defaultValue, false);
+    assert.equal(canonicalFeatureSpec("eveningReview").defaultValue, true);
 
     const emptyProjection = buildControlPlaneProjection({ config: resolveEffectiveConfig({}) });
-    assert.equal(emptyProjection.features.decisionTrace.effective, false);
-    assert.equal(emptyProjection.features.semanticCompression.effective, false);
-    assert.equal(emptyProjection.features.morningReview.effective, false);
-    assert.equal(emptyProjection.features.eveningReview.effective, false);
+    assert.equal(emptyProjection.features.decisionTrace.effective, true);
+    assert.equal(emptyProjection.features.semanticCompression.effective, true);
+    assert.equal(emptyProjection.features.morningReview.effective, true);
+    assert.equal(emptyProjection.features.eveningReview.effective, true);
 
-    const enabledProjection = buildControlPlaneProjection({
+    const disabledProjection = buildControlPlaneProjection({
       config: resolveEffectiveConfig({
-        recall: { decisionTrace: { enabled: true }, semanticCompression: { enabled: true } },
-        obsidianBridge: { morningReview: { enabled: true }, eveningReview: { enabled: true } },
+        recall: { decisionTrace: { enabled: false }, semanticCompression: { enabled: false } },
+        obsidianBridge: { morningReview: { enabled: false }, eveningReview: { enabled: false } },
       }),
     });
-    assert.equal(enabledProjection.features.decisionTrace.effective, true);
-    assert.equal(enabledProjection.features.semanticCompression.effective, true);
-    assert.equal(enabledProjection.features.morningReview.effective, true);
-    assert.equal(enabledProjection.features.eveningReview.effective, true);
+    assert.equal(disabledProjection.features.decisionTrace.effective, false);
+    assert.equal(disabledProjection.features.semanticCompression.effective, false);
+    assert.equal(disabledProjection.features.morningReview.effective, false);
+    assert.equal(disabledProjection.features.eveningReview.effective, false);
   });
 
   it("validates every setting in DASHBOARD_SETTINGS & describeDashboardSettingsCatalog against openclaw.plugin.json", () => {
@@ -509,5 +512,90 @@ describe("Reranker full 6 providers, 18 embedding profiles & re-embedding resume
     // Bounds enforcement for float switches
     await assert.rejects(() => mutate({ id: "recall.temporalSoftBoost", value: "0.2" }));
     await assert.rejects(() => mutate({ id: "recall.adaptiveWidth.minAnchorScore", value: "1.1" }));
+  });
+
+  it("v7.25.1 enables all 29 PLUR1BUS features and 5 v7.24.0 switches by default behind safety gates", () => {
+    const defaults = manifestConfigDefaults();
+    const effective = resolveEffectiveConfig({});
+    const projection = buildControlPlaneProjection({
+      config: effective,
+      hooks: { allowConversationAccess: true },
+      capabilities: { skillWorkshop: true, cronDispatch: true, reranker: true },
+    });
+
+    assert.equal(FEATURE_DEFINITIONS.length, 30);
+    for (const def of FEATURE_DEFINITIONS) {
+      if (def.name === "dreamingSidecarCompat") {
+        assert.equal(def.defaultValue, false);
+        assert.equal(projection.features[def.name].effective, false);
+        continue;
+      }
+      assert.equal(def.defaultValue, true, `${def.name} defaultValue`);
+      assert.equal(projection.features[def.name].effective, true, `${def.name} effective`);
+    }
+
+    // Legacy sidecar compat stays off; safety gates remain fail-closed.
+    assert.equal(defaults.dreaming.enabled, false);
+    assert.equal(defaults.merging.autoApply, false);
+    assert.equal(defaults.merging.backupBeforeApply, true);
+    assert.equal(defaults.merging.auditLog, true);
+    assert.equal(defaults.obsidianBridge.dryRun, true);
+    assert.equal(defaults.obsidianBridge.requireVaultPathConfirmation, true);
+    assert.equal(defaults.obsidianBridge.autoApplyLowRisk, false);
+    assert.equal(defaults.obsidianBridge.semanticGraph.proposalOnly, true);
+    assert.equal(defaults.obsidianBridge.semanticGraph.mutateMemory, false);
+    assert.equal(defaults.obsidianBridge.morningReview.status, "pending_setup");
+    assert.equal(defaults.obsidianBridge.eveningReview.status, "pending_setup");
+    assert.equal(defaults.emotion.t3.onlyWhenProviderAvailable, true);
+    assert.equal(defaults.emotion.t3.fallbackOnError, true);
+    assert.equal(defaults.reranker.fallbackOnError, true);
+
+    // 5 v7.24.0 recall & embedding switches default to true in schema, effective config, dashboard catalog, and recommendedProfile.
+    const v7240Defaults = [
+      ["recall.scopeArm.enabled", effective.recall.scopeArm.enabled],
+      ["recall.neighborExpansion.enabled", effective.recall.neighborExpansion.enabled],
+      ["recall.chronologicalGrouping", effective.recall.chronologicalGrouping],
+      ["recall.relativeFreshness", effective.recall.relativeFreshness],
+      ["embedding.cleanText.contextual", effective.embedding.cleanText.contextual],
+    ];
+    for (const [id, val] of v7240Defaults) {
+      assert.equal(val, true, `${id} effective`);
+      assert.equal(dashboardSetting(id).defaultValue, true, `${id} dashboard default`);
+      assert.equal(settingValue({}, dashboardSetting(id)), true, `${id} settingValue({})`);
+    }
+    const rec = recommendedProfile();
+    assert.equal(rec.recall.decisionTrace.enabled, true);
+    assert.equal(rec.recall.semanticCompression.enabled, true);
+    assert.equal(rec.recall.scopeArm.enabled, true);
+    assert.equal(rec.recall.neighborExpansion.enabled, true);
+    assert.equal(rec.recall.chronologicalGrouping, true);
+    assert.equal(rec.recall.relativeFreshness, true);
+    assert.equal(rec.conversationReactivationRecall.enabled, true);
+    assert.equal(rec.embedding.cleanText.contextual, true);
+
+    // safeProfile still explicitly disables mutating/advanced features.
+    const safe = safeProfile();
+    assert.equal(safe.merging.enabled, false);
+    assert.equal(safe.dailyConsolidation.enabled, false);
+    assert.equal(safe.skillMiner.enabled, false);
+    assert.equal(safe.obsidianBridge.enabled, false);
+    assert.equal(safe.obsidianBridge.morningReview.enabled, false);
+    assert.equal(safe.obsidianBridge.eveningReview.enabled, false);
+    assert.equal(safe.reranker.enabled, false);
+    assert.equal(safe.emotion.t3.enabled, false);
+
+    // Explicit cleanText.enabled: false suppresses contextual headers even when contextual defaults to true.
+    assert.deepEqual(
+      resolveEmbeddingCleanTextConfig({ enabled: false, contextual: true }),
+      { enabled: false, stripSpeaker: false },
+    );
+
+    // Pending setup detection does not escalate default-on reviews/bridge to warn unless explicitly enabled.
+    const defaultPending = detectPendingFeatures(effective, { rawConfig: {} });
+    assert.ok(defaultPending.length >= 3);
+    assert.ok(defaultPending.every((p) => p.explicit === false));
+    const explicitPending = detectPendingFeatures(effective, { rawConfig: { obsidianBridge: { enabled: true } } });
+    assert.equal(explicitPending.find((p) => p.feature === "obsidianBridge")?.explicit, true);
+    assert.equal(explicitPending.find((p) => p.feature === "morningReview")?.explicit, false);
   });
 });

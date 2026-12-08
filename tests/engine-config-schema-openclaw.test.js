@@ -299,6 +299,26 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     assert.deepStrictEqual(afterSchema.properties.skillMiner.properties.autoApplyEvidence?.enum, ["reviewed", "direct-repeated"]);
     assert.equal(afterSchema.properties.skillMiner.properties.autoApplyEvidence?.default, "reviewed");
     delete afterSchema.properties.skillMiner.properties.autoApplyEvidence;
+    // 7.25.1: all 12 previously default-false PLUR1BUS features default to true
+    // behind their safety gates; legacy OpenClaw dreaming.enabled stays false.
+    assert.equal(afterSchema.properties.dreaming.properties.enabled.default, false);
+    for (const [node, label] of [
+      [afterSchema.properties.merging.properties.enabled, "merging.enabled"],
+      [afterSchema.properties.dailyConsolidation.properties.enabled, "dailyConsolidation.enabled"],
+      [afterSchema.properties.skillMiner.properties.enabled, "skillMiner.enabled"],
+      [afterSchema.properties.obsidianBridge.properties.enabled, "obsidianBridge.enabled"],
+      [afterSchema.properties.reranker.properties.enabled, "reranker.enabled"],
+      [afterSchema.properties.emotion.properties.t3.properties.enabled, "emotion.t3.enabled"],
+      [afterSchema.properties.schicht15.properties.enabled, "schicht15.enabled"],
+      [afterSchema.properties.recall.properties.decisionTrace.properties.enabled, "recall.decisionTrace.enabled"],
+      [afterSchema.properties.recall.properties.semanticCompression.properties.enabled, "recall.semanticCompression.enabled"],
+      [afterSchema.properties.conversationReactivationRecall.properties.enabled, "conversationReactivationRecall.enabled"],
+      [afterSchema.properties.obsidianBridge.properties.morningReview.properties.enabled, "obsidianBridge.morningReview.enabled"],
+      [afterSchema.properties.obsidianBridge.properties.eveningReview.properties.enabled, "obsidianBridge.eveningReview.enabled"],
+    ]) {
+      assert.equal(node.default, true, `${label} must default to true in v7.25.1`);
+      node.default = false;
+    }
 
     assert.deepStrictEqual(stripAnnotations(afterSchema), stripAnnotations(before.configSchema));
     assert.deepStrictEqual(Object.keys(afterSchema.properties), Object.keys(before.configSchema.properties));

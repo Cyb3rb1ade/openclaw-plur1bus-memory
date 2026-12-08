@@ -346,7 +346,8 @@
               },
               "contextual": {
                 "type": "boolean",
-                "description": "Opt-in deterministic contextual header (parent/channel/recent-turn context) prepended only to the embedding text for short replies and split chunks; stored row.text stays verbatim. Default false."
+                "default": true,
+                "description": "Deterministic contextual header (parent/channel/recent-turn context) prepended only to the embedding text for short replies and split chunks; stored row.text stays verbatim. Default true."
               }
             }
           },
@@ -1440,7 +1441,7 @@
         "properties": {
           "enabled": {
             "type": "boolean",
-            "default": false
+            "default": true
           },
           "provider": {
             "type": "string",
@@ -1572,7 +1573,7 @@
         "properties": {
           "enabled": {
             "type": "boolean",
-            "default": false
+            "default": true
           },
           "threshold": {
             "type": "number",
@@ -1637,7 +1638,7 @@
         "properties": {
           "enabled": {
             "type": "boolean",
-            "default": false
+            "default": true
           },
           "model": {
             "type": "string",
@@ -1853,7 +1854,7 @@
         "properties": {
           "enabled": {
             "type": "boolean",
-            "default": false
+            "default": true
           },
           "cron": {
             "type": "string",
@@ -2093,7 +2094,7 @@
             "properties": {
               "enabled": {
                 "type": "boolean",
-                "default": false
+                "default": true
               },
               "tokenBudget": {
                 "type": "number",
@@ -2143,7 +2144,7 @@
             "properties": {
               "enabled": {
                 "type": "boolean",
-                "default": false
+                "default": true
               },
               "includeInPrompt": {
                 "type": "boolean",
@@ -2431,10 +2432,11 @@
           "scopeArm": {
             "type": "object",
             "additionalProperties": false,
-            "description": "Optional deterministic scope secondary arm before reranking (default off, no LLM, ACL-filtered).",
+            "description": "Deterministic scope secondary arm before reranking (default on, no LLM, ACL-filtered).",
             "properties": {
               "enabled": {
-                "type": "boolean"
+                "type": "boolean",
+                "default": true
               },
               "maxScopes": {
                 "type": "integer",
@@ -2456,10 +2458,11 @@
           "neighborExpansion": {
             "type": "object",
             "additionalProperties": false,
-            "description": "Optional post-rerank session neighbor expansion (±1 or ±2 adjacent turns in the same sessionKey, ACL-filtered, default off).",
+            "description": "Post-rerank session neighbor expansion (±1 or ±2 adjacent turns in the same sessionKey, ACL-filtered, default on).",
             "properties": {
               "enabled": {
-                "type": "boolean"
+                "type": "boolean",
+                "default": true
               },
               "window": {
                 "type": "integer",
@@ -2485,11 +2488,13 @@
           },
           "chronologicalGrouping": {
             "type": "boolean",
-            "description": "Optional chronological ordering within each channel/session scope group in <relevant-memories>. Default false."
+            "default": true,
+            "description": "Chronological ordering within each channel/session scope group in <relevant-memories>. Default true."
           },
           "relativeFreshness": {
             "type": "boolean",
-            "description": "Optional relative scope-recency markers (latest-in-scope vs superseded-by-later-entry-in-context) instead of blanket stale labels for grouped memories. Default false."
+            "default": true,
+            "description": "Relative scope-recency markers (latest-in-scope vs superseded-by-later-entry-in-context) instead of blanket stale labels for grouped memories. Default true."
           },
           "temporalSoftBoost": {
             "type": "number",
@@ -2845,7 +2850,7 @@
         "properties": {
           "enabled": {
             "type": "boolean",
-            "default": false
+            "default": true
           },
           "idleThresholdMinutes": {
             "type": "number",
@@ -2888,7 +2893,7 @@
         "properties": {
           "enabled": {
             "type": "boolean",
-            "default": false
+            "default": true
           },
           "mode": {
             "type": "string",
@@ -2996,7 +3001,7 @@
             "properties": {
               "enabled": {
                 "type": "boolean",
-                "default": false
+                "default": true
               },
               "cron": {
                 "type": "string",
@@ -3052,7 +3057,7 @@
             "properties": {
               "enabled": {
                 "type": "boolean",
-                "default": false
+                "default": true
               },
               "cron": {
                 "type": "string",
@@ -3581,7 +3586,7 @@
         "properties": {
           "enabled": {
             "type": "boolean",
-            "default": false
+            "default": true
           },
           "lancedbOptimize": {
             "type": "object",
@@ -4043,7 +4048,7 @@
             "properties": {
               "enabled": {
                 "type": "boolean",
-                "default": false
+                "default": true
               },
               "model": {
                 "type": "string",
