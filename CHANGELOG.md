@@ -7,6 +7,13 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.23.4] — 2026-12-08
+
+### Korrigiert
+
+- **OpenClaw 2026.12 Skill-Workshop-Kompatibilität.** Der Skill-Miner spricht das aktuelle Entwurfs-Protokoll (`skills.workshop.*`) mit fehlertoleranter Wiederherstellung bestehender Entwürfe und Hash-geschützter Übernahme gegen paralleles Überschreiben an, statt die abgelösten `skills.proposals.*`-Methoden zu erwarten. `skillMiner.autoApply: "host"` liest zuerst `plugins.entries["skill-workshop"].config.autonomous.mode` (mit Fallback auf `skills.workshop.autonomous.mode`) und bleibt bei fehlendem oder unbekanntem Wert fail-closed auf `"propose"`.
+- **Opt-in-Evidenzstufe `skillMiner.autoApplyEvidence`.** Standard bleibt `"reviewed"` (`corroborated`/`trusted`-Direktchat-Belege). Mit explizitem `"direct-repeated"` akzeptiert das unbeaufsichtigte Auto-Apply zusätzlich mindestens zwei unabhängige, widerspruchsfreie, unbefleckte 1:1-DM-Nutzerbelege (`observed`); Gruppen-, Kanal-, Nicht-DM-, Nicht-Nutzer-, Alt- und Injection-Zeilen bleiben gesperrt.
+
 ## [7.23.3] — 2026-12-08
 
 ### Korrigiert
