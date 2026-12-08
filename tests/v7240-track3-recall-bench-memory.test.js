@@ -613,11 +613,13 @@ describe("v7.24.0 Track 3 — Lexical, Query-Refiner, Promotion, Latent Defects 
     const src = readFileSync(join(process.cwd(), "engine/recall/assemble-prompt-context.js"), "utf8");
     // Taste-Gate uses rerankScore with score fallback
     assert.match(src, /relevanceScore: Number\.isFinite\(r\.rerankScore\) \? r\.rerankScore : r\.score/);
-    // semanticCompression opt-in strictly === true, >= 30 word floor, canonical/excerpted exemptions, trace symbol preserved
+    // semanticCompression opt-in strictly === true, >= 30 word floor for realistic budgets, canonical/excerpted exemptions, trace symbol preserved
     assert.match(src, /semanticCompressionCfg\.enabled === true/);
     assert.match(src, /const promptSemanticLensItems = semanticLensItems;/);
-    assert.match(src, /!item\.keepFullText[\s\S]*item\.category !== "canonical"[\s\S]*item\.excerpted !== true[\s\S]*wordCountOf\(item\.display\) >= 30/);
-    assert.match(src, /wordCountOf\(slot\) < 30/);
+    assert.match(src, /!item\.keepFullText[\s\S]*item\.category !== "canonical"[\s\S]*item\.excerpted !== true/);
+    assert.match(src, /if \(!slot\) return \[\];/);
+    assert.match(src, /const minSlotWords = Math\.min\(30, tokenBudget\);/);
+    assert.match(src, /wordCountOf\(slot\) < minSlotWords/);
     assert.match(src, /const existingTrace = getMemoryTrace\(item\);/);
     assert.match(src, /if \(existingTrace\) attachTraceToMemory\(updated, existingTrace\);/);
     // contraCfg strictly === true

@@ -1102,8 +1102,7 @@ export function createPromptContextAssembler(ctx) {
         const wordCountOf = (str) => String(str || "").trim().split(/\s+/).filter(Boolean).length;
         const canCompressItem = (item) => !item.keepFullText
           && item.category !== "canonical"
-          && item.excerpted !== true
-          && wordCountOf(item.display) >= 30;
+          && item.excerpted !== true;
         const compressibleItems = framedItems.filter(canCompressItem);
         if (compressibleItems.length > 0) {
           const tokenBudget = normalizeBoundedRecallInteger(
@@ -1112,6 +1111,7 @@ export function createPromptContextAssembler(ctx) {
             1,
             1000,
           );
+          const minSlotWords = Math.min(30, tokenBudget);
           const compressedSlots = compressMemorySlotsForPrompt(
             compressibleItems.map((item) => ({
               entry: {
@@ -1125,14 +1125,17 @@ export function createPromptContextAssembler(ctx) {
             tokenBudget,
           );
           let compressedIndex = 0;
-          promptItems = framedItems.map((item) => {
-            if (!canCompressItem(item)) return item;
+          promptItems = framedItems.flatMap((item) => {
+            if (!canCompressItem(item)) return [item];
             const slot = compressedSlots[compressedIndex++];
-            if (!slot || wordCountOf(slot) < 30) return item;
+            if (!slot) return [];
+            if (tokenBudget >= 30 && wordCountOf(item.display) >= 30 && wordCountOf(slot) < minSlotWords) {
+              return [item];
+            }
             const existingTrace = getMemoryTrace(item);
             const updated = { ...item, display: slot };
             if (existingTrace) attachTraceToMemory(updated, existingTrace);
-            return updated;
+            return [updated];
           });
         }
       }
