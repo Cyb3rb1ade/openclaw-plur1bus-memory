@@ -185,6 +185,8 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     delete afterSchema.properties.experience;
     // 7.26.1 adds exactly the decisionModel block.
     delete afterSchema.properties.decisionModel;
+    // 7.26.1 also adds recall.decisionFilter.
+    delete afterSchema.properties.recall.properties.decisionFilter;
     delete afterSchema.properties.emotion.properties.jev.properties.agents.additionalProperties;
     afterSchema.properties.emotion.properties.jev.properties.agents.additionalProperties = false;
     // PR-10 adds vector-space routing only; the remaining adapter schema is frozen.

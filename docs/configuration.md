@@ -238,6 +238,13 @@ bisher. Gespeichert, archiviert oder gelöscht wird nichts.
 | `qualityWeighting.staleAssistant` | `boolean` | `true` | 7.21.1: alte Assistenten-Antworten und Floskeln zusätzlich abwerten (siehe unten). |
 | `mergeTurnParts` | `boolean` | `true` | 7.21.1: Einträge desselben Zugs und Sprechers zu einem zusammenlegen; Neo-Einträge, deren Wörter schon in einer gerenderten Erinnerung stehen, fallen aus dem Neo-Block. |
 | `keywordFallback.enabled` | `boolean` | `true` | 7.21.1: Schlüsselwort-/Jüngste-Einträge-Suche, wenn der Anfragevektor nicht rechtzeitig kommt (siehe „Recall-Budget und Rückfall“). |
+| `decisionFilter.mode` | `"off"`/`"shadow"`/`"on"` | `"off"` | 7.26.1: Recall-Filter des Decision-Modells, siehe „Recall-Filter“. `shadow` fragt und protokolliert, entfernt nichts. Die Erlebnis-Stufe schaltet ihn nie ein (Freigabe nach Messung). |
+| `decisionFilter.tool` | `boolean` | `false` | Auch `memory_recall` filtern (sonst nur der automatische Recall). |
+| `decisionFilter.minConfidence` | `number` oder `{typesafe, custom, local}` (0,5–1) | `0.95` | Sicherheit, ab der ein „irrelevant“ zählt; je Route einstellbar. Bei `custom`/`local` müssen auch die Wahrscheinlichkeiten stimmig sein. |
+| `decisionFilter.maxDocChars` | `integer` (50–2000) | `300` | Zeichen je Treffer, die an den Provider gehen. |
+| `decisionFilter.timeoutMs` | `integer` | Route | Obergrenze der Anfrage; senkt nur das Zeitlimit der Route (typesafe 600, custom 1500). |
+| `decisionFilter.reserveMs` | `integer` | `1500` | Zeit, die bis zur weichen Frist des Recalls frei bleibt. |
+| `decisionFilter.localEstimateMs` | `number` | – | Gemessene Dauer des lokalen Modells; ohne sie ruht die lokale Route als zu langsam. |
 | `lexicalArm.mode` | `"off"`/`"shadow"`/`"on"` | `"off"` | Volltext-Arm (BM25) im Auto-Recall, siehe „Volltext-Arm“. `shadow` rechnet und protokolliert nur. |
 | `lexicalArm.topK` | `integer` (1–100) | `30` | Volltext-Treffer, die nach den Toren betrachtet werden. |
 | `lexicalArm.slots` | `integer` (0–100) | `30` | Höchstzahl hinzugefügter Kandidaten (Fusion `slots`), höchstens ein Drittel der Kandidatenliste. |
@@ -461,6 +468,26 @@ Einträge auf 300 Zeichen gekürzt, über alle Lanes nach Score sortiert, mit
 `created-at`/`age` aus `createdAt`.
 
 ---
+
+### Recall-Filter (7.26.1)
+
+`recall.decisionFilter` (Standard aus) fragt am Ende des Recalls das Decision-Modell
+(`decisionModel`, alle Routen), ob einzelne Treffer zur Anfrage offensichtlich nicht passen.
+Er läuft nach Merge, Herkunftsgewichtung, Kappung, Dedup und Zugriffsprüfung, nie im
+Merge-Rerank-Fenster, nicht im Schlüsselwort-Rückfall, nicht in CRR, Semantic Lens oder
+Warm-Recall. Entfernt wird nur bei `irrelevant` mit Sicherheit ≥ 0,95. Geschützt sind die ersten drei
+Treffer, kanonische Treffer und Kernerinnerungen (`neverForget`); mindestens `min(5, n)` Treffer bleiben
+(zuerst fallen die hinteren), und würden mehr als 60 % entfallen, bleibt alles.
+
+Er wartet nie: Er startet nur, wenn die weiche Frist abzüglich `reserveMs` das Zeitlimit der Route
+deckt, die Route nicht zu langsam geschätzt wird (lokale CPU-Modelle ruhen dort sichtbar),
+der Schutzschalter der Route zu ist und ein lokaler Server frei ist. Jeder Fehler lässt alle Treffer stehen.
+Treffertexte (auf `maxDocChars` gekürzt) gehen an den Provider; eine externe Route braucht vorher die
+Bestätigung `acknowledgeDataEgress` für genau diesen Host. Je Lauf entsteht eine Logzeile
+(`decision filter use=recallFilter … outcome=ok|shadow|timeout|breaker-open|skipped:budget|skipped:route-too-slow|egress-blocked`),
+ohne Texte und Schlüssel; Zähler stehen im Speicher, die Zeile „Decision-Modell“ in `/plur1bus state` nennt den Modus.
+Messung: `scripts/compare-recall.mjs --decision-base-url <url> --decision-key-env BENCH_<NAME>` fügt die Variante
+`decision100` hinzu (nur `BENCH_*`-Schlüssel).
 
 ## Deduplizierung
 

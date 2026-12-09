@@ -150,7 +150,7 @@ test("table defaults match the manifest defaults", () => {
   for (const f of EXPERIENCE_FEATURES) {
     const v = f.path.reduce((a, k) => a?.[k], cfg);
     if (v === undefined) continue;
-    assert.equal(v !== false, f.defaultValue, f.id);
+    assert.equal(v !== false && v !== "off", f.defaultValue, f.id);
   }
 });
 

@@ -2254,6 +2254,80 @@
               }
             }
           },
+          "decisionFilter": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "7.26.1: asks the decision model (decisionModel) at the very end of the recall whether single hits are clearly unrelated to the query. Mode off (default) changes nothing; shadow asks and logs but removes nothing; on removes only hits judged irrelevant with at least minConfidence. Never removed: the first 3 hits, canonical hits, core and never-forget memories; at least min(5, n) hits stay; if more than 60 % would go, all stay. Hit texts (cut to maxDocChars) go to the decision provider, so an external provider needs its data-egress acknowledgement. Skipped without waiting when the time budget, the route speed, the breaker or a busy local server say so; every failure keeps all hits. The experience level never switches this on (release after measurement). Defaults: mode off, tool false, minConfidence 0.95, maxDocChars 300, reserveMs 1500.",
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "off",
+                  "shadow",
+                  "on"
+                ],
+                "default": "off"
+              },
+              "tool": {
+                "type": "boolean",
+                "description": "Also filter the memory_recall tool (default false: only the automatic recall)."
+              },
+              "minConfidence": {
+                "description": "Confidence an irrelevant verdict needs: one number, or one number per route (typesafe, custom, local). Default 0.95.",
+                "anyOf": [
+                  {
+                    "type": "number",
+                    "minimum": 0.5,
+                    "maximum": 1
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "typesafe": {
+                        "type": "number",
+                        "minimum": 0.5,
+                        "maximum": 1
+                      },
+                      "custom": {
+                        "type": "number",
+                        "minimum": 0.5,
+                        "maximum": 1
+                      },
+                      "local": {
+                        "type": "number",
+                        "minimum": 0.5,
+                        "maximum": 1
+                      }
+                    }
+                  }
+                ]
+              },
+              "maxDocChars": {
+                "type": "integer",
+                "minimum": 50,
+                "maximum": 2000,
+                "description": "Characters of each hit sent to the provider (default 300)."
+              },
+              "timeoutMs": {
+                "type": "integer",
+                "minimum": 100,
+                "maximum": 10000,
+                "description": "Upper bound of the filter request; only lowers the route's own timeout (typesafe 600, custom 1500)."
+              },
+              "reserveMs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 10000,
+                "description": "Time kept free before the recall's soft deadline (default 1500)."
+              },
+              "localEstimateMs": {
+                "type": "number",
+                "minimum": 0,
+                "description": "Measured latency of the local model for this use; without it the local route rests as too slow."
+              }
+            }
+          },
           "keywordFallback": {
             "type": "object",
             "additionalProperties": false,

@@ -50,6 +50,7 @@ import { emitEngineEvent } from "../events.js";
 import { neoPreludeBudgetMs, readNeoPrelude } from "./neo-prelude.js";
 import { ABORTED, contextBlock, copyRecallResult, recallResult } from "./recall-result.js";
 import { autoRecallParams, autoRecallPolicyOptionsFor } from "./recall-params.js";
+import { decisionFilterFor } from "../../lib/decision-recall-filter.js";
 import { isBackgroundTurn, shouldSkipAutoRecallForInternalTurn } from "../../lib/runtime-scheduler.js";
 import { applyAuthoritativeSupersession, recordRenderedSupersession, resolveSupersessionConfig } from "../../lib/supersession-recall.js";
 import { applySemanticLensToRecall } from "../../lib/semantic-lens-index.js";
@@ -126,6 +127,7 @@ export function createPromptContextAssembler(ctx) {
     replyOutcomeMaxAssistantChars,
     replyOutcomeMaxMemoryIds,
     experienceGate = null,
+    decisionFilter = null,
     reranker,
     resolveCommandLocaleRecall,
     resolveTurnPrincipal = null,
@@ -643,6 +645,9 @@ export function createPromptContextAssembler(ctx) {
       if (rCfg.neighborExpansion) _autoRecallBaseParams.neighborExpansion = rCfg.neighborExpansion;
       if (Number.isFinite(rCfg.temporalSoftBoost)) _autoRecallBaseParams.temporalSoftBoost = rCfg.temporalSoftBoost;
       if (neoEnabled) _autoRecallBaseParams.neoStore = getNeoStore(hookCtx, event);
+      // 7.26.1: Recall-Filter (Standard aus; nie im Warm-Recall, der diesen Pfad nicht setzt).
+      const decisionFilterParams = decisionFilterFor({ recallCfg: rCfg, experienceGate, agentId, runtime: decisionFilter, surface: "auto" });
+      if (decisionFilterParams) _autoRecallBaseParams.decisionFilter = decisionFilterParams;
       const { canonical: canonicalHits, memories: ordered, trace: pipelineTrace, degraded: identityDegraded, fallback: recallFallback, contextCounts: memoryContextCounts, adaptiveWidth: adaptiveWidthResult } = await runMergedNamespaceRecall(
         readDbs,
         _autoRecallBaseParams,

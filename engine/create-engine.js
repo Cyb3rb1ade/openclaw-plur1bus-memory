@@ -61,6 +61,7 @@ import { collectSkillWorkshopProposals } from "../lib/setup/skill-workshop-dashb
 import { pickTone, readSoulToneCached, resolveLocale, t } from "../lib/i18n.js";
 import { livePluginConfig, readLiveConfigValue } from "./config/live-config.js";
 import { createExperienceGate } from "../lib/setup/experience-levels.js";
+import { createDecisionRecallFilter } from "../lib/decision-recall-filter.js";
 import { logUnchosenOnce } from "../lib/setup/experience-onboarding.js";
 import { detectPendingFeatures, isApplyBlocked, reportDormantFeature } from "../lib/setup/feature-profiles.js";
 import { PLUGIN_CONFIG_PATH, resolveEffectiveConfig } from "../lib/setup/config-contract.js";
@@ -758,6 +759,9 @@ export function createEngine(host, config, testOptions = {}) {
   });
   // Bestand ohne Stufe: ein Hinweis im Log, nie ein Schreibzugriff.
   logUnchosenOnce(host.logger, experienceGate);
+  // 7.26.1: Recall-Filter des Decision-Modells (recall.decisionFilter, Standard aus). Der
+  // Decision-Client entsteht erst bei der Registrierung; der Adapter bindet ihn danach.
+  const decisionFilter = createDecisionRecallFilter({ logger: host.logger });
   /**
    * Emotionsbewertung fuer eine neu zu speichernde Erinnerung.
    * @param {string} text
@@ -3380,6 +3384,7 @@ export function createEngine(host, config, testOptions = {}) {
   // memory capability and the skill-proposal listener read (derived with
   // tools/free-identifiers.mjs), plus the Engine surface's own members.
   const internals = {
+    decisionFilter,
     NEO_EMBED_TIMEOUT,
     NEO_HOOK_DRAIN_MARGIN_MS,
     NEO_HOOK_DRAIN_MIN_MS,
@@ -3606,6 +3611,7 @@ export function createEngine(host, config, testOptions = {}) {
     "detectReactionsCapabilityCached",
     "embeddings",
     "emotionalPool",
+    "decisionFilter",
     "experienceGate",
     "jevEmotionRuntime",
     "gcEnabled",
@@ -3750,6 +3756,7 @@ export function createEngine(host, config, testOptions = {}) {
   });
   internals.toolContext ??= viewOf([
     "TTL_MAP",
+    "decisionFilter",
     "experienceGate",
     "adaptiveBudgetCfg",
     "adaptiveWidthCfg",

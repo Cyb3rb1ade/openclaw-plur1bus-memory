@@ -378,15 +378,16 @@ test("custom and off never land in the legacy reminders.decider enum", async () 
   await hooks.get("gateway_stop")();
 });
 
-test("uses that do not follow the decision client yet are shown as a preview", async () => {
+test("the recall filter follows the decision client and shows its mode, not a preview", async () => {
   const { controller } = makeController({ reminders: { decider: "parser" } });
   const plain = controller.snapshot().decision.uses;
   assert.equal(plain.reminder.live, true, "legacy settings are what the reminder detection reads, and the client reads them the same way");
   assert.equal(plain.chunking.live, true);
   assert.equal(plain.emotion.live, true);
-  assert.equal(plain.recallFilter.live, false);
-  assert.match(renderDecisionLine(controller.snapshot().decision, "de"), /Recall-Filter \(Vorschau: /);
-  assert.match(renderDecisionLine(controller.snapshot().decision, "en"), /recall filter \(preview: /);
+  assert.equal(plain.recallFilter.live, true);
+  assert.equal(plain.recallFilter.mode, "off");
+  assert.match(renderDecisionLine(controller.snapshot().decision, "de"), /Recall-Filter aus \(Modus off\)/);
+  assert.match(renderDecisionLine(controller.snapshot().decision, "en"), /recall filter off \(mode off\)/);
   const { controller: other, writer } = makeController({ reminders: {} });
   await other.applyAdmin({ operation: "provider", provider: "off" }, writer);
   assert.equal(other.snapshot().decision.uses.reminder.live, true, "the reminder detection reads decisionModel through the client");
