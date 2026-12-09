@@ -551,7 +551,8 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
             now: requestNow,
             workspaceDir: memoryCtx.workspaceDir,
             workspaceAliases: memoryWorkspaceAliases,
-            llmCfg: mergingEnabled ? withLlmCallContext(
+            // 7.26.0: der Wiki-LLM-Aufruf folgt der Stufe des Agenten (merging).
+            llmCfg: (experienceGate ? experienceGate.enabled(wikiAgentId, "merging", mergingEnabled) : mergingEnabled) ? withLlmCallContext(
               wikiLlmCfg,
               wikiAgentId,
               "wiki",

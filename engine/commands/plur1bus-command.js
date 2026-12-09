@@ -172,6 +172,8 @@ export function createPlur1busCommandRunner(ctx) {
     workspacePolicyGuard,
   } = ctx;
   const experienceGate = ctx.experienceGate ?? null;
+  // 7.26.0: Funktionsschalter je Agent. Ohne Stufe der Wert der Aufrufstelle.
+  const xpFor = (agentId, feature, current) => (experienceGate ? experienceGate.enabled(agentId, feature, current) : current);
 
   if (jobs) {
     const runInternalJob = createInternalJobBodies({ ...ctx });
@@ -609,7 +611,15 @@ export function createPlur1busCommandRunner(ctx) {
             ? "⚠️ Persona-Profil existiert bereits — erst `persona-voice.md` manuell löschen, um neu zu erzeugen."
             : "⚠️ Persona profile already exists — delete `persona-voice.md` manually first to regenerate." };
         }
-        if (!(skillMinerEnabled || mergingEnabled) || !isLlmRouteAvailable(personaVoiceLlmCfg)) {
+        // 7.26.0: wie im Capture-Pfad folgt die Persona-Erzeugung der Stufe des Agenten.
+        const personaLlmAllowed = (xpFor(personaAgentId, "skillMiner", skillMinerEnabled) || xpFor(personaAgentId, "merging", mergingEnabled))
+          && xpFor(personaAgentId, "personaVoice", true);
+        if ((skillMinerEnabled || mergingEnabled) && !personaLlmAllowed) {
+          return { text: de
+            ? "❌ Die Persona-Erzeugung gehört zur Stufe Alive und ist für diesen Agenten nicht aktiv."
+            : "❌ Persona generation belongs to the Alive level and is not active for this agent." };
+        }
+        if (!personaLlmAllowed || !isLlmRouteAvailable(personaVoiceLlmCfg)) {
           return { text: de ? "❌ Kein LLM konfiguriert." : "❌ No LLM configured." };
         }
         const sessionRuntime = commandCtx?.runtimeContext?.llm;
@@ -1249,7 +1259,7 @@ export function createPlur1busCommandRunner(ctx) {
           extraArgs,
           workspaceDir: commandCtx?.workspaceDir,
           callLlm,
-          overlayAuditLlmCfg: mergingEnabled ? withLlmCallContext(
+          overlayAuditLlmCfg: xpFor(auditAgentId, "merging", mergingEnabled) ? withLlmCallContext(
             overlayAuditLlmCfg,
             auditAgentId,
             "overlay-audit-contradiction",

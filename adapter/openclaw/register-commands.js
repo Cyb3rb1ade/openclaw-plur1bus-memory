@@ -1016,6 +1016,10 @@ export function registerChatCommands(ctx) {
     );
   }
 
+  // 7.26.0: der LLM-Zusatzaufruf der Abfrage-Zusammenfassung gehoert zur Funktion
+  // "merging" und folgt der Stufe des Agenten. Ohne Stufe gilt mergingEnabled.
+  const mergingFor = (agentId) => (experienceGate ? experienceGate.enabled(agentId, "merging", mergingEnabled) : mergingEnabled);
+
   const runMemoryCommand = async (commandCtx, suppliedMemoryCtx = null) => {
     try {
       const deniedLen = checkSemanticArgsLength(commandCtx);
@@ -1026,7 +1030,7 @@ export function registerChatCommands(ctx) {
       const { lang, tone } = resolveCommandLocale(commandCtx);
       const input = (commandCtx.args || "").trim();
       const agentId = memoryCtx.agentId;
-      const summarizer = makeQuerySummarizer(mergingEnabled ? recallQueryLlmCfg : null, host.logger, agentId, {
+      const summarizer = makeQuerySummarizer(mergingFor(agentId) ? recallQueryLlmCfg : null, host.logger, agentId, {
         runtimeLlm: commandCtx?.runtimeContext?.llm,
       });
       const normalized = await normalizeCommandInput({ kind: "recall-query", text: input, summarizer, logger: host.logger, lang, tone });
@@ -1067,7 +1071,7 @@ export function registerChatCommands(ctx) {
       const { lang, tone } = resolveCommandLocale(commandCtx);
       const args = (commandCtx.args || "").trim();
       const agentId = memoryCtx.agentId;
-      const summarizer = makeQuerySummarizer(mergingEnabled ? recallQueryLlmCfg : null, host.logger, agentId, {
+      const summarizer = makeQuerySummarizer(mergingFor(agentId) ? recallQueryLlmCfg : null, host.logger, agentId, {
         runtimeLlm: commandCtx?.runtimeContext?.llm,
       });
 
@@ -1130,7 +1134,7 @@ export function registerChatCommands(ctx) {
       const { lang, tone } = resolveCommandLocale(commandCtx);
       const args = (commandCtx.args || "").trim();
       const agentId = memoryCtx.agentId;
-      const summarizer = makeQuerySummarizer(mergingEnabled ? recallQueryLlmCfg : null, host.logger, agentId, {
+      const summarizer = makeQuerySummarizer(mergingFor(agentId) ? recallQueryLlmCfg : null, host.logger, agentId, {
         runtimeLlm: commandCtx?.runtimeContext?.llm,
       });
 
