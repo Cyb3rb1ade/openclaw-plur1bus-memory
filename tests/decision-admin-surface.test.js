@@ -11,6 +11,7 @@ import { createDecisionClient } from "../lib/decision/client.js";
 import { collectStatusData } from "../lib/telegram-commands/status-data.js";
 import { renderStatus } from "../lib/telegram-commands/status.js";
 import { decisionHostHash } from "../lib/decision/url-policy.js";
+import { buildControlPlaneProjection } from "../lib/control-plane-projection.js";
 
 const SECRET = "sk-test-SECRET-VALUE-0123456789";
 const PUBLIC_HOST = "gpu.example.com";
@@ -337,4 +338,67 @@ test("the gateway registers the admin method at operator.admin only and persists
   const stored = draft.plugins.entries[pluginId].config;
   assert.equal(stored.decisionModel.provider, "auto");
   assert.equal(stored.reminders.decider, "parser");
+});
+
+test("custom and off never land in the legacy reminders.decider enum", async () => {
+  // A custom address exists, decisionModel.provider is not set yet.
+  const cfg = { reminders: { decider: "auto" }, decisionModel: { custom: { baseUrl: `https://${PUBLIC_HOST}` } } };
+  const { controller } = makeController(cfg);
+  const patches = [];
+  const writer = async patch => { patches.push(patch); };
+  assert.equal((await controller.apply({ operation: "switch", choice: "custom" }, writer)).ok, true);
+  assert.equal(patches.at(-1).provider, "custom");
+  assert.equal(controller.snapshot().decision.provider, "custom");
+  assert.equal(controller.forCapture().reminders.decider, "auto", "reminders.decider is not touched");
+  assert.equal((await controller.apply({ operation: "switch", choice: "off" }, writer)).ok, true);
+  assert.equal(patches.at(-1).provider, "off");
+  assert.equal(controller.snapshot().decision.route, "off");
+  // The same through the real writer: the stored enum value stays valid.
+  const draft = { plugins: { entries: { "memory-lancedb-namespaced": { config: structuredClone(cfg) } } } };
+  const methods = new Map();
+  const hooks = new Map();
+  let activate;
+  const local = registerLocalDecision({
+    api: {
+      on: (name, handler) => hooks.set(name, handler), registerService: service => { activate = service.start; },
+      registerGatewayMethod: (method, handler) => methods.set(method, handler),
+      runtime: { config: { mutateConfigFile: async request => { request.mutate(draft); } } },
+    },
+    cfg, stateRoot: "/fixture-decision-enum",
+  });
+  local.registerLifecycle();
+  activate();
+  await methods.get("plur1bus.reminderDecision.action")({ params: { operation: "switch", choice: "off" }, respond() {} });
+  const stored = draft.plugins.entries["memory-lancedb-namespaced"].config;
+  assert.equal(stored.decisionModel.provider, "off");
+  assert.equal(stored.reminders.decider, "auto");
+  await hooks.get("gateway_stop")();
+});
+
+test("uses that do not follow the decision client yet are shown as a preview", async () => {
+  const { controller } = makeController({ reminders: { decider: "parser" } });
+  const plain = controller.snapshot().decision.uses;
+  assert.equal(plain.reminder.live, true, "legacy settings are what the reminder detection reads, and the client reads them the same way");
+  assert.equal(plain.chunking.live, false);
+  assert.equal(plain.emotion.live, false);
+  assert.equal(plain.recallFilter.live, false);
+  assert.match(renderDecisionLine(controller.snapshot().decision, "de"), /Aufteilung \(Vorschau: /);
+  assert.match(renderDecisionLine(controller.snapshot().decision, "en"), /chunking \(preview: /);
+  const { controller: other, writer } = makeController({ reminders: {} });
+  await other.applyAdmin({ operation: "provider", provider: "off" }, writer);
+  assert.equal(other.snapshot().decision.uses.reminder.live, false, "decisionModel is not read by the reminder detection yet");
+});
+
+test("the projection carries the decision block without a key, a key name or the raw configuration", async () => {
+  const { controller, writer } = makeController({ reminders: {} });
+  await controller.applyAdmin({ operation: "set-custom", baseUrl: `https://${PUBLIC_HOST}`, apiKeyEnv: "MY_KEY", apiKeyRef: undefined }, writer);
+  await controller.applyAdmin({ operation: "provider", provider: "custom" }, writer);
+  const config = { decisionModel: { provider: "custom", custom: { baseUrl: `https://${PUBLIC_HOST}`, apiKeyEnv: "MY_KEY", apiKeyRef: "vault/decision-key" } } };
+  const projection = buildControlPlaneProjection({ config, reminderDecision: controller.snapshot() });
+  const text = JSON.stringify(projection);
+  assert.equal(projection.reminderDecision.decision.custom.host, PUBLIC_HOST);
+  assert.equal(projection.reminderDecision.decision.route, "custom");
+  for (const forbidden of [SECRET, "MY_KEY", "vault/decision-key", "apiKeyEnv", "apiKeyRef"]) {
+    assert.ok(!text.includes(forbidden), forbidden);
+  }
 });

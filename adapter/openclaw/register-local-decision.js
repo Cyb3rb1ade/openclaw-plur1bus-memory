@@ -156,7 +156,9 @@ export function createReminderDecisionController({
   // one that is written, exactly as before.
   async function change(patch, writeConfig) {
     if (!writeConfig) throw decisionError("config_write_unavailable");
-    const viaProvider = typeof decisionModel?.provider === "string";
+    // "custom" and "off" exist only as providers: the legacy reminders.decider
+    // enum has neither, and a value outside it would change nothing.
+    const viaProvider = typeof decisionModel?.provider === "string" || patch.choice === "custom" || patch.choice === "off";
     const provider = viaProvider ? providerForChoice(patch.choice, Boolean(decisionConfig().custom?.baseUrl)) : undefined;
     await writeConfig(viaProvider ? { ...patch, provider } : patch);
     const local = { ...reminders.local };
@@ -448,6 +450,10 @@ export function registerLocalDecision({ api, cfg, stateRoot, logger, createContr
   return {
     snapshot, apply, applyAdmin,
     forCapture: () => current()?.forCapture(),
+    /** The decision client of the live generation (dormant one before start); for the uses that ask it. */
+    decisionClient: () => (current() ?? dormant).decisionClient(),
+    /** Non-waiting handle on the managed local server, or null while no generation is live. */
+    forRecall: () => current()?.forRecall() ?? null,
     registerLifecycle() {
       lifecycleReady = true;
       api.on?.("gateway_start", activateService, { timeoutMs: 5_000 });
