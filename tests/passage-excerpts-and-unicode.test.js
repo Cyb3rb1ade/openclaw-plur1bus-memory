@@ -10,6 +10,7 @@ import { LocalTransformersEmbeddingProvider } from "../lib/providers/embedding-l
 import { formatRelevantMemoriesContext } from "../lib/relevant-memory-context.js";
 import { sliceUtf16Safe } from "../lib/text-utils.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
+import { stableDirectoryCapabilitiesSupported } from "../lib/directory-capability.js";
 
 const VECTOR_DIM = 384;
 const AGENT_ID = "excerpt-test-agent";
@@ -178,7 +179,9 @@ describe("rank 4+ recall integration (hook + tools)", () => {
     t.mock.method(LocalTransformersEmbeddingProvider.prototype, "embedQuery", async () => topVec);
     t.mock.method(LocalTransformersEmbeddingProvider.prototype, "embedPassage", async () => topVec);
 
-    const db = new MemoryDB(join(baseDbPath, "active", AGENT_ID), VECTOR_DIM);
+    const namedLayout = stableDirectoryCapabilitiesSupported();
+    const dbRoot = namedLayout ? join(baseDbPath, "active") : baseDbPath;
+    const db = new MemoryDB(join(dbRoot, AGENT_ID), VECTOR_DIM);
     for (const [idx, row] of rows.entries()) {
       await db.store({
         ...row,
@@ -220,12 +223,12 @@ describe("rank 4+ recall integration (hook + tools)", () => {
           semanticCompression: { enabled: false },
           decisionTrace: { enabled: false, includeInPrompt: false },
         },
-        namespaces: {
+        ...(namedLayout ? { namespaces: {
           activeWriteNamespace: "active",
           activeRecallNamespaces: ["active"],
           legacyReadOnlyNamespaces: [],
           crossNamespaceRecall: false,
-        },
+        } } : {}),
       },
       logger: { info: noop, warn: noop, error: noop, debug: noop },
       resolvePath(value) { return value; },

@@ -11,7 +11,8 @@ PREVIOUS_UPSTREAM = "7720995f2fb05da5a0a12fb75e2566f3bfe3c527"  # v7.21.10
 UPSTREAM_TAG = "v7.25.4"
 UPSTREAM_HEAD = "2207406f7a2a5df5df4045ea73f3bf561dac38ea"
 SOURCE_PATHS = ("index.js", "adapter/openclaw", "engine", "lib", "scripts", "tests", "test", ".openclaw", "dist/control-ui")
-# Hermes pack exclusions, version assertions and normalized trailing blanks.
+# Hermes pack exclusions, portable validation fixtures, version assertions,
+# and normalized trailing blanks.
 REVIEWED_JS_BLOBS = {
     "scripts/lib/deploy-integrity.mjs": "0edb346a149def20cbfc7ab3418fffe96c56f7d1",
     "tests/db-adapter-timeouts.test.js": "019aa6650d7b272a13d3acdcdde53e2a34532f7b",
@@ -20,6 +21,8 @@ REVIEWED_JS_BLOBS = {
     "lib/reminder-decider.js": "404d7815376d5e37f09edf806f2cfe0d62b7a336",
     "scripts/lib/host-run-keys.mjs": "8a80a5f8dcf3c219d10ad9581a9d1e7393d07209",
     "scripts/lib/memory-backfill.mjs": "98f7162b8a6355c96db3ff41179e3c4ea4c9a2b5",
+    "tests/passage-excerpts-and-unicode.test.js": "5f2d1fa12a27ed737624f478b4f366078650c426",
+    "tests/skill-workshop-2026-12-compat.test.js": "ad5d7831938e893019be655af51cdb462ae6940b",
 }
 
 
