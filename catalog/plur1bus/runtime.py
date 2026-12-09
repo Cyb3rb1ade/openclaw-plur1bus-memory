@@ -47,7 +47,7 @@ from .recall_origins import (
     query_matched_excerpt, recall_text, relative_time_note,
 )
 from .recall_quality import apply_stale_assistant_weighting
-from .scope_arm import find_scope_candidates
+from .scope_arm import find_scope_candidates, reserve_scope_slots
 from .adaptive_width import recall_group, select_recall_width
 from .recall_neighbors import find_recall_neighbors
 from .llm_cache import LlmResultCache
@@ -1615,9 +1615,7 @@ class Plur1busRuntime:
             )
             if scope_candidates:
                 if lexical_applied:
-                    slots = min(3, len(rows) // 3, len(scope_candidates))
-                    if slots:
-                        rows = rows[:-slots] + scope_candidates[:slots]
+                    rows = reserve_scope_slots(rows, scope_candidates)
                 else:
                     rows.extend(scope_candidates)
         if not use_fallback:

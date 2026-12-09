@@ -37,3 +37,14 @@ def test_scope_arm_does_not_read_after_the_recall_deadline():
             [{"id": "seed", "sessionId": "active", "_namespace": "main"}],
             {"enabled": True}, executor, unexpected, lambda _row: True, time.monotonic() - 0.1,
         )
+
+
+def test_reserved_scope_slots_do_not_displace_lexical_and_canonical_results():
+    from plur1bus_hermes.scope_arm import reserve_scope_slots
+
+    rows = [{"id": name} for name in ("best", "second", "replaceable")]
+    rows += [{"id": "lexical", "_retrievalArm": "lexical"},
+             {"id": "canonical", "category": "canonical"}]
+    assert [row["id"] for row in reserve_scope_slots(rows, [{"id": "scope"}])] == [
+        "best", "second", "lexical", "canonical", "scope",
+    ]

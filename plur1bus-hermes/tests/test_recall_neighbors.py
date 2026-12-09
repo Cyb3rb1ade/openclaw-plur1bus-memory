@@ -31,3 +31,21 @@ def test_bundled_neighbors_pass_through_scope_gate_and_omit_truncated_reads():
         assert calls[0][:2] == ("private", "thread")
         assert len(calls[0][2]) == 2
         assert find(lambda *args: candidates * args[-1]) == []
+
+
+def test_conversation_index_maintenance_targets_only_missing_indexes(tmp_path):
+    import lancedb
+    from lancedb.index import BTree
+
+    from plur1bus_hermes.fts_index_maintenance import (
+        _ensure_conversation_indexes, conversation_indexes_enabled,
+    )
+
+    assert not conversation_indexes_enabled({"recall": {"neighborExpansion": {"enabled": "true"}}})
+    assert conversation_indexes_enabled({"recall": {"scopeArm": {"enabled": True}}})
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("memories", [{"sessionId": "thread", "createdAt": "2026-12-09", "content": "text"}])
+    table.create_index("sessionId", config=BTree(), name="existing_session_index")
+    assert _ensure_conversation_indexes(table) == {"status": "built", "columns": ["createdAt"]}
+    assert _ensure_conversation_indexes(table) == {"status": "no-changes", "columns": []}
+    assert {index.name for index in table.list_indices()} == {"existing_session_index", "plur1bus_createdAt_btree"}

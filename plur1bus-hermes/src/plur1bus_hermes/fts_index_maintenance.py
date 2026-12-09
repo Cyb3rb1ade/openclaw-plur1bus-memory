@@ -1,4 +1,4 @@
-"""Maintain the native FTS index of an opted-in Hermes writer table."""
+"""Maintain retrieval indexes on a certified Hermes writer table."""
 
 from __future__ import annotations
 
@@ -88,6 +88,44 @@ def maintain_lexical_fts_index(runtime, *, apply: bool = True, connect=None, wri
     """Check or build one existing index under the same leases as ordinary writes."""
     if not lexical_fts_enabled(runtime.config):
         return {"status": "skipped", "reason": "disabled"}
+    return _maintain_writer_indexes(
+        runtime, lambda table: _maintain_table(table, apply=apply), apply, connect, writer_wait_seconds,
+        failure_reason="fts-index-unavailable",
+    )
+
+
+def conversation_indexes_enabled(config: Mapping) -> bool:
+    """Only maintain targeted-read indexes when their recall paths are enabled."""
+    recall = config.get("recall")
+    return isinstance(recall, Mapping) and any(
+        isinstance(recall.get(arm), Mapping) and recall[arm].get("enabled") is True
+        for arm in ("scopeArm", "neighborExpansion")
+    )
+
+
+def _ensure_conversation_indexes(table):
+    from lancedb.index import BTree
+
+    existing = {column for index in table.list_indices()
+                if str(getattr(index, "index_type", "")).casefold() == "btree"
+                for column in index.columns}
+    built = []
+    for column in ("sessionId", "createdAt"):
+        if column in table.schema.names and column not in existing:
+            table.create_index(column, config=BTree(), name=f"plur1bus_{column}_btree", replace=False)
+            built.append(column)
+    return {"status": "built" if built else "no-changes", "columns": built}
+
+
+def maintain_conversation_indexes(runtime, *, connect=None, writer_wait_seconds: float = 1.0) -> dict:
+    """Build missing BTree indexes outside recall without evicting valid indexes."""
+    if not conversation_indexes_enabled(runtime.config):
+        return {"status": "skipped", "reason": "disabled"}
+    return _maintain_writer_indexes(runtime, _ensure_conversation_indexes, True, connect, writer_wait_seconds)
+
+
+def _maintain_writer_indexes(runtime, maintain, apply, connect, writer_wait_seconds,
+                             *, failure_reason="retrieval-index-unavailable"):
     if runtime.scope_binding.scope_type != "agent-private":
         return {"status": "skipped", "reason": "agent-private-only"}
     try:
@@ -100,14 +138,13 @@ def maintain_lexical_fts_index(runtime, *, apply: bool = True, connect=None, wri
                 leases.callback(acquire_runtime_lease(data_dir).close)
                 leases.enter_context(writer_lock(data_dir, timeout=writer_wait_seconds))
                 if _existing_writer_path(runtime) != path:
-                    raise ValueError("lexical FTS writer table changed")
-            table = _connect(path, connect).open_table("memories")
-            return _maintain_table(table, apply=apply)
+                    raise ValueError("retrieval index writer table changed")
+            return maintain(_connect(path, connect).open_table("memories"))
     except WriterLockTimeout:
         return {"status": "skipped", "reason": "writer-busy"}
     except Exception as error:
-        _LOG.warning("Lexical FTS index maintenance failed (%s)", type(error).__name__)
-        return {"status": "failed", "reason": "fts-index-unavailable"}
+        _LOG.warning("Retrieval index maintenance failed (%s)", type(error).__name__)
+        return {"status": "failed", "reason": failure_reason}
 
 
 def _profile_owned_data_dir(runtime):

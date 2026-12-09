@@ -62,3 +62,17 @@ def find_scope_candidates(rows, config, executor, search, allowed, deadline):
     except Exception as error:
         LOGGER.debug("same-conversation recall unavailable (%s)", type(error).__name__)
         return []
+
+
+
+def reserve_scope_slots(rows, candidates):
+    """Use spare rerank slots without displacing lexical or canonical evidence."""
+    count = min(3, len(rows) // 3, len(candidates))
+    removable = [index for index in reversed(range(len(rows)))
+                 if rows[index].get("_retrievalArm") != "lexical"
+                 and rows[index].get("category") != "canonical"
+                 and rows[index].get("type") != "canonical"]
+    if not count or not removable:
+        return rows
+    removed = set(removable[:count])
+    return [row for index, row in enumerate(rows) if index not in removed] + candidates[:len(removed)]

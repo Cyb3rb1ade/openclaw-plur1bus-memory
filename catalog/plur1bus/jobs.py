@@ -13,7 +13,9 @@ from typing import Any, Callable
 from .runtime import Plur1busRuntime
 from .feature_profiles import parity_feature_enabled
 from .fts_index_maintenance import (
+    conversation_indexes_enabled,
     lexical_fts_enabled,
+    maintain_conversation_indexes,
     maintain_lexical_fts_index,
     maintain_shared_lexical_fts_indexes,
 )
@@ -247,6 +249,8 @@ def run_jobs(
                 results["indexes"] = gate.run(
                     "indexes", 86_400, lambda: scoped_call(domain.rebuild_indexes, table)
                 )
+                if scope_type == "agent-private" and conversation_indexes_enabled(runtime.config):
+                    results["conversationIndexes"] = maintain_conversation_indexes(runtime)
                 if scope_type == "agent-private" and lexical_fts_enabled(runtime.config):
                     results["lexicalFtsIndex"] = maintain_lexical_fts_index(runtime)
                     results["sharedFtsIndex"] = maintain_shared_lexical_fts_indexes(runtime)
