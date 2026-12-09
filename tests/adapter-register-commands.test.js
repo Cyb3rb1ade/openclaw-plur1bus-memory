@@ -35,7 +35,7 @@ const PLUR1BUS_COMMANDS = [
   "plur1bus", "plur1bus_start", "plur1bus_temperament", "plur1bus_persona",
   "plur1bus_status", "plur1bus_doctor", "plur1bus_state", "plur1bus_enable",
   "plur1bus_disable", "plur1bus_memory", "plur1bus_forget", "plur1bus_correct",
-  "plur1bus_critical", "plur1bus_dashboards", "plur1bus_conflicts",
+  "plur1bus_critical", "plur1bus_dashboards", "plur1bus_conflicts", "plur1bus_level",
 ];
 
 describe("adapter/openclaw/register-commands", () => {

@@ -3145,7 +3145,7 @@ export function createEngine(host, config, testOptions = {}) {
   };
   const knownPlur1busActions = new Set([
     ...SENSITIVE_READ_ACTIONS, "setup", "enable", "disable", "forget", "correct",
-    "internal", "migrate-legacy-shared", "neo", "critical",
+    "internal", "migrate-legacy-shared", "neo", "critical", "level",
   ]);
   // Pending-confirmation state, shared by the /plur1bus dispatcher and by
   // the user-facing command handlers registered further down. Both hold
@@ -3260,6 +3260,7 @@ export function createEngine(host, config, testOptions = {}) {
     runCorrectCommand: (...args) => commandBodies.runCorrectCommand(...args),
     runCriticalCommand: (...args) => commandBodies.runCriticalCommand(...args),
     runFeatureToggle: (...args) => commandBodies.runFeatureToggle(...args),
+    runLevelCommand: (...args) => commandBodies.runLevelCommand(...args),
     runForgetCommand: (...args) => commandBodies.runForgetCommand(...args),
     runMemoryCommand: (...args) => commandBodies.runMemoryCommand(...args),
     runSemanticDiscoveryBatches,
