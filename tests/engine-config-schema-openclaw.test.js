@@ -285,6 +285,8 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       [afterSchema.properties.recall, "chronologicalGrouping"],
       [afterSchema.properties.recall, "relativeFreshness"],
       [afterSchema.properties.recall, "temporalSoftBoost"],
+      // 7.25.3: guaranteed processing share of the soft budget after the queue wait.
+      [afterSchema.properties.recall, "softBudgetMinProcessingRatio"],
     ]) {
       assert.ok(Object.hasOwn(node.properties, key), key);
       delete node.properties[key];

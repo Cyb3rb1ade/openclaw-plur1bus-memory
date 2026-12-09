@@ -1895,6 +1895,13 @@
           "type": "boolean",
           "default": true
         },
+        "softBudgetMinProcessingRatio": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.5,
+          "description": "Share of recall.softBudgetMs a recall is guaranteed as processing time once it got its scheduler slot, so queue wait cannot use up the whole soft budget (the hard recallTimeoutMs still caps the total). 0 restores the old clock."
+        },
         "eventLoopLagSnapshot": {
           "type": "boolean",
           "default": true

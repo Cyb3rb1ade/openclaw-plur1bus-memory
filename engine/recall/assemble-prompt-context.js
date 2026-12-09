@@ -32,7 +32,12 @@ import { OPEN_THREADS_SHOWN_FILE, collectOpenThreads, formatOpenThreadsContext, 
 import { OverlayGenerator } from "../../lib/overlay-generator.js";
 import { findBestPattern } from "../../lib/pattern-surface.js";
 import { addTraceDecision, addTraceStoreDecision, attachTraceToMemory, createRecallDecisionTrace, getMemoryTrace } from "../../lib/recall-decision-trace.js";
-import { createRecallPhaseTimer } from "../../lib/recall-phase-timer.js";
+import { createRecallPhaseTimer, minProcessingFromRatio } from "../../lib/recall-phase-timer.js";
+
+// 7.25.3: a recall that got its scheduler slot is guaranteed at least half of
+// the soft budget as processing time (enough for vector search plus a
+// reranker call at the 8 s default; the hard recallTimeoutMs still caps it).
+const DEFAULT_SOFT_BUDGET_MIN_PROCESSING_RATIO = 0.5;
 import { computeUseAssociative, createAutoRecallPolicy, normalizeMemorySessionKey, resolveSessionEchoCutoff } from "../../lib/recall-pipeline.js";
 import { cleanQueryForEmbedding, shortenAutoRecallQuery } from "../../lib/embedding-text.js";
 import { collectRenderedMemoryIds, formatRelevantMemoriesContext, resolveFadedThreshold } from "../../lib/relevant-memory-context.js";
@@ -150,6 +155,9 @@ export function createPromptContextAssembler(ctx) {
   // 7.21.1: recall.keywordFallback.enabled (Standard an).
   const keywordFallbackEnabled = cfg?.recall?.keywordFallback?.enabled !== false;
   // 7.21.1: recall.mergeTurnParts (Standard an).
+  const softBudgetMinProcessingRatio = Number.isFinite(cfg?.recall?.softBudgetMinProcessingRatio)
+    ? cfg.recall.softBudgetMinProcessingRatio
+    : DEFAULT_SOFT_BUDGET_MIN_PROCESSING_RATIO;
   const mergeTurnPartsEnabled = cfg?.recall?.mergeTurnParts !== false;
   const supersessionCfg = resolveSupersessionConfig(cfg?.recall?.supersession);
   const maintainShortPrompt = createMinimalMaintenance({
@@ -214,11 +222,20 @@ export function createPromptContextAssembler(ctx) {
     // resolution, the neo prelude, the write-db lease and everything else
     // before the store read, not just the store read itself.
     const startedAt = Number.isFinite(opts.startedAt) ? opts.startedAt : Date.now();
+    // 7.25.3: the soft budget keeps a minimum processing time from the
+    // moment the recall gets its scheduler slot (queue wait no longer eats
+    // the whole budget); the hard timeout still caps the total.
+    // recall.softBudgetMinProcessingRatio 0 restores the old clock.
+    const minProcessingMs = minProcessingFromRatio(softBudgetMs, softBudgetMinProcessingRatio);
     const phaseTimer = createRecallPhaseTimer({
       softBudgetMs,
       hardTimeoutMs: runtimeScheduler.config.recallTimeoutMs,
       logger: host.logger,
       startedAt,
+      minProcessingMs,
+      ...(minProcessingMs > 0 && typeof runtimeScheduler.noteSoftBudgetFallback === "function"
+        ? { onSoftBudgetFallback: (info) => runtimeScheduler.noteSoftBudgetFallback(info) }
+        : {}),
     });
     if (Number.isFinite(opts.startedAt)) phaseTimer.record("entry", assemblerEntryAt - opts.startedAt);
     const namespacePhases = [];
