@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 import { resetExperienceOverlay } from "../lib/setup/experience-overlay.js";
+import { resolveExperienceLevel } from "../lib/setup/experience-levels.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 import { bindHostPaths, resetHostPaths } from "../lib/host-paths.js";
 import {
@@ -216,7 +217,16 @@ test("set: preview first, nothing written until confirmed; then only experience.
   assert.doesNotMatch(replay.text, /✅/);
   assert.equal(writes.length, 1);
   // The overview now shows the choice
-  assert.match((await run(handler, dm("owner"), "level")).text, /Level for agent-a: Accurate|Level for agent-a: Custom selection \(nearest level Accurate/);
+  const overview = (await run(handler, dm("owner"), "level")).text;
+  // The written row is the agent's own (source "agent"), not the global or default row.
+  assert.deepEqual(resolveExperienceLevel(live(), "agent-a"), { level: "accurate", source: "agent" });
+  assert.equal(live().experience.agents["agent-a"], "accurate");
+  assert.equal(live().experience.level, undefined, "no global level was written");
+  // This fixture switches capture, recall and Neo off, so the chosen level is only partly effective.
+  assert.match(overview, /^Level for agent-a: Custom selection \(nearest level Accurate, 3 deviations\)$/m);
+  assert.match(overview, /^Deviations: Capture conversations, Recall memories, Neo layer$/m);
+  assert.match(overview, /^Config rows .*default: none · global: none$/m);
+  assert.doesNotMatch(overview, /agent-a: Not chosen/);
   // Same choice again is a no-op without confirmation
   assert.match((await run(handler, dm("owner"), "level accurate")).text, /Nothing to change/);
 });
