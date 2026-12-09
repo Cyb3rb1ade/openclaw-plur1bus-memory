@@ -1011,6 +1011,42 @@ describe("Native Control UI SPA views, write gating, RPCs & 2026 UX", () => {
     handle.dispose();
   });
 
+  it("7.25.4: skill approve/retire are admin-tier in the SPA and match the server classifier", async () => {
+    const { controlActionTier } = await import("../lib/setup/control-ui-write.js");
+    for (const action of ["skill.approve", "skill.retire", "skill.reject"]) {
+      const form = new URLSearchParams({ agent: "main", proposal: "11111111-2222-3333-4444-555555555555" });
+      assert.equal(isAdminControlAction(action, {}), controlActionTier(action, form) === "admin", action);
+    }
+    const run = async (canAdmin) => {
+      const { doc } = createFakeDom();
+      const container = doc.createElement("div");
+      doc.body.appendChild(container);
+      const mock = createMockHost({ canAdmin });
+      const handle = mountPlur1busApp(container, { host: mock.host, props: { tab: "skills" } });
+      await flushMicrotasks();
+      return { container, mock, handle };
+    };
+    const noAdmin = await run(false);
+    try {
+      const buttons = noAdmin.container.querySelectorAll("button").filter((b) => ["Approve", "Finish approval", "Withdraw"].includes(b.textContent));
+      for (const b of buttons) { assert.ok(b.disabled, `${b.textContent} locked without admin`); b.click(); }
+      await flushMicrotasks();
+      assert.ok(noAdmin.container.querySelector('[data-admin-required="true"]'), "admin hint shown");
+      assert.equal(noAdmin.mock.rpcCalls.some((c) => /^skill\.(approve|retire)$/.test(c.params?.action)), false);
+      const decline = noAdmin.container.querySelectorAll("button").find((b) => b.textContent === "Decline");
+      assert.ok(decline && !decline.disabled, "decline stays available with write");
+    } finally { noAdmin.handle.dispose(); }
+    const admin = await run(true);
+    try {
+      const approve = admin.container.querySelectorAll("button").find((b) => b.textContent === "Approve");
+      assert.ok(approve && !approve.disabled);
+      approve.click();
+      await flushMicrotasks();
+      const call = admin.mock.rpcCalls.find((c) => c.params?.action === "skill.approve");
+      assert.equal(call?.method, CONTROL_UI_ADMIN_ACTION_METHOD);
+    } finally { admin.handle.dispose(); }
+  });
+
   it("exposes all 18 embedding targets grouped by family with CC-BY-NC-4.0 license gate & re-embedding expired-confirm recovery", async () => {
     const { doc } = createFakeDom();
     const container = doc.createElement("div");

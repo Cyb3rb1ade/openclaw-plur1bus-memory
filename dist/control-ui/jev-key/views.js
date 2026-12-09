@@ -1971,7 +1971,7 @@ export function renderModelsView(doc, ctx) {
  * VIEW 4: Skills & Curation
  * -------------------------------------------------------------------------- */
 export function renderSkillsView(doc, ctx) {
-  const { status, state, setState, t, lang, canWriteAll, busyKeys, runAction, confirmAction } = ctx;
+  const { status, state, setState, t, lang, canWriteAll, canAdminAll, busyKeys, runAction, confirmAction } = ctx;
   const sw = status.skillWorkshop || {};
   const counts = sw.counts || { pending: 0, active: 0, rejected: 0 };
   const available = sw.available === true;
@@ -2050,16 +2050,24 @@ export function renderSkillsView(doc, ctx) {
         const st = proposal.status || "pending_review";
         const conf = Number.isFinite(proposal.confidence) ? `${Math.round(proposal.confidence * 100)}%` : "—";
         const actions = [];
+        // Approve and withdraw change the agent's active instructions: they run
+        // as operator.admin (plur1bus.control.adminAction). Without it they stay
+        // visible but locked, with the admin hint; declining needs only write.
+        const adminLocked = !canAdminAll;
+        let adminHint = null;
         if (canWriteAll && available) {
+          if (adminLocked && !(st === "pending_review" && !proposal.bound)) {
+            adminHint = el(doc, "div", { className: "pb-muted", "data-admin-required": "true", text: t("skillsAdminRequired") });
+          }
           if (st === "pending_review" && proposal.bound) {
             actions.push(el(doc, "button", {
-              type: "button", className: "pb-btn pb-btn-sm pb-btn-primary", disabled: busy, text: t("skillsApprove"),
+              type: "button", className: "pb-btn pb-btn-sm pb-btn-primary", disabled: busy || adminLocked, text: t("skillsApprove"),
               onClick: () => runAction(busyKey, "skill.approve", { agent: agentId, proposal: proposal.id }),
             }));
           }
           if (st === "activation_partial") {
             actions.push(el(doc, "button", {
-              type: "button", className: "pb-btn pb-btn-sm pb-btn-primary", disabled: busy, text: t("skillsFinishApproval"),
+              type: "button", className: "pb-btn pb-btn-sm pb-btn-primary", disabled: busy || adminLocked, text: t("skillsFinishApproval"),
               onClick: () => runAction(busyKey, "skill.approve", { agent: agentId, proposal: proposal.id }),
             }));
           }
@@ -2075,7 +2083,7 @@ export function renderSkillsView(doc, ctx) {
             }));
           } else {
             actions.push(el(doc, "button", {
-              type: "button", className: "pb-btn pb-btn-sm pb-btn-danger", disabled: busy, text: t("skillsWithdraw"),
+              type: "button", className: "pb-btn pb-btn-sm pb-btn-danger", disabled: busy || adminLocked, text: t("skillsWithdraw"),
               onClick: () => confirmAction({
                 title: t("skillsConfirmWithdrawTitle"),
                 body: t("skillsConfirmWithdrawBody", { name: proposal.title || proposal.skillName, agent: agentId }),
@@ -2101,6 +2109,7 @@ export function renderSkillsView(doc, ctx) {
             el(doc, "summary", { text: t("skillsInstructions") }),
             el(doc, "pre", { className: "pb-pre", text: proposal.instructions || "—" }),
           ),
+          adminHint,
           actions.length ? el(doc, "div", { className: "pb-row" }, ...actions) : null,
         );
       }))
