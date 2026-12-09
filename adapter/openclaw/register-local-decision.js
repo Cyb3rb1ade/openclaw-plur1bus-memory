@@ -4,24 +4,41 @@ import { DEFAULT_LOCAL_DECISION_MODEL, LOCAL_DECISION_MODELS, localDecisionModel
 import { decisionError } from "../../lib/local-decision/download.js";
 import { createDecisionPreparation } from "../../lib/local-decision/preparation.js";
 import { hostLoopbackFetch } from "../../lib/host-network.js";
-import { DEFAULT_REMINDER_DECIDER, reminderDecisionRoute } from "../../lib/reminder-decider.js";
+import { createDecisionClient } from "../../lib/decision/client.js";
+import { DECISION_PROVIDERS, normalizeDecisionConfig } from "../../lib/decision/config.js";
+import { describeDecisionModel } from "../../lib/decision/describe.js";
+import { checkCustomEndpoint, egressState } from "../../lib/decision/endpoint-policy.js";
+import { resolveDecisionRoute } from "../../lib/decision/route.js";
+import { providerForChoice, withCustom, withEgress, withoutCustom, withProvider } from "../../lib/decision/settings.js";
+import { checkDecisionUrl } from "../../lib/decision/url-policy.js";
+import { DEFAULT_REMINDER_DECIDER } from "../../lib/reminder-decider.js";
 import { loadOpenClawGatewayRuntime } from "../../lib/setup/feature-cron-plugin-runtime.js";
 import { extractDecisionRuntime } from "./local-decision-archive.js";
 import { createDecisionSupervisor, decisionThreads } from "./local-decision-supervisor.js";
 
 const GATEWAY_STATUS = "plur1bus.reminderDecision.status";
 const GATEWAY_ACTION = "plur1bus.reminderDecision.action";
+// operator.admin: the address, the key reference and the egress acknowledgement
+// of the decision model. Never reachable with operator.write.
+const GATEWAY_ADMIN = "plur1bus.decision.admin";
 const OWNER = Symbol.for("plur1bus.openclaw.localDecisionOwner");
 const SERVICE_ID = "plur1bus-local-decision";
 const RELOAD_GRACE_MS = 10_000;
-const DECIDERS = new Set(["auto", "local", "jev", "typesafe", "parser"]);
+const DECIDERS = new Set(["auto", "local", "jev", "typesafe", "parser", "custom", "off"]);
+const ADMIN_FIELDS = {
+  "set-custom": ["operation", "baseUrl", "model", "apiKeyEnv", "apiKeyRef", "timeoutMs", "acknowledgeEgress"],
+  "clear-custom": ["operation"],
+  provider: ["operation", "provider"],
+  "acknowledge-egress": ["operation", "target"],
+  "revoke-egress": ["operation", "target"],
+};
 const REQUEST_FIELDS = {
   download: ["operation", "model", "acceptLicense"],
   remove: ["operation", "model"],
   switch: ["operation", "choice", "model", "threads"],
   restart: ["operation"],
 };
-const ACTION_ERRORS = new Set(["denied_value", "not_ready", "unsupported_platform", "download_busy",
+const ACTION_ERRORS = new Set(["denied_value", "not_ready", "custom_not_configured", "unsupported_platform", "download_busy",
   "non_commercial_license_acknowledgement_required", "config_write_unavailable", "runtime_unavailable"]);
 
 function validateRequest(raw) {
@@ -37,20 +54,69 @@ function validateRequest(raw) {
   return raw;
 }
 
+function validateAdminRequest(raw) {
+  const operation = raw?.operation;
+  if (typeof operation !== "string" || !Object.hasOwn(ADMIN_FIELDS, operation)
+    || Object.keys(raw).some(key => !ADMIN_FIELDS[operation].includes(key))) {
+    throw decisionError("denied_value");
+  }
+  const text = value => value === undefined || typeof value === "string";
+  if (operation === "set-custom" && (typeof raw.baseUrl !== "string" || !text(raw.model) || !text(raw.apiKeyEnv) || !text(raw.apiKeyRef)
+    || !(raw.timeoutMs === undefined || typeof raw.timeoutMs === "string" || Number.isInteger(raw.timeoutMs))
+    || !(raw.acknowledgeEgress === undefined || typeof raw.acknowledgeEgress === "boolean"))) {
+    throw decisionError("denied_value");
+  }
+  if (operation === "provider" && !DECISION_PROVIDERS.includes(raw.provider)) throw decisionError("denied_value");
+  if ((operation === "acknowledge-egress" || operation === "revoke-egress") && raw.target !== "typesafe" && raw.target !== "custom") {
+    throw decisionError("denied_value");
+  }
+  return raw;
+}
+
 /** Backend shared by the dashboard and CLI, with a live config snapshot for capture. */
 export function createReminderDecisionController({
-  cfg = {}, runtime, preparation, supervisor, logger,
+  cfg = {}, runtime, preparation, supervisor, logger, env = process.env, resolveHost, decisionFetchers = {},
 } = {}) {
   let reminders = cfg.reminders ?? {};
+  // The decision model block is held here, not read from the host's config: a
+  // write with afterWrite mode "none" does not refresh runtime.config.current().
+  let decisionModel = cfg.decisionModel;
+  let client = null;
   let actionTail = Promise.resolve();
   let suspended = false;
   let stopped = false;
 
+  const decisionConfig = () => normalizeDecisionConfig({ reminders, decisionModel });
+  const routeOf = (normalized, ready) => {
+    const route = resolveDecisionRoute(normalized, ready, env);
+    return route === "off" ? "parser" : route;
+  };
+  // The card's selection label: decisionModel.provider when set, else reminders.decider.
+  function modeLabel(normalized) {
+    if (typeof decisionModel?.provider !== "string") return reminders.decider ?? DEFAULT_REMINDER_DECIDER;
+    return { jev: "typesafe", custom: "jev", off: "parser" }[normalized.provider] ?? normalized.provider;
+  }
+  function currentClient() {
+    client ??= createDecisionClient({
+      cfg: { reminders, decisionModel }, env, localHandle: () => forRecall(),
+      fetchers: { ...(resolveHost ? { resolveHost } : {}), ...decisionFetchers },
+    });
+    return client;
+  }
+  function forRecall() {
+    const target = selection();
+    return { ready: target.route === "local" && target.ready && !suspended && !stopped,
+      tryEndpoint: () => supervisor.tryEndpoint?.(target.key) ?? null, busy: () => supervisor.busy?.() === true,
+      beginWork: () => supervisor.beginWork?.() ?? (() => {}), fetch: hostLoopbackFetch,
+      endpoint: signal => supervisor.endpoint(target.key, signal) };
+  }
+
   function selection() {
-    const mode = reminders.decider ?? DEFAULT_REMINDER_DECIDER;
+    const normalized = decisionConfig();
+    const mode = modeLabel(normalized);
     const preferred = localDecisionModel(reminders.local?.model)?.id ?? DEFAULT_LOCAL_DECISION_MODEL;
-    const routeWithoutLocal = reminderDecisionRoute(reminders);
-    const canUseLocal = mode === "local" || (mode === "auto" && routeWithoutLocal !== "typesafe");
+    const routeWithoutLocal = routeOf(normalized, false);
+    const canUseLocal = normalized.provider === "local" || (normalized.provider === "auto" && routeWithoutLocal !== "typesafe");
     const isReady = id => preparation.status(id).state === "ready";
     let model = preferred;
     let ready = canUseLocal && isReady(preferred);
@@ -61,7 +127,7 @@ export function createReminderDecisionController({
         ready = true;
       }
     }
-    const route = reminderDecisionRoute(reminders, ready);
+    const route = routeOf(normalized, ready);
     const threads = decisionThreads(reminders.local?.threads);
     const key = model + ":" + threads;
     return { mode, preferred, model, route, threads, key, ready };
@@ -85,13 +151,75 @@ export function createReminderDecisionController({
     return target;
   }
 
+  // A provider chosen through the card goes to decisionModel.provider once that
+  // is set (it wins over reminders.decider); otherwise the legacy field stays the
+  // one that is written, exactly as before.
   async function change(patch, writeConfig) {
     if (!writeConfig) throw decisionError("config_write_unavailable");
-    await writeConfig(patch);
+    const viaProvider = typeof decisionModel?.provider === "string";
+    const provider = viaProvider ? providerForChoice(patch.choice, Boolean(decisionConfig().custom?.baseUrl)) : undefined;
+    await writeConfig(viaProvider ? { ...patch, provider } : patch);
     const local = { ...reminders.local };
     if (patch.model !== undefined) local.model = patch.model;
     if (patch.threads !== undefined) local.threads = patch.threads;
-    reminders = { ...reminders, decider: patch.choice, local };
+    if (viaProvider) {
+      reminders = { ...reminders, local };
+      decisionModel = { ...decisionModel, provider };
+    } else {
+      reminders = { ...reminders, decider: patch.choice, local };
+    }
+    client = null;
+  }
+
+  function customUsable(normalized) {
+    const custom = normalized.custom;
+    if (!custom?.baseUrl) return false;
+    return custom.legacy || checkDecisionUrl(custom.baseUrl).ok;
+  }
+
+  async function performAdmin(raw, writeConfig) {
+    try {
+      if (stopped) throw decisionError("runtime_unavailable");
+      const request = validateAdminRequest(raw);
+      if (!writeConfig?.updateDecisionModel) throw decisionError("config_write_unavailable");
+      let update;
+      const extra = {};
+      switch (request.operation) {
+        case "set-custom": {
+          const probe = await checkCustomEndpoint(request.baseUrl, { resolveHost });
+          if (!probe.ok) return { ok: false, code: "denied_value", reason: probe.reason };
+          const built = withCustom(decisionModel, request, { acknowledgeEgress: request.acknowledgeEgress === true });
+          if (!built.ok) return { ok: false, code: "denied_value", reason: built.reason };
+          update = () => built.next;
+          Object.assign(extra, { host: probe.host, warnings: probe.warnings, egressRequired: !probe.private });
+          break;
+        }
+        case "clear-custom":
+          update = current => withoutCustom(current);
+          break;
+        case "provider": {
+          if (request.provider === "custom" && !customUsable(decisionConfig())) throw decisionError("custom_not_configured");
+          update = current => withProvider(current, request.provider);
+          break;
+        }
+        default: {
+          const on = request.operation === "acknowledge-egress";
+          const view = describeDecisionModel({ cfg: { reminders, decisionModel }, env, client: currentClient() });
+          const host = request.target === "typesafe" ? view.typesafe.host : view.custom?.legacy ? null : view.custom?.host;
+          if (!host) throw decisionError("custom_not_configured");
+          update = current => withEgress(current, request.target, host, on);
+          Object.assign(extra, { host });
+        }
+      }
+      decisionModel = await writeConfig.updateDecisionModel(update);
+      client = null;
+      reconcile();
+      return { ok: true, code: request.operation.replace(/-/g, "_"), ...extra };
+    } catch (error) {
+      const code = ACTION_ERRORS.has(error?.code) ? error.code : "failed";
+      if (code === "failed") logger?.warn?.("plur1bus decision: admin_action_failed");
+      return { ok: false, code };
+    }
   }
 
   async function perform(raw, writeConfig) {
@@ -109,6 +237,7 @@ export function createReminderDecisionController({
       }
       if (operation === "switch") {
         if (choice === "local" && preparation.status(id).state !== "ready") throw decisionError("not_ready");
+        if (choice === "custom" && !customUsable(decisionConfig())) throw decisionError("custom_not_configured");
         await change({ choice, model: model ?? (choice === "local" ? id : undefined), threads }, writeConfig);
         reconcile();
         return { ok: true, code: supervisor.restart() ? "restart_started" : "switched" };
@@ -135,19 +264,23 @@ export function createReminderDecisionController({
     reconcile,
     replaceConfig(next) {
       reminders = next.reminders ?? {};
+      decisionModel = next.decisionModel;
+      client = null;
       reconcile();
     },
     snapshot() {
       const target = selection();
       const worker = supervisor.snapshot();
-      const typesafeAvailable = reminderDecisionRoute({ ...reminders, decider: "auto" }) === "typesafe";
+      const normalized = decisionConfig();
+      const typesafeAvailable = routeOf({ ...normalized, provider: "auto" }, false) === "typesafe";
       const route = (target.route === "local" && (!target.ready || ["failed", "restarting"].includes(worker.state)))
         || (target.route === "typesafe" && !typesafeAvailable) ? "parser" : target.route;
       return {
         supported: Boolean(runtime), enabled: reminders.autoExtract !== false,
         mode: target.mode, route, selectedModel: target.preferred, activeModel: worker.model,
         threads: target.threads,
-        typesafeAvailable, customConfigured: Boolean(reminders.jev?.baseUrl),
+        typesafeAvailable, customConfigured: Boolean(normalized.custom?.baseUrl),
+        decision: describeDecisionModel({ cfg: { reminders, decisionModel }, env, client: currentClient() }),
         models: Object.values(LOCAL_DECISION_MODELS).map(model => ({
           id: model.id, label: model.model, size: model.size, license: model.license, licenseUrl: model.licenseUrl,
           requiresLicense: model.commercialUse === false, seconds: model.seconds, timeSeconds: model.timeSeconds,
@@ -158,7 +291,7 @@ export function createReminderDecisionController({
     },
     forCapture() {
       const target = reconcile();
-      return { reminders, localDecision: {
+      return { reminders, decisionModel, localDecision: {
         ready: target.ready, endpoint: signal => supervisor.endpoint(target.key, signal), fetch: trackedLoopbackFetch,
       } };
     },
@@ -167,11 +300,19 @@ export function createReminderDecisionController({
      * the recall filter: tryEndpoint answers at once, busy reports a request in flight.
      * @returns {{ready: boolean, tryEndpoint: () => object|null, busy: () => boolean, beginWork: () => () => void, fetch: Function}}
      */
-    forRecall() {
-      const target = selection();
-      return { ready: target.route === "local" && target.ready && !suspended && !stopped,
-        tryEndpoint: () => supervisor.tryEndpoint?.(target.key) ?? null, busy: () => supervisor.busy?.() === true,
-        beginWork: () => supervisor.beginWork?.() ?? (() => {}), fetch: hostLoopbackFetch };
+    forRecall,
+    /** The decision client for the current configuration (peek/ask/stats); rebuilt after a config change. */
+    decisionClient: currentClient,
+    /**
+     * Admin-tier change of the decision model (address, key reference, provider, egress acknowledgement).
+     * @param {object} request One of the operations in ADMIN_FIELDS.
+     * @param {Function|null} writer Config writer with updateDecisionModel.
+     * @returns {Promise<{ok: boolean, code: string}>}
+     */
+    applyAdmin(request, writer) {
+      const current = actionTail.then(() => performAdmin(request, writer));
+      actionTail = current;
+      return current;
     },
     apply(request, writer) {
       // Config writes and destructive actions are serialized. Download work
@@ -193,19 +334,38 @@ export function createReminderDecisionController({
 function configWriter(api) {
   const config = api.runtime?.config;
   if (typeof config?.mutateConfigFile !== "function") return null;
-  return patch => config.mutateConfigFile({
-    afterWrite: { mode: "none", reason: "PLUR1BUS applies reminder selection in the running Gateway" },
+  const mutate = (afterWrite, apply) => config.mutateConfigFile({
+    afterWrite,
     mutate(draft) {
       const entry = draft?.plugins?.entries?.["memory-lancedb-namespaced"];
       if (!entry || typeof entry !== "object") throw decisionError("config_write_unavailable");
       entry.config ??= {};
-      const current = entry.config.reminders ?? {};
-      const local = { ...current.local };
-      if (patch.model !== undefined) local.model = patch.model;
-      if (patch.threads !== undefined) local.threads = patch.threads;
-      entry.config.reminders = { ...current, decider: patch.choice, ...(Object.keys(local).length ? { local } : {}) };
+      apply(entry.config);
     },
   });
+  const afterWrite = { mode: "none", reason: "PLUR1BUS applies reminder selection in the running Gateway" };
+  const writer = patch => mutate(afterWrite, (target) => {
+    const current = target.reminders ?? {};
+    const local = { ...current.local };
+    if (patch.model !== undefined) local.model = patch.model;
+    if (patch.threads !== undefined) local.threads = patch.threads;
+    target.reminders = { ...current, ...(patch.provider === undefined ? { decider: patch.choice } : {}), ...(Object.keys(local).length ? { local } : {}) };
+    if (patch.provider !== undefined) target.decisionModel = { ...target.decisionModel, provider: patch.provider };
+  });
+  /**
+   * Rewrite decisionModel through update(current) and return the stored block.
+   * The caller keeps the result in memory because a none-mode write does not
+   * refresh the host's live configuration.
+   */
+  writer.updateDecisionModel = async (update) => {
+    let next;
+    await mutate({ mode: "none", reason: "PLUR1BUS applies the decision model in the running Gateway" }, (target) => {
+      next = update(target.decisionModel);
+      target.decisionModel = next;
+    });
+    return next;
+  };
+  return writer;
 }
 
 /** Register a Gateway generation's Decision API and return its lifecycle/capture adapters. */
@@ -267,6 +427,11 @@ export function registerLocalDecision({ api, cfg, stateRoot, logger, createContr
     if (!lifecycleReady || !controller) return { ok: false, code: "runtime_unavailable" };
     return controller.apply(request, writer);
   }
+  async function applyAdmin(request) {
+    const controller = current();
+    if (!lifecycleReady || !controller) return { ok: false, code: "runtime_unavailable" };
+    return controller.applyAdmin(request, writer);
+  }
   api.registerGatewayMethod?.(GATEWAY_STATUS, ({ params, respond }) => {
     if (params !== undefined && (!params || typeof params !== "object" || Array.isArray(params) || Object.keys(params).length)) {
       return respond(true, { ok: false, code: "denied_value" });
@@ -276,9 +441,12 @@ export function registerLocalDecision({ api, cfg, stateRoot, logger, createContr
   api.registerGatewayMethod?.(GATEWAY_ACTION, async ({ params, respond }) => {
     respond(true, await apply(params));
   }, { scope: "operator.write" });
+  api.registerGatewayMethod?.(GATEWAY_ADMIN, async ({ params, respond }) => {
+    respond(true, await applyAdmin(params));
+  }, { scope: "operator.admin" });
 
   return {
-    snapshot, apply,
+    snapshot, apply, applyAdmin,
     forCapture: () => current()?.forCapture(),
     registerLifecycle() {
       lifecycleReady = true;
@@ -306,6 +474,35 @@ export function registerLocalDecision({ api, cfg, stateRoot, logger, createContr
   };
 }
 
+// Options that belong to the other operations. An admin operation takes none of them.
+const CLI_OTHER_OPTIONS = ["mode", "threads", "acceptLicense", "wait"];
+
+function adminRequestFromCli(operation, value, options) {
+  const own = {
+    "set-custom": ["model", "baseUrl", "apiKeyEnv", "apiKeyRef", "timeoutMs", "acknowledgeEgress"],
+    "clear-custom": [], provider: [], "acknowledge-egress": [], "revoke-egress": [],
+  }[operation];
+  const stray = [...CLI_OTHER_OPTIONS, "model", "baseUrl", "apiKeyEnv", "apiKeyRef", "timeoutMs", "acknowledgeEgress"]
+    .filter(name => !own.includes(name));
+  if (stray.some(name => options[name] !== undefined && options[name] !== false)) throw decisionError("denied_value");
+  if (operation === "set-custom") {
+    if (value !== undefined) throw decisionError("denied_value");
+    return {
+      operation, baseUrl: options.baseUrl,
+      ...(options.model !== undefined ? { model: options.model } : {}),
+      ...(options.apiKeyEnv !== undefined ? { apiKeyEnv: options.apiKeyEnv } : {}),
+      ...(options.apiKeyRef !== undefined ? { apiKeyRef: options.apiKeyRef } : {}),
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      ...(options.acknowledgeEgress === true ? { acknowledgeEgress: true } : {}),
+    };
+  }
+  if (operation === "clear-custom") {
+    if (value !== undefined) throw decisionError("denied_value");
+    return { operation };
+  }
+  return { operation, ...(operation === "provider" ? { provider: value } : { target: value }) };
+}
+
 /** Add the installer operations to the existing maintenance CLI root. */
 export function registerDecisionCli(root, {
   callGateway, write = line => process.stdout.write(line),
@@ -313,13 +510,31 @@ export function registerDecisionCli(root, {
 } = {}) {
   root.command("decision")
     .description("Manage the gateway's local reminder Decision model")
-    .argument("<operation>", "status, download, switch, restart, or remove")
-    .option("--model <id>", "d1-2b or kev-4b (defaults to the configured model)")
+    .argument("<operation>", "status, download, switch, restart, remove, set-custom, clear-custom, provider, acknowledge-egress, or revoke-egress")
+    .argument("[value]", "provider (auto, jev, local, custom, off) or egress target (typesafe, custom)")
+    .option("--model <id>", "local model d1-2b or kev-4b (defaults to the configured model); with set-custom: the model name sent to the custom provider")
+    .option("--base-url <url>", "set-custom: address of the custom provider (https; http only for private networks)")
+    .option("--api-key-env <name>", "set-custom: name of the environment variable that holds the key")
+    .option("--api-key-ref <ref>", "set-custom: name of a host secret that holds the key")
+    .option("--timeout-ms <n>", "set-custom: request timeout in milliseconds")
+    .option("--acknowledge-egress", "set-custom: confirm that memory texts may be sent to this host")
     .option("--mode <mode>", "auto, typesafe, local, parser, or jev (configured endpoint)")
     .option("--threads <n>", "number of local inference threads")
     .option("--accept-license", "explicitly accept the licence for this download")
     .option("--wait", "wait for the download to finish")
-    .action(async (operation, options) => {
+    .action(async (operation, value, options) => {
+      if (Object.hasOwn(ADMIN_FIELDS, operation)) {
+        const request = adminRequestFromCli(operation, value, options);
+        validateAdminRequest(request);
+        const send = callGateway ?? (await loadOpenClawGatewayRuntime()).callGatewayFromCli;
+        const result = await send(GATEWAY_ADMIN, { timeout: "30000", json: true }, request, { progress: false, scopes: ["operator.admin"] });
+        write(JSON.stringify(result, null, 2) + "\n");
+        if (result.ok === false) setExitCode(1);
+        return;
+      }
+      if (value !== undefined || ["baseUrl", "apiKeyEnv", "apiKeyRef", "timeoutMs", "acknowledgeEgress"].some(name => options[name] !== undefined)) {
+        throw decisionError("denied_value");
+      }
       const expected = operation === "status" ? [] : REQUEST_FIELDS[operation] || [];
       const request = {
         operation, ...(options.model !== undefined ? { model: options.model } : {}),
