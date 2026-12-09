@@ -18,7 +18,7 @@ jobs:
       PLUR1BUS_SOURCE: 803b4cb67f74852371bb2fd88b4ea54544e35219
       PLUR1BUS_VERSION: 7.26.0-hermes.0
       PLUR1BUS_INTEGRITY: "sha512-OvPlI7lpvX3+knrwHjTC1dH+29ZZ5FvtiUal66zb9DIph+paN9BvLYk8IqtwXPm2ykq1aY+PXHT16V64nngs+w=="
-      PLUR1BUS_PROBE_RUN: ""
+      PLUR1BUS_PROBE_RUN: "48419807095"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -81,4 +81,3 @@ jobs:
           test "$(npm view "$name" dist-tags.hermes --registry "$reg")" = "$version"
           test "$(npm view "$name" dist-tags.latest --registry "$reg")" = "$latest"
           printf 'Verified %s@%s, hermes tag, latest=%s and integrity %s\n' "$name" "$version" "$latest" "$PLUR1BUS_INTEGRITY"
-
