@@ -40,7 +40,7 @@ import { resolveEffectiveConfig } from "../../lib/setup/config-contract.js";
 import { boundTelegramAccountId } from "../../lib/setup/feature-cron-plan.js";
 import { createCompactionRunner, isPartitionId } from "../../lib/setup/control-ui-compaction.js";
 import { registerControlUiRuntime } from "../../lib/setup/control-ui-plugin-runtime.js";
-import { renderExperienceLine, projectExperience } from "../../lib/setup/experience-onboarding.js";
+import { renderExperienceLine, projectExperience, worstExperienceState } from "../../lib/setup/experience-onboarding.js";
 import { applyControlUiWriteAction, createCaptureChunkingMutator, createCompactionModelMutator, createPendingCompactionModels, createJevApiKeyMutator, createConfirmationStore, createEmbeddingProfileMutator, createFeatureModelMutator, createChatModelMutator, createFormTokenStore, createRerankerMutator, createSettingMutator, createTemperamentMutator, rerankerKeyConfigured } from "../../lib/setup/control-ui-write.js";
 import { registerFeatureCronNativeDispatch, loadOpenClawPluginSdkRuntime } from "../../lib/setup/feature-cron-plugin-runtime.js";
 import { resolveAgentWorkspaceDir } from "../../lib/setup/memory-host-runtime.js";
@@ -704,7 +704,7 @@ export function registerChatCommands(ctx) {
         const supersession = resolveSupersessionConfig(cfg.recall?.supersession);
         return buildControlPlaneProjection({
           config: cfg,
-          ...(experienceGate ? { experience: projectExperience(experienceGate.state(configuredAgentIds(api.config)[0] ?? "main")) } : {}),
+          ...(experienceGate ? { experience: projectExperience(worstExperienceState(experienceGate, configuredAgentIds(api.config))) } : {}),
           hostConfig: api.config,
           liveHostConfig: pendingCompactionModels.overlay(host.runtime?.config?.current?.() ?? null),
           supersessionRecall: supersession.mode === "off"

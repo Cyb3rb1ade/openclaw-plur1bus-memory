@@ -303,7 +303,7 @@ export function createTurnCapture(ctx) {
   // der Schluessel nicht ausdruecklich gesetzt ist und das Decision-Modell
   // verfuegbar ist (Schluessel da, globale Wahl nicht "parser"/"local").
   // Ohne Stufe bleibt es beim bisherigen Verhalten.
-  const jevChunkDecider = (cfg?.captureChunkingMode === "automatisch" || (experienceGate && decisionModelAllowsJev(cfg)))
+  const jevChunkDecider = (cfg?.captureChunkingMode === "automatisch" || (experienceGate?.active() && decisionModelAllowsJev(cfg)))
     ? createJevChunkDecider({
       apiKey: resolveJevApiKey(jevChunkCfg, process.env),
       model: jevChunkCfg.model,

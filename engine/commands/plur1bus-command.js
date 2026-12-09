@@ -33,6 +33,7 @@ import {
   createExperienceSetupMutator,
   detectChatKey,
   hostMutatorOptions,
+  SETUP_PROFILE_LEVEL_ALIASES,
   isNewInstallation,
   parseExperienceLevelWord,
   renderExperienceLine,
@@ -693,7 +694,8 @@ export function createPlur1busCommandRunner(ctx) {
             validate: resolveEffectiveConfig,
             onWritten: () => experienceGate?.invalidate(),
             audit: (entry) => {
-              appendDestructiveOpLog(commandCtx?.workspaceDir, { event: "experience.setup", source: "command", ...entry, agentId: commandCtx?.agentId || "default" });
+              const logged = appendDestructiveOpLog(commandCtx?.workspaceDir, { event: "experience.setup", source: "command", ...entry, agentId: commandCtx?.agentId || "default" });
+              if (logged === false) host.logger.warn("memory-lancedb-namespaced: experience setup audit entry could not be written (no workspaceDir)");
             },
           });
           outcome = await mutate({ level: levelChoice, actor: resolveConfirmationIdentity(memoryCtx)?.userId ?? null });
@@ -826,6 +828,13 @@ export function createPlur1busCommandRunner(ctx) {
       }
       lines.push("");
       lines.push(t("plur1bus.setup_restart", { lang, tone }));
+      const aliasLevel = SETUP_PROFILE_LEVEL_ALIASES[profileName];
+      if (aliasLevel) {
+        const info = LEVEL_INFO[aliasLevel];
+        lines.push(lang === "de"
+          ? `Entspricht der Erlebnis-Stufe ${info.name.de}; die Stufe selbst setzt: /plur1bus setup ${aliasLevel}`
+          : `Matches experience level ${info.name.en}; set the level itself with: /plur1bus setup ${aliasLevel}`);
+      }
       return { text: lines.join("\n") };
     }
     if (actionKey === "skills") {

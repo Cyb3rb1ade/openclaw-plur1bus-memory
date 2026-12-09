@@ -14,6 +14,7 @@ import {
   logUnchosenOnce,
   parseExperienceLevelWord,
   projectExperience,
+  worstExperienceState,
   renderExperienceLine,
   renderExperienceQuestion,
   suggestExperienceLevel,
@@ -30,7 +31,7 @@ test("Stufenwoerter: deutsch und englisch, Profilnamen sind keine Stufen", () =>
   assert.equal(parseExperienceLevelWord("Complete"), "komplett");
   for (const word of ["safe", "recommended", "", "custom", undefined, 3, "genau; drop"]) assert.equal(parseExperienceLevelWord(word), null, String(word));
   assert.deepEqual({ ...SETUP_PROFILE_LEVEL_ALIASES }, { safe: "leicht", recommended: "genau" });
-  assert.deepEqual({ ...LEVEL_SETUP_PROFILE }, { leicht: "safe", genau: "recommended", mitdenkend: "custom", komplett: "custom" });
+  assert.deepEqual({ ...LEVEL_SETUP_PROFILE }, { leicht: "custom", genau: "custom", mitdenkend: "custom", komplett: "custom" });
 });
 
 test("Vorschlag: ohne Chat- und Reranker-Schluessel leicht, sonst genau", () => {
@@ -136,7 +137,7 @@ test("Schreibweg: nur Stufe, setupProfile und featuresConfirmedAt; sonst bleibt 
   const result = await set({ level: "genau", actor: "owner", confirmedAt: "2026-12-10T00:00:00.000Z" });
   assert.deepEqual({ ...result }, { level: "genau", previous: "", changed: true });
   const written = host.doc().plugins.entries["memory-lancedb-namespaced"].config;
-  assert.deepEqual(written, { ...initial, experience: { level: "genau" }, setupProfile: "recommended", featuresConfirmedAt: "2026-12-10T00:00:00.000Z" });
+  assert.deepEqual(written, { ...initial, experience: { level: "genau" }, setupProfile: "custom", featuresConfirmedAt: "2026-12-10T00:00:00.000Z" });
   assert.deepEqual(host.doc().other, { keep: 1 });
   assert.deepEqual(host.calls, [{ mode: "none", reason: "PLUR1BUS reads experience.* at run time" }]);
   assert.equal(invalidated, 1);
@@ -153,7 +154,7 @@ test("Schreibweg: nur Stufe, setupProfile und featuresConfirmedAt; sonst bleibt 
   const next = await set({ level: "komplett" });
   assert.deepEqual({ ...next }, { level: "komplett", previous: "genau", changed: true });
   const after = host.doc().plugins.entries["memory-lancedb-namespaced"].config;
-  assert.equal(after.setupProfile, "recommended", "ein vorhandenes setupProfile bleibt");
+  assert.equal(after.setupProfile, "custom", "ein vorhandenes setupProfile bleibt");
   assert.equal(after.featuresConfirmedAt, "2026-12-10T00:00:00.000Z", "eine vorhandene Bestaetigung bleibt");
 });
 
@@ -185,4 +186,15 @@ test("Schreibweg: ohne Config-Writer oder Validator gibt es keinen Mutator; gesc
     () => createExperienceSetupMutator({ api: fakeHost({}).api, validate: () => {}, touched: ["experience.level", "merging.autoApply"] }),
     (e) => e.code === "guarded_path",
   );
+});
+
+test("Dashboard-Zustand: unchosen sobald ein Agent keine Stufe hat, nicht nur der erste", () => {
+  const raw = { experience: { agents: { main: "genau" } } };
+  const gate = gateOver(raw);
+  assert.equal(gate.state("main").state === "unchosen", false);
+  assert.equal(worstExperienceState(gate, ["main", "other"]).state, "unchosen");
+  assert.equal(projectExperience(worstExperienceState(gate, ["main", "other"])).banner?.kind, "unchosen");
+  assert.notEqual(worstExperienceState(gate, ["main"]).state, "unchosen");
+  assert.notEqual(worstExperienceState(gateOver({ experience: { level: "genau" } }), ["a", "b"]).state, "unchosen");
+  assert.ok(worstExperienceState(gate, []));
 });

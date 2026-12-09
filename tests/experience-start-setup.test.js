@@ -134,6 +134,13 @@ describe("experience: Ungewaehlt", () => {
 });
 
 describe("experience: Stufenwahl in der Einrichtung", () => {
+  it("setup safe bleibt ein Profil und verweist auf die Stufe", async (t) => {
+    const h = harness(t);
+    const result = await h.run("plur1bus", "setup safe");
+    assert.match(result.text, /\/plur1bus setup leicht/);
+    assert.equal(h.entryConfig().experience, undefined, "das Profil setzt keine Stufe");
+  });
+
   it("setup leicht schreibt nur die Stufe, gilt sofort und ist idempotent", async (t) => {
     const h = harness(t);
     const before = structuredClone(h.entryConfig());
@@ -142,7 +149,7 @@ describe("experience: Stufenwahl in der Einrichtung", () => {
     assert.match(result.text, /ohne Neustart/);
     const after = h.entryConfig();
     assert.equal(after.experience.level, "leicht");
-    assert.equal(after.setupProfile, "safe", "Alias: leicht = safe, der Enum bleibt");
+    assert.equal(after.setupProfile, "custom", "neutral: es wurde kein Profil angewendet");
     assert.ok(Date.parse(after.featuresConfirmedAt) > 0);
     const { experience, setupProfile, featuresConfirmedAt, ...rest } = after;
     assert.deepEqual(rest, before, "keine Einzelschalter geschrieben");
