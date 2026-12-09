@@ -72,6 +72,22 @@ describe("7.25.3 chronologicalGrouping under a tight budget", () => {
   });
 });
 
+describe("7.25.3 chronologicalGrouping keeps primary hits ahead of the semantic lens", () => {
+  const primary = [1, 2, 3, 4, 5].map((i) => mem(`m${i}`, i + 1));
+  const lens = [1, 2, 3].map((i) => mem(`l${i}`, i + 10));
+
+  it("keeps the same primary hits as with the switch off under a tight budget", () => {
+    const budget = formatRelevantMemoriesContext(primary, { now: NOW }).length + 700;
+    const off = formatRelevantMemoriesContext(primary, { now: NOW, semanticLensMemories: lens, maxTotalChars: budget });
+    const on = formatRelevantMemoriesContext(primary, {
+      now: NOW, semanticLensMemories: lens, maxTotalChars: budget, chronologicalGrouping: true });
+    const primaryIds = (block) => ids(block).filter((id) => id.startsWith("m")).sort();
+    assert.ok(primaryIds(off).length >= 3);
+    assert.deepEqual(primaryIds(on), primaryIds(off));
+    assert.ok(on.length <= budget);
+  });
+});
+
 describe("7.25.3 relativeFreshness only for real supersession", () => {
   const opts = { now: NOW, chronologicalGrouping: true, relativeFreshness: true };
 
@@ -95,6 +111,12 @@ describe("7.25.3 relativeFreshness only for real supersession", () => {
     const block = formatRelevantMemoriesContext([mem("old", 3, { supersededBy: "new" }), mem("new", 20)], opts);
     assert.match(block, /id="old"[^>]*scope-recency="superseded-by-later-entry-in-context"/);
     assert.match(block, /id="new"[^>]*scope-recency="latest-in-scope"/);
+  });
+
+  it("a supersededBy target that is older (contradiction winner) gets no label", () => {
+    const block = formatRelevantMemoriesContext(
+      [mem("loser", 20, { supersededBy: "winner", status: "superseded-in-context" }), mem("winner", 3)], opts);
+    assert.ok(!/<memory-record[^>]*scope-recency=/.test(block));
   });
 
   it("a relation whose newer record is not rendered gives no label", () => {

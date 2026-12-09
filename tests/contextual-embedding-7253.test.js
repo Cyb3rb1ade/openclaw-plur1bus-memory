@@ -269,6 +269,17 @@ describe("Config-Auflösung und Schema-Konsistenz", () => {
     assert.equal(et.contextualEmbeddingStartupNotice({ enabled: true }), "");
     assert.match(et.contextualEmbeddingStartupNotice({ enabled: true, contextual: true }), /mixed until/);
   });
+  it("Startmeldung nicht bei cleanText.enabled=false, auch nicht über captureContextualEmbedding", () => {
+    assert.equal(et.contextualEmbeddingStartupNotice({ enabled: false, contextual: true }, { captureContextualEmbedding: true }), "");
+    assert.match(et.contextualEmbeddingStartupNotice({ enabled: true }, { captureContextualEmbedding: true }), /mixed until/);
+  });
+  it("Lead-Auszug schneidet kein Emoji in der Mitte durch", () => {
+    const prev = { role: "user", content: `${"a".repeat(71)}\u{1F600} und danach noch mehr Text` };
+    const target = { role: "user", content: "Ja, genau das." };
+    const lead = deriveTurnContextLead([prev, target], target);
+    assert.equal(lead, `User: ${"a".repeat(71)}`);
+    assert.ok(!/[\uD800-\uDBFF]$/.test(lead));
+  });
 });
 
 describe("MemoryDB: Spalten für den Kontextkopf", () => {

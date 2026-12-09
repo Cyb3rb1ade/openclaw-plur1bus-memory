@@ -725,3 +725,18 @@ test("the shared deploy lock waits for a preceding holder to release it",
     }
     assert.deepEqual(await exited, [0, null]);
   });
+
+test("apply clears a stored contextual header because the new vector is embedded without it", async () => {
+  const memory = row("The instrument on this test bench has a synthetic serial number.",
+    { embeddingContextHeader: "Vorher: private Nachricht", embeddingContextVersion: 1n });
+  const f = await setup([memory], [event(memory.text, { seq: 1 })]);
+  const snap = await snapshot(f);
+  const applied = await cli(f, ["--apply", "--snapshot", snap], {
+    createEmbedder: async () => ({ dimensions: 2, embedBatch: async (texts) => texts.map(() => [1, 0]) }),
+  });
+  assert.equal(applied.code, 0, applied.error);
+  assert.equal(applied.result.written, 1);
+  const stored = (await storedRows(f)).find((r) => r.id === memory.id);
+  assert.equal(stored.embeddingContextHeader, "");
+  assert.equal(Number(stored.embeddingContextVersion), 0);
+});

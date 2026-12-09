@@ -6,7 +6,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
-import { runRecallPipeline, rerankerDocumentText } from "../lib/recall-pipeline.js";
+import { runRecallPipeline, rerankerDocumentText, selectRerankInput } from "../lib/recall-pipeline.js";
 import { CohereRerankerProvider } from "../lib/providers/reranker-cohere.js";
 import { RemoteRerankerProvider } from "../lib/providers/reranker-remote.js";
 import { ChainedRerankerProvider } from "../lib/providers/reranker-chained.js";
@@ -284,5 +284,72 @@ describe("the reranker input is observable per recall", () => {
 
   it("timer summaries without annotations keep their old shape", () => {
     assert.equal(Object.hasOwn(createRecallPhaseTimer().summary(), "annotations"), false);
+  });
+});
+
+describe("selectRerankInput protects lexical-arm entries", () => {
+  it("never displaces a lexical entry for a waiting scope candidate", () => {
+    const cands = Array.from({ length: 6 }, (_, i) => ({ id: `c${i}` }));
+    cands[3].retrievalArm = "lexical";
+    cands[4].retrievalArm = "lexical";
+    cands[5].retrievalArm = "scope";
+    const out = selectRerankInput(cands, 5, 1);
+    assert.equal(out.length, 5);
+    assert.ok(out.includes(cands[3]) && out.includes(cands[4]));
+    assert.ok(out.includes(cands[5]));
+    assert.ok(!out.includes(cands[2]));
+  });
+});
+
+describe("the adaptive tail rerank respects the recall soft budget", () => {
+  function budgetedTimer({ exceededAfterFirstCall, deadlineMs, state }) {
+    const inner = createRecallPhaseTimer();
+    return Object.assign(Object.create(inner), {
+      start: (p) => inner.start(p), end: (p) => inner.end(p), summary: () => inner.summary(),
+      isSoftBudgetExceeded: () => exceededAfterFirstCall && state.calls > 0,
+      softDeadlineAt: () => (deadlineMs ? state.firstCallAt + deadlineMs : 0),
+    });
+  }
+
+  it("skips the tail call when the soft budget is spent after stage one", async () => {
+    const calls = [];
+    const state = { calls: 0 };
+    const reranker = scoringReranker(flat, calls);
+    const inner = reranker.rerank;
+    reranker.rerank = async (...args) => { const r = await inner.apply(reranker, args); state.calls++; return r; };
+    const out = await runRecallPipeline(opts(rows30(), reranker, {
+      adaptiveWidth: { mode: "on" }, phaseTimer: budgetedTimer({ exceededAfterFirstCall: true, state }),
+    }));
+    assert.equal(calls.length, 1);
+    assert.ok(out.memories.length > 0);
+  });
+
+  it("limits the tail call's timeout to the time left until the soft deadline", async () => {
+    const calls = [];
+    const state = { calls: 0, firstCallAt: Date.now() };
+    let tailSignal = null;
+    const reranker = {
+      async rerank(_q, docs, _limit, o) {
+        calls.push(docs.slice());
+        if (calls.length === 2) tailSignal = o?.signal ?? null;
+        state.calls++;
+        state.firstCallAt = Date.now();
+        return docs.map((doc, index) => ({ index, relevance_score: flat(Number(/^topic(\d+)/.exec(doc)?.[1] ?? -1)) }))
+          .sort((a, b) => b.relevance_score - a.relevance_score);
+      },
+    };
+    const timer = budgetedTimer({ exceededAfterFirstCall: false, deadlineMs: 400, state });
+    await runRecallPipeline(opts(rows30(), reranker, {
+      adaptiveWidth: { mode: "on" }, phaseTimer: timer, rerankerTimeoutMs: 60_000,
+    }));
+    assert.equal(calls.length, 2);
+    assert.ok(tailSignal, "tail call received a signal");
+    // 60 s without the cap; with it the signal aborts within the remaining soft time.
+    const t0 = Date.now();
+    await Promise.race([
+      new Promise((resolve) => { if (tailSignal.aborted) resolve(); else tailSignal.addEventListener("abort", resolve, { once: true }); }),
+      new Promise((resolve) => setTimeout(resolve, 2000)),
+    ]);
+    assert.ok(tailSignal.aborted, `not aborted after ${Date.now() - t0} ms`);
   });
 });

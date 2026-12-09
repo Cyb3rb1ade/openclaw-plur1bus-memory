@@ -362,6 +362,32 @@ nicht vom Neo-Vorlauf aufgebraucht wird:
 - Ein Stall des Main-Threads (Logzeile `main-thread stall`) unterbricht auch
   Timer; ist er länger als das Budget, bleibt der Recall leer.
 
+- `recall.softBudgetMinProcessingRatio` (Standard `0.5`, Bereich 0–1): Anteil
+  von `recall.softBudgetMs`, der einem Recall als Bearbeitungszeit zusteht,
+  sobald er seinen Platz im Scheduler hat. Wartezeit in der Schlange kann das
+  weiche Budget so nicht mehr aufbrauchen; `runtime.recallTimeoutMs` begrenzt
+  die Gesamtzeit weiterhin. `0` stellt das Verhalten von 7.25.2 wieder her.
+
+### Nachbarturns (`recall.neighborExpansion`, 7.25.3)
+
+Nach dem Rerank holt der Recall zu den besten Treffern die benachbarten Turns
+derselben Sitzung (`sessionKey`) dazu, mit denselben Lebenszyklus- und
+ACL-Toren wie der Hauptweg. Der Code schaltet das nur bei `enabled: true` ein;
+das empfohlene Profil setzt es.
+
+| Feld | Vorgabe | Wirkung |
+|------|---------|---------|
+| `window` | 1 | Nachbarn je Seite (1–2) |
+| `maxAnchorRecords` | 8 | höchstens so viele Treffer dienen als Anker (1–20) |
+| `maxAddedRecords` | 12 | höchstens so viele Nachbarn werden angehängt (1–30) |
+| `timeoutMs` | 400 | Zeitbudget der Lesungen (50–3000) |
+
+Die Lesungen sind je Sitzung gebündelt. Mit BTree-Indizes auf `sessionKey` und
+`createdAt` sind sie deutlich schneller als ein Volltabellen-Scan; die Indizes
+legt die tägliche Konsolidierung (`consolidate-daily`) beim LanceDB-optimize an,
+innerhalb der Optimize-Sperre und nur, wenn mindestens 60 s des Budgets übrig
+sind. Ein Fehler dabei bricht den optimize nicht ab.
+
 ### Volltext-Arm (`recall.lexicalArm`, Standard aus)
 
 - Ergänzt den Vektor-Recall um Zeilen, die Wörter der Nachricht enthalten,

@@ -45,9 +45,9 @@ describe("optimizeTable with ensureScalarIndexes", () => {
     const plain = await adapter.optimizeTable("main", { timeoutMs: 20_000 });
     assert.equal("scalarIndexes" in plain, false);
     assert.deepEqual(table.created, []);
-    const first = await adapter.optimizeTable("main", { timeoutMs: 20_000, ensureScalarIndexes: true });
+    const first = await adapter.optimizeTable("main", { timeoutMs: 600_000, ensureScalarIndexes: true });
     assert.deepEqual(first.scalarIndexes, { created: ["sessionKey", "createdAt"], present: [], failed: [] });
-    const second = await adapter.optimizeTable("main", { timeoutMs: 20_000, ensureScalarIndexes: true });
+    const second = await adapter.optimizeTable("main", { timeoutMs: 600_000, ensureScalarIndexes: true });
     assert.deepEqual(second.scalarIndexes, { created: [], present: ["sessionKey", "createdAt"], failed: [] });
     assert.deepEqual(table.created, ["sessionKey", "createdAt"]);
   });
@@ -56,7 +56,7 @@ describe("optimizeTable with ensureScalarIndexes", () => {
     const table = makeTable({ existing: ["createdAt"] });
     let lanceOpts = null;
     table.optimize = async (opts) => { lanceOpts = opts; return {}; };
-    const result = await adapterFor(table).optimizeTable("main", { timeoutMs: 20_000, ensureScalarIndexes: true });
+    const result = await adapterFor(table).optimizeTable("main", { timeoutMs: 600_000, ensureScalarIndexes: true });
     assert.deepEqual(result.scalarIndexes, { created: ["sessionKey"], present: ["createdAt"], failed: [] });
     assert.equal("ensureScalarIndexes" in lanceOpts, false);
   });
@@ -64,21 +64,57 @@ describe("optimizeTable with ensureScalarIndexes", () => {
   it("a failing index never fails the optimize and is logged", async () => {
     const warnings = [];
     const table = makeTable({ failOn: ["sessionKey"] });
-    const result = await adapterFor(table, warnings).optimizeTable("main", { timeoutMs: 20_000, ensureScalarIndexes: true });
+    const result = await adapterFor(table, warnings).optimizeTable("main", { timeoutMs: 600_000, ensureScalarIndexes: true });
     assert.equal(result.ok, true);
     assert.deepEqual(result.scalarIndexes, { created: ["createdAt"], present: [], failed: ["sessionKey"] });
     assert.ok(warnings.some((m) => /Skalarindex 'sessionKey'/.test(m)));
 
     const warnings2 = [];
-    const listFail = await adapterFor(makeTable({ failList: true }), warnings2).optimizeTable("main", { timeoutMs: 20_000, ensureScalarIndexes: true });
+    const listFail = await adapterFor(makeTable({ failList: true }), warnings2).optimizeTable("main", { timeoutMs: 600_000, ensureScalarIndexes: true });
     assert.equal(listFail.ok, true);
     assert.equal(listFail.scalarIndexes.failed, true);
     assert.ok(warnings2.length >= 1);
   });
 
+  it("skips the step when less than 60 s of the optimize budget is left", async () => {
+    const table = makeTable();
+    const result = await adapterFor(table).optimizeTable("main", { timeoutMs: 20_000, ensureScalarIndexes: true });
+    assert.equal(result.ok, true);
+    assert.equal(result.scalarIndexes.skipped, "deadline");
+    assert.deepEqual(result.scalarIndexes.created, []);
+    assert.deepEqual(table.created, []);
+  });
+
+  it("keeps the optimize locks until a timed-out native index build has settled", async () => {
+    const table = makeTable();
+    let finishBuild;
+    const building = new Promise((resolve) => { finishBuild = resolve; });
+    const original = table.createIndex;
+    table.createIndex = (column, opts) => (column === "sessionKey" ? building.then(() => original(column, opts)) : original(column, opts));
+    const realSetTimeout = globalThis.setTimeout;
+    // Shrink only the 60 s index timeout so the test does not wait a minute.
+    globalThis.setTimeout = (fn, ms, ...rest) => realSetTimeout(fn, ms === 60_000 ? 30 : ms, ...rest);
+    const adapter = adapterFor(table);
+    let second;
+    try {
+      const first = await adapter.optimizeTable("main", { timeoutMs: 600_000, ensureScalarIndexes: true });
+      assert.deepEqual(first.scalarIndexes.failed, ["sessionKey"]);
+      // A second optimize of the same table queues behind the still-running native build.
+      let secondDone = false;
+      second = adapter.optimizeTable("main", { timeoutMs: 600_000 }).then((r) => { secondDone = true; return r; });
+      await new Promise((resolve) => realSetTimeout(resolve, 100));
+      assert.equal(secondDone, false, "lock released before the native build settled");
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+    }
+    finishBuild();
+    const result = await second;
+    assert.equal(result.ok, true);
+  });
+
   it("a table without index support is skipped quietly", async () => {
     const table = { optimize: async () => ({}) };
-    const result = await adapterFor(table).optimizeTable("main", { timeoutMs: 20_000, ensureScalarIndexes: true });
+    const result = await adapterFor(table).optimizeTable("main", { timeoutMs: 600_000, ensureScalarIndexes: true });
     assert.equal(result.ok, true);
     assert.equal(result.scalarIndexes.unsupported, true);
   });

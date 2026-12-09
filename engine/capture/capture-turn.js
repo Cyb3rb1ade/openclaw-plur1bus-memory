@@ -41,7 +41,7 @@ import { isWorkspaceSubagent } from "../../lib/chat-model.js";
 import { normalizeMemorySessionKey } from "../../lib/query-echo.js";
 import { sourceMessageIdForCapture } from "../../lib/source-message-id.js";
 import { isContentFreeHostEnvelope } from "../../lib/recall-quality.js";
-import { applyContextualEmbeddingHeader, buildContextualEmbeddingHeader, EMBEDDING_CONTEXT_VERSION, isContextualEmbeddingMode, prepareEmbeddingText } from "../../lib/embedding-text.js";
+import { applyContextualEmbeddingHeader, buildContextualEmbeddingHeader, EMBEDDING_CONTEXT_VERSION, isContextualEmbeddingMode, prepareEmbeddingText, safeSliceUtf16 } from "../../lib/embedding-text.js";
 import { extractGroupSessionLocation, extractGroupSpeakerContext, groupAddressingByMessage, groupSpeakerBody, groupSpeakerKey, groupSpeakerPrefix } from "../../lib/group-speaker-context.js";
 import { safeDebug, trySafeWarn } from "../../lib/safe-logging.js";
 import { appendDestructiveOpLog } from "../../lib/sql-safety.js";
@@ -206,7 +206,7 @@ export function deriveTurnContextLead(eventMessages, targetMsg) {
     const raw = contextLeadTextOf(prev);
     if (!raw) continue;
     const label = prev.role === "assistant" ? "Assistant" : "User";
-    snippets.unshift(`${label}: ${raw.slice(0, 72)}`);
+    snippets.unshift(`${label}: ${safeSliceUtf16(raw, 72)}`);
   }
   return snippets.join(" / ");
 }

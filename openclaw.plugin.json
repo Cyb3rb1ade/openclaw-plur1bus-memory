@@ -2493,6 +2493,7 @@
               "timeoutMs": {
                 "type": "integer",
                 "minimum": 50,
+                "default": 400,
                 "maximum": 3000
               }
             }

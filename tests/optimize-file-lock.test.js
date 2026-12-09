@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 
 import { createFragmentCompactor } from "../engine/store/fragment-compactor.js";
 import { createDbAdapter } from "../lib/db-adapter.js";
+import { tryAcquireOptimizeLock } from "../lib/optimize-file-lock.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -246,7 +247,7 @@ describe("cross-process optimize lock (adapter)", () => {
 
   it("two real processes: the second one skips while the first holds the lock", async () => {
     const { basePath } = makeStore();
-    const lib = fileURLToPath(new URL("../lib/optimize-file-lock.js", import.meta.url));
+    const lib = new URL("../lib/optimize-file-lock.js", import.meta.url).href;
     const holder = spawn(process.execPath, ["--input-type=module", "-e", `
       import { tryAcquireOptimizeLock } from ${JSON.stringify(lib)};
       const lock = tryAcquireOptimizeLock(${JSON.stringify(basePath)}, "agent-x");
@@ -264,8 +265,28 @@ describe("cross-process optimize lock (adapter)", () => {
       assert.equal(result.foreignLock, true);
       assert.deepEqual(calls, []);
     } finally {
+      // Wait for the exit so no handle in the temp dir is open while it is removed (Windows).
+      const exited = holder.exitCode !== null || holder.signalCode !== null
+        ? Promise.resolve() : new Promise((resolve) => holder.once("exit", resolve));
       holder.kill("SIGKILL");
+      await exited;
     }
+  });
+});
+
+describe("permanently refused lock file (7.25.3)", () => {
+  it("reports lock-unavailable instead of a foreign holder when no lock file exists", () => {
+    const { basePath, lockPath } = makeStore();
+    const { log, logger } = logs();
+    const denied = Object.assign(new Error("denied"), { code: "EPERM" });
+    const attempt = tryAcquireOptimizeLock(basePath, "agent-x", {
+      logger, platform: "win32", openSync: () => { throw denied; },
+    });
+    assert.equal(attempt.acquired, false);
+    assert.equal(attempt.error, "lock-unavailable");
+    assert.equal("holder" in attempt, false);
+    assert.equal(existsSync(lockPath), false);
+    assert.ok(log.debug.length > 0);
   });
 });
 

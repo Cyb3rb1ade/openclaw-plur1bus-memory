@@ -30,6 +30,13 @@ const EVIDENCE = { updateSource: "test", updateEvidence: "unit test", confidence
 const EMPTY_WORKSPACE_ALIASES = Object.freeze({ paths: Object.freeze([]), aliases: Object.freeze([]) });
 
 describe("safeUpdate — supersede-after-store ordering", () => {
+  it("keeps a BigInt embeddingContextVersion of the old row with the inherited vector", () => {
+    const next = buildUpdateEntry({ ...OLD_ROW, embeddingContextHeader: "Vorher", embeddingContextVersion: 1n },
+      { text: "Corrected fact" }, EVIDENCE);
+    assert.equal(next.embeddingContextHeader, "Vorher");
+    assert.equal(Number(next.embeddingContextVersion), 1);
+  });
+
   it("preserves the exact valid binding for workspace and user replacements", () => {
     const workspaceNext = buildUpdateEntry({
       ...OLD_ROW,
