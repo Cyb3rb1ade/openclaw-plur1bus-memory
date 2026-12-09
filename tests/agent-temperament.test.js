@@ -300,11 +300,10 @@ describe("Temperament: Dashboard-Aktion", () => {
       { agentId: "heisenberg", temperament: "kühl" },
       { agentId: "default", temperament: "" },
     ]);
-    assert.deepEqual(logs, [
-      "memory-lancedb-namespaced: dashboard temperament.set agent=main temperament=warm",
-      "memory-lancedb-namespaced: dashboard temperament.set agent=heisenberg temperament=kühl",
-      "memory-lancedb-namespaced: dashboard temperament.set agent=default temperament=(no own choice)",
-    ]);
+    // 7.25.4: one generic audit line per successful dashboard write (JSON entry).
+    assert.deepEqual(logs.map((line) => JSON.parse(line.slice(line.indexOf("{"))).temperament), ["warm", "kühl", ""]);
+    assert.deepEqual(logs.map((line) => JSON.parse(line.slice(line.indexOf("{"))).agent), ["main", "heisenberg", "default"]);
+    assert.ok(logs.every((line) => line.startsWith("memory-lancedb-namespaced: dashboard write {")));
     for (const pairs of [{ agent: "main", temperament: "cholerisch" }, { agent: "__proto__", temperament: "warm" }, { agent: "main" }, { temperament: "warm" }]) {
       assert.deepEqual(await apply(pairs), { ok: false, code: "denied_choice" }, JSON.stringify(pairs));
     }
@@ -501,7 +500,8 @@ describe("Temperament: vom Klick bis zum Stimmungs-Pool", () => {
     const fresh = await token();
     assert.equal((await post({ ...form, form_token: fresh })).location, "/plugins/memory-lancedb-namespaced/control?result=temperament_saved");
     assert.equal((await post({ ...form, temperament: "warm", form_token: fresh })).location, "/plugins/memory-lancedb-namespaced/control?result=denied_token", "Token nur einmal");
-    assert.deepEqual(logs, ["memory-lancedb-namespaced: dashboard temperament.set agent=heisenberg temperament=stoisch"]);
+    assert.equal(logs.length, 1);
+    assert.equal(JSON.parse(logs[0].slice(logs[0].indexOf("{"))).temperament, "stoisch");
 
     // Datei: genau der Eintrag des Befehls; alles andere unverändert.
     const saved = JSON.parse(readFileSync(file, "utf8"));
@@ -535,17 +535,16 @@ describe("Temperament: vom Klick bis zum Stimmungs-Pool", () => {
     assert.deepEqual([...pendingChanges(reloaded, readPluginConfigFile({ path: file }).config)], [], "nach dem Reload keine Markierung");
   });
 
-  it("nimmt den Weg aus dem Sandbox-Frame (GET mit via=fetch) samt kühl und Aufheben", async () => {
+  it("nimmt den Weg aus dem Sandbox-Frame (POST mit via=fetch) samt kühl und Aufheben", async () => {
     const { file } = hostFile();
-    const { call, token } = harness(file, resolveEffectiveConfig(pluginConfig(HOST)));
-    const query = (pairs) => `/plugins/memory-lancedb-namespaced/control?${new URLSearchParams(pairs).toString()}`;
-    const saved = await call({ method: "GET", url: query({ action: "temperament.set", agent: "main", temperament: "kühl", form_token: await token(), via: "fetch" }) });
+    const { call, token, post } = harness(file, resolveEffectiveConfig(pluginConfig(HOST)));
+    const saved = await post({ action: "temperament.set", agent: "main", temperament: "kühl", form_token: await token(), via: "fetch" });
     assert.equal(saved.status, 204);
     const banner = await call({ method: "GET", url: "/plugins/memory-lancedb-namespaced/control" });
     assert.match(banner.body, /Temperament saved to openclaw\.json/);
     assert.deepEqual(pluginConfig(JSON.parse(readFileSync(file, "utf8"))).emotion.temperaments.main, temperamentEntry("kühl"));
 
-    const reset = await call({ method: "GET", url: query({ action: "temperament.set", agent: "default", temperament: "", form_token: await token(), via: "fetch" }) });
+    const reset = await post({ action: "temperament.set", agent: "default", temperament: "", form_token: await token(), via: "fetch" });
     assert.equal(reset.status, 204);
     const after = pluginConfig(JSON.parse(readFileSync(file, "utf8")));
     assert.equal(Object.hasOwn(after.emotion.temperaments, "default"), false);

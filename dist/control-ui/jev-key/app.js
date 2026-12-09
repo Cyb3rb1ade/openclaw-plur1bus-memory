@@ -46,6 +46,28 @@ export const ADMIN_CONTROL_ACTIONS = new Set([
   "reembedding.switch",
   "reembedding.rollback",
 ]);
+// Approving or withdrawing a mined skill changes the agent's active
+// instructions: admin-tier like the server's `controlActionTier`.
+export const ADMIN_SKILL_CONTROL_ACTIONS = new Set(["skill.approve", "skill.retire"]);
+
+/**
+ * Whether one dashboard action needs operator.admin. Mirrors the server's
+ * `controlActionTier`: re-embedding steps, skill approve/retire, a guarded setting (the catalog marks
+ * it), and a switch to the custom remote reranker.
+ * @param {string} action Dashboard action id.
+ * @param {object} [payload] Action payload.
+ * @param {Array<object>} [settingsCatalog] `controlUi.settingsCatalog`.
+ * @returns {boolean}
+ */
+export function isAdminControlAction(action, payload = {}, settingsCatalog = []) {
+  if (ADMIN_CONTROL_ACTIONS.has(action) || ADMIN_SKILL_CONTROL_ACTIONS.has(action)) return true;
+  if (action === "setting.set") {
+    const entry = Array.isArray(settingsCatalog) ? settingsCatalog.find((item) => item?.id === payload?.setting) : null;
+    return entry?.guarded === true;
+  }
+  if (action === "reranker.set") return payload?.choice === "remote";
+  return false;
+}
 
 /**
  * Compute next poll interval in milliseconds for the user's selected cadence.
@@ -601,7 +623,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
   async function runAction(busyKey, action, payload = {}) {
     if (disposed) return { ok: false, code: "disposed" };
     const gates = computeWriteGates();
-    const isAdminAction = ADMIN_CONTROL_ACTIONS.has(action);
+    const isAdminAction = isAdminControlAction(action, payload, state.snapshot?.controlUi?.settingsCatalog);
     const { t } = createTranslator(effectiveLang());
 
     if (isAdminAction) {

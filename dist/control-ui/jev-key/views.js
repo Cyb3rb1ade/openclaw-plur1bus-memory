@@ -495,7 +495,26 @@ export function renderModelCombobox(doc, {
   return wrap;
 }
 
-export function renderSettingControl(doc, setting, ctx, { models = [] } = {}) {
+/**
+ * Render one setting. A guarded setting (security-relevant switch) is editable
+ * only with operator.admin; with write access alone it is shown locked, with a
+ * note that says why. `runAction` routes it to plur1bus.control.adminAction.
+ */
+export function renderSettingControl(doc, setting, ctx, opts = {}) {
+  const guarded = setting?.guarded === true;
+  const canEdit = guarded ? ctx.canAdminAll === true : ctx.canWriteAll;
+  const row = renderSettingControlRow(doc, setting, { ...ctx, canWriteAll: canEdit }, opts);
+  if (guarded && !canEdit && ctx.canWriteAll && row && typeof row.appendChild === "function") {
+    row.appendChild(el(doc, "div", {
+      className: "pb-setting-help pb-guarded-note",
+      "data-admin-required": "true",
+      text: ctx.t("guardedNeedsAdmin"),
+    }));
+  }
+  return row;
+}
+
+function renderSettingControlRow(doc, setting, ctx, { models = [] } = {}) {
   const { t, lang, pendingSet, canWriteAll, busyKeys, runAction } = ctx;
   const busyKey = `setting:${setting.id}`;
   const isBusy = busyKeys.has(busyKey);
@@ -1306,7 +1325,7 @@ function renderCaptureInlineControls(doc, ctx) {
 }
 
 function renderRerankerInlineControls(doc, ctx) {
-  const { status, controlUi, state, setState, t, lang, pendingSet, canWriteReranker, busyKeys, runAction } = ctx;
+  const { status, controlUi, state, setState, t, lang, pendingSet, canWriteReranker, canAdminAll, busyKeys, runAction } = ctx;
   const choices = Array.isArray(controlUi?.rerankerChoices) && controlUi.rerankerChoices.length
     ? controlUi.rerankerChoices
     : FALLBACK_RERANKER_CHOICES;
@@ -1329,12 +1348,12 @@ function renderRerankerInlineControls(doc, ctx) {
     className: "pb-input",
     placeholder: "https://rerank.example.com/v1/rerank",
     value: state.rerankerBaseUrl || "",
-    disabled: !canWriteReranker,
+    disabled: !canAdminAll,
     onInput: (e) => setState({ rerankerBaseUrl: e.target.value }, { silent: true }),
   });
   const remoteProtocol = el(doc, "select", {
     className: "pb-select",
-    disabled: !canWriteReranker,
+    disabled: !canAdminAll,
     onChange: (e) => setState({ rerankerProtocol: e.target.value }, { silent: true }),
   }, ["cohere", "jina", "voyage", "tei"].map((p) => el(doc, "option", { value: p, selected: (state.rerankerProtocol || "cohere") === p, text: p })));
   const remoteModel = el(doc, "input", {
@@ -1364,13 +1383,14 @@ function renderRerankerInlineControls(doc, ctx) {
           el(doc, "div", { className: "pb-setting-label", text: locRr.label }),
           el(doc, "div", { className: "pb-setting-help", text: locRr.detail }),
           needsKey ? el(doc, "div", { className: "pb-muted", style: { color: "var(--pb-warn)" }, text: t("rerankerNeedsKey") }) : null,
+          choice.id === "remote" && !canAdminAll ? el(doc, "div", { className: "pb-muted", "data-admin-required": "true", text: t("rerankerRemoteAdminOnly") }) : null,
         ),
         isCurrent
           ? renderBadge(doc, "current", lang)
           : el(doc, "button", {
               type: "button",
               className: "pb-btn pb-btn-sm",
-              disabled: !canWriteReranker || needsKey || busyKeys.has(busyKey),
+              disabled: !canWriteReranker || needsKey || busyKeys.has(busyKey) || (choice.id === "remote" && !canAdminAll),
               text: busyKeys.has(busyKey) ? t("saving") : t("switchBtn"),
               onClick: () => {
                 const payload = { choice: choice.id };
@@ -1390,8 +1410,12 @@ function renderRerankerInlineControls(doc, ctx) {
       ? el(doc, "details", { className: "pb-adv-drawer" },
           el(doc, "summary", { text: t("rerankerCustomEndpoint") }),
           el(doc, "div", { className: "pb-adv-body" },
-            el(doc, "div", { className: "pb-setting-row" }, el(doc, "span", { className: "pb-setting-label", text: t("rerankerBaseUrl") }), remoteUrl),
-            el(doc, "div", { className: "pb-setting-row" }, el(doc, "span", { className: "pb-setting-label", text: t("rerankerProtocol") }), remoteProtocol),
+            canAdminAll
+              ? el(doc, "div", { className: "pb-setting-row" }, el(doc, "span", { className: "pb-setting-label", text: t("rerankerBaseUrl") }), remoteUrl)
+              : el(doc, "div", { className: "pb-setting-help", "data-admin-required": "true", text: t("rerankerRemoteAdminOnly") }),
+            canAdminAll
+              ? el(doc, "div", { className: "pb-setting-row" }, el(doc, "span", { className: "pb-setting-label", text: t("rerankerProtocol") }), remoteProtocol)
+              : null,
             el(doc, "div", { className: "pb-setting-row" }, el(doc, "span", { className: "pb-setting-label", text: t("rerankerModel") }), remoteModel),
           ),
         )
@@ -1947,7 +1971,7 @@ export function renderModelsView(doc, ctx) {
  * VIEW 4: Skills & Curation
  * -------------------------------------------------------------------------- */
 export function renderSkillsView(doc, ctx) {
-  const { status, state, setState, t, lang, canWriteAll, busyKeys, runAction, confirmAction } = ctx;
+  const { status, state, setState, t, lang, canWriteAll, canAdminAll, busyKeys, runAction, confirmAction } = ctx;
   const sw = status.skillWorkshop || {};
   const counts = sw.counts || { pending: 0, active: 0, rejected: 0 };
   const available = sw.available === true;
@@ -2026,16 +2050,24 @@ export function renderSkillsView(doc, ctx) {
         const st = proposal.status || "pending_review";
         const conf = Number.isFinite(proposal.confidence) ? `${Math.round(proposal.confidence * 100)}%` : "—";
         const actions = [];
+        // Approve and withdraw change the agent's active instructions: they run
+        // as operator.admin (plur1bus.control.adminAction). Without it they stay
+        // visible but locked, with the admin hint; declining needs only write.
+        const adminLocked = !canAdminAll;
+        let adminHint = null;
         if (canWriteAll && available) {
+          if (adminLocked && !(st === "pending_review" && !proposal.bound)) {
+            adminHint = el(doc, "div", { className: "pb-muted", "data-admin-required": "true", text: t("skillsAdminRequired") });
+          }
           if (st === "pending_review" && proposal.bound) {
             actions.push(el(doc, "button", {
-              type: "button", className: "pb-btn pb-btn-sm pb-btn-primary", disabled: busy, text: t("skillsApprove"),
+              type: "button", className: "pb-btn pb-btn-sm pb-btn-primary", disabled: busy || adminLocked, text: t("skillsApprove"),
               onClick: () => runAction(busyKey, "skill.approve", { agent: agentId, proposal: proposal.id }),
             }));
           }
           if (st === "activation_partial") {
             actions.push(el(doc, "button", {
-              type: "button", className: "pb-btn pb-btn-sm pb-btn-primary", disabled: busy, text: t("skillsFinishApproval"),
+              type: "button", className: "pb-btn pb-btn-sm pb-btn-primary", disabled: busy || adminLocked, text: t("skillsFinishApproval"),
               onClick: () => runAction(busyKey, "skill.approve", { agent: agentId, proposal: proposal.id }),
             }));
           }
@@ -2051,7 +2083,7 @@ export function renderSkillsView(doc, ctx) {
             }));
           } else {
             actions.push(el(doc, "button", {
-              type: "button", className: "pb-btn pb-btn-sm pb-btn-danger", disabled: busy, text: t("skillsWithdraw"),
+              type: "button", className: "pb-btn pb-btn-sm pb-btn-danger", disabled: busy || adminLocked, text: t("skillsWithdraw"),
               onClick: () => confirmAction({
                 title: t("skillsConfirmWithdrawTitle"),
                 body: t("skillsConfirmWithdrawBody", { name: proposal.title || proposal.skillName, agent: agentId }),
@@ -2077,6 +2109,7 @@ export function renderSkillsView(doc, ctx) {
             el(doc, "summary", { text: t("skillsInstructions") }),
             el(doc, "pre", { className: "pb-pre", text: proposal.instructions || "—" }),
           ),
+          adminHint,
           actions.length ? el(doc, "div", { className: "pb-row" }, ...actions) : null,
         );
       }))

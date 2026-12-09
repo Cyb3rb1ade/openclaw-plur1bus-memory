@@ -455,7 +455,11 @@ describe("2026 WebUI Redesign: SSR bug fixes and visual workspace", () => {
 
     // Exact DASHBOARD_SETTINGS count parity
     const settingForms = html.match(/name="action" value="setting\.set"/g) || [];
-    assert.equal(settingForms.length, DASHBOARD_SETTINGS.length);
+    // 7.25.4: guarded switches need operator.admin; the HTTP page has no admin scope and renders them locked, without a form.
+    assert.equal(settingForms.length, DASHBOARD_SETTINGS.filter((setting) => setting.guarded !== true).length);
+    assert.ok(DASHBOARD_SETTINGS.some((setting) => setting.guarded === true));
+    assert.match(html, /class="setting-row is-guarded"/);
+    assert.match(html, /Needs operator\.admin[^<]*Braucht operator\.admin/);
 
     // Compact button guarded by isPartitionId
     assert.match(html, /name="partition" value="main"/);
@@ -476,10 +480,9 @@ describe("2026 WebUI Redesign: SSR bug fixes and visual workspace", () => {
     assert.match(html, /type="checkbox" name="accept_license" value="yes" required/);
     assert.doesNotMatch(html, /type="hidden" name="accept_license"/);
 
-    // Re-embedding workflow: failureCode displayed, resume shown for validating, switch NOT shown for validating
+    // Re-embedding workflow: failureCode displayed; the steps need operator.admin and are not rendered on the HTTP page (7.25.4)
     assert.match(html, /target_probe_timeout/);
-    assert.match(html, /value="reembedding\.resume"/);
-    assert.doesNotMatch(html, /value="reembedding\.switch"/);
+    assert.doesNotMatch(html, /value="reembedding\./);
 
     // Reminder-Erkennung: table-wrap, aria-labelledby, no "—" in threads input, progress bar
     assert.match(html, /id="reminder-decision" aria-labelledby="reminder-decision-title"/);
@@ -487,14 +490,15 @@ describe("2026 WebUI Redesign: SSR bug fixes and visual workspace", () => {
     assert.doesNotMatch(html, /name="threads"[^>]*value="—"/);
     assert.match(html, /<progress aria-label="Download progress" value="500" max="1000"/);
 
-    // Reranker shows all 7 choices and remote protocol options
-    assert.match(html, /name="choice" value="remote"/);
-    assert.match(html, /<option value="tei">tei<\/option>/);
+    // Reranker: the custom remote endpoint is admin only (7.25.4), so the HTTP page lists it with a hint and no form or URL field
+    assert.match(html, /Custom Remote HTTP/);
+    assert.doesNotMatch(html, /name="choice" value="remote"/);
+    assert.doesNotMatch(html, /name="baseUrl"/);
     assert.match(html, /name="choice" value="voyage"/);
     assert.doesNotMatch(html, /name="choice" value="jina"/, "jina key is false so switch button is withheld");
   });
 
-  it("shows expired-confirmation recovery on planned migration and rollback action on completed migration", async () => {
+  it("offers no re-embedding step on the HTTP page (it has no operator.admin scope) and says where to run them", async () => {
     const renderMigration = async (state, confirmed) => {
       const handler = createControlUiHttpHandler({
         getProjection: async () => ({
@@ -518,23 +522,12 @@ describe("2026 WebUI Redesign: SSR bug fixes and visual workspace", () => {
       return res.body;
     };
 
-    const expired = await renderMigration("planned", false);
-    assert.match(expired, /Confirmation token expired/i);
-    assert.match(expired, /value="reembedding\.plan"/);
-    assert.doesNotMatch(expired, /value="reembedding\.apply"/);
-
-    for (const activeState of ["running", "validating", "ready_to_switch"]) {
-      const expiredActive = await renderMigration(activeState, false);
-      assert.match(expiredActive, /Confirmation token expired/i, `${activeState} expired notice`);
-      assert.match(expiredActive, /value="reembedding\.plan"/, `${activeState} recovery plan action`);
-      assert.doesNotMatch(expiredActive, /value="reembedding\.(resume|switch)"/, `${activeState} withholds broken button`);
+    for (const [state, confirmed] of [["planned", false], ["planned", true], ["running", false], ["validating", true], ["ready_to_switch", true], ["completed", false], ["failed", false]]) {
+      const html = await renderMigration(state, confirmed);
+      assert.doesNotMatch(html, /value="reembedding\./, `${state}/${confirmed} must not render a re-embedding form`);
+      assert.match(html, /Needs operator\.admin[^<]*Braucht operator\.admin/, `${state}/${confirmed} names the admin requirement in both languages`);
+      assert.match(html, /mig-99/, `${state}/${confirmed} still shows the migration status`);
     }
-
-    const readyToSwitch = await renderMigration("ready_to_switch", true);
-    assert.match(readyToSwitch, /value="reembedding\.switch"/);
-
-    const completed = await renderMigration("completed", false);
-    assert.match(completed, /value="reembedding\.rollback"/);
   });
 
   it("client script handles host theme sync + Jev key in one listener, scopes credentialUnavailable, and preserves query params", async () => {

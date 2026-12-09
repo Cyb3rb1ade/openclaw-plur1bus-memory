@@ -379,25 +379,25 @@ describe("Reranker full 6 providers, 18 embedding profiles & re-embedding resume
       },
     };
 
-    const applied = await applyControlUiWriteAction({ action: "reembedding.apply", form: new URLSearchParams({ migration: "mig-1" }), mode: "all", deps });
+    const applied = await applyControlUiWriteAction({ action: "reembedding.apply", form: new URLSearchParams({ migration: "mig-1" }), mode: "all", access: "admin", deps });
     assert.deepEqual(applied, { ok: true, code: "reembedding_batch_applied" });
 
     // Prevent switch while state is still validating
     state = "validating";
-    const blockedSwitch = await applyControlUiWriteAction({ action: "reembedding.switch", form: new URLSearchParams({ migration: "mig-1" }), mode: "all", deps });
+    const blockedSwitch = await applyControlUiWriteAction({ action: "reembedding.switch", form: new URLSearchParams({ migration: "mig-1" }), mode: "all", access: "admin", deps });
     assert.deepEqual(blockedSwitch, { ok: false, code: "denied_not_ready" });
 
     // Resume on validating triggers validate -> ready_to_switch
-    const resumed = await applyControlUiWriteAction({ action: "reembedding.resume", form: new URLSearchParams({ migration: "mig-1" }), mode: "all", deps });
+    const resumed = await applyControlUiWriteAction({ action: "reembedding.resume", form: new URLSearchParams({ migration: "mig-1" }), mode: "all", access: "admin", deps });
     assert.deepEqual(resumed, { ok: true, code: "reembedding_ready" });
 
     // Switch succeeds once ready_to_switch
-    const switched = await applyControlUiWriteAction({ action: "reembedding.switch", form: new URLSearchParams({ migration: "mig-1" }), mode: "all", deps });
+    const switched = await applyControlUiWriteAction({ action: "reembedding.switch", form: new URLSearchParams({ migration: "mig-1" }), mode: "all", access: "admin", deps });
     assert.deepEqual(switched, { ok: true, code: "reembedding_switched" });
     assert.equal(confirmations.has("mig-1"), false);
 
     // Rollback plans reverse migration and remembers new confirmation token
-    const rb = await applyControlUiWriteAction({ action: "reembedding.rollback", form: new URLSearchParams({ migration: "mig-1" }), mode: "all", deps });
+    const rb = await applyControlUiWriteAction({ action: "reembedding.rollback", form: new URLSearchParams({ migration: "mig-1" }), mode: "all", access: "admin", deps });
     assert.deepEqual(rb, { ok: true, code: "reembedding_rollback_planned" });
     assert.deepEqual(rollbackArgs, { completedId: "mig-1", newMigrationId: "mig-rb-1" });
     assert.equal(confirmations.has("mig-rb-1"), true);

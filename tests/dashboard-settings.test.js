@@ -28,6 +28,16 @@ function schemaNode(path) {
   }
   return node;
 }
+function postForm(form, host = "127.0.0.1:18789") {
+  const body = new URLSearchParams(form).toString();
+  return {
+    method: "POST",
+    url: "/plugins/memory-lancedb-namespaced/control",
+    headers: { host, "content-type": "application/x-www-form-urlencoded", "content-length": String(Buffer.byteLength(body)) },
+    async *[Symbol.asyncIterator]() { yield Buffer.from(body); },
+  };
+}
+
 
 test("jede Einstellung zeigt auf einen Schema-Schluessel mit passendem Typ und liegt auf einer echten Karte", () => {
   const cards = new Set([...FEATURE_CARD_DEFINITIONS.map((card) => card.id), "llm-tasks"]);
@@ -233,7 +243,7 @@ test("die Karten zeigen ihre Einstellungen; ohne Schreibrecht ohne Formular", as
   assert.match(html, /name="setting" value="llmRouter\.defaultModel"/, "Standardmodell im LLM-Tasks-Panel");
   assert.match(html, /<option value="anthropic\/haiku">haiku · anthropic\/haiku · fast †<\/option>/, "Katalog mit Freigabe-Marke");
   assert.match(html, /<h3>Style Directive<\/h3>/);
-  assert.equal((html.match(/value="setting\.set"/g) || []).length, DASHBOARD_SETTINGS.length, "ein Formular je Einstellung");
+  assert.equal((html.match(/value="setting\.set"/g) || []).length, DASHBOARD_SETTINGS.filter((setting) => !setting.guarded).length, "ein Formular je Einstellung ohne die geschützten (7.25.4: nur mit operator.admin)");
   const readonly = await render({}, false);
   assert.doesNotMatch(readonly, /value="setting\.set"/);
   assert.match(readonly, /<select[^>]*name="value"[^>]*disabled/);
@@ -347,7 +357,7 @@ test("Verkettung speichert über den Host-Writer nur mit voller Schreibfreigabe 
     const form = new URLSearchParams({ via: "fetch", action: "setting.set", form_token: formToken,
       setting: "recall.supersession.timeoutMs", value });
     const response = { setHeader() {}, end() {} };
-    await handler({ method: "GET", url: `/plugins/memory-lancedb-namespaced/control?${form}` }, response);
+    await handler(postForm(form), response); // 7.25.4: state changes are POST only
     assert.equal(response.statusCode, 204);
   };
   await send("x".repeat(43), "180");
