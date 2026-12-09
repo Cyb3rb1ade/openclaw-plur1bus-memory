@@ -48,6 +48,7 @@ from .recall_origins import (
 )
 from .recall_quality import apply_stale_assistant_weighting
 from .scope_arm import find_scope_candidates, reserve_scope_slots
+from .feature_profiles import targeted_recall_arm
 from .adaptive_width import recall_group, select_recall_width
 from .recall_neighbors import find_recall_neighbors
 from .llm_cache import LlmResultCache
@@ -1609,7 +1610,7 @@ class Plur1busRuntime:
                 )
 
             scope_candidates = find_scope_candidates(
-                rows, recall_config.get("scopeArm"), self._lexical_executor, search_scope,
+                rows, targeted_recall_arm(self.config, "scopeArm"), self._lexical_executor, search_scope,
                 lambda row: lifecycle_allows(row) and self._lexical_scope_allows(row)
                 and (not using_heuristic or bool(heuristic_rows([row]))), recall_deadline,
             )
@@ -1727,7 +1728,7 @@ class Plur1busRuntime:
                 )
 
             rows.extend(find_recall_neighbors(
-                rows, recall_config.get("neighborExpansion"), self._lexical_executor, read_neighbor_windows,
+                rows, targeted_recall_arm(self.config, "neighborExpansion"), self._lexical_executor, read_neighbor_windows,
                 lambda row: lifecycle_allows(row) and self._lexical_scope_allows(row), recall_deadline,
             ))
         has_capture_time = any(normalize_timestamp(row.get("createdAt")) for row in rows if row.get("content"))

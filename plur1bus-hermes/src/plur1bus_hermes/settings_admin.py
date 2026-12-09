@@ -6,7 +6,7 @@ import json
 import re
 
 from .feature_models import PURPOSE_FEATURE, configured_routes
-from .feature_profiles import PARITY_DEFAULT_FEATURES, parity_feature_enabled
+from .feature_profiles import PARITY_DEFAULT_FEATURES, parity_feature_enabled, targeted_recall_arm
 from .generation import _atomic_json, _reject_symlink_components
 from .jev_chunk_decider import credential_status as jev_credential_status
 from .mood import PRESETS as TEMPERAMENT_PRESETS
@@ -27,8 +27,8 @@ BOOLEANS = {
     "metaCognition.enabled": False, "contradictionDisclosure.enabled": True,
     "dreaming.narrative.diaryFromUserChats": False,
     "recall.chronologicalGrouping": True,
-    "recall.scopeArm.enabled": False,
-    "recall.neighborExpansion.enabled": False,
+    "recall.scopeArm.enabled": True,
+    "recall.neighborExpansion.enabled": True,
 }
 LABELS = {
     "dreaming.narrative.diaryFromUserChats": "Light-Träume aus Nutzer-Chats im Traumtagebuch",
@@ -217,6 +217,8 @@ def _put(config, path, value):
 
 
 def _boolean_setting(config, key, default):
+    if key in {"recall.scopeArm.enabled", "recall.neighborExpansion.enabled"}:
+        return targeted_recall_arm(config, key.split(".")[1]).get("enabled") is True
     section = key.removesuffix(".enabled")
     if section in PARITY_DEFAULT_FEATURES:
         return parity_feature_enabled(config, section)

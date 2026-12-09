@@ -23,6 +23,17 @@ def parity_feature_enabled(config: Mapping[str, Any], name: str) -> bool:
     return section is True
 
 
+
+def targeted_recall_arm(config: Mapping[str, Any], name: str) -> dict[str, Any]:
+    """Resolve targeted recall defaults with safe-profile and explicit overrides."""
+    recall = config.get("recall")
+    value = recall.get(name) if isinstance(recall, Mapping) else None
+    arm = dict(value) if isinstance(value, Mapping) else {}
+    if "enabled" not in arm:
+        arm["enabled"] = value is not False and config.get("setupProfile") != "safe"
+    return arm
+
+
 TOGGLES = {
     "vaultSync": ("obsidianBridge", "enabled"),
     "kritischPush": ("criticalPush", "enabled"),

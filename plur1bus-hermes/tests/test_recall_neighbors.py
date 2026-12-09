@@ -41,7 +41,11 @@ def test_conversation_index_maintenance_targets_only_missing_indexes(tmp_path):
         _ensure_conversation_indexes, conversation_indexes_enabled,
     )
 
-    assert not conversation_indexes_enabled({"recall": {"neighborExpansion": {"enabled": "true"}}})
+    assert conversation_indexes_enabled({})
+    assert not conversation_indexes_enabled({"setupProfile": "safe"})
+    assert not conversation_indexes_enabled({"recall": {
+        "scopeArm": False, "neighborExpansion": {"enabled": "true"},
+    }})
     assert conversation_indexes_enabled({"recall": {"scopeArm": {"enabled": True}}})
     db = lancedb.connect(tmp_path)
     table = db.create_table("memories", [{"sessionId": "thread", "createdAt": "2026-12-09", "content": "text"}])

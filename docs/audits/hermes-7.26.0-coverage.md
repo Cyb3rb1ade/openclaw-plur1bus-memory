@@ -27,6 +27,6 @@ OpenClaw sources by Git blob and pin intentional Hermes adaptations.
 | Store, cache, jobs, Neo worker and compaction | Existing Hermes per-route writer coordination, serialized Torch inference, lexical index and versioned capture lifecycle are retained. | JS-specific worker leasing, scheduler hooks, cache formats and worker internals remain in upstream JS. |
 | Pinned dependencies, tests and OpenClaw installer | Current upstream dependency pins, OpenClaw platform support, upstream tests and installer fixes are retained. Test-only macOS adjustments retain the same assertions. | Hermes ships its separately tested Python and native installers. |
 
-Explicit profile overrides remain in force. In particular, expanding into
-other turns, sending content to Jev, and automatically applying edits have
-independent operator controls.
+Explicit profile overrides remain in force. In particular, targeted recall arms follow the recommended profile defaults and can be
+disabled independently. The safe profile and explicit disabled values are honored.
+Jev and automatic edits retain their independent opt-in controls.

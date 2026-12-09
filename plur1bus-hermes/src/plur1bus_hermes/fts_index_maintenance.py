@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from contextlib import ExitStack
 from pathlib import Path
 
+from .feature_profiles import targeted_recall_arm
 from .operator_status import _connect, _exact_route
 from .runtime_lease import acquire_runtime_lease
 from .writer_lock import WriterLockTimeout, writer_lock
@@ -96,11 +97,8 @@ def maintain_lexical_fts_index(runtime, *, apply: bool = True, connect=None, wri
 
 def conversation_indexes_enabled(config: Mapping) -> bool:
     """Only maintain targeted-read indexes when their recall paths are enabled."""
-    recall = config.get("recall")
-    return isinstance(recall, Mapping) and any(
-        isinstance(recall.get(arm), Mapping) and recall[arm].get("enabled") is True
-        for arm in ("scopeArm", "neighborExpansion")
-    )
+    return any(targeted_recall_arm(config, arm).get("enabled") is True
+               for arm in ("scopeArm", "neighborExpansion"))
 
 
 def _ensure_conversation_indexes(table):
