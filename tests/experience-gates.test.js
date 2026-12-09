@@ -195,3 +195,37 @@ test("engine: the level is re-read at run time, and tier 3 emotion follows it", 
     await engine.close({ budgetMs: 5_000 });
   }
 });
+
+import { runMergedNamespaceRecall } from "../engine/recall/namespace-recall.js";
+import { identityId } from "../lib/providers/embedding-identity.js";
+import { makeRow, mockTable } from "./helpers/golden-recall-harness.js";
+import { jobAllowed } from "../lib/setup/experience-levels.js";
+
+test("multi-identity recall: leicht skips the merge rerank, komplett and no level keep it", async () => {
+  const a = { provider: "fake", model: "a", revision: "r1", dimension: 2, normalization: "l2", prefixScheme: "query/passage", instruction: "", dtype: "float32" };
+  const b = { ...a, model: "b", dimension: 3 };
+  const providers = new Map([[identityId(a), { embedQuery: async () => [1, 0] }], [identityId(b), { embedQuery: async () => [0, 1, 0] }]]);
+  const routes = [a, b].map((identity, i) => ({ namespace: `n${i}`, sourceKind: "private", db: { identity, table: mockTable([makeRow({ id: `row-${i}`, text: `fact ${i}`, agentId: "test" })]) } }));
+  const run = async (raw) => {
+    let reranks = 0;
+    const params = {
+      query: "fact", agentId: "test", identityProviders: providers, embeddings: providers.get(identityId(a)),
+      canonicalEnabled: false, associativeEnabled: false, dedupEnabled: false, minScore: 0, topN: 10,
+      adaptiveBudget: { enabled: false }, logger: { warn() {} },
+      reranker: { rerank: async (_q, docs) => { reranks++; return docs.map((_, index) => ({ index, score: 1 - index / 10 })); } },
+      ...(raw ? { experienceGate: gateFor(raw) } : {}),
+    };
+    await runMergedNamespaceRecall(routes, params);
+    return reranks;
+  };
+  assert.equal(await run(null), 1);
+  assert.equal(await run({ experience: { level: "leicht" } }), 0);
+  assert.equal(await run({ experience: { level: "komplett" } }), 1);
+});
+
+test("jobs: discover-semantic-links needs a vault even at komplett", () => {
+  const raw = { experience: { level: "komplett" } };
+  assert.equal(jobAllowed(raw, "a", "discover-semantic-links"), false);
+  assert.equal(jobAllowed({ ...raw, obsidianBridge: { vaultPath: "/vault" } }, "a", "discover-semantic-links"), true);
+  assert.equal(jobAllowed({ obsidianBridge: {} }, "a", "discover-semantic-links"), true, "no level: as before");
+});

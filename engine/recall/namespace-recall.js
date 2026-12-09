@@ -79,6 +79,11 @@ async function runMergedNamespaceRecall(
   if (!Array.isArray(readDbs) || readDbs.length === 0) {
     return { queryVector: undefined, canonical: [], memories: [], trace };
   }
+  // 7.26.0: Erlebnis-Stufe — „leicht“ ueberspringt auch den Merge-Rerank der Mehr-Identitaeten-Pfade.
+  if (baseParams.reranker && baseParams.experienceGate
+    && !baseParams.experienceGate.enabled(baseParams.memoryCtx?.agentId ?? baseParams.agentId, "reranker", true)) {
+    baseParams = { ...baseParams, reranker: null };
+  }
   const identityStartedAt = performance.now();
   const knownIdentities = readDbs.map(({ db }) => db.identity).filter(Boolean);
   const providers = baseParams.identityProviders ?? baseParams.embeddings.identityProviders;

@@ -1296,7 +1296,7 @@ export function createTurnCapture(ctx) {
                   "dream-echo",
                   { signal },
                 ),
-                personaLlmCfg: (skillMinerOn || mergingOn) ? withLlmCallContext(
+                personaLlmCfg: (skillMinerOn || mergingOn) && xp("personaVoice", true) ? withLlmCallContext(
                   personaVoiceLlmCfg,
                   agentId,
                   "persona-voice",

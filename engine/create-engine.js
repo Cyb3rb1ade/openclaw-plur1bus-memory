@@ -2860,7 +2860,7 @@ export function createEngine(host, config, testOptions = {}) {
       }
 
       // 2. Merge check (+ conflict detection for decision category)
-      if (mergingEnabled && mergingLlmCfg && mergingAutoApply) {
+      if ((experienceGate ? experienceGate.enabled(storeAgentId, "merging", mergingEnabled) : mergingEnabled) && mergingLlmCfg && mergingAutoApply) {
         const mergeCandidateRaw = await storeDb.findMergeCandidate(vector, mergingThreshold, duplicateThreshold);
         const mergeCandidate = candidateVisibleForStore(mergeCandidateRaw, storeAccessCtx) ? mergeCandidateRaw : null;
         if (mergeCandidate) {
