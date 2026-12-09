@@ -2,13 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { resolveEffectiveConfig } from "../lib/setup/config-contract.js";
-import { createExperienceGate } from "../lib/setup/experience-levels.js";
+import { createExperienceGate, createExperienceMutator } from "../lib/setup/experience-levels.js";
+import { GUARDED_SETTING_IDS } from "../lib/dashboard-settings.js";
 import {
   CHAT_KEY_ENV_NAMES,
-  LEVEL_SETUP_PROFILE,
   SETUP_PROFILE_LEVEL_ALIASES,
-  SETUP_TOUCHED_PATHS,
-  createExperienceSetupMutator,
   detectChatKey,
   isNewInstallation,
   logUnchosenOnce,
@@ -31,7 +29,6 @@ test("Stufenwoerter: deutsch und englisch, Profilnamen sind keine Stufen", () =>
   assert.equal(parseExperienceLevelWord("Complete"), "komplett");
   for (const word of ["safe", "recommended", "", "custom", undefined, 3, "genau; drop"]) assert.equal(parseExperienceLevelWord(word), null, String(word));
   assert.deepEqual({ ...SETUP_PROFILE_LEVEL_ALIASES }, { safe: "leicht", recommended: "genau" });
-  assert.deepEqual({ ...LEVEL_SETUP_PROFILE }, { leicht: "custom", genau: "custom", mitdenkend: "custom", komplett: "custom" });
 });
 
 test("Vorschlag: ohne Chat- und Reranker-Schluessel leicht, sonst genau", () => {
@@ -128,41 +125,54 @@ function fakeHost(initial, { fail = false } = {}) {
   };
 }
 
-test("Schreibweg: nur Stufe, setupProfile und featuresConfirmedAt; sonst bleibt alles", async () => {
+const mutatorFor = (host, extra = {}) => createExperienceMutator({ api: host.api, validate: resolveEffectiveConfig, guarded: GUARDED_SETTING_IDS, ...extra });
+
+test("Schreibweg: Stufe plus setupProfile und featuresConfirmedAt nur wenn leer; sonst bleibt alles", async () => {
   const initial = { autoCapture: false, reranker: { enabled: false, provider: "cohere" }, security: { allowedUserIds: ["a"] } };
   const host = fakeHost(structuredClone(initial));
   const audits = [];
   let invalidated = 0;
-  const set = createExperienceSetupMutator({ api: host.api, validate: resolveEffectiveConfig, audit: (e) => audits.push(e), onWritten: () => { invalidated++; } });
-  const result = await set({ level: "genau", actor: "owner", confirmedAt: "2026-12-10T00:00:00.000Z" });
-  assert.deepEqual({ ...result }, { level: "genau", previous: "", changed: true });
+  const set = mutatorFor(host, { audit: (e) => audits.push(e), onWritten: () => { invalidated++; } });
+  const result = await set({ scope: "global", level: "genau", actor: "owner", confirmedAt: "2026-12-10T00:00:00.000Z" });
+  assert.deepEqual({ ...result }, { scope: "global", level: "genau", previous: "", changed: true });
   const written = host.doc().plugins.entries["memory-lancedb-namespaced"].config;
   assert.deepEqual(written, { ...initial, experience: { level: "genau" }, setupProfile: "custom", featuresConfirmedAt: "2026-12-10T00:00:00.000Z" });
   assert.deepEqual(host.doc().other, { keep: 1 });
   assert.deepEqual(host.calls, [{ mode: "none", reason: "PLUR1BUS reads experience.* at run time" }]);
   assert.equal(invalidated, 1);
   assert.equal(audits.length, 1);
-  assert.equal(audits[0].type, "experience.setup");
-  assert.equal(audits[0].level, "genau");
-  assert.equal(audits[0].actor, "owner");
+  assert.equal(audits[0].type, "experience.set");
 
-  const again = await set({ level: "genau" });
+  const again = await set({ scope: "global", level: "genau" });
   assert.equal(again.changed, false);
   assert.equal(audits.length, 1, "kein Audit ohne Aenderung");
-  assert.equal(invalidated, 1);
 
-  const next = await set({ level: "komplett" });
-  assert.deepEqual({ ...next }, { level: "komplett", previous: "genau", changed: true });
+  const next = await set({ scope: "global", level: "komplett", confirmedAt: "2027-01-01T00:00:00.000Z" });
+  assert.deepEqual({ ...next }, { scope: "global", level: "komplett", previous: "genau", changed: true });
   const after = host.doc().plugins.entries["memory-lancedb-namespaced"].config;
   assert.equal(after.setupProfile, "custom", "ein vorhandenes setupProfile bleibt");
   assert.equal(after.featuresConfirmedAt, "2026-12-10T00:00:00.000Z", "eine vorhandene Bestaetigung bleibt");
+
+  const reset = await set({ scope: "global", level: "" });
+  assert.equal(reset.changed, true);
+  const afterReset = host.doc().plugins.entries["memory-lancedb-namespaced"].config;
+  assert.equal(afterReset.experience, undefined);
+  assert.equal(afterReset.setupProfile, "custom", "ein Zuruecksetzen schreibt keine Einzelschalter und raeumt nichts weg");
+});
+
+test("Schreibweg: eine Agentenzeile setzt ebenfalls setupProfile und featuresConfirmedAt, wenn leer", async () => {
+  const host = fakeHost({});
+  await mutatorFor(host)({ scope: "main", level: "leicht", confirmedAt: "2026-12-10T00:00:00.000Z" });
+  assert.deepEqual(host.doc().plugins.entries["memory-lancedb-namespaced"].config, {
+    experience: { agents: { main: "leicht" } }, setupProfile: "custom", featuresConfirmedAt: "2026-12-10T00:00:00.000Z",
+  });
 });
 
 test("Schreibweg: ein Schreibfehler laeuft durch, ohne Audit und Cache-Wechsel", async () => {
   const host = fakeHost({}, { fail: true });
   let invalidated = 0;
   const audits = [];
-  const set = createExperienceSetupMutator({ api: host.api, validate: resolveEffectiveConfig, audit: (e) => audits.push(e), onWritten: () => { invalidated++; } });
+  const set = mutatorFor(host, { audit: (e) => audits.push(e), onWritten: () => { invalidated++; } });
   await assert.rejects(() => set({ level: "leicht" }), /disk full/);
   assert.equal(invalidated, 0);
   assert.deepEqual(audits, []);
@@ -170,20 +180,18 @@ test("Schreibweg: ein Schreibfehler laeuft durch, ohne Audit und Cache-Wechsel",
 
 test("Schreibweg: eine ungueltige Stufe und eine Schema-Verletzung lassen die Config unberuehrt", async () => {
   const host = fakeHost({});
-  const set = createExperienceSetupMutator({ api: host.api, validate: resolveEffectiveConfig });
+  const set = mutatorFor(host);
   await assert.rejects(() => set({ level: "safe" }), (e) => e.code === "denied_choice");
-  await assert.rejects(() => set({ level: "" }), (e) => e.code === "denied_choice");
-  const strict = createExperienceSetupMutator({ api: host.api, validate: () => { throw new Error("schema"); } });
+  const strict = createExperienceMutator({ api: host.api, validate: () => { throw new Error("schema"); }, guarded: GUARDED_SETTING_IDS });
   await assert.rejects(() => strict({ level: "leicht" }), /schema/);
   assert.deepEqual(host.doc().plugins.entries["memory-lancedb-namespaced"].config, {});
 });
 
 test("Schreibweg: ohne Config-Writer oder Validator gibt es keinen Mutator; geschuetzte Pfade werden abgelehnt", () => {
-  assert.throws(() => createExperienceSetupMutator({ api: {}, validate: () => {} }), /unavailable/);
-  assert.throws(() => createExperienceSetupMutator({ api: fakeHost({}).api }), /validator/);
-  assert.deepEqual([...SETUP_TOUCHED_PATHS], ["experience.level", "setupProfile", "featuresConfirmedAt"]);
+  assert.throws(() => createExperienceMutator({ api: {}, validate: () => {}, guarded: GUARDED_SETTING_IDS }), /unavailable/);
+  assert.throws(() => createExperienceMutator({ api: fakeHost({}).api, guarded: GUARDED_SETTING_IDS }), /validator/);
   assert.throws(
-    () => createExperienceSetupMutator({ api: fakeHost({}).api, validate: () => {}, touched: ["experience.level", "merging.autoApply"] }),
+    () => createExperienceMutator({ api: fakeHost({}).api, validate: () => {}, guarded: GUARDED_SETTING_IDS, table: { features: [{ path: ["merging", "autoApply"] }], values: [] } }),
     (e) => e.code === "guarded_path",
   );
 });

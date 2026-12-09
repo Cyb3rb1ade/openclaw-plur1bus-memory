@@ -199,8 +199,10 @@ test("set: preview first, nothing written until confirmed; then only experience.
   assert.match(done.text, /✅/);
   assert.equal(writes.length, 1);
   assert.deepEqual(live().experience, { agents: { "agent-a": "genau" } });
-  const { experience: _e, ...rest } = live();
+  const { experience: _e, setupProfile, featuresConfirmedAt, ...rest } = live();
   assert.deepEqual(rest, before, "no single switch changed");
+  assert.equal(setupProfile, "custom", "the choice marks the setup as custom when it was empty");
+  assert.ok(Date.parse(featuresConfirmedAt) > 0);
   const audit = readFileSync(join(baseDbPath, ".adaptive-learning", "destructive-ops.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
   assert.equal(audit.at(-1).type, "experience.set");
   assert.equal(audit.at(-1).level, "genau");

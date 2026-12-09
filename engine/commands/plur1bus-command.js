@@ -33,7 +33,6 @@ import { resolveEffectiveConfig } from "../../lib/setup/config-contract.js";
 import { RERANKER_CHOICES, createRerankerMutator, rerankerKeyConfigured } from "../../lib/setup/control-ui-write.js";
 import { EXPERIENCE_LEVELS, LEVEL_INFO } from "../../lib/setup/experience-levels.js";
 import {
-  createExperienceSetupMutator,
   detectChatKey,
   hostMutatorOptions,
   SETUP_PROFILE_LEVEL_ALIASES,
@@ -715,60 +714,37 @@ export function createPlur1busCommandRunner(ctx) {
         }
         return formatJsonCommandResult(summary);
       }
-      // 7.26.0: Stufenwahl. Schreibt nur experience.level (+ setupProfile/featuresConfirmedAt,
-      // wenn leer), nie Einzelschalter; gilt sofort ohne Neustart.
+      // 7.26.0: Stufenwahl. Derselbe Weg wie /plur1bus level <stufe> global: Vorschau,
+      // Bestaetigung an userId+chatId+Nonce, Audit. Schreiben tut nur der Mutator
+      // von runLevelCommand (experience.level, nie ein Einzelschalter).
       const levelChoice = parseExperienceLevelWord(profileName);
       if (levelChoice) {
-        if (!isPersonTypedTurn(agentContext)) {
-          return { text: t("plur1bus.experience.origin_not_user", { lang, tone }) };
-        }
-        if (typeof host.runtime?.config?.mutateConfigFile !== "function") {
-          return { text: t("plur1bus.experience.unavailable", { lang, tone }) };
-        }
-        let outcome;
-        try {
-          const mutate = createExperienceSetupMutator({
-            ...hostMutatorOptions(host),
-            validate: resolveEffectiveConfig,
-            onWritten: () => experienceGate?.invalidate(),
-            audit: (entry) => {
-              const logged = appendDestructiveOpLog(commandCtx?.workspaceDir, { event: "experience.setup", source: "command", ...entry, agentId: commandCtx?.agentId || "default" });
-              if (logged === false) host.logger.warn("memory-lancedb-namespaced: experience setup audit entry could not be written (no workspaceDir)");
-            },
-          });
-          outcome = await mutate({ level: levelChoice, actor: resolveConfirmationIdentity(memoryCtx)?.userId ?? null });
-        } catch (error) {
-          host.logger.warn(`memory-lancedb-namespaced: experience setup failed: ${describeError(error)}`);
-          return { text: t("plur1bus.experience.failed", { lang, tone, vars: { error: describeError(error) } }) };
-        }
-        const info = LEVEL_INFO[levelChoice];
-        const out = [lang === "de"
-          ? `Erlebnis: ${info.name.de} — ${info.tagline.de}`
-          : `Experience: ${info.name.en} — ${info.tagline.en}`];
-        out.push(outcome.changed
-          ? (lang === "de" ? "Gespeichert. Gilt ab dem nächsten Turn, ohne Neustart." : "Saved. Takes effect from the next turn, without a restart.")
-          : (lang === "de" ? "Unverändert: Diese Stufe war schon gewählt." : "Unchanged: this level was already chosen."));
+        const preview = await runLevelCommand({ ...commandCtx, args: `${levelChoice} global` }, memoryCtx, agentContext);
         const wantsLocalReranker = tokens.includes("--local-reranker");
-        if (wantsLocalReranker) {
-          if (levelRank(levelChoice) < levelRank("genau")) {
-            out.push(lang === "de" ? "Ein lokaler Reranker gehört erst ab Genau dazu; es wurde keiner eingerichtet." : "A local reranker belongs to Precise and above; none was set up.");
-          } else {
-            try {
-              await createRerankerMutator(hostMutatorOptions(host))(RERANKER_CHOICES.find((c) => c.id === "local-bge"));
-              out.push(lang === "de"
-                ? "Lokaler Reranker eingerichtet. Das Modell wird beim ersten Einsatz einmalig geladen."
-                : "Local reranker set up. The model is downloaded once on first use.");
-            } catch (error) {
-              host.logger.warn(`memory-lancedb-namespaced: local reranker setup failed: ${describeError(error)}`);
-              out.push(lang === "de" ? `Lokaler Reranker nicht eingerichtet: ${describeError(error)}` : `Local reranker not set up: ${describeError(error)}`);
-            }
+        if (!wantsLocalReranker) {
+          if (levelRank(levelChoice) >= levelRank("genau") && !hostedRerankerKey(cfg)) {
+            const hint = lang === "de"
+              ? "Kein Reranker-Schlüssel gefunden. Einen lokalen Reranker lädst du nur auf Wunsch: /plur1bus setup genau --local-reranker"
+              : "No reranker key found. A local reranker is downloaded only on request: /plur1bus setup precise --local-reranker";
+            return { ...preview, text: `${preview.text}\n\n${hint}` };
           }
-        } else if (levelRank(levelChoice) >= levelRank("genau") && !hostedRerankerKey(cfg)) {
-          out.push(lang === "de"
-            ? "Kein Reranker-Schlüssel gefunden. Einen lokalen Reranker lädst du nur auf Wunsch: /plur1bus setup genau --local-reranker"
-            : "No reranker key found. A local reranker is downloaded only on request: /plur1bus setup precise --local-reranker");
+          return preview;
         }
-        return { text: out.join("\n") };
+        let rerankerLine;
+        if (levelRank(levelChoice) < levelRank("genau")) {
+          rerankerLine = lang === "de" ? "Ein lokaler Reranker gehört erst ab Genau dazu; es wurde keiner eingerichtet." : "A local reranker belongs to Precise and above; none was set up.";
+        } else {
+          try {
+            await createRerankerMutator(hostMutatorOptions(host))(RERANKER_CHOICES.find((c) => c.id === "local-bge"));
+            rerankerLine = lang === "de"
+              ? "Lokaler Reranker eingerichtet. Das Modell wird beim ersten Einsatz einmalig geladen."
+              : "Local reranker set up. The model is downloaded once on first use.";
+          } catch (error) {
+            host.logger.warn(`memory-lancedb-namespaced: local reranker setup failed: ${describeError(error)}`);
+            rerankerLine = lang === "de" ? `Lokaler Reranker nicht eingerichtet: ${describeError(error)}` : `Local reranker not set up: ${describeError(error)}`;
+          }
+        }
+        return { ...preview, text: `${preview.text}\n\n${rerankerLine}` };
       }
       if (!profileName) {
         const extra = lang === "de"
