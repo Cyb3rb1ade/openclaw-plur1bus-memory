@@ -7,10 +7,10 @@
 
 import { discoverObsidianWorkspaces } from "../../lib/obsidian-bridge.js";
 import { discoverSemanticLinks } from "../../lib/obsidian/semantic-link-discoverer.js";
-import { writeMemoryNotes } from "../../lib/obsidian/memory-note-writer.js";
+import { writeMemoryNotesAsync } from "../../lib/obsidian/memory-note-writer.js";
 import { mutationAllowed } from "../../lib/obsidian-mutation-policy.js";
-import { loadLinkIndex } from "../../lib/obsidian/link-index.js";
-import { buildSemanticLensIndex, saveSemanticLensIndex } from "../../lib/semantic-lens-writer.js";
+import { loadLinkIndexAsync } from "../../lib/obsidian/link-index.js";
+import { buildSemanticLensIndexAsync, saveSemanticLensIndexAsync } from "../../lib/semantic-lens-writer.js";
 
 function semanticDiscoveryStats() {
   return {
@@ -63,10 +63,18 @@ async function runSemanticDiscoveryBatches({ db, semVaultCfg, pool, logger, defa
     ? db.scanActiveBatches({ batchSize, withVectors: true })
     : (async function* fallbackScan() { yield await db.scanActive({ withVectors: true }); })();
 
+  // 7.26.0: the link index (13-15 MB on the big workspaces) is read once per
+  // run and shared by all batches; each batch still saves it when dirty.
+  const linkIndex = await loadLinkIndexAsync(semVaultCfg.vaultPath);
+
   for await (const lancedbRecords of scanBatches) {
     if (!Array.isArray(lancedbRecords) || lancedbRecords.length === 0) continue;
-    await writeMemoryNotes(semVaultCfg, lancedbRecords, { logger, mutationPolicy });
+    // 7.26.0: mirror every row of the batch. The default cap of 200 per call
+    // wrote only the first 200 of each 500-row batch, so the rest never got a
+    // mirror note; unchanged notes are skipped by their content hash.
+    await writeMemoryNotesAsync(semVaultCfg, lancedbRecords, { logger, mutationPolicy, maxPerRun: lancedbRecords.length });
     const result = await discoverSemanticLinks(semVaultCfg, lancedbRecords, {
+      linkIndex,
       db,
       pool,
       logger,
@@ -119,12 +127,12 @@ async function writeSemanticLensForVault({ db, semVaultCfg, batchSize, defaultAg
   } else {
     for (const row of await db.scanActive()) keep(row);
   }
-  const index = buildSemanticLensIndex({
-    linkIndex: loadLinkIndex(semVaultCfg.vaultPath),
+  const index = await buildSemanticLensIndexAsync({
+    linkIndex: await loadLinkIndexAsync(semVaultCfg.vaultPath),
     records,
     workspaceId: semVaultCfg.workspaceId || defaultAgentId || "",
   });
-  const saved = saveSemanticLensIndex(semVaultCfg.vaultPath, index, { mutationPolicy });
+  const saved = await saveSemanticLensIndexAsync(semVaultCfg.vaultPath, index, { mutationPolicy });
   return {
     written: saved.written,
     ...(saved.reason ? { reason: saved.reason } : {}),
