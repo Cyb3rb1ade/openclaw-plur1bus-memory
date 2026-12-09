@@ -48,6 +48,7 @@ from .recall_origins import (
 )
 from .recall_quality import apply_stale_assistant_weighting
 from .scope_arm import find_scope_candidates
+from .adaptive_width import recall_group, select_recall_width
 from .llm_cache import LlmResultCache
 from .semantic_input import prepare_semantic_input
 from .namespaces import (
@@ -1659,8 +1660,17 @@ class Plur1busRuntime:
         rows = prefer_whole_rows(rows, hydrated)
         if automatic and recall_config.get("mergeTurnParts") is not False:
             rows = merge_turn_parts(rows)
+        # Widen only from scored primary results. Shared lexical results and
+        # additive lens/echo rows cannot manufacture evidence for a wider prompt.
+        width_config = recall_config.get("adaptiveWidth") if automatic and not use_fallback else None
+        base_width = adaptive_limit
+        adaptive_limit, group_cap, expanded_chars = select_recall_width(rows, base_width, width_config)
+        if isinstance(width_config, Mapping) and width_config.get("mode") == "shadow":
+            shadow_width, shadow_cap, _ = select_recall_width(rows, base_width, {**width_config, "mode": "on"})
+            LOGGER.debug("adaptive recall width shadow: base=%d proposed=%d group_cap=%d",
+                         base_width, shadow_width, shadow_cap)
         deduplicated = []
-        groups: dict[str, int] = {}
+        groups: dict[tuple, int] = {}
         seen_content: dict[str, list[dict[str, Any]]] = {}
         for row in rows:
             canonical = " ".join(
@@ -1671,8 +1681,8 @@ class Plur1busRuntime:
             # they describe non-overlapping periods.
             if not canonical or any(not has_disjoint_validity_windows(row, old) for old in prior):
                 continue
-            group = str(row.get("chunkGroupId") or "").strip()
-            if group and groups.get(group, 0) >= 2:
+            group = recall_group(row)
+            if group and groups.get(group, 0) >= group_cap:
                 continue
             if group:
                 groups[group] = groups.get(group, 0) + 1
@@ -1732,7 +1742,7 @@ class Plur1busRuntime:
             chronological_display_order([row for row, _ in rendered])
             if automatic and recall_config.get("chronologicalGrouping", True) is True else None
         )
-        recalled = trim_memory_items(memory_items, recall_config.get("memoriesMaxChars", 12_000), display_order)
+        recalled = trim_memory_items(memory_items, expanded_chars or recall_config.get("memoriesMaxChars", 12_000), display_order)
         overlay = self._domain.recall_overlay(semantic_query, rows, acl_bindings=self.scope_binding.as_dict())
         contradiction = self._domain.contradiction_context(rows, acl_bindings=self.scope_binding.as_dict())
         overlay = "\n\n".join(block for block in (contradiction, overlay) if block)

@@ -47,12 +47,14 @@ LABELS = {
     "recall.chronologicalGrouping": "Erinnerungen chronologisch anzeigen",
     "embedding.encodingFormat": "Übertragungsformat für Embeddings",
     "recall.scopeArm.enabled": "Gezielte Suche in Quellunterhaltungen",
+    "recall.adaptiveWidth.mode": "Kontextbreite an Trefferqualität anpassen",
 }
 ENUMS = {
     "dailyConsolidation.decayMode": ("batch", "rows"),
     "emotion.temperament": ("", *TEMPERAMENT_PRESETS),
     "recall.lexicalArm.mode": ("off", "shadow", "on"),
     "embedding.encodingFormat": ("float", "base64"),
+    "recall.adaptiveWidth.mode": ("off", "shadow", "on"),
 }
 INTEGERS = {"recall.candidateTopK": (40, 5, 100), "recall.maxPromptMemories": (12, 5, 100)}
 LABELS.update({"recall.candidateTopK": "Suchkandidaten vor dem Ranking",
@@ -81,6 +83,7 @@ HELP = {
     "recall.lexicalArm.mode": "Ergänzt die automatische Suche um Treffer zu Kennungen und Namen. Im Testlauf fließen die Volltexttreffer nur in die Diagnose ein. Die Funktion greift, sobald der Volltextindex verfügbar ist.",
     "recall.chronologicalGrouping": "Wählt zuerst nach Relevanz aus. Zeigt die ausgewählten Erinnerungen innerhalb derselben Quellunterhaltung von alt nach neu an.",
     "embedding.encodingFormat": "Base64 überträgt Vektoren kompakter. Es gilt für die native OpenAI-API. Andere Anbieter verwenden weiterhin ihr übliches Format.",
+    "recall.adaptiveWidth.mode": "Kann bei vielen ähnlich guten Treffern mehr Erinnerungen aufnehmen. Das globale Zeichenbudget gilt weiterhin. Der Testlauf protokolliert nur die Entscheidung.",
     "recall.scopeArm.enabled": "Sucht bei automatischem Recall zusätzliche Treffer in den Quellunterhaltungen der besten Treffer. Zusätzliche Treffer durchlaufen dieselben Freigabeprüfungen und das Reranking.",
     "metaCognition.enabled": "Lokale Feedback-Metriken mit einem LLM reflektieren. Die Reflexion ändert keine Einstellungen automatisch und kann Tokens verbrauchen.",
     "contradictionDisclosure.enabled": "Erkannte Widersprüche beim Erinnern sichtbar machen. Gegensätzliche Aussagen werden dadurch nicht automatisch gelöscht.",
@@ -112,6 +115,7 @@ EN_LABELS = {
     "recall.chronologicalGrouping": "Show memories chronologically",
     "embedding.encodingFormat": "Embedding transfer format",
     "recall.scopeArm.enabled": "Search within source conversations",
+    "recall.adaptiveWidth.mode": "Adjust context width to match quality",
 }
 EN_HELP = {
     "dreaming.narrative.diaryFromUserChats": "Light dreams may write a diary in the isolated user workspace. Group chats and REM dreams are excluded.",
@@ -137,6 +141,7 @@ EN_HELP = {
     "recall.lexicalArm.mode": "Find matching names and identifiers during automatic recall. In shadow mode, full-text matches are used only for diagnostics. Full-text search starts once the index is available.",
     "recall.chronologicalGrouping": "Select by relevance first. Show the selected memories from oldest to newest within the same source conversation.",
     "embedding.encodingFormat": "Base64 transfers vectors more compactly on the native OpenAI API. Other providers keep their usual format.",
+    "recall.adaptiveWidth.mode": "Include more memories when many results score similarly well, within the global character budget. Shadow mode logs the decision only.",
     "recall.scopeArm.enabled": "Automatic recall can search the source conversations of its strongest matches. Additional candidates pass access checks and reranking.",
     "metaCognition.enabled": "Ask a task model to reflect on local feedback metrics. The reflection does not change settings.",
     "contradictionDisclosure.enabled": "Show contradictions during recall. Conflicting memories are retained.",
@@ -246,7 +251,8 @@ def public_settings(view, *, language="en"):
     lexical_labels = ({"off": "Aus", "shadow": "Testlauf", "on": "An"} if german
                       else {"off": "Off", "shadow": "Shadow mode", "on": "On"})
     choice_labels = {"capture.mode": capture_labels, "dailyConsolidation.decayMode": decay_labels,
-                     "emotion.temperament": temperament_labels, "recall.lexicalArm.mode": lexical_labels}
+                     "emotion.temperament": temperament_labels, "recall.lexicalArm.mode": lexical_labels,
+                     "recall.adaptiveWidth.mode": lexical_labels}
     for setting in settings:
         key = setting["id"]
         task = key.removeprefix("model.")
