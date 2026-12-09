@@ -31,7 +31,7 @@ import { isReminderVisible, reminderVisibility } from "../../lib/reminder-visibi
 import { createConfirmation } from "../../lib/security.js";
 import { resolveEffectiveConfig } from "../../lib/setup/config-contract.js";
 import { RERANKER_CHOICES, createRerankerMutator, rerankerKeyConfigured } from "../../lib/setup/control-ui-write.js";
-import { EXPERIENCE_LEVELS, LEVEL_INFO, isPersonTypedTurn } from "../../lib/setup/experience-levels.js";
+import { EXPERIENCE_LEVELS, LEVEL_INFO } from "../../lib/setup/experience-levels.js";
 import {
   createExperienceSetupMutator,
   detectChatKey,

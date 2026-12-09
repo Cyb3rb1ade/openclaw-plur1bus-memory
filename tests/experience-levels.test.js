@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {
   EXPERIENCE_FEATURES, EXPERIENCE_LEVELS, JOB_MIN_LEVEL, applyExperiencePatch, buildExperiencePatch,
   classifyExperienceState, createExperienceGate, createExperienceMutator, decisionUseEnabled,
-  featureEnabled, guardedPathsIn, isPersonTypedTurn, jobAllowed, levelValue, previewExperienceLevel,
+  featureEnabled, guardedPathsIn, jobAllowed, levelValue, previewExperienceLevel,
   resolveExperienceLevel,
 } from "../lib/setup/experience-levels.js";
 import { GUARDED_SETTING_IDS } from "../lib/dashboard-settings.js";
@@ -153,9 +153,6 @@ test("patch building", () => {
   const c1 = applyExperiencePatch({ a: 1 }, buildExperiencePatch("genau", "main"));
   assert.deepEqual(c1, { a: 1, experience: { agents: { main: "genau" } } });
   assert.deepEqual(applyExperiencePatch(c1, buildExperiencePatch("", "main")), { a: 1 });
-  assert.equal(isPersonTypedTurn({ origin: "user", background: false }), true);
-  assert.equal(isPersonTypedTurn({ origin: "cron", background: false }), false);
-  assert.equal(isPersonTypedTurn({ origin: "user", background: true }), false);
 });
 
 function fakeApi(config) {

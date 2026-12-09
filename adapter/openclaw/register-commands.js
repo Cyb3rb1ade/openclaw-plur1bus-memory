@@ -66,7 +66,8 @@ import { principalFromMemoryContext } from "../../engine/identity/principal.js";
 import { isMemoryOpError } from "../../engine/memory-ops/errors.js";
 import { agentContextFromCommand } from "./turn-principal.js";
 import { livePluginConfig } from "../../engine/config/live-config.js";
-import { createExperienceMutator, isPersonTypedTurn } from "../../lib/setup/experience-levels.js";
+import { createExperienceMutator } from "../../lib/setup/experience-levels.js";
+import { isHumanTurn } from "../../lib/command-origin.js";
 import {
   LEVEL_BUTTON_NAMESPACE, parseLevelArgs, parseLevelButtonPayload, renderLevelOverview, renderLevelPreview,
   renderLevelStateLine, resolveLevelTarget, storedLevel, describeLevelScope, featureLevelNote, levelButtonChannelData,
@@ -413,7 +414,7 @@ export function registerChatCommands(ctx) {
   };
   /** Pruefungen fuer jede Aenderung; null = erlaubt. */
   const levelChangeGuard = async (commandCtx, memoryCtx, agentContext, locale) => {
-    if (!isPersonTypedTurn(agentContext) || commandCtx?.channel === "cron" || commandCtx?.origin === "cron") {
+    if (!isHumanTurn(agentContext) || commandCtx?.channel === "cron" || commandCtx?.origin === "cron") {
       return { text: t("plur1bus.level.origin_not_user", locale) };
     }
     if (memoryCtx.chatKind !== "private") return { text: t("plur1bus.level.group_denied", locale) };

@@ -6,6 +6,7 @@ import { makeTempDir } from "./helpers/temp-dir.js";
 import {
   commandLineNeedsAdminScope,
   gatewayScopesOf,
+  isDestructiveAction,
   isHumanTurn,
   isSkillWorkshopAction,
   mayUseSkillWorkshopAdmin,
@@ -73,6 +74,20 @@ test("command-origin helpers: the gated set, the human-turn rule and the scope r
   for (const line of ["/plur1bus skills review", "/plur1bus status", "/memory skills approve", "/forget x"]) {
     assert.equal(commandLineNeedsAdminScope(line), false, line);
   }
+});
+
+test("command-origin: level writes and setup need a person-typed turn, the level overview does not", () => {
+  const line = (...tokens) => [tokens[0], ...tokens.slice(1)];
+  for (const args of [["aware"], ["reset"], ["leicht", "agent", "main"], ["confirm", "x"], ["cancel", "x"], ["status", "extra"]]) {
+    const tokens = line("level", ...args);
+    assert.equal(isDestructiveAction("level", args[0], tokens), true, args.join(" "));
+    assert.equal(requiresHumanTurn("level", args[0], tokens), true, args.join(" "));
+  }
+  for (const args of [[], ["status"], ["list"], ["Übersicht"], ["help"], ["?"]]) {
+    const tokens = line("level", ...args);
+    assert.equal(isDestructiveAction("level", args[0] ?? "", tokens), false, args.join(" ") || "(bare)");
+  }
+  assert.equal(requiresHumanTurn("setup", "komplett", ["setup", "komplett"]), true);
 });
 
 test("CLI: the scope it asks for follows the command, feature cron asks admin only for skill-miner and falls back", async () => {
