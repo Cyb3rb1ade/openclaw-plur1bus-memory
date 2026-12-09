@@ -81,6 +81,8 @@ export function createReminderDecisionController({
   // The decision model block is held here, not read from the host's config: a
   // write with afterWrite mode "none" does not refresh runtime.config.current().
   let decisionModel = cfg.decisionModel;
+  // The uses with their own block (chunking, emotion) read their TypeSafe key and model from it.
+  let captureChunkingJev = cfg.captureChunkingJev;
   let client = null;
   let actionTail = Promise.resolve();
   let suspended = false;
@@ -98,7 +100,7 @@ export function createReminderDecisionController({
   }
   function currentClient() {
     client ??= createDecisionClient({
-      cfg: { reminders, decisionModel }, env, localHandle: () => forRecall(),
+      cfg: { reminders, decisionModel, captureChunkingJev }, env, localHandle: () => forRecall(),
       fetchers: { ...(resolveHost ? { resolveHost } : {}), ...decisionFetchers },
     });
     return client;
@@ -206,7 +208,7 @@ export function createReminderDecisionController({
         }
         default: {
           const on = request.operation === "acknowledge-egress";
-          const view = describeDecisionModel({ cfg: { reminders, decisionModel }, env, client: currentClient() });
+          const view = describeDecisionModel({ cfg: { reminders, decisionModel, captureChunkingJev }, env, client: currentClient() });
           const host = request.target === "typesafe" ? view.typesafe.host : view.custom?.legacy ? null : view.custom?.host;
           if (!host) throw decisionError("custom_not_configured");
           update = current => withEgress(current, request.target, host, on);
@@ -267,6 +269,7 @@ export function createReminderDecisionController({
     replaceConfig(next) {
       reminders = next.reminders ?? {};
       decisionModel = next.decisionModel;
+      captureChunkingJev = next.captureChunkingJev;
       client = null;
       reconcile();
     },
@@ -282,7 +285,7 @@ export function createReminderDecisionController({
         mode: target.mode, route, selectedModel: target.preferred, activeModel: worker.model,
         threads: target.threads,
         typesafeAvailable, customConfigured: Boolean(normalized.custom?.baseUrl),
-        decision: describeDecisionModel({ cfg: { reminders, decisionModel }, env, client: currentClient() }),
+        decision: describeDecisionModel({ cfg: { reminders, decisionModel, captureChunkingJev }, env, client: currentClient() }),
         models: Object.values(LOCAL_DECISION_MODELS).map(model => ({
           id: model.id, label: model.model, size: model.size, license: model.license, licenseUrl: model.licenseUrl,
           requiresLicense: model.commercialUse === false, seconds: model.seconds, timeSeconds: model.timeSeconds,
