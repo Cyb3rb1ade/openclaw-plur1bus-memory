@@ -58,10 +58,10 @@ async function captureUnder(raw, extraCfg = {}, hooks = {}) {
       neoRoot,
       neoCfg: {},
       neoEnabled: true,
-      mergingEnabled: true,
+      mergingEnabled: hooks.mergingEnabled ?? true,
       skillMinerEnabled: false,
       metaCognitionEnabled: false,
-      host: { logger, config: () => ({ agents: { list: [{ id: "main" }] } }) },
+      host: { logger, config: () => ({ agents: { list: [{ id: "main" }] } }), ...(hooks.capabilities ? { capabilities: hooks.capabilities } : {}) },
       pool: { withDb: async (_agent, work) => work(db) },
       runtimeScheduler: { enqueueCapture: async (_a, _o, work) => work() },
       workspacePolicyGuard: { automatic: () => ({ allowed: true }) },
@@ -148,6 +148,15 @@ describe("agent_end capture under an experience level", () => {
     assert.ok(result.counts.jev >= 1, "the decider built under an unchosen level is used after the switch");
     const stayed = await captureUnder({}, { captureChunkingMode: undefined });
     assert.equal(stayed.counts.jev, 0, "without a level and without the mode nothing changes");
+  });
+
+  it("merging switched off in the config plus deferred post-turn work: aware and accurate still extract episodes inline", async () => {
+    const deferred = { mergingEnabled: false, capabilities: { postTurnRefineScheduled: true } };
+    const cfgDeferred = { runtime: { deferPostTurnLlm: true } };
+    for (const level of ["aware", "accurate"]) {
+      const result = await captureUnder({ experience: { level } }, cfgDeferred, deferred);
+      assert.ok(result.counts.episodes >= 1, `${level}: the job post-turn-refine does not run, so the episodes are not left in the queue`);
+    }
   });
 
   it("accurate: still no LLM post-turn work, the decision model may chunk", async () => {

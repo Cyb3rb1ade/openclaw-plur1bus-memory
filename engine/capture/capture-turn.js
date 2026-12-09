@@ -393,7 +393,9 @@ export function createTurnCapture(ctx) {
     const mergingOn = xp("merging", mergingEnabled);
     // Hat die Stufe (nicht die Config) das Zusammenfuehren abgeschaltet, laeuft die
     // LLM-freie Episoden-Extraktion inline: der Job post-turn-refine laeuft dann nicht.
-    const mergingOffByLevel = mergingEnabled && !mergingOn;
+    // Gilt auch bei ausdruecklich abgeschaltetem merging.enabled: der Job laeuft unter
+    // aware/accurate nicht und wuerde die Episoden nie abarbeiten.
+    const postTurnJobOffByLevel = Boolean(experienceGate) && !experienceGate.job(agentId, "post-turn-refine");
     const skillMinerOn = xp("skillMiner", skillMinerEnabled);
     const neoOn = xp("neo", neoEnabled);
     const metaCognitionOn = xp("metaCognition", metaCognitionEnabled);
@@ -1361,7 +1363,7 @@ export function createTurnCapture(ctx) {
             const processedEpisodes = hooks?.agent_end?.processedEpisodes || [];
             if (processedEpisodes.includes(digestHash)) {
               host.logger.info(`memory-lancedb-namespaced: episodes already processed for this session (digest=${digestHash})`);
-            } else if (deferPostTurnLlm && !mergingOffByLevel) {
+            } else if (deferPostTurnLlm && !postTurnJobOffByLevel) {
               deferredWork.episodes = true;
             } else {
               postProcessing.push(runEpisodePostTurn({
