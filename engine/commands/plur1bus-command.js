@@ -30,6 +30,7 @@ import { PLUGIN_KEY, applyFeatureProfile, consumePlur1busStartNotice, describePr
 import { migrateLegacySharedRows, parseLegacyMigrationArgs } from "../../lib/shared-memory-migration.js";
 import { appendDestructiveOpLog, selectSafeUuids } from "../../lib/sql-safety.js";
 import { withConfigLock } from "../../lib/telegram-commands/feature-toggle.js";
+import { isHumanTurn, isSkillWorkshopAction, mayUseSkillWorkshopAdmin, requiresHumanTurn } from "../../lib/command-origin.js";
 import { activateSkillProposal, buildSkillReviewPayload, findProposalWorkspace, listActiveSkills, rejectSkillProposalWithWorkshop, showProposal } from "../../lib/telegram-commands/skill-commands.js";
 import { applyTemperamentToRawConfig, renderTemperamentOverview } from "../../lib/temperament-command.js";
 import { describeError } from "../../lib/log-redact.js";
@@ -353,6 +354,18 @@ export function createPlur1busCommandRunner(ctx) {
       || ((actionKey === "reminder" || actionKey === "reminders") && !["", "list", "show", "help", "cancel", "delete"].includes(subKey))
       || (actionKey === "curation" && !["", "conflicts", "stale", "promoted", "resolve", "apply-conflict", "drop-injected", "confirm"].includes(subKey))) {
       return plur1busHelp("quick", resolveDenialLocale(commandCtx));
+    }
+    // Behaviour-changing actions (forget, correct, enable, persona accept, skill
+    // approval, ...) need a turn a person typed. A subagent, background or
+    // system turn reaches this router through Engine.runCommand and is refused
+    // here, the same rule Engine.memory applies to destructive memory
+    // operations. Skill approval additionally ends in the plugin's own
+    // operator.admin Workshop client, so a Gateway caller needs that scope too.
+    if (requiresHumanTurn(actionKey, subKey, tokens) && !isHumanTurn(agentContext)) {
+      return { text: t("plur1bus.security.origin_not_user", resolveDenialLocale(commandCtx)) };
+    }
+    if (isSkillWorkshopAction(actionKey, subKey) && !mayUseSkillWorkshopAdmin(commandCtx)) {
+      return { text: t("plur1bus.security.skills_need_admin", resolveDenialLocale(commandCtx)) };
     }
     if (actionKey === "migrate-legacy-shared") {
       const resolvedCtx = await resolveRegisteredMemoryContext(commandCtx, {

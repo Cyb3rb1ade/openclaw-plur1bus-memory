@@ -56,6 +56,7 @@ import { PLUGIN_ROOT } from "../lib/plugin-meta.js";
 import { getFeatureCronsSetupHint } from "../lib/feature-crons-hint.js";
 import { findProposalWorkspace } from "../lib/telegram-commands/skill-commands.js";
 import { readProposals as readSkillProposals } from "../lib/jobs/skill-miner/proposal-writer.js";
+import { isDestructiveAction } from "../lib/command-origin.js";
 import { collectSkillWorkshopProposals } from "../lib/setup/skill-workshop-dashboard.js";
 import { pickTone, readSoulToneCached, resolveLocale, t } from "../lib/i18n.js";
 import { readLiveConfigValue } from "./config/live-config.js";
@@ -3117,23 +3118,6 @@ export function createEngine(host, config, testOptions = {}) {
     if (actionKey === "behavior") return !["promote", "demote", "prune"].includes(subKey);
     return true;
   };
-  const isDestructiveAction = (actionKey, subKey, tokens) => (
-    actionKey === "setup"
-    || actionKey === "migrate-legacy-shared"
-    || actionKey === "enable"
-    || actionKey === "disable"
-    || actionKey === "forget"
-    || actionKey === "correct"
-    || (actionKey === "critical" && ["accept", "reject", "edit"].includes(subKey))
-    || (actionKey === "temperament" && Boolean(subKey))
-    || (actionKey === "persona" && ["regenerate", "accept"].includes(subKey))
-    || (actionKey === "skills" && ["approve", "reject"].includes(subKey))
-    || (actionKey === "curation" && ["resolve", "apply-conflict", "drop-injected", "confirm"].includes(subKey))
-    || ((actionKey === "reminder" || actionKey === "reminders") && ["cancel", "delete"].includes(subKey))
-    || (actionKey === "memory" && ["promote", "demote", "prune", "tombstone", "disable-overlay", "supersede-overlay"].includes(subKey))
-    || (actionKey === "behavior" && ["promote", "demote", "prune"].includes(subKey))
-    || (actionKey === "neo" && subKey === "workspaces" && tokens[2] === "migrate" && !tokens.includes("--dry-run"))
-  );
   const knownPlur1busActions = new Set([
     ...SENSITIVE_READ_ACTIONS, "setup", "enable", "disable", "forget", "correct",
     "internal", "migrate-legacy-shared", "neo", "critical",
@@ -4124,7 +4108,9 @@ export function createEngine(host, config, testOptions = {}) {
         return await internals.runPlur1busCommand(
           { agentId, args: String(args ?? ""), channel: principalIn.channel, accountId: principalIn.accountId, chatId: principalIn.chat?.id, workspaceDir, config: host.config() },
           [],
-          { agentContext: agentIn, memoryCtx },
+          // A host that names no AgentContext is not a person typing: fail closed
+          // so a behaviour-changing action is refused instead of defaulting to "user".
+          { agentContext: agentIn ?? { origin: "system", background: true }, memoryCtx },
         );
       } catch (error) {
         return { text: "PLUR1BUS command failed.", details: { reason: "command-failed", detail: detailOf(error) } };
