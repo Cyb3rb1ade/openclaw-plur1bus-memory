@@ -295,6 +295,8 @@ test("the HTTP form path refuses admin-tier actions, whichever way they are post
     { action: "setting.set", setting: "obsidianBridge.allowWrite", value: "true" },
     { action: "setting.set", setting: "recall.contextWeighting.groupSafety", value: "false" },
     { action: "reranker.set", choice: "remote", baseUrl: EVIL },
+    { action: "skill.approve", agent: "main", proposal: "55555555-5555-4555-8555-555555555555" },
+    { action: "skill.retire", agent: "main", proposal: "55555555-5555-4555-8555-555555555555" },
   ];
   for (const fields of cases) {
     const res = response();

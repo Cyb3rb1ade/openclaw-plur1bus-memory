@@ -46,10 +46,13 @@ export const ADMIN_CONTROL_ACTIONS = new Set([
   "reembedding.switch",
   "reembedding.rollback",
 ]);
+// Approving or withdrawing a mined skill changes the agent's active
+// instructions: admin-tier like the server's `controlActionTier`.
+export const ADMIN_SKILL_CONTROL_ACTIONS = new Set(["skill.approve", "skill.retire"]);
 
 /**
  * Whether one dashboard action needs operator.admin. Mirrors the server's
- * `controlActionTier`: re-embedding steps, a guarded setting (the catalog marks
+ * `controlActionTier`: re-embedding steps, skill approve/retire, a guarded setting (the catalog marks
  * it), and a switch to the custom remote reranker.
  * @param {string} action Dashboard action id.
  * @param {object} [payload] Action payload.
@@ -57,7 +60,7 @@ export const ADMIN_CONTROL_ACTIONS = new Set([
  * @returns {boolean}
  */
 export function isAdminControlAction(action, payload = {}, settingsCatalog = []) {
-  if (ADMIN_CONTROL_ACTIONS.has(action)) return true;
+  if (ADMIN_CONTROL_ACTIONS.has(action) || ADMIN_SKILL_CONTROL_ACTIONS.has(action)) return true;
   if (action === "setting.set") {
     const entry = Array.isArray(settingsCatalog) ? settingsCatalog.find((item) => item?.id === payload?.setting) : null;
     return entry?.guarded === true;
