@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readlinkSync, renameSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readdirSync, readlinkSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
 
 import { createResourceCloser } from "../engine/lifecycle/close-resources.js";
 import { closeCachedSupersessionStores, openSupersessionStore } from "../lib/supersession-store.js";
+import { makeTempDir } from "./helpers/temp-dir.js";
 
 const dirs = [];
 function tempDir() {
-  const dir = mkdtempSync(join(tmpdir(), "plur1bus-sup-close-"));
+  const dir = makeTempDir("plur1bus-sup-close-");
   dirs.push(dir);
   return dir;
 }
