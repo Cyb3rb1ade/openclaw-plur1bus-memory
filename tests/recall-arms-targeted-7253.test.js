@@ -114,6 +114,35 @@ describe("neighborExpansion reads around the anchor (7.25.3)", () => {
     assert.equal(out.addedCount, 0);
   });
 
+  it("keeps the last complete window when a wider window times out mid-query", async () => {
+    const rows = [row("m1", { createdAt: T0 + 1000 }), row("m2", { createdAt: T0 + 2000 }), row("m3", { createdAt: T0 + 3000 })];
+    let calls = 0;
+    const dbTable = {
+      query() {
+        return {
+          where() { return this; },
+          limit() { return this; },
+          toArray() {
+            calls += 1;
+            return calls === 1 ? Promise.resolve([rows[0], rows[1]]) : new Promise(() => {});
+          },
+        };
+      },
+    };
+    const anchor = { entry: projectRecallEntry(rows[1]), score: 0.9, source: "vector" };
+    const out = await expandSessionNeighbors([anchor], dbTable, {
+      config: { enabled: true, window: 2, maxAnchorRecords: 2, maxAddedRecords: 5, timeoutMs: 100 }, aclCtx: ACL, now: T0 + 1e7, logger: QUIET,
+    });
+    assert.equal(calls, 2);
+    assert.deepEqual(idsOf(out.results).slice(1), ["m1"]);
+  });
+
+  it("defaults the neighbour read budget to 1000 ms", async () => {
+    const { normalizeNeighborExpansionConfig } = await import("../lib/recall-pipeline.js");
+    assert.equal(normalizeNeighborExpansionConfig({ enabled: true }).timeoutMs, 1000);
+    assert.equal(normalizeNeighborExpansionConfig({ enabled: true, timeoutMs: 400 }).timeoutMs, 400);
+  });
+
   it("does nothing and reads nothing when switched off", async () => {
     const results = [{ entry: { id: "x", sessionKey: SK, createdAt: T0 }, score: 1 }];
     const dbTable = { query() { throw new Error("must not read"); } };
