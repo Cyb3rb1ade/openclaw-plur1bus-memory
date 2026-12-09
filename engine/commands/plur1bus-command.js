@@ -26,6 +26,19 @@ import { runOverlayAuditCommand } from "../../lib/overlay-commands.js";
 import { cancelReminder, findReminderRows, isActiveReminder, listReminders } from "../../lib/reminder-store.js";
 import { isReminderVisible, reminderVisibility } from "../../lib/reminder-visibility.js";
 import { createConfirmation } from "../../lib/security.js";
+import { resolveEffectiveConfig } from "../../lib/setup/config-contract.js";
+import { RERANKER_CHOICES, createRerankerMutator, rerankerKeyConfigured } from "../../lib/setup/control-ui-write.js";
+import { EXPERIENCE_LEVELS, LEVEL_INFO, isPersonTypedTurn } from "../../lib/setup/experience-levels.js";
+import {
+  createExperienceSetupMutator,
+  detectChatKey,
+  isNewInstallation,
+  parseExperienceLevelWord,
+  renderExperienceLine,
+  renderExperienceQuestion,
+  renderLevelTable,
+  suggestExperienceLevel,
+} from "../../lib/setup/experience-onboarding.js";
 import { PLUGIN_KEY, applyFeatureProfile, consumePlur1busStartNotice, describeProfileDiff, detectObsidianVaults, detectPendingFeatures, recommendedProfile, renderPlur1busStartStatus, safeProfile } from "../../lib/setup/feature-profiles.js";
 import { migrateLegacySharedRows, parseLegacyMigrationArgs } from "../../lib/shared-memory-migration.js";
 import { appendDestructiveOpLog, selectSafeUuids } from "../../lib/sql-safety.js";
@@ -33,6 +46,11 @@ import { withConfigLock } from "../../lib/telegram-commands/feature-toggle.js";
 import { activateSkillProposal, buildSkillReviewPayload, findProposalWorkspace, listActiveSkills, rejectSkillProposalWithWorkshop, showProposal } from "../../lib/telegram-commands/skill-commands.js";
 import { applyTemperamentToRawConfig, renderTemperamentOverview } from "../../lib/temperament-command.js";
 import { describeError } from "../../lib/log-redact.js";
+
+const levelRank = (level) => EXPERIENCE_LEVELS.indexOf(level);
+
+// Ein Schluessel fuer einen gehosteten Reranker (Cohere, Jina oder Voyage); nur Anwesenheit.
+const hostedRerankerKey = (cfg) => ["cohere", "jina", "voyage"].some((provider) => rerankerKeyConfigured(cfg, process.env, provider));
 
 // Review-Aktionen, die die Erlebnis-Stufe (7.26.0) je Agent freigibt.
 const REVIEW_ACTIONS = new Map([
@@ -482,6 +500,25 @@ export function createPlur1busCommandRunner(ctx) {
       const startTemperament = cfg.emotion?.temperaments?.[startAgentId];
       const startTemperamentLabel = startTemperament?.preset || (startTemperament ? "custom" : (DEFAULT_TEMPERAMENTS[startAgentId] ? "default-Profil" : "ausgewogen"));
       lines.push("", `🎭 Temperament (${startAgentId}): ${startTemperamentLabel} — ändern mit /plur1bus temperament <preset>`);
+      // 7.26.0: Erlebnis-Stufe. Nur lesen und fragen; start schreibt nie.
+      if (experienceGate) {
+        const { lang: startLang } = resolveCommandLocale(commandCtx);
+        const xpState = experienceGate.state(startAgentId);
+        lines.push("", renderExperienceLine(xpState, startLang));
+        if (xpState.state === "unchosen") {
+          if (isNewInstallation(experienceGate.raw())) {
+            const suggestion = suggestExperienceLevel({
+              hasChatKey: detectChatKey([skillMinerLlmCfg, personaVoiceLlmCfg, memoryCompactionLlmCfg, afterthoughtLlmCfg], process.env),
+              hasRerankerKey: hostedRerankerKey(cfg),
+            });
+            lines.push("", ...renderExperienceQuestion({ lang: startLang, suggestion, effectiveCfg: cfg }));
+          } else {
+            lines.push(startLang === "de"
+              ? "Wählen: /plur1bus setup leicht | genau | mitdenkend | komplett (gilt sofort)."
+              : "Choose: /plur1bus setup light | precise | thoughtful | complete (takes effect at once).");
+          }
+        }
+      }
       lines.push("", "Setup choices: /plur1bus setup safe or /plur1bus setup recommended");
       return { text: lines.join("\n") };
     }
@@ -638,8 +675,66 @@ export function createPlur1busCommandRunner(ctx) {
         }
         return formatJsonCommandResult(summary);
       }
+      // 7.26.0: Stufenwahl. Schreibt nur experience.level (+ setupProfile/featuresConfirmedAt,
+      // wenn leer), nie Einzelschalter; gilt sofort ohne Neustart.
+      const levelChoice = parseExperienceLevelWord(profileName);
+      if (levelChoice) {
+        if (!isPersonTypedTurn(agentContext)) {
+          return { text: t("plur1bus.experience.origin_not_user", { lang, tone }) };
+        }
+        if (typeof host.runtime?.config?.mutateConfigFile !== "function") {
+          return { text: t("plur1bus.experience.unavailable", { lang, tone }) };
+        }
+        const setupApi = { runtime: host.runtime, logger: host.logger };
+        let outcome;
+        try {
+          const mutate = createExperienceSetupMutator({
+            api: setupApi,
+            validate: resolveEffectiveConfig,
+            onWritten: () => experienceGate?.invalidate(),
+            audit: (entry) => {
+              appendDestructiveOpLog(commandCtx?.workspaceDir, { event: "experience.setup", source: "command", ...entry, agentId: commandCtx?.agentId || "default" });
+            },
+          });
+          outcome = await mutate({ level: levelChoice, actor: resolveConfirmationIdentity(memoryCtx)?.userId ?? null });
+        } catch (error) {
+          host.logger.warn(`memory-lancedb-namespaced: experience setup failed: ${describeError(error)}`);
+          return { text: t("plur1bus.experience.failed", { lang, tone, vars: { error: describeError(error) } }) };
+        }
+        const info = LEVEL_INFO[levelChoice];
+        const out = [lang === "de"
+          ? `Erlebnis: ${info.name.de} — ${info.tagline.de}`
+          : `Experience: ${info.name.en} — ${info.tagline.en}`];
+        out.push(outcome.changed
+          ? (lang === "de" ? "Gespeichert. Gilt ab dem nächsten Turn, ohne Neustart." : "Saved. Takes effect from the next turn, without a restart.")
+          : (lang === "de" ? "Unverändert: Diese Stufe war schon gewählt." : "Unchanged: this level was already chosen."));
+        const wantsLocalReranker = tokens.includes("--local-reranker");
+        if (wantsLocalReranker) {
+          if (levelRank(levelChoice) < levelRank("genau")) {
+            out.push(lang === "de" ? "Ein lokaler Reranker gehört erst ab Genau dazu; es wurde keiner eingerichtet." : "A local reranker belongs to Precise and above; none was set up.");
+          } else {
+            try {
+              await createRerankerMutator({ api: setupApi })(RERANKER_CHOICES.find((c) => c.id === "local-bge"));
+              out.push(lang === "de"
+                ? "Lokaler Reranker eingerichtet. Das Modell wird beim ersten Einsatz einmalig geladen."
+                : "Local reranker set up. The model is downloaded once on first use.");
+            } catch (error) {
+              host.logger.warn(`memory-lancedb-namespaced: local reranker setup failed: ${describeError(error)}`);
+              out.push(lang === "de" ? `Lokaler Reranker nicht eingerichtet: ${describeError(error)}` : `Local reranker not set up: ${describeError(error)}`);
+            }
+          }
+        } else if (levelRank(levelChoice) >= levelRank("genau") && !hostedRerankerKey(cfg)) {
+          out.push(lang === "de"
+            ? "Kein Reranker-Schlüssel gefunden. Einen lokalen Reranker lädst du nur auf Wunsch: /plur1bus setup genau --local-reranker"
+            : "No reranker key found. A local reranker is downloaded only on request: /plur1bus setup precise --local-reranker");
+        }
+        return { text: out.join("\n") };
+      }
       if (!profileName) {
-        return { text: t("plur1bus.setup_profiles", { lang, tone }) };
+        const extra = lang === "de"
+          ? "\n\nErlebnis-Stufen (gilt sofort): /plur1bus setup leicht | genau | mitdenkend | komplett\n"
+          : "\n\nExperience levels (take effect at once): /plur1bus setup light | precise | thoughtful | complete\n";
+        return { text: `${t("plur1bus.setup_profiles", { lang, tone })}${extra}${renderLevelTable(lang).join("\n")}` };
       }
       let profile;
       if (profileName === "recommended") profile = recommendedProfile();

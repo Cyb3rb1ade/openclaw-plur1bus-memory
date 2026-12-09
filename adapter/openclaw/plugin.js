@@ -454,6 +454,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
         emitCommandRuntimeHook,
         emotionalPool,
         engineMemory: engine.memory,
+        experienceGate,
         host,
         hostRoutingLoader,
         llmFailureRecorder,

@@ -41,6 +41,7 @@ const CONFIG_MUTATION_SITES = Object.freeze({
   "lib/reembedding/runtime-config.js": "writes the chosen generation into the host config",
   "lib/setup/control-ui-write.js": "control-UI writes into the host config",
   "lib/setup/experience-levels.js": "the experience-level mutator writes the level into the host config (read back through live-config.js)",
+  "lib/setup/experience-onboarding.js": "the setup mutator writes the chosen level into the host config (read back through live-config.js)",
   "lib/setup/feature-cron-plan.js": "plans cron jobs from the authored host config at setup",
   "lib/setup/feature-profiles.js": "merges a feature profile into the host config",
   "lib/telegram-commands/feature-toggle.js": "the Telegram toggle writes a feature switch into the host config",

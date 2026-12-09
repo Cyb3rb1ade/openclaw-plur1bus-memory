@@ -1,0 +1,188 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import { resolveEffectiveConfig } from "../lib/setup/config-contract.js";
+import { createExperienceGate } from "../lib/setup/experience-levels.js";
+import {
+  CHAT_KEY_ENV_NAMES,
+  LEVEL_SETUP_PROFILE,
+  SETUP_PROFILE_LEVEL_ALIASES,
+  SETUP_TOUCHED_PATHS,
+  createExperienceSetupMutator,
+  detectChatKey,
+  isNewInstallation,
+  logUnchosenOnce,
+  parseExperienceLevelWord,
+  projectExperience,
+  renderExperienceLine,
+  renderExperienceQuestion,
+  suggestExperienceLevel,
+} from "../lib/setup/experience-onboarding.js";
+import { buildControlPlaneProjection } from "../lib/control-plane-projection.js";
+
+const gateOver = (raw) => createExperienceGate({ cfg: resolveEffectiveConfig(raw), readRaw: () => raw, ttlMs: 0 });
+
+test("Stufenwoerter: deutsch und englisch, Profilnamen sind keine Stufen", () => {
+  assert.equal(parseExperienceLevelWord("Leicht"), "leicht");
+  assert.equal(parseExperienceLevelWord(" light "), "leicht");
+  assert.equal(parseExperienceLevelWord("PRECISE"), "genau");
+  assert.equal(parseExperienceLevelWord("thoughtful"), "mitdenkend");
+  assert.equal(parseExperienceLevelWord("Complete"), "komplett");
+  for (const word of ["safe", "recommended", "", "custom", undefined, 3, "genau; drop"]) assert.equal(parseExperienceLevelWord(word), null, String(word));
+  assert.deepEqual({ ...SETUP_PROFILE_LEVEL_ALIASES }, { safe: "leicht", recommended: "genau" });
+  assert.deepEqual({ ...LEVEL_SETUP_PROFILE }, { leicht: "safe", genau: "recommended", mitdenkend: "custom", komplett: "custom" });
+});
+
+test("Vorschlag: ohne Chat- und Reranker-Schluessel leicht, sonst genau", () => {
+  assert.deepEqual(suggestExperienceLevel({}), { level: "leicht", reason: "no-keys", rerankerMissing: false });
+  assert.deepEqual(suggestExperienceLevel({ hasChatKey: true }), { level: "genau", reason: "keys", rerankerMissing: true });
+  assert.deepEqual(suggestExperienceLevel({ hasRerankerKey: true }), { level: "genau", reason: "keys", rerankerMissing: false });
+});
+
+test("Chat-Schluessel: Direkt-Zugang oder Umgebungsvariable, nie der Host-Standard allein", () => {
+  assert.equal(detectChatKey([{ kind: "openclaw-default" }, null], {}), false);
+  assert.equal(detectChatKey([{ kind: "direct-override" }], {}), true);
+  assert.equal(detectChatKey([], { [CHAT_KEY_ENV_NAMES[0]]: "sk-x" }), true);
+  assert.equal(detectChatKey([], { [CHAT_KEY_ENV_NAMES[0]]: "  " }), false);
+});
+
+test("neue Installation: weder Stufe noch bestaetigtes Profil; setupProfile allein zaehlt nicht", () => {
+  assert.equal(isNewInstallation({}), true);
+  assert.equal(isNewInstallation(null), true);
+  assert.equal(isNewInstallation({ featuresConfirmedAt: "2026-12-01T00:00:00.000Z" }), false);
+  assert.equal(isNewInstallation({ experience: { level: "genau" } }), false);
+  assert.equal(isNewInstallation({ experience: { agents: { main: "leicht" } } }), false);
+  assert.equal(isNewInstallation({ setupProfile: "recommended" }), true, "ein Profilname ist keine Wahl der Stufe");
+});
+
+test("Zustandszeile: Ungewaehlt, Stufe, Eigene Auswahl", () => {
+  const unchosen = gateOver({}).state("main");
+  assert.match(renderExperienceLine(unchosen, "de"), /Ungewählt.*wie bisher.*Komplett/);
+  assert.match(renderExperienceLine(unchosen, "en"), /unchosen.*as before/);
+  const chosen = gateOver({ experience: { level: "genau" } }).state("main");
+  assert.equal(chosen.state, "level");
+  assert.match(renderExperienceLine(chosen, "de"), /Genau \(global\) — Bessere Treffer/);
+  const custom = gateOver({ experience: { level: "genau" }, reranker: { enabled: false }, semanticLens: { enabled: false } }).state("main");
+  assert.equal(custom.state, "custom");
+  assert.match(renderExperienceLine(custom, "de"), /Eigene Auswahl \(nächste Stufe Genau, 2 Abweichungen\)/);
+  const perAgent = gateOver({ experience: { level: "genau", agents: { eva: "leicht" } } }).state("eva");
+  assert.match(renderExperienceLine(perAgent, "de"), /Leicht \(für diesen Agenten\)/);
+});
+
+test("Stufenfrage: Tabelle mit Kosten, Vorschlag, Zustimmung fuer den lokalen Reranker, ungemessene Funktionen", () => {
+  const cfg = resolveEffectiveConfig({});
+  const text = renderExperienceQuestion({ lang: "de", suggestion: suggestExperienceLevel({ hasChatKey: true }), effectiveCfg: cfg, capabilities: { vault: false } }).join("\n");
+  for (const name of ["Leicht", "Genau", "Mitdenkend", "Komplett"]) assert.match(text, new RegExp(name));
+  assert.match(text, /Kosten: nur Embeddings, keine LLM-Aufrufe/);
+  assert.match(text, /Vorschlag: Genau/);
+  assert.match(text, /--local-reranker/);
+  assert.match(text, /Obsidian-Bridge.*requires-vault/);
+  assert.match(text, /Ungemessen.*Scope-Zweitarm/);
+  const noKeys = renderExperienceQuestion({ lang: "en", suggestion: suggestExperienceLevel({}), effectiveCfg: cfg }).join("\n");
+  assert.match(noKeys, /Suggestion: Light/);
+  assert.doesNotMatch(noKeys, /--local-reranker/);
+});
+
+test("Startlog: hoechstens einmal je Prozess und nur ohne Stufe", () => {
+  const key = `test-${Math.random()}`;
+  const infos = [];
+  const logger = { info: (m) => infos.push(m) };
+  assert.equal(logUnchosenOnce(logger, gateOver({ experience: { level: "genau" } }), "main", { key }), false);
+  assert.equal(logUnchosenOnce(logger, gateOver({ experience: { agents: { eva: "leicht" } } }), "main", { key }), false);
+  assert.equal(logUnchosenOnce(logger, gateOver({}), "main", { key }), true);
+  assert.equal(logUnchosenOnce(logger, gateOver({}), "main", { key }), false, "zweite Registrierung aus der zweiten Modulkopie");
+  assert.equal(infos.length, 1);
+  assert.match(infos[0], /unchosen/);
+});
+
+test("Dashboard: der Zustand wird als reine Werte projiziert, der Banner nur ohne Stufe", () => {
+  const unchosen = projectExperience(gateOver({}).state("main"));
+  assert.equal(unchosen.state, "unchosen");
+  assert.match(unchosen.banner.text.de, /Ungewählt/);
+  assert.match(unchosen.banner.text.en, /unchosen/);
+  const chosen = projectExperience(gateOver({ experience: { level: "komplett" } }).state("main"));
+  assert.equal(chosen.banner, null);
+  assert.equal(chosen.level, "komplett");
+  const projection = buildControlPlaneProjection({ config: resolveEffectiveConfig({}), experience: unchosen });
+  assert.deepEqual(projection.experience, unchosen);
+  assert.equal(Object.hasOwn(buildControlPlaneProjection({ config: resolveEffectiveConfig({}) }), "experience"), false);
+});
+
+function fakeHost(initial, { fail = false } = {}) {
+  let doc = { plugins: { entries: { "memory-lancedb-namespaced": { enabled: true, config: initial } } }, other: { keep: 1 } };
+  const calls = [];
+  return {
+    calls,
+    doc: () => doc,
+    api: {
+      logger: { warn() {} },
+      runtime: { config: { async mutateConfigFile({ afterWrite, mutate }) {
+        const draft = structuredClone(doc);
+        calls.push(afterWrite);
+        await mutate(draft);
+        if (fail) throw new Error("disk full");
+        doc = draft;
+      } } },
+    },
+  };
+}
+
+test("Schreibweg: nur Stufe, setupProfile und featuresConfirmedAt; sonst bleibt alles", async () => {
+  const initial = { autoCapture: false, reranker: { enabled: false, provider: "cohere" }, security: { allowedUserIds: ["a"] } };
+  const host = fakeHost(structuredClone(initial));
+  const audits = [];
+  let invalidated = 0;
+  const set = createExperienceSetupMutator({ api: host.api, validate: resolveEffectiveConfig, audit: (e) => audits.push(e), onWritten: () => { invalidated++; } });
+  const result = await set({ level: "genau", actor: "owner", confirmedAt: "2026-12-10T00:00:00.000Z" });
+  assert.deepEqual({ ...result }, { level: "genau", previous: "", changed: true });
+  const written = host.doc().plugins.entries["memory-lancedb-namespaced"].config;
+  assert.deepEqual(written, { ...initial, experience: { level: "genau" }, setupProfile: "recommended", featuresConfirmedAt: "2026-12-10T00:00:00.000Z" });
+  assert.deepEqual(host.doc().other, { keep: 1 });
+  assert.deepEqual(host.calls, [{ mode: "none", reason: "PLUR1BUS reads experience.* at run time" }]);
+  assert.equal(invalidated, 1);
+  assert.equal(audits.length, 1);
+  assert.equal(audits[0].type, "experience.setup");
+  assert.equal(audits[0].level, "genau");
+  assert.equal(audits[0].actor, "owner");
+
+  const again = await set({ level: "genau" });
+  assert.equal(again.changed, false);
+  assert.equal(audits.length, 1, "kein Audit ohne Aenderung");
+  assert.equal(invalidated, 1);
+
+  const next = await set({ level: "komplett" });
+  assert.deepEqual({ ...next }, { level: "komplett", previous: "genau", changed: true });
+  const after = host.doc().plugins.entries["memory-lancedb-namespaced"].config;
+  assert.equal(after.setupProfile, "recommended", "ein vorhandenes setupProfile bleibt");
+  assert.equal(after.featuresConfirmedAt, "2026-12-10T00:00:00.000Z", "eine vorhandene Bestaetigung bleibt");
+});
+
+test("Schreibweg: ein Schreibfehler laeuft durch, ohne Audit und Cache-Wechsel", async () => {
+  const host = fakeHost({}, { fail: true });
+  let invalidated = 0;
+  const audits = [];
+  const set = createExperienceSetupMutator({ api: host.api, validate: resolveEffectiveConfig, audit: (e) => audits.push(e), onWritten: () => { invalidated++; } });
+  await assert.rejects(() => set({ level: "leicht" }), /disk full/);
+  assert.equal(invalidated, 0);
+  assert.deepEqual(audits, []);
+});
+
+test("Schreibweg: eine ungueltige Stufe und eine Schema-Verletzung lassen die Config unberuehrt", async () => {
+  const host = fakeHost({});
+  const set = createExperienceSetupMutator({ api: host.api, validate: resolveEffectiveConfig });
+  await assert.rejects(() => set({ level: "safe" }), (e) => e.code === "denied_choice");
+  await assert.rejects(() => set({ level: "" }), (e) => e.code === "denied_choice");
+  const strict = createExperienceSetupMutator({ api: host.api, validate: () => { throw new Error("schema"); } });
+  await assert.rejects(() => strict({ level: "leicht" }), /schema/);
+  assert.deepEqual(host.doc().plugins.entries["memory-lancedb-namespaced"].config, {});
+});
+
+test("Schreibweg: ohne Config-Writer oder Validator gibt es keinen Mutator; geschuetzte Pfade werden abgelehnt", () => {
+  assert.throws(() => createExperienceSetupMutator({ api: {}, validate: () => {} }), /unavailable/);
+  assert.throws(() => createExperienceSetupMutator({ api: fakeHost({}).api }), /validator/);
+  assert.deepEqual([...SETUP_TOUCHED_PATHS], ["experience.level", "setupProfile", "featuresConfirmedAt"]);
+  assert.throws(
+    () => createExperienceSetupMutator({ api: fakeHost({}).api, validate: () => {}, touched: ["experience.level", "merging.autoApply"] }),
+    (e) => e.code === "guarded_path",
+  );
+});
