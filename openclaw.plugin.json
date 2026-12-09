@@ -346,8 +346,7 @@
               },
               "contextual": {
                 "type": "boolean",
-                "default": true,
-                "description": "Deterministic contextual header (parent/channel/recent-turn context) prepended only to the embedding text for short replies and split chunks; stored row.text stays verbatim. Default true."
+                "description": "Deterministic contextual header (group title, parent lead of split chunks, up to two earlier capture-eligible messages) prepended only to the embedding text of new memories; stored row.text stays verbatim. The header is stored with the row (columns embeddingContextHeader, embeddingContextVersion) so re-embedding can rebuild the same vector. Off unless explicitly true: turning it on for an existing store creates a mixed index (old rows without header, new rows with) until the store is re-embedded."
               }
             }
           },

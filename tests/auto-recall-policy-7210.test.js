@@ -264,7 +264,7 @@ describe("Verdrahtung in engine/", () => {
     assert.match(source, /\{ name: 'sessionKey', valueSql: "''" \}/);
     // Weitere Spalten (embeddingTextMode, 7.20.10) dürfen folgen.
     // main: chunkGroupId (with its comment) stands between validUntil and sessionKey.
-    assert.match(source, /validUntil: 0,\n(?:\s*\/\/[^\n]*\n)*(?:\s*\w+: "[^"\n]*",\n)*\s*sessionKey: "",\n(?:\s*\w+: "[^"\n]*",\n)*\s*\},\n\s*\]\), "MemoryDB\.createTable"/);
+    assert.match(source, /validUntil: 0,\n(?:\s*\/\/[^\n]*\n)*(?:\s*\w+: "[^"\n]*",\n)*\s*sessionKey: "",\n(?:\s*\w+: (?:"[^"\n]*"|\d+),\n)*\s*\},\n\s*\]\), "MemoryDB\.createTable"/);
     assert.match(source, /if \(normalized\.sessionKey == null\) normalized\.sessionKey = "";/);
   });
 

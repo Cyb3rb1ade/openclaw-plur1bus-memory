@@ -32,13 +32,13 @@ describe("Rückweg 7.20.10 → 7.20.9", () => {
     const defaults = manifestConfigDefaults();
     const noDefaultKeys = NEW_KEYS.filter((path) => path.join(".") !== "embedding.cleanText");
     for (const path of noDefaultKeys) assert.equal(has(defaults, path), false, `default ${path.join(".")}`);
-    // v7.25.1: embedding.cleanText.contextual defaults to true; enabled and stripSpeaker remain unset.
-    assert.deepEqual(defaults.embedding?.cleanText, { contextual: true });
+    // 7.25.3: contextual has no schema default (only an explicit true turns it on).
+    assert.equal(defaults.embedding?.cleanText, undefined);
     for (const profile of [recommendedProfile(), safeProfile()]) {
       const config = applyFeatureProfile({}, profile).plugins.entries["memory-lancedb-namespaced"].config;
       assert.ok(config && typeof config === "object");
       for (const path of noDefaultKeys) assert.equal(has(config, path), false, `${profile.setupProfile}: ${path.join(".")}`);
-      assert.deepEqual(config.embedding?.cleanText, { contextual: true }, `${profile.setupProfile}: embedding.cleanText`);
+      assert.equal(config.embedding?.cleanText, undefined, `${profile.setupProfile}: embedding.cleanText`);
     }
   });
 

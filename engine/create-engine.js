@@ -71,7 +71,7 @@ import { ensureEpistemicCutoff } from "../lib/epistemic-cutoff.js";
 import { addTraceStoreDecision, createRecallDecisionTrace, textPreview } from "../lib/recall-decision-trace.js";
 import { NEO_DEFAULT_MAX_REFLECTIONS, buildNeoWorkspaceAliases, createNeoStore, neoSessionKeysFromContext, resolveNeoLaneMinRelevance, searchNeoCandidatesGlobal, workspaceKeyFromContext, workspaceKeyFromDirStrict } from "../lib/neo-arch.js";
 import { resolveQualityWeightingConfig } from "../lib/recall-quality.js";
-import { prepareEmbeddingText, resolveEmbeddingCleanTextConfig } from "../lib/embedding-text.js";
+import { contextualEmbeddingStartupNotice, prepareEmbeddingText, resolveEmbeddingCleanTextConfig } from "../lib/embedding-text.js";
 import { resolveVolatileStateAnnotationConfig } from "../lib/temporal-provenance.js";
 import { acquireSharedNeoWorkerRuntime } from "../lib/neo-worker-runtime.js";
 import { normalizeEmbeddingConfig, resolveLocalModelCacheDir } from "../lib/providers/config-normalize.js";
@@ -940,6 +940,14 @@ export function createEngine(host, config, testOptions = {}) {
   // 7.20.10: roh speichern, bereinigt einbetten (embedding.cleanText,
   // Default an, Sprecherpräfix bleibt). Spalte embeddingTextMode.
   const embeddingCleanTextCfg = resolveEmbeddingCleanTextConfig(cfg.embedding?.cleanText);
+  {
+    const contextualNotice = contextualEmbeddingStartupNotice(embeddingCleanTextCfg, cfg);
+    // Einmal pro Prozess (Hot-Reload erzeugt weitere Engines), nur ein Hinweis.
+    if (contextualNotice && !globalThis.__plur1busContextualNoticeLogged) {
+      globalThis.__plur1busContextualNoticeLogged = true;
+      host.logger.info?.(`memory-lancedb-namespaced: ${contextualNotice}`);
+    }
+  }
   const neoFormatOptions = (idempotencyKey) => ({
     idempotencyKey: idempotencyKey || undefined,
     volatileStateAnnotation: volatileStateAnnotationCfg,

@@ -41,7 +41,7 @@ import { isWorkspaceSubagent } from "../../lib/chat-model.js";
 import { normalizeMemorySessionKey } from "../../lib/query-echo.js";
 import { sourceMessageIdForCapture } from "../../lib/source-message-id.js";
 import { isContentFreeHostEnvelope } from "../../lib/recall-quality.js";
-import { applyContextualEmbeddingHeader, buildContextualEmbeddingHeader, prepareEmbeddingText } from "../../lib/embedding-text.js";
+import { applyContextualEmbeddingHeader, buildContextualEmbeddingHeader, EMBEDDING_CONTEXT_VERSION, isContextualEmbeddingMode, prepareEmbeddingText } from "../../lib/embedding-text.js";
 import { extractGroupSessionLocation, extractGroupSpeakerContext, groupAddressingByMessage, groupSpeakerBody, groupSpeakerKey, groupSpeakerPrefix } from "../../lib/group-speaker-context.js";
 import { safeDebug, trySafeWarn } from "../../lib/safe-logging.js";
 import { appendDestructiveOpLog } from "../../lib/sql-safety.js";
@@ -164,6 +164,51 @@ export function captureMessageItems(msg, mediaOutputIds, sourceMessageId = "") {
     }
   }
   return items;
+}
+
+/**
+ * Whether an earlier message may feed the contextual embedding header: the
+ * same gates a capture item passes (user/assistant text above the capture
+ * length, no injected context, no content-free host envelope), no message
+ * from another session or subagent (provenance), and nothing the rules rate
+ * as personal or confidential. Text the capture would drop never reaches a
+ * stored header.
+ * @param {Record<string, any>} msg Earlier message of the turn.
+ * @returns {string} Cleaned lead text, or "" when the message is not eligible.
+ */
+export function contextLeadTextOf(msg) {
+  if (!msg || !["user", "assistant"].includes(msg.role)) return "";
+  if (captureSourceFromProvenance(msg.provenance || msg.inputProvenance)) return "";
+  const texts = captureMessageItems(msg, null, "")
+    .filter((item) => !item.isUserUrl || item.sourceUrl)
+    .map((item) => item.text);
+  const raw = texts.join(" ").replace(/\s+/g, " ").trim();
+  if (!raw || raw.length < 12) return "";
+  if (texts.some((text) => isInjectedContextText(text) || isContentFreeHostEnvelope(text))) return "";
+  if (isInjectedContextText(raw) || isContentFreeHostEnvelope(raw)) return "";
+  if (classifySensitivityByRules(raw).sensitivity !== "banal") return "";
+  return raw;
+}
+
+/**
+ * Up to two eligible earlier messages as `User: …`/`Assistant: …` snippets.
+ * @param {unknown[]} eventMessages Turn messages.
+ * @param {Record<string, any>} targetMsg Message the capture item comes from.
+ * @returns {string} Lead text, or "".
+ */
+export function deriveTurnContextLead(eventMessages, targetMsg) {
+  if (!Array.isArray(eventMessages) || !targetMsg) return "";
+  const idx = eventMessages.indexOf(targetMsg);
+  if (idx <= 0) return "";
+  const snippets = [];
+  for (let i = idx - 1; i >= 0 && snippets.length < 2; i--) {
+    const prev = eventMessages[i];
+    const raw = contextLeadTextOf(prev);
+    if (!raw) continue;
+    const label = prev.role === "assistant" ? "Assistant" : "User";
+    snippets.unshift(`${label}: ${raw.slice(0, 72)}`);
+  }
+  return snippets.join(" / ");
 }
 
 /**
@@ -725,34 +770,6 @@ export function createTurnCapture(ctx) {
         //   true + captureChunkingMode "beides" (Vorgabe) -> Ganzes und Teile
         //   true + captureChunkingMode "geteilt"       -> nur die Teile
         // Gemessen an 100 schweren Faellen: 36 % / 64 % / 49 %.
-function extractPlainMessageText(msg) {
-  if (!msg) return "";
-  if (typeof msg.content === "string") return msg.content;
-  if (Array.isArray(msg.content)) {
-    return msg.content
-      .map((part) => (typeof part === "string" ? part : typeof part?.text === "string" ? part.text : ""))
-      .filter(Boolean)
-      .join(" ");
-  }
-  return "";
-}
-
-function deriveTurnContextLead(eventMessages, targetMsg) {
-  if (!Array.isArray(eventMessages) || !targetMsg) return "";
-  const idx = eventMessages.indexOf(targetMsg);
-  if (idx <= 0) return "";
-  const snippets = [];
-  for (let i = idx - 1; i >= 0 && snippets.length < 2; i--) {
-    const prev = eventMessages[i];
-    if (!prev || !["user", "assistant"].includes(prev.role)) continue;
-    const raw = extractPlainMessageText(prev).replace(/\s+/g, " ").trim();
-    if (!raw || raw.length < 12 || isInjectedContextText(raw)) continue;
-    const label = prev.role === "assistant" ? "Assistant" : "User";
-    snippets.unshift(`${label}: ${raw.slice(0, 72)}`);
-  }
-  return snippets.join(" / ");
-}
-
         const contextualEmbeddingEnabled = embeddingCleanTextCfg?.contextual === true || cfg.captureContextualEmbedding === true;
         const chunkPlan = jevChunkDecider
           ? await expandForCaptureDecided(preppedOk, {
@@ -803,7 +820,9 @@ function deriveTurnContextLead(eventMessages, targetMsg) {
           const embedInput = contextualHeader
             ? applyContextualEmbeddingHeader(baseEmbed, contextualHeader, embeddingCleanTextCfg)
             : baseEmbed;
-          return [p, { ...embedInput, contextualHeader }];
+          // The header counts only when it really went into the vector: a raw
+          // base keeps its label and carries none (stored header = vector input).
+          return [p, { ...embedInput, contextualHeader: isContextualEmbeddingMode(embedInput.mode) ? contextualHeader.trim() : "" }];
         }));
         const textToVector = new Map();
         if (validPreps.length > 0 && typeof embeddings.embedBatch === "function") {
@@ -933,8 +952,9 @@ function deriveTurnContextLead(eventMessages, targetMsg) {
           const evidenceQuote = p.it.text.slice(0, 200);
           const { emotion: captureEmotion, emotionStatus: captureEmotionStatus } = await classifyEmotionForStore(p.text, { agentId, signal, importance });
           throwIfCaptureAborted();
-          const graphText = p.contextualHeader ? `${p.contextualHeader}\n${p.text}` : p.text;
-          const graphSignals = extractGraphSignals(graphText, { category, sourceUrl: p.it.sourceUrl, role: p.it.role });
+          // Graph signals come from the row's own text only: the contextual
+          // header carries earlier messages whose entities do not belong to it.
+          const graphSignals = extractGraphSignals(p.text, { category, sourceUrl: p.it.sourceUrl, role: p.it.role });
           const memoryId = plannedIds[storeIndex];
 
           const row = applyDynamicsDefaults({
@@ -958,6 +978,9 @@ function deriveTurnContextLead(eventMessages, targetMsg) {
             sessionKey: captureSessionKey,
             addressedToAgent: addressing.get(p.it.msg) ?? null,
             embeddingTextMode: p.embeddingTextMode || "raw",
+            ...(p.contextualHeader
+              ? { embeddingContextHeader: p.contextualHeader, embeddingContextVersion: EMBEDDING_CONTEXT_VERSION }
+              : {}),
             sensitivity: classifySensitivityByRules(p.text).sensitivity,
             sensitivitySource: "rules",
             epistemicStatus: decideEpistemicStatusForCapture({

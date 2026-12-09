@@ -556,13 +556,16 @@ describe("Reranker full 6 providers, 18 embedding profiles & re-embedding resume
       ["recall.neighborExpansion.enabled", effective.recall.neighborExpansion.enabled],
       ["recall.chronologicalGrouping", effective.recall.chronologicalGrouping],
       ["recall.relativeFreshness", effective.recall.relativeFreshness],
-      ["embedding.cleanText.contextual", effective.embedding.cleanText.contextual],
     ];
     for (const [id, val] of v7240Defaults) {
       assert.equal(val, true, `${id} effective`);
       assert.equal(dashboardSetting(id).defaultValue, true, `${id} dashboard default`);
       assert.equal(settingValue({}, dashboardSetting(id)), true, `${id} settingValue({})`);
     }
+    // 7.25.3: contextual changes stored vectors, so it stays off unless explicitly true.
+    assert.equal(effective.embedding?.cleanText?.contextual, undefined);
+    assert.equal(dashboardSetting("embedding.cleanText.contextual").defaultValue, false);
+    assert.equal(settingValue({}, dashboardSetting("embedding.cleanText.contextual")), false);
     const rec = recommendedProfile();
     assert.equal(rec.recall.decisionTrace.enabled, true);
     assert.equal(rec.recall.semanticCompression.enabled, true);
@@ -571,7 +574,7 @@ describe("Reranker full 6 providers, 18 embedding profiles & re-embedding resume
     assert.equal(rec.recall.chronologicalGrouping, true);
     assert.equal(rec.recall.relativeFreshness, true);
     assert.equal(rec.conversationReactivationRecall.enabled, true);
-    assert.equal(rec.embedding.cleanText.contextual, true);
+    assert.equal(rec.embedding?.cleanText?.contextual, undefined);
 
     // safeProfile still explicitly disables mutating/advanced features.
     const safe = safeProfile();
@@ -584,7 +587,7 @@ describe("Reranker full 6 providers, 18 embedding profiles & re-embedding resume
     assert.equal(safe.reranker.enabled, false);
     assert.equal(safe.emotion.t3.enabled, false);
 
-    // Explicit cleanText.enabled: false suppresses contextual headers even when contextual defaults to true.
+    // Explicit cleanText.enabled: false suppresses contextual headers even when contextual is true.
     assert.deepEqual(
       resolveEmbeddingCleanTextConfig({ enabled: false, contextual: true }),
       { enabled: false, stripSpeaker: false },
