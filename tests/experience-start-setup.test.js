@@ -204,16 +204,35 @@ describe("experience: Stufenwahl in der Einrichtung", () => {
     assert.deepEqual(h.writes, [], "die Vorschau schreibt nichts");
 
     const consent = await h.run("plur1bus", "setup active --local-reranker");
-    assert.match(consent.text, /Lokaler Reranker eingerichtet/);
-    assert.ok(nonceOf(consent), "die Stufe bleibt eine Vorschau mit Bestaetigung");
+    assert.match(consent.text, /wird mit der Bestätigung eingerichtet/);
+    const nonce = nonceOf(consent);
+    assert.ok(nonce, "die Stufe bleibt eine Vorschau mit Bestaetigung");
+    assert.equal(h.entryConfig().reranker, undefined, "vor der Bestaetigung wird nichts geschrieben");
+    assert.deepEqual(h.writes, []);
+
+    const cancelled = await h.run("plur1bus", `level cancel ${nonce}`);
+    assert.doesNotMatch(cancelled.text, /Reranker eingerichtet/);
+    assert.equal(h.entryConfig().reranker, undefined, "ein Abbruch laesst den Reranker unberuehrt");
+    assert.deepEqual(h.writes, []);
+
+    const again = await h.run("plur1bus", "setup active --local-reranker");
+    const confirmed = await h.run("plur1bus", `level confirm ${nonceOf(again)}`);
+    assert.match(confirmed.text, /Lokaler Reranker eingerichtet/);
     assert.equal(h.entryConfig().reranker.provider, "local-transformers");
-    assert.equal(h.entryConfig().experience, undefined);
-    assert.equal(h.writes.length, 1, "nur der Reranker wurde geschrieben");
+    assert.equal(h.entryConfig().experience.level, "active");
 
     const aware = harness(t);
     const refused = await aware.run("plur1bus", "setup aware --local-reranker");
     assert.match(refused.text, /erst ab Accurate/);
     assert.equal(aware.entryConfig().reranker, undefined);
+  });
+
+  it("eine abgelehnte Stufenaenderung schreibt auch keinen lokalen Reranker", async (t) => {
+    const h = harness(t);
+    const refused = await h.run("plur1bus", "setup accurate --local-reranker", { chatType: "group" });
+    assert.doesNotMatch(refused.text, /Reranker eingerichtet/);
+    assert.equal(h.entryConfig().reranker, undefined);
+    assert.deepEqual(h.writes, []);
   });
 
   it("die Stufenliste steht in der Hilfe von setup", async (t) => {

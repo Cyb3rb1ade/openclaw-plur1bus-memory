@@ -42,7 +42,7 @@ import { boundTelegramAccountId } from "../../lib/setup/feature-cron-plan.js";
 import { createCompactionRunner, isPartitionId } from "../../lib/setup/control-ui-compaction.js";
 import { registerControlUiRuntime } from "../../lib/setup/control-ui-plugin-runtime.js";
 import { renderExperienceLine } from "../../lib/setup/experience-onboarding.js";
-import { applyControlUiWriteAction, createCaptureChunkingMutator, createCompactionModelMutator, createPendingCompactionModels, createJevApiKeyMutator, createConfirmationStore, createEmbeddingProfileMutator, createFeatureModelMutator, createChatModelMutator, createFormTokenStore, createRerankerMutator, createExperienceMutator as createControlUiExperienceMutator, createSettingMutator, createTemperamentMutator, rerankerKeyConfigured } from "../../lib/setup/control-ui-write.js";
+import { applyControlUiWriteAction, createCaptureChunkingMutator, createCompactionModelMutator, createPendingCompactionModels, createJevApiKeyMutator, createConfirmationStore, createEmbeddingProfileMutator, createFeatureModelMutator, createChatModelMutator, createFormTokenStore, createRerankerMutator, RERANKER_CHOICES, createExperienceMutator as createControlUiExperienceMutator, createSettingMutator, createTemperamentMutator, rerankerKeyConfigured } from "../../lib/setup/control-ui-write.js";
 import { registerFeatureCronNativeDispatch, loadOpenClawPluginSdkRuntime } from "../../lib/setup/feature-cron-plugin-runtime.js";
 import { resolveAgentWorkspaceDir } from "../../lib/setup/memory-host-runtime.js";
 import { describeVaultCandidates, registerObsidianVaultRuntime } from "../../lib/setup/obsidian-vault-plugin-runtime.js";
@@ -414,6 +414,26 @@ export function registerChatCommands(ctx) {
     if (chatConfigCommandsBlocked()) return { text: t("plur1bus.config_blocked", locale) };
     return null;
   };
+  /** Lokalen Reranker erst nach bestaetigter Stufe schreiben; mit Audit-Eintrag. */
+  const applyLocalRerankerAfterLevel = async (commandCtx, memoryCtx, locale) => {
+    try {
+      const outcome = await createRerankerMutator({ api })(RERANKER_CHOICES.find((c) => c.id === "local-bge"));
+      if (!appendDestructiveOpLog(baseDbPath, {
+        op: "experience.localReranker",
+        actor: `${commandCtx?.channel || "chat"}:${memoryCtx.userId || commandCtx?.senderId || "unknown"}`,
+        provider: outcome?.provider ?? "local-transformers",
+        via: "chat",
+      })) {
+        host.logger.warn("memory-lancedb-namespaced: local reranker audit entry could not be written");
+      }
+      return locale.lang === "de"
+        ? "Lokaler Reranker eingerichtet. Das Modell wird beim ersten Einsatz einmalig geladen."
+        : "Local reranker set up. The model is downloaded once on first use.";
+    } catch (error) {
+      safeWarn(host.logger, "level.local-reranker-failed", error);
+      return locale.lang === "de" ? "Lokaler Reranker nicht eingerichtet." : "Local reranker not set up.";
+    }
+  };
   /** Bestaetigen (accept) oder Abbrechen einer Vorschau; Text und Knoepfe teilen diesen Weg. */
   const completeLevelChange = async ({ commandCtx, memoryCtx, agentContext, nonce, accept, locale }) => {
     const guard = await levelChangeGuard(commandCtx, memoryCtx, agentContext, locale);
@@ -442,8 +462,11 @@ export function registerChatCommands(ctx) {
         level: change.level,
         actor: `${commandCtx?.channel || "chat"}:${memoryCtx.userId || commandCtx?.senderId || "unknown"}`,
       });
-      if (!result.changed) return { text: t("plur1bus.level.done_unchanged", locale) };
-      return { text: t(change.level ? "plur1bus.level.done_set" : "plur1bus.level.done_reset", { ...locale, vars: { scope: scopeText, level: change.level } }) };
+      let text = result.changed
+        ? t(change.level ? "plur1bus.level.done_set" : "plur1bus.level.done_reset", { ...locale, vars: { scope: scopeText, level: change.level } })
+        : t("plur1bus.level.done_unchanged", locale);
+      if (change.localReranker) text = `${text}\n${await applyLocalRerankerAfterLevel(commandCtx, memoryCtx, locale)}`;
+      return { text };
     } catch (writeError) {
       safeWarn(host.logger, "level.write-failed", writeError);
       return { text: t("plur1bus.level.failed", { ...locale, vars: { error: writeError?.message || String(writeError) } }) };
@@ -518,7 +541,7 @@ export function registerChatCommands(ctx) {
         command: "level",
         targetId: randomUUID(),
       });
-      confirm.payload = { scope: target.scope, type: target.type, agentId: target.agentId, level, chatAgentId: memoryCtx.agentId };
+      confirm.payload = { scope: target.scope, type: target.type, agentId: target.agentId, level, chatAgentId: memoryCtx.agentId, ...(commandCtx?.levelOptions?.localReranker && level ? { localReranker: true } : {}) };
       rememberPendingConfirmation(confirmationStore, confirmationIndex, confirm);
       const text = [
         preview,

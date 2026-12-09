@@ -27,11 +27,10 @@ import { cancelReminder, findReminderRows, isActiveReminder, listReminders } fro
 import { isReminderVisible, reminderVisibility } from "../../lib/reminder-visibility.js";
 import { createConfirmation } from "../../lib/security.js";
 import { resolveEffectiveConfig } from "../../lib/setup/config-contract.js";
-import { RERANKER_CHOICES, createRerankerMutator, rerankerKeyConfigured } from "../../lib/setup/control-ui-write.js";
+import { rerankerKeyConfigured } from "../../lib/setup/control-ui-write.js";
 import { EXPERIENCE_LEVELS, LEVEL_INFO } from "../../lib/setup/experience-levels.js";
 import {
   detectChatKey,
-  hostMutatorOptions,
   SETUP_PROFILE_LEVEL_ALIASES,
   isNewInstallation,
   parseExperienceLevelWord,
@@ -711,8 +710,15 @@ export function createPlur1busCommandRunner(ctx) {
       // von runLevelCommand (experience.level, nie ein Einzelschalter).
       const levelChoice = parseExperienceLevelWord(profileName);
       if (levelChoice) {
-        const preview = await runLevelCommand({ ...commandCtx, args: `${levelChoice} global` }, memoryCtx, agentContext);
         const wantsLocalReranker = tokens.includes("--local-reranker");
+        const rerankerAllowed = wantsLocalReranker && levelRank(levelChoice) >= levelRank("accurate");
+        // Der lokale Reranker wird nicht hier geschrieben: der Wunsch wandert in die
+        // Vorschau und wird erst mit der Bestaetigung der Stufe (mit Audit) angewendet.
+        const preview = await runLevelCommand({
+          ...commandCtx,
+          args: `${levelChoice} global`,
+          ...(rerankerAllowed ? { levelOptions: { localReranker: true } } : {}),
+        }, memoryCtx, agentContext);
         if (!wantsLocalReranker) {
           if (levelRank(levelChoice) >= levelRank("accurate") && !hostedRerankerKey(cfg)) {
             const hint = lang === "de"
@@ -722,19 +728,16 @@ export function createPlur1busCommandRunner(ctx) {
           }
           return preview;
         }
+        const hasPendingConfirmation = /level confirm [0-9a-f-]{36}/i.test(String(preview?.text ?? ""));
         let rerankerLine;
-        if (levelRank(levelChoice) < levelRank("accurate")) {
+        if (!rerankerAllowed) {
           rerankerLine = lang === "de" ? "Ein lokaler Reranker gehört erst ab Accurate dazu; es wurde keiner eingerichtet." : "A local reranker belongs to Accurate and above; none was set up.";
+        } else if (hasPendingConfirmation) {
+          rerankerLine = lang === "de"
+            ? "Der lokale Reranker wird mit der Bestätigung eingerichtet. Das Modell wird beim ersten Einsatz einmalig geladen."
+            : "The local reranker is set up when you confirm. The model is downloaded once on first use.";
         } else {
-          try {
-            await createRerankerMutator(hostMutatorOptions(host))(RERANKER_CHOICES.find((c) => c.id === "local-bge"));
-            rerankerLine = lang === "de"
-              ? "Lokaler Reranker eingerichtet. Das Modell wird beim ersten Einsatz einmalig geladen."
-              : "Local reranker set up. The model is downloaded once on first use.";
-          } catch (error) {
-            host.logger.warn(`memory-lancedb-namespaced: local reranker setup failed: ${describeError(error)}`);
-            rerankerLine = lang === "de" ? `Lokaler Reranker nicht eingerichtet: ${describeError(error)}` : `Local reranker not set up: ${describeError(error)}`;
-          }
+          rerankerLine = lang === "de" ? "Es wurde kein lokaler Reranker eingerichtet, weil keine bestätigte Stufenänderung vorliegt." : "No local reranker was set up because there is no confirmed level change.";
         }
         return { ...preview, text: `${preview.text}\n\n${rerankerLine}` };
       }
