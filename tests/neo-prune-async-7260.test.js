@@ -70,6 +70,32 @@ describe("pruneNeoJsonlFileAsync", () => {
     assert.ok(ticks >= 8, `timer fired ${ticks} times during the prune`);
   });
 
+  it("keeps the longest block of the event loop well below the synchronous prune time", async () => {
+    const a = makeTempDir("neo-prune-gap-sync-");
+    const b = makeTempDir("neo-prune-gap-async-");
+    const content = journalLines(30000).join("\n") + "\n";
+    writeFileSync(join(a, "memory-candidates.jsonl"), content);
+    writeFileSync(join(b, "memory-candidates.jsonl"), content);
+    const t0 = process.hrtime.bigint();
+    pruneNeoJsonlFile(join(a, "memory-candidates.jsonl"), OPTIONS);
+    const syncMs = Number(process.hrtime.bigint() - t0) / 1e6;
+    let last = process.hrtime.bigint();
+    let maxGapMs = 0;
+    const timer = setInterval(() => {
+      const now = process.hrtime.bigint();
+      maxGapMs = Math.max(maxGapMs, Number(now - last) / 1e6);
+      last = now;
+    }, 0);
+    try {
+      await pruneNeoJsonlFileAsync(join(b, "memory-candidates.jsonl"), OPTIONS);
+    } finally {
+      clearInterval(timer);
+    }
+    // Relative bound (machine independent): the remaining synchronous step
+    // (rewrite under the lock) must be a fraction of the whole synchronous prune.
+    assert.ok(maxGapMs < syncMs * 0.75, `longest block ${maxGapMs.toFixed(0)} ms vs synchronous prune ${syncMs.toFixed(0)} ms`);
+  });
+
   it("discards its plan when an appender touched the file before the lock was taken", async () => {
     const dir = makeTempDir("neo-prune-race-");
     const path = join(dir, "memory-candidates.jsonl");

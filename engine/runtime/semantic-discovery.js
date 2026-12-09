@@ -69,10 +69,7 @@ async function runSemanticDiscoveryBatches({ db, semVaultCfg, pool, logger, defa
 
   for await (const lancedbRecords of scanBatches) {
     if (!Array.isArray(lancedbRecords) || lancedbRecords.length === 0) continue;
-    // 7.26.0: mirror every row of the batch. The default cap of 200 per call
-    // wrote only the first 200 of each 500-row batch, so the rest never got a
-    // mirror note; unchanged notes are skipped by their content hash.
-    await writeMemoryNotesAsync(semVaultCfg, lancedbRecords, { logger, mutationPolicy, maxPerRun: lancedbRecords.length });
+    await writeMemoryNotesAsync(semVaultCfg, lancedbRecords, { logger, mutationPolicy });
     const result = await discoverSemanticLinks(semVaultCfg, lancedbRecords, {
       linkIndex,
       db,

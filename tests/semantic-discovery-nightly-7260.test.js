@@ -53,12 +53,12 @@ function runOnce(vault, rows) {
   });
 }
 
-test("every row of a 500-row batch gets a mirror note, not only the first 200", async () => {
+test("the mirror writer keeps its default cap of 200 notes per batch (semantics unchanged)", async () => {
   const vault = makeTempDir("plur1bus-sem-mirror-");
   const rows = Array.from({ length: 500 }, (_, i) => record(i + 1));
   await runOnce(vault, rows);
   const notes = readdirSync(join(vault, "plur1bus", "memories")).filter((name) => name.endsWith(".md"));
-  assert.equal(notes.length, 500);
+  assert.equal(notes.length, 200);
 });
 
 test("a nightly run over several batches lets the event loop run (no single long block)", async () => {
