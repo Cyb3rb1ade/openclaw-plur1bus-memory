@@ -1,0 +1,276 @@
+// 7.26.0: /plur1bus start und /plur1bus state weisen einen Bestand ohne Stufe
+// aus ("Ungewaehlt") und schreiben dabei nie; /plur1bus setup <stufe> schreibt
+// nur die Stufe, und sie gilt sofort.
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+import plugin from "../index.js";
+import { CHAT_KEY_ENV_NAMES } from "../lib/setup/experience-onboarding.js";
+import { makeTempDir } from "./helpers/temp-dir.js";
+
+const PLUGIN_ID = "memory-lancedb-namespaced";
+const routingCapability = Object.freeze({
+  parseAgentSessionKey(value) {
+    const match = /^agent:([^:]+):(.+)$/.exec(value);
+    return match ? { agentId: match[1], rest: match[2] } : null;
+  },
+  parseThreadSessionSuffix(value) { return { baseSessionKey: value, threadId: "" }; },
+  normalizeOptionalAccountId(value) { return typeof value === "string" && value.trim() ? value.trim().toLowerCase() : undefined; },
+  normalizeMessageChannel(value) { return typeof value === "string" && value.trim() ? value.trim().toLowerCase() : undefined; },
+});
+
+function clearChatKeys(t) {
+  const saved = {};
+  for (const name of CHAT_KEY_ENV_NAMES) { saved[name] = process.env[name]; delete process.env[name]; }
+  for (const name of ["COHERE_API_KEY", "JINA_API_KEY", "VOYAGE_API_KEY"]) { saved[name] = process.env[name]; delete process.env[name]; }
+  t.after(() => { for (const [name, value] of Object.entries(saved)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; } });
+}
+
+function harness(t, pluginConfig = {}) {
+  clearChatKeys(t);
+  const baseDbPath = makeTempDir("xp-start-db-");
+  const home = makeTempDir("xp-start-home-");
+  const configPath = join(home, "openclaw.json");
+  const oldConfigPath = process.env.OPENCLAW_CONFIG_PATH;
+  const oldHome = process.env.OPENCLAW_HOME;
+  process.env.OPENCLAW_CONFIG_PATH = configPath;
+  process.env.OPENCLAW_HOME = home;
+  t.after(() => {
+    rmSync(baseDbPath, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+    if (oldConfigPath === undefined) delete process.env.OPENCLAW_CONFIG_PATH; else process.env.OPENCLAW_CONFIG_PATH = oldConfigPath;
+    if (oldHome === undefined) delete process.env.OPENCLAW_HOME; else process.env.OPENCLAW_HOME = oldHome;
+  });
+  const base = {
+    baseDbPath,
+    embedding: { provider: "local-transformers", local: { dimensions: 384 } },
+    autoCapture: false, autoRecall: false, neo: { enabled: false }, obsidianBridge: { enabled: false }, gc: { enabled: false },
+    security: { allowedUserIds: ["owner"] },
+    ...pluginConfig,
+  };
+  let doc = { plugins: { entries: { [PLUGIN_ID]: { enabled: true, config: structuredClone(base) } } } };
+  writeFileSync(configPath, `${JSON.stringify(doc, null, 2)}\n`);
+  const bytes = readFileSync(configPath, "utf8");
+  const writes = [];
+  const infos = [];
+  const commands = [];
+  const noop = () => {};
+  const api = {
+    pluginConfig: base,
+    logger: { info: (m) => infos.push(String(m)), warn: noop, error: noop, debug: noop },
+    runtime: {
+      agent: { async resolveAgentWorkspaceDir() { return baseDbPath; } },
+      config: {
+        current: () => doc,
+        async mutateConfigFile({ afterWrite, mutate }) {
+          const draft = structuredClone(doc);
+          const result = await mutate(draft);
+          doc = draft;
+          writes.push(afterWrite);
+          return result;
+        },
+      },
+    },
+    resolvePath: (p) => p,
+    registerCommand: (command) => commands.push(command),
+    registerTool: noop, registerService: noop, on: noop,
+  };
+  plugin.register(api, { importRouting: async () => routingCapability });
+  const run = (name, args = "", extra = {}) => commands.find((c) => c.name === name).handler({
+    args,
+    workspaceDir: baseDbPath,
+    agentId: "agent-a",
+    senderId: "owner",
+    channel: "telegram",
+    accountId: "default",
+    sessionKey: "agent:agent-a:main",
+    from: "telegram:private-chat",
+    to: "telegram:private-chat",
+    config: { workspaceDir: baseDbPath },
+    getCurrentConversationBinding: () => null,
+    userId: "owner",
+    chatId: "private-chat",
+    chatType: "private",
+    lang: "de",
+    ...extra,
+  });
+  return {
+    run, writes, infos, configPath, originalBytes: bytes, entryConfig: () => doc.plugins.entries[PLUGIN_ID].config,
+    setConfig: (next) => { doc = { plugins: { entries: { [PLUGIN_ID]: { enabled: true, config: next } } } }; },
+  };
+}
+
+describe("experience: Ungewaehlt", () => {
+  it("start und state zeigen den Hinweis und schreiben nichts", async (t) => {
+    const h = harness(t);
+    const start = await h.run("plur1bus_start");
+    assert.match(start.text, /Ungewählt/);
+    assert.match(start.text, /Wähle dein PLUR1BUS-Erlebnis/);
+    assert.match(start.text, /Vorschlag: Leicht/, "ohne Chat- und Reranker-Schluessel: leicht");
+    assert.match(start.text, /Mitdenkend/);
+    const state = await h.run("plur1bus", "state");
+    assert.match(state.text, /Ungewählt/);
+    assert.deepEqual(h.writes, [], "kein Schreibzugriff ueber den Config-Writer");
+    assert.equal(readFileSync(h.configPath, "utf8"), h.originalBytes, "openclaw.json unveraendert");
+  });
+
+  it("setupProfile wird nie als Stufe gelesen", async (t) => {
+    const h = harness(t, { setupProfile: "recommended", featuresConfirmedAt: "2026-12-01T00:00:00.000Z" });
+    const start = await h.run("plur1bus_start");
+    assert.match(start.text, /Ungewählt/);
+    assert.doesNotMatch(start.text, /Wähle dein PLUR1BUS-Erlebnis/, "ein bestaetigter Bestand bekommt den Hinweis, nicht die Neuinstallations-Frage");
+    assert.match(start.text, /\/plur1bus setup leicht/);
+    assert.deepEqual(h.writes, []);
+  });
+
+  it("englische Ausgabe", async (t) => {
+    const h = harness(t);
+    const start = await h.run("plur1bus_start", "", { lang: "en" });
+    assert.match(start.text, /Experience: unchosen/);
+    assert.match(start.text, /Choose your PLUR1BUS experience/);
+  });
+});
+
+describe("experience: Stufenwahl in der Einrichtung", () => {
+  it("setup safe bleibt ein Profil und verweist auf die Stufe", async (t) => {
+    const h = harness(t);
+    const result = await h.run("plur1bus", "setup safe");
+    assert.match(result.text, /\/plur1bus setup leicht/);
+    assert.equal(h.entryConfig().experience, undefined, "das Profil setzt keine Stufe");
+  });
+
+  it("setup leicht schreibt nur die Stufe, gilt sofort und ist idempotent", async (t) => {
+    const h = harness(t);
+    const before = structuredClone(h.entryConfig());
+    const result = await h.run("plur1bus", "setup leicht");
+    assert.match(result.text, /Erlebnis: Leicht/);
+    assert.match(result.text, /ohne Neustart/);
+    const after = h.entryConfig();
+    assert.equal(after.experience.level, "leicht");
+    assert.equal(after.setupProfile, "custom", "neutral: es wurde kein Profil angewendet");
+    assert.ok(Date.parse(after.featuresConfirmedAt) > 0);
+    const { experience, setupProfile, featuresConfirmedAt, ...rest } = after;
+    assert.deepEqual(rest, before, "keine Einzelschalter geschrieben");
+    assert.deepEqual(h.writes, [{ mode: "none", reason: "PLUR1BUS reads experience.* at run time" }]);
+
+    const state = await h.run("plur1bus", "state");
+    assert.match(state.text, /Erlebnis: Eigene Auswahl \(nächste Stufe Leicht/, "die Probe-Config schaltet drei Funktionen aus, die Leicht enthaelt");
+    assert.doesNotMatch(state.text, /Ungewählt/);
+
+    const again = await h.run("plur1bus", "setup leicht");
+    assert.match(again.text, /schon gewählt/);
+    assert.equal(h.writes.length, 1, "kein zweiter Schreibzugriff");
+  });
+
+  it("englische Namen und Grossschreibung sind Alias, Profilnamen sind keine Stufen", async (t) => {
+    const h = harness(t);
+    await h.run("plur1bus", "setup Thoughtful");
+    assert.equal(h.entryConfig().experience.level, "mitdenkend");
+    assert.equal(h.entryConfig().setupProfile, "custom");
+    await h.run("plur1bus", "setup precise");
+    assert.equal(h.entryConfig().experience.level, "genau");
+    assert.equal(h.entryConfig().setupProfile, "custom", "ein vorhandenes setupProfile bleibt");
+  });
+
+  it("ohne Whitelist-Treffer wird nichts geschrieben", async (t) => {
+    const h = harness(t);
+    await h.run("plur1bus", "setup komplett", { senderId: "stranger", userId: "stranger" });
+    assert.deepEqual(h.writes, []);
+    assert.equal(h.entryConfig().experience, undefined);
+  });
+
+  it("ein lokaler Reranker wird nur mit --local-reranker eingerichtet, getrennt von der Stufe", async (t) => {
+    const h = harness(t);
+    const plain = await h.run("plur1bus", "setup genau");
+    assert.match(plain.text, /--local-reranker/, "fragt nach der Zustimmung");
+    assert.equal(h.entryConfig().reranker, undefined);
+    assert.equal(h.writes.length, 1);
+
+    const consent = await h.run("plur1bus", "setup mitdenkend --local-reranker");
+    assert.match(consent.text, /Lokaler Reranker eingerichtet/);
+    assert.equal(h.entryConfig().reranker.provider, "local-transformers");
+    assert.equal(h.writes.length, 3, "Stufe und Reranker sind zwei getrennte Schreibzugriffe");
+
+    const light = harness(t);
+    const refused = await light.run("plur1bus", "setup leicht --local-reranker");
+    assert.match(refused.text, /erst ab Genau/);
+    assert.equal(light.entryConfig().reranker, undefined);
+  });
+
+  it("die Stufenliste steht in der Hilfe von setup", async (t) => {
+    const h = harness(t);
+    const help = await h.run("plur1bus", "setup");
+    assert.match(help.text, /\/plur1bus setup leicht \| genau \| mitdenkend \| komplett/);
+    assert.deepEqual(h.writes, []);
+  });
+});
+
+import { mkdirSync } from "node:fs";
+import { createEngine } from "../engine/create-engine.js";
+import { internalsOf } from "../engine/internals.js";
+import { createStubHost } from "../lib/host-services.js";
+import { registerChatCommands } from "../adapter/openclaw/register-commands.js";
+import { applyEpistemicStatusToLanceDb } from "../engine/store/memory-db.js";
+import { CORRECTION_PREVIEW_CHARS } from "../engine/runtime/constants.js";
+import { makeQuerySummarizer } from "../engine/runtime/env-config.js";
+import { completePendingConfirmation, parseConfirmationCommand, rememberPendingConfirmation, resolveConfirmationIdentity } from "../engine/commands/command-helpers.js";
+import { prepareEngineSharedBase } from "./helpers/win32-shared-owner.js";
+
+describe("experience: Herkunft der Wahl", () => {
+  async function engineHarness(t) {
+    const root = makeTempDir("xp-origin-");
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const workspaceDir = join(root, "workspace");
+    mkdirSync(workspaceDir, { recursive: true });
+    let doc = { plugins: { entries: { [PLUGIN_ID]: { enabled: true, config: {} } } } };
+    const writes = [];
+    const host = createStubHost({
+      stateDir: join(root, "state"),
+      logger: { warn() {}, info() {}, debug() {}, error() {} },
+      workspaceDir: async () => workspaceDir,
+      runtime: {
+        agent: { resolveAgentWorkspaceDir: async () => workspaceDir },
+        config: {
+          current: () => doc,
+        },
+      },
+      routing: async () => routingCapability,
+    });
+    const engine = createEngine(host, {
+      baseDbPath: join(root, "lancedb-namespaced"),
+      embedding: { provider: "local-transformers", local: { dimensions: 384 } },
+      autoCapture: false, autoRecall: false,
+      neo: { enabled: false }, gc: { enabled: false }, obsidianBridge: { enabled: false },
+      merging: { enabled: false }, dreaming: { enabled: false }, skillMiner: { enabled: false },
+      temporalContext: { enabled: false }, conversationReactivationRecall: { enabled: false },
+    });
+    prepareEngineSharedBase(engine);
+    const internals = internalsOf(engine);
+    const bodies = registerChatCommands({
+      ...internals, CORRECTION_PREVIEW_CHARS, api: { config: {}, registerCommand() {} }, applyEpistemicStatusToLanceDb,
+      completePendingConfirmation, engineMemory: engine.memory, host, makeQuerySummarizer, parseConfirmationCommand,
+      registerPluginCommand: () => {}, registeredShareCard: null, rememberPendingConfirmation, resolveConfirmationIdentity,
+      runOperatorCommand: async () => ({ text: "" }), runPlur1busCommand: async () => ({ text: "" }),
+    });
+    Object.assign(internals.commandBodies, bodies);
+    t.after(async () => { await engine.close({ budgetMs: 5_000 }); });
+    const principal = { agentId: "agent-a", channel: "telegram", accountId: "account-a", chat: { id: "chat-a", kind: "direct" }, trust: "proved" };
+    return { engine, principal, writes, level: () => doc.plugins.entries[PLUGIN_ID].config.experience?.level };
+  }
+
+  it("ein Subagent oder Hintergrundlauf waehlt keine Stufe, eine getippte Anfrage schon", async (t) => {
+    const h = await engineHarness(t);
+    for (const agent of [{ origin: "subagent", background: false }, { origin: "user", background: true }, { origin: "system", background: true }, { origin: "cron", background: true }]) {
+      const reply = await h.engine.runCommand("plur1bus", "setup komplett", h.principal, agent);
+      assert.match(reply.text, /^🔒/, JSON.stringify(agent));
+    }
+    assert.equal(h.level(), undefined);
+    assert.deepEqual(h.writes, []);
+    // Eine getippte Anfrage kommt an der Herkunftspruefung vorbei; dieser Host kann nur nicht schreiben.
+    const ok = await h.engine.runCommand("plur1bus", "setup komplett", h.principal, { origin: "user", background: false });
+    assert.doesNotMatch(ok.text, /^🔒/, ok.text);
+    assert.match(ok.text, /nicht wählen|cannot be chosen/);
+  });
+});

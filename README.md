@@ -221,6 +221,27 @@ reviews marked `pending_setup` until configured.
 | `/forget <text>` | Forget a memory with authorization and archive-first handling. |
 | `/share <id>` or `/share <id> --user` | Request a confirmed copy to the workspace or user pool. |
 
+## PLUR1BUS experience
+
+Four levels decide how much PLUR1BUS works for an agent and what it costs.
+A level sits above the single switches, never rewrites them, and applies from
+the next turn or job without a restart. Choose one per agent
+(`experience.agents.<agentId>`, or `default`) or globally (`experience.level`).
+
+| Level | Short | Cost |
+| --- | --- | --- |
+| Light (`leicht`) | Remember and find again. | Embeddings only, no LLM calls. |
+| Precise (`genau`) | Better hits. | Light, plus reranker, semantic lens and query refinement on every recall. |
+| Thoughtful (`mitdenkend`) | The agent also thinks between conversations. | Precise, plus background LLM calls: merging, daily consolidation, moods, key knowledge, critical push. |
+| Complete (`komplett`) | All features. | Thoughtful, plus skills, persona, afterthought and Obsidian reviews. |
+
+New installations get the choice from `/plur1bus start` and answer with
+`/plur1bus setup light|precise|thoughtful|complete`. Existing installations are
+not changed: without `experience.level` they stay "unchosen" and behave as
+Complete does today. Nothing is written on update; a notice appears in
+`/plur1bus state`, `/plur1bus start`, the dashboard and once in the start log.
+[Levels, decision model and jobs](docs/experience-levels.md)
+
 ## Measurements
 
 The 7.22.0 provenance check followed three distinct messages from capture
@@ -330,6 +351,7 @@ snapshot of the active store, and pass that snapshot to the script with
 | Guide | Covers |
 | --- | --- |
 | [Configuration](docs/configuration.md) | Capture, recall, providers, caches, and the dashboard. |
+| [Experience levels](docs/experience-levels.md) | The four levels, the decision model per level, background jobs, and the notice for existing installations. |
 | [Recall architecture](docs/recall-architecture.md) | Pipeline order, namespaces, access checks, and optional additions. |
 | [OpenClaw compatibility](docs/compatibility-openclaw.md) | Host floor, SDK baseline, and verification scope. |
 | [Embedding identity](docs/embedding-identity.md) | Provider identity, store metadata, and re-embedding. |

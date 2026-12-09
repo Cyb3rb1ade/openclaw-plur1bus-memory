@@ -8,6 +8,14 @@ liegen entsprechend unter `plugins.entries.memory-lancedb-namespaced.config.runt
 
 ---
 
+## PLUR1BUS-Erlebnis (`experience`, 7.26.0)
+
+`experience.level` (`leicht`, `genau`, `mitdenkend`, `komplett`) und `experience.agents.<agentId>` (auch `default`) wählen die Stufe global oder je Agent. Beide Schlüssel haben keinen Standardwert: Fehlen sie, gilt „Ungewählt“ und das Verhalten wie bisher. Sie werden zur Laufzeit neu gelesen (`HOST_REREAD_PATHS`, kleiner TTL-Cache), eine Änderung gilt also beim nächsten Turn ohne Neustart. Geschrieben wird über `/plur1bus setup <stufe>` oder das Dashboard, nie von Hand nötig. Die Stufen, das Decision-Modell je Stufe und die Hintergrundjobs stehen in [experience-levels.md](experience-levels.md).
+
+Zusammenspiel mit anderen Schlüsseln: Ein Einzelschalter, der ausdrücklich `false` ist, bleibt auch bei höherer Stufe aus. `captureChunkingMode` wählt die Stufe ab Genau auf `automatisch`, wenn der Schlüssel nicht gesetzt ist und das Decision-Modell erreichbar ist (`reminders.decider` nicht `parser` oder `local`, Schlüssel vorhanden). `emotion.jev.agents` nimmt jede gültige Agenten-ID.
+
+---
+
 ## Gruppen-Sicherheit (7.21.14)
 
 In einer Gruppe kann jeder Teilnehmer eine Nachricht schreiben, die als Erinnerung gespeichert und später in den Prompt gelegt wird. Die Gruppen-Sicherheit sagt dem Modell, von wem eine solche Erinnerung stammt.

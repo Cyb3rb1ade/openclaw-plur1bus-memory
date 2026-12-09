@@ -61,6 +61,7 @@ import { collectSkillWorkshopProposals } from "../lib/setup/skill-workshop-dashb
 import { pickTone, readSoulToneCached, resolveLocale, t } from "../lib/i18n.js";
 import { livePluginConfig, readLiveConfigValue } from "./config/live-config.js";
 import { createExperienceGate } from "../lib/setup/experience-levels.js";
+import { logUnchosenOnce } from "../lib/setup/experience-onboarding.js";
 import { detectPendingFeatures, isApplyBlocked, reportDormantFeature } from "../lib/setup/feature-profiles.js";
 import { PLUGIN_CONFIG_PATH, resolveEffectiveConfig } from "../lib/setup/config-contract.js";
 import { checkAccess } from "../lib/acl-middleware.js";
@@ -755,6 +756,8 @@ export function createEngine(host, config, testOptions = {}) {
       return live && typeof live === "object" && Object.hasOwn(live, "experience") ? live : null;
     },
   });
+  // Bestand ohne Stufe: ein Hinweis im Log, nie ein Schreibzugriff.
+  logUnchosenOnce(host.logger, experienceGate);
   /**
    * Emotionsbewertung fuer eine neu zu speichernde Erinnerung.
    * @param {string} text
