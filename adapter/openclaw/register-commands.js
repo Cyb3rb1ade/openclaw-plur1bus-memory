@@ -929,7 +929,7 @@ export function registerChatCommands(ctx) {
         const supersession = resolveSupersessionConfig(cfg.recall?.supersession);
         return buildControlPlaneProjection({
           config: cfg,
-          ...(experienceGate ? { experience: projectExperience(worstExperienceState(experienceGate, configuredAgentIds(api.config))) } : {}),
+          ...(experienceGate ? { experienceOverview: projectExperience(worstExperienceState(experienceGate, configuredAgentIds(api.config))) } : {}),
           experienceRaw: liveExperienceRaw(),
           hostConfig: api.config,
           liveHostConfig: pendingCompactionModels.overlay(host.runtime?.config?.current?.() ?? null),

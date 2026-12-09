@@ -104,9 +104,9 @@ test("Dashboard: der Zustand wird als reine Werte projiziert, der Banner nur ohn
   const chosen = projectExperience(gateOver({ experience: { level: "komplett" } }).state("main"));
   assert.equal(chosen.banner, null);
   assert.equal(chosen.level, "komplett");
-  const projection = buildControlPlaneProjection({ config: resolveEffectiveConfig({}), experience: unchosen });
-  assert.deepEqual(projection.experience, unchosen);
-  assert.equal(Object.hasOwn(buildControlPlaneProjection({ config: resolveEffectiveConfig({}) }), "experience"), false);
+  const projection = buildControlPlaneProjection({ config: resolveEffectiveConfig({}), experienceOverview: unchosen });
+  assert.deepEqual(projection.experienceOverview, unchosen);
+  assert.equal(Object.hasOwn(buildControlPlaneProjection({ config: resolveEffectiveConfig({}) }), "experienceOverview"), false);
 });
 
 function fakeHost(initial, { fail = false } = {}) {
