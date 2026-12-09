@@ -1669,6 +1669,8 @@ export function createEngine(host, config, testOptions = {}) {
   // on hosts without the optional chat-command registration capability.
   const memoryDbAdapter = createDbAdapter({
     basePath: embeddingGenerationLayout.activeRoot,
+    // 7.25.3: advisory cross-process optimize lock; runtime.lancedbCompaction.crossProcessLock: false switches it off.
+    ...(cfg.runtime?.lancedbCompaction?.crossProcessLock === false ? { optimizeFileLock: false } : {}),
     getEmbedding: async (text) => {
       try {
         return await embeddings.embed(text);

@@ -1370,6 +1370,11 @@
                 "type": "integer",
                 "minimum": 10000,
                 "default": 60000
+              },
+              "crossProcessLock": {
+                "type": "boolean",
+                "default": true,
+                "description": "7.25.3: take an advisory lock file per table (_optimize/.locks/<agent>.lock under the LanceDB base path) around every optimize, so external scripts that respect it never rewrite the table at the same time. false restores the in-process lock only."
               }
             }
           },

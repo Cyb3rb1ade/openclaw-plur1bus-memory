@@ -1975,6 +1975,14 @@ optimized; `dailyConsolidation` and the dashboard wait for the lock in FIFO
 order instead, so a long compactor optimize can delay them by up to its own
 bound.
 
+Since 7.25.3 the lock is also cross-process: an advisory lock file per table
+(`{basePath}/_optimize/.locks/<agent>.lock`, `lib/optimize-file-lock.js` on top
+of `lib/registry-lock.js`) is taken around every optimize and held until the
+native call has really ended, including one that outlived its timeout. A live
+foreign holder makes the compactor skip (`reason: "foreign-lock"`, one warning
+per streak); `runtime.lancedbCompaction.crossProcessLock: false` restores the
+in-process lock only. See `docs/lancedb-maintenance-locking.md`.
+
 **A known, pre-existing risk, not introduced or fixed by E5.** A
 timer-driven cleanup — this compactor's `cleanupOlderThan`, and
 `dailyConsolidation`'s own optimize — can delete versions older than the
