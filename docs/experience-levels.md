@@ -65,3 +65,9 @@ Alive entspricht den Manifest-Standardwerten (`tests/experience-defaults-parity.
 ## Sofortige Wirkung nach einem Wechsel
 
 Ein Wechsel schreibt `openclaw.json` mit `afterWrite.mode = "none"`. Der Gateway löst dann keinen Reload aus und aktualisiert auch `runtime.config.current()` nicht. Damit die Stufe trotzdem beim nächsten Turn gilt, legt der Mutator den geschriebenen Block in einem prozessweiten Overlay ab (`lib/setup/experience-overlay.js`, Prozess-Singleton, damit auch eine zweite Modulkopie des Plugins es sieht). Jede Gate-Instanz bevorzugt das Overlay, solange der Host noch den Wert von vor dem Schreiben liefert. Liefert er etwas anderes (Reload oder Änderung von außen), gewinnt der Host und das Overlay entfällt.
+
+## Hinweise der Vorschau und Zusatzaufrufe der Befehle
+
+- Ist unbekannt, ob der Skill Workshop von OpenClaw verfügbar ist, zeigt die Vorschau für Alive den Hinweis „Nicht prüfbar“ (Chat) bzw. „Cannot be checked“ (Dashboard) und im Dashboard die Voraussetzung als „unknown“. Die Laufzeit rechnet unverändert mit „verfügbar“; der Hinweis ändert kein Verhalten.
+- Die LLM-Zusatzaufrufe der Chat-Befehle gehören zur Funktion „Doppeltes zusammenführen“ (`merging`) und folgen der Stufe des Agenten: die Abfrage-Zusammenfassung bei `/memory`, `/forget` und `/correct`, die Antwort von `/wiki`, die Persona-Erzeugung (`persona regenerate`) und die Widerspruchsprüfung der Overlays. Unter Aware und Accurate laufen sie nicht; ohne Stufe bleibt alles wie bisher.
+- Das Dashboard rechnet die Karte nur neu, wenn sich Roh-Config, abgeleitete Config, Agentenliste oder Fähigkeiten ändern.

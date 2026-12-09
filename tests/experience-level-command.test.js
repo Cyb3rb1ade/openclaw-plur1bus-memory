@@ -420,3 +420,12 @@ test("Engine.runCommand: subagent, background and system origins cannot start a 
   assert.ok(nonceOf(ok), ok.text);
   assert.equal(writes.length, 0);
 });
+
+test("preview of alive says that the Skill Workshop cannot be checked", async (t) => {
+  const { handler, dm } = await setup(t, { extraConfig: { skillMiner: { enabled: true } } });
+  const alive = await run(handler, dm("owner"), "level alive");
+  assert.match(alive.text, /Cannot be checked: Skills: it is not known whether OpenClaw's Skill Workshop is available/);
+  assert.doesNotMatch(alive.text, /Stays off despite the level: [^\n]*Skill Workshop/);
+  const accurate = await run(handler, dm("owner"), "level accurate");
+  assert.doesNotMatch(accurate.text, /Cannot be checked/);
+});

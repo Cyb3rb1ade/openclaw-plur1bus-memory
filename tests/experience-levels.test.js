@@ -275,3 +275,34 @@ test("agent ids: global and default are row names, never agents", async () => {
   assert.throws(() => resolveEffectiveConfig({ experience: { agents: { Global: "aware" } } }), /experience\.agents\.Global/);
   assert.doesNotThrow(() => resolveEffectiveConfig({ experience: { agents: { default: "aware", main: "alive" } } }));
 });
+
+test("preview: an unknown Skill Workshop source is a visible warning, not a silent ok", async () => {
+  const { previewExperienceLevel, CAPABILITY_UNKNOWN_CODE, featureEnabled } = await import("../lib/setup/experience-levels.js");
+  const { projectExperienceCard } = await import("../lib/setup/experience-webui.js");
+  const raw = {};
+  const cfg = resolveEffectiveConfig(raw);
+  const unknown = previewExperienceLevel(cfg, "alive", null, { raw });
+  const warning = unknown.warnings.find((w) => w.code === CAPABILITY_UNKNOWN_CODE);
+  assert.ok(warning, "warning present when the capability is unknown");
+  assert.equal(warning.feature, "skillMiner");
+  assert.ok(warning.text.de && warning.text.en);
+  assert.ok(!unknown.noEffect.includes("skillMiner"), "the warning does not change what the level does");
+  // Known either way: no unknown-warning
+  for (const skillWorkshop of [true, false]) {
+    const known = previewExperienceLevel(cfg, "alive", null, { raw, capabilities: { skillWorkshop } });
+    assert.ok(!known.warnings.some((w) => w.code === CAPABILITY_UNKNOWN_CODE), String(skillWorkshop));
+  }
+  // Below alive nothing depends on it; an explicitly off switch stays quiet
+  assert.ok(!previewExperienceLevel(cfg, "active", null, { raw }).warnings.some((w) => w.code === CAPABILITY_UNKNOWN_CODE));
+  const off = previewExperienceLevel(cfg, "alive", null, { raw: { skillMiner: { enabled: false } } });
+  assert.ok(!off.warnings.some((w) => w.code === CAPABILITY_UNKNOWN_CODE && w.feature === "skillMiner"));
+  // Runtime behaviour is unchanged: unknown still counts as available.
+  assert.equal(featureEnabled(cfg, "a", "skillMiner", { raw: { experience: { level: "alive" } } }), true);
+  // WebUI: the requirement is "unknown" (null), not met
+  const card = (capabilities) => projectExperienceCard({ rawConfig: raw, config: cfg, hostConfig: {}, capabilities });
+  assert.equal(card({}).levels.find((l) => l.id === "alive").requires.find((r) => r.id === "skillWorkshop").met, null);
+  assert.equal(card({ skillWorkshop: true }).levels.find((l) => l.id === "alive").requires.find((r) => r.id === "skillWorkshop").met, true);
+  assert.equal(card({ skillWorkshop: false }).levels.find((l) => l.id === "alive").requires.find((r) => r.id === "skillWorkshop").met, false);
+  assert.ok(card({}).scopes[0].previews.alive.warnings.some((w) => w.code === CAPABILITY_UNKNOWN_CODE));
+  assert.ok(!card({ skillWorkshop: true }).scopes[0].previews.alive.warnings.some((w) => w.code === CAPABILITY_UNKNOWN_CODE));
+});
