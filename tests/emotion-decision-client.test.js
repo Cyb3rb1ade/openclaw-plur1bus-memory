@@ -47,5 +47,3 @@ test("a custom provider on a private address answers emotion without an acknowle
   assert.equal((await lan({ text: "Hallo." })).ok, true);
   assert.equal(calls[0].url, "http://192.168.1.20:8080/v1/systemone");
 });
-  assert.equal(typeof acknowledged, "function");
-});
