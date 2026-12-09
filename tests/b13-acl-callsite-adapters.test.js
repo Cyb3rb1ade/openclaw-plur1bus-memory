@@ -327,7 +327,7 @@ describe("B13 strict ownership ACL adapters", () => {
     // into engine/tools/memory-tools.js (index.js 1 -> 0); the bridge store
     // call site above stays in index.js and stays pinned to it.
     const memoryToolsSource = engine.memoryTools;
-    assert.match(memoryToolsSource, /memoryCtx,\s*queryRefinerEnabled,\s*decisionTrace:/);
+    assert.match(memoryToolsSource, /memoryCtx,\s*queryRefinerEnabled,(?:\s*\/\/[^\n]*|\s*experienceGate,)*\s*decisionTrace:/);
     // Step 9 part 1 moved MemoryDB (the store-side checkAccess call sites)
     // into engine/store/memory-db.js, so the legacy-shape ban covers every
     // runtime source, not index.js alone.

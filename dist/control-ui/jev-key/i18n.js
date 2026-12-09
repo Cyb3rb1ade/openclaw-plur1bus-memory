@@ -224,7 +224,7 @@ const MESSAGES = Object.freeze({
     skillsEmpty: "No mined skills in this view.",
     skillsDeclinedNote: "{n} declined proposals are tracked in the ledger to prevent re-mining.",
     skillsApprove: "Approve",
-    skillsAdminRequired: "Approving or withdrawing a skill changes the agent's active instructions and needs administrator permissions (operator.admin); declining works with write access. To fix: on the gateway host run `openclaw devices list`, approve this device's pending request with `openclaw devices approve <requestId>` (or `--latest`), then reload this page.",
+    skillsAdminRequired: "Approving, declining or withdrawing a skill needs administrator permissions (operator.admin). To fix: on the gateway host run `openclaw devices list`, approve this device's pending request with `openclaw devices approve <requestId>` (or `--latest`), then reload this page.",
     skillsFinishApproval: "Finish approval",
     skillsDecline: "Decline",
     skillsWithdraw: "Withdraw",
@@ -497,6 +497,56 @@ const MESSAGES = Object.freeze({
     lblModelsTemperamentSub: "Models & Temperament",
     lblAdvancedTag: "advanced",
     lblAllOtherAgents: "All other agents",
+    expTitle: "PLUR1BUS Experience",
+    expDesc: "Choose how much your agents do on their own. A level switches whole groups of features on or off without touching the single switches. Pick it for all agents or for one agent.",
+    expAppliesNow: "Takes effect immediately: from the next turn or job, no restart needed.",
+    expUnchosenBanner: "No level chosen yet. Everything runs as before, which matches Alive. Choose a level to change that.",
+    expScopeGlobal: "Base level (all agents)",
+    expScopeDefault: "Agents without their own choice",
+    expStateLevel: "Level: {level}",
+    expStateInherited: "Level: {level} (from {source})",
+    expSourceDefault: "the row for agents without their own choice",
+    expSourceGlobal: "the base level",
+    expScopeAgentSource: "this agent's own choice",
+    expStateCustom: "Own selection (nearest level {level}, {n} deviations)",
+    expStateUnchosen: "Not chosen",
+    expStateUnchosenSub: "Runs as before; closest to {level}.",
+    expDeviationsTitle: "Deviations ({n})",
+    expCostNone: "No extra cost",
+    expCostPerRecall: "Costs when recalling",
+    expCostBackground: "Background LLM calls",
+    expUnmeasured: "{n} unmeasured",
+    expUnmeasuredHint: "Unmeasured features have not been checked in benchmarks yet.",
+    expRequires: "Requirements",
+    expMet: "available",
+    expNotMet: "missing",
+    expUnknown: "unknown",
+    expDecisionTitle: "Decision model used for",
+    expDecisionHint: "The decision model itself (JEV, local or off) is chosen separately; if it is off or unavailable, these uses are skipped.",
+    expChosen: "Chosen",
+    expInheritedMark: "Active",
+    expChoose: "Preview",
+    expPreviewTitle: "Preview: {level}",
+    expPreviewOn: "Switches on",
+    expPreviewOff: "Switches off",
+    expPreviewNoEffect: "Belongs to the level but stays off",
+    expPreviewNothing: "No feature changes.",
+    expPreviewDecisionOn: "Decision model also used for",
+    expPreviewDecisionOff: "Decision model no longer used for",
+    expPreviewShadowed: "For now this choice changes nothing: {source} takes precedence ({level}).",
+    expPreviewRestart: "At least one feature needs a gateway restart or a separate setup before it runs.",
+    expPreviewAlready: "This level is already chosen for this row.",
+    expApply: "Apply level",
+    expReset: "Remove choice",
+    expResetHint: "Removes the row; the next row up applies.",
+    expOverviewTitle: "Experience",
+    expOverviewManage: "Adjust",
+    expReason_unknown: "differs from the level",
+    "expReason_global-off": "a single switch is explicitly off",
+    "expReason_below-level": "not part of this level",
+    "expReason_construction-bound": "needs a gateway restart or separate setup",
+    expReason_requires: "needs {what}",
+    expReason_differs: "differs from the level",
   }),
   de: Object.freeze({
     appTitle: "PLUR1BUS",
@@ -688,7 +738,7 @@ const MESSAGES = Object.freeze({
     skillsEmpty: "Keine geminten Skills in dieser Ansicht.",
     skillsDeclinedNote: "{n} abgelehnte Vorschläge sind im Ledger vermerkt und für künftiges Mining gesperrt.",
     skillsApprove: "Freigeben",
-    skillsAdminRequired: "Skills freigeben oder zurückziehen ändert die aktiven Anweisungen des Agenten und braucht Administratorrechte (operator.admin); Ablehnen geht mit Schreibzugriff. So behebst du es: auf dem Gateway-Rechner `openclaw devices list` ausführen, die offene Anfrage dieses Geräts mit `openclaw devices approve <Anfrage-ID>` (oder `--latest`) freigeben und die Seite neu laden.",
+    skillsAdminRequired: "Skills freigeben, ablehnen oder zurückziehen braucht Administratorrechte (operator.admin). So behebst du es: auf dem Gateway-Rechner `openclaw devices list` ausführen, die offene Anfrage dieses Geräts mit `openclaw devices approve <Anfrage-ID>` (oder `--latest`) freigeben und die Seite neu laden.",
     skillsFinishApproval: "Freigabe abschließen",
     skillsDecline: "Ablehnen",
     skillsWithdraw: "Zurückziehen",
@@ -957,6 +1007,56 @@ const MESSAGES = Object.freeze({
     lblModelsTemperamentSub: "Modelle & Temperament",
     lblAdvancedTag: "Erweitert",
     lblAllOtherAgents: "Alle übrigen Agenten",
+    expTitle: "PLUR1BUS-Erlebnis",
+    expDesc: "Lege fest, wie viel deine Agenten von sich aus tun. Eine Stufe schaltet ganze Funktionsgruppen ein oder aus, ohne die Einzelschalter zu ändern. Du wählst sie für alle Agenten oder für einen einzelnen.",
+    expAppliesNow: "Wirkt sofort: ab dem nächsten Gespräch oder Job, ein Neustart ist nicht nötig.",
+    expUnchosenBanner: "Noch keine Stufe gewählt. Alles läuft wie bisher, das entspricht „Alive“. Wähle eine Stufe, um das zu ändern.",
+    expScopeGlobal: "Grundstufe (alle Agenten)",
+    expScopeDefault: "Agenten ohne eigene Wahl",
+    expStateLevel: "Stufe: {level}",
+    expStateInherited: "Stufe: {level} (von {source})",
+    expSourceDefault: "der Zeile für Agenten ohne eigene Wahl",
+    expSourceGlobal: "der Grundstufe",
+    expScopeAgentSource: "die eigene Wahl des Agenten",
+    expStateCustom: "Eigene Auswahl (nächste Stufe {level}, {n} Abweichungen)",
+    expStateUnchosen: "Ungewählt",
+    expStateUnchosenSub: "Läuft wie bisher, am nächsten bei {level}.",
+    expDeviationsTitle: "Abweichungen ({n})",
+    expCostNone: "Ohne Zusatzkosten",
+    expCostPerRecall: "Kosten beim Abrufen",
+    expCostBackground: "LLM-Aufrufe im Hintergrund",
+    expUnmeasured: "{n} ungemessen",
+    expUnmeasuredHint: "Ungemessene Funktionen sind noch nicht in Benchmarks geprüft.",
+    expRequires: "Voraussetzungen",
+    expMet: "vorhanden",
+    expNotMet: "fehlt",
+    expUnknown: "unbekannt",
+    expDecisionTitle: "Decision-Modell wird genutzt für",
+    expDecisionHint: "Das Decision-Modell selbst (JEV, lokal oder aus) wählst du getrennt. Ist es aus oder nicht verfügbar, entfallen diese Nutzungen.",
+    expChosen: "Gewählt",
+    expInheritedMark: "Aktiv",
+    expChoose: "Vorschau",
+    expPreviewTitle: "Vorschau: {level}",
+    expPreviewOn: "Wird eingeschaltet",
+    expPreviewOff: "Wird ausgeschaltet",
+    expPreviewNoEffect: "Gehört zur Stufe, bleibt aber aus",
+    expPreviewNothing: "Keine Funktion ändert sich.",
+    expPreviewDecisionOn: "Decision-Modell zusätzlich für",
+    expPreviewDecisionOff: "Decision-Modell nicht mehr für",
+    expPreviewShadowed: "Diese Wahl ändert vorerst nichts: {source} hat Vorrang ({level}).",
+    expPreviewRestart: "Mindestens eine Funktion braucht einen Gateway-Neustart oder eine getrennte Einrichtung, bevor sie läuft.",
+    expPreviewAlready: "Diese Stufe ist für die Zeile schon gewählt.",
+    expApply: "Stufe übernehmen",
+    expReset: "Auswahl entfernen",
+    expResetHint: "Entfernt die Zeile; dann gilt die nächsthöhere.",
+    expOverviewTitle: "Erlebnis",
+    expOverviewManage: "Anpassen",
+    expReason_unknown: "weicht von der Stufe ab",
+    "expReason_global-off": "ein Einzelschalter ist ausdrücklich aus",
+    "expReason_below-level": "gehört nicht zu dieser Stufe",
+    "expReason_construction-bound": "braucht einen Gateway-Neustart oder eine getrennte Einrichtung",
+    expReason_requires: "braucht {what}",
+    expReason_differs: "weicht von der Stufe ab",
   }),
 });
 
@@ -1187,6 +1287,34 @@ export function localizeLlmTask(task, lang = "en") {
     ? FEATURE_CARDS_DE[task.card].label
     : (task.card || task.id || "");
   return { label, cardLabel };
+}
+
+/**
+ * Localized text from a `{de, en}` pair the status projection carries.
+ * @param {{de?: string, en?: string}|string|null|undefined} text Bilingual text or plain string.
+ * @param {string} [lang] "de" or "en".
+ * @returns {string}
+ */
+export function localizeExperienceText(text, lang = "en") {
+  if (typeof text === "string") return text;
+  if (!text || typeof text !== "object") return "";
+  const preferred = normalizeLang(lang) === "de" ? text.de : text.en;
+  return String(preferred || text.en || text.de || "");
+}
+
+/**
+ * Reason a level feature is not on, as a short phrase.
+ * @param {string} code Reason code from the experience projection.
+ * @param {string} [lang] "de" or "en".
+ * @param {(id: string) => string} [featureName] Resolves a feature id to its name.
+ * @returns {string}
+ */
+export function localizeExperienceReason(code, lang = "en", featureName = (id) => id) {
+  const { t } = createTranslator(lang);
+  const text = String(code || "");
+  if (text.startsWith("requires-")) return t("expReason_requires", { what: featureName(text.slice("requires-".length)) });
+  const key = `expReason_${text}`;
+  return Object.hasOwn(MESSAGES.en, key) ? t(key) : t("expReason_unknown");
 }
 
 export function localizeTemperamentPreset(preset, lang = "en") {

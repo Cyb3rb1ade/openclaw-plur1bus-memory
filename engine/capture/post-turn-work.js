@@ -81,6 +81,7 @@ export function createPostTurnWorkers(deps) {
     personaVoiceLlmCfg,
     skillMinerEnabled,
     mergingEnabled,
+    experienceGate = null,
     callLlm,
     logger,
     dreamNarrativeCfg,
@@ -91,6 +92,9 @@ export function createPostTurnWorkers(deps) {
     emotionalPool,
     episodeExtractionLlmCfg,
   } = deps;
+
+  // 7.26.0 Erlebnis-Stufe je Agent: ohne Stufe der Wert des Aufrufers.
+  const xp = (agentId, feature, current) => (experienceGate ? experienceGate.enabled(agentId, feature, current) : current);
 
   const runLightDreamPostTurn = ({ agentId, ctx, neoStore, db, normalizedTurns, digestHash, processedDreams = [], signal = null }) => {
     let personaIdentityText = "";
@@ -134,7 +138,7 @@ export function createPostTurnWorkers(deps) {
         "dream-echo",
         { signal },
       ),
-      personaLlmCfg: (skillMinerEnabled || mergingEnabled) ? withLlmCallContext(
+      personaLlmCfg: (xp(agentId, "skillMiner", skillMinerEnabled) || xp(agentId, "merging", mergingEnabled)) && xp(agentId, "personaVoice", true) ? withLlmCallContext(
         personaVoiceLlmCfg,
         agentId,
         "persona-voice",
@@ -145,7 +149,7 @@ export function createPostTurnWorkers(deps) {
       narrativeCfg: dreamNarrativeCfg,
       workspaceDir: ctx?.workspaceDir || null,
       temperamentName: resolveTemperamentName(agentId),
-      personaSeedCfg: (cfg.personaVoice?.enabled ?? true) !== false
+      personaSeedCfg: xp(agentId, "personaVoice", (cfg.personaVoice?.enabled ?? true) !== false)
         ? { agentId, lang: cfg.language || "de", identityText: personaIdentityText }
         : null,
       requestContext: lightRequestContext,
@@ -182,7 +186,7 @@ export function createPostTurnWorkers(deps) {
       mood: (() => { try { return emotionalPool.describe(agentId); } catch (_) { return null; } })(),
       openEpisode: openEpisodeState,
       agentId,
-      llmCfg: mergingEnabled ? withLlmCallContext(
+      llmCfg: xp(agentId, "merging", mergingEnabled) ? withLlmCallContext(
         episodeExtractionLlmCfg,
         agentId,
         "episode-extraction",

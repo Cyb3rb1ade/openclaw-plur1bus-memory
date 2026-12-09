@@ -132,12 +132,12 @@ describe("7.12.48: mined skills panel", () => {
     assert.match(body, /Benefit<\/span> Fewer missed lows/);
   });
 
-  it("offers only decline as a form; approve and withdraw carry the admin hint (7.25.4)", async () => {
+  it("offers no skill form at all: approve, decline and withdraw carry the admin hint (7.25.4, 7.26.0)", async () => {
     const body = await render("all");
     assert.equal((body.match(/name="action" value="skill\.approve"/g) || []).length, 0);
     assert.equal((body.match(/name="action" value="skill\.retire"/g) || []).length, 0);
-    assert.equal((body.match(/name="action" value="skill\.reject"/g) || []).length, 2);
-    assert.match(body, new RegExp(`name="proposal" value="${ID}"`));
+    assert.equal((body.match(/name="action" value="skill\.reject"/g) || []).length, 0);
+    assert.ok(!new RegExp(`name="proposal" value="(${ID}|${ID2})"`).test(body), "no skill proposal form on the HTTP page");
     assert.match(body, /can only be declined/);
     assert.match(body, /Needs operator\.admin/);
     assert.match(body, /Braucht operator\.admin/);
@@ -177,7 +177,7 @@ describe("7.12.48: skill write actions", () => {
   it("validates agent and proposal ids before touching anything", async () => {
     calls.length = 0;
     for (const [agent, proposal] of [["../main", ID], ["main", "x"], ["", ID], ["main", `${ID}' OR 1=1`]]) {
-      const result = await applyControlUiWriteAction({ action: "skill.reject", form: form({ agent, proposal }), mode: "all", deps });
+      const result = await applyControlUiWriteAction({ action: "skill.reject", form: form({ agent, proposal }), mode: "all", access: "admin", deps });
       assert.equal(result.code, "denied_skill");
     }
     assert.equal(calls.length, 0);
@@ -187,10 +187,10 @@ describe("7.12.48: skill write actions", () => {
     calls.length = 0;
     const pairs = { agent: "bernhardine", proposal: ID };
     assert.equal((await applyControlUiWriteAction({ action: "skill.approve", form: form(pairs), mode: "all", access: "admin", deps })).code, "skill_approved");
-    assert.equal((await applyControlUiWriteAction({ action: "skill.reject", form: form(pairs), mode: "all", deps })).code, "skill_rejected");
+    assert.equal((await applyControlUiWriteAction({ action: "skill.reject", form: form(pairs), mode: "all", access: "admin", deps })).code, "skill_rejected");
     assert.equal((await applyControlUiWriteAction({ action: "skill.retire", form: form(pairs), mode: "all", access: "admin", deps })).code, "skill_retired");
     assert.deepEqual(calls.map(([name]) => name), ["approve", "reject", "retire"]);
-    assert.deepEqual(calls[0][1], { agentId: "bernhardine", proposalId: ID });
+    assert.deepEqual(calls[0][1], { agentId: "bernhardine", proposalId: ID, access: "admin" });
   });
 
   it("maps declined outcomes to readable codes", async () => {
@@ -201,12 +201,13 @@ describe("7.12.48: skill write actions", () => {
     assert.equal(await run({ ok: false, reason: "unbound" }), "skill_unbound");
     assert.equal(await run({ ok: false, reason: "workshop_not_pending" }), "skill_not_pending");
     assert.equal(await run({ ok: false, reason: "workshop_apply_failed" }), "skill_failed");
+    assert.equal(await run({ ok: false, reason: "admin_required" }), "denied_admin");
     const missing = await applyControlUiWriteAction({ action: "skill.retire", form: form({ agent: "main", proposal: ID }), mode: "all", access: "admin", deps: { logger: deps.logger } });
     assert.equal(missing.code, "denied_action");
   });
 });
 
-describe("7.25.4: skill approve and retire are admin-tier", () => {
+describe("7.25.4: skill approve, reject and retire are admin-tier", () => {
   const calls = [];
   const deps = {
     logger: { warn() {} },
@@ -216,22 +217,22 @@ describe("7.25.4: skill approve and retire are admin-tier", () => {
   };
   const pairs = { agent: "main", proposal: ID };
 
-  it("classifies approve and retire as admin, reject as write", () => {
+  it("classifies approve, reject and retire as admin", () => {
     assert.equal(controlActionTier("skill.approve", form(pairs)), "admin");
     assert.equal(controlActionTier("skill.retire", form(pairs)), "admin");
-    assert.equal(controlActionTier("skill.reject", form(pairs)), "write");
+    assert.equal(controlActionTier("skill.reject", form(pairs)), "admin");
   });
 
-  it("the write layer refuses approve and retire at write tier without touching the Workshop", async () => {
+  it("the write layer refuses approve, reject and retire at write tier without touching the Workshop", async () => {
     calls.length = 0;
-    for (const action of ["skill.approve", "skill.retire"]) {
+    for (const action of ["skill.approve", "skill.reject", "skill.retire"]) {
       for (const access of [undefined, "write"]) {
         const result = await applyControlUiWriteAction({ action, form: form(pairs), mode: "all", access, deps });
         assert.deepEqual(result, { ok: false, code: "denied_action" }, `${action}/${access}`);
       }
     }
     assert.equal(calls.length, 0);
-    const reject = await applyControlUiWriteAction({ action: "skill.reject", form: form(pairs), mode: "all", access: "write", deps });
+    const reject = await applyControlUiWriteAction({ action: "skill.reject", form: form(pairs), mode: "all", access: "admin", deps });
     assert.equal(reject.code, "skill_rejected");
     assert.deepEqual(calls.map(([name]) => name), ["reject"]);
   });
@@ -252,15 +253,43 @@ describe("7.25.4: skill approve and retire are admin-tier", () => {
     return { call, writes };
   };
 
-  it("RPC: write refuses approve/retire, adminAction runs them, reject stays on write", async () => {
+  it("RPC: write refuses approve/reject/retire, adminAction runs them", async () => {
     const { call, writes } = methods();
-    for (const action of ["skill.approve", "skill.retire"]) {
+    for (const action of ["skill.approve", "skill.reject", "skill.retire"]) {
       assert.equal((await call("plur1bus.control.action", { action, payload: pairs })).code, "denied_action", action);
       assert.equal((await call("plur1bus.control.adminAction", { action, payload: pairs })).ok, true, action);
     }
-    assert.deepEqual(writes.map((request) => request.access), ["admin", "admin"]);
-    assert.equal((await call("plur1bus.control.adminAction", { action: "skill.reject", payload: pairs })).code, "denied_action");
-    assert.equal((await call("plur1bus.control.action", { action: "skill.reject", payload: pairs })).ok, true);
-    assert.equal(writes.at(-1).access, "write");
+    assert.deepEqual(writes.map((request) => request.access), ["admin", "admin", "admin"]);
+  });
+
+  it("RPC: adminAction skill.reject reaches the Workshop handler; the write RPC is denied", async () => {
+    calls.length = 0;
+    const registered = new Map();
+    registerControlUiRuntime({
+      api: { registerGatewayMethod: (name, handler) => registered.set(name, handler), registerHttpRoute() {}, registerControlUiDescriptor() {}, logger: { warn() {} } },
+      getProjection: async () => ({ schemaVersion: 2 }),
+      write: { mode: "all", tokens: createFormTokenStore(), applyAction: (request) => applyControlUiWriteAction({ ...request, deps }) },
+    });
+    const call = async (name, params) => {
+      let body;
+      await registered.get(name)({ params, respond: (_ok, value) => { body = value; } });
+      return body;
+    };
+    const denied = await call("plur1bus.control.action", { action: "skill.reject", payload: pairs });
+    assert.equal(denied.ok, false);
+    assert.equal(calls.length, 0);
+    const done = await call("plur1bus.control.adminAction", { action: "skill.reject", payload: pairs });
+    assert.equal(done.code, "skill_rejected");
+    assert.deepEqual(calls, [["reject", { agentId: "main", proposalId: ID, access: "admin" }]]);
+  });
+});
+
+describe("skill actions: SPA classification matches the server", () => {
+  it("every skill action is admin on both sides", async () => {
+    const { isAdminControlAction } = await import("../dist/control-ui/jev-key/app.js");
+    for (const action of ["skill.approve", "skill.reject", "skill.retire"]) {
+      assert.equal(isAdminControlAction(action), true, action);
+      assert.equal(controlActionTier(action, form({ agent: "main", proposal: ID })), "admin", action);
+    }
   });
 });

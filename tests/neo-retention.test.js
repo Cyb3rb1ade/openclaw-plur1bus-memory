@@ -211,7 +211,7 @@ describe("daily consolidation wiring", () => {
     // main: the consolidate-daily job body lives in the engine.
     const source = readFileSync(new URL("../engine/jobs/internal-job-bodies.js", import.meta.url), "utf8");
     assert.match(source, /dailyStoreDirs\.add\(dailyStore\.paths\.workspaceDir\)/);
-    assert.match(source, /hookStorePrune = pruneHookNeoStoreFiles\(commandStore, dailyStoreDirs\)/);
+    assert.match(source, /hookStorePrune = await pruneHookNeoStoreFilesAsync\(commandStore, dailyStoreDirs\)/);
     assert.match(source, /hookStorePrune,\n\s+candidateIndex,/);
   });
 });

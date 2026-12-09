@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 
 import plugin, { MemoryDB } from "../../index.js";
+import { closeCachedSupersessionStores } from "../../lib/supersession-store.js";
 import { LocalTransformersEmbeddingProvider } from "../../lib/providers/embedding-local-transformers.js";
 import { writePlur1busStartNotice } from "../../lib/setup/feature-profiles.js";
 
@@ -225,6 +226,7 @@ export function baseConfig(baseDbPath, overrides = {}) {
  *   hook invocation) — fix round 2: the wall-clock total the probe reported
  *   before this conflated both, and setup dominates at larger `--scale`.
  *   `hostEvents`: forwarded to plugin.register as the hostEvents dependency.
+ *   `internals`: extra engine internals (e.g. a counting `reranker`) merged over the stub embedder.
  *   `embedderProbe`: forwarded to `stubProvider`'s `probe` option (PR-05,
  *   `recall-aborted`); records embedder call count and abort timing.
  *   `callerSignal` (fix round 2): when given, this exact `AbortSignal` is
@@ -253,7 +255,7 @@ export function baseConfig(baseDbPath, overrides = {}) {
  * @returns {Promise<string|null>} the exact prependContext, or null when the
  *   handler returned undefined.
  */
-export async function runScenario(scenario, { freezeClock: useFrozenClock = true, recallTimingSink = null, onTiming = null, hostEvents = null, embedderProbe = null, callerSignal = null, abortAfterMs = null, prepare = null } = {}) {
+export async function runScenario(scenario, { freezeClock: useFrozenClock = true, recallTimingSink = null, onTiming = null, hostEvents = null, embedderProbe = null, callerSignal = null, abortAfterMs = null, prepare = null, internals = null } = {}) {
   const topics = new Map(Object.entries(scenario.topics || {}));
   const topicOf = (text) => topics.get(String(text)) ?? String(text);
   const previousHome = process.env.OPENCLAW_HOME;
@@ -311,7 +313,7 @@ export async function runScenario(scenario, { freezeClock: useFrozenClock = true
       },
     }].filter(Boolean);
     const events = listeners.length ? { emit: (name, payload) => { for (const l of listeners) l.emit(name, payload); } } : null;
-    plugin.register(api, { importRouting: async () => routingCapability, ...(events ? { hostEvents: events } : {}), engineInternals: { embeddings: engineEmbeddings } });
+    plugin.register(api, { importRouting: async () => routingCapability, ...(events ? { hostEvents: events } : {}), engineInternals: { embeddings: engineEmbeddings, ...(internals || {}) } });
     await prepare?.({ baseDbPath, db, tools: api.toolFactory, workspaceDir });
     const hooks = api.handlers.get("before_prompt_build");
     const hook = hooks?.at(-1);
@@ -350,6 +352,9 @@ export async function runScenario(scenario, { freezeClock: useFrozenClock = true
     else process.env.OPENCLAW_HOME = previousHome;
     restoreEmbedder?.();
     restoreClock?.();
+    // Pooled read-only supersession handles block removing the temp dirs on Windows (EPERM),
+    // also when the hook threw before the gateway_stop handlers ran.
+    closeCachedSupersessionStores();
     if (baseDbPath) rmSync(baseDbPath, { recursive: true, force: true });
     if (workspaceDir) rmSync(workspaceDir, { recursive: true, force: true });
     if (stateDir) rmSync(stateDir, { recursive: true, force: true });

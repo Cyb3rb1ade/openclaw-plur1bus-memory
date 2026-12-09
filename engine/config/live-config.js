@@ -19,7 +19,7 @@
 export const PLUGIN_CONFIG_KEY = "memory-lancedb-namespaced";
 
 /** Config paths the engine may re-read from the host at run time. */
-export const HOST_REREAD_PATHS = Object.freeze(["reembedding.activeGeneration"]);
+export const HOST_REREAD_PATHS = Object.freeze(["reembedding.activeGeneration", "experience"]);
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);

@@ -95,7 +95,8 @@ const groupCtx = {
 };
 
 function assertBlocked(result) {
-  assert.match(result.text, /allowedUserIds/);
+  // A turn without a proved person (group, cron) is refused by the origin gate before the whitelist hint.
+  assert.match(result.text, /allowedUserIds|person typed themselves/);
 }
 
 function writeSkillProposal(workspaceDir, id = "proposal-1") {

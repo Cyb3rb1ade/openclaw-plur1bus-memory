@@ -1,6 +1,6 @@
 {
   "name": "@cyb3rb1ade/plur1bus-memory",
-  "version": "7.21.10-hermes.1",
+  "version": "7.26.0-hermes.0",
   "description": "Persistent, per-agent memory for OpenClaw. Turns every conversation into lasting knowledge — recalls, learns, and grows with your agent.",
   "type": "module",
   "main": "./index.js",
@@ -29,6 +29,7 @@
     "docs/audits/",
     "docs/runbooks/",
     "docs/configuration.md",
+    "docs/experience-levels.md",
     "docs/group-speaker-backfill.md",
     "docs/lancedb-maintenance-locking.md",
     "docs/session-key-backfill.md",
@@ -108,7 +109,7 @@
     "ip-address": "10.7.1",
     "ws": "8.23.1",
     "zod": "4.6.7"
-  },
+  ,
   "publishConfig": {
     "registry": "https://npm.pkg.github.com",
     "tag": "hermes"

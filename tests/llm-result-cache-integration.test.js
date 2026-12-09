@@ -562,7 +562,7 @@ describe("deterministic LLM result-cache allowlist", () => {
     // adapter/openclaw/register-commands.js (index.js 4 -> 1), so the sum now
     // spans three files. PR-03h moved the last one out with the tool factory
     // (index.js 1 -> 0), so it spans four. The total is still exactly 5.
-    const summarizerPattern = /makeQuerySummarizer\(\s*(?:mergingEnabled\s*\?\s*)?recallQueryLlmCfg/g;
+    const summarizerPattern = /makeQuerySummarizer\(\s*(?:(?:mergingEnabled|mergingOn|mergingFor\(agentId\)|\(experienceGate \? experienceGate\.enabled\([^)]*\) : mergingEnabled\))\s*\?\s*)?recallQueryLlmCfg/g;
     const assemblePromptContextSource = engine.assemblePromptContext;
     const registerCommandsSource = adapter.commands;
     assert.doesNotMatch(assemblePromptContextSource, /makeQuerySummarizer\(mergingLlmCfg/);

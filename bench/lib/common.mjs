@@ -9,7 +9,7 @@ import { createRequire } from "node:module";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 /**
  * Zustandsverzeichnis des Gateways, in derselben Reihenfolge wie das Plugin
@@ -47,6 +47,16 @@ export function openclawConfigPath(env = process.env) {
  * Zustandsverzeichnis des Gateways, also genau der Code, der laeuft),
  * BENCH_HOME auf das Arbeitsverzeichnis mit data/ und den LanceDB-Stores.
  */
+/**
+ * file:// URL of a module below a plugin checkout (bare Windows paths are no valid ESM specifiers).
+ * @param {string} release Checkout directory.
+ * @param {string} relPath Path below the checkout.
+ * @returns {string}
+ */
+export function releaseModuleUrl(release, relPath) {
+  return pathToFileURL(join(release, relPath)).href;
+}
+
 export const RELEASE = process.env.PLUR1BUS_RELEASE || join(openclawStateDir(), "plur1bus-release");
 // 25.11.2026: Ohne BENCH_HOME ist BENCH das Verzeichnis dieses Messstands
 // (eine Ebene ueber lib/); dort liegt auch .env.bench.
@@ -141,7 +151,7 @@ export function requireBenchKey(name) {
 
 export async function makeEmbeddings() {
   requireBenchKey("BENCH_OPENAI_API_KEY");
-  const { OpenAIEmbeddingProvider } = await import(`${RELEASE}/lib/providers/embedding-openai.js`);
+  const { OpenAIEmbeddingProvider } = await import(releaseModuleUrl(RELEASE, "lib/providers/embedding-openai.js"));
   return new OpenAIEmbeddingProvider({
     provider: "openai",
     model: EMBED_MODEL,
@@ -171,7 +181,7 @@ export const BENCH_DEFAULT_RERANK_MODEL = "rerank-v5.0-fast";
  */
 export async function makeReranker({ timeoutMs = 2500, model } = {}) {
   requireBenchKey("BENCH_COHERE_API_KEY");
-  const { CohereRerankerProvider } = await import(`${RELEASE}/lib/providers/reranker-cohere.js`);
+  const { CohereRerankerProvider } = await import(releaseModuleUrl(RELEASE, "lib/providers/reranker-cohere.js"));
   return new CohereRerankerProvider({ apiKeyEnv: "BENCH_COHERE_API_KEY", timeoutMs, model: model || BENCH_DEFAULT_RERANK_MODEL });
 }
 

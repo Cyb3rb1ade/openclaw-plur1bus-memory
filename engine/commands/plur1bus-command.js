@@ -20,19 +20,43 @@ import { INTERNAL_JOB_NAMES } from "../jobs/job-specs.js";
 import { withLlmCallContext } from "../../lib/llm-result-cache.js";
 import { isLlmRouteAvailable } from "../../lib/llm-router.js";
 import { buildNeoDoctorReport, migrateNeoWorkspaces, transitionRecordStatus } from "../../lib/neo-arch.js";
-import { resolveCommandVaultPath } from "../../lib/obsidian-control-room.js";
+import { isObsidianCommandDestructive, resolveCommandVaultPath } from "../../lib/obsidian-control-room.js";
 import { describeOwnedVaultConfirmation, isOwnedVaultConfirmed } from "../../lib/obsidian-vault-authority.js";
 import { runOverlayAuditCommand } from "../../lib/overlay-commands.js";
 import { cancelReminder, findReminderRows, isActiveReminder, listReminders } from "../../lib/reminder-store.js";
 import { isReminderVisible, reminderVisibility } from "../../lib/reminder-visibility.js";
 import { createConfirmation } from "../../lib/security.js";
+import { resolveEffectiveConfig } from "../../lib/setup/config-contract.js";
+import { rerankerKeyConfigured } from "../../lib/setup/control-ui-write.js";
+import { EXPERIENCE_LEVELS } from "../../lib/setup/experience-levels.js";
+import {
+  detectChatKey,
+  isNewInstallation,
+  parseExperienceLevelWord,
+  renderExperienceLine,
+  renderExperienceQuestion,
+  renderLevelTable,
+  suggestExperienceLevel,
+} from "../../lib/setup/experience-onboarding.js";
 import { PLUGIN_KEY, applyFeatureProfile, consumePlur1busStartNotice, describeProfileDiff, detectObsidianVaults, detectPendingFeatures, recommendedProfile, renderPlur1busStartStatus, safeProfile } from "../../lib/setup/feature-profiles.js";
 import { migrateLegacySharedRows, parseLegacyMigrationArgs } from "../../lib/shared-memory-migration.js";
 import { appendDestructiveOpLog, selectSafeUuids } from "../../lib/sql-safety.js";
 import { withConfigLock } from "../../lib/telegram-commands/feature-toggle.js";
+import { isHumanTurn, isSkillWorkshopAction, mayUseSkillWorkshopAdmin, requiresHumanTurn } from "../../lib/command-origin.js";
 import { activateSkillProposal, buildSkillReviewPayload, findProposalWorkspace, listActiveSkills, rejectSkillProposalWithWorkshop, showProposal } from "../../lib/telegram-commands/skill-commands.js";
 import { applyTemperamentToRawConfig, renderTemperamentOverview } from "../../lib/temperament-command.js";
 import { describeError } from "../../lib/log-redact.js";
+
+const levelRank = (level) => EXPERIENCE_LEVELS.indexOf(level);
+
+// Ein Schluessel fuer einen gehosteten Reranker (Cohere, Jina oder Voyage); nur Anwesenheit.
+const hostedRerankerKey = (cfg) => ["cohere", "jina", "voyage"].some((provider) => rerankerKeyConfigured(cfg, process.env, provider));
+
+// Review-Aktionen, die die Erlebnis-Stufe (7.26.0) je Agent freigibt.
+const REVIEW_ACTIONS = new Map([
+  ["morning", "morningReview"], ["morning-review", "morningReview"],
+  ["evening", "eveningReview"], ["evening-review", "eveningReview"],
+]);
 
 /**
  * Build the /plur1bus command runner from an already-resolved engine context.
@@ -126,6 +150,7 @@ export function createPlur1busCommandRunner(ctx) {
     runCorrectCommand,
     runCriticalCommand,
     runFeatureToggle,
+    runLevelCommand,
     runForgetCommand,
     runMemoryCommand,
     runSemanticDiscoveryBatches,
@@ -144,6 +169,9 @@ export function createPlur1busCommandRunner(ctx) {
     vectorDim,
     workspacePolicyGuard,
   } = ctx;
+  const experienceGate = ctx.experienceGate ?? null;
+  // 7.26.0: Funktionsschalter je Agent. Ohne Stufe der Wert der Aufrufstelle.
+  const xpFor = (agentId, feature, current) => (experienceGate ? experienceGate.enabled(agentId, feature, current) : current);
 
   if (jobs) {
     const runInternalJob = createInternalJobBodies({ ...ctx });
@@ -196,6 +224,26 @@ export function createPlur1busCommandRunner(ctx) {
     const actionKey = action.toLowerCase();
     const sub = tokens[1] || "";
     const id = tokens[2] || "";
+
+    // 7.26.0 Erlebnis-Stufe: Morgen-/Abend-Review nur, wenn die Stufe des Agenten
+    // sie enthaelt (ab "alive"). Cron-Laeufe bleiben still; ohne Stufe unveraendert.
+    const reviewKind = REVIEW_ACTIONS.get(actionKey === "obsidian" ? (tokens[1] || "").toLowerCase() : actionKey);
+    if (reviewKind && experienceGate && !experienceGate.enabled(commandCtx?.agentId || "default", reviewKind, true)) {
+      const cronRun = commandCtx?.channel === "cron" || commandCtx?.origin === "cron";
+      return { text: cronRun ? "NO_REPLY" : t("plur1bus.experience.feature_off", resolveDenialLocale(commandCtx)) };
+    }
+
+    // workspace enable|disable and the mutating Obsidian commands return before the
+    // general origin gate below; they need the same person-typed turn.
+    if (actionKey === "workspace" && requiresHumanTurn(actionKey, sub.toLowerCase(), tokens) && !isHumanTurn(agentContext)) {
+      return { text: t("plur1bus.security.origin_not_user", resolveDenialLocale(commandCtx)) };
+    }
+    if ((actionKey === "obsidian" || obsidianActionNames.has(actionKey))
+      && !isHumanTurn(agentContext)
+      && agentContext.origin !== "cron"
+      && isObsidianCommandDestructive(actionKey === "obsidian" ? tokens.slice(1) : tokens)) {
+      return { text: t("plur1bus.security.origin_not_user", resolveDenialLocale(commandCtx)) };
+    }
 
     if (actionKey === "workspace") {
       const memoryCtx = await resolveRegisteredMemoryContext(commandCtx, { requireWorkspace: true });
@@ -354,6 +402,18 @@ export function createPlur1busCommandRunner(ctx) {
       || (actionKey === "curation" && !["", "conflicts", "stale", "promoted", "resolve", "apply-conflict", "drop-injected", "confirm"].includes(subKey))) {
       return plur1busHelp("quick", resolveDenialLocale(commandCtx));
     }
+    // Behaviour-changing actions (forget, correct, enable, persona accept, skill
+    // approval, ...) need a turn a person typed. A subagent, background or
+    // system turn reaches this router through Engine.runCommand and is refused
+    // here, the same rule Engine.memory applies to destructive memory
+    // operations. Skill approval additionally ends in the plugin's own
+    // operator.admin Workshop client, so a Gateway caller needs that scope too.
+    if (requiresHumanTurn(actionKey, subKey, tokens) && !isHumanTurn(agentContext)) {
+      return { text: t("plur1bus.security.origin_not_user", resolveDenialLocale(commandCtx)) };
+    }
+    if (isSkillWorkshopAction(actionKey, subKey) && !mayUseSkillWorkshopAdmin(commandCtx)) {
+      return { text: t("plur1bus.security.skills_need_admin", resolveDenialLocale(commandCtx)) };
+    }
     if (actionKey === "migrate-legacy-shared") {
       const resolvedCtx = await resolveRegisteredMemoryContext(commandCtx, {
         requireWorkspace: true,
@@ -408,6 +468,12 @@ export function createPlur1busCommandRunner(ctx) {
         retryable: workspacePolicyDecision.retryable === true,
         policy: workspacePolicyDecision.policy,
       });
+    }
+    // 7.26.0: /plur1bus level prueft Herkunft, Chat-Art und Berechtigung selbst
+    // (runLevelCommand), damit eine Gruppe den Dashboard-Hinweis statt der
+    // allgemeinen Whitelist-Meldung bekommt.
+    if (actionKey === "level") {
+      return runLevelCommand({ ...commandCtx, args: tokens.slice(1).join(" ") }, memoryCtx, agentContext);
     }
     if (actionKey === "internal") {
       if (agentContext.origin !== "cron") {
@@ -467,6 +533,25 @@ export function createPlur1busCommandRunner(ctx) {
       const startTemperament = cfg.emotion?.temperaments?.[startAgentId];
       const startTemperamentLabel = startTemperament?.preset || (startTemperament ? "custom" : (DEFAULT_TEMPERAMENTS[startAgentId] ? "default-Profil" : "ausgewogen"));
       lines.push("", `🎭 Temperament (${startAgentId}): ${startTemperamentLabel} — ändern mit /plur1bus temperament <preset>`);
+      // 7.26.0: Erlebnis-Stufe. Nur lesen und fragen; start schreibt nie.
+      if (experienceGate) {
+        const { lang: startLang } = resolveCommandLocale(commandCtx);
+        const xpState = experienceGate.state(startAgentId);
+        lines.push("", renderExperienceLine(xpState, startLang));
+        if (xpState.state === "unchosen") {
+          if (isNewInstallation(experienceGate.raw())) {
+            const suggestion = suggestExperienceLevel({
+              hasChatKey: detectChatKey([skillMinerLlmCfg, personaVoiceLlmCfg, memoryCompactionLlmCfg, afterthoughtLlmCfg], process.env),
+              hasRerankerKey: hostedRerankerKey(cfg),
+            });
+            lines.push("", ...renderExperienceQuestion({ lang: startLang, suggestion, effectiveCfg: cfg }));
+          } else {
+            lines.push(startLang === "de"
+              ? "Wählen: /plur1bus setup aware | accurate | active | alive (gilt sofort)."
+              : "Choose: /plur1bus setup aware | accurate | active | alive (takes effect at once).");
+          }
+        }
+      }
       lines.push("", "Setup choices: /plur1bus setup safe or /plur1bus setup recommended");
       return { text: lines.join("\n") };
     }
@@ -536,7 +621,15 @@ export function createPlur1busCommandRunner(ctx) {
             ? "⚠️ Persona-Profil existiert bereits — erst `persona-voice.md` manuell löschen, um neu zu erzeugen."
             : "⚠️ Persona profile already exists — delete `persona-voice.md` manually first to regenerate." };
         }
-        if (!(skillMinerEnabled || mergingEnabled) || !isLlmRouteAvailable(personaVoiceLlmCfg)) {
+        // 7.26.0: wie im Capture-Pfad folgt die Persona-Erzeugung der Stufe des Agenten.
+        const personaLlmAllowed = (xpFor(personaAgentId, "skillMiner", skillMinerEnabled) || xpFor(personaAgentId, "merging", mergingEnabled))
+          && xpFor(personaAgentId, "personaVoice", true);
+        if ((skillMinerEnabled || mergingEnabled) && !personaLlmAllowed) {
+          return { text: de
+            ? "❌ Die Persona-Erzeugung gehört zur Stufe Alive und ist für diesen Agenten nicht aktiv."
+            : "❌ Persona generation belongs to the Alive level and is not active for this agent." };
+        }
+        if (!personaLlmAllowed || !isLlmRouteAvailable(personaVoiceLlmCfg)) {
           return { text: de ? "❌ Kein LLM konfiguriert." : "❌ No LLM configured." };
         }
         const sessionRuntime = commandCtx?.runtimeContext?.llm;
@@ -623,8 +716,47 @@ export function createPlur1busCommandRunner(ctx) {
         }
         return formatJsonCommandResult(summary);
       }
+      // 7.26.0: Stufenwahl. Derselbe Weg wie /plur1bus level <stufe> global: Vorschau,
+      // Bestaetigung an userId+chatId+Nonce, Audit. Schreiben tut nur der Mutator
+      // von runLevelCommand (experience.level, nie ein Einzelschalter).
+      const levelChoice = parseExperienceLevelWord(profileName);
+      if (levelChoice) {
+        const wantsLocalReranker = tokens.includes("--local-reranker");
+        const rerankerAllowed = wantsLocalReranker && levelRank(levelChoice) >= levelRank("accurate");
+        // Der lokale Reranker wird nicht hier geschrieben: der Wunsch wandert in die
+        // Vorschau und wird erst mit der Bestaetigung der Stufe (mit Audit) angewendet.
+        const preview = await runLevelCommand({
+          ...commandCtx,
+          args: `${levelChoice} global`,
+          ...(rerankerAllowed ? { levelOptions: { localReranker: true } } : {}),
+        }, memoryCtx, agentContext);
+        if (!wantsLocalReranker) {
+          if (levelRank(levelChoice) >= levelRank("accurate") && !hostedRerankerKey(cfg)) {
+            const hint = lang === "de"
+              ? "Kein Reranker-Schlüssel gefunden. Einen lokalen Reranker lädst du nur auf Wunsch: /plur1bus setup accurate --local-reranker"
+              : "No reranker key found. A local reranker is downloaded only on request: /plur1bus setup accurate --local-reranker";
+            return { ...preview, text: `${preview.text}\n\n${hint}` };
+          }
+          return preview;
+        }
+        const hasPendingConfirmation = /level confirm [0-9a-f-]{36}/i.test(String(preview?.text ?? ""));
+        let rerankerLine;
+        if (!rerankerAllowed) {
+          rerankerLine = lang === "de" ? "Ein lokaler Reranker gehört erst ab Accurate dazu; es wurde keiner eingerichtet." : "A local reranker belongs to Accurate and above; none was set up.";
+        } else if (hasPendingConfirmation) {
+          rerankerLine = lang === "de"
+            ? "Der lokale Reranker wird mit der Bestätigung eingerichtet. Das Modell wird beim ersten Einsatz einmalig geladen."
+            : "The local reranker is set up when you confirm. The model is downloaded once on first use.";
+        } else {
+          rerankerLine = lang === "de" ? "Es wurde kein lokaler Reranker eingerichtet, weil keine bestätigte Stufenänderung vorliegt." : "No local reranker was set up because there is no confirmed level change.";
+        }
+        return { ...preview, text: `${preview.text}\n\n${rerankerLine}` };
+      }
       if (!profileName) {
-        return { text: t("plur1bus.setup_profiles", { lang, tone }) };
+        const extra = lang === "de"
+          ? "\n\nErlebnis-Stufen (gilt sofort): /plur1bus setup aware | accurate | active | alive\n"
+          : "\n\nExperience levels (take effect at once): /plur1bus setup aware | accurate | active | alive\n";
+        return { text: `${t("plur1bus.setup_profiles", { lang, tone })}${extra}${renderLevelTable(lang).join("\n")}` };
       }
       let profile;
       if (profileName === "recommended") profile = recommendedProfile();
@@ -716,6 +848,11 @@ export function createPlur1busCommandRunner(ctx) {
       }
       lines.push("");
       lines.push(t("plur1bus.setup_restart", { lang, tone }));
+      // Ein Profil ist keine Erlebnis-Stufe: recommended schaltet auch Funktionen ein, die
+      // erst zu Active und Alive gehoeren (Hintergrund-LLM-Jobs). Die Stufe waehlt man getrennt.
+      lines.push(lang === "de"
+        ? "Das Profil ist keine Erlebnis-Stufe und kann Hintergrund-Jobs mit LLM-Kosten einschalten. Eine Stufe wählst du mit: /plur1bus setup aware | accurate | active | alive"
+        : "The profile is not an experience level and can switch on background jobs with LLM cost. Choose a level with: /plur1bus setup aware | accurate | active | alive");
       return { text: lines.join("\n") };
     }
     if (actionKey === "skills") {
@@ -1134,7 +1271,7 @@ export function createPlur1busCommandRunner(ctx) {
           extraArgs,
           workspaceDir: commandCtx?.workspaceDir,
           callLlm,
-          overlayAuditLlmCfg: mergingEnabled ? withLlmCallContext(
+          overlayAuditLlmCfg: xpFor(auditAgentId, "merging", mergingEnabled) ? withLlmCallContext(
             overlayAuditLlmCfg,
             auditAgentId,
             "overlay-audit-contradiction",

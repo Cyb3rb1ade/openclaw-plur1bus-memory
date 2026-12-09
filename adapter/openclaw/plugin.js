@@ -224,6 +224,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
     bridgeService,
     cfg,
     closeResources,
+    experienceGate,
     collectSkillWorkshopDashboard,
     commandBodies,
     configuredObsidianWorkspaces,
@@ -374,7 +375,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
       // session key must name a direct chat of the requested agent; the
       // handler's own authorization (allowedUserIds, confirmations) applies
       // unchanged, so this grants nothing the chat owner could not do.
-      const runOperatorCommand = async ({ agentId, sessionKey, command, locale }) => {
+      const runOperatorCommand = async ({ agentId, sessionKey, command, locale, gatewayClientScopes = [] }) => {
         const trimmed = String(command || "").trim();
         const match = /^\/([A-Za-z0-9_-]+)(?:@\S+)?(?:\s+([\s\S]*))?$/.exec(trimmed);
         if (!match) throw new Error("command must look like /name [args]");
@@ -400,6 +401,10 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
           commandBody: trimmed,
           origin: "operator",
           source: "cli",
+          // The Gateway client's own scopes (fail-closed: none given = none held).
+          // Skill approval through this path needs operator.admin
+          // (lib/command-origin.js), whoever owns the named chat.
+          gatewayClientScopes: Array.isArray(gatewayClientScopes) ? [...gatewayClientScopes] : [],
         };
         // 7.12.24: Ohne Chatverlauf fiel die Sprache auf Englisch zurueck.
         // resolveLocale nimmt ctx.lang vor der Nachrichten-Erkennung.
@@ -428,6 +433,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
         runCriticalCommand,
         runStatusCommand,
         runFeatureToggle,
+        runLevelCommand,
         checkArgsLength,
         checkAuth,
         resolveDenialLocale,
@@ -453,6 +459,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
         emitCommandRuntimeHook,
         emotionalPool,
         engineMemory: engine.memory,
+        experienceGate,
         host,
         hostRoutingLoader,
         llmFailureRecorder,
@@ -498,6 +505,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
         runCriticalCommand,
         runStatusCommand,
         runFeatureToggle,
+        runLevelCommand,
         checkArgsLength,
         checkAuth,
         resolveDenialLocale,
@@ -543,7 +551,8 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
             now: requestNow,
             workspaceDir: memoryCtx.workspaceDir,
             workspaceAliases: memoryWorkspaceAliases,
-            llmCfg: mergingEnabled ? withLlmCallContext(
+            // 7.26.0: der Wiki-LLM-Aufruf folgt der Stufe des Agenten (merging).
+            llmCfg: (experienceGate ? experienceGate.enabled(wikiAgentId, "merging", mergingEnabled) : mergingEnabled) ? withLlmCallContext(
               wikiLlmCfg,
               wikiAgentId,
               "wiki",
@@ -566,6 +575,8 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
     observe: observeAfterthoughtActivity,
     classifyIncognito: internals.classifyHostIncognitoSession,
     isAllowed: (event, ctx) => automaticWorkspacePolicyDecision(event, ctx).allowed,
+    // 7.26.0: Nachgedanken nur, wenn die Erlebnis-Stufe des Agenten sie enthaelt.
+    experienceGate,
     resolveSession: async ({ agentId, sessionKey }) => {
       const sessionApi = host.runtime?.agent?.session;
       if (typeof sessionApi?.getSessionEntryAsync === "function") {

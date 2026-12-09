@@ -188,7 +188,8 @@ describe("OpenClaw 2026.12.4 Skill Workshop compatibility", () => {
       expectedRevisionHash: created.revisionHash,
     });
     assert.equal(applied.status, "applied");
-    assert.equal(applied.targetSkillFile, realpathSync(join(rootDir, "deploy-release-check", "SKILL.md")));
+    // The runtime resolves the target through resolveInside (realpath): macOS tmpdir /var is /private/var.
+    assert.equal(applied.targetSkillFile, join(realpathSync(rootDir), "deploy-release-check", "SKILL.md"));
     assert.equal(skills.has("deploy-release-check"), true);
     assert.equal(existsSync(join(rootDir, ".drafts", created.proposalId)), false);
 

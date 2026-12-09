@@ -31,11 +31,13 @@ import { resolveLancedbOptimizePlan, summarizeLancedbOptimize } from "../../lib/
 import { LLM_RESULT_CACHE_PURPOSES, withLlmCallContext } from "../../lib/llm-result-cache.js";
 import { LLM_ROUTE_KINDS, isLlmRouteAvailable } from "../../lib/llm-router.js";
 import { pruneGraphEdges } from "../../lib/memory-graph.js";
-import { createNeoStore, pruneHookNeoStoreFiles } from "../../lib/neo-arch.js";
+import { createNeoStore, pruneHookNeoStoreFilesAsync } from "../../lib/neo-arch.js";
+import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { drainPostTurnWork } from "../../lib/post-turn-queue.js";
 import { createPostTurnWorkers } from "../capture/post-turn-work.js";
 import { ensureSharedPoolFtsIndexes, lexicalArmWantsIndex, recallArmsWantScalarIndexes } from "../../lib/fts-index-maintenance.js";
 import { readReplyOutcomeLog } from "../../lib/reply-outcome-tracking.js";
+import { mayUseSkillWorkshopAdmin } from "../../lib/command-origin.js";
 import { activateSkillProposal } from "../../lib/telegram-commands/skill-commands.js";
 import { describeError, shortHash, summarizeJobResultForLog, summarizeAfterthoughtResultForLog, summarizePersonaResultForLog, summarizeReminderResultForLog } from "../../lib/log-redact.js";
 import { withTimeout } from "../../lib/with-timeout.js";
@@ -83,6 +85,7 @@ export function createInternalJobBodies(ctx) {
     flashbulbEncodingEnabled,
     formatJsonCommandResult,
     getNeoStore,
+    experienceGate = null,
     host,
     memoryCompactionLlmCfg,
     memoryDbAdapter,
@@ -125,12 +128,24 @@ export function createInternalJobBodies(ctx) {
     const { commandCtx, memoryCtx, cronInternal, commandStore, id, tokens } = jobCtx.input;
     const subKey = name;
     const internalAgent = commandCtx.agentId || "default";
+    // 7.26.0 Erlebnis-Stufe: der Job laeuft nur, wenn die Stufe des Agenten ihn
+    // enthaelt (JOB_MIN_LEVEL). Billig, kein LLM; Ungewaehlt laesst jeden Job laufen.
+    if (experienceGate && !experienceGate.job(internalAgent, subKey)) {
+      const gated = { job: subKey, skipped: true, reason: "experience-level" };
+      const cronReply = subKey === "afterthought" ? formatAfterthoughtCronReply
+        : subKey === "classify-recent" ? formatClassifierCronReply : null;
+      return jobCtx.skip("experience-level", cronInternal && cronReply ? cronReply(gated) : formatJsonCommandResult(gated));
+    }
       if (subKey === "consolidate-daily") {
         const dcCfg = cfg.dailyConsolidation || {};
         if (dcCfg.enabled === false) {
           return jobCtx.skip("dailyConsolidation_disabled", formatJsonCommandResult({ job: "consolidate-daily", skipped: true, reason: "dailyConsolidation_disabled" }));
         }
         const sessionRuntime = commandCtx?.runtimeContext?.llm;
+        // Stufe: die Wartung laeuft immer; nur die LLM-Verdichtung folgt der Stufe des Agenten.
+        const dailyLlmAllowed = !experienceGate
+          || (experienceGate.enabled(internalAgent, "dailyConsolidation", true)
+            && experienceGate.enabled(internalAgent, "merging", true));
         const dailyRuns = [];
         const dailyStoreDirs = new Set();
         for (const dailyPartition of buildRemPartitions(memoryCtx)) {
@@ -155,13 +170,13 @@ export function createInternalJobBodies(ctx) {
                 dynamicsDecayMode: dcCfg.decayMode === "rows" ? "rows" : "batch",
                 workspaceDir: dailyWorkspaceDir,
                 workspaceKey: dailyPartition.workspaceIdentity || dailyPartition.ownerUserId || dailyPartition.agentId,
-                compactionLlmCfg: mergingEnabled ? withLlmCallContext(
+                compactionLlmCfg: mergingEnabled && dailyLlmAllowed ? withLlmCallContext(
                   memoryCompactionLlmCfg,
                   internalAgent,
                   "memory-compaction",
                   { runtimeLlm: sessionRuntime },
                 ) : null,
-                conflictLlmCfg: mergingEnabled ? withLlmCallContext(
+                conflictLlmCfg: mergingEnabled && dailyLlmAllowed ? withLlmCallContext(
                   conflictResolutionLlmCfg,
                   internalAgent,
                   "conflict-resolution",
@@ -183,6 +198,9 @@ export function createInternalJobBodies(ctx) {
         // Erinnerungen wurden nie entfernt (main: 800 von 5004, bernhardine:
         // 73 von 5026 am 09.09.2026) und belegten Platz unter dem 5000er-Cap.
         let graphPrune = null;
+        // 7.26.0: the stages below each run synchronously for a while (journal
+        // reads, rewrites); give the event loop a turn between them.
+        await yieldToEventLoop();
         try {
           const graphEdges = commandStore.readGraphEdges(100_000);
           if (graphEdges.length > 0) {
@@ -210,7 +228,7 @@ export function createInternalJobBodies(ctx) {
         // Dessen Dateien wurden bisher nur durch den Append-Cap gekuerzt.
         let hookStorePrune = null;
         try {
-          hookStorePrune = pruneHookNeoStoreFiles(commandStore, dailyStoreDirs);
+          hookStorePrune = await pruneHookNeoStoreFilesAsync(commandStore, dailyStoreDirs);
           if (!hookStorePrune.skipped) {
             host.logger.info(`daily-consolidation[${internalAgent}]: neo hook-store prune workspace=${shortHash(hookStorePrune.workspace)} removedAge=${hookStorePrune.removedAge} removedHard=${hookStorePrune.removedHard} removedInjected=${hookStorePrune.removedInjected} removedDup=${hookStorePrune.removedDup} archived=${hookStorePrune.archived}`);
           }
@@ -222,6 +240,7 @@ export function createInternalJobBodies(ctx) {
         // ziehen (Cap = neo.recall.global.maxCandidates), bevor der Sidecar
         // kompaktiert wird — dessen Live-Menge liest den Index mit.
         let candidateIndex = null;
+        await yieldToEventLoop();
         try {
           candidateIndex = typeof commandStore.compactCandidateIndex === "function" ? commandStore.compactCandidateIndex({ maxEntries: neoGlobalRecall.maxCandidates }) : null;
         } catch (indexErr) {
@@ -230,6 +249,7 @@ export function createInternalJobBodies(ctx) {
         // 7.12.26: verwaiste Vektor-Slots (Re-Embeddings, gecappte Zeilen)
         // aus dem Sidecar raeumen; pruneAll hat keinen Aufrufer im Betrieb.
         let vectorCompaction = null;
+        await yieldToEventLoop();
         try {
           vectorCompaction = typeof commandStore.compactVectors === "function" ? commandStore.compactVectors() : null;
         } catch (vectorErr) {
@@ -533,7 +553,11 @@ export function createInternalJobBodies(ctx) {
                 workspaceKey: skillAclPartition.workspaceIdentity,
                 skillWorkshop: openClawSkillWorkshop,
                 requireSkillWorkshop: openClawSkillWorkshop !== null,
-                autoApply: openClawSkillWorkshop !== null && skillMinerAutoApplyEffective(),
+                // Applying a skill goes through the plugin's operator.admin Workshop
+                // client: a run started by a Gateway client with less than
+                // operator.admin (plur1bus.feature.run, plur1bus.command.run)
+                // still files proposals but applies none.
+                autoApply: openClawSkillWorkshop !== null && skillMinerAutoApplyEffective() && mayUseSkillWorkshopAdmin(commandCtx),
                 autoApplyEvidence: skillMinerAutoApplyEvidence,
                 activateProposal: (proposal) => activateSkillProposal(skillWorkspaceDir, proposal.id, {
                   ...skillActivationDeps(internalAgent, {
@@ -881,6 +905,7 @@ export function createInternalJobBodies(ctx) {
           personaVoiceLlmCfg,
           skillMinerEnabled,
           mergingEnabled,
+          experienceGate,
           callLlm,
           logger: host.logger,
           dreamNarrativeCfg,
