@@ -102,7 +102,6 @@ export function registerChatCommands(ctx) {
     embeddings,
     emitCommandRuntimeHook,
     emotionalPool,
-    experienceGate = null,
     engineMemory,
     experienceGate = null,
     host,
