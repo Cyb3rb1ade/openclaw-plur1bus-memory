@@ -165,6 +165,21 @@ not per search; `reranker.maxDocChars` bounds the cost directly. Configs that
 set `reranker.model: "rerank-v3.5"` keep v3.5. Bench runs name the model
 explicitly (`--rerank-model`); never measure with gateway keys.
 
+## Experience levels (7.26.0)
+
+- `lib/setup/experience-levels.js` maps the four levels (`aware`, `accurate`, `active`, `alive`) to a table of features, decision-model uses, values and jobs (`EXPERIENCE_FEATURES`, `DECISION_USES`, `EXPERIENCE_VALUES`, `JOB_MIN_LEVEL`). A level is an overlay over the single switches, never a write to them.
+- Precedence: `experience.agents.<id>` > `experience.agents.default` > `experience.level` > single switch. Without `experience.level` in the raw config ("unchosen") every gate returns the already derived value unchanged. `global` and `default` are row names, never agent ids.
+- Ceiling: a single switch that is explicitly `false` in the raw config stays off. Protected switches (`GUARDED_SETTING_IDS`), auto-apply, Obsidian write rights, reranker provider and keys, `dreaming.enabled`, `gc` and the confidentiality check never belong to a level. The decision model stays its own choice.
+- No schema default: do not add a default for `experience.*` to `engine/config/engine-config.schema.json`; a default would turn every unchosen install into a chosen one.
+- Gates reach code only through `experienceGate` (`createExperienceGate`: `enabled`, `job`, `state`, `raw`, `invalidate`). Engine code receives it at the agent-aware entry points (capture, commands, hooks) and in job bodies; it never reads `experience.*` itself and never imports the OpenClaw api. A new feature needs a table row, a gate at its entry point and a test per level; a gate without the row (or the row without the gate) is a bug.
+- Live re-read: the gate re-reads the raw config every `ttlMs` (2 s) and the confirmed write path publishes a process-wide overlay (`experience-overlay.js`), so a level change applies without a host reload. A component that decides once at construction (a chunking decider, a scheduled job list) must build without the level and ask the gate per call.
+- Level writes go through one path (`createExperienceMutator`): preview, confirmation, audit entry. The setup profiles `safe` and `recommended` are not levels.
+
+### Command origin (7.26.0)
+
+- `lib/command-origin.js` is the single place for who may run a behaviour-changing `/plur1bus` action: forget, correct, enable/disable, persona accept, skills approve/reject/confirm, mutating Obsidian commands, level and `setup <level>` writes need a turn a person typed. Subagent, background and system turns that reach the router through `Engine.runCommand` are refused. Read-only forms (level overview and help) pass.
+- Skill Workshop actions (approve, reject, confirm; `skill.approve`, `skill.reject`, `skill.retire` in the Control UI) end in the plugin's own `operator.admin` client, so the caller needs `operator.admin` itself. Never let a lesser scope borrow that client. The denial hint names `openclaw devices list` and `openclaw devices approve`.
+
 ### Graph-link managed blocks / semanticDiscovery
 
 - Record notes contain an idempotent managed block (`id="graph-links"`) with wikilinks.
