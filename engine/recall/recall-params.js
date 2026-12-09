@@ -171,6 +171,8 @@ export function autoRecallParams(ctx, {
     keywordFallback,
     // 7.21.2: Herkunftsgewichtung (lib/recall-context.js), nur Auto-Recall.
     contextPolicy,
+    // 7.26.0: Erlebnis-Stufe je Agent (Reranker, Anfrage-Verfeinerung, Recall-Zusaetze).
+    experienceGate: ctx.experienceGate ?? null,
     // Volltext-Arm (lib/recall-lexical-arm.js), Standard aus.
     lexicalArm: lexicalArmOn ? { ...lexicalArmCfg } : null,
     // recall.scopeDisambiguation, Standard an (lib/subject-scope-anchors.js).

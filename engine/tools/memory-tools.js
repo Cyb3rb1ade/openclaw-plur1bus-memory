@@ -144,6 +144,7 @@ export function createMemoryTools(ctx) {
     contextWeightingCfg = null,
     sensitivityStore = null,
   } = ctx;
+  const experienceGate = ctx.experienceGate ?? null;
 
   return (toolCtx) => {
     const memoryCtx = resolveToolMemoryRequestContext(toolCtx, { workspaceAliases: memoryWorkspaceAliases });
@@ -256,7 +257,7 @@ export function createMemoryTools(ctx) {
               rerankerGroupHeader: rerankerCfg.groupHeader,
               summaryMaxWords,
               querySummarizer: makeQuerySummarizer(
-                mergingEnabled ? recallQueryLlmCfg : null,
+                (experienceGate ? experienceGate.enabled(agentId, "merging", mergingEnabled) : mergingEnabled) ? recallQueryLlmCfg : null,
                 host.logger,
                 agentId,
                 { agentId },
@@ -273,6 +274,8 @@ export function createMemoryTools(ctx) {
               agentId,
               memoryCtx,
               queryRefinerEnabled,
+              // 7.26.0: Erlebnis-Stufe wirkt auch auf den manuellen Abruf.
+              experienceGate,
               decisionTrace: trace,
               // 7.21.2: dieselbe Herkunftsgewichtung wie der Auto-Recall, wenn
               // das Werkzeug in einem erkennbaren Chat aufgerufen wird.
@@ -1006,13 +1009,16 @@ export function createMemoryTools(ctx) {
             }
             if (pendingTexts.length === 0 && (backgroundTurn || !params?.note)) return noPending();
 
-            // Respect maxPromotionsPerRun
-            if (schicht15MaxPromotions > 0) {
-              const promoCheck = checkMaxPromotions(toolCtx.workspaceDir, workspaceKey, agentId, schicht15MaxPromotions);
+            // Respect maxPromotionsPerRun. 7.26.0: ab "mitdenkend" 8, solange nicht ausdruecklich gesetzt.
+            const schicht15Limit = experienceGate
+              ? experienceGate.value(agentId, "schicht15.maxPromotionsPerRun", schicht15MaxPromotions)
+              : schicht15MaxPromotions;
+            if (schicht15Limit > 0) {
+              const promoCheck = checkMaxPromotions(toolCtx.workspaceDir, workspaceKey, agentId, schicht15Limit);
               if (!promoCheck.allowed) {
                 return { content: [{ type: "text", text: `KNOWLEDGE.md promotion limit reached (${promoCheck.current}/${promoCheck.max}). Try again later.` }] };
               }
-              const remaining = schicht15MaxPromotions - promoCheck.current;
+              const remaining = schicht15Limit - promoCheck.current;
               if (pendingTexts.length > remaining) {
                 pendingTexts = pendingTexts.slice(0, remaining);
                 host.logger.info(`memory-lancedb-namespaced: knowledge_update truncated to ${remaining} pending memories (maxPromotionsPerRun)`);
