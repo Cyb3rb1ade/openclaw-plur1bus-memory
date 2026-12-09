@@ -736,12 +736,32 @@ Roh speichern, bereinigt einbetten: Neue Erinnerungen (Capture nach dem Turn,
 `memory_store`, Store-Merges) behalten ihren Text wörtlich, der Vektor entsteht
 aus einer bereinigten Kopie. Die Spalte `embeddingTextMode` hält fest, woraus
 der Vektor stammt: `raw` (gespeicherter Text, Bestand), `clean-v1` oder
-`clean-v1-nospeaker`.
+`clean-v1-nospeaker`. Mit `embedding.cleanText.contextual` kommen die Modi
+`clean-v2-contextual[-nospeaker]` und `clean-v2-group-contextual[-nospeaker]`
+dazu (siehe unten).
 
 | Key | Typ | Default | Beschreibung |
 |-----|-----|---------|--------------|
 | `embedding.cleanText.enabled` | `boolean` | `true` | Bereinigt einbetten. `false` bettet wie bisher den gespeicherten Text ein (`raw`). |
 | `embedding.cleanText.stripSpeaker` | `boolean` | `false` | Auch das Rollenpräfix (`User:`/`Assistant:`) und den Sprecher direkt hinter einem Transkript-Umschlag (`Christian:`) weglassen (`clean-v1-nospeaker`). Bleibt aus, bis gemessen ist. |
+| `embedding.cleanText.contextual` | `boolean` | aus (nur bei ausdrücklichem `true`) | Setzt vor den Einbettungstext neuer Erinnerungen einen kurzen Kontextkopf (Gruppentitel, Kopfzeile geteilter Stücke, bis zu zwei vorangehende capture-fähige Nachrichten). Der Kopf wird mit der Zeile gespeichert (`embeddingContextHeader`, Regelversion `embeddingContextVersion`); der gespeicherte Text bleibt wörtlich. Einschalten auf bestehendem Bestand ergibt einen gemischten Index (alte Zeilen ohne Kopf, neue mit), bis neu eingebettet wird. |
+
+Kontextkopf (`embedding.cleanText.contextual`, ab 7.25.3 konsistent): Der Kopf
+geht nur in den Vektor ein, nicht in den Zeilentext und nicht in die
+Graph-Extraktion. Er steht in `embeddingContextHeader` (Version in
+`embeddingContextVersion`, derzeit 1). Das Re-Embedding bei einem Modell- oder
+Anbieterwechsel (Generationswechsel) bettet solche Zeilen mit ihrem gespeicherten
+Kopf ein. Zeilen mit contextual-Etikett ohne gespeicherten Kopf (geschrieben von
+7.24.0 bis 7.25.2) lassen sich nicht rekonstruieren: sie werden beim Re-Embedding
+ohne Kopf eingebettet und auf `clean-v1[-nospeaker]` bzw.
+`clean-v2-group[-nospeaker]` herabgestuft. `scripts/reembed-clean.mjs
+--include-contextual` führt genau diese Herabstufung in place aus; Zeilen mit
+gespeichertem Kopf bleiben dabei unberührt. In Gruppen gilt
+`clean-v2-group-contextual[-nospeaker]`, sodass der erzeugte Gruppenkopf der Zeile
+erkennbar bleibt. Der Kopf enthält nur Text, den der Capture selbst
+aufnehmen würde (kein eingespielter Kontext, keine Host-Hüllen, keine Nachrichten
+anderer Sitzungen, nichts, was die Regeln als persönlich oder vertraulich
+einstufen).
 
 Regelsatz `clean-v1` (lib/embedding-text.js, eingefroren; eine Änderung wird
 `clean-v2`): führender Zeitstempel (`[2026-11-24 09:43]`,

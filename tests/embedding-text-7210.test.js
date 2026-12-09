@@ -201,13 +201,13 @@ describe("Konfiguration und Modus", () => {
     assert.equal(cleanQueryForEmbedding("[User schickte audio: v.ogg (audio/ogg)]", { enabled: true }), "[User schickte audio: v.ogg (audio/ogg)]");
   });
 
-  it("Schema: embedding.cleanText mit enabled, stripSpeaker (ohne Defaults) und contextual (default true seit v7.25.1)", () => {
+  it("Schema: embedding.cleanText mit enabled, stripSpeaker (ohne Defaults) und contextual (ohne Default seit 7.25.3)", () => {
     const cleanText = manifest.configSchema.properties.embedding.properties.cleanText;
     assert.equal(cleanText.additionalProperties, false);
     assert.deepEqual(Object.keys(cleanText.properties).sort(), ["contextual", "enabled", "stripSpeaker"]);
     assert.equal(Object.hasOwn(cleanText.properties.enabled, "default"), false);
     assert.equal(Object.hasOwn(cleanText.properties.stripSpeaker, "default"), false);
-    assert.equal(cleanText.properties.contextual.default, true);
+    assert.equal(Object.hasOwn(cleanText.properties.contextual, "default"), false);
   });
 });
 

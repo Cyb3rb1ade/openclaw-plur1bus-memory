@@ -41,6 +41,12 @@
  *   --base <dir>              LanceDB-Basis (Standard: baseDbPath aus der Plugin-Konfiguration)
  *   --out <dir>               Bericht und Checkpoint (Standard: <base>/../reembed-clean)
  *   --embedding-api-key-env <ENV>  Schlüssel aus dieser Variable (sonst wie das Plugin)
+ *   --include-contextual      7.25.3: auch Zeilen mit contextual-Etikett (clean-v2-*contextual*) prüfen.
+ *                             Mit gespeichertem Kontextkopf (embeddingContextHeader) passen Etikett und
+ *                             Vektor schon, die Zeile bleibt unberührt. Ohne Kopf (geschrieben von 7.24.0
+ *                             bis 7.25.2) lässt er sich nicht rekonstruieren: die Zeile wird ohne Kopf neu
+ *                             eingebettet und auf den Nicht-Kontext-Modus herabgestuft (clean-v1[-nospeaker]
+ *                             bzw. clean-v2-group[-nospeaker]).
  *   --add-column              Spalte embeddingTextMode anlegen, falls sie fehlt (sonst Abbruch)
  *   --no-optimize             nach dem Lauf kein table.optimize()
  *   --allow-running-gateway   nur außerhalb von <openclaw-home> (Kopie)
@@ -82,8 +88,11 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
+  CONTEXTUAL_EMBEDDING_TEXT_MODES,
   cleanTextForEmbedding,
+  embeddingTextForStoredMode,
   embeddingTextModeFor,
+  isContextualEmbeddingMode,
   resolveEmbeddingCleanTextConfig,
 } from "../lib/embedding-text.js";
 import { resolvePromotionDbRoot } from "../lib/promoted-memory-reindex.js";
@@ -152,6 +161,7 @@ export function parseArgs(argv) {
     out: "",
     embeddingApiKeyEnv: "",
     addColumn: false,
+    includeContextual: false,
     optimize: true,
     allowRunningGateway: false,
     json: false,
@@ -200,6 +210,7 @@ export function parseArgs(argv) {
         options.embeddingApiKeyEnv = env; break;
       }
       case "--add-column": options.addColumn = true; break;
+      case "--include-contextual": options.includeContextual = true; break;
       case "--no-optimize": options.optimize = false; break;
       case "--allow-running-gateway": options.allowRunningGateway = true; break;
       case "--json": options.json = true; break;
@@ -254,12 +265,15 @@ function rowFingerprint(row, { withVector = false } = {}) {
  * Plant die Bereinigung für eine Liste von Zeilen (rein, ohne I/O).
  * @param {Array<{id: string, text: string}>} rows
  * @param {{stripSpeaker: boolean}} cleanOpts
- * @returns {{reembed: Array<{id: string, cleaned: string, chars: number}>, modeOnly: string[],
+ * Zeilen mit contextual-Etikett (7.25.3): mit gespeichertem Kontextkopf bleiben
+ * sie unberührt (`contextualKept`), ohne Kopf werden sie ohne Kopf neu
+ * eingebettet und herabgestuft (`mode` im reembed-Eintrag, `contextualDowngraded`).
+ * @returns {{reembed: Array<{id: string, cleaned: string, chars: number, mode?: string}>, modeOnly: string[],
  *   envelopeOnly: string[], invalidId: number, rules: Record<string, number>,
- *   examples: Array<object>, cleanedChars: number}}
+ *   examples: Array<object>, cleanedChars: number, contextualKept: number, contextualDowngraded: number}}
  */
 export function planCleanReembed(rows, cleanOpts) {
-  const plan = { reembed: [], modeOnly: [], envelopeOnly: [], invalidId: 0, rules: {}, examples: [], cleanedChars: 0 };
+  const plan = { reembed: [], modeOnly: [], envelopeOnly: [], invalidId: 0, rules: {}, examples: [], cleanedChars: 0, contextualKept: 0, contextualDowngraded: 0 };
   for (const row of rows) {
     let id;
     try {
@@ -270,6 +284,18 @@ export function planCleanReembed(rows, cleanOpts) {
       continue;
     }
     const text = typeof row.text === "string" ? row.text : "";
+    if (isContextualEmbeddingMode(row.embeddingTextMode)) {
+      const header = typeof row.embeddingContextHeader === "string" ? row.embeddingContextHeader.trim() : "";
+      if (header) {
+        plan.contextualKept += 1;
+      } else {
+        const input = embeddingTextForStoredMode(text, row.embeddingTextMode);
+        plan.contextualDowngraded += 1;
+        plan.reembed.push({ id, cleaned: input.text, chars: input.text.length, mode: input.mode });
+        plan.cleanedChars += input.text.length;
+      }
+      continue;
+    }
     const removed = [];
     const cleaned = cleanTextForEmbedding(text, {
       stripSpeaker: cleanOpts.stripSpeaker === true,
@@ -482,6 +508,14 @@ async function readRowsByIds(table, ids) {
   return table.query().where(`id IN (${list})`).toArray();
 }
 
+/** Zeilen mit contextual-Etikett ohne gespeicherten Kontextkopf (Rest nach dem Lauf). */
+async function countContextualWithoutHeader(table, status, hasHeaderColumn, contextualList) {
+  const parts = [`embeddingTextMode IN (${contextualList})`];
+  if (hasHeaderColumn) parts.push("(embeddingContextHeader = '' OR embeddingContextHeader IS NULL)");
+  if (status === "active") parts.push("status = 'active'");
+  return table.countRows(parts.join(" AND "));
+}
+
 /**
  * Bearbeitet einen Agenten (Probelauf oder Anwendung).
  * @returns {Promise<object>} Bericht
@@ -519,8 +553,13 @@ async function runAgent(agent, ctx) {
 
   const where = [];
   if (options.status === "active") where.push("status = 'active'");
-  if (hasModeColumn) where.push("embeddingTextMode = 'raw'");
+  const contextualList = CONTEXTUAL_EMBEDDING_TEXT_MODES.map((mode) => `'${mode}'`).join(",");
+  const hasHeaderColumn = fieldNames.has("embeddingContextHeader");
+  const includeContextual = options.includeContextual === true && hasModeColumn;
+  if (hasModeColumn) where.push(includeContextual ? `embeddingTextMode IN ('raw',${contextualList})` : "embeddingTextMode = 'raw'");
   const selectCols = ["id", "text"];
+  if (includeContextual) selectCols.push("embeddingTextMode");
+  if (includeContextual && hasHeaderColumn) selectCols.push("embeddingContextHeader");
   let query = table.query().select(selectCols);
   if (where.length) query = query.where(where.join(" AND "));
   const rows = await query.toArray();
@@ -537,6 +576,7 @@ async function runAgent(agent, ctx) {
     modeOnly: plan.modeOnly.length,
     envelopeOnly: plan.envelopeOnly.length,
     invalidId: plan.invalidId,
+    ...(includeContextual ? { contextualKept: plan.contextualKept, contextualDowngraded: plan.contextualDowngraded } : {}),
   };
   report.rules = plan.rules;
   report.estimate = {
@@ -735,8 +775,9 @@ async function runAgent(agent, ctx) {
         if (!vector || vector.length !== tableDims || vector.some((v) => !Number.isFinite(v)) || vector.every((v) => v === 0)) {
           throw new Error(`invalid vector for ${r.id}`);
         }
-        return { id: r.id, vector, embeddingTextMode: textMode };
+        return { id: r.id, vector, embeddingTextMode: r.mode || textMode };
       });
+      const expectedModes = new Map(batch.map((r) => [r.id, r.mode || textMode]));
       // Kosinus alt/neu vor dem Schreiben: Vektoren aus einem fremden Raum
       // (falsches Modell, OPENAI_BASE_URL in der Shell) bei gleicher Dimension
       // liegen um 0. Geprüft wird der Median über alle Blöcke dieses Laufs
@@ -760,7 +801,7 @@ async function runAgent(agent, ctx) {
         const old = beforeRows.get(row.id);
         if (!old) throw new Error(`row ${row.id} appeared during the run`);
         if (rowFingerprint(old) !== rowFingerprint(row)) throw new Error(`row changed beyond vector/embeddingTextMode: ${row.id}`);
-        if (row.embeddingTextMode !== textMode) throw new Error(`mode not set for ${row.id}`);
+        if (row.embeddingTextMode !== expectedModes.get(row.id)) throw new Error(`mode not set for ${row.id}`);
         const newVector = toArray(row.vector);
         if (!newVector || newVector.length !== tableDims) throw new Error(`vector missing after write: ${row.id}`);
       }
@@ -782,7 +823,13 @@ async function runAgent(agent, ctx) {
       rowsAfter,
       nullVectors,
       remainingRaw,
-      expectedRemainingRaw: plan.envelopeOnly.length + plan.invalidId + (plan.reembed.length - limited.length),
+      // Zeilen mit contextual-Etikett (r.mode) waren nie 'raw', außer sie enden dort.
+      expectedRemainingRaw: plan.envelopeOnly.length + plan.invalidId
+        + plan.reembed.slice(limited.length).filter((r) => !r.mode).length
+        + limited.filter((r) => r.mode === "raw").length,
+      ...(includeContextual
+        ? { remainingContextualWithoutHeader: await countContextualWithoutHeader(table, options.status, hasHeaderColumn, contextualList) }
+        : {}),
       cosineOldNew: quantiles(cosines),
       minCosine: options.minCosine,
     };

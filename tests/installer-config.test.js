@@ -142,7 +142,6 @@ describe("installer feature config policy", () => {
       provider: "openai",
       apiKey: "${OPENAI_API_KEY}",
       model: "text-embedding-3-large",
-      cleanText: { contextual: true },
     });
   });
 
