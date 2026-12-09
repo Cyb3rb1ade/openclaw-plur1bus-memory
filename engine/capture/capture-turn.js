@@ -923,12 +923,20 @@ export function createTurnCapture(ctx) {
         // them time out together), and a failed check never drops the item:
         // a missed duplicate is repairable by consolidation, a lost memory is not.
         let dedupUnchecked = 0;
+        // Circuit breaker: after the first timed-out check the store is
+        // considered unresponsive, so the remaining items skip the check
+        // instead of burning one timeout per round on the capture budget.
+        let dedupTripped = false;
         const answeredRows = new Set();
         const sourceRows = new Map();
         const toStore = (await mapWithConcurrency(
           prepared.filter(p => p.ok), DEDUP_CHECK_CONCURRENCY, async (p) => {
+            if (dedupTripped) {
+              dedupUnchecked++;
+              return p;
+            }
+            const sourceId = p.it.sourceMessageId;
             try {
-              const sourceId = p.it.sourceMessageId;
               let duplicates;
               if (sourceId) {
                 if (!sourceRows.has(sourceId)) {
@@ -958,6 +966,9 @@ export function createTurnCapture(ctx) {
               return p;
             } catch (err) {
               if (signal?.aborted) throw err;
+              // A rejected cached lookup must not fail every later item of the same source.
+              if (sourceId) sourceRows.delete(sourceId);
+              if (err?.code === "ETIMEOUT" || err?.name === "TimeoutError") dedupTripped = true;
               host.logger.warn(`memory-lancedb-namespaced: dedup-check failed, storing without duplicate check: ${describeError(err)}`);
               dedupUnchecked++;
               return p;
@@ -967,6 +978,7 @@ export function createTurnCapture(ctx) {
         throwIfCaptureAborted();
 
         skipped = prepared.filter(p => p.ok).length - toStore.length;
+        if (dedupUnchecked > 0 && opts.report) opts.report.dedupUnchecked = dedupUnchecked;
 
         // Phase 3: Writes sequentiell (LanceDB-Versioning erfordert serielle Writes)
         const storedMemoryRows = [];

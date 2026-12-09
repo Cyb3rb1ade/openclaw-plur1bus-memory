@@ -82,6 +82,24 @@ describe("capture dedup check (7.26.1)", () => {
     assert.equal(report.incomplete, undefined);
   });
 
+  it("stops checking after the first timeout (no 11 rounds of timeouts) and reports the unchecked count", async () => {
+    let calls = 0;
+    const { rows, report } = await run(async () => {
+      calls++;
+      await new Promise((r) => setImmediate(r));
+      throw new TimeoutError("MemoryDB.vectorSearchActive", 10000);
+    });
+    assert.ok(rows.length >= 20, `stored ${rows.length}`);
+    assert.ok(calls <= DEDUP_CHECK_CONCURRENCY, `checks after breaker: ${calls}`);
+    assert.equal(report.dedupUnchecked, rows.length);
+  });
+
+  it("keeps checking after non-timeout errors", async () => {
+    let calls = 0;
+    const { rows } = await run(async () => { calls++; throw new Error("boom"); }, 3);
+    assert.equal(calls, rows.length);
+  });
+
   it("still drops real duplicates when the lookup works", async () => {
     const { rows } = await run(async () => [{ entry: { id: "x", text: "dup" }, score: 0.99 }], 5);
     assert.equal(rows.length, 0);
