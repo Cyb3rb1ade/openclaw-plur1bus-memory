@@ -273,7 +273,6 @@ test("Engine-style routing: a subagent or missing AgentContext cannot run any be
   const { createStubHost } = await import("../lib/host-services.js");
   const { internalsOf } = await import("../engine/internals.js");
   const tmpRoot = makeTempDir("origin-726-engine-");
-  t.after(() => rmSync(tmpRoot, { recursive: true, force: true }));
   const workspaceDir = join(tmpRoot, "workspace");
   mkdirSync(workspaceDir, { recursive: true });
   const host = createStubHost({
@@ -291,7 +290,11 @@ test("Engine-style routing: a subagent or missing AgentContext cannot run any be
     merging: { enabled: false }, dreaming: { enabled: false }, skillMiner: { enabled: false },
     temporalContext: { enabled: false }, conversationReactivationRecall: { enabled: false },
   });
-  t.after(() => engine.close({ budgetMs: 5_000 }));
+  // close the engine first, then remove the directory it lives in
+  t.after(async () => {
+    await engine.close({ budgetMs: 5_000 });
+    rmSync(tmpRoot, { recursive: true, force: true });
+  });
   const { registerChatCommands } = await import("../adapter/openclaw/register-commands.js");
   const { applyEpistemicStatusToLanceDb } = await import("../engine/store/memory-db.js");
   const { CORRECTION_PREVIEW_CHARS } = await import("../engine/runtime/constants.js");
@@ -322,6 +325,7 @@ test("Engine-style routing: a subagent or missing AgentContext cannot run any be
     "curation resolve x", "curation apply-conflict x", "curation drop-injected x", "curation confirm x",
     "reminder delete x", "reminders cancel x", "forget something", "correct a zu b", "enable x", "disable x", "setup",
     "memory prune", "behavior promote x", "skills approve x", "skills reject x", "skills confirm x",
+    "workspace disable rev1", "workspace enable rev1", "obsidian review apply", "obsidian init workspaces",
   ];
   const agents = [undefined, { origin: "subagent", background: false }, { origin: "user", background: true }, { origin: "system", background: true }];
   for (const agent of agents) {

@@ -20,7 +20,7 @@ import { INTERNAL_JOB_NAMES } from "../jobs/job-specs.js";
 import { withLlmCallContext } from "../../lib/llm-result-cache.js";
 import { isLlmRouteAvailable } from "../../lib/llm-router.js";
 import { buildNeoDoctorReport, migrateNeoWorkspaces, transitionRecordStatus } from "../../lib/neo-arch.js";
-import { resolveCommandVaultPath } from "../../lib/obsidian-control-room.js";
+import { isObsidianCommandDestructive, resolveCommandVaultPath } from "../../lib/obsidian-control-room.js";
 import { describeOwnedVaultConfirmation, isOwnedVaultConfirmed } from "../../lib/obsidian-vault-authority.js";
 import { runOverlayAuditCommand } from "../../lib/overlay-commands.js";
 import { cancelReminder, findReminderRows, isActiveReminder, listReminders } from "../../lib/reminder-store.js";
@@ -232,6 +232,18 @@ export function createPlur1busCommandRunner(ctx) {
     if (reviewKind && experienceGate && !experienceGate.enabled(commandCtx?.agentId || "default", reviewKind, true)) {
       const cronRun = commandCtx?.channel === "cron" || commandCtx?.origin === "cron";
       return { text: cronRun ? "NO_REPLY" : t("plur1bus.experience.feature_off", resolveDenialLocale(commandCtx)) };
+    }
+
+    // workspace enable|disable and the mutating Obsidian commands return before the
+    // general origin gate below; they need the same person-typed turn.
+    if (actionKey === "workspace" && requiresHumanTurn(actionKey, sub.toLowerCase(), tokens) && !isHumanTurn(agentContext)) {
+      return { text: t("plur1bus.security.origin_not_user", resolveDenialLocale(commandCtx)) };
+    }
+    if ((actionKey === "obsidian" || obsidianActionNames.has(actionKey))
+      && !isHumanTurn(agentContext)
+      && agentContext.origin !== "cron"
+      && isObsidianCommandDestructive(actionKey === "obsidian" ? tokens.slice(1) : tokens)) {
+      return { text: t("plur1bus.security.origin_not_user", resolveDenialLocale(commandCtx)) };
     }
 
     if (actionKey === "workspace") {
