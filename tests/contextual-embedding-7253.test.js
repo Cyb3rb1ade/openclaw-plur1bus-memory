@@ -42,6 +42,11 @@ describe("embeddingTextForStoredMode mit Kontextkopf", () => {
     // Altzeile: contextual-Etikett, aber Text trägt den Gruppenkopf.
     assert.equal(et.embeddingTextForStoredMode(text, "clean-v2-contextual").mode, "clean-v2-group");
   });
+  it("mit Kopf entscheidet nur das Etikett über den Gruppenmodus (kein Präfix-Raten)", () => {
+    const text = "Ada in „Build team“: Ähm, der Release kommt";
+    const r = et.embeddingTextForStoredMode(text, "clean-v2-contextual", { contextHeader: HEADER });
+    assert.equal(r.mode, "clean-v2-contextual");
+  });
   it("applyContextualEmbeddingHeader macht aus Gruppen-Basis einen Gruppen-Kontextmodus", () => {
     const base = et.prepareEmbeddingText("Ada in „Build team“: Der Release kommt", { enabled: true, stripSpeaker: false }, true);
     assert.equal(base.mode, "clean-v2-group");

@@ -942,7 +942,11 @@ export function createEngine(host, config, testOptions = {}) {
   const embeddingCleanTextCfg = resolveEmbeddingCleanTextConfig(cfg.embedding?.cleanText);
   {
     const contextualNotice = contextualEmbeddingStartupNotice(embeddingCleanTextCfg, cfg);
-    if (contextualNotice) host.logger.warn(`memory-lancedb-namespaced: ${contextualNotice}`);
+    // Einmal pro Prozess (Hot-Reload erzeugt weitere Engines), nur ein Hinweis.
+    if (contextualNotice && !globalThis.__plur1busContextualNoticeLogged) {
+      globalThis.__plur1busContextualNoticeLogged = true;
+      host.logger.info?.(`memory-lancedb-namespaced: ${contextualNotice}`);
+    }
   }
   const neoFormatOptions = (idempotencyKey) => ({
     idempotencyKey: idempotencyKey || undefined,

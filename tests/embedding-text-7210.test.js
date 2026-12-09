@@ -257,7 +257,7 @@ describe("Verdrahtung in engine/", () => {
   it("Spalte embeddingTextMode: valueSql 'raw', Bootstrap-Zeile, Default im Schreibpfad", () => {
     assert.match(source, /\{ name: 'embeddingTextMode', valueSql: "'raw'" \}/);
     // 7.21.2: weitere Spalten (sensitivity …) dürfen folgen.
-    assert.match(source, /sessionKey: "",\n\s*embeddingTextMode: "raw",\n(?:\s*\w+: "[^"\n]*",\n)*\s*\},\n\s*\]\), "MemoryDB\.createTable"/);
+    assert.match(source, /sessionKey: "",\n\s*embeddingTextMode: "raw",\n(?:\s*\w+: (?:"[^"\n]*"|\d+),\n)*\s*\},\n\s*\]\), "MemoryDB\.createTable"/);
     assert.match(source, /if \(normalized\.embeddingTextMode == null \|\| normalized\.embeddingTextMode === ""\) normalized\.embeddingTextMode = "raw";/);
   });
 
