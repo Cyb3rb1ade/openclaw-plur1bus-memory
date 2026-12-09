@@ -46,6 +46,22 @@ describe("Neo worker leases across module copies (7.25.4)", () => {
     assert.equal(leaseB.runtime.isClosed(), true, "the last lease in the process closes it");
   });
 
+  it("gateway_stop of one registration (facade close) gives up only its own lease", async () => {
+    const copyA = await loadCopy("a6");
+    const copyB = await loadCopy("b6");
+    const leaseA = copyA.acquireSharedNeoWorkerRuntime();
+    const leaseB = copyB.acquireSharedNeoWorkerRuntime();
+    const shared = leaseB.runtime;
+    await leaseA.healingRuntime.close(); // retiring registration's gateway_stop
+    assert.equal(shared.isClosed(), false, "B's runtime stays open");
+    assert.equal(leaseB.healingRuntime.warmUp(), true);
+    await leaseA.release(); // engine close afterwards: idempotent
+    assert.equal(shared.isClosed(), false);
+    await leaseB.healingRuntime.close(); // the last holder stops
+    assert.equal(shared.isClosed(), true, "the last lease closes the shared runtime");
+    assert.equal(leaseB.healingRuntime.warmUp(), false, "a released lease never heals during shutdown");
+  });
+
   it("warm-up after a double registration is done", async () => {
     const copyA = await loadCopy("a2");
     const copyB = await loadCopy("b2");
