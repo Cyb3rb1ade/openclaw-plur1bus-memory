@@ -6,7 +6,8 @@ import pytest
 
 from plur1bus_hermes.namespaces import ScopeBinding
 from plur1bus_hermes.provider import Plur1busMemoryProvider
-from plur1bus_hermes.runtime import Plur1busRuntime
+from plur1bus_hermes.runtime import Plur1busRuntime, RerankerBackend
+from plur1bus_hermes.recall_origins import query_matched_excerpt
 
 
 @pytest.fixture
@@ -66,3 +67,12 @@ def test_memory_expand_neighbors_are_scoped_live_and_chronological(runtime):
     lancedb.connect(str(runtime._writer_route.path)).create_table("memories", records)
     result = runtime.expand_memory(anchor["id"], session_id=source["sessionId"], mode="neighbors")
     assert [entry["text"] for entry in result["neighbors"]] == ["message 2", "message 3"]
+
+
+def test_excerpt_keeps_a_late_hit_and_its_value_within_the_reranker_limit():
+    sentence = "The calibration code was confirmed. Its value is 49152 🙂."
+    text = "Routine checks all passed. " * 120 + sentence
+    result = query_matched_excerpt(text, "calibration", 400)
+    assert result == "… " + sentence
+    assert query_matched_excerpt("Calibration passed. " + text, "calibration", 400) is None
+    assert RerankerBackend._rerank_document({"content": text}, "calibration", {"maxDocChars": 70}) == result

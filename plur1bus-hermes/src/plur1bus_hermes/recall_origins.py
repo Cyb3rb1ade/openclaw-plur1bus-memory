@@ -5,6 +5,7 @@ import re
 
 from .valid_time import has_disjoint_validity_windows, normalize_timestamp
 from .validation import ValidationError, safe_memory_id
+from .query_refinement import fallback_keywords
 
 
 _RELATIVE_TIME_NOTE = (
@@ -198,6 +199,51 @@ def chronological_display_order(rows: list[dict]) -> list[int]:
         ) else (rank,)
         groups.setdefault(key, []).append((observed, rank))
     return [rank for bucket in groups.values() for _, rank in sorted(bucket)]
+
+
+_SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+|\n\s*\n")
+_WORD = re.compile(r"[^\W_]+")
+
+
+def query_matched_excerpt(text: str, query: str, max_chars: int) -> str | None:
+    """Prefer a bounded, source-exact passage when the opening misses useful terms."""
+    if max_chars < 24 or len(text) <= max_chars:
+        return None
+    terms = set(fallback_keywords(query))
+    if not terms:
+        return None
+
+    def matches(value: str) -> set[str]:
+        return terms.intersection(_WORD.findall(value.lower()))
+
+    prefix_matches = matches(text[:max_chars])
+    start = 0
+    spans = []
+    for boundary in _SENTENCE_BREAK.finditer(text):
+        spans.append((start, boundary.start()))
+        start = boundary.end()
+    spans.append((start, len(text)))
+    best = None
+    best_count = len(prefix_matches)
+    for index, (start, end) in enumerate(spans):
+        lead = "… " if start else ""
+        tail = " …" if end < len(text) else ""
+        if end - start + len(lead) + len(tail) > max_chars:
+            continue
+        covered = matches(text[start:end])
+        if len(covered) <= best_count or not covered - prefix_matches:
+            continue
+        best, best_count = index, len(covered)
+    if best is None:
+        return None
+    start, end = spans[best]
+    lead = "… " if start else ""
+    # Prefer the following sentence, which often holds the answer or value.
+    for _, following_end in spans[best + 1:]:
+        if following_end - start + len(lead) + (2 if following_end < len(text) else 0) > max_chars:
+            break
+        end = following_end
+    return lead + text[start:end] + (" …" if end < len(text) else "")
 
 
 def recall_text(row, position, full_text=False):

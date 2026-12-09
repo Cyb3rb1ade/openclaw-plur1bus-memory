@@ -44,7 +44,7 @@ from .inject_budget import apply_global_inject_budget, trim_memory_items
 from .recall_origins import (
     CHRONOLOGICAL_SCOPE_NOTE, VOLATILE_STATE_NOTE, annotate_volatile_state,
     chronological_display_order, created_at_label, merge_turn_parts, prefer_whole_rows,
-    recall_text, relative_time_note,
+    query_matched_excerpt, recall_text, relative_time_note,
 )
 from .recall_quality import apply_stale_assistant_weighting
 from .llm_cache import LlmResultCache
@@ -563,7 +563,7 @@ class RerankerBackend:
                                          trust_remote_code=False, revision=config.get("revision"),
                                          local_files_only=config.get("localFilesOnly") is True)
                 self._models[model_key] = model
-        pairs = [(query, str(row.get("content", ""))) for row in rows]
+        pairs = [(query, self._rerank_document(row, query, config)) for row in rows]
         with _TORCH_INFERENCE_LOCK:
             scores = model.predict(pairs)
         ranked = [dict(row, rerankScore=float(score)) for row, score in zip(rows, scores, strict=True)]
@@ -583,25 +583,30 @@ class RerankerBackend:
         scores: list[float] = []
         for start in range(0, len(rows), 8):
             batch = rows[start:start + 8]
-            scores.extend(model.score_many([(query, str(row.get("content", ""))) for row in batch]))
+            scores.extend(model.score_many([(query, self._rerank_document(row, query, config)) for row in batch]))
         if len(scores) != len(rows):
             raise RuntimeError("BGE ONNX reranker returned an incomplete ranking")
         return sorted([dict(row, rerankScore=score) for row, score in zip(rows, scores, strict=True)],
                       key=lambda row: row["rerankScore"], reverse=True)
+
+    @staticmethod
+    def _rerank_document(row, query, config):
+        cap = config.get("maxDocChars", 1400)
+        cap = min(cap, 1400) if type(cap) is int and cap > 0 else 1400
+        text = str(row.get("content") or "")
+        return query_matched_excerpt(text, query, cap) or text[:cap]
 
     def _rerank_cohere(self, config: dict[str, Any], query: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         name = str(config.get("apiKeyEnv") or "PLUR1BUS_RERANKER_API_KEY")
         key = profile_secret(name, self._credential_home)
         if not key:
             raise RuntimeError("Cohere reranking API key is not configured")
-        cap = config.get("maxDocChars", 1400)
-        cap = min(100_000, cap) if type(cap) is int and cap > 0 else 1400
         request = urllib.request.Request(
             "https://api.cohere.com/v2/rerank",
             data=json.dumps({
                 "model": config.get("model") or "rerank-v5.0-fast",
                 "query": query,
-                "documents": [str(row.get("content") or "")[:cap] for row in rows],
+                "documents": [self._rerank_document(row, query, config) for row in rows],
                 "top_n": len(rows),
             }).encode("utf-8"),
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
@@ -628,7 +633,7 @@ class RerankerBackend:
     def _rerank_omlx(self, config: dict[str, Any], query: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Rank candidate cards through oMLX's Cohere/Jina-compatible endpoint."""
         settings = _omlx_config(config)
-        documents = [str(row.get("content", "")) for row in rows]
+        documents = [self._rerank_document(row, query, config) for row in rows]
         payload = _request_json(
             f"{settings['baseUrl'].rstrip('/')}/rerank",
             {
@@ -1681,7 +1686,13 @@ class Plur1busRuntime:
         for position, row in enumerate(rows):
             if not row.get("content"):
                 continue
-            text, annotated = annotate_volatile_state(recall_text(row, position, full_text), row, now_ms,
+            excerpt = (
+                query_matched_excerpt(str(row["content"]), semantic_query, 400)
+                if automatic and not full_text and position >= 3 and row.get("type") != "dream"
+                and row.get("memoryClass") != "dream" and row.get("category") != "canonical" else None
+            )
+            preview = excerpt + " [excerpt]" if excerpt else recall_text(row, position, full_text)
+            text, annotated = annotate_volatile_state(preview, row, now_ms,
                                                      recall_config.get("volatileStateAnnotation"))
             has_volatile_state |= annotated
             reference = ""
