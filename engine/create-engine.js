@@ -1025,6 +1025,10 @@ export function createEngine(host, config, testOptions = {}) {
   const classifyHostIncognitoSession = createHostIncognitoSessionClassifier({ logger: host.logger, importRouting: host.routing });
   const needsTurnRoutes = autoRecall || neoEnabled || schicht15Enabled || gcEnabled;
   const turnRouteState = needsTurnRoutes ? { initPromise: null, registry: null } : null;
+  // 7.26.0: the registry is shared by every registration in the process, this
+  // registration only owns the tickets it observed or claimed (see
+  // createMemoryTurnRouteRegistry). The token is unique per createEngine().
+  const turnRouteOwner = Symbol("plur1bus.turnRouteOwner");
   const getMemoryTurnRoutes = needsTurnRoutes ? async () => {
     if (turnRouteState.registry) return turnRouteState.registry;
     if (!turnRouteState.initPromise) {
@@ -1032,7 +1036,10 @@ export function createEngine(host, config, testOptions = {}) {
         try {
           const routingCapability = await hostRoutingLoader();
           // 7.12.36: prozessweit geteilt — siehe lib/process-singleton.js.
-          turnRouteState.registry = getSharedMemoryTurnRouteRegistry({ routingCapability, logger: host.logger });
+          const sharedTurnRoutes = getSharedMemoryTurnRouteRegistry({ routingCapability, logger: host.logger });
+          turnRouteState.registry = typeof sharedTurnRoutes.forOwner === "function"
+            ? sharedTurnRoutes.forOwner(turnRouteOwner)
+            : sharedTurnRoutes;
           return turnRouteState.registry;
         } catch (error) {
           host.logger.warn(`memory-lancedb-namespaced: turn route registry unavailable: ${describeError(error)}`);
@@ -1042,10 +1049,20 @@ export function createEngine(host, config, testOptions = {}) {
     }
     return turnRouteState.initPromise;
   } : null;
-  const clearInitializedTurnRoutes = needsTurnRoutes ? async () => {
+  // Process-wide reset: only for a policy change, which invalidates every
+  // route in the process on purpose.
+  const invalidateAllTurnRoutes = needsTurnRoutes ? async () => {
     if (!turnRouteState.initPromise) return;
     const turnRoutes = await turnRouteState.initPromise;
     turnRoutes?.clear();
+  } : null;
+  // Close path: give up this registration's tickets only. A retiring
+  // registration (host double registration, hot reload, per-run instances)
+  // must not drop the routes of the registration that keeps serving turns.
+  const clearInitializedTurnRoutes = needsTurnRoutes ? async () => {
+    if (!turnRouteState.initPromise) return;
+    const turnRoutes = await turnRouteState.initPromise;
+    if (typeof turnRoutes?.release === "function") turnRoutes.release();
   } : null;
   const workspacePolicyStore = createWorkspacePolicyStore({
     stateRoot: baseDbPath,
@@ -1055,7 +1072,7 @@ export function createEngine(host, config, testOptions = {}) {
     store: workspacePolicyStore,
     maintenanceGate: memoryMaintenanceGate,
     invalidate: async () => {
-      await clearInitializedTurnRoutes?.();
+      await invalidateAllTurnRoutes?.();
     },
   });
   const automaticWorkspacePolicyDecision = (event = {}, ctx = {}) => {
@@ -2179,7 +2196,14 @@ export function createEngine(host, config, testOptions = {}) {
     host.logger.info(`memory-lancedb-namespaced: reranker enabled (${rerankerCfg.provider}${experimental}, model: ${modelName})`);
   }
 
-  host.logger.info(`memory-lancedb-namespaced: registered (baseDbPath: ${baseDbPath})`);
+  // 7.26.0: name the host's registration mode (full, tool-discovery, discovery,
+  // setup-runtime, ...). OpenClaw 2026.12 registers the plugin more than once
+  // per start; without the mode the log cannot tell a live registration from a
+  // request-scoped one.
+  const registeredMode = typeof capabilities.registrationMode === "string" && capabilities.registrationMode
+    ? `, mode: ${capabilities.registrationMode.slice(0, 40)}`
+    : "";
+  host.logger.info(`memory-lancedb-namespaced: registered (baseDbPath: ${baseDbPath}${registeredMode})`);
 
   function resolveStoreScopeAccess(memoryCtx, rawScope) {
     const scope = MEMORY_SCOPES.includes(rawScope) ? rawScope : "agent-private";
