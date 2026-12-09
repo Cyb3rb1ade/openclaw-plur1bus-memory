@@ -2052,7 +2052,7 @@ export function renderSkillsView(doc, ctx) {
         const actions = [];
         // Approve and withdraw change the agent's active instructions: they run
         // as operator.admin (plur1bus.control.adminAction). Without it they stay
-        // visible but locked, with the admin hint; declining needs only write.
+        // visible but locked, with the admin hint; declining a Workshop-bound one needs admin too.
         const adminLocked = !canAdminAll;
         let adminHint = null;
         if (canWriteAll && available) {
@@ -2073,7 +2073,7 @@ export function renderSkillsView(doc, ctx) {
           }
           if (st === "pending_review") {
             actions.push(el(doc, "button", {
-              type: "button", className: "pb-btn pb-btn-sm pb-btn-danger", disabled: busy, text: t("skillsDecline"),
+              type: "button", className: "pb-btn pb-btn-sm pb-btn-danger", disabled: busy || (adminLocked && Boolean(proposal.bound)), text: t("skillsDecline"),
               onClick: () => confirmAction({
                 title: t("skillsConfirmDeclineTitle"),
                 body: t("skillsConfirmDeclineBody", { name: proposal.title || proposal.skillName, agent: agentId }),

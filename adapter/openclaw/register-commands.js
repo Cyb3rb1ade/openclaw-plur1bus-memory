@@ -631,9 +631,13 @@ export function registerChatCommands(ctx) {
               memoryCtx,
             }));
           }),
-          rejectSkill: ({ agentId, proposalId }) => dashboardSkillAction(agentId, proposalId, ({ ledgerDir, proposal }) => {
+          rejectSkill: ({ agentId, proposalId, access }) => dashboardSkillAction(agentId, proposalId, ({ ledgerDir, proposal }) => {
             if (!proposal) return { ok: false, reason: "not_found" };
             if (proposal.status !== "pending_review") return { ok: false, reason: "not_pending" };
+            // The Workshop reject runs on the plugin's operator.admin client:
+            // a write-tier caller may only decline a proposal that never had a
+            // Workshop draft (ledger-only).
+            if (proposal.openClawWorkshop?.proposalId && access !== "admin") return { ok: false, reason: "admin_required" };
             return proposal.openClawWorkshop?.proposalId
               ? rejectSkillProposalWithWorkshop(ledgerDir, proposalId, { agentId, logger: host.logger, skillWorkshop: openClawSkillWorkshop })
               : rejectSkillProposal(ledgerDir, proposalId);

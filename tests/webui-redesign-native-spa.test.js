@@ -987,7 +987,8 @@ describe("Native Control UI SPA views, write gating, RPCs & 2026 UX", () => {
     const { doc } = createFakeDom();
     const container = doc.createElement("div");
     doc.body.appendChild(container);
-    const mock = createMockHost();
+    // 7.26.0: declining a Workshop-bound proposal runs on the plugin's admin client, so it needs operator.admin.
+    const mock = createMockHost({ canAdmin: true });
     const handle = mountPlur1busApp(container, { host: mock.host, props: { tab: "skills" } });
     await flushMicrotasks();
 
@@ -1034,7 +1035,7 @@ describe("Native Control UI SPA views, write gating, RPCs & 2026 UX", () => {
       assert.ok(noAdmin.container.querySelector('[data-admin-required="true"]'), "admin hint shown");
       assert.equal(noAdmin.mock.rpcCalls.some((c) => /^skill\.(approve|retire)$/.test(c.params?.action)), false);
       const decline = noAdmin.container.querySelectorAll("button").find((b) => b.textContent === "Decline");
-      assert.ok(decline && !decline.disabled, "decline stays available with write");
+      assert.ok(decline && decline.disabled, "declining a Workshop-bound proposal is locked without admin (7.26.0)");
     } finally { noAdmin.handle.dispose(); }
     const admin = await run(true);
     try {

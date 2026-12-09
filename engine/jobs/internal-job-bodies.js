@@ -36,6 +36,7 @@ import { drainPostTurnWork } from "../../lib/post-turn-queue.js";
 import { createPostTurnWorkers } from "../capture/post-turn-work.js";
 import { ensureSharedPoolFtsIndexes, lexicalArmWantsIndex, recallArmsWantScalarIndexes } from "../../lib/fts-index-maintenance.js";
 import { readReplyOutcomeLog } from "../../lib/reply-outcome-tracking.js";
+import { mayUseSkillWorkshopAdmin } from "../../lib/command-origin.js";
 import { activateSkillProposal } from "../../lib/telegram-commands/skill-commands.js";
 import { describeError, shortHash, summarizeJobResultForLog, summarizeAfterthoughtResultForLog, summarizePersonaResultForLog, summarizeReminderResultForLog } from "../../lib/log-redact.js";
 import { withTimeout } from "../../lib/with-timeout.js";
@@ -533,7 +534,11 @@ export function createInternalJobBodies(ctx) {
                 workspaceKey: skillAclPartition.workspaceIdentity,
                 skillWorkshop: openClawSkillWorkshop,
                 requireSkillWorkshop: openClawSkillWorkshop !== null,
-                autoApply: openClawSkillWorkshop !== null && skillMinerAutoApplyEffective(),
+                // Applying a skill goes through the plugin's operator.admin Workshop
+                // client: a run started by a Gateway client with less than
+                // operator.admin (plur1bus.feature.run, plur1bus.command.run)
+                // still files proposals but applies none.
+                autoApply: openClawSkillWorkshop !== null && skillMinerAutoApplyEffective() && mayUseSkillWorkshopAdmin(commandCtx),
                 autoApplyEvidence: skillMinerAutoApplyEvidence,
                 activateProposal: (proposal) => activateSkillProposal(skillWorkspaceDir, proposal.id, {
                   ...skillActivationDeps(internalAgent, {

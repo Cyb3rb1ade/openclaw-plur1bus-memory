@@ -132,12 +132,13 @@ describe("7.12.48: mined skills panel", () => {
     assert.match(body, /Benefit<\/span> Fewer missed lows/);
   });
 
-  it("offers only decline as a form; approve and withdraw carry the admin hint (7.25.4)", async () => {
+  it("offers decline as a form only for the unbound proposal; approve, withdraw and a bound decline carry the admin hint (7.25.4, 7.26.0)", async () => {
     const body = await render("all");
     assert.equal((body.match(/name="action" value="skill\.approve"/g) || []).length, 0);
     assert.equal((body.match(/name="action" value="skill\.retire"/g) || []).length, 0);
-    assert.equal((body.match(/name="action" value="skill\.reject"/g) || []).length, 2);
-    assert.match(body, new RegExp(`name="proposal" value="${ID}"`));
+    assert.equal((body.match(/name="action" value="skill\.reject"/g) || []).length, 1);
+    assert.match(body, new RegExp(`name="proposal" value="${ID2}"`));
+    assert.ok(!new RegExp(`name="proposal" value="${ID}"`).test(body), "the bound proposal gets no form");
     assert.match(body, /can only be declined/);
     assert.match(body, /Needs operator\.admin/);
     assert.match(body, /Braucht operator\.admin/);
@@ -190,7 +191,7 @@ describe("7.12.48: skill write actions", () => {
     assert.equal((await applyControlUiWriteAction({ action: "skill.reject", form: form(pairs), mode: "all", deps })).code, "skill_rejected");
     assert.equal((await applyControlUiWriteAction({ action: "skill.retire", form: form(pairs), mode: "all", access: "admin", deps })).code, "skill_retired");
     assert.deepEqual(calls.map(([name]) => name), ["approve", "reject", "retire"]);
-    assert.deepEqual(calls[0][1], { agentId: "bernhardine", proposalId: ID });
+    assert.deepEqual(calls[0][1], { agentId: "bernhardine", proposalId: ID, access: "admin" });
   });
 
   it("maps declined outcomes to readable codes", async () => {
@@ -201,6 +202,7 @@ describe("7.12.48: skill write actions", () => {
     assert.equal(await run({ ok: false, reason: "unbound" }), "skill_unbound");
     assert.equal(await run({ ok: false, reason: "workshop_not_pending" }), "skill_not_pending");
     assert.equal(await run({ ok: false, reason: "workshop_apply_failed" }), "skill_failed");
+    assert.equal(await run({ ok: false, reason: "admin_required" }), "denied_admin");
     const missing = await applyControlUiWriteAction({ action: "skill.retire", form: form({ agent: "main", proposal: ID }), mode: "all", access: "admin", deps: { logger: deps.logger } });
     assert.equal(missing.code, "denied_action");
   });

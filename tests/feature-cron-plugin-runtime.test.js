@@ -173,6 +173,7 @@ describe("PLUR1BUS feature-cron plugin runtime", () => {
       channel: "cron",
       origin: "cron",
       source: "cron",
+      gatewayClientScopes: [],
       sessionKey: "agent:agent-a:cron:plur1bus-gc-run",
       config: { lab: true },
     });
