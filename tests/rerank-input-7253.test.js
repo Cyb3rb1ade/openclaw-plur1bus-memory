@@ -124,6 +124,69 @@ describe("adaptiveWidth bounds the reranker input", () => {
     assert.ok(!lg.lines.some((l) => /falling back to relevance order/.test(l)));
   });
 
+  it("on + steep curve + autoRecallPolicy: the tail is still reranked (policy may drop echoes after the rerank)", async () => {
+    const calls = [];
+    await runRecallPipeline(opts(rows30(), scoringReranker(steep, calls), {
+      adaptiveWidth: { mode: "on" }, autoRecallPolicy: { query: "unrelated words" },
+    }));
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].length, 10);
+  });
+
+  it("on + flat curve: tail without provider scores is appended, not interleaved by positional scores", async () => {
+    const calls = [];
+    const mixed = {
+      async rerank(_q, docs) {
+        calls.push(docs.slice());
+        if (calls.length === 1) {
+          return docs.map((doc, index) => ({ index, relevance_score: flat(Number(/^topic(\d+)/.exec(doc)[1])) }));
+        }
+        return docs.map((_, index) => ({ index }));
+      },
+    };
+    const out = await runRecallPipeline(opts(rows30(), mixed, { adaptiveWidth: { mode: "on" } }));
+    assert.equal(calls.length, 2);
+    const nums = out.memories.map((m) => Number(m.entry.id.slice(-12)));
+    assert.ok(nums.length > 20, `memories ${nums.length}`);
+    const firstTail = nums.findIndex((n) => n > 20);
+    assert.ok(firstTail === -1 || firstTail >= 20, `tail interleaved at ${firstTail}: ${nums.join(",")}`);
+  });
+
+  it("on + flat curve: the second call is skipped when the first used over half of the timeout budget", async () => {
+    const calls = [];
+    const lg = logger();
+    const slow = {
+      async rerank(_q, docs) {
+        calls.push(docs.slice());
+        await new Promise((r) => setTimeout(r, 120));
+        return docs.map((doc, index) => ({ index, relevance_score: flat(Number(/^topic(\d+)/.exec(doc)[1])) }));
+      },
+    };
+    await runRecallPipeline(opts(rows30(), slow, { adaptiveWidth: { mode: "on" }, rerankerTimeoutMs: 200, logger: lg }));
+    assert.equal(calls.length, 1);
+    assert.ok(lg.lines.some((l) => /rerank input .*tail=skipped:timeout-budget/.test(l)), lg.lines.join("\n"));
+  });
+
+  it("a failing first call is still reported (failed=true)", async () => {
+    const calls = [];
+    const lg = logger();
+    const trace = createRecallDecisionTrace({ query: "q" });
+    await runRecallPipeline(opts(rows30(), scoringReranker(flat, calls, { failCall: 0 }), {
+      adaptiveWidth: { mode: "on" }, logger: lg, decisionTrace: trace,
+    }));
+    const lines = lg.lines.filter((l) => /recall-pipeline: rerank input/.test(l));
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /failed=true/);
+    assert.match(lines[0], /documents=20/);
+    assert.ok(trace.guards.some((g) => g.name === "rerank-input"));
+  });
+
+  it("a failing tail call is reported as tail=failed with calls=2", async () => {
+    const lg = logger();
+    await runRecallPipeline(opts(rows30(), scoringReranker(flat, [], { failCall: 1 }), { adaptiveWidth: { mode: "on" }, logger: lg }));
+    assert.ok(lg.lines.some((l) => /rerank input .*calls=2 tail=failed/.test(l)), lg.lines.join("\n"));
+  });
+
   for (const mode of ["off", "shadow"]) {
     it(`${mode}: one call with rerankCap documents, same memories as without config`, async () => {
       const callsBase = [];
@@ -183,6 +246,16 @@ describe("excerpt length follows the provider's effective document limit", () =>
     const chained = new ChainedRerankerProvider(cohere, null, null);
     assert.equal(chained.docCharLimit("kurz"), 900);
     assert.equal(new ChainedRerankerProvider({ id: "p", rerank: async () => [] }, null, null).docCharLimit("x"), 0);
+  });
+});
+
+describe("provider limit at or above the excerpt cap changes nothing", () => {
+  it("documents are identical with a limit-free and a 2000-char provider", async () => {
+    const a = []; const b = [];
+    const rows = Array.from({ length: 30 }, (_, i) => makeRow(i + 1, `${TOPICS[i]} ${"lorem ipsum dolor ".repeat(150)}`, { summary: TOPICS[i] }));
+    await runRecallPipeline(opts(rows, scoringReranker(flat, a)));
+    await runRecallPipeline(opts(rows, scoringReranker(flat, b, { extra: { docCharLimit: () => 2000 } })));
+    assert.deepEqual(a, b);
   });
 });
 
