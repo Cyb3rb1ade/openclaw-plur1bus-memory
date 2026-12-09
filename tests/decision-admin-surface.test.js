@@ -389,7 +389,7 @@ test("uses that do not follow the decision client yet are shown as a preview", a
   assert.match(renderDecisionLine(controller.snapshot().decision, "en"), /chunking \(preview: /);
   const { controller: other, writer } = makeController({ reminders: {} });
   await other.applyAdmin({ operation: "provider", provider: "off" }, writer);
-  assert.equal(other.snapshot().decision.uses.reminder.live, false, "decisionModel is not read by the reminder detection yet");
+  assert.equal(other.snapshot().decision.uses.reminder.live, true, "the reminder detection reads decisionModel through the client");
 });
 
 test("the projection carries the decision block without a key, a key name or the raw configuration", async () => {

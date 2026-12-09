@@ -26,6 +26,7 @@ import { runReflectionJob } from "../../lib/jobs/reflection-job.js";
 import { withLlmCallContext } from "../../lib/llm-result-cache.js";
 import { isLlmRouteAvailable } from "../../lib/llm-router.js";
 import { expandForCapture, expandForCaptureDecided } from "../../lib/memory-chunking.js";
+import { withLiveDecisionConfig } from "../../lib/decision/config.js";
 import { createJevChunkDecider, resolveJevApiKey } from "../../lib/jev-chunk-decider.js";
 import { chunkingModeAuto, decisionModelAllowsJev } from "../../lib/setup/experience-levels.js";
 import { applyDynamicsDefaults } from "../../lib/memory-dynamics.js";
@@ -437,7 +438,7 @@ export function createTurnCapture(ctx) {
 
     // Rückgabe des Capture-Promises ermöglicht Tests, auf Abschluss zu warten.
     const normalTimeoutMs = runtimeScheduler.config?.captureTimeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS;
-    const reminderCfg = opts.reminderRuntime ? { ...cfg, reminders: opts.reminderRuntime.reminders } : cfg;
+    const reminderCfg = withLiveDecisionConfig(cfg, opts.reminderRuntime);
     const localDecision = opts.reminderRuntime?.localDecision;
     const localBudgetMs = reminderCaptureJobTimeoutMs(reminderCfg, normalTimeoutMs, localDecision?.ready);
     const timeoutMs = localBudgetMs > normalTimeoutMs && !captureSource && reminderTurnSession({

@@ -4,7 +4,8 @@ import { dirname } from "node:path";
 import { atomicJsonUpdate } from "../../lib/atomic-json.js";
 import { isInjectedContextText } from "../../lib/neo-arch.js";
 import { isContentFreeHostEnvelope } from "../../lib/recall-quality.js";
-import { createReminderDecider, customReminderRequestTimeout, DEFAULT_REMINDER_DECIDER, reminderDecisionRoute } from "../../lib/reminder-decider.js";
+import { normalizeDecisionConfig } from "../../lib/decision/config.js";
+import { createReminderDecider, customReminderRequestTimeout, reminderDecisionRoute } from "../../lib/reminder-decider.js";
 import { readReminderAnswers, selectReminderExamples, suppressReminderPlans } from "../../lib/reminder-learning.js";
 import { buildReminderText, planReminderExtraction, stripReminderNudge } from "../../lib/reminder-extraction.js";
 import { parseReminderIntent } from "../../lib/reminder-parser.js";
@@ -227,9 +228,9 @@ function shortenReminderText(text) {
 
 /** Extend a capture job's budget for up to two local decisions per candidate. */
 export function reminderCaptureJobTimeoutMs(cfg = {}, captureTimeoutMs = DEFAULT_CAPTURE_TIMEOUT_MS, localReady = false) {
-  const requestMs = cfg.reminders?.autoExtract === false ? null : customReminderRequestTimeout(cfg.reminders, localReady);
+  const requestMs = cfg.reminders?.autoExtract === false ? null : customReminderRequestTimeout(cfg.reminders, localReady, cfg.decisionModel);
   if (requestMs === null) return captureTimeoutMs;
-  const startupMs = reminderDecisionRoute(cfg.reminders, localReady) === "local" ? 60_000 : 0;
+  const startupMs = reminderDecisionRoute(cfg.reminders, localReady, process.env, cfg.decisionModel) === "local" ? 60_000 : 0;
   return Math.min(2_147_478_647, captureTimeoutMs + startupMs + MAX_TURN_MESSAGES * 2 * requestMs);
 }
 
@@ -262,7 +263,7 @@ export async function captureTurnReminders({ cfg, messages, inboundIndex, items,
     if (!scheduled) {
       try {
         decider = createReminderDecider(cfg, { fetchImpl, localDecision });
-        if (!decider && (cfg.reminders?.decider ?? DEFAULT_REMINDER_DECIDER) !== "parser") configurationFallback = "no-key";
+        if (!decider && normalizeDecisionConfig(cfg).provider !== "off") configurationFallback = "no-key";
       } catch {
         configurationFallback = "configuration";
       }
@@ -297,7 +298,8 @@ export async function captureTurnReminders({ cfg, messages, inboundIndex, items,
         }
       };
       let results;
-      if (cfg.reminders?.jev?.baseUrl || reminderDecisionRoute(cfg.reminders, localDecision?.ready) === "local") {
+      if (cfg.reminders?.jev?.baseUrl || normalizeDecisionConfig(cfg).custom?.baseUrl
+        || reminderDecisionRoute(cfg.reminders, localDecision?.ready, process.env, cfg.decisionModel) === "local") {
         results = [];
         for (const candidate of claimed) {
           if (signal?.aborted) return;
