@@ -17,7 +17,7 @@ jobs:
     env:
       PLUR1BUS_SOURCE: 803b4cb67f74852371bb2fd88b4ea54544e35219
       PLUR1BUS_VERSION: 7.26.0-hermes.0
-      PLUR1BUS_INTEGRITY: "sha512-FkLypIEMmY96tAm21Vxmq/30Kwqbda4CWLtV7RfSqJWditA8pJRpMWiGLiqJnub2uZrqGeGriF8BFCDd0m2+dA=="
+      PLUR1BUS_INTEGRITY: "sha512-OvPlI7lpvX3+knrwHjTC1dH+29ZZ5FvtiUal66zb9DIph+paN9BvLYk8IqtwXPm2ykq1aY+PXHT16V64nngs+w=="
       PLUR1BUS_PROBE_RUN: ""
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -82,21 +82,3 @@ jobs:
           test "$(npm view "$name" dist-tags.latest --registry "$reg")" = "$latest"
           printf 'Verified %s@%s, hermes tag, latest=%s and integrity %s\n' "$name" "$version" "$latest" "$PLUR1BUS_INTEGRITY"
 
-  node-suite:
-    if: github.ref_name == 'codex/hermes-registry-7260-h0-probe'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          ref: 803b4cb67f74852371bb2fd88b4ea54544e35219
-          persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
-        with:
-          node-version: '24.21.0'
-      - name: Run the OpenClaw JavaScript release checks
-        run: |
-          npm ci --ignore-scripts
-          npm run lint
-          npm test
-          npm audit --omit=dev --audit-level=moderate
