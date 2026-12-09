@@ -93,7 +93,7 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       assert.ok(!text.includes(word), `configSchema must not contain ${word}`);
     }
     for (const key of ENGINE_ONLY_ROOT_KEYS) assert.ok(!Object.hasOwn(manifest.configSchema, key), key);
-    assert.equal(Object.keys(manifest.configSchema.properties).length, 59);
+    assert.equal(Object.keys(manifest.configSchema.properties).length, 60);
   });
 
   it("adapter-only keys stay off the engine schema and on the OpenClaw manifest", () => {
@@ -181,6 +181,10 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     // release line healthWatch (7.18.0) and runtime.detachPostTurnWork
     // (7.18.3). Anything else must still match.
     const afterSchema = structuredClone(after.configSchema);
+    // 7.26.0 adds exactly the experience block and lets emotion.jev.agents name any agent.
+    delete afterSchema.properties.experience;
+    delete afterSchema.properties.emotion.properties.jev.properties.agents.additionalProperties;
+    afterSchema.properties.emotion.properties.jev.properties.agents.additionalProperties = false;
     // PR-10 adds vector-space routing only; the remaining adapter schema is frozen.
     for (const key of ["routes", "rrfK", "revision", "normalization", "dtype", "prefixScheme", "instruction"]) {
       assert.ok(Object.hasOwn(afterSchema.properties.embedding.properties, key));
