@@ -6,7 +6,7 @@ Eine Stufe legt fest, wie viel PLUR1BUS für einen Agenten arbeitet und was das 
 
 | Stufe | Kurz | Kosten |
 | --- | --- | --- |
-| Aware (`aware`) | Erinnern und Wiederfinden, ohne Zusatzkosten. | Nur Embeddings, keine LLM-Aufrufe. |
+| Aware (`aware`) | Erinnern und Wiederfinden, ohne Zusatzkosten. | Nur Embeddings, keine LLM-Aufrufe der Funktionen (die Reminder-Erkennung nutzt das Decision-Modell, sofern eines gewählt ist). |
 | Accurate (`accurate`) | Bessere Treffer; Kosten nur beim Abrufen. | Aware plus Reranker, Semantic Lens und Anfrage-Verfeinerung bei jedem Abruf. |
 | Active (`active`) | Der Agent denkt auch zwischen den Gesprächen mit. | Accurate plus LLM-Aufrufe im Hintergrund. |
 | Alive (`alive`) | Alle Funktionen. | Active plus Skills, Persona, Afterthought und Obsidian-Reviews. |
@@ -51,7 +51,7 @@ Jobs prüfen zur Laufzeit die Stufe des Agenten und beenden sich bei zu niedrige
 
 - **Neue Installation:** `/plur1bus start` zeigt die Stufen mit Kosten und macht einen Vorschlag. Ohne Chat- und Reranker-Schlüssel ist das Aware, sonst Accurate. Gewählt wird mit `/plur1bus setup aware|accurate|active|alive`. Das ist derselbe Weg wie `/plur1bus level <stufe> global`: erst eine Vorschau, geschrieben wird nach der Bestätigung (Knopf oder `/plur1bus level confirm <nonce>`). Die Bestätigung schreibt `experience.level` und, wenn leer, `setupProfile` (`custom`, da kein Profil angewendet wird) und `featuresConfirmedAt`. Ein lokaler Reranker wird nur mit ausdrücklicher Zustimmung eingerichtet: `/plur1bus setup accurate --local-reranker` (einmaliger Download beim ersten Einsatz).
 - **Profile:** `setupProfile` bleibt `safe`, `recommended` oder `custom`. Die Profile sind keine Stufen: `recommended` schaltet auch Funktionen ein, die erst zu Active und Alive gehören, `safe` ist ein eigener Satz von Schaltern. `setup safe` und `setup recommended` wenden ihr Profil an und setzen keine Stufe. Ein Profilname wird nie als Stufe gelesen.
-- **Sicherheit:** Die Wahl im Chat verlangt wie `/enable` eine berechtigte Person (Whitelist oder privater 1:1-Chat, `security.allowChatConfigCommands` nicht `false`) und einen Zug, den eine Person getippt hat. Subagents, Hintergrund- und Cron-Läufe werden abgewiesen. Jeder Wechsel erzeugt einen Audit-Eintrag in `.adaptive-learning/destructive-ops.jsonl`.
+- **Sicherheit:** Die Wahl im Chat verlangt wie `/enable` eine berechtigte Person (Whitelist oder privater 1:1-Chat; eine Stufenänderung ist bewusst strenger und in Gruppen immer abgelehnt, auch mit Whitelist, `security.allowChatConfigCommands` nicht `false`) und einen Zug, den eine Person getippt hat. Subagents, Hintergrund- und Cron-Läufe werden abgewiesen. Jeder Wechsel erzeugt einen Audit-Eintrag in `.adaptive-learning/destructive-ops.jsonl`.
 - **Anzeigen:** `/plur1bus state` und `/plur1bus start` nennen die Stufe des Agenten. Das Dashboard bekommt den Zustand als `experience` in der Projektion, mit Banner bei „Ungewählt“.
 
 ## Bestandsnutzer

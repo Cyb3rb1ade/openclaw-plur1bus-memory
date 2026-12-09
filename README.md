@@ -230,7 +230,7 @@ the next turn or job without a restart. Choose one per agent
 
 | Level | Short | Cost |
 | --- | --- | --- |
-| Aware (`aware`) | Remember and find again. | Embeddings only, no LLM calls. |
+| Aware (`aware`) | Remember and find again. | Embeddings only, no LLM calls from the features (reminder detection uses the decision model if one is chosen). |
 | Accurate (`accurate`) | Better hits. | Aware, plus reranker, semantic lens and query refinement on every recall. |
 | Active (`active`) | The agent also thinks between conversations. | Accurate, plus background LLM calls: merging, daily consolidation, moods, key knowledge, critical push. |
 | Alive (`alive`) | All features. | Active, plus skills, persona, afterthought and Obsidian reviews. |
