@@ -27,10 +27,12 @@ def find_recall_neighbors(rows, config, executor, search, allowed, recall_deadli
     deadline = min(recall_deadline, time.monotonic() + _bounded(config, "timeoutMs", 400, 50, 3000) / 1000)
     groups = defaultdict(list)
     for row in rows[:max_anchors]:
-        namespace, session, card_id = (row.get(key) for key in ("_namespace", "sessionId", "id"))
+        namespace, session, card_id, turn = (
+            row.get(key) for key in ("_namespace", "sessionId", "id", "sourceTurnId")
+        )
         stamp = normalize_timestamp(row.get("createdAt"))
-        if stamp and all(isinstance(value, str) and value for value in (namespace, session, card_id)) and allowed(row):
-            groups[namespace, session].append((stamp, card_id))
+        if stamp and all(isinstance(value, str) and value for value in (namespace, session, card_id, turn)) and allowed(row):
+            groups[namespace, session].append(((stamp, card_id), turn))
     if not groups or time.monotonic() >= deadline:
         return []
     seen = {(row.get("_namespace"), row.get("id")) for row in rows}
@@ -40,7 +42,7 @@ def find_recall_neighbors(rows, config, executor, search, allowed, recall_deadli
         for (namespace, session), anchors in groups.items():
             if time.monotonic() >= deadline:
                 break
-            bounds = [(max(0, stamp - _WINDOW_MS), stamp + _WINDOW_MS) for stamp, _ in anchors]
+            bounds = [(max(0, stamp - _WINDOW_MS), stamp + _WINDOW_MS) for (stamp, _), _ in anchors]
             cap = 80 * len(anchors)
             candidates = search(namespace, session, bounds, cap)
             if len(candidates) >= cap:
@@ -49,16 +51,18 @@ def find_recall_neighbors(rows, config, executor, search, allowed, recall_deadli
             for row in candidates:
                 if ((row.get("_namespace"), row.get("sessionId")) != (namespace, session)
                         or row.get("sourceRole") not in {"user", "assistant"}
-                        or row.get("chunkGroupId") or not allowed(row)):
+                        or row.get("chunkGroupId") or not row.get("sourceTurnId") or not allowed(row)):
                     continue
                 stamp = normalize_timestamp(row.get("createdAt"))
                 card_id = row.get("id")
                 if stamp and isinstance(card_id, str) and card_id:
                     eligible.append(((stamp, card_id), row))
             eligible.sort(key=lambda hit: hit[0])
-            for pivot, (lo, hi) in zip(anchors, bounds):
-                before = [row for key, row in eligible if lo <= key[0] and key < pivot][-width:]
-                after = [row for key, row in eligible if key[0] <= hi and key > pivot][:width]
+            for (pivot, source_turn), (lo, hi) in zip(anchors, bounds):
+                distinct = [(key, row) for key, row in eligible
+                            if row.get("sourceTurnId") != source_turn]
+                before = [row for key, row in distinct if lo <= key[0] and key < pivot][-width:]
+                after = [row for key, row in distinct if key[0] <= hi and key > pivot][:width]
                 for row in before + after:
                     marker = namespace, row["id"]
                     if marker not in seen:

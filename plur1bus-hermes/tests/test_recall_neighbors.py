@@ -6,13 +6,15 @@ from plur1bus_hermes.recall_neighbors import find_recall_neighbors
 
 def row(card_id, time_offset, **values):
     return {"id": card_id, "_namespace": "private", "sessionId": "thread",
-            "createdAt": 1_800_000_000_000 + time_offset, "sourceRole": "user", **values}
+            "createdAt": 1_800_000_000_000 + time_offset, "sourceRole": "user",
+            "sourceTurnId": card_id, **values}
 
 
 def test_bundled_neighbors_pass_through_scope_gate_and_omit_truncated_reads():
-    anchors = [row("anchor-1", 0), row("anchor-2", 6_000)]
+    anchors = [row("anchor-1", 0, sourceTurnId="origin"), row("anchor-2", 6_000)]
     candidates = [row("prev", -2_000), row("secret", -200, hidden=True), row("next", 2_000),
-                  row("later", 8_000)]
+                  row("same-origin", 20, sourceTurnId="origin"), row("later", 8_000),
+                  row("unproven", -10, sourceTurnId="")]
     candidates.append({**row("wrong-origin", -100), "sessionId": "other"})
     calls = []
 
