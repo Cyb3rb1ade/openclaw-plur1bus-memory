@@ -13,6 +13,10 @@ import { resolveCurationRecord } from "../../lib/curation-resolve.js";
 import { applyDropInjected, previewDropInjected } from "../../lib/drop-injected-conflicts.js";
 import { DEFAULT_TEMPERAMENTS } from "../../lib/emotional-state.js";
 import { t } from "../../lib/i18n.js";
+import { safeDebug } from "../../lib/safe-logging.js";
+import { livePluginConfig } from "../config/live-config.js";
+import { detectChatKey, renderLevelStateLine, renderLevelSuggestion } from "../../lib/telegram-commands/experience-level.js";
+import { rerankerKeyConfigured } from "../../lib/setup/control-ui-write.js";
 import { applyConflictViaSafeUpdate, findResolvableConflict, resolutionApplyId, resolutionApplyText } from "../../lib/jobs/apply-conflict-resolution.js";
 import { getPendingProposals } from "../../lib/jobs/skill-miner/proposal-writer.js";
 import { createInternalJobBodies } from "../jobs/internal-job-bodies.js";
@@ -132,6 +136,7 @@ export function createPlur1busCommandRunner(ctx) {
     runCorrectCommand,
     runCriticalCommand,
     runFeatureToggle,
+    runLevelCommand,
     runForgetCommand,
     runMemoryCommand,
     runSemanticDiscoveryBatches,
@@ -424,6 +429,12 @@ export function createPlur1busCommandRunner(ctx) {
         policy: workspacePolicyDecision.policy,
       });
     }
+    // 7.26.0: /plur1bus level prueft Herkunft, Chat-Art und Berechtigung selbst
+    // (runLevelCommand), damit eine Gruppe den Dashboard-Hinweis statt der
+    // allgemeinen Whitelist-Meldung bekommt.
+    if (actionKey === "level") {
+      return runLevelCommand({ ...commandCtx, args: tokens.slice(1).join(" ") }, memoryCtx, agentContext);
+    }
     if (actionKey === "internal") {
       if (agentContext.origin !== "cron") {
         const denied = await checkAuth(memoryCtx, { destructive: true, chatKind: memoryCtx.chatKind }, commandCtx);
@@ -482,6 +493,21 @@ export function createPlur1busCommandRunner(ctx) {
       const startTemperament = cfg.emotion?.temperaments?.[startAgentId];
       const startTemperamentLabel = startTemperament?.preset || (startTemperament ? "custom" : (DEFAULT_TEMPERAMENTS[startAgentId] ? "default-Profil" : "ausgewogen"));
       lines.push("", `🎭 Temperament (${startAgentId}): ${startTemperamentLabel} — ändern mit /plur1bus temperament <preset>`);
+      try {
+        // 7.26.0: Erlebnis-Stufe. Ungewaehlt aendert nichts; nur ein Hinweis, bei
+        // einer neuen Installation (kein featuresConfirmedAt) mit Vorschlag.
+        const levelRaw = livePluginConfig(host) ?? cfg;
+        const { lang: levelLang } = resolveCommandLocale(commandCtx);
+        lines.push("", renderLevelStateLine({ raw: levelRaw, effective: cfg, agentId: startAgentId, lang: levelLang }));
+        if (!levelRaw?.experience && !levelRaw?.featuresConfirmedAt) {
+          lines.push(renderLevelSuggestion({
+            hasChatKey: detectChatKey(process.env),
+            hasRerankerKey: rerankerKeyConfigured(levelRaw, process.env, levelRaw?.reranker?.provider ?? null),
+          }, levelLang).text);
+        }
+      } catch (error) {
+        safeDebug(host.logger, "start.level-hint", error);
+      }
       lines.push("", "Setup choices: /plur1bus setup safe or /plur1bus setup recommended");
       return { text: lines.join("\n") };
     }

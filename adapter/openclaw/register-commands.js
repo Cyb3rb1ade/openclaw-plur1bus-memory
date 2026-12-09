@@ -22,7 +22,7 @@ import { buildCriticalReplyCommand } from "../../lib/critical-reply-intent.js";
 import { CRITICAL_BUTTON_NAMESPACE, criticalDecisionLine, parseCriticalButtonPayload } from "../../lib/critical-buttons.js";
 import { assignShortRefs, resolveShortRef, translateType } from "../../lib/critical-review.js";
 import { readGcReport } from "../../lib/dashboard-operations.js";
-import { largestKnownAgentCount, readPluginConfigFile } from "../../lib/dashboard-settings.js";
+import { GUARDED_SETTING_IDS, largestKnownAgentCount, readPluginConfigFile } from "../../lib/dashboard-settings.js";
 import { emotionEmoji } from "../../lib/emotion.js";
 import { EPISTEMIC_STATUSES, isLegalEpistemicTransition, normalizeEpistemicStatus } from "../../lib/epistemic-status.js";
 import { explainResults, renderExplanation } from "../../lib/explainability.js";
@@ -49,7 +49,7 @@ import { registerDecisionCli } from "./register-local-decision.js";
 import { registerSelftestRuntime } from "../../lib/setup/selftest-plugin-runtime.js";
 import { registerWorkspacePolicyRuntime } from "../../lib/setup/workspace-policy-plugin-runtime.js";
 import { appendDestructiveOpLog, safeUuid } from "../../lib/sql-safety.js";
-import { listFeatures, renderFeatureList, renderToggleResult, toggleFeature } from "../../lib/telegram-commands/feature-toggle.js";
+import { FEATURE_WHITELIST, listFeatures, renderFeatureList, renderToggleResult, toggleFeature } from "../../lib/telegram-commands/feature-toggle.js";
 import { parseCorrection, renderCandidateChoice, resolveCandidates, shareFailureCode } from "../../lib/telegram-commands/memory-edit.js";
 import { formatResults as formatMemoryResults, parseMemoryFeedback, parseQuery as parseMemoryQuery, queryMemoryAcrossAccessPools } from "../../lib/telegram-commands/memory-query.js";
 import { activateSkillProposal, rejectSkillProposal, rejectSkillProposalWithWorkshop, retireActiveSkill } from "../../lib/telegram-commands/skill-commands.js";
@@ -63,6 +63,12 @@ import { applyEpistemicStatusToLanceDb } from "../../engine/store/memory-db.js";
 import { principalFromMemoryContext } from "../../engine/identity/principal.js";
 import { isMemoryOpError } from "../../engine/memory-ops/errors.js";
 import { agentContextFromCommand } from "./turn-principal.js";
+import { livePluginConfig } from "../../engine/config/live-config.js";
+import { createExperienceMutator, isPersonTypedTurn } from "../../lib/setup/experience-levels.js";
+import {
+  LEVEL_BUTTON_NAMESPACE, parseLevelArgs, parseLevelButtonPayload, renderLevelOverview, renderLevelPreview,
+  renderLevelStateLine, resolveLevelTarget, storedLevel, describeLevelScope, featureLevelNote, levelButtonChannelData,
+} from "../../lib/telegram-commands/experience-level.js";
 import { describeError } from "../../lib/log-redact.js";
 
 /**
@@ -95,6 +101,7 @@ export function registerChatCommands(ctx) {
     embeddings,
     emitCommandRuntimeHook,
     emotionalPool,
+    experienceGate = null,
     engineMemory,
     host,
     hostRoutingLoader,
@@ -155,6 +162,8 @@ export function registerChatCommands(ctx) {
     { name: "plur1bus_status", description: "Show PLUR1BUS memory status.", acceptsArgs: true, prefixTokens: ["status"] },
     { name: "plur1bus_doctor", description: "Run PLUR1BUS diagnostics.", acceptsArgs: true, prefixTokens: ["doctor"] },
     { name: "plur1bus_state", description: "Show PLUR1BUS system state.", acceptsArgs: false, prefixTokens: ["state"] },
+    { name: "level", description: "PLUR1BUS experience level — overview, or /level <leicht|genau|mitdenkend|komplett>.", acceptsArgs: true, prefixTokens: ["level"] },
+    { name: "plur1bus_level", description: "Show or set the PLUR1BUS experience level (leicht, genau, mitdenkend, komplett).", acceptsArgs: true, prefixTokens: ["level"] },
     { name: "plur1bus_enable", description: "Enable a PLUR1BUS feature.", acceptsArgs: true, prefixTokens: ["enable"] },
     { name: "plur1bus_disable", description: "Disable a PLUR1BUS feature.", acceptsArgs: true, prefixTokens: ["disable"] },
     { name: "plur1bus_memory", description: "Recall memories via PLUR1BUS.", acceptsArgs: true, prefixTokens: ["memory"] },
@@ -179,6 +188,28 @@ export function registerChatCommands(ctx) {
       },
     });
   }
+
+  // 7.26.0: PLUR1BUS-Erlebnis. Roh-Config zur Laufzeit (nicht die beim Start
+  // abgeleitete), damit Anzeige und Vorschau den letzten Wechsel sehen.
+  const levelRawConfig = () => livePluginConfig(host) ?? cfg;
+  const levelEffectiveConfig = (raw) => {
+    try {
+      return resolveEffectiveConfig(raw);
+    } catch (error) {
+      safeDebug(host.logger, "level.effective-config", error);
+      return cfg;
+    }
+  };
+  /** Zeile "Erlebnis-Stufe" fuer /state; nie ein Grund, die Antwort zu verlieren. */
+  const levelStateSuffix = (agentId, lang) => {
+    try {
+      const raw = levelRawConfig();
+      return `\n\n${renderLevelStateLine({ raw, effective: levelEffectiveConfig(raw), agentId, lang })}`;
+    } catch (error) {
+      safeDebug(host.logger, "level.state-line", error);
+      return "";
+    }
+  };
 
   // ── /status, /enable, /disable (Top-Level, user-facing) ──
   // Diese Commands lesen die vollqualifizierte openclaw.json (mit
@@ -219,7 +250,7 @@ export function registerChatCommands(ctx) {
         // in diesem Scope nicht (ReferenceError "ctx is not defined").
         workspaceDir: memoryCtx.workspaceDir,
       });
-      return { text: renderStatus(data, { lang, tone }) };
+      return { text: `${renderStatus(data, { lang, tone })}${levelStateSuffix(memoryCtx.agentId, lang)}` };
     } catch (err) {
       const { lang, tone } = resolveDenialLocale(commandCtx);
       return { text: t("plur1bus.status_failed", { lang, tone, vars: { error: err?.message || err } }) };
@@ -326,9 +357,185 @@ export function registerChatCommands(ctx) {
     if (!featureName) return { text: renderFeatureList({ lang, tone }) };
     try {
       const result = toggleFeature(featureName, enable, { lang, tone });
-      return { text: renderToggleResult(result, { lang, tone }) };
+      let text = renderToggleResult(result, { lang, tone });
+      if (result?.ok) {
+        try {
+          const note = featureLevelNote({
+            raw: levelRawConfig(),
+            agentId: memoryCtx.agentId,
+            configPath: FEATURE_WHITELIST[featureName]?.configPath,
+            enable,
+            lang,
+          });
+          if (note) text = `${text}\n${note}`;
+        } catch (error) {
+          safeDebug(host.logger, "level.toggle-note", error);
+        }
+      }
+      return { text };
     } catch (err) {
       return { text: t("plur1bus.toggle_failed", { lang, tone, vars: { error: err?.message || err } }) };
+    }
+  };
+
+  // ── 7.26.0: /plur1bus level — PLUR1BUS-Erlebnis (Stufe je Agent) ──
+  // Schreiben nur ueber den validierenden Mutator (experience.*, nie ein
+  // Einzelschalter, nie ein geschuetzter Schalter). Ablauf wie /enable plus
+  // Herkunftspruefung: nur ein von einer Person getippter Zug, nur im privaten
+  // Chat, Vorschau, Bestaetigung an userId+chatId+Nonce.
+  let levelMutator = null;
+  const getLevelMutator = () => {
+    if (levelMutator) return levelMutator;
+    levelMutator = createExperienceMutator({
+      api,
+      validate: resolveEffectiveConfig,
+      guarded: GUARDED_SETTING_IDS,
+      audit: (entry) => {
+        if (!appendDestructiveOpLog(baseDbPath, { ...entry, via: "chat" })) {
+          host.logger.warn("memory-lancedb-namespaced: experience level audit entry could not be written");
+        }
+      },
+      onWritten: () => experienceGate?.invalidate?.(),
+    });
+    return levelMutator;
+  };
+  const knownLevelAgents = () => {
+    try {
+      return configuredAgentIds(host.runtime?.config?.current?.() ?? api.config ?? {});
+    } catch (error) {
+      safeDebug(host.logger, "level.known-agents", error);
+      return [];
+    }
+  };
+  /** Pruefungen fuer jede Aenderung; null = erlaubt. */
+  const levelChangeGuard = async (commandCtx, memoryCtx, agentContext, locale) => {
+    if (!isPersonTypedTurn(agentContext) || commandCtx?.channel === "cron" || commandCtx?.origin === "cron") {
+      return { text: t("plur1bus.level.origin_not_user", locale) };
+    }
+    if (memoryCtx.chatKind !== "private") return { text: t("plur1bus.level.group_denied", locale) };
+    const denied = await checkAuth(memoryCtx, { destructive: true, chatKind: memoryCtx.chatKind }, commandCtx);
+    if (denied) return denied;
+    if (chatConfigCommandsBlocked()) return { text: t("plur1bus.config_blocked", locale) };
+    return null;
+  };
+  /** Bestaetigen (accept) oder Abbrechen einer Vorschau; Text und Knoepfe teilen diesen Weg. */
+  const completeLevelChange = async ({ commandCtx, memoryCtx, agentContext, nonce, accept, locale }) => {
+    const guard = await levelChangeGuard(commandCtx, memoryCtx, agentContext, locale);
+    if (guard) return guard;
+    const { pending, error } = completePendingConfirmation({
+      confirmationStore,
+      confirmationIndex,
+      expectedCommand: "level",
+      memoryCtx,
+      nonce,
+    });
+    if (error) return { text: t("plur1bus.confirm_failed", { ...locale, vars: { reason: error } }) };
+    if (!accept) return { text: t("plur1bus.level.cancelled", locale) };
+    const change = pending.payload ?? {};
+    const scopeText = describeLevelScope({ scope: change.scope, type: change.type, agentId: change.agentId }, locale.lang);
+    let mutate;
+    try {
+      mutate = getLevelMutator();
+    } catch (mutatorError) {
+      safeWarn(host.logger, "level.mutator-unavailable", mutatorError);
+      return { text: t("plur1bus.level.unavailable", locale) };
+    }
+    try {
+      const result = await mutate({
+        scope: change.scope,
+        level: change.level,
+        actor: `${commandCtx?.channel || "chat"}:${memoryCtx.userId || commandCtx?.senderId || "unknown"}`,
+      });
+      if (!result.changed) return { text: t("plur1bus.level.done_unchanged", locale) };
+      return { text: t(change.level ? "plur1bus.level.done_set" : "plur1bus.level.done_reset", { ...locale, vars: { scope: scopeText, level: change.level } }) };
+    } catch (writeError) {
+      safeWarn(host.logger, "level.write-failed", writeError);
+      return { text: t("plur1bus.level.failed", { ...locale, vars: { error: writeError?.message || String(writeError) } }) };
+    }
+  };
+  const runLevelCommand = async (commandCtx, suppliedMemoryCtx = null, suppliedAgentContext = null) => {
+    try {
+      const deniedLen = checkArgsLength(commandCtx);
+      if (deniedLen) return deniedLen;
+      const memoryCtx = suppliedMemoryCtx || await resolveRegisteredMemoryContext(commandCtx);
+      const locale = resolveCommandLocale(commandCtx);
+      const agentContext = commandAgentContext(commandCtx, suppliedAgentContext);
+      const parsed = parseLevelArgs((commandCtx.args || "").trim().split(/\s+/).filter(Boolean));
+      if (parsed.kind === "help") return { text: t("plur1bus.level.usage", locale) };
+      if (parsed.kind === "invalid") {
+        if (parsed.reason === "agent") return { text: t("plur1bus.level.reserved_agent", { ...locale, vars: { id: parsed.id ?? "" } }) };
+        return { text: t("plur1bus.level.usage", locale) };
+      }
+      if (parsed.kind === "overview") {
+        const denied = await checkAuth(memoryCtx, { chatKind: memoryCtx.chatKind }, commandCtx);
+        if (denied) return denied;
+        const raw = levelRawConfig();
+        const groupView = memoryCtx.chatKind !== "private";
+        const rowAgents = Object.keys(raw?.experience?.agents ?? {}).filter((id) => id !== "default");
+        return {
+          text: renderLevelOverview({
+            raw,
+            effective: levelEffectiveConfig(raw),
+            agentId: memoryCtx.agentId,
+            agents: groupView ? [] : [...knownLevelAgents(), ...rowAgents],
+            groupView,
+            lang: locale.lang,
+          }),
+        };
+      }
+      if (parsed.kind === "confirm" || parsed.kind === "cancel") {
+        return await completeLevelChange({ commandCtx, memoryCtx, agentContext, nonce: parsed.nonce, accept: parsed.kind === "confirm", locale });
+      }
+      // set | reset: Vorschau, dann Bestaetigung
+      const guard = await levelChangeGuard(commandCtx, memoryCtx, agentContext, locale);
+      if (guard) return guard;
+      const target = resolveLevelTarget(parsed.scope, memoryCtx.agentId);
+      if (target.error) return { text: t("plur1bus.level.reserved_agent", { ...locale, vars: { id: target.id } }) };
+      const raw = levelRawConfig();
+      const before = storedLevel(raw, target.scope);
+      if (target.type === "agent" && target.agentId !== memoryCtx.agentId && !before) {
+        const known = knownLevelAgents();
+        if (known.length && !known.includes(target.agentId)) {
+          return { text: t("plur1bus.level.unknown_agent", { ...locale, vars: { id: target.agentId, known: known.join(", ") } }) };
+        }
+      }
+      const scopeText = describeLevelScope(target, locale.lang);
+      const level = parsed.kind === "set" ? parsed.level : "";
+      if (parsed.kind === "set" && before === level) {
+        return { text: t("plur1bus.level.no_change", { ...locale, vars: { scope: scopeText, level } }) };
+      }
+      if (parsed.kind === "reset" && !before) {
+        return { text: t("plur1bus.level.reset_none", { ...locale, vars: { scope: scopeText } }) };
+      }
+      const preview = renderLevelPreview({
+        raw,
+        effective: levelEffectiveConfig(raw),
+        target,
+        level,
+        agentId: memoryCtx.agentId,
+        lang: locale.lang,
+      });
+      const identity = resolveConfirmationIdentity(memoryCtx);
+      const confirm = createConfirmation({
+        userId: identity.userId,
+        chatId: identity.chatId,
+        command: "level",
+        targetId: randomUUID(),
+      });
+      confirm.payload = { scope: target.scope, type: target.type, agentId: target.agentId, level, chatAgentId: memoryCtx.agentId };
+      rememberPendingConfirmation(confirmationStore, confirmationIndex, confirm);
+      const text = [
+        preview,
+        "",
+        t("plur1bus.level.confirm_line", { ...locale, vars: { nonce: confirm.nonce } }),
+        t("plur1bus.level.cancel_line", { ...locale, vars: { nonce: confirm.nonce } }),
+      ].join("\n");
+      const channelData = commandCtx?.channel === "telegram" ? levelButtonChannelData(confirm.nonce, { lang: locale.lang }) : undefined;
+      return channelData ? { text, channelData } : { text };
+    } catch (err) {
+      const locale = resolveDenialLocale(commandCtx);
+      safeWarn(host.logger, "level.command-failed", err);
+      return { text: t("plur1bus.level.failed", { ...locale, vars: { error: err?.message || String(err) } }) };
     }
   };
 
@@ -1323,6 +1530,80 @@ export function registerChatCommands(ctx) {
     }
   }
 
+  // 7.26.0: Knoepfe unter der Stufen-Vorschau. Derselbe Bestaetigungsweg wie
+  // `/plur1bus level confirm <nonce>`; der Host prueft den Absender vorher
+  // gegen die Telegram-Allowlist, nur Direktchat, nur der gebundene Bot.
+  if (typeof api.registerInteractiveHandler === "function") {
+    const handleLevelButton = async (ctx) => {
+      const decision = parseLevelButtonPayload(ctx?.callback?.payload);
+      if (!decision) return { handled: false };
+      const refuse = () => ({ handled: true });
+      if (ctx.isGroup || ctx.auth?.isAuthorizedSender !== true) return refuse();
+      const senderId = String(ctx.senderId ?? "");
+      const conversationId = String(ctx.conversationId ?? ctx.callback?.chatId ?? "");
+      if (!senderId || !conversationId || conversationId !== senderId) return refuse();
+      const pendingKey = confirmationIndex.get(decision.nonce);
+      const pending = pendingKey ? confirmationStore.get(pendingKey) : null;
+      const agentId = pending?.command === "level" ? pending.payload?.chatAgentId : null;
+      if (!agentId) {
+        try {
+          await ctx.respond.clearButtons();
+        } catch (error) {
+          safeDebug(host.logger, "level.button-clear", error);
+        }
+        return refuse();
+      }
+      if (boundTelegramAccountId(agentId, api.config) !== ctx.accountId) return refuse();
+      const target = `telegram:${conversationId}`;
+      const commandCtx = {
+        args: "",
+        agentId,
+        sessionKey: `agent:${agentId}:telegram:${ctx.accountId}:direct:${conversationId}`,
+        channel: "telegram",
+        accountId: ctx.accountId,
+        senderId,
+        from: target,
+        to: target,
+        config: api.config,
+        getCurrentConversationBinding: () => null,
+        message: { from: { id: senderId }, chat: { id: conversationId, type: "private" } },
+      };
+      let line;
+      try {
+        const memoryCtx = await resolveRegisteredMemoryContext(commandCtx);
+        const reply = await completeLevelChange({
+          commandCtx,
+          memoryCtx,
+          // Ein Klick ist eine Handlung der Person selbst, kein Hintergrundlauf.
+          agentContext: { origin: "user", background: false },
+          nonce: decision.nonce,
+          accept: decision.accept,
+          locale: resolveCommandLocale(commandCtx),
+        });
+        line = reply.text;
+      } catch (error) {
+        safeWarn(host.logger, "level.button-failed", error);
+        line = t("plur1bus.level.failed", { ...resolveDenialLocale(commandCtx), vars: { error: error?.message || String(error) } });
+      }
+      try {
+        const base = typeof ctx.callback?.messageText === "string" ? ctx.callback.messageText : "";
+        if (base) await ctx.respond.editMessage({ text: `${base}\n\n${line}` });
+        else {
+          await ctx.respond.clearButtons();
+          await ctx.respond.reply({ text: line });
+        }
+      } catch (error) {
+        safeWarn(host.logger, "level.button-reply", error);
+      }
+      return { handled: true };
+    };
+    try {
+      api.registerInteractiveHandler({ channel: "telegram", namespace: LEVEL_BUTTON_NAMESPACE, handler: handleLevelButton });
+    } catch (error) {
+      host.logger.warn(`memory-lancedb-namespaced: could not register level buttons: ${error?.message || error}`);
+    }
+  }
+
   // 7.17.0/7.17.1: /modus und die plurv-Knöpfe schalten Persona/Light der
   // Discord-Sprachräume, nur für den Besitzer (register-voice-mode.js).
   registerVoiceModeSwitch({ api, host, baseDbPath });
@@ -1538,6 +1819,7 @@ export function registerChatCommands(ctx) {
     runCriticalCommand,
     runStatusCommand,
     runFeatureToggle,
+    runLevelCommand,
     checkArgsLength,
     checkAuth,
     resolveDenialLocale,

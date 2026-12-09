@@ -437,6 +437,7 @@ export const DEPLOY_FILES = [
   "lib/acl-middleware.js",
   "lib/security.js",
   // ── Telegram commands ─────────────────────────────────────────────────────
+  "lib/telegram-commands/experience-level.js",
   "lib/telegram-commands/feature-toggle.js",
   "lib/telegram-commands/memory-edit.js",
   "lib/telegram-commands/memory-query.js",
