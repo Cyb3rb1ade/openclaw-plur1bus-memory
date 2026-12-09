@@ -78,7 +78,7 @@ test("command-origin helpers: the gated set, the human-turn rule and the scope r
 
 test("command-origin: level writes and setup need a person-typed turn, the level overview does not", () => {
   const line = (...tokens) => [tokens[0], ...tokens.slice(1)];
-  for (const args of [["aware"], ["reset"], ["leicht", "agent", "main"], ["confirm", "x"], ["cancel", "x"], ["status", "extra"]]) {
+  for (const args of [["aware"], ["reset"], ["aware", "agent", "main"], ["confirm", "x"], ["cancel", "x"], ["status", "extra"]]) {
     const tokens = line("level", ...args);
     assert.equal(isDestructiveAction("level", args[0], tokens), true, args.join(" "));
     assert.equal(requiresHumanTurn("level", args[0], tokens), true, args.join(" "));
@@ -87,7 +87,7 @@ test("command-origin: level writes and setup need a person-typed turn, the level
     const tokens = line("level", ...args);
     assert.equal(isDestructiveAction("level", args[0] ?? "", tokens), false, args.join(" ") || "(bare)");
   }
-  assert.equal(requiresHumanTurn("setup", "komplett", ["setup", "komplett"]), true);
+  assert.equal(requiresHumanTurn("setup", "alive", ["setup", "alive"]), true);
 });
 
 test("CLI: the scope it asks for follows the command, feature cron asks admin only for skill-miner and falls back", async () => {

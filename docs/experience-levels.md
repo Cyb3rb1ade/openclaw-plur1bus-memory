@@ -6,17 +6,17 @@ Eine Stufe legt fest, wie viel PLUR1BUS für einen Agenten arbeitet und was das 
 
 | Stufe | Kurz | Kosten |
 | --- | --- | --- |
-| Leicht (`leicht`, EN Light) | Erinnern und Wiederfinden, ohne Zusatzkosten. | Nur Embeddings, keine LLM-Aufrufe. |
-| Genau (`genau`, EN Precise) | Bessere Treffer; Kosten nur beim Abrufen. | Leicht plus Reranker, Semantic Lens und Anfrage-Verfeinerung bei jedem Abruf. |
-| Mitdenkend (`mitdenkend`, EN Thoughtful) | Der Agent denkt auch zwischen den Gesprächen mit. | Genau plus LLM-Aufrufe im Hintergrund. |
-| Komplett (`komplett`, EN Complete) | Alle Funktionen. | Mitdenkend plus Skills, Persona, Afterthought und Obsidian-Reviews. |
+| Aware (`aware`) | Erinnern und Wiederfinden, ohne Zusatzkosten. | Nur Embeddings, keine LLM-Aufrufe. |
+| Accurate (`accurate`) | Bessere Treffer; Kosten nur beim Abrufen. | Aware plus Reranker, Semantic Lens und Anfrage-Verfeinerung bei jedem Abruf. |
+| Active (`active`) | Der Agent denkt auch zwischen den Gesprächen mit. | Accurate plus LLM-Aufrufe im Hintergrund. |
+| Alive (`alive`) | Alle Funktionen. | Active plus Skills, Persona, Afterthought und Obsidian-Reviews. |
 
 Was jede Stufe enthält:
 
-- **Leicht:** `autoCapture`, `autoRecall`, `neo`, `temporalContext`, `decisionTrace` und die Recall-Zusätze ohne LLM (`recall.scopeArm`, `recall.neighborExpansion`, `recall.chronologicalGrouping`, `recall.relativeFreshness`). Diese vier Zusätze sind ungemessen. Aus sind Reranker (der Aufruf wird übersprungen), Semantic Lens, Anfrage-Verfeinerung, semantische Verdichtung, Gesprächs-Reaktivierung und alle LLM-Funktionen im Hintergrund.
-- **Genau:** zusätzlich `reranker`, `semanticLens`, `recall.queryRefinement`.
-- **Mitdenkend:** zusätzlich `merging`, `dailyConsolidation`, `emotion.t3`, `schicht15` (mit `maxPromotionsPerRun` 8, solange der Wert nicht ausdrücklich gesetzt ist), `criticalPush`, `conversationReactivationRecall`, `dreamEcho`, `continuityEngine`, `replyOutcomeTracking`, `contradictionDisclosure`.
-- **Komplett:** zusätzlich `skillMiner` (nur mit Skill-Workshop), `personaVoice` (nur mit `skillMiner`), `afterthought`, `metaCognition`, `reactionNudge`, `recall.semanticCompression`, `obsidianBridge` mit Morgen- und Abend-Review (nur mit konfiguriertem Vault).
+- **Aware:** `autoCapture`, `autoRecall`, `neo`, `temporalContext`, `decisionTrace` und die Recall-Zusätze ohne LLM (`recall.scopeArm`, `recall.neighborExpansion`, `recall.chronologicalGrouping`, `recall.relativeFreshness`). Diese vier Zusätze sind ungemessen. Aus sind Reranker (der Aufruf wird übersprungen), Semantic Lens, Anfrage-Verfeinerung, semantische Verdichtung, Gesprächs-Reaktivierung und alle LLM-Funktionen im Hintergrund.
+- **Accurate:** zusätzlich `reranker`, `semanticLens`, `recall.queryRefinement`.
+- **Active:** zusätzlich `merging`, `dailyConsolidation`, `emotion.t3`, `schicht15` (mit `maxPromotionsPerRun` 8, solange der Wert nicht ausdrücklich gesetzt ist), `criticalPush`, `conversationReactivationRecall`, `dreamEcho`, `continuityEngine`, `replyOutcomeTracking`, `contradictionDisclosure`.
+- **Alive:** zusätzlich `skillMiner` (nur mit Skill-Workshop), `personaVoice` (nur mit `skillMiner`), `afterthought`, `metaCognition`, `reactionNudge`, `recall.semanticCompression`, `obsidianBridge` mit Morgen- und Abend-Review (nur mit konfiguriertem Vault).
 
 Nie Teil einer Stufe sind die 23 geschützten Schalter (`GUARDED_SETTING_IDS`), Auto-Apply, Obsidian-Schreibrechte, Reranker-Anbieter, Schlüssel und `baseUrl`, `embedding.cleanText.contextual`, `recall.adaptiveWidth.mode`, `dreaming.enabled`, die löschende Garbage Collection und die Vertraulichkeitsprüfung für Gruppen. Ohne LLM-Urteil gilt dort weiter: im Zweifel nicht freigeben.
 
@@ -30,10 +30,10 @@ Welches Decision-Modell läuft (JEV, lokal oder aus), bleibt eine eigene globale
 
 | Nutzung | ab Stufe |
 | --- | --- |
-| Reminder-Erkennung | Leicht |
-| Capture-Aufteilung (`captureChunkingMode` automatisch) | Genau |
-| JEV-Recall-Filter | Genau |
-| JEV-Emotion | Mitdenkend |
+| Reminder-Erkennung | Aware |
+| Capture-Aufteilung (`captureChunkingMode` automatisch) | Accurate |
+| JEV-Recall-Filter | Accurate |
+| JEV-Emotion | Active |
 
 Ist das Modell aus oder nicht verfügbar (`reminders.decider` ist `parser` oder `local`, oder es fehlt der Schlüssel), entfällt die Nutzung still. Die Capture-Aufteilung wählt die Stufe nur, wenn `captureChunkingMode` nicht ausdrücklich gesetzt ist. Der JEV-Recall-Filter ist heute nur ein Messwerkzeug (`scripts/compare-recall.mjs`); die Stufe schaltet in den Live-Recall keinen neuen externen Aufruf ein. `emotion.jev.agents` nimmt jede gültige Agenten-ID auf, nicht mehr nur `main`, `bernhardine` und `heisenberg`.
 
@@ -44,23 +44,23 @@ Jobs prüfen zur Laufzeit die Stufe des Agenten und beenden sich bei zu niedrige
 | Ab Stufe | Jobs |
 | --- | --- |
 | immer | `embedding-drain`, `gc-run`, `reminder-dispatch` |
-| Mitdenkend | `consolidate-daily`, `emotion-refine`, `post-turn-refine`, `supersession-scan`, `classify-recent`, `auto-accept-stale`, `rem-dream`, `episodes-rebuild`, `light-dream` |
-| Komplett | `skill-miner`, `skill-benefit-backfill`, `persona-evolve`, `afterthought`, `meta-reflect`, `feedback-report`, `proactive-check`, die Reviews und `discover-semantic-links` (nur mit Vault) |
+| Active | `consolidate-daily`, `emotion-refine`, `post-turn-refine`, `supersession-scan`, `classify-recent`, `auto-accept-stale`, `rem-dream`, `episodes-rebuild`, `light-dream` |
+| Alive | `skill-miner`, `skill-benefit-backfill`, `persona-evolve`, `afterthought`, `meta-reflect`, `feedback-report`, `proactive-check`, die Reviews und `discover-semantic-links` (nur mit Vault) |
 
 ## Wählen
 
-- **Neue Installation:** `/plur1bus start` zeigt die Stufen mit Kosten und macht einen Vorschlag. Ohne Chat- und Reranker-Schlüssel ist das Leicht, sonst Genau. Gewählt wird mit `/plur1bus setup leicht|genau|mitdenkend|komplett` (englisch `light|precise|thoughtful|complete`). Das ist derselbe Weg wie `/plur1bus level <stufe> global`: erst eine Vorschau, geschrieben wird nach der Bestätigung (Knopf oder `/plur1bus level confirm <nonce>`). Die Bestätigung schreibt `experience.level` und, wenn leer, `setupProfile` (`custom`, da kein Profil angewendet wird) und `featuresConfirmedAt`. Ein lokaler Reranker wird nur mit ausdrücklicher Zustimmung eingerichtet: `/plur1bus setup genau --local-reranker` (einmaliger Download beim ersten Einsatz).
-- **Profile:** `setupProfile` bleibt `safe`, `recommended` oder `custom`. `safe` entspricht Leicht, `recommended` entspricht Genau; `setup safe` und `setup recommended` wenden weiter ihr Profil an und setzen keine Stufe. Ein Profilname wird nie als Stufe gelesen.
+- **Neue Installation:** `/plur1bus start` zeigt die Stufen mit Kosten und macht einen Vorschlag. Ohne Chat- und Reranker-Schlüssel ist das Aware, sonst Accurate. Gewählt wird mit `/plur1bus setup aware|accurate|active|alive`. Das ist derselbe Weg wie `/plur1bus level <stufe> global`: erst eine Vorschau, geschrieben wird nach der Bestätigung (Knopf oder `/plur1bus level confirm <nonce>`). Die Bestätigung schreibt `experience.level` und, wenn leer, `setupProfile` (`custom`, da kein Profil angewendet wird) und `featuresConfirmedAt`. Ein lokaler Reranker wird nur mit ausdrücklicher Zustimmung eingerichtet: `/plur1bus setup accurate --local-reranker` (einmaliger Download beim ersten Einsatz).
+- **Profile:** `setupProfile` bleibt `safe`, `recommended` oder `custom`. `safe` entspricht Aware, `recommended` entspricht Accurate; `setup safe` und `setup recommended` wenden weiter ihr Profil an und setzen keine Stufe. Ein Profilname wird nie als Stufe gelesen.
 - **Sicherheit:** Die Wahl im Chat verlangt wie `/enable` eine berechtigte Person (Whitelist oder privater 1:1-Chat, `security.allowChatConfigCommands` nicht `false`) und einen Zug, den eine Person getippt hat. Subagents, Hintergrund- und Cron-Läufe werden abgewiesen. Jeder Wechsel erzeugt einen Audit-Eintrag in `.adaptive-learning/destructive-ops.jsonl`.
 - **Anzeigen:** `/plur1bus state` und `/plur1bus start` nennen die Stufe des Agenten. Das Dashboard bekommt den Zustand als `experience` in der Projektion, mit Banner bei „Ungewählt“.
 
 ## Bestandsnutzer
 
-Bestehende Installationen werden nicht umgestellt. Ohne `experience.level` in der Config gilt „Ungewählt“, und alles läuft wie bisher, also wie Komplett. Das Schema hat dafür bewusst keinen Standardwert. Beim Update wird nichts geschrieben; es gibt nur den Hinweis in `/plur1bus state`, `/plur1bus start`, im Dashboard und einmal im Startlog. Wer sparen will, wählt eine niedrigere Stufe, pro Agent oder für alle.
+Bestehende Installationen werden nicht umgestellt. Ohne `experience.level` in der Config gilt „Ungewählt“, und alles läuft wie bisher, also wie Alive. Das Schema hat dafür bewusst keinen Standardwert. Beim Update wird nichts geschrieben; es gibt nur den Hinweis in `/plur1bus state`, `/plur1bus start`, im Dashboard und einmal im Startlog. Wer sparen will, wählt eine niedrigere Stufe, pro Agent oder für alle.
 
 ## Standardwerte
 
-Komplett entspricht den Manifest-Standardwerten (`tests/experience-defaults-parity.test.js`). Zwei Ausnahmen sind benannt: Ohne konfigurierten Vault bleiben Bridge und Reviews aus, und die Stufe begrenzt `schicht15.maxPromotionsPerRun` auf 8, wo das Manifest 0 (unbegrenzt) hat. Seit 7.26.0 zeigt das Dashboard für zehn nicht gesetzte Schalter den Wert, den die Laufzeit tatsächlich rechnet: `recall.contextWeighting.enabled`, `recall.scopeDisambiguation.enabled`, `recall.qualityWeighting.enabled`, `recall.volatileStateAnnotation.enabled`, `recall.expandTool.enabled`, `neo.recall.global.enabled` und `neo.recall.maxReflections` (4) stehen jetzt auf „an“ bzw. 4, `embedding.cleanText.stripSpeaker` auf „aus“, `captureMaxChars` auf 15000 und `reranker.fallbackProvider` auf `disabled`.
+Alive entspricht den Manifest-Standardwerten (`tests/experience-defaults-parity.test.js`). Zwei Ausnahmen sind benannt: Ohne konfigurierten Vault bleiben Bridge und Reviews aus, und die Stufe begrenzt `schicht15.maxPromotionsPerRun` auf 8, wo das Manifest 0 (unbegrenzt) hat. Seit 7.26.0 zeigt das Dashboard für zehn nicht gesetzte Schalter den Wert, den die Laufzeit tatsächlich rechnet: `recall.contextWeighting.enabled`, `recall.scopeDisambiguation.enabled`, `recall.qualityWeighting.enabled`, `recall.volatileStateAnnotation.enabled`, `recall.expandTool.enabled`, `neo.recall.global.enabled` und `neo.recall.maxReflections` (4) stehen jetzt auf „an“ bzw. 4, `embedding.cleanText.stripSpeaker` auf „aus“, `captureMaxChars` auf 15000 und `reranker.fallbackProvider` auf `disabled`.
 
 ## Sofortige Wirkung nach einem Wechsel
 

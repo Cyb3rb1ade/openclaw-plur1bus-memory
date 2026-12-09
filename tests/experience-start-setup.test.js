@@ -110,8 +110,8 @@ describe("experience: Ungewaehlt", () => {
     const start = await h.run("plur1bus_start");
     assert.match(start.text, /Ungewählt/);
     assert.match(start.text, /Wähle dein PLUR1BUS-Erlebnis/);
-    assert.match(start.text, /Vorschlag: Leicht/, "ohne Chat- und Reranker-Schluessel: leicht");
-    assert.match(start.text, /Mitdenkend/);
+    assert.match(start.text, /Vorschlag: Aware/, "ohne Chat- und Reranker-Schluessel: aware");
+    assert.match(start.text, /Active/);
     assert.equal((start.text.match(/Wähle dein PLUR1BUS-Erlebnis/g) || []).length, 1, "die Frage steht einmal");
     assert.equal((start.text.match(/Ungewählt/g) || []).length, 1, "der Hinweis steht einmal");
     const state = await h.run("plur1bus", "state");
@@ -126,7 +126,7 @@ describe("experience: Ungewaehlt", () => {
     const start = await h.run("plur1bus_start");
     assert.match(start.text, /Ungewählt/);
     assert.doesNotMatch(start.text, /Wähle dein PLUR1BUS-Erlebnis/, "ein bestaetigter Bestand bekommt den Hinweis, nicht die Neuinstallations-Frage");
-    assert.match(start.text, /\/plur1bus setup leicht/);
+    assert.match(start.text, /\/plur1bus setup aware/);
     assert.deepEqual(h.writes, []);
   });
 
@@ -142,16 +142,16 @@ describe("experience: Stufenwahl in der Einrichtung", () => {
   it("setup safe bleibt ein Profil und verweist auf die Stufe", async (t) => {
     const h = harness(t);
     const result = await h.run("plur1bus", "setup safe");
-    assert.match(result.text, /\/plur1bus setup leicht/);
+    assert.match(result.text, /\/plur1bus setup aware/);
     assert.equal(h.entryConfig().experience, undefined, "das Profil setzt keine Stufe");
   });
 
   const nonceOf = (reply) => /level confirm ([0-9a-f-]{36})/i.exec(reply.text)?.[1];
 
-  it("setup leicht zeigt zuerst die Vorschau; erst die Bestaetigung schreibt nur die Stufe, sofort und idempotent", async (t) => {
+  it("setup aware zeigt zuerst die Vorschau; erst die Bestaetigung schreibt nur die Stufe, sofort und idempotent", async (t) => {
     const h = harness(t);
     const before = structuredClone(h.entryConfig());
-    const preview = await h.run("plur1bus", "setup leicht");
+    const preview = await h.run("plur1bus", "setup aware");
     const nonce = nonceOf(preview);
     assert.ok(nonce, preview.text);
     assert.deepEqual(h.writes, [], "die Vorschau schreibt nichts");
@@ -160,7 +160,7 @@ describe("experience: Stufenwahl in der Einrichtung", () => {
     const done = await h.run("plur1bus", `level confirm ${nonce}`);
     assert.doesNotMatch(done.text, /^🔒/, done.text);
     const after = h.entryConfig();
-    assert.equal(after.experience.level, "leicht");
+    assert.equal(after.experience.level, "aware");
     assert.equal(after.setupProfile, "custom", "neutral: es wurde kein Profil angewendet");
     assert.ok(Date.parse(after.featuresConfirmedAt) > 0);
     const { experience, setupProfile, featuresConfirmedAt, ...rest } = after;
@@ -168,29 +168,29 @@ describe("experience: Stufenwahl in der Einrichtung", () => {
     assert.deepEqual(h.writes, [{ mode: "none", reason: "PLUR1BUS reads experience.* at run time" }]);
 
     const state = await h.run("plur1bus", "state");
-    assert.match(state.text, /Erlebnis: Eigene Auswahl \(nächste Stufe Leicht/, "die Probe-Config schaltet drei Funktionen aus, die Leicht enthaelt");
+    assert.match(state.text, /Erlebnis: Eigene Auswahl \(nächste Stufe Aware/, "die Probe-Config schaltet drei Funktionen aus, die Aware enthaelt");
     assert.doesNotMatch(state.text, /Ungewählt/);
 
-    const again = await h.run("plur1bus", "setup leicht");
+    const again = await h.run("plur1bus", "setup aware");
     assert.equal(nonceOf(again), undefined, "dieselbe Wahl braucht keine Bestaetigung");
     assert.equal(h.writes.length, 1, "kein zweiter Schreibzugriff");
   });
 
-  it("englische Namen und Grossschreibung sind Alias, Profilnamen sind keine Stufen", async (t) => {
+  it("Grossschreibung egal, alte Arbeitsnamen und Profilnamen sind keine Stufen", async (t) => {
     const h = harness(t);
-    const first = await h.run("plur1bus", "setup Thoughtful");
+    const first = await h.run("plur1bus", "setup Active");
     await h.run("plur1bus", `level confirm ${nonceOf(first)}`);
-    assert.equal(h.entryConfig().experience.level, "mitdenkend");
+    assert.equal(h.entryConfig().experience.level, "active");
     assert.equal(h.entryConfig().setupProfile, "custom");
-    const second = await h.run("plur1bus", "setup precise");
+    const second = await h.run("plur1bus", "setup ACCURATE");
     await h.run("plur1bus", `level confirm ${nonceOf(second)}`);
-    assert.equal(h.entryConfig().experience.level, "genau");
+    assert.equal(h.entryConfig().experience.level, "accurate");
     assert.equal(h.entryConfig().setupProfile, "custom", "ein vorhandenes setupProfile bleibt");
   });
 
   it("ohne Whitelist-Treffer entsteht keine Vorschau und nichts wird geschrieben", async (t) => {
     const h = harness(t);
-    const reply = await h.run("plur1bus", "setup komplett", { senderId: "stranger", userId: "stranger" });
+    const reply = await h.run("plur1bus", "setup alive", { senderId: "stranger", userId: "stranger" });
     assert.equal(nonceOf(reply), undefined);
     assert.deepEqual(h.writes, []);
     assert.equal(h.entryConfig().experience, undefined);
@@ -198,28 +198,28 @@ describe("experience: Stufenwahl in der Einrichtung", () => {
 
   it("ein lokaler Reranker wird nur mit --local-reranker eingerichtet, getrennt von der Stufe", async (t) => {
     const h = harness(t);
-    const plain = await h.run("plur1bus", "setup genau");
+    const plain = await h.run("plur1bus", "setup accurate");
     assert.match(plain.text, /--local-reranker/, "fragt nach der Zustimmung");
     assert.equal(h.entryConfig().reranker, undefined);
     assert.deepEqual(h.writes, [], "die Vorschau schreibt nichts");
 
-    const consent = await h.run("plur1bus", "setup mitdenkend --local-reranker");
+    const consent = await h.run("plur1bus", "setup active --local-reranker");
     assert.match(consent.text, /Lokaler Reranker eingerichtet/);
     assert.ok(nonceOf(consent), "die Stufe bleibt eine Vorschau mit Bestaetigung");
     assert.equal(h.entryConfig().reranker.provider, "local-transformers");
     assert.equal(h.entryConfig().experience, undefined);
     assert.equal(h.writes.length, 1, "nur der Reranker wurde geschrieben");
 
-    const light = harness(t);
-    const refused = await light.run("plur1bus", "setup leicht --local-reranker");
-    assert.match(refused.text, /erst ab Genau/);
-    assert.equal(light.entryConfig().reranker, undefined);
+    const aware = harness(t);
+    const refused = await aware.run("plur1bus", "setup aware --local-reranker");
+    assert.match(refused.text, /erst ab Accurate/);
+    assert.equal(aware.entryConfig().reranker, undefined);
   });
 
   it("die Stufenliste steht in der Hilfe von setup", async (t) => {
     const h = harness(t);
     const help = await h.run("plur1bus", "setup");
-    assert.match(help.text, /\/plur1bus setup leicht \| genau \| mitdenkend \| komplett/);
+    assert.match(help.text, /\/plur1bus setup aware \| accurate \| active \| alive/);
     assert.deepEqual(h.writes, []);
   });
 });
@@ -280,20 +280,20 @@ describe("experience: Herkunft der Wahl", () => {
   it("ein Subagent oder Hintergrundlauf waehlt keine Stufe, eine getippte Anfrage schon", async (t) => {
     const h = await engineHarness(t);
     for (const agent of [{ origin: "subagent", background: false }, { origin: "user", background: true }, { origin: "system", background: true }, { origin: "cron", background: true }]) {
-      const reply = await h.engine.runCommand("plur1bus", "setup komplett", h.principal, agent);
+      const reply = await h.engine.runCommand("plur1bus", "setup alive", h.principal, agent);
       assert.match(reply.text, /^🔒/, JSON.stringify(agent));
     }
     assert.equal(h.level(), undefined);
     assert.deepEqual(h.writes, []);
     for (const agent of [{ origin: "subagent", background: false }, { origin: "user", background: true }]) {
-      const reply = await h.engine.runCommand("plur1bus", "level komplett", h.principal, agent);
+      const reply = await h.engine.runCommand("plur1bus", "level alive", h.principal, agent);
       assert.match(reply.text, /^🔒/, `level ${JSON.stringify(agent)}`);
     }
     // Ohne AgentContext (fail-closed) und mit getippter Anfrage: Lesen geht, Schreiben nur mit Person.
     const overview = await h.engine.runCommand("plur1bus", "level", h.principal, { origin: "subagent", background: true });
     assert.doesNotMatch(overview.text, /^🔒/, overview.text);
     // Eine getippte Anfrage kommt an der Herkunftspruefung vorbei.
-    const ok = await h.engine.runCommand("plur1bus", "setup komplett", h.principal, { origin: "user", background: false });
+    const ok = await h.engine.runCommand("plur1bus", "setup alive", h.principal, { origin: "user", background: false });
     assert.doesNotMatch(ok.text, /^🔒/, ok.text);
   });
 });

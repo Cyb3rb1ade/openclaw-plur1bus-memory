@@ -22,7 +22,7 @@ export function registerAfterthoughtActivityHooks({ api, observe, enabled = true
     try {
       const sessionKey = ctx.sessionKey ?? event.sessionKey;
       if (!ctx.workspaceDir || !sessionKey || !ctx.agentId || !isAllowed(event, ctx)) return;
-      // 7.26.0 Erlebnis-Stufe: ohne "komplett" keine Nachgedanken fuer diesen Agenten.
+      // 7.26.0 Erlebnis-Stufe: ohne "alive" keine Nachgedanken fuer diesen Agenten.
       if (experienceGate && !experienceGate.enabled(ctx.agentId, "afterthought", true)) return;
       const prompt = userText(event);
       if (isBackgroundTurn(event, ctx) || isInternalOutcome({ ...ctx, ...event, sessionKey, userPrompt: prompt })) return;

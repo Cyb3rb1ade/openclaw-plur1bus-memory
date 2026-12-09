@@ -765,7 +765,7 @@ export function createEngine(host, config, testOptions = {}) {
    * @returns {Promise<{emotion: object, emotionStatus: "final"|"pending_t3"}>}
    */
   const classifyEmotionForStore = async (text, context = {}) => {
-    // 7.26.0: Stufen unter "mitdenkend" lesen keine Stimmungen per LLM (Tier 3).
+    // 7.26.0: Stufen unter "active" lesen keine Stimmungen per LLM (Tier 3).
     if (!experienceGate.enabled(context.agentId, "emotionTier3", true)) {
       const { importance: _importance, ...engineContext } = context;
       const emotion = await inferEmotionalValenceAsync(text, "user", null, { ...engineContext, skipTier3: true });

@@ -1009,7 +1009,7 @@ export function createMemoryTools(ctx) {
             }
             if (pendingTexts.length === 0 && (backgroundTurn || !params?.note)) return noPending();
 
-            // Respect maxPromotionsPerRun. 7.26.0: ab "mitdenkend" 8, solange nicht ausdruecklich gesetzt.
+            // Respect maxPromotionsPerRun. 7.26.0: ab "active" 8, solange nicht ausdruecklich gesetzt.
             const schicht15Limit = experienceGate
               ? experienceGate.value(agentId, "schicht15.maxPromotionsPerRun", schicht15MaxPromotions)
               : schicht15MaxPromotions;

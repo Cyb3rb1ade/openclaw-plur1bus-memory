@@ -299,7 +299,7 @@ export function createTurnCapture(ctx) {
   // entscheiden: zusammenhaengend -> ganz, unabhaengig -> nur Teile,
   // unsicher -> beides. Ohne Schluessel verhaelt es sich wie "beides".
   const jevChunkCfg = cfg?.captureChunkingJev || {};
-  // 7.26.0: ab der Stufe "genau" waehlt die Stufe den Modus "automatisch", wenn
+  // 7.26.0: ab der Stufe "accurate" waehlt die Stufe den Modus "automatisch", wenn
   // der Schluessel nicht ausdruecklich gesetzt ist und das Decision-Modell
   // verfuegbar ist (Schluessel da, globale Wahl nicht "parser"/"local").
   // Ohne Stufe bleibt es beim bisherigen Verhalten.

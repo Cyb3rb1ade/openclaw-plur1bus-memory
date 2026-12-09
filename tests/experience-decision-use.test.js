@@ -17,24 +17,24 @@ import { makeTempDir } from "./helpers/temp-dir.js";
 const gateOver = (raw) => createExperienceGate({ cfg: resolveEffectiveConfig(raw), readRaw: () => raw });
 const modeAt = (raw, agentId = "main") => chunkingModeAuto(gateOver(raw), resolveEffectiveConfig(raw), agentId);
 
-test("Capture-Aufteilung: ohne Stufe wie bisher, mit Stufe ab genau automatisch, wenn der Modus nicht gesetzt ist", () => {
+test("Capture-Aufteilung: ohne Stufe wie bisher, mit Stufe ab accurate automatisch, wenn der Modus nicht gesetzt ist", () => {
   assert.equal(modeAt({}), false, "Bestand ohne Stufe: Standardmodus beides");
   assert.equal(modeAt({ captureChunkingMode: "automatisch" }), true, "ausdruecklich automatisch ohne Stufe");
-  assert.equal(modeAt({ experience: { level: "leicht" } }), false);
-  assert.equal(modeAt({ experience: { level: "genau" } }), true);
-  assert.equal(modeAt({ experience: { level: "mitdenkend" } }), true);
-  assert.equal(modeAt({ experience: { level: "komplett" } }), true);
+  assert.equal(modeAt({ experience: { level: "aware" } }), false);
+  assert.equal(modeAt({ experience: { level: "accurate" } }), true);
+  assert.equal(modeAt({ experience: { level: "active" } }), true);
+  assert.equal(modeAt({ experience: { level: "alive" } }), true);
 });
 
 test("Capture-Aufteilung: ein ausdruecklich gesetzter Modus gewinnt gegen die Stufe", () => {
-  assert.equal(modeAt({ captureChunkingMode: "beides", experience: { level: "komplett" } }), false);
-  assert.equal(modeAt({ captureChunkingMode: "geteilt", experience: { level: "komplett" } }), false);
-  assert.equal(modeAt({ captureChunkingMode: "automatisch", experience: { level: "leicht" } }), false, "die Stufe darf einen ausdruecklichen automatisch zurueckhalten");
-  assert.equal(modeAt({ captureChunkingMode: "automatisch", experience: { level: "genau" } }), true);
+  assert.equal(modeAt({ captureChunkingMode: "beides", experience: { level: "alive" } }), false);
+  assert.equal(modeAt({ captureChunkingMode: "geteilt", experience: { level: "alive" } }), false);
+  assert.equal(modeAt({ captureChunkingMode: "automatisch", experience: { level: "aware" } }), false, "die Stufe darf einen ausdruecklichen automatisch zurueckhalten");
+  assert.equal(modeAt({ captureChunkingMode: "automatisch", experience: { level: "accurate" } }), true);
 });
 
 test("Capture-Aufteilung: die Stufe gilt je Agent", () => {
-  const raw = { experience: { level: "komplett", agents: { quiet: "leicht" } } };
+  const raw = { experience: { level: "alive", agents: { quiet: "aware" } } };
   assert.equal(modeAt(raw, "main"), true);
   assert.equal(modeAt(raw, "quiet"), false);
 });
@@ -50,12 +50,12 @@ test("das globale Decision-Modell aus (parser) oder lokal schliesst den Cloud-En
   for (const decider of ["parser", "local"]) assert.equal(decisionModelAllowsJev({ reminders: { decider } }), false, decider);
 });
 
-test("Nutzung des Decision-Modells je Stufe: Reminder immer, Aufteilung und Recall-Filter ab genau, Emotion ab mitdenkend", () => {
+test("Nutzung des Decision-Modells je Stufe: Reminder immer, Aufteilung und Recall-Filter ab accurate, Emotion ab active", () => {
   const expected = {
-    leicht: { reminder: true, captureChunking: false, jevRecallFilter: false, jevEmotion: false },
-    genau: { reminder: true, captureChunking: true, jevRecallFilter: true, jevEmotion: false },
-    mitdenkend: { reminder: true, captureChunking: true, jevRecallFilter: true, jevEmotion: true },
-    komplett: { reminder: true, captureChunking: true, jevRecallFilter: true, jevEmotion: true },
+    aware: { reminder: true, captureChunking: false, jevRecallFilter: false, jevEmotion: false },
+    accurate: { reminder: true, captureChunking: true, jevRecallFilter: true, jevEmotion: false },
+    active: { reminder: true, captureChunking: true, jevRecallFilter: true, jevEmotion: true },
+    alive: { reminder: true, captureChunking: true, jevRecallFilter: true, jevEmotion: true },
   };
   for (const [level, uses] of Object.entries(expected)) {
     for (const [use, want] of Object.entries(uses)) {
@@ -86,12 +86,12 @@ async function jevFixture(t, raw, agentId) {
   return { runtime, ctx, event, inputs };
 }
 
-test("JEV-Emotion: ein beliebiger Agent im Modus active wird ab mitdenkend bewertet, darunter nicht", async (t) => {
-  const below = await jevFixture(t, { experience: { level: "genau" } }, "eva");
+test("JEV-Emotion: ein beliebiger Agent im Modus active wird ab active bewertet, darunter nicht", async (t) => {
+  const below = await jevFixture(t, { experience: { level: "accurate" } }, "eva");
   assert.equal(await below.runtime.beforePrompt(below.event, below.ctx), undefined);
-  assert.deepEqual(below.inputs, [], "kein Aufruf des Entscheiders unter mitdenkend");
+  assert.deepEqual(below.inputs, [], "kein Aufruf des Entscheiders unter active");
 
-  const at = await jevFixture(t, { experience: { level: "mitdenkend" } }, "eva");
+  const at = await jevFixture(t, { experience: { level: "active" } }, "eva");
   const result = await at.runtime.beforePrompt(at.event, at.ctx);
   assert.match(result.prependContext, /current meaning and intent/i);
   assert.equal(at.inputs.length, 1);
@@ -100,17 +100,17 @@ test("JEV-Emotion: ein beliebiger Agent im Modus active wird ab mitdenkend bewer
   assert.ok((await none.runtime.beforePrompt(none.event, none.ctx))?.prependContext, "ohne Stufe wie bisher");
 });
 
-test("JEV-Emotion: unter mitdenkend gehoert die Stimmung dem Altpfad, sie steht nicht still", async (t) => {
-  const below = await jevFixture(t, { experience: { level: "leicht" } }, "eva");
+test("JEV-Emotion: unter active gehoert die Stimmung dem Altpfad, sie steht nicht still", async (t) => {
+  const below = await jevFixture(t, { experience: { level: "aware" } }, "eva");
   assert.equal(below.runtime.captureLegacyOwnership("eva")(), true, "der Altpfad darf schreiben");
-  const at = await jevFixture(t, { experience: { level: "komplett" } }, "eva");
+  const at = await jevFixture(t, { experience: { level: "alive" } }, "eva");
   assert.equal(at.runtime.captureLegacyOwnership("eva")(), false, "bei active gehoert sie Jev");
   const plain = await jevFixture(t, null, "eva");
   assert.equal(plain.runtime.captureLegacyOwnership("eva")(), false);
 });
 
 test("JEV-Emotion: ein Stufenwechsel wirkt beim naechsten Aufruf, ohne neue Runtime", async (t) => {
-  let raw = { experience: { level: "leicht" } };
+  let raw = { experience: { level: "aware" } };
   const root = makeTempDir("xp-jev-live-");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const config = { baseDbPath: root, emotion: { jev: { enabled: true, mode: "active", agents: { eva: true } } } };
@@ -118,6 +118,6 @@ test("JEV-Emotion: ein Stufenwechsel wirkt beim naechsten Aufruf, ohne neue Runt
   const runtime = createJevEmotionRuntime({ config, emotionalPool: createSharedJevEmotionalPool(config), isEligible: () => true, assessor: async () => null, experienceGate: gate });
   t.after(() => runtime.endRun({}, {}));
   assert.equal(runtime.captureLegacyOwnership("eva")(), true);
-  raw = { experience: { level: "mitdenkend" } };
+  raw = { experience: { level: "active" } };
   assert.equal(runtime.captureLegacyOwnership("eva")(), false);
 });

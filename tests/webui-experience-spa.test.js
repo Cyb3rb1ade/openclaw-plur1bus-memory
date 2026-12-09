@@ -34,7 +34,7 @@ const click = (node) => node.click();
 
 describe("native SPA: PLUR1BUS Experience card", () => {
   it("is a write action, never admin tier", () => {
-    assert.equal(isAdminControlAction("experience.set", { scope: "main", level: "komplett" }), false);
+    assert.equal(isAdminControlAction("experience.set", { scope: "main", level: "alive" }), false);
   });
 
   it("shows four level cards with cost, unmeasured note and the unchosen banner", async () => {
@@ -44,10 +44,10 @@ describe("native SPA: PLUR1BUS Experience card", () => {
       assert.ok(panel, "experience panel renders in the Models tab");
       assert.ok(container.querySelector('[data-exp-banner="unchosen"]'));
       const scope = container.querySelector('[data-exp-scope="global"]');
-      assert.deepEqual(scope.querySelectorAll("[data-exp-level]").map((n) => n.getAttribute("data-exp-level")), ["leicht", "genau", "mitdenkend", "komplett"]);
-      assert.equal(scope.querySelector('[data-exp-level="leicht"]').querySelector("[data-exp-cost]").getAttribute("data-exp-cost"), "none");
-      assert.ok(scope.querySelector('[data-exp-level="leicht"]').querySelector("[data-exp-unmeasured]"));
-      assert.ok(scope.querySelector('[data-exp-level="komplett"]').querySelector("[data-exp-req]"));
+      assert.deepEqual(scope.querySelectorAll("[data-exp-level]").map((n) => n.getAttribute("data-exp-level")), ["aware", "accurate", "active", "alive"]);
+      assert.equal(scope.querySelector('[data-exp-level="aware"]').querySelector("[data-exp-cost]").getAttribute("data-exp-cost"), "none");
+      assert.ok(scope.querySelector('[data-exp-level="aware"]').querySelector("[data-exp-unmeasured]"));
+      assert.ok(scope.querySelector('[data-exp-level="alive"]').querySelector("[data-exp-req]"));
       assert.ok(container.textContent.includes("Takes effect immediately"));
       assert.equal(scope.querySelector("[data-exp-state]").getAttribute("data-exp-state"), "unchosen");
     } finally { handle.dispose(); }
@@ -57,25 +57,25 @@ describe("native SPA: PLUR1BUS Experience card", () => {
     const { container, mock, handle } = await mount({ onAction: async () => ({ ok: true, code: "experience_saved", message: "saved" }) });
     try {
       const before = mock.rpcCalls.length;
-      click(container.querySelector('[data-exp-scope="global"]').querySelector('[data-exp-level="genau"]'));
+      click(container.querySelector('[data-exp-scope="global"]').querySelector('[data-exp-level="accurate"]'));
       const preview = container.querySelector('[data-exp-preview="global"]');
       assert.ok(preview, "a preview appears");
       assert.equal(mock.rpcCalls.slice(before).filter((c) => c.method.includes("Action") || c.method.endsWith(".action")).length, 0, "nothing written yet");
       click(preview.querySelector('[data-exp-cancel]'));
       assert.equal(container.querySelector('[data-exp-preview="global"]'), null);
-      click(container.querySelector('[data-exp-scope="global"]').querySelector('[data-exp-level="genau"]'));
+      click(container.querySelector('[data-exp-scope="global"]').querySelector('[data-exp-level="accurate"]'));
       click(container.querySelector('[data-exp-apply="global"]'));
       await flushMicrotasks();
       const call = mock.rpcCalls.find((c) => c.params?.action === "experience.set");
       assert.ok(call);
       assert.equal(call.method, "plur1bus.control.action");
-      assert.deepEqual(call.params.payload, { scope: "global", level: "genau" });
+      assert.deepEqual(call.params.payload, { scope: "global", level: "accurate" });
       assert.equal(container.querySelector('[data-exp-preview="global"]'), null, "preview closes after a successful write");
     } finally { handle.dispose(); }
   });
 
   it("selects one agent from the pill bar and resets its own choice", async () => {
-    const { container, mock, handle } = await mount({ raw: { experience: { agents: { bernhardine: "leicht" } } } });
+    const { container, mock, handle } = await mount({ raw: { experience: { agents: { bernhardine: "aware" } } } });
     try {
       const pill = container.querySelectorAll(".pb-pill").find((p) => p.textContent.includes("bernhardine"));
       assert.ok(pill, "the agent shows up in the pill bar");
@@ -92,12 +92,12 @@ describe("native SPA: PLUR1BUS Experience card", () => {
   });
 
   it("lists deviations for an own selection and has no banner once a level is set", async () => {
-    const { container, handle } = await mount({ raw: { merging: { enabled: false }, experience: { level: "komplett" } } });
+    const { container, handle } = await mount({ raw: { merging: { enabled: false }, experience: { level: "alive" } } });
     try {
       assert.equal(container.querySelector('[data-exp-banner="unchosen"]'), null);
       const state = container.querySelector('[data-exp-scope="global"]').querySelector("[data-exp-state]");
       assert.equal(state.getAttribute("data-exp-state"), "custom");
-      assert.match(state.textContent, /Own selection \(nearest level Complete, \d+ deviations\)/);
+      assert.match(state.textContent, /Own selection \(nearest level Alive, \d+ deviations\)/);
       assert.ok(container.querySelector("[data-exp-deviations]"));
     } finally { handle.dispose(); }
   });
@@ -123,7 +123,7 @@ describe("native SPA: PLUR1BUS Experience card", () => {
       assert.ok(text.includes("Erinnern und Wiederfinden, ohne Zusatzkosten."));
       assert.ok(text.includes("Ohne Zusatzkosten"));
       assert.ok(text.includes("ungemessen"));
-      click(container.querySelector('[data-exp-scope="global"]').querySelector('[data-exp-level="mitdenkend"]'));
+      click(container.querySelector('[data-exp-scope="global"]').querySelector('[data-exp-level="active"]'));
       assert.ok(container.textContent.includes("Wird ausgeschaltet"));
       click(container.querySelector('[data-exp-apply="global"]'));
       await flushMicrotasks();
@@ -153,25 +153,25 @@ describe("SSR fallback: PLUR1BUS Experience panel", () => {
     const html = renderProjection(status({}), Date.now(), { mode: "all", token: "tok", result: "", nonce: "n" }, {}, () => "");
     assert.match(html, /data-exp-banner="unchosen"/);
     assert.match(html, /data-exp-scope="global"/);
-    for (const level of ["leicht", "genau", "mitdenkend", "komplett"]) assert.match(html, new RegExp(`data-exp-level="${level}"`));
+    for (const level of ["aware", "accurate", "active", "alive"]) assert.match(html, new RegExp(`data-exp-level="${level}"`));
     assert.match(html, /data-action="experience\.set"/);
     assert.match(html, /name="scope" value="global"/);
     assert.match(html, /Takes effect immediately/);
     assert.match(html, /data-exp-unmeasured/);
     assert.match(html, /href="#experience-title"/);
-    assert.doesNotMatch(html, /name="level" value="komplett"[^]*?experience-title/);
+    assert.doesNotMatch(html, /name="level" value="alive"[^]*?experience-title/);
   });
 
   it("is read-only without write actions and shows the chosen state", () => {
-    const html = renderProjection(status({ experience: { level: "genau" } }), Date.now(), null, {}, () => "");
+    const html = renderProjection(status({ experience: { level: "accurate" } }), Date.now(), null, {}, () => "");
     assert.doesNotMatch(html, /data-action="experience\.set"/);
     assert.match(html, /data-exp-state="level"/);
     assert.doesNotMatch(html, /data-exp-banner="unchosen"/);
-    assert.match(html, /Level: Precise/);
+    assert.match(html, /Level: Accurate/);
   });
 
   it("offers a reset form only for a row with its own choice", () => {
-    const html = renderProjection(status({ experience: { agents: { main: "leicht" } } }), Date.now(), { mode: "all", token: "tok", result: "", nonce: "n" }, {}, () => "");
+    const html = renderProjection(status({ experience: { agents: { main: "aware" } } }), Date.now(), { mode: "all", token: "tok", result: "", nonce: "n" }, {}, () => "");
     assert.match(html, /data-exp-reset="main"/);
     assert.doesNotMatch(html, /data-exp-reset="global"/);
   });

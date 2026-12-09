@@ -3595,22 +3595,22 @@
         "level": {
           "type": "string",
           "enum": [
-            "leicht",
-            "genau",
-            "mitdenkend",
-            "komplett"
+            "aware",
+            "accurate",
+            "active",
+            "alive"
           ],
-          "description": "PLUR1BUS experience level (light, precise, thoughtful, complete). No default: without it the installation is unchosen and behaves as before."
+          "description": "PLUR1BUS experience level (aware, accurate, active, alive). No default: without it the installation is unchosen and behaves as before."
         },
         "agents": {
           "type": "object",
           "additionalProperties": {
             "type": "string",
             "enum": [
-              "leicht",
-              "genau",
-              "mitdenkend",
-              "komplett"
+              "aware",
+              "accurate",
+              "active",
+              "alive"
             ]
           },
           "description": "Experience level per agent id, or \"default\" for all other agents."

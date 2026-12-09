@@ -19,24 +19,27 @@ const NONCE = "11111111-1111-4111-8111-111111111111";
 test("parseLevelArgs: overview, set, reset, scopes, confirm and invalid input", () => {
   assert.deepEqual(parseLevelArgs([]), { kind: "overview" });
   assert.deepEqual(parseLevelArgs(["status"]), { kind: "overview" });
-  assert.deepEqual(parseLevelArgs(["genau"]), { kind: "set", level: "genau", scope: { type: "chat" } });
-  assert.deepEqual(parseLevelArgs(["Complete"]), { kind: "set", level: "komplett", scope: { type: "chat" } });
-  assert.deepEqual(parseLevelArgs(["leicht", "agent", "bob"]), { kind: "set", level: "leicht", scope: { type: "agent", agentId: "bob" } });
-  assert.deepEqual(parseLevelArgs(["agent", "bob", "leicht"]), { kind: "set", level: "leicht", scope: { type: "agent", agentId: "bob" } });
-  assert.deepEqual(parseLevelArgs(["genau", "default"]), { kind: "set", level: "genau", scope: { type: "default" } });
-  assert.deepEqual(parseLevelArgs(["genau", "global"]), { kind: "set", level: "genau", scope: { type: "global" } });
+  assert.deepEqual(parseLevelArgs(["accurate"]), { kind: "set", level: "accurate", scope: { type: "chat" } });
+  assert.deepEqual(parseLevelArgs(["Alive"]), { kind: "set", level: "alive", scope: { type: "chat" } });
+  assert.deepEqual(parseLevelArgs(["aware", "agent", "bob"]), { kind: "set", level: "aware", scope: { type: "agent", agentId: "bob" } });
+  assert.deepEqual(parseLevelArgs(["agent", "bob", "aware"]), { kind: "set", level: "aware", scope: { type: "agent", agentId: "bob" } });
+  assert.deepEqual(parseLevelArgs(["accurate", "default"]), { kind: "set", level: "accurate", scope: { type: "default" } });
+  assert.deepEqual(parseLevelArgs(["accurate", "global"]), { kind: "set", level: "accurate", scope: { type: "global" } });
+  for (const old of ["leicht", "genau", "mitdenkend", "komplett", "light", "precise", "thoughtful", "complete"]) {
+    assert.notEqual(parseLevelArgs([old]).kind, "set", `${old} ist keine Stufe mehr`);
+  }
   assert.deepEqual(parseLevelArgs(["reset"]), { kind: "reset", scope: { type: "chat" } });
   assert.deepEqual(parseLevelArgs(["reset", "agent", "bob"]), { kind: "reset", scope: { type: "agent", agentId: "bob" } });
   assert.deepEqual(parseLevelArgs(["confirm", NONCE.toUpperCase()]), { kind: "confirm", nonce: NONCE });
   assert.equal(parseLevelArgs(["confirm", "nope"]).kind, "invalid");
   assert.equal(parseLevelArgs(["bogus"]).kind, "invalid");
-  assert.equal(parseLevelArgs(["genau", "agent"]).kind, "invalid");
+  assert.equal(parseLevelArgs(["accurate", "agent"]).kind, "invalid");
   // reservierte oder unsichere Agenten-IDs duerfen nie eine Agentenzeile werden
   for (const id of ["default", "global", "GLOBAL", "__proto__", "../x", "a b"]) {
-    const parsed = parseLevelArgs(["genau", "agent", id]);
+    const parsed = parseLevelArgs(["accurate", "agent", id]);
     assert.equal(parsed.kind, "invalid", id);
   }
-  assert.equal(normalizeLevelName("MITDENKEND"), "mitdenkend");
+  assert.equal(normalizeLevelName("ACTIVE"), "active");
   assert.equal(normalizeLevelName("x"), null);
 });
 
@@ -57,17 +60,17 @@ test("button payload fits Telegram's 64 bytes and round-trips", () => {
 });
 
 test("overview and preview render both languages", () => {
-  const raw = { experience: { agents: { main: "genau" } } };
+  const raw = { experience: { agents: { main: "accurate" } } };
   for (const lang of ["de", "en"]) {
     const text = renderLevelOverview({ raw, effective: raw, agentId: "main", agents: ["main", "bob"], lang });
-    assert.match(text, /leicht/);
-    assert.match(text, /komplett/);
+    assert.match(text, /aware/);
+    assert.match(text, /alive/);
     assert.match(text, /bob/);
   }
   const unchosen = renderLevelOverview({ raw: {}, effective: {}, agentId: "main", lang: "de" });
   assert.match(unchosen, /Ungewählt/);
   const target = resolveLevelTarget({ type: "chat" }, "main");
-  const preview = renderLevelPreview({ raw: {}, effective: {}, target, level: "leicht", agentId: "main", lang: "en" });
+  const preview = renderLevelPreview({ raw: {}, effective: {}, target, level: "aware", agentId: "main", lang: "en" });
   assert.match(preview, /Preview/);
   const reset = renderLevelPreview({ raw, effective: raw, target, level: "", agentId: "main", lang: "en" });
   assert.match(reset, /remove the choice/);
@@ -75,11 +78,11 @@ test("overview and preview render both languages", () => {
 
 test("featureLevelNote: names a deviation or a feature above the level, matched by config path", () => {
   const path = (...p) => ["plugins", "entries", PLUGIN_ID, "config", ...p];
-  const raw = { experience: { agents: { main: "leicht" } } };
-  // reranker gehoert erst ab "genau": enable hat keine Wirkung
-  assert.match(featureLevelNote({ raw, agentId: "main", configPath: path("reranker", "enabled"), enable: true, lang: "en" }), /not part of level Light/);
-  // autoRecall gehoert zu leicht: disable weicht ab
-  assert.match(featureLevelNote({ raw, agentId: "main", configPath: path("autoRecall"), enable: false, lang: "de" }), /Weicht von Stufe Leicht ab/);
+  const raw = { experience: { agents: { main: "aware" } } };
+  // reranker gehoert erst ab "accurate": enable hat keine Wirkung
+  assert.match(featureLevelNote({ raw, agentId: "main", configPath: path("reranker", "enabled"), enable: true, lang: "en" }), /not part of level Aware/);
+  // autoRecall gehoert zu aware: disable weicht ab
+  assert.match(featureLevelNote({ raw, agentId: "main", configPath: path("autoRecall"), enable: false, lang: "de" }), /Weicht von Stufe Aware ab/);
   // passt zur Stufe: kein Hinweis
   assert.equal(featureLevelNote({ raw, agentId: "main", configPath: path("autoRecall"), enable: true }), "");
   // anderer Agent ohne Stufe: kein Hinweis
@@ -175,8 +178,8 @@ const run = (h, ctx, args) => h({ ...ctx, args });
 test("overview works without arguments and writes nothing", async (t) => {
   const { handler, writes, dm } = await setup(t);
   const reply = await run(handler, dm("owner"), "level");
-  assert.match(reply.text, /Light/);
-  assert.match(reply.text, /Complete/);
+  assert.match(reply.text, /Aware/);
+  assert.match(reply.text, /Alive/);
   assert.match(reply.text, /Not chosen|no level has been chosen/i);
   assert.equal(writes.length, 0);
 });
@@ -185,13 +188,13 @@ test("alias /level reaches the same router", async (t) => {
   const { alias, dm } = await setup(t);
   assert.equal(typeof alias, "function");
   const reply = await run(alias, dm("owner"), "");
-  assert.match(reply.text, /Light/);
+  assert.match(reply.text, /Aware/);
 });
 
 test("set: preview first, nothing written until confirmed; then only experience.* changes, audit written", async (t) => {
   const { handler, live, writes, dm, baseDbPath } = await setup(t);
   const before = structuredClone(live());
-  const preview = await run(handler, dm("owner"), "level genau");
+  const preview = await run(handler, dm("owner"), "level accurate");
   const nonce = nonceOf(preview);
   assert.ok(nonce, preview.text);
   assert.match(preview.text, /Preview/);
@@ -200,26 +203,26 @@ test("set: preview first, nothing written until confirmed; then only experience.
   const done = await run(handler, dm("owner"), `level confirm ${nonce}`);
   assert.match(done.text, /✅/);
   assert.equal(writes.length, 1);
-  assert.deepEqual(live().experience, { agents: { "agent-a": "genau" } });
+  assert.deepEqual(live().experience, { agents: { "agent-a": "accurate" } });
   const { experience: _e, setupProfile, featuresConfirmedAt, ...rest } = live();
   assert.deepEqual(rest, before, "no single switch changed");
   assert.equal(setupProfile, "custom", "the choice marks the setup as custom when it was empty");
   assert.ok(Date.parse(featuresConfirmedAt) > 0);
   const audit = readFileSync(join(baseDbPath, ".adaptive-learning", "destructive-ops.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
   assert.equal(audit.at(-1).type, "experience.set");
-  assert.equal(audit.at(-1).level, "genau");
+  assert.equal(audit.at(-1).level, "accurate");
   // Replay of the same nonce fails and writes nothing
   const replay = await run(handler, dm("owner"), `level confirm ${nonce}`);
   assert.doesNotMatch(replay.text, /✅/);
   assert.equal(writes.length, 1);
   // The overview now shows the choice
-  assert.match((await run(handler, dm("owner"), "level")).text, /Active for agent-a: Precise|Active for agent-a: Custom selection \(nearest level Precise/);
+  assert.match((await run(handler, dm("owner"), "level")).text, /Level for agent-a: Accurate|Level for agent-a: Custom selection \(nearest level Accurate/);
   // Same choice again is a no-op without confirmation
-  assert.match((await run(handler, dm("owner"), "level genau")).text, /Nothing to change/);
+  assert.match((await run(handler, dm("owner"), "level accurate")).text, /Nothing to change/);
 });
 
 test("reset removes the row; reset without a row writes nothing", async (t) => {
-  const { handler, live, writes, dm } = await setup(t, { extraConfig: { experience: { agents: { "agent-a": "leicht" } } } });
+  const { handler, live, writes, dm } = await setup(t, { extraConfig: { experience: { agents: { "agent-a": "aware" } } } });
   const preview = await run(handler, dm("owner"), "level reset");
   await run(handler, dm("owner"), `level confirm ${nonceOf(preview)}`);
   assert.equal("experience" in live(), false);
@@ -230,24 +233,24 @@ test("reset removes the row; reset without a row writes nothing", async (t) => {
 
 test("scopes: default and global rows, unknown and reserved agents", async (t) => {
   const { handler, live, dm } = await setup(t);
-  const d = await run(handler, dm("owner"), "level leicht default");
+  const d = await run(handler, dm("owner"), "level aware default");
   await run(handler, dm("owner"), `level confirm ${nonceOf(d)}`);
-  const g = await run(handler, dm("owner"), "level komplett global");
+  const g = await run(handler, dm("owner"), "level alive global");
   await run(handler, dm("owner"), `level confirm ${nonceOf(g)}`);
-  const other = await run(handler, dm("owner"), "level genau agent agent-b");
+  const other = await run(handler, dm("owner"), "level accurate agent agent-b");
   await run(handler, dm("owner"), `level confirm ${nonceOf(other)}`);
-  assert.deepEqual(live().experience, { level: "komplett", agents: { default: "leicht", "agent-b": "genau" } });
-  assert.match((await run(handler, dm("owner"), "level genau agent nobody")).text, /not known/);
-  assert.match((await run(handler, dm("owner"), "level genau agent default")).text, /not an agent id/);
+  assert.deepEqual(live().experience, { level: "alive", agents: { default: "aware", "agent-b": "accurate" } });
+  assert.match((await run(handler, dm("owner"), "level accurate agent nobody")).text, /not known/);
+  assert.match((await run(handler, dm("owner"), "level accurate agent default")).text, /not an agent id/);
 });
 
 test("authorization: stranger, whitelist group, no-whitelist group, blocked config commands", async (t) => {
   {
     const { handler, writes, dm, group } = await setup(t, { security: { allowedUserIds: ["owner"] } });
-    const stranger = await run(handler, dm("stranger"), "level genau");
+    const stranger = await run(handler, dm("stranger"), "level accurate");
     assert.match(stranger.text, /^🔒/);
     assert.equal(nonceOf(stranger), undefined);
-    const inGroup = await run(handler, group("owner"), "level genau");
+    const inGroup = await run(handler, group("owner"), "level accurate");
     assert.match(inGroup.text, /private chat/);
     assert.match(inGroup.text, /dashboard/i);
     assert.equal(nonceOf(inGroup), undefined);
@@ -258,21 +261,21 @@ test("authorization: stranger, whitelist group, no-whitelist group, blocked conf
   }
   {
     const { handler, writes, dm, group } = await setup(t);
-    assert.match((await run(handler, group("member"), "level genau")).text, /private chat/);
-    const ok = await run(handler, dm("owner"), "level genau");
+    assert.match((await run(handler, group("member"), "level accurate")).text, /private chat/);
+    const ok = await run(handler, dm("owner"), "level accurate");
     assert.ok(nonceOf(ok));
     assert.equal(writes.length, 0);
   }
   {
     const { handler, dm } = await setup(t, { security: { allowedUserIds: ["owner"], allowChatConfigCommands: false } });
-    const blocked = await run(handler, dm("owner"), "level genau");
+    const blocked = await run(handler, dm("owner"), "level accurate");
     assert.equal(nonceOf(blocked), undefined);
   }
 });
 
 test("a nonce is bound to user and chat; a group or cron turn cannot redeem it", async (t) => {
   const { handler, live, writes, dm, group } = await setup(t, { security: { allowedUserIds: ["owner", "other"] } });
-  const nonce = nonceOf(await run(handler, dm("owner"), "level genau"));
+  const nonce = nonceOf(await run(handler, dm("owner"), "level accurate"));
   for (const ctx of [dm("other"), dm("owner", "99999"), group("owner"), { ...dm("owner"), channel: "cron", origin: "cron", sessionKey: "agent:agent-a:cron:job" }]) {
     let reply;
     try { reply = await run(handler, ctx, `level confirm ${nonce}`); } catch { reply = { text: "threw" }; }
@@ -287,14 +290,14 @@ test("a cron turn cannot even start a change", async (t) => {
   const { handler, writes, dm } = await setup(t, { security: { allowedUserIds: ["owner"] } });
   const cron = { ...dm("owner"), channel: "cron", origin: "cron", sessionKey: "agent:agent-a:cron:job" };
   let reply;
-  try { reply = await run(handler, cron, "level genau"); } catch { reply = { text: "threw" }; }
+  try { reply = await run(handler, cron, "level accurate"); } catch { reply = { text: "threw" }; }
   assert.equal(nonceOf(reply), undefined);
   assert.equal(writes.length, 0);
 });
 
 test("cancel consumes the nonce and writes nothing", async (t) => {
   const { handler, writes, dm } = await setup(t);
-  const nonce = nonceOf(await run(handler, dm("owner"), "level genau"));
+  const nonce = nonceOf(await run(handler, dm("owner"), "level accurate"));
   assert.match((await run(handler, dm("owner"), `level cancel ${nonce}`)).text, /Cancelled/);
   assert.doesNotMatch((await run(handler, dm("owner"), `level confirm ${nonce}`)).text, /✅/);
   assert.equal(writes.length, 0);
@@ -305,7 +308,7 @@ test("buttons: click confirms, a click by another sender or in a group is refuse
   const levelHandler = interactive.find((h) => h.namespace === "plurl");
   assert.ok(levelHandler, "interactive handler registered");
   // In a Telegram DM the sender id is the chat id; the click carries the same tuple.
-  const reply = await run(handler, dm("12345"), "level mitdenkend");
+  const reply = await run(handler, dm("12345"), "level active");
   const nonce = nonceOf(reply);
   const yes = reply.channelData.telegram.buttons[0][0].callback_data;
   assert.equal(yes, levelButtonData("y", nonce));
@@ -325,20 +328,20 @@ test("buttons: click confirms, a click by another sender or in a group is refuse
   const okClick = await click();
   assert.deepEqual(okClick, { handled: true });
   assert.equal(writes.length, 1);
-  assert.deepEqual(live().experience, { agents: { "agent-a": "mitdenkend" } });
+  assert.deepEqual(live().experience, { agents: { "agent-a": "active" } });
   assert.match(edits.at(-1), /✅/);
 });
 
 test("/enable and /disable name a deviation from the chosen level", async (t) => {
-  const { handler, dm, workspaceDir } = await setup(t, { extraConfig: { experience: { agents: { "agent-a": "leicht" } } } });
+  const { handler, dm, workspaceDir } = await setup(t, { extraConfig: { experience: { agents: { "agent-a": "aware" } } } });
   const configPath = join(workspaceDir, "openclaw.json");
   mkdirSync(workspaceDir, { recursive: true });
   writeFileSync(configPath, JSON.stringify({ plugins: { entries: { [PLUGIN_ID]: { config: {} } } } }));
   bindHostPaths({ configPathOverride: () => configPath });
   const enabled = await run(handler, dm("owner"), "enable reranker");
-  assert.match(enabled.text, /not part of level Light/);
+  assert.match(enabled.text, /not part of level Aware/);
   const disabled = await run(handler, dm("owner"), "disable autoRecall");
-  assert.match(disabled.text, /Deviates from level Light/);
+  assert.match(disabled.text, /Deviates from level Aware/);
   assert.equal(existsSync(configPath), true);
 });
 
@@ -399,11 +402,11 @@ test("Engine.runCommand: subagent, background and system origins cannot start a 
   });
   const principal = { agentId: "agent-a", channel: "telegram", accountId: "account-a", chat: { id: "chat-a", kind: "direct" }, trust: "proved" };
   for (const agent of [{ origin: "subagent", background: false }, { origin: "user", background: true }, { origin: "system", background: true }]) {
-    const reply = await engine.runCommand("plur1bus", "level genau", principal, agent);
+    const reply = await engine.runCommand("plur1bus", "level accurate", principal, agent);
     assert.match(reply.text, /^🔒/, reply.text);
     assert.equal(nonceOf(reply), undefined);
   }
-  const ok = await engine.runCommand("plur1bus", "level genau", principal, { origin: "user", background: false });
+  const ok = await engine.runCommand("plur1bus", "level accurate", principal, { origin: "user", background: false });
   assert.ok(nonceOf(ok), ok.text);
   assert.equal(writes.length, 0);
 });

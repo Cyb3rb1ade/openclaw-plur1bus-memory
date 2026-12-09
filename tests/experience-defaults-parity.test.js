@@ -1,6 +1,6 @@
 // 7.26.0: Drei Quellen kennen die Standardwerte der Funktionen: das Manifest
 // (Schema), lib/feature-definitions.js und das Dashboard
-// (CANONICAL_FEATURE_OVERRIDES). Die Stufe "komplett" soll genau dem
+// (CANONICAL_FEATURE_OVERRIDES). Die Stufe "alive" soll accurate dem
 // entsprechen, was ein Bestand ohne Stufe ohnehin tut (manifestConfigDefaults).
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -45,30 +45,30 @@ test("die Standardwerte in feature-definitions.js stimmen mit dem Manifest ueber
   }
 });
 
-test("Stufe komplett = Manifest-Standard, mit zwei benannten Ausnahmen", () => {
+test("Stufe alive = Manifest-Standard, mit zwei benannten Ausnahmen", () => {
   const caps = { vault: true, skillWorkshop: true };
   const state = classifyExperienceState(defaults, "main", { capabilities: caps });
   assert.equal(state.state, "unchosen");
-  assert.equal(state.nearest, "komplett");
-  assert.deepEqual(state.deviations, [], "ohne Stufe verhaelt sich der Bestand wie komplett");
+  assert.equal(state.nearest, "alive");
+  assert.deepEqual(state.deviations, [], "ohne Stufe verhaelt sich der Bestand wie alive");
 
-  const preview = previewExperienceLevel(defaults, "komplett", "main", { raw: {}, capabilities: caps });
-  assert.deepEqual(preview.on, [], "komplett schaltet gegenueber dem Standard nichts ein");
-  assert.deepEqual(preview.off, [], "komplett schaltet gegenueber dem Standard nichts aus");
+  const preview = previewExperienceLevel(defaults, "alive", "main", { raw: {}, capabilities: caps });
+  assert.deepEqual(preview.on, [], "alive schaltet gegenueber dem Standard nichts ein");
+  assert.deepEqual(preview.off, [], "alive schaltet gegenueber dem Standard nichts aus");
   assert.deepEqual(preview.noEffect, []);
 
   // Ausnahme 1: ohne Vault bleiben Bridge und Reviews aus, obwohl der Standard "an" sagt.
-  const noVault = previewExperienceLevel(defaults, "komplett", "main", { raw: {}, capabilities: { vault: false, skillWorkshop: true } });
+  const noVault = previewExperienceLevel(defaults, "alive", "main", { raw: {}, capabilities: { vault: false, skillWorkshop: true } });
   assert.deepEqual([...noVault.noEffect].sort(), ["eveningReview", "morningReview", "obsidianBridge"]);
   for (const id of ["obsidianBridge", "morningReview", "eveningReview"]) {
-    assert.equal(featureEnabled(defaults, "main", id, { raw: { experience: { level: "komplett" } }, capabilities: { vault: false } }), false, id);
+    assert.equal(featureEnabled(defaults, "main", id, { raw: { experience: { level: "alive" } }, capabilities: { vault: false } }), false, id);
   }
 
   // Ausnahme 2: die Stufe hebt die Obergrenze fuer Promotionen von 0 (unbegrenzt) auf 8.
   assert.equal(defaults.schicht15.maxPromotionsPerRun, 0);
-  assert.equal(levelValue(defaults, "main", "schicht15.maxPromotionsPerRun", 0, { raw: { experience: { level: "komplett" } } }), 8);
-  assert.equal(levelValue(defaults, "main", "schicht15.maxPromotionsPerRun", 0, { raw: { experience: { level: "genau" } } }), 0);
-  assert.equal(levelValue(defaults, "main", "schicht15.maxPromotionsPerRun", 3, { raw: { experience: { level: "komplett" }, schicht15: { maxPromotionsPerRun: 3 } } }), 3);
+  assert.equal(levelValue(defaults, "main", "schicht15.maxPromotionsPerRun", 0, { raw: { experience: { level: "alive" } } }), 8);
+  assert.equal(levelValue(defaults, "main", "schicht15.maxPromotionsPerRun", 0, { raw: { experience: { level: "accurate" } } }), 0);
+  assert.equal(levelValue(defaults, "main", "schicht15.maxPromotionsPerRun", 3, { raw: { experience: { level: "alive" }, schicht15: { maxPromotionsPerRun: 3 } } }), 3);
 });
 
 test("die Zahl der abgeschalteten Funktionen sinkt mit jeder Stufe bis auf null", () => {
@@ -80,5 +80,5 @@ test("die Zahl der abgeschalteten Funktionen sinkt mit jeder Stufe bis auf null"
     if (previous >= 0) assert.ok(offCount <= previous, `${level} schaltet nicht mehr aus als die Stufe darunter`);
     previous = offCount;
   }
-  assert.equal(previous, 0, "komplett schaltet nichts aus");
+  assert.equal(previous, 0, "alive schaltet nichts aus");
 });

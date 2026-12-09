@@ -14,13 +14,13 @@ import { JOB_NAMES } from "../engine/jobs/job-specs.js";
 const effective = (raw = {}) => resolveEffectiveConfig(raw);
 
 test("resolve: agent > default > global > unset", () => {
-  const raw = { experience: { level: "genau", agents: { default: "mitdenkend", main: "leicht" } } };
-  assert.deepEqual(resolveExperienceLevel(raw, "main"), { level: "leicht", source: "agent" });
-  assert.deepEqual(resolveExperienceLevel(raw, "bern"), { level: "mitdenkend", source: "default" });
-  assert.deepEqual(resolveExperienceLevel({ experience: { level: "genau" } }, "x"), { level: "genau", source: "global" });
+  const raw = { experience: { level: "accurate", agents: { default: "active", main: "aware" } } };
+  assert.deepEqual(resolveExperienceLevel(raw, "main"), { level: "aware", source: "agent" });
+  assert.deepEqual(resolveExperienceLevel(raw, "bern"), { level: "active", source: "default" });
+  assert.deepEqual(resolveExperienceLevel({ experience: { level: "accurate" } }, "x"), { level: "accurate", source: "global" });
   assert.deepEqual(resolveExperienceLevel({}, "x"), { level: null, source: "unset" });
   assert.deepEqual(resolveExperienceLevel({ experience: { level: "bogus" } }, "x"), { level: null, source: "unset" });
-  assert.deepEqual(resolveExperienceLevel({ experience: { agents: { __proto__x: "leicht" } } }, "__proto__"), { level: null, source: "unset" });
+  assert.deepEqual(resolveExperienceLevel({ experience: { agents: { __proto__x: "aware" } } }, "__proto__"), { level: null, source: "unset" });
 });
 
 test("featureEnabled: unset returns the derived value untouched", () => {
@@ -31,31 +31,31 @@ test("featureEnabled: unset returns the derived value untouched", () => {
 });
 
 test("featureEnabled: levels switch features by rank", () => {
-  const raw = { experience: { level: "leicht" } };
+  const raw = { experience: { level: "aware" } };
   const cfg = effective(raw);
   assert.equal(featureEnabled(cfg, "a", "autoRecall", { raw }), true);
   assert.equal(featureEnabled(cfg, "a", "reranker", { raw }), false);
   assert.equal(featureEnabled(cfg, "a", "merging", { raw }), false);
-  const genau = { experience: { level: "genau" } };
-  assert.equal(featureEnabled(cfg, "a", "reranker", { raw: genau }), true);
-  assert.equal(featureEnabled(cfg, "a", "criticalPush", { raw: genau }), false);
-  assert.equal(featureEnabled(cfg, "a", "emotionT3", { raw: { experience: { level: "mitdenkend" } } }), true);
+  const accurate = { experience: { level: "accurate" } };
+  assert.equal(featureEnabled(cfg, "a", "reranker", { raw: accurate }), true);
+  assert.equal(featureEnabled(cfg, "a", "criticalPush", { raw: accurate }), false);
+  assert.equal(featureEnabled(cfg, "a", "emotionT3", { raw: { experience: { level: "active" } } }), true);
 });
 
 test("featureEnabled: explicit global false is a ceiling", () => {
-  const raw = { reranker: { enabled: false }, experience: { level: "komplett" } };
+  const raw = { reranker: { enabled: false }, experience: { level: "alive" } };
   assert.equal(featureEnabled(effective(raw), "a", "reranker", { raw }), false);
 });
 
 test("featureEnabled: a level turns on an unset, runtime-switchable feature but not a construction-bound one", () => {
-  const raw = { experience: { level: "komplett" } };
+  const raw = { experience: { level: "alive" } };
   const cfg = { ...effective(raw), recall: { scopeArm: { enabled: false } }, reranker: { enabled: false } };
   assert.equal(featureEnabled(cfg, "a", "scopeArm", { raw }), true);
   assert.equal(featureEnabled(cfg, "a", "reranker", { raw }), false);
 });
 
 test("featureEnabled: requirements", () => {
-  const raw = { experience: { level: "komplett" } };
+  const raw = { experience: { level: "alive" } };
   const cfg = effective(raw);
   assert.equal(featureEnabled(cfg, "a", "skillMiner", { raw, capabilities: { skillWorkshop: false } }), false);
   assert.equal(featureEnabled(cfg, "a", "personaVoice", { raw, capabilities: { skillWorkshop: false } }), false);
@@ -66,7 +66,7 @@ test("featureEnabled: requirements", () => {
 });
 
 test("featureEnabled: per-agent rows and global-only features", () => {
-  const raw = { experience: { level: "komplett", agents: { main: "leicht" } } };
+  const raw = { experience: { level: "alive", agents: { main: "aware" } } };
   const cfg = effective(raw);
   assert.equal(featureEnabled(cfg, "main", "afterthought", { raw }), false);
   assert.equal(featureEnabled(cfg, "other", "afterthought", { raw }), true);
@@ -76,39 +76,39 @@ test("featureEnabled: per-agent rows and global-only features", () => {
 });
 
 test("decision uses and jobs follow the level", () => {
-  const leicht = { experience: { level: "leicht" } };
-  assert.equal(decisionUseEnabled(leicht, "a", "reminder"), true);
-  assert.equal(decisionUseEnabled(leicht, "a", "captureChunking"), false);
-  assert.equal(decisionUseEnabled({ experience: { level: "genau" } }, "a", "jevRecallFilter"), true);
-  assert.equal(decisionUseEnabled({ experience: { level: "genau" } }, "a", "jevEmotion"), false);
+  const aware = { experience: { level: "aware" } };
+  assert.equal(decisionUseEnabled(aware, "a", "reminder"), true);
+  assert.equal(decisionUseEnabled(aware, "a", "captureChunking"), false);
+  assert.equal(decisionUseEnabled({ experience: { level: "accurate" } }, "a", "jevRecallFilter"), true);
+  assert.equal(decisionUseEnabled({ experience: { level: "accurate" } }, "a", "jevEmotion"), false);
   assert.equal(decisionUseEnabled({}, "a", "jevEmotion"), true);
-  assert.equal(jobAllowed(leicht, "a", "consolidate-daily"), false);
-  assert.equal(jobAllowed(leicht, "a", "embedding-drain"), true);
-  assert.equal(jobAllowed(leicht, "a", "gc-run"), true);
-  assert.equal(jobAllowed({ experience: { level: "mitdenkend" } }, "a", "afterthought"), false);
-  assert.equal(jobAllowed({ experience: { level: "komplett" } }, "a", "afterthought"), true);
+  assert.equal(jobAllowed(aware, "a", "consolidate-daily"), false);
+  assert.equal(jobAllowed(aware, "a", "embedding-drain"), true);
+  assert.equal(jobAllowed(aware, "a", "gc-run"), true);
+  assert.equal(jobAllowed({ experience: { level: "active" } }, "a", "afterthought"), false);
+  assert.equal(jobAllowed({ experience: { level: "alive" } }, "a", "afterthought"), true);
   assert.equal(jobAllowed({}, "a", "afterthought"), true);
   for (const name of Object.keys(JOB_MIN_LEVEL)) assert.ok(JOB_NAMES.includes(name), name);
 });
 
 test("levelValue: schicht15 promotions only when not explicitly set", () => {
-  const raw = { experience: { level: "mitdenkend" } };
+  const raw = { experience: { level: "active" } };
   assert.equal(levelValue(effective(raw), "a", "schicht15.maxPromotionsPerRun", 0, { raw }), 8);
-  const explicit = { schicht15: { maxPromotionsPerRun: 3 }, experience: { level: "mitdenkend" } };
+  const explicit = { schicht15: { maxPromotionsPerRun: 3 }, experience: { level: "active" } };
   assert.equal(levelValue(effective(explicit), "a", "schicht15.maxPromotionsPerRun", 3, { raw: explicit }), 3);
   assert.equal(levelValue({}, "a", "schicht15.maxPromotionsPerRun", 0, { raw: {} }), 0);
-  assert.equal(levelValue(effective(raw), "a", "schicht15.maxPromotionsPerRun", 0, { raw: { experience: { level: "genau" } } }), 0);
+  assert.equal(levelValue(effective(raw), "a", "schicht15.maxPromotionsPerRun", 0, { raw: { experience: { level: "accurate" } } }), 0);
 });
 
 test("preview lists on/off/unchanged/noEffect and warnings", () => {
   const cfg = effective({});
-  const p = previewExperienceLevel(cfg, "leicht", "main");
+  const p = previewExperienceLevel(cfg, "aware", "main");
   assert.ok(p.off.includes("reranker") && p.off.includes("merging"));
   assert.ok(p.unchanged.includes("autoRecall"));
   assert.equal(p.decision.reminder, true);
   assert.equal(p.decision.captureChunking, false);
   const capped = effective({ reranker: { enabled: false } });
-  const q = previewExperienceLevel(capped, "genau", "main", { raw: { reranker: { enabled: false } } });
+  const q = previewExperienceLevel(capped, "accurate", "main", { raw: { reranker: { enabled: false } } });
   assert.ok(q.noEffect.includes("reranker"));
   assert.ok(q.warnings.some((w) => w.feature === "reranker"));
   assert.throws(() => previewExperienceLevel(cfg, "nope", "main"), TypeError);
@@ -118,13 +118,13 @@ test("classify: unchosen, level, custom", () => {
   const cfg = effective({});
   const un = classifyExperienceState(cfg, "main");
   assert.equal(un.state, "unchosen");
-  assert.equal(un.nearest, "komplett");
-  const raw = { experience: { level: "genau" } };
+  assert.equal(un.nearest, "alive");
+  const raw = { experience: { level: "accurate" } };
   assert.equal(classifyExperienceState(cfg, "main", { raw }).state, "level");
-  const rawCapped = { experience: { level: "genau" }, semanticLens: { enabled: false } };
+  const rawCapped = { experience: { level: "accurate" }, semanticLens: { enabled: false } };
   const custom = classifyExperienceState(effective(rawCapped), "main", { raw: rawCapped });
   assert.equal(custom.state, "custom");
-  assert.equal(custom.nearest, "genau");
+  assert.equal(custom.nearest, "accurate");
   assert.deepEqual(custom.deviations.map((d) => d.feature), ["semanticLens"]);
 });
 
@@ -145,13 +145,13 @@ test("table defaults match the manifest defaults", () => {
 });
 
 test("patch building", () => {
-  assert.deepEqual(buildExperiencePatch("genau", "global"), { path: ["experience", "level"], value: "genau", remove: false });
+  assert.deepEqual(buildExperiencePatch("accurate", "global"), { path: ["experience", "level"], value: "accurate", remove: false });
   assert.deepEqual(buildExperiencePatch("", "main").remove, true);
-  assert.deepEqual(buildExperiencePatch("leicht", "default").path, ["experience", "agents", "default"]);
+  assert.deepEqual(buildExperiencePatch("aware", "default").path, ["experience", "agents", "default"]);
   assert.throws(() => buildExperiencePatch("zzz", "main"), { code: "denied_choice" });
-  assert.throws(() => buildExperiencePatch("leicht", "../x"), { code: "denied_choice" });
-  const c1 = applyExperiencePatch({ a: 1 }, buildExperiencePatch("genau", "main"));
-  assert.deepEqual(c1, { a: 1, experience: { agents: { main: "genau" } } });
+  assert.throws(() => buildExperiencePatch("aware", "../x"), { code: "denied_choice" });
+  const c1 = applyExperiencePatch({ a: 1 }, buildExperiencePatch("accurate", "main"));
+  assert.deepEqual(c1, { a: 1, experience: { agents: { main: "accurate" } } });
   assert.deepEqual(applyExperiencePatch(c1, buildExperiencePatch("", "main")), { a: 1 });
 });
 
@@ -170,16 +170,16 @@ test("mutator writes without reload, validates first, audits, skips no-ops", asy
   let written = 0;
   const validate = (c) => resolveEffectiveConfig(c);
   const set = createExperienceMutator({ api, validate, guarded: GUARDED_SETTING_IDS, audit: (e) => audit.push(e), onWritten: () => { written += 1; } });
-  const res = await set({ scope: "main", level: "genau", actor: "u1" });
+  const res = await set({ scope: "main", level: "accurate", actor: "u1" });
   assert.equal(res.changed, true);
   assert.equal(calls[0].afterWrite.mode, "none");
   const cfg = draft.plugins.entries["memory-lancedb-namespaced"].config;
-  assert.deepEqual(cfg.experience, { agents: { main: "genau" } });
+  assert.deepEqual(cfg.experience, { agents: { main: "accurate" } });
   assert.equal(cfg.autoCapture, true, "no single switch is written");
   assert.equal(audit.length, 1);
   assert.equal(audit[0].previous, "");
   assert.equal(written, 1);
-  assert.equal((await set({ scope: "main", level: "genau" })).changed, false);
+  assert.equal((await set({ scope: "main", level: "accurate" })).changed, false);
   assert.equal(audit.length, 1);
   const reset = await set({ scope: "main", level: "" });
   assert.equal(reset.changed, true);
@@ -189,7 +189,7 @@ test("mutator writes without reload, validates first, audits, skips no-ops", asy
 test("mutator refuses a bad level or a failing validation and leaves the config alone", async () => {
   const { api, draft } = fakeApi({});
   const set = createExperienceMutator({ api, validate: () => { throw new Error("schema"); }, guarded: GUARDED_SETTING_IDS });
-  await assert.rejects(set({ scope: "main", level: "genau" }), /schema/);
+  await assert.rejects(set({ scope: "main", level: "accurate" }), /schema/);
   assert.deepEqual(draft.plugins.entries["memory-lancedb-namespaced"].config, {});
   await assert.rejects(set({ scope: "main", level: "x" }), { code: "denied_choice" });
 });
@@ -204,7 +204,7 @@ test("mutator rejects a table with a guarded path", () => {
 });
 
 test("gate re-reads experience.* with a TTL cache and no restart", () => {
-  let raw = { experience: { level: "leicht" } };
+  let raw = { experience: { level: "aware" } };
   let reads = 0;
   let clock = 1000;
   const cfg = effective({});
@@ -212,13 +212,13 @@ test("gate re-reads experience.* with a TTL cache and no restart", () => {
   assert.equal(gate.enabled("a", "merging", true), false);
   assert.equal(gate.enabled("a", "reranker", true), false);
   assert.equal(reads, 1, "cached within the TTL");
-  raw = { experience: { level: "komplett" } };
+  raw = { experience: { level: "alive" } };
   assert.equal(gate.enabled("a", "merging", true), false, "still cached");
   clock += 1500;
   assert.equal(gate.enabled("a", "merging", true), true);
-  raw = { experience: { agents: { a: "genau" } } };
+  raw = { experience: { agents: { a: "accurate" } } };
   gate.invalidate();
-  assert.equal(gate.level("a").level, "genau");
+  assert.equal(gate.level("a").level, "accurate");
   assert.equal(gate.enabled("a", "merging", true), false);
   assert.equal(gate.enabled("b", "merging", true), true, "b is unset: derived value untouched");
   raw = {};
@@ -229,14 +229,14 @@ test("gate re-reads experience.* with a TTL cache and no restart", () => {
 });
 
 test("gate survives a throwing or missing reader", () => {
-  const cfg = effective({ experience: { level: "leicht" } });
+  const cfg = effective({ experience: { level: "aware" } });
   const gate = createExperienceGate({ cfg, readRaw: () => { throw new Error("x"); } });
   assert.equal(gate.enabled("a", "merging", true), false);
   assert.equal(createExperienceGate({ cfg: effective({}) }).enabled("a", "merging", true), true);
 });
 
 test("levels are ordered", () => {
-  assert.deepEqual([...EXPERIENCE_LEVELS], ["leicht", "genau", "mitdenkend", "komplett"]);
+  assert.deepEqual([...EXPERIENCE_LEVELS], ["aware", "accurate", "active", "alive"]);
 });
 
 test("mutator write is visible to the gate on the next read without a reload", async () => {
@@ -245,7 +245,7 @@ test("mutator write is visible to the gate on the next read without a reload", a
   const gate = createExperienceGate({ cfg: effective({}), readRaw: entry, ttlMs: 60_000 });
   assert.equal(gate.enabled("a", "reranker", true), true);
   const set = createExperienceMutator({ api, validate: (c) => resolveEffectiveConfig(c), guarded: GUARDED_SETTING_IDS, onWritten: () => gate.invalidate() });
-  await set({ scope: "a", level: "leicht" });
+  await set({ scope: "a", level: "aware" });
   assert.equal(calls[0].afterWrite.mode, "none");
   assert.equal(gate.enabled("a", "reranker", true), false);
   assert.equal(gate.enabled("b", "reranker", true), true);

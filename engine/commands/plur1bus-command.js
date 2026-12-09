@@ -226,7 +226,7 @@ export function createPlur1busCommandRunner(ctx) {
     const id = tokens[2] || "";
 
     // 7.26.0 Erlebnis-Stufe: Morgen-/Abend-Review nur, wenn die Stufe des Agenten
-    // sie enthaelt (ab "komplett"). Cron-Laeufe bleiben still; ohne Stufe unveraendert.
+    // sie enthaelt (ab "alive"). Cron-Laeufe bleiben still; ohne Stufe unveraendert.
     const reviewKind = REVIEW_ACTIONS.get(actionKey === "obsidian" ? (tokens[1] || "").toLowerCase() : actionKey);
     if (reviewKind && experienceGate && !experienceGate.enabled(commandCtx?.agentId || "default", reviewKind, true)) {
       const cronRun = commandCtx?.channel === "cron" || commandCtx?.origin === "cron";
@@ -535,8 +535,8 @@ export function createPlur1busCommandRunner(ctx) {
             lines.push("", ...renderExperienceQuestion({ lang: startLang, suggestion, effectiveCfg: cfg }));
           } else {
             lines.push(startLang === "de"
-              ? "Wählen: /plur1bus setup leicht | genau | mitdenkend | komplett (gilt sofort)."
-              : "Choose: /plur1bus setup light | precise | thoughtful | complete (takes effect at once).");
+              ? "Wählen: /plur1bus setup aware | accurate | active | alive (gilt sofort)."
+              : "Choose: /plur1bus setup aware | accurate | active | alive (takes effect at once).");
           }
         }
       }
@@ -704,17 +704,17 @@ export function createPlur1busCommandRunner(ctx) {
         const preview = await runLevelCommand({ ...commandCtx, args: `${levelChoice} global` }, memoryCtx, agentContext);
         const wantsLocalReranker = tokens.includes("--local-reranker");
         if (!wantsLocalReranker) {
-          if (levelRank(levelChoice) >= levelRank("genau") && !hostedRerankerKey(cfg)) {
+          if (levelRank(levelChoice) >= levelRank("accurate") && !hostedRerankerKey(cfg)) {
             const hint = lang === "de"
-              ? "Kein Reranker-Schlüssel gefunden. Einen lokalen Reranker lädst du nur auf Wunsch: /plur1bus setup genau --local-reranker"
-              : "No reranker key found. A local reranker is downloaded only on request: /plur1bus setup precise --local-reranker";
+              ? "Kein Reranker-Schlüssel gefunden. Einen lokalen Reranker lädst du nur auf Wunsch: /plur1bus setup accurate --local-reranker"
+              : "No reranker key found. A local reranker is downloaded only on request: /plur1bus setup accurate --local-reranker";
             return { ...preview, text: `${preview.text}\n\n${hint}` };
           }
           return preview;
         }
         let rerankerLine;
-        if (levelRank(levelChoice) < levelRank("genau")) {
-          rerankerLine = lang === "de" ? "Ein lokaler Reranker gehört erst ab Genau dazu; es wurde keiner eingerichtet." : "A local reranker belongs to Precise and above; none was set up.";
+        if (levelRank(levelChoice) < levelRank("accurate")) {
+          rerankerLine = lang === "de" ? "Ein lokaler Reranker gehört erst ab Accurate dazu; es wurde keiner eingerichtet." : "A local reranker belongs to Accurate and above; none was set up.";
         } else {
           try {
             await createRerankerMutator(hostMutatorOptions(host))(RERANKER_CHOICES.find((c) => c.id === "local-bge"));
@@ -730,8 +730,8 @@ export function createPlur1busCommandRunner(ctx) {
       }
       if (!profileName) {
         const extra = lang === "de"
-          ? "\n\nErlebnis-Stufen (gilt sofort): /plur1bus setup leicht | genau | mitdenkend | komplett\n"
-          : "\n\nExperience levels (take effect at once): /plur1bus setup light | precise | thoughtful | complete\n";
+          ? "\n\nErlebnis-Stufen (gilt sofort): /plur1bus setup aware | accurate | active | alive\n"
+          : "\n\nExperience levels (take effect at once): /plur1bus setup aware | accurate | active | alive\n";
         return { text: `${t("plur1bus.setup_profiles", { lang, tone })}${extra}${renderLevelTable(lang).join("\n")}` };
       }
       let profile;

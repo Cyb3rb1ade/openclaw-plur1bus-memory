@@ -230,15 +230,15 @@ the next turn or job without a restart. Choose one per agent
 
 | Level | Short | Cost |
 | --- | --- | --- |
-| Light (`leicht`) | Remember and find again. | Embeddings only, no LLM calls. |
-| Precise (`genau`) | Better hits. | Light, plus reranker, semantic lens and query refinement on every recall. |
-| Thoughtful (`mitdenkend`) | The agent also thinks between conversations. | Precise, plus background LLM calls: merging, daily consolidation, moods, key knowledge, critical push. |
-| Complete (`komplett`) | All features. | Thoughtful, plus skills, persona, afterthought and Obsidian reviews. |
+| Aware (`aware`) | Remember and find again. | Embeddings only, no LLM calls. |
+| Accurate (`accurate`) | Better hits. | Aware, plus reranker, semantic lens and query refinement on every recall. |
+| Active (`active`) | The agent also thinks between conversations. | Accurate, plus background LLM calls: merging, daily consolidation, moods, key knowledge, critical push. |
+| Alive (`alive`) | All features. | Active, plus skills, persona, afterthought and Obsidian reviews. |
 
 New installations get the choice from `/plur1bus start` and answer with
-`/plur1bus setup light|precise|thoughtful|complete`. Existing installations are
+`/plur1bus setup aware|accurate|active|alive`. Existing installations are
 not changed: without `experience.level` they stay "unchosen" and behave as
-Complete does today. Nothing is written on update; a notice appears in
+Alive does today. Nothing is written on update; a notice appears in
 `/plur1bus state`, `/plur1bus start`, the dashboard and once in the start log.
 [Levels, decision model and jobs](docs/experience-levels.md)
 
