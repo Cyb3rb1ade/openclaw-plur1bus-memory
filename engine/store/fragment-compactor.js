@@ -174,6 +174,7 @@ export function createFragmentCompactor({
       return done;
     }
     const reason = String(result?.reason || "unknown");
+    if (!(result?.busy === true && result.foreignLock === true)) foreignLockWarned.delete(agentId);
     if (reason === "no-table" || reason === "shutdown" || result?.busy === true) {
       const skipReason = result?.busy === true ? (result.foreignLock === true ? "foreign-lock" : "busy") : reason === "shutdown" ? "closed" : "no-table";
       if (skipReason === "foreign-lock") {

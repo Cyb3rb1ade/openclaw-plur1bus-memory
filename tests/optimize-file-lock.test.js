@@ -180,6 +180,46 @@ describe("cross-process optimize lock (adapter)", () => {
     assert.equal(free.ok, true);
   });
 
+  it("a second in-process optimize never overlaps a timed-out native one (no file lock)", async () => {
+    const { basePath } = makeStore();
+    const native = deferred();
+    let active = 0;
+    let maxActive = 0;
+    let started = 0;
+    const table = {
+      optimize: async () => {
+        started += 1;
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        try {
+          if (started === 1) await native.promise;
+        } finally {
+          active -= 1;
+        }
+        return {};
+      },
+    };
+    const adapter = createDbAdapter({ basePath, optimizeFileLock: false, getTable: async () => table, logger: logs().logger });
+    const realSetTimeout = global.setTimeout;
+    global.setTimeout = (fn, ms, ...rest) => realSetTimeout(fn, ms >= 10_000 && ms <= 600_000 ? 20 : ms, ...rest);
+    let first;
+    try {
+      first = await adapter.optimizeTable("agent-x", { timeoutMs: 10_000 }).then(() => null, (err) => err);
+    } finally {
+      global.setTimeout = realSetTimeout;
+    }
+    assert.equal(first?.name, "TimeoutError");
+    const skipped = await adapter.optimizeTable("agent-x", { timeoutMs: 20_000, ifBusy: "skip" });
+    assert.equal(skipped.busy, true);
+    assert.equal(started, 1, "the second optimize must not start while the first still runs");
+    native.resolve();
+    await sleep(50);
+    const free = await adapter.optimizeTable("agent-x", { timeoutMs: 20_000, ifBusy: "skip" });
+    assert.equal(free.ok, true);
+    assert.equal(started, 2);
+    assert.equal(maxActive, 1);
+  });
+
   it("optimizeFileLock: false restores the old behaviour (no lock file, foreign lock ignored)", async () => {
     const { basePath, lockPath } = makeStore();
     const foreign = liveForeignProcess();

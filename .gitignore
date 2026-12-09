@@ -27,6 +27,7 @@ docs/**
 !docs/configuration.md
 !docs/group-speaker-backfill.md
 !docs/session-key-backfill.md
+!docs/lancedb-maintenance-locking.md
 !docs/supersession.md
 !docs/compatibility-openclaw-2026.8.1-beta.3.md
 !docs/compatibility-openclaw.md
