@@ -12,6 +12,7 @@ import {
   experienceScopeIds,
   normalizeExperienceRequest,
   projectExperienceCard,
+  resetExperienceCardMemo,
 } from "../lib/setup/experience-webui.js";
 import { applyControlUiWriteAction, controlActionTier, createFormTokenStore, writeResultText } from "../lib/setup/control-ui-write.js";
 import { registerControlUiRuntime } from "../lib/setup/control-ui-plugin-runtime.js";
@@ -272,4 +273,29 @@ test("RPC: reranker-only write mode refuses experience.set", async () => {
   assert.equal(res.ok, false);
   assert.equal(res.code, "denied_mode");
   assert.equal(applied.length, 0);
+});
+
+test("projection: equal inputs reuse the memoised card, any relevant change recomputes it", () => {
+  resetExperienceCardMemo();
+  const raw = { experience: { level: "active", agents: { main: "alive" } } };
+  const host = { agents: { list: [{ id: "main" }, { id: "second" }] }, bindings: [{ agentId: "main" }] };
+  const input = (over = {}) => ({
+    rawConfig: structuredClone(raw),
+    config: resolveEffectiveConfig(raw),
+    hostConfig: structuredClone(host),
+    capabilities: { skillWorkshop: true, reranker: true },
+    ...over,
+  });
+  const first = projectExperienceCard(input());
+  assert.equal(projectExperienceCard(input()), first, "fresh but equal objects hit the memo");
+  const changedRaw = { experience: { level: "aware", agents: { main: "alive" } } };
+  const second = projectExperienceCard(input({ rawConfig: changedRaw, config: resolveEffectiveConfig(changedRaw) }));
+  assert.notEqual(second, first);
+  assert.equal(second.scopes.find((s) => s.id === "global").chosen, "aware");
+  const third = projectExperienceCard(input({ rawConfig: changedRaw, config: resolveEffectiveConfig(changedRaw), capabilities: { skillWorkshop: false, reranker: true } }));
+  assert.notEqual(third, second, "a capability change recomputes");
+  const moreAgents = { agents: { list: [{ id: "main" }, { id: "second" }] }, bindings: [{ agentId: "main" }, { agentId: "second" }] };
+  const fourth = projectExperienceCard(input({ rawConfig: changedRaw, config: resolveEffectiveConfig(changedRaw), capabilities: { skillWorkshop: false, reranker: true }, hostConfig: moreAgents }));
+  assert.notEqual(fourth, third);
+  assert.ok(fourth.scopes.some((s) => s.id === "second"), "a new agent row appears");
 });
