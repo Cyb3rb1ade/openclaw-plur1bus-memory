@@ -1490,8 +1490,10 @@ er nur in den Direktchat des Besitzers geht und dessen eigene Aussage zitiert.
 werden nie erneut angesehen. `criticalPush.maxCardsPerRun` (1–500, Standard 100)
 begrenzt die Karten je Lauf, neueste zuerst; der Rest folgt in den nächsten
 Läufen, solange er im Fenster liegt. `criticalPush.maxPerDay` (Standard 3) wird
-nach jedem Push fortgezählt und gilt je Kalendertag in der Zeitzone des Gateways
-(`timezone`, sonst Systemzeit), nicht mehr nach UTC.
+nach jedem Push fortgezählt und gilt je Kalendertag in der Zeitzone aus `timezone`, sonst der Systemzeit des Gateways, nicht
+mehr nach UTC. `maxCardsPerRun` wirkt nie über den Adapter-Scan hinaus (500
+Zeilen, neueste zuerst aus bis zu 5.000 gelesenen). Beim Umstellungstag können
+UTC- und lokaler Zähler einmalig zwei Kontingente ergeben.
 
 Seit 7.16.10 kommt jede Karte als eigene Telegram-Nachricht mit den Knöpfen
 „✅ Annehmen“ und „❌ Ablehnen“ (`criticalPush.buttons`, Standard `true`). Ein

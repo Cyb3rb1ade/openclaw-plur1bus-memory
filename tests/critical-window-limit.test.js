@@ -138,6 +138,28 @@ describe("Rückblick-Fenster", () => {
 });
 
 describe("Kartendeckel je Lauf", () => {
+  it("Adapter liefert bei Rückstau über 500 Zeilen die neuesten zuerst", async (t) => {
+    const base = tempBase(t);
+    // 520 Karten, älteste zuerst eingefügt; die 20 neuesten müssen im Ergebnis liegen.
+    const rows = Array.from({ length: 520 }, (_, i) => ({ id: uuid(i + 1), text: `Karte ${i + 1}`, ageHours: 23 - i * 0.04 }));
+    await seed(base, rows);
+    const adapter = createDbAdapter({ basePath: base, logger: quiet });
+    try {
+      const got = await adapter.findRecentUnclassified(AGENT, { sinceMinutes: 24 * 60 });
+      assert.equal(got.length, 500);
+      const ids = new Set(got.map((c) => c.id));
+      for (let i = 501; i <= 520; i += 1) assert.ok(ids.has(uuid(i)), `neueste Karte ${i} fehlt`);
+      assert.ok(!ids.has(uuid(1)), "älteste fällt zuerst heraus");
+    } finally {
+      await adapter.shutdown();
+    }
+  });
+
+  it("localDayKey: null wie undefined (nicht 1970)", () => {
+    assert.equal(localDayKey(null, "UTC"), localDayKey(undefined, "UTC"));
+    assert.notEqual(localDayKey(null, "UTC"), "1970-01-01");
+  });
+
   it("nimmt die neuesten Karten zuerst und lässt den Rest für den nächsten Lauf", async (t) => {
     const cards = Array.from({ length: 10 }, (_, i) => card(i + 1));
     const db = memoryDb(cards);

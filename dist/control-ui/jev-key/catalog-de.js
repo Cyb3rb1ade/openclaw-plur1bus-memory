@@ -664,7 +664,7 @@ export const SETTINGS_DE = Object.freeze({
   },
   "criticalPush.maxPerDay": {
     label: "Hinweise pro Tag",
-    help: "Höchstzahl dringender Meldungen an den Betreiber pro Kalendertag (Zeitzone des Gateways).",
+    help: "Höchstzahl dringender Meldungen an den Betreiber pro Kalendertag (Zeitzone aus `timezone`, sonst Systemzeit des Gateways).",
   },
   "criticalPush.lookbackHours": {
     label: "Rückblick der Einstufung",
