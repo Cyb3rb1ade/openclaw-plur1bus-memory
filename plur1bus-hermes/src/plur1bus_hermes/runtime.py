@@ -47,6 +47,7 @@ from .recall_origins import (
     query_matched_excerpt, recall_text, relative_time_note,
 )
 from .recall_quality import apply_stale_assistant_weighting
+from .scope_arm import find_scope_candidates
 from .llm_cache import LlmResultCache
 from .semantic_input import prepare_semantic_input
 from .namespaces import (
@@ -508,7 +509,9 @@ class RerankerBackend:
         if type(candidate_limit) is int and candidate_limit > 0:
             selected = []
             seen = set()
-            for row in sorted(rows, key=lexical_arm.candidate_distance_key):
+            ranked_by_distance = sorted(rows, key=lexical_arm.candidate_distance_key)
+            reserved = [row for row in ranked_by_distance if row.get("_scopeArm")][:min(3, candidate_limit // 3)]
+            for row in [*reserved, *ranked_by_distance]:
                 # Refined ANN can return the same row as the primary ANN.
                 # Distinct namespaces remain separate until final recall dedup.
                 key = (row.get("_namespace"), row.get("id"))
@@ -1595,6 +1598,26 @@ class Plur1busRuntime:
                 LOGGER.debug("lexical arm timed out")
             except Exception as error:
                 LOGGER.debug("lexical arm unavailable (%s)", type(error).__name__)
+        if automatic and not use_fallback and bounded_reranker:
+            def search_scope(namespace, session, count):
+                source = session.replace("'", "''")
+                return search_namespaces(
+                    vector, f"{selected_legacy_where} AND sessionId = '{source}'", count,
+                    only_namespace=namespace, routed_vectors=identity_vectors,
+                )
+
+            scope_candidates = find_scope_candidates(
+                rows, recall_config.get("scopeArm"), self._lexical_executor, search_scope,
+                lambda row: lifecycle_allows(row) and self._lexical_scope_allows(row)
+                and (not using_heuristic or bool(heuristic_rows([row]))), recall_deadline,
+            )
+            if scope_candidates:
+                if lexical_applied:
+                    slots = min(3, len(rows) // 3, len(scope_candidates))
+                    if slots:
+                        rows = rows[:-slots] + scope_candidates[:slots]
+                else:
+                    rows.extend(scope_candidates)
         if not use_fallback:
             if bounded_reranker and not lexical_applied:
                 rows = self._reranker.rerank(semantic_query, rows, candidate_limit=min(rerank_limit, 100),
@@ -1608,7 +1631,7 @@ class Plur1busRuntime:
         rows.extend(lexical_shares)
         hydrated: list[dict[str, Any]] = []
         turns_by_namespace: dict[str, set[str]] = {}
-        lexical_turns: set[tuple[str, str]] = set()
+        guarded_turns: set[tuple[str, str]] = set()
         for row in rows:
             namespace = row.get("_namespace")
             if row.get("chunkGroupId") and isinstance(namespace, str):
@@ -1617,8 +1640,8 @@ class Plur1busRuntime:
                 except ValidationError:
                     continue
                 turns_by_namespace.setdefault(namespace, set()).add(origin)
-                if row.get("_retrievalArm") == "lexical":
-                    lexical_turns.add((namespace, origin))
+                if row.get("_retrievalArm") == "lexical" or row.get("_scopeArm") is True:
+                    guarded_turns.add((namespace, origin))
         for namespace, turns in turns_by_namespace.items():
             ids = ", ".join(f"'{turn}'" for turn in sorted(turns)[:candidate_limit])
             whole_where = (
@@ -1631,7 +1654,7 @@ class Plur1busRuntime:
                 LOGGER.debug("recall whole-message read failed (%s)", type(error).__name__)
                 continue
             hydrated.extend(row for row in lifecycle_rows(wholes) if (
-                (namespace, row.get("sourceTurnId")) not in lexical_turns or self._lexical_scope_allows(row)
+                (namespace, row.get("sourceTurnId")) not in guarded_turns or self._lexical_scope_allows(row)
             ))
         rows = prefer_whole_rows(rows, hydrated)
         if automatic and recall_config.get("mergeTurnParts") is not False:
