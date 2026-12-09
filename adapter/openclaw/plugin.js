@@ -224,6 +224,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
     bridgeService,
     cfg,
     closeResources,
+    experienceGate,
     collectSkillWorkshopDashboard,
     commandBodies,
     configuredObsidianWorkspaces,
@@ -570,6 +571,8 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
     observe: observeAfterthoughtActivity,
     classifyIncognito: internals.classifyHostIncognitoSession,
     isAllowed: (event, ctx) => automaticWorkspacePolicyDecision(event, ctx).allowed,
+    // 7.26.0: Nachgedanken nur, wenn die Erlebnis-Stufe des Agenten sie enthaelt.
+    experienceGate,
     resolveSession: async ({ agentId, sessionKey }) => {
       const sessionApi = host.runtime?.agent?.session;
       if (typeof sessionApi?.getSessionEntryAsync === "function") {

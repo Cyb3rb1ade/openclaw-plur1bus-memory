@@ -85,6 +85,7 @@ export function createInternalJobBodies(ctx) {
     flashbulbEncodingEnabled,
     formatJsonCommandResult,
     getNeoStore,
+    experienceGate = null,
     host,
     memoryCompactionLlmCfg,
     memoryDbAdapter,
@@ -127,6 +128,14 @@ export function createInternalJobBodies(ctx) {
     const { commandCtx, memoryCtx, cronInternal, commandStore, id, tokens } = jobCtx.input;
     const subKey = name;
     const internalAgent = commandCtx.agentId || "default";
+    // 7.26.0 Erlebnis-Stufe: der Job laeuft nur, wenn die Stufe des Agenten ihn
+    // enthaelt (JOB_MIN_LEVEL). Billig, kein LLM; Ungewaehlt laesst jeden Job laufen.
+    if (experienceGate && !experienceGate.job(internalAgent, subKey)) {
+      const gated = { job: subKey, skipped: true, reason: "experience-level" };
+      const cronReply = subKey === "afterthought" ? formatAfterthoughtCronReply
+        : subKey === "classify-recent" ? formatClassifierCronReply : null;
+      return jobCtx.skip("experience-level", cronInternal && cronReply ? cronReply(gated) : formatJsonCommandResult(gated));
+    }
       if (subKey === "consolidate-daily") {
         const dcCfg = cfg.dailyConsolidation || {};
         if (dcCfg.enabled === false) {

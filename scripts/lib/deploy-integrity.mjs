@@ -275,6 +275,7 @@ export const DEPLOY_FILES = [
   // ── setup/config contract + temporal (v6.7.0+) ─────────────────────────────
   "lib/session-time.js",
   "lib/setup/config-contract.js",
+  "lib/setup/experience-levels.js",
   "lib/setup/feature-profiles.js",
   "lib/setup/feature-cron-native.js",
   "lib/setup/feature-cron-plugin-runtime.js",

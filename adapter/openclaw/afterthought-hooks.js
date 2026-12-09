@@ -13,15 +13,17 @@ function userText(event) {
 
 /**
  * Observe only eligible interactive turns; never store the conversation itself.
- * @param {{api: object, observe: Function, enabled?: boolean, classifyIncognito: Function, isAllowed?: Function, resolveSession?: Function, phases?: string[]}} options
+ * @param {{experienceGate?: object, api: object, observe: Function, enabled?: boolean, classifyIncognito: Function, isAllowed?: Function, resolveSession?: Function, phases?: string[]}} options
  * @returns {void}
  */
-export function registerAfterthoughtActivityHooks({ api, observe, enabled = true, classifyIncognito, isAllowed = () => true, resolveSession = null, phases = ["start", "end"] } = {}) {
+export function registerAfterthoughtActivityHooks({ api, observe, enabled = true, classifyIncognito, isAllowed = () => true, resolveSession = null, phases = ["start", "end"], experienceGate = null } = {}) {
   if (!enabled || typeof api?.on !== "function") return;
   const observeTurn = async (phase, event = {}, ctx = {}) => {
     try {
       const sessionKey = ctx.sessionKey ?? event.sessionKey;
       if (!ctx.workspaceDir || !sessionKey || !ctx.agentId || !isAllowed(event, ctx)) return;
+      // 7.26.0 Erlebnis-Stufe: ohne "komplett" keine Nachgedanken fuer diesen Agenten.
+      if (experienceGate && !experienceGate.enabled(ctx.agentId, "afterthought", true)) return;
       const prompt = userText(event);
       if (isBackgroundTurn(event, ctx) || isInternalOutcome({ ...ctx, ...event, sessionKey, userPrompt: prompt })) return;
       let effectivePhase = phase;

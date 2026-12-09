@@ -59,7 +59,8 @@ import { readProposals as readSkillProposals } from "../lib/jobs/skill-miner/pro
 import { isDestructiveAction } from "../lib/command-origin.js";
 import { collectSkillWorkshopProposals } from "../lib/setup/skill-workshop-dashboard.js";
 import { pickTone, readSoulToneCached, resolveLocale, t } from "../lib/i18n.js";
-import { readLiveConfigValue } from "./config/live-config.js";
+import { livePluginConfig, readLiveConfigValue } from "./config/live-config.js";
+import { createExperienceGate } from "../lib/setup/experience-levels.js";
 import { detectPendingFeatures, isApplyBlocked, reportDormantFeature } from "../lib/setup/feature-profiles.js";
 import { PLUGIN_CONFIG_PATH, resolveEffectiveConfig } from "../lib/setup/config-contract.js";
 import { checkAccess } from "../lib/acl-middleware.js";
@@ -740,6 +741,20 @@ export function createEngine(host, config, testOptions = {}) {
   if (emotionT3Enabled) {
     host.logger.info(`memory-lancedb-namespaced: emotion tier-3 capture mode ${emotionDeferredCapture ? "deferred (emotion-refine cron)" : "inline"}`);
   }
+  // 7.26.0: PLUR1BUS-Erlebnis. experience.* wird zur Laufzeit neu gelesen
+  // (HOST_REREAD_PATHS, kleiner TTL-Cache); ohne Stufe gibt jedes Gate den
+  // Wert der Aufrufstelle unveraendert zurueck.
+  // Massgeblich ist nur eine Host-Quelle, die ihre Config zur Laufzeit neu liefert
+  // (runtime.config.current); sonst gilt die Konstruktions-Config, ausser die Quelle
+  // traegt selbst einen experience-Block (Harness-Host, dessen config() die Engine-Config ist).
+  const experienceGate = createExperienceGate({
+    cfg,
+    readRaw: () => {
+      const live = livePluginConfig(host);
+      if (typeof host?.runtime?.config?.current === "function") return live;
+      return live && typeof live === "object" && Object.hasOwn(live, "experience") ? live : null;
+    },
+  });
   /**
    * Emotionsbewertung fuer eine neu zu speichernde Erinnerung.
    * @param {string} text
@@ -747,6 +762,12 @@ export function createEngine(host, config, testOptions = {}) {
    * @returns {Promise<{emotion: object, emotionStatus: "final"|"pending_t3"}>}
    */
   const classifyEmotionForStore = async (text, context = {}) => {
+    // 7.26.0: Stufen unter "mitdenkend" lesen keine Stimmungen per LLM (Tier 3).
+    if (!experienceGate.enabled(context.agentId, "emotionTier3", true)) {
+      const { importance: _importance, ...engineContext } = context;
+      const emotion = await inferEmotionalValenceAsync(text, "user", null, { ...engineContext, skipTier3: true });
+      return { emotion, emotionStatus: "final" };
+    }
     if (!emotionDeferredCapture) {
       const emotion = await inferEmotionalValenceAsync(text, "user", null, context);
       return { emotion, emotionStatus: "final" };
@@ -1556,6 +1577,7 @@ export function createEngine(host, config, testOptions = {}) {
     config: jevRuntimeConfig,
     emotionalPool,
     logger: host.logger,
+    experienceGate,
     isEligible: async (event, ctx) => {
       if (!automaticWorkspacePolicyDecision(event, ctx).allowed) return false;
       const sessionKey = ctx?.sessionKey;
@@ -2863,7 +2885,7 @@ export function createEngine(host, config, testOptions = {}) {
       }
 
       // 2. Merge check (+ conflict detection for decision category)
-      if (mergingEnabled && mergingLlmCfg && mergingAutoApply) {
+      if ((experienceGate ? experienceGate.enabled(storeAgentId, "merging", mergingEnabled) : mergingEnabled) && mergingLlmCfg && mergingAutoApply) {
         const mergeCandidateRaw = await storeDb.findMergeCandidate(vector, mergingThreshold, duplicateThreshold);
         const mergeCandidate = candidateVisibleForStore(mergeCandidateRaw, storeAccessCtx) ? mergeCandidateRaw : null;
         if (mergeCandidate) {
@@ -3148,6 +3170,7 @@ export function createEngine(host, config, testOptions = {}) {
   // never sees the OpenClaw plugin handle.
   const runPlur1busCommandWithIdentity = createPlur1busCommandRunner({
     __pluginDir,
+    experienceGate,
     afterthoughtLlmCfg,
     aggregateSkillMinerRuns,
     applyEpistemicStatusToLanceDb,
@@ -3406,6 +3429,7 @@ export function createEngine(host, config, testOptions = {}) {
     emitCommandRuntimeHook,
     emotionIntensityHalfLifeFactor,
     emotionalPool,
+    experienceGate,
     jevEmotionRuntime,
     episodeExtractionLlmCfg,
     epistemicCutoffBoot,
@@ -3578,6 +3602,7 @@ export function createEngine(host, config, testOptions = {}) {
     "detectReactionsCapabilityCached",
     "embeddings",
     "emotionalPool",
+    "experienceGate",
     "jevEmotionRuntime",
     "gcEnabled",
     "getMemoryTurnRoutes",
@@ -3672,6 +3697,7 @@ export function createEngine(host, config, testOptions = {}) {
     "emotionalPool",
     "episodeExtractionLlmCfg",
     "epistemicCutoffBoot",
+    "experienceGate",
     "flashbulbEncodingEnabled",
     "getNeoStore",
     "halfLifeOverrides",
@@ -3720,6 +3746,7 @@ export function createEngine(host, config, testOptions = {}) {
   });
   internals.toolContext ??= viewOf([
     "TTL_MAP",
+    "experienceGate",
     "adaptiveBudgetCfg",
     "adaptiveWidthCfg",
     "baseDbPath",

@@ -35,6 +35,12 @@ import { activateSkillProposal, buildSkillReviewPayload, findProposalWorkspace, 
 import { applyTemperamentToRawConfig, renderTemperamentOverview } from "../../lib/temperament-command.js";
 import { describeError } from "../../lib/log-redact.js";
 
+// Review-Aktionen, die die Erlebnis-Stufe (7.26.0) je Agent freigibt.
+const REVIEW_ACTIONS = new Map([
+  ["morning", "morningReview"], ["morning-review", "morningReview"],
+  ["evening", "eveningReview"], ["evening-review", "eveningReview"],
+]);
+
 /**
  * Build the /plur1bus command runner from an already-resolved engine context.
  * Every binding the moved body closes over is destructured once, here, at
@@ -145,6 +151,7 @@ export function createPlur1busCommandRunner(ctx) {
     vectorDim,
     workspacePolicyGuard,
   } = ctx;
+  const experienceGate = ctx.experienceGate ?? null;
 
   if (jobs) {
     const runInternalJob = createInternalJobBodies({ ...ctx });
@@ -197,6 +204,14 @@ export function createPlur1busCommandRunner(ctx) {
     const actionKey = action.toLowerCase();
     const sub = tokens[1] || "";
     const id = tokens[2] || "";
+
+    // 7.26.0 Erlebnis-Stufe: Morgen-/Abend-Review nur, wenn die Stufe des Agenten
+    // sie enthaelt (ab "komplett"). Cron-Laeufe bleiben still; ohne Stufe unveraendert.
+    const reviewKind = REVIEW_ACTIONS.get(actionKey === "obsidian" ? (tokens[1] || "").toLowerCase() : actionKey);
+    if (reviewKind && experienceGate && !experienceGate.enabled(commandCtx?.agentId || "default", reviewKind, true)) {
+      const cronRun = commandCtx?.channel === "cron" || commandCtx?.origin === "cron";
+      return { text: cronRun ? "NO_REPLY" : t("plur1bus.experience.feature_off", resolveDenialLocale(commandCtx)) };
+    }
 
     if (actionKey === "workspace") {
       const memoryCtx = await resolveRegisteredMemoryContext(commandCtx, { requireWorkspace: true });
