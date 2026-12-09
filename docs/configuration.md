@@ -1254,12 +1254,16 @@ Jedes `add()`/`update()` schreibt ein neues LanceDB-Fragment. Bisher lief `optim
 | `runtime.lancedbCompaction.checkEveryWrites` | `integer` | `16` | Nach so vielen Schreibzugriffen wird die Fragmentzahl geprüft (Minimum 1). |
 | `runtime.lancedbCompaction.checkIntervalMs` | `integer` | `600000` | Zusätzliche Prüfung per Timer, alle 10 Minuten (Minimum 60000). |
 | `runtime.lancedbCompaction.timeoutMs` | `integer` | `60000` | Timeout eines einzelnen `optimize()`-Laufs (Minimum 10000). |
+| `runtime.lancedbCompaction.crossProcessLock` | `boolean` | `true` | Beratende Sperrdatei je Tabelle (`_optimize/.locks/<agent>.lock`) um jeden Optimize, damit externe Skripte nicht gleichzeitig dieselbe Tabelle umschreiben. `false` stellt die reine Prozess-Sperre wieder her. Siehe [lancedb-maintenance-locking.md](lancedb-maintenance-locking.md). |
 
 ### Verhalten
 
 - **Standardmäßig aktiv auf jedem Host, auch OpenClaw** (Owner-Entscheidung 2026-09-27).
 - Ohne verfügbare `table.stats()` (keine Tabelle, fehlgeschlagener oder abgelaufener Stats-Read) zählt der Kompaktierer ersatzweise die Schreibzugriffe seit der letzten Kompaktierung als Fragment-Schätzung — er prüft und kompaktiert also auch dann.
 - Ein Prozess-weiter Optimize-Lock (einer je Tabellenpfad) serialisiert diesen Kompaktierer, weitere Engines im selben Prozess, `dailyConsolidation` und den Dashboard-Runner: Der Kompaktierer überspringt statt zu warten, wenn eine Tabelle schon optimiert wird; `dailyConsolidation` und das Dashboard warten stattdessen in FIFO-Reihenfolge.
+- Die Sperre bleibt gehalten, bis ein per Zeitlimit abgebrochenes, nativ weiterlaufendes `optimize()` tatsächlich beendet ist; ein zweites Optimize überlappt es nie.
+- Seit 7.25.3 gilt zusätzlich eine prozessübergreifende, beratende Sperrdatei je Tabelle. Hält ein anderer lebender Prozess sie (z. B. `scripts/maintain-lancedb.mjs --apply` oder ein eigenes Cron-Skript), überspringt der Kompaktierer mit einer Warnung; Details und das Protokoll für eigene Skripte in [lancedb-maintenance-locking.md](lancedb-maintenance-locking.md).
+- Jede erfolgreiche Kompaktierung schreibt eine Info-Zeile (`plur1bus-compaction: compacted '<agent>' in <ms> ms (fragments <vorher> -> <nachher>)`).
 - Erreicht nur die pro-Agent-Tabelle (`memories`), dieselbe, die `dailyConsolidation.lancedbOptimize` bereits abdeckt — geteilte Pools und explizit zusätzliche Namespaces kompaktiert weder dieser Kompaktierer noch `dailyConsolidation`.
 - **Bekanntes Restrisiko:** Ein zeitgesteuertes Aufräumen (`cleanupOlderThan` hier, ebenso bei `dailyConsolidation`s eigenem Optimize) kann Versionen löschen, die älter als das Retention-Fenster sind, während ein lang laufender Lesevorgang noch darauf zugreift — dasselbe Risiko, das `dailyConsolidation`s Optimize bereits vor E5 trug; E5 führt es nicht neu ein und behebt es nicht.
 
