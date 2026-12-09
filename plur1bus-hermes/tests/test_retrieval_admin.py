@@ -94,3 +94,26 @@ class RetrievalAdminTests(unittest.TestCase):
             self.assertEqual(prepare.call_args.args, (target,))
             self.assertFalse(profile_home.exists())
             self.assertFalse((root / "plugins").exists())
+
+
+def test_reranker_urls_only_reach_providers_that_use_compatible_endpoints():
+    import pytest
+    from plur1bus_hermes.validation import ValidationError
+
+    for provider in ("cohere", "local-transformers", "disabled"):
+        with pytest.raises(ValidationError, match="only compatible endpoint"):
+            admin.validate_target("reranker", {
+                "provider": provider, "model": "model", "baseUrl": "https://example.com/v1",
+            })
+    config = {"provider": "omlx", "model": "local-model", "baseUrl": "http://127.0.0.1:8000/v1"}
+    assert admin.validate_target("reranker", config) == config
+
+
+def test_remote_compatible_reranker_has_no_implicit_omlx_key(tmp_path):
+    from plur1bus_hermes.operator_status import _credential_state
+    from plur1bus_hermes.runtime import _omlx_config
+
+    config = {"provider": "openai-compatible", "model": "reranker", "baseUrl": "https://example.com/v1"}
+    assert _omlx_config(config)["apiKeyEnv"] == ""
+    assert _omlx_config({**config, "apiKeyEnv": "PROFILE_RERANK_KEY"})["apiKeyEnv"] == "PROFILE_RERANK_KEY"
+    assert _credential_state(config, config["provider"], reranker=True, hermes_home=tmp_path) == "environment_missing"

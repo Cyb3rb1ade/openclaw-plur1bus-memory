@@ -145,10 +145,12 @@ _ACL_BINDING_STRING_COLUMNS = (
 
 def _omlx_config(config: dict[str, Any]) -> dict[str, Any]:
     """Apply safe local oMLX defaults without persisting a credential."""
+    base_url = str(config.get("baseUrl") or OMLX_BASE_URL)
+    local_default = config.get("provider") == "omlx" or base_url.startswith("http://127.0.0.1:")
     return {
         **config,
-        "baseUrl": str(config.get("baseUrl") or OMLX_BASE_URL),
-        "apiKeyEnv": str(config.get("apiKeyEnv") or "OMLX_API_KEY"),
+        "baseUrl": base_url,
+        "apiKeyEnv": str(config.get("apiKeyEnv") or ("OMLX_API_KEY" if local_default else "")),
     }
 
 

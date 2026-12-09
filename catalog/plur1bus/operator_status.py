@@ -47,12 +47,13 @@ def _credential_state(
         return "local_control_token"
     explicit_env = str(config.get("apiKeyEnv") or "")
     if provider == "omlx" or (reranker and provider == "openai-compatible"):
-        env_name = explicit_env or "OMLX_API_KEY"
-        if profile_secret(env_name, hermes_home):
+        from .runtime import _omlx_config
+        settings = _omlx_config(config)
+        if profile_secret(settings["apiKeyEnv"], hermes_home):
             return "environment_configured"
         if str(config.get("apiKey") or "").strip():
             return "inline_configured"
-        if str(config.get("baseUrl") or "").startswith("http://127.0.0.1:"):
+        if settings["baseUrl"].startswith("http://127.0.0.1:"):
             return "local_default"
         return "environment_missing"
     if reranker and provider == "cohere":

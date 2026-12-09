@@ -132,6 +132,8 @@ def validate_target(kind: str, value: dict) -> dict:
     if result.get("apiKeyEnv") and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", result["apiKeyEnv"]):
         raise ValidationError("use an environment variable name, not an API key")
     if result.get("baseUrl"):
+        if kind == "reranker" and result["provider"] not in {"omlx", "openai-compatible"}:
+            raise ValidationError("only compatible endpoint rerankers accept a custom base URL")
         url = urlsplit(result["baseUrl"])
         if (url.scheme not in {"http", "https"} or not url.hostname or url.username or url.password
                 or url.query or url.fragment or (url.scheme == "http" and url.hostname not in {"localhost", "127.0.0.1", "::1"})):
@@ -298,6 +300,7 @@ def context_revision(view) -> str:
 
 def save_reranker(view, target: dict, revision: str) -> dict:
     """Back up and atomically save one profile override while all runtimes are stopped."""
+    target = validate_target("reranker", target)
     with exclusive_generation_lease(view.data_dir), writer_lock(view.data_dir):
         if context_revision(view) != revision:
             raise ValidationError("configuration changed; review again")

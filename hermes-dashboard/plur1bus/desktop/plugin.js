@@ -730,7 +730,12 @@ function RetrievalSettings({ rest }) {
   }
   const textField = (key, label, required = false) => h('label', { key }, label,
     h('input', { value: target[key] || '', maxLength: 2048, required, disabled: busy,
-      onChange: event => { const next = { ...target }; if (event.target.value) next[key] = event.target.value; else delete next[key]; edit(next); } }));
+      onChange: event => {
+        const next = { ...target };
+        if (key === 'baseUrl' && kind === 'reranker' && event.target.value !== (target.baseUrl || '')) delete next.apiKeyEnv;
+        if (event.target.value) next[key] = event.target.value; else delete next[key];
+        edit(next);
+      } }));
   const providers = settings?.[kind === 'embedding' ? 'embeddingProviders' : 'rerankerProviders'] || [];
   const gemmaPresets = settings?.embeddingGemma2;
   const nativeEmbedding = kind === 'embedding' && target.provider === 'local-onnx';
@@ -788,10 +793,10 @@ function RetrievalSettings({ rest }) {
               onChange: event => edit({ ...target, licenseAccepted: event.target.checked }) }), tr("Accept CC-BY-NC-4.0 for this model (non-commercial use).", "CC-BY-NC-4.0 für dieses Modell akzeptieren (keine kommerzielle Nutzung).")))
           : h('p', null, tr("Prepare the checksum-verified, quantized BGE v2-m3 CPU ONNX model. Recall uses the installed model.", "BGE v2-m3 wird als byte-geprüftes, quantisiertes CPU-ONNX-Modell vorbereitet. Es gibt keinen Download während eines Recall-Aufrufs."))) : null,
       ['openai-compatible', 'omlx', 'cohere'].includes(target.provider) ? h('div', { className: 'pb-actions' },
-        target.provider !== 'cohere' ? textField('baseUrl', 'API-Basis-URL', target.provider === 'openai-compatible') : null,
+        target.provider !== 'cohere' ? textField('baseUrl', tr('API base URL', 'API-Basis-URL'), target.provider === 'openai-compatible') : null,
         textField('apiKeyEnv', tr("API key environment variable", "API-Key: Name der Umgebungsvariable"))) : null,
-      target.provider === 'local-transformers' ? h('div', { className: 'pb-actions' }, textField('revision', 'Modell-Revision (optional)'),
-        textField('cacheDir', 'Modell-Cache (optional)')) : null,
+      target.provider === 'local-transformers' ? h('div', { className: 'pb-actions' }, textField('revision', tr('Model revision (optional)', 'Modell-Revision (optional)')),
+        textField('cacheDir', tr('Model cache (optional)', 'Modell-Cache (optional)'))) : null,
       target.provider === 'engine-ipc' ? h(React.Fragment, null,
         h('p', null, tr("Start the local Engine embedding service. Copy its model, dimensions and fingerprint. The fingerprint binds the vector space.",
           "Starte den lokalen Engine-Embedding-Dienst. Übernimm das Modell, die Dimensionen und den Fingerabdruck aus seiner Ausgabe. Der Fingerabdruck bindet den Vektorraum.")),
@@ -928,7 +933,7 @@ function Partition({ rest, profile, sdkRest }) {
     s && panel === 'memories' ? h(Obsidian, { rest, refresh: () => { void reader.current?.load(); } }) : null,
     s && panel === 'workshop' ? h(Workshop, { rest, proposals: view.proposals, error: view.workshopError, loading: view.loading,
       refresh: () => { void reader.current?.load(); } }) : null,
-    h('footer', { 'aria-label': 'PLUR1BUS-Version' }, s?.version ? `PLUR1BUS ${s.version} · Hermes` : tr("PLUR1BUS · Version unavailable", "PLUR1BUS · Version nicht verfügbar")));
+    h('footer', { 'aria-label': tr('PLUR1BUS version', 'PLUR1BUS-Version') }, s?.version ? `PLUR1BUS ${s.version} · Hermes` : tr("PLUR1BUS · Version unavailable", "PLUR1BUS · Version nicht verfügbar")));
 }
 
 /** Keep navigation scoped to authoritative activation; stale probes cannot change another profile.
