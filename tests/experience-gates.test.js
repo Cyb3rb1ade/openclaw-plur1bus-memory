@@ -244,3 +244,56 @@ test("jobs: discover-semantic-links needs a vault even at alive", () => {
   assert.equal(jobAllowed({ ...raw, obsidianBridge: { vaultPath: "/vault" } }, "a", "discover-semantic-links"), true);
   assert.equal(jobAllowed({ obsidianBridge: {} }, "a", "discover-semantic-links"), true, "no level: as before");
 });
+
+import { enqueuePostTurnWork } from "../lib/post-turn-queue.js";
+import { createNeoStore } from "../lib/neo-arch.js";
+
+test("jobs: post-turn-refine hands the level to the light dream, so persona work needs alive", async () => {
+  const route = { kind: "direct-override", baseUrl: "http://127.0.0.1:1/v1", model: "m", apiKey: "k" };
+  const turns = [
+    { role: "user", content: "Wir planen die Migration der Datenbank am Montag und brauchen vorher ein Backup." },
+    { role: "assistant", content: "Verstanden, ich lege das Backup für Montag früh an und melde mich danach." },
+    { role: "user", content: "Danach testen wir den Rollback gemeinsam, damit nichts schiefgehen kann." },
+    { role: "assistant", content: "Gut, den Rollback-Test setze ich direkt nach der Migration an." },
+  ];
+  const run = async (level) => {
+    const baseDbPath = makeTempDir("xp-refine-db-");
+    const neoRoot = makeTempDir("xp-refine-neo-");
+    const purposes = [];
+    enqueuePostTurnWork(baseDbPath, "main", { lightDream: true, episodes: false, turns, digestHash: `h-${level}`, neoWorkspaceKey: "main", sessionKey: "s", ctx: { workspaceDir: makeTempDir("xp-refine-ws-") } });
+    const bodies = createInternalJobBodies({
+      cfg: {},
+      formatJsonCommandResult: String,
+      experienceGate: gateFor({ experience: { level } }),
+      neoEnabled: true,
+      neoRoot,
+      baseDbPath,
+      host: { logger: { info() {}, warn() {}, debug() {} } },
+      pool: { withDb: async (_agent, work) => work({ table: null }) },
+      embeddings: { embed: async () => [0, 1] },
+      callLlm: async (_messages, cfg) => { purposes.push(cfg?.callContext?.purpose); return { text: "[]" }; },
+      conversationInsightsLlmCfg: route,
+      dreamNarrativeLlmCfg: route,
+      dreamEchoLlmCfg: route,
+      personaVoiceLlmCfg: route,
+      episodeExtractionLlmCfg: route,
+      mergingEnabled: true,
+      skillMinerEnabled: true,
+      dreamNarrativeCfg: {},
+      resolveTemperamentName: () => "ausgewogen",
+      memoryWorkspaceAliases: {},
+      emotionalPool: { describe: () => null },
+    });
+    const probe = jobCtxFor("main");
+    try {
+      await bodies("post-turn-refine", probe.ctx);
+    } finally {
+      createNeoStore(neoRoot, "main");
+    }
+    return purposes;
+  };
+  const active = await run("active");
+  const alive = await run("alive");
+  assert.ok(alive.includes("persona-voice"), `alive reaches the persona voice (got ${JSON.stringify(alive)})`);
+  assert.ok(!active.includes("persona-voice"), `active does not (got ${JSON.stringify(active)})`);
+});

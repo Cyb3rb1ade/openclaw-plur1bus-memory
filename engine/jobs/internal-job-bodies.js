@@ -905,6 +905,7 @@ export function createInternalJobBodies(ctx) {
           personaVoiceLlmCfg,
           skillMinerEnabled,
           mergingEnabled,
+          experienceGate,
           callLlm,
           logger: host.logger,
           dreamNarrativeCfg,
