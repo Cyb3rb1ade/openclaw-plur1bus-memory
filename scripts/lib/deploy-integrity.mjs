@@ -277,6 +277,7 @@ export const DEPLOY_FILES = [
   "lib/setup/config-contract.js",
   "lib/setup/experience-levels.js",
   "lib/setup/experience-onboarding.js",
+  "lib/setup/experience-webui.js",
   "lib/setup/feature-profiles.js",
   "lib/setup/feature-cron-native.js",
   "lib/setup/feature-cron-plugin-runtime.js",

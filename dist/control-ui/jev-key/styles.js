@@ -1687,6 +1687,42 @@ export const NATIVE_STYLES = `
     transition: none !important;
   }
 }
+
+/* PLUR1BUS Experience */
+.plur1bus-app .pb-exp-levels {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px;
+}
+
+.plur1bus-app .pb-exp-level {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 11px 12px;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  border-radius: var(--pb-radius);
+  border: 1px solid var(--pb-border);
+  background: var(--pb-surface);
+}
+
+.plur1bus-app .pb-exp-level:hover:not(:disabled) { border-color: var(--pb-border-strong); }
+.plur1bus-app .pb-exp-level:disabled { cursor: not-allowed; opacity: 0.7; }
+.plur1bus-app .pb-exp-level.is-active { border-color: var(--pb-ok); background: color-mix(in srgb, var(--pb-ok) 8%, var(--pb-surface)); }
+.plur1bus-app .pb-exp-level.is-effective { border-color: var(--pb-info); }
+.plur1bus-app .pb-exp-level.is-picked { outline: 2px solid var(--pb-info); outline-offset: 1px; }
+.plur1bus-app .pb-exp-level-name { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-weight: 650; color: var(--pb-text-strong); }
+.plur1bus-app .pb-exp-level-tagline { font-size: 12.5px; color: var(--pb-muted); }
+.plur1bus-app .pb-exp-level-meta { display: flex; flex-wrap: wrap; gap: 6px; }
+.plur1bus-app .pb-exp-level-req { display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
+.plur1bus-app .pb-exp-preview { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: var(--pb-radius); border: 1px dashed var(--pb-border-strong); }
+.plur1bus-app .pb-exp-preview-group { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.plur1bus-app .pb-exp-list { margin: 0; padding-left: 18px; font-size: 12.5px; }
+.plur1bus-app .pb-exp-agents { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
 `;
 
 export function injectNativeStyles(doc = typeof document !== "undefined" ? document : null) {
