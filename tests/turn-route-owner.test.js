@@ -98,4 +98,13 @@ describe("turn route registry ownership", () => {
     assert.equal(registry.releaseOwner(undefined), 0);
     assert.throws(() => registry.forOwner(null), TypeError);
   });
+  it("a ticket observed without an owner view is never removed by releaseOwner", () => {
+    const registry = createMemoryTurnRouteRegistry({ routingCapability, now: () => 1000 });
+    registry.observeReplyDispatch(dispatch(S1, "run-1"));
+    const retiring = registry.forOwner(Symbol("retiring"));
+    retiring.observeReplyDispatch(dispatch(S2, "run-2", "10000003"));
+    assert.equal(registry.pendingCount(), 2);
+    retiring.release();
+    assert.equal(registry.pendingCount(), 1, "only the owned ticket is removed");
+  });
 });
