@@ -137,10 +137,11 @@ describe("neighborExpansion reads around the anchor (7.25.3)", () => {
     assert.deepEqual(idsOf(out.results).slice(1), ["m1"]);
   });
 
-  it("defaults the neighbour read budget to 1000 ms", async () => {
+  it("defaults the neighbour read budget to 400 ms", async () => {
     const { normalizeNeighborExpansionConfig } = await import("../lib/recall-pipeline.js");
-    assert.equal(normalizeNeighborExpansionConfig({ enabled: true }).timeoutMs, 1000);
-    assert.equal(normalizeNeighborExpansionConfig({ enabled: true, timeoutMs: 400 }).timeoutMs, 400);
+    assert.equal(normalizeNeighborExpansionConfig({ enabled: true }).timeoutMs, 400);
+    assert.equal(normalizeNeighborExpansionConfig({ enabled: true, timeoutMs: 1000 }).timeoutMs, 1000);
+    assert.equal(normalizeNeighborExpansionConfig({ enabled: true, timeoutMs: 10 }).timeoutMs, 50);
   });
 
   it("does nothing and reads nothing when switched off", async () => {
@@ -307,5 +308,98 @@ describe("arms keep the context rules of the main path (7.25.3)", () => {
     const ids = await run(rows, SK);
     assert.ok(ids.includes("mine"));
     assert.ok(!ids.includes("foreign-agent"));
+  });
+});
+
+describe("neighborExpansion bundles its reads (7.25.3)", () => {
+  const SK2 = "agent:a:telegram:default:direct:2";
+  const H = 3_600_000;
+  /** Table mock that applies the where-clause window and limit like LanceDB would (sessionKey + createdAt ranges). */
+  function countingTable(rows, { onQuery } = {}) {
+    const queries = [];
+    return {
+      queries,
+      query() {
+        const q = { where: "", limit: Infinity };
+        return {
+          where(w) { q.where = w; return this; },
+          limit(n) { q.limit = n; return this; },
+          async toArray() {
+            queries.push({ ...q });
+            if (onQuery) return onQuery(q, queries.length);
+            const sk = /sessionKey = '([^']*)'/.exec(q.where)[1];
+            const ranges = [...q.where.matchAll(/createdAt >= (\d+) AND createdAt <= (\d+)/g)].map((m) => [Number(m[1]), Number(m[2])]);
+            return rows
+              .filter((r) => r.sessionKey === sk && ranges.some(([lo, hi]) => Number(r.createdAt) >= lo && Number(r.createdAt) <= hi))
+              .slice(0, q.limit);
+          },
+        };
+      },
+    };
+  }
+  const cfg = (extra = {}) => ({ enabled: true, window: 1, maxAnchorRecords: 8, maxAddedRecords: 30, timeoutMs: 3000, ...extra });
+  const anchorOf = (rows, id) => ({ entry: entryOf(rows, id), score: 0.9, source: "vector" });
+  const run = (anchors, t, extra) => expandSessionNeighbors(anchors, t, { config: cfg(extra), aclCtx: ACL, now: T0 + 1e9, logger: QUIET });
+
+  it("issues exactly one query per session in the first round", async () => {
+    const rows = [];
+    for (let i = 0; i < 40; i++) rows.push(row(`a${i}`, { createdAt: T0 + i * 60_000 }));
+    for (let i = 0; i < 40; i++) rows.push(row(`b${i}`, { createdAt: T0 + i * 60_000, sessionKey: SK2 }));
+    const t = countingTable(rows);
+    const anchors = [anchorOf(rows, "a5"), anchorOf(rows, "a20"), anchorOf(rows, "a30"), anchorOf(rows, "b10")];
+    const out = await run(anchors, t);
+    assert.equal(t.queries.length, 2, JSON.stringify(t.queries.map((q) => q.where)));
+    const bySession = t.queries.map((q) => /sessionKey = '([^']*)'/.exec(q.where)[1]).sort();
+    assert.deepEqual(bySession, [SK, SK2].sort());
+    assert.equal(t.queries.find((q) => q.where.includes(SK2) && !q.where.includes(`${SK}'`)).limit, 80);
+    assert.equal(t.queries.find((q) => q.where.includes(`'${SK}'`)).limit, 240);
+    const added = out.results.slice(4);
+    assert.deepEqual(added.filter((r) => r.neighborOf === "a20").map((r) => r.entry.id).sort(), ["a19", "a21"]);
+    assert.deepEqual(added.filter((r) => r.neighborOf === "b10").map((r) => r.entry.id).sort(), ["b11", "b9"]);
+  });
+
+  it("extends only anchors without enough neighbours, bundled per session", async () => {
+    const rows = [
+      row("near1", { createdAt: T0 }), row("near2", { createdAt: T0 + 60_000 }), row("near3", { createdAt: T0 + 120_000 }),
+      row("far1", { createdAt: T0 + 10 * H }), row("far2", { createdAt: T0 + 30 * H }),
+    ];
+    const t = countingTable(rows);
+    const out = await run([anchorOf(rows, "near2"), anchorOf(rows, "far1")], t);
+    assert.equal(t.queries.length, 2, "round 1 plus one bundled extension");
+    const second = t.queries[1].where;
+    assert.ok(second.includes(String(T0 + 10 * H - 3 * 24 * H)), "only the lonely anchor widened");
+    assert.ok(!second.includes(String(T0 + 60_000 - 3 * 24 * H)), "the satisfied anchor is not part of round 2");
+    const added = out.results.slice(2);
+    assert.deepEqual(added.filter((r) => r.neighborOf === "near2").map((r) => r.entry.id).sort(), ["near1", "near3"]);
+    // near3 is already taken by near2 (dedupe), so far1 only adds far2 from the wider round.
+    assert.deepEqual(added.filter((r) => r.neighborOf === "far1").map((r) => r.entry.id), ["far2"]);
+  });
+
+  it("never picks neighbours from a truncated read; falls back to small windows alone", async () => {
+    // 100 rows in the same second-burst region: the bundled read (limit 80) is truncated.
+    const rows = [];
+    for (let i = 0; i < 100; i++) rows.push(row(`x${String(i).padStart(3, "0")}`, { createdAt: T0 + i * 20_000 }));
+    const t = countingTable(rows);
+    const out = await run([anchorOf(rows, "x050")], t);
+    assert.equal(t.queries[0].limit, 80);
+    const ids = idsOf(out.results).slice(1);
+    // small 30 s window holds x049..x051 only: the true neighbours, not rows from the 80 loaded ones.
+    assert.deepEqual(ids.sort(), ["x049", "x051"]);
+    assert.ok(t.queries.slice(1).every((q) => /createdAt >= \d+ AND createdAt <= \d+/.test(q.where)));
+  });
+
+  it("adds nothing when even the small windows are truncated", async () => {
+    const burst = Array.from({ length: 200 }, (_, i) => row(`b${String(i).padStart(3, "0")}`, { createdAt: T0 }));
+    const t = countingTable(burst);
+    const out = await run([anchorOf(burst, "b100")], t);
+    assert.equal(out.addedCount, 0);
+  });
+
+  it("keeps the last complete result when a later round times out", async () => {
+    const rows = [row("m1", { createdAt: T0 + 1000 }), row("m2", { createdAt: T0 + 2000 })];
+    const t = countingTable(rows, { onQuery: (q, n) => (n === 1 ? [rows[0], rows[1]] : new Promise(() => {})) });
+    const out = await run([anchorOf(rows, "m2")], t, { window: 2, timeoutMs: 100 });
+    assert.equal(t.queries.length, 2);
+    assert.deepEqual(idsOf(out.results).slice(1), ["m1"]);
   });
 });

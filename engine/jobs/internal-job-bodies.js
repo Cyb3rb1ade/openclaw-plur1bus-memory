@@ -34,7 +34,7 @@ import { pruneGraphEdges } from "../../lib/memory-graph.js";
 import { createNeoStore, pruneHookNeoStoreFiles } from "../../lib/neo-arch.js";
 import { drainPostTurnWork } from "../../lib/post-turn-queue.js";
 import { createPostTurnWorkers } from "../capture/post-turn-work.js";
-import { ensureSharedPoolFtsIndexes, lexicalArmWantsIndex } from "../../lib/fts-index-maintenance.js";
+import { ensureSharedPoolFtsIndexes, lexicalArmWantsIndex, recallArmsWantScalarIndexes } from "../../lib/fts-index-maintenance.js";
 import { readReplyOutcomeLog } from "../../lib/reply-outcome-tracking.js";
 import { activateSkillProposal } from "../../lib/telegram-commands/skill-commands.js";
 import { describeError, shortHash, summarizeJobResultForLog, summarizeAfterthoughtResultForLog, summarizePersonaResultForLog, summarizeReminderResultForLog } from "../../lib/log-redact.js";
@@ -243,6 +243,8 @@ export function createInternalJobBodies(ctx) {
         const optimizePlan = resolveLancedbOptimizePlan(dcCfg.lancedbOptimize);
         // 7.21.10: Volltextindex des Arms (recall.lexicalArm shadow/on) pflegen.
         const ftsIndexWanted = lexicalArmWantsIndex(cfg);
+        // 7.25.3: BTree-Indizes fuer die gezielten Lesungen von scopeArm/neighborExpansion.
+        const scalarIndexesWanted = recallArmsWantScalarIndexes(cfg);
         if (!optimizePlan.enabled) {
           lancedbOptimize = { skipped: true, reason: "disabled" };
         } else if (typeof memoryDbAdapter?.optimizeTable !== "function") {
@@ -254,9 +256,10 @@ export function createInternalJobBodies(ctx) {
               timeoutMs: optimizePlan.timeoutMs,
               // 7.21.10: fehlenden Volltextindex des Arms nach dem optimize anlegen.
               ...(ftsIndexWanted ? { ensureFtsIndex: true } : {}),
+              ...(scalarIndexesWanted ? { ensureScalarIndexes: true } : {}),
             });
             lancedbOptimize = outcome?.ok
-              ? { ok: true, ms: outcome.ms, keepVersionsHours: optimizePlan.keepVersionsHours, ...summarizeLancedbOptimize(outcome.stats, outcome.before, outcome.after, { attempts: outcome.attempts }), ...(outcome.ftsIndex ? { ftsIndex: outcome.ftsIndex } : {}) }
+              ? { ok: true, ms: outcome.ms, keepVersionsHours: optimizePlan.keepVersionsHours, ...summarizeLancedbOptimize(outcome.stats, outcome.before, outcome.after, { attempts: outcome.attempts }), ...(outcome.ftsIndex ? { ftsIndex: outcome.ftsIndex } : {}), ...(outcome.scalarIndexes ? { scalarIndexes: outcome.scalarIndexes } : {}) }
               : { ok: false, reason: outcome?.reason || "unknown" };
           } catch (optimizeErr) {
             lancedbOptimize = { ok: false, error: String(optimizeErr?.message || optimizeErr) };
