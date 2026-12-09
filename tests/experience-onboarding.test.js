@@ -11,7 +11,6 @@ import {
   isNewInstallation,
   logUnchosenOnce,
   parseExperienceLevelWord,
-  projectExperience,
   worstExperienceState,
   renderExperienceLine,
   renderExperienceQuestion,
@@ -93,17 +92,18 @@ test("Startlog: hoechstens einmal je Prozess und nur ohne Stufe", () => {
   assert.match(infos[0], /unchosen/);
 });
 
-test("Dashboard: der Zustand wird als reine Werte projiziert, der Banner nur ohne Stufe", () => {
-  const unchosen = projectExperience(gateOver({}).state("main"));
-  assert.equal(unchosen.state, "unchosen");
-  assert.match(unchosen.banner.text.de, /Ungewählt/);
-  assert.match(unchosen.banner.text.en, /unchosen/);
-  const chosen = projectExperience(gateOver({ experience: { level: "komplett" } }).state("main"));
-  assert.equal(chosen.banner, null);
-  assert.equal(chosen.level, "komplett");
-  const projection = buildControlPlaneProjection({ config: resolveEffectiveConfig({}), experienceOverview: unchosen });
-  assert.deepEqual(projection.experienceOverview, unchosen);
-  assert.equal(Object.hasOwn(buildControlPlaneProjection({ config: resolveEffectiveConfig({}) }), "experienceOverview"), false);
+test("Dashboard: genau ein Ungewaehlt-Banner, ungewaehlt sobald ein Agent keine Stufe hat", () => {
+  const card = (raw, hostConfig = {}) => buildControlPlaneProjection({
+    config: resolveEffectiveConfig(raw), experienceRaw: raw, hostConfig,
+  });
+  const none = card({});
+  assert.equal(none.experience.unchosen, true);
+  assert.equal(Object.hasOwn(none, "experienceOverview"), false, "keine zweite Banner-Quelle");
+  assert.equal(card({ experience: { level: "komplett" } }).experience.unchosen, false);
+  const hostConfig = { bindings: [{ agentId: "main" }, { agentId: "other" }] };
+  assert.equal(card({ experience: { agents: { main: "genau" } } }, hostConfig).experience.unchosen, true, "other hat keine Stufe");
+  assert.equal(card({ experience: { agents: { main: "genau", other: "leicht" } } }, hostConfig).experience.unchosen, false);
+  assert.equal(card({ experience: { agents: { default: "genau" } } }, hostConfig).experience.unchosen, false);
 });
 
 function fakeHost(initial, { fail = false } = {}) {
@@ -201,7 +201,6 @@ test("Dashboard-Zustand: unchosen sobald ein Agent keine Stufe hat, nicht nur de
   const gate = gateOver(raw);
   assert.equal(gate.state("main").state === "unchosen", false);
   assert.equal(worstExperienceState(gate, ["main", "other"]).state, "unchosen");
-  assert.equal(projectExperience(worstExperienceState(gate, ["main", "other"])).banner?.kind, "unchosen");
   assert.notEqual(worstExperienceState(gate, ["main"]).state, "unchosen");
   assert.notEqual(worstExperienceState(gateOver({ experience: { level: "genau" } }), ["a", "b"]).state, "unchosen");
   assert.ok(worstExperienceState(gate, []));

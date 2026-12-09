@@ -197,11 +197,15 @@ test("the real mutator touches only experience.*, applies at once and resets cle
   assert.equal(invalidated, 1);
   const config = draft.plugins.entries[PLUGIN].config;
   assert.deepEqual(config.experience, { agents: { bernhardine: "leicht" } });
-  const { experience, ...rest } = config;
+  const { experience, setupProfile: _sp, featuresConfirmedAt: _fc, ...rest } = config;
   assert.deepEqual(rest, before.plugins.entries[PLUGIN].config);
   assert.deepEqual(draft.other, before.other);
   await set({ scope: "bernhardine", level: "" });
-  assert.deepEqual(draft.plugins.entries[PLUGIN].config, before.plugins.entries[PLUGIN].config);
+  // Das Zuruecksetzen entfernt nur die Zeile; die Wahl-Markierungen bleiben stehen.
+  const { setupProfile, featuresConfirmedAt, ...afterReset } = draft.plugins.entries[PLUGIN].config;
+  assert.equal(setupProfile, "custom");
+  assert.ok(Date.parse(featuresConfirmedAt) > 0);
+  assert.deepEqual(afterReset, before.plugins.entries[PLUGIN].config);
 });
 
 test("a table that reaches a guarded setting cannot build the mutator", () => {

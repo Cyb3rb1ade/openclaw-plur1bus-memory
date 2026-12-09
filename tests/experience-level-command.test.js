@@ -343,7 +343,8 @@ test("/enable and /disable name a deviation from the chosen level", async (t) =>
 test("/state names the level and the unchosen banner", async (t) => {
   const { handler, dm } = await setup(t);
   const reply = await run(handler, dm("owner"), "state");
-  assert.match(reply.text, /Experience level \(agent-a\)/);
+  assert.match(reply.text, /Experience: unchosen/i);
+  assert.equal((reply.text.match(/unchosen/gi) || []).length, 1, "the hint appears once");
 });
 
 // ---------------------------------------------------------------- Engine.runCommand

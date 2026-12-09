@@ -110,8 +110,11 @@ describe("experience: Ungewaehlt", () => {
     assert.match(start.text, /Wähle dein PLUR1BUS-Erlebnis/);
     assert.match(start.text, /Vorschlag: Leicht/, "ohne Chat- und Reranker-Schluessel: leicht");
     assert.match(start.text, /Mitdenkend/);
+    assert.equal((start.text.match(/Wähle dein PLUR1BUS-Erlebnis/g) || []).length, 1, "die Frage steht einmal");
+    assert.equal((start.text.match(/Ungewählt/g) || []).length, 1, "der Hinweis steht einmal");
     const state = await h.run("plur1bus", "state");
     assert.match(state.text, /Ungewählt/);
+    assert.equal((state.text.match(/Ungewählt/g) || []).length, 1, "/state zeigt den Hinweis einmal");
     assert.deepEqual(h.writes, [], "kein Schreibzugriff ueber den Config-Writer");
     assert.equal(readFileSync(h.configPath, "utf8"), h.originalBytes, "openclaw.json unveraendert");
   });

@@ -41,7 +41,7 @@ import { resolveEffectiveConfig } from "../../lib/setup/config-contract.js";
 import { boundTelegramAccountId } from "../../lib/setup/feature-cron-plan.js";
 import { createCompactionRunner, isPartitionId } from "../../lib/setup/control-ui-compaction.js";
 import { registerControlUiRuntime } from "../../lib/setup/control-ui-plugin-runtime.js";
-import { renderExperienceLine, projectExperience, worstExperienceState } from "../../lib/setup/experience-onboarding.js";
+import { renderExperienceLine } from "../../lib/setup/experience-onboarding.js";
 import { applyControlUiWriteAction, createCaptureChunkingMutator, createCompactionModelMutator, createPendingCompactionModels, createJevApiKeyMutator, createConfirmationStore, createEmbeddingProfileMutator, createFeatureModelMutator, createChatModelMutator, createFormTokenStore, createRerankerMutator, createExperienceMutator as createControlUiExperienceMutator, createSettingMutator, createTemperamentMutator, rerankerKeyConfigured } from "../../lib/setup/control-ui-write.js";
 import { registerFeatureCronNativeDispatch, loadOpenClawPluginSdkRuntime } from "../../lib/setup/feature-cron-plugin-runtime.js";
 import { resolveAgentWorkspaceDir } from "../../lib/setup/memory-host-runtime.js";
@@ -70,7 +70,7 @@ import { createExperienceMutator } from "../../lib/setup/experience-levels.js";
 import { isHumanTurn } from "../../lib/command-origin.js";
 import {
   LEVEL_BUTTON_NAMESPACE, parseLevelArgs, parseLevelButtonPayload, renderLevelOverview, renderLevelPreview,
-  renderLevelStateLine, resolveLevelTarget, storedLevel, describeLevelScope, featureLevelNote, levelButtonChannelData,
+  resolveLevelTarget, storedLevel, describeLevelScope, featureLevelNote, levelButtonChannelData,
 } from "../../lib/telegram-commands/experience-level.js";
 import { describeError } from "../../lib/log-redact.js";
 
@@ -203,17 +203,6 @@ export function registerChatCommands(ctx) {
       return cfg;
     }
   };
-  /** Zeile "Erlebnis-Stufe" fuer /state; nie ein Grund, die Antwort zu verlieren. */
-  const levelStateSuffix = (agentId, lang) => {
-    try {
-      const raw = levelRawConfig();
-      return `\n\n${renderLevelStateLine({ raw, effective: levelEffectiveConfig(raw), agentId, lang })}`;
-    } catch (error) {
-      safeDebug(host.logger, "level.state-line", error);
-      return "";
-    }
-  };
-
   // ── /status, /enable, /disable (Top-Level, user-facing) ──
   // Diese Commands lesen die vollqualifizierte openclaw.json (mit
   // ".config." Schicht) und sind bewusst von den /plur1bus_*
@@ -255,7 +244,7 @@ export function registerChatCommands(ctx) {
         // 7.26.0: Erlebnis-Stufe dieses Agenten; ohne Stufe der Hinweis "Ungewaehlt".
         ...(experienceGate ? { experienceLine: renderExperienceLine(experienceGate.state(agentId), lang) } : {}),
       });
-      return { text: `${renderStatus(data, { lang, tone })}${levelStateSuffix(memoryCtx.agentId, lang)}` };
+      return { text: renderStatus(data, { lang, tone }) };
     } catch (err) {
       const { lang, tone } = resolveDenialLocale(commandCtx);
       return { text: t("plur1bus.status_failed", { lang, tone, vars: { error: err?.message || err } }) };
@@ -930,7 +919,6 @@ export function registerChatCommands(ctx) {
         const supersession = resolveSupersessionConfig(cfg.recall?.supersession);
         return buildControlPlaneProjection({
           config: cfg,
-          ...(experienceGate ? { experienceOverview: projectExperience(worstExperienceState(experienceGate, configuredAgentIds(api.config))) } : {}),
           experienceRaw: liveExperienceRaw(),
           hostConfig: api.config,
           liveHostConfig: pendingCompactionModels.overlay(host.runtime?.config?.current?.() ?? null),
