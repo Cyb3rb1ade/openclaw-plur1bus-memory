@@ -22,7 +22,7 @@ Nie Teil einer Stufe sind die 23 geschützten Schalter (`GUARDED_SETTING_IDS`), 
 
 ## Rangfolge
 
-`experience.agents.<agentId>` vor `experience.agents.default` vor `experience.level` vor den Einzelschaltern. Eine Stufe schaltet nie ein, was global ausdrücklich `false` ist; das ist die Obergrenze. Ein Wechsel schreibt keine Einzelschalter. „global“ und „default“ sind Zeilenkennungen (Grundwert und alle übrigen Agenten), nie Agenten-IDs: Unter `experience.agents` lehnt das Schema „global“ ab (ohne Rücksicht auf Groß- und Kleinschreibung), „default“ ist dort die Zeile für alle übrigen Agenten, und ein Agent mit dieser ID bekommt keine eigene Zeile. Zwei Zustände werden berechnet und sind nicht wählbar: „Eigene Auswahl (nächste Stufe X, n Abweichungen)“, wenn Einzelschalter einen Teil der Stufe verhindern, und „Ungewählt“.
+`experience.agents.<agentId>` vor `experience.agents.default` vor `experience.level` vor den Einzelschaltern. Eine Stufe schaltet nie ein, was global ausdrücklich `false` ist; das ist die Obergrenze. Ein Wechsel schreibt keine Einzelschalter. „global“ und „default“ sind Zeilenkennungen (Grundwert und alle übrigen Agenten), nie Agenten-IDs: Unter `experience.agents` lehnt das Schema „global“ ab (ohne Rücksicht auf Groß- und Kleinschreibung), „default“ ist dort die Zeile für alle übrigen Agenten, und ein Agent mit dieser ID bekommt keine eigene Zeile. Zwei Zustände werden berechnet und sind nicht wählbar: „Eigene Auswahl (nächste Stufe X, n Abweichungen)“, wenn ein ausdrücklich abgeschalteter Einzelschalter einen Teil der Stufe verhindert, und „Ungewählt“. Eine fehlende Voraussetzung (zum Beispiel kein Vault bei Alive) steht als Hinweis bei den Abweichungen, macht die Stufe aber nicht zur eigenen Auswahl.
 
 ## Decision-Modell
 

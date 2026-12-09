@@ -115,6 +115,15 @@ test("preview lists on/off/unchanged/noEffect and warnings", () => {
   assert.throws(() => previewExperienceLevel(cfg, "nope", "main"), TypeError);
 });
 
+test("classify: alive without a vault stays a level; a missing prerequisite is a hint, not a custom choice", () => {
+  const raw = { experience: { level: "alive" } };
+  const state = classifyExperienceState(effective(raw), "main", { raw });
+  assert.equal(state.state, "level");
+  assert.ok(state.deviations.some((d) => d.reason === "requires-vault"), JSON.stringify(state.deviations));
+  const off = { experience: { level: "alive" }, metaCognition: { enabled: false } };
+  assert.equal(classifyExperienceState(effective(off), "main", { raw: off }).state, "custom");
+});
+
 test("classify: unchosen, level, custom", () => {
   const cfg = effective({});
   const un = classifyExperienceState(cfg, "main");
