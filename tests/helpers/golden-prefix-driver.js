@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 
 import plugin, { MemoryDB } from "../../index.js";
+import { closeCachedSupersessionStores } from "../../lib/supersession-store.js";
 import { LocalTransformersEmbeddingProvider } from "../../lib/providers/embedding-local-transformers.js";
 import { writePlur1busStartNotice } from "../../lib/setup/feature-profiles.js";
 
@@ -350,6 +351,9 @@ export async function runScenario(scenario, { freezeClock: useFrozenClock = true
     else process.env.OPENCLAW_HOME = previousHome;
     restoreEmbedder?.();
     restoreClock?.();
+    // Pooled read-only supersession handles block removing the temp dirs on Windows (EPERM),
+    // also when the hook threw before the gateway_stop handlers ran.
+    closeCachedSupersessionStores();
     if (baseDbPath) rmSync(baseDbPath, { recursive: true, force: true });
     if (workspaceDir) rmSync(workspaceDir, { recursive: true, force: true });
     if (stateDir) rmSync(stateDir, { recursive: true, force: true });

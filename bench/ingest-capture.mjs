@@ -28,19 +28,25 @@
 import { readFileSync, mkdirSync, writeFileSync, existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+/** file:// URL of a module below a plugin checkout (bare Windows paths are no valid ESM specifiers). */
+function releaseModuleUrl(release, relPath) {
+  return pathToFileURL(join(release, relPath)).href;
+}
 import { BENCH, RELEASE, lancedb, loadEnv, makeEmbeddings, memoryRow, pMap, parseLocomoDate, parseLmeDate } from "./lib/common.mjs";
-const { planChunks, expandForCaptureDecided } = await import(`${RELEASE}/lib/memory-chunking.js`);
-const { createJevChunkDecider, resolveJevApiKey } = await import(`${RELEASE}/lib/jev-chunk-decider.js`);
+const { planChunks, expandForCaptureDecided } = await import(releaseModuleUrl(RELEASE, "lib/memory-chunking.js"));
+const { createJevChunkDecider, resolveJevApiKey } = await import(releaseModuleUrl(RELEASE, "lib/jev-chunk-decider.js"));
 const { randomUUID } = await import("node:crypto");
 
 // Nur BENCH/.env.bench; fehlt die Datei, gelten Schluessel aus der Shell.
 loadEnv(undefined, { optional: true });
-const { categorizeMemoryWithReason } = await import(`${RELEASE}/lib/categorize.js`);
-const { computeMemoryImportance } = await import(`${RELEASE}/lib/memory-fact-quality.js`);
-const { applyDynamicsDefaults } = await import(`${RELEASE}/lib/memory-dynamics.js`);
-const { decideEpistemicStatusForCapture } = await import(`${RELEASE}/lib/epistemic-capture.js`);
-const { inferEmotionalValence, serializeEmotionalValence } = await import(`${RELEASE}/lib/emotion.js`);
-const { distanceToScore } = await import(`${RELEASE}/lib/score.js`);
+const { categorizeMemoryWithReason } = await import(releaseModuleUrl(RELEASE, "lib/categorize.js"));
+const { computeMemoryImportance } = await import(releaseModuleUrl(RELEASE, "lib/memory-fact-quality.js"));
+const { applyDynamicsDefaults } = await import(releaseModuleUrl(RELEASE, "lib/memory-dynamics.js"));
+const { decideEpistemicStatusForCapture } = await import(releaseModuleUrl(RELEASE, "lib/epistemic-capture.js"));
+const { inferEmotionalValence, serializeEmotionalValence } = await import(releaseModuleUrl(RELEASE, "lib/emotion.js"));
+const { distanceToScore } = await import(releaseModuleUrl(RELEASE, "lib/score.js"));
 
 const which = process.argv[2];
 const limitArg = process.argv.indexOf("--limit");

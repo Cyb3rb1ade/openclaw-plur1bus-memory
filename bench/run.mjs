@@ -35,7 +35,12 @@
  */
 import { readFileSync, writeFileSync, appendFileSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+/** file:// URL of a module below a plugin checkout (bare Windows paths are no valid ESM specifiers). */
+function releaseModuleUrl(release, relPath) {
+  return pathToFileURL(join(release, relPath)).href;
+}
 
 const DEFAULT_DISPLAY_CHARS_FALLBACK = 400;
 const DATE_PREFIX = /^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}\]\s*/;
@@ -346,13 +351,13 @@ export function buildRecallPipelineExtras(cli) {
  * @param {{prodConfigPath: string, keepDatePrefix?: boolean, chronologicalRender?: boolean}} opts
  */
 export async function loadProdRender(release, { prodConfigPath, keepDatePrefix = false, chronologicalRender = false }) {
-  const { resolveEffectiveConfig } = await import(`${release}/lib/setup/config-contract.js`);
-  const { frameRecallConfidence } = await import(`${release}/lib/recall-confidence-framing.js`);
-  const textUtils = await import(`${release}/lib/text-utils.js`);
-  const { formatRelevantMemoriesContext, resolveFadedThreshold } = await import(`${release}/lib/relevant-memory-context.js`);
-  const knowledgeLexical = await import(`${release}/lib/knowledge-lexical.js`).catch(() => null);
-  const injectBudget = await import(`${release}/lib/inject-budget.js`).catch(() => null);
-  const embeddingText = await import(`${release}/lib/embedding-text.js`).catch(() => null);
+  const { resolveEffectiveConfig } = await import(releaseModuleUrl(release, "lib/setup/config-contract.js"));
+  const { frameRecallConfidence } = await import(releaseModuleUrl(release, "lib/recall-confidence-framing.js"));
+  const textUtils = await import(releaseModuleUrl(release, "lib/text-utils.js"));
+  const { formatRelevantMemoriesContext, resolveFadedThreshold } = await import(releaseModuleUrl(release, "lib/relevant-memory-context.js"));
+  const knowledgeLexical = await import(releaseModuleUrl(release, "lib/knowledge-lexical.js")).catch(() => null);
+  const injectBudget = await import(releaseModuleUrl(release, "lib/inject-budget.js")).catch(() => null);
+  const embeddingText = await import(releaseModuleUrl(release, "lib/embedding-text.js")).catch(() => null);
 
   const raw = JSON.parse(readFileSync(prodConfigPath, "utf8"))?.plugins?.entries?.["memory-lancedb-namespaced"]?.config;
   if (!raw) throw new Error(`${prodConfigPath}: plugins.entries.memory-lancedb-namespaced.config fehlt`);
@@ -675,35 +680,35 @@ async function main() {
     throw new Error(`--prod2-release ${PROD2_RELEASE}: lib/relevant-memory-context.js fehlt`);
   }
 
-  const { runRecallPipeline, mergeNamespaceRecallResults, createAutoRecallPolicy, applyAutoRecallPolicy } = await import(`${RELEASE}/lib/recall-pipeline.js`);
+  const { runRecallPipeline, mergeNamespaceRecallResults, createAutoRecallPolicy, applyAutoRecallPolicy } = await import(releaseModuleUrl(RELEASE, "lib/recall-pipeline.js"));
   if (AUTO_POLICY !== "off" && typeof createAutoRecallPolicy !== "function") {
     throw new Error("--auto-policy braucht PLUR1BUS >= 7.20.10");
   }
   const turnMerge = AUTO_POLICY === "full"
-    ? await import(`${RELEASE}/lib/recall-turn-merge.js`).catch((error) => {
+    ? await import(releaseModuleUrl(RELEASE, "lib/recall-turn-merge.js")).catch((error) => {
       throw new Error(`--auto-policy full braucht PLUR1BUS >= 7.21.1 (lib/recall-turn-merge.js): ${error?.message || error}`, { cause: error });
     })
     : null;
 
   // Feature-Detection fuer die ab 7.21.9 / 7.23.0 / 7.24.0 eingefuehrten Module.
   if (LEXICAL) {
-    const mod = await import(`${RELEASE}/lib/recall-lexical-arm.js`).catch(() => {
+    const mod = await import(releaseModuleUrl(RELEASE, "lib/recall-lexical-arm.js")).catch(() => {
       throw new Error(`--lexical-arm: ${RELEASE}/lib/recall-lexical-arm.js fehlt (PLUR1BUS >= 7.21.9 noetig)`);
     });
     console.log(`lexical-arm: ${JSON.stringify(LEXICAL)} -> wirksam ${JSON.stringify(mod.normalizeLexicalArmConfig(LEXICAL))}`);
   }
   if (ADAPTIVE_WIDTH) {
-    const mod = await import(`${RELEASE}/lib/recall-adaptive-width.js`).catch(() => {
+    const mod = await import(releaseModuleUrl(RELEASE, "lib/recall-adaptive-width.js")).catch(() => {
       throw new Error(`--adaptive-width: ${RELEASE}/lib/recall-adaptive-width.js fehlt (PLUR1BUS >= 7.23.0 noetig)`);
     });
     console.log(`adaptive-width: ${JSON.stringify(ADAPTIVE_WIDTH)} -> wirksam ${JSON.stringify(mod.normalizeAdaptiveWidthConfig(ADAPTIVE_WIDTH))}`);
   }
   let supersessionRuntime = null;
   if (SUPERSESSION) {
-    const recallMod = await import(`${RELEASE}/lib/supersession-recall.js`).catch(() => {
+    const recallMod = await import(releaseModuleUrl(RELEASE, "lib/supersession-recall.js")).catch(() => {
       throw new Error(`--supersession: ${RELEASE}/lib/supersession-recall.js fehlt (PLUR1BUS >= 7.21.13 noetig)`);
     });
-    const storeMod = await import(`${RELEASE}/lib/supersession-store.js`).catch(() => null);
+    const storeMod = await import(releaseModuleUrl(RELEASE, "lib/supersession-store.js")).catch(() => null);
     supersessionRuntime = {
       applyAuthoritativeSupersession: recallMod.applyAuthoritativeSupersession,
       resolveSupersessionConfig: recallMod.resolveSupersessionConfig,

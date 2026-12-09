@@ -8,6 +8,7 @@
  */
 
 import { describeError } from "../../lib/log-redact.js";
+import { closeCachedSupersessionStores } from "../../lib/supersession-store.js";
 
 /**
  * Build the idempotent resource closer.
@@ -110,6 +111,9 @@ export function createResourceCloser({
       })();
       const ordered = (async () => {
         await cleanup("memory-lancedb-namespaced: pool shutdown failed", () => pool.shutdown());
+        // Process-wide pool of read-only supersession handles: release the file
+        // descriptors (Windows cannot rename or delete an open SQLite file).
+        await cleanup("memory-lancedb-namespaced: supersession store close failed", () => closeCachedSupersessionStores());
         if (typeof neoWorker?.release === "function") {
           await cleanup("plur1bus-neo: worker release failed", () => neoWorker.release());
         }
