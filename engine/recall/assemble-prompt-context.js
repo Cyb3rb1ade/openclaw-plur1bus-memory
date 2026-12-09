@@ -124,6 +124,7 @@ export function createPromptContextAssembler(ctx) {
     replyOutcomeEnabled,
     replyOutcomeMaxAssistantChars,
     replyOutcomeMaxMemoryIds,
+    experienceGate = null,
     reranker,
     resolveCommandLocaleRecall,
     resolveTurnPrincipal = null,
@@ -425,6 +426,14 @@ export function createPromptContextAssembler(ctx) {
       : "";
     completed.start = startNoticeContext;
     const agentId = memoryCtx.agentId;
+    // 7.26.0 Erlebnis-Stufe: je Agent und zur Laufzeit. Ohne Stufe liefert xp
+    // den bisherigen Wert der Aufrufstelle unveraendert.
+    const xp = (feature, current) => (experienceGate ? experienceGate.enabled(agentId, feature, current) : current);
+    const mergingOn = xp("merging", mergingEnabled);
+    const traceOn = xp("decisionTrace", traceEnabled);
+    const skillMinerOn = xp("skillMiner", skillMinerEnabled);
+    const schicht15On = xp("knowledgePromotion", schicht15Enabled);
+    const temporalContextOn = xp("temporalContext", temporalContextEnabled);
     return pool.withWriteDb(agentId, (db) => withAccessReadDbs(
       pool,
       sharedMemoryPool,
@@ -532,7 +541,7 @@ export function createPromptContextAssembler(ctx) {
       } catch (_e) { dbg(_e); }
       // Inner Continuity Engine config (Phase 1)
       const continuityCfg = cfg.continuityEngine || {};
-      const continuityEnabled = continuityCfg.enabled !== false;
+      const continuityEnabled = xp("continuityEngine", continuityCfg.enabled !== false);
       const assocCfg = continuityCfg.associativeRecall || {};
       const patternCfg = continuityCfg.patternSurfacing || {};
       const tasteCfg = continuityCfg.tasteGate || {};
@@ -541,11 +550,11 @@ export function createPromptContextAssembler(ctx) {
       let overlayGenerator = null;
       let overlayStore = null;
       if (autoCreateOverlays
-        && mergingEnabled
+        && mergingOn
         && isLlmRouteAvailable(overlayLlmCfg)
         && hookCtx?.workspaceDir) {
         overlayStore = new InterpretationOverlayStore(hookCtx.workspaceDir);
-        const overlayCallCfg = mergingEnabled ? withLlmCallContext(
+        const overlayCallCfg = mergingOn ? withLlmCallContext(
           overlayLlmCfg,
           agentId,
           "continuity-overlay",
@@ -569,7 +578,7 @@ export function createPromptContextAssembler(ctx) {
       }
       const useAssociative = computeUseAssociative(continuityEnabled, assocCfg);
       // P2 Recall Decision Trace
-      let trace = traceEnabled
+      let trace = traceOn
         ? createRecallDecisionTrace({
             query: event.prompt,
             mode: "auto-recall",
@@ -598,7 +607,7 @@ export function createPromptContextAssembler(ctx) {
         useAssociative,
         assocCfg,
         querySummarizer: makeQuerySummarizer(
-          mergingEnabled ? recallQueryLlmCfg : null,
+          mergingOn ? recallQueryLlmCfg : null,
           host.logger,
           agentId,
           { agentId, signal },
@@ -667,7 +676,7 @@ export function createPromptContextAssembler(ctx) {
           createdAt: c.mtimeMs ?? 0,
           authoritative: true,
         };
-        if (traceEnabled) {
+        if (traceOn) {
           attachTraceToMemory(item, { sourceStage: "canonical", score: c.score, reason: "canonical KNOWLEDGE.md hit" });
         }
         items.push(item);
@@ -709,7 +718,7 @@ export function createPromptContextAssembler(ctx) {
           ...(r.conflictWith && { conflictWith: r.conflictWith }),
           ...groupQuoteMarks(r.entry, groupSafetyOwnerIds),
         };
-        if (traceEnabled && !String(r.source || "").startsWith("supersession")) {
+        if (traceOn && !String(r.source || "").startsWith("supersession")) {
           attachTraceToMemory(item, {
             sourceStage,
             score: r.score,
@@ -721,7 +730,7 @@ export function createPromptContextAssembler(ctx) {
       };
       for (const r of ordered) items.push(recallPromptItem(r));
 
-      const semanticLensResult = (ordered.length === 0 && canonicalHits.length === 0)
+      const semanticLensResult = (ordered.length === 0 && canonicalHits.length === 0 || !xp("semanticLens", true))
         ? { lensMemories: [] }
         : await applySemanticLensToRecall(ordered, {
           semanticLens: semanticLensCfg,
@@ -775,7 +784,7 @@ export function createPromptContextAssembler(ctx) {
             maxAssociations: tasteCfg.maxAssociationsPerSession ?? 1,
             assocThreshold: assocCfg.assocThreshold ?? 0.75,
             sessionState,
-            decisionTrace: traceEnabled ? trace : null,
+            decisionTrace: traceOn ? trace : null,
           });
         }
 
@@ -794,7 +803,7 @@ export function createPromptContextAssembler(ctx) {
                 maxPatterns: patternCfg.maxPerSession ?? tasteCfg.maxPatternsPerSession ?? 1,
                 currentRegister,
                 sessionState,
-                decisionTrace: traceEnabled ? trace : null,
+                decisionTrace: traceOn ? trace : null,
               });
             }
           } catch (e) {
@@ -828,7 +837,7 @@ export function createPromptContextAssembler(ctx) {
                 .filter(Boolean),
             );
             await detector.flagContradictoryOverlays(overlays, activeIds);
-            if (traceEnabled && trace) {
+            if (traceOn && trace) {
               for (const ov of overlays) {
                 if (ov.contradiction) {
                   addTraceDecision(trace, {
@@ -893,7 +902,7 @@ export function createPromptContextAssembler(ctx) {
       const contraCfg = cfg?.continuityEngine?.contradictionDetection || {};
       if (contraCfg.enabled === true && hookCtx?.workspaceDir) {
         try {
-          const memoryContradictionCallCfg = mergingEnabled ? withLlmCallContext(
+          const memoryContradictionCallCfg = mergingOn ? withLlmCallContext(
             memoryTextContradictionLlmCfg,
             agentId,
             "memory-text-contradiction",
@@ -928,7 +937,7 @@ export function createPromptContextAssembler(ctx) {
           const winner = resolveContradictionWinner(a, b);
           const loser = winner.id === a.id ? b : a;
           contradictionPairs.push({ winner, loser });
-          if (traceEnabled && trace) {
+          if (traceOn && trace) {
             addTraceStoreDecision(trace, {
               action: "superseded",
               memoryId: loser.id,
@@ -972,14 +981,14 @@ export function createPromptContextAssembler(ctx) {
       let contradictionDisclosureContext = null;
       try {
         const { formatContradictionDisclosure } = await import("../../lib/contradiction-disclosure.js");
-        const cdEnabled = cfg.contradictionDisclosure?.enabled !== false;
+        const cdEnabled = xp("contradictionDisclosure", cfg.contradictionDisclosure?.enabled !== false);
         contradictionDisclosureContext = formatContradictionDisclosure(contradictionPairs, { enabled: cdEnabled });
       } catch (_) { /* fail-open */ }
 
       let reactivationContext = "";
       let reactivationAdditions = [];
       const crrCfg = cfg.conversationReactivationRecall || {};
-      if (crrCfg.enabled !== false) {
+      if (xp("conversationReactivationRecall", crrCfg.enabled !== false)) {
         try {
           const baseRecallIds = new Set(associativeItems.map(i => i.id));
           const baseRecallTopScore = associativeItems[0]?.relevanceScore
@@ -1014,7 +1023,7 @@ export function createPromptContextAssembler(ctx) {
                 if (contextPolicy && !contextAllows(memory, contextPolicy)) { contextCounts.crr++; return null; }
                 return memory;
               },
-              decisionTrace: traceEnabled ? trace : null,
+              decisionTrace: traceOn ? trace : null,
             }),
             new Promise((_, reject) =>
               setTimeout(() => reject(new Error("crr_timeout")), crrTimeoutMs(crrCfg))
@@ -1022,7 +1031,7 @@ export function createPromptContextAssembler(ctx) {
           ]);
           reactivationContext = crrResult?.context || "";
           reactivationAdditions = crrResult?.additions || [];
-          if (traceEnabled && crrResult?.trace) {
+          if (traceOn && crrResult?.trace) {
             trace = crrResult.trace;
           }
         } catch (crrErr) {
@@ -1035,7 +1044,7 @@ export function createPromptContextAssembler(ctx) {
 
       // Reply-based Outcome Tracking: merke die tatsächlich injizierten Memory-IDs,
       // damit die nächste User-Antwort als Feedback dafür gewertet werden kann.
-      if (replyOutcomeEnabled && hookCtx?.workspaceDir && event?.prompt && !skipInternalRecall) {
+      if (xp("replyOutcomeTracking", replyOutcomeEnabled) && hookCtx?.workspaceDir && event?.prompt && !skipInternalRecall) {
         try {
           recordPendingReplyOutcome(hookCtx.workspaceDir, {
             agentId,
@@ -1055,7 +1064,7 @@ export function createPromptContextAssembler(ctx) {
         }
       }
 
-      if (traceEnabled && trace) {
+      if (traceOn && trace) {
         try {
           const { enrichTraceWithTemporalProvenance } = await import("../../lib/temporal-provenance.js");
           enrichTraceWithTemporalProvenance(trace, associativeItems, { now: nowMs });
@@ -1115,7 +1124,7 @@ export function createPromptContextAssembler(ctx) {
 
       let promptItems = framedItems;
       const promptSemanticLensItems = semanticLensItems;
-      if (semanticCompressionCfg.enabled === true) {
+      if (xp("semanticCompression", semanticCompressionCfg.enabled === true)) {
         const wordCountOf = (str) => String(str || "").trim().split(/\s+/).filter(Boolean).length;
         const canCompressItem = (item) => !item.keepFullText
           && item.category !== "canonical"
@@ -1169,7 +1178,7 @@ export function createPromptContextAssembler(ctx) {
         overlays,
         matchedPattern,
         semanticLensMemories: promptSemanticLensItems,
-        decisionTrace: traceEnabled ? trace : null,
+        decisionTrace: traceOn ? trace : null,
         traceOptions: {
           includeInPrompt: traceInPrompt,
           maxTextPreviewChars: traceCfg.maxTextPreviewChars ?? 160,
@@ -1181,8 +1190,8 @@ export function createPromptContextAssembler(ctx) {
         retrievalFallback: recallFallback || null,
         expandToolEnabled: recallCfg.expandTool?.enabled !== false,
         adaptiveWidth: adaptiveWidthResult || null,
-        chronologicalGrouping: recallCfg.chronologicalGrouping === true,
-        relativeFreshness: recallCfg.relativeFreshness === true,
+        chronologicalGrouping: xp("chronologicalGrouping", recallCfg.chronologicalGrouping === true),
+        relativeFreshness: xp("relativeFreshness", recallCfg.relativeFreshness === true),
       };
       let capChars = cfg.recall?.globalInjectMaxChars ?? 17_000;
       if (adaptiveWidthResult?.widened === true) {
@@ -1196,7 +1205,7 @@ export function createPromptContextAssembler(ctx) {
       const memoriesContext = formatRelevantMemoriesContext(promptItems, memoryFormatOptions);
       let personaDirective = null;
       let personaEmojiPalette = null;
-      if (hookCtx?.workspaceDir && (cfg.personaVoice?.enabled ?? true) !== false) {
+      if (hookCtx?.workspaceDir && xp("personaVoice", (cfg.personaVoice?.enabled ?? true) !== false)) {
         try {
           const { scheduleEnsurePersonaVoiceSeed, loadPersonaDirective, loadPersonaEmojiPalette } = await import("../../lib/persona-voice.js");
           // Fire-and-forget: seed generation calls an LLM (default 30s
@@ -1207,7 +1216,7 @@ export function createPromptContextAssembler(ctx) {
             workspaceDir: hookCtx.workspaceDir,
             agentId,
             lang: cfg.language || "de",
-            llmCfg: (skillMinerEnabled || mergingEnabled) ? withLlmCallContext(
+            llmCfg: (skillMinerOn || mergingOn) ? withLlmCallContext(
               personaVoiceLlmCfg,
               agentId,
               "persona-voice",
@@ -1275,7 +1284,7 @@ export function createPromptContextAssembler(ctx) {
 
       // Dream-Echo injection (Humanization F1): 1x/Tag, Governor-gebremst.
       let dreamEchoContext = null;
-      if (hookCtx?.workspaceDir && !inGroupChat && (cfg.dreamEcho?.enabled ?? true) !== false) {
+      if (hookCtx?.workspaceDir && !inGroupChat && xp("dreamEcho", (cfg.dreamEcho?.enabled ?? true) !== false)) {
         try {
           const echoCooldownPath = join(resolve(hookCtx.workspaceDir), ".dream-echo-shown.json");
           let echoCooldownOk = true;
@@ -1341,7 +1350,7 @@ export function createPromptContextAssembler(ctx) {
       try {
         const rnCfg = cfg.reactionNudge || {};
         const mode = rnCfg.enabled ?? "auto";
-        if (mode === true || (mode === "auto" && await detectReactionsCapabilityCached())) {
+        if (xp("reactionNudge", mode !== false) && (mode === true || (mode === "auto" && await detectReactionsCapabilityCached()))) {
           const { buildReactionDirective } = await import("../../lib/reaction-directive.js");
           reactionDirective = buildReactionDirective({
             palette: rnCfg.palette || null,
@@ -1361,7 +1370,7 @@ export function createPromptContextAssembler(ctx) {
       const { lang, tone } = resolveCommandLocaleRecall({ messages: event?.messages || [] });
       const { knowledgeNudge: nudge, conflictNudge } = buildMaintenanceNudges({
         workspaceDir: hookCtx?.workspaceDir,
-        schicht15Enabled,
+        schicht15On,
         lang,
         tone,
         logger: host.logger,
@@ -1402,7 +1411,7 @@ export function createPromptContextAssembler(ctx) {
         const previousUserTurnAt = await getLastActivity(agentId, wsKey, hookCtx?.workspaceDir);
         // Inject time context BEFORE recording activity (pass pre-read timestamp to avoid redundant disk parses)
         timeContext = await formatTimeContext(agentId, wsKey, hookCtx?.workspaceDir, lang, { lastActivityAt: previousUserTurnAt });
-        if (temporalContextEnabled) {
+        if (temporalContextOn) {
           temporalContinuityContext = await formatTemporalContinuityContext(
             agentId,
             wsKey,
@@ -1638,7 +1647,7 @@ export function createPromptContextAssembler(ctx) {
     // 7.12.30: Der Recall des Turns ist durch; jetzt darf die verschobene
     // Reply-Outcome-Dynamik die Tabelle anfassen. Not after a warm recall:
     // the kick applies queued table updates (R14).
-    if (replyOutcomeEnabled && !warmOnly) replyOutcomeDynamics.kick(agentIdForCache);
+    if (replyOutcomeEnabled && !warmOnly && (experienceGate ? experienceGate.enabled(agentIdForCache, "replyOutcomeTracking", true) : true)) replyOutcomeDynamics.kick(agentIdForCache);
     const partial = () => [contextBlock("neo", completed.neo, true), contextBlock("start", completed.start, true)]
       .filter((block) => block.text);
     if (scheduledRecall.ok) {

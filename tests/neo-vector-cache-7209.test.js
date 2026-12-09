@@ -1,6 +1,6 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, closeSync, openSync, readFileSync, readdirSync, renameSync, statSync, truncateSync, utimesSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, linkSync, openSync, readFileSync, readdirSync, renameSync, statSync, truncateSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 
 import {
@@ -388,11 +388,16 @@ describe("neo vector cache (7.20.9)", () => {
     const swapped = structuredClone(original);
     const [a, b] = [ids[0], ids[1]];
     [swapped.entries[a].offset, swapped.entries[b].offset] = [swapped.entries[b].offset, swapped.entries[a].offset];
-    const before = statSync(indexPath);
+    // Keep the old inode alive through a hard link: a freed inode/file id may be handed to the very
+    // next file (NTFS/ReFS, tmpfs), which made "new inode" depend on the filesystem's timing.
+    const keepAlive = `${indexPath}.keep`;
+    linkSync(indexPath, keepAlive);
+    const before = statSync(indexPath, { bigint: true });
     writeIndex(swapped);
-    const after = statSync(indexPath);
+    const after = statSync(indexPath, { bigint: true });
+    unlinkSync(keepAlive);
     assert.equal(after.size, before.size);
-    assert.equal(after.mtimeMs, before.mtimeMs);
+    assert.equal(after.mtimeNs, before.mtimeNs);
     assert.notEqual(after.ino, before.ino);
     const result = assertSameAsUncached(store, query, "swapped offsets are honoured");
     const embeddingOf = (id) => result.hits.find((hit) => hit.item.id === id).item.embedding;

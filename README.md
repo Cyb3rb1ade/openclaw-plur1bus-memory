@@ -5,8 +5,8 @@ automatically captures messages into a per-agent LanceDB store, retrieves
 relevant memories for later turns, and can mirror memory cards to an
 Obsidian vault for browsing and review.
 
-**PLUR1BUS 7.25.4** ·
-[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.25.4) ·
+**PLUR1BUS 7.26.0** ·
+[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.26.0) ·
 [GitHub Packages](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/pkgs/npm/plur1bus-memory) ·
 [ClawHub](https://clawhub.ai/plugins/@cyb3rb1ade/plur1bus-memory)
 
@@ -103,7 +103,7 @@ This behavior was checked with Telegram. Other channels are unverified.
 Install the pinned release through ClawHub.
 
 ```bash
-openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.25.4
+openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.26.0
 ```
 
 For GitHub Packages, use an npm configuration with read access to the
@@ -112,9 +112,9 @@ it through OpenClaw.
 
 ```bash
 npm pack --@cyb3rb1ade:registry=https://npm.pkg.github.com \
-  @cyb3rb1ade/plur1bus-memory@7.25.4
+  @cyb3rb1ade/plur1bus-memory@7.26.0
 openclaw plugins install \
-  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.25.4.tgz \
+  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.26.0.tgz \
   --force --accept-capabilities
 ```
 
@@ -220,6 +220,27 @@ reviews marked `pending_setup` until configured.
 | `/correct <old> zu <new>` | Correct a memory with authorization and archive-first handling. |
 | `/forget <text>` | Forget a memory with authorization and archive-first handling. |
 | `/share <id>` or `/share <id> --user` | Request a confirmed copy to the workspace or user pool. |
+
+## PLUR1BUS experience
+
+Four levels decide how much PLUR1BUS works for an agent and what it costs.
+A level sits above the single switches, never rewrites them, and applies from
+the next turn or job without a restart. Choose one per agent
+(`experience.agents.<agentId>`, or `default`) or globally (`experience.level`).
+
+| Level | Short | Cost |
+| --- | --- | --- |
+| Aware (`aware`) | Remember and find again. | Embeddings only, no LLM calls from the features (reminder detection uses the decision model if one is chosen). |
+| Accurate (`accurate`) | Better hits. | Aware, plus reranker, semantic lens and query refinement on every recall. |
+| Active (`active`) | The agent also thinks between conversations. | Accurate, plus background LLM calls: merging, daily consolidation, moods, key knowledge, critical push. |
+| Alive (`alive`) | All features. | Active, plus skills, persona, afterthought and Obsidian reviews. |
+
+New installations get the choice from `/plur1bus start` and answer with
+`/plur1bus setup aware|accurate|active|alive`. Existing installations are
+not changed: without `experience.level` they stay "unchosen" and behave as
+Alive does today. Nothing is written on update; a notice appears in
+`/plur1bus state`, `/plur1bus start`, the dashboard and once in the start log.
+[Levels, decision model and jobs](docs/experience-levels.md)
 
 ## Measurements
 
@@ -330,6 +351,7 @@ snapshot of the active store, and pass that snapshot to the script with
 | Guide | Covers |
 | --- | --- |
 | [Configuration](docs/configuration.md) | Capture, recall, providers, caches, and the dashboard. |
+| [Experience levels](docs/experience-levels.md) | The four levels, the decision model per level, background jobs, and the notice for existing installations. |
 | [Recall architecture](docs/recall-architecture.md) | Pipeline order, namespaces, access checks, and optional additions. |
 | [OpenClaw compatibility](docs/compatibility-openclaw.md) | Host floor, SDK baseline, and verification scope. |
 | [Embedding identity](docs/embedding-identity.md) | Provider identity, store metadata, and re-embedding. |

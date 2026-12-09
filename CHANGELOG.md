@@ -7,6 +7,47 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.26.0] — 2026-12-10
+
+### Hinzugefügt
+
+- **Erlebnis-Stufen Aware · Accurate · Active · Alive** (`lib/setup/experience-levels.js`, `lib/setup/experience-overlay.js`, `docs/experience-levels.md`).
+  - Vier Stufen legen fest, welche Gedächtnisfunktionen laufen und was sie kosten. Aware erinnert und findet wieder ohne Zusatzkosten, Accurate verbessert die Treffer und kostet nur beim Abrufen, Active lässt LLM-Aufrufe auch im Hintergrund zu (Zusammenführen, tägliches Verdichten, Stimmungen, Kritisches melden), Alive schaltet zusätzlich die übrigen Funktionen frei.
+  - Die Stufe gilt je Agent (`experience.agents.<id>`, Zeile `default` für alle ohne eigene Wahl, `experience.level` als Grundwert). Rangfolge: Agent vor `default` vor `experience.level` vor Einzelschalter.
+  - Obergrenze: Ein Einzelschalter, der in der Roh-Config ausdrücklich `false` ist, bleibt aus. Geschützte Schalter, Auto-Apply, Obsidian-Schreibrechte, Reranker-Provider und -Schlüssel, `dreaming.enabled`, `gc` und die Vertraulichkeitsprüfung gehören zu keiner Stufe.
+  - Bestehende Installationen bleiben „Ungewählt“ und verhalten sich ohne Umstellung wie bisher. Das Decision-Modell (JEV, lokal oder aus) bleibt eine eigene globale Wahl. Die Stufe legt nur fest, wofür ein Agent es nutzt: Reminder-Erkennung ab Aware, Capture-Aufteilung ab Accurate, JEV-Emotion ab Active.
+  - Hintergrundjobs folgen der Stufe (`post-turn-refine`, Teile von `consolidate-daily`, Reviews, Afterthought, JEV-Emotion, Persona, Wiki-Antwort). Die Pflege von `consolidate-daily` ohne LLM läuft auf jeder Stufe.
+  - Eine Änderung wirkt sofort, ohne Neustart und ohne Reload des Hosts (Prozess-Overlay, Gate liest die Config alle paar Sekunden neu ein).
+  - Bedienung: WebUI-Karte „PLUR1BUS-Erlebnis“ (Aktion `experience.set`, Schreibrecht genügt), Chat-Befehl `/plur1bus level` mit Vorschau, Bestätigung und Telegram-Knöpfen, Stufenfrage beim Einrichten neuer Installationen. `start`, `state` und das Log weisen einmal auf einen ungewählten Stand hin. Die Vorschau warnt, wenn die Skill-Workshop-Voraussetzung nicht feststellbar ist.
+  - Die Setup-Profile `safe` und `recommended` sind keine Stufen und bleiben getrennt. Ein fehlender Baustein macht eine gewählte Stufe nicht mehr zu einer „eigenen Auswahl“.
+
+### Geändert
+
+- **Dashboard-Standards an die Laufzeit angeglichen** (`lib/dashboard-settings.js`). Zehn Schalter ohne eigene Konfiguration zeigten bisher einen anderen Wert, als die Laufzeit verwendet. Das Dashboard zeigt jetzt den Laufzeitwert, ein Test hält die Übereinstimmung fest.
+- **Nachtjobs blockieren die Event-Loop nicht mehr lange** (`lib/neo-arch.js`, `engine/runtime/semantic-discovery.js`, `lib/obsidian/*`, `lib/semantic-lens-writer.js`, `lib/obsidian-control-room.js`). Die Neo-Journale werden in Scheiben gekürzt, die zwischendurch abgeben und außerhalb der Schreibsperre laufen. Die nächtliche Link-Erkennung arbeitet ebenfalls in Scheiben, die Notizen werden asynchron geschrieben, das Vault wird asynchron durchlaufen. Gemessen auf dem Produktivbestand:
+  - `consolidate-daily` main: 8 bis 11 s Blockade auf 1,0 s.
+  - `consolidate-daily` bernhardine: 11 bis 14 s auf 1,8 bis 2,3 s.
+  - `discover-semantic-links`: 33 bis 46 s auf etwa 1 s.
+- **CI auf Windows und macOS grün** (`ci.yml`, Tests). Dateipfade gehen über `pathToFileURL`, Handles werden geschlossen, Supersession-Handles des gepoolten Lesezugriffs werden beim Herunterfahren freigegeben, Temp-Verzeichnisse kommen aus einem gemeinsamen Helfer.
+
+### Korrigiert
+
+- **Turn-Route-Eigentum bei doppelter Registrierung** (`lib/memory-request-context.js`, `engine/create-engine.js`).
+  - Symptom: Nach dem Abbau einer der zwei Registrierungen, die der Host beim Start anlegt, konnten Turn-Routen der anderen verschwinden.
+  - Ursache: `close()` gab die Routen aller Registrierungen frei.
+  - Fix: Eine abgebaute Registrierung gibt nur ihre eigenen Tickets frei. Tickets ohne Besitzer überstehen `releaseOwner`.
+- **Morning-Review findet wieder Einträge** (`lib/obsidian-control-room.js`). Das Durchsuchen des Vaults nahm den Review-Ordner selbst mit auf, bevor die Treffer gerankt wurden, und verdrängte damit echte Einträge. Der Review-Ordner wird jetzt vor dem Ranking ausgeschlossen.
+- **Afterthought-Kostenschutz** (`lib/afterthought-reflection.js`, `adapter/openclaw/afterthought-hooks.js`). Bezahlte Wiederholungen sind begrenzt, JSON in Codeblöcken wird toleriert, der komprimierte Verlauf wird zwischengespeichert, ungenutzte Sitzungen werden verworfen. Der Hook folgt zusätzlich der Erlebnis-Stufe.
+- **Neo-Prune-Dateien und Supersession-Handles mit BigInt** (`lib/neo-arch.js`, `lib/supersession-store.js`). `dev`, `ino` und `mtime` werden als BigInt gestempelt und verglichen. Unter Windows können Inode-Nummern größer als 2^53 sein und stimmten als Number verglichen nicht mehr überein.
+- **Bench** (`bench/common.mjs`). Release-Module werden über Datei-URLs importiert.
+
+### Sicherheit
+
+- **Herkunftsprüfung für verhaltensändernde Befehle** (`lib/command-origin.js`, `engine/commands/plur1bus-command.js`, `adapter/openclaw/register-commands.js`).
+  - Befehle, die ändern, was der Agent tut oder behält (`forget`, `correct`, `enable`/`disable` für Workspaces, schreibende Obsidian-Befehle, Persona-Annahme, Skills freigeben/ablehnen/bestätigen, Stufenwechsel, `setup <Stufe>`), laufen nur noch aus einem Turn, den ein Mensch getippt hat. Subagenten-, Hintergrund- und Systemturns, die über `Engine.runCommand` ankamen, werden abgelehnt.
+  - Der Reranker aus `setup <Stufe>` wird nur mit der bestätigten Stufenänderung gesetzt und bekommt einen Audit-Eintrag.
+- **Skill Workshop nur mit `operator.admin`** (`lib/command-origin.js`, Control-UI). Freigeben, Ablehnen (`skill.reject`) und Bestätigen führt das Plugin mit seinem eigenen Admin-Client im Skill Workshop aus. Wer weniger als `operator.admin` hat, borgt sich diese Berechtigung nicht mehr. Fehlt das Recht, nennt der Hinweis den Weg: auf dem Gateway-Rechner `openclaw devices list`, dann `openclaw devices approve <Anfrage-ID>` (oder `--latest`) und neu laden. Der HTTP-Formularweg des Dashboards bietet Freigeben, Ablehnen und Zurückziehen nicht mehr an und zeigt nur den Hinweis; in der Oberfläche geht es mit Admin-Recht weiter.
+
 ## [7.25.4] — 2026-12-09
 
 ### Korrigiert

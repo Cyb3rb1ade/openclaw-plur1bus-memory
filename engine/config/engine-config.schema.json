@@ -3588,6 +3588,41 @@
       "x-tier": "advanced",
       "description": "Feature profile chosen during setup (recommended, safe or custom), recorded by an explicit selection."
     },
+    "experience": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "level": {
+          "type": "string",
+          "enum": [
+            "aware",
+            "accurate",
+            "active",
+            "alive"
+          ],
+          "description": "PLUR1BUS experience level (aware, accurate, active, alive). No default: without it the installation is unchosen and behaves as before."
+        },
+        "agents": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^(?!(?:[Gg][Ll][Oo][Bb][Aa][Ll]|__proto__|prototype|constructor)$)[A-Za-z0-9_-]{1,64}$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "enum": [
+              "aware",
+              "accurate",
+              "active",
+              "alive"
+            ]
+          },
+          "description": "Experience level per agent id, or \"default\" for all other agents. \"global\" is a row name of the dashboard, never an agent id."
+        }
+      },
+      "readAt": "construction",
+      "x-tier": "advanced",
+      "description": "PLUR1BUS experience level: a runtime overlay over the single feature switches. Read at run time, so a change takes effect on the next turn or job without a restart."
+    },
     "featuresConfirmedAt": {
       "type": [
         "string",
@@ -3743,7 +3778,10 @@
             },
             "agents": {
               "type": "object",
-              "additionalProperties": false,
+              "additionalProperties": {
+                "type": "boolean",
+                "default": false
+              },
               "properties": {
                 "main": {
                   "type": "boolean",

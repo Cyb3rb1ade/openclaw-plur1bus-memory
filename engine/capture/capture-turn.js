@@ -27,6 +27,7 @@ import { withLlmCallContext } from "../../lib/llm-result-cache.js";
 import { isLlmRouteAvailable } from "../../lib/llm-router.js";
 import { expandForCapture, expandForCaptureDecided } from "../../lib/memory-chunking.js";
 import { createJevChunkDecider, resolveJevApiKey } from "../../lib/jev-chunk-decider.js";
+import { chunkingModeAuto, decisionModelAllowsJev } from "../../lib/setup/experience-levels.js";
 import { applyDynamicsDefaults } from "../../lib/memory-dynamics.js";
 import { buildEdgesForSession, buildEpisodeAnchorEdges, createGraphMetrics, extractGraphSignals, readBoundGraph, writeGraphConstellationReport } from "../../lib/memory-graph.js";
 import { resolveMemoryRequestContext } from "../../lib/memory-request-context.js";
@@ -244,6 +245,7 @@ export function createTurnCapture(ctx) {
     emotionalPool,
     episodeExtractionLlmCfg,
     epistemicCutoffBoot,
+    experienceGate = null,
     flashbulbEncodingEnabled,
     generateSummary,
     getNeoStore,
@@ -297,7 +299,13 @@ export function createTurnCapture(ctx) {
   // entscheiden: zusammenhaengend -> ganz, unabhaengig -> nur Teile,
   // unsicher -> beides. Ohne Schluessel verhaelt es sich wie "beides".
   const jevChunkCfg = cfg?.captureChunkingJev || {};
-  const jevChunkDecider = cfg?.captureChunkingMode === "automatisch"
+  // 7.26.0: ab der Stufe "accurate" waehlt die Stufe den Modus "automatisch", wenn
+  // der Schluessel nicht ausdruecklich gesetzt ist und das Decision-Modell
+  // verfuegbar ist (Schluessel da, globale Wahl nicht "parser"/"local").
+  // Ohne Stufe bleibt es beim bisherigen Verhalten. Der Entscheider wird auch ohne
+  // Stufe gebaut (billig, kein Netz bis zum Aufruf), damit ein Wechsel von Ungewaehlt
+  // auf eine Stufe sofort greift; ob er genutzt wird, entscheidet chunkModeAuto je Turn.
+  const jevChunkDecider = (cfg?.captureChunkingMode === "automatisch" || (experienceGate && decisionModelAllowsJev(cfg)))
     ? createJevChunkDecider({
       apiKey: resolveJevApiKey(jevChunkCfg, process.env),
       model: jevChunkCfg.model,
@@ -317,6 +325,7 @@ export function createTurnCapture(ctx) {
     personaVoiceLlmCfg,
     skillMinerEnabled,
     mergingEnabled,
+    experienceGate,
     callLlm,
     logger: host.logger,
     dreamNarrativeCfg,
@@ -379,6 +388,19 @@ export function createTurnCapture(ctx) {
     host.logger.info(`memory-lancedb-namespaced: agent_end hook fired`);
 
     const agentId = hookCtx?.agentId || "default";
+    // 7.26.0 Erlebnis-Stufe je Agent, zur Laufzeit. Ohne Stufe: Wert der Aufrufstelle.
+    const xp = (feature, current) => (experienceGate ? experienceGate.enabled(agentId, feature, current) : current);
+    const mergingOn = xp("merging", mergingEnabled);
+    // Hat die Stufe (nicht die Config) das Zusammenfuehren abgeschaltet, laeuft die
+    // LLM-freie Episoden-Extraktion inline: der Job post-turn-refine laeuft dann nicht.
+    // Gilt auch bei ausdruecklich abgeschaltetem merging.enabled: der Job laeuft unter
+    // aware/accurate nicht und wuerde die Episoden nie abarbeiten.
+    const postTurnJobOffByLevel = Boolean(experienceGate) && !experienceGate.job(agentId, "post-turn-refine");
+    const skillMinerOn = xp("skillMiner", skillMinerEnabled);
+    const neoOn = xp("neo", neoEnabled);
+    const metaCognitionOn = xp("metaCognition", metaCognitionEnabled);
+    const chunkModeAuto = chunkingModeAuto(experienceGate, cfg, agentId);
+    const jevChunkOn = Boolean(jevChunkDecider) && chunkModeAuto;
     const background = opts.agentContext ? opts.agentContext.background === true : isBackgroundTurn(event, hookCtx);
     if (opts.agentContext ? opts.agentContext.origin !== "user" : shouldSkipAutoCaptureForInternalTurn(event, hookCtx)) {
       host.logger.info(`memory-lancedb-namespaced: skipping durable capture for internal/background turn (agent=${agentId})`);
@@ -462,7 +484,7 @@ export function createTurnCapture(ctx) {
         runStartedAt,
       }) : new Map();
       let runNeoEmbeddingDrain = null;
-      if (neoEnabled) {
+      if (neoOn) {
         try {
           const neoWorkspaceKey = rememberNeoWorkspace(hookCtx, event);
           const neoStore = createNeoStore(neoRoot, neoWorkspaceKey);
@@ -734,7 +756,7 @@ export function createTurnCapture(ctx) {
           let text = it.text;
           try {
             if (text.length > maxChars) {
-              if (mergingEnabled && isLlmRouteAvailable(captureSummaryLlmCfg)) {
+              if (mergingOn && isLlmRouteAvailable(captureSummaryLlmCfg)) {
                 host.logger.info(`memory-lancedb-namespaced: summarizing oversized text (${text.length} chars) for agent=${agentId}`);
                 text = await summarizeForCapture(
                   text,
@@ -771,7 +793,7 @@ export function createTurnCapture(ctx) {
         //   true + captureChunkingMode "geteilt"       -> nur die Teile
         // Gemessen an 100 schweren Faellen: 36 % / 64 % / 49 %.
         const contextualEmbeddingEnabled = embeddingCleanTextCfg?.contextual === true || cfg.captureContextualEmbedding === true;
-        const chunkPlan = jevChunkDecider
+        const chunkPlan = jevChunkOn
           ? await expandForCaptureDecided(preppedOk, {
             enabled: cfg.captureChunking !== false,
             makeGroupId: randomUUID,
@@ -1148,7 +1170,7 @@ export function createTurnCapture(ctx) {
         throwIfCaptureAborted();
 
         // Meta-Cognition: Session-Counter erhöhen, ggf. Reflection triggern
-        if (metaCognitionEnabled && stored > 0) {
+        if (metaCognitionOn && stored > 0) {
           metaReflectionState.sessionCount++;
           const shouldReflect = shouldTriggerReflection(
             metaReflectionState.sessionCount,
@@ -1231,7 +1253,7 @@ export function createTurnCapture(ctx) {
           const deferredWork = { lightDream: false, episodes: false };
 
           // v5.3.0 — Light Dreaming: Nach-Session-Reflexion (fire-and-forget)
-          if (!background && mergingEnabled && isLlmRouteAvailable(conversationInsightsLlmCfg) && neoEnabled) {
+          if (!background && mergingOn && isLlmRouteAvailable(conversationInsightsLlmCfg) && neoOn) {
             const processedDreams = hooks?.agent_end?.processedDreams || [];
             if (processedDreams.includes(digestHash)) {
               host.logger.info(`memory-lancedb-namespaced: light dream already processed for this session (digest=${digestHash})`);
@@ -1284,7 +1306,7 @@ export function createTurnCapture(ctx) {
                   "dream-echo",
                   { signal },
                 ),
-                personaLlmCfg: (skillMinerEnabled || mergingEnabled) ? withLlmCallContext(
+                personaLlmCfg: (skillMinerOn || mergingOn) && xp("personaVoice", true) ? withLlmCallContext(
                   personaVoiceLlmCfg,
                   agentId,
                   "persona-voice",
@@ -1337,11 +1359,11 @@ export function createTurnCapture(ctx) {
           }
 
           // v5.3.0 — Episoden-Extraktion: Turns zu Geschichten gruppieren (fire-and-forget)
-          if (!background && neoEnabled) {
+          if (!background && neoOn) {
             const processedEpisodes = hooks?.agent_end?.processedEpisodes || [];
             if (processedEpisodes.includes(digestHash)) {
               host.logger.info(`memory-lancedb-namespaced: episodes already processed for this session (digest=${digestHash})`);
-            } else if (deferPostTurnLlm) {
+            } else if (deferPostTurnLlm && !postTurnJobOffByLevel) {
               deferredWork.episodes = true;
             } else {
               postProcessing.push(runEpisodePostTurn({
@@ -1435,7 +1457,7 @@ export function createTurnCapture(ctx) {
         }
 
         // v5.4.0 — Memory-Graph: Assoziative Verknüpfung
-        if (!background && neoEnabled && storedMemoryRows.length > 0) {
+        if (!background && neoOn && storedMemoryRows.length > 0) {
           try {
             throwIfCaptureAborted();
             const neoStore = getNeoStore(hookCtx, event);

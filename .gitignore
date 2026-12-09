@@ -25,6 +25,7 @@ docs/**
 !docs/release-notes/**
 !docs/selftest.md
 !docs/configuration.md
+!docs/experience-levels.md
 !docs/group-speaker-backfill.md
 !docs/session-key-backfill.md
 !docs/lancedb-maintenance-locking.md

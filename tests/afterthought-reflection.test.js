@@ -85,7 +85,7 @@ test('malformed, empty and thrown model responses remain retryable', async () =>
     assert.equal(result.skipped, true);
     assert.equal(entry(dir).reflectedRevision ?? 0, 0);
     assert.equal(entry(dir).deliveryIntent, undefined);
-    assert.equal((await job(dir)).sent, true, 'a valid later response should still be delivered');
+    assert.equal((await job(dir, { now: T + 26 * M })).sent, true, 'a valid later response should still be delivered after the retry pause');
   }
 });
 
@@ -217,7 +217,7 @@ test('oversized model output is retryable instead of being silently truncated', 
     const dir = makeTempDir('reflection-output-limit-'); schedule(dir);
     assert.equal((await job(dir, { callLlm: async () => JSON.stringify(decision) })).reason, 'error');
     assert.equal(entry(dir).reflectedRevision, 0);
-    assert.equal((await job(dir)).sent, true);
+    assert.equal((await job(dir, { now: T + 26 * M })).sent, true);
   }
 });
 
@@ -380,4 +380,93 @@ test('persona changes invalidate the stable reflection prefix while history stay
   assert.match(prefixes[0], /Use concise German/);
   assert.match(prefixes[1], /Use detailed German/);
   assert.notEqual(prefixes[0], prefixes[1]);
+});
+
+const failing = (counter) => async () => { counter.n++; return 'not json at all'; };
+
+test('a failed reflection pauses at least 10 minutes and gives up after three paid attempts', async () => {
+  const dir = makeTempDir('reflection-attempts-'); schedule(dir); const c = { n: 0 };
+  assert.equal((await job(dir, { callLlm: failing(c) })).reason, 'error');
+  assert.equal(entry(dir).attempt.count, 1);
+  for (const minutes of [16, 20, 24]) {
+    assert.equal((await job(dir, { now: T + minutes * M, callLlm: failing(c) })).reason, 'retry_backoff');
+  }
+  assert.equal(c.n, 1, 'no paid retry inside the pause');
+  assert.equal((await job(dir, { now: T + 25 * M, callLlm: failing(c) })).reason, 'error');
+  assert.equal((await job(dir, { now: T + 40 * M, callLlm: failing(c) })).reason, 'error');
+  assert.equal(c.n, 3);
+  assert.equal((await job(dir, { now: T + 60 * M, callLlm: failing(c) })).reason, 'no_candidate');
+  assert.equal(c.n, 3, 'never a fourth call for this revision');
+  assert.equal(entry(dir).reflectedRevision, 1);
+  assert.equal(entry(dir).failedReason, 'failed');
+  assert.equal(entry(dir).reflectedCursor, undefined, 'a failed revision does not advance the cursor');
+});
+
+test('a call that ends stale because the host session changed still counts as an attempt', async () => {
+  const dir = makeTempDir('reflection-stale-attempt-'); schedule(dir);
+  let calls = 0; let current = true;
+  const result = await job(dir, { callLlm: async () => { calls++; current = false; return '{"send":false,"text":""}'; }, isCurrent: async () => current });
+  assert.equal(result.reason, 'stale_session');
+  current = true;
+  assert.equal((await job(dir, { now: T + 16 * M, isCurrent: async () => current, callLlm: async () => { calls++; return '{}'; } })).reason, 'retry_backoff');
+  assert.equal(calls, 1);
+});
+
+test('new activity gives the next revision a fresh attempt budget', async () => {
+  const dir = makeTempDir('reflection-attempt-reset-'); schedule(dir); const c = { n: 0 };
+  await job(dir, { callLlm: failing(c) });
+  observeAfterthoughtActivity(dir, { ...session, phase: 'start', now: T + 17 * M, runId: 'r2' });
+  observeAfterthoughtActivity(dir, { ...session, phase: 'end', now: T + 18 * M, random: () => 0, runId: 'r2' });
+  assert.equal(entry(dir).attempt, undefined);
+  assert.equal((await job(dir, { now: T + 33 * M })).sent, true);
+});
+
+test('JSON wrapped in a markdown fence or prose is accepted', async () => {
+  for (const raw of ['```json\n{"send":true,"text":"Fenced."}\n```', 'Here is my decision:\n{"send":true,"text":"Prefaced."}\nDone.', '```\n{"send":true,"text":"Bare fence."}\n```']) {
+    const dir = makeTempDir('reflection-fence-'); schedule(dir);
+    const result = await job(dir, { callLlm: async () => raw });
+    assert.equal(result.sent, true, raw);
+  }
+  const dir = makeTempDir('reflection-fence-bad-'); schedule(dir);
+  assert.equal((await job(dir, { callLlm: async () => 'Sure! {"send": maybe}' })).reason, 'error');
+});
+
+test('compressed prefix is cached so a later reflection only compresses new history', async () => {
+  const dir = makeTempDir('reflection-compress-cache-'); schedule(dir);
+  const messages = Array.from({ length: 35 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: `chunk ${i}: ${'x'.repeat(5000)}`, id: `m${i}` }));
+  let summaryCalls = 0;
+  const callLlm = async (request) => {
+    if (/^Conversation compression:/.test(request[0].content)) { summaryCalls++; return 'working summary'; }
+    return '{"send":false,"text":""}';
+  };
+  assert.equal((await job(dir, { readConversation: async () => ({ messages }), callLlm })).reason, 'no_new_contribution');
+  const first = summaryCalls;
+  assert.ok(first >= 3);
+  const more = [...messages, { role: 'user', content: `new: ${'y'.repeat(3000)}`, id: 'm35' }];
+  observeAfterthoughtActivity(dir, { ...session, phase: 'start', now: T + 20 * M, runId: 'r2' });
+  observeAfterthoughtActivity(dir, { ...session, phase: 'end', now: T + 21 * M, random: () => 0, runId: 'r2' });
+  assert.equal((await job(dir, { now: T + 40 * M, readConversation: async () => ({ messages: more }), callLlm })).reason, 'no_new_contribution');
+  assert.ok(first >= 5 && summaryCalls - first <= 2, `only the new tail may be compressed, got ${summaryCalls - first} after ${first}`);
+  assert.ok(!readFileSync(join(dir, '.afterthought-reflection.json'), 'utf8').includes('working summary'));
+});
+
+test('a changed history invalidates the compression cache', async () => {
+  const dir = makeTempDir('reflection-compress-invalid-'); schedule(dir);
+  const make = (tag) => Array.from({ length: 35 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: `${tag} ${i}: ${'x'.repeat(5000)}`, id: `m${i}` }));
+  let summaryCalls = 0;
+  const callLlm = async (request) => { if (/^Conversation compression:/.test(request[0].content)) { summaryCalls++; return 'summary'; } return '{"send":false,"text":""}'; };
+  await job(dir, { readConversation: async () => ({ messages: make('a') }), callLlm });
+  const first = summaryCalls;
+  observeAfterthoughtActivity(dir, { ...session, phase: 'start', now: T + 20 * M, runId: 'r2' });
+  observeAfterthoughtActivity(dir, { ...session, phase: 'end', now: T + 21 * M, random: () => 0, runId: 'r2' });
+  await job(dir, { now: T + 40 * M, readConversation: async () => ({ messages: [...make('b'), { role: 'user', content: 'tail', id: 'tail' }] }), callLlm });
+  assert.ok(summaryCalls - first >= 3, 'different older text must be summarised again');
+});
+
+test('sessions inactive for 30 days are dropped from the state file', () => {
+  const dir = makeTempDir('reflection-prune-'); schedule(dir);
+  const DAY = 24 * 60 * M;
+  observeAfterthoughtActivity(dir, { sessionKey: 'agent:main:cron:old', sessionId: 's-old', phase: 'start', now: T + 40 * DAY, runId: 'x' });
+  const keys = Object.values(state(dir).sessions).map((e) => e.sessionKey);
+  assert.deepEqual(keys, ['agent:main:cron:old']);
 });

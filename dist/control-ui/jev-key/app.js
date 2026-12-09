@@ -46,13 +46,13 @@ export const ADMIN_CONTROL_ACTIONS = new Set([
   "reembedding.switch",
   "reembedding.rollback",
 ]);
-// Approving or withdrawing a mined skill changes the agent's active
+// Approving, declining or withdrawing a mined skill changes the agent's active
 // instructions: admin-tier like the server's `controlActionTier`.
-export const ADMIN_SKILL_CONTROL_ACTIONS = new Set(["skill.approve", "skill.retire"]);
+export const ADMIN_SKILL_CONTROL_ACTIONS = new Set(["skill.approve", "skill.reject", "skill.retire"]);
 
 /**
  * Whether one dashboard action needs operator.admin. Mirrors the server's
- * `controlActionTier`: re-embedding steps, skill approve/retire, a guarded setting (the catalog marks
+ * `controlActionTier`: re-embedding steps, skill approve/reject/retire, a guarded setting (the catalog marks
  * it), and a switch to the custom remote reranker.
  * @param {string} action Dashboard action id.
  * @param {object} [payload] Action payload.

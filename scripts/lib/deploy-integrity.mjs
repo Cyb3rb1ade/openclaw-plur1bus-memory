@@ -275,9 +275,14 @@ export const DEPLOY_FILES = [
   // ── setup/config contract + temporal (v6.7.0+) ─────────────────────────────
   "lib/session-time.js",
   "lib/setup/config-contract.js",
+  "lib/setup/experience-levels.js",
+  "lib/setup/experience-onboarding.js",
+  "lib/setup/experience-overlay.js",
+  "lib/setup/experience-webui.js",
   "lib/setup/feature-profiles.js",
   "lib/setup/feature-cron-native.js",
   "lib/setup/feature-cron-plugin-runtime.js",
+  "lib/command-origin.js",
   "lib/setup/skill-workshop-plugin-runtime.js",
   "lib/setup/skill-workshop-dashboard.js",
   "lib/feature-cron-specs.js",
@@ -436,6 +441,7 @@ export const DEPLOY_FILES = [
   "lib/acl-middleware.js",
   "lib/security.js",
   // ── Telegram commands ─────────────────────────────────────────────────────
+  "lib/telegram-commands/experience-level.js",
   "lib/telegram-commands/feature-toggle.js",
   "lib/telegram-commands/memory-edit.js",
   "lib/telegram-commands/memory-query.js",

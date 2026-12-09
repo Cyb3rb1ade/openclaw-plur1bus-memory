@@ -56,9 +56,12 @@ import { PLUGIN_ROOT } from "../lib/plugin-meta.js";
 import { getFeatureCronsSetupHint } from "../lib/feature-crons-hint.js";
 import { findProposalWorkspace } from "../lib/telegram-commands/skill-commands.js";
 import { readProposals as readSkillProposals } from "../lib/jobs/skill-miner/proposal-writer.js";
+import { isDestructiveAction } from "../lib/command-origin.js";
 import { collectSkillWorkshopProposals } from "../lib/setup/skill-workshop-dashboard.js";
 import { pickTone, readSoulToneCached, resolveLocale, t } from "../lib/i18n.js";
-import { readLiveConfigValue } from "./config/live-config.js";
+import { livePluginConfig, readLiveConfigValue } from "./config/live-config.js";
+import { createExperienceGate } from "../lib/setup/experience-levels.js";
+import { logUnchosenOnce } from "../lib/setup/experience-onboarding.js";
 import { detectPendingFeatures, isApplyBlocked, reportDormantFeature } from "../lib/setup/feature-profiles.js";
 import { PLUGIN_CONFIG_PATH, resolveEffectiveConfig } from "../lib/setup/config-contract.js";
 import { checkAccess } from "../lib/acl-middleware.js";
@@ -739,6 +742,22 @@ export function createEngine(host, config, testOptions = {}) {
   if (emotionT3Enabled) {
     host.logger.info(`memory-lancedb-namespaced: emotion tier-3 capture mode ${emotionDeferredCapture ? "deferred (emotion-refine cron)" : "inline"}`);
   }
+  // 7.26.0: PLUR1BUS-Erlebnis. experience.* wird zur Laufzeit neu gelesen
+  // (HOST_REREAD_PATHS, kleiner TTL-Cache); ohne Stufe gibt jedes Gate den
+  // Wert der Aufrufstelle unveraendert zurueck.
+  // Massgeblich ist nur eine Host-Quelle, die ihre Config zur Laufzeit neu liefert
+  // (runtime.config.current); sonst gilt die Konstruktions-Config, ausser die Quelle
+  // traegt selbst einen experience-Block (Harness-Host, dessen config() die Engine-Config ist).
+  const experienceGate = createExperienceGate({
+    cfg,
+    readRaw: () => {
+      const live = livePluginConfig(host);
+      if (typeof host?.runtime?.config?.current === "function") return live;
+      return live && typeof live === "object" && Object.hasOwn(live, "experience") ? live : null;
+    },
+  });
+  // Bestand ohne Stufe: ein Hinweis im Log, nie ein Schreibzugriff.
+  logUnchosenOnce(host.logger, experienceGate);
   /**
    * Emotionsbewertung fuer eine neu zu speichernde Erinnerung.
    * @param {string} text
@@ -746,6 +765,12 @@ export function createEngine(host, config, testOptions = {}) {
    * @returns {Promise<{emotion: object, emotionStatus: "final"|"pending_t3"}>}
    */
   const classifyEmotionForStore = async (text, context = {}) => {
+    // 7.26.0: Stufen unter "active" lesen keine Stimmungen per LLM (Tier 3).
+    if (!experienceGate.enabled(context.agentId, "emotionTier3", true)) {
+      const { importance: _importance, ...engineContext } = context;
+      const emotion = await inferEmotionalValenceAsync(text, "user", null, { ...engineContext, skipTier3: true });
+      return { emotion, emotionStatus: "final" };
+    }
     if (!emotionDeferredCapture) {
       const emotion = await inferEmotionalValenceAsync(text, "user", null, context);
       return { emotion, emotionStatus: "final" };
@@ -1025,6 +1050,10 @@ export function createEngine(host, config, testOptions = {}) {
   const classifyHostIncognitoSession = createHostIncognitoSessionClassifier({ logger: host.logger, importRouting: host.routing });
   const needsTurnRoutes = autoRecall || neoEnabled || schicht15Enabled || gcEnabled;
   const turnRouteState = needsTurnRoutes ? { initPromise: null, registry: null } : null;
+  // 7.26.0: the registry is shared by every registration in the process, this
+  // registration only owns the tickets it observed or claimed (see
+  // createMemoryTurnRouteRegistry). The token is unique per createEngine().
+  const turnRouteOwner = Symbol("plur1bus.turnRouteOwner");
   const getMemoryTurnRoutes = needsTurnRoutes ? async () => {
     if (turnRouteState.registry) return turnRouteState.registry;
     if (!turnRouteState.initPromise) {
@@ -1032,7 +1061,10 @@ export function createEngine(host, config, testOptions = {}) {
         try {
           const routingCapability = await hostRoutingLoader();
           // 7.12.36: prozessweit geteilt — siehe lib/process-singleton.js.
-          turnRouteState.registry = getSharedMemoryTurnRouteRegistry({ routingCapability, logger: host.logger });
+          const sharedTurnRoutes = getSharedMemoryTurnRouteRegistry({ routingCapability, logger: host.logger });
+          turnRouteState.registry = typeof sharedTurnRoutes.forOwner === "function"
+            ? sharedTurnRoutes.forOwner(turnRouteOwner)
+            : sharedTurnRoutes;
           return turnRouteState.registry;
         } catch (error) {
           host.logger.warn(`memory-lancedb-namespaced: turn route registry unavailable: ${describeError(error)}`);
@@ -1042,10 +1074,20 @@ export function createEngine(host, config, testOptions = {}) {
     }
     return turnRouteState.initPromise;
   } : null;
-  const clearInitializedTurnRoutes = needsTurnRoutes ? async () => {
+  // Process-wide reset: only for a policy change, which invalidates every
+  // route in the process on purpose.
+  const invalidateAllTurnRoutes = needsTurnRoutes ? async () => {
     if (!turnRouteState.initPromise) return;
     const turnRoutes = await turnRouteState.initPromise;
     turnRoutes?.clear();
+  } : null;
+  // Close path: give up this registration's tickets only. A retiring
+  // registration (host double registration, hot reload, per-run instances)
+  // must not drop the routes of the registration that keeps serving turns.
+  const clearInitializedTurnRoutes = needsTurnRoutes ? async () => {
+    if (!turnRouteState.initPromise) return;
+    const turnRoutes = await turnRouteState.initPromise;
+    if (typeof turnRoutes?.release === "function") turnRoutes.release();
   } : null;
   const workspacePolicyStore = createWorkspacePolicyStore({
     stateRoot: baseDbPath,
@@ -1055,7 +1097,7 @@ export function createEngine(host, config, testOptions = {}) {
     store: workspacePolicyStore,
     maintenanceGate: memoryMaintenanceGate,
     invalidate: async () => {
-      await clearInitializedTurnRoutes?.();
+      await invalidateAllTurnRoutes?.();
     },
   });
   const automaticWorkspacePolicyDecision = (event = {}, ctx = {}) => {
@@ -1538,6 +1580,7 @@ export function createEngine(host, config, testOptions = {}) {
     config: jevRuntimeConfig,
     emotionalPool,
     logger: host.logger,
+    experienceGate,
     isEligible: async (event, ctx) => {
       if (!automaticWorkspacePolicyDecision(event, ctx).allowed) return false;
       const sessionKey = ctx?.sessionKey;
@@ -2179,7 +2222,14 @@ export function createEngine(host, config, testOptions = {}) {
     host.logger.info(`memory-lancedb-namespaced: reranker enabled (${rerankerCfg.provider}${experimental}, model: ${modelName})`);
   }
 
-  host.logger.info(`memory-lancedb-namespaced: registered (baseDbPath: ${baseDbPath})`);
+  // 7.26.0: name the host's registration mode (full, tool-discovery, discovery,
+  // setup-runtime, ...). OpenClaw 2026.12 registers the plugin more than once
+  // per start; without the mode the log cannot tell a live registration from a
+  // request-scoped one.
+  const registeredMode = typeof capabilities.registrationMode === "string" && capabilities.registrationMode
+    ? `, mode: ${capabilities.registrationMode.slice(0, 40)}`
+    : "";
+  host.logger.info(`memory-lancedb-namespaced: registered (baseDbPath: ${baseDbPath}${registeredMode})`);
 
   function resolveStoreScopeAccess(memoryCtx, rawScope) {
     const scope = MEMORY_SCOPES.includes(rawScope) ? rawScope : "agent-private";
@@ -2838,7 +2888,7 @@ export function createEngine(host, config, testOptions = {}) {
       }
 
       // 2. Merge check (+ conflict detection for decision category)
-      if (mergingEnabled && mergingLlmCfg && mergingAutoApply) {
+      if ((experienceGate ? experienceGate.enabled(storeAgentId, "merging", mergingEnabled) : mergingEnabled) && mergingLlmCfg && mergingAutoApply) {
         const mergeCandidateRaw = await storeDb.findMergeCandidate(vector, mergingThreshold, duplicateThreshold);
         const mergeCandidate = candidateVisibleForStore(mergeCandidateRaw, storeAccessCtx) ? mergeCandidateRaw : null;
         if (mergeCandidate) {
@@ -3093,26 +3143,9 @@ export function createEngine(host, config, testOptions = {}) {
     if (actionKey === "behavior") return !["promote", "demote", "prune"].includes(subKey);
     return true;
   };
-  const isDestructiveAction = (actionKey, subKey, tokens) => (
-    actionKey === "setup"
-    || actionKey === "migrate-legacy-shared"
-    || actionKey === "enable"
-    || actionKey === "disable"
-    || actionKey === "forget"
-    || actionKey === "correct"
-    || (actionKey === "critical" && ["accept", "reject", "edit"].includes(subKey))
-    || (actionKey === "temperament" && Boolean(subKey))
-    || (actionKey === "persona" && ["regenerate", "accept"].includes(subKey))
-    || (actionKey === "skills" && ["approve", "reject"].includes(subKey))
-    || (actionKey === "curation" && ["resolve", "apply-conflict", "drop-injected", "confirm"].includes(subKey))
-    || ((actionKey === "reminder" || actionKey === "reminders") && ["cancel", "delete"].includes(subKey))
-    || (actionKey === "memory" && ["promote", "demote", "prune", "tombstone", "disable-overlay", "supersede-overlay"].includes(subKey))
-    || (actionKey === "behavior" && ["promote", "demote", "prune"].includes(subKey))
-    || (actionKey === "neo" && subKey === "workspaces" && tokens[2] === "migrate" && !tokens.includes("--dry-run"))
-  );
   const knownPlur1busActions = new Set([
     ...SENSITIVE_READ_ACTIONS, "setup", "enable", "disable", "forget", "correct",
-    "internal", "migrate-legacy-shared", "neo", "critical",
+    "internal", "migrate-legacy-shared", "neo", "critical", "level",
   ]);
   // Pending-confirmation state, shared by the /plur1bus dispatcher and by
   // the user-facing command handlers registered further down. Both hold
@@ -3140,6 +3173,7 @@ export function createEngine(host, config, testOptions = {}) {
   // never sees the OpenClaw plugin handle.
   const runPlur1busCommandWithIdentity = createPlur1busCommandRunner({
     __pluginDir,
+    experienceGate,
     afterthoughtLlmCfg,
     aggregateSkillMinerRuns,
     applyEpistemicStatusToLanceDb,
@@ -3226,6 +3260,7 @@ export function createEngine(host, config, testOptions = {}) {
     runCorrectCommand: (...args) => commandBodies.runCorrectCommand(...args),
     runCriticalCommand: (...args) => commandBodies.runCriticalCommand(...args),
     runFeatureToggle: (...args) => commandBodies.runFeatureToggle(...args),
+    runLevelCommand: (...args) => commandBodies.runLevelCommand(...args),
     runForgetCommand: (...args) => commandBodies.runForgetCommand(...args),
     runMemoryCommand: (...args) => commandBodies.runMemoryCommand(...args),
     runSemanticDiscoveryBatches,
@@ -3398,6 +3433,7 @@ export function createEngine(host, config, testOptions = {}) {
     emitCommandRuntimeHook,
     emotionIntensityHalfLifeFactor,
     emotionalPool,
+    experienceGate,
     jevEmotionRuntime,
     episodeExtractionLlmCfg,
     epistemicCutoffBoot,
@@ -3570,6 +3606,7 @@ export function createEngine(host, config, testOptions = {}) {
     "detectReactionsCapabilityCached",
     "embeddings",
     "emotionalPool",
+    "experienceGate",
     "jevEmotionRuntime",
     "gcEnabled",
     "getMemoryTurnRoutes",
@@ -3664,6 +3701,7 @@ export function createEngine(host, config, testOptions = {}) {
     "emotionalPool",
     "episodeExtractionLlmCfg",
     "epistemicCutoffBoot",
+    "experienceGate",
     "flashbulbEncodingEnabled",
     "getNeoStore",
     "halfLifeOverrides",
@@ -3712,6 +3750,7 @@ export function createEngine(host, config, testOptions = {}) {
   });
   internals.toolContext ??= viewOf([
     "TTL_MAP",
+    "experienceGate",
     "adaptiveBudgetCfg",
     "adaptiveWidthCfg",
     "baseDbPath",
@@ -4100,7 +4139,9 @@ export function createEngine(host, config, testOptions = {}) {
         return await internals.runPlur1busCommand(
           { agentId, args: String(args ?? ""), channel: principalIn.channel, accountId: principalIn.accountId, chatId: principalIn.chat?.id, workspaceDir, config: host.config() },
           [],
-          { agentContext: agentIn, memoryCtx },
+          // A host that names no AgentContext is not a person typing: fail closed
+          // so a behaviour-changing action is refused instead of defaulting to "user".
+          { agentContext: agentIn ?? { origin: "system", background: true }, memoryCtx },
         );
       } catch (error) {
         return { text: "PLUR1BUS command failed.", details: { reason: "command-failed", detail: detailOf(error) } };
