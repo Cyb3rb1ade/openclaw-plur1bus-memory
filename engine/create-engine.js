@@ -1084,7 +1084,7 @@ export function createEngine(host, config, testOptions = {}) {
   const neoWorkerLease = neoEnabled
     ? acquireSharedNeoWorkerRuntime({ logger: host.logger })
     : null;
-  const neoWorkerRuntime = neoWorkerLease?.runtime ?? null;
+  const neoWorkerRuntime = neoWorkerLease?.healingRuntime ?? null;
   // 7.12.30: Sentinel fuer das Embedding-Budget im Prompt-Recall.
   const NEO_EMBED_TIMEOUT = Symbol("plur1bus.neo.embedTimeout");
   if (neoEnabled && neoMode === "slot") {
