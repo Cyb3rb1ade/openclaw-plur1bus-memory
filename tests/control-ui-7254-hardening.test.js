@@ -337,8 +337,11 @@ test("a POST from a foreign origin is refused; the sandboxed host frame and same
   assert.equal(await attempt({ origin: "http://127.0.0.1:18789", "sec-fetch-site": "same-origin" }), 204);
   assert.equal(await attempt({ origin: "https://127.0.0.1:18789" }), 204, "TLS may end in front of the gateway: compare host and port only");
   assert.equal(await attempt({ origin: "null", "sec-fetch-site": "cross-site" }), 204, "the host embeds the tab in a sandboxed frame without allow-same-origin");
+  assert.equal(await attempt({ origin: "https://dash.example.ts.net", host: "10.0.0.5:8080", "x-forwarded-host": "dash.example.ts.net" }), 204, "a proxy that rewrites Host forwards the original");
+  assert.equal(await attempt({ origin: "https://dash.example.ts.net", host: "10.0.0.5:8080", "sec-fetch-site": "same-origin" }), 204, "browser-set same-origin wins over a rewritten Host");
+  assert.equal(await attempt({ origin: "http://127.0.0.1:18789", "sec-fetch-site": "same-site" }), 403, "a sibling site is not the same origin");
   assert.equal(await attempt({}), 204, "non-browser clients carry no Origin; the single-use token still applies");
-  assert.equal(calls.length, 4);
+  assert.equal(calls.length, 6);
 });
 
 test("the real writer behind the form path refuses a preset baseUrl and reaches no config writer", async () => {
