@@ -51,6 +51,15 @@ function scheduledSupersessionAgents(host) {
   }))).map(({ id }) => id);
 }
 
+const clampInt = (value, min, max, fallback) => {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.floor(n))) : fallback;
+};
+/** criticalPush.lookbackHours: 1-168, Vorgabe 24. */
+export const criticalLookbackHours = (cpCfg) => clampInt(cpCfg?.lookbackHours, 1, 168, 24);
+/** criticalPush.maxCardsPerRun: 1-500, Vorgabe 100. */
+export const criticalMaxCardsPerRun = (cpCfg) => clampInt(cpCfg?.maxCardsPerRun, 1, 500, 100);
+
 /**
  * @param {Record<string, any>} ctx The command runner's context plus its factory-level helpers.
  * @returns {(name: string, jobCtx: object) => Promise<object>} Job body.
@@ -351,10 +360,13 @@ export function createInternalJobBodies(ctx) {
         const result = await runCriticalClassifier(memoryDbAdapter, internalAgent, {
           logger: host.logger,
           model: criticalModel,
-          // Ohne Konfiguration greift der Default aus
-          // findRecentUnclassified, der das 3h-Cron-Intervall überdeckt.
-          sinceMinutes: cpCfg.sinceMinutes,
+          // Rückschau in Stunden (Vorgabe 24, 1-168), Kartendeckel je Lauf und
+          // Tageslimit; der Tag wechselt nach cfg.timezone, sonst nach der
+          // lokalen Zeit des Gateways.
+          sinceMinutes: criticalLookbackHours(cpCfg) * 60,
+          maxCardsPerRun: criticalMaxCardsPerRun(cpCfg),
           maxPerDay: cpCfg.maxPerDay ?? 3,
+          timeZone: cfg.timezone || undefined,
           hideTypes: cpCfg.hideTypes,
         });
         host.logger.info(`plur1bus internal classify-recent[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(result))}`);

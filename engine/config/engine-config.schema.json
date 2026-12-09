@@ -3311,7 +3311,22 @@
         },
         "maxPerDay": {
           "type": "number",
-          "default": 3
+          "default": 3,
+          "description": "Most critical pushes per agent and local calendar day (gateway time zone). Counted card by card within a run."
+        },
+        "lookbackHours": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 168,
+          "default": 24,
+          "description": "How far back classify-recent looks for cards that are still unclassified. Cards already typed are never looked at again."
+        },
+        "maxCardsPerRun": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 100,
+          "description": "Most cards one classify-recent run sends to the classifier model, newest first. The rest is picked up by the next runs while it is still inside the look-back window."
         },
         "hideTypes": {
           "type": "array",

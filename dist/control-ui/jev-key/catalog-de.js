@@ -664,7 +664,15 @@ export const SETTINGS_DE = Object.freeze({
   },
   "criticalPush.maxPerDay": {
     label: "Hinweise pro Tag",
-    help: "Höchstzahl dringender Meldungen an den Betreiber pro Tag.",
+    help: "Höchstzahl dringender Meldungen an den Betreiber pro Kalendertag (Zeitzone des Gateways).",
+  },
+  "criticalPush.lookbackHours": {
+    label: "Rückblick der Einstufung",
+    help: "Wie weit zurück der Klassifizierer nach noch nicht eingestuften Karten sucht. Bereits eingestufte Karten werden nie erneut angesehen.",
+  },
+  "criticalPush.maxCardsPerRun": {
+    label: "Karten pro Einstufungslauf",
+    help: "Höchstzahl der Karten, die ein Lauf an das Modell gibt, neueste zuerst; der Rest folgt in späteren Läufen.",
   },
   "criticalPush.buttons": {
     label: "Interaktive Antwort-Buttons",
@@ -1011,6 +1019,7 @@ export const UNITS_DE = Object.freeze({
   tokens: "Tokens",
   texts: "Texte",
   min: "Min.",
+  hours: "Std.",
   fragments: "Fragmente",
 });
 
