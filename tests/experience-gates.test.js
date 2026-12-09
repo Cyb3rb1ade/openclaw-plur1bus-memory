@@ -154,7 +154,7 @@ test("jev emotion: any agent id named in the settings is served; the level limit
   const config = { baseDbPath: "/jev-test", emotion: { jev: { enabled: true, mode: "active", agents: { eva: true } } } };
   const pool = createSharedJevEmotionalPool(config);
   const runtime = createJevEmotionRuntime({ config, emotionalPool: pool, assessor: async () => null, experienceGate: gateFor({ experience: { level: "genau" } }) });
-  assert.equal(runtime.isEnabled("eva"), true, "the timed mood slot exists for a generic agent");
+  assert.equal(runtime.isEnabled("eva"), false, "below mitdenkend the legacy mood path owns the mood");
   assert.equal(gateFor({ experience: { level: "genau" } }).decision("eva", "jevEmotion"), false);
   assert.equal(gateFor({ experience: { level: "mitdenkend" } }).decision("eva", "jevEmotion"), true);
 });

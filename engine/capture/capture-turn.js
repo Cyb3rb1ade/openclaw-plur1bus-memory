@@ -27,6 +27,7 @@ import { withLlmCallContext } from "../../lib/llm-result-cache.js";
 import { isLlmRouteAvailable } from "../../lib/llm-router.js";
 import { expandForCapture, expandForCaptureDecided } from "../../lib/memory-chunking.js";
 import { createJevChunkDecider, resolveJevApiKey } from "../../lib/jev-chunk-decider.js";
+import { chunkingModeAuto, decisionModelAllowsJev } from "../../lib/setup/experience-levels.js";
 import { applyDynamicsDefaults } from "../../lib/memory-dynamics.js";
 import { buildEdgesForSession, buildEpisodeAnchorEdges, createGraphMetrics, extractGraphSignals, readBoundGraph, writeGraphConstellationReport } from "../../lib/memory-graph.js";
 import { resolveMemoryRequestContext } from "../../lib/memory-request-context.js";
@@ -298,7 +299,11 @@ export function createTurnCapture(ctx) {
   // entscheiden: zusammenhaengend -> ganz, unabhaengig -> nur Teile,
   // unsicher -> beides. Ohne Schluessel verhaelt es sich wie "beides".
   const jevChunkCfg = cfg?.captureChunkingJev || {};
-  const jevChunkDecider = cfg?.captureChunkingMode === "automatisch"
+  // 7.26.0: ab der Stufe "genau" waehlt die Stufe den Modus "automatisch", wenn
+  // der Schluessel nicht ausdruecklich gesetzt ist und das Decision-Modell
+  // verfuegbar ist (Schluessel da, globale Wahl nicht "parser"/"local").
+  // Ohne Stufe bleibt es beim bisherigen Verhalten.
+  const jevChunkDecider = (cfg?.captureChunkingMode === "automatisch" || (experienceGate && decisionModelAllowsJev(cfg)))
     ? createJevChunkDecider({
       apiKey: resolveJevApiKey(jevChunkCfg, process.env),
       model: jevChunkCfg.model,
@@ -390,7 +395,8 @@ export function createTurnCapture(ctx) {
     const skillMinerOn = xp("skillMiner", skillMinerEnabled);
     const neoOn = xp("neo", neoEnabled);
     const metaCognitionOn = xp("metaCognition", metaCognitionEnabled);
-    const jevChunkOn = Boolean(jevChunkDecider) && (experienceGate ? experienceGate.decision(agentId, "captureChunking") : true);
+    const chunkModeAuto = chunkingModeAuto(experienceGate, cfg, agentId);
+    const jevChunkOn = Boolean(jevChunkDecider) && chunkModeAuto;
     const background = opts.agentContext ? opts.agentContext.background === true : isBackgroundTurn(event, hookCtx);
     if (opts.agentContext ? opts.agentContext.origin !== "user" : shouldSkipAutoCaptureForInternalTurn(event, hookCtx)) {
       host.logger.info(`memory-lancedb-namespaced: skipping durable capture for internal/background turn (agent=${agentId})`);
