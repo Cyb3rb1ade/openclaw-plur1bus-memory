@@ -133,6 +133,10 @@ These features sit **after** normal recall and only append results. They must ne
   `engine/capture/light-dream-identity.js`); never derive a user binding from
   a raw hook `senderId`.
 
+### Turn-route registry ownership (7.26.0)
+
+- OpenClaw 2026.12.4 registers the plugin twice per start (tool-discovery plus gateway registry) and retires one. `lib/memory-request-context.js` keeps one process-wide turn-route registry; each registration uses `forOwner(token)` and `close()` calls `release()`, which removes only its own tickets. `clear()` stays the global reset. Never call `clear()` from a per-registration close path.
+
 ### Origin weighting and confidentiality (7.21.2)
 
 - `lib/recall-context.js`: relation of a hit to the requesting chat (same
