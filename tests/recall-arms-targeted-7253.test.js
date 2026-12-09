@@ -1,0 +1,282 @@
+/**
+ * Targeted reads for recall.scopeArm and recall.neighborExpansion (7.25.3).
+ *
+ * Both arms used to read their candidates with an unsorted `limit()`: in a
+ * large session the anchor or the newest rows were simply not among the rows
+ * loaded. These tests run against a real LanceDB table (createdAt is Int64 and
+ * comes back as BigInt), because a mock accepts any predicate and ignores the
+ * limit.
+ */
+import { after, describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { rm } from "node:fs/promises";
+import { connect } from "@lancedb/lancedb";
+import { expandSessionNeighbors, projectRecallEntry, runRecallPipeline, runScopeArm } from "../lib/recall-pipeline.js";
+import { chatContextFromSessionKey, resolveContextWeightingConfig } from "../lib/recall-context.js";
+import { runMergedNamespaceRecall } from "../engine/recall/namespace-recall.js";
+import { makeTempDir } from "./helpers/temp-dir.js";
+
+const DIM = 4;
+const T0 = 1_700_000_000_000;
+const QUIET = { info() {}, warn() {}, debug() {}, error() {} };
+const ACL = { agentId: "a", workspaceAliases: { paths: [], aliases: [] } };
+const SK = "agent:a:telegram:default:direct:1";
+
+const dirs = [];
+after(async () => { for (const dir of dirs) await rm(dir, { recursive: true, force: true }); });
+
+let counter = 0;
+function row(id, fields = {}) {
+  const { createdAt = T0, vector = [1, 0, 0, 0], ...rest } = fields;
+  return {
+    id, text: `Erinnerung ${id}`, summary: `Erinnerung ${id}`, category: "fact", origin: "dm", status: "active",
+    importance: 0.5, memoryStrength: 1.0, scope: "agent-private", agentId: "a", storedBy: "a",
+    workspaceId: "", workspaceKey: "", ownerUserId: "", sessionKey: SK, groupTitle: "",
+    sensitivity: "", sensitivitySource: "", expiresAt: 0, validFrom: 0n, validUntil: 0n,
+    vector, createdAt: BigInt(createdAt),
+    ...rest,
+  };
+}
+
+async function table(rows) {
+  const dir = await makeTempDir("arms7253");
+  dirs.push(dir);
+  const db = await connect(dir);
+  return db.createTable(`t${counter++}`, rows);
+}
+
+const entryOf = (rows, id) => projectRecallEntry(rows.find((r) => r.id === id));
+const idsOf = (list) => list.map((r) => r.entry.id);
+
+/** 300 rows of one session, one per second, with a noise session interleaved. */
+function bigSession() {
+  const rows = [];
+  for (let i = 0; i < 300; i++) rows.push(row(`s${String(i).padStart(3, "0")}`, { createdAt: T0 + i * 1000 }));
+  for (let i = 0; i < 300; i += 3) rows.push(row(`n${i}`, { createdAt: T0 + i * 1000 + 500, sessionKey: "agent:a:telegram:default:direct:2" }));
+  return rows;
+}
+
+describe("neighborExpansion reads around the anchor (7.25.3)", () => {
+  it("finds the neighbours of an anchor at the end of a session with more than 120 rows", async () => {
+    const rows = bigSession();
+    const t = await table(rows);
+    const anchor = { entry: entryOf(rows, "s280"), score: 0.9, rerankScore: 0.9, source: "vector" };
+    const out = await expandSessionNeighbors([anchor], t, {
+      config: { enabled: true, window: 1, maxAnchorRecords: 5, maxAddedRecords: 10, timeoutMs: 3000 }, aclCtx: ACL, now: T0 + 1e7, logger: QUIET,
+    });
+    assert.deepEqual(idsOf(out.results).slice(1).sort(), ["s279", "s281"]);
+    assert.equal(out.addedCount, 2);
+  });
+
+  it("honours window 2 and skips non-live rows when counting adjacency", async () => {
+    const rows = bigSession();
+    rows.find((r) => r.id === "s201").status = "archived";
+    const t = await table(rows);
+    const anchor = { entry: entryOf(rows, "s200"), score: 0.9, source: "vector" };
+    const out = await expandSessionNeighbors([anchor], t, {
+      config: { enabled: true, window: 2, maxAnchorRecords: 5, maxAddedRecords: 10, timeoutMs: 3000 }, aclCtx: ACL, now: T0 + 1e7, logger: QUIET,
+    });
+    assert.deepEqual(idsOf(out.results).slice(1).sort(), ["s198", "s199", "s202", "s203"]);
+  });
+
+  it("works for several anchors in different sessions, never mixing sessions", async () => {
+    const rows = bigSession();
+    const t = await table(rows);
+    const anchors = [
+      { entry: entryOf(rows, "s250"), score: 0.9, source: "vector" },
+      { entry: entryOf(rows, "n150"), score: 0.8, source: "vector" },
+    ];
+    const out = await expandSessionNeighbors(anchors, t, {
+      config: { enabled: true, window: 1, maxAnchorRecords: 5, maxAddedRecords: 10, timeoutMs: 3000 }, aclCtx: ACL, now: T0 + 1e7, logger: QUIET,
+    });
+    const added = out.results.slice(2);
+    assert.deepEqual(added.filter((r) => r.neighborOf === "s250").map((r) => r.entry.id).sort(), ["s249", "s251"]);
+    assert.deepEqual(added.filter((r) => r.neighborOf === "n150").map((r) => r.entry.id).sort(), ["n147", "n153"]);
+  });
+
+  it("never returns non-adjacent rows when the read is truncated (burst of identical timestamps)", async () => {
+    const burst = Array.from({ length: 400 }, (_, i) => row(`b${String(i).padStart(3, "0")}`, { createdAt: T0 }));
+    const t = await table(burst);
+    const anchor = { entry: entryOf(burst, "b200"), score: 0.9, source: "vector" };
+    const out = await expandSessionNeighbors([anchor], t, {
+      config: { enabled: true, window: 1, maxAnchorRecords: 5, maxAddedRecords: 10, timeoutMs: 3000 }, aclCtx: ACL, now: T0 + 1e7, logger: QUIET,
+    });
+    assert.equal(out.addedCount, 0);
+  });
+
+  it("skips an anchor without a usable createdAt instead of guessing", async () => {
+    const rows = bigSession();
+    const t = await table(rows);
+    const entry = { ...entryOf(rows, "s100"), createdAt: 0 };
+    const out = await expandSessionNeighbors([{ entry, score: 0.9, source: "vector" }], t, {
+      config: { enabled: true, window: 1 }, aclCtx: ACL, now: T0 + 1e7, logger: QUIET,
+    });
+    assert.equal(out.addedCount, 0);
+  });
+
+  it("does nothing and reads nothing when switched off", async () => {
+    const results = [{ entry: { id: "x", sessionKey: SK, createdAt: T0 }, score: 1 }];
+    const dbTable = { query() { throw new Error("must not read"); } };
+    const out = await expandSessionNeighbors(results, dbTable, { config: { enabled: false }, aclCtx: ACL, logger: QUIET });
+    assert.equal(out.results, results);
+    assert.equal(out.addedCount, 0);
+  });
+});
+
+describe("scopeArm reads the scope targeted (7.25.3)", () => {
+  const needleRows = () => {
+    const rows = [];
+    for (let i = 0; i < 300; i++) {
+      rows.push(row(`s${String(i).padStart(3, "0")}`, {
+        createdAt: T0 + i * 1000,
+        vector: i === 250 ? [1, 0, 0, 0] : [0, 1, i / 300, 0],
+        text: i === 250 ? "Der Fisch heisst Zebrafisch" : `Allerlei Gespraech ${i}`,
+        summary: i === 250 ? "Der Fisch heisst Zebrafisch" : `Allerlei Gespraech ${i}`,
+      }));
+    }
+    return rows;
+  };
+  const seeds = (rows) => [{ entry: entryOf(rows, "s010"), score: 0.8 }, { entry: entryOf(rows, "s011"), score: 0.7 }];
+
+  it("takes the scope rows most similar to the query when it has the vector", async () => {
+    const rows = needleRows();
+    const t = await table(rows);
+    const out = await runScopeArm({
+      dbTable: t, seedResults: seeds(rows), query: "welcher Fisch", vector: [1, 0, 0, 0],
+      config: { enabled: true, maxCandidates: 3, timeoutMs: 3000 }, aclCtx: ACL, now: T0 + 1e7, logger: QUIET,
+    });
+    assert.ok(idsOf(out.added).includes("s250"), `got ${idsOf(out.added)}`);
+    assert.ok(out.added.every((r) => r.retrievalArm === "scope"));
+  });
+
+  it("falls back to the newest rows of the scope without a vector", async () => {
+    const rows = needleRows();
+    const t = await table(rows);
+    const out = await runScopeArm({
+      dbTable: t, seedResults: seeds(rows), query: "irgendetwas",
+      config: { enabled: true, maxCandidates: 3, timeoutMs: 3000 }, aclCtx: ACL, now: T0 + 400_000, logger: QUIET,
+    });
+    assert.deepEqual(idsOf(out.added), ["s299", "s298", "s297"]);
+  });
+
+  it("adds nothing when switched off", async () => {
+    const out = await runScopeArm({ dbTable: { query() { throw new Error("no"); } }, seedResults: [{ entry: { id: "x", sessionKey: SK }, score: 1 }], query: "q", config: { enabled: false }, aclCtx: ACL });
+    assert.deepEqual(out, { added: [], scopes: [] });
+  });
+});
+
+describe("scopeArm candidates reach the reranker (7.25.3)", () => {
+  async function setup() {
+    const rows = [];
+    // 20 close hits, all in the session of the later scope candidate.
+    for (let i = 0; i < 20; i++) rows.push(row(`h${String(i).padStart(2, "0")}`, { createdAt: T0 + i * 1000, vector: [1, i / 1000, 0, 0], text: `Treffer ${i}`, summary: `Treffer ${i}` }));
+    for (let i = 0; i < 40; i++) rows.push(row(`f${String(i).padStart(2, "0")}`, { createdAt: T0 + 100_000 + i * 1000, vector: [0.2, 1, i / 100, 0], text: `Fuellstoff ${i}`, summary: `Fuellstoff ${i}` }));
+    rows.push(row("upd", { createdAt: T0 + 500_000, vector: [0.2, 1, 5, 0], text: "Der Plan wurde geaendert: jetzt Variante B", summary: "Der Plan wurde geaendert: jetzt Variante B" }));
+    return { rows, t: await table(rows) };
+  }
+  const embeddings = { dim: DIM, async embed() { return [1, 0, 0, 0]; }, async embedQuery() { return [1, 0, 0, 0]; } };
+  const params = (t, seen, extra = {}) => ({
+    query: "Welcher Plan gilt", dbTable: t, embeddings, agentId: "a", topN: 5, candidateTopK: 20, rerankCandidates: 10,
+    recallMinScore: 0.01, importanceBoost: 0, canonicalEnabled: false, associativeEnabled: false, dedupEnabled: false,
+    logger: QUIET, now: T0 + 1e7,
+    reranker: { async rerank(_q, docs) { seen.push(docs); return docs.map((_, i) => ({ index: i, relevance_score: 1 - i / 100 })); } },
+    ...extra,
+  });
+
+  it("reserves a few reranker slots without growing the reranker input", async () => {
+    const { t } = await setup();
+    const withArm = [];
+    await runRecallPipeline(params(t, withArm, { scopeArm: { enabled: true, maxCandidates: 15, timeoutMs: 3000 } }));
+    assert.equal(withArm.length, 1);
+    assert.equal(withArm[0].length, 10, "reranker input stays at rerankCandidates");
+    assert.ok(withArm[0].some((d) => d.includes("Variante B")), "a scope candidate reached the reranker");
+    const scopeDocs = withArm[0].filter((d) => /Fuellstoff|Variante B/.test(d));
+    assert.ok(scopeDocs.length >= 1 && scopeDocs.length <= 3, `reserve is small: ${scopeDocs.length}`);
+  });
+
+  it("with the arm off the reranker input is exactly the one without the key", async () => {
+    const { t } = await setup();
+    const off = [];
+    const none = [];
+    await runRecallPipeline(params(t, off, { scopeArm: { enabled: false } }));
+    await runRecallPipeline(params(t, none));
+    assert.deepEqual(off[0], none[0]);
+    assert.ok(!off[0].some((d) => d.includes("Variante B")));
+  });
+});
+
+describe("arms keep the context rules of the main path (7.25.3)", () => {
+  const embeddings = { dim: DIM, async embed() { return [1, 0, 0, 0]; }, async embedQuery() { return [1, 0, 0, 0]; } };
+  const basis = {
+    query: "frage", embeddings, agentId: "a", topN: 20, budget: 20, candidateTopK: 20, rerankCandidates: 20,
+    recallMinScore: 0.01, importanceBoost: 0, canonicalEnabled: false, associativeEnabled: false, dedupEnabled: false,
+    logger: QUIET, now: T0 + 1e7, scopeArm: { enabled: true, maxCandidates: 15, timeoutMs: 3000 }, neighborExpansion: { enabled: true, window: 2, maxAddedRecords: 20, timeoutMs: 3000 },
+  };
+  const far = [0, 0, 1, 1];
+  const run = async (rows, requestKey) => {
+    const t = await table(rows);
+    const contextPolicy = { request: chatContextFromSessionKey(requestKey), config: resolveContextWeightingConfig({}) };
+    const result = await runMergedNamespaceRecall([{ sourceKind: "private", db: { table: t } }], { ...basis, contextPolicy });
+    return result.memories.map((m) => m.entry.id);
+  };
+
+  it("neighbours from a foreign DM: harmless rows pass, confidential and unclassified ones never do", async () => {
+    const dm = "agent:a:telegram:default:direct:2";
+    const mk = (id, i, extra) => row(id, { sessionKey: dm, createdAt: T0 + i * 1000, vector: id === "anchor" ? [1, 0, 0, 0] : far, ...extra });
+    const rows = [
+      mk("n-ok", 1, { sensitivity: "banal", sensitivitySource: "rules" }),
+      mk("anchor", 2, { sensitivity: "banal", sensitivitySource: "rules" }),
+      mk("n-conf", 3, { sensitivity: "confidential", sensitivitySource: "llm" }),
+      mk("n-unclassified", 4, {}),
+      mk("n-ok2", 0, { sensitivity: "personal", sensitivitySource: "rules" }),
+    ];
+    const ids = await run(rows, SK);
+    assert.ok(ids.includes("anchor"));
+    assert.ok(ids.includes("n-ok"), "the arm does reach adjacent rows (control)");
+    assert.ok(!ids.includes("n-conf"));
+    assert.ok(!ids.includes("n-unclassified"));
+  });
+
+  it("neighbours from a foreign group in a group chat need an LLM verdict", async () => {
+    const otherGroup = "agent:a:telegram:default:group:-77";
+    const mk = (id, i, extra) => row(id, { sessionKey: otherGroup, origin: "group", createdAt: T0 + i * 1000, vector: id === "anchor" ? [1, 0, 0, 0] : far, ...extra });
+    const rows = [
+      mk("n-llm", 1, { sensitivity: "banal", sensitivitySource: "llm" }),
+      mk("anchor", 2, { sensitivity: "banal", sensitivitySource: "llm" }),
+      mk("n-rules", 3, { sensitivity: "banal", sensitivitySource: "rules" }),
+      mk("n-conf", 4, { sensitivity: "confidential", sensitivitySource: "llm" }),
+    ];
+    const ids = await run(rows, "agent:a:telegram:default:group:-42");
+    assert.ok(ids.includes("anchor"));
+    assert.ok(ids.includes("n-llm"), "control");
+    assert.ok(!ids.includes("n-rules"));
+    assert.ok(!ids.includes("n-conf"));
+  });
+
+  it("scope arm via groupTitle never pulls confidential or unclassified rows of other chats", async () => {
+    const mk = (id, fields) => row(id, { groupTitle: "Projekt Phoenix", vector: far, ...fields });
+    const rows = [
+      mk("seed1", { sessionKey: "", origin: "group", vector: [1, 0, 0, 0], sensitivity: "banal", sensitivitySource: "rules", text: "Projekt Phoenix Stand", summary: "Projekt Phoenix Stand" }),
+      mk("seed2", { sessionKey: "", origin: "group", vector: [0.99, 0, 0, 0], sensitivity: "banal", sensitivitySource: "rules", text: "Projekt Phoenix Termin", summary: "Projekt Phoenix Termin" }),
+      mk("g-ok", { sessionKey: "agent:a:telegram:default:group:-77", origin: "group", sensitivity: "banal", sensitivitySource: "rules", text: "Phoenix Plan geaendert jetzt", summary: "Phoenix Plan geaendert jetzt" }),
+      mk("g-conf", { sessionKey: "agent:a:telegram:default:group:-77", origin: "group", sensitivity: "confidential", sensitivitySource: "llm", text: "Phoenix Plan geaendert geheim", summary: "Phoenix Plan geaendert geheim" }),
+      mk("dm-unclassified", { sessionKey: "agent:a:telegram:default:direct:2", origin: "dm", text: "Phoenix Plan geaendert privat", summary: "Phoenix Plan geaendert privat" }),
+    ];
+    const ids = await run(rows, SK);
+    assert.ok(ids.includes("g-ok"), "the arm reaches rows of the scope (control)");
+    assert.ok(!ids.includes("g-conf"));
+    assert.ok(!ids.includes("dm-unclassified"));
+  });
+
+  it("rows of another agent never come back through either arm", async () => {
+    const mk = (id, i, extra) => row(id, { createdAt: T0 + i * 1000, vector: id === "anchor" ? [1, 0, 0, 0] : far, ...extra });
+    const rows = [
+      mk("anchor", 2, {}),
+      mk("mine", 3, {}),
+      mk("foreign-agent", 1, { agentId: "other", storedBy: "other" }),
+    ];
+    const ids = await run(rows, SK);
+    assert.ok(ids.includes("mine"));
+    assert.ok(!ids.includes("foreign-agent"));
+  });
+});
