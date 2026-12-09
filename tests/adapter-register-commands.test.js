@@ -307,8 +307,8 @@ describe("E1 Task 8: slash commands run their final effect through Engine.memory
       assert.equal(reply.text, t("plur1bus.share_safety_check_failed", { lang: "en" }), reason);
     }
   });
-  it("the /plur1bus router passes its own AgentContext through: a subagent's forget confirm is refused (E1-R12 M2) and answers forget_failed, not the whitelist hint (M1)", async () => {
-    const { calls, run, seed, rawCard, internals, warnings } = await e1Harness();
+  it("the /plur1bus router passes its own AgentContext through: a subagent's forget confirm is refused by the origin gate before it reaches Engine.memory (7.26.0)", async () => {
+    const { calls, run, seed, rawCard, internals } = await e1Harness();
     const id = await seed("The backup drive is labelled Orion.", "backup");
     const token = tokenOf((await run("forget", "backup drive labelled")).text, "forget");
 
@@ -317,11 +317,9 @@ describe("E1 Task 8: slash commands run their final effect through Engine.memory
     const reply = await internals.runPlur1busCommand(
       e1DirectCommand(`confirm ${token}`), ["forget"], { agentContext: { origin: "subagent", background: false } },
     );
-    assert.equal(calls.forget.length, 1, "the confirmation completed and reached Engine.memory.forget");
-    assert.deepEqual(calls.forget[0][2], { origin: "subagent", background: false }, "the router's AgentContext, not one re-derived from commandCtx");
-    assert.equal(reply.text, t("plur1bus.forget_failed", { lang: "en", vars: { error: "destructive memory operations require origin \"user\" and background false" } }));
+    assert.equal(calls.forget.length, 0, "the confirmation never reached Engine.memory.forget");
+    assert.equal(reply.text, t("plur1bus.security.origin_not_user", { lang: "en" }));
     assert.notEqual(reply.text, t("plur1bus.unauthorized", { lang: "en" }));
-    assert.ok(warnings.some((w) => w.includes("/forget refused by Engine.memory after checkAuth")), "the denial reason is logged");
     assert.equal((await rawCard(id)).status, "active", "nothing was forgotten");
   });
 

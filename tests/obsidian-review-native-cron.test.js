@@ -96,6 +96,7 @@ describe("native review feature crons", () => {
       agentId: "main",
       sessionKey: "agent:main:telegram:default:direct:10000001",
       command: "/plur1bus obsidian evening-review",
+      gatewayClientScopes: [],
     }]);
     assert.deepStrictEqual(capture.calls, [[true, { reply: { text: "🌙 Evening review" } }]]);
   });
