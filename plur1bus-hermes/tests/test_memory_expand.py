@@ -52,7 +52,7 @@ def test_memory_expand_pages_only_safe_active_content_in_the_current_session(run
 def test_memory_expand_neighbors_are_scoped_live_and_chronological(runtime):
     source = {"agentId": runtime.agent_id, "scopeKey": runtime.scope_key, "status": "active",
               "sessionId": "thread's-session", "epistemicStatus": "observed", "expiresAt": 0,
-              "sourceRole": "user", "chunkGroupId": ""}
+              "sourceRole": "user", "chunkGroupId": "", "sensitivity": "banal"}
 
     def row(number, hour, **extra):
         return {**source, "id": f"00000000-0000-4000-8000-00000000000{number}",
