@@ -18,7 +18,7 @@
  * kick.
  */
 
-import { isAbortError } from "../../lib/abort.js";
+import { isCallerAbort } from "../../lib/abort.js";
 import { computeUseAssociative, normalizeMemorySessionKey, resolveSessionEchoCutoff } from "../../lib/recall-pipeline.js";
 import { cleanQueryForEmbedding, shortenAutoRecallQuery } from "../../lib/embedding-text.js";
 import { withAccessReadDbs } from "../../lib/shared-memory.js";
@@ -177,7 +177,7 @@ export function createWarmRecallPath(ctx) {
     } catch (error) {
       // No-op when the prelude already ended.
       timer.end("prelude");
-      if (signal.aborted || isAbortError(error)) throw error;
+      if (isCallerAbort(signal, error)) throw error;
       const detail = String(error?.message || error).slice(0, 200);
       host.logger.debug(`memory-lancedb-namespaced: warm recall failed for agent=${memoryCtx?.agentId || hookCtx?.agentId || "default"}: ${detail}`);
       return recallResult({ degraded: { reason: "warm-failed", capability: "recall", detail } });
