@@ -31,7 +31,8 @@ import { resolveLancedbOptimizePlan, summarizeLancedbOptimize } from "../../lib/
 import { LLM_RESULT_CACHE_PURPOSES, withLlmCallContext } from "../../lib/llm-result-cache.js";
 import { LLM_ROUTE_KINDS, isLlmRouteAvailable } from "../../lib/llm-router.js";
 import { pruneGraphEdges } from "../../lib/memory-graph.js";
-import { createNeoStore, pruneHookNeoStoreFiles } from "../../lib/neo-arch.js";
+import { createNeoStore, pruneHookNeoStoreFilesAsync } from "../../lib/neo-arch.js";
+import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { drainPostTurnWork } from "../../lib/post-turn-queue.js";
 import { createPostTurnWorkers } from "../capture/post-turn-work.js";
 import { ensureSharedPoolFtsIndexes, lexicalArmWantsIndex, recallArmsWantScalarIndexes } from "../../lib/fts-index-maintenance.js";
@@ -183,6 +184,9 @@ export function createInternalJobBodies(ctx) {
         // Erinnerungen wurden nie entfernt (main: 800 von 5004, bernhardine:
         // 73 von 5026 am 09.09.2026) und belegten Platz unter dem 5000er-Cap.
         let graphPrune = null;
+        // 7.26.0: the stages below each run synchronously for a while (journal
+        // reads, rewrites); give the event loop a turn between them.
+        await yieldToEventLoop();
         try {
           const graphEdges = commandStore.readGraphEdges(100_000);
           if (graphEdges.length > 0) {
@@ -210,7 +214,7 @@ export function createInternalJobBodies(ctx) {
         // Dessen Dateien wurden bisher nur durch den Append-Cap gekuerzt.
         let hookStorePrune = null;
         try {
-          hookStorePrune = pruneHookNeoStoreFiles(commandStore, dailyStoreDirs);
+          hookStorePrune = await pruneHookNeoStoreFilesAsync(commandStore, dailyStoreDirs);
           if (!hookStorePrune.skipped) {
             host.logger.info(`daily-consolidation[${internalAgent}]: neo hook-store prune workspace=${shortHash(hookStorePrune.workspace)} removedAge=${hookStorePrune.removedAge} removedHard=${hookStorePrune.removedHard} removedInjected=${hookStorePrune.removedInjected} removedDup=${hookStorePrune.removedDup} archived=${hookStorePrune.archived}`);
           }
@@ -222,6 +226,7 @@ export function createInternalJobBodies(ctx) {
         // ziehen (Cap = neo.recall.global.maxCandidates), bevor der Sidecar
         // kompaktiert wird — dessen Live-Menge liest den Index mit.
         let candidateIndex = null;
+        await yieldToEventLoop();
         try {
           candidateIndex = typeof commandStore.compactCandidateIndex === "function" ? commandStore.compactCandidateIndex({ maxEntries: neoGlobalRecall.maxCandidates }) : null;
         } catch (indexErr) {
@@ -230,6 +235,7 @@ export function createInternalJobBodies(ctx) {
         // 7.12.26: verwaiste Vektor-Slots (Re-Embeddings, gecappte Zeilen)
         // aus dem Sidecar raeumen; pruneAll hat keinen Aufrufer im Betrieb.
         let vectorCompaction = null;
+        await yieldToEventLoop();
         try {
           vectorCompaction = typeof commandStore.compactVectors === "function" ? commandStore.compactVectors() : null;
         } catch (vectorErr) {
