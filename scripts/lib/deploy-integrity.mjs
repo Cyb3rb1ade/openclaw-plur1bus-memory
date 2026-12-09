@@ -260,6 +260,7 @@ export const DEPLOY_FILES = [
   "lib/memory-text-contradiction.js",
   "lib/recall-decision-trace.js",
   "lib/recall-phase-timer.js",
+  "lib/recall-phase-line.js",
   "lib/retroactive-interference.js",
   "lib/safe-update.js",
   "lib/importance-status.js",
