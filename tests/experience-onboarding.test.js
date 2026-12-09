@@ -6,7 +6,6 @@ import { createExperienceGate, createExperienceMutator } from "../lib/setup/expe
 import { GUARDED_SETTING_IDS } from "../lib/dashboard-settings.js";
 import {
   CHAT_KEY_ENV_NAMES,
-  SETUP_PROFILE_LEVEL_ALIASES,
   detectChatKey,
   isNewInstallation,
   logUnchosenOnce,
@@ -27,7 +26,6 @@ test("Stufenwoerter: Gross-/Kleinschreibung egal, alte Arbeitsnamen und Profilna
   assert.equal(parseExperienceLevelWord("active"), "active");
   assert.equal(parseExperienceLevelWord("Alive"), "alive");
   for (const word of ["light", "precise", "thoughtful", "complete", "leicht", "genau", "mitdenkend", "komplett", "safe", "recommended", "", "custom", undefined, 3, "accurate; drop"]) assert.equal(parseExperienceLevelWord(word), null, String(word));
-  assert.deepEqual({ ...SETUP_PROFILE_LEVEL_ALIASES }, { safe: "aware", recommended: "accurate" });
 });
 
 test("Vorschlag: ohne Chat- und Reranker-Schluessel aware, sonst accurate", () => {

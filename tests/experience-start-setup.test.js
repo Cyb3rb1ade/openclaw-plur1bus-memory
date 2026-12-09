@@ -143,6 +143,7 @@ describe("experience: Stufenwahl in der Einrichtung", () => {
     const h = harness(t);
     const result = await h.run("plur1bus", "setup safe");
     assert.match(result.text, /\/plur1bus setup aware/);
+    assert.doesNotMatch(result.text, /Entspricht der Erlebnis-Stufe/, "ein Profil wird keiner Stufe gleichgesetzt");
     assert.equal(h.entryConfig().experience, undefined, "das Profil setzt keine Stufe");
   });
 

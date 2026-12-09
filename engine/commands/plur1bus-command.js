@@ -28,10 +28,9 @@ import { isReminderVisible, reminderVisibility } from "../../lib/reminder-visibi
 import { createConfirmation } from "../../lib/security.js";
 import { resolveEffectiveConfig } from "../../lib/setup/config-contract.js";
 import { rerankerKeyConfigured } from "../../lib/setup/control-ui-write.js";
-import { EXPERIENCE_LEVELS, LEVEL_INFO } from "../../lib/setup/experience-levels.js";
+import { EXPERIENCE_LEVELS } from "../../lib/setup/experience-levels.js";
 import {
   detectChatKey,
-  SETUP_PROFILE_LEVEL_ALIASES,
   isNewInstallation,
   parseExperienceLevelWord,
   renderExperienceLine,
@@ -849,13 +848,11 @@ export function createPlur1busCommandRunner(ctx) {
       }
       lines.push("");
       lines.push(t("plur1bus.setup_restart", { lang, tone }));
-      const aliasLevel = SETUP_PROFILE_LEVEL_ALIASES[profileName];
-      if (aliasLevel) {
-        const info = LEVEL_INFO[aliasLevel];
-        lines.push(lang === "de"
-          ? `Entspricht der Erlebnis-Stufe ${info.name.de}; die Stufe selbst setzt: /plur1bus setup ${aliasLevel}`
-          : `Matches experience level ${info.name.en}; set the level itself with: /plur1bus setup ${aliasLevel}`);
-      }
+      // Ein Profil ist keine Erlebnis-Stufe: recommended schaltet auch Funktionen ein, die
+      // erst zu Active und Alive gehoeren (Hintergrund-LLM-Jobs). Die Stufe waehlt man getrennt.
+      lines.push(lang === "de"
+        ? "Das Profil ist keine Erlebnis-Stufe und kann Hintergrund-Jobs mit LLM-Kosten einschalten. Eine Stufe wählst du mit: /plur1bus setup aware | accurate | active | alive"
+        : "The profile is not an experience level and can switch on background jobs with LLM cost. Choose a level with: /plur1bus setup aware | accurate | active | alive");
       return { text: lines.join("\n") };
     }
     if (actionKey === "skills") {
