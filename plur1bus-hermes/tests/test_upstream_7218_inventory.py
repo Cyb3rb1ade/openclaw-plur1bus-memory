@@ -82,11 +82,13 @@ def test_active_upstream_delta_includes_moves_and_deletions():
     for path, status in upstream_delta().items():
         if status == "D":
             assert_active_upstream_file(path)
-    upstream_delta_paths = [path for path in upstream_blobs() if path not in REVIEWED_JS_BLOBS]
-    # One Git diff covers both file modes and canonical blob content, including
-    # the new OpenClaw adapter after upstream moved the entry point out of index.js.
-    diff = git("diff", "--name-only", "--no-renames", UPSTREAM_HEAD, "--", *upstream_delta_paths)
-    assert not diff, diff
+    upstream_delta_paths = upstream_blobs().keys() - REVIEWED_JS_BLOBS.keys()
+    # Restrict Git to source roots, then intersect its results with the
+    # canonical paths. Passing thousands of individual paths exceeds the
+    # Windows process command-line limit.
+    changed = git("diff", "--name-only", "--no-renames", "-z", UPSTREAM_HEAD, "--", *SOURCE_PATHS)
+    diff = upstream_delta_paths.intersection(changed.split("\0"))
+    assert not diff, sorted(diff)
 
 
 def test_package_adaptations_match_reviewed_blobs():

@@ -843,15 +843,9 @@ class Plur1busRuntime:
             {"user": user, "assistant": assistant, "sessionId": session_id, "importance": importance,
              "validFrom": valid_from, "validUntil": valid_until, "expiresAt": expires_at, "ttl": ttl,
              "captureId": capture_id, "capturedAt": captured_at,
-             "chunkingPlan": self._capture_options()},
+             "chunkingPlan": capture_options(self.config, experience=self.experience)},
             attempts=0,
         )
-
-    def _capture_options(self):
-        options = capture_options(self.config)
-        if not self.experience.at_least("accurate"):
-            options.pop("automatic", None)
-        return options
 
     def _submit_capture(self, payload: dict[str, Any], attempts: int, *, from_retry: bool = False) -> None:
         try:
@@ -2505,7 +2499,10 @@ class Plur1busRuntime:
             capture_id, default_at = mint_capture_identity()
             captured_at = captured_at or default_at
         payload = capture_payload if capture_payload is not None else {}
-        options = payload.setdefault("chunkingPlan", self._capture_options())
+        experience = getattr(self, "experience", None)
+        if "chunkingPlan" not in payload:
+            payload["chunkingPlan"] = capture_options(self.config, experience=experience)
+        options = payload["chunkingPlan"]
         planned = []
         for role, text in (("user", user), ("assistant", assistant)):
             role_options = options
@@ -2514,7 +2511,10 @@ class Plur1busRuntime:
                 from .jev_chunk_decider import decide_storage
                 decisions = payload.setdefault("chunkingDecisions", {})
                 if role not in decisions:
-                    decisions[role] = decide_storage(text, self.config) if self.experience.at_least("accurate") and len(plan_chunks(text)) > 1 else "whole"
+                    if experience is not None and not experience.at_least("accurate"):
+                        decisions[role] = "both"
+                    else:
+                        decisions[role] = decide_storage(text, self.config) if len(plan_chunks(text)) > 1 else "whole"
                 decision = decisions[role]
                 if decision not in {"whole", "parts", "both"}:
                     raise ValueError("invalid persisted chunking decision")

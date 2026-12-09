@@ -87,11 +87,12 @@ def plan_chunks(text: str, version: int = 2) -> list[str]:
     return ["\n".join(parts[i:i + step]) for i in range(0, len(parts), step)]
 
 
-def capture_options(config: dict[str, Any]) -> dict[str, Any]:
+def capture_options(config: dict[str, Any], *, experience=None) -> dict[str, Any]:
     """Snapshot the splitting mode at admission, not when a delayed retry runs."""
     options = {"version": 2, "enabled": config.get("captureChunking") is not False,
                "keepWhole": config.get("captureChunkingMode") != "geteilt"}
-    if options["enabled"] and config.get("captureChunkingMode") == "automatisch":
+    if (options["enabled"] and config.get("captureChunkingMode") == "automatisch"
+            and (experience is None or experience.at_least("accurate"))):
         options["automatic"] = True
     return options
 
