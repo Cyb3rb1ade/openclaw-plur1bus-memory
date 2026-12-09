@@ -429,3 +429,12 @@ test("preview of alive says that the Skill Workshop cannot be checked", async (t
   const accurate = await run(handler, dm("owner"), "level accurate");
   assert.doesNotMatch(accurate.text, /Cannot be checked/);
 });
+
+test("i18n: the short help names the four levels and no retired level word", async () => {
+  const { t } = await import("../lib/i18n.js");
+  for (const lang of ["de", "en"]) {
+    const help = t("plur1bus.help_quick", { lang });
+    assert.match(help, /aware, accurate, active (oder|or) alive/, lang);
+    assert.doesNotMatch(help, /leicht|mitdenkend|komplett|Full Experience/, lang);
+  }
+});
