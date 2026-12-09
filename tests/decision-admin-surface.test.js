@@ -382,11 +382,11 @@ test("uses that do not follow the decision client yet are shown as a preview", a
   const { controller } = makeController({ reminders: { decider: "parser" } });
   const plain = controller.snapshot().decision.uses;
   assert.equal(plain.reminder.live, true, "legacy settings are what the reminder detection reads, and the client reads them the same way");
-  assert.equal(plain.chunking.live, false);
+  assert.equal(plain.chunking.live, true);
   assert.equal(plain.emotion.live, false);
   assert.equal(plain.recallFilter.live, false);
-  assert.match(renderDecisionLine(controller.snapshot().decision, "de"), /Aufteilung \(Vorschau: /);
-  assert.match(renderDecisionLine(controller.snapshot().decision, "en"), /chunking \(preview: /);
+  assert.match(renderDecisionLine(controller.snapshot().decision, "de"), /Emotion \(Vorschau: /);
+  assert.match(renderDecisionLine(controller.snapshot().decision, "en"), /emotion \(preview: /);
   const { controller: other, writer } = makeController({ reminders: {} });
   await other.applyAdmin({ operation: "provider", provider: "off" }, writer);
   assert.equal(other.snapshot().decision.uses.reminder.live, true, "the reminder detection reads decisionModel through the client");

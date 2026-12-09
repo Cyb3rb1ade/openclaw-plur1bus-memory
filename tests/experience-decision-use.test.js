@@ -44,10 +44,13 @@ test("Capture-Aufteilung: ohne Gate bleibt der Config-Wert", () => {
   assert.equal(chunkingModeAuto(null, { captureChunkingMode: "beides" }, "main"), false);
 });
 
-test("das globale Decision-Modell aus (parser) oder lokal schliesst den Cloud-Entscheider aus", () => {
+test("das globale Decision-Modell aus (parser, provider off) schliesst die Aufteilung aus; lokal und custom nicht", () => {
   assert.equal(decisionModelAllowsJev({}), true);
-  for (const decider of ["auto", "jev", "typesafe"]) assert.equal(decisionModelAllowsJev({ reminders: { decider } }), true, decider);
-  for (const decider of ["parser", "local"]) assert.equal(decisionModelAllowsJev({ reminders: { decider } }), false, decider);
+  for (const decider of ["auto", "jev", "typesafe", "local"]) assert.equal(decisionModelAllowsJev({ reminders: { decider } }), true, decider);
+  assert.equal(decisionModelAllowsJev({ reminders: { decider: "parser" } }), false);
+  for (const provider of ["auto", "jev", "local", "custom"]) assert.equal(decisionModelAllowsJev({ decisionModel: { provider } }), true, provider);
+  assert.equal(decisionModelAllowsJev({ decisionModel: { provider: "off" }, reminders: { decider: "typesafe" } }), false);
+  assert.equal(decisionModelAllowsJev({ decisionModel: { provider: "auto" }, reminders: { decider: "parser" } }), true, "decisionModel gewinnt");
 });
 
 test("Nutzung des Decision-Modells je Stufe: Reminder immer, Aufteilung und Recall-Filter ab accurate, Emotion ab active", () => {
