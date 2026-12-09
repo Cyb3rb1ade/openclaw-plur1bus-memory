@@ -4,7 +4,15 @@
   if (!SDK || !registry || typeof registry.register !== "function") return;
   const React = SDK.React, C = SDK.components || {}, base = "/api/plugins/plur1bus";
   const json = function (path, options) { return SDK.fetchJSON(base + path, options || {}); };
+  const german = window.document?.documentElement?.lang?.toLowerCase().startsWith("de");
+  const label = (english, deutsch) => german ? deutsch : english;
   const field = function (label, value) { return React.createElement("div", { className: "pb-field", key: label }, React.createElement("dt", null, label), React.createElement("dd", null, value == null || value === "" ? "Not available" : String(value))); };
+  function jumpTo(event, id) {
+    const section = event.currentTarget.closest(".pb-page")?.querySelector("#" + id);
+    if (!section) return;
+    section.focus({ preventScroll: true });
+    section.scrollIntoView({ block: "start" });
+  }
 
   function HealthPanel({ health }) {
     const llm = health?.llm, failures = llm?.failures;
@@ -44,7 +52,7 @@
       } catch (_error) { setNotice("Import not fully confirmed. Review again; stored chunks are not duplicated."); }
       finally { setBusy(false); setReview(null); }
     }
-    return React.createElement("section", { className: "pb-workshop" }, React.createElement("h2", null, "Obsidian & Workspace"),
+    return React.createElement("section", { className: "pb-workshop", id: "pb-vault", tabIndex: -1 }, React.createElement("h2", null, "Obsidian & Workspace"),
       React.createElement("p", null, "Review changed Markdown in this agent's configured workspace. Import appends observations; it never overwrites source files or existing memories."),
       React.createElement("button", { disabled: busy, onClick: preview }, "Review changed notes"),
       notice ? React.createElement("p", { role: "status" }, notice) : null,
@@ -59,7 +67,7 @@
     const [data, setData] = React.useState(null), [review, setReview] = React.useState(null), [search, setSearch] = React.useState("");
     const [notice, setNotice] = React.useState(""), [busy, setBusy] = React.useState(false);
     async function load() {
-      try { setData(await json("/settings")); }
+      try { setData(await json(german ? "/settings?language=de" : "/settings")); }
       catch (_error) { setNotice("Settings unavailable for this authenticated profile."); }
     }
     React.useEffect(function () { load(); }, []);
@@ -91,7 +99,7 @@
       return !query || [setting.label, setting.id, setting.description, setting.group]
         .some(value => String(value || "").toLocaleLowerCase().includes(query));
     };
-    return React.createElement("section", { className: "pb-workshop" },
+    return React.createElement("section", { className: "pb-workshop", id: "pb-features", tabIndex: -1 },
       React.createElement("h2", null, "Features, storage mode & task models"),
       React.createElement("p", null, "Saved settings for the active profile — not a live gateway status. Empty model selection inherits the default."),
       React.createElement("label", { className: "pb-search" }, "Search settings",
@@ -99,7 +107,7 @@
           onChange: event => setSearch(event.target.value), "aria-label": "Search settings" })),
       notice ? React.createElement("p", { role: "status" }, notice) : null,
       data ? React.createElement("div", null, [...new Set(data.settings.filter(matchesSetting).map(setting => setting.group || "Features"))].map(group =>
-        React.createElement("details", { key: group, className: "pb-setting-group", open: group === "Speicherung" }, React.createElement("summary", null, group),
+        React.createElement("details", { key: group, className: "pb-setting-group", open: Boolean(search.trim()) || group === "Speicherung" || group === "Storage" }, React.createElement("summary", null, group),
         data.settings.filter(setting => (setting.group || "Features") === group && matchesSetting(setting)).map(setting => React.createElement("div", { key: setting.id, className: "pb-setting-row" },
         React.createElement("div", null, React.createElement("label", { htmlFor: "pb-" + setting.id }, setting.label || setting.id),
           React.createElement("p", { id: "pb-help-" + setting.id, className: "pb-setting-help" }, setting.description || "Setting for the active profile.")),
@@ -157,9 +165,14 @@
       ? data.cards.byPrimaryAgent.filter(row => row && row.id === data.agentId) : [];
     return React.createElement("main", { className: "pb-page" },
       React.createElement("header", { className: "pb-header" }, React.createElement("div", null, React.createElement("h1", null, "Memory status"), React.createElement("p", null, "This view reports the memory partition selected by the dashboard server.")), React.createElement(Button, { onClick: load, disabled: loading || busy }, loading ? "Checking…" : "Refresh")),
+      data ? React.createElement("nav", { className: "pb-jump", "aria-label": label("Memory pipeline", "Gedächtnis-Pipeline") },
+        ...[["pb-features", label("Capture and recall", "Erfassen und erinnern")],
+          ["pb-retrieval", label("Embedding and storage", "Embedding und Speicher")],
+          ["pb-vault", "Obsidian"], ["pb-workshop", "Skill Workshop"]].map(([id, title]) =>
+          React.createElement(Button, { key: id, onClick: event => jumpTo(event, id), type: "button" }, title))) : null,
       React.createElement("div", { className: "pb-signal " + (configured ? "is-ready" : "is-degraded") }, React.createElement("span", { "aria-hidden": "true" }), configured ? "Memory partition configured" : "Memory partition needs attention"),
       notice ? React.createElement(Panel, { className: "pb-error" }, React.createElement(Content, null, notice)) : null,
-      !loading && data ? React.createElement("div", { className: "pb-grid" }, React.createElement(Panel, null, React.createElement(Content, null, React.createElement("h2", null, "Active partition"), React.createElement("dl", null, field("Agent", data.agentId), field("Scope", data.scopeType), field("Cards", storage.cards)))), React.createElement(Panel, null, React.createElement(Content, null, React.createElement("h2", null, "Retrieval"), React.createElement("dl", null, field("Embedding provider", embedding.provider), field("Model", embedding.model), field("Dimensions", embedding.dimensions), field("Credentials", embedding.credentials))))) : null,
+      !loading && data ? React.createElement("div", { className: "pb-grid", id: "pb-retrieval", tabIndex: -1 }, React.createElement(Panel, null, React.createElement(Content, null, React.createElement("h2", null, "Active partition"), React.createElement("dl", null, field("Agent", data.agentId), field("Scope", data.scopeType), field("Cards", storage.cards)))), React.createElement(Panel, null, React.createElement(Content, null, React.createElement("h2", null, "Retrieval"), React.createElement("dl", null, field("Embedding provider", embedding.provider), field("Model", embedding.model), field("Dimensions", embedding.dimensions), field("Credentials", embedding.credentials))))) : null,
       data ? React.createElement(HealthPanel, { health: data.health }) : null,
       data ? React.createElement(Panel, null, React.createElement(Content, null,
         React.createElement("h2", null, "Cards by primary agent · active profile"),
@@ -167,7 +180,7 @@
         ...primaryRows.map(row => React.createElement("dl", { key: row.id }, field("Profile", row.profile),
           field("Agent", row.id), field("Cards", Number.isSafeInteger(row.cards) && row.cards >= 0 ? row.cards : null))),
         !primaryRows.length ? React.createElement("p", null, "No private primary-agent count available.") : null)) : null,
-      React.createElement(Panel, { className: "pb-workshop" }, React.createElement(Content, null,
+      React.createElement(Panel, { className: "pb-workshop", id: "pb-workshop", tabIndex: -1 }, React.createElement(Content, null,
         React.createElement("h2", null, "Skill Workshop · Mined Skills"),
         React.createElement("p", null, "Review scoped proposals and applied skills. Withdrawal archives unchanged generated content and preserves manual edits."),
         proposals.length ? React.createElement("ul", { className: "pb-proposals" }, proposals.map(function (proposal) {

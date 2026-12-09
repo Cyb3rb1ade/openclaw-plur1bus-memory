@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 from html import escape
 import copy
@@ -9,10 +11,12 @@ import logging
 import math
 import os
 from .file_io import replace_file, sync_parent
+import struct
 import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 import uuid
 import weakref
 from collections.abc import Mapping
@@ -388,7 +392,12 @@ class EmbeddingBackend:
         if not key:
             raise RuntimeError("remote embedding API key is not configured")
         base_url = str(config.get("baseUrl") or "https://api.openai.com/v1").rstrip("/")
-        body = {"model": config["model"], "input": text, "encoding_format": "float"}
+        endpoint = urlsplit(base_url)
+        native = (endpoint.scheme == "https" and endpoint.hostname == "api.openai.com"
+                  and endpoint.port in (None, 443) and endpoint.username is None and not endpoint.query
+                  and not endpoint.fragment)
+        encoding = "base64" if native and config.get("encodingFormat") == "base64" else "float"
+        body = {"model": config["model"], "input": text, "encoding_format": encoding}
         # OpenAI v3 models support requested dimensions; other compatible
         # servers are probed by validating their actual vector below.
         if config["model"] in {"text-embedding-3-small", "text-embedding-3-large"} and "dimensions" in config:
@@ -411,7 +420,23 @@ class EmbeddingBackend:
                 payload = json.loads(response.read().decode("utf-8"))
         except (OSError, urllib.error.HTTPError, urllib.error.URLError) as error:
             raise RuntimeError("remote embedding request failed") from error
-        vector = [float(value) for value in payload["data"][0]["embedding"]]
+        raw = payload["data"][0]["embedding"]
+        if isinstance(raw, str) and encoding == "base64":
+            try:
+                # The native endpoint encodes IEEE-754 single precision
+                # values in little-endian wire order, on every platform.
+                data = base64.b64decode(raw, validate=True)
+                if not data:
+                    raise ValueError("empty vector")
+                vector = [item[0] for item in struct.iter_unpack("<f", data)]
+            except (binascii.Error, struct.error, ValueError):
+                raise ValidationError("remote embedding returned invalid base64 data") from None
+        elif isinstance(raw, list) and all(type(value) in (float, int) for value in raw):
+            vector = [float(value) for value in raw]
+        else:
+            raise ValidationError("remote embedding returned an invalid vector")
+        if not vector or any(not math.isfinite(value) for value in vector):
+            raise ValidationError("remote embedding returned an invalid vector")
         expected = int(config.get("dimensions", len(vector)))
         if len(vector) != expected:
             raise ValidationError(f"embedding dimensions mismatch: expected {expected}, got {len(vector)}")

@@ -44,11 +44,13 @@ LABELS = {
     "emotion.temperament": "Temperament",
     "recall.lexicalArm.mode": "Volltextsuche im Auto-Recall",
     "recall.chronologicalGrouping": "Erinnerungen chronologisch anzeigen",
+    "embedding.encodingFormat": "Übertragungsformat für Embeddings",
 }
 ENUMS = {
     "dailyConsolidation.decayMode": ("batch", "rows"),
     "emotion.temperament": ("", *TEMPERAMENT_PRESETS),
     "recall.lexicalArm.mode": ("off", "shadow", "on"),
+    "embedding.encodingFormat": ("float", "base64"),
 }
 INTEGERS = {"recall.candidateTopK": (40, 5, 100), "recall.maxPromptMemories": (12, 5, 100)}
 LABELS.update({"recall.candidateTopK": "Suchkandidaten vor dem Ranking",
@@ -76,6 +78,7 @@ HELP = {
     "recall.queryRefinement.enabled": "Bei schwachen ersten Suchtreffern eine verfeinerte Anfrage versuchen. Kann zusätzliche Embedding-Arbeit auslösen.",
     "recall.lexicalArm.mode": "Ergänzt die automatische Suche um Treffer zu Kennungen und Namen. Im Testlauf fließen die Volltexttreffer nur in die Diagnose ein. Die Funktion greift, sobald der Volltextindex verfügbar ist.",
     "recall.chronologicalGrouping": "Wählt zuerst nach Relevanz aus. Zeigt die ausgewählten Erinnerungen innerhalb derselben Quellunterhaltung von alt nach neu an.",
+    "embedding.encodingFormat": "Base64 überträgt Vektoren kompakter. Es gilt für die native OpenAI-API. Andere Anbieter verwenden weiterhin ihr übliches Format.",
     "metaCognition.enabled": "Lokale Feedback-Metriken mit einem LLM reflektieren. Die Reflexion ändert keine Einstellungen automatisch und kann Tokens verbrauchen.",
     "contradictionDisclosure.enabled": "Erkannte Widersprüche beim Erinnern sichtbar machen. Gegensätzliche Aussagen werden dadurch nicht automatisch gelöscht.",
     "capture.mode": "Ganz speichert Volltext, geteilt Segmente, beides beide Varianten. Automatisch lässt Jev entscheiden und sendet den Text an api.typesafe.ai. Ohne TYPESAFE_API_KEY bleibt es bei beides. Gilt für neue Captures.",
@@ -104,6 +107,7 @@ EN_LABELS = {
     "recall.candidateTopK": "Search candidates before ranking", "recall.maxPromptMemories": "Memories in the prompt",
     "recall.lexicalArm.mode": "Full-text search in automatic recall",
     "recall.chronologicalGrouping": "Show memories chronologically",
+    "embedding.encodingFormat": "Embedding transfer format",
 }
 EN_HELP = {
     "dreaming.narrative.diaryFromUserChats": "Light dreams may write a diary in the isolated user workspace. Group chats and REM dreams are excluded.",
@@ -128,6 +132,7 @@ EN_HELP = {
     "recall.queryRefinement.enabled": "Try a refined query when the initial search has weak results. This may run another embedding request.",
     "recall.lexicalArm.mode": "Find matching names and identifiers during automatic recall. In shadow mode, full-text matches are used only for diagnostics. Full-text search starts once the index is available.",
     "recall.chronologicalGrouping": "Select by relevance first. Show the selected memories from oldest to newest within the same source conversation.",
+    "embedding.encodingFormat": "Base64 transfers vectors more compactly on the native OpenAI API. Other providers keep their usual format.",
     "metaCognition.enabled": "Ask a task model to reflect on local feedback metrics. The reflection does not change settings.",
     "contradictionDisclosure.enabled": "Show contradictions during recall. Conflicting memories are retained.",
     "capture.mode": "Save full text, segments, or both. Automatic (Jev) sends eligible new capture text to api.typesafe.ai and falls back to both without a key.",

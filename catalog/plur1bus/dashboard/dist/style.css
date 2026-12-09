@@ -13,6 +13,9 @@
 .pb-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 1.5rem; border-bottom: 1px solid var(--border, #30343b); padding-bottom: 1.4rem; }
 .pb-header h1 { margin: 0; font-size: clamp(1.8rem, 3vw, 2.7rem); letter-spacing: -.035em; }
 .pb-header p { max-width: 38rem; margin: .5rem 0 0; color: var(--text-secondary, #a9b1bd); line-height: 1.55; }
+.pb-page .pb-jump { display: flex; flex-wrap: wrap; gap: .6rem; padding: 1rem 0; border-bottom: 1px solid var(--border, #30343b); }
+.pb-page .pb-jump button { border: 1px solid var(--border, #30343b); border-radius: .45rem; padding: .5rem .85rem; background: var(--surface, transparent); color: inherit; }
+.pb-page [tabindex="-1"] { scroll-margin-block: 1rem; }
 .pb-signal { display: flex; align-items: center; gap: .6rem; margin: 1.3rem 0; font-weight: 600; }
 .pb-signal span { width: .65rem; height: .65rem; border-radius: 50%; background: #d48a33; }
 .pb-signal.is-ready span { background: #45b887; }
