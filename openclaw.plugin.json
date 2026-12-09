@@ -3814,6 +3814,9 @@
           },
           "agents": {
             "type": "object",
+            "propertyNames": {
+              "pattern": "^(?!(?:[Gg][Ll][Oo][Bb][Aa][Ll]|__proto__|prototype|constructor)$)[A-Za-z0-9_-]{1,64}$"
+            },
             "additionalProperties": {
               "type": "string",
               "enum": [
@@ -3823,7 +3826,7 @@
                 "alive"
               ]
             },
-            "description": "Experience level per agent id, or \"default\" for all other agents."
+            "description": "Experience level per agent id, or \"default\" for all other agents. \"global\" is a row name of the dashboard, never an agent id."
           }
         },
         "description": "PLUR1BUS experience level: a runtime overlay over the single feature switches. Read at run time, so a change takes effect on the next turn or job without a restart."

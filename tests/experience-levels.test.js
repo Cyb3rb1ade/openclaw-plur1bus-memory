@@ -250,3 +250,28 @@ test("mutator write is visible to the gate on the next read without a reload", a
   assert.equal(gate.enabled("a", "reranker", true), false);
   assert.equal(gate.enabled("b", "reranker", true), true);
 });
+
+test("agent ids: global and default are row names, never agents", async () => {
+  const { isExperienceAgentId, resolveExperienceLevel, buildExperiencePatch } = await import("../lib/setup/experience-levels.js");
+  const { experienceScopeIds } = await import("../lib/setup/experience-webui.js");
+  const { resolveEffectiveConfig } = await import("../lib/setup/config-contract.js");
+  for (const id of ["global", "Global", "GLOBAL", "default", "Default", "__proto__", "", "a b"]) assert.equal(isExperienceAgentId(id), false, id);
+  for (const id of ["main", "bernhardine", "agent_1", "global2"]) assert.equal(isExperienceAgentId(id), true, id);
+  // An agent called "global" does not pick up a row of that name; it falls through to the default row.
+  const raw = { experience: { level: "aware", agents: { default: "active" } } };
+  assert.deepEqual(resolveExperienceLevel(raw, "global"), { level: "active", source: "default" });
+  assert.deepEqual(resolveExperienceLevel({ experience: { level: "aware", agents: { global: "alive" } } }, "global"), { level: "aware", source: "global" });
+  // The write path only reaches the global field through the scope "global".
+  assert.deepEqual(buildExperiencePatch("alive", "global").path, ["experience", "level"]);
+  assert.throws(() => buildExperiencePatch("alive", "Global"), /Invalid experience scope/);
+  // Projection rows list "global" and "default" once each, even when the host names such an agent.
+  const host = { agents: { list: [{ id: "main" }, { id: "global" }, { id: "default" }] }, bindings: [{ agentId: "global" }, { agentId: "default" }, { agentId: "main" }] };
+  const ids = experienceScopeIds({ experience: { agents: { Global: "aware" } } }, host);
+  assert.equal(ids.filter((id) => id === "global").length, 1);
+  assert.equal(ids.filter((id) => id === "default").length, 1);
+  assert.ok(!ids.includes("Global"));
+  // The config contract rejects such an agent key.
+  assert.throws(() => resolveEffectiveConfig({ experience: { agents: { global: "aware" } } }), /experience\.agents\.global/);
+  assert.throws(() => resolveEffectiveConfig({ experience: { agents: { Global: "aware" } } }), /experience\.agents\.Global/);
+  assert.doesNotThrow(() => resolveEffectiveConfig({ experience: { agents: { default: "aware", main: "alive" } } }));
+});
