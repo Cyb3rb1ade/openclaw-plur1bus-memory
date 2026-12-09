@@ -409,6 +409,15 @@ export function createPlur1busCommandRunner(ctx) {
         policy: workspacePolicyDecision.policy,
       });
     }
+    // Releasing or rejecting a skill changes the agent's behaviour like
+    // /forget and /correct do: only a turn a person typed may do it, never a
+    // subagent, background or system turn that reached this router through
+    // Engine.runCommand. The same rule Engine.memory applies to destructive
+    // memory operations.
+    if (actionKey === "skills" && ["approve", "reject", "confirm"].includes(subKey)
+      && (agentContext.origin !== "user" || agentContext.background !== false)) {
+      return { text: t("plur1bus.security.origin_not_user", resolveDenialLocale(commandCtx)) };
+    }
     if (actionKey === "internal") {
       if (agentContext.origin !== "cron") {
         const denied = await checkAuth(memoryCtx, { destructive: true, chatKind: memoryCtx.chatKind }, commandCtx);
