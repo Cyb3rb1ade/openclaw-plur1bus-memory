@@ -67,6 +67,16 @@ export function createReminderDecisionController({
     return { mode, preferred, model, route, threads, key, ready };
   }
 
+  // Capture requests count as work too, so a recall never queues behind them.
+  async function trackedLoopbackFetch(url, init) {
+    const release = supervisor.beginWork?.() ?? (() => {});
+    try {
+      return await hostLoopbackFetch(url, init);
+    } finally {
+      release();
+    }
+  }
+
   function reconcile() {
     const target = selection();
     supervisor.select(!suspended && !stopped && target.route === "local" && target.ready && reminders.autoExtract !== false
@@ -149,8 +159,19 @@ export function createReminderDecisionController({
     forCapture() {
       const target = reconcile();
       return { reminders, localDecision: {
-        ready: target.ready, endpoint: signal => supervisor.endpoint(target.key, signal), fetch: hostLoopbackFetch,
+        ready: target.ready, endpoint: signal => supervisor.endpoint(target.key, signal), fetch: trackedLoopbackFetch,
       } };
+    },
+    /**
+     * Handle for callers that must never wait for the managed server, such as
+     * the recall filter: tryEndpoint answers at once, busy reports a request in flight.
+     * @returns {{ready: boolean, tryEndpoint: () => object|null, busy: () => boolean, beginWork: () => () => void, fetch: Function}}
+     */
+    forRecall() {
+      const target = selection();
+      return { ready: target.route === "local" && target.ready && !suspended && !stopped,
+        tryEndpoint: () => supervisor.tryEndpoint?.(target.key) ?? null, busy: () => supervisor.busy?.() === true,
+        beginWork: () => supervisor.beginWork?.() ?? (() => {}), fetch: hostLoopbackFetch };
     },
     apply(request, writer) {
       // Config writes and destructive actions are serialized. Download work

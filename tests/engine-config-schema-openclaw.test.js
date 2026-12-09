@@ -93,7 +93,7 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       assert.ok(!text.includes(word), `configSchema must not contain ${word}`);
     }
     for (const key of ENGINE_ONLY_ROOT_KEYS) assert.ok(!Object.hasOwn(manifest.configSchema, key), key);
-    assert.equal(Object.keys(manifest.configSchema.properties).length, 60);
+    assert.equal(Object.keys(manifest.configSchema.properties).length, 61);
   });
 
   it("adapter-only keys stay off the engine schema and on the OpenClaw manifest", () => {
@@ -183,6 +183,8 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     const afterSchema = structuredClone(after.configSchema);
     // 7.26.0 adds exactly the experience block and lets emotion.jev.agents name any agent.
     delete afterSchema.properties.experience;
+    // 7.26.1 adds exactly the decisionModel block.
+    delete afterSchema.properties.decisionModel;
     delete afterSchema.properties.emotion.properties.jev.properties.agents.additionalProperties;
     afterSchema.properties.emotion.properties.jev.properties.agents.additionalProperties = false;
     // PR-10 adds vector-space routing only; the remaining adapter schema is frozen.

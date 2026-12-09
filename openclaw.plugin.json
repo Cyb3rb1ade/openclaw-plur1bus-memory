@@ -921,6 +921,77 @@
         },
         "description": "Detect reminders in user turns and configure how due reminders are delivered."
       },
+      "decisionModel": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "provider": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "jev",
+              "local",
+              "custom",
+              "off"
+            ],
+            "description": "Provider for every decision use (reminders, capture splitting, emotion, recall filter). Unset reads reminders.decider and reminders.jev.* instead. auto prefers TypeSafe Jev, then a prepared local model, then the custom address, then off. jev is the TypeSafe cloud endpoint."
+          },
+          "custom": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Own System One compatible server. Set it in the configuration file or with the server CLI, or in the dashboard with operator.admin; never from chat or agent tools.",
+            "properties": {
+              "baseUrl": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^https?://",
+                "description": "https is required. http is accepted only for loopback, private (RFC 1918) and Tailscale addresses (100.64.0.0/10, *.ts.net) and *.local. No credentials in the URL, no redirects; link-local and metadata addresses are always refused. /v1/systemone is appended as needed."
+              },
+              "model": {
+                "type": "string",
+                "default": "jev-latest"
+              },
+              "apiKeyEnv": {
+                "type": "string",
+                "description": "Name of the environment variable that holds the key. TYPESAFE_API_KEY is never sent to a custom address."
+              },
+              "apiKeyRef": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$",
+                "description": "Name of the key in the host's secret store (HostServices.secrets). Preferred over apiKeyEnv."
+              },
+              "timeoutMs": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 2147483647
+              },
+              "acknowledgeDataEgress": {
+                "type": "boolean",
+                "default": false,
+                "description": "Confirms that memory texts may be sent to this address when it lies outside private networks. Valid only together with acknowledgedHostHash."
+              },
+              "acknowledgedHostHash": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$",
+                "description": "SHA-256 of the lower-case host (with port) the acknowledgement applies to. A different host needs a new acknowledgement."
+              }
+            }
+          },
+          "acknowledgeDataEgress": {
+            "type": "boolean",
+            "default": false,
+            "description": "Confirms that memory texts may be sent to the TypeSafe cloud endpoint for the recall filter, capture splitting and emotion. Valid only together with acknowledgedHostHash."
+          },
+          "acknowledgedHostHash": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "SHA-256 of the lower-case host the top-level acknowledgement applies to."
+          }
+        },
+        "description": "Decision model used by all decision features. Without provider the legacy reminders.decider and reminders.jev.* settings stay in force."
+      },
       "neo": {
         "type": "object",
         "additionalProperties": false,
