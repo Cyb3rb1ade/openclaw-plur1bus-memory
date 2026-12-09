@@ -324,7 +324,7 @@ test("HTTP model writes require a fresh single-use form token", async () => {
   const form = new URLSearchParams({ action: "feature.model", agent: "alice", feature: "merging", model: "anthropic/haiku", via: "fetch" });
   const send = async () => {
     const response = { setHeader() {}, end() {} };
-    await handler({ method: "GET", url: `/plugins/memory-lancedb-namespaced/control?${form}`, headers: { host: "localhost" } }, response);
+    await handler(postForm(form, "localhost"), response); // 7.25.4: state changes are POST only
   };
   await send();
   assert.equal(saved.length, 0);
@@ -334,6 +334,16 @@ test("HTTP model writes require a fresh single-use form token", async () => {
   await send();
   assert.equal(saved.length, 1, "replaying a token must not execute another model write");
 });
+function postForm(form, host = "127.0.0.1:18789") {
+  const body = new URLSearchParams(form).toString();
+  return {
+    method: "POST",
+    url: "/plugins/memory-lancedb-namespaced/control",
+    headers: { host, "content-type": "application/x-www-form-urlencoded", "content-length": String(Buffer.byteLength(body)) },
+    async *[Symbol.asyncIterator]() { yield Buffer.from(body); },
+  };
+}
+
 
 async function render(projection, writable, query = "") {
   const handler = createControlUiHttpHandler({ getProjection: async () => projection, write: writable ? { mode: "all", tokens: writes.createFormTokenStore(), applyAction: async () => ({ ok: true }) } : null });

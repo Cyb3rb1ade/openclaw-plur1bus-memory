@@ -125,12 +125,22 @@ test("dashboard offers restart for a failed runtime and requires write mode and 
   assert.deepEqual(actions, []);
   const params = new URLSearchParams({ action, form_token: token, via: "fetch" });
   const iframe = { setHeader() {}, end() {} };
-  await writable({ method: "GET", url: `/plugins/memory-lancedb-namespaced/control?${params}` }, iframe);
+  await writable(postForm(params), iframe); // 7.25.4: state changes are POST only
   assert.equal(iframe.statusCode, 204);
   assert.match((await request(writable)).body, /Der Modellserver wird neu gestartet\./);
   assert.match((await request(writable, action, token)).location, /\?result=denied_token$/);
   assert.deepEqual(actions, [{ operation: "restart" }]);
 });
+function postForm(form, host = "127.0.0.1:18789") {
+  const body = new URLSearchParams(form).toString();
+  return {
+    method: "POST",
+    url: "/plugins/memory-lancedb-namespaced/control",
+    headers: { host, "content-type": "application/x-www-form-urlencoded", "content-length": String(Buffer.byteLength(body)) },
+    async *[Symbol.asyncIterator]() { yield Buffer.from(body); },
+  };
+}
+
 
 test("CLI flags call the same scoped gateway actions", async () => {
   const rpc = [];
