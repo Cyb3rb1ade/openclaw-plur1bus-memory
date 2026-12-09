@@ -29,6 +29,7 @@
     "docs/audits/",
     "docs/runbooks/",
     "docs/configuration.md",
+    "docs/experience-levels.md",
     "docs/group-speaker-backfill.md",
     "docs/lancedb-maintenance-locking.md",
     "docs/session-key-backfill.md",

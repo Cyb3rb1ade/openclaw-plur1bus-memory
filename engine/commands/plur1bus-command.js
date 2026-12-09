@@ -32,6 +32,7 @@ import { EXPERIENCE_LEVELS, LEVEL_INFO, isPersonTypedTurn } from "../../lib/setu
 import {
   createExperienceSetupMutator,
   detectChatKey,
+  hostMutatorOptions,
   isNewInstallation,
   parseExperienceLevelWord,
   renderExperienceLine,
@@ -685,11 +686,10 @@ export function createPlur1busCommandRunner(ctx) {
         if (typeof host.runtime?.config?.mutateConfigFile !== "function") {
           return { text: t("plur1bus.experience.unavailable", { lang, tone }) };
         }
-        const setupApi = { runtime: host.runtime, logger: host.logger };
         let outcome;
         try {
           const mutate = createExperienceSetupMutator({
-            api: setupApi,
+            ...hostMutatorOptions(host),
             validate: resolveEffectiveConfig,
             onWritten: () => experienceGate?.invalidate(),
             audit: (entry) => {
@@ -714,7 +714,7 @@ export function createPlur1busCommandRunner(ctx) {
             out.push(lang === "de" ? "Ein lokaler Reranker gehört erst ab Genau dazu; es wurde keiner eingerichtet." : "A local reranker belongs to Precise and above; none was set up.");
           } else {
             try {
-              await createRerankerMutator({ api: setupApi })(RERANKER_CHOICES.find((c) => c.id === "local-bge"));
+              await createRerankerMutator(hostMutatorOptions(host))(RERANKER_CHOICES.find((c) => c.id === "local-bge"));
               out.push(lang === "de"
                 ? "Lokaler Reranker eingerichtet. Das Modell wird beim ersten Einsatz einmalig geladen."
                 : "Local reranker set up. The model is downloaded once on first use.");
