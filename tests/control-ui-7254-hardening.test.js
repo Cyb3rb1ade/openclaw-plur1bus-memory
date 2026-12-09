@@ -242,7 +242,10 @@ test("the RPCs route guarded settings and remote baseUrl to operator.admin only"
   assert.equal((await call(CONTROL_UI_ADMIN_ACTION_METHOD, remote)).ok, true);
   assert.deepEqual(calls.map((request) => request.access), ["admin", "admin"]);
 
-  assert.equal((await call(CONTROL_UI_ADMIN_ACTION_METHOD, preset)).ok, true, "the admin tier reaches the writer, which rejects the preset baseUrl itself");
+  assert.equal((await call(CONTROL_UI_ADMIN_ACTION_METHOD, preset)).code, "denied_action", "a preset switch is not an admin-tier request");
+  assert.equal(calls.length, 2);
+  assert.equal((await call(CONTROL_UI_ACTION_METHOD, preset)).ok, true, "it reaches the writer, which refuses the preset baseUrl with denied_value");
+  assert.equal(calls.pop().access, "write");
   assert.equal((await call(CONTROL_UI_ACTION_METHOD, plain)).ok, true);
   assert.equal(calls.at(-1).access, "write");
 });
@@ -292,7 +295,6 @@ test("the HTTP form path refuses admin-tier actions, whichever way they are post
     { action: "setting.set", setting: "obsidianBridge.allowWrite", value: "true" },
     { action: "setting.set", setting: "recall.contextWeighting.groupSafety", value: "false" },
     { action: "reranker.set", choice: "remote", baseUrl: EVIL },
-    { action: "reranker.set", choice: "cohere", base_url: EVIL },
   ];
   for (const fields of cases) {
     const res = response();
@@ -337,4 +339,27 @@ test("a POST from a foreign origin is refused; the sandboxed host frame and same
   assert.equal(await attempt({ origin: "null", "sec-fetch-site": "cross-site" }), 204, "the host embeds the tab in a sandboxed frame without allow-same-origin");
   assert.equal(await attempt({}), 204, "non-browser clients carry no Origin; the single-use token still applies");
   assert.equal(calls.length, 4);
+});
+
+test("the real writer behind the form path refuses a preset baseUrl and reaches no config writer", async () => {
+  const setCalls = [];
+  const tokens = createFormTokenStore();
+  const handler = createControlUiHttpHandler({
+    getProjection: async () => ({ schemaVersion: 2 }),
+    write: {
+      mode: "all",
+      tokens,
+      applyAction: ({ action, form, mode, access }) => applyControlUiWriteAction({
+        action, form, mode, access,
+        deps: { ...keyed, setReranker: async (...args) => { setCalls.push(args); } },
+      }),
+    },
+  });
+  const page = response();
+  await handler({ method: "GET", url: "/plugins/memory-lancedb-namespaced/control", headers: { host: "127.0.0.1:18789" } }, page);
+  const token = /name="form_token" value="([^"]+)"/.exec(String(page.body))[1];
+  const res = response();
+  await handler(post({ action: "reranker.set", choice: "cohere", base_url: EVIL, form_token: token }), res);
+  assert.equal(res.getHeader("location"), "/plugins/memory-lancedb-namespaced/control?result=denied_value");
+  assert.equal(setCalls.length, 0);
 });

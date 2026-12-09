@@ -495,7 +495,26 @@ export function renderModelCombobox(doc, {
   return wrap;
 }
 
-export function renderSettingControl(doc, setting, ctx, { models = [] } = {}) {
+/**
+ * Render one setting. A guarded setting (security-relevant switch) is editable
+ * only with operator.admin; with write access alone it is shown locked, with a
+ * note that says why. `runAction` routes it to plur1bus.control.adminAction.
+ */
+export function renderSettingControl(doc, setting, ctx, opts = {}) {
+  const guarded = setting?.guarded === true;
+  const canEdit = guarded ? ctx.canAdminAll === true : ctx.canWriteAll;
+  const row = renderSettingControlRow(doc, setting, { ...ctx, canWriteAll: canEdit }, opts);
+  if (guarded && !canEdit && ctx.canWriteAll && row && typeof row.appendChild === "function") {
+    row.appendChild(el(doc, "div", {
+      className: "pb-setting-help pb-guarded-note",
+      "data-admin-required": "true",
+      text: ctx.t("guardedNeedsAdmin"),
+    }));
+  }
+  return row;
+}
+
+function renderSettingControlRow(doc, setting, ctx, { models = [] } = {}) {
   const { t, lang, pendingSet, canWriteAll, busyKeys, runAction } = ctx;
   const busyKey = `setting:${setting.id}`;
   const isBusy = busyKeys.has(busyKey);
@@ -1306,7 +1325,7 @@ function renderCaptureInlineControls(doc, ctx) {
 }
 
 function renderRerankerInlineControls(doc, ctx) {
-  const { status, controlUi, state, setState, t, lang, pendingSet, canWriteReranker, busyKeys, runAction } = ctx;
+  const { status, controlUi, state, setState, t, lang, pendingSet, canWriteReranker, canAdminAll, busyKeys, runAction } = ctx;
   const choices = Array.isArray(controlUi?.rerankerChoices) && controlUi.rerankerChoices.length
     ? controlUi.rerankerChoices
     : FALLBACK_RERANKER_CHOICES;
@@ -1329,12 +1348,12 @@ function renderRerankerInlineControls(doc, ctx) {
     className: "pb-input",
     placeholder: "https://rerank.example.com/v1/rerank",
     value: state.rerankerBaseUrl || "",
-    disabled: !canWriteReranker,
+    disabled: !canAdminAll,
     onInput: (e) => setState({ rerankerBaseUrl: e.target.value }, { silent: true }),
   });
   const remoteProtocol = el(doc, "select", {
     className: "pb-select",
-    disabled: !canWriteReranker,
+    disabled: !canAdminAll,
     onChange: (e) => setState({ rerankerProtocol: e.target.value }, { silent: true }),
   }, ["cohere", "jina", "voyage", "tei"].map((p) => el(doc, "option", { value: p, selected: (state.rerankerProtocol || "cohere") === p, text: p })));
   const remoteModel = el(doc, "input", {
@@ -1364,13 +1383,14 @@ function renderRerankerInlineControls(doc, ctx) {
           el(doc, "div", { className: "pb-setting-label", text: locRr.label }),
           el(doc, "div", { className: "pb-setting-help", text: locRr.detail }),
           needsKey ? el(doc, "div", { className: "pb-muted", style: { color: "var(--pb-warn)" }, text: t("rerankerNeedsKey") }) : null,
+          choice.id === "remote" && !canAdminAll ? el(doc, "div", { className: "pb-muted", "data-admin-required": "true", text: t("rerankerRemoteAdminOnly") }) : null,
         ),
         isCurrent
           ? renderBadge(doc, "current", lang)
           : el(doc, "button", {
               type: "button",
               className: "pb-btn pb-btn-sm",
-              disabled: !canWriteReranker || needsKey || busyKeys.has(busyKey),
+              disabled: !canWriteReranker || needsKey || busyKeys.has(busyKey) || (choice.id === "remote" && !canAdminAll),
               text: busyKeys.has(busyKey) ? t("saving") : t("switchBtn"),
               onClick: () => {
                 const payload = { choice: choice.id };
@@ -1390,8 +1410,12 @@ function renderRerankerInlineControls(doc, ctx) {
       ? el(doc, "details", { className: "pb-adv-drawer" },
           el(doc, "summary", { text: t("rerankerCustomEndpoint") }),
           el(doc, "div", { className: "pb-adv-body" },
-            el(doc, "div", { className: "pb-setting-row" }, el(doc, "span", { className: "pb-setting-label", text: t("rerankerBaseUrl") }), remoteUrl),
-            el(doc, "div", { className: "pb-setting-row" }, el(doc, "span", { className: "pb-setting-label", text: t("rerankerProtocol") }), remoteProtocol),
+            canAdminAll
+              ? el(doc, "div", { className: "pb-setting-row" }, el(doc, "span", { className: "pb-setting-label", text: t("rerankerBaseUrl") }), remoteUrl)
+              : el(doc, "div", { className: "pb-setting-help", "data-admin-required": "true", text: t("rerankerRemoteAdminOnly") }),
+            canAdminAll
+              ? el(doc, "div", { className: "pb-setting-row" }, el(doc, "span", { className: "pb-setting-label", text: t("rerankerProtocol") }), remoteProtocol)
+              : null,
             el(doc, "div", { className: "pb-setting-row" }, el(doc, "span", { className: "pb-setting-label", text: t("rerankerModel") }), remoteModel),
           ),
         )

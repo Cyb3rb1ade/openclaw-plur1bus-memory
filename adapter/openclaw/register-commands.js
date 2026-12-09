@@ -48,7 +48,7 @@ import { registerReembeddingRuntime } from "../../lib/setup/reembedding-plugin-r
 import { registerDecisionCli } from "./register-local-decision.js";
 import { registerSelftestRuntime } from "../../lib/setup/selftest-plugin-runtime.js";
 import { registerWorkspacePolicyRuntime } from "../../lib/setup/workspace-policy-plugin-runtime.js";
-import { safeUuid } from "../../lib/sql-safety.js";
+import { appendDestructiveOpLog, safeUuid } from "../../lib/sql-safety.js";
 import { listFeatures, renderFeatureList, renderToggleResult, toggleFeature } from "../../lib/telegram-commands/feature-toggle.js";
 import { parseCorrection, renderCandidateChoice, resolveCandidates, shareFailureCode } from "../../lib/telegram-commands/memory-edit.js";
 import { formatResults as formatMemoryResults, parseMemoryFeedback, parseQuery as parseMemoryQuery, queryMemoryAcrossAccessPools } from "../../lib/telegram-commands/memory-query.js";
@@ -569,12 +569,16 @@ export function registerChatCommands(ctx) {
       rerankerKeyStatus: keyStatus,
       hasReembeddingConfirmation: (migrationId) => confirmations.has(migrationId),
       compactionStatus: () => compaction.status(),
-      applyAction: ({ action, form, mode }) => applyControlUiWriteAction({
+      applyAction: ({ action, form, mode, access }) => applyControlUiWriteAction({
         action,
         form,
         mode,
+        access: access === "admin" ? "admin" : "write",
         deps: {
           logger: host.logger,
+          // Host-wide trail for dashboard writes; dot-directory, so the agent
+          // discovery (which needs a memories table) never lists it.
+          audit: (entry) => appendDestructiveOpLog(baseDbPath, entry),
           confirmations,
           setReranker,
           setFeatureModel,

@@ -10,6 +10,7 @@ import {
   buildCommandPaletteItems,
   CONTROL_UI_ACTION_METHOD,
   CONTROL_UI_ADMIN_ACTION_METHOD,
+  isAdminControlAction,
   isLiveActivityActive,
   mountPlur1busApp,
   normalizeStatusPayload,
@@ -1659,6 +1660,88 @@ describe("Native Control UI SPA views, write gating, RPCs & 2026 UX", () => {
         const btns = container.querySelectorAll("button").filter((b) => reembedBtnLabels.has(b.textContent));
         assert.equal(btns.length, 0, `writeMode="${mode}" must hide re-embedding buttons even when canAdmin=true`);
         assert.equal(container.querySelector('[data-admin-required="true"]'), null);
+      } finally {
+        handle.dispose();
+      }
+    }
+  });
+});
+
+describe("v7.25.4: guarded switches and the custom reranker endpoint need operator.admin", () => {
+  const GUARDED = "recall.contextWeighting.groupSafety";
+  const PLAIN = "recall.supersession.mode";
+
+  it("classifies actions like the server does", () => {
+    const catalog = describeDashboardSettingsCatalog();
+    assert.equal(isAdminControlAction("setting.set", { setting: GUARDED, value: "false" }, catalog), true);
+    assert.equal(isAdminControlAction("setting.set", { setting: PLAIN, value: "on" }, catalog), false);
+    assert.equal(isAdminControlAction("setting.set", { setting: GUARDED }, []), false, "without a catalog the server still decides");
+    assert.equal(isAdminControlAction("reranker.set", { choice: "remote", baseUrl: "https://r.example" }, catalog), true);
+    assert.equal(isAdminControlAction("reranker.set", { choice: "cohere" }, catalog), false);
+    assert.equal(isAdminControlAction("reembedding.plan", {}, catalog), true);
+  });
+
+  const mountFeatures = async ({ canAdmin }) => {
+    const { doc } = createFakeDom();
+    const container = doc.createElement("div");
+    doc.body.appendChild(container);
+    const mock = createMockHost({ canWrite: true, canAdmin, statusPayload: buildRichMockPayload({ writeMode: "all" }) });
+    const handle = mountPlur1busApp(container, { host: mock.host, props: { tab: "features" } });
+    await flushMicrotasks();
+    return { container, mock, handle };
+  };
+
+  it("locks a guarded switch for a write-only session, with a bilingual hint source, and sends no RPC", async () => {
+    const { container, mock, handle } = await mountFeatures({ canAdmin: false });
+    try {
+      const row = container.querySelector(`[data-setting-id="${GUARDED}"]`);
+      assert.ok(row, "guarded row is listed");
+      const toggle = row.querySelector('[role="switch"]');
+      assert.ok(toggle.disabled || toggle.getAttribute("aria-disabled") === "true", "locked without operator.admin");
+      toggle.click();
+      await flushMicrotasks();
+      assert.equal(mock.rpcCalls.some((c) => c.params?.action === "setting.set"), false);
+      assert.ok(row.querySelector('[data-admin-required="true"]'), "the row says why");
+      const plain = container.querySelector(`[data-setting-id="${PLAIN}"]`);
+      assert.ok(plain, "a normal setting stays");
+      assert.equal(plain.querySelector('[data-admin-required="true"]'), null);
+    } finally {
+      handle.dispose();
+    }
+  });
+
+  it("sends a guarded switch through plur1bus.control.adminAction for an admin session", async () => {
+    const { container, mock, handle } = await mountFeatures({ canAdmin: true });
+    try {
+      const row = container.querySelector(`[data-setting-id="${GUARDED}"]`);
+      const toggle = row.querySelector('[role="switch"]');
+      assert.equal(row.querySelector('[data-admin-required="true"]'), null);
+      toggle.click();
+      await flushMicrotasks();
+      const call = mock.rpcCalls.find((c) => c.params?.action === "setting.set");
+      assert.equal(call.method, CONTROL_UI_ADMIN_ACTION_METHOD);
+      assert.deepEqual(call.params.payload, { setting: GUARDED, value: "false" });
+      assert.equal(mock.rpcCalls.some((c) => c.method === CONTROL_UI_ACTION_METHOD && c.params?.action === "setting.set"), false);
+    } finally {
+      handle.dispose();
+    }
+  });
+
+  it("keeps the base URL field and the remote switch for admins only, and says so in German too", async () => {
+    for (const [canAdmin, lang] of [[false, "en"], [false, "de"], [true, "en"]]) {
+      const { doc } = createFakeDom();
+      const container = doc.createElement("div");
+      doc.body.appendChild(container);
+      const mock = createMockHost({ canWrite: true, canAdmin, statusPayload: buildRichMockPayload({ writeMode: "all", language: lang }) });
+      const handle = mountPlur1busApp(container, { host: mock.host, props: { tab: "features" } });
+      try {
+        await flushMicrotasks();
+        const urlInputs = container.querySelectorAll("input").filter((input) => /rerank\.example/.test(input.getAttribute?.("placeholder") || input.placeholder || ""));
+        assert.equal(urlInputs.length, canAdmin ? 1 : 0, `base URL field for canAdmin=${canAdmin}`);
+        const notes = container.querySelectorAll('[data-admin-required="true"]').map((node) => node.textContent);
+        if (!canAdmin) {
+          assert.ok(notes.some((text) => lang === "de" ? /Administratorrechte \(operator\.admin\)/.test(text) : /administrator permissions \(operator\.admin\)/i.test(text)), `hint in ${lang}: ${notes.join("|")}`);
+        }
       } finally {
         handle.dispose();
       }
