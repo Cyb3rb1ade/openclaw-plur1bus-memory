@@ -26,7 +26,7 @@ class RetrievalActionsTests(unittest.TestCase):
             headers = {"X-Hermes-Session-Token": "test-host-token"}
             with patch.object(
                 api, "_active_runtime_view", return_value=view
-            ), patch.object(api._retrieval_executor, "submit") as submit, TestClient(app, client=("127.0.0.1", 50000)) as client:
+            ), patch.object(api.retrieval_ops._retrieval_executor, "submit") as submit, TestClient(app, client=("127.0.0.1", 50000)) as client:
                 url = "/desktop/retrieval"
                 payload = {"kind": "reranker", "target": {"provider": "disabled"}}
                 self.assertEqual(client.post(url + "/preview", json=payload).status_code, 401)
@@ -46,7 +46,7 @@ class RetrievalActionsTests(unittest.TestCase):
                 identifier = committed["job"]
                 self.assertEqual(client.get(url + "/jobs", headers=headers).json()["jobs"][0]["id"], identifier)
                 # The actual action is executed once, then polling is read-only.
-                api._run_retrieval_job(identifier, view)
+                api.retrieval_ops._run_retrieval_job(identifier, view)
                 self.assertEqual(client.get(url + "/jobs/" + identifier, headers=headers).json()["status"], "done")
                 path = home / "plugins/plur1bus/config.json"
                 self.assertEqual(json.loads(path.read_text())["reranker"], {"provider": "disabled"})
@@ -58,11 +58,11 @@ class RetrievalActionsTests(unittest.TestCase):
         api = _load_api()
         view = SimpleNamespace(data_dir=Path("/safe"))
         job = {"status": "queued", "kind": "reranker", "target": {}, "revision": "r"}
-        api._retrieval_jobs["job"] = job
+        api.retrieval_ops._retrieval_jobs["job"] = job
         with patch("plur1bus_hermes.retrieval_admin.context_revision", return_value="r"), patch(
             "plur1bus_hermes.retrieval_admin.save_reranker", side_effect=RuntimeError("secret endpoint and private memory")
         ) as save:
-            api._run_retrieval_job("job", view)
+            api.retrieval_ops._run_retrieval_job("job", view)
             save.assert_called_once()
         self.assertEqual(job["error"], "retrieval_job_failed")
         self.assertNotIn("secret", json.dumps(job))
@@ -81,7 +81,7 @@ class RetrievalActionsTests(unittest.TestCase):
                       "localFilesOnly": True, "maxTokens": 512, "batchSize": 8}
             headers = {"X-Hermes-Session-Token": "test-host-token"}
             with patch.object(api, "_active_runtime_view", return_value=view), \
-                 patch.object(api._retrieval_executor, "submit") as submit, TestClient(app, client=("127.0.0.1", 50000)) as client:
+                 patch.object(api.retrieval_ops._retrieval_executor, "submit") as submit, TestClient(app, client=("127.0.0.1", 50000)) as client:
                 preview = client.post("/desktop/retrieval/preview", json={"kind": "reranker-prepare", "target": target}, headers=headers)
                 self.assertEqual(preview.status_code, 200)
                 self.assertEqual(list(home.iterdir()), [], "preparation review must not download or write")
@@ -90,12 +90,12 @@ class RetrievalActionsTests(unittest.TestCase):
                 self.assertEqual(committed.status_code, 200)
                 identifier = committed.json()["job"]
                 submit.assert_called_once()
-                with patch("plur1bus_hermes.retrieval_admin.context_revision", return_value=api._retrieval_jobs[identifier]["revision"]), \
+                with patch("plur1bus_hermes.retrieval_admin.context_revision", return_value=api.retrieval_ops._retrieval_jobs[identifier]["revision"]), \
                      patch("plur1bus_hermes.retrieval_admin.prepare_reranker", return_value={"prepared": True, "modelProbePassed": True, "activeConfigurationUnchanged": True}) as prepare:
-                    api._run_retrieval_job(identifier, view)
-                self.assertEqual(api._retrieval_jobs[identifier]["status"], "done")
-                self.assertTrue(api._retrieval_jobs[identifier]["result"]["activeConfigurationUnchanged"])
-                self.assertEqual(prepare.call_args.args, (view, target, api._retrieval_jobs[identifier]["revision"]))
+                    api.retrieval_ops._run_retrieval_job(identifier, view)
+                self.assertEqual(api.retrieval_ops._retrieval_jobs[identifier]["status"], "done")
+                self.assertTrue(api.retrieval_ops._retrieval_jobs[identifier]["result"]["activeConfigurationUnchanged"])
+                self.assertEqual(prepare.call_args.args, (view, target, api.retrieval_ops._retrieval_jobs[identifier]["revision"]))
                 self.assertFalse(profile_home.exists(), "prepare must not reinterpret a profile home as a root or create config")
 
     def test_gemma_preparation_and_empty_store_activation_are_distinct_profile_actions(self):
@@ -109,7 +109,7 @@ class RetrievalActionsTests(unittest.TestCase):
                 scope_binding=binding_from_scope("native"), _writer_route=SimpleNamespace(path=home / "data/lancedb/native"))
             headers = {"X-Hermes-Session-Token": "test-host-token"}
             with patch.object(api, "_active_runtime_view", return_value=view), patch.object(
-                api._retrieval_executor, "submit"
+                api.retrieval_ops._retrieval_executor, "submit"
             ), TestClient(app, client=("127.0.0.1", 50000)) as client:
                 url = "/desktop/retrieval"
                 options = client.get(url, headers=headers).json()
@@ -130,7 +130,7 @@ class RetrievalActionsTests(unittest.TestCase):
                     backend.return_value.embed.return_value = [0.1] * 768
                     lease = acquire_runtime_lease(view.data_dir)
                     try:
-                        api._run_retrieval_job(job, view)
+                        api.retrieval_ops._run_retrieval_job(job, view)
                     finally:
                         lease.close()
                     prepare.assert_called_once_with(target)
@@ -147,7 +147,7 @@ class RetrievalActionsTests(unittest.TestCase):
                 }, headers=headers).json()["job"]
                 with patch("plur1bus_hermes.runtime.EmbeddingBackend") as backend:
                     backend.return_value.embed.return_value = [0.1] * 768
-                    api._run_retrieval_job(apply_job, view)
+                    api.retrieval_ops._run_retrieval_job(apply_job, view)
                 self.assertEqual(json.loads(config_path.read_text())["embedding"], target)
                 self.assertFalse(client.get(url + "/jobs/" + apply_job, headers=headers).json()["result"]["memoryMigrationRequired"])
 
@@ -164,7 +164,7 @@ class RetrievalActionsTests(unittest.TestCase):
                 scope_binding=binding_from_scope("default"), _writer_route=SimpleNamespace(path=home / "data/lancedb/default"))
             headers = {"X-Hermes-Session-Token": "test-host-token"}
             with patch.object(api, "_active_runtime_view", return_value=view), patch.object(
-                api._retrieval_executor, "submit"
+                api.retrieval_ops._retrieval_executor, "submit"
             ), TestClient(app, client=("127.0.0.1", 50000)) as client:
                 url = "/desktop/retrieval"
                 result = client.get(url, headers=headers).json()
@@ -183,7 +183,7 @@ class RetrievalActionsTests(unittest.TestCase):
                 }, headers=headers).json()["job"]
                 with patch("plur1bus_hermes.runtime.EmbeddingBackend") as backend:
                     backend.return_value.embed.return_value = [0.1] * 256
-                    api._run_retrieval_job(identifier, view)
+                    api.retrieval_ops._run_retrieval_job(identifier, view)
                     self.assertEqual([call.kwargs for call in backend.return_value.embed.call_args_list],
                                      [{}, {"purpose": "query"}])
                 self.assertEqual(json.loads((home / "plugins/plur1bus/config.json").read_text())["embedding"], target)

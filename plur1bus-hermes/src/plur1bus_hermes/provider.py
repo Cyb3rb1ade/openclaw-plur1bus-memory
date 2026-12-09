@@ -379,7 +379,7 @@ class Plur1busMemoryProvider(MemoryProvider):
         text = str(query).strip()
         if not text:
             return ""
-        key = self._prefetch_key(text, self._session_id)
+        key = self._experience_prefetch_key(text, self._session_id)
         with self._prefetch_lock:
             result = self._prefetch_cache.pop(key, "")
         if result:
@@ -425,7 +425,7 @@ class Plur1busMemoryProvider(MemoryProvider):
         if not text:
             return
         active_session = session_id or self._session_id
-        self._queue_recall(text, active_session, self._prefetch_key(text, active_session))
+        self._queue_recall(text, active_session, self._experience_prefetch_key(text, active_session))
 
     def sync_turn(self, user: str, assistant: str, *, session_id: str = "", **kwargs: Any) -> None:
         """Queue a completed turn and return immediately to Hermes."""
@@ -925,6 +925,11 @@ class Plur1busMemoryProvider(MemoryProvider):
                 os.close(fd)
 
         sync_parent(target)
+
+    def _experience_prefetch_key(self, query, session_id):
+        gate = getattr(self._runtime, "experience", None)
+        level = gate.level() if gate is not None else ""
+        return f"{self._prefetch_key(query, session_id)}:{level}" if level else self._prefetch_key(query, session_id)
 
     @staticmethod
     def _prefetch_key(query: str, session_id: str) -> str:

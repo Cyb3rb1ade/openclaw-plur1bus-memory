@@ -153,6 +153,15 @@ export function createScopedReader(rest, scope, publish) {
 
 const h = React.createElement;
 const scopeKey = () => JSON.stringify([host.state.connectionId.get(), host.state.profile.get()]);
+const retrievalClients = new Map();
+
+function localRetrievalClient(identity) {
+  if (!retrievalClients.has(identity)) {
+    if (retrievalClients.size >= 32) retrievalClients.delete(retrievalClients.keys().next().value);
+    retrievalClients.set(identity, globalThis.crypto.randomUUID().replace(/-/g, ''));
+  }
+  return retrievalClients.get(identity);
+}
 /**
  * Check the mounted route on each operation and use only plugin-owned SDK endpoints.
  * @param {Function} rest Plugin-scoped Hermes SDK REST.
@@ -167,6 +176,7 @@ export function createProfileTransport(rest, runtime, owner, current, identity) 
   const check = () => {
     if (current() !== identity) throw new Error('PLUR1BUS profile changed');
   };
+  let localModelRoute = false;
   return async (path, options = {}) => {
     check();
     const inventory = await runtime.profileRoutes();
@@ -187,6 +197,30 @@ export function createProfileTransport(rest, runtime, owner, current, identity) 
     };
     const verified = result => result?.profileBinding === 1 && result.profile === route.targetProfile;
     const settingsEndpoint = path.split('?')[0] === '/desktop/settings';
+    const retrievalPath = path.split('?')[0];
+    const retrievalEndpoint = retrievalPath === '/desktop/retrieval' || retrievalPath.startsWith('/desktop/retrieval/');
+    const retrievalRpc = async (action, params = {}) => {
+      check();
+      const result = await runtime.requestProfile(route, 'plugin.plur1bus.retrieval.local', {
+        ...params, action, client: localRetrievalClient(identity), expectedProfile: route.targetProfile,
+      }, 10000);
+      check();
+      return result;
+    };
+    if (localSettingsRpc && localModelRoute && retrievalEndpoint && retrievalPath !== '/desktop/retrieval') {
+      const body = options.body || {};
+      if (retrievalPath === '/desktop/retrieval/preview' && options.method === 'POST') {
+        return body.kind === 'activate' ? retrievalRpc('activate', { job: body.job })
+          : retrievalRpc('preview', { kind: body.kind, modelVariant: body.target?.dtype, dimensions: body.target?.dimensions });
+      }
+      if (retrievalPath === '/desktop/retrieval/commit' && options.method === 'POST') {
+        return retrievalRpc('commit', { nonce: body.nonce, confirmation: body.confirmation });
+      }
+      if (!options.method && retrievalPath === '/desktop/retrieval/jobs') return retrievalRpc('jobs');
+      const job = retrievalPath.match(/^\/desktop\/retrieval\/jobs\/([A-Za-z0-9_-]+)$/);
+      if (!options.method && job) return retrievalRpc('job', { job: job[1] });
+      throw new Error('Unsupported PLUR1BUS local retrieval path');
+    }
     if (localSettingsRpc && settingsEndpoint && options.method === 'PUT') {
       const { identifier, value, revision } = options.body || {};
       return settingsRpc({ identifier, value, revision });
@@ -244,6 +278,18 @@ export function createProfileTransport(rest, runtime, owner, current, identity) 
     if (path === '/desktop/capabilities') return capabilities;
     if (capabilities.memoryProviderEnabled !== true) {
       throw unavailable(tr('PLUR1BUS is not the active memory provider in this profile.', 'PLUR1BUS ist in diesem Profil nicht der aktive Memory-Provider.'));
+    }
+    if (localSettingsRpc && retrievalPath === '/desktop/retrieval' && capabilities.hostedReadOnly && !options.method) {
+      try {
+        const result = await retrievalRpc('options');
+        if (verified(result) && result.localModelOnly === true && result.embeddingGemma2?.q8) {
+          localModelRoute = true;
+          return result;
+        }
+      } catch {
+        check();
+      }
+      localModelRoute = false;
     }
     if (localSettingsRpc && settingsEndpoint && capabilities.hostedReadOnly === true && !options.method) {
       const settings = await send(path);
@@ -604,7 +650,9 @@ function FeatureSettings({ rest }) {
       return;
     }
     const latest = await load();
-    if (latest) setNotice(latest.settings?.find(item => item.id === review.identifier)?.value === review.value
+    if (latest && review.identifier === 'experience.level' && result.value?.saved) {
+      setNotice(tr("Experience saved. It applies to the next recall or capture.", "Erlebnisstufe gespeichert. Sie gilt für den nächsten Recall oder Capture."));
+    } else if (latest) setNotice(latest.settings?.find(item => item.id === review.identifier)?.value === review.value
       ? tr("Saved. Restart the Hermes gateway to apply.", "Gespeichert. Hermes-Gateway zum Aktivieren neu starten.")
       : tr("The new value could not be confirmed after reloading.", "Der neue Wert konnte beim Neuladen nicht bestätigt werden."));
   }
@@ -624,11 +672,14 @@ function FeatureSettings({ rest }) {
         onChange: event => setSearch(event.target.value), 'aria-label': tr("Search settings", "Einstellungen suchen") })),
     notice ? h('p', { role: 'status' }, notice) : null,
     ...visibleGroups.map(group =>
-      h('details', { key: group, className: 'pb-setting-group', open: Boolean(normalizedSearch) || group === tr("Storage", "Speicherung") }, h('summary', null, group),
+      h('details', { key: group, className: 'pb-setting-group', open: Boolean(normalizedSearch)
+        || [tr("Storage", "Speicherung"), tr("Experience level", "Erlebnisstufe")].includes(group) }, h('summary', null, group),
       ...visibleSettings.filter(setting => (setting.group || 'Features') === group).map(setting => h('div', { key: setting.id, className: 'pb-setting-row' },
       h('div', null, h('label', { htmlFor: `pb-${setting.id}` }, setting.label || setting.id),
         h('p', { id: `pb-help-${setting.id}`, className: 'pb-setting-help' }, setting.description || tr("Setting for the active profile.", "Einstellung des aktiven Profils."))),
-      typeof setting.value === 'boolean' ? h('div', { className: 'pb-toggle' }, setting.value ? tr("On", "An") : tr("Off", "Aus"),
+      typeof setting.value === 'boolean' ? h('div', { className: 'pb-toggle' },
+        setting.effectiveValue === false && setting.value
+          ? tr("Paused by level", "Durch Stufe pausiert") : setting.value ? tr("On", "An") : tr("Off", "Aus"),
         h('input', { id: `pb-${setting.id}`, type: 'checkbox', role: 'switch', checked: setting.value, disabled: busy || settings.readOnly,
           'aria-describedby': `pb-help-${setting.id}`, onChange: event => { void preview(setting.id, event.target.checked); } })) :
       Number.isInteger(setting.minimum) ? h('div', null, h('output', { htmlFor: `pb-${setting.id}` },
@@ -638,13 +689,15 @@ function FeatureSettings({ rest }) {
         onChange: event => { void preview(setting.id, Number(event.target.value)); } })) :
       h('select', { id: `pb-${setting.id}`, className: 'pb-setting-control', 'aria-describedby': `pb-help-${setting.id}`, disabled: busy || settings.readOnly, value: String(setting.choices.indexOf(setting.value)),
         onChange: event => { void preview(setting.id, setting.choices[Number(event.target.value)]); } },
-      setting.choices.map((value, index) => h('option', { key: index, value: String(index) }, value === '' ? tr("Inherit default", "Standard erben") : setting.choiceLabels?.[value] || String(value)))),
+      setting.choices.map((value, index) => h('option', { key: index, value: String(index) }, setting.choiceLabels?.[value] || (value === '' ? tr("Inherit default", "Standard erben") : String(value))))),
       setting.id === 'capture.mode' && settings.jevCredentials
         ? h(JevKeySettings, { settings })
         : null,
       review?.identifier === setting.id ? h('div', { className: 'pb-review', role: 'region', 'aria-label': tr("Review change", "Änderung prüfen") },
         h('h3', null, tr("Review change", "Änderung prüfen")), h('p', null, `${setting.label || setting.id}: ${review.value === true ? tr("Enable", "Aktivieren") : review.value === false ? tr("Disable", "Deaktivieren") : setting.choiceLabels?.[review.value] || (review.value === '' ? tr("Inherit default", "Standard erben") : String(review.value))}`),
-        h('p', { className: 'pb-intro' }, tr("Applies to this profile. Restart its gateway after saving.", "Gilt für dieses Profil. Nach dem Speichern ist ein Gateway-Neustart erforderlich.")),
+        h('p', { className: 'pb-intro' }, review.identifier === 'experience.level'
+          ? tr("Applies to this profile on the next recall or capture.", "Gilt beim nächsten Recall oder Capture für dieses Profil.")
+          : tr("Applies to this profile. Restart its gateway after saving.", "Gilt für dieses Profil. Nach dem Speichern ist ein Gateway-Neustart erforderlich.")),
         h('button', { disabled: busy, onClick: () => setReview(null) }, tr("Cancel", "Abbrechen")),
         h('button', { disabled: busy, onClick: () => { void save(); } }, tr("Confirm save", "Speichern bestätigen"))) : null)))),
     settings && visibleSettings.length === 0 ? h('p', { role: 'status' }, normalizedSearch ? tr("No matching settings.", "Keine passenden Einstellungen gefunden.") : tr("No settings available.", "Keine Einstellungen verfügbar.")) : null);
@@ -695,7 +748,8 @@ function RetrievalSettings({ rest }) {
     setBusy(false);
     if (result.error) setError(tr("Provider settings unavailable. Update the backend or check the connection.", "Provider-Einstellungen nicht erreichbar. Backend aktualisieren oder Verbindung prüfen."));
     else {
-      setSettings(result.value); setKind('embedding'); edit(result.value.embedding);
+      setSettings(result.value); setKind('embedding');
+      edit(result.value.localModelOnly ? result.value.embeddingGemma2.q8 : result.value.embedding);
       if (result.value.readOnly) return;
       const recent = await request.current?.run('/desktop/retrieval/jobs');
       if (!recent || recent.stale) return;
@@ -736,7 +790,8 @@ function RetrievalSettings({ rest }) {
         if (event.target.value) next[key] = event.target.value; else delete next[key];
         edit(next);
       } }));
-  const providers = settings?.[kind === 'embedding' ? 'embeddingProviders' : 'rerankerProviders'] || [];
+  const providers = settings?.localModelOnly ? ['local-onnx']
+    : settings?.[kind === 'embedding' ? 'embeddingProviders' : 'rerankerProviders'] || [];
   const gemmaPresets = settings?.embeddingGemma2;
   const nativeEmbedding = kind === 'embedding' && target.provider === 'local-onnx';
   const gemma = nativeEmbedding && target.model === 'google/embeddinggemma-2';
@@ -750,21 +805,24 @@ function RetrievalSettings({ rest }) {
   return h('section', null, h('h2', null, tr('Providers & Dimensions', 'Provider & Dimensionen')),
     h('p', null, settings?.readOnly
       ? tr("This connection is read-only. Open the profile as the backend's launch profile to change providers or migrate dimensions.", "Diese Backend-Route erlaubt nur lesenden Zugriff. Für Provider-Wechsel und Dimensionsmigration das Profil als Backend-Startprofil öffnen.")
-      : tr("Change the embedding provider, configure reranking, or re-embed memories with a different dimension for this profile.", "Embedding-Provider wechseln, Reranking konfigurieren oder Erinnerungen in neue Dimensionen umbetten. Gilt ausschließlich für dieses Profil.")),
-    h('button', { disabled: busy, onClick: () => { void load(); } }, settings ? tr("Reload settings", "Einstellungen neu laden") : tr("Open provider settings", "Provider-Einstellungen öffnen")),
+      : settings?.localModelOnly
+        ? tr("Prepare EmbeddingGemma 2 or convert this profile's memories to a new vector size. The model runs locally.", "EmbeddingGemma 2 vorbereiten oder die Erinnerungen dieses Profils auf eine neue Vektorgröße umrechnen. Das Modell läuft lokal.")
+        : tr("Change the embedding provider, configure reranking, or re-embed memories with a different dimension for this profile.", "Embedding-Provider wechseln, Reranking konfigurieren oder Erinnerungen in neue Dimensionen umbetten. Gilt ausschließlich für dieses Profil.")),
+    h('button', { disabled: busy, onClick: () => { void load(); } }, busy && !settings ? tr("Loading…", "Lädt…")
+      : settings ? tr("Reload settings", "Einstellungen neu laden") : tr("Open provider settings", "Provider-Einstellungen öffnen")),
     settings && !settings.readOnly ? h('form', { onSubmit: event => { event.preventDefault(); void preview(); } },
       h('div', { className: 'pb-actions' },
-        h('label', null, tr("Area", "Bereich"), h('select', { value: kind, disabled: busy, onChange: event => {
+        !settings.localModelOnly ? h('label', null, tr("Area", "Bereich"), h('select', { value: kind, disabled: busy, onChange: event => {
           setKind(event.target.value); edit(settings[event.target.value]);
-        } }, h('option', { value: 'embedding' }, tr('Embeddings / Dimensions', 'Embeddings / Dimensionen')), h('option', { value: 'reranker' }, 'Reranking'))),
-        h('label', null, 'Ziel-Provider', h('select', { value: target.provider || '', disabled: busy,
+        } }, h('option', { value: 'embedding' }, tr('Embeddings / Dimensions', 'Embeddings / Dimensionen')), h('option', { value: 'reranker' }, 'Reranking'))) : null,
+        !settings.localModelOnly ? h('label', null, tr('Target provider', 'Ziel-Provider'), h('select', { value: target.provider || '', disabled: busy,
           onChange: event => {
             const provider = event.target.value;
             if (provider === settings[kind].provider) edit({ ...settings[kind] });
             else if (provider === 'local-onnx' && kind === 'embedding' && gemmaPresets?.q8) edit({ ...gemmaPresets.q8 });
             else edit(retrievalDefaults(provider, kind));
-          } }, providers.map(value => h('option', { key: value, value }, value)))),
-        modelOptions ? h('label', null, tr("Local model", "Lokales Modell"), h('select', {
+          } }, providers.map(value => h('option', { key: value, value }, value)))) : null,
+        settings.localModelOnly ? h('strong', null, 'EmbeddingGemma 2') : modelOptions ? h('label', null, tr("Local model", "Lokales Modell"), h('select', {
           value: target.model, disabled: busy, onChange: event => {
             const selected = event.target.value;
             if (selected === settings.embedding.model && settings.embedding.provider === 'local-onnx') {
@@ -778,7 +836,7 @@ function RetrievalSettings({ rest }) {
           : target.provider !== 'disabled' ? textField('model', tr("Target model", "Ziel-Modell"), true) : null,
         kind === 'embedding' ? h('label', null, tr("Target dimensions", "Ziel-Dimensionen"), dimensionsControl) : null),
       target.provider === 'local-onnx' ? h(React.Fragment, null,
-        h('div', { className: 'pb-actions' }, textField('modelDir', tr("Model folder", "Modellordner"), true),
+        h('div', { className: 'pb-actions' }, !settings.localModelOnly ? textField('modelDir', tr("Model folder", "Modellordner"), true) : null,
           gemma && gemmaPresets ? h('label', null, tr("Quantization", "Quantisierung"), h('select', {
             value: target.dtype || 'q8', disabled: busy, onChange: event => {
               const preset = gemmaPresets[event.target.value];

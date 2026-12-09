@@ -7,6 +7,15 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+
+## [7.26.0-hermes.0] — 2026-12-09
+
+- Portiert PLUR1BUS v7.26.0 samt OpenClaw-Quellstand und dokumentiert die Hermes-Abdeckung.
+- Hermes Desktop zeigt Profilübersicht, Gedächtnis-Pipeline, Skill Workshop und die Erlebnisstufen Aware, Accurate, Active und Alive. Die Stufenwahl pro Profil wird zur Laufzeit eingelesen.
+- Auf gemeinsamen lokalen Hermes-Gateways kann das aktive Profil EmbeddingGemma 2 vorbereiten und die Zielgröße von 128, 256, 512 oder 768 Dimensionen für die geprüfte Migration wählen.
+- Automatischer Recall ergänzt optional passende Quellnachbarn, gezielte Suche in Quellunterhaltungen, querybezogene Auszüge und eine begrenzte adaptive Trefferzahl. `memory_expand` öffnet einen Originaleintrag oder seine Quellnachbarn.
+- Angepasste Paket- und UI-Metadaten für die Hermes-Installer. Die Installationsanleitung beschreibt Migration und Aktivierung getrennt.
+
 ## [7.26.0] — 2026-12-10
 
 ### Hinzugefügt

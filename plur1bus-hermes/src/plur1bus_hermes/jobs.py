@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 from .runtime import Plur1busRuntime
 from .feature_profiles import parity_feature_enabled
+from .experience import ExperienceGate
 from .fts_index_maintenance import (
     conversation_indexes_enabled,
     lexical_fts_enabled,
@@ -145,6 +146,7 @@ def run_jobs(
             }
         else:
             domain = runtime._domain
+            experience = getattr(runtime, "experience", None) or ExperienceGate(config, agent_id)
             gate = JobRateGate(state_dir / "job-rate-limits.json")
             results: dict[str, Any] = {}
 
@@ -166,8 +168,10 @@ def run_jobs(
             )
             if mode in {"hourly", "all"}:
                 from .encoding_job import run_encoding
-                results["encoding"] = gate.run(
-                    "encoding", 3_600, lambda: run_encoding(domain, table, **scope_kwargs)
+                results["encoding"] = (
+                    gate.run("encoding", 3_600, lambda: run_encoding(domain, table, **scope_kwargs))
+                    if experience.at_least("active")
+                    else {"skipped": True, "reason": "experience-level"}
                 )
                 if (config.get("obsidianBridge") or {}).get("watch") is True:
                     from .obsidian_sync import watch_obsidian
@@ -185,8 +189,8 @@ def run_jobs(
                 # window far better than a 3 h spacing.
                 results["afterthought"] = (
                     gate.run("afterthought", 1_800, domain.run_afterthought)
-                    if scope_type == "agent-private"
-                    else {"skipped": True, "reason": "agent-private-only"}
+                    if scope_type == "agent-private" and experience.enabled("afterthought")
+                    else {"skipped": True, "reason": "scope-or-experience"}
                 )
                 reminders = scoped_call(domain.due_reminders)
                 results["reminders"] = {"due": len(reminders)}
@@ -199,7 +203,7 @@ def run_jobs(
             if mode in {"daily", "all"}:
                 if callable(getattr(domain, "workspace_review", None)):
                     results["workspaceReview"] = scoped_call(domain.workspace_review)
-                if callable(getattr(domain, "run_episode_narratives", None)):
+                if experience.at_least("active") and callable(getattr(domain, "run_episode_narratives", None)):
                     results["episodeNarratives"] = gate.run(
                         "episode-narratives", 86_400, lambda: scoped_call(domain.run_episode_narratives)
                     )
@@ -213,17 +217,20 @@ def run_jobs(
                 # configured opt-in and returns a clear skipped reason.
                 results["llmMetaReflection"] = (
                     gate.run("llm-meta-reflection", 604_800, domain.run_llm_meta_reflection)
-                    if scope_type == "agent-private" and callable(getattr(domain, "run_llm_meta_reflection", None))
+                    if scope_type == "agent-private" and experience.enabled("metaCognition")
+                    and callable(getattr(domain, "run_llm_meta_reflection", None))
                     else {"skipped": True, "reason": "agent-private-only-or-unavailable"}
                 )
                 results["lightDream"] = (
                     gate.run("light-dream", 86_400, lambda: scoped_call(domain.run_light_dream))
-                    if scope_type in {"agent-private", "user"} and callable(getattr(domain, "run_light_dream", None))
+                    if scope_type in {"agent-private", "user"} and experience.at_least("active")
+                    and callable(getattr(domain, "run_light_dream", None))
                     else {"skipped": True, "reason": "agent-private-only-or-unavailable"}
                 )
                 results["knowledgeProposals"] = (
                     gate.run("knowledge-promotions", 86_400, lambda: scoped_call(domain.propose_knowledge_promotions))
-                    if scope_type == "agent-private" and callable(getattr(domain, "propose_knowledge_promotions", None))
+                    if scope_type == "agent-private" and experience.enabled("schicht15")
+                    and callable(getattr(domain, "propose_knowledge_promotions", None))
                     else {"skipped": True, "reason": "agent-private-only-or-unavailable"}
                 )
                 results["personaSeed"] = (
@@ -243,8 +250,10 @@ def run_jobs(
                     results["gc"] = gate.run(
                         "gc", 86_400, lambda: scoped_call(domain.run_gc, table)
                     )
-                results["dreaming"] = gate.run(
-                    "rem-dream", 604_800, lambda: scoped_call(domain.run_dreaming, table)
+                results["dreaming"] = (
+                    gate.run("rem-dream", 604_800, lambda: scoped_call(domain.run_dreaming, table))
+                    if experience.at_least("active")
+                    else {"skipped": True, "reason": "experience-level"}
                 )
                 results["indexes"] = gate.run(
                     "indexes", 86_400, lambda: scoped_call(domain.rebuild_indexes, table)
@@ -264,7 +273,7 @@ def run_jobs(
                 )
                 # Run after native maintenance, with enough tolerance that a
                 # nightly run finishing late never blocks tomorrow's slot.
-                if parity_feature_enabled(config, "skillWorkshop"):
+                if experience.enabled("skillWorkshop", parity_feature_enabled(config, "skillWorkshop"), promote=False):
                     from .skill_workshop import SkillWorkshop
                     home = config.get("hermesHome")
                     results["skillMiner"] = (

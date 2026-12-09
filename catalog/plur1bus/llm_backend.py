@@ -59,6 +59,7 @@ class InternalLlmBackend:
             if isinstance(default_model, str) and default_model.strip():
                 self.config["model"] = default_model.strip()
         self.agent_id = agent_id
+        self.experience = None
         self.opener = opener
         self.cache = cache
         self._errors = LlmErrorReporter(config, agent_id, data_dir=data_dir, scope_key=scope_key)
@@ -73,6 +74,8 @@ class InternalLlmBackend:
         system: str,
         user: str,
     ) -> dict[str, Any]:
+        if self.experience is not None and not self.experience.allows_model(purpose):
+            raise RuntimeError("internal model purpose is disabled by the experience level")
         try:
             return self._complete_json(purpose, system, user)
         except Exception as error:

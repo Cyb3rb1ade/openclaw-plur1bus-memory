@@ -23,7 +23,9 @@ def register(ctx) -> None:
     ctx.register_memory_provider(Plur1busMemoryProvider())
     if callable(getattr(ctx, "register_rpc", None)):
         from plur1bus_hermes.settings_admin import settings_rpc
+        from plur1bus_hermes.retrieval_operations import local_retrieval_rpc
         ctx.register_rpc("settings", settings_rpc)
+        ctx.register_rpc("retrieval.local", local_retrieval_rpc)
 
 
 __all__ = ["Plur1busMemoryProvider", "Plur1busServiceContainer", "ValidationError", "fingerprint_text", "register", "resolve_inside", "safe_agent_id", "safe_memory_id", "safe_status", "safe_type"]

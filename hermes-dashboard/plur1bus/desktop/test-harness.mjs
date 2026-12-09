@@ -130,6 +130,34 @@ assert.ok(settingsCalls.every(({ path }) => path.startsWith('/desktop/')), 'SDK 
 const remote = { ...compatibleHost, profileRoutes: async () => [{ ...profileRoute, mode: 'remote' }] };
 const remoteTransport = createProfileTransport(compatibilityRest, remote, owner, identityAlpha, identityAlpha());
 assert.equal((await remoteTransport('/desktop/settings')).readOnly, true);
+const localModelCalls = [];
+const localModelHost = {
+  ...compatibleHost,
+  async requestProfile(route, method, params) {
+    assert.equal(method, 'plugin.plur1bus.retrieval.local');
+    assert.equal(params.expectedProfile, route.targetProfile);
+    assert.match(params.client, /^[a-f0-9]{32}$/);
+    localModelCalls.push(params);
+    if (params.action === 'options') return {
+      profile: route.targetProfile, profileBinding: 1, localModelOnly: true,
+      embeddingGemma2: { q8: { model: 'google/embeddinggemma-2' } }, readOnly: false,
+    };
+    return { job: 'reviewed' };
+  },
+};
+const localModel = createProfileTransport(compatibilityRest, localModelHost, owner, identityAlpha, identityAlpha());
+assert.equal((await localModel('/desktop/retrieval')).localModelOnly, true);
+await localModel('/desktop/retrieval/preview', { method: 'POST', body: {
+  kind: 'embedding-prepare', target: { dtype: 'q4', dimensions: 256, baseUrl: 'ignored' },
+} });
+await localModel('/desktop/retrieval/commit', { method: 'POST', body: {
+  nonce: 'one-use', confirmation: 'embedding-prepare',
+} });
+assert.deepEqual(localModelCalls.map(result => result.action), ['options', 'preview', 'commit']);
+assert.equal(localModelCalls[1].dimensions, 256);
+assert.equal(localModelCalls[1].baseUrl, undefined);
+assert.equal(localModelCalls[2].client, localModelCalls[0].client);
+
 assert.deepEqual(profileCalls.map(({ body }) => body.language || body.identifier || 'capability'),
   ['en', 'capability', 'capture.mode'], 'older local backends can use REST reads and the narrower RPC write');
 const folders = {

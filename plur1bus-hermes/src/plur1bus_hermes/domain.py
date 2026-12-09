@@ -26,6 +26,7 @@ from .cognition import (
 from .cognitive_prompt import fresh_dream_echo, style_directive
 from .code_index import query_code_index, rebuild_code_index
 from .feature_profiles import parity_feature_enabled
+from .experience import ExperienceGate
 from .critical import CRITICAL_TYPES, NON_CRITICAL_TYPE, classify_critical, find_covered_chunk_ids, is_confirmed, is_dream_card
 from .critical_review import (
     assign_short_refs,
@@ -200,6 +201,7 @@ class Plur1busDomain:
         preset = emotion_config.get("temperament") if isinstance(emotion_config, Mapping) else None
         self._mood = MoodEngine(self.workspace_dir, preset=preset)
         self._llm_backend = None
+        self.experience = ExperienceGate(self.config, self.agent_id)
         self._lock = threading.RLock()
         # Reactivation is deliberately per session.  A process-wide timestamp
         # leaks one conversation's cadence into another and cannot model a
@@ -211,7 +213,8 @@ class Plur1busDomain:
         value = self.config.get(name)
         if value is False:
             return False
-        return not (isinstance(value, Mapping) and value.get("enabled") is False)
+        current = not (isinstance(value, Mapping) and value.get("enabled") is False)
+        return self.experience.enabled(name, current, promote=False)
 
     @staticmethod
     def _bounded_int(value: Any, default: int, minimum: int, maximum: int) -> int:
@@ -230,7 +233,7 @@ class Plur1busDomain:
 
     def note_context_compression(self, session_id: str, *, scope_key: str) -> None:
         """Remember one host compression signal in bounded RAM, never on disk."""
-        if not parity_feature_enabled(self.config, "conversationReactivationRecall"):
+        if not self.experience.enabled("conversationReactivationRecall", parity_feature_enabled(self.config, "conversationReactivationRecall"), promote=False):
             return
         key = self._session_key(session_id)
         if not key:
@@ -1163,7 +1166,7 @@ class Plur1busDomain:
                                      selector: _ScopeSelector, *,
                                      critical_group_context: list[dict[str, Any]] | None = None) -> None:
         """Classify an inserted memory at most once, including explicit repair."""
-        if is_dream_card(record) or is_dream_card(metadata):
+        if is_dream_card(record) or is_dream_card(metadata) or not self.experience.enabled("criticalPush"):
             return
         state_dir = self._scope_state_dir(selector)
         source_role = str(record.get("sourceRole") or "")
@@ -1600,7 +1603,7 @@ class Plur1busDomain:
     def contradiction_context(self, rows: list[dict[str, Any]], *, acl_bindings: Any = None) -> str:
         """Disclose only pairs whose two cards already passed this recall's gates."""
         config = self.config.get("contradictionDisclosure") or {}
-        if config.get("enabled") is False:
+        if not self.experience.enabled("contradictionDisclosure", config.get("enabled") is not False, promote=False):
             return ""
         selector = self._scope_for_rows(rows, acl_bindings=acl_bindings)
         if selector is None:
@@ -1793,7 +1796,7 @@ class Plur1busDomain:
         lens_ids: set[str] = set()
         lens_deadline: float | None = None
         # The lens adds scoped candidates within the existing recall budget.
-        if include_graph_lens and parity_feature_enabled(self.config, "semanticLens"):
+        if include_graph_lens and self.experience.enabled("semanticLens", parity_feature_enabled(self.config, "semanticLens"), promote=False):
             lens_cfg = self.config.get("semanticLens")
             lens_cfg = lens_cfg if isinstance(lens_cfg, Mapping) else {}
             lens_budget_ms = self._bounded_int(lens_cfg.get("timeoutMs"), 50, 1, 50)
@@ -1808,7 +1811,7 @@ class Plur1busDomain:
         session_key = self._session_key(session_id)
         now = _now_ms()
         trigger = str(reactivation_trigger or "").strip().lower()
-        crr_enabled = include_reactivation and parity_feature_enabled(self.config, "conversationReactivationRecall")
+        crr_enabled = include_reactivation and self.experience.enabled("conversationReactivationRecall", parity_feature_enabled(self.config, "conversationReactivationRecall"), promote=False)
         if session_key:
             session_key = hashlib.sha256(f"{selector.scope_key}:{session_key}".encode()).hexdigest()
         query = str(reactivation_query or "").strip().lower()
@@ -2380,7 +2383,7 @@ class Plur1busDomain:
             # echo, or diary entry may make the next run look completed.
             return {**dream, "complete": False, "reason": "narrative-unavailable"}
         self._append_jsonl(neo_dir / "dream-diary.jsonl", dream)
-        if parity_feature_enabled(self.config, "dreamEcho"):
+        if self.experience.enabled("dreamEcho", parity_feature_enabled(self.config, "dreamEcho"), promote=False):
             # The echo is a short derived summary, not a copy of the diary; it
             # stays in the same physical scope and is read only by the helper.
             self._append_jsonl(neo_dir / "dream-echo.jsonl", {
@@ -3720,7 +3723,8 @@ class Plur1busDomain:
 
     def _analyze_text(self, text: str, *, now: datetime | None = None) -> dict[str, Any]:
         complete = None
-        if self._llm_backend is not None and self._llm_backend.available():
+        if (self._llm_backend is not None and self._llm_backend.available()
+                and self.experience.enabled("emotionT3")):
             complete = self._llm_backend.complete_json
         return analyze_text_tiered(
             text,
@@ -3748,7 +3752,7 @@ class Plur1busDomain:
         persona_config = self.config.get("personaVoice")
         persona_config = persona_config if isinstance(persona_config, Mapping) else {}
         blocks = [style_directive(self._mood.state(), self.config)]
-        if parity_feature_enabled(self.config, "personaVoice") and selector.scope_type == "agent-private":
+        if self.experience.enabled("personaVoice", parity_feature_enabled(self.config, "personaVoice"), promote=False) and selector.scope_type == "agent-private":
             directive = load_persona_directive(
                 self._scope_workspace_dir(selector),
                 max_chars=persona_config.get("maxDirectiveChars"),
@@ -3756,12 +3760,13 @@ class Plur1busDomain:
             )
             if directive:
                 blocks.append(f"<plur1bus-persona-voice>{directive}</plur1bus-persona-voice>")
-        blocks.append(fresh_dream_echo(
-            self._scope_neo_dir(selector) / "dream-echo.jsonl",
-            scope_key=selector.scope_key,
-            enabled_config=self.config,
-            now_ms=_now_ms(),
-        ))
+        if self.experience.enabled("dreamEcho"):
+            blocks.append(fresh_dream_echo(
+                self._scope_neo_dir(selector) / "dream-echo.jsonl",
+                scope_key=selector.scope_key,
+                enabled_config=self.config,
+                now_ms=_now_ms(),
+            ))
         return [block for block in blocks if block]
 
     @serialized_memory_write
@@ -3777,7 +3782,7 @@ class Plur1busDomain:
         acl_bindings = aclBindings if aclBindings is not None else acl_bindings
         scope_key = scopeKey if scopeKey is not None else scope_key
         selector = self._scope_selector(acl_bindings=acl_bindings, scope_key=scope_key)
-        if not parity_feature_enabled(self.config, "personaVoice"):
+        if not self.experience.enabled("personaVoice", parity_feature_enabled(self.config, "personaVoice"), promote=False):
             return {"seeded": False, "reason": "disabled"}
         if selector.scope_type != "agent-private":
             return {"seeded": False, "reason": "private-scope-required"}
@@ -3808,7 +3813,7 @@ class Plur1busDomain:
         acl_bindings = aclBindings if aclBindings is not None else acl_bindings
         scope_key = scopeKey if scopeKey is not None else scope_key
         selector = self._scope_selector(acl_bindings=acl_bindings, scope_key=scope_key)
-        if not parity_feature_enabled(self.config, "personaVoice"):
+        if not self.experience.enabled("personaVoice", parity_feature_enabled(self.config, "personaVoice"), promote=False):
             return {"evolved": False, "reason": "disabled"}
         if selector.scope_type != "agent-private":
             return {"evolved": False, "reason": "private-scope-required"}
@@ -4485,7 +4490,7 @@ class Plur1busDomain:
         scope_key: str | None = None,
     ) -> set[str]:
         """Return a small, scope-bound lens expansion within a hard time budget."""
-        if not parity_feature_enabled(self.config, "semanticLens"):
+        if not self.experience.enabled("semanticLens", parity_feature_enabled(self.config, "semanticLens"), promote=False):
             return set()
         started = time.monotonic()
         lens_cfg = self.config.get("semanticLens")

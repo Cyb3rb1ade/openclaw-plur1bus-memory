@@ -7,6 +7,7 @@ import re
 
 from .feature_models import PURPOSE_FEATURE, configured_routes
 from .feature_profiles import PARITY_DEFAULT_FEATURES, parity_feature_enabled, targeted_recall_arm
+from .experience import FEATURES as EXPERIENCE_FEATURES, LEVELS, experience_row, permitted, selection
 from .generation import _atomic_json, _reject_symlink_components
 from .jev_chunk_decider import credential_status as jev_credential_status
 from .mood import PRESETS as TEMPERAMENT_PRESETS
@@ -31,6 +32,7 @@ BOOLEANS = {
     "recall.neighborExpansion.enabled": True,
 }
 LABELS = {
+    "experience.level": "PLUR1BUS-Erlebnis",
     "dreaming.narrative.diaryFromUserChats": "Light-Träume aus Nutzer-Chats im Traumtagebuch",
     "autoCapture": "Automatisch speichern", "autoRecall": "Automatisch erinnern",
     "merging.enabled": "Ähnliche Erinnerungen zusammenführen", "gc.enabled": "Speicherbereinigung",
@@ -52,6 +54,7 @@ LABELS = {
     "recall.neighborExpansion.enabled": "Benachbarte Nachrichten einbeziehen",
 }
 ENUMS = {
+    "experience.level": ("", *LEVELS),
     "dailyConsolidation.decayMode": ("batch", "rows"),
     "emotion.temperament": ("", *TEMPERAMENT_PRESETS),
     "recall.lexicalArm.mode": ("off", "shadow", "on"),
@@ -62,6 +65,7 @@ INTEGERS = {"recall.candidateTopK": (40, 5, 100), "recall.maxPromptMemories": (1
 LABELS.update({"recall.candidateTopK": "Suchkandidaten vor dem Ranking",
                "recall.maxPromptMemories": "Erinnerungen im Prompt"})
 HELP = {
+    "experience.level": "Aware nutzt die Grundfunktionen. Accurate erlaubt zusätzlich Reranking und Suchverfeinerung. Active ergänzt Hintergrundverarbeitung. Alive erlaubt auch Skill Workshop, Persona und Afterthought. Ausgeschaltete Einzelfunktionen und gesonderte Freigaben gelten weiter.",
     "dreaming.narrative.diaryFromUserChats": "Light-Träume dürfen im isolierten Nutzer-Workspace ein Traumtagebuch schreiben. Gruppen und REM-Träume bleiben ausgeschlossen.",
     "recall.candidateTopK": "5 bis 100 Kandidaten je Suchpfad vor dem Ranking, Standard 40. Mehr Kandidaten können Ranking-Zeit kosten; sie landen nicht automatisch im Prompt.",
     "recall.maxPromptMemories": "Höchstens 5 bis 100 Erinnerungen im Prompt, Standard 12. Mehr Treffer können mehr Kontext-Tokens verbrauchen; das Zeichenbudget begrenzt zusätzlich.",
@@ -100,6 +104,7 @@ MODEL_LABELS = {"*": "Standard für interne Aufgaben", "conversation-insights": 
     "rem-pattern-analysis": "Muster im Hintergrund analysieren", "skillMiner": "Skills ableiten"}
 MODEL_TASKS = sorted(set(PURPOSE_FEATURE.values()) | {"episode-extraction", "persona-voice", "*"})
 EN_LABELS = {
+    "experience.level": "PLUR1BUS experience",
     "dreaming.narrative.diaryFromUserChats": "Dream diary from user chats",
     "autoCapture": "Automatically save", "autoRecall": "Automatically recall",
     "merging.enabled": "Review similar memories for merging", "gc.enabled": "Storage cleanup",
@@ -122,6 +127,7 @@ EN_LABELS = {
     "recall.neighborExpansion.enabled": "Include neighboring messages",
 }
 EN_HELP = {
+    "experience.level": "Aware uses the core features. Accurate adds reranking and query refinement. Active allows background processing. Alive adds Skill Workshop, persona, and afterthought. Individual opt-outs and separate approvals still apply.",
     "dreaming.narrative.diaryFromUserChats": "Light dreams may write a diary in the isolated user workspace. Group chats and REM dreams are excluded.",
     "recall.candidateTopK": "Consider 5 to 100 candidates per search path before ranking. The default is 40. More candidates can increase ranking time.",
     "recall.maxPromptMemories": "Include 5 to 100 memories in the prompt, subject to the character budget. The default is 12.",
@@ -162,16 +168,10 @@ EN_MODEL_LABELS = {
 }
 
 
-def settings_rpc(params, *, session_id=None):
-    """Read or save one profile's settings through Hermes session control."""
+def rpc_profile_view(params):
+    """Require the active provider in the profile already bound by Hermes."""
     from hermes_cli.config import load_config_readonly
 
-    fields = set(params) - {"profile"}
-    if session_id or fields not in (
-        {"expectedProfile"}, {"expectedProfile", "language"},
-        {"expectedProfile", "identifier", "value", "revision"},
-    ):
-        raise ValueError("Invalid PLUR1BUS settings request.")
     view = active_runtime_view()
     # Shared gateways add a profile selector to the RPC envelope. Hermes has
     # already routed it. Assert both names against the server-owned scope.
@@ -181,6 +181,18 @@ def settings_rpc(params, *, session_id=None):
     if (not isinstance(memory, dict) or memory.get("provider") != "plur1bus"
             or memory.get("memory_enabled", True) is not True):
         raise ValueError("PLUR1BUS is not active in this profile.")
+    return view
+
+
+def settings_rpc(params, *, session_id=None):
+    """Read or save one profile's settings through Hermes session control."""
+    fields = set(params) - {"profile"}
+    if session_id or fields not in (
+        {"expectedProfile"}, {"expectedProfile", "language"},
+        {"expectedProfile", "identifier", "value", "revision"},
+    ):
+        raise ValueError("Invalid PLUR1BUS settings request.")
+    view = rpc_profile_view(params)
     access = {"profile": view.profile, "profileBinding": 1, "memoryProviderEnabled": True, "writable": True}
     if fields == {"expectedProfile"}:
         return access
@@ -233,8 +245,9 @@ def public_settings(view, *, language="en"):
     mode = ("ganz" if view.config.get("captureChunking") is False else
             view.config.get("captureChunkingMode") if view.config.get("captureChunkingMode") in {"geteilt", "automatisch"} else "beides")
     settings.append({"id": "capture.mode", "value": mode, "choices": ["ganz", "beides", "geteilt", "automatisch"]})
+    level, level_source = selection(view.config, view.agent_id)
     for key, choices in ENUMS.items():
-        value = _get(view.config, key, choices[0])
+        value = level if key == "experience.level" else _get(view.config, key, choices[0])
         settings.append({"id": key, "value": value if value in choices else choices[0], "choices": list(choices)})
     router = view.config.get("llmRouter") or {}
     for key, (default, minimum, maximum) in INTEGERS.items():
@@ -257,7 +270,9 @@ def public_settings(view, *, language="en"):
         if german else {"balanced": "Balanced", "warm": "Warm", "cool": "Cool", "fiery": "Fiery", "stoic": "Stoic"})
     lexical_labels = ({"off": "Aus", "shadow": "Testlauf", "on": "An"} if german
                       else {"off": "Off", "shadow": "Shadow mode", "on": "On"})
-    choice_labels = {"capture.mode": capture_labels, "dailyConsolidation.decayMode": decay_labels,
+    experience_labels = {"": "Einzeleinstellungen oder Vorgabe" if german else "Individual settings or inherited level",
+                         **{level: level.title() for level in LEVELS}}
+    choice_labels = {"experience.level": experience_labels, "capture.mode": capture_labels, "dailyConsolidation.decayMode": decay_labels,
                      "emotion.temperament": temperament_labels, "recall.lexicalArm.mode": lexical_labels,
                      "recall.adaptiveWidth.mode": lexical_labels}
     for setting in settings:
@@ -269,7 +284,12 @@ def public_settings(view, *, language="en"):
             if german else "Model for this internal task in the active profile. The default inherits the current assignment."
         ))
         setting["choiceLabels"] = choice_labels.get(key, {})
-        if key.startswith("model."):
+        governed = next((name for name, (_, path) in EXPERIENCE_FEATURES.items() if path == key), None)
+        if governed is not None and level:
+            setting["effectiveValue"] = permitted(view.config, view.agent_id, governed, setting["value"], promote=False)
+        if key == "experience.level":
+            setting["group"] = "Erlebnisstufe" if german else "Experience level"
+        elif key.startswith("model."):
             setting["group"] = "Aufgabenmodelle" if german else "Task models"
         elif key in {"capture.mode", "autoCapture", "merging.enabled", "gc.enabled", "dailyConsolidation.decayMode"}:
             setting["group"] = "Speicherung" if german else "Storage"
@@ -280,6 +300,7 @@ def public_settings(view, *, language="en"):
     return {"agentId": view.agent_id, "profile": view.profile,
             "jevCredentials": jev_credential_status(view.config, hermes_home=view.hermes_home),
             "revision": context_revision(view), "settings": settings,
+            "experience": {"level": level, "source": level_source},
             "activation": "unknown", "restartRequiredAfterSave": True,
             "notice": "Saved profile configuration. Running gateway activation is not inferred from this view."}
 
@@ -322,6 +343,16 @@ def save_setting(view, identifier, value, revision):
             scoped["captureChunking"] = value != "ganz"
             if value != "ganz":
                 scoped["captureChunkingMode"] = value
+        elif identifier == "experience.level":
+            section = scoped.setdefault("experience", {})
+            if not isinstance(section, dict) or not isinstance(section.get("agents", {}), dict):
+                raise ValidationError("invalid experience settings")
+            rows = section.setdefault("agents", {})
+            row = experience_row(view.agent_id)
+            if value:
+                rows[row] = value
+            else:
+                rows.pop(row, None)
         elif identifier.startswith("model."):
             # Sparse overrides keep inherited routes/credential rotation live.
             _put(scoped, ["llmRouter", "agentModels", view.agent_id, identifier[6:]], value)
@@ -335,4 +366,4 @@ def save_setting(view, identifier, value, revision):
             if not backup.exists():
                 _atomic_json(backup, original)
         _atomic_json(path, updated)
-        return {"saved": True, "restartRequired": True, "activation": "unverified"}
+        return {"saved": True, "restartRequired": identifier != "experience.level", "activation": "unverified"}

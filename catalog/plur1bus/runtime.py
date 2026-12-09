@@ -30,6 +30,7 @@ from .cache import EmbeddingCache
 from .embedding_text import RAW, configured_text_mode, prepare_embedding_query, prepare_embedding_text
 from . import lexical_arm
 from .chunking import capture_options, capture_rows
+from .experience import ExperienceGate
 from .credentials import profile_secret
 from .domain import Plur1busDomain
 from .feature_profiles import parity_feature_enabled
@@ -696,6 +697,7 @@ class Plur1busRuntime:
         self.data_dir = data_dir
         self.config = config
         self.agent_id = safe_agent_id(agent_id)
+        self.experience = ExperienceGate(config, self.agent_id)
         self.request_scope = normalize_scope_context(scope)
         if scope is None and config.get("scopeType"):
             self.request_scope["scopeType"] = config["scopeType"]
@@ -794,6 +796,8 @@ class Plur1busRuntime:
             config, self.agent_id, cache=self._llm_cache,
             data_dir=data_dir, scope_key=self.scope_key,
         )
+        self._domain.experience = self.experience
+        self._internal_llm.experience = self.experience
         self._domain.set_llm_backend(self._internal_llm)
         # Restore-safe epistemic cutoff, created on the first upgrade before
         # the first write (upstream 7.4.0 contract). A broken cutoff fails
@@ -839,9 +843,15 @@ class Plur1busRuntime:
             {"user": user, "assistant": assistant, "sessionId": session_id, "importance": importance,
              "validFrom": valid_from, "validUntil": valid_until, "expiresAt": expires_at, "ttl": ttl,
              "captureId": capture_id, "capturedAt": captured_at,
-             "chunkingPlan": capture_options(self.config)},
+             "chunkingPlan": self._capture_options()},
             attempts=0,
         )
+
+    def _capture_options(self):
+        options = capture_options(self.config)
+        if not self.experience.at_least("accurate"):
+            options.pop("automatic", None)
+        return options
 
     def _submit_capture(self, payload: dict[str, Any], attempts: int, *, from_retry: bool = False) -> None:
         try:
@@ -1536,7 +1546,7 @@ class Plur1busRuntime:
         refinement_enabled = refinement is not False and not (
             isinstance(refinement, dict) and refinement.get("enabled") is False
         )
-        if poor_first_pass and refinement_enabled and not use_fallback:
+        if poor_first_pass and self.experience.enabled("queryRefinement", refinement_enabled, promote=False) and not use_fallback:
             refined_query = (shorten_automatic_query(refine_query(
                 semantic_query if identities.active else embedding_query)) if automatic
                              else self._refine_query(semantic_query, refinement))
@@ -1603,7 +1613,8 @@ class Plur1busRuntime:
                 LOGGER.debug("lexical arm timed out")
             except Exception as error:
                 LOGGER.debug("lexical arm unavailable (%s)", type(error).__name__)
-        if automatic and not use_fallback and bounded_reranker:
+        rerank_allowed = self.experience.enabled("reranker")
+        if automatic and not use_fallback and bounded_reranker and rerank_allowed:
             def search_scope(namespace, session, count):
                 source = session.replace("'", "''")
                 return search_namespaces(
@@ -1621,7 +1632,7 @@ class Plur1busRuntime:
                     rows = reserve_scope_slots(rows, scope_candidates)
                 else:
                     rows.extend(scope_candidates)
-        if not use_fallback:
+        if not use_fallback and rerank_allowed:
             if bounded_reranker and not lexical_applied:
                 rows = self._reranker.rerank(semantic_query, rows, candidate_limit=min(rerank_limit, 100),
                                              minimum=adaptive_limit)
@@ -2382,7 +2393,8 @@ class Plur1busRuntime:
         ).limit(5).to_list()
         if not rows:
             return None
-        rows = self._reranker.rerank(str(prepared["text"]), rows)
+        if self.experience.enabled("reranker"):
+            rows = self._reranker.rerank(str(prepared["text"]), rows)
         best = rows[0]
         distance = best.get("_distance")
         if distance is not None and float(distance) > 0.4:
@@ -2392,7 +2404,7 @@ class Plur1busRuntime:
     def create_merge_proposal(self, incoming_text: str, session_id: str, *, valid_from: Any = None,
                               valid_until: Any = None) -> dict[str, Any] | None:
         """Create (never apply) a scope-bound merge proposal."""
-        if not parity_feature_enabled(self.config, "merging"):
+        if not self.experience.enabled("merging", parity_feature_enabled(self.config, "merging"), promote=False):
             return None
         text = incoming_text.strip()
         if not text:
@@ -2493,7 +2505,7 @@ class Plur1busRuntime:
             capture_id, default_at = mint_capture_identity()
             captured_at = captured_at or default_at
         payload = capture_payload if capture_payload is not None else {}
-        options = payload.setdefault("chunkingPlan", capture_options(self.config))
+        options = payload.setdefault("chunkingPlan", self._capture_options())
         planned = []
         for role, text in (("user", user), ("assistant", assistant)):
             role_options = options
@@ -2502,7 +2514,7 @@ class Plur1busRuntime:
                 from .jev_chunk_decider import decide_storage
                 decisions = payload.setdefault("chunkingDecisions", {})
                 if role not in decisions:
-                    decisions[role] = decide_storage(text, self.config) if len(plan_chunks(text)) > 1 else "whole"
+                    decisions[role] = decide_storage(text, self.config) if self.experience.at_least("accurate") and len(plan_chunks(text)) > 1 else "whole"
                 decision = decisions[role]
                 if decision not in {"whole", "parts", "both"}:
                     raise ValueError("invalid persisted chunking decision")
@@ -2648,7 +2660,8 @@ class Plur1busRuntime:
                     return record_id
         embedding_text, embedding_mode = prepare_embedding_text(content, self._embedding_text_mode)
         vector = self._embedding.embed(embedding_text)
-        if record_id is None and merged_from is None and importance is None and not chunk_group_id:
+        if (record_id is None and merged_from is None and importance is None and not chunk_group_id
+                and self.experience.enabled("merging")):
             from .automatic_merge import try_store_merge
             replacement = try_store_merge(self, {
                 "content": content, "sessionId": session_id, "sourceRole": source_role,
