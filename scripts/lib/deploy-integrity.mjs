@@ -433,6 +433,7 @@ export const DEPLOY_FILES = [
   "lib/decision/config.js",
   "lib/decision/describe.js",
   "lib/decision/endpoint-policy.js",
+  "lib/decision/jev-endpoint.js",
   "lib/decision/route.js",
   "lib/decision/settings.js",
   "lib/decision/url-policy.js",

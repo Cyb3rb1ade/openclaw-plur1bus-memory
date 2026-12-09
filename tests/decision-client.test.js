@@ -223,3 +223,39 @@ test("invalid requests and the off route never reach the network", async () => {
   assert.equal((await live.ask({ use: "recallFilter", questions: QUESTIONS, state: "x".repeat(60_001) })).fallback, "invalid-request");
   assert.equal((await live.ask({ use: "nope", questions: QUESTIONS, state: "s" })).fallback, "unknown-use");
 });
+
+const structure = { structure: { type: "choice", instructions: "x", criteria: { coherent: "a", independent: "b" } } };
+
+test("a use with its own block keeps asking TypeSafe with that credential, unacknowledged, until decisionModel is set", async () => {
+  const calls = [];
+  const fetchers = { hostFetch: async (url, init) => { calls.push([url, init]); return Response.json({ answers: { structure: { choice: "coherent", confidence: 1 } } }); } };
+  const cfg = { captureChunkingJev: { apiKey: "chunk-key", model: "chunk-model", timeoutMs: 4321 }, reminders: { decider: "jev", jev: { baseUrl: "http://10.0.0.5:9" } } };
+  const client = createDecisionClient({ cfg, env: {}, fetchers });
+  const peek = client.peek("chunking");
+  assert.deepEqual([peek.route, peek.available, peek.timeoutMs], ["typesafe", true, 4321]);
+  const result = await client.ask({ use: "chunking", questions: structure, state: "text" });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.answers, { structure: { choice: "coherent", confidence: 1 } }, "raw answers, no probabilities needed");
+  assert.equal(calls[0][1].headers.Authorization, "Bearer chunk-key");
+  assert.equal(JSON.parse(calls[0][1].body).model, "chunk-model");
+  const explicit = createDecisionClient({ cfg: { ...cfg, decisionModel: { provider: "jev" } }, env: {}, fetchers });
+  assert.equal(explicit.peek("chunking").reason, "egress-blocked");
+  assert.equal(createDecisionClient({ cfg: {}, env: {}, fetchers }).peek("chunking").reason, "no-credential");
+});
+
+test("reminders read the legacy model and timeout on the TypeSafe route; decisionModel ignores them", () => {
+  const cfg = { reminders: { jev: { apiKey: "r-key", model: "r-model", timeoutMs: 9000 } } };
+  const fetchers = { hostFetch: never };
+  assert.equal(createDecisionClient({ cfg, env: {}, fetchers }).peek("reminder").timeoutMs, 9000);
+  assert.equal(createDecisionClient({ cfg: { ...cfg, decisionModel: { provider: "auto" } }, env: {}, fetchers }).peek("reminder").timeoutMs, 3000);
+});
+
+test("emotion refuses the local route with a reason; reminders never open a breaker", async () => {
+  const local = createDecisionClient({ cfg: { decisionModel: { provider: "local" } }, env: {}, localHandle: { ready: true }, fetchers: { hostFetch: never } });
+  assert.equal(local.peek("emotion").reason, "unsupported-use");
+  const client = createDecisionClient({ cfg: { reminders: { jev: { apiKey: "k" } } }, env: {}, clock: clock(),
+    fetchers: { hostFetch: async () => new Response("no", { status: 500 }) } });
+  for (let i = 0; i < 5; i++) assert.equal((await client.ask({ use: "reminder", questions: QUESTIONS, state: "s" })).fallback, "http");
+  assert.equal(client.peek("reminder").available, true);
+  assert.equal(client.stats()["typesafe:reminder"].calls, 5);
+});

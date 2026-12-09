@@ -124,7 +124,10 @@ test("admin requests are refused when they are malformed, unsafe or unreachable"
 });
 
 test("TypeSafe egress is acknowledged for its own host", async () => {
-  const { controller, writer, draft } = makeController({ reminders: { decider: "typesafe" } }, { env: { TYPESAFE_API_KEY: "ts-key" } });
+  // Without an explicit decisionModel the existing TypeSafe uses keep running unacknowledged.
+  const legacy = makeController({ reminders: { decider: "typesafe" } }, { env: { TYPESAFE_API_KEY: "ts-key" } });
+  assert.equal(legacy.controller.snapshot().decision.uses.chunking.available, true);
+  const { controller, writer, draft } = makeController({ decisionModel: { provider: "jev" } }, { env: { TYPESAFE_API_KEY: "ts-key" } });
   assert.equal(controller.snapshot().decision.uses.chunking.reason, "egress-blocked");
   assert.equal((await controller.applyAdmin({ operation: "acknowledge-egress", target: "typesafe" }, writer)).ok, true);
   assert.equal(draft.config.decisionModel.acknowledgedHostHash, decisionHostHash("api.typesafe.ai"));
