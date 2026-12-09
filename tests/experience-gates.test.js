@@ -71,7 +71,7 @@ test("jobs: a level below the job's level skips with experience-level, without w
   const cfg = { dailyConsolidation: { enabled: true } };
   const run = createInternalJobBodies({ cfg, formatJsonCommandResult: (v) => JSON.stringify(v), experienceGate: gateFor({ experience: { level: "accurate" } }) });
   const probe = jobCtxFor("main");
-  const reply = await run("consolidate-daily", probe.ctx);
+  const reply = await run("emotion-refine", probe.ctx);
   assert.deepEqual(probe.skips, ["experience-level"]);
   assert.match(reply, /experience-level/);
   const afterthought = jobCtxFor("main", true);
@@ -89,10 +89,25 @@ test("jobs: without a level the job body runs its own checks", async () => {
 
 test("jobs: the level is per agent and embedding-drain is never gated", async () => {
   const gate = gateFor({ experience: { level: "alive", agents: { quiet: "aware" } } });
-  assert.equal(gate.job("quiet", "consolidate-daily"), false);
+  assert.equal(gate.job("quiet", "emotion-refine"), false);
+  assert.equal(gate.job("quiet", "consolidate-daily"), true, "Neo maintenance is level independent");
   assert.equal(gate.job("quiet", "embedding-drain"), true);
   assert.equal(gate.job("quiet", "gc-run"), true);
   assert.equal(gate.job("other", "consolidate-daily"), true);
+});
+
+test("jobs: consolidate-daily is not skipped for aware or accurate; only its LLM parts follow the level", async () => {
+  for (const level of ["aware", "accurate"]) {
+    const cfg = { dailyConsolidation: { enabled: false } };
+    const probe = jobCtxFor("main");
+    const gate = gateFor({ experience: { level } });
+    await createInternalJobBodies({ cfg, formatJsonCommandResult: String, experienceGate: gate })("consolidate-daily", probe.ctx);
+    assert.deepEqual(probe.skips, ["dailyConsolidation_disabled"], level);
+    assert.equal(gate.enabled("main", "dailyConsolidation", true), false, level);
+    assert.equal(gate.enabled("main", "merging", true), false, level);
+  }
+  const active = gateFor({ experience: { level: "active" } });
+  assert.equal(active.enabled("main", "dailyConsolidation", true) && active.enabled("main", "merging", true), true);
 });
 
 test("afterthought: observation stops for an agent whose level lacks it", async () => {

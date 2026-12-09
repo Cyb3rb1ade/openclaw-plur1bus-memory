@@ -82,7 +82,8 @@ test("decision uses and jobs follow the level", () => {
   assert.equal(decisionUseEnabled({ experience: { level: "accurate" } }, "a", "jevRecallFilter"), true);
   assert.equal(decisionUseEnabled({ experience: { level: "accurate" } }, "a", "jevEmotion"), false);
   assert.equal(decisionUseEnabled({}, "a", "jevEmotion"), true);
-  assert.equal(jobAllowed(aware, "a", "consolidate-daily"), false);
+  assert.equal(jobAllowed(aware, "a", "consolidate-daily"), true, "maintenance job runs on every level");
+  assert.equal(jobAllowed(aware, "a", "emotion-refine"), false);
   assert.equal(jobAllowed(aware, "a", "embedding-drain"), true);
   assert.equal(jobAllowed(aware, "a", "gc-run"), true);
   assert.equal(jobAllowed({ experience: { level: "active" } }, "a", "afterthought"), false);

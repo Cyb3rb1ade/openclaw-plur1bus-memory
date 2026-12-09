@@ -142,6 +142,10 @@ export function createInternalJobBodies(ctx) {
           return jobCtx.skip("dailyConsolidation_disabled", formatJsonCommandResult({ job: "consolidate-daily", skipped: true, reason: "dailyConsolidation_disabled" }));
         }
         const sessionRuntime = commandCtx?.runtimeContext?.llm;
+        // Stufe: die Wartung laeuft immer; nur die LLM-Verdichtung folgt der Stufe des Agenten.
+        const dailyLlmAllowed = !experienceGate
+          || (experienceGate.enabled(internalAgent, "dailyConsolidation", true)
+            && experienceGate.enabled(internalAgent, "merging", true));
         const dailyRuns = [];
         const dailyStoreDirs = new Set();
         for (const dailyPartition of buildRemPartitions(memoryCtx)) {
@@ -166,13 +170,13 @@ export function createInternalJobBodies(ctx) {
                 dynamicsDecayMode: dcCfg.decayMode === "rows" ? "rows" : "batch",
                 workspaceDir: dailyWorkspaceDir,
                 workspaceKey: dailyPartition.workspaceIdentity || dailyPartition.ownerUserId || dailyPartition.agentId,
-                compactionLlmCfg: mergingEnabled ? withLlmCallContext(
+                compactionLlmCfg: mergingEnabled && dailyLlmAllowed ? withLlmCallContext(
                   memoryCompactionLlmCfg,
                   internalAgent,
                   "memory-compaction",
                   { runtimeLlm: sessionRuntime },
                 ) : null,
-                conflictLlmCfg: mergingEnabled ? withLlmCallContext(
+                conflictLlmCfg: mergingEnabled && dailyLlmAllowed ? withLlmCallContext(
                   conflictResolutionLlmCfg,
                   internalAgent,
                   "conflict-resolution",
