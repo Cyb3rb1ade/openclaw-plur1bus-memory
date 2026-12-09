@@ -25,8 +25,25 @@ test('private context requires bound run, agent, ownership, expiry and canonical
  for(const patch of [{runId:'wrong'},{agentId:'heisenberg'},{now:now+20000},{file:join(workspace,'forged.json')}]) assert.equal(readSpeechContext({...opts,...patch}),null);
  chmodSync(file,0o644);assert.equal(readSpeechContext(opts),null);
 });
-test('cap includes Unicode ellipsis and planner failure preserves exact canonical words',async()=>{
- const {planTelegramSpeech}=await load();const result=await planTelegramSpeech({agentId:'main',versions:[{id:'de',text:'🐈 '.repeat(2000)}]},{config:config('active'),planner:async()=>({ok:false,reason:'timeout'})});const v=result.versions[0];assert.ok([...v.text].length<=2000);assert.ok(v.text.endsWith('…'));assert.equal(v.speech,v.text);
+test('long speech bypasses Regie while a short companion still qualifies',async()=>{
+ const {planTelegramSpeech}=await load();
+ const long='ä🐈'.repeat(4750);
+ let calls=0;
+ const planner=async({versions})=>{
+  calls++;
+  assert.deepEqual(versions,[{id:'pl',text:'Dziękuję.'}]);
+  return {ok:false,reason:'timeout'};
+ };
+ const input={agentId:'main',versions:[{id:'de',text:long}]};
+ for (const mode of ['active','shadow']) {
+  const [v]=(await planTelegramSpeech(input,{config:config(mode),planner})).versions;
+  assert.equal(v.text.length,long.length);
+  assert.equal(v.speech,long);
+  assert.deepEqual(v.proposed,[]);
+ }
+ assert.equal(calls,0);
+ await planTelegramSpeech({...input,versions:[...input.versions,{id:'pl',text:'Dziękuję.'}]},{config:config('active'),planner});
+ assert.equal(calls,1);
 });
 
 test('real planner uses one combined request and selected key only; timeout degrades to canonical',async()=>{

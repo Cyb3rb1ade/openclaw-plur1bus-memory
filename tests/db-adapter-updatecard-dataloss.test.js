@@ -86,3 +86,29 @@ describe("db-adapter updateCard — BigInt aus LanceDB", () => {
     assert.strictEqual(superseded.values.status, "superseded");
   });
 });
+
+it("preserves group attribution on a corrected card and embeds the corrected body with its header", async () => {
+  const existing = {
+    ...EXISTING, origin: "group", sourceMessageRole: "user", speakerId: "42", speakerName: "Ada",
+    speakerKind: "human", groupTitle: "Build team", threadId: "7", replyToId: "1",
+    embeddingTextMode: "clean-v2-group-nospeaker", text: "Ada in „Build team“: Original fact",
+  };
+  let added, embedded;
+  const adapter = createDbAdapter({
+    basePath: "/unused/plur1bus-updatecard-group",
+    embedder: { embed: async (text) => { embedded = text; return [0, 1]; } },
+    getTable: async () => ({
+      query: () => ({ where: () => ({ limit: () => ({ toArray: async () => [existing] }) }) }),
+      add: async (rows) => { [added] = rows; },
+      update: async () => {},
+    }),
+  });
+  assert.equal((await adapter.updateCard("main", existing.id, "Ada in „Build team“: User: Corrected fact\nMore detail")).ok, true);
+  assert.equal(added.text, "Ada in „Build team“: User: Corrected fact\nMore detail");
+  assert.equal(added.summary, "Ada in „Build team“: User: Corrected fact");
+  assert.equal(added.embeddingTextMode, "clean-v2-group-nospeaker");
+  assert.equal(embedded, "Ada in „Build team“: Corrected fact\nMore detail");
+  for (const field of ["speakerId", "speakerName", "speakerKind", "groupTitle", "threadId", "replyToId"]) {
+    assert.equal(added[field], existing[field]);
+  }
+});

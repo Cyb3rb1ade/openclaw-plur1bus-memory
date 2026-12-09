@@ -81,31 +81,53 @@ export function patchPromptHelperSource(source) {
   return patchExactGroup(source, [[helperOriginal, helperForwarded]], ['async function resolvePromptBuildHookResult(params) {'], 'prompt_helper');
 }
 
-/** Preflight every supported host target before optionally applying atomic per-file patches.
+/** Preflight every host target before optionally applying atomic per-file patches.
  * @param {string} directory Host dist directory.
- * @param {boolean} apply Explicit write mode; false reports the complete dry-run mapping.
+ * @param {boolean} apply Explicit write mode.
+ * @param {Record<string,string>} [expectedTargets] Selected paths and their preflight digests for a guarded deployment.
+ * @param {boolean} [inspect] Report unsupported shapes for deployment review.
  * @returns {{file:string,files:string[],targets:object[],changed:boolean,applied:boolean}} Legacy exec file plus every affected bundle.
  */
-export function patchExecContextDirectory(directory,apply=false) {
+export function patchExecContextDirectory(directory, apply = false, expectedTargets, inspect = false) {
   const root = realpathSync(directory);
   const names = readdirSync(root);
+  if (inspect && apply) throw new Error('invalid_inspection_mode');
+  if (expectedTargets !== undefined && (!expectedTargets || typeof expectedTargets !== 'object' || Array.isArray(expectedTargets))) {
+    throw new Error('invalid_expected_targets');
+  }
   const specifications = [
     [/^bash-tools-.*\.mjs$/, 'hookRunner.runResolveExecEnv(', patchExecContextSource],
     [/^builtin-openclaw-.*\.mjs$/, 'prepareEmbeddedAttemptPromptAssembly', patchNativePromptSource],
     [/^context-engine-maintenance-.*\.mjs$/, 'resolvePromptBuildHookResult', patchPromptHelperSource],
   ];
   const targets = specifications.map(([pattern, marker, patch]) => {
-    const matches = names.filter(name => pattern.test(name)).map(name => {
+    const candidates = names.filter(name => pattern.test(name)).map(name => {
       const file = resolveInside(root, name);
       if (!statSync(file).isFile()) throw new Error('unsafe_patch_target');
-      return { file, source: readFileSync(file, 'utf8') };
-    }).filter(({source}) => source.includes(marker));
-    if (matches.length !== 1) throw new Error('unsupported_or_ambiguous_bundle');
-    const {file,source} = matches[0];
-    return { file, source, next: patch(source) };
+      const bytes = readFileSync(file);
+      return { file, bytes, source: bytes.toString('utf8') };
+    });
+    const matches = candidates.filter(({source}) => source.includes(marker));
+    const target = matches.length === 1 ? matches[0] : candidates.length === 1 ? candidates[0] : null;
+    if (!target) throw new Error('unsupported_or_ambiguous_bundle');
+    const { file, bytes, source } = target;
+    if (expectedTargets && !Object.hasOwn(expectedTargets, file)) return { ...target, next: source };
+    try {
+      if (!source.includes(marker) || !bytes.equals(Buffer.from(source))) throw new Error('unsupported_host_bundle');
+      return { ...target, next: patch(source) };
+    } catch (error) {
+      if (!inspect) throw error;
+      return { ...target, next: source, unsupported: true };
+    }
   });
+  const digest = source => createHash('sha256').update(source).digest('hex');
+  const selected = expectedTargets ? targets.filter(({file}) => Object.hasOwn(expectedTargets,file)) : targets;
+  if (expectedTargets && (selected.length !== Object.keys(expectedTargets).length ||
+      selected.some(({ file, bytes }) => digest(bytes) !== expectedTargets[file]))) {
+    throw new Error('host_bundle_changed_since_preflight');
+  }
   // All shape validation above completes before the first write. Each rename is atomic.
-  if (apply) for (const { file, source, next } of targets) {
+  if (apply) for (const { file, source, next } of selected) {
     if (source === next) continue;
     const temporary = resolveInside(root, file) + `.speech-context-${process.pid}.tmp`;
     let created = false;
@@ -117,11 +139,17 @@ export function patchExecContextDirectory(directory,apply=false) {
       if (created && existsSync(temporary)) unlinkSync(temporary);
     }
   }
-  const digest = source => createHash('sha256').update(source).digest('hex');
-  return { file: targets[0].file, files: targets.map(target => target.file), targets: targets.map(({file,source,next}) => ({file,changed:source!==next,originalSha256:digest(source),patchedSha256:digest(next)})), changed: targets.some(({source,next}) => source!==next), applied: apply };
+  return { file: targets[0].file, files: targets.map(target => target.file), targets: targets.map(({ file, bytes, source, next, unsupported }) => ({
+    file, changed: source !== next, originalSha256: digest(bytes), patchedSha256: digest(source === next ? bytes : next),
+    ...(unsupported && { unsupported }),
+  })), changed: targets.some(({source,next}) => source!==next), applied: apply };
 }
 
 if (process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).href) {
-  try { console.log(JSON.stringify(patchExecContextDirectory(process.argv[2]||'/usr/lib/node_modules/openclaw/dist',process.argv.includes('--apply')))); }
+  try {
+    const expectedIndex = process.argv.indexOf('--expected-targets', 3);
+    const expectedTargets = expectedIndex === -1 ? undefined : JSON.parse(process.argv[expectedIndex+1]);
+    console.log(JSON.stringify(patchExecContextDirectory(process.argv[2]||'/usr/lib/node_modules/openclaw/dist',process.argv.includes('--apply'),expectedTargets,process.argv.includes('--inspect'))));
+  }
   catch { console.error('speech_context_patch_refused');process.exitCode=1; }
 }

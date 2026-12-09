@@ -321,7 +321,7 @@ describe("epistemic-status — index.js MemoryDB (§6a-i, §4c, real query/filte
     // Defense-in-depth secondary check: the AND is parenthesized correctly
     // (AND binds tighter than OR — an unparenthesized append would let an
     // invalidated row with status='active' through).
-    assert.match(capturedClause, /^\(status = 'active' OR status IS NULL\) AND epistemicStatus != 'invalidated'$/);
+    assert.match(capturedClause, /^\(status = 'active' OR status = '' OR status IS NULL\) AND \(epistemicStatus IS NULL OR epistemicStatus != 'invalidated'\)$/);
   });
 
   it("vectorSearchActive falls back to a JS-side filter (no WHERE at all) that still excludes invalidated rows", async () => {

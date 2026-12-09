@@ -150,6 +150,7 @@ describe("every outbound HTTP path uses HostServices.fetch", () => {
         if (rel === "lib/host-network.js") continue;
         // Browser-side script embedded in the control UI page, not engine egress.
         if (rel === "lib/setup/control-ui-plugin-runtime.js") continue;
+        if (rel === "lib/setup/control-ui/client-script.js") continue;
         const source = readFileSync(path, "utf8");
         source.split("\n").forEach((line, i) => {
           const code = line.replace(/\/\/.*$/, "");

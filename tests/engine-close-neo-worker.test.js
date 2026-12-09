@@ -77,7 +77,7 @@ describe("Engine.close() and the shared neo worker (E5 Task 5)", () => {
     const a = newEngine("e5-neo-b1-");
     const b = newEngine("e5-neo-b2-");
     const rt = internalsOf(a).neoWorkerRuntime;
-    assert.equal(internalsOf(b).neoWorkerRuntime, rt, "one process-wide runtime");
+    assert.equal(internalsOf(b).neoWorkerRuntime.current(), rt.current(), "one process-wide runtime");
     await a.close({ budgetMs: 5_000 });
     assert.equal(rt.isClosed(), false, "B still holds a lease");
     assert.equal(rt.warmUp(), true);
@@ -90,10 +90,11 @@ describe("Engine.close() and the shared neo worker (E5 Task 5)", () => {
   it("a runtime closed by the adapter is not closed twice", async () => {
     const a = newEngine("e5-neo-c1-");
     const rtA = internalsOf(a).neoWorkerRuntime;
+    const rawA = rtA.current();
     await rtA.close(); // what the adapter's gateway_stop does
     const b = newEngine("e5-neo-c2-");
     const rtB = internalsOf(b).neoWorkerRuntime;
-    assert.notEqual(rtB, rtA, "B gets a fresh runtime");
+    assert.notEqual(rtB.current(), rawA, "B gets a fresh runtime");
     assert.equal(rtB.isClosed(), false);
     await a.close({ budgetMs: 5_000 });
     assert.equal(rtB.isClosed(), false, "A's release does not touch B's runtime");

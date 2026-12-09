@@ -32,18 +32,21 @@ import { registerOpenClawMemoryEmbeddingProviders } from "../../lib/providers/op
 import { isBackgroundTurn, shouldSkipAutoRecallForInternalTurn } from "../../lib/runtime-scheduler.js";
 import { withLlmCallContext } from "../../lib/llm-result-cache.js";
 import { completePendingReplyOutcomes, lastMessageText, recordAgentReplyForOutcome, sessionKeyFrom } from "../../lib/reply-outcome-tracking.js";
-import { registerTurnRouteHooks } from "./register-turn-route.js";
+import { createGroupAddressFacts, registerGroupAddressObserver, registerTurnRouteHooks } from "./register-turn-route.js";
 import { registerMaintenanceHook } from "./register-maintenance-hook.js";
 import { registerRecallHook } from "./register-recall-hook.js";
 import { agentContextFromCommand } from "./turn-principal.js";
 import { registerCaptureHook } from "./register-capture-hook.js";
-import { registerChatCommands, registerSkillProposalListener } from "./register-commands.js";
+import { registerChatCommands } from "./register-commands.js";
 import { registerPromptSupplements } from "./register-prompt-supplements.js";
 import { createLightVoicePromptContext, registerVoiceModelOverride } from "./register-voice-mode.js";
 import { registerMemoryTools, registerMemoryCapability } from "./register-tools.js";
 import { registerDeferredFeatureCronBootstrap, registerUnsafeDirectCronGuard } from "./register-cron.js";
 import { registerGatewayShutdownServices, registerNeoServiceLifecycle, registerNeoWorkerWarmUp, registerObsidianBridgeLifecycle } from "./register-gateway.js";
 import { registerRecallPrewarm } from "./register-recall-prewarm.js";
+import { registerLocalDecision } from "./register-local-decision.js";
+import { registerReminderDelivery } from "./register-reminder-delivery.js";
+import { registerReminderQuestions } from "./register-reminder-questions.js";
 import { createProvedTurnPrincipals } from "./proved-turn-principals.js";
 import { CORRECTION_PREVIEW_CHARS } from "../../engine/runtime/constants.js";
 import { callLlm } from "../../engine/runtime/llm-calls.js";
@@ -303,6 +306,11 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
   registerNeoWorkerWarmUp({ api, host, neoWorkerRuntime });
   // 4b. 7.21.1: read-only warm recall per chat agent shortly after the start.
   registerRecallPrewarm({ api, host, engine, cfg });
+  const reminderDecisionRuntime = registerLocalDecision({ api, cfg, stateRoot: baseDbPath, logger: host.logger });
+  const reminderDelivery = registerReminderDelivery({
+    api, host, cfg, pool, baseDbPath, automaticWorkspacePolicyDecision,
+  });
+  const askReminderQuestion = registerReminderQuestions({ api, host, cfg, pool, baseDbPath, reminderDelivery });
   // 7.21.1: recall → capture hand-over of proved user principals per turn.
   const provedTurnPrincipals = createProvedTurnPrincipals();
   // 4a. 7.19.0: the independent Jev mood owner (lib/jevEmotionRuntime.js),
@@ -313,8 +321,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
       if (options) api.on(hookName, handler, options); else api.on(hookName, handler);
     }
   }
-  // 5. skill_proposal_changed.
-  registerSkillProposalListener({ api, ...internals });
+  // 5. (removed in v7.24.0: OpenClaw dropped the `skill_proposal_changed` host hook).
   // 6. Obsidian bridge lifecycle.
   if (obsidianBridgeEnabled) {
     registerObsidianBridgeLifecycle({ api, bridgeService, host, obsidianBridgeCfg });
@@ -455,6 +462,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
         memoryWorkspaceAliases,
         mergingEnabled,
         modelPreparationCoordinator,
+        reminderDecisionRuntime,
         namespaceLayout,
         normalizedEmbeddingCfg,
         obsidianVaultsConfirmed,
@@ -558,7 +566,13 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
     observe: observeAfterthoughtActivity,
     classifyIncognito: internals.classifyHostIncognitoSession,
     isAllowed: (event, ctx) => automaticWorkspacePolicyDecision(event, ctx).allowed,
-    resolveSession: ({ agentId, sessionKey }) => host.runtime?.agent?.session?.getSessionEntry?.({ agentId, sessionKey, readConsistency: "latest" }),
+    resolveSession: async ({ agentId, sessionKey }) => {
+      const sessionApi = host.runtime?.agent?.session;
+      if (typeof sessionApi?.getSessionEntryAsync === "function") {
+        return await sessionApi.getSessionEntryAsync({ agentId, sessionKey, readConsistency: "latest" });
+      }
+      return sessionApi?.getSessionEntry?.({ agentId, sessionKey, readConsistency: "latest" });
+    },
   };
   registerAfterthoughtActivityHooks({ ...afterthoughtActivityOptions, phases: ["start"] });
 
@@ -566,6 +580,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
   // Auto-Capture: Speichere User-Nachrichten automatisch
   // ========================================================================
 
+  const groupAddressFacts = autoCapture ? createGroupAddressFacts() : null;
   if (autoCapture) {
     host.logger.info(`memory-lancedb-namespaced: enabling autoCapture`);
 
@@ -575,10 +590,29 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
     registerCaptureHook({
       api,
       ...internals.captureContext,
-      captureTurn: (event, hookCtx, opts = {}) => captureTurn(event, hookCtx, {
-        ...opts,
-        provedUserPrincipal: opts.provedUserPrincipal ?? provedTurnPrincipals.userPrincipalFor(event, hookCtx),
-      }),
+      liveReminderSelection: Boolean(reminderDecisionRuntime),
+      captureTurn: async (event, hookCtx, opts = {}) => {
+        const sends = [];
+        let capturing = true;
+        try {
+          return await captureTurn(event, hookCtx, {
+            ...opts,
+            groupAddressFacts: groupAddressFacts.forSession(hookCtx?.sessionKey || event?.sessionKey),
+            reminderRuntime: reminderDecisionRuntime?.forCapture(),
+            provedUserPrincipal: opts.provedUserPrincipal ?? provedTurnPrincipals.userPrincipalFor(event, hookCtx),
+            onReminderSaved: reminderDelivery.onSaved,
+            onReminderQuestion: askReminderQuestion && (async (question) => {
+              const send = await askReminderQuestion(question);
+              if (!send) return;
+              if (capturing) sends.push(send);
+              else await send(); // A write that settles after capture timed out is cancelled by its signal.
+            }),
+          });
+        } finally {
+          capturing = false;
+          await Promise.all(sends.map(send => send()));
+        }
+      },
     });
   }
 
@@ -650,31 +684,44 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
     });
   }
 
+  if (getMemoryTurnRoutes) {
+    registerTurnRouteHooks({ api, host, autoRecall, getMemoryTurnRoutes, turnRouteState, observeGroupAddress: groupAddressFacts?.observe });
+  } else if (groupAddressFacts) {
+    registerGroupAddressObserver(api, groupAddressFacts.observe);
+  }
   if (autoRecall) {
-    registerTurnRouteHooks({ api, host, autoRecall, getMemoryTurnRoutes, turnRouteState });
-
     registerRecallHook({
       api,
       ...internals.recallContext,
+      canDispatchReminder: reminderDelivery.canDispatch,
       provedTurnPrincipals,
       lightVoicePromptContext: createLightVoicePromptContext({ baseDbPath, automaticWorkspacePolicyDecision, policyNeedsWorkspaceDir: true }),
     });
-  } else if (neoEnabled || schicht15Enabled || gcEnabled) {
-    // Auto-recall is off — record hook dispatch and run non-recall maintenance/nudges only.
+  } else {
+    // Reminder notices are still available when auto-recall is off.
     registerMaintenanceHook({
       api,
       host,
       automaticWorkspacePolicyDecision,
       buildMaintenanceNudges,
+      canDispatchReminder: reminderDelivery.canDispatch,
+      remindersOnly: !neoEnabled && !schicht15Enabled && !gcEnabled,
       lightVoicePromptContext: createLightVoicePromptContext({ baseDbPath, automaticWorkspacePolicyDecision }),
       gcEnabled,
       getNeoStore,
+      getMemoryTurnRoutes,
+      hostRoutingLoader,
+      memoryWorkspaceAliases,
+      memoryAccountTopology: internals.recallContext.memoryAccountTopology,
+      provedTurnPrincipals,
+      owners: cfg?.recall?.contextWeighting?.owners,
       neoEnabled,
       pool,
       resolveCommandLocaleRecall,
       schicht15Enabled,
       stateDir: host.stateDir,
       temporalContextEnabled,
+      timeZone: cfg.timezone,
     });
   }
 
@@ -711,6 +758,8 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
   registerGatewayShutdownServices({
     api,
     closeResources,
+    reminderDelivery,
+    reminderDecisionRuntime,
     coordinatesLocalModelGeneration,
     embeddings,
     modelPreparationCoordinator,

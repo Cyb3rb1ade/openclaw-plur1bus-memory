@@ -28,13 +28,17 @@ function has(obj, path) {
 }
 
 describe("Rückweg 7.20.10 → 7.20.9", () => {
-  it("Schema-Defaults, Setup und Installer schreiben keinen der neuen Schlüssel", () => {
+  it("Schema-Defaults, Setup und Installer schreiben keinen der ohne Default bleibenden Schlüssel", () => {
     const defaults = manifestConfigDefaults();
-    for (const path of NEW_KEYS) assert.equal(has(defaults, path), false, `default ${path.join(".")}`);
+    const noDefaultKeys = NEW_KEYS.filter((path) => path.join(".") !== "embedding.cleanText");
+    for (const path of noDefaultKeys) assert.equal(has(defaults, path), false, `default ${path.join(".")}`);
+    // 7.25.3: contextual has no schema default (only an explicit true turns it on).
+    assert.equal(defaults.embedding?.cleanText, undefined);
     for (const profile of [recommendedProfile(), safeProfile()]) {
       const config = applyFeatureProfile({}, profile).plugins.entries["memory-lancedb-namespaced"].config;
       assert.ok(config && typeof config === "object");
-      for (const path of NEW_KEYS) assert.equal(has(config, path), false, `${profile.setupProfile}: ${path.join(".")}`);
+      for (const path of noDefaultKeys) assert.equal(has(config, path), false, `${profile.setupProfile}: ${path.join(".")}`);
+      assert.equal(config.embedding?.cleanText, undefined, `${profile.setupProfile}: embedding.cleanText`);
     }
   });
 

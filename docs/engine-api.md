@@ -1,6 +1,6 @@
 # The PLUR1BUS engine API
 
-**Contract version 1.13.0** · frozen at 1.0.0 on 2026-09-22, amended fourteen times
+**Contract version 1.17.0** · frozen at 1.0.0 on 2026-09-22, amended seventeen times
 under the amendment policy · source of truth: `types/engine.d.ts`
 
 This document explains the contract; `types/engine.d.ts` *is* the contract, and
@@ -165,6 +165,13 @@ own changelog:
   (unimport of a run unlinks that run's links, the card stays) and
   `Engine.capabilities` (`{ memoryLink: true }`). Additive members only. See
   [Link in 1.16.0](#link-in-1160) below.
+- **1.17.0** — `AdminOps.reembedding.validate({ id })`: the coordinator's
+  existing `validating` → `ready_to_switch` step (source versions unchanged,
+  target generation check, semantic recall probe with the target provider)
+  is now on the facade, so a host that owns its switch can finish a
+  migration. A failed validation rejects with the reason and leaves the
+  record in `validating`; nothing is switched. The engine's own
+  `switch`/`rollback` are unchanged. Additive member only.
 
 ## The two halves
 
@@ -248,7 +255,7 @@ verified-path mode end to end; the pool is captured by local bindings in
 - **`UserPrincipal` is `user:v1:sha256([channel, accountId, userId])` or, from 1.12.0, `user:v2:sha256(harnessUserId)`.** Live capture still writes v1; the v1 hash remains the on-disk pool directory name for OpenClaw. v2 is the rebind target and the harness recall principal for a linked user. The accepted on-disk/ACL form is `/^user:v[12]:[a-f0-9]{64}$/`. Changing an existing v1 hash still orphans that identity's rows; rebind patches `ownerUserId` instead of renaming the hash.
 - **`trust: "inferred"` degrades to agent-private and never throws.** `engine/identity/principal.js`'s `memoryContextFromPrincipal` gives a `"proved"` principal the same defence-in-depth `lib/memory-request-context.js` already applies to a host hook (user format `/^user:v[12]:[0-9a-f]{64}$/`, channel must be registered, chat kind normalized, workspace resolved through the canonical resolver with the conflicting-workspace-identity check); when any of that fails, or the principal is `"inferred"`, the memory context falls back to the unclaimed, agent-private base context rather than throwing — the same fail-open-to-degraded behaviour `resolveHostHookMemoryContext`'s `catch` block already had. `AgentContext.origin` from a caller of `Engine.recall`/`capture`/`runCommand` is taken as given; a hook-derived origin resolved inside the adapter (e.g. a background job body) never claims `"cron"` for itself — that origin is reserved for `agentContextFromCommand`, and a background hook turn maps to `"system"`.
 - **Every clip or drop the join performs is a `Deferral`, and every `Deferral` is also an L3 event.** `Deferral.reason` is `"global-cap"` (the outer `capChars` budget, `lib/inject-budget.js`'s planner) or `"memories-cap"` (`recall.memoriesMaxChars`'s inner cap via `onTruncate`) — those are the only two values in the union (unchanged since 1.4.0). `engine/recall/assemble-prompt-context.js` emits one `recall.block-clipped` or `recall.block-dropped` host event per deferral, `{ agentId, ...deferral }`, alongside the ones it collects into `RecallResult.deferrals`.
-- **The cancellation signal reaches every recall dependency, and abort returns what finished.** `RecallQuery.signal`/`opts.signal` threads into the embedder (`embedQuery`/`embed`), the reranker (`raceAbort(reranker.rerank(...), rerankAbort, ...)`, one timer — see below), and LanceDB's own query path (`db.table` reads). An aborted or timed-out recall does **not** come back empty: it returns the blocks that finished before the cutoff (`completed.neo`/`completed.start`, whichever the prelude produced) with `degraded.reason` set to `"aborted"` (caller-initiated) or `"timeout"` (the scheduler's own budget) — spec §3.2's abort contract, a deliberate behaviour change from M1a (Global Constraint 7c): the seven golden scenarios never time out, so their oracle is unaffected. When the scheduler answers an aborted or timed-out recall from its recall cache, the result still carries `degraded.reason: "aborted"` or `"timeout"`; `Engine.recall` keys that cache by the whole principal (agent, workspace identity, user, channel, account, chat, trust) plus the query, so a cached answer never crosses principals, and every result is a copy of what the cache holds. An aborted recall stops its side effects: due reminders are not marked presented, and a late value is never written to the cache.
+- **The cancellation signal reaches every recall dependency, and abort returns what finished.** `RecallQuery.signal`/`opts.signal` threads into the embedder (`embedQuery`/`embed`), the reranker (`raceAbort(reranker.rerank(...), rerankAbort, ...)`, one timer — see below), and LanceDB's own query path (`db.table` reads). An aborted or timed-out recall does **not** come back empty: it returns the blocks that finished before the cutoff (`completed.neo`/`completed.start`, whichever the prelude produced) with `degraded.reason` set to `"aborted"` (caller-initiated) or `"timeout"` (the scheduler's own budget) — spec §3.2's abort contract, a deliberate behaviour change from M1a (Global Constraint 7c): the seven golden scenarios never time out, so their oracle is unaffected. When the scheduler answers an aborted or timed-out recall from its recall cache, the result still carries `degraded.reason: "aborted"` or `"timeout"`; `Engine.recall` keys that cache by the whole principal (agent, workspace identity, user, channel, account, chat, trust) plus the query, so a cached answer never crosses principals, and every result is a copy of what the cache holds. An aborted recall stops its side effects: due reminders are not marked presented, and a late value is never written to the cache. The timeout cache excludes reminder text. A live recall can deliver reminders only in an eligible session.
 - **One rerank timer, not two.** The reranker gets one signal (`rerankSignal(signal, rerankerTimeoutMs)`: the caller's signal plus the single `rerankerTimeoutMs` timer) and is raced against that same signal (`raceAbort(reranker.rerank(...), rerankAbort, "reranker timeout")`) — "one timeout owner" means one timer, not that nothing bounds a provider that ignores its own signal. The embedder and the LanceDB reads have no timer of their own: they are bounded by the caller's signal through `raceAbort` in the providers and in `lib/recall-pipeline.js`.
 - **Every job run produces a ledger row, including a skip.** `<baseDbPath>/_jobs/<agentId>/ledger.jsonl` (one `JobRun` per line, append-only) plus `<baseDbPath>/_jobs/<agentId>/running/<runId>.started` marker files that exist exactly while a body runs — a marker with no matching row at the next process start is a crash, logged and recorded as `failed`/`crash`. The root is `<baseDbPath>/_jobs`, not `stateDir` (a deliberate deviation from spec §3.3's literal wording, Task 7: it keeps the ledger inside the same directory tests already isolate per agent via `baseDbPath`, which the harness controls anyway). `incomplete` outcomes retry up to `MAX_ATTEMPTS = 3` total attempts (the original run plus two retries, `engine/jobs/job-registry.js`); the third `incomplete` becomes `outcome: "abandoned"`, `reason: "abandoned_after_retries:<original reason>"`, with a diary line (when the diary is enabled) recording the abandonment. `rem`/`deep` phases share a per-agent, per-UTC-day breaker (`BREAKER_LIMIT = 3` LLM sessions, `sweepKey(ms)` = the UTC calendar day of `startedAt`): a session is any non-pre-skipped `rem`/`deep` run, retries included (a retried run is still a session, since it still spends an LLM call); once the sweep's count reaches the limit, further `rem`/`deep` runs come back `skipped`/`circuit_open` without attempting the body. The count includes sessions still in flight (an in-memory reservation taken before the body and released when the run finishes), so concurrent starts cannot overrun the limit. A `JobSpec.singleton` job, and a `rem`/`deep` job, already running for the same agent is not started twice: the second start comes back `skipped`/`already_running` (recorded like any other skip, never an LLM session). `already_processed` is decided by the body from the ledger: a key counts as processed when any ledger row recorded it as completed (`keys`, via `markCompletedKey`) — whatever that row's outcome, so a `failed` run that had already marked its key counts too — or when the key was abandoned after retries (the skip's reason is then `abandoned`); an `incomplete` row alone never makes a key processed. Historical `run-state.json` REM completions are migrated into the ledger once (`engine/jobs/run-state-migration.js`): each `completed[runKey]` entry becomes a ledger row with `cost: { ms: 0 }`, `migrated: true`, `llmSession: false` (migrated rows never count toward the breaker); the old file is never read again once migration has appended its rows for a given key.
 - **`checkpoint(agentId, reason)` and `compactedAt`.** `CheckpointReason` is `"compaction" | "session-end" | "shutdown" | "manual"` (`CHECKPOINT_REASONS`, `engine/checkpoint/checkpoint-store.js`); an unknown reason throws `TypeError` before any write. A `RecallQuery.compactedAt` (or a host event's own `compactedAt`) tells the recall assembler when the transcript was last compacted, for reactivation logic that keys off "time since the last compaction" rather than off wall-clock idle time alone — an explicit value on the query always wins over whatever the checkpoint store itself would infer.
@@ -1968,6 +1975,14 @@ optimized; `dailyConsolidation` and the dashboard wait for the lock in FIFO
 order instead, so a long compactor optimize can delay them by up to its own
 bound.
 
+Since 7.25.3 the lock is also cross-process: an advisory lock file per table
+(`{basePath}/_optimize/.locks/<agent>.lock`, `lib/optimize-file-lock.js` on top
+of `lib/registry-lock.js`) is taken around every optimize and held until the
+native call has really ended, including one that outlived its timeout. A live
+foreign holder makes the compactor skip (`reason: "foreign-lock"`, one warning
+per streak); `runtime.lancedbCompaction.crossProcessLock: false` restores the
+in-process lock only. See `docs/lancedb-maintenance-locking.md`.
+
 **A known, pre-existing risk, not introduced or fixed by E5.** A
 timer-driven cleanup — this compactor's `cleanupOlderThan`, and
 `dailyConsolidation`'s own optimize — can delete versions older than the
@@ -2047,7 +2062,8 @@ involved):
   `Engine.memory.share`/`.forget`; `admin.obsidian.{detect,prepare,confirm}`
   and `admin.migrate` have their own engine-side implementations (see
   [AdminOps in 1.6.0](#adminops-in-160-obsidian-migrate-the-deprecated-aliases)
-  above); `admin.reembedding.{plan,apply,resume,status}` and
+  above); `admin.reembedding.{plan,apply,resume,validate,status}` (`validate`
+  since 1.17.0) and
   `admin.workspacePolicy.*` were already wired to real coordinators.
 - `status()` reports `{ ready: true, degraded, agents: openedAgents.size,
   contract: "1.9.0", storeSchema: { current, expected }, jobs, models,
@@ -2062,7 +2078,7 @@ involved):
 Everything else — `recall`, `capture`, `checkpoint`, `memory.*` (1.5.0/1.6.0),
 `jobs.run`/`history`, `jobs.health` (1.8.0), `tools`, `embedding.embed`/
 `rerank`/`identities`/`probe`/`serve` (1.7.0), `models.status`/`.warm`
-(1.8.0), `channels`, `admin.reembedding.plan`/`apply`/`resume`/`status`,
+(1.8.0), `channels`, `admin.reembedding.plan`/`apply`/`resume`/`validate`/`status`,
 `admin.workspacePolicy.*`, `admin.share`/`.forget`/`.obsidian.*`/`.migrate` —
 works against a plain `HostServices` with no adapter involved, per
 `tests/engine-contract.test.js`.
@@ -2307,7 +2323,7 @@ reference `api.` at all) and `scripts/typecheck.mjs` (`tsc --noEmit` over
 | `engine/admin/obsidian.js` | `createObsidianOps` — `AdminOps.obsidian.{detect,prepare,confirm}` |
 | `engine/store/schema-version.js` | `createStoreMigrator` — `AdminOps.migrate`, the `_schema.json` marker |
 | `engine/identity/principal.js` | `memoryContextFromPrincipal` — `Principal`/`AgentContext` as explicit inputs, the channel registry |
-| `engine/jobs/job-registry.js` | `createJobRegistry` — the 19 engine-owned jobs, retry/abandon/breaker, `MAX_ATTEMPTS`, `BREAKER_LIMIT`, `sweepKey` |
+| `engine/jobs/job-registry.js` | `createJobRegistry` — the 20 engine-owned jobs, retry/abandon/breaker, `MAX_ATTEMPTS`, `BREAKER_LIMIT`, `sweepKey` |
 | `engine/jobs/job-ledger.js` | the append-only `ledger.jsonl` + started-markers, crash detection |
 | `engine/jobs/job-specs.js` | the `JobSpec` table (name, `needsLlm`, `singleton`, `defaultSchedule`, `phase`) |
 | `engine/jobs/internal-job-bodies.js` | the job bodies themselves |
@@ -2315,7 +2331,8 @@ reference `api.` at all) and `scripts/typecheck.mjs` (`tsc --noEmit` over
 | `engine/jobs/run-state-migration.js` | migrates `run-state.json` REM completions into the ledger, once |
 | `engine/commands/plur1bus-command.js` | `/plur1bus` dispatch and the internal job runners |
 | `engine/commands/command-helpers.js` | shared command-body helpers |
-| `engine/tools/memory-tools.js` | the five model-facing tools |
+| `engine/tools/memory-tools.js` | the model-facing tool factory, including `memory_recall` and its alias `memory_search` |
+| `engine/tools/memory-expand.js` | `memory_expand` reads a memory by record UUID. See [modes and configuration](configuration.md#erinnerungen-gezielt-aufklappen-72117). |
 | `engine/store/agent-db-pool.js` | `EngineAgentDbPool` — per-agent `MemoryDB` leasing |
 | `engine/store/memory-db.js` | `MemoryDB` — the LanceDB-backed per-agent table |
 | `engine/store/lancedb-loader.js` | LanceDB's own dynamic import (the one `COMPUTED_IMPORT_ALLOW` file) |
@@ -2338,7 +2355,7 @@ reference `api.` at all) and `scripts/typecheck.mjs` (`tsc --noEmit` over
 | `adapter/openclaw/register-maintenance-hook.js` | `before_prompt_build` (auto-recall off) |
 | `adapter/openclaw/register-capture-hook.js` | `agent_end` auto-capture |
 | `adapter/openclaw/register-commands.js` | the `plur1bus_*` commands, `/state`, `/enable`, `/disable`, the control-UI descriptor and control-health pair, the critical-push claiming hooks, and the four `lib/setup/*-plugin-runtime.js` delegations |
-| `adapter/openclaw/register-tools.js` | the five model-facing tools |
+| `adapter/openclaw/register-tools.js` | registration and discovery metadata for the model-facing tools |
 | `adapter/openclaw/register-prompt-supplements.js` | the static system-prompt supplement and the Neo corpus supplement |
 | `adapter/openclaw/register-gateway.js` | a lone `gateway_start` (Neo warm-up) plus two `gateway_start`/`gateway_stop` pairs (Obsidian bridge, Neo service), the shutdown owner and the four after-lifecycle service registrations |
 | `adapter/openclaw/register-cron.js` | the unsafe direct feature-cron guard and the deferred feature-cron bootstrap |

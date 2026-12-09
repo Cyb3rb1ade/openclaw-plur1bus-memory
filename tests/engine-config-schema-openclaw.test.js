@@ -16,7 +16,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSyncBounded } from "./helpers/run-sync.js";
-import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -36,11 +36,24 @@ const SCRIPT = fileURLToPath(new URL("../scripts/gen-openclaw-config-schema.mjs"
 const PRE_E5_COMMIT = "72b6697f";
 
 const readManifest = (file = MANIFEST_FILE) => JSON.parse(readFileSync(file, "utf8"));
-const runGenerator = (args) => spawnSyncBounded(process.execPath, [SCRIPT, ...args], { cwd: REPO_ROOT, encoding: "utf8" });
+function runGenerator(args, outputPath) {
+  const stdout = openSync(outputPath, "w");
+  let result;
+  try {
+    result = spawnSyncBounded(process.execPath, [SCRIPT, ...args], {
+      cwd: REPO_ROOT, stdio: ["ignore", stdout, "inherit"],
+    });
+  } finally {
+    closeSync(stdout);
+  }
+  assert.ifError(result.error);
+  return { status: result.status, stdout: readFileSync(outputPath, "utf8") };
+}
 
 const SECRET_INPUTS = [
   "embedding.apiKey",
   "embedding.fallback.apiKey",
+  "reminders.jev.apiKey",
   "captureChunkingJev.apiKey",
   "reranker.apiKey",
   "merging.apiKey",
@@ -80,7 +93,7 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       assert.ok(!text.includes(word), `configSchema must not contain ${word}`);
     }
     for (const key of ENGINE_ONLY_ROOT_KEYS) assert.ok(!Object.hasOwn(manifest.configSchema, key), key);
-    assert.equal(Object.keys(manifest.configSchema.properties).length, 58);
+    assert.equal(Object.keys(manifest.configSchema.properties).length, 59);
   });
 
   it("adapter-only keys stay off the engine schema and on the OpenClaw manifest", () => {
@@ -115,24 +128,26 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
   });
 
   it("--check passes on the repository and fails on a drifted copy", () => {
-    const clean = runGenerator(["--check"]);
-    assert.equal(clean.status, 0, clean.stdout + clean.stderr);
+    const dir = makeTempDir("plur1bus-manifest-");
+    const output = join(dir, "stdout.log");
+    const clean = runGenerator(["--check"], output);
+    assert.equal(clean.status, 0, clean.stdout);
 
-    const copy = join(makeTempDir("plur1bus-manifest-"), "openclaw.plugin.json");
+    const copy = join(dir, "openclaw.plugin.json");
     copyFileSync(MANIFEST_FILE, copy);
     const drifted = readManifest(copy);
     drifted.configSchema.properties.gc.default = "x";
     writeFileSync(copy, JSON.stringify(drifted, null, 2) + "\n");
 
-    const check = runGenerator(["--check", "--manifest", copy]);
+    const check = runGenerator(["--check", "--manifest", copy], output);
     assert.equal(check.status, 1);
     assert.match(check.stdout, /out of date/);
     assert.deepStrictEqual(readManifest(copy), drifted, "--check must not write");
 
-    const fix = runGenerator(["--manifest", copy]);
-    assert.equal(fix.status, 0, fix.stdout + fix.stderr);
+    const fix = runGenerator(["--manifest", copy], output);
+    assert.equal(fix.status, 0, fix.stdout);
     assert.equal(readFileSync(copy, "utf8"), readFileSync(MANIFEST_FILE, "utf8"));
-    assert.equal(runGenerator(["--check", "--manifest", copy]).status, 0);
+    assert.equal(runGenerator(["--check", "--manifest", copy], output).status, 0);
   });
 
   it("deriving is idempotent and leaves the input untouched", () => {
@@ -206,6 +221,8 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     delete afterSchema.properties.recall.properties.fullTextTopRecords;
     assert.ok(Object.hasOwn(afterSchema.properties.recall.properties, "fullTextMaxChars"));
     delete afterSchema.properties.recall.properties.fullTextMaxChars;
+    assert.ok(Object.hasOwn(afterSchema.properties.recall.properties, "expandTool"));
+    delete afterSchema.properties.recall.properties.expandTool;
     assert.ok(Object.hasOwn(afterSchema.properties, "captureChunkingJev"));
     delete afterSchema.properties.captureChunkingJev;
     assert.ok(Object.hasOwn(afterSchema.properties, "groupReasoningFilter"));
@@ -245,6 +262,31 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       [afterSchema.properties.recall, "contextWeighting"],
       // Lexical (full-text) candidate arm, off by default, no schema defaults.
       [afterSchema.properties.recall, "lexicalArm"],
+      // Selective adaptive recall width, off by default, no schema defaults.
+      [afterSchema.properties.recall, "adaptiveWidth"],
+      [afterSchema.properties.recall, "supersession"],
+      [afterSchema.properties.recall, "scopeDisambiguation"],
+      [afterSchema, "captureGroupSpeakerContext"],
+      // 7.21.16: group headers are stripped at runtime unless configured to stay.
+      [afterSchema.properties.reranker, "groupHeader"],
+      [afterSchema.properties.reminders, "delivery"],
+      [afterSchema.properties.reminders, "deliveryMaxLateMinutes"],
+      [afterSchema.properties.reminders, "decider"],
+      [afterSchema.properties.reminders, "local"],
+      [afterSchema.properties.reminders, "jev"],
+      [afterSchema.properties.reminders, "skipWhenAgentScheduled"],
+      [afterSchema.properties.reminders, "ask"],
+      [afterSchema.properties.reminders, "learn"],
+      // 7.24.0: opt-in base64 embedding encodingFormat, scopeArm, neighborExpansion,
+      // chronological/relativeFreshness rendering, and capped bi-temporal soft boost.
+      [afterSchema.properties.embedding, "encodingFormat"],
+      [afterSchema.properties.recall, "scopeArm"],
+      [afterSchema.properties.recall, "neighborExpansion"],
+      [afterSchema.properties.recall, "chronologicalGrouping"],
+      [afterSchema.properties.recall, "relativeFreshness"],
+      [afterSchema.properties.recall, "temporalSoftBoost"],
+      // 7.25.3: guaranteed processing share of the soft budget after the queue wait.
+      [afterSchema.properties.recall, "softBudgetMinProcessingRatio"],
     ]) {
       assert.ok(Object.hasOwn(node.properties, key), key);
       delete node.properties[key];
@@ -252,6 +294,33 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     // 7.21.1: the CRR timeout default moved from 50 to 250 ms.
     assert.equal(afterSchema.properties.conversationReactivationRecall.properties.timeoutMs.default, 250);
     afterSchema.properties.conversationReactivationRecall.properties.timeoutMs.default = 50;
+    // 7.23.2 + 7.23.4: skillMiner.autoApply documents fail-closed host default and direct-evidence gate,
+    // and skillMiner.autoApplyEvidence defaults fail-closed to "reviewed" with explicit "direct-repeated" opt-in.
+    assert.match(afterSchema.properties.skillMiner.properties.autoApply.description, /missing, "propose", or "off" leaves drafts pending/);
+    afterSchema.properties.skillMiner.properties.autoApply.description = before.configSchema.properties.skillMiner.properties.autoApply.description;
+    assert.deepStrictEqual(afterSchema.properties.skillMiner.properties.autoApplyEvidence?.enum, ["reviewed", "direct-repeated"]);
+    assert.equal(afterSchema.properties.skillMiner.properties.autoApplyEvidence?.default, "reviewed");
+    delete afterSchema.properties.skillMiner.properties.autoApplyEvidence;
+    // 7.25.1: all 12 previously default-false PLUR1BUS features default to true
+    // behind their safety gates; legacy OpenClaw dreaming.enabled stays false.
+    assert.equal(afterSchema.properties.dreaming.properties.enabled.default, false);
+    for (const [node, label] of [
+      [afterSchema.properties.merging.properties.enabled, "merging.enabled"],
+      [afterSchema.properties.dailyConsolidation.properties.enabled, "dailyConsolidation.enabled"],
+      [afterSchema.properties.skillMiner.properties.enabled, "skillMiner.enabled"],
+      [afterSchema.properties.obsidianBridge.properties.enabled, "obsidianBridge.enabled"],
+      [afterSchema.properties.reranker.properties.enabled, "reranker.enabled"],
+      [afterSchema.properties.emotion.properties.t3.properties.enabled, "emotion.t3.enabled"],
+      [afterSchema.properties.schicht15.properties.enabled, "schicht15.enabled"],
+      [afterSchema.properties.recall.properties.decisionTrace.properties.enabled, "recall.decisionTrace.enabled"],
+      [afterSchema.properties.recall.properties.semanticCompression.properties.enabled, "recall.semanticCompression.enabled"],
+      [afterSchema.properties.conversationReactivationRecall.properties.enabled, "conversationReactivationRecall.enabled"],
+      [afterSchema.properties.obsidianBridge.properties.morningReview.properties.enabled, "obsidianBridge.morningReview.enabled"],
+      [afterSchema.properties.obsidianBridge.properties.eveningReview.properties.enabled, "obsidianBridge.eveningReview.enabled"],
+    ]) {
+      assert.equal(node.default, true, `${label} must default to true in v7.25.1`);
+      node.default = false;
+    }
 
     assert.deepStrictEqual(stripAnnotations(afterSchema), stripAnnotations(before.configSchema));
     assert.deepStrictEqual(Object.keys(afterSchema.properties), Object.keys(before.configSchema.properties));
@@ -268,28 +337,35 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       assert.equal(afterHints[path]?.advanced, true, path);
       delete afterHints[path];
     }
-    // 7.18.25 (ported): the Jev API key is a SecretInput, sensitive and advanced.
-    assert.ok(!Object.hasOwn(before.uiHints, "captureChunkingJev.apiKey"));
-    assert.equal(afterHints["captureChunkingJev.apiKey"]?.sensitive, true);
-    assert.equal(afterHints["captureChunkingJev.apiKey"]?.advanced, true);
-    delete afterHints["captureChunkingJev.apiKey"];
+    for (const path of ["captureChunkingJev.apiKey", "reminders.jev.apiKey"]) {
+      assert.ok(!Object.hasOwn(before.uiHints, path));
+      assert.equal(afterHints[path]?.sensitive, true);
+      assert.equal(afterHints[path]?.advanced, true);
+      delete afterHints[path];
+    }
+    assert.ok(!Object.hasOwn(before.uiHints, "captureGroupSpeakerContext"));
+    assert.ok(Object.hasOwn(afterHints, "captureGroupSpeakerContext"));
+    delete afterHints.captureGroupSpeakerContext;
+    assert.match(afterHints["skillMiner.enabled"]?.help || "", /fail-closed to pending review/);
+    afterHints["skillMiner.enabled"] = structuredClone(before.uiHints["skillMiner.enabled"]);
     assert.deepStrictEqual(afterHints, before.uiHints);
     assert.deepStrictEqual(Object.keys(afterHints), Object.keys(before.uiHints));
     // Allow-list of cliCommands additions since 72b6697f (HM1-R5): exactly
-    // the maintenance root `plur1bus` (`openclaw plur1bus selftest`).
+    // the maintenance root `plur1bus` with selftest and Decision management.
     const selftestRoot = after.cliCommands.filter((entry) => entry.name === "plur1bus");
-    assert.deepStrictEqual(selftestRoot, [{ name: "plur1bus", description: "PLUR1BUS maintenance commands (selftest)", hasSubcommands: true }]);
+    assert.deepStrictEqual(selftestRoot, [{ name: "plur1bus", description: "PLUR1BUS maintenance commands (selftest and decision)", hasSubcommands: true }]);
     const afterCli = after.cliCommands.filter((entry) => entry.name !== "plur1bus");
     // The release version moves with every release (HM1 Task 10); it must equal package.json, nothing else.
     assert.equal(after.version, JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version);
-    // Allow-list of contracts additions: the EmbeddingGemma 2 adapter id, registered first; every other contract stays as it was.
+    // Allow-list of contracts additions: the EmbeddingGemma 2 adapter and memory_expand.
     const afterContracts = structuredClone(after.contracts);
     assert.equal(afterContracts.embeddingProviders[0], "plur1bus-embeddinggemma-2");
     afterContracts.embeddingProviders.shift();
-    // 7.18.25 (ported): the Jev API key joins the SecretInput paths.
+    assert.equal(afterContracts.tools.filter(tool => tool === "memory_expand").length, 1);
+    afterContracts.tools = afterContracts.tools.filter(tool => tool !== "memory_expand");
     const afterConfigContracts = structuredClone(after.configContracts);
     afterConfigContracts.secretInputs.paths = afterConfigContracts.secretInputs.paths
-      .filter((entry) => entry.path !== "captureChunkingJev.apiKey");
+      .filter((entry) => !["captureChunkingJev.apiKey", "reminders.jev.apiKey"].includes(entry.path));
     const allowed = { cliCommands: afterCli, contracts: afterContracts, configContracts: afterConfigContracts };
     for (const key of Object.keys(before)) {
       if (key === "configSchema" || key === "uiHints" || key === "version") continue;

@@ -151,7 +151,7 @@ function locate(relPath, pattern) {
   return `${relPath}:${line}`;
 }
 
-const softBudgetSite = locate("index.js", /recallCfg\.softBudgetMs\s*\?\?\s*35_000/);
+const softBudgetSite = locate("engine/create-engine.js", /recallCfg\.softBudgetMs\s*\?\?\s*35_000/);
 const hardTimeoutDefaultSite = locate("lib/runtime-scheduler.js", /recallTimeoutMs:\s*45_000/);
 const hardTimeoutWireSite = locate("engine/recall/assemble-prompt-context.js", /hardTimeoutMs:\s*runtimeScheduler\.config\.recallTimeoutMs/);
 

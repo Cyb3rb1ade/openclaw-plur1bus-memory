@@ -21,7 +21,9 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statfsSync, writeFile
 import { dirname, join, resolve } from "node:path";
 import { MEMORY_ORIGINS, MEMORY_SCOPES, categorizeMemoryWithReason } from "../lib/categorize.js";
 import { computeMemoryImportance, shouldPromoteMemory } from "../lib/memory-fact-quality.js";
+import { isUserBoundKnowledgeSource } from "../lib/knowledge-pending-prune.js";
 import { hasMeaningfulDifference, isSafeDuplicate, validateMergedTextPreservesFacts } from "../lib/memory-merge-safety.js";
+import { groupSpeakerKey } from "../lib/group-speaker-context.js";
 import { featureModelOverrides } from "../lib/featureModels.js";
 import { createWorkspacePolicyStore } from "../lib/workspace-policy.js";
 import { createMemoryMaintenanceGate } from "../lib/memory-maintenance-gate.js";
@@ -69,7 +71,7 @@ import { ensureEpistemicCutoff } from "../lib/epistemic-cutoff.js";
 import { addTraceStoreDecision, createRecallDecisionTrace, textPreview } from "../lib/recall-decision-trace.js";
 import { NEO_DEFAULT_MAX_REFLECTIONS, buildNeoWorkspaceAliases, createNeoStore, neoSessionKeysFromContext, resolveNeoLaneMinRelevance, searchNeoCandidatesGlobal, workspaceKeyFromContext, workspaceKeyFromDirStrict } from "../lib/neo-arch.js";
 import { resolveQualityWeightingConfig } from "../lib/recall-quality.js";
-import { prepareEmbeddingText, resolveEmbeddingCleanTextConfig } from "../lib/embedding-text.js";
+import { contextualEmbeddingStartupNotice, prepareEmbeddingText, resolveEmbeddingCleanTextConfig } from "../lib/embedding-text.js";
 import { resolveVolatileStateAnnotationConfig } from "../lib/temporal-provenance.js";
 import { acquireSharedNeoWorkerRuntime } from "../lib/neo-worker-runtime.js";
 import { normalizeEmbeddingConfig, resolveLocalModelCacheDir } from "../lib/providers/config-normalize.js";
@@ -114,6 +116,7 @@ import { DEFAULT_BASE_DB_PATH, DEFAULT_MODEL, EPISODED_TURN_ID_MEMORY, MAX_POSTP
 import { runSemanticDiscoveryBatches, selectSemanticDiscoveryWorkspaces } from "./runtime/semantic-discovery.js";
 import { callLlm, callMergeCheck, withDeterministicLlmContext } from "./runtime/llm-calls.js";
 import { resolveContextWeightingConfig } from "../lib/recall-context.js";
+import { normalizeAdaptiveWidthConfig } from "../lib/recall-adaptive-width.js";
 import { createSensitivityStore } from "../lib/sensitivity-queue.js";
 import { classifySensitivityByRules } from "../lib/sensitivity.js";
 import { commandOption, generateSummary, makeQuerySummarizer, normalizedLlmErrorClass, resolveConfiguredApiKey, resolveEnvVars, resolveOptionalEnvVars, summarizeForCapture } from "./runtime/env-config.js";
@@ -333,10 +336,10 @@ export function createEngine(host, config, testOptions = {}) {
 
   // Explicit-profile setup notices: protected receipts are the runtime truth;
   // the safety-gate config bit alone does not mean confirmation is still pending.
-  const applyBlocked = isApplyBlocked(cfg, { vaultConfirmed: obsidianVaultsConfirmed });
+  const applyBlocked = isApplyBlocked(cfg, { vaultConfirmed: obsidianVaultsConfirmed, rawConfig: rawPluginConfig });
   if (applyBlocked.blocked) {
     if (applyBlocked.reason === "pending_setup") {
-      const pending = detectPendingFeatures(cfg, { vaultConfirmed: obsidianVaultsConfirmed });
+      const pending = detectPendingFeatures(cfg, { vaultConfirmed: obsidianVaultsConfirmed, rawConfig: rawPluginConfig });
       for (const p of pending) {
         // A feature the operator explicitly switched on and left unconfigured
         // is worth a warning. One that is merely on by default is not: with
@@ -415,6 +418,7 @@ export function createEngine(host, config, testOptions = {}) {
   const candidateTopK     = normalizeBoundedRecallInteger(recallCfg.candidateTopK, 40, 1, 100);
   const queryRefinerEnabled = recallCfg.queryRefinement?.enabled !== false;
   const adaptiveBudgetCfg = recallCfg.adaptiveBudget || {};
+  const adaptiveWidthCfg = normalizeAdaptiveWidthConfig(recallCfg.adaptiveWidth);
   const semanticCompressionCfg = recallCfg.semanticCompression || {};
   const halfLifeOverrides = recallCfg.halfLifeDaysMap   || {};
   const softBudgetMs      = recallCfg.softBudgetMs      ?? 35_000;
@@ -526,17 +530,24 @@ export function createEngine(host, config, testOptions = {}) {
   if (skillMinerLlmCfg) {
     host.logger.info(`memory-lancedb-namespaced: skillMiner enabled (route: ${skillMinerLlmCfg.kind})`);
   }
-  // 7.12.48: Auto-Apply geminter Skills. "host" folgt dem Selbstlern-Modus
-  // des Hosts (skills.workshop.autonomous.mode, ungesetzt = auto), damit
-  // eine Installation, die dem Host nur Vorschlaege erlaubt, auch vom Miner
-  // nur Vorschlaege bekommt.
+  // 7.12.48 + 7.23.2 + 7.23.4: Auto-Apply geminter Skills. "host" folgt dem Selbstlern-Modus
+  // des Hosts (plugins.entries["skill-workshop"].config.autonomous.mode, Legacy-Fallback
+  // skills.workshop.autonomous.mode); fehlt der Wert oder ist er unbekannt,
+  // greift fail-closed "propose" (Entwuerfe warten auf Freigabe statt sofortiger Installation).
   const hostSkillWorkshopMode = () => {
-    const mode = (host.runtime?.config?.current?.() || host.config())?.skills?.workshop?.autonomous?.mode;
-    return mode === "off" || mode === "propose" ? mode : "auto";
+    const hostCfg = host.runtime?.config?.current?.() || host.config();
+    const workshopEntry = hostCfg?.plugins?.entries?.["skill-workshop"];
+    if (workshopEntry?.enabled === false) return "off";
+    const mode = workshopEntry?.config?.autonomous?.mode
+      ?? hostCfg?.skills?.workshop?.autonomous?.mode;
+    return mode === "auto" || mode === "off" || mode === "propose" ? mode : "propose";
   };
   const skillMinerAutoApplyMode = skillMinerCfg.autoApply === "on" || skillMinerCfg.autoApply === "off"
     ? skillMinerCfg.autoApply
     : "host";
+  const skillMinerAutoApplyEvidence = skillMinerCfg.autoApplyEvidence === "direct-repeated"
+    ? "direct-repeated"
+    : "reviewed";
   const skillMinerAutoApplyEffective = () => skillMinerAutoApplyMode === "on"
     || (skillMinerAutoApplyMode === "host" && hostSkillWorkshopMode() === "auto");
 
@@ -929,6 +940,14 @@ export function createEngine(host, config, testOptions = {}) {
   // 7.20.10: roh speichern, bereinigt einbetten (embedding.cleanText,
   // Default an, Sprecherpräfix bleibt). Spalte embeddingTextMode.
   const embeddingCleanTextCfg = resolveEmbeddingCleanTextConfig(cfg.embedding?.cleanText);
+  {
+    const contextualNotice = contextualEmbeddingStartupNotice(embeddingCleanTextCfg, cfg);
+    // Einmal pro Prozess (Hot-Reload erzeugt weitere Engines), nur ein Hinweis.
+    if (contextualNotice && !globalThis.__plur1busContextualNoticeLogged) {
+      globalThis.__plur1busContextualNoticeLogged = true;
+      host.logger.info?.(`memory-lancedb-namespaced: ${contextualNotice}`);
+    }
+  }
   const neoFormatOptions = (idempotencyKey) => ({
     idempotencyKey: idempotencyKey || undefined,
     volatileStateAnnotation: volatileStateAnnotationCfg,
@@ -1004,8 +1023,9 @@ export function createEngine(host, config, testOptions = {}) {
   const memoryAccountTopology = buildMemoryAccountTopology(hostMemoryConfig);
   const hostRoutingLoader = createHostRoutingLoader({ logger: host.logger, importRouting: host.routing });
   const classifyHostIncognitoSession = createHostIncognitoSessionClassifier({ logger: host.logger, importRouting: host.routing });
-  const turnRouteState = autoRecall ? { initPromise: null, registry: null } : null;
-  const getMemoryTurnRoutes = autoRecall ? async () => {
+  const needsTurnRoutes = autoRecall || neoEnabled || schicht15Enabled || gcEnabled;
+  const turnRouteState = needsTurnRoutes ? { initPromise: null, registry: null } : null;
+  const getMemoryTurnRoutes = needsTurnRoutes ? async () => {
     if (turnRouteState.registry) return turnRouteState.registry;
     if (!turnRouteState.initPromise) {
       turnRouteState.initPromise = (async () => {
@@ -1022,7 +1042,7 @@ export function createEngine(host, config, testOptions = {}) {
     }
     return turnRouteState.initPromise;
   } : null;
-  const clearInitializedTurnRoutes = autoRecall ? async () => {
+  const clearInitializedTurnRoutes = needsTurnRoutes ? async () => {
     if (!turnRouteState.initPromise) return;
     const turnRoutes = await turnRouteState.initPromise;
     turnRoutes?.clear();
@@ -1064,7 +1084,7 @@ export function createEngine(host, config, testOptions = {}) {
   const neoWorkerLease = neoEnabled
     ? acquireSharedNeoWorkerRuntime({ logger: host.logger })
     : null;
-  const neoWorkerRuntime = neoWorkerLease?.runtime ?? null;
+  const neoWorkerRuntime = neoWorkerLease?.healingRuntime ?? null;
   // 7.12.30: Sentinel fuer das Embedding-Budget im Prompt-Recall.
   const NEO_EMBED_TIMEOUT = Symbol("plur1bus.neo.embedTimeout");
   if (neoEnabled && neoMode === "slot") {
@@ -1343,13 +1363,14 @@ export function createEngine(host, config, testOptions = {}) {
   const snapshotNeoProvenance = (value) => (value && typeof value === "object"
     ? { kind: snapshotNeoString(value.kind), sourceRole: snapshotNeoString(value.sourceRole) }
     : undefined);
-  const snapshotNeoMessages = (messages = []) => Array.isArray(messages)
+  const snapshotNeoMessages = (messages = [], addressing) => Array.isArray(messages)
     ? messages
         .filter(msg => msg && typeof msg === "object")
         .map(msg => ({
           role: msg.role,
           content: snapshotNeoContent(msg.content),
           tool_call_id: msg.tool_call_id,
+          addressedToAgent: addressing?.get(msg),
           provenance: snapshotNeoProvenance(msg.provenance || msg.inputProvenance),
         }))
     : [];
@@ -1561,6 +1582,7 @@ export function createEngine(host, config, testOptions = {}) {
       }))
     : new OpenAIEmbeddingProvider({
         ...normalizedEmbeddingCfg,
+        ...(embeddingCfg.encodingFormat ? { encodingFormat: embeddingCfg.encodingFormat } : {}),
         apiKey: normalizedEmbeddingCfg.apiKey,
         apiKeyEnv: normalizedEmbeddingCfg.apiKeyEnv,
         credentialResolver,
@@ -1647,6 +1669,8 @@ export function createEngine(host, config, testOptions = {}) {
   // on hosts without the optional chat-command registration capability.
   const memoryDbAdapter = createDbAdapter({
     basePath: embeddingGenerationLayout.activeRoot,
+    // 7.25.3: advisory cross-process optimize lock; runtime.lancedbCompaction.crossProcessLock: false switches it off.
+    ...(cfg.runtime?.lancedbCompaction?.crossProcessLock === false ? { optimizeFileLock: false } : {}),
     getEmbedding: async (text) => {
       try {
         return await embeddings.embed(text);
@@ -1905,6 +1929,9 @@ export function createEngine(host, config, testOptions = {}) {
     if (!fingerprint || typeof fingerprint !== "object") {
       throw new Error("reembedding target fingerprint is required");
     }
+    // Test-only, like testOptions.internals.embeddings: a stub target provider, so a migration runs without a model load.
+    const injectedTargetProvider = testOptions.internals?.reembeddingTargetProvider;
+    if (typeof injectedTargetProvider === "function") return injectedTargetProvider({ fingerprint, secretRef });
     if (fingerprint.provider === "local-transformers") {
       // The pinned model, revision, width, canonical prompts and (for a model that pins several) the dtype variant.
       const localOptions = localEmbeddingOptionsFromFingerprint(fingerprint);
@@ -2066,7 +2093,9 @@ export function createEngine(host, config, testOptions = {}) {
     readPolicySnapshot: async () => workspacePolicyStore.list(),
     runValidationProbes: async ({ record, backend, provider }) => {
       const table = record.source.tables.find((candidate) => candidate.rowCount > 0);
-      if (!table) throw new Error("reembedding semantic validation requires at least one source memory");
+      // A source without memories (an agent's table that exists but is empty) has nothing to recall: the generation
+      // check before this probe is the whole validation. Rows written since the plan are source drift, refused earlier.
+      if (!table) return { semanticRecall: true, validationMemoryId: null, validationTable: null };
       const [sourceRow] = await backend.readSourceBatch(table.tableId, { offset: 0, limit: 1 });
       if (!sourceRow || typeof sourceRow.text !== "string" || !sourceRow.text.trim()) {
         throw new Error("reembedding semantic validation source memory is invalid");
@@ -2183,7 +2212,8 @@ export function createEngine(host, config, testOptions = {}) {
 
   function findSafeDuplicateForValidity(candidates, text, validityWindow) {
     return candidates.find((candidate) => (
-      isSafeDuplicate(candidate.entry.text, text)
+      !groupSpeakerKey(candidate.entry)
+      && isSafeDuplicate(candidate.entry.text, text)
       && stableValidTimeValue(candidate.entry.validFrom) === stableValidTimeValue(validityWindow.validFrom)
       && stableValidTimeValue(candidate.entry.validUntil) === stableValidTimeValue(validityWindow.validUntil)
     ));
@@ -2317,6 +2347,8 @@ export function createEngine(host, config, testOptions = {}) {
     archivePath,
     actor = "memory_forget",
     actorType = "tool",
+    actorPrincipal = "",
+    chatKind = "",
     reason = "memory_forget tool",
     blockRecapture = false,
   }) {
@@ -2359,6 +2391,8 @@ export function createEngine(host, config, testOptions = {}) {
         query,
         archivePath,
         tombstoneId: tombstone.tombstoneId,
+        ...(actorPrincipal ? { actorPrincipal } : {}),
+        ...(chatKind ? { chatKind } : {}),
         result: already ? "already_tombstoned" : "committed",
         timestamp: new Date().toISOString(),
       });
@@ -2378,6 +2412,8 @@ export function createEngine(host, config, testOptions = {}) {
         query,
         archivePath,
         tombstoneId: tombstone.tombstoneId,
+        ...(actorPrincipal ? { actorPrincipal } : {}),
+        ...(chatKind ? { chatKind } : {}),
         result: "failed",
         errorClass: errorClass || "Error",
         timestamp: new Date().toISOString(),
@@ -2481,7 +2517,7 @@ export function createEngine(host, config, testOptions = {}) {
   }
 
   function isExpectedMergeReplacement(entry, replacementId, candidateId, expectedEntry, expectedCandidate) {
-    if (!entry || entry.id !== replacementId || entry.text !== expectedEntry.text) return false;
+    if (!entry || entry.id !== replacementId || entry.text !== expectedEntry.text || entry.sourceMessageId) return false;
     if (entry.status && entry.status !== "active") return false;
     const stableFields = [
       "agentId",
@@ -2512,6 +2548,8 @@ export function createEngine(host, config, testOptions = {}) {
 
   function isExpectedMergeCandidate(entry, expectedEntry, candidateId, accessCtx) {
     if (!entry || entry.id !== candidateId || entry.text !== expectedEntry.text) return false;
+    if ((entry.sourceMessageId || "") !== (expectedEntry.sourceMessageId || "")) return false;
+    if (groupSpeakerKey(entry)) return false;
     if (entry.status && entry.status !== "active") return false;
     if (!hasEquivalentEpistemicMetadata(entry, expectedEntry)) return false;
     if (stableValidTimeValue(entry.validFrom) !== stableValidTimeValue(expectedEntry.validFrom)) return false;
@@ -2555,6 +2593,7 @@ export function createEngine(host, config, testOptions = {}) {
     agentId,
     selectedCandidate,
     accessCtx,
+    replacementOwnerUserId,
     workspaceDir,
     writeKey,
     prepareReplacement,
@@ -2562,8 +2601,11 @@ export function createEngine(host, config, testOptions = {}) {
     const candidateId = safeUuid(selectedCandidate?.entry?.id);
     const selectedText = selectedCandidate?.entry?.text;
     const queueKey = JSON.stringify([agentId, candidateId]);
+    const preservesUserBinding = (entry) => !entry || !isUserBoundKnowledgeSource(entry)
+      || (replacementOwnerUserId && entry.ownerUserId === replacementOwnerUserId);
     return runDurableMergeQueued(queueKey, async () => {
       const authoritativeCandidate = await db.getById(candidateId);
+      if (!preservesUserBinding(authoritativeCandidate)) return null;
       if (!isExpectedMergeCandidate(authoritativeCandidate, selectedCandidate.entry, candidateId, accessCtx)) {
         const staleErr = new Error("merge candidate is stale, no longer active, or no longer authorized");
         host.logger.warn(`memory-lancedb-namespaced: durable merge revalidation failed for agent=${agentId} candidate=${candidateId}: reason=stale-candidate`);
@@ -2582,13 +2624,14 @@ export function createEngine(host, config, testOptions = {}) {
         host.logger.warn(`memory-lancedb-namespaced: durable merge post-prepare revalidation read failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId}: ${describeError(revalidationErr)}`);
         throw revalidationErr;
       }
-      if (!isExpectedMergeCandidate(candidateAfterPreparation, authoritativeCandidate, candidateId, accessCtx)) {
+      if (!preservesUserBinding(candidateAfterPreparation)
+          || !isExpectedMergeCandidate(candidateAfterPreparation, authoritativeCandidate, candidateId, accessCtx)) {
         const staleErr = new Error("stale merge candidate changed during replacement preparation");
         host.logger.warn(`memory-lancedb-namespaced: durable merge post-prepare revalidation failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId}: reason=stale-candidate-post-prepare`);
         throw staleErr;
       }
 
-      const mergedEntry = { ...preparedResult.mergedEntry, id: safeUuid(replacementId) };
+      const mergedEntry = { ...preparedResult.mergedEntry, id: safeUuid(replacementId), sourceMessageId: "" };
       const prepared = { ...preparedResult, mergedEntry };
       let archivePath = "";
       try {
@@ -2619,7 +2662,8 @@ export function createEngine(host, config, testOptions = {}) {
           host.logger.warn(`memory-lancedb-namespaced: durable merge pre-delete revalidation read failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId} archive=${archivePath}: ${describeError(revalidationErr)}`);
           throw revalidationErr;
         }
-        if (!isExpectedMergeCandidate(candidateBeforeDelete, authoritativeCandidate, candidateId, accessCtx)) {
+        if (!preservesUserBinding(candidateBeforeDelete)
+            || !isExpectedMergeCandidate(candidateBeforeDelete, authoritativeCandidate, candidateId, accessCtx)) {
           const staleErr = new Error("stale merge candidate changed before original deletion");
           host.logger.warn(`memory-lancedb-namespaced: durable merge pre-delete revalidation failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId} archive=${archivePath}: reason=stale-candidate-pre-delete`);
           throw staleErr;
@@ -2804,6 +2848,7 @@ export function createEngine(host, config, testOptions = {}) {
             agentId: storeAgentId,
             selectedCandidate: mergeCandidate,
             accessCtx: storeAccessCtx,
+            replacementOwnerUserId: ownerUserId,
             workspaceDir: storeCtx?.workspaceDir,
             writeKey: durableMergeWriteKey({
               workspaceKey: storeWorkspaceKey,
@@ -2871,7 +2916,8 @@ export function createEngine(host, config, testOptions = {}) {
           if (durableMerge) {
             const { mergedEntry, mergeResult, mergedImportance, authoritativeCandidate } = durableMerge;
             if (storeCtx.workspaceDir) appendCurationLog(storeCtx.workspaceDir, storeAgentId, { event: "memory.merged", timestamp: new Date().toISOString(), agentId: storeAgentId, memoryId: mergedEntry.id, text: mergeResult.mergedText.slice(0, 200), category, origin, reason: `merged_with:${authoritativeCandidate.id} (${mergeResult.reason || ""})`, relatedId: authoritativeCandidate.id });
-            if (storeCtx.workspaceDir && shouldPromoteMemory(category, mergedImportance, importanceResult.factQuality, schicht15MinImportance)) {
+            if (storeCtx.workspaceDir && !isUserBoundKnowledgeSource(mergedEntry)
+                && shouldPromoteMemory(category, mergedImportance, importanceResult.factQuality, schicht15MinImportance)) {
               trackKnowledgePending(storeCtx.workspaceDir, { sourceAgent: storeAgentId, memoryId: mergedEntry.id, category, importance: mergedImportance });
             }
             addTraceStoreDecision(trace, { action: "merge_allowed", memoryId: mergedEntry.id, reason: `merged_with:${authoritativeCandidate.id} (${mergeResult.reason || ""})` });
@@ -2906,7 +2952,8 @@ export function createEngine(host, config, testOptions = {}) {
         });
       }
       if (storeCtx.workspaceDir) appendCurationLog(storeCtx.workspaceDir, storeAgentId, { event: "memory.stored", timestamp: new Date().toISOString(), agentId: storeAgentId, memoryId: entry.id, text: params.text.slice(0, 200), category, origin, reason: "stored", relatedId: null });
-      if (storeCtx.workspaceDir && shouldPromoteMemory(category, importance, importanceResult.factQuality, schicht15MinImportance)) {
+      if (storeCtx.workspaceDir && !isUserBoundKnowledgeSource(entry)
+          && shouldPromoteMemory(category, importance, importanceResult.factQuality, schicht15MinImportance)) {
         trackKnowledgePending(storeCtx.workspaceDir, { sourceAgent: storeAgentId, memoryId: entry.id, category, importance });
       }
       addTraceStoreDecision(trace, { action: "stored_separately", memoryId: entry.id, reason: "stored" });
@@ -3189,6 +3236,7 @@ export function createEngine(host, config, testOptions = {}) {
     skillActivationDeps,
     skillLedgerDirsFor,
     skillMinerAutoApplyEffective,
+    skillMinerAutoApplyEvidence,
     skillMinerCfg,
     skillMinerEnabled,
     skillMinerLlmCfg,
@@ -3305,6 +3353,7 @@ export function createEngine(host, config, testOptions = {}) {
     TTL_MAP,
     activeEmbeddingFingerprintId,
     adaptiveBudgetCfg,
+    adaptiveWidthCfg,
     autoCapture,
     autoRecall,
     autoRecallMinScore,
@@ -3507,6 +3556,7 @@ export function createEngine(host, config, testOptions = {}) {
     "NEO_EMBED_TIMEOUT",
     "NEO_RECALL_PRELUDE_LOG_MS",
     "adaptiveBudgetCfg",
+    "adaptiveWidthCfg",
     "autoRecallMinScore",
     "automaticWorkspacePolicyDecision",
     "candidateTopK",
@@ -3560,6 +3610,7 @@ export function createEngine(host, config, testOptions = {}) {
     "schicht15Enabled",
     "semanticCompressionCfg",
     "semanticLensCfg",
+    "baseDbPath",
     "sharedMemoryPool",
     "skillLedgerDirForAgent",
     "skillMinerEnabled",
@@ -3656,10 +3707,13 @@ export function createEngine(host, config, testOptions = {}) {
     summarizeForCapture,
     textSuggestsGroupOrigin,
     waitForTimeoutSettlement,
+    // Keep per-row commit ordering when a test injects a per-row classifyEmotionForStore fault hook (E4.3).
+    useStoreBatch: typeof testOptions.internals?.classifyEmotionForStore !== "function",
   });
   internals.toolContext ??= viewOf([
     "TTL_MAP",
     "adaptiveBudgetCfg",
+    "adaptiveWidthCfg",
     "baseDbPath",
     "candidateTopK",
     "candidateVisibleForStore",
@@ -3840,7 +3894,7 @@ export function createEngine(host, config, testOptions = {}) {
     expectedSchema: STORE_SCHEMA_VERSION,
     openedAgents,
     host,
-    contract: "1.16.0",
+    contract: "1.17.0",
   });
   internals.statusReporter = statusReporter;
 
@@ -3868,6 +3922,8 @@ export function createEngine(host, config, testOptions = {}) {
       plan: (...args) => internals.reembeddingCoordinator.plan(...args),
       apply: (...args) => internals.reembeddingCoordinator.apply(...args),
       resume: (...args) => internals.reembeddingCoordinator.resume(...args),
+      // 1.17.0: validating → ready_to_switch (generation check and semantic recall probe); the switch stays the host's.
+      validate: (...args) => internals.reembeddingCoordinator.validate(...args),
       status: (...args) => internals.reembeddingCoordinator.status(...args),
       rollback: (...args) => (internals.reembeddingSwitchRuntime
         ? internals.reembeddingSwitchRuntime.planManualRollback(...args)
@@ -3897,7 +3953,7 @@ export function createEngine(host, config, testOptions = {}) {
     if (closing) throw memoryOpError("storage", "engine is closed");
   };
 
-  // The Engine (types/engine.d.ts, contract 1.16.0).
+  // The Engine (types/engine.d.ts, contract 1.17.0).
   const storeAdopt = createStoreAdopt({
     baseDbPath,
     pool,
@@ -3911,7 +3967,7 @@ export function createEngine(host, config, testOptions = {}) {
   });
   internals.storeAdopt = storeAdopt;
   const engine = {
-    contract: "1.16.0",
+    contract: "1.17.0",
     // 1.16.0: feature flags a harness can test instead of parsing the contract version.
     capabilities: ENGINE_CAPABILITIES,
     async open(agentId) {

@@ -330,7 +330,7 @@ describe("knowledge_update lock (engine/tools/memory-tools.js)", T, () => {
   function knowledgeUpdateTool(ws) {
     const factory = createMemoryTools({
       KNOWLEDGE_LOCK_FILE: "knowledge-update.lock",
-      cfg: { security: {} },
+      cfg: { security: {}, recall: { contextWeighting: { owners: { main: ["telegram:42"] } } } },
       schicht15Enabled: true,
       schicht15LlmCfg: {},
       host: { logger: { warn() {}, info() {}, debug() {} } },
@@ -339,7 +339,14 @@ describe("knowledge_update lock (engine/tools/memory-tools.js)", T, () => {
       readKnowledgePendingSnapshot: () => ({ pending: [] }),
       workspacePolicyGuard: { decision: () => ({ allowed: true }) },
     });
-    return factory({ agentId: "main", workspaceDir: ws }).find((x) => x.name === "knowledge_update");
+    return factory({
+      agentId: "main",
+      workspaceDir: ws,
+      sessionKey: "agent:main:telegram:default:direct:42",
+      messageChannel: "telegram",
+      agentAccountId: "default",
+      requesterSenderId: "42",
+    }).find((x) => x.name === "knowledge_update");
   }
 
   it("a refused acquire leaves the live holder's lock in place, even past 5 min", async (t) => {

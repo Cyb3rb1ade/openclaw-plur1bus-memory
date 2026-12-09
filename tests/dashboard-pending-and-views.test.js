@@ -40,7 +40,7 @@ test("liest genau den Plugin-Teilbaum und meldet Fehler als Zustand, nicht als A
   const ok = readPluginConfigFile({ path: file });
   assert.equal(ok.status, "ok");
   assert.equal(ok.config.autoRecall, false);
-  assert.equal(ok.config.merging.enabled, false, "der Teilbaum ist normalisiert wie der laufende");
+  assert.equal(ok.config.merging.enabled, true, "der Teilbaum ist normalisiert wie der laufende");
   assert.ok(Number.isFinite(ok.mtimeMs));
   assert.doesNotMatch(JSON.stringify({ status: ok.status, mtimeMs: ok.mtimeMs }), /SECRET/);
   assert.equal(readPluginConfigFile({ path: configFile("{kaputt").file }).status, "unreadable");
@@ -91,6 +91,17 @@ test("die Projektion liefert Kennungen und Zeitpunkt, nie Werte aus der Datei", 
   });
   assert.deepEqual(full.pending.ids, ["feature.merging"]);
   assert.doesNotMatch(JSON.stringify(full.pending), /SECRET/);
+});
+
+test("die Verkettung zeigt bis zum Reload die wirksame Frist und Betriebsart", async () => {
+  const config = { recall: { supersession: { timeoutMs: 150, mode: "off" } } };
+  const saved = resolveEffectiveConfig({ recall: { supersession: { timeoutMs: 250, mode: "shadow" } } });
+  const html = await render({ config, extra: { fileConfig: { status: "ok", config: saved, mtimeMs: Date.now() } } });
+  assert.match(html, /2 saved changes not yet running/);
+  assert.match(html, /Supersession timeout \(ms\)<span class="pending-mark"/);
+  assert.match(html, /Supersession mode<span class="pending-mark"/);
+  assert.match(html, /<output[^>]*>150 ms<\/output>/);
+  assert.match(html, /Supersession lookup is off/);
 });
 
 function host(agents = 3) {

@@ -40,13 +40,26 @@ describe("createEngine", () => {
     const internals = internalsOf(engine);
     assert.equal(typeof internals.pool.withDb, "function");
     assert.equal(typeof internals.runPlur1busCommand, "function", "the command runner is built without a registerCommand host");
-    assert.equal(internals.jobs.list().length, 19);
+    assert.equal(internals.jobs.list().length, 20);
     await engine.close({ budgetMs: 5_000 });
   });
 
   it("index.js is the thin shell", () => {
     const lines = readFileSync(runtimeSourcePath("index.js"), "utf8").split("\n").length;
     assert.ok(lines <= 220, `index.js has ${lines} lines`);
+  });
+
+  it("omits memory_expand from the published tool specs when switched off", async () => {
+    const host = createStubHost({ stateDir: makeTempDir("plur1bus-ce-expand-state-") });
+    const engine = createEngine(host, stubConfig(makeTempDir("plur1bus-ce-expand-db-"), {
+      recall: { expandTool: { enabled: false } },
+    }));
+    try {
+      assert.equal(engine.tools.some(tool => tool.name === "memory_expand"), false);
+      assert.equal(engine.tools.some(tool => tool.name === "memory_recall"), true);
+    } finally {
+      await engine.close({ budgetMs: 5_000 });
+    }
   });
 
   it("close() is idempotent", async () => {

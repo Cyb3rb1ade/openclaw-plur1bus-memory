@@ -8,6 +8,7 @@ const manifest = JSON.parse(readFileSync(new URL("../openclaw.plugin.json", impo
 const credentialPaths = Object.freeze([
   "embedding.apiKey",
   "embedding.fallback.apiKey",
+  "reminders.jev.apiKey",
   "captureChunkingJev.apiKey",
   "reranker.apiKey",
   "merging.apiKey",
@@ -37,6 +38,7 @@ describe("PLUR1BUS SecretInput manifest", () => {
       { source: "exec", provider: "vault", id: "plur1bus/embedding" },
     ]) {
       assert.deepStrictEqual(validatePluginConfig({ embedding: { apiKey } }).embedding.apiKey, apiKey);
+      assert.deepStrictEqual(validatePluginConfig({ reminders: { jev: { apiKey } } }).reminders.jev.apiKey, apiKey);
     }
   });
 
@@ -53,6 +55,10 @@ describe("PLUR1BUS SecretInput manifest", () => {
       assert.throws(
         () => validatePluginConfig({ embedding: { apiKey } }),
         (error) => error?.configPath?.startsWith("plugins.entries.memory-lancedb-namespaced.config.embedding.apiKey"),
+      );
+      assert.throws(
+        () => validatePluginConfig({ reminders: { jev: { apiKey } } }),
+        { name: "ConfigContractError" },
       );
     }
   });

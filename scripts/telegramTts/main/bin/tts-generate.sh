@@ -1,6 +1,6 @@
 #!/bin/bash
 # TTS Audio Generator for German voices
-# Usage: tts-generate.sh <text> <voice> <output-file>
+# Usage: tts-generate.sh <text|--stdin> <voice> <output-file> [agent-id]
 #
 # Local voices (sherpa-onnx/Piper): thorsten, miro, dii, glados, kerstin, ramona
 # ElevenLabs (cloud, Abo):         el-otto, el-ben, el-mark, el-susi, el-lea, el-ava, el:<voice_id>
@@ -11,6 +11,9 @@
 set -e
 
 TEXT="$1"
+if [ "$TEXT" = "--stdin" ]; then
+  TEXT=$(cat)
+fi
 VOICE="${2:-thorsten}"
 OUTPUT="${3:-/tmp/tts-output.wav}"
 
@@ -33,7 +36,7 @@ MODELS_DIR="/root/.openclaw/tools/sherpa-onnx-tts/models"
 
 # Filter thinking/reasoning blocks from text
 filter_text() {
-  echo "$1" | sed -E '
+  printf '%s\n' "$1" | sed -E '
     /<thinking>/,/<\/thinking>/d
     /<extended-thinking>/,/<\/extended-thinking>/d
     /<reasoning>/,/<\/reasoning>/d
@@ -41,22 +44,12 @@ filter_text() {
   ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
 }
 
-FILTERED_TEXT=$(filter_text "$TEXT")
+source /root/.openclaw/tools/tts-limits.sh
+FILTERED_TEXT=$(filter_text "$TEXT" | limit_speech_text "$VOICE")
 
 if [ -z "$FILTERED_TEXT" ]; then
   echo "❌ No text to convert after filtering" >&2
   exit 1
-fi
-
-# Truncate if too long (max 5000 chars)
-if [ ${#FILTERED_TEXT} -gt 5000 ]; then
-  FILTERED_TEXT="${FILTERED_TEXT:0:5000}..."
-fi
-
-# Ensure text ends with punctuation — Edge TTS cuts off last words without it
-last_char="${FILTERED_TEXT: -1}"
-if [[ "$last_char" != "." && "$last_char" != "!" && "$last_char" != "?" && "$last_char" != "…" ]]; then
-  FILTERED_TEXT="${FILTERED_TEXT}."
 fi
 
 # --- Edge TTS (cloud, neural quality) ---
@@ -77,7 +70,7 @@ esac
 
 if [ -n "${EDGE_VOICE:-}" ]; then
   TMP_MP3="${OUTPUT%.wav}.mp3"
-  edge-tts --voice "$EDGE_VOICE" --text "$FILTERED_TEXT" --write-media "$TMP_MP3" 2>/dev/null
+  printf '%s' "$FILTERED_TEXT" | edge-tts --voice "$EDGE_VOICE" --file /dev/stdin --write-media "$TMP_MP3" 2>/dev/null
   # Convert MP3→WAV so caller gets consistent format
   ffmpeg -y -i "$TMP_MP3" "$OUTPUT" >/dev/null 2>&1
   rm -f "$TMP_MP3"
@@ -118,14 +111,12 @@ if [ -z "$ONNX_FILE" ]; then
   exit 1
 fi
 
-"$RUNTIME_DIR/bin/sherpa-onnx-offline-tts" \
+if "$RUNTIME_DIR/bin/sherpa-onnx-offline-tts" \
   --vits-model="$ONNX_FILE" \
   --vits-tokens="$MODEL_DIR/tokens.txt" \
   --vits-data-dir="$MODEL_DIR/espeak-ng-data" \
   --output-filename="$OUTPUT" \
-  "$FILTERED_TEXT" 2>&1 | grep -v "parse-options.cc" || true
-
-if [ -f "$OUTPUT" ]; then
+  "$FILTERED_TEXT" >/dev/null 2>&1 && [ -s "$OUTPUT" ]; then
   echo "✅ Audio generated: $OUTPUT"
 else
   echo "❌ Audio generation failed" >&2

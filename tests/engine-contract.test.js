@@ -17,6 +17,7 @@ import { makeTempDir } from "./helpers/temp-dir.js";
 const config = (baseDbPath) => ({
   baseDbPath,
   embedding: { provider: "local-transformers", local: { dimensions: 384 } },
+  reranker: { enabled: false },
   autoCapture: false, autoRecall: true,
   neo: { enabled: false }, gc: { enabled: false }, obsidianBridge: { enabled: false },
   merging: { enabled: false }, dreaming: { enabled: false }, skillMiner: { enabled: false },
@@ -44,13 +45,13 @@ const provedPrincipal = { ...principal, trust: "proved" };
 const agent = { origin: "user", background: false };
 
 describe("Engine", () => {
-  it("reports contract 1.13.0, 19 jobs, the tools and a status", async () => {
+  it("reports contract 1.13.0, 20 jobs, the tools and a status", async () => {
     const engine = createEngine(createStubHost({ stateDir: makeTempDir("ec-state-") }), config(makeTempDir("ec-db-")));
-    assert.equal(engine.contract, "1.16.0");
-    assert.equal(engine.jobs.list().length, 19);
-    assert.deepEqual(engine.tools.map((t) => t.name).sort(), ["knowledge_update", "memory_forget", "memory_recall", "memory_search", "memory_store"]);
+    assert.equal(engine.contract, "1.17.0");
+    assert.equal(engine.jobs.list().length, 20);
+    assert.deepEqual(engine.tools.map((t) => t.name).sort(), ["knowledge_update", "memory_expand", "memory_forget", "memory_recall", "memory_search", "memory_store"]);
     const status = await engine.status();
-    assert.equal(status.contract, "1.16.0");
+    assert.equal(status.contract, "1.17.0");
     assert.deepEqual(status.jobs, { ledger: "ok", agents: [] });
     assert.equal(status.models.embedder.state, "loading");
     assert.equal(status.models.reranker.state, "disabled");
@@ -463,8 +464,8 @@ describe("Engine", () => {
 
   it("contract 1.13.0 exposes a typed MemoryOps surface", async () => {
     const engine = createEngine(createStubHost(), {});
-    assert.equal(engine.contract, "1.16.0");
-    assert.equal((await engine.status()).contract, "1.16.0");
+    assert.equal(engine.contract, "1.17.0");
+    assert.equal((await engine.status()).contract, "1.17.0");
     for (const m of ["list", "show", "forget", "correct", "share", "state", "propose", "import", "rebind", "unbind", "unimport", "link"]) {
       assert.equal(typeof engine.memory[m], "function", `engine.memory.${m}`);
     }

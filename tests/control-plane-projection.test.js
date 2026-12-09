@@ -337,12 +337,14 @@ describe("legacy dreaming sidecar compatibility switch", () => {
   });
 
   it("keeps every other feature on by default", () => {
-    // Opt-in by their own schema defaults: these three are off until switched
-    // on, and the dashboard says so on their cards.
-    const optIn = new Set(["conversationReactivationRecall", "morningReview", "eveningReview"]);
+    // v7.25.1: every PLUR1BUS feature is on by default (opt-out) behind its
+    // safety gates; only the legacy OpenClaw dreamingSidecarCompat stays off.
     for (const entry of FEATURE_DEFINITIONS) {
-      if (entry.name === "dreamingSidecarCompat") continue;
-      assert.equal(entry.defaultValue, optIn.has(entry.name) ? false : true, `${entry.name} default`);
+      if (entry.name === "dreamingSidecarCompat") {
+        assert.equal(entry.defaultValue, false, `${entry.name} default`);
+        continue;
+      }
+      assert.equal(entry.defaultValue, true, `${entry.name} default`);
     }
   });
 });

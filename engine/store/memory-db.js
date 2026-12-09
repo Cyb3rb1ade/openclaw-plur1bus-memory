@@ -14,7 +14,8 @@ import { normalizeImportanceStatus } from "../../lib/importance-status.js";
 import { transitionEpistemicStatus } from "../../lib/epistemic-status.js";
 import { buildValidTimeClosePatch } from "../../lib/valid-time.js";
 import { checkAccess } from "../../lib/acl-middleware.js";
-import { appendDestructiveOpLog, resolveInside, safeStatus, safeTimestamp, safeUuid } from "../../lib/sql-safety.js";
+import { appendDestructiveOpLog, resolveInside, safeStatus, safeTimestamp, safeUuid, sqlString } from "../../lib/sql-safety.js";
+import { isSourceMessageId } from "../../lib/source-message-id.js";
 import { coerceNewWriteEpistemicStatus } from "../../lib/epistemic-capture.js";
 import { readEpistemicCutoff } from "../../lib/epistemic-cutoff.js";
 import { assertCardWriteAllowed, isContentChangingUpdate, splitAgentDbPath } from "../../lib/tombstone-write-guard.js";
@@ -22,6 +23,7 @@ import { isNeoRecordAccessible } from "../../lib/neo-arch.js";
 import { TimeoutError, withTimeout } from "../../lib/with-timeout.js";
 import { isAbortError } from "../../lib/abort.js";
 import { safeDebug, settleSafeWarning } from "../../lib/safe-logging.js";
+import { GROUP_SPEAKER_FIELDS, groupSpeakerBody, groupSpeakerFields, groupSpeakerKey, readAddressedToAgent } from "../../lib/group-speaker-context.js";
 import { deserializeEmotionalValence } from "../../lib/emotion.js";
 import { resolveHalfLifeDays } from "../../lib/memory-dynamics.js";
 import { PURGE_THROTTLE_MS, purgeThrottleMap } from "../runtime/debug-log.js";
@@ -70,6 +72,14 @@ async function waitForTimeoutSettlement(error) {
   return waited
     ? { waited, status: "rejected", error: currentError }
     : { waited: false, status: "unavailable", error };
+}
+
+// Only capture creates a direct message link. Rewrites detach it; other patches leave it alone.
+function patchExistingRow(existing, patch) {
+  const values = patch && typeof patch === "object" ? { ...patch } : {};
+  delete values.sourceMessageId;
+  if ("sourceMessageId" in existing && isContentChangingUpdate(existing, values)) values.sourceMessageId = "";
+  return values;
 }
 
 function normalizeVectorValue(vector) {
@@ -160,9 +170,14 @@ class MemoryDB {
     this.backgroundDiagnosticErrorOverflow = 0;
     this.initCleanupErrors = [];
     this.schemaFieldNames = null;
+    this.captureSourceIndex = null;
     this._writeCounter = 0;
     this._reindexing = false;
     this._lastReindexAt = 0;
+    // Only ever caches `true` (never `false`), so cross-process writes stay
+    // immediately visible under readConsistencyInterval: 0.
+    this._hasRowsKnownTrue = false;
+    this._scalarIndexesEnsured = false;
     this.isShuttingDown = false;
     this.isShutdown = false;
   }
@@ -296,6 +311,7 @@ class MemoryDB {
     this.table = null;
     this.db = null;
     this.schemaFieldNames = null;
+    this.captureSourceIndex = null;
 
     const completion = (async () => {
       let rawStatus = "fulfilled";
@@ -436,6 +452,9 @@ class MemoryDB {
       this.table = null;
       this.db = null;
       this.schemaFieldNames = null;
+      this.captureSourceIndex = null;
+      this._hasRowsKnownTrue = false;
+      this._scalarIndexesEnsured = false;
     }
     return errors;
   }
@@ -525,7 +544,15 @@ class MemoryDB {
     if (normalized.agentId == null) normalized.agentId = "";
     if (normalized.storedBy == null) normalized.storedBy = "";
     if (normalized.sourceTurnId == null) normalized.sourceTurnId = "";
+    normalized.sourceMessageId = isSourceMessageId(normalized.sourceMessageId) ? normalized.sourceMessageId : "";
+    if (normalized.sourceMessageId && this.schemaFieldNames && !this.schemaFieldNames.has("sourceMessageId")) {
+      throw new Error("Cannot preserve message provenance: sourceMessageId column missing");
+    }
     if (normalized.sourceMessageRole == null) normalized.sourceMessageRole = "";
+    for (const field of GROUP_SPEAKER_FIELDS) normalized[field] ??= "";
+    // A text column supports the three states even on single-row LanceDB writes.
+    const addressed = readAddressedToAgent(normalized.addressedToAgent);
+    normalized.addressedToAgent = addressed === null ? "" : String(addressed);
     if (normalized.sourceTimestamp == null) normalized.sourceTimestamp = 0;
     if (normalized.sourceUrl == null) normalized.sourceUrl = "";
     if (normalized.evidenceQuote == null) normalized.evidenceQuote = "";
@@ -568,12 +595,14 @@ class MemoryDB {
     if (normalized.workspaceKey == null) normalized.workspaceKey = "";
     if (normalized.memoryKind == null) normalized.memoryKind = "memory";
     if (normalized.reminderStatus == null) normalized.reminderStatus = "";
+    if (normalized.reminderDeliveryChannel == null) normalized.reminderDeliveryChannel = "";
     if (normalized.remindAt == null) normalized.remindAt = 0;
     if (normalized.remindedAt == null) normalized.remindedAt = 0;
     if (normalized.dispatchedAt == null) normalized.dispatchedAt = 0;
     if (normalized.acknowledgedAt == null) normalized.acknowledgedAt = 0;
     if (normalized.cancelledAt == null) normalized.cancelledAt = 0;
     if (normalized.reminderKey == null) normalized.reminderKey = "";
+    if (normalized.reminderQuestionText == null) normalized.reminderQuestionText = "";
     if (normalized.dispatchCount == null) normalized.dispatchCount = 0;
     if (normalized.lastDispatchAttemptAt == null) normalized.lastDispatchAttemptAt = 0;
     if (normalized.nextDispatchAttemptAt == null) normalized.nextDispatchAttemptAt = 0;
@@ -592,6 +621,10 @@ class MemoryDB {
     // 7.20.10: Aus welchem Text der Vektor stammt (lib/embedding-text.js).
     // Ohne Angabe: der gespeicherte Text ("raw").
     if (normalized.embeddingTextMode == null || normalized.embeddingTextMode === "") normalized.embeddingTextMode = "raw";
+    // 7.25.3: Kontextkopf der Einbettung; Tabellen ohne die Spalten filtert
+    // schemaFieldNames unten wieder heraus.
+    if (normalized.embeddingContextHeader == null) normalized.embeddingContextHeader = "";
+    if (normalized.embeddingContextVersion == null) normalized.embeddingContextVersion = 0;
     // 7.21.2: Vertraulichkeit (lib/sensitivity.js); '' = nicht eingestuft.
     if (normalized.sensitivity == null) normalized.sensitivity = "";
     if (normalized.sensitivitySource == null) normalized.sensitivitySource = "";
@@ -693,6 +726,7 @@ class MemoryDB {
             { name: 'agentId', type: textField.type, valueSql: "''", securityCritical: true },
             { name: 'storedBy', valueSql: "''" },
             { name: 'sourceTurnId', valueSql: "''" },
+            { name: 'sourceMessageId', valueSql: "''" },
             { name: 'sourceMessageRole', valueSql: "''" },
             { name: 'sourceTimestamp', valueSql: '0' },
             { name: 'sourceUrl', valueSql: "''" },
@@ -734,12 +768,14 @@ class MemoryDB {
             { name: 'updatedAt', valueSql: '0' },
             { name: 'memoryKind', valueSql: "'memory'" },
             { name: 'reminderStatus', valueSql: "''" },
+            { name: 'reminderDeliveryChannel', valueSql: "''" },
             { name: 'remindAt', valueSql: '0' },
             { name: 'remindedAt', valueSql: '0' },
             { name: 'dispatchedAt', valueSql: '0' },
             { name: 'acknowledgedAt', valueSql: '0' },
             { name: 'cancelledAt', valueSql: '0' },
             { name: 'reminderKey', valueSql: "''" },
+            { name: 'reminderQuestionText', valueSql: "''" },
             { name: 'dispatchCount', valueSql: '0' },
             { name: 'lastDispatchAttemptAt', valueSql: '0' },
             { name: 'nextDispatchAttemptAt', valueSql: '0' },
@@ -771,12 +807,20 @@ class MemoryDB {
             // 'clean-v1'/'clean-v1-nospeaker' (lib/embedding-text.js). Bestand
             // = 'raw'; scripts/reembed-clean.mjs bettet ihn bereinigt neu ein.
             { name: 'embeddingTextMode', valueSql: "'raw'" },
+            // 7.25.3: Kontextkopf, der mit in den Vektor einging
+            // (embedding.cleanText.contextual), und die Regelversion des
+            // Kopfes. '' / 0 = kein Kopf (Bestand). Ein contextual-Etikett
+            // gilt nur mit gespeichertem Kopf (lib/embedding-text.js).
+            { name: 'embeddingContextHeader', valueSql: "''" },
+            { name: 'embeddingContextVersion', valueSql: '0' },
             // 7.21.2: Vertraulichkeit 'banal'|'personal'|'confidential' und
             // wer sie bestimmt hat ('rules'|'llm'). Bestand = '' (nicht
             // eingestuft); fremd und uneingestuft zählt im Auto-Recall als
             // vertraulich (lib/recall-context.js).
             { name: 'sensitivity', valueSql: "''" },
             { name: 'sensitivitySource', valueSql: "''" },
+            ...GROUP_SPEAKER_FIELDS.map((name) => ({ name, valueSql: "''" })),
+            { name: "addressedToAgent", valueSql: "''" },
           ];
 
           for (const col of allColumns) {
@@ -824,6 +868,7 @@ class MemoryDB {
             agentId: "",
             storedBy: "",
             sourceTurnId: "",
+            sourceMessageId: "",
             sourceMessageRole: "",
             sourceTimestamp: 0,
             sourceUrl: "",
@@ -861,12 +906,14 @@ class MemoryDB {
             workspaceKey: "",
             memoryKind: "memory",
             reminderStatus: "",
+            reminderDeliveryChannel: "",
             remindAt: 0,
             remindedAt: 0,
             dispatchedAt: 0,
             acknowledgedAt: 0,
             cancelledAt: 0,
             reminderKey: "",
+            reminderQuestionText: "",
             dispatchCount: 0,
             lastDispatchAttemptAt: 0,
             nextDispatchAttemptAt: 0,
@@ -882,11 +929,15 @@ class MemoryDB {
             // lib/valid-time.js for the semantics; `0` = "no known bound in
             // that direction", not the Unix epoch.
             validFrom: 0,
+            ...groupSpeakerFields(),
+            addressedToAgent: "",
             validUntil: 0,
             // 7.12.70 chunking; see the migration list above.
             chunkGroupId: "",
             sessionKey: "",
             embeddingTextMode: "raw",
+            embeddingContextHeader: "",
+            embeddingContextVersion: 0,
             sensitivity: "",
             sensitivitySource: "",
           },
@@ -904,6 +955,9 @@ class MemoryDB {
           await this._write(this.table.delete('id = "__schema__"'), "MemoryDB.deleteSchemaRow");
         }
         await this.refreshSchemaFields();
+        if (!this.readOnly && this.table) {
+          await this.ensureScalarIndexes();
+        }
       } catch (error) {
         if (this._deferTimedOutInitCleanup(error)) throw error;
         const cleanupErrors = await this._closeHandles("failed-init");
@@ -932,9 +986,55 @@ class MemoryDB {
     }
   }
 
-  async store(entry) {
-    this._assertWritable("store");
-    await this.init();
+  async ensureScalarIndexes() {
+    if (this.readOnly || !this.table || this._scalarIndexesEnsured) return;
+    if (typeof this.table.listIndices !== "function" || typeof this.table.createIndex !== "function") return;
+    try {
+      const lance = this.lancedbProvider ? await this.lancedbProvider() : await getLanceDB();
+      const indexApi = lance?.Index;
+      if (!indexApi) return;
+      const existing = await this._read(this.table.listIndices(), "MemoryDB.scalarIndexes.list");
+      const indices = Array.isArray(existing) ? existing : [];
+      const hasColIndex = (col, type) => indices.some(
+        (idx) => Array.isArray(idx?.columns) && idx.columns.length === 1 && idx.columns[0] === col
+          && String(idx.indexType || "").toLowerCase() === type,
+      );
+      let allReady = true;
+      if (this.schemaFieldNames?.has("id") && typeof indexApi.btree === "function" && !hasColIndex("id", "btree")) {
+        try {
+          await this._write(this.table.createIndex("id", { config: indexApi.btree(), replace: false }), "MemoryDB.scalarIndexes.id");
+        } catch (err) {
+          if (err instanceof TimeoutError) throw err;
+          allReady = false;
+        }
+      }
+      if (this.schemaFieldNames?.has("memoryKind") && typeof indexApi.bitmap === "function" && !hasColIndex("memoryKind", "bitmap")) {
+        try {
+          await this._write(this.table.createIndex("memoryKind", { config: indexApi.bitmap(), replace: false }), "MemoryDB.scalarIndexes.memoryKind");
+        } catch (err) {
+          if (err instanceof TimeoutError) throw err;
+          allReady = false;
+        }
+      }
+      if (allReady) this._scalarIndexesEnsured = true;
+    } catch (err) {
+      if (err instanceof TimeoutError) throw err;
+      // Non-fatal: older tables/mocks without scalar index support continue with flat scans.
+      this.logger?.debug?.(`memory-lancedb-namespaced: scalar index setup skipped: ${describeError(err)}`);
+    }
+  }
+
+  async _hasAnyRows(opName) {
+    if (this._hasRowsKnownTrue) return true;
+    const count = await this._read(this.table.countRows(), opName);
+    if (count > 0) {
+      this._hasRowsKnownTrue = true;
+      return true;
+    }
+    return false;
+  }
+
+  _prepareEntryForStore(entry, baseDbPath, agentId, cutoffState) {
     const text = typeof entry?.text === "string" ? entry.text.trim() : "";
     const summary = typeof entry?.summary === "string" ? entry.summary.trim() : "";
     if (!text && !summary) {
@@ -951,35 +1051,68 @@ class MemoryDB {
     // hierher, an dieselbe Stelle, an der schon epistemicStatus nachgezogen
     // wird. Leer heisst "nicht aufgeteilt"; wer eine Gruppe hat, behaelt sie.
     if (entry && entry.chunkGroupId == null) entry.chunkGroupId = "";
-    const { baseDbPath, agentId } = splitAgentDbPath(this.dbPath);
-    const cutoffState = readEpistemicCutoff(baseDbPath);
     if (
       (cutoffState.reason === "cutoff_missing_after_upgrade" || cutoffState.reason === "cutoff_read_error")
       && entry.epistemicStatus === "observed"
     ) {
       entry.epistemicStatus = "untrusted";
     }
-    const guard = assertCardWriteAllowed({
+    const guardContext = {
       baseDbPath,
       agentId: entry.agentId || entry.storedBy || agentId,
       text: text || summary,
       scope: entry.scope || "agent-private",
       workspaceIdentity: entry.workspaceId || entry.workspaceKey || "",
       ownerUserId: entry.ownerUserId || "",
-    });
+    };
+    let guard = assertCardWriteAllowed(guardContext);
+    if (guard.allowed && entry.origin === "group") {
+      const body = groupSpeakerBody(entry).trim();
+      if (body && body !== text) guard = assertCardWriteAllowed({ ...guardContext, text: body });
+    }
     if (!guard.allowed) {
       const error = new Error("tombstone_blocked");
       error.action = "tombstone_blocked";
       error.reason = "tombstone_blocked";
       throw error;
     }
-    await this._write(this.table.add([this.normalizeEntryForTable(entry)]), "MemoryDB.store");
+    return this.normalizeEntryForTable(entry);
+  }
+
+  async store(entry) {
+    this._assertWritable("store");
+    await this.init();
+    const { baseDbPath, agentId } = splitAgentDbPath(this.dbPath);
+    const cutoffState = readEpistemicCutoff(baseDbPath);
+    const normalized = this._prepareEntryForStore(entry, baseDbPath, agentId, cutoffState);
+    await this._write(this.table.add([normalized]), "MemoryDB.store");
+    this._hasRowsKnownTrue = true;
     this._writeCounter++;
     if (this._writeCounter % REINDEX_WRITE_THRESHOLD === 0) {
       this._maybeReindex().catch((err) => {
         this.logger?.warn?.(`memory-lancedb-namespaced: reindex scheduling failed: ${describeError(err)}`);
       });
     }
+  }
+
+  async storeBatch(entries) {
+    this._assertWritable("storeBatch");
+    await this.init();
+    if (!Array.isArray(entries) || entries.length === 0) return [];
+    const { baseDbPath, agentId } = splitAgentDbPath(this.dbPath);
+    const cutoffState = readEpistemicCutoff(baseDbPath);
+    const normalizedRows = entries.map((entry) => this._prepareEntryForStore(entry, baseDbPath, agentId, cutoffState));
+    await this._write(this.table.add(normalizedRows), "MemoryDB.storeBatch");
+    this._hasRowsKnownTrue = true;
+    const prevBucket = Math.floor(this._writeCounter / REINDEX_WRITE_THRESHOLD);
+    this._writeCounter += normalizedRows.length;
+    const nextBucket = Math.floor(this._writeCounter / REINDEX_WRITE_THRESHOLD);
+    if (nextBucket > prevBucket) {
+      this._maybeReindex().catch((err) => {
+        this.logger?.warn?.(`memory-lancedb-namespaced: reindex scheduling failed: ${describeError(err)}`);
+      });
+    }
+    return entries;
   }
 
   /**
@@ -1094,6 +1227,8 @@ class MemoryDB {
     this._reindexing = true;
     try {
       const count = await this._read(this.table.countRows(), "MemoryDB.countRows");
+      if (count > 0) this._hasRowsKnownTrue = true;
+      await this.ensureScalarIndexes();
       if (count < REINDEX_MIN_ROWS) return;
       const lance = await getLanceDB();
       await this._write(this.table.createIndex("vector", {
@@ -1113,8 +1248,7 @@ class MemoryDB {
 
   async search(vector, limit = 5, minScore = 0.3) {
     await this.init();
-    const count = await this._read(this.table.countRows(), "MemoryDB.search.countRows");
-    if (count === 0) return [];
+    if (!(await this._hasAnyRows("MemoryDB.search.countRows"))) return [];
     const results = await this.vectorSearchActive(vector, limit);
     const mapped = results.map((r) => ({
       entry: {
@@ -1124,6 +1258,17 @@ class MemoryDB {
         text: r.text,
         summary: r.summary || "",
         origin: r.origin || "dm",
+        sessionKey: r.sessionKey || "",
+        sensitivity: r.sensitivity || "",
+        sensitivitySource: r.sensitivitySource || "",
+        ...(isSourceMessageId(r.sourceMessageId) ? {
+          sourceMessageId: r.sourceMessageId, sessionKey: r.sessionKey || "", sourceMessageRole: r.sourceMessageRole || "",
+        } : {}),
+        ...(r.origin === "group" ? {
+          ...groupSpeakerFields(r), sourceMessageRole: r.sourceMessageRole || "", sessionKey: r.sessionKey || "",
+          sourceTurnId: r.sourceTurnId || "", addressedToAgent: readAddressedToAgent(r.addressedToAgent),
+          embeddingTextMode: r.embeddingTextMode || "raw",
+        } : {}),
         category: r.category,
         importance: r.importance ?? 0.5,
         createdAt: r.createdAt,
@@ -1173,6 +1318,10 @@ class MemoryDB {
         lastDispatchAttemptAt: r.lastDispatchAttemptAt ?? 0,
         nextDispatchAttemptAt: r.nextDispatchAttemptAt ?? 0,
         epistemicStatus: r.epistemicStatus || "",
+        validFrom: r.validFrom ?? 0,
+        validUntil: r.validUntil ?? 0,
+        importanceStatus: r.importanceStatus || "",
+        chunkGroupId: r.chunkGroupId || "",
       },
       score: distanceToScore(r._distance),
     }));
@@ -1181,8 +1330,7 @@ class MemoryDB {
 
   async findSimilar(vector, text, threshold = 0.95) {
     await this.init();
-    const count = await this._read(this.table.countRows(), "MemoryDB.findSimilar.countRows");
-    if (count === 0) return [];
+    if (!(await this._hasAnyRows("MemoryDB.findSimilar.countRows"))) return [];
     const results = await this.vectorSearchActive(vector, 10);
     return results
       .filter((r) => {
@@ -1192,15 +1340,60 @@ class MemoryDB {
       .map((r) => ({ entry: r, score: distanceToScore(r._distance) }));
   }
 
+  async _ensureCaptureSourceIndex() {
+    const hasIndex = async () => (await this._read(this.table.listIndices(), "MemoryDB.captureSource.indices"))
+      .some(index => index.columns.length === 1 && index.columns[0] === "sourceMessageId" && index.indexType.toLowerCase() === "btree");
+    if (await hasIndex()) return;
+    const lance = this.lancedbProvider ? await this.lancedbProvider() : await getLanceDB();
+    try {
+      await this._write(this.table.createIndex("sourceMessageId", {
+        config: lance.Index.btree(), replace: false,
+      }), "MemoryDB.captureSource.createIndex");
+    } catch (error) {
+      // Another writable handle may have finished the same index concurrently.
+      if (error instanceof TimeoutError || !(await hasIndex())) throw error;
+    }
+  }
+
+  /**
+   * Read all physical siblings of a captured original from this leased store.
+   * @param {string} sourceMessageId Opaque conversation- or transcript-scoped key.
+   * @returns {Promise<object[]>} Matching source rows with their text and capture attribution; vectors are omitted.
+   */
+  async findCaptureRowsBySourceMessageId(sourceMessageId) {
+    if (!isSourceMessageId(sourceMessageId)) return [];
+    await this.init();
+    if (!this.schemaFieldNames?.has("sourceMessageId")) {
+      if (this.readOnly) return [];
+      throw new Error("Cannot verify message provenance: sourceMessageId column missing");
+    }
+    if (!this.readOnly) {
+      const ready = this.captureSourceIndex ??= this._ensureCaptureSourceIndex();
+      try {
+        await ready;
+      } catch (error) {
+        if (this.captureSourceIndex === ready) this.captureSourceIndex = null;
+        throw error;
+      }
+    }
+    this._assertTrustedPath();
+    const fields = ["id", "text", "sourceMessageId", "sourceTurnId", "sourceMessageRole", "chunkGroupId",
+      "sessionKey", "status", "origin", "addressedToAgent", "embeddingTextMode", ...GROUP_SPEAKER_FIELDS];
+    const rows = await this._read(this.table.query().where(`sourceMessageId = ${sqlString(sourceMessageId)}`)
+      .select(fields.filter(field => this.schemaFieldNames.has(field))).toArray(), "MemoryDB.captureSource.rows");
+    return rows.map(row => ({ ...row, addressedToAgent: readAddressedToAgent(row.addressedToAgent) }));
+  }
+
   async findMergeCandidate(vector, mergeThreshold, duplicateThreshold) {
     await this.init();
-    const count = await this._read(this.table.countRows(), "MemoryDB.findMergeCandidate.countRows");
-    if (count === 0) return null;
+    if (!(await this._hasAnyRows("MemoryDB.findMergeCandidate.countRows"))) return null;
     const results = await this.vectorSearchActive(vector, 5);
-    const candidates = results
+    // Manual stores have no message attribution to carry into a replacement.
+    const candidates = results.filter((r) => !groupSpeakerKey(r))
       .map(r => ({
         entry: {
           id: r.id,
+          sourceMessageId: r.sourceMessageId || "",
           text: r.text,
           importance: r.importance ?? 0.5,
           agentId: r.agentId || "",
@@ -1234,7 +1427,7 @@ class MemoryDB {
         // AND binds tighter than OR in SQL, so appending the epistemicStatus
         // clause unparenthesized here would let an invalidated row with
         // status='active' through.
-        return await this._read(builder.where("(status = 'active' OR status IS NULL) AND epistemicStatus != 'invalidated'").limit(limit).toArray(), "MemoryDB.vectorSearchActive");
+        return await this._read(builder.where("(status = 'active' OR status = '' OR status IS NULL) AND (epistemicStatus IS NULL OR epistemicStatus != 'invalidated')").limit(limit).toArray(), "MemoryDB.vectorSearchActive");
       }
     } catch (err) {
       // Older LanceDB/query-builder surfaces and old schemas fall back here.
@@ -1255,8 +1448,7 @@ class MemoryDB {
   async searchDeleted(vector, limit, minScore = 0.3) {
     this._assertTrustedPath();
     await this.init();
-    const count = await this._read(this.table.countRows(), "MemoryDB.searchDeleted.countRows");
-    if (count === 0) return [];
+    if (!(await this._hasAnyRows("MemoryDB.searchDeleted.countRows"))) return [];
     const fetchLimit = Math.max(limit, Math.min(limit * 3, 100));
     let rows = null;
     try {
@@ -1283,6 +1475,7 @@ class MemoryDB {
     // safeUuid wirft Error wenn id nicht exakt UUID-Format hat
     const safe = safeUuid(id);
     await this._write(this.table.delete(`id = "${safe}"`), `MemoryDB.delete:${safe}`);
+    this._hasRowsKnownTrue = false;
   }
 
   /**
@@ -1305,7 +1498,7 @@ class MemoryDB {
     if (String(rows[0].status || "") === "deleted") {
       return { ok: true, alreadyTombstoned: true, id: safe };
     }
-    const values = { ...(patch || {}) };
+    const values = patchExistingRow(rows[0], patch);
     values.status = safeStatus("deleted");
     values.epistemicStatus = "invalidated";
     await this._write(this.table.update({ where: `id = "${safe}"`, values }), `MemoryDB.tombstone:${safe}`);
@@ -1319,6 +1512,45 @@ class MemoryDB {
     return rows && rows.length > 0 ? rows[0] : null;
   }
 
+  /**
+   * Batch lookup of memories by ID using chunked SQL `IN (...)` queries.
+   * @param {string[]} ids
+   * @returns {Promise<Map<string, object>>}
+   */
+  async getByIds(ids) {
+    await this.init();
+    const result = new Map();
+    if (!this.table || !Array.isArray(ids) || ids.length === 0) return result;
+    const safeIds = [];
+    const seen = new Set();
+    for (const raw of ids) {
+      if (typeof raw !== "string" || !raw) continue;
+      let safe;
+      try {
+        safe = safeUuid(raw);
+      } catch {
+        continue;
+      }
+      if (seen.has(safe)) continue;
+      seen.add(safe);
+      safeIds.push(safe);
+    }
+    if (safeIds.length === 0) return result;
+    const CHUNK_SIZE = 50;
+    for (let i = 0; i < safeIds.length; i += CHUNK_SIZE) {
+      const chunk = safeIds.slice(i, i + CHUNK_SIZE);
+      const inList = chunk.map((id) => sqlString(id)).join(", ");
+      const rows = await this._read(
+        this.table.query().where(`id IN (${inList})`).limit(chunk.length).toArray(),
+        `MemoryDB.getByIds:${chunk.length}`,
+      );
+      for (const row of rows || []) {
+        if (row?.id) result.set(row.id, row);
+      }
+    }
+    return result;
+  }
+
   async update(id, patch) {
     this._assertWritable("update");
     await this.init();
@@ -1328,18 +1560,26 @@ class MemoryDB {
       throw new Error(`Memory not found: ${id}`);
     }
     const existing = rows[0];
-    const patchObject = patch && typeof patch === "object" ? patch : {};
+    const patchObject = patchExistingRow(existing, patch);
     if (isContentChangingUpdate(existing, patchObject)) {
       const { baseDbPath, agentId } = splitAgentDbPath(this.dbPath);
       const nextText = Object.hasOwn(patchObject, "text") ? patchObject.text : existing.text;
-      const guard = assertCardWriteAllowed({
+      const guardContext = {
         baseDbPath,
         agentId: existing.agentId || existing.storedBy || agentId,
         text: nextText || patchObject.summary || existing.summary || "",
         scope: existing.scope || "agent-private",
         workspaceIdentity: existing.workspaceId || existing.workspaceKey || "",
         ownerUserId: existing.ownerUserId || "",
-      });
+      };
+      let guard = assertCardWriteAllowed(guardContext);
+      if (guard.allowed && (existing.origin === "group" || patchObject.origin === "group")) {
+        const proposed = groupSpeakerBody({ ...existing, ...patchObject, text: guardContext.text });
+        const body = (proposed === guardContext.text
+          ? groupSpeakerBody({ ...existing, text: guardContext.text })
+          : proposed).trim();
+        if (body && body !== guardContext.text) guard = assertCardWriteAllowed({ ...guardContext, text: body });
+      }
       if (!guard.allowed) {
         const error = new Error("tombstone_blocked");
         error.action = "tombstone_blocked";
@@ -1356,7 +1596,12 @@ class MemoryDB {
       const values = {};
       for (const [key, value] of Object.entries(patchObject)) {
         if (key === "id" || !schemaFields.has(key)) continue;
-        values[key] = key === "vector" ? normalizeVectorValue(value) : value;
+        if (key === "addressedToAgent") {
+          const addressed = readAddressedToAgent(value);
+          values[key] = addressed === null ? "" : String(addressed);
+        } else {
+          values[key] = key === "vector" ? normalizeVectorValue(value) : value;
+        }
       }
       if (Object.keys(values).length > 0) {
         await this._write(

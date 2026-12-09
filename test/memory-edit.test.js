@@ -426,7 +426,7 @@ const UUID_2 = '00000000-0000-4000-8000-000000000002';
 
 test('db-adapter updateCard mit Embedder: ruft embed() + persistiert neuen Text/Vektor', async () => {
   const fakeTable = makeFakeTable([
-    { id: UUID_1, text: 'alt-Inhalt', summary: 'alt', vector: [0.1, 0.2], createdAt: Date.now(), origin: 'dm', category: 'fakt' },
+    { id: UUID_1, text: 'alt-Inhalt', summary: 'alt', sourceMessageId: 'msg-' + 'a'.repeat(64), vector: [0.1, 0.2], createdAt: Date.now(), origin: 'dm', category: 'fakt' },
   ]);
   let embedCalls = 0;
   const fakeEmbedder = {
@@ -453,6 +453,8 @@ test('db-adapter updateCard mit Embedder: ruft embed() + persistiert neuen Text/
   assert.strictEqual(oldRow.status, 'superseded', 'alte Row ist superseded');
   assert.strictEqual(oldRow.supersededBy, res.id, 'alte Row verweist auf neue Version');
   assert.ok(newRow, 'neue Row existiert');
+  assert.strictEqual(oldRow.sourceMessageId, 'msg-' + 'a'.repeat(64));
+  assert.strictEqual(newRow.sourceMessageId, '');
   assert.strictEqual(newRow.text, 'neuer-Inhalt', 'Text aktualisiert');
   assert.deepStrictEqual(newRow.vector, ['neuer-Inhalt'.length / 100, 0.5], 'Vektor aktualisiert');
   assert.strictEqual(newRow.previousVersion, UUID_1, 'neue Row verweist auf Vorgänger');

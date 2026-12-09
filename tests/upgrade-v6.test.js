@@ -101,6 +101,28 @@ function assertInstallerPatchResult(actual, expectedEntry) {
   assert.ok(actual.plugins.allow.includes("memory-lancedb-namespaced"));
 }
 
+function applyLocalInstallerPatch(document, pluginEntry) {
+  const match = installerScript.match(/JQ_PATCH=\$\(cat <<'JQEOF'\n([\s\S]*?)\nJQEOF\n\)/);
+  assert.ok(match, "canonical JQ_PATCH heredoc missing");
+
+  const run = spawnSyncBounded(
+    "jq",
+    [
+      "--null-input",
+      "--argjson", "document", JSON.stringify(document),
+      "--argjson", "plugin_config", JSON.stringify(pluginEntry),
+      `$document | (${match[1]})`,
+    ],
+    {
+      encoding: "utf8",
+      env: childEnvironment(),
+      timeout: 30_000,
+    },
+  );
+  assert.strictEqual(run.status, 0, run.stderr);
+  return JSON.parse(run.stdout);
+}
+
 function getSchemaDefault(path) {
   const parts = path.split(".");
   let node = schema.configSchema.properties;
@@ -236,27 +258,18 @@ describe("Upgrade-Simulation: Config-Override funktioniert", () => {
 
 describe("Upgrade-Simulation: installer preserves backend selection", () => {
   it("executes the canonical local JQ patch without rewriting helper-returned entries", () => {
-    const match = installerScript.match(/JQ_PATCH=\$\(cat <<'JQEOF'\n([\s\S]*?)\nJQEOF\n\)/);
-    assert.ok(match, "canonical JQ_PATCH heredoc missing");
-
     for (const pluginEntry of installerPatchFixtures()) {
-      const run = spawnSyncBounded(
-        "jq",
-        [
-          "--null-input",
-          "--argjson", "document", JSON.stringify(installerDocument()),
-          "--argjson", "plugin_config", JSON.stringify(pluginEntry),
-          `$document | (${match[1]})`,
-        ],
-        {
-          encoding: "utf8",
-          env: childEnvironment(),
-          timeout: 30_000,
-        },
-      );
-      assert.strictEqual(run.status, 0, run.stderr);
-      assertInstallerPatchResult(JSON.parse(run.stdout), pluginEntry);
+      assertInstallerPatchResult(applyLocalInstallerPatch(installerDocument(), pluginEntry), pluginEntry);
     }
+  });
+
+  it("executes the canonical local JQ patch with an existing reminders object", () => {
+    const document = installerDocument();
+    const reminders = { decider: "parser", delivery: "prompt", jev: { apiKeyEnv: "TYPESAFE_API_KEY" } };
+    document.plugins.entries["memory-lancedb-namespaced"].config = { reminders };
+    const pluginEntry = { enabled: true, config: { reminders: { ...reminders, decider: "auto" } } };
+
+    assertInstallerPatchResult(applyLocalInstallerPatch(document, pluginEntry), pluginEntry);
   });
 
   it("executes the remote Node patch without rewriting helper-returned entries", () => {

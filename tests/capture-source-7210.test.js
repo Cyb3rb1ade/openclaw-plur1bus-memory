@@ -176,6 +176,18 @@ describe("Neo-Capture: Herkunft am Turn, Scope bleibt", () => {
     assert.match(turns[0].content, /drei passende Dokumente/);
   });
 
+  it("OpenClaw turnTainted true setzt Nutzer-Turns und Kandidaten auf untrusted", () => {
+    const text = "Immer dienstags nach dem Backup ausliefern";
+    const plain = turnEventsFromMessages([{ role: "user", content: text }], params);
+    assert.equal(plain[0].origin.trustLevel, "user_asserted");
+    const tainted = turnEventsFromMessages([{ role: "user", content: text }], { ...params, turnTainted: true });
+    assert.equal(tainted[0].origin.trustLevel, "untrusted");
+    assert.equal(tainted[0].id, plain[0].id, "die Turn-ID bleibt, nur das Vertrauen ändert sich");
+    const unknown = turnEventsFromMessages([{ role: "user", content: text }], { ...params, turnTainted: "unknown" });
+    assert.equal(unknown[0].origin.trustLevel, "user_asserted");
+    assert.equal(memoryCandidatesFromTurns(tainted)[0].origin.trustLevel, "untrusted");
+  });
+
   it("kurzer Sprachbefehl im Talk Mode und kurze Exec-Ausgabe werden Turns", () => {
     const turns = turnEventsFromMessages([
       { role: "user", content: "Talk Mode active. Reply in a concise, spoken tone.\n\nErinnere mich um 8 an Eva." },

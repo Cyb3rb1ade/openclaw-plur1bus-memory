@@ -55,10 +55,8 @@ const projectionFor = (config = {}) => buildControlPlaneProjection({
 });
 
 test("the reranker choices are the values the config schema accepts", () => {
-  // 7.5.1 to 7.5.5 told operators to set reranker.provider to "jina", which
-  // the schema rejects. Jina reranking is a local model, not a provider.
   const providers = new Set(RERANKER_CHOICES.map((choice) => choice.provider));
-  assert.deepEqual([...providers].sort(), ["cohere", "disabled", "local-transformers"]);
+  assert.deepEqual([...providers].sort(), ["cohere", "disabled", "jina", "local-transformers", "remote", "voyage"]);
   const jina = rerankerChoice("local-jina");
   assert.equal(jina.provider, "local-transformers");
   assert.match(jina.model, /^jinaai\/jina-reranker-v2/);
@@ -178,21 +176,21 @@ test("the migration confirmation never leaves the gateway", async () => {
   };
   // Without a fingerprint the plan is refused rather than guessed.
   assert.deepEqual(
-    await applyControlUiWriteAction({ action: "reembedding.plan", form: new URLSearchParams(), mode: "all", deps }),
+    await applyControlUiWriteAction({ action: "reembedding.plan", form: new URLSearchParams(), mode: "all", access: "admin", deps }),
     { ok: false, code: "denied_not_ready" },
   );
   deps.preparedTarget = () => ({ profileId: "e5-multilingual-384", fingerprintId: null });
-  assert.equal((await applyControlUiWriteAction({ action: "reembedding.plan", form: new URLSearchParams(), mode: "all", deps })).code, "denied_not_ready");
+  assert.equal((await applyControlUiWriteAction({ action: "reembedding.plan", form: new URLSearchParams(), mode: "all", access: "admin", deps })).code, "denied_not_ready");
 
   const fingerprintId = (await import("../lib/reembedding/fingerprint.js")).embeddingFingerprintId(embeddingPlanTarget("e5-multilingual-384").fingerprint);
   deps.preparedTarget = () => ({ profileId: "e5-multilingual-384", fingerprintId });
-  assert.deepEqual(await applyControlUiWriteAction({ action: "reembedding.plan", form: new URLSearchParams(), mode: "all", deps }), { ok: true, code: "reembedding_planned" });
+  assert.deepEqual(await applyControlUiWriteAction({ action: "reembedding.plan", form: new URLSearchParams(), mode: "all", access: "admin", deps }), { ok: true, code: "reembedding_planned" });
 
   const form = new URLSearchParams({ migration: "mig-1" });
-  assert.deepEqual(await applyControlUiWriteAction({ action: "reembedding.apply", form, mode: "all", deps }), { ok: true, code: "reembedding_applied" });
+  assert.deepEqual(await applyControlUiWriteAction({ action: "reembedding.apply", form, mode: "all", access: "admin", deps }), { ok: true, code: "reembedding_applied" });
   assert.deepEqual(applied, [["apply", "reemb_v1_secret"]], "the stored token is presented by the gateway, not by the browser");
   assert.deepEqual(
-    await applyControlUiWriteAction({ action: "reembedding.apply", form: new URLSearchParams({ migration: "other" }), mode: "all", deps }),
+    await applyControlUiWriteAction({ action: "reembedding.apply", form: new URLSearchParams({ migration: "other" }), mode: "all", access: "admin", deps }),
     { ok: false, code: "denied_token" },
     "an unknown migration has no confirmation",
   );
@@ -304,7 +302,8 @@ test("a writable page carries a nonce-bound submit script and names its own host
   assert.ok(nonce, `CSP must name a script nonce: ${csp}`);
   assert.match(csp, /connect-src http:\/\/127\.0\.0\.1:18789 https:\/\/127\.0\.0\.1:18789;/);
   assert.match(String(res.body), new RegExp(`<script nonce="${nonce}">`));
-  assert.match(String(res.body), /method: "GET", mode: "no-cors", credentials: "include"/);
+  assert.match(String(res.body), /method: "POST",\s+mode: "no-cors",\s+credentials: "include",\s+headers: \{ "content-type": "application\/x-www-form-urlencoded" \}/);
+  assert.doesNotMatch(String(res.body), /method: "GET"/, "7.25.4: a state change never rides on a GET");
   assert.match(String(res.body), /query\.set\("via", "fetch"\)/);
   // A sandboxed frame never fires the submit event, so the click is what is intercepted.
   assert.match(String(res.body), /button\.addEventListener\("click"/);
@@ -324,7 +323,7 @@ test("a writable page carries a nonce-bound submit script and names its own host
   assert.doesNotMatch(String(ro.body), /<script/);
 });
 
-test("a GET without the fetch marker never applies an action", async () => {
+test("a GET never applies an action", async () => {
   const applied = [];
   const tokens = createFormTokenStore();
   const handler = createControlUiHttpHandler({
@@ -336,7 +335,7 @@ test("a GET without the fetch marker never applies an action", async () => {
   const token = /name="form_token" value="([^"]+)"/.exec(String(page.body))[1];
   const plain = collectingResponse();
   await handler({ method: "GET", url: `/plugins/memory-lancedb-namespaced/control?form_token=${token}&action=compaction.start&partition=main`, headers: { host: "127.0.0.1:18789" } }, plain);
-  assert.equal(plain.statusCode, 200, "a bare link with parameters renders the page, it does not act");
+  assert.equal(plain.statusCode, 405, "a bare link with an action parameter is refused (POST only), it does not act");
   assert.deepEqual(applied, []);
   const readOnly = createControlUiHttpHandler({ getProjection: async () => projectionFor() });
   const ro = collectingResponse();
@@ -357,7 +356,7 @@ test("a fetch-submitted action answers without a redirect and shows its result e
   const token = /name="form_token" value="([^"]+)"/.exec(String(page.body))[1];
 
   const post = collectingResponse();
-  await handler(actionGet({ form_token: token, action: "compaction.start", partition: "main", via: "fetch" }), post);
+  await handler(formRequest({ form_token: token, action: "compaction.start", partition: "main", via: "fetch" }), post);
   assert.equal(post.statusCode, 204);
   assert.equal(post.getHeader("location"), undefined);
 
@@ -370,7 +369,7 @@ test("a fetch-submitted action answers without a redirect and shows its result e
 
   // A stale token through the fetch path is still refused, and the refusal is what the next page shows.
   const replay = collectingResponse();
-  await handler(actionGet({ form_token: token, action: "compaction.start", partition: "main", via: "fetch" }), replay);
+  await handler(formRequest({ form_token: token, action: "compaction.start", partition: "main", via: "fetch" }), replay);
   assert.equal(replay.statusCode, 204);
   const afterReplay = collectingResponse();
   await handler({ method: "GET", url: "/plugins/memory-lancedb-namespaced/control", headers: { host: "127.0.0.1:18789" } }, afterReplay);
@@ -379,7 +378,7 @@ test("a fetch-submitted action answers without a redirect and shows its result e
   // Results older than the window are dropped rather than shown late.
   const late = collectingResponse();
   const token2 = /name="form_token" value="([^"]+)"/.exec(String(afterReplay.body))[1];
-  await handler(actionGet({ form_token: token2, action: "compaction.start", partition: "main", via: "fetch" }), late);
+  await handler(formRequest({ form_token: token2, action: "compaction.start", partition: "main", via: "fetch" }), late);
   clock += 120_000;
   const expired = collectingResponse();
   await handler({ method: "GET", url: "/plugins/memory-lancedb-namespaced/control", headers: { host: "127.0.0.1:18789" } }, expired);

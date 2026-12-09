@@ -168,12 +168,16 @@ function createTable(dbPath) {
       let whereExpression = "";
       let resultLimit = Infinity;
       const builder = {
+        select() { return builder; },
         nearestTo(vector) { vectors.push(vector); return builder; },
         addQueryVector(vector) { vectors.push(vector); return builder; },
         where(expression) { whereExpression = String(expression); return builder; },
         limit(value) { resultLimit = Number(value); return builder; },
         async toArray() {
           const rows = readRows(dbPath);
+          if (whereExpression.startsWith("sourceMessageId IN (")) {
+            return rows.filter(row => row.sourceMessageId && whereExpression.includes("'" + row.sourceMessageId + "'"));
+          }
           if (whereExpression) {
             const match = whereExpression.match(/id\\s*=\\s*["']([^"']+)["']/i);
             const hiddenText = process.env.CAPTURE_HIDE_READBACK_TEXT || "";
@@ -238,7 +242,7 @@ export async function connect(dbPath) {
 `);
 }
 
-function createFixture(sessionText) {
+function createFixture(sessionText, { realLance = false } = {}) {
   // realpathSync: macOS tmpdir is a symlink (/var -> /private/var) and the
   // production code resolves real paths (resolveInside -> realpathSync), so
   // the preload's path comparison must see the resolved path too.
@@ -256,6 +260,11 @@ function createFixture(sessionText) {
   mkdirSync(sessionsDir, { recursive: true });
   mkdirSync(pluginDir, { recursive: true });
   createPluginFixture(pluginDir);
+  if (realLance) {
+    // The production script falls back to its installed LanceDB module while
+    // the fixture's embedder still runs offline.
+    rmSync(join(pluginDir, "node_modules", "@lancedb", "lancedb"), { recursive: true });
+  }
   writeFileSync(liveRotationPreloadPath, LIVE_ROTATION_PRELOAD, "utf8");
   writeFileSync(join(openClawDir, "openclaw.json"), JSON.stringify({
     agents: { list: [{ id: AGENT_ID }] },
@@ -272,6 +281,7 @@ function createFixture(sessionText) {
   return {
     sessionPath,
     statePath,
+    dbPath: join(openClawDir, "memory", "lancedb-namespaced", AGENT_ID),
     readState() {
       return existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) : { files: {} };
     },
@@ -326,6 +336,69 @@ afterEach(() => {
 });
 
 describe("auto-capture durable checkpointing", () => {
+  it("retains distinct transcript sources for identical messages across checkpointed reads", () => {
+    const header = JSON.stringify({type: "session", version: 3, id: "transcript-session-a"}) + "\n";
+    const message = id => JSON.stringify({type: "message", id, message: {
+      role: "user", content: "The archive export is scheduled for next Wednesday.",
+    }}) + "\n";
+    const fixture = createFixture(header + message("native-1") + message("native-2"));
+    const initial = fixture.run();
+    assert.doesNotMatch(initial.stderr, /durability verification mismatch/);
+    assert.match(initial.stdout, /stored=2, candidates=2/);
+    const first = fixture.readMemories();
+    assert.equal(first.length, 2);
+    for (const row of first) assert.match(row.sourceMessageId, /^msg-[0-9a-f]{64}$/);
+    assert.notEqual(first[0].sourceMessageId, first[1].sourceMessageId);
+
+    fixture.appendSession(message("native-3") + message("native-2"));
+    fixture.run();
+    const last = fixture.readMemories();
+    assert.equal(last.length, 3);
+    assert.equal(new Set(last.map(row => row.sourceMessageId)).size, 3);
+  });
+
+  it("persists the imported source ID in a native Lance table and reuses it on file rotation", async () => {
+    const header = JSON.stringify({type: "session", version: 3, id: "history-id-a"}) + "\n";
+    const message = id => JSON.stringify({type: "message", id, message: {
+      role: "assistant", content: "The maintenance window has been confirmed for Thursday morning.",
+    }}) + "\n";
+    const fixture = createFixture(header + message("m1"), { realLance: true });
+    const initial = fixture.run();
+    assert.match(initial.stdout, /stored=1, candidates=1/, initial.stderr);
+    const { connect } = await import("@lancedb/lancedb");
+    const readRows = async () => {
+      const db = await connect(fixture.dbPath);
+      try {
+        const table = await db.openTable("memories");
+        try { return await table.query().where("id != 'init'").select(["id", "sourceMessageId"]).toArray(); }
+        finally { table.close(); }
+      } finally { db.close(); }
+    };
+    const [first] = await readRows();
+    assert.match(first.sourceMessageId, /^msg-[0-9a-f]{64}$/);
+    fixture.replaceSession(header + message("m1") + message("m2"));
+    const second = fixture.run();
+    assert.match(second.stdout, /stored=1, candidates=2/, second.stderr);
+    const rows = await readRows();
+    assert.equal(rows.length, 2);
+    assert.equal(new Set(rows.map(row => row.sourceMessageId)).size, 2);
+    assert.ok(rows.some(row => row.id === first.id && row.sourceMessageId === first.sourceMessageId));
+  });
+
+  it("holds the checkpoint if a matching source survives file rotation with a damaged vector", () => {
+    const header = JSON.stringify({ type: "session", id: "transcript-session-b" }) + "\n";
+    const entry = JSON.stringify({ type: "message", id: "m1", message: {
+      role: "user", content: "The source audit has a separately verifiable receipt.",
+    }}) + "\n";
+    const fixture = createFixture(header + entry);
+    assert.match(fixture.run().stdout, /stored=1, candidates=1/);
+    fixture.mutateMemories(rows => rows.map(row => row.id === "init" ? row : { ...row, vector: [] }));
+    fixture.replaceSession(header + entry);
+    const replay = fixture.run();
+    assert.match(replay.stderr, /durability verification mismatch/);
+    assert.ok(checkpointOffset(fixture.readState()) < Buffer.byteLength(header + entry));
+  });
+
   it("reports correct counters and checkpoints a normal successful capture", () => {
     const first = jsonlMessage("user", "My normal positive-control preference is midnight blue.", "turn-1");
     const second = jsonlMessage("assistant", "I will retain that normal positive-control preference.", "turn-2");

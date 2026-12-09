@@ -2,13 +2,14 @@
  * tests/engine-plur1bus-command.test.js — PR-03f.
  *
  * The command runner is the deny-by-classification chokepoint and the home of
- * the 18 internal job runners. This pins the boundary; behaviour is covered by
+ * the 19 internal job runners. This pins the boundary; behaviour is covered by
  * the existing command tests.
  */
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
+import { INTERNAL_JOB_NAMES } from "../engine/jobs/job-specs.js";
 import { createPlur1busCommandRunner } from "../engine/commands/plur1bus-command.js";
 import { readRuntimeSources } from "./helpers/runtime-sources.js";
 
@@ -21,7 +22,7 @@ const INTERNAL_JOBS = [
   "skill-miner", "skill-benefit-backfill", "afterthought", "persona-evolve",
   "reminder-dispatch", "discover-semantic-links", "gc-run", "embedding-drain",
   "emotion-refine", "feedback-report", "proactive-check", "meta-reflect",
-  "episodes-rebuild", "post-turn-refine",
+  "episodes-rebuild", "post-turn-refine", "supersession-scan",
 ];
 
 describe("engine/commands/plur1bus-command", () => {
@@ -33,9 +34,9 @@ describe("engine/commands/plur1bus-command", () => {
     assert.doesNotMatch(source, /(?<![.\w$/-])api\s*\./);
   });
 
-  it("still handles all 18 internal job names", () => {
+  it("still handles all 19 internal job names", () => {
     for (const job of INTERNAL_JOBS) {
-      assert.match(source, new RegExp(`"${job}"`), `internal job ${job} must survive the move`);
+      assert.ok(INTERNAL_JOB_NAMES.includes(job), `internal job ${job} must survive the move`);
     }
   });
 

@@ -71,7 +71,7 @@ export function resolveLancedbCompaction(raw) {
  * @typedef {object} CompactionOutcome
  * @property {string} agentId
  * @property {"skipped"|"compacted"|"failed"} action
- * @property {string} [reason] "disabled" | "closed" | "below-threshold" | "no-table" | "busy" | the adapter's failure reason
+ * @property {string} [reason] "disabled" | "closed" | "below-threshold" | "no-table" | "busy" | "foreign-lock" | the adapter's failure reason
  * @property {number|null} fragmentsBefore
  * @property {number|null} fragmentsAfter
  * @property {number} ms
@@ -81,7 +81,7 @@ export function resolveLancedbCompaction(raw) {
  * @param {object} options
  * @param {unknown} options.config Raw `runtime.lancedbCompaction`.
  * @param {(agentId: string) => Promise<number|null>} options.fragmentCount
- * @param {(agentId: string, opts: object) => Promise<{ok: boolean, reason?: string, conflict?: boolean, busy?: boolean}>} options.optimize
+ * @param {(agentId: string, opts: object) => Promise<{ok: boolean, reason?: string, conflict?: boolean, busy?: boolean, foreignLock?: boolean}>} options.optimize
  * @param {number} options.keepVersionsHours Versions older than this are pruned by optimize.
  * @param {{warn?: Function, debug?: Function}} options.logger
  * @param {() => number} [options.clock]
@@ -108,6 +108,8 @@ export function createFragmentCompactor({
   /** agentId → { promise, force } of the check queued or running for it. */
   const inFlight = new Map();
   let chain = Promise.resolve();
+  /** Agents whose last skip was a foreign lock (warned once per streak, 7.25.3). */
+  const foreignLockWarned = new Set();
   /** Native optimize() runs that outlived their timeout; close() awaits them. */
   const lingering = new Set();
   let closed = false;
@@ -163,12 +165,27 @@ export function createFragmentCompactor({
     if (result?.ok) {
       writesSinceCompaction.set(agentId, 0);
       consecutiveConflicts.set(agentId, 0);
+      foreignLockWarned.delete(agentId);
       const fragmentsAfter = await safeCount(agentId);
-      return outcome(agentId, "compacted", null, started, fragmentsBefore, fragmentsAfter);
+      const done = outcome(agentId, "compacted", null, started, fragmentsBefore, fragmentsAfter);
+      logger?.info?.(
+        `plur1bus-compaction: compacted '${agentId}' in ${done.ms} ms (fragments ${fragmentsBefore ?? "unknown"} -> ${fragmentsAfter ?? "unknown"})`,
+      );
+      return done;
     }
     const reason = String(result?.reason || "unknown");
+    if (!(result?.busy === true && result.foreignLock === true)) foreignLockWarned.delete(agentId);
     if (reason === "no-table" || reason === "shutdown" || result?.busy === true) {
-      const skipReason = result?.busy === true ? "busy" : reason === "shutdown" ? "closed" : "no-table";
+      const skipReason = result?.busy === true ? (result.foreignLock === true ? "foreign-lock" : "busy") : reason === "shutdown" ? "closed" : "no-table";
+      if (skipReason === "foreign-lock") {
+        const detail = describeError(reason);
+        if (!foreignLockWarned.has(agentId)) {
+          foreignLockWarned.add(agentId);
+          logger?.warn?.(`plur1bus-compaction: compaction of '${agentId}' skipped, another process holds the optimize lock (${detail}); retrying at the next check`);
+        } else {
+          logger?.debug?.(`plur1bus-compaction: compaction of '${agentId}' skipped again, optimize lock still held by another process`);
+        }
+      }
       return outcome(agentId, "skipped", skipReason, started, fragmentsBefore);
     }
     if (result?.conflict === true) {

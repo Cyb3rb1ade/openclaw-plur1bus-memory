@@ -9,21 +9,76 @@
  */
 
 import { describeSessionKey } from "../../lib/log-redact.js";
+import { normalizeMemorySessionKey } from "../../lib/query-echo.js";
+
+const REPLY_DISPATCH_OPTIONS = { priority: Number.MIN_SAFE_INTEGER, eligibleDispatchKinds: ["agent", "acp"] };
+
+/**
+ * Keep group address evidence from dispatch until capture can join it by
+ * original session and message ID. The bounded cache holds no message text.
+ * @returns {{observe: (event: object) => void, forSession: (sessionKey: string) => (messageId: string) => object|undefined}}
+ */
+export function createGroupAddressFacts() {
+  const inboundFacts = new Map();
+  function observe(event) {
+    const inbound = event?.ctx;
+    const chatType = inbound?.ChatType ?? event?.originatingChatType;
+    const sessionKey = normalizeMemorySessionKey(event?.sessionKey || inbound?.SessionKey);
+    const messageId = inbound?.MessageSidFull ?? inbound?.MessageSid;
+    if (event?.isTailDispatch || !sessionKey || !messageId || !["group", "supergroup", "channel"].includes(chatType)) return;
+
+    const username = value => typeof value === "string" ? value.trim().replace(/^@/u, "").toLowerCase() : "";
+    const botUsername = username(inbound.BotUsername);
+    const replyIds = [inbound.ReplyToIdFull, inbound.ReplyToId].filter(Boolean).map(String);
+    const reply = inbound.ReplyChain?.[0];
+    const namedReply = typeof inbound.ReplyToSender === "string" && inbound.ReplyToSender.startsWith("@");
+    const replyToAgent = Boolean(inbound.ReplyToIsExternal !== true && botUsername && replyIds.length && (
+      (replyIds.includes(String(reply?.messageId)) && username(reply?.senderUsername) === botUsername)
+      || (namedReply && username(inbound.ReplyToSender) === botUsername)
+    ));
+    inboundFacts.set(JSON.stringify([sessionKey, String(messageId)]), {
+      isGroup: true,
+      botUsername,
+      wasMentioned: inbound.WasMentioned === true || inbound.ExplicitlyMentionedBot === true,
+      replyToAgent,
+    });
+    if (inboundFacts.size > 2048) inboundFacts.delete(inboundFacts.keys().next().value);
+  }
+  function forSession(value) {
+    const sessionKey = normalizeMemorySessionKey(value);
+    return messageId => (messageId === undefined || messageId === null || messageId === ""
+      ? undefined
+      : inboundFacts.get(JSON.stringify([sessionKey, String(messageId)])));
+  }
+  return { observe, forSession };
+}
+
+/**
+ * Observe dispatch for capture-only installations, without claiming the turn.
+ * @param {object} api OpenClaw registration interface.
+ * @param {(event: object) => void} observe Capture evidence observer.
+ * @returns {void}
+ */
+export function registerGroupAddressObserver(api, observe) {
+  api.on("reply_dispatch", observe, REPLY_DISPATCH_OPTIONS);
+}
 
 /**
  * @param {{api: object, host: object, autoRecall: boolean,
  *          getMemoryTurnRoutes: () => Promise<object|null>,
- *          turnRouteState: {initPromise?: Promise<object|null>}}} ctx Registration context.
+ *          turnRouteState: {initPromise?: Promise<object|null>},
+ *          observeGroupAddress?: (event: object) => void}} ctx Registration context.
  * @returns {void}
  */
 export function registerTurnRouteHooks(ctx) {
-  const { api, host, autoRecall, getMemoryTurnRoutes, turnRouteState } = ctx;
+  const { api, host, autoRecall, getMemoryTurnRoutes, turnRouteState, observeGroupAddress } = ctx;
 
   // 7.12.35: Registrierung und jeden Aufruf sichtbar machen — auf 7.12.34
   // erschien fuer Bernds Turns (10.09.2026 14:27–15:04) keine einzige
   // Handler-Zeile, `pending=0`; statisch war im Host kein Gate zu finden.
   let replyDispatchInvocations = 0;
   const replyDispatchRegistration = api.on("reply_dispatch", async (event, hookCtx) => {
+    observeGroupAddress?.(event);
     replyDispatchInvocations += 1;
     host.logger.info(`memory-turn-routes: reply_dispatch handler invoked #${replyDispatchInvocations} dispatchKind=${String(hookCtx?.dispatchKind || "")} hasCtx=${Boolean(event?.ctx)} sessionKey=${describeSessionKey(event?.sessionKey || event?.ctx?.SessionKey || "")}`);
     const turnRoutes = await getMemoryTurnRoutes();
@@ -39,7 +94,7 @@ export function registerTurnRouteHooks(ctx) {
       else host.logger.info(line);
     } catch (_) { /* best-effort */ }
     return undefined;
-  }, { priority: Number.MIN_SAFE_INTEGER, eligibleDispatchKinds: ["agent", "acp"] });
+  }, REPLY_DISPATCH_OPTIONS);
   host.logger.info(`memory-turn-routes: reply_dispatch hook registered result=${replyDispatchRegistration === undefined ? "undefined" : typeof replyDispatchRegistration} autoRecall=${autoRecall}`);
 
   api.on("agent_end", async (event, hookCtx) => {

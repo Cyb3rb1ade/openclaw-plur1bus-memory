@@ -9,11 +9,12 @@
  * filters rows by the schema MemoryDB cached at init. On a fresh install that
  * stopped capture until the next restart.
  */
-import { describe, it, after } from "node:test";
+import { describe, it, after, test } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { MemoryDB } from "../index.js";
 import { createDbAdapter } from "../lib/db-adapter.js";
+import { projectRecallEntry } from "../lib/recall-pipeline.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
 const DIM = 8;
@@ -60,4 +61,50 @@ describe("MemoryDB: chunkGroupId is part of the schema of a table MemoryDB creat
     const second = await db.getById("22222222-2222-4222-8222-222222222222");
     assert.equal(second?.chunkGroupId, "");
   });
+});
+
+test("addressedToAgent round-trips both booleans and leaves legacy rows empty", async () => {
+  const db = new MemoryDB(join(makeTempDir("plur1bus-addressed-schema-"), AGENT), DIM);
+  try {
+    await db.init();
+    for (const [index, addressedToAgent] of [true, false, undefined].entries()) {
+      const id = `11111111-1111-4111-8111-11111111111${index}`;
+      await db.store({ ...row(id, index), origin: "group", addressedToAgent });
+      const stored = await db.getById(id);
+      assert.equal(projectRecallEntry(stored).addressedToAgent, addressedToAgent);
+    }
+  } finally {
+    await db.shutdown();
+  }
+});
+
+
+test("repeatable addressedToAgent migration leaves existing group rows unknown", async () => {
+  const path = join(makeTempDir("plur1bus-addressed-legacy-"), AGENT);
+  const id = "33333333-3333-4333-8333-333333333333";
+  const original = new MemoryDB(path, DIM);
+  try {
+    await original.store({ ...row(id, 1), origin: "group" });
+    await original.table.dropColumns(["addressedToAgent"]);
+  } finally {
+    await original.shutdown();
+  }
+
+  const readOnly = new MemoryDB(path, DIM, null, { readOnly: true });
+  try {
+    assert.equal((await readOnly.getById(id)).addressedToAgent, undefined);
+  } finally {
+    await readOnly.shutdown();
+  }
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const db = new MemoryDB(path, DIM);
+    try {
+      assert.equal(projectRecallEntry(await db.getById(id)).addressedToAgent, undefined);
+      const { fields } = await db.table.schema();
+      assert.equal(fields.filter(field => field.name === "addressedToAgent").length, 1);
+    } finally {
+      await db.shutdown();
+    }
+  }
 });

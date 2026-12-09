@@ -314,7 +314,8 @@ describe("RecallQuery.warmOnly (E5 Task 9)", () => {
       const result = await engine.recall({ query: QUERY, principal, agent, signal: new AbortController().signal });
       assert.equal(result.degraded, null);
       const names = result.blocks.filter((b) => b.text).map((b) => b.name);
-      for (const name of ["neo", "start", "reminder"]) assert.ok(names.includes(name), `block ${name} in ${names.join(",")}`);
+      for (const name of ["neo", "start"]) assert.ok(names.includes(name), `block ${name} in ${names.join(",")}`);
+      assert.ok(!names.includes("reminder"), "the engine query has no verified reminder origin");
       const realCalls = [...embeddings.calls.embedQuery.slice(queriesBefore), ...embeddings.calls.embed.slice(embedsBefore)];
       assert.ok(embeddings.calls.embedQuery.length > queriesBefore, "the real recall embedded the query again (not served from the recall cache)");
       for (const call of realCalls) assert.notEqual(call.options?.persist, false, "a real recall's embeds may persist");

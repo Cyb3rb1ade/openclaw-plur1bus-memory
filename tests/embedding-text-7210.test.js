@@ -174,7 +174,7 @@ describe("Konfiguration und Modus", () => {
     assert.equal(embeddingTextModeFor({ enabled: true }), "clean-v1");
     assert.equal(embeddingTextModeFor({ enabled: true, stripSpeaker: true }), "clean-v1-nospeaker");
     assert.equal(embeddingTextModeFor({ enabled: false }), "raw");
-    assert.deepEqual(EMBEDDING_TEXT_MODES, ["raw", "clean-v1", "clean-v1-nospeaker"]);
+    assert.deepEqual(EMBEDDING_TEXT_MODES, ["raw", "clean-v1", "clean-v1-nospeaker", "raw-group", "clean-v2-group", "clean-v2-group-nospeaker"]);
   });
 
   it("prepareEmbeddingText: bereinigt, nur Hülle → raw, aus → raw", () => {
@@ -201,13 +201,13 @@ describe("Konfiguration und Modus", () => {
     assert.equal(cleanQueryForEmbedding("[User schickte audio: v.ogg (audio/ogg)]", { enabled: true }), "[User schickte audio: v.ogg (audio/ogg)]");
   });
 
-  it("Schema: embedding.cleanText mit enabled und stripSpeaker", () => {
+  it("Schema: embedding.cleanText mit enabled, stripSpeaker (ohne Defaults) und contextual (ohne Default seit 7.25.3)", () => {
     const cleanText = manifest.configSchema.properties.embedding.properties.cleanText;
     assert.equal(cleanText.additionalProperties, false);
-    assert.deepEqual(Object.keys(cleanText.properties).sort(), ["enabled", "stripSpeaker"]);
-    // Keine Schema-Defaults: Profile und Installer schreiben sonst cleanText in jede Konfiguration.
+    assert.deepEqual(Object.keys(cleanText.properties).sort(), ["contextual", "enabled", "stripSpeaker"]);
     assert.equal(Object.hasOwn(cleanText.properties.enabled, "default"), false);
     assert.equal(Object.hasOwn(cleanText.properties.stripSpeaker, "default"), false);
+    assert.equal(Object.hasOwn(cleanText.properties.contextual, "default"), false);
   });
 });
 
@@ -257,15 +257,15 @@ describe("Verdrahtung in engine/", () => {
   it("Spalte embeddingTextMode: valueSql 'raw', Bootstrap-Zeile, Default im Schreibpfad", () => {
     assert.match(source, /\{ name: 'embeddingTextMode', valueSql: "'raw'" \}/);
     // 7.21.2: weitere Spalten (sensitivity …) dürfen folgen.
-    assert.match(source, /sessionKey: "",\n\s*embeddingTextMode: "raw",\n(?:\s*\w+: "[^"\n]*",\n)*\s*\},\n\s*\]\), "MemoryDB\.createTable"/);
+    assert.match(source, /sessionKey: "",\n\s*embeddingTextMode: "raw",\n(?:\s*\w+: (?:"[^"\n]*"|\d+),\n)*\s*\},\n\s*\]\), "MemoryDB\.createTable"/);
     assert.match(source, /if \(normalized\.embeddingTextMode == null \|\| normalized\.embeddingTextMode === ""\) normalized\.embeddingTextMode = "raw";/);
   });
 
-  it("Capture: Vektor aus dem bereinigten Text, gespeichert wird p.text", () => {
-    assert.match(source, /const embedInputs = new Map\(validPreps\.map\(\(p\) => \[p, prepareEmbeddingText\(p\.text, embeddingCleanTextCfg\)\]\)\);/);
+  it("Capture: Vektor aus dem bereinigten Text, gespeichert wird der Text vor der Bereinigung", () => {
+    assert.match(source, /prepareEmbeddingText\(prefix \+ p\.text, embeddingCleanTextCfg, Boolean\(prefix\)\)/);
     assert.match(source, /vector = await embeddings\.embed\(embedInput\.text, \{ agentId \}\);/);
     assert.match(source, /embeddingTextMode: p\.embeddingTextMode \|\| "raw",/);
-    assert.match(source, /text: p\.text,\n\s*summary,/);
+    assert.match(source, /text: prefix \+ p\.text,\n\s*summary,/);
   });
 
   it("memory_store (beide Pfade) und Merges betten bereinigt ein", () => {

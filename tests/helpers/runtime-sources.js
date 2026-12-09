@@ -15,9 +15,9 @@
  *   assert.match(engine.captureTurn, /…/);
  *   assert.ok(all.some((source) => /…/.test(source)));
  *
- * `all` is `[index, ...every engine module, ...every adapter module]`, in that
- * order, and is what a guard should reduce over when a call site may live in
- * any of them.
+ * `all` is `[index, ...every engine module, ...every adapter module, ...LIB_PATHS]`,
+ * in that order, and is what a guard should reduce over when a call site may
+ * live in any of them.
  *
  * The map is checked against the tree on every call: adding a module under
  * `engine/` or `adapter/openclaw/` without listing it here throws, so a new
@@ -34,6 +34,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const ENGINE_PATHS = Object.freeze({
   assemblePromptContext: "engine/recall/assemble-prompt-context.js",
   captureTurn: "engine/capture/capture-turn.js",
+  reminderCapture: "engine/capture/reminder-capture.js",
   lightDreamIdentity: "engine/capture/light-dream-identity.js",
   postTurnWork: "engine/capture/post-turn-work.js",
   turnReplayGuard: "engine/capture/turn-replay-guard.js",
@@ -67,6 +68,8 @@ const ENGINE_PATHS = Object.freeze({
   jobRegistry: "engine/jobs/job-registry.js",
   jobSpecs: "engine/jobs/job-specs.js",
   memoryTools: "engine/tools/memory-tools.js",
+  memoryExpand: "engine/tools/memory-expand.js",
+  memoryToolOutput: "engine/tools/memory-tool-output.js",
   minimalMaintenance: "engine/recall/minimal-maintenance.js",
   plur1busCommand: "engine/commands/plur1bus-command.js",
   recallResult: "engine/recall/recall-result.js",
@@ -100,9 +103,15 @@ const ENGINE_PATHS = Object.freeze({
   closeResources: "engine/lifecycle/close-resources.js",
 });
 
+/** Lib modules that source guards should see alongside engine and adapter. */
+const LIB_PATHS = Object.freeze({
+  subjectScopeAnchors: "lib/subject-scope-anchors.js",
+});
+
 /** OpenClaw adapter modules, by short name. */
 const ADAPTER_PATHS = Object.freeze({
   captureHook: "adapter/openclaw/register-capture-hook.js",
+  captureTranscriptSources: "adapter/openclaw/capture-transcript-sources.js",
   commands: "adapter/openclaw/register-commands.js",
   cron: "adapter/openclaw/register-cron.js",
   gateway: "adapter/openclaw/register-gateway.js",
@@ -111,6 +120,11 @@ const ADAPTER_PATHS = Object.freeze({
   promptSupplements: "adapter/openclaw/register-prompt-supplements.js",
   recallHook: "adapter/openclaw/register-recall-hook.js",
   recallPrewarm: "adapter/openclaw/register-recall-prewarm.js",
+  localDecisionArchive: "adapter/openclaw/local-decision-archive.js",
+  localDecisionSupervisor: "adapter/openclaw/local-decision-supervisor.js",
+  localDecision: "adapter/openclaw/register-local-decision.js",
+  reminderDelivery: "adapter/openclaw/register-reminder-delivery.js",
+  reminderQuestions: "adapter/openclaw/register-reminder-questions.js",
   provedTurnPrincipals: "adapter/openclaw/proved-turn-principals.js",
   tools: "adapter/openclaw/register-tools.js",
   turnRoute: "adapter/openclaw/register-turn-route.js",
@@ -165,11 +179,14 @@ export function readRuntimeSources() {
   for (const [name, path] of Object.entries(ENGINE_PATHS)) engine[name] = read(path);
   const adapter = {};
   for (const [name, path] of Object.entries(ADAPTER_PATHS)) adapter[name] = read(path);
+  const lib = {};
+  for (const [name, path] of Object.entries(LIB_PATHS)) lib[name] = read(path);
   return {
     index,
     engine,
     adapter,
-    all: [index, ...Object.values(engine), ...Object.values(adapter)],
+    lib,
+    all: [index, ...Object.values(engine), ...Object.values(adapter), ...Object.values(lib)],
   };
 }
 

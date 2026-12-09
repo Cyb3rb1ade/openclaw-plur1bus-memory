@@ -114,6 +114,7 @@ function aggregateSkillMinerRuns(skillRuns, agent) {
     skippedKnownCluster: reports.reduce((total, report) => total + finiteSkillMetric(report.skippedKnownCluster), 0),
     autoApplied: reports.reduce((total, report) => total + finiteSkillMetric(report.autoApplied), 0),
     autoApplyFailed: reports.reduce((total, report) => total + finiteSkillMetric(report.autoApplyFailed), 0),
+    autoApplySkippedReview: reports.reduce((total, report) => total + finiteSkillMetric(report.autoApplySkippedReview), 0),
     skippedDuplicate: reports.reduce((total, report) => total + finiteSkillMetric(report.skippedDuplicate), 0),
     pushMessages: reports.flatMap((report) => Array.isArray(report.pushMessages) ? report.pushMessages : []),
     dryRun: reports.length > 0 && reports.every((report) => report.dryRun === true),

@@ -168,6 +168,7 @@ export function baseConfig(baseDbPath, overrides = {}) {
   return {
     baseDbPath,
     embedding: { provider: "local-transformers", local: { dimensions: VECTOR_DIM } },
+    reranker: { enabled: false },
     autoCapture: false,
     autoRecall: true,
     merging: { enabled: false },
@@ -183,6 +184,8 @@ export function baseConfig(baseDbPath, overrides = {}) {
     emotion: { t3: { enabled: false } },
     dreaming: { enabled: false },
     skillMiner: { enabled: false },
+    dailyConsolidation: { enabled: false },
+    schicht15: { enabled: false },
     runtime: { recallTimeoutMs: 10_000 },
     // The style directive's time-of-day hint reads the hour in this zone; the
     // default (null) is the host's local zone, which made the recorded output
@@ -195,6 +198,11 @@ export function baseConfig(baseDbPath, overrides = {}) {
       canonicalMaxItems: 1,
       maxPromptMemories: 5,
       decisionTrace: { enabled: false, includeInPrompt: false },
+      semanticCompression: { enabled: false },
+      scopeArm: { enabled: false },
+      neighborExpansion: { enabled: false },
+      chronologicalGrouping: false,
+      relativeFreshness: false,
       globalInjectMaxChars: 17_000,
     },
     ...overrides,
@@ -203,7 +211,7 @@ export function baseConfig(baseDbPath, overrides = {}) {
 
 /**
  * @param {object} scenario
- * @param {{freezeClock?: boolean, recallTimingSink?: ((entry: {agentId: string, phases: object, totalMs: number, namespacePhases: object[]}) => void)|null, onTiming?: ((entry: {setupMs: number, recallMs: number, totalMs: number}) => void)|null, hostEvents?: {emit: (name: string, payload: unknown) => void}|null}} [options]
+ * @param {{freezeClock?: boolean, recallTimingSink?: ((entry: {agentId: string, phases: object, totalMs: number, namespacePhases: object[]}) => void)|null, onTiming?: ((entry: {setupMs: number, recallMs: number, totalMs: number}) => void)|null, hostEvents?: {emit: (name: string, payload: unknown) => void}|null, prepare?: Function}} [options]
  *   `freezeClock: false` keeps the real clock, which the latency probe needs;
  *   the golden test leaves it on. `recallTimingSink`, when given, is not a
  *   plugin option at all any more (`RecallResult.timing` replaced it) — it is
@@ -245,7 +253,7 @@ export function baseConfig(baseDbPath, overrides = {}) {
  * @returns {Promise<string|null>} the exact prependContext, or null when the
  *   handler returned undefined.
  */
-export async function runScenario(scenario, { freezeClock: useFrozenClock = true, recallTimingSink = null, onTiming = null, hostEvents = null, embedderProbe = null, callerSignal = null, abortAfterMs = null } = {}) {
+export async function runScenario(scenario, { freezeClock: useFrozenClock = true, recallTimingSink = null, onTiming = null, hostEvents = null, embedderProbe = null, callerSignal = null, abortAfterMs = null, prepare = null } = {}) {
   const topics = new Map(Object.entries(scenario.topics || {}));
   const topicOf = (text) => topics.get(String(text)) ?? String(text);
   const previousHome = process.env.OPENCLAW_HOME;
@@ -304,6 +312,7 @@ export async function runScenario(scenario, { freezeClock: useFrozenClock = true
     }].filter(Boolean);
     const events = listeners.length ? { emit: (name, payload) => { for (const l of listeners) l.emit(name, payload); } } : null;
     plugin.register(api, { importRouting: async () => routingCapability, ...(events ? { hostEvents: events } : {}), engineInternals: { embeddings: engineEmbeddings } });
+    await prepare?.({ baseDbPath, db, tools: api.toolFactory, workspaceDir });
     const hooks = api.handlers.get("before_prompt_build");
     const hook = hooks?.at(-1);
     if (typeof hook !== "function") throw new Error(`${scenario.name}: before_prompt_build not registered`);

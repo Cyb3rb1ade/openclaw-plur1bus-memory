@@ -138,7 +138,7 @@ describe("B12-P advertised recall runtime contract", () => {
     assert.equal(cfg.recall.queryRefinement.enabled, true);
     assert.equal(cfg.recall.adaptiveBudget.enabled, false);
     assert.equal(cfg.recall.adaptiveBudget.tokenBudgetPct, 0.3);
-    assert.equal(cfg.recall.semanticCompression.enabled, false);
+    assert.equal(cfg.recall.semanticCompression.enabled, true);
     assert.equal(cfg.continuityEngine.associativeRecall.graphIndex.enabled, true);
     assert.throws(
       () => validatePluginConfig({ recall: { candidateTopK: 101 } }),
@@ -189,7 +189,7 @@ describe("B12-P advertised recall runtime contract", () => {
     const recall = tools.find((tool) => tool.name === "memory_recall");
     const result = await recall.execute("b12p-private-budget", { query: "tiny" });
     const text = result.content[0].text;
-    assert.ok((text.match(/^\[/gm) || []).length <= 6, "canonical and memories share the adaptive budget");
+    assert.ok((text.match(/^\[(?!decision-trace\])/gm) || []).length <= 6, "canonical and memories share the adaptive budget");
     assert.equal(readRuntimeLedger(baseDbPath).length, 1, "one final ledger entry is written");
     for (const stop of api.handlers.get("gateway_stop") || []) await stop();
   });

@@ -262,6 +262,7 @@ describe("B13 strict ownership ACL adapters", () => {
           autoRecall,
           replyOutcomeTracking: { enabled: false },
           neo: { enabled: false },
+          schicht15: { enabled: false },
           gc: { enabled: false },
           featureCronSetup: { auto: false },
         },

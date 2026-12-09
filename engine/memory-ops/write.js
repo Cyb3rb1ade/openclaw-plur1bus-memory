@@ -12,6 +12,7 @@
 import { forgetCard, correctCard, shareCard } from "../../lib/telegram-commands/memory-edit.js";
 import { safeUuid } from "../../lib/sql-safety.js";
 import { safeUpdate } from "../../lib/safe-update.js";
+import { groupSpeakerPrefix } from "../../lib/group-speaker-context.js";
 import { applyRetrievalReinforcement } from "../../lib/memory-dynamics.js";
 import { sanitizeMemoryTextForPrompt } from "../../lib/memory-context-sanitize.js";
 import { CORRECTION_PREVIEW_CHARS } from "../runtime/constants.js";
@@ -76,7 +77,10 @@ export function createMemoryWrite({ opsContext, memoryDbAdapter, baseDbPath, poo
   async function applyCorrection({ agentId, memoryCtx, workspaceDir, id, newContent, card }) {
     return pool.withDb(agentId, async (rawDb) => {
       await rawDb.init();
-      const vector = await embeddings.embed(newContent, { agentId });
+      const prefix = card?.origin === "group" ? groupSpeakerPrefix(card) : "";
+      const body = prefix && newContent.startsWith(prefix) ? newContent.slice(prefix.length) : newContent;
+      const text = prefix + body;
+      const vector = await embeddings.embed(text, { agentId });
       const neoStore = typeof getNeoStore === "function" ? getNeoStore({ agentId, workspaceDir }, {}) : undefined;
       const oldText = card?.text || card?.summary || "";
       let newId;
@@ -84,7 +88,7 @@ export function createMemoryWrite({ opsContext, memoryDbAdapter, baseDbPath, poo
         ({ newId } = await safeUpdate(
           rawDb,
           id,
-          { text: newContent, summary: newContent.split(/\r?\n/)[0].slice(0, 200), vector },
+          { text, summary: prefix + body.split(/\r?\n/)[0].slice(0, 200), vector, ...(prefix ? { embeddingTextMode: "raw-group" } : {}) },
           {
             updateSource: "user_correction",
             updateEvidence: oldText

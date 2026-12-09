@@ -28,6 +28,8 @@ function makeVector() {
   return vector;
 }
 
+const OWNER_ID = "owner-1";
+
 function makeMockApi(baseDbPath) {
   const noop = () => {};
   return {
@@ -41,6 +43,7 @@ function makeMockApi(baseDbPath) {
       neo: { enabled: false },
       gc: { enabled: false },
     },
+    config: { channels: { telegram: { allowFrom: [OWNER_ID] } } },
     logger: { info: noop, warn: noop, error: noop, debug: noop },
     resolvePath: (path) => path,
     registerCommand: noop,
@@ -80,6 +83,18 @@ describe("memory_forget late tombstone audit continuation", () => {
     }
   }
 
+  function ownerToolCtx(agentId, workspaceDir) {
+    return {
+      agentId,
+      workspaceDir,
+      sessionKey: `agent:${agentId}:telegram:default:direct:${OWNER_ID}`,
+      chatKind: "direct",
+      messageChannel: "telegram",
+      agentAccountId: "default",
+      requesterSenderId: OWNER_ID,
+    };
+  }
+
   async function createCase() {
     sequence += 1;
     const agentId = `forgetagent${sequence}`;
@@ -104,7 +119,7 @@ describe("memory_forget late tombstone audit continuation", () => {
       status: "active",
     });
     await db.shutdown();
-    const tools = api._toolFactory({ agentId, workspaceDir });
+    const tools = api._toolFactory(ownerToolCtx(agentId, workspaceDir));
     const forgetTool = tools.find((tool) => tool.name === "memory_forget");
     assert.ok(forgetTool, "memory_forget tool should be registered");
     return { agentId, workspaceDir, memoryId, text, forgetTool };
@@ -286,7 +301,7 @@ describe("memory_forget late tombstone audit continuation", () => {
       await Promise.allSettled([rawTombstone].filter(Boolean));
     });
 
-    const execution = (await api._toolFactory({ agentId, workspaceDir }))
+    const execution = (await api._toolFactory(ownerToolCtx(agentId, workspaceDir)))
       .find((tool) => tool.name === "memory_forget")
       .execute("forget-id-late-audit", { memoryId });
     await started.promise;
@@ -309,7 +324,7 @@ describe("memory_forget late tombstone audit continuation", () => {
     // Pfad freigeben → Wiederholung trägt das Audit nach.
     MemoryDB.prototype.tombstone = originalTombstone;
     rmSync(join(workspaceDir, ".adaptive-learning", "destructive-ops.jsonl"), { recursive: true, force: true });
-    const second = await (await api._toolFactory({ agentId, workspaceDir }))
+    const second = await (await api._toolFactory(ownerToolCtx(agentId, workspaceDir)))
       .find((tool) => tool.name === "memory_forget")
       .execute("forget-id-repeat", { memoryId });
     assert.match(second.content[0].text, /forgotten/i);

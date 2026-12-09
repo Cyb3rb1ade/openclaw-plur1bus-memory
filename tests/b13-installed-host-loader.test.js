@@ -23,7 +23,7 @@ it("loads reply_dispatch routing through the exact OpenClaw 2026.8.33 plugin loa
   // macOS resolves its per-user temporary root to a path that can exceed the
   // Unix-domain IPC limit once the plugin's private socket suffix is added.
   // Keep Linux on its ordinary tmpdir while using the short local /tmp root.
-  const isolatedHome = makeTempDir("plur1bus-openclaw-loader-", process.platform === "darwin" ? "/tmp" : tmpdir());
+  const isolatedHome = makeTempDir("p1b-host-", process.platform === "darwin" ? "/tmp" : tmpdir());
   const previousEnv = Object.fromEntries(
     ["HOME", "OPENCLAW_HOME", "OPENCLAW_STATE_DIR", "OPENCLAW_CONFIG_PATH"].map((name) => [name, process.env[name]]),
   );
@@ -110,6 +110,8 @@ it("loads reply_dispatch routing through the exact OpenClaw 2026.8.33 plugin loa
         "plur1bus-scoped-embedding-owner",
         "plur1bus-model-preparation",
         "plur1bus-reembedding-switch-recovery",
+        "plur1bus-reminder-delivery",
+        "plur1bus-local-decision",
       ],
       "service order must start local ownership before IPC and stop IPC before local ownership",
     );
@@ -197,6 +199,7 @@ it("loads reply_dispatch routing through the exact OpenClaw 2026.8.33 plugin loa
             config: {
               ...config.plugins.entries[pluginId].config,
               security: { allowedUserIds: ["42"], allowedChatIds: ["chat-a"] },
+              recall: { expandTool: { enabled: false } },
             },
           },
         },
@@ -212,6 +215,12 @@ it("loads reply_dispatch routing through the exact OpenClaw 2026.8.33 plugin loa
       throwOnLoadError: true,
       logger,
     });
+    assert.equal(allowlistRegistry.plugins.find(entry => entry.id === pluginId)?.status, "loaded");
+    const tools = allowlistRegistry.tools.find(entry => entry.pluginId === pluginId);
+    assert.ok(tools.declaredNames.includes("memory_expand"));
+    assert.ok(!tools.names.includes("memory_expand"));
+    assert.ok(!tools.factory({ agentId: "smoke", workspaceDir: projectRoot }).some(tool => tool.name === "memory_expand"));
+    assert.ok(!allowlistRegistry.diagnostics.some(item => item.pluginId === pluginId && /memory_expand/.test(item.message)));
     const allowlistForget = allowlistRegistry.commands.find(
       (entry) => entry.pluginId === pluginId && entry.command?.name === "forget",
     );

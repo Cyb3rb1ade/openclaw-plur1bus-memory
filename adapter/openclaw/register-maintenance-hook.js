@@ -10,6 +10,7 @@
 
 import { createMinimalMaintenance } from "../../engine/recall/minimal-maintenance.js";
 import { prependContextFromRecall } from "./join-recall.js";
+import { createTurnPrincipalResolver } from "./turn-principal.js";
 
 /**
  * @param {object} ctx Registration context: the engine context plus `api`.
@@ -20,7 +21,7 @@ import { prependContextFromRecall } from "./join-recall.js";
  */
 export function registerMaintenanceHook(ctx) {
   const { lightVoicePromptContext = null, ...engineCtx } = ctx;
-  const maintain = createMinimalMaintenance(engineCtx);
+  const maintain = createMinimalMaintenance({ ...engineCtx, resolveTurnPrincipal: createTurnPrincipalResolver(engineCtx) });
   ctx.api.on("before_prompt_build", async (event, hookCtx) => {
     const light = lightVoicePromptContext ? lightVoicePromptContext(event, hookCtx) : null;
     if (light) return light;

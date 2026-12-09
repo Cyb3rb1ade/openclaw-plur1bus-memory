@@ -72,7 +72,7 @@ describe("copyable configuration documentation contract", () => {
   });
 
   it("documents B13 sharing, migration, and unchanged credential boundaries", () => {
-    const combinedDocs = `${readme}\n${configuration}`;
+    const combinedDocs = `${readme}\n${configuration}`.replace(/\s+/g, " ");
     for (const phrase of [
       "/share <id>",
       "/share <id> --user",

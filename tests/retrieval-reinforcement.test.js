@@ -82,17 +82,25 @@ describe("computeDecayedStrength", () => {
 });
 
 describe("computePromotionCandidate", () => {
-  it("transient (fact) is not a promotion candidate", () => {
-    const row = {
+  it("transient/low-threshold fact is not a promotion candidate, while a stable fact qualifies", () => {
+    const lowFact = {
+      retrievalCount: 5,
+      importance: 0.72,
+      category: "fact",
+      memoryClass: "standard",
+    };
+    const lowResult = computePromotionCandidate(lowFact, 2);
+    assert.strictEqual(lowResult.isCandidate, false);
+    assert.ok(lowResult.reasons.some((r) => r.includes("stable fact promotion")));
+
+    const stableFact = {
       retrievalCount: 5,
       importance: 0.8,
       category: "fact",
       memoryClass: "standard",
     };
-
-    const result = computePromotionCandidate(row, 3);
-    assert.strictEqual(result.isCandidate, false);
-    assert.ok(result.reasons.some((r) => r.includes("category")));
+    const stableResult = computePromotionCandidate(stableFact, 3);
+    assert.strictEqual(stableResult.isCandidate, true);
   });
 
   it("transient (general) is not a promotion candidate", () => {

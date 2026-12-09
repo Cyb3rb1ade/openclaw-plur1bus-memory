@@ -58,6 +58,9 @@ describe("reminder-store", () => {
             const andParts = splitTopLevel(part, "AND");
             if (andParts.length > 1) return andParts.every(evalPart);
 
+            const nullMatch = /^(\w+) IS (NOT )?NULL$/i.exec(part);
+            if (nullMatch) return (row[nullMatch[1]] == null) !== Boolean(nullMatch[2]);
+
             // IN clause
             const inMatch = part.match(/(\w+)\s+IN\s+\(([^)]+)\)/i);
             if (inMatch) {

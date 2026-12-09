@@ -31,6 +31,7 @@ describe("REQUIRED_FEATURE_CRONS", () => {
         "embedding-drain",
         "emotion-refine",
         "post-turn-refine",
+        "supersession-scan",
         "classify-recent",
         "rem-dream",
         "skill-miner",
@@ -239,6 +240,13 @@ describe("selectEnabledFeatureCronSpecs", () => {
     },
   });
 
+  it("provisions supersession only after explicit opt-in", () => {
+    for (const [mode, enabled] of [[undefined, false], ["off", false], ["shadow", true], ["on", true]]) {
+      const specs = selectEnabledFeatureCronSpecs(sourceConfig({ recall: { supersession: { mode } } }));
+      assert.strictEqual(specs.some(spec => spec.feature === "supersession-scan"), enabled);
+    }
+  });
+
   // CONTRACT CHANGE (7.5.0): features are opt-out. The provisioner used to
   // refuse every job that came from a default, so a fresh install got no
   // feature crons at all. It now provisions from defaults, and only an
@@ -263,11 +271,12 @@ describe("selectEnabledFeatureCronSpecs", () => {
     assert.ok(!withDisabled.includes("classify-recent"));
   });
 
-  it("selects all eight jobs only from their explicit owning gates", () => {
+  it("selects all feature jobs when their owning gates are enabled", () => {
     const selected = selectEnabledFeatureCronSpecs(sourceConfig({
       personaVoice: { enabled: true },
       afterthought: { enabled: true },
       dailyConsolidation: { enabled: true },
+      recall: { supersession: { mode: "shadow" } },
       criticalPush: { enabled: true },
       merging: { enabled: true },
       skillMiner: { enabled: true },

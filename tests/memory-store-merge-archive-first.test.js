@@ -207,6 +207,7 @@ describe("memory_store durable merge boundary (BUG-02 / BUG-09)", () => {
       id: ORIGINAL_ID,
       text: ORIGINAL_TEXT,
       summary: "Complete original summary",
+      sourceMessageId: "msg-" + "e".repeat(64),
       origin: "dm",
       vector: makeVector(),
       importance: 0.7,
@@ -375,6 +376,8 @@ describe("memory_store durable merge boundary (BUG-02 / BUG-09)", () => {
     const archives = readArchiveEntries();
     assert.equal(archives.length, 1);
     assert.deepEqual(archives[0].card, jsonClone(authoritativeOriginal));
+    assert.equal(archives[0].card.sourceMessageId, "msg-" + "e".repeat(64));
+    assert.equal(replacement.sourceMessageId, "");
 
     const mergeLogs = readDestructiveOps().filter((entry) => entry.source === "memory_store_merge");
     assert.equal(mergeLogs.length, 1, "successful merge should emit exactly one destructive log");
@@ -382,6 +385,17 @@ describe("memory_store durable merge boundary (BUG-02 / BUG-09)", () => {
     assert.equal(mergeLogs[0].agentId, agentId);
     assert.equal(mergeLogs[0].memoryId, ORIGINAL_ID);
     assert.equal(mergeLogs[0].archivePath, archives[0].path);
+  });
+
+  it("keeps the original if a merged row claims direct message provenance at readback", async () => {
+    MemoryDB.prototype.getById = async function readReplacement(id) {
+      const row = await originalGetById.call(this, id);
+      return row && id !== ORIGINAL_ID ? { ...row, sourceMessageId: "msg-" + "a".repeat(64) } : row;
+    };
+    const result = await executeStore();
+    assert.match(result.content[0].text, /Memory store failed:.*verification/i);
+    assert.ok((await readRows()).some(row => row.id === ORIGINAL_ID));
+    assert.deepEqual(readDestructiveOps(), []);
   });
 
   it("preserves disputed epistemic state and records merge provenance on the replacement", async () => {
@@ -981,6 +995,21 @@ describe("memory_store durable merge boundary (BUG-02 / BUG-09)", () => {
     assert.equal(replacementStoreCalls, 0);
     assert.equal(originalDeleteCalls, 0);
     assert.ok((await readRows()).some((row) => row.id === ORIGINAL_ID));
+  });
+
+  it("keeps the original if its message reference changes after archival", async () => {
+    let replacementRead = false;
+    MemoryDB.prototype.getById = async function simulateChangedOriginal(id) {
+      const row = await originalGetById.call(this, id);
+      if (id !== ORIGINAL_ID && row) replacementRead = true;
+      return row && id === ORIGINAL_ID && replacementRead
+        ? { ...row, sourceMessageId: "msg-" + "b".repeat(64) }
+        : row;
+    };
+    const result = await executeStore();
+    assert.match(result.content[0].text, /stale.*before original deletion/i);
+    assert.ok((await readRows()).some(row => row.id === ORIGINAL_ID));
+    assert.deepEqual(readDestructiveOps(), []);
   });
 
   it("revalidates candidate validity after replacement readback before deleting the original", async () => {

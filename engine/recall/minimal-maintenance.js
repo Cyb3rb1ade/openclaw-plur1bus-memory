@@ -13,9 +13,8 @@
  */
 
 import { consumePlur1busStartNotice } from "../../lib/setup/feature-profiles.js";
-import { formatReminderNudge } from "../../lib/reminder-nudge.js";
-import { readPendingReminders, writePendingReminders } from "../../lib/reminder-pending.js";
-import { listDueReminders, presentReminder } from "../../lib/reminder-store.js";
+import { deliverReminderNudge } from "../../lib/reminder-delivery.js";
+import { reminderTurnSession } from "../../lib/reminder-visibility.js";
 import { contextBlock, recallResult } from "./recall-result.js";
 import { shouldSkipAutoRecallForInternalTurn } from "../../lib/runtime-scheduler.js";
 import { recordActivity, formatTimeContext, getLastActivity } from "../../lib/session-time.js";
@@ -31,30 +30,37 @@ import { describeError } from "../../lib/log-redact.js";
  * @param {boolean} ctx.gcEnabled
  * @param {(hookCtx: object, event: object) => object} ctx.getNeoStore
  * @param {boolean} ctx.neoEnabled
- * @param {{withDb: (agentId: string, fn: (db: object) => Promise<any>) => Promise<any>}} ctx.pool
+ * @param {object} ctx.pool DB pool with read-only and writer leases.
  * @param {(args: {messages: object[]}) => {lang: string, tone: string}} ctx.resolveCommandLocaleRecall
+ * @param {Function} [ctx.resolveTurnPrincipal] Resolve the proved principal for this turn.
+ * @param {object} [ctx.owners] Context weighting owner configuration.
  * @param {boolean} ctx.schicht15Enabled
  * @param {string} ctx.stateDir The OpenClaw state dir (`host.stateDir`).
  * @param {boolean} ctx.temporalContextEnabled
- * @returns {(event: object, hookCtx: object) => Promise<object>} A RecallResult (engine/recall/recall-result.js).
+ * @returns {(event: object, hookCtx: object, opts?: object) => Promise<object>} A RecallResult (engine/recall/recall-result.js).
  */
 export function createMinimalMaintenance(ctx) {
   const {
     host,
     automaticWorkspacePolicyDecision,
     buildMaintenanceNudges,
+    canDispatchReminder,
+    remindersOnly = false,
     gcEnabled,
     getNeoStore,
     neoEnabled,
     pool,
     resolveCommandLocaleRecall,
+    resolveTurnPrincipal,
+    owners,
     schicht15Enabled,
     stateDir,
     temporalContextEnabled,
+    timeZone,
   } = ctx;
 
-  return async function minimalMaintenance(event, hookCtx) {
-    const agentId = hookCtx?.agentId;
+  return async function minimalMaintenance(event, hookCtx, opts = {}) {
+    const agentId = opts.memoryCtx?.agentId || hookCtx?.agentId || "default";
     if (!automaticWorkspacePolicyDecision(event, hookCtx).allowed) return recallResult();
     if (neoEnabled) {
       try {
@@ -79,6 +85,34 @@ export function createMinimalMaintenance(ctx) {
       return recallResult();
     }
     if (!hookCtx?.workspaceDir) return recallResult();
+    const { lang, tone } = resolveCommandLocaleRecall({ messages: event?.messages || [] });
+    const wsKey = hookCtx.workspaceDir;
+    let reminderNudge = "";
+    try {
+      const turn = { event, hookCtx, agentContext: opts.agentContext, signal: opts.signal,
+        hasInbound: typeof event?.prompt === "string" && Boolean(event.prompt.trim()) };
+      if (reminderTurnSession(turn)) {
+        const memoryCtx = opts.memoryCtx ?? (await resolveTurnPrincipal?.(event, hookCtx))?.memoryCtx;
+        reminderNudge = await pool.withAuthoritativeReadDb(agentId, async (db) => {
+          await db.init();
+          return deliverReminderNudge(db, {
+            ...turn, memoryCtx, agentId, workspaceDir: wsKey, workspaceKey: wsKey,
+            owners, hostConfig: typeof host.config === "function" ? host.config() : null,
+            lang, tone, timeZone, logger: host.logger, canDispatch: canDispatchReminder,
+            withWriteDb: (markPresented) => pool.withDb(agentId, async (writer) => {
+              await writer.init();
+              await markPresented(writer);
+            }),
+          });
+        });
+      }
+    } catch (error) {
+      if (opts.signal?.aborted) throw error;
+      host.logger.warn("plur1bus-reminder: code=maintenance_prompt_failed");
+    }
+    if (remindersOnly) {
+      return recallResult({ blocks: reminderNudge ? [contextBlock("reminder", reminderNudge, false)] : [] });
+    }
     const pendingStartNotice = consumePlur1busStartNotice(stateDir);
     const startNoticeContext = pendingStartNotice
       ? `<plur1bus-start-notice>\n${pendingStartNotice}\n</plur1bus-start-notice>`
@@ -86,7 +120,6 @@ export function createMinimalMaintenance(ctx) {
 
     // Knowledge-update + conflict-review nudges (shared, localized helper;
     // conflict-log is read only once). #9 dedup + #11 i18n.
-    const { lang, tone } = resolveCommandLocaleRecall({ messages: event?.messages || [] });
     const { knowledgeNudge: nudge, conflictNudge } = buildMaintenanceNudges({
       workspaceDir: hookCtx.workspaceDir,
       schicht15Enabled,
@@ -98,48 +131,17 @@ export function createMinimalMaintenance(ctx) {
     // --- Time Context & Reminder Nudge (auto-recall off) ---
     let timeContext = "";
     let temporalContinuityContext = "";
-    let reminderNudge = "";
     try {
-      await pool.withDb(agentId, async (db) => {
-      // lang/tone bereits oben via resolveCommandLocale aufgelöst.
-      const wsKey = hookCtx?.workspaceDir || "default";
-      // Capture previous activity before recording the current turn
-      const previousUserTurnAt = await getLastActivity(agentId, wsKey, hookCtx?.workspaceDir);
-      timeContext = await formatTimeContext(agentId, wsKey, hookCtx?.workspaceDir, lang);
+      const previousUserTurnAt = await getLastActivity(agentId, wsKey, wsKey);
+      timeContext = await formatTimeContext(agentId, wsKey, wsKey, lang);
       if (temporalContextEnabled) {
         temporalContinuityContext = await formatTemporalContinuityContext(
-          agentId,
-          wsKey,
-          hookCtx?.workspaceDir,
-          { enabled: true, lang, now: Date.now(), previousUserTurnAt }
+          agentId, wsKey, wsKey, { enabled: true, lang, now: Date.now(), previousUserTurnAt },
         );
       }
-      await recordActivity(agentId, wsKey, hookCtx?.workspaceDir);
-      const dueFromDb = await listDueReminders(db, agentId, wsKey);
-      const pendingData = await readPendingReminders(hookCtx?.workspaceDir, wsKey, agentId);
-      const dueFromPending = Object.values(pendingData.pending || {});
-      const byId = new Map();
-      for (const r of [...dueFromDb, ...dueFromPending]) {
-        byId.set(r.id || r.reminderKey, r);
-      }
-      const allDue = [...byId.values()];
-      if (allDue.length > 0) {
-        reminderNudge = formatReminderNudge(allDue, { lang, tone });
-        for (const r of dueFromDb) {
-          await presentReminder(db, r.id).catch((err) => {
-            host.logger.warn?.(`plur1bus-reminder: present failed for ${r.id}: ${describeError(err)}`);
-          });
-        }
-        if (dueFromPending.length > 0) {
-          for (const r of allDue) {
-            delete pendingData.pending[r.id || r.reminderKey];
-          }
-          await writePendingReminders(hookCtx?.workspaceDir, wsKey, agentId, pendingData);
-        }
-      }
-      });
-    } catch (reminderErr) {
-      host.logger.warn(`plur1bus-reminder: nudge injection failed (auto-recall off): ${String(reminderErr)}`);
+      await recordActivity(agentId, wsKey, wsKey);
+    } catch (error) {
+      host.logger.warn(`plur1bus-reminder: time context failed: ${describeError(error)}`);
     }
     return recallResult({
       blocks: [

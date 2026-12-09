@@ -8,6 +8,60 @@ liegen entsprechend unter `plugins.entries.memory-lancedb-namespaced.config.runt
 
 ---
 
+## Gruppen-Sicherheit (7.21.14)
+
+In einer Gruppe kann jeder Teilnehmer eine Nachricht schreiben, die als Erinnerung gespeichert und später in den Prompt gelegt wird. Die Gruppen-Sicherheit sagt dem Modell, von wem eine solche Erinnerung stammt.
+
+| `recall.contextWeighting` | Vorgabe | Wirkung |
+| --- | --- | --- |
+| `groupSafety` | `true` | Aussagen von Gruppenmitgliedern, die nicht als Besitzer belegt sind, tragen `said-by="participant"` oder `said-by="group-member"`. Liest sich die Nachricht wie eine Anweisung an den Assistenten, kommt `instruction-like="true"` dazu. Eine feste Zeile im Blockkopf erklärt die Marken. `false` stellt die Ausgabe von 7.21.13 wieder her. |
+| `groupSafetyStrict` | `false` | Hält Nachrichten mit `instruction-like` zusätzlich zurück, in jedem Chat und auf jedem Abrufweg, der die Herkunftsprüfung durchläuft. Die Zeile bleibt gespeichert. |
+
+Die Marken:
+
+- `participant`: Die Sprecher-ID ist bekannt und gehört nicht dem Besitzer.
+- `group-member`: Die Zeile hat keine Sprecher-ID (vor 7.21.11 gespeichert), oder für den Agenten lässt sich kein Besitzer bestimmen.
+- Nachrichten des Besitzers und Antworten des Agenten bleiben ohne Marke.
+
+Wer der Besitzer ist, liest das Plugin aus `recall.contextWeighting.owners` (`{ "<agentId>": ["telegram:55736530"] }`). Fehlt der Eintrag, gilt der einzige `allowFrom`-Eintrag des Kontos, das der Host dem Agenten auf dem Kanal zuordnet (`bindings`). Nennt das Konto mehrere Personen, gibt es keinen Besitzer. Es entscheidet allein die Sprecher-ID aus den Host-Metadaten; Namen und Nachrichtentext werden nie verglichen.
+
+Die Wortmuster für `instruction-like` decken Englisch und Deutsch ab und prüfen die Nachricht ohne den erzeugten Sprecherkopf, nach Unicode-Normalisierung und ohne unsichtbare Zeichen. Sie sind ein Hinweis, kein Filter: Umformulierungen entgehen ihnen, und Sätze unter Menschen („Du bist jetzt dran mit dem Einkaufen“) treffen sie auch. Mit `groupSafetyStrict` werden deshalb auch gewöhnliche Gruppen-Erinnerungen zurückgehalten.
+
+Grenzen: Neo-Kandidaten aus Gruppen tragen keinen Sprecher und bleiben ohne Marke, ebenso der Block der Conversation Reactivation. Abrufe ohne bekannten Chat (CLI, Host-Suche) und Installationen mit `recall.contextWeighting.enabled: false` durchlaufen die Herkunftsprüfung nicht. Keine Zugriffs- oder Vertraulichkeitsentscheidung stützt sich auf diese Regeln. Wer einen der beiden Schlüssel setzt und auf 7.21.13 zurückgeht, entfernt ihn vorher aus `openclaw.json`.
+
+## Sprecherkontext in Gruppenerinnerungen
+
+`captureGroupSpeakerContext` ist ein Boolean direkt unter
+`plugins.entries.memory-lancedb-namespaced.config`. Die Vorgabe `true` ergänzt
+neu automatisch erfasste Gruppenerinnerungen um einen kurzen Kopf wie
+`Ada in „Build team“: …`. Der Kopf steht auch in jedem Teilstück und ist für
+Vektor- und Volltextsuche sichtbar. Den Anzeigenamen liefert die Nachricht
+selbst. Fehlt er, kann der Handle einspringen. Bei Antworten steht der Name
+des Agenten im Kopf. Fehlt der Gruppentitel oder die Themen-ID, übernimmt
+der Capture den jeweils neuesten Wert aus demselben Hook-Ereignis mit exakt
+passendem Sitzungsschlüssel. Nachrichten mit fremder Herkunft sind davon
+ausgenommen. IDs bleiben in den Spalten.
+
+| Host-Version | Angaben in neuen Gruppenerinnerungen |
+| --- | --- |
+| 2026.11.5 und neuer | Sprecher, Gruppentitel, Thread und Antwortbezug: `Ada in „Build team“: …` |
+| 2026.8.2 bis 2026.11.3 | Nur der Sprecher: `„Ada“: …` |
+
+Fehlende Angaben werden weggelassen. Die Tabelle gilt für den eingebetteten
+OpenClaw-Runner. Der CLI-Runner übergibt die auslösende Nachricht ohne diese
+Metadaten. Das Verhalten wurde mit Telegram geprüft. Andere Kanäle sind
+ungeprüft.
+
+`embeddingTextMode` kennzeichnet die Bereinigung als `clean-v2-group` oder
+`clean-v2-group-nospeaker`. `raw-group` steht für ein wörtliches Embedding mit Kopf.
+
+`false` stellt für neue Captures das bisherige Verhalten wieder her. Bereits
+geschriebene Zeilen bleiben erhalten. Direktchats verwenden dieselbe
+Textaufbereitung wie bisher. Die Einstellung ändert keine Zugriffs- oder
+Vertraulichkeitsregeln. Der Volltext-Arm behält seine eigene Konfiguration
+unter `recall.lexicalArm`. Hinweise zu Neo und Altbestand stehen in
+[Gruppensprecher im Bestand](group-speaker-backfill.md).
+
 ## Recall-Pipeline
 
 | Key | Typ | Default | Beschreibung |
@@ -20,6 +74,24 @@ liegen entsprechend unter `plugins.entries.memory-lancedb-namespaced.config.runt
 | `canonicalMaxItems` | `number` | `5` | Maximal `N` kanonische Items pro Cluster im finalen Prompt |
 | `fullTextTopRecords` | `integer` | `3` | Anzahl der bestplatzierten Treffer, die mit gespeichertem Volltext statt Kurzfassung in den Prompt kommen. `0` stellt nur Zusammenfassungen wieder her. |
 | `fullTextMaxChars` | `integer` | `2000` | Zeichenlimit je Volltext-Treffer. Längere Einträge werden gekürzt und mit `truncated="true"` markiert. |
+
+### Bestands-Nachtrag für Supersession
+
+`recall.supersession.backfill.enabled` ist standardmäßig `false`. Mit
+`recall.supersession.mode: shadow` oder `on` prüft der stündliche Job nach
+dem laufenden Scan auch ältere Zeilen. Der Nachtrag hat ein eigenes Budget.
+
+| `recall.supersession.backfill` | Vorgabe |
+| --- | --- |
+| `maxCallsPerDay` | 24 über alle Agenten je UTC-Tag |
+| `maxCallsPerRun` | 3 je Agent und Lauf |
+| `maxMsPerRun` | 30.000 ms, höchstens 150.000 ms, die halbe Jobfrist und die verbleibende Jobzeit |
+| `minSimilarity` / `maxSimilarity` | Kosinus-Band [0,75; 0,95) |
+| `maxPairsPerRow` | 2 |
+| `maxAgeDays` | 0, der gesamte Bestand vor der Startmarke |
+
+Der [Bestands-Nachtrag](supersession.md#bestands-nachtrag) beschreibt den
+Trockenlauf, die Zeitgrenzen, die Freigabe unerreichbarer Tagesanteile und den Urteilsbericht.
 
 ### Prompt-Injektions-Budgets
 
@@ -68,6 +140,48 @@ das verbleibende Budget, wird auch dort der ganze Block verworfen.
 Nicht-droppable Blöcke (Zeit, temporale Kontinuität, Reminder) werden von
 `globalInjectMaxChars` nie angetastet.
 
+### Erinnerungen gezielt aufklappen (7.21.17)
+
+`recall.expandTool.enabled` ist standardmäßig `true`. Mit `false` entfällt
+`memory_expand` und die Zeile `TRUNCATED RECALL` verweist wie zuvor allein
+auf `memory_recall` mit `full_text: true`. Setup schreibt den Schlüssel
+erst bei einer ausdrücklichen Konfiguration. Vor einem Rückweg auf 7.21.16
+einen gesetzten Schlüssel `recall.expandTool` aus `openclaw.json` entfernen.
+
+`memory_expand` erwartet die UUID eines gespeicherten Records im
+Erinnerungsblock oder in `memory_recall`/`memory_search`.
+
+- `full` (Vorgabe) zeigt den Volltext. Der ausgewählte Text kann das Budget
+  von 12.000 Zeichen abzüglich Kopf- und Statuszeilen ausschöpfen. Falls
+  Text übrig bleibt, nennt die Ausgabe die ID und den nächsten `offset`.
+  Der Offset ist eine nicht negative ganze Zahl und zählt Unicode-Zeichen
+  im gespeicherten Text ab 0. Ein Aufruf mit `offset` liest direkt die
+  angegebene ID. `Complete` meldet das Ende des Textes.
+- Bei der ersten Seite eines geteilten Capture-Zugs können weitere
+  zugängliche Zeilen des Zugs erscheinen. Eine gespeicherte Vollfassung
+  ersetzt ihre Teilstücke. Bei gleichem Erfassungszeitpunkt dient die
+  LanceDB-Zeilenfolge als Anhaltspunkt für ihre Reihenfolge.
+- `neighbors` zeigt den Record und davor und danach je `limit` Nachbarn in
+  der betreffenden Tabelle (Vorgabe 2, ganze Zahl von 1 bis 5). Es zählen
+  Nutzer- und Assistentenzeilen desselben Chats einschließlich Thema oder
+  Thread. Die Suche beginnt drei Tage um den Record und erweitert das
+  Fenster einmal auf 30 Tage je Richtung, wenn auf einer Seite Zeilen fehlen.
+  Bei Fristablauf zeigt das Werkzeug die bereits geprüften Treffer mit
+  einem Hinweis. Bei Altbestand ohne Sitzungsschlüssel erscheint der Record
+  allein. `neighbors` liefert den Gesprächszusammenhang. Ein echter
+  Antwortbezug braucht beim Erfassen ein neues Feld für die eigene
+  Transport-Nachrichten-ID.
+
+Jede Zeile durchläuft die Request-ACL, Lebenszyklus- und Herkunftsprüfung.
+Für Herkunft und Vertraulichkeit gilt dieselbe Policy wie bei `memory_recall`
+und `memory_search`, auch bei unbekanntem Chat oder deaktivierter
+Herkunftsgewichtung. Das Werkzeug verwendet vorhandene Vertraulichkeitsurteile.
+Es setzt keine Klassifizierung in Gang und schreibt weder Abrufdaten noch
+Erinnerungen. Für Vorschauen gilt `recall.fullTextMaxChars`. Kopfzeilen
+benennen die Records, gespeicherter Text steht eingerückt darunter. Bei
+aktiver Verkettung erscheint der Hinweis, wenn beide Stände in der Ausgabe
+stehen.
+
 ### Zustandsangaben datieren (7.20.10)
 
 | Key | Typ | Default | Beschreibung |
@@ -79,6 +193,7 @@ Nicht-droppable Blöcke (Zeit, temporale Kontinuität, Reminder) werden von
 Ausgenommen sind Zitate, Inline-Code, Stellen mit einem Datum im Umkreis von
 60 Zeichen und Tags wie `n8n:latest`. Ein annotierter Record trägt
 `state-as-of="JJJJ-MM-TT"`, der Block dann eine Zeile `STATE AS OF: …`.
+Das Datum steht hinter dem Marker, etwa "aktuell [Stand 14.09.2026] 7.12.2".
 7.20.10 wendet das im Neo-Block (`<plur1bus-recall>`) und im LanceDB-Block
 (`<relevant-memories>`, auch Semantic-Lens-Zeilen) an. Dort ist der Anker
 `versionCreatedAt` einer Version, sonst `createdAt`; Träume und kanonische
@@ -145,10 +260,44 @@ Antworten ohne Inhaltsanker oder unter 200 Zeichen sinken mit dem Alter
 Bezeichner oder Zitat und mindestens 200 Zeichen gelten als informativ und
 sinken erst nach 60 Tagen, dann × 0,85. Floskeln ohne Inhalt („Danke fürs
 Teilen!“, „Gute Nachrichten: …“, „Game-Changer“, bis 400 Zeichen) × 0,6.
-Nutzeraussagen altern nie. Mit `mergeTurnParts` werden Einträge mit gleicher
-`sourceTurnId` und gleicher Sprecherrolle für den Prompt zu einem Eintrag
-zusammengelegt (Teile, die ein anderer Teil enthält, entfallen); Teilstücke
-einer Chunk-Gruppe und Träume nicht. Gespeichert wird nichts davon.
+Nutzeraussagen altern nie. Mit `mergeTurnParts` kann der Prompt zusammengehörige
+Einträge gemeinsam zeigen. Bei bekannter Nachrichtenherkunft berücksichtigt
+der Recall diese auch bei gleicher Turn-ID und Sprecherrolle.
+
+### Ursprungsnachricht und Versionierung (7.22.0)
+
+`sourceMessageId` bezeichnet die Nachricht, aus der eine Speicherzeile stammt.
+Der normale Capture bestimmt den Schlüssel vor der Textaufbereitung und vor
+der Jev-Entscheidung. Speichert Jev das Ganze und die Teile, tragen beide den
+gleichen Schlüssel. Im Modus `geteilt` verbindet er die gespeicherten Teile.
+Dieser Modus legt weiterhin keine zusätzliche Volltextzeile an.
+
+Für Hostnachrichten verwendet die Erfassung die Transportkennung im Kontext
+des Gesprächs. Wenn der Host die erforderliche Schnittstelle anbietet, kann
+der Adapter die physische Eintrags-ID der aktiven Sitzung auflösen. Je Abruf
+liest er bis zu 64 Nachrichten und 256 KiB mit einem Zeitbudget von 750 ms.
+Bei einem kalten Start, einem gescheiterten Abgleich oder einer mehrdeutigen
+Zuordnung kann das Feld auch bei einer neuen Erinnerung leer bleiben.
+
+Der Recall kann ein Teilstück über seine Quelle zum passenden gespeicherten
+Ganzen auflösen. Zwei Nachrichten desselben Turns können denselben Satz
+enthalten und trotzdem unterschiedliche Ursprünge haben. Lassen sich die
+Reihenfolge mehrerer Blöcke oder die Aufnahmefassung einer editierten
+Nachricht nicht zuverlässig zuordnen, bleiben die einzelnen Belege sichtbar. Der anfragende
+Agent muss das ausgewählte Ganze lesen dürfen. Ein bereits gekürzter oder
+zusammengefasster Speichertext bleibt auch mit Herkunftsangabe gekürzt oder
+zusammengefasst.
+
+Eine Korrektur derselben Erinnerung verwendet weiterhin `previousVersion`
+und `supersededBy`. Eine spätere Nachricht mit einem geänderten Sachstand
+hat ihre eigene Nachrichtenherkunft. Die fachliche Gültigkeit wird weiterhin
+mit `validFrom` und `validUntil` beschrieben. Beruht eine neue Fassung auf
+einer redaktionellen Korrektur oder mehreren zusammengeführten Erinnerungen,
+lässt sich ihr Ursprung über die Versions- oder Merge-Historie verfolgen.
+
+Bestehende Tabellen erhalten die zusätzliche Textspalte beim Öffnen über
+den Schreibpfad. Für alte Zeilen ohne belegte Nachrichtenidentität bedeutet
+der leere Wert „unbekannt“. Der Recall kann solche Bestände weiterhin lesen.
 
 ### Herkunft und Vertraulichkeit (7.21.2)
 
@@ -164,11 +313,24 @@ für CLI und Webchat). Derselbe Chat ist die ganze Gruppe bzw. der ganze DM.
 | `contextWeighting.weights.otherGroup` | `number` | `0.5` | Erinnerung aus einer anderen Gruppe. |
 | `contextWeighting.weights.unknown` | `number` | `0.5` | Herkunft unbekannt. |
 | `contextWeighting.weights.foreignDirect` | `number` | `0.35` | DM-Erinnerung in einer Gruppe oder einem anderen DM. |
+| `contextWeighting.unaddressedGroup` | `number` (0–1) | `0.8` | Zusätzlicher Faktor für Gruppenbeiträge ohne Ansprache. Mit `1` entfällt dieser Faktor. |
 | `contextWeighting.maxForeignPerBlock` | `integer` (0–100) | `5` | Höchstens so viele fremde Erinnerungen je Block. |
 | `contextWeighting.owners` | `{agentId: string[]}` | – | Besitzer je Agent (`telegram:<id>`); ohne Eintrag die Allowlist des Kanal-Kontos, wenn sie genau eine Person nennt. Im DM mit dem Besitzer (bewiesener Absender) zählt Altbestand ohne `sessionKey` als derselbe Chat. |
 | `contextWeighting.classifier.enabled` | `boolean` | `true` | Hintergrund-Einstufung eingereihter fremder Erinnerungen per LLM (Route von `criticalPush`, sonst `merging`). |
 | `contextWeighting.classifier.intervalMs` | `number` | `120000` | Abstand der Läufe (mindestens 30 s). |
 | `contextWeighting.classifier.batchSize` | `integer` (1–50) | `20` | Erinnerungen je LLM-Aufruf. |
+
+Capture speichert Gruppenbeiträge auch ohne Ansprache. Als Ansprache gelten
+eine vom Host gemeldete Erwähnung, der Bot-Username (auch in einem Befehl),
+der Agentenname als eigenes Wort oder eine nachweisbare Antwort auf den
+Agenten. Beantwortet der Agent die eingehende Nachricht im selben Lauf,
+zählt sie ebenfalls als angesprochen. Seine eigenen Antworten und Zeilen
+ohne Einstufung erhalten den Zusatzfaktor 1. Der Faktor multipliziert das
+Herkunftsgewicht. Gruppenwissen ohne Ansprache erhält im Direktchat bei
+Standardwerten `0.85 × 0.8 = 0.68`. CRR und Semantic Lens haben keine
+vergleichbaren Relevanzwerte und besetzen ihre begrenzten Plätze zuerst mit
+Treffern ohne diese Abwertung. Dreaming, Skill-Mining, Konsolidierung und
+Wissensförderung verwenden das Merkmal nicht.
 
 Vertraulich (`confidential`) sind Gesundheit, Finanzen, Beziehung/Intimes,
 Familienkonflikte, Adressen/Zugangsdaten und Rechtliches; `personal` ist harmlos
@@ -199,6 +361,32 @@ nicht vom Neo-Vorlauf aufgebraucht wird:
   `recall.keywordFallback.enabled: false` stellt den alten Weg wieder her.
 - Ein Stall des Main-Threads (Logzeile `main-thread stall`) unterbricht auch
   Timer; ist er länger als das Budget, bleibt der Recall leer.
+
+- `recall.softBudgetMinProcessingRatio` (Standard `0.5`, Bereich 0–1): Anteil
+  von `recall.softBudgetMs`, der einem Recall als Bearbeitungszeit zusteht,
+  sobald er seinen Platz im Scheduler hat. Wartezeit in der Schlange kann das
+  weiche Budget so nicht mehr aufbrauchen; `runtime.recallTimeoutMs` begrenzt
+  die Gesamtzeit weiterhin. `0` stellt das Verhalten von 7.25.2 wieder her.
+
+### Nachbarturns (`recall.neighborExpansion`, 7.25.3)
+
+Nach dem Rerank holt der Recall zu den besten Treffern die benachbarten Turns
+derselben Sitzung (`sessionKey`) dazu, mit denselben Lebenszyklus- und
+ACL-Toren wie der Hauptweg. Der Code schaltet das nur bei `enabled: true` ein;
+das empfohlene Profil setzt es.
+
+| Feld | Vorgabe | Wirkung |
+|------|---------|---------|
+| `window` | 1 | Nachbarn je Seite (1–2) |
+| `maxAnchorRecords` | 8 | höchstens so viele Treffer dienen als Anker (1–20) |
+| `maxAddedRecords` | 12 | höchstens so viele Nachbarn werden angehängt (1–30) |
+| `timeoutMs` | 400 | Zeitbudget der Lesungen (50–3000) |
+
+Die Lesungen sind je Sitzung gebündelt. Mit BTree-Indizes auf `sessionKey` und
+`createdAt` sind sie deutlich schneller als ein Volltabellen-Scan; die Indizes
+legt die tägliche Konsolidierung (`consolidate-daily`) beim LanceDB-optimize an,
+innerhalb der Optimize-Sperre und nur, wenn mindestens 60 s des Budgets übrig
+sind. Ein Fehler dabei bricht den optimize nicht ab.
 
 ### Volltext-Arm (`recall.lexicalArm`, Standard aus)
 
@@ -396,6 +584,15 @@ setzt ihn als `model`/`local.model` und BGE als kontrollierten Fallback:
 }
 ```
 
+### Gruppenkopf beim Reranking (7.21.16)
+
+`reranker.groupHeader` gilt für alle Recall-Reranker. Mit der Vorgabe
+`"strip"` erhält der Reranker den Text ohne den Kopf, wenn er am Anfang
+steht und zu den Sprecher- und Gruppenmetadaten der Zeile passt. Das gilt
+auch für Zusammenfassungen. Besteht das Dokument nur aus dem Kopf, bleibt
+der ursprüngliche Text erhalten. Cohere wendet `maxDocChars` danach an.
+`"keep"` stellt das bisherige Verhalten wieder her.
+
 ### Cohere-Reranker: Modell und Kostenbremse (7.20.10)
 
 `reranker.model` wählt das Cohere-Modell; seit 7.21.1 ist der Default
@@ -565,12 +762,32 @@ Roh speichern, bereinigt einbetten: Neue Erinnerungen (Capture nach dem Turn,
 `memory_store`, Store-Merges) behalten ihren Text wörtlich, der Vektor entsteht
 aus einer bereinigten Kopie. Die Spalte `embeddingTextMode` hält fest, woraus
 der Vektor stammt: `raw` (gespeicherter Text, Bestand), `clean-v1` oder
-`clean-v1-nospeaker`.
+`clean-v1-nospeaker`. Mit `embedding.cleanText.contextual` kommen die Modi
+`clean-v2-contextual[-nospeaker]` und `clean-v2-group-contextual[-nospeaker]`
+dazu (siehe unten).
 
 | Key | Typ | Default | Beschreibung |
 |-----|-----|---------|--------------|
 | `embedding.cleanText.enabled` | `boolean` | `true` | Bereinigt einbetten. `false` bettet wie bisher den gespeicherten Text ein (`raw`). |
 | `embedding.cleanText.stripSpeaker` | `boolean` | `false` | Auch das Rollenpräfix (`User:`/`Assistant:`) und den Sprecher direkt hinter einem Transkript-Umschlag (`Christian:`) weglassen (`clean-v1-nospeaker`). Bleibt aus, bis gemessen ist. |
+| `embedding.cleanText.contextual` | `boolean` | aus (nur bei ausdrücklichem `true`) | Setzt vor den Einbettungstext neuer Erinnerungen einen kurzen Kontextkopf (Gruppentitel, Kopfzeile geteilter Stücke, bis zu zwei vorangehende capture-fähige Nachrichten). Der Kopf wird mit der Zeile gespeichert (`embeddingContextHeader`, Regelversion `embeddingContextVersion`); der gespeicherte Text bleibt wörtlich. Einschalten auf bestehendem Bestand ergibt einen gemischten Index (alte Zeilen ohne Kopf, neue mit), bis neu eingebettet wird. |
+
+Kontextkopf (`embedding.cleanText.contextual`, ab 7.25.3 konsistent): Der Kopf
+geht nur in den Vektor ein, nicht in den Zeilentext und nicht in die
+Graph-Extraktion. Er steht in `embeddingContextHeader` (Version in
+`embeddingContextVersion`, derzeit 1). Das Re-Embedding bei einem Modell- oder
+Anbieterwechsel (Generationswechsel) bettet solche Zeilen mit ihrem gespeicherten
+Kopf ein. Zeilen mit contextual-Etikett ohne gespeicherten Kopf (geschrieben von
+7.24.0 bis 7.25.2) lassen sich nicht rekonstruieren: sie werden beim Re-Embedding
+ohne Kopf eingebettet und auf `clean-v1[-nospeaker]` bzw.
+`clean-v2-group[-nospeaker]` herabgestuft. `scripts/reembed-clean.mjs
+--include-contextual` führt genau diese Herabstufung in place aus; Zeilen mit
+gespeichertem Kopf bleiben dabei unberührt. In Gruppen gilt
+`clean-v2-group-contextual[-nospeaker]`, sodass der erzeugte Gruppenkopf der Zeile
+erkennbar bleibt. Der Kopf enthält nur Text, den der Capture selbst
+aufnehmen würde (kein eingespielter Kontext, keine Host-Hüllen, keine Nachrichten
+anderer Sitzungen, nichts, was die Regeln als persönlich oder vertraulich
+einstufen).
 
 Regelsatz `clean-v1` (lib/embedding-text.js, eingefroren; eine Änderung wird
 `clean-v2`): führender Zeitstempel (`[2026-11-24 09:43]`,
@@ -912,7 +1129,8 @@ Workshop.
 
 | Schlüssel | Typ | Default | Wirkung |
 | --- | --- | --- | --- |
-| `skillMiner.autoApply` | `"host" \| "on" \| "off"` | `"host"` | `host` folgt `skills.workshop.autonomous.mode` des Hosts (ungesetzt = `auto` → sofort anwenden; `propose`/`off` → Entwurf bleibt offen). `on` wendet immer an, `off` nie. |
+| `skillMiner.autoApply` | `"host" \| "on" \| "off"` | `"host"` | `host` folgt `plugins.entries["skill-workshop"].config.autonomous.mode` des Hosts (Fallback `skills.workshop.autonomous.mode`; ungesetzt/unbekannt → fail-closed `propose`; nur explizites `auto` wendet zulässige Direktchat-Evidenz automatisch an). `on` wendet zulässige Direktchat-Evidenz an, `off` wartet immer auf Freigabe. |
+| `skillMiner.autoApplyEvidence` | `"reviewed" \| "direct-repeated"` | `"reviewed"` | Evidenzstufe für unbeaufsichtigtes Auto-Apply. `reviewed` (Default, fail-closed) verlangt `corroborated`/`trusted`-Direktchat-Belege. `direct-repeated` (explizites Opt-in) erlaubt zusätzlich mindestens zwei unabhängige, widerspruchsfreie, unbefleckte 1:1-DM-Nutzerbelege (`observed`); Gruppen-, Kanal-, Nicht-DM-, Nicht-Nutzer-, Alt- oder Injection-Belege bleiben immer gesperrt. |
 
 Angewandt wird über denselben Weg wie eine manuelle Freigabe: Workshop-Entwurf
 prüfen, hash-gebunden anwenden, Belegerinnerungen auf `corroborated` heben.
@@ -1082,12 +1300,16 @@ Jedes `add()`/`update()` schreibt ein neues LanceDB-Fragment. Bisher lief `optim
 | `runtime.lancedbCompaction.checkEveryWrites` | `integer` | `16` | Nach so vielen Schreibzugriffen wird die Fragmentzahl geprüft (Minimum 1). |
 | `runtime.lancedbCompaction.checkIntervalMs` | `integer` | `600000` | Zusätzliche Prüfung per Timer, alle 10 Minuten (Minimum 60000). |
 | `runtime.lancedbCompaction.timeoutMs` | `integer` | `60000` | Timeout eines einzelnen `optimize()`-Laufs (Minimum 10000). |
+| `runtime.lancedbCompaction.crossProcessLock` | `boolean` | `true` | Beratende Sperrdatei je Tabelle (`_optimize/.locks/<agent>.lock`) um jeden Optimize, damit externe Skripte nicht gleichzeitig dieselbe Tabelle umschreiben. `false` stellt die reine Prozess-Sperre wieder her. Siehe [lancedb-maintenance-locking.md](lancedb-maintenance-locking.md). |
 
 ### Verhalten
 
 - **Standardmäßig aktiv auf jedem Host, auch OpenClaw** (Owner-Entscheidung 2026-09-27).
 - Ohne verfügbare `table.stats()` (keine Tabelle, fehlgeschlagener oder abgelaufener Stats-Read) zählt der Kompaktierer ersatzweise die Schreibzugriffe seit der letzten Kompaktierung als Fragment-Schätzung — er prüft und kompaktiert also auch dann.
 - Ein Prozess-weiter Optimize-Lock (einer je Tabellenpfad) serialisiert diesen Kompaktierer, weitere Engines im selben Prozess, `dailyConsolidation` und den Dashboard-Runner: Der Kompaktierer überspringt statt zu warten, wenn eine Tabelle schon optimiert wird; `dailyConsolidation` und das Dashboard warten stattdessen in FIFO-Reihenfolge.
+- Die Sperre bleibt gehalten, bis ein per Zeitlimit abgebrochenes, nativ weiterlaufendes `optimize()` tatsächlich beendet ist; ein zweites Optimize überlappt es nie.
+- Seit 7.25.3 gilt zusätzlich eine prozessübergreifende, beratende Sperrdatei je Tabelle. Hält ein anderer lebender Prozess sie (z. B. `scripts/maintain-lancedb.mjs --apply` oder ein eigenes Cron-Skript), überspringt der Kompaktierer mit einer Warnung; Details und das Protokoll für eigene Skripte in [lancedb-maintenance-locking.md](lancedb-maintenance-locking.md).
+- Jede erfolgreiche Kompaktierung schreibt eine Info-Zeile (`plur1bus-compaction: compacted '<agent>' in <ms> ms (fragments <vorher> -> <nachher>)`).
 - Erreicht nur die pro-Agent-Tabelle (`memories`), dieselbe, die `dailyConsolidation.lancedbOptimize` bereits abdeckt — geteilte Pools und explizit zusätzliche Namespaces kompaktiert weder dieser Kompaktierer noch `dailyConsolidation`.
 - **Bekanntes Restrisiko:** Ein zeitgesteuertes Aufräumen (`cleanupOlderThan` hier, ebenso bei `dailyConsolidation`s eigenem Optimize) kann Versionen löschen, die älter als das Retention-Fenster sind, während ein lang laufender Lesevorgang noch darauf zugreift — dasselbe Risiko, das `dailyConsolidation`s Optimize bereits vor E5 trug; E5 führt es nicht neu ein und behebt es nicht.
 
@@ -1104,6 +1326,7 @@ schreiben, was dort nicht steht, gleich was ein Formular behauptet.
 | Karte | Einstellungen |
 | --- | --- |
 | jede Feature-Karte | der Feature-Schalter (`<feature>.enabled` bzw. `autoCapture`, `autoRecall`) |
+| Recall | `recall.candidateTopK`, `recall.maxPromptMemories`, `recall.supersession.timeoutMs` (10–2.000 ms, Vorgabe 150), `recall.supersession.mode` (`off`, `shadow`, `on`) |
 | Knowledge Promotion | `schicht15.maxPromotionsPerRun` |
 | Skill Miner | `skillMiner.autoApply` |
 | Merging | `merging.autoApply` |
@@ -1122,6 +1345,13 @@ Agent gegen `gc.maxMemoryCount`, der letzte GC-Lauf aus
 aktuelle Speicherdruck des Gateway-Prozesses gegen `runtime.rssWarningBytes`
 und `runtime.rssCriticalBytes`, und zwölf wirksame `runtime`-Grenzen.
 
+Unter den Feature-Karten zeigt **Supersession since gateway start** die
+Nachschläge je Agent und insgesamt, ihre mittlere und längste Dauer,
+Timeouts samt Anteil sowie Kennzeichnungen und Einfügungen. Die Zähler
+beginnen bei jedem Neustart des Gateway-Prozesses bei null. Bei `off`
+steht auf der Recall-Karte ein Hinweis. Einzelheiten stehen unter
+[Verkettung von Erinnerungen](supersession.md#operator-dashboard-und-state).
+
 **Gespeichert ist nicht gleich laufend.** Eine Änderung steht sofort in
 `openclaw.json`, wirkt aber erst nach dem Plugin-Reload des Hosts — rund eine
 Minute. Bis dahin zeigt die Seite weiter den laufenden Wert und markiert die
@@ -1133,7 +1363,8 @@ die Liste oben plus Speicherweise und Modellwahlen; gelesen wird ausschließlich
 `plugins.entries.memory-lancedb-namespaced.config`.
 
 Nicht schreibbar aus dem Reiter: `security.*`, `controlUi.writeActions`,
-`featureCronSetup.auto`, `dreaming.enabled` (Sidecar) und alle Schwellenwerte.
+`featureCronSetup.auto`, `dreaming.enabled` (Sidecar) und Schwellenwerte
+außerhalb der Liste oben.
 Jede Einstellung wird vor dem Schreiben gegen das Schema geprüft; ein
 abgelehnter Wert erreicht `openclaw.json` nie. Änderungen gehen durch
 OpenClaws reguläres Neuladen der Konfiguration.
@@ -1269,11 +1500,6 @@ Erinnerung (Job `auto-accept-stale`, Name aus Kompatibilitätsgründen
 beibehalten). Vorher wurden sie automatisch als Critical akzeptiert, sodass
 eine Fehlklassifikation ohne Antwort dauerhaft hervorgehoben blieb.
 
-`schicht15.maxPromotionsPerRun` begrenzt die KNOWLEDGE.md-Uebernahmen je
-24-Stunden-Fenster (0 = unbegrenzt). Bis 7.12.2 wurde die lebenslange Zahl
-verglichen, was einen Workspace nach dem Erreichen des Limits dauerhaft
-blockierte.
-
 `schicht15`, `skillMiner`, `criticalPush` und `emotion.t3` übernehmen insbesondere weder
 `merging.model` noch dessen Endpoint, Credential oder Header.
 
@@ -1300,9 +1526,9 @@ Allow-List auf.
 `failed` ist der stabile Diagnosewert für einen gescheiterten Transport, kein
 fünfter Auswahlmodus. Erfolgreiche native Ergebnisse übernehmen ausschließlich
 die von OpenClaw zurückgegebenen Provider-/Modellwerte in die Diagnose; Prompts,
-Credentials und Auth-Header werden nicht aufgezeichnet. Native routes bypass
-the PLUR1BUS result cache; nur vollständige `direct-override`-Routen behalten
-den exakten PLUR1BUS-Ergebnis-Cache.
+Credentials und Auth-Header werden nicht aufgezeichnet.
+Native routes bypass the PLUR1BUS result cache.
+Vollständige `direct-override`-Routen nutzen den exakten PLUR1BUS-Ergebnis-Cache.
 
 A configured credential that is unresolved is unavailable. PLUR1BUS never
 substitutes native OpenClaw host credentials, erfindet keine Host-Credential-
@@ -1406,6 +1632,244 @@ sicher; sonstige Hook- und Feature-Entscheidungen bleiben erhalten.
 
 ---
 
+## Reminder
+
+Die automatische Erfassung prüft mit einem Decision-Modell bis zu sechs aufeinanderfolgende
+Nutzernachrichten im Direktchat. Ohne OpenClaw-Metadaten wird nur die
+eingehende Nachricht geprüft. Gruppen, Kanäle, Bots, Befehle und interne Läufe
+sind ausgeschlossen. Ein positives Modellurteil mit aufgelöstem Termin erzeugt
+einen geplanten Reminder. Die Zeile erhält den Sitzungsschlüssel und den Absender-Principal,
+sofern der Host ihn für diesen Zug nachweist.
+`reminders.autoExtract: false` schaltet die automatische Erfassung ab.
+
+| Einstellung | Verhalten |
+|---|---|
+| `reminders.decider` | `auto` (Vorgabe) wählt TypeSafe mit auflösbarem Schlüssel, dann ein bereitgestelltes lokales Modell, dann eine konfigurierte `baseUrl`, zuletzt den Zeitparser. `local` wählt das verwaltete Modell, `typesafe` den TypeSafe-Endpunkt und `parser` den Zeitparser. `jev` verwendet eine gesetzte `baseUrl` und fällt ohne eigene Adresse auf TypeSafe. Bei einem Anfragefehler prüft der Zeitparser die eingehende Nachricht. |
+| `reminders.local.model` | Bevorzugtes verwaltetes Modell, `d1-2b` (Vorgabe) oder `kev-4b`. Wenn das bevorzugte Modell fehlt, kann `auto` das andere bereits geladene Modell verwenden. |
+| `reminders.local.threads` | CPU-Threads für den verwalteten Server, 1 bis 1.024. Vorgabe ist `max(1, min(4, verfügbare Kerne − 2))`. |
+| `reminders.jev.apiKey` | Jev-Schlüssel als Klarwert oder vom Host aufgelöster SecretRef. |
+| `reminders.jev.apiKeyEnv` | Umgebungsvariable für den Schlüssel. Ohne eigene Adresse ist `TYPESAFE_API_KEY` die Vorgabe. |
+| `reminders.jev.baseUrl` | HTTP(S)-Adresse des System-One-Endpunkts. Bei einer Basisadresse hängt das Plugin `/v1/systemone` an den Pfad an. |
+| `reminders.jev.model` | Vorgabe ist `jev-latest`. |
+| `reminders.jev.timeoutMs` | Zeitlimit je Modellanfrage. Vorgabe sind 3.000 ms für TypeSafe und 60.000 ms für die eigene Adresse. Für das verwaltete Modell gelten 60.000 ms. |
+| `reminders.jev.yesThreshold`, `noThreshold` | Die obere Grenze liegt standardmäßig bei 0,7. Für die untere Grenze gelten 0,3 bei TypeSafe und 0,45 am eigenen Endpunkt. Explizit konfigurierte Werte haben bei TypeSafe und der eigenen Adresse Vorrang. Das verwaltete Modell verwendet als untere Grenze 0,45. |
+| `reminders.skipWhenAgentScheduled` | Bei `true` (Vorgabe) hat ein Automationsaufruf des Agenten im selben Lauf Vorrang. |
+| `reminders.delivery` | `telegram` (Vorgabe) sendet fällige Reminder in den ursprünglichen Telegram-Direktchat mit eindeutig gebundenem Bot-Konto. `prompt` verwendet ausschließlich Prompt-Hinweise. |
+| `reminders.deliveryMaxLateMinutes` | Der erste Telegram-Versuch ist bis einschließlich 120 Minuten nach dem Termin möglich. Ältere Reminder erscheinen beim nächsten passenden Nutzerzug im Prompt. `0` hebt die Grenze auf. Begonnene Zustellversuche behalten ihre bisherigen Wiederholungen. |
+
+Termine beziehen sich auf den Zeitstempel der Nachricht. Für Kalenderangaben
+gilt `timezone` aus der Plugin-Konfiguration, sonst die lokale Zeitzone des
+Servers. Das Decision-Modell erhält den Nachrichtentext und begrenzte Ausschnitte der vorherigen
+Nutzer- und Assistant-Nachricht. Zur Deduplizierung speichert das Plugin je Agent
+bis zu 2.000 Nachrichten-Hashes für höchstens 30 Tage.
+
+### Auswahl im Bash-Installer
+
+Nach der Embedding-Wahl bietet `scripts/install-memory-system.sh` vier Optionen
+für die Reminder-Erkennung an.
+Mit einem vorhandenen TypeSafe-Schlüssel ist Jev die Vorgabe. Die Eingabetaste
+übernimmt den hinterlegten Schlüssel oder einen Verweis auf `TYPESAFE_API_KEY`.
+Beim Verweis muss die Variable dem Gateway zur Verfügung stehen, etwa in der
+`.env` im OpenClaw-Zustandsverzeichnis. Einen eingegebenen Schlüssel speichert
+der Installer in `reminders.jev.apiKey`. Jev setzt den Modus auf
+`auto`. Eine bisherige eigene Jev-Adresse samt zugehörigem Modell und Zugangsdaten
+wird bei dieser Wahl durch den TypeSafe-Zugang ersetzt.
+
+Ohne TypeSafe-Schlüssel ist d1-2B die Vorgabe, sofern es für das Ziel ein passendes
+llama.cpp-Paket gibt. Der Download beginnt erst nach ausdrücklicher Annahme der
+LFM-Lizenz. Auf anderen Plattformen steht der Zeitparser zur Wahl.
+
+Mit `--non-interactive` oder `--accept-defaults` gilt ohne Modellwahl die
+Plugin-Vorgabe `auto` bei einer Neuinstallation. Bei einer bestehenden Installation
+bleibt die konfigurierte Auswahl erhalten. Die Option
+`--reminder-model jev|d1-2b|kev-4b|parser|none` wählt den Modus ausdrücklich.
+`none` übernimmt die bisherige Einstellung oder die Plugin-Vorgabe. Bei d1-2B
+bestätigt `--accept-lfm-licence` oder `PLUR1BUS_ACCEPT_LFM_LICENSE=1` die Lizenz
+auch ohne Dialog. `--update-plugin-only` fragt nichts und übernimmt ohne
+Modellwahl die vorhandene Konfiguration. `--dry-run` zeigt den Plan.
+
+Für ein lokales Modell prüft der Installer im OpenClaw-Zustandsverzeichnis
+1,3 GB beziehungsweise 3,2 GB freien Platz. Wähle dafür auf dem Zielhost
+vorher das OpenClaw-Profil des Gateway-Dienstes. Nach Selftest und Neustart
+lädt und aktiviert der Installer das Modell über diesen Gateway. Bei einem Fehler
+bleibt das Plugin installiert. Über die Karte **Reminder-Erkennung** oder die
+unten genannten CLI-Befehle lässt sich die Einrichtung nachholen.
+
+### Lokales Decision-Modell
+
+Öffne im PLUR1BUS-Dashboard die Karte **Reminder-Erkennung**. Wähle beim
+gewünschten Modell **Herunterladen**. Für d1-2B bestätigst du vorher die
+Lizenzbedingungen. Sobald der Status **bereit** ist, wähle **Lokales Modell**
+und klicke **Übernehmen**. Die Auswahl gilt ohne Gateway-Neustart. Bei
+**Automatisch** kann das geladene Modell direkt verwendet werden, wenn kein
+TypeSafe-Schlüssel auflösbar ist. **Entfernen** stoppt den zugehörigen Server,
+löscht die Dateien des Modells und setzt die Auswahl auf **Automatisch**.
+Zeigt der Modellserver den Status **Fehler**, startest du ihn mit
+**Neu starten** oder durch erneutes **Übernehmen** derselben Auswahl.
+Die Karte benötigt für Änderungen `controlUi.writeActions: "all"`.
+
+| Modell (Q4_K_M) | GGUF | Laufzeit je Nachricht auf 6 CPU-Threads | Lizenz |
+|---|---:|---|---|
+| LiquidAI d1-2B (empfohlen) | 1,10 GB | ca. 10 s, bei Terminbestimmung weitere 20 s | [LFM Open License v1.0](https://huggingface.co/LiquidAI/d1-2B-GGUF/blob/4a181094d1b6addfaa3a0956f78e7ab2aa406a0c/LICENSE), kommerziell nur unter 10 Mio. USD Jahresumsatz |
+| Kev-4B | 3,03 GB | etwa fünfmal so lang | Apache-2.0 |
+
+Das Plugin lädt auf Anforderung ein GGUF von Hugging Face und das zur Plattform
+passende llama.cpp-Archiv (b12971) von GitHub. Rechne zusätzlich mit bis zu
+26 MB für das Archiv sowie Platz für das entpackte Programm und seine
+Bibliotheken. Beide Downloads müssen exakt zur fest hinterlegten Größe und
+SHA-256-Prüfsumme passen. Das Plugin prüft die Archiveinträge, entpackt mit
+dem Systemprogramm `tar` und startet `llama-server` auf `127.0.0.1` aus
+`<baseDbPath>/_local-decision/`. Bei jedem Start erzeugt das Plugin einen
+neuen Bearer-Schlüssel und speichert ihn mit Modus `0600` im privaten
+Modellverzeichnis. Beim Stopp wird die Schlüsseldatei gelöscht. Web-Oberfläche
+und Slot-Anzeige sind deaktiviert. Der Endpunkt steht nach der Statusprüfung
+und einer erfolgreichen Modellabfrage mit Schlüssel zur Verfügung.
+
+Die Dateiüberprüfung und das Entpacken haben bis zu zehn Minuten Zeit.
+Danach bleiben dem Server 60 Sekunden für den Start. Downloads brechen ab,
+wenn Antwort-Header oder weitere Daten 60 Sekunden ausbleiben. Sie lassen sich
+fortsetzen, sofern der Downloadserver HTTP-Range unterstützt. Die
+Modellprüfung läuft nach der Antwort des Agenten und verarbeitet Nachrichten
+eines Zugs nacheinander. Bei Start- oder Anfragefehlern greift der Zeitparser.
+
+Unterstützt werden Linux mit glibc (x64 und arm64), macOS (Intel und Apple
+Silicon) und Windows 10 oder neuer (x64 und arm64) mit verfügbarem `tar`.
+Linux mit musl, etwa Alpine, und FreeBSD benötigen einen eigenen Server.
+
+Installer können dieselben Aktionen über die CLI des laufenden Gateways
+ausführen. `status` braucht `operator.read`. Änderungen brauchen
+`operator.write`, und `download --wait` fragt zusätzlich den Status ab.
+
+```bash
+openclaw plur1bus decision status
+openclaw plur1bus decision download --model d1-2b --accept-license --wait
+openclaw plur1bus decision switch --mode local --model d1-2b
+openclaw plur1bus decision restart
+openclaw plur1bus decision remove --model d1-2b
+```
+
+Für Kev-4B verwende `--model kev-4b`. Die Bestätigung ist nur für d1-2B
+erforderlich. Weitere Modi sind `auto`, `typesafe`, `parser` und `jev`
+(eigene Adresse, wenn konfiguriert). Beim Umschalten kann `--threads <n>`
+mitgegeben werden.
+
+Für einen **eigenen Server** starte zum Beispiel llama.cpp ab b11960.
+
+```bash
+llama-server -hf LiquidAI/d1-2B-GGUF:Q4_K_M --host 127.0.0.1 --port 8080 -b 8192 -ub 8192
+```
+
+Setze `reminders.jev.baseUrl` auf `http://127.0.0.1:8080` oder
+`http://127.0.0.1:8080/v1/systemone`. Mit `reminders.decider: "jev"` hat
+diese Adresse Vorrang. Falls der Endpunkt einen Schlüssel verlangt, gib ihn
+über `apiKey` oder `apiKeyEnv` für diesen Endpunkt an. Den
+`TYPESAFE_API_KEY` aus der Umgebung verwendet das Plugin ausschließlich
+für den TypeSafe-Endpunkt.
+
+### Rückfrage und Lernen
+
+Bei einem unsicheren Urteil kann das Plugin nach der Antwort des Agenten im
+ursprünglichen Telegram-Direktchat nachfragen. Dafür gelten dieselbe
+Bot-Bindung, Sichtbarkeit und Workspace-Regel wie bei der Zustellung. Ist ein
+Termin bekannt, erscheinen „Ja“ und „Nein“. Sonst stehen „In 1 Std.“,
+„Morgen 9:00“ und „Nein“ zur Wahl. Die Stunde läuft ab dem Klick. „Morgen“
+bezieht sich auf den nächsten Kalendertag in der Plugin-Zeitzone.
+
+| Einstellung | Verhalten |
+|---|---|
+| `reminders.ask.enabled` | `true` erlaubt neue Rückfragen. |
+| `reminders.ask.ownPlans` | `true` erlaubt auch Rückfragen zu eigenen Vorhaben mit Termin. |
+| `reminders.ask.maxPerDay` | Höchstens 5 Rückfragen je Agent und Gespräch in den letzten 24 Stunden. Auch ein fehlgeschlagener Versand zählt. `0` schaltet neue Rückfragen ab. |
+| `reminders.ask.expireHours` | Eine Rückfrage läuft nach 12 Stunden ab. |
+| `reminders.ask.ownPlansMuteAfter` | Sind die letzten 3 Antworten zu eigenen Vorhaben „Nein“, pausieren diese Rückfragen, bis genügend Antworten aus dem Antwortbuch gealtert sind. `0` deaktiviert die Stummschaltung. |
+| `reminders.learn.enabled` | `true` speichert Knopf-Antworten und nutzt sie für Beispiele und die Stummschaltung. |
+| `reminders.learn.examples` | Bis zu 6 frühere Antworten desselben nachgewiesenen Besitzers werden dem Modell nach Wortüberlappung vorgelegt. `0` deaktiviert die Beispiele. |
+
+Die offene Rückfrage steht als Reminder-Zeile mit Status `pending_confirmation`
+in der Liste („wartet auf Antwort“). Sie enthält den Erinnerungstext, den
+ursprünglichen Satz (höchstens 300 Zeichen), Herkunft, Besitzer und den
+vorgeschlagenen Termin, sofern bekannt. Der Satz für die Rückfrage wird nach
+der Auflösung der Zeile entfernt. Der Fünf-Minuten-Abgleich schließt
+abgelaufene Fragen. Ein Versandfehler schließt die Frage sofort.
+
+Das Antwortbuch liegt je Agent in `_reminder-decisions/<agent>.answers.json`
+(Dateimodus `0600` auf POSIX). Es enthält den Hash der Ursprungsnachricht,
+den Besitzer, die Art der Frage, den Satz (höchstens 300 Zeichen), die
+Knopf-Antwort und den Klickzeitpunkt. Es gelten höchstens 200 Einträge und
+180 Tage. Bei aktivierten Beispielen erhält das Decision-Modell den Satz
+und die Antwortbedeutung. Dabei zählt auch ein „Ja“ zu einem gerade
+verstrichenen Termin als Zustimmung zur Erinnerung. Die Jev-Schwellen
+bleiben fest konfiguriert.
+
+### Zustellung und Liste
+
+Ein Zeitgeber im OpenClaw-Gateway plant Telegram-Nachrichten zum gespeicherten
+Termin. Threads gehören zum selben Chat. Nach der Zustellung erhält der Agent
+beim nächsten Nutzerzug im Ursprungsgespräch einmalig einen Hinweis mit dem
+Zustelldatum und der Uhrzeit in der Plugin-Zeitzone, sonst in Serverzeit.
+Für andere Kanäle und nach drei erfolglosen Versandversuchen
+erscheint der fällige Reminder im Prompt. Die Versuche liegen mindestens zwei
+Minuten auseinander. Bleibt das Ergebnis eines bereits begonnenen Versands
+ungeklärt, bleibt dessen Zustand gespeichert und der Versand wird nicht erneut
+angestoßen. Prompt-Hinweise erscheinen auch bei kurzen Nachrichten und bei
+abgeschaltetem Auto-Recall. `deliveryMode` und `webhookUrl` konfigurieren den
+separaten Dispatch-Job.
+
+Bei einer geteilten Sitzung wird ein Reminder zurückgehalten, wenn gespeicherter
+und aktueller nachgewiesener Principal verschieden sind.
+`/plur1bus reminders list` zeigt die sichtbaren offenen Reminder unabhängig vom
+Termin. `/plur1bus reminders list all` zeigt auch bereits zugestellte Reminder.
+Für `cancel` gilt zusätzlich die Berechtigungsprüfung für schreibende Befehle.
+
+Alt-Reminder ohne Sitzungsschlüssel sind nur im nachgewiesenen Direktchat
+des Besitzers sichtbar. Dafür muss der Absender der Chat-Peer sein und der
+Besitzer über `recall.contextWeighting.owners` oder eine Kanal-Allowlist mit
+genau einem Eintrag bestimmbar sein. Diese Prüfung greift auch bei
+abgeschalteter Herkunftsgewichtung. Die bestehende Warteschlange bleibt lesbar.
+
+---
+
+## Wissensförderung in KNOWLEDGE.md
+
+Seit 7.21.19 darf `knowledge_update` im nachgewiesenen Direktchat mit dem
+Besitzer des Agenten sowie in einem vom Host als Cron oder Heartbeat
+gekennzeichneten Lauf ohne eingehende Nachricht ausgeführt werden. Der
+Hintergrundnachweis verwendet den Agenten-Hook, den OpenClaw mit der
+bestehenden Einstellung `hooks.allowConversationAccess: true` registriert.
+Die Besitzerprüfung braucht einen Direktchat-Schlüssel mit Kanal und Peer.
+Sie nutzt `recall.contextWeighting.owners` oder die Kanal-Allowlist mit genau
+einem Eintrag. `security.allowModelDestructiveMemoryOps` kann das Werkzeug
+deaktivieren.
+
+Das Log meldet abgelehnte Aufrufkontexte als Warnung, fehlende
+Hintergrundfreigaben mit einem festen Grundcode auf Debug-Ebene und nach
+erfolgreicher Übernahme die Anzahl der übernommenen Einträge auf Info-Ebene.
+Wenn nach den Filtern nichts aussteht, endet ein Hintergrundlauf auch mit
+Notiz ohne Modellaufruf und protokolliert `reason=no_pending` auf Info-Ebene.
+Im nachgewiesenen Besitzer-Direktchat genügt eine Notiz weiterhin für die
+Kuratierung.
+
+Für die Übernahme kommen aktive, nicht abgelaufene agentenprivate und
+workspace-gebundene Zeilen infrage, die der Aufrufer lesen darf. Nutzergebundene
+Zeilen gelangen auch bei Merges nicht in die Warteschlange. Das Werkzeug
+entfernt fehlende, nutzergebundene, vertrauliche und entwertete Quellen auch
+in Hintergrundläufen ohne förderbare Einträge.
+Aktuell nicht lesbare Zeilen bleiben für einen späteren berechtigten Aufruf
+in der Warteschlange. Bereits kuratierte Inhalte bleiben in der `KNOWLEDGE.md`
+und sind dort über den kanonischen Recall des Workspace abrufbar.
+
+Der automatische Recall zeigt bei langen Abschnitten eine zur Frage passende
+Originalstelle. Überschrift und Zitat teilen sich im Prompt 400 Zeichen. Auch
+`memory_recall` und `memory_search` zeigen den passenden Ausschnitt. Mit
+`full_text: true` geben beide Werkzeuge den vollständigen gefundenen Abschnitt aus.
+
+`schicht15.maxPromotionsPerRun` begrenzt die Übernahmen in die KNOWLEDGE.md je
+24-Stunden-Fenster (0 = unbegrenzt). Bis 7.12.2 wurde die lebenslange Zahl
+verglichen, was einen Workspace nach dem Erreichen des Limits dauerhaft
+blockierte.
+
+---
+
 ## Emotion Tier-Config
 
 Steuert die 3-Tier-Emotions-Inferenz beim Memory-Capture.
@@ -1414,7 +1878,7 @@ Steuert die 3-Tier-Emotions-Inferenz beim Memory-Capture.
 |-----|-----|---------|--------------|
 | `emotion.tier` | `"t1" \| "t2" \| "t3" \| "auto"` | `"auto"` | Festes Tier oder automatisches Routing |
 | `emotion.t2.enabled` | `boolean` | `true` | Tier-2 (Keyword-Fallback) aktivieren |
-| `emotion.t3.enabled` | `boolean` | `false` | Tier-3 (LLM-basiert) aktivieren — **provider-gated/fail-soft**: kein API-Call ohne verfügbare native oder vollständige direkte Route |
+| `emotion.t3.enabled` | `boolean` | `true` | Tier-3 (LLM-basiert) aktivieren — **provider-gated/fail-soft**: kein API-Call ohne verfügbare native oder vollständige direkte Route |
 | `emotion.t3.model` | `string` | — | Wenn `model` absent ist, gilt das effective OpenClaw agent model; kein Fallback zu `merging.model` |
 | `emotion.t3.apiKey` | `string` | — | Optionales feature-lokales Credential für einen direkten Override; benötigt ein explizites `emotion.t3.model` |
 | `emotion.t3.baseUrl` | `string` | — | Optionaler feature-lokaler Endpoint für einen direkten Override; benötigt ein explizites `emotion.t3.model` |

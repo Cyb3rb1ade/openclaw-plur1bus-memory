@@ -14,8 +14,14 @@ import { getOpenAI } from "../store/lancedb-loader.js";
 // LLM helper — shared for merge-check and KNOWLEDGE.md updates
 // ============================================================================
 
-async function callLlm(messages, llmCfg) {
-  const result = await completeFeatureLlm(messages, llmCfg, {
+/**
+ * Run the internal LLM route and retain effective model metadata.
+ * @param {object[]} messages
+ * @param {object} llmCfg
+ * @returns {Promise<object>}
+ */
+export async function callLlmWithMetadata(messages, llmCfg) {
+  return completeFeatureLlm(messages, llmCfg, {
     runtimeLlm: llmCfg?.callContext?.runtimeLlm,
     agentId: llmCfg?.callContext?.agentId,
     purpose: llmCfg?.callContext?.purpose,
@@ -32,6 +38,10 @@ async function callLlm(messages, llmCfg) {
       resultCache: directCfg?.resultCache,
     }),
   });
+}
+
+async function callLlm(messages, llmCfg) {
+  const result = await callLlmWithMetadata(messages, llmCfg);
   if (result.status === "failed") throw result.error;
   return result.status === "ok" ? result.text : null;
 }

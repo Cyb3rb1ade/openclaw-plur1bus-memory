@@ -11,7 +11,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { deriveBudgetedSignal, isAbortError, isBudgetExhaustion, throwIfAborted } from "../../lib/abort.js";
+import { deriveBudgetedSignal, isAbortError, isBudgetExhaustion, raceAbort, throwIfAborted } from "../../lib/abort.js";
 import { captureSourceFromProvenance, categorizeMemoryWithReason } from "../../lib/categorize.js";
 import { lightDream, writeLightDreamToVault } from "../../lib/dreaming/light-dream.js";
 import { lightDreamIdentity } from "./light-dream-identity.js";
@@ -20,7 +20,7 @@ import { recordLightDreamRun } from "../../lib/dreaming/dreaming-status-provider
 import { serializeEmotionalValence } from "../../lib/emotion.js";
 import { filterAlreadyEpisoded, mergeEpisodedTurnIds, resolveWatermarkAdvance } from "../../lib/episode-watermark.js";
 import { extractEpisodesWithState, writeEpisodeToVault } from "../../lib/episodes.js";
-import { decideEpistemicStatusForCapture } from "../../lib/epistemic-capture.js";
+import { decideEpistemicStatusForCapture, isExplicitTurnTaint } from "../../lib/epistemic-capture.js";
 import { IMPORTANCE_STATUS } from "../../lib/importance-status.js";
 import { runReflectionJob } from "../../lib/jobs/reflection-job.js";
 import { withLlmCallContext } from "../../lib/llm-result-cache.js";
@@ -33,14 +33,17 @@ import { resolveMemoryRequestContext } from "../../lib/memory-request-context.js
 import { shouldTriggerReflection } from "../../lib/meta-cognition.js";
 import { createNeoStore, isInjectedContextText, turnEventsFromMessages, turnIdentityParams } from "../../lib/neo-arch.js";
 import { graphEdgeExistenceIndex } from "../../lib/graph-edge-index.js";
-import { planReminderExtraction } from "../../lib/reminder-extraction.js";
+import { captureTurnReminders, reminderCaptureJobTimeoutMs } from "./reminder-capture.js";
 import { saveReminder } from "../../lib/reminder-store.js";
-import { classifyCaptureSource, isBackgroundTurn, shouldSkipAutoCaptureForInternalTurn } from "../../lib/runtime-scheduler.js";
+import { reminderTurnSession } from "../../lib/reminder-visibility.js";
+import { classifyCaptureSource, DEFAULT_CAPTURE_TIMEOUT_MS, isBackgroundTurn, shouldSkipAutoCaptureForInternalTurn } from "../../lib/runtime-scheduler.js";
 import { isWorkspaceSubagent } from "../../lib/chat-model.js";
 import { normalizeMemorySessionKey } from "../../lib/query-echo.js";
+import { sourceMessageIdForCapture } from "../../lib/source-message-id.js";
 import { isContentFreeHostEnvelope } from "../../lib/recall-quality.js";
-import { prepareEmbeddingText } from "../../lib/embedding-text.js";
-import { trySafeWarn } from "../../lib/safe-logging.js";
+import { applyContextualEmbeddingHeader, buildContextualEmbeddingHeader, EMBEDDING_CONTEXT_VERSION, isContextualEmbeddingMode, prepareEmbeddingText, safeSliceUtf16 } from "../../lib/embedding-text.js";
+import { extractGroupSessionLocation, extractGroupSpeakerContext, groupAddressingByMessage, groupSpeakerBody, groupSpeakerKey, groupSpeakerPrefix } from "../../lib/group-speaker-context.js";
+import { safeDebug, trySafeWarn } from "../../lib/safe-logging.js";
 import { appendDestructiveOpLog } from "../../lib/sql-safety.js";
 import { extractMediaOutputIds, stripMediaOutputIdToken } from "../../lib/speaker-segment-schema.js";
 import { enqueuePostTurnWork } from "../../lib/post-turn-queue.js";
@@ -86,6 +89,126 @@ export function createLightDreamLedgerWarnOnce(logger) {
     warned.add(agentId);
     logger.warn?.(`memory-lancedb-namespaced: light dream ledger unwritable for agent ${agentId}; dreaming is paused for this agent until it recovers`);
   };
+}
+
+const CAPTURE_URL_PATTERN = /https?:\/\/[^\s]{10,}/;
+
+// Multiple capture slots or engine instances may share an agent's database.
+// Acquire all the current turn's proven sources together, before looking up
+// siblings. Waiters hold no keys, so overlapping turns cannot deadlock.
+const activeSourceWrites = new Map();
+
+async function reserveCaptureSources(db, prepared, signal) {
+  const keys = new Set();
+  for (const item of prepared) {
+    if (item.ok && item.it.sourceMessageId) {
+      keys.add(JSON.stringify([db.dbPath ?? "", item.it.sourceMessageId]));
+    }
+  }
+  if (!keys.size) return;
+  for (;;) {
+    throwIfAborted(signal);
+    const waiting = new Set();
+    for (const key of keys) {
+      if (activeSourceWrites.has(key)) waiting.add(activeSourceWrites.get(key));
+    }
+    if (!waiting.size) break;
+    await raceAbort(Promise.all(waiting), signal);
+  }
+  const done = Promise.withResolvers();
+  for (const key of keys) activeSourceWrites.set(key, done.promise);
+  return () => {
+    for (const key of keys) activeSourceWrites.delete(key);
+    done.resolve();
+  };
+}
+
+/**
+ * Extract the individual text and attachment items the capture can store.
+ * @param {object} msg Host transcript message.
+ * @param {Set<string>} [mediaOutputIds] Collector for media output references.
+ * @param {string} [sourceMessageId] Proven origin of the entire host message.
+ * @returns {object[]} Items before capture filtering, shortening and chunking.
+ */
+export function captureMessageItems(msg, mediaOutputIds, sourceMessageId = "") {
+  const role = msg?.role;
+  if (role !== "user" && role !== "assistant") return [];
+  const isUser = role === "user";
+  const messageSource = isUser ? captureSourceFromProvenance(msg.provenance || msg.inputProvenance) : null;
+  const itemMeta = { role, messageSource, msg, sourceMessageId };
+  const items = [];
+  const addText = (text) => {
+    if (typeof text !== "string" || text.length <= 20) return;
+    const sourceUrl = isUser ? (text.match(CAPTURE_URL_PATTERN)?.[0].slice(0, 500) || "") : "";
+    if (mediaOutputIds) extractMediaOutputIds(text).forEach((id) => mediaOutputIds.add(id));
+    items.push({ ...itemMeta, text: stripMediaOutputIdToken(text), isUserUrl: isUser && !!sourceUrl, sourceUrl });
+  };
+
+  const content = msg.content;
+  if (typeof content === "string") addText(content);
+  if (Array.isArray(content)) {
+    for (const block of content) {
+      if (!block || typeof block !== "object") continue;
+      if (block.type === "text") addText(block.text);
+      else if (isUser && block.type) {
+        const name = block.name || block.fileName || block.filename || "";
+        const mediaType = block.mediaType || block.mimeType || block.mime_type || "";
+        const stub = [
+          `[User schickte ${block.type}`,
+          name ? `: ${name}` : "",
+          mediaType ? ` (${mediaType})` : "",
+          "]",
+        ].join("").trim();
+        if (stub.length > 20) items.push({ ...itemMeta, text: stub, isUserUrl: true, sourceUrl: "" });
+      }
+    }
+  }
+  return items;
+}
+
+/**
+ * Whether an earlier message may feed the contextual embedding header: the
+ * same gates a capture item passes (user/assistant text above the capture
+ * length, no injected context, no content-free host envelope), no message
+ * from another session or subagent (provenance), and nothing the rules rate
+ * as personal or confidential. Text the capture would drop never reaches a
+ * stored header.
+ * @param {Record<string, any>} msg Earlier message of the turn.
+ * @returns {string} Cleaned lead text, or "" when the message is not eligible.
+ */
+export function contextLeadTextOf(msg) {
+  if (!msg || !["user", "assistant"].includes(msg.role)) return "";
+  if (captureSourceFromProvenance(msg.provenance || msg.inputProvenance)) return "";
+  const texts = captureMessageItems(msg, null, "")
+    .filter((item) => !item.isUserUrl || item.sourceUrl)
+    .map((item) => item.text);
+  const raw = texts.join(" ").replace(/\s+/g, " ").trim();
+  if (!raw || raw.length < 12) return "";
+  if (texts.some((text) => isInjectedContextText(text) || isContentFreeHostEnvelope(text))) return "";
+  if (isInjectedContextText(raw) || isContentFreeHostEnvelope(raw)) return "";
+  if (classifySensitivityByRules(raw).sensitivity !== "banal") return "";
+  return raw;
+}
+
+/**
+ * Up to two eligible earlier messages as `User: …`/`Assistant: …` snippets.
+ * @param {unknown[]} eventMessages Turn messages.
+ * @param {Record<string, any>} targetMsg Message the capture item comes from.
+ * @returns {string} Lead text, or "".
+ */
+export function deriveTurnContextLead(eventMessages, targetMsg) {
+  if (!Array.isArray(eventMessages) || !targetMsg) return "";
+  const idx = eventMessages.indexOf(targetMsg);
+  if (idx <= 0) return "";
+  const snippets = [];
+  for (let i = idx - 1; i >= 0 && snippets.length < 2; i--) {
+    const prev = eventMessages[i];
+    const raw = contextLeadTextOf(prev);
+    if (!raw) continue;
+    const label = prev.role === "assistant" ? "Assistant" : "User";
+    snippets.unshift(`${label}: ${safeSliceUtf16(raw, 72)}`);
+  }
+  return snippets.join(" / ");
 }
 
 /**
@@ -157,6 +280,7 @@ export function createTurnCapture(ctx) {
     summarizeForCapture,
     summaryMaxWords,
     textSuggestsGroupOrigin,
+    useStoreBatch = true,
     vectorDim,
     waitForTimeoutSettlement,
     workspacePolicyGuard,
@@ -212,6 +336,9 @@ export function createTurnCapture(ctx) {
   const warnLightDreamLedgerUnwritable = createLightDreamLedgerWarnOnce(host.logger);
 
   return async function captureTurn(event, hookCtx, opts = {}) {
+    const runStartedAt = Number.isFinite(event?.durationMs) && event.durationMs >= 0
+      ? Date.now() - event.durationMs
+      : 0;
     const deferPostTurnLlm = typeof opts.deferPostTurnLlm === "boolean"
       ? shouldDeferPostTurnLlm(cfg, host, opts.deferPostTurnLlm)
       : configuredDeferPostTurnLlm;
@@ -287,7 +414,15 @@ export function createTurnCapture(ctx) {
     if (!workspacePolicyGuard.automatic(memoryCtx).allowed) return undefined;
 
     // Rückgabe des Capture-Promises ermöglicht Tests, auf Abschluss zu warten.
-    return runtimeScheduler.enqueueCapture(agentId, { background, ...(opts.signal ? { signal: opts.signal } : {}) }, detachPostTurnWork(async (signal) => {
+    const normalTimeoutMs = runtimeScheduler.config?.captureTimeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS;
+    const reminderCfg = opts.reminderRuntime ? { ...cfg, reminders: opts.reminderRuntime.reminders } : cfg;
+    const localDecision = opts.reminderRuntime?.localDecision;
+    const localBudgetMs = reminderCaptureJobTimeoutMs(reminderCfg, normalTimeoutMs, localDecision?.ready);
+    const timeoutMs = localBudgetMs > normalTimeoutMs && !captureSource && reminderTurnSession({
+      event, hookCtx, memoryCtx, agentContext: opts.agentContext,
+      hasInbound: event.messages?.some((message) => message?.role === "user"),
+    }) ? localBudgetMs : normalTimeoutMs;
+    return runtimeScheduler.enqueueCapture(agentId, { background, timeoutMs, ...(opts.signal ? { signal: opts.signal } : {}) }, detachPostTurnWork(async (signal) => {
       const captureStartedAt = Date.now();
       const throwIfCaptureAborted = () => {
         if (!signal?.aborted) return;
@@ -302,6 +437,30 @@ export function createTurnCapture(ctx) {
       // jedes Mal abgebrochen — beobachtet am 2026-08-20 fuer bernhardine:
       // "found 276 texts to capture" gefolgt vom Timeout ~30ms spaeter.
       // Jetzt laeuft er nach der Erfassung mit dem, was uebrig bleibt.
+      const captureSessionKey = normalizeMemorySessionKey(hookCtx?.sessionKey || event?.sessionKey);
+      const ctxChatType = String(event?.chatType || hookCtx?.chatType || "").toLowerCase();
+      const contextOrigin = String(event?.origin || event?.source || hookCtx?.origin || hookCtx?.source || "").toLowerCase();
+      const contextKind = String(event?.kind || event?.type || hookCtx?.kind || hookCtx?.type || "").toLowerCase();
+      const cronCapture = contextOrigin === "cron" || contextKind === "cron";
+      const messages = Array.isArray(event.messages) ? event.messages : [];
+      let hostAgent;
+      try {
+        const agents = (host.runtime?.config?.current?.() || host.config?.())?.agents?.list;
+        hostAgent = Array.isArray(agents) ? agents.find(entry => entry?.id === agentId) : undefined;
+      } catch (error) {
+        safeDebug(host.logger, "auto-capture.group-speaker-agent", error);
+      }
+      const speakerAgent = {
+        id: hookCtx?.agentId || event?.agentId,
+        name: hookCtx?.agentName || hostAgent?.name || hostAgent?.identity?.name,
+      };
+      const addressing = event.success && !cronCapture ? groupAddressingByMessage(messages, {
+        sessionKey: captureSessionKey,
+        chatType: ctxChatType,
+        names: [hookCtx?.agentName, hostAgent?.name, hostAgent?.identity?.name],
+        hostFacts: opts.groupAddressFacts,
+        runStartedAt,
+      }) : new Map();
       let runNeoEmbeddingDrain = null;
       if (neoEnabled) {
         try {
@@ -334,7 +493,7 @@ export function createTurnCapture(ctx) {
             runId: snapshotNeoString(event?.runId),
             runner: snapshotNeoString(event?.runner),
             provider: snapshotNeoString(event?.provider),
-            messages: snapshotNeoMessages(event?.messages),
+            messages: snapshotNeoMessages(messages, addressing),
           };
           const neoCtx = {
             agentId,
@@ -347,6 +506,7 @@ export function createTurnCapture(ctx) {
             sessionId: snapshotNeoString(hookCtx?.sessionId),
             runId: snapshotNeoString(hookCtx?.runId),
             captureSource: captureSource || "",
+            turnTainted: isExplicitTurnTaint(hookCtx?.turnTainted) || isExplicitTurnTaint(event?.turnTainted),
           };
           const neoResult = await neoWorkerRuntime.runNeoAgentEnd(neoEvent, neoCtx, {
             rootDir: neoRoot,
@@ -377,7 +537,7 @@ export function createTurnCapture(ctx) {
               // Ohne Frist lief er bis zum Worker-Abbruch (55 s) und der
               // Hook kehrte erst nach ~62 s zurueck — jenseits der 60 s
               // des Hosts; bei Bernhardine an jedem Turn (09.09.2026).
-              const remainingMs = runtimeScheduler.config.captureTimeoutMs
+              const remainingMs = normalTimeoutMs
                 - (Date.now() - captureStartedAt) - NEO_HOOK_DRAIN_MARGIN_MS;
               if (remainingMs < NEO_HOOK_DRAIN_MIN_MS) {
                 host.logger.info(`plur1bus-neo: embedding queue drain skipped — ${Math.max(0, remainingMs)}ms left in the capture budget`);
@@ -420,6 +580,7 @@ export function createTurnCapture(ctx) {
       // as storing: an abort or failure before that point is swallowed below,
       // and the replay guard must not record such a turn (Q3, E4 Task 5).
       let rowsSettled = false;
+      let releaseSources;
       try {
         throwIfCaptureAborted();
         // E4.3: rows an earlier capture of this same turn wrote and never
@@ -445,64 +606,15 @@ export function createTurnCapture(ctx) {
         }
         // Extrahiere Text aus User- und Assistant-Nachrichten + Provenance
         const maxChars = cfg.captureMaxChars || 15000;
-        const turnId = event.turnId || event.runId || "";
+        const turnId = event.turnId || event.runId || (addressing.size ? hookCtx?.runId : "") || "";
         const items = [];      // {text, role, isUserUrl, sourceUrl}
         const mediaOutputIds = new Set();
-        const urlPattern = /https?:\/\/[^\s]{10,}/;
-
-        const extractUrl = (t) => {
-          const m = (t || "").match(urlPattern);
-          return m ? m[0].slice(0, 500) : "";
-        };
-
+        const transcriptSources = await opts.resolveTranscriptSources?.(event.messages, hookCtx);
+        throwIfCaptureAborted();
         for (const msg of event.messages) {
-          if (!msg || typeof msg !== "object") continue;
-          const isUser = msg.role === "user";
-          const isAssistant = msg.role === "assistant";
-          if (!isUser && !isAssistant) continue;
-          const role = msg.role;
-          const content = msg.content;
-          // 7.20.10: Herkunft je Nachricht (provenance des Hosts), z. B. eine
-          // Eingabe aus einer anderen Sitzung. Nur Kennzeichnung.
-          const messageSource = isUser ? captureSourceFromProvenance(msg.provenance || msg.inputProvenance) : null;
-
-          if (typeof content === "string") {
-            if (content && content.length > 20) {
-              const sourceUrl = isUser ? extractUrl(content) : "";
-              const cleaned = stripMediaOutputIdToken(content);
-              extractMediaOutputIds(content).forEach((id) => mediaOutputIds.add(id));
-              items.push({ text: cleaned, role, isUserUrl: isUser && !!sourceUrl, sourceUrl, messageSource });
-            }
-            continue;
-          }
-
-          if (Array.isArray(content)) {
-            for (const block of content) {
-              if (!block || typeof block !== "object") continue;
-
-              if (block.type === "text" && typeof block.text === "string" && block.text.length > 20) {
-                const sourceUrl = isUser ? extractUrl(block.text) : "";
-                const cleaned = stripMediaOutputIdToken(block.text);
-                extractMediaOutputIds(block.text).forEach((id) => mediaOutputIds.add(id));
-                items.push({ text: cleaned, role, isUserUrl: isUser && !!sourceUrl, sourceUrl, messageSource });
-                continue;
-              }
-
-              if (isUser && block.type && block.type !== "text") {
-                const name = block.name || block.fileName || block.filename || "";
-                const mediaType = block.mediaType || block.mimeType || block.mime_type || "";
-                const stub = [
-                  `[User schickte ${block.type}`,
-                  name ? `: ${name}` : "",
-                  mediaType ? ` (${mediaType})` : "",
-                  "]",
-                ].join("").trim();
-                if (stub.length > 20) {
-                  items.push({ text: stub, role, isUserUrl: true, sourceUrl: "", messageSource }); // Attachments wie URLs priorisieren
-                }
-              }
-            }
-          }
+          const sourceMessageId = sourceMessageIdForCapture(msg, {agentId, sessionKey: captureSessionKey})
+            || transcriptSources?.get(msg) || "";
+          items.push(...captureMessageItems(msg, mediaOutputIds, sourceMessageId));
         }
 
         // Systemisch injizierten Kontext (Recall-Blöcke, Status-Reminder,
@@ -522,16 +634,7 @@ export function createTurnCapture(ctx) {
           host.logger.info(`memory-lancedb-namespaced: filtered ${beforeFilter - items.length} injected-context item(s) before capture${hostEnvelopes ? ` (${hostEnvelopes} content-free host envelope(s))` : ""}`);
         }
 
-        if (items.length === 0) {
-          host.logger.info(`memory-lancedb-namespaced: no texts to capture`);
-          return;
-        }
-
-        host.logger.info(`memory-lancedb-namespaced: found ${items.length} texts to capture for agent=${agentId}${background ? " (background)" : ""}`);
-        const contextOrigin = String(event?.origin || event?.source || hookCtx?.origin || hookCtx?.source || "").toLowerCase();
-        const contextKind = String(event?.kind || event?.type || hookCtx?.kind || hookCtx?.type || "").toLowerCase();
         // v2.2.0: hookCtx.chatType direkt prüfen (zuverlässiger als Text-Heuristik)
-        const ctxChatType = String(event?.chatType || hookCtx?.chatType || "").toLowerCase();
         const isGroupSession = ctxChatType === "group" || ctxChatType === "supergroup" || ctxChatType === "channel" ||
           String(event?.sessionKey || hookCtx?.sessionKey || "").includes(":group:") ||
           String(event?.sessionKey || hookCtx?.sessionKey || "").includes(":channel:");
@@ -539,7 +642,7 @@ export function createTurnCapture(ctx) {
         // classifyCaptureSource (subagent/helper/inter_session) → Gruppe laut
         // Text → dm. Die Gruppe geht vor, weil sie den Kontext der Erinnerung
         // anzeigt; eine Subagent-Sitzung ist nie eine Gruppensitzung.
-        const captureOrigin = contextOrigin === "cron" || contextKind === "cron"
+        const captureOrigin = cronCapture
           ? "cron"
           : isGroupSession
             ? "group"
@@ -550,25 +653,81 @@ export function createTurnCapture(ctx) {
                 : "dm";
         // Eine Nachricht mit eigener Herkunft (provenance) behält sie, wenn
         // der Zug sonst als dm gälte.
-        const itemOrigin = (it) => (captureOrigin === "dm" && it?.messageSource ? it.messageSource : captureOrigin);
+        const itemOrigin = (it) => {
+          if (addressing.has(it.msg)) return "group";
+          return captureOrigin === "dm" && it.messageSource ? it.messageSource : captureOrigin;
+        };
+        const captureReminders = async () => {
+          if (!reminderAutoExtract || background || isGroupSession || captureSource) return;
+          const inboundIndex = event.messages.findLastIndex((message) => message?.role === "user");
+          const reminderSession = reminderTurnSession({
+            event, hookCtx, memoryCtx, agentContext: opts.agentContext, hasInbound: inboundIndex >= 0,
+          });
+          if (!reminderSession) return;
+          const scope = {
+            agentId,
+            workspaceKey: hookCtx?.workspaceDir || "default",
+            sessionKey: captureSessionKey || reminderSession,
+            origin: captureOrigin,
+            ownerUserId: opts.provedUserPrincipal || opts.memoryCtx?.userPrincipal || "",
+          };
+          const save = async (reminder) => {
+            // A short acceptance can be the first write to this agent's table.
+            if (!db.table) await db.init();
+            if (signal?.aborted) return null;
+            return saveReminder(db, {
+              ...reminder, ...scope, embeddings,
+              ...(reminder.question ? { waitForQuestionWrite: waitForTimeoutSettlement } : {}),
+            });
+          };
+          await captureTurnReminders({
+            cfg: reminderCfg, localDecision, messages: event.messages, inboundIndex, items, agentId, baseDbPath,
+            sessionKey: scope.sessionKey, ownerUserId: scope.ownerUserId, signal, waitForTimeoutSettlement, logger: host.logger,
+            save: async (reminder) => {
+              const saved = await save(reminder);
+              if (saved) opts.onReminderSaved?.(agentId, saved);
+            },
+            ask: opts.onReminderQuestion ? async (reminder) => opts.onReminderQuestion({
+              row: { ...scope, ...reminder, storedBy: agentId }, db, signal, save: () => save(reminder),
+            }) : undefined,
+          });
+        };
+        if (items.length === 0) {
+          // Short replies can accept an earlier reminder offer.
+          await captureReminders();
+          host.logger.info(`memory-lancedb-namespaced: no texts to capture`);
+          return;
+        }
+        host.logger.info(`memory-lancedb-namespaced: found ${items.length} texts to capture for agent=${agentId}${background ? " (background)" : ""}`);
+        const groupSpeakerEnabled = captureOrigin === "group" && cfg.captureGroupSpeakerContext !== false;
+        const sessionLocation = groupSpeakerEnabled ? extractGroupSessionLocation(event.messages, captureSessionKey) : null;
+        const attributionByMessage = new Map();
+        const attribute = (it) => {
+          if (attributionByMessage.has(it.msg)) return attributionByMessage.get(it.msg);
+          const fields = extractGroupSpeakerContext(it.msg, speakerAgent, { sessionKey: captureSessionKey, sessionLocation });
+          const source = { ...fields, origin: captureOrigin, sourceMessageRole: it.role, sessionKey: captureSessionKey };
+          const attribution = { fields, speakerKey: groupSpeakerKey(source), prefix: groupSpeakerPrefix(source) };
+          attributionByMessage.set(it.msg, attribution);
+          return attribution;
+        };
 
         // Priorisierung: User-Nachrichten mit URLs zuerst (max 3), dann neueste (max 5)
         const userUrlItems = items.filter(it => it.isUserUrl);
         const seenTexts = new Set();
         const captureList = [];
         for (const it of [...userUrlItems.slice(-3), ...items.slice(-5)]) {
-          if (!seenTexts.has(it.text)) { seenTexts.add(it.text); captureList.push(it); }
+          const attribution = groupSpeakerEnabled ? attribute(it) : null;
+          const key = JSON.stringify([it.sourceMessageId, attribution?.speakerKey ?? "", it.text]);
+          if (!seenTexts.has(key)) {
+            seenTexts.add(key);
+            captureList.push({ ...it, attribution });
+          }
           if (captureList.length >= 8) break;
         }
 
         let stored = 0;
         let skipped = 0;
         const captureTimestamp = Date.now();
-        // 7.20.10: Sitzung des Captures. Nur der echte Schlüssel des Hosts,
-        // kein sessionId-/runId-Ersatz: der Auto-Recall vergleicht mit
-        // ctx.sessionKey und lässt Treffer derselben Sitzung aus, die noch
-        // im Kontext stehen.
-        const captureSessionKey = normalizeMemorySessionKey(hookCtx?.sessionKey || event?.sessionKey);
 
         // Phase 1: Prepare texts (summarize/truncate) — alle parallel
         const textPrep = await Promise.all(captureList.map(async (it) => {
@@ -611,16 +770,19 @@ export function createTurnCapture(ctx) {
         //   true + captureChunkingMode "beides" (Vorgabe) -> Ganzes und Teile
         //   true + captureChunkingMode "geteilt"       -> nur die Teile
         // Gemessen an 100 schweren Faellen: 36 % / 64 % / 49 %.
+        const contextualEmbeddingEnabled = embeddingCleanTextCfg?.contextual === true || cfg.captureContextualEmbedding === true;
         const chunkPlan = jevChunkDecider
           ? await expandForCaptureDecided(preppedOk, {
             enabled: cfg.captureChunking !== false,
             makeGroupId: randomUUID,
             decide: jevChunkDecider,
+            contextualChunks: contextualEmbeddingEnabled,
           })
           : expandForCapture(preppedOk, {
             enabled: cfg.captureChunking !== false,
             keepWhole: cfg.captureChunkingMode !== "geteilt",
             makeGroupId: randomUUID,
+            contextualChunks: contextualEmbeddingEnabled,
           });
         throwIfCaptureAborted();
         const validPreps = chunkPlan.items;
@@ -630,10 +792,38 @@ export function createTurnCapture(ctx) {
             host.logger.info(`memory-lancedb-namespaced: chunking split ${chunkPlan.split} of ${preppedOk.length} item(s) into ${chunkPlan.parts} part(s), ${chunkPlan.needsLlm} would need a model${decided} for agent=${agentId}`);
           }
         }
-        // 7.20.10: Vektor aus dem bereinigten Text (lib/embedding-text.js),
-        // gespeichert wird weiter p.text. Die Map ist nach Einbettungstext
-        // geschlüsselt; embeddingTextMode wandert in die Zeile.
-        const embedInputs = new Map(validPreps.map((p) => [p, prepareEmbeddingText(p.text, embeddingCleanTextCfg)]));
+        // Der Kopf kommt nach der Teilung vor jedes Stück. Die Einbettung
+        // bereinigt nur den Nachrichtentext und speichert ihren Modus mit.
+        const contextLeadByMsg = new Map();
+        const embedInputs = new Map(validPreps.map((p) => {
+          const prefix = p.it.attribution?.prefix || "";
+          let contextualHeader = "";
+          if (contextualEmbeddingEnabled) {
+            const isShort = p.text.length <= 280;
+            let contextLead = "";
+            if (isShort && p.it?.msg) {
+              if (!contextLeadByMsg.has(p.it.msg)) {
+                contextLeadByMsg.set(p.it.msg, deriveTurnContextLead(event.messages, p.it.msg));
+              }
+              contextLead = contextLeadByMsg.get(p.it.msg) || "";
+            }
+            const groupTitle = p.it.attribution?.fields?.groupTitle || sessionLocation?.groupTitle || "";
+            if (p.parentContext || contextLead || (isShort && groupTitle)) {
+              contextualHeader = buildContextualEmbeddingHeader({
+                groupTitle: prefix ? "" : groupTitle,
+                parentLead: p.parentContext || "",
+                contextLead,
+              });
+            }
+          }
+          const baseEmbed = prepareEmbeddingText(prefix + p.text, embeddingCleanTextCfg, Boolean(prefix));
+          const embedInput = contextualHeader
+            ? applyContextualEmbeddingHeader(baseEmbed, contextualHeader, embeddingCleanTextCfg)
+            : baseEmbed;
+          // The header counts only when it really went into the vector: a raw
+          // base keeps its label and carries none (stored header = vector input).
+          return [p, { ...embedInput, contextualHeader: isContextualEmbeddingMode(embedInput.mode) ? contextualHeader.trim() : "" }];
+        }));
         const textToVector = new Map();
         if (validPreps.length > 0 && typeof embeddings.embedBatch === "function") {
           const textsToEmbed = [...new Set(validPreps.map((p) => embedInputs.get(p).text))];
@@ -641,14 +831,15 @@ export function createTurnCapture(ctx) {
             for (let i = 0; i < textsToEmbed.length; i += batchSize) {
               throwIfCaptureAborted();
               const batch = textsToEmbed.slice(i, i + batchSize);
-              const batchVectors = await embeddings.embedBatch(batch, 3, { agentId });
+              const batchVectors = await embeddings.embedBatch(batch, 3, { agentId, signal });
               throwIfCaptureAborted();
               for (let j = 0; j < batch.length; j++) {
                 textToVector.set(batch[j], batchVectors[j]);
               }
             }
             host.logger.info(`memory-lancedb-namespaced: embedded ${textsToEmbed.length} capture item(s) in batch for agent=${agentId}${background ? " (background)" : ""}`);
-          } catch {
+          } catch (batchErr) {
+            if (signal?.aborted) throw batchErr;
             // Provider errors may contain capture text or unsafe coercion hooks.
             host.logger.warn("memory-lancedb-namespaced: batch embed failed, falling back to individual embeddings operation=capture stage=batch-embedding errorCode=batch-embedding-failed");
             textToVector.clear();
@@ -657,36 +848,62 @@ export function createTurnCapture(ctx) {
         throwIfCaptureAborted();
 
         // Phase 1c: Einzel-Embedding-Fallback für nicht gebatchte/fehlgeschlagene Items.
-        // chunkGroupId MUSS hier mitgereicht werden. Bis 7.12.70 baute diese
-        // Phase ein frisches Objekt aus nur { it, text, vector, ok } und warf
-        // das von expandForCapture gesetzte Gruppenkennzeichen weg — der
-        // Zeilenbau weiter unten las `p.chunkGroupId` und bekam immer "".
-        // Folge: Ganzes und Teile fielen beide auf denselben sourceTurnId
-        // zurueck (alle Zeilen eines Capture-Laufs teilen ihn), landeten in
-        // EINER Dedup-Gruppe, und DEFAULT_MAX_PER_GROUP = 2 haette hoechstens
-        // zwei davon durchgelassen statt "Ganzes und bis zu zwei Teile".
         const prepared = await Promise.all(validPreps.map(async (p) => {
           const embedInput = embedInputs.get(p);
           let vector = textToVector.get(embedInput.text);
           if (!vector) {
             try {
-              vector = await embeddings.embed(embedInput.text, { agentId });
+              if (signal) {
+                vector = await embeddings.embed(embedInput.text, { agentId, signal });
+              } else {
+                vector = await embeddings.embed(embedInput.text, { agentId });
+              }
             } catch (err) {
+              if (signal?.aborted) throw err;
               host.logger.warn(`memory-lancedb-namespaced: embed failed for capture item: ${describeError(err)}`);
               return { it: p.it, text: p.text, chunkGroupId: p.chunkGroupId || "", vector: null, ok: false };
             }
           }
-          return { it: p.it, text: p.text, chunkGroupId: p.chunkGroupId || "", vector, embeddingTextMode: embedInput.mode, ok: true };
+          return { it: p.it, text: p.text, chunkGroupId: p.chunkGroupId || "", contextualHeader: embedInput.contextualHeader || "", vector, embeddingTextMode: embedInput.mode, ok: true };
         }));
         throwIfCaptureAborted();
 
+        releaseSources = await reserveCaptureSources(db, prepared, signal);
+        throwIfCaptureAborted();
         // Phase 2: Dedup-Checks parallel (schnell mit ANN-Index)
         let dedupFailed = 0;
+        const answeredRows = new Set();
+        const sourceRows = new Map();
         const toStore = (await Promise.all(
           prepared.filter(p => p.ok).map(async (p) => {
             try {
-              const existing = await db.search(p.vector, 1, duplicateThreshold);
-              if (existing.length > 0) return null;
+              const sourceId = p.it.sourceMessageId;
+              let duplicates;
+              if (sourceId) {
+                if (!sourceRows.has(sourceId)) {
+                  sourceRows.set(sourceId, db.findCaptureRowsBySourceMessageId(sourceId));
+                }
+                // A later turn can supply a new group title for the same
+                // original. Compare the body without the generated header.
+                duplicates = (await sourceRows.get(sourceId)).filter(row =>
+                  groupSpeakerBody(row, { allowEmbeddingModeFallback: false }) === p.text);
+              } else {
+                const existing = await db.search(p.vector, groupSpeakerEnabled ? 10 : 1, duplicateThreshold);
+                duplicates = existing.map(hit => hit.entry).filter(entry =>
+                  !groupSpeakerEnabled || groupSpeakerKey(entry) === p.it.attribution?.speakerKey);
+              }
+              if (duplicates.length > 0) {
+                if (turnId && addressing.get(p.it.msg) === true && p.it.role === "user") {
+                  const text = (p.it.attribution?.prefix || "") + p.text;
+                  for (const entry of duplicates) {
+                    if ((entry.sourceMessageId || "") === sourceId
+                      && entry.addressedToAgent === false && entry.sourceTurnId === turnId
+                      && entry.sessionKey === captureSessionKey && entry.sourceMessageRole === "user"
+                      && (sourceId || entry.text === text)) answeredRows.add(entry.id);
+                  }
+                }
+                return null;
+              }
               return p;
             } catch (err) {
               host.logger.warn(`memory-lancedb-namespaced: dedup-check failed: ${describeError(err)}`);
@@ -702,6 +919,17 @@ export function createTurnCapture(ctx) {
         // Phase 3: Writes sequentiell (LanceDB-Versioning erfordert serielle Writes)
         const storedMemoryRows = [];
         let storeFailed = 0;
+        for (const id of answeredRows) {
+          try {
+            throwIfCaptureAborted();
+            await db.update(id, { addressedToAgent: true });
+            try { noteTableWrite?.(agentId); } catch { /* best-effort */ }
+          } catch (error) {
+            if (isAbortError(error) || signal?.aborted) throw error;
+            storeFailed++;
+            safeDebug(host.logger, "auto-capture.group-addressing-update", error);
+          }
+        }
         // E4.3: the row ids are fixed here and announced before the first row
         // is written, so a process killed anywhere from here on leaves the
         // turn pending with these ids and its replay removes them first.
@@ -713,89 +941,164 @@ export function createTurnCapture(ctx) {
             host.logger.warn(`memory-lancedb-namespaced: replay guard plan failed for agent=${agentId}: ${String(planErr)}`);
           }
         }
-        for (const [storeIndex, p] of toStore.entries()) {
-          try {
-            throwIfCaptureAborted();
-            const categoryResult = categorizeMemoryWithReason(p.text);
-            const category = categoryResult.category;
-            // Bis der stündliche Cron geurteilt hat, zählt die neutrale
-            // 0.5. Ein geschätzter Zwischenwert wäre wieder die
-            // Heuristik, die hier abgelöst wird. In derselben Session
-            // steht die Erinnerung in dieser Zeit ohnehin noch im
-            // Kontextfenster.
-            const importance = 0.5;
-            const summary = generateSummary(p.text, summaryMaxWords);
-            const evidenceQuote = p.it.text.slice(0, 200);
-            const { emotion: captureEmotion, emotionStatus: captureEmotionStatus } = await classifyEmotionForStore(p.text, { agentId, signal, importance });
-            throwIfCaptureAborted();
-            const captureMoodContext = emotionalPool.snapshot(agentId);
-            const graphSignals = extractGraphSignals(p.text, { category, sourceUrl: p.it.sourceUrl, role: p.it.role });
-            const memoryId = plannedIds[storeIndex];
+        const captureMoodContext = emotionalPool.snapshot(agentId);
+        const buildRowCandidate = async (p, storeIndex) => {
+          throwIfCaptureAborted();
+          const categoryResult = categorizeMemoryWithReason(p.text);
+          const category = categoryResult.category;
+          const importance = 0.5;
+          const prefix = p.it.attribution?.prefix || "";
+          const summary = prefix + generateSummary(p.text, summaryMaxWords);
+          const evidenceQuote = p.it.text.slice(0, 200);
+          const { emotion: captureEmotion, emotionStatus: captureEmotionStatus } = await classifyEmotionForStore(p.text, { agentId, signal, importance });
+          throwIfCaptureAborted();
+          // Graph signals come from the row's own text only: the contextual
+          // header carries earlier messages whose entities do not belong to it.
+          const graphSignals = extractGraphSignals(p.text, { category, sourceUrl: p.it.sourceUrl, role: p.it.role });
+          const memoryId = plannedIds[storeIndex];
 
-            const row = applyDynamicsDefaults({
-              id: memoryId,
+          const row = applyDynamicsDefaults({
+            id: memoryId,
+            text: prefix + p.text,
+            summary,
+            origin: itemOrigin(p.it),
+            vector: p.vector,
+            importance,
+            importanceStatus: IMPORTANCE_STATUS.PENDING,
+            category,
+            createdAt: captureTimestamp,
+            mergedFrom: "[]",
+            expiresAt: 0,
+            storedBy: agentId,
+            sourceTurnId: turnId || "",
+            sourceMessageId: p.it.sourceMessageId,
+            chunkGroupId: p.chunkGroupId || "",
+            ...p.it.attribution?.fields,
+            sourceMessageRole: p.it.role || "",
+            sessionKey: captureSessionKey,
+            addressedToAgent: addressing.get(p.it.msg) ?? null,
+            embeddingTextMode: p.embeddingTextMode || "raw",
+            ...(p.contextualHeader
+              ? { embeddingContextHeader: p.contextualHeader, embeddingContextVersion: EMBEDDING_CONTEXT_VERSION }
+              : {}),
+            sensitivity: classifySensitivityByRules(p.text).sensitivity,
+            sensitivitySource: "rules",
+            epistemicStatus: decideEpistemicStatusForCapture({
               text: p.text,
-              summary,
-              origin: itemOrigin(p.it),
-              vector: p.vector,
-              importance,
-              importanceStatus: IMPORTANCE_STATUS.PENDING,
-              category,
-              createdAt: captureTimestamp,
-              mergedFrom: "[]",
-              expiresAt: 0,
-              storedBy: agentId,
-              sourceTurnId: turnId || "",
-              // Leer, wenn nicht aufgeteilt — die Recall-Seite faellt dann
-              // auf sourceTurnId zurueck (lib/recall-pipeline.js).
-              chunkGroupId: p.chunkGroupId || "",
               sourceMessageRole: p.it.role || "",
-              sessionKey: captureSessionKey,
-              embeddingTextMode: p.embeddingTextMode || "raw",
-              // 7.21.2: Vertraulichkeit nach Regeln (lib/sensitivity.js), kein LLM-Aufruf.
-              sensitivity: classifySensitivityByRules(p.text).sensitivity,
-              sensitivitySource: "rules",
-              epistemicStatus: decideEpistemicStatusForCapture({
-                text: p.text,
-                sourceMessageRole: p.it.role || "",
-                origin: itemOrigin(p.it),
-                cutoffFailed: !epistemicCutoffBoot.ok,
-              }),
-              sourceTimestamp: captureTimestamp,
-              sourceUrl: p.it.sourceUrl || "",
-              evidenceQuote,
-              scope: "agent-private",
-              emotionalValence: serializeEmotionalValence(captureEmotion),
-              emotionalIntensity: captureEmotion.emotionalIntensity,
-              emotionalDominant: captureEmotion.emotionalDominant,
-              moodContextAtCapture: serializeEmotionalValence(captureMoodContext),
-              emotionStatus: captureEmotionStatus,
-              topics: graphSignals.topics,
-              entities: graphSignals.entities,
-              people: graphSignals.people,
-              projects: graphSignals.projects,
-            }, captureTimestamp, halfLifeOverrides, { intensityHalfLifeFactor: emotionIntensityHalfLifeFactor, flashbulbEncodingEnabled });
-            await db.store(row);
-            storedMemoryRows.push(row);
-            stored++;
-            if (opts.report) opts.report.stored = stored;
-            host.logger.info(`memory-lancedb-namespaced: stored memory [${category}|${itemOrigin(p.it)}] for agent=${agentId}`);
-          } catch (err) {
-            const settlement = await waitForTimeoutSettlement(err);
-            if (settlement.status === "rejected") {
-              host.logger.warn(`memory-lancedb-namespaced: late capture store settlement failed: ${String(settlement.error)}`);
+              origin: itemOrigin(p.it),
+              cutoffFailed: !epistemicCutoffBoot.ok,
+              turnTainted: isExplicitTurnTaint(hookCtx?.turnTainted) || isExplicitTurnTaint(event?.turnTainted),
+            }),
+            sourceTimestamp: captureTimestamp,
+            sourceUrl: p.it.sourceUrl || "",
+            evidenceQuote,
+            scope: "agent-private",
+            emotionalValence: serializeEmotionalValence(captureEmotion),
+            emotionalIntensity: captureEmotion.emotionalIntensity,
+            emotionalDominant: captureEmotion.emotionalDominant,
+            moodContextAtCapture: serializeEmotionalValence(captureMoodContext),
+            emotionStatus: captureEmotionStatus,
+            topics: graphSignals.topics,
+            entities: graphSignals.entities,
+            people: graphSignals.people,
+            projects: graphSignals.projects,
+          }, captureTimestamp, halfLifeOverrides, { intensityHalfLifeFactor: emotionIntensityHalfLifeFactor, flashbulbEncodingEnabled });
+          return { row, p, category };
+        };
+
+        if (useStoreBatch && typeof db.storeBatch === "function") {
+          // Prepare emotions in parallel before writing the batch (preserves abort & error isolation).
+          const builtCandidates = await Promise.all(toStore.map(async (p, storeIndex) => {
+            try {
+              return { ok: true, ...(await buildRowCandidate(p, storeIndex)) };
+            } catch (err) {
+              return { ok: false, err, p };
             }
-            // Ist das Budget alle, scheitert jeder weitere Eintrag am selben
-            // Abbruch. Frueher stand deshalb je Restposten eine eigene
-            // Fehlerzeile im Log (09.09.2026: vier Stueck fuer bernhardine),
-            // was nach Datenverlust aussah, obwohl das Bereits-Gespeicherte
-            // steht und der Rest beim naechsten Turn drankommt. Einmal
-            // abbrechen, der aeussere Block meldet den Zaehlstand.
-            if (isAbortError(err)) throw err;
-            storeFailed++;
-            host.logger.warn(`memory-lancedb-namespaced: failed to store capture: ${describeError(err)}`);
+          }));
+          throwIfCaptureAborted();
+
+          const abortCandidate = builtCandidates.find((c) => !c.ok && isAbortError(c.err));
+          if (abortCandidate) throw abortCandidate.err;
+
+          const readyRows = [];
+          for (const cand of builtCandidates) {
+            if (cand.ok) {
+              readyRows.push(cand);
+            } else {
+              const settlement = await waitForTimeoutSettlement(cand.err);
+              if (settlement.status === "rejected") {
+                host.logger.warn(`memory-lancedb-namespaced: late capture store settlement failed: ${String(settlement.error)}`);
+              }
+              storeFailed++;
+              host.logger.warn(`memory-lancedb-namespaced: failed to store capture: ${describeError(cand.err)}`);
+            }
+          }
+
+          let batchStored = false;
+          if (readyRows.length > 1) {
+            try {
+              throwIfCaptureAborted();
+              await db.storeBatch(readyRows.map((c) => c.row));
+              for (const c of readyRows) {
+                storedMemoryRows.push(c.row);
+                stored++;
+                if (opts.report) opts.report.stored = stored;
+                host.logger.info(`memory-lancedb-namespaced: stored memory [${c.category}|${itemOrigin(c.p.it)}] for agent=${agentId}`);
+              }
+              batchStored = true;
+            } catch (err) {
+              const settlement = await waitForTimeoutSettlement(err);
+              if (settlement.status === "rejected") {
+                host.logger.warn(`memory-lancedb-namespaced: late capture store settlement failed: ${String(settlement.error)}`);
+              }
+              if (isAbortError(err) || signal?.aborted) throw err;
+              host.logger.warn(`memory-lancedb-namespaced: storeBatch failed, falling back to single-row store: ${describeError(err)}`);
+            }
+          }
+          if (!batchStored) {
+            for (const c of readyRows) {
+              try {
+                throwIfCaptureAborted();
+                await db.store(c.row);
+                storedMemoryRows.push(c.row);
+                stored++;
+                if (opts.report) opts.report.stored = stored;
+                host.logger.info(`memory-lancedb-namespaced: stored memory [${c.category}|${itemOrigin(c.p.it)}] for agent=${agentId}`);
+              } catch (err) {
+                const settlement = await waitForTimeoutSettlement(err);
+                if (settlement.status === "rejected") {
+                  host.logger.warn(`memory-lancedb-namespaced: late capture store settlement failed: ${String(settlement.error)}`);
+                }
+                if (isAbortError(err)) throw err;
+                storeFailed++;
+                host.logger.warn(`memory-lancedb-namespaced: failed to store capture: ${describeError(err)}`);
+              }
+            }
+          }
+        } else {
+          // Single-row fallback preserves per-row commit ordering (required by crash-window replay tests).
+          for (const [storeIndex, p] of toStore.entries()) {
+            try {
+              const c = await buildRowCandidate(p, storeIndex);
+              await db.store(c.row);
+              storedMemoryRows.push(c.row);
+              stored++;
+              if (opts.report) opts.report.stored = stored;
+              host.logger.info(`memory-lancedb-namespaced: stored memory [${c.category}|${itemOrigin(c.p.it)}] for agent=${agentId}`);
+            } catch (err) {
+              const settlement = await waitForTimeoutSettlement(err);
+              if (settlement.status === "rejected") {
+                host.logger.warn(`memory-lancedb-namespaced: late capture store settlement failed: ${String(settlement.error)}`);
+              }
+              if (isAbortError(err)) throw err;
+              storeFailed++;
+              host.logger.warn(`memory-lancedb-namespaced: failed to store capture: ${describeError(err)}`);
+            }
           }
         }
+        releaseSources?.();
+        releaseSources = undefined;
         throwIfCaptureAborted();
 
         host.logger.info(`memory-lancedb-namespaced: capture complete - stored=${stored}, skipped=${skipped}${background ? " (background)" : ""}`);
@@ -876,52 +1179,7 @@ export function createTurnCapture(ctx) {
           }
         }
 
-        // --- Reminder Extraction ---
-        for (const it of items) {
-          try {
-            throwIfCaptureAborted();
-            const plan = planReminderExtraction(it, {
-              enabled: reminderAutoExtract,
-              now: Date.now(),
-            });
-            if (!plan.skip) {
-              const parsed = plan.parsed;
-              const wsKey = hookCtx?.workspaceDir || "default";
-              const source = "user";
-              // Ursprungssatz statt blosser Zeitfloskel — sonst hat der
-              // Reminder kein Thema (siehe buildReminderText).
-              const reminderText = plan.reminderText;
-              if (parsed.requiresConfirmation) {
-                await saveReminder(db, {
-                  text: reminderText,
-                  remindAt: parsed.remindAt,
-                  agentId,
-                  workspaceKey: wsKey,
-                  source,
-                  embeddings,
-                  initialStatus: "pending_confirmation",
-                });
-                host.logger.info(`plur1bus-reminder: stored pending-confirmation reminder for ${agentId}`);
-              } else {
-                await saveReminder(db, {
-                  text: reminderText,
-                  remindAt: parsed.remindAt,
-                  agentId,
-                  workspaceKey: wsKey,
-                  source,
-                  embeddings,
-                });
-                host.logger.info(`plur1bus-reminder: stored reminder for ${agentId} at ${new Date(parsed.remindAt).toISOString()} (${parsed.timePrecision})`);
-              }
-            }
-          } catch (reminderStoreErr) {
-            const settlement = await waitForTimeoutSettlement(reminderStoreErr);
-            if (settlement.status === "rejected") {
-              host.logger.warn(`plur1bus-reminder: late store settlement failed: ${String(settlement.error)}`);
-            }
-            host.logger.warn(`plur1bus-reminder: store failed: ${String(reminderStoreErr)}`);
-          }
-        }
+        await captureReminders();
 
         throwIfCaptureAborted();
 
@@ -950,6 +1208,7 @@ export function createTurnCapture(ctx) {
           const normalizedTurns = turnEventsFromMessages(newMessages, {
             ...turnIdentityParams(event, hookCtx, rememberNeoWorkspace(hookCtx, event)),
             createdAt: new Date().toISOString(),
+            turnTainted: isExplicitTurnTaint(hookCtx?.turnTainted) || isExplicitTurnTaint(event?.turnTainted),
           });
 
           // Idempotenz: Session-Digest für Dreams/Episoden (nur neue Turns)
@@ -1297,6 +1556,8 @@ export function createTurnCapture(ctx) {
         } else {
           host.logger.warn(`memory-lancedb-namespaced: capture failed for agent=${agentId}: ${describeError(err)}`);
         }
+      } finally {
+        releaseSources?.();
       }
       });
       } finally {

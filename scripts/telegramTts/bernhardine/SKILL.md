@@ -5,7 +5,7 @@ description: "Toggle TTS (Text-to-Speech) für Telegram Bot-Antworten. Stimmen: 
 
 # Telegram TTS Toggle
 
-Konvertiert Bot-Antworten mit ElevenLabs `eleven_v4` in mehrsprachige Telegram-Sprachnachrichten.
+Bernhardine sendet bei aktivem `/sabbel` jede Telegram-Antwort als zwei getrennte Sprachnachrichten: zuerst Deutsch, danach Polnisch. Das gilt unabhängig von der Eingabesprache. Beide Fassungen verwenden dieselbe gewählte ElevenLabs-Stimme mit `eleven_v4`.
 
 ## Features
 
@@ -47,7 +47,7 @@ Die persönlichen Standardstimmen stehen oben. Die folgenden Aliase bleiben als 
 
 - Jede andere Stimme aus der ElevenLabs-Bibliothek: `el:<voice_id>`. Suchen: `/root/.openclaw/tools/elevenlabs-tts.py search <begriff> [male|female]`.
 - Modell für alle ElevenLabs-Stimmen: Standard `eleven_v4`. Anzeigen: `elevenlabs-tts.py models`, wechseln: `elevenlabs-tts.py set-model <id>` (z. B. `eleven_v3`, `eleven_flash_v2_5`). Nur auf ausdrücklichen Wunsch wechseln.
-- Kontingent: 40 000 Zeichen im Monat, Abfrage `elevenlabs-tts.py quota`. Je Antwort werden höchstens 2000 Zeichen vorgelesen.
+- Das aktuelle Kontingent zeigt `elevenlabs-tts.py quota`. Pro Sprachfassung werden bis zu 60.000 Zeichen vorgelesen.
 - Fällt ElevenLabs aus, wird kein Ersatzsprecher verwendet. Die Textantwort bleibt erhalten; der Fehler erscheint auf stderr. Piper bleibt nur für manuell gewählte alte Edge-Stimmen verfügbar.
 
 ## Commands
@@ -160,28 +160,27 @@ Pfad: `/root/.openclaw/workspace-bernhardine/skills/telegram-tts-toggle/bin/tts-
 
 ### Bilinguale Ausgabe
 
-`tts-bilingual.sh bernhardine "DEUTSCHER_TEXT" "POLNISCHER_TEXT"` erzeugt weiterhin zwei Audios, beide mit der gewählten ElevenLabs-Stimme Lucy. Gemischten Text in einer Audiodatei über `tts-auto.sh` ausgeben. Nur frische `OK_DE:`-/`OK_PL:`-Pfade anhängen; bei einem Teilfehler nur die tatsächlich erfolgreichen Pfade verwenden.
+Deutsch und Polnisch gehören immer zum eingeschalteten Sabbelmodus; es gibt keinen zusätzlichen Bilingualschalter. Das gilt auch bei deutschen, polnischen, englischen oder gemischten Nutzernachrichten. Bernhardine formuliert ihre eigene Antwort und übersetzt sie inhaltstreu in beide Sprachen. Nicht die Nutzernachricht vorlesen. Beide Texte müssen nichtleer sein.
 
 ### Auto-TTS nach jeder Telegram-Antwort
 
-**Schritt 1 — exec Tool-Call ausführen** (den Befehl selbst NICHT als Text schreiben, nur ausführen):
+**Schritt 1 — aktuellen Status prüfen:** `tts-manager.sh status bernhardine`. Bei ausgeschaltetem TTS nur die Textantwort senden.
+
+**Schritt 2 — bei eingeschaltetem TTS genau einen exec Tool-Call mit beiden Sprachfassungen ausführen:**
 ```bash
-/root/.openclaw/workspace-bernhardine/skills/telegram-tts-toggle/bin/tts-auto.sh bernhardine "ANTWORT_TEXT"
+/root/.openclaw/workspace-bernhardine/skills/telegram-tts-toggle/bin/tts-bilingual.sh bernhardine "DEUTSCHER_TEXT" "POLNISCHER_TEXT"
 ```
 
-**Schritt 2 — MEDIA-Direktive in den Antworttext schreiben** (das hier IST Text, der ausgegeben werden muss):
+**Schritt 3 — beide frischen Erfolgspfade in die FINALE Antwort übernehmen, Deutsch zuerst, Polnisch danach:**
 
-Wenn Output mit `OK:` beginnt → diese zwei Zeilen als **letzten sichtbaren Text der Antwort** ausgeben — buchstäblich.
-```
-MEDIA:/tmp/openclaw/tts-response-bernhardine.ogg
+```text
+MEDIA:<Pfad aus OK_DE:>
+[[audio_as_voice]]
+MEDIA:<Pfad aus OK_PL:>
 [[audio_as_voice]]
 ```
 
-⚠️ **NIEMALS `tts-reply.sh`, `tts-generate.sh` direkt oder eigene ffmpeg-Befehle verwenden.**
-⚠️ **NIEMALS eigene Pfade erfinden — immer den OK:-Output von tts-auto.sh verwenden.**
-
-⛔ Kein `OK:` im Output → TTS fehlgeschlagen → nichts anhängen
-⛔ TTS deaktiviert → gar nichts tun
+Die Platzhalter durch die tatsächlich ausgegebenen Pfade ersetzen. Bei einem Provider-Teilfehler nur die erfolgreiche Datei anhängen und die fehlende Sprachfassung nicht als erfolgreich ausgeben. Gibt es keinen Erfolgspfad, bleibt die Textantwort ohne Audio erhalten. Ein Timeout/SIGTERM ist kein Erfolg. Keine Dateinamen erfinden oder alte Dateien suchen. `tts-auto.sh`, `tts-reply.sh`, `tts-generate.sh`, eigene ffmpeg-Befehle und `/tts` ersetzen diesen bilingualen Aufruf nicht.
 
 `/sabbel status` liefert die echte aktive Stimme, Engine (`elevenlabs`, `edge-tts` oder `piper`) und den lokalen Fallback. Stimme niemals raten.
 
@@ -203,7 +202,7 @@ MEDIA:/tmp/openclaw/tts-response-bernhardine.ogg
 
 - **Nur Telegram:** TTS funktioniert nur für Telegram-Nachrichten
 - **Text-Only:** Keine Bilder/Dateien/Code-Blöcke in Audio
-- **Max. Länge:** Antworten > 2000 Zeichen werden gekürzt
+- **Länge:** bis zu 60.000 Zeichen je Sprachfassung. Piper hat zusätzlich eine Bytegrenze. Kürzungen erscheinen auf stderr.
 - **Performance:** ~1s Generierungszeit pro 1s Audio
 
 ## Troubleshooting
@@ -235,7 +234,7 @@ openclaw doctor | grep Telegram
 
 ## Shared speech preparation
 
-Continue calling `tts-auto.sh <agent-id> "<final response>"`; Bernhardine uses one `tts-bilingual.sh bernhardine "<German>" "<Polish>"` invocation for separate language files. Always pass the exact agent ID. These wrappers preserve the configured speaker, model, toggles, and `OK:` / `OK_DE:` / `OK_PL:` contracts.
+Bernhardine uses one `tts-bilingual.sh bernhardine "<German>" "<Polish>"` invocation for every Telegram response while `/sabbel` is enabled. Always pass both final language versions and the exact agent ID. Attach both fresh `OK_DE:` and `OK_PL:` paths in that order. The wrapper preserves the configured speaker, model and toggle.
 
 The ElevenLabs path prepares final visible words once, capped at 2,000 Unicode code points including the ellipsis. Do not add provider tags or bracketed stage directions to the response. Raw directives cause a text-only result. Do not clip or add punctuation after preparation, and do not invoke the provider directly.
 

@@ -72,3 +72,18 @@ describe("reminder-parser", () => {
     assert.strictEqual(r.remindAt, now + 1440 * 60_000);
   });
 });
+
+it("supports spelled-out amounts and weeks without changing existing numeric hits", () => {
+  const now = Date.parse("2026-04-01T10:00:00Z");
+  const cases = [
+    ["in zwei Minuten", 2], ["in sieben Tagen", 10080], ["in zwölf Wochen", 120960],
+    ["in einer Woche", 10080], ["in 3 Wochen", 30240],
+    ["in one week", 10080], ["in three days", 4320], ["in eleven weeks", 110880],
+  ];
+  for (const [text, minutes] of cases) {
+    assert.deepEqual(parseReminderIntent(text, { now }), {
+      remindAt: now + minutes * 60_000, timePrecision: "relative", requiresConfirmation: false, evidence: text.toLowerCase(),
+    });
+  }
+  assert.equal(parseReminderIntent("in 8 Minuten und in zwei Tagen", { now }).evidence, "in 8 minuten");
+});

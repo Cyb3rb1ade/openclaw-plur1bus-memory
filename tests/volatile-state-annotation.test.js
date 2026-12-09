@@ -266,12 +266,12 @@ describe("Auto-Recall-Hook: Neo-Block mit Zustandsdatierung", () => {
   });
 });
 
-describe("README zeigt das Label an der Stelle, an der der Code es setzt", () => {
+describe("Konfigurationsdoku zeigt das Label an der Stelle, an der der Code es setzt", () => {
   it("hinter dem Marker, vor dem Wert", () => {
     const expected = annotate("aktuell 7.12.2").text;
     assert.equal(expected, "aktuell [Stand 14.09.2026] 7.12.2");
-    const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8").replace(/\s+/g, " ");
-    assert.ok(readme.includes(`"${expected}"`), "README-Beispiel");
-    assert.ok(!readme.includes("7.12.2 [Stand"), "kein Label hinter dem Wert");
+    const configuration = readFileSync(new URL("../docs/configuration.md", import.meta.url), "utf8").replace(/\s+/g, " ");
+    assert.ok(configuration.includes(`"${expected}"`), "Konfigurationsbeispiel");
+    assert.ok(!configuration.includes("7.12.2 [Stand"), "kein Label hinter dem Wert");
   });
 });

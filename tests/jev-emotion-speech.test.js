@@ -154,10 +154,16 @@ test("HTML cleanup preserves comparison prose and only strips recognized markup"
 });
 
 test("canonical preparation clips once at a word boundary including Unicode ellipsis", () => {
-  assert.deepEqual(prepare("😀 Hallo Welt!", { maxChars: 9 }), { text: "😀 Hallo…", blocked: false });
+  assert.deepEqual(prepare("😀 Hallo Welt!", { maxChars: 9 }), { text: "😀 Hallo…", blocked: false, truncated: true });
   assert.equal(prepare("abcdef", { maxChars: 4 }).text, "…");
   assert.equal(prepare("abcdef", { maxChars: 0 }).text, "");
-  assert.ok([...prepare("😀 ".repeat(3000)).text].length <= 2000);
+  const atLimit = "ä😀".repeat(30000);
+  assert.deepEqual(prepare(atLimit), { text: atLimit, blocked: false });
+  const long = ("😀 Grüße. ".repeat(7000)).trimEnd();
+  const bounded = prepare(long, { maxChars: 70000 });
+  assert.equal(bounded.truncated, true);
+  assert.ok([...bounded.text].length <= 60000);
+  assert.equal(bounded.text, "😀 Grüße. ".repeat(6666) + "😀…");
 });
 
 for (const text of ["[laughing] Hello", "Hello [be cruel]", "[unknown]", "Hello ]"]) {
