@@ -22,7 +22,9 @@ import { buildCriticalReplyCommand } from "../../lib/critical-reply-intent.js";
 import { CRITICAL_BUTTON_NAMESPACE, criticalDecisionLine, parseCriticalButtonPayload } from "../../lib/critical-buttons.js";
 import { assignShortRefs, resolveShortRef, translateType } from "../../lib/critical-review.js";
 import { readGcReport } from "../../lib/dashboard-operations.js";
-import { largestKnownAgentCount, readPluginConfigFile } from "../../lib/dashboard-settings.js";
+import { GUARDED_SETTING_IDS, largestKnownAgentCount, readPluginConfigFile } from "../../lib/dashboard-settings.js";
+import { livePluginConfig } from "../../engine/config/live-config.js";
+import { experienceScopeIds } from "../../lib/setup/experience-webui.js";
 import { emotionEmoji } from "../../lib/emotion.js";
 import { EPISTEMIC_STATUSES, isLegalEpistemicTransition, normalizeEpistemicStatus } from "../../lib/epistemic-status.js";
 import { explainResults, renderExplanation } from "../../lib/explainability.js";
@@ -40,7 +42,7 @@ import { resolveEffectiveConfig } from "../../lib/setup/config-contract.js";
 import { boundTelegramAccountId } from "../../lib/setup/feature-cron-plan.js";
 import { createCompactionRunner, isPartitionId } from "../../lib/setup/control-ui-compaction.js";
 import { registerControlUiRuntime } from "../../lib/setup/control-ui-plugin-runtime.js";
-import { applyControlUiWriteAction, createCaptureChunkingMutator, createCompactionModelMutator, createPendingCompactionModels, createJevApiKeyMutator, createConfirmationStore, createEmbeddingProfileMutator, createFeatureModelMutator, createChatModelMutator, createFormTokenStore, createRerankerMutator, createSettingMutator, createTemperamentMutator, rerankerKeyConfigured } from "../../lib/setup/control-ui-write.js";
+import { applyControlUiWriteAction, createCaptureChunkingMutator, createCompactionModelMutator, createPendingCompactionModels, createJevApiKeyMutator, createConfirmationStore, createEmbeddingProfileMutator, createFeatureModelMutator, createChatModelMutator, createFormTokenStore, createRerankerMutator, createExperienceMutator, createSettingMutator, createTemperamentMutator, rerankerKeyConfigured } from "../../lib/setup/control-ui-write.js";
 import { registerFeatureCronNativeDispatch, loadOpenClawPluginSdkRuntime } from "../../lib/setup/feature-cron-plugin-runtime.js";
 import { resolveAgentWorkspaceDir } from "../../lib/setup/memory-host-runtime.js";
 import { describeVaultCandidates, registerObsidianVaultRuntime } from "../../lib/setup/obsidian-vault-plugin-runtime.js";
@@ -96,6 +98,7 @@ export function registerChatCommands(ctx) {
     emitCommandRuntimeHook,
     emotionalPool,
     engineMemory,
+    experienceGate,
     host,
     hostRoutingLoader,
     llmFailureRecorder,
@@ -505,6 +508,9 @@ export function registerChatCommands(ctx) {
       "memory-lancedb-namespaced: controlUi.writeActions is set but OpenClaw config mutation is unavailable; the dashboard stays read-only",
     );
   }
+  // 7.26.0: the plugin's raw config as the host holds it now. The experience
+  // card reads it (not the construction config, which never sees a level change).
+  const liveExperienceRaw = () => livePluginConfig(host) ?? (api.pluginConfig && typeof api.pluginConfig === "object" ? api.pluginConfig : null);
   // 7.20.1: a saved compaction model the host has not yet reloaded stays visible.
   const pendingCompactionModels = createPendingCompactionModels();
   const controlUiWriteSurface = controlUiWriteMode === "off" ? null : (() => {
@@ -519,6 +525,16 @@ export function registerChatCommands(ctx) {
     // Same key as /plur1bus temperament; a plugin-config write, so the
     // saved-vs-running marker covers the reload lag (no overlay needed).
     const setTemperament = createTemperamentMutator({ api, validate: resolveEffectiveConfig });
+    // 7.26.0: PLUR1BUS experience. Writes only experience.*, validated first,
+    // and takes effect on the next turn or job (no plugin reload). The write
+    // action records the one audit entry, so the mutator gets no audit sink.
+    const setExperience = createExperienceMutator({
+      api,
+      validate: resolveEffectiveConfig,
+      guarded: GUARDED_SETTING_IDS,
+      onWritten: () => experienceGate?.invalidate?.(),
+    });
+    const experienceScopes = () => experienceScopeIds(liveExperienceRaw(), host.runtime?.config?.current?.() ?? api.config ?? {});
     const setCaptureChunking = createCaptureChunkingMutator({ api });
     const setJevApiKey = createJevApiKeyMutator({ api });
     const setSetting = createSettingMutator({
@@ -585,6 +601,8 @@ export function registerChatCommands(ctx) {
           setChatModel,
           setCompactionModel,
           setTemperament,
+          setExperience,
+          experienceScopes,
           setCaptureChunking,
           setJevApiKey,
           reminderDecisionAction: reminderDecisionRuntime?.apply,
@@ -700,6 +718,7 @@ export function registerChatCommands(ctx) {
         const supersession = resolveSupersessionConfig(cfg.recall?.supersession);
         return buildControlPlaneProjection({
           config: cfg,
+          experienceRaw: liveExperienceRaw(),
           hostConfig: api.config,
           liveHostConfig: pendingCompactionModels.overlay(host.runtime?.config?.current?.() ?? null),
           supersessionRecall: supersession.mode === "off"

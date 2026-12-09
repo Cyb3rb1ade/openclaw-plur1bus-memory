@@ -15,6 +15,8 @@ import {
   localizeCredential,
   localizeDependency,
   localizeEmbeddingProfile,
+  localizeExperienceReason,
+  localizeExperienceText,
   localizeFeatureReason,
   localizeGatewaySignal,
   localizeLlmFailureHint,
@@ -1215,6 +1217,7 @@ export function renderOverviewView(doc, ctx) {
 
   return el(doc, "div", { style: { display: "flex", flexDirection: "column", gap: "18px" } },
     kpiGrid,
+    renderExperienceSummary(doc, ctx),
     pipelinePanel,
     bentoChartsRow,
     providerSummary,
@@ -1633,6 +1636,283 @@ export function renderFeaturesView(doc, ctx) {
 }
 
 /* --------------------------------------------------------------------------
+ * PLUR1BUS Experience (7.26.0): four levels per agent or for all agents
+ * -------------------------------------------------------------------------- */
+const EXPERIENCE_COST_KEYS = Object.freeze({
+  none: "expCostNone",
+  "per-recall": "expCostPerRecall",
+  background: "expCostBackground",
+});
+
+function experienceCatalog(status, lang) {
+  const exp = status?.experience;
+  if (!exp || !Array.isArray(exp.scopes) || !Array.isArray(exp.levels) || !exp.levels.length) return null;
+  const levels = new Map(exp.levels.map((level) => [level.id, level]));
+  const features = new Map((Array.isArray(exp.features) ? exp.features : []).map((f) => [f.id, f]));
+  const uses = new Map((Array.isArray(exp.decisionUses) ? exp.decisionUses : []).map((u) => [u.id, u]));
+  return {
+    exp,
+    levels,
+    levelName: (id) => (levels.has(id) ? localizeExperienceText(levels.get(id).name, lang) : String(id || "")),
+    featureName: (id) => localizeExperienceText(features.get(id)?.text, lang) || String(id),
+    useName: (id) => localizeExperienceText(uses.get(id)?.text, lang) || String(id),
+  };
+}
+
+/** One-line state of a row: level, inherited level, own selection or unchosen. */
+function experienceStateText(scope, catalog, t) {
+  if (scope.state === "unchosen") return t("expStateUnchosen");
+  if (scope.state === "custom") {
+    return t("expStateCustom", { level: catalog.levelName(scope.nearest), n: scope.deviations.length });
+  }
+  const level = catalog.levelName(scope.level);
+  if (scope.source === "default" || scope.source === "global") {
+    const own = scope.kind === "global" || (scope.kind === "default" && scope.source === "default");
+    if (!own) {
+      return t("expStateInherited", { level, source: t(scope.source === "default" ? "expSourceDefault" : "expSourceGlobal") });
+    }
+  }
+  return t("expStateLevel", { level });
+}
+
+function experienceScopeTitle(scope, t) {
+  if (scope.kind === "global") return t("expScopeGlobal");
+  if (scope.kind === "default") return t("expScopeDefault");
+  return scope.label || scope.id;
+}
+
+function renderExperienceNameList(doc, ids, nameOf, attr) {
+  return el(doc, "ul", { className: "pb-exp-list", [attr]: "true" }, ids.map((id) => el(doc, "li", { text: nameOf(id) })));
+}
+
+function renderExperiencePreview(doc, ctx, catalog, scope, pick) {
+  const { t, lang, canWriteAll, busyKeys, runAction, setState } = ctx;
+  const preview = scope.previews?.[pick.level];
+  if (!preview) return null;
+  const busyKey = `experience:${scope.id}`;
+  const already = scope.chosen === pick.level;
+  const empty = !preview.on.length && !preview.off.length && !preview.decisionOn.length && !preview.decisionOff.length;
+  const section = (label, ids, nameOf, attr) => (ids.length
+    ? el(doc, "div", { className: "pb-exp-preview-group" },
+        el(doc, "strong", { text: `${label} (${ids.length})` }),
+        renderExperienceNameList(doc, ids, nameOf, attr))
+    : null);
+  const noEffectNames = preview.noEffect.map((id) => {
+    const warning = (preview.warnings || []).find((w) => w.feature === id);
+    const reason = warning ? localizeExperienceReason(warning.code === "needs-restart" ? "construction-bound" : warning.code, lang, catalog.featureName) : "";
+    return reason ? `${catalog.featureName(id)}: ${reason}` : catalog.featureName(id);
+  });
+  return el(doc, "div", { className: "pb-exp-preview", "data-exp-preview": scope.id, role: "group", "aria-label": t("expPreviewTitle", { level: catalog.levelName(pick.level) }) },
+    el(doc, "h4", { className: "pb-card-title", text: t("expPreviewTitle", { level: catalog.levelName(pick.level) }) }),
+    already ? el(doc, "div", { className: "pb-muted", text: t("expPreviewAlready") }) : null,
+    preview.shadowedBy
+      ? el(doc, "div", { className: "pb-banner is-warn", "data-exp-shadowed": preview.shadowedBy, text: t("expPreviewShadowed", {
+          source: t(preview.shadowedBy === "agent" ? "expScopeAgentSource" : preview.shadowedBy === "default" ? "expSourceDefault" : "expSourceGlobal"),
+          level: catalog.levelName(preview.effectiveLevel),
+        }) })
+      : null,
+    empty ? el(doc, "div", { className: "pb-muted", text: t("expPreviewNothing") }) : null,
+    section(t("expPreviewOn"), preview.on, catalog.featureName, "data-exp-on"),
+    section(t("expPreviewOff"), preview.off, catalog.featureName, "data-exp-off"),
+    noEffectNames.length
+      ? el(doc, "div", { className: "pb-exp-preview-group" },
+          el(doc, "strong", { text: `${t("expPreviewNoEffect")} (${noEffectNames.length})` }),
+          el(doc, "ul", { className: "pb-exp-list", "data-exp-noeffect": "true" }, noEffectNames.map((text) => el(doc, "li", { text }))))
+      : null,
+    section(t("expPreviewDecisionOn"), preview.decisionOn, catalog.useName, "data-exp-decision-on"),
+    section(t("expPreviewDecisionOff"), preview.decisionOff, catalog.useName, "data-exp-decision-off"),
+    preview.needsRestart ? el(doc, "div", { className: "pb-muted", text: t("expPreviewRestart") }) : null,
+    el(doc, "div", { className: "pb-muted", "data-exp-immediate": "true", text: t("expAppliesNow") }),
+    el(doc, "div", { className: "pb-row" },
+      el(doc, "button", {
+        type: "button",
+        className: "pb-btn pb-btn-primary",
+        "data-exp-apply": scope.id,
+        disabled: !canWriteAll || busyKeys.has(busyKey) || already,
+        text: t("expApply"),
+        onClick: async () => {
+          const res = await runAction(busyKey, "experience.set", { scope: scope.id, level: pick.level });
+          if (res?.ok === true) setState({ expPick: null });
+        },
+      }),
+      el(doc, "button", {
+        type: "button",
+        className: "pb-btn",
+        "data-exp-cancel": scope.id,
+        text: t("cancel"),
+        onClick: () => setState({ expPick: null }),
+      }),
+    ),
+  );
+}
+
+function renderExperienceLevelCard(doc, ctx, catalog, scope, level, pick) {
+  const { t, lang, canWriteAll, busyKeys, setState } = ctx;
+  const busyKey = `experience:${scope.id}`;
+  const isChosen = scope.chosen === level.id;
+  const isEffective = !isChosen && scope.level === level.id;
+  const picked = pick?.scope === scope.id && pick.level === level.id;
+  const unmeasured = Array.isArray(level.unmeasured) ? level.unmeasured.length : 0;
+  const requires = Array.isArray(level.requires) ? level.requires : [];
+  return el(doc, "button", {
+    type: "button",
+    className: `pb-exp-level${isChosen ? " is-active" : ""}${isEffective ? " is-effective" : ""}${picked ? " is-picked" : ""}`,
+    "data-exp-level": level.id,
+    "aria-pressed": isChosen || picked ? "true" : "false",
+    disabled: !canWriteAll || busyKeys.has(busyKey),
+    onClick: () => setState({ expPick: { scope: scope.id, level: level.id } }),
+  },
+    el(doc, "span", { className: "pb-exp-level-name" },
+      localizeExperienceText(level.name, lang),
+      isChosen ? el(doc, "span", { className: "pb-badge is-ok", text: t("expChosen") }) : null,
+      isEffective ? el(doc, "span", { className: "pb-badge is-info", text: t("expInheritedMark") }) : null,
+    ),
+    el(doc, "span", { className: "pb-exp-level-tagline", text: localizeExperienceText(level.tagline, lang) }),
+    el(doc, "span", { className: "pb-exp-level-meta" },
+      el(doc, "span", { className: `pb-badge ${level.cost === "none" ? "is-ok" : level.cost === "per-recall" ? "is-info" : "is-warn"}`, "data-exp-cost": level.cost, text: t(EXPERIENCE_COST_KEYS[level.cost] || "expCostNone") }),
+      unmeasured > 0 ? el(doc, "span", { className: "pb-badge is-muted", title: t("expUnmeasuredHint"), "data-exp-unmeasured": String(unmeasured), text: t("expUnmeasured", { n: unmeasured }) }) : null,
+    ),
+    requires.length
+      ? el(doc, "span", { className: "pb-exp-level-req" },
+          el(doc, "span", { className: "pb-muted", text: `${t("expRequires")}:` }),
+          requires.map((req) => el(doc, "span", { className: "pb-exp-req", "data-exp-req": req.id },
+            `${localizeExperienceText(req.text, lang)} (${req.met === true ? t("expMet") : req.met === false ? t("expNotMet") : t("expUnknown")})`)))
+      : null,
+  );
+}
+
+/**
+ * The "PLUR1BUS Experience" card for the Models tab: one block per row (base
+ * level and agents without their own choice for "All", the agent itself for a
+ * single agent), four level cards, a preview before anything is written, and
+ * the computed state (level, own selection with deviations, or unchosen).
+ * @param {Document} doc DOM document.
+ * @param {object} ctx View context of the Models tab.
+ * @param {string} selectedAgent "all" or an agent id.
+ * @returns {HTMLElement|null} Panel, or null when the backend sends no experience block.
+ */
+export function renderExperiencePanel(doc, ctx, selectedAgent = "all") {
+  const { status, state, setState, t, lang, canWriteAll, busyKeys, runAction } = ctx;
+  const catalog = experienceCatalog(status, lang);
+  if (!catalog) return null;
+  const scopes = selectedAgent === "all"
+    ? catalog.exp.scopes.filter((s) => s.kind !== "agent")
+    : catalog.exp.scopes.filter((s) => s.id === selectedAgent);
+  const agentRows = selectedAgent === "all" ? catalog.exp.scopes.filter((s) => s.kind === "agent") : [];
+  if (!scopes.length) return null;
+  const pick = state.expPick && typeof state.expPick === "object" ? state.expPick : null;
+  const cards = scopes.map((scope) => {
+    const busyKey = `experience:${scope.id}`;
+    const deviations = Array.isArray(scope.deviations) ? scope.deviations : [];
+    const showPreview = pick && pick.scope === scope.id && catalog.levels.has(pick.level);
+    return el(doc, "article", { className: "pb-card pb-exp-scope", "data-exp-scope": scope.id },
+      el(doc, "div", { className: "pb-card-head" },
+        el(doc, "h3", { className: "pb-card-title" },
+          experienceScopeTitle(scope, t),
+          scope.kind === "agent" && scope.label && scope.label !== scope.id ? [" ", el(doc, "code", { text: scope.id })] : null,
+        ),
+        el(doc, "span", { className: `pb-badge ${scope.state === "level" ? "is-ok" : scope.state === "custom" ? "is-warn" : "is-muted"}`, "data-exp-state": scope.state, text: experienceStateText(scope, catalog, t) }),
+      ),
+      scope.state === "unchosen"
+        ? el(doc, "div", { className: "pb-muted", text: t("expStateUnchosenSub", { level: catalog.levelName(scope.nearest) }) })
+        : null,
+      scope.state === "custom" && deviations.length
+        ? el(doc, "details", { className: "pb-adv-drawer", "data-exp-deviations": String(deviations.length) },
+            el(doc, "summary", { text: t("expDeviationsTitle", { n: deviations.length }) }),
+            el(doc, "ul", { className: "pb-exp-list" }, deviations.map((d) => el(doc, "li", {
+              text: `${catalog.featureName(d.feature)}: ${localizeExperienceReason(d.reason, lang, catalog.featureName)}`,
+            }))))
+        : null,
+      el(doc, "div", { className: "pb-exp-levels", role: "group", "aria-label": t("expTitle") },
+        [...catalog.levels.values()].map((level) => renderExperienceLevelCard(doc, ctx, catalog, scope, level, pick))),
+      showPreview ? renderExperiencePreview(doc, ctx, catalog, scope, pick) : null,
+      scope.chosen
+        ? el(doc, "div", { className: "pb-row" },
+            el(doc, "button", {
+              type: "button",
+              className: "pb-btn pb-btn-ghost pb-btn-sm",
+              "data-exp-reset": scope.id,
+              disabled: !canWriteAll || busyKeys.has(busyKey),
+              text: t("expReset"),
+              title: t("expResetHint"),
+              onClick: async () => {
+                const res = await runAction(busyKey, "experience.set", { scope: scope.id, level: "" });
+                if (res?.ok === true && pick?.scope === scope.id) setState({ expPick: null });
+              },
+            }))
+        : null,
+    );
+  });
+  const decisionIds = (Array.isArray(catalog.exp.decisionUses) ? catalog.exp.decisionUses : []);
+  return el(doc, "section", { className: "pb-panel", "data-exp-panel": "true" },
+    el(doc, "div", { className: "pb-panel-head" },
+      el(doc, "div", null,
+        el(doc, "h2", { className: "pb-panel-title", text: t("expTitle") }),
+        el(doc, "p", { className: "pb-panel-desc", text: t("expDesc") }),
+        el(doc, "p", { className: "pb-panel-desc", "data-exp-immediate": "true", text: t("expAppliesNow") }),
+      ),
+    ),
+    catalog.exp.unchosen === true
+      ? el(doc, "div", { className: "pb-banner is-info", "data-exp-banner": "unchosen", text: t("expUnchosenBanner") })
+      : null,
+    el(doc, "div", { className: "pb-grid-2" }, cards),
+    agentRows.length
+      ? el(doc, "div", { className: "pb-exp-agents", "data-exp-agents": "true" }, agentRows.map((row) => el(doc, "div", { className: "pb-row pb-exp-agent-row", "data-exp-agent": row.id },
+          el(doc, "span", { className: "pb-text-sm", text: `${row.label || row.id}: ${experienceStateText(row, catalog, t)}` }),
+          el(doc, "button", {
+            type: "button",
+            className: "pb-btn pb-btn-ghost pb-btn-sm",
+            text: t("expOverviewManage"),
+            onClick: () => setState({ selectedAgent: row.id }, { syncUrl: true }),
+          }))))
+      : null,
+    decisionIds.length
+      ? el(doc, "details", { className: "pb-adv-drawer" },
+          el(doc, "summary", { text: t("expDecisionTitle") }),
+          el(doc, "p", { className: "pb-setting-help", text: t("expDecisionHint") }),
+          el(doc, "dl", { className: "pb-dl" }, decisionIds.flatMap((use) => [
+            el(doc, "dt", { text: localizeExperienceText(use.text, lang) }),
+            el(doc, "dd", { text: catalog.levelName(use.minLevel) }),
+          ])))
+      : null,
+  );
+}
+
+/**
+ * Short experience card for the Overview: state per row and a way to the
+ * Models tab. Shows the unchosen note on installations that never picked a level.
+ * @param {Document} doc DOM document.
+ * @param {object} ctx Overview context.
+ * @returns {HTMLElement|null}
+ */
+export function renderExperienceSummary(doc, ctx) {
+  const { status, t, lang, navigateTab } = ctx;
+  const catalog = experienceCatalog(status, lang);
+  if (!catalog) return null;
+  const rows = catalog.exp.scopes.filter((s) => s.kind === "default" || s.kind === "agent");
+  return el(doc, "section", { className: "pb-panel", "data-exp-summary": "true" },
+    el(doc, "div", { className: "pb-panel-head" },
+      el(doc, "div", null,
+        el(doc, "h2", { className: "pb-panel-title", text: t("expOverviewTitle") }),
+        el(doc, "p", { className: "pb-panel-desc", text: t("expAppliesNow") }),
+      ),
+      el(doc, "button", {
+        type: "button",
+        className: "pb-btn pb-btn-sm",
+        "data-exp-open": "true",
+        text: t("expOverviewManage"),
+        onClick: () => navigateTab("models", { agent: "all" }),
+      }),
+    ),
+    catalog.exp.unchosen === true
+      ? el(doc, "div", { className: "pb-banner is-info", "data-exp-banner": "unchosen", text: t("expUnchosenBanner") })
+      : null,
+    el(doc, "div", { className: "pb-exp-summary-rows" }, rows.map((row) => el(doc, "div", { className: "pb-row", "data-exp-summary-row": row.id },
+      el(doc, "span", { className: "pb-text-sm", text: `${experienceScopeTitle(row, t)}: ${experienceStateText(row, catalog, t)}` })))),
+  );
+}
+
+/* --------------------------------------------------------------------------
  * VIEW 3: Models & Agents
  * -------------------------------------------------------------------------- */
 export function renderModelsView(doc, ctx) {
@@ -1650,6 +1930,7 @@ export function renderModelsView(doc, ctx) {
     ...chatAgents.map((a) => a.id),
     ...fmAgents.map((a) => a.id),
     ...tempAgents.filter((a) => a.id !== "default").map((a) => a.id),
+    ...(Array.isArray(status.experience?.scopes) ? status.experience.scopes.filter((a) => a.kind === "agent").map((a) => a.id) : []),
   ])];
   const selectedAgent = state.selectedAgent && allAgentIds.includes(state.selectedAgent) ? state.selectedAgent : "all";
   const matchesAgent = (id) => selectedAgent === "all" || id === selectedAgent;
@@ -1961,6 +2242,7 @@ export function renderModelsView(doc, ctx) {
     globalPanel,
     chatPanel,
     compPanel,
+    renderExperiencePanel(doc, ctx, selectedAgent),
     tempPanel,
     subPanel,
     tasksPanel,
