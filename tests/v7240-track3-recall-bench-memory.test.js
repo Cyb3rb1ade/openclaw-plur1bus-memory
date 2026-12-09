@@ -355,6 +355,8 @@ describe("v7.24.0 Track 3 — Hebel C (chronological & relative-freshness render
       display: "We currently keep old sneakers under the bed.",
       createdAt: Date.parse("2026-05-25T10:00:00.000Z"),
       sessionKey: "agent:main:dm:1",
+      // 7.25.3: the label needs an explicit supersession relation.
+      replacement: { id: "m-new", createdAt: Date.parse("2026-05-29T15:00:00.000Z") },
     };
     const newer = {
       id: "m-new",

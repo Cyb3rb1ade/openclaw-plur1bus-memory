@@ -469,6 +469,7 @@ export const DEPLOY_FILES = [
   "lib/voice-mode-switch.js",
   "lib/tombstone.js",
   "lib/registry-lock.js",
+  "lib/optimize-file-lock.js",
   "lib/fetch-with-timeout.js",
   "lib/filter-parser.js",
   "lib/garbage-collector.js",

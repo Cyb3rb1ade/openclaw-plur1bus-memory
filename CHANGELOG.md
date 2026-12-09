@@ -7,6 +7,46 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.25.3] — 2026-12-09
+
+### Korrigiert
+
+- **Kontextuelle Einbettung konsistent (`embedding.cleanText.contextual`).**
+  - Kopf und Regelversion: Der beim Capture verwendete Kontextkopf und seine Regelversion stehen jetzt in den neuen Spalten `embeddingContextHeader` und `embeddingContextVersion` (`engine/store/memory-db.js`, `engine/capture/capture-turn.js`). Bisher wurde nur das Etikett gespeichert.
+  - Re-Embedding (`lib/reembedding/coordinator.js`, `lib/reembedding/lance-backend.js`, `scripts/reembed-clean.mjs --include-contextual`): Es nutzt den gespeicherten Kopf. Zeilen mit contextual-Etikett ohne Kopf (geschrieben von 7.24.0 bis 7.25.2) werden auf den passenden Nicht-Kontext-Modus herabgestuft, damit Etikett und Vektor zusammenpassen (`lib/embedding-text.js`).
+  - Graph-Extraktion: Sie bekommt nur noch den Zeilentext.
+  - Gruppenmodus: Er bleibt über `clean-v2-group-contextual[-nospeaker]` erhalten (`lib/group-speaker-context.js`).
+  - Vorgängernachrichten im Kopf: Sie stammen nur noch aus capture-fähigem Text, also kein eingespielter Kontext, keine Host-Hüllen, keine Nachrichten anderer Sitzungen und nichts Persönliches oder Vertrauliches.
+  - Kopien ohne Kopf: `/share` (`lib/shared-memory.js`) und `scripts/group-speaker-backfill.mjs` setzen den Kopf zurück, wenn der neue Vektor ohne ihn entsteht. So trägt eine geteilte Karte keine Vorgängernachrichten der privaten Sitzung über die Freigabegrenze.
+- **`recall.chronologicalGrouping` schnitt bei knappem Budget die neuesten Einträge ab** (`lib/relevant-memory-context.js`). Der Formatter wählt jetzt zuerst nach Relevanz aus, was ins Budget passt, und stellt die übrigen ganzen Records danach je Scope chronologisch dar. Wie ohne Schalter wird zuerst der Semantic-Lens-Anhang gekürzt, die Primärtreffer behalten Vorrang.
+- **`recall.relativeFreshness` markierte in Direktchats jeden älteren Treffer als ersetzt.** Grund war allein der gemeinsame `sessionKey`. `scope-recency` gibt es jetzt nur noch bei einer echten Ersetzungsbeziehung zwischen gerenderten Records: `replacement` (ERSETZT) oder `supersededBy`. Bei `supersededBy` muss das Ziel nachweislich neuer sein, denn ein Widerspruchsgewinner kann der ältere Eintrag sein. `CHRONOLOGICAL_ORDER_INSTRUCTION` beschreibt die Reihenfolge als reine Darstellung. Mit beiden Schaltern aus bleibt der Block byte-identisch.
+- **`recall.scopeArm` und `recall.neighborExpansion` lesen gezielt statt aus einem unsortierten `limit()`-Ausschnitt** (`lib/recall-pipeline.js`).
+  - `scopeArm`: Eine Vektorsuche mit Scope-Vorfilter liefert die Kandidaten, ohne Vektor sind es die neuesten Zeilen im `createdAt`-Fenster. Bis zu 3 Plätze der Reranker-Eingabe sind für Scope-Kandidaten reserviert; die Dokumentzahl wächst dadurch nicht. Treffer des Volltext-Arms und kanonische Einträge werden dafür nie verdrängt.
+  - `neighborExpansion`: Es liest gebündelt, mit einer Abfrage je Session über die Zeitfenster aller Anker und höchstens zwei Erweiterungsrunden. Abgeschnittene Lesungen werden verworfen, nie als Nachbarn verwendet.
+  - Zeitbudget: Der Standard für `neighborExpansion.timeoutMs` liegt bei 400 ms. Gemessen auf einer Kopie einer echten Tabelle mit 15.000 Zeilen: Einzelfenster 200–250 ms, gebündelt 140 ms, mit Index 55–120 ms.
+  - Indizes: consolidate-daily legt bei aktivem Arm fehlende BTree-Indizes auf `sessionKey` und `createdAt` an (`lib/db-adapter.js` `ensureScalarIndexes`, `lib/fts-index-maintenance.js`, `engine/jobs/internal-job-bodies.js`), nie in `init()` oder im Recall. Der Aufbau hält sich an das Optimize-Budget und gibt die Sperren erst frei, wenn ein abgelaufener nativer Aufbau beendet ist.
+  - ACL, Kontextgewichtung und das Verhalten mit ausgeschaltetem Schalter bleiben unverändert.
+- **Reranker-Eingabe bei `recall.adaptiveWidth` begrenzt** (`lib/recall-pipeline.js`, `lib/providers/reranker-{cohere,remote,chained}.js`).
+  - Erster Aufruf: Mit `mode: "on"` gehen zuerst genau `rerankCap` Dokumente an den Reranker, wie mit ausgeschaltetem Schalter.
+  - Schwanz bis `maxExpandedMemories`: Er wird nur in einem zweiten Aufruf gerankt, wenn die Verbreiterungsentscheidung ihn braucht. Der Aufruf entfällt, wenn der erste schon mehr als die Hälfte des Rerank-Timeouts verbraucht hat oder das Soft-Budget überschritten ist. Sein Timeout reicht höchstens bis zur weichen Frist.
+  - Auszugslänge: Sie folgt der Dokumentgrenze des Providers. Das gilt unabhängig von den Schaltern: Bei einem Providerlimit unter 1.400 Zeichen (z. B. Cohere mit sehr langer Anfrage) fällt der Auszug kürzer aus als in 7.25.2.
+  - Messwerte: Je Recall stehen Dokumentzahl, Zeichen und Aufrufe in der Info-Zeile `recall-pipeline: rerank input …`, im Trace-Guard `rerank-input` und in der Timer-Annotation `rerankInput`.
+- **Wartezeit in der Recall-Warteschlange verbraucht das Soft-Budget nicht mehr vollständig** (`lib/recall-phase-timer.js`, `lib/runtime-scheduler.js`, `engine/recall/assemble-prompt-context.js`, `engine/recall/namespace-recall.js`).
+  - Weiche Frist: Sie ist jetzt max(Start + `softBudgetMs`, Slot + Mindest-Bearbeitungszeit), höchstens Start + `recallTimeoutMs` − 2 s. `timing.totalMs` und der harte Timeout bleiben unverändert.
+  - Neuer Schlüssel `recall.softBudgetMinProcessingRatio`: Standard 0.5; 0 stellt das Verhalten von 7.25.2 her.
+  - Rückfälle: Sie werden mit Grund (`queue`/`processing`) gezählt. Sie erscheinen in `status().recall.softBudgetFallback`, in `timing.phases.softBudgetFallback`, im Trace-Guard `soft-budget` und im Log.
+- **LanceDB-Kompaktierung prozessübergreifend abgesichert** (`lib/optimize-file-lock.js`, `lib/db-adapter.js`, `engine/store/fragment-compactor.js`, `scripts/maintain-lancedb.mjs`). Zwei Prozesse, die dieselbe Tabelle mit `optimize({cleanupOlderThan})` kompaktieren, lösten im Versuch Commit-Konflikte, Lese- und Schreibfehler und einen Absturz aus.
+  - Sperrdatei: Der Adapter hält je Tabelle eine beratende Sperrdatei (`_optimize/.locks/<agent>.lock`, Heartbeat, Stale-Erkennung über `lib/registry-lock.js`), bis das native `optimize` wirklich beendet ist, auch nach einem Zeitlimit.
+  - Kompaktierer: Hält ein anderer Prozess die Sperre, überspringt er die Tabelle und warnt einmal je Serie. `scripts/maintain-lancedb.mjs --apply` nimmt dieselbe Sperre.
+  - Fail-open: Lässt sich die Sperrdatei nicht anlegen (z. B. dauerhaftes EPERM unter Windows), gilt das nicht als fremder Halter; es geht weiter wie ohne Sperre.
+  - Log: Erfolgreiche Kompaktierungen erscheinen als Info-Zeile.
+  - Externe Skripte: `docs/lancedb-maintenance-locking.md` beschreibt, wie sie die Sperre respektieren.
+
+### Geändert
+
+- **`embedding.cleanText.contextual` bleibt opt-in.** Die Laufzeit galt schon nur bei ausdrücklichem `true`. Schema, Manifest, Dashboard, Profil-Empfehlung und `docs/configuration.md` behaupten jetzt keinen Default mehr. Wer es auf bestehendem Bestand einschaltet, bekommt bis zum Re-Embedding einen gemischten Index, und beim Start erscheint dazu ein Hinweis.
+- **Neue Spalten:** Die memories-Tabelle bekommt beim ersten Start `embeddingContextHeader` und `embeddingContextVersion` (`addColumns`, idempotent). Vor dem Update eine Speicherkopie anlegen.
+
 ## [7.25.2] — 2026-12-08
 
 ### Sicherheit

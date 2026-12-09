@@ -104,8 +104,7 @@
             },
             "contextual": {
               "type": "boolean",
-              "default": true,
-              "description": "Deterministic contextual header (parent/channel/recent-turn context) prepended only to the embedding text for short replies and split chunks; stored row.text stays verbatim. Default true."
+              "description": "Deterministic contextual header (group title, parent lead of split chunks, up to two earlier capture-eligible messages) prepended only to the embedding text of new memories; stored row.text stays verbatim. The header is stored with the row (columns embeddingContextHeader, embeddingContextVersion) so re-embedding can rebuild the same vector. Off unless explicitly true: turning it on for an existing store creates a mixed index (old rows without header, new rows with) until the store is re-embedded."
             }
           }
         },
@@ -1121,6 +1120,11 @@
               "type": "integer",
               "minimum": 10000,
               "default": 60000
+            },
+            "crossProcessLock": {
+              "type": "boolean",
+              "default": true,
+              "description": "7.25.3: take an advisory lock file per table (_optimize/.locks/<agent>.lock under the LanceDB base path) around every optimize, so external scripts that respect it never rewrite the table at the same time. false restores the in-process lock only."
             }
           }
         },
@@ -1895,6 +1899,13 @@
           "type": "boolean",
           "default": true
         },
+        "softBudgetMinProcessingRatio": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.5,
+          "description": "Share of recall.softBudgetMs a recall is guaranteed as processing time once it got its scheduler slot, so queue wait cannot use up the whole soft budget (the hard recallTimeoutMs still caps the total). 0 restores the old clock."
+        },
         "eventLoopLagSnapshot": {
           "type": "boolean",
           "default": true
@@ -2234,6 +2245,7 @@
             "timeoutMs": {
               "type": "integer",
               "minimum": 50,
+              "default": 400,
               "maximum": 3000
             }
           }

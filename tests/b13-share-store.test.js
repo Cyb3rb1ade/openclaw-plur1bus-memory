@@ -86,4 +86,16 @@ describe("B13 shared-copy storage", () => {
     assert.equal(result.ok, false); assert.equal(result.error, "share.source_owner_conflict");
     assert.equal(embedded, 0); assert.equal(targetLeases, 0);
   });
+  it("does not carry the source row's contextual header across the share boundary", async () => {
+    const withHeader = { ...source, embeddingTextMode: "clean-v2-contextual", embeddingContextHeader: "Vorher: private Nachricht", embeddingContextVersion: 1n };
+    const rows = []; const target = targetDb(rows);
+    const privatePool = { async withWriteDb(agent, fn) { return fn({ init: async () => {}, getById: async () => withHeader }); } };
+    const sharedPool = { async withWorkspaceDb(ctx, fn) { return fn(target); } };
+    const embeddings = { async embed() { return [0.25, 0.5, 0.75, 1]; } };
+    const result = await shareCard(privatePool, sharedPool, embeddings, "agent-a", source.id, { targetScope: "workspace", ctx: { agentId: "agent-a", workspaceIdentity: "workspace-a" } });
+    assert.equal(result.ok, true);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].embeddingContextHeader, "");
+    assert.equal(rows[0].embeddingContextVersion, 0);
+  });
 });

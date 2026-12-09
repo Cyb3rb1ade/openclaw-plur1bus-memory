@@ -47,6 +47,8 @@ const EXAMPLE_LIMIT = 5;
 const MAX_EVENT_BYTES = 32 * 1024 * 1024;
 const MS_PER_MINUTE = 60_000;
 const UPDATE_FIELDS = ["id", "text", "summary", "vector", "embeddingTextMode", ...GROUP_SPEAKER_FIELDS];
+// 7.25.3: Der neue Vektor entsteht ohne Kontextkopf; Spalten nur, wenn die Tabelle sie hat.
+const CONTEXT_FIELDS = ["embeddingContextHeader", "embeddingContextVersion"];
 const READ_FIELDS = [
   ...UPDATE_FIELDS.filter((field) => field !== "vector"), "origin", "sourceMessageRole", "sourceTurnId",
   "sessionKey", "chunkGroupId", "createdAt", "sourceTimestamp", "status", "expiresAt",
@@ -634,6 +636,10 @@ async function recoverAudit(context, rows, audit) {
 async function embedUpdates(context, selected) {
   const { schema, db, pluginConfig, options, createEmbedder, embeddingIdentityPresent } = context;
   const cleanConfig = resolveEmbeddingCleanTextConfig(pluginConfig.embedding?.cleanText);
+  const contextColumns = CONTEXT_FIELDS.every((field) => schema.fields.some(({ name }) => name === field));
+  // LanceDB int64 columns verlangen BigInt in Arrow-Vektoren.
+  const versionType = String(schema.fields.find(({ name }) => name === "embeddingContextVersion")?.type ?? "");
+  const noContextVersion = versionType.includes("64") ? 0n : 0;
   const updates = selected.map((entry) => {
     const text = entry.header + entry.row.text;
     const input = prepareEmbeddingText(text, cleanConfig, Boolean(entry.header));
@@ -642,6 +648,7 @@ async function embedUpdates(context, selected) {
       text,
       summary: entry.header + (entry.row.summary || generateSummary(entry.row.text, pluginConfig.summaryMaxWords ?? 150)),
       embeddingTextMode: input.mode,
+      ...(contextColumns ? { embeddingContextHeader: "", embeddingContextVersion: noContextVersion } : {}),
       ...entry.fields,
     };
     return { ...entry, patch, embeddingText: input.text };
@@ -688,7 +695,8 @@ async function applyRows(context, selected, audit) {
   const { table, schema, version, checkGateway, embeddingModel } = context;
   const updates = await embedUpdates(context, selected);
   const data = await mergeDataWithFullSchema(table, schema, updates.map(({ patch }) => patch),
-    UPDATE_FIELDS.filter((field) => field !== "id"));
+    [...UPDATE_FIELDS, ...CONTEXT_FIELDS.filter((field) => schema.fields.some(({ name }) => name === field))]
+      .filter((field) => field !== "id"));
   assertGatewayStopped(checkGateway);
   if (await table.version() !== version) throw new BackfillError("LanceDB table changed during planning; take a fresh snapshot and retry");
   const runId = randomUUID();

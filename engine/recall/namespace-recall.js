@@ -147,6 +147,14 @@ async function runMergedNamespaceRecall(
         // shares the outer clock: the budget counts from the recall's start
         // (E5 Task 8), not from this namespace's first phase.
         startedAt: outerStartedAt,
+        // 7.25.3: same deadline and slot time as the outer recall; a
+        // fallback noted here is counted once on the outer timer.
+        ...(timerConfig.softDeadlineAt ? {
+          softDeadlineAt: timerConfig.softDeadlineAt,
+          processingStartedAt: timerConfig.processingStartedAt,
+          minProcessingMs: timerConfig.minProcessingMs,
+          onSoftBudgetFallback: () => phaseTimer?.noteSoftBudgetFallback?.(),
+        } : {}),
       });
       const childStrictReadErrors = readDbs.length === 1
         ? (strictReadErrors || baseParams.strictReadErrors === true)

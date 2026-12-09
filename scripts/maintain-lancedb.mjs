@@ -10,6 +10,12 @@
  * manifests (default 50). It is safe: only manifest metadata files are removed,
  * the actual .lance data files are never touched.
  *
+ * Since 7.25.3 --apply takes the table's advisory optimize lock
+ * ({db}/_optimize/.locks/<agent>.lock, lib/optimize-file-lock.js) around each
+ * prune, the same lock the plugin's own compaction holds; a table whose lock is
+ * held by another live process is skipped with a warning and left for the next
+ * run. Dry-run takes no lock. See docs/lancedb-maintenance-locking.md.
+ *
  * Usage:
  *   node scripts/maintain-lancedb.mjs              # dry-run (default)
  *   node scripts/maintain-lancedb.mjs --apply      # actually prune
@@ -35,6 +41,7 @@ import {
 import { extname, join, relative, sep } from "node:path";
 import { homedir } from "node:os";
 import { appendDestructiveOpLog, resolveInside, safeAgentId } from "../lib/sql-safety.js";
+import { describeOptimizeLockHolder, tryAcquireOptimizeLock } from "../lib/optimize-file-lock.js";
 
 const DEFAULT_KEEP = 50;
 const MAX_KEEP = 100_000;
@@ -256,11 +263,30 @@ async function main() {
     console.log(`  backup root: ${backupRoot}`);
   }
 
+  let lockedSkipped = 0;
   for (const versionsDir of discovered.versionsDirs) {
     tablesProcessed++;
-    const { removed, status } = pruneTable(discovered.base, versionsDir, opts.keep, opts.apply, backupRoot);
-    totalRemoved += removed;
-    if (status !== "ok") elevated++;
+    // --apply deletes manifests: hold the table's optimize lock meanwhile, so
+    // no compaction (plugin or script) rewrites the table at the same time.
+    let lock = null;
+    if (opts.apply) {
+      const agent = relative(discovered.base, versionsDir).split(sep)[0];
+      const attempt = tryAcquireOptimizeLock(discovered.base, agent);
+      if (!attempt.acquired) {
+        const why = "error" in attempt ? `lock unusable: ${attempt.error}` : `optimize lock held by ${describeOptimizeLockHolder(attempt.holder)}`;
+        console.log(`  ⚠ ${displayVersionsDir(versionsDir)}: skipped, ${why}`);
+        lockedSkipped++;
+        continue;
+      }
+      lock = attempt;
+    }
+    try {
+      const { removed, status } = pruneTable(discovered.base, versionsDir, opts.keep, opts.apply, backupRoot);
+      totalRemoved += removed;
+      if (status !== "ok") elevated++;
+    } finally {
+      lock?.release();
+    }
   }
 
   if (opts.apply && totalRemoved > 0) {
@@ -277,6 +303,7 @@ async function main() {
   console.log("");
   console.log(`  Tables scanned:  ${tablesProcessed}`);
   console.log(`  Elevated tables: ${elevated}`);
+  if (lockedSkipped > 0) console.log(`  Skipped (optimize lock held by another process): ${lockedSkipped}`);
   console.log(`  Manifests ${opts.apply ? "removed" : "to remove"}: ${opts.apply ? totalRemoved : "(dry-run)"}`);
 
   if (!opts.apply && elevated > 0) {

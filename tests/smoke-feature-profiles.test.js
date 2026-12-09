@@ -308,7 +308,6 @@ describe("feature-profiles", () => {
     assert.deepStrictEqual(cfg.embedding, {
       provider: "openai",
       model: "custom-embedding",
-      cleanText: { contextual: true },
     });
   });
 
@@ -334,7 +333,6 @@ describe("feature-profiles", () => {
     assert.deepStrictEqual(cfg.embedding, {
       provider: "local-transformers",
       local: { dimensions: 384 },
-      cleanText: { contextual: true },
     });
   });
 

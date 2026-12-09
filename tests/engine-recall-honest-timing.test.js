@@ -124,7 +124,9 @@ describe("honest recall timing (E5 Task 8)", () => {
 
   it("the soft budget now counts the queue wait", async () => {
     const parking = parkingEmbedder();
-    const { engine, workspaceDir } = newEngine("t8-d-", { recall: { softBudgetMs: 50 } }, parking.embedder);
+    // 7.25.3: ratio 0 keeps the plain clock this test pins down; the
+    // minimum-processing guarantee is covered by soft-budget-queue-grace.
+    const { engine, workspaceDir } = newEngine("t8-d-", { recall: { softBudgetMs: 50, softBudgetMinProcessingRatio: 0 } }, parking.embedder);
     try {
       // The OpenClaw hook path: the assembler itself, no startedAt, no memoryCtx.
       const hook = createPromptContextAssembler(internalsOf(engine).recallContext);

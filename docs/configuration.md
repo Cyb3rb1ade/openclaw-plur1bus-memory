@@ -362,6 +362,32 @@ nicht vom Neo-Vorlauf aufgebraucht wird:
 - Ein Stall des Main-Threads (Logzeile `main-thread stall`) unterbricht auch
   Timer; ist er länger als das Budget, bleibt der Recall leer.
 
+- `recall.softBudgetMinProcessingRatio` (Standard `0.5`, Bereich 0–1): Anteil
+  von `recall.softBudgetMs`, der einem Recall als Bearbeitungszeit zusteht,
+  sobald er seinen Platz im Scheduler hat. Wartezeit in der Schlange kann das
+  weiche Budget so nicht mehr aufbrauchen; `runtime.recallTimeoutMs` begrenzt
+  die Gesamtzeit weiterhin. `0` stellt das Verhalten von 7.25.2 wieder her.
+
+### Nachbarturns (`recall.neighborExpansion`, 7.25.3)
+
+Nach dem Rerank holt der Recall zu den besten Treffern die benachbarten Turns
+derselben Sitzung (`sessionKey`) dazu, mit denselben Lebenszyklus- und
+ACL-Toren wie der Hauptweg. Der Code schaltet das nur bei `enabled: true` ein;
+das empfohlene Profil setzt es.
+
+| Feld | Vorgabe | Wirkung |
+|------|---------|---------|
+| `window` | 1 | Nachbarn je Seite (1–2) |
+| `maxAnchorRecords` | 8 | höchstens so viele Treffer dienen als Anker (1–20) |
+| `maxAddedRecords` | 12 | höchstens so viele Nachbarn werden angehängt (1–30) |
+| `timeoutMs` | 400 | Zeitbudget der Lesungen (50–3000) |
+
+Die Lesungen sind je Sitzung gebündelt. Mit BTree-Indizes auf `sessionKey` und
+`createdAt` sind sie deutlich schneller als ein Volltabellen-Scan; die Indizes
+legt die tägliche Konsolidierung (`consolidate-daily`) beim LanceDB-optimize an,
+innerhalb der Optimize-Sperre und nur, wenn mindestens 60 s des Budgets übrig
+sind. Ein Fehler dabei bricht den optimize nicht ab.
+
 ### Volltext-Arm (`recall.lexicalArm`, Standard aus)
 
 - Ergänzt den Vektor-Recall um Zeilen, die Wörter der Nachricht enthalten,
@@ -736,12 +762,32 @@ Roh speichern, bereinigt einbetten: Neue Erinnerungen (Capture nach dem Turn,
 `memory_store`, Store-Merges) behalten ihren Text wörtlich, der Vektor entsteht
 aus einer bereinigten Kopie. Die Spalte `embeddingTextMode` hält fest, woraus
 der Vektor stammt: `raw` (gespeicherter Text, Bestand), `clean-v1` oder
-`clean-v1-nospeaker`.
+`clean-v1-nospeaker`. Mit `embedding.cleanText.contextual` kommen die Modi
+`clean-v2-contextual[-nospeaker]` und `clean-v2-group-contextual[-nospeaker]`
+dazu (siehe unten).
 
 | Key | Typ | Default | Beschreibung |
 |-----|-----|---------|--------------|
 | `embedding.cleanText.enabled` | `boolean` | `true` | Bereinigt einbetten. `false` bettet wie bisher den gespeicherten Text ein (`raw`). |
 | `embedding.cleanText.stripSpeaker` | `boolean` | `false` | Auch das Rollenpräfix (`User:`/`Assistant:`) und den Sprecher direkt hinter einem Transkript-Umschlag (`Christian:`) weglassen (`clean-v1-nospeaker`). Bleibt aus, bis gemessen ist. |
+| `embedding.cleanText.contextual` | `boolean` | aus (nur bei ausdrücklichem `true`) | Setzt vor den Einbettungstext neuer Erinnerungen einen kurzen Kontextkopf (Gruppentitel, Kopfzeile geteilter Stücke, bis zu zwei vorangehende capture-fähige Nachrichten). Der Kopf wird mit der Zeile gespeichert (`embeddingContextHeader`, Regelversion `embeddingContextVersion`); der gespeicherte Text bleibt wörtlich. Einschalten auf bestehendem Bestand ergibt einen gemischten Index (alte Zeilen ohne Kopf, neue mit), bis neu eingebettet wird. |
+
+Kontextkopf (`embedding.cleanText.contextual`, ab 7.25.3 konsistent): Der Kopf
+geht nur in den Vektor ein, nicht in den Zeilentext und nicht in die
+Graph-Extraktion. Er steht in `embeddingContextHeader` (Version in
+`embeddingContextVersion`, derzeit 1). Das Re-Embedding bei einem Modell- oder
+Anbieterwechsel (Generationswechsel) bettet solche Zeilen mit ihrem gespeicherten
+Kopf ein. Zeilen mit contextual-Etikett ohne gespeicherten Kopf (geschrieben von
+7.24.0 bis 7.25.2) lassen sich nicht rekonstruieren: sie werden beim Re-Embedding
+ohne Kopf eingebettet und auf `clean-v1[-nospeaker]` bzw.
+`clean-v2-group[-nospeaker]` herabgestuft. `scripts/reembed-clean.mjs
+--include-contextual` führt genau diese Herabstufung in place aus; Zeilen mit
+gespeichertem Kopf bleiben dabei unberührt. In Gruppen gilt
+`clean-v2-group-contextual[-nospeaker]`, sodass der erzeugte Gruppenkopf der Zeile
+erkennbar bleibt. Der Kopf enthält nur Text, den der Capture selbst
+aufnehmen würde (kein eingespielter Kontext, keine Host-Hüllen, keine Nachrichten
+anderer Sitzungen, nichts, was die Regeln als persönlich oder vertraulich
+einstufen).
 
 Regelsatz `clean-v1` (lib/embedding-text.js, eingefroren; eine Änderung wird
 `clean-v2`): führender Zeitstempel (`[2026-11-24 09:43]`,
@@ -1254,12 +1300,16 @@ Jedes `add()`/`update()` schreibt ein neues LanceDB-Fragment. Bisher lief `optim
 | `runtime.lancedbCompaction.checkEveryWrites` | `integer` | `16` | Nach so vielen Schreibzugriffen wird die Fragmentzahl geprüft (Minimum 1). |
 | `runtime.lancedbCompaction.checkIntervalMs` | `integer` | `600000` | Zusätzliche Prüfung per Timer, alle 10 Minuten (Minimum 60000). |
 | `runtime.lancedbCompaction.timeoutMs` | `integer` | `60000` | Timeout eines einzelnen `optimize()`-Laufs (Minimum 10000). |
+| `runtime.lancedbCompaction.crossProcessLock` | `boolean` | `true` | Beratende Sperrdatei je Tabelle (`_optimize/.locks/<agent>.lock`) um jeden Optimize, damit externe Skripte nicht gleichzeitig dieselbe Tabelle umschreiben. `false` stellt die reine Prozess-Sperre wieder her. Siehe [lancedb-maintenance-locking.md](lancedb-maintenance-locking.md). |
 
 ### Verhalten
 
 - **Standardmäßig aktiv auf jedem Host, auch OpenClaw** (Owner-Entscheidung 2026-09-27).
 - Ohne verfügbare `table.stats()` (keine Tabelle, fehlgeschlagener oder abgelaufener Stats-Read) zählt der Kompaktierer ersatzweise die Schreibzugriffe seit der letzten Kompaktierung als Fragment-Schätzung — er prüft und kompaktiert also auch dann.
 - Ein Prozess-weiter Optimize-Lock (einer je Tabellenpfad) serialisiert diesen Kompaktierer, weitere Engines im selben Prozess, `dailyConsolidation` und den Dashboard-Runner: Der Kompaktierer überspringt statt zu warten, wenn eine Tabelle schon optimiert wird; `dailyConsolidation` und das Dashboard warten stattdessen in FIFO-Reihenfolge.
+- Die Sperre bleibt gehalten, bis ein per Zeitlimit abgebrochenes, nativ weiterlaufendes `optimize()` tatsächlich beendet ist; ein zweites Optimize überlappt es nie.
+- Seit 7.25.3 gilt zusätzlich eine prozessübergreifende, beratende Sperrdatei je Tabelle. Hält ein anderer lebender Prozess sie (z. B. `scripts/maintain-lancedb.mjs --apply` oder ein eigenes Cron-Skript), überspringt der Kompaktierer mit einer Warnung; Details und das Protokoll für eigene Skripte in [lancedb-maintenance-locking.md](lancedb-maintenance-locking.md).
+- Jede erfolgreiche Kompaktierung schreibt eine Info-Zeile (`plur1bus-compaction: compacted '<agent>' in <ms> ms (fragments <vorher> -> <nachher>)`).
 - Erreicht nur die pro-Agent-Tabelle (`memories`), dieselbe, die `dailyConsolidation.lancedbOptimize` bereits abdeckt — geteilte Pools und explizit zusätzliche Namespaces kompaktiert weder dieser Kompaktierer noch `dailyConsolidation`.
 - **Bekanntes Restrisiko:** Ein zeitgesteuertes Aufräumen (`cleanupOlderThan` hier, ebenso bei `dailyConsolidation`s eigenem Optimize) kann Versionen löschen, die älter als das Retention-Fenster sind, während ein lang laufender Lesevorgang noch darauf zugreift — dasselbe Risiko, das `dailyConsolidation`s Optimize bereits vor E5 trug; E5 führt es nicht neu ein und behebt es nicht.
 
