@@ -28,6 +28,7 @@ BOOLEANS = {
     "dreaming.narrative.diaryFromUserChats": False,
     "recall.chronologicalGrouping": True,
     "recall.scopeArm.enabled": False,
+    "recall.neighborExpansion.enabled": False,
 }
 LABELS = {
     "dreaming.narrative.diaryFromUserChats": "Light-Träume aus Nutzer-Chats im Traumtagebuch",
@@ -48,6 +49,7 @@ LABELS = {
     "embedding.encodingFormat": "Übertragungsformat für Embeddings",
     "recall.scopeArm.enabled": "Gezielte Suche in Quellunterhaltungen",
     "recall.adaptiveWidth.mode": "Kontextbreite an Trefferqualität anpassen",
+    "recall.neighborExpansion.enabled": "Benachbarte Nachrichten einbeziehen",
 }
 ENUMS = {
     "dailyConsolidation.decayMode": ("batch", "rows"),
@@ -84,6 +86,7 @@ HELP = {
     "recall.chronologicalGrouping": "Wählt zuerst nach Relevanz aus. Zeigt die ausgewählten Erinnerungen innerhalb derselben Quellunterhaltung von alt nach neu an.",
     "embedding.encodingFormat": "Base64 überträgt Vektoren kompakter. Es gilt für die native OpenAI-API. Andere Anbieter verwenden weiterhin ihr übliches Format.",
     "recall.adaptiveWidth.mode": "Kann bei vielen ähnlich guten Treffern mehr Erinnerungen aufnehmen. Das globale Zeichenbudget gilt weiterhin. Der Testlauf protokolliert nur die Entscheidung.",
+    "recall.neighborExpansion.enabled": "Ergänzt freigegebene Nachrichten unmittelbar vor und nach guten Treffern aus derselben Quellunterhaltung, soweit sie ins Zeichenbudget passen.",
     "recall.scopeArm.enabled": "Sucht bei automatischem Recall zusätzliche Treffer in den Quellunterhaltungen der besten Treffer. Zusätzliche Treffer durchlaufen dieselben Freigabeprüfungen und das Reranking.",
     "metaCognition.enabled": "Lokale Feedback-Metriken mit einem LLM reflektieren. Die Reflexion ändert keine Einstellungen automatisch und kann Tokens verbrauchen.",
     "contradictionDisclosure.enabled": "Erkannte Widersprüche beim Erinnern sichtbar machen. Gegensätzliche Aussagen werden dadurch nicht automatisch gelöscht.",
@@ -116,6 +119,7 @@ EN_LABELS = {
     "embedding.encodingFormat": "Embedding transfer format",
     "recall.scopeArm.enabled": "Search within source conversations",
     "recall.adaptiveWidth.mode": "Adjust context width to match quality",
+    "recall.neighborExpansion.enabled": "Include neighboring messages",
 }
 EN_HELP = {
     "dreaming.narrative.diaryFromUserChats": "Light dreams may write a diary in the isolated user workspace. Group chats and REM dreams are excluded.",
@@ -142,6 +146,7 @@ EN_HELP = {
     "recall.chronologicalGrouping": "Select by relevance first. Show the selected memories from oldest to newest within the same source conversation.",
     "embedding.encodingFormat": "Base64 transfers vectors more compactly on the native OpenAI API. Other providers keep their usual format.",
     "recall.adaptiveWidth.mode": "Include more memories when many results score similarly well, within the global character budget. Shadow mode logs the decision only.",
+    "recall.neighborExpansion.enabled": "Include authorized messages immediately before and after strong matches in their source conversation, within the character budget.",
     "recall.scopeArm.enabled": "Automatic recall can search the source conversations of its strongest matches. Additional candidates pass access checks and reranking.",
     "metaCognition.enabled": "Ask a task model to reflect on local feedback metrics. The reflection does not change settings.",
     "contradictionDisclosure.enabled": "Show contradictions during recall. Conflicting memories are retained.",

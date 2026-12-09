@@ -49,6 +49,7 @@ from .recall_origins import (
 from .recall_quality import apply_stale_assistant_weighting
 from .scope_arm import find_scope_candidates
 from .adaptive_width import recall_group, select_recall_width
+from .recall_neighbors import find_recall_neighbors
 from .llm_cache import LlmResultCache
 from .semantic_input import prepare_semantic_input
 from .namespaces import (
@@ -1713,6 +1714,24 @@ class Plur1busRuntime:
                 and is_recallable_epistemic(row) and (is_echo is None or not is_echo(row)))
         ]
         rows = rows[:adaptive_limit]
+        if automatic and not use_fallback:
+            def read_neighbor_windows(namespace, session, windows, size):
+                origin = session.replace("'", "''")
+                def format_time(stamp):
+                    return datetime.fromtimestamp(stamp / 1000, tz=timezone.utc).isoformat()
+                time_ranges = " OR ".join(
+                    f"createdAt BETWEEN '{format_time(lower)}' AND '{format_time(upper)}'"
+                    for lower, upper in windows
+                )
+                return search_namespaces(
+                    None, f"{base_legacy_where} AND sessionId = '{origin}' AND ({time_ranges})",
+                    size, only_namespace=namespace,
+                )
+
+            rows.extend(find_recall_neighbors(
+                rows, recall_config.get("neighborExpansion"), self._lexical_executor, read_neighbor_windows,
+                lambda row: lifecycle_allows(row) and self._lexical_scope_allows(row), recall_deadline,
+            ))
         has_capture_time = any(normalize_timestamp(row.get("createdAt")) for row in rows if row.get("content"))
         rendered = []
         has_volatile_state = False
@@ -1735,7 +1754,10 @@ class Plur1busRuntime:
                     reference = f"[memory-id={safe_memory_id(row.get('id'))}]"
                 except ValueError:
                     LOGGER.debug("Recall row has no valid expansion reference")
-            item = " ".join(part for part in (f"- {escape(text)}", validity_label(row), created_at_label(row), reference) if part)
+            context_note = "[adjacent source turn]" if row.get("_neighborExpansion") else ""
+            item = " ".join(part for part in (
+                f"- {escape(text)}", validity_label(row), created_at_label(row), reference, context_note,
+            ) if part)
             rendered.append((row, item))
         memory_items = [item for _, item in rendered]
         display_order = (
