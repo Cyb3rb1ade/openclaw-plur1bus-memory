@@ -470,6 +470,15 @@ const css = `
 .plur1bus-desktop .pb-nav{display:flex;gap:6px;border-bottom:1px solid var(--pb-line);margin-bottom:24px;padding-bottom:10px;flex-wrap:wrap}
 .plur1bus-desktop .pb-nav button{border:0;background:transparent;color:var(--pb-soft);padding:10px 14px}
 .plur1bus-desktop .pb-nav button[aria-pressed=true]{color:var(--foreground);background:var(--muted,#26262e);box-shadow:inset 0 -2px var(--pb-accent)}
+.plur1bus-desktop .pb-overview{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,225px),1fr));gap:16px;margin:18px 0}
+.plur1bus-desktop .pb-overview article,.plur1bus-desktop .pb-flow{border:1px solid var(--pb-line);border-radius:12px;padding:18px}
+.plur1bus-desktop .pb-overview h3{margin:0;color:var(--pb-soft);font-size:13px;font-weight:600}
+.plur1bus-desktop .pb-overview article p{overflow-wrap:anywhere;font-size:17px;font-weight:600}
+.plur1bus-desktop .pb-flow ol{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr));gap:10px;list-style:none;padding:0;margin:0}
+.plur1bus-desktop .pb-flow li{border:0;padding:0}.plur1bus-desktop .pb-flow button{width:100%;height:100%;text-align:left}
+.plur1bus-desktop .pb-feature-status{display:flex;align-items:center;gap:12px;margin:16px 0;color:var(--pb-soft)}
+.plur1bus-desktop .pb-feature-status svg{flex-shrink:0}.plur1bus-desktop .pb-feature-status circle:first-child{stroke:var(--pb-line)}
+.plur1bus-desktop .pb-feature-status circle:last-child{stroke:var(--pb-accent)}
 .plur1bus-desktop .pb-settings{border:0;padding:0}.plur1bus-desktop .pb-settings h2{font-size:20px;margin:0 0 6px}
 .plur1bus-desktop .pb-intro{color:var(--pb-soft);max-width:70ch;font-size:13px;line-height:1.6}
 .plur1bus-desktop .pb-setting-group{border-top:1px solid var(--pb-line);margin-top:24px}
@@ -538,6 +547,19 @@ function JevKeySettings({ settings }) {
       : tr('This profile uses a separately configured credential source.', 'Dieses Profil verwendet eine separat konfigurierte Schlüsselquelle.')));
 }
 
+function FeatureStatus({ settings }) {
+  const switches = settings.filter(setting => typeof setting.value === 'boolean');
+  if (!switches.length) return null;
+  const enabled = switches.filter(setting => setting.value).length;
+  const label = tr("{0} of {1} switches on in this profile", "{0} von {1} Schaltern in diesem Profil aktiv", enabled, switches.length);
+  return h('div', { className: 'pb-feature-status' },
+    h('svg', { width: 40, height: 40, viewBox: '0 0 40 40', 'aria-hidden': true },
+      h('circle', { cx: 20, cy: 20, r: 16, strokeWidth: 4, fill: 'none' }),
+      enabled ? h('circle', { cx: 20, cy: 20, r: 16, pathLength: 100, strokeWidth: 4, fill: 'none',
+        strokeDasharray: `${100 * enabled / switches.length} 100`, transform: 'rotate(-90 20 20)' }) : null),
+    h('span', null, label));
+}
+
 function FeatureSettings({ rest }) {
   const language = locale();
   const request = useRequests(rest);
@@ -595,13 +617,14 @@ function FeatureSettings({ rest }) {
     h('p', { className: 'pb-intro' }, settings?.readOnly
       ? tr("This connection allows read access. To edit settings, open this profile as the backend's launch profile.", "Lesend geöffnet. Hermes bestätigt den Zugriff auf dieses Profil, übermittelt aber keine Identität für Schreibfreigaben. Für Änderungen das Profil als Backend-Startprofil öffnen.")
       : tr("These settings apply to the active profile. Review and confirm changes, then restart the gateway to apply them.", "Diese Einstellungen gelten nur für das aktive Profil. Änderungen werden zuerst zur Prüfung angezeigt und erst nach deiner Bestätigung gespeichert. Zum Aktivieren ist ein Gateway-Neustart nötig.")),
+    h(FeatureStatus, { settings: settings?.settings || [] }),
     h('button', { disabled: busy, onClick: () => { void load(); } }, busy ? tr("Loading…", "Lädt…") : tr("Reload settings", "Werte neu laden")),
     h('label', { className: 'pb-settings-search' }, tr("Search settings", "Einstellungen suchen"),
       h('input', { type: 'search', value: search, placeholder: tr("Name, description or setting ID", "Name, Beschreibung oder Einstellungs-ID"),
         onChange: event => setSearch(event.target.value), 'aria-label': tr("Search settings", "Einstellungen suchen") })),
     notice ? h('p', { role: 'status' }, notice) : null,
     ...visibleGroups.map(group =>
-      h('details', { key: group, className: 'pb-setting-group', open: group === tr("Storage", "Speicherung") }, h('summary', null, group),
+      h('details', { key: group, className: 'pb-setting-group', open: Boolean(normalizedSearch) || group === tr("Storage", "Speicherung") }, h('summary', null, group),
       ...visibleSettings.filter(setting => (setting.group || 'Features') === group).map(setting => h('div', { key: setting.id, className: 'pb-setting-row' },
       h('div', null, h('label', { htmlFor: `pb-${setting.id}` }, setting.label || setting.id),
         h('p', { id: `pb-help-${setting.id}`, className: 'pb-setting-help' }, setting.description || tr("Setting for the active profile.", "Einstellung des aktiven Profils."))),
@@ -818,10 +841,35 @@ function RetrievalSettings({ rest }) {
       job.result?.restartRequired ? h('p', null, tr("Saved. Restart the memory runtime and refresh status.", "Gespeichert. Memory-Laufzeit jetzt neu starten und anschließend den Status aktualisieren.")) : null) : null);
 }
 
+function Overview({ status, openPanel }) {
+  const privateRows = primaryAgentRows(status);
+  const count = privateRows.length === 1 ? privateRows[0].cards : null;
+  const unknown = tr("Unavailable", "Nicht verfügbar");
+  const metrics = [
+    [tr('Private memories', 'Private Erinnerungen'), count === null ? unknown : new Intl.NumberFormat(locale()).format(count)],
+    [tr('Embedding model', 'Embedding-Modell'), status?.embedding?.model || unknown],
+    [tr('Reranking model', 'Reranking-Modell'), status?.reranker?.model || unknown],
+  ];
+  const steps = [
+    ['settings', tr('Capture', 'Erfassen'), tr('Configure automatic storage', 'Automatische Speicherung einstellen')],
+    ['models', tr('Embed & rank', 'Einbetten und gewichten'), tr('Manage models and storage', 'Modelle und Speicher verwalten')],
+    ['memories', tr('Recall', 'Erinnern'), tr('Browse stored memories', 'Gespeicherte Erinnerungen ansehen')],
+    ['workshop', tr('Skill Workshop', 'Skill Workshop'), tr('Review skill proposals', 'Skill-Vorschläge prüfen')],
+  ];
+  return h('section', { 'aria-label': tr('Profile overview', 'Profilübersicht') },
+    h('div', { className: 'pb-overview' }, ...metrics.map(([label, value]) =>
+      h('article', { key: label }, h('h3', null, label), h('p', null, value)))),
+    h('div', { className: 'pb-flow' }, h('h2', null, tr('Memory pipeline', 'Gedächtnis-Pipeline')),
+      h('ol', null, ...steps.map(([panel, label, description]) =>
+        h('li', { key: panel }, h('button', { type: 'button', onClick: () => openPanel(panel) },
+          h('strong', null, label), h('small', null, description)))))));
+}
+
 function Partition({ rest, profile, sdkRest }) {
   useLocale('plur1bus');
-  const [panel, setPanel] = React.useState('settings');
+  const [panel, setPanel] = React.useState('overview');
   const [view, setView] = React.useState({ loading: true, status: null, proposals: [], error: '', workshopError: '' });
+  const [autoRefresh, setAutoRefresh] = React.useState(false);
   const reader = React.useRef(null);
   React.useEffect(() => {
     const current = createScopedReader(rest, scopeKey, setView);
@@ -829,17 +877,27 @@ function Partition({ rest, profile, sdkRest }) {
     void current.load();
     return () => { current.dispose(); reader.current = null; };
   }, [rest]);
+  React.useEffect(() => {
+    if (!autoRefresh || panel !== 'overview' || view.loading) return undefined;
+    const timer = setTimeout(() => { void reader.current?.load(); }, 30_000);
+    return () => clearTimeout(timer);
+  }, [autoRefresh, panel, rest, view.loading]);
   const s = view.status, embedding = s?.embedding || {}, reranker = s?.reranker || {};
   return h('main', { className: 'plur1bus-desktop' },
     h('style', null, css),
     h('header', null, h('div', null, h('h1', null, 'PLUR1BUS'),
       h('p', null, tr("Active Hermes profile: {0}", "Aktives Hermes-Profil: {0}", profile || 'default'))),
-    h('button', { type: 'button', disabled: view.loading, onClick: () => { void reader.current?.load(); } },
-      view.loading ? tr("Loading…", "Wird geladen…") : tr("Refresh", "Aktualisieren"))),
+    h('div', { className: 'pb-actions' },
+      panel === 'overview' ? h('label', { className: 'pb-check' },
+        h('input', { type: 'checkbox', checked: autoRefresh, onChange: event => setAutoRefresh(event.target.checked) }),
+        tr('Auto-refresh (30 s)', 'Automatisch aktualisieren (30 s)')) : null,
+      h('button', { type: 'button', disabled: view.loading, onClick: () => { void reader.current?.load(); } },
+        view.loading ? tr("Loading…", "Wird geladen…") : tr("Refresh", "Aktualisieren")))),
     view.error ? h('p', { role: 'alert', className: 'pb-error' }, view.error) : null,
-    h('nav', { className: 'pb-nav', 'aria-label': 'PLUR1BUS-Bereiche' },
-      ...[['settings', tr("Settings", "Einstellungen")], ['models', tr("Models & Storage", "Modelle & Speicher")], ['memories', tr("Memories", "Erinnerungen")], ['diagnostics', tr("Diagnostics", "Diagnose")]].map(([id, label]) =>
+    h('nav', { className: 'pb-nav', 'aria-label': tr('PLUR1BUS sections', 'PLUR1BUS-Bereiche') },
+      ...[['overview', tr('Overview', 'Übersicht')], ['settings', tr("Settings", "Einstellungen")], ['models', tr("Models & Storage", "Modelle & Speicher")], ['memories', tr("Memories", "Erinnerungen")], ['workshop', 'Skill Workshop'], ['diagnostics', tr("Diagnostics", "Diagnose")]].map(([id, label]) =>
         h('button', { key: id, type: 'button', 'aria-pressed': panel === id, onClick: () => setPanel(id) }, label))),
+    s && panel === 'overview' ? h(Overview, { status: s, openPanel: setPanel }) : null,
     panel === 'diagnostics' ? h(HostCompatibility, { key: scopeKey(), rest: sdkRest }) : null,
     view.loading ? h('p', { role: 'status' }, tr("Reading the active memory partition…", "Aktive Memory-Partition wird gelesen…")) : null,
     s && panel === 'diagnostics' ? h(React.Fragment, null,
@@ -868,7 +926,7 @@ function Partition({ rest, profile, sdkRest }) {
     panel === 'settings' ? h(FeatureSettings, { rest }) : null,
     s && panel === 'memories' ? h(MemoryBrowser, { rest }) : null,
     s && panel === 'memories' ? h(Obsidian, { rest, refresh: () => { void reader.current?.load(); } }) : null,
-    s && panel === 'memories' ? h(Workshop, { rest, proposals: view.proposals, error: view.workshopError, loading: view.loading,
+    s && panel === 'workshop' ? h(Workshop, { rest, proposals: view.proposals, error: view.workshopError, loading: view.loading,
       refresh: () => { void reader.current?.load(); } }) : null,
     h('footer', { 'aria-label': 'PLUR1BUS-Version' }, s?.version ? `PLUR1BUS ${s.version} · Hermes` : tr("PLUR1BUS · Version unavailable", "PLUR1BUS · Version nicht verfügbar")));
 }

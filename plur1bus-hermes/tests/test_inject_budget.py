@@ -12,7 +12,28 @@ from contextlib import ExitStack
 import unittest
 from pathlib import Path
 
-from plur1bus_hermes.inject_budget import apply_global_inject_budget
+from plur1bus_hermes.inject_budget import apply_global_inject_budget, trim_memory_items
+from plur1bus_hermes.recall_origins import chronological_display_order
+
+
+def test_chronological_display_keeps_the_highest_relevance_records_under_both_budgets():
+    rows = [
+        {"scopeKey": "a", "sessionId": "thread", "createdAt": "2026-12-09T15:00:00Z"},
+        {"scopeKey": "a", "sessionId": "thread", "createdAt": "2026-12-09T14:00:00Z"},
+        {"scopeKey": "b", "sessionId": "thread", "createdAt": "2026-12-09T10:00:00Z"},
+        {"scopeKey": "a", "sessionId": "thread", "createdAt": "2026-12-09T09:00:00Z"},
+    ]
+    order = chronological_display_order(rows)
+    assert order == [3, 1, 0, 2]
+    items = ["latest-relevant " + "x" * 30, "older-relevant " + "y" * 30,
+             "foreign-lower " + "z" * 30, "oldest-lower " + "w" * 30]
+    for result in (
+        trim_memory_items(items, 133, order),
+        apply_global_inject_budget(blocks=[{"text": trim_memory_items(items, 0, order),
+            "items": items, "displayOrder": order, "droppable": True}], max_chars=140),
+    ):
+        assert result.splitlines()[:2] == [items[1], items[0]]
+        assert "foreign-lower" not in result and "oldest-lower" not in result
 from plur1bus_hermes.runtime import Plur1busRuntime
 
 

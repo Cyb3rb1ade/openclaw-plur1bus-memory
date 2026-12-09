@@ -213,11 +213,6 @@ class Plur1busDomain:
             return False
         return not (isinstance(value, Mapping) and value.get("enabled") is False)
 
-    def _opt_in_feature_enabled(self, name: str) -> bool:
-        """Return true only for an explicit boolean or ``enabled: true`` setting."""
-        value = self.config.get(name)
-        return value is True or (isinstance(value, Mapping) and value.get("enabled") is True)
-
     @staticmethod
     def _bounded_int(value: Any, default: int, minimum: int, maximum: int) -> int:
         try:
@@ -235,7 +230,7 @@ class Plur1busDomain:
 
     def note_context_compression(self, session_id: str, *, scope_key: str) -> None:
         """Remember one host compression signal in bounded RAM, never on disk."""
-        if not self._opt_in_feature_enabled("conversationReactivationRecall"):
+        if not parity_feature_enabled(self.config, "conversationReactivationRecall"):
             return
         key = self._session_key(session_id)
         if not key:
@@ -1813,7 +1808,7 @@ class Plur1busDomain:
         session_key = self._session_key(session_id)
         now = _now_ms()
         trigger = str(reactivation_trigger or "").strip().lower()
-        crr_enabled = include_reactivation and self._opt_in_feature_enabled("conversationReactivationRecall")
+        crr_enabled = include_reactivation and parity_feature_enabled(self.config, "conversationReactivationRecall")
         if session_key:
             session_key = hashlib.sha256(f"{selector.scope_key}:{session_key}".encode()).hexdigest()
         query = str(reactivation_query or "").strip().lower()
@@ -2385,7 +2380,7 @@ class Plur1busDomain:
             # echo, or diary entry may make the next run look completed.
             return {**dream, "complete": False, "reason": "narrative-unavailable"}
         self._append_jsonl(neo_dir / "dream-diary.jsonl", dream)
-        if self._opt_in_feature_enabled("dreamEcho"):
+        if parity_feature_enabled(self.config, "dreamEcho"):
             # The echo is a short derived summary, not a copy of the diary; it
             # stays in the same physical scope and is read only by the helper.
             self._append_jsonl(neo_dir / "dream-echo.jsonl", {

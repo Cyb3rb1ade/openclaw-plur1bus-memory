@@ -38,8 +38,9 @@ from .epistemic import (
 )
 from .inject_budget import apply_global_inject_budget, trim_memory_items
 from .recall_origins import (
-    VOLATILE_STATE_NOTE, annotate_volatile_state, created_at_label, merge_turn_parts,
-    prefer_whole_rows, recall_text, relative_time_note,
+    CHRONOLOGICAL_SCOPE_NOTE, VOLATILE_STATE_NOTE, annotate_volatile_state,
+    chronological_display_order, created_at_label, merge_turn_parts, prefer_whole_rows,
+    recall_text, relative_time_note,
 )
 from .recall_quality import apply_stale_assistant_weighting
 from .llm_cache import LlmResultCache
@@ -1193,7 +1194,7 @@ class Plur1busRuntime:
         crr = self.config.get("conversationReactivationRecall")
         graph_options = dict(session_options)
         reactivation = None
-        if session_options.get("session_id") and self._domain._opt_in_feature_enabled("conversationReactivationRecall"):
+        if session_options.get("session_id") and parity_feature_enabled(self.config, "conversationReactivationRecall"):
             graph_options["include_reactivation"] = False
             reactivation = self._queue_recall_booster(self._reactivation_executor, rows, table, limit,
                                                        {**session_options, "include_graph_lens": False})
@@ -1658,10 +1659,21 @@ class Plur1busRuntime:
             text, annotated = annotate_volatile_state(recall_text(row, position, full_text), row, now_ms,
                                                      recall_config.get("volatileStateAnnotation"))
             has_volatile_state |= annotated
-            item = " ".join(part for part in (f"- {escape(text)}", validity_label(row), created_at_label(row)) if part)
+            reference = ""
+            if (session_id and row.get("sessionId") == session_id and row.get("_namespace") == self._writer_route.name
+                    and self._lexical_scope_allows(row)):
+                try:
+                    reference = f"[memory-id={safe_memory_id(row.get('id'))}]"
+                except ValueError:
+                    LOGGER.debug("Recall row has no valid expansion reference")
+            item = " ".join(part for part in (f"- {escape(text)}", validity_label(row), created_at_label(row), reference) if part)
             rendered.append((row, item))
         memory_items = [item for _, item in rendered]
-        recalled = trim_memory_items(memory_items, recall_config.get("memoriesMaxChars", 12_000))
+        display_order = (
+            chronological_display_order([row for row, _ in rendered])
+            if automatic and recall_config.get("chronologicalGrouping", True) is True else None
+        )
+        recalled = trim_memory_items(memory_items, recall_config.get("memoriesMaxChars", 12_000), display_order)
         overlay = self._domain.recall_overlay(semantic_query, rows, acl_bindings=self.scope_binding.as_dict())
         contradiction = self._domain.contradiction_context(rows, acl_bindings=self.scope_binding.as_dict())
         overlay = "\n\n".join(block for block in (contradiction, overlay) if block)
@@ -1691,13 +1703,16 @@ class Plur1busRuntime:
         output = apply_global_inject_budget(
             blocks=[
                 {"name": "relative-time", "text": relative_time_note() if recalled and has_capture_time else "", "droppable": True},
+                {"name": "chronological-scope", "text": CHRONOLOGICAL_SCOPE_NOTE
+                 if recalled and display_order is not None and display_order != list(range(len(rendered))) else "", "droppable": True},
                 {"name": "volatile-state", "text": VOLATILE_STATE_NOTE if recalled and has_volatile_state else "", "droppable": True},
                 {"name": "retrieval", "text": (
                     '<memory-retrieval retrieval="keyword-recent-fallback">'
                     'The query embedding was unavailable. These are keyword or recent matches.'
                     '</memory-retrieval>' if use_fallback and recalled else ""
                 ), "droppable": False},
-                {"name": "memories", "text": recalled, "items": memory_items, "droppable": True},
+                {"name": "memories", "text": recalled, "items": memory_items, "droppable": True,
+                 "displayOrder": display_order},
                 {"name": "overlay", "text": overlay, "droppable": True},
                 {"name": "explanation", "text": explanation, "droppable": True},
                 {"name": "cognitive", "text": cognitive_blocks, "droppable": True},
@@ -1781,6 +1796,78 @@ class Plur1busRuntime:
             ("scope", self.scope_binding.scope_type), ("agentId", self.agent_id),
             ("workspaceIdentity", self.scope_binding.workspace), ("ownerUserId", self.scope_binding.user),
         ))
+
+    def expand_memory(self, memory_id: str, *, session_id: str, offset: int = 0,
+                      max_chars: int = 8_000, mode: str = "full") -> dict[str, Any] | None:
+        """Expand active text in the current conversation and writable namespace."""
+        card_id = safe_memory_id(memory_id)
+        if not session_id:
+            return None
+        if type(offset) is not int or not 0 <= offset <= 100_000:
+            raise ValueError("offset must be an integer from 0 to 100000")
+        if type(max_chars) is not int or not 500 <= max_chars <= 8_000:
+            raise ValueError("maxChars must be an integer from 500 to 8000")
+        if mode not in ("full", "neighbors") or mode == "neighbors" and offset:
+            raise ValueError("mode must be full or neighbors; only full supports an offset")
+        if not (self._writer_route.path / "memories.lance").is_dir():
+            return None
+        table, _ = self._table(create=False)
+        if table is None:
+            return None
+        where = scope_where_clause(self.scope_binding, include_legacy_private=False)
+        now = int(time.time() * 1000)
+
+        def eligible(row):
+            return (row.get("sessionId") == session_id and row.get("status") == "active"
+                    and is_entry_live(row, now) and is_recallable_epistemic(row) and self._lexical_scope_allows(row))
+
+        origin = session_id.replace("'", "''")
+        where = f"{where} AND status = 'active' AND sessionId = '{origin}'"
+        rows = table.search().where(f"id = '{card_id}' AND {where}").limit(2).to_list()
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        if not eligible(row):
+            return None
+        if mode == "neighbors":
+            stamp = normalize_timestamp(row.get("createdAt"))
+            if not stamp or row.get("sourceRole") not in {"user", "assistant"}:
+                return {"id": card_id, "neighbors": [], "note": "The selected memory has no usable capture time or message role."}
+            try:
+                center = datetime.fromtimestamp(stamp / 1000, tz=timezone.utc)
+                lower = (center - timedelta(days=3)).isoformat()
+                upper = (center + timedelta(days=3)).isoformat()
+            except (OSError, OverflowError, ValueError):
+                return {"id": card_id, "neighbors": [], "note": "The selected memory has an unsupported capture time."}
+            window = table.search().where(
+                f"{where} AND createdAt BETWEEN '{lower}' AND '{upper}' "
+                f"AND sourceRole IN ('user', 'assistant') AND id != '{card_id}'"
+            ).limit(257).to_list()
+            if len(window) > 256:
+                return {"id": card_id, "neighbors": [], "note": "The bounded conversation window could not identify the nearest records."}
+            anchor = (stamp, card_id)
+            visible = []
+            for other in window:
+                if not eligible(other) or other.get("chunkGroupId"):
+                    continue
+                try:
+                    other_id = safe_memory_id(other.get("id"))
+                except ValueError:
+                    continue
+                other_time = normalize_timestamp(other.get("createdAt"))
+                if other_time:
+                    visible.append(((other_time, other_id), other))
+            visible.sort(key=lambda result: result[0])
+            nearest = [other for key, other in visible if key < anchor][-2:] + [
+                other for key, other in visible if key > anchor][:2]
+            return {"id": card_id, "neighbors": [
+                {"id": other["id"], "text": other["content"][:max_chars // 4],
+                 "role": other["sourceRole"]} for other in nearest
+            ]}
+        content = row["content"]
+        end = min(len(content), offset + max_chars)
+        return {"id": card_id, "text": content[offset:end], "offset": min(offset, len(content)),
+                "nextOffset": end if end < len(content) else None}
 
     @staticmethod
     def _search_recall_rows(table: Any, vector: list[float] | None, where_clause: str,

@@ -32,7 +32,7 @@ class CognitiveOptInTests(unittest.TestCase):
         ]
         return domain, calls
 
-    def test_lens_is_on_but_crr_is_off_without_explicit_opt_in(self):
+    def test_default_reactivation_still_requires_a_trigger(self):
         domain, calls = self._domain()
         result = domain.boost_recall(
             [{"id": "base", "agentId": "main", "content": "base"}],
@@ -93,7 +93,7 @@ class CognitiveOptInTests(unittest.TestCase):
         self.assertEqual(calls.count("crr"), 2)
 
     def test_compression_respects_opt_out_and_bounds_ram_only_state(self):
-        domain, _calls = self._domain()
+        domain, _calls = self._domain({"conversationReactivationRecall": {"enabled": False}})
         domain.note_context_compression("s", scope_key="owner")
         self.assertFalse(domain._reactivation_sessions)
         domain.config["conversationReactivationRecall"] = {"enabled": True}

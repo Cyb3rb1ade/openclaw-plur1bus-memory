@@ -20,12 +20,13 @@ BOOLEANS = {
     "gc.enabled": True, "obsidianBridge.watch": False, "obsidianBridge.autoApplyLowRisk": False,
     "skillWorkshop.enabled": True,
     "schicht15.enabled": True, "semanticLens.enabled": True,
-    "conversationReactivationRecall.enabled": False, "dreamEcho.enabled": False,
+    "conversationReactivationRecall.enabled": True, "dreamEcho.enabled": True,
     "personaVoice.enabled": True, "continuityEngine.enabled": True,
     "memoryDynamics.flashbulbEncoding": False,
     "emotion.t3.enabled": False, "recall.queryRefinement.enabled": True,
     "metaCognition.enabled": False, "contradictionDisclosure.enabled": True,
     "dreaming.narrative.diaryFromUserChats": False,
+    "recall.chronologicalGrouping": True,
 }
 LABELS = {
     "dreaming.narrative.diaryFromUserChats": "Light-Träume aus Nutzer-Chats im Traumtagebuch",
@@ -42,6 +43,7 @@ LABELS = {
     "dailyConsolidation.decayMode": "Konsolidierung: Verfallsberechnung",
     "emotion.temperament": "Temperament",
     "recall.lexicalArm.mode": "Volltextsuche im Auto-Recall",
+    "recall.chronologicalGrouping": "Erinnerungen chronologisch anzeigen",
 }
 ENUMS = {
     "dailyConsolidation.decayMode": ("batch", "rows"),
@@ -61,7 +63,7 @@ HELP = {
     "gc.enabled": "Die konfigurierte Speicherbereinigung aktivieren. Ein globales Kartenlimit lässt sich in dieser Hermes-Version noch nicht über die Oberfläche festlegen.",
     "obsidianBridge.watch": "Änderungen im konfigurierten Obsidian-Workspace beobachten. Ohne eingerichteten Workspace gibt es nichts zu synchronisieren.",
     "obsidianBridge.autoApplyLowRisk": "Nur beim aktivierten Obsidian-Watch: kurze, risikoarme Notizen automatisch als unbestätigte Erinnerungen im privaten Profil speichern. Gemeinsame Speicher und KNOWLEDGE.md bleiben unangetastet.",
-    "skillWorkshop.enabled": "Wiederkehrende Abläufe als Skill-Vorschläge aufbereiten. Prüfen und Veröffentlichen erfolgt im Bereich Erinnerungen.",
+    "skillWorkshop.enabled": "Wiederkehrende Abläufe als Skill-Vorschläge aufbereiten. Vorschläge lassen sich im Skill Workshop prüfen und veröffentlichen.",
     "schicht15.enabled": "Zusätzliche kognitive Verarbeitung aktivieren. Verfügbarkeit und LLM-Nutzung hängen von den eingerichteten Funktionen ab.",
     "semanticLens.enabled": "Vorbereitete semantische Verbindungen als Ergänzung zum normalen Recall nutzen. Ersetzt weder die Suche noch ihren Trefferbestand.",
     "conversationReactivationRecall.enabled": "Nach Gesprächspausen passende Erinnerungen und offene Themen ergänzen, damit der Wiedereinstieg leichter fällt.",
@@ -73,6 +75,7 @@ HELP = {
     "emotion.temperament": "Bestimmt, wie stark dieser Agent reagiert und wie lange die Stimmung anhält. Ohne eigenes Preset gilt die gespeicherte Einstellung des Agenten oder Ausgewogen.",
     "recall.queryRefinement.enabled": "Bei schwachen ersten Suchtreffern eine verfeinerte Anfrage versuchen. Kann zusätzliche Embedding-Arbeit auslösen.",
     "recall.lexicalArm.mode": "Ergänzt die automatische Suche um Treffer zu Kennungen und Namen. Im Testlauf fließen die Volltexttreffer nur in die Diagnose ein. Die Funktion greift, sobald der Volltextindex verfügbar ist.",
+    "recall.chronologicalGrouping": "Wählt zuerst nach Relevanz aus. Zeigt die ausgewählten Erinnerungen innerhalb derselben Quellunterhaltung von alt nach neu an.",
     "metaCognition.enabled": "Lokale Feedback-Metriken mit einem LLM reflektieren. Die Reflexion ändert keine Einstellungen automatisch und kann Tokens verbrauchen.",
     "contradictionDisclosure.enabled": "Erkannte Widersprüche beim Erinnern sichtbar machen. Gegensätzliche Aussagen werden dadurch nicht automatisch gelöscht.",
     "capture.mode": "Ganz speichert Volltext, geteilt Segmente, beides beide Varianten. Automatisch lässt Jev entscheiden und sendet den Text an api.typesafe.ai. Ohne TYPESAFE_API_KEY bleibt es bei beides. Gilt für neue Captures.",
@@ -100,6 +103,7 @@ EN_LABELS = {
     "emotion.temperament": "Temperament",
     "recall.candidateTopK": "Search candidates before ranking", "recall.maxPromptMemories": "Memories in the prompt",
     "recall.lexicalArm.mode": "Full-text search in automatic recall",
+    "recall.chronologicalGrouping": "Show memories chronologically",
 }
 EN_HELP = {
     "dreaming.narrative.diaryFromUserChats": "Light dreams may write a diary in the isolated user workspace. Group chats and REM dreams are excluded.",
@@ -111,7 +115,7 @@ EN_HELP = {
     "gc.enabled": "Run the configured memory cleanup. A global card limit is not editable here.",
     "obsidianBridge.watch": "Watch changes in the configured Obsidian workspace.",
     "obsidianBridge.autoApplyLowRisk": "With Obsidian watching enabled, save short low-risk notes as unverified private memories.",
-    "skillWorkshop.enabled": "Turn recurring workflows into skill proposals. Review and publish proposals under Memories.",
+    "skillWorkshop.enabled": "Turn recurring workflows into skill proposals. Review and publish proposals in the Skill Workshop.",
     "schicht15.enabled": "Enable additional cognitive processing for the configured features and models.",
     "semanticLens.enabled": "Supplement normal recall with prepared semantic connections.",
     "conversationReactivationRecall.enabled": "Surface relevant memories and open topics when a conversation resumes.",
@@ -123,6 +127,7 @@ EN_HELP = {
     "emotion.temperament": "Controls how strongly this agent reacts and how long the mood lasts. Without an override, the agent uses its saved preset or Balanced.",
     "recall.queryRefinement.enabled": "Try a refined query when the initial search has weak results. This may run another embedding request.",
     "recall.lexicalArm.mode": "Find matching names and identifiers during automatic recall. In shadow mode, full-text matches are used only for diagnostics. Full-text search starts once the index is available.",
+    "recall.chronologicalGrouping": "Select by relevance first. Show the selected memories from oldest to newest within the same source conversation.",
     "metaCognition.enabled": "Ask a task model to reflect on local feedback metrics. The reflection does not change settings.",
     "contradictionDisclosure.enabled": "Show contradictions during recall. Conflicting memories are retained.",
     "capture.mode": "Save full text, segments, or both. Automatic (Jev) sends eligible new capture text to api.typesafe.ai and falls back to both without a key.",

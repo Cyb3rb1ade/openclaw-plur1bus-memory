@@ -140,11 +140,11 @@ def test_default_parity_uses_effective_profile_config_without_writing(tmp_path):
 
     default = settings("default")
     aligned = {"merging.enabled", "gc.enabled", "schicht15.enabled", "skillWorkshop.enabled",
-               "semanticLens.enabled", "personaVoice.enabled"}
+               "semanticLens.enabled", "personaVoice.enabled", "conversationReactivationRecall.enabled",
+               "dreamEcho.enabled"}
     assert all(default[key] is True for key in aligned)
     assert default["capture.mode"] == "beides"
     assert default["obsidianBridge.autoApplyLowRisk"] is False
-    assert default["conversationReactivationRecall.enabled"] is False
     coder = settings("coder")
     assert coder["gc.enabled"] is False and coder["semanticLens.enabled"] is False
     assert coder["capture.mode"] == "ganz"

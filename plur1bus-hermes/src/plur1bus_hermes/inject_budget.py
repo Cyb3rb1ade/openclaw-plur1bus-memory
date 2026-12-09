@@ -14,13 +14,16 @@ _TRIM_MARGIN = 8
 TRUNCATION_MARKER = "\n<!-- memory context truncated -->"
 
 
-def trim_memory_items(items: list[str], max_chars: object) -> str:
-    """Keep only complete native memory records; never split text or markup."""
+def trim_memory_items(items: list[str], max_chars: object, display_order: list[int] | None = None) -> str:
+    """Keep the highest-ranked complete records, then apply their display order."""
+    def render(kept: list[str]) -> str:
+        if display_order is None:
+            return "\n".join(kept)
+        return "\n".join(kept[index] for index in display_order if index < len(kept))
+
     text = "\n".join(items)
-    if type(max_chars) not in (int, float) or not 0 < max_chars < float("inf"):
-        return text
-    if len(text) <= max_chars:
-        return text
+    if type(max_chars) not in (int, float) or not 0 < max_chars < float("inf") or len(text) <= max_chars:
+        return render(items)
     kept = []
     size = len(TRUNCATION_MARKER)
     for item in items:
@@ -29,7 +32,7 @@ def trim_memory_items(items: list[str], max_chars: object) -> str:
             break
         kept.append(item)
         size += needed
-    return "\n".join(kept) + TRUNCATION_MARKER if kept else ""
+    return render(kept) + TRUNCATION_MARKER if kept else ""
 
 
 def apply_global_inject_budget(
@@ -48,6 +51,7 @@ def apply_global_inject_budget(
             "text": str((block or {}).get("text") or ""),
             "droppable": (block or {}).get("droppable") is True,
             "items": (block or {}).get("items"),
+            "displayOrder": (block or {}).get("displayOrder"),
         }
         for block in (blocks or [])
     ]
@@ -75,7 +79,7 @@ def apply_global_inject_budget(
         # Native memories carry complete record boundaries. Structured overlays
         # have no safe partial boundary, so drop the whole block on overflow.
         if isinstance(block["items"], list):
-            trimmed = trim_memory_items(block["items"], allowed)
+            trimmed = trim_memory_items(block["items"], allowed, block["displayOrder"])
         elif "<" in block["text"]:
             trimmed = ""
         else:

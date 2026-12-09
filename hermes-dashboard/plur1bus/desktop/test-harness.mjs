@@ -20,7 +20,7 @@ const react = new vm.SyntheticModule(['default'], function () {
 });
 // Execute the actual distributed ESM, with only its documented host imports injected.
 const source = await readFile(new URL('./plugin.js', import.meta.url), 'utf8');
-const plugin = new vm.SourceTextModule(source + '\nexport { FeatureSettings, Partition, HealthWatch, RetrievalSettings, writeFeatureSetting };');
+const plugin = new vm.SourceTextModule(source + '\nexport { FeatureSettings, FeatureStatus, Overview, Partition, HealthWatch, RetrievalSettings, writeFeatureSetting };');
 await plugin.link(name => {
   if (name === 'react') return react;
   if (name === '@hermes/plugin-sdk') return sdk;
@@ -80,6 +80,14 @@ assert.equal(primaryAgentRows(counts)[0].cards, 0, 'a measured zero is preserved
 assert.equal(primaryAgentRows({ ...counts, cards: { byPrimaryAgent: [{ id: 'alpha', cards: null }] } })[0].cards, null);
 assert.equal(primaryAgentRows({ ...counts, scopeType: 'chat' }).length, 0, 'shared rows are not private agent cards');
 assert.equal(primaryAgentRows({ ...counts, cards: undefined }).length, 0, 'legacy status does not invent counts');
+const visited = [];
+const overview = plugin.namespace.Overview({ status: counts, openPanel: panel => visited.push(panel) });
+assert.match(plainText(overview), /Private memories\s+0\s+Embedding model\s+Unavailable/);
+assert.doesNotMatch(plainText(overview), /88|beta/);
+for (const button of elements(overview, 'button')) button[1].onClick();
+assert.deepEqual(visited, ['settings', 'models', 'memories', 'workshop']);
+const switchStatus = plugin.namespace.FeatureStatus({ settings: [{ value: true }, { value: false }, { value: 'on' }] });
+assert.match(plainText(switchStatus), /1 of 2 switches on in this profile/);
 const healthUnknown = plugin.namespace.HealthWatch({ status: {} });
 assert.match(plainText(healthUnknown), /Status unknown/);
 const healthFailure = plugin.namespace.HealthWatch({ status: { health: { status: 'degraded', windowHours: 24,

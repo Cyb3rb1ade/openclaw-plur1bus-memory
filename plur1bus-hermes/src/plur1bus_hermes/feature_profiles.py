@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Any
 
 
-PARITY_DEFAULT_FEATURES = ("merging", "gc", "schicht15", "skillWorkshop", "semanticLens", "personaVoice")
+PARITY_DEFAULT_FEATURES = ("merging", "gc", "schicht15", "skillWorkshop", "semanticLens", "personaVoice",
+                           "conversationReactivationRecall", "dreamEcho")
 
 
 def parity_feature_enabled(config: Mapping[str, Any], name: str) -> bool:

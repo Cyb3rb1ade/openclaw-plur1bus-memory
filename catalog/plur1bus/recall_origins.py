@@ -178,6 +178,28 @@ def relative_time_note() -> str:
     return _RELATIVE_TIME_NOTE
 
 
+CHRONOLOGICAL_SCOPE_NOTE = (
+    "CHRONOLOGICAL SCOPE ORDER: Within each known source conversation, records are "
+    "listed from older to newer for readability. Position and date alone are not evidence "
+    "that a claim replaces an earlier one."
+)
+
+
+def chronological_display_order(rows: list[dict]) -> list[int]:
+    """Keep scope groups in relevance order and display dated members by capture time."""
+    groups = {}
+    for rank, row in enumerate(rows):
+        session = row.get("sessionId")
+        observed = normalize_timestamp(row.get("createdAt"))
+        # A standalone bucket keeps missing provenance and unknown time in
+        # relevance order. Namespaces and scope keys are part of the grouping.
+        key = (row.get("_namespace"), row.get("scopeKey"), row.get("chatScope"), session) if (
+            observed and isinstance(session, str) and session and row.get("scopeKey")
+        ) else (rank,)
+        groups.setdefault(key, []).append((observed, rank))
+    return [rank for bucket in groups.values() for _, rank in sorted(bucket)]
+
+
 def recall_text(row, position, full_text=False):
     """Top three hits stay complete; every shortened lower hit is labeled."""
     text = str(row.get("content") or "")
