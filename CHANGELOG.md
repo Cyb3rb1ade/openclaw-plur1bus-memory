@@ -7,6 +7,25 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.25.4] — 2026-12-09
+
+### Korrigiert
+
+- **Neo-Capture nach doppelter Registrierung nicht mehr geschlossen** (`lib/neo-worker-runtime.js`, `engine/create-engine.js`).
+  - Symptom: Seit 7.25.1 meldete jeder Gateway-Start „plur1bus-neo: worker warm-up skipped“, und jeder Neo-Capture schlug mit „Neo worker runtime is closed“ fehl. Der Neo-Kandidatenindex wurde nicht mehr beschrieben.
+  - Ursache: Der Host lädt das Plugin beim Start aus zwei getrennten Modulkopien und baut die erste Registrierung erst ab, nachdem die zweite registriert ist. Die Lease-Zählung des gemeinsamen Neo-Workers war modulweit. Die abgebaute Kopie hielt sich deshalb für die letzte Halterin und schloss die Runtime, die die andere noch nutzte.
+  - Fix: Der Lease-Zähler liegt jetzt prozessweit, und `release()` schließt erst bei Zähler 0. Eine Engine, deren Runtime von außen geschlossen wurde, holt sich beim nächsten Neo-Capture oder Warm-up eine neue und warnt einmal. Eine freigegebene Lease heilt nie.
+  - Nachholen: Turns, die der Host noch im Sitzungsverlauf hat, holt der erste erfolgreiche Capture nach.
+
+### Sicherheit
+
+- **Control-UI gehärtet** (`lib/setup/control-ui-write.js`, `lib/setup/control-ui-plugin-runtime.js`, `lib/dashboard-settings.js`, `lib/setup/control-ui/client-script.js`, `lib/setup/control-ui/views.js`, `adapter/openclaw/register-commands.js`, `dist/control-ui/jev-key/*`).
+  - Reranker-URL: `reranker.set` lehnt eine `baseUrl` bei allen Presets ab. Eine eigene URL gibt es nur mit Provider `remote`, nur über den Admin-RPC (`operator.admin`) und nur per https. Gespeicherte Schlüsselfelder werden bei neuer URL oder neuem Provider nicht mitgenommen. Bisher konnte ein `operator.write`-Client Reranker-Schlüssel und Erinnerungstexte an einen fremden Host leiten.
+  - Formularpfad (HTTP): Er führt `reembedding.*`, geschützte Schalter und `remote` nicht mehr aus, das geht nur noch über `plur1bus.control.adminAction`. Ein GET ändert nichts mehr (405). Aktionen laufen per POST mit Origin- bzw. Sec-Fetch-Site-Prüfung, auch hinter einem Proxy mit `X-Forwarded-Host`.
+  - Geschützte Schalter: 23 sicherheitsrelevante Schalter verlangen den Admin-RPC, darunter `recall.contextWeighting.*`, `namespaces.crossNamespaceRecall`, Obsidian-Freigaben, `skillMiner.autoApply`, `reminders.deliveryMode`, `runtime.embeddingCacheScope` und die GC-Grenzen.
+  - Audit: Jede erfolgreiche Dashboard-Schreibaktion bekommt einen Eintrag ohne Schlüsselwerte.
+  - Weiter mit `operator.write` nutzbar: Feature-Schalter, Modellwahl, Decision-Modell und Reminder-Einstellungen.
+
 ## [7.25.3] — 2026-12-09
 
 ### Korrigiert
