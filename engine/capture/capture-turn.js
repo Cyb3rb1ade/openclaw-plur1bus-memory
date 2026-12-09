@@ -302,8 +302,10 @@ export function createTurnCapture(ctx) {
   // 7.26.0: ab der Stufe "accurate" waehlt die Stufe den Modus "automatisch", wenn
   // der Schluessel nicht ausdruecklich gesetzt ist und das Decision-Modell
   // verfuegbar ist (Schluessel da, globale Wahl nicht "parser"/"local").
-  // Ohne Stufe bleibt es beim bisherigen Verhalten.
-  const jevChunkDecider = (cfg?.captureChunkingMode === "automatisch" || (experienceGate?.active() && decisionModelAllowsJev(cfg)))
+  // Ohne Stufe bleibt es beim bisherigen Verhalten. Der Entscheider wird auch ohne
+  // Stufe gebaut (billig, kein Netz bis zum Aufruf), damit ein Wechsel von Ungewaehlt
+  // auf eine Stufe sofort greift; ob er genutzt wird, entscheidet chunkModeAuto je Turn.
+  const jevChunkDecider = (cfg?.captureChunkingMode === "automatisch" || (experienceGate && decisionModelAllowsJev(cfg)))
     ? createJevChunkDecider({
       apiKey: resolveJevApiKey(jevChunkCfg, process.env),
       model: jevChunkCfg.model,

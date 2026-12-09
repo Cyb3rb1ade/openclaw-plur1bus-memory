@@ -32,7 +32,7 @@ const MULTI = [
 const msg = (content, role = "user") => ({ role, content });
 const messages = [msg(TURNS[0]), msg(TURNS[1], "assistant"), msg(OVERSIZE), msg(MULTI), msg(TURNS[2]), msg(TURNS[3], "assistant")];
 
-async function captureUnder(raw, extraCfg = {}) {
+async function captureUnder(raw, extraCfg = {}, hooks = {}) {
   const neoRoot = makeTempDir("xp-capture-neo-");
   const baseDbPath = makeTempDir("xp-capture-db-");
   const counts = { llm: 0, summarize: 0, jev: 0, neo: 0, stored: 0, episodes: 0 };
@@ -42,6 +42,7 @@ async function captureUnder(raw, extraCfg = {}) {
     return { ok: true, status: 200, json: async () => ({ answers: { structure: { choice: "independent", confidence: 1 } } }) };
   };
   const cfg = { captureMaxChars: 700, captureChunkingMode: "automatisch", captureChunkingJev: { apiKey: "jev-test-key" }, ...extraCfg };
+  const gate = raw ? createExperienceGate({ cfg, readRaw: () => raw }) : null;
   const rows = [];
   const db = {
     search: async () => [],
@@ -91,8 +92,9 @@ async function captureUnder(raw, extraCfg = {}) {
       dreamEchoLlmCfg: route,
       personaVoiceLlmCfg: route,
       episodeExtractionLlmCfg: route,
-      experienceGate: raw ? createExperienceGate({ cfg, readRaw: () => raw }) : null,
+      experienceGate: gate,
     });
+    hooks.beforeCapture?.({ raw, gate });
     await handler(
       { success: true, runId: "r-xp", sessionKey: SESSION, messages },
       { agentId: "main", sessionKey: SESSION, senderId: "42", workspaceDir: makeTempDir("xp-capture-ws-") },
@@ -133,6 +135,19 @@ describe("agent_end capture under an experience level", () => {
     assert.ok(aware.counts.episodes >= 1, "episodes are extracted inline without the LLM");
     assert.ok(aware.counts.stored > 0, "capture itself is untouched");
     assert.ok(plain.counts.stored > 0);
+  });
+
+  it("a switch from unchosen to accurate enables the decision-model chunking without a restart", async () => {
+    const raw = {};
+    const result = await captureUnder(raw, { captureChunkingMode: undefined }, {
+      beforeCapture({ gate }) {
+        raw.experience = { level: "accurate" };
+        gate.invalidate();
+      },
+    });
+    assert.ok(result.counts.jev >= 1, "the decider built under an unchosen level is used after the switch");
+    const stayed = await captureUnder({}, { captureChunkingMode: undefined });
+    assert.equal(stayed.counts.jev, 0, "without a level and without the mode nothing changes");
   });
 
   it("accurate: still no LLM post-turn work, the decision model may chunk", async () => {
