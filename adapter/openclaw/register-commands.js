@@ -68,6 +68,7 @@ import { agentContextFromCommand } from "./turn-principal.js";
 import { livePluginConfig } from "../../engine/config/live-config.js";
 import { createExperienceMutator } from "../../lib/setup/experience-levels.js";
 import { isHumanTurn } from "../../lib/command-origin.js";
+import { applyExperienceOverlay } from "../../lib/setup/experience-overlay.js";
 import {
   LEVEL_BUTTON_NAMESPACE, parseLevelArgs, parseLevelButtonPayload, renderLevelOverview, renderLevelPreview,
   resolveLevelTarget, storedLevel, describeLevelScope, featureLevelNote, levelButtonChannelData,
@@ -194,7 +195,7 @@ export function registerChatCommands(ctx) {
 
   // 7.26.0: PLUR1BUS-Erlebnis. Roh-Config zur Laufzeit (nicht die beim Start
   // abgeleitete), damit Anzeige und Vorschau den letzten Wechsel sehen.
-  const levelRawConfig = () => livePluginConfig(host) ?? cfg;
+  const levelRawConfig = () => applyExperienceOverlay(livePluginConfig(host), cfg) ?? cfg;
   const levelEffectiveConfig = (raw) => {
     try {
       return resolveEffectiveConfig(raw);
@@ -389,6 +390,7 @@ export function registerChatCommands(ctx) {
           host.logger.warn("memory-lancedb-namespaced: experience level audit entry could not be written");
         }
       },
+      readHost: () => livePluginConfig(host),
       onWritten: () => experienceGate?.invalidate?.(),
     });
     return levelMutator;
@@ -708,7 +710,7 @@ export function registerChatCommands(ctx) {
   }
   // 7.26.0: the plugin's raw config as the host holds it now. The experience
   // card reads it (not the construction config, which never sees a level change).
-  const liveExperienceRaw = () => livePluginConfig(host) ?? (api.pluginConfig && typeof api.pluginConfig === "object" ? api.pluginConfig : null);
+  const liveExperienceRaw = () => applyExperienceOverlay(livePluginConfig(host), api.pluginConfig && typeof api.pluginConfig === "object" ? api.pluginConfig : null) ?? (api.pluginConfig && typeof api.pluginConfig === "object" ? api.pluginConfig : null);
   // 7.20.1: a saved compaction model the host has not yet reloaded stays visible.
   const pendingCompactionModels = createPendingCompactionModels();
   const controlUiWriteSurface = controlUiWriteMode === "off" ? null : (() => {
@@ -730,6 +732,7 @@ export function registerChatCommands(ctx) {
       api,
       validate: resolveEffectiveConfig,
       guarded: GUARDED_SETTING_IDS,
+      readHost: () => livePluginConfig(host),
       onWritten: () => experienceGate?.invalidate?.(),
     });
     const experienceScopes = () => experienceScopeIds(liveExperienceRaw(), host.runtime?.config?.current?.() ?? api.config ?? {});

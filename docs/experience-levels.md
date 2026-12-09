@@ -61,3 +61,7 @@ Bestehende Installationen werden nicht umgestellt. Ohne `experience.level` in de
 ## Standardwerte
 
 Komplett entspricht den Manifest-Standardwerten (`tests/experience-defaults-parity.test.js`). Zwei Ausnahmen sind benannt: Ohne konfigurierten Vault bleiben Bridge und Reviews aus, und die Stufe begrenzt `schicht15.maxPromotionsPerRun` auf 8, wo das Manifest 0 (unbegrenzt) hat. Seit 7.26.0 zeigt das Dashboard für zehn nicht gesetzte Schalter den Wert, den die Laufzeit tatsächlich rechnet: `recall.contextWeighting.enabled`, `recall.scopeDisambiguation.enabled`, `recall.qualityWeighting.enabled`, `recall.volatileStateAnnotation.enabled`, `recall.expandTool.enabled`, `neo.recall.global.enabled` und `neo.recall.maxReflections` (4) stehen jetzt auf „an“ bzw. 4, `embedding.cleanText.stripSpeaker` auf „aus“, `captureMaxChars` auf 15000 und `reranker.fallbackProvider` auf `disabled`.
+
+## Sofortige Wirkung nach einem Wechsel
+
+Ein Wechsel schreibt `openclaw.json` mit `afterWrite.mode = "none"`. Der Gateway löst dann keinen Reload aus und aktualisiert auch `runtime.config.current()` nicht. Damit die Stufe trotzdem beim nächsten Turn gilt, legt der Mutator den geschriebenen Block in einem prozessweiten Overlay ab (`lib/setup/experience-overlay.js`, Prozess-Singleton, damit auch eine zweite Modulkopie des Plugins es sieht). Jede Gate-Instanz bevorzugt das Overlay, solange der Host noch den Wert von vor dem Schreiben liefert. Liefert er etwas anderes (Reload oder Änderung von außen), gewinnt der Host und das Overlay entfällt.

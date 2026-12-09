@@ -9,6 +9,7 @@ import { join } from "node:path";
 import plugin from "../index.js";
 import { CHAT_KEY_ENV_NAMES } from "../lib/setup/experience-onboarding.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
+import { resetExperienceOverlay } from "../lib/setup/experience-overlay.js";
 
 const PLUGIN_ID = "memory-lancedb-namespaced";
 const routingCapability = Object.freeze({
@@ -29,6 +30,7 @@ function clearChatKeys(t) {
 }
 
 function harness(t, pluginConfig = {}) {
+  resetExperienceOverlay(); // process-wide overlay: every harness starts from a fresh host
   clearChatKeys(t);
   const baseDbPath = makeTempDir("xp-start-db-");
   const home = makeTempDir("xp-start-home-");

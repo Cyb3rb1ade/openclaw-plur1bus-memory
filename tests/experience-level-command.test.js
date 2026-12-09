@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
+import { resetExperienceOverlay } from "../lib/setup/experience-overlay.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 import { bindHostPaths, resetHostPaths } from "../lib/host-paths.js";
 import {
@@ -100,6 +101,7 @@ const routingCapability = Object.freeze({
 });
 
 async function setup(t, { security, extraConfig = {} } = {}) {
+  resetExperienceOverlay(); // the overlay is process-wide; every test starts from a fresh host
   const baseDbPath = makeTempDir("level-cmd-db-");
   const workspaceDir = makeTempDir("level-cmd-ws-");
   t.after(() => {
