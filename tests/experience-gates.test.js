@@ -1,0 +1,197 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import { SCENARIOS } from "./fixtures/golden-prefix/scenarios.js";
+import { runScenario } from "./helpers/golden-prefix-driver.js";
+
+const basic = SCENARIOS.find((s) => s.name === "recall-basic");
+
+function countingReranker() {
+  const calls = [];
+  return {
+    calls,
+    reranker: {
+      async rerank(query, docs) {
+        calls.push(docs.length);
+        return docs.map((_, index) => ({ index, score: 1 - index / 10 }));
+      },
+      docCharLimit: () => 0,
+    },
+  };
+}
+
+async function rerankCalls(config) {
+  const probe = countingReranker();
+  await runScenario({ ...basic, config: { reranker: { enabled: true, provider: "cohere" }, ...config } }, { internals: { reranker: probe.reranker } });
+  return probe.calls.length;
+}
+
+test("recall: without an experience block the reranker runs as before", async () => {
+  assert.ok(await rerankCalls({}) >= 1);
+});
+
+test("recall: leicht skips the reranker call, genau and komplett keep it", async () => {
+  assert.equal(await rerankCalls({ experience: { level: "leicht" } }), 0);
+  assert.ok(await rerankCalls({ experience: { level: "genau" } }) >= 1);
+  assert.ok(await rerankCalls({ experience: { level: "komplett" } }) >= 1);
+});
+
+test("recall: a per-agent row beats the global level", async () => {
+  assert.equal(await rerankCalls({ experience: { level: "komplett", agents: { "golden-agent": "leicht" } } }), 0);
+  assert.ok(await rerankCalls({ experience: { level: "leicht", agents: { "golden-agent": "genau" } } }) >= 1);
+  assert.ok(await rerankCalls({ experience: { level: "leicht", agents: { other: "leicht" } } }) === 0);
+});
+
+test("recall: an empty experience block leaves the prompt byte-identical", async () => {
+  const plain = await runScenario(basic);
+  const withEmpty = await runScenario({ ...basic, config: { ...basic.config, experience: {} } });
+  assert.equal(withEmpty, plain);
+});
+
+import { createInternalJobBodies } from "../engine/jobs/internal-job-bodies.js";
+import { registerAfterthoughtActivityHooks } from "../adapter/openclaw/afterthought-hooks.js";
+import { createPostTurnWorkers } from "../engine/capture/post-turn-work.js";
+import { createJevEmotionRuntime, createSharedJevEmotionalPool, jevEmotionAgentIds } from "../lib/jevEmotionRuntime.js";
+import { createExperienceGate } from "../lib/setup/experience-levels.js";
+
+const gateFor = (raw, cfg = raw) => createExperienceGate({ cfg, readRaw: () => raw });
+
+function jobCtxFor(agentId, cronInternal = false) {
+  const skips = [];
+  return {
+    skips,
+    ctx: {
+      input: { commandCtx: { agentId }, memoryCtx: {}, cronInternal, id: "", tokens: [] },
+      skip: (reason, reply) => { skips.push(reason); return reply; },
+    },
+  };
+}
+
+test("jobs: a level below the job's level skips with experience-level, without work", async () => {
+  const cfg = { dailyConsolidation: { enabled: true } };
+  const run = createInternalJobBodies({ cfg, formatJsonCommandResult: (v) => JSON.stringify(v), experienceGate: gateFor({ experience: { level: "genau" } }) });
+  const probe = jobCtxFor("main");
+  const reply = await run("consolidate-daily", probe.ctx);
+  assert.deepEqual(probe.skips, ["experience-level"]);
+  assert.match(reply, /experience-level/);
+  const afterthought = jobCtxFor("main", true);
+  const silent = await createInternalJobBodies({ cfg, formatJsonCommandResult: String, experienceGate: gateFor({ experience: { level: "mitdenkend" } }) })("afterthought", afterthought.ctx);
+  assert.deepEqual(afterthought.skips, ["experience-level"]);
+  assert.deepEqual(silent, { text: "NO_REPLY" }, "a cron skip delivers nothing to a chat");
+});
+
+test("jobs: without a level the job body runs its own checks", async () => {
+  const cfg = { dailyConsolidation: { enabled: false } };
+  const probe = jobCtxFor("main");
+  await createInternalJobBodies({ cfg, formatJsonCommandResult: String, experienceGate: gateFor({}) })("consolidate-daily", probe.ctx);
+  assert.deepEqual(probe.skips, ["dailyConsolidation_disabled"]);
+});
+
+test("jobs: the level is per agent and embedding-drain is never gated", async () => {
+  const gate = gateFor({ experience: { level: "komplett", agents: { quiet: "leicht" } } });
+  assert.equal(gate.job("quiet", "consolidate-daily"), false);
+  assert.equal(gate.job("quiet", "embedding-drain"), true);
+  assert.equal(gate.job("quiet", "gc-run"), true);
+  assert.equal(gate.job("other", "consolidate-daily"), true);
+});
+
+test("afterthought: observation stops for an agent whose level lacks it", async () => {
+  const handlers = [];
+  const observed = [];
+  const hooksFor = (raw) => {
+    handlers.length = 0;
+    registerAfterthoughtActivityHooks({
+      api: { on: (name, fn) => handlers.push([name, fn]), logger: {} },
+      observe: async (_dir, entry) => { observed.push(entry.phase); },
+      classifyIncognito: async () => false,
+      experienceGate: gateFor(raw),
+    });
+  };
+  const ctx = { workspaceDir: "/w", sessionKey: "agent:a:s", agentId: "a", sessionId: "s1" };
+  const event = { prompt: "hello", sessionKey: "agent:a:s" };
+  hooksFor({ experience: { level: "mitdenkend" } });
+  await handlers.find(([n]) => n === "before_prompt_build")[1](event, ctx);
+  assert.deepEqual(observed, []);
+  hooksFor({ experience: { level: "komplett" } });
+  await handlers.find(([n]) => n === "before_prompt_build")[1](event, ctx);
+  assert.deepEqual(observed, ["start"]);
+  hooksFor({});
+  await handlers.find(([n]) => n === "before_prompt_build")[1](event, ctx);
+  assert.deepEqual(observed, ["start", "start"]);
+});
+
+test("capture post-turn: episode extraction makes no LLM call at leicht", async () => {
+  const turns = [
+    { role: "user", content: "Wir planen die Migration der Datenbank am Montag.", createdAt: "2026-01-01T10:00:00.000Z" },
+    { role: "assistant", content: "Verstanden, Montag.", createdAt: "2026-01-01T10:01:00.000Z" },
+    { role: "user", content: "Danach testen wir den Rollback.", createdAt: "2026-01-01T10:02:00.000Z" },
+    { role: "assistant", content: "Okay.", createdAt: "2026-01-01T10:03:00.000Z" },
+  ];
+  const run = async (raw) => {
+    let llmCalls = 0;
+    const workers = createPostTurnWorkers({
+      embeddings: {}, mergingEnabled: true, skillMinerEnabled: false,
+      callLlm: async () => { llmCalls += 1; return { text: "[]" }; },
+      logger: {}, cfg: {}, emotionalPool: { describe: () => null },
+      episodeExtractionLlmCfg: { baseUrl: "http://127.0.0.1:1", model: "m", apiKey: "k" },
+      resolveTemperamentName: () => "ausgewogen", baseDbPath: "/nonexistent-base",
+      experienceGate: raw ? gateFor(raw) : null,
+    });
+    try {
+      await workers.runEpisodePostTurn({ agentId: "a", ctx: {}, sessionKey: "s", neoStore: { appendEpisodes() {}, recordHook() {} }, normalizedTurns: turns, digestHash: "h", hooks: {} });
+    } catch (error) { if (process.env.XP_DEBUG) console.log("ERR", error); }
+    return llmCalls;
+  };
+  assert.equal(await run({ experience: { level: "leicht" } }), 0);
+  assert.equal(await run({ experience: { level: "genau" } }), 0);
+  const unchosen = await run(null);
+  assert.ok(unchosen >= 1, `without a level the LLM route is used (got ${unchosen})`);
+  assert.equal(await run({ experience: { level: "mitdenkend" } }), unchosen);
+});
+
+test("jev emotion: any agent id named in the settings is served; the level limits it", () => {
+  assert.deepEqual(jevEmotionAgentIds({ agents: { eva: true, "../x": true } }).sort(), ["bernhardine", "eva", "heisenberg", "main"]);
+  const config = { baseDbPath: "/jev-test", emotion: { jev: { enabled: true, mode: "active", agents: { eva: true } } } };
+  const pool = createSharedJevEmotionalPool(config);
+  const runtime = createJevEmotionRuntime({ config, emotionalPool: pool, assessor: async () => null, experienceGate: gateFor({ experience: { level: "genau" } }) });
+  assert.equal(runtime.isEnabled("eva"), true, "the timed mood slot exists for a generic agent");
+  assert.equal(gateFor({ experience: { level: "genau" } }).decision("eva", "jevEmotion"), false);
+  assert.equal(gateFor({ experience: { level: "mitdenkend" } }).decision("eva", "jevEmotion"), true);
+});
+
+import { createEngine } from "../engine/create-engine.js";
+import { internalsOf } from "../engine/internals.js";
+import { createStubHost } from "../lib/host-services.js";
+import { makeTempDir } from "./helpers/temp-dir.js";
+
+test("engine: the level is re-read at run time, and tier 3 emotion follows it", async () => {
+  const pluginId = "memory-lancedb-namespaced";
+  let live = { plugins: { entries: { [pluginId]: { config: {} } } } };
+  const host = Object.assign(createStubHost({ stateDir: makeTempDir("plur1bus-xp-state-") }), {
+    runtime: { config: { current: () => live } },
+  });
+  const config = {
+    baseDbPath: makeTempDir("plur1bus-xp-db-"),
+    embedding: { provider: "local-transformers", local: { dimensions: 384 } },
+    autoCapture: false, autoRecall: true, neo: { enabled: false }, gc: { enabled: false }, emotion: { t3: { enabled: true, onlyWhenProviderAvailable: false } },
+    obsidianBridge: { enabled: false }, merging: { enabled: false }, dreaming: { enabled: false }, skillMiner: { enabled: false },
+  };
+  const engine = createEngine(host, config);
+  try {
+    const { experienceGate, classifyEmotionForStore } = internalsOf(engine);
+    const setLevel = (experience) => {
+      live = { plugins: { entries: { [pluginId]: { config: experience ? { experience } : {} } } } };
+      experienceGate.invalidate();
+    };
+    assert.equal(experienceGate.level("a").source, "unset");
+    const store = (level) => { setLevel(level ? { level } : null); return classifyEmotionForStore("Ich bin so traurig und besorgt.", { agentId: "a", importance: 1 }); };
+    assert.equal((await store(null)).emotionStatus, "pending_t3", "unset behaves as before: core memories wait for tier 3");
+    assert.equal((await store("leicht")).emotionStatus, "final", "leicht never schedules a tier 3 call");
+    assert.equal((await store("mitdenkend")).emotionStatus, "pending_t3");
+    setLevel({ agents: { a: "leicht" }, level: "komplett" });
+    assert.equal(experienceGate.enabled("a", "emotionTier3", true), false);
+    assert.equal(experienceGate.enabled("b", "emotionTier3", true), true);
+  } finally {
+    await engine.close({ budgetMs: 5_000 });
+  }
+});

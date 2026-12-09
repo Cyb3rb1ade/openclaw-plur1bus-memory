@@ -743,7 +743,17 @@ export function createEngine(host, config, testOptions = {}) {
   // 7.26.0: PLUR1BUS-Erlebnis. experience.* wird zur Laufzeit neu gelesen
   // (HOST_REREAD_PATHS, kleiner TTL-Cache); ohne Stufe gibt jedes Gate den
   // Wert der Aufrufstelle unveraendert zurueck.
-  const experienceGate = createExperienceGate({ cfg, readRaw: () => livePluginConfig(host) });
+  // Massgeblich ist nur eine Host-Quelle, die ihre Config zur Laufzeit neu liefert
+  // (runtime.config.current); sonst gilt die Konstruktions-Config, ausser die Quelle
+  // traegt selbst einen experience-Block (Harness-Host, dessen config() die Engine-Config ist).
+  const experienceGate = createExperienceGate({
+    cfg,
+    readRaw: () => {
+      const live = livePluginConfig(host);
+      if (typeof host?.runtime?.config?.current === "function") return live;
+      return live && typeof live === "object" && Object.hasOwn(live, "experience") ? live : null;
+    },
+  });
   /**
    * Emotionsbewertung fuer eine neu zu speichernde Erinnerung.
    * @param {string} text

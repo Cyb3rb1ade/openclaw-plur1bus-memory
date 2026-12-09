@@ -241,3 +241,15 @@ test("gate survives a throwing or missing reader", () => {
 test("levels are ordered", () => {
   assert.deepEqual([...EXPERIENCE_LEVELS], ["leicht", "genau", "mitdenkend", "komplett"]);
 });
+
+test("mutator write is visible to the gate on the next read without a reload", async () => {
+  const { api, draft, calls } = fakeApi({});
+  const entry = () => draft.plugins.entries["memory-lancedb-namespaced"].config;
+  const gate = createExperienceGate({ cfg: effective({}), readRaw: entry, ttlMs: 60_000 });
+  assert.equal(gate.enabled("a", "reranker", true), true);
+  const set = createExperienceMutator({ api, validate: (c) => resolveEffectiveConfig(c), guarded: GUARDED_SETTING_IDS, onWritten: () => gate.invalidate() });
+  await set({ scope: "a", level: "leicht" });
+  assert.equal(calls[0].afterWrite.mode, "none");
+  assert.equal(gate.enabled("a", "reranker", true), false);
+  assert.equal(gate.enabled("b", "reranker", true), true);
+});
