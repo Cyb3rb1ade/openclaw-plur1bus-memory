@@ -26,16 +26,18 @@ Nie Teil einer Stufe sind die 23 geschützten Schalter (`GUARDED_SETTING_IDS`), 
 
 ## Decision-Modell
 
-Welches Decision-Modell läuft (JEV, lokal oder aus), bleibt eine eigene globale Wahl (`reminders.decider`). Die Stufe legt nur fest, wofür ein Agent es nutzt:
+Welches Decision-Modell läuft (TypeSafe, lokal, eigener Anbieter oder aus), bleibt eine eigene globale Wahl (`decisionModel.provider`, ersatzweise `reminders.decider`; siehe [configuration.md](configuration.md)). Die Stufe legt nur fest, wofür ein Agent es nutzt:
 
 | Nutzung | ab Stufe |
 | --- | --- |
 | Reminder-Erkennung | Aware |
 | Capture-Aufteilung (`captureChunkingMode` automatisch) | Accurate |
-| JEV-Recall-Filter | Accurate |
-| JEV-Emotion | Active |
+| Recall-Filter | Accurate (Zeile vorhanden, schaltet aber nie ein) |
+| Emotion | Active (nur TypeSafe oder eigener Anbieter) |
 
-Ist das Modell aus oder nicht verfügbar (`reminders.decider` ist `parser` oder `local`, oder es fehlt der Schlüssel), entfällt die Nutzung still. Die Capture-Aufteilung wählt die Stufe nur, wenn `captureChunkingMode` nicht ausdrücklich gesetzt ist. Der JEV-Recall-Filter ist heute nur ein Messwerkzeug (`scripts/compare-recall.mjs`); die Stufe schaltet in den Live-Recall keinen neuen externen Aufruf ein. `emotion.jev.agents` nimmt jede gültige Agenten-ID auf, nicht mehr nur `main`, `bernhardine` und `heisenberg`.
+Ist das Modell aus oder nicht verfügbar (Anbieter `off`, `reminders.decider` ist `parser`, oder es fehlt der Schlüssel), entfällt die Nutzung still. Die Capture-Aufteilung wählt die Stufe nur, wenn `captureChunkingMode` nicht ausdrücklich gesetzt ist; sie läuft auch über einen lokalen oder eigenen Anbieter, nur `off` sperrt. Emotion läuft nur über TypeSafe oder einen eigenen Anbieter, nicht lokal.
+
+Der Recall-Filter (`recall.decisionFilter.mode`, Standard `off`) ist eine eigene Zeile, aber „Freigabe nach Messung“: Die Stufe schaltet ihn nicht ein, solange der Modus nicht ausdrücklich `shadow` oder `on` ist. Auf einer langsamen Route (lokales CPU-Modell) ruht er sichtbar mit `route-too-slow` und wird von selbst wirksam, sobald die Route schnell genug ist. Externe Anbieter brauchen für ihn, die Capture-Aufteilung und Emotion die Bestätigung des Datenabflusses für den Host. `emotion.jev.agents` nimmt jede gültige Agenten-ID auf, nicht mehr nur `main`, `bernhardine` und `heisenberg`.
 
 ## Hintergrundjobs
 

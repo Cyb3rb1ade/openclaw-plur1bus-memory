@@ -469,6 +469,61 @@ Einträge auf 300 Zeichen gekürzt, über alle Lanes nach Score sortiert, mit
 
 ---
 
+### Decision-Modell (`decisionModel`, 7.26.1)
+
+`decisionModel` wählt den Anbieter für alle Nutzungen des Decision-Modells: Reminder-Erkennung,
+Capture-Aufteilung, Emotion und Recall-Filter. Alle vier gehen durch einen gemeinsamen Client mit
+einem einzigen Netzwerkpfad.
+
+| Einstellung | Verhalten |
+|---|---|
+| `decisionModel.provider` | `auto`, `jev`, `local`, `custom` oder `off`. Kein Standardwert im Schema: Ohne den Schlüssel gelten weiter `reminders.decider` und `reminders.jev.*`. `auto` nimmt TypeSafe mit auflösbarem Schlüssel, dann ein bereitgestelltes lokales Modell, dann die eigene Adresse, sonst aus. `jev` ist der TypeSafe-Endpunkt. |
+| `decisionModel.custom.baseUrl` | Adresse eines eigenen System-One-kompatiblen Servers (`/v1/systemone` wird bei Bedarf angehängt). |
+| `decisionModel.custom.model` | Modellname, Vorgabe `jev-latest`. |
+| `decisionModel.custom.apiKeyEnv`, `apiKeyRef` | Name einer Umgebungsvariable oder eines Host-Geheimnisses, nie der Schlüssel selbst. `apiKeyRef` hat Vorrang. `TYPESAFE_API_KEY` wird nie an eine eigene Adresse geschickt: Ein Schlüssel gehört der Adresse, neben der er steht. |
+| `decisionModel.custom.timeoutMs` | Zeitlimit je Anfrage (Vorgabe je Nutzung, siehe unten). |
+| `decisionModel.custom.acknowledgeDataEgress`, `acknowledgedHostHash` | Bestätigung, dass Erinnerungstexte an diesen Host gehen dürfen, gebunden an den SHA-256 des Hosts (mit Port). Ein anderer Host verwirft sie. |
+| `decisionModel.acknowledgeDataEgress`, `acknowledgedHostHash` | Dasselbe für den TypeSafe-Endpunkt. |
+
+**Altbestand.** `reminders.decider` und `reminders.jev.*` (`baseUrl`, `apiKey`, `apiKeyEnv`, `model`, `timeoutMs`) bleiben gültig und
+werden beim Lesen als `decisionModel` gedeutet: `jev` mit `baseUrl` wird `custom`, `parser` wird `off`. Steht `decisionModel`
+in der Config, gewinnt es. Nichts wird automatisch umgeschrieben. Wer weder `decisionModel` noch neue Einstellungen setzt
+(`reminders.decider` nicht gesetzt, `TYPESAFE_API_KEY` in der Umgebung, `captureChunkingMode` automatisch), erlebt genau das Verhalten von 7.26.0.
+
+**Wer setzt die eigene Adresse.** Nur die Config-Datei, die Server-CLI und das Dashboard mit `operator.admin`
+(wie die Reranker-Adresse seit 7.25.4), nie das Schreib-Tier, nie der Chat, nie Agenten-Werkzeuge:
+
+```
+openclaw plur1bus decision set-custom --base-url https://decision.example --model jev-latest --api-key-env MY_DECISION_KEY --timeout-ms 1500
+openclaw plur1bus decision provider custom
+openclaw plur1bus decision acknowledge-egress custom
+openclaw plur1bus decision revoke-egress custom
+openclaw plur1bus decision clear-custom
+openclaw plur1bus decision status
+```
+
+`status` und die Dashboard-Karte „Decision-Modell“ zeigen Route, Host, Nutzungen und Bestätigungsstand, den Schlüssel nur als „gesetzt“.
+
+**Adressregeln.** `https` ist Pflicht. `http` gilt nur für Loopback, private Netze (RFC 1918), Tailnet (100.64.0.0/10, `*.ts.net`) und
+`*.local` und wird mit einem Hinweis angezeigt. Keine Zugangsdaten in der URL, keine Weiterleitungen. Link-Local und Metadaten
+(169.254.0.0/16, fe80::/10) sind immer verboten. Die aufgelöste Adresse wird beim Verbinden nach derselben Regel geprüft.
+
+**Datenabfluss.** Eine externe Route (TypeSafe oder eine eigene Adresse außerhalb privater Netze) bekommt für Recall-Filter,
+Capture-Aufteilung und Emotion erst nach der Bestätigung für genau diesen Host Texte; Dashboard und `/plur1bus state` nennen
+„Erinnerungstexte gehen an <Host>“. Die Reminder-Erkennung und bestehende TypeSafe-Einstellungen von Capture-Aufteilung und Emotion
+laufen wie bisher.
+
+**Nutzungen.**
+
+| Nutzung | Routen | Zeitlimit |
+|---|---|---|
+| Reminder | TypeSafe, eigene Adresse, lokal | 3.000 / 60.000 / 60.000 ms |
+| Capture-Aufteilung | TypeSafe, eigene Adresse, lokal; nur `off`/`parser` sperrt | 5.000 / 5.000 / 20.000 ms |
+| Emotion | nur TypeSafe und eigene Adresse (ein Wert für lokal ist unbelegt) | 1.000 ms fest |
+| Recall-Filter | alle drei, siehe „Recall-Filter“ | 600 / 1.500 ms, lokal nur nach Schätzung |
+
+Die Schnittstelle erlaubt später je Nutzung einen anderen Anbietertyp (etwa ein ONNX-Klassifikator nur für den Recall-Filter). Gebaut ist das nicht.
+
 ### Recall-Filter (7.26.1)
 
 `recall.decisionFilter` (Standard aus) fragt am Ende des Recalls das Decision-Modell
@@ -478,6 +533,11 @@ Merge-Rerank-Fenster, nicht im Schlüsselwort-Rückfall, nicht in CRR, Semantic 
 Warm-Recall. Entfernt wird nur bei `irrelevant` mit Sicherheit ≥ 0,95. Geschützt sind die ersten drei
 Treffer, kanonische Treffer und Kernerinnerungen (`neverForget`); mindestens `min(5, n)` Treffer bleiben
 (zuerst fallen die hinteren), und würden mehr als 60 % entfallen, bleibt alles.
+
+Freigabe nach Messung: Die Erlebnis-Stufe schaltet ihn nie ein, auch nicht auf dem Server des Besitzers; erst ein ausdrücklich gesetztes
+`recall.decisionFilter.mode` (`shadow` oder `on`) wirkt. `shadow` fragt und protokolliert, entfernt aber nichts.
+Lokale CPU-Modelle (d1-2B braucht 25 bis 68 s für 5 bis 15 Dokumente) ruhen mit dem Status `route-too-slow` und werden
+wirksam, sobald die geschätzte Dauer in das Zeitlimit passt, etwa bei einem eigenen Anbieter auf GPU.
 
 Er wartet nie: Er startet nur, wenn die weiche Frist abzüglich `reserveMs` das Zeitlimit der Route
 deckt, die Route nicht zu langsam geschätzt wird (lokale CPU-Modelle ruhen dort sichtbar),

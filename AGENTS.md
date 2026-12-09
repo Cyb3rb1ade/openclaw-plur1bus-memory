@@ -175,6 +175,16 @@ explicitly (`--rerank-model`); never measure with gateway keys.
 - Live re-read: the gate re-reads the raw config every `ttlMs` (2 s) and the confirmed write path publishes a process-wide overlay (`experience-overlay.js`), so a level change applies without a host reload. A component that decides once at construction (a chunking decider, a scheduled job list) must build without the level and ask the gate per call.
 - Level writes go through one path (`createExperienceMutator`): preview, confirmation, audit entry. The setup profiles `safe` and `recommended` are not levels.
 
+### Decision client (7.26.1)
+
+- One network path: reminders, capture chunking, emotion and the recall filter all call `lib/decision/client.js` (`createDecisionClient`, `ask`/`peek`). Do not add another fetch to a decision endpoint; add a row to `DECISION_USES` instead.
+- Routes: `typesafe`, `custom`, `local`, `off`. `lib/decision/config.js` normalizes `decisionModel` and reads the legacy `reminders.decider`/`reminders.jev.*` as the same block (`decisionModel` wins, nothing is rewritten); `lib/decision/route.js` picks the route. Without `decisionModel` the behaviour must stay exactly that of 7.26.0 (legacy uses are grandfathered, no acknowledgement required).
+- Provider interface: keep it cut so one use can get another provider type later (e.g. an ONNX classifier only for `recallFilter`); do not build it yet.
+- Policy: `lib/decision/url-policy.js` and `endpoint-policy.js`. https required; http only for loopback, RFC 1918, tailnet (100.64.0.0/10, `*.ts.net`) and `.local`; no credentials in the URL, no redirects, link-local/metadata always refused; the resolved address is checked again at connect time by the address guard. External routes for recallFilter, chunking and emotion need `acknowledgeDataEgress` bound to the host hash (`decisionHostHash`). `TYPESAFE_API_KEY` never goes to another host; keys are never logged and the UI only shows "set".
+- Admin tier: `decisionModel.custom` and the egress acknowledgement are set only through the config file, `openclaw plur1bus decision ...` (gateway method `plur1bus.decision.admin`, scope `operator.admin`) and the dashboard actions `decision.custom.*`/`decision.egress.*` in the admin tier. Never the write tier, chat commands or agent tools.
+- Recall filter: `recall.decisionFilter.mode` defaults to `off`; its `EXPERIENCE_FEATURES` row has `runtimeOn: false` (release after measurement), so a level never switches it on. It runs at the end of `runMergedNamespaceRecall`, never in the merge rerank window, keyword fallback, CRR or Lens, never waits (`peek()`, `tryEndpoint()` returns null when the local server is busy), and fails open.
+- Never add a fixed host. A new endpoint comes from configuration only.
+
 ### Command origin (7.26.0)
 
 - `lib/command-origin.js` is the single place for who may run a behaviour-changing `/plur1bus` action: forget, correct, enable/disable, persona accept, skills approve/reject/confirm, mutating Obsidian commands, level and `setup <level>` writes need a turn a person typed. Subagent, background and system turns that reach the router through `Engine.runCommand` are refused. Read-only forms (level overview and help) pass.

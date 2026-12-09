@@ -242,6 +242,16 @@ Alive does today. Nothing is written on update; a notice appears in
 `/plur1bus state`, `/plur1bus start`, the dashboard and once in the start log.
 [Levels, decision model and jobs](docs/experience-levels.md)
 
+### Decision model
+
+`decisionModel.provider` (`auto`, `jev`, `local`, `custom`, `off`) picks one provider for reminders,
+capture splitting, emotion and the recall filter. Without it the older `reminders.decider` and
+`reminders.jev.*` settings apply unchanged. An own server is set in the config file, with
+`openclaw plur1bus decision set-custom` on the host, or in the dashboard with `operator.admin`;
+https is required (http only for private networks), and memory texts leave the machine for an
+external host only after you confirm it for that host. The recall filter is off by default and is not
+switched on by a level. See [configuration](docs/configuration.md).
+
 ## Measurements
 
 The 7.22.0 provenance check followed three distinct messages from capture
