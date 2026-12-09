@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
@@ -188,7 +188,8 @@ describe("OpenClaw 2026.12.4 Skill Workshop compatibility", () => {
       expectedRevisionHash: created.revisionHash,
     });
     assert.equal(applied.status, "applied");
-    assert.equal(applied.targetSkillFile, join(rootDir, "deploy-release-check", "SKILL.md"));
+    // The runtime resolves the target through resolveInside (realpath): macOS tmpdir /var is /private/var.
+    assert.equal(applied.targetSkillFile, join(realpathSync(rootDir), "deploy-release-check", "SKILL.md"));
     assert.equal(skills.has("deploy-release-check"), true);
     assert.equal(existsSync(join(rootDir, ".drafts", created.proposalId)), false);
 

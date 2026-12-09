@@ -178,7 +178,9 @@ describe("rank 4+ recall integration (hook + tools)", () => {
     t.mock.method(LocalTransformersEmbeddingProvider.prototype, "embedQuery", async () => topVec);
     t.mock.method(LocalTransformersEmbeddingProvider.prototype, "embedPassage", async () => topVec);
 
-    const db = new MemoryDB(join(baseDbPath, "active", AGENT_ID), VECTOR_DIM);
+    // Default (non-named) layout on purpose: explicit named namespace routing needs fd-backed directory
+    // capabilities that win32 and darwin lack, and this test is about excerpt rendering, not routing.
+    const db = new MemoryDB(join(baseDbPath, AGENT_ID), VECTOR_DIM);
     for (const [idx, row] of rows.entries()) {
       await db.store({
         ...row,
@@ -219,12 +221,6 @@ describe("rank 4+ recall integration (hook + tools)", () => {
           maxPromptMemories: 6,
           semanticCompression: { enabled: false },
           decisionTrace: { enabled: false, includeInPrompt: false },
-        },
-        namespaces: {
-          activeWriteNamespace: "active",
-          activeRecallNamespaces: ["active"],
-          legacyReadOnlyNamespaces: [],
-          crossNamespaceRecall: false,
         },
       },
       logger: { info: noop, warn: noop, error: noop, debug: noop },

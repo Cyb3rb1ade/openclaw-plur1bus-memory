@@ -119,7 +119,12 @@ describe("Track 2 v7.24.0 — LLM router cache, client cache, and transient SQLi
 
   it("recovers persistent LLM result cache after transient SQLITE_BUSY backoff expires", async (t) => {
     const dir = tempDir("plur1bus-llm-busy-");
-    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    // Close SQLite handles before removing the directory: Windows refuses with EPERM while one is open.
+    const caches = [];
+    t.after(async () => {
+      for (const c of caches) await c.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
     let clock = 1_000_000;
     let failNextOpen = true;
     const realSqlite = await import("node:sqlite");
@@ -142,7 +147,7 @@ describe("Track 2 v7.24.0 — LLM router cache, client cache, and transient SQLi
       now: () => clock,
       loadSqlite: async () => fakeSqlite,
     });
-    t.after(() => cache.close());
+    caches.push(cache);
 
     const req = (text) => ({
       scopeId: "agent-busy",
@@ -351,7 +356,12 @@ describe("Track 2 v7.24.0 — LanceDB adapter, MemoryDB storeBatch/getByIds/hasR
 describe("Track 2 v7.24.0 — Binary Float64 embedding cache & OpenAI base64 opt-in", () => {
   it("stores compact binary Float64 BLOBs, decodes legacy JSON BLOBs, and dedupes intra-batch duplicates", async (t) => {
     const dir = tempDir("plur1bus-ecache-");
-    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    // Close SQLite handles before removing the directory: Windows refuses with EPERM while one is open.
+    const caches = [];
+    t.after(async () => {
+      for (const c of caches) await c.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
     const sampleVec = [0.1234567890123456, -0.9876543210987654, 0, 1e-12, -3.141592653589793];
     const encoded = encodeVectorBlob(sampleVec);
     assert.equal(encoded.subarray(0, 4).toString("latin1"), "F64\0");
@@ -360,7 +370,7 @@ describe("Track 2 v7.24.0 — Binary Float64 embedding cache & OpenAI base64 opt
     assert.deepEqual(decodeVectorBlob(Buffer.from(JSON.stringify(sampleVec), "utf8")), sampleVec);
 
     const cache = createEmbeddingCache({ cacheBasePath: dir, persist: true, ttlMs: 60_000, metrics: true });
-    t.after(() => cache.close());
+    caches.push(cache);
     const seenComputeInputs = [];
     const res = await cache.getMany(["dup text", "unique text", "dup text"], { agentId: "a1" }, async (missing) => {
       seenComputeInputs.push([...missing]);
@@ -379,7 +389,7 @@ describe("Track 2 v7.24.0 — Binary Float64 embedding cache & OpenAI base64 opt
     rawDb.close();
 
     const cache2 = createEmbeddingCache({ cacheBasePath: dir, persist: true, ttlMs: 60_000 });
-    t.after(() => cache2.close());
+    caches.push(cache2);
     const reloaded = await cache2.getMany(["dup text", "unique text"], { agentId: "a1" });
     assert.ok(
       JSON.stringify(reloaded[0]) === JSON.stringify([7.5, -2.25])
