@@ -1066,8 +1066,7 @@
                   "gpu",
                   "local"
                 ],
-                "default": "off",
-                "description": "Media space: image descriptions by a vision model (endpoints[].description or the managed vision slot). off (default) never. Descriptions are stored as machine-generated text. Needs the description egress acknowledgement of an external host."
+                "description": "Media space: image descriptions by a vision model (endpoints[].description or the managed vision slot). off (default) never. Descriptions are stored as machine-generated text. Needs the description egress acknowledgement of an external host. Default: \"off\"."
               }
             }
           },
@@ -1188,7 +1187,7 @@
                   "properties": {
                     "enabled": {
                       "type": "boolean",
-                      "default": true
+                      "description": "Default: true."
                     },
                     "profile": {
                       "type": "string",
@@ -1213,8 +1212,7 @@
                     },
                     "acknowledgeMediaEgress": {
                       "type": "boolean",
-                      "default": false,
-                      "description": "Confirms that media bytes and the query texts of the media arm may be sent to this endpoint. Valid only together with acknowledgedMediaHostHash."
+                      "description": "Confirms that media bytes and the query texts of the media arm may be sent to this endpoint. Valid only together with acknowledgedMediaHostHash. Default: false."
                     },
                     "acknowledgedMediaHostHash": {
                       "type": "string",
@@ -1230,7 +1228,7 @@
                   "properties": {
                     "enabled": {
                       "type": "boolean",
-                      "default": true
+                      "description": "Default: true."
                     },
                     "model": {
                       "type": "string",
@@ -1238,8 +1236,7 @@
                     },
                     "acknowledgeDescriptionEgress": {
                       "type": "boolean",
-                      "default": false,
-                      "description": "Confirms that images may be sent to this endpoint for a description. Valid only together with acknowledgedDescriptionHostHash."
+                      "description": "Confirms that images may be sent to this endpoint for a description. Valid only together with acknowledgedDescriptionHostHash. Default: false."
                     },
                     "acknowledgedDescriptionHostHash": {
                       "type": "string",
@@ -1486,8 +1483,7 @@
                       },
                       "run": {
                         "type": "boolean",
-                        "default": false,
-                        "description": "Desired state; needs a model."
+                        "description": "Desired state; needs a model. Default: false."
                       }
                     }
                   },
@@ -1512,8 +1508,7 @@
                       },
                       "run": {
                         "type": "boolean",
-                        "default": false,
-                        "description": "Desired state; needs a model."
+                        "description": "Desired state; needs a model. Default: false."
                       }
                     }
                   }
@@ -1625,8 +1620,7 @@
         "properties": {
           "enabled": {
             "type": "boolean",
-            "default": false,
-            "description": "Main switch. Off: no code path, the module is not loaded."
+            "description": "Main switch. Off: no code path, the module is not loaded. Default: false."
           },
           "modalities": {
             "type": "object",
@@ -1635,11 +1629,11 @@
             "properties": {
               "image": {
                 "type": "boolean",
-                "default": false
+                "description": "Default: false."
               },
               "audio": {
                 "type": "boolean",
-                "default": false
+                "description": "Default: false."
               }
             }
           },
@@ -1654,8 +1648,7 @@
                   "shadow",
                   "on"
                 ],
-                "default": "off",
-                "description": "off, shadow (counts only: nothing stored, no job, no file) or on (stores). on needs the operating limits."
+                "description": "off, shadow (counts only: nothing stored, no job, no file) or on (stores). on needs the operating limits. Default: \"off\"."
               },
               "sinceMs": {
                 "type": [
@@ -1663,8 +1656,7 @@
                   "null"
                 ],
                 "minimum": 0,
-                "default": null,
-                "description": "Only media of messages from this time on (Unix ms). The administrator action that enables the media space stamps the time of activation here. Required for capture.mode on: a config without it is refused, so a session backlog is never taken."
+                "description": "Only media of messages from this time on (Unix ms). The administrator action that enables the media space stamps the time of activation here. Required for capture.mode on: a config without it is refused, so a session backlog is never taken. Default: none."
               },
               "chatKinds": {
                 "type": "object",
@@ -1673,11 +1665,11 @@
                 "properties": {
                   "direct": {
                     "type": "boolean",
-                    "default": true
+                    "description": "Default: true."
                   },
                   "group": {
                     "type": "boolean",
-                    "default": false
+                    "description": "Default: false."
                   }
                 }
               },
@@ -1688,8 +1680,7 @@
                 ],
                 "minimum": 1,
                 "maximum": 1073741824,
-                "default": null,
-                "description": "Operating limit per file. Required for capture.mode on."
+                "description": "Operating limit per file. Required for capture.mode on. Default: none."
               },
               "maxAudioSeconds": {
                 "type": [
@@ -1698,8 +1689,7 @@
                 ],
                 "minimum": 1,
                 "maximum": 86400,
-                "default": null,
-                "description": "Operating limit per audio file. Required for capture.mode on with audio."
+                "description": "Operating limit per audio file. Required for capture.mode on with audio. Default: none."
               },
               "maxImagePixels": {
                 "type": [
@@ -1708,15 +1698,13 @@
                 ],
                 "minimum": 1,
                 "maximum": 1000000000,
-                "default": null,
-                "description": "Operating limit in pixels (width x height). Required for capture.mode on with images."
+                "description": "Operating limit in pixels (width x height). Required for capture.mode on with images. Default: none."
               },
               "queueCap": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 100000,
-                "default": 200,
-                "description": "Maximum open capture jobs per agent."
+                "description": "Maximum open capture jobs per agent. Default: 200."
               },
               "maxAttempts": {
                 "type": [
@@ -1725,8 +1713,7 @@
                 ],
                 "minimum": 1,
                 "maximum": 20,
-                "default": null,
-                "description": "Maximum attempts per job. Empty: 3."
+                "description": "Maximum attempts per job. Empty: 3. Default: none."
               }
             }
           },
@@ -1738,8 +1725,7 @@
                 "type": "integer",
                 "minimum": 64,
                 "maximum": 8192,
-                "default": 1024,
-                "description": "Longest edge of the stored image copy; reduced only with the ffmpeg switch."
+                "description": "Longest edge of the stored image copy; reduced only with the ffmpeg switch. Default: 1024."
               },
               "maxBlobBytes": {
                 "type": [
@@ -1748,8 +1734,7 @@
                 ],
                 "minimum": 1,
                 "maximum": 1073741824,
-                "default": null,
-                "description": "Size limit of the stored copy; above it only a reference is kept. Required for capture.mode on."
+                "description": "Size limit of the stored copy; above it only a reference is kept. Required for capture.mode on. Default: none."
               },
               "maxStoreBytes": {
                 "type": [
@@ -1758,8 +1743,7 @@
                 ],
                 "minimum": 1,
                 "maximum": 1099511627776,
-                "default": null,
-                "description": "Total limit of the media store per agent; reached: new media are rejected. Required for capture.mode on."
+                "description": "Total limit of the media store per agent; reached: new media are rejected. Required for capture.mode on. Default: none."
               }
             }
           },
@@ -1770,13 +1754,12 @@
             "properties": {
               "ffmpeg": {
                 "type": "boolean",
-                "default": false
+                "description": "Default: false."
               },
               "ffmpegPath": {
                 "type": "string",
                 "maxLength": 1024,
-                "default": "",
-                "description": "Absolute path of an ffmpeg binary. Empty: search the system path."
+                "description": "Absolute path of an ffmpeg binary. Empty: search the system path. Default: \"\"."
               }
             }
           },
@@ -1787,7 +1770,7 @@
             "properties": {
               "enabled": {
                 "type": "boolean",
-                "default": false
+                "description": "Default: false."
               },
               "maxPerHour": {
                 "type": [
@@ -1796,8 +1779,7 @@
                 ],
                 "minimum": 1,
                 "maximum": 100000,
-                "default": null,
-                "description": "Load limit. Required once enabled is true."
+                "description": "Load limit. Required once enabled is true. Default: none."
               }
             }
           },
@@ -1813,22 +1795,19 @@
                   "shadow",
                   "on"
                 ],
-                "default": "off",
-                "description": "off, shadow (logs, adds nothing) or on. on needs the measured thresholds."
+                "description": "off, shadow (logs, adds nothing) or on. on needs the measured thresholds. Default: \"off\"."
               },
               "maxRerankDocs": {
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 4,
-                "default": 4,
-                "description": "Media documents with text in the rerank window. Never above 4, never 0 with mode on."
+                "description": "Media documents with text in the rerank window. Never above 4, never 0 with mode on. Default: 4."
               },
               "rerankDocChars": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 1400,
-                "default": 300,
-                "description": "Characters per media document; in effect never above reranker.maxDocChars."
+                "description": "Characters per media document; in effect never above reranker.maxDocChars. Default: 300."
               },
               "maxSlots": {
                 "type": [
@@ -1837,8 +1816,7 @@
                 ],
                 "minimum": 1,
                 "maximum": 20,
-                "default": null,
-                "description": "Extra places for media hits without text. Measured threshold; required for mode on."
+                "description": "Extra places for media hits without text. Measured threshold; required for mode on. Default: none."
               },
               "relativeGate": {
                 "type": [
@@ -1847,8 +1825,7 @@
                 ],
                 "exclusiveMinimum": 0,
                 "maximum": 1,
-                "default": null,
-                "description": "Relative gate. Measured threshold; required for mode on."
+                "description": "Relative gate. Measured threshold; required for mode on. Default: none."
               },
               "minScore": {
                 "type": "object",
@@ -1862,7 +1839,7 @@
                     ],
                     "minimum": -1,
                     "maximum": 1,
-                    "default": null
+                    "description": "Default: none."
                   },
                   "audio": {
                     "type": [
@@ -1871,7 +1848,7 @@
                     ],
                     "minimum": -1,
                     "maximum": 1,
-                    "default": null
+                    "description": "Default: none."
                   }
                 }
               },
@@ -1882,8 +1859,7 @@
                 ],
                 "minimum": 50,
                 "maximum": 60000,
-                "default": null,
-                "description": "Hard time limit of the arm. Empty: the lesser of 2000 ms and the time left to the soft limit."
+                "description": "Hard time limit of the arm. Empty: the lesser of 2000 ms and the time left to the soft limit. Default: none."
               },
               "warmWindowMs": {
                 "type": [
@@ -1892,8 +1868,7 @@
                 ],
                 "minimum": 1000,
                 "maximum": 86400000,
-                "default": null,
-                "description": "The arm starts only if the last successful request to the media endpoint is younger. Empty: no warm check."
+                "description": "The arm starts only if the last successful request to the media endpoint is younger. Empty: no warm check. Default: none."
               }
             }
           },
@@ -1908,20 +1883,17 @@
                 ],
                 "minimum": 1,
                 "maximum": 36500,
-                "default": null,
-                "description": "Days until a media memory expires. Empty: unlimited."
+                "description": "Days until a media memory expires. Empty: unlimited. Default: none."
               },
               "archiveRetentionDays": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 3650,
-                "default": 30,
-                "description": "Days a deleted medium stays in the archive before it is deleted for good (with audit). In effect only while the media space is enabled. Snapshots are never changed."
+                "description": "Days a deleted medium stays in the archive before it is deleted for good (with audit). In effect only while the media space is enabled. Snapshots are never changed. Default: 30."
               },
               "snapshot": {
                 "type": "boolean",
-                "default": true,
-                "description": "Whether snapshots include the media store. In effect only with enabled."
+                "description": "Whether snapshots include the media store. In effect only with enabled. Default: true."
               }
             }
           },
@@ -1931,8 +1903,7 @@
             "properties": {
               "enabled": {
                 "type": "boolean",
-                "default": false,
-                "description": "Reconciliation run that adds media without a row from the host transcript."
+                "description": "Reconciliation run that adds media without a row from the host transcript. Default: false."
               }
             }
           }

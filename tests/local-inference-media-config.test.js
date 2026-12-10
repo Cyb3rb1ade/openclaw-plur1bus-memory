@@ -128,7 +128,7 @@ test("local: media and vision slots, litert block, litert-lm backend label", () 
 test("schema: every new key is declared, with enums opened and defaults off", () => {
   const schema = JSON.parse(readFileSync(new URL("../engine/config/engine-config.schema.json", import.meta.url), "utf8")).properties.localInference.properties;
   assert.deepEqual(schema.uses.properties.imageDescription.enum, ["off", "auto", "gpu", "local"]);
-  assert.equal(schema.uses.properties.imageDescription.default, "off");
+  assert.equal(Object.hasOwn(schema.uses.properties.imageDescription, "default"), false, "a new default would be materialised into every effective config");
   assert.equal(schema.uses.properties.mediaEmbedding.default, "off");
   const endpoint = schema.endpoints.items.properties;
   assert.deepEqual(Object.keys(endpoint.mediaEmbedding.properties).sort(), ["acknowledgeMediaEgress", "acknowledgedMediaHostHash", "enabled", "modalities", "model", "profile"]);
@@ -141,10 +141,19 @@ test("schema: every new key is declared, with enums opened and defaults off", ()
   assert.deepEqual(Object.keys(schema.local.properties.slots.properties.vision.properties).sort(), ["mmproj", "model", "run"]);
   assert.deepEqual(Object.keys(schema.local.properties.litert.properties).sort(), ["cpuList", "python", "wheelDir"]);
   assert.deepEqual(schema.local.properties.backend.enum, ["llama-server", "litert-lm"]);
-  assert.equal(schema.local.properties.slots.properties.media.properties.run.default, false);
-  assert.equal(schema.local.properties.slots.properties.vision.properties.run.default, false);
-  for (const key of ["acknowledgeMediaEgress"]) assert.equal(endpoint.mediaEmbedding.properties[key].default, false);
-  assert.equal(endpoint.description.properties.acknowledgeDescriptionEgress.default, false);
+  const walk = (node, path, out) => {
+    if (node && typeof node === "object") {
+      if (Object.hasOwn(node, "default")) out.push(path);
+      for (const [key, child] of Object.entries(node)) walk(child, `${path}.${key}`, out);
+    }
+    return out;
+  };
+  const found = [
+    ...walk(endpoint.mediaEmbedding, "mediaEmbedding", []), ...walk(endpoint.description, "description", []),
+    ...walk(schema.embeddingProfiles.items.properties.media, "profile.media", []), ...walk(schema.local.properties.slots.properties.media, "slots.media", []),
+    ...walk(schema.local.properties.slots.properties.vision, "slots.vision", []), ...walk(schema.local.properties.litert, "litert", []),
+  ];
+  assert.deepEqual(found, [], "no default in the new nodes: the config contract materialises defaults into the effective config");
 });
 
 test("settings: uses, slots, litert and the media blocks are plain admin edits that pass the full normaliser", () => {

@@ -6,6 +6,7 @@ import { makeTempDir } from "./helpers/temp-dir.js";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { normalizeMediaSpaceConfig, DEFAULT_ARCHIVE_RETENTION_DAYS } from "../lib/media/config.js";
+import { resolveEffectiveConfig } from "../lib/setup/config-contract.js";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const norm = raw => normalizeMediaSpaceConfig(raw);
@@ -145,7 +146,6 @@ test("the schema declares exactly the keys the normaliser reads (and the reverse
   assert.equal(schema.additionalProperties, false);
   assert.equal(schema.readAt, "construction");
   assert.equal(schema["x-tier"], "advanced");
-  assert.equal(schema.properties.enabled.default, false);
   const cfg = norm({});
   const keysOf = (node) => Object.keys(node.properties).sort();
   assert.deepEqual(keysOf(schema), ["blob", "capture", "describe", "enabled", "modalities", "recall", "reconcile", "storage", "transcode"]);
@@ -154,15 +154,19 @@ test("the schema declares exactly the keys the normaliser reads (and the reverse
   }
   assert.deepEqual(keysOf(schema.properties.capture.properties.chatKinds), ["direct", "group"]);
   assert.deepEqual(keysOf(schema.properties.recall.properties.minScore), ["audio", "image"]);
-  // Defaults in the schema equal the normaliser's defaults.
-  assert.equal(schema.properties.capture.properties.mode.default, cfg.capture.mode);
-  assert.equal(schema.properties.capture.properties.queueCap.default, cfg.capture.queueCap);
-  assert.equal(schema.properties.blob.properties.imageMaxEdgePx.default, cfg.blob.imageMaxEdgePx);
-  assert.equal(schema.properties.recall.properties.rerankDocChars.default, cfg.recall.rerankDocChars);
-  assert.equal(schema.properties.recall.properties.maxRerankDocs.default, cfg.recall.maxRerankDocs);
+  // No schema default anywhere in the block: the config contract would materialise it into the effective config of every user.
+  const defaults = [];
+  const walk = (node, path) => {
+    if (node && typeof node === "object") {
+      if (Object.hasOwn(node, "default")) defaults.push(path);
+      for (const [key, child] of Object.entries(node)) walk(child, `${path}.${key}`);
+    }
+  };
+  walk(schema, "mediaSpace");
+  assert.deepEqual(defaults, [], "defaults live in lib/media/config.js and in the descriptions");
+  assert.match(schema.properties.recall.properties.maxRerankDocs.description, /Default: 4\./);
   assert.equal(schema.properties.recall.properties.maxRerankDocs.maximum, 4);
-  assert.equal(schema.properties.storage.properties.archiveRetentionDays.default, 30);
-  assert.equal(schema.properties.storage.properties.snapshot.default, true);
+  assert.equal(schema.properties.storage.properties.archiveRetentionDays.description.includes("Default: 30."), true);
   const manifest = JSON.parse(readFileSync(join(ROOT, "openclaw.plugin.json"), "utf8"));
   assert.ok(manifest.configSchema.properties.mediaSpace, "the generated manifest carries the block");
   const check = spawnSync(process.execPath, ["scripts/gen-openclaw-config-schema.mjs", "--check"], { cwd: ROOT, encoding: "utf8" });
@@ -226,4 +230,20 @@ test("off-parity (spec 3.4, 15.1): the real instance registration resolves the s
   // Control: the spy does see the normaliser when something imports it.
   const control = spyRun({}, { control: true });
   assert.ok(control.resolved.some(url => /\/lib\/media\/config\.js$/.test(url)), "the spy sees lib/media/config.js");
+});
+
+test("off-parity of the effective config: the new keys add no default, so a user without them resolves the same config as before", () => {
+  const bare = resolveEffectiveConfig({});
+  assert.equal(Object.hasOwn(bare, "mediaSpace"), false, "no mediaSpace block is materialised");
+  assert.deepEqual(Object.keys(bare.localInference.uses).sort(), ["decision", "embeddingTarget", "mediaEmbedding"]);
+  assert.deepEqual(Object.keys(bare.localInference.local.slots).sort(), ["chat", "embedding"]);
+  assert.equal(Object.hasOwn(bare.localInference.local, "litert"), false);
+  const withEndpoint = resolveEffectiveConfig({ localInference: { endpoints: [{ id: "a", baseUrl: "https://gpu.tailnet.ts.net" }], embeddingProfiles: [{ id: "p", model: "m", dimensions: 4, artifactSha256: "a".repeat(64) }] } });
+  assert.deepEqual(Object.keys(withEndpoint.localInference.endpoints[0]).sort(),
+    ["acknowledgeDataEgress", "backend", "baseUrl", "enabled", "id", "maxConcurrent", "priority", "timeoutMs"]);
+  assert.equal(Object.hasOwn(withEndpoint.localInference.embeddingProfiles[0], "media"), false);
+  assert.deepEqual(resolveEffectiveConfig({ mediaSpace: {} }).mediaSpace, {});
+  assert.deepEqual(resolveEffectiveConfig({ mediaSpace: { enabled: false } }).mediaSpace, { enabled: false });
+  // The same effective config feeds the normalisers: nothing turns on by itself.
+  assert.equal(normalizeMediaSpaceConfig(resolveEffectiveConfig({}).mediaSpace).effective.captureMode, "off");
 });
