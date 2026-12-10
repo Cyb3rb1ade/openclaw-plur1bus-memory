@@ -310,6 +310,8 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
   const reminderDecisionRuntime = registerLocalDecision({ api, cfg, stateRoot: baseDbPath, logger: host.logger });
   // 7.26.1: the recall filter asks the same decision client as the other uses.
   internals.decisionFilter?.bindClient?.(() => reminderDecisionRuntime?.decisionClient?.() ?? null);
+  // The emotion use follows the same live client, so a revoked acknowledgement applies at once.
+  internals.jevEmotionRuntime?.bindDecisionClient?.(() => reminderDecisionRuntime?.decisionClient?.() ?? null);
   const reminderDelivery = registerReminderDelivery({
     api, host, cfg, pool, baseDbPath, automaticWorkspacePolicyDecision,
   });
