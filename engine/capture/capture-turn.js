@@ -549,6 +549,23 @@ export function createTurnCapture(ctx) {
       const contextKind = String(event?.kind || event?.type || hookCtx?.kind || hookCtx?.type || "").toLowerCase();
       const cronCapture = contextOrigin === "cron" || contextKind === "cron";
       const messages = Array.isArray(event.messages) ? event.messages : [];
+      // 7.27.0 media intake (option): one gated hook point. Without `mediaSpace.enabled` nothing is imported, read or written.
+      // The step only counts (shadow) or enqueues jobs; it never throws into the capture.
+      if (cfg?.mediaSpace?.enabled === true && !cronCapture) {
+        try {
+          const { runMediaIntake } = await import("./media-intake.js");
+          await runMediaIntake({
+            config: cfg.mediaSpace, agentId, baseDbPath, messages, sessionKey: captureSessionKey,
+            workspaceDir: typeof hookCtx?.workspaceDir === "string" ? hookCtx.workspaceDir : "",
+            extraWorkspaceDirs: typeof event?.workspaceDir === "string" ? [event.workspaceDir] : [],
+            stateDir: typeof host.stateDir === "string" ? host.stateDir : "",
+            provedUserPrincipal: opts.provedUserPrincipal || opts.memoryCtx?.userPrincipal || "",
+            turnId: event.turnId || event.runId || "", logger: host.logger,
+          });
+        } catch (mediaError) {
+          trySafeWarn(host.logger, "auto-capture.media-intake", mediaError);
+        }
+      }
       let hostAgent;
       try {
         const agents = (host.runtime?.config?.current?.() || host.config?.())?.agents?.list;

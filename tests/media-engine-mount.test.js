@@ -75,7 +75,7 @@ test("source guards: only a dynamic import behind the gate, the gate and the poo
   for (const source of sources.all) {
     const staticImports = source.split("\n").filter((line) => /^\s*(?:import|export)\s[^;]*\sfrom\s+["'][^"']*(lib\/media\/|store\/media-db)/.test(line));
     // media-db.js itself and the media modules may import each other; no other runtime source may import them statically.
-    if (!source.includes("export function createMediaStore")) assert.deepEqual(staticImports, [], "no runtime source imports a media module statically");
+    if (!source.includes("export function createMediaStore") && !source.includes("export async function runMediaIntake")) assert.deepEqual(staticImports, [], "no runtime source imports a media module statically");
   }
   const engineSrc = readFileSync(join(ROOT, "engine/create-engine.js"), "utf8");
   const pluginSrc = readFileSync(join(ROOT, "adapter/openclaw/plugin.js"), "utf8");

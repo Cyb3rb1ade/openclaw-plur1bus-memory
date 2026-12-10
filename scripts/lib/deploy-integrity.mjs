@@ -476,12 +476,15 @@ export const DEPLOY_FILES = [
   "engine/store/media-db.js",
   "lib/media/sniff.js",
   "lib/media/transcode.js",
-  // ── media space, delete and retention (B1-8) ───────────────────────────────
-  "lib/media/delete.js",
   // ── media space, instance part (B1-2) ──────────────────────────────────────
   "lib/local-inference/media-probe.js",
   "lib/local-inference/media-probe-data.js",
   "lib/providers/embedding-media-inference.js",
+  // ── media space, delete and retention (B1-8) ───────────────────────────────
+  "lib/media/delete.js",
+  // ── media space, intake (B1-6) ─────────────────────────────────────────────
+  "engine/capture/media-intake.js",
+  "lib/media/queue.js",
   // ── media space, managed LiteRT-LM slot and catalog (B1-3) ─────────────────────
   "lib/local-inference/litert-install.js",
   "lib/local-inference/litert-output.js",
