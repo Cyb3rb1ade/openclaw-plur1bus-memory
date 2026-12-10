@@ -51,6 +51,9 @@ export function createDecisionSupervisor({
 } = {}) {
   let selected = null;
   let retiring = Promise.resolve();
+  // Requests in flight on the managed server. The server answers one request
+  // at a time, so a caller that must not wait (the recall filter) skips it.
+  let working = 0;
 
   function retry(session, code) {
     if (session.controller.signal.aborted) return;
@@ -212,6 +215,32 @@ export function createDecisionSupervisor({
     },
     snapshot: () => selected ? { model: selected.spec.model, state: selected.state, errorCode: selected.errorCode }
       : { model: null, state: "idle", errorCode: null },
+    /**
+     * The running endpoint, without waiting. Null while the server starts,
+     * restarts, has failed, belongs to another selection, or is busy.
+     * @param {string} key Selection key.
+     * @returns {{address: string, apiKey: string}|null}
+     */
+    tryEndpoint(key) {
+      const session = selected;
+      if (!session || session.spec.key !== key || session.state !== "running" || working > 0) return null;
+      return session.endpoint;
+    },
+    /** Whether a request is in flight on the managed server. */
+    busy: () => working > 0,
+    /**
+     * Mark one request as in flight.
+     * @returns {() => void} Release function; calling it twice is harmless.
+     */
+    beginWork() {
+      working++;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        working--;
+      };
+    },
     async endpoint(key, signal) {
       const session = selected;
       if (!session || session.spec.key !== key || signal?.aborted) return null;

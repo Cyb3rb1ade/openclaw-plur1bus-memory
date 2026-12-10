@@ -238,6 +238,13 @@ bisher. Gespeichert, archiviert oder gelöscht wird nichts.
 | `qualityWeighting.staleAssistant` | `boolean` | `true` | 7.21.1: alte Assistenten-Antworten und Floskeln zusätzlich abwerten (siehe unten). |
 | `mergeTurnParts` | `boolean` | `true` | 7.21.1: Einträge desselben Zugs und Sprechers zu einem zusammenlegen; Neo-Einträge, deren Wörter schon in einer gerenderten Erinnerung stehen, fallen aus dem Neo-Block. |
 | `keywordFallback.enabled` | `boolean` | `true` | 7.21.1: Schlüsselwort-/Jüngste-Einträge-Suche, wenn der Anfragevektor nicht rechtzeitig kommt (siehe „Recall-Budget und Rückfall“). |
+| `decisionFilter.mode` | `"off"`/`"shadow"`/`"on"` | `"on"` | 7.26.2: Recall-Filter des Decision-Modells, siehe „Recall-Filter“. `shadow` fragt und protokolliert, entfernt nichts. Ohne Decision-Route (kein TypeSafe-Schlüssel, Anbieter `off`/`parser`) fragt er nichts. Die Erlebnis-Stufe Aware schaltet ihn aus, ab Accurate gilt dieser Wert. |
+| `decisionFilter.tool` | `boolean` | `false` | Auch `memory_recall` filtern (sonst nur der automatische Recall). |
+| `decisionFilter.minConfidence` | `number` oder `{typesafe, custom, local}` (0,5–1) | `0.7` | Sicherheit, ab der ein „irrelevant“ zählt; je Route einstellbar. Bei `custom`/`local` müssen auch die Wahrscheinlichkeiten stimmig sein. |
+| `decisionFilter.maxDocChars` | `integer` (50–2000) | `300` | Zeichen je Treffer, die an den Provider gehen. |
+| `decisionFilter.timeoutMs` | `integer` | Route | Obergrenze der Anfrage; senkt nur das Zeitlimit der Route (typesafe 600, custom 1500 oder `decisionModel.custom.timeoutMs`, wenn gesetzt). Ohne diesen Wert gilt eine Kappung auf 2.000 ms. |
+| `decisionFilter.reserveMs` | `integer` | `1500` | Zeit, die bis zur weichen Frist des Recalls frei bleibt. |
+| `decisionFilter.localEstimateMs` | `number` | – | Gemessene Dauer des lokalen Modells; ohne sie ruht die lokale Route als zu langsam. |
 | `lexicalArm.mode` | `"off"`/`"shadow"`/`"on"` | `"off"` | Volltext-Arm (BM25) im Auto-Recall, siehe „Volltext-Arm“. `shadow` rechnet und protokolliert nur. |
 | `lexicalArm.topK` | `integer` (1–100) | `30` | Volltext-Treffer, die nach den Toren betrachtet werden. |
 | `lexicalArm.slots` | `integer` (0–100) | `30` | Höchstzahl hinzugefügter Kandidaten (Fusion `slots`), höchstens ein Drittel der Kandidatenliste. |
@@ -461,6 +468,90 @@ Einträge auf 300 Zeichen gekürzt, über alle Lanes nach Score sortiert, mit
 `created-at`/`age` aus `createdAt`.
 
 ---
+
+### Decision-Modell (`decisionModel`, 7.26.2)
+
+`decisionModel` wählt den Anbieter für alle Nutzungen des Decision-Modells: Reminder-Erkennung,
+Capture-Aufteilung, Emotion und Recall-Filter. Alle vier gehen durch einen gemeinsamen Client mit
+einem einzigen Netzwerkpfad.
+
+| Einstellung | Verhalten |
+|---|---|
+| `decisionModel.provider` | `auto`, `jev`, `local`, `custom` oder `off`. Kein Standardwert im Schema: Ohne den Schlüssel gelten weiter `reminders.decider` und `reminders.jev.*`. `auto` nimmt TypeSafe mit auflösbarem Schlüssel, dann ein bereitgestelltes lokales Modell, dann die eigene Adresse, sonst aus. `jev` ist der TypeSafe-Endpunkt. |
+| `decisionModel.custom.baseUrl` | Adresse eines eigenen System-One-kompatiblen Servers (`/v1/systemone` wird bei Bedarf angehängt). |
+| `decisionModel.custom.model` | Modellname, Vorgabe `jev-latest`. |
+| `decisionModel.custom.apiKeyEnv`, `apiKeyRef` | Name einer Umgebungsvariable oder eines Host-Geheimnisses, nie der Schlüssel selbst. `apiKeyRef` hat Vorrang. `TYPESAFE_API_KEY` wird nie an eine eigene Adresse geschickt: Ein Schlüssel gehört der Adresse, neben der er steht. |
+| `decisionModel.custom.timeoutMs` | Zeitlimit je Anfrage (Vorgabe je Nutzung, siehe unten). |
+| `decisionModel.custom.acknowledgeDataEgress`, `acknowledgedHostHash` | Bestätigung, dass Erinnerungstexte an diesen Host gehen dürfen, gebunden an den SHA-256 des Hosts (mit Port). Ein anderer Host verwirft sie. |
+| `decisionModel.acknowledgeDataEgress`, `acknowledgedHostHash` | Ohne Wirkung für den TypeSafe-Endpunkt (gilt mit Schlüssel als freigegeben); nur noch aus älteren Configs erhalten. |
+
+**Altbestand.** `reminders.decider` und `reminders.jev.*` (`baseUrl`, `apiKey`, `apiKeyEnv`, `model`, `timeoutMs`) bleiben gültig und
+werden beim Lesen als `decisionModel` gedeutet: `jev` mit `baseUrl` wird `custom`, `parser` wird `off`. Steht `decisionModel`
+in der Config, gewinnt es. Nichts wird automatisch umgeschrieben. Wer weder `decisionModel` noch neue Einstellungen setzt
+(`reminders.decider` nicht gesetzt, `TYPESAFE_API_KEY` in der Umgebung, `captureChunkingMode` automatisch), erlebt für Reminder, Aufteilung und Emotion genau das Verhalten von 7.26.0. Ausnahme ist der Recall-Filter: Er ist seit 7.26.2 Standard an und fragt mit TypeSafe-Schlüssel bei jedem automatischen Recall den Anbieter.
+
+**Wer setzt die eigene Adresse.** Nur die Config-Datei, die Server-CLI und der Admin-RPC (`operator.admin`, wie die Reranker-Adresse seit 7.25.4); eine Bedienoberfläche im Dashboard gibt es dafür noch nicht, die Karte zeigt nur den Stand. Nie das Schreib-Tier, nie der Chat, nie Agenten-Werkzeuge:
+
+```
+openclaw plur1bus decision set-custom --base-url https://decision.example --model jev-latest --api-key-env MY_DECISION_KEY --timeout-ms 1500
+openclaw plur1bus decision provider custom
+openclaw plur1bus decision acknowledge-egress custom
+openclaw plur1bus decision revoke-egress custom
+openclaw plur1bus decision clear-custom
+openclaw plur1bus decision status
+```
+
+`status` und die Dashboard-Karte „Decision-Modell“ zeigen Route, Host, Nutzungen und Bestätigungsstand, den Schlüssel nur als „gesetzt“.
+
+**Adressregeln.** `https` ist Pflicht. `http` gilt nur für Loopback, private Netze (RFC 1918), Tailnet (100.64.0.0/10, `*.ts.net`) und
+`*.local` und wird mit einem Hinweis angezeigt. Keine Zugangsdaten in der URL, keine Weiterleitungen. Link-Local und Metadaten
+(169.254.0.0/16, fe80::/10) sind immer verboten. Die aufgelöste Adresse wird beim Verbinden nach derselben Regel geprüft.
+
+**Datenabfluss.** Die TypeSafe-Route gilt für Recall-Filter, Capture-Aufteilung und Emotion als vom Betreiber freigegeben, sobald ein
+TypeSafe-Schlüssel eingerichtet ist; eine eigene Bestätigung ist nicht nötig. `openclaw plur1bus decision revoke-egress typesafe` (oder der Widerruf im Dashboard) speichert `decisionModel.typesafeEgressRevoked: true` und nimmt die Freigabe zurück: Recall-Filter, Aufteilung und Emotion senden dann nichts mehr an TypeSafe, bis `acknowledge-egress typesafe` den Widerruf aufhebt. Die Reminder-Erkennung bleibt unberührt. Eine eigene Adresse außerhalb privater Netze bekommt dafür
+erst nach der Bestätigung für genau diesen Host Texte; Dashboard und `/plur1bus state` nennen
+„Erinnerungstexte gehen an <Host>“. Die Reminder-Erkennung läuft wie bisher; Status und Dashboard zeigen das als „läuft wie bisher“. Die Bestätigung gilt nur für eigene Hosts.
+
+**Nutzungen.**
+
+| Nutzung | Routen | Zeitlimit |
+|---|---|---|
+| Reminder | TypeSafe, eigene Adresse, lokal | 3.000 / 60.000 / 60.000 ms |
+| Capture-Aufteilung | TypeSafe, eigene Adresse, lokal; nur `off`/`parser` sperrt | 5.000 / 5.000 / 20.000 ms |
+| Emotion | nur TypeSafe und eigene Adresse (ein Wert für lokal ist unbelegt) | 1.000 ms fest |
+| Recall-Filter | alle drei, siehe „Recall-Filter“ | 600 / 1.500 ms, lokal nur nach Schätzung |
+
+Die Schnittstelle erlaubt später je Nutzung einen anderen Anbietertyp (etwa ein ONNX-Klassifikator nur für den Recall-Filter). Gebaut ist das nicht.
+
+### Recall-Filter (7.26.2)
+
+`recall.decisionFilter` (Standard an, Schwelle 0,7) fragt am Ende des Recalls das Decision-Modell
+(`decisionModel`, alle Routen), ob einzelne Treffer zur Anfrage offensichtlich nicht passen.
+Er läuft nach Merge, Herkunftsgewichtung, Kappung, Dedup und Zugriffsprüfung, nie im
+Merge-Rerank-Fenster, nicht im Schlüsselwort-Rückfall, nicht in CRR, Semantic Lens oder
+Warm-Recall. Entfernt wird nur bei `irrelevant` mit Sicherheit ≥ 0,7 (je Route über `minConfidence` einstellbar). Geschützt sind die ersten drei
+Treffer, kanonische Treffer und Kernerinnerungen (`neverForget`); mindestens `min(5, n)` Treffer bleiben
+(zuerst fallen die hinteren), und würden mehr als 60 % entfallen, bleibt alles.
+
+Standard an: Ohne Eintrag läuft er mit einem TypeSafe-Schlüssel sofort. Ein eigener Anbieter außerhalb privater Netze braucht zuerst die Bestätigung des Hosts (sonst `egress-blocked`), das lokale CPU-Modell ruht mit `route-too-slow`. Ohne Route
+fragt er nichts und lässt alle Treffer stehen (Status `no-credential`, `off` oder `unsupported-use` in `/plur1bus state`). Die Erlebnis-Stufe Aware schaltet ihn aus, ab Accurate gilt der Config-Wert; `mode: "off"` schaltet ihn auf jeder Stufe ab. `shadow` fragt und protokolliert, entfernt aber nichts.
+Lokale CPU-Modelle (d1-2B braucht 25 bis 68 s für 5 bis 15 Dokumente) ruhen mit dem Status `route-too-slow`. Die lokale Route bekommt ohne Messwert eine Schätzung von 25 s und wird deshalb nie von selbst
+wirksam; sie wird es erst, wenn `decisionFilter.localEstimateMs` gesetzt ist und in das Zeitlimit passt. Ein eigener Anbieter auf GPU wird nach der ersten Messung wirksam.
+
+Er wartet nie: Er startet nur, wenn die weiche Frist abzüglich `reserveMs` das Zeitlimit der Route
+deckt, die Route nicht zu langsam geschätzt wird (lokale CPU-Modelle ruhen dort sichtbar),
+der Schutzschalter der Route zu ist und ein lokaler Server frei ist. Jeder Fehler lässt alle Treffer stehen.
+Treffertexte (auf `maxDocChars` gekürzt) gehen an den Provider; eine eigene Adresse außerhalb privater Netze braucht vorher die
+Bestätigung `acknowledgeDataEgress` für genau diesen Host, die TypeSafe-Route nicht (der eingerichtete Schlüssel gilt als Freigabe). Je Lauf entsteht eine Logzeile
+(`decision filter use=recallFilter … outcome=ok|shadow|timeout|breaker-open|skipped:budget|skipped:route-too-slow|egress-blocked`),
+ohne Texte und Schlüssel; Zähler stehen im Speicher, die Zeile „Decision-Modell“ in `/plur1bus state` nennt den Modus.
+Messung: `scripts/compare-recall.mjs --decision-base-url <url> --decision-key-env BENCH_<NAME>` fügt die Variante
+`decision100` hinzu (nur `BENCH_*`-Schlüssel).
+
+Kosten und Messwerte (Kurztest auf GroupMemBench, TypeSafe-Route): Je Recall gehen bei 30 Dokumenten rund 5.900 Eingabetokens
+an den Anbieter, Median der Antwortzeit 164 ms, Maximum 367 ms. Bei Schwelle 0,95 entfernte der Filter nichts (das höchste
+„irrelevant“-Urteil lag bei 0,86), bei 0,7 fielen 0,5 % der Treffer weg und keine Gold-Karte. Wer die Kosten nicht tragen will,
+setzt `recall.decisionFilter.mode` auf `off`.
 
 ## Deduplizierung
 
@@ -1339,7 +1430,7 @@ schreiben, was dort nicht steht, gleich was ein Formular behauptet.
 | Skill Miner | `skillMiner.autoApply` |
 | Merging | `merging.autoApply` |
 | Garbage Collection | `gc.maxMemoryCount` — abgewiesen unter dem größten laufenden Bestand |
-| Critical Push | `criticalPush.maxPerDay` |
+| Critical Push | `criticalPush.maxPerDay`, `criticalPush.lookbackHours`, `criticalPush.maxCardsPerRun` |
 | Neo Layer | `llmRouter.errorDiagnostics` |
 | Continuity Engine | `associativeRecall`, `patternSurfacing`, `tasteGate`, `overlays`, `contradictionDetection`, `doctor` (je `.enabled`) |
 | REM | `dreaming.narrative.enabled`, `.diary`, `.storeAsMemory` |
@@ -1484,6 +1575,16 @@ Modell-Einstellungen.
 in der Push-Karte ausgeblendet wird; `zugang_passwort` ist immer ausgeblendet.
 Seit 7.12.2 zeigt der Push fuer alle anderen Typen die bereinigte Vorschau, weil
 er nur in den Direktchat des Besitzers geht und dessen eigene Aussage zitiert.
+
+`criticalPush.lookbackHours` (1–168, Standard 24) bestimmt, wie weit der Lauf
+`classify-recent` nach noch nicht eingestuften Karten sucht; eingestufte Karten
+werden nie erneut angesehen. `criticalPush.maxCardsPerRun` (1–500, Standard 100)
+begrenzt die Karten je Lauf, neueste zuerst; der Rest folgt in den nächsten
+Läufen, solange er im Fenster liegt. `criticalPush.maxPerDay` (Standard 3) wird
+nach jedem Push fortgezählt und gilt je Kalendertag in der Zeitzone aus `timezone`, sonst der Systemzeit des Gateways, nicht
+mehr nach UTC. `maxCardsPerRun` wirkt nie über den Adapter-Scan hinaus (500
+Zeilen, neueste zuerst aus bis zu 5.000 gelesenen). Beim Umstellungstag können
+UTC- und lokaler Zähler einmalig zwei Kontingente ergeben.
 
 Seit 7.16.10 kommt jede Karte als eigene Telegram-Nachricht mit den Knöpfen
 „✅ Annehmen“ und „❌ Ablehnen“ (`criticalPush.buttons`, Standard `true`). Ein

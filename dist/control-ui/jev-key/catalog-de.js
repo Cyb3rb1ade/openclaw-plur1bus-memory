@@ -370,6 +370,10 @@ export const SETTINGS_DE = Object.freeze({
     label: "Hinweis auf flüchtige Zustände",
     help: "Kennzeichnet alternde Erinnerungen zu schnell wechselnden Fakten, damit Antworten sie prüfen.",
   },
+  "recall.decisionFilter.mode": {
+    label: "Recall-Filter (Entscheidungsmodell)",
+    help: "Fragt das Entscheidungsmodell, ob Treffer eindeutig nichts mit der Anfrage zu tun haben. Im Schattenmodus wird nur protokolliert, bei \"an\" fallen die sicheren Fälle weg. Standardmäßig an (Schwelle 0,7); er läuft nur mit einer Decision-Route, und die Erfahrungsstufe Aware schaltet ihn aus. Die Erinnerungstexte gehen an den Entscheidungsanbieter.",
+  },
   "recall.keywordFallback.enabled": {
     label: "Stichwort-Fallback",
     help: "Weicht auf Stichwort- und Verlaufs-Suche aus, wenn die Vektorsuche keine brauchbaren Treffer liefert.",
@@ -664,7 +668,15 @@ export const SETTINGS_DE = Object.freeze({
   },
   "criticalPush.maxPerDay": {
     label: "Hinweise pro Tag",
-    help: "Höchstzahl dringender Meldungen an den Betreiber pro Tag.",
+    help: "Höchstzahl dringender Meldungen an den Betreiber pro Kalendertag (Zeitzone aus `timezone`, sonst Systemzeit des Gateways).",
+  },
+  "criticalPush.lookbackHours": {
+    label: "Rückblick der Einstufung",
+    help: "Wie weit zurück der Klassifizierer nach noch nicht eingestuften Karten sucht. Bereits eingestufte Karten werden nie erneut angesehen.",
+  },
+  "criticalPush.maxCardsPerRun": {
+    label: "Karten pro Einstufungslauf",
+    help: "Höchstzahl der Karten, die ein Lauf an das Modell gibt, neueste zuerst; der Rest folgt in späteren Läufen.",
   },
   "criticalPush.buttons": {
     label: "Interaktive Antwort-Buttons",
@@ -1011,6 +1023,7 @@ export const UNITS_DE = Object.freeze({
   tokens: "Tokens",
   texts: "Texte",
   min: "Min.",
+  hours: "Std.",
   fragments: "Fragmente",
 });
 
@@ -1376,6 +1389,13 @@ export const RPC_RESULTS_DE = Object.freeze({
   reminder_download_busy: "Es läuft bereits ein Download für ein anderes Modell.",
   reminder_non_commercial_license_acknowledgement_required: "Bestätige vor dem Download die LFM Open License v1.0.",
   reminder_config_write_unavailable: "Die Konfiguration kann in diesem Gateway nicht geändert werden.",
+  decision_custom_saved: "Eigener Provider gespeichert. Er gilt sofort in der laufenden Generation; Schlüssel stehen nur als Name oder Verweis in der Konfiguration.",
+  decision_custom_cleared: "Eigener Provider entfernt.",
+  decision_egress_acknowledged: "Bestätigt: Erinnerungstexte, Nachrichten und Anfragen gehen an diesen Host. Die Bestätigung gilt nur für genau diesen Host.",
+  decision_egress_revoked: "Bestätigung zurückgenommen. Externe Nutzungen ruhen, bis neu bestätigt wird.",
+  decision_value_refused: "Die Eingabe wurde abgelehnt. https ist Pflicht; http nur für Loopback, private Netze, Tailnet und *.local; keine Zugangsdaten oder Query-Angaben in der Adresse; Link-Local- und Metadaten-Adressen nie. Schlüssel nur als Umgebungsvariable oder Secret-Name.",
+  decision_custom_not_configured: "Dafür ist zuerst ein eigener Provider mit gültiger Adresse nötig.",
+  reminder_custom_not_configured: "Dafür ist zuerst ein eigener Provider mit gültiger Adresse nötig (nur mit operator.admin einzurichten).",
   reminder_runtime_unavailable: "Die lokale Modellverwaltung ist im Gateway derzeit nicht verfügbar.",
   setting_saved: "In openclaw.json gespeichert. OpenClaw lädt das Plugin in etwa einer Minute neu; bis dahin bleibt der laufende Wert aktiv und die Änderung wird als ausstehend markiert.",
   capture_chunking_switched: "Speicherweise gespeichert. Der Plugin-Reload dauert rund eine Minute; danach gilt sie für neu erfasste Runden, bestehende Erinnerungen bleiben unverändert.",

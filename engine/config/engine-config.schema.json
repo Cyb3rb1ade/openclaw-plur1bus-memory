@@ -678,6 +678,71 @@
       "x-tier": "advanced",
       "description": "Detect reminders in user turns and configure how due reminders are delivered."
     },
+    "decisionModel": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "provider": {
+          "type": "string",
+          "enum": ["auto", "jev", "local", "custom", "off"],
+          "description": "Provider for every decision use (reminders, capture splitting, emotion, recall filter). Unset reads reminders.decider and reminders.jev.* instead. auto prefers TypeSafe Jev, then a prepared local model, then the custom address, then off. jev is the TypeSafe cloud endpoint."
+        },
+        "custom": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Own System One compatible server. Set it in the configuration file or with the server CLI, or in the dashboard with operator.admin; never from chat or agent tools.",
+          "properties": {
+            "baseUrl": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^https?://",
+              "description": "https is required. http is accepted only for loopback, private (RFC 1918) and Tailscale addresses (100.64.0.0/10, *.ts.net) and *.local. No credentials in the URL, no redirects; link-local and metadata addresses are always refused. /v1/systemone is appended as needed."
+            },
+            "model": { "type": "string", "default": "jev-latest" },
+            "apiKeyEnv": {
+              "type": "string",
+              "description": "Name of the environment variable that holds the key. TYPESAFE_API_KEY is never sent to a custom address."
+            },
+            "apiKeyRef": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$",
+              "description": "Name of the key in the host's secret store (HostServices.secrets). Preferred over apiKeyEnv."
+            },
+            "timeoutMs": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+            "acknowledgeDataEgress": {
+              "type": "boolean",
+              "default": false,
+              "description": "Confirms that memory texts may be sent to this address when it lies outside private networks. Valid only together with acknowledgedHostHash."
+            },
+            "acknowledgedHostHash": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "SHA-256 of the lower-case host (with port) the acknowledgement applies to. A different host needs a new acknowledgement."
+            }
+          }
+        },
+        "acknowledgeDataEgress": {
+          "type": "boolean",
+          "default": false,
+          "description": "No effect for the TypeSafe route, which counts as operator-approved once a TypeSafe key is set. Kept for older configs; the confirmation that matters is decisionModel.custom.acknowledgeDataEgress for own hosts."
+        },
+        "acknowledgedHostHash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "SHA-256 of the lower-case host the top-level acknowledgement applies to."
+        },
+        "typesafeEgressRevoked": {
+          "type": "boolean",
+          "default": false,
+          "description": "Set by the revoke-egress operation for the TypeSafe target. While true, recall filter, capture splitting and emotion send nothing to TypeSafe; acknowledge-egress typesafe removes it. Reminder detection is not affected."
+        }
+      },
+      "readAt": "construction",
+      "x-tier": "advanced",
+      "description": "Decision model used by all decision features. Without provider the legacy reminders.decider and reminders.jev.* settings stay in force."
+    },
     "neo": {
       "type": "object",
       "additionalProperties": false,
@@ -1963,6 +2028,68 @@
               "type": "boolean",
               "const": false,
               "default": false
+            }
+          }
+        },
+        "decisionFilter": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "7.26.2: asks the decision model (decisionModel) at the very end of the recall whether single hits are clearly unrelated to the query. Mode on (default since 7.26.2) asks; off changes nothing; shadow asks and logs but removes nothing; on removes only hits judged irrelevant with at least minConfidence (default 0.7). Never removed: the first 3 hits, canonical hits, core and never-forget memories; at least min(5, n) hits stay; if more than 60 % would go, all stay. Hit texts (cut to maxDocChars) go to the decision provider, so a custom host outside private networks needs its data-egress acknowledgement; the TypeSafe route counts as approved once a TypeSafe key is set up. Without a decision route (no key, provider off) the filter asks nothing and keeps every hit. Skipped without waiting when the time budget, the route speed, the breaker or a busy local server say so; every failure keeps all hits. The experience level aware turns it off; accurate and above follow this setting. Defaults: mode on, tool false, minConfidence 0.7, maxDocChars 300, reserveMs 1500.",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "off",
+                "shadow",
+                "on"
+              ],
+              "default": "on"
+            },
+            "tool": {
+              "type": "boolean",
+              "description": "Also filter the memory_recall tool (default false: only the automatic recall)."
+            },
+            "minConfidence": {
+              "description": "Confidence an irrelevant verdict needs: one number, or one number per route (typesafe, custom, local). Default 0.7.",
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0.5,
+                  "maximum": 1
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "typesafe": { "type": "number", "minimum": 0.5, "maximum": 1 },
+                    "custom": { "type": "number", "minimum": 0.5, "maximum": 1 },
+                    "local": { "type": "number", "minimum": 0.5, "maximum": 1 }
+                  }
+                }
+              ]
+            },
+            "maxDocChars": {
+              "type": "integer",
+              "minimum": 50,
+              "maximum": 2000,
+              "description": "Characters of each hit sent to the provider (default 300)."
+            },
+            "timeoutMs": {
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 10000,
+              "description": "Upper bound of the filter request; only lowers the route's own timeout (typesafe 600, custom 1500)."
+            },
+            "reserveMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 10000,
+              "description": "Time kept free before the recall's soft deadline (default 1500)."
+            },
+            "localEstimateMs": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Measured latency of the local model for this use; without it the local route rests as too slow."
             }
           }
         },
@@ -3312,6 +3439,20 @@
         "maxPerDay": {
           "type": "number",
           "default": 3
+        },
+        "lookbackHours": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 168,
+          "default": 24,
+          "description": "How far back classify-recent looks for cards that are still unclassified. Cards already typed are never looked at again."
+        },
+        "maxCardsPerRun": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 100,
+          "description": "Most cards one classify-recent run sends to the classifier model, newest first. The rest is picked up by the next runs while it is still inside the look-back window."
         },
         "hideTypes": {
           "type": "array",

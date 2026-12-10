@@ -26,7 +26,9 @@ import { runReflectionJob } from "../../lib/jobs/reflection-job.js";
 import { withLlmCallContext } from "../../lib/llm-result-cache.js";
 import { isLlmRouteAvailable } from "../../lib/llm-router.js";
 import { expandForCapture, expandForCaptureDecided } from "../../lib/memory-chunking.js";
-import { createJevChunkDecider, resolveJevApiKey } from "../../lib/jev-chunk-decider.js";
+import { withLiveDecisionConfig } from "../../lib/decision/config.js";
+import { createClientChunkDecider } from "../../lib/jev-chunk-decider.js";
+import { createDecisionClient } from "../../lib/decision/client.js";
 import { chunkingModeAuto, decisionModelAllowsJev } from "../../lib/setup/experience-levels.js";
 import { applyDynamicsDefaults } from "../../lib/memory-dynamics.js";
 import { buildEdgesForSession, buildEpisodeAnchorEdges, createGraphMetrics, extractGraphSignals, readBoundGraph, writeGraphConstellationReport } from "../../lib/memory-graph.js";
@@ -331,17 +333,19 @@ export function createTurnCapture(ctx) {
   // Ohne Stufe bleibt es beim bisherigen Verhalten. Der Entscheider wird auch ohne
   // Stufe gebaut (billig, kein Netz bis zum Aufruf), damit ein Wechsel von Ungewaehlt
   // auf eine Stufe sofort greift; ob er genutzt wird, entscheidet chunkModeAuto je Turn.
-  const jevChunkDecider = (cfg?.captureChunkingMode === "automatisch" || (experienceGate && decisionModelAllowsJev(cfg)))
-    ? createJevChunkDecider({
-      apiKey: resolveJevApiKey(jevChunkCfg, process.env),
-      model: jevChunkCfg.model,
-      minConfidence: jevChunkCfg.minConfidence,
-      timeoutMs: jevChunkCfg.timeoutMs,
-      logger: host.logger,
-    })
+  // 7.26.2: the decider asks the decision client; each turn hands it the live
+  // configuration and the local runtime. Without a key (or with the decision model
+  // off) the turn stores as before: whole and parts.
+  // The decider is built whenever a level or the explicit mode could use it; whether the
+  // decision model allows it is read per turn from the live configuration.
+  const jevChunkDecider = (cfg?.captureChunkingMode === "automatisch" || experienceGate)
+    ? createClientChunkDecider({ minConfidence: jevChunkCfg.minConfidence, logger: host.logger })
     : null;
-  if (cfg?.captureChunkingMode === "automatisch" && !jevChunkDecider) {
-    host.logger.warn?.("memory-lancedb-namespaced: captureChunkingMode \"automatisch\" without a Jev API key; storing whole and parts");
+  if (cfg?.captureChunkingMode === "automatisch") {
+    const startup = createDecisionClient({ cfg, env: process.env }).peek("chunking");
+    if (startup.reason === "no-credential" || startup.reason === "off") {
+      host.logger.warn?.("memory-lancedb-namespaced: captureChunkingMode \"automatisch\" without a Jev API key; storing whole and parts");
+    }
   }
   const { runLightDreamPostTurn, runEpisodePostTurn } = createPostTurnWorkers({
     embeddings,
@@ -426,7 +430,11 @@ export function createTurnCapture(ctx) {
     const neoOn = xp("neo", neoEnabled);
     const metaCognitionOn = xp("metaCognition", metaCognitionEnabled);
     const chunkModeAuto = chunkingModeAuto(experienceGate, cfg, agentId);
-    const jevChunkOn = Boolean(jevChunkDecider) && chunkModeAuto;
+    const liveChunkCfg = withLiveDecisionConfig(cfg, opts.reminderRuntime);
+    const chunkClient = jevChunkDecider && chunkModeAuto && (cfg?.captureChunkingMode === "automatisch" || decisionModelAllowsJev(liveChunkCfg))
+      ? createDecisionClient({ cfg: liveChunkCfg, env: process.env, localHandle: opts.reminderRuntime?.localDecision ?? null })
+      : null;
+    const jevChunkOn = Boolean(chunkClient) && chunkClient.peek("chunking").available;
     const background = opts.agentContext ? opts.agentContext.background === true : isBackgroundTurn(event, hookCtx);
     if (opts.agentContext ? opts.agentContext.origin !== "user" : shouldSkipAutoCaptureForInternalTurn(event, hookCtx)) {
       host.logger.info(`memory-lancedb-namespaced: skipping durable capture for internal/background turn (agent=${agentId})`);
@@ -463,7 +471,7 @@ export function createTurnCapture(ctx) {
 
     // Rückgabe des Capture-Promises ermöglicht Tests, auf Abschluss zu warten.
     const normalTimeoutMs = runtimeScheduler.config?.captureTimeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS;
-    const reminderCfg = opts.reminderRuntime ? { ...cfg, reminders: opts.reminderRuntime.reminders } : cfg;
+    const reminderCfg = withLiveDecisionConfig(cfg, opts.reminderRuntime);
     const localDecision = opts.reminderRuntime?.localDecision;
     const localBudgetMs = reminderCaptureJobTimeoutMs(reminderCfg, normalTimeoutMs, localDecision?.ready);
     const timeoutMs = localBudgetMs > normalTimeoutMs && !captureSource && reminderTurnSession({
@@ -823,7 +831,7 @@ export function createTurnCapture(ctx) {
           ? await expandForCaptureDecided(preppedOk, {
             enabled: cfg.captureChunking !== false,
             makeGroupId: randomUUID,
-            decide: jevChunkDecider,
+            decide: (text) => jevChunkDecider(text, { client: chunkClient }),
             contextualChunks: contextualEmbeddingEnabled,
           })
           : expandForCapture(preppedOk, {

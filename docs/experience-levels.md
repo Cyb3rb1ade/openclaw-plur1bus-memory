@@ -7,14 +7,14 @@ Eine Stufe legt fest, wie viel PLUR1BUS für einen Agenten arbeitet und was das 
 | Stufe | Kurz | Kosten |
 | --- | --- | --- |
 | Aware (`aware`) | Erinnern und Wiederfinden, ohne Zusatzkosten. | Nur Embeddings, keine LLM-Aufrufe der Funktionen (die Reminder-Erkennung nutzt das Decision-Modell, sofern eines gewählt ist). |
-| Accurate (`accurate`) | Bessere Treffer; Kosten nur beim Abrufen. | Aware plus Reranker, Semantic Lens und Anfrage-Verfeinerung bei jedem Abruf. |
+| Accurate (`accurate`) | Bessere Treffer; Kosten nur beim Abrufen. | Aware plus Reranker, Semantic Lens, Anfrage-Verfeinerung und Recall-Filter (Standard an, nur mit Decision-Route) bei jedem Abruf. |
 | Active (`active`) | Der Agent denkt auch zwischen den Gesprächen mit. | Accurate plus LLM-Aufrufe im Hintergrund. |
 | Alive (`alive`) | Alle Funktionen. | Active plus Skills, Persona, Afterthought und Obsidian-Reviews. |
 
 Was jede Stufe enthält:
 
-- **Aware:** `autoCapture`, `autoRecall`, `neo`, `temporalContext`, `decisionTrace` und die Recall-Zusätze ohne LLM (`recall.scopeArm`, `recall.neighborExpansion`, `recall.chronologicalGrouping`, `recall.relativeFreshness`). Diese vier Zusätze sind ungemessen. Aus sind Reranker (der Aufruf wird übersprungen), Semantic Lens, Anfrage-Verfeinerung, semantische Verdichtung, Gesprächs-Reaktivierung und alle LLM-Funktionen im Hintergrund.
-- **Accurate:** zusätzlich `reranker`, `semanticLens`, `recall.queryRefinement`.
+- **Aware:** `autoCapture`, `autoRecall`, `neo`, `temporalContext`, `decisionTrace` und die Recall-Zusätze ohne LLM (`recall.scopeArm`, `recall.neighborExpansion`, `recall.chronologicalGrouping`, `recall.relativeFreshness`). Diese vier Zusätze sind ungemessen. Aus sind Reranker (der Aufruf wird übersprungen), Recall-Filter, Semantic Lens, Anfrage-Verfeinerung, semantische Verdichtung, Gesprächs-Reaktivierung und alle LLM-Funktionen im Hintergrund.
+- **Accurate:** zusätzlich `reranker`, `semanticLens`, `recall.queryRefinement`, `recall.decisionFilter` (Standard an, nur mit Decision-Route).
 - **Active:** zusätzlich `merging`, `dailyConsolidation`, `emotion.t3`, `schicht15` (mit `maxPromotionsPerRun` 8, solange der Wert nicht ausdrücklich gesetzt ist), `criticalPush`, `conversationReactivationRecall`, `dreamEcho`, `continuityEngine`, `replyOutcomeTracking`, `contradictionDisclosure`.
 - **Alive:** zusätzlich `skillMiner` (nur mit Skill-Workshop), `personaVoice` (nur mit `skillMiner`), `afterthought`, `metaCognition`, `reactionNudge`, `recall.semanticCompression`, `obsidianBridge` mit Morgen- und Abend-Review (nur mit konfiguriertem Vault).
 
@@ -26,16 +26,18 @@ Nie Teil einer Stufe sind die 23 geschützten Schalter (`GUARDED_SETTING_IDS`), 
 
 ## Decision-Modell
 
-Welches Decision-Modell läuft (JEV, lokal oder aus), bleibt eine eigene globale Wahl (`reminders.decider`). Die Stufe legt nur fest, wofür ein Agent es nutzt:
+Welches Decision-Modell läuft (TypeSafe, lokal, eigener Anbieter oder aus), bleibt eine eigene globale Wahl (`decisionModel.provider`, ersatzweise `reminders.decider`; siehe [configuration.md](configuration.md)). Die Stufe legt nur fest, wofür ein Agent es nutzt:
 
 | Nutzung | ab Stufe |
 | --- | --- |
 | Reminder-Erkennung | Aware |
 | Capture-Aufteilung (`captureChunkingMode` automatisch) | Accurate |
-| JEV-Recall-Filter | Accurate |
-| JEV-Emotion | Active |
+| Recall-Filter | Accurate (Standard an; Aware schaltet ihn aus) |
+| Emotion | Active (nur TypeSafe oder eigener Anbieter) |
 
-Ist das Modell aus oder nicht verfügbar (`reminders.decider` ist `parser` oder `local`, oder es fehlt der Schlüssel), entfällt die Nutzung still. Die Capture-Aufteilung wählt die Stufe nur, wenn `captureChunkingMode` nicht ausdrücklich gesetzt ist. Der JEV-Recall-Filter ist heute nur ein Messwerkzeug (`scripts/compare-recall.mjs`); die Stufe schaltet in den Live-Recall keinen neuen externen Aufruf ein. `emotion.jev.agents` nimmt jede gültige Agenten-ID auf, nicht mehr nur `main`, `bernhardine` und `heisenberg`.
+Ist das Modell aus oder nicht verfügbar (Anbieter `off`, `reminders.decider` ist `parser`, oder es fehlt der Schlüssel), entfällt die Nutzung still. Die Capture-Aufteilung wählt die Stufe nur, wenn `captureChunkingMode` nicht ausdrücklich gesetzt ist; sie läuft auch über einen lokalen oder eigenen Anbieter, nur `off` sperrt. Emotion läuft nur über TypeSafe oder einen eigenen Anbieter, nicht lokal.
+
+Der Recall-Filter (`recall.decisionFilter.mode`, Standard `on`, Schwelle 0,7) hat eine eigene Zeile: Die Stufe schaltet ihn nicht gegen die Config ein, sie maskiert ihn nur. Unter Accurate (also Aware) ist er aus, weil Aware „ohne Zusatzkosten“ verspricht; ab Accurate gilt der Config-Wert, ein ausdrückliches `off` bleibt aus. Ungewählt gilt ebenfalls der Config-Wert. Ohne Decision-Route (kein TypeSafe-Schlüssel, Anbieter `off`) fragt er nichts. Auf einer langsamen Route (lokales CPU-Modell) ruht er sichtbar mit `route-too-slow` und ruht auf der lokalen Route, bis `recall.decisionFilter.localEstimateMs` gesetzt ist; ein eigener Anbieter wird nach der ersten Messung von selbst wirksam, sobald er schnell genug ist. Die TypeSafe-Route gilt für ihn, die Capture-Aufteilung und Emotion mit eingerichtetem Schlüssel als freigegeben; eine eigene Adresse außerhalb privater Netze braucht die Bestätigung des Datenabflusses für den Host. `emotion.jev.agents` nimmt jede gültige Agenten-ID auf, nicht mehr nur `main`, `bernhardine` und `heisenberg`.
 
 ## Hintergrundjobs
 
@@ -56,7 +58,7 @@ Jobs prüfen zur Laufzeit die Stufe des Agenten und beenden sich bei zu niedrige
 
 ## Bestandsnutzer
 
-Bestehende Installationen werden nicht umgestellt. Ohne `experience.level` in der Config gilt „Ungewählt“, und alles läuft wie bisher, also wie Alive. Das Schema hat dafür bewusst keinen Standardwert. Beim Update wird nichts geschrieben; es gibt nur den Hinweis in `/plur1bus state`, `/plur1bus start`, im Dashboard und einmal im Startlog. Wer sparen will, wählt eine niedrigere Stufe, pro Agent oder für alle.
+Bestehende Installationen werden nicht umgestellt. Ohne `experience.level` in der Config gilt „Ungewählt“, und alles läuft wie bisher, also wie Alive. Der Recall-Filter ist die Ausnahme: Er ist seit 7.26.2 Standard an und läuft mit TypeSafe-Schlüssel auch ohne Stufe. Das Schema hat dafür bewusst keinen Standardwert. Beim Update wird nichts geschrieben; es gibt nur den Hinweis in `/plur1bus state`, `/plur1bus start`, im Dashboard und einmal im Startlog. Wer sparen will, wählt eine niedrigere Stufe, pro Agent oder für alle.
 
 ## Standardwerte
 

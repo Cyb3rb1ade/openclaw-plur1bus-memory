@@ -757,9 +757,9 @@ describe("Native Control UI SPA views, write gating, RPCs & 2026 UX", () => {
     }
   });
 
-  it("v7.25.1 DE completeness: translates 100% of all 205 settings, 34 feature cards, choices, tasks, signals, and RPC toasts", async () => {
-    // 1. Every single one of all 205 DASHBOARD_SETTINGS has non-empty German label & help
-    assert.ok(DASHBOARD_SETTINGS.length >= 205);
+  it("v7.25.1 DE completeness: translates 100% of all 206 settings, 34 feature cards, choices, tasks, signals, and RPC toasts", async () => {
+    // 1. Every single one of all 206 DASHBOARD_SETTINGS has non-empty German label & help
+    assert.ok(DASHBOARD_SETTINGS.length >= 206);
     const missingSettings = DASHBOARD_SETTINGS
       .filter((s) => !SETTINGS_DE[s.id]?.label?.trim() || !SETTINGS_DE[s.id]?.help?.trim())
       .map((s) => s.id);

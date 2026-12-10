@@ -290,3 +290,18 @@ test("only an earlier decision changes the state and the three screen instructio
     assert.deepEqual(learnedScreen.questions[id].criteria, plainScreen.questions[id].criteria);
   }
 });
+
+test("decisionModel wins over the legacy block: provider off parses locally, custom asks the new address", async () => {
+  const asked = [];
+  const fetchImpl = async (url, init) => {
+    asked.push([url, init.headers.Authorization]);
+    return Response.json({ answers: noulAnswers({ asks: 0.05, plan: 0.1 }) });
+  };
+  const legacy = { decider: "typesafe", jev: { apiKey: "legacy-key" } };
+  assert.equal(createReminderDecider({ reminders: legacy, decisionModel: { provider: "off" } }, { fetchImpl }), null);
+  const custom = createReminderDecider({ reminders: legacy, decisionModel: { provider: "custom", custom: { baseUrl: "http://127.0.0.1:8081" } } }, { fetchImpl });
+  assert.deepEqual(await custom({ text: "Hallo", timestamp }), { verdict: "none", dueAt: null });
+  assert.deepEqual(asked, [["http://127.0.0.1:8081/v1/systemone", undefined]]);
+  const unreachable = createReminderDecider({ decisionModel: { provider: "custom", custom: { baseUrl: "http://169.254.169.254" } } }, { fetchImpl });
+  assert.deepEqual(await unreachable({ text: "Hallo", timestamp }), { fallback: "url-policy" });
+});
