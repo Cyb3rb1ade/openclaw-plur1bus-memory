@@ -1772,7 +1772,13 @@ class MemoryDB {
    * Used by before_prompt_build; explicit/admin calls still use purgeExpired().
    */
   purgeExpiredThrottled(logger) {
-    this._assertWritable("purgeExpiredThrottled");
+    try {
+      this._assertWritable("purgeExpiredThrottled");
+    } catch (error) {
+      // A maintenance hold (re-embedding freeze) is expected and short: skip the purge quietly instead of a warning per prompt.
+      if (error?.code === "migration_switching") return Promise.resolve();
+      throw error;
+    }
     const last = purgeThrottleMap.get(this.dbPath);
     if (last && Date.now() - last < PURGE_THROTTLE_MS) {
       return Promise.resolve();

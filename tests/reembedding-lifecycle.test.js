@@ -186,6 +186,24 @@ describe("reembedding lifecycle (7.27.0)", () => {
     assert.equal(audits.length, 1);
   });
 
+  it("redacts secrets in the cleanup failure report", async () => {
+    const handle = open();
+    const { id, token } = await plan(handle);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    await handle.lifecycle.cancel({ id });
+    clock += 15 * DAY;
+    const failing = createReembeddingLifecycle({
+      stateStore: handle.stateStore, driver: handle.driver, now: () => clock,
+      backend: { ...handle.backend, removeGeneration: async () => { throw new Error("remove failed sk-proj-abcdefghijklmnopqrstuvwx"); } },
+      readActiveSelection: () => selection,
+      appendAudit: (entry) => { audits.push(entry); return auditOk; },
+    });
+    const applied = await failing.cleanup({ apply: true });
+    assert.equal(applied.failed.length, 1);
+    assert.ok(!applied.failed[0].message.includes("sk-proj-abcdefghijklmnopqrstuvwx"), applied.failed[0].message);
+  });
+
   it("keeps generations that an unfinished migration or the selection still needs", async () => {
     const handle = open();
     const { id, token } = await plan(handle);

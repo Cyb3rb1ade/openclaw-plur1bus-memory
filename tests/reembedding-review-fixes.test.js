@@ -38,6 +38,9 @@ describe("maintenance gate as a writer guard (7.27.0)", () => {
     await gate.exit({ reason: "reembedding_switch", migrationId: "m2" });
     assert.doesNotThrow(() => gated._assertWritable("store"));
     assert.throws(() => new MemoryDB(makeTempDir("bad-db-"), 3, null, { writeGate: "no" }), TypeError);
+    await gate.enter({ reason: "reembedding_switch", migrationId: "m3" });
+    await assert.doesNotReject(gated.purgeExpiredThrottled(null), "the throttled purge skips quietly while the gate is closed");
+    await gate.exit({ reason: "reembedding_switch", migrationId: "m3" });
   });
 });
 
