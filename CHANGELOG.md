@@ -14,6 +14,7 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 - **Re-Embedding, Umschalten:** Schlägt das Schreiben der Config beim Umschalten fehl und die Config nennt weiter die Quelle, endet die Migration sofort als `failed`, statt die Sperre bis zum nächsten Start zu halten.
 - **Capture:** Das Gate wird je Turn nur einmal gelesen; ein zurückgestellter Turn läuft nicht mehr doppelt. Wird ein zurückgestellter Turn nachträglich verworfen, steht das im Log.
 - **Re-Embedding, Absturz beim Zurückschalten:** Ein Absturz zwischen `rollback_planned` und `rolling_back` blockiert neue Pläne nicht mehr. Der Start löst den Zustand auf (die Config wurde nie angefasst, die Migration endet wieder als `completed`; nennt die Config schon die Quelle, läuft der Rückweg weiter) und schreibt einen Eintrag ins Löschprotokoll.
+- **Re-Embedding, Neo-Raummarke:** Blieb nach einem Absturz oder einem unterbrochenen Zurückspielen die Übernahme der Neo-Vektoren bei einer beendeten Migration (`failed`, `cancelled`, `rolled_back`) stehen, spielt der Start sie zurück, solange die Config nicht deren Ziel nennt und keine spätere Migration umgeschaltet hat.
 - Fehlertexte im Aufräumbericht werden geschwärzt; die gedrosselte Bereinigung läuft während der Sperre still durch.
 
 ## [7.26.2] — 2026-12-10

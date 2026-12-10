@@ -215,4 +215,30 @@ describe("crash between the Neo adoption and the config write (7.27.0)", () => {
     assert.equal(markerOf(), null);
     assert.equal(next.sidecar.holdsBackup(next.stateStore.get(id)), false);
   });
+
+  it("retries an interrupted revert of a failed migration at the next start", async () => {
+    const id = await crashedAfterAdoption("switching");
+    // The previous run ended the migration but died before the revert finished.
+    const crashed = processOf();
+    const record = crashed.stateStore.get(id);
+    await crashed.stateStore.transition(id, "switching", "failed", { expectedRevision: record.revision, patch: { error: { code: "switch_target_not_activated", rollbackRestored: true } } });
+    assert.equal(markerOf().space, TARGET_SPACE, "the marker is still there");
+
+    const next = processOf();
+    setNeoVectorSpace(neoRoot, SOURCE_SPACE);
+    assert.equal(await recoveryOf(next).start(), null);
+    assert.equal(markerOf(), null);
+    assert.equal(next.sidecar.holdsBackup(next.stateStore.get(id)), false);
+  });
+
+  it("leaves the sidecar of a failed migration alone while the config names its target", async () => {
+    const id = await crashedAfterAdoption("switching");
+    const crashed = processOf();
+    const record = crashed.stateStore.get(id);
+    await crashed.stateStore.transition(id, "switching", "failed", { expectedRevision: record.revision, patch: { error: { code: "rollback_restore_failed", rollbackRestored: false } } });
+    const next = processOf();
+    await recoveryOf(next, { active: "gen-target" }).start();
+    assert.equal(markerOf().space, TARGET_SPACE);
+    assert.equal(next.sidecar.holdsBackup(next.stateStore.get(id)), true);
+  });
 });
