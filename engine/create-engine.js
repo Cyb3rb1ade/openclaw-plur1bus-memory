@@ -2084,6 +2084,8 @@ export function createEngine(host, config, testOptions = {}) {
       ...(secretRef ? { apiKey: secretRef } : {}),
       credentialResolver,
       embeddingCacheEnabled: false,
+      // An own address: no redirect and a check of the resolved addresses, like the decision client.
+      guardOwnEndpoint: typeof fingerprint.endpoint === "string" && fingerprint.endpoint.length > 0,
       logger: host.logger,
     });
   };
