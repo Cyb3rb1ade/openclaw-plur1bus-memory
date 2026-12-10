@@ -483,12 +483,12 @@ einem einzigen Netzwerkpfad.
 | `decisionModel.custom.apiKeyEnv`, `apiKeyRef` | Name einer Umgebungsvariable oder eines Host-Geheimnisses, nie der Schlüssel selbst. `apiKeyRef` hat Vorrang. `TYPESAFE_API_KEY` wird nie an eine eigene Adresse geschickt: Ein Schlüssel gehört der Adresse, neben der er steht. |
 | `decisionModel.custom.timeoutMs` | Zeitlimit je Anfrage (Vorgabe je Nutzung, siehe unten). |
 | `decisionModel.custom.acknowledgeDataEgress`, `acknowledgedHostHash` | Bestätigung, dass Erinnerungstexte an diesen Host gehen dürfen, gebunden an den SHA-256 des Hosts (mit Port). Ein anderer Host verwirft sie. |
-| `decisionModel.acknowledgeDataEgress`, `acknowledgedHostHash` | Dasselbe für den TypeSafe-Endpunkt. |
+| `decisionModel.acknowledgeDataEgress`, `acknowledgedHostHash` | Ohne Wirkung für den TypeSafe-Endpunkt (gilt mit Schlüssel als freigegeben); nur noch aus älteren Configs erhalten. |
 
 **Altbestand.** `reminders.decider` und `reminders.jev.*` (`baseUrl`, `apiKey`, `apiKeyEnv`, `model`, `timeoutMs`) bleiben gültig und
 werden beim Lesen als `decisionModel` gedeutet: `jev` mit `baseUrl` wird `custom`, `parser` wird `off`. Steht `decisionModel`
 in der Config, gewinnt es. Nichts wird automatisch umgeschrieben. Wer weder `decisionModel` noch neue Einstellungen setzt
-(`reminders.decider` nicht gesetzt, `TYPESAFE_API_KEY` in der Umgebung, `captureChunkingMode` automatisch), erlebt genau das Verhalten von 7.26.0.
+(`reminders.decider` nicht gesetzt, `TYPESAFE_API_KEY` in der Umgebung, `captureChunkingMode` automatisch), erlebt für Reminder, Aufteilung und Emotion genau das Verhalten von 7.26.0. Ausnahme ist der Recall-Filter: Er ist seit 7.26.2 Standard an und fragt mit TypeSafe-Schlüssel bei jedem automatischen Recall den Anbieter.
 
 **Wer setzt die eigene Adresse.** Nur die Config-Datei, die Server-CLI und der Admin-RPC (`operator.admin`, wie die Reranker-Adresse seit 7.25.4); eine Bedienoberfläche im Dashboard gibt es dafür noch nicht, die Karte zeigt nur den Stand. Nie das Schreib-Tier, nie der Chat, nie Agenten-Werkzeuge:
 
@@ -510,9 +510,7 @@ openclaw plur1bus decision status
 **Datenabfluss.** Die TypeSafe-Route gilt für Recall-Filter, Capture-Aufteilung und Emotion als vom Betreiber freigegeben, sobald ein
 TypeSafe-Schlüssel eingerichtet ist; eine eigene Bestätigung ist nicht nötig. Eine eigene Adresse außerhalb privater Netze bekommt dafür
 erst nach der Bestätigung für genau diesen Host Texte; Dashboard und `/plur1bus state` nennen
-„Erinnerungstexte gehen an <Host>“. Die Reminder-Erkennung und bestehende TypeSafe-Einstellungen von Capture-Aufteilung und Emotion
-laufen wie bisher; Status und Dashboard zeigen das als „läuft wie bisher“. Sobald `decisionModel` gesetzt ist (auch `provider: "auto"`),
-gelten Aufteilung und Emotion als ausdrücklich gewählt und brauchen die Bestätigung.
+„Erinnerungstexte gehen an <Host>“. Die Reminder-Erkennung läuft wie bisher; Status und Dashboard zeigen das als „läuft wie bisher“. Die Bestätigung gilt nur für eigene Hosts.
 
 **Nutzungen.**
 
@@ -535,7 +533,7 @@ Warm-Recall. Entfernt wird nur bei `irrelevant` mit Sicherheit ≥ 0,7 (je Route
 Treffer, kanonische Treffer und Kernerinnerungen (`neverForget`); mindestens `min(5, n)` Treffer bleiben
 (zuerst fallen die hinteren), und würden mehr als 60 % entfallen, bleibt alles.
 
-Standard an: Ohne Eintrag läuft er, sobald eine Decision-Route da ist (TypeSafe-Schlüssel, eigener Anbieter oder lokales Modell). Ohne Route
+Standard an: Ohne Eintrag läuft er mit einem TypeSafe-Schlüssel sofort. Ein eigener Anbieter außerhalb privater Netze braucht zuerst die Bestätigung des Hosts (sonst `egress-blocked`), das lokale CPU-Modell ruht mit `route-too-slow`. Ohne Route
 fragt er nichts und lässt alle Treffer stehen (Status `no-credential`, `off` oder `unsupported-use` in `/plur1bus state`). Die Erlebnis-Stufe Aware schaltet ihn aus, ab Accurate gilt der Config-Wert; `mode: "off"` schaltet ihn auf jeder Stufe ab. `shadow` fragt und protokolliert, entfernt aber nichts.
 Lokale CPU-Modelle (d1-2B braucht 25 bis 68 s für 5 bis 15 Dokumente) ruhen mit dem Status `route-too-slow`. Die lokale Route bekommt ohne Messwert eine Schätzung von 25 s und wird deshalb nie von selbst
 wirksam; sie wird es erst, wenn `decisionFilter.localEstimateMs` gesetzt ist und in das Zeitlimit passt. Ein eigener Anbieter auf GPU wird nach der ersten Messung wirksam.

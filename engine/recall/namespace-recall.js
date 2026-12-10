@@ -359,7 +359,7 @@ async function runMergedNamespaceRecall(
     // Jüngste-Einträge-Rückfall), trägt das Ergebnis die Kennzeichnung.
     const fallbackResult = namespaceResults.find((result) => result.fallback);
     if (fallbackResult) merged.fallback = fallbackResult.fallback;
-    // 7.26.2 (recall.decisionFilter, Standard aus): letzter Schritt, nach Merge,
+    // 7.26.2 (recall.decisionFilter, Standard an): letzter Schritt, nach Merge,
     // Gewichtung, Kappung, Dedup und ACL; nie im Merge-Rerank-Fenster. Gibt es
     // keine Anfrage-Einstellung, bleibt der Pfad unberuehrt.
     if (baseParams.decisionFilter && merged.memories.length > 0) {

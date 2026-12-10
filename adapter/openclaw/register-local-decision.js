@@ -85,6 +85,7 @@ export function createReminderDecisionController({
   let captureChunkingJev = cfg.captureChunkingJev;
   // Only read for the display of the recall filter's mode.
   let recall = cfg.recall;
+  let experience = cfg.experience;
   let client = null;
   let actionTail = Promise.resolve();
   let suspended = false;
@@ -216,7 +217,7 @@ export function createReminderDecisionController({
         }
         default: {
           const on = request.operation === "acknowledge-egress";
-          const view = describeDecisionModel({ cfg: { reminders, decisionModel, captureChunkingJev, recall }, env, client: currentClient() });
+          const view = describeDecisionModel({ cfg: { reminders, decisionModel, captureChunkingJev, recall, experience }, env, client: currentClient() });
           const host = request.target === "typesafe" ? view.typesafe.host : view.custom?.legacy ? null : view.custom?.host;
           if (!host) throw decisionError("custom_not_configured");
           update = current => withEgress(current, request.target, host, on);
@@ -279,6 +280,7 @@ export function createReminderDecisionController({
       decisionModel = next.decisionModel;
       captureChunkingJev = next.captureChunkingJev;
       recall = next.recall;
+      experience = next.experience;
       client = null;
       reconcile();
     },
@@ -294,7 +296,7 @@ export function createReminderDecisionController({
         mode: target.mode, route, selectedModel: target.preferred, activeModel: worker.model,
         threads: target.threads,
         typesafeAvailable, customConfigured: Boolean(normalized.custom?.baseUrl),
-        decision: describeDecisionModel({ cfg: { reminders, decisionModel, captureChunkingJev, recall }, env, client: currentClient() }),
+        decision: describeDecisionModel({ cfg: { reminders, decisionModel, captureChunkingJev, recall, experience }, env, client: currentClient() }),
         models: Object.values(LOCAL_DECISION_MODELS).map(model => ({
           id: model.id, label: model.model, size: model.size, license: model.license, licenseUrl: model.licenseUrl,
           requiresLicense: model.commercialUse === false, seconds: model.seconds, timeSeconds: model.timeSeconds,

@@ -105,3 +105,27 @@ test("the experience level aware turns the filter off; accurate and above follow
   assert.equal(build({ experience: { agents: { main: "aware", default: "alive" } } }), null, "per agent");
   assert.equal(normalizeDecisionFilterConfig(undefined).mode, "on");
 });
+
+test("an explicit mode off switches the level gate off on every level, even against a stale snapshot", async () => {
+  const { featureEnabled } = await import("../lib/setup/experience-levels.js");
+  for (const level of ["accurate", "active", "alive"]) {
+    const raw = { experience: { level }, recall: { decisionFilter: { mode: "off" } } };
+    assert.equal(featureEnabled(raw, "main", "decisionFilter", { raw, current: true }), false, level);
+  }
+  const on = { experience: { level: "accurate" }, recall: { decisionFilter: { mode: "on" } } };
+  assert.equal(featureEnabled(on, "main", "decisionFilter", { raw: on, current: true }), true);
+});
+
+test("the status shows the recall filter as off under the level Aware", async () => {
+  const { describeDecisionModel, renderDecisionLine } = await import("../lib/decision/describe.js");
+  const env = { TYPESAFE_API_KEY: "ts-test-key" };
+  const view = (experience) => {
+    const cfg = { experience };
+    const client = createDecisionClient({ cfg, env });
+    return describeDecisionModel({ cfg, env, client });
+  };
+  assert.equal(view({ level: "aware" }).uses.recallFilter.mode, "level-off");
+  assert.match(renderDecisionLine(view({ level: "aware" }), "de"), /aus \(Stufe Aware\)/);
+  assert.equal(view({ level: "accurate" }).uses.recallFilter.mode, "on");
+  assert.equal(view(undefined).uses.recallFilter.mode, "on");
+});

@@ -726,7 +726,7 @@
         "acknowledgeDataEgress": {
           "type": "boolean",
           "default": false,
-          "description": "Confirms that memory texts may be sent to the TypeSafe cloud endpoint for the recall filter, capture splitting and emotion. Valid only together with acknowledgedHostHash."
+          "description": "No effect for the TypeSafe route, which counts as operator-approved once a TypeSafe key is set. Kept for older configs; the confirmation that matters is decisionModel.custom.acknowledgeDataEgress for own hosts."
         },
         "acknowledgedHostHash": {
           "type": "string",

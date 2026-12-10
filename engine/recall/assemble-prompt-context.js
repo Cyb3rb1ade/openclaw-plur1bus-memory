@@ -645,7 +645,7 @@ export function createPromptContextAssembler(ctx) {
       if (rCfg.neighborExpansion) _autoRecallBaseParams.neighborExpansion = rCfg.neighborExpansion;
       if (Number.isFinite(rCfg.temporalSoftBoost)) _autoRecallBaseParams.temporalSoftBoost = rCfg.temporalSoftBoost;
       if (neoEnabled) _autoRecallBaseParams.neoStore = getNeoStore(hookCtx, event);
-      // 7.26.2: Recall-Filter (Standard aus; nie im Warm-Recall, der diesen Pfad nicht setzt).
+      // 7.26.2: Recall-Filter (Standard an; nie im Warm-Recall, der diesen Pfad nicht setzt).
       const decisionFilterParams = decisionFilterFor({ recallCfg: rCfg, experienceGate, agentId, runtime: decisionFilter, surface: "auto" });
       if (decisionFilterParams) _autoRecallBaseParams.decisionFilter = decisionFilterParams;
       const { canonical: canonicalHits, memories: ordered, trace: pipelineTrace, degraded: identityDegraded, fallback: recallFallback, contextCounts: memoryContextCounts, adaptiveWidth: adaptiveWidthResult } = await runMergedNamespaceRecall(

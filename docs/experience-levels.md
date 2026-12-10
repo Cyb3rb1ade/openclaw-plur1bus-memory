@@ -7,14 +7,14 @@ Eine Stufe legt fest, wie viel PLUR1BUS für einen Agenten arbeitet und was das 
 | Stufe | Kurz | Kosten |
 | --- | --- | --- |
 | Aware (`aware`) | Erinnern und Wiederfinden, ohne Zusatzkosten. | Nur Embeddings, keine LLM-Aufrufe der Funktionen (die Reminder-Erkennung nutzt das Decision-Modell, sofern eines gewählt ist). |
-| Accurate (`accurate`) | Bessere Treffer; Kosten nur beim Abrufen. | Aware plus Reranker, Semantic Lens und Anfrage-Verfeinerung bei jedem Abruf. |
+| Accurate (`accurate`) | Bessere Treffer; Kosten nur beim Abrufen. | Aware plus Reranker, Semantic Lens, Anfrage-Verfeinerung und Recall-Filter (Standard an, nur mit Decision-Route) bei jedem Abruf. |
 | Active (`active`) | Der Agent denkt auch zwischen den Gesprächen mit. | Accurate plus LLM-Aufrufe im Hintergrund. |
 | Alive (`alive`) | Alle Funktionen. | Active plus Skills, Persona, Afterthought und Obsidian-Reviews. |
 
 Was jede Stufe enthält:
 
-- **Aware:** `autoCapture`, `autoRecall`, `neo`, `temporalContext`, `decisionTrace` und die Recall-Zusätze ohne LLM (`recall.scopeArm`, `recall.neighborExpansion`, `recall.chronologicalGrouping`, `recall.relativeFreshness`). Diese vier Zusätze sind ungemessen. Aus sind Reranker (der Aufruf wird übersprungen), Semantic Lens, Anfrage-Verfeinerung, semantische Verdichtung, Gesprächs-Reaktivierung und alle LLM-Funktionen im Hintergrund.
-- **Accurate:** zusätzlich `reranker`, `semanticLens`, `recall.queryRefinement`.
+- **Aware:** `autoCapture`, `autoRecall`, `neo`, `temporalContext`, `decisionTrace` und die Recall-Zusätze ohne LLM (`recall.scopeArm`, `recall.neighborExpansion`, `recall.chronologicalGrouping`, `recall.relativeFreshness`). Diese vier Zusätze sind ungemessen. Aus sind Reranker (der Aufruf wird übersprungen), Recall-Filter, Semantic Lens, Anfrage-Verfeinerung, semantische Verdichtung, Gesprächs-Reaktivierung und alle LLM-Funktionen im Hintergrund.
+- **Accurate:** zusätzlich `reranker`, `semanticLens`, `recall.queryRefinement`, `recall.decisionFilter` (Standard an, nur mit Decision-Route).
 - **Active:** zusätzlich `merging`, `dailyConsolidation`, `emotion.t3`, `schicht15` (mit `maxPromotionsPerRun` 8, solange der Wert nicht ausdrücklich gesetzt ist), `criticalPush`, `conversationReactivationRecall`, `dreamEcho`, `continuityEngine`, `replyOutcomeTracking`, `contradictionDisclosure`.
 - **Alive:** zusätzlich `skillMiner` (nur mit Skill-Workshop), `personaVoice` (nur mit `skillMiner`), `afterthought`, `metaCognition`, `reactionNudge`, `recall.semanticCompression`, `obsidianBridge` mit Morgen- und Abend-Review (nur mit konfiguriertem Vault).
 
@@ -58,7 +58,7 @@ Jobs prüfen zur Laufzeit die Stufe des Agenten und beenden sich bei zu niedrige
 
 ## Bestandsnutzer
 
-Bestehende Installationen werden nicht umgestellt. Ohne `experience.level` in der Config gilt „Ungewählt“, und alles läuft wie bisher, also wie Alive. Das Schema hat dafür bewusst keinen Standardwert. Beim Update wird nichts geschrieben; es gibt nur den Hinweis in `/plur1bus state`, `/plur1bus start`, im Dashboard und einmal im Startlog. Wer sparen will, wählt eine niedrigere Stufe, pro Agent oder für alle.
+Bestehende Installationen werden nicht umgestellt. Ohne `experience.level` in der Config gilt „Ungewählt“, und alles läuft wie bisher, also wie Alive. Der Recall-Filter ist die Ausnahme: Er ist seit 7.26.2 Standard an und läuft mit TypeSafe-Schlüssel auch ohne Stufe. Das Schema hat dafür bewusst keinen Standardwert. Beim Update wird nichts geschrieben; es gibt nur den Hinweis in `/plur1bus state`, `/plur1bus start`, im Dashboard und einmal im Startlog. Wer sparen will, wählt eine niedrigere Stufe, pro Agent oder für alle.
 
 ## Standardwerte
 
