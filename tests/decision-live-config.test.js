@@ -79,14 +79,14 @@ test("set-custom rebuilds the block from the stored file state, not from the con
   assert.equal(file.decisionModel.custom.baseUrl, `https://${HOST}`);
 });
 
-test("the status line says an existing TypeSafe setup runs as before instead of waiting for an acknowledgement", () => {
+test("the status line shows the TypeSafe host without waiting for an acknowledgement", () => {
   const cfg = { captureChunkingMode: "automatisch" };
   const client = createDecisionClient({ cfg, env: { TYPESAFE_API_KEY: "ts-test-key" } });
   const line = renderDecisionLine(describeDecisionModel({ cfg, env: { TYPESAFE_API_KEY: "ts-test-key" }, client }), "de");
   assert.match(line, /Aufteilung ja/);
-  assert.match(line, /läuft wie bisher/);
-  assert.doesNotMatch(line, /noch nicht bestätigt/);
-  assert.match(renderDecisionLine(describeDecisionModel({ cfg, env: { TYPESAFE_API_KEY: "ts-test-key" }, client }), "en"), /running as before/);
+  assert.match(line, /gehen an api\.typesafe\.ai/);
+  assert.doesNotMatch(line, /noch nicht bestätigt|läuft wie bisher/);
+  assert.doesNotMatch(renderDecisionLine(describeDecisionModel({ cfg, env: { TYPESAFE_API_KEY: "ts-test-key" }, client }), "en"), /not acknowledged yet/);
 });
 
 test("every decision result code has a German text in the SPA table", () => {

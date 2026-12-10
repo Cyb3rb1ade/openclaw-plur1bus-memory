@@ -238,9 +238,9 @@ bisher. Gespeichert, archiviert oder gelöscht wird nichts.
 | `qualityWeighting.staleAssistant` | `boolean` | `true` | 7.21.1: alte Assistenten-Antworten und Floskeln zusätzlich abwerten (siehe unten). |
 | `mergeTurnParts` | `boolean` | `true` | 7.21.1: Einträge desselben Zugs und Sprechers zu einem zusammenlegen; Neo-Einträge, deren Wörter schon in einer gerenderten Erinnerung stehen, fallen aus dem Neo-Block. |
 | `keywordFallback.enabled` | `boolean` | `true` | 7.21.1: Schlüsselwort-/Jüngste-Einträge-Suche, wenn der Anfragevektor nicht rechtzeitig kommt (siehe „Recall-Budget und Rückfall“). |
-| `decisionFilter.mode` | `"off"`/`"shadow"`/`"on"` | `"off"` | 7.26.2: Recall-Filter des Decision-Modells, siehe „Recall-Filter“. `shadow` fragt und protokolliert, entfernt nichts. Die Erlebnis-Stufe schaltet ihn nie ein (Freigabe nach Messung). |
+| `decisionFilter.mode` | `"off"`/`"shadow"`/`"on"` | `"on"` | 7.26.2: Recall-Filter des Decision-Modells, siehe „Recall-Filter“. `shadow` fragt und protokolliert, entfernt nichts. Ohne Decision-Route (kein TypeSafe-Schlüssel, Anbieter `off`/`parser`) fragt er nichts. Die Erlebnis-Stufe Aware schaltet ihn aus, ab Accurate gilt dieser Wert. |
 | `decisionFilter.tool` | `boolean` | `false` | Auch `memory_recall` filtern (sonst nur der automatische Recall). |
-| `decisionFilter.minConfidence` | `number` oder `{typesafe, custom, local}` (0,5–1) | `0.95` | Sicherheit, ab der ein „irrelevant“ zählt; je Route einstellbar. Bei `custom`/`local` müssen auch die Wahrscheinlichkeiten stimmig sein. |
+| `decisionFilter.minConfidence` | `number` oder `{typesafe, custom, local}` (0,5–1) | `0.7` | Sicherheit, ab der ein „irrelevant“ zählt; je Route einstellbar. Bei `custom`/`local` müssen auch die Wahrscheinlichkeiten stimmig sein. |
 | `decisionFilter.maxDocChars` | `integer` (50–2000) | `300` | Zeichen je Treffer, die an den Provider gehen. |
 | `decisionFilter.timeoutMs` | `integer` | Route | Obergrenze der Anfrage; senkt nur das Zeitlimit der Route (typesafe 600, custom 1500 oder `decisionModel.custom.timeoutMs`, wenn gesetzt). Ohne diesen Wert gilt eine Kappung auf 2.000 ms. |
 | `decisionFilter.reserveMs` | `integer` | `1500` | Zeit, die bis zur weichen Frist des Recalls frei bleibt. |
@@ -507,8 +507,9 @@ openclaw plur1bus decision status
 `*.local` und wird mit einem Hinweis angezeigt. Keine Zugangsdaten in der URL, keine Weiterleitungen. Link-Local und Metadaten
 (169.254.0.0/16, fe80::/10) sind immer verboten. Die aufgelöste Adresse wird beim Verbinden nach derselben Regel geprüft.
 
-**Datenabfluss.** Eine externe Route (TypeSafe oder eine eigene Adresse außerhalb privater Netze) bekommt für Recall-Filter,
-Capture-Aufteilung und Emotion erst nach der Bestätigung für genau diesen Host Texte; Dashboard und `/plur1bus state` nennen
+**Datenabfluss.** Die TypeSafe-Route gilt für Recall-Filter, Capture-Aufteilung und Emotion als vom Betreiber freigegeben, sobald ein
+TypeSafe-Schlüssel eingerichtet ist; eine eigene Bestätigung ist nicht nötig. Eine eigene Adresse außerhalb privater Netze bekommt dafür
+erst nach der Bestätigung für genau diesen Host Texte; Dashboard und `/plur1bus state` nennen
 „Erinnerungstexte gehen an <Host>“. Die Reminder-Erkennung und bestehende TypeSafe-Einstellungen von Capture-Aufteilung und Emotion
 laufen wie bisher; Status und Dashboard zeigen das als „läuft wie bisher“. Sobald `decisionModel` gesetzt ist (auch `provider: "auto"`),
 gelten Aufteilung und Emotion als ausdrücklich gewählt und brauchen die Bestätigung.
@@ -526,28 +527,33 @@ Die Schnittstelle erlaubt später je Nutzung einen anderen Anbietertyp (etwa ein
 
 ### Recall-Filter (7.26.2)
 
-`recall.decisionFilter` (Standard aus) fragt am Ende des Recalls das Decision-Modell
+`recall.decisionFilter` (Standard an, Schwelle 0,7) fragt am Ende des Recalls das Decision-Modell
 (`decisionModel`, alle Routen), ob einzelne Treffer zur Anfrage offensichtlich nicht passen.
 Er läuft nach Merge, Herkunftsgewichtung, Kappung, Dedup und Zugriffsprüfung, nie im
 Merge-Rerank-Fenster, nicht im Schlüsselwort-Rückfall, nicht in CRR, Semantic Lens oder
-Warm-Recall. Entfernt wird nur bei `irrelevant` mit Sicherheit ≥ 0,95. Geschützt sind die ersten drei
+Warm-Recall. Entfernt wird nur bei `irrelevant` mit Sicherheit ≥ 0,7 (je Route über `minConfidence` einstellbar). Geschützt sind die ersten drei
 Treffer, kanonische Treffer und Kernerinnerungen (`neverForget`); mindestens `min(5, n)` Treffer bleiben
 (zuerst fallen die hinteren), und würden mehr als 60 % entfallen, bleibt alles.
 
-Freigabe nach Messung: Die Erlebnis-Stufe schaltet ihn nie ein, auch nicht auf dem Server des Besitzers; erst ein ausdrücklich gesetztes
-`recall.decisionFilter.mode` (`shadow` oder `on`) wirkt. `shadow` fragt und protokolliert, entfernt aber nichts.
+Standard an: Ohne Eintrag läuft er, sobald eine Decision-Route da ist (TypeSafe-Schlüssel, eigener Anbieter oder lokales Modell). Ohne Route
+fragt er nichts und lässt alle Treffer stehen (Status `no-credential`, `off` oder `unsupported-use` in `/plur1bus state`). Die Erlebnis-Stufe Aware schaltet ihn aus, ab Accurate gilt der Config-Wert; `mode: "off"` schaltet ihn auf jeder Stufe ab. `shadow` fragt und protokolliert, entfernt aber nichts.
 Lokale CPU-Modelle (d1-2B braucht 25 bis 68 s für 5 bis 15 Dokumente) ruhen mit dem Status `route-too-slow`. Die lokale Route bekommt ohne Messwert eine Schätzung von 25 s und wird deshalb nie von selbst
 wirksam; sie wird es erst, wenn `decisionFilter.localEstimateMs` gesetzt ist und in das Zeitlimit passt. Ein eigener Anbieter auf GPU wird nach der ersten Messung wirksam.
 
 Er wartet nie: Er startet nur, wenn die weiche Frist abzüglich `reserveMs` das Zeitlimit der Route
 deckt, die Route nicht zu langsam geschätzt wird (lokale CPU-Modelle ruhen dort sichtbar),
 der Schutzschalter der Route zu ist und ein lokaler Server frei ist. Jeder Fehler lässt alle Treffer stehen.
-Treffertexte (auf `maxDocChars` gekürzt) gehen an den Provider; eine externe Route braucht vorher die
-Bestätigung `acknowledgeDataEgress` für genau diesen Host. Je Lauf entsteht eine Logzeile
+Treffertexte (auf `maxDocChars` gekürzt) gehen an den Provider; eine eigene Adresse außerhalb privater Netze braucht vorher die
+Bestätigung `acknowledgeDataEgress` für genau diesen Host, die TypeSafe-Route nicht (der eingerichtete Schlüssel gilt als Freigabe). Je Lauf entsteht eine Logzeile
 (`decision filter use=recallFilter … outcome=ok|shadow|timeout|breaker-open|skipped:budget|skipped:route-too-slow|egress-blocked`),
 ohne Texte und Schlüssel; Zähler stehen im Speicher, die Zeile „Decision-Modell“ in `/plur1bus state` nennt den Modus.
 Messung: `scripts/compare-recall.mjs --decision-base-url <url> --decision-key-env BENCH_<NAME>` fügt die Variante
 `decision100` hinzu (nur `BENCH_*`-Schlüssel).
+
+Kosten und Messwerte (Kurztest auf GroupMemBench, TypeSafe-Route): Je Recall gehen bei 30 Dokumenten rund 5.900 Eingabetokens
+an den Anbieter, Median der Antwortzeit 164 ms, Maximum 367 ms. Bei Schwelle 0,95 entfernte der Filter nichts (das höchste
+„irrelevant“-Urteil lag bei 0,86), bei 0,7 fielen 0,5 % der Treffer weg und keine Gold-Karte. Wer die Kosten nicht tragen will,
+setzt `recall.decisionFilter.mode` auf `off`.
 
 ## Deduplizierung
 

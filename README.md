@@ -249,8 +249,9 @@ capture splitting, emotion and the recall filter. Without it the older `reminder
 `reminders.jev.*` settings apply unchanged. An own server is set in the config file, with
 `openclaw plur1bus decision set-custom` on the host, or through the `operator.admin` RPC (the dashboard shows the state but has no form for it yet);
 https is required (http only for private networks), and memory texts leave the machine for an
-external host only after you confirm it for that host. The recall filter is off by default and is not
-switched on by a level. See [configuration](docs/configuration.md).
+external host only after you confirm it for that host. The recall filter is on by default (threshold 0.7) and runs
+only when a decision route exists (a TypeSafe key, a custom provider or the local model); the TypeSafe route needs no extra
+confirmation once its key is set up, the level Aware switches the filter off, and `recall.decisionFilter.mode: "off"` disables it. See [configuration](docs/configuration.md).
 
 ## Measurements
 

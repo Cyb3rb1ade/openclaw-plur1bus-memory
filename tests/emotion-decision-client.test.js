@@ -28,7 +28,7 @@ test("without a decisionModel the emotion use asks TypeSafe with the captureChun
   assert.equal(calls[0].body.model, "emotion-model");
 });
 
-test("reasons stay in the known set: missing key, http error, local refused, unacknowledged host", async () => {
+test("reasons stay in the known set: missing key, http error, local refused, unacknowledged custom host", async () => {
   const { fetchImpl } = recorder();
   assert.equal((await createJevEmotionAssessor({ apiKeyEnv: "PLUR1BUS_TEST_NO_SUCH_KEY", fetchImpl })({ text: "Hallo." })).reason, "missing_key");
   const failing = recorder(503);
@@ -37,7 +37,7 @@ test("reasons stay in the known set: missing key, http error, local refused, una
   const never = () => assert.fail("no request expected");
   const local = createJevEmotionAssessor({ decisionCfg: { decisionModel: { provider: "local" } }, apiKey: "k", fetchImpl: never });
   assert.equal((await local({ text: "Hallo." })).reason, "unsupported_route");
-  const explicit = createJevEmotionAssessor({ decisionCfg: { decisionModel: { provider: "jev" }, captureChunkingJev: { apiKey: "k" } }, fetchImpl: never });
+  const explicit = createJevEmotionAssessor({ decisionCfg: { decisionModel: { provider: "custom", custom: { baseUrl: "https://decision.example.invalid", apiKeyEnv: "PLUR1BUS_TEST_OWN" } } }, apiKey: "k", fetchImpl: never });
   assert.equal((await explicit({ text: "Hallo." })).reason, "egress_blocked");
 });
 

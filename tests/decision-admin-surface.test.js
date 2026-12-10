@@ -128,7 +128,9 @@ test("TypeSafe egress is acknowledged for its own host", async () => {
   const legacy = makeController({ reminders: { decider: "typesafe" } }, { env: { TYPESAFE_API_KEY: "ts-key" } });
   assert.equal(legacy.controller.snapshot().decision.uses.chunking.available, true);
   const { controller, writer, draft } = makeController({ decisionModel: { provider: "jev" } }, { env: { TYPESAFE_API_KEY: "ts-key" } });
-  assert.equal(controller.snapshot().decision.uses.chunking.reason, "egress-blocked");
+  // 7.26.2: the TypeSafe key is the operator's approval; the explicit acknowledgement stays possible but is not needed.
+  assert.equal(controller.snapshot().decision.uses.chunking.available, true);
+  assert.equal(controller.snapshot().decision.uses.recallFilter.available, true);
   assert.equal((await controller.applyAdmin({ operation: "acknowledge-egress", target: "typesafe" }, writer)).ok, true);
   assert.equal(draft.config.decisionModel.acknowledgedHostHash, decisionHostHash("api.typesafe.ai"));
   assert.equal(controller.snapshot().decision.uses.chunking.available, true);
@@ -385,9 +387,11 @@ test("the recall filter follows the decision client and shows its mode, not a pr
   assert.equal(plain.chunking.live, true);
   assert.equal(plain.emotion.live, true);
   assert.equal(plain.recallFilter.live, true);
-  assert.equal(plain.recallFilter.mode, "off");
-  assert.match(renderDecisionLine(controller.snapshot().decision, "de"), /Recall-Filter aus \(Modus off\)/);
-  assert.match(renderDecisionLine(controller.snapshot().decision, "en"), /recall filter off \(mode off\)/);
+  assert.equal(plain.recallFilter.mode, "on", "the recall filter is on by default");
+  const off = makeController({ reminders: { decider: "parser" }, recall: { decisionFilter: { mode: "off" } } }).controller.snapshot().decision;
+  assert.equal(off.uses.recallFilter.mode, "off");
+  assert.match(renderDecisionLine(off, "de"), /Recall-Filter aus \(Modus off\)/);
+  assert.match(renderDecisionLine(off, "en"), /recall filter off \(mode off\)/);
   const { controller: other, writer } = makeController({ reminders: {} });
   await other.applyAdmin({ operation: "provider", provider: "off" }, writer);
   assert.equal(other.snapshot().decision.uses.reminder.live, true, "the reminder detection reads decisionModel through the client");

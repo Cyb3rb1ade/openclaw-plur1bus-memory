@@ -56,17 +56,21 @@ const make = (client, cfg = { mode: "on" }, surface = "auto") => {
 };
 
 test("config: unknown or missing means off, thresholds are clamped", () => {
-  assert.equal(normalizeDecisionFilterConfig(undefined).mode, "off");
+  assert.equal(normalizeDecisionFilterConfig(undefined).mode, "on", "7.26.2: the default is on");
+  assert.equal(normalizeDecisionFilterConfig({}).mode, "on");
+  assert.deepEqual(normalizeDecisionFilterConfig(undefined).minConfidence, { typesafe: 0.7, custom: 0.7, local: 0.7 });
   assert.equal(normalizeDecisionFilterConfig({ mode: "maybe" }).mode, "off");
+  assert.equal(normalizeDecisionFilterConfig({ mode: "shadow" }).mode, "shadow");
   const cfg = normalizeDecisionFilterConfig({ mode: "on", minConfidence: { local: 0.99, custom: 0.2 } });
-  assert.deepEqual(cfg.minConfidence, { typesafe: 0.95, custom: 0.5, local: 0.99 });
+  assert.deepEqual(cfg.minConfidence, { typesafe: 0.7, custom: 0.5, local: 0.99 });
   assert.equal(normalizeDecisionFilterConfig({ minConfidence: 0.9 }).minConfidence.typesafe, 0.9);
   assert.equal(cfg.maxDocChars, 300);
 });
 
 test("mode off and an unbound memory_recall tool build no filter; the experience level only masks", () => {
   const runtime = createDecisionRecallFilter({});
-  assert.equal(decisionFilterFor({ recallCfg: {}, runtime }), null);
+  assert.ok(decisionFilterFor({ recallCfg: {}, runtime }), "no config means on");
+  assert.equal(decisionFilterFor({ recallCfg: {}, runtime: null }), null);
   assert.equal(decisionFilterFor({ recallCfg: { decisionFilter: { mode: "off" } }, runtime }), null);
   assert.ok(decisionFilterFor({ recallCfg: { decisionFilter: { mode: "on" } }, runtime }));
   assert.equal(decisionFilterFor({ recallCfg: { decisionFilter: { mode: "on" } }, runtime, surface: "tool" }), null);
@@ -124,7 +128,7 @@ test("on removes only sure irrelevant hits and never the protected ones", async 
 });
 
 test("uncertain answers and low confidence keep the hit", async () => {
-  const client = fakeClient({ ask: async (request) => ({ ok: true, route: "typesafe", answers: Object.fromEntries(Object.keys(request.questions).map((k, i) => [k, i % 2 ? choice("uncertain") : choice("irrelevant", 0.9)])) }) });
+  const client = fakeClient({ ask: async (request) => ({ ok: true, route: "typesafe", answers: Object.fromEntries(Object.keys(request.questions).map((k, i) => [k, i % 2 ? choice("uncertain") : choice("irrelevant", 0.6)])) }) });
   const { filter } = make(client);
   const base = await recall();
   const out = await recall({ filter });

@@ -2029,7 +2029,7 @@
         "decisionFilter": {
           "type": "object",
           "additionalProperties": false,
-          "description": "7.26.2: asks the decision model (decisionModel) at the very end of the recall whether single hits are clearly unrelated to the query. Mode off (default) changes nothing; shadow asks and logs but removes nothing; on removes only hits judged irrelevant with at least minConfidence. Never removed: the first 3 hits, canonical hits, core and never-forget memories; at least min(5, n) hits stay; if more than 60 % would go, all stay. Hit texts (cut to maxDocChars) go to the decision provider, so an external provider needs its data-egress acknowledgement. Skipped without waiting when the time budget, the route speed, the breaker or a busy local server say so; every failure keeps all hits. The experience level never switches this on (release after measurement). Defaults: mode off, tool false, minConfidence 0.95, maxDocChars 300, reserveMs 1500.",
+          "description": "7.26.2: asks the decision model (decisionModel) at the very end of the recall whether single hits are clearly unrelated to the query. Mode on (default since 7.26.2) asks; off changes nothing; shadow asks and logs but removes nothing; on removes only hits judged irrelevant with at least minConfidence (default 0.7). Never removed: the first 3 hits, canonical hits, core and never-forget memories; at least min(5, n) hits stay; if more than 60 % would go, all stay. Hit texts (cut to maxDocChars) go to the decision provider, so a custom host outside private networks needs its data-egress acknowledgement; the TypeSafe route counts as approved once a TypeSafe key is set up. Without a decision route (no key, provider off) the filter asks nothing and keeps every hit. Skipped without waiting when the time budget, the route speed, the breaker or a busy local server say so; every failure keeps all hits. The experience level aware turns it off; accurate and above follow this setting. Defaults: mode on, tool false, minConfidence 0.7, maxDocChars 300, reserveMs 1500.",
           "properties": {
             "mode": {
               "type": "string",
@@ -2038,14 +2038,14 @@
                 "shadow",
                 "on"
               ],
-              "default": "off"
+              "default": "on"
             },
             "tool": {
               "type": "boolean",
               "description": "Also filter the memory_recall tool (default false: only the automatic recall)."
             },
             "minConfidence": {
-              "description": "Confidence an irrelevant verdict needs: one number, or one number per route (typesafe, custom, local). Default 0.95.",
+              "description": "Confidence an irrelevant verdict needs: one number, or one number per route (typesafe, custom, local). Default 0.7.",
               "anyOf": [
                 {
                   "type": "number",

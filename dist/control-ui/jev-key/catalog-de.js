@@ -372,7 +372,7 @@ export const SETTINGS_DE = Object.freeze({
   },
   "recall.decisionFilter.mode": {
     label: "Recall-Filter (Entscheidungsmodell)",
-    help: "Fragt das Entscheidungsmodell, ob Treffer eindeutig nichts mit der Anfrage zu tun haben. Im Schattenmodus wird nur protokolliert, bei \"an\" fallen die sicheren Fälle weg. Standardmäßig aus; die Erfahrungsstufe schaltet es nie ein. Die Erinnerungstexte gehen an den Entscheidungsanbieter.",
+    help: "Fragt das Entscheidungsmodell, ob Treffer eindeutig nichts mit der Anfrage zu tun haben. Im Schattenmodus wird nur protokolliert, bei \"an\" fallen die sicheren Fälle weg. Standardmäßig an (Schwelle 0,7); er läuft nur mit einer Decision-Route, und die Erfahrungsstufe Aware schaltet ihn aus. Die Erinnerungstexte gehen an den Entscheidungsanbieter.",
   },
   "recall.keywordFallback.enabled": {
     label: "Stichwort-Fallback",

@@ -32,12 +32,12 @@ Welches Decision-Modell läuft (TypeSafe, lokal, eigener Anbieter oder aus), ble
 | --- | --- |
 | Reminder-Erkennung | Aware |
 | Capture-Aufteilung (`captureChunkingMode` automatisch) | Accurate |
-| Recall-Filter | Accurate (Zeile vorhanden, schaltet aber nie ein) |
+| Recall-Filter | Accurate (Standard an; Aware schaltet ihn aus) |
 | Emotion | Active (nur TypeSafe oder eigener Anbieter) |
 
 Ist das Modell aus oder nicht verfügbar (Anbieter `off`, `reminders.decider` ist `parser`, oder es fehlt der Schlüssel), entfällt die Nutzung still. Die Capture-Aufteilung wählt die Stufe nur, wenn `captureChunkingMode` nicht ausdrücklich gesetzt ist; sie läuft auch über einen lokalen oder eigenen Anbieter, nur `off` sperrt. Emotion läuft nur über TypeSafe oder einen eigenen Anbieter, nicht lokal.
 
-Der Recall-Filter (`recall.decisionFilter.mode`, Standard `off`) ist eine eigene Zeile, aber „Freigabe nach Messung“: Die Stufe schaltet ihn nicht ein, solange der Modus nicht ausdrücklich `shadow` oder `on` ist. Auf einer langsamen Route (lokales CPU-Modell) ruht er sichtbar mit `route-too-slow` und ruht auf der lokalen Route, bis `recall.decisionFilter.localEstimateMs` gesetzt ist; ein eigener Anbieter wird nach der ersten Messung von selbst wirksam, sobald er schnell genug ist. Externe Anbieter brauchen für ihn, die Capture-Aufteilung und Emotion die Bestätigung des Datenabflusses für den Host. `emotion.jev.agents` nimmt jede gültige Agenten-ID auf, nicht mehr nur `main`, `bernhardine` und `heisenberg`.
+Der Recall-Filter (`recall.decisionFilter.mode`, Standard `on`, Schwelle 0,7) hat eine eigene Zeile: Die Stufe schaltet ihn nicht gegen die Config ein, sie maskiert ihn nur. Unter Accurate (also Aware) ist er aus, weil Aware „ohne Zusatzkosten“ verspricht; ab Accurate gilt der Config-Wert, ein ausdrückliches `off` bleibt aus. Ungewählt gilt ebenfalls der Config-Wert. Ohne Decision-Route (kein TypeSafe-Schlüssel, Anbieter `off`) fragt er nichts. Auf einer langsamen Route (lokales CPU-Modell) ruht er sichtbar mit `route-too-slow` und ruht auf der lokalen Route, bis `recall.decisionFilter.localEstimateMs` gesetzt ist; ein eigener Anbieter wird nach der ersten Messung von selbst wirksam, sobald er schnell genug ist. Die TypeSafe-Route gilt für ihn, die Capture-Aufteilung und Emotion mit eingerichtetem Schlüssel als freigegeben; eine eigene Adresse außerhalb privater Netze braucht die Bestätigung des Datenabflusses für den Host. `emotion.jev.agents` nimmt jede gültige Agenten-ID auf, nicht mehr nur `main`, `bernhardine` und `heisenberg`.
 
 ## Hintergrundjobs
 

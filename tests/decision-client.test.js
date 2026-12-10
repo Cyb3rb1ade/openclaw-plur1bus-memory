@@ -44,14 +44,20 @@ test("typesafe route posts to the TypeSafe endpoint with its key and rejects unt
   assert.equal((await ask(client)).fallback, "invalid-response");
 });
 
-test("external routes need an acknowledgement bound to the host", async () => {
-  const base = { env: { TYPESAFE_API_KEY: "k" }, fetchers: { hostFetch: never } };
-  const blocked = createDecisionClient({ ...base, cfg: { decisionModel: { provider: "jev" } } });
+test("the TypeSafe route needs no acknowledgement once its key is set up; custom hosts do", async () => {
+  const base = { env: { TYPESAFE_API_KEY: "k" }, fetchers: { hostFetch: async () => Response.json(choiceBody) } };
+  const open = createDecisionClient({ ...base, cfg: { decisionModel: { provider: "jev" } } });
+  for (const use of ["recallFilter", "chunking", "emotion"]) assert.equal(open.peek(use).available, true, use);
+  assert.equal((await ask(open)).ok, true);
+  const noKey = createDecisionClient({ cfg: { decisionModel: { provider: "jev" } }, env: {}, fetchers: base.fetchers });
+  assert.equal(noKey.peek("recallFilter").reason, "no-credential", "without a key nothing runs");
+  const blocked = createDecisionClient({ ...base, cfg: { decisionModel: { provider: "custom", custom: { baseUrl: "https://decision.example.invalid", apiKeyEnv: "OWN_KEY" } } }, env: { OWN_KEY: "o" } });
   assert.equal((await ask(blocked)).fallback, "egress-blocked");
-  const wrongHost = createDecisionClient({ ...base, cfg: { decisionModel: { provider: "jev", acknowledgeDataEgress: true, acknowledgedHostHash: decisionHostHash("other.example") } } });
+  const wrongHost = createDecisionClient({ ...base, env: { OWN_KEY: "o" }, cfg: { decisionModel: { provider: "custom", custom: { baseUrl: "https://decision.example.invalid", apiKeyEnv: "OWN_KEY", acknowledgeDataEgress: true, acknowledgedHostHash: decisionHostHash("other.example") } } } });
   assert.equal((await ask(wrongHost)).fallback, "egress-blocked");
+  assert.equal(open.describe().acknowledged, true);
   assert.equal(blocked.describe().acknowledged, false);
-  assert.equal(blocked.describe().host, "api.typesafe.ai");
+  assert.equal(open.describe().host, "api.typesafe.ai");
   // The reminder use is not gated.
   const reminder = createDecisionClient({ ...base, cfg: { decisionModel: { provider: "jev" } } });
   assert.equal(reminder.peek("reminder").available, true);
@@ -226,7 +232,7 @@ test("invalid requests and the off route never reach the network", async () => {
 
 const structure = { structure: { type: "choice", instructions: "x", criteria: { coherent: "a", independent: "b" } } };
 
-test("a use with its own block keeps asking TypeSafe with that credential, unacknowledged, until decisionModel is set", async () => {
+test("a use with its own block keeps asking TypeSafe with that credential until decisionModel is set", async () => {
   const calls = [];
   const fetchers = { hostFetch: async (url, init) => { calls.push([url, init]); return Response.json({ answers: { structure: { choice: "coherent", confidence: 1 } } }); } };
   const cfg = { captureChunkingJev: { apiKey: "chunk-key", model: "chunk-model", timeoutMs: 4321 }, reminders: { decider: "jev", jev: { baseUrl: "http://10.0.0.5:9" } } };
@@ -239,7 +245,7 @@ test("a use with its own block keeps asking TypeSafe with that credential, unack
   assert.equal(calls[0][1].headers.Authorization, "Bearer chunk-key");
   assert.equal(JSON.parse(calls[0][1].body).model, "chunk-model");
   const explicit = createDecisionClient({ cfg: { ...cfg, decisionModel: { provider: "jev" } }, env: {}, fetchers });
-  assert.equal(explicit.peek("chunking").reason, "egress-blocked");
+  assert.equal(explicit.peek("chunking").available, true, "an explicit decisionModel needs no acknowledgement for the TypeSafe route");
   assert.equal(createDecisionClient({ cfg: {}, env: {}, fetchers }).peek("chunking").reason, "no-credential");
 });
 
