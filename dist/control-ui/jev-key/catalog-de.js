@@ -370,6 +370,10 @@ export const SETTINGS_DE = Object.freeze({
     label: "Hinweis auf flüchtige Zustände",
     help: "Kennzeichnet alternde Erinnerungen zu schnell wechselnden Fakten, damit Antworten sie prüfen.",
   },
+  "recall.decisionFilter.mode": {
+    label: "Recall-Filter (Entscheidungsmodell)",
+    help: "Fragt das Entscheidungsmodell, ob Treffer eindeutig nichts mit der Anfrage zu tun haben. Im Schattenmodus wird nur protokolliert, bei \"an\" fallen die sicheren Fälle weg. Standardmäßig aus; die Erfahrungsstufe schaltet es nie ein. Die Erinnerungstexte gehen an den Entscheidungsanbieter.",
+  },
   "recall.keywordFallback.enabled": {
     label: "Stichwort-Fallback",
     help: "Weicht auf Stichwort- und Verlaufs-Suche aus, wenn die Vektorsuche keine brauchbaren Treffer liefert.",
