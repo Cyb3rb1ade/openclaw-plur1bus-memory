@@ -1,0 +1,408 @@
+import assert from "node:assert/strict";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, it } from "node:test";
+import { connect } from "@lancedb/lancedb";
+
+import { createReembeddingCoordinator } from "../lib/reembedding/coordinator.js";
+import { createCopyDriver } from "../lib/reembedding/copy-driver.js";
+import { normalizeEmbeddingFingerprint } from "../lib/reembedding/fingerprint.js";
+import { createLanceGenerationBackend } from "../lib/reembedding/lance-backend.js";
+import { createMigrationStateStore } from "../lib/reembedding/state-store.js";
+import { createMemoryMaintenanceGate } from "../lib/memory-maintenance-gate.js";
+import { makeTempDir } from "./helpers/temp-dir.js";
+
+const sourceFingerprint = normalizeEmbeddingFingerprint({
+  provider: "local-transformers",
+  model: "source-model",
+  revision: "source-revision",
+  dimensions: 3,
+}, []);
+const remoteTarget = normalizeEmbeddingFingerprint({ provider: "openai", model: "target-model", dimensions: 4 }, []);
+const localTarget = normalizeEmbeddingFingerprint({
+  provider: "local-transformers",
+  model: "local-target",
+  revision: "local-revision",
+  dimensions: 4,
+}, []);
+
+const rowId = (index) => `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
+const makeRow = (index, text = `memory number ${index}`) => ({
+  id: rowId(index),
+  vector: [1, 0, 0],
+  text,
+  agentId: "agent-a",
+  status: "active",
+  createdAt: 1_000 + index,
+  updatedAt: 1_000 + index,
+});
+
+function vectorFor(text) {
+  return [text.length, 1, 2, 3];
+}
+
+describe("reembedding copy driver (7.27.0)", () => {
+  let root;
+  let activeRoot;
+  let stateRoot;
+  let sourceTable;
+  let opened;
+
+  const open = ({ fingerprint = remoteTarget, embedder, limits = {}, gate = createMemoryMaintenanceGate(), probes, planId = "migration-copy" } = {}) => {
+    const backend = createLanceGenerationBackend({
+      stateRoot,
+      activeRoot,
+      activeGeneration: "generation-active",
+      activeFingerprint: sourceFingerprint,
+    });
+    const stateStore = createMigrationStateStore({ stateRoot, now: () => 1_000 });
+    const embedCalls = [];
+    const coordinator = createReembeddingCoordinator({
+      stateStore,
+      backend,
+      createTargetProvider: async () => ({
+        async embedBatch(texts) {
+          embedCalls.push(texts.slice());
+          if (embedder) await embedder(texts, embedCalls.length);
+          return texts.map(vectorFor);
+        },
+        async shutdown() {},
+      }),
+      plannerDependencies: {
+        now: () => 1_000,
+        randomBytes: () => Buffer.alloc(32, 8),
+        statDisk: async () => ({ freeBytes: 1_000_000_000 }),
+        probeTargetProvider: async () => [0, 1, 2, 3],
+      },
+      runValidationProbes: async () => ({ semanticRecall: true }),
+    });
+    const driver = createCopyDriver({
+      coordinator,
+      stateStore,
+      backend,
+      maintenanceGate: gate,
+      runValidationProbes: probes || (async () => ({ semanticRecall: true })),
+      now: () => 1_000,
+      limits: { remoteBatchSize: 5, localBatchSize: 8, retryDelayMs: 0, batchRetries: 1, freezeDeltaRows: 50, ...limits },
+    });
+    const handle = { backend, stateStore, coordinator, driver, embedCalls, gate, planId, fingerprint };
+    opened.push(handle);
+    return handle;
+  };
+
+  const plan = async (handle) => {
+    const planned = await handle.coordinator.plan({
+      id: handle.planId,
+      targetGeneration: "generation-target",
+      target: { fingerprint: handle.fingerprint },
+    });
+    return { id: planned.record.id, token: planned.confirmation.token };
+  };
+
+  const targetIds = async (handle) => handle.backend.listTargetIds("generation-target", "agent-a/memories");
+  const sourceIds = async (handle) => (await handle.backend.listSourceIds("agent-a/memories")).ids;
+
+  beforeEach(async () => {
+    opened = [];
+    root = makeTempDir("plur1bus-copy-driver-");
+    activeRoot = join(root, "active");
+    stateRoot = join(root, "state");
+    const db = await connect(join(activeRoot, "agent-a"));
+    sourceTable = await db.createTable("memories", Array.from({ length: 23 }, (_, index) => makeRow(index + 1)));
+  });
+
+  afterEach(async () => {
+    for (const handle of opened) {
+      try { await handle.driver.stop(); } catch { /* already stopped */ }
+      try { await handle.coordinator.shutdown(); } catch { /* already closed */ }
+    }
+  });
+
+  it("copies across several batches, yields a validated generation and records progress", async () => {
+    const handle = open();
+    const { id, token } = await plan(handle);
+    const started = await handle.driver.start({ id, token });
+    assert.equal(started.state, "running");
+    await handle.driver.whenIdle();
+
+    const record = handle.stateStore.get(id);
+    assert.equal(record.state, "ready_to_switch");
+    assert.ok(handle.embedCalls.length >= 5, "23 rows at batch size 5 need at least five provider calls");
+    assert.deepStrictEqual(await targetIds(handle), await sourceIds(handle));
+    assert.equal(record.receipts.validation.rows, 23);
+    assert.equal(record.receipts.validation.dimensions, 4);
+    assert.equal(record.receipts.validation.semanticRecall, true);
+    assert.equal(record.receipts.copy.rowsWritten, 23);
+    assert.equal(record.receipts.copy.history[0].changes, 23);
+    const status = handle.driver.status(id);
+    assert.equal(status.active, false);
+    assert.equal(status.progress.percent, 100);
+    assert.equal(handle.gate.status().active, false);
+    assert.equal(await handle.driver.verifySourceUnchanged(record), undefined);
+  });
+
+  it("pulls in rows that were added, changed or deleted while the copy ran", async () => {
+    const handle = open({
+      embedder: async (_texts, call) => {
+        if (call !== 2) return;
+        await sourceTable.add([makeRow(100), makeRow(101)]);
+        await sourceTable.update({ where: `id = '${rowId(1)}'`, values: { text: "memory number one, reworded" } });
+        await sourceTable.delete(`id = '${rowId(2)}'`);
+        await sourceTable.delete(`id = '${rowId(20)}'`);
+      },
+    });
+    const { id, token } = await plan(handle);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+
+    const record = handle.stateStore.get(id);
+    assert.equal(record.state, "ready_to_switch", JSON.stringify(record.error));
+    const ids = await targetIds(handle);
+    assert.deepStrictEqual(ids, await sourceIds(handle));
+    assert.ok(ids.includes(rowId(100)) && ids.includes(rowId(101)));
+    assert.ok(!ids.includes(rowId(2)) && !ids.includes(rowId(20)));
+    const [reworded] = await handle.backend.readBackTargetRows("generation-target", "agent-a/memories", [rowId(1)]);
+    assert.equal(reworded.text, "memory number one, reworded");
+    assert.deepStrictEqual(reworded.vector.map((value) => Math.round(value)), vectorFor("memory number one, reworded"));
+    assert.ok(record.receipts.copy.pass >= 2, "a delta pass followed the first pass");
+    assert.equal(record.receipts.validation.rows, 23);
+    assert.ok(record.receipts.copy.history.some((entry) => entry.pass === 2 && entry.changes >= 2));
+  });
+
+  it("continues after a restart in the middle of the copy without re-embedding finished rows", async () => {
+    const first = open({
+      embedder: async (_texts, call) => {
+        if (call === 3) void first.driver.stop();
+      },
+    });
+    const { id, token } = await plan(first);
+    await first.driver.start({ id, token });
+    await first.driver.whenIdle();
+    const interrupted = first.stateStore.get(id);
+    assert.equal(interrupted.state, "running");
+    assert.equal(interrupted.receipts.copy.interrupted, true);
+    assert.ok(interrupted.receipts.copy.passRowsDone > 0 && interrupted.receipts.copy.passRowsDone < 23);
+    assert.equal(first.driver.status(id).progress.etaMs > 0, true);
+    await first.coordinator.shutdown();
+
+    // A new process: new store, backend, coordinator and driver on the same files.
+    const second = open();
+    const status = second.driver.status(id);
+    assert.equal(status.active, false);
+    assert.equal(status.record.state, "running");
+    await second.driver.start({ id, token });
+    await second.driver.whenIdle();
+
+    const record = second.stateStore.get(id);
+    assert.equal(record.state, "ready_to_switch", JSON.stringify(record.error));
+    const embeddedTexts = [...first.embedCalls, ...second.embedCalls].flat();
+    assert.equal(new Set(embeddedTexts).size, embeddedTexts.length, "no row is embedded twice across the restart");
+    assert.equal(embeddedTexts.length, 23);
+    assert.deepStrictEqual(await targetIds(second), await sourceIds(second));
+  });
+
+  it("pauses at a batch boundary, persists the pause and continues on start", async () => {
+    const handle = open({
+      embedder: async (_texts, call) => {
+        if (call === 2) void handle.driver.pause({ id: "migration-copy" });
+      },
+    });
+    const { id, token } = await plan(handle);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    let record = handle.stateStore.get(id);
+    assert.equal(record.state, "running");
+    assert.equal(record.receipts.copy.paused, true);
+    assert.equal(handle.driver.status(id).progress.paused, true);
+    const callsAtPause = handle.embedCalls.length;
+
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    record = handle.stateStore.get(id);
+    assert.equal(record.state, "ready_to_switch");
+    assert.equal(record.receipts.copy.paused, false);
+    assert.ok(handle.embedCalls.length > callsAtPause);
+  });
+
+  it("keeps the freeze short: the last delta is the only embedding done behind the gate", async () => {
+    const baseGate = createMemoryMaintenanceGate();
+    let sneaked = false;
+    const gate = {
+      status: baseGate.status,
+      exit: baseGate.exit,
+      async enter(input) {
+        if (!sneaked) {
+          sneaked = true;
+          await sourceTable.add([makeRow(200)]);
+        }
+        return baseGate.enter(input);
+      },
+    };
+    const gated = [];
+    const handle = open({
+      gate,
+      limits: { remoteBatchSize: 10 },
+      embedder: async (texts) => { if (baseGate.status().active) gated.push(...texts); },
+    });
+    const { id, token } = await plan(handle);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+
+    const record = handle.stateStore.get(id);
+    assert.equal(record.state, "ready_to_switch", JSON.stringify(record.error));
+    assert.deepStrictEqual(gated, [makeRow(200).text], "only the one late row is embedded while writes are frozen");
+    assert.equal(record.receipts.validation.finalDeltaRows, 1);
+    assert.equal(typeof record.receipts.validation.freezeMs, "number");
+    assert.equal(baseGate.status().active, false);
+    assert.deepStrictEqual(await targetIds(handle), await sourceIds(handle));
+  });
+
+  it("refuses a switch after later source writes until a catch-up pulled them in", async () => {
+    const handle = open();
+    const { id, token } = await plan(handle);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    assert.equal(handle.stateStore.get(id).state, "ready_to_switch");
+
+    await sourceTable.add([makeRow(300)]);
+    await assert.rejects(
+      handle.driver.verifySourceUnchanged(handle.stateStore.get(id)),
+      (error) => error.code === "reembedding_source_changed",
+    );
+    await handle.driver.catchUp({ id, token });
+    await handle.driver.whenIdle();
+    const record = handle.stateStore.get(id);
+    assert.equal(record.state, "ready_to_switch", JSON.stringify(record.error));
+    assert.ok((await targetIds(handle)).includes(rowId(300)));
+    assert.equal(await handle.driver.verifySourceUnchanged(record), undefined);
+  });
+
+  it("ends in failed with a reason when the provider keeps failing", async () => {
+    const handle = open({ embedder: async () => { throw new Error("provider down"); } });
+    const { id, token } = await plan(handle);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    const record = handle.stateStore.get(id);
+    assert.equal(record.state, "failed");
+    assert.equal(record.error.code, "provider_error");
+    assert.match(record.error.message, /provider down/);
+    assert.equal(handle.driver.status(id).active, false);
+    assert.equal(handle.gate.status().active, false);
+  });
+
+  it("ends in failed when validation fails and always releases the freeze gate", async () => {
+    const handle = open({ probes: async () => ({ semanticRecall: false }) });
+    const { id, token } = await plan(handle);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    const record = handle.stateStore.get(id);
+    assert.equal(record.state, "failed");
+    assert.equal(record.error.code, "validation_failed");
+    assert.equal(handle.gate.status().active, false);
+  });
+
+  it("fails with a reason when the set of source tables changes during the copy", async () => {
+    const handle = open({
+      embedder: async (_texts, call) => {
+        if (call !== 1) return;
+        const db = await connect(join(activeRoot, "agent-b"));
+        await db.createTable("memories", [makeRow(500)]);
+      },
+    });
+    const { id, token } = await plan(handle);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    const record = handle.stateStore.get(id);
+    assert.equal(record.state, "failed");
+    assert.equal(record.error.code, "source_table_set_changed");
+  });
+
+  it("fails with delta_not_converging when the source never settles", async () => {
+    let counter = 1_000;
+    const handle = open({
+      limits: { remoteBatchSize: 10, freezeDeltaRows: 1, maxPasses: 3 },
+      embedder: async () => { await sourceTable.add([makeRow(counter += 1), makeRow(counter += 1), makeRow(counter += 1)]); },
+    });
+    const { id, token } = await plan(handle);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    const record = handle.stateStore.get(id);
+    assert.equal(record.state, "failed");
+    assert.equal(record.error.code, "delta_not_converging");
+  });
+
+  it("sizes batches by provider type: local targets small, remote targets large", async () => {
+    const rows = Array.from({ length: 100 }, (_, index) => makeRow(1_000 + index));
+    await sourceTable.add(rows);
+
+    const local = open({ fingerprint: localTarget, limits: { remoteBatchSize: 64, localBatchSize: 8 }, planId: "migration-local" });
+    const localPlan = await plan(local);
+    await local.driver.start(localPlan);
+    await local.driver.whenIdle();
+    assert.equal(local.stateStore.get(localPlan.id).state, "ready_to_switch");
+    assert.equal(Math.max(...local.embedCalls.map((call) => call.length)), 8);
+    await local.coordinator.shutdown();
+  });
+
+  it("uses the remote batch size for remote targets", async () => {
+    await sourceTable.add(Array.from({ length: 100 }, (_, index) => makeRow(1_000 + index)));
+    const remote = open({ limits: { remoteBatchSize: 64 } });
+    const remotePlan = await plan(remote);
+    await remote.driver.start(remotePlan);
+    await remote.driver.whenIdle();
+    assert.equal(remote.stateStore.get(remotePlan.id).state, "ready_to_switch");
+    assert.equal(Math.max(...remote.embedCalls.map((call) => call.length)), 64);
+  });
+
+  it("throttles local batches with the configured duty cycle and yields in between", async () => {
+    const sleeps = [];
+    const handle = open({ fingerprint: localTarget, limits: { localDutyCycle: 0.5, minDelayMs: 7 } });
+    // Re-open the driver with an injected sleep to observe the throttle.
+    const driver = createCopyDriver({
+      coordinator: handle.coordinator,
+      stateStore: handle.stateStore,
+      backend: handle.backend,
+      maintenanceGate: handle.gate,
+      runValidationProbes: async () => ({ semanticRecall: true }),
+      now: () => 1_000,
+      sleep: async (ms) => { sleeps.push(ms); },
+      limits: { localDutyCycle: 0.5, minDelayMs: 7 },
+    });
+    const { id, token } = await plan(handle);
+    await driver.start({ id, token });
+    await driver.whenIdle();
+    assert.equal(handle.stateStore.get(id).state, "ready_to_switch");
+    assert.ok(sleeps.length >= 3 && sleeps.every((ms) => ms >= 7), `sleeps: ${sleeps}`);
+  });
+
+  it("keeps the 7.26.1 behavior without a driver: nothing runs, legacy resume refuses driver-managed records", async () => {
+    const handle = open();
+    assert.equal(handle.driver.status("migration-copy"), null);
+    const { id, token } = await plan(handle);
+    assert.equal(handle.stateStore.get(id).state, "planned");
+    assert.equal(handle.stateStore.get(id).receipts.copy, undefined);
+    assert.equal(handle.embedCalls.length, 0);
+
+    // The legacy coordinator path still works on a fresh plan without the driver.
+    const legacy = await handle.coordinator.apply({ id, token });
+    assert.equal(legacy.state, "running");
+    assert.equal(legacy.receipts.copy, undefined);
+    assert.equal(legacy.cursor.completedRows, 8);
+  });
+
+  it("refuses to hand a driver-managed migration to the legacy batch loop", async () => {
+    const handle = open({ embedder: async (_texts, call) => { if (call === 2) void handle.driver.stop(); } });
+    const { id, token } = await plan(handle);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    assert.equal(handle.stateStore.get(id).state, "running");
+    await assert.rejects(handle.coordinator.resume({ id, token }), /driver-managed/);
+  });
+
+  it("rejects a wrong confirmation token without touching the migration", async () => {
+    const handle = open();
+    const { id } = await plan(handle);
+    await assert.rejects(handle.driver.start({ id, token: "reemb_v1_" + "A".repeat(43) }), /invalid or expired/);
+    assert.equal(handle.stateStore.get(id).state, "planned");
+    assert.equal(handle.driver.status(id).active, false);
+  });
+});

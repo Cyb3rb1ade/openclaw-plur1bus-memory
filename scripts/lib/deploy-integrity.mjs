@@ -340,6 +340,7 @@ export const DEPLOY_FILES = [
   // ── copy-on-write embedding migration (v7.5.0) ───────────────────────────
   "lib/reembedding/confirmation.js",
   "lib/reembedding/coordinator.js",
+  "lib/reembedding/copy-driver.js",
   "lib/reembedding/fingerprint.js",
   "lib/reembedding/generation-layout.js",
   "lib/reembedding/lance-backend.js",

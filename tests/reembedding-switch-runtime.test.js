@@ -93,6 +93,22 @@ describe("maintenance-gated generation switch", () => {
     await recovery.shutdown();
   });
 
+  it("lets verifySourceUnchanged veto a switch before any state change and still releases the gate", async () => {
+    const stateStore = createMigrationStateStore({ stateRoot, now: () => 1_000 });
+    const { token } = await readyRecord(stateStore);
+    const events = [];
+    const runtime = createReembeddingSwitchRuntime({
+      stateStore,
+      now: () => 1_000,
+      maintenanceGate: { enter: async () => events.push("gate:enter"), exit: async () => events.push("gate:exit") },
+      mutateSelection: async () => events.push("mutate"),
+      verifySourceUnchanged: async () => { throw new Error("source changed"); },
+    });
+    await assert.rejects(runtime.switchGeneration({ id: "migration-0001", token }), /source changed/);
+    assert.deepStrictEqual(events, ["gate:enter", "gate:exit"]);
+    assert.equal(stateStore.get("migration-0001").state, "ready_to_switch");
+  });
+
   it("accepts the originally bound token after expiry but rejects a different token", async () => {
     const stateStore = createMigrationStateStore({ stateRoot, now: () => 1_000 });
     const { token } = await readyRecord(stateStore);
