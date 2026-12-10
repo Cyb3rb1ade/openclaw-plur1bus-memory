@@ -370,6 +370,41 @@ export function createTurnCapture(ctx) {
   let warnedIncognitoClassifierDegraded = false;
   const warnLightDreamLedgerUnwritable = createLightDreamLedgerWarnOnce(host.logger);
 
+  const MAINTENANCE_DEFER_MAX = 50;
+  const MAINTENANCE_DEFER_POLL_MS = ctx.maintenanceDeferPollMs ?? 2_000;
+  const MAINTENANCE_DEFER_GIVE_UP_MS = 15 * 60 * 1000;
+  let deferredCaptures = 0;
+  const deferCaptureUntilMaintenanceEnds = (check, run) => {
+    if (deferredCaptures >= MAINTENANCE_DEFER_MAX) {
+      trySafeWarn(host.logger, "auto-capture.deferred-queue-full", new Error("capture dropped during memory maintenance: deferred queue is full"));
+      return;
+    }
+    deferredCaptures += 1;
+    const startedAt = Date.now();
+    const poll = () => {
+      let decision;
+      try { decision = check(); } catch (error) {
+        deferredCaptures -= 1;
+        trySafeWarn(host.logger, "auto-capture.deferred-check", error);
+        return;
+      }
+      if (decision.allowed) {
+        deferredCaptures -= 1;
+        Promise.resolve().then(run).catch((error) => trySafeWarn(host.logger, "auto-capture.deferred-run", error));
+        return;
+      }
+      if (decision.reason !== "migration_switching" || Date.now() - startedAt > MAINTENANCE_DEFER_GIVE_UP_MS) {
+        deferredCaptures -= 1;
+        trySafeWarn(host.logger, "auto-capture.deferred-dropped", new Error("capture dropped: memory maintenance did not end in time"));
+        return;
+      }
+      const timer = setTimeout(poll, MAINTENANCE_DEFER_POLL_MS);
+      timer.unref?.();
+    };
+    const timer = setTimeout(poll, MAINTENANCE_DEFER_POLL_MS);
+    timer.unref?.();
+  };
+
   return async function captureTurn(event, hookCtx, opts = {}) {
     const runStartedAt = Number.isFinite(event?.durationMs) && event.durationMs >= 0
       ? Date.now() - event.durationMs
@@ -458,6 +493,14 @@ export function createTurnCapture(ctx) {
       } catch (err) {
         host.logger.debug(`memory-lancedb-namespaced: capture memory context unavailable: ${describeError(err)}`);
       }
+    }
+    // 7.27.0: a re-embedding freeze or switch is short and retryable; keep the turn and capture it afterwards
+    // instead of losing it. In memory only and bounded; a restart drops what is still waiting.
+    if (!opts.deferredCapture && workspacePolicyGuard.automatic(memoryCtx).reason === "migration_switching") {
+      deferCaptureUntilMaintenanceEnds(() => workspacePolicyGuard.automatic(memoryCtx), () => {
+        const { signal: _staleSignal, ...rest } = opts;
+        return captureTurn(event, hookCtx, { ...rest, deferredCapture: true });
+      });
     }
     if (!workspacePolicyGuard.automatic(memoryCtx).allowed) return undefined;
 

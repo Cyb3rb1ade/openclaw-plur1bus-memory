@@ -130,7 +130,11 @@ class MemoryDB {
     lancedbProvider = null,
     halfLifeOverrides = {},
     identity = null,
+    writeGate = null,
   } = {}) {
+    if (writeGate !== null && typeof writeGate !== "function") {
+      throw new TypeError("MemoryDB writeGate must be a function");
+    }
     if (pathGuard !== null && typeof pathGuard !== "function") {
       throw new TypeError("MemoryDB pathGuard must be a function");
     }
@@ -154,6 +158,7 @@ class MemoryDB {
     this.identityStatus = this.identity ? "configured" : "legacy";
     this.logger = logger;
     this.readOnly = readOnly === true;
+    this.writeGate = writeGate;
     this.pathGuard = pathGuard;
     this.directoryCapability = directoryCapability;
     this.secureDirectoryRequired = secureDirectoryRequired === true;
@@ -471,6 +476,8 @@ class MemoryDB {
     if (this.readOnly) {
       throw new Error(`MemoryDB.${operation} rejected: database is read-only`);
     }
+    // 7.27.0: re-embedding freeze/switch; the gate throws a retryable migration_switching error.
+    this.writeGate?.(operation);
   }
 
   _assertTrustedPath() {

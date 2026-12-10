@@ -78,8 +78,14 @@ je Workspace in `vectors.<n>.f32` und `vector-index.json`, im alten Raum.
   Raums liest sich als leer und wird nicht beschrieben, auch bei gleicher
   Dimension. Ohne Marke (jede Installation vor einem Umschalten) ändert sich
   nichts.
-- Vektoren von Verhaltenskarten und Turn-Journal gehören nicht dazu; sie
-  fallen nach dem Umschalten auf lexikalische Suche zurück.
+- Vektoren von Verhaltenskarten, Turn-Journal und veralteten Kandidaten gehören
+  nicht dazu; sie verlassen den Live-Index. `neo`-Status und Umschalt-Ergebnis
+  nennen die Zahl je Workspace (`unmigratedVectors`). Sie bleiben in
+  `neo-backup/`. Solange eine Generation den Sidecar übernommen hat
+  (`adopted`), verweigern `discard` und `cleanup` ihr Löschen; `cancel` und
+  `discard` spielen den alten Sidecar vorher zurück. Gelingt das für einen
+  Workspace nicht, meldet `revertSwitch` ihn (`failed`) und gibt die Sicherung
+  nicht frei; ein erneuter Aufruf versucht es wieder.
 - Die vorherigen Vektordateien bleiben in `generations/<id>/neo-backup/`
   (Hardlink). Schlägt das Umschalten fehl oder wird zurückgerollt, werden sie
   zurückgespielt. Eine Migration vor 7.27 (ohne Kopier-Job) braucht den Schritt
@@ -116,6 +122,28 @@ Probiere den Wechsel zuerst an einem Snapshot oder an einem kleinen Agenten:
 3. Recall-Ergebnisse vergleichen, dann `rollback --acknowledge-lost-writes`
    üben.
 4. Erst danach den großen Agenten migrieren, mit Chat-Ruhe und Sicherung.
+
+## Schreibsperre und Freeze
+
+- Das Wartungs-Gate sperrt nicht nur Hooks und Tools: jede Schreiboperation
+  des Live-Speichers (`store`, `storeBatch`, `update`, `delete`, `tombstone`,
+  `purgeExpired`, `reindex`) wirft während des Gates `migration_switching`
+  (wiederholbar). Das gilt auch für Konsolidierung, Kompaktierung, Träume,
+  Importe und Crons. Die Ziel-Generation ist ausgenommen. Das Gate prüft nur
+  die Sperre dieses Prozesses; der dauerhafte Zustand `switching` wirkt weiter
+  über Hooks und Tools.
+- Der Freeze (letzte Delta-Runde) ist auf `freezeMaxMs` begrenzt (5 Minuten).
+  Danach wird das Gate freigegeben und die Kopie holt ungesperrt nach; nach
+  `maxFreezeAttempts` Versuchen endet die Migration mit `source_not_quiescent`.
+- Eine Konversation, die in den Freeze fällt, wird nicht verworfen: der Capture
+  wartet im Speicher (höchstens 50, bis 15 Minuten) und läuft nach dem Gate. Ein
+  Neustart verwirft die Wartenden.
+- Ohne jede Migration (kein Eintrag ab `ready_to_switch`, keine aktive
+  Generation) registriert die Engine keinen Embedding-Raum: keine Stempel auf
+  Link- und Lens-Index, keine Marker-Abfragen. Das Verhalten ist das von 7.26.1.
+- `apiKeyEnv` akzeptiert jeden Namen einer Umgebungsvariable und sendet ihren
+  Wert als Bearer an den gewählten Endpunkt. Nur für Admins (`operator.admin`);
+  den Namen prüfen.
 
 ## Grenzen
 

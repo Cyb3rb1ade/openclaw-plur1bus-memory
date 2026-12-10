@@ -47,7 +47,7 @@ describe("reembedding copy driver (7.27.0)", () => {
   let sourceTable;
   let opened;
 
-  const open = ({ fingerprint = remoteTarget, embedder, limits = {}, gate = createMemoryMaintenanceGate(), probes, planId = "migration-copy" } = {}) => {
+  const open = ({ fingerprint = remoteTarget, embedder, limits = {}, gate = createMemoryMaintenanceGate(), probes, planId = "migration-copy", logger, monotonicNow } = {}) => {
     const backend = createLanceGenerationBackend({
       stateRoot,
       activeRoot,
@@ -82,6 +82,8 @@ describe("reembedding copy driver (7.27.0)", () => {
       maintenanceGate: gate,
       runValidationProbes: probes || (async () => ({ semanticRecall: true })),
       now: () => 1_000,
+      ...(logger ? { logger } : {}),
+      ...(monotonicNow ? { monotonicNow } : {}),
       limits: { remoteBatchSize: 5, localBatchSize: 8, retryDelayMs: 0, batchRetries: 1, freezeDeltaRows: 50, ...limits },
     });
     const handle = { backend, stateStore, coordinator, driver, embedCalls, gate, planId, fingerprint };
@@ -287,6 +289,63 @@ describe("reembedding copy driver (7.27.0)", () => {
     assert.match(record.error.message, /provider down/);
     assert.equal(handle.driver.status(id).active, false);
     assert.equal(handle.gate.status().active, false);
+  });
+
+  it("never writes a provider secret into the state, the error or the log", async () => {
+    const lines = [];
+    const logger = { info() {}, debug() {}, error() {}, warn: (...args) => lines.push(args.map(String).join(" ")) };
+    const secret = "sk-test-SECRETSECRET1234567890abcdef";
+    const handle = open({ logger, embedder: async () => { throw new Error(`401 Authorization: Bearer ${secret} rejected`); } });
+    const { id, token } = await plan(handle);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    const record = handle.stateStore.get(id);
+    assert.equal(record.state, "failed");
+    assert.ok(!JSON.stringify(record).includes(secret), "state record");
+    assert.ok(!lines.join("\n").includes(secret), "log lines");
+    assert.ok(lines.length > 0, "the retry was logged");
+  });
+
+  it("releases the gate when the frozen pass exceeds its time limit and finishes unfrozen", async () => {
+    const baseGate = createMemoryMaintenanceGate();
+    let sneaked = false;
+    const gate = {
+      status: baseGate.status,
+      exit: baseGate.exit,
+      async enter(input) {
+        if (!sneaked) {
+          sneaked = true;
+          await sourceTable.add([makeRow(200), makeRow(201), makeRow(202)]);
+        }
+        return baseGate.enter(input);
+      },
+    };
+    const gated = [];
+    let fakeClock = 0;
+    const lines = [];
+    const logger = { info() {}, debug() {}, error() {}, warn: (...args) => lines.push(args.map(String).join(" ")) };
+    const handle = open({
+      gate,
+      logger,
+      limits: { remoteBatchSize: 1, freezeMaxMs: 500 },
+      monotonicNow: () => fakeClock,
+      embedder: async (texts) => {
+        if (baseGate.status().active) {
+          gated.push(...texts);
+          fakeClock += 1_000; // each embedding behind the gate "takes" a second
+
+        }
+      },
+    });
+    const { id, token } = await plan(handle);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    const record = handle.stateStore.get(id);
+    assert.equal(record.state, "ready_to_switch", JSON.stringify(record.error));
+    assert.deepStrictEqual(gated, ["memory number 200"], "the gate was released after the first late row");
+    assert.ok(lines.some((line) => line.includes("freeze released")));
+    assert.equal(baseGate.status().active, false);
+    assert.deepStrictEqual(await targetIds(handle), await sourceIds(handle));
   });
 
   it("ends in failed when validation fails and always releases the freeze gate", async () => {
