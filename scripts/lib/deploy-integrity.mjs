@@ -485,6 +485,13 @@ export const DEPLOY_FILES = [
   // ── media space, intake (B1-6) ─────────────────────────────────────────────
   "engine/capture/media-intake.js",
   "lib/media/queue.js",
+  // ── media space, worker and description (B1-7) ─────────────────────────────────
+  "engine/jobs/media-embed.js",
+  "engine/jobs/media-describe.js",
+  "engine/commands/media-command.js",
+  "adapter/openclaw/register-media-worker.js",
+  "lib/media/reconcile.js",
+  "lib/media/reembed.js",
   // ── media space, managed LiteRT-LM slot and catalog (B1-3) ─────────────────────
   "lib/local-inference/litert-install.js",
   "lib/local-inference/litert-output.js",
