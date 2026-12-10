@@ -21,6 +21,7 @@ import {
   renderBadge,
   renderEmbeddingsView,
   renderFeaturesView,
+  mediaResultSummary,
   renderHelpTip,
   renderModelsView,
   renderOverviewView,
@@ -448,6 +449,9 @@ export function mountPlur1busApp(container, initialContext = {}) {
     instance: null,
     // 7.27.0: status of the media space ({data, error}); asked for administrators only, stays null otherwise.
     media: null,
+    // 7.27.0: text fields of the media card and the last answer of an administrator action (codes and numbers only).
+    mediaDraft: {},
+    mediaLast: null,
     instDraft: {},
     // UI state preserved across refreshes
     partitionTab: "agents",
@@ -625,7 +629,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
   // The media card asks only for administrators: everyone else sends no extra request and sees no card without a configuration.
   async function loadMedia() {
     if (disposed) return;
-    if (!computeWriteGates().canAdminAll || typeof host?.request !== "function") {
+    if (typeof host?.request !== "function") {
       state.media = null;
       return;
     }
@@ -653,7 +657,12 @@ export function mountPlur1busApp(container, initialContext = {}) {
       const res = await host.request(method, request);
       state.busyKeys.delete(busyKey);
       const code = typeof res?.code === "string" ? res.code : "failed";
-      pushToast(res?.ok === true ? t("mediaDone", { code }) : t("mediaRefused", { code }), res?.ok === true ? "is-ok" : "is-warn");
+      const vars = { code, list: Array.isArray(res?.missing) ? res.missing.join(", ") : "", n: Number.isFinite(res?.affected) ? res.affected : 0 };
+      const known = t(`mediaCode_${code}`, vars);
+      const message = known !== `mediaCode_${code}` ? known : t(res?.ok === true ? "mediaDone" : "mediaRefused", vars);
+      const summary = mediaResultSummary(res);
+      state.mediaLast = { ok: res?.ok === true, code, text: summary ? `${message} (${summary})` : message };
+      pushToast(message, res?.ok === true ? "is-ok" : "is-warn");
       await loadMedia();
       await loadInstance();
       render();
