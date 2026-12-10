@@ -490,6 +490,8 @@ export const DEPLOY_FILES = [
   "engine/jobs/media-describe.js",
   "engine/commands/media-command.js",
   "adapter/openclaw/register-media-worker.js",
+  "adapter/openclaw/register-media-api.js",
+  "lib/media/admin.js",
   "lib/media/reconcile.js",
   "lib/media/reembed.js",
   // ── media space, managed LiteRT-LM slot and catalog (B1-3) ─────────────────────

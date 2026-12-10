@@ -8,7 +8,8 @@ import { clear as clearRegistry, setCurrent as setRegistry } from "../../lib/loc
 import { createInstanceRuntime } from "../../lib/local-inference/runtime.js";
 import { createDecisionHandle } from "../../lib/local-inference/decision-handle.js";
 import {
-  updateEndpoint, withEndpoint, withEndpointEgress, withLocal, withoutEndpoint, withoutProfile, withProfile, withSlot, withUse,
+  updateEndpoint, withEndpoint, withEndpointEgress, withEndpointMedia, withEndpointMediaEgress, withLitert, withLocal, withoutEndpoint,
+  withoutProfile, withProfile, withProfileMediaCanary, withSlot, withUse,
 } from "../../lib/local-inference/settings.js";
 import { runtimeArtifact } from "../../lib/local-decision/artifacts.js";
 import { decisionError } from "../../lib/local-decision/download.js";
@@ -38,7 +39,14 @@ const OPERATION_FIELDS = {
   stop: ["operation", "slot"],
   restart: ["operation", "slot"],
   "set-local": ["operation", "threads", "wire"],
+  // 7.27.0 media (B1-10), appended: own acknowledgement per purpose, endpoint media blocks, LiteRT settings, canary reference.
+  "acknowledge-media-egress": ["operation", "id", "kind"],
+  "revoke-media-egress": ["operation", "id", "kind"],
+  "set-endpoint-media": ["operation", "id", "kind", "value"],
+  "set-litert": ["operation", "python", "wheelDir", "cpuList"],
+  "store-media-canary": ["operation", "id", "modality"],
 };
+const MEDIA_KINDS = ["mediaEmbedding", "description"];
 /** The operations of the admin interface (spec 7.1). */
 export const INSTANCE_OPERATIONS = Object.freeze(Object.keys(OPERATION_FIELDS));
 
@@ -93,6 +101,15 @@ export function validateInstanceRequest(raw) {
           && !(raw.file !== undefined && raw.model !== undefined);
       case "cancel-install": case "uninstall": case "start": case "stop": case "restart":
         return isSlot(raw.slot);
+      case "acknowledge-media-egress": case "revoke-media-egress":
+        return isText(raw.id) && MEDIA_KINDS.includes(raw.kind);
+      case "set-endpoint-media":
+        return isText(raw.id) && MEDIA_KINDS.includes(raw.kind) && (raw.value === null || (Boolean(raw.value) && typeof raw.value === "object" && !Array.isArray(raw.value)));
+      case "set-litert":
+        return ["python", "wheelDir", "cpuList"].every(key => raw[key] === undefined || raw[key] === null || isText(raw[key]))
+          && ["python", "wheelDir", "cpuList"].some(key => raw[key] !== undefined);
+      case "store-media-canary":
+        return isText(raw.id) && (raw.modality === "image" || raw.modality === "audio");
       case "set-local":
         return (raw.threads === undefined || raw.threads === null || (Number.isInteger(raw.threads) && raw.threads >= 1 && raw.threads <= 1024))
           && (raw.wire === undefined || raw.wire === "systemone" || raw.wire === "chat")
@@ -449,6 +466,33 @@ export function createInstanceController({
       }
       case "restart":
         return { ok: true, code: supervisor.restart(request.slot) ? "restart_started" : "restart_unchanged", slot: request.slot };
+      case "acknowledge-media-egress": case "revoke-media-egress": {
+        const on = request.operation === "acknowledge-media-egress";
+        const meta = await writeBlock(writer, edit => withEndpointMediaEgress(edit, request.id, request.kind, on));
+        return { ok: true, code: request.operation.replace(/-/g, "_"), id: request.id, kind: request.kind, host: meta.host };
+      }
+      case "set-endpoint-media": {
+        await writeBlock(writer, edit => withEndpointMedia(edit, request.id, request.kind, request.value, ctx));
+        return { ok: true, code: request.value === null ? "endpoint_media_removed" : "endpoint_media_set", id: request.id, kind: request.kind };
+      }
+      case "set-litert": {
+        const { operation: _operation, ...patch } = request;
+        await writeBlock(writer, edit => withLitert(edit, patch, ctx));
+        reconcile();
+        return { ok: true, code: "litert_set" };
+      }
+      case "store-media-canary": {
+        if (!live) throw decisionError("runtime_unavailable");
+        const config = current();
+        const endpoint = config.endpoints.find(entry => entry.id === request.id);
+        const profileId = endpoint?.mediaEmbedding?.profile;
+        if (!profileId) throw decisionError("endpoint_unknown");
+        // Only the fixed probe constant is sent, and only to an endpoint with its own media acknowledgement (the runtime refuses otherwise).
+        const reference = await live.mediaCanaryReference({ id: request.id, modality: request.modality });
+        if (!reference.ok) return { ok: false, code: reference.code === "no-candidate" ? "not_ready" : reference.code === "capability-missing" ? "capability_missing" : "failed", reason: reference.code };
+        await writeBlock(writer, edit => withProfileMediaCanary(edit, profileId, request.modality, reference.vector));
+        return { ok: true, code: "media_canary_stored", id: request.id, modality: request.modality, profile: profileId };
+      }
       case "set-local": {
         const { operation: _operation, ...patch } = request;
         await writeBlock(writer, edit => withLocal(edit, patch, ctx));

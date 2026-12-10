@@ -498,6 +498,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
         reminderDecisionRuntime,
         localInferenceRuntime,
         mediaWorker,
+        mediaSpaceHandle,
         namespaceLayout,
         normalizedEmbeddingCfg,
         obsidianVaultsConfirmed,

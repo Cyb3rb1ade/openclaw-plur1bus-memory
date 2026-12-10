@@ -94,6 +94,8 @@ test("every operation of the controller has a CLI verb or sub-verb", () => {
   const covered = new Set([
     "add", "remove", "probe", "set-use", "install", "cancel-install", "uninstall", "start", "stop", "restart", "acknowledge-egress", "revoke-egress",
     "profile-add", "profile-remove",
+    // 7.27.0 B1-10: the media verbs of `openclaw plur1bus media` send these (ack, revoke, endpoint, canary; install --wheel-dir).
+    "acknowledge-media-egress", "revoke-media-egress", "set-endpoint-media", "set-litert", "store-media-canary",
   ]);
   const notOnTheCommandLine = new Set(["update", "set-local", "cancel-install"]);
   for (const operation of INSTANCE_OPERATIONS) {
@@ -265,5 +267,5 @@ test("the maintenance hook registers the decision and the instance CLI side by s
   const program = new Command();
   const root = program.command("plur1bus");
   registerMaintenanceCli(root, { callGateway: async () => ({ ok: true }), write() {}, setExitCode() {} });
-  assert.deepEqual(root.commands.map(command => command.name()).sort(), ["decision", "instance"]);
+  assert.deepEqual(root.commands.map(command => command.name()).sort(), ["decision", "instance", "media"]);
 });

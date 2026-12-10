@@ -131,6 +131,7 @@ const ADAPTER_PATHS = Object.freeze({
   localInferenceSupervisor: "adapter/openclaw/local-inference-supervisor.js",
   localInference: "adapter/openclaw/register-local-inference.js",
   mediaWorker: "adapter/openclaw/register-media-worker.js",
+  mediaApi: "adapter/openclaw/register-media-api.js",
   registerInstanceApi: "adapter/openclaw/register-instance-api.js",
   reminderDelivery: "adapter/openclaw/register-reminder-delivery.js",
   reminderQuestions: "adapter/openclaw/register-reminder-questions.js",

@@ -161,7 +161,7 @@ test("requests are validated strictly and need the config writer", async () => {
     assert.equal(result.code, "denied_value", JSON.stringify(bad));
   }
   assert.deepEqual(await controller.apply({ operation: "set-use", use: "decision", mode: "gpu" }, null), { ok: false, code: "config_write_unavailable" });
-  assert.ok(INSTANCE_OPERATIONS.includes("set-local") && INSTANCE_OPERATIONS.length === 16);
+  assert.ok(INSTANCE_OPERATIONS.includes("set-local") && INSTANCE_OPERATIONS.length === 21);
 });
 
 test("set-use refuses embeddingTarget off while the engine uses the local-inference provider", async () => {

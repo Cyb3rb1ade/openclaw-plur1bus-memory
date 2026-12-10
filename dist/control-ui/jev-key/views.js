@@ -3165,6 +3165,76 @@ export function renderInstanceCard(doc, ctx) {
   );
 }
 
+/* --------------------------------------------------------------------------
+ * Card "Media space" (7.27.0): state, counters and the administrator switches.
+ * Data comes from plur1bus.media.status (state.media, administrators only). Every change goes to plur1bus.media.admin or
+ * plur1bus.instance.admin, both operator.admin on the server; hiding a button here is only a convenience.
+ * -------------------------------------------------------------------------- */
+export function renderMediaCard(doc, ctx) {
+  const { state, t, canAdminAll, busyKeys, runMedia, confirmAction } = ctx;
+  // Without a configuration the card exists for administrators only (the first enable starts shadow).
+  if (canAdminAll !== true) return null;
+  const raw = state.media?.data || null;
+  const head = el(doc, "div", { className: "pb-panel-head" },
+    el(doc, "div", null,
+      el(doc, "h2", { className: "pb-panel-title", text: t("mediaTitle") }),
+      el(doc, "p", { className: "pb-panel-desc", text: t("mediaDesc") })));
+  const root = (...children) => el(doc, "section", { className: "pb-panel", "data-media-card": "true" }, head, ...children);
+  if (!raw) return root(el(doc, "div", { className: "pb-empty", text: state.media?.error ? t("mediaUnavailable") : t("mediaLoading") }));
+  const busyAny = [...busyKeys].some((key) => String(key).startsWith("media:"));
+  const admin = (key, request) => runMedia(`media:${key}`, "plur1bus.media.admin", request);
+  const button = (text, onClick, extra = {}) => el(doc, "button", {
+    type: "button", className: `pb-btn pb-btn-sm${extra.primary ? " pb-btn-primary" : ""}${extra.danger ? " pb-btn-danger" : ""}`,
+    disabled: busyAny, text, onClick,
+  });
+  if (raw.configured !== true || !raw.config) {
+    return root(
+      el(doc, "div", { className: "pb-empty", "data-media-empty": "true", text: t("mediaNotConfigured") }),
+      button(t("mediaEnableShadowBtn"), () => admin("enable", { operation: "enable", mode: "shadow" }), { primary: true }),
+    );
+  }
+  const cfg = raw.config;
+  const counters = raw.worker?.counters || {};
+  const dl = el(doc, "dl", { className: "pb-dl", "data-media-state": "true" },
+    el(doc, "dt", { text: t("mediaLblEnabled") }), el(doc, "dd", { text: raw.enabled ? t("mediaOn") : t("mediaOff") }),
+    el(doc, "dt", { text: t("mediaLblCapture") }), el(doc, "dd", { text: cfg.capture?.mode ?? "off" }),
+    el(doc, "dt", { text: t("mediaLblModalities") }), el(doc, "dd", { text: ["image", "audio"].filter((name) => cfg.modalities?.[name]).join(", ") || "—" }),
+    el(doc, "dt", { text: t("mediaLblChatKinds") }), el(doc, "dd", { text: ["direct", "group"].filter((name) => cfg.capture?.chatKinds?.[name]).join(", ") || "—" }),
+    el(doc, "dt", { text: t("mediaLblRecall") }), el(doc, "dd", { text: cfg.recall?.mode ?? "off" }),
+    el(doc, "dt", { text: t("mediaLblDescribe") }), el(doc, "dd", { text: cfg.describe?.enabled ? t("mediaOn") : t("mediaOff") }),
+    el(doc, "dt", { text: t("mediaLblFfmpeg") }), el(doc, "dd", { text: `${raw.ffmpeg?.enabled ? t("mediaOn") : t("mediaOff")} (${raw.ffmpeg?.available ? t("mediaAvailable") : t("mediaMissing")})` }),
+    el(doc, "dt", { text: t("mediaLblCounters") }), el(doc, "dd", { className: "pb-num",
+      text: `${counters.embedded ?? 0} / ${counters.rejected ?? 0} / ${counters.deferred ?? 0}` }),
+    el(doc, "dt", { text: t("mediaLblQueue") }), el(doc, "dd", { className: "pb-num", text: String(Object.values(raw.queued || {}).reduce((sum, n) => sum + (Number(n) || 0), 0)) }));
+  const missing = Array.isArray(cfg.limits?.missing) ? cfg.limits.missing : [];
+  const switches = el(doc, "div", { className: "pb-row" },
+    raw.enabled
+      ? button(t("mediaDisableBtn"), () => confirmAction({ title: t("mediaDisableBtn"), body: t("mediaDisableBody"), danger: true, onConfirm: () => admin("disable", { operation: "disable" }) }), { danger: true })
+      : button(t("mediaEnableShadowBtn"), () => admin("enable", { operation: "enable", mode: "shadow" }), { primary: true }),
+    button(t("mediaDescribeToggle"), () => admin("describe", { operation: "describe", on: !cfg.describe?.enabled, ...(cfg.describe?.maxPerHour ? {} : {}) }), {}),
+    button(t("mediaRetryBtn"), () => admin("retry", { operation: "queue", action: "retry" }), {}));
+  const endpoints = (raw.instance?.endpoints || []).map((endpoint) => {
+    const parts = [["embedding", endpoint.media?.embedding, "mediaEmbedding"], ["description", endpoint.media?.description, "description"]]
+      .filter(([, part]) => part).map(([label, part, kind]) => {
+        const acknowledged = part.egress?.acknowledged === true;
+        return button(`${t(acknowledged ? "mediaRevokeBtn" : "mediaAckBtn")} (${t(label === "embedding" ? "mediaKindEmbedding" : "mediaKindDescription")})`, () => confirmAction({
+          title: t("mediaEgressTitle", { host: endpoint.host }), danger: !acknowledged,
+          body: acknowledged ? t("mediaRevokeBody") : `${t(kind === "description" ? "mediaEgressDescription" : "mediaEgressEmbedding", { host: endpoint.host })}\n${t("mediaEgressLitert")}`,
+          onConfirm: () => runMedia(`media:egress-${endpoint.id}-${kind}`, "plur1bus.instance.admin", { operation: acknowledged ? "revoke-media-egress" : "acknowledge-media-egress", id: endpoint.id, kind }),
+        }), { danger: acknowledged });
+      });
+    return el(doc, "div", { className: "pb-row", "data-media-endpoint": endpoint.id }, el(doc, "span", { text: `${endpoint.id} (${endpoint.host})` }), ...parts);
+  });
+  return root(
+    raw.restartRequired ? el(doc, "div", { className: "pb-banner is-warn", "data-media-restart": "true", text: t("mediaRestartRequired") }) : null,
+    dl,
+    missing.length ? el(doc, "div", { className: "pb-muted pb-text-sm", text: t("mediaLimitsMissing", { list: missing.join(", ") }) }) : null,
+    cfg.capture?.mode === "shadow" ? el(doc, "div", { className: "pb-muted pb-text-sm", text: t("mediaShadowHint") }) : null,
+    switches,
+    ...endpoints,
+  );
+}
+
 export function renderEmbeddingsView(doc, ctx) {
   const { status, controlUi, state, setState, t, lang, pendingSet, canWriteAll, canAdminAll, busyKeys, runAction, confirmAction } = ctx;
   const dimProfiles = Array.isArray(status.embeddingDimensionProfiles) ? status.embeddingDimensionProfiles : [];
@@ -3457,9 +3527,11 @@ export function renderEmbeddingsView(doc, ctx) {
 
   const embeddingCard = renderEmbeddingCard(doc, ctx);
   const instanceCard = renderInstanceCard(doc, ctx);
+  const mediaCard = renderMediaCard(doc, ctx);
   return el(doc, "div", { style: { display: "flex", flexDirection: "column", gap: "16px" } },
     embeddingCard,
     instanceCard,
+    mediaCard,
     spacePanel,
     prepPanel,
     reembedPanel,

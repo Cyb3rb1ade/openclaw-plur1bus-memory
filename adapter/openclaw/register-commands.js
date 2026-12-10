@@ -16,6 +16,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import { supersessionMetrics, supersessionRecallSummary, resolveSupersessionConfig } from "../../lib/supersession-recall.js";
 import { buildControlPlaneProjection } from "../../lib/control-plane-projection.js";
 import { buildCriticalReplyCommand } from "../../lib/critical-reply-intent.js";
@@ -51,6 +52,7 @@ import { registerReembeddingRuntime } from "../../lib/setup/reembedding-plugin-r
 import { describeReembeddingForDashboard } from "../../lib/setup/reembedding-dashboard.js";
 import { registerDecisionCli } from "./register-local-decision.js";
 import { registerInstanceApi, registerInstanceCli } from "./register-instance-api.js";
+import { registerMediaApi, registerMediaCli } from "./register-media-api.js";
 import { describeInstance, renderInstanceLine } from "../../lib/local-inference/view.js";
 import { registerSelftestRuntime } from "../../lib/setup/selftest-plugin-runtime.js";
 import { registerWorkspacePolicyRuntime } from "../../lib/setup/workspace-policy-plugin-runtime.js";
@@ -87,6 +89,7 @@ import { describeError } from "../../lib/log-redact.js";
 export function registerMaintenanceCli(root, deps) {
   registerDecisionCli(root, deps);
   registerInstanceCli(root, deps);
+  registerMediaCli(root, deps);
 }
 
 /**
@@ -133,6 +136,7 @@ export function registerChatCommands(ctx) {
     reminderDecisionRuntime,
     localInferenceRuntime = null,
     mediaWorker = null,
+    mediaSpaceHandle = null,
     namespaceLayout,
     normalizedEmbeddingCfg,
     obsidianVaultsConfirmed,
@@ -175,6 +179,26 @@ export function registerChatCommands(ctx) {
 
   // 7.27.0: status (operator.read) and admin (operator.admin) of the shared inference instance; full registration only.
   if (localInferenceRuntime) registerInstanceApi({ api, instance: localInferenceRuntime, logger: host.logger });
+
+  // 7.27.0 media space (B1-10): status (operator.read) and admin (operator.admin). Registered without a block as well; the logic is a dynamic import.
+  registerMediaApi({
+    api, cfg, logger: host.logger,
+    deps: {
+      baseDbPath, worker: () => mediaWorker?.worker?.() ?? null, instance: () => localInferenceRuntime,
+      lifecycle: () => mediaSpaceHandle?.lifecycle?.() ?? Promise.resolve(null),
+      workspaceDirOf: (agentId) => host.workspaceDir(agentId),
+      archiveDir: () => {
+        const fromHost = typeof host.capabilities?.memoryArchiveDir === "function" ? host.capabilities.memoryArchiveDir() : "";
+        return typeof fromHost === "string" && fromHost ? fromHost : join(host.stateDir ?? "", "memory", "_archive");
+      },
+      snapshots: () => (host.stateDir ? { stateDir: host.stateDir } : null),
+      findLinkedText: async ({ agentId, sourceMessageId }) => {
+        const rows = await pool?.withDb?.(agentId, (db) => db.findCaptureRowsBySourceMessageId(sourceMessageId)) ?? [];
+        return rows.map((row) => row.id);
+      },
+      forgetText: ({ agentId, id }) => engineMemory.forget(id, { agentId }, { origin: "user", background: false }),
+    },
+  });
 
   if (typeof api.registerGatewayMethod === "function" && typeof api.registerCli === "function") {
     registerFeatureCronNativeDispatch({

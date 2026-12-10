@@ -10,7 +10,7 @@ export const INSTANCE_STATUS_METHOD = "plur1bus.instance.status";
 /** Gateway method of every change to the instance (operator.admin; a probe sends requests to configured hosts). */
 export const INSTANCE_ADMIN_METHOD = "plur1bus.instance.admin";
 
-const SLOTS = ["chat", "embedding"];
+const SLOTS = ["chat", "embedding", "media", "vision"];
 const INSTALL_WAIT_MS = 2 * 60 * 60_000 + 5 * 60_000;
 
 /**
@@ -54,11 +54,11 @@ const PROFILE_OPTIONS = ["model", "backend", "dimensions", "artifactSha256", "dt
   "passagePrefix", "tokenCap", "mrl", "revision", "canaryMinCosine"];
 const VERB_OPTIONS = {
   status: COMMON, list: COMMON, add: ADD_OPTIONS, remove: [], probe: ["deep"], select: [],
-  install: ["slot", "model", "file", "sha256", "profile", "acceptLicense", "wait"],
+  install: ["slot", "model", "file", "sha256", "profile", "acceptLicense", "wait", "wheelDir", "acceptDownload", "mmproj"],
   start: ["slot"], stop: ["slot"], restart: ["slot"], uninstall: ["slot"], "acknowledge-egress": [], "revoke-egress": [],
   "profile-add": PROFILE_OPTIONS, "profile-remove": [], "profile-list": COMMON,
 };
-const ALL_OPTIONS = [...new Set([...COMMON, ...ADD_OPTIONS, ...PROFILE_OPTIONS, "deep", "slot", "file", "sha256", "profile", "acceptLicense", "wait"])];
+const ALL_OPTIONS = [...new Set([...COMMON, ...ADD_OPTIONS, ...PROFILE_OPTIONS, "deep", "slot", "file", "sha256", "profile", "acceptLicense", "wait", "wheelDir", "acceptDownload", "mmproj"])];
 
 /** The verbs of `openclaw plur1bus instance`. */
 export const INSTANCE_VERBS = Object.freeze(["status", "list", "add", "remove", "probe", "select", "install", "start", "stop", "restart",
@@ -136,8 +136,13 @@ export function planInstanceCommand(verb, first, second, options = {}) {
       const file = options.file !== undefined;
       if (file !== (options.sha256 !== undefined) || file !== (options.profile !== undefined) || (file && options.model !== undefined)
         || (file && slot !== "embedding")) throw refuse();
-      return { type: "admin", wait: options.wait === true ? slot : undefined, request: {
+      if ((options.wheelDir !== undefined || options.acceptDownload === true) && slot !== "media") throw refuse();
+      if (options.mmproj !== undefined && slot !== "vision") throw refuse();
+      return { type: "admin", wait: options.wait === true ? slot : undefined,
+        ...(options.wheelDir !== undefined ? { before: { operation: "set-litert", wheelDir: textValue(options.wheelDir) } } : {}), request: {
         operation: "install", slot,
+        ...(options.mmproj !== undefined ? { mmproj: textValue(options.mmproj) } : {}),
+        ...(options.acceptDownload === true ? { allowWheelDownload: true } : {}),
         ...(file ? { file: textValue(options.file), sha256: textValue(options.sha256), profile: textValue(options.profile) }
           : options.model !== undefined ? { model: textValue(options.model) } : {}),
         ...(options.acceptLicense === true ? { acceptLicense: true } : {}),
@@ -225,12 +230,15 @@ export function registerInstanceCli(root, {
     .option("--model-sha256 <hex>", "add: SHA-256 of the served embedding model (must equal the profile's)")
     .option("--acknowledge-egress", "add: confirm that memory texts may be sent to this host")
     .option("--deep", "probe: also run the deep probe")
-    .option("--slot <slot>", "chat or embedding")
+    .option("--slot <slot>", "chat, embedding, media or vision")
     .option("--file <path>", "install: absolute path of a model file")
     .option("--sha256 <hex>", "install: SHA-256 of the file")
     .option("--profile <id>", "install: embedding profile of the file")
     .option("--accept-license", "install: accept the licence of the model")
     .option("--wait", "install: wait for the download to finish")
+    .option("--wheel-dir <path>", "install --slot media: directory with the pinned wheels (stored in local.litert.wheelDir)")
+    .option("--accept-download", "install --slot media: allow fetching the pinned wheels from the package hosts")
+    .option("--mmproj <id>", "install --slot vision: catalog id of the image projector")
     .option("--dimensions <n>", "profile add: vector length")
     .option("--artifact-sha256 <hex>", "profile add: SHA-256 of the model file")
     .option("--dtype <name>", "profile add: data type of the model")
@@ -285,6 +293,10 @@ export function registerInstanceCli(root, {
         const results = [];
         for (const slot of wanted) results.push({ slot, ...(await admin({ operation: plan.operation, slot })) });
         return emit({ ok: results.every(result => result.ok), results });
+      }
+      if (plan.before) {
+        const prior = await admin(plan.before);
+        if (prior?.ok === false) return emit(prior);
       }
       let result = await admin(plan.request);
       if (plan.wait && result?.ok) {

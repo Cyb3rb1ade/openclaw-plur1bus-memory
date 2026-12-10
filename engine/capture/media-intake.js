@@ -50,6 +50,14 @@ export function mediaIntakeCounters(agentId) {
   return { ...(countersByAgent.get(agentId) ?? {}) };
 }
 
+/**
+ * Counters of every agent seen by this process (status view of the administrator, no content).
+ * @returns {Record<string, Record<string, number>>} Copy per agent.
+ */
+export function mediaIntakeSnapshot() {
+  return Object.fromEntries([...countersByAgent].map(([agentId, counters]) => [agentId, { ...counters }]));
+}
+
 /** Reset the in-memory counters (tests). */
 export function resetMediaIntakeCounters() {
   countersByAgent.clear();

@@ -41,6 +41,10 @@ export const CONTROL_UI_ACTION_METHOD = "plur1bus.control.action";
 export const CONTROL_UI_ADMIN_ACTION_METHOD = "plur1bus.control.adminAction";
 /** Read-only status of the shared inference instance (operator.read); only asked while `status.localInference` exists. */
 export const INSTANCE_STATUS_METHOD = "plur1bus.instance.status";
+/** Media space (7.27.0): status is operator.read, every change operator.admin; the server refuses a read-scope caller whatever the page shows. */
+export const MEDIA_STATUS_METHOD = "plur1bus.media.status";
+export const MEDIA_ADMIN_METHOD = "plur1bus.media.admin";
+const MEDIA_ADMIN_METHODS = new Set([MEDIA_ADMIN_METHOD, "plur1bus.instance.admin"]);
 // Every instance action is admin tier: it changes addresses memory texts go to, starts processes or downloads files.
 export const INSTANCE_CONTROL_ACTIONS = Object.freeze([
   "instance.use", "instance.add", "instance.remove", "instance.probe", "instance.egress.ack", "instance.egress.revoke",
@@ -442,6 +446,8 @@ export function mountPlur1busApp(container, initialContext = {}) {
     snapshot: normalizeStatusPayload(null),
     // 7.27.0: status of the shared inference instance ({data, error}); stays null without a `localInference` block.
     instance: null,
+    // 7.27.0: status of the media space ({data, error}); asked for administrators only, stays null otherwise.
+    media: null,
     instDraft: {},
     // UI state preserved across refreshes
     partitionTab: "agents",
@@ -616,6 +622,50 @@ export function mountPlur1busApp(container, initialContext = {}) {
     }
   }
 
+  // The media card asks only for administrators: everyone else sends no extra request and sees no card without a configuration.
+  async function loadMedia() {
+    if (disposed) return;
+    if (!computeWriteGates().canAdminAll || typeof host?.request !== "function") {
+      state.media = null;
+      return;
+    }
+    try {
+      const res = await host.request(MEDIA_STATUS_METHOD, {});
+      state.media = res && typeof res === "object" && res.ok !== false && res.configured !== undefined
+        ? { data: res, error: null }
+        : { data: null, error: typeof res?.code === "string" ? res.code : "failed" };
+    } catch {
+      state.media = { data: null, error: "failed" };
+    }
+  }
+
+  async function runMedia(busyKey, method, request) {
+    if (disposed) return { ok: false, code: "disposed" };
+    const gates = computeWriteGates();
+    const { t } = createTranslator(effectiveLang());
+    if (!MEDIA_ADMIN_METHODS.has(method) || !gates.canAdminAll || typeof host?.request !== "function") {
+      pushToast(t(gates.canAdmin ? "readOnlyBanner" : "adminRequired"), "is-danger");
+      return { ok: false, code: gates.canAdmin ? "denied_mode" : "denied_admin" };
+    }
+    state.busyKeys.add(busyKey);
+    render();
+    try {
+      const res = await host.request(method, request);
+      state.busyKeys.delete(busyKey);
+      const code = typeof res?.code === "string" ? res.code : "failed";
+      pushToast(res?.ok === true ? t("mediaDone", { code }) : t("mediaRefused", { code }), res?.ok === true ? "is-ok" : "is-warn");
+      await loadMedia();
+      await loadInstance();
+      render();
+      return res;
+    } catch {
+      state.busyKeys.delete(busyKey);
+      pushToast(t("lblActionFailedToast"), "is-danger");
+      render();
+      return { ok: false, code: "failed" };
+    }
+  }
+
   async function fetchStatus({ silent = false } = {}) {
     if (disposed) return null;
     if (typeof host?.request !== "function") {
@@ -638,6 +688,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
         state.telemetry = recordTelemetrySample(state.telemetry, state.snapshot);
         state.error = state.snapshot.status ? null : "Invalid PLUR1BUS control status response.";
         await loadInstance();
+        await loadMedia();
         if (disposed) return null;
         state.lastFetchedAt = Date.now();
         state.loading = false;
@@ -1209,6 +1260,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
         busyKeys: state.busyKeys,
         telemetry: state.telemetry,
         runAction,
+        runMedia,
         confirmAction,
         navigateTab,
         copyText,
