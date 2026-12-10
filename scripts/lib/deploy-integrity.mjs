@@ -482,6 +482,10 @@ export const DEPLOY_FILES = [
   "lib/local-inference/media-probe.js",
   "lib/local-inference/media-probe-data.js",
   "lib/providers/embedding-media-inference.js",
+  // ── media space, managed LiteRT-LM slot and catalog (B1-3) ─────────────────────
+  "lib/local-inference/litert-install.js",
+  "lib/local-inference/litert-output.js",
+  "lib/local-inference/litert/litert-lm-0.20.1-cp312-linux-x86_64.requirements.txt",
   "lib/reminder-decider.js",
   "lib/reminder-delivery.js",
   "lib/reminder-extraction.js",
