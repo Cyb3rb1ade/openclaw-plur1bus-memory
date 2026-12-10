@@ -119,6 +119,9 @@ import { createJobRegistry } from "./jobs/job-registry.js";
 import { createStatusReporter } from "./status/status-reporter.js";
 import { dbg, getPluginLogger, runSpeakerProposalPipeline, setPluginLogger } from "./runtime/debug-log.js";
 import { DEFAULT_BASE_DB_PATH, DEFAULT_MODEL, EPISODED_TURN_ID_MEMORY, MAX_POSTPROCESSING_RETRIES, MAX_PROMPT_REPLY_OUTCOME_READ_BYTES } from "./runtime/constants.js";
+import { setActiveEmbeddingSpace } from "../lib/embedding-space.js";
+import { setNeoVectorSpace } from "../lib/neo-vector-space.js";
+import { createNeoSidecar } from "../lib/reembedding/neo-sidecar.js";
 import { runSemanticDiscoveryBatches, selectSemanticDiscoveryWorkspaces } from "./runtime/semantic-discovery.js";
 import { callLlm, callMergeCheck, withDeterministicLlmContext } from "./runtime/llm-calls.js";
 import { resolveContextWeightingConfig } from "../lib/recall-context.js";
@@ -897,6 +900,10 @@ export function createEngine(host, config, testOptions = {}) {
   const neoCfg = cfg.neo || {};
   const neoEnabled = neoCfg.enabled !== false; // 3.0 default: additive cognitive layer on
   const neoRoot = resolvePath(neoCfg.statePath || join(baseDbPath, "_neo"));
+  // 7.27.0: the embedding space this engine queries with. Derived indexes and the Neo vector sidecar compare
+  // their marker with it; without a marker (every install before a re-embedding switch) nothing changes.
+  setActiveEmbeddingSpace({ space: activeEmbeddingFingerprintId, switched: embeddingGenerationLayout.selection.mode === "generation" });
+  setNeoVectorSpace(neoRoot, activeEmbeddingFingerprintId);
   const neoMode = neoCfg.mode || "augment";
   const neoEmbeddingDrainCfg = neoCfg.embeddingDrain || {};
   const neoEmbeddingAutoDrainEnabled = neoEmbeddingDrainCfg.enabled !== false;
@@ -2229,6 +2236,15 @@ export function createEngine(host, config, testOptions = {}) {
         : {}),
     });
   };
+  // 7.27.0: Neo candidate vectors per generation. Creating it starts nothing.
+  const reembeddingNeoSidecar = createNeoSidecar({
+    neoRoot,
+    stateStore: reembeddingStateStore,
+    generationPath: (generation) => reembeddingBackend.generationPath(generation),
+    getProvider: (record) => reembeddingCoordinator.driverKit.targetProvider(record),
+    logger: host.logger,
+  });
+  reembeddingCoordinator.driverKit.onShutdown(() => reembeddingNeoSidecar.stop());
   const reembeddingConfigMutationAvailable = typeof host.runtime?.config?.mutateConfigFile === "function";
   const reembeddingSelectionMutator = reembeddingConfigMutationAvailable
     ? (capabilities.createEmbeddingSelectionMutator?.() ?? null)
@@ -2240,6 +2256,8 @@ export function createEngine(host, config, testOptions = {}) {
         mutateSelection: reembeddingSelectionMutator,
         readActiveSelection: readPersistedReembeddingSelection,
         verifySourceUnchanged: reembeddingDriver.verifySourceUnchanged,
+        prepareNeoSidecar: reembeddingNeoSidecar.prepareSwitch,
+        revertNeoSidecar: reembeddingNeoSidecar.revertSwitch,
         generationExists: async (generation) => {
           try { return Boolean(await reembeddingBackend.describeGeneration(generation)); } catch { return false; }
         },
@@ -2258,6 +2276,7 @@ export function createEngine(host, config, testOptions = {}) {
         readActiveSelection: readPersistedReembeddingSelection,
         mutateSelection: reembeddingSelectionMutator,
         probeRuntime: runTargetGenerationRuntimeProbe,
+        revertNeoSidecar: reembeddingNeoSidecar.revertSwitch,
       })
     : null;
   const reembeddingLifecycle = createReembeddingLifecycle({
@@ -3580,6 +3599,7 @@ export function createEngine(host, config, testOptions = {}) {
     reembeddingDriver,
     reembeddingEstimate,
     reembeddingLifecycle,
+    reembeddingNeoSidecar,
     reembeddingStateStore,
     reembeddingSwitchRecovery,
     reembeddingSwitchRuntime,
