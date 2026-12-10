@@ -988,6 +988,11 @@
             "type": "string",
             "pattern": "^[0-9a-f]{64}$",
             "description": "SHA-256 of the lower-case host the top-level acknowledgement applies to."
+          },
+          "typesafeEgressRevoked": {
+            "type": "boolean",
+            "default": false,
+            "description": "Set by the revoke-egress operation for the TypeSafe target. While true, recall filter, capture splitting and emotion send nothing to TypeSafe; acknowledge-egress typesafe removes it. Reminder detection is not affected."
           }
         },
         "description": "Decision model used by all decision features. Without provider the legacy reminders.decider and reminders.jev.* settings stay in force."

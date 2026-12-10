@@ -410,3 +410,21 @@ test("the projection carries the decision block without a key, a key name or the
     assert.ok(!text.includes(forbidden), forbidden);
   }
 });
+
+test("revoke-egress typesafe stores an explicit revoke and takes effect without a restart; acknowledge lifts it", async () => {
+  const { controller, writer, draft } = makeController({ reminders: {}, decisionModel: { provider: "jev" } }, { env: { TYPESAFE_API_KEY: "k" } });
+  const view = () => controller.snapshot().decision;
+  assert.equal(view().typesafe.acknowledged, true);
+  assert.equal(view().uses.recallFilter.available, true);
+
+  assert.equal((await controller.applyAdmin({ operation: "revoke-egress", target: "typesafe" }, writer)).ok, true);
+  assert.equal(draft.config.decisionModel.typesafeEgressRevoked, true);
+  assert.equal(view().typesafe.acknowledged, false);
+  for (const use of ["recallFilter", "chunking", "emotion"]) assert.equal(view().uses[use].reason, "egress-blocked", use);
+  assert.equal(view().uses.reminder.available, true);
+
+  assert.equal((await controller.applyAdmin({ operation: "acknowledge-egress", target: "typesafe" }, writer)).ok, true);
+  assert.equal(draft.config.decisionModel.typesafeEgressRevoked, undefined);
+  assert.equal(view().typesafe.acknowledged, true);
+  assert.equal(view().uses.recallFilter.available, true);
+});

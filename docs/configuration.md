@@ -508,7 +508,7 @@ openclaw plur1bus decision status
 (169.254.0.0/16, fe80::/10) sind immer verboten. Die aufgelöste Adresse wird beim Verbinden nach derselben Regel geprüft.
 
 **Datenabfluss.** Die TypeSafe-Route gilt für Recall-Filter, Capture-Aufteilung und Emotion als vom Betreiber freigegeben, sobald ein
-TypeSafe-Schlüssel eingerichtet ist; eine eigene Bestätigung ist nicht nötig. Eine eigene Adresse außerhalb privater Netze bekommt dafür
+TypeSafe-Schlüssel eingerichtet ist; eine eigene Bestätigung ist nicht nötig. `openclaw plur1bus decision revoke-egress typesafe` (oder der Widerruf im Dashboard) speichert `decisionModel.typesafeEgressRevoked: true` und nimmt die Freigabe zurück: Recall-Filter, Aufteilung und Emotion senden dann nichts mehr an TypeSafe, bis `acknowledge-egress typesafe` den Widerruf aufhebt. Die Reminder-Erkennung bleibt unberührt. Eine eigene Adresse außerhalb privater Netze bekommt dafür
 erst nach der Bestätigung für genau diesen Host Texte; Dashboard und `/plur1bus state` nennen
 „Erinnerungstexte gehen an <Host>“. Die Reminder-Erkennung läuft wie bisher; Status und Dashboard zeigen das als „läuft wie bisher“. Die Bestätigung gilt nur für eigene Hosts.
 

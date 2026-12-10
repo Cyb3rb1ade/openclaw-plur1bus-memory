@@ -162,7 +162,9 @@ test("settings: provider, custom, egress edits are pure and bound to the host", 
 
   const ts = withEgress({ provider: "jev" }, "typesafe", "api.typesafe.ai", true);
   assert.equal(ts.acknowledgedHostHash, decisionHostHash("api.typesafe.ai"));
-  assert.deepEqual(withEgress(ts, "typesafe", "api.typesafe.ai", false), { provider: "jev" });
+  const revokedTs = withEgress(ts, "typesafe", "api.typesafe.ai", false);
+  assert.deepEqual(revokedTs, { provider: "jev", typesafeEgressRevoked: true }, "a revoke is stored explicitly");
+  assert.equal(withEgress(revokedTs, "typesafe", "api.typesafe.ai", true).typesafeEgressRevoked, undefined, "acknowledging lifts the revoke");
   assert.throws(() => withEgress({ provider: "auto" }, "custom", "x", true), RangeError);
   const revoked = withEgress(first.next, "custom", first.host, false);
   assert.equal(revoked.custom.acknowledgeDataEgress, undefined);

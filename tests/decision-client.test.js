@@ -265,3 +265,42 @@ test("emotion refuses the local route with a reason; reminders never open a brea
   assert.equal(client.peek("reminder").available, true);
   assert.equal(client.stats()["typesafe:reminder"].calls, 5);
 });
+
+test("an explicit TypeSafe egress revoke stops filter, chunking and emotion; reminders and re-acknowledging stay intact", async () => {
+  const calls = [];
+  const fetchers = { hostFetch: async (url) => { calls.push(url); return Response.json(choiceBody); } };
+  const env = { TYPESAFE_API_KEY: "k" };
+  const gated = ["recallFilter", "chunking", "emotion"];
+  const configs = {
+    explicit: { decisionModel: { provider: "jev" } },
+    "no provider set": { decisionModel: {} },
+    "no decisionModel": {},
+  };
+  for (const [name, base] of Object.entries(configs)) {
+    const open = createDecisionClient({ cfg: base, env, fetchers });
+    for (const use of gated) assert.equal(open.peek(use).available, true, `${name}: ${use} runs without a revoke`);
+    assert.equal(open.describe().acknowledged, true, name);
+
+    const revoked = createDecisionClient({ cfg: { ...base, decisionModel: { ...base.decisionModel, typesafeEgressRevoked: true } }, env, fetchers });
+    for (const use of gated) {
+      const peek = revoked.peek(use);
+      if (peek.route !== "typesafe") continue;
+      assert.equal(peek.available, false, `${name}: ${use} stays silent after the revoke`);
+      assert.equal(peek.reason, "egress-blocked", `${name}: ${use}`);
+      assert.equal(peek.acknowledged, false, `${name}: ${use}`);
+    }
+    assert.equal(revoked.peek("recallFilter").available, false, `${name}: recallFilter`);
+    assert.equal(revoked.peek("chunking").available, false, `${name}: chunking`);
+    assert.equal(revoked.peek("emotion").available, false, `${name}: emotion`);
+    assert.equal(revoked.peek("reminder").available, true, `${name}: reminders are not gated`);
+    assert.equal(revoked.describe().acknowledged, false, name);
+
+    const before = calls.length;
+    const result = await revoked.ask({ use: "recallFilter", questions: structure, state: "text" });
+    assert.equal(result.ok, false);
+    assert.equal(calls.length, before, `${name}: nothing was sent to TypeSafe`);
+
+    const again = createDecisionClient({ cfg: { ...base, decisionModel: { ...base.decisionModel, typesafeEgressRevoked: false } }, env, fetchers });
+    for (const use of gated) assert.equal(again.peek(use).available, true, `${name}: ${use} runs again`);
+  }
+});
