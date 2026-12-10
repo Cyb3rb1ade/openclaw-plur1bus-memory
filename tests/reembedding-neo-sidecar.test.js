@@ -107,6 +107,15 @@ describe("Neo sidecar re-embedding (7.27.0)", () => {
     assert.deepEqual(calls, []);
   });
 
+  it("records a failure that happens before the job body, without an unhandled rejection", async () => {
+    const broken = build({ getProvider: async () => { throw Object.assign(new Error("instance not running"), { code: "unavailable" }); } });
+    await broken.start({ id: "mig-1", token: confirmation.token });
+    await broken.whenIdle();
+    assert.equal(broken.status("mig-1").state, "failed");
+    assert.equal(broken.status("mig-1").error.code, "unavailable");
+    await broken.stop?.();
+  });
+
   it("refuses a wrong token and a missing target generation", async () => {
     await assert.rejects(sidecar.start({ id: "mig-1", token: "reemb_v1_" + "x".repeat(43) }), { code: "invalid_token" });
     records.set("mig-2", { ...record, id: "mig-2", target: { ...record.target, generation: "gen-missing" } });

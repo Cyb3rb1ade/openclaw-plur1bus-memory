@@ -546,3 +546,16 @@ test("registry: one handle per process, cleared only by its owner", () => {
   setCurrent(null);
   assert.equal(current(), null);
 });
+
+test("a throwing body or validate callback releases the queue slot", async (t) => {
+  const [fake] = await servers(t, 1, [{ "POST /ok": () => ({ json: { ok: true } }) }]);
+  const { runtime } = build({ config: cfgFor([endpointFor(fake)]) });
+  await runtime.probe();
+  const before = JSON.stringify(runtime.snapshot().endpoints[0].queue);
+  const thrown = await runtime.requestJson("decision", { need: "chat", path: "/ok", body: {}, validate: () => { throw new Error("boom"); }, timeoutMs: 400, maxBytes: 1000 });
+  assert.equal(thrown.ok, false);
+  assert.equal(JSON.stringify(runtime.snapshot().endpoints[0].queue), before, "no lease stays held");
+  const thrownBody = await runtime.requestJson("decision", { need: "systemone", path: "/ok", body: () => { throw new Error("boom"); }, timeoutMs: 400, maxBytes: 1000 });
+  assert.equal(thrownBody.ok, false);
+  assert.equal(JSON.stringify(runtime.snapshot().endpoints[0].queue), before);
+});
