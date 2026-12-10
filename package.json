@@ -33,6 +33,8 @@
     "docs/group-speaker-backfill.md",
     "docs/lancedb-maintenance-locking.md",
     "docs/reembedding.md",
+    "docs/local-inference.md",
+    "docs/security-local-inference.md",
     "docs/session-key-backfill.md",
     "docs/supersession.md",
     "docs/compatibility-openclaw.md",
