@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { admitEndpoint, createEndpointGuard, endpointEgress, isValidEndpointId, stripBaseUrl, validateEndpointSettings } from "../lib/local-inference/endpoint-policy.js";
+import { admitEndpoint, checkEndpointAtAdd, createEndpointGuard, endpointEgress, isValidEndpointId, stripBaseUrl, validateEndpointSettings } from "../lib/local-inference/endpoint-policy.js";
 import { decisionHostHash } from "../lib/decision/url-policy.js";
 
 const tail = "https://gpu1.tailnet.ts.net:8443";
@@ -75,4 +75,19 @@ test("the guard resolves the name and refuses forbidden or public answers for pl
   controller.abort();
   const slow = createEndpointGuard({ resolveHost: () => new Promise(() => {}) });
   assert.deepEqual(await slow.authorize(ep("box.local"), controller.signal), { ok: false, code: "aborted" });
+});
+
+test("checkEndpointAtAdd resolves the name once: forbidden answers are refused, an unresolvable name only warns", async () => {
+  const answers = { "box.local": ["10.0.0.9"], "evil.local": ["169.254.169.254"] };
+  const resolveHost = async (name) => { if (!answers[name]) throw new Error("ENOTFOUND"); return answers[name]; };
+  const ok = await checkEndpointAtAdd({ baseUrl: "http://box.local:8080/v1", apiKeyEnv: "GPU1_KEY" }, { resolveHost });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.value.baseUrl, "http://box.local:8080");
+  assert.deepEqual(ok.warnings, ["unencrypted-private-network"]);
+  assert.equal(ok.hostHash, decisionHostHash("box.local:8080"));
+  assert.deepEqual(await checkEndpointAtAdd({ baseUrl: "http://evil.local:8080" }, { resolveHost }), { ok: false, reason: "resolved-address" });
+  const offline = await checkEndpointAtAdd({ baseUrl: "https://offline.example" }, { resolveHost });
+  assert.equal(offline.ok, true);
+  assert.deepEqual(offline.warnings, ["dns-unresolved"]);
+  assert.deepEqual(await checkEndpointAtAdd({ baseUrl: "https://x.example", apiKeyEnv: "OPENAI_API_KEY" }, { resolveHost }), { ok: false, reason: "forbidden-key-env" });
 });

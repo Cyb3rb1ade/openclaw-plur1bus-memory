@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { createLoopbackFetch, DEFAULT_LOOPBACK_ROUTES, hostLoopbackFetch, INSTANCE_ROUTES, createSecretRefCache } from "../lib/host-network.js";
+import { createLoopbackFetch, DEFAULT_ROUTES, hostLoopbackFetch, INSTANCE_ROUTES, createSecretRefCache } from "../lib/host-network.js";
 
 async function server(handler) {
   const seen = [];
@@ -16,7 +16,7 @@ async function server(handler) {
 const ok = (_req, res) => { res.setHeader("Content-Type", "application/json"); res.end('{"ok":true}'); };
 
 test("default routes are exactly the old three with a 1 MiB limit", () => {
-  assert.deepEqual(DEFAULT_LOOPBACK_ROUTES.map(r => `${r.method} ${r.path} ${r.maxBytes}`), [
+  assert.deepEqual(DEFAULT_ROUTES.map(r => `${r.method} ${r.path} ${r.maxBytes}`), [
     "GET /health 1048576", "GET /v1/models 1048576", "POST /v1/systemone 1048576",
   ]);
   assert.deepEqual(INSTANCE_ROUTES.slice(3).map(r => `${r.method} ${r.path} ${r.maxBytes}`), [

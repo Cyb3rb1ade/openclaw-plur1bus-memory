@@ -384,6 +384,8 @@ test("tick probes only what is due: interval, then backoff after the breaker ope
   broken = true;
   for (let i = 0; i < 2; i += 1) { clock.advance(1001); await runtime.tick(); }
   assert.equal(runtime.snapshot().endpoints[0].state, "down");
+  assert.equal(runtime.snapshot().endpoints[0].nextProbeAt > clock(), true, "the status shows when the next probe is due");
+  assert.equal(runtime.snapshot().endpoints[0].failures >= 2, true);
   const downAt = count();
   clock.advance(50);
   await runtime.tick();
