@@ -64,6 +64,8 @@ export const ADMIN_CONTROL_ACTIONS = new Set([
   "reembedding.neoskip",
   "reembedding.catchup",
   "reembedding.cleanup",
+  "reembedding.egress.ack",
+  "reembedding.egress.revoke",
 ]);
 // Approving, declining or withdrawing a mined skill changes the agent's active
 // instructions: admin-tier like the server's `controlActionTier`.

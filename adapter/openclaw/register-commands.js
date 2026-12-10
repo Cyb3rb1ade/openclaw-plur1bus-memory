@@ -143,6 +143,7 @@ export function registerChatCommands(ctx) {
     reembeddingActiveFingerprint,
     reembeddingCoordinator,
     reembeddingDriver,
+    reembeddingEgress,
     reembeddingEstimate,
     reembeddingLifecycle,
     reembeddingNeoSidecar,
@@ -749,6 +750,7 @@ export function registerChatCommands(ctx) {
       estimate: reembeddingEstimate,
       stateStore: reembeddingStateStore,
       activeFingerprint: reembeddingActiveFingerprint,
+      egress: reembeddingEgress,
     });
     // The vault confirmation flow existed but had no caller, so every
     // install stayed pending with no way to finish setup.
@@ -869,6 +871,7 @@ export function registerChatCommands(ctx) {
         stateStore: reembeddingStateStore,
         activeFingerprint: reembeddingActiveFingerprint,
         lastEstimate: reembeddingDashboardEstimate.value,
+        egress: reembeddingEgress,
         neoSidecar: reembeddingNeoSidecar,
         lastCleanup: reembeddingDashboardCleanup.value,
       }),
@@ -930,6 +933,9 @@ export function registerChatCommands(ctx) {
                 return result;
               }
             : undefined,
+          // 7.27.0: per-host egress acknowledgement of own re-embedding addresses (admin tier, see controlActionTier).
+          acknowledgeReembeddingEgress: reembeddingEgress ? ({ baseUrl }) => reembeddingEgress.acknowledge(baseUrl) : undefined,
+          revokeReembeddingEgress: reembeddingEgress ? ({ baseUrl }) => reembeddingEgress.revoke(baseUrl) : undefined,
           startReembedding: typeof reembeddingDriver?.start === "function" ? (request) => reembeddingDriver.start(request) : undefined,
           pauseReembedding: typeof reembeddingDriver?.pause === "function" ? (request) => reembeddingDriver.pause(request) : undefined,
           cancelReembedding: typeof reembeddingLifecycle?.cancel === "function" ? (request) => reembeddingLifecycle.cancel(request) : undefined,

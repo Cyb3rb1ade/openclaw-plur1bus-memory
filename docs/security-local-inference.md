@@ -17,6 +17,8 @@ Schlüssel stehen nie in Config, Log, Status oder Audit, nur als Name einer Umge
 
 Über die Instanz laufen Erinnerungstexte. Jeder Endpunkt außer dem verwalteten `127.0.0.1`-Server braucht eine Bestätigung, gebunden an den Host-Hash, auch im Tailnet und in privaten Netzen. Ohne sie wird er nie gewählt. Proben senden nur feste Konstanten. Antworten gelten als nicht vertrauenswürdig: Größen- und Zeitgrenzen, Schema- und Vektorprüfung (Länge, Endlichkeit, Norm), nie als Anweisung gewertet. Ein anderes Embedding-Modell mit gleicher Dimension fällt über die Hash-Angabe und die Referenzprüfung auf. Protokolle enthalten Endpunkt-Id, Codes und Dauer, nie Hosts mit Schlüsseln, Prompts oder Antworten.
 
+Dieselbe Regel gilt für Re-Embedding-Ziele mit eigener Adresse (`openai-compatible` mit `--base-url`), auch wenn sie nicht über die Instanz laufen: Planung, Kopie, Validierungs- und Umschalt-Probe und `estimate --probe` sind ohne Bestätigung dieses Hosts gesperrt. Die Bestätigung setzt und widerruft nur ein Admin (`openclaw plur1bus-reembedding acknowledge-egress|revoke-egress --base-url <url>` oder die Embedding-Karte), ist an denselben Host-Hash gebunden wie die Endpunkte der Instanz, gilt nur für genau diesen Host (mit Port) und steht im Audit. Der OpenAI-Standardweg, lokale Modelle und Instanz-Ziele sind davon nicht betroffen. Einzelheiten in `docs/reembedding.md`.
+
 ## Downloads
 
 Heruntergeladen wird nur auf eine ausdrückliche Admin-Aktion, nur eine feste Version, nur über https, Weiterleitungen nur über https, Größe und SHA-256 werden vor dem Umbenennen geprüft. Es gibt zwei Hosts:

@@ -157,6 +157,24 @@ Probiere den Wechsel zuerst an einem Snapshot oder an einem kleinen Agenten:
   Wert als Bearer an den gewählten Endpunkt. Nur für Admins (`operator.admin`);
   den Namen prüfen.
 
+## Eigene Adresse: Bestätigung je Host
+
+Ein Ziel mit eigener Adresse (`--provider openai-compatible --base-url ...`) schickt Erinnerungstexte an diesen Host: die Probe der Planung, die Kopie, die Validierungsprobe, die Probe vor dem Umschalten und die Geschwindigkeitsmessung der Schätzung (16 Zeilen). Dafür braucht der Host eine Bestätigung des Datenabflusses durch einen Admin (`operator.admin`), nie per Chat.
+
+```bash
+openclaw plur1bus-reembedding acknowledge-egress --base-url https://embed.example.com/v1
+openclaw plur1bus-reembedding egress                       # bestätigte Hosts
+openclaw plur1bus-reembedding revoke-egress --base-url https://embed.example.com/v1
+```
+
+Im Dashboard (Karte "Embedding", nur mit Admin-Sitzung) erscheint bei einem eigenen Endpunkt derselbe Schritt mit Bestätigungsdialog und "Bestätigung zurücknehmen".
+
+- **Gesperrt ohne Bestätigung:** `plan` (auch `--dry-run`), Start und Fortsetzen der Kopie (`run`, `validate --catch-up`), Validierungs- und Umschalt-Probe, `estimate --probe`. Die Fehlermeldung nennt den Host und den Befehl zum Bestätigen. `estimate` ohne `--probe` (nur Zählen) bleibt erlaubt.
+- **An den Host gebunden:** Gespeichert wird der Host-Hash des Decision-Clients (`decisionHostHash`, Host mit Port), derselbe wie bei den Endpunkten der Instanz und beim Decision-Client. Ändert sich der Host (anderer Name oder Port), gilt die Bestätigung nicht; eine bereits geplante Migration wird dann am Start gestoppt, bis der neue Host bestätigt ist. Ein Eintrag, dessen Hash nicht zu seinem Host passt, wird ignoriert.
+- **Speicherort:** `control/reembedding-egress.json` im Zustandsverzeichnis (nur Host, Hash, Zeitpunkt; nie ein Schlüssel). Jedes Bestätigen und Zurücknehmen steht im Audit (`destructive-ops.jsonl`, Ereignis `reembedding.egress.acknowledge` bzw. `.revoke`), das Dashboard schreibt zusätzlich seinen eigenen Audit-Eintrag. Lässt sich der Audit-Eintrag nicht schreiben, wird nicht bestätigt.
+- **Unverändert:** der OpenAI-Standardweg (ohne Adresse), `local-transformers` und die Instanz-Ziele `instance-<profil>`. Deren Endpunkte tragen ihre eigene Bestätigung (siehe `docs/security-local-inference.md`); ohne sie sind sie `egress-blocked`.
+- Ein Rückweg-Plan (`rollback`) auf eine frühere eigene Adresse braucht dieselbe Bestätigung.
+
 ## Ziel auf der Inferenz-Instanz
 
 Mit einem konfigurierten `localInference`-Block (`docs/local-inference.md`) erscheinen in der Zielliste Einträge `instance-<profil-id>` (Art `instance`, Anbieter `local-inference`). Der Fingerprint hängt am Profil (Modell, Dimension, Präfixe, Hash des Modells), nie an einer Adresse oder einem Port; ein Neustart mit neuem Port ändert ihn nicht. Der Vektorraum bleibt nur gültig, wenn der bedienende Endpunkt dasselbe Modell liefert; Hash-Angabe, Dimension und Referenzprüfung werden geprüft, und ein Endpunkt mit anderer Identität wird nie gewählt. Ohne `localInference` (oder bei `uses.embeddingTarget: off`) ist ein solches Ziel `target_unknown`. Die Kopie läuft als Hintergrund-Last; ein Schlüssel gehört nie zum Ziel. Die Dashboard-Karte "Lokale Instanz" zeigt, welche Endpunkte ein Profil bedienen.

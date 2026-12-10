@@ -359,6 +359,46 @@ describe("7.27.0 native Embedding card", () => {
     } finally { handle.dispose(); }
   });
 
+  it("an own endpoint shows the per-host egress step: blocks plan and probe until acknowledged, then offers to withdraw", async () => {
+    for (const [acked, state] of [[false, "required"], [true, "acknowledged"]]) {
+      const { container, mock, handle } = await mount({ reembedding: baseReemb({ egress: acked ? [{ host: "embed.example.com", hostHash: "h", acknowledgedAt: "x" }] : [] , capabilities: { estimate: true, run: true, egress: true } }) });
+      try {
+        container.querySelectorAll("button").find((button) => button.textContent === "Own endpoint").click();
+        await flushMicrotasks();
+        const url = container.querySelectorAll("input").find((input) => input.getAttribute("type") === "url");
+        url.value = "https://embed.example.com/v1";
+        url.dispatchEvent({ type: "input", target: url });
+        url.dispatchEvent({ type: "change", target: url });
+        await flushMicrotasks();
+        const node = container.querySelector('[data-reembedding-egress]');
+        assert.ok(node, "egress step is shown for an own endpoint");
+        assert.equal(node.getAttribute("data-reembedding-egress"), state);
+        const probe = container.querySelectorAll("input").find((input) => input.getAttribute("type") === "checkbox");
+        assert.equal(probe.disabled, !acked);
+        const label = acked ? "Withdraw acknowledgement" : "Acknowledge host";
+        byText(container, label).click();
+        await flushMicrotasks();
+        container.querySelector('[role="dialog"]').querySelectorAll("button").find((button) => button.textContent === "Confirm").click();
+        await flushMicrotasks();
+        const call = mock.rpcCalls.find((entry) => /^reembedding\.egress\./.test(entry.params?.action));
+        assert.equal(call.params.action, acked ? "reembedding.egress.revoke" : "reembedding.egress.ack");
+        assert.equal(call.method, "plur1bus.control.adminAction");
+        assert.equal(call.params.payload.base_url, "https://embed.example.com/v1");
+        assert.equal(call.params.payload.acknowledge, acked ? undefined : "yes");
+      } finally { handle.dispose(); }
+    }
+  });
+
+  it("German texts exist for the egress step and its results", () => {
+    const { t: de } = createTranslator("de");
+    const { t: en } = createTranslator("en");
+    for (const key of ["reeEgressTitle", "reeEgressAckBtn", "reeEgressRevokeBtn", "reeEgressConfirmBody", "reeEgressBlocked"]) {
+      assert.notEqual(de(key, { host: "h" }), key);
+      assert.notEqual(de(key, { host: "h" }), en(key, { host: "h" }));
+    }
+    for (const code of ["reembedding_egress_acknowledged", "reembedding_egress_revoked", "denied_egress"]) assert.ok(RPC_RESULTS_DE[code], code);
+  });
+
   it("offers estimate first and plans only after the estimate matches the chosen target", async () => {
     const { container, mock, handle } = await mount({ reembedding: baseReemb() });
     try {

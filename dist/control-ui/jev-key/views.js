@@ -2565,6 +2565,8 @@ export function renderEmbeddingCard(doc, ctx) {
     fields.push(field(t("reeBaseUrl"), el(doc, "input", {
       type: "url", className: "pb-input", placeholder: "https://embeddings.example.com/v1", value: draft.baseUrl,
       "aria-label": t("reeBaseUrl"), disabled: busy, onInput: (e) => patchDraft({ baseUrl: e.target.value }, true),
+      // The egress step depends on the host: show it once the field is left (a render per keystroke would drop the focus).
+      onChange: (e) => patchDraft({ baseUrl: e.target.value }),
     })));
     fields.push(field(t("reeModel"), el(doc, "input", {
       type: "text", className: "pb-input", value: draft.model, "aria-label": t("reeModel"), disabled: busy,
@@ -2580,6 +2582,30 @@ export function renderEmbeddingCard(doc, ctx) {
     }), t("reeApiKeyEnvHint")));
   }
 
+  // 7.27.0: an own address needs a per-host acknowledgement before probe and plan (server-enforced; this card only offers it).
+  const egressHost = (() => {
+    if (draft.kind !== "endpoint" || !draft.baseUrl.trim()) return null;
+    try { return new URL(draft.baseUrl.trim()).host.toLowerCase(); } catch { return null; }
+  })();
+  const egressAcked = egressHost !== null && Array.isArray(reemb.egress) && reemb.egress.some((entry) => String(entry.host).toLowerCase() === egressHost);
+  const egressBlocked = egressHost !== null && !egressAcked;
+  const egressNode = canTarget && caps.egress && egressHost
+    ? el(doc, "div", { className: "pb-row", "data-reembedding-egress": egressAcked ? "acknowledged" : "required", style: { flexDirection: "column", alignItems: "flex-start", gap: "6px" } },
+        el(doc, "strong", { text: t("reeEgressTitle") }),
+        el(doc, "div", { className: "pb-muted pb-text-sm", text: egressAcked ? t("reeEgressOk", { host: egressHost }) : t("reeEgressBody", { host: egressHost }) }),
+        el(doc, "button", {
+          type: "button", className: `pb-btn${egressAcked ? "" : " pb-btn-primary"}`, disabled: busy,
+          text: egressAcked ? t("reeEgressRevokeBtn") : t("reeEgressAckBtn"),
+          onClick: () => confirmAction({
+            title: egressAcked ? t("reeEgressRevokeBtn") : t("reeEgressConfirmTitle"),
+            body: egressAcked ? t("reeEgressConfirmRevokeBody", { host: egressHost }) : t("reeEgressConfirmBody", { host: egressHost }),
+            danger: egressAcked,
+            onConfirm: () => runAction("reembed", egressAcked ? "reembedding.egress.revoke" : "reembedding.egress.ack", { base_url: draft.baseUrl.trim(), ...(egressAcked ? {} : { acknowledge: "yes" }) }),
+          }),
+        }),
+      )
+    : null;
+
   const targetForm = canTarget
     ? el(doc, "article", { className: "pb-card", "data-reembedding-target": "true" },
         el(doc, "h3", { className: "pb-card-title", text: t("reeTargetTitle") }),
@@ -2589,9 +2615,10 @@ export function renderEmbeddingCard(doc, ctx) {
           onChange: (kind) => patchDraft({ kind }),
         }),
         fields,
+        egressNode,
         draft.kind !== "local"
           ? el(doc, "label", { className: "pb-checkbox-label" },
-              el(doc, "input", { type: "checkbox", checked: draft.probe, disabled: busy, onChange: (e) => patchDraft({ probe: e.target.checked }) }),
+              el(doc, "input", { type: "checkbox", checked: draft.probe && !egressBlocked, disabled: busy || egressBlocked, onChange: (e) => patchDraft({ probe: e.target.checked }) }),
               t("reeProbe"))
           : null,
         draft.current ? el(doc, "div", { className: "pb-muted", text: t("reeCurrentTarget") }) : null,
@@ -2600,18 +2627,19 @@ export function renderEmbeddingCard(doc, ctx) {
             ? el(doc, "button", {
                 type: "button", className: "pb-btn", disabled: busy || !draft.model,
                 text: t("reeEstimateBtn"),
-                onClick: () => runAction("reembed", "reembedding.estimate", { ...payload, ...(draft.probe && draft.kind !== "local" ? { probe: "yes" } : {}) }),
+                onClick: () => runAction("reembed", "reembedding.estimate", { ...payload, ...(draft.probe && !egressBlocked && draft.kind !== "local" ? { probe: "yes" } : {}) }),
               })
             : null,
           caps.run && (!migration?.id || !REE_UNFINISHED.has(migState))
             ? el(doc, "button", {
                 type: "button", className: "pb-btn pb-btn-primary",
-                disabled: busy || draft.current || (caps.estimate && !estimateOk),
+                disabled: busy || draft.current || egressBlocked || (caps.estimate && !estimateOk),
                 text: t("reePlanBtn"),
                 onClick: () => runAction("reembed", "reembedding.plan", payload),
               })
             : null,
         ),
+        egressBlocked && egressNode ? el(doc, "div", { className: "pb-muted pb-text-sm", text: t("reeEgressBlocked") }) : null,
         caps.estimate && !estimateOk ? el(doc, "div", { className: "pb-muted pb-text-sm", text: t("reeEstimateFirst") }) : null,
       )
     : null;

@@ -347,6 +347,7 @@ export const DEPLOY_FILES = [
   "lib/reembedding/confirmation.js",
   "lib/reembedding/coordinator.js",
   "lib/reembedding/copy-driver.js",
+  "lib/reembedding/egress-ack.js",
   "lib/reembedding/endpoint-policy.js",
   "lib/reembedding/estimate.js",
   "lib/reembedding/fingerprint.js",

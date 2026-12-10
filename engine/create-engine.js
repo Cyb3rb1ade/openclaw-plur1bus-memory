@@ -29,6 +29,7 @@ import { createWorkspacePolicyStore } from "../lib/workspace-policy.js";
 import { createMemoryMaintenanceGate } from "../lib/memory-maintenance-gate.js";
 import { resolveEmbeddingGenerationLayout } from "../lib/reembedding/generation-layout.js";
 import { createMigrationStateStore } from "../lib/reembedding/state-store.js";
+import { createEgressAckStore, createEgressGate } from "../lib/reembedding/egress-ack.js";
 import { createLanceGenerationBackend } from "../lib/reembedding/lance-backend.js";
 import { createReembeddingCoordinator } from "../lib/reembedding/coordinator.js";
 import { createReembeddingSwitchRecovery, createReembeddingSwitchRuntime } from "../lib/reembedding/switch-runtime.js";
@@ -2023,10 +2024,20 @@ export function createEngine(host, config, testOptions = {}) {
     };
   };
 
+  // 7.27.0: per-host data-egress acknowledgement for re-embedding targets with their own address (admin action only).
+  const reembeddingEgress = createEgressAckStore({
+    stateRoot: baseDbPath,
+    appendAudit: (entry) => appendDestructiveOpLog(baseDbPath, entry),
+    logger: host.logger,
+  });
+  const reembeddingEgressGate = createEgressGate(reembeddingEgress);
   const createTargetEmbeddingProvider = async ({ fingerprint, secretRef } = {}) => {
     if (!fingerprint || typeof fingerprint !== "object") {
       throw new Error("reembedding target fingerprint is required");
     }
+    // Last line of defence: every provider a re-embedding target creates (plan probe, copy, validation, switch probe,
+    // estimate probe) passes here. The up-front checks in the coordinator, the driver and the estimate fail earlier.
+    reembeddingEgressGate.assert(fingerprint, "the provider call");
     // Test-only, like testOptions.internals.embeddings: a stub target provider, so a migration runs without a model load.
     const injectedTargetProvider = testOptions.internals?.reembeddingTargetProvider;
     if (typeof injectedTargetProvider === "function") return injectedTargetProvider({ fingerprint, secretRef });
@@ -2245,6 +2256,7 @@ export function createEngine(host, config, testOptions = {}) {
     },
     readPolicySnapshot: async () => workspacePolicyStore.list(),
     runValidationProbes: reembeddingValidationProbes,
+    egressGate: reembeddingEgressGate,
   });
   let modelPreparationCoordinator = null;
   if (cfg.modelPreparation) {
@@ -2273,6 +2285,7 @@ export function createEngine(host, config, testOptions = {}) {
     backend: reembeddingBackend,
     maintenanceGate: memoryMaintenanceGate,
     runValidationProbes: reembeddingValidationProbes,
+    egressGate: reembeddingEgressGate,
     logger: host.logger,
   });
   // 7.27.0: cost/size estimate. Reads only; a provider is called only for an explicit timing probe.
@@ -2284,6 +2297,7 @@ export function createEngine(host, config, testOptions = {}) {
       backend: reembeddingBackend,
       statDisk: readReembeddingDiskStatus,
       probe,
+      egressGate: reembeddingEgressGate,
       ...(probe
         ? {
             embedProbe: async ({ target: probeTarget, texts }) => {
@@ -3667,6 +3681,7 @@ export function createEngine(host, config, testOptions = {}) {
     reembeddingActiveFingerprint: () => activeEmbeddingFingerprint,
     reembeddingCoordinator,
     reembeddingDriver,
+    reembeddingEgress,
     reembeddingEstimate,
     reembeddingLifecycle,
     reembeddingNeoSidecar,

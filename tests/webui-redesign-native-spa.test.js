@@ -878,6 +878,8 @@ describe("Native Control UI SPA views, write gating, RPCs & 2026 UX", () => {
       "reembedding.neoskip",
       "reembedding.catchup",
       "reembedding.cleanup",
+      "reembedding.egress.ack",
+      "reembedding.egress.revoke",
     ];
     assert.equal(CONTROL_UI_ADMIN_ACTION_METHOD, "plur1bus.control.adminAction");
     // 7.27.0: the shared inference instance's actions are admin tier too; nothing else is.
