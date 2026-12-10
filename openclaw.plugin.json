@@ -466,7 +466,11 @@
                   ],
                   "properties": {
                     "provider": {
-                      "type": "string"
+                      "type": "string",
+                      "not": {
+                        "const": "local-inference"
+                      },
+                      "description": "local-inference (the shared inference instance) is not allowed in a route; select it with embedding.provider and embedding.instance.profile."
                     },
                     "model": {
                       "type": "string"
