@@ -32,6 +32,7 @@
     "docs/experience-levels.md",
     "docs/group-speaker-backfill.md",
     "docs/lancedb-maintenance-locking.md",
+    "docs/reembedding.md",
     "docs/session-key-backfill.md",
     "docs/supersession.md",
     "docs/compatibility-openclaw.md",

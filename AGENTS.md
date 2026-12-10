@@ -51,6 +51,16 @@ PLUR1BUS is an OpenClaw v6 plugin that provides per-agent long-term memory using
 - **Lifecycle** — expired rows are swept on open and close; `close()` drains in-flight writes before closing handles and is registered via `registerGatewayShutdown`. Cache defects must never block capture, recall, or the message flow — all failure paths degrade to live calls.
 - **Metrics** — per-scope counters for hits, misses, persist hits/writes/skips, coalesced requests, and avoided tokens; enabled with `llmResultCacheMetrics: true` (default), surfaced via `/state`.
 
+## Re-embedding (7.27.0)
+
+Everything is opt-in: without a call to `plur1bus-reembedding` or a dashboard action nothing changes from 7.26.1. See `docs/reembedding.md`.
+
+- **Flow:** plan (token, hash only on disk) -> copy driver (`lib/reembedding/copy-driver.js`, delta passes, short freeze under the maintenance gate) -> `ready_to_switch` -> Neo sidecar -> switch (merge into the `embedding` block) -> probe. Switch-back via `rollbackSwitch` needs `acknowledgeLostWrites`. Discard/cleanup remove `generations/<id>/` with an audit entry.
+- **Neo vectors** (`lib/reembedding/neo-sidecar.js`): candidate-index statements are re-embedded into `generations/<id>/neo/<workspace>/`. Never `rebuildCandidateIndex`, never from the journal. State lives in `generations/<id>/neo/state.json`, not in the migration state store (the copy driver holds that revision). A migration with `receipts.copy` may only switch when the sidecar is `complete` or `skipped` and some workspace has vectors; legacy migrations are ignored.
+- **Space marker** (`lib/neo-vector-space.js`): `vector-space.json` per Neo workspace plus a per-root registry set by the engine. A mismatching sidecar reads as empty and is never appended to (`readVectorIndex`/`appendVectorsToSidecar`). Adopt/restore run under the workspace write lock; marker first on adopt, index first on restore. No marker or no registered space means 7.26.1 behaviour. New code that reads or writes the vector index must go through `readVectorIndex`/`appendVectorsToSidecar`, not the raw reader.
+- **Derived indexes** (`lib/embedding-space.js`): `link-index.json`, `semantic-lens-index.json` and the link checkpoint carry `embeddingSpace`. Unstamped stays valid until a generation is active; a stale link index loads as empty entries (never reuse hash-skip across spaces); a stale Lens index gives base recall (`stale_index`), including the CRR raw-file path. New writers of these files must stamp via the existing save functions.
+- New runtime files are in `DEPLOY_FILES`; the switch/recovery hooks are `prepareNeoSidecar`/`revertNeoSidecar`.
+
 ## Recall boosters (additive only)
 
 These features sit **after** normal recall and only append results. They must never replace primary recall or write memory data.

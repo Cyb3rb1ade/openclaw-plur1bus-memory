@@ -924,6 +924,19 @@ Platzbedarf. Eine Abweichung erzeugt nur die Empfehlung fuer
 und `ready_to_switch` bleiben zwei getrennte explizite Bestaetigungen. Bei
 Fehler, Abbruch oder zu wenig Platz bleibt die aktive Generation unveraendert.
 
+### Re-Embedding (7.27.0)
+
+Wechsel und Neu-Einbetten laufen ueber `plur1bus-reembedding` und die
+Dashboard-Karte "Embedding"; es gibt keine neue Config-Option, und ohne
+Aufruf aendert sich nichts gegenueber 7.26.1. Beim Umschalten ersetzt PLUR1BUS
+nur die Vektorraum-Schluessel des `embedding`-Blocks (`provider`, `model`,
+`baseUrl`, `dimensions`, Schluesselreferenzen, `revision`, `normalization`,
+`dtype`, `prefixScheme`, `instruction`, `local.model`/`revision`/Praefixe/
+`dtype`/`maxTokens`); `requestTimeoutMs`, `encodingFormat`, `cleanText`,
+`routes`, `fallback`, `rrfK`, `local.cacheDir` und `local.maxBatchSize` bleiben.
+Neo-Vektoren, Link-Index und Semantic Lens gehoeren zum Ablauf. Einzelheiten,
+CLI, Kosten und Rueckweg: `docs/reembedding.md`.
+
 ---
 
 ## HTTP-Reranker, `apiKeyRef` und Host-Egress (Vertrag 1.15.0)
