@@ -902,8 +902,20 @@ export function createEngine(host, config, testOptions = {}) {
   const neoRoot = resolvePath(neoCfg.statePath || join(baseDbPath, "_neo"));
   // 7.27.0: the embedding space this engine queries with. Derived indexes and the Neo vector sidecar compare
   // their marker with it; without a marker (every install before a re-embedding switch) nothing changes.
-  setActiveEmbeddingSpace({ space: activeEmbeddingFingerprintId, switched: embeddingGenerationLayout.selection.mode === "generation" });
-  setNeoVectorSpace(neoRoot, activeEmbeddingFingerprintId);
+  // Registered only when a generation is active or a migration has reached the switch stage (any later state);
+  // an engine that never took part in a re-embedding keeps the exact 7.26.1 behavior: no stamps, no marker lookups.
+  const reembeddingSwitchHistory = (() => {
+    const SWITCH_STAGE = new Set(["ready_to_switch", "switching", "completed", "failed", "rollback_planned", "rolling_back", "rolled_back"]);
+    try { return reembeddingStateStore.list().some((record) => SWITCH_STAGE.has(record.state)); } catch (error) {
+      safeWarn(host.logger, "reembedding.space-history", error);
+      return true;
+    }
+  })();
+  const reembeddingSpaceActive = embeddingGenerationLayout.selection.mode === "generation" || reembeddingSwitchHistory;
+  setActiveEmbeddingSpace(reembeddingSpaceActive
+    ? { space: activeEmbeddingFingerprintId, switched: embeddingGenerationLayout.selection.mode === "generation" }
+    : null);
+  setNeoVectorSpace(neoRoot, reembeddingSpaceActive ? activeEmbeddingFingerprintId : null);
   const neoMode = neoCfg.mode || "augment";
   const neoEmbeddingDrainCfg = neoCfg.embeddingDrain || {};
   const neoEmbeddingAutoDrainEnabled = neoEmbeddingDrainCfg.enabled !== false;
@@ -1460,7 +1472,7 @@ export function createEngine(host, config, testOptions = {}) {
       (!route.scope || basePath.split(/[\\/]/).at(-1) === (route.scope === "workspace" ? "workspaces" : "users")));
     return match?.identity ?? defaultIdentity;
   };
-  const EngineAgentDbPool = AgentDbPool.withOptions({ halfLifeOverrides, identityForStore });
+  const EngineAgentDbPool = AgentDbPool.withOptions({ halfLifeOverrides, identityForStore, writeGate: (operation) => memoryMaintenanceGate.assertWritable(operation) });
   const pool = new MultiNamespacePool(namespaceLayout, vectorDim, EngineAgentDbPool, host.logger);
   const sharedMemoryPool = new SharedMemoryPool(
     embeddingGenerationLayout.sharedBaseDir,
@@ -2061,7 +2073,8 @@ export function createEngine(host, config, testOptions = {}) {
       targetGenerationDataRoot(generation),
       targetDimensions,
       host.logger,
-      generation === null ? {} : { identityForStore: null, identity: generationIdentity },
+      // The target generation is written by the copy driver and the probes while the gate is held: no write gate here.
+      generation === null ? { writeGate: null } : { identityForStore: null, identity: generationIdentity, writeGate: null },
     );
     let operationError = null;
     let result;
@@ -2096,6 +2109,13 @@ export function createEngine(host, config, testOptions = {}) {
       }
     }
     return readConfiguredReembeddingSelection();
+  };
+  // Lifecycle protection (cancel/discard/cleanup) must not fall back to the live config when the file cannot be read:
+  // right after a config write with afterWrite none the live value can lag and show the active generation as unused.
+  const readPersistedReembeddingSelectionStrict = async () => {
+    if (!readEmbeddingSelectionFromFile) return readConfiguredReembeddingSelection();
+    const persisted = await readEmbeddingSelectionFromFile();
+    return persisted ? Object.freeze(persisted) : readConfiguredReembeddingSelection();
   };
   const runTargetGenerationRuntimeProbe = async (input) => {
     const provider = await createTargetEmbeddingProvider(input);
@@ -2283,8 +2303,9 @@ export function createEngine(host, config, testOptions = {}) {
     stateStore: reembeddingStateStore,
     backend: reembeddingBackend,
     driver: reembeddingDriver,
-    readActiveSelection: readPersistedReembeddingSelection,
+    readActiveSelection: readPersistedReembeddingSelectionStrict,
     activeGeneration: () => (embeddingGenerationLayout.selection.mode === "generation" ? embeddingGenerationLayout.selection.generation : null),
+    neoSidecar: reembeddingNeoSidecar,
     appendAudit: (entry) => appendDestructiveOpLog(baseDbPath, entry),
   });
   const configMutationNotice = capabilities.configMutationNotice ?? null;

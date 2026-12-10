@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 
-import { createNeoStore, searchNeoCandidatesGlobal } from "../lib/neo-arch.js";
+import { appendNeoVectorsToDir, createNeoStore, readNeoVectorIdsFromDir, searchNeoCandidatesGlobal } from "../lib/neo-arch.js";
 import { getNeoVectorSpace, readNeoVectorSpaceMarker, setNeoVectorSpace } from "../lib/neo-vector-space.js";
 import { createMigrationConfirmation } from "../lib/reembedding/confirmation.js";
 import { createNeoSidecar } from "../lib/reembedding/neo-sidecar.js";
-import { createReembeddingSwitchRuntime } from "../lib/reembedding/switch-runtime.js";
+import { createReembeddingLifecycle } from "../lib/reembedding/lifecycle.js";
+import { createReembeddingSwitchRecovery, createReembeddingSwitchRuntime } from "../lib/reembedding/switch-runtime.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
 const SOURCE_SPACE = "embedding:v1:sha256:" + "a".repeat(64);
@@ -238,5 +239,151 @@ describe("Neo sidecar re-embedding (7.27.0)", () => {
     assert.equal(existsSync(join(live.paths.workspaceDir, "vector-space.json")), false);
     const search = searchNeoCandidatesGlobal(live, { queryVector: [1, 0, 0], requester: REQUESTER, now: NOW, minSimilarity: 0.5 });
     assert.ok(search.hits.length >= 2);
+  });
+
+  describe("review fixes", () => {
+    let failOpen;
+    const adoptedSidecar = async () => {
+      failOpen = false;
+      const guarded = build({ openStore: (name, options) => {
+        if (failOpen && options === undefined) throw new Error("workspace cannot be opened");
+        return createNeoStore(neoRoot, name, options);
+      } });
+      await guarded.start({ id: "mig-1", token: confirmation.token });
+      await guarded.whenIdle();
+      return guarded;
+    };
+
+    it("reports a workspace that cannot be reverted and keeps the backup until a retry succeeds", async () => {
+      const guarded = await adoptedSidecar();
+      await guarded.prepareSwitch(record);
+      failOpen = true;
+      const first = await guarded.revertSwitch(record);
+      assert.equal(first.complete, false);
+      assert.deepEqual(first.failed, [basename(createNeoStore(neoRoot, "ws").paths.workspaceDir)]);
+      assert.equal(guarded.status("mig-1").adopted, true, "still adopted: nothing was released");
+      assert.equal(guarded.status("mig-1").revertIncomplete, true);
+      assert.equal(guarded.holdsBackup(record), true);
+      failOpen = false;
+      const second = await guarded.revertSwitch(record);
+      assert.equal(second.complete, true);
+      assert.equal(guarded.status("mig-1").adopted, false);
+      assert.equal(guarded.holdsBackup(record), false);
+      assert.equal(readNeoVectorSpaceMarker(createNeoStore(neoRoot, "ws").paths.workspaceDir), null);
+    });
+
+    it("reports vectors that cannot be re-embedded and keeps them in neo-backup", async () => {
+      const live = createNeoStore(neoRoot, "ws");
+      appendNeoVectorsToDir(live.paths.workspaceDir, [{ id: "behavior-card-1", vector: [0, 0, 1] }, { id: "turn-1", vector: [0, 1, 1] }]);
+      await sidecar.start({ id: "mig-1", token: confirmation.token });
+      await sidecar.whenIdle();
+      const result = await sidecar.prepareSwitch(record);
+      const dirName = basename(live.paths.workspaceDir);
+      assert.deepEqual(result.unmigratedVectors, { [dirName]: 2 });
+      assert.deepEqual(sidecar.status("mig-1").unmigratedVectors, { [dirName]: 2 });
+      setNeoVectorSpace(neoRoot, TARGET_SPACE);
+      assert.equal(live.vectorIds().has("behavior-card-1"), false);
+      const backup = readNeoVectorIdsFromDir(join(generations, "gen-new", "neo-backup", dirName));
+      assert.ok(backup.has("behavior-card-1") && backup.has("turn-1"), "the old index is kept");
+      assert.equal(sidecar.holdsBackup(record), true);
+      await sidecar.revertSwitch(record);
+      setNeoVectorSpace(neoRoot, SOURCE_SPACE);
+      assert.ok(live.vectorIds().has("behavior-card-1"), "revert brings them back");
+    });
+
+    it("masks the adopted sidecar for the old engine right after the adoption", async () => {
+      setNeoVectorSpace(neoRoot, null);
+      await sidecar.start({ id: "mig-1", token: confirmation.token });
+      await sidecar.whenIdle();
+      await sidecar.prepareSwitch(record);
+      assert.equal(getNeoVectorSpace(neoRoot), SOURCE_SPACE);
+      assert.equal(createNeoStore(neoRoot, "ws").readVector("c-a"), undefined);
+    });
+
+    const lifecycleFor = (neo, removed) => createReembeddingLifecycle({
+      stateStore: {
+        get: (id) => records.get(id) ?? null,
+        list: () => [...records.values()],
+        transition: async (id, _from, to, { patch }) => { const next = { ...records.get(id), ...patch, state: to }; records.set(id, next); return next; },
+        update: async (id, { patch }) => { const next = { ...records.get(id), ...patch }; records.set(id, next); return next; },
+      },
+      backend: {
+        listGenerations: async () => [{ generation: "gen-new", manifest: { generation: "gen-new" }, mtimeMs: 0, bytes: 10 }, { generation: "gen-orphan", manifest: null, mtimeMs: 0, bytes: 5 }],
+        removeGeneration: async (generation) => { removed.push(generation); return { removed: true, bytes: 10 }; },
+      },
+      appendAudit: () => true,
+      now: () => NOW + 365 * 86_400_000,
+      neoSidecar: neo,
+    });
+
+    it("cancel gives an adopted Neo sidecar back before the migration ends", async () => {
+      await sidecar.start({ id: "mig-1", token: confirmation.token });
+      await sidecar.whenIdle();
+      await sidecar.prepareSwitch(record);
+      const lifecycle = lifecycleFor(sidecar, []);
+      await lifecycle.cancel({ id: "mig-1" });
+      assert.equal(records.get("mig-1").state, "cancelled");
+      assert.equal(sidecar.status("mig-1").adopted, false);
+      assert.equal(readNeoVectorSpaceMarker(createNeoStore(neoRoot, "ws").paths.workspaceDir), null);
+    });
+
+    it("discard and cleanup never remove a generation that still holds the previous Neo vectors", async () => {
+      const guarded = await adoptedSidecar();
+      await guarded.prepareSwitch(record);
+      records.set("mig-1", { ...record, state: "failed" });
+      failOpen = true;
+      const removed = [];
+      const lifecycle = lifecycleFor(guarded, removed);
+      await assert.rejects(lifecycle.discard({ id: "mig-1" }), { code: "neo_revert_incomplete" });
+      const report = await lifecycle.cleanup({ graceDays: 1, apply: true });
+      assert.deepEqual(removed, []);
+      assert.ok(report.kept.some((entry) => entry.generation === "gen-new" && entry.reason === "neo_backup"));
+      assert.ok(report.kept.some((entry) => entry.generation === "gen-orphan" && entry.reason === "unowned"), "a directory nobody owns is reported, not removed");
+      failOpen = false;
+      const discarded = await lifecycle.discard({ id: "mig-1" });
+      assert.equal(discarded.removed, true);
+      assert.deepEqual(removed, ["gen-new"]);
+    });
+
+    it("recovery gives an adopted sidecar of a ready_to_switch migration back after a crash", async () => {
+      await sidecar.start({ id: "mig-1", token: confirmation.token });
+      await sidecar.whenIdle();
+      await sidecar.prepareSwitch(record);
+      assert.equal(sidecar.holdsBackup(record), true);
+      const recovery = createReembeddingSwitchRecovery({
+        stateStore: { get: (id) => records.get(id), list: () => [...records.values()] },
+        readActiveSelection: async () => ({ generation: null }),
+        mutateSelection: async () => { throw new Error("config must not change"); },
+        probeRuntime: async () => { throw new Error("no probe expected"); },
+        revertNeoSidecar: sidecar.revertSwitch,
+      });
+      await recovery.start();
+      assert.equal(sidecar.holdsBackup(record), false);
+      assert.equal(readNeoVectorSpaceMarker(createNeoStore(neoRoot, "ws").paths.workspaceDir), null);
+    });
+
+    it("a failing Neo revert during recovery does not turn into a probe failure or flip the config", async () => {
+      const transitions = [];
+      const switching = {
+        ...record, state: "switching", revision: 3,
+        source: { ...record.source, generation: "gen-old", fingerprint: { provider: "local-transformers", dimensions: 3 }, selection: { mode: "legacy" } },
+        target: { ...record.target, selection: { mode: "generation" } },
+      };
+      const recovery = createReembeddingSwitchRecovery({
+        stateStore: {
+          get: () => switching, list: () => [switching],
+          transition: async (id, from, to, { patch }) => { transitions.push({ from, to, patch }); return { ...switching, state: to }; },
+          update: async () => switching,
+        },
+        readActiveSelection: async () => ({ generation: null }),
+        mutateSelection: async () => { throw new Error("config must not change"); },
+        probeRuntime: async () => ({ readiness: true, store: true, recall: true }),
+        revertNeoSidecar: async () => { throw new Error("neo revert exploded"); },
+      });
+      await recovery.start();
+      assert.equal(transitions.length, 1);
+      assert.equal(transitions[0].to, "failed");
+      assert.equal(transitions[0].patch.error.neoRevertIncomplete, true);
+    });
   });
 });
