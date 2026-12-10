@@ -206,6 +206,21 @@ test("delete goes through the lifecycle with the audit source, lists linked text
   assert.equal(calls[1].snapshots, null);
 });
 
+test("purge verifies incomplete deletes again before it purges and reports the numbers", async () => {
+  const order = [];
+  const lifecycle = {
+    retryIncomplete: async () => { order.push("retry"); return { ok: true, checked: 2, completed: ["a", "b"], stillIncomplete: [] }; },
+    purgeExpired: async () => { order.push("purge"); return { ok: true, selected: 0, results: [] }; },
+  };
+  const admin = createMediaAdmin({
+    liveConfig: () => ({ enabled: true }), writer: null, baseDbPath: makeTempDir("media-admin-"), lifecycle: async () => lifecycle,
+    workspaceDirOf: async () => "/workspace/test", archiveDir: () => "/archive/test",
+  });
+  const out = await admin.apply({ operation: "purge", agent: "main" });
+  assert.deepEqual(order, ["retry", "purge"]);
+  assert.deepEqual(out.results[0], { agentId: "main", ok: true, selected: 0, deleted: 0, verified: 2, stillIncomplete: 0 });
+});
+
 test("status counts only: worker counters, queue totals, instance media endpoints; no content", async () => {
   const admin = createMediaAdmin({
     liveConfig: () => ({ enabled: true, modalities: { image: true } }), writer: null, baseDbPath: makeTempDir("media-admin-"),

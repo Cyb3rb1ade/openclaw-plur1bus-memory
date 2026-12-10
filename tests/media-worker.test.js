@@ -8,9 +8,10 @@ import { makeTempDir } from "./helpers/temp-dir.js";
 import { readRuntimeSources } from "./helpers/runtime-sources.js";
 import { createMediaWorker, classifyEmbedFailure, MEDIA_BACKOFF_MS, MEDIA_RETRY_DELAY_MS, MEDIA_HOUSEKEEPING_MS } from "../engine/jobs/media-embed.js";
 import { DESCRIPTION_MAX_CHARS, countDescribeTodos, describeRequestBody, listDescribeTodos, readDescription, runDescribePass } from "../engine/jobs/media-describe.js";
-import { mediaEmbeddingIdentity, MEDIA_VECTOR_DIM } from "../engine/store/media-db.js";
+import { mediaEmbeddingIdentity, mediaRowId, MEDIA_VECTOR_DIM } from "../engine/store/media-db.js";
 import { createMediaSpace } from "../lib/media/space.js";
-import { enqueueMediaJob, listMediaJobs, mediaJobId, isMediaSeen, countMediaJobs } from "../lib/media/queue.js";
+import { enqueueMediaJob, listMediaJobs, mediaJobId, isMediaSeen, countMediaJobs, markMediaRowDeleted, sweepMediaQueueTemp } from "../lib/media/queue.js";
+import { createMediaLifecycle } from "../lib/media/delete.js";
 import { OGG_OPUS_PROBE_SAMPLE } from "../lib/media/transcode.js";
 import { sha256Hex } from "../lib/media/blob-store.js";
 import { runMediaIntake, resetMediaIntakeCounters } from "../engine/capture/media-intake.js";
@@ -331,10 +332,12 @@ describe("media worker: lifecycle", () => {
     const first = t.worker.runOnce();
     const second = t.worker.runOnce();
     assert.strictEqual(first, second, "one pass at a time");
+    for (let i = 0; i < 100 && t.calls.length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(t.calls.length, 1, "the job is in the embedder now");
     let paused = false;
     const pausedRun = t.worker.withPaused(AGENT, async () => { paused = true; return 7; });
     await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(paused, false, "the pause waits for the running pass");
+    assert.equal(paused, false, "the pause waits for the running job");
     release();
     await first;
     assert.equal(await pausedRun, 7);
@@ -395,6 +398,105 @@ describe("media worker: lifecycle", () => {
     const status = t.worker.status();
     assert.equal(status.counters.embedded, 1);
     assert.ok(!JSON.stringify(status).includes(t.root), "no path in the status");
+  });
+});
+
+describe("media worker: review fixes", () => {
+  it("the housekeeping of a pass may hard-delete an expired row through withPaused without waiting for its own pass", async () => {
+    const raw = { ...config(), storage: { retentionDays: 1 } };
+    let worker;
+    const holder = {};
+    const t = setup({
+      raw,
+      extra: {
+        archiveDir: () => holder.archive,
+        getLifecycle: () => holder.life,
+      },
+    });
+    worker = t.worker;
+    holder.archive = join(t.root, "archive");
+    holder.life = createMediaLifecycle({
+      getSpace: async () => t.space, baseDbPath: t.base, lockWaitMs: 0, now: () => Date.now() + 2 * 86_400_000,
+      withWorkerPaused: (agentId, fn) => worker.withPaused(agentId, fn),
+    });
+    t.job(t.file("a.jpg", jpegBuf(10, 10)));
+    const result = await Promise.race([worker.runOnce(), new Promise((resolve) => setTimeout(() => resolve("HANG"), 8000))]);
+    assert.notEqual(result, "HANG", "no deadlock");
+    assert.equal(worker.counters().housekeeping, 1);
+    assert.equal((await t.rows()).length, 0, "the expired row was deleted by the housekeeping");
+    // stop() does not wait for a pass that waits for itself either
+    await worker.stop();
+  });
+
+  it("a medium the endpoint cannot decode (HTTP 500 each time) falls after three answers and does not block later media; an outage (503) never counts", async () => {
+    const t = setup({ embed: (input) => (input.bytes.length === 60 && input.bytes[40] === 9 ? { ok: false, code: "http-500" } : { ok: true, vector: vec(3) }) });
+    const bad = jpegBuf(10, 10, 0); bad[40] = 9;
+    t.job(t.file("bad.jpg", bad), { sourceMessageId: "telegram:1:m1" });
+    t.clock.t += 1;
+    t.job(t.file("good.jpg", jpegBuf(10, 10, 5)), { sourceMessageId: "telegram:1:m2" });
+    for (let i = 0; i < 2; i += 1) {
+      const r = await t.worker.runOnce();
+      assert.equal(r.agents[0].deferred, "http-500");
+      t.clock.t += MEDIA_BACKOFF_MS.max + 1;
+    }
+    assert.equal((await t.rows()).length, 0);
+    const third = await t.worker.runOnce();
+    assert.equal(third.agents[0].embedded, 1, "the good medium follows in the same pass");
+    assert.equal(listMediaJobs(t.base, AGENT)[0].attempts, 1, "the bad one counts as an attempt now");
+
+    const outage = setup({ embed: () => ({ ok: false, code: "http-503" }) });
+    outage.job(outage.file("a.jpg", jpegBuf(10, 10)));
+    for (let i = 0; i < 5; i += 1) {
+      await outage.worker.runOnce();
+      outage.clock.t += MEDIA_BACKOFF_MS.max + 1;
+    }
+    assert.equal(listMediaJobs(outage.base, AGENT)[0].attempts ?? 0, 0);
+  });
+
+  it("jobs of a chat kind that was switched off meanwhile are rejected, not embedded", async () => {
+    const t = setup();
+    t.job(t.file("g.jpg", jpegBuf(10, 10)), { chatKind: "group", sessionKey: "agent:main:telegram:default:group:-100123", origin: "group" });
+    const r = await t.worker.runOnce();
+    assert.equal(r.agents[0].embedded, 0);
+    assert.equal(t.worker.counters().rejected_chat_kind_off, 1);
+    assert.equal(t.calls.length, 0, "no byte left for the endpoint");
+    assert.equal(countMediaJobs(t.base, AGENT), 0);
+  });
+
+  it("a medium whose row was deleted for good is not embedded again, also when its seen marker is gone", async () => {
+    const t = setup();
+    const bytes = jpegBuf(10, 10, 7);
+    t.job(t.file("a.jpg", bytes), { sourceMessageId: "telegram:1:m9" });
+    markMediaRowDeleted(t.base, AGENT, mediaRowId({ sourceMessageId: "telegram:1:m9", index: 0, mediaSha256: sha256Hex(bytes) }));
+    await t.worker.runOnce();
+    assert.equal(t.calls.length, 0);
+    assert.equal(t.worker.counters().rejected_deleted, 1);
+    assert.equal((await t.rows()).length, 0);
+  });
+
+  it("a crash between job file and marker leaves a job without marker, never a marker without a job; stale temp files are swept", async () => {
+    const t = setup();
+    const id = mediaJobId(AGENT, "telegram:1:m3", 0);
+    const dir = join(t.base, ".media-queue", AGENT);
+    t.job(t.file("a.jpg", jpegBuf(10, 10)), { sourceMessageId: "telegram:1:m3" });
+    assert.ok(readdirSync(dir).some((n) => n.endsWith(`-${id}.json`)));
+    assert.ok(readdirSync(join(dir, "seen")).includes(id));
+    const tmp = join(dir, "1800000000000-aa.json.1.2.tmp");
+    writeFileSync(tmp, "{}");
+    assert.equal(sweepMediaQueueTemp(t.base, AGENT, { now: Date.now() + 2 * 3_600_000 }), 1);
+    assert.equal(existsSync(tmp), false);
+  });
+
+  it("a description request that never reached an endpoint does not use up the hourly window", async () => {
+    const runtime = { requestJson: async () => ({ ok: false, code: "no-candidate" }) };
+    const cfg = config({ describe: { enabled: true, maxPerHour: 1 } });
+    const t = setup({ raw: cfg, runtime });
+    t.job(t.file("a.jpg", jpegBuf(10, 10)));
+    await t.worker.runOnce();
+    for (let i = 0; i < 4; i += 1) {
+      const res = await runDescribePass({ agentId: AGENT, baseDbPath: t.base, space: t.space, runtime, config: cfg, now: () => t.clock.t });
+      assert.equal(res.status, "deferred", `round ${i}`);
+    }
   });
 });
 

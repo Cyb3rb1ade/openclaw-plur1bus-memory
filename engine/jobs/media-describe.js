@@ -180,6 +180,10 @@ export function describedInLastHour(baseDbPath, agentId, now = Date.now()) {
   }
 }
 
+/** Failure codes of the instance runtime that mean no request reached an endpoint (the hourly stamp is refunded). */
+const DESCRIBE_NOT_SENT_CODES = new Set(["no-candidate", "no-runtime", "busy", "aborted", "shutdown", "credential-rejected", "no-credential",
+  "capability-missing", "url-policy", "unavailable"]);
+
 /**
  * Request body of one description (chat request, image as data URI, thinking off for every host).
  * @param {{model?: string, bytes: Uint8Array, mime: string}} input
@@ -276,6 +280,8 @@ export async function runDescribePass({ agentId, baseDbPath, space, runtime, con
   if (!result?.ok) {
     const code = String(result?.code ?? "no-candidate");
     bump("describeFailed");
+    // No request left the process: the stamp is given back, so a slot that is still starting does not use up the hour.
+    if (DESCRIBE_NOT_SENT_CODES.has(code)) writeAtomic(window.path, { stamps: window.stamps });
     if (["no-candidate", "busy", "aborted", "timeout", "transport", "credential-rejected", "no-credential"].includes(code)) {
       return { status: "deferred", rowId: todo.rowId, reason: code };
     }

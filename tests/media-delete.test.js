@@ -6,6 +6,7 @@ import { mediaEmbeddingIdentity, MEDIA_VECTOR_DIM } from "../engine/store/media-
 import { createMediaSpace } from "../lib/media/space.js";
 import { createMediaLifecycle, scanFilesForNeedles, mediaArchiveDir } from "../lib/media/delete.js";
 import { createSnapshot, restoreSnapshot, compareStoreWithSnapshot, findSnapshotsHoldingMedia, MEDIA_SNAPSHOT_NAMES } from "../lib/snapshot/store-snapshot.js";
+import { isMediaRowDeleted, markMediaRowDeleted, pruneMediaSeen } from "../lib/media/queue.js";
 import { createMemoryWrite } from "../engine/memory-ops/write.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
@@ -197,6 +198,47 @@ describe("media hard delete (spec v2 12.1)", () => {
     assert.deepEqual(out.pruned, [a.id]);
     assert.equal(out.retentionDays, 30);
     assert.deepEqual(readdirSync(dir), []);
+    assert.equal(auditLines(env).at(-1).event, "media.archive.pruned");
+  });
+
+  it("a hard delete leaves a tombstone that the seen-marker pruning keeps (the medium is not taken again after 30 days)", async () => {
+    const env = setup();
+    const a = await put(env, 1);
+    assert.equal(isMediaRowDeleted(env.base, AGENT, a.id), false);
+    await env.life.deleteMedia({ agentId: AGENT, ids: [a.id], archiveDir: env.archiveDir, workspaceDir: env.workspaceDir });
+    assert.equal(isMediaRowDeleted(env.base, AGENT, a.id), true);
+    pruneMediaSeen(env.base, AGENT, { now: Date.now() + 400 * 86_400_000 });
+    assert.equal(isMediaRowDeleted(env.base, AGENT, a.id), true, "pruning does not touch the tombstone");
+    assert.equal(markMediaRowDeleted(env.base, AGENT, "not-a-row-id"), false);
+  });
+
+  it("runCleanup verifies an incomplete delete again (retry in the housekeeping); a pending file is not left behind", async () => {
+    const env = setup({ lifeExtra: { optimize: async () => {} } });
+    const a = await put(env, 1, { text: MARKER, derivedTextSource: "image-description" });
+    await put(env, 2);
+    const out = await env.life.deleteMedia({ agentId: AGENT, ids: [a.id], archiveDir: env.archiveDir, workspaceDir: env.workspaceDir });
+    assert.equal(out.ok, false);
+    const dir = mediaArchiveDir(env.archiveDir, AGENT);
+    assert.ok(readdirSync(dir).some((n) => n.startsWith("pending-verify-")));
+    const fixed = createMediaLifecycle({ getSpace: async () => env.space, baseDbPath: env.base, lockWaitMs: 0 });
+    const cleanup = await fixed.runCleanup({ agentId: AGENT, archiveDir: env.archiveDir, workspaceDir: env.workspaceDir });
+    assert.deepEqual(cleanup.retry.completed, [a.id]);
+    assert.equal(readdirSync(dir).some((n) => n.startsWith("pending-verify-") || n.startsWith("rewrite-backup-")), false);
+  });
+
+  it("the archive period also removes pending-verify and rewrite-backup files and blob copies without a readable entry", async () => {
+    const env = setup();
+    const dir = mediaArchiveDir(env.archiveDir, AGENT);
+    writeFileSync(join(dir, "pending-verify-2026-01-01T00-00-00-000Z.json"), JSON.stringify({ rows: [{ id: "x", text: MARKER }] }));
+    writeFileSync(join(dir, "rewrite-backup-2026-01-01T00-00-00-000Z.jsonl"), `${MARKER}\n`);
+    writeFileSync(join(dir, "2026-01-01T00-00-00-000Z-orphan.blob.jpg"), "bytes");
+    writeFileSync(join(dir, "young.blob.jpg"), "bytes");
+    const old = new Date(Date.now() - 40 * 86_400_000);
+    for (const name of readdirSync(dir).filter((n) => n !== "young.blob.jpg")) utimesSync(join(dir, name), old, old);
+    const out = await env.life.pruneArchive({ agentId: AGENT, archiveDir: env.archiveDir, workspaceDir: env.workspaceDir });
+    assert.equal(out.ok, true);
+    assert.deepEqual(readdirSync(dir), ["young.blob.jpg"]);
+    assert.equal(out.pruned.length, 3);
     assert.equal(auditLines(env).at(-1).event, "media.archive.pruned");
   });
 

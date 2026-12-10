@@ -30,7 +30,7 @@ const fs = require("node:fs"); const path = require("node:path");
 const mode = JSON.parse(fs.readFileSync(path.join(__dirname, "mode.json"), "utf8"));
 const args = process.argv.slice(2);
 const inPath = args[args.indexOf("-i") + 1];
-fs.writeFileSync(path.join(__dirname, "call.json"), JSON.stringify({ args, inMode: (fs.statSync(path.dirname(inPath)).mode & 0o777), inExists: fs.existsSync(inPath), cwdDir: path.dirname(inPath) }));
+fs.writeFileSync(path.join(__dirname, "call.json"), JSON.stringify({ args, inMode: (fs.statSync(path.dirname(inPath)).mode & 0o777), inExists: fs.existsSync(inPath), cwdDir: path.dirname(inPath), env: process.env, cwd: process.cwd() }));
 if (mode.stderr) process.stderr.write(mode.stderr);
 if (mode.sleep) { setTimeout(() => {}, mode.sleep); return; }
 if (mode.exit) process.exit(mode.exit);
@@ -128,6 +128,22 @@ describe("ffmpeg-Aufruf (Fake)", () => {
     assert.equal(call.inMode, 0o700);
     assert.equal(call.inExists, true);
     assert.equal(existsSync(call.cwdDir), false, "Temp-Ordner aufgeräumt");
+  });
+  it("das Kind bekommt eine Minimal-Umgebung ohne Gateway-Schlüssel und läuft im Temp-Ordner", async () => {
+    const fake = makeFake({ outBytes: 200 });
+    const saved = { OPENAI_API_KEY: process.env.OPENAI_API_KEY, COHERE_API_KEY: process.env.COHERE_API_KEY, TELEGRAM_BOT_TOKEN: process.env.TELEGRAM_BOT_TOKEN };
+    Object.assign(process.env, { OPENAI_API_KEY: "sk-geheim", COHERE_API_KEY: "co-geheim", TELEGRAM_BOT_TOKEN: "tg-geheim" });
+    try {
+      const r = await prepareAudio(OGG_OPUS_PROBE_SAMPLE, opts(fake, { limits: { maxAudioSeconds: 30 } }));
+      assert.equal(r.ok, true);
+    } finally {
+      for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    }
+    const call = fake.call();
+    assert.equal(JSON.stringify(call.env).includes("geheim"), false, "kein Schlüssel im Kind");
+    assert.deepEqual(Object.keys(call.env).sort(), ["HOME", "LANG", "LC_ALL", "PATH", "TMPDIR"]);
+    assert.equal(call.env.TMPDIR, call.cwdDir);
+    assert.equal(call.cwd.endsWith(call.cwdDir.split("/").pop()) || call.cwd === call.cwdDir || /plur1bus-ffmpeg-/.test(call.cwd), true, "Arbeitsverzeichnis ist der Temp-Ordner");
   });
   it("Bild: WebP wird zu JPEG mit Skalierung auf die Kantengrenze", async () => {
     const fake = makeFake({ outBytes: 50 });

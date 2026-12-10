@@ -25,7 +25,9 @@ import { join } from "node:path";
 import { allowedInboundRoots, checkInboundPath } from "../capture/media-intake.js";
 import { normalizeMediaSpaceConfig } from "../../lib/media/config.js";
 import { sha256Hex } from "../../lib/media/blob-store.js";
-import { MEDIA_QUEUE_DIR, listMediaJobs, countMediaJobs, pruneMediaSeen, recordMediaJobAttempt, removeMediaJob } from "../../lib/media/queue.js";
+import {
+  MEDIA_QUEUE_DIR, listMediaJobs, countMediaJobs, isMediaRowDeleted, pruneMediaSeen, recordMediaJobAttempt, removeMediaJob, sweepMediaQueueTemp,
+} from "../../lib/media/queue.js";
 import { sniffMediaType } from "../../lib/media/sniff.js";
 import { prepareAudio, prepareImage } from "../../lib/media/transcode.js";
 import { classifySensitivityByRules } from "../../lib/sensitivity.js";
@@ -51,6 +53,10 @@ export const MEDIA_TICK_MS = Object.freeze({ idle: 60_000, busy: 3_000, first: 1
 const DEFERRED_CODES = new Set(["no-runtime", "no-candidate", "busy", "timeout", "transport", "aborted", "shutdown", "credential-rejected",
   "no-credential", "capability-missing", "url-policy", "unavailable"]);
 const TERMINAL_CODES = new Set(["unsupported-format", "too-large", "invalid-input"]);
+/** HTTP 5xx that name an unavailable endpoint (outage); every other 5xx may be the endpoint refusing this one medium. */
+const OUTAGE_HTTP_CODES = new Set(["http-502", "http-503", "http-504"]);
+/** Consecutive 5xx answers for the same job after which the failure counts as an attempt (a medium the endpoint cannot decode). */
+export const MEDIA_SERVER_ERROR_LIMIT = 3;
 
 /**
  * Classify the failure code of the embedding provider.
@@ -124,6 +130,9 @@ export function createMediaWorker(initial) {
   const notBefore = new Map();
   const backoff = new Map();
   const paused = new Map();
+  const serverErrors = new Map();
+  /** Work of the current pass per agent (jobs, description): what `withPaused` waits for. The housekeeping is not part of it. */
+  const active = new Map();
   const lastHousekeeping = new Map();
   let inflight = null;
   let timer = null;
@@ -185,9 +194,24 @@ export function createMediaWorker(initial) {
     }
   }
 
+  /** Run `fn` as work of one agent that a pause waits for. */
+  function track(agentId, fn) {
+    const work = Promise.resolve().then(fn);
+    const set = active.get(agentId) ?? new Set();
+    set.add(work);
+    active.set(agentId, set);
+    const done = () => {
+      set.delete(work);
+      if (set.size === 0 && active.get(agentId) === set) active.delete(agentId);
+    };
+    work.then(done, done);
+    return work;
+  }
+
   function terminal(agentId, job, reason) {
     removeMediaJob(deps.baseDbPath, agentId, job.id);
     notBefore.delete(job.id);
+    serverErrors.delete(job.id);
     bump(counters, "rejected");
     bump(counters, `rejected_${part(reason)}`);
     return { state: "rejected", reason };
@@ -233,6 +257,9 @@ export function createMediaWorker(initial) {
   async function processJob(agentId, job, cfg, signal) {
     if (!job || typeof job !== "object" || job.agentId !== agentId || !["image", "audio"].includes(job.kind)) return terminal(agentId, { id: job?.id }, "bad_job");
     if (!cfg.modalities[job.kind]) return terminal(agentId, job, "modality_off");
+    // Jobs queued before an administrator switched a chat kind off are not embedded afterwards.
+    const chatKind = job.chatKind ?? chatContextFromSessionKey(job.sessionKey).kind;
+    if (!((chatKind === "direct" && cfg.effective.chatKinds.direct) || (chatKind === "group" && cfg.effective.chatKinds.group))) return terminal(agentId, job, "chat_kind_off");
     rememberWorkspace(agentId, job.workspaceDir);
     const located = readJobFile(job, cfg);
     if (located.reject) return terminal(agentId, job, located.reject);
@@ -262,6 +289,8 @@ export function createMediaWorker(initial) {
     const sourceMessageId = job.sourceMessageId || `msg-${createHash("sha256").update(JSON.stringify(["plur1bus-media-job-v1", job.id])).digest("hex")}`;
     const index = Number.isSafeInteger(job.mediaIndex) && job.mediaIndex >= 0 ? job.mediaIndex : 0;
     const rowId = mediaRowId({ sourceMessageId, index, mediaSha256 });
+    // A medium that was deleted for good is not taken again, also not after its seen marker was pruned.
+    if (isMediaRowDeleted(deps.baseDbPath, agentId, rowId)) return terminal(agentId, job, "deleted");
     const space = await deps.getSpace();
     let existing;
     try {
@@ -303,8 +332,18 @@ export function createMediaWorker(initial) {
       modality: sniffed.kind, bytes: prepared.buffer, mime: prepared.mime, format: audioFormatOf(prepared.ext), cls: "background", signal,
     });
     if (!embedded.ok) {
-      const kind = classifyEmbedFailure(String(embedded.code));
-      if (kind === "deferred") return deferred(String(embedded.code));
+      const code = String(embedded.code);
+      const kind = classifyEmbedFailure(code);
+      if (kind === "deferred" && /^http-5\d\d$/.test(code) && !OUTAGE_HTTP_CODES.has(code)) {
+        // An endpoint that cannot decode this medium answers 500 every time: counted, so the job falls instead of blocking the queue.
+        const seen = (serverErrors.get(job.id) ?? 0) + 1;
+        if (seen >= MEDIA_SERVER_ERROR_LIMIT) {
+          serverErrors.delete(job.id);
+          return countedFailure(agentId, job, code, cfg);
+        }
+        serverErrors.set(job.id, seen);
+      }
+      if (kind === "deferred") return deferred(code);
       if (kind === "rejected") return terminal(agentId, job, String(embedded.code));
       return countedFailure(agentId, job, String(embedded.code), cfg);
     }
@@ -333,6 +372,7 @@ export function createMediaWorker(initial) {
     }
     removeMediaJob(deps.baseDbPath, agentId, job.id);
     notBefore.delete(job.id);
+    serverErrors.delete(job.id);
     bump(counters, "embedded");
     bump(counters, `embedded_${sniffed.kind}`);
     if (written.blobState && written.blobState !== "ok") bump(counters, `blob_${written.blobState}`);
@@ -355,6 +395,7 @@ export function createMediaWorker(initial) {
     lastHousekeeping.set(agentId, now());
     try {
       pruneMediaSeen(deps.baseDbPath, agentId, { now: now() });
+      sweepMediaQueueTemp(deps.baseDbPath, agentId, { now: now() });
       const outcome = await lifecycle.runCleanup({ agentId, archiveDir: deps.archiveDir(), workspaceDir });
       bump(counters, "housekeeping");
       return outcome;
@@ -412,8 +453,8 @@ export function createMediaWorker(initial) {
     for (const id of ids) {
       if (stopped) break;
       if (cfg.effective.captureMode === "on") {
-        summary.agents.push(await passForAgent(id, cfg, { maxJobs, signal: abort.signal, budgetMs }));
-        const described = await describeForAgent(id, cfg, abort.signal).catch((error) => {
+        summary.agents.push(await track(id, () => passForAgent(id, cfg, { maxJobs, signal: abort.signal, budgetMs })));
+        const described = await track(id, () => describeForAgent(id, cfg, abort.signal)).catch((error) => {
           safeWarn(deps.logger, "media-worker.describe", error, { agentId: id });
           return { status: "failed", reason: "error" };
         });
@@ -489,7 +530,9 @@ export function createMediaWorker(initial) {
       const id = safeAgentId(agentId);
       paused.set(id, (paused.get(id) ?? 0) + 1);
       try {
-        try { await inflight; } catch (error) { safeDebug(deps.logger, "media-worker.pause-wait", error); }
+        // Waits for the jobs of this agent that run now, not for the whole pass: the housekeeping of a pass calls this too (a hard delete
+        // of an expired row), and a wait for the pass would be a wait for itself.
+        try { await Promise.allSettled([...(active.get(id) ?? [])]); } catch (error) { safeDebug(deps.logger, "media-worker.pause-wait", error); }
         return await fn();
       } finally {
         const left = (paused.get(id) ?? 1) - 1;
