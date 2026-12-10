@@ -2307,6 +2307,8 @@ export function createEngine(host, config, testOptions = {}) {
         mutateSelection: reembeddingSelectionMutator,
         probeRuntime: runTargetGenerationRuntimeProbe,
         revertNeoSidecar: reembeddingNeoSidecar.revertSwitch,
+        appendAudit: (entry) => appendDestructiveOpLog(baseDbPath, entry),
+        logger: host.logger,
       })
     : null;
   const reembeddingLifecycle = createReembeddingLifecycle({

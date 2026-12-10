@@ -260,6 +260,22 @@ describe("durable reembedding state and confirmations", () => {
     assert.equal(store.get("migration-blocked"), null);
   });
 
+  it("lets rollback_planned end completed (crash recovery) and nothing else", async () => {
+    const store = createMigrationStateStore({ stateRoot: join(stateRoot, "rb-completed"), now: () => 1_000 });
+    const confirmation = createMigrationConfirmation({ planDigest: `sha256:${"a".repeat(64)}`, expiresAt: 2_000, randomBytes });
+    let record = await store.create({
+      id: "migration-rb", state: "planned", planDigest: `sha256:${"a".repeat(64)}`, confirmation: confirmation.persisted,
+      source: { generation: "generation-source", versions: [] },
+      target: { generation: "generation-target", fingerprintId: `embedding:v1:sha256:${"b".repeat(64)}` },
+    });
+    for (const [from, to] of [["planned", "confirmed"], ["confirmed", "running"], ["running", "validating"], ["validating", "ready_to_switch"], ["ready_to_switch", "switching"], ["switching", "completed"], ["completed", "rollback_planned"]]) {
+      record = await store.transition(record.id, from, to, { expectedRevision: record.revision });
+    }
+    await assert.rejects(store.transition(record.id, "rollback_planned", "failed", { expectedRevision: record.revision }), /invalid migration transition/);
+    record = await store.transition(record.id, "rollback_planned", "completed", { expectedRevision: record.revision });
+    assert.equal(record.state, "completed");
+  });
+
   it("never auto-retires switching or rollback states after confirmation expiry", async (context) => {
     const cases = [
       ["switching", ["confirmed", "running", "validating", "ready_to_switch", "switching"]],
