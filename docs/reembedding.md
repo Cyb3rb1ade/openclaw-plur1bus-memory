@@ -148,7 +148,33 @@ Probiere den Wechsel zuerst an einem Snapshot oder an einem kleinen Agenten:
 2. `estimate`, `plan --dry-run`, `run --wait`, `neo --neo run`, `switch`.
 3. Recall-Ergebnisse vergleichen, dann `rollback --acknowledge-lost-writes`
    üben.
-4. Erst danach den großen Agenten migrieren, mit Chat-Ruhe und Sicherung.
+4. Erst danach den großen Agenten migrieren, mit Sicherung; Chat-Ruhe ist
+   für das Umschalten empfohlen, aber keine Voraussetzung (siehe "Umschalten mit
+   Delta-Nachzug").
+
+## Umschalten mit Delta-Nachzug
+
+Zwischen `ready_to_switch` und `switch` darf weitergeschrieben werden. Das
+Umschalten hält ohnehin das Wartungs-Gate; unter diesem Gate zieht es zuerst
+alle Schreibvorgänge seit der Validierung nach (dieselbe Delta-Logik, dieselben
+Identitäts- und Dimensionsprüfungen und Rücklesekontrolle wie im Freeze), prüft
+danach die Zeilenzahl je Tabelle und schreibt die neuen Quellversionen in den
+Zustand (`receipts.switchCatchUp`). Erst dann folgen Neo-Schritt-Abschluss und
+Konfigurationsumstellung.
+
+- Die Zeit ist auf `freezeMaxMs` begrenzt (dieselbe Kappe wie beim Freeze). Reicht
+  sie nicht, gibt das Umschalten das Gate frei, die Migration bleibt
+  `ready_to_switch` und `switch` endet mit `reembedding_catchup_timeout`. Der
+  Aufruf ist wiederholbar; bereits nachgezogene Zeilen werden nicht neu eingebettet.
+- Sind mehr als `freezeMaxDeltaRows` Zeilen zu holen, endet er mit
+  `reembedding_catchup_too_large`: erst `validate --catch-up`, dann erneut
+  `switch`. Ändert sich die Quelle während des Nachzugs noch einmal, lautet der
+  Code `reembedding_source_changed` (ebenfalls wiederholbar).
+- Neo: Kandidaten, die nach dem Neo-Schritt entstanden sind, bettet das
+  Umschalten unter dem Gate nach (höchstens 200 je Lauf); sind es mehr, endet es
+  mit `neo_sidecar_incomplete` und der Neo-Schritt läuft erneut. Der Drain der
+  Neo-Embedding-Queue hält zwischen Raummarke und Engine-Wechsel an, seine
+  Einträge bleiben offen. Es geht nichts verloren.
 
 ## Schreibsperre und Freeze
 

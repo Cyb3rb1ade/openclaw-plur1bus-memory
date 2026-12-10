@@ -278,6 +278,74 @@ describe("reembedding copy driver (7.27.0)", () => {
     assert.equal(await handle.driver.verifySourceUnchanged(record), undefined);
   });
 
+  it("pulls writes made after ready_to_switch into the target behind the switch gate", async () => {
+    const handle = open();
+    const { id, token } = await plan(handle);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    const ready = handle.stateStore.get(id);
+    assert.equal(ready.state, "ready_to_switch");
+    assert.equal(await handle.driver.catchUpForSwitch(ready), ready, "an unchanged source needs no catch-up");
+
+    await sourceTable.add([makeRow(300), makeRow(301)]);
+    await sourceTable.update({ where: `id = '${rowId(2)}'`, values: { text: "memory number two, reworded" } });
+    await sourceTable.delete(`id = '${rowId(3)}'`);
+    const callsBefore = handle.embedCalls.length;
+
+    const caught = await handle.driver.catchUpForSwitch(ready);
+    assert.equal(caught.state, "ready_to_switch");
+    assert.ok(caught.revision > ready.revision);
+    assert.deepStrictEqual(await targetIds(handle), await sourceIds(handle));
+    assert.ok((await targetIds(handle)).includes(rowId(300)));
+    assert.ok(!(await targetIds(handle)).includes(rowId(3)));
+    assert.ok(handle.embedCalls.length > callsBefore);
+    assert.equal(caught.receipts.switchCatchUp.rows, 4);
+    assert.equal(caught.receipts.validation.semanticRecall, true);
+    assert.equal(await handle.driver.verifySourceUnchanged(caught), undefined, "the record carries the new source versions");
+    assert.equal(handle.gate.status().active, false, "the hook leaves the gate to the switch");
+  });
+
+  it("keeps ready_to_switch with a retryable error when the catch-up exceeds the freeze cap", async () => {
+    let fakeClock = 0;
+    let slow = false;
+    const handle = open({
+      limits: { remoteBatchSize: 1, freezeMaxMs: 500 },
+      monotonicNow: () => fakeClock,
+      embedder: async () => { if (slow) fakeClock += 1_000; },
+    });
+    const { id, token } = await plan(handle);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    const ready = handle.stateStore.get(id);
+    assert.equal(ready.state, "ready_to_switch");
+
+    await sourceTable.add([makeRow(400), makeRow(401), makeRow(402)]);
+    slow = true;
+    await assert.rejects(
+      handle.driver.catchUpForSwitch(ready),
+      (error) => error.code === "reembedding_catchup_timeout" && error.retryable === true,
+    );
+    const after = handle.stateStore.get(id);
+    assert.equal(after.state, "ready_to_switch");
+    assert.equal(after.revision, ready.revision, "a timed-out catch-up does not touch the record");
+
+    slow = false;
+    const caught = await handle.driver.catchUpForSwitch(after);
+    assert.equal(caught.state, "ready_to_switch");
+    assert.deepStrictEqual(await targetIds(handle), await sourceIds(handle));
+  });
+
+  it("asks for a normal catch-up when too many rows changed to finish behind the gate", async () => {
+    const handle = open({ limits: { freezeMaxDeltaRows: 2 } });
+    const { id, token } = await plan(handle);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    const ready = handle.stateStore.get(id);
+    await sourceTable.add([makeRow(500), makeRow(501), makeRow(502)]);
+    await assert.rejects(handle.driver.catchUpForSwitch(ready), (error) => error.code === "reembedding_catchup_too_large");
+    assert.equal(handle.stateStore.get(id).state, "ready_to_switch");
+  });
+
   it("waits out a provider outage instead of failing the copy", async () => {
     let failures = 4;
     const handle = open({

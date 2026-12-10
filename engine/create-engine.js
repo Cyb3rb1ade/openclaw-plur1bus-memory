@@ -2336,6 +2336,7 @@ export function createEngine(host, config, testOptions = {}) {
         mutateSelection: reembeddingSelectionMutator,
         readActiveSelection: readPersistedReembeddingSelection,
         verifySourceUnchanged: reembeddingDriver.verifySourceUnchanged,
+        catchUpSource: reembeddingDriver.catchUpForSwitch,
         prepareNeoSidecar: reembeddingNeoSidecar.prepareSwitch,
         revertNeoSidecar: reembeddingNeoSidecar.revertSwitch,
         generationExists: async (generation) => {

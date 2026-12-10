@@ -109,6 +109,44 @@ describe("maintenance-gated generation switch", () => {
     assert.equal(stateStore.get("migration-0001").state, "ready_to_switch");
   });
 
+  it("continues with the record the catch-up hook returns and holds the gate around it", async () => {
+    const stateStore = createMigrationStateStore({ stateRoot, now: () => 1_000 });
+    const { token, record } = await readyRecord(stateStore);
+    const events = [];
+    const runtime = createReembeddingSwitchRuntime({
+      stateStore,
+      now: () => 1_000,
+      maintenanceGate: { enter: async () => events.push("gate:enter"), exit: async () => events.push("gate:exit") },
+      mutateSelection: async () => events.push("mutate"),
+      verifySourceUnchanged: async () => assert.fail("the catch-up hook replaces the strict check"),
+      catchUpSource: async (current) => {
+        events.push("catchup");
+        return stateStore.update(current.id, { expectedRevision: current.revision, expectedState: "ready_to_switch", patch: { error: null } });
+      },
+    });
+    const handedOff = await runtime.switchGeneration({ id: "migration-0001", token });
+    assert.equal(handedOff.state, "switching");
+    assert.ok(handedOff.revision > record.revision + 1, "the transition builds on the updated revision");
+    assert.deepStrictEqual(events, ["gate:enter", "catchup", "mutate", "gate:exit"]);
+  });
+
+  it("stays ready_to_switch and repeatable when the catch-up hook runs out of time", async () => {
+    const stateStore = createMigrationStateStore({ stateRoot, now: () => 1_000 });
+    const { token, record } = await readyRecord(stateStore);
+    const events = [];
+    const runtime = createReembeddingSwitchRuntime({
+      stateStore,
+      now: () => 1_000,
+      maintenanceGate: { enter: async () => events.push("gate:enter"), exit: async () => events.push("gate:exit") },
+      mutateSelection: async () => events.push("mutate"),
+      catchUpSource: async () => { throw Object.assign(new Error("slow"), { code: "reembedding_catchup_timeout", retryable: true }); },
+    });
+    await assert.rejects(runtime.switchGeneration({ id: "migration-0001", token }), (error) => error.code === "reembedding_catchup_timeout");
+    assert.deepStrictEqual(events, ["gate:enter", "gate:exit"]);
+    assert.equal(stateStore.get("migration-0001").state, "ready_to_switch");
+    assert.equal(stateStore.get("migration-0001").revision, record.revision);
+  });
+
   it("accepts the originally bound token after expiry but rejects a different token", async () => {
     const stateStore = createMigrationStateStore({ stateRoot, now: () => 1_000 });
     const { token } = await readyRecord(stateStore);
