@@ -50,6 +50,8 @@ import { describeVaultCandidates, registerObsidianVaultRuntime } from "../../lib
 import { registerReembeddingRuntime } from "../../lib/setup/reembedding-plugin-runtime.js";
 import { describeReembeddingForDashboard } from "../../lib/setup/reembedding-dashboard.js";
 import { registerDecisionCli } from "./register-local-decision.js";
+import { registerInstanceApi, registerInstanceCli } from "./register-instance-api.js";
+import { describeInstance, renderInstanceLine } from "../../lib/local-inference/view.js";
 import { registerSelftestRuntime } from "../../lib/setup/selftest-plugin-runtime.js";
 import { registerWorkspacePolicyRuntime } from "../../lib/setup/workspace-policy-plugin-runtime.js";
 import { appendDestructiveOpLog, safeUuid } from "../../lib/sql-safety.js";
@@ -76,6 +78,16 @@ import {
   resolveLevelTarget, storedLevel, describeLevelScope, featureLevelNote, levelButtonChannelData,
 } from "../../lib/telegram-commands/experience-level.js";
 import { describeError } from "../../lib/log-redact.js";
+
+/**
+ * The commands on the maintenance root `openclaw plur1bus`: the decision model and the shared inference instance.
+ * @param {object} root The `plur1bus` command.
+ * @param {object} [deps] Injection points of the two CLIs (tests).
+ */
+export function registerMaintenanceCli(root, deps) {
+  registerDecisionCli(root, deps);
+  registerInstanceCli(root, deps);
+}
 
 /**
  * Register every PLUR1BUS chat command on the OpenClaw plugin api.
@@ -119,6 +131,7 @@ export function registerChatCommands(ctx) {
     mergingEnabled,
     modelPreparationCoordinator,
     reminderDecisionRuntime,
+    localInferenceRuntime = null,
     namespaceLayout,
     normalizedEmbeddingCfg,
     obsidianVaultsConfirmed,
@@ -154,8 +167,12 @@ export function registerChatCommands(ctx) {
   // `openclaw plur1bus selftest` (HM1-R5) runs in the CLI process without a
   // Gateway, so it only needs registerCli — on every registration mode.
   if (typeof api.registerCli === "function") {
-    registerSelftestRuntime({ api, registerMaintenanceCommands: registerDecisionCli });
+    // 7.27.0: the decision and the shared inference instance share the maintenance root.
+    registerSelftestRuntime({ api, registerMaintenanceCommands: registerMaintenanceCli });
   }
+
+  // 7.27.0: status (operator.read) and admin (operator.admin) of the shared inference instance; full registration only.
+  if (localInferenceRuntime) registerInstanceApi({ api, instance: localInferenceRuntime, logger: host.logger });
 
   if (typeof api.registerGatewayMethod === "function" && typeof api.registerCli === "function") {
     registerFeatureCronNativeDispatch({
@@ -216,12 +233,20 @@ export function registerChatCommands(ctx) {
   // ".config." Schicht) und sind bewusst von den /plur1bus_*
   // Wartungs-Commands getrennt.
   const decisionStatusLine = (lang) => {
+    let line = "";
     try {
-      return renderDecisionLine(reminderDecisionRuntime?.snapshot()?.decision, lang);
+      line = renderDecisionLine(reminderDecisionRuntime?.snapshot()?.decision, lang);
     } catch (error) {
       host.logger.debug(`memory-lancedb-namespaced: status decision line unavailable: ${describeError(error)}`);
-      return "";
     }
+    // 7.27.0: one more line, only with a `localInference` block (an empty string otherwise).
+    try {
+      const instanceLine = renderInstanceLine(localInferenceRuntime?.snapshot(), lang);
+      if (instanceLine) line = line ? `${line}\n${instanceLine}` : instanceLine;
+    } catch (error) {
+      host.logger.debug(`memory-lancedb-namespaced: status instance line unavailable: ${describeError(error)}`);
+    }
+    return line;
   };
   const runStatusCommand = async (commandCtx, suppliedMemoryCtx = null) => {
     try {
@@ -870,6 +895,7 @@ export function registerChatCommands(ctx) {
           setJevApiKey,
           reminderDecisionAction: reminderDecisionRuntime?.apply,
           decisionAdminAction: reminderDecisionRuntime?.applyAdmin,
+          instanceAdminAction: localInferenceRuntime?.apply,
           setSetting,
           setEmbeddingProfile,
           rerankerKeyConfigured: keyConfigured,
@@ -1063,6 +1089,8 @@ export function registerChatCommands(ctx) {
           }),
           modelPreparation: modelPreparationCoordinator?.snapshot() || null,
           reminderDecision: reminderDecisionRuntime?.snapshot(),
+          // 7.27.0: only with a `localInference` block; the projection adds no key otherwise.
+          localInference: describeInstance(localInferenceRuntime?.snapshot()),
           namespaces: namespaceLayout.mode === "named"
             ? namespaceLayout.recallReadNamespaces.map((id) => ({ id, dimensions: vectorDim }))
             : [{ id: "legacy-flat", dimensions: vectorDim }],

@@ -485,6 +485,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
         mergingEnabled,
         modelPreparationCoordinator,
         reminderDecisionRuntime,
+        localInferenceRuntime,
         namespaceLayout,
         normalizedEmbeddingCfg,
         obsidianVaultsConfirmed,

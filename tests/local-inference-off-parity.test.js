@@ -156,3 +156,33 @@ test("5. I3: embedding.provider other than local-inference is normalised as befo
   assert.equal(normalized.provider, "openai");
   assert.equal(registryCurrent(), null);
 });
+
+test("8. (I4) without localInference the status method, the state line, the projection and the CLI plan cause no timer, no fetch and no owner", async (t) => {
+  const { registerInstanceApi } = await import("../adapter/openclaw/register-instance-api.js");
+  const { renderInstanceLine, describeInstance } = await import("../lib/local-inference/view.js");
+  const { buildControlPlaneProjection } = await import("../lib/control-plane-projection.js");
+  const counters = {};
+  const counts = { host: 0, loopback: 0, resolve: 0 };
+  const host = fakeApi();
+  const methods = new Map();
+  const seen = await observed(async () => {
+    const instance = registerLocalInference({ api: host.api, cfg: {}, stateRoot: "/nonexistent-state-root", ...fakeInstallOptions(counters),
+      runtimeOptions: { fetchers: countedFetchers(counts) } });
+    instance.registerLifecycle();
+    registerInstanceApi({ api: { registerGatewayMethod: (name, handler) => methods.set(name, handler) }, instance });
+    let status;
+    await methods.get("plur1bus.instance.status")({ params: undefined, respond: (_ok, value) => { status = value; } });
+    assert.equal(status.configured, false);
+    assert.equal(renderInstanceLine(instance.snapshot(), "de"), "");
+    assert.equal(describeInstance(instance.snapshot()), null);
+    const projection = buildControlPlaneProjection({ config: {}, localInference: describeInstance(instance.snapshot()) });
+    assert.ok(!Object.hasOwn(projection, "localInference"));
+    await delay(30);
+    await host.handlers.get("gateway_stop")?.();
+  });
+  t.after(() => { delete globalThis[OWNER]; });
+  assert.equal(counters.spawn, undefined);
+  assert.deepEqual(counts, { host: 0, loopback: 0, resolve: 0 });
+  assert.deepEqual(seen, { timers: 0, fetch: 0 });
+  assert.equal(globalThis[OWNER], undefined);
+});
