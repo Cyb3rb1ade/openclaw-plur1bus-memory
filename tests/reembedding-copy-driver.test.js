@@ -47,13 +47,14 @@ describe("reembedding copy driver (7.27.0)", () => {
   let sourceTable;
   let opened;
 
-  const open = ({ fingerprint = remoteTarget, embedder, limits = {}, gate = createMemoryMaintenanceGate(), probes, planId = "migration-copy", logger, monotonicNow } = {}) => {
-    const backend = createLanceGenerationBackend({
+  const open = ({ fingerprint = remoteTarget, embedder, limits = {}, gate = createMemoryMaintenanceGate(), probes, planId = "migration-copy", logger, monotonicNow, sleep, backendOverrides } = {}) => {
+    const baseBackend = createLanceGenerationBackend({
       stateRoot,
       activeRoot,
       activeGeneration: "generation-active",
       activeFingerprint: sourceFingerprint,
     });
+    const backend = backendOverrides ? { ...baseBackend, ...backendOverrides(baseBackend) } : baseBackend;
     const stateStore = createMigrationStateStore({ stateRoot, now: () => 1_000 });
     const embedCalls = [];
     const coordinator = createReembeddingCoordinator({
@@ -84,6 +85,7 @@ describe("reembedding copy driver (7.27.0)", () => {
       now: () => 1_000,
       ...(logger ? { logger } : {}),
       ...(monotonicNow ? { monotonicNow } : {}),
+      ...(sleep ? { sleep } : {}),
       limits: { remoteBatchSize: 5, localBatchSize: 8, retryDelayMs: 0, batchRetries: 1, freezeDeltaRows: 50, ...limits },
     });
     const handle = { backend, stateStore, coordinator, driver, embedCalls, gate, planId, fingerprint };
@@ -344,6 +346,91 @@ describe("reembedding copy driver (7.27.0)", () => {
     await sourceTable.add([makeRow(500), makeRow(501), makeRow(502)]);
     await assert.rejects(handle.driver.catchUpForSwitch(ready), (error) => error.code === "reembedding_catchup_too_large");
     assert.equal(handle.stateStore.get(id).state, "ready_to_switch");
+  });
+
+  describe("switch catch-up bounds (7.27.0)", () => {
+    const readyHandle = async (options) => {
+      const handle = open(options);
+      const { id, token } = await plan(handle);
+      await handle.driver.start({ id, token });
+      await handle.driver.whenIdle();
+      const ready = handle.stateStore.get(id);
+      assert.equal(ready.state, "ready_to_switch", JSON.stringify(ready.error));
+      return { handle, ready };
+    };
+
+    it("stops at a shutdown instead of holding the gate until the freeze cap", async () => {
+      let fail = false;
+      let handleRef = null;
+      const realSleep = (ms, signal) => new Promise((resolve) => {
+        const timer = setTimeout(resolve, ms);
+        signal?.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+      });
+      const { handle, ready } = await readyHandle({
+        limits: { batchRetries: 50, retryDelayMs: 1, remoteBatchSize: 1 },
+        sleep: realSleep,
+        embedder: async () => {
+          if (!fail) return;
+          if (handleRef) { const stop = handleRef.coordinator.shutdown(); handleRef = null; stop.catch(() => {}); }
+          throw new Error("provider down");
+        },
+      });
+      await sourceTable.add([makeRow(600)]);
+      fail = true;
+      handleRef = handle;
+      await assert.rejects(
+        handle.driver.catchUpForSwitch(ready),
+        (error) => error.code === "reembedding_catchup_stopped" && error.retryable === true,
+      );
+      assert.equal(handle.stateStore.get(ready.id).revision, ready.revision);
+    });
+
+    it("counts the freeze cap from entering the hook, not from the exclusive section", async () => {
+      let fakeClock = 0;
+      let first = false;
+      const { handle, ready } = await readyHandle({
+        limits: { freezeMaxMs: 500 },
+        monotonicNow: () => fakeClock,
+        backendOverrides: (base) => ({
+          async inventoryActiveGeneration(...args) {
+            const result = await base.inventoryActiveGeneration(...args);
+            if (first) { first = false; fakeClock += 1_000; }
+            return result;
+          },
+        }),
+      });
+      await sourceTable.add([makeRow(610)]);
+      first = true;
+      await assert.rejects(
+        handle.driver.catchUpForSwitch(ready),
+        (error) => error.code === "reembedding_catchup_timeout" && error.retryable === true,
+      );
+    });
+
+    it("cuts a hanging provider call at the freeze cap", async () => {
+      let hang = false;
+      const { handle, ready } = await readyHandle({
+        limits: { freezeMaxMs: 150 },
+        monotonicNow: () => 0,
+        embedder: () => (hang ? new Promise(() => {}) : undefined),
+      });
+      await sourceTable.add([makeRow(620)]);
+      hang = true;
+      await assert.rejects(
+        handle.driver.catchUpForSwitch(ready),
+        (error) => error.code === "reembedding_catchup_timeout" && error.retryable === true,
+      );
+    });
+
+    it("does not mark a permanent budget failure as retryable", async () => {
+      const { ready } = await readyHandle();
+      const second = open({ limits: { maxCalls: ready.receipts.copy.providerCalls } });
+      await sourceTable.add([makeRow(630)]);
+      await assert.rejects(
+        second.driver.catchUpForSwitch(ready),
+        (error) => error.code === "budget_exceeded" && error.retryable !== true,
+      );
+    });
   });
 
   it("waits out a provider outage instead of failing the copy", async () => {
