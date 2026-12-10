@@ -9,6 +9,7 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ### Geändert
 
+- **Dashboard, Embedding-Karte:** Die Karte zeigt jetzt den Neo-Schritt (Zustand, Fortschritt je Workspace) und bietet mit `operator.admin` Neo-Vektoren neu einbetten, pausieren und überspringen (mit Bestätigung), Nachziehen (Catch-up mit Token) sowie die Bereinigung alter Generationen (Trockenlauf, Löschen mit Bestätigung). Alle Aktionen sind Admin-Aktionen und nur mit der jeweiligen Fähigkeit verfügbar; die serverseitige Seite zeigt den Stand nur lesend. Ohne Migration und ohne Admin-Sitzung ändert sich nichts.
 - **Re-Embedding, Neo-Vektoren:** Vektoren von Verhaltenskarten und Turn-Journal werden im Neo-Sidecar je Generation ebenfalls neu eingebettet, aus `statement` bzw. `content` der jüngsten Journal-Revision (nie aus `rebuildCandidateIndex`), fortsetzbar wie die Kandidaten. Einträge ohne Text werden je Workspace gemeldet (`missing`, `missingIds`), nicht erfunden.
 
 ### Behoben

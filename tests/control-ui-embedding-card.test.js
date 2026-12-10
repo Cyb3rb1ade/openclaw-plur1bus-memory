@@ -228,7 +228,7 @@ describe("7.27.0 dashboard read model", () => {
       },
       lastEstimate: { label: "l", kind: "local", fingerprintId: "fp", at: 1, warnings: ["w"], result: { totals: { rows: 10 }, price: { known: true, amount: 0 }, target: { provider: "local-transformers", model: "m-new", dimensions: 768 }, tables: [{ big: true }], warnings: ["w2"] } },
     });
-    assert.deepEqual(view.capabilities, { estimate: true, run: true, pause: true, cancel: true, discard: true, switchback: true });
+    assert.deepEqual(view.capabilities, { estimate: true, run: true, pause: true, cancel: true, discard: true, switchback: true, neo: false, catchup: false, cleanup: false });
     assert.equal(view.active, true);
     assert.equal(view.progress.percent, 40);
     assert.equal("secret" in view.progress, false);

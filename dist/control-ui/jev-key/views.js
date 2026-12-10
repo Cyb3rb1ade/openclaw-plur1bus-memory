@@ -2650,6 +2650,12 @@ export function renderEmbeddingCard(doc, ctx) {
           jobButtons.push(button(runLabel, askRun, { primary: true }));
         }
       }
+      if (migState === "ready_to_switch" && caps.catchup) {
+        jobButtons.push(button(t("reeCatchUpBtn"), () => confirmAction({
+          title: t("reeConfirmCatchUpTitle"), body: t("reeConfirmCatchUpBody", { id }), danger: false,
+          onConfirm: () => runAction("reembed", "reembedding.catchup", { migration: id }),
+        })));
+      }
       if (migState === "ready_to_switch") {
         jobButtons.push(button(t("embSwitchBtn"), () => confirmAction({
           title: t("embConfirmSwitchTitle"),
@@ -2676,6 +2682,8 @@ export function renderEmbeddingCard(doc, ctx) {
     }
   }
 
+  const neoNode = renderReembeddingNeo(doc, ctx, { reemb, caps, migration, migState, busy });
+  const cleanupNode = renderReembeddingCleanup(doc, ctx, { reemb, caps, busy });
   const adminNotice = !canAdminAll && canWriteAll
     ? el(doc, "div", { className: "pb-banner is-info", role: "status", "data-admin-required": "true", text: t("embAdminRequired") })
     : null;
@@ -2694,6 +2702,7 @@ export function renderEmbeddingCard(doc, ctx) {
     targetForm,
     estimateNode,
     renderReembeddingProgress(doc, progress, { t, lang, reemb }),
+    neoNode,
     migration?.failureCode ? el(doc, "div", { className: "pb-banner is-danger", text: t("embFailureCode", { code: migration.failureCode }) }) : null,
     record?.error?.message ? el(doc, "div", { className: "pb-muted pb-text-sm", text: record.error.message }) : null,
     adminNotice,
@@ -2708,6 +2717,115 @@ export function renderEmbeddingCard(doc, ctx) {
           ))),
         )
       : null,
+    cleanupNode,
+  );
+}
+
+const REE_NEO_STATE_KEYS = Object.freeze({
+  pending: "reeNeoStatePending", running: "reeNeoStateRunning", paused: "reeNeoStatePaused",
+  complete: "reeNeoStateComplete", skipped: "reeNeoStateSkipped", failed: "reeNeoStateFailed",
+});
+
+/** Neo step of the Embedding card: status and progress for everyone, start, pause and skip for operator.admin. */
+function renderReembeddingNeo(doc, ctx, { reemb, caps, migration, migState, busy }) {
+  const { t, lang, canAdminAll, runAction, confirmAction } = ctx;
+  const neo = reemb.neo;
+  if (!neo || typeof neo !== "object" || !migration?.id) return null;
+  const id = migration.id;
+  const unfinished = REE_UNFINISHED.has(migState);
+  if (!unfinished && neo.state === "pending") return null;
+  const stateKey = REE_NEO_STATE_KEYS[neo.state];
+  const rows = [[t("reeNeoState"), `${stateKey ? t(stateKey) : neo.state}${neo.adopted ? ` (${t("reeNeoAdopted")})` : ""}`]];
+  if (Number(neo.rowsTotal) > 0) rows.push([t("lblProgress"), `${formatNumber(neo.rowsDone, lang)} / ${formatNumber(neo.rowsTotal, lang)}${Number.isFinite(neo.percent) ? ` (${Math.round(neo.percent)} %)` : ""}`]);
+  if (Number.isFinite(neo.rowsPerSec) && neo.rowsPerSec > 0) rows.push([t("reeSpeed"), `${formatNumber(Math.round(neo.rowsPerSec * 10) / 10, lang)} / s`]);
+  if (Number.isFinite(neo.etaMs) && neo.etaMs > 0) rows.push([t("reeEta"), formatDurationMs(neo.etaMs, lang)]);
+  const button = (text, onClick, extra = {}) => el(doc, "button", {
+    type: "button", className: `pb-btn${extra.primary ? " pb-btn-primary" : ""}`, disabled: busy, text, onClick,
+  });
+  const buttons = [];
+  if (canAdminAll && caps.neo && unfinished && !neo.adopted && neo.state !== "skipped") {
+    if (neo.active) {
+      buttons.push(button(t("reeNeoPauseBtn"), () => runAction("reembed", "reembedding.neopause", { migration: id })));
+    } else if (neo.state !== "complete") {
+      buttons.push(button(neo.state === "pending" ? t("reeNeoRunBtn") : t("reeNeoResumeBtn"), () => confirmAction({
+        title: t("reeConfirmNeoRunTitle"), body: t("reeConfirmNeoRunBody"), danger: false,
+        onConfirm: () => runAction("reembed", "reembedding.neorun", { migration: id }),
+      }), { primary: true }));
+    }
+    if (!neo.active && neo.state !== "complete") {
+      buttons.push(button(t("reeNeoSkipBtn"), () => confirmAction({
+        title: t("reeConfirmNeoSkipTitle"), body: t("reeConfirmNeoSkipBody", { id }), danger: true,
+        onConfirm: () => runAction("reembed", "reembedding.neoskip", { migration: id, acknowledge: "yes" }),
+      })));
+    }
+  }
+  const workspaces = Array.isArray(neo.workspaces) ? neo.workspaces : [];
+  return el(doc, "div", { "data-reembedding-neo": "true", style: { display: "flex", flexDirection: "column", gap: "8px" } },
+    el(doc, "h3", { className: "pb-card-title", text: t("reeNeoTitle") }),
+    el(doc, "p", { className: "pb-muted pb-text-sm", text: t("reeNeoDesc") }),
+    el(doc, "dl", { className: "pb-dl" }, rows.map(([label, value]) => [el(doc, "dt", { text: label }), el(doc, "dd", { className: "pb-num", text: value })])),
+    Number(neo.rowsTotal) > 0 ? renderProgress(doc, neo.rowsDone, neo.rowsTotal, neo.state === "paused" ? "is-warn" : "") : null,
+    workspaces.length
+      ? el(doc, "ul", { className: "pb-choice-list" }, workspaces.map((w) => el(doc, "li", { className: "pb-choice-item pb-text-sm", text: t("reeNeoWorkspace", {
+          name: w.name, done: w.done ?? 0, total: w.total ?? 0, behavior: w.behavior ?? 0, turn: w.turn ?? 0, stale: w.stale ?? 0, missing: w.missing ?? 0,
+        }) })))
+      : null,
+    neo.error?.message ? el(doc, "div", { className: "pb-banner is-danger", text: neo.error.message }) : null,
+    buttons.length ? el(doc, "div", { className: "pb-row", "data-reembedding-neo-controls": "true" }, ...buttons) : null,
+  );
+}
+
+/** Cleanup of unused generation folders: dry run and confirmed delete (operator.admin), plus the last report. */
+function renderReembeddingCleanup(doc, ctx, { reemb, caps, busy }) {
+  const { t, lang, state, setState, canAdminAll, runAction, confirmAction } = ctx;
+  const report = reemb.cleanup && typeof reemb.cleanup === "object" ? reemb.cleanup : null;
+  if (!(canAdminAll && caps.cleanup) && !report) return null;
+  const rawDays = state.reGraceDays;
+  const graceDays = /^\d{1,4}$/.test(String(rawDays ?? "")) && Number(rawDays) <= 3650 ? String(rawDays) : "14";
+  const list = (entries, total) => (entries.length
+    ? el(doc, "ul", { className: "pb-choice-list" }, entries.map((entry) => el(doc, "li", { className: "pb-choice-item pb-text-sm" },
+        el(doc, "code", { text: entry.generation }),
+        el(doc, "span", { className: "pb-muted", text: `${formatBytes(entry.bytes, lang)}${Number.isFinite(entry.ageDays) ? `, ${entry.ageDays} d` : ""}` }))))
+    : el(doc, "div", { className: "pb-muted pb-text-sm", text: total === 0 ? t("reeCleanupNone") : "" }));
+  let reportNode = null;
+  if (report) {
+    const keptText = Object.entries(report.kept || {}).map(([reason, count]) => `${reason}: ${count}`).join(", ") || t("reeCleanupNone");
+    reportNode = el(doc, "div", { "data-reembedding-cleanup-report": "true", style: { display: "flex", flexDirection: "column", gap: "6px" } },
+      el(doc, "h4", { className: "pb-card-title", text: report.dryRun ? t("reeCleanupDryTitle") : t("reeCleanupDoneTitle") }),
+      el(doc, "div", { className: "pb-text-sm", text: report.dryRun ? t("reeCleanupCandidates") : t("reeCleanupRemoved") }),
+      report.dryRun ? list(report.candidates || [], report.candidateCount) : list(report.removed || [], report.removedCount),
+      Array.isArray(report.failed) && report.failed.length
+        ? el(doc, "div", { className: "pb-banner is-danger", text: `${t("reeCleanupFailed")}: ${report.failed.map((entry) => `${entry.generation} (${entry.code || "?"})`).join(", ")}` })
+        : null,
+      el(doc, "div", { className: "pb-muted pb-text-sm", text: `${t("reeCleanupKept")}: ${keptText}` }),
+    );
+  }
+  const controls = canAdminAll && caps.cleanup
+    ? el(doc, "div", { className: "pb-row", "data-reembedding-cleanup-controls": "true" },
+        el(doc, "label", { className: "pb-setting-row" },
+          el(doc, "span", { className: "pb-setting-label", text: t("reeGraceDays") }),
+          el(doc, "input", {
+            type: "number", className: "pb-input pb-num", min: "0", max: "3650", step: "1", value: graceDays,
+            "aria-label": t("reeGraceDays"), disabled: busy,
+            onInput: (e) => setState({ reGraceDays: e.target.value }, { silent: true }),
+          })),
+        el(doc, "button", {
+          type: "button", className: "pb-btn", disabled: busy, text: t("reeCleanupDryBtn"),
+          onClick: () => runAction("reembed", "reembedding.cleanup", { grace_days: graceDays }),
+        }),
+        el(doc, "button", {
+          type: "button", className: "pb-btn pb-btn-danger", disabled: busy || !(report && report.dryRun && report.candidateCount > 0), text: t("reeCleanupApplyBtn"),
+          onClick: () => confirmAction({
+            title: t("reeConfirmCleanupTitle"), body: t("reeConfirmCleanupBody", { days: graceDays }), danger: true,
+            onConfirm: () => runAction("reembed", "reembedding.cleanup", { grace_days: graceDays, apply: "yes", acknowledge: "yes" }),
+          }),
+        }))
+    : null;
+  return el(doc, "div", { "data-reembedding-cleanup": "true", style: { display: "flex", flexDirection: "column", gap: "8px" } },
+    el(doc, "h3", { className: "pb-card-title", text: t("reeCleanupTitle") }),
+    el(doc, "p", { className: "pb-muted pb-text-sm", text: t("reeCleanupDesc") }),
+    controls,
+    reportNode,
   );
 }
 

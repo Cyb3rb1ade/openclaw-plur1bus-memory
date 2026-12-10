@@ -51,6 +51,11 @@ export const ADMIN_CONTROL_ACTIONS = new Set([
   "reembedding.cancel",
   "reembedding.discard",
   "reembedding.switchback",
+  "reembedding.neorun",
+  "reembedding.neopause",
+  "reembedding.neoskip",
+  "reembedding.catchup",
+  "reembedding.cleanup",
 ]);
 // Approving, declining or withdrawing a mined skill changes the agent's active
 // instructions: admin-tier like the server's `controlActionTier`.
@@ -282,6 +287,7 @@ export function isLiveActivityActive(status, controlUi) {
   if (!status || typeof status !== "object") return false;
   if (controlUi?.compaction?.active) return true;
   if (controlUi?.reembedding?.active) return true;
+  if (controlUi?.reembedding?.neo?.active) return true;
   const prepState = status.modelPreparation?.state;
   if (prepState === "downloading" || prepState === "validating") return true;
   const migState = status.reembeddingWorkflow?.migration?.state || status.migration?.state;

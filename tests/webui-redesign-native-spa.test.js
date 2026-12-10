@@ -873,6 +873,11 @@ describe("Native Control UI SPA views, write gating, RPCs & 2026 UX", () => {
       "reembedding.cancel",
       "reembedding.discard",
       "reembedding.switchback",
+      "reembedding.neorun",
+      "reembedding.neopause",
+      "reembedding.neoskip",
+      "reembedding.catchup",
+      "reembedding.cleanup",
     ];
     assert.equal(CONTROL_UI_ADMIN_ACTION_METHOD, "plur1bus.control.adminAction");
     assert.deepEqual([...ADMIN_CONTROL_ACTIONS].sort(), expectedAdminActions.slice().sort());

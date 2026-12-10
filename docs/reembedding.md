@@ -52,7 +52,13 @@ openclaw plur1bus-reembedding switch --id pilot-1
 ```
 
 Im Dashboard gibt es die Karte "Embedding" (Zielwahl, Schätzung, Fortschritt,
-Pause, Abbruch, Verwerfen, Rückweg). Sie erscheint mit schreibenden Aktionen
+Pause, Abbruch, Verwerfen, Rückweg, Neo-Schritt, Nachziehen, Bereinigung).
+Der Neo-Schritt zeigt Zustand und Fortschritt je Workspace und bietet
+Einbetten, Pausieren und Überspringen (mit Bestätigung). `Nachziehen` entspricht
+`validate --catch-up` (Token wird bei Bedarf neu ausgestellt). Die Bereinigung
+läuft erst als Trockenlauf; Löschen ist erst danach und nur nach einer Bestätigung
+möglich (Schonfrist einstellbar, Standard 14 Tage). Alle diese Knöpfe brauchen
+`operator.admin`; die serverseitig gerenderte Seite zeigt den Stand nur lesend. Sie erscheint mit schreibenden Aktionen
 (`controlUi.writeActions: "all"`) und braucht `operator.admin`.
 
 ## Neo-Kandidatenvektoren

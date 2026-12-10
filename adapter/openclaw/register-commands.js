@@ -746,6 +746,8 @@ export function registerChatCommands(ctx) {
   // mutation capability it stays off regardless.
   // The last dashboard estimate (in memory only; an estimate is advice, not state).
   const reembeddingDashboardEstimate = { value: null };
+  // The last cleanup report (dry run or applied), likewise in memory only.
+  const reembeddingDashboardCleanup = { value: null };
   const controlUiWriteMode = reembeddingConfigMutationAvailable
     ? (cfg.controlUi?.writeActions === "reranker" || cfg.controlUi?.writeActions === "all"
         ? cfg.controlUi.writeActions
@@ -842,6 +844,8 @@ export function registerChatCommands(ctx) {
         stateStore: reembeddingStateStore,
         activeFingerprint: reembeddingActiveFingerprint,
         lastEstimate: reembeddingDashboardEstimate.value,
+        neoSidecar: reembeddingNeoSidecar,
+        lastCleanup: reembeddingDashboardCleanup.value,
       }),
       compactionStatus: () => compaction.status(),
       applyAction: ({ action, form, mode, access }) => applyControlUiWriteAction({
@@ -905,6 +909,27 @@ export function registerChatCommands(ctx) {
           cancelReembedding: typeof reembeddingLifecycle?.cancel === "function" ? (request) => reembeddingLifecycle.cancel(request) : undefined,
           discardReembedding: typeof reembeddingLifecycle?.discard === "function" ? (request) => reembeddingLifecycle.discard(request) : undefined,
           reissueReembeddingToken: typeof reembeddingLifecycle?.reissueToken === "function" ? (request) => reembeddingLifecycle.reissueToken(request) : undefined,
+          // 7.27.0 Neo step, catch-up and cleanup; same capability gating (denied_action without it).
+          startNeoReembedding: typeof reembeddingNeoSidecar?.start === "function" ? (request) => reembeddingNeoSidecar.start(request) : undefined,
+          pauseNeoReembedding: typeof reembeddingNeoSidecar?.pause === "function" ? (request) => reembeddingNeoSidecar.pause(request) : undefined,
+          skipNeoReembedding: typeof reembeddingNeoSidecar?.skip === "function" ? (request) => reembeddingNeoSidecar.skip(request) : undefined,
+          catchUpReembedding: typeof reembeddingDriver?.catchUp === "function"
+            ? async ({ id, token }) => {
+                const record = await reembeddingCoordinator.status(id);
+                if (!record) throw Object.assign(new Error("reembedding migration not found"), { code: "migration_not_found" });
+                // Same rule as `validate [--catch-up]` of the CLI.
+                if (record.state === "validating") return reembeddingCoordinator.validate({ id });
+                if (record.state === "ready_to_switch") return reembeddingDriver.catchUp({ id, token });
+                throw Object.assign(new Error(`nothing to catch up in state ${record.state}`), { code: "catchup_not_allowed" });
+              }
+            : undefined,
+          cleanupReembedding: typeof reembeddingLifecycle?.cleanup === "function"
+            ? async (request) => {
+                const result = await reembeddingLifecycle.cleanup(request);
+                reembeddingDashboardCleanup.value = { at: Date.now(), result };
+                return result;
+              }
+            : undefined,
           switchBackReembedding: typeof reembeddingSwitchRuntime?.rollbackSwitch === "function" ? (request) => reembeddingSwitchRuntime.rollbackSwitch(request) : undefined,
           switchReembedding: (request) => reembeddingSwitchRuntime.switchGeneration(request),
           rollbackReembedding: async (request) => (
