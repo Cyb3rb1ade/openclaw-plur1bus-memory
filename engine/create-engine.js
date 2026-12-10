@@ -1666,11 +1666,17 @@ export function createEngine(host, config, testOptions = {}) {
       if (key === "identityProviders") return identityProviders;
       if (key === "shutdown") return async () => { await Promise.all([...new Set(identityProviders.values())].map(provider => provider.shutdown?.())); };
       const value = Reflect.get(target, key);
-      if (["embed", "embedQuery", "embedPassage", "embedBatch"].includes(key) && typeof value === "function") return (text, options = {}) => {
+      if (["embed", "embedQuery", "embedPassage", "embedBatch"].includes(key) && typeof value === "function") return (text, ...rest) => {
+        // embedBatch is called as (texts, retries, options) or (texts, options); the
+        // options object (agentId, signal, persist) is the last plain-object argument.
+        // The other methods take (text, options). Arguments reach the provider as given.
+        const last = rest[rest.length - 1];
+        const options = last && typeof last === "object" && !Array.isArray(last) ? last : {};
         const identity = identityForStore({ basePath: namespaceLayout.mode === "named" ? `${namespaceLayout.baseDir}/${namespaceLayout.activeWriteNamespace}` : namespaceLayout.baseDbPath, agentId: options.agentId });
         const provider = identityProviders.get(identityId(identity));
         if (!provider) throw Object.assign(new Error("no embedder for store identity"), { code: "EMBEDDER_UNAVAILABLE" });
-        return (provider[key] ?? provider.embed).call(provider, text, options);
+        if (typeof provider[key] === "function") return provider[key](text, ...rest);
+        return provider.embed(text, options);
       };
       return typeof value === "function" ? value.bind(target) : value;
     },
