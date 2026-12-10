@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import { createDecisionClient } from "../lib/decision/client.js";
 import { createJevEmotionAssessor } from "../lib/jevEmotion.js";
 import { createReminderDecisionController } from "../adapter/openclaw/register-local-decision.js";
-import { decisionHostHash } from "../lib/decision/url-policy.js";
+import { decisionHostHash, classifyIpAddress, checkDecisionUrl } from "../lib/decision/url-policy.js";
+import { writeResultText } from "../lib/setup/control-ui-write.js";
+import { RPC_RESULTS_DE } from "../dist/control-ui/jev-key/catalog-de.js";
 import { describeDecisionModel, renderDecisionLine } from "../lib/decision/describe.js";
 
 const HOST = "dec.example.com";
@@ -85,4 +87,24 @@ test("the status line says an existing TypeSafe setup runs as before instead of 
   assert.match(line, /läuft wie bisher/);
   assert.doesNotMatch(line, /noch nicht bestätigt/);
   assert.match(renderDecisionLine(describeDecisionModel({ cfg, env: { TYPESAFE_API_KEY: "ts-test-key" }, client }), "en"), /running as before/);
+});
+
+test("every decision result code has a German text in the SPA table", () => {
+  const codes = ["decision_custom_saved", "decision_custom_cleared", "decision_egress_acknowledged", "decision_egress_revoked",
+    "decision_value_refused", "decision_custom_not_configured", "reminder_custom_not_configured"];
+  for (const code of codes) {
+    assert.ok(writeResultText(code), `server text for ${code}`);
+    assert.ok(RPC_RESULTS_DE[code], `German text for ${code}`);
+    assert.doesNotMatch(RPC_RESULTS_DE[code], / \/ [A-Z]/, `${code} is German only`);
+  }
+});
+
+test("metadata addresses and query strings are refused", () => {
+  for (const address of ["100.100.100.200", "168.63.129.16", "192.0.0.192", "169.254.169.254"]) {
+    assert.equal(classifyIpAddress(address), "forbidden", address);
+    assert.equal(checkDecisionUrl(`http://${address}/`).ok, false, address);
+  }
+  assert.equal(classifyIpAddress("100.64.0.7"), "private", "other Tailnet addresses stay private");
+  assert.deepEqual(checkDecisionUrl("https://decision.example/v1?token=abc"), { ok: false, reason: "invalid-url" });
+  assert.equal(checkDecisionUrl("https://decision.example/v1").ok, true);
 });

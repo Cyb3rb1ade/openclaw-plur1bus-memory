@@ -7,6 +7,28 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.26.2] — 2026-12-10
+
+### Hinzugefügt
+
+- **Eigenes Decision-Modell für alle Nutzungen** (`decisionModel.provider`: `auto`, `jev`, `local`, `custom`, `off`; `decisionModel.custom` mit Adresse, Modell, Schlüsselname oder Secret-Verweis, Zeitlimit und Bestätigung des Datenabflusses).
+  - Gilt für Reminder-Erkennung, Capture-Aufteilung, Emotion und den neuen Recall-Filter. Gesetzt wird es nur in der Config-Datei, per `openclaw plur1bus decision ...` und über den Admin-RPC mit `operator.admin`. Eine Bedienoberfläche im Dashboard gibt es dafür noch nicht.
+  - Adressregeln: `https` Pflicht, `http` nur in privaten Netzen, keine Zugangsdaten und keine Query-Angaben in der Adresse, keine Weiterleitungen, Link-Local- und Metadaten-Adressen nie, die aufgelöste Adresse wird mitgeprüft.
+  - Eine externe Route bekommt Texte für Recall-Filter, Aufteilung und Emotion erst nach der Bestätigung für genau diesen Host. `reminders.decider` und `reminders.jev.*` bleiben gültig; wer nichts setzt, erlebt das Verhalten von 7.26.1.
+- **Recall-Filter** (`recall.decisionFilter.mode`: `off`, `shadow`, `on`; Standard `off`). Entfernt am Ende des Recalls nur Treffer, die das Decision-Modell mit hoher Sicherheit als unpassend einstuft; jeder Fehler lässt alle Treffer stehen. Die Erlebnis-Stufe schaltet ihn nicht ein (Freigabe nach Messung).
+- **Anzeige:** `/plur1bus state` und das Dashboard zeigen eine Zeile „Decision-Modell“ mit Route, Host und Nutzungen. Sie erscheint damit auch ohne neue Config.
+- **Logzeile `recall phases`:** Je erfolgreichem Recall steht eine Zeile mit den Phasenzeiten im Log (keine Texte).
+
+### Korrigiert
+
+- **Emotion folgt Änderungen am Decision-Modell sofort.** Widerruf der Bestätigung, `clear-custom` und ein neuer Provider galten für die Emotion erst nach einem Neustart; sie fragt jetzt denselben Client wie die übrigen Nutzungen.
+- **Capture-Aufteilung liest die Live-Einstellung je Turn.** Ein Wechsel von `off` auf einen Provider wirkt ohne Neustart.
+- **`reminders.decider: "local"` verschiebt Aufteilung und Emotion nicht mehr** auf das lokale Modell. Beide bleiben bei TypeSafe wie in 7.26.0.
+- **Eigene Adresse: Namensauflösung und Secret-Verweis zählen zum Zeitlimit.** Eine hängende DNS-Abfrage hielt den Recall länger auf als sein Budget.
+- **`decision set-custom` rechnet auf dem Stand der Datei**, nicht auf der Kopie im Speicher, und macht eine von Hand geänderte Einstellung nicht mehr rückgängig.
+- **Anzeige beim Altbestand:** „läuft wie bisher“ statt „noch nicht bestätigt, ruht“, solange nichts auf die Bestätigung wartet.
+- Metadaten-Adressen wie 100.100.100.200 gelten als verboten; die Zahl der gesendeten Fragen im Recall-Filter zählt nur Anfragen, die den Rechner verlassen haben; die Control-UI zeigt die neuen Ergebnistexte auf Deutsch.
+
 ## [7.26.1] — 2026-12-10
 
 ### Korrigiert

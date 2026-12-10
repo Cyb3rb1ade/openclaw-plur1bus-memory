@@ -759,7 +759,7 @@ export function createEngine(host, config, testOptions = {}) {
   });
   // Bestand ohne Stufe: ein Hinweis im Log, nie ein Schreibzugriff.
   logUnchosenOnce(host.logger, experienceGate);
-  // 7.26.1: Recall-Filter des Decision-Modells (recall.decisionFilter, Standard aus). Der
+  // 7.26.2: Recall-Filter des Decision-Modells (recall.decisionFilter, Standard aus). Der
   // Decision-Client entsteht erst bei der Registrierung; der Adapter bindet ihn danach.
   const decisionFilter = createDecisionRecallFilter({ logger: host.logger });
   /**

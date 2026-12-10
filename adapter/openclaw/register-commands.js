@@ -253,7 +253,7 @@ export function registerChatCommands(ctx) {
         workspaceDir: memoryCtx.workspaceDir,
         // 7.26.0: Erlebnis-Stufe dieses Agenten; ohne Stufe der Hinweis "Ungewaehlt".
         ...(experienceGate ? { experienceLine: renderExperienceLine(experienceGate.state(agentId), lang) } : {}),
-        // 7.26.1: Route, Host und Nutzungen des Decision-Modells (nie Schluessel oder Texte).
+        // 7.26.2: Route, Host und Nutzungen des Decision-Modells (nie Schluessel oder Texte).
         decisionLine: decisionStatusLine(lang),
       });
       return { text: renderStatus(data, { lang, tone }) };

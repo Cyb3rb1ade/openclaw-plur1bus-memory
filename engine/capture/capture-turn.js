@@ -333,7 +333,7 @@ export function createTurnCapture(ctx) {
   // Ohne Stufe bleibt es beim bisherigen Verhalten. Der Entscheider wird auch ohne
   // Stufe gebaut (billig, kein Netz bis zum Aufruf), damit ein Wechsel von Ungewaehlt
   // auf eine Stufe sofort greift; ob er genutzt wird, entscheidet chunkModeAuto je Turn.
-  // 7.26.1: the decider asks the decision client; each turn hands it the live
+  // 7.26.2: the decider asks the decision client; each turn hands it the live
   // configuration and the local runtime. Without a key (or with the decision model
   // off) the turn stores as before: whole and parts.
   // The decider is built whenever a level or the explicit mode could use it; whether the

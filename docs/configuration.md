@@ -238,11 +238,11 @@ bisher. Gespeichert, archiviert oder gelöscht wird nichts.
 | `qualityWeighting.staleAssistant` | `boolean` | `true` | 7.21.1: alte Assistenten-Antworten und Floskeln zusätzlich abwerten (siehe unten). |
 | `mergeTurnParts` | `boolean` | `true` | 7.21.1: Einträge desselben Zugs und Sprechers zu einem zusammenlegen; Neo-Einträge, deren Wörter schon in einer gerenderten Erinnerung stehen, fallen aus dem Neo-Block. |
 | `keywordFallback.enabled` | `boolean` | `true` | 7.21.1: Schlüsselwort-/Jüngste-Einträge-Suche, wenn der Anfragevektor nicht rechtzeitig kommt (siehe „Recall-Budget und Rückfall“). |
-| `decisionFilter.mode` | `"off"`/`"shadow"`/`"on"` | `"off"` | 7.26.1: Recall-Filter des Decision-Modells, siehe „Recall-Filter“. `shadow` fragt und protokolliert, entfernt nichts. Die Erlebnis-Stufe schaltet ihn nie ein (Freigabe nach Messung). |
+| `decisionFilter.mode` | `"off"`/`"shadow"`/`"on"` | `"off"` | 7.26.2: Recall-Filter des Decision-Modells, siehe „Recall-Filter“. `shadow` fragt und protokolliert, entfernt nichts. Die Erlebnis-Stufe schaltet ihn nie ein (Freigabe nach Messung). |
 | `decisionFilter.tool` | `boolean` | `false` | Auch `memory_recall` filtern (sonst nur der automatische Recall). |
 | `decisionFilter.minConfidence` | `number` oder `{typesafe, custom, local}` (0,5–1) | `0.95` | Sicherheit, ab der ein „irrelevant“ zählt; je Route einstellbar. Bei `custom`/`local` müssen auch die Wahrscheinlichkeiten stimmig sein. |
 | `decisionFilter.maxDocChars` | `integer` (50–2000) | `300` | Zeichen je Treffer, die an den Provider gehen. |
-| `decisionFilter.timeoutMs` | `integer` | Route | Obergrenze der Anfrage; senkt nur das Zeitlimit der Route (typesafe 600, custom 1500). |
+| `decisionFilter.timeoutMs` | `integer` | Route | Obergrenze der Anfrage; senkt nur das Zeitlimit der Route (typesafe 600, custom 1500 oder `decisionModel.custom.timeoutMs`, wenn gesetzt). Ohne diesen Wert gilt eine Kappung auf 2.000 ms. |
 | `decisionFilter.reserveMs` | `integer` | `1500` | Zeit, die bis zur weichen Frist des Recalls frei bleibt. |
 | `decisionFilter.localEstimateMs` | `number` | – | Gemessene Dauer des lokalen Modells; ohne sie ruht die lokale Route als zu langsam. |
 | `lexicalArm.mode` | `"off"`/`"shadow"`/`"on"` | `"off"` | Volltext-Arm (BM25) im Auto-Recall, siehe „Volltext-Arm“. `shadow` rechnet und protokolliert nur. |
@@ -469,7 +469,7 @@ Einträge auf 300 Zeichen gekürzt, über alle Lanes nach Score sortiert, mit
 
 ---
 
-### Decision-Modell (`decisionModel`, 7.26.1)
+### Decision-Modell (`decisionModel`, 7.26.2)
 
 `decisionModel` wählt den Anbieter für alle Nutzungen des Decision-Modells: Reminder-Erkennung,
 Capture-Aufteilung, Emotion und Recall-Filter. Alle vier gehen durch einen gemeinsamen Client mit
@@ -490,8 +490,7 @@ werden beim Lesen als `decisionModel` gedeutet: `jev` mit `baseUrl` wird `custom
 in der Config, gewinnt es. Nichts wird automatisch umgeschrieben. Wer weder `decisionModel` noch neue Einstellungen setzt
 (`reminders.decider` nicht gesetzt, `TYPESAFE_API_KEY` in der Umgebung, `captureChunkingMode` automatisch), erlebt genau das Verhalten von 7.26.0.
 
-**Wer setzt die eigene Adresse.** Nur die Config-Datei, die Server-CLI und das Dashboard mit `operator.admin`
-(wie die Reranker-Adresse seit 7.25.4), nie das Schreib-Tier, nie der Chat, nie Agenten-Werkzeuge:
+**Wer setzt die eigene Adresse.** Nur die Config-Datei, die Server-CLI und der Admin-RPC (`operator.admin`, wie die Reranker-Adresse seit 7.25.4); eine Bedienoberfläche im Dashboard gibt es dafür noch nicht, die Karte zeigt nur den Stand. Nie das Schreib-Tier, nie der Chat, nie Agenten-Werkzeuge:
 
 ```
 openclaw plur1bus decision set-custom --base-url https://decision.example --model jev-latest --api-key-env MY_DECISION_KEY --timeout-ms 1500
@@ -511,7 +510,8 @@ openclaw plur1bus decision status
 **Datenabfluss.** Eine externe Route (TypeSafe oder eine eigene Adresse außerhalb privater Netze) bekommt für Recall-Filter,
 Capture-Aufteilung und Emotion erst nach der Bestätigung für genau diesen Host Texte; Dashboard und `/plur1bus state` nennen
 „Erinnerungstexte gehen an <Host>“. Die Reminder-Erkennung und bestehende TypeSafe-Einstellungen von Capture-Aufteilung und Emotion
-laufen wie bisher.
+laufen wie bisher; Status und Dashboard zeigen das als „läuft wie bisher“. Sobald `decisionModel` gesetzt ist (auch `provider: "auto"`),
+gelten Aufteilung und Emotion als ausdrücklich gewählt und brauchen die Bestätigung.
 
 **Nutzungen.**
 
@@ -524,7 +524,7 @@ laufen wie bisher.
 
 Die Schnittstelle erlaubt später je Nutzung einen anderen Anbietertyp (etwa ein ONNX-Klassifikator nur für den Recall-Filter). Gebaut ist das nicht.
 
-### Recall-Filter (7.26.1)
+### Recall-Filter (7.26.2)
 
 `recall.decisionFilter` (Standard aus) fragt am Ende des Recalls das Decision-Modell
 (`decisionModel`, alle Routen), ob einzelne Treffer zur Anfrage offensichtlich nicht passen.
@@ -536,8 +536,8 @@ Treffer, kanonische Treffer und Kernerinnerungen (`neverForget`); mindestens `mi
 
 Freigabe nach Messung: Die Erlebnis-Stufe schaltet ihn nie ein, auch nicht auf dem Server des Besitzers; erst ein ausdrücklich gesetztes
 `recall.decisionFilter.mode` (`shadow` oder `on`) wirkt. `shadow` fragt und protokolliert, entfernt aber nichts.
-Lokale CPU-Modelle (d1-2B braucht 25 bis 68 s für 5 bis 15 Dokumente) ruhen mit dem Status `route-too-slow` und werden
-wirksam, sobald die geschätzte Dauer in das Zeitlimit passt, etwa bei einem eigenen Anbieter auf GPU.
+Lokale CPU-Modelle (d1-2B braucht 25 bis 68 s für 5 bis 15 Dokumente) ruhen mit dem Status `route-too-slow`. Die lokale Route bekommt ohne Messwert eine Schätzung von 25 s und wird deshalb nie von selbst
+wirksam; sie wird es erst, wenn `decisionFilter.localEstimateMs` gesetzt ist und in das Zeitlimit passt. Ein eigener Anbieter auf GPU wird nach der ersten Messung wirksam.
 
 Er wartet nie: Er startet nur, wenn die weiche Frist abzüglich `reserveMs` das Zeitlimit der Route
 deckt, die Route nicht zu langsam geschätzt wird (lokale CPU-Modelle ruhen dort sichtbar),

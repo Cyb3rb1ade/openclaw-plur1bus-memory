@@ -2,7 +2,7 @@
   "id": "memory-lancedb-namespaced",
   "name": "PLUR1BUS Memory: Make your agent yours",
   "description": "PLUR1BUS neo-arch cognitive memory augment with per-agent LanceDB memory, OpenClaw-native turn journal, provenance, curation, recall, emotion-aware retrieval, ACL-scoped access, temporal reasoning, and meta-cognition.",
-  "version": "7.26.1",
+  "version": "7.26.2",
   "kind": "memory",
   "controlUi": {
     "entry": "dist/control-ui/jev-key/index.js"
@@ -2257,7 +2257,7 @@
           "decisionFilter": {
             "type": "object",
             "additionalProperties": false,
-            "description": "7.26.1: asks the decision model (decisionModel) at the very end of the recall whether single hits are clearly unrelated to the query. Mode off (default) changes nothing; shadow asks and logs but removes nothing; on removes only hits judged irrelevant with at least minConfidence. Never removed: the first 3 hits, canonical hits, core and never-forget memories; at least min(5, n) hits stay; if more than 60 % would go, all stay. Hit texts (cut to maxDocChars) go to the decision provider, so an external provider needs its data-egress acknowledgement. Skipped without waiting when the time budget, the route speed, the breaker or a busy local server say so; every failure keeps all hits. The experience level never switches this on (release after measurement). Defaults: mode off, tool false, minConfidence 0.95, maxDocChars 300, reserveMs 1500.",
+            "description": "7.26.2: asks the decision model (decisionModel) at the very end of the recall whether single hits are clearly unrelated to the query. Mode off (default) changes nothing; shadow asks and logs but removes nothing; on removes only hits judged irrelevant with at least minConfidence. Never removed: the first 3 hits, canonical hits, core and never-forget memories; at least min(5, n) hits stay; if more than 60 % would go, all stay. Hit texts (cut to maxDocChars) go to the decision provider, so an external provider needs its data-egress acknowledgement. Skipped without waiting when the time budget, the route speed, the breaker or a busy local server say so; every failure keeps all hits. The experience level never switches this on (release after measurement). Defaults: mode off, tool false, minConfidence 0.95, maxDocChars 300, reserveMs 1500.",
             "properties": {
               "mode": {
                 "type": "string",

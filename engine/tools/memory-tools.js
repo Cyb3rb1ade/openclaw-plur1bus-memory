@@ -278,7 +278,7 @@ export function createMemoryTools(ctx) {
               queryRefinerEnabled,
               // 7.26.0: Erlebnis-Stufe wirkt auch auf den manuellen Abruf.
               experienceGate,
-              // 7.26.1: nur mit recall.decisionFilter.tool=true (Standard false).
+              // 7.26.2: nur mit recall.decisionFilter.tool=true (Standard false).
               decisionFilter: decisionFilterFor({ recallCfg: cfg.recall, experienceGate, agentId, runtime: decisionFilter, surface: "tool" }),
               decisionTrace: trace,
               // 7.21.2: dieselbe Herkunftsgewichtung wie der Auto-Recall, wenn
