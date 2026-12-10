@@ -310,7 +310,9 @@ export function createTurnCapture(ctx) {
   // 7.26.1: the decider asks the decision client; each turn hands it the live
   // configuration and the local runtime. Without a key (or with the decision model
   // off) the turn stores as before: whole and parts.
-  const jevChunkDecider = (cfg?.captureChunkingMode === "automatisch" || (experienceGate && decisionModelAllowsJev(cfg)))
+  // The decider is built whenever a level or the explicit mode could use it; whether the
+  // decision model allows it is read per turn from the live configuration.
+  const jevChunkDecider = (cfg?.captureChunkingMode === "automatisch" || experienceGate)
     ? createClientChunkDecider({ minConfidence: jevChunkCfg.minConfidence, logger: host.logger })
     : null;
   if (cfg?.captureChunkingMode === "automatisch") {
@@ -402,8 +404,9 @@ export function createTurnCapture(ctx) {
     const neoOn = xp("neo", neoEnabled);
     const metaCognitionOn = xp("metaCognition", metaCognitionEnabled);
     const chunkModeAuto = chunkingModeAuto(experienceGate, cfg, agentId);
-    const chunkClient = jevChunkDecider && chunkModeAuto
-      ? createDecisionClient({ cfg: withLiveDecisionConfig(cfg, opts.reminderRuntime), env: process.env, localHandle: opts.reminderRuntime?.localDecision ?? null })
+    const liveChunkCfg = withLiveDecisionConfig(cfg, opts.reminderRuntime);
+    const chunkClient = jevChunkDecider && chunkModeAuto && (cfg?.captureChunkingMode === "automatisch" || decisionModelAllowsJev(liveChunkCfg))
+      ? createDecisionClient({ cfg: liveChunkCfg, env: process.env, localHandle: opts.reminderRuntime?.localDecision ?? null })
       : null;
     const jevChunkOn = Boolean(chunkClient) && chunkClient.peek("chunking").available;
     const background = opts.agentContext ? opts.agentContext.background === true : isBackgroundTurn(event, hookCtx);
