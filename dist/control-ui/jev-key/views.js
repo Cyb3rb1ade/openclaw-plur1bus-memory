@@ -2868,6 +2868,7 @@ function renderReembeddingCleanup(doc, ctx, { reemb, caps, busy }) {
  * -------------------------------------------------------------------------- */
 const INSTANCE_USES = Object.freeze([
   ["decision", "instUseDecision"], ["embeddingTarget", "instUseEmbeddingTarget"], ["mediaEmbedding", "instUseMediaEmbedding"],
+  ["imageDescription", "instUseImageDescription"],
 ]);
 const INSTANCE_MODES = Object.freeze([["off", "instModeOff"], ["auto", "instModeAuto"], ["gpu", "instModeGpu"], ["local", "instModeLocal"]]);
 const INSTANCE_BADGE_STATE = Object.freeze({
@@ -2949,19 +2950,19 @@ export function renderInstanceCard(doc, ctx) {
     text, note ? el(doc, "span", { className: "pb-chip-note", text: ` (${note})` }) : null);
 
   // 1. Purposes.
-  const usesRows = INSTANCE_USES.map(([use, labelKey]) => {
-    const locked = use === "mediaEmbedding";
+  // imageDescription has a row only once it is configured, so the table stays as before without it.
+  const usesRows = INSTANCE_USES.filter(([use]) => use !== "imageDescription" || uses.imageDescription !== undefined).map(([use, labelKey]) => {
     const select = el(doc, "select", {
-      className: "pb-select", "aria-label": t(labelKey), "data-instance-use": use, disabled: !canAdminAll || busyAny || locked,
+      className: "pb-select", "aria-label": t(labelKey), "data-instance-use": use, disabled: !canAdminAll || busyAny,
       onChange: (event) => {
         const mode = event.target.value;
         if (mode !== uses[use]) act(`use-${use}`, "instance.use", { use, mode });
       },
-    }, (locked ? INSTANCE_MODES.slice(0, 1) : INSTANCE_MODES).map(([mode, key]) => el(doc, "option", { value: mode, selected: (uses[use] || "off") === mode, text: t(key) })));
+    }, INSTANCE_MODES.map(([mode, key]) => el(doc, "option", { value: mode, selected: (uses[use] || "off") === mode, text: t(key) })));
     return el(doc, "tr", null,
       el(doc, "th", { scope: "row", text: t(labelKey) }),
-      el(doc, "td", null, select, locked ? el(doc, "div", { className: "pb-muted pb-text-sm", "data-instance-media-locked": "true", text: t("instMediaLocked") }) : null),
-      el(doc, "td", { text: locked ? "—" : chosenOf(use) }));
+      el(doc, "td", null, select),
+      el(doc, "td", { text: chosenOf(use) }));
   });
   const usesTable = el(doc, "div", { className: "pb-table-wrap" }, el(doc, "table", { className: "pb-table", "data-instance-uses": "true" },
     el(doc, "thead", null, el(doc, "tr", null, [t("instUseColPurpose"), t("instUseColMode"), t("instUseColChosen")].map((h) => el(doc, "th", { text: h })))),

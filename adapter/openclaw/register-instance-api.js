@@ -126,8 +126,8 @@ export function planInstanceCommand(verb, first, second, options = {}) {
     case "select": {
       const use = textValue(first);
       const mode = textValue(second);
-      // mediaEmbedding stays off in 7.27.0: the controller refuses anything else, the CLI says so early.
-      if (!USES.includes(use) || !USE_MODES.includes(mode) || (use === "mediaEmbedding" && mode !== "off")) throw refuse();
+      // mediaEmbedding and imageDescription take every mode; the controller writes only behind operator.admin.
+      if (!USES.includes(use) || !USE_MODES.includes(mode)) throw refuse();
       return { type: "admin", request: { operation: "set-use", use, mode } };
     }
     case "install": {

@@ -38,7 +38,8 @@ test("endpoints are ordered by priority, then by position", () => {
 test("rejections name the config path and never guess", () => {
   const bad = [
     [{ uses: { decision: "host" } }, /uses\.decision/],
-    [{ uses: { mediaEmbedding: "auto" } }, /uses\.mediaEmbedding/],
+    [{ uses: { mediaEmbedding: "everywhere" } }, /uses\.mediaEmbedding/],
+    [{ uses: { imageDescription: "on" } }, /uses\.imageDescription/],
     [{ uses: { nope: "off" } }, /unknown key nope/],
     [{ surprise: 1 }, /unknown key surprise/],
     [{ endpoints: [ep({ id: "local" })] }, /endpoints\[0\]\.id/],
@@ -62,7 +63,7 @@ test("rejections name the config path and never guess", () => {
     [{ probe: { backoffMs: 9000, maxBackoffMs: 100 } }, /maxBackoffMs/],
     [{ decision: { wire: "rest" } }, /decision\.wire/],
     [{ local: { threads: 0 } }, /local\.threads/],
-    [{ local: { backend: "litert-lm" } }, /local\.backend/],
+    [{ local: { backend: "vllm" } }, /local\.backend/],
     [{ local: { slots: { embedding: { profile: "none" } } } }, /embedding\.profile/],
     [{ local: { slots: { embedding: { run: true } } } }, /needs a profile/],
   ];
@@ -116,7 +117,8 @@ test("the schema accepts the block, the new provider and the instance profile; t
   assert.equal(block.additionalProperties, false);
   assert.equal(block.readAt, "construction");
   assert.equal(block["x-tier"], "advanced");
-  assert.deepEqual(block.properties.uses.properties.mediaEmbedding.enum, ["off"]);
+  assert.deepEqual(block.properties.uses.properties.mediaEmbedding.enum, ["off", "auto", "gpu", "local"]);
+  assert.deepEqual(block.properties.uses.properties.imageDescription.enum, ["off", "auto", "gpu", "local"]);
   assert.deepEqual(block.properties.uses.properties.decision.enum, ["off", "auto", "gpu", "local"]);
   assert.equal(block.properties.endpoints.maxItems, 8);
   assert.equal(block.properties.embeddingProfiles.maxItems, 4);
@@ -130,8 +132,8 @@ test("the schema accepts the block, the new provider and the instance profile; t
 test("every key the normaliser reads is declared in the schema (and the reverse)", () => {
   const schema = JSON.parse(readFileSync(new URL("../engine/config/engine-config.schema.json", import.meta.url), "utf8")).properties.localInference;
   const endpoint = Object.keys(schema.properties.endpoints.items.properties).sort();
-  assert.deepEqual(endpoint, ["acknowledgeDataEgress", "acknowledgedHostHash", "apiKeyEnv", "apiKeyRef", "backend", "baseUrl", "embedding", "enabled", "id", "label", "maxConcurrent", "model", "priority", "timeoutMs"]);
+  assert.deepEqual(endpoint, ["acknowledgeDataEgress", "acknowledgedHostHash", "apiKeyEnv", "apiKeyRef", "backend", "baseUrl", "description", "embedding", "enabled", "id", "label", "maxConcurrent", "mediaEmbedding", "model", "priority", "timeoutMs"]);
   const profile = Object.keys(schema.properties.embeddingProfiles.items.properties).sort();
-  assert.deepEqual(profile, ["artifactSha256", "backend", "canary", "dimensions", "dtype", "id", "mrl", "model", "normalization", "pooling", "passagePrefix", "queryPrefix", "revision", "tokenCap"].sort());
+  assert.deepEqual(profile, ["artifactSha256", "backend", "canary", "dimensions", "dtype", "id", "media", "mrl", "model", "normalization", "pooling", "passagePrefix", "queryPrefix", "revision", "tokenCap"].sort());
   assert.deepEqual(Object.keys(schema.properties.probe.properties).sort(), Object.keys(PROBE_DEFAULTS).sort());
 });

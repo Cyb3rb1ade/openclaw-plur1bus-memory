@@ -1050,10 +1050,24 @@
               "mediaEmbedding": {
                 "type": "string",
                 "enum": [
-                  "off"
+                  "off",
+                  "auto",
+                  "gpu",
+                  "local"
                 ],
                 "default": "off",
-                "description": "Reserved. Image and audio embeddings are not used in 7.27.0; capabilities are only detected and shown."
+                "description": "Media space: image and audio embeddings on your own endpoints (endpoints[].mediaEmbedding) or the managed media slot. off (default) never. Set only by an operator.admin action; needs the media egress acknowledgement of an external host."
+              },
+              "imageDescription": {
+                "type": "string",
+                "enum": [
+                  "off",
+                  "auto",
+                  "gpu",
+                  "local"
+                ],
+                "default": "off",
+                "description": "Media space: image descriptions by a vision model (endpoints[].description or the managed vision slot). off (default) never. Descriptions are stored as machine-generated text. Needs the description egress acknowledgement of an external host."
               }
             }
           },
@@ -1163,6 +1177,76 @@
                   "type": "string",
                   "pattern": "^[0-9a-f]{64}$",
                   "description": "SHA-256 of the lower-case host (with port) the acknowledgement applies to. A different host needs a new acknowledgement."
+                },
+                "mediaEmbedding": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "Declares that this endpoint serves the media embedding of a profile that has a media block. Needs its own media egress acknowledgement (a text acknowledgement never counts); that acknowledgement also covers the request texts the media arm sends to this host.",
+                  "required": [
+                    "profile"
+                  ],
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean",
+                      "default": true
+                    },
+                    "profile": {
+                      "type": "string",
+                      "description": "Embedding profile with a media block."
+                    },
+                    "model": {
+                      "type": "string",
+                      "description": "Model name the server expects for media embeddings. Default: the profile's model."
+                    },
+                    "modalities": {
+                      "type": "array",
+                      "maxItems": 2,
+                      "uniqueItems": true,
+                      "items": {
+                        "type": "string",
+                        "enum": [
+                          "image",
+                          "audio"
+                        ]
+                      },
+                      "description": "Subset of the profile's media modalities. Default: all of them."
+                    },
+                    "acknowledgeMediaEgress": {
+                      "type": "boolean",
+                      "default": false,
+                      "description": "Confirms that media bytes and the query texts of the media arm may be sent to this endpoint. Valid only together with acknowledgedMediaHostHash."
+                    },
+                    "acknowledgedMediaHostHash": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$",
+                      "description": "SHA-256 of the lower-case host (with port) the media acknowledgement applies to."
+                    }
+                  }
+                },
+                "description": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "Declares that this endpoint may describe images. Needs its own description egress acknowledgement per host.",
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean",
+                      "default": true
+                    },
+                    "model": {
+                      "type": "string",
+                      "description": "Model name the server expects for image descriptions."
+                    },
+                    "acknowledgeDescriptionEgress": {
+                      "type": "boolean",
+                      "default": false,
+                      "description": "Confirms that images may be sent to this endpoint for a description. Valid only together with acknowledgedDescriptionHostHash."
+                    },
+                    "acknowledgedDescriptionHostHash": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$",
+                      "description": "SHA-256 of the lower-case host (with port) the description acknowledgement applies to."
+                    }
+                  }
                 }
               }
             }
@@ -1273,6 +1357,63 @@
                       "description": "Reference vector; exactly `dimensions` values."
                     }
                   }
+                },
+                "media": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "modalities"
+                  ],
+                  "description": "Marks a media profile: the modalities its vector space covers and the fixed preprocessing that produced the vectors.",
+                  "properties": {
+                    "modalities": {
+                      "type": "array",
+                      "minItems": 1,
+                      "maxItems": 2,
+                      "uniqueItems": true,
+                      "items": {
+                        "type": "string",
+                        "enum": [
+                          "image",
+                          "audio"
+                        ]
+                      }
+                    },
+                    "preprocessing": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "imageMaxEdgePx": {
+                          "type": "integer",
+                          "minimum": 64,
+                          "maximum": 8192
+                        },
+                        "imageFormat": {
+                          "type": "string",
+                          "enum": [
+                            "jpeg",
+                            "png"
+                          ]
+                        },
+                        "audioFormat": {
+                          "type": "string",
+                          "enum": [
+                            "wav"
+                          ]
+                        },
+                        "audioSampleRate": {
+                          "type": "integer",
+                          "minimum": 8000,
+                          "maximum": 96000
+                        },
+                        "audioChannels": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 2
+                        }
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -1285,9 +1426,11 @@
               "backend": {
                 "type": "string",
                 "enum": [
-                  "llama-server"
+                  "llama-server",
+                  "litert-lm"
                 ],
-                "default": "llama-server"
+                "default": "llama-server",
+                "description": "Default backend label of the block. The media slot always runs litert-lm, the other slots llama-server."
               },
               "threads": {
                 "type": "integer",
@@ -1328,6 +1471,82 @@
                         "description": "Desired state; needs a profile."
                       }
                     }
+                  },
+                  "media": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Managed LiteRT-LM server for media embeddings (bound to 127.0.0.1, own Python environment, installed only by an administrator).",
+                    "properties": {
+                      "model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "Model id of the catalogue."
+                      },
+                      "run": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Desired state; needs a model."
+                      }
+                    }
+                  },
+                  "vision": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Managed llama-server with an image projector for image descriptions (bound to 127.0.0.1).",
+                    "properties": {
+                      "model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "Model id of the catalogue."
+                      },
+                      "mmproj": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "Id of the image projector (mmproj) file."
+                      },
+                      "run": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Desired state; needs a model."
+                      }
+                    }
+                  }
+                }
+              },
+              "litert": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Settings of the managed LiteRT-LM environment. Nothing is installed or started without an administrator action.",
+                "properties": {
+                  "python": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 1024,
+                    "description": "Absolute path of a CPython 3.12. Empty: the installer searches for python3.12."
+                  },
+                  "wheelDir": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 1024,
+                    "description": "Absolute path of a directory with the hash-locked wheels (no network). Empty: an administrator-confirmed download."
+                  },
+                  "cpuList": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 64,
+                    "description": "Optional CPU list for taskset, for example 8-11. Not required: OMP_NUM_THREADS limits the threads, a list only gains speed."
                   }
                 }
               }
@@ -1394,6 +1613,326 @@
                 "minimum": 1000,
                 "maximum": 86400000,
                 "default": 600000
+              }
+            }
+          }
+        }
+      },
+      "mediaSpace": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "7.27.0 media space (opt-in, off by default): image and audio memories in their own vector space per agent, found by an extra recall arm. Without this block (or with enabled false) nothing is loaded, stored, probed or sent. Switching it on, installing, downloading, starting and the egress acknowledgements are administrator actions (CLI or dashboard with operator.admin), never chat. capture.mode on needs sinceMs and the operating limits (maxFileBytes, maxBlobBytes, maxStoreBytes, maxAudioSeconds with audio, maxImagePixels with images, describe.maxPerHour with describe.enabled); recall.mode on needs the measured thresholds (maxSlots, relativeGate, minScore per modality).",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": false,
+            "description": "Main switch. Off: no code path, the module is not loaded."
+          },
+          "modalities": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Which media kinds are taken. Video is never taken.",
+            "properties": {
+              "image": {
+                "type": "boolean",
+                "default": false
+              },
+              "audio": {
+                "type": "boolean",
+                "default": false
+              }
+            }
+          },
+          "capture": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "off",
+                  "shadow",
+                  "on"
+                ],
+                "default": "off",
+                "description": "off, shadow (counts only: nothing stored, no job, no file) or on (stores). on needs the operating limits."
+              },
+              "sinceMs": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "default": null,
+                "description": "Only media of messages from this time on (Unix ms). The administrator action that enables the media space stamps the time of activation here. Required for capture.mode on: a config without it is refused, so a session backlog is never taken."
+              },
+              "chatKinds": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Direct chats are on with enabled; groups are an own administrator switch; channels and unknown chats are never taken.",
+                "properties": {
+                  "direct": {
+                    "type": "boolean",
+                    "default": true
+                  },
+                  "group": {
+                    "type": "boolean",
+                    "default": false
+                  }
+                }
+              },
+              "maxFileBytes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 1073741824,
+                "default": null,
+                "description": "Operating limit per file. Required for capture.mode on."
+              },
+              "maxAudioSeconds": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 86400,
+                "default": null,
+                "description": "Operating limit per audio file. Required for capture.mode on with audio."
+              },
+              "maxImagePixels": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 1000000000,
+                "default": null,
+                "description": "Operating limit in pixels (width x height). Required for capture.mode on with images."
+              },
+              "queueCap": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100000,
+                "default": 200,
+                "description": "Maximum open capture jobs per agent."
+              },
+              "maxAttempts": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 20,
+                "default": null,
+                "description": "Maximum attempts per job. Empty: 3."
+              }
+            }
+          },
+          "blob": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "imageMaxEdgePx": {
+                "type": "integer",
+                "minimum": 64,
+                "maximum": 8192,
+                "default": 1024,
+                "description": "Longest edge of the stored image copy; reduced only with the ffmpeg switch."
+              },
+              "maxBlobBytes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 1073741824,
+                "default": null,
+                "description": "Size limit of the stored copy; above it only a reference is kept. Required for capture.mode on."
+              },
+              "maxStoreBytes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 1099511627776,
+                "default": null,
+                "description": "Total limit of the media store per agent; reached: new media are rejected. Required for capture.mode on."
+              }
+            }
+          },
+          "transcode": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "System ffmpeg for audio and image preparation, only behind this administrator switch. Detected, never downloaded.",
+            "properties": {
+              "ffmpeg": {
+                "type": "boolean",
+                "default": false
+              },
+              "ffmpegPath": {
+                "type": "string",
+                "maxLength": 1024,
+                "default": "",
+                "description": "Absolute path of an ffmpeg binary. Empty: search the system path."
+              }
+            }
+          },
+          "describe": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Image descriptions (machine-generated text, stored marked as such).",
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "default": false
+              },
+              "maxPerHour": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 100000,
+                "default": null,
+                "description": "Load limit. Required once enabled is true."
+              }
+            }
+          },
+          "recall": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Recall arm. Works only in the automatic prompt recall.",
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "off",
+                  "shadow",
+                  "on"
+                ],
+                "default": "off",
+                "description": "off, shadow (logs, adds nothing) or on. on needs the measured thresholds."
+              },
+              "maxRerankDocs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4,
+                "default": 4,
+                "description": "Media documents with text in the rerank window. Never above 4, never 0 with mode on."
+              },
+              "rerankDocChars": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1400,
+                "default": 300,
+                "description": "Characters per media document; in effect never above reranker.maxDocChars."
+              },
+              "maxSlots": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 20,
+                "default": null,
+                "description": "Extra places for media hits without text. Measured threshold; required for mode on."
+              },
+              "relativeGate": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "exclusiveMinimum": 0,
+                "maximum": 1,
+                "default": null,
+                "description": "Relative gate. Measured threshold; required for mode on."
+              },
+              "minScore": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Minimum score per modality (not recallMinScore). Measured threshold; required for mode on for every enabled modality.",
+                "properties": {
+                  "image": {
+                    "type": [
+                      "number",
+                      "null"
+                    ],
+                    "minimum": -1,
+                    "maximum": 1,
+                    "default": null
+                  },
+                  "audio": {
+                    "type": [
+                      "number",
+                      "null"
+                    ],
+                    "minimum": -1,
+                    "maximum": 1,
+                    "default": null
+                  }
+                }
+              },
+              "armTimeoutMs": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 50,
+                "maximum": 60000,
+                "default": null,
+                "description": "Hard time limit of the arm. Empty: the lesser of 2000 ms and the time left to the soft limit."
+              },
+              "warmWindowMs": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1000,
+                "maximum": 86400000,
+                "default": null,
+                "description": "The arm starts only if the last successful request to the media endpoint is younger. Empty: no warm check."
+              }
+            }
+          },
+          "storage": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "retentionDays": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 36500,
+                "default": null,
+                "description": "Days until a media memory expires. Empty: unlimited."
+              },
+              "archiveRetentionDays": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 3650,
+                "default": 30,
+                "description": "Days a deleted medium stays in the archive before it is deleted for good (with audit). In effect only while the media space is enabled. Snapshots are never changed."
+              },
+              "snapshot": {
+                "type": "boolean",
+                "default": true,
+                "description": "Whether snapshots include the media store. In effect only with enabled."
+              }
+            }
+          },
+          "reconcile": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "default": false,
+                "description": "Reconciliation run that adds media without a row from the host transcript."
               }
             }
           }

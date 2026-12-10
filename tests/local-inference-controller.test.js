@@ -115,6 +115,18 @@ test("the update is computed from the block in the file, not from the controller
   assert.equal(controller.snapshot().configured, true);
 });
 
+test("set-use opens the media purposes behind the config writer only", async () => {
+  const f = fakes();
+  const controller = createInstanceController({ cfg: { localInference: { uses: { decision: "off" } } }, stateRoot: STATE_ROOT, supervisor: f.supervisor, preparation: f.preparation });
+  const writer = fileWriter({ uses: { decision: "off" } });
+  for (const [use, mode] of [["mediaEmbedding", "gpu"], ["imageDescription", "local"]]) {
+    const result = await controller.apply({ operation: "set-use", use, mode }, writer);
+    assert.equal(result.ok, true, use);
+    assert.equal(writer.file.block.uses[use], mode);
+  }
+  assert.deepEqual(await controller.apply({ operation: "set-use", use: "mediaEmbedding", mode: "gpu" }, null), { ok: false, code: "config_write_unavailable" });
+});
+
 test("replaceConfig adopts the new block; the old copy is gone", () => {
   const f = fakes({ ready: { chat: true } });
   const controller = createInstanceController({ cfg: { localInference: base({ local: { slots: { chat: { run: true } } } }) }, stateRoot: STATE_ROOT, supervisor: f.supervisor, preparation: f.preparation });
@@ -141,7 +153,7 @@ test("requests are validated strictly and need the config writer", async () => {
   const f = fakes();
   const controller = createInstanceController({ cfg: {}, stateRoot: STATE_ROOT, supervisor: f.supervisor, preparation: f.preparation });
   for (const bad of [{}, { operation: "nope" }, { operation: "start" }, { operation: "start", slot: "gpu" }, { operation: "start", slot: "chat", extra: 1 },
-    { operation: "set-use", use: "mediaEmbedding", mode: "gpu" }, { operation: "set-use", use: "decision", mode: "x" },
+    { operation: "set-use", use: "mediaEmbedding", mode: "x" }, { operation: "set-use", use: "decision", mode: "x" },
     { operation: "install", slot: "embedding", file: "/f" }, { operation: "install", slot: "chat", model: "d1-2b", file: "/f", sha256: "a", profile: "p" },
     { operation: "add", id: "g", baseUrl: 5 }, { operation: "probe", deep: "yes" }, { operation: "set-local" }]) {
     const result = await controller.apply(bad, fileWriter(undefined));

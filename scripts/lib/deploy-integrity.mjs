@@ -469,6 +469,8 @@ export const DEPLOY_FILES = [
   "lib/local-inference/settings.js",
   "lib/local-inference/view.js",
   "scripts/localInferenceCanary.mjs",
+  // ── media space (7.27.0, option; loaded only with a mediaSpace block) ──────
+  "lib/media/config.js",
   "lib/reminder-decider.js",
   "lib/reminder-delivery.js",
   "lib/reminder-extraction.js",

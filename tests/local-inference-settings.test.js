@@ -83,9 +83,10 @@ test("profiles: add, duplicate, remove while in use", () => {
   assert.equal(withoutProfile(slot, "emb-4").reason, "instance_in_use");
 });
 
-test("uses: mediaEmbedding stays off, embeddingTarget cannot go off for the instance provider", () => {
+test("uses: the media purposes are open, embeddingTarget cannot go off for the instance provider", () => {
   assert.equal(withUse(undefined, "decision", "auto").next.uses.decision, "auto");
-  assert.equal(withUse(undefined, "mediaEmbedding", "auto").reason, "denied_value");
+  assert.equal(withUse(undefined, "mediaEmbedding", "auto").next.uses.mediaEmbedding, "auto");
+  assert.equal(withUse(undefined, "imageDescription", "gpu").next.uses.imageDescription, "gpu");
   assert.equal(withUse(undefined, "mediaEmbedding", "off").ok, true);
   assert.equal(withUse(undefined, "decision", "host").reason, "denied_value");
   assert.equal(withUse(undefined, "bogus", "off").reason, "denied_value");

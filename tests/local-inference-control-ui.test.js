@@ -215,7 +215,8 @@ test("with a block: one German or English line, a projection key and a read-only
     assert.match(html, /<h2 id="local-instance-title">Lokale Instanz<\/h2>/);
     assert.match(html, /gpu1\.example\.ts\.net:8443/);
     assert.match(html, /erkannt, noch nicht genutzt|Bild \(erkannt/);
-    assert.match(html, /gesperrt, kommt später/);
+    assert.doesNotMatch(html, /gesperrt, kommt später/);
+    assert.match(html, /Medien-Embedding/);
     assert.doesNotMatch(html, /GPU1_KEY|value="instance\./, "no key name and no admin-tier form on this page");
   }
 });
@@ -328,7 +329,7 @@ test("SPA: the empty card is German with the German locale", async () => {
   } finally { handle.dispose(); }
 });
 
-test("SPA: the card reads plur1bus.instance.status and shows purposes, endpoints, capability chips and the locked media purpose", async () => {
+test("SPA: the card reads plur1bus.instance.status and shows purposes, endpoints, capability chips and the open media purpose", async () => {
   const { container, mock, handle } = await mountCard();
   try {
     assert.equal(mock.rpcCalls.filter(call => call.method === INSTANCE_STATUS_METHOD).length >= 1, true);
@@ -344,10 +345,11 @@ test("SPA: the card reads plur1bus.instance.status and shows purposes, endpoints
     assert.match(text, /not confirmed/);
     assert.match(text, /egress-blocked/);
     assert.match(text, /1 running, 2 waiting/);
-    assert.ok(container.querySelector('[data-instance-media-locked="true"]'));
+    assert.equal(container.querySelector('[data-instance-media-locked="true"]'), null);
     const media = container.querySelector('[data-instance-use="mediaEmbedding"]');
-    assert.equal(media.disabled, true);
-    assert.equal(media.querySelectorAll("option").length, 1);
+    assert.equal(media.disabled, false);
+    assert.equal(media.querySelectorAll("option").length, 4);
+    assert.equal(container.querySelector('[data-instance-use="imageDescription"]'), null, "no image description row without the key");
     assert.ok(!text.includes("GPU1_KEY"));
   } finally { handle.dispose(); }
 });
@@ -483,4 +485,31 @@ test("i18n: every inst key exists in German and English, and every key the card 
   for (const state of ["unknown", "probing", "healthy", "degraded", "down", "disabled", "blocked"]) assert.ok(keys.has(`instState_${state}`));
   for (const state of ["idle", "not-installed", "starting", "restarting", "running", "failed"]) assert.ok(keys.has(`instProc_${state}`));
   for (const state of ["missing", "downloading", "validating", "ready", "failed", "interrupted", "unsupported"]) assert.ok(keys.has(`instFiles_${state}`));
+});
+
+test("SPA: the image description row exists only once the key is configured, and its select offers every mode", async () => {
+  const withKey = { ...SNAPSHOT, instance: { ...SNAPSHOT.instance, uses: { ...SNAPSHOT.instance.uses, imageDescription: "gpu" } } };
+  const { container, handle } = await mountCard({ reply: withKey });
+  try {
+    const row = container.querySelector('[data-instance-use="imageDescription"]');
+    assert.ok(row);
+    assert.equal(row.disabled, false);
+    assert.equal(row.querySelectorAll("option").length, 4);
+  } finally { handle.dispose(); }
+});
+
+test("SSR: the card shows the image description row only with the configured key and no lock text", async () => {
+  const render = async (uses) => {
+    const view = describeInstance({ ...SNAPSHOT, instance: { ...SNAPSHOT.instance, uses } });
+    const projection = buildControlPlaneProjection({ config: {}, localInference: view });
+    let html;
+    const handler = createControlUiHttpHandler({ getProjection: async () => projection, write: null });
+    await handler({ method: "GET", headers: { host: "localhost" } }, { setHeader() {}, end(body) { html = body; } });
+    return html;
+  };
+  const without = await render({ decision: "gpu", embeddingTarget: "off", mediaEmbedding: "off" });
+  assert.doesNotMatch(without, /Bildbeschreibung/);
+  assert.doesNotMatch(without, /gesperrt, kommt später/);
+  const withKey = await render({ decision: "gpu", embeddingTarget: "off", mediaEmbedding: "gpu", imageDescription: "local" });
+  assert.match(withKey, /Bildbeschreibung/);
 });
