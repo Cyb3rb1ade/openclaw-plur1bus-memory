@@ -378,13 +378,13 @@ export function createTurnCapture(ctx) {
   const MAINTENANCE_DEFER_POLL_MS = ctx.maintenanceDeferPollMs ?? 2_000;
   const MAINTENANCE_DEFER_GIVE_UP_MS = 15 * 60 * 1000;
   let deferredCaptures = 0;
-  const deferCaptureUntilMaintenanceEnds = (check, run) => {
+  const deferCaptureUntilMaintenanceEnds = (check, run, firstDeferredAt = Date.now()) => {
     if (deferredCaptures >= MAINTENANCE_DEFER_MAX) {
       trySafeWarn(host.logger, "auto-capture.deferred-queue-full", new Error("capture dropped during memory maintenance: deferred queue is full"));
       return;
     }
     deferredCaptures += 1;
-    const startedAt = Date.now();
+    const startedAt = firstDeferredAt;
     const poll = () => {
       let decision;
       try { decision = check(); } catch (error) {
@@ -504,13 +504,20 @@ export function createTurnCapture(ctx) {
     }
     // 7.27.0: a re-embedding freeze or switch is short and retryable; keep the turn and capture it afterwards
     // instead of losing it. In memory only and bounded; a restart drops what is still waiting.
-    if (!opts.deferredCapture && workspacePolicyGuard.automatic(memoryCtx).reason === "migration_switching") {
+    // The gate is read once: a second read could flip to allowed and run the turn directly and again from the queue.
+    const captureGate = workspacePolicyGuard.automatic(memoryCtx);
+    if (captureGate.reason === "migration_switching") {
+      const deferredSince = opts.deferredSince ?? Date.now();
       deferCaptureUntilMaintenanceEnds(() => workspacePolicyGuard.automatic(memoryCtx), () => {
         const { signal: _staleSignal, ...rest } = opts;
-        return captureTurn(event, hookCtx, { ...rest, deferredCapture: true });
-      });
+        return captureTurn(event, hookCtx, { ...rest, deferredCapture: true, deferredSince });
+      }, deferredSince);
+      return undefined;
     }
-    if (!workspacePolicyGuard.automatic(memoryCtx).allowed) return undefined;
+    if (!captureGate.allowed) {
+      if (opts.deferredCapture) trySafeWarn(host.logger, "auto-capture.deferred-dropped", new Error(`deferred capture dropped: ${captureGate.reason || "not allowed"}`));
+      return undefined;
+    }
 
     // Rückgabe des Capture-Promises ermöglicht Tests, auf Abschluss zu warten.
     const normalTimeoutMs = runtimeScheduler.config?.captureTimeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS;

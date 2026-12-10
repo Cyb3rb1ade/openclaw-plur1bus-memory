@@ -64,7 +64,36 @@ describe("capture during a re-embedding freeze (7.27.0)", () => {
     const captureTurn = createTurnCapture({ host: { logger: quiet }, workspacePolicyGuard: { automatic: () => { calls += 1; return { allowed: false, reason: "workspace_disabled" }; } }, maintenanceDeferPollMs: 5 });
     await captureTurn(event, hookCtx, opts());
     await new Promise((resolve) => setTimeout(resolve, 60));
-    assert.equal(calls, 2, "checked twice in the same turn, never polled again");
+    assert.equal(calls, 1, "checked once in the turn, never polled again");
+  });
+
+  it("reads the gate once per turn: a gate that opens in between neither runs the turn twice nor loses it", async () => {
+    const logs = [];
+    let calls = 0;
+    const guard = { automatic: () => {
+      calls += 1;
+      return calls === 1 ? { allowed: false, reason: "migration_switching", retryable: true } : { allowed: true };
+    } };
+    const logger = { ...quiet, warn: (...args) => logs.push(args.map(String).join(" ")) };
+    const captureTurn = createTurnCapture({ host: { logger }, workspacePolicyGuard: guard, maintenanceDeferPollMs: 1_000 });
+    assert.equal(await captureTurn(event, hookCtx, opts()), undefined);
+    assert.equal(calls, 1, "the first read decides; the turn waits in the queue only");
+  });
+
+  it("logs a deferred capture that finds the gate closed for another reason", async () => {
+    const logs = [];
+    let calls = 0;
+    const guard = { automatic: () => {
+      calls += 1;
+      if (calls === 1) return { allowed: false, reason: "migration_switching", retryable: true };
+      if (calls === 2) return { allowed: true };
+      return { allowed: false, reason: "workspace_disabled" };
+    } };
+    const logger = { ...quiet, warn: (...args) => logs.push(args.map(String).join(" ")) };
+    const captureTurn = createTurnCapture({ host: { logger }, workspacePolicyGuard: guard, maintenanceDeferPollMs: 5 });
+    await captureTurn(event, hookCtx, opts());
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.ok(logs.some((line) => line.includes("deferred-dropped")), logs.join("\n"));
   });
 });
 
