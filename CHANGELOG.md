@@ -7,6 +7,19 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.26.1] — 2026-12-10
+
+### Korrigiert
+
+- **Recall bricht nicht mehr ab, wenn ein Arm in sein eigenes Zeitlimit läuft** (Recall-Pfad: Scope-Arm, Nachbar-Expansion, Keyword-Fallback, Einbettung der Anfrage).
+  - Symptom: Am 08./09.12. kamen 41 Recalls ohne Erinnerungsblock zurück, davon 29 echte Nutzerturns. Unter 7.25.3 traf es 12 von 19 Recalls, unter 7.25.4 16 von 21.
+  - Ursache: Das Zeitlimit eines einzelnen Arms wurde wie ein Abbruch durch den Aufrufer behandelt und riss den ganzen Recall mit.
+  - Fix: Läuft ein Arm in sein eigenes Zeitlimit, liefert er ein leeres Ergebnis und der Erinnerungsblock bleibt erhalten. Nur ein echter Abbruch durch den Aufrufer bricht weiter ab.
+- **Capture verwirft Erinnerungen nicht mehr, wenn die Duplikatprüfung hängt** (Capture, Duplikatprüfung).
+  - Symptom: Am 08./09.12. gab es 272 Zeitüberschreitungen bei der Duplikatprüfung. Die betroffenen Einträge wurden nicht gespeichert.
+  - Ursache: Die Prüfung lief unbegrenzt parallel, ein Fehler oder Timeout verwarf den Eintrag, und jede weitere Runde wartete erneut auf ein Timeout, bis das Capture-Budget gesprengt war.
+  - Fix: Die Prüfung läuft mit höchstens 4 gleichzeitigen Abfragen. Schlägt sie fehl oder läuft in ein Zeitlimit, wird die Erinnerung trotzdem gespeichert. Hängt die Prüfung, werden die restlichen Einträge des Turns ohne weitere Prüfung gespeichert. Die Zahl der ungeprüften Einträge steht als `dedupUnchecked` in der Abschlusszeile und im Report.
+
 ## [7.26.0] — 2026-12-10
 
 ### Hinzugefügt
