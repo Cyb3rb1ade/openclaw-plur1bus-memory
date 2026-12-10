@@ -13,6 +13,7 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ### Behoben
 
+- **Re-Embedding, Embedding-Drain:** Der Drain der Neo-Embedding-Queue hält beim Umschalten an, solange die Raummarke des Sidecars nicht zum Raum der Engine passt. Vektoren, die er in diesem Fenster nicht schreiben darf, gelten nicht mehr als verarbeitet; die Queue-Einträge bleiben offen und werden nach dem Wechsel nachgezogen. Ohne Migration unverändert.
 - **Re-Embedding, Sperrzeit:** Das Zeitlimit für die Sperre der Schreiber (`freezeMaxMs`) gilt jetzt auch für Validierung und Prüfabfragen. Überschreitet eine davon es, wird die Sperre aufgehoben und die Migration endet mit `validation_timeout`.
 - **Re-Embedding, Neo-Vektoren:** Die Übernahme der Neo-Vektoren wird vor dem ersten Arbeitsbereich vermerkt. Ein Absturz mittendrin wird beim Start zurückgenommen, und die Sicherung bleibt erhalten. Schlägt dabei die Wiederherstellung fehl, bleibt das als unvollständig vermerkt.
 - **Re-Embedding, Umschalten:** Schlägt das Schreiben der Config beim Umschalten fehl und die Config nennt weiter die Quelle, endet die Migration sofort als `failed`, statt die Sperre bis zum nächsten Start zu halten.

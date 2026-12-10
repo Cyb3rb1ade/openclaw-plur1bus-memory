@@ -154,8 +154,11 @@ Probiere den Wechsel zuerst an einem Snapshot oder an einem kleinen Agenten:
 ## Grenzen
 
 - Nur der Textraum ist aktiv; ein Medienraum folgt in einem anderen Paket.
-- Der Embedding-Drain des Gateways wird beim Umschalten vom Wartungs-Gate
-  nicht angehalten. Ein Absturz mitten im Umschalten lässt die Raummarke
+- Der Embedding-Drain (agent_end, Neo-Embedding-Queue) hält an, solange die
+  Raummarke des Sidecars nicht zum Raum der laufenden Engine passt (zwischen
+  Raummarke und Engine-Wechsel). Er schreibt dann weder Vektor noch Zielzeile
+  noch Queue-Status (`vectorSpaceHold`); die Einträge bleiben offen und laufen
+  nach dem Wechsel im neuen Raum. Ohne Migration ändert sich nichts. Ein Absturz mitten im Umschalten lässt die Raummarke
   stehen; der Sidecar liest sich dann als leer, bis `revertSwitch` bzw. der
   Rückweg ihn zurückspielt.
 - Ein Prozess-Register (je Neo-Root) hält den aktiven Raum. Ein Worker-Thread
