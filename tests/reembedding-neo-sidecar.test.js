@@ -272,6 +272,40 @@ describe("Neo sidecar re-embedding (7.27.0)", () => {
       assert.equal(readNeoVectorSpaceMarker(createNeoStore(neoRoot, "ws").paths.workspaceDir), null);
     });
 
+    it("persists the adoption before the first workspace is touched (crash window)", async () => {
+      let adoptedAtCall = null;
+      const spied = build({ openStore: (name, options) => {
+        const store = createNeoStore(neoRoot, name, options);
+        return { ...store, adoptVectorSidecar: (opts) => {
+          adoptedAtCall = spied.status("mig-1").adopted;
+          return store.adoptVectorSidecar(opts);
+        } };
+      } });
+      await spied.start({ id: "mig-1", token: confirmation.token });
+      await spied.whenIdle();
+      await spied.prepareSwitch(record);
+      assert.equal(adoptedAtCall, true, "a crash inside the loop leaves a marker for recovery and discard");
+    });
+
+    it("keeps the adoption marker when a restore after a failed adoption fails too", async () => {
+      const broken = build({ openStore: (name, options) => {
+        const store = createNeoStore(neoRoot, name, options);
+        return {
+          ...store,
+          adoptVectorSidecar: (opts) => { store.adoptVectorSidecar(opts); throw new Error("died after the swap"); },
+          restoreVectorSidecar: () => { throw new Error("restore failed"); },
+        };
+      } });
+      await broken.start({ id: "mig-1", token: confirmation.token });
+      await broken.whenIdle();
+      await assert.rejects(broken.prepareSwitch(record), /died after the swap/);
+      assert.equal(broken.status("mig-1").revertIncomplete, true);
+      assert.equal(broken.holdsBackup(record), true, "the backup is not released while a workspace is unrestored");
+      const retry = await sidecar.revertSwitch(record);
+      assert.equal(retry.complete, true);
+      assert.equal(sidecar.holdsBackup(record), false);
+    });
+
     it("reports vectors that cannot be re-embedded and keeps them in neo-backup", async () => {
       const live = createNeoStore(neoRoot, "ws");
       appendNeoVectorsToDir(live.paths.workspaceDir, [{ id: "behavior-card-1", vector: [0, 0, 1] }, { id: "turn-1", vector: [0, 1, 1] }]);
