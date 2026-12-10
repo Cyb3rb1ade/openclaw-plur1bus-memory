@@ -236,7 +236,7 @@ describe("echtes ffmpeg auf selbst erzeugten Daten", { skip: !realFfmpeg }, () =
 describe("Aus-Parität", () => {
   it("kein bestehendes Modul importiert Sniff oder Transcode statisch", () => {
     const hits = spawnSync("grep", ["-rlE", "media/(transcode|sniff)", "lib", "engine", "adapter", "index.js", "--include=*.js", "--include=*.mjs"], { cwd: root, encoding: "utf8" }).stdout
-      .split("\n").filter(Boolean).filter(f => !f.startsWith("lib/media/"));
+      .split("\n").filter(Boolean).filter(f => !f.startsWith("lib/media/") && f !== "engine/jobs/media-embed.js"); // the media worker (B1-7) loads them behind the gate
     assert.deepEqual(hits, []);
   });
 });
