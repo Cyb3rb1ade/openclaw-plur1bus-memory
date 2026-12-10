@@ -5,6 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
+import { readdirSync } from "node:fs";
 import { createReminderDecisionController } from "../adapter/openclaw/register-local-decision.js";
 import { registerLocalInference } from "../adapter/openclaw/register-local-inference.js";
 import { renderDecisionLine } from "../lib/decision/describe.js";
@@ -14,6 +15,7 @@ import { createDecisionHandle } from "../lib/local-inference/decision-handle.js"
 import { createInstanceRuntime } from "../lib/local-inference/runtime.js";
 import { endpointFor, startFake } from "./helpers/local-inference-fake.js";
 import { fakeApi, fakeInstallOptions, OWNER } from "./helpers/local-inference-registration.js";
+import { makeTempDir } from "./helpers/temp-dir.js";
 
 /** Count timers and global fetches that originate in the instance code while `run` executes. */
 async function observed(run) {
@@ -43,11 +45,12 @@ function countedFetchers(counts) {
 }
 
 test("1. no localInference: no spawn, no fetch, no timer, no owner, no registry handle", async (t) => {
+  const stateRoot = makeTempDir("li-off-state-");
   const counters = {};
   const counts = { host: 0, loopback: 0, resolve: 0 };
   const host = fakeApi();
   const seen = await observed(async () => {
-    const instance = registerLocalInference({ api: host.api, cfg: {}, stateRoot: "/nonexistent-state-root", ...fakeInstallOptions(counters),
+    const instance = registerLocalInference({ api: host.api, cfg: {}, stateRoot, ...fakeInstallOptions(counters),
       runtimeOptions: { fetchers: countedFetchers(counts) } });
     instance.registerLifecycle();
     await host.handlers.get("gateway_start")();
@@ -65,18 +68,20 @@ test("1. no localInference: no spawn, no fetch, no timer, no owner, no registry 
   assert.deepEqual(seen, { timers: 0, fetch: 0 });
   assert.equal(globalThis[OWNER], undefined);
   assert.equal(registryCurrent(), null);
+  assert.deepEqual(readdirSync(stateRoot), [], "no file or directory is created in the state root");
 });
 
 test("7. purposes off with endpoints present: nothing runs in the background, only probe on command sends requests", async (t) => {
   const fake = await startFake();
   t.after(() => fake.close());
+  const stateRoot = makeTempDir("li-off-state-");
   const counters = {};
   const counts = { host: 0, loopback: 0, resolve: 0 };
   const block = { uses: { decision: "off", embeddingTarget: "off" }, endpoints: [endpointFor(fake)] };
   const host = fakeApi({ configBlock: block });
   let instance;
   const seen = await observed(async () => {
-    instance = registerLocalInference({ api: host.api, cfg: { localInference: block }, stateRoot: "/nonexistent-state-root", ...fakeInstallOptions(counters),
+    instance = registerLocalInference({ api: host.api, cfg: { localInference: block }, stateRoot, ...fakeInstallOptions(counters),
       runtimeOptions: { fetchers: countedFetchers(counts) } });
     instance.registerLifecycle();
     await host.handlers.get("gateway_start")();
@@ -158,6 +163,7 @@ test("5. I3: embedding.provider other than local-inference is normalised as befo
 });
 
 test("8. (I4) without localInference the status method, the state line, the projection and the CLI plan cause no timer, no fetch and no owner", async (t) => {
+  const stateRoot = makeTempDir("li-off-state-");
   const { registerInstanceApi } = await import("../adapter/openclaw/register-instance-api.js");
   const { renderInstanceLine, describeInstance } = await import("../lib/local-inference/view.js");
   const { buildControlPlaneProjection } = await import("../lib/control-plane-projection.js");
@@ -166,7 +172,7 @@ test("8. (I4) without localInference the status method, the state line, the proj
   const host = fakeApi();
   const methods = new Map();
   const seen = await observed(async () => {
-    const instance = registerLocalInference({ api: host.api, cfg: {}, stateRoot: "/nonexistent-state-root", ...fakeInstallOptions(counters),
+    const instance = registerLocalInference({ api: host.api, cfg: {}, stateRoot, ...fakeInstallOptions(counters),
       runtimeOptions: { fetchers: countedFetchers(counts) } });
     instance.registerLifecycle();
     registerInstanceApi({ api: { registerGatewayMethod: (name, handler) => methods.set(name, handler) }, instance });
@@ -185,4 +191,5 @@ test("8. (I4) without localInference the status method, the state line, the proj
   assert.deepEqual(counts, { host: 0, loopback: 0, resolve: 0 });
   assert.deepEqual(seen, { timers: 0, fetch: 0 });
   assert.equal(globalThis[OWNER], undefined);
+  assert.deepEqual(readdirSync(stateRoot), [], "no file or directory is created in the state root");
 });

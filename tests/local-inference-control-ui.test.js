@@ -20,6 +20,8 @@ import { ADMIN_CONTROL_ACTIONS, INSTANCE_CONTROL_ACTIONS, INSTANCE_STATUS_METHOD
 import { instanceAddPayload, instanceHostOf } from "../dist/control-ui/jev-key/views.js";
 import { buildRichMockPayload, createFakeDom, createMockHost, flushMicrotasks } from "./helpers/native-spa-harness.js";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { makeTempDir } from "./helpers/temp-dir.js";
 
 const SECRET = "sk-test-SECRET-VALUE-0123456789";
 const form = pairs => new URLSearchParams(pairs);
@@ -185,7 +187,7 @@ test("the state line, the projection and the page have nothing without a localIn
   const projection = buildControlPlaneProjection({ config: {}, localInference: describeInstance(undefined) });
   assert.ok(!Object.hasOwn(projection, "localInference"));
   assert.deepEqual(Object.keys(buildControlPlaneProjection({ config: {} })), Object.keys(projection));
-  const data = collectStatusData({ openclawConfig: {}, configPath: "/nonexistent" });
+  const data = collectStatusData({ openclawConfig: {}, configPath: join(makeTempDir("li-ui-"), "openclaw.json") });
   assert.ok(!renderStatus(data, { lang: "de", tone: "neutral" }).includes("Lokale Instanz"));
   let html;
   const handler = createControlUiHttpHandler({ getProjection: async () => projection, write: null });
@@ -201,7 +203,7 @@ test("with a block: one German or English line, a projection key and a read-only
   const view = describeInstance(SNAPSHOT);
   assert.equal(view.endpoints[1].blocked, "egress-blocked");
   assert.ok(!JSON.stringify(view).includes("GPU1_KEY"), "the view has no key name");
-  const line = renderStatus(collectStatusData({ openclawConfig: {}, configPath: "/nonexistent", decisionLine: de }), { lang: "de", tone: "neutral" });
+  const line = renderStatus(collectStatusData({ openclawConfig: {}, configPath: join(makeTempDir("li-ui-"), "openclaw.json"), decisionLine: de }), { lang: "de", tone: "neutral" });
   assert.ok(line.includes(de));
   const projection = buildControlPlaneProjection({ config: {}, localInference: view });
   assert.deepEqual(projection.localInference, view);

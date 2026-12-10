@@ -10,6 +10,7 @@ import { createDecisionHandle, describeDecisionServing } from "../lib/local-infe
 import { createInstanceRuntime } from "../lib/local-inference/runtime.js";
 import { createReminderDecisionController } from "../adapter/openclaw/register-local-decision.js";
 import { endpointFor, fakeSlots, startFake } from "./helpers/local-inference-fake.js";
+import { makeTempDir } from "./helpers/temp-dir.js";
 
 const PROBE = { timeoutMs: 400, unhealthyAfter: 2, backoffMs: 100, maxBackoffMs: 400, returnAfter: 2, intervalMs: 1000, deepTtlMs: 600000 };
 const QUESTIONS = { ping: { type: "noul", instructions: "q", criteria: { true: "t", false: "f" } } };
@@ -333,7 +334,7 @@ test("the registered instance serves the decision handle by default (no factory 
   const [fake] = await servers(t);
   const block = { uses: { decision: "gpu" }, probe: PROBE, endpoints: [endpointFor(fake)] };
   const host = fakeApi({ configBlock: block });
-  const instance = registerLocalInference({ api: host.api, cfg: { localInference: block }, stateRoot: "/nonexistent-state-root", ...fakeInstallOptions({}) });
+  const instance = registerLocalInference({ api: host.api, cfg: { localInference: block }, stateRoot: makeTempDir("li-state-"), ...fakeInstallOptions({}) });
   t.after(() => { delete globalThis[OWNER]; });
   const base = { ready: false };
   assert.equal(instance.decisionHandle(base), base, "nothing healthy yet");

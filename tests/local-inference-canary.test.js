@@ -1,13 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
 import { requestCanary } from "../scripts/localInferenceCanary.mjs";
 import { CANARY_TEXT } from "../lib/local-inference/probe-adapters.js";
 import { normalizeProfile } from "../lib/local-inference/profiles.js";
 import { PROFILE, startFake, unitVector } from "./helpers/local-inference-fake.js";
+import { makeTempDir } from "./helpers/temp-dir.js";
 
 const profile = normalizeProfile(PROFILE);
 const script = new URL("../scripts/localInferenceCanary.mjs", import.meta.url).pathname;
@@ -48,7 +48,7 @@ test("requestCanary refuses forbidden addresses, bad vectors and HTTP errors", a
 test("CLI: prints one JSON line to stdout, reads the key only from the named variable, exits 1 on bad use", async (t) => {
   const fake = await startFake();
   t.after(() => fake.close());
-  const dir = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "canary-"));
+  const dir = makeTempDir("canary-");
   const file = join(dir, "profile.json");
   writeFileSync(file, JSON.stringify(PROFILE));
   const ok = await run(["--base-url", fake.url, "--profile-file", file, "--api-key-env", "CANARY_KEY"], { CANARY_KEY: "the-key" });

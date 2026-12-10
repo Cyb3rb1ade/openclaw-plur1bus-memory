@@ -2,9 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createInstanceController, INSTANCE_OPERATIONS } from "../adapter/openclaw/register-local-inference.js";
 import { SHA } from "./helpers/local-inference-fake.js";
+import { makeTempDir } from "./helpers/temp-dir.js";
 
-// The controller never touches the file system itself; a path that does not exist proves it.
-const STATE_ROOT = "/nonexistent-state-root-for-test";
+// The controller never touches the file system itself; a fresh temp dir stays empty if so.
+const STATE_ROOT = makeTempDir("li-controller-state-");
 
 const PROFILE = { id: "emb", model: "org/emb", dimensions: 4, artifactSha256: SHA, pooling: "cls", tokenCap: 512 };
 

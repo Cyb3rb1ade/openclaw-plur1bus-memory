@@ -11,6 +11,7 @@ import {
 import { registerMaintenanceCli } from "../adapter/openclaw/register-commands.js";
 import { INSTANCE_OPERATIONS, registerLocalInference } from "../adapter/openclaw/register-local-inference.js";
 import { fakeApi, fakeInstallOptions, OWNER } from "./helpers/local-inference-registration.js";
+import { makeTempDir } from "./helpers/temp-dir.js";
 
 const SECRET = "sk-test-SECRET-VALUE-0123456789";
 const HASH = "a".repeat(64);
@@ -73,7 +74,7 @@ test("against the real registration: the admin method adds an endpoint through a
   const host = fakeApi({ configBlock: undefined });
   const methods = new Map();
   host.api.registerGatewayMethod = (name, handler, options) => methods.set(name, { handler, options });
-  const instance = registerLocalInference({ api: host.api, cfg: {}, stateRoot: "/nonexistent-state-root", ...fakeInstallOptions(counters),
+  const instance = registerLocalInference({ api: host.api, cfg: {}, stateRoot: makeTempDir("li-state-"), ...fakeInstallOptions(counters),
     runtimeOptions: { fetchers: { resolveHost: async () => ["93.184.216.34"], hostFetch: async () => new Response("{}", { status: 404 }) } } });
   instance.registerLifecycle();
   registerInstanceApi({ api: host.api, instance });
