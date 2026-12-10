@@ -61,7 +61,7 @@ import { registerAfterthoughtActivityHooks } from "./afterthought-hooks.js";
 import { observeAfterthoughtActivity } from "../../lib/afterthought-reflection.js";
 import { createAfterthoughtHost } from "./afterthought-host.js";
 import { createOpenClawSkillWorkshopClient } from "../../lib/setup/skill-workshop-plugin-runtime.js";
-import { createOpenClawEmbeddingSelectionMutator } from "../../lib/reembedding/runtime-config.js";
+import { createOpenClawEmbeddingSelectionMutator, createOpenClawEmbeddingSelectionReader } from "../../lib/reembedding/runtime-config.js";
 import { deliverCriticalButtonPush } from "../../lib/critical-button-delivery.js";
 import { boundTelegramAccountId } from "../../lib/setup/feature-cron-plan.js";
 import { warnIfStoreInsideHarnessHome } from "../../lib/setup/harness-coexistence.js";
@@ -169,6 +169,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
           ),
       detectReactions: makeReactionsCapabilityChecker(api),
       createEmbeddingSelectionMutator: () => createOpenClawEmbeddingSelectionMutator({ api }),
+      readEmbeddingSelectionFromFile: () => createOpenClawEmbeddingSelectionReader({ api }),
       configMutationNotice: configMutationLogNotice(api),
       resolveNeoHooksConfig: (commandConfig) => resolveNeoHooksConfig(api, commandConfig),
       commandRuntimeHooks,

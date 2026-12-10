@@ -32,6 +32,7 @@ import { createMigrationStateStore } from "../lib/reembedding/state-store.js";
 import { createLanceGenerationBackend } from "../lib/reembedding/lance-backend.js";
 import { createReembeddingCoordinator } from "../lib/reembedding/coordinator.js";
 import { createReembeddingSwitchRecovery, createReembeddingSwitchRuntime } from "../lib/reembedding/switch-runtime.js";
+import { createReembeddingLifecycle } from "../lib/reembedding/lifecycle.js";
 import { createGenerationRuntimeProbe } from "../lib/reembedding/runtime-probe.js";
 import { createFailedModelPreparationCoordinator, createModelPreparationCoordinator } from "../lib/model-preparation/coordinator.js";
 import { embeddingFingerprintId } from "../lib/reembedding/fingerprint.js";
@@ -858,11 +859,11 @@ export function createEngine(host, config, testOptions = {}) {
   const reembeddingStateStore = createMigrationStateStore({ stateRoot: baseDbPath, logger: host.logger });
   const memoryMaintenanceGate = createMemoryMaintenanceGate({
     externalStatus: () => {
-      const switching = reembeddingStateStore.list().find((record) => record.state === "switching");
+      const switching = reembeddingStateStore.list().find((record) => record.state === "switching" || record.state === "rolling_back");
       return switching
         ? {
             active: true,
-            reason: "reembedding_switch",
+            reason: switching.state === "rolling_back" ? "reembedding_rollback" : "reembedding_switch",
             since: Date.parse(switching.updatedAt),
           }
         : { active: false };
@@ -2042,12 +2043,16 @@ export function createEngine(host, config, testOptions = {}) {
   const withTargetGenerationDb = async ({ generation, agentId, dimensions: targetDimensions }, operation) => {
     // EngineAgentDbPool, not AgentDbPool: re-embedding reads rank with the
     // same recall.halfLifeDaysMap as every other pool the engine opens.
-    const generationIdentity = (await reembeddingBackend.describeGeneration(generation)).identity ?? null;
+    // 7.27.0: generation === null is the legacy store (probe after a switch back to it): it has no generation
+    // manifest and keeps the pool's configured identity routing.
+    const generationIdentity = generation === null
+      ? null
+      : (await reembeddingBackend.describeGeneration(generation)).identity ?? null;
     const targetPool = new EngineAgentDbPool(
       targetGenerationDataRoot(generation),
       targetDimensions,
       host.logger,
-      { identityForStore: null, identity: generationIdentity },
+      generation === null ? {} : { identityForStore: null, identity: generationIdentity },
     );
     let operationError = null;
     let result;
@@ -2069,10 +2074,24 @@ export function createEngine(host, config, testOptions = {}) {
   };
   const readConfiguredReembeddingSelection = () =>
     Object.freeze({ generation: readLiveConfigValue(host, "reembedding.activeGeneration") ?? null });
+  // 7.27.0: the completion probe and the recovery read the persisted config file, not runtime.config.current()
+  // (which can still show the old selection right after a write). Hosts without the capability keep the live read.
+  const readEmbeddingSelectionFromFile = capabilities.readEmbeddingSelectionFromFile?.() ?? null;
+  const readPersistedReembeddingSelection = async () => {
+    if (readEmbeddingSelectionFromFile) {
+      try {
+        const persisted = await readEmbeddingSelectionFromFile();
+        if (persisted) return Object.freeze(persisted);
+      } catch (error) {
+        safeWarn(host.logger, "reembedding.persisted-selection-read", error);
+      }
+    }
+    return readConfiguredReembeddingSelection();
+  };
   const runTargetGenerationRuntimeProbe = async (input) => {
     const provider = await createTargetEmbeddingProvider(input);
     const probe = createGenerationRuntimeProbe({
-      readActiveSelection: readConfiguredReembeddingSelection,
+      readActiveSelection: readPersistedReembeddingSelection,
       embedTarget: ({ text, purpose }) => embedWithTargetProvider(provider, text, purpose),
       withTargetDb: withTargetGenerationDb,
       appendAudit: (entry) => appendDestructiveOpLog(baseDbPath, entry),
@@ -2180,6 +2199,10 @@ export function createEngine(host, config, testOptions = {}) {
         stateStore: reembeddingStateStore,
         maintenanceGate: memoryMaintenanceGate,
         mutateSelection: reembeddingSelectionMutator,
+        readActiveSelection: readPersistedReembeddingSelection,
+        generationExists: async (generation) => {
+          try { return Boolean(await reembeddingBackend.describeGeneration(generation)); } catch { return false; }
+        },
       })
     : Object.freeze({
         async switchGeneration() {
@@ -2192,11 +2215,18 @@ export function createEngine(host, config, testOptions = {}) {
   const reembeddingSwitchRecovery = reembeddingConfigMutationAvailable
     ? createReembeddingSwitchRecovery({
         stateStore: reembeddingStateStore,
-        readActiveSelection: readConfiguredReembeddingSelection,
+        readActiveSelection: readPersistedReembeddingSelection,
         mutateSelection: reembeddingSelectionMutator,
         probeRuntime: runTargetGenerationRuntimeProbe,
       })
     : null;
+  const reembeddingLifecycle = createReembeddingLifecycle({
+    stateStore: reembeddingStateStore,
+    backend: reembeddingBackend,
+    readActiveSelection: readPersistedReembeddingSelection,
+    activeGeneration: () => (embeddingGenerationLayout.selection.mode === "generation" ? embeddingGenerationLayout.selection.generation : null),
+    appendAudit: (entry) => appendDestructiveOpLog(baseDbPath, entry),
+  });
   const configMutationNotice = capabilities.configMutationNotice ?? null;
   if (configMutationNotice) {
     host.logger?.[configMutationNotice.level]?.(configMutationNotice.message);
@@ -3505,6 +3535,7 @@ export function createEngine(host, config, testOptions = {}) {
     recallQueryLlmCfg,
     reembeddingConfigMutationAvailable,
     reembeddingCoordinator,
+    reembeddingLifecycle,
     reembeddingStateStore,
     reembeddingSwitchRecovery,
     reembeddingSwitchRuntime,

@@ -344,6 +344,7 @@ export const DEPLOY_FILES = [
   "lib/reembedding/fingerprint.js",
   "lib/reembedding/generation-layout.js",
   "lib/reembedding/lance-backend.js",
+  "lib/reembedding/lifecycle.js",
   "lib/reembedding/planner.js",
   "lib/reembedding/runtime-config.js",
   "lib/reembedding/runtime-probe.js",
