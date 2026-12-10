@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { chatModels } from "../../lib/local-inference/artifacts.js";
+import { chatModels, embeddingCatalogBySha, litertCatalogModel, visionCatalogModel } from "../../lib/local-inference/artifacts.js";
 import { anyUseActive, DEFAULT_CHAT_MODEL, normalizeLocalInferenceConfig, USE_MODES, USES } from "../../lib/local-inference/config.js";
 import { checkEndpointAtAdd } from "../../lib/local-inference/endpoint-policy.js";
 import { createInstancePreparation } from "../../lib/local-inference/preparation.js";
@@ -31,7 +31,7 @@ const OPERATION_FIELDS = {
   "profile-remove": ["operation", "id"],
   "set-use": ["operation", "use", "mode"],
   probe: ["operation", "id", "deep"],
-  install: ["operation", "slot", "model", "file", "sha256", "profile", "acceptLicense"],
+  install: ["operation", "slot", "model", "file", "sha256", "profile", "acceptLicense", "mmproj", "allowWheelDownload"],
   "cancel-install": ["operation", "slot"],
   uninstall: ["operation", "slot"],
   start: ["operation", "slot"],
@@ -48,7 +48,8 @@ const ACTION_ERRORS = new Set(["denied_value", "instance_in_use", "endpoint_exis
   "download_busy", "sha256_mismatch", "size_mismatch", "unsafe_redirect", "unsafe_artifact", "artifact_not_pinned",
   "non_commercial_license_acknowledgement_required", "download_failed", "invalid-url", "scheme", "credentials", "forbidden-address",
   "http-public", "resolved-address", "invalid-model", "invalid-key-env", "forbidden-key-env", "invalid-key-ref", "key-conflict",
-  "invalid-timeout"]);
+  "invalid-timeout", "python_missing", "python_unsupported", "venv_failed", "wheels_missing", "pip_failed", "pip_check_failed", "import_failed",
+  "lock_mismatch", "threads_required"]);
 
 const isText = value => typeof value === "string" && value.length > 0 && value.length <= 4096;
 const optText = value => value === undefined || isText(value);
@@ -87,6 +88,7 @@ export function validateInstanceRequest(raw) {
         return optText(raw.id) && optBool(raw.deep);
       case "install":
         return isSlot(raw.slot) && optText(raw.model) && optText(raw.file) && optText(raw.sha256) && optText(raw.profile) && optBool(raw.acceptLicense)
+          && optText(raw.mmproj) && optBool(raw.allowWheelDownload)
           && (raw.file === undefined) === (raw.sha256 === undefined) && (raw.file === undefined) === (raw.profile === undefined)
           && !(raw.file !== undefined && raw.model !== undefined);
       case "cancel-install": case "uninstall": case "start": case "stop": case "restart":
@@ -115,6 +117,7 @@ export function validateInstanceRequest(raw) {
  */
 export function createInstanceController({
   cfg = {}, stateRoot, supervisor, preparation, runtime = null, logger, env = process.env, resolveHost, notifySlots, cores,
+  litert: litertInstall = null, litertOptions = {},
 } = {}) {
   let block = cfg.localInference;
   let embeddingConfig = cfg.embedding;
@@ -126,6 +129,8 @@ export function createInstanceController({
   let suspended = false;
   let runtimeStarted = false;
   let invalidWarned = false;
+  let litert = litertInstall;
+  let litertLoading = null;
   supervisor.onChange?.(() => notify());
 
   const embeddingProvider = () => embeddingConfig?.provider;
@@ -148,9 +153,42 @@ export function createInstanceController({
     const profile = resolveProfile(config, config.local.slots.embedding.profile);
     return profile ? { slot: "embedding", profile } : null;
   };
+  const mediaRef = (config) => {
+    const model = config.local.slots.media?.model;
+    return model ? { slot: "media", model } : null;
+  };
+  const visionRef = (config) => {
+    const { model, mmproj } = config.local.slots.vision ?? {};
+    return model && mmproj ? { slot: "vision", model, mmproj } : null;
+  };
+  /**
+   * The LiteRT-LM installer is a module of its own that only a media slot needs: it is imported on first use (an admin action or a
+   * configured media slot), never at registration. Resolves once it is ready; a failed import is logged and leaves the slot missing.
+   */
+  function loadLitert() {
+    if (litert) return Promise.resolve(litert);
+    litertLoading ??= import("../../lib/local-inference/litert-install.js").then((module) => {
+      litert = module.createLitertInstall({ stateRoot, logger, ...litertOptions });
+      return litert;
+    }).catch((error) => {
+      litertLoading = null;
+      logger?.warn?.(`plur1bus local inference: litert_unavailable ${error?.code ?? ""}`.trim());
+      return null;
+    });
+    return litertLoading;
+  }
+  /** Load the installer in the background and apply the slot targets again once it is there. */
+  function loadLitertThenReconcile() {
+    if (litert || litertLoading) return;
+    void loadLitert().then((loaded) => { if (loaded && !stopped) { reconcile(); notify(); } });
+  }
   function filesOf(ref) {
     if (!ref) return { state: "missing", bytesCompleted: 0, bytesTotal: 0, acceptedAt: null, errorCode: null };
     try {
+      if (ref.slot === "media") {
+        if (!litert) return { state: "missing", bytesCompleted: 0, bytesTotal: 0, acceptedAt: null, errorCode: null };
+        return litert.status(ref.model);
+      }
       return preparation.status(ref);
     } catch {
       return { state: "failed", bytesCompleted: 0, bytesTotal: 0, acceptedAt: null, errorCode: "invalid_model" };
@@ -163,7 +201,8 @@ export function createInstanceController({
     const config = normalized();
     if (!config) return false;
     return config.endpoints.length > 0 || config.embeddingProfiles.length > 0 || anyUseActive(config)
-      || config.local.slots.chat.run || config.local.slots.embedding.run || preparation.installedCount() > 0;
+      || config.local.slots.chat.run || config.local.slots.embedding.run || preparation.installedCount() > 0
+      || config.local.slots.media?.run === true || config.local.slots.vision?.run === true;
   }
 
   /** Apply the stored target state: only slots with run:true and installed files get a process. */
@@ -175,18 +214,40 @@ export function createInstanceController({
       if (config.local.slots.chat.run && filesOf(chat).state === "ready") wanted.chat = chat;
       const embedding = embeddingRef(config);
       if (embedding && config.local.slots.embedding.run && filesOf(embedding).state === "ready") wanted.embedding = embedding;
+      // media and vision only run with an explicitly set thread count (there is no default for them); never started by a turn or a probe.
+      const explicit = Number.isInteger(config.local.threads);
+      const media = mediaRef(config);
+      if (media && config.local.slots.media.run && explicit) {
+        if (!litert) loadLitertThenReconcile();
+        else if (filesOf(media).state === "ready") wanted.media = media;
+      }
+      const vision = visionRef(config);
+      if (vision && config.local.slots.vision.run && explicit && filesOf(vision).state === "ready") wanted.vision = vision;
     }
     const threads = instanceThreads({ threads: config?.local.threads, slots: Object.keys(wanted), cores });
+    const selectedSlots = supervisor.list?.() ?? [];
     for (const slot of INSTANCE_SLOTS) {
       const ref = wanted[slot];
       if (!ref) {
-        supervisor.select(slot, null);
+        // The media slots are only touched when they are configured or still selected: an instance without them behaves as before.
+        if ((slot !== "media" && slot !== "vision") || config?.local.slots[slot] || selectedSlots.some(entry => entry.slot === slot)) supervisor.select(slot, null);
         continue;
       }
       if (slot === "chat") {
         const model = chatModels().find(entry => entry.id === ref.model);
         supervisor.select(slot, { key: `chat:${ref.model}:${model.sha256}:${threads.chat}`, model: ref.model, profileId: null,
           artifactSha256: model.sha256, threads: threads.chat, prepare: signal => preparation.prepare(ref, signal) });
+      } else if (slot === "media") {
+        const model = litertCatalogModel(ref.model);
+        // The media identity only counts for a profile with a media block whose file hash is this model's.
+        const profile = config.embeddingProfiles.find(entry => entry.media && entry.artifactSha256 === model.sha256) ?? null;
+        supervisor.select(slot, { key: `media:${ref.model}:${model.sha256}:${profile?.id ?? ""}:${threads.media}:${config.local.litert?.cpuList ?? ""}`,
+          backend: "litert-lm", model: model.requestModel, profileId: profile?.id ?? null, artifactSha256: model.sha256, threads: threads.media,
+          cpuList: config.local.litert?.cpuList ?? null, prepare: signal => litert.prepare(ref.model, signal) });
+      } else if (slot === "vision") {
+        const model = visionCatalogModel(ref.model);
+        supervisor.select(slot, { key: `vision:${ref.model}:${ref.mmproj}:${threads.vision}`, model: ref.model, profileId: null,
+          artifactSha256: model.sha256, threads: threads.vision, prepare: signal => preparation.prepare(ref, signal) });
       } else {
         const { profile } = ref;
         supervisor.select(slot, { key: `embedding:${profile.id}:${profile.artifactSha256}:${profile.pooling}:${profile.tokenCap ?? ""}:${threads.embedding}`,
@@ -236,7 +297,8 @@ export function createInstanceController({
     return meta ?? {};
   }
 
-  const slotRef = (config, slot) => (slot === "chat" ? chatRef(config) : embeddingRef(config));
+  const slotRef = (config, slot) => (slot === "chat" ? chatRef(config) : slot === "media" ? mediaRef(config)
+    : slot === "vision" ? visionRef(config) : embeddingRef(config));
 
   async function perform(raw, writer) {
     const request = validateInstanceRequest(raw);
@@ -303,16 +365,43 @@ export function createInstanceController({
           if (request.slot !== "embedding") throw decisionError("denied_value");
           const profile = resolveProfile(config, request.profile);
           if (!profile) throw decisionError("profile_unknown");
-          const job = await preparation.installFile({ profile, file: request.file, sha256: request.sha256 });
+          const job = await preparation.installFile({ profile, file: request.file, sha256: request.sha256, acceptLicense: request.acceptLicense });
           await writeBlock(writer, edit => withSlot(edit, "embedding", { profile: profile.id }, ctx));
           afterJob(job);
           return { ok: true, code: "install_started", slot: "embedding", profile: profile.id };
         }
         if (request.slot === "embedding") {
           const id = request.model ?? config.local.slots.embedding.profile;
-          if (!id || !resolveProfile(config, id)) throw decisionError("invalid_model");
-          // No embedding model is pinned in the repository: a name alone never starts a download.
-          return { ok: false, code: "artifact_not_pinned" };
+          const profile = id ? resolveProfile(config, id) : null;
+          if (!profile) throw decisionError("invalid_model");
+          // Only a profile whose hash names a catalog pin downloads; a name alone never starts a download.
+          if (!embeddingCatalogBySha(profile.artifactSha256)) return { ok: false, code: "artifact_not_pinned" };
+          const job = await preparation.install({ slot: "embedding", profile, acceptLicense: request.acceptLicense });
+          await writeBlock(writer, edit => withSlot(edit, "embedding", { profile: profile.id }, ctx));
+          afterJob(job);
+          return { ok: true, code: "install_started", slot: "embedding", profile: profile.id };
+        }
+        if (request.slot === "media") {
+          const model = request.model ?? config.local.slots.media?.model ?? "embeddinggemma2-litertlm";
+          if (!litertCatalogModel(model)) throw decisionError("invalid_model");
+          const installer = await loadLitert();
+          if (!installer) throw decisionError("runtime_unavailable");
+          // The wheel download is its own confirmed action: without allowWheelDownload nothing is fetched from the package hosts.
+          const job = await installer.install({ model, python: config.local.litert?.python, wheelDir: config.local.litert?.wheelDir,
+            allowWheelDownload: request.allowWheelDownload === true });
+          if (model !== config.local.slots.media?.model) await writeBlock(writer, edit => withSlot(edit, "media", { model }, ctx));
+          afterJob(job);
+          return { ok: true, code: "install_started", slot: "media", model };
+        }
+        if (request.slot === "vision") {
+          const model = request.model ?? config.local.slots.vision?.model ?? "gemma4-e2b-q4_0";
+          const mmproj = request.mmproj ?? config.local.slots.vision?.mmproj ?? "gemma4-e2b-mmproj-q8_0";
+          const job = await preparation.install({ slot: "vision", model, mmproj, acceptLicense: request.acceptLicense });
+          if (model !== config.local.slots.vision?.model || mmproj !== config.local.slots.vision?.mmproj) {
+            await writeBlock(writer, edit => withSlot(edit, "vision", { model, mmproj }, ctx));
+          }
+          afterJob(job);
+          return { ok: true, code: "install_started", slot: "vision", model };
         }
         const model = request.model ?? config.local.slots.chat.model;
         const job = await preparation.install({ slot: "chat", model, acceptLicense: request.acceptLicense });
@@ -322,7 +411,7 @@ export function createInstanceController({
       }
       case "cancel-install": {
         const ref = slotRef(current(), request.slot);
-        const cancelled = ref ? await preparation.cancel(ref) : false;
+        const cancelled = !ref ? false : ref.slot === "media" ? await (await loadLitert())?.cancel(ref.model) ?? false : await preparation.cancel(ref);
         return { ok: true, code: cancelled ? "install_cancelled" : "install_unchanged", slot: request.slot };
       }
       case "uninstall": {
@@ -331,9 +420,10 @@ export function createInstanceController({
         if (!ref) throw decisionError("not_ready");
         suspended = true;
         try {
-          if (config.local.slots[request.slot].run) await writeBlock(writer, edit => withSlot(edit, request.slot, { run: false }, ctx));
+          if (config.local.slots[request.slot]?.run) await writeBlock(writer, edit => withSlot(edit, request.slot, { run: false }, ctx));
           await supervisor.stopSlot(request.slot);
-          await preparation.remove(ref);
+          if (ref.slot === "media") await (await loadLitert())?.remove(ref.model);
+          else await preparation.remove(ref);
         } finally {
           suspended = false;
           reconcile();
@@ -343,7 +433,10 @@ export function createInstanceController({
       case "start": {
         const config = current();
         const ref = slotRef(config, request.slot);
+        if (ref?.slot === "media") await loadLitert();
         if (!ref || filesOf(ref).state !== "ready") throw decisionError("not_ready");
+        // media and vision have no default thread count: an administrator sets it (set-local) before they can start.
+        if ((request.slot === "media" || request.slot === "vision") && !Number.isInteger(config.local.threads)) throw decisionError("threads_required");
         await writeBlock(writer, edit => withSlot(edit, request.slot, { run: true }, ctx));
         reconcile();
         return { ok: true, code: "started", slot: request.slot };
@@ -419,16 +512,25 @@ export function createInstanceController({
       const processes = supervisor.snapshot();
       const configured = block !== undefined && block !== null;
       const slots = {};
-      for (const slot of INSTANCE_SLOTS) {
+      // media and vision appear only when the block configures them, so an instance without them reports exactly what it did before.
+      const shown = INSTANCE_SLOTS.filter(slot => slot === "chat" || slot === "embedding" || (config && config.local.slots[slot]));
+      if (config?.local.slots.media && !litert && !litertLoading) void loadLitert().then(loaded => { if (loaded && !stopped) notify(); });
+      for (const slot of shown) {
         const ref = config ? slotRef(config, slot) : null;
+        const run = config ? config.local.slots[slot].run : false;
+        const needsThreads = (slot === "media" || slot === "vision") && run && !Number.isInteger(config?.local.threads);
         slots[slot] = {
-          run: config ? config.local.slots[slot].run : false,
-          ...(slot === "chat" ? { model: config?.local.slots.chat.model ?? DEFAULT_CHAT_MODEL } : { profile: config?.local.slots.embedding.profile ?? null }),
+          run,
+          ...(slot === "chat" ? { model: config?.local.slots.chat.model ?? DEFAULT_CHAT_MODEL }
+            : slot === "embedding" ? { profile: config?.local.slots.embedding.profile ?? null }
+              : slot === "media" ? { model: config.local.slots.media.model }
+                : { model: config.local.slots.vision.model, mmproj: config.local.slots.vision.mmproj }),
           files: filesOf(ref),
-          process: { state: processes[slot].state, errorCode: processes[slot].errorCode },
+          process: { state: processes[slot].state, errorCode: needsThreads ? "threads_required" : processes[slot].errorCode,
+            ...(processes[slot].output ? { output: processes[slot].output } : {}) },
         };
       }
-      const threads = instanceThreads({ threads: config?.local.threads, slots: INSTANCE_SLOTS.filter(slot => slots[slot].run), cores });
+      const threads = instanceThreads({ threads: config?.local.threads, slots: shown.filter(slot => slots[slot].run), cores });
       return {
         configured, valid: configured ? Boolean(config) : true, awake: awake(), slots, threads,
         models: chatModels().map(model => ({
@@ -467,9 +569,9 @@ export function createInstanceController({
         live.stop();
         clearRegistry(live);
       }
-      await Promise.all([supervisor.stop(), preparation.stop()]);
+      await Promise.all([supervisor.stop(), preparation.stop(), litert?.stop()]);
       await actionTail;
-      await Promise.all([supervisor.stop(), preparation.stop()]);
+      await Promise.all([supervisor.stop(), preparation.stop(), litert?.stop()]);
     },
   };
 }
@@ -503,12 +605,12 @@ function configWriter(api) {
  * Register the shared inference instance of one Gateway generation. Returns the instance handle (or null outside full
  * registration). Without `localInference` in the config nothing starts, no timer is kept and no owner is published.
  * @param {{api: object, cfg: object, stateRoot: string, logger?: object, env?: object, supervisorOptions?: object,
- *   preparationOptions?: object, runtimeOptions?: object}} options The `*Options` objects are injection points for tests.
+ *   preparationOptions?: object, runtimeOptions?: object, litertOptions?: object}} options The `*Options` objects are injection points for tests.
  * @returns {null|{runtime: () => object|null, snapshot: Function, apply: Function, decisionHandle: Function, probe: Function,
  *   acquire: Function, tryAcquire: Function, requestJson: Function, onChange: Function, registerLifecycle: Function}}
  */
 export function registerLocalInference({
-  api, cfg = {}, stateRoot, logger, env = process.env, supervisorOptions = {}, preparationOptions = {}, runtimeOptions = {},
+  api, cfg = {}, stateRoot, logger, env = process.env, supervisorOptions = {}, preparationOptions = {}, runtimeOptions = {}, litertOptions = {},
 } = {}) {
   if ((api.registrationMode && api.registrationMode !== "full") || typeof api.registerService !== "function") return null;
   const root = resolve(stateRoot);
@@ -549,7 +651,7 @@ export function registerLocalInference({
     cfg, stateRoot: root, logger, env, runtime: instanceRuntime, notifySlots,
     supervisor: createInstanceSupervisor({ logger, ...supervisorOptions }),
     preparation: createInstancePreparation({ stateRoot: root, runtime: artifact, extract: extractDecisionRuntime, logger, ...preparationOptions }),
-    resolveHost: runtimeOptions.fetchers?.resolveHost,
+    resolveHost: runtimeOptions.fetchers?.resolveHost, litertOptions,
   });
   const dormant = makeController();
 

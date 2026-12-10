@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { rmSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { createServer } from "node:net";
 import { availableParallelism, setPriority as osSetPriority } from "node:os";
@@ -19,19 +19,21 @@ const SERVER_ENV = ["SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "HOME", "US
 const PRIORITY = 10;
 
 /** The managed slots, in the order they are listed. */
-export const INSTANCE_SLOTS = Object.freeze(["chat", "embedding"]);
+export const INSTANCE_SLOTS = Object.freeze(["chat", "embedding", "media", "vision"]);
 
 /**
  * Thread counts of the slots that are meant to run. Without an explicit count the chat slot uses
  * min(4, cores - 2) and the embedding slot 2; every slot gets at least one thread and the sum never
  * exceeds max(1, cores - 2) once the minimum of one per slot allows it.
+ * The media (LiteRT-LM) and vision slots have no default of their own: the caller starts them only with an explicit count
+ * (here 1 when asked without one, so that the budget never sees a missing value).
  * @param {{threads?: number, slots: string[], cores?: number}} input slots are the slots that should run.
  * @returns {Record<string, number>} Threads by slot name (only the requested slots).
  */
 export function instanceThreads({ threads, slots, cores = availableParallelism() } = {}) {
   const budget = Math.max(1, cores - 2);
   const explicit = Number.isInteger(threads) && threads > 0 && threads <= 1024 ? threads : null;
-  const want = { chat: explicit ?? Math.max(1, Math.min(4, budget)), embedding: explicit ?? 2 };
+  const want = { chat: explicit ?? Math.max(1, Math.min(4, budget)), embedding: explicit ?? 2, media: explicit ?? 1, vision: explicit ?? 1 };
   const out = Object.fromEntries(slots.map(slot => [slot, Math.max(1, Math.min(want[slot], budget))]));
   const total = () => Object.values(out).reduce((sum, value) => sum + value, 0);
   while (total() > budget) {
@@ -61,9 +63,24 @@ function childEnvironment(executable) {
   return env;
 }
 
-function serverArguments(spec, { gguf, port, keyFile }) {
+const LITERT_PATH = "/usr/bin:/bin";
+const LITERT_SYSTEM_ENV = ["SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE"];
+
+/** Environment of the LiteRT-LM child: its own HOME and caches, a fixed PATH, the thread count, no keys and no LD_LIBRARY_PATH. */
+function litertEnvironment(spec, prepared) {
+  const env = Object.fromEntries(LITERT_SYSTEM_ENV.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]]));
+  return { ...env, HOME: prepared.home, XDG_CACHE_HOME: prepared.home, TMPDIR: prepared.tmp ?? prepared.home, PATH: LITERT_PATH,
+    OMP_NUM_THREADS: String(spec.threads) };
+}
+
+function serverArguments(spec, { gguf, mmproj, port, keyFile }) {
   const args = ["-m", gguf, "--host", HOST, "--port", String(port), "-t", String(spec.threads), "-b", "8192", "-ub", "8192",
     "--api-key-file", keyFile, "--no-webui", "--no-slots"];
+  if (spec.slot === "vision") {
+    // Measured with b12971 (spike 5): the image projector, the chat template and no reasoning. The chat slot's -b/-ub/--no-slots are not used here.
+    return ["-m", gguf, "--mmproj", mmproj, "--host", HOST, "--port", String(port), "-t", String(spec.threads),
+      "--api-key-file", keyFile, "--no-webui", "--jinja", "--reasoning-budget", "0"];
+  }
   if (spec.slot === "embedding") {
     args.push("--embeddings", "--pooling", spec.embedding?.pooling ?? "mean");
     if (Number.isInteger(spec.embedding?.tokenCap)) args.push("-c", String(spec.embedding.tokenCap));
@@ -72,7 +89,7 @@ function serverArguments(spec, { gguf, port, keyFile }) {
 }
 
 /**
- * Own up to one llama-server per slot (chat, embedding). Each endpoint supplies the address and the
+ * Own up to one server process per slot: llama-server for chat, embedding and vision, litert-lm serve for media. Each endpoint supplies the address and the
  * per-start Bearer key once the health and the authenticated model probes pass. Nothing starts without
  * select(slot, spec) and nothing is selected without the stored target state of the slot.
  * @param {{logger?: object, spawnImpl?: Function, getPort?: Function, fetchImpl?: Function, now?: () => number,
@@ -84,6 +101,7 @@ function serverArguments(spec, { gguf, port, keyFile }) {
 export function createInstanceSupervisor({
   logger, spawnImpl = spawn, getPort = freePort, fetchImpl = hostLoopbackFetch,
   now = Date.now, restartDelay = 1_000, probeInterval = 250, startupTimeout = 60_000, setPriority = osSetPriority,
+  fileExists = existsSync, platform = process.platform,
 } = {}) {
   const selected = new Map();
   const retiring = new Map();
@@ -153,20 +171,52 @@ export function createInstanceSupervisor({
       await retiring.get(slot);
       signal.throwIfAborted();
       const preparation = AbortSignal.any([signal, AbortSignal.timeout(PREPARATION_TIMEOUT_MS)]);
-      const { executable, gguf } = await session.spec.prepare(preparation);
+      const prepared = await session.spec.prepare(preparation);
+      const { executable, gguf, mmproj } = prepared;
+      const litert = session.spec.backend === "litert-lm";
       preparation.throwIfAborted();
       const startup = AbortSignal.any([signal, AbortSignal.timeout(startupTimeout)]);
-      const apiKey = randomBytes(32).toString("hex");
-      const file = resolveInside(dirname(gguf), `.llama-key-${randomUUID()}`);
-      const handle = await open(file, "wx", 0o600);
-      keyFile = file;
-      try { await handle.writeFile(apiKey + "\n"); } finally { await handle.close(); }
+      // The LiteRT-LM server has no authentication, so it gets no key and only ever listens on 127.0.0.1.
+      const apiKey = litert ? "" : randomBytes(32).toString("hex");
+      if (!litert) {
+        const file = resolveInside(dirname(gguf), `.llama-key-${randomUUID()}`);
+        const handle = await open(file, "wx", 0o600);
+        keyFile = file;
+        try { await handle.writeFile(apiKey + "\n"); } finally { await handle.close(); }
+      }
       const port = await raceAbort(getPort(startup), startup);
       startup.throwIfAborted();
       const address = `http://${HOST}:${port}`;
-      const subprocess = spawnImpl(executable, serverArguments(session.spec, { gguf, port, keyFile }), {
-        cwd: dirname(executable), env: childEnvironment(executable), stdio: "ignore", shell: false, windowsHide: true,
-      });
+      let command = executable;
+      let commandArgs;
+      let spawnOptions;
+      if (litert) {
+        const { createLitertOutputFilter } = await import("../../lib/local-inference/litert-output.js");
+        session.outputs = { stdout: createLitertOutputFilter(), stderr: createLitertOutputFilter() };
+        commandArgs = ["serve", "--host", HOST, "--port", String(port)];
+        // Lowest priority: ionice (class idle) and an optional CPU list wrap the server; both exec into it, so the pid stays the server's.
+        const wrappers = [];
+        if (platform === "linux" && fileExists("/usr/bin/ionice")) wrappers.push(["/usr/bin/ionice", "-c3"]);
+        if (platform === "linux" && session.spec.cpuList && fileExists("/usr/bin/taskset")) wrappers.push(["/usr/bin/taskset", "-c", session.spec.cpuList]);
+        if (wrappers.length) {
+          command = wrappers[0][0];
+          commandArgs = [...wrappers[0].slice(1), ...wrappers.slice(1).flat(), executable, ...commandArgs];
+        }
+        spawnOptions = { cwd: prepared.home, env: litertEnvironment(session.spec, prepared), stdio: ["ignore", "pipe", "pipe"], shell: false, windowsHide: true };
+      } else {
+        commandArgs = serverArguments(session.spec, { gguf, mmproj, port, keyFile });
+        spawnOptions = { cwd: dirname(executable), env: childEnvironment(executable), stdio: "ignore", shell: false, windowsHide: true };
+      }
+      const subprocess = spawnImpl(command, commandArgs, spawnOptions);
+      if (litert) {
+        // The pipes are always read (an unread pipe blocks the child) and only through the filter.
+        for (const name of ["stdout", "stderr"]) {
+          const stream = subprocess[name];
+          stream?.on?.("data", chunk => session.outputs[name].write(chunk));
+          stream?.on?.("end", () => session.outputs[name].end());
+          stream?.on?.("error", () => session.outputs[name].end());
+        }
+      }
       child = { process: subprocess, done: false };
       session.child = child;
       if (Number.isInteger(subprocess.pid)) {
@@ -197,20 +247,32 @@ export function createInstanceSupervisor({
         try {
           const probe = AbortSignal.any([waiting, AbortSignal.timeout(1_000)]);
           const options = { redirect: "error", signal: probe };
-          const response = await raceAbort(fetchImpl(address + "/health", options), probe);
-          if (response.ok && (await raceAbort(response.json(), probe))?.status === "ok") {
-            probe.throwIfAborted();
-            const models = await raceAbort(fetchImpl(address + "/v1/models", {
-              ...options, headers: { Authorization: `Bearer ${apiKey}` },
-            }), probe);
+          if (litert) {
+            // LiteRT-LM has no /health and no Bearer: a 200 on the model list is the readiness signal.
+            const models = await raceAbort(fetchImpl(address + "/v1/models", options), probe);
             if (models.status === 200 && !probe.aborted) {
               healthy = true;
-              session.endpoint = { address, apiKey };
+              session.endpoint = { address, apiKey: "" };
               session.errorCode = null;
               setState(session, "running");
               return;
             }
-          }
+          } else {
+            const response = await raceAbort(fetchImpl(address + "/health", options), probe);
+            if (response.ok && (await raceAbort(response.json(), probe))?.status === "ok") {
+              probe.throwIfAborted();
+              const models = await raceAbort(fetchImpl(address + "/v1/models", {
+                ...options, headers: { Authorization: `Bearer ${apiKey}` },
+              }), probe);
+              if (models.status === 200 && !probe.aborted) {
+                healthy = true;
+                session.endpoint = { address, apiKey };
+                session.errorCode = null;
+                setState(session, "running");
+                return;
+              }
+            }
+            }
         } catch {
           if (waiting.aborted) break;
         }
@@ -235,9 +297,9 @@ export function createInstanceSupervisor({
 
   /**
    * Make `spec` the one process of `slot`; null stops it. The same key keeps the running process.
-   * @param {"chat"|"embedding"} slot Slot name.
-   * @param {{key: string, model?: string, profileId?: string|null, artifactSha256?: string|null, threads: number,
-   *   embedding?: {pooling?: string, tokenCap?: number|null}, prepare: (signal: AbortSignal) => Promise<{executable: string, gguf: string}>}|null} spec
+   * @param {"chat"|"embedding"|"media"|"vision"} slot Slot name.
+   * @param {{key: string, backend?: "litert-lm", cpuList?: string|null, model?: string, profileId?: string|null, artifactSha256?: string|null, threads: number,
+   *   embedding?: {pooling?: string, tokenCap?: number|null}, prepare: (signal: AbortSignal) => Promise<{executable: string, gguf?: string, mmproj?: string, home?: string, tmp?: string}>}|null} spec
    */
   function select(slot, spec) {
     if (!INSTANCE_SLOTS.includes(slot)) throw decisionError("invalid_model");
@@ -265,8 +327,18 @@ export function createInstanceSupervisor({
     emit();
   }
 
+  // The LiteRT-LM slot adds error classes and line counts of its output, never any text of it.
+  const outputCounts = (session) => {
+    if (!session.outputs) return null;
+    const total = { lines: 0, inference_error: 0, traceback: 0, overlong: 0 };
+    for (const filter of Object.values(session.outputs)) {
+      for (const [key, value] of Object.entries(filter.counts())) total[key] += value;
+    }
+    return total;
+  };
   const view = session => ({ slot: session.slot, model: session.spec.model ?? null, profileId: session.spec.profileId ?? null,
-    artifactSha256: session.spec.artifactSha256 ?? null, state: session.state, errorCode: session.errorCode });
+    artifactSha256: session.spec.artifactSha256 ?? null, state: session.state, errorCode: session.errorCode,
+    ...(session.outputs ? { output: outputCounts(session) } : {}) });
 
   return {
     select,

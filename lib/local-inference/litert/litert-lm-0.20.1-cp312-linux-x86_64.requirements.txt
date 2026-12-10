@@ -1,0 +1,43 @@
+# litert-lm 0.20.1, CPython 3.12, Linux x86_64 (glibc >= 2.28). Hashes aus der PyPI-JSON-API, 10.12.2026.
+# Installation: pip install --require-hashes --only-binary :all: --no-deps -r <diese Datei>
+# absl_py-2.5.1-py3-none-any.whl 137673
+absl-py==2.5.1 \
+    --hash=sha256:721200f2f0e9960f2ca9dc3a2a706b201f5f75d812c158f059cbbe29eeafbdb8
+# click-8.5.1-py3-none-any.whl 126163
+click==8.5.1 \
+    --hash=sha256:8bb5376d2006950386f8c6427613334a2acadc5f559cb80e638d00b4df957e37
+# flatbuffers-25.12.19-py2.py3-none-any.whl 26661
+flatbuffers==25.12.19 \
+    --hash=sha256:7634f50c427838bb021c2d66a3d1168e9d199b0607e6329399f04846d42e20b4
+# litert_lm-0.20.1-py3-none-any.whl 104028
+litert-lm==0.20.1 \
+    --hash=sha256:a6000dfd69c18c3fbcd2030ea9870eaa45f4748ea33bd5c6c61f5f201fac3473
+# litert_lm_api-0.20.1-py3-none-manylinux_2_27_x86_64.whl 28672297
+litert-lm-api==0.20.1 \
+    --hash=sha256:223592766f7ad3495bcdafa3a02fe339b0af6541d2d1bf9ff22dbded63eeea60
+# litert_lm_builder-0.20.1-py3-none-any.whl 123770
+litert-lm-builder==0.20.1 \
+    --hash=sha256:94f8eae6aa9f9468b7b9d050e05ee8f90ca723fc131d55a66d321f355ba134b3
+# numpy-2.5.5-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl 15720599
+numpy==2.5.5 \
+    --hash=sha256:704d819265e5d1064d932968e9ee85fff2103ccc78c05b878c06943ba27b8507
+# prompt_toolkit-3.0.53-py3-none-any.whl 392288
+prompt-toolkit==3.0.53 \
+    --hash=sha256:01c0891d7f9237d5e339f7d3e42cdae80b7534abb1c7c0e3352efba6231492f2
+# protobuf-7.37.0-py3-none-any.whl 181459
+protobuf==7.37.0 \
+    --hash=sha256:34913c332e903b77d163aa93648243d050ad93687dae8fdd4ea88a0a88911e6f
+# questionary-2.1.1-py3-none-any.whl 36753
+questionary==2.1.1 \
+    --hash=sha256:a51af13f345f1cdea62347589fbb6df3b290306ab8930713bfae4d475a7d4a59
+# tomli-2.5.0-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl 286435
+# tomli-2.5.0-py3-none-any.whl 14765
+tomli==2.5.0 \
+    --hash=sha256:6cf74416bdc94ae458b14e37286c1073081850ac8459a00d0c5efef5d44294c6 \
+    --hash=sha256:32a7b79ac57a2e83670ce329ccf675798bc5a2094783a63676866b70503f2e2b
+# typing_extensions-4.16.0-py3-none-any.whl 45571
+typing-extensions==4.16.0 \
+    --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
+# wcwidth-0.9.6-py3-none-any.whl 329650
+wcwidth==0.9.6 \
+    --hash=sha256:a1e564ff7fc57c735e8d798048c2be7ccad6f6e8caa5e2e44979ec56b98aa85c
