@@ -77,6 +77,9 @@ describe("embedding-space stamps on derived indexes (7.27.0)", () => {
     saveSemanticLensIndex(vault, buildSemanticLensIndex({ linkIndex: LINKS, records: ["a1", "a2", "a3"].map(row) }), { mutationPolicy: POLICY });
     await saveLinkIndexAsync(vault, { ...loadLinkIndex(vault), entries: LINKS.entries }, { mutationPolicy: POLICY });
     assert.equal(JSON.parse(readFileSync(join(vault, ".plur1bus", "link-index.json"), "utf8")).embeddingSpace, NEW);
+    // The Lens index cache is keyed by mtime and size; the stamps OLD and NEW have the same length, and the file system clock is
+    // coarse, so on a loaded machine the rebuild can share the previous mtime. Real rebuilds are far apart; drop the cache here.
+    clearSemanticLensIndexCache();
     assert.ok((await recall(vault)).lensMemories.length > 0);
     assert.equal(Object.keys(loadLinkIndex(vault).entries).length, 3);
     // Back to the source space: the index built for the target is stale again.

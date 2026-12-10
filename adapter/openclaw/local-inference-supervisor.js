@@ -10,6 +10,8 @@ import { raceAbort } from "../../lib/abort.js";
 import { hostLoopbackFetch } from "../../lib/host-network.js";
 import { decisionError } from "../../lib/local-decision/download.js";
 import { resolveInside } from "../../lib/sql-safety.js";
+import { liteRtModelId } from "../../lib/local-inference/litert-model-name.js";
+import { parseModels } from "../../lib/local-inference/probe-adapters.js";
 
 const HOST = "127.0.0.1";
 const PREPARATION_TIMEOUT_MS = 10 * 60_000;
@@ -42,6 +44,22 @@ export function instanceThreads({ threads, slots, cores = availableParallelism()
     out[widest]--;
   }
   return out;
+}
+
+/**
+ * Readiness of a LiteRT-LM server: its model list names the slot's model id. The list shows the id only, so the backend
+ * suffix of the request name ("<id>,cpu") is left out of the comparison. A list that cannot be read counts as ready (HTTP 200 was the signal before).
+ * @param {Response} response Answer of GET /v1/models.
+ * @param {string|undefined} model Request model name of the slot.
+ * @param {AbortSignal} signal Probe signal.
+ * @returns {Promise<boolean>} False only when a readable, non-empty list does not contain the id.
+ */
+async function litertServesModel(response, model, signal) {
+  if (!model) return true;
+  let ids = null;
+  try { ids = parseModels(await raceAbort(response.json(), signal)); }
+  catch { return !signal.aborted; }
+  return !ids || ids.length === 0 || ids.includes(liteRtModelId(model));
 }
 
 function freePort(signal) {
@@ -250,7 +268,7 @@ export function createInstanceSupervisor({
           if (litert) {
             // LiteRT-LM has no /health and no Bearer: a 200 on the model list is the readiness signal.
             const models = await raceAbort(fetchImpl(address + "/v1/models", options), probe);
-            if (models.status === 200 && !probe.aborted) {
+            if (models.status === 200 && !probe.aborted && await litertServesModel(models, session.spec.model, probe)) {
               healthy = true;
               session.endpoint = { address, apiKey: "" };
               session.errorCode = null;
@@ -272,7 +290,7 @@ export function createInstanceSupervisor({
                 return;
               }
             }
-            }
+          }
         } catch {
           if (waiting.aborted) break;
         }

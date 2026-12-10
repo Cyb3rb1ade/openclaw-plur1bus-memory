@@ -409,7 +409,9 @@ describe("reembedding copy driver (7.27.0)", () => {
 
     it("cuts a hanging provider call at the freeze cap", async () => {
       let hang = false;
-      const { handle, ready } = await readyHandle({
+      // The copy itself runs with the default freeze cap: a 150 ms cap would also cut the setup on a loaded machine.
+      const { ready } = await readyHandle({ embedder: () => (hang ? new Promise(() => {}) : undefined) });
+      const capped = open({
         limits: { freezeMaxMs: 150 },
         monotonicNow: () => 0,
         embedder: () => (hang ? new Promise(() => {}) : undefined),
@@ -417,7 +419,7 @@ describe("reembedding copy driver (7.27.0)", () => {
       await sourceTable.add([makeRow(620)]);
       hang = true;
       await assert.rejects(
-        handle.driver.catchUpForSwitch(ready),
+        capped.driver.catchUpForSwitch(ready),
         (error) => error.code === "reembedding_catchup_timeout" && error.retryable === true,
       );
     });

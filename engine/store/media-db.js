@@ -11,8 +11,9 @@
  */
 
 import { createHash } from "node:crypto";
-import { chmodSync, lstatSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { resolve } from "node:path";
+import { securePath } from "../../lib/platform.js";
 import { embeddingIdentity } from "../../lib/providers/embedding-identity.js";
 import { safeAgentId, safeUuid } from "../../lib/sql-safety.js";
 import { safeWarn } from "../../lib/safe-logging.js";
@@ -241,7 +242,7 @@ export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null
   function tightenDirectories(agentId) {
     if (process.platform === "win32") return;
     for (const path of [mediaRoot, resolve(mediaRoot, safeAgentId(agentId))]) {
-      if (!lstatSync(path).isSymbolicLink()) chmodSync(path, 0o700);
+      if (!lstatSync(path).isSymbolicLink()) securePath(path, { mode: 0o700 });
     }
   }
 

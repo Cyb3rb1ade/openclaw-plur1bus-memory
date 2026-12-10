@@ -511,7 +511,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
         reembeddingCoordinator,
         reembeddingDriver,
         reembeddingEgress,
-    reembeddingEstimate,
+        reembeddingEstimate,
         reembeddingLifecycle,
         reembeddingNeoSidecar,
         reembeddingStateStore,
