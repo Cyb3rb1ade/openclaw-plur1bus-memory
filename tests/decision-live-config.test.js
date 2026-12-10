@@ -4,6 +4,7 @@ import { createDecisionClient } from "../lib/decision/client.js";
 import { createJevEmotionAssessor } from "../lib/jevEmotion.js";
 import { createReminderDecisionController } from "../adapter/openclaw/register-local-decision.js";
 import { decisionHostHash } from "../lib/decision/url-policy.js";
+import { describeDecisionModel, renderDecisionLine } from "../lib/decision/describe.js";
 
 const HOST = "dec.example.com";
 const customCfg = { decisionModel: { provider: "custom", custom: { baseUrl: `https://${HOST}`, acknowledgeDataEgress: true, acknowledgedHostHash: decisionHostHash(HOST) } } };
@@ -74,4 +75,14 @@ test("set-custom rebuilds the block from the stored file state, not from the con
   assert.equal(set.ok, true);
   assert.equal(file.decisionModel.provider, "off", "the hand edit survives");
   assert.equal(file.decisionModel.custom.baseUrl, `https://${HOST}`);
+});
+
+test("the status line says an existing TypeSafe setup runs as before instead of waiting for an acknowledgement", () => {
+  const cfg = { captureChunkingMode: "automatisch" };
+  const client = createDecisionClient({ cfg, env: { TYPESAFE_API_KEY: "ts-test-key" } });
+  const line = renderDecisionLine(describeDecisionModel({ cfg, env: { TYPESAFE_API_KEY: "ts-test-key" }, client }), "de");
+  assert.match(line, /Aufteilung ja/);
+  assert.match(line, /läuft wie bisher/);
+  assert.doesNotMatch(line, /noch nicht bestätigt/);
+  assert.match(renderDecisionLine(describeDecisionModel({ cfg, env: { TYPESAFE_API_KEY: "ts-test-key" }, client }), "en"), /running as before/);
 });
