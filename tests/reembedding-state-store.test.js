@@ -134,6 +134,34 @@ describe("durable reembedding state and confirmations", () => {
     assert.deepStrictEqual(results.map((result) => result.status).sort(), ["fulfilled", "rejected"]);
   });
 
+  it("never retires a migration whose copy the driver already started", async () => {
+    let clock = 1_000;
+    const store = createMigrationStateStore({ stateRoot, now: () => clock });
+    const expired = createMigrationConfirmation({
+      planDigest: `sha256:${"a".repeat(64)}`,
+      expiresAt: 2_000,
+      randomBytes: () => Buffer.alloc(32, 1),
+    });
+    await store.create({
+      id: "migration-copying",
+      state: "planned",
+      planDigest: `sha256:${"a".repeat(64)}`,
+      confirmation: expired.persisted,
+      source: { generation: "generation-source", versions: [] },
+      target: { generation: "generation-copy", fingerprintId: `embedding:v1:sha256:${"b".repeat(64)}` },
+      receipts: { copy: { phase: "copying" } },
+    });
+    clock = 5_000;
+    await assert.rejects(store.create({
+      id: "migration-next",
+      state: "planned",
+      planDigest: `sha256:${"c".repeat(64)}`,
+      source: { generation: "generation-source", versions: [] },
+      target: { generation: "generation-new", fingerprintId: `embedding:v1:sha256:${"d".repeat(64)}` },
+    }), { code: "reembedding_active_conflict" });
+    assert.equal(store.get("migration-copying").state, "planned");
+  });
+
   it("atomically fails an expired planned migration before creating its replacement", async () => {
     let clock = 1_000;
     const store = createMigrationStateStore({ stateRoot, now: () => clock });
