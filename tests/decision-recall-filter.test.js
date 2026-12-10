@@ -275,3 +275,14 @@ test("stats count runs, removal rate and percentiles without texts", async () =>
   assert.ok(stats.p50 != null && stats.p95 != null);
   assert.doesNotMatch(JSON.stringify(stats), /fact number/);
 });
+
+test("sent counts only requests that reached the transport", async () => {
+  const refused = fakeClient({ ask: async () => ({ ok: false, fallback: "url-policy", route: "custom" }) });
+  const a = make(refused);
+  await recall({ filter: a.filter });
+  assert.equal(a.runtime.stats().sent, 0, "a refusal before the transport sent nothing");
+  const timedOut = fakeClient({ ask: async () => ({ ok: false, fallback: "timeout", route: "custom" }) });
+  const b = make(timedOut);
+  await recall({ filter: b.filter });
+  assert.ok(b.runtime.stats().sent > 0, "a timeout happened after the request left");
+});
