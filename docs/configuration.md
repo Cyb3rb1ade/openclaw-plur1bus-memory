@@ -1026,6 +1026,10 @@ Optionaler Block ohne Wirkung, solange er fehlt (Schema `additionalProperties: f
 der Dashboard-Karte "Lokale Instanz" (nur `operator.admin`), nie per Chat. Einzelheiten: `docs/local-inference.md`,
 Sicherheit: `docs/security-local-inference.md`.
 
+### Medienraum (`mediaSpace`, 7.27.0)
+
+Optionaler Block ohne Wirkung, solange er fehlt. Bilder und Sprachnachrichten aus Chats werden in einem eigenen Store je Agent als Vektoren abgelegt. Alle Schlüssel, Betriebsgrenzen und die Reihenfolge der Inbetriebnahme: `docs/media-space.md`. Geändert wird per `openclaw plur1bus media …` (nur `operator.admin`), nie per Chat.
+
 ### Re-Embedding (7.27.0)
 
 Wechsel und Neu-Einbetten laufen ueber `plur1bus-reembedding` und die

@@ -222,7 +222,7 @@ Mit einem konfigurierten `localInference`-Block (`docs/local-inference.md`) ersc
 
 ## Grenzen
 
-- Nur der Textraum ist aktiv; ein Medienraum folgt in einem anderen Paket.
+- Der Textraum ist der Standard. Der Medienraum (`space: "media"`) ist nur mit aktivem `mediaSpace` planbar, siehe den Abschnitt "Medienraum".
 - Der Embedding-Drain (agent_end, Neo-Embedding-Queue) hält an, solange die
   Raummarke des Sidecars nicht zum Raum der laufenden Engine passt (zwischen
   Raummarke und Engine-Wechsel). Er schreibt dann weder Vektor noch Zielzeile
@@ -232,3 +232,19 @@ Mit einem konfigurierten `localInference`-Block (`docs/local-inference.md`) ersc
   Rückweg ihn zurückspielt.
 - Ein Prozess-Register (je Neo-Root) hält den aktiven Raum. Ein Worker-Thread
   ohne Registrierung prüft die Marke nicht.
+
+## Medienraum
+
+Die Maschine plant und kopiert auch den Raum `media` (`docs/media-space.md`), aber nur, wenn der Aufrufer die Medienteile einreicht (Abhängigkeit `mediaSpace`, Einbetter für `media`, Quellfilter des Lance-Backends). Ohne diese Teile bleibt `space: "media"` abgelehnt und der Textpfad ist unverändert. Ohne `mediaSpace.enabled` gibt es nichts zu migrieren.
+
+- **Quelle ist die Blob-Kopie, nicht `text`.** Der Einbetter liest die Kopie aus dem Agent-Store, prüft ihren sha256 (`blobSha256`) und wandelt bei Bedarf (OGG/Opus nach WAV, WebP nach JPEG) mit ffmpeg. Weicht der Hash ab, ist die Datei verändert und die Zeile bleibt zurück.
+- **Eigene Wurzeln:** Generationen des Medienraums liegen unter einem eigenen Zustandsordner (`media-space/`), nie im `generations/`-Ordner des Textraums. Der Neo-Sidecar-Schritt entfällt.
+- **Zeilen, die zurückbleiben:** Sie bleiben im alten Raum, sind danach nicht mehr suchbar und stehen mit Zahl und Ids im Bericht (je Zustand höchstens 200 Ids; die Zahl ist vollständig). Gelöscht werden sie nur per Admin-Befehl (`media delete`).
+  - `blob_missing`: keine Kopie vorhanden.
+  - `too_large`: nur Verweis, keine Kopie.
+  - `no_decoder`: Kopie vorhanden, aber ffmpeg ist aus oder fehlt (Sprachnachricht, WebP). Schaltet der Admin ffmpeg ein, kann ein neuer Plan die Zeile aufnehmen.
+  - `blob_changed`, `rejected`, `modality_unsupported`.
+- **Auslöser:** Wechsel von Modell, Artefakt-Hash, Vorverarbeitung oder Fingerprint. Ein Hostwechsel mit gleichem Fingerprint und bestandener Referenzprüfung löst nichts aus. Modalität und Vorverarbeitung gehen in das Feld `prefixScheme` des Fingerprints; Textprofile bleiben bytegleich.
+- **Wartungs-Gate:** Es gilt auch für den Medien-Pool, der Worker pausiert während der Kopie.
+- **Kosten:** Die Schätzung rechnet Dateien mal gemessene Zeit je Modalität (CPU: Bild 6,0 bis 7,9 s, Audio 0,8 bis 3,2 s mit starker Streuung). Ein Bild je Anfrage, der Endpunkt ist seriell. Geht der Inhalt an einen externen Host, braucht der Host die Medien-Bestätigung.
+- `openclaw plur1bus media reembed` zeigt in diesem Stand nur den Bericht und startet keine Migration.

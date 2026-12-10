@@ -1,0 +1,151 @@
+# Medienraum (7.27.0)
+
+Der Medienraum legt Bilder und Sprachnachrichten aus Chats als Vektoren in einem eigenen Store ab, getrennt vom Textraum. Der Textraum bleibt unverändert (OpenAI `text-embedding-3-large`, 3072 Dimensionen); der Medienraum nutzt EmbeddingGemma 2 mit 768 Dimensionen und eine eigene Einbettungs-Identität.
+
+**Stand dieses Pakets:** Aufnahme, Speicher, Worker, Bildbeschreibung, Löschen, Aufbewahrung, Re-Embedding, CLI und Messwerkzeug sind gebaut. Die Suche nach Medien im Recall (eigener Arm, Aufnahme ins Rerank-Fenster, Block `<memory-media>`) ist **nicht** Teil dieses Stands. Die Schlüssel unter `mediaSpace.recall` werden geprüft und gespeichert, aber nichts liest sie: Medien werden aufgenommen und eingebettet, aber noch nicht in Antworten gefunden.
+
+**Alles ist Option, Standard aus.** Ohne den Block `mediaSpace` und ohne die neuen `localInference`-Schlüssel (`uses.mediaEmbedding`, `uses.imageDescription`, `local.slots.media`, `local.slots.vision`, `local.litert`) verhält sich PLUR1BUS wie ohne dieses Paket: kein Modul des Medienraums wird geladen, kein Timer, kein Netzaufruf, kein Kindprozess, keine Datei, keine neue Zeile in `/plur1bus state`. Installation, Download, Start, Egress-Bestätigungen und jede Änderung gibt es nur durch eine ausdrückliche Admin-Aktion (CLI oder Dashboard mit `operator.admin`), nie per Chat.
+
+## Was aufgenommen wird
+
+- **Quelle:** `agent_end` liest die Anhänge `__openclaw.media[]` der Nutzernachrichten. Der Host wird nicht verändert.
+- **Typ:** Er wird aus den Magic-Bytes bestimmt, nicht aus `kind` oder `contentType`. Bild (JPEG, PNG, mit ffmpeg auch WebP) und Audio (OGG/Opus, MP3, WAV; FLAC nur, wenn die Tiefenprobe es bestätigt). Video, Dokumente, Sticker und animierte Formate werden nicht erfasst.
+- **Chat-Arten:** Mit `enabled` sind Direktchats an, Gruppen nur über den eigenen Admin-Schalter `capture.chatKinds.group`. Kanäle und nicht bestimmbare Chats werden nie aufgenommen. Die Art kommt aus dem Session-Key.
+- **Nutzerbeweis:** Ohne bewiesenen Nutzer des Zuges entfällt die Aufnahme dieses Mediums still. Sie wird nicht nachgeholt; nur der Abgleichlauf (unten) holt sie später nach.
+- **Pfade:** Nur unter den Medienverzeichnissen des eigenen Agenten (`resolveInside`, `realpath`, keine Symlinks). Die Datei wird im Hook nur per `stat` geprüft; Hashen, Dekodieren und Einbetten laufen im Worker.
+- **Zeitgrenze:** `capture.sinceMs` (bei `mode: on` der Zeitpunkt der Aktivierung) schneidet ältere Medien des vollen Sitzungsverlaufs ab.
+
+## Speicher
+
+| Was | Ort |
+|---|---|
+| Medienzeilen und Vektoren | `{baseDbPath}/_media/<agentId>/` (eigene Tabelle, eigene Identität) |
+| Kopie der Datei | `{baseDbPath}/_media/<agentId>/blobs/<sha256[0:2]>/<sha256>.<ext>` (Verzeichnisse `0700`, Dateien `0600`) |
+| Aufträge | `{baseDbPath}/.media-queue/<agentId>/` |
+
+Der Store wird erst beim ersten Schreiben nach der Admin-Aktivierung angelegt, nie beim Start und nie lesend. Namen mit `_` oder `.` am Anfang überspringen das Text-Inventar; ein 768-d-Store neben den Textstores bricht dort nichts.
+
+Die Kopie ist die Quelle für das Re-Embedding. Bilder werden mit ffmpeg-Schalter auf `blob.imageMaxEdgePx` (1024) verkleinert und als JPEG abgelegt; ohne ffmpeg bleibt das Original (JPEG oder PNG), wenn es unter `maxBlobBytes` liegt, sonst bleibt nur ein Verweis (`blobState: too_large`). Audio wird als Original abgelegt, die WAV für das Einbetten ist ein Wegwerfpuffer. Der Agent liest die Originaldatei nie; sie liegt nicht im Prompt.
+
+Zeilen tragen immer `sessionKey` und `origin`, `scope` ist `agent-private`. Text, der aus dem Medium abgeleitet wurde (Host-Transkript, Bildbeschreibung), steht roh in der Zeile und ist als maschinell markiert (`derivedTextMachine`).
+
+## Inbetriebnahme, Schritt für Schritt
+
+Der Block `mediaSpace` gilt für alle Agenten; die Stores sind je Agent getrennt. `media enable` und `media disable` kennen kein `--agent`. Jede Schreibaktion meldet `restartRequired: true`: der Block wird beim Start der Engine gelesen.
+
+1. **Instanz einrichten** (siehe `docs/local-inference.md`): ein Endpunkt oder der lokale Slot `media`, dazu `uses.mediaEmbedding` auf `auto`, `gpu` oder `local`. Ein externer Endpunkt braucht `media endpoint` und `media ack --kind embedding`.
+2. **Beobachten:** `openclaw plur1bus media enable --mode shadow` setzt `enabled` und `capture.mode: shadow`. Der Aufnahmeschritt zählt nur (Medium vorhanden, Pfad vorhanden, `stat` ok, Zeitstempel lesbar) und legt nichts an. `media status` zeigt die Zähler.
+3. **Zähler auswerten.** Das ist ein Betriebstor, kein Bauteil: `capture.mode: on` lässt sich nur setzen, wenn die Zähler ausgewertet sind (`--shadow-evaluated`) und die Betriebsgrenzen stehen. Passen die Zähler nicht zum erwarteten Ereignisformat, bleibt `on` aus.
+4. **Betriebsgrenzen setzen:** `maxFileBytes`, `maxBlobBytes`, `maxStoreBytes`, je erlaubter Modalität `maxAudioSeconds` bzw. `maxImagePixels`. Die Spezifikation nennt keine Zahlen; der Admin setzt vorläufige Obergrenzen zum Schutz von Platte und CPU.
+5. **Einschalten:** `openclaw plur1bus media enable --mode on --shadow-evaluated --max-file-bytes … --max-blob-bytes … --max-store-bytes … [--max-audio-seconds … --max-image-pixels …]`, danach Gateway-Neustart. `capture.sinceMs` wird dabei auf den Zeitpunkt der Aktivierung gesetzt.
+6. **Optional:** ffmpeg (`media ffmpeg detect|on|off`), Bildbeschreibung (`media describe on --max-per-hour N`), Abgleichlauf (`mediaSpace.reconcile.enabled`), Gruppen (`media enable --chat-kind group`).
+
+Messschwellen (relatives Tor, `minScore`, `maxSlots`, Frist des Arms) bleiben `null`, bis der erste Messlauf vorliegt. Sie sind keine Betriebsgrenzen.
+
+## Config `mediaSpace`
+
+Alle Schlüssel sind optional; unbekannte Schlüssel lehnt der Normalisierer ab. Mit `enabled: false` sind alle Modi, Chat-Arten und Schalter unwirksam.
+
+| Schlüssel | Standard | Bedeutung |
+|---|---|---|
+| `enabled` | `false` | Hauptschalter |
+| `modalities.image`, `modalities.audio` | `false` | erlaubte Modalitäten |
+| `capture.mode` | `off` | `off`, `shadow`, `on` |
+| `capture.sinceMs` | `null` | nur Medien ab diesem Zeitpunkt; bei `on` Pflicht |
+| `capture.chatKinds.direct` / `.group` | `true` / `false` | wirksam erst mit `enabled` |
+| `capture.maxFileBytes`, `maxAudioSeconds`, `maxImagePixels` | `null` | Betriebsgrenzen, Pflicht für `on` |
+| `capture.queueCap`, `capture.maxAttempts` | `200`, `null` | Warteschlange, Wiederholungen |
+| `blob.imageMaxEdgePx` | `1024` | Ziel der Verkleinerung (nur mit ffmpeg) |
+| `blob.maxBlobBytes`, `blob.maxStoreBytes` | `null` | Betriebsgrenzen, Pflicht für `on` |
+| `transcode.ffmpeg`, `transcode.ffmpegPath` | `false`, leer | Admin-Schalter, nur Erkennung |
+| `describe.enabled`, `describe.maxPerHour` | `false`, `null` | Bildbeschreibung; mit `enabled` ist `maxPerHour` Pflicht |
+| `recall.*` | `off` / `null` | in diesem Stand ohne Wirkung (Recall folgt) |
+| `storage.retentionDays` | `null` | unbegrenzt; mit Frist läuft `expiresAt` ab |
+| `storage.archiveRetentionDays` | `30` | Ablauf des Medien-Archivs |
+| `storage.snapshot` | `true` | `false` schließt `_media` und `.media-queue` aus Snapshots aus |
+| `reconcile.enabled` | `false` | Abgleichlauf |
+
+## Worker und Bildbeschreibung
+
+Ein Worker im Plugin (ein `unref()`-Timer, gestartet am `gateway_start`, gestoppt am `gateway_stop`) arbeitet die Aufträge ab. Er läuft nur, wenn `mediaSpace.enabled` gesetzt ist. Er ist kein Cron und kein Eintrag in der Job-Tabelle. Er prüft das Wartungs-Gate, liest die Datei, bestimmt den Typ, bildet sha256, wandelt bei Bedarf, legt die Kopie atomar ab, bettet in der Hintergrundklasse der Instanz ein und schreibt die Zeile. Er läuft nie parallel zu einem Re-Embedding des Medienraums.
+
+Zustände: `blob_missing`, `rejected` (zu groß, zu lang, defekt, falsches Format; `no_decoder` bei WebP oder OGG/Opus ohne ffmpeg) und `instance_unavailable` (zurückgestellt, begrenzt wiederholt). Ein Absturz zwischen Auftrag und Zeile erzeugt keine Dopplung: die Zeilen-Id ergibt sich aus Quell-Nachricht, Index und Hash.
+
+Chat-Befehle (nur Admin, nur in einem Zug eines Menschen; bei jedem Aufruf wird die Berechtigung für zerstörende Befehle geprüft): `/plur1bus media status`, `/plur1bus media run` (ein Durchlauf), `/plur1bus media reconcile <seit-ms> [bis-ms]`.
+
+**Bildbeschreibung** ist eine eigene Option. Ein Hintergrund-Job beschreibt Bilder auf Deutsch über einen Endpunkt mit `description` (GPU-Host zuerst) oder den lokalen Slot `vision`. Der Text ist maschinell und unsicher: Messungen haben gezeigt, dass Wahrzeichen und Eigennamen erfunden werden (das Brandenburger Tor wurde als "Pantheon in Rom" beschrieben). Lokal belegt eine Beschreibung rund 40 Sekunden vier Threads, darum ist `describe.maxPerHour` Pflicht. Die Beschreibung wird nie als Textzeile in den Textraum geschrieben.
+
+## Audio und Bilder: Wandlung mit ffmpeg
+
+LiteRT-LM 0.20.1 lehnt OGG/Opus ab (Telegram-Sprachnachrichten) und ebenso WebP. MP3, WAV und JPEG gehen. Darum gilt:
+
+- Ohne ffmpeg-Schalter werden nur MP3, WAV (FLAC nach Tiefenprobe), JPEG und PNG eingebettet. Sprachnachrichten und WebP werden mit `rejected: no_decoder` abgewiesen; das Host-Transkript liegt trotzdem als Textzeile vor.
+- Mit `transcode.ffmpeg: true`: OGG/Opus nach WAV (16 kHz, mono), WebP nach JPEG, Verkleinerung auf `imageMaxEdgePx`.
+- ffmpeg wird nur erkannt (`ffmpegPath` oder `PATH`), nie heruntergeladen. Aufruf mit fester Argumentliste ohne Shell, `-nostdin`, erzwungenem Eingangsformat aus der Magic-Byte-Bestimmung, `-threads 1`, Zeit-, Größen- und Dauergrenze, niedriger Priorität, eigenem `0700`-Temp-Verzeichnis. stderr wird nie gespeichert oder geloggt.
+- Die Tiefenprobe (`media detect`) prüft mit einer festen, eingebauten OGG/Opus-Probe, ob die Wandlung funktioniert.
+- Kein JS- oder WASM-Decoder.
+
+## Abgleichlauf
+
+`mediaSpace.reconcile.enabled` (Standard aus) trägt Medien aus dem Host-Transcript nach, die keine Zeile haben. Er liest nur und nur den eigenen Agenten, mit ausdrücklichem Zeitfenster (`/plur1bus media reconcile <seit-ms> [bis-ms]`). Er füllt auch die Lücken, die entstehen, wenn der Nutzerbeweis eines Zuges fehlte.
+
+## CLI
+
+`openclaw plur1bus media <verb>`. Lesen (`status`, `queue`) braucht `operator.read` und zeigt nur Zähler, nie Inhalte, Pfade oder Texte. Alles andere braucht `operator.admin`.
+
+| Verb | Wirkung |
+|---|---|
+| `status [--json]` | Zähler, Warteschlange, Zustände, Instanz, ffmpeg, Shadow-Zähler |
+| `queue [--agent] [--json]`, `queue clear`, `retry` | Aufträge ansehen, leeren, Zähler zurücksetzen |
+| `enable [--mode shadow\|on] [--modality] [--chat-kind] [--shadow-evaluated] [Grenzen]`, `disable [--modality] [--chat-kind]` | Block schreiben |
+| `describe on\|off [--max-per-hour]` | Bildbeschreibung |
+| `ffmpeg detect\|on\|off [--path]` | Schalter, Erkennung |
+| `detect`, `canary [--store --modality]` | Probe der Endpunkte, Referenzvektor je Modalität |
+| `endpoint <id> --kind embedding\|description [...]`, `ack`, `revoke` | Medienfelder eines Endpunkts, Egress-Bestätigung |
+| `purge [--agent] [--older-than]` | abgelaufene Zeilen hart löschen |
+| `delete <id> --agent <id> [--with-text] [--list-snapshots]` | eine Zeile hart löschen |
+| `reembed` | liest nur den Bericht, startet nichts (siehe unten) |
+| `bench` | Verweis auf das Messwerkzeug |
+
+Dazu `openclaw plur1bus instance install --slot media|vision` (mit `--wheel-dir`, `--accept-download`, `--mmproj`). Gateway-Methoden: `plur1bus.media.status` (`operator.read`), `plur1bus.media.admin` (`operator.admin`). Das Dashboard hat eine Karte "Medienraum" in der Control-UI (nur mit Admin und `controlUi.writeActions: "all"`); die serverseitig gerenderte Seite zeigt keine Medien-Karte. `media reembed` ist noch nicht an das Re-Embedding angeschlossen; der Lauf selbst geschieht über `plur1bus-reembedding` (`docs/reembedding.md`).
+
+## Datenschutz
+
+- **Gruppen:** Medien Dritter enthalten Gesichter und Stimmen. Gruppen sind standardmäßig aus und nur per Admin-Schalter an. Das Plugin ändert `groups.<id>.ingest` des Hosts nie.
+- **Egress:** Bild- und Audiobytes verlassen den Rechner nur zu einem Endpunkt mit gesonderter Medien-Bestätigung (an den Host-Hash gebunden). Eine Text-Bestätigung gilt nie für Medien, eine Medien-Bestätigung nie für Bildbeschreibungen. Die Medien-Bestätigung deckt auch die Anfragetexte ab, die ein späterer Medien-Arm schickt. An Endpunkte gehen nur Bytes oder Data-URIs, nie Pfade.
+- **Maschinentext:** Transkripte und Beschreibungen sind als maschinell gekennzeichnet und gelten als unsicher.
+- **Snapshots:** `_media` und `.media-queue` sind standardmäßig in Snapshots enthalten. Bis zu fünf Snapshots plus das Original ergeben bis zu sechsfachen Platzbedarf für Blobs und Tabelle; `maxStoreBytes` und die Platzanzeige rechnen damit.
+
+## Löschen und Aufbewahrung
+
+`/forget` auf eine Medien-Id und `media delete` löschen hart, in dieser Reihenfolge, unter Wartungs-Gate, Optimizer-Sperre und pausiertem Worker:
+
+1. Zugriffsprüfung vor jeder Erfolgsmeldung; ein verweigerter Zugriff antwortet wie "nicht gefunden".
+2. Archiv unter `<Archiv>/<Agent>/media/`: Zeilenmetadaten ohne Vektor, abgeleiteter Text, Hashes und eine Kopie der Blob-Datei.
+3. Sicherung der verbleibenden Zeilen als JSONL, dann **Neuschreiben der Medientabelle** ohne die Zeile. Ein reines `delete` mit `optimize` genügt nicht: LanceDB lässt Text und Vektor in der Datendatei stehen, die Löschung steht nur als Löschvektor.
+4. Blob-Datei löschen, leere Verzeichnisse aufräumen.
+5. Versionsbereinigung (`optimize` mit `cleanupOlderThan`) und anschließende **Prüfung** der Datendateien auf Zeilen-Id, abgeleiteten Text und die 3.072 Vektor-Bytes. Ein Fund, eine belegte Sperre oder ein Fehler ergibt `delete_incomplete` ("nicht vollständig gelöscht"), nie Erfolg.
+6. Audit-Eintrag je Zeile im Löschprotokoll.
+
+Die Textzeile derselben Quell-Nachricht (Host-Transkript) bleibt stehen. `media delete` zeigt sie an; `--with-text` vergisst sie zusätzlich. Wird umgekehrt die Textzeile vergessen, geht die Medienzeile mit.
+
+**Snapshots werden nie verändert.** `--list-snapshots` nennt die Snapshots, die das Medium noch halten. Wer es dort ebenfalls loswerden will, muss die Snapshots selbst entfernen.
+
+**Archiv:** Es läuft nach `storage.archiveRetentionDays` (Standard 30 Tage) ab und wird dann mit Audit-Eintrag gelöscht. Das gilt nur bei aktivem Medienraum. **Aufbewahrung:** `storage.retentionDays` (Standard `null`, unbegrenzt) setzt `expiresAt` bei der Aufnahme; abgelaufene Zeilen gehen durch denselben harten Pfad. `media purge` stößt das von Hand an. Das Plugin löscht oder verschiebt nie Host-Dateien.
+
+## Messwerkzeug
+
+`bench/media-bench.mjs` (Verben `validate`, `fetch`, `run`, `report`) misst Recall@k und MRR (Text zu Bild und Audio und zurück), Kosinus-Verteilungen für das relative Tor, Latenz, den Anteil rechtzeitiger Arm-Antworten, den Einfluss auf den Text-Recall samt Zusatztokens, WER und die Qualität der Bildbeschreibung. Es baut Anfragevektor, Suche und Fusion selbst nach und lädt keinen Plugin-Code. Regeln:
+
+- Nur `BENCH_*`-Schlüssel aus `.env.bench`, nie Gateway-Schlüssel, nie `openclaw infer model run --agent <produktiver Agent>`.
+- Wegwerf-Store unter `db-media/`; Medien gehen nur an `--media-endpoint`. Das Rerank-Modell wird mit `--rerank-model` ausdrücklich benannt.
+- Der deutsche Korpus liegt nicht im Git, nur sein Manifest (`bench/data/media/manifest.json`: URL, Lizenz, sha256, Gold). Der Download ist eine einmalige Admin-Aktion (`fetch --yes-download`).
+- Der Messlauf braucht keine Aktivierung im Plugin.
+
+Die Messschwellen setzt der Admin erst nach dem ersten Lauf. Ein Recall-Modus `on` wird erst nach bestandener Messung freigegeben.
+
+## Grenzen
+
+- Kein Video, kein Recall-Arm in diesem Stand, kein `/share` für Medienzeilen.
+- Kein Medienpfad im `memory_recall`, im Warm-Recall, im Dreaming, im Skill-Mining, in der Konsolidierung oder in der Promotion.
+- Reihenfolge der Stufen und weitere Einzelheiten zum Inferenz-Teil: `docs/local-inference.md`, Sicherheit: `docs/security-local-inference.md`, Re-Embedding: `docs/reembedding.md`.

@@ -1,0 +1,58 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { DEPLOY_FILES } from "../scripts/lib/deploy-integrity.mjs";
+import { EMBEDDING_MODELS, VISION_MODELS, LITERT_MODELS } from "../lib/local-inference/artifacts.js";
+import { LITERT_LOCK_SHA256, LITERT_LOCK_FILE } from "../lib/local-inference/litert-install.js";
+
+const root = new URL("../", import.meta.url);
+const read = name => readFileSync(new URL(name, root), "utf8");
+
+test("the security page names every media catalog entry with commit and sha256, and the lock hash", () => {
+  const text = read("docs/security-local-inference.md");
+  for (const model of [...Object.values(EMBEDDING_MODELS), ...Object.values(VISION_MODELS), ...Object.values(LITERT_MODELS)]) {
+    assert.ok(text.includes(model.sha256), `${model.id} sha256`);
+    assert.ok(text.includes(model.revision), `${model.id} commit`);
+    assert.ok(text.includes(String(model.size)), `${model.id} size`);
+  }
+  assert.ok(text.includes(LITERT_LOCK_SHA256));
+  assert.equal(createHash("sha256").update(readFileSync(LITERT_LOCK_FILE)).digest("hex"), LITERT_LOCK_SHA256);
+  assert.match(text, /Für Embedding-Modelle ist nichts festgelegt/);
+});
+
+test("the docs no longer call media embedding locked and no longer claim 0.0.0.0 for LiteRT", () => {
+  const text = read("docs/local-inference.md");
+  assert.doesNotMatch(text, /gesperrt/);
+  assert.doesNotMatch(text, /0\.0\.0\.0/);
+  assert.match(text, /127\.0\.0\.1/);
+  assert.match(text, /`media`/);
+  assert.match(text, /`vision`/);
+  assert.match(text, /--require-hashes --only-binary :all:/);
+});
+
+test("media-space.md covers the switches, the order of commissioning and deletion", () => {
+  const text = read("docs/media-space.md");
+  for (const needle of ["mediaSpace", "capture.mode", "shadow", "--shadow-evaluated", "maxStoreBytes", "delete_incomplete", "storage.archiveRetentionDays",
+    "no_decoder", "BENCH_", "docs/security-local-inference.md", "Snapshots werden nie verändert"]) assert.ok(text.includes(needle), needle);
+  assert.match(read("docs/reembedding.md"), /## Medienraum/);
+  assert.match(read("AGENTS.md"), /## Media space \(7\.27\.0\)/);
+});
+
+test("the media docs are shipped and tracked", () => {
+  assert.ok(JSON.parse(read("package.json")).files.includes("docs/media-space.md"));
+  assert.match(read(".gitignore"), /^!docs\/media-space\.md$/m);
+  assert.ok(existsSync(new URL("docs/media-space.md", root)));
+});
+
+test("every runtime file the media packages added is in DEPLOY_FILES and exists", () => {
+  const added = execFileSync("git", ["diff", "--name-status", "0ffa0d42", "HEAD"], { cwd: root, encoding: "utf8" })
+    .split("\n").filter(line => line.startsWith("A\t")).map(line => line.slice(2))
+    .filter(file => /^(lib|engine|adapter)\//.test(file) && !file.endsWith(".md"));
+  assert.ok(added.length > 20);
+  for (const file of added) {
+    assert.ok(existsSync(new URL(file, root)), file);
+    assert.ok(DEPLOY_FILES.includes(file), `${file} missing in DEPLOY_FILES`);
+  }
+});
