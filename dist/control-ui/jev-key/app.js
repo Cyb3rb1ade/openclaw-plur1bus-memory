@@ -601,7 +601,8 @@ export function mountPlur1busApp(container, initialContext = {}) {
   // The card asks for the instance only while the status carries `localInference`: without the block no extra request goes out.
   async function loadInstance() {
     if (disposed) return;
-    if (!state.snapshot?.status?.localInference || typeof host?.request !== "function") {
+    // Admins without a block also read the (local, read-only) status once, so the empty card can offer the add form and the catalog.
+    if ((!state.snapshot?.status?.localInference && !computeWriteGates().canAdminAll) || typeof host?.request !== "function") {
       state.instance = null;
       return;
     }

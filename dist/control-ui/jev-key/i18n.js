@@ -654,6 +654,8 @@ const MESSAGES = Object.freeze({
     // 7.27.0: card "Local instance".
     instTitle: "Local instance",
     instDesc: "Shared inference instance for decisions and the embedding target: external GPU hosts by priority, plus an optional local fallback. Every endpoint needs your confirmation that memory texts go to its host.",
+    instEmptyHint: "No instance set up yet. Nothing runs and nothing is downloaded until you add an endpoint or start a download here.",
+    instAckOwnStep: "Confirming that memory texts go to the host is a separate step: after adding, use \"Confirm egress\" in the endpoint row.",
     instLoading: "Loading the instance status…",
     instUnavailable: "The instance status is not available right now.",
     instInvalid: "The localInference configuration is invalid; nothing runs. Fix it in openclaw.json.",
@@ -1383,6 +1385,8 @@ const MESSAGES = Object.freeze({
     // 7.27.0: Karte "Lokale Instanz".
     instTitle: "Lokale Instanz",
     instDesc: "Gemeinsame Inferenz-Instanz für Entscheidungen und das Embedding-Ziel: externe GPU-Hosts nach Priorität, dazu ein optionaler lokaler Rückfall. Jeder Endpunkt braucht deine Bestätigung, dass Erinnerungstexte an seinen Host gehen.",
+    instEmptyHint: "Noch keine Instanz eingerichtet. Es läuft nichts und es wird nichts heruntergeladen, bis du hier einen Endpunkt hinzufügst oder einen Download startest.",
+    instAckOwnStep: "Die Bestätigung, dass Erinnerungstexte an den Host gehen, ist ein eigener Schritt: nach dem Hinzufügen im Endpunkt „Weitergabe bestätigen“ wählen.",
     instLoading: "Lade den Instanz-Status…",
     instUnavailable: "Der Instanz-Status ist gerade nicht abrufbar.",
     instInvalid: "Die Konfiguration localInference ist ungültig; nichts läuft. Korrigiere sie in openclaw.json.",

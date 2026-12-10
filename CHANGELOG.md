@@ -7,6 +7,11 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+
+### Hinzugefügt
+
+- **Lokale Instanz, erster Endpunkt in der Oberfläche:** Die Karte "Lokale Instanz" erscheint für Admins (`controlUi.writeActions: "all"` und `operator.admin`) jetzt auch ohne `localInference`-Block, leer und mit dem Formular "Endpunkt hinzufügen" (Adresse, Name, Priorität, Schlüssel-Env); die Bestätigung des Datenabflusses ist dort ein eigener Schritt nach dem Hinzufügen. Hat der Katalog Einträge, bietet die Karte "Herunterladen" für den lokalen Chat-Slot. Es gelten die vorhandenen `instance.*`-Admin-Aktionen; ohne Admin bleibt alles unsichtbar, `/plur1bus state` bleibt ohne Config unverändert. Die Karte liest nur den Status der Instanz (kein Netzwerkzugriff, keine Probe, kein Start, kein Download), bis du etwas auslöst.
+
 ### Behoben
 
 - **Re-Embedding, Umschalten mit Delta-Nachzug:** `switch` lehnte ab (`reembedding_source_changed`), sobald seit der Validierung irgendetwas in die Quelltabellen geschrieben worden war; im laufenden Chatbetrieb konvergierte das kaum. Das Umschalten zieht die Schreibvorgänge jetzt unter dem ohnehin gehaltenen Gate nach (Delta-Logik, Identitäts-, Dimensions- und Rücklesekontrolle wie im Freeze, danach Zeilenzahlprüfung), begrenzt durch `freezeMaxMs`. Reicht die Zeit nicht, bleibt die Migration `ready_to_switch` und `switch` endet mit dem wiederholbaren Code `reembedding_catchup_timeout` (bei zu großem Delta `reembedding_catchup_too_large`). Chat-Ruhe ist für das Umschalten nur noch empfohlen. Ohne Re-Embedding ändert sich nichts.

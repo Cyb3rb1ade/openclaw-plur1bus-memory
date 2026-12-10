@@ -243,11 +243,88 @@ async function mountCard({ withBlock = true, canAdmin = true, lang = "en", reply
 }
 const byText = (container, text) => container.querySelectorAll("button").find(button => button.textContent === text);
 
-test("SPA: no card and no instance request without a localInference block", async () => {
-  const { container, mock, handle } = await mountCard({ withBlock: false });
+const DORMANT = {
+  configured: false, valid: true, writable: true,
+  slots: {
+    chat: { run: false, model: "d1-2b", files: { state: "missing" }, process: { state: "not-installed", errorCode: null } },
+    embedding: { run: false, profile: null, files: { state: "missing" }, process: { state: "not-installed", errorCode: null } },
+  },
+  models: [{ id: "d1-2b", label: "D1", size: 1_500_000_000, license: "LFM", requiresLicense: false, state: "missing" }],
+  instance: { configured: false, uses: {}, chosen: {}, endpoints: [], local: [], profiles: [] },
+};
+
+test("SPA: without a localInference block and without operator.admin there is no card and no instance request", async () => {
+  const { container, mock, handle } = await mountCard({ withBlock: false, canAdmin: false });
   try {
     assert.equal(container.querySelector('[data-instance-card="true"]'), null);
     assert.equal(mock.rpcCalls.filter(call => call.method === INSTANCE_STATUS_METHOD).length, 0);
+  } finally { handle.dispose(); }
+});
+
+test("SPA: an admin without a block sees an empty card with the add form, the egress step apart and the local install", async () => {
+  const { container, mock, handle } = await mountCard({ withBlock: false, reply: DORMANT });
+  try {
+    const card = container.querySelector('[data-instance-card="true"]');
+    assert.ok(card, "empty card for admins");
+    assert.ok(card.querySelector('[data-instance-empty="true"]'));
+    assert.ok(card.querySelector('[data-instance-add="true"]'));
+    assert.equal(card.querySelector('[data-instance-egress="true"]'), null, "no confirmation ticked along with the add");
+    assert.ok(card.querySelector('[data-instance-ack-step="true"]'));
+    assert.equal(card.querySelector('[data-instance-uses="true"]'), null);
+    assert.ok(byText(container, "Download"), "the catalog offers the local slot");
+    assert.equal(mock.rpcCalls.some(entry => entry.params?.action?.startsWith("instance.")), false, "rendering triggers no action");
+    for (const [name, value] of [["id", "gpu1"], ["baseUrl", "https://gpu1.example.com:9000/v1"], ["apiKeyEnv", "GPU1_KEY"], ["priority", "10"], ["label", "Erster"]]) {
+      const field = container.querySelector(`[data-instance-field="${name}"]`);
+      field.value = value;
+      field.dispatchEvent({ type: "input" });
+    }
+    byText(container, "Add and probe").click();
+    await flushMicrotasks();
+    const call = mock.rpcCalls.find(entry => entry.params?.action === "instance.add");
+    assert.deepEqual(call.params.payload, { id: "gpu1", baseUrl: "https://gpu1.example.com:9000/v1", label: "Erster", apiKeyEnv: "GPU1_KEY", priority: "10" });
+    byText(container, "Download").click();
+    await flushMicrotasks();
+    assert.deepEqual(mock.rpcCalls.find(entry => entry.params?.action === "instance.install").params.payload, { slot: "chat", model: "d1-2b" });
+  } finally { handle.dispose(); }
+});
+
+test("SPA: after the first endpoint is added the full card follows from the instance status", async () => {
+  let configured = false;
+  const { container, handle } = await mountCard({ withBlock: false, reply: () => (configured ? SNAPSHOT : DORMANT) });
+  try {
+    assert.ok(container.querySelector('[data-instance-empty="true"]'));
+    configured = true;
+    const field = name => container.querySelector(`[data-instance-field="${name}"]`);
+    for (const [name, value] of [["id", "gpu1"], ["baseUrl", "https://gpu1.example.com"]]) { field(name).value = value; field(name).dispatchEvent({ type: "input" }); }
+    byText(container, "Add and probe").click();
+    await flushMicrotasks();
+    assert.equal(container.querySelector('[data-instance-empty="true"]'), null);
+    assert.ok(container.querySelector('[data-instance-uses="true"]'));
+    assert.ok(container.querySelector('[data-instance-egress="true"]'));
+  } finally { handle.dispose(); }
+});
+
+test("SPA: rendering the empty card makes no fetch, no probe and no instance action", async () => {
+  const realFetch = globalThis.fetch;
+  let fetches = 0;
+  globalThis.fetch = () => { fetches += 1; throw new Error("no network from the card"); };
+  let mounted;
+  try {
+    mounted = await mountCard({ withBlock: false, reply: DORMANT });
+    await flushMicrotasks();
+    assert.equal(fetches, 0);
+    assert.deepEqual(mounted.mock.rpcCalls.filter(entry => entry.params?.action).map(entry => entry.params.action), []);
+    assert.equal(mounted.mock.rpcCalls.filter(entry => entry.method === INSTANCE_STATUS_METHOD).length >= 1, true, "only the read-only status is asked");
+  } finally { globalThis.fetch = realFetch; mounted?.handle.dispose(); }
+});
+
+test("SPA: the empty card is German with the German locale", async () => {
+  const { container, handle } = await mountCard({ withBlock: false, reply: DORMANT, lang: "de" });
+  try {
+    const text = container.querySelector('[data-instance-card="true"]').textContent;
+    assert.match(text, /Lokale Instanz/);
+    assert.match(text, /Noch keine Instanz eingerichtet/);
+    assert.match(text, /eigener Schritt/);
   } finally { handle.dispose(); }
 });
 

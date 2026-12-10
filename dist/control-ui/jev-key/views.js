@@ -2912,8 +2912,12 @@ export function instanceAddPayload(draft) {
 
 export function renderInstanceCard(doc, ctx) {
   const { status, state, setState, t, lang, canAdminAll, busyKeys, runAction, confirmAction } = ctx;
-  if (!status?.localInference || typeof status.localInference !== "object") return null;
+  const blockInStatus = Boolean(status?.localInference) && typeof status.localInference === "object";
+  // 7.27.0 (F6): without a localInference block the card exists for admins only (empty state with the add form), so the
+  // first endpoint can be set up in the GUI. Everyone else sees nothing, as before.
+  if (!blockInStatus && canAdminAll !== true) return null;
   const raw = state.instance?.data || null;
+  const configured = blockInStatus || raw?.configured === true;
   const head = el(doc, "div", { className: "pb-panel-head" },
     el(doc, "div", null,
       el(doc, "h2", { className: "pb-panel-title", text: t("instTitle") }),
@@ -2923,6 +2927,7 @@ export function renderInstanceCard(doc, ctx) {
   if (!raw) {
     return root(el(doc, "div", { className: "pb-empty", text: state.instance?.error ? t("instUnavailable") : t("instLoading") }));
   }
+  const emptyState = !configured;
   const inst = raw.instance || {};
   const uses = inst.uses || {};
   const endpoints = Array.isArray(inst.endpoints) ? inst.endpoints : [];
@@ -3020,7 +3025,7 @@ export function renderInstanceCard(doc, ctx) {
       type: extra.type || "text", className: "pb-input", value: draft[key] ?? "", placeholder: extra.placeholder || null, "aria-label": t(labelKey),
       disabled: !canAdminAll || busyAny, "data-instance-field": key, onInput: (event) => patch({ [key]: event.target.value }, true),
     }));
-  const addPayload = instanceAddPayload(draft);
+  const addPayload = instanceAddPayload(emptyState ? { ...draft, acknowledge: false } : draft);
   const addForm = canAdminAll ? el(doc, "article", { className: "pb-card", "data-instance-add": "true" },
     el(doc, "h3", { className: "pb-card-title", text: t("instAddTitle") }),
     textField("id", "instFieldId", { placeholder: "gpu1" }),
@@ -3045,16 +3050,19 @@ export function renderInstanceCard(doc, ctx) {
     draft.embeddingProfile ? textField("modelSha256", "instFieldSha") : null,
     textField("timeoutMs", "instFieldTimeout"),
     el(doc, "div", { className: "pb-muted pb-text-sm", text: t("instKeyHint") }),
-    el(doc, "label", { className: "pb-checkbox-label", "data-instance-egress": "true" },
-      el(doc, "input", { type: "checkbox", checked: draft.acknowledge === true, disabled: busyAny, onChange: (event) => patch({ acknowledge: event.target.checked }) }),
-      host ? t("instAckLabel", { host }) : t("instAckNoHost")),
+    // Empty state: the confirmation is its own step after adding (button in the endpoint row), never ticked along.
+    emptyState
+      ? el(doc, "div", { className: "pb-muted pb-text-sm", "data-instance-ack-step": "true", text: t("instAckOwnStep") })
+      : el(doc, "label", { className: "pb-checkbox-label", "data-instance-egress": "true" },
+          el(doc, "input", { type: "checkbox", checked: draft.acknowledge === true, disabled: busyAny, onChange: (event) => patch({ acknowledge: event.target.checked }) }),
+          host ? t("instAckLabel", { host }) : t("instAckNoHost")),
     draft.showErrors === true && !addPayload ? el(doc, "div", { className: "pb-banner is-warn", "data-instance-incomplete": "true", text: t("instAddIncomplete") }) : null,
     el(doc, "div", { className: "pb-row" },
       el(doc, "button", {
         type: "button", className: "pb-btn pb-btn-primary", disabled: busyAny, text: t("instAddBtn"),
         // The text fields update the draft without a re-render, so the payload is built from the draft at click time.
         onClick: async () => {
-          const payload = instanceAddPayload(state.instDraft);
+          const payload = instanceAddPayload(emptyState ? { ...(state.instDraft || {}), acknowledge: false } : state.instDraft);
           if (!payload) return setState({ instDraft: { ...(state.instDraft || {}), showErrors: true } });
           const res = await act("add", "instance.add", payload);
           if (res?.ok === true) setState({ instDraft: {} });
@@ -3129,6 +3137,16 @@ export function renderInstanceCard(doc, ctx) {
     return { id: entry.label || entry.id, inflight: Number(queue.inflight) || 0, waiting };
   }).filter((entry) => entry.inflight > 0 || entry.waiting > 0);
 
+  if (emptyState) {
+    const hasCatalog = Array.isArray(raw.models) && raw.models.length > 0;
+    return root(
+      el(doc, "div", { className: "pb-empty", "data-instance-empty": "true", text: t("instEmptyHint") }),
+      addForm,
+      hasCatalog ? el(doc, "h3", { className: "pb-card-title", text: t("instLocalTitle") }) : null,
+      hasCatalog ? el(doc, "p", { className: "pb-panel-desc", text: t("instLocalDesc") }) : null,
+      hasCatalog ? slotTable : null,
+    );
+  }
   return root(
     raw.valid === false ? el(doc, "div", { className: "pb-banner is-danger", text: t("instInvalid") }) : null,
     el(doc, "h3", { className: "pb-card-title", text: t("instUsesTitle") }), usesTable,
