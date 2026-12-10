@@ -133,7 +133,7 @@ test("schema: every new key is declared, with enums opened and defaults off", ()
   const endpoint = schema.endpoints.items.properties;
   assert.deepEqual(Object.keys(endpoint.mediaEmbedding.properties).sort(), ["acknowledgeMediaEgress", "acknowledgedMediaHostHash", "enabled", "modalities", "model", "profile"]);
   assert.deepEqual(Object.keys(endpoint.description.properties).sort(), ["acknowledgeDescriptionEgress", "acknowledgedDescriptionHostHash", "enabled", "model"]);
-  assert.deepEqual(Object.keys(schema.embeddingProfiles.items.properties.media.properties).sort(), ["modalities", "preprocessing"]);
+  assert.deepEqual(Object.keys(schema.embeddingProfiles.items.properties.media.properties).sort(), ["canary", "modalities", "preprocessing"]);
   assert.deepEqual(Object.keys(schema.embeddingProfiles.items.properties.media.properties.preprocessing.properties).sort(),
     ["audioChannels", "audioFormat", "audioSampleRate", "imageFormat", "imageMaxEdgePx"]);
   assert.deepEqual(Object.keys(schema.local.properties.slots.properties).sort(), ["chat", "embedding", "media", "vision"]);

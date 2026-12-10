@@ -1409,6 +1409,53 @@
                           "maximum": 2
                         }
                       }
+                    },
+                    "canary": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "description": "Per-modality reference check of the media vector space (7.27.0). Without a passed canary the media space does not move from one endpoint to another.",
+                      "properties": {
+                        "image": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {
+                            "vector": {
+                              "type": "array",
+                              "maxItems": 16384,
+                              "items": {
+                                "type": "number"
+                              },
+                              "description": "Reference vector of the fixed image probe constant; exactly `dimensions` values. Stored by the administrator's setup action."
+                            },
+                            "minCosine": {
+                              "type": "number",
+                              "exclusiveMinimum": 0,
+                              "maximum": 1,
+                              "description": "Tolerance of the image canary. Empty until measured: with no tolerance the canary cannot pass, so the media space never moves to another endpoint."
+                            }
+                          }
+                        },
+                        "audio": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {
+                            "vector": {
+                              "type": "array",
+                              "maxItems": 16384,
+                              "items": {
+                                "type": "number"
+                              },
+                              "description": "Reference vector of the fixed audio probe constant; exactly `dimensions` values. Stored by the administrator's setup action."
+                            },
+                            "minCosine": {
+                              "type": "number",
+                              "exclusiveMinimum": 0,
+                              "maximum": 1,
+                              "description": "Tolerance of the audio canary. Empty until measured: with no tolerance the canary cannot pass, so the media space never moves to another endpoint."
+                            }
+                          }
+                        }
+                      }
                     }
                   }
                 }
