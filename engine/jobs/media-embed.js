@@ -1,0 +1,542 @@
+/**
+ * engine/jobs/media-embed.js: the media worker (spec v2 5.4, 8.2 package B1-7).
+ *
+ * Step 2 of the media capture: it reads the jobs the `agent_end` hook left in `<baseDbPath>/.media-queue/<agentId>/`, checks the file
+ * again, finds the real type by magic bytes, hashes, prepares (ffmpeg only behind the admin switch), copies the blob, embeds in the
+ * background class of the shared instance and writes the row. After an image row it records a describe todo when the optional
+ * description is on (`engine/jobs/media-describe.js`).
+ *
+ * Not an entry of `JOB_TABLE` (V2-14): `/plur1bus media run` and the timer of `adapter/openclaw/register-media-worker.js` call it.
+ *
+ * Outcomes of a job (never mixed up, because a dropped job keeps its seen marker and the medium is lost):
+ *   - done: row written, or the row exists already (`duplicate`).
+ *   - rejected (terminal, job removed): wrong or unknown type, no decoder, over a limit, path outside the roots, store full.
+ *   - deferred (no attempt counted, the pass for this agent stops and backs off): instance unavailable, busy, timeout, maintenance gate
+ *     closed, no media identity yet.
+ *   - counted failure (bounded by `capture.maxAttempts`, default 3, with a delay): `blob_missing`, a bad answer of the endpoint.
+ * The worker runs only while `capture.mode` is `on`: the blob limits are required then (spec 3.3) and a job is never taken in `shadow`.
+ *
+ * Loaded only behind `mediaSpace.enabled` (dynamic `import()` by `adapter/openclaw/register-media-worker.js` and the `media` command).
+ */
+
+import { createHash } from "node:crypto";
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { allowedInboundRoots, checkInboundPath } from "../capture/media-intake.js";
+import { normalizeMediaSpaceConfig } from "../../lib/media/config.js";
+import { sha256Hex } from "../../lib/media/blob-store.js";
+import { MEDIA_QUEUE_DIR, listMediaJobs, countMediaJobs, pruneMediaSeen, recordMediaJobAttempt, removeMediaJob } from "../../lib/media/queue.js";
+import { sniffMediaType } from "../../lib/media/sniff.js";
+import { prepareAudio, prepareImage } from "../../lib/media/transcode.js";
+import { classifySensitivityByRules } from "../../lib/sensitivity.js";
+import { chatContextFromSessionKey } from "../../lib/recall-context.js";
+import { safeDebug, safeWarn } from "../../lib/safe-logging.js";
+import { resolveInside, safeAgentId } from "../../lib/sql-safety.js";
+import { mediaRowId } from "../store/media-db.js";
+import { countDescribeTodos, describedInLastHour, enqueueDescribeTodo, runDescribePass } from "./media-describe.js";
+
+/** Jobs one pass takes per agent. */
+export const MEDIA_JOBS_PER_PASS = 5;
+/** Time one pass may use before it stops taking new jobs. */
+export const MEDIA_PASS_BUDGET_MS = 120_000;
+/** Delay before a job with a counted failure is tried again (in memory; a restart tries at once). */
+export const MEDIA_RETRY_DELAY_MS = 5 * 60_000;
+/** First and largest wait of an agent after a deferral. */
+export const MEDIA_BACKOFF_MS = Object.freeze({ min: 30_000, max: 10 * 60_000 });
+/** Time between two housekeeping runs of one agent (retention, archive expiry, orphan blobs, old seen markers). */
+export const MEDIA_HOUSEKEEPING_MS = 6 * 3_600_000;
+/** Interval of the worker timer without and with waiting work. */
+export const MEDIA_TICK_MS = Object.freeze({ idle: 60_000, busy: 3_000, first: 10_000 });
+
+const DEFERRED_CODES = new Set(["no-runtime", "no-candidate", "busy", "timeout", "transport", "aborted", "shutdown", "credential-rejected",
+  "no-credential", "capability-missing", "url-policy", "unavailable"]);
+const TERMINAL_CODES = new Set(["unsupported-format", "too-large", "invalid-input"]);
+
+/**
+ * Classify the failure code of the embedding provider.
+ * @param {string} code Closed code of the instance runtime or the provider.
+ * @returns {"deferred"|"rejected"|"counted"}
+ */
+export function classifyEmbedFailure(code) {
+  if (DEFERRED_CODES.has(code) || /^http-5\d\d$/.test(code)) return "deferred";
+  if (TERMINAL_CODES.has(code)) return "rejected";
+  return "counted";
+}
+
+/** Counter name part of a reason or code: lower snake case (`no-candidate` becomes `no_candidate`). */
+const part = (value) => String(value).toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+
+function bump(counters, name, by = 1) {
+  counters[name] = (counters[name] ?? 0) + by;
+}
+
+/** Read a file with `O_NOFOLLOW` and refuse more than `maxBytes`. */
+function readBounded(path, maxBytes) {
+  const noFollow = typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
+  const fd = openSync(path, constants.O_RDONLY | noFollow);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) return { error: "not_file" };
+    if (maxBytes !== null && st.size > maxBytes) return { error: "too_large" };
+    const buffer = Buffer.allocUnsafe(st.size);
+    let offset = 0;
+    while (offset < st.size) {
+      const read = readSync(fd, buffer, offset, st.size - offset, offset);
+      if (read === 0) break;
+      offset += read;
+    }
+    return { buffer: offset === st.size ? buffer : buffer.subarray(0, offset) };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function audioFormatOf(ext) {
+  return ext === "mp3" || ext === "flac" ? ext : "wav";
+}
+
+/**
+ * Create the media worker of one gateway generation.
+ * @param {object} deps
+ * @param {() => unknown} deps.getConfig Raw `mediaSpace` block (read on every pass, so a config change applies).
+ * @param {() => Promise<object>} deps.getSpace Media space of the engine (`lib/media/space.js`).
+ * @param {() => object|null} deps.getEmbedder Media embedding provider (`lib/providers/embedding-media-inference.js`), or null.
+ * @param {() => object|null} [deps.getRuntime] Instance runtime for the image description.
+ * @param {() => Promise<object|null>|object|null} [deps.getLifecycle] Media lifecycle (`lib/media/delete.js`) for the housekeeping.
+ * @param {string} deps.baseDbPath
+ * @param {string} [deps.stateDir] Host state directory (its `media/inbound` is an allowed root).
+ * @param {() => string} [deps.archiveDir] Archive root of the housekeeping.
+ * @param {(operation: string) => void} [deps.gate] Maintenance gate (throws `migration_switching` while a re-embedding holds it).
+ * @param {() => boolean} [deps.allowFlac] Whether the depth probe confirmed FLAC.
+ * @param {Function} [deps.execFile] Injected ffmpeg runner (tests).
+ * @param {object} [deps.ffmpegOptions] Extra options for the preparation (tests: `wrappers`, `tempRoot`, `platform`).
+ * @param {object|null} [deps.logger]
+ * @param {() => number} [deps.now]
+ * @param {typeof setTimeout} [deps.setTimer]
+ * @param {typeof clearTimeout} [deps.clearTimer]
+ * @param {(sessionKey: string) => string} [deps.provePrincipal] Proved user of an old session for the reconcile run (default none).
+ * @param {Function} [deps.readTranscriptEvents] Reader of the reconcile run (tests).
+ * @returns {{runOnce: Function, start: Function, stop: Function, withPaused: Function, status: Function, rebind: Function, counters: Function, reconcile: Function}}
+ */
+export function createMediaWorker(initial) {
+  let deps = { ...initial };
+  const counters = {};
+  const notBefore = new Map();
+  const backoff = new Map();
+  const paused = new Map();
+  const lastHousekeeping = new Map();
+  let inflight = null;
+  let timer = null;
+  let started = false;
+  let stopped = false;
+  let abort = new AbortController();
+  let lastRun = null;
+
+  const now = () => (typeof deps.now === "function" ? deps.now() : Date.now());
+  const setTimer = (...args) => (deps.setTimer ?? setTimeout)(...args);
+  const clearTimer = (handle) => (deps.clearTimer ?? clearTimeout)(handle);
+
+  function config() {
+    return normalizeMediaSpaceConfig(deps.getConfig());
+  }
+
+  function agentIds() {
+    const root = join(deps.baseDbPath, MEDIA_QUEUE_DIR);
+    if (!existsSync(root)) return [];
+    const ids = [];
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+      try {
+        ids.push(safeAgentId(entry.name));
+      } catch (error) {
+        safeDebug(deps.logger, "media-worker.agent-dir", error);
+      }
+    }
+    return ids;
+  }
+
+  function accountDirOf(job) {
+    const chat = chatContextFromSessionKey(job.sessionKey);
+    const [provider, account] = String(chat.chatKey ?? "").split(":");
+    return chat.kind === "direct" && provider === "telegram" && account ? `tg-${account}` : "";
+  }
+
+  /** Remember the workspace of an agent next to its queue, so the housekeeping can audit after a restart. */
+  function rememberWorkspace(agentId, workspaceDir) {
+    if (typeof workspaceDir !== "string" || !workspaceDir) return;
+    try {
+      const dir = resolveInside(join(deps.baseDbPath, MEDIA_QUEUE_DIR), agentId);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const file = join(dir, "workspace.json");
+      let known = "";
+      try { known = JSON.parse(readFileSync(file, "utf8"))?.workspaceDir ?? ""; } catch (error) { if (error?.code !== "ENOENT") safeDebug(deps.logger, "media-worker.workspace", error); }
+      if (known !== workspaceDir) writeFileSync(file, JSON.stringify({ workspaceDir }), { mode: 0o600 });
+    } catch (error) {
+      safeWarn(deps.logger, "media-worker.workspace", error, { agentId });
+    }
+  }
+
+  function knownWorkspace(agentId) {
+    try {
+      return JSON.parse(readFileSync(join(deps.baseDbPath, MEDIA_QUEUE_DIR, safeAgentId(agentId), "workspace.json"), "utf8"))?.workspaceDir ?? "";
+    } catch (error) {
+      if (error?.code !== "ENOENT") safeDebug(deps.logger, "media-worker.workspace-read", error);
+      return "";
+    }
+  }
+
+  function terminal(agentId, job, reason) {
+    removeMediaJob(deps.baseDbPath, agentId, job.id);
+    notBefore.delete(job.id);
+    bump(counters, "rejected");
+    bump(counters, `rejected_${part(reason)}`);
+    return { state: "rejected", reason };
+  }
+
+  function countedFailure(agentId, job, reason, cfg) {
+    const attempt = recordMediaJobAttempt(deps.baseDbPath, agentId, job.id, { maxAttempts: cfg.capture.maxAttempts ?? 3, reason });
+    bump(counters, reason === "blob_missing" ? "blobMissing" : "failed");
+    if (!attempt || attempt.dropped) {
+      notBefore.delete(job.id);
+      bump(counters, "dropped");
+      bump(counters, `dropped_${part(reason)}`);
+      return { state: "dropped", reason };
+    }
+    notBefore.set(job.id, now() + MEDIA_RETRY_DELAY_MS);
+    return { state: "retry", reason };
+  }
+
+  function deferred(reason) {
+    bump(counters, "deferred");
+    bump(counters, `deferred_${part(reason)}`);
+    return { state: "deferred", reason };
+  }
+
+  /** Resolve and read the file of a job again; every check of the hook is repeated. */
+  function readJobFile(job, cfg) {
+    const accountDir = accountDirOf(job);
+    const roots = allowedInboundRoots({ workspaceDirs: [job.workspaceDir], stateDir: deps.stateDir ?? "", accountDir });
+    let target = "";
+    if (job.ref?.type === "path" && typeof job.ref.path === "string") {
+      target = job.ref.path;
+    } else if (job.ref?.type === "hostRef" && typeof job.ref.ref === "string") {
+      const id = /^media:\/\/inbound\/([A-Za-z0-9][A-Za-z0-9._-]{0,199})$/.exec(job.ref.ref)?.[1];
+      // Only the agent's own Telegram account, never a search over accounts (Patch #29 would find foreign files).
+      if (!id || !accountDir || job.ref.accountDir !== accountDir || !deps.stateDir) return { reject: "foreign_account" };
+      target = join(deps.stateDir, "media", "inbound", accountDir, id);
+    } else {
+      return { reject: "bad_ref" };
+    }
+    return { roots, target };
+  }
+
+  async function processJob(agentId, job, cfg, signal) {
+    if (!job || typeof job !== "object" || job.agentId !== agentId || !["image", "audio"].includes(job.kind)) return terminal(agentId, { id: job?.id }, "bad_job");
+    if (!cfg.modalities[job.kind]) return terminal(agentId, job, "modality_off");
+    rememberWorkspace(agentId, job.workspaceDir);
+    const located = readJobFile(job, cfg);
+    if (located.reject) return terminal(agentId, job, located.reject);
+    const checked = await checkInboundPath(located.target, located.roots);
+    if (!checked.ok) return checked.reason === "missing" ? countedFailure(agentId, job, "blob_missing", cfg) : terminal(agentId, job, `path_${checked.reason}`);
+    const maxFileBytes = cfg.capture.maxFileBytes;
+    if (maxFileBytes !== null && checked.size > maxFileBytes) return terminal(agentId, job, "too_large");
+    let read;
+    try {
+      read = readBounded(checked.path, maxFileBytes);
+    } catch (error) {
+      if (error?.code === "ENOENT") return countedFailure(agentId, job, "blob_missing", cfg);
+      if (error?.code === "ELOOP") return terminal(agentId, job, "path_symlink");
+      safeWarn(deps.logger, "media-worker.read", error, { agentId });
+      return countedFailure(agentId, job, "read", cfg);
+    }
+    if (read.error) return terminal(agentId, job, read.error);
+    const original = read.buffer;
+
+    // The sniffed type decides, never the kind of the host or a file name.
+    const sniffed = sniffMediaType(original);
+    if (!sniffed || sniffed.kind !== job.kind) return terminal(agentId, job, sniffed && sniffed.kind === "container" ? "format" : "type_mismatch");
+    if (!cfg.modalities[sniffed.kind]) return terminal(agentId, job, "modality_off");
+    const mediaSha256 = sha256Hex(original);
+    // A job without a host message id gets a stand-in from the job id, so its row id stays deterministic.
+    // The host's opaque ids are `msg-<64 hex>`; the stand-in has that shape, so the store keeps it.
+    const sourceMessageId = job.sourceMessageId || `msg-${createHash("sha256").update(JSON.stringify(["plur1bus-media-job-v1", job.id])).digest("hex")}`;
+    const index = Number.isSafeInteger(job.mediaIndex) && job.mediaIndex >= 0 ? job.mediaIndex : 0;
+    const rowId = mediaRowId({ sourceMessageId, index, mediaSha256 });
+    const space = await deps.getSpace();
+    let existing;
+    try {
+      existing = await space.store.getRow(agentId, rowId);
+    } catch (error) {
+      if (typeof error?.code === "string" && error.code.startsWith("media_identity")) return deferred("no_identity");
+      throw error;
+    }
+    if (existing) {
+      removeMediaJob(deps.baseDbPath, agentId, job.id);
+      bump(counters, "duplicate");
+      return { state: "duplicate", rowId };
+    }
+
+    const limits = { maxFileBytes, maxAudioSeconds: cfg.capture.maxAudioSeconds, maxImagePixels: cfg.capture.maxImagePixels };
+    const prepOptions = {
+      ffmpeg: { enabled: cfg.transcode.ffmpeg, path: cfg.transcode.ffmpegPath }, limits, imageMaxEdgePx: cfg.blob.imageMaxEdgePx,
+      allowFlac: deps.allowFlac?.() === true, logger: deps.logger, ...(deps.execFile ? { execFile: deps.execFile } : {}), ...deps.ffmpegOptions,
+    };
+    const prepared = sniffed.kind === "audio" ? await prepareAudio(original, prepOptions) : await prepareImage(original, prepOptions);
+    if (!prepared.ok) return terminal(agentId, job, prepared.state === "no_decoder" ? "no_decoder" : prepared.reason ?? "rejected");
+
+    // The copy is the original for audio and the prepared image for images (spec 4.4, 9.4).
+    const blobBytes = sniffed.kind === "audio" ? original : prepared.buffer;
+    const blobExt = sniffed.kind === "audio" ? sniffed.ext : prepared.ext;
+    const blobs = space.blobsFor(agentId);
+    const maxStoreBytes = cfg.blob.maxStoreBytes;
+    if (maxStoreBytes !== null && blobBytes.length <= (cfg.blob.maxBlobBytes ?? 0) && blobs.usageBytes() + blobBytes.length > maxStoreBytes) return terminal(agentId, job, "store_limit");
+
+    try {
+      deps.gate?.("media-embed");
+    } catch (error) {
+      if (error?.code === "migration_switching") return deferred("maintenance");
+      throw error;
+    }
+    const embedder = deps.getEmbedder?.() ?? null;
+    if (!embedder) return deferred("no_embedder");
+    const embedded = await embedder.embedMedia({
+      modality: sniffed.kind, bytes: prepared.buffer, mime: prepared.mime, format: audioFormatOf(prepared.ext), cls: "background", signal,
+    });
+    if (!embedded.ok) {
+      const kind = classifyEmbedFailure(String(embedded.code));
+      if (kind === "deferred") return deferred(String(embedded.code));
+      if (kind === "rejected") return terminal(agentId, job, String(embedded.code));
+      return countedFailure(agentId, job, String(embedded.code), cfg);
+    }
+
+    const text = typeof job.derivedText === "string" && job.derivedTextSource === "host-transcript" ? job.derivedText : "";
+    const rules = text ? classifySensitivityByRules(text) : null;
+    let written;
+    try {
+      written = await space.writeMedium(agentId, {
+        blob: { bytes: blobBytes, ext: blobExt },
+        row: {
+          sourceMessageId, index, mediaSha256, modality: sniffed.kind, vector: embedded.vector,
+          sessionKey: job.sessionKey, origin: job.origin, ownerUserId: job.userPrincipal || "", sourceTurnId: job.turnId || "",
+          sourceMessageRole: job.role || "user", sourceTimestamp: job.messageTimestamp || 0, mime: prepared.mime, origBytes: original.length,
+          durationMs: job.hints?.durationMs ?? 0, width: sniffed.width ?? job.hints?.width ?? 0, height: sniffed.height ?? job.hints?.height ?? 0,
+          fingerprintId: embedder.fingerprintId ?? "", hostRef: job.ref?.type === "hostRef" ? job.ref.ref : "",
+          ...(text ? { text, derivedTextSource: "host-transcript", derivedTextMachine: true, sensitivity: rules.sensitivity, sensitivitySource: rules.source } : {}),
+        },
+      });
+    } catch (error) {
+      if (error?.code === "migration_switching") return deferred("maintenance");
+      if (typeof error?.code === "string" && error.code.startsWith("media_identity")) return deferred("no_identity");
+      if (error?.code === "media_limits_missing") return deferred("no_limits");
+      safeWarn(deps.logger, "media-worker.write", error, { agentId });
+      return countedFailure(agentId, job, "write", cfg);
+    }
+    removeMediaJob(deps.baseDbPath, agentId, job.id);
+    notBefore.delete(job.id);
+    bump(counters, "embedded");
+    bump(counters, `embedded_${sniffed.kind}`);
+    if (written.blobState && written.blobState !== "ok") bump(counters, `blob_${written.blobState}`);
+    if (sniffed.kind === "image" && cfg.effective.describe) {
+      try {
+        enqueueDescribeTodo(deps.baseDbPath, agentId, { rowId: written.id, workspaceDir: job.workspaceDir }, { now: now(), logger: deps.logger });
+      } catch (error) {
+        safeWarn(deps.logger, "media-worker.describe-todo", error, { agentId });
+      }
+    }
+    return { state: "embedded", rowId: written.id };
+  }
+
+  async function housekeeping(agentId, cfg) {
+    const last = lastHousekeeping.get(agentId) ?? 0;
+    if (now() - last < MEDIA_HOUSEKEEPING_MS) return null;
+    const workspaceDir = knownWorkspace(agentId);
+    const lifecycle = typeof deps.getLifecycle === "function" ? await deps.getLifecycle() : null;
+    if (!lifecycle || !workspaceDir || typeof deps.archiveDir !== "function") return null;
+    lastHousekeeping.set(agentId, now());
+    try {
+      pruneMediaSeen(deps.baseDbPath, agentId, { now: now() });
+      const outcome = await lifecycle.runCleanup({ agentId, archiveDir: deps.archiveDir(), workspaceDir });
+      bump(counters, "housekeeping");
+      return outcome;
+    } catch (error) {
+      safeWarn(deps.logger, "media-worker.housekeeping", error, { agentId });
+      bump(counters, "housekeepingFailed");
+      return null;
+    }
+  }
+
+  async function passForAgent(agentId, cfg, { maxJobs, signal, budgetMs }) {
+    const result = { agentId, processed: 0, embedded: 0, deferred: null };
+    if (paused.has(agentId)) return { ...result, skipped: "paused" };
+    const wait = backoff.get(agentId);
+    if (wait && now() < wait.until) return { ...result, skipped: "backoff" };
+    const began = now();
+    const jobs = listMediaJobs(deps.baseDbPath, agentId, { limit: 200, logger: deps.logger }).filter((job) => (notBefore.get(job.id) ?? 0) <= now());
+    for (const job of jobs) {
+      if (signal.aborted || stopped || paused.has(agentId) || result.processed >= maxJobs || now() - began > budgetMs) break;
+      let outcome;
+      try {
+        outcome = await processJob(agentId, job, cfg, signal);
+      } catch (error) {
+        safeWarn(deps.logger, "media-worker.job", error, { agentId });
+        outcome = countedFailure(agentId, job, "error", cfg);
+      }
+      result.processed += 1;
+      if (outcome.state === "embedded") result.embedded += 1;
+      if (outcome.state === "deferred") {
+        const next = Math.min(MEDIA_BACKOFF_MS.max, (wait?.ms ?? MEDIA_BACKOFF_MS.min / 2) * 2);
+        backoff.set(agentId, { ms: next, until: now() + next, reason: outcome.reason });
+        result.deferred = outcome.reason;
+        break;
+      }
+      backoff.delete(agentId);
+    }
+    return result;
+  }
+
+  async function describeForAgent(agentId, cfg, signal) {
+    if (!cfg.effective.describe || paused.has(agentId) || signal.aborted) return null;
+    const space = await deps.getSpace();
+    return runDescribePass({
+      agentId, baseDbPath: deps.baseDbPath, space, runtime: deps.getRuntime?.() ?? null, config: cfg, gate: deps.gate, signal,
+      now: now, logger: deps.logger, counters,
+    });
+  }
+
+  async function runPass({ agentId = null, maxJobs = MEDIA_JOBS_PER_PASS, budgetMs = MEDIA_PASS_BUDGET_MS } = {}) {
+    const cfg = config();
+    lastRun = now();
+    const summary = { status: "ok", capture: cfg.effective.captureMode, agents: [], describe: [] };
+    if (!cfg.enabled) return { ...summary, status: "disabled" };
+    const ids = agentId ? [safeAgentId(agentId)] : agentIds();
+    for (const id of ids) {
+      if (stopped) break;
+      if (cfg.effective.captureMode === "on") {
+        summary.agents.push(await passForAgent(id, cfg, { maxJobs, signal: abort.signal, budgetMs }));
+        const described = await describeForAgent(id, cfg, abort.signal).catch((error) => {
+          safeWarn(deps.logger, "media-worker.describe", error, { agentId: id });
+          return { status: "failed", reason: "error" };
+        });
+        if (described && described.status !== "idle" && described.status !== "disabled") summary.describe.push({ agentId: id, ...described });
+      }
+      await housekeeping(id, cfg);
+    }
+    if (cfg.effective.captureMode !== "on") summary.status = "capture_not_on";
+    return summary;
+  }
+
+  function hasWaitingWork() {
+    try {
+      return agentIds().some((id) => countMediaJobs(deps.baseDbPath, id) > 0 || countDescribeTodos(deps.baseDbPath, id) > 0);
+    } catch (error) {
+      safeDebug(deps.logger, "media-worker.waiting", error);
+      return false;
+    }
+  }
+
+  function schedule(delay) {
+    if (!started || stopped) return;
+    clearTimer(timer);
+    timer = setTimer(() => {
+      timer = null;
+      void runOnce().catch((error) => safeWarn(deps.logger, "media-worker.tick", error)).finally(() => schedule(hasWaitingWork() ? MEDIA_TICK_MS.busy : MEDIA_TICK_MS.idle));
+    }, delay);
+    timer?.unref?.();
+  }
+
+  /**
+   * Run one pass now. Single flight: a second call while a pass runs returns the running pass.
+   * @param {{agentId?: string|null, maxJobs?: number, budgetMs?: number}} [options]
+   * @returns {Promise<object>} Summary of the pass.
+   */
+  function runOnce(options = {}) {
+    if (stopped) return Promise.resolve({ status: "stopped", agents: [], describe: [] });
+    inflight ??= runPass(options).finally(() => { inflight = null; });
+    return inflight;
+  }
+
+  return {
+    runOnce,
+    /** Start the timer loop: exactly one unref'ed timer. Does nothing when started already. */
+    start() {
+      if (started && !stopped) return;
+      started = true;
+      stopped = false;
+      abort = new AbortController();
+      schedule(MEDIA_TICK_MS.first);
+    },
+    /** Stop the loop, abort the running request and wait for the running pass. Idempotent. */
+    async stop() {
+      stopped = true;
+      started = false;
+      clearTimer(timer);
+      timer = null;
+      abort.abort(new Error("media worker stopped"));
+      try {
+        await inflight;
+      } catch (error) {
+        safeDebug(deps.logger, "media-worker.stop", error);
+      }
+    },
+    /**
+     * Pause the worker for one agent while `fn` runs (a hard delete rewrites the media table; the worker must not write meanwhile).
+     * @template T
+     * @param {string} agentId
+     * @param {() => Promise<T>} fn
+     * @returns {Promise<T>}
+     */
+    async withPaused(agentId, fn) {
+      const id = safeAgentId(agentId);
+      paused.set(id, (paused.get(id) ?? 0) + 1);
+      try {
+        try { await inflight; } catch (error) { safeDebug(deps.logger, "media-worker.pause-wait", error); }
+        return await fn();
+      } finally {
+        const left = (paused.get(id) ?? 1) - 1;
+        if (left <= 0) paused.delete(id); else paused.set(id, left);
+      }
+    },
+    /**
+     * Run the reconcile pass of one agent (option `reconcile.enabled`, spec 5.7). Only on explicit call, never from the timer.
+     * @param {{agentId: string, sinceMs: number, untilMs?: number, limit?: number}} input An explicit window is required.
+     * @returns {Promise<object>} Result of `lib/media/reconcile.js`.
+     */
+    async reconcile({ agentId, sinceMs, untilMs, limit }) {
+      const { runReconcile } = await import("../../lib/media/reconcile.js");
+      const id = safeAgentId(agentId);
+      return runReconcile({
+        config: deps.getConfig(), agentId: id, baseDbPath: deps.baseDbPath, stateDir: deps.stateDir ?? "", sinceMs, untilMs, limit,
+        workspaceDir: knownWorkspace(id), provePrincipal: deps.provePrincipal ?? (() => ""), logger: deps.logger, now,
+        ...(deps.readTranscriptEvents ? { readEvents: deps.readTranscriptEvents } : {}),
+      });
+    },
+    /** Swap the dependencies of a new gateway generation without a second timer. */
+    rebind(next) {
+      deps = { ...deps, ...next };
+    },
+    /** @returns {Record<string, number>} Copy of the counters. */
+    counters: () => ({ ...counters }),
+    /**
+     * Status without content: counters, waiting jobs per agent, describe state.
+     * @returns {object}
+     */
+    status() {
+      let cfg = null;
+      try { cfg = config(); } catch (error) { safeDebug(deps.logger, "media-worker.status-config", error); }
+      const agents = [];
+      try {
+        for (const id of agentIds()) {
+          const wait = backoff.get(id);
+          agents.push({
+            agentId: id, queued: countMediaJobs(deps.baseDbPath, id), describeQueued: countDescribeTodos(deps.baseDbPath, id),
+            describedLastHour: describedInLastHour(deps.baseDbPath, id, now()), paused: paused.has(id),
+            ...(wait ? { backoffUntil: wait.until, backoffReason: wait.reason } : {}),
+          });
+        }
+      } catch (error) {
+        safeDebug(deps.logger, "media-worker.status", error);
+      }
+      return { running: started && !stopped, capture: cfg?.effective.captureMode ?? "off", lastRun, counters: { ...counters }, agents };
+    },
+  };
+}

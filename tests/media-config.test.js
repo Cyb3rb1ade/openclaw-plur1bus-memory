@@ -181,6 +181,7 @@ test("off-parity: no existing runtime file imports lib/media/config.js staticall
       if (entry.isDirectory()) { if (rel !== "lib/media") walk(rel); continue; }
       if (!/\.(js|mjs)$/.test(entry.name)) continue;
       if (rel === "engine/capture/media-intake.js") continue; // loaded only by import() behind the gate (B1-6)
+      if (rel === "engine/jobs/media-embed.js") continue; // the media worker, loaded only by import() behind the gate (B1-7)
       const text = readFileSync(join(ROOT, rel), "utf8");
       if (/^\s*(import|export)\s[^;]*from\s+["'][^"']*\/media\/config\.js["']/m.test(text) || /^\s*import\s+["'][^"']*\/media\/config\.js["']/m.test(text)) offenders.push(rel);
     }

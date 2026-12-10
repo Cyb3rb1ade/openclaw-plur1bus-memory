@@ -3406,6 +3406,8 @@ export function createEngine(host, config, testOptions = {}) {
     isDestructiveAction,
     isSensitiveChatRead,
     jobs,
+    // 7.27.0: the `/plur1bus media` branch reaches the media worker through this thunk (null without `mediaSpace.enabled`).
+    getMediaWorker: () => mediaSpaceHandle?.worker?.() ?? null,
     knownPlur1busActions,
     legacyMigrationShutdown,
     memoryCompactionLlmCfg,
@@ -3518,6 +3520,7 @@ export function createEngine(host, config, testOptions = {}) {
   // `testOptions.mediaIdentityResolver` or the host capability `mediaEmbeddingIdentity`; without one every store access fails closed.
   let mediaSpacePromise = null;
   let mediaLifecyclePromise = null;
+  let mediaWorker = null;
   const mediaSpaceHandle = cfg.mediaSpace?.enabled === true
     ? Object.freeze({
         /** @returns {Promise<object>} The media space of this engine (created on first call). */
@@ -3537,13 +3540,27 @@ export function createEngine(host, config, testOptions = {}) {
         /** @returns {Promise<object>} The media lifecycle (hard delete, retention, archive pruning; `lib/media/delete.js`), created on first call. */
         lifecycle: () => {
           mediaLifecyclePromise ??= import("../lib/media/delete.js")
-            .then(({ createMediaLifecycle }) => createMediaLifecycle({ getSpace: () => mediaSpaceHandle.space(), baseDbPath, logger: host.logger }))
+            .then(({ createMediaLifecycle }) => createMediaLifecycle({
+              getSpace: () => mediaSpaceHandle.space(), baseDbPath, logger: host.logger,
+              // A hard delete rewrites the media table: the media worker (B1-7) pauses for that agent meanwhile.
+              withWorkerPaused: (agentId, fn) => (mediaWorker?.withPaused ? mediaWorker.withPaused(agentId, fn) : fn()),
+            }))
             .catch((error) => { mediaLifecyclePromise = null; throw error; });
           return mediaLifecyclePromise;
         },
+        /** Maintenance gate for the media worker (throws `migration_switching` while a re-embedding holds the gate). */
+        assertWritable: (operation) => memoryMaintenanceGate.assertWritable(operation),
+        /** @param {object|null} worker The media worker of the adapter (`engine/jobs/media-embed.js`); null unbinds it. */
+        bindWorker: (worker) => { mediaWorker = worker ?? null; },
+        /** @returns {object|null} The bound media worker, or null before it started. */
+        worker: () => mediaWorker,
         /** Close the media space when it was created; nothing to do otherwise. */
         shutdown: async () => {
           mediaLifecyclePromise = null;
+          // The worker writes through the pools below: it stops first (a no-op when the adapter handed it to a successor).
+          const worker = mediaWorker;
+          mediaWorker = null;
+          await worker?.stop?.();
           const pending = mediaSpacePromise;
           if (!pending) return;
           mediaSpacePromise = null;

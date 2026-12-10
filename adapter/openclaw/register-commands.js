@@ -132,6 +132,7 @@ export function registerChatCommands(ctx) {
     modelPreparationCoordinator,
     reminderDecisionRuntime,
     localInferenceRuntime = null,
+    mediaWorker = null,
     namespaceLayout,
     normalizedEmbeddingCfg,
     obsidianVaultsConfirmed,
@@ -246,6 +247,19 @@ export function registerChatCommands(ctx) {
       if (instanceLine) line = line ? `${line}\n${instanceLine}` : instanceLine;
     } catch (error) {
       host.logger.debug(`memory-lancedb-namespaced: status instance line unavailable: ${describeError(error)}`);
+    }
+    // 7.27.0 media worker: one more line, only while `mediaSpace.enabled` and the worker runs (counters, never content).
+    try {
+      const status = cfg.mediaSpace?.enabled === true ? mediaWorker?.worker()?.status() : null;
+      if (status) {
+        const sum = (key) => status.agents.reduce((total, agent) => total + (agent[key] ?? 0), 0);
+        const mediaLine = t("media.status.line", {
+          lang, vars: { capture: status.capture, queued: sum("queued"), embedded: status.counters.embedded ?? 0, rejected: status.counters.rejected ?? 0, deferred: status.counters.deferred ?? 0 },
+        });
+        line = line ? `${line}\n${mediaLine}` : mediaLine;
+      }
+    } catch (error) {
+      host.logger.debug(`memory-lancedb-namespaced: status media line unavailable: ${describeError(error)}`);
     }
     return line;
   };

@@ -229,6 +229,7 @@ describe("media intake: wiring", () => {
     const capture = sources.engine.captureTurn;
     assert.match(capture, /cfg\?\.mediaSpace\?\.enabled === true[\s\S]{0,200}await import\("\.\/media-intake\.js"\)/);
     assert.doesNotMatch(capture, /^import .*media-intake/m);
-    for (const text of sources.all) assert.doesNotMatch(text, /^import[^\n]*media-intake/m);
+    // The media worker (B1-7) is itself loaded only by import() behind the gate and may import the intake helpers.
+    for (const text of sources.all) if (!text.includes("export function createMediaWorker")) assert.doesNotMatch(text, /^import[^\n]*media-intake/m);
   });
 });

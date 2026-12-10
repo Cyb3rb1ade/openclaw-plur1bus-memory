@@ -46,6 +46,7 @@ import { registerGatewayShutdownServices, registerNeoServiceLifecycle, registerN
 import { registerRecallPrewarm } from "./register-recall-prewarm.js";
 import { registerLocalDecision } from "./register-local-decision.js";
 import { registerLocalInference } from "./register-local-inference.js";
+import { createMediaWorkerBridge, registerMediaWorker } from "./register-media-worker.js";
 import { registerReminderDelivery } from "./register-reminder-delivery.js";
 import { registerReminderQuestions } from "./register-reminder-questions.js";
 import { createProvedTurnPrincipals } from "./proved-turn-principals.js";
@@ -151,10 +152,13 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
     printMorningReviewCronCommand,
     buildWorkspaceReviewCronJobs,
   });
+  // 7.27.0: the media worker hands the media embedding identity to the engine through this bridge (null until it started).
+  const mediaWorkerBridge = createMediaWorkerBridge();
   const host = createHostServices(api, {
     events: hostEvents,
     ...(importRouting ? { routing: importRouting } : {}),
     capabilities: {
+      mediaEmbeddingIdentity: () => mediaWorkerBridge.resolveIdentity(),
       registrationMode: api.registrationMode,
       coordinatesLocalModelGeneration: shouldCoordinateLocalModelGeneration(api),
       resolvePath: (value) => api.resolvePath(value),
@@ -319,7 +323,10 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
   const localInferenceRuntime = registerLocalInference({ api, cfg, stateRoot: baseDbPath, logger: host.logger });
   // 7.27.0 media space (option; anchor for the capture hook and the worker): null unless `mediaSpace.enabled` is true, and nothing is imported here.
   const mediaSpaceHandle = internals.mediaSpace ?? null;
-  void mediaSpaceHandle;
+  // The media worker (option): null unless `mediaSpace.enabled` and a fully registered gateway; its lifecycle is registered with the others.
+  const mediaWorker = registerMediaWorker({
+    api, cfg, host, stateRoot: baseDbPath, mediaSpaceHandle, localInference: localInferenceRuntime, bridge: mediaWorkerBridge, logger: host.logger,
+  });
   const reminderDecisionRuntime = registerLocalDecision({
     api, cfg, stateRoot: baseDbPath, logger: host.logger, instance: () => localInferenceRuntime?.runtime() ?? null,
   });
@@ -490,6 +497,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
         modelPreparationCoordinator,
         reminderDecisionRuntime,
         localInferenceRuntime,
+        mediaWorker,
         namespaceLayout,
         normalizedEmbeddingCfg,
         obsidianVaultsConfirmed,
@@ -798,6 +806,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
     reminderDelivery,
     reminderDecisionRuntime,
     localInferenceRuntime,
+    mediaWorker,
     coordinatesLocalModelGeneration,
     embeddings,
     modelPreparationCoordinator,

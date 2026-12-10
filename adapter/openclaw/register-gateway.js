@@ -139,6 +139,7 @@ export function registerGatewayShutdownServices(ctx) {
     reminderDelivery,
     reminderDecisionRuntime,
     localInferenceRuntime,
+    mediaWorker,
     coordinatesLocalModelGeneration,
     embeddings,
     modelPreparationCoordinator,
@@ -184,4 +185,6 @@ export function registerGatewayShutdownServices(ctx) {
   }
   if (gatewayShutdownRegistered) reminderDecisionRuntime?.registerLifecycle();
   if (gatewayShutdownRegistered) localInferenceRuntime?.registerLifecycle();
+  // 7.27.0 media worker (option): null unless `mediaSpace.enabled`.
+  if (gatewayShutdownRegistered) mediaWorker?.registerLifecycle();
 }

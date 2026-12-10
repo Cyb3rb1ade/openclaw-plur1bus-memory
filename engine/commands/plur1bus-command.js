@@ -107,6 +107,7 @@ export function createPlur1busCommandRunner(ctx) {
     isDestructiveAction,
     isSensitiveChatRead,
     jobs = null,
+    getMediaWorker = null,
     knownPlur1busActions,
     legacyMigrationShutdown,
     memoryCompactionLlmCfg,
@@ -380,6 +381,21 @@ export function createPlur1busCommandRunner(ctx) {
           if (text.startsWith("Memory store failed")) throw new Error(text);
           return result;
         },
+      });
+    }
+    // 7.27.0 media space (option): `/plur1bus media status|run|reconcile`. Not a job (no JOB_TABLE entry). Without `mediaSpace.enabled`
+    // the action does not exist and the answer is the help text, as for every unknown action. Reading needs `checkAuth`, running needs
+    // a person-typed turn and the destructive authorisation (administrator).
+    if (actionKey === "media" && cfg?.mediaSpace?.enabled === true) {
+      const mediaSub = (sub || "status").toLowerCase();
+      const mediaAdmin = mediaSub !== "status";
+      if (mediaAdmin && !isHumanTurn(agentContext)) return { text: t("plur1bus.security.origin_not_user", resolveDenialLocale(commandCtx)) };
+      const mediaCtx = await resolveRegisteredMemoryContext(commandCtx);
+      const mediaDenied = await checkAuth(mediaCtx, mediaAdmin ? { destructive: true, chatKind: mediaCtx.chatKind } : { chatKind: mediaCtx.chatKind }, commandCtx);
+      if (mediaDenied) return mediaDenied;
+      const { runMediaCommand } = await import("./media-command.js");
+      return runMediaCommand({
+        sub: mediaSub, tokens, locale: resolveDenialLocale(commandCtx), worker: getMediaWorker?.() ?? null, agentId: mediaCtx.agentId, formatJsonCommandResult,
       });
     }
     if (!knownPlur1busActions.has(actionKey)) {

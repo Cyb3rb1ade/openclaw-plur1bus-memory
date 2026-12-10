@@ -1,0 +1,706 @@
+import { describe, it, after } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { makeTempDir } from "./helpers/temp-dir.js";
+import { readRuntimeSources } from "./helpers/runtime-sources.js";
+import { createMediaWorker, classifyEmbedFailure, MEDIA_BACKOFF_MS, MEDIA_RETRY_DELAY_MS, MEDIA_HOUSEKEEPING_MS } from "../engine/jobs/media-embed.js";
+import { DESCRIPTION_MAX_CHARS, countDescribeTodos, describeRequestBody, listDescribeTodos, readDescription, runDescribePass } from "../engine/jobs/media-describe.js";
+import { mediaEmbeddingIdentity, MEDIA_VECTOR_DIM } from "../engine/store/media-db.js";
+import { createMediaSpace } from "../lib/media/space.js";
+import { enqueueMediaJob, listMediaJobs, mediaJobId, isMediaSeen, countMediaJobs } from "../lib/media/queue.js";
+import { OGG_OPUS_PROBE_SAMPLE } from "../lib/media/transcode.js";
+import { sha256Hex } from "../lib/media/blob-store.js";
+import { runMediaIntake, resetMediaIntakeCounters } from "../engine/capture/media-intake.js";
+import { runReconcile } from "../lib/media/reconcile.js";
+import { runMediaCommand } from "../engine/commands/media-command.js";
+import { createMediaWorkerBridge, pickMediaProfile, registerMediaWorker } from "../adapter/openclaw/register-media-worker.js";
+import { JOB_NAMES } from "../engine/jobs/job-specs.js";
+import { t } from "../lib/i18n.js";
+
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const posix = process.platform !== "win32";
+const AGENT = "main";
+const DIRECT = "agent:main:telegram:default:direct:55736530";
+const vec = (seed = 1) => Array.from({ length: MEDIA_VECTOR_DIM }, (_, i) => Math.sin(seed * 3.1 + i) / 5);
+const identity = () => mediaEmbeddingIdentity({ provider: "local-inference", model: "embeddinggemma-300m-test", modalities: ["image", "audio"] });
+
+function jpegBuf(w, h, tag = 0) { const b = Buffer.alloc(60, tag); Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08]).copy(b); b.writeUInt16BE(h, 7); b.writeUInt16BE(w, 9); return b; }
+const wavBuf = (tag = 0) => { const b = Buffer.alloc(64, tag); b.write("RIFF", 0); b.write("WAVE", 8); return b; };
+const mp3Buf = () => Buffer.from([0xff, 0xfb, 0x90, 0x00, 0, 0, 0, 0]);
+
+const LIMITS = { maxFileBytes: 10_000, maxAudioSeconds: 60, maxImagePixels: 4_000_000 };
+const config = (extra = {}) => ({
+  enabled: true, modalities: { image: true, audio: true }, capture: { mode: "on", sinceMs: 1_700_000_000_000, ...LIMITS, ...(extra.capture ?? {}) },
+  blob: { maxBlobBytes: 5000, maxStoreBytes: 1_000_000, ...(extra.blob ?? {}) },
+  ...(extra.describe ? { describe: extra.describe } : {}), ...(extra.transcode ? { transcode: extra.transcode } : {}), ...(extra.reconcile ? { reconcile: extra.reconcile } : {}),
+});
+
+const spaces = [];
+after(async () => { for (const space of spaces) await space.shutdown().catch(() => {}); });
+
+/** A worker over a real media store in a temp directory, with a fake embedder and a controllable clock. */
+function setup({ raw = config(), embed, gate = null, runtime = null, extra = {} } = {}) {
+  const root = makeTempDir("media-worker-");
+  const base = join(root, "db");
+  const state = join(root, "state");
+  const ws = join(root, "workspace");
+  const inbound = join(ws, "media", "inbound");
+  mkdirSync(base, { recursive: true });
+  mkdirSync(inbound, { recursive: true });
+  mkdirSync(join(state, "media", "inbound", "tg-default"), { recursive: true });
+  mkdirSync(join(state, "media", "inbound", "tg-other"), { recursive: true });
+  const calls = [];
+  const clock = { t: 1_800_000_000_000 };
+  const embedder = {
+    fingerprintId: "embedding:v1:sha256:test",
+    embedMedia: async (input) => { calls.push({ modality: input.modality, format: input.format, mime: input.mime, cls: input.cls, bytes: input.bytes.length }); return embed ? embed(input, calls.length) : { ok: true, vector: vec(calls.length) }; },
+  };
+  const space = createMediaSpace({ config: raw, baseDbPath: base, resolveIdentity: identity, writeGate: gate });
+  spaces.push(space);
+  const worker = createMediaWorker({
+    getConfig: () => raw, getSpace: async () => space, getEmbedder: () => embedder, getRuntime: () => runtime, baseDbPath: base, stateDir: state,
+    gate, now: () => clock.t, ...extra,
+  });
+  const file = (name, bytes, dir = inbound) => { const p = join(dir, name); writeFileSync(p, bytes); return p; };
+  const job = (path, over = {}) => {
+    const msg = over.sourceMessageId === undefined ? "telegram:1:m1" : over.sourceMessageId;
+    const index = over.mediaIndex ?? 0;
+    const id = over.id ?? mediaJobId(AGENT, msg || `ts-${path}`, index);
+    const body = {
+      version: 1, id, agentId: AGENT, workspaceDir: ws, userPrincipal: "telegram:55736530", sessionKey: DIRECT, origin: "dm", chatKind: "direct",
+      chatKey: "telegram:default:direct:55736530", sourceMessageId: msg, mediaIndex: index, role: "user", turnId: "t1", kind: "image", transcribedFlag: false,
+      messageTimestamp: 1_800_000_000_000, ref: { type: "path", path }, hints: { contentType: "image/jpeg", durationMs: null, width: null, height: null, sizeBytes: null, mtimeMs: null },
+      ...over,
+    };
+    delete body.mediaIndexOverride;
+    return enqueueMediaJob(base, AGENT, body, { cap: 200, now: clock.t });
+  };
+  const rows = async () => space.store.withReadDb(AGENT, async (db) => db.table.query().toArray(), []);
+  return { root, base, state, ws, inbound, calls, clock, embedder, space, worker, file, job, rows };
+}
+
+describe("media worker: outcomes", () => {
+  it("classifies the endpoint's failure codes: deferred, rejected, counted", () => {
+    for (const code of ["no-candidate", "busy", "timeout", "transport", "no-runtime", "aborted", "http-503", "credential-rejected"]) assert.equal(classifyEmbedFailure(code), "deferred", code);
+    for (const code of ["unsupported-format", "too-large", "invalid-input"]) assert.equal(classifyEmbedFailure(code), "rejected", code);
+    for (const code of ["invalid-response", "dimension-mismatch", "http-400"]) assert.equal(classifyEmbedFailure(code), "counted", code);
+  });
+
+  it("embeds an image: row, blob copy, job removed, seen marker kept, background class", async () => {
+    const t = setup();
+    const bytes = jpegBuf(800, 600);
+    t.job(t.file("a.jpg", bytes));
+    const summary = await t.worker.runOnce();
+    assert.equal(summary.status, "ok");
+    assert.equal(summary.agents[0].embedded, 1);
+    assert.equal(countMediaJobs(t.base, AGENT), 0);
+    assert.ok(isMediaSeen(t.base, AGENT, mediaJobId(AGENT, "telegram:1:m1", 0)), "the marker stays after the job is done");
+    const [row] = await t.rows();
+    assert.equal(row.modality, "image");
+    assert.equal(row.mediaSha256, sha256Hex(bytes));
+    assert.equal(row.sessionKey, DIRECT);
+    assert.equal(row.origin, "dm");
+    assert.equal(row.ownerUserId, "telegram:55736530");
+    assert.equal(row.blobState, "ok");
+    assert.equal(Number(row.width), 800);
+    assert.equal(row.mime, "image/jpeg");
+    assert.equal(row.fingerprintId, "embedding:v1:sha256:test");
+    assert.deepEqual(t.space.readBlob(AGENT, row), bytes, "the copy is the image");
+    assert.deepEqual(t.calls, [{ modality: "image", format: "wav", mime: "image/jpeg", cls: "background", bytes: bytes.length }]);
+    assert.equal(t.worker.counters().embedded, 1);
+  });
+
+  it("takes nothing unless capture.mode is on (the blob limits exist only then)", async () => {
+    const t = setup({ raw: config({ capture: { mode: "shadow" } }) });
+    t.job(t.file("a.jpg", jpegBuf(10, 10)));
+    const summary = await t.worker.runOnce();
+    assert.equal(summary.status, "capture_not_on");
+    assert.equal(countMediaJobs(t.base, AGENT), 1);
+    assert.deepEqual(t.calls, []);
+  });
+
+  it("the sniffed type decides: a WAV named .jpg for an image job is rejected, the job is gone, the marker stays", async () => {
+    const t = setup();
+    t.job(t.file("fake.jpg", wavBuf()));
+    await t.worker.runOnce();
+    assert.equal(countMediaJobs(t.base, AGENT), 0);
+    assert.equal(t.worker.counters().rejected_type_mismatch, 1);
+    assert.deepEqual(await t.rows(), []);
+    assert.deepEqual(t.calls, []);
+    assert.ok(isMediaSeen(t.base, AGENT, mediaJobId(AGENT, "telegram:1:m1", 0)));
+  });
+
+  it("a disabled modality or a video container is rejected, never embedded", async () => {
+    const t = setup({ raw: { ...config(), modalities: { image: true, audio: false } } });
+    t.job(t.file("a.wav", wavBuf()), { kind: "audio" });
+    t.job(t.file("v.mp4", Buffer.concat([Buffer.alloc(4), Buffer.from("ftypisom"), Buffer.alloc(40)])), { kind: "image", sourceMessageId: "telegram:1:m2" });
+    await t.worker.runOnce();
+    assert.equal(t.worker.counters().rejected_modality_off, 1);
+    assert.equal(t.worker.counters().rejected_format, 1);
+    assert.deepEqual(t.calls, []);
+  });
+
+  it("OGG/Opus without ffmpeg is rejected as no_decoder: no row, no embedding, no copy", async () => {
+    const t = setup();
+    t.job(t.file("v.ogg", OGG_OPUS_PROBE_SAMPLE), { kind: "audio" });
+    await t.worker.runOnce();
+    assert.equal(t.worker.counters().rejected_no_decoder, 1);
+    assert.deepEqual(await t.rows(), []);
+    assert.deepEqual(t.calls, []);
+    assert.equal(existsSync(join(t.base, "_media")), false, "nothing was created");
+  });
+
+  it("OGG/Opus with the ffmpeg switch: the throwaway WAV is embedded, the copy is the original OGG", async () => {
+    const dir = makeTempDir("media-worker-ffmpeg-");
+    const script = join(dir, "ffmpeg");
+    writeFileSync(script, `#!${process.execPath}\nconst fs = require("node:fs"); const a = process.argv.slice(2); const w = Buffer.alloc(64, 1); w.write("RIFF", 0); w.write("WAVE", 8); fs.writeFileSync(a[a.length - 1], w);\n`);
+    chmodSync(script, 0o755);
+    const raw = config({ transcode: { ffmpeg: true, ffmpegPath: script } });
+    const t = setup({ raw, extra: { ffmpegOptions: { wrappers: "off" } } });
+    t.job(t.file("v.ogg", OGG_OPUS_PROBE_SAMPLE), { kind: "audio", derivedText: "Hallo Welt", derivedTextSource: "host-transcript" });
+    await t.worker.runOnce();
+    const [row] = await t.rows();
+    assert.equal(row.modality, "audio");
+    assert.equal(t.calls[0].format, "wav");
+    assert.deepEqual(t.space.readBlob(AGENT, row), OGG_OPUS_PROBE_SAMPLE, "the original OGG is kept");
+    assert.equal(row.text, "Hallo Welt");
+    assert.equal(row.derivedTextSource, "host-transcript");
+    assert.equal(row.derivedTextMachine, true);
+    assert.equal(row.sensitivitySource, "rules");
+  });
+
+  it("an instance that is unavailable defers: no attempt counted, the pass backs off, the job survives and goes through later", async () => {
+    let up = false;
+    const t = setup({ embed: (_input, n) => (up ? { ok: true, vector: vec(n) } : { ok: false, code: "no-candidate" }) });
+    t.job(t.file("a.jpg", jpegBuf(10, 10)));
+    const first = await t.worker.runOnce();
+    assert.equal(first.agents[0].deferred, "no-candidate");
+    const [kept] = listMediaJobs(t.base, AGENT);
+    assert.equal(kept.attempts, 0, "a deferral never burns an attempt");
+    assert.equal(t.worker.counters().deferred_no_candidate, 1);
+    const during = await t.worker.runOnce();
+    assert.equal(during.agents[0].skipped, "backoff");
+    assert.equal(t.calls.length, 1, "no request while backing off");
+    up = true;
+    t.clock.t += MEDIA_BACKOFF_MS.max + 1;
+    await t.worker.runOnce();
+    assert.equal(countMediaJobs(t.base, AGENT), 0);
+    assert.equal((await t.rows()).length, 1);
+  });
+
+  it("a closed maintenance gate defers before the embedding request", async () => {
+    let closed = true;
+    const gate = (op) => { if (closed) throw Object.assign(new Error(`closed ${op}`), { code: "migration_switching" }); };
+    const t = setup({ gate });
+    t.job(t.file("a.jpg", jpegBuf(10, 10)));
+    const first = await t.worker.runOnce();
+    assert.equal(first.agents[0].deferred, "maintenance");
+    assert.deepEqual(t.calls, []);
+    closed = false;
+    t.clock.t += MEDIA_BACKOFF_MS.max + 1;
+    await t.worker.runOnce();
+    assert.equal((await t.rows()).length, 1);
+  });
+
+  it("blob_missing counts attempts with a delay and is dropped at the limit; no row is written", async () => {
+    const t = setup();
+    t.job(join(t.inbound, "gone.jpg"));
+    await t.worker.runOnce();
+    assert.equal(listMediaJobs(t.base, AGENT)[0].attempts, 1);
+    await t.worker.runOnce();
+    assert.equal(listMediaJobs(t.base, AGENT)[0].attempts, 1, "not again before the delay");
+    for (let i = 0; i < 2; i += 1) { t.clock.t += MEDIA_RETRY_DELAY_MS + 1; await t.worker.runOnce(); }
+    assert.equal(countMediaJobs(t.base, AGENT), 0);
+    assert.equal(t.worker.counters().dropped_blob_missing, 1);
+    assert.equal(t.worker.counters().blobMissing, 3);
+    assert.deepEqual(await t.rows(), []);
+  });
+
+  it("an answer the endpoint cannot be repaired from counts an attempt, a bad request shape rejects", async () => {
+    const t = setup({ embed: (input) => ({ ok: false, code: input.bytes.length === 60 ? "invalid-response" : "unsupported-format" }) });
+    t.job(t.file("a.jpg", jpegBuf(10, 10)));
+    await t.worker.runOnce();
+    assert.equal(listMediaJobs(t.base, AGENT)[0].attempts, 1);
+    const u = setup({ embed: () => ({ ok: false, code: "unsupported-format" }) });
+    u.job(u.file("a.jpg", jpegBuf(10, 10)));
+    await u.worker.runOnce();
+    assert.equal(countMediaJobs(u.base, AGENT), 0);
+    assert.equal(u.worker.counters().rejected_unsupported_format, 1);
+  });
+
+  it("a row that exists already ends the job without a request (idempotent id from message, index and hash)", async () => {
+    const t = setup();
+    const p = t.file("a.jpg", jpegBuf(10, 10));
+    t.job(p);
+    await t.worker.runOnce();
+    t.job(p, { id: "f".repeat(32) });
+    const again = await t.worker.runOnce();
+    assert.equal(again.agents[0].processed, 1);
+    assert.equal(t.calls.length, 1, "the second job did not embed");
+    assert.equal(t.worker.counters().duplicate, 1);
+    assert.equal((await t.rows()).length, 1);
+    assert.equal(countMediaJobs(t.base, AGENT), 0);
+  });
+
+  it("a job without a host message id gets a deterministic stand-in and is embedded", async () => {
+    const t = setup();
+    const p = t.file("a.jpg", jpegBuf(10, 10));
+    t.job(p, { sourceMessageId: "" });
+    await t.worker.runOnce();
+    const [row] = await t.rows();
+    assert.match(row.sourceMessageId, /^msg-[0-9a-f]{64}$/);
+  });
+
+  it("the store limit rejects without a row; a copy over maxBlobBytes keeps the row with blobState too_large", async () => {
+    const t = setup({ raw: config({ blob: { maxBlobBytes: 100, maxStoreBytes: 100 } }) });
+    t.job(t.file("a.jpg", jpegBuf(10, 10, 1)));
+    t.job(t.file("b.jpg", jpegBuf(10, 10, 2)), { sourceMessageId: "telegram:1:m2" });
+    t.job(t.file("c.jpg", Buffer.concat([jpegBuf(10, 10, 3), Buffer.alloc(200, 3)])), { sourceMessageId: "telegram:1:m3" });
+    await t.worker.runOnce();
+    const rows = await t.rows();
+    assert.equal(rows.length, 2, "two rows: the stored copy and the reference-only row");
+    const states = rows.map((row) => row.blobState).sort();
+    assert.deepEqual(states, ["ok", "too_large"]);
+    assert.equal(t.worker.counters().rejected_store_limit, 1, "the second copy would pass maxStoreBytes");
+    const big = rows.find((row) => row.blobState === "too_large");
+    assert.equal(big.blobPath, "");
+  });
+
+  it("hostRef: only inside the agent's own account; another account or a missing ref is rejected", async () => {
+    const t = setup();
+    writeFileSync(join(t.state, "media", "inbound", "tg-default", "photo-1.jpg"), jpegBuf(10, 10));
+    writeFileSync(join(t.state, "media", "inbound", "tg-other", "photo-2.jpg"), jpegBuf(10, 10, 9));
+    t.job("", { ref: { type: "hostRef", ref: "media://inbound/photo-1.jpg", accountDir: "tg-default" }, sourceMessageId: "telegram:1:h1" });
+    t.job("", { ref: { type: "hostRef", ref: "media://inbound/photo-2.jpg", accountDir: "tg-other" }, sourceMessageId: "telegram:1:h2" });
+    t.job("", { ref: { type: "weird" }, sourceMessageId: "telegram:1:h3" });
+    await t.worker.runOnce();
+    const rows = await t.rows();
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].hostRef, "media://inbound/photo-1.jpg");
+    assert.equal(t.worker.counters().rejected_foreign_account, 1);
+    assert.equal(t.worker.counters().rejected_bad_ref, 1);
+  });
+
+  it("a path that became a symlink or leaves the roots is rejected at read time", { skip: !posix }, async () => {
+    const t = setup();
+    const real = t.file("real.jpg", jpegBuf(10, 10));
+    const link = join(t.inbound, "link.jpg");
+    symlinkSync(real, link);
+    t.job(link);
+    const outside = join(t.root, "outside.jpg");
+    writeFileSync(outside, jpegBuf(10, 10, 4));
+    t.job(outside, { sourceMessageId: "telegram:1:m2" });
+    await t.worker.runOnce();
+    assert.equal(t.worker.counters().rejected_path_symlink, 1);
+    assert.equal(t.worker.counters().rejected_path_outside, 1);
+    assert.deepEqual(await t.rows(), []);
+  });
+
+  it("a file over maxFileBytes is rejected before it is read", async () => {
+    const t = setup({ raw: config({ capture: { maxFileBytes: 100 } }) });
+    t.job(t.file("big.jpg", Buffer.concat([jpegBuf(10, 10), Buffer.alloc(500)])));
+    await t.worker.runOnce();
+    assert.equal(t.worker.counters().rejected_too_large, 1);
+  });
+
+  it("the intake of the hook feeds the worker end to end", async () => {
+    resetMediaIntakeCounters();
+    const t = setup();
+    const p = t.file("e2e.jpg", jpegBuf(64, 48));
+    const result = await runMediaIntake({
+      config: config(), agentId: AGENT, baseDbPath: t.base, sessionKey: DIRECT, workspaceDir: t.ws, stateDir: t.state, provedUserPrincipal: "telegram:55736530",
+      messages: [{ role: "user", content: "hi", timestamp: 1_800_000_000_000, __openclaw: { transport: { messageId: "m9" }, media: [{ path: p, kind: "image" }] } }],
+    });
+    assert.equal(result.counters.queued, 1);
+    await t.worker.runOnce();
+    const [row] = await t.rows();
+    assert.equal(row.modality, "image");
+    assert.equal(row.sessionKey, DIRECT);
+  });
+});
+
+describe("media worker: lifecycle", () => {
+  it("runOnce is single flight and withPaused skips and waits", async () => {
+    let release;
+    const gateOpen = new Promise((resolve) => { release = resolve; });
+    const t = setup({ embed: async (_input, n) => { await gateOpen; return { ok: true, vector: vec(n) }; } });
+    t.job(t.file("a.jpg", jpegBuf(10, 10)));
+    const first = t.worker.runOnce();
+    const second = t.worker.runOnce();
+    assert.strictEqual(first, second, "one pass at a time");
+    let paused = false;
+    const pausedRun = t.worker.withPaused(AGENT, async () => { paused = true; return 7; });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(paused, false, "the pause waits for the running pass");
+    release();
+    await first;
+    assert.equal(await pausedRun, 7);
+    t.job(t.file("b.jpg", jpegBuf(10, 10, 5)), { sourceMessageId: "telegram:1:m2" });
+    const inside = await t.worker.withPaused(AGENT, () => t.worker.runOnce());
+    assert.equal(inside.agents[0].skipped, "paused");
+    assert.equal(countMediaJobs(t.base, AGENT), 1);
+  });
+
+  it("start() keeps exactly one unref'ed timer, a second start adds none, stop clears and aborts", async () => {
+    const timers = [];
+    const cleared = [];
+    const setTimer = (fn, ms) => { const handle = { fn, ms, unrefd: false, unref() { this.unrefd = true; } }; timers.push(handle); return handle; };
+    const t = setup({ extra: { setTimer, clearTimer: (h) => cleared.push(h) } });
+    t.worker.start();
+    t.worker.start();
+    assert.equal(timers.length, 1);
+    assert.ok(timers[0].unrefd);
+    await t.worker.stop();
+    assert.ok(cleared.includes(timers[0]));
+    assert.equal((await t.worker.runOnce()).status, "stopped");
+  });
+
+  it("a tick runs a pass and schedules exactly the next timer", async () => {
+    const timers = [];
+    const setTimer = (fn, ms) => { const handle = { fn, ms, unref() {} }; timers.push(handle); return handle; };
+    const t = setup({ extra: { setTimer, clearTimer() {} } });
+    t.job(t.file("a.jpg", jpegBuf(10, 10)));
+    t.worker.start();
+    timers[0].fn();
+    for (let i = 0; i < 60 && timers.length < 2; i += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal((await t.rows()).length, 1);
+    assert.equal(timers.length, 2, "one timer per tick");
+    await t.worker.stop();
+  });
+
+  it("housekeeping runs the lifecycle cleanup once per interval for a known workspace and prunes nothing else", async () => {
+    const cleanups = [];
+    const lifecycle = { runCleanup: async (input) => { cleanups.push(input); return { ok: true }; } };
+    const t = setup({ extra: { getLifecycle: () => lifecycle, archiveDir: () => "/archive" } });
+    t.job(t.file("a.jpg", jpegBuf(10, 10)));
+    await t.worker.runOnce();
+    assert.equal(cleanups.length, 1);
+    assert.deepEqual([cleanups[0].agentId, cleanups[0].archiveDir, cleanups[0].workspaceDir], [AGENT, "/archive", t.ws]);
+    await t.worker.runOnce();
+    assert.equal(cleanups.length, 1, "not again within the interval");
+    t.clock.t += MEDIA_HOUSEKEEPING_MS + 1;
+    await t.worker.runOnce();
+    assert.equal(cleanups.length, 2);
+  });
+
+  it("status shows counters and queue sizes, never content", async () => {
+    const t = setup();
+    t.job(t.file("a.jpg", jpegBuf(10, 10)));
+    const before = t.worker.status();
+    assert.equal(before.agents[0].queued, 1);
+    await t.worker.runOnce();
+    const status = t.worker.status();
+    assert.equal(status.counters.embedded, 1);
+    assert.ok(!JSON.stringify(status).includes(t.root), "no path in the status");
+  });
+});
+
+describe("media describe (option)", () => {
+  const answer = (text) => ({ ok: true, endpointId: "e", status: 200, body: { choices: [{ message: { content: text, reasoning_content: "GEDANKEN" } }] } });
+  const describeCfg = (extra = {}) => config({ describe: { enabled: true, maxPerHour: 2, ...extra } });
+
+  it("off by default: an image row creates no todo; with the option it creates one", async () => {
+    const off = setup();
+    off.job(off.file("a.jpg", jpegBuf(10, 10)));
+    await off.worker.runOnce();
+    assert.equal(countDescribeTodos(off.base, AGENT), 0);
+    const on = setup({ raw: describeCfg() });
+    on.job(on.file("a.jpg", jpegBuf(10, 10)));
+    await on.worker.runOnce();
+    assert.equal(countDescribeTodos(on.base, AGENT), 1, "the pass embeds first; the description follows on the next one");
+  });
+
+  it("describes with the vision need, background class and no thinking, stores machine text with the rules classification", async () => {
+    const requests = [];
+    const runtime = { requestJson: async (use, request) => { requests.push({ use, request, body: request.body({ model: "gemma" }) }); return answer("Ein Hund auf einer Wiese."); } };
+    const t = setup({ raw: describeCfg(), runtime });
+    t.job(t.file("a.jpg", jpegBuf(10, 10)));
+    await t.worker.runOnce();
+    await t.worker.runOnce();
+    const [row] = await t.rows();
+    assert.equal(row.text, "Ein Hund auf einer Wiese.");
+    assert.equal(row.derivedTextSource, "image-description");
+    assert.equal(row.derivedTextMachine, true);
+    assert.equal(row.summary, "");
+    assert.equal(row.sensitivitySource, "rules");
+    assert.equal(row.modality, "image", "the update kept the media columns");
+    assert.ok(row.blobPath);
+    assert.equal(countDescribeTodos(t.base, AGENT), 0);
+    const { use, request, body } = requests[0];
+    assert.equal(use, "imageDescription");
+    assert.equal(request.need, "vision");
+    assert.equal(request.cls, "background");
+    assert.equal(request.path, "/v1/chat/completions");
+    assert.deepEqual(body.chat_template_kwargs, { enable_thinking: false });
+    assert.match(body.messages[0].content[0].image_url.url, /^data:image\/jpeg;base64,/);
+    assert.match(body.messages[0].content[1].text, /Rate keine Eigennamen/);
+    assert.equal(body.model, "gemma");
+  });
+
+  it("only message.content is read, whitespace is collapsed and the text is cut to a fixed length", () => {
+    assert.equal(readDescription(answer("  Zeile 1\n\nZeile 2  ").body), "Zeile 1 Zeile 2");
+    assert.equal(readDescription({ choices: [{ message: { reasoning_content: "x" } }] }), "");
+    assert.equal(readDescription(answer("a".repeat(5000)).body).length, DESCRIPTION_MAX_CHARS);
+    assert.equal(readDescription({}), "");
+    assert.equal(describeRequestBody({ bytes: Buffer.from("x"), mime: "image/png" }).model, undefined);
+  });
+
+  it("maxPerHour is kept in a file: a new worker does not reset it", async () => {
+    const runtime = { requestJson: async () => answer("Beschreibung.") };
+    const raw = describeCfg({ maxPerHour: 1 });
+    const t = setup({ raw, runtime });
+    t.job(t.file("a.jpg", jpegBuf(10, 10, 1)));
+    t.job(t.file("b.jpg", jpegBuf(10, 10, 2)), { sourceMessageId: "telegram:1:m2" });
+    await t.worker.runOnce();
+    await t.worker.runOnce();
+    assert.equal((await t.rows()).filter((row) => row.text).length, 1);
+    assert.equal(countDescribeTodos(t.base, AGENT), 1);
+    const fresh = createMediaWorker({ getConfig: () => raw, getSpace: async () => t.space, getEmbedder: () => t.embedder, getRuntime: () => runtime, baseDbPath: t.base, stateDir: t.state, now: () => t.clock.t });
+    await fresh.runOnce();
+    assert.equal(fresh.counters().describeRateLimited, 1, "the second worker sees the first one's request");
+    t.clock.t += 3_600_001;
+    await fresh.runOnce();
+    assert.equal((await t.rows()).filter((row) => row.text).length, 2);
+  });
+
+  it("an unreachable endpoint defers without burning the todo; a row with text or without a blob drops it", async () => {
+    let up = false;
+    const runtime = { requestJson: async () => (up ? answer("Text.") : { ok: false, code: "no-candidate" }) };
+    const t = setup({ raw: describeCfg({ maxPerHour: 50 }), runtime });
+    t.job(t.file("a.jpg", jpegBuf(10, 10)));
+    await t.worker.runOnce();
+    const res = await runDescribePass({ agentId: AGENT, baseDbPath: t.base, space: t.space, runtime, config: describeCfg({ maxPerHour: 50 }), now: () => t.clock.t });
+    assert.equal(res.status, "deferred");
+    assert.equal(listDescribeTodos(t.base, AGENT)[0].attempts, 0);
+    up = true;
+    const done = await runDescribePass({ agentId: AGENT, baseDbPath: t.base, space: t.space, runtime, config: describeCfg({ maxPerHour: 50 }), now: () => t.clock.t });
+    assert.equal(done.status, "described");
+    const none = await runDescribePass({ agentId: AGENT, baseDbPath: t.base, space: t.space, runtime, config: describeCfg({ maxPerHour: 50 }), now: () => t.clock.t });
+    assert.equal(none.status, "idle");
+  });
+});
+
+describe("media reconcile (option)", () => {
+  async function fixture(rows) {
+    const { DatabaseSync } = await import("node:sqlite");
+    const t = setup({ raw: config({ reconcile: { enabled: true } }) });
+    const dir = join(t.state, "agents", AGENT, "agent");
+    mkdirSync(dir, { recursive: true });
+    const db = new DatabaseSync(join(dir, "openclaw-agent.sqlite"));
+    db.exec("CREATE TABLE transcript_events (id INTEGER PRIMARY KEY, session_key TEXT, message_role TEXT, event_json TEXT, event_zstd BLOB)");
+    const insert = db.prepare("INSERT INTO transcript_events (session_key, message_role, event_json) VALUES (?, ?, ?)");
+    for (const [key, role, event] of rows) insert.run(key, role, JSON.stringify(event));
+    db.close();
+    return t;
+  }
+  const msg = (path, ts, id) => ({ message: { role: "user", content: "x", timestamp: ts, __openclaw: { transport: { messageId: id }, media: [{ path, kind: "image" }] } } });
+
+  it("adds media of the window as jobs through the live intake and nothing outside the window", async () => {
+    resetMediaIntakeCounters();
+    const t0 = setup();
+    const a = t0.file("old1.jpg", jpegBuf(10, 10, 1));
+    const b = t0.file("old2.jpg", jpegBuf(10, 10, 2));
+    const t = await fixture([[DIRECT, "user", msg(a, 1_800_000_000_100, "r1")], [DIRECT, "user", msg(b, 1_700_500_000_000, "r2")], [DIRECT, "assistant", msg(a, 1_800_000_000_200, "r3")]]);
+    // The fixture's worker has its own directories; point the intake at the first setup's inbound files.
+    const result = await runReconcile({
+      config: config({ reconcile: { enabled: true } }), agentId: AGENT, baseDbPath: t.base, stateDir: t.state, workspaceDir: t0.ws, sinceMs: 1_799_000_000_000, untilMs: 1_801_000_000_000,
+      provePrincipal: () => "telegram:55736530",
+    });
+    assert.equal(result.status, "done");
+    assert.equal(result.withMedia, 2, "the assistant message is not read");
+    assert.equal(result.counters.queued, 1);
+    assert.equal(result.counters.outsideWindow, 1);
+    assert.equal(countMediaJobs(t.base, AGENT), 1);
+  });
+
+  it("is off without reconcile.enabled, needs an explicit window and a proved user for direct chats", async () => {
+    resetMediaIntakeCounters();
+    const t = await fixture([[DIRECT, "user", msg("/nowhere/a.jpg", 1_800_000_000_100, "r1")]]);
+    const off = await runReconcile({ config: config(), agentId: AGENT, baseDbPath: t.base, stateDir: t.state, sinceMs: 1 });
+    assert.equal(off.status, "disabled");
+    const noWindow = await runReconcile({ config: config({ reconcile: { enabled: true } }), agentId: AGENT, baseDbPath: t.base, stateDir: t.state });
+    assert.equal(noWindow.status, "window_required");
+    const noUser = await runReconcile({ config: config({ reconcile: { enabled: true } }), agentId: AGENT, baseDbPath: t.base, stateDir: t.state, sinceMs: 1_799_000_000_000, untilMs: 1_801_000_000_000, workspaceDir: t.ws });
+    assert.equal(noUser.counters.skippedNoProvedUser, 1);
+    assert.equal(countMediaJobs(t.base, AGENT), 0);
+    const missing = await runReconcile({ config: config({ reconcile: { enabled: true } }), agentId: "heisenberg", baseDbPath: t.base, stateDir: t.state, sinceMs: 1 });
+    assert.equal(missing.status, "no_database");
+  });
+});
+
+describe("media command", () => {
+  const format = (value) => ({ text: JSON.stringify(value) });
+  it("status shows counters, run and reconcile go to the worker, a missing worker or unknown sub answers with text", async () => {
+    const calls = [];
+    const worker = {
+      status: () => ({ counters: { embedded: 2 } }), runOnce: async (o) => { calls.push(["run", o]); return { status: "ok", agents: [{ agentId: "main", embedded: 3, deferred: null }] }; },
+      reconcile: async (o) => { calls.push(["reconcile", o]); return { status: "done", examined: 4, withMedia: 1 }; },
+    };
+    const base = { locale: { lang: "de", tone: "neutral" }, worker, agentId: "main", formatJsonCommandResult: format };
+    assert.match((await runMediaCommand({ ...base, sub: "status", tokens: ["media"] })).text, /"embedded":2/);
+    assert.match((await runMediaCommand({ ...base, sub: "run", tokens: ["media", "run"] })).text, /eingebettet 3/);
+    assert.deepEqual(calls[0], ["run", { agentId: "main" }]);
+    assert.match((await runMediaCommand({ ...base, sub: "reconcile", tokens: ["media", "reconcile", "1700"] })).text, /geprüfte Ereignisse 4/);
+    assert.deepEqual(calls[1], ["reconcile", { agentId: "main", sinceMs: 1700, untilMs: undefined }]);
+    assert.match((await runMediaCommand({ ...base, sub: "reconcile", tokens: ["media", "reconcile"] })).text, /ausdrückliches Fenster/);
+    assert.match((await runMediaCommand({ ...base, sub: "nope", tokens: ["media", "nope"] })).text, /Medienraum/);
+    assert.match((await runMediaCommand({ ...base, worker: null, sub: "status", tokens: ["media"] })).text, /Medien-Worker läuft nicht/);
+  });
+
+  it("the branch is no job: the registry keeps its 20 names, and the command source gates the branch", () => {
+    assert.equal(JOB_NAMES.length, 20);
+    assert.ok(!JOB_NAMES.some((name) => /media/.test(name)));
+    const { plur1busCommand } = readRuntimeSources().engine;
+    assert.match(plur1busCommand, /actionKey === "media" && cfg\?\.mediaSpace\?\.enabled === true/);
+    assert.match(plur1busCommand, /await import\("\.\/media-command\.js"\)/);
+    assert.ok(!/from "\.\/media-command\.js"/.test(plur1busCommand), "no static import");
+    assert.match(plur1busCommand, /isHumanTurn\(agentContext\)\) return/);
+  });
+});
+
+describe("media worker registration", () => {
+  const SHA = "a".repeat(64);
+  const mediaProfile = { id: "gemma-media", model: "embeddinggemma", backend: "litert-lm", dimensions: 768, artifactSha256: SHA, media: { modalities: ["image", "audio"] } };
+
+  function fakeApi() {
+    const handlers = new Map();
+    const services = [];
+    return { api: { registrationMode: "full", on: (name, handler) => handlers.set(name, handler), registerService: (service) => services.push(service) }, handlers, services };
+  }
+  const OWNER = Symbol.for("plur1bus.openclaw.mediaWorkerOwner");
+  const handleOf = () => { const calls = []; return { calls, bindWorker: (w) => calls.push(w), space: async () => null, lifecycle: async () => null, assertWritable() {} }; };
+
+  it("is dormant without the flag, in a partial registration and without a handle: no service, no hook, no owner", () => {
+    const { api, handlers, services } = fakeApi();
+    const bridge = createMediaWorkerBridge();
+    assert.equal(registerMediaWorker({ api, cfg: {}, stateRoot: "/x", mediaSpaceHandle: handleOf(), bridge }), null);
+    assert.equal(registerMediaWorker({ api, cfg: { mediaSpace: { enabled: false } }, stateRoot: "/x", mediaSpaceHandle: handleOf(), bridge }), null);
+    assert.equal(registerMediaWorker({ api: { ...api, registrationMode: "setup-only" }, cfg: { mediaSpace: { enabled: true } }, stateRoot: "/x", mediaSpaceHandle: handleOf(), bridge }), null);
+    assert.equal(registerMediaWorker({ api, cfg: { mediaSpace: { enabled: true } }, stateRoot: "/x", mediaSpaceHandle: null, bridge }), null);
+    assert.equal(handlers.size + services.length, 0);
+    assert.equal(globalThis[OWNER], undefined);
+    assert.equal(bridge.resolveIdentity(), null);
+  });
+
+  it("picks the media profile of an enabled endpoint first, else the first profile with a media block", () => {
+    const resolve = (local, id) => local.embeddingProfiles.find((p) => p.id === id) ?? null;
+    const plain = { id: "text", media: undefined };
+    assert.equal(pickMediaProfile(null, resolve), null);
+    assert.equal(pickMediaProfile({ embeddingProfiles: [plain], endpoints: [] }, resolve), null);
+    assert.equal(pickMediaProfile({ embeddingProfiles: [plain, mediaProfile], endpoints: [] }, resolve).id, "gemma-media");
+    const other = { ...mediaProfile, id: "other" };
+    assert.equal(pickMediaProfile({ embeddingProfiles: [mediaProfile, other], endpoints: [{ mediaEmbedding: { enabled: true, profile: "other" } }] }, resolve).id, "other");
+  });
+
+  it("one worker and one timer per state root across a double registration and a takeover; stop closes it", async () => {
+    const root = makeTempDir("media-worker-reg-");
+    const cfg = { mediaSpace: { enabled: true }, localInference: { embeddingProfiles: [mediaProfile] } };
+    const timers = [];
+    const workerOptions = { setTimer: (fn, ms) => { const h = { fn, ms, unref() {} }; timers.push(h); return h; }, clearTimer() {} };
+    const bridgeA = createMediaWorkerBridge();
+    const bridgeB = createMediaWorkerBridge();
+    const a = fakeApi();
+    const b = fakeApi();
+    const handleA = handleOf();
+    const handleB = handleOf();
+    const first = registerMediaWorker({ api: a.api, cfg, host: { stateDir: root }, stateRoot: root, mediaSpaceHandle: handleA, bridge: bridgeA, workerOptions });
+    const second = registerMediaWorker({ api: b.api, cfg, host: { stateDir: root }, stateRoot: root, mediaSpaceHandle: handleB, bridge: bridgeB, workerOptions });
+    first.registerLifecycle();
+    second.registerLifecycle();
+    assert.deepEqual([...a.handlers.keys()], ["gateway_start", "gateway_stop"]);
+    assert.equal(a.services.length, 1);
+    try {
+      await first.activate();
+      await second.activate();
+      assert.equal(timers.length, 1, "exactly one timer");
+      assert.strictEqual(first.worker(), second.worker(), "one worker");
+      assert.ok(bridgeA.resolveIdentity() && bridgeB.resolveIdentity(), "both generations get the media identity");
+      assert.equal(bridgeA.resolveIdentity().dimension, 768);
+      assert.equal(handleA.calls.at(-1), null, "the old engine no longer holds the worker");
+      assert.strictEqual(handleB.calls.at(-1), second.worker());
+      await second.worker().stop();
+      await second.activate();
+      assert.equal(timers.length, 2, "a worker stopped by the old engine's shutdown is started again by the successor, with one new timer");
+      await b.handlers.get("gateway_stop")();
+      assert.equal(second.worker(), null);
+      assert.equal(globalThis[OWNER], undefined);
+    } finally {
+      if (globalThis[OWNER]) await globalThis[OWNER].worker.stop();
+      delete globalThis[OWNER];
+    }
+  });
+
+  it("without a media profile the store stays closed and a warning is logged", async () => {
+    const root = makeTempDir("media-worker-noprofile-");
+    const warnings = [];
+    const bridge = createMediaWorkerBridge();
+    const { api } = fakeApi();
+    const reg = registerMediaWorker({
+      api, cfg: { mediaSpace: { enabled: true } }, host: { stateDir: root }, stateRoot: root, mediaSpaceHandle: handleOf(), bridge,
+      logger: { warn: (m) => warnings.push(m) }, workerOptions: { setTimer: () => ({ unref() {} }), clearTimer() {} },
+    });
+    try {
+      await reg.activate();
+      assert.equal(bridge.resolveIdentity(), null);
+      assert.ok(warnings.some((m) => /no embedding profile/.test(m)));
+    } finally {
+      await globalThis[OWNER]?.worker.stop();
+      delete globalThis[OWNER];
+    }
+  });
+});
+
+describe("off parity of package B1-7", () => {
+  it("loading the registration, the command and the engine pulls in no media module and a dormant registration starts nothing", () => {
+    const logFile = join(makeTempDir("media-worker-spy-"), "resolved.log");
+    const hook = `import { appendFileSync } from "node:fs"; export async function resolve(specifier, context, next) { const out = await next(specifier, context); if (/\\/(lib\\/media\\/|engine\\/store\\/media-db\\.js|engine\\/jobs\\/media-|engine\\/commands\\/media-command|lib\\/providers\\/embedding-media-inference)/.test(out.url)) appendFileSync(${JSON.stringify(logFile)}, out.url + "\\n"); return out; }`;
+    const script = `
+      import { register } from "node:module";
+      register("data:text/javascript," + encodeURIComponent(${JSON.stringify(hook)}), import.meta.url);
+      const m = await import(${JSON.stringify(pathToFileURL(join(ROOT, "adapter/openclaw/register-media-worker.js")).href)});
+      await import(${JSON.stringify(pathToFileURL(join(ROOT, "engine/commands/plur1bus-command.js")).href)});
+      await import(${JSON.stringify(pathToFileURL(join(ROOT, "adapter/openclaw/plugin.js")).href)});
+      const calls = []; let timers = 0; const real = globalThis.setTimeout; globalThis.setTimeout = (...a) => { timers += 1; return real(...a); };
+      const api = { registrationMode: "full", on: () => calls.push("on"), registerService: () => calls.push("service") };
+      const out = m.registerMediaWorker({ api, cfg: { mediaSpace: {} }, stateRoot: "/x", mediaSpaceHandle: {}, bridge: m.createMediaWorkerBridge() });
+      process.stdout.write(JSON.stringify({ out, calls, timers }));
+      process.exit(0);
+    `;
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], { cwd: ROOT, encoding: "utf8", timeout: 120_000 });
+    assert.equal(child.status, 0, child.stderr);
+    assert.deepEqual(JSON.parse(child.stdout), { out: null, calls: [], timers: 0 });
+    assert.equal(existsSync(logFile) ? readFileSync(logFile, "utf8") : "", "", "no media module was resolved");
+  });
+
+  it("the plugin anchor and the gateway wiring only name the registration; the media modules are imported dynamically", () => {
+    const { plugin, gateway, mediaWorker } = readRuntimeSources().adapter;
+    assert.match(plugin, /registerMediaWorker\(\{/);
+    assert.match(gateway, /mediaWorker\?\.registerLifecycle\(\)/);
+    for (const source of [mediaWorker]) {
+      const statics = source.split("\n").filter((line) => /^\s*import\s[^;]*from\s+["'][^"']*(lib\/media\/|engine\/jobs\/media|store\/media-db|embedding-media-inference)/.test(line));
+      assert.deepEqual(statics, []);
+    }
+    assert.match(mediaWorker, /import\("\.\.\/\.\.\/engine\/jobs\/media-embed\.js"\)/);
+  });
+});
+
+describe("wiring of package B1-7", () => {
+  it("the engine pauses the worker for a hard delete, hands the gate to it and stops it before the pools close", () => {
+    const engine = readFileSync(join(ROOT, "engine/create-engine.js"), "utf8");
+    assert.match(engine, /withWorkerPaused: \(agentId, fn\) => \(mediaWorker\?\.withPaused \? mediaWorker\.withPaused\(agentId, fn\) : fn\(\)\)/);
+    assert.match(engine, /assertWritable: \(operation\) => memoryMaintenanceGate\.assertWritable\(operation\)/);
+    assert.match(engine, /const worker = mediaWorker;\s*\n\s*mediaWorker = null;\s*\n\s*await worker\?\.stop\?\.\(\);/);
+    assert.match(engine, /getMediaWorker: \(\) => mediaSpaceHandle\?\.worker\?\.\(\) \?\? null/);
+  });
+
+  it("the /state line exists in both languages and only the enabled worker adds it", () => {
+    const line = (lang) => t("media.status.line", { lang, vars: { capture: "on", queued: 2, embedded: 5, rejected: 1, deferred: 0 } });
+    assert.match(line("de"), /Medienraum: Aufnahme on, wartend 2, eingebettet 5, abgelehnt 1, zurückgestellt 0/);
+    assert.match(line("en"), /Media space: capture on, queued 2, embedded 5/);
+    const commands = readFileSync(join(ROOT, "adapter/openclaw/register-commands.js"), "utf8");
+    assert.match(commands, /cfg\.mediaSpace\?\.enabled === true \? mediaWorker\?\.worker\(\)\?\.status\(\) : null/);
+  });
+});
