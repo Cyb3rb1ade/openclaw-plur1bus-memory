@@ -78,9 +78,15 @@ je Workspace in `vectors.<n>.f32` und `vector-index.json`, im alten Raum.
   Raums liest sich als leer und wird nicht beschrieben, auch bei gleicher
   Dimension. Ohne Marke (jede Installation vor einem Umschalten) ändert sich
   nichts.
-- Vektoren von Verhaltenskarten, Turn-Journal und veralteten Kandidaten gehören
-  nicht dazu; sie verlassen den Live-Index. `neo`-Status und Umschalt-Ergebnis
-  nennen die Zahl je Workspace (`unmigratedVectors`). Sie bleiben in
+- Vektoren von Verhaltenskarten und Turn-Journal werden je Generation im
+  Neo-Sidecar ebenfalls neu eingebettet, aus demselben Text wie beim
+  ursprünglichen Schreiben (`statement`, sonst `content`; jüngste Revision der
+  Journale, nie `rebuildCandidateIndex`). Fortsetzbar wie die Kandidaten. Ohne
+  Text (leerer Eintrag, Datensatz nicht mehr in den Journalen) wird nichts
+  erfunden: Status und Umschalt-Ergebnis nennen je Workspace `behavior`, `turn`,
+  `stale` und `missing` samt `missingIds` (bis 20). Diese Vektoren und
+  veraltete Kandidaten verlassen den Live-Index; ihre Zahl steht je Workspace
+  in `unmigratedVectors`. Sie bleiben in
   `neo-backup/`. Solange eine Generation den Sidecar übernommen hat
   (`adopted`), verweigern `discard` und `cleanup` ihr Löschen; `cancel` und
   `discard` spielen den alten Sidecar vorher zurück. Gelingt das für einen

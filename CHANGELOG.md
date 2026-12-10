@@ -7,6 +7,10 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+### Geändert
+
+- **Re-Embedding, Neo-Vektoren:** Vektoren von Verhaltenskarten und Turn-Journal werden im Neo-Sidecar je Generation ebenfalls neu eingebettet, aus `statement` bzw. `content` der jüngsten Journal-Revision (nie aus `rebuildCandidateIndex`), fortsetzbar wie die Kandidaten. Einträge ohne Text werden je Workspace gemeldet (`missing`, `missingIds`), nicht erfunden.
+
 ### Behoben
 
 - **Re-Embedding, Sperrzeit:** Das Zeitlimit für die Sperre der Schreiber (`freezeMaxMs`) gilt jetzt auch für Validierung und Prüfabfragen. Überschreitet eine davon es, wird die Sperre aufgehoben und die Migration endet mit `validation_timeout`.
