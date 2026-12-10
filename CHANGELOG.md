@@ -33,6 +33,7 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 - **Eigene Adresse: Namensauflösung und Secret-Verweis zählen zum Zeitlimit.** Eine hängende DNS-Abfrage hielt den Recall länger auf als sein Budget.
 - **`decision set-custom` rechnet auf dem Stand der Datei**, nicht auf der Kopie im Speicher, und macht eine von Hand geänderte Einstellung nicht mehr rückgängig.
 - **Anzeige:** Eine TypeSafe-Route zeigt kein „noch nicht bestätigt“ mehr; „läuft wie bisher“ erscheint nur noch, wo eine eigene Adresse nichts Wartendes hat.
+- **Abhängigkeiten:** `protobufjs` 7.6.5 → 7.6.6 im Lockfile (über die optionale Local Inference, GHSA-vr58-973w-rrxh und GHSA-85hq-9rm8-3w8q). `npm audit --omit=dev` meldet wieder 0.
 - Metadaten-Adressen wie 100.100.100.200 gelten als verboten; die Zahl der gesendeten Fragen im Recall-Filter zählt nur Anfragen, die den Rechner verlassen haben; die Control-UI zeigt die neuen Ergebnistexte auf Deutsch.
 
 ## [7.26.1] — 2026-12-10
