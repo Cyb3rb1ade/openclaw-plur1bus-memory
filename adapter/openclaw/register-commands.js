@@ -125,7 +125,11 @@ export function registerChatCommands(ctx) {
     pool,
     recallQueryLlmCfg,
     reembeddingConfigMutationAvailable,
+    reembeddingActiveFingerprint,
     reembeddingCoordinator,
+    reembeddingDriver,
+    reembeddingEstimate,
+    reembeddingLifecycle,
     reembeddingStateStore,
     reembeddingSwitchRuntime,
     registerPluginCommand,
@@ -701,6 +705,11 @@ export function registerChatCommands(ctx) {
       api,
       coordinator: reembeddingCoordinator,
       switchRuntime: reembeddingSwitchRuntime,
+      driver: reembeddingDriver,
+      lifecycle: reembeddingLifecycle,
+      estimate: reembeddingEstimate,
+      stateStore: reembeddingStateStore,
+      activeFingerprint: reembeddingActiveFingerprint,
     });
     // The vault confirmation flow existed but had no caller, so every
     // install stayed pending with no way to finish setup.

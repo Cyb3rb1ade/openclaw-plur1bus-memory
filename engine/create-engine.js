@@ -33,6 +33,8 @@ import { createLanceGenerationBackend } from "../lib/reembedding/lance-backend.j
 import { createReembeddingCoordinator } from "../lib/reembedding/coordinator.js";
 import { createReembeddingSwitchRecovery, createReembeddingSwitchRuntime } from "../lib/reembedding/switch-runtime.js";
 import { createReembeddingLifecycle } from "../lib/reembedding/lifecycle.js";
+import { createCopyDriver } from "../lib/reembedding/copy-driver.js";
+import { estimateReembedding } from "../lib/reembedding/estimate.js";
 import { createGenerationRuntimeProbe } from "../lib/reembedding/runtime-probe.js";
 import { createFailedModelPreparationCoordinator, createModelPreparationCoordinator } from "../lib/model-preparation/coordinator.js";
 import { embeddingFingerprintId } from "../lib/reembedding/fingerprint.js";
@@ -2111,6 +2113,22 @@ export function createEngine(host, config, testOptions = {}) {
     const freeBytes = Math.floor(Number(disk.bavail) * Number(disk.bsize));
     return { freeBytes: Math.min(Number.MAX_SAFE_INTEGER, freeBytes) };
   };
+  const reembeddingValidationProbes = async ({ record, backend, provider }) => {
+    const table = record.source.tables.find((candidate) => candidate.rowCount > 0);
+    // A source without memories (an agent's table that exists but is empty) has nothing to recall: the generation
+    // check before this probe is the whole validation. Rows written since the plan are source drift, refused earlier.
+    if (!table) return { semanticRecall: true, validationMemoryId: null, validationTable: null };
+    const [sourceRow] = await backend.readSourceBatch(table.tableId, { offset: 0, limit: 1 });
+    if (!sourceRow || typeof sourceRow.text !== "string" || !sourceRow.text.trim()) {
+      throw new Error("reembedding semantic validation source memory is invalid");
+    }
+    const queryVector = await embedWithTargetProvider(provider, sourceRow.text, "query");
+    const recalled = await backend.searchTarget(record.target.generation, table.tableId, queryVector, { limit: 5 });
+    if (!recalled.some((candidate) => candidate.id === sourceRow.id)) {
+      throw new Error("reembedding target generation did not recall the source validation memory");
+    }
+    return { semanticRecall: true, validationMemoryId: sourceRow.id, validationTable: table.tableId };
+  };
   const reembeddingCoordinator = createReembeddingCoordinator({
     stateStore: reembeddingStateStore,
     backend: reembeddingBackend,
@@ -2153,22 +2171,7 @@ export function createEngine(host, config, testOptions = {}) {
       },
     },
     readPolicySnapshot: async () => workspacePolicyStore.list(),
-    runValidationProbes: async ({ record, backend, provider }) => {
-      const table = record.source.tables.find((candidate) => candidate.rowCount > 0);
-      // A source without memories (an agent's table that exists but is empty) has nothing to recall: the generation
-      // check before this probe is the whole validation. Rows written since the plan are source drift, refused earlier.
-      if (!table) return { semanticRecall: true, validationMemoryId: null, validationTable: null };
-      const [sourceRow] = await backend.readSourceBatch(table.tableId, { offset: 0, limit: 1 });
-      if (!sourceRow || typeof sourceRow.text !== "string" || !sourceRow.text.trim()) {
-        throw new Error("reembedding semantic validation source memory is invalid");
-      }
-      const queryVector = await embedWithTargetProvider(provider, sourceRow.text, "query");
-      const recalled = await backend.searchTarget(record.target.generation, table.tableId, queryVector, { limit: 5 });
-      if (!recalled.some((candidate) => candidate.id === sourceRow.id)) {
-        throw new Error("reembedding target generation did not recall the source validation memory");
-      }
-      return { semanticRecall: true, validationMemoryId: sourceRow.id, validationTable: table.tableId };
-    },
+    runValidationProbes: reembeddingValidationProbes,
   });
   let modelPreparationCoordinator = null;
   if (cfg.modelPreparation) {
@@ -2190,6 +2193,42 @@ export function createEngine(host, config, testOptions = {}) {
       });
     }
   }
+  // 7.27.0: the background copy driver. Creating it starts nothing; a job runs only after an explicit start().
+  const reembeddingDriver = createCopyDriver({
+    coordinator: reembeddingCoordinator,
+    stateStore: reembeddingStateStore,
+    backend: reembeddingBackend,
+    maintenanceGate: memoryMaintenanceGate,
+    runValidationProbes: reembeddingValidationProbes,
+    logger: host.logger,
+  });
+  // 7.27.0: cost/size estimate. Reads only; a provider is called only for an explicit timing probe.
+  const reembeddingEstimate = async ({ target, probe = false } = {}) => {
+    const [inventory] = await reembeddingBackend.inventoryActiveGeneration();
+    return estimateReembedding({
+      inventory,
+      target,
+      backend: reembeddingBackend,
+      statDisk: readReembeddingDiskStatus,
+      probe,
+      ...(probe
+        ? {
+            embedProbe: async ({ target: probeTarget, texts }) => {
+              const provider = await createTargetEmbeddingProvider(probeTarget);
+              let operationError = null;
+              try {
+                if (typeof provider.embedBatch === "function") await provider.embedBatch(texts, 3, { purpose: "reembedding" });
+                else for (const text of texts) await embedWithTargetProvider(provider, text, "passage");
+              } catch (error) {
+                operationError = error;
+              }
+              await shutdownTargetProvider(provider, operationError);
+              if (operationError) throw operationError;
+            },
+          }
+        : {}),
+    });
+  };
   const reembeddingConfigMutationAvailable = typeof host.runtime?.config?.mutateConfigFile === "function";
   const reembeddingSelectionMutator = reembeddingConfigMutationAvailable
     ? (capabilities.createEmbeddingSelectionMutator?.() ?? null)
@@ -2200,6 +2239,7 @@ export function createEngine(host, config, testOptions = {}) {
         maintenanceGate: memoryMaintenanceGate,
         mutateSelection: reembeddingSelectionMutator,
         readActiveSelection: readPersistedReembeddingSelection,
+        verifySourceUnchanged: reembeddingDriver.verifySourceUnchanged,
         generationExists: async (generation) => {
           try { return Boolean(await reembeddingBackend.describeGeneration(generation)); } catch { return false; }
         },
@@ -2223,6 +2263,7 @@ export function createEngine(host, config, testOptions = {}) {
   const reembeddingLifecycle = createReembeddingLifecycle({
     stateStore: reembeddingStateStore,
     backend: reembeddingBackend,
+    driver: reembeddingDriver,
     readActiveSelection: readPersistedReembeddingSelection,
     activeGeneration: () => (embeddingGenerationLayout.selection.mode === "generation" ? embeddingGenerationLayout.selection.generation : null),
     appendAudit: (entry) => appendDestructiveOpLog(baseDbPath, entry),
@@ -3534,7 +3575,10 @@ export function createEngine(host, config, testOptions = {}) {
     recallMinScore,
     recallQueryLlmCfg,
     reembeddingConfigMutationAvailable,
+    reembeddingActiveFingerprint: () => activeEmbeddingFingerprint,
     reembeddingCoordinator,
+    reembeddingDriver,
+    reembeddingEstimate,
     reembeddingLifecycle,
     reembeddingStateStore,
     reembeddingSwitchRecovery,

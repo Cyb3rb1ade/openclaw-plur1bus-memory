@@ -341,6 +341,8 @@ export const DEPLOY_FILES = [
   "lib/reembedding/confirmation.js",
   "lib/reembedding/coordinator.js",
   "lib/reembedding/copy-driver.js",
+  "lib/reembedding/endpoint-policy.js",
+  "lib/reembedding/estimate.js",
   "lib/reembedding/fingerprint.js",
   "lib/reembedding/generation-layout.js",
   "lib/reembedding/lance-backend.js",
@@ -350,6 +352,7 @@ export const DEPLOY_FILES = [
   "lib/reembedding/runtime-probe.js",
   "lib/reembedding/state-store.js",
   "lib/reembedding/switch-runtime.js",
+  "lib/reembedding/targets.js",
   // ── emotion / meta-cognition ──────────────────────────────────────────────
   "lib/emotion.js",
   "lib/emotion-engine.js",
