@@ -82,6 +82,7 @@ LiteRT-LM 0.20.1 lehnt OGG/Opus ab (Telegram-Sprachnachrichten) und ebenso WebP.
 - Ohne ffmpeg-Schalter werden nur MP3, WAV (FLAC nach Tiefenprobe), JPEG und PNG eingebettet. Sprachnachrichten und WebP werden mit `rejected: no_decoder` abgewiesen; das Host-Transkript liegt trotzdem als Textzeile vor.
 - Mit `transcode.ffmpeg: true`: OGG/Opus nach WAV (16 kHz, mono), WebP nach JPEG, Verkleinerung auf `imageMaxEdgePx`.
 - ffmpeg wird nur erkannt (`ffmpegPath` oder `PATH`), nie heruntergeladen. Aufruf mit fester Argumentliste ohne Shell, `-nostdin`, erzwungenem Eingangsformat aus der Magic-Byte-Bestimmung, `-threads 1`, Zeit-, Größen- und Dauergrenze, niedriger Priorität, eigenem `0700`-Temp-Verzeichnis. stderr wird nie gespeichert oder geloggt.
+- Das ffmpeg-Kind bekommt eine Minimal-Umgebung (`PATH=/usr/bin:/bin`, `TMPDIR`, `HOME` und `LANG` zeigen auf den Temp-Ordner, der zugleich das Arbeitsverzeichnis ist): kein Gateway-Schlüssel, kein Token, nichts vom Eltern-Prozess. Die Eingabe ist eine fremde Datei, ein Fehler im Decoder findet so nichts zu lesen.
 - Die Tiefenprobe (`media detect`) prüft mit einer festen, eingebauten OGG/Opus-Probe, ob die Wandlung funktioniert.
 - Kein JS- oder WASM-Decoder.
 
@@ -104,10 +105,10 @@ LiteRT-LM 0.20.1 lehnt OGG/Opus ab (Telegram-Sprachnachrichten) und ebenso WebP.
 | `endpoint <id> --kind embedding\|description [...]`, `ack`, `revoke` | Medienfelder eines Endpunkts, Egress-Bestätigung |
 | `purge [--agent] [--older-than]` | abgelaufene Zeilen hart löschen |
 | `delete <id> --agent <id> [--with-text] [--list-snapshots]` | eine Zeile hart löschen |
-| `reembed` | liest nur den Bericht, startet nichts (siehe unten) |
+| `reembed` | antwortet in diesem Stand immer `runtime_unavailable` (nicht verdrahtet, siehe unten) |
 | `bench` | Verweis auf das Messwerkzeug |
 
-Dazu `openclaw plur1bus instance install --slot media|vision` (mit `--wheel-dir`, `--accept-download`, `--mmproj`). Gateway-Methoden: `plur1bus.media.status` (`operator.read`), `plur1bus.media.admin` (`operator.admin`). Das Dashboard hat eine Karte "Medienraum" in der Control-UI (nur mit Admin und `controlUi.writeActions: "all"`); die serverseitig gerenderte Seite zeigt keine Medien-Karte. `media reembed` ist noch nicht an das Re-Embedding angeschlossen; der Lauf selbst geschieht über `plur1bus-reembedding` (`docs/reembedding.md`).
+Dazu `openclaw plur1bus instance install --slot media|vision` (mit `--wheel-dir`, `--accept-download`, `--mmproj`). Gateway-Methoden: `plur1bus.media.status` (`operator.read`), `plur1bus.media.admin` (`operator.admin`). `media status` und `media enable` laufen über Gateway-Methoden (`plur1bus.media.status`, `plur1bus.media.admin`) und den CLI-Zweig `openclaw plur1bus media`, die bewusst auch ohne `mediaSpace`-Block registriert sind (das erste Einschalten läuft über sie); ohne Block antworten sie nur `configured: false` und laden, starten und legen nichts an. Das ist die einzige Ausnahme von der Aus-Parität bei den Gateway-Methoden. Das Dashboard hat eine Karte "Medienraum" in der Control-UI (nur mit Admin und `controlUi.writeActions: "all"`); die serverseitig gerenderte Seite zeigt keine Medien-Karte. `media reembed` ist noch nicht an das Re-Embedding angeschlossen und antwortet immer `runtime_unavailable`. Auch `plur1bus-reembedding` reicht den Medienraum nicht ein (`space_not_supported`): Der Medienraum ist in diesem Stand weder per CLI noch über `plur1bus-reembedding` migrierbar. Der Baustein (`lib/media/reembed.js`) ist getestet, aber ohne Aufrufer.
 
 ## Datenschutz
 
@@ -126,8 +127,11 @@ Dazu `openclaw plur1bus instance install --slot media|vision` (mit `--wheel-dir`
 4. Blob-Datei löschen, leere Verzeichnisse aufräumen.
 5. Versionsbereinigung (`optimize` mit `cleanupOlderThan`) und anschließende **Prüfung** der Datendateien auf Zeilen-Id, abgeleiteten Text und die 3.072 Vektor-Bytes. Ein Fund, eine belegte Sperre oder ein Fehler ergibt `delete_incomplete` ("nicht vollständig gelöscht"), nie Erfolg.
 6. Audit-Eintrag je Zeile im Löschprotokoll.
+7. Grabstein: Die Zeilen-Id wird unter `.media-queue/<Agent>/deleted/` vermerkt. Das Aufräumen der Seen-Marken (nach 30 Tagen) fasst ihn nie an; der Worker nimmt ein Medium mit Grabstein nicht wieder auf, auch wenn der Host die Datei und die Nachricht noch hat. Der Grabstein enthält nur die abgeleitete Zeilen-Id, keinen Inhalt.
 
 Die Textzeile derselben Quell-Nachricht (Host-Transkript) bleibt stehen. `media delete` zeigt sie an; `--with-text` vergisst sie zusätzlich. Wird umgekehrt die Textzeile vergessen, geht die Medienzeile mit.
+
+**Nicht verifizierte Löschungen:** Bei `delete_incomplete` ist die Zeile schon aus der Tabelle entfernt; ihr Klartext liegt bis zur Prüfung in `pending-verify-*` und die Sicherung der übrigen Zeilen in `rewrite-backup-*` im Medien-Archiv. Das Aufräumen (alle 6 Stunden je Agent) und `media purge` prüfen solche Fälle erneut und räumen beide Dateien bei Erfolg ab. Was nicht zu vollenden ist, läuft mit dem Archiv nach `archiveRetentionDays` ab (mit Audit), ebenso Blob-Kopien im Archiv ohne lesbaren Eintrag.
 
 **Snapshots werden nie verändert.** `--list-snapshots` nennt die Snapshots, die das Medium noch halten. Wer es dort ebenfalls loswerden will, muss die Snapshots selbst entfernen.
 

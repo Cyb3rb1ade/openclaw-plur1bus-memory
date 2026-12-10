@@ -56,3 +56,17 @@ test("every runtime file the media packages added is in DEPLOY_FILES and exists"
     assert.ok(DEPLOY_FILES.includes(file), `${file} missing in DEPLOY_FILES`);
   }
 });
+
+test("the docs say that media reembed is not wired, never that it reports or that plur1bus-reembedding runs the media space", () => {
+  for (const name of ["docs/media-space.md", "docs/reembedding.md"]) {
+    const text = read(name);
+    assert.doesNotMatch(text, /liest nur den Bericht|zeigt in diesem Stand nur den Bericht|Lauf selbst geschieht über/, name);
+    assert.match(text, /runtime_unavailable/, name);
+  }
+  assert.doesNotMatch(read("CHANGELOG.md"), /Umschalten, CLI und Dashboard folgen mit B1-10/);
+});
+
+test("media-space.md documents the tombstone, the verification of incomplete deletes and the ffmpeg child environment", () => {
+  const text = read("docs/media-space.md");
+  for (const needle of ["Grabstein", "pending-verify-*", "rewrite-backup-*", "Minimal-Umgebung", "bewusst auch ohne `mediaSpace`-Block registriert"]) assert.ok(text.includes(needle), needle);
+});

@@ -324,8 +324,10 @@ export function registerMediaCli(root, {
       const result = await send(INSTANCE_ADMIN_METHOD, plan.request, "operator.admin");
       if ((plan.request.operation === "acknowledge-media-egress") && result?.ok) {
         const status = await send(INSTANCE_STATUS_METHOD, {}, "operator.read").catch(() => null);
-        const slotted = (status?.instance?.local ?? []).some((slot) => slot.slot === "media");
-        return emit({ ...result, notice: mediaEgressNotice({ kind: plan.request.kind, host: result.host, litert: slotted }) });
+        // The warning is about the backend of the endpoint that was confirmed, not about a local slot that happens to exist.
+        const endpoint = (status?.instance?.endpoints ?? []).find((entry) => entry?.id === plan.request.id);
+        const litert = plan.request.kind === "mediaEmbedding" && endpoint?.backend === "litert-lm";
+        return emit({ ...result, notice: mediaEgressNotice({ kind: plan.request.kind, host: result.host, litert }) });
       }
       return emit(result);
     }

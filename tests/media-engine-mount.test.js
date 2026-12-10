@@ -8,8 +8,8 @@ import { makeTempDir } from "./helpers/temp-dir.js";
 import { readRuntimeSources } from "./helpers/runtime-sources.js";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const MEDIA_MODULES = /\/(lib\/media\/|engine\/store\/media-db\.js)/;
-const SPY_HOOK = (logFile) => `import { appendFileSync } from "node:fs"; export async function resolve(specifier, context, next) { const out = await next(specifier, context); if (/\\/(lib\\/media\\/|engine\\/store\\/media-db\\.js)/.test(out.url)) appendFileSync(${JSON.stringify(logFile)}, out.url + "\\n"); return out; }`;
+const MEDIA_MODULES = /\/(lib\/media\/|engine\/store\/media-db\.js|engine\/capture\/media-intake\.js|engine\/jobs\/media-|lib\/providers\/embedding-media-inference\.js|lib\/local-inference\/(litert-install|litert-output|media-probe)\.js)/;
+const SPY_HOOK = (logFile) => `import { appendFileSync } from "node:fs"; export async function resolve(specifier, context, next) { const out = await next(specifier, context); if (/\\/(lib\\/media\\/|engine\\/store\\/media-db\\.js|engine\\/capture\\/media-intake\\.js|engine\\/jobs\\/media-|lib\\/providers\\/embedding-media-inference\\.js|lib\\/local-inference\\/(litert-install|litert-output|media-probe)\\.js)/.test(out.url)) appendFileSync(${JSON.stringify(logFile)}, out.url + "\\n"); return out; }`;
 
 /** Run the engine child with a resolve hook; returns its JSON and the media modules it resolved. */
 function run(cfg, mode) {

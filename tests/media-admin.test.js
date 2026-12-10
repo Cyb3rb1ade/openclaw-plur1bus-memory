@@ -306,3 +306,29 @@ test("the CLI asks for missing limits at a terminal and sends the answers; it al
   assert.match(written.at(-1), /Anfragetexte/);
   assert.match(mediaEgressNotice({ kind: "mediaEmbedding", host: "h", litert: true }), /keine Authentifizierung/);
 });
+
+test("the CLI egress notice names LiteRT only for an embedding endpoint with the litert-lm backend, not for a local slot or another backend", async () => {
+  const notice = async (kind, backend, withSlot) => {
+    const written = [];
+    const gateway = async (_method, _opts, params) => {
+      if (params.operation === "acknowledge-media-egress") return { ok: true, code: "acknowledge_media_egress", host: "gpu.example" };
+      return { instance: { endpoints: [{ id: "gpu1", backend }], local: withSlot ? [{ slot: "media" }] : [] } };
+    };
+    const root = new Command();
+    root.exitOverride();
+    registerMediaCli(root, { callGateway: gateway, write: (line) => written.push(line), setExitCode: () => {} });
+    await root.parseAsync(["node", "x", "media", "ack", "gpu1", "--kind", kind]);
+    return written.at(-1);
+  };
+  assert.match(await notice("embedding", "litert-lm", false), /keine Authentifizierung/, "external litert endpoint without a local slot");
+  assert.doesNotMatch(await notice("embedding", "llama.cpp", true), /keine Authentifizierung/, "a local slot does not matter");
+  assert.doesNotMatch(await notice("description", "litert-lm", false), /keine Authentifizierung/, "description endpoint");
+});
+
+test("status lists the backend of a media endpoint", async () => {
+  const admin = createMediaAdmin({
+    liveConfig: () => ({ enabled: true }), writer: null, baseDbPath: makeTempDir("media-admin-"),
+    instance: () => ({ snapshot: () => ({ instance: { uses: {}, endpoints: [{ id: "g", host: "h", backend: "litert-lm", state: "healthy", media: { embedding: null, description: null } }], local: [] } }) }),
+  });
+  assert.equal((await admin.status()).instance.endpoints[0].backend, "litert-lm");
+});

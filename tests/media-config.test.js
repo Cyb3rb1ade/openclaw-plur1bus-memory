@@ -190,7 +190,7 @@ test("off-parity: no existing runtime file imports lib/media/config.js staticall
   assert.deepEqual(offenders, [], "the media config is loaded with import() behind the mediaSpace gate only");
 });
 
-const SPY_HOOK = (logFile) => `import { appendFileSync } from "node:fs"; export async function resolve(specifier, context, next) { const out = await next(specifier, context); if (/\\/lib\\/media\\//.test(out.url)) appendFileSync(${JSON.stringify(logFile)}, out.url + "\\n"); return out; }`;
+const SPY_HOOK = (logFile) => `import { appendFileSync } from "node:fs"; export async function resolve(specifier, context, next) { const out = await next(specifier, context); if (/\\/(lib\\/media\\/|engine\\/store\\/media-db\\.js|engine\\/capture\\/media-intake\\.js|engine\\/jobs\\/media-|lib\\/providers\\/embedding-media-inference\\.js|lib\\/local-inference\\/(litert-install|litert-output|media-probe)\\.js)/.test(out.url)) appendFileSync(${JSON.stringify(logFile)}, out.url + "\\n"); return out; }`;
 
 /** Run spy-child.mjs with a resolve hook; returns the child's JSON result and the lib/media modules it resolved. */
 function spyRun(cfg, { control = false } = {}) {

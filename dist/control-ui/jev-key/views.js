@@ -3203,15 +3203,32 @@ export function renderMediaCard(doc, ctx) {
     el(doc, "dt", { text: t("mediaLblRecall") }), el(doc, "dd", { text: cfg.recall?.mode ?? "off" }),
     el(doc, "dt", { text: t("mediaLblDescribe") }), el(doc, "dd", { text: cfg.describe?.enabled ? t("mediaOn") : t("mediaOff") }),
     el(doc, "dt", { text: t("mediaLblFfmpeg") }), el(doc, "dd", { text: `${raw.ffmpeg?.enabled ? t("mediaOn") : t("mediaOff")} (${raw.ffmpeg?.available ? t("mediaAvailable") : t("mediaMissing")})` }),
+    el(doc, "dt", { text: t("mediaLblUses") }), el(doc, "dd", { "data-media-uses": "true", text: raw.instance
+      ? `${t("mediaKindEmbedding")}: ${raw.instance.uses?.mediaEmbedding ?? "off"}, ${t("mediaKindDescription")}: ${raw.instance.uses?.imageDescription ?? "off"}` : "—" }),
+    el(doc, "dt", { text: t("mediaLblSlots") }), el(doc, "dd", { "data-media-slots": "true", text: (raw.instance?.slots || []).map((slot) => `${slot.slot}: ${slot.slotState ?? slot.state ?? "—"}`).join(", ") || "—" }),
+    el(doc, "dt", { text: t("mediaLblCapabilities") }), el(doc, "dd", { "data-media-capabilities": "true", text: (raw.instance?.endpoints || []).map((endpoint) => {
+      const embedding = endpoint.media?.embedding?.capabilities;
+      const modalities = ["image", "audio"].map((name) => `${name} ${embedding?.[name]?.verified ?? (embedding?.[name]?.ok ? "ok" : "—")}`).join(", ");
+      return `${endpoint.id}: ${modalities}${endpoint.media?.description ? `, ${t("mediaKindDescription")} ${endpoint.media.description.capabilities?.ok ? "ok" : "—"}` : ""}`;
+    }).join("; ") || "—" }),
     el(doc, "dt", { text: t("mediaLblCounters") }), el(doc, "dd", { className: "pb-num",
       text: `${counters.embedded ?? 0} / ${counters.rejected ?? 0} / ${counters.deferred ?? 0}` }),
     el(doc, "dt", { text: t("mediaLblQueue") }), el(doc, "dd", { className: "pb-num", text: String(Object.values(raw.queued || {}).reduce((sum, n) => sum + (Number(n) || 0), 0)) }));
   const missing = Array.isArray(cfg.limits?.missing) ? cfg.limits.missing : [];
+  const describeLimitInput = el(doc, "input", { type: "number", min: "1", step: "1", className: "pb-input pb-input-sm", "aria-label": t("mediaDescribeLimit"), title: t("mediaDescribeLimit"),
+    "data-media-describe-limit": "true", value: cfg.describe?.maxPerHour ?? "", disabled: busyAny });
   const switches = el(doc, "div", { className: "pb-row" },
     raw.enabled
       ? button(t("mediaDisableBtn"), () => confirmAction({ title: t("mediaDisableBtn"), body: t("mediaDisableBody"), danger: true, onConfirm: () => admin("disable", { operation: "disable" }) }), { danger: true })
       : button(t("mediaEnableShadowBtn"), () => admin("enable", { operation: "enable", mode: "shadow" }), { primary: true }),
-    button(t("mediaDescribeToggle"), () => admin("describe", { operation: "describe", on: !cfg.describe?.enabled, ...(cfg.describe?.maxPerHour ? {} : {}) }), {}),
+    describeLimitInput,
+    button(t("mediaDescribeToggle"), () => {
+      if (cfg.describe?.enabled) return admin("describe", { operation: "describe", on: false });
+      // Switching on needs a positive hourly limit (the server refuses `limits_required` without one).
+      const limit = Number(describeLimitInput.value);
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100000) { describeLimitInput.focus?.(); return undefined; }
+      return admin("describe", { operation: "describe", on: true, maxPerHour: limit });
+    }, {}),
     button(t("mediaRetryBtn"), () => admin("retry", { operation: "queue", action: "retry" }), {}));
   const endpoints = (raw.instance?.endpoints || []).map((endpoint) => {
     const parts = [["embedding", endpoint.media?.embedding, "mediaEmbedding"], ["description", endpoint.media?.description, "description"]]
@@ -3219,7 +3236,7 @@ export function renderMediaCard(doc, ctx) {
         const acknowledged = part.egress?.acknowledged === true;
         return button(`${t(acknowledged ? "mediaRevokeBtn" : "mediaAckBtn")} (${t(label === "embedding" ? "mediaKindEmbedding" : "mediaKindDescription")})`, () => confirmAction({
           title: t("mediaEgressTitle", { host: endpoint.host }), danger: !acknowledged,
-          body: acknowledged ? t("mediaRevokeBody") : `${t(kind === "description" ? "mediaEgressDescription" : "mediaEgressEmbedding", { host: endpoint.host })}\n${t("mediaEgressLitert")}`,
+          body: acknowledged ? t("mediaRevokeBody") : `${t(kind === "description" ? "mediaEgressDescription" : "mediaEgressEmbedding", { host: endpoint.host })}${kind === "mediaEmbedding" && endpoint.backend === "litert-lm" ? `\n${t("mediaEgressLitert")}` : ""}`,
           onConfirm: () => runMedia(`media:egress-${endpoint.id}-${kind}`, "plur1bus.instance.admin", { operation: acknowledged ? "revoke-media-egress" : "acknowledge-media-egress", id: endpoint.id, kind }),
         }), { danger: acknowledged });
       });

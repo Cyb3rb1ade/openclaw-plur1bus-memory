@@ -228,6 +228,24 @@ describe("media re-embedding (spec v2 chapter 11)", () => {
     await assert.rejects(env.media.rowEmbedder({ record: planned.record, rows, provider: refused }), (e) => e.code === "MEDIA_ROW_UNEMBEDDABLE" && e.reason === "unsupported-format");
   });
 
+  it("a text row with BigInt validity columns (int64 from LanceDB) hashes like the same row with Numbers instead of throwing", () => {
+    const text = { id: "t1", text: "x", memoryKind: "text", validFrom: 0n, validUntil: 1_800_000_000_000n, createdAt: 5 };
+    const plain = { ...text, validFrom: 0, validUntil: 1_800_000_000_000 };
+    assert.equal(stableNonVectorRowHash(text), stableNonVectorRowHash(plain));
+    assert.notEqual(stableNonVectorRowHash(text), stableNonVectorRowHash({ ...text, validUntil: 1n }));
+    assert.doesNotThrow(() => stableNonVectorRowHash({ ...text, validUntil: 2n ** 70n }));
+  });
+
+  it("an endpoint that is not usable as configured (consent expired, URL refused) is EMBEDDER_UNAVAILABLE, not a fault of the row", async () => {
+    const env = await build();
+    const planned = await env.coordinator.plan({ id: "m9", space: "media", target: { fingerprint: targetFp } });
+    const rows = await env.backend.readSourceRowsByIds(`${AGENT}/memories`, [env.written.img1.id], { withVector: false });
+    for (const code of ["credential-rejected", "url-policy", "capability-missing", "no-credential"]) {
+      const provider = { embedMedia: async () => ({ ok: false, code }) };
+      await assert.rejects(env.media.rowEmbedder({ record: planned.record, rows, provider }), (e) => e.code === "EMBEDDER_UNAVAILABLE" && e.reason === code, code);
+    }
+  });
+
   it("the embedder takes the agent from the migration's tables, not from a foreign row, and refuses a changed copy", async () => {
     const env = await build();
     const planned = await env.coordinator.plan({ id: "m9", space: "media", target: { fingerprint: targetFp } });

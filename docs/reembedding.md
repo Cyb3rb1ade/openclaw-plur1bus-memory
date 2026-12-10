@@ -247,4 +247,4 @@ Die Maschine plant und kopiert auch den Raum `media` (`docs/media-space.md`), ab
 - **Auslöser:** Wechsel von Modell, Artefakt-Hash, Vorverarbeitung oder Fingerprint. Ein Hostwechsel mit gleichem Fingerprint und bestandener Referenzprüfung löst nichts aus. Modalität und Vorverarbeitung gehen in das Feld `prefixScheme` des Fingerprints; Textprofile bleiben bytegleich.
 - **Wartungs-Gate:** Es gilt auch für den Medien-Pool, der Worker pausiert während der Kopie.
 - **Kosten:** Die Schätzung rechnet Dateien mal gemessene Zeit je Modalität (CPU: Bild 6,0 bis 7,9 s, Audio 0,8 bis 3,2 s mit starker Streuung). Ein Bild je Anfrage, der Endpunkt ist seriell. Geht der Inhalt an einen externen Host, braucht der Host die Medien-Bestätigung.
-- `openclaw plur1bus media reembed` zeigt in diesem Stand nur den Bericht und startet keine Migration.
+- `openclaw plur1bus media reembed` antwortet in diesem Stand immer `runtime_unavailable`: Der Bericht ist nicht verdrahtet, und `plur1bus-reembedding` lehnt `space: "media"` ab, solange kein Aufrufer den Medienraum einreicht. Der Medienraum ist hier noch nicht migrierbar.
