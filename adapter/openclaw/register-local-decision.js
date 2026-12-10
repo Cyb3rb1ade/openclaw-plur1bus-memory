@@ -196,7 +196,13 @@ export function createReminderDecisionController({
           if (!probe.ok) return { ok: false, code: "denied_value", reason: probe.reason };
           const built = withCustom(decisionModel, request, { acknowledgeEgress: request.acknowledgeEgress === true });
           if (!built.ok) return { ok: false, code: "denied_value", reason: built.reason };
-          update = () => built.next;
+          // Computed from the block the writer read from the file, not from the controller's copy,
+          // so a hand edit (a revoked acknowledgement, provider off) is not undone by this write.
+          update = current => {
+            const fresh = withCustom(current, request, { acknowledgeEgress: request.acknowledgeEgress === true });
+            if (!fresh.ok) throw decisionError("denied_value");
+            return fresh.next;
+          };
           Object.assign(extra, { host: probe.host, warnings: probe.warnings, egressRequired: !probe.private });
           break;
         }
