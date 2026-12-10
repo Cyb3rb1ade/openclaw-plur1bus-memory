@@ -232,6 +232,36 @@ describe("maintenance-gated generation switch", () => {
     assert.deepStrictEqual(pending.error, { code: "switch_config_mutation_failed", rollbackRestored: false });
   });
 
+  it("ends a failed config mutation in failed when the config verifiably still names the source", async () => {
+    const stateStore = createMigrationStateStore({ stateRoot, now: () => 1_000 });
+    const { token } = await readyRecord(stateStore);
+    const runtime = createReembeddingSwitchRuntime({
+      stateStore,
+      now: () => 1_000,
+      maintenanceGate: { enter: async () => {}, exit: async () => {} },
+      readActiveSelection: () => ({ generation: null }),
+      mutateSelection: async () => { throw new Error("config mutation failed"); },
+    });
+    await assert.rejects(runtime.switchGeneration({ id: "migration-0001", token }), /config mutation failed/);
+    const record = stateStore.get("migration-0001");
+    assert.equal(record.state, "failed", "the durable gate does not wait for the next start");
+    assert.deepStrictEqual(record.error, { code: "switch_config_mutation_failed", rollbackRestored: true });
+  });
+
+  it("keeps the durable gate when the selection cannot be read after a failed config mutation", async () => {
+    const stateStore = createMigrationStateStore({ stateRoot, now: () => 1_000 });
+    const { token } = await readyRecord(stateStore);
+    const runtime = createReembeddingSwitchRuntime({
+      stateStore,
+      now: () => 1_000,
+      maintenanceGate: { enter: async () => {}, exit: async () => {} },
+      readActiveSelection: () => { throw new Error("config unreadable"); },
+      mutateSelection: async () => { throw new Error("config mutation failed"); },
+    });
+    await assert.rejects(runtime.switchGeneration({ id: "migration-0001", token }), /config mutation failed/);
+    assert.equal(stateStore.get("migration-0001").state, "switching");
+  });
+
   it("completes only after readiness, store, and recall pass under the gate", async () => {
     const stateStore = createMigrationStateStore({ stateRoot, now: () => 1_000 });
     const { token } = await readyRecord(stateStore);
