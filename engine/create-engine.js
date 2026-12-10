@@ -40,6 +40,7 @@ import { createGenerationRuntimeProbe } from "../lib/reembedding/runtime-probe.j
 import { createFailedModelPreparationCoordinator, createModelPreparationCoordinator } from "../lib/model-preparation/coordinator.js";
 import { embeddingFingerprintId } from "../lib/reembedding/fingerprint.js";
 import { embeddingFingerprintFromNormalizedConfig, localEmbeddingOptionsFromFingerprint, redactedEmbeddingSecretRef } from "../lib/reembedding/runtime-config.js";
+import { FORBIDDEN_KEY_ENVS } from "../lib/local-inference/endpoint-policy.js";
 import { createControlPlaneHealthInspector, createControlPlaneHealthScan } from "../lib/control-plane-health.js";
 import { createWorkspacePolicyGuard } from "../lib/workspace-policy-guard.js";
 import { createObsidianBridgeService, discoverObsidianWorkspaces } from "../lib/obsidian-bridge.js";
@@ -2038,6 +2039,16 @@ export function createEngine(host, config, testOptions = {}) {
     // Last line of defence: every provider a re-embedding target creates (plan probe, copy, validation, switch probe,
     // estimate probe) passes here. The up-front checks in the coordinator, the driver and the estimate fail earlier.
     reembeddingEgressGate.assert(fingerprint, "the provider call");
+    // An own address gets only the key the operator named for it: a plan written by hand without a secretRef would fall
+    // back to the default OpenAI key, and a key that belongs to another address is never sent here (same rule as targets.js).
+    if (fingerprint.provider === "openai-compatible" && typeof fingerprint.endpoint === "string" && fingerprint.endpoint) {
+      if (!secretRef) {
+        throw new Error("reembedding target with an own address needs its own secretRef (apiKeyEnv); the default OpenAI key is never sent to another host");
+      }
+      if (secretRef.source === "env" && FORBIDDEN_KEY_ENVS.some((name) => name.toUpperCase() === String(secretRef.id).toUpperCase())) {
+        throw new Error(`reembedding target key ${secretRef.id} belongs to another address and is never sent to an own endpoint`);
+      }
+    }
     // Test-only, like testOptions.internals.embeddings: a stub target provider, so a migration runs without a model load.
     const injectedTargetProvider = testOptions.internals?.reembeddingTargetProvider;
     if (typeof injectedTargetProvider === "function") return injectedTargetProvider({ fingerprint, secretRef });
