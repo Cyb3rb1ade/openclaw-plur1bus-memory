@@ -114,12 +114,43 @@ export function plainScanVector(vector) {
   return out && out.length > 0 ? out : null;
 }
 
+const EXTRA_FIELD_NAME_RE = /^[A-Za-z][A-Za-z0-9]{0,63}$/;
+const EXTRA_FIELD_VALUE_SQL_RE = /^(?:-?\d+(?:\.\d+)?|true|false|'[^'\\]*')$/;
+
+/**
+ * Validate the `extraFields` option of MemoryDB (7.27.0, media space only): columns that exist in a store beyond the text
+ * schema. Each field is added by `addColumns` with its `valueSql` default on a fresh and on an existing table alike, and a row
+ * written without it gets `sample` (a plain value of the column's type). Without the option the column list is unchanged.
+ * @param {unknown} fields Option value; undefined or null mean none.
+ * @returns {ReadonlyArray<Readonly<{name: string, valueSql: string, sample: string|number|boolean}>>} Frozen list.
+ * @throws {TypeError} For a malformed or duplicate field.
+ */
+export function normalizeExtraFields(fields) {
+  if (fields === undefined || fields === null) return Object.freeze([]);
+  if (!Array.isArray(fields)) throw new TypeError("MemoryDB extraFields must be an array");
+  const seen = new Set();
+  const out = fields.map((field) => {
+    const name = field?.name;
+    if (typeof name !== "string" || !EXTRA_FIELD_NAME_RE.test(name)) throw new TypeError("MemoryDB extraFields name must be an identifier");
+    if (seen.has(name)) throw new TypeError(`MemoryDB extraFields name is duplicated: ${name}`);
+    seen.add(name);
+    if (typeof field.valueSql !== "string" || !EXTRA_FIELD_VALUE_SQL_RE.test(field.valueSql)) {
+      throw new TypeError(`MemoryDB extraFields ${name}: valueSql must be a number, true/false or a plain quoted string`);
+    }
+    const sample = field.sample;
+    const kind = field.valueSql === "true" || field.valueSql === "false" ? "boolean" : field.valueSql.startsWith("'") ? "string" : "number";
+    if (typeof sample !== kind) throw new TypeError(`MemoryDB extraFields ${name}: sample must be a ${kind}`);
+    return Object.freeze({ name, valueSql: field.valueSql, sample });
+  });
+  return Object.freeze(out);
+}
+
 class MemoryDB {
   /**
    * @param {string} dbPath LanceDB agent path.
    * @param {number} vectorDim Vector dimension.
    * @param {object} [logger] Optional logger.
-   * @param {{readOnly?: boolean, pathGuard?: (() => void), directoryCapability?: object|null, secureDirectoryRequired?: boolean, beforeLanceOperation?: ((operation: string, capability: object|null) => void), lancedbProvider?: (() => Promise<object>|object), halfLifeOverrides?: Record<string, number>}} [options] Non-mutating mode, trusted directory routing, an injectable DB provider for lifecycle tests, and the configured recall.halfLifeDaysMap that search() resolves a row's missing halfLifeDays against.
+   * @param {{readOnly?: boolean, pathGuard?: (() => void), directoryCapability?: object|null, secureDirectoryRequired?: boolean, beforeLanceOperation?: ((operation: string, capability: object|null) => void), lancedbProvider?: (() => Promise<object>|object), halfLifeOverrides?: Record<string, number>, extraFields?: ReadonlyArray<{name: string, valueSql: string, sample: string|number|boolean}>}} [options] Non-mutating mode, trusted directory routing, an injectable DB provider for lifecycle tests, the configured recall.halfLifeDaysMap that search() resolves a row's missing halfLifeDays against, and extraFields (7.27.0 media space: columns beyond the text schema, default none; see normalizeExtraFields).
    */
   constructor(dbPath, vectorDim, logger = null, {
     readOnly = false,
@@ -131,10 +162,12 @@ class MemoryDB {
     halfLifeOverrides = {},
     identity = null,
     writeGate = null,
+    extraFields = [],
   } = {}) {
     if (writeGate !== null && typeof writeGate !== "function") {
       throw new TypeError("MemoryDB writeGate must be a function");
     }
+    this.extraFields = normalizeExtraFields(extraFields);
     if (pathGuard !== null && typeof pathGuard !== "function") {
       throw new TypeError("MemoryDB pathGuard must be a function");
     }
@@ -635,6 +668,10 @@ class MemoryDB {
     // 7.21.2: Vertraulichkeit (lib/sensitivity.js); '' = nicht eingestuft.
     if (normalized.sensitivity == null) normalized.sensitivity = "";
     if (normalized.sensitivitySource == null) normalized.sensitivitySource = "";
+    // 7.27.0: media-space columns (extraFields); empty for every text store.
+    for (const field of this.extraFields) {
+      if (normalized[field.name] == null) normalized[field.name] = field.sample;
+    }
     if (!this.schemaFieldNames) return normalized;
     const filtered = {};
     for (const [key, value] of Object.entries(normalized)) {
@@ -845,6 +882,7 @@ class MemoryDB {
               console.error(`[memory-lancedb-namespaced] migration error for column '${col.name}' in db=${shortHash(this.dbPath)}: ${describeError(e)}`);
             }
           }
+          await this._ensureExtraColumns(new Set(allColumns.map((col) => col.name)));
         }
       } else if (this.readOnly) {
         const cleanupErrors = await this._closeHandles("read-only-missing-table");
@@ -949,6 +987,10 @@ class MemoryDB {
             sensitivitySource: "",
           },
         ]), "MemoryDB.createTable", "created-table", false);
+        if (this.extraFields.length > 0) {
+          const seedSchema = await this._read(this.table.schema(), "MemoryDB.createTable.schema");
+          await this._ensureExtraColumns(new Set((seedSchema?.fields ?? []).map((field) => field.name)));
+        }
         if (this.identity) {
           const metadata = await this._write(this.db.createTable("_embedding_identity", [{ identity: JSON.stringify(this.identity), identityId: identityId(this.identity) }]), "MemoryDB.identity.create");
           await metadata.close?.();
@@ -990,6 +1032,25 @@ class MemoryDB {
     } catch (error) {
       if (this.initPromise === generationPromise) this.initPromise = null;
       throw error;
+    }
+  }
+
+  /**
+   * Add the extraFields columns a table still lacks (7.27.0). One path for a fresh table and an existing one, so both end up
+   * with the types of the `valueSql` defaults. A failure is not swallowed: a row without its columns cannot be stored.
+   * @param {Set<string>} baseNames Names the text schema owns; an extra field must not collide with one.
+   * @returns {Promise<void>}
+   */
+  async _ensureExtraColumns(baseNames) {
+    if (this.extraFields.length === 0) return;
+    for (const field of this.extraFields) {
+      if (baseNames.has(field.name)) throw new TypeError(`MemoryDB extraFields name collides with a text column: ${field.name}`);
+    }
+    const schema = await this._read(this.table.schema(), "MemoryDB.extraFields.schema");
+    const present = new Set((schema?.fields ?? []).map((field) => field.name));
+    for (const field of this.extraFields) {
+      if (present.has(field.name)) continue;
+      await this._write(this.table.addColumns([{ name: field.name, valueSql: field.valueSql }]), `MemoryDB.addColumns:${field.name}`);
     }
   }
 

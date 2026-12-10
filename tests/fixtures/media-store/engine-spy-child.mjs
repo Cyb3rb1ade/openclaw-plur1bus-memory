@@ -1,0 +1,45 @@
+// Child of tests/media-engine-mount.test.js: creates a real engine with a given config, optionally takes the media space, closes
+// the engine and prints what happened as JSON. The parent registers a resolve hook that records every media module resolved.
+import { pathToFileURL } from "node:url";
+import { join } from "node:path";
+import { mkdirSync, readdirSync } from "node:fs";
+
+const [root, stateRoot, rawCfg, mode] = process.argv.slice(2);
+const load = path => import(pathToFileURL(join(root, path)).href);
+const { createEngine } = await load("engine/create-engine.js");
+const { createStubHost } = await load("lib/host-services.js");
+const { internalsOf } = await load("engine/internals.js");
+
+const baseDbPath = join(stateRoot, "lancedb-namespaced");
+const warned = [];
+const host = createStubHost({
+  stateDir: join(stateRoot, "state"),
+  workspaceDir: async (agentId) => { const dir = join(stateRoot, "workspaces", agentId); mkdirSync(dir, { recursive: true }); return dir; },
+  logger: { info() {}, warn: (m) => warned.push(String(m)), error: (m) => warned.push(String(m)), debug() {} },
+});
+const vector = () => Array.from({ length: 384 }, (_, i) => (i === 0 ? 1 : 0));
+const embeddings = { model: "fixture/e5", dimensions: () => 384, embed: async () => vector(), embedQuery: async () => vector(), embedPassage: async () => vector(), embedBatch: async (texts) => texts.map(vector), shutdown: async () => {} };
+const config = { baseDbPath, embedding: { provider: "local-transformers", local: { dimensions: 384 } }, autoCapture: true, autoRecall: true,
+  neo: { enabled: false }, gc: { enabled: false }, obsidianBridge: { enabled: false }, merging: { enabled: false }, dreaming: { enabled: false }, skillMiner: { enabled: false },
+  temporalContext: { enabled: false }, conversationReactivationRecall: { enabled: false }, runtime: { recallTimeoutMs: 10_000 }, duplicateThreshold: 1.01, ...JSON.parse(rawCfg) };
+const { mediaEmbeddingIdentity } = mode === "write" ? await load("engine/store/media-db.js") : {};
+const engine = createEngine(host, config, { internals: { embeddings }, ...(mode === "write" ? { mediaIdentityResolver: () => mediaEmbeddingIdentity({ provider: "local-inference", model: "fixture" }) } : {}) });
+const internals = internalsOf(engine);
+const out = { hasHandle: Object.hasOwn(internals, "mediaSpace"), wrote: null };
+const list = () => { try { return readdirSync(baseDbPath).sort(); } catch { return []; } };
+out.afterCreate = list();
+if (mode === "write" || mode === "space") {
+  const space = await internals.mediaSpace.space();
+  out.sameSpace = space === await internals.mediaSpace.space();
+  out.afterSpace = list();
+  if (mode === "write") {
+    const row = { sourceMessageId: "m1", index: 0, mediaSha256: "c".repeat(64), modality: "image", sessionKey: "agent:main:telegram:direct:1", origin: "dm", vector: Array.from({ length: 768 }, () => 0.01) };
+    out.wrote = await space.writeMedium("main", { blob: { bytes: Buffer.from("jpeg"), ext: "jpg" }, row });
+    out.afterWrite = list();
+  }
+}
+await engine.close();
+out.afterClose = list();
+out.warned = warned.filter(m => /media/i.test(m));
+process.stdout.write(JSON.stringify(out));
+process.exit(0);

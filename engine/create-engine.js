@@ -3510,6 +3510,36 @@ export function createEngine(host, config, testOptions = {}) {
     return undefined;
   }
 
+  // 7.27.0 media space (option): the module is imported on first use and only when `mediaSpace.enabled` is true in the raw config; an absent
+  // block, an empty one or `enabled: false` import nothing and leave `internals` as it was. The media embedding identity comes from
+  // `testOptions.mediaIdentityResolver` or the host capability `mediaEmbeddingIdentity`; without one every store access fails closed.
+  let mediaSpacePromise = null;
+  const mediaSpaceHandle = cfg.mediaSpace?.enabled === true
+    ? Object.freeze({
+        /** @returns {Promise<object>} The media space of this engine (created on first call). */
+        space: () => {
+          mediaSpacePromise ??= import("../lib/media/space.js")
+            .then(({ createMediaSpace }) => createMediaSpace({
+              config: cfg.mediaSpace,
+              baseDbPath,
+              resolveIdentity: testOptions.mediaIdentityResolver ?? capabilities.mediaEmbeddingIdentity ?? (() => null),
+              writeGate: (operation) => memoryMaintenanceGate.assertWritable(operation),
+              logger: host.logger,
+              PoolClass: EngineAgentDbPool,
+            }))
+            .catch((error) => { mediaSpacePromise = null; throw error; });
+          return mediaSpacePromise;
+        },
+        /** Close the media space when it was created; nothing to do otherwise. */
+        shutdown: async () => {
+          const pending = mediaSpacePromise;
+          if (!pending) return;
+          mediaSpacePromise = null;
+          await (await pending).shutdown();
+        },
+      })
+    : null;
+
   // The engine's close path. The OpenClaw adapter registers the same closer as
   // the host's runtime-lifecycle cleanup and gateway_stop handler
   // (registerGatewayShutdownServices), so every caller shares one promise.
@@ -3520,6 +3550,7 @@ export function createEngine(host, config, testOptions = {}) {
       shutdown: async () => {
         legacyMigrationShutdown.abort();
         await pool.shutdown();
+        await mediaSpaceHandle?.shutdown();
       },
     },
     sharedMemoryPool,
@@ -4116,6 +4147,7 @@ export function createEngine(host, config, testOptions = {}) {
   });
   internals.rerankerProbe = rerankerProbe;
   internals.modelsService = modelsService;
+  if (mediaSpaceHandle) internals.mediaSpace = mediaSpaceHandle;
 
   // StatusReporter (1.8.0, E4 Task 4): Engine.status() delegates to it —
   // ledger-derived job health, model readiness, an optional host journal

@@ -317,6 +317,9 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
   registerRecallPrewarm({ api, host, engine, cfg });
   // 7.27.0: the shared inference instance is created first so the decision registration can reach it; it stays dormant without `localInference`.
   const localInferenceRuntime = registerLocalInference({ api, cfg, stateRoot: baseDbPath, logger: host.logger });
+  // 7.27.0 media space (option; anchor for the capture hook and the worker): null unless `mediaSpace.enabled` is true, and nothing is imported here.
+  const mediaSpaceHandle = internals.mediaSpace ?? null;
+  void mediaSpaceHandle;
   const reminderDecisionRuntime = registerLocalDecision({
     api, cfg, stateRoot: baseDbPath, logger: host.logger, instance: () => localInferenceRuntime?.runtime() ?? null,
   });
