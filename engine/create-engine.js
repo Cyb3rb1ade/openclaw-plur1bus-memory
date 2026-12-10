@@ -1916,6 +1916,9 @@ export function createEngine(host, config, testOptions = {}) {
     // E1 Task 8: correct writes through safeUpdate with the Neo store, as /correct always did.
     getNeoStore,
     logger: host.logger,
+    // 7.27.0: media hard delete behind `/forget`; `mediaSpaceHandle` is null (and nothing is imported) unless `mediaSpace.enabled` is true.
+    getMediaLifecycle: () => mediaSpaceHandle?.lifecycle() ?? null,
+    mediaSnapshots: () => (host.stateDir ? { stateDir: host.stateDir } : null),
   });
 
   // Change proposals (E2 Task 5, D31): a reader of a shared copy who is not
@@ -3514,6 +3517,7 @@ export function createEngine(host, config, testOptions = {}) {
   // block, an empty one or `enabled: false` import nothing and leave `internals` as it was. The media embedding identity comes from
   // `testOptions.mediaIdentityResolver` or the host capability `mediaEmbeddingIdentity`; without one every store access fails closed.
   let mediaSpacePromise = null;
+  let mediaLifecyclePromise = null;
   const mediaSpaceHandle = cfg.mediaSpace?.enabled === true
     ? Object.freeze({
         /** @returns {Promise<object>} The media space of this engine (created on first call). */
@@ -3530,8 +3534,16 @@ export function createEngine(host, config, testOptions = {}) {
             .catch((error) => { mediaSpacePromise = null; throw error; });
           return mediaSpacePromise;
         },
+        /** @returns {Promise<object>} The media lifecycle (hard delete, retention, archive pruning; `lib/media/delete.js`), created on first call. */
+        lifecycle: () => {
+          mediaLifecyclePromise ??= import("../lib/media/delete.js")
+            .then(({ createMediaLifecycle }) => createMediaLifecycle({ getSpace: () => mediaSpaceHandle.space(), baseDbPath, logger: host.logger }))
+            .catch((error) => { mediaLifecyclePromise = null; throw error; });
+          return mediaLifecyclePromise;
+        },
         /** Close the media space when it was created; nothing to do otherwise. */
         shutdown: async () => {
+          mediaLifecyclePromise = null;
           const pending = mediaSpacePromise;
           if (!pending) return;
           mediaSpacePromise = null;

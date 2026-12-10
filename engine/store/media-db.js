@@ -195,7 +195,7 @@ export function buildMediaEntry(input) {
  * @param {((operation: string) => void)|null} [options.writeGate] Maintenance gate of the write pool (throws while closed).
  * @param {object|null} [options.logger] Optional logger.
  * @param {typeof AgentDbPool} [options.PoolClass] Pool class (default AgentDbPool).
- * @returns {{mediaRoot: string, withWriteDb: Function, withReadDb: Function, putRow: Function, getRow: Function, deleteRow: Function, hasStore: Function, shutdown: Function}}
+ * @returns {{mediaRoot: string, withWriteDb: Function, withReadDb: Function, putRow: Function, getRow: Function, deleteRow: Function, hasStore: Function, reopenReaders: Function, shutdown: Function}}
  */
 export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null, logger = null, PoolClass = AgentDbPool }) {
   if (typeof baseDbPath !== "string" || !baseDbPath) throw new TypeError("media store needs a base path");
@@ -324,6 +324,16 @@ export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null
   }
 
   /**
+   * Drop the read-only pool so the next read opens the table afresh. A hard delete rewrites the table; no read handle may keep the old files.
+   * @returns {Promise<void>}
+   */
+  async function reopenReaders() {
+    const pool = readPool;
+    readPool = null;
+    if (pool) await pool.shutdown();
+  }
+
+  /**
    * Close both pools. Pools that were never built need no closing.
    * @returns {Promise<void>}
    */
@@ -336,5 +346,5 @@ export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null
     if (failed.length > 0) throw new AggregateError(failed, "media store shutdown failed");
   }
 
-  return Object.freeze({ mediaRoot, withWriteDb, withReadDb, putRow, getRow, deleteRow, hasStore, shutdown });
+  return Object.freeze({ mediaRoot, withWriteDb, withReadDb, putRow, getRow, deleteRow, hasStore, reopenReaders, shutdown });
 }

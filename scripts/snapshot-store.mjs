@@ -13,6 +13,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  MEDIA_SNAPSHOT_NAMES,
   SNAPSHOT_SCHEMA,
   SnapshotError,
   createSnapshot,
@@ -36,17 +37,18 @@ const REQUIRED = {
   restore: ["stateDir", "baseDbPath", "id"],
   prune: ["stateDir"],
 };
-const USAGE = "usage: snapshot-store.mjs <create|list|verify|restore|prune> --state-dir <d> [--base-db-path <p>] [--label <l>] [--id <id>] [--json]";
+const USAGE = "usage: snapshot-store.mjs <create|list|verify|restore|prune> --state-dir <d> [--base-db-path <p>] [--label <l>] [--id <id>] [--exclude-media] [--json]";
 
 class UsageError extends Error {}
 
 function parseArgs(argv) {
   const [command, ...rest] = argv;
   if (!COMMANDS.has(command)) throw new UsageError(command ? `unknown command ${command}` : "missing command");
-  const opts = { json: false };
+  const opts = { json: false, excludeMedia: false };
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i];
     if (arg === "--json") opts.json = true;
+    else if (arg === "--exclude-media") opts.excludeMedia = true;
     else if (VALUE_OPTS.has(arg)) {
       const value = rest[++i];
       if (value === undefined || value.startsWith("--")) throw new UsageError(`${arg} needs a value`);
@@ -71,7 +73,7 @@ function pluginVersion() {
 async function run(command, o) {
   switch (command) {
     case "create":
-      return createSnapshot({ stateDir: o.stateDir, baseDbPath: o.baseDbPath, label: o.label, pluginVersion: pluginVersion() });
+      return createSnapshot({ stateDir: o.stateDir, baseDbPath: o.baseDbPath, label: o.label, pluginVersion: pluginVersion(), ...(o.excludeMedia ? { excludeStoreNames: [...MEDIA_SNAPSHOT_NAMES] } : {}) });
     case "list":
       return listSnapshots({ stateDir: o.stateDir });
     case "verify":

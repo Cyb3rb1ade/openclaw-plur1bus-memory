@@ -476,6 +476,8 @@ export const DEPLOY_FILES = [
   "engine/store/media-db.js",
   "lib/media/sniff.js",
   "lib/media/transcode.js",
+  // ── media space, delete and retention (B1-8) ───────────────────────────────
+  "lib/media/delete.js",
   // ── media space, instance part (B1-2) ──────────────────────────────────────
   "lib/local-inference/media-probe.js",
   "lib/local-inference/media-probe-data.js",
