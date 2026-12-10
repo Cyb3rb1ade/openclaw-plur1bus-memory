@@ -138,6 +138,7 @@ export function registerGatewayShutdownServices(ctx) {
     closeResources,
     reminderDelivery,
     reminderDecisionRuntime,
+    localInferenceRuntime,
     coordinatesLocalModelGeneration,
     embeddings,
     modelPreparationCoordinator,
@@ -182,4 +183,5 @@ export function registerGatewayShutdownServices(ctx) {
     api.registerService?.(reminderDelivery.service);
   }
   if (gatewayShutdownRegistered) reminderDecisionRuntime?.registerLifecycle();
+  if (gatewayShutdownRegistered) localInferenceRuntime?.registerLifecycle();
 }

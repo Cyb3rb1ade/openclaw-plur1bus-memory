@@ -385,14 +385,15 @@ function configWriter(api) {
 }
 
 /** Register a Gateway generation's Decision API and return its lifecycle/capture adapters. */
-export function registerLocalDecision({ api, cfg, stateRoot, logger, createController } = {}) {
+export function registerLocalDecision({ api, cfg, stateRoot, logger, createController, instance } = {}) {
   if ((api.registrationMode && api.registrationMode !== "full") || typeof api.registerService !== "function") return null;
   const root = resolve(stateRoot);
   const writer = configWriter(api);
   const runtime = runtimeArtifact();
   const token = Symbol(SERVICE_ID);
+  // `instance` is the shared inference instance (() => handle|null). The decision consumer of it follows in a later package.
   const makeController = createController ?? (() => createReminderDecisionController({
-    cfg, runtime, logger,
+    cfg, runtime, logger, instance,
     preparation: createDecisionPreparation({ stateRoot: root, runtime, extract: extractDecisionRuntime, logger }),
     supervisor: createDecisionSupervisor({ logger }),
   }));

@@ -123,6 +123,8 @@ const ADAPTER_PATHS = Object.freeze({
   localDecisionArchive: "adapter/openclaw/local-decision-archive.js",
   localDecisionSupervisor: "adapter/openclaw/local-decision-supervisor.js",
   localDecision: "adapter/openclaw/register-local-decision.js",
+  localInferenceSupervisor: "adapter/openclaw/local-inference-supervisor.js",
+  localInference: "adapter/openclaw/register-local-inference.js",
   reminderDelivery: "adapter/openclaw/register-reminder-delivery.js",
   reminderQuestions: "adapter/openclaw/register-reminder-questions.js",
   provedTurnPrincipals: "adapter/openclaw/proved-turn-principals.js",

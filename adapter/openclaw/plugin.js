@@ -45,6 +45,7 @@ import { registerDeferredFeatureCronBootstrap, registerUnsafeDirectCronGuard } f
 import { registerGatewayShutdownServices, registerNeoServiceLifecycle, registerNeoWorkerWarmUp, registerObsidianBridgeLifecycle } from "./register-gateway.js";
 import { registerRecallPrewarm } from "./register-recall-prewarm.js";
 import { registerLocalDecision } from "./register-local-decision.js";
+import { registerLocalInference } from "./register-local-inference.js";
 import { registerReminderDelivery } from "./register-reminder-delivery.js";
 import { registerReminderQuestions } from "./register-reminder-questions.js";
 import { createProvedTurnPrincipals } from "./proved-turn-principals.js";
@@ -313,7 +314,11 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
   registerNeoWorkerWarmUp({ api, host, neoWorkerRuntime });
   // 4b. 7.21.1: read-only warm recall per chat agent shortly after the start.
   registerRecallPrewarm({ api, host, engine, cfg });
-  const reminderDecisionRuntime = registerLocalDecision({ api, cfg, stateRoot: baseDbPath, logger: host.logger });
+  // 7.27.0: the shared inference instance is created first so the decision registration can reach it; it stays dormant without `localInference`.
+  const localInferenceRuntime = registerLocalInference({ api, cfg, stateRoot: baseDbPath, logger: host.logger });
+  const reminderDecisionRuntime = registerLocalDecision({
+    api, cfg, stateRoot: baseDbPath, logger: host.logger, instance: () => localInferenceRuntime?.runtime() ?? null,
+  });
   // 7.26.2: the recall filter asks the same decision client as the other uses.
   internals.decisionFilter?.bindClient?.(() => reminderDecisionRuntime?.decisionClient?.() ?? null);
   // The emotion use follows the same live client, so a revoked acknowledgement applies at once.
@@ -786,6 +791,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
     closeResources,
     reminderDelivery,
     reminderDecisionRuntime,
+    localInferenceRuntime,
     coordinatesLocalModelGeneration,
     embeddings,
     modelPreparationCoordinator,
