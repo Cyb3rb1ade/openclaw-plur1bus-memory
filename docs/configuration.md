@@ -1426,7 +1426,7 @@ schreiben, was dort nicht steht, gleich was ein Formular behauptet.
 | Skill Miner | `skillMiner.autoApply` |
 | Merging | `merging.autoApply` |
 | Garbage Collection | `gc.maxMemoryCount` — abgewiesen unter dem größten laufenden Bestand |
-| Critical Push | `criticalPush.maxPerDay` |
+| Critical Push | `criticalPush.maxPerDay`, `criticalPush.lookbackHours`, `criticalPush.maxCardsPerRun` |
 | Neo Layer | `llmRouter.errorDiagnostics` |
 | Continuity Engine | `associativeRecall`, `patternSurfacing`, `tasteGate`, `overlays`, `contradictionDetection`, `doctor` (je `.enabled`) |
 | REM | `dreaming.narrative.enabled`, `.diary`, `.storeAsMemory` |
@@ -1571,6 +1571,16 @@ Modell-Einstellungen.
 in der Push-Karte ausgeblendet wird; `zugang_passwort` ist immer ausgeblendet.
 Seit 7.12.2 zeigt der Push fuer alle anderen Typen die bereinigte Vorschau, weil
 er nur in den Direktchat des Besitzers geht und dessen eigene Aussage zitiert.
+
+`criticalPush.lookbackHours` (1–168, Standard 24) bestimmt, wie weit der Lauf
+`classify-recent` nach noch nicht eingestuften Karten sucht; eingestufte Karten
+werden nie erneut angesehen. `criticalPush.maxCardsPerRun` (1–500, Standard 100)
+begrenzt die Karten je Lauf, neueste zuerst; der Rest folgt in den nächsten
+Läufen, solange er im Fenster liegt. `criticalPush.maxPerDay` (Standard 3) wird
+nach jedem Push fortgezählt und gilt je Kalendertag in der Zeitzone aus `timezone`, sonst der Systemzeit des Gateways, nicht
+mehr nach UTC. `maxCardsPerRun` wirkt nie über den Adapter-Scan hinaus (500
+Zeilen, neueste zuerst aus bis zu 5.000 gelesenen). Beim Umstellungstag können
+UTC- und lokaler Zähler einmalig zwei Kontingente ergeben.
 
 Seit 7.16.10 kommt jede Karte als eigene Telegram-Nachricht mit den Knöpfen
 „✅ Annehmen“ und „❌ Ablehnen“ (`criticalPush.buttons`, Standard `true`). Ein

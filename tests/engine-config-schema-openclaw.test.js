@@ -208,6 +208,11 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       assert.ok(Object.hasOwn(node.properties, "apiKeyRef"));
       delete node.properties.apiKeyRef;
     }
+    // 7.26.1 adds exactly the classify-recent look-back and per-run card cap.
+    for (const key of ["lookbackHours", "maxCardsPerRun"]) {
+      assert.ok(Object.hasOwn(afterSchema.properties.criticalPush.properties, key));
+      delete afterSchema.properties.criticalPush.properties[key];
+    }
     for (const key of ["baseUrl", "protocol", "maxDocuments", "maxRequestBytes", "maxResponseBytes"]) {
       assert.ok(Object.hasOwn(afterSchema.properties.reranker.properties, key));
       delete afterSchema.properties.reranker.properties[key];
