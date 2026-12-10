@@ -48,10 +48,11 @@
  *            1.15.0 — HostServices.fetch? (HostFetch: every outbound engine HTTP request goes through it when set); SecretStore becomes resolve(ref, purpose) (lease() kept optional and deprecated; it was never called) for provider `apiKeyRef`; ProviderCredentialConfig, RemoteRerankerConfig and the reranker providers jina | voyage | remote with baseUrl/protocol; no breaking change to existing callers (the engine called no SecretStore member before 1.15.0). Also: MemoryImportRequest without importRunId attributes each card to the run its sourceRef names (`;run=<id>`); MemoryUnimportRequest.importRunId also selects such lines; MemoryUnimportResult.derived.graphEdgesRemoved? / mirrorsArchived? / cleanupErrors? (unimport drops the undone cards' graph edges and archives their Obsidian mirrors).
  *            1.16.0 — MemoryOps.link(id, req, p, a) (owner decision 2026-10-19: attach an imported duplicate to an existing card as an additional source instead of storing a duplicate; sidecar `_links/`, the card row is never written; idempotent per sourceRef); MemoryCard.links? (show/list); MemoryUnimportResult.links? (unimport of a run unlinks that run's links, the card stays); Engine.capabilities (EngineCapabilities, `memoryLink: true`); no breaking change to existing callers.
  *            1.17.0 — AdminOps.reembedding.validate({ id }) (the coordinator's validating → ready_to_switch step: target generation check and semantic recall probe, so a host that owns its switch can finish a migration); a failed validation rejects and leaves the record in validating; no breaking change to existing callers.
+ *            1.18.0 — AdminOps.reembedding.{driver.start|pause|status, cancel, discard, cleanup, reissueToken, rollbackSwitch, estimate, neo.scan|start|pause|skip|status} (7.27.0 re-embedding: background copy driver, lifecycle, cost/size estimate, Neo sidecar, switch rollback); every call is an explicit admin action, nothing starts on its own; no breaking change to existing callers.
  */
 
-// 1.17.0: AdminOps.reembedding.validate.
-export type ContractVersion = "1.17.0";
+// 1.18.0: AdminOps.reembedding driver, lifecycle, estimate, neo and rollbackSwitch.
+export type ContractVersion = "1.18.0";
 
 /* ------------------------------------------------------------------ */
 /* Primitives                                                          */
@@ -746,6 +747,32 @@ export interface AdminOps {
      *  target generation check and the semantic recall probe; on failure it rejects and the record stays `validating`. */
     validate(): Promise<unknown>;
     rollback(): Promise<unknown>; status(): Promise<unknown>; switch(): Promise<unknown>;
+    /** 1.18.0: background copy driver. `start` runs only on this explicit call; `pause` stops at the next safe point. */
+    driver: {
+      start(req: { id: string; token?: string }): Promise<unknown>;
+      pause(req: { id: string }): Promise<unknown>;
+      status(id?: string): unknown;
+    };
+    /** 1.18.0: end a migration; the target generation stays until `discard`. */
+    cancel(req: { id: string; reason?: string }): Promise<unknown>;
+    /** 1.18.0: remove the target generation of a cancelled/failed migration (audited, never the active generation). */
+    discard(req: { id: string }): Promise<unknown>;
+    /** 1.18.0: remove old generations past the grace period; dry run unless `apply: true`. */
+    cleanup(req?: { graceDays?: number; apply?: boolean }): Promise<unknown>;
+    /** 1.18.0: issue a fresh confirmation token for a migration. */
+    reissueToken(req: { id: string; ttlMs?: number }): Promise<unknown>;
+    /** 1.18.0: switch back to the source generation of a completed migration; rejects unless `acknowledgeLostWrites: true`. */
+    rollbackSwitch(req: { id: string; acknowledgeLostWrites?: boolean }): Promise<unknown>;
+    /** 1.18.0: size/cost estimate for a target; calls a provider only with `probe: true`. */
+    estimate(req?: { target?: unknown; probe?: boolean }): Promise<unknown>;
+    /** 1.18.0: Neo candidate-vector re-embedding in the sidecar. */
+    neo: {
+      scan(): unknown;
+      start(req: { id: string; token?: string }): Promise<unknown>;
+      pause(req: { id: string }): Promise<unknown>;
+      skip(req: { id: string }): Promise<unknown>;
+      status(id?: string): unknown;
+    };
   };
   workspacePolicy: { get(): Promise<unknown>; list(): Promise<unknown>; set(patch: unknown): Promise<unknown> };
   obsidian: ObsidianOps;

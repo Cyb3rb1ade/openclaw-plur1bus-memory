@@ -4064,7 +4064,7 @@ export function createEngine(host, config, testOptions = {}) {
     expectedSchema: STORE_SCHEMA_VERSION,
     openedAgents,
     host,
-    contract: "1.17.0",
+    contract: "1.18.0",
   });
   internals.statusReporter = statusReporter;
 
@@ -4101,6 +4101,28 @@ export function createEngine(host, config, testOptions = {}) {
       switch: (...args) => (internals.reembeddingSwitchRuntime
         ? internals.reembeddingSwitchRuntime.switchGeneration(...args)
         : notInM1b1("admin.reembedding.switch without host config mutation")()),
+      // 1.18.0 (7.27.0): background copy driver, lifecycle, estimate, Neo sidecar and switch rollback. All explicit admin
+      // calls; nothing here starts on its own.
+      driver: Object.freeze({
+        start: (...args) => internals.reembeddingDriver.start(...args),
+        pause: (...args) => internals.reembeddingDriver.pause(...args),
+        status: (...args) => internals.reembeddingDriver.status(...args),
+      }),
+      cancel: (...args) => internals.reembeddingLifecycle.cancel(...args),
+      discard: (...args) => internals.reembeddingLifecycle.discard(...args),
+      cleanup: (...args) => internals.reembeddingLifecycle.cleanup(...args),
+      reissueToken: (...args) => internals.reembeddingLifecycle.reissueToken(...args),
+      rollbackSwitch: (...args) => (internals.reembeddingSwitchRuntime?.rollbackSwitch
+        ? internals.reembeddingSwitchRuntime.rollbackSwitch(...args)
+        : notInM1b1("admin.reembedding.rollbackSwitch without host config mutation")()),
+      estimate: (...args) => internals.reembeddingEstimate(...args),
+      neo: Object.freeze({
+        scan: (...args) => internals.reembeddingNeoSidecar.scan(...args),
+        start: (...args) => internals.reembeddingNeoSidecar.start(...args),
+        pause: (...args) => internals.reembeddingNeoSidecar.pause(...args),
+        skip: (...args) => internals.reembeddingNeoSidecar.skip(...args),
+        status: (...args) => internals.reembeddingNeoSidecar.status(...args),
+      }),
     }),
     workspacePolicy: Object.freeze({
       get: async (...args) => internals.workspacePolicyStore.get(...args),
@@ -4123,7 +4145,7 @@ export function createEngine(host, config, testOptions = {}) {
     if (closing) throw memoryOpError("storage", "engine is closed");
   };
 
-  // The Engine (types/engine.d.ts, contract 1.17.0).
+  // The Engine (types/engine.d.ts, contract 1.18.0).
   const storeAdopt = createStoreAdopt({
     baseDbPath,
     pool,
@@ -4137,7 +4159,7 @@ export function createEngine(host, config, testOptions = {}) {
   });
   internals.storeAdopt = storeAdopt;
   const engine = {
-    contract: "1.17.0",
+    contract: "1.18.0",
     // 1.16.0: feature flags a harness can test instead of parsing the contract version.
     capabilities: ENGINE_CAPABILITIES,
     async open(agentId) {
