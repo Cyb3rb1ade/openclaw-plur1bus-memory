@@ -503,4 +503,61 @@ describe("reembedding copy driver (7.27.0)", () => {
     assert.equal(handle.stateStore.get(id).state, "planned");
     assert.equal(handle.driver.status(id).active, false);
   });
+  describe("restart from validating", () => {
+    // The process died after the freeze: the state says validating, the gate (memory only) is gone.
+    const crashInValidating = async () => {
+      const first = open();
+      const { id, token } = await plan(first);
+      await first.driver.start({ id, token });
+      await first.driver.whenIdle();
+      assert.equal(first.stateStore.get(id).state, "ready_to_switch");
+      let record = first.stateStore.get(id);
+      record = await first.stateStore.transition(id, "ready_to_switch", "running", { expectedRevision: record.revision });
+      await first.stateStore.transition(id, "running", "validating", { expectedRevision: record.revision });
+      await first.coordinator.shutdown();
+      return { id, token, firstCalls: first.embedCalls.flat() };
+    };
+
+    it("resumes with the copy progress kept, pulls in later writes and validates again", async () => {
+      const { id, token } = await crashInValidating();
+      await sourceTable.add([makeRow(300)]);
+      await sourceTable.update({ where: `id = '${rowId(1)}'`, values: { text: "memory number one, after the crash" } });
+      await sourceTable.delete(`id = '${rowId(2)}'`);
+
+      const second = open(); // a new process on the same files
+      assert.equal(second.stateStore.get(id).state, "validating");
+      assert.equal(second.gate.status().active, false);
+      await assert.rejects(second.coordinator.validate({ id }), /driver-managed/);
+      await second.driver.start({ id, token });
+      await second.driver.whenIdle();
+
+      const record = second.stateStore.get(id);
+      assert.equal(record.state, "ready_to_switch", JSON.stringify(record.error));
+      assert.deepStrictEqual(await targetIds(second), await sourceIds(second));
+      assert.deepStrictEqual(second.embedCalls.flat().sort(), ["memory number 300", "memory number one, after the crash"].sort(), "only the delta is embedded again");
+      assert.equal(record.receipts.validation.rows, 23);
+      assert.equal(second.gate.status().active, false);
+      assert.equal(await second.driver.verifySourceUnchanged(record), undefined);
+    });
+
+    it("resumes through catchUp as well and never re-embeds finished rows", async () => {
+      const { id, token } = await crashInValidating();
+      const second = open();
+      await second.driver.catchUp({ id, token });
+      await second.driver.whenIdle();
+      assert.equal(second.stateStore.get(id).state, "ready_to_switch");
+      assert.equal(second.embedCalls.length, 0);
+    });
+
+    it("keeps refusing validating records without copy-driver receipts", async () => {
+      const handle = open();
+      const { id, token } = await plan(handle);
+      let record = handle.stateStore.get(id);
+      record = await handle.stateStore.transition(id, "planned", "confirmed", { expectedRevision: record.revision });
+      record = await handle.stateStore.transition(id, "confirmed", "running", { expectedRevision: record.revision });
+      await handle.stateStore.transition(id, "running", "validating", { expectedRevision: record.revision });
+      await assert.rejects(handle.driver.start({ id, token }), /requires planned, confirmed, or running/);
+      assert.equal(handle.stateStore.get(id).state, "validating");
+    });
+  });
 });

@@ -61,6 +61,21 @@ möglich (Schonfrist einstellbar, Standard 14 Tage). Alle diese Knöpfe brauchen
 `operator.admin`; die serverseitig gerenderte Seite zeigt den Stand nur lesend. Sie erscheint mit schreibenden Aktionen
 (`controlUi.writeActions: "all"`) und braucht `operator.admin`.
 
+### Neustart während der Validierung
+
+Stirbt der Prozess, nachdem die Kopie den Schreibstopp gesetzt hat und der
+Zustand auf `validating` steht, ist die Sperre weg (sie liegt nur im Speicher)
+und der Betrieb schreibt weiter. Bei Migrationen der Kopie (mit
+Kopiefortschritt im Zustand) setzt `run` oder `validate --catch-up` (Token
+nötig; im Dashboard "Fortsetzen" bzw. "Nachziehen") die Migration von
+`validating` auf `running` zurück. Der Kopierfortschritt bleibt erhalten:
+es folgen ein Delta-Durchgang für die inzwischen geschriebenen Zeilen, dann
+Schreibstopp und Validierung wie im Normalablauf. Migrationen ohne
+Kopiefortschritt (alter Weg) bleiben unverändert und werden weiter mit
+`validate` geprüft; für die Kopie lehnt `validate` ohne Token ab, weil ein
+fester Versionsvergleich nach Schreibzugriffen immer "source version drift"
+meldete.
+
 ## Neo-Kandidatenvektoren
 
 Die Lance-Kopie berührt die Neo-Stores nicht. Deren Kandidatenvektoren liegen

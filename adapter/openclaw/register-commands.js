@@ -924,7 +924,14 @@ export function registerChatCommands(ctx) {
               ? reembeddingCoordinator.validate({ id: request.id })
               : migration;
           },
-          validateReembedding: (request) => reembeddingCoordinator.validate(request),
+          validateReembedding: async (request) => {
+            // 7.27.0: a copy-driver migration that died in validating resumes through the driver (progress kept).
+            const record = await reembeddingCoordinator.status(request?.id);
+            if (record?.state === "validating" && record.receipts?.copy && typeof reembeddingDriver?.start === "function" && request.token) {
+              return reembeddingDriver.start({ id: request.id, token: request.token });
+            }
+            return reembeddingCoordinator.validate({ id: request.id });
+          },
           // 7.27.0: each exists only where its capability does; without it the action answers denied_action.
           estimateReembedding: typeof reembeddingEstimate === "function"
             ? async ({ resolved, probe }) => {
@@ -950,6 +957,7 @@ export function registerChatCommands(ctx) {
                 const record = await reembeddingCoordinator.status(id);
                 if (!record) throw Object.assign(new Error("reembedding migration not found"), { code: "migration_not_found" });
                 // Same rule as `validate [--catch-up]` of the CLI.
+                if (record.state === "validating" && record.receipts?.copy) return reembeddingDriver.start({ id, token });
                 if (record.state === "validating") return reembeddingCoordinator.validate({ id });
                 if (record.state === "ready_to_switch") return reembeddingDriver.catchUp({ id, token });
                 throw Object.assign(new Error(`nothing to catch up in state ${record.state}`), { code: "catchup_not_allowed" });
