@@ -1,12 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createDecisionSupervisor } from "../adapter/openclaw/local-decision-supervisor.js";
 import { createReminderDecisionController } from "../adapter/openclaw/register-local-decision.js";
+import { makeTempDir } from "./helpers/temp-dir.js";
 
 async function until(predicate) {
   for (let n = 0; n < 200; n++) {
@@ -17,8 +16,7 @@ async function until(predicate) {
 }
 
 test("tryEndpoint answers at once and reports busy work", async t => {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), "decision-try-")));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dir = makeTempDir("decision-try-");
   let healthy = false;
   const supervisor = createDecisionSupervisor({
     getPort: async () => 32124, restartDelay: 5, probeInterval: 5, startupTimeout: 1_000,
@@ -35,9 +33,8 @@ test("tryEndpoint answers at once and reports busy work", async t => {
   assert.equal(supervisor.tryEndpoint("k"), null, "nothing selected");
   supervisor.select({ key: "k", model: "m", threads: 1, prepare: async () => ({ executable: "fixture", gguf: join(dir, "model") }) });
   await until(() => supervisor.snapshot().state === "starting");
-  const started = Date.now();
+  // A synchronous null (not a promise) is the proof that nothing waits.
   assert.equal(supervisor.tryEndpoint("k"), null, "starting server: no waiting");
-  assert.ok(Date.now() - started < 50);
   healthy = true;
   await until(() => supervisor.snapshot().state === "running");
   assert.equal(supervisor.tryEndpoint("other"), null);
