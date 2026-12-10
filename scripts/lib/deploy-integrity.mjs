@@ -471,6 +471,7 @@ export const DEPLOY_FILES = [
   "scripts/localInferenceCanary.mjs",
   // ── media space (7.27.0, option; loaded only with a mediaSpace block) ──────
   "lib/media/config.js",
+  "lib/media/view.js",
   "lib/media/blob-store.js",
   "lib/media/space.js",
   "engine/store/media-db.js",

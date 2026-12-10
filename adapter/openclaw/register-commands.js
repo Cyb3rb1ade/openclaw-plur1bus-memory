@@ -1096,6 +1096,10 @@ export function registerChatCommands(ctx) {
           catch { return 0; }
         })();
         const supersession = resolveSupersessionConfig(cfg.recall?.supersession);
+        // 7.27.0: read-only media space summary; null (no key) without a `mediaSpace` block, nothing is imported then.
+        const mediaSpace = cfg.mediaSpace === undefined || cfg.mediaSpace === null ? null : await (await import("../../lib/media/view.js")).describeMediaSpace({
+          raw: cfg.mediaSpace, worker: mediaWorker?.worker?.() ?? null, instanceSnapshot: localInferenceRuntime?.snapshot(), logger: host.logger,
+        });
         return buildControlPlaneProjection({
           config: cfg,
           experienceRaw: liveExperienceRaw(),
@@ -1143,6 +1147,7 @@ export function registerChatCommands(ctx) {
           reminderDecision: reminderDecisionRuntime?.snapshot(),
           // 7.27.0: only with a `localInference` block; the projection adds no key otherwise.
           localInference: describeInstance(localInferenceRuntime?.snapshot()),
+          mediaSpace,
           namespaces: namespaceLayout.mode === "named"
             ? namespaceLayout.recallReadNamespaces.map((id) => ({ id, dimensions: vectorDim }))
             : [{ id: "legacy-flat", dimensions: vectorDim }],
