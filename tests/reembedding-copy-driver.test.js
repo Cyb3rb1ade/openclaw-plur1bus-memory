@@ -278,6 +278,24 @@ describe("reembedding copy driver (7.27.0)", () => {
     assert.equal(await handle.driver.verifySourceUnchanged(record), undefined);
   });
 
+  it("waits out a provider outage instead of failing the copy", async () => {
+    let failures = 4;
+    const handle = open({
+      embedder: async () => {
+        if (failures > 0) {
+          failures -= 1;
+          throw Object.assign(new Error("local-inference embedding unavailable: no-candidate"), { code: "EMBEDDER_UNAVAILABLE", reason: "no-candidate" });
+        }
+      },
+    });
+    const { id, token } = await plan(handle);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    const record = handle.stateStore.get(id);
+    assert.equal(record.state, "ready_to_switch", JSON.stringify(record.error));
+    assert.equal(failures, 0);
+  });
+
   it("ends in failed with a reason when the provider keeps failing", async () => {
     const handle = open({ embedder: async () => { throw new Error("provider down"); } });
     const { id, token } = await plan(handle);
