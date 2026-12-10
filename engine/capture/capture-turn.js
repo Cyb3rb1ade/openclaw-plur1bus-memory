@@ -51,6 +51,32 @@ import { enqueuePostTurnWork } from "../../lib/post-turn-queue.js";
 import { createPostTurnWorkers, postTurnContext, shouldDeferPostTurnLlm } from "./post-turn-work.js";
 import { describeError } from "../../lib/log-redact.js";
 
+/** Maximum simultaneous duplicate checks per captured turn (7.26.1). */
+export const DEDUP_CHECK_CONCURRENCY = 4;
+
+/**
+ * Map `items` with at most `limit` calls in flight, keeping input order.
+ * The first rejection stops starting new work and is rethrown.
+ * @template T, R
+ * @param {T[]} items
+ * @param {number} limit
+ * @param {(item: T, index: number) => Promise<R>} fn
+ * @returns {Promise<R[]>}
+ */
+export async function mapWithConcurrency(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  let failed = false;
+  const worker = async () => {
+    while (!failed && next < items.length) {
+      const index = next++;
+      try { out[index] = await fn(items[index], index); } catch (err) { failed = true; throw err; }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
+  return out;
+}
+
 /**
  * Classifies a light-dream JobRun's effect on capture post-processing
  * (fix round 1, PR-08 review). `ledger_unwritable` is a ledger-storage
@@ -893,13 +919,24 @@ export function createTurnCapture(ctx) {
         releaseSources = await reserveCaptureSources(db, prepared, signal);
         throwIfCaptureAborted();
         // Phase 2: Dedup-Checks parallel (schnell mit ANN-Index)
-        let dedupFailed = 0;
+        // 7.26.1: bounded parallelism (an unbounded burst of ANN reads made
+        // them time out together), and a failed check never drops the item:
+        // a missed duplicate is repairable by consolidation, a lost memory is not.
+        let dedupUnchecked = 0;
+        // Circuit breaker: after the first timed-out check the store is
+        // considered unresponsive, so the remaining items skip the check
+        // instead of burning one timeout per round on the capture budget.
+        let dedupTripped = false;
         const answeredRows = new Set();
         const sourceRows = new Map();
-        const toStore = (await Promise.all(
-          prepared.filter(p => p.ok).map(async (p) => {
+        const toStore = (await mapWithConcurrency(
+          prepared.filter(p => p.ok), DEDUP_CHECK_CONCURRENCY, async (p) => {
+            if (dedupTripped) {
+              dedupUnchecked++;
+              return p;
+            }
+            const sourceId = p.it.sourceMessageId;
             try {
-              const sourceId = p.it.sourceMessageId;
               let duplicates;
               if (sourceId) {
                 if (!sourceRows.has(sourceId)) {
@@ -928,15 +965,20 @@ export function createTurnCapture(ctx) {
               }
               return p;
             } catch (err) {
-              host.logger.warn(`memory-lancedb-namespaced: dedup-check failed: ${describeError(err)}`);
-              dedupFailed++;
-              return null;
+              if (signal?.aborted) throw err;
+              // A rejected cached lookup must not fail every later item of the same source.
+              if (sourceId) sourceRows.delete(sourceId);
+              if (err?.code === "ETIMEOUT" || err?.name === "TimeoutError") dedupTripped = true;
+              host.logger.warn(`memory-lancedb-namespaced: dedup-check failed, storing without duplicate check: ${describeError(err)}`);
+              dedupUnchecked++;
+              return p;
             }
-          })
+          },
         )).filter(Boolean);
         throwIfCaptureAborted();
 
         skipped = prepared.filter(p => p.ok).length - toStore.length;
+        if (dedupUnchecked > 0 && opts.report) opts.report.dedupUnchecked = dedupUnchecked;
 
         // Phase 3: Writes sequentiell (LanceDB-Versioning erfordert serielle Writes)
         const storedMemoryRows = [];
@@ -1123,7 +1165,7 @@ export function createTurnCapture(ctx) {
         releaseSources = undefined;
         throwIfCaptureAborted();
 
-        host.logger.info(`memory-lancedb-namespaced: capture complete - stored=${stored}, skipped=${skipped}${background ? " (background)" : ""}`);
+        host.logger.info(`memory-lancedb-namespaced: capture complete - stored=${stored}, skipped=${skipped}${dedupUnchecked > 0 ? `, dedupUnchecked=${dedupUnchecked}` : ""}${background ? " (background)" : ""}`);
         rowsSettled = true;
         // E5 Task 6: every stored row is a new LanceDB fragment; the fragment
         // compactor counts them and checks the table every few writes.
@@ -1135,7 +1177,7 @@ export function createTurnCapture(ctx) {
         // An item whose preparation, embedding, dedup check or write failed
         // was not stored: the turn is incomplete, so a replay may retry it.
         const failedItems = textPrep.filter((p) => !p.ok).length + prepared.filter((p) => !p.ok).length
-          + dedupFailed + storeFailed;
+          + storeFailed;
         if (opts.report) {
           Object.assign(opts.report, { stored, skipped });
           if (failedItems > 0) opts.report.incomplete = "capture-incomplete";
