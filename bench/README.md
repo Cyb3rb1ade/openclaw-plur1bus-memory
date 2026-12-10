@@ -331,3 +331,39 @@ was 200 Plätze anderswo holen, holen hier fünfzehn.
 
 Die Stichproben dieser Analysen stehen **nicht** im Git: Sie enthalten echte
 Erinnerungen aus den Produktivstores.
+
+## Medienraum messen (7.27.0)
+
+`media-bench.mjs` misst den Medienraum (Bild und Audio) gegen einen
+ausdrücklich genannten Endpunkt. Es baut Anfragevektor, Suche und Fusion
+selbst nach (`lib/media-*.mjs`, kein Plugin-Code) und berührt keinen
+Recall-Pfad des Plugins. Nur `BENCH_*`-Schlüssel aus `.env.bench`, Stores nur
+unter `db-media/<name>/` (Wegwerf), nie ein Produktivagent.
+
+```bash
+node media-bench.mjs validate                     # Manifest prüfen, kein Netz
+node media-bench.mjs fetch                        # Trockenlauf: zeigt nur die Quellen
+node media-bench.mjs fetch --yes-download         # einmalig laden (Besitzer), Lizenz je Datei
+node media-bench.mjs run --media-endpoint http://127.0.0.1:PORT --name erst \
+  --stages recall --variants telegram,downscale --ffmpeg /usr/bin/ffmpeg
+node media-bench.mjs run --media-endpoint ... --stages recall,text-impact,fused \
+  --rerank-model rerank-v5.0-fast               # Cohere und OpenAI über BENCH_*
+```
+
+Das Manifest `data/media/manifest.json` enthält nur Metadaten (Quelle, Lizenz,
+Gold). Frei lizenziert sind FLEURS `de_de` (CC BY 4.0) und Commons-Dateien
+mit zugelassener Lizenz; Common Voice und VoxPopuli lehnt die Prüfung ab. Die
+Antwortformen von Hugging Face (Zeilen-Dienst) und Commons (MediaWiki-API)
+sind nicht gegen die Live-Dienste geprüft; bei Abweichung bricht `fetch` mit
+einer klaren Meldung ab. Commons-Kategorien vor dem ersten Lauf prüfen.
+
+Gemessen werden: Recall@1/5/10 und MRR (Text zu Bild/Audio/Video, Audio und
+Bild zu Text, je Gruppe, je Anfrage-Präfix), Kosinus-Verteilungen und
+Tor-Durchlauf (Grundlage für relatives Tor und `minScore`), Latenz p50/p95
+je Pfad, Anteil der Anfragen, bei denen der Arm innerhalb einer Frist fertig
+ist, Text-Recall mit und ohne Arm (Cohere-Fenster, `top_n` um die Zahl der
+Mediendokumente erhöht), zusätzliche Cohere-Tokens aus
+`meta.billed_units.input_tokens`, WER der Transkripte und falsche
+Eigennamen der Bildbeschreibung (`--chat-endpoint`), Video als Einzelbilder.
+Anfragen ohne kuratierte Gold-Anfrage entstehen deterministisch aus
+Stichwörtern des Transkripts (im Ergebnis als `keywords` gekennzeichnet).

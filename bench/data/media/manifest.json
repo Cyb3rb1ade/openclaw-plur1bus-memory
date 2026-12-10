@@ -1,0 +1,112 @@
+{
+  "version": 1,
+  "language": "de",
+  "purpose": "Deutscher Messkorpus fuer den Medienraum (Spec v2 13.2). Nur Metadaten: Quellen, Lizenzen, Gold-Zuordnung. Dateien laedt erst `media-bench.mjs fetch --yes-download` (Besitzer).",
+  "notes": [
+    "Nicht verwenden: Common Voice, VoxPopuli (Validierung lehnt sie ab).",
+    "Commons-Lizenzen werden je Datei geprueft; Dateien ausserhalb der Allow-Liste fallen beim Aufloesen weg und werden gezaehlt.",
+    "Commons-Kategorienamen vor dem ersten Lauf auf Bestand pruefen (nicht gegen den Live-Dienst verifiziert). Dateien ohne deutsche Gold-Anfrage werden als needs-curation gefuehrt und nicht gewertet.",
+    "Zielumfang (Vorschlag Spec 13.2): 300 Audio, 100 Woerter, 200 Bilder, 600 Anfragen mit Gold, 400 Ablenker.",
+    "Telegram-Sprachnachrichten und Telefonfotos entstehen als Varianten (--variants telegram,downscale, mit --ffmpeg), nicht als eigene Quellen."
+  ],
+  "targets": {
+    "audio": 300,
+    "words": 100,
+    "images": 200,
+    "queries": 600,
+    "distractors": 400
+  },
+  "items": [
+    {
+      "id": "commons-golde33443",
+      "modality": "image",
+      "group": "general",
+      "license": "CC-BY-SA-3.0",
+      "author": null,
+      "source": {
+        "kind": "url",
+        "url": "https://commons.wikimedia.org/wiki/Special:FilePath/Golde33443.jpg",
+        "pageUrl": "https://commons.wikimedia.org/wiki/File:Golde33443.jpg"
+      },
+      "sha256": null,
+      "gold": {
+        "queries": [
+          "ein Hund",
+          "Golden Retriever auf einer Wiese",
+          "Foto eines Hundes"
+        ],
+        "description": "Ein Golden Retriever."
+      }
+    },
+    {
+      "id": "commons-brandenburger-tor-abends",
+      "modality": "image",
+      "group": "landmark",
+      "license": "CC-BY-SA-3.0",
+      "author": null,
+      "source": {
+        "kind": "url",
+        "url": "https://commons.wikimedia.org/wiki/Special:FilePath/Brandenburger_Tor_abends.jpg",
+        "pageUrl": "https://commons.wikimedia.org/wiki/File:Brandenburger_Tor_abends.jpg"
+      },
+      "sha256": null,
+      "gold": {
+        "queries": [
+          "Brandenburger Tor bei Nacht",
+          "das Brandenburger Tor am Abend"
+        ],
+        "description": "Das Brandenburger Tor am Abend.",
+        "properNames": [
+          "Brandenburger Tor"
+        ]
+      }
+    }
+  ],
+  "collections": [
+    {
+      "id": "fleurs-de",
+      "kind": "fleurs",
+      "dataset": "google/fleurs",
+      "config": "de_de",
+      "split": "test",
+      "modality": "audio",
+      "group": "fleurs",
+      "count": 300,
+      "license": "CC-BY-4.0",
+      "attribution": "Google FLEURS (CC BY 4.0)"
+    },
+    {
+      "id": "commons-lingualibre-deu",
+      "kind": "commons-category",
+      "category": "Category:Lingua Libre pronunciation-deu",
+      "modality": "audio",
+      "group": "word",
+      "goldFrom": "title-word",
+      "count": 100,
+      "license": "per-file"
+    },
+    {
+      "id": "commons-golden-retriever",
+      "kind": "commons-category",
+      "category": "Category:Golden Retrievers",
+      "modality": "image",
+      "group": "general",
+      "goldFrom": "description",
+      "count": 50,
+      "license": "per-file"
+    },
+    {
+      "id": "commons-brandenburg-gate",
+      "kind": "commons-category",
+      "category": "Category:Brandenburg Gate",
+      "modality": "image",
+      "group": "landmark",
+      "goldFrom": "description",
+      "count": 50,
+      "properNames": [
+        "Brandenburger Tor"
+      ],
+      "license": "per-file"
+    }
+  ]
+}

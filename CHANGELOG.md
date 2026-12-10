@@ -7,6 +7,9 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+### Hinzugefügt
+
+- **Medienraum, Messwerkzeug (nur `bench/`, kein Laufzeitcode):** `bench/media-bench.mjs` (`validate`, `fetch`, `run`, `report`) misst Recall@k und MRR für Text zu Bild/Audio und zurück, Kosinus-Verteilungen und das relative Tor, Latenz p50/p95, den Anteil rechtzeitiger Arm-Antworten, den Einfluss auf den Text-Recall im gemeinsamen Cohere-Fenster samt gemessenen Zusatztokens, WER und die Eigennamen-Qualität der Bildbeschreibung. Anfragevektor, Suche und Fusion sind im Werkzeug nachgebaut (`bench/lib/media-*.mjs`); der Recall-Pfad des Plugins bleibt unberührt. Das Manifest `bench/data/media/manifest.json` führt nur Metadaten (FLEURS `de_de`, Commons mit geprüfter Lizenz); geladen wird erst mit `fetch --yes-download`. Nur `BENCH_*`-Schlüssel, Wegwerf-Store unter `db-media/`.
 
 ### Behoben
 
