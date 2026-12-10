@@ -7,6 +7,14 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+### Behoben
+
+- **Re-Embedding, Sperrzeit:** Das Zeitlimit für die Sperre der Schreiber (`freezeMaxMs`) gilt jetzt auch für Validierung und Prüfabfragen. Überschreitet eine davon es, wird die Sperre aufgehoben und die Migration endet mit `validation_timeout`.
+- **Re-Embedding, Neo-Vektoren:** Die Übernahme der Neo-Vektoren wird vor dem ersten Arbeitsbereich vermerkt. Ein Absturz mittendrin wird beim Start zurückgenommen, und die Sicherung bleibt erhalten. Schlägt dabei die Wiederherstellung fehl, bleibt das als unvollständig vermerkt.
+- **Re-Embedding, Umschalten:** Schlägt das Schreiben der Config beim Umschalten fehl und die Config nennt weiter die Quelle, endet die Migration sofort als `failed`, statt die Sperre bis zum nächsten Start zu halten.
+- **Capture:** Das Gate wird je Turn nur einmal gelesen; ein zurückgestellter Turn läuft nicht mehr doppelt. Wird ein zurückgestellter Turn nachträglich verworfen, steht das im Log.
+- Fehlertexte im Aufräumbericht werden geschwärzt; die gedrosselte Bereinigung läuft während der Sperre still durch.
+
 ## [7.26.2] — 2026-12-10
 
 ### Hinzugefügt
