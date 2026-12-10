@@ -63,8 +63,21 @@
           "enum": [
             "openai",
             "openai-compatible",
-            "local-transformers"
-          ]
+            "local-transformers",
+            "local-inference"
+          ],
+          "description": "local-inference (7.27.0) takes vectors from the shared inference instance (localInference) and needs embedding.instance.profile and localInference.uses.embeddingTarget other than off."
+        },
+        "instance": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["profile"],
+          "description": "Used with provider local-inference: the embedding profile (localInference.embeddingProfiles) whose vector space this store uses. dimensions comes from the profile; no URL is stored here.",
+          "properties": {
+            "profile": {
+              "type": "string"
+            }
+          }
         },
         "model": {
           "type": "string"
@@ -742,6 +755,391 @@
       "readAt": "construction",
       "x-tier": "advanced",
       "description": "Decision model used by all decision features. Without provider the legacy reminders.decider and reminders.jev.* settings stay in force."
+    },
+    "localInference": {
+      "type": "object",
+      "additionalProperties": false,
+      "readAt": "construction",
+      "x-tier": "advanced",
+      "description": "7.27.0: shared inference instance. One place that serves decision (System One or chat), the re-embedding target and later media from your own endpoints (a GPU host in the tailnet, a managed local llama-server). Everything is off by default: without this block nothing is started, probed or sent. Endpoints, profiles, purpose switches, installation and start/stop are set only by an operator.admin action (CLI `openclaw plur1bus instance ...` or the dashboard), never from chat. Every endpoint needs a data-egress acknowledgement bound to its host hash, also inside a tailnet.",
+      "properties": {
+        "uses": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Which purposes the instance may serve. off (default) never; auto tries external endpoints first, then the local slots; gpu external endpoints only; local the managed local slots only.",
+          "properties": {
+            "decision": {
+              "type": "string",
+              "enum": [
+                "off",
+                "auto",
+                "gpu",
+                "local"
+              ],
+              "default": "off"
+            },
+            "embeddingTarget": {
+              "type": "string",
+              "enum": [
+                "off",
+                "auto",
+                "gpu",
+                "local"
+              ],
+              "default": "off",
+              "description": "Must not be off while embedding.provider is local-inference."
+            },
+            "mediaEmbedding": {
+              "type": "string",
+              "enum": [
+                "off"
+              ],
+              "default": "off",
+              "description": "Reserved. Image and audio embeddings are not used in 7.27.0; capabilities are only detected and shown."
+            }
+          }
+        },
+        "endpoints": {
+          "type": "array",
+          "maxItems": 8,
+          "description": "External OpenAI-compatible endpoints. Order is the tie-break; a smaller priority is tried first.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "baseUrl"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]{0,31}$",
+                "description": "\"local\" is reserved for the managed slots."
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "baseUrl": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^https?://",
+                "description": "https is required. http is accepted only for loopback, private (RFC 1918) and Tailscale addresses (100.64.0.0/10, *.ts.net) and *.local. No credentials in the URL, no redirects; link-local and metadata addresses are always refused. A trailing /v1 is removed."
+              },
+              "backend": {
+                "type": "string",
+                "enum": [
+                  "llama-server",
+                  "litert-lm",
+                  "other"
+                ],
+                "default": "other",
+                "description": "Selects the probe adapter. litert-lm binds to 0.0.0.0 by default and brings no authentication: bind it to the tailnet or put a proxy in front."
+              },
+              "enabled": {
+                "type": "boolean",
+                "default": true
+              },
+              "priority": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1000,
+                "default": 100
+              },
+              "model": {
+                "type": "string",
+                "description": "Model name the server expects for chat and System One."
+              },
+              "apiKeyEnv": {
+                "type": "string",
+                "description": "Name of the environment variable that holds the key. Provider keys of other addresses (TYPESAFE_API_KEY, OPENAI_API_KEY, COHERE_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, GOOGLE_API_KEY) are refused."
+              },
+              "apiKeyRef": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$",
+                "description": "Name of the key in the host's secret store (HostServices.secrets). Preferred over apiKeyEnv; excludes it."
+              },
+              "timeoutMs": {
+                "type": "integer",
+                "minimum": 100,
+                "maximum": 120000,
+                "default": 30000
+              },
+              "maxConcurrent": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 16,
+                "default": 2
+              },
+              "embedding": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "profile",
+                  "modelSha256"
+                ],
+                "description": "Declares that this endpoint serves the embedding profile. modelSha256 must equal the profile's artifactSha256: it is the only source of the hash for a foreign server.",
+                "properties": {
+                  "profile": {
+                    "type": "string"
+                  },
+                  "model": {
+                    "type": "string",
+                    "description": "Model name the server expects for embeddings. Default: the profile's model."
+                  },
+                  "modelSha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  }
+                }
+              },
+              "acknowledgeDataEgress": {
+                "type": "boolean",
+                "default": false,
+                "description": "Confirms that memory texts may be sent to this endpoint. Valid only together with acknowledgedHostHash; every endpoint needs it, also in private networks."
+              },
+              "acknowledgedHostHash": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$",
+                "description": "SHA-256 of the lower-case host (with port) the acknowledgement applies to. A different host needs a new acknowledgement."
+              }
+            }
+          }
+        },
+        "embeddingProfiles": {
+          "type": "array",
+          "maxItems": 4,
+          "description": "Embedding profiles defined by the operator. A profile fixes the vector space: model, backend, dimension, pooling, normalisation, prefixes, token cap and the SHA-256 of the model file. The fingerprint never contains a URL or a port.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "model",
+              "dimensions",
+              "artifactSha256"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9._-]{0,47}$"
+              },
+              "model": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "backend": {
+                "type": "string",
+                "enum": [
+                  "llama-server",
+                  "litert-lm",
+                  "other"
+                ],
+                "default": "llama-server"
+              },
+              "revision": {
+                "type": "string",
+                "description": "Immutable revision label. Default: the profile id."
+              },
+              "dimensions": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 16384
+              },
+              "dtype": {
+                "type": "string",
+                "default": "float32"
+              },
+              "pooling": {
+                "type": "string",
+                "enum": [
+                  "mean",
+                  "cls",
+                  "last",
+                  "none",
+                  "rank"
+                ],
+                "default": "mean"
+              },
+              "normalization": {
+                "type": "string",
+                "enum": [
+                  "l2",
+                  "none"
+                ],
+                "default": "l2"
+              },
+              "queryPrefix": {
+                "type": "string",
+                "maxLength": 256
+              },
+              "passagePrefix": {
+                "type": "string",
+                "maxLength": 256
+              },
+              "tokenCap": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1048576
+              },
+              "artifactSha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "mrl": {
+                "type": "boolean",
+                "default": false,
+                "description": "The server may return more dimensions than the profile; the vector is cut and renormalised."
+              },
+              "canary": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Reference check against a vector produced with the pinned model (scripts/localInferenceCanary.mjs).",
+                "properties": {
+                  "minCosine": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "maximum": 1,
+                    "default": 0.98
+                  },
+                  "vector": {
+                    "type": "array",
+                    "maxItems": 16384,
+                    "items": {
+                      "type": "number"
+                    },
+                    "description": "Reference vector; exactly `dimensions` values."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "local": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Managed local fallback: one llama-server per slot, bound to 127.0.0.1. A slot starts only with run true.",
+          "properties": {
+            "backend": {
+              "type": "string",
+              "enum": [
+                "llama-server"
+              ],
+              "default": "llama-server"
+            },
+            "threads": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1024,
+              "description": "Threads per slot. Default: chat min(4, cores - 2), embedding 2."
+            },
+            "slots": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "chat": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "model": {
+                      "type": "string",
+                      "default": "d1-2b",
+                      "description": "Model id of the catalogue."
+                    },
+                    "run": {
+                      "type": "boolean",
+                      "default": false,
+                      "description": "Desired state: the gateway starts the slot only when this is true."
+                    }
+                  }
+                },
+                "embedding": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "profile": {
+                      "type": "string"
+                    },
+                    "run": {
+                      "type": "boolean",
+                      "default": false,
+                      "description": "Desired state; needs a profile."
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "decision": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "wire": {
+              "type": "string",
+              "enum": [
+                "systemone",
+                "chat"
+              ],
+              "default": "systemone",
+              "description": "systemone sends POST /v1/systemone (the endpoint needs the capability). chat is experimental and unmeasured: JSON answers over /v1/chat/completions; switch it on only after a measurement, with the recall filter on shadow first."
+            }
+          }
+        },
+        "probe": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Timing of the background probes (only while a purpose is on).",
+          "properties": {
+            "intervalMs": {
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 3600000,
+              "default": 30000
+            },
+            "timeoutMs": {
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 60000,
+              "default": 2000
+            },
+            "unhealthyAfter": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 3
+            },
+            "backoffMs": {
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 3600000,
+              "default": 5000
+            },
+            "maxBackoffMs": {
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 86400000,
+              "default": 300000
+            },
+            "returnAfter": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 2
+            },
+            "deepTtlMs": {
+              "type": "integer",
+              "minimum": 1000,
+              "maximum": 86400000,
+              "default": 600000
+            }
+          }
+        }
+      }
     },
     "neo": {
       "type": "object",

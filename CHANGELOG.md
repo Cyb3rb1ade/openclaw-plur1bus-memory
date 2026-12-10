@@ -7,6 +7,10 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+### Hinzugefügt
+
+- **Gemeinsame Inferenz-Instanz, Kern (Option, ohne Config wirkungslos):** Neuer Block `localInference` mit Zweck-Schaltern (`uses.decision`, `uses.embeddingTarget`, je `off`, `auto`, `gpu` oder `local`, Standard `off`; `mediaEmbedding` bleibt gesperrt), bis zu acht externen Endpunkten, Embedding-Profilen, verwaltetem lokalem Rückfall und Probe-Zeiten. Der Kern prüft Endpunkte mit der Adressrichtlinie des Decision-Clients, verlangt für jeden Endpunkt eine an den Host-Hash gebundene Bestätigung des Datenabflusses, probt leicht (`/health`, `/v1/models`) und tief (Chat, System One, Embeddings mit Dimension, Norm und optionalem Canary-Vektor), wählt klebrig nach Priorität mit Breaker, Backoff und Rückkehr-Hysterese und setzt nie einen Embedding-Endpunkt mit anderem Vektorraum ein. Dazu eine Warteschlange (interaktiv vor Capture vor Hintergrund) und `createLoopbackFetch({ routes })`; `hostLoopbackFetch` bleibt unverändert. `embedding.provider` kennt zusätzlich `local-inference` (Profil über `embedding.instance.profile`); der Embedding-Fingerprint bekommt das optionale Feld `backend` (bestehende Kennungen bleiben gleich). Das Skript `scripts/localInferenceCanary.mjs` erzeugt den Referenzvektor eines Profils. Installation, Start, CLI und Dashboard folgen in weiteren Paketen; nichts startet ohne ausdrückliche Admin-Aktion.
+
 ### Geändert
 
 - **Dashboard, Embedding-Karte:** Die Karte zeigt jetzt den Neo-Schritt (Zustand, Fortschritt je Workspace) und bietet mit `operator.admin` Neo-Vektoren neu einbetten, pausieren und überspringen (mit Bestätigung), Nachziehen (Catch-up mit Token) sowie die Bereinigung alter Generationen (Trockenlauf, Löschen mit Bestätigung). Alle Aktionen sind Admin-Aktionen und nur mit der jeweiligen Fähigkeit verfügbar; die serverseitige Seite zeigt den Stand nur lesend. Ohne Migration und ohne Admin-Sitzung ändert sich nichts.
