@@ -1723,6 +1723,21 @@ export const NATIVE_STYLES = `
 .plur1bus-app .pb-exp-preview-group { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 .plur1bus-app .pb-exp-list { margin: 0; padding-left: 18px; font-size: 12.5px; }
 .plur1bus-app .pb-exp-agents { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+
+/* Local instance card (7.27.0) */
+.plur1bus-app .pb-chip-row { display: flex; flex-wrap: wrap; gap: 4px; }
+.plur1bus-app .pb-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: var(--pb-radius-full);
+  border: 1px solid var(--pb-border-strong);
+  background: var(--pb-surface-2);
+  color: var(--pb-text);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.plur1bus-app .pb-chip-note { color: var(--pb-muted); margin-left: 3px; }
 `;
 
 export function injectNativeStyles(doc = typeof document !== "undefined" ? document : null) {

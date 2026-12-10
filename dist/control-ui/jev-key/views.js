@@ -2832,6 +2832,292 @@ function renderReembeddingCleanup(doc, ctx, { reemb, caps, busy }) {
 /* --------------------------------------------------------------------------
  * VIEW 5: Embeddings & Migration
  * -------------------------------------------------------------------------- */
+/* --------------------------------------------------------------------------
+ * Card "Local instance" (7.27.0): purposes, endpoints, local fallback.
+ * Data comes from plur1bus.instance.status (state.instance); every change is an
+ * admin-tier instance.* action. The card exists only while the status carries
+ * `localInference`, i.e. while a localInference block is configured.
+ * -------------------------------------------------------------------------- */
+const INSTANCE_USES = Object.freeze([
+  ["decision", "instUseDecision"], ["embeddingTarget", "instUseEmbeddingTarget"], ["mediaEmbedding", "instUseMediaEmbedding"],
+]);
+const INSTANCE_MODES = Object.freeze([["off", "instModeOff"], ["auto", "instModeAuto"], ["gpu", "instModeGpu"], ["local", "instModeLocal"]]);
+const INSTANCE_BADGE_STATE = Object.freeze({
+  healthy: "ok", degraded: "degraded", down: "failed", blocked: "blocked", disabled: "disabled", probing: "validating", unknown: "unknown",
+});
+const INSTANCE_ENDPOINT_ID = /^[a-z][a-z0-9-]{0,31}$/;
+
+/** Host part of an address as the dashboard shows it for the egress confirmation; "" when it is no address. */
+export function instanceHostOf(baseUrl) {
+  try {
+    const url = new URL(String(baseUrl || "").trim());
+    return /^https?:$/.test(url.protocol) ? url.host : "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Add-form draft to the strictly typed payload of `instance.add`. Returns null while id or address are missing or
+ * malformed. Only the name of a key variable is carried, never a key.
+ */
+export function instanceAddPayload(draft) {
+  const d = draft || {};
+  const id = String(d.id || "").trim();
+  const baseUrl = String(d.baseUrl || "").trim();
+  if (!INSTANCE_ENDPOINT_ID.test(id) || !instanceHostOf(baseUrl)) return null;
+  const payload = { id, baseUrl };
+  for (const [key, name] of [["label", "label"], ["backend", "backend"], ["model", "model"], ["apiKeyEnv", "apiKeyEnv"], ["embeddingProfile", "embeddingProfile"], ["modelSha256", "modelSha256"]]) {
+    const value = String(d[key] ?? "").trim();
+    if (value) payload[name] = value;
+  }
+  for (const key of ["priority", "timeoutMs"]) {
+    const value = String(d[key] ?? "").trim();
+    if (value) {
+      if (!/^\d{1,9}$/.test(value)) return null;
+      payload[key] = value;
+    }
+  }
+  if (d.acknowledge === true) payload.acknowledge = "yes";
+  return payload;
+}
+
+export function renderInstanceCard(doc, ctx) {
+  const { status, state, setState, t, lang, canAdminAll, busyKeys, runAction, confirmAction } = ctx;
+  if (!status?.localInference || typeof status.localInference !== "object") return null;
+  const raw = state.instance?.data || null;
+  const head = el(doc, "div", { className: "pb-panel-head" },
+    el(doc, "div", null,
+      el(doc, "h2", { className: "pb-panel-title", text: t("instTitle") }),
+      el(doc, "p", { className: "pb-panel-desc", text: t("instDesc") })),
+  );
+  const root = (...children) => el(doc, "section", { className: "pb-panel", "data-instance-card": "true" }, head, ...children);
+  if (!raw) {
+    return root(el(doc, "div", { className: "pb-empty", text: state.instance?.error ? t("instUnavailable") : t("instLoading") }));
+  }
+  const inst = raw.instance || {};
+  const uses = inst.uses || {};
+  const endpoints = Array.isArray(inst.endpoints) ? inst.endpoints : [];
+  const profiles = Array.isArray(inst.profiles) ? inst.profiles : [];
+  const chosen = inst.chosen || {};
+  const chosenOf = (use) => {
+    const key = Object.keys(chosen).find((entry) => entry.startsWith(`${use}:`));
+    const id = key ? chosen[key] : null;
+    if (!id) return "—";
+    return endpoints.find((endpoint) => endpoint.id === id)?.label || (id.startsWith("local:") ? (id.endsWith("embedding") ? t("instSlotEmbedding") : t("instSlotChat")) : id);
+  };
+  const busyAny = [...busyKeys].some((key) => String(key).startsWith("inst:"));
+  const act = (key, action, payload) => runAction(`inst:${key}`, action, payload);
+  const button = (text, onClick, extra = {}) => el(doc, "button", {
+    type: "button", className: `pb-btn pb-btn-sm${extra.primary ? " pb-btn-primary" : ""}${extra.danger ? " pb-btn-danger" : ""}`,
+    disabled: !canAdminAll || busyAny || extra.disabled === true, text, onClick,
+  });
+  const chip = (text, note) => el(doc, "span", { className: "pb-chip", title: note || null },
+    text, note ? el(doc, "span", { className: "pb-chip-note", text: ` (${note})` }) : null);
+
+  // 1. Purposes.
+  const usesRows = INSTANCE_USES.map(([use, labelKey]) => {
+    const locked = use === "mediaEmbedding";
+    const select = el(doc, "select", {
+      className: "pb-select", "aria-label": t(labelKey), "data-instance-use": use, disabled: !canAdminAll || busyAny || locked,
+      onChange: (event) => {
+        const mode = event.target.value;
+        if (mode !== uses[use]) act(`use-${use}`, "instance.use", { use, mode });
+      },
+    }, (locked ? INSTANCE_MODES.slice(0, 1) : INSTANCE_MODES).map(([mode, key]) => el(doc, "option", { value: mode, selected: (uses[use] || "off") === mode, text: t(key) })));
+    return el(doc, "tr", null,
+      el(doc, "th", { scope: "row", text: t(labelKey) }),
+      el(doc, "td", null, select, locked ? el(doc, "div", { className: "pb-muted pb-text-sm", "data-instance-media-locked": "true", text: t("instMediaLocked") }) : null),
+      el(doc, "td", { text: locked ? "—" : chosenOf(use) }));
+  });
+  const usesTable = el(doc, "div", { className: "pb-table-wrap" }, el(doc, "table", { className: "pb-table", "data-instance-uses": "true" },
+    el(doc, "thead", null, el(doc, "tr", null, [t("instUseColPurpose"), t("instUseColMode"), t("instUseColChosen")].map((h) => el(doc, "th", { text: h })))),
+    el(doc, "tbody", null, usesRows)));
+
+  // 2. Endpoint table with capability chips.
+  const capChips = (endpoint) => {
+    const caps = endpoint.capabilities;
+    if (!caps) return el(doc, "span", { className: "pb-muted", text: t("instCapUnchecked") });
+    const emb = caps.embeddings && typeof caps.embeddings === "object" ? caps.embeddings : null;
+    const out = [];
+    if (caps.chat) out.push(chip(t("instCapChat")));
+    if (caps.systemone) out.push(chip(t("instCapSystemOne")));
+    if (emb?.ok) out.push(chip(t("instCapEmbeddings", { dimensions: emb.dimensions ?? "?", verified: t(`instVerified_${emb.verified || "unverified"}`) })));
+    if (caps.vision === "yes") out.push(chip(t("instCapVision"), t("instCapDetected")));
+    if (caps.audio === "yes") out.push(chip(t("instCapAudio"), t("instCapDetected")));
+    return out.length ? out : el(doc, "span", { className: "pb-muted", text: t("instCapNone") });
+  };
+  const endpointRows = endpoints.map((endpoint) => {
+    const acked = endpoint.egress?.acknowledged === true;
+    const shown = endpoint.state || "unknown";
+    return el(doc, "tr", { "data-instance-endpoint": endpoint.id },
+      el(doc, "td", { className: "pb-num", text: endpoint.priority ?? "—" }),
+      el(doc, "th", { scope: "row" }, endpoint.label || endpoint.id, el(doc, "div", { className: "pb-muted pb-text-sm" }, el(doc, "code", { text: endpoint.id }))),
+      el(doc, "td", { text: endpoint.host || "—" }),
+      el(doc, "td", null, renderBadge(doc, INSTANCE_BADGE_STATE[shown] || "unknown", lang, t(`instState_${shown}`)),
+        endpoint.blocked ? el(doc, "div", { className: "pb-muted pb-text-sm", text: endpoint.blocked }) : null),
+      el(doc, "td", { className: "pb-num", text: Number.isFinite(endpoint.latencyMs) ? `${endpoint.latencyMs} ms` : "—" }),
+      el(doc, "td", null, renderBadge(doc, acked ? "ok" : "blocked", lang, acked ? t("instAcked") : t("instNotAcked"))),
+      el(doc, "td", null, el(doc, "div", { className: "pb-chip-row" }, capChips(endpoint))),
+      el(doc, "td", null, el(doc, "div", { className: "pb-row" },
+        button(t("instProbeBtn"), () => act(`probe-${endpoint.id}`, "instance.probe", { id: endpoint.id })),
+        button(t("instProbeDeepBtn"), () => act(`probe-${endpoint.id}`, "instance.probe", { id: endpoint.id, deep: "yes" })),
+        acked
+          ? button(t("instRevokeBtn"), () => confirmAction({
+              title: t("instConfirmRevokeTitle"), body: t("instConfirmRevokeBody", { host: endpoint.host || endpoint.id }), danger: false,
+              onConfirm: () => act(`egress-${endpoint.id}`, "instance.egress.revoke", { id: endpoint.id }),
+            }))
+          : button(t("instAckBtn"), () => confirmAction({
+              title: t("instConfirmAckTitle"), body: t("instConfirmAckBody", { host: endpoint.host || endpoint.id }), danger: false,
+              onConfirm: () => act(`egress-${endpoint.id}`, "instance.egress.ack", { id: endpoint.id }),
+            }), { primary: true }),
+        button(t("instRemoveBtn"), () => confirmAction({
+          title: t("instConfirmRemoveTitle"), body: t("instConfirmRemoveBody", { id: endpoint.id }), danger: true,
+          onConfirm: () => act(`remove-${endpoint.id}`, "instance.remove", { id: endpoint.id }),
+        }), { danger: true }))));
+  });
+  const endpointTable = endpoints.length
+    ? el(doc, "div", { className: "pb-table-wrap" }, el(doc, "table", { className: "pb-table", "data-instance-endpoints": "true" },
+        el(doc, "thead", null, el(doc, "tr", null, ["instColPriority", "instColEndpoint", "instColHost", "instColState", "instColLatency", "instColEgress", "instColCaps", "instColActions"].map((key) => el(doc, "th", { text: t(key) })))),
+        el(doc, "tbody", null, endpointRows)))
+    : el(doc, "div", { className: "pb-empty", text: t("instNoEndpoints") });
+
+  // 3. Add form with the egress confirmation next to the host it binds to.
+  const draft = state.instDraft || {};
+  const patch = (change, silent = false) => setState({ instDraft: { ...(state.instDraft || {}), ...change } }, silent ? { silent: true } : {});
+  const host = instanceHostOf(draft.baseUrl);
+  const textField = (key, labelKey, extra = {}) => el(doc, "label", { className: "pb-setting-row" },
+    el(doc, "span", { className: "pb-setting-label", text: t(labelKey) }),
+    el(doc, "input", {
+      type: extra.type || "text", className: "pb-input", value: draft[key] ?? "", placeholder: extra.placeholder || null, "aria-label": t(labelKey),
+      disabled: !canAdminAll || busyAny, "data-instance-field": key, onInput: (event) => patch({ [key]: event.target.value }, true),
+    }));
+  const addPayload = instanceAddPayload(draft);
+  const addForm = canAdminAll ? el(doc, "article", { className: "pb-card", "data-instance-add": "true" },
+    el(doc, "h3", { className: "pb-card-title", text: t("instAddTitle") }),
+    textField("id", "instFieldId", { placeholder: "gpu1" }),
+    textField("label", "instFieldLabel"),
+    textField("baseUrl", "instFieldBaseUrl", { type: "url", placeholder: "https://gpu1.example.ts.net:8443" }),
+    el(doc, "label", { className: "pb-setting-row" },
+      el(doc, "span", { className: "pb-setting-label", text: t("instFieldBackend") }),
+      el(doc, "select", {
+        className: "pb-select", "aria-label": t("instFieldBackend"), disabled: busyAny, "data-instance-field": "backend",
+        onChange: (event) => patch({ backend: event.target.value }),
+      }, ["other", "llama-server", "litert-lm"].map((value) => el(doc, "option", { value, selected: (draft.backend || "other") === value, text: value })))),
+    textField("priority", "instFieldPriority"),
+    textField("model", "instFieldModel"),
+    textField("apiKeyEnv", "instFieldKeyEnv", { placeholder: "GPU1_KEY" }),
+    el(doc, "label", { className: "pb-setting-row" },
+      el(doc, "span", { className: "pb-setting-label", text: t("instFieldProfile") }),
+      el(doc, "select", {
+        className: "pb-select", "aria-label": t("instFieldProfile"), disabled: busyAny, "data-instance-field": "embeddingProfile",
+        onChange: (event) => patch({ embeddingProfile: event.target.value }),
+      }, [el(doc, "option", { value: "", selected: !draft.embeddingProfile, text: t("instNoProfile") }),
+        ...profiles.map((profile) => el(doc, "option", { value: profile.id, selected: draft.embeddingProfile === profile.id, text: `${profile.id} (${profile.dimensions ?? "?"}d)` }))])),
+    draft.embeddingProfile ? textField("modelSha256", "instFieldSha") : null,
+    textField("timeoutMs", "instFieldTimeout"),
+    el(doc, "div", { className: "pb-muted pb-text-sm", text: t("instKeyHint") }),
+    el(doc, "label", { className: "pb-checkbox-label", "data-instance-egress": "true" },
+      el(doc, "input", { type: "checkbox", checked: draft.acknowledge === true, disabled: busyAny, onChange: (event) => patch({ acknowledge: event.target.checked }) }),
+      host ? t("instAckLabel", { host }) : t("instAckNoHost")),
+    draft.showErrors === true && !addPayload ? el(doc, "div", { className: "pb-banner is-warn", "data-instance-incomplete": "true", text: t("instAddIncomplete") }) : null,
+    el(doc, "div", { className: "pb-row" },
+      el(doc, "button", {
+        type: "button", className: "pb-btn pb-btn-primary", disabled: busyAny, text: t("instAddBtn"),
+        // The text fields update the draft without a re-render, so the payload is built from the draft at click time.
+        onClick: async () => {
+          const payload = instanceAddPayload(state.instDraft);
+          if (!payload) return setState({ instDraft: { ...(state.instDraft || {}), showErrors: true } });
+          const res = await act("add", "instance.add", payload);
+          if (res?.ok === true) setState({ instDraft: {} });
+          return res;
+        },
+      })))
+    : null;
+
+  // 4. Local fallback: two slots.
+  const models = Array.isArray(raw.models) ? raw.models : [];
+  const slotRows = ["chat", "embedding"].map((slot) => {
+    const info = (raw.slots || {})[slot] || {};
+    const files = info.files || { state: "missing" };
+    const processState = info.process?.state || "idle";
+    const model = slot === "chat" ? models.find((entry) => entry.id === info.model) : null;
+    const downloading = files.state === "downloading" || files.state === "validating";
+    const ready = files.state === "ready";
+    const cells = [
+      el(doc, "th", { scope: "row", text: slot === "chat" ? t("instSlotChat") : t("instSlotEmbedding") }),
+      el(doc, "td", { text: (slot === "chat" ? info.model : info.profile) || "—" }),
+      el(doc, "td", null, renderBadge(doc, ready ? "ready" : files.state === "failed" ? "failed" : downloading ? "downloading" : "missing", lang, t(`instFiles_${files.state}`)),
+        model?.size ? el(doc, "div", { className: "pb-muted pb-text-sm", text: formatBytes(model.size, lang) }) : null,
+        downloading && Number(files.bytesTotal) > 0 ? renderProgress(doc, files.bytesCompleted, files.bytesTotal, "is-warn") : null,
+        files.errorCode ? el(doc, "div", { className: "pb-muted pb-text-sm", text: formatDecisionError(files.errorCode, lang) }) : null),
+      el(doc, "td", null, renderBadge(doc, processState === "running" ? "ready" : processState === "failed" ? "failed" : processState === "idle" || processState === "not-installed" ? "disabled" : "validating", lang, t(`instProc_${processState}`)),
+        info.process?.errorCode ? el(doc, "div", { className: "pb-muted pb-text-sm", text: formatDecisionError(info.process.errorCode, lang) }) : null),
+      el(doc, "td", { text: info.run ? t("instTargetRun") : t("instTargetStop") }),
+    ];
+    const licenseKey = `instance:${slot}`;
+    const needsLicense = model?.requiresLicense === true && !model.acceptedAt && !ready;
+    const accepted = state.remLicenseAck?.has?.(licenseKey) === true;
+    const actions = [];
+    if (slot === "chat" && !ready && !downloading) {
+      actions.push(button(files.state === "interrupted" ? t("instResumeBtn") : t("instInstallBtn"),
+        () => act(`install-${slot}`, "instance.install", { slot, ...(info.model ? { model: info.model } : {}), ...(needsLicense ? { accept_license: true } : {}) }),
+        { primary: true, disabled: needsLicense && !accepted }));
+    }
+    if (downloading) actions.push(button(t("instCancelBtn"), () => act(`cancel-${slot}`, "instance.cancel", { slot })));
+    if (ready && !info.run) actions.push(button(t("instStartBtn"), () => act(`start-${slot}`, "instance.start", { slot }), { primary: true }));
+    if (info.run || ["starting", "running", "restarting"].includes(processState)) actions.push(button(t("instStopBtn"), () => act(`stop-${slot}`, "instance.stop", { slot })));
+    if (processState === "failed") actions.push(button(t("instRestartBtn"), () => act(`restart-${slot}`, "instance.restart", { slot })));
+    if (files.state !== "missing" && !downloading) {
+      actions.push(button(t("instUninstallBtn"), () => confirmAction({
+        title: t("instConfirmUninstallTitle"), body: t("instConfirmUninstallBody", { model: (slot === "chat" ? info.model : info.profile) || slot }), danger: true,
+        onConfirm: () => act(`uninstall-${slot}`, "instance.uninstall", { slot }),
+      }), { danger: true }));
+    }
+    const extras = [];
+    if (needsLicense) {
+      extras.push(el(doc, "label", { className: "pb-checkbox-label", "data-instance-license": slot },
+        el(doc, "input", {
+          type: "checkbox", checked: accepted, disabled: !canAdminAll || busyAny,
+          onChange: (event) => {
+            const next = new Set(state.remLicenseAck || []);
+            if (event.target.checked) next.add(licenseKey); else next.delete(licenseKey);
+            setState({ remLicenseAck: next });
+          },
+        }), t("instLicenseLabel", { license: model.license || "—" })));
+    }
+    if (slot === "embedding" && !ready && !downloading) extras.push(el(doc, "div", { className: "pb-muted pb-text-sm", "data-instance-no-pin": "true", text: t("instNoEmbeddingPin") }));
+    cells.push(el(doc, "td", null, el(doc, "div", { className: "pb-row" }, actions), extras));
+    return el(doc, "tr", { "data-instance-slot": slot }, cells);
+  });
+  const slotTable = el(doc, "div", { className: "pb-table-wrap" }, el(doc, "table", { className: "pb-table", "data-instance-slots": "true" },
+    el(doc, "thead", null, el(doc, "tr", null, ["instColSlot", "instColModel", "instColFiles", "instColProcess", "instColTarget", "instColActions"].map((key) => el(doc, "th", { text: t(key) })))),
+    el(doc, "tbody", null, slotRows)));
+
+  // 5. Queue.
+  const queueLines = [...endpoints, ...(Array.isArray(inst.local) ? inst.local : [])].map((entry) => {
+    const queue = entry.queue || {};
+    const waiting = Object.values(queue.waiting || {}).reduce((sum, value) => sum + (Number(value) || 0), 0);
+    return { id: entry.label || entry.id, inflight: Number(queue.inflight) || 0, waiting };
+  }).filter((entry) => entry.inflight > 0 || entry.waiting > 0);
+
+  return root(
+    raw.valid === false ? el(doc, "div", { className: "pb-banner is-danger", text: t("instInvalid") }) : null,
+    el(doc, "h3", { className: "pb-card-title", text: t("instUsesTitle") }), usesTable,
+    el(doc, "h3", { className: "pb-card-title", text: t("instEndpointsTitle") }), endpointTable,
+    addForm,
+    el(doc, "h3", { className: "pb-card-title", text: t("instLocalTitle") }),
+    el(doc, "p", { className: "pb-panel-desc", text: t("instLocalDesc") }),
+    slotTable,
+    queueLines.length
+      ? el(doc, "div", { className: "pb-muted pb-text-sm", "data-instance-queue": "true" },
+          `${t("instQueueTitle")}: `, queueLines.map((entry) => `${entry.id} ${t("instQueueLine", { inflight: entry.inflight, waiting: entry.waiting })}`).join("; "))
+      : null,
+    el(doc, "div", { className: "pb-muted pb-text-sm", text: t("instEmbeddingHint") }),
+    canAdminAll ? null : el(doc, "div", { className: "pb-muted pb-text-sm", "data-instance-readonly": "true", text: t("instReadOnly") }),
+  );
+}
+
 export function renderEmbeddingsView(doc, ctx) {
   const { status, controlUi, state, setState, t, lang, pendingSet, canWriteAll, canAdminAll, busyKeys, runAction, confirmAction } = ctx;
   const dimProfiles = Array.isArray(status.embeddingDimensionProfiles) ? status.embeddingDimensionProfiles : [];
@@ -3123,8 +3409,10 @@ export function renderEmbeddingsView(doc, ctx) {
   );
 
   const embeddingCard = renderEmbeddingCard(doc, ctx);
+  const instanceCard = renderInstanceCard(doc, ctx);
   return el(doc, "div", { style: { display: "flex", flexDirection: "column", gap: "16px" } },
     embeddingCard,
+    instanceCard,
     spacePanel,
     prepPanel,
     reembedPanel,

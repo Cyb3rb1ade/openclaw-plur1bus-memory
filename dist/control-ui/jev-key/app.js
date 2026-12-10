@@ -39,7 +39,15 @@ const CADENCE_STORAGE_KEY = "plur1bus:liveCadence";
 export const LIVE_CADENCE_OPTIONS = Object.freeze(["auto", "3000", "10000", "30000", "paused"]);
 export const CONTROL_UI_ACTION_METHOD = "plur1bus.control.action";
 export const CONTROL_UI_ADMIN_ACTION_METHOD = "plur1bus.control.adminAction";
+/** Read-only status of the shared inference instance (operator.read); only asked while `status.localInference` exists. */
+export const INSTANCE_STATUS_METHOD = "plur1bus.instance.status";
+// Every instance action is admin tier: it changes addresses memory texts go to, starts processes or downloads files.
+export const INSTANCE_CONTROL_ACTIONS = Object.freeze([
+  "instance.use", "instance.add", "instance.remove", "instance.probe", "instance.egress.ack", "instance.egress.revoke",
+  "instance.install", "instance.cancel", "instance.uninstall", "instance.start", "instance.stop", "instance.restart",
+]);
 export const ADMIN_CONTROL_ACTIONS = new Set([
+  ...INSTANCE_CONTROL_ACTIONS,
   "reembedding.plan",
   "reembedding.apply",
   "reembedding.resume",
@@ -430,6 +438,9 @@ export function mountPlur1busApp(container, initialContext = {}) {
     liveCadence: readSavedCadence(win),
     telemetry: [],
     snapshot: normalizeStatusPayload(null),
+    // 7.27.0: status of the shared inference instance ({data, error}); stays null without a `localInference` block.
+    instance: null,
+    instDraft: {},
     // UI state preserved across refreshes
     partitionTab: "agents",
     partitionQuery: "",
@@ -585,6 +596,23 @@ export function mountPlur1busApp(container, initialContext = {}) {
     elapsedTimer?.unref?.();
   }
 
+  // The card asks for the instance only while the status carries `localInference`: without the block no extra request goes out.
+  async function loadInstance() {
+    if (disposed) return;
+    if (!state.snapshot?.status?.localInference || typeof host?.request !== "function") {
+      state.instance = null;
+      return;
+    }
+    try {
+      const res = await host.request(INSTANCE_STATUS_METHOD, {});
+      state.instance = res && typeof res === "object" && res.ok !== false && res.configured !== undefined
+        ? { data: res, error: null }
+        : { data: null, error: typeof res?.code === "string" ? res.code : "failed" };
+    } catch {
+      state.instance = { data: null, error: "failed" };
+    }
+  }
+
   async function fetchStatus({ silent = false } = {}) {
     if (disposed) return null;
     if (typeof host?.request !== "function") {
@@ -606,6 +634,8 @@ export function mountPlur1busApp(container, initialContext = {}) {
         state.snapshot = normalizeStatusPayload(res);
         state.telemetry = recordTelemetrySample(state.telemetry, state.snapshot);
         state.error = state.snapshot.status ? null : "Invalid PLUR1BUS control status response.";
+        await loadInstance();
+        if (disposed) return null;
         state.lastFetchedAt = Date.now();
         state.loading = false;
         state.refreshing = false;
@@ -674,6 +704,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
         }
         await fetchStatus({ silent: true });
       } else {
+        if (action.startsWith("instance.")) await loadInstance();
         render();
       }
       return res;

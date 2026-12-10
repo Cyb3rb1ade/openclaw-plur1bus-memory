@@ -880,7 +880,12 @@ describe("Native Control UI SPA views, write gating, RPCs & 2026 UX", () => {
       "reembedding.cleanup",
     ];
     assert.equal(CONTROL_UI_ADMIN_ACTION_METHOD, "plur1bus.control.adminAction");
-    assert.deepEqual([...ADMIN_CONTROL_ACTIONS].sort(), expectedAdminActions.slice().sort());
+    // 7.27.0: the shared inference instance's actions are admin tier too; nothing else is.
+    const instanceAdminActions = [
+      "instance.use", "instance.add", "instance.remove", "instance.probe", "instance.egress.ack", "instance.egress.revoke",
+      "instance.install", "instance.cancel", "instance.uninstall", "instance.start", "instance.stop", "instance.restart",
+    ];
+    assert.deepEqual([...ADMIN_CONTROL_ACTIONS].sort(), [...expectedAdminActions, ...instanceAdminActions].sort());
 
     const reembedBtnLabels = new Set([
       "Start dry run (Plan)",
