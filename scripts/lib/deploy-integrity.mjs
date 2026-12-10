@@ -476,6 +476,10 @@ export const DEPLOY_FILES = [
   "engine/store/media-db.js",
   "lib/media/sniff.js",
   "lib/media/transcode.js",
+  // ── media space, instance part (B1-2) ──────────────────────────────────────
+  "lib/local-inference/media-probe.js",
+  "lib/local-inference/media-probe-data.js",
+  "lib/providers/embedding-media-inference.js",
   "lib/reminder-decider.js",
   "lib/reminder-delivery.js",
   "lib/reminder-extraction.js",
