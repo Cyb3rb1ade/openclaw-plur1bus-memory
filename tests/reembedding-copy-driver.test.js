@@ -359,6 +359,27 @@ describe("reembedding copy driver (7.27.0)", () => {
     assert.equal(handle.gate.status().active, false);
   });
 
+  it("caps the gate hold time over validation and probes, not only the delta pass", async () => {
+    const lines = [];
+    const logger = { info() {}, debug: (...args) => lines.push(args.map(String).join(" ")), error() {}, warn() {} };
+    const handle = open({
+      logger,
+      limits: { freezeMaxMs: 60 },
+      monotonicNow: () => 0, // the delta pass never hits the cap, only the real timer around the probes does
+      probes: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        return { semanticRecall: true };
+      },
+    });
+    const { id, token } = await plan(handle);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    const record = handle.stateStore.get(id);
+    assert.equal(record.state, "failed");
+    assert.equal(record.error.code, "validation_timeout");
+    assert.equal(handle.gate.status().active, false);
+  });
+
   it("fails with a reason when the set of source tables changes during the copy", async () => {
     const handle = open({
       embedder: async (_texts, call) => {
