@@ -126,3 +126,19 @@ test("the config mutator hands the file's localInference block to the merge", as
   assert.deepEqual(written.localInference, LOCAL_BLOCK, "the instance block is not touched");
   assert.equal(written.reembedding.fingerprintId, selection.fingerprintId);
 });
+
+import { resolveReembeddingTarget as resolveForbiddenKeyTarget } from "../lib/reembedding/targets.js";
+import { it as itForbiddenKey } from "node:test";
+import assertForbiddenKey from "node:assert/strict";
+
+itForbiddenKey("an own endpoint never takes a key name that belongs to another address", () => {
+  for (const apiKeyEnv of ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "COHERE_API_KEY", "TYPESAFE_API_KEY"]) {
+    assertForbiddenKey.throws(
+      () => resolveForbiddenKeyTarget({ provider: "openai-compatible", model: "m", dimensions: 3, baseUrl: "https://embed.example.org/v1", apiKeyEnv }),
+      { code: "target_api_key_env_forbidden" },
+      apiKeyEnv,
+    );
+  }
+  const ok = resolveForbiddenKeyTarget({ provider: "openai-compatible", model: "m", dimensions: 3, baseUrl: "https://embed.example.org/v1", apiKeyEnv: "MY_EMBED_KEY" });
+  assertForbiddenKey.equal(ok.kind, "endpoint");
+});
