@@ -2401,6 +2401,317 @@ export function renderSkillsView(doc, ctx) {
 }
 
 /* --------------------------------------------------------------------------
+ * 7.27.0 Embedding card: active identity, target choice (local, OpenAI, own
+ * endpoint), estimate, background copy progress and job control. Rendered only
+ * when the backend reports `controlUi.reembedding`; otherwise the 7.26 panels
+ * stay as they were.
+ * -------------------------------------------------------------------------- */
+const REE_PHASE_KEYS = Object.freeze({
+  copy: "reePhaseCopy", delta: "reePhaseDelta", freeze: "reePhaseFreeze", validate: "reePhaseValidate", ready: "reePhaseReady", failed: "reePhaseFailed",
+});
+const REE_UNFINISHED = new Set(["planned", "confirmed", "running", "validating", "ready_to_switch"]);
+
+export function shortFingerprint(value) {
+  const hash = typeof value === "string" ? value.split(":").pop() : "";
+  return hash ? hash.slice(0, 12) : "—";
+}
+
+function formatDurationMs(ms, lang) {
+  if (!Number.isFinite(ms) || ms <= 0) return "—";
+  const seconds = Math.round(ms / 1000);
+  if (seconds < 90) return `${seconds} s`;
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 90) return `${minutes} min`;
+  const hours = Math.round(minutes / 6) / 10;
+  return `${hours.toLocaleString(lang === "de" ? "de-DE" : "en-US")} h`;
+}
+
+/** The draft target the form holds, filled from the catalog where the operator has not chosen yet. */
+export function resolveReembeddingDraft(draft, reemb) {
+  const targets = Array.isArray(reemb?.targets) ? reemb.targets : [];
+  const locals = targets.filter((entry) => entry.kind === "local");
+  const remotes = targets.filter((entry) => entry.kind === "remote");
+  const kind = ["local", "openai", "endpoint"].includes(draft?.kind) ? draft.kind : "local";
+  const out = { kind, probe: draft?.probe === true, apiKeyEnv: draft?.apiKeyEnv || "", baseUrl: draft?.baseUrl || "" };
+  if (kind === "local") {
+    out.profile = draft?.profile && locals.some((entry) => entry.id === draft.profile)
+      ? draft.profile
+      : (locals.find((entry) => entry.current !== true) || locals[0])?.id || "";
+    const entry = locals.find((candidate) => candidate.id === out.profile);
+    return { ...out, provider: "local-transformers", model: entry?.model || "", dimensions: entry?.dimensions ?? null, current: entry?.current === true };
+  }
+  if (kind === "openai") {
+    const model = draft?.model && remotes.some((entry) => entry.model === draft.model) ? draft.model : remotes[0]?.model || "";
+    const entry = remotes.find((candidate) => candidate.model === model);
+    const wanted = Number.parseInt(draft?.dimensions, 10);
+    const dimensions = Number.isSafeInteger(wanted) && wanted > 0 && entry?.dimensionMode !== "fixed" ? wanted : (entry?.defaultDimensions ?? null);
+    return { ...out, provider: "openai", model, dimensions, entry, current: entry?.current === true && dimensions === (reemb?.activeDimensions ?? null) };
+  }
+  const wanted = Number.parseInt(draft?.dimensions, 10);
+  return { ...out, provider: "openai-compatible", model: String(draft?.model || "").trim(), dimensions: Number.isSafeInteger(wanted) && wanted > 0 ? wanted : null, current: false };
+}
+
+/** Form fields (snake_case, as the action expects them) for a resolved draft. */
+export function reembeddingDraftPayload(draft) {
+  if (draft.kind === "local") return { profile: draft.profile };
+  if (draft.kind === "openai") {
+    return { provider: "openai", model: draft.model, ...(draft.dimensions ? { dimensions: draft.dimensions } : {}) };
+  }
+  return {
+    provider: "openai-compatible",
+    model: draft.model,
+    ...(draft.dimensions ? { dimensions: draft.dimensions } : {}),
+    ...(draft.apiKeyEnv.trim() ? { api_key_env: draft.apiKeyEnv.trim() } : {}),
+    ...(draft.baseUrl.trim() ? { base_url: draft.baseUrl.trim() } : {}),
+  };
+}
+
+function estimateMatchesDraft(estimate, draft) {
+  const target = estimate?.target;
+  if (!target || !draft) return false;
+  return target.provider === draft.provider && target.model === draft.model
+    && (draft.dimensions === null || draft.dimensions === target.dimensions);
+}
+
+function renderReembeddingEstimate(doc, estimate, { t, lang }) {
+  const totals = estimate.totals || {};
+  const price = estimate.price || {};
+  const priceText = price.known === true
+    ? (price.amount === 0 ? t("reePriceLocal") : `${price.currency || "USD"} ${formatNumber(price.amount, lang)}`)
+    : t("reePriceUnknown");
+  const duration = estimate.duration?.estimatedMs ? formatDurationMs(estimate.duration.estimatedMs, lang) : t("reeDurationUnknown");
+  return el(doc, "article", { className: "pb-card", "data-reembedding-estimate": "true" },
+    el(doc, "h3", { className: "pb-card-title", text: t("reeEstimateTitle") }),
+    el(doc, "dl", { className: "pb-dl" },
+      el(doc, "dt", { text: t("reeRows") }), el(doc, "dd", { className: "pb-num", text: formatNumber(totals.rows, lang) }),
+      el(doc, "dt", { text: t("reeTokens") }), el(doc, "dd", { className: "pb-num", text: formatNumber(totals.tokens, lang) }),
+      el(doc, "dt", { text: t("reePrice") }), el(doc, "dd", { text: priceText }),
+      el(doc, "dt", { text: t("reeDisk") }), el(doc, "dd", { text: `${formatBytes(totals.requiredFreeBytes, lang)} / ${formatBytes(totals.freeBytes, lang)}` }),
+      el(doc, "dt", { text: t("reeDuration") }), el(doc, "dd", { text: duration }),
+    ),
+    Array.isArray(estimate.warnings) ? estimate.warnings.map((warning) => el(doc, "div", { className: "pb-muted pb-text-sm", text: warning })) : null,
+  );
+}
+
+function renderReembeddingProgress(doc, progress, { t, lang, reemb }) {
+  if (!progress) return null;
+  const phaseKey = REE_PHASE_KEYS[progress.phase];
+  const rows = [
+    [t("reePhase"), `${phaseKey ? t(phaseKey) : (progress.phase || "—")}${progress.paused ? ` (${t("reePaused")})` : ""}`],
+    [t("lblProgress"), `${formatNumber(progress.rowsDone, lang)} / ${formatNumber(progress.rowsTotal, lang)}${Number.isFinite(progress.percent) ? ` (${Math.round(progress.percent)} %)` : ""}`],
+  ];
+  if (Number.isFinite(progress.pass) && progress.pass > 0) rows.push([t("reePass"), String(progress.pass)]);
+  if (Number.isFinite(progress.rowsPerSec) && progress.rowsPerSec > 0) rows.push([t("reeSpeed"), `${formatNumber(Math.round(progress.rowsPerSec * 10) / 10, lang)} / s`]);
+  if (Number.isFinite(progress.etaMs) && progress.etaMs > 0) rows.push([t("reeEta"), formatDurationMs(progress.etaMs, lang)]);
+  if (Number.isFinite(progress.changes) && progress.changes > 0) rows.push([t("reeChanges"), formatNumber(progress.changes, lang)]);
+  return el(doc, "div", { "data-reembedding-progress": "true", style: { display: "flex", flexDirection: "column", gap: "8px" } },
+    el(doc, "h3", { className: "pb-card-title", text: t("reeProgressTitle") }),
+    el(doc, "dl", { className: "pb-dl" }, rows.map(([label, value]) => [el(doc, "dt", { text: label }), el(doc, "dd", { className: "pb-num", text: value })])),
+    Number(progress.rowsTotal) > 0 ? renderProgress(doc, progress.rowsDone, progress.rowsTotal, progress.paused ? "is-warn" : "") : null,
+  );
+}
+
+export function renderEmbeddingCard(doc, ctx) {
+  const { status, controlUi, state, setState, t, lang, canWriteAll, canAdminAll, busyKeys, runAction, confirmAction } = ctx;
+  const reemb = controlUi?.reembedding;
+  if (!reemb || typeof reemb !== "object") return null;
+  const caps = reemb.capabilities || {};
+  const embedding = status.providers?.embedding || {};
+  const migration = status.reembeddingWorkflow?.migration || null;
+  const record = migration?.id && Array.isArray(reemb.migrations) ? reemb.migrations.find((entry) => entry.id === migration.id) : null;
+  const migState = migration?.state || null;
+  const draft = resolveReembeddingDraft(state.reDraft, { ...reemb, activeDimensions: embedding.dimensions ?? null });
+  const payload = reembeddingDraftPayload(draft);
+  const estimateOk = estimateMatchesDraft(reemb.estimate, draft);
+  const busy = busyKeys.has("reembed");
+  const patchDraft = (patch, silent = false) => setState({ reDraft: { ...(state.reDraft || {}), ...patch } }, silent ? { silent: true } : {});
+  const locals = (reemb.targets || []).filter((entry) => entry.kind === "local");
+  const remotes = (reemb.targets || []).filter((entry) => entry.kind === "remote");
+  const canTarget = canAdminAll && (caps.estimate || caps.run);
+
+  const identity = el(doc, "dl", { className: "pb-dl", "data-reembedding-identity": "true" },
+    el(doc, "dt", { text: t("lblProvider") }), el(doc, "dd", null, el(doc, "code", { text: embedding.provider || "—" })),
+    el(doc, "dt", { text: t("lblModel") }), el(doc, "dd", { text: embedding.model || "—" }),
+    el(doc, "dt", { text: t("reeDimensions") }), el(doc, "dd", { className: "pb-num", text: embedding.dimensions ?? "—" }),
+    el(doc, "dt", { text: t("reeFingerprint") }), el(doc, "dd", null, el(doc, "code", { text: shortFingerprint(embedding.fingerprint) })),
+  );
+
+  const field = (label, control, hint) => el(doc, "label", { className: "pb-setting-row" },
+    el(doc, "span", { className: "pb-setting-label", text: label }), control,
+    hint ? el(doc, "span", { className: "pb-setting-help", text: hint }) : null);
+  const fields = [];
+  if (draft.kind === "local") {
+    fields.push(field(t("reeProfile"), el(doc, "select", {
+      className: "pb-select", "aria-label": t("reeProfile"), disabled: busy,
+      onChange: (e) => patchDraft({ profile: e.target.value }),
+    }, locals.map((entry) => el(doc, "option", {
+      value: entry.id, selected: entry.id === draft.profile,
+      text: `${entry.id} (${entry.dimensions}d)${entry.current ? " *" : ""}`,
+    })))));
+  } else if (draft.kind === "openai") {
+    fields.push(field(t("reeModel"), el(doc, "select", {
+      className: "pb-select", "aria-label": t("reeModel"), disabled: busy,
+      onChange: (e) => patchDraft({ model: e.target.value, dimensions: "" }),
+    }, remotes.map((entry) => el(doc, "option", { value: entry.model, selected: entry.model === draft.model, text: entry.model })))));
+    const entry = draft.entry;
+    if (entry && entry.dimensionMode !== "fixed") {
+      fields.push(field(t("reeDimensions"), el(doc, "input", {
+        type: "number", className: "pb-input pb-num", min: "1", max: String(entry.maxDimensions || 4096), step: "1",
+        value: draft.dimensions ?? "", "aria-label": t("reeDimensions"), disabled: busy,
+        onInput: (e) => patchDraft({ dimensions: e.target.value }, true),
+      })));
+    }
+  } else {
+    fields.push(field(t("reeBaseUrl"), el(doc, "input", {
+      type: "url", className: "pb-input", placeholder: "https://embeddings.example.com/v1", value: draft.baseUrl,
+      "aria-label": t("reeBaseUrl"), disabled: busy, onInput: (e) => patchDraft({ baseUrl: e.target.value }, true),
+    })));
+    fields.push(field(t("reeModel"), el(doc, "input", {
+      type: "text", className: "pb-input", value: draft.model, "aria-label": t("reeModel"), disabled: busy,
+      onInput: (e) => patchDraft({ model: e.target.value }, true),
+    })));
+    fields.push(field(t("reeDimensions"), el(doc, "input", {
+      type: "number", className: "pb-input pb-num", min: "1", step: "1", value: draft.dimensions ?? "",
+      "aria-label": t("reeDimensions"), disabled: busy, onInput: (e) => patchDraft({ dimensions: e.target.value }, true),
+    })));
+    fields.push(field(t("reeApiKeyEnv"), el(doc, "input", {
+      type: "text", className: "pb-input", placeholder: "EMBEDDING_API_KEY", value: draft.apiKeyEnv,
+      "aria-label": t("reeApiKeyEnv"), disabled: busy, onInput: (e) => patchDraft({ apiKeyEnv: e.target.value }, true),
+    }), t("reeApiKeyEnvHint")));
+  }
+
+  const targetForm = canTarget
+    ? el(doc, "article", { className: "pb-card", "data-reembedding-target": "true" },
+        el(doc, "h3", { className: "pb-card-title", text: t("reeTargetTitle") }),
+        renderSegmented(doc, {
+          ariaLabel: t("reeTargetTitle"), value: draft.kind, disabled: busy,
+          options: [{ value: "local", label: t("reeKindLocal") }, { value: "openai", label: t("reeKindOpenai") }, { value: "endpoint", label: t("reeKindEndpoint") }],
+          onChange: (kind) => patchDraft({ kind }),
+        }),
+        fields,
+        draft.kind !== "local"
+          ? el(doc, "label", { className: "pb-checkbox-label" },
+              el(doc, "input", { type: "checkbox", checked: draft.probe, disabled: busy, onChange: (e) => patchDraft({ probe: e.target.checked }) }),
+              t("reeProbe"))
+          : null,
+        draft.current ? el(doc, "div", { className: "pb-muted", text: t("reeCurrentTarget") }) : null,
+        el(doc, "div", { className: "pb-row" },
+          caps.estimate
+            ? el(doc, "button", {
+                type: "button", className: "pb-btn", disabled: busy || !draft.model,
+                text: t("reeEstimateBtn"),
+                onClick: () => runAction("reembed", "reembedding.estimate", { ...payload, ...(draft.probe && draft.kind !== "local" ? { probe: "yes" } : {}) }),
+              })
+            : null,
+          caps.run && (!migration?.id || !REE_UNFINISHED.has(migState))
+            ? el(doc, "button", {
+                type: "button", className: "pb-btn pb-btn-primary",
+                disabled: busy || draft.current || (caps.estimate && !estimateOk),
+                text: t("reePlanBtn"),
+                onClick: () => runAction("reembed", "reembedding.plan", payload),
+              })
+            : null,
+        ),
+        caps.estimate && !estimateOk ? el(doc, "div", { className: "pb-muted pb-text-sm", text: t("reeEstimateFirst") }) : null,
+      )
+    : null;
+
+  const estimateNode = reemb.estimate && estimateOk ? renderReembeddingEstimate(doc, reemb.estimate, { t, lang }) : null;
+
+  // Job controls for the current migration.
+  const jobButtons = [];
+  const progress = reemb.progress;
+  if (canAdminAll && migration?.id) {
+    const id = migration.id;
+    const button = (text, onClick, extra = {}) => el(doc, "button", {
+      type: "button", className: `pb-btn${extra.primary ? " pb-btn-primary" : ""}${extra.danger ? " pb-btn-danger" : ""}`,
+      disabled: busy || extra.disabled === true, text, onClick,
+    });
+    const runLabel = migState === "planned" || migState === "confirmed" ? t("reeRunBtn") : t("reeResumeBtn");
+    const askRun = () => confirmAction({
+      title: t("reeConfirmRunTitle"),
+      body: t("reeConfirmRunBody", {
+        target: `${record?.target?.model || "—"} (${record?.target?.dimensions ?? migration.targetDimensions ?? "?"}d)`,
+        price: reemb.estimate?.price?.known === true ? (reemb.estimate.price.amount === 0 ? t("reePriceLocal") : `${reemb.estimate.price.currency || "USD"} ${formatNumber(reemb.estimate.price.amount, lang)}`) : t("reePriceUnknown"),
+      }),
+      danger: false,
+      onConfirm: () => runAction("reembed", "reembedding.run", { migration: id }),
+    });
+    const askCancel = () => confirmAction({
+      title: t("reeConfirmCancelTitle"), body: t("reeConfirmCancelBody", { id }), danger: true,
+      onConfirm: () => runAction("reembed", "reembedding.cancel", { migration: id }),
+    });
+    if (REE_UNFINISHED.has(migState)) {
+      if (caps.run && ["planned", "confirmed"].includes(migState)) jobButtons.push(button(runLabel, askRun, { primary: true }));
+      if (caps.run && ["running", "validating"].includes(migState)) {
+        if (reemb.active && !progress?.paused) {
+          if (caps.pause) jobButtons.push(button(t("reePauseBtn"), () => runAction("reembed", "reembedding.pause", { migration: id })));
+        } else {
+          jobButtons.push(button(runLabel, askRun, { primary: true }));
+        }
+      }
+      if (migState === "ready_to_switch") {
+        jobButtons.push(button(t("embSwitchBtn"), () => confirmAction({
+          title: t("embConfirmSwitchTitle"),
+          body: t("embConfirmSwitchBody", { id, dims: migration.targetDimensions ?? "?" }),
+          danger: false,
+          onConfirm: () => runAction("reembed", "reembedding.switch", { migration: id }),
+        }), { primary: true }));
+      }
+      if (caps.cancel) jobButtons.push(button(t("reeCancelBtn"), askCancel, { danger: true }));
+    } else if (["failed", "cancelled", "rolled_back"].includes(migState) && caps.discard) {
+      jobButtons.push(button(t("reeDiscardBtn"), () => confirmAction({
+        title: t("reeConfirmDiscardTitle"), body: t("reeConfirmDiscardBody", { id }), danger: true,
+        onConfirm: () => runAction("reembed", "reembedding.discard", { migration: id }),
+      }), { danger: true }));
+    } else if (migState === "completed" && caps.switchback && record?.targetActive) {
+      const acknowledged = state.reAckLostWrites === id;
+      jobButtons.push(el(doc, "label", { className: "pb-checkbox-label" },
+        el(doc, "input", { type: "checkbox", checked: acknowledged, disabled: busy, onChange: (e) => setState({ reAckLostWrites: e.target.checked ? id : null }) }),
+        t("reeAckLostWrites")));
+      jobButtons.push(button(t("reeSwitchBackBtn"), () => confirmAction({
+        title: t("reeConfirmSwitchBackTitle"), body: t("reeConfirmSwitchBackBody", { id }), danger: true,
+        onConfirm: () => runAction("reembed", "reembedding.switchback", { migration: id, acknowledge: "yes" }),
+      }), { danger: true, disabled: !acknowledged }));
+    }
+  }
+
+  const adminNotice = !canAdminAll && canWriteAll
+    ? el(doc, "div", { className: "pb-banner is-info", role: "status", "data-admin-required": "true", text: t("embAdminRequired") })
+    : null;
+  const history = Array.isArray(reemb.migrations) ? reemb.migrations.filter((entry) => entry.id !== migration?.id).slice(-4).reverse() : [];
+
+  return el(doc, "section", { className: "pb-panel", "data-reembedding-card": "true" },
+    el(doc, "div", { className: "pb-panel-head" },
+      el(doc, "div", null,
+        el(doc, "h2", { className: "pb-panel-title", text: t("reeCardTitle") }),
+        el(doc, "p", { className: "pb-panel-desc", text: t("reeCardDesc") }),
+      ),
+      renderBadge(doc, migState || "current", lang),
+    ),
+    el(doc, "h3", { className: "pb-card-title", text: t("reeActiveTitle") }),
+    identity,
+    targetForm,
+    estimateNode,
+    renderReembeddingProgress(doc, progress, { t, lang, reemb }),
+    migration?.failureCode ? el(doc, "div", { className: "pb-banner is-danger", text: t("embFailureCode", { code: migration.failureCode }) }) : null,
+    record?.error?.message ? el(doc, "div", { className: "pb-muted pb-text-sm", text: record.error.message }) : null,
+    adminNotice,
+    jobButtons.length ? el(doc, "div", { className: "pb-row", "data-reembedding-controls": "true" }, ...jobButtons) : null,
+    history.length
+      ? el(doc, "details", { className: "pb-adv-drawer" },
+          el(doc, "summary", { text: t("reeHistoryTitle") }),
+          el(doc, "ul", { className: "pb-choice-list" }, history.map((entry) => el(doc, "li", { className: "pb-choice-item" },
+            el(doc, "code", { text: entry.id }),
+            el(doc, "span", { className: "pb-muted", text: `${entry.source?.model || "—"} → ${entry.target?.model || "—"}` }),
+            renderBadge(doc, entry.state, lang),
+          ))),
+        )
+      : null,
+  );
+}
+
+/* --------------------------------------------------------------------------
  * VIEW 5: Embeddings & Migration
  * -------------------------------------------------------------------------- */
 export function renderEmbeddingsView(doc, ctx) {
@@ -2567,7 +2878,8 @@ export function renderEmbeddingsView(doc, ctx) {
     }
   };
 
-  const adminNoticeNode = (!canAdminAll && canWriteAll)
+  const copyDriver = controlUi?.reembedding?.capabilities?.run === true;
+  const adminNoticeNode = (!canAdminAll && canWriteAll && !copyDriver)
     ? el(doc, "div", {
         className: "pb-banner is-info",
         role: "status",
@@ -2576,7 +2888,8 @@ export function renderEmbeddingsView(doc, ctx) {
       })
     : null;
 
-  if (canAdminAll) {
+  // With the background copy, the Embedding card above owns plan, start, pause, cancel, switch and rollback.
+  if (canAdminAll && !copyDriver) {
     if (!migration?.id || ["completed", "failed", "rolled_back"].includes(migState)) {
       if (prepReady) {
         actionNodes.push(el(doc, "button", {
@@ -2691,7 +3004,9 @@ export function renderEmbeddingsView(doc, ctx) {
     actionNodes.length ? el(doc, "div", { className: "pb-row" }, ...actionNodes) : null,
   );
 
+  const embeddingCard = renderEmbeddingCard(doc, ctx);
   return el(doc, "div", { style: { display: "flex", flexDirection: "column", gap: "16px" } },
+    embeddingCard,
     spacePanel,
     prepPanel,
     reembedPanel,

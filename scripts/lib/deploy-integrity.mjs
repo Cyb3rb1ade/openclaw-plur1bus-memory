@@ -302,6 +302,7 @@ export const DEPLOY_FILES = [
   "lib/setup/workspace-memory-provenance.js",
   "lib/knowledge-pending-prune.js",
   "lib/setup/obsidian-vault-plugin-runtime.js",
+  "lib/setup/reembedding-dashboard.js",
   "lib/setup/reembedding-plugin-runtime.js",
   "lib/setup/workspace-policy-plugin-runtime.js",
   "lib/setup/harness-coexistence.js",

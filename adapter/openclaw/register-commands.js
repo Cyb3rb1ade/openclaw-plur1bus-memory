@@ -47,6 +47,7 @@ import { registerFeatureCronNativeDispatch, loadOpenClawPluginSdkRuntime } from 
 import { resolveAgentWorkspaceDir } from "../../lib/setup/memory-host-runtime.js";
 import { describeVaultCandidates, registerObsidianVaultRuntime } from "../../lib/setup/obsidian-vault-plugin-runtime.js";
 import { registerReembeddingRuntime } from "../../lib/setup/reembedding-plugin-runtime.js";
+import { describeReembeddingForDashboard } from "../../lib/setup/reembedding-dashboard.js";
 import { registerDecisionCli } from "./register-local-decision.js";
 import { registerSelftestRuntime } from "../../lib/setup/selftest-plugin-runtime.js";
 import { registerWorkspacePolicyRuntime } from "../../lib/setup/workspace-policy-plugin-runtime.js";
@@ -730,6 +731,8 @@ export function registerChatCommands(ctx) {
   // running configuration is a different security posture from one that
   // cannot, so an operator has to ask for it. Without the host's config
   // mutation capability it stays off regardless.
+  // The last dashboard estimate (in memory only; an estimate is advice, not state).
+  const reembeddingDashboardEstimate = { value: null };
   const controlUiWriteMode = reembeddingConfigMutationAvailable
     ? (cfg.controlUi?.writeActions === "reranker" || cfg.controlUi?.writeActions === "all"
         ? cfg.controlUi.writeActions
@@ -817,6 +820,16 @@ export function registerChatCommands(ctx) {
       rerankerKeyConfigured: keyConfigured,
       rerankerKeyStatus: keyStatus,
       hasReembeddingConfirmation: (migrationId) => confirmations.has(migrationId),
+      reembeddingUi: (migrationId) => describeReembeddingForDashboard({
+        migrationId,
+        driver: reembeddingDriver,
+        lifecycle: reembeddingLifecycle,
+        estimate: reembeddingEstimate,
+        switchRuntime: reembeddingSwitchRuntime,
+        stateStore: reembeddingStateStore,
+        activeFingerprint: reembeddingActiveFingerprint,
+        lastEstimate: reembeddingDashboardEstimate.value,
+      }),
       compactionStatus: () => compaction.status(),
       applyAction: ({ action, form, mode, access }) => applyControlUiWriteAction({
         action,
@@ -865,6 +878,20 @@ export function registerChatCommands(ctx) {
               : migration;
           },
           validateReembedding: (request) => reembeddingCoordinator.validate(request),
+          // 7.27.0: each exists only where its capability does; without it the action answers denied_action.
+          estimateReembedding: typeof reembeddingEstimate === "function"
+            ? async ({ resolved, probe }) => {
+                const result = await reembeddingEstimate({ target: resolved.target, probe });
+                reembeddingDashboardEstimate.value = { label: resolved.label, kind: resolved.kind, fingerprintId: resolved.fingerprintId, warnings: resolved.warnings, at: Date.now(), result };
+                return result;
+              }
+            : undefined,
+          startReembedding: typeof reembeddingDriver?.start === "function" ? (request) => reembeddingDriver.start(request) : undefined,
+          pauseReembedding: typeof reembeddingDriver?.pause === "function" ? (request) => reembeddingDriver.pause(request) : undefined,
+          cancelReembedding: typeof reembeddingLifecycle?.cancel === "function" ? (request) => reembeddingLifecycle.cancel(request) : undefined,
+          discardReembedding: typeof reembeddingLifecycle?.discard === "function" ? (request) => reembeddingLifecycle.discard(request) : undefined,
+          reissueReembeddingToken: typeof reembeddingLifecycle?.reissueToken === "function" ? (request) => reembeddingLifecycle.reissueToken(request) : undefined,
+          switchBackReembedding: typeof reembeddingSwitchRuntime?.rollbackSwitch === "function" ? (request) => reembeddingSwitchRuntime.rollbackSwitch(request) : undefined,
           switchReembedding: (request) => reembeddingSwitchRuntime.switchGeneration(request),
           rollbackReembedding: async (request) => (
             reembeddingCoordinator.plan(await reembeddingSwitchRuntime.planManualRollback(request))

@@ -860,13 +860,19 @@ describe("Native Control UI SPA views, write gating, RPCs & 2026 UX", () => {
     }
   });
 
-  it("v7.25.2 security: gates all 5 reembedding.* actions behind operator.admin (canAdmin) and routes exclusively to plur1bus.control.adminAction", async () => {
+  it("v7.25.2 security: gates every reembedding.* action behind operator.admin (canAdmin) and routes exclusively to plur1bus.control.adminAction", async () => {
     const expectedAdminActions = [
       "reembedding.plan",
       "reembedding.apply",
       "reembedding.resume",
       "reembedding.switch",
       "reembedding.rollback",
+      "reembedding.estimate",
+      "reembedding.run",
+      "reembedding.pause",
+      "reembedding.cancel",
+      "reembedding.discard",
+      "reembedding.switchback",
     ];
     assert.equal(CONTROL_UI_ADMIN_ACTION_METHOD, "plur1bus.control.adminAction");
     assert.deepEqual([...ADMIN_CONTROL_ACTIONS].sort(), expectedAdminActions.slice().sort());
