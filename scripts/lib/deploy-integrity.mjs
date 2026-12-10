@@ -320,6 +320,7 @@ export const DEPLOY_FILES = [
   "lib/providers/config-normalize.js",
   "lib/providers/dimension-guard.js",
   "lib/providers/dimensions.js",
+  "lib/providers/embedding-local-inference.js",
   "lib/providers/embedding-local-transformers.js",
   "lib/native/sharp-stub.js",
   "lib/native/sharp-unavailable.js",
@@ -452,6 +453,8 @@ export const DEPLOY_FILES = [
   // ── shared inference instance (7.27.0, option) ─────────────────────────────
   "lib/local-inference/artifacts.js",
   "lib/local-inference/config.js",
+  "lib/local-inference/decision-chat-wire.js",
+  "lib/local-inference/decision-handle.js",
   "lib/local-inference/endpoint-policy.js",
   "lib/local-inference/probe-adapters.js",
   "lib/local-inference/probe.js",

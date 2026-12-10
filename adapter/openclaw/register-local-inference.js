@@ -6,6 +6,7 @@ import { createInstancePreparation } from "../../lib/local-inference/preparation
 import { resolveProfile } from "../../lib/local-inference/profiles.js";
 import { clear as clearRegistry, setCurrent as setRegistry } from "../../lib/local-inference/registry.js";
 import { createInstanceRuntime } from "../../lib/local-inference/runtime.js";
+import { createDecisionHandle } from "../../lib/local-inference/decision-handle.js";
 import {
   updateEndpoint, withEndpoint, withEndpointEgress, withLocal, withoutEndpoint, withoutProfile, withProfile, withSlot, withUse,
 } from "../../lib/local-inference/settings.js";
@@ -537,11 +538,11 @@ export function registerLocalInference({
 
   let instanceRuntime;
   try {
-    instanceRuntime = createInstanceRuntime({ config: cfg.localInference, embeddingProvider: cfg.embedding?.provider, env, logger, slots, ...runtimeOptions });
+    instanceRuntime = createInstanceRuntime({ config: cfg.localInference, embeddingProvider: cfg.embedding?.provider, env, logger, slots, decisionHandleFactory: createDecisionHandle, ...runtimeOptions });
   } catch (error) {
     // An invalid block must not stop the gateway: the instance stays inert and the reason is logged.
     logger?.warn?.(`plur1bus local inference: config_invalid ${error?.message ?? ""}`.trim());
-    instanceRuntime = createInstanceRuntime({ config: undefined, embeddingProvider: undefined, env, logger, slots, ...runtimeOptions });
+    instanceRuntime = createInstanceRuntime({ config: undefined, embeddingProvider: undefined, env, logger, slots, decisionHandleFactory: createDecisionHandle, ...runtimeOptions });
   }
 
   const makeController = () => createInstanceController({

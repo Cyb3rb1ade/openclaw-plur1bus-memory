@@ -85,6 +85,10 @@ import { normalizeEmbeddingConfig, resolveLocalModelCacheDir } from "../lib/prov
 import { applyLegacyProviderDefaults } from "../lib/providers/legacy-provider-migration.js";
 import { EMBEDDING_DIMENSIONS } from "../lib/providers/dimensions.js";
 import { OpenAIEmbeddingProvider } from "../lib/providers/embedding-openai.js";
+import { LocalInferenceEmbeddingProvider } from "../lib/providers/embedding-local-inference.js";
+import { current as currentInstanceRuntime } from "../lib/local-inference/registry.js";
+import { normalizeLocalInferenceConfig } from "../lib/local-inference/config.js";
+import { BUILTIN_EMBEDDING_PROFILES, fingerprintForProfile } from "../lib/local-inference/profiles.js";
 import { LocalTransformersEmbeddingProvider } from "../lib/providers/embedding-local-transformers.js";
 import { ReloadSafeIpcScopedEmbeddingProvider, createScopedEmbeddingIpcServer, resolveScopedEmbeddingIpcPaths } from "../lib/providers/scoped-embedding-ipc.js";
 import { pinnedLocalModelProfile, validatePinnedModelArtifacts } from "../lib/providers/local-model-artifacts.js";
@@ -387,8 +391,10 @@ export function createEngine(host, config, testOptions = {}) {
   const normalizedEmbeddingCfg = normalizeEmbeddingConfig(embeddingCfg, {
     mode: "existing",
     acceptNonCommercialLicense: nonCommercialModelAccepted,
+    localInference: cfg.localInference,
   });
-  const apiKey = normalizedEmbeddingCfg.provider === "local-transformers"
+  // 7.27.0: local-transformers and local-inference carry no key of their own.
+  const apiKey = normalizedEmbeddingCfg.provider === "local-transformers" || normalizedEmbeddingCfg.provider === "local-inference"
     ? undefined
     : resolveConfiguredApiKey(normalizedEmbeddingCfg, "${OPENAI_API_KEY}");
   const model = normalizedEmbeddingCfg.model || DEFAULT_MODEL;
@@ -1619,7 +1625,24 @@ export function createEngine(host, config, testOptions = {}) {
   // consumer built below (the DB adapter, the store helper, the command
   // runner, the scoped IPC server, the resource closer) and the registration
   // views use the same object. No real provider is constructed then.
-  const defaultEmbeddings = testOptions.internals?.embeddings ?? (normalizedEmbeddingCfg.provider === "local-transformers"
+  const defaultEmbeddings = testOptions.internals?.embeddings ?? (normalizedEmbeddingCfg.provider === "local-inference"
+    // 7.27.0: the shared inference instance; the endpoint is resolved per call, never at construction.
+    ? new LocalInferenceEmbeddingProvider({
+        profile: normalizedEmbeddingCfg.instance.profile,
+        requestTimeoutMs: normalizedEmbeddingCfg.requestTimeoutMs,
+        embeddingCacheEnabled: cfg.runtime?.embeddingCacheEnabled,
+        cacheMaxEntries: cfg.runtime?.embeddingCacheMaxEntries ?? normalizedEmbeddingCfg.cacheMaxEntries,
+        cacheTtlMs: cfg.runtime?.embeddingCacheTtlMs ?? normalizedEmbeddingCfg.cacheTtlMs,
+        embeddingCachePersist: cfg.runtime?.embeddingCachePersist,
+        embeddingCachePersistDebug: cfg.runtime?.embeddingCachePersistDebug,
+        embeddingCacheCoalesce: cfg.runtime?.embeddingCacheCoalesce,
+        embeddingCacheMetrics: cfg.runtime?.embeddingCacheMetrics,
+        embeddingCacheScope: cfg.runtime?.embeddingCacheScope,
+        embeddingCacheMaxBytes: cfg.runtime?.embeddingCacheMaxBytes,
+        cacheBasePath: baseDbPath,
+        logger: host.logger,
+      })
+    : normalizedEmbeddingCfg.provider === "local-transformers"
     ? (requiresActiveSharedModelOwner
         ? new ReloadSafeIpcScopedEmbeddingProvider({
             stateRoot: baseDbPath,
@@ -2007,6 +2030,19 @@ export function createEngine(host, config, testOptions = {}) {
     // Test-only, like testOptions.internals.embeddings: a stub target provider, so a migration runs without a model load.
     const injectedTargetProvider = testOptions.internals?.reembeddingTargetProvider;
     if (typeof injectedTargetProvider === "function") return injectedTargetProvider({ fingerprint, secretRef });
+    if (fingerprint.provider === "local-inference") {
+      // 7.27.0: the profile is found by its logical fingerprint: the live instance's profiles first (a profile added since the
+      // start is only there), then the configuration's. A target never reaches an endpoint of another vector space.
+      const wanted = embeddingFingerprintId(fingerprint);
+      const known = [
+        ...(currentInstanceRuntime()?.profiles?.() ?? []),
+        ...normalizeLocalInferenceConfig(cfg.localInference).embeddingProfiles,
+        ...BUILTIN_EMBEDDING_PROFILES,
+      ];
+      const profile = known.find((candidate) => embeddingFingerprintId(fingerprintForProfile(candidate)) === wanted);
+      if (!profile) throw new Error("reembedding target profile is unknown");
+      return new LocalInferenceEmbeddingProvider({ profile, embeddingCacheEnabled: false, logger: host.logger, cls: "background" });
+    }
     if (fingerprint.provider === "local-transformers") {
       // The pinned model, revision, width, canonical prompts and (for a model that pins several) the dtype variant.
       const localOptions = localEmbeddingOptionsFromFingerprint(fingerprint);

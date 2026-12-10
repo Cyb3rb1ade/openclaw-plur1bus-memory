@@ -10,6 +10,8 @@ import { registerLocalInference } from "../adapter/openclaw/register-local-infer
 import { renderDecisionLine } from "../lib/decision/describe.js";
 import { listReembeddingTargets, resolveReembeddingTarget } from "../lib/reembedding/targets.js";
 import { current as registryCurrent } from "../lib/local-inference/registry.js";
+import { createDecisionHandle } from "../lib/local-inference/decision-handle.js";
+import { createInstanceRuntime } from "../lib/local-inference/runtime.js";
 import { endpointFor, startFake } from "./helpers/local-inference-fake.js";
 import { fakeApi, fakeInstallOptions, OWNER } from "./helpers/local-inference-registration.js";
 
@@ -122,4 +124,35 @@ test("the plugin registers the instance before the decision registration and han
   assert.match(source, /instance: \(\) => localInferenceRuntime\?\.runtime\(\) \?\? null/);
   const gateway = await readFile(new URL("../adapter/openclaw/register-gateway.js", import.meta.url), "utf8");
   assert.match(gateway, /localInferenceRuntime\?\.registerLifecycle\(\)/);
+});
+
+test("4. I3: without an instance (or with uses.decision off) the controller's handles keep their 7.26.2 shape and the client its keys", async (t) => {
+  const fake = await startFake();
+  t.after(() => fake.close());
+  const preparation = { status: () => ({ state: "ready", bytesCompleted: 0, bytesTotal: 1, acceptedAt: null, errorCode: null }), stop: async () => {} };
+  const selects = [];
+  const supervisor = { select: spec => selects.push(spec), snapshot: () => ({ model: null, state: "idle", errorCode: null }), stop: async () => {},
+    endpoint: async () => null, tryEndpoint: () => null, busy: () => false, beginWork: () => () => {} };
+  const off = createInstanceRuntime({ config: { uses: { decision: "off" }, endpoints: [endpointFor(fake)] }, decisionHandleFactory: createDecisionHandle });
+  for (const instance of [undefined, null, () => null, () => off]) {
+    selects.length = 0;
+    const controller = createReminderDecisionController({ cfg: { decisionModel: { provider: "local" } }, runtime: {}, env: {}, logger: {}, preparation, supervisor, instance });
+    controller.reconcile();
+    assert.equal(selects.at(-1)?.model, "d1-2b", "the own server is selected exactly as before");
+    assert.deepEqual(Object.keys(controller.forRecall()).sort(), ["beginWork", "busy", "endpoint", "fetch", "ready", "tryEndpoint"]);
+    assert.deepEqual(Object.keys(controller.forCapture().localDecision).sort(), ["endpoint", "fetch", "ready"]);
+    assert.equal(controller.forRecall().ready, true);
+    const described = controller.snapshot().decision;
+    assert.equal("instance" in described, false);
+    await controller.stop();
+  }
+  assert.equal(fake.requests.length, 0, "an instance with the use off sends nothing");
+});
+
+test("5. I3: embedding.provider other than local-inference is normalised as before and the instance is not consulted", async () => {
+  const { normalizeEmbeddingConfig } = await import("../lib/providers/config-normalize.js");
+  const normalized = normalizeEmbeddingConfig({ provider: "openai", dimensions: 1536 });
+  assert.equal("instance" in normalized, false);
+  assert.equal(normalized.provider, "openai");
+  assert.equal(registryCurrent(), null);
 });
