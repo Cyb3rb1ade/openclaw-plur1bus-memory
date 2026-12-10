@@ -48,7 +48,7 @@ test("dashboard write rights and a live switch share the same controller", async
     return html;
   }
   const readonly = await render("off");
-  assert.match(readonly, /Reminder-Erkennung/);
+  assert.match(readonly, /Decision-Modell/);
   assert.match(readonly, /d1-2B/);
   assert.doesNotMatch(readonly, /reminderDecision\.download/);
   const writable = await render("all");

@@ -7,6 +7,35 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.26.2] — 2026-12-10
+
+### Hinzugefügt
+
+- **Eigenes Decision-Modell für alle Nutzungen** (`decisionModel.provider`: `auto`, `jev`, `local`, `custom`, `off`; `decisionModel.custom` mit Adresse, Modell, Schlüsselname oder Secret-Verweis, Zeitlimit und Bestätigung des Datenabflusses).
+  - Gilt für Reminder-Erkennung, Capture-Aufteilung, Emotion und den neuen Recall-Filter. Gesetzt wird es nur in der Config-Datei, per `openclaw plur1bus decision ...` und über den Admin-RPC mit `operator.admin`. Eine Bedienoberfläche im Dashboard gibt es dafür noch nicht.
+  - Adressregeln: `https` Pflicht, `http` nur in privaten Netzen, keine Zugangsdaten und keine Query-Angaben in der Adresse, keine Weiterleitungen, Link-Local- und Metadaten-Adressen nie, die aufgelöste Adresse wird mitgeprüft.
+  - Die TypeSafe-Route gilt für Recall-Filter, Aufteilung und Emotion als vom Betreiber freigegeben, sobald ein TypeSafe-Schlüssel eingerichtet ist; eine eigene Bestätigung ist dafür nicht mehr nötig. `openclaw plur1bus decision revoke-egress typesafe` (oder der Widerruf im Dashboard) nimmt die Freigabe zurück: Aufteilung, Emotion und Recall-Filter senden dann nichts mehr an TypeSafe, bis `acknowledge-egress typesafe` sie erneuert; die Reminder-Erkennung bleibt unberührt. Eine eigene Adresse außerhalb privater Netze bekommt Texte erst nach der Bestätigung für genau diesen Host. `reminders.decider` und `reminders.jev.*` bleiben gültig; wer nichts setzt, erlebt für Reminder, Aufteilung und Emotion das Verhalten von 7.26.1; der Recall-Filter ist die Ausnahme (Standard an, siehe unten).
+- **Recall-Filter** (`recall.decisionFilter.mode`: `off`, `shadow`, `on`; **Standard `on`**, Schwelle `minConfidence` 0,7, je Route einstellbar). Entfernt am Ende des Recalls nur Treffer, die das Decision-Modell mit mindestens dieser Sicherheit als unpassend einstuft. Geschützt bleiben die ersten drei Treffer, kanonische Treffer und Kernerinnerungen; mindestens `min(5, n)` Treffer bleiben, und würden mehr als 60 % entfallen, bleibt alles. Jeder Fehler und jede Zeitgrenze lässt alle Treffer stehen.
+  - Ohne Decision-Route (kein TypeSafe-Schlüssel, Anbieter `off` oder `parser`) fragt der Filter nichts; der Status zeigt den Grund, das Log nur auf Debug-Stufe. Das lokale CPU-Modell ruht weiter mit `route-too-slow`.
+  - Erlebnis-Stufen: Aware schaltet den Filter aus (Aware verspricht „ohne Zusatzkosten“), ab Accurate gilt der Config-Wert, Ungewählt ebenso. Ein ausdrückliches `mode: "off"` bleibt auf jeder Stufe aus. Tabelle, Vorschau und `docs/experience-levels.md` sind angepasst.
+  - Messung (Kurztest auf GroupMemBench, TypeSafe-Route): Bei Schwelle 0,95 entfernte der Filter nichts, das höchste „irrelevant“-Urteil lag bei 0,86. Bei 0,7 fielen 0,5 % der Treffer weg, keine Gold-Karte war betroffen. Antwortzeit Median 164 ms, Maximum 367 ms.
+  - Kosten: Je Recall gehen bei 30 Dokumenten rund 5.900 Eingabetokens an den Anbieter. Wer sie nicht tragen will, setzt `recall.decisionFilter.mode` auf `off`.
+- **Critical Push: Rückblick und Kartenobergrenze** (`criticalPush.lookbackHours` 1 bis 168, Standard 24; `criticalPush.maxCardsPerRun` 1 bis 500, Standard 100). Je Lauf werden die neuesten unklassifizierten Karten im Rückblickfenster geprüft; der Adapter sortiert vor dem Kappen. `maxPerDay` zählt innerhalb des Laufs mit, der Tag richtet sich nach `cfg.timezone` bzw. der Systemzeit. Beide Werte stehen im Dashboard.
+- **Anzeige:** `/plur1bus state` und das Dashboard zeigen eine Zeile „Decision-Modell“ mit Route, Host und Nutzungen. Sie erscheint damit auch ohne neue Config.
+- **Logzeile `recall phases`:** Je erfolgreichem Recall steht eine Zeile mit den Phasenzeiten im Log (keine Texte).
+
+### Korrigiert
+
+- **`embedBatch` über die Identitätsweiche** (mehrere Embedding-Identitäten): Der Proxy las die Wiederholungszahl als Optionen, `agentId` und `signal` aus `embedBatch(texte, n, {agentId, signal})` gingen verloren. Capture und Import wählten dadurch die Standard-Identität und ignorierten den Abbruch. Beide Aufrufformen, `(texte, n, optionen)` und `(texte, optionen)`, reichen jetzt `agentId` und `signal` an den Anbieter durch.
+- **Emotion folgt Änderungen am Decision-Modell sofort.** Widerruf der Bestätigung, `clear-custom` und ein neuer Provider galten für die Emotion erst nach einem Neustart; sie fragt jetzt denselben Client wie die übrigen Nutzungen.
+- **Capture-Aufteilung liest die Live-Einstellung je Turn.** Ein Wechsel von `off` auf einen Provider wirkt ohne Neustart.
+- **`reminders.decider: "local"` verschiebt Aufteilung und Emotion nicht mehr** auf das lokale Modell. Beide bleiben bei TypeSafe wie in 7.26.0.
+- **Eigene Adresse: Namensauflösung und Secret-Verweis zählen zum Zeitlimit.** Eine hängende DNS-Abfrage hielt den Recall länger auf als sein Budget.
+- **`decision set-custom` rechnet auf dem Stand der Datei**, nicht auf der Kopie im Speicher, und macht eine von Hand geänderte Einstellung nicht mehr rückgängig.
+- **Anzeige:** Eine TypeSafe-Route zeigt kein „noch nicht bestätigt“ mehr; „läuft wie bisher“ erscheint nur noch, wo eine eigene Adresse nichts Wartendes hat.
+- **Abhängigkeiten:** `protobufjs` 7.6.5 → 7.6.6 im Lockfile (über die optionale Local Inference, GHSA-vr58-973w-rrxh und GHSA-85hq-9rm8-3w8q). `npm audit --omit=dev` meldet wieder 0.
+- Metadaten-Adressen wie 100.100.100.200 gelten als verboten; die Zahl der gesendeten Fragen im Recall-Filter zählt nur Anfragen, die den Rechner verlassen haben; die Control-UI zeigt die neuen Ergebnistexte auf Deutsch.
+
 ## [7.26.1] — 2026-12-10
 
 ### Korrigiert

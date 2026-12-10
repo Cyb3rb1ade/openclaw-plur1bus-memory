@@ -64,6 +64,7 @@ import { collectSkillWorkshopProposals } from "../lib/setup/skill-workshop-dashb
 import { pickTone, readSoulToneCached, resolveLocale, t } from "../lib/i18n.js";
 import { livePluginConfig, readLiveConfigValue } from "./config/live-config.js";
 import { createExperienceGate } from "../lib/setup/experience-levels.js";
+import { createDecisionRecallFilter } from "../lib/decision-recall-filter.js";
 import { logUnchosenOnce } from "../lib/setup/experience-onboarding.js";
 import { detectPendingFeatures, isApplyBlocked, reportDormantFeature } from "../lib/setup/feature-profiles.js";
 import { PLUGIN_CONFIG_PATH, resolveEffectiveConfig } from "../lib/setup/config-contract.js";
@@ -764,6 +765,9 @@ export function createEngine(host, config, testOptions = {}) {
   });
   // Bestand ohne Stufe: ein Hinweis im Log, nie ein Schreibzugriff.
   logUnchosenOnce(host.logger, experienceGate);
+  // 7.26.2: Recall-Filter des Decision-Modells (recall.decisionFilter, Standard an). Der
+  // Decision-Client entsteht erst bei der Registrierung; der Adapter bindet ihn danach.
+  const decisionFilter = createDecisionRecallFilter({ logger: host.logger });
   /**
    * Emotionsbewertung fuer eine neu zu speichernde Erinnerung.
    * @param {string} text
@@ -1684,11 +1688,17 @@ export function createEngine(host, config, testOptions = {}) {
       if (key === "identityProviders") return identityProviders;
       if (key === "shutdown") return async () => { await Promise.all([...new Set(identityProviders.values())].map(provider => provider.shutdown?.())); };
       const value = Reflect.get(target, key);
-      if (["embed", "embedQuery", "embedPassage", "embedBatch"].includes(key) && typeof value === "function") return (text, options = {}) => {
+      if (["embed", "embedQuery", "embedPassage", "embedBatch"].includes(key) && typeof value === "function") return (text, ...rest) => {
+        // embedBatch is called as (texts, retries, options) or (texts, options); the
+        // options object (agentId, signal, persist) is the last plain-object argument.
+        // The other methods take (text, options). Arguments reach the provider as given.
+        const last = rest[rest.length - 1];
+        const options = last && typeof last === "object" && !Array.isArray(last) ? last : {};
         const identity = identityForStore({ basePath: namespaceLayout.mode === "named" ? `${namespaceLayout.baseDir}/${namespaceLayout.activeWriteNamespace}` : namespaceLayout.baseDbPath, agentId: options.agentId });
         const provider = identityProviders.get(identityId(identity));
         if (!provider) throw Object.assign(new Error("no embedder for store identity"), { code: "EMBEDDER_UNAVAILABLE" });
-        return (provider[key] ?? provider.embed).call(provider, text, options);
+        if (typeof provider[key] === "function") return provider[key](text, ...rest);
+        return provider.embed(text, options);
       };
       return typeof value === "function" ? value.bind(target) : value;
     },
@@ -3491,6 +3501,7 @@ export function createEngine(host, config, testOptions = {}) {
   // memory capability and the skill-proposal listener read (derived with
   // tools/free-identifiers.mjs), plus the Engine surface's own members.
   const internals = {
+    decisionFilter,
     NEO_EMBED_TIMEOUT,
     NEO_HOOK_DRAIN_MARGIN_MS,
     NEO_HOOK_DRAIN_MIN_MS,
@@ -3722,6 +3733,7 @@ export function createEngine(host, config, testOptions = {}) {
     "detectReactionsCapabilityCached",
     "embeddings",
     "emotionalPool",
+    "decisionFilter",
     "experienceGate",
     "jevEmotionRuntime",
     "gcEnabled",
@@ -3866,6 +3878,7 @@ export function createEngine(host, config, testOptions = {}) {
   });
   internals.toolContext ??= viewOf([
     "TTL_MAP",
+    "decisionFilter",
     "experienceGate",
     "adaptiveBudgetCfg",
     "adaptiveWidthCfg",

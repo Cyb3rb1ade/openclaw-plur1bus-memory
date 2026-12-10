@@ -50,6 +50,7 @@ import { emitEngineEvent } from "../events.js";
 import { neoPreludeBudgetMs, readNeoPrelude } from "./neo-prelude.js";
 import { ABORTED, contextBlock, copyRecallResult, recallResult } from "./recall-result.js";
 import { autoRecallParams, autoRecallPolicyOptionsFor } from "./recall-params.js";
+import { decisionFilterFor } from "../../lib/decision-recall-filter.js";
 import { isBackgroundTurn, shouldSkipAutoRecallForInternalTurn } from "../../lib/runtime-scheduler.js";
 import { applyAuthoritativeSupersession, recordRenderedSupersession, resolveSupersessionConfig } from "../../lib/supersession-recall.js";
 import { applySemanticLensToRecall } from "../../lib/semantic-lens-index.js";
@@ -60,6 +61,7 @@ import { formatTemporalContinuityContext } from "../../lib/temporal-context.js";
 import { compressMemorySlotsForPrompt, generateSummary as libGenerateSummary, sliceUtf16Safe } from "../../lib/text-utils.js";
 import { hourInTimeZone } from "../../lib/time-window.js";
 import { describeError } from "../../lib/log-redact.js";
+import { classifyRecallOrigin, formatRecallPhaseLine } from "../../lib/recall-phase-line.js";
 import { applyContextWeightingToNeoLanes, buildContextPolicy, contextAllows, isSubagentCompletionTurn } from "../../lib/recall-context.js";
 import { groupQuoteMarks, ownerIdSet } from "../../lib/group-safety.js";
 
@@ -125,6 +127,7 @@ export function createPromptContextAssembler(ctx) {
     replyOutcomeMaxAssistantChars,
     replyOutcomeMaxMemoryIds,
     experienceGate = null,
+    decisionFilter = null,
     reranker,
     resolveCommandLocaleRecall,
     resolveTurnPrincipal = null,
@@ -240,6 +243,8 @@ export function createPromptContextAssembler(ctx) {
     });
     if (Number.isFinite(opts.startedAt)) phaseTimer.record("entry", assemblerEntryAt - opts.startedAt);
     const namespacePhases = [];
+    // Content-free counts for the one-line phase log (lib/recall-phase-line.js).
+    const recallCounts = { candidates: 0, promptEntries: 0 };
     // Set when the store section fails and the callback falls back to the
     // neo/start blocks (or nothing): the result reports it as degraded
     // instead of passing for a clean recall. Kept out of the returned value
@@ -640,6 +645,9 @@ export function createPromptContextAssembler(ctx) {
       if (rCfg.neighborExpansion) _autoRecallBaseParams.neighborExpansion = rCfg.neighborExpansion;
       if (Number.isFinite(rCfg.temporalSoftBoost)) _autoRecallBaseParams.temporalSoftBoost = rCfg.temporalSoftBoost;
       if (neoEnabled) _autoRecallBaseParams.neoStore = getNeoStore(hookCtx, event);
+      // 7.26.2: Recall-Filter (Standard an; nie im Warm-Recall, der diesen Pfad nicht setzt).
+      const decisionFilterParams = decisionFilterFor({ recallCfg: rCfg, experienceGate, agentId, runtime: decisionFilter, surface: "auto" });
+      if (decisionFilterParams) _autoRecallBaseParams.decisionFilter = decisionFilterParams;
       const { canonical: canonicalHits, memories: ordered, trace: pipelineTrace, degraded: identityDegraded, fallback: recallFallback, contextCounts: memoryContextCounts, adaptiveWidth: adaptiveWidthResult } = await runMergedNamespaceRecall(
         readDbs,
         _autoRecallBaseParams,
@@ -729,6 +737,7 @@ export function createPromptContextAssembler(ctx) {
         return item;
       };
       for (const r of ordered) items.push(recallPromptItem(r));
+      recallCounts.candidates = items.length;
 
       const semanticLensResult = (ordered.length === 0 && canonicalHits.length === 0 || !xp("semanticLens", true))
         ? { lensMemories: [] }
@@ -1084,6 +1093,7 @@ export function createPromptContextAssembler(ctx) {
           framedItems = frameRecallConfidence(associativeItems, cfg.recallHedging || {}).items;
         }
       } catch (_) { framedItems = associativeItems; }
+      recallCounts.promptEntries = framedItems.length;
 
       // 7.18.16: Die bestplatzierten Treffer kommen mit ihrem gespeicherten
       // Text (bis recall.fullTextMaxChars) statt als Kurzfassung in den
@@ -1681,6 +1691,18 @@ export function createPromptContextAssembler(ctx) {
         return result;
       }
       const result = withTiming(value);
+      // One compact phase line per successful recall (no texts); a warm-only
+      // recall emits nothing, like every other exit.
+      if (!warmOnly && !innerFailure) {
+        host.logger.info?.(formatRecallPhaseLine({
+          agentId: agentIdForCache,
+          origin: classifyRecallOrigin({ event, hookCtx, agentContext: opts.agentContext, background }),
+          timing,
+          candidates: recallCounts.candidates,
+          promptEntries: recallCounts.promptEntries,
+          fromCache: scheduledRecall.fromCache === true,
+        }));
+      }
       emit("recall.completed", { agentId: agentIdForCache, timing, degraded: result.degraded });
       return result;
     }

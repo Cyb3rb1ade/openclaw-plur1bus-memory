@@ -1128,7 +1128,7 @@ const MESSAGES = Object.freeze({
     expTitle: "PLUR1BUS-Erlebnis",
     expDesc: "Lege fest, wie viel deine Agenten von sich aus tun. Eine Stufe schaltet ganze Funktionsgruppen ein oder aus, ohne die Einzelschalter zu ändern. Du wählst sie für alle Agenten oder für einen einzelnen.",
     expAppliesNow: "Wirkt sofort: ab dem nächsten Gespräch oder Job, ein Neustart ist nicht nötig.",
-    expUnchosenBanner: "Noch keine Stufe gewählt. Alles läuft wie bisher, das entspricht „Alive“. Wähle eine Stufe, um das zu ändern.",
+    expUnchosenBanner: "Noch keine Stufe gewählt. Alles läuft wie bisher, das entspricht „Alive“; der Recall-Filter läuft mit TypeSafe-Schlüssel auch ohne Stufe. Wähle eine Stufe, um das zu ändern.",
     expScopeGlobal: "Grundstufe (alle Agenten)",
     expScopeDefault: "Agenten ohne eigene Wahl",
     expStateLevel: "Stufe: {level}",

@@ -103,3 +103,31 @@ describe("dashboard", () => {
     assert.equal(custom.captureChunking.jevKey, false);
   });
 });
+
+describe("createClientChunkDecider over the decision client", () => {
+  const verdict = { choice: "independent", confidence: 0.99 };
+  const unit = new URL("../lib/decision/client.js", import.meta.url);
+
+  it("asks a custom address and the managed local server, and keeps both when the model is off", async () => {
+    const { createDecisionClient } = await import(unit.href);
+    const { createClientChunkDecider } = await import("../lib/jev-chunk-decider.js");
+    const decide = createClientChunkDecider({});
+    const urls = [];
+    const hostFetch = async (url) => { urls.push(url); return Response.json({ answers: { structure: verdict } }); };
+    const custom = createDecisionClient({ cfg: { decisionModel: { provider: "custom", custom: { baseUrl: "http://127.0.0.1:8081" } } }, env: {}, fetchers: { hostFetch } });
+    assert.deepEqual(await decide(RECIPE, { client: custom }), { storage: "parts", choice: "independent", confidence: 0.99 });
+    assert.deepEqual(urls, ["http://127.0.0.1:8081/v1/systemone"]);
+
+    const localRequests = [];
+    const local = createDecisionClient({ cfg: { decisionModel: { provider: "local" } }, env: {}, localHandle: {
+      ready: true, endpoint: async () => ({ address: "http://127.0.0.1:32124", apiKey: "managed" }),
+      fetch: async (url, init) => { localRequests.push([url, init.headers.Authorization]); return Response.json({ answers: { structure: { choice: "coherent", confidence: 1 } } }); },
+    } });
+    assert.equal((await decide(RECIPE, { client: local })).storage, "whole");
+    assert.deepEqual(localRequests, [["http://127.0.0.1:32124/v1/systemone", "Bearer managed"]]);
+
+    const off = createDecisionClient({ cfg: { decisionModel: { provider: "off" }, captureChunkingJev: { apiKey: "k" } }, env: {}, fetchers: { hostFetch: () => assert.fail("no request") } });
+    assert.deepEqual(await decide(RECIPE, { client: off }), { storage: "both", reason: "off" });
+    assert.deepEqual(await decide(RECIPE, {}), { storage: "both", reason: "no-client" });
+  });
+});

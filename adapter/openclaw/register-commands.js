@@ -41,6 +41,7 @@ import { resolveEffectiveConfig } from "../../lib/setup/config-contract.js";
 import { boundTelegramAccountId } from "../../lib/setup/feature-cron-plan.js";
 import { createCompactionRunner, isPartitionId } from "../../lib/setup/control-ui-compaction.js";
 import { registerControlUiRuntime } from "../../lib/setup/control-ui-plugin-runtime.js";
+import { renderDecisionLine } from "../../lib/decision/describe.js";
 import { renderExperienceLine } from "../../lib/setup/experience-onboarding.js";
 import { applyControlUiWriteAction, createCaptureChunkingMutator, createCompactionModelMutator, createPendingCompactionModels, createJevApiKeyMutator, createConfirmationStore, createEmbeddingProfileMutator, createFeatureModelMutator, createChatModelMutator, createFormTokenStore, createRerankerMutator, RERANKER_CHOICES, createExperienceMutator as createControlUiExperienceMutator, createSettingMutator, createTemperamentMutator, rerankerKeyConfigured } from "../../lib/setup/control-ui-write.js";
 import { registerFeatureCronNativeDispatch, loadOpenClawPluginSdkRuntime } from "../../lib/setup/feature-cron-plugin-runtime.js";
@@ -214,6 +215,14 @@ export function registerChatCommands(ctx) {
   // Diese Commands lesen die vollqualifizierte openclaw.json (mit
   // ".config." Schicht) und sind bewusst von den /plur1bus_*
   // Wartungs-Commands getrennt.
+  const decisionStatusLine = (lang) => {
+    try {
+      return renderDecisionLine(reminderDecisionRuntime?.snapshot()?.decision, lang);
+    } catch (error) {
+      host.logger.debug(`memory-lancedb-namespaced: status decision line unavailable: ${describeError(error)}`);
+      return "";
+    }
+  };
   const runStatusCommand = async (commandCtx, suppliedMemoryCtx = null) => {
     try {
       const memoryCtx = suppliedMemoryCtx || await resolveRegisteredMemoryContext(commandCtx);
@@ -250,6 +259,8 @@ export function registerChatCommands(ctx) {
         workspaceDir: memoryCtx.workspaceDir,
         // 7.26.0: Erlebnis-Stufe dieses Agenten; ohne Stufe der Hinweis "Ungewaehlt".
         ...(experienceGate ? { experienceLine: renderExperienceLine(experienceGate.state(agentId), lang) } : {}),
+        // 7.26.2: Route, Host und Nutzungen des Decision-Modells (nie Schluessel oder Texte).
+        decisionLine: decisionStatusLine(lang),
       });
       return { text: renderStatus(data, { lang, tone }) };
     } catch (err) {
@@ -854,6 +865,7 @@ export function registerChatCommands(ctx) {
           setCaptureChunking,
           setJevApiKey,
           reminderDecisionAction: reminderDecisionRuntime?.apply,
+          decisionAdminAction: reminderDecisionRuntime?.applyAdmin,
           setSetting,
           setEmbeddingProfile,
           rerankerKeyConfigured: keyConfigured,

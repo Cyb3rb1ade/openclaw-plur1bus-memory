@@ -5,8 +5,8 @@ automatically captures messages into a per-agent LanceDB store, retrieves
 relevant memories for later turns, and can mirror memory cards to an
 Obsidian vault for browsing and review.
 
-**PLUR1BUS 7.26.1** ·
-[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.26.1) ·
+**PLUR1BUS 7.26.2** ·
+[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.26.2) ·
 [GitHub Packages](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/pkgs/npm/plur1bus-memory) ·
 [ClawHub](https://clawhub.ai/plugins/@cyb3rb1ade/plur1bus-memory)
 
@@ -103,7 +103,7 @@ This behavior was checked with Telegram. Other channels are unverified.
 Install the pinned release through ClawHub.
 
 ```bash
-openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.26.1
+openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.26.2
 ```
 
 For GitHub Packages, use an npm configuration with read access to the
@@ -112,9 +112,9 @@ it through OpenClaw.
 
 ```bash
 npm pack --@cyb3rb1ade:registry=https://npm.pkg.github.com \
-  @cyb3rb1ade/plur1bus-memory@7.26.1
+  @cyb3rb1ade/plur1bus-memory@7.26.2
 openclaw plugins install \
-  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.26.1.tgz \
+  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.26.2.tgz \
   --force --accept-capabilities
 ```
 
@@ -231,7 +231,7 @@ the next turn or job without a restart. Choose one per agent
 | Level | Short | Cost |
 | --- | --- | --- |
 | Aware (`aware`) | Remember and find again. | Embeddings only, no LLM calls from the features (reminder detection uses the decision model if one is chosen). |
-| Accurate (`accurate`) | Better hits. | Aware, plus reranker, semantic lens and query refinement on every recall. |
+| Accurate (`accurate`) | Better hits. | Aware, plus reranker, semantic lens, query refinement and the recall filter (default on, only with a decision route) on every recall. |
 | Active (`active`) | The agent also thinks between conversations. | Accurate, plus background LLM calls: merging, daily consolidation, moods, key knowledge, critical push. |
 | Alive (`alive`) | All features. | Active, plus skills, persona, afterthought and Obsidian reviews. |
 
@@ -241,6 +241,17 @@ not changed: without `experience.level` they stay "unchosen" and behave as
 Alive does today. Nothing is written on update; a notice appears in
 `/plur1bus state`, `/plur1bus start`, the dashboard and once in the start log.
 [Levels, decision model and jobs](docs/experience-levels.md)
+
+### Decision model
+
+`decisionModel.provider` (`auto`, `jev`, `local`, `custom`, `off`) picks one provider for reminders,
+capture splitting, emotion and the recall filter. Without it the older `reminders.decider` and
+`reminders.jev.*` settings apply unchanged. An own server is set in the config file, with
+`openclaw plur1bus decision set-custom` on the host, or through the `operator.admin` RPC (the dashboard shows the state but has no form for it yet);
+https is required (http only for private networks), and memory texts leave the machine for an
+external host only after you confirm it for that host. The recall filter is on by default (threshold 0.7) and runs
+only when a decision route exists (a TypeSafe key, a custom provider or the local model); the TypeSafe route needs no extra
+confirmation once its key is set up, the level Aware switches the filter off, and `recall.decisionFilter.mode: "off"` disables it. See [configuration](docs/configuration.md).
 
 ## Measurements
 

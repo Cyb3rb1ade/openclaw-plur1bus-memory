@@ -42,3 +42,36 @@ test("outer pipeline timeouts and malformed provider results are reported as ben
     for (const variant of result.slice(0, 3)) assert.ok(variant.providerError, variant.variant);
   }
 });
+
+test("an injected decision client adds the decision100 variant and nothing changes without one", async () => {
+  const reranker = { async rerank(_q, docs) { return docs.map((_, index) => ({ index })); } };
+  const plain = await compareRecallSnapshot({ query: "q", rows: rows.slice(0, 20), vector: [1, 0], agentId: "a", reranker });
+  assert.equal(plain.length, 4);
+  const asked = [];
+  const decisionClient = {
+    peek: () => ({ available: true, route: "custom", reason: null, timeoutMs: 1500 }),
+    async ask({ questions }) {
+      asked.push(Object.keys(questions).length);
+      return { ok: true, route: "custom", answers: Object.fromEntries(Object.keys(questions).map((k) => [k, { kind: "choice", choice: k === "d6" ? "irrelevant" : "relevant", confidence: 0.99, probabilities: { relevant: 0.01, irrelevant: 0.99, uncertain: 0 } }])) };
+    },
+  };
+  const results = await compareRecallSnapshot({ query: "q", rows: rows.slice(0, 20), vector: [1, 0], agentId: "a", reranker, decisionClient, rotation: 2 });
+  assert.equal(results.length, 5);
+  const decision = results[4];
+  assert.equal(decision.variant, "decision100");
+  assert.equal(decision.filter.removed, 1);
+  assert.equal(decision.selectedIds.length, results[2].selectedIds.length - 1);
+  assert.equal(asked.length, 1);
+});
+
+test("a custom client built from BENCH settings passes its own peek", async () => {
+  const { createDecisionClient } = await import("../lib/decision/client.js");
+  const { decisionHostHash } = await import("../lib/decision/url-policy.js");
+  const client = createDecisionClient({
+    cfg: { decisionModel: { provider: "custom", custom: { baseUrl: "https://decision.example.test", model: "m", apiKeyEnv: "BENCH_KEY", acknowledgeDataEgress: true, acknowledgedHostHash: decisionHostHash("decision.example.test") } } },
+    env: { BENCH_KEY: "k" }, fetchers: { resolveHost: async () => ["93.184.216.34"] },
+  });
+  const view = client.peek("recallFilter", { budgetMs: 2000 });
+  assert.equal(view.available, true, view.reason);
+  assert.equal(view.route, "custom");
+});

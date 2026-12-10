@@ -55,6 +55,7 @@ import { writeFileAtomicSync } from "../../lib/atomic-file.js";
 import { withTimeout } from "../../lib/with-timeout.js";
 import { createMemoryExpandTool } from "./memory-expand.js";
 import { formatToolMemoryBody, formatToolMemoryHeader, toolQuoteOwners } from "./memory-tool-output.js";
+import { decisionFilterFor } from "../../lib/decision-recall-filter.js";
 
 /**
  * Build the OpenClaw tool factory from an already-resolved engine context.
@@ -145,6 +146,7 @@ export function createMemoryTools(ctx) {
     sensitivityStore = null,
   } = ctx;
   const experienceGate = ctx.experienceGate ?? null;
+  const decisionFilter = ctx.decisionFilter ?? null;
 
   return (toolCtx) => {
     const memoryCtx = resolveToolMemoryRequestContext(toolCtx, { workspaceAliases: memoryWorkspaceAliases });
@@ -276,6 +278,8 @@ export function createMemoryTools(ctx) {
               queryRefinerEnabled,
               // 7.26.0: Erlebnis-Stufe wirkt auch auf den manuellen Abruf.
               experienceGate,
+              // 7.26.2: nur mit recall.decisionFilter.tool=true (Standard false).
+              decisionFilter: decisionFilterFor({ recallCfg: cfg.recall, experienceGate, agentId, runtime: decisionFilter, surface: "tool" }),
               decisionTrace: trace,
               // 7.21.2: dieselbe Herkunftsgewichtung wie der Auto-Recall, wenn
               // das Werkzeug in einem erkennbaren Chat aufgerufen wird.
