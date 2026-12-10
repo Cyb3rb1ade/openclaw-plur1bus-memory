@@ -735,6 +735,7 @@ const MESSAGES = Object.freeze({
     instFiles_ready: "ready",
     instFiles_failed: "failed",
     instFiles_interrupted: "interrupted",
+    instFiles_unsupported: "not supported on this platform",
     instProc_idle: "stopped",
     "instProc_not-installed": "not installed",
     instProc_starting: "starting",
@@ -755,7 +756,7 @@ const MESSAGES = Object.freeze({
     instQueueTitle: "Queue",
     instQueueLine: "{inflight} running, {waiting} waiting",
     instEmbeddingHint: "Instance targets for re-embedding appear in the Embedding card above.",
-    instReadOnly: "Changes need an operator.admin session and controlUi.writeActions set to \"all\". The CLI works without the dashboard: openclaw plur1bus instance …",
+    instReadOnly: "Changes need an operator.admin session and controlUi.writeActions set to \"all\". To get operator.admin, run `openclaw devices list` on the gateway host, approve this device with `openclaw devices approve <requestId>` (or `--latest`) and reload the page; set controlUi.writeActions to \"all\" in the config. The CLI works without the dashboard: openclaw plur1bus instance …",
   }),
   de: Object.freeze({
     appTitle: "PLUR1BUS",
@@ -1454,6 +1455,7 @@ const MESSAGES = Object.freeze({
     instFiles_ready: "bereit",
     instFiles_failed: "fehlgeschlagen",
     instFiles_interrupted: "unterbrochen",
+    instFiles_unsupported: "auf dieser Plattform nicht unterstützt",
     instProc_idle: "gestoppt",
     "instProc_not-installed": "nicht installiert",
     instProc_starting: "startet",
@@ -1474,7 +1476,7 @@ const MESSAGES = Object.freeze({
     instQueueTitle: "Warteschlange",
     instQueueLine: "{inflight} laufend, {waiting} wartend",
     instEmbeddingHint: "Instanz-Ziele für das Re-Embedding erscheinen in der Embedding-Karte oberhalb.",
-    instReadOnly: "Änderungen brauchen eine operator.admin-Sitzung und controlUi.writeActions auf \"all\". Die CLI geht auch ohne Dashboard: openclaw plur1bus instance …",
+    instReadOnly: "Änderungen brauchen eine operator.admin-Sitzung und controlUi.writeActions auf \"all\". So erhältst du operator.admin: auf dem Gateway-Rechner `openclaw devices list` ausführen, dieses Gerät mit `openclaw devices approve <Anfrage-ID>` (oder `--latest`) freigeben und die Seite neu laden; controlUi.writeActions in der Konfiguration auf \"all\" setzen. Die CLI geht auch ohne Dashboard: openclaw plur1bus instance …",
   }),
 });
 

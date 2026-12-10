@@ -3047,7 +3047,7 @@ export function renderInstanceCard(doc, ctx) {
     const cells = [
       el(doc, "th", { scope: "row", text: slot === "chat" ? t("instSlotChat") : t("instSlotEmbedding") }),
       el(doc, "td", { text: (slot === "chat" ? info.model : info.profile) || "—" }),
-      el(doc, "td", null, renderBadge(doc, ready ? "ready" : files.state === "failed" ? "failed" : downloading ? "downloading" : "missing", lang, t(`instFiles_${files.state}`)),
+      el(doc, "td", null, renderBadge(doc, ready ? "ready" : files.state === "failed" ? "failed" : downloading ? "downloading" : files.state === "unsupported" ? "disabled" : "missing", lang, t(`instFiles_${files.state}`)),
         model?.size ? el(doc, "div", { className: "pb-muted pb-text-sm", text: formatBytes(model.size, lang) }) : null,
         downloading && Number(files.bytesTotal) > 0 ? renderProgress(doc, files.bytesCompleted, files.bytesTotal, "is-warn") : null,
         files.errorCode ? el(doc, "div", { className: "pb-muted pb-text-sm", text: formatDecisionError(files.errorCode, lang) }) : null),

@@ -403,5 +403,5 @@ test("i18n: every inst key exists in German and English, and every key the card 
   for (const match of views.matchAll(/\bt\("(inst[A-Za-z0-9]+)"/g)) assert.ok(keys.has(match[1]), `used key ${match[1]}`);
   for (const state of ["unknown", "probing", "healthy", "degraded", "down", "disabled", "blocked"]) assert.ok(keys.has(`instState_${state}`));
   for (const state of ["idle", "not-installed", "starting", "restarting", "running", "failed"]) assert.ok(keys.has(`instProc_${state}`));
-  for (const state of ["missing", "downloading", "validating", "ready", "failed", "interrupted"]) assert.ok(keys.has(`instFiles_${state}`));
+  for (const state of ["missing", "downloading", "validating", "ready", "failed", "interrupted", "unsupported"]) assert.ok(keys.has(`instFiles_${state}`));
 });

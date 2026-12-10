@@ -51,6 +51,17 @@ PLUR1BUS is an OpenClaw v6 plugin that provides per-agent long-term memory using
 - **Lifecycle** — expired rows are swept on open and close; `close()` drains in-flight writes before closing handles and is registered via `registerGatewayShutdown`. Cache defects must never block capture, recall, or the message flow — all failure paths degrade to live calls.
 - **Metrics** — per-scope counters for hits, misses, persist hits/writes/skips, coalesced requests, and avoided tokens; enabled with `llmResultCacheMetrics: true` (default), surfaced via `/state`.
 
+## Shared inference instance (7.27.0)
+
+Details: `docs/local-inference.md`, `docs/security-local-inference.md`.
+
+- `lib/local-inference/*` is the runtime (selector, queue, probes, endpoint policy); `adapter/openclaw/register-local-inference.js` is the controller, `local-inference-supervisor.js` starts the managed llama-server slots, `register-instance-api.js` holds the CLI verbs and gateway methods. `scripts/localInferenceCanary.mjs` checks reference vectors.
+- Everything is opt-in: without `localInference` config nothing is installed, downloaded, started or probed.
+- Install, download, start, stop, endpoint changes and egress confirmations need `operator.admin` (CLI or dashboard), never a chat command.
+- Every endpoint needs a data-egress confirmation bound to its host hash, also inside a tailnet. Without it the endpoint is blocked and never chosen.
+- Key names of another address (`FORBIDDEN_KEY_ENVS`) are never sent to an instance endpoint or to a re-embedding target with its own `baseUrl`.
+- The decision controller never starts a second server; it uses the instance's slot.
+
 ## Re-embedding (7.27.0)
 
 Everything is opt-in: without a call to `plur1bus-reembedding` or a dashboard action nothing changes from 7.26.1. See `docs/reembedding.md`.

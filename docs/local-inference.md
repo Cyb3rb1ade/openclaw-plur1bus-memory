@@ -40,7 +40,7 @@ Ist `uses.decision` nicht `off`, startet der Decision-Controller seinen eigenen 
 |---|---|
 | `status [--json]` | Zustand, Wahl je Zweck, Fähigkeiten, Latenz |
 | `list [--json]` | Endpunkte und Profile |
-| `add --id --base-url [--label --backend --priority --model --api-key-env \| --api-key-ref --timeout-ms --max-concurrent --embedding-profile --model-sha256 --acknowledge-egress]` | Endpunkt anlegen, Richtlinie prüfen, Tiefenprobe |
+| `add --id --base-url [--label --backend --priority --model --api-key-env \| --api-key-ref --timeout-ms --max-concurrent --embedding-profile --embedding-model --model-sha256 --acknowledge-egress]` | Endpunkt anlegen, Richtlinie prüfen, Tiefenprobe |
 | `remove <id>` | Endpunkt entfernen (Löschprotokoll) |
 | `probe [id] [--deep]` | Probe auf Befehl |
 | `select <zweck> <off\|auto\|gpu\|local>` | Zweck-Schalter |
@@ -50,7 +50,7 @@ Ist `uses.decision` nicht `off`, startet der Decision-Controller seinen eigenen 
 | `acknowledge-egress <id>`, `revoke-egress <id>` | Bestätigung binden oder widerrufen |
 | `profile add <id> --model --dimensions --artifact-sha256 […]`, `profile remove <id>`, `profile list` | Embedding-Profile |
 
-Das Dashboard kennt dieselben Aktionen bis auf Profile und `install --file`; Referenzvektoren (`canary.vector`) und `decision.wire` stehen nur in der Config.
+Das Dashboard kennt dieselben Aktionen bis auf Profile und `install --file`; Referenzvektoren (`canary.vector`) und `decision.wire` stehen nur in der Config. `update`, `cancel-install` und `set-local` (Threads) sind nur als Gateway-Methode erreichbar; Priorität, Bezeichnung und Zeitgrenzen eines bestehenden Endpunkts ändert man dort oder in der Config.
 
 ## Dashboard
 
