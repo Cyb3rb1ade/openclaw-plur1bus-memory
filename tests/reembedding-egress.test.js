@@ -328,3 +328,25 @@ describe("admin surfaces", () => {
     assert.equal(plain.capabilities.egress, undefined);
   });
 });
+
+describe("the refusal never echoes credentials of an address", () => {
+  it("leaves userinfo and query out of the message and the target", () => {
+    const { gate } = makeStore();
+    const raw = "https://user:SECRETPW@h.example.com/v1?key=sk-abc123456789012345";
+    assert.equal(embeddingEgressTarget(raw).url, null);
+    assert.throws(
+      () => gate.assert({ provider: "openai-compatible", endpoint: raw }, "planning"),
+      (error) => error.code === "egress_unacknowledged"
+        && !/SECRETPW|sk-abc|user:|key=/.test(error.message)
+        && /cannot be acknowledged/.test(error.message),
+    );
+  });
+
+  it("still names the normalized address for an acceptable host", () => {
+    const { gate } = makeStore();
+    assert.throws(
+      () => gate.assert({ provider: "openai-compatible", endpoint: OWN.baseUrl }, "planning"),
+      (error) => error.message.includes("acknowledge-egress --base-url https://embed.example.com/v1"),
+    );
+  });
+});
