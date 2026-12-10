@@ -1015,6 +1015,17 @@ Platzbedarf. Eine Abweichung erzeugt nur die Empfehlung fuer
 und `ready_to_switch` bleiben zwei getrennte explizite Bestaetigungen. Bei
 Fehler, Abbruch oder zu wenig Platz bleibt die aktive Generation unveraendert.
 
+### Gemeinsame Inferenz-Instanz (`localInference`, 7.27.0)
+
+Optionaler Block ohne Wirkung, solange er fehlt (Schema `additionalProperties: false`, wird beim Start gelesen).
+`uses.decision` und `uses.embeddingTarget` (`off`, `auto`, `gpu`, `local`, Standard `off`), `uses.mediaEmbedding`
+(nur `off`), `endpoints` (höchstens 8: `id`, `baseUrl`, `backend`, `priority`, `model`, `apiKeyEnv` oder
+`apiKeyRef`, `timeoutMs`, `maxConcurrent`, `embedding`, `acknowledgeDataEgress`), `embeddingProfiles` (höchstens
+4, mit eigenem `artifactSha256`), `local` (`threads`, `slots.chat`, `slots.embedding` mit `run`), `decision.wire`
+(`systemone` oder `chat`, experimentell) und `probe`. Geändert wird per CLI `openclaw plur1bus instance …` oder in
+der Dashboard-Karte "Lokale Instanz" (nur `operator.admin`), nie per Chat. Einzelheiten: `docs/local-inference.md`,
+Sicherheit: `docs/security-local-inference.md`.
+
 ### Re-Embedding (7.27.0)
 
 Wechsel und Neu-Einbetten laufen ueber `plur1bus-reembedding` und die

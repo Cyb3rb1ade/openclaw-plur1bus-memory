@@ -157,6 +157,10 @@ Probiere den Wechsel zuerst an einem Snapshot oder an einem kleinen Agenten:
   Wert als Bearer an den gewählten Endpunkt. Nur für Admins (`operator.admin`);
   den Namen prüfen.
 
+## Ziel auf der Inferenz-Instanz
+
+Mit einem konfigurierten `localInference`-Block (`docs/local-inference.md`) erscheinen in der Zielliste Einträge `instance-<profil-id>` (Art `instance`, Anbieter `local-inference`). Der Fingerprint hängt am Profil (Modell, Dimension, Präfixe, Hash des Modells), nie an einer Adresse oder einem Port; ein Neustart mit neuem Port ändert ihn nicht. Der Vektorraum bleibt nur gültig, wenn der bedienende Endpunkt dasselbe Modell liefert; Hash-Angabe, Dimension und Referenzprüfung werden geprüft, und ein Endpunkt mit anderer Identität wird nie gewählt. Ohne `localInference` (oder bei `uses.embeddingTarget: off`) ist ein solches Ziel `target_unknown`. Die Kopie läuft als Hintergrund-Last; ein Schlüssel gehört nie zum Ziel. Die Dashboard-Karte "Lokale Instanz" zeigt, welche Endpunkte ein Profil bedienen.
+
 ## Grenzen
 
 - Nur der Textraum ist aktiv; ein Medienraum folgt in einem anderen Paket.
