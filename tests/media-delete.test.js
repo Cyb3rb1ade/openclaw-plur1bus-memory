@@ -135,7 +135,7 @@ describe("media hard delete (spec v2 12.1)", () => {
   it("an ACL denial answers like a missing row and touches nothing", async () => {
     const env = setup();
     const a = await put(env, 1);
-    const out = await env.life.deleteMedia({ agentId: AGENT, ids: [a.id], archiveDir: env.archiveDir, workspaceDir: env.workspaceDir, ctx: { agentId: "heisenberg", workspaceAliases: [] } });
+    const out = await env.life.deleteMedia({ agentId: AGENT, ids: [a.id], archiveDir: env.archiveDir, workspaceDir: env.workspaceDir, ctx: { agentId: "heisenberg", workspaceAliases: [], workspaceDir: env.workspaceDir } });
     assert.equal(out.results[0].state, "not_found");
     assert.ok(await env.space.store.getRow(AGENT, a.id));
     assert.equal(existsSync(join(env.archiveDir, AGENT, "media")), false);
@@ -270,7 +270,7 @@ describe("media snapshots (spec v2 12.3)", () => {
 describe("MemoryOps.forget with the media space", () => {
   const ctx = { agentId: AGENT, userPrincipal: "u1" };
   const make = (extra = {}, card = null) => createMemoryWrite({
-    opsContext: { resolve: async () => ({ agentId: AGENT, memoryCtx: ctx, workspaceDir: "/w", archiveDir: "/a" }), assertOpen() {} },
+    opsContext: { resolve: async () => ({ agentId: AGENT, memoryCtx: ctx, workspaceDir: "/nonexistent-w", archiveDir: "/nonexistent-a" }), assertOpen() {} },
     memoryDbAdapter: { getCard: async () => card },
     baseDbPath: "/b", pool: {}, sharedMemoryPool: {}, embeddings: {}, logger: null, ...extra,
   });
@@ -297,19 +297,19 @@ describe("MemoryOps.forget with the media space", () => {
   });
 
   it("a text forget also forgets the media of the same source message; a failure there never fails the text forget", async () => {
-    const card = { id, status: "active", sourceMessageId: msgId(5) };
+    const card = { id, status: "active", agentId: AGENT, scope: "agent-private", sourceMessageId: msgId(5) };
+    const dir = makeTempDir("media-forget-linked-");
     const calls = [];
     const lifecycle = { deleteBySourceMessage: async (p) => { calls.push(p); throw new Error("boom"); } };
     const write = createMemoryWrite({
-      opsContext: { resolve: async () => ({ agentId: AGENT, memoryCtx: ctx, workspaceDir: "/w", archiveDir: "/a" }), assertOpen() {} },
+      opsContext: { resolve: async () => ({ agentId: AGENT, memoryCtx: { ...ctx, workspaceDir: dir }, workspaceDir: dir, archiveDir: join(dir, "archive") }), assertOpen() {} },
       memoryDbAdapter: { getCard: async () => card, tombstoneCard: async () => ({}) },
       baseDbPath: "", pool: {}, sharedMemoryPool: {}, embeddings: {}, logger: null, getMediaLifecycle: async () => lifecycle,
     });
-    try {
-      await write.forget(id, {}, {});
-    } catch {
-      // the text path needs a real workspace for its audit; only the media hook is under test here
-    }
-    assert.ok(calls.length <= 1);
+    const result = await write.forget(id, {}, {});
+    assert.equal(result.id, id);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].sourceMessageId, msgId(5));
+    assert.deepEqual(result.media, { ok: false, deleted: 0, snapshots: [] });
   });
 });
