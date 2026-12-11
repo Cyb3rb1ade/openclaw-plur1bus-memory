@@ -62,7 +62,7 @@ export function pickMediaProfile(local, resolveProfile) {
  * @param {object|null} [options.logger]
  * @param {object} [options.workerOptions] Injection points for tests (`setTimer`, `clearTimer`, `now`, `execFile`, `allowFlac`, `readTranscriptEvents`).
  * @param {number} [options.reloadGraceMs]
- * @returns {null|{worker: () => object|null, registerLifecycle: Function, activate: Function}} Handle, or null while dormant.
+ * @returns {null|{worker: () => object|null, registerLifecycle: Function, activate: Function, profileState: Function}} Handle, or null while dormant.
  */
 export function registerMediaWorker({
   api, cfg = {}, host = {}, stateRoot, mediaSpaceHandle = null, localInference = null, bridge, provePrincipal, logger, workerOptions = {},
@@ -72,33 +72,56 @@ export function registerMediaWorker({
   if ((api?.registrationMode && api.registrationMode !== "full") || typeof api?.registerService !== "function") return null;
   const root = resolve(stateRoot);
   const token = Symbol(SERVICE_ID);
+  /** Codes of the last `build()` for the status (`source`, `mismatch`, `activeMissing`, `registerCode`); never a path or a text. */
+  let profileState = null;
 
   /** Import the worker parts and build the generation's dependencies, identity and provider. */
   async function build() {
-    const [{ createMediaEmbeddingProvider }, { mediaEmbeddingIdentity }, { normalizeLocalInferenceConfig }, { resolveProfile }] = await Promise.all([
+    const [{ createMediaEmbeddingProvider }, { mediaEmbeddingIdentity }, { normalizeLocalInferenceConfig }, { resolveProfile }, { resolveActiveMediaProfile }, { readRegister }] = await Promise.all([
       import("../../lib/providers/embedding-media-inference.js"),
       import("../../engine/store/media-db.js"),
       import("../../lib/local-inference/config.js"),
       import("../../lib/local-inference/profiles.js"),
+      import("../../lib/media/active-profile.js"),
+      import("../../lib/media/generation-register.js"),
     ]);
-    let profile = null;
+    let local = null;
     try {
-      profile = pickMediaProfile(normalizeLocalInferenceConfig(cfg.localInference, { embeddingProvider: cfg.embedding?.provider }), resolveProfile);
+      local = normalizeLocalInferenceConfig(cfg.localInference, { embeddingProvider: cfg.embedding?.provider });
     } catch (error) {
       logger?.warn?.(`plur1bus media worker: local inference config invalid ${error?.message ?? ""}`.trim());
     }
+    // The room register decides once a generation was switched (B1-13); without a register file this is `pickMediaProfile` as before.
+    let active = { profile: null, identity: null, source: "config", mismatch: false, activeMissing: false };
+    let registerCode = null;
+    try {
+      active = resolveActiveMediaProfile({ local, register: readRegister({ baseDbPath: root }), resolveProfile, pickMediaProfile });
+    } catch (error) {
+      registerCode = typeof error?.code === "string" ? error.code : "media_register_invalid";
+      logger?.warn?.(`plur1bus media worker: ${registerCode}; media rows cannot be written until the register is repaired`);
+    }
+    const { profile } = active;
     let provider = null;
-    if (profile) {
+    if (active.identity) {
+      // From the register's fingerprint: the store stays usable when the profile left the configuration.
+      bridge?.setIdentity(active.identity);
+    } else if (profile) {
       bridge?.setIdentity(mediaEmbeddingIdentity({
         provider: "local-inference", model: profile.model, revision: profile.revision ?? profile.id, backend: profile.backend,
         artifacts: [{ path: "model", sha256: profile.artifactSha256 }], modalities: profile.media.modalities, preprocessing: profile.media.preprocessing,
         dtype: profile.dtype, pooling: profile.pooling, normalization: profile.normalization,
       }));
-      provider = createMediaEmbeddingProvider({ profile, registry: { current: () => localInference?.runtime?.() ?? null }, logger, cls: "background" });
     } else {
       bridge?.setIdentity(null);
+    }
+    if (profile) {
+      provider = createMediaEmbeddingProvider({ profile, registry: { current: () => localInference?.runtime?.() ?? null }, logger, cls: "background" });
+    } else if (active.activeMissing) {
+      logger?.warn?.("plur1bus media worker: active_profile_missing; the register names a media profile that the configuration lacks, no media row is written");
+    } else if (!registerCode) {
       logger?.warn?.("plur1bus media worker: no embedding profile with a media block; media rows cannot be written");
     }
+    profileState = Object.freeze({ source: active.source, mismatch: active.mismatch === true, activeMissing: active.activeMissing === true, registerCode });
     const archiveDir = () => {
       const fromHost = typeof host.capabilities?.memoryArchiveDir === "function" ? host.capabilities.memoryArchiveDir() : "";
       return typeof fromHost === "string" && fromHost ? fromHost : join(host.stateDir ?? "", "memory", "_archive");
@@ -179,6 +202,8 @@ export function registerMediaWorker({
     /** @returns {object|null} The running worker of this state root, or null. */
     worker: () => (globalThis[OWNER]?.root === root && !globalThis[OWNER].closing ? globalThis[OWNER].worker : null),
     activate,
+    /** @returns {{source: string, mismatch: boolean, activeMissing: boolean, registerCode: string|null}|null} Profile choice of the last build. */
+    profileState: () => profileState,
     /** Register `gateway_start`, `gateway_stop` and the service that keeps the worker across a reload. */
     registerLifecycle() {
       api.on?.("gateway_start", activateService, { timeoutMs: 5_000 });

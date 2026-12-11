@@ -333,3 +333,18 @@ test("status lists the backend of a media endpoint", async () => {
   });
   assert.equal((await admin.status()).instance.endpoints[0].backend, "litert-lm");
 });
+
+test("B1-13: status shows the queue refusals as numbers and sets restartRequired when the register moved past the built epoch", async () => {
+  const writer = memoryWriter({ enabled: true, modalities: { image: true, audio: true }, capture: { mode: "shadow" } });
+  let moved = false;
+  const base = makeTempDir("media-admin-");
+  const admin = createMediaAdmin({ liveConfig: () => writer.file.block, writer, baseDbPath: base, restartRequired: undefined, worker: () => null, instance: () => null, shadowCounters: () => ({}) });
+  const plain = await admin.status();
+  assert.equal(plain.restartRequired, false);
+  assert.equal(plain.queueCap, 200);
+  assert.deepEqual(plain.queueFull, {});
+  const withRegister = createMediaAdmin({ liveConfig: () => writer.file.block, writer, baseDbPath: base, restartRequired: async () => moved, shadowCounters: () => ({}) });
+  assert.equal((await withRegister.status()).restartRequired, false);
+  moved = true;
+  assert.equal((await withRegister.status()).restartRequired, true);
+});

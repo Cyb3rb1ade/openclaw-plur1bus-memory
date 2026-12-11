@@ -14,11 +14,15 @@ import {
   LEGACY_MEDIA_GENERATION, hasUnresolvedMigration, mediaRegisterPaths, readRegister, resolveBlobRoot, resolveMediaRoots, withMediaRoomLock, writeRegister,
 } from "../lib/media/generation-register.js";
 import { createMigrationStateStore } from "../lib/reembedding/state-store.js";
+import { resolveActiveMediaProfile } from "../lib/media/active-profile.js";
+import { pickMediaProfile } from "../adapter/openclaw/register-media-worker.js";
+import { resolveProfile } from "../lib/local-inference/profiles.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
 const profile = (id, sha) => normalizeProfile({
   id, model: `gemma-${id}`, backend: "llama-server", dimensions: MEDIA_VECTOR_DIM, artifactSha256: sha.repeat(64), media: { modalities: ["image", "audio"] },
 });
+const identityOf = (p) => mediaIdentityFromFingerprint(fingerprintForProfile(p));
 const OLD = profile("media-old", "a");
 const NEW = profile("media-new", "b");
 
@@ -224,5 +228,22 @@ describe("media room register", () => {
     mkdirSync(mediaRegisterPaths(broken).controlDir, { recursive: true });
     writeFileSync(join(mediaRegisterPaths(broken).controlDir, "reembedding-state.json"), "{broken");
     assert.throws(() => readRegister({ baseDbPath: broken }), (error) => error.code === "media_register_missing", "an unreadable state proves nothing");
+  });
+
+  it("active profile: without a register the configuration decides, with one the register wins, mismatch is a flag, a missing profile is activeMissing", () => {
+    const local = { embeddingProfiles: [OLD, NEW], endpoints: [] };
+    const none = resolveActiveMediaProfile({ local, register: { present: false }, resolveProfile, pickMediaProfile });
+    assert.deepEqual([none.source, none.profile.id, none.identity, none.mismatch, none.activeMissing], ["config", "media-old", null, false, false]);
+    const register = { present: true, active: entryOf(NEW, "generation-media-a") };
+    const won = resolveActiveMediaProfile({ local, register, resolveProfile, pickMediaProfile });
+    assert.deepEqual([won.source, won.profile.id, won.configuredId, won.mismatch, won.activeMissing], ["register", "media-new", "media-old", true, false]);
+    assert.equal(identityId(won.identity), identityId(identityOf(NEW)));
+    const agree = resolveActiveMediaProfile({ local: { embeddingProfiles: [NEW], endpoints: [] }, register, resolveProfile, pickMediaProfile });
+    assert.equal(agree.mismatch, false);
+    const gone = resolveActiveMediaProfile({ local: { embeddingProfiles: [OLD], endpoints: [] }, register, resolveProfile, pickMediaProfile });
+    assert.deepEqual([gone.profile, gone.activeMissing, gone.mismatch], [null, true, true]);
+    assert.equal(identityId(gone.identity), identityId(identityOf(NEW)), "the identity stays the register's");
+    const noLocal = resolveActiveMediaProfile({ local: null, register, resolveProfile, pickMediaProfile });
+    assert.deepEqual([noLocal.profile, noLocal.activeMissing], [null, true]);
   });
 });

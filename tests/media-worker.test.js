@@ -1,7 +1,7 @@
 import { describe, it, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { makeTempDir } from "./helpers/temp-dir.js";
@@ -793,7 +793,9 @@ describe("wiring of package B1-7", () => {
   it("the engine pauses the worker for a hard delete, hands the gate to it and stops it before the pools close", () => {
     const engine = readFileSync(join(ROOT, "engine/create-engine.js"), "utf8");
     assert.match(engine, /withWorkerPaused: \(agentId, fn\) => \(mediaWorker\?\.withPaused \? mediaWorker\.withPaused\(agentId, fn\) : fn\(\)\)/);
-    assert.match(engine, /assertWritable: \(operation\) => memoryMaintenanceGate\.assertWritable\(operation\)/);
+    // The gate of the worker is the maintenance gate plus the seal of a switched media generation (B1-13); the engine's writeGate stays the plain one.
+    assert.match(engine, /assertWritable: \(operation\) => \{\s*\n\s*memoryMaintenanceGate\.assertWritable\(operation\);\s*\n\s*if \(mediaSealedReason\)/);
+    assert.match(engine, /writeGate: \(operation\) => memoryMaintenanceGate\.assertWritable\(operation\),\s*\n\s*logger: host\.logger,\s*\n\s*PoolClass: EngineAgentDbPool,\s*\n\s*isSealed: \(\) => mediaSealedReason/);
     assert.match(engine, /const worker = mediaWorker;\s*\n\s*mediaWorker = null;\s*\n\s*await worker\?\.stop\?\.\(\);/);
     assert.match(engine, /getMediaWorker: \(\) => mediaSpaceHandle\?\.worker\?\.\(\) \?\? null/);
   });
@@ -804,5 +806,117 @@ describe("wiring of package B1-7", () => {
     assert.match(line("en"), /Media space: capture on, queued 2, embedded 5/);
     const commands = readFileSync(join(ROOT, "adapter/openclaw/register-commands.js"), "utf8");
     assert.match(commands, /cfg\.mediaSpace\?\.enabled === true \? mediaWorker\?\.worker\(\)\?\.status\(\) : null/);
+  });
+});
+
+describe("media worker: register states and the sealed store (B1-13)", () => {
+  const { mkdirSync: mk, writeFileSync: wf } = { mkdirSync, writeFileSync };
+
+  /** Ticks past the retry limit: a deferral must never count an attempt. */
+  async function tickMany(t, times = 6) {
+    for (let i = 0; i < times; i += 1) {
+      t.clock.t += MEDIA_BACKOFF_MS.max + 1;
+      await t.worker.runOnce();
+    }
+  }
+  const attemptsOf = (t) => listMediaJobs(t.base, AGENT).map((job) => job.attempts);
+
+  it("a sealed store defers before the embedding request, counts no attempt and keeps the job beyond maxAttempts; after a restart the job goes through", async () => {
+    let sealed = true;
+    const gate = (op) => { if (sealed) throw Object.assign(new Error(`sealed ${op}`), { code: "migration_switching", retryable: true }); };
+    const t = setup({ extra: { gate } });
+    t.job(t.file("a.jpg", jpegBuf(10, 10)));
+    await tickMany(t, 6);
+    assert.deepEqual(t.calls, [], "no embedding request while sealed");
+    assert.deepEqual(attemptsOf(t), [0], "no attempt counted");
+    assert.equal(countMediaJobs(t.base, AGENT), 1);
+    assert.equal(t.worker.status().counters.deferred_maintenance >= 1, true);
+    sealed = false;
+    await tickMany(t, 1);
+    assert.equal((await t.rows()).length, 1);
+  });
+
+  it("media_register_invalid and media_register_unresolved are deferred without an attempt; a repaired register lets the job through", async () => {
+    const t = setup();
+    t.job(t.file("a.jpg", jpegBuf(10, 10)));
+    const control = join(t.base, "_media-reembedding", "media-space", "control");
+    mk(control, { recursive: true });
+    // A store built over a damaged register (Variant A pins at the build): every access throws its code.
+    wf(join(control, "active-generation.json"), "{broken");
+    const space = createMediaSpace({ config: config(), baseDbPath: t.base, resolveIdentity: identity });
+    spaces.push(space);
+    const broken = createMediaWorker({ getConfig: () => config(), getSpace: async () => space, getEmbedder: () => t.embedder, getRuntime: () => null, baseDbPath: t.base, stateDir: t.state, now: () => t.clock.t });
+    for (let i = 0; i < 5; i += 1) { t.clock.t += MEDIA_BACKOFF_MS.max + 1; await broken.runOnce(); }
+    assert.deepEqual(t.calls, []);
+    assert.deepEqual(attemptsOf(t), [0], "an invalid register is a wait, not a failed attempt");
+    assert.ok(broken.status().counters.deferred_register >= 1);
+    rmSync(join(control, "active-generation.json"));
+    // An undecided switch (state file) refuses every access of an already built store.
+    const { createMigrationStateStore } = await import("../lib/reembedding/state-store.js");
+    const store = createMigrationStateStore({ stateRoot: join(t.base, "_media-reembedding", "media-space") });
+    await store.create({ id: "media-m1", state: "planned", space: "media", planDigest: `sha256:${"a".repeat(64)}`, source: { generation: "generation-active", versions: [] }, target: { generation: "generation-media-a", fingerprintId: `embedding:v1:sha256:${"b".repeat(64)}` } });
+    const stateFile = join(control, "reembedding-state.json");
+    const file = JSON.parse(readFileSync(stateFile, "utf8"));
+    file.migrations["media-m1"].state = "switching";
+    wf(stateFile, JSON.stringify(file));
+    await tickMany(t, 5);
+    assert.deepEqual(t.calls, []);
+    assert.deepEqual(attemptsOf(t), [0], "an undecided switch is a wait, not a failed attempt");
+    file.migrations["media-m1"].state = "failed";
+    wf(stateFile, JSON.stringify(file));
+    await tickMany(t, 1);
+    assert.equal((await t.rows()).length, 1, "once decided, the queued job goes through");
+  });
+
+  it("T-R10 the register names a profile the configuration lacks: the worker has no provider, writes no row and the store stays readable", async () => {
+    const { fingerprintForProfile, normalizeProfile } = await import("../lib/local-inference/profiles.js");
+    const { embeddingFingerprintId } = await import("../lib/reembedding/fingerprint.js");
+    const { identityId } = await import("../lib/providers/embedding-identity.js");
+    const { mediaIdentityFromFingerprint } = await import("../lib/media/reembed.js");
+    const { writeRegister, LEGACY_MEDIA_GENERATION } = await import("../lib/media/generation-register.js");
+    const gone = normalizeProfile({ id: "gone", model: "gemma-gone", backend: "llama-server", dimensions: MEDIA_VECTOR_DIM, artifactSha256: "c".repeat(64), media: { modalities: ["image", "audio"] } });
+    const fingerprint = fingerprintForProfile(gone);
+    const root = makeTempDir("media-worker-missing-profile-");
+    writeRegister({
+      baseDbPath: root, expectedEpoch: 0,
+      active: { generation: LEGACY_MEDIA_GENERATION, fingerprintId: embeddingFingerprintId(fingerprint), fingerprint: JSON.parse(JSON.stringify(fingerprint)), identityId: identityId(mediaIdentityFromFingerprint(fingerprint)), dimensions: MEDIA_VECTOR_DIM, since: 1 },
+    });
+    const warnings = [];
+    const bridge = createMediaWorkerBridge();
+    const api = { registrationMode: "full", on() {}, registerService() {} };
+    const other = { id: "other", model: "gemma-other", backend: "llama-server", dimensions: MEDIA_VECTOR_DIM, artifactSha256: "d".repeat(64), media: { modalities: ["image"] } };
+    const reg = registerMediaWorker({
+      api, cfg: { mediaSpace: { enabled: true }, localInference: { embeddingProfiles: [other] } }, host: { stateDir: root }, stateRoot: root,
+      mediaSpaceHandle: { bindWorker() {}, space: async () => null, lifecycle: async () => null, assertWritable() {} }, bridge,
+      logger: { warn: (m) => warnings.push(m) }, workerOptions: { setTimer: () => ({ unref() {} }), clearTimer() {} },
+    });
+    const OWNER_KEY = Symbol.for("plur1bus.openclaw.mediaWorkerOwner");
+    try {
+      const owner = await reg.activate();
+      assert.equal(owner.provider, null, "no provider: the worker embeds nothing");
+      assert.equal(identityId(bridge.resolveIdentity()), identityId(mediaIdentityFromFingerprint(fingerprint)), "the identity comes from the register, the store stays readable");
+      assert.deepEqual(reg.profileState(), { source: "register", mismatch: true, activeMissing: true, registerCode: null });
+      assert.ok(warnings.some((m) => /active_profile_missing/.test(m)));
+      assert.ok(!warnings.some((m) => /gone|other|\/tmp/.test(m)), "the warning names no profile id and no path");
+    } finally {
+      await globalThis[OWNER_KEY]?.worker.stop();
+      delete globalThis[OWNER_KEY];
+    }
+  });
+});
+
+describe("media queue: full counter (B1-13)", () => {
+  it("counts the refusals at the cap for the status; the cap stays 200", async () => {
+    const { countMediaQueueFull, MEDIA_QUEUE_CAP } = await import("../lib/media/queue.js");
+    assert.equal(MEDIA_QUEUE_CAP, 200);
+    const base = makeTempDir("media-queue-full-");
+    const job = (n) => ({ id: mediaJobId("main", `m${n}`, 0) });
+    assert.equal(countMediaQueueFull(base, "main"), 0);
+    assert.equal(enqueueMediaJob(base, "main", job(1), { cap: 1 }).status, "queued");
+    assert.equal(enqueueMediaJob(base, "main", job(2), { cap: 1 }).status, "full");
+    assert.equal(enqueueMediaJob(base, "main", job(3), { cap: 1 }).status, "full");
+    assert.equal(enqueueMediaJob(base, "main", job(1), { cap: 1 }).status, "duplicate", "a duplicate is no refusal");
+    assert.equal(countMediaQueueFull(base, "main"), 2);
+    assert.equal(countMediaQueueFull(base, "other"), 0);
   });
 });

@@ -84,3 +84,20 @@ test("source guards: only a dynamic import behind the gate, the gate and the poo
   assert.match(engineSrc, /writeGate: \(operation\) => memoryMaintenanceGate\.assertWritable\(operation\),\s*\n\s*logger: host\.logger,\s*\n\s*PoolClass: EngineAgentDbPool/);
   assert.match(pluginSrc, /internals\.mediaSpace \?\? null/);
 });
+
+test("handle (B1-13): sealed(), builtEpoch() and restartRequired() create no space and import nothing; the seal reaches the worker's gate and the space created later", () => {
+  const cfg = { mediaSpace: { enabled: true, blob: { maxBlobBytes: 1_000_000, maxStoreBytes: 100_000_000 } } };
+  const { result, resolved } = run(cfg, "handle");
+  assert.deepEqual(result.beforeSpace, { sealed: false, builtEpoch: null, restartRequired: false });
+  assert.deepEqual(result.afterSeal, { sealed: true, builtEpoch: null });
+  assert.equal(result.gateCode, "migration_switching", "the worker's gate refuses once sealed");
+  assert.equal(result.spaceSealed, true, "a space created after the seal is sealed");
+  assert.equal(result.spaceEpoch, 0, "no register file: epoch 0");
+  assert.equal(result.handleEpoch, 0);
+  assert.equal(result.restartAfter, false, "the register did not move");
+  assert.ok(resolved.some((url) => /\/lib\/media\/generation-register\.js$/.test(url)), "the register is read only once the space exists");
+  assert.ok(!result.afterClose.includes("_media-reembedding"), "reading the register creates nothing");
+  assert.ok(!result.afterClose.includes("_media"));
+  const idle = run(cfg, "plain");
+  assert.deepEqual(idle.resolved, [], "the new register module is not resolved before the space is taken");
+});

@@ -187,11 +187,13 @@ export function registerChatCommands(ctx) {
   const mediaReembedRuntime = () => {
     if (cfg.mediaSpace?.enabled !== true || !mediaSpaceHandle) return Promise.resolve(null);
     mediaReembedPromise ??= (async () => {
-      const [{ createMediaReembedRuntime }, { createMediaEmbeddingProvider }, { normalizeLocalInferenceConfig }, { resolveProfile }] = await Promise.all([
+      const [{ createMediaReembedRuntime }, { createMediaEmbeddingProvider }, { normalizeLocalInferenceConfig }, { resolveProfile }, { resolveActiveMediaProfile }, { readRegister }] = await Promise.all([
         import("../../lib/media/reembed-runtime.js"),
         import("../../lib/providers/embedding-media-inference.js"),
         import("../../lib/local-inference/config.js"),
         import("../../lib/local-inference/profiles.js"),
+        import("../../lib/media/active-profile.js"),
+        import("../../lib/media/generation-register.js"),
       ]);
       const localConfig = () => normalizeLocalInferenceConfig(cfg.localInference, { embeddingProvider: cfg.embedding?.provider });
       const runtime = createMediaReembedRuntime({
@@ -202,7 +204,8 @@ export function registerChatCommands(ctx) {
           host.logger?.warn?.(`plur1bus: media worker is not running, it was not paused for the re-embedding of ${agentId}`);
           return fn();
         },
-        currentProfile: () => pickMediaProfile(localConfig(), resolveProfile),
+        // The register wins over the configuration once a generation was switched; a damaged register throws its code (never a guessed source).
+        currentProfile: () => resolveActiveMediaProfile({ local: localConfig(), register: readRegister({ baseDbPath }), resolveProfile, pickMediaProfile }).profile,
         profiles: () => localConfig().embeddingProfiles.filter((profile) => profile.media),
         createProvider: (profile) => createMediaEmbeddingProvider({ profile, registry: { current: () => localInferenceRuntime?.runtime?.() ?? null }, logger: host.logger, cls: "background" }),
         logger: host.logger,
@@ -219,6 +222,7 @@ export function registerChatCommands(ctx) {
     deps: {
       baseDbPath, worker: () => mediaWorker?.worker?.() ?? null, instance: () => localInferenceRuntime, reembed: mediaReembedRuntime,
       lifecycle: () => mediaSpaceHandle?.lifecycle?.() ?? Promise.resolve(null),
+      restartRequired: () => mediaSpaceHandle?.restartRequired?.() ?? false,
       workspaceDirOf: (agentId) => host.workspaceDir(agentId),
       archiveDir: () => {
         const fromHost = typeof host.capabilities?.memoryArchiveDir === "function" ? host.capabilities.memoryArchiveDir() : "";

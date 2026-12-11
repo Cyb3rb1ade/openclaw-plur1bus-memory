@@ -3521,6 +3521,10 @@ export function createEngine(host, config, testOptions = {}) {
   let mediaSpacePromise = null;
   let mediaLifecyclePromise = null;
   let mediaWorker = null;
+  // B1-13: once a media generation was switched the store is sealed for the writers of the worker and of the re-embedding until the next start
+  // (Variant A). The state lives in this closure: `sealed()` and `builtEpoch()` never create the space, so they import nothing.
+  let mediaSealedReason = null;
+  let mediaSpaceInstance = null;
   const mediaShutdownHooks = [];
   const mediaSpaceHandle = cfg.mediaSpace?.enabled === true
     ? Object.freeze({
@@ -3534,7 +3538,9 @@ export function createEngine(host, config, testOptions = {}) {
               writeGate: (operation) => memoryMaintenanceGate.assertWritable(operation),
               logger: host.logger,
               PoolClass: EngineAgentDbPool,
+              isSealed: () => mediaSealedReason,
             }))
+            .then((created) => { mediaSpaceInstance = created; return created; })
             .catch((error) => { mediaSpacePromise = null; throw error; });
           return mediaSpacePromise;
         },
@@ -3549,8 +3555,37 @@ export function createEngine(host, config, testOptions = {}) {
             .catch((error) => { mediaLifecyclePromise = null; throw error; });
           return mediaLifecyclePromise;
         },
-        /** Maintenance gate for the media worker (throws `migration_switching` while a re-embedding holds the gate). */
-        assertWritable: (operation) => memoryMaintenanceGate.assertWritable(operation),
+        /**
+         * Gate of the media worker's write path only (throws `migration_switching` while a re-embedding holds the gate or the store is sealed).
+         * Hard deletes and checks do not call it: they keep working on a sealed store.
+         */
+        assertWritable: (operation) => {
+          memoryMaintenanceGate.assertWritable(operation);
+          if (mediaSealedReason) {
+            throw Object.assign(new Error(`PLUR1BUS media write "${String(operation).slice(0, 40)}" refused: the media store is sealed until the next start`), { code: "migration_switching", retryable: true });
+          }
+        },
+        /** @param {string} [reason] Seal writing (worker, re-embedding) until the next start. Reads and hard deletes stay open. */
+        seal: (reason = "sealed") => {
+          mediaSealedReason = typeof reason === "string" && reason ? reason : "sealed";
+          mediaSpaceInstance?.seal(mediaSealedReason);
+        },
+        /** @returns {boolean} Whether the media store is sealed. Does not create the space. */
+        sealed: () => mediaSealedReason !== null,
+        /** @returns {number|null} Epoch of the media room register this engine's store was built with; null before the space exists. Does not create the space. */
+        builtEpoch: () => mediaSpaceInstance?.builtEpoch?.() ?? null,
+        /** @returns {Promise<boolean>} True when the register moved on after this store was built (the next start applies it). Does not create the space. */
+        restartRequired: async () => {
+          const built = mediaSpaceInstance?.builtEpoch?.() ?? null;
+          if (built === null) return false;
+          try {
+            const { readRegister } = await import("../lib/media/generation-register.js");
+            return readRegister({ baseDbPath }).epoch !== built;
+          } catch (error) {
+            safeWarn(host.logger, "media.register.epoch", error);
+            return false;
+          }
+        },
         /** The maintenance gate itself, for the media re-embedding's freeze (`lib/media/reembed-runtime.js`). */
         maintenanceGate: memoryMaintenanceGate,
         /** @param {() => Promise<unknown>} hook Runs first at shutdown (the media re-embedding runtime stops its job here). */
@@ -3572,6 +3607,7 @@ export function createEngine(host, config, testOptions = {}) {
           const pending = mediaSpacePromise;
           if (!pending) return;
           mediaSpacePromise = null;
+          mediaSpaceInstance = null;
           await (await pending).shutdown();
         },
       })

@@ -38,6 +38,9 @@ test("default configuration: two gateway methods, no worker, no timer, no servic
     assert.deepEqual([result.services, result.hooks.length, result.timers, result.fetches], [0, 0, 0, 0], JSON.stringify(cfg));
     assert.deepEqual(result.files, [], "nothing is created");
     assert.deepEqual(resolved, [], `no media module resolved: ${JSON.stringify(cfg)}`);
+    // B1-13: the register and the active profile are media modules too, loaded only behind the gate (the spy covers lib/media/ as a whole).
+    assert.ok(!resolved.some((url) => /\/lib\/media\/(generation-register|active-profile)\.js$/.test(url)));
+    assert.deepEqual(result.files, [], "no register file, no state directory");
   }
 });
 

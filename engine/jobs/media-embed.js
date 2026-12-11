@@ -297,6 +297,8 @@ export function createMediaWorker(initial) {
       existing = await space.store.getRow(agentId, rowId);
     } catch (error) {
       if (typeof error?.code === "string" && error.code.startsWith("media_identity")) return deferred("no_identity");
+      // A damaged, missing or undecided room register (B1-13) is a wait, never a failed attempt: the queue keeps the job.
+      if (typeof error?.code === "string" && error.code.startsWith("media_register")) return deferred("register");
       throw error;
     }
     if (existing) {
@@ -305,6 +307,13 @@ export function createMediaWorker(initial) {
       return { state: "duplicate", rowId };
     }
 
+    // A switching or sealed store refuses before the expensive preparation; the check before the embed call below stays (it can change meanwhile).
+    try {
+      deps.gate?.("media-embed");
+    } catch (error) {
+      if (error?.code === "migration_switching") return deferred("maintenance");
+      throw error;
+    }
     const limits = { maxFileBytes, maxAudioSeconds: cfg.capture.maxAudioSeconds, maxImagePixels: cfg.capture.maxImagePixels };
     const prepOptions = {
       ffmpeg: { enabled: cfg.transcode.ffmpeg, path: cfg.transcode.ffmpegPath }, limits, imageMaxEdgePx: cfg.blob.imageMaxEdgePx,
@@ -366,6 +375,7 @@ export function createMediaWorker(initial) {
     } catch (error) {
       if (error?.code === "migration_switching") return deferred("maintenance");
       if (typeof error?.code === "string" && error.code.startsWith("media_identity")) return deferred("no_identity");
+      if (typeof error?.code === "string" && error.code.startsWith("media_register")) return deferred("register");
       if (error?.code === "media_limits_missing") return deferred("no_limits");
       safeWarn(deps.logger, "media-worker.write", error, { agentId });
       return countedFailure(agentId, job, "write", cfg);

@@ -38,6 +38,21 @@ if (mode === "write" || mode === "space") {
     out.afterWrite = list();
   }
 }
+if (mode === "handle") {
+  // B1-13: the cheap reads of the handle never create the space (and so import nothing).
+  const handle = internals.mediaSpace;
+  out.beforeSpace = { sealed: handle.sealed(), builtEpoch: handle.builtEpoch(), restartRequired: await handle.restartRequired() };
+  handle.seal("test");
+  out.afterSeal = { sealed: handle.sealed(), builtEpoch: handle.builtEpoch() };
+  let gateCode = null;
+  try { handle.assertWritable("media-embed"); } catch (error) { gateCode = error.code; }
+  out.gateCode = gateCode;
+  const space = await handle.space();
+  out.spaceSealed = space.sealed();
+  out.spaceEpoch = space.builtEpoch();
+  out.restartAfter = await handle.restartRequired();
+  out.handleEpoch = handle.builtEpoch();
+}
 await engine.close();
 out.afterClose = list();
 out.warned = warned.filter(m => /media/i.test(m));
