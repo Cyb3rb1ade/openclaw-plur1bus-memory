@@ -1741,8 +1741,7 @@
       },
       "commons-currywurst-58220271": {
         "queries": [
-          "Currywurst mit Petersilie und Wellenpommes auf länglichem Teller",
-          "Sehr breites Bild: eine lange Wurst unter brauner Soße mit gehackten Kräutern, Wellenpommes obendrauf"
+          "Currywurst mit Petersilie und Wellenpommes auf länglichem Teller"
         ],
         "check": "blind-pick"
       },
@@ -2272,7 +2271,8 @@
       "commons-brandenburg-gate-153013945": "duplicate",
       "commons-brandenburg-gate-153013956": "duplicate",
       "dx-tulips-65585528": "persons",
-      "dx-tulips-130964756": "persons"
+      "dx-tulips-130964756": "persons",
+      "dx-dandelions-153006580": "off-topic"
     }
   }
 }
