@@ -2705,6 +2705,35 @@
           "default": "reviewed",
           "description": "Evidence bar required for unattended Skill Miner auto-apply. \"reviewed\" (default, fail-closed) requires corroborated or trusted direct-chat user evidence only. \"direct-repeated\" (explicit single-owner opt-in) additionally allows at least two independent, non-contradictory, untainted direct 1:1 DM user observed memories; group/channel, non-DM, non-user, legacy, or prompt-injection-like rows remain permanently blocked."
         },
+        "autoApplyMinConfidence": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1,
+          "default": null,
+          "description": "Optional confidence floor for unattended Skill Miner auto-apply (0 to 1; null or unset = off). Applies in addition to the evidence rule (both must pass) and never replaces it: a proposal whose model confidence is below the floor stays pending for owner approval. Owner approval in the dashboard or Telegram ignores it."
+        },
+        "hostSync": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false,
+              "description": "Read the OpenClaw Skill Workshop change feed and list (changes by the curator, review, agents and users, drafts OpenClaw proposes) and show them in the dashboard and in Telegram. Also enables the foreign-draft and restore-and-approve admin actions. Off by default: with it off, PLUR1BUS makes no additional Workshop calls."
+            },
+            "minRefreshSeconds": {
+              "type": "number",
+              "minimum": 30,
+              "maximum": 3600,
+              "default": 300,
+              "description": "Minimum seconds between two Workshop reads per agent (dashboard opens and commands share it). There is no timer."
+            }
+          },
+          "description": "Optional Skill Workshop sync (default off)."
+        },
         "model": {
           "type": "string",
           "description": "Optional feature-local chat model. When absent, uses the effective OpenClaw agent model."

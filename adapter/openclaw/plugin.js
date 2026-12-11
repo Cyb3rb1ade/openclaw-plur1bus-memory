@@ -169,7 +169,10 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
         ? registeredSkillWorkshop
         : (
             typeof api.registerGatewayMethod === "function" && typeof api.registerCli === "function"
-              ? createOpenClawSkillWorkshopClient()
+              // The provenance prefix in a draft's .reason is written only with the Workshop sync on.
+              ? createOpenClawSkillWorkshopClient(pluginConfig.skillMiner?.hostSync?.enabled === true
+                ? { provenancePrefix: "PLUR1BUS skill miner: " }
+                : {})
               : null
           ),
       detectReactions: makeReactionsCapabilityChecker(api),

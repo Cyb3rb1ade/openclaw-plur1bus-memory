@@ -289,6 +289,8 @@ export const DEPLOY_FILES = [
   "lib/command-origin.js",
   "lib/setup/skill-workshop-plugin-runtime.js",
   "lib/setup/skill-workshop-dashboard.js",
+  "lib/setup/skill-workshop-host-actions.js",
+  "lib/setup/skill-workshop-sync.js",
   "lib/feature-cron-specs.js",
   "lib/setup/feature-cron-plan.js",
   "lib/setup/feature-cron-bootstrap.js",

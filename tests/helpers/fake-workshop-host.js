@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { createOpenClawSkillWorkshopClient } from "../../lib/setup/skill-workshop-plugin-runtime.js";
@@ -28,6 +28,11 @@ export function createFakeWorkshopHost({ rootDir, live = {}, archived = {}, extr
     })),
   ]));
   const calls = [];
+  const draftTimes = new Map();
+  /** Change feed rows (any order); `skills.workshop.changes` returns them newest first, at most `limit`. */
+  const feed = [];
+  /** Per-skill `updatedAtMs` the list reports. */
+  const skillUpdatedAt = new Map();
   const extra = { count: extraDrafts };
   let hook = onCall;
   let changeSeq = 0;
@@ -40,7 +45,14 @@ export function createFakeWorkshopHost({ rootDir, live = {}, archived = {}, extr
       .map((entry) => {
         const content = readFileSync(join(draftsRoot, entry.name, "SKILL.md"), "utf8");
         const nameMatch = content.match(/^name:\s*([^\r\n]+)$/m);
-        return { id: entry.name, skillName: nameMatch ? nameMatch[1].trim() : entry.name, summary: "draft", createdAtMs: Date.now() };
+        const reasonFile = join(draftsRoot, entry.name, ".reason");
+        const reason = existsSync(reasonFile) ? readFileSync(reasonFile, "utf8").trim() : "";
+        return {
+          id: entry.name,
+          skillName: nameMatch ? nameMatch[1].trim() : entry.name,
+          summary: reason || "draft",
+          createdAtMs: draftTimes.get(entry.name) ?? Math.trunc(statSync(join(draftsRoot, entry.name, "SKILL.md")).mtimeMs),
+        };
       });
   };
   const virtualDrafts = () => Array.from({ length: extra.count }, (_, index) => ({
@@ -63,7 +75,7 @@ export function createFakeWorkshopHost({ rootDir, live = {}, archived = {}, extr
           agentId: params.agentId,
           mode,
           root: rootDir,
-          skills: [...liveSkills.keys()].map((name) => ({ name, description: "live" })),
+          skills: [...liveSkills.keys()].map((name) => ({ name, description: "live", ...(skillUpdatedAt.has(name) ? { updatedAtMs: skillUpdatedAt.get(name) } : {}) })),
           archived: [...archive.entries()].map(([name, versions]) => ({
             name,
             live: liveSkills.has(name),
@@ -129,8 +141,14 @@ export function createFakeWorkshopHost({ rootDir, live = {}, archived = {}, extr
         liveSkills.set(params.name, version.content);
         return { change: nextChange(params.name, "restore", { versionId: version.id, summary: "restored from archive" }) };
       }
-      case "skills.workshop.changes":
-        return { changes: [] };
+      case "skills.workshop.changes": {
+        const limit = Number.isFinite(params.limit) ? params.limit : 100;
+        const sorted = [...feed]
+          .map((row, index) => ({ row, index }))
+          .sort((a, b) => b.row.createdAtMs - a.row.createdAtMs || b.index - a.index)
+          .map(({ row }) => row);
+        return { changes: sorted.filter((row) => params.beforeMs === undefined || row.createdAtMs < params.beforeMs).slice(0, limit) };
+      }
       default:
         throw new Error(`Unexpected method: ${method}`);
     }
@@ -147,6 +165,9 @@ export function createFakeWorkshopHost({ rootDir, live = {}, archived = {}, extr
     runtime: hostRuntime,
     callGateway,
     extraDrafts: extra,
+    feed,
+    skillUpdatedAt,
+    draftTimes,
     /** Workshop methods in call order; the one-time retired `skills.proposals.*` probe is left out (see `probes`). */
     methods: () => calls.filter((entry) => !entry.method.startsWith("skills.proposals.")).map((entry) => entry.method.replace("skills.workshop.", "")),
     probes: () => calls.filter((entry) => entry.method.startsWith("skills.proposals.")).length,

@@ -43,7 +43,7 @@ import { migrateLegacySharedRows, parseLegacyMigrationArgs } from "../../lib/sha
 import { appendDestructiveOpLog, selectSafeUuids } from "../../lib/sql-safety.js";
 import { withConfigLock } from "../../lib/telegram-commands/feature-toggle.js";
 import { isHumanTurn, isSkillWorkshopAction, mayUseSkillWorkshopAdmin, requiresHumanTurn } from "../../lib/command-origin.js";
-import { activateSkillProposal, buildSkillReviewPayload, findProposalWorkspace, listActiveSkills, rejectSkillProposalWithWorkshop, showProposal } from "../../lib/telegram-commands/skill-commands.js";
+import { activateSkillProposal, buildSkillReviewPayload, findProposalWorkspace, listActiveSkills, rejectSkillProposalWithWorkshop, renderSkillHostStatus, showProposal } from "../../lib/telegram-commands/skill-commands.js";
 import { applyTemperamentToRawConfig, renderTemperamentOverview } from "../../lib/temperament-command.js";
 import { describeError } from "../../lib/log-redact.js";
 
@@ -161,6 +161,7 @@ export function createPlur1busCommandRunner(ctx) {
     sharedMemoryPool,
     skillActivationDeps,
     skillLedgerDirsFor,
+    skillWorkshopSync,
     skillMinerAutoApplyEffective,
     skillMinerCfg,
     skillMinerEnabled,
@@ -402,7 +403,7 @@ export function createPlur1busCommandRunner(ctx) {
       return plur1busHelp("quick", resolveDenialLocale(commandCtx));
     }
     const subKey = sub.toLowerCase();
-    if (actionKey === "skills" && !["review", "list", "show", "approve", "reject", "confirm"].includes(subKey)) {
+    if (actionKey === "skills" && !["review", "list", "show", "approve", "reject", "confirm", "host"].includes(subKey)) {
       const { lang, tone } = resolveDenialLocale(commandCtx);
       return { text: subKey ? t("plur1bus.skills_unknown", { lang, tone, vars: { sub: subKey } }) : t("plur1bus.skills_help", { lang, tone }) };
     }
@@ -970,6 +971,15 @@ export function createPlur1busCommandRunner(ctx) {
           })),
         });
         return { text: result.text };
+      }
+      if (subKey === "host") {
+        // Read only. Without the option there is no host call at all; with it, one throttled round (4 s).
+        if (!skillWorkshopSync?.enabled) return { text: t("plur1bus.skills_host_off", { lang, tone }) };
+        const agentId = commandCtx.agentId || "default";
+        const instance = await skillWorkshopSync.load();
+        if (!instance) return { text: t("plur1bus.skills_host_unavailable", { lang, tone, vars: { reason: "sync_unavailable" } }) };
+        const round = await instance.refresh(agentId, { timeoutMs: 4000, reason: "telegram" });
+        return { text: renderSkillHostStatus(instance.read(agentId), { lang, tone, lastError: round?.error || "" }) };
       }
       if (subKey === "list") {
         return { text: listActiveSkills(workspaceDir, { lang, tone }) };

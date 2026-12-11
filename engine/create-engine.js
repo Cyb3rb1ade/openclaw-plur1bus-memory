@@ -566,6 +566,22 @@ export function createEngine(host, config, testOptions = {}) {
   const skillMinerAutoApplyEvidence = skillMinerCfg.autoApplyEvidence === "direct-repeated"
     ? "direct-repeated"
     : "reviewed";
+  // Optional confidence floor for unattended auto-apply (default off). Anything that is not a
+  // finite number in [0, 1] means off, with a warning, so a typo never loosens or tightens silently.
+  const skillMinerAutoApplyMinConfidence = (() => {
+    const raw = skillMinerCfg.autoApplyMinConfidence;
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0 && raw <= 1) return raw;
+    host.logger.warn(`memory-lancedb-namespaced: skillMiner.autoApplyMinConfidence ignored (expected a number from 0 to 1, got ${typeof raw})`);
+    return null;
+  })();
+  // Optional Skill Workshop sync (default off). The one place the option is read; without it the
+  // sync module is not even imported.
+  const skillMinerHostSyncEnabled = skillMinerCfg.hostSync?.enabled === true;
+  const skillMinerHostSyncMinRefreshMs = (() => {
+    const seconds = skillMinerCfg.hostSync?.minRefreshSeconds;
+    return (Number.isFinite(seconds) && seconds >= 30 && seconds <= 3600 ? seconds : 300) * 1000;
+  })();
   const skillMinerAutoApplyEffective = () => skillMinerAutoApplyMode === "on"
     || (skillMinerAutoApplyMode === "host" && hostSkillWorkshopMode() === "auto");
 
@@ -1962,6 +1978,7 @@ export function createEngine(host, config, testOptions = {}) {
     tone,
     logger: host.logger,
     skillWorkshop: openClawSkillWorkshop,
+    hostSyncEnabled: skillMinerHostSyncEnabled,
     // 7.12.52: Mit welcher Stufe die Belege gehoben werden. Die
     // Workshop-Stufe darf nur nach corroborated; die Aktivierung überspringt
     // dann alles andere, statt an einem illegalen Übergang zu scheitern.
@@ -2011,20 +2028,63 @@ export function createEngine(host, config, testOptions = {}) {
     const proposal = readSkillProposals(ledgerDir).find((entry) => entry.id === proposalId);
     return run({ ledgerDir, memoryCtx, proposal });
   };
-  const collectSkillWorkshopDashboard = () => {
+  const skillAgentEntries = () => {
     const entries = (host.runtime?.config?.current?.() || host.config())?.agents?.entries;
+    return Object.entries(entries && typeof entries === "object" ? entries : {});
+  };
+  // Optional Skill Workshop sync (skillMiner.hostSync.enabled, default off). Without the option this
+  // handle is inert and the sync module is never imported; with it, the module loads on first use.
+  const skillWorkshopSync = (() => {
+    if (!skillMinerHostSyncEnabled) {
+      return { enabled: false, load: async () => null, read: () => null, reconcile: () => null, refreshAll: async () => [] };
+    }
+    let instance = null;
+    let loading = null;
+    const load = () => {
+      loading ??= import("../lib/setup/skill-workshop-sync.js").then((module) => {
+        instance = module.createSkillWorkshopSync({
+          client: openClawSkillWorkshop,
+          resolveLedgerDir: skillLedgerDirForAgent,
+          listAgents: () => skillAgentEntries().map(([agentId]) => agentId).filter((agentId) => skillLedgerDirForAgent(agentId)),
+          enabled: true,
+          minRefreshMs: skillMinerHostSyncMinRefreshMs,
+          logger: host.logger,
+        });
+        return instance;
+      }).catch((error) => {
+        loading = null;
+        host.logger.warn(`memory-lancedb-namespaced: skill workshop sync unavailable (${describeError(error)})`);
+        return null;
+      });
+      return loading;
+    };
+    return {
+      enabled: true,
+      load,
+      read: (agentId) => instance?.read(agentId) ?? null,
+      reconcile: (agentId, proposals) => instance?.reconcile(agentId, proposals) ?? null,
+      refreshAll: async (options) => (await load())?.refreshAll(options) ?? [],
+    };
+  })();
+  const collectSkillWorkshopDashboard = () => {
     const agents = [];
-    for (const [agentId, entry] of Object.entries(entries && typeof entries === "object" ? entries : {})) {
+    for (const [agentId, entry] of skillAgentEntries()) {
       const ledgerDir = skillLedgerDirForAgent(agentId);
       if (!ledgerDir) continue;
-      agents.push({ agentId, workspace: entry?.workspace, ledgerDirs: [ledgerDir] });
+      const hostView = skillWorkshopSync.read(agentId);
+      agents.push({ agentId, workspace: entry?.workspace, ledgerDirs: [ledgerDir], ...(hostView ? { host: hostView } : {}) });
     }
+    const collected = collectSkillWorkshopProposals({
+      agents,
+      ...(skillWorkshopSync.enabled ? { reconcile: (agentId, proposals) => skillWorkshopSync.reconcile(agentId, proposals) } : {}),
+    });
     return {
-      ...collectSkillWorkshopProposals({ agents }),
+      ...collected,
       available: Boolean(openClawSkillWorkshop),
       mode: skillMinerAutoApplyMode,
       hostMode: hostSkillWorkshopMode(),
       autoApply: skillMinerAutoApplyEffective(),
+      ...(skillWorkshopSync.enabled ? { hostSync: { enabled: true } } : {}),
     };
   };
 
@@ -3464,7 +3524,11 @@ export function createEngine(host, config, testOptions = {}) {
     skillLedgerDirsFor,
     skillMinerAutoApplyEffective,
     skillMinerAutoApplyEvidence,
+    skillMinerAutoApplyMinConfidence,
+    skillWorkshopSync,
     skillMinerCfg,
+    skillMinerHostSyncEnabled,
+    skillMinerHostSyncMinRefreshMs,
     skillMinerEnabled,
     skillMinerLlmCfg,
     storeMemoryFromToolParams,
@@ -3842,6 +3906,8 @@ export function createEngine(host, config, testOptions = {}) {
     sessionWorkspaceKeys,
     sharedMemoryPool,
     skillActivationDeps,
+    skillMinerHostSyncEnabled,
+    skillWorkshopSync,
     skillLedgerDirForAgent,
     skillMinerEnabled,
     snapshotNeoMessages,

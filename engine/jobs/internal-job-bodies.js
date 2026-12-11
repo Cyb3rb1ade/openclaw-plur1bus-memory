@@ -127,6 +127,8 @@ export function createInternalJobBodies(ctx) {
     skillLedgerDirsFor,
     skillMinerAutoApplyEffective,
     skillMinerAutoApplyEvidence,
+    skillMinerAutoApplyMinConfidence,
+    skillWorkshopSync,
     skillMinerCfg,
     skillMinerEnabled,
     skillMinerLlmCfg,
@@ -542,6 +544,22 @@ export function createInternalJobBodies(ctx) {
               purpose: LLM_RESULT_CACHE_PURPOSES.SKILL_EXTRACTION,
         };
         const skillRuns = [];
+        // Optional Workshop sync (default off): one forced round before the run, so archived targets and a
+        // full draft queue are known without a host call per cluster. A failure never stops the miner.
+        let hostArchivedNames;
+        let hostDraftCount;
+        if (skillWorkshopSync?.enabled) {
+          try {
+            const sync = await skillWorkshopSync.load();
+            if (sync) {
+              await sync.refresh(internalAgent, { force: true, reason: "before-miner" });
+              hostArchivedNames = sync.hostArchivedNames(internalAgent);
+              hostDraftCount = sync.hostDraftCount(internalAgent);
+            }
+          } catch (error) {
+            host.logger.warn(`plur1bus internal skill-miner[${internalAgent}]: workshop sync failed (${describeError(error)})`);
+          }
+        }
         const skillAclPartitions = buildRemPartitions(memoryCtx);
         if (skillAclPartitions.length === 0) {
           return jobCtx.skip("acl_partition_missing", formatJsonCommandResult({ job: "skill-miner", skipped: true, reason: "acl_partition_missing", partitions: [] }));
@@ -565,12 +583,14 @@ export function createInternalJobBodies(ctx) {
                 workspaceKey: skillAclPartition.workspaceIdentity,
                 skillWorkshop: openClawSkillWorkshop,
                 requireSkillWorkshop: openClawSkillWorkshop !== null,
+                ...(hostArchivedNames ? { hostArchivedNames, hostDraftCount } : {}),
                 // Applying a skill goes through the plugin's operator.admin Workshop
                 // client: a run started by a Gateway client with less than
                 // operator.admin (plur1bus.feature.run, plur1bus.command.run)
                 // still files proposals but applies none.
                 autoApply: openClawSkillWorkshop !== null && skillMinerAutoApplyEffective() && mayUseSkillWorkshopAdmin(commandCtx),
                 autoApplyEvidence: skillMinerAutoApplyEvidence,
+                autoApplyMinConfidence: skillMinerAutoApplyMinConfidence,
                 activateProposal: (proposal) => activateSkillProposal(skillWorkspaceDir, proposal.id, {
                   ...skillActivationDeps(internalAgent, {
                     actor: "plur1bus-skill-miner",
@@ -580,6 +600,7 @@ export function createInternalJobBodies(ctx) {
                   }),
                   autoApply: true,
                   autoApplyEvidence: skillMinerAutoApplyEvidence,
+                  autoApplyMinConfidence: skillMinerAutoApplyMinConfidence,
                 }),
                 llmCfg: withLlmCallContext(
                   skillMinerLlmCfg,

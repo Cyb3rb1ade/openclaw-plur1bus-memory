@@ -192,6 +192,9 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     delete afterSchema.properties.embedding.properties.instance;
     afterSchema.properties.embedding.properties.provider.enum = afterSchema.properties.embedding.properties.provider.enum.filter(value => value !== "local-inference");
     delete afterSchema.properties.embedding.properties.provider.description;
+    // 7.27.0 skill workshop sync and confidence floor: exactly skillMiner.hostSync and skillMiner.autoApplyMinConfidence (both off by default).
+    delete afterSchema.properties.skillMiner.properties.hostSync;
+    delete afterSchema.properties.skillMiner.properties.autoApplyMinConfidence;
     // 7.26.2 also adds recall.decisionFilter.
     delete afterSchema.properties.recall.properties.decisionFilter;
     delete afterSchema.properties.emotion.properties.jev.properties.agents.additionalProperties;
@@ -366,6 +369,12 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     assert.ok(!Object.hasOwn(before.uiHints, "captureGroupSpeakerContext"));
     assert.ok(Object.hasOwn(afterHints, "captureGroupSpeakerContext"));
     delete afterHints.captureGroupSpeakerContext;
+    // 7.27.0: two hints for the new off-by-default skillMiner keys.
+    for (const path of ["skillMiner.hostSync.enabled", "skillMiner.autoApplyMinConfidence"]) {
+      assert.ok(!Object.hasOwn(before.uiHints, path));
+      assert.equal(afterHints[path]?.advanced, true, path);
+      delete afterHints[path];
+    }
     assert.match(afterHints["skillMiner.enabled"]?.help || "", /fail-closed to pending review/);
     afterHints["skillMiner.enabled"] = structuredClone(before.uiHints["skillMiner.enabled"]);
     assert.deepStrictEqual(afterHints, before.uiHints);
