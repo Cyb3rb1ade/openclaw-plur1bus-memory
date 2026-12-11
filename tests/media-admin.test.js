@@ -243,7 +243,7 @@ test("planMediaCommand: closed verbs, options of other verbs refused, instance-s
   assert.deepEqual(planMediaCommand("queue", "clear", {}), { type: "media", request: { operation: "queue", action: "clear" } });
   assert.deepEqual(planMediaCommand("ack", "gpu1", { kind: "embedding" }), { type: "instance", request: { operation: "acknowledge-media-egress", id: "gpu1", kind: "mediaEmbedding" } });
   assert.deepEqual(planMediaCommand("revoke", "gpu1", { kind: "description" }), { type: "instance", request: { operation: "revoke-media-egress", id: "gpu1", kind: "description" } });
-  assert.deepEqual(planMediaCommand("endpoint", "gpu1", { kind: "embedding", profile: "p1", modalities: "image,audio" }).request.value, { profile: "p1", modalities: ["image", "audio"] });
+  assert.deepEqual(planMediaCommand("endpoint", "gpu1", { kind: "embedding", embeddingProfile: "p1", modalities: "image,audio" }).request.value, { profile: "p1", modalities: ["image", "audio"] });
   assert.deepEqual(planMediaCommand("canary", "gpu1", { store: true, modality: "image" }).request, { operation: "store-media-canary", id: "gpu1", modality: "image" });
   assert.deepEqual(planMediaCommand("enable", undefined, { mode: "on", maxFileBytes: "100", shadowEvaluated: true }).request,
     { operation: "enable", mode: "on", limits: { maxFileBytes: 100 }, evaluatedShadow: true });

@@ -3458,7 +3458,7 @@ export function mediaResultDetails(res, t, lang = "en") {
     out.push([t("mediaRe_lost"), `${t("mediaModalityImage")} ${formatNumber(mediaCount(lost.image) ?? 0, lang)}, ${t("mediaModalityAudio")} ${formatNumber(mediaCount(lost.audio) ?? 0, lang)}`]);
     if (mediaCount(res.changedRows) !== null) out.push([t("mediaRe_changed"), formatNumber(res.changedRows, lang)]);
   }
-  if (res.code === "reembed_discarded" || res.code === "reembed_discarded_previous") {
+  if (res.code === "reembed_discarded" || res.code === "reembed_discarded_previous" || res.code === "reembed_discarded_holder") {
     if (mediaCount(res.uniqueRows) !== null) out.push([t("mediaRe_unique"), formatNumber(res.uniqueRows, lang)]);
     if (mediaCount(res.strandedDeleted) !== null) out.push([t("mediaRe_deleted"), formatNumber(res.strandedDeleted, lang)]);
   }
@@ -3857,7 +3857,7 @@ export function renderMediaCard(doc, ctx) {
     const flag = (name) => draft()[`re_${name}`] === true;
     const targets = (Array.isArray(re.targets) ? re.targets : []).filter((id) => typeof id === "string" && MEDIA_PROFILE_ID_RE.test(id));
     const chosen = targets.includes(draft().re_target) ? draft().re_target : targets[0];
-    const reset = () => patch({ re_ackLost: false, re_deleteStranded: false, re_confirmUnique: false, re_listSnapshots: false }, false);
+    const reset = () => patch({ re_ackLost: false, re_deleteStranded: false, re_deleteStrandedHolder: false, re_confirmUnique: false, re_listSnapshots: false }, false);
     const check = (name, labelKey) => el(doc, "label", { className: "pb-checkbox-label" },
       el(doc, "input", { type: "checkbox", checked: flag(name), disabled: busyAny, "data-media-field": `re_${name}`, onChange: (event) => patch({ [`re_${name}`]: event.target.checked === true }, false) }),
       t(labelKey));
@@ -3884,10 +3884,20 @@ export function renderMediaCard(doc, ctx) {
     if (mediaCount(reLatest?.embedFailed?.count)) add("mediaReLblFailed", num(reLatest.embedFailed.count), "failed");
     if (queue) add("mediaReLblQueue", t("mediaReQueueText", { waiting: num(queue.waiting), cap: num(queue.cap), full: num(queue.full) }), "queue");
     const retained = (Array.isArray(register.retained) ? register.retained : []).filter((entry) => entry && typeof entry.role === "string" && MEDIA_CODE_RE.test(entry.role));
-    add("mediaReLblRegister", [t("mediaReEpoch", { epoch: num(register.epoch) }), ...(register.sealed === true ? [t("mediaReSealed")] : []), ...(retained.length
+    add("mediaReLblRegister", [...(register.sealed === true ? [t("mediaReSealed")] : []), ...(retained.length
       ? retained.map((entry) => t("mediaReRetained", { role: mediaKnown(t, `mediaReRole_${entry.role}`, entry.role), rows: num(entry.strandedRows), flags: `${entry.discardPending ? `, ${t("mediaReFlagPending")}` : ""}${entry.discarding ? `, ${t("mediaReFlagDiscarding")}` : ""}` }))
       : [t("mediaReNoRetained")])].join("; "), "register");
-    if (profile && (profile.mismatch === true || profile.activeMissing === true)) add("mediaReLblProfile", t(profile.activeMissing === true ? "mediaReProfileMissing" : "mediaReProfileMismatch"), "profile");
+    if (profile) {
+      // Ids come from the configuration and are shown only when code-shaped (no path, no text).
+      const profileName = (value) => (typeof value === "string" && MEDIA_PROFILE_ID_RE.test(value) ? value : null);
+      const activeProfile = profileName(profile.activeId);
+      const configuredProfile = profileName(profile.configuredId);
+      const bits = [];
+      if (activeProfile || configuredProfile) bits.push(t("mediaReProfileIds", { active: activeProfile ?? "—", configured: configuredProfile ?? "—" }));
+      if (profile.activeMissing === true) bits.push(t("mediaReProfileMissing"));
+      else if (profile.mismatch === true) bits.push(t("mediaReProfileMismatch"));
+      if (bits.length) add("mediaReLblProfile", bits.join("; "), "profile");
+    }
     const history = (Array.isArray(re.history) ? re.history : []).map((entry) => entry?.state).filter((value) => typeof value === "string" && MEDIA_CODE_RE.test(value));
     if (history.length > 1) add("mediaReLblHistory", history.slice(0, -1).map((name) => mediaKnown(t, `mediaReState_${name}`, name)).join(", "), "history");
 
@@ -3978,6 +3988,21 @@ export function renderMediaCard(doc, ctx) {
         if (res?.ok === true) reset();
         return res;
       }, true), { danger: true, key: "reembed-discard-previous", disabled: needsTick })));
+    }
+    if (reCan.discardHolder === true && reId) {
+      // The older generations a counter-migration leaves behind: the same rules as for the old generation (tick, token, dialog).
+      const holder = reLatest?.discardPreview?.holder && typeof reLatest.discardPreview.holder === "object" ? reLatest.discardPreview.holder : {};
+      const holderStranded = holder.stranded && typeof holder.stranded === "object" ? holder.stranded : {};
+      const holderSum = staySum(holderStranded);
+      const holderNeedsTick = holderSum > 0 && !flag("deleteStrandedHolder");
+      const holderBody = t("mediaReDiscardHolderBody", { n: num(holder.count), staying: num(holderSum), list: stateParts(holderStranded).join(", ") || t("mediaRe_none") });
+      afterNodes.push(hint([holderBody, holderNeedsTick ? t("mediaReDiscardPrevNeedsTick") : ""].filter(Boolean).join(" "), { "data-media-re-holder": "true" }));
+      afterNodes.push(check("deleteStrandedHolder", "mediaReChkStranded"), check("listSnapshots", "mediaReChkSnapshots"));
+      afterNodes.push(row(button(t("mediaReBtnDiscardHolder"), () => ask(t("mediaReDiscardHolderTitle"), [holderBody, holderSum > 0 && flag("deleteStrandedHolder") ? t("mediaReDiscardPrevDeletes", { staying: num(holderSum) }) : ""].filter(Boolean).join("\n"), async () => {
+        const res = await admin("reembed-discard-holder", { operation: "reembed", action: "discard", id: reId, scope: "holder", ...(flag("deleteStrandedHolder") ? { deleteStranded: true } : {}), ...(flag("listSnapshots") ? { listSnapshots: true } : {}) }, { tokenFor: "discard-previous" });
+        if (res?.ok === true) reset();
+        return res;
+      }, true), { danger: true, key: "reembed-discard-holder", disabled: holderNeedsTick })));
     }
     return group("reembed", "mediaGroupReembed",
       hint(t("mediaReHint")),

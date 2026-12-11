@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import { createMigrationConfirmation } from "../lib/reembedding/confirmation.js";
-import { DISCARD_TOKEN_TTL_MS, checkDiscardToken, consumeDiscardToken, discardPlanDigest, issueDiscardToken, removeConfirmationFiles } from "../lib/media/reembed-tokens.js";
+import { DISCARD_TOKEN_TTL_MS, checkDiscardToken, consumeDiscardToken, discardBinding, discardPlanDigest, issueDiscardToken, removeConfirmationFiles } from "../lib/media/reembed-tokens.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
 const record = { id: "media-1", planDigest: `sha256:${"a".repeat(64)}` };
@@ -53,3 +53,14 @@ function require_text(path) {
   // the file holds the hash and the digest only
   return JSON.parse(readFileSync(path, "utf8"));
 }
+
+it("a token bound to a scope and generations fails for any other binding and stays usable for its own", () => {
+  const stateRoot = makeTempDir("discard-bound-");
+  const record = { id: "media-1", planDigest: "sha256:abc" };
+  const issued = issueDiscardToken({ stateRoot, record, binding: discardBinding("previous", ["g1"]), now: () => 1_000 });
+  for (const other of [discardBinding("holder", ["g1"]), discardBinding("previous", ["g1", "g2"]), undefined]) {
+    assert.equal(checkDiscardToken({ stateRoot, record, token: issued.token, binding: other, now: () => 2_000 }).code, "invalid_token");
+  }
+  assert.equal(discardBinding("holder", ["b", "a"]), discardBinding("holder", ["a", "b"]), "the order of the generations does not matter");
+  assert.deepEqual(consumeDiscardToken({ stateRoot, record, token: issued.token, binding: discardBinding("previous", ["g1"]), now: () => 2_000 }), { ok: true });
+});

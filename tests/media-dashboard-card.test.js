@@ -560,7 +560,7 @@ test("egress dialogs: host and kind in the title, one confirmation for bytes and
 
 /* ---- 7.27.0 B1-13b: re-embedding group of the card ---------------------------------------------------------------------------------- */
 
-const CAN_NONE = { plan: false, run: false, pause: false, catchup: false, cancel: false, switch: false, switchback: false, rollback: false, discardTarget: false, discardPrevious: false, discardRolledBack: false };
+const CAN_NONE = { plan: false, run: false, pause: false, catchup: false, cancel: false, switch: false, switchback: false, rollback: false, discardTarget: false, discardPrevious: false, discardHolder: false, discardRolledBack: false };
 function reembedStatus({ state = null, can = {}, latest = {}, top = {}, register = {}, targets = ["p-media", "p-new", "bad id/..", "x.y"] } = {}) {
   return {
     configured: true,
@@ -606,9 +606,10 @@ test("re-embedding buttons follow the can flags of the status, one state at a ti
     ready_to_switch: [{ catchup: true, cancel: true, switch: true }, ["reembed-catchup", "reembed-cancel", "reembed-switch"]],
     completed: [{ switchback: true, rollback: true, discardPrevious: true }, ["reembed-switchback", "reembed-rollback", "reembed-discard-previous"]],
     rolled_back: [{ discardRolledBack: true }, ["reembed-discard-rolledback"]],
+    "completed (holder only)": [{ discardHolder: true }, ["reembed-discard-holder"]],
     failed: [{ discardTarget: true }, ["reembed-discard-target"]],
   };
-  const all = ["reembed-plan", "reembed-run", "reembed-pause", "reembed-catchup", "reembed-cancel", "reembed-switch", "reembed-switchback", "reembed-rollback", "reembed-discard-target", "reembed-discard-previous", "reembed-discard-rolledback"];
+  const all = ["reembed-plan", "reembed-run", "reembed-pause", "reembed-catchup", "reembed-cancel", "reembed-switch", "reembed-switchback", "reembed-rollback", "reembed-discard-target", "reembed-discard-previous", "reembed-discard-holder", "reembed-discard-rolledback"];
   for (const [name, [can, shown]] of Object.entries(expectations)) {
     const s = setup({ data: withReembed(reembedStatus({ state: name === "idle" ? null : name, can })) });
     for (const key of all) assert.equal(Boolean(action(s.node, key)), shown.includes(key), `${name}: ${key}`);
@@ -750,6 +751,20 @@ test("discard: target needs no token; the old generation sends deleteStranded on
   await ticked.dialogs[0].onConfirm();
   assert.deepEqual(ticked.calls[0].request, { operation: "reembed", action: "discard", id: SECRET_RUN, scope: "previous", deleteStranded: true, listSnapshots: true });
   everyRequestValid([...failed.calls, ...none.calls, ...ticked.calls]);
+
+  // The older generations a counter-migration leaves behind: the same rules, their own scope and tick.
+  const holderData = withReembed(reembedStatus({ state: "completed", can: { discardHolder: true }, latest: { discardPreview: { stranded: {}, bytes: null, holder: { count: 1, stranded: { blob_missing: 2 } } } } }));
+  const holderPlain = setup({ data: holderData });
+  assert.match(holderPlain.node.querySelector("[data-media-re-holder]").textContent, /1 ältere Generationen.*2 Zeilen.*geht das Verwerfen nur mit dem Haken/);
+  assert.equal(action(holderPlain.node, "reembed-discard-holder").disabled, true, "disabled until the tick while rows stayed behind");
+  const holderTicked = setup({ data: holderData, draft: { re_deleteStrandedHolder: true } });
+  assert.equal(action(holderTicked.node, "reembed-discard-holder").disabled, false);
+  action(holderTicked.node, "reembed-discard-holder").click();
+  assert.match(holderTicked.dialogs[0].body, /Diese 2 Zeilen werden dabei endgültig gelöscht/);
+  await holderTicked.dialogs[0].onConfirm();
+  assert.deepEqual(holderTicked.calls[0].request, { operation: "reembed", action: "discard", id: SECRET_RUN, scope: "holder", deleteStranded: true });
+  assert.deepEqual(holderTicked.calls[0].options, { tokenFor: "discard-previous" });
+  everyRequestValid(holderTicked.calls);
 });
 
 test("discard of a replaced generation: confirmUniqueRows only with the tick; the refused answer names the number", async () => {
@@ -818,10 +833,24 @@ test("the DOM shows numbers and codes only: no run id, no path, no token, no con
   assert.equal(s.node.querySelectorAll("input[type=password]").length, 0);
   assert.match(text, /umgeschaltet/);
   assert.match(text, /alte Generation: 6 Zeilen zurückgeblieben/);
-  assert.match(text, /Stand 3/);
+  assert.doesNotMatch(text, /Stand \d/, "the register epoch is not shown");
   assert.match(text, /4 wartend \(Grenze 200, 1 abgewiesen\)/);
   assert.match(text, /Die Prüfung nach dem Umschalten ist fehlgeschlagen/);
   assert.match(text, /CPU-Messungen/);
+});
+
+test("profile row names the active and the configured profile, with a hint on a mismatch; the register epoch is not shown", () => {
+  const same = setup({ data: withReembed(reembedStatus({ state: "completed" })) });
+  const line = same.node.querySelector('[data-media-re="profile"]').textContent;
+  assert.match(line, /aktiv p-media, konfiguriert p-media/);
+  assert.doesNotMatch(line, /weicht ab|fehlt/);
+  const split = setup({ data: withReembed({ ...reembedStatus({ state: "completed" }), profile: { activeId: "p-new", configuredId: "p-media", mismatch: true, activeMissing: false } }) });
+  assert.match(split.node.querySelector('[data-media-re="profile"]').textContent, /aktiv p-new, konfiguriert p-media; weicht von der Einstellung ab/);
+  const unsafe = setup({ data: withReembed({ ...reembedStatus({ state: "completed" }), profile: { activeId: "/root/x", configuredId: "p-media", mismatch: false, activeMissing: false } }) });
+  const text = unsafe.node.querySelector('[data-media-re="profile"]').textContent;
+  assert.equal(text.includes("/root/x"), false);
+  assert.match(text, /aktiv —, konfiguriert p-media/);
+  assert.doesNotMatch(same.node.querySelector('[data-media-re="register"]').textContent, /Stand/);
 });
 
 test("progress of a running copy: percent, rows, eta; paused and active are shown", () => {

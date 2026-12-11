@@ -54,11 +54,11 @@ const PROFILE_OPTIONS = ["model", "backend", "dimensions", "artifactSha256", "dt
   "passagePrefix", "tokenCap", "mrl", "revision", "canaryMinCosine"];
 const VERB_OPTIONS = {
   status: COMMON, list: COMMON, add: ADD_OPTIONS, remove: [], probe: ["deep"], select: [],
-  install: ["slot", "model", "file", "sha256", "profile", "acceptLicense", "wait", "wheelDir", "acceptDownload", "mmproj"],
+  install: ["slot", "model", "file", "sha256", "embeddingProfile", "acceptLicense", "wait", "wheelDir", "acceptDownload", "mmproj"],
   start: ["slot"], stop: ["slot"], restart: ["slot"], uninstall: ["slot"], "acknowledge-egress": [], "revoke-egress": [],
   "profile-add": PROFILE_OPTIONS, "profile-remove": [], "profile-list": COMMON,
 };
-const ALL_OPTIONS = [...new Set([...COMMON, ...ADD_OPTIONS, ...PROFILE_OPTIONS, "deep", "slot", "file", "sha256", "profile", "acceptLicense", "wait", "wheelDir", "acceptDownload", "mmproj"])];
+const ALL_OPTIONS = [...new Set([...COMMON, ...ADD_OPTIONS, ...PROFILE_OPTIONS, "deep", "slot", "file", "sha256", "acceptLicense", "wait", "wheelDir", "acceptDownload", "mmproj"])];
 
 /** The verbs of `openclaw plur1bus instance`. */
 export const INSTANCE_VERBS = Object.freeze(["status", "list", "add", "remove", "probe", "select", "install", "start", "stop", "restart",
@@ -134,7 +134,7 @@ export function planInstanceCommand(verb, first, second, options = {}) {
       noPositional();
       const slot = slotOf(options.slot);
       const file = options.file !== undefined;
-      if (file !== (options.sha256 !== undefined) || file !== (options.profile !== undefined) || (file && options.model !== undefined)
+      if (file !== (options.sha256 !== undefined) || file !== (options.embeddingProfile !== undefined) || (file && options.model !== undefined)
         || (file && slot !== "embedding")) throw refuse();
       if ((options.wheelDir !== undefined || options.acceptDownload === true) && slot !== "media") throw refuse();
       if (options.mmproj !== undefined && slot !== "vision") throw refuse();
@@ -143,7 +143,7 @@ export function planInstanceCommand(verb, first, second, options = {}) {
         operation: "install", slot,
         ...(options.mmproj !== undefined ? { mmproj: textValue(options.mmproj) } : {}),
         ...(options.acceptDownload === true ? { allowWheelDownload: true } : {}),
-        ...(file ? { file: textValue(options.file), sha256: textValue(options.sha256), profile: textValue(options.profile) }
+        ...(file ? { file: textValue(options.file), sha256: textValue(options.sha256), profile: textValue(options.embeddingProfile) }
           : options.model !== undefined ? { model: textValue(options.model) } : {}),
         ...(options.acceptLicense === true ? { acceptLicense: true } : {}),
       } };
@@ -225,7 +225,7 @@ export function registerInstanceCli(root, {
     .option("--api-key-ref <ref>", "add: name of a host secret that holds the key")
     .option("--timeout-ms <n>", "add: request timeout in milliseconds")
     .option("--max-concurrent <n>", "add: parallel requests")
-    .option("--embedding-profile <id>", "add: embedding profile this endpoint serves")
+    .option("--embedding-profile <id>", "add: embedding profile this endpoint serves; install: embedding profile of the file")
     .option("--embedding-model <name>", "add: model name the server expects for embeddings")
     .option("--model-sha256 <hex>", "add: SHA-256 of the served embedding model (must equal the profile's)")
     .option("--acknowledge-egress", "add: confirm that memory texts may be sent to this host")
@@ -233,7 +233,6 @@ export function registerInstanceCli(root, {
     .option("--slot <slot>", "chat, embedding, media or vision")
     .option("--file <path>", "install: absolute path of a model file")
     .option("--sha256 <hex>", "install: SHA-256 of the file")
-    .option("--profile <id>", "install: embedding profile of the file")
     .option("--accept-license", "install: accept the licence of the model")
     .option("--wait", "install: wait for the download to finish")
     .option("--wheel-dir <path>", "install --slot media: directory with the pinned wheels (stored in local.litert.wheelDir)")

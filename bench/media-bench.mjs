@@ -12,7 +12,12 @@
  *   --media-endpoint URL   Pflicht; Medien gehen nur dorthin. --media-model, --media-api-key-env BENCH_*
  *   --chat-endpoint URL    optional (Transkript, Beschreibung), mit --chat-model, --chat-api-key-env BENCH_*
  *   --rerank-model M       Pflicht fuer text-impact/fused (Cohere, BENCH_COHERE_API_KEY)
- *   --stages a,b           recall,text-impact,fused,wer,describe,video (Vorgabe recall)
+ *   --cohere-cap TOKENS    Pflicht fuer text-impact/fused: Deckel der Cohere-Eingabetokens; Kostenbuch results/media-cohere-ledger.json,
+ *                          Abbruch vor dem Ueberschreiten (Exit 3), Ergebnis bis dahin bleibt erhalten
+ *   --reps N               Wiederholungen (Vorgabe 1); je Wiederholung media-<name>-r<k>.json, Mittel und Spanne in media-<name>.json
+ *   --stages a,b           recall,text-impact,fused,wer,describe,video,latency (Vorgabe recall)
+ *   --latency-samples N    Stichproben je Zeile der Stufe latency (Vorgabe 10)
+ *   --latency-idle-ms LIST Leerlaufzeiten fuer "kalt" in ms, z. B. 5000,30000,120000 (Vorgabe 30000); "warm" folgt direkt auf einen Medienauftrag
  *   --variants telegram,downscale   ffmpeg-Pfade nachstellen (braucht --ffmpeg PFAD)
  *   --query-prefixes JSON  Liste von Anfrage-Praefixen, z. B. '["","task: search result | query: "]'
  *   --relative-gate X --min-score X --max-slots N --rerank-docs N --doc-chars N --top-n N --limit N
@@ -26,12 +31,14 @@ import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createChatMediaClient, createCohereRerank, createMediaClient, redactError } from "./lib/media-endpoint.mjs";
-import { corpusItems, downloadCorpus, loadManifest, readItemFile, resolveBelow, resolveCollections } from "./lib/media-corpus.mjs";
+import { corpusItems, countNeedsCuration, downloadCorpus, loadManifest, manifestGaps, readItemFile, resolveBelow, resolveCollections } from "./lib/media-corpus.mjs";
 import { createMediaStore } from "./lib/media-index.mjs";
+import { EXIT_COHERE_CAP, LEDGER_FILE, MediaCohereLedger, withCohereLedger } from "./lib/media-ledger.mjs";
+import { renderRepsReport, summarizeReps } from "./lib/media-reps.mjs";
 import { ALL_STAGES, renderReport, runMeasurement } from "./lib/media-run.mjs";
 
 const HERE = process.env.BENCH_HOME || dirname(fileURLToPath(import.meta.url));
-const FLAGS_WITH_VALUE = new Set(["name", "media-endpoint", "media-model", "media-api-key-env", "chat-endpoint", "chat-model", "chat-api-key-env", "rerank-model", "stages", "variants", "query-prefixes", "relative-gate", "min-score", "max-slots", "rerank-docs", "doc-chars", "top-n", "limit", "ffmpeg", "manifest", "data-dir", "db-dir", "results-dir"]);
+const FLAGS_WITH_VALUE = new Set(["name", "media-endpoint", "media-model", "media-api-key-env", "chat-endpoint", "chat-model", "chat-api-key-env", "rerank-model", "stages", "variants", "query-prefixes", "relative-gate", "min-score", "max-slots", "rerank-docs", "doc-chars", "top-n", "limit", "cohere-cap", "reps", "latency-samples", "latency-idle-ms", "ffmpeg", "manifest", "data-dir", "db-dir", "results-dir"]);
 
 /**
  * Kommandozeile lesen.
@@ -76,7 +83,23 @@ export function buildRunOptions(flags) {
     if (n !== undefined) opts[key] = n;
   }
   if (opts.variants.some((v) => !["telegram", "downscale"].includes(v))) throw new Error("--variants kennt telegram und downscale");
-  if ((stages.includes("text-impact") || stages.includes("fused")) && typeof flags["rerank-model"] !== "string") throw new Error("--rerank-model ist fuer text-impact und fused Pflicht (ausdruecklich benennen).");
+  const paid = stages.includes("text-impact") || stages.includes("fused");
+  if (paid && typeof flags["rerank-model"] !== "string") throw new Error("--rerank-model ist fuer text-impact und fused Pflicht (ausdruecklich benennen).");
+  if (paid) {
+    const cap = num(flags["cohere-cap"], "cohere-cap");
+    if (cap === undefined || !(cap > 0)) throw new Error("--cohere-cap <Tokens> ist fuer text-impact und fused Pflicht (Deckel fuer die bezahlten Cohere-Aufrufe, Eingabe-Tokens).");
+    opts.cohereCap = Math.floor(cap);
+  } else if (flags["cohere-cap"] !== undefined) opts.cohereCap = Math.floor(num(flags["cohere-cap"], "cohere-cap"));
+  const reps = num(flags.reps, "reps");
+  if (reps !== undefined && !(Number.isInteger(reps) && reps >= 1 && reps <= 50)) throw new Error("--reps erwartet eine ganze Zahl von 1 bis 50");
+  opts.reps = reps ?? 1;
+  const samples = num(flags["latency-samples"], "latency-samples");
+  if (samples !== undefined) { if (!(Number.isInteger(samples) && samples >= 1 && samples <= 500)) throw new Error("--latency-samples erwartet eine ganze Zahl von 1 bis 500"); opts.latencySamples = samples; }
+  if (typeof flags["latency-idle-ms"] === "string") {
+    const gaps = flags["latency-idle-ms"].split(",").map((x) => Number(x.trim()));
+    if (!gaps.length || !gaps.every((g) => Number.isFinite(g) && g >= 0 && g <= 3_600_000)) throw new Error("--latency-idle-ms erwartet eine Liste von Millisekunden (0 bis 3600000), z. B. 5000,30000,120000");
+    opts.latencyIdleMs = gaps;
+  }
   return opts;
 }
 
@@ -104,17 +127,24 @@ export function makeFfmpegRunner(binary) {
   });
 }
 
+/** resolved.json im Datenverzeichnis, falls vorhanden. */
+function readResolved(dataDir) {
+  const path = join(dataDir, "resolved.json");
+  if (!existsSync(path)) return null;
+  try { return JSON.parse(readFileSync(path, "utf8")); } catch { return null; }
+}
+
 async function loadBenchEnv() {
   const common = await import("./lib/common.mjs");
   common.loadEnv(join(common.BENCH, ".env.bench"), { optional: true });
 }
 
-async function openaiTextEmbed() {
+async function openaiTextEmbed(fetchImpl = globalThis.fetch) {
   if (!process.env.BENCH_OPENAI_API_KEY) throw new Error("BENCH_OPENAI_API_KEY fehlt.");
   return async (texts) => {
     const out = [];
     for (let i = 0; i < texts.length; i += 64) {
-      const res = await fetch("https://api.openai.com/v1/embeddings", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${process.env.BENCH_OPENAI_API_KEY}` }, body: JSON.stringify({ model: "text-embedding-3-large", input: texts.slice(i, i + 64) }) });
+      const res = await fetchImpl("https://api.openai.com/v1/embeddings", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${process.env.BENCH_OPENAI_API_KEY}` }, body: JSON.stringify({ model: "text-embedding-3-large", input: texts.slice(i, i + 64) }) });
       if (!res.ok) throw new Error(`OpenAI HTTP ${res.status}`);
       out.push(...(await res.json()).data.map((d) => d.embedding));
     }
@@ -137,6 +167,12 @@ export async function main(argv, io = {}) {
   if (command === "validate") {
     const m = loadManifest(manifestPath);
     log(`Manifest gueltig: ${m.items?.length ?? 0} Eintraege, ${m.collections?.length ?? 0} Sammlungen.`);
+    const resolved = readResolved(dataDir);
+    for (const line of manifestGaps(m, resolved?.items ?? []).lines) log(line);
+    if (resolved) {
+      const c = countNeedsCuration(resolved.items);
+      log(`Gold-Pflege (aufgeloeste Eintraege): needs-curation ${c.total}, davon nicht deutsch ${c.language} ${JSON.stringify(c.byLanguage)}, ohne Beschreibung ${c.noDescription}; Sprache unklar (bleibt Gold, ungeprueft) ${c.unknownLanguage}`);
+    } else log("Gold-Pflege: noch nichts aufgeloest (fetch --yes-download), needs-curation unbekannt");
     return 0;
   }
   if (command === "fetch") {
@@ -145,6 +181,7 @@ export async function main(argv, io = {}) {
       log("Trockenlauf: nichts geladen. Mit --yes-download laedt das Werkzeug die Quellen aus dem Manifest nach " + dataDir);
       for (const c of manifest.collections ?? []) log(`  Sammlung ${c.id}: ${c.count} x ${c.modality} (${c.license ?? "Lizenz je Datei"})`);
       for (const i of manifest.items ?? []) log(`  ${i.id}: ${i.source.url}`);
+      for (const line of manifestGaps(manifest, readResolved(dataDir)?.items ?? []).lines) log(line);
       return 0;
     }
     const fetchImpl = io.fetch ?? globalThis.fetch;
@@ -154,13 +191,16 @@ export async function main(argv, io = {}) {
     const res = await downloadCorpus([...(manifest.items ?? []), ...resolved], { dataDir, fetch: fetchImpl, log });
     log(`geladen ${res.downloaded}, vorhanden ${res.reused}, Fehler ${res.failed.length}; uebersprungene Dateien (Lizenz): ${JSON.stringify(skipped)}`);
     for (const f of res.failed) log(`  Fehler ${f.id}: ${f.error}`);
+    const cur = countNeedsCuration(resolved);
+    log(`Gold-Pflege: needs-curation ${cur.total}, davon nicht deutsch ${cur.language} ${JSON.stringify(cur.byLanguage)}, ohne Beschreibung ${cur.noDescription}; Sprache unklar (bleibt Gold, ungeprueft) ${cur.unknownLanguage}; diese Eintraege dienen nicht als Gold-Anfrage.`);
+    for (const line of manifestGaps(manifest, resolved).lines) log(line);
     return res.failed.length ? 1 : 0;
   }
   if (command === "report") {
     const file = positional[0];
     if (!file) throw new Error("report braucht die Ergebnisdatei");
     const data = JSON.parse(readFileSync(file, "utf8"));
-    log(renderReport(data.result, data.meta));
+    log(renderReport(data.result, data.meta) + (data.reps ? `\n${renderRepsReport(data.reps)}` : ""));
     return 0;
   }
   if (command === "run") {
@@ -176,16 +216,42 @@ export async function main(argv, io = {}) {
     const media = createMediaClient({ endpoint: flags["media-endpoint"], model: flags["media-model"], apiKeyEnv: flags["media-api-key-env"], fetch: io.fetch });
     const chat = typeof flags["chat-endpoint"] === "string" ? createChatMediaClient({ endpoint: flags["chat-endpoint"], model: flags["chat-model"], apiKeyEnv: flags["chat-api-key-env"], fetch: io.fetch }) : null;
     const needsRerank = opts.stages.includes("text-impact") || opts.stages.includes("fused");
-    const rerank = needsRerank ? createCohereRerank({ model: flags["rerank-model"], fetch: io.fetch }).rerank : null;
-    const textEmbed = needsRerank ? await openaiTextEmbed() : null;
-    const ffmpeg = typeof flags.ffmpeg === "string" ? makeFfmpegRunner(flags.ffmpeg) : null;
-    const result = await runMeasurement({ items, readBytes: (i) => readItemFile(dataDir, lock, i), media, chat, rerank, textEmbed, ffmpeg, store: createMediaStore(dbDir), log }, opts);
-    const meta = { name, rerankModel: flags["rerank-model"] ?? null, mediaModel: flags["media-model"] ?? null, options: opts, items: items.length };
-    mkdirSync(resultsDir, { recursive: true });
-    writeFileSync(join(resultsDir, `media-${name}.json`), `${JSON.stringify({ meta, result }, null, 2)}\n`);
-    writeFileSync(join(resultsDir, `media-${name}.md`), renderReport(result, meta));
-    log(`Ergebnis: ${join(resultsDir, `media-${name}.json`)}`);
-    return 0;
+    // Schluessel und Texteinbettung zuerst pruefen: schlaegt das fehl, ist noch kein Kostenbuch gesperrt.
+    const rerankRaw = needsRerank ? createCohereRerank({ model: flags["rerank-model"], fetch: io.fetch }).rerank : null;
+    const textEmbed = needsRerank ? await openaiTextEmbed(io.fetch) : null;
+    const ledger = needsRerank ? new MediaCohereLedger({ path: join(resultsDir, LEDGER_FILE), cap: opts.cohereCap, tag: name }).open() : null;
+    const rerank = ledger ? withCohereLedger(rerankRaw, ledger) : null;
+    try {
+      const ffmpeg = typeof flags.ffmpeg === "string" ? makeFfmpegRunner(flags.ffmpeg) : null;
+      const results = [];
+      let capReached = false;
+      for (let k = 1; k <= opts.reps; k++) {
+        if (opts.reps > 1) log(`Wiederholung ${k} von ${opts.reps}`);
+        const store = createMediaStore(opts.reps > 1 ? join(dbDir, `r${k}`) : dbDir);
+        const one = await runMeasurement({ items, readBytes: (i) => readItemFile(dataDir, lock, i), media, chat, rerank, textEmbed, ffmpeg, store, sleep: io.sleep, log }, opts);
+        results.push(one);
+        if (opts.reps > 1) {
+          mkdirSync(resultsDir, { recursive: true });
+          writeFileSync(join(resultsDir, `media-${name}-r${k}.json`), `${JSON.stringify({ meta: { name, rep: k, reps: opts.reps }, result: one }, null, 2)}\n`);
+          // je Frage eine Zeile (id, category, correct) fuer bench/report-reps.mjs: `node report-reps.mjs media-<name>-impact-plain media-<name>-impact-arm`
+          for (const [arm, field] of [["plain", "plain"], ["arm", "withArm"]]) {
+            if (one.impactRows) writeFileSync(join(resultsDir, `media-${name}-impact-${arm}-r${k}.jsonl`), one.impactRows.map((r) => JSON.stringify({ id: r.id, category: r.category, correct: r[field] })).join("\n") + "\n");
+          }
+        }
+        if (one.cohereCapReached) { capReached = true; log(`Cohere-Deckel erreicht in Wiederholung ${k}; weitere Wiederholungen entfallen.`); break; }
+      }
+      const result = results[0];
+      const meta = { name, rerankModel: flags["rerank-model"] ?? null, mediaModel: flags["media-model"] ?? null, options: opts, items: items.length, cohereLedger: ledger ? ledger.summary() : null, cohereCapReached: capReached };
+      const repsSummary = opts.reps > 1 ? summarizeReps(results) : null;
+      mkdirSync(resultsDir, { recursive: true });
+      writeFileSync(join(resultsDir, `media-${name}.json`), `${JSON.stringify({ meta, result, ...(repsSummary ? { reps: repsSummary } : {}) }, null, 2)}\n`);
+      writeFileSync(join(resultsDir, `media-${name}.md`), renderReport(result, meta) + (repsSummary ? `\n${renderRepsReport(repsSummary)}` : ""));
+      log(`Ergebnis: ${join(resultsDir, `media-${name}.json`)}`);
+      return capReached ? EXIT_COHERE_CAP : 0;
+    } finally {
+      ledger?.close();
+    }
+
   }
   log("Befehle: validate | fetch [--yes-download] | run --media-endpoint URL | report DATEI");
   return command ? 2 : 0;

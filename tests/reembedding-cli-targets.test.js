@@ -189,6 +189,6 @@ describe("reembedding CLI and gateway: targets, estimate, job control", () => {
     assert.equal(formatReembeddingProgress(null), "no running copy job");
     assert.match(formatReembeddingProgress({ phase: "delta", pass: 2, percent: 50.4, rowsPerSec: 12.34, paused: true }), /phase delta, pass 2, 50%, 12.3 rows\/s, paused/);
     assert.equal(namedTargetFromCliOptions({}), null);
-    assert.deepStrictEqual(namedTargetFromCliOptions({ profile: "p", wait: true }), { profile: "p" });
+    assert.deepStrictEqual(namedTargetFromCliOptions({ targetProfile: "p", wait: true }), { profile: "p" });
   });
 });

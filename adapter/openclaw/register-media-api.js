@@ -54,14 +54,14 @@ function reembedFieldsOk(raw) {
   switch (action) {
     case "report": return !has("id") && only();
     case "plan": return text(raw.profile, 128) && !has("id") && only("profile");
-    case "token": return id() && (raw.for === "run" || raw.for === "discard-previous") && only("for");
+    case "token": return id() && (raw.for === "run" || raw.for === "discard-previous") && (raw.scope === undefined || (raw.for === "discard-previous" && ["previous", "holder", "rolledBack"].includes(raw.scope))) && only("for", "scope");
     case "run": case "catchup": case "switch": return id() && text(raw.token, 1024) && only("token");
     case "pause": case "cancel": case "rollback": case "switchbackPreview": return id() && only();
     case "switchback": return id() && bool("acknowledgeLostWrites") && only("acknowledgeLostWrites");
     case "discard":
-      return id() && (raw.scope === undefined || ["target", "previous", "rolledBack"].includes(raw.scope)) && (raw.token === undefined || text(raw.token, 1024))
-        && bool("deleteStranded") && bool("confirmUniqueRows") && bool("listSnapshots") && (raw.deleteStranded === undefined || raw.scope === "previous")
-        && (raw.confirmUniqueRows === undefined || raw.scope !== "previous") && only("scope", "token", "deleteStranded", "confirmUniqueRows", "listSnapshots");
+      return id() && (raw.scope === undefined || ["target", "previous", "holder", "rolledBack"].includes(raw.scope)) && (raw.token === undefined || text(raw.token, 1024))
+        && bool("deleteStranded") && bool("confirmUniqueRows") && bool("listSnapshots") && (raw.deleteStranded === undefined || raw.scope === "previous" || raw.scope === "holder")
+        && (raw.confirmUniqueRows === undefined || (raw.scope !== "previous" && raw.scope !== "holder")) && only("scope", "token", "deleteStranded", "confirmUniqueRows", "listSnapshots");
     case "cleanup": return !has("id") && (raw.graceDays === undefined || (Number.isSafeInteger(raw.graceDays) && raw.graceDays >= 0 && raw.graceDays <= 3650)) && bool("apply") && only("graceDays", "apply");
     default: return (!has("id") || id()) && only();
   }
@@ -200,9 +200,9 @@ const VERB_OPTIONS = {
   status: ["json"], queue: ["agent", "json"], retry: ["agent"], detect: [], canary: ["modality", "store"], bench: [],
   enable: ["agent", "mode", "modality", "chatKind", "shadowEvaluated", ...Object.keys(LIMIT_OPTIONS)],
   disable: ["agent", "modality", "chatKind"], describe: ["maxPerHour"], ffmpeg: ["path"], ack: ["kind"], revoke: ["kind"],
-  endpoint: ["kind", "profile", "model", "modalities", "remove"], purge: ["agent", "olderThan"],
+  endpoint: ["kind", "embeddingProfile", "model", "modalities", "remove"], purge: ["agent", "olderThan"],
   delete: ["agent", "withText", "listSnapshots"],
-  reembed: ["profile", "id", "token", "for", "scope", "acknowledgeLostWrites", "deleteStranded", "confirmUniqueRows", "listSnapshots", "graceDays", "apply", "preview"],
+  reembed: ["targetProfile", "id", "token", "for", "scope", "acknowledgeLostWrites", "deleteStranded", "confirmUniqueRows", "listSnapshots", "graceDays", "apply", "preview"],
 };
 /** The actions the command line offers (`switchbackPreview` is `switchback --preview`). */
 const CLI_REEMBED_ACTIONS = REEMBED_ACTIONS.filter((name) => name !== "switchbackPreview");
@@ -236,14 +236,14 @@ export function planMediaCommand(verb, first, options = {}) {
       // `media reembed [report|plan|token|run|pause|catchup|cancel|status|switch|switchback|rollback|discard|cleanup]`: without an action the read-only report.
       if (first !== undefined && !CLI_REEMBED_ACTIONS.includes(first)) throw refuse();
       const action = first === "switchback" && options.preview === true ? "switchbackPreview" : first;
-      const request = { operation: "reembed", ...(action ? { action } : {}), ...(options.profile ? { profile: word(options.profile) } : {}),
+      const request = { operation: "reembed", ...(action ? { action } : {}), ...(options.targetProfile ? { profile: word(options.targetProfile) } : {}),
         ...(options.id ? { id: word(options.id) } : {}), ...(options.token ? { token: word(options.token) } : {}),
         ...(options.for ? { for: word(options.for) } : {}), ...(options.scope ? { scope: word(options.scope) } : {}),
         ...(options.acknowledgeLostWrites === true ? { acknowledgeLostWrites: true } : {}), ...(options.deleteStranded === true ? { deleteStranded: true } : {}),
         ...(options.confirmUniqueRows === true ? { confirmUniqueRows: true } : {}), ...(options.listSnapshots === true ? { listSnapshots: true } : {}),
         ...(options.graceDays !== undefined ? { graceDays: whole(options.graceDays) } : {}), ...(options.apply === true ? { apply: true } : {}) };
       // The token of a switch, a catch-up and an irreversible discard is read hidden from stdin by the command, never taken from argv (`run` keeps `--token`).
-      const hidden = request.token === undefined && (["run", "catchup", "switch"].includes(action) || (action === "discard" && ["previous", "rolledBack"].includes(request.scope)));
+      const hidden = request.token === undefined && (["run", "catchup", "switch"].includes(action) || (action === "discard" && ["previous", "holder", "rolledBack"].includes(request.scope)));
       // A placeholder keeps the request valid; the command replaces it with the hidden input before it sends.
       if (hidden) request.token = "pending";
       validateMediaRequest(request);
@@ -281,7 +281,7 @@ export function planMediaCommand(verb, first, options = {}) {
       if (!kind) throw refuse();
       if (options.remove === true) return { type: "instance", request: { operation: "set-endpoint-media", id: word(first), kind, value: null } };
       const value = kind === "mediaEmbedding"
-        ? { profile: word(options.profile), ...(options.model ? { model: word(options.model) } : {}),
+        ? { profile: word(options.embeddingProfile), ...(options.model ? { model: word(options.model) } : {}),
           ...(options.modalities ? { modalities: word(options.modalities).split(",") } : {}) }
         : { ...(options.model ? { model: word(options.model) } : {}) };
       return { type: "instance", request: { operation: "set-endpoint-media", id: word(first), kind, value } };
@@ -336,14 +336,16 @@ export function registerMediaCli(root, {
     .option("--max-per-hour <n>", "describe on: image descriptions per hour")
     .option("--path <path>", "ffmpeg: absolute path of the binary")
     .option("--kind <kind>", "ack, revoke, endpoint: embedding or description")
-    .option("--profile <id>", "endpoint: embedding profile with a media block; reembed plan: target profile")
+    // Never `--profile`: the host reads that option globally (profile directory) before the plugin sees it.
+    .option("--embedding-profile <id>", "endpoint: embedding profile with a media block")
+    .option("--target-profile <id>", "reembed plan: target profile")
     .option("--id <id>", "reembed run, pause, status: migration id")
     .option("--token <token>", "reembed run: confirmation token of the plan (the other token actions read it hidden from stdin)")
-    .option("--for <purpose>", "reembed token: run or discard-previous")
-    .option("--scope <scope>", "reembed discard: target, previous or rolledBack")
+    .option("--for <purpose>", "reembed token: run or discard-previous (with --scope previous, holder or rolledBack: the token only works for that discard)")
+    .option("--scope <scope>", "reembed discard: target, previous, holder or rolledBack")
     .option("--acknowledge-lost-writes", "reembed switchback: accept that rows only the newer generation holds stay behind")
     .option("--preview", "reembed switchback: only count what would stay behind")
-    .option("--delete-stranded", "reembed discard --scope previous: delete the rows that stayed behind (archive first)")
+    .option("--delete-stranded", "reembed discard --scope previous or holder: delete the rows that stayed behind (archive first)")
     .option("--confirm-unique-rows", "reembed discard --scope rolledBack: archive and drop the rows only that generation holds")
     .option("--grace-days <n>", "reembed cleanup: age of a cancelled or failed target")
     .option("--apply", "reembed cleanup: remove (default: dry run)")

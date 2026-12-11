@@ -47,6 +47,16 @@ describe("media re-embedding status", () => {
     assert.equal(typeof preview.bytes, "number");
   });
 
+  it("the profile block carries the code-shaped ids of the worker and drops anything else", () => {
+    const empty = makeTempDir("media-status-profile-");
+    const ok = readReembedStatus({ baseDbPath: empty, profile: { activeId: "gemma-new", configuredId: "gemma.old_1", mismatch: true, activeMissing: false } }).profile;
+    assert.deepEqual(ok, { activeId: "gemma-new", configuredId: "gemma.old_1", mismatch: true, activeMissing: false });
+    const bad = readReembedStatus({ baseDbPath: empty, profile: { activeId: "/root/secret/model", configuredId: "has space", mismatch: false, activeMissing: false } }).profile;
+    assert.equal(bad.activeId, null);
+    assert.equal(bad.configuredId, null);
+    assert.deepEqual(readReembedStatus({ baseDbPath: empty }).profile, { activeId: null, configuredId: null, mismatch: false, activeMissing: false });
+  });
+
   it("T-V1/T-V3: creates no directory and no file, with a base path that does not exist and with one that holds nothing", () => {
     const ghost = join(makeTempDir("media-status-"), "not-created");
     const status = readReembedStatus({ baseDbPath: ghost, targets: ["media-new"] });
@@ -113,7 +123,7 @@ describe("media re-embedding status", () => {
     await env.runtime.switchback({ id: planned.id, acknowledgeLostWrites: true });
     await env.restart();
     can = read(env).latest.can;
-    assert.deepEqual([can.discardRolledBack, can.switchback, can.discardPrevious], [true, false, false]);
+    assert.deepEqual([can.discardRolledBack, can.switchback, can.discardPrevious, can.discardHolder], [true, false, false, false]);
     const second = await env.ready("media-new");
     await env.runtime.cancel({ id: second.id });
     can = read(env).latest.can;

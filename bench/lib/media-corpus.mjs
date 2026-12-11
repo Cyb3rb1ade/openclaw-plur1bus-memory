@@ -8,7 +8,8 @@
  */
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { keywordQuery } from "./media-metrics.mjs";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 
 /** Zugelassene Lizenzen (SPDX-artig, Gross/Klein egal beim Vergleich ueber `normalizeLicense`). */
 export const LICENSE_ALLOW = Object.freeze(["CC0-1.0", "CC-BY-4.0", "CC-BY-3.0", "CC-BY-SA-4.0", "CC-BY-SA-3.0", "PUBLIC-DOMAIN"]);
@@ -98,7 +99,64 @@ export function validateManifest(manifest) {
     if (col?.kind === "commons-category" && !/^Category:/.test(col.category ?? "")) problems.push(`${where}: category muss mit Category: beginnen`);
     if (col?.kind === "commons-category" && !["title-word", "description"].includes(col.goldFrom)) problems.push(`${where}: goldFrom title-word oder description`);
   }
+  if (m.distractorCollections !== undefined) {
+    const colIds = new Set((Array.isArray(m.collections) ? m.collections : []).map((c) => c?.id));
+    if (!Array.isArray(m.distractorCollections) || !m.distractorCollections.every((id) => typeof id === "string")) problems.push("distractorCollections muss eine Liste von Sammlungs-Ids sein");
+    else for (const id of m.distractorCollections) if (!colIds.has(id)) problems.push(`distractorCollections: Sammlung ${id} gibt es nicht`);
+  }
+  if (m.noiseCorpus !== undefined && m.noiseCorpus !== null) {
+    const p = m.noiseCorpus?.path;
+    if (typeof p !== "string" || !p || isAbsolute(p) || p.split(/[\\/]/).includes("..")) problems.push("noiseCorpus.path muss ein relativer Pfad ohne .. sein (unterhalb des Datenverzeichnisses)");
+  }
   return problems;
+}
+
+/**
+ * Luecken des Manifests gegen `targets` (Spec 13.2): Ablenker, Rauschkorpus und Mengen je Art. Luecken sind Hinweise, keine
+ * Fehler; das Manifest bleibt gueltig. Sammlungen zaehlen mit ihrem `count`, aufgeloeste Eintraege (`resolved`) ersetzen sie.
+ * @param {object} manifest
+ * @param {object[]} [resolved] aufgeloeste Eintraege aus resolved.json, falls vorhanden
+ * @returns {{lines: string[], have: Record<string, number>, missing: Record<string, number>, noiseCorpus: string|null, unresolvedCollections: number}}
+ */
+export function manifestGaps(manifest, resolved = []) {
+  const targets = manifest?.targets ?? {};
+  const have = { audio: 0, words: 0, images: 0, queries: 0, distractors: 0 };
+  const resolvedCols = new Set(resolved.map((i) => i?.source?.collection).filter(Boolean));
+  const distractorCols = new Set(manifest?.distractorCollections ?? []);
+  let unresolved = 0;
+  const add = (modality, group, n, distractor) => {
+    if (distractor) have.distractors += n;
+    else if (modality === "audio" && group === "word") have.words += n;
+    else if (modality === "audio") have.audio += n;
+    else if (modality === "image") have.images += n;
+  };
+  for (const i of [...(manifest?.items ?? []), ...resolved]) {
+    // Ablenker zaehlen nur, wenn sie wirklich als solche gelten; Eintraege mit fehlendem Gold (needs-curation) fuellen die Luecke nicht.
+    const curation = i.goldState === "needs-curation";
+    if (!curation) add(i.modality, i.group, 1, i.distractor === true);
+    else if (i.modality === "image") add("image", i.group, 1, false);
+    if (!i.distractor) {
+      // wie queriesFor im Messlauf: kuratierte Anfragen, sonst eine Stichwort-Anfrage aus dem Transkript
+      if (Array.isArray(i.gold?.queries) && i.gold.queries.length) have.queries += i.gold.queries.length;
+      else if (i.gold?.transcript && keywordQuery(i.gold.transcript)) have.queries += 1;
+    }
+  }
+  for (const c of manifest?.collections ?? []) if (!resolvedCols.has(c.id)) { add(c.modality, c.group, c.count ?? 0, distractorCols.has(c.id)); unresolved++; }
+  const missing = {};
+  const lines = [];
+  for (const [key, want] of Object.entries(targets)) {
+    if (!Number.isFinite(want)) continue;
+    const got = have[key] ?? 0;
+    if (key === "queries" && unresolved > 0) {
+      if (got < want) lines.push(`Anfragen: ${got} von ${want} bekannt; ${unresolved} Sammlung(en) noch nicht aufgeloest, die Zahl steht erst nach fetch fest`);
+      continue;
+    }
+    if (got < want) { missing[key] = want - got; lines.push(`Luecke ${key}: ${got} von ${want} (fehlen ${want - got})`); }
+  }
+  const noise = manifest?.noiseCorpus?.path ?? null;
+  if (!noise) lines.push("Luecke Rauschkorpus: noiseCorpus.path nicht gesetzt (Text-Recall im Rauschen, Spec 13.4, nicht messbar)");
+  if (!(manifest?.distractorCollections ?? []).length && !(manifest?.items ?? []).some((i) => i.distractor)) lines.push("Luecke Ablenker-Sammlungen: distractorCollections ist leer");
+  return { lines, have, missing, noiseCorpus: noise, unresolvedCollections: unresolved };
 }
 
 /**
@@ -140,6 +198,55 @@ function stripHtml(html) {
   return String(html ?? "").replace(/<[^>]*>/g, " ").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#0?39;/g, "'").replace(/&nbsp;/g, " ").replace(/\s+/g, " ").trim();
 }
 
+const STOPWORDS = {
+  de: ["der", "die", "das", "und", "ist", "ein", "eine", "einer", "einem", "einen", "im", "mit", "von", "zu", "den", "dem", "des", "auf", "nicht", "sich", "auch", "als", "bei", "nach", "aus", "für", "über", "vor", "zum", "zur", "wird", "wurde", "sind", "war", "dieser", "diese", "am", "an", "um", "oder", "hier", "ansicht", "blick", "gebäude", "straße"],
+  en: ["the", "of", "and", "is", "to", "a", "with", "from", "by", "on", "for", "at", "was", "view", "this", "that", "are", "as", "its", "near", "photo", "picture", "building", "street", "city", "church", "river", "mountain"],
+  fr: ["le", "la", "les", "des", "du", "un", "une", "et", "est", "dans", "avec", "sur", "pour", "par", "au", "aux", "vue", "rue", "église", "château", "pont"],
+  es: ["el", "los", "las", "una", "y", "en", "con", "del", "por", "para", "vista", "calle", "iglesia"],
+  it: ["il", "gli", "lo", "una", "è", "nel", "della", "dei", "delle", "con", "per", "vista", "chiesa", "ponte"],
+  nl: ["het", "een", "van", "en", "op", "met", "voor", "aan", "uit", "bij", "gezicht", "kerk", "brug"],
+};
+
+/**
+ * Sprache einer Commons-Beschreibung grob schaetzen (Stoppwort-Zaehlung, kein Sprachmodell).
+ * `de` heisst: deutsche Stoppwoerter ueberwiegen oder es fehlen fremde Hinweise bei deutschen Merkmalen (Umlaut, ß).
+ * `other` nur bei klarem Befund: mindestens zwei Stoppwoerter einer anderen Sprache und mehr als die deutschen.
+ * `unknown` bei kurzen oder neutralen Texten (Eigennamen); dort wird nichts geraten und nichts verworfen.
+ * @param {string} text
+ * @returns {{lang: "de"|"other"|"unknown", detected: string|null, scores: Record<string, number>}}
+ */
+export function detectGoldLanguage(text) {
+  const words = String(text ?? "").toLowerCase().match(/[a-zäöüßàâçéèêëîïôûùñìòáíóú]+/g) ?? [];
+  const scores = {};
+  for (const [lang, list] of Object.entries(STOPWORDS)) {
+    const set = new Set(list);
+    scores[lang] = words.filter((w) => set.has(w)).length;
+  }
+  if (/[äöüß]/i.test(String(text))) scores.de += 1;
+  const [bestOther, otherScore] = Object.entries(scores).filter(([l]) => l !== "de").sort((a, b) => b[1] - a[1])[0];
+  if (otherScore >= 2 && otherScore > scores.de) return { lang: "other", detected: bestOther, scores };
+  if (scores.de >= 1 && scores.de >= otherScore) return { lang: "de", detected: "de", scores };
+  return { lang: "unknown", detected: null, scores };
+}
+
+/**
+ * Eintraege zaehlen, die noch Pflege brauchen (Gold fehlt, nicht deutsch).
+ * @param {object[]} items
+ * `unknownLanguage` zaehlt Eintraege, deren Beschreibung die Heuristik nicht einordnen konnte; sie bleiben Gold, ungeprueft.
+ * @returns {{total: number, language: number, noDescription: number, byLanguage: Record<string, number>, unknownLanguage: number}}
+ */
+export function countNeedsCuration(items) {
+  const out = { total: 0, language: 0, noDescription: 0, byLanguage: {}, unknownLanguage: 0 };
+  for (const i of items ?? []) {
+    if (i?.goldLang?.lang === "unknown" && i.goldState !== "needs-curation") out.unknownLanguage++;
+    if (i?.goldState !== "needs-curation") continue;
+    out.total++;
+    if (i.goldStateReason === "language") { out.language++; const l = i.goldLang?.detected ?? "?"; out.byLanguage[l] = (out.byLanguage[l] ?? 0) + 1; }
+    else out.noDescription++;
+  }
+  return out;
+}
+
 /** Wort aus einem Lingua-Libre-Dateititel `LL-Q188 (deu)-Sprecher-Wort.wav`. */
 export function wordFromTitle(title) {
   const base = String(title ?? "").replace(/^File:/i, "").replace(/\.[a-z0-9]{2,4}$/i, "");
@@ -165,6 +272,7 @@ export async function resolveCollections(manifest, { fetch: fetchImpl, userAgent
   const headers = { "user-agent": userAgent };
   const items = [];
   const skipped = {};
+  const distractorCols = new Set(manifest.distractorCollections ?? []);
   for (const col of manifest.collections ?? []) {
     skipped[col.id] = 0;
     if (col.kind === "fleurs") {
@@ -208,12 +316,19 @@ export async function resolveCollections(manifest, { fetch: fetchImpl, userAgent
         if (!info?.url || !licenseAllowed(license)) { skipped[col.id]++; continue; }
         const description = stripHtml(meta.ImageDescription?.value);
         const word = col.goldFrom === "title-word" ? wordFromTitle(file.title) : "";
-        const queries = col.goldFrom === "title-word" ? (word ? [word] : []) : (description ? [description.slice(0, 200)] : []);
+        // Beschreibungen, die klar nicht deutsch sind, dienen nicht als Gold-Anfrage (Spec: Gold-Beschreibung auf Deutsch).
+        // Geprueft wird der Text, der wirklich Anfrage wird (die ersten 200 Zeichen); mehrsprachige Beschreibungen beginnen oft englisch.
+        const queryText = description.slice(0, 200);
+        const lang = col.goldFrom === "description" && description ? detectGoldLanguage(queryText) : null;
+        const foreign = lang?.lang === "other";
+        const queries = col.goldFrom === "title-word" ? (word ? [word] : []) : (description && !foreign ? [queryText] : []);
         const id = `${col.id}-${String(file.pageid)}`;
         items.push({
           id, modality: col.modality, group: col.group ?? "general", license: normalizeLicense(license),
           author: stripHtml(meta.Artist?.value) || null, source: { kind: "url", url: info.url, pageUrl: `https://commons.wikimedia.org/wiki/${encodeURIComponent(file.title)}`, collection: col.id },
-          sha256: null, ...(queries.length ? { gold: { queries, ...(description ? { description } : {}), ...(col.properNames ? { properNames: col.properNames } : {}) } } : { distractor: true, goldState: "needs-curation" }),
+          sha256: null, ...(distractorCols.has(col.id) ? { distractor: true, goldState: "distractor" }
+            : queries.length ? { gold: { queries, ...(description ? { description } : {}), ...(col.properNames ? { properNames: col.properNames } : {}) }, ...(lang ? { goldLang: { lang: lang.lang, detected: lang.detected } } : {}) }
+              : { distractor: true, goldState: "needs-curation", goldStateReason: foreign ? "language" : "no-description", ...(foreign ? { goldLang: { lang: lang.lang, detected: lang.detected } } : {}) }),
         });
       }
     }

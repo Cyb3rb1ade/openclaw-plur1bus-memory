@@ -75,6 +75,14 @@ test("every runtime file the media packages added is in DEPLOY_FILES and exists"
   }
 });
 
+test("the docs say which media methods load a module without a block: status none, admin on its first call", () => {
+  const text = read("docs/media-space.md");
+  assert.match(text, /ohne Block antwortet `plur1bus\.media\.status` sofort mit `configured: false` und importiert nichts/);
+  assert.match(text, /`plur1bus\.media\.admin`[^.]*lädt dagegen beim ersten Aufruf `lib\/media\/admin\.js`/);
+  assert.doesNotMatch(text, /ohne Block antworten sie nur `configured: false` und laden/);
+  assert.doesNotMatch(text, /plan --profile/);
+});
+
 test("the docs say that media reembed is wired, ends at ready_to_switch and is switched by its own commands, and never that it always answers runtime_unavailable", () => {
   for (const name of ["docs/media-space.md", "docs/reembedding.md"]) {
     const text = read(name);

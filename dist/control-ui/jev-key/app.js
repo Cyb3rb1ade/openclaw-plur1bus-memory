@@ -676,7 +676,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
       const needsToken = options?.tokenFor === "run" || options?.tokenFor === "discard-previous";
       let res;
       if (needsToken) {
-        let issued = await host.request(method, { operation: "reembed", action: "token", id: request?.id, for: options.tokenFor });
+        let issued = await host.request(method, { operation: "reembed", action: "token", id: request?.id, for: options.tokenFor, ...(options.tokenFor === "discard-previous" && typeof request?.scope === "string" ? { scope: request.scope } : {}) });
         if (issued?.ok === true && typeof issued.token === "string" && issued.token) {
           res = await host.request(method, { ...request, token: issued.token });
         } else {
