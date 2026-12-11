@@ -344,6 +344,7 @@ unter `db-media/<name>/` (Wegwerf), nie ein Produktivagent.
 node media-bench.mjs validate                     # Manifest prüfen, kein Netz
 node media-bench.mjs fetch                        # Trockenlauf: zeigt nur die Quellen
 node media-bench.mjs fetch --yes-download         # einmalig laden (Besitzer), Lizenz je Datei
+                                                    # sequenziell, Bilder als 960-px-Vorschau; bei Wikimedia-Drosselung (429) Abbruch, spaeter wiederholen (setzt fort)
 node media-bench.mjs run --media-endpoint http://127.0.0.1:PORT --name erst \
   --stages recall --variants telegram,downscale --ffmpeg /usr/bin/ffmpeg
 node media-bench.mjs run --media-endpoint ... --stages recall,text-impact,fused \

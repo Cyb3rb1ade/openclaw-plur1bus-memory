@@ -191,6 +191,7 @@ export async function main(argv, io = {}) {
     writeFileSync(resolveBelow(dataDir, "resolved.json"), `${JSON.stringify({ items: resolved, skipped }, null, 2)}\n`);
     const res = await downloadCorpus([...(manifest.items ?? []), ...resolved], { dataDir, fetch: fetchImpl, log, concurrency: 1, pauseMs: io.downloadPauseMs ?? io.pauseMs ?? 1500, ...(io.sleep ? { sleep: io.sleep } : {}) });
     log(`geladen ${res.downloaded}, vorhanden ${res.reused}, Fehler ${res.failed.length}; uebersprungene Dateien (Lizenz): ${JSON.stringify(skipped)}`);
+    if (res.stoppedEarly) log(`Abbruch: Wikimedia drosselt (HTTP 429); ${res.notAttempted} Datei(en) nicht versucht. fetch --yes-download spaeter erneut starten, geladene Dateien bleiben erhalten.`);
     for (const f of res.failed) log(`  Fehler ${f.id}: ${f.error}`);
     const cur = countNeedsCuration(resolved);
     log(`Gold-Pflege: needs-curation ${cur.total}, davon nicht deutsch ${cur.language} ${JSON.stringify(cur.byLanguage)}, ohne Beschreibung ${cur.noDescription}, doppelte Anfrage ${cur.duplicate}, unnatuerliche Beschreibung ${cur.unnatural}; Sprache unklar (bleibt Gold, ungeprueft) ${cur.unknownLanguage}; diese Eintraege dienen nicht als Gold-Anfrage.`);

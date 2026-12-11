@@ -172,6 +172,7 @@ Die Textzeile derselben Quell-Nachricht (Host-Transkript) bleibt stehen. `media 
 - Nur `BENCH_*`-Schlüssel aus `.env.bench`, nie Gateway-Schlüssel, nie `openclaw infer model run --agent <produktiver Agent>`.
 - Wegwerf-Store unter `db-media/`; Medien gehen nur an `--media-endpoint`. Das Rerank-Modell wird mit `--rerank-model` ausdrücklich benannt.
 - Der deutsche Korpus liegt nicht im Git, nur sein Manifest (`bench/data/media/manifest.json`: URL, Lizenz, sha256, Gold). Der Download ist eine einmalige Admin-Aktion (`fetch --yes-download`).
+- **Download-Verhalten.** Die Dateien kommen nacheinander mit 1,5 s Pause. Commons-Bilder werden als 960-px-Vorschau geladen (`iiurlwidth=960`; Wikimedia drosselt Originale und nicht gelistete Breiten mit HTTP 429). Bei 429/503 wartet das Werkzeug (höchstens 5 min je Versuch); meldet Wikimedia ein längeres `Retry-After`, oder drosseln zwei Dateien hintereinander, bricht `fetch` ab, ohne etwas zu verlieren: die Sperrdatei wird nach jeder Datei geschrieben, vorhandene Dateien werden beim nächsten Start übernommen. Dann später erneut `fetch --yes-download` starten.
 - Der Messlauf braucht keine Aktivierung im Plugin.
 
 Schalter und Verhalten des Messwerkzeugs (alles Neue ist Option, Vorgaben bleiben):

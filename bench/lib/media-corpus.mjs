@@ -7,7 +7,7 @@
  * Dateien landen unter `data/media/files/`, aufgeloeste Eintraege in `data/media/resolved.json`, geprueft in `data/media/lock.json`.
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { keywordQuery } from "./media-metrics.mjs";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 
@@ -343,7 +343,7 @@ export async function resolveCollections(manifest, { fetch: fetchImpl, userAgent
       let cont = "";
       for (let pages = 0; eligible.length < col.count && pages < 60; pages++) {
         const prefix = col.startPrefix ? `&gcmstartsortkeyprefix=${encodeURIComponent(col.startPrefix)}` : "";
-        const url = `https://commons.wikimedia.org/w/api.php?action=query&format=json&maxlag=5&generator=categorymembers&gcmtitle=${encodeURIComponent(col.category)}&gcmtype=file&gcmlimit=50${prefix}&prop=imageinfo&iiprop=url|mime|extmetadata&iiurlwidth=1024${cont}`;
+        const url = `https://commons.wikimedia.org/w/api.php?action=query&format=json&maxlag=5&generator=categorymembers&gcmtitle=${encodeURIComponent(col.category)}&gcmtype=file&gcmlimit=50${prefix}&prop=imageinfo&iiprop=url|mime|extmetadata&iiurlwidth=960${cont}`;
         const page = await get(url);
         const found = page?.query?.pages;
         if (!found) break;
@@ -442,7 +442,7 @@ function atomicWrite(path, text) {
  * @param {{dataDir: string, fetch: typeof fetch, concurrency?: number, maxBytes?: number, userAgent?: string, log?: (line: string) => void}} deps
  * @returns {Promise<{downloaded: number, reused: number, failed: Array<{id: string, error: string}>, lock: Record<string, {sha256: string, bytes: number, file: string}>}>}
  */
-export async function downloadCorpus(items, { dataDir, fetch: fetchImpl, concurrency = 3, maxBytes = 64 * 1024 * 1024, userAgent = "plur1bus-media-bench/1.0 (benchmark corpus)", log = () => {}, pauseMs = 0, retries = 5, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+export async function downloadCorpus(items, { dataDir, fetch: fetchImpl, concurrency = 3, maxBytes = 64 * 1024 * 1024, userAgent = "plur1bus-media-bench/1.0 (benchmark corpus)", log = () => {}, pauseMs = 0, retries = 5, maxWaitSeconds = 300, maxThrottled = 2, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
   const lockPath = join(dataDir, "lock.json");
   const lock = existsSync(lockPath) ? JSON.parse(readFileSync(lockPath, "utf8")) : {};
   const out = { downloaded: 0, reused: 0, failed: [], lock };
@@ -450,10 +450,21 @@ export async function downloadCorpus(items, { dataDir, fetch: fetchImpl, concurr
   async function one(item) {
     const known = lock[item.id];
     if (known && existsSync(resolveBelow(dataDir, known.file)) && (!item.sha256 || item.sha256 === known.sha256)) { out.reused++; return; }
+    const orphan = existsSync(join(dataDir, "files")) ? readdirSync(join(dataDir, "files")).find((n) => n.startsWith(`${item.id}.`) && !n.includes(".tmp-")) : null;
+    if (orphan) {
+      const have = readFileSync(join(dataDir, "files", orphan));
+      const sha = createHash("sha256").update(have).digest("hex");
+      if (have.length > 0 && (!item.sha256 || item.sha256 === sha)) { lock[item.id] = { sha256: sha, bytes: have.length, file: join("files", orphan) }; atomicWrite(lockPath, `${JSON.stringify(lock, null, 2)}\n`); out.reused++; return; }
+    }
     let res;
     for (let attempt = 0; ; attempt++) {
       res = await fetchImpl(item.source.url, { headers: { "user-agent": userAgent } });
-      if ((res.status === 429 || res.status === 503) && attempt < retries) { await sleep(Math.min(900000, Math.max(5000 * 2 ** attempt, 1000 * Number(res.headers?.get?.("retry-after") ?? 0)))); continue; }
+      if (res.status === 429 || res.status === 503) {
+        const retryAfter = Number(res.headers?.get?.("retry-after") ?? 0);
+        if (retryAfter > maxWaitSeconds) throw Object.assign(new Error(`HTTP ${res.status} (Retry-After ${retryAfter} s)`), { throttled: true });
+        if (attempt < retries) { await sleep(Math.min(maxWaitSeconds * 1000, Math.max(5000 * 2 ** attempt, 1000 * retryAfter))); continue; }
+        throw Object.assign(new Error(`HTTP ${res.status}`), { throttled: true });
+      }
       break;
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -464,22 +475,28 @@ export async function downloadCorpus(items, { dataDir, fetch: fetchImpl, concurr
     const file = join("files", `${item.id}.${extensionFor(res.headers?.get?.("content-type")?.split(";")[0], item.source.url)}`);
     atomicWrite(resolveBelow(dataDir, file), bytes);
     lock[item.id] = { sha256, bytes: bytes.length, file };
+    atomicWrite(lockPath, `${JSON.stringify(lock, null, 2)}\n`);
     out.downloaded++;
     log(`geladen ${item.id}`);
     if (pauseMs > 0) await sleep(pauseMs);
   }
+  let throttledRun = 0;
   async function worker() {
-    while (next < items.length) {
+    while (next < items.length && throttledRun < maxThrottled) {
       const item = items[next++];
       try {
         await one(item);
+        throttledRun = 0;
       } catch (error) {
+        throttledRun = error?.throttled ? throttledRun + 1 : 0;
         out.failed.push({ id: item.id, error: String(error?.message ?? error).slice(0, 200) });
       }
     }
   }
   await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, items.length)) }, worker));
   atomicWrite(lockPath, `${JSON.stringify(lock, null, 2)}\n`);
+  out.stoppedEarly = throttledRun >= maxThrottled;
+  out.notAttempted = Math.max(0, items.length - next);
   return out;
 }
 
