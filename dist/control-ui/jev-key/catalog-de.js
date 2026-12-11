@@ -1492,7 +1492,7 @@ export const RPC_RESULTS_DE = Object.freeze({
   skill_approved: "Skill freigegeben und im OpenClaw Skill Workshop aktiviert. Neue Sitzungen des Agenten laden ihn.",
   skill_approved_partial: "Skill aktiviert, aber einige Nachweis-Erinnerungen konnten noch nicht markiert werden. Bitte noch einmal freigeben.",
   skill_rejected: "Skill abgelehnt. Der Entwurf wurde verworfen und der Name für künftiges Mining gesperrt.",
-  skill_retired: "Skill zurückgezogen: Das Workshop-Verzeichnis wurde entfernt und der Name gesperrt.",
+  skill_retired: "Skill zurückgezogen: Er liegt jetzt im Workshop-Archiv (wiederherstellbar), der Name ist für künftiges Mining gesperrt.",
   skill_target_archived: "Der Skill ist im OpenClaw Skill Workshop archiviert, deshalb lässt sich diese Erweiterung nicht freigeben. Stelle den Skill zuerst wieder her (openclaw skills workshop restore <Name>) oder lehne den Entwurf ab. Es wurde nichts verändert.",
   skill_base_changed: "Der Skill wurde seit diesem Entwurf verändert, deshalb wurde nichts angewendet. Bitte den Vorschlag neu prüfen.",
   skill_revision_changed: "Der Workshop-Entwurf hat sich geändert, seit du ihn geöffnet hast, deshalb wurde nichts angewendet. Bitte Ansicht aktualisieren und neu prüfen.",
@@ -1502,6 +1502,7 @@ export const RPC_RESULTS_DE = Object.freeze({
   skill_not_pending: "Dieser Entwurf steht nicht mehr zur Prüfung aus. Bitte Ansicht aktualisieren.",
   skill_not_active: "Dieser Skill ist nicht aktiv und kann nicht zurückgezogen werden.",
   skill_unbound: "Dieser Entwurf entstand vor der Workshop-Anbindung und kann nur abgelehnt werden.",
+  skill_workshop_unavailable: "Der OpenClaw Skill Workshop ist für das Plugin nicht erreichbar, der Skill wurde nicht zurückgezogen. Es wurde nichts verändert.",
   skill_failed: "Der Skill Workshop hat die Änderung abgelehnt. Details stehen im Gateway-Log.",
   failed: "Die Änderung wurde nicht übernommen. Nichts wurde verändert.",
 });

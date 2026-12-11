@@ -1095,7 +1095,12 @@ export function registerChatCommands(ctx) {
               : rejectSkillProposal(ledgerDir, proposalId);
           }),
           retireSkill: ({ agentId, proposalId }) => dashboardSkillAction(agentId, proposalId, ({ ledgerDir }) => (
-            retireActiveSkill(ledgerDir, proposalId, { logger: host.logger })
+            retireActiveSkill(ledgerDir, proposalId, {
+              logger: host.logger,
+              agentId,
+              skillWorkshop: openClawSkillWorkshop,
+              audit: (entry) => appendDestructiveOpLog(baseDbPath, entry),
+            })
           )),
         },
       }),

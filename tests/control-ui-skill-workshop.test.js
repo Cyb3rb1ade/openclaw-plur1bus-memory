@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -301,6 +301,7 @@ describe("7.27.0: typed Workshop refusals reach the dashboard", () => {
     workshop_base_changed: "skill_base_changed",
     workshop_revision_changed: "skill_revision_changed",
     workshop_draft_queue_full: "skill_queue_full",
+    workshop_unavailable: "skill_workshop_unavailable",
   };
 
   it("T-U1 approve maps each typed reason to its own code with an English and a German text", async () => {
@@ -322,6 +323,25 @@ describe("7.27.0: typed Workshop refusals reach the dashboard", () => {
       deps: { logger: { warn() {} }, approveSkill: async () => ({ ok: false, reason: "workshop_apply_failed" }) },
     });
     assert.equal(generic.code, "skill_failed");
+  });
+
+  it("T-U4 the withdraw texts say archived, not removed (en and de)", () => {
+    assert.match(writeResultText("skill_retired"), /archived in the Workshop \(restorable\)/);
+    assert.match(RPC_RESULTS_DE.skill_retired, /Workshop-Archiv \(wiederherstellbar\)/);
+    assert.doesNotMatch(writeResultText("skill_retired"), /removed/);
+    assert.doesNotMatch(RPC_RESULTS_DE.skill_retired, /entfernt/);
+    assert.ok(writeResultText("skill_workshop_unavailable"));
+    assert.ok(RPC_RESULTS_DE.skill_workshop_unavailable);
+  });
+
+  it("T-U4 the SSR note and the app dialog describe the archive (en and de)", () => {
+    const ssr = readFileSync(new URL("../lib/setup/control-ui/views.js", import.meta.url), "utf8");
+    assert.match(ssr, /Withdraw archives it in the Workshop \(restorable\)/);
+    assert.doesNotMatch(ssr, /Withdraw removes its Workshop directory/);
+    const i18n = readFileSync(new URL("../dist/control-ui/jev-key/i18n.js", import.meta.url), "utf8");
+    assert.match(i18n, /This archives \\"\{name\}\\" in the Workshop of agent \{agent\} \(restorable\)/);
+    assert.match(i18n, /Archiviert „\{name\}“ im Workshop von Agent \{agent\} \(wiederherstellbar\)/);
+    assert.doesNotMatch(i18n, /from the Workshop directory|aus dem Workshop-Verzeichnis/);
   });
 
 });

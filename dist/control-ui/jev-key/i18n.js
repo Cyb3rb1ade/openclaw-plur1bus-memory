@@ -233,7 +233,7 @@ const MESSAGES = Object.freeze({
     skillsUnboundNote: "Mined before Skill Workshop integration — can only be declined.",
     skillsUnavailable: "OpenClaw Skill Workshop capability is unavailable on this host.",
     skillsConfirmWithdrawTitle: "Withdraw active skill?",
-    skillsConfirmWithdrawBody: "This removes \"{name}\" from the Workshop directory for agent {agent} and blocks it from future mining.",
+    skillsConfirmWithdrawBody: "This archives \"{name}\" in the Workshop of agent {agent} (restorable) and blocks the name from future mining.",
     skillsConfirmDeclineTitle: "Decline skill proposal?",
     skillsConfirmDeclineBody: "This rejects \"{name}\" for agent {agent} and blocks the skill name from future mining.",
     // Embeddings view
@@ -1280,7 +1280,7 @@ const MESSAGES = Object.freeze({
     skillsUnboundNote: "Vor der Workshop-Integration gemint — kann nur abgelehnt werden.",
     skillsUnavailable: "OpenClaw Skill Workshop ist auf diesem Host nicht verfügbar.",
     skillsConfirmWithdrawTitle: "Aktiven Skill zurückziehen?",
-    skillsConfirmWithdrawBody: "Entfernt „{name}“ aus dem Workshop-Verzeichnis von Agent {agent} und sperrt den Namen für künftiges Mining.",
+    skillsConfirmWithdrawBody: "Archiviert „{name}“ im Workshop von Agent {agent} (wiederherstellbar) und sperrt den Namen für künftiges Mining.",
     skillsConfirmDeclineTitle: "Skill-Vorschlag ablehnen?",
     skillsConfirmDeclineBody: "Lehnt „{name}“ für Agent {agent} ab und sperrt den Namen für künftiges Mining.",
     embSpaceTitle: "Aktiver Embedding-Raum & Dimensionsprofile",
