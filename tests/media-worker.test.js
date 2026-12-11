@@ -10,7 +10,7 @@ import { createMediaWorker, classifyEmbedFailure, MEDIA_BACKOFF_MS, MEDIA_RETRY_
 import { DESCRIPTION_MAX_CHARS, countDescribeTodos, describeRequestBody, listDescribeTodos, readDescription, runDescribePass } from "../engine/jobs/media-describe.js";
 import { mediaEmbeddingIdentity, mediaRowId, MEDIA_VECTOR_DIM } from "../engine/store/media-db.js";
 import { createMediaSpace } from "../lib/media/space.js";
-import { enqueueMediaJob, listMediaJobs, mediaJobId, isMediaSeen, countMediaJobs, markMediaRowDeleted, sweepMediaQueueTemp } from "../lib/media/queue.js";
+import { enqueueMediaJob, listMediaJobs, mediaJobId, isMediaSeen, countMediaJobs, markMediaRowDeleted, pruneMediaSeen, sweepMediaQueueTemp } from "../lib/media/queue.js";
 import { createMediaLifecycle } from "../lib/media/delete.js";
 import { OGG_OPUS_PROBE_SAMPLE } from "../lib/media/transcode.js";
 import { sha256Hex } from "../lib/media/blob-store.js";
@@ -472,6 +472,25 @@ describe("media worker: review fixes", () => {
     assert.equal(t.calls.length, 0);
     assert.equal(t.worker.counters().rejected_deleted, 1);
     assert.equal((await t.rows()).length, 0);
+  });
+
+  it("B1-13a: a deleted medium offered again after its seen marker was pruned is dropped by the worker before any endpoint call or write (the hook cannot hash, so this is the earliest check)", async () => {
+    const t = setup();
+    const bytes = jpegBuf(10, 10, 5);
+    const file = t.file("a.jpg", bytes);
+    t.job(file, { sourceMessageId: "telegram:1:m8" });
+    await t.worker.runOnce();
+    const embedded = t.calls.length;
+    assert.ok(embedded > 0);
+    const rowId = mediaRowId({ sourceMessageId: "telegram:1:m8", index: 0, mediaSha256: sha256Hex(bytes) });
+    markMediaRowDeleted(t.base, AGENT, rowId);
+    assert.ok(pruneMediaSeen(t.base, AGENT, { olderThanMs: 0, now: Date.now() + 1000 }) >= 1, "the seen marker is gone");
+    t.job(file, { sourceMessageId: "telegram:1:m8" });
+    assert.equal(countMediaJobs(t.base, AGENT), 1, "intake offers it again");
+    await t.worker.runOnce();
+    assert.equal(t.calls.length, embedded, "no endpoint call for the second offer");
+    assert.equal(t.worker.counters().rejected_deleted, 1);
+    assert.equal(countMediaJobs(t.base, AGENT), 0, "the job is removed, not retried");
   });
 
   it("a crash between job file and marker leaves a job without marker, never a marker without a job; stale temp files are swept", async () => {

@@ -254,3 +254,28 @@ test("onChange fires on state and choice changes, not on repeats", () => {
   off();
   selector.recordRequest("a", { ok: false, code: "http-500" });
 });
+
+test("a request key counts a failing request once: one broken job retried does not open the breaker, different requests do", () => {
+  const { selector } = setup([ext("a")], { unhealthyAfter: 3 });
+  healthy(selector, "a");
+  for (let i = 0; i < 6; i += 1) selector.recordRequest("a", { ok: false, code: "http-500", key: "job-1" });
+  assert.equal(selector.get("a").failures, 1, "the same request is one failure however often it is retried");
+  assert.equal(selector.get("a").state, "healthy");
+  selector.recordRequest("a", { ok: false, code: "http-503", key: "job-2" });
+  assert.equal(selector.get("a").failures, 2);
+  selector.recordRequest("a", { ok: false, code: "timeout", key: "job-3" });
+  assert.equal(selector.get("a").state, "down", "three different failing requests still open it");
+});
+
+test("a request without a key counts every time (unchanged), and a success forgets the keys", () => {
+  const { selector } = setup([ext("a")], { unhealthyAfter: 3 });
+  healthy(selector, "a");
+  selector.recordRequest("a", { ok: false, code: "http-500" });
+  selector.recordRequest("a", { ok: false, code: "http-500" });
+  assert.equal(selector.get("a").failures, 2);
+  selector.recordRequest("a", { ok: true });
+  selector.recordRequest("a", { ok: false, code: "http-500", key: "job-1" });
+  selector.recordRequest("a", { ok: true });
+  selector.recordRequest("a", { ok: false, code: "http-500", key: "job-1" });
+  assert.equal(selector.get("a").failures, 1, "after a success the same key counts again, from zero");
+});

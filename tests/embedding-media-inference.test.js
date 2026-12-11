@@ -175,3 +175,20 @@ test("the cache is a bounded LRU", async (t) => {
   assert.equal((await provider.embedMedia({ modality: "image", bytes: make(3) })).cached, true);
   assert.equal((await provider.embedMedia({ modality: "image", bytes: make(1) })).cached, false, "the oldest entry was evicted");
 });
+
+test("a single broken medium that keeps answering 5xx does not mark the endpoint as disturbed; other media that fail do", async (t) => {
+  const bad = mediaProbeJpeg();
+  let broken = false;
+  const { runtime, provider } = await setup(t, {
+    "POST /v1/embeddings": () => (broken ? { status: 500, json: { error: "decoder crashed" } } : { json: { data: [{ index: 0, embedding: unitVector(4, 1) }] } }),
+  });
+  broken = true;
+  for (let i = 0; i < 5; i += 1) assert.equal((await provider.embedMedia({ modality: "image", bytes: bad })).ok, false);
+  const one = runtime.snapshot().endpoints[0];
+  assert.equal(one.failures, 1, "five tries of one medium are one failure");
+  assert.equal(one.state, "healthy");
+  const other = Buffer.from(bad);
+  other[other.length - 3] ^= 1;
+  assert.equal((await provider.embedMedia({ modality: "image", bytes: other })).ok, false);
+  assert.equal(runtime.snapshot().endpoints[0].state, "down", "a second, different medium reaches unhealthyAfter 2 of this test");
+});
