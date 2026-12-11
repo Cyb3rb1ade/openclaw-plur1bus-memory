@@ -2341,7 +2341,20 @@ export function renderSkillsView(doc, ctx) {
           if (adminLocked) {
             adminHint = el(doc, "div", { className: "pb-muted", "data-admin-required": "true", text: t("skillsAdminRequired") });
           }
-          if (st === "pending_review" && proposal.bound) {
+          if (st === "pending_review" && proposal.bound && proposal.targetArchived === true) {
+            // 7.27.0 (sync option): the target is archived in the Workshop, so a plain approval cannot work.
+            // The server repeats every check (archive state, base hash, liveness) when the dialog is confirmed.
+            actions.push(el(doc, "button", {
+              type: "button", className: "pb-btn pb-btn-sm pb-btn-primary", disabled: busy || adminLocked, text: t("skillsRestoreApprove"),
+              "data-skill-action": "restore-approve",
+              onClick: () => confirmAction({
+                title: t("skillsRestoreConfirmTitle"),
+                body: t("skillsRestoreConfirmBody", { name: proposal.skillName, agent: agentId }),
+                danger: false,
+                onConfirm: () => runAction(busyKey, "skill.restoreApprove", { agent: agentId, proposal: proposal.id, ack: "restore-approve" }),
+              }),
+            }));
+          } else if (st === "pending_review" && proposal.bound) {
             actions.push(el(doc, "button", {
               type: "button", className: "pb-btn pb-btn-sm pb-btn-primary", disabled: busy || adminLocked, text: t("skillsApprove"),
               onClick: () => runAction(busyKey, "skill.approve", { agent: agentId, proposal: proposal.id }),
@@ -2381,12 +2394,19 @@ export function renderSkillsView(doc, ctx) {
               el(doc, "h3", { className: "pb-card-title", text: proposal.title || proposal.skillName }),
               el(doc, "div", { className: "pb-muted" }, el(doc, "code", { text: workspace }), " / ", el(doc, "code", { text: agentId }), " · ", el(doc, "code", { text: proposal.skillName })),
             ),
-            renderBadge(doc, st, lang),
+            (() => {
+              const extraBadges = hostBadges(doc, proposal, st, t);
+              return extraBadges.length ? el(doc, "div", { className: "pb-row" }, renderBadge(doc, st, lang), ...extraBadges) : renderBadge(doc, st, lang);
+            })(),
           ),
           el(doc, "div", { className: "pb-text-sm", text: proposal.description || "" }),
           proposal.benefit ? el(doc, "div", { className: "pb-muted" }, el(doc, "strong", { text: `${t("skillsBenefit")}: ` }), proposal.benefit) : null,
           el(doc, "div", { className: "pb-muted pb-num", text: t("lblSkillMeta", { cat: proposal.category || "workflow", memories: proposal.memories ?? 0, conf, date: (proposal.discoveredAt || "").slice(0, 10) || "—" }) }),
           st === "pending_review" && !proposal.bound ? el(doc, "div", { className: "pb-muted", text: t("skillsUnboundNote") }) : null,
+          st === "pending_review" && proposal.targetArchived === true ? el(doc, "div", { className: "pb-banner is-warn", "data-skill-note": "target-archived", text: t("skillsRestoreApproveNote") }) : null,
+          proposal.autoApplyHold === "low_confidence_for_auto_apply"
+            ? el(doc, "div", { className: "pb-muted", "data-skill-note": "confidence-hold", text: t("skillsHoldConfidence", { have: Number.isFinite(proposal.confidence) ? Math.round(proposal.confidence * 100) : "?", floor: Number.isFinite(proposal.autoApplyMinConfidence) ? Math.round(proposal.autoApplyMinConfidence * 100) : "?" }) })
+            : null,
           el(doc, "details", { className: "pb-adv-drawer" },
             el(doc, "summary", { text: t("skillsInstructions") }),
             el(doc, "pre", { className: "pb-pre", text: proposal.instructions || "—" }),
@@ -2397,7 +2417,158 @@ export function renderSkillsView(doc, ctx) {
       }))
     : el(doc, "div", { className: "pb-empty", text: t("skillsEmpty") });
 
-  return el(doc, "div", { style: { display: "flex", flexDirection: "column", gap: "16px" } }, header, cards);
+  return el(doc, "div", { style: { display: "flex", flexDirection: "column", gap: "16px" } }, header, cards, renderSkillsHostSection(doc, ctx, sw));
+}
+
+/** Host-state badges of a skill card. Empty unless the Workshop sync supplied `hostState`. */
+function hostBadges(doc, proposal, st, t) {
+  if (st === "pending_review" && proposal.targetArchived === true) {
+    return [el(doc, "span", { className: "pb-badge is-warn", "data-skill-badge": "target-archived", text: t("skillsHostBadgeTargetArchived") })];
+  }
+  if (st === "active" && proposal.hostState === "archived") {
+    return [el(doc, "span", { className: "pb-badge is-warn", "data-skill-badge": "archived", text: t("skillsHostBadgeArchived") })];
+  }
+  if (st === "active" && proposal.hostState === "missing") {
+    return [el(doc, "span", { className: "pb-badge is-muted", "data-skill-badge": "missing", text: t("skillsHostBadgeMissing") })];
+  }
+  return [];
+}
+
+const SKILL_HOST_ORIGIN_KEYS = Object.freeze({ plur1bus: "skillsHostOriginPlur1bus", curator: "skillsHostOriginCurator", review: "skillsHostOriginReview", agent: "skillsHostOriginAgent", user: "skillsHostOriginUser" });
+const SKILL_HOST_ERROR_KEYS = Object.freeze({ host_unreachable: "skillsHostErrHostUnreachable", scope_missing: "skillsHostErrScopeMissing", sync_unavailable: "skillsHostErrSyncUnavailable", bad_response: "skillsHostErrBadResponse" });
+/** The host stops taking drafts at 50; the display warns from 40 on. */
+const SKILL_HOST_DRAFT_WARN_AT = 40;
+
+/**
+ * "Im Workshop passiert": per agent the host mode, the last sync, the latest Workshop changes
+ * (curator, review, agent, user, PLUR1BUS) and the drafts OpenClaw created. Rendered only when the
+ * optional Workshop sync is on and delivered a `host` block; everything is set with textContent.
+ */
+function renderSkillsHostSection(doc, ctx, sw) {
+  if (sw.hostSync?.enabled !== true) return null;
+  const { t, lang, canWriteAll, canAdminAll, busyKeys, runAction, confirmAction } = ctx;
+  const nowMs = Number.isFinite(ctx.nowMs) ? ctx.nowMs : Date.now();
+  const agents = [];
+  for (const ws of Array.isArray(sw.workspaces) ? sw.workspaces : []) {
+    for (const ag of Array.isArray(ws.agents) ? ws.agents : []) {
+      if (ag.host) agents.push(ag);
+    }
+  }
+  if (!agents.length) return null;
+  const adminLocked = !canAdminAll;
+  const blocks = agents.map((ag) => {
+    const host = ag.host;
+    const syncKey = `skillsync:${ag.agentId}`;
+    const archivedNames = new Set(Array.isArray(host.archived) ? host.archived : []);
+    const warnings = [];
+    if (host.lastError) warnings.push(t(SKILL_HOST_ERROR_KEYS[host.lastError.code] || "skillsHostErrSyncUnavailable"));
+    if (host.gap) warnings.push(t(host.gap.kind === "gap" ? "skillsHostGap" : "skillsHostFeedReset"));
+    if ((Number(host.hostDraftCount) || 0) >= SKILL_HOST_DRAFT_WARN_AT) warnings.push(t("skillsHostQueueWarn", { n: host.hostDraftCount }));
+    const events = (Array.isArray(host.events) ? host.events : []).slice(0, 20);
+    const drafts = (Array.isArray(host.drafts) ? host.drafts : []).filter((draft) => draft.kind !== "plur1bus");
+    const draftCards = drafts.map((draft) => {
+      const draftKey = `draft:${ag.agentId}:${draft.id}`;
+      const busy = busyKeys.has(draftKey);
+      const stale = draft.staleAgainstLive === true;
+      // Who changed the skill after the draft, from the events the sidecar holds (newest first); unknown stays generic.
+      const lastChange = stale
+        ? (Array.isArray(host.events) ? host.events : []).find((event) => event.skillName === draft.skillName && event.action !== "archive" && Number(event.createdAtMs) > Number(draft.createdAtMs || 0))
+        : null;
+      const buttons = [];
+      if (canWriteAll) {
+        if (draft.kind === "foreign") {
+          buttons.push(el(doc, "button", {
+            type: "button", className: "pb-btn pb-btn-sm pb-btn-primary", "data-draft-action": "apply",
+            disabled: busy || adminLocked || !draft.rev, text: t("skillsHostApply"),
+            onClick: () => confirmAction({
+              title: t("skillsHostApplyTitle"),
+              body: [
+                t("skillsHostApplyBody", { name: draft.skillName, agent: ag.agentId }),
+                stale
+                  ? (lastChange
+                    ? t("skillsHostApplyStaleWhenBody", { when: formatRelativeAge(lastChange.createdAtMs, nowMs, lang), who: t(SKILL_HOST_ORIGIN_KEYS[lastChange.origin] || "skillsHostOriginUser") })
+                    : t("skillsHostApplyStaleBody"))
+                  : "",
+                archivedNames.has(draft.skillName) ? t("skillsHostApplyArchivedBody") : "",
+              ].filter(Boolean).join("\n\n"),
+              danger: stale,
+              onConfirm: () => runAction(draftKey, "skill.draft.apply", { agent: ag.agentId, draft: draft.id, rev: draft.rev, ack: stale ? "apply-draft-overwrite" : "apply-draft" }),
+            }),
+          }));
+        }
+        buttons.push(el(doc, "button", {
+          type: "button", className: "pb-btn pb-btn-sm pb-btn-danger", "data-draft-action": "discard",
+          disabled: busy || adminLocked || !draft.rev, text: t("skillsHostDiscard"),
+          onClick: () => confirmAction({
+            title: t("skillsHostDiscardTitle"),
+            body: t("skillsHostDiscardBody", { name: draft.skillName, agent: ag.agentId }),
+            danger: true,
+            onConfirm: () => runAction(draftKey, "skill.draft.discard", { agent: ag.agentId, draft: draft.id, rev: draft.rev, ack: "discard-draft" }),
+          }),
+        }));
+      }
+      return el(doc, "article", { className: "pb-card", "data-draft-id": draft.id },
+        el(doc, "div", { className: "pb-card-head" },
+          el(doc, "div", null,
+            el(doc, "h3", { className: "pb-card-title", text: draft.skillName || draft.id }),
+            el(doc, "div", { className: "pb-muted", text: draft.summary || "" }),
+          ),
+          el(doc, "div", { className: "pb-row" },
+            el(doc, "span", { className: "pb-badge is-info", text: t(draft.kind === "orphan" ? "skillsHostDraftOrphan" : "skillsHostDraftForeign") }),
+            stale ? el(doc, "span", { className: "pb-badge is-warn", "data-draft-badge": "stale", text: t("skillsHostDraftStale") }) : null,
+          ),
+        ),
+        draft.rev ? null : el(doc, "div", { className: "pb-muted", text: t("skillsHostDraftNoRev") }),
+        draft.excerpt
+          ? el(doc, "details", { className: "pb-adv-drawer" },
+            el(doc, "summary", { text: t("skillsHostExcerpt") }),
+            el(doc, "pre", { className: "pb-pre", text: draft.excerpt }))
+          : null,
+        buttons.length ? el(doc, "div", { className: "pb-row" }, ...buttons) : null,
+      );
+    });
+    return el(doc, "article", { className: "pb-card", "data-skills-host": ag.agentId },
+      el(doc, "div", { className: "pb-card-head" },
+        el(doc, "div", null,
+          el(doc, "h3", { className: "pb-card-title", text: t("skillsHostAgent", { agent: ag.agentId }) }),
+          el(doc, "div", { className: "pb-muted pb-num", text: [
+            t("skillsHostMode", { mode: host.hostMode || "?" }),
+            host.lastSyncAt ? t("skillsHostLastSync", { age: formatRelativeAge(host.lastSyncAt, nowMs, lang) }) : t("skillsHostNeverSynced"),
+            t("skillsHostCounts", { archived: host.counts?.archived ?? 0, curator: host.counts?.curatorArchived ?? 0, drafts: host.counts?.foreignDrafts ?? 0 }),
+          ].join(" · ") }),
+        ),
+        canWriteAll
+          ? el(doc, "button", {
+            type: "button", className: "pb-btn pb-btn-sm", "data-skills-host-sync": ag.agentId, disabled: busyKeys.has(syncKey), text: t("skillsHostSync"),
+            onClick: () => runAction(syncKey, "skill.sync", { agent: ag.agentId }),
+          })
+          : null,
+      ),
+      host.hostMode === "auto" ? el(doc, "div", { className: "pb-banner is-warn", "data-skills-host-note": "curator-auto", text: t("skillsHostCuratorAuto") }) : null,
+      ...warnings.map((text) => el(doc, "div", { className: "pb-banner is-warn", "data-skills-host-warning": "true", text })),
+      el(doc, "h4", { className: "pb-card-title", text: t("skillsHostEvents") }),
+      events.length
+        ? el(doc, "ul", { className: "pb-list", style: { margin: "0", paddingLeft: "18px" }, "data-skills-host-events": "true" }, events.map((event) => el(doc, "li", { className: "pb-text-sm" },
+          el(doc, "span", { className: "pb-badge is-muted", "data-event-origin": event.origin, text: t(SKILL_HOST_ORIGIN_KEYS[event.origin] || "skillsHostOriginUser") }),
+          ` ${event.action} `,
+          el(doc, "code", { text: event.skillName }),
+          event.createdAtMs ? el(doc, "span", { className: "pb-muted", text: ` · ${formatRelativeAge(event.createdAtMs, nowMs, lang)}` }) : null,
+        )))
+        : el(doc, "div", { className: "pb-muted", text: t("skillsHostNoEvents") }),
+      el(doc, "h4", { className: "pb-card-title", text: t("skillsHostDrafts") }),
+      drafts.length ? el(doc, "div", { className: "pb-grid-2" }, draftCards) : el(doc, "div", { className: "pb-muted", text: t("skillsHostNoDrafts") }),
+      canWriteAll && adminLocked && drafts.length ? el(doc, "div", { className: "pb-muted", "data-admin-required": "true", text: t("skillsAdminRequired") }) : null,
+    );
+  });
+  return el(doc, "section", { className: "pb-panel", "data-skills-host-section": "true" },
+    el(doc, "div", { className: "pb-panel-head" },
+      el(doc, "div", null,
+        el(doc, "h2", { className: "pb-panel-title", text: t("skillsHostTitle") }),
+        el(doc, "p", { className: "pb-panel-desc", text: t("skillsHostDesc") }),
+      ),
+    ),
+    ...blocks,
+  );
 }
 
 /* --------------------------------------------------------------------------

@@ -286,6 +286,18 @@ export const SETTINGS_DE = Object.freeze({
     label: "Nachweis-Schwelle für Auto-Apply",
     help: "Mindestnachweis für unbeaufsichtigte Aktivierung; „Nur geprüft“ bleibt standardmäßig vorsichtig.",
   },
+  "skillMiner.autoApplyMinConfidence": {
+    label: "Konfidenz-Schwelle für Auto-Apply",
+    help: "Optional: Unbeaufsichtigtes Anwenden verlangt zusätzlich mindestens diese Modell-Konfidenz (0 bis 1). Leer lassen für aus. Die Belegregel gilt weiter und wird nie ersetzt.",
+  },
+  "skillMiner.hostSync.enabled": {
+    label: "Skill-Workshop-Abgleich",
+    help: "Liest Änderungsfeed und Liste des OpenClaw Skill Workshops und zeigt Änderungen von Kurator, Review, Agent und Nutzer sowie fremde Entwürfe. Standardmäßig aus: keine zusätzlichen Workshop-Aufrufe.",
+  },
+  "skillMiner.hostSync.minRefreshSeconds": {
+    label: "Abgleich-Intervall",
+    help: "Mindestabstand zwischen zwei Workshop-Lesevorgängen je Agent (Dashboard-Öffnen und Befehle teilen ihn).",
+  },
   "skillMiner.maxPerRun": {
     label: "Max. Skills pro Lauf",
     help: "Höchstzahl neuer Skill-Entwürfe pro wöchentlichem Durchlauf.",
@@ -1023,6 +1035,7 @@ export const UNITS_DE = Object.freeze({
   tokens: "Tokens",
   texts: "Texte",
   min: "Min.",
+  s: "Sek.",
   hours: "Std.",
   fragments: "Fragmente",
 });
