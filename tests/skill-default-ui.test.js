@@ -116,7 +116,7 @@ describe("T-B12: the dialog names the actual values and the restart", () => {
     });
     it(`case 2 (${lang})`, () => {
       const { node, dialogs } = renderSkills(renderSkillsView, statusWith(SYNC_OFF, { hostMode: "propose" }), { lang });
-      node.querySelectorAll("button").find((button) => /Turn on skill sync|Skill-Sync einschalten/.test(button.textContent)).click();
+      node.querySelectorAll("button").find((button) => /Turn on skill sync|Skill-Gleichlauf einschalten/.test(button.textContent)).click();
       assert.match(dialogs[0].body, /80 s/);
       assert.match(dialogs[0].body, /\/plur1bus setup skills revert/);
     });
@@ -195,6 +195,13 @@ describe("u3-u6: wording and layout in the Workshop section", () => {
       assert.ok(hint.querySelectorAll("code").some((code) => code.textContent === "openclaw devices list"));
     }
   });
+  it("the banner's admin hint is short and does not repeat the device approval steps", () => {
+    const { node } = renderSkills(renderSkillsView, statusWith(AUTO), { admin: false });
+    const hint = byAttr(node, "data-skill-default-admin", "true")[0];
+    assert.ok(hint, "banner hint exists");
+    assert.equal(/devices list/.test(hint.textContent), false);
+    assert.ok(hint.textContent.length < 200, String(hint.textContent.length));
+  });
   it("u5: the note's command is a code element too", () => {
     const { node } = renderSkills(renderSkillsView, statusWith(AUTO));
     const text = node.querySelectorAll("[data-skill-default-text]")[0];
@@ -216,6 +223,13 @@ describe("T-B4: the server-rendered page shows unknown and the source", () => {
   it("unknown is never read as auto or propose", () => {
     const html = renderProjection({ skillWorkshop: { available: true, mode: "host", hostMode: "unknown", hostModeSource: "unknown", autoApply: false, counts: { pending: 0, active: 0, rejected: 0 }, workspaces: [] } }, Date.now());
     assert.match(html, /host Skill Workshop mode = unknown \(host config not readable\)/);
+  });
+  it("the server-rendered note shows commands as code and the host line a readable mode", () => {
+    const html = renderProjection({ skillWorkshop: { available: true, mode: "host", hostMode: "propose", hostModeSource: "config", autoApply: false, skillDefault: { notice: "skill-curator-auto", offer: true, dismissed: false }, counts: { pending: 0, active: 0, rejected: 0 }, workspaces: [{ workspaceKey: "main", agents: [{ agentId: "main", proposals: [], host: { hostMode: "propose", lastSyncAt: 1, counts: {} } }] }] } }, Date.now());
+    assert.match(html, /<code>\/plur1bus setup skills<\/code>/);
+    const note = html.match(/data-skill-default-notice="skill-curator-auto">[^]*?<\/p>/)[0];
+    assert.equal(note.includes("`"), false);
+    assert.match(html, /host mode Curator: drafts only \(propose\)/);
   });
   it("the default state is auto, explained, and says auto-apply stays off", () => {
     const html = renderProjection({ skillWorkshop: { available: true, mode: "host", hostMode: "auto", hostModeSource: "default", autoApply: false, skillDefault: { notice: "skill-curator-auto", offer: true, dismissed: false }, counts: { pending: 0, active: 0, rejected: 0 }, workspaces: [] } }, Date.now());

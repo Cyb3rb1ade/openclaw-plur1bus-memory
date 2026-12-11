@@ -47,7 +47,7 @@ without a readable plugin policy there is no warning.
 
 - `skill-curator-auto`: the Workshop runs in `auto` (also when nothing is set)
   and `skillMiner` is on. Its curator archives skills that were not used for 30
-  days and PLUR1BUS does not see that. Fix: `/plur1bus setup skills` (or
+  days and without skill sync PLUR1BUS does not see that. Fix: `/plur1bus setup skills` (or
   `openclaw config set plugins.entries.skill-workshop.config.autonomous.mode propose`,
   then restart the Gateway).
 - `skill-sync-off`: the mode is `propose` but `skillMiner.hostSync.enabled` is

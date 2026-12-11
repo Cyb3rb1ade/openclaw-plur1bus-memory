@@ -78,6 +78,8 @@ describe("T-B5: skillCuratorNotice matrix", () => {
       assert.match(skillCuratorNoticeText(code, "de"), /\/plur1bus setup skills/);
     }
     assert.match(skillCuratorNoticeText("skill-curator-auto", "en"), /30 days/);
+    assert.match(skillCuratorNoticeText("skill-curator-auto", "en"), /Without skill sync PLUR1BUS does not see that/);
+    assert.match(skillCuratorNoticeText("skill-curator-auto", "de"), /Ohne Skill-Gleichlauf sieht PLUR1BUS das nicht/);
     assert.match(skillCuratorNoticeText("skill-curator-auto", "en"), /autonomous\.mode propose/);
   });
 });
@@ -325,6 +327,13 @@ describe("T-B16: schema default stays false", () => {
 describe("T-B18: manifest", () => {
   it("lib/setup/skill-default.js is a deploy file", () => {
     assert.ok(DEPLOY_FILES.includes("lib/setup/skill-default.js"));
+  });
+});
+
+describe("legacy value is an enumeration", () => {
+  it("an arbitrary legacy string is reported as invalid, never echoed", () => {
+    const cfg = { skills: { workshop: { autonomous: { mode: "<script>x" } } }, plugins: { entries: {} } };
+    assert.equal(resolveHostSkillWorkshopState(cfg).legacyIgnored, "invalid");
   });
 });
 
