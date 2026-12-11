@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import { applyControlUiWriteAction, controlActionTier, createFormTokenStore } from "../lib/setup/control-ui-write.js";
+import { applyControlUiWriteAction, controlActionTier, createFormTokenStore, writeResultText } from "../lib/setup/control-ui-write.js";
+import { RPC_RESULTS_DE } from "../dist/control-ui/jev-key/catalog-de.js";
 import { createControlUiHttpHandler, registerControlUiRuntime } from "../lib/setup/control-ui-plugin-runtime.js";
 import { projectSkillWorkshop } from "../lib/control-plane-projection.js";
 import { collectSkillWorkshopProposals } from "../lib/setup/skill-workshop-dashboard.js";
@@ -292,4 +293,35 @@ describe("skill actions: SPA classification matches the server", () => {
       assert.equal(controlActionTier(action, form({ agent: "main", proposal: ID })), "admin", action);
     }
   });
+});
+
+describe("7.27.0: typed Workshop refusals reach the dashboard", () => {
+  const CASES = {
+    workshop_target_archived: "skill_target_archived",
+    workshop_base_changed: "skill_base_changed",
+    workshop_revision_changed: "skill_revision_changed",
+    workshop_draft_queue_full: "skill_queue_full",
+  };
+
+  it("T-U1 approve maps each typed reason to its own code with an English and a German text", async () => {
+    for (const [reason, code] of Object.entries(CASES)) {
+      const deps = { logger: { warn() {} }, approveSkill: async () => ({ ok: false, reason }) };
+      const result = await applyControlUiWriteAction({ action: "skill.approve", form: form({ agent: "main", proposal: ID }), mode: "all", access: "admin", deps });
+      assert.deepEqual(result, { ok: false, code }, reason);
+      assert.ok(writeResultText(code), `English text for ${code}`);
+      assert.ok(RPC_RESULTS_DE[code], `German text for ${code}`);
+      assert.notEqual(writeResultText(code), RPC_RESULTS_DE[code]);
+    }
+    assert.match(writeResultText("skill_target_archived"), /archived in the OpenClaw Skill Workshop/);
+    assert.match(writeResultText("skill_target_archived"), /Nothing was changed/);
+    assert.match(RPC_RESULTS_DE.skill_target_archived, /archiviert/);
+    assert.match(RPC_RESULTS_DE.skill_target_archived, /Es wurde nichts verändert/);
+    // Unknown reasons keep the generic text.
+    const generic = await applyControlUiWriteAction({
+      action: "skill.approve", form: form({ agent: "main", proposal: ID }), mode: "all", access: "admin",
+      deps: { logger: { warn() {} }, approveSkill: async () => ({ ok: false, reason: "workshop_apply_failed" }) },
+    });
+    assert.equal(generic.code, "skill_failed");
+  });
+
 });
