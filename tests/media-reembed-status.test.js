@@ -1,0 +1,115 @@
+/**
+ * The read-only status of the media re-embedding (B1-13b, design 6.2): `lib/media/reembed-status.js` and `plur1bus.media.status`.
+ */
+import assert from "node:assert/strict";
+import { existsSync, lstatSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { after, describe, it } from "node:test";
+
+import { AGENT, buildEnv } from "./helpers/media-switch-env.js";
+import { readReembedStatus } from "../lib/media/reembed-status.js";
+import { createMediaAdmin } from "../lib/media/admin.js";
+import { makeTempDir } from "./helpers/temp-dir.js";
+
+const walk = (dir, acc = []) => {
+  if (!existsSync(dir)) return acc;
+  for (const name of readdirSync(dir)) {
+    const path = join(dir, name);
+    acc.push(path);
+    if (lstatSync(path).isDirectory()) walk(path, acc);
+  }
+  return acc;
+};
+
+describe("media re-embedding status", () => {
+  const envs = [];
+  after(async () => { for (const env of envs) await env.cleanup(); });
+  const make = async () => { const env = await buildEnv(); envs.push(env); return env; };
+  const read = (env, extra = {}) => readReembedStatus({
+    baseDbPath: env.base, builtEpoch: env.space.builtEpoch(), sealed: env.space.sealed(), targets: ["media-new"], queue: { waiting: 3, cap: 200, full: 1 }, ...extra,
+  });
+
+  it("T-V1/T-V3: creates no directory and no file, with a base path that does not exist and with one that holds nothing", () => {
+    const ghost = join(makeTempDir("media-status-"), "not-created");
+    const status = readReembedStatus({ baseDbPath: ghost, targets: ["media-new"] });
+    assert.equal(existsSync(ghost), false);
+    assert.equal(status.register.present, false);
+    assert.equal(status.latest.state, null);
+    assert.equal(status.latest.can.plan, true);
+    const empty = makeTempDir("media-status-empty-");
+    readReembedStatus({ baseDbPath: empty });
+    assert.deepEqual(walk(empty), []);
+    assert.deepEqual(status.queue, { waiting: 0, cap: 0, full: 0 });
+  });
+
+  it("T-V1: a status read of a real room changes nothing on the disk", async () => {
+    const env = await make();
+    await env.put(1);
+    const planned = await env.ready();
+    const before = walk(env.base).sort();
+    read(env);
+    read(env);
+    assert.deepEqual(walk(env.base).sort(), before);
+    assert.equal(planned.id.startsWith("media-"), true);
+  });
+
+  it("T-V2: holds numbers, booleans and codes only: no path, no row id, no reason text", async () => {
+    const env = await make();
+    const rows = [await env.put(1), await env.put(2), await env.put(4)];
+    env.space.blobsFor(AGENT).remove(rows[2].blobPath);
+    const planned = await env.ready();
+    const out = await env.runtime.switch({ id: planned.id, token: await env.runToken(planned.id) });
+    assert.equal(out.ok, true);
+    const text = JSON.stringify(read(env));
+    assert.ok(!text.includes(env.base), "no path");
+    for (const row of rows) assert.ok(!text.includes(row.id), "no row id");
+    assert.ok(!/blobs?\/|\.lance|\.json/.test(text));
+    const status = read(env);
+    assert.deepEqual(status.latest.discardPreview.stranded, { blob_missing: 1, too_large: 0, no_decoder: 0, blob_changed: 0, rejected: 0, modality_unsupported: 0, embed_failed: 0 });
+    assert.equal(status.register.retained[0].strandedRows, 1);
+    assert.equal(status.register.present, true);
+    assert.equal(status.register.sealed, true);
+  });
+
+  it("T-V4: the capability flags follow the state", async () => {
+    const env = await make();
+    await env.put(1);
+    await env.put(2);
+    assert.equal(read(env).latest.can.plan, true);
+    const planned = await env.plan();
+    let can = read(env).latest.can;
+    assert.deepEqual([can.plan, can.run, can.cancel, can.switch], [false, true, true, false]);
+    await env.run(planned);
+    can = read(env).latest.can;
+    assert.deepEqual([can.catchup, can.switch, can.cancel, can.run], [true, true, true, false]);
+    assert.equal(read(env).latest.state, "ready_to_switch");
+    await env.runtime.switch({ id: planned.id, token: await env.runToken(planned.id) });
+    can = read(env).latest.can;
+    assert.equal(can.switchback, true);
+    assert.equal(can.discardPrevious, true);
+    assert.equal(can.switch, false);
+    assert.equal(can.plan, false, "a restart is needed before the next plan");
+    await env.restart();
+    can = read(env).latest.can;
+    assert.deepEqual([can.plan, can.rollback], [true, true]);
+    await env.runtime.switchback({ id: planned.id, acknowledgeLostWrites: true });
+    await env.restart();
+    can = read(env).latest.can;
+    assert.deepEqual([can.discardRolledBack, can.switchback, can.discardPrevious], [true, false, false]);
+    const second = await env.ready("media-new");
+    await env.runtime.cancel({ id: second.id });
+    can = read(env).latest.can;
+    assert.equal(can.discardTarget, true);
+  });
+
+  it("the status method of the admin carries the block only for an enabled space and imports nothing otherwise", async () => {
+    const env = await make();
+    const base = { baseDbPath: env.base, restartRequired: async () => false, reembedTargets: async () => ["media-new"], builtEpoch: () => 0, sealed: () => false };
+    const off = createMediaAdmin({ ...base, liveConfig: () => ({ enabled: false }), writer: null });
+    assert.equal((await off.status()).reembed, undefined);
+    const on = createMediaAdmin({ ...base, liveConfig: () => ({ enabled: true }), writer: null });
+    const answer = await on.status();
+    assert.equal(answer.reembed.configured, true);
+    assert.deepEqual(answer.reembed.targets, ["media-new"]);
+  });
+});

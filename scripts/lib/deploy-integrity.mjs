@@ -502,6 +502,7 @@ export const DEPLOY_FILES = [
   "lib/media/active-profile.js",
   "lib/media/reembed-switch.js",
   "lib/media/reembed-tokens.js",
+  "lib/media/reembed-status.js",
   // ── media space, managed LiteRT-LM slot and catalog (B1-3) ─────────────────────
   "lib/local-inference/litert-install.js",
   "lib/local-inference/litert-output.js",

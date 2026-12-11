@@ -28,7 +28,7 @@ const FIELDS = {
   queue: ["operation", "action", "agent"],
   purge: ["operation", "agent", "olderThanDays"],
   delete: ["operation", "agent", "id", "withText", "listSnapshots"],
-  reembed: ["operation", "action", "profile", "id", "token"],
+  reembed: ["operation", "action", "profile", "id", "token", "for", "scope", "acknowledgeLostWrites", "deleteStranded", "confirmUniqueRows", "listSnapshots", "graceDays", "apply"],
 };
 /** The operations of `plur1bus.media.admin`. */
 export const MEDIA_OPERATIONS = Object.freeze(Object.keys(FIELDS));
@@ -37,19 +37,33 @@ const text = (value, max = 256) => typeof value === "string" && value.length > 0
 const optText = (value) => value === undefined || text(value);
 const posInt = (value) => Number.isSafeInteger(value) && value > 0 && value <= 1_099_511_627_776;
 
-const REEMBED_ACTIONS = ["report", "plan", "run", "pause", "status"];
-/** Per action: `report` takes nothing, `plan` a profile id, `run` an id and its token, `pause` an id, `status` an optional id. */
+const REEMBED_ACTIONS = ["report", "plan", "token", "run", "pause", "catchup", "cancel", "status", "switch", "switchback", "switchbackPreview", "rollback", "discard", "cleanup"];
+const REEMBED_EXTRAS = ["profile", "token", "for", "scope", "acknowledgeLostWrites", "deleteStranded", "confirmUniqueRows", "listSnapshots", "graceDays", "apply"];
+/**
+ * Strict fields per action (design 5.2). The request is checked without state: a token that only some states need (`discard` of a target takes none) is
+ * optional here and enforced by the runtime.
+ */
 function reembedFieldsOk(raw) {
   const action = raw.action ?? "report";
   if (!REEMBED_ACTIONS.includes(action)) return false;
   const has = (name) => raw[name] !== undefined;
   const id = () => text(raw.id, 128) && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(raw.id);
+  const bool = (name) => raw[name] === undefined || typeof raw[name] === "boolean";
+  // Only the listed extras may be present; every other one is refused.
+  const only = (...allowed) => REEMBED_EXTRAS.every((name) => allowed.includes(name) || !has(name));
   switch (action) {
-    case "report": return !has("profile") && !has("id") && !has("token");
-    case "plan": return text(raw.profile, 128) && !has("id") && !has("token");
-    case "run": return id() && text(raw.token, 1024) && !has("profile");
-    case "pause": return id() && !has("profile") && !has("token");
-    default: return (!has("id") || id()) && !has("profile") && !has("token");
+    case "report": return only();
+    case "plan": return text(raw.profile, 128) && !has("id") && only("profile");
+    case "token": return id() && (raw.for === "run" || raw.for === "discard-previous") && only("for");
+    case "run": case "catchup": case "switch": return id() && text(raw.token, 1024) && only("token");
+    case "pause": case "cancel": case "rollback": case "switchbackPreview": return id() && only();
+    case "switchback": return id() && bool("acknowledgeLostWrites") && only("acknowledgeLostWrites");
+    case "discard":
+      return id() && (raw.scope === undefined || ["target", "previous", "rolledBack"].includes(raw.scope)) && (raw.token === undefined || text(raw.token, 1024))
+        && bool("deleteStranded") && bool("confirmUniqueRows") && bool("listSnapshots") && (raw.deleteStranded === undefined || raw.scope === "previous")
+        && (raw.confirmUniqueRows === undefined || raw.scope !== "previous") && only("scope", "token", "deleteStranded", "confirmUniqueRows", "listSnapshots");
+    case "cleanup": return !has("id") && (raw.graceDays === undefined || (Number.isSafeInteger(raw.graceDays) && raw.graceDays >= 0 && raw.graceDays <= 3650)) && bool("apply") && only("graceDays", "apply");
+    default: return (!has("id") || id()) && only();
   }
 }
 
@@ -187,8 +201,11 @@ const VERB_OPTIONS = {
   enable: ["agent", "mode", "modality", "chatKind", "shadowEvaluated", ...Object.keys(LIMIT_OPTIONS)],
   disable: ["agent", "modality", "chatKind"], describe: ["maxPerHour"], ffmpeg: ["path"], ack: ["kind"], revoke: ["kind"],
   endpoint: ["kind", "profile", "model", "modalities", "remove"], purge: ["agent", "olderThan"],
-  delete: ["agent", "withText", "listSnapshots"], reembed: ["profile", "id", "token"],
+  delete: ["agent", "withText", "listSnapshots"],
+  reembed: ["profile", "id", "token", "for", "scope", "acknowledgeLostWrites", "deleteStranded", "confirmUniqueRows", "listSnapshots", "graceDays", "apply", "preview"],
 };
+/** The actions the command line offers (`switchbackPreview` is `switchback --preview`). */
+const CLI_REEMBED_ACTIONS = REEMBED_ACTIONS.filter((name) => name !== "switchbackPreview");
 const ALL_OPTIONS = [...new Set(Object.values(VERB_OPTIONS).flat())];
 /** The verbs of `openclaw plur1bus media`. */
 export const MEDIA_VERBS = Object.freeze(Object.keys(VERB_OPTIONS));
@@ -216,12 +233,21 @@ export function planMediaCommand(verb, first, options = {}) {
     case "retry": none(); return { type: "media", request: { operation: "queue", action: "retry", ...(options.agent ? { agent: word(options.agent) } : {}) } };
     case "detect": none(); return { type: "media", request: { operation: "detect" } };
     case "reembed": {
-      // `media reembed [report|plan|run|pause|status]`: without an action the read-only report.
-      if (first !== undefined && !REEMBED_ACTIONS.includes(first)) throw refuse();
-      const request = { operation: "reembed", ...(first ? { action: first } : {}), ...(options.profile ? { profile: word(options.profile) } : {}),
-        ...(options.id ? { id: word(options.id) } : {}), ...(options.token ? { token: word(options.token) } : {}) };
+      // `media reembed [report|plan|token|run|pause|catchup|cancel|status|switch|switchback|rollback|discard|cleanup]`: without an action the read-only report.
+      if (first !== undefined && !CLI_REEMBED_ACTIONS.includes(first)) throw refuse();
+      const action = first === "switchback" && options.preview === true ? "switchbackPreview" : first;
+      const request = { operation: "reembed", ...(action ? { action } : {}), ...(options.profile ? { profile: word(options.profile) } : {}),
+        ...(options.id ? { id: word(options.id) } : {}), ...(options.token ? { token: word(options.token) } : {}),
+        ...(options.for ? { for: word(options.for) } : {}), ...(options.scope ? { scope: word(options.scope) } : {}),
+        ...(options.acknowledgeLostWrites === true ? { acknowledgeLostWrites: true } : {}), ...(options.deleteStranded === true ? { deleteStranded: true } : {}),
+        ...(options.confirmUniqueRows === true ? { confirmUniqueRows: true } : {}), ...(options.listSnapshots === true ? { listSnapshots: true } : {}),
+        ...(options.graceDays !== undefined ? { graceDays: whole(options.graceDays) } : {}), ...(options.apply === true ? { apply: true } : {}) };
+      // The token of a switch, a catch-up and an irreversible discard is read hidden from stdin by the command, never taken from argv (`run` keeps `--token`).
+      const hidden = request.token === undefined && (["run", "catchup", "switch"].includes(action) || (action === "discard" && ["previous", "rolledBack"].includes(request.scope)));
+      // A placeholder keeps the request valid; the command replaces it with the hidden input before it sends.
+      if (hidden) request.token = "pending";
       validateMediaRequest(request);
-      return { type: "media", request };
+      return { type: "media", request, ...(request.token === "pending" ? { readToken: true } : {}) };
     }
     case "enable": {
       none();
@@ -291,16 +317,16 @@ export function mediaEgressNotice({ kind, host = "", litert = false }) {
  * Register `openclaw plur1bus media <verb>` on the maintenance root.
  * @param {object} root The `plur1bus` command.
  * @param {{callGateway?: Function, write?: (text: string) => void, setExitCode?: (code: number) => void,
- *   ask?: (question: string) => Promise<string>, interactive?: boolean}} [deps] Injection points for tests.
+ *   ask?: (question: string) => Promise<string>, interactive?: boolean, readToken?: () => Promise<string>}} [deps] Injection points for tests.
  */
 export function registerMediaCli(root, {
   callGateway, write = (line) => process.stdout.write(line), setExitCode = (code) => { process.exitCode = code; }, ask = null,
-  interactive = Boolean(process.stdin.isTTY),
+  interactive = Boolean(process.stdin.isTTY), readToken = null,
 } = {}) {
   const cmd = root.command("media")
     .description("Manage the media space (images and audio as vectors, opt-in)")
     .argument("<verb>", MEDIA_VERBS.join(", "))
-    .argument("[first]", "reembed: report, plan, run, pause or status; ffmpeg: detect, on or off; describe: on or off; queue: clear; ack, revoke, endpoint, canary: endpoint id; delete: row id")
+    .argument("[first]", "reembed: report, plan, token, run, pause, catchup, cancel, status, switch, switchback, rollback, discard or cleanup; ffmpeg: detect, on or off; describe: on or off; queue: clear; ack, revoke, endpoint, canary: endpoint id; delete: row id")
     .option("--json", "status, queue: print the JSON document")
     .option("--agent <id>", "queue, retry, purge, delete: agent (enable and disable refuse it: the block has no per-agent key)")
     .option("--mode <mode>", "enable: shadow or on")
@@ -312,14 +338,22 @@ export function registerMediaCli(root, {
     .option("--kind <kind>", "ack, revoke, endpoint: embedding or description")
     .option("--profile <id>", "endpoint: embedding profile with a media block; reembed plan: target profile")
     .option("--id <id>", "reembed run, pause, status: migration id")
-    .option("--token <token>", "reembed run: confirmation token of the plan")
+    .option("--token <token>", "reembed run: confirmation token of the plan (the other token actions read it hidden from stdin)")
+    .option("--for <purpose>", "reembed token: run or discard-previous")
+    .option("--scope <scope>", "reembed discard: target, previous or rolledBack")
+    .option("--acknowledge-lost-writes", "reembed switchback: accept that rows only the newer generation holds stay behind")
+    .option("--preview", "reembed switchback: only count what would stay behind")
+    .option("--delete-stranded", "reembed discard --scope previous: delete the rows that stayed behind (archive first)")
+    .option("--confirm-unique-rows", "reembed discard --scope rolledBack: archive and drop the rows only that generation holds")
+    .option("--grace-days <n>", "reembed cleanup: age of a cancelled or failed target")
+    .option("--apply", "reembed cleanup: remove (default: dry run)")
     .option("--model <name>", "endpoint: model name the server expects")
     .option("--modalities <list>", "endpoint: image,audio")
     .option("--remove", "endpoint: remove the block")
     .option("--store", "canary: store the reference vector of --modality in the profile")
     .option("--older-than <days>", "purge: only rows older than this many days")
     .option("--with-text", "delete: also forget the text row of the same source message")
-    .option("--list-snapshots", "delete: list the snapshots that still hold the medium");
+    .option("--list-snapshots", "delete, reembed discard: report the snapshots that still hold the medium");
   for (const name of Object.keys(LIMIT_OPTIONS)) {
     const flag = name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
     cmd.option(`--${flag} <n>`, `enable: operating limit ${name}`);
@@ -359,6 +393,16 @@ export function registerMediaCli(root, {
       return emit(result);
     }
     let request = plan.request;
+    if (plan.readToken === true) {
+      // Hidden input (or one line on a piped stdin): the token never enters argv, the shell history or the process list.
+      const read = readToken ?? (async () => (await import("../../lib/setup/reembedding-plugin-runtime.js")).readHiddenConfirmationToken());
+      try {
+        request = { ...request, token: await read() };
+      } catch (error) {
+        if (error instanceof Error && /token/i.test(error.message)) return emit({ ok: false, code: "token_required" });
+        throw error;
+      }
+    }
     let result = await send(MEDIA_ADMIN_METHOD, request, "operator.admin");
     // enable asks for the operating limits it is missing (spec 3.3); only when a person is at the terminal.
     if (request.operation === "enable" && result?.code === "limits_required" && interactive && typeof ask === "function") {
