@@ -3521,6 +3521,7 @@ export function createEngine(host, config, testOptions = {}) {
   let mediaSpacePromise = null;
   let mediaLifecyclePromise = null;
   let mediaWorker = null;
+  const mediaShutdownHooks = [];
   const mediaSpaceHandle = cfg.mediaSpace?.enabled === true
     ? Object.freeze({
         /** @returns {Promise<object>} The media space of this engine (created on first call). */
@@ -3550,6 +3551,10 @@ export function createEngine(host, config, testOptions = {}) {
         },
         /** Maintenance gate for the media worker (throws `migration_switching` while a re-embedding holds the gate). */
         assertWritable: (operation) => memoryMaintenanceGate.assertWritable(operation),
+        /** The maintenance gate itself, for the media re-embedding's freeze (`lib/media/reembed-runtime.js`). */
+        maintenanceGate: memoryMaintenanceGate,
+        /** @param {() => Promise<unknown>} hook Runs first at shutdown (the media re-embedding runtime stops its job here). */
+        addShutdownHook: (hook) => { if (typeof hook === "function") mediaShutdownHooks.push(hook); },
         /** @param {object|null} worker The media worker of the adapter (`engine/jobs/media-embed.js`); null unbinds it. */
         bindWorker: (worker) => { mediaWorker = worker ?? null; },
         /** @returns {object|null} The bound media worker, or null before it started. */
@@ -3557,6 +3562,9 @@ export function createEngine(host, config, testOptions = {}) {
         /** Close the media space when it was created; nothing to do otherwise. */
         shutdown: async () => {
           mediaLifecyclePromise = null;
+          for (const hook of mediaShutdownHooks.splice(0)) {
+            try { await hook(); } catch (error) { safeWarn(host.logger, "media.shutdown-hook", error); }
+          }
           // The worker writes through the pools below: it stops first (a no-op when the adapter handed it to a successor).
           const worker = mediaWorker;
           mediaWorker = null;

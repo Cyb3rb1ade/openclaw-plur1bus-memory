@@ -53,6 +53,7 @@ import { describeReembeddingForDashboard } from "../../lib/setup/reembedding-das
 import { registerDecisionCli } from "./register-local-decision.js";
 import { registerInstanceApi, registerInstanceCli } from "./register-instance-api.js";
 import { registerMediaApi, registerMediaCli } from "./register-media-api.js";
+import { pickMediaProfile } from "./register-media-worker.js";
 import { describeInstance, renderInstanceLine } from "../../lib/local-inference/view.js";
 import { registerSelftestRuntime } from "../../lib/setup/selftest-plugin-runtime.js";
 import { registerWorkspacePolicyRuntime } from "../../lib/setup/workspace-policy-plugin-runtime.js";
@@ -180,11 +181,38 @@ export function registerChatCommands(ctx) {
   // 7.27.0: status (operator.read) and admin (operator.admin) of the shared inference instance; full registration only.
   if (localInferenceRuntime) registerInstanceApi({ api, instance: localInferenceRuntime, logger: host.logger });
 
+  // 7.27.0 media re-embedding (B1-9): assembled on the first `media reembed` call, behind `mediaSpace.enabled` only (a dynamic import,
+  // nothing is loaded or created otherwise). An explicit admin action; nothing starts by itself.
+  let mediaReembedPromise = null;
+  const mediaReembedRuntime = () => {
+    if (cfg.mediaSpace?.enabled !== true || !mediaSpaceHandle) return Promise.resolve(null);
+    mediaReembedPromise ??= (async () => {
+      const [{ createMediaReembedRuntime }, { createMediaEmbeddingProvider }, { normalizeLocalInferenceConfig }, { resolveProfile }] = await Promise.all([
+        import("../../lib/media/reembed-runtime.js"),
+        import("../../lib/providers/embedding-media-inference.js"),
+        import("../../lib/local-inference/config.js"),
+        import("../../lib/local-inference/profiles.js"),
+      ]);
+      const localConfig = () => normalizeLocalInferenceConfig(cfg.localInference, { embeddingProvider: cfg.embedding?.provider });
+      const runtime = createMediaReembedRuntime({
+        baseDbPath, getSpace: () => mediaSpaceHandle.space(), maintenanceGate: mediaSpaceHandle.maintenanceGate,
+        pauseWorker: (agentId, fn) => { const worker = mediaWorker?.worker?.(); return worker?.withPaused ? worker.withPaused(agentId, fn) : fn(); },
+        currentProfile: () => pickMediaProfile(localConfig(), resolveProfile),
+        profiles: () => localConfig().embeddingProfiles.filter((profile) => profile.media),
+        createProvider: (profile) => createMediaEmbeddingProvider({ profile, registry: { current: () => localInferenceRuntime?.runtime?.() ?? null }, logger: host.logger, cls: "background" }),
+        logger: host.logger,
+      });
+      mediaSpaceHandle.addShutdownHook(() => runtime.shutdown());
+      return runtime;
+    })().catch((error) => { mediaReembedPromise = null; throw error; });
+    return mediaReembedPromise;
+  };
+
   // 7.27.0 media space (B1-10): status (operator.read) and admin (operator.admin). Registered without a block as well; the logic is a dynamic import.
   registerMediaApi({
     api, cfg, logger: host.logger,
     deps: {
-      baseDbPath, worker: () => mediaWorker?.worker?.() ?? null, instance: () => localInferenceRuntime,
+      baseDbPath, worker: () => mediaWorker?.worker?.() ?? null, instance: () => localInferenceRuntime, reembed: mediaReembedRuntime,
       lifecycle: () => mediaSpaceHandle?.lifecycle?.() ?? Promise.resolve(null),
       workspaceDirOf: (agentId) => host.workspaceDir(agentId),
       archiveDir: () => {

@@ -57,13 +57,21 @@ test("every runtime file the media packages added is in DEPLOY_FILES and exists"
   }
 });
 
-test("the docs say that media reembed is not wired, never that it reports or that plur1bus-reembedding runs the media space", () => {
+test("the docs say that media reembed is wired, ends at ready_to_switch and is not switchable, and never that it always answers runtime_unavailable", () => {
   for (const name of ["docs/media-space.md", "docs/reembedding.md"]) {
     const text = read(name);
-    assert.doesNotMatch(text, /liest nur den Bericht|zeigt in diesem Stand nur den Bericht|Lauf selbst geschieht über/, name);
-    assert.match(text, /runtime_unavailable/, name);
+    assert.doesNotMatch(text, /antwortet in diesem Stand immer|nicht verdrahtet|noch nicht migrierbar|ohne Aufrufer/, name);
+    assert.match(text, /media reembed/, name);
+    assert.match(text, /ready_to_switch/, name);
+    assert.match(text, /Umschalten[^.]*nicht gebaut/, name);
+    assert.match(text, /embed_failed/, name);
   }
+  assert.match(read("docs/media-space.md"), /reembed-runtime\.js/);
+  assert.match(read("docs/media-space.md"), /runtime_unavailable/, "without a block the answer is still runtime_unavailable");
+  assert.match(read("CHANGELOG.md"), /Medienraum, Re-Embedding angeschlossen/);
+  assert.doesNotMatch(read("CHANGELOG.md"), /antwortet in diesem Stand immer `runtime_unavailable`|noch nicht verdrahtet und antwortet/);
   assert.doesNotMatch(read("CHANGELOG.md"), /Umschalten, CLI und Dashboard folgen mit B1-10/);
+  assert.match(read("AGENTS.md"), /reembed-runtime\.js/);
 });
 
 test("media-space.md documents the tombstone, the verification of incomplete deletes and the ffmpeg child environment", () => {

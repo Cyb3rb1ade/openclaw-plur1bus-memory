@@ -28,7 +28,7 @@ const FIELDS = {
   queue: ["operation", "action", "agent"],
   purge: ["operation", "agent", "olderThanDays"],
   delete: ["operation", "agent", "id", "withText", "listSnapshots"],
-  reembed: ["operation"],
+  reembed: ["operation", "action", "profile", "id", "token"],
 };
 /** The operations of `plur1bus.media.admin`. */
 export const MEDIA_OPERATIONS = Object.freeze(Object.keys(FIELDS));
@@ -36,6 +36,22 @@ export const MEDIA_OPERATIONS = Object.freeze(Object.keys(FIELDS));
 const text = (value, max = 256) => typeof value === "string" && value.length > 0 && value.length <= max;
 const optText = (value) => value === undefined || text(value);
 const posInt = (value) => Number.isSafeInteger(value) && value > 0 && value <= 1_099_511_627_776;
+
+const REEMBED_ACTIONS = ["report", "plan", "run", "pause", "status"];
+/** Per action: `report` takes nothing, `plan` a profile id, `run` an id and its token, `pause` an id, `status` an optional id. */
+function reembedFieldsOk(raw) {
+  const action = raw.action ?? "report";
+  if (!REEMBED_ACTIONS.includes(action)) return false;
+  const has = (name) => raw[name] !== undefined;
+  const id = () => text(raw.id, 128) && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(raw.id);
+  switch (action) {
+    case "report": return !has("profile") && !has("id") && !has("token");
+    case "plan": return text(raw.profile, 128) && !has("id") && !has("token");
+    case "run": return id() && text(raw.token, 1024) && !has("profile");
+    case "pause": return id() && !has("profile") && !has("token");
+    default: return (!has("id") || id()) && !has("profile") && !has("token");
+  }
+}
 
 /**
  * Strict field check of one administrator request. Unknown keys and values outside the closed sets throw `denied_value`.
@@ -61,8 +77,10 @@ export function validateMediaRequest(raw) {
         return typeof raw.on === "boolean" && (raw.maxPerHour === undefined || (Number.isSafeInteger(raw.maxPerHour) && raw.maxPerHour > 0 && raw.maxPerHour <= 100_000));
       case "ffmpeg":
         return ["detect", "on", "off"].includes(raw.action) && (raw.path === undefined || (text(raw.path, 1024) && raw.path.startsWith("/") && !raw.path.includes("..")));
-      case "detect": case "reembed":
+      case "detect":
         return true;
+      case "reembed":
+        return reembedFieldsOk(raw);
       case "queue":
         return (raw.action === "retry" || raw.action === "clear") && optText(raw.agent);
       case "purge":
@@ -82,7 +100,7 @@ export function validateMediaRequest(raw) {
  * Register the two Gateway methods. Registered also without a `mediaSpace` block: the first `enable` runs through them.
  * @param {{api: object, cfg?: object, deps?: {writer?: object|null, worker?: Function, instance?: Function, lifecycle?: Function,
  *   baseDbPath?: string, workspaceDirOf?: Function, archiveDir?: Function, snapshots?: Function, findLinkedText?: Function,
- *   forgetText?: Function, reembedReport?: Function, shadowCounters?: Function, now?: Function}, logger?: object}} options
+ *   forgetText?: Function, reembed?: Function, shadowCounters?: Function, now?: Function}, logger?: object}} options
  *   `deps.shadowCounters` and the other callbacks are read at call time.
  * @returns {boolean} True when the methods were registered.
  */
@@ -169,7 +187,7 @@ const VERB_OPTIONS = {
   enable: ["agent", "mode", "modality", "chatKind", "shadowEvaluated", ...Object.keys(LIMIT_OPTIONS)],
   disable: ["agent", "modality", "chatKind"], describe: ["maxPerHour"], ffmpeg: ["path"], ack: ["kind"], revoke: ["kind"],
   endpoint: ["kind", "profile", "model", "modalities", "remove"], purge: ["agent", "olderThan"],
-  delete: ["agent", "withText", "listSnapshots"], reembed: [],
+  delete: ["agent", "withText", "listSnapshots"], reembed: ["profile", "id", "token"],
 };
 const ALL_OPTIONS = [...new Set(Object.values(VERB_OPTIONS).flat())];
 /** The verbs of `openclaw plur1bus media`. */
@@ -197,7 +215,14 @@ export function planMediaCommand(verb, first, options = {}) {
       return { type: "queue", json: options.json === true, ...(options.agent ? { agent: word(options.agent) } : {}) };
     case "retry": none(); return { type: "media", request: { operation: "queue", action: "retry", ...(options.agent ? { agent: word(options.agent) } : {}) } };
     case "detect": none(); return { type: "media", request: { operation: "detect" } };
-    case "reembed": none(); return { type: "media", request: { operation: "reembed" } };
+    case "reembed": {
+      // `media reembed [report|plan|run|pause|status]`: without an action the read-only report.
+      if (first !== undefined && !REEMBED_ACTIONS.includes(first)) throw refuse();
+      const request = { operation: "reembed", ...(first ? { action: first } : {}), ...(options.profile ? { profile: word(options.profile) } : {}),
+        ...(options.id ? { id: word(options.id) } : {}), ...(options.token ? { token: word(options.token) } : {}) };
+      validateMediaRequest(request);
+      return { type: "media", request };
+    }
     case "enable": {
       none();
       const limits = Object.fromEntries(Object.keys(LIMIT_OPTIONS).filter((name) => options[name] !== undefined).map((name) => [name, whole(options[name])]));
@@ -275,7 +300,7 @@ export function registerMediaCli(root, {
   const cmd = root.command("media")
     .description("Manage the media space (images and audio as vectors, opt-in)")
     .argument("<verb>", MEDIA_VERBS.join(", "))
-    .argument("[first]", "ffmpeg: detect, on or off; describe: on or off; queue: clear; ack, revoke, endpoint, canary: endpoint id; delete: row id")
+    .argument("[first]", "reembed: report, plan, run, pause or status; ffmpeg: detect, on or off; describe: on or off; queue: clear; ack, revoke, endpoint, canary: endpoint id; delete: row id")
     .option("--json", "status, queue: print the JSON document")
     .option("--agent <id>", "queue, retry, purge, delete: agent (enable and disable refuse it: the block has no per-agent key)")
     .option("--mode <mode>", "enable: shadow or on")
@@ -285,7 +310,9 @@ export function registerMediaCli(root, {
     .option("--max-per-hour <n>", "describe on: image descriptions per hour")
     .option("--path <path>", "ffmpeg: absolute path of the binary")
     .option("--kind <kind>", "ack, revoke, endpoint: embedding or description")
-    .option("--profile <id>", "endpoint: embedding profile with a media block")
+    .option("--profile <id>", "endpoint: embedding profile with a media block; reembed plan: target profile")
+    .option("--id <id>", "reembed run, pause, status: migration id")
+    .option("--token <token>", "reembed run: confirmation token of the plan")
     .option("--model <name>", "endpoint: model name the server expects")
     .option("--modalities <list>", "endpoint: image,audio")
     .option("--remove", "endpoint: remove the block")

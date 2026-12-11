@@ -37,6 +37,8 @@ Ist `uses.decision` nicht `off`, startet der Decision-Controller seinen eigenen 
 
 ### Platz `media` (LiteRT-LM)
 
+**Modellname und Backend:** LiteRT-LM liest den Parameter `model` als `<id>[,<backend>[,<max-tokens>]]`, `/v1/models` listet nur die Id. Ohne Backend gilt das Default der Modell-Metadaten, auf einem Server ohne GPU also ein Fehlerfall. Erlaubt ist darum für `litert-lm` genau `,cpu`, `,gpu` oder `,npu` und danach optional `,<positive Ganzzahl>` (etwa `embeddinggemma2,cpu`), im Profilfeld `model` und in `endpoints[].mediaEmbedding.model` eines `litert-lm`-Endpunkts. Für alle anderen Zwecke und Backends bleibt das Komma verboten. Der verwaltete Platz sendet `<id>,cpu` (Probe, Canary, Worker gleich). Das Suffix ist Teil der Identität: Es steht im Profil-`model`, ein Endpunkt muss dasselbe Suffix tragen, ein anderes Backend ist ein anderes Profil. Wer die Identität auch für den verwalteten Platz an die CPU binden will, schreibt `,cpu` ins Profil. Die Bereitschaft vergleicht die Id ohne Suffix mit `/v1/models`.
+
 Der Platz bettet Bilder und Audio mit EmbeddingGemma 2 (`embeddinggemma2-litertlm`, 768 Dimensionen) ein. Er liegt unter `<Zustand>/_local-inference/_litert/` (`venv/`, `home/`, `dl/`, `tmp/`, `pip-cache/`, `state.json`; Verzeichnisse `0700`, Dateien `0600`).
 
 Installation nur per Admin: `openclaw plur1bus instance install --slot media --model embeddinggemma2-litertlm [--wheel-dir <pfad>] [--accept-download] [--wait]`.

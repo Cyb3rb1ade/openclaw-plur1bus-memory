@@ -459,6 +459,7 @@ export const DEPLOY_FILES = [
   "lib/local-inference/decision-handle.js",
   "lib/local-inference/endpoint-policy.js",
   "lib/local-inference/probe-adapters.js",
+  "lib/local-inference/litert-model-name.js",
   "lib/local-inference/probe.js",
   "lib/local-inference/profiles.js",
   "lib/local-inference/preparation.js",
@@ -494,6 +495,7 @@ export const DEPLOY_FILES = [
   "lib/media/admin.js",
   "lib/media/reconcile.js",
   "lib/media/reembed.js",
+  "lib/media/reembed-runtime.js",
   // ── media space, managed LiteRT-LM slot and catalog (B1-3) ─────────────────────
   "lib/local-inference/litert-install.js",
   "lib/local-inference/litert-output.js",

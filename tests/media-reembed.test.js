@@ -218,14 +218,19 @@ describe("media re-embedding (spec v2 chapter 11)", () => {
     assert.equal(out[0].vector.length, MEDIA_VECTOR_DIM);
   });
 
-  it("an outage of the endpoint becomes EMBEDDER_UNAVAILABLE (waited out), a permanent refusal fails the row", async () => {
+  it("an outage of the endpoint becomes EMBEDDER_UNAVAILABLE (waited out), a permanent refusal leaves the row behind", async () => {
     const env = await build();
     const planned = await env.coordinator.plan({ id: "m8", space: "media", target: { fingerprint: targetFp } });
     const rows = await env.backend.readSourceRowsByIds(`${AGENT}/memories`, [env.written.img1.id], { withVector: false });
     const outage = { embedMedia: async () => ({ ok: false, code: "no-candidate" }) };
     await assert.rejects(env.media.rowEmbedder({ record: planned.record, rows, provider: outage }), (e) => e.code === "EMBEDDER_UNAVAILABLE" && e.reason === "no-candidate");
+    for (const code of ["http-502", "http-503", "http-504"]) {
+      await assert.rejects(env.media.rowEmbedder({ record: planned.record, rows, provider: { embedMedia: async () => ({ ok: false, code }) } }), (e) => e.code === "EMBEDDER_UNAVAILABLE" && e.reason === "unavailable", code);
+    }
+    assert.deepEqual(env.media.excludedRows(), [], "an outage never excludes a row");
     const refused = { embedMedia: async () => ({ ok: false, code: "unsupported-format" }) };
-    await assert.rejects(env.media.rowEmbedder({ record: planned.record, rows, provider: refused }), (e) => e.code === "MEDIA_ROW_UNEMBEDDABLE" && e.reason === "unsupported-format");
+    assert.deepEqual(await env.media.rowEmbedder({ record: planned.record, rows, provider: refused }), [], "the row is left out, the batch does not fail");
+    assert.deepEqual(env.media.excludedRows().map((row) => [row.id, row.reason]), [[env.written.img1.id, "unsupported-format"]]);
   });
 
   it("a text row with BigInt validity columns (int64 from LanceDB) hashes like the same row with Numbers instead of throwing", () => {
@@ -252,7 +257,8 @@ describe("media re-embedding (spec v2 chapter 11)", () => {
     const [row] = await env.backend.readSourceRowsByIds(`${AGENT}/memories`, [env.written.img1.id], { withVector: false });
     await assert.rejects(env.media.rowEmbedder({ record: planned.record, rows: [{ ...row, agentId: "other" }], provider: env.provider }), (e) => e.code === "MEDIA_ROW_UNEMBEDDABLE");
     const [changed] = await env.space.store.withReadDb(AGENT, async (db) => [await db.getById(env.written.changed.id)], []);
-    await assert.rejects(env.media.rowEmbedder({ record: planned.record, rows: [{ ...changed, agentId: AGENT }], provider: env.provider }), (e) => e.code === "MEDIA_ROW_UNEMBEDDABLE");
+    assert.deepEqual(await env.media.rowEmbedder({ record: planned.record, rows: [{ ...changed, agentId: AGENT }], provider: env.provider }), [], "a changed copy stays behind");
+    assert.equal(env.media.excludedRows()[0].reason, "blob_changed");
     assert.equal(env.calls.length, 0);
   });
 
