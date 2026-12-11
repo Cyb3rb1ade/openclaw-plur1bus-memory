@@ -3526,7 +3526,7 @@ export function renderMediaCard(doc, ctx) {
         if (!rate.ok) return invalid("maxPerHour");
         patch({ error: null });
         return admin("describe", { operation: "describe", on: true, ...(rate.value ? { maxPerHour: rate.value } : {}) });
-      }, { key: "describe", primary: !describeOn }),
+      }, { key: "describe" }),
       describeOn ? button(t("mediaRateSaveBtn"), () => {
         const rate = rateOf(String(Number(cfg.describe?.maxPerHour) > 0 ? cfg.describe.maxPerHour : ""));
         if (!rate.ok || !rate.value) return invalid("maxPerHour");
@@ -3546,7 +3546,7 @@ export function renderMediaCard(doc, ctx) {
         if (path === null) return invalid("path");
         patch({ error: null });
         return admin("ffmpeg-on", { operation: "ffmpeg", action: "on", ...(path ? { path } : {}) });
-      }, { key: "ffmpeg-on", disabled: raw.ffmpeg?.enabled === true && !String(draft().ffmpegPath ?? "").trim(), primary: true }),
+      }, { key: "ffmpeg-on", disabled: raw.ffmpeg?.enabled === true && !String(draft().ffmpegPath ?? "").trim() }),
       button(t("mediaFfmpegOff"), () => admin("ffmpeg-off", { operation: "ffmpeg", action: "off" }), { key: "ffmpeg-off", disabled: raw.ffmpeg?.enabled !== true })));
 
   // 5. Endpoints: egress per purpose, canary, model, removal. Each of them is its own click.

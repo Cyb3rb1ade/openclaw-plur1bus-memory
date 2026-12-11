@@ -906,7 +906,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
       },
         el(doc, "div", { className: "pb-modal" },
           el(doc, "h3", { className: "pb-panel-title", text: dlg.title }),
-          el(doc, "p", { className: "pb-panel-desc", text: dlg.body }),
+          el(doc, "p", { className: "pb-panel-desc", style: { whiteSpace: "pre-line" }, text: dlg.body }),
           el(doc, "div", { className: "pb-row", style: { justifyContent: "flex-end", marginTop: "6px" } },
             el(doc, "button", { type: "button", className: "pb-btn", text: t("cancel"), onClick: closeModal }),
             confirmBtn,
