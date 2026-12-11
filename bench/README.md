@@ -346,6 +346,9 @@ node media-bench.mjs fetch                        # Trockenlauf: zeigt nur die Q
 node media-bench.mjs fetch --yes-download         # einmalig laden (Besitzer), Lizenz je Datei
                                                     # sequenziell, Bilder als 960-px-Vorschau; bei Wikimedia-Drosselung (429) Abbruch, spaeter wiederholen (setzt fort)
 node media-bench.mjs fetch --yes-download --only noise   # nur das Rauschkorpus (noise/corpus.jsonl), deutsche Wikipedia
+                                                    # Wikimedia verlangt fuer Skripte eine Kontaktangabe im User-Agent (E-Mail, Website oder
+                                                    # Wiki-Konto), sonst drosselt oder sperrt es (HTTP 429): --user-agent "<Name/Version (Kontakt)>"
+                                                    # setzen; gilt fuer alle Netzaufrufe von fetch, ohne Schalter bleibt die Vorgabe
 node media-bench.mjs run --estimate --stages recall,text-impact,fused --reps 3 \
   --rerank-model rerank-v5.0-fast --cohere-cap 2000000   # nur schätzen: kein Netz, keine Schlüssel
 node media-bench.mjs run --media-endpoint http://127.0.0.1:PORT --name erst \

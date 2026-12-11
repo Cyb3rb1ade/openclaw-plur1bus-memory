@@ -42,7 +42,7 @@ import { renderRepsReport, summarizeReps } from "./lib/media-reps.mjs";
 import { ALL_STAGES, renderReport, runMeasurement } from "./lib/media-run.mjs";
 
 const HERE = process.env.BENCH_HOME || dirname(fileURLToPath(import.meta.url));
-const FLAGS_WITH_VALUE = new Set(["name", "media-endpoint", "media-model", "media-api-key-env", "chat-endpoint", "chat-model", "chat-api-key-env", "rerank-model", "stages", "variants", "query-prefixes", "relative-gate", "min-score", "max-slots", "rerank-docs", "doc-chars", "top-n", "limit", "cohere-cap", "reps", "latency-samples", "latency-idle-ms", "ffmpeg", "manifest", "data-dir", "db-dir", "results-dir", "only"]);
+const FLAGS_WITH_VALUE = new Set(["name", "media-endpoint", "media-model", "media-api-key-env", "chat-endpoint", "chat-model", "chat-api-key-env", "rerank-model", "stages", "variants", "query-prefixes", "relative-gate", "min-score", "max-slots", "rerank-docs", "doc-chars", "top-n", "limit", "cohere-cap", "reps", "latency-samples", "latency-idle-ms", "ffmpeg", "manifest", "data-dir", "db-dir", "results-dir", "only", "user-agent"]);
 
 /**
  * Kommandozeile lesen.
@@ -59,6 +59,7 @@ export function parseMediaArgs(argv) {
     if (FLAGS_WITH_VALUE.has(key)) {
       if (i + 1 >= argv.length) throw new Error(`--${key} braucht einen Wert`);
       flags[key] = argv[++i];
+      if (key === "user-agent" && !/^[\x20-\x7e]{1,300}$/.test(flags[key])) throw new Error("--user-agent erwartet 1 bis 300 druckbare ASCII-Zeichen (keine Zeilenumbrueche oder Steuerzeichen)");
     } else flags[key] = true;
   }
   return { command: positional.shift() ?? null, positional, flags };
@@ -205,19 +206,20 @@ export async function main(argv, io = {}) {
       return 0;
     }
     const fetchImpl = io.fetch ?? globalThis.fetch;
+    const uaOpt = typeof flags["user-agent"] === "string" ? { userAgent: flags["user-agent"] } : {};
     const buildNoise = async () => {
       if (!noiseCfg) { log("Rauschkorpus: Manifest nennt noiseCorpus.path nicht."); return onlyNoise ? 1 : 0; }
       try {
-        const r = await buildNoiseCorpus({ manifest, dataDir, fetch: fetchImpl, pauseMs: io.noisePauseMs ?? io.pauseMs ?? 1000, log, ...(io.sleep ? { sleep: io.sleep } : {}) });
+        const r = await buildNoiseCorpus({ manifest, dataDir, fetch: fetchImpl, ...uaOpt, pauseMs: io.noisePauseMs ?? io.pauseMs ?? 1000, log, ...(io.sleep ? { sleep: io.sleep } : {}) });
         log(r.skipped ? `Rauschkorpus: ${r.path} vorhanden, nichts geladen` : `Rauschkorpus: ${r.written} Absaetze nach ${r.path} (${r.requests} Anfragen, ${(r.bytes / 1024).toFixed(0)} KiB, ${(r.ms / 1000).toFixed(1)} s)`);
         return 0;
       } catch (error) { log(`Rauschkorpus: Fehler: ${redactError(error)}`); return 1; }
     };
     if (onlyNoise) return buildNoise();
-    const { items: resolved, skipped } = await resolveCollections(manifest, { fetch: fetchImpl, pauseMs: io.pauseMs ?? 2000 });
+    const { items: resolved, skipped } = await resolveCollections(manifest, { fetch: fetchImpl, ...uaOpt, pauseMs: io.pauseMs ?? 2000 });
     mkdirSync(dataDir, { recursive: true });
     writeFileSync(resolveBelow(dataDir, "resolved.json"), `${JSON.stringify({ items: resolved, skipped }, null, 2)}\n`);
-    const res = await downloadCorpus([...(manifest.items ?? []), ...resolved], { dataDir, fetch: fetchImpl, log, concurrency: 1, pauseMs: io.downloadPauseMs ?? io.pauseMs ?? 1500, ...(io.sleep ? { sleep: io.sleep } : {}) });
+    const res = await downloadCorpus([...(manifest.items ?? []), ...resolved], { dataDir, fetch: fetchImpl, ...uaOpt, log, concurrency: 1, pauseMs: io.downloadPauseMs ?? io.pauseMs ?? 1500, ...(io.sleep ? { sleep: io.sleep } : {}) });
     log(`geladen ${res.downloaded}, vorhanden ${res.reused}, Fehler ${res.failed.length}; uebersprungen (Lizenz, Duplikat, dev-Satz; nach Sammlung): ${JSON.stringify(skipped)}`);
     if (res.stoppedEarly) log(`Abbruch: Wikimedia drosselt (HTTP 429); ${res.notAttempted} Datei(en) nicht versucht. fetch --yes-download spaeter erneut starten, geladene Dateien bleiben erhalten.`);
     for (const f of res.failed) log(`  Fehler ${f.id}: ${f.error}`);

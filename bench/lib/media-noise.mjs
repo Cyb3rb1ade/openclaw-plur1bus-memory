@@ -17,7 +17,7 @@ import { resolveBelow } from "./media-corpus.mjs";
 export const NOISE_LICENSE = "CC-BY-SA-3.0 OR GFDL";
 export const NOISE_DEFAULTS = Object.freeze({ count: 3000, seed: 727, perArticle: 2, rowsPerRequest: 10, dataset: "wikimedia/wikipedia", config: "20231101.de", split: "train" });
 const HOST = "datasets-server.huggingface.co";
-const USER_AGENT = "plur1bus-media-bench/1.0 (benchmark corpus)";
+const DEFAULT_USER_AGENT = "plur1bus-media-bench/1.0 (benchmark corpus)";
 const MAX_BODY = 32 * 1024 * 1024;
 
 /**
@@ -84,13 +84,13 @@ export function pickParagraphs(article, { seed = NOISE_DEFAULTS.seed, perArticle
   return picks.map((index) => ({ index, text: cands[index] }));
 }
 
-async function getJson(fetchImpl, url, { sleep, pauseMs, retries = 5, maxWaitSeconds = 300 }) {
+async function getJson(fetchImpl, url, { sleep, pauseMs, userAgent = DEFAULT_USER_AGENT, retries = 5, maxWaitSeconds = 300 }) {
   if (new URL(url).hostname !== HOST) throw new Error(`Host ${new URL(url).hostname} nicht zugelassen`);
   for (let attempt = 0; ; attempt++) {
     if (pauseMs > 0) await sleep(pauseMs);
     let res;
     try {
-      res = await fetchImpl(url, { headers: { "user-agent": USER_AGENT }, redirect: "manual" });
+      res = await fetchImpl(url, { headers: { "user-agent": userAgent }, redirect: "manual" });
     } catch (error) {
       // Netzwerkfehler (z. B. "fetch failed"): mit Wartezeit wiederholen
       if (attempt < retries) { await sleep(Math.min(maxWaitSeconds * 1000, 5000 * 2 ** attempt)); continue; }
@@ -135,10 +135,10 @@ async function discard(res) {
 
 /**
  * Rauschkorpus bauen (Netz, nur bei `fetch --yes-download`). Eine vorhandene Datei bleibt unveraendert.
- * @param {{manifest: object, dataDir: string, fetch: typeof fetch, sleep?: (ms: number) => Promise<void>, pauseMs?: number, log?: (line: string) => void}} deps
+ * @param {{manifest: object, dataDir: string, fetch: typeof fetch, userAgent?: string, sleep?: (ms: number) => Promise<void>, pauseMs?: number, log?: (line: string) => void}} deps
  * @returns {Promise<{skipped?: boolean, written?: number, requests?: number, rows?: number, bytes?: number, ms?: number, path: string}>}
  */
-export async function buildNoiseCorpus({ manifest, dataDir, fetch: fetchImpl, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), pauseMs = 1000, log = () => {} }) {
+export async function buildNoiseCorpus({ manifest, dataDir, fetch: fetchImpl, userAgent = DEFAULT_USER_AGENT, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), pauseMs = 1000, log = () => {} }) {
   const s = noiseSettings(manifest);
   if (!s) throw new Error("Manifest nennt kein noiseCorpus.path");
   const path = resolveBelow(dataDir, s.path);
@@ -146,7 +146,7 @@ export async function buildNoiseCorpus({ manifest, dataDir, fetch: fetchImpl, sl
   const t0 = Date.now();
   const base = `https://${HOST}`;
   const q = `dataset=${encodeURIComponent(s.dataset)}&config=${encodeURIComponent(s.config)}&split=${encodeURIComponent(s.split)}`;
-  const size = await getJson(fetchImpl, `${base}/size?${q}`, { sleep, pauseMs: 0 });
+  const size = await getJson(fetchImpl, `${base}/size?${q}`, { sleep, pauseMs: 0, userAgent });
   const numRows = Number(size?.size?.config?.num_rows ?? size?.size?.splits?.find?.((x) => x.split === s.split)?.num_rows);
   if (!Number.isInteger(numRows) || numRows < 1) throw new Error("Zeilen-Dienst nennt keine Zeilenzahl");
   const length = Math.min(s.rowsPerRequest, numRows);
@@ -161,7 +161,7 @@ export async function buildNoiseCorpus({ manifest, dataDir, fetch: fetchImpl, sl
   let rows = 0;
   for (const offset of offsets) {
     if (lines.length >= s.count) break;
-    const body = await getJson(fetchImpl, `${base}/rows?${q}&offset=${offset}&length=${length}`, { sleep, pauseMs });
+    const body = await getJson(fetchImpl, `${base}/rows?${q}&offset=${offset}&length=${length}`, { sleep, pauseMs, userAgent });
     requests++;
     for (const r of body?.rows ?? []) {
       const art = r?.row;
