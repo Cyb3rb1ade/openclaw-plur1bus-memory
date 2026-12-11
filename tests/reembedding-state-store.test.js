@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -9,7 +9,7 @@ import {
   createMigrationConfirmation,
   verifyMigrationConfirmation,
 } from "../lib/reembedding/confirmation.js";
-import { createMigrationStateStore } from "../lib/reembedding/state-store.js";
+import { createMigrationStateStore, readMigrationStateFile } from "../lib/reembedding/state-store.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
 describe("durable reembedding state and confirmations", () => {
@@ -351,5 +351,19 @@ describe("durable reembedding state and confirmations", () => {
     const store = createMigrationStateStore({ stateRoot });
     writeFileSync(join(control, "reembedding-state.json"), "{broken", { mode: 0o600 });
     assert.throws(() => store.list(), (error) => error?.code === "reembedding_state_invalid");
+  });
+
+  it("the read-only reader creates nothing, reads an empty state for a missing file and validates like the store", async () => {
+    const root = join(stateRoot, "fresh");
+    assert.deepEqual(readMigrationStateFile(root), { schemaVersion: 1, revision: 0, migrations: {} });
+    assert.equal(existsSync(root), false, "the reader never creates the state root");
+    const store = createMigrationStateStore({ stateRoot });
+    await store.create({
+      id: "migration-read-only", state: "planned", planDigest: `sha256:${"a".repeat(64)}`,
+      source: { generation: "generation-source", versions: [] }, target: { generation: "generation-new", fingerprintId: `embedding:v1:sha256:${"d".repeat(64)}` },
+    });
+    assert.equal(readMigrationStateFile(stateRoot).migrations["migration-read-only"].state, "planned");
+    writeFileSync(join(stateRoot, "control", "reembedding-state.json"), "{broken", { mode: 0o600 });
+    assert.throws(() => readMigrationStateFile(stateRoot), (error) => error?.code === "reembedding_state_invalid");
   });
 });
