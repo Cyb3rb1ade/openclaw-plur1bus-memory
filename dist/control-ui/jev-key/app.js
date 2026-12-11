@@ -447,7 +447,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
     snapshot: normalizeStatusPayload(null),
     // 7.27.0: status of the shared inference instance ({data, error}); stays null without a `localInference` block.
     instance: null,
-    // 7.27.0: status of the media space ({data, error}); asked for administrators only, stays null otherwise.
+    // 7.27.0: status of the media space ({data, error}); asked of every connected host (operator.read); only administrators see buttons.
     media: null,
     // 7.27.0: text fields of the media card and the last answer of an administrator action (codes and numbers only).
     mediaDraft: {},
@@ -626,7 +626,8 @@ export function mountPlur1busApp(container, initialContext = {}) {
     }
   }
 
-  // The media card asks only for administrators: everyone else sends no extra request and sees no card without a configuration.
+  // Every connected host reads the media status (operator.read); readers see counters of a configured space only, only administrators see buttons.
+  // A failed reload keeps the last data (state.media is replaced only on success).
   async function loadMedia() {
     if (disposed) return;
     if (typeof host?.request !== "function") {
@@ -637,9 +638,9 @@ export function mountPlur1busApp(container, initialContext = {}) {
       const res = await host.request(MEDIA_STATUS_METHOD, {});
       state.media = res && typeof res === "object" && res.ok !== false && res.configured !== undefined
         ? { data: res, error: null }
-        : { data: null, error: typeof res?.code === "string" ? res.code : "failed" };
+        : { data: state.media?.data ?? null, error: typeof res?.code === "string" ? res.code : "failed" };
     } catch {
-      state.media = { data: null, error: "failed" };
+      state.media = { data: state.media?.data ?? null, error: "failed" };
     }
   }
 
@@ -669,6 +670,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
       return res;
     } catch {
       state.busyKeys.delete(busyKey);
+      state.mediaLast = { ok: false, code: "failed", text: t("lblActionFailedToast") };
       pushToast(t("lblActionFailedToast"), "is-danger");
       render();
       return { ok: false, code: "failed" };

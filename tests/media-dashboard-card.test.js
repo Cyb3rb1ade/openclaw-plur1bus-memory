@@ -19,7 +19,7 @@ function status(over = {}) {
     config: {
       modalities: { image: true, audio: false }, capture: { mode: "shadow", chatKinds: { direct: true, group: false }, sinceMs: 0 },
       recall: { mode: "off" }, describe: { enabled: false, maxPerHour: 0 }, transcode: { ffmpeg: false },
-      storage: { retentionDays: 30, archiveRetentionDays: 30, snapshot: "keep" },
+      storage: { retentionDays: 45, archiveRetentionDays: 30, snapshot: "keep" },
       limits: { maxFileBytes: 1000, maxAudioSeconds: 60, maxImagePixels: 0, maxBlobBytes: 0, maxStoreBytes: 0, missing: ["maxImagePixels", "maxBlobBytes", "maxStoreBytes"] },
       ...over.config,
     },
@@ -29,7 +29,7 @@ function status(over = {}) {
     instance: {
       uses: { mediaEmbedding: "auto", imageDescription: "off" },
       endpoints: [{
-        id: "gpu1", host: "gpu1.example.ts.net:8443", state: "healthy", description: SECRET_TEXT,
+        id: "gpu1", host: "gpu1.example.ts.net:8443", backend: "litert-lm", state: "healthy", description: SECRET_TEXT,
         media: {
           embedding: { enabled: true, profile: "p-media", modalities: ["image", "audio"], egress: { required: true, acknowledged: true }, capabilities: { image: { ok: true, verified: "canary" }, audio: { ok: true, verified: "declared+probed" } } },
           description: { enabled: true, egress: { required: true, acknowledged: false }, capabilities: null },
@@ -226,6 +226,10 @@ test("egress dialogs name host, modalities, plain text, request texts and LiteRT
   action(unacked.node, "egress-gpu1-mediaEmbedding").click();
   const body = unacked.dialogs[0].body;
   for (const part of [/gpu1\.example\.ts\.net:8443/, /image, audio/, /Bild- und Audiobytes/, /Klartext/, /Anfrage des Medien-Arms/, /Anfragetexte/, /LiteRT-LM/, /Authentifizierung/, /Dateipfade/]) assert.match(body, part);
+  const llama = setup({ data: (() => { const d = status(); d.instance.endpoints[0].backend = "llama-server"; d.instance.endpoints[0].media.embedding.egress.acknowledged = false; return d; })() });
+  action(llama.node, "egress-gpu1-mediaEmbedding").click();
+  assert.doesNotMatch(llama.dialogs[0].body, /LiteRT|Authentifizierung/);
+  assert.match(llama.dialogs[0].body, /Klartext/);
   await unacked.dialogs[0].onConfirm();
   assert.equal(unacked.calls[0].request.operation, "acknowledge-media-egress");
   assert.equal(unacked.calls[0].request.kind, "mediaEmbedding");
@@ -282,12 +286,13 @@ test("queue retry runs at once, clear and purge and the report sit behind dialog
   action(s.node, "retry").click();
   assert.deepEqual(s.calls[0].request, { operation: "queue", action: "retry" });
   action(s.node, "queue-clear").click();
-  assert.match(s.dialogs[0].body, /5 wartende/);
+  assert.match(s.dialogs[0].body, /Warteschlange: 5\./);
   assert.equal(s.dialogs[0].danger, true);
   await s.dialogs[0].onConfirm();
   assert.deepEqual(s.calls[1].request, { operation: "queue", action: "clear" });
   action(s.node, "purge").click();
-  assert.match(s.dialogs[1].body, /30 Tage/);
+  assert.match(s.dialogs[1].body, /45 Tage/);
+  assert.equal(field(s.node, "purgeDays").getAttribute("placeholder"), "45");
   await s.dialogs[1].onConfirm();
   assert.deepEqual(s.calls[2].request, { operation: "purge" });
   type(s.node, "purgeDays", "90");
@@ -336,4 +341,35 @@ test("every message key of the card exists in German and English", async () => {
     assert.notEqual(en(key), de(key), key);
   }
   void MESSAGES;
+});
+
+test("with the space off, parts and limits cannot be switched on; no enable request goes out", async () => {
+  const s = setup({ data: status({ top: { enabled: false } }) });
+  for (const key of ["modality-audio", "chat-group", "limits"]) assert.equal(action(s.node, key).disabled, true, key);
+  assert.ok(s.node.querySelector("[data-media-need-main]"));
+  action(s.node, "modality-audio").click();
+  action(s.node, "chat-group").click();
+  type(s.node, "lim_maxFileBytes", "2048");
+  action(s.node, "limits").click();
+  assert.equal(s.calls.length, 0);
+  assert.equal(s.dialogs.length, 0);
+  // Switching a part off stays possible.
+  assert.equal(action(s.node, "modality-image").disabled, false);
+});
+
+test("with capture mode on, switching a part on names capture and egress in a dialog; toggles carry no aria-pressed", async () => {
+  const s = setup({ data: status({ config: { capture: { mode: "on", chatKinds: { direct: false, group: false }, sinceMs: 1 } } }) });
+  action(s.node, "modality-audio").click();
+  assert.equal(s.calls.length, 0);
+  assert.match(s.dialogs[0].body, /Egress/);
+  await s.dialogs[0].onConfirm();
+  assert.deepEqual(s.calls[0].request, { operation: "enable", modality: "audio" });
+  assert.equal(action(s.node, "modality-audio").getAttribute("aria-pressed"), null);
+});
+
+test("endpoint buttons carry the endpoint id in their accessible name", () => {
+  const s = setup();
+  for (const key of ["egress-gpu1-description", "egress-gpu1-mediaEmbedding", "canary-gpu1-image", "model-gpu1-mediaEmbedding", "remove-gpu1-description"]) {
+    assert.match(action(s.node, key).getAttribute("aria-label"), /gpu1/, key);
+  }
 });
