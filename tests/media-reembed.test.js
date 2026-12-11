@@ -241,6 +241,44 @@ describe("media re-embedding (spec v2 chapter 11)", () => {
     assert.doesNotThrow(() => stableNonVectorRowHash({ ...text, validUntil: 2n ** 70n }));
   });
 
+  it("a rate limit, a request timeout or an unreadable answer is EMBEDDER_UNAVAILABLE and excludes no row", async () => {
+    const env = await build();
+    const planned = await env.coordinator.plan({ id: "m8b", space: "media", target: { fingerprint: targetFp } });
+    const rows = await env.backend.readSourceRowsByIds(`${AGENT}/memories`, [env.written.img1.id], { withVector: false });
+    for (const code of ["http-429", "http-408", "invalid-response"]) {
+      let calls = 0;
+      const provider = { embedMedia: async () => { calls += 1; return { ok: false, code }; } };
+      await assert.rejects(env.media.rowEmbedder({ record: planned.record, rows, provider }), (e) => e.code === "EMBEDDER_UNAVAILABLE", code);
+      assert.equal(calls, 1, `${code} is not retried in a tight loop`);
+    }
+    assert.deepEqual(env.media.excludedRows(), []);
+  });
+
+  it("repeated failures of one medium wait between the attempts (with the abort signal) before the row is excluded", async () => {
+    const env = await build();
+    const waits = [];
+    const media = createMediaReembedding({ blobsFor: (id) => env.space.blobsFor(id), retryDelayMs: 1234, sleep: async (ms) => { waits.push(ms); } });
+    const planned = await env.coordinator.plan({ id: "m8c", space: "media", target: { fingerprint: targetFp } });
+    const rows = await env.backend.readSourceRowsByIds(`${AGENT}/memories`, [env.written.img1.id], { withVector: false });
+    const provider = { embedMedia: async () => ({ ok: false, code: "http-500" }) };
+    assert.deepEqual(await media.rowEmbedder({ record: planned.record, rows, provider }), []);
+    assert.deepEqual(waits, [1234, 1234]);
+    assert.equal(media.excludedRows().length, 1);
+  });
+
+  it("a passing read error of the blob copy (EIO) is no exclusion, a vanished copy is", async () => {
+    const env = await build();
+    const planned = await env.coordinator.plan({ id: "m8d", space: "media", target: { fingerprint: targetFp } });
+    const rows = await env.backend.readSourceRowsByIds(`${AGENT}/memories`, [env.written.img1.id], { withVector: false });
+    const flaky = (code) => createMediaReembedding({ blobsFor: () => ({ read() { throw Object.assign(new Error("read"), { code }); } }) });
+    const eio = flaky("EIO");
+    await assert.rejects(eio.rowEmbedder({ record: planned.record, rows: rows.map((r) => ({ ...r, agentId: AGENT })), provider: env.provider }), (e) => e.code === "EMBEDDER_UNAVAILABLE");
+    assert.deepEqual(eio.excludedRows(), []);
+    const gone = flaky("ENOENT");
+    assert.deepEqual(await gone.rowEmbedder({ record: planned.record, rows: rows.map((r) => ({ ...r, agentId: AGENT })), provider: env.provider }), []);
+    assert.equal(gone.excludedRows()[0].reason, "blob_changed");
+  });
+
   it("an endpoint that is not usable as configured (consent expired, URL refused) is EMBEDDER_UNAVAILABLE, not a fault of the row", async () => {
     const env = await build();
     const planned = await env.coordinator.plan({ id: "m9", space: "media", target: { fingerprint: targetFp } });

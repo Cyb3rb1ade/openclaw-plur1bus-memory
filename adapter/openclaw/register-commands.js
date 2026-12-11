@@ -196,7 +196,12 @@ export function registerChatCommands(ctx) {
       const localConfig = () => normalizeLocalInferenceConfig(cfg.localInference, { embeddingProvider: cfg.embedding?.provider });
       const runtime = createMediaReembedRuntime({
         baseDbPath, getSpace: () => mediaSpaceHandle.space(), maintenanceGate: mediaSpaceHandle.maintenanceGate,
-        pauseWorker: (agentId, fn) => { const worker = mediaWorker?.worker?.(); return worker?.withPaused ? worker.withPaused(agentId, fn) : fn(); },
+        pauseWorker: (agentId, fn) => {
+          const worker = mediaWorker?.worker?.();
+          if (worker?.withPaused) return worker.withPaused(agentId, fn);
+          host.logger?.warn?.(`plur1bus: media worker is not running, it was not paused for the re-embedding of ${agentId}`);
+          return fn();
+        },
         currentProfile: () => pickMediaProfile(localConfig(), resolveProfile),
         profiles: () => localConfig().embeddingProfiles.filter((profile) => profile.media),
         createProvider: (profile) => createMediaEmbeddingProvider({ profile, registry: { current: () => localInferenceRuntime?.runtime?.() ?? null }, logger: host.logger, cls: "background" }),

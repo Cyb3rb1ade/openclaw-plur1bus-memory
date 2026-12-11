@@ -162,6 +162,23 @@ describe("media reembed runtime (connection of B1-9)", () => {
     assert.ok(down.events.includes(`resume:${AGENT}`), "the worker is released after a failed run");
   });
 
+  it("a rate limit or a request timeout is the endpoint's state: the run stops without excluding a row", async () => {
+    for (const code of ["http-429", "http-408", "invalid-response"]) {
+      const env = await build({ answer: () => ({ ok: false, code }) });
+      const { status } = await runToEnd(env);
+      assert.equal(status.migration.state, "failed", code);
+      assert.equal(status.migration.embedFailed.count, 0, `${code} excludes no row`);
+    }
+  });
+
+  it("the report without a migration ignores the exclusions of the one bound last", async () => {
+    const env = await build({ answer: (input) => (Buffer.from(input.bytes).includes("jpeg-2") ? { ok: false, code: "http-400" } : { ok: true }) });
+    const first = await runToEnd(env);
+    assert.equal(first.status.migration.embedFailed.count, 1);
+    const report = await env.runtime.report();
+    assert.equal(report.report.rows.embed_failed, 0, "no migration is meant: nothing is excluded");
+  });
+
   it("a temporary outage is waited out and the migration finishes", async () => {
     let failures = 2;
     const env = await build({ answer: () => (failures-- > 0 ? { ok: false, code: "no-candidate" } : { ok: true }) });
