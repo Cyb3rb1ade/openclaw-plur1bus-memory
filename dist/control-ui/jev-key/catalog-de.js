@@ -1508,7 +1508,7 @@ export const RPC_RESULTS_DE = Object.freeze({
   skill_retired: "Skill zurückgezogen: Er liegt jetzt im Workshop-Archiv (wiederherstellbar), der Name ist für künftiges Mining gesperrt.",
   skill_sync_off: "Der Skill-Workshop-Abgleich ist aus (skillMiner.hostSync.enabled), diese Aktion steht deshalb nicht zur Verfügung.",
   skill_sync_done: "Workshop-Stand aktualisiert.",
-  skill_default_restart: "Gespeichert: Skill-Workshop-Modus propose und Skill-Gleichlauf an. Der Gateway startet in etwa 80 s neu, um das zu übernehmen; laufende Chats werden kurz unterbrochen.",
+  skill_default_restart: "Gespeichert: Skill-Workshop-Modus propose und Skill-Gleichlauf an. Der Gateway startet dazu neu und ist einige Minuten nicht erreichbar (kleine Installation etwa 2, große bis zu 8); eine noch laufende Antwort wird zuvor abgewartet.",
   skill_default_applied: "Gespeichert: Skill-Workshop-Modus propose und Skill-Gleichlauf an.",
   skill_default_unchanged: "Nichts zu ändern: Skill-Workshop-Modus und Skill-Gleichlauf stehen schon so, oder der Workshop ist ausgeschaltet.",
   skill_default_conflict: "Die Config wurde im selben Moment von anderer Seite geändert. Es wurde nichts geschrieben; lade die Seite neu und versuche es erneut.",

@@ -103,7 +103,9 @@ describe("T-B9: skill.default.apply is an admin action on both sides", () => {
       assert.equal(typeof writeResultText(code), "string", code);
       assert.equal(typeof RESULTS_DE[code], "string", `${code} de`);
     }
-    assert.match(writeResultText("skill_default_restart"), /80 s/);
+    assert.match(writeResultText("skill_default_restart"), /few minutes/);
+    assert.match(RESULTS_DE.skill_default_restart, /einige Minuten/);
+    assert.doesNotMatch(`${writeResultText("skill_default_restart")}${RESULTS_DE.skill_default_restart}`, /80 s/);
   });
 });
 

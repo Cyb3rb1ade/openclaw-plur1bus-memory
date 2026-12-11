@@ -76,7 +76,8 @@ test("T-B14: the command previews and writes nothing", async (t) => {
   assert.equal(h.state.writes.length, 0);
   assert.match(reply.text, /propose/);
   assert.match(reply.text, /skillMiner\.hostSync\.enabled/);
-  assert.match(reply.text, /80 s/);
+  assert.match(reply.text, /few minutes|einige Minuten/);
+  assert.doesNotMatch(reply.text, /80 s/);
   assert.match(reply.text, /revert/);
 });
 
@@ -88,7 +89,8 @@ test("T-B14: the right confirmation writes both keys once through the shared mut
   assert.equal(h.state.writes[0].afterWrite.mode, "restart");
   assert.equal(h.state.config.plugins.entries["skill-workshop"].config.autonomous.mode, "propose");
   assert.equal(h.state.config.plugins.entries[PLUGIN].config.skillMiner.hostSync.enabled, true);
-  assert.match(done.text, /80 s/);
+  assert.match(done.text, /few minutes|einige Minuten/);
+  assert.doesNotMatch(done.text, /80 s/);
   const again = await h.handler(h.ctx(`skills confirm ${nonce}`));
   assert.equal(h.state.writes.length, 1, "a nonce works once");
   assert.ok(again.text);

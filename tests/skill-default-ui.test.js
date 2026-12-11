@@ -109,7 +109,8 @@ describe("T-B12: the dialog names the actual values and the restart", () => {
       assert.equal(dialogs[0].danger, false);
       assert.match(dialogs[0].body, /propose/);
       assert.match(dialogs[0].body, /auto/, "names the value it was");
-      assert.match(dialogs[0].body, /80 s/);
+      assert.match(dialogs[0].body, /few minutes|einige Minuten/);
+      assert.doesNotMatch(dialogs[0].body, /80 s/);
       assert.match(dialogs[0].body, /\/plur1bus setup skills revert/);
       dialogs[0].onConfirm();
       assert.deepEqual(calls, [{ busyKey: "skilldefault", action: "skill.default.apply", payload: { ack: "lead-default" } }]);
@@ -117,7 +118,8 @@ describe("T-B12: the dialog names the actual values and the restart", () => {
     it(`case 2 (${lang})`, () => {
       const { node, dialogs } = renderSkills(renderSkillsView, statusWith(SYNC_OFF, { hostMode: "propose" }), { lang });
       node.querySelectorAll("button").find((button) => /Turn on skill sync|Skill-Gleichlauf einschalten/.test(button.textContent)).click();
-      assert.match(dialogs[0].body, /80 s/);
+      assert.match(dialogs[0].body, /few minutes|einige Minuten/);
+      assert.doesNotMatch(dialogs[0].body, /80 s/);
       assert.match(dialogs[0].body, /\/plur1bus setup skills revert/);
     });
   }
