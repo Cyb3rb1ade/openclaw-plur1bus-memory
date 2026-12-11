@@ -23,6 +23,7 @@ const ROUTED = [
   "lib/reembedding/state-store.js",
   "lib/llm-result-cache.js",
   "lib/post-turn-queue.js",
+  "lib/local-decision/preparation.js",
 ];
 
 describe("PR-01b platform call sites", () => {
@@ -32,6 +33,7 @@ describe("PR-01b platform call sites", () => {
       assert.match(source, /from "\.{1,2}\/platform\.js"/, `${relative} must import lib/platform.js`);
       assert.doesNotMatch(source, /\bchmodSync\s*\(/, `${relative} must not call chmodSync directly`);
       assert.doesNotMatch(source, /\bfchmodSync\s*\(/, `${relative} must not call fchmodSync directly`);
+      assert.doesNotMatch(source, /(^|[^.\w])chmod\s*\(/m, `${relative} must not call the async chmod directly`);
     });
   }
 
@@ -48,7 +50,7 @@ describe("PR-01b platform call sites", () => {
       .map((entry) => `lib/${String(entry).split(sep).join("/")}`)
       .filter((relative) => relative.endsWith(".js"))];
     const out = files.flatMap((relative) => readFileSync(join(root, relative), "utf8").split(/\r?\n/)
-      .map((line, index) => (/\b(f?chmodSync)\s*\(/.test(line) ? `${relative}:${index + 1}:${line}` : null))
+      .map((line, index) => (/(\bf?chmodSync|(?<![.\w])chmod)\s*\(/.test(line) ? `${relative}:${index + 1}:${line}` : null))
       .filter(Boolean))
       .filter((line) => !line.startsWith("lib/platform.js:"));
     assert.deepEqual(out, [], `unrouted chmod call sites:\n${out.join("\n")}`);
