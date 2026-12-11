@@ -121,7 +121,7 @@ describe("media reembed runtime (connection of B1-9)", () => {
     assert.equal(status.migration.embedFailed.count, 0);
     assert.equal(env.calls.length, 3);
     assert.ok(env.calls.every((call) => call.cls === "background"));
-    assert.match(status.migration.note, /not switched/);
+    assert.equal(status.migration.note, undefined, "the old note about a missing switch is gone (B1-13)");
     // The old space is untouched: five rows with their old vectors, and the blob copies are still there.
     for (const entry of Object.values(env.written)) {
       const row = await env.space.store.withReadDb(AGENT, (db) => db.getById(entry.id), null);
