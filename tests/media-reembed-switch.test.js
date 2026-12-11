@@ -249,4 +249,30 @@ describe("media switch", () => {
     assert.equal(out.reason, "no_probe_rows");
     assert.equal(readRegister({ baseDbPath: env.base }).present, false);
   });
+
+  it("open point: the status of a completed record after a restart still reports its copy progress (no live driver needed)", async () => {
+    const env = await seeded();
+    const planned = await env.ready();
+    assert.equal((await env.runtime.switch({ id: planned.id, token: await env.runToken(planned.id) })).ok, true);
+    await env.restart();
+    const status = (await env.runtime.status({ id: planned.id })).migration;
+    assert.equal(status.state, "completed");
+    assert.equal(status.active, false);
+    assert.equal(status.progress.percent, 100);
+  });
+
+  it("open point: a scrub of a target is serialised against a hard delete of the same agent", async () => {
+    const env = await seeded();
+    const planned = await env.ready();
+    const target = env.space.store.views({ includeTargets: true }).find((view) => view.role === "target");
+    assert.ok(target, "the open target is a delete view");
+    const [scrubbed, deleted] = await Promise.all([
+      env.life.scrubView({ view: target, agentId: AGENT, ids: [env.rows.ok2.id], scratchDir: join(stateRoot(env), "scrub") }),
+      env.life.deleteMedia({ agentId: AGENT, ids: [env.rows.ok1.id], archiveDir: env.archive, workspaceDir: env.workspace }),
+    ]);
+    assert.equal(scrubbed.ok, true, JSON.stringify(scrubbed));
+    assert.equal(deleted.ok, true, JSON.stringify(deleted));
+    assert.equal(await env.row(env.rows.ok1.id), null);
+    assert.ok(planned.id);
+  });
 });

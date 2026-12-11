@@ -40,6 +40,12 @@ test("media-space.md covers the switches, the order of commissioning and deletio
   assert.match(read("AGENTS.md"), /## Media space \(7\.27\.0\)/);
 });
 
+test("media-space.md covers switching, the way back and discarding (B1-13)", () => {
+  const text = read("docs/media-space.md");
+  for (const needle of ["reembed switch", "switchback", "rollback", "--delete-stranded", "--confirm-unique-rows", "discard_blocked_stranded", "active-generation.json", "Gateway-Neustart"]) assert.ok(text.includes(needle), needle);
+  assert.ok(!text.includes("Das Umschalten des Medien-Stores auf die Generation ist nicht gebaut"), "the old 'not built' paragraph is gone");
+});
+
 test("the media docs are shipped and tracked", () => {
   assert.ok(JSON.parse(read("package.json")).files.includes("docs/media-space.md"));
   assert.match(read(".gitignore"), /^!docs\/media-space\.md$/m);
@@ -57,13 +63,14 @@ test("every runtime file the media packages added is in DEPLOY_FILES and exists"
   }
 });
 
-test("the docs say that media reembed is wired, ends at ready_to_switch and is not switchable, and never that it always answers runtime_unavailable", () => {
+test("the docs say that media reembed is wired, ends at ready_to_switch and is switched by its own commands, and never that it always answers runtime_unavailable", () => {
   for (const name of ["docs/media-space.md", "docs/reembedding.md"]) {
     const text = read(name);
     assert.doesNotMatch(text, /antwortet in diesem Stand immer|nicht verdrahtet|noch nicht migrierbar|ohne Aufrufer/, name);
     assert.match(text, /media reembed/, name);
     assert.match(text, /ready_to_switch/, name);
-    assert.match(text, /Umschalten[^.]*nicht gebaut/, name);
+    assert.match(text, /Umschalten, Rückweg und Verwerfen/, name);
+    assert.doesNotMatch(text, /Umschalten[^.]*nicht gebaut/, name);
     assert.match(text, /embed_failed/, name);
   }
   assert.match(read("docs/media-space.md"), /reembed-runtime\.js/);
