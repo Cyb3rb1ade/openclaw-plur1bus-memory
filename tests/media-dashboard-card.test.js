@@ -687,6 +687,7 @@ test("switch back: needs the tick, previews first, confirms with the numbers, se
   await action(after, "reembed-switchback").click();
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(s.calls[0].request, { operation: "reembed", action: "switchbackPreview", id: SECRET_RUN });
+  assert.deepEqual(s.calls[0].options, { quiet: true }, "the preview only reads: no done toast");
   assert.equal(s.dialogs[0].danger, true);
   assert.match(s.dialogs[0].body, /6 Zeilen gehen verloren, 3 Zeilen verlieren ihre neuere Fassung/);
   await s.dialogs[0].onConfirm();
@@ -718,22 +719,37 @@ test("discard: target needs no token; the old generation sends deleteStranded on
   assert.equal(failed.calls[0].options, undefined);
 
   const data = withReembed(reembedStatus({ state: "completed", can: { discardPrevious: true } }));
+  // Rows stayed behind and the tick is not set: the server would refuse (B1-13-3), so the button waits for the tick.
   const plain = setup({ data });
-  assert.match(plain.node.querySelector("[data-media-re-stranded]").textContent, /6 Zeilen sind in der alten Generation zurückgeblieben/);
-  action(plain.node, "reembed-discard-previous").click();
-  assert.match(plain.dialogs[0].body, /6 Zeilen.*Kopie fehlt 2.*kein Decoder 3.*abgelehnt 1/);
-  assert.match(plain.dialogs[0].body, /Rückweg ist danach weg/);
-  assert.match(plain.dialogs[0].body, /30 Tagen/);
-  await plain.dialogs[0].onConfirm();
-  assert.deepEqual(plain.calls[0].request, { operation: "reembed", action: "discard", id: SECRET_RUN, scope: "previous" });
-  assert.equal(Object.hasOwn(plain.calls[0].request, "deleteStranded"), false, "no tick: the field is not sent");
-  assert.deepEqual(plain.calls[0].options, { tokenFor: "discard-previous" });
+  const strandedHint = plain.node.querySelector("[data-media-re-stranded]").textContent;
+  assert.match(strandedHint, /6 Zeilen sind in der alten Generation zurückgeblieben/);
+  assert.match(strandedHint, /geht das Verwerfen nur mit dem Haken/);
+  assert.equal(action(plain.node, "reembed-discard-previous").disabled, true, "disabled until the tick while rows stayed behind");
 
+  // Nothing stayed behind: no tick needed, the field is not sent.
+  const empty = withReembed(reembedStatus({ state: "completed", can: { discardPrevious: true }, latest: { discardPreview: { stranded: {}, bytes: null } } }));
+  const none = setup({ data: empty });
+  assert.equal(action(none.node, "reembed-discard-previous").disabled, false);
+  assert.doesNotMatch(none.node.querySelector("[data-media-re-stranded]").textContent, /nur mit dem Haken/);
+  action(none.node, "reembed-discard-previous").click();
+  assert.match(none.dialogs[0].body, /Rückweg ist danach weg/);
+  assert.match(none.dialogs[0].body, /30 Tagen/);
+  assert.doesNotMatch(none.dialogs[0].body, /endgültig gelöscht/);
+  await none.dialogs[0].onConfirm();
+  assert.deepEqual(none.calls[0].request, { operation: "reembed", action: "discard", id: SECRET_RUN, scope: "previous" });
+  assert.equal(Object.hasOwn(none.calls[0].request, "deleteStranded"), false, "no tick: the field is not sent");
+  assert.deepEqual(none.calls[0].options, { tokenFor: "discard-previous" });
+
+  // With the tick the dialog lists the rows per state and says they are deleted.
   const ticked = setup({ data, draft: { re_deleteStranded: true, re_listSnapshots: true } });
+  assert.equal(action(ticked.node, "reembed-discard-previous").disabled, false);
+  assert.doesNotMatch(ticked.node.querySelector("[data-media-re-stranded]").textContent, /nur mit dem Haken/);
   action(ticked.node, "reembed-discard-previous").click();
+  assert.match(ticked.dialogs[0].body, /6 Zeilen.*Kopie fehlt 2.*kein Decoder 3.*abgelehnt 1/);
+  assert.match(ticked.dialogs[0].body, /Diese 6 Zeilen werden dabei endgültig gelöscht \(vorher archiviert\)/);
   await ticked.dialogs[0].onConfirm();
   assert.deepEqual(ticked.calls[0].request, { operation: "reembed", action: "discard", id: SECRET_RUN, scope: "previous", deleteStranded: true, listSnapshots: true });
-  everyRequestValid([...failed.calls, ...plain.calls, ...ticked.calls]);
+  everyRequestValid([...failed.calls, ...none.calls, ...ticked.calls]);
 });
 
 test("discard of a replaced generation: confirmUniqueRows only with the tick; the refused answer names the number", async () => {
@@ -947,6 +963,44 @@ test("runMedia without a token from the server does not send the main request", 
     await flushMicrotasks(12);
     assert.deepEqual(sent, ["token"]);
     assert.match(container.querySelector("[data-media-result]").textContent, /Die Bestätigung ist abgelaufen/);
+  } finally { handle.dispose(); }
+});
+
+test("runMedia: the switch-back preview shows no done toast; the confirmed switch back does", async () => {
+  const { mountPlur1busApp } = await import("../dist/control-ui/jev-key/app.js");
+  const { buildRichMockPayload, createMockHost, flushMicrotasks } = await import("./helpers/native-spa-harness.js");
+  const mock = createMockHost({ canWrite: true, canAdmin: true, statusPayload: buildRichMockPayload({ writeMode: "all", language: "de" }), locale: "de" });
+  const base = mock.host.request.bind(mock.host);
+  const sent = [];
+  mock.host.request = async (method, params) => {
+    if (method === "plur1bus.media.status") return withReembed(reembedStatus({ state: "completed", can: { switchback: true } }));
+    if (method === "plur1bus.media.admin") {
+      sent.push(params.action);
+      return params.action === "switchbackPreview"
+        ? { ok: true, code: "reembed_switchback_preview", lostRows: { image: 7, audio: 2 }, changedRows: 15 }
+        : { ok: true, code: "reembed_rolled_back" };
+    }
+    if (method === "plur1bus.instance.status") return { configured: false };
+    return base(method, params);
+  };
+  const { doc } = createFakeDom();
+  const container = doc.createElement("div");
+  doc.body.appendChild(container);
+  const handle = mountPlur1busApp(container, { host: mock.host, props: { tab: "embeddings" } });
+  const done = createTranslator("de").t("mediaToastDone");
+  try {
+    await flushMicrotasks();
+    container.querySelector('[data-media-field="re_ackLost"]').click();
+    await flushMicrotasks();
+    container.querySelector('[data-media-action="reembed-switchback"]').click();
+    await flushMicrotasks(12);
+    assert.deepEqual(sent, ["switchbackPreview"]);
+    assert.match(container.textContent, /9 Zeilen gehen verloren, 15 Zeilen verlieren ihre neuere Fassung/, "the dialog is open");
+    assert.equal(container.textContent.includes(done), false, "no done toast behind the dialog");
+    container.querySelectorAll("button").find((button) => button.textContent === createTranslator("de").t("confirm")).click();
+    await flushMicrotasks(12);
+    assert.deepEqual(sent, ["switchbackPreview", "switchback"]);
+    assert.equal(container.textContent.includes(done), true, "the confirmed action shows its short toast");
   } finally { handle.dispose(); }
 });
 

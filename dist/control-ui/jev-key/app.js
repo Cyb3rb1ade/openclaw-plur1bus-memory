@@ -695,7 +695,8 @@ export function mountPlur1busApp(container, initialContext = {}) {
       const summary = mediaResultSummary(res, t);
       state.mediaLast = { ok: res?.ok === true, code, text: summary ? `${message} (${summary})` : message, details: mediaResultDetails(res, t, lang) };
       // The toast is only a short sign; the result stays in the card (banner and details), not a third time here.
-      pushToast(t(res?.ok === true ? "mediaToastDone" : "mediaToastRefused"), res?.ok === true ? "is-ok" : "is-warn");
+      // A quiet call (a read whose answer feeds a dialog, such as the switch-back preview) shows no toast.
+      if (options?.quiet !== true) pushToast(t(res?.ok === true ? "mediaToastDone" : "mediaToastRefused"), res?.ok === true ? "is-ok" : "is-warn");
       await loadMedia();
       await loadInstance();
       render();

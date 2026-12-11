@@ -3773,7 +3773,8 @@ export function renderMediaCard(doc, ctx) {
     if (reCan.switchback === true && reId) {
       afterNodes.push(check("ackLost", "mediaReChkLost"));
       afterNodes.push(row(button(t("mediaReBtnSwitchback"), async () => {
-        const preview = await admin("reembed-switchback", { operation: "reembed", action: "switchbackPreview", id: reId });
+        // The preview only reads: its numbers go into the dialog, not into a "done" toast.
+        const preview = await admin("reembed-switchback", { operation: "reembed", action: "switchbackPreview", id: reId }, { quiet: true });
         if (preview?.code !== "reembed_switchback_preview") return preview;
         const lost = (mediaCount(preview.lostRows?.image) ?? 0) + (mediaCount(preview.lostRows?.audio) ?? 0);
         return ask(t("mediaReSwitchbackTitle"), t("mediaReSwitchbackBody", { lost: formatNumber(lost, lang), changed: num(preview.changedRows) }),
@@ -3794,13 +3795,17 @@ export function renderMediaCard(doc, ctx) {
     }
     if (reCan.discardPrevious === true && reId) {
       const stranded = reLatest?.discardPreview?.stranded && typeof reLatest.discardPreview.stranded === "object" ? reLatest.discardPreview.stranded : {};
-      afterNodes.push(hint(t("mediaReDiscardPrevBody", { staying: num(staySum(stranded)), list: stateParts(stranded).join(", ") || t("mediaRe_none") }), { "data-media-re-stranded": "true" }));
+      // B1-13-3: rows that stayed behind go only with the tick, so the button waits for it and the dialog says they are deleted.
+      const strandedSum = staySum(stranded);
+      const needsTick = strandedSum > 0 && !flag("deleteStranded");
+      const prevBody = t("mediaReDiscardPrevBody", { staying: num(strandedSum), list: stateParts(stranded).join(", ") || t("mediaRe_none") });
+      afterNodes.push(hint([prevBody, needsTick ? t("mediaReDiscardPrevNeedsTick") : ""].filter(Boolean).join(" "), { "data-media-re-stranded": "true" }));
       afterNodes.push(check("deleteStranded", "mediaReChkStranded"), check("listSnapshots", "mediaReChkSnapshots"));
-      afterNodes.push(row(button(t("mediaReBtnDiscardPrevious"), () => ask(t("mediaReDiscardPrevTitle"), t("mediaReDiscardPrevBody", { staying: num(staySum(stranded)), list: stateParts(stranded).join(", ") || t("mediaRe_none") }), async () => {
+      afterNodes.push(row(button(t("mediaReBtnDiscardPrevious"), () => ask(t("mediaReDiscardPrevTitle"), [prevBody, strandedSum > 0 && flag("deleteStranded") ? t("mediaReDiscardPrevDeletes", { staying: num(strandedSum) }) : ""].filter(Boolean).join("\n"), async () => {
         const res = await admin("reembed-discard-previous", { operation: "reembed", action: "discard", id: reId, scope: "previous", ...(flag("deleteStranded") ? { deleteStranded: true } : {}), ...(flag("listSnapshots") ? { listSnapshots: true } : {}) }, { tokenFor: "discard-previous" });
         if (res?.ok === true) reset();
         return res;
-      }, true), { danger: true, key: "reembed-discard-previous" })));
+      }, true), { danger: true, key: "reembed-discard-previous", disabled: needsTick })));
     }
     return group("reembed", "mediaGroupReembed",
       hint(t("mediaReHint")),
