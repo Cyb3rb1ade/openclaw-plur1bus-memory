@@ -100,12 +100,12 @@ export function isAdminControlAction(action, payload = {}, settingsCatalog = [])
  * Compute next poll interval in milliseconds for the user's selected cadence.
  * Returns `null` when live auto-reload is paused.
  */
-export function resolvePollDelayMs(cadence, status, controlUi) {
+export function resolvePollDelayMs(cadence, status, controlUi, media = null) {
   if (cadence === "paused") return null;
   if (cadence === "3000") return 3_000;
   if (cadence === "10000") return 10_000;
   if (cadence === "30000") return 30_000;
-  return isLiveActivityActive(status, controlUi) ? ACTIVE_POLL_MS : IDLE_POLL_MS;
+  return isLiveActivityActive(status, controlUi, media) ? ACTIVE_POLL_MS : IDLE_POLL_MS;
 }
 
 function readSavedCadence(win) {
@@ -294,12 +294,24 @@ export function normalizeStatusPayload(raw) {
 }
 
 /**
+ * Whether the media re-embedding is working: a copy pass is active or a switch or way back is under way (the card then refreshes every 3 s).
+ * @param {object|null} media The media status answer (`state.media.data`).
+ * @returns {boolean}
+ */
+export function isMediaReembedActive(media) {
+  const latest = media?.reembed?.latest;
+  if (!latest || typeof latest !== "object") return false;
+  return latest.progress?.active === true || latest.state === "switching" || latest.state === "rolling_back" || latest.state === "rollback_planned";
+}
+
+/**
  * Determine whether live high-frequency (3s) polling should be active.
  * @param {object|null} status
  * @param {object|null} controlUi
  * @returns {boolean}
  */
-export function isLiveActivityActive(status, controlUi) {
+export function isLiveActivityActive(status, controlUi, media = null) {
+  if (isMediaReembedActive(media)) return true;
   if (!status || typeof status !== "object") return false;
   if (controlUi?.compaction?.active) return true;
   if (controlUi?.reembedding?.active) return true;
@@ -585,7 +597,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
   function schedulePoll() {
     clearPollTimer();
     if (disposed || ctx?.signal?.aborted || host?.signal?.aborted) return;
-    const delay = resolvePollDelayMs(state.liveCadence, state.snapshot.status, state.snapshot.controlUi);
+    const delay = resolvePollDelayMs(state.liveCadence, state.snapshot.status, state.snapshot.controlUi, state.media?.data ?? null);
     if (delay === null) return;
     pollTimer = setTimeout(() => {
       pollTimer = null;
@@ -645,7 +657,11 @@ export function mountPlur1busApp(container, initialContext = {}) {
     }
   }
 
-  async function runMedia(busyKey, method, request) {
+  /**
+   * Administrator call of the media card. `options.tokenFor` ("run" or "discard-previous") asks the server for a fresh confirmation first and
+   * sends it with the request; the token lives in this function only: never in state, never in the DOM, never in a toast or banner.
+   */
+  async function runMedia(busyKey, method, request, options = {}) {
     if (disposed) return { ok: false, code: "disposed" };
     const gates = computeWriteGates();
     const lang = effectiveLang();
@@ -657,15 +673,29 @@ export function mountPlur1busApp(container, initialContext = {}) {
     state.busyKeys.add(busyKey);
     render();
     try {
-      const res = await host.request(method, request);
+      const needsToken = options?.tokenFor === "run" || options?.tokenFor === "discard-previous";
+      let res;
+      if (needsToken) {
+        let issued = await host.request(method, { operation: "reembed", action: "token", id: request?.id, for: options.tokenFor });
+        if (issued?.ok === true && typeof issued.token === "string" && issued.token) {
+          res = await host.request(method, { ...request, token: issued.token });
+        } else {
+          // A refused token request is the answer; the main request is never sent without its token.
+          res = { ok: false, code: typeof issued?.code === "string" ? issued.code : "failed" };
+        }
+        issued = null;
+      } else {
+        res = await host.request(method, request);
+      }
       state.busyKeys.delete(busyKey);
       const code = typeof res?.code === "string" ? res.code : "failed";
-      const vars = { code, list: Array.isArray(res?.missing) ? res.missing.filter((name) => typeof name === "string").map((name) => { const label = t(`mediaLimShort_${name}`); return label !== `mediaLimShort_${name}` ? label : name; }).join(", ") : "", n: Number.isFinite(res?.affected) ? res.affected : 0 };
+      const vars = { code, list: Array.isArray(res?.missing) ? res.missing.filter((name) => typeof name === "string").map((name) => { const label = t(`mediaLimShort_${name}`); return label !== `mediaLimShort_${name}` ? label : name; }).join(", ") : "", n: [res?.affected, res?.uniqueRows, res?.rows, res?.stranded].find((value) => Number.isFinite(value)) ?? 0 };
       const known = t(`mediaCode_${code}`, vars);
       const message = known !== `mediaCode_${code}` ? known : t(res?.ok === true ? "mediaDone" : "mediaRefused", vars);
       const summary = mediaResultSummary(res, t);
       state.mediaLast = { ok: res?.ok === true, code, text: summary ? `${message} (${summary})` : message, details: mediaResultDetails(res, t, lang) };
-      pushToast(message, res?.ok === true ? "is-ok" : "is-warn");
+      // The toast is only a short sign; the result stays in the card (banner and details), not a third time here.
+      pushToast(t(res?.ok === true ? "mediaToastDone" : "mediaToastRefused"), res?.ok === true ? "is-ok" : "is-warn");
       await loadMedia();
       await loadInstance();
       render();
@@ -1106,7 +1136,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
     const hostUrls = resolveHostUrls(host);
     const snap = state.snapshot;
     const status = snap.status;
-    const liveActive = isLiveActivityActive(status, snap.controlUi);
+    const liveActive = isLiveActivityActive(status, snap.controlUi, state.media?.data ?? null);
     const pendingSkillsCount = Number(status?.skillWorkshop?.counts?.pending) || 0;
 
     // Left Sidebar

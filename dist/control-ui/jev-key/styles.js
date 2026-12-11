@@ -1738,6 +1738,20 @@ export const NATIVE_STYLES = `
   white-space: nowrap;
 }
 .plur1bus-app .pb-chip-note { color: var(--pb-muted); margin-left: 3px; }
+
+/* Media card: blocks inside a group (an endpoint with its rows, the re-embedding target) keep room between their lines */
+.plur1bus-app .pb-stack { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.plur1bus-app [data-media-endpoint] { padding: 10px 0; border-top: 1px solid var(--pb-border); }
+.plur1bus-app [data-media-group] .pb-select { max-width: 100%; }
+/* One column on a narrow screen: a value and the next label must not run together */
+@media (max-width: 520px) {
+  .plur1bus-app .pb-dl[data-media-state] dd,
+  .plur1bus-app .pb-dl[data-media-reembed] dd,
+  .plur1bus-app .pb-dl[data-media-result-details] dd { margin-bottom: 8px; }
+  .plur1bus-app .pb-dl[data-media-state] dd:last-child,
+  .plur1bus-app .pb-dl[data-media-reembed] dd:last-child,
+  .plur1bus-app .pb-dl[data-media-result-details] dd:last-child { margin-bottom: 0; }
+}
 `;
 
 export function injectNativeStyles(doc = typeof document !== "undefined" ? document : null) {

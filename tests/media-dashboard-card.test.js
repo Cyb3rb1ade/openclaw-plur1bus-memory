@@ -42,7 +42,7 @@ function status(over = {}) {
   };
 }
 
-function setup({ admin = true, data = status(), busy = [], draft = {}, last = null, ctxLang = "de" } = {}) {
+function setup({ admin = true, data = status(), busy = [], draft = {}, last = null, ctxLang = "de", answer = null } = {}) {
   const { doc } = createFakeDom();
   const { t } = createTranslator(ctxLang);
   const calls = [];
@@ -51,7 +51,7 @@ function setup({ admin = true, data = status(), busy = [], draft = {}, last = nu
   const ctx = {
     state, t, lang: ctxLang, canAdminAll: admin, busyKeys: new Set(busy),
     setState: (patch) => { Object.assign(state, patch); },
-    runMedia: async (key, method, request) => { calls.push({ key, method, request }); return { ok: true, code: "enabled" }; },
+    runMedia: async (key, method, request, options) => { calls.push(options === undefined ? { key, method, request } : { key, method, request, options }); return answer?.(key, request, options) ?? { ok: true, code: "enabled" }; },
     confirmAction: (dialog) => { dialogs.push(dialog); },
   };
   const node = renderMediaCard(doc, ctx);
@@ -62,8 +62,9 @@ const action = (node, key) => node.querySelector(`[data-media-action="${key}"]`)
 const field = (node, key) => node.querySelector(`[data-media-field="${key}"]`);
 const type = (node, key, value) => field(node, key).dispatchEvent({ type: "input", target: { value } });
 const everyRequestValid = (calls) => {
-  for (const { method, request } of calls) {
-    if (method === "plur1bus.media.admin") validateMediaRequest(request);
+  for (const { method, request, options } of calls) {
+    // runMedia adds the token the server needs (tokenFor) before the request leaves; validate it in that final form.
+    if (method === "plur1bus.media.admin") validateMediaRequest(options?.tokenFor ? { ...request, token: "tok" } : request);
     else validateInstanceRequest(request);
   }
 };
@@ -555,4 +556,382 @@ test("egress dialogs: host and kind in the title, one confirmation for bytes and
   action(acked.node, "egress-gpu1-mediaEmbedding").click();
   assert.match(acked.dialogs[0].title, /widerrufen/);
   assert.match(acked.dialogs[0].body, /Widerruf: Bild- und Audiobytes sowie die Anfragetexte/);
+});
+
+/* ---- 7.27.0 B1-13b: re-embedding group of the card ---------------------------------------------------------------------------------- */
+
+const CAN_NONE = { plan: false, run: false, pause: false, catchup: false, cancel: false, switch: false, switchback: false, rollback: false, discardTarget: false, discardPrevious: false, discardRolledBack: false };
+function reembedStatus({ state = null, can = {}, latest = {}, top = {}, register = {}, targets = ["p-media", "p-new", "bad id/..", "x.y"] } = {}) {
+  return {
+    configured: true,
+    register: { present: true, activeLegacy: true, epoch: 3, builtEpoch: 3, sealed: false, retained: [], code: null, ...register },
+    queue: { waiting: 4, cap: 200, full: 1 },
+    profile: { activeId: "p-media", configuredId: "p-media", mismatch: false, activeMissing: false },
+    targets,
+    latest: state === null ? { id: null, state: null, error: null, progress: null, plan: null, validation: null, switchCatchUp: null, embedFailed: { count: 0 }, can: { ...CAN_NONE, ...can }, switchbackPreview: null, discardPreview: null }
+      : {
+        id: "media-run-1", state, error: null, progress: null,
+        plan: { rows: { total: 20, migratable: 14, blob_missing: 2, too_large: 0, no_decoder: 3, blob_changed: 0, rejected: 1, modality_unsupported: 0, embed_failed: 0 } },
+        validation: null, switchCatchUp: null, embedFailed: { count: 0 }, can: { ...CAN_NONE, ...can }, switchbackPreview: null,
+        discardPreview: { stranded: { blob_missing: 2, no_decoder: 3, rejected: 1 }, bytes: null }, ...latest,
+      },
+    history: [{ id: "media-run-0", state: "cancelled", at: 1 }, { id: "media-run-1", state: state ?? "completed", at: 2 }],
+    ...top,
+  };
+}
+const withReembed = (re, top = {}) => status({ top: { reembed: re, ...top } });
+const SECRET_RUN = "media-run-1";
+
+test("re-embedding group: only admins, only with the status block; the report button moves into it", () => {
+  const without = setup();
+  assert.equal(without.node.querySelector('[data-media-group="reembed"]'), null);
+  assert.ok(action(without.node, "reembed"));
+  assert.equal(setup({ admin: false, data: withReembed(reembedStatus()) }).node.querySelector('[data-media-group="reembed"]'), null);
+  const s = setup({ data: withReembed(reembedStatus()) });
+  const group = s.node.querySelector('[data-media-group="reembed"]');
+  assert.ok(group);
+  assert.equal(s.node.querySelectorAll('[data-media-action="reembed"]').length, 1, "one report button");
+  assert.match(s.node.querySelector("[data-media-state]").textContent, /Re-Embedding.*keine Migration/);
+  action(s.node, "reembed-status").click();
+  action(s.node, "reembed-cleanup").click();
+  assert.deepEqual(s.calls.map((c) => c.request), [{ operation: "reembed", action: "status" }, { operation: "reembed", action: "cleanup" }]);
+  everyRequestValid(s.calls);
+});
+
+test("re-embedding buttons follow the can flags of the status, one state at a time", () => {
+  const expectations = {
+    idle: [{ plan: true }, ["reembed-plan"]],
+    planned: [{ run: true, cancel: true }, ["reembed-run", "reembed-cancel"]],
+    running: [{ pause: true, cancel: true }, ["reembed-pause", "reembed-cancel"]],
+    ready_to_switch: [{ catchup: true, cancel: true, switch: true }, ["reembed-catchup", "reembed-cancel", "reembed-switch"]],
+    completed: [{ switchback: true, rollback: true, discardPrevious: true }, ["reembed-switchback", "reembed-rollback", "reembed-discard-previous"]],
+    rolled_back: [{ discardRolledBack: true }, ["reembed-discard-rolledback"]],
+    failed: [{ discardTarget: true }, ["reembed-discard-target"]],
+  };
+  const all = ["reembed-plan", "reembed-run", "reembed-pause", "reembed-catchup", "reembed-cancel", "reembed-switch", "reembed-switchback", "reembed-rollback", "reembed-discard-target", "reembed-discard-previous", "reembed-discard-rolledback"];
+  for (const [name, [can, shown]] of Object.entries(expectations)) {
+    const s = setup({ data: withReembed(reembedStatus({ state: name === "idle" ? null : name, can })) });
+    for (const key of all) assert.equal(Boolean(action(s.node, key)), shown.includes(key), `${name}: ${key}`);
+    // The always-there buttons.
+    for (const key of ["reembed", "reembed-status", "reembed-cleanup", "reembed-cleanup-apply"]) assert.ok(action(s.node, key), `${name}: ${key}`);
+  }
+});
+
+test("plan: target from the closed id set, dialog first, request carries profile only", async () => {
+  const s = setup({ data: withReembed(reembedStatus({ can: { plan: true } })) });
+  const options = [...field(s.node, "re_target").querySelectorAll("option")].map((o) => o.value ?? o.getAttribute("value"));
+  assert.deepEqual(options, ["p-media", "p-new"], "ids that do not look like codes are dropped");
+  field(s.node, "re_target").dispatchEvent({ type: "change", target: { value: "p-new" } });
+  action(s.rerender(), "reembed-plan").click();
+  assert.equal(s.calls.length, 0);
+  assert.match(s.dialogs[0].body, /p-new/);
+  await s.dialogs[0].onConfirm();
+  assert.deepEqual(s.calls[0].request, { operation: "reembed", action: "plan", profile: "p-new" });
+  everyRequestValid(s.calls);
+  // Without any usable target the plan button stays off.
+  const none = setup({ data: withReembed(reembedStatus({ can: { plan: true }, targets: ["../x"] })) });
+  assert.equal(action(none.node, "reembed-plan").disabled, true);
+});
+
+test("run, catch-up and switch use a token that runMedia fetches; the card never holds one", async () => {
+  const planned = setup({ data: withReembed(reembedStatus({ state: "planned", can: { run: true, cancel: true } })) });
+  action(planned.node, "reembed-run").click();
+  assert.match(planned.dialogs[0].body, /200/);
+  await planned.dialogs[0].onConfirm();
+  assert.deepEqual(planned.calls[0].request, { operation: "reembed", action: "run", id: SECRET_RUN });
+  assert.deepEqual(planned.calls[0].options, { tokenFor: "run" });
+  action(planned.node, "reembed-cancel").click();
+  assert.equal(planned.dialogs[1].danger, true);
+  await planned.dialogs[1].onConfirm();
+  assert.deepEqual(planned.calls[1].request, { operation: "reembed", action: "cancel", id: SECRET_RUN });
+  const ready = setup({ data: withReembed(reembedStatus({ state: "ready_to_switch", can: { catchup: true, switch: true } })) });
+  action(ready.node, "reembed-catchup").click();
+  await ready.dialogs[0].onConfirm();
+  assert.deepEqual([ready.calls[0].request.action, ready.calls[0].options], ["catchup", { tokenFor: "run" }]);
+  action(ready.node, "reembed-switch").click();
+  // Moving rows, rows that stay behind (2 + 3 + 1), restart note.
+  assert.match(ready.dialogs[1].body, /14 Zeilen wandern/);
+  assert.match(ready.dialogs[1].body, /6 Zeilen bleiben zurück/);
+  assert.match(ready.dialogs[1].body, /Neustart/);
+  await ready.dialogs[1].onConfirm();
+  assert.deepEqual([ready.calls[1].request, ready.calls[1].options], [{ operation: "reembed", action: "switch", id: SECRET_RUN }, { tokenFor: "run" }]);
+  for (const call of [...planned.calls, ...ready.calls]) assert.equal(Object.hasOwn(call.request, "token"), false, "the card sends no token itself");
+  everyRequestValid([...planned.calls, ...ready.calls]);
+  const pausing = setup({ data: withReembed(reembedStatus({ state: "running", can: { pause: true } })) });
+  action(pausing.node, "reembed-pause").click();
+  assert.deepEqual(pausing.calls[0].request, { operation: "reembed", action: "pause", id: SECRET_RUN });
+});
+
+test("switch dialog: no probed row gets the explanation", () => {
+  const s = setup({ data: withReembed(reembedStatus({ state: "ready_to_switch", can: { switch: true }, latest: { validation: { rows: 14, probed: 0, freezeMs: 20, finalDeltaRows: 2 } } })) });
+  action(s.node, "reembed-switch").click();
+  assert.match(s.dialogs[0].body, /Keine Zeile wurde geprüft/);
+  assert.match(s.dialogs[0].body, /Delta am Ende: 2 Zeilen/);
+});
+
+test("switch back: needs the tick, previews first, confirms with the numbers, sends acknowledgeLostWrites", async () => {
+  const data = withReembed(reembedStatus({ state: "completed", can: { switchback: true } }));
+  const answer = (key, request) => (request.action === "switchbackPreview" ? { ok: true, code: "reembed_switchback_preview", lostRows: { image: 4, audio: 2 }, changedRows: 3 } : { ok: true, code: "reembed_rolled_back" });
+  const s = setup({ data, answer });
+  assert.equal(action(s.node, "reembed-switchback").disabled, true, "disabled until the tick");
+  field(s.node, "re_ackLost").dispatchEvent({ type: "change", target: { checked: true } });
+  const after = s.rerender();
+  assert.equal(action(after, "reembed-switchback").disabled, false);
+  await action(after, "reembed-switchback").click();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(s.calls[0].request, { operation: "reembed", action: "switchbackPreview", id: SECRET_RUN });
+  assert.equal(s.dialogs[0].danger, true);
+  assert.match(s.dialogs[0].body, /6 Zeilen gehen verloren, 3 Zeilen verlieren ihre neuere Fassung/);
+  await s.dialogs[0].onConfirm();
+  assert.deepEqual(s.calls[1].request, { operation: "reembed", action: "switchback", id: SECRET_RUN, acknowledgeLostWrites: true });
+  everyRequestValid(s.calls);
+  // A refused preview opens no dialog.
+  const refused = setup({ data, draft: { re_ackLost: true }, answer: () => ({ ok: false, code: "rollback_not_allowed" }) });
+  await action(refused.node, "reembed-switchback").click();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(refused.dialogs.length, 0);
+});
+
+test("counter-migration plans without loss: one request, a dialog, no danger", async () => {
+  const s = setup({ data: withReembed(reembedStatus({ state: "completed", can: { rollback: true } })) });
+  action(s.node, "reembed-rollback").click();
+  assert.equal(s.dialogs[0].danger ?? false, false);
+  assert.match(s.dialogs[0].body, /verliert nichts/);
+  await s.dialogs[0].onConfirm();
+  assert.deepEqual(s.calls[0].request, { operation: "reembed", action: "rollback", id: SECRET_RUN });
+  everyRequestValid(s.calls);
+});
+
+test("discard: target needs no token; the old generation sends deleteStranded only with the tick, with the stranded numbers in the dialog", async () => {
+  const failed = setup({ data: withReembed(reembedStatus({ state: "failed", can: { discardTarget: true } })) });
+  action(failed.node, "reembed-discard-target").click();
+  assert.equal(failed.dialogs[0].danger, true);
+  await failed.dialogs[0].onConfirm();
+  assert.deepEqual(failed.calls[0].request, { operation: "reembed", action: "discard", id: SECRET_RUN, scope: "target" });
+  assert.equal(failed.calls[0].options, undefined);
+
+  const data = withReembed(reembedStatus({ state: "completed", can: { discardPrevious: true } }));
+  const plain = setup({ data });
+  assert.match(plain.node.querySelector("[data-media-re-stranded]").textContent, /6 Zeilen sind in der alten Generation zurückgeblieben/);
+  action(plain.node, "reembed-discard-previous").click();
+  assert.match(plain.dialogs[0].body, /6 Zeilen.*Kopie fehlt 2.*kein Decoder 3.*abgelehnt 1/);
+  assert.match(plain.dialogs[0].body, /Rückweg ist danach weg/);
+  assert.match(plain.dialogs[0].body, /30 Tagen/);
+  await plain.dialogs[0].onConfirm();
+  assert.deepEqual(plain.calls[0].request, { operation: "reembed", action: "discard", id: SECRET_RUN, scope: "previous" });
+  assert.equal(Object.hasOwn(plain.calls[0].request, "deleteStranded"), false, "no tick: the field is not sent");
+  assert.deepEqual(plain.calls[0].options, { tokenFor: "discard-previous" });
+
+  const ticked = setup({ data, draft: { re_deleteStranded: true, re_listSnapshots: true } });
+  action(ticked.node, "reembed-discard-previous").click();
+  await ticked.dialogs[0].onConfirm();
+  assert.deepEqual(ticked.calls[0].request, { operation: "reembed", action: "discard", id: SECRET_RUN, scope: "previous", deleteStranded: true, listSnapshots: true });
+  everyRequestValid([...failed.calls, ...plain.calls, ...ticked.calls]);
+});
+
+test("discard of a replaced generation: confirmUniqueRows only with the tick; the refused answer names the number", async () => {
+  const data = withReembed(reembedStatus({ state: "rolled_back", can: { discardRolledBack: true } }));
+  const plain = setup({ data });
+  action(plain.node, "reembed-discard-rolledback").click();
+  assert.equal(plain.dialogs[0].danger, true);
+  assert.match(plain.dialogs[0].body, /30 Tagen/);
+  await plain.dialogs[0].onConfirm();
+  assert.deepEqual(plain.calls[0].request, { operation: "reembed", action: "discard", id: SECRET_RUN, scope: "rolledBack" });
+  assert.deepEqual(plain.calls[0].options, { tokenFor: "discard-previous" });
+  const ticked = setup({ data, draft: { re_confirmUnique: true } });
+  action(ticked.node, "reembed-discard-rolledback").click();
+  await ticked.dialogs[0].onConfirm();
+  assert.equal(ticked.calls[0].request.confirmUniqueRows, true);
+  assert.equal(Object.hasOwn(ticked.calls[0].request, "deleteStranded"), false);
+  everyRequestValid([...plain.calls, ...ticked.calls]);
+  const { t } = createTranslator("de");
+  assert.match(t("mediaCode_discard_blocked_unique_rows", { n: 12 }), /12 Zeilen stehen nur in dieser Generation/);
+});
+
+test("clean-up: the check is a dry run, the real one sits behind a danger dialog", async () => {
+  const s = setup({ data: withReembed(reembedStatus()) });
+  action(s.node, "reembed-cleanup-apply").click();
+  assert.equal(s.calls.length, 0);
+  assert.equal(s.dialogs[0].danger, true);
+  await s.dialogs[0].onConfirm();
+  assert.deepEqual(s.calls[0].request, { operation: "reembed", action: "cleanup", apply: true });
+  everyRequestValid(s.calls);
+});
+
+test("every re-embedding request passes validateMediaRequest in its final form", async () => {
+  const states = [
+    ["planned", { run: true, cancel: true }], ["running", { pause: true }], ["ready_to_switch", { catchup: true, switch: true }],
+    ["completed", { rollback: true, discardPrevious: true }], ["failed", { discardTarget: true }], ["rolled_back", { discardRolledBack: true }],
+  ];
+  const calls = [];
+  for (const [state, can] of states) {
+    const s = setup({ data: withReembed(reembedStatus({ state, can })), draft: { re_deleteStranded: true, re_confirmUnique: true, re_listSnapshots: true } });
+    for (const key of ["reembed", "reembed-status", "reembed-run", "reembed-pause", "reembed-catchup", "reembed-cancel", "reembed-switch", "reembed-rollback", "reembed-discard-target", "reembed-discard-previous", "reembed-discard-rolledback", "reembed-cleanup", "reembed-cleanup-apply"]) {
+      const node = action(s.node, key);
+      if (!node) continue;
+      node.click();
+      while (s.dialogs.length) await s.dialogs.shift().onConfirm();
+    }
+    calls.push(...s.calls);
+  }
+  assert.ok(calls.length >= 12);
+  everyRequestValid(calls);
+});
+
+test("the DOM shows numbers and codes only: no run id, no path, no token, no content", () => {
+  const re = reembedStatus({ state: "completed", can: { switchback: true, rollback: true, discardPrevious: true }, register: { retained: [{ role: "previous", strandedRows: 6, discardPending: false, discarding: false }] } });
+  re.latest.error = { code: "validation_failed" };
+  re.latest.plan.rows[SECRET_PATH] = 99;
+  const s = setup({ data: withReembed(re), last: { ok: true, code: "reembed_planned", text: "Geplant.", details: mediaResultDetails({ ok: true, code: "reembed_planned", token: "SECRET-TOKEN-VALUE", id: SECRET_RUN, report: { rows: { total: 3, migratable: 3 } }, estimate: { warnings: ["times_cpu_measured", SECRET_TEXT] } }, createTranslator("de").t, "de") } });
+  const text = s.node.textContent;
+  for (const leak of [SECRET_RUN, SECRET_PATH, SECRET_TEXT, "SECRET-TOKEN-VALUE", "media-run-0", "holiday"]) assert.equal(text.includes(leak), false, leak);
+  assert.equal(s.node.querySelectorAll("input[type=password]").length, 0);
+  assert.match(text, /umgeschaltet/);
+  assert.match(text, /alte Generation: 6 Zeilen zurückgeblieben/);
+  assert.match(text, /Stand 3/);
+  assert.match(text, /4 wartend \(Grenze 200, 1 abgewiesen\)/);
+  assert.match(text, /Die Prüfung nach dem Umschalten ist fehlgeschlagen/);
+  assert.match(text, /CPU-Messungen/);
+});
+
+test("progress of a running copy: percent, rows, eta; paused and active are shown", () => {
+  const s = setup({ data: withReembed(reembedStatus({ state: "running", can: { pause: true }, latest: { progress: { phase: "copy", pass: 2, rowsDone: 7, rowsTotal: 14, percent: 50, etaMs: 120000, paused: false, active: true } } })) });
+  const line = s.node.querySelector('[data-media-re="progress"]').textContent;
+  assert.match(line, /50 %/);
+  assert.match(line, /7 von 14 Zeilen/);
+  assert.match(line, /Durchgang 2/);
+  assert.match(line, /noch etwa 2 min/);
+  assert.match(line, /aktiv/);
+});
+
+test("restart banner after switching: names the quiet-time restart; readers see the state line", () => {
+  const data = withReembed(reembedStatus({ state: "completed", can: { switchback: true } }), { restartRequired: true });
+  const admin = setup({ data });
+  assert.match(admin.node.querySelector("[data-media-restart]").textContent, /Neustart bei Chat-Ruhe/);
+  assert.match(admin.node.querySelector("[data-media-state]").textContent, /Neustart nötig/);
+  const reader = setup({ admin: false, data });
+  assert.match(reader.node.querySelector("[data-media-restart]").textContent, /Neustart bei Chat-Ruhe/);
+  assert.match(reader.node.textContent, /umgeschaltet/);
+  assert.equal(reader.node.querySelectorAll("button").length, 0);
+  // Without the block nothing changes in the banner.
+  assert.doesNotMatch(setup({ data: status({ top: { restartRequired: true } }) }).node.querySelector("[data-media-restart]").textContent, /Chat-Ruhe/);
+});
+
+test("answers of the new actions become readable lines without ids: preview, discard, clean-up, snapshots", () => {
+  const { t } = createTranslator("de");
+  const preview = mediaResultDetails({ ok: true, code: "reembed_switchback_preview", lostRows: { image: 4, audio: 2 }, changedRows: 3 }, t, "de").map(([k, v]) => `${k}: ${v}`).join("\n");
+  assert.match(preview, /Verlorene Zeilen: Bild 4, Audio 2/);
+  assert.match(preview, /Zeilen mit älterer Fassung: 3/);
+  const discarded = mediaResultDetails({ ok: true, code: "reembed_discarded_previous", id: SECRET_RUN, strandedDeleted: 6, snapshots: { count: 3, newestAgeMs: 7_200_000, listed: true } }, t, "de").map(([k, v]) => `${k}: ${v}`).join("\n");
+  assert.match(discarded, /Gelöschte Zeilen: 6/);
+  assert.match(discarded, /Snapshots: 3 Snapshots, neuester 2 h alt/);
+  assert.equal(discarded.includes(SECRET_RUN), false);
+  const unique = mediaResultDetails({ ok: true, code: "reembed_discarded", scope: "rolledBack", uniqueRows: 5 }, t, "de");
+  assert.deepEqual(unique, [["Zeilen nur in dieser Generation", "5"]]);
+  const cleanup = mediaResultDetails({ ok: true, code: "reembed_cleanup", dryRun: true, candidates: { count: 2, bytes: 4000 }, removed: 0, failed: 0 }, t, "de").map(([k, v]) => `${k}: ${v}`).join("\n");
+  assert.match(cleanup, /Aufräumen: 2/);
+  assert.match(cleanup, /Gelöschte Zeilen 0/);
+});
+
+test("report lines: ready rows add up, estimate warnings are codes only", () => {
+  const { t } = createTranslator("de");
+  const res = {
+    ok: true, code: "reembed_report",
+    report: { schemaVersion: 1, rows: { total: 12, ready: 4, migratable: 5, blob_missing: 3 }, stayBehind: { blob_missing: { count: 3, ids: [SECRET_PATH] } } },
+    estimate: { files: { image: 1, audio: 0 }, estimatedMs: { minMs: 1000, maxMs: 2000 }, egressBytes: 10, warnings: ["times_cpu_measured", "egress_external_host", "made up code", SECRET_TEXT, "unknown_code"] },
+  };
+  const lines = mediaResultDetails(res, t, "de");
+  const text = lines.map(([k, v]) => `${k}: ${v}`).join("\n");
+  assert.match(text, /Zeilen: gesamt 12; bereit 4; wandern 5; Kopie fehlt 3/);
+  assert.match(text, /Hinweise: Die Zeiten sind CPU-Messungen.*Die Bytes verlassen den Rechner/);
+  for (const leak of ["made up", "unknown_code", SECRET_TEXT, SECRET_PATH]) assert.equal(text.includes(leak), false, leak);
+  assert.equal(createTranslator("en").t("mediaRe_state_ready"), "ready");
+});
+
+test("polling: a copy pass, a switch or a way back keeps the fast cadence; idle media do not", async () => {
+  const { isLiveActivityActive, isMediaReembedActive, resolvePollDelayMs } = await import("../dist/control-ui/jev-key/app.js");
+  const active = (latest) => ({ reembed: { latest } });
+  assert.equal(isMediaReembedActive(null), false);
+  assert.equal(isMediaReembedActive(active({ state: "running", progress: { active: true } })), true);
+  assert.equal(isMediaReembedActive(active({ state: "running", progress: { active: false } })), false);
+  for (const state of ["switching", "rolling_back", "rollback_planned"]) assert.equal(isMediaReembedActive(active({ state })), true, state);
+  assert.equal(isMediaReembedActive(active({ state: "completed" })), false);
+  assert.equal(isLiveActivityActive({ x: 1 }, {}, active({ state: "switching" })), true);
+  assert.equal(isLiveActivityActive({ x: 1 }, {}, active({ state: "completed" })), false);
+  assert.equal(resolvePollDelayMs("auto", { x: 1 }, {}, active({ state: "switching" })), 3000);
+});
+
+test("runMedia keeps the token inside: fetches it first, sends it once, never writes it to state, DOM or toasts", async () => {
+  const { mountPlur1busApp } = await import("../dist/control-ui/jev-key/app.js");
+  const { buildRichMockPayload, createMockHost, flushMicrotasks } = await import("./helpers/native-spa-harness.js");
+  const TOKEN = "TOKEN-must-stay-hidden-123";
+  const payload = buildRichMockPayload({ writeMode: "all", language: "de" });
+  const sent = [];
+  const mock = createMockHost({ canWrite: true, canAdmin: true, statusPayload: payload, locale: "de" });
+  const base = mock.host.request.bind(mock.host);
+  let mediaStatus = withReembed(reembedStatus({ state: "planned", can: { run: true, cancel: true } }));
+  mock.host.request = async (method, params) => {
+    if (method === "plur1bus.media.status") return mediaStatus;
+    if (method === "plur1bus.media.admin") {
+      sent.push(params);
+      validateMediaRequest(params);
+      if (params.action === "token") return { ok: true, code: "reembed_token_issued", id: params.id, token: TOKEN, expiresAt: 1 };
+      if (params.action === "run") { mediaStatus = withReembed(reembedStatus({ state: "running", can: { pause: true }, latest: { progress: { phase: "copy", pass: 1, rowsDone: 1, rowsTotal: 14, percent: 7, etaMs: 1000, paused: false, active: true } } })); return { ok: true, code: "reembed_started", id: params.id, state: "running" }; }
+    }
+    if (method === "plur1bus.instance.status") return { configured: false };
+    return base(method, params);
+  };
+  const { doc } = createFakeDom();
+  const container = doc.createElement("div");
+  doc.body.appendChild(container);
+  const handle = mountPlur1busApp(container, { host: mock.host, props: { tab: "embeddings" } });
+  try {
+    await flushMicrotasks();
+    const run = container.querySelector('[data-media-action="reembed-run"]');
+    assert.ok(run, "the run button is shown for the planned state");
+    run.click();
+    await flushMicrotasks();
+    const confirm = container.querySelectorAll("button").find((button) => button.textContent === createTranslator("de").t("confirm"));
+    assert.ok(confirm, "the dialog has a confirm button");
+    confirm.click();
+    await flushMicrotasks(12);
+    assert.deepEqual(sent.map((p) => p.action), ["token", "run"], "token first, then the run, nothing else");
+    assert.deepEqual(sent[0], { operation: "reembed", action: "token", id: SECRET_RUN, for: "run" });
+    assert.equal(sent[1].token, TOKEN);
+    assert.equal(container.textContent.includes(TOKEN), false, "the token is not in the DOM");
+    assert.equal(JSON.stringify(mock.rpcCalls.filter((call) => call.method !== "plur1bus.media.admin")).includes(TOKEN), false);
+    assert.match(container.querySelector("[data-media-result]").textContent, /Re-Embedding gestartet/);
+    // The result is in the card once; the toast is only a short sign.
+    assert.match(container.textContent, /Erledigt\./);
+    assert.equal((container.textContent.match(/Re-Embedding gestartet/g) || []).length, 1);
+    // The status now says: running and active, so the live cadence is on.
+    assert.match(container.querySelector('[data-media-re="progress"]').textContent, /7 %/);
+  } finally { handle.dispose(); }
+});
+
+test("runMedia without a token from the server does not send the main request", async () => {
+  const { mountPlur1busApp } = await import("../dist/control-ui/jev-key/app.js");
+  const { buildRichMockPayload, createMockHost, flushMicrotasks } = await import("./helpers/native-spa-harness.js");
+  const mock = createMockHost({ canWrite: true, canAdmin: true, statusPayload: buildRichMockPayload({ writeMode: "all", language: "de" }), locale: "de" });
+  const base = mock.host.request.bind(mock.host);
+  const sent = [];
+  mock.host.request = async (method, params) => {
+    if (method === "plur1bus.media.status") return withReembed(reembedStatus({ state: "ready_to_switch", can: { switch: true } }));
+    if (method === "plur1bus.media.admin") { sent.push(params.action); return { ok: false, code: "token_expired" }; }
+    if (method === "plur1bus.instance.status") return { configured: false };
+    return base(method, params);
+  };
+  const { doc } = createFakeDom();
+  const container = doc.createElement("div");
+  doc.body.appendChild(container);
+  const handle = mountPlur1busApp(container, { host: mock.host, props: { tab: "embeddings" } });
+  try {
+    await flushMicrotasks();
+    container.querySelector('[data-media-action="reembed-switch"]').click();
+    await flushMicrotasks();
+    container.querySelectorAll("button").find((button) => button.textContent === createTranslator("de").t("confirm")).click();
+    await flushMicrotasks(12);
+    assert.deepEqual(sent, ["token"]);
+    assert.match(container.querySelector("[data-media-result]").textContent, /Die Bestätigung ist abgelaufen/);
+  } finally { handle.dispose(); }
 });

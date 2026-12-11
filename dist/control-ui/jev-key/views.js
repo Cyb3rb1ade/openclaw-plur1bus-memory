@@ -3170,6 +3170,8 @@ const MEDIA_LIMIT_MAX = 1_099_511_627_776;
 const MEDIA_MODALITIES = Object.freeze(["image", "audio"]);
 const MEDIA_CHAT_KINDS = Object.freeze(["direct", "group"]);
 const MEDIA_CODE_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+/** Ids of a migration run: they travel inside requests only and are never shown. */
+const MEDIA_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** Model names shown in placeholders: like a code, with dots and colons for tags, never a path or free text. */
 const MEDIA_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 
@@ -3272,14 +3274,40 @@ function mediaDuration(ms, t, lang) {
  * @returns {Array<[string, string]>} Label and value pairs.
  */
 export function mediaResultDetails(res, t, lang = "en") {
-  const report = res?.code === "reembed_report" && res.report && typeof res.report === "object" ? res.report : null;
-  if (!report) return [];
   const out = [];
+  if (!res || typeof res !== "object") return out;
+  const report = MEDIA_REEMBED_REPORT_CODES.includes(res.code) && res.report && typeof res.report === "object" ? res.report : null;
+  if (report) mediaReportLines(report, res, out, t, lang);
+  // The way back before it happens: rows that are lost and rows that lose their newer version (numbers only).
+  if (res.code === "reembed_switchback_preview") {
+    const lost = res.lostRows && typeof res.lostRows === "object" ? res.lostRows : {};
+    out.push([t("mediaRe_lost"), `${t("mediaModalityImage")} ${formatNumber(mediaCount(lost.image) ?? 0, lang)}, ${t("mediaModalityAudio")} ${formatNumber(mediaCount(lost.audio) ?? 0, lang)}`]);
+    if (mediaCount(res.changedRows) !== null) out.push([t("mediaRe_changed"), formatNumber(res.changedRows, lang)]);
+  }
+  if (res.code === "reembed_discarded" || res.code === "reembed_discarded_previous") {
+    if (mediaCount(res.uniqueRows) !== null) out.push([t("mediaRe_unique"), formatNumber(res.uniqueRows, lang)]);
+    if (mediaCount(res.strandedDeleted) !== null) out.push([t("mediaRe_deleted"), formatNumber(res.strandedDeleted, lang)]);
+  }
+  // Snapshots are only counted, never changed: number and age of the newest one.
+  const snap = res.snapshots && typeof res.snapshots === "object" ? res.snapshots : null;
+  if (snap && mediaCount(snap.count) !== null) {
+    out.push([t("mediaRe_snapshots"), t("mediaRe_snapshotText", { count: formatNumber(snap.count, lang), age: mediaCount(snap.newestAgeMs) !== null ? mediaDuration(snap.newestAgeMs, t, lang) : "—" })]);
+  }
+  if (res.code === "reembed_cleanup" && res.candidates && typeof res.candidates === "object") {
+    out.push([t("mediaRe_cleanup"), `${formatNumber(mediaCount(res.candidates.count) ?? 0, lang)}${mediaCount(res.candidates.bytes) ? ` (${formatBytes(res.candidates.bytes, lang)})` : ""}; ${t("mediaRe_deleted")} ${formatNumber(mediaCount(res.removed) ?? 0, lang)}`]);
+  }
+  return out;
+}
+
+const MEDIA_REEMBED_REPORT_CODES = Object.freeze(["reembed_report", "reembed_planned", "reembed_rollback_planned"]);
+/** Rows, stay-behind, failures, estimate and ffmpeg lines of a report (shared by the report, the plan and the counter-migration plan). */
+function mediaReportLines(report, res, out, t, lang) {
   const rows = report.rows && typeof report.rows === "object" ? report.rows : {};
   const total = mediaCount(rows.total);
   if (total !== null) {
+    // "ready" is listed when the report carries it, so that the parts add up to the total.
     const parts = [`${t("mediaRe_total")} ${formatNumber(total, lang)}`];
-    for (const state of MEDIA_REEMBED_STATES) if (mediaCount(rows[state])) parts.push(`${t(`mediaRe_state_${state}`)} ${formatNumber(rows[state], lang)}`);
+    for (const state of ["ready", ...MEDIA_REEMBED_STATES]) if (mediaCount(rows[state])) parts.push(`${t(`mediaRe_state_${state}`)} ${formatNumber(rows[state], lang)}`);
     out.push([t("mediaRe_rows"), parts.join("; ")]);
   }
   const stay = report.stayBehind && typeof report.stayBehind === "object" ? report.stayBehind : null;
@@ -3303,11 +3331,13 @@ export function mediaResultDetails(res, t, lang = "en") {
     const span = est.estimatedMs && typeof est.estimatedMs === "object" ? est.estimatedMs : {};
     if (mediaCount(span.minMs) !== null && mediaCount(span.maxMs) !== null) out.push([t("mediaRe_time"), `${mediaDuration(span.minMs, t, lang)} – ${mediaDuration(span.maxMs, t, lang)}`]);
     if (mediaCount(est.egressBytes) !== null) out.push([t("mediaRe_egress"), formatBytes(est.egressBytes, lang)]);
+    // Warnings come as codes; only a code with a stored translation is shown, free text never.
+    const notes = (Array.isArray(est.warnings) ? est.warnings : []).filter((code) => typeof code === "string" && MEDIA_CODE_RE.test(code) && t(`mediaWarn_${code}`) !== `mediaWarn_${code}`).slice(0, 6);
+    if (notes.length) out.push([t("mediaRe_warnings"), notes.map((code) => t(`mediaWarn_${code}`)).join(" ")]);
   }
   if (report.ffmpeg && typeof report.ffmpeg === "object") {
     out.push([t("mediaRe_ffmpeg"), `${report.ffmpeg.enabled ? t("mediaOn") : t("mediaOff")} (${report.ffmpeg.available ? t("mediaAvailable") : t("mediaMissing")})`]);
   }
-  return out;
 }
 
 /**
@@ -3368,7 +3398,7 @@ export function renderMediaCard(doc, ctx) {
   const root = (...children) => el(doc, "section", { className: "pb-panel", "data-media-card": "true" }, head, ...children);
   if (!raw) return root(el(doc, "div", { className: "pb-empty", text: state.media?.error ? t("mediaUnavailable") : t("mediaLoading") }));
   const busyAny = [...busyKeys].some((key) => String(key).startsWith("media:"));
-  const admin = (key, request) => runMedia(`media:${key}`, "plur1bus.media.admin", request);
+  const admin = (key, request, options) => runMedia(`media:${key}`, "plur1bus.media.admin", request, options);
   const instanceAdmin = (key, request) => runMedia(`media:${key}`, "plur1bus.instance.admin", request);
   const button = (text, onClick, extra = {}) => el(doc, "button", {
     type: "button", className: `pb-btn pb-btn-sm${extra.primary ? " pb-btn-primary" : ""}${extra.danger ? " pb-btn-danger" : ""}`,
@@ -3398,6 +3428,13 @@ export function renderMediaCard(doc, ctx) {
   const nameList = (names, keyOf) => names.map((name) => t(keyOf(name))).join(", ") || t("mediaNone");
   const useMode = (value) => mediaKnown(t, { off: "instModeOff", auto: "instModeAuto", gpu: "instModeGpu", local: "instModeLocal" }[value] ?? "", "—");
   const slots = (raw.instance?.slots || []).filter((slot) => MEDIA_CODE_RE.test(String(slot?.slot)));
+  // Re-embedding block of plur1bus.media.status (only for an enabled space): state, numbers and the capability flags `can`.
+  const re = raw.reembed && typeof raw.reembed === "object" && !Array.isArray(raw.reembed) ? raw.reembed : null;
+  const reLatest = re?.latest && typeof re.latest === "object" ? re.latest : null;
+  const reState = typeof reLatest?.state === "string" && MEDIA_CODE_RE.test(reLatest.state) ? reLatest.state : null;
+  const reId = typeof reLatest?.id === "string" && MEDIA_ID_RE.test(reLatest.id) ? reLatest.id : null;
+  const reCan = reLatest?.can && typeof reLatest.can === "object" ? reLatest.can : {};
+  const reStateText = reState ? mediaKnown(t, `mediaReState_${reState}`, reState) : t("mediaReState_none");
   const dd = (text, num = true) => el(doc, "dd", { className: num ? "pb-num" : null, text });
   const dl = el(doc, "dl", { className: "pb-dl", "data-media-state": "true" },
     el(doc, "dt", { text: t("mediaLblEnabled") }), dd(raw.enabled ? t("mediaOn") : t("mediaOff"), false),
@@ -3414,7 +3451,8 @@ export function renderMediaCard(doc, ctx) {
     el(doc, "dt", { text: t("mediaLblLimits") }), dd(MEDIA_LIMIT_NAMES.map((name) => mediaLimitText(name, storedLimit(name), t, lang)).join("; "), false),
     el(doc, "dt", { text: t("mediaLblRetention") }), dd(t("mediaRetentionValue", { media: retentionText(cfg.storage?.retentionDays), archive: retentionText(cfg.storage?.archiveRetentionDays) }), false),
     el(doc, "dt", { text: t("mediaLblUses") }), dd(raw.instance ? `${t("instUseMediaEmbedding")}: ${useMode(raw.instance.uses?.mediaEmbedding ?? "off")}; ${t("instUseImageDescription")}: ${useMode(raw.instance.uses?.imageDescription ?? "off")}` : "—", false),
-    el(doc, "dt", { text: t("mediaLblSlots") }), dd(slots.length ? slots.map((slot) => `${mediaKnown(t, `mediaSlot_${slot.slot}`, slot.slot)}: ${MEDIA_CODE_RE.test(String(slot.state)) ? statusLabel(slot.state, lang) : "—"}`).join(", ") : "—", false));
+    el(doc, "dt", { text: t("mediaLblSlots") }), dd(slots.length ? slots.map((slot) => `${mediaKnown(t, `mediaSlot_${slot.slot}`, slot.slot)}: ${MEDIA_CODE_RE.test(String(slot.state)) ? statusLabel(slot.state, lang) : "—"}`).join(", ") : "—", false),
+    ...(re ? [el(doc, "dt", { text: t("mediaReLblLine") }), dd(`${reStateText}${raw.restartRequired ? `; ${t("mediaReLblRestart")}` : ""}`, false)] : []));
   // Capture mode on needs the limits of the modalities that are switched on; the server (missingLimits) asks the same.
   const neededLimits = MEDIA_LIMIT_NAMES.filter((name) => (name === "maxAudioSeconds" ? cfg.modalities?.audio !== false : name === "maxImagePixels" ? cfg.modalities?.image !== false : true));
   const unmetLimits = () => {
@@ -3422,7 +3460,7 @@ export function renderMediaCard(doc, ctx) {
     return neededLimits.filter((name) => (typed[name] ?? storedLimit(name)) === undefined);
   };
   const banners = [
-    raw.restartRequired ? el(doc, "div", { className: "pb-banner is-warn", "data-media-restart": "true", text: t("mediaRestartRequired") }) : null,
+    raw.restartRequired ? el(doc, "div", { className: "pb-banner is-warn", "data-media-restart": "true", text: re ? `${t("mediaRestartRequired")} ${t("mediaRestartQuiet")}` : t("mediaRestartRequired") }) : null,
     missing.length ? el(doc, "div", { className: "pb-muted pb-text-sm", text: t("mediaLimitsMissing", { list: mediaLimitNames(missing, t) }) }) : null,
     mode === "shadow" ? el(doc, "div", { className: "pb-muted pb-text-sm", text: t("mediaShadowHint") }) : null,
     state.mediaLast?.text ? el(doc, "div", { className: `pb-banner ${state.mediaLast.ok ? "is-ok" : "is-warn"}`, role: "status", "data-media-result": "true", text: state.mediaLast.text }) : null,
@@ -3624,10 +3662,141 @@ export function renderMediaCard(doc, ctx) {
         return ask(t("mediaPurgeBtn"), t((days ?? Number(cfg.storage?.retentionDays) > 0) ? "mediaPurgeBody" : "mediaPurgeBodyNoAge", { days: days ?? cfg.storage?.retentionDays, archive: retentionText(cfg.storage?.archiveRetentionDays) === "—" ? t("mediaArchiveUnknown") : retentionText(cfg.storage?.archiveRetentionDays) }),
           () => admin("purge", { operation: "purge", ...(days ? { olderThanDays: days } : {}) }), true);
       }, { danger: true, key: "purge" }),
-      button(t("mediaReembedBtn"), () => ask(t("mediaReembedBtn"), t("mediaReembedBody"), () => admin("reembed", { operation: "reembed" })), { key: "reembed" })),
+      re ? null : button(t("mediaReembedBtn"), () => ask(t("mediaReembedBtn"), t("mediaReembedBody"), () => admin("reembed", { operation: "reembed" })), { key: "reembed" })),
     hint(t("mediaCliHint")));
 
-  return root(...banners, dl, switchGroup, captureGroup, describeGroup, ffmpegGroup, endpointGroup, queueGroup);
+  // 7. Media re-embedding (package B1-13b): which buttons show follows `reembed.latest.can` of the status, never a state of the card.
+  // Dangerous steps sit behind a dialog. A confirmation token is fetched and used inside `runMedia` (`tokenFor`); it never reaches state or DOM.
+  // The card shows numbers and codes only: no run id, no row id, no path.
+  const reembedGroup = re ? (() => {
+    const progress = reLatest?.progress && typeof reLatest.progress === "object" ? reLatest.progress : null;
+    const planRows = reLatest?.plan?.rows && typeof reLatest.plan.rows === "object" ? reLatest.plan.rows : null;
+    const validation = reLatest?.validation && typeof reLatest.validation === "object" ? reLatest.validation : null;
+    const catchUp = reLatest?.switchCatchUp && typeof reLatest.switchCatchUp === "object" ? reLatest.switchCatchUp : null;
+    const register = re.register && typeof re.register === "object" ? re.register : {};
+    const queue = re.queue && typeof re.queue === "object" ? re.queue : null;
+    const profile = re.profile && typeof re.profile === "object" ? re.profile : null;
+    const num = (value) => formatNumber(mediaCount(value) ?? 0, lang);
+    const stayStates = MEDIA_REEMBED_STATES.filter((name) => name !== "migratable");
+    const stateParts = (counts) => stayStates.filter((name) => mediaCount(counts?.[name])).map((name) => `${t(`mediaRe_state_${name}`)} ${num(counts[name])}`);
+    const staySum = (counts) => stayStates.reduce((sum, name) => sum + (mediaCount(counts?.[name]) ?? 0), 0);
+    const flag = (name) => draft()[`re_${name}`] === true;
+    const targets = (Array.isArray(re.targets) ? re.targets : []).filter((id) => typeof id === "string" && MEDIA_CODE_RE.test(id));
+    const chosen = targets.includes(draft().re_target) ? draft().re_target : targets[0];
+    const reset = () => patch({ re_ackLost: false, re_deleteStranded: false, re_confirmUnique: false, re_listSnapshots: false }, false);
+    const check = (name, labelKey) => el(doc, "label", { className: "pb-checkbox-label" },
+      el(doc, "input", { type: "checkbox", checked: flag(name), disabled: busyAny, "data-media-field": `re_${name}`, onChange: (event) => patch({ [`re_${name}`]: event.target.checked === true }, false) }),
+      t(labelKey));
+    const rows = [];
+    const add = (labelKey, value, attr) => { if (value) rows.push(el(doc, "dt", { text: t(labelKey) }), el(doc, "dd", { text: value, "data-media-re": attr })); };
+    add("mediaReLblState", reStateText, "state");
+    if (reLatest?.error && typeof reLatest.error.code === "string" && MEDIA_CODE_RE.test(reLatest.error.code)) add("mediaReLblError", mediaKnown(t, `mediaCode_${reLatest.error.code}`, reLatest.error.code), "error");
+    if (progress) {
+      const bits = [`${num(progress.percent)} %`];
+      if (mediaCount(progress.rowsTotal)) bits.push(t("mediaReRowsOf", { done: num(progress.rowsDone), total: num(progress.rowsTotal) }));
+      if (mediaCount(progress.pass)) bits.push(t("mediaRePass", { pass: num(progress.pass) }));
+      if (mediaCount(progress.etaMs) && progress.active) bits.push(t("mediaReEta", { time: mediaDuration(progress.etaMs, t, lang) }));
+      if (progress.paused === true) bits.push(t("mediaRePaused"));
+      if (progress.active === true) bits.push(t("mediaReActive"));
+      add("mediaReLblProgress", bits.join("; "), "progress");
+    }
+    if (planRows) {
+      const parts = [`${t("mediaRe_total")} ${num(planRows.total)}`];
+      for (const name of MEDIA_REEMBED_STATES) if (mediaCount(planRows[name])) parts.push(`${t(`mediaRe_state_${name}`)} ${num(planRows[name])}`);
+      add("mediaReLblRows", parts.join("; "), "rows");
+    }
+    if (validation) add("mediaReLblValidation", t("mediaReValidationText", { probed: num(validation.probed), rows: num(validation.rows), ms: num(validation.freezeMs), delta: num(validation.finalDeltaRows) }), "validation");
+    if (catchUp) add("mediaReLblCatchUp", t("mediaReCatchUpText", { rows: num(catchUp.rows), ms: num(catchUp.ms) }), "catchup");
+    if (mediaCount(reLatest?.embedFailed?.count)) add("mediaReLblFailed", num(reLatest.embedFailed.count), "failed");
+    if (queue) add("mediaReLblQueue", t("mediaReQueueText", { waiting: num(queue.waiting), cap: num(queue.cap), full: num(queue.full) }), "queue");
+    const retained = (Array.isArray(register.retained) ? register.retained : []).filter((entry) => entry && typeof entry.role === "string" && MEDIA_CODE_RE.test(entry.role));
+    add("mediaReLblRegister", [t("mediaReEpoch", { epoch: num(register.epoch) }), ...(register.sealed === true ? [t("mediaReSealed")] : []), ...(retained.length
+      ? retained.map((entry) => t("mediaReRetained", { role: mediaKnown(t, `mediaReRole_${entry.role}`, entry.role), rows: num(entry.strandedRows), flags: `${entry.discardPending ? `, ${t("mediaReFlagPending")}` : ""}${entry.discarding ? `, ${t("mediaReFlagDiscarding")}` : ""}` }))
+      : [t("mediaReNoRetained")])].join("; "), "register");
+    if (profile && (profile.mismatch === true || profile.activeMissing === true)) add("mediaReLblProfile", t(profile.activeMissing === true ? "mediaReProfileMissing" : "mediaReProfileMismatch"), "profile");
+    const history = (Array.isArray(re.history) ? re.history : []).map((entry) => entry?.state).filter((value) => typeof value === "string" && MEDIA_CODE_RE.test(value));
+    if (history.length > 1) add("mediaReLblHistory", history.slice(0, -1).map((name) => mediaKnown(t, `mediaReState_${name}`, name)).join(", "), "history");
+
+    const ownId = reId ? { id: reId } : {};
+    const planCounts = planRows ?? {};
+    // Always: report (reads), status (reads), clean-up check (dry run) and clean-up.
+    const infoRow = row(
+      button(t("mediaReembedBtn"), () => ask(t("mediaReembedBtn"), t("mediaReembedBody"), () => admin("reembed", { operation: "reembed" })), { key: "reembed" }),
+      button(t("mediaReBtnStatus"), () => admin("reembed-status", { operation: "reembed", action: "status", ...ownId }), { key: "reembed-status" }),
+      button(t("mediaReBtnCleanup"), () => admin("reembed-cleanup", { operation: "reembed", action: "cleanup" }), { key: "reembed-cleanup" }),
+      button(t("mediaReBtnCleanupApply"), () => ask(t("mediaReCleanupTitle"), t("mediaReCleanupBody"), () => admin("reembed-cleanup-apply", { operation: "reembed", action: "cleanup", apply: true }), true), { danger: true, key: "reembed-cleanup-apply" }));
+
+    // Plan: the target is chosen from the profiles the status lists (code-shaped ids only).
+    const planNode = reCan.plan === true ? el(doc, "div", { className: "pb-stack", "data-media-re-plan": "true" },
+      el(doc, "label", { className: "pb-setting-row" },
+        el(doc, "span", { className: "pb-setting-label", text: t("mediaReTargetLabel") }),
+        el(doc, "select", {
+          className: "pb-select", "aria-label": t("mediaReTargetLabel"), disabled: busyAny || !targets.length, "data-media-field": "re_target",
+          onChange: (event) => patch({ re_target: event.target.value }),
+        }, targets.map((id) => el(doc, "option", { value: id, selected: id === chosen, text: id })))),
+      targets.length ? null : hint(t("mediaReNoTarget")),
+      row(button(t("mediaReBtnPlan"), () => {
+        const pick = targets.includes(draft().re_target) ? draft().re_target : targets[0];
+        if (!pick) return null;
+        return ask(t("mediaRePlanTitle"), t("mediaRePlanBody", { profile: pick }), () => admin("reembed-plan", { operation: "reembed", action: "plan", profile: pick }));
+      }, { primary: true, key: "reembed-plan", disabled: !targets.length }))) : null;
+
+    // The run: start or resume (token of the plan, fetched inside runMedia), pause, catch up, cancel, switch.
+    const runButtons = [];
+    if (reCan.run === true && reId) runButtons.push(button(reState === "running" ? t("mediaReBtnResume") : t("mediaReBtnStart"),
+      () => ask(t("mediaReRunTitle"), t("mediaReRunBody"), () => admin("reembed-run", { operation: "reembed", action: "run", id: reId }, { tokenFor: "run" })), { primary: true, key: "reembed-run" }));
+    if (reCan.pause === true && reId) runButtons.push(button(t("mediaReBtnPause"), () => admin("reembed-pause", { operation: "reembed", action: "pause", id: reId }), { key: "reembed-pause" }));
+    if (reCan.catchup === true && reId) runButtons.push(button(t("mediaReBtnCatchup"),
+      () => ask(t("mediaReCatchupTitle"), t("mediaReCatchupBody"), () => admin("reembed-catchup", { operation: "reembed", action: "catchup", id: reId }, { tokenFor: "run" })), { key: "reembed-catchup" }));
+    if (reCan.cancel === true && reId) runButtons.push(button(t("mediaReBtnCancel"),
+      () => ask(t("mediaReCancelTitle"), t("mediaReCancelBody"), () => admin("reembed-cancel", { operation: "reembed", action: "cancel", id: reId }), true), { danger: true, key: "reembed-cancel" }));
+    if (reCan.switch === true && reId) runButtons.push(button(t("mediaReBtnSwitch"), () => ask(t("mediaReSwitchTitle"),
+      [t("mediaReSwitchBody", { moving: num(planCounts.migratable), staying: num(staySum(planCounts)), delta: num(validation?.finalDeltaRows) }), validation && mediaCount(validation.probed) === 0 ? t("mediaReNoProbe") : ""].filter(Boolean).join("\n"),
+      () => admin("reembed-switch", { operation: "reembed", action: "switch", id: reId }, { tokenFor: "run" })), { primary: true, danger: false, key: "reembed-switch" }));
+
+    // After the switch: the way back with loss (preview first, confirmed with a tick), the counter-migration without loss, discarding.
+    const afterNodes = [];
+    if (reCan.switchback === true && reId) {
+      afterNodes.push(check("ackLost", "mediaReChkLost"));
+      afterNodes.push(row(button(t("mediaReBtnSwitchback"), async () => {
+        const preview = await admin("reembed-switchback", { operation: "reembed", action: "switchbackPreview", id: reId });
+        if (preview?.code !== "reembed_switchback_preview") return preview;
+        const lost = (mediaCount(preview.lostRows?.image) ?? 0) + (mediaCount(preview.lostRows?.audio) ?? 0);
+        return ask(t("mediaReSwitchbackTitle"), t("mediaReSwitchbackBody", { lost: formatNumber(lost, lang), changed: num(preview.changedRows) }),
+          async () => { const res = await admin("reembed-switchback-do", { operation: "reembed", action: "switchback", id: reId, acknowledgeLostWrites: true }); reset(); return res; }, true);
+      }, { danger: true, key: "reembed-switchback", disabled: !flag("ackLost") })));
+    }
+    if (reCan.rollback === true && reId) afterNodes.push(row(button(t("mediaReBtnRollback"),
+      () => ask(t("mediaReRollbackTitle"), t("mediaReRollbackBody"), () => admin("reembed-rollback", { operation: "reembed", action: "rollback", id: reId })), { key: "reembed-rollback" })));
+    if (reCan.discardTarget === true && reId) afterNodes.push(row(button(t("mediaReBtnDiscardTarget"),
+      () => ask(t("mediaReDiscardTargetTitle"), t("mediaReDiscardTargetBody"), () => admin("reembed-discard-target", { operation: "reembed", action: "discard", id: reId, scope: "target" }), true), { danger: true, key: "reembed-discard-target" })));
+    if (reCan.discardRolledBack === true && reId) {
+      afterNodes.push(check("confirmUnique", "mediaReChkUnique"), check("listSnapshots", "mediaReChkSnapshots"));
+      afterNodes.push(row(button(t("mediaReBtnDiscardRolledBack"), () => ask(t("mediaReDiscardRolledTitle"), t("mediaReDiscardRolledBody"), async () => {
+        const res = await admin("reembed-discard-rolledback", { operation: "reembed", action: "discard", id: reId, scope: "rolledBack", ...(flag("confirmUnique") ? { confirmUniqueRows: true } : {}), ...(flag("listSnapshots") ? { listSnapshots: true } : {}) }, { tokenFor: "discard-previous" });
+        if (res?.ok === true) reset();
+        return res;
+      }, true), { danger: true, key: "reembed-discard-rolledback" })));
+    }
+    if (reCan.discardPrevious === true && reId) {
+      const stranded = reLatest?.discardPreview?.stranded && typeof reLatest.discardPreview.stranded === "object" ? reLatest.discardPreview.stranded : {};
+      afterNodes.push(hint(t("mediaReDiscardPrevBody", { staying: num(staySum(stranded)), list: stateParts(stranded).join(", ") || t("mediaRe_none") }), { "data-media-re-stranded": "true" }));
+      afterNodes.push(check("deleteStranded", "mediaReChkStranded"), check("listSnapshots", "mediaReChkSnapshots"));
+      afterNodes.push(row(button(t("mediaReBtnDiscardPrevious"), () => ask(t("mediaReDiscardPrevTitle"), t("mediaReDiscardPrevBody", { staying: num(staySum(stranded)), list: stateParts(stranded).join(", ") || t("mediaRe_none") }), async () => {
+        const res = await admin("reembed-discard-previous", { operation: "reembed", action: "discard", id: reId, scope: "previous", ...(flag("deleteStranded") ? { deleteStranded: true } : {}), ...(flag("listSnapshots") ? { listSnapshots: true } : {}) }, { tokenFor: "discard-previous" });
+        if (res?.ok === true) reset();
+        return res;
+      }, true), { danger: true, key: "reembed-discard-previous" })));
+    }
+    return group("reembed", "mediaGroupReembed",
+      hint(t("mediaReHint")),
+      rows.length ? el(doc, "dl", { className: "pb-dl", "data-media-reembed": "true" }, ...rows) : null,
+      infoRow,
+      planNode,
+      runButtons.length ? row(...runButtons) : null,
+      ...afterNodes);
+  })() : null;
+  return root(...banners, dl, switchGroup, captureGroup, describeGroup, ffmpegGroup, endpointGroup, queueGroup, reembedGroup);
 }
 
 export function renderEmbeddingsView(doc, ctx) {
