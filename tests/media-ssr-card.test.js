@@ -111,3 +111,30 @@ test("shadow counters speak German like the app card, spacing and scroll wrapper
   const de = createTranslator("de").t;
   for (const [name, label] of [["wouldQueue", "würde einreihen"], ["skippedTooLarge", "übersprungen (zu groß)"], ["statOk", "Datei geprüft"]]) assert.equal(de(`mediaShadow_${name}`), label);
 });
+
+test("re-embedding row: read-only, states and numbers, restartRequired visible, no form or button", async () => {
+  const reembed = { configured: true, register: { epoch: 4, retained: [{ role: "previous", strandedRows: 6 }] }, latest: { state: "completed", plan: { rows: { total: 20, migratable: 14 } }, discardPreview: { stranded: { blob_missing: 2, no_decoder: 4 } } } };
+  const view = await describeMediaSpace({ raw: RAW, worker: worker(), reembed, restartRequired: true });
+  const html = await page(buildControlPlaneProjection({ config: {}, mediaSpace: view }), { mode: "all", applyAction: async () => ({ code: "denied_value" }), tokens: createFormTokenStore() });
+  const card = html.slice(html.indexOf('id="media-space"'), html.indexOf("</section>", html.indexOf('id="media-space"')));
+  assert.match(card, /<th scope="row">Re-Embedding<\/th><td>completed; Neustart nötig: ja; Zeilen 14 von 20; zurückgeblieben 6; Stand 4<\/td>/);
+  assert.doesNotMatch(card, /<form|<button|<input|\/root|media-run/);
+  // Without the block the row is absent.
+  const plain = await describeMediaSpace({ raw: RAW, worker: worker() });
+  const plainHtml = await page(buildControlPlaneProjection({ config: {}, mediaSpace: plain }));
+  assert.doesNotMatch(plainHtml.slice(plainHtml.indexOf('id="media-space"')), /<th scope="row">Re-Embedding/);
+});
+
+test("the badge of the card speaks German; the column headings do not break inside a word", async () => {
+  const badge = async (mediaSpace) => {
+    const html = await page(buildControlPlaneProjection({ config: {}, mediaSpace }));
+    const card = html.slice(html.indexOf('id="media-space"'), html.indexOf("</section>", html.indexOf('id="media-space"')));
+    return { html, head: card.slice(0, card.indexOf("</div>\n")) };
+  };
+  assert.match((await badge(await describeMediaSpace({ raw: RAW, worker: worker() }))).head, /<span class="badge badge-current">aktiv<\/span>/);
+  assert.match((await badge(await describeMediaSpace({ raw: { enabled: false } }))).head, /<span class="badge badge-disabled">aus<\/span>/);
+  const invalid = await badge({ invalid: true });
+  assert.match(invalid.head, /<span class="badge badge-invalid">ungültig<\/span>/);
+  assert.doesNotMatch(invalid.head, />(current|disabled|invalid)</);
+  assert.match(invalid.html, /\.table-wrap thead th, \.media-table thead th \{ overflow-wrap: normal; word-break: keep-all;/);
+});
