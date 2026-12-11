@@ -18,6 +18,7 @@ import {
   SnapshotError,
   createSnapshot,
   listSnapshots,
+  mediaSnapshotExclusions,
   pruneSnapshots,
   restoreSnapshot,
   verifySnapshot,
@@ -70,10 +71,22 @@ function pluginVersion() {
   }
 }
 
+/** Store names to leave out: `--exclude-media`, or `mediaSpace.storage.snapshot: false` of the plugin config in `<state-dir>/openclaw.json`. */
+function excludedStoreNames(o) {
+  if (o.excludeMedia) return [...MEDIA_SNAPSHOT_NAMES];
+  try {
+    const config = JSON.parse(readFileSync(join(o.stateDir, "openclaw.json"), "utf8"));
+    return mediaSnapshotExclusions(config?.plugins?.entries?.["memory-lancedb-namespaced"]?.config);
+  } catch (e) {
+    if (e?.code !== "ENOENT") process.stderr.write(`snapshot-store: warning: plugin config not read (${e?.code ?? e?.name}); the media space stays in the snapshot\n`);
+    return [];
+  }
+}
+
 async function run(command, o) {
   switch (command) {
     case "create":
-      return createSnapshot({ stateDir: o.stateDir, baseDbPath: o.baseDbPath, label: o.label, pluginVersion: pluginVersion(), ...(o.excludeMedia ? { excludeStoreNames: [...MEDIA_SNAPSHOT_NAMES] } : {}) });
+      return createSnapshot({ stateDir: o.stateDir, baseDbPath: o.baseDbPath, label: o.label, pluginVersion: pluginVersion(), ...(excludedStoreNames(o).length > 0 ? { excludeStoreNames: excludedStoreNames(o) } : {}) });
     case "list":
       return listSnapshots({ stateDir: o.stateDir });
     case "verify":

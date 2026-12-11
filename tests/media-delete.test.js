@@ -291,7 +291,7 @@ describe("media snapshots (spec v2 12.3)", () => {
     const { stateDir, base } = await stateWithMedia();
     const snap = await createSnapshot({ stateDir, baseDbPath: base, excludeStoreNames: [...MEDIA_SNAPSHOT_NAMES] });
     const manifest = JSON.parse(readFileSync(join(snap.dir, "snapshot.json"), "utf8"));
-    assert.deepEqual(manifest.excluded, ["_media", ".media-queue"]);
+    assert.deepEqual(manifest.excluded, ["_media", ".media-queue", "_media-reembedding"]);
     assert.equal(manifest.files.some((f) => /^store\/(_media|\.media-queue)\//.test(f.path)), false);
     assert.equal(files(join(snap.dir, "store")).some((p) => p.startsWith("_media")), false);
     assert.deepEqual(await findSnapshotsHoldingMedia({ stateDir, agentId: AGENT }), []);
@@ -353,5 +353,288 @@ describe("MemoryOps.forget with the media space", () => {
     assert.equal(calls.length, 1);
     assert.equal(calls[0].sourceMessageId, msgId(5));
     assert.deepEqual(result.media, { ok: false, deleted: 0, snapshots: [] });
+  });
+});
+
+describe("media hard delete over generations (design 4.4 and 4.5)", async () => {
+  const { fingerprintForProfile, normalizeProfile } = await import("../lib/local-inference/profiles.js");
+  const { embeddingFingerprintId } = await import("../lib/reembedding/fingerprint.js");
+  const { createLanceGenerationBackend } = await import("../lib/reembedding/lance-backend.js");
+  const { createMigrationStateStore } = await import("../lib/reembedding/state-store.js");
+  const { identityId } = await import("../lib/providers/embedding-identity.js");
+  const { mediaIdentityFromFingerprint } = await import("../lib/media/reembed.js");
+  const { LEGACY_MEDIA_GENERATION, mediaRegisterPaths, writeRegister } = await import("../lib/media/generation-register.js");
+  const { readDeletedSincePlan } = await import("../lib/media/deleted-since-plan.js");
+
+  const mkProfile = (id, ch) => normalizeProfile({ id, model: `gemma-${id}`, backend: "llama-server", dimensions: MEDIA_VECTOR_DIM, artifactSha256: ch.repeat(64), media: { modalities: ["image", "audio"] } });
+  const OLD = mkProfile("media-old", "a");
+  const NEW = mkProfile("media-new", "b");
+  const NEW2 = mkProfile("media-newer", "c");
+  const identityOfProfile = (p) => mediaIdentityFromFingerprint(fingerprintForProfile(p));
+  const entryOf = (p, generation) => {
+    const fingerprint = fingerprintForProfile(p);
+    return { generation, fingerprintId: embeddingFingerprintId(fingerprint), fingerprint: JSON.parse(JSON.stringify(fingerprint)), identityId: identityId(identityOfProfile(p)), dimensions: MEDIA_VECTOR_DIM, migrationId: "media-m1", since: 1 };
+  };
+  const retainedOf = (p, generation, role) => {
+    const { fingerprintId, fingerprint, identityId: id } = entryOf(p, generation);
+    return { generation, role, fingerprintId, fingerprint, identityId: id, migrationId: "media-m1", strandedRows: 0, discardPending: false, discarding: false };
+  };
+  const spaces = [];
+  after(async () => { for (const space of spaces) await space.shutdown().catch(() => {}); });
+  const openSpace = (base, resolveIdentity) => {
+    const space = createMediaSpace({ config: { enabled: true, blob: { maxBlobBytes: 1_000_000, maxStoreBytes: 10_000_000 } }, baseDbPath: base, resolveIdentity });
+    spaces.push(space);
+    return space;
+  };
+  const writeIn = (space, n, extra = {}, bytes = Buffer.from(`jpeg-bytes-${n}`)) => space.writeMedium(AGENT, { blob: { bytes, ext: "jpg" }, row: input(n, extra) });
+
+  /**
+   * Legacy store (rows 1 and 2), generation A (active, row 1 again and row 3), register: A active, legacy previous.
+   * Row 2 stands only in the legacy store (stranded), row 1 in both, row 3 only in A.
+   */
+  async function fixture({ extraTarget = false, secondRegister = true } = {}) {
+    const root = makeTempDir("media-delete-gen-");
+    const base = join(root, "base");
+    const archiveDir = join(root, "archive");
+    const workspaceDir = join(root, "ws");
+    mkdirSync(base, { recursive: true });
+    mkdirSync(workspaceDir, { recursive: true });
+    const legacy = openSpace(base, () => identityOfProfile(OLD));
+    const rows = { both: await writeIn(legacy, 1, { text: MARKER, derivedTextSource: "image-description" }), stranded: await writeIn(legacy, 2, { text: "STRANDED-TEXT-ONLY-IN-OLD", derivedTextSource: "image-description" }) };
+    await legacy.shutdown();
+    const stateRoot = mediaRegisterPaths(base).stateRoot;
+    mkdirSync(stateRoot, { recursive: true });
+    const backend = createLanceGenerationBackend({ stateRoot, activeRoot: join(base, "_media"), activeGeneration: LEGACY_MEDIA_GENERATION, activeFingerprint: fingerprintForProfile(OLD) });
+    const tables = (await backend.inventoryActiveGeneration())[0].tables;
+    const gens = extraTarget ? [["generation-media-a", NEW], ["generation-media-b", NEW2]] : [["generation-media-a", NEW]];
+    for (const [generation, profile] of gens) {
+      await backend.createQuarantinedGeneration({ generation, fingerprintId: embeddingFingerprintId(fingerprintForProfile(profile)), dimensions: MEDIA_VECTOR_DIM, tables, identity: identityOfProfile(profile), space: "media" });
+    }
+    await backend.close();
+    let epoch = 0;
+    const register = (activeProfile, generation, retained) => {
+      const written = writeRegister({ baseDbPath: base, expectedEpoch: epoch, active: entryOf(activeProfile, generation), retained });
+      epoch = written.epoch;
+    };
+    if (extraTarget) {
+      // Put a row into generation B (it is active for a moment), then make A active again: B stays on disk as an open target.
+      register(NEW2, "generation-media-b", []);
+      const b = openSpace(base, () => null);
+      rows.target = await writeIn(b, 1, { text: MARKER, derivedTextSource: "image-description" });
+      await b.shutdown();
+    }
+    register(NEW, "generation-media-a", [retainedOf(OLD, LEGACY_MEDIA_GENERATION, "previous")]);
+    const active = openSpace(base, () => null);
+    rows.activeOnly = await writeIn(active, 3);
+    await writeIn(active, 1, { text: MARKER, derivedTextSource: "image-description" });
+    const life = createMediaLifecycle({ getSpace: async () => active, baseDbPath: base, lockWaitMs: 0 });
+    return { root, base, archiveDir, workspaceDir, active, life, rows, stateRoot };
+  }
+  const base_ = (env) => ({ agentId: AGENT, archiveDir: env.archiveDir, workspaceDir: env.workspaceDir });
+  const inView = (env, role, id) => env.active.store.views({ includeTargets: true, includeLegacy: true }).find((v) => v.role === role).getRow(AGENT, id);
+  const blobFile = (env, row) => join(env.active.blobsFor(AGENT).agentRoot, row.blobPath);
+  const audits = (env) => {
+    const path = join(env.workspaceDir, ".adaptive-learning", "destructive-ops.jsonl");
+    return existsSync(path) ? readFileSync(path, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
+  };
+
+  it("a delete reaches the row in the active view and in the retained one; archive once, audit once with the view count", async () => {
+    const env = await fixture();
+    assert.ok(await inView(env, "previous", env.rows.both.id));
+    const out = await env.life.deleteMedia({ ...base_(env), ids: [env.rows.both.id] });
+    assert.equal(out.ok, true);
+    assert.equal(out.results[0].state, "deleted");
+    assert.equal(await inView(env, "active", env.rows.both.id), null);
+    assert.equal(await inView(env, "previous", env.rows.both.id), null);
+    assert.equal(existsSync(blobFile(env, env.rows.both)), false, "the shared blob goes once no view names it");
+    assert.equal(readdirSync(mediaArchiveDir(env.archiveDir, AGENT)).filter((n) => n.endsWith(".json")).length, 1, "one archive entry");
+    const entries = audits(env);
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].views, 2);
+    assert.ok(await inView(env, "active", env.rows.activeOnly.id), "other rows stay");
+    assert.ok(await inView(env, "previous", env.rows.stranded.id), "other rows of the old generation stay");
+  });
+
+  it("a row left behind in the retained generation can be deleted by id; a row of the active view keeps its own blob", async () => {
+    const env = await fixture();
+    assert.equal(await env.active.store.getRow(AGENT, env.rows.stranded.id), null, "not visible in the active view");
+    const out = await env.life.deleteMedia({ ...base_(env), ids: [env.rows.stranded.id] });
+    assert.equal(out.results[0].state, "deleted");
+    assert.equal(await inView(env, "previous", env.rows.stranded.id), null);
+    assert.equal(existsSync(blobFile(env, env.rows.stranded)), false);
+    assert.ok(existsSync(blobFile(env, env.rows.activeOnly)));
+  });
+
+  it("removeBlob runs after the rewrites with a recomputed keepPaths: a blob that a row of another id still names stays", async () => {
+    const env = await fixture();
+    const bytes = Buffer.from("same bytes in two rows");
+    const shared = await writeIn(env.active, 7, {}, bytes);
+    const twin = await writeIn(env.active, 8, {}, bytes);
+    assert.equal(shared.blobPath, twin.blobPath);
+    const out = await env.life.deleteMedia({ ...base_(env), ids: [shared.id] });
+    assert.equal(out.results[0].blob, "kept_shared");
+    assert.ok(existsSync(blobFile(env, twin)));
+  });
+
+  it("the pause is held while rows and blobs are removed (the worker cannot write in between)", async () => {
+    const env = await fixture();
+    const events = [];
+    const life = createMediaLifecycle({
+      getSpace: async () => env.active, baseDbPath: env.base, lockWaitMs: 0,
+      withWorkerPaused: async (agentId, fn) => { events.push("pause"); try { return await fn(); } finally { events.push("resume"); } },
+    });
+    const out = await life.deleteMedia({ ...base_(env), ids: [env.rows.both.id] });
+    assert.equal(out.ok, true);
+    assert.deepEqual(events, ["pause", "resume"], "one pause around rewrites and blob removal");
+    assert.equal(existsSync(blobFile(env, env.rows.both)), false);
+  });
+
+  it("an open target generation on disk is a view too: the delete reaches it, with its data files checked", async () => {
+    const env = await fixture({ extraTarget: true });
+    const targets = env.active.store.views({ includeTargets: true }).filter((v) => v.role === "target");
+    assert.equal(targets.length, 1);
+    assert.ok(await targets[0].getRow(AGENT, env.rows.both.id));
+    const out = await env.life.deleteMedia({ ...base_(env), ids: [env.rows.both.id] });
+    assert.equal(out.ok, true);
+    assert.equal(await targets[0].getRow(AGENT, env.rows.both.id), null);
+    assert.equal(audits(env)[0].views, 3);
+    const targetFiles = walk(join(targets[0].tablesRoot(), AGENT, "memories.lance")).filter((f) => /[\\/](data|_indices)[\\/]/.test(f));
+    assert.deepEqual([...scanFilesForNeedles(targetFiles, [{ key: "id", bytes: Buffer.from(env.rows.both.id) }, { key: "text", bytes: Buffer.from(MARKER) }])], []);
+  });
+
+  it("pending needles and the pending record are per view (viewId:kind:id); the pending file exists before the rewrite", async () => {
+    const env = await fixture();
+    let pendingBeforeRewrite = null;
+    const life = createMediaLifecycle({
+      getSpace: async () => env.active, baseDbPath: env.base, lockWaitMs: 0, optimize: async () => {},
+      withWorkerPaused: async (agentId, fn) => {
+        pendingBeforeRewrite = readdirSync(mediaArchiveDir(env.archiveDir, AGENT)).filter((n) => n.startsWith("pending-verify-"));
+        return fn();
+      },
+    });
+    const out = await life.deleteMedia({ ...base_(env), ids: [env.rows.both.id] });
+    assert.equal(pendingBeforeRewrite.length, 1, "write-ahead: the record is there before the first row goes");
+    assert.equal(out.results[0].state, "delete_incomplete", "the no-op optimizer leaves residue in the data files");
+    assert.equal(out.results[0].reason, "residue");
+    const dir = mediaArchiveDir(env.archiveDir, AGENT);
+    const record = JSON.parse(readFileSync(join(dir, readdirSync(dir).find((n) => n.startsWith("pending-verify-"))), "utf8"));
+    assert.equal(record.schema, "plur1bus.media-pending/2");
+    assert.deepEqual(record.rows[0].views.map((v) => v.view).sort(), ["generation-active", "generation-media-a"]);
+    assert.equal(JSON.stringify(record).includes("vector"), false, "never a vector in the pending file");
+    // retryIncomplete checks every view and completes with the real cleanup.
+    const done = await env.life.retryIncomplete(base_(env));
+    assert.equal(done.ok, true);
+    assert.deepEqual(done.completed, [env.rows.both.id]);
+    assert.equal(readdirSync(dir).some((n) => n.startsWith("pending-verify-")), false);
+  });
+
+  it("retryIncomplete reports a row incomplete while any single view still shows residue, and finishes a rewrite that crashed after the write-ahead record", async () => {
+    const env = await fixture();
+    const dir = mediaArchiveDir(env.archiveDir, AGENT);
+    // Simulate the crash: the pending record exists, no row was removed.
+    writeFileSync(join(dir, "pending-verify-crash.json"), JSON.stringify({
+      schema: "plur1bus.media-pending/2", agentId: AGENT,
+      rows: [{ id: env.rows.both.id, text: MARKER, summary: "", views: [{ view: "generation-media-a", text: MARKER, summary: "" }, { view: "generation-active", text: MARKER, summary: "" }] }],
+    }));
+    const out = await env.life.retryIncomplete(base_(env));
+    assert.equal(out.ok, true, JSON.stringify(out));
+    assert.equal(await inView(env, "active", env.rows.both.id), null);
+    assert.equal(await inView(env, "previous", env.rows.both.id), null);
+    assert.equal(existsSync(join(dir, "pending-verify-crash.json")), false);
+  });
+
+  it("collectOrphanBlobs takes the union of all views: the blob of a row left behind in a kept generation survives, a true orphan goes", async () => {
+    const env = await fixture({ extraTarget: true });
+    const orphanRel = `blobs/ff/${"f".repeat(64)}.jpg`;
+    const orphanFile = join(env.active.blobsFor(AGENT).agentRoot, orphanRel);
+    mkdirSync(join(env.active.blobsFor(AGENT).agentRoot, "blobs", "ff"), { recursive: true });
+    writeFileSync(orphanFile, "orphan");
+    const out = await env.life.collectOrphanBlobs({ agentId: AGENT, workspaceDir: env.workspaceDir, graceMs: 0 });
+    assert.equal(out.ok, true, JSON.stringify(out));
+    assert.deepEqual(out.removed, [orphanRel]);
+    assert.ok(existsSync(blobFile(env, env.rows.stranded)), "referenced only by the retained generation");
+    assert.ok(existsSync(blobFile(env, env.rows.activeOnly)));
+  });
+
+  it("purgeExpired looks at the active view only: an expired row left behind in a kept generation is not selected (B1-13-4)", async () => {
+    const env = await fixture();
+    const past = Date.now() - 10_000;
+    const legacyView = env.active.store.views().find((v) => v.role === "previous");
+    await legacyView.withWriteDb(AGENT, async (db) => {
+      await db.init();
+      const raw = await db.table.query().where(`id = '${env.rows.stranded.id}'`).toArray();
+      assert.equal(raw.length, 1);
+      await db.table.update({ where: `id = '${env.rows.stranded.id}'`, values: { expiresAt: past } });
+    });
+    await legacyView.reopenReaders();
+    const activeExpired = await writeIn(env.active, 9, { expiresAt: past });
+    const out = await env.life.purgeExpired(base_(env));
+    assert.deepEqual(out.results.map((r) => r.id), [activeExpired.id].filter((id) => out.results.some((r) => r.id === id)));
+    assert.equal(out.selected, 1);
+    assert.ok(await inView(env, "previous", env.rows.stranded.id), "the kept generation's row is untouched");
+  });
+
+  it("deleteBySourceMessage reaches the media of a source message in every view", async () => {
+    const env = await fixture();
+    const out = await env.life.deleteBySourceMessage({ agentId: AGENT, sourceMessageId: msgId(2), archiveDir: env.archiveDir, workspaceDir: env.workspaceDir });
+    assert.equal(out.results.length, 1);
+    assert.equal(out.results[0].state, "deleted");
+    assert.equal(await inView(env, "previous", env.rows.stranded.id), null);
+  });
+
+  it("while a migration is open the deleted ids go into deleted-since-plan before the delete; without one nothing is written", async () => {
+    const env = await fixture({ secondRegister: false });
+    assert.equal(existsSync(join(env.stateRoot, "deleted-since-plan")), false);
+    await env.life.deleteMedia({ ...base_(env), ids: [env.rows.activeOnly.id] });
+    assert.equal(existsSync(join(env.stateRoot, "deleted-since-plan")), false, "no open migration, no list");
+    const store = createMigrationStateStore({ stateRoot: env.stateRoot });
+    await store.create({
+      id: "media-m2", state: "planned", space: "media", planDigest: `sha256:${"a".repeat(64)}`, source: { generation: "generation-media-a", versions: [] },
+      target: { generation: "generation-media-c", fingerprintId: embeddingFingerprintId(fingerprintForProfile(NEW2)) },
+    });
+    const out = await env.life.deleteMedia({ ...base_(env), ids: [env.rows.both.id] });
+    assert.equal(out.ok, true);
+    assert.deepEqual(readDeletedSincePlan({ baseDbPath: env.base, migrationId: "media-m2" }), [env.rows.both.id]);
+    const path = join(env.stateRoot, "deleted-since-plan", "media-m2.json");
+    if (process.platform !== "win32") assert.equal(lstatSync(path).mode & 0o777, 0o600);
+    const again = await env.life.deleteMedia({ ...base_(env), ids: [env.rows.stranded.id] });
+    assert.equal(again.ok, true);
+    assert.deepEqual(readDeletedSincePlan({ baseDbPath: env.base, migrationId: "media-m2" }).sort(), [env.rows.both.id, env.rows.stranded.id].sort());
+  });
+
+  it("a failing write-ahead list refuses the delete: the row stays, nothing is removed", async () => {
+    const env = await fixture();
+    const store = createMigrationStateStore({ stateRoot: env.stateRoot });
+    await store.create({
+      id: "media-m3", state: "planned", space: "media", planDigest: `sha256:${"a".repeat(64)}`, source: { generation: "generation-media-a", versions: [] },
+      target: { generation: "generation-media-c", fingerprintId: embeddingFingerprintId(fingerprintForProfile(NEW2)) },
+    });
+    mkdirSync(join(env.stateRoot, "deleted-since-plan", "media-m3.json"), { recursive: true }); // a directory where the file belongs
+    const out = await env.life.deleteMedia({ ...base_(env), ids: [env.rows.both.id] });
+    assert.equal(out.ok, false);
+    assert.equal(out.results[0].state, "error");
+    assert.equal(out.results[0].reason, "write_ahead_failed");
+    assert.ok(await inView(env, "active", env.rows.both.id));
+    assert.ok(await inView(env, "previous", env.rows.both.id));
+  });
+
+  it("removeLegacyTables removes only memories.lance and _embedding_identity.lance, never blobs or foreign files; refused while the legacy room is kept", async () => {
+    const env = await fixture();
+    const agentDir = join(env.base, "_media", AGENT);
+    writeFileSync(join(agentDir, "foreign.txt"), "keep me");
+    const refused = await env.life.removeLegacyTables({ agentId: AGENT, workspaceDir: env.workspaceDir });
+    assert.deepEqual([refused.ok, refused.code], [false, "legacy_in_use"], "retained and not discarding");
+    // Mark the legacy entry as discarding (the register then leaves it out of the views).
+    const { readRegister } = await import("../lib/media/generation-register.js");
+    const current = readRegister({ baseDbPath: env.base });
+    writeRegister({ baseDbPath: env.base, expectedEpoch: current.epoch, active: entryOf(NEW, "generation-media-a"), retained: [{ ...retainedOf(OLD, LEGACY_MEDIA_GENERATION, "previous"), discarding: true }] });
+    const out = await env.life.removeLegacyTables({ agentId: AGENT, workspaceDir: env.workspaceDir, reason: "test" });
+    assert.deepEqual([out.ok, out.removed.sort()], [true, ["_embedding_identity.lance", "memories.lance"]]);
+    assert.equal(existsSync(join(agentDir, "memories.lance")), false);
+    assert.equal(existsSync(join(agentDir, "_embedding_identity.lance")), false);
+    assert.ok(existsSync(join(agentDir, "foreign.txt")));
+    assert.ok(existsSync(join(agentDir, "blobs")), "blobs stay");
+    assert.ok(audits(env).some((e) => e.event === "media.legacy.removed"));
+    assert.ok(await env.active.store.getRow(AGENT, env.rows.activeOnly.id), "the active generation is untouched");
   });
 });

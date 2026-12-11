@@ -498,6 +498,7 @@ export const DEPLOY_FILES = [
   "lib/media/reembed.js",
   "lib/media/reembed-runtime.js",
   "lib/media/generation-register.js",
+  "lib/media/deleted-since-plan.js",
   "lib/media/active-profile.js",
   // ── media space, managed LiteRT-LM slot and catalog (B1-3) ─────────────────────
   "lib/local-inference/litert-install.js",

@@ -303,6 +303,14 @@ export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null
     if (pool) await pool.shutdown();
   }
 
+  /** Shut both pools of a tables root and forget them (the files below it are about to be removed). */
+  async function closeAt(root) {
+    const entry = pools.get(root);
+    if (!entry) return;
+    pools.delete(root);
+    await Promise.all([entry.write, entry.read].filter(Boolean).map((pool) => pool.shutdown()));
+  }
+
   /** Tables root of an agent under the pinned register (the directory that holds `<agentId>/memories.lance`). */
   function tablesRoot(agentId) {
     safeAgentId(agentId);
@@ -438,7 +446,12 @@ export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null
       hasStore: (agentId) => hasStoreAt(root(), agentId),
       withWriteDb: (agentId, fn) => writeAt(root(), identity, agentId, fn),
       withReadDb: (agentId, fn, emptyValue = null) => readAt(root(), identity, agentId, fn, emptyValue),
+      getRow: (agentId, id) => {
+        const safe = safeUuid(id);
+        return readAt(root(), identity, agentId, async (db) => normalizeMediaRow(await db.getById(safe)), null);
+      },
       reopenReaders: () => reopenAt(root()),
+      close: () => closeAt(root()),
     });
   }
 
@@ -448,7 +461,7 @@ export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null
    * @param {{includeTargets?: boolean}} [input]
    * @returns {object[]} Views `{generation, role, tablesRoot, identity, hasStore, withWriteDb, withReadDb, reopenReaders}`.
    */
-  function views({ includeTargets = false } = {}) {
+  function views({ includeTargets = false, includeLegacy = false } = {}) {
     if (!register) {
       const legacy = { tablesRoot: () => mediaRoot, identity: configuredIdentity };
       return [viewOf({ generation: "generation-active", role: "active", entry: legacy })];
@@ -463,6 +476,10 @@ export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null
     }
     if (includeTargets && typeof register.targets === "function") {
       for (const entry of register.targets()) out.push(viewOf({ generation: entry.generation, role: "target", entry }));
+    }
+    // A legacy table that no register entry names (the room moved on without keeping it) is still on disk: a hard delete has to reach it.
+    if (includeLegacy && !out.some((view) => view.generation === "generation-active")) {
+      out.push(viewOf({ generation: "generation-active", role: "legacy", entry: { tablesRoot: () => mediaRoot, identity: configuredIdentity } }));
     }
     return out;
   }
