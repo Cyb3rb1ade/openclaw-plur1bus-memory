@@ -1514,6 +1514,7 @@ export const RPC_RESULTS_DE = Object.freeze({
   skill_restored_not_applied: "Der Skill wurde wiederhergestellt und ist wieder live, die Erweiterung wurde aber nicht angewandt. Gib sie erneut frei oder lehne sie ab.",
   skill_draft_changed: "Der Workshop-Entwurf hat sich geändert, seit du ihn geöffnet hast. Es wurde nichts getan. Lade die Seite neu.",
   skill_draft_not_found: "Dieser Workshop-Entwurf existiert nicht mehr. Lade die Seite neu.",
+  skill_draft_unavailable: "Der OpenClaw Skill Workshop konnte zu diesem Entwurf nicht befragt werden (Zeitüberschreitung, fehlende Berechtigung oder Host nicht erreichbar). Es wurde nichts verändert; Details stehen im Gateway-Log.",
   skill_draft_bound: "Dieser Entwurf gehört zu einem PLUR1BUS-Vorschlag. Gib den Vorschlag frei oder lehne ihn ab.",
   skill_draft_stale: "Der Skill wurde nach diesem Entwurf geändert. Die Übernahme würde diese Änderungen überschreiben; bestätige das Überschreiben, um fortzufahren.",
   skill_draft_applied: "Entwurf über den OpenClaw Skill Workshop übernommen. Die vorherige Fassung bleibt dort wiederherstellbar.",

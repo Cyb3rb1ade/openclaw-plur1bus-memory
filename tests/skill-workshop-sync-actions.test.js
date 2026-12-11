@@ -179,6 +179,40 @@ describe("T-Y14/Y15: foreign drafts", () => {
   });
 });
 
+describe("T-Y14b: host errors while reading a foreign draft", () => {
+  const withReadError = (w, error) => ({ ...w.deps, skillWorkshop: { ...w.host.client, readDraftContent: async () => { throw error; } } });
+
+  it("reports a real not-found as draft_not_found", async () => {
+    const w = await world({ archive: false });
+    const content = addDraft(w.host, "foreign-draft-gone", { createdAtMs: 1 });
+    const deps = { ...w.deps, skillWorkshop: { ...w.host.client, readDraftContent: async ({ draftId }) => { throw new Error(`No draft "${draftId}".`); } } };
+    const result = await discardForeignDraftAction(w.ledgerDir, { draftId: "foreign-draft-gone", rev: sha(content) }, deps);
+    assert.equal(result.reason, "draft_not_found");
+  });
+
+  it("passes a timeout, a missing scope and an unreachable host on under their own code and logs them", async () => {
+    for (const message of ["gateway read timeout", "missing scope: operator.read", "connect ECONNREFUSED"]) {
+      const w = await world({ archive: false });
+      const content = addDraft(w.host, "foreign-draft-err", { createdAtMs: 1 });
+      const deps = withReadError(w, new Error(message));
+      for (const act of [applyForeignDraftAction, discardForeignDraftAction]) {
+        const result = await act(w.ledgerDir, { draftId: "foreign-draft-err", rev: sha(content) }, deps);
+        assert.equal(result.ok, false);
+        assert.equal(result.reason, "workshop_draft_unavailable", message);
+      }
+      assert.ok(w.logs.some((line) => line.includes("foreign-draft-err") && line.includes(message)), `logged: ${message}`);
+      assert.equal(w.host.count("applyDraft") + w.host.count("discardDraft"), 0);
+    }
+  });
+
+  it("the dashboard answer carries its own code and text in both languages", async () => {
+    const { writeResultText } = await import("../lib/setup/control-ui-write.js");
+    assert.match(writeResultText("skill_draft_unavailable"), /could not be asked/);
+    const catalog = readFileSync(new URL("../dist/control-ui/jev-key/catalog-de.js", import.meta.url), "utf8");
+    assert.match(catalog, /skill_draft_unavailable: "/);
+  });
+});
+
 describe("T-Y13: ledger provenance only with the option", () => {
   async function activateWith(hostSyncEnabled) {
     const w = await world({ archive: false });
