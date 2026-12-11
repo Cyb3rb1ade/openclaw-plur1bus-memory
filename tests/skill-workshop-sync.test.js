@@ -114,6 +114,31 @@ describe("T-Y2..Y4: change feed", () => {
   });
 });
 
+describe("T-Y4b: a feed break does not stay forever", () => {
+  it("clears the gap once a later round overlaps the known ids again", async () => {
+    const { host, sync } = setup();
+    host.feed.push(row("k1", 1));
+    await sync.refresh(AGENT, { force: true });
+    host.feed.length = 0;
+    host.feed.push(row("m1", 5));
+    await sync.refresh(AGENT, { force: true });
+    assert.equal(sync.read(AGENT).gap.kind, "feed_reset");
+    host.feed.unshift(row("m2", 6));
+    await sync.refresh(AGENT, { force: true });
+    assert.equal(sync.read(AGENT).gap, null, "m1 is known, so the feed is continuous again");
+  });
+
+  it("keeps the gap while rounds without any news still overlap nothing", async () => {
+    const { host, sync } = setup();
+    host.feed.push(row("k1", 1));
+    await sync.refresh(AGENT, { force: true });
+    host.feed.length = 0;
+    host.feed.push(row("m1", 5));
+    await sync.refresh(AGENT, { force: true });
+    assert.equal(sync.read(AGENT).gap.kind, "feed_reset");
+  });
+});
+
 describe("T-Y5: origin", () => {
   it("keeps the host's own actors and decides `user` rows by proof", async () => {
     const { host, sync, ledgerDir } = setup();
