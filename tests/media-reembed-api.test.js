@@ -141,7 +141,7 @@ describe("media re-embedding read line of the page", () => {
     const handler = createControlUiHttpHandler({ getProjection: async () => buildControlPlaneProjection({ config: {}, mediaSpace: withLine }), write: null });
     await handler({ method: "GET", headers: { host: "localhost" } }, { setHeader() {}, end(body) { html = body; } });
     const card = html.slice(html.indexOf('id="media-space"'), html.indexOf("</section>", html.indexOf('id="media-space"')));
-    assert.match(card, /<th scope="row">Re-Embedding<\/th><td>umgeschaltet; Neustart nötig: ja; Zeilen 8 von 10; zurückgeblieben 2; Stand 2<\/td>/);
+    assert.match(card, /<th scope="row">Re-Embedding<\/th><td>umgeschaltet; Neustart nötig: ja; Zeilen 8 von 10; zurückgeblieben 2<\/td>/);
     assert.doesNotMatch(card, /<form|<button/);
   });
 

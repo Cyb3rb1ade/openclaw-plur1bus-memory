@@ -113,11 +113,13 @@ test("shadow counters speak German like the app card, spacing and scroll wrapper
 });
 
 test("re-embedding row: read-only, states and numbers, restartRequired visible, no form or button", async () => {
-  const reembed = { configured: true, register: { epoch: 4, retained: [{ role: "previous", strandedRows: 6 }] }, latest: { state: "completed", plan: { rows: { total: 20, migratable: 14 } }, discardPreview: { stranded: { blob_missing: 2, no_decoder: 4 } } } };
+  const reembed = { configured: true, register: { epoch: 4, retained: [{ role: "previous", strandedRows: 6 }] }, profile: { activeId: "p-new", configuredId: "p-old", mismatch: true, activeMissing: false }, latest: { state: "completed", plan: { rows: { total: 20, migratable: 14 } }, discardPreview: { stranded: { blob_missing: 2, no_decoder: 4 } } } };
   const view = await describeMediaSpace({ raw: RAW, worker: worker(), reembed, restartRequired: true });
   const html = await page(buildControlPlaneProjection({ config: {}, mediaSpace: view }), { mode: "all", applyAction: async () => ({ code: "denied_value" }), tokens: createFormTokenStore() });
   const card = html.slice(html.indexOf('id="media-space"'), html.indexOf("</section>", html.indexOf('id="media-space"')));
-  assert.match(card, /<th scope="row">Re-Embedding<\/th><td>umgeschaltet; Neustart nötig: ja; Zeilen 14 von 20; zurückgeblieben 6; Stand 4<\/td>/);
+  assert.match(card, /<th scope="row">Re-Embedding<\/th><td>umgeschaltet; Neustart nötig: ja; Zeilen 14 von 20; zurückgeblieben 6<\/td>/);
+  assert.doesNotMatch(card, /Stand \d/, "the register epoch moves by several writes per discard and is not shown");
+  assert.match(card, /<th scope="row">Profil<\/th><td>aktiv p-new, konfiguriert p-old; weicht von der Einstellung ab<\/td>/);
   assert.doesNotMatch(card, /<form|<button|<input|\/root|media-run/);
   // Without the block the row is absent.
   const plain = await describeMediaSpace({ raw: RAW, worker: worker() });

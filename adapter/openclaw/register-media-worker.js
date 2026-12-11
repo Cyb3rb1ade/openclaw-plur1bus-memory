@@ -121,7 +121,7 @@ export function registerMediaWorker({
     } else if (!registerCode) {
       logger?.warn?.("plur1bus media worker: no embedding profile with a media block; media rows cannot be written");
     }
-    profileState = Object.freeze({ source: active.source, mismatch: active.mismatch === true, activeMissing: active.activeMissing === true, registerCode });
+    profileState = Object.freeze({ source: active.source, activeId: active.profile?.id ?? null, configuredId: active.configuredId ?? null, mismatch: active.mismatch === true, activeMissing: active.activeMissing === true, registerCode });
     const archiveDir = () => {
       const fromHost = typeof host.capabilities?.memoryArchiveDir === "function" ? host.capabilities.memoryArchiveDir() : "";
       return typeof fromHost === "string" && fromHost ? fromHost : join(host.stateDir ?? "", "memory", "_archive");

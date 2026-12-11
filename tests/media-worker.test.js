@@ -986,7 +986,7 @@ describe("media worker: register states and the sealed store (B1-13)", () => {
       const owner = await reg.activate();
       assert.equal(owner.provider, null, "no provider: the worker embeds nothing");
       assert.equal(identityId(bridge.resolveIdentity()), identityId(mediaIdentityFromFingerprint(fingerprint)), "the identity comes from the register, the store stays readable");
-      assert.deepEqual(reg.profileState(), { source: "register", mismatch: true, activeMissing: true, registerCode: null });
+      assert.deepEqual(reg.profileState(), { source: "register", activeId: null, configuredId: "other", mismatch: true, activeMissing: true, registerCode: null });
       assert.ok(warnings.some((m) => /active_profile_missing/.test(m)));
       assert.ok(!warnings.some((m) => /gone|other|\/tmp/.test(m)), "the warning names no profile id and no path");
     } finally {
@@ -1056,7 +1056,7 @@ describe("register-aware worker build (13a-7, 13a-8)", () => {
       const { reg, bridge, owner, warnings } = await activate(t);
       assert.equal(owner.provider, null);
       assert.equal(bridge.resolveIdentity(), null);
-      assert.deepEqual(reg.profileState(), { source: "config", mismatch: false, activeMissing: false, registerCode: "media_register_invalid" });
+      assert.deepEqual(reg.profileState(), { source: "config", activeId: null, configuredId: null, mismatch: false, activeMissing: false, registerCode: "media_register_invalid" });
       assert.ok(warnings.some((m) => /media_register_invalid/.test(m)));
       assert.ok(!warnings.some((m) => m.includes(t.base)));
     } finally {
@@ -1074,6 +1074,8 @@ describe("register-aware worker build (13a-7, 13a-8)", () => {
       assert.ok(owner.provider, "a provider exists");
       assert.equal(reg.profileState().source, "register");
       assert.equal(reg.profileState().mismatch, true, "the configuration would pick another profile than the register");
+      assert.equal(reg.profileState().activeId, "p2", "the register's profile is named");
+      assert.equal(reg.profileState().configuredId, RAW.id, "and the one the configuration would pick");
       assert.equal(owner.provider.fingerprintId, fingerprintId, "the provider is the register's profile, not the one the configuration picks");
       assert.equal(identityId(bridge.resolveIdentity()), identityId(identityOfRegister));
     } finally {

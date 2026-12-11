@@ -833,10 +833,24 @@ test("the DOM shows numbers and codes only: no run id, no path, no token, no con
   assert.equal(s.node.querySelectorAll("input[type=password]").length, 0);
   assert.match(text, /umgeschaltet/);
   assert.match(text, /alte Generation: 6 Zeilen zurückgeblieben/);
-  assert.match(text, /Stand 3/);
+  assert.doesNotMatch(text, /Stand \d/, "the register epoch is not shown");
   assert.match(text, /4 wartend \(Grenze 200, 1 abgewiesen\)/);
   assert.match(text, /Die Prüfung nach dem Umschalten ist fehlgeschlagen/);
   assert.match(text, /CPU-Messungen/);
+});
+
+test("profile row names the active and the configured profile, with a hint on a mismatch; the register epoch is not shown", () => {
+  const same = setup({ data: withReembed(reembedStatus({ state: "completed" })) });
+  const line = same.node.querySelector('[data-media-re="profile"]').textContent;
+  assert.match(line, /aktiv p-media, konfiguriert p-media/);
+  assert.doesNotMatch(line, /weicht ab|fehlt/);
+  const split = setup({ data: withReembed({ ...reembedStatus({ state: "completed" }), profile: { activeId: "p-new", configuredId: "p-media", mismatch: true, activeMissing: false } }) });
+  assert.match(split.node.querySelector('[data-media-re="profile"]').textContent, /aktiv p-new, konfiguriert p-media; weicht von der Einstellung ab/);
+  const unsafe = setup({ data: withReembed({ ...reembedStatus({ state: "completed" }), profile: { activeId: "/root/x", configuredId: "p-media", mismatch: false, activeMissing: false } }) });
+  const text = unsafe.node.querySelector('[data-media-re="profile"]').textContent;
+  assert.equal(text.includes("/root/x"), false);
+  assert.match(text, /aktiv —, konfiguriert p-media/);
+  assert.doesNotMatch(same.node.querySelector('[data-media-re="register"]').textContent, /Stand/);
 });
 
 test("progress of a running copy: percent, rows, eta; paused and active are shown", () => {

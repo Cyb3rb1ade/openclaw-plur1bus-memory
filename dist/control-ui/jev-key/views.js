@@ -3712,10 +3712,20 @@ export function renderMediaCard(doc, ctx) {
     if (mediaCount(reLatest?.embedFailed?.count)) add("mediaReLblFailed", num(reLatest.embedFailed.count), "failed");
     if (queue) add("mediaReLblQueue", t("mediaReQueueText", { waiting: num(queue.waiting), cap: num(queue.cap), full: num(queue.full) }), "queue");
     const retained = (Array.isArray(register.retained) ? register.retained : []).filter((entry) => entry && typeof entry.role === "string" && MEDIA_CODE_RE.test(entry.role));
-    add("mediaReLblRegister", [t("mediaReEpoch", { epoch: num(register.epoch) }), ...(register.sealed === true ? [t("mediaReSealed")] : []), ...(retained.length
+    add("mediaReLblRegister", [...(register.sealed === true ? [t("mediaReSealed")] : []), ...(retained.length
       ? retained.map((entry) => t("mediaReRetained", { role: mediaKnown(t, `mediaReRole_${entry.role}`, entry.role), rows: num(entry.strandedRows), flags: `${entry.discardPending ? `, ${t("mediaReFlagPending")}` : ""}${entry.discarding ? `, ${t("mediaReFlagDiscarding")}` : ""}` }))
       : [t("mediaReNoRetained")])].join("; "), "register");
-    if (profile && (profile.mismatch === true || profile.activeMissing === true)) add("mediaReLblProfile", t(profile.activeMissing === true ? "mediaReProfileMissing" : "mediaReProfileMismatch"), "profile");
+    if (profile) {
+      // Ids come from the configuration and are shown only when code-shaped (no path, no text).
+      const profileName = (value) => (typeof value === "string" && MEDIA_PROFILE_ID_RE.test(value) ? value : null);
+      const activeProfile = profileName(profile.activeId);
+      const configuredProfile = profileName(profile.configuredId);
+      const bits = [];
+      if (activeProfile || configuredProfile) bits.push(t("mediaReProfileIds", { active: activeProfile ?? "—", configured: configuredProfile ?? "—" }));
+      if (profile.activeMissing === true) bits.push(t("mediaReProfileMissing"));
+      else if (profile.mismatch === true) bits.push(t("mediaReProfileMismatch"));
+      if (bits.length) add("mediaReLblProfile", bits.join("; "), "profile");
+    }
     const history = (Array.isArray(re.history) ? re.history : []).map((entry) => entry?.state).filter((value) => typeof value === "string" && MEDIA_CODE_RE.test(value));
     if (history.length > 1) add("mediaReLblHistory", history.slice(0, -1).map((name) => mediaKnown(t, `mediaReState_${name}`, name)).join(", "), "history");
 
