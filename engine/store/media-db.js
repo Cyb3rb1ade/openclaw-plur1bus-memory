@@ -438,7 +438,8 @@ export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null
   /** A view of one generation: its own pools (by tables root, lazy, shared with the store), its own identity, nothing created by reading. */
   function viewOf({ generation, role, entry }) {
     const root = () => entry.tablesRoot();
-    const identity = () => canonical(entry.identity());
+    // An unmanaged legacy table carries its own identity on disk (maybe an older profile than the configured one): the view adopts the stored one.
+    const identity = () => (entry.adoptStoredIdentity === true ? null : canonical(entry.identity()));
     return Object.freeze({
       generation, role,
       tablesRoot: root,
@@ -479,7 +480,7 @@ export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null
     }
     // A legacy table that no register entry names (the room moved on without keeping it) is still on disk: a hard delete has to reach it.
     if (includeLegacy && !out.some((view) => view.generation === "generation-active")) {
-      out.push(viewOf({ generation: "generation-active", role: "legacy", entry: { tablesRoot: () => mediaRoot, identity: configuredIdentity } }));
+      out.push(viewOf({ generation: "generation-active", role: "legacy", entry: { tablesRoot: () => mediaRoot, identity: configuredIdentity, adoptStoredIdentity: true } }));
     }
     return out;
   }
