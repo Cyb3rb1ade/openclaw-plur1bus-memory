@@ -22,21 +22,24 @@ export function plainSkillsStatus() {
  * @param {Function} renderSkillsView
  * @param {object} status Control-UI status payload.
  * @param {{lang?: string, admin?: boolean, write?: boolean, tab?: string, nowMs?: number}} [opts]
- * @returns {{node: object, calls: object[], dialogs: object[]}}
+ * @returns {{node: object, calls: object[], dialogs: object[], dismissals: number[]}}
  */
-export function renderSkills(renderSkillsView, status, { lang = "en", admin = true, write = true, tab = "all", nowMs = 1_800_000_000_000 } = {}) {
+export function renderSkills(renderSkillsView, status, { lang = "en", admin = true, write = true, tab = "all", nowMs = 1_800_000_000_000, dismiss = write } = {}) {
   const { doc } = createFakeDom();
   const { t } = createTranslator(lang);
   const calls = [];
   const dialogs = [];
+  const dismissals = [];
   const state = { skillsTab: tab, skillsQuery: "" };
   const node = renderSkillsView(doc, {
     status, state, t, lang, nowMs, canWriteAll: write, canAdminAll: admin, busyKeys: new Set(),
     setState: (patch) => { Object.assign(state, patch); },
     runAction: async (busyKey, action, payload) => { calls.push({ busyKey, action, payload }); return { ok: true }; },
     confirmAction: (dialog) => { dialogs.push(dialog); },
+    canDismissNotice: dismiss,
+    dismissSkillNotice: async () => { dismissals.push(1); return { ok: true }; },
   });
-  return { node, calls, dialogs };
+  return { node, calls, dialogs, dismissals };
 }
 
 /** Stable text form of a fake-DOM tree: tag, class, sorted attributes, text. */

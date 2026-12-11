@@ -285,14 +285,14 @@ describe("T-U7: Workshop events, drafts and warnings", () => {
     assert.equal(reader.querySelectorAll("[data-skills-host-sync]").length, 0);
   });
 
-  it("warns about a gap, a host error, an almost full queue and a curator on auto; the sync button needs only write", async () => {
+  it("warns about a gap, a host error and an almost full queue; the sync button needs only write", async () => {
     const status = syncedStatus({ gap: { kind: "gap", at: 1 }, lastError: { code: "scope_missing", at: 1 }, hostDraftCount: 45, hostMode: "auto" });
     const { node, calls } = renderSkills(renderSkillsView, status, { admin: false });
     const warnings = byAttr(node, "data-skills-host-warning", "true").map((warning) => warning.textContent);
     assert.equal(warnings.length, 3);
     assert.match(warnings.join("\n"), /lacks a scope/);
     assert.match(warnings.join("\n"), /45 of 50/);
-    assert.equal(byAttr(node, "data-skills-host-note", "curator-auto").length, 1);
+    assert.equal(byAttr(node, "data-skills-host-note", "curator-auto").length, 0, "the curator note is the shared skill-default note since 7.27.0 (tests/skill-default-ui.test.js)");
     byAttr(node, "data-skills-host-sync", "main")[0].click();
     assert.deepEqual(calls, [{ busyKey: "skillsync:main", action: "skill.sync", payload: { agent: "main" } }]);
     assert.equal(ADMIN_SKILL_CONTROL_ACTIONS_FOR_UI.has("skill.sync"), false);

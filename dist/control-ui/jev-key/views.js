@@ -182,6 +182,19 @@ export function el(doc, tag, attrs = null, ...children) {
   return node;
 }
 
+/**
+ * Text with `code` spans as DOM nodes: backtick pairs become <code> elements, everything else stays a text node
+ * (never as markup). An unpaired backtick stays as it is.
+ * @param {Document} doc Document.
+ * @param {string} text Text with optional `code` spans.
+ * @returns {Array<string|Node>} Children for el().
+ */
+export function richText(doc, text) {
+  const parts = String(text ?? "").split("`");
+  if (parts.length % 2 === 0) return [String(text ?? "")];
+  return parts.map((part, index) => (index % 2 === 1 ? el(doc, "code", { text: part }) : part)).filter((part) => part !== "");
+}
+
 export function badgeTone(state) {
   if (["ready", "enabled", "complete", "configured", "active", "ok"].includes(state)) return "is-ok";
   if (["degraded", "current", "attention", "missing", "pending_review", "activation_partial", "downloading", "validating", "warning", "interrupted", "next"].includes(state)) return "is-warn";
@@ -1216,6 +1229,7 @@ export function renderOverviewView(doc, ctx) {
   );
 
   return el(doc, "div", { style: { display: "flex", flexDirection: "column", gap: "18px" } },
+    renderSkillDefaultBanner(doc, ctx, status.skillWorkshop),
     kpiGrid,
     renderExperienceSummary(doc, ctx),
     pipelinePanel,
@@ -2294,6 +2308,7 @@ export function renderSkillsView(doc, ctx) {
       renderBadge(doc, available ? "ready" : "unavailable", lang, t("lblAutoApplyBadge", { mode: localizeValueLabel(null, sw.mode || "host", lang, t) })),
     ),
     !available ? el(doc, "div", { className: "pb-banner is-warn", text: t("skillsUnavailable") }) : null,
+    renderSkillDefaultBanner(doc, ctx, sw),
     el(doc, "div", { className: "pb-toolbar" },
       el(doc, "div", { className: "pb-pills" }, [
         ["pending", t("skillsTabPending", { n: counts.pending || 0 })],
@@ -2339,7 +2354,7 @@ export function renderSkillsView(doc, ctx) {
         let adminHint = null;
         if (canWriteAll && available) {
           if (adminLocked) {
-            adminHint = el(doc, "div", { className: "pb-muted", "data-admin-required": "true", text: t("skillsAdminRequired") });
+            adminHint = el(doc, "div", { className: "pb-muted", "data-admin-required": "true" }, richText(doc, t("skillsAdminRequired")));
           }
           if (st === "pending_review" && proposal.bound && proposal.targetArchived === true) {
             // 7.27.0 (sync option): the target is archived in the Workshop, so a plain approval cannot work.
@@ -2436,9 +2451,57 @@ function hostBadges(doc, proposal, st, t) {
 
 const SKILL_HOST_ACTION_KEYS = Object.freeze({ archive: "skillsHostActionArchive", restore: "skillsHostActionRestore", create: "skillsHostActionCreate", patch: "skillsHostActionPatch" });
 const SKILL_HOST_ORIGIN_KEYS = Object.freeze({ plur1bus: "skillsHostOriginPlur1bus", curator: "skillsHostOriginCurator", review: "skillsHostOriginReview", agent: "skillsHostOriginAgent", user: "skillsHostOriginUser" });
+const SKILL_HOST_MODE_KEYS = Object.freeze({ auto: "skillsHostModeAuto", propose: "skillsHostModePropose", off: "skillsHostModeOff" });
 const SKILL_HOST_ERROR_KEYS = Object.freeze({ host_unreachable: "skillsHostErrHostUnreachable", scope_missing: "skillsHostErrScopeMissing", sync_unavailable: "skillsHostErrSyncUnavailable", bad_response: "skillsHostErrBadResponse" });
 /** The host stops taking drafts at 50; the display warns from 40 on. */
 const SKILL_HOST_DRAFT_WARN_AT = 40;
+
+/**
+ * 7.27.0 (S-5): the note about the Workshop curator and the skill sync, with the one-click default for installs without the
+ * installer. The note comes from the server (`skillDefault.notice`); the text is the same sentence the selftest and the
+ * chat status use. Everything is set with textContent / DOM nodes. Returns null when there is nothing to say.
+ */
+export function renderSkillDefaultBanner(doc, ctx, sw) {
+  const info = sw?.skillDefault;
+  if (!info || (info.notice !== "skill-curator-auto" && info.notice !== "skill-sync-off")) return null;
+  const { t, canAdminAll, busyKeys, runAction, confirmAction } = ctx;
+  const lead = info.notice === "skill-curator-auto";
+  const offer = info.offer === true && info.dismissed !== true;
+  const busy = busyKeys?.has?.("skilldefault") === true;
+  const was = sw.hostMode && sw.hostMode !== "unknown" ? sw.hostMode : "auto";
+  const lines = [
+    el(doc, "div", { "data-skill-default-text": info.notice }, richText(doc, t(lead ? "skillDefaultNoticeAuto" : "skillDefaultNoticeSyncOff"))),
+  ];
+  if (sw.hostModeConfig && sw.hostModeObserved) {
+    lines.push(el(doc, "div", { className: "pb-muted", "data-skill-default-diverge": "true", text: t("skillDefaultDiverge", { config: sw.hostModeConfig, host: sw.hostModeObserved }) }));
+  }
+  if (sw.legacyIgnored) {
+    lines.push(el(doc, "div", { className: "pb-muted", "data-skill-default-legacy": "true", text: t("skillDefaultLegacy", { value: sw.legacyIgnored }) }));
+  }
+  if (offer) {
+    lines.push(el(doc, "div", { className: "pb-row" },
+      el(doc, "button", {
+        type: "button", className: "pb-btn pb-btn-sm pb-btn-primary", "data-skill-default-action": "apply",
+        disabled: !canAdminAll || busy, text: t(lead ? "skillDefaultLead" : "skillDefaultSync"),
+        onClick: () => confirmAction({
+          title: t(lead ? "skillDefaultLeadTitle" : "skillDefaultSyncTitle"),
+          body: t(lead ? "skillDefaultLeadBody" : "skillDefaultSyncBody", { was }),
+          danger: false,
+          onConfirm: () => runAction("skilldefault", "skill.default.apply", { ack: "lead-default" }),
+        }),
+      }),
+      el(doc, "button", {
+        type: "button", className: "pb-btn pb-btn-sm", "data-skill-default-action": "dismiss",
+        disabled: ctx.canDismissNotice !== true || busyKeys?.has?.("skilldefault:dismiss") === true, text: t("skillDefaultDismiss"),
+        onClick: () => ctx.dismissSkillNotice?.(),
+      }),
+    ));
+    if (!canAdminAll) {
+      lines.push(el(doc, "div", { className: "pb-muted", "data-skill-default-admin": "true", "data-admin-required": "true" }, richText(doc, t("skillDefaultAdminRequired"))));
+    }
+  }
+  return el(doc, "div", { className: `pb-banner ${offer || !lead ? "is-info" : "is-warn"}`, "data-skill-default-notice": info.notice }, lines);
+}
 
 /**
  * "Im Workshop passiert": per agent the host mode, the last sync, the latest Workshop changes
@@ -2532,11 +2595,14 @@ function renderSkillsHostSection(doc, ctx, sw) {
       el(doc, "div", { className: "pb-card-head" },
         el(doc, "div", null,
           el(doc, "h3", { className: "pb-card-title", text: t("skillsHostAgent", { agent: ag.agentId }) }),
-          el(doc, "div", { className: "pb-muted pb-num", text: [
-            t("skillsHostMode", { mode: host.hostMode || "?" }),
-            host.lastSyncAt ? t("skillsHostLastSync", { age: formatRelativeAge(host.lastSyncAt, nowMs, lang) }) : t("skillsHostNeverSynced"),
-            t("skillsHostCounts", { archived: host.counts?.archived ?? 0, curator: host.counts?.curatorArchived ?? 0, drafts: host.counts?.foreignDrafts ?? 0 }),
-          ].join(" · ") }),
+          // Each part is its own span so a narrow screen breaks between the parts, not inside "vor 1 h 32 min".
+          el(doc, "div", { className: "pb-muted pb-num" }, [
+            el(doc, "span", { "data-host-mode": host.hostMode || "unknown", text: t(SKILL_HOST_MODE_KEYS[host.hostMode] || "skillsHostModeUnknown") }),
+            " · ",
+            el(doc, "span", { "data-time": "sync", style: { whiteSpace: "nowrap" }, text: host.lastSyncAt ? t("skillsHostLastSync", { age: formatRelativeAge(host.lastSyncAt, nowMs, lang) }) : t("skillsHostNeverSynced") }),
+            " · ",
+            el(doc, "span", { text: t("skillsHostCounts", { archived: host.counts?.archived ?? 0, curator: host.counts?.curatorArchived ?? 0, drafts: host.counts?.foreignDrafts ?? 0 }) }),
+          ]),
         ),
         canWriteAll
           ? el(doc, "button", {
@@ -2545,7 +2611,6 @@ function renderSkillsHostSection(doc, ctx, sw) {
           })
           : null,
       ),
-      host.hostMode === "auto" ? el(doc, "div", { className: "pb-banner is-warn", "data-skills-host-note": "curator-auto", text: t("skillsHostCuratorAuto") }) : null,
       ...warnings.map((text) => el(doc, "div", { className: "pb-banner is-warn", "data-skills-host-warning": "true", text })),
       el(doc, "h4", { className: "pb-card-title", text: t("skillsHostEvents") }),
       events.length
@@ -2553,12 +2618,12 @@ function renderSkillsHostSection(doc, ctx, sw) {
           el(doc, "span", { className: "pb-badge is-muted", "data-event-origin": event.origin, text: t(SKILL_HOST_ORIGIN_KEYS[event.origin] || "skillsHostOriginUser") }),
           ` ${Object.hasOwn(SKILL_HOST_ACTION_KEYS, event.action) ? t(SKILL_HOST_ACTION_KEYS[event.action]) : event.action} `,
           el(doc, "code", { text: event.skillName }),
-          event.createdAtMs ? el(doc, "span", { className: "pb-muted", text: ` · ${formatRelativeAge(event.createdAtMs, nowMs, lang)}` }) : null,
+          event.createdAtMs ? el(doc, "span", { className: "pb-muted", "data-time": "event", style: { whiteSpace: "nowrap" }, text: ` · ${formatRelativeAge(event.createdAtMs, nowMs, lang)}` }) : null,
         )))
         : el(doc, "div", { className: "pb-muted", text: t("skillsHostNoEvents") }),
       el(doc, "h4", { className: "pb-card-title", text: t("skillsHostDrafts") }),
       drafts.length ? el(doc, "div", { className: "pb-grid-2" }, draftCards) : el(doc, "div", { className: "pb-muted", text: t("skillsHostNoDrafts") }),
-      canWriteAll && adminLocked && drafts.length ? el(doc, "div", { className: "pb-muted", "data-admin-required": "true", text: t("skillsAdminRequired") }) : null,
+      canWriteAll && adminLocked && drafts.length ? el(doc, "div", { className: "pb-muted", "data-admin-required": "true" }, richText(doc, t("skillsHostAdminRequired"))) : null,
     );
   });
   return el(doc, "section", { className: "pb-panel", "data-skills-host-section": "true" },
@@ -2885,7 +2950,7 @@ export function renderEmbeddingCard(doc, ctx) {
   const neoNode = renderReembeddingNeo(doc, ctx, { reemb, caps, migration, migState, busy });
   const cleanupNode = renderReembeddingCleanup(doc, ctx, { reemb, caps, busy });
   const adminNotice = !canAdminAll && canWriteAll
-    ? el(doc, "div", { className: "pb-banner is-info", role: "status", "data-admin-required": "true", text: t("embAdminRequired") })
+    ? el(doc, "div", { className: "pb-banner is-info", role: "status", "data-admin-required": "true" }, richText(doc, t("embAdminRequired")))
     : null;
   const history = Array.isArray(reemb.migrations) ? reemb.migrations.filter((entry) => entry.id !== migration?.id).slice(-4).reverse() : [];
 
@@ -3333,7 +3398,7 @@ export function renderInstanceCard(doc, ctx) {
           `${t("instQueueTitle")}: `, queueLines.map((entry) => `${entry.id} ${t("instQueueLine", { inflight: entry.inflight, waiting: entry.waiting })}`).join("; "))
       : null,
     el(doc, "div", { className: "pb-muted pb-text-sm", text: t("instEmbeddingHint") }),
-    canAdminAll ? null : el(doc, "div", { className: "pb-muted pb-text-sm", "data-instance-readonly": "true", text: t("instReadOnly") }),
+    canAdminAll ? null : el(doc, "div", { className: "pb-muted pb-text-sm", "data-instance-readonly": "true" }, richText(doc, t("instReadOnly"))),
   );
 }
 
@@ -4186,8 +4251,7 @@ export function renderEmbeddingsView(doc, ctx) {
         className: "pb-banner is-info",
         role: "status",
         "data-admin-required": "true",
-        text: t("embAdminRequired"),
-      })
+      }, richText(doc, t("embAdminRequired")))
     : null;
 
   // With the background copy, the Embedding card above owns plan, start, pause, cancel, switch and rollback.

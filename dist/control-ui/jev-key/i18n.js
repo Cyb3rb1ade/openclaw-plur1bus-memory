@@ -242,12 +242,27 @@ const MESSAGES = Object.freeze({
     skillsHostTitle: "What happens in the Workshop",
     skillsHostDesc: "Changes the OpenClaw Skill Workshop recorded (curator, review, agent, you, PLUR1BUS) and drafts OpenClaw left for review. Read-only until you act on a draft.",
     skillsHostAgent: "Agent {agent}",
-    skillsHostMode: "Host mode {mode}",
+    skillsHostModeAuto: "Curator archives after 30 days (auto)",
+    skillsHostModePropose: "Curator: drafts only (propose)",
+    skillsHostModeOff: "Learning off (off)",
+    skillsHostModeUnknown: "mode unknown",
     skillsHostLastSync: "last sync {age}",
     skillsHostNeverSynced: "not synced yet",
     skillsHostCounts: "{archived} archived ({curator} by the curator), {drafts} foreign drafts",
-    skillsHostSync: "Refresh",
-    skillsHostCuratorAuto: "The curator is on auto: it archives skills that were not used for 30 days.",
+    skillsHostSync: "Sync Workshop",
+    skillsHostAdminRequired: "Applying or discarding drafts needs administrator permissions (operator.admin). To fix: on the gateway host run `openclaw devices list`, approve this device's pending request with `openclaw devices approve <requestId>` (or `--latest`), then reload this page.",
+    skillDefaultNoticeAuto: "The OpenClaw Skill Workshop runs in auto mode. Its curator archives skills that were not used for 30 days. PLUR1BUS does not see that. To let PLUR1BUS lead, run `/plur1bus setup skills` (or `openclaw config set plugins.entries.skill-workshop.config.autonomous.mode propose`, then restart the Gateway).",
+    skillDefaultNoticeSyncOff: "Skill Workshop proposes, but skill sync is off. To finish: `/plur1bus setup skills` (sets skill sync).",
+    skillDefaultDiverge: "Config says {config}, the host reports {host}. The note follows what the host reports.",
+    skillDefaultLegacy: "The config still has skills.workshop.autonomous.mode = {value}. The host ignores it (doctor moves it).",
+    skillDefaultLead: "Let PLUR1BUS lead",
+    skillDefaultSync: "Turn on skill sync",
+    skillDefaultDismiss: "Do not show again",
+    skillDefaultLeadTitle: "Let PLUR1BUS lead?",
+    skillDefaultSyncTitle: "Turn on skill sync?",
+    skillDefaultLeadBody: "This sets the Skill Workshop mode to propose (was: {was}) and turns on skill sync. The OpenClaw curator will no longer archive skills on its own. The Gateway restarts in about 80 s to apply it; running chats are interrupted for a moment. Undo: `/plur1bus setup skills revert`.",
+    skillDefaultSyncBody: "This turns on skill sync; the Skill Workshop mode is already propose. The Gateway restarts in about 80 s to apply it; running chats are interrupted for a moment. Undo: `/plur1bus setup skills revert`.",
+    skillDefaultAdminRequired: "The button needs controlUi.writeActions set to \"all\" and administrator permissions (operator.admin). The command above does the same. To fix: on the gateway host run `openclaw devices list`, approve this device's pending request with `openclaw devices approve <requestId>` (or `--latest`), then reload this page.",
     skillsHostErrHostUnreachable: "The Skill Workshop could not be reached. The last known state is shown.",
     skillsHostErrScopeMissing: "The plugin's Workshop client lacks a scope. The last known state is shown.",
     skillsHostErrSyncUnavailable: "The Workshop sync is not available on this host. The last known state is shown.",
@@ -1345,12 +1360,27 @@ const MESSAGES = Object.freeze({
     skillsHostTitle: "Im Workshop passiert",
     skillsHostDesc: "Änderungen, die der OpenClaw Skill Workshop festgehalten hat (Kurator, Review, Agent, du, PLUR1BUS), und Entwürfe, die OpenClaw zur Prüfung hinterlassen hat. Nur lesend, bis du einen Entwurf bearbeitest.",
     skillsHostAgent: "Agent {agent}",
-    skillsHostMode: "Host-Modus {mode}",
+    skillsHostModeAuto: "Kurator archiviert nach 30 Tagen (auto)",
+    skillsHostModePropose: "Kurator: nur Entwürfe (propose)",
+    skillsHostModeOff: "Lernen aus (off)",
+    skillsHostModeUnknown: "unbekannt",
     skillsHostLastSync: "letzter Abgleich {age}",
     skillsHostNeverSynced: "noch nicht abgeglichen",
     skillsHostCounts: "{archived} archiviert ({curator} durch den Kurator), {drafts} fremde Entwürfe",
-    skillsHostSync: "Aktualisieren",
-    skillsHostCuratorAuto: "Der Kurator steht auf auto: Er archiviert Skills, die 30 Tage nicht benutzt wurden.",
+    skillsHostSync: "Workshop abgleichen",
+    skillsHostAdminRequired: "Entwürfe übernehmen oder verwerfen braucht Administratorrechte (operator.admin). So behebst du es: auf dem Gateway-Rechner `openclaw devices list` ausführen, die offene Anfrage dieses Geräts mit `openclaw devices approve <Anfrage-ID>` (oder `--latest`) freigeben und die Seite neu laden.",
+    skillDefaultNoticeAuto: "Der OpenClaw Skill Workshop läuft im Modus auto. Sein Kurator archiviert Skills, die 30 Tage nicht benutzt wurden. PLUR1BUS sieht das nicht. Damit PLUR1BUS führt: `/plur1bus setup skills` ausführen (oder `openclaw config set plugins.entries.skill-workshop.config.autonomous.mode propose` und danach den Gateway neu starten).",
+    skillDefaultNoticeSyncOff: "Der Skill Workshop schlägt nur vor, aber der Skill-Gleichlauf ist aus. Zum Abschluss: `/plur1bus setup skills` (schaltet den Skill-Gleichlauf ein).",
+    skillDefaultDiverge: "Die Config sagt {config}, der Host meldet {host}. Der Hinweis folgt dem, was der Host meldet.",
+    skillDefaultLegacy: "In der Config steht noch skills.workshop.autonomous.mode = {value}. Der Host ignoriert das (doctor verschiebt es).",
+    skillDefaultLead: "PLUR1BUS führen lassen",
+    skillDefaultSync: "Skill-Sync einschalten",
+    skillDefaultDismiss: "Nicht mehr zeigen",
+    skillDefaultLeadTitle: "PLUR1BUS führen lassen?",
+    skillDefaultSyncTitle: "Skill-Sync einschalten?",
+    skillDefaultLeadBody: "Das stellt den Skill-Workshop-Modus auf propose (bisher: {was}) und schaltet den Skill-Sync ein. Der OpenClaw-Kurator archiviert Skills dann nicht mehr von sich aus. Der Gateway startet in etwa 80 s neu, um das zu übernehmen; laufende Chats werden kurz unterbrochen. Rückgängig: `/plur1bus setup skills revert`.",
+    skillDefaultSyncBody: "Das schaltet den Skill-Sync ein; der Skill-Workshop-Modus steht schon auf propose. Der Gateway startet in etwa 80 s neu, um das zu übernehmen; laufende Chats werden kurz unterbrochen. Rückgängig: `/plur1bus setup skills revert`.",
+    skillDefaultAdminRequired: "Der Knopf braucht controlUi.writeActions auf \"all\" und Administratorrechte (operator.admin). Der Befehl oben tut dasselbe. So behebst du es: auf dem Gateway-Rechner `openclaw devices list` ausführen, die offene Anfrage dieses Geräts mit `openclaw devices approve <Anfrage-ID>` (oder `--latest`) freigeben und die Seite neu laden.",
     skillsHostErrHostUnreachable: "Der Skill Workshop war nicht erreichbar. Angezeigt wird der zuletzt bekannte Stand.",
     skillsHostErrScopeMissing: "Dem Workshop-Client des Plugins fehlt eine Berechtigung. Angezeigt wird der zuletzt bekannte Stand.",
     skillsHostErrSyncUnavailable: "Der Workshop-Abgleich ist auf diesem Host nicht verfügbar. Angezeigt wird der zuletzt bekannte Stand.",
@@ -2316,14 +2346,21 @@ export function formatRelativeAge(timestampMs, nowMs = Date.now(), lang = "en") 
   if (typeof timestampMs !== "number" || !Number.isFinite(timestampMs) || timestampMs <= 0) {
     return lang === "de" ? "noch nicht beobachtet" : "not observed yet";
   }
+  const de = lang === "de";
   const seconds = Math.max(0, Math.round((nowMs - timestampMs) / 1000));
-  if (seconds < 5) return lang === "de" ? "gerade eben" : "just now";
-  if (seconds < 60) return lang === "de" ? `vor ${seconds} s` : `${seconds} s ago`;
+  if (seconds < 5) return de ? "gerade eben" : "just now";
+  if (seconds < 60) return de ? `vor ${seconds} s` : `${seconds} s ago`;
   const minutes = Math.round(seconds / 60);
-  if (minutes < 60) return lang === "de" ? `vor ${minutes} min` : `${minutes} min ago`;
+  if (minutes < 60) return de ? `vor ${minutes} min` : `${minutes} min ago`;
   const hours = Math.floor(minutes / 60);
   const remMin = minutes % 60;
-  return lang === "de" ? `vor ${hours} h ${remMin} min` : `${hours} h ${remMin} min ago`;
+  // 7.27.0: from a day on, days are the readable unit ("vor 2 Tagen", not "vor 55 h 34 min"); full hours carry no "0 min".
+  if (hours >= 24) {
+    const days = Math.floor(hours / 24);
+    return de ? `vor ${days} ${days === 1 ? "Tag" : "Tagen"}` : `${days} ${days === 1 ? "day" : "days"} ago`;
+  }
+  if (remMin === 0) return de ? `vor ${hours} h` : `${hours} h ago`;
+  return de ? `vor ${hours} h ${remMin} min` : `${hours} h ${remMin} min ago`;
 }
 
 export function formatDecisionError(code, lang = "en") {
