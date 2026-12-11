@@ -3574,13 +3574,18 @@ export function createEngine(host, config, testOptions = {}) {
         sealed: () => mediaSealedReason !== null,
         /** @returns {number|null} Epoch of the media room register this engine's store was built with; null before the space exists. Does not create the space. */
         builtEpoch: () => mediaSpaceInstance?.builtEpoch?.() ?? null,
-        /** @returns {Promise<boolean>} True when the register moved on after this store was built (the next start applies it). Does not create the space. */
+        /** @returns {string|null} Key of the room this engine's store was built with; null before the space exists. Does not create the space. */
+        builtRoom: () => mediaSpaceInstance?.builtRoom?.() ?? null,
+        /** @returns {Promise<boolean>} True when the register names another room than the one this store was built with (the next start applies it). Does not create the space. */
         restartRequired: async () => {
           const built = mediaSpaceInstance?.builtEpoch?.() ?? null;
           if (built === null) return false;
           try {
-            const { readRegister } = await import("../lib/media/generation-register.js");
-            return readRegister({ baseDbPath }).epoch !== built;
+            const { readRegister, roomKey } = await import("../lib/media/generation-register.js");
+            const register = readRegister({ baseDbPath });
+            // A discard bumps the epoch without changing what is served: compare the room (register present, generation, fingerprint), the epoch only where it is unknown.
+            const room = mediaSpaceInstance?.builtRoom?.() ?? null;
+            return room !== null ? roomKey(register) !== room : register.epoch !== built;
           } catch (error) {
             safeWarn(host.logger, "media.register.epoch", error);
             return false;

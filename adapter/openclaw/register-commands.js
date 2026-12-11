@@ -237,7 +237,7 @@ export function registerChatCommands(ctx) {
       baseDbPath, worker: () => mediaWorker?.worker?.() ?? null, instance: () => localInferenceRuntime, reembed: mediaReembedRuntime,
       lifecycle: () => mediaSpaceHandle?.lifecycle?.() ?? Promise.resolve(null),
       restartRequired: () => mediaSpaceHandle?.restartRequired?.() ?? false,
-      builtEpoch: () => mediaSpaceHandle?.builtEpoch?.() ?? null, sealed: () => mediaSpaceHandle?.sealed?.() === true,
+      builtEpoch: () => mediaSpaceHandle?.builtEpoch?.() ?? null, builtRoom: () => mediaSpaceHandle?.builtRoom?.() ?? null, sealed: () => mediaSpaceHandle?.sealed?.() === true,
       profileState: () => mediaWorker?.profileState?.() ?? null,
       reembedTargets: async () => {
         if (cfg.mediaSpace?.enabled !== true) return [];
@@ -1158,7 +1158,7 @@ export function registerChatCommands(ctx) {
         const mediaReembed = cfg.mediaSpace?.enabled === true && mediaSpaceHandle ? await (async () => {
           try {
             const { readReembedStatus } = await import("../../lib/media/reembed-status.js");
-            return readReembedStatus({ baseDbPath, builtEpoch: mediaSpaceHandle.builtEpoch?.() ?? null, sealed: mediaSpaceHandle.sealed?.() === true });
+            return readReembedStatus({ baseDbPath, builtEpoch: mediaSpaceHandle.builtEpoch?.() ?? null, builtRoom: mediaSpaceHandle.builtRoom?.() ?? null, sealed: mediaSpaceHandle.sealed?.() === true });
           } catch (error) {
             safeDebug(host.logger, "media.projection.reembed", error);
             return null;

@@ -370,6 +370,11 @@ export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null
     return pinned ? pinned.epoch : null;
   }
 
+  /** @returns {string|null} Key of the room this store was built with (register present, generation, fingerprint): what a restart replaces; null before the first access. */
+  function builtRoom() {
+    return pinned ? `${pinned.present}|${pinned.active.generation}|${pinned.active.fingerprintId ?? ""}` : null;
+  }
+
   /** Pin the register now (an error propagates with its code). Idempotent. */
   function pin() {
     active();
@@ -498,6 +503,6 @@ export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null
   }
 
   return Object.freeze({
-    mediaRoot, tablesRoot, activeIdentity: () => active().identity(), withWriteDb, withReadDb, putRow, getRow, deleteRow, hasStore, reopenReaders, views, seal, sealed, assertNotSealed, builtEpoch, pin, shutdown,
+    mediaRoot, tablesRoot, activeIdentity: () => active().identity(), withWriteDb, withReadDb, putRow, getRow, deleteRow, hasStore, reopenReaders, views, seal, sealed, assertNotSealed, builtEpoch, builtRoom, pin, shutdown,
   });
 }

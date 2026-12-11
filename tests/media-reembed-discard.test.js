@@ -7,8 +7,10 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
 
-import { AGENT, buildEnv, JPEG, outcome } from "./helpers/media-switch-env.js";
-import { listTargetGenerations, readRegister } from "../lib/media/generation-register.js";
+import { AGENT, buildEnv, JPEG, outcome, sha, vec } from "./helpers/media-switch-env.js";
+import { listTargetGenerations, readRegister, writeRegister } from "../lib/media/generation-register.js";
+import { readReembedStatus } from "../lib/media/reembed-status.js";
+import { createSnapshot, listSnapshots } from "../lib/snapshot/store-snapshot.js";
 import { isMediaRowDeleted } from "../lib/media/queue.js";
 
 const WEBP = Buffer.concat([Buffer.from("RIFF"), Buffer.from([0x10, 0, 0, 0]), Buffer.from("WEBPVP8 "), Buffer.from("webp-body")]);
@@ -194,5 +196,64 @@ describe("media discard", () => {
     const sw = await switched();
     const after = await sw.runtime.cleanup({ graceDays: 0 });
     assert.equal(after.candidates.count, 0);
+  });
+
+  it("T-D9b: a discard that stopped after the flag `discarding` is resumed by the next call (previous), also when the view is hidden", async () => {
+    const env = await switched();
+    // calls of workspaceDirOf: 1 = the delete of the rows that stayed behind, 2 = the removal of the legacy tables
+    env.workspaceFailAt = env.workspaceCalls + 2;
+    const first = await outcome(env.runtime.discard({ id: env.planned.id, scope: "previous", token: await env.discardToken(), deleteStranded: true }));
+    assert.equal(first.code, "workspace_unknown");
+    assert.equal(readRegister({ baseDbPath: env.base }).retained[0].discarding, true);
+    assert.equal(env.space.store.views().some((view) => view.role === "previous"), false, "the hidden view is no delete view any more");
+    const done = await env.runtime.discard({ id: env.planned.id, scope: "previous", token: await env.discardToken(), deleteStranded: true });
+    assert.equal(done.ok, true, JSON.stringify(done));
+    assert.equal(readRegister({ baseDbPath: env.base }).retained.length, 0);
+    assert.equal(existsSync(join(env.base, "_media", AGENT, "memories.lance")), false);
+  });
+
+  it("T-D15b: a rolled-back generation is discarded with the rows of an agent that only exists there, and a stop after `discarding` is resumed", async () => {
+    const env = await switched();
+    // an agent whose first medium came after the switch: its rows live in the new generation only
+    const lone = await env.space.writeMedium("heisenberg", { blob: { bytes: JPEG(70), ext: "jpg" }, row: { sourceMessageId: "msg-70", index: 0, mediaSha256: sha(70), modality: "image", sessionKey: "agent:heisenberg:telegram:direct:1", origin: "dm", vector: vec(70), mime: "image/jpeg" } });
+    const back = await env.runtime.switchback({ id: env.planned.id, acknowledgeLostWrites: true });
+    assert.equal(back.ok, true, JSON.stringify(back));
+    await env.restart();
+    const blocked = await outcome(env.runtime.discard({ id: env.planned.id, scope: "rolledBack", token: await env.discardToken() }));
+    assert.equal(blocked.code, "discard_blocked_unique_rows");
+    assert.equal(blocked.uniqueRows, 1, "the row of the agent that only exists there is counted");
+    // the flag is set by an earlier call that stopped before the removal
+    const reg = readRegister({ baseDbPath: env.base });
+    writeRegister({ baseDbPath: env.base, expectedEpoch: reg.epoch, active: reg.active, retained: reg.retained.map((entry) => ({ ...entry, discarding: true })) });
+    const done = await env.runtime.discard({ id: env.planned.id, scope: "rolledBack", token: await env.discardToken(), confirmUniqueRows: true });
+    assert.equal(done.ok, true, JSON.stringify(done));
+    assert.equal(readRegister({ baseDbPath: env.base }).retained.length, 0);
+    assert.equal(existsSync(join(stateRoot(env), "generations", `generation-${env.planned.id}`)), false);
+    assert.ok(lone.id);
+  });
+
+  it("T-D11: --list-snapshots reports count and age of the snapshots and changes none", async () => {
+    const env = await switched();
+    const stateDir = join(env.root, "state");
+    mkdirSync(stateDir, { recursive: true });
+    const snapshot = await createSnapshot({ stateDir, baseDbPath: env.base, label: "before-discard", pluginVersion: "test" });
+    env.snapshotLocation = { stateDir };
+    const before = JSON.stringify(await listSnapshots({ stateDir }));
+    const out = await env.runtime.discard({ id: env.planned.id, scope: "previous", token: await env.discardToken(), deleteStranded: true, listSnapshots: true });
+    assert.equal(out.ok, true, JSON.stringify(out));
+    assert.equal(out.snapshots.count, 1);
+    assert.equal(typeof out.snapshots.newestAgeMs, "number");
+    assert.equal(JSON.stringify(await listSnapshots({ stateDir })), before, "no snapshot was changed");
+    assert.ok(snapshot);
+  });
+
+  it("T-D3b: after a discard the status shows no pending restart and a new plan is possible", async () => {
+    const env = await switched();
+    const out = await env.runtime.discard({ id: env.planned.id, scope: "previous", token: await env.discardToken(), deleteStranded: true });
+    assert.equal(out.ok, true, JSON.stringify(out));
+    const status = readReembedStatus({ baseDbPath: env.base, builtEpoch: env.space.builtEpoch(), builtRoom: env.space.builtRoom(), sealed: env.space.sealed(), targets: ["media-old"] });
+    assert.equal(status.latest.can.plan, true);
+    const planned = await env.runtime.plan({ profile: "media-old" });
+    assert.equal(planned.ok, true);
   });
 });

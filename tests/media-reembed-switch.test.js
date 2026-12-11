@@ -232,6 +232,10 @@ describe("media switch", () => {
     // the next plan already needs the restart: the source of a plan is the live room
     const second = await outcome(env.runtime.switch({ id: first.id, token: await env.runToken(first.id).catch(() => "x") }));
     assert.equal(second.code, "switch_pending_restart");
+    // plan, run and catchup need the restart too
+    assert.equal((await outcome(env.runtime.plan({ profile: "media-old" }))).code, "switch_pending_restart");
+    assert.equal((await outcome(env.runtime.catchup({ id: first.id, token: "x" }))).code, "switch_pending_restart");
+    assert.equal((await outcome(env.runtime.run({ id: first.id, token: "x" }))).code, "switch_pending_restart");
   });
 
   it("T-S22: a source without a movable row cannot be planned, and one that lost its last movable row after the plan is validation_failed (no_probe_rows)", async () => {

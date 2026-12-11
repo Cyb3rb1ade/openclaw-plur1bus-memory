@@ -26,7 +26,7 @@ describe("media re-embedding status", () => {
   after(async () => { for (const env of envs) await env.cleanup(); });
   const make = async () => { const env = await buildEnv(); envs.push(env); return env; };
   const read = (env, extra = {}) => readReembedStatus({
-    baseDbPath: env.base, builtEpoch: env.space.builtEpoch(), sealed: env.space.sealed(), targets: ["media-new"], queue: { waiting: 3, cap: 200, full: 1 }, ...extra,
+    baseDbPath: env.base, builtEpoch: env.space.builtEpoch(), builtRoom: env.space.builtRoom(), sealed: env.space.sealed(), targets: ["media-new"], queue: { waiting: 3, cap: 200, full: 1 }, ...extra,
   });
 
   it("T-V1/T-V3: creates no directory and no file, with a base path that does not exist and with one that holds nothing", () => {
