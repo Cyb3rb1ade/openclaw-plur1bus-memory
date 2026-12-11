@@ -37,15 +37,15 @@ Löschprotokoll), `cleanup [--grace-days N] [--apply]` (Trockenlauf, solange
 `--apply` fehlt; Schonfrist 14 Tage), `token` (neues Token nach einem Neustart,
 das Token liegt nur im Speicher des Gateways bzw. als Hash).
 
-Ein Ziel wird per Profil (`--profile`) oder per `--provider --model
+Ein Ziel wird per Profil (`--target-profile`) oder per `--provider --model
 --dimensions` benannt, mit eigenem Endpunkt über `--base-url` und
 `--api-key-env`. Einen Fingerprint von Hand brauchst Du nicht.
 
 ```bash
 openclaw plur1bus-reembedding list
-openclaw plur1bus-reembedding estimate --profile embeddinggemma-2-768
-openclaw plur1bus-reembedding plan --id pilot-1 --profile embeddinggemma-2-768 --dry-run
-openclaw plur1bus-reembedding plan --id pilot-1 --profile embeddinggemma-2-768
+openclaw plur1bus-reembedding estimate --target-profile embeddinggemma-2-768
+openclaw plur1bus-reembedding plan --id pilot-1 --target-profile embeddinggemma-2-768 --dry-run
+openclaw plur1bus-reembedding plan --id pilot-1 --target-profile embeddinggemma-2-768
 openclaw plur1bus-reembedding run --id pilot-1 --wait      # Token wird abgefragt
 openclaw plur1bus-reembedding neo --id pilot-1 --neo run   # oder --neo skip
 openclaw plur1bus-reembedding switch --id pilot-1

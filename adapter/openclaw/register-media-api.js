@@ -200,9 +200,9 @@ const VERB_OPTIONS = {
   status: ["json"], queue: ["agent", "json"], retry: ["agent"], detect: [], canary: ["modality", "store"], bench: [],
   enable: ["agent", "mode", "modality", "chatKind", "shadowEvaluated", ...Object.keys(LIMIT_OPTIONS)],
   disable: ["agent", "modality", "chatKind"], describe: ["maxPerHour"], ffmpeg: ["path"], ack: ["kind"], revoke: ["kind"],
-  endpoint: ["kind", "profile", "model", "modalities", "remove"], purge: ["agent", "olderThan"],
+  endpoint: ["kind", "embeddingProfile", "model", "modalities", "remove"], purge: ["agent", "olderThan"],
   delete: ["agent", "withText", "listSnapshots"],
-  reembed: ["profile", "id", "token", "for", "scope", "acknowledgeLostWrites", "deleteStranded", "confirmUniqueRows", "listSnapshots", "graceDays", "apply", "preview"],
+  reembed: ["targetProfile", "id", "token", "for", "scope", "acknowledgeLostWrites", "deleteStranded", "confirmUniqueRows", "listSnapshots", "graceDays", "apply", "preview"],
 };
 /** The actions the command line offers (`switchbackPreview` is `switchback --preview`). */
 const CLI_REEMBED_ACTIONS = REEMBED_ACTIONS.filter((name) => name !== "switchbackPreview");
@@ -236,7 +236,7 @@ export function planMediaCommand(verb, first, options = {}) {
       // `media reembed [report|plan|token|run|pause|catchup|cancel|status|switch|switchback|rollback|discard|cleanup]`: without an action the read-only report.
       if (first !== undefined && !CLI_REEMBED_ACTIONS.includes(first)) throw refuse();
       const action = first === "switchback" && options.preview === true ? "switchbackPreview" : first;
-      const request = { operation: "reembed", ...(action ? { action } : {}), ...(options.profile ? { profile: word(options.profile) } : {}),
+      const request = { operation: "reembed", ...(action ? { action } : {}), ...(options.targetProfile ? { profile: word(options.targetProfile) } : {}),
         ...(options.id ? { id: word(options.id) } : {}), ...(options.token ? { token: word(options.token) } : {}),
         ...(options.for ? { for: word(options.for) } : {}), ...(options.scope ? { scope: word(options.scope) } : {}),
         ...(options.acknowledgeLostWrites === true ? { acknowledgeLostWrites: true } : {}), ...(options.deleteStranded === true ? { deleteStranded: true } : {}),
@@ -281,7 +281,7 @@ export function planMediaCommand(verb, first, options = {}) {
       if (!kind) throw refuse();
       if (options.remove === true) return { type: "instance", request: { operation: "set-endpoint-media", id: word(first), kind, value: null } };
       const value = kind === "mediaEmbedding"
-        ? { profile: word(options.profile), ...(options.model ? { model: word(options.model) } : {}),
+        ? { profile: word(options.embeddingProfile), ...(options.model ? { model: word(options.model) } : {}),
           ...(options.modalities ? { modalities: word(options.modalities).split(",") } : {}) }
         : { ...(options.model ? { model: word(options.model) } : {}) };
       return { type: "instance", request: { operation: "set-endpoint-media", id: word(first), kind, value } };
@@ -336,7 +336,9 @@ export function registerMediaCli(root, {
     .option("--max-per-hour <n>", "describe on: image descriptions per hour")
     .option("--path <path>", "ffmpeg: absolute path of the binary")
     .option("--kind <kind>", "ack, revoke, endpoint: embedding or description")
-    .option("--profile <id>", "endpoint: embedding profile with a media block; reembed plan: target profile")
+    // Never `--profile`: the host reads that option globally (profile directory) before the plugin sees it.
+    .option("--embedding-profile <id>", "endpoint: embedding profile with a media block")
+    .option("--target-profile <id>", "reembed plan: target profile")
     .option("--id <id>", "reembed run, pause, status: migration id")
     .option("--token <token>", "reembed run: confirmation token of the plan (the other token actions read it hidden from stdin)")
     .option("--for <purpose>", "reembed token: run or discard-previous")

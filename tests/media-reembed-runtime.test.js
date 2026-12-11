@@ -259,7 +259,7 @@ describe("media reembed admin surface", () => {
       assert.throws(() => validateMediaRequest(bad), (error) => error.code === "denied_value", JSON.stringify(bad));
     }
     assert.deepEqual(planMediaCommand("reembed", undefined, {}), { type: "media", request: { operation: "reembed" } });
-    assert.deepEqual(planMediaCommand("reembed", "plan", { profile: "media-new" }).request, { operation: "reembed", action: "plan", profile: "media-new" });
+    assert.deepEqual(planMediaCommand("reembed", "plan", { targetProfile: "media-new" }).request, { operation: "reembed", action: "plan", profile: "media-new" });
     assert.deepEqual(planMediaCommand("reembed", "run", { id: "media-1", token: "t" }).request, { operation: "reembed", action: "run", id: "media-1", token: "t" });
     for (const bad of [["reembed", "switch", {}], ["reembed", "plan", {}], ["reembed", undefined, { agent: "x" }], ["status", undefined, { token: "t" }], ["purge", undefined, { id: "x" }]]) {
       assert.throws(() => planMediaCommand(...bad), (error) => error.code === "denied_value", JSON.stringify(bad));

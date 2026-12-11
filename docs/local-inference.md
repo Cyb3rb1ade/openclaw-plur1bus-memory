@@ -33,7 +33,7 @@ Vier Plätze auf `127.0.0.1` mit freiem Port. Drei sind `llama-server` mit einem
 
 Ist `uses.decision` nicht `off`, startet der Decision-Controller seinen eigenen Server nicht noch einmal. Ein schon unter `_local-decision/<id>/` geladenes Modell übernimmt der Chat-Platz nach Hash-Prüfung ohne zweiten Download.
 
-**Embedding-Modelle:** Im Katalog steht EmbeddingGemma 300M (`embeddinggemma-300m-q4_0`, 768 Dimensionen, Gemma-Lizenz: die Lizenzbestätigung `--accept-license` ist Pflicht). Weitere Modelle gibt es nicht per Name (`artifact_not_pinned`); lege dafür ein Profil mit eigenem Hash an und installiere eine eigene Datei mit `install --file … --sha256 … --profile …`.
+**Embedding-Modelle:** Im Katalog steht EmbeddingGemma 300M (`embeddinggemma-300m-q4_0`, 768 Dimensionen, Gemma-Lizenz: die Lizenzbestätigung `--accept-license` ist Pflicht). Weitere Modelle gibt es nicht per Name (`artifact_not_pinned`); lege dafür ein Profil mit eigenem Hash an und installiere eine eigene Datei mit `install --file … --sha256 … --embedding-profile …`.
 
 ### Platz `media` (LiteRT-LM)
 
@@ -69,7 +69,7 @@ Der Katalog nennt außerdem `gemma4-e2b-litertlm` (nicht von `media` genutzt). A
 | `remove <id>` | Endpunkt entfernen (Löschprotokoll) |
 | `probe [id] [--deep]` | Probe auf Befehl |
 | `select <zweck> <off\|auto\|gpu\|local>` | Zweck-Schalter |
-| `install --slot chat\|embedding\|media\|vision (--model <id> \| --file <pfad> --sha256 <hex> --profile <id>) [--accept-license] [--wait] [--wheel-dir <pfad>] [--accept-download] [--mmproj <id>]` | Download, Import oder Übernahme; die letzten drei Optionen nur für `media` bzw. `vision` |
+| `install --slot chat\|embedding\|media\|vision (--model <id> \| --file <pfad> --sha256 <hex> --embedding-profile <id>) [--accept-license] [--wait] [--wheel-dir <pfad>] [--accept-download] [--mmproj <id>]` | Download, Import oder Übernahme; die letzten drei Optionen nur für `media` bzw. `vision` |
 | `start`, `stop`, `restart [--slot s]` | Soll-Zustand setzen bzw. neu starten; ohne `--slot` alle Plätze, auf die es passt |
 | `uninstall --slot s` | Modell entfernen (Löschprotokoll) |
 | `acknowledge-egress <id>`, `revoke-egress <id>` | Bestätigung binden oder widerrufen |
