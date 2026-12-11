@@ -442,7 +442,7 @@ function atomicWrite(path, text) {
  * @param {{dataDir: string, fetch: typeof fetch, concurrency?: number, maxBytes?: number, userAgent?: string, log?: (line: string) => void}} deps
  * @returns {Promise<{downloaded: number, reused: number, failed: Array<{id: string, error: string}>, lock: Record<string, {sha256: string, bytes: number, file: string}>}>}
  */
-export async function downloadCorpus(items, { dataDir, fetch: fetchImpl, concurrency = 3, maxBytes = 64 * 1024 * 1024, userAgent = "plur1bus-media-bench/1.0 (benchmark corpus)", log = () => {} }) {
+export async function downloadCorpus(items, { dataDir, fetch: fetchImpl, concurrency = 3, maxBytes = 64 * 1024 * 1024, userAgent = "plur1bus-media-bench/1.0 (benchmark corpus)", log = () => {}, pauseMs = 0, retries = 5, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
   const lockPath = join(dataDir, "lock.json");
   const lock = existsSync(lockPath) ? JSON.parse(readFileSync(lockPath, "utf8")) : {};
   const out = { downloaded: 0, reused: 0, failed: [], lock };
@@ -450,7 +450,12 @@ export async function downloadCorpus(items, { dataDir, fetch: fetchImpl, concurr
   async function one(item) {
     const known = lock[item.id];
     if (known && existsSync(resolveBelow(dataDir, known.file)) && (!item.sha256 || item.sha256 === known.sha256)) { out.reused++; return; }
-    const res = await fetchImpl(item.source.url, { headers: { "user-agent": userAgent } });
+    let res;
+    for (let attempt = 0; ; attempt++) {
+      res = await fetchImpl(item.source.url, { headers: { "user-agent": userAgent } });
+      if ((res.status === 429 || res.status === 503) && attempt < retries) { await sleep(Math.min(120000, Math.max(5000 * 2 ** attempt, 1000 * Number(res.headers?.get?.("retry-after") ?? 0)))); continue; }
+      break;
+    }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const bytes = Buffer.from(await res.arrayBuffer());
     if (bytes.length === 0 || bytes.length > maxBytes) throw new Error(`Groesse ${bytes.length} ausserhalb 1..${maxBytes}`);
@@ -461,6 +466,7 @@ export async function downloadCorpus(items, { dataDir, fetch: fetchImpl, concurr
     lock[item.id] = { sha256, bytes: bytes.length, file };
     out.downloaded++;
     log(`geladen ${item.id}`);
+    if (pauseMs > 0) await sleep(pauseMs);
   }
   async function worker() {
     while (next < items.length) {

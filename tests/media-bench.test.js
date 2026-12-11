@@ -241,6 +241,25 @@ describe("Korpus", () => {
     assert.equal(corpus.isPlainWord("Haus"), true);
     assert.equal(corpus.isPlainWord("Madame de Warens"), true);
   });
+  test("Download wiederholt 429 mit Wartezeit und pausiert zwischen Dateien", async () => {
+    const dir = makeTempDir("media-bench-dl-429-");
+    const bytes = jpeg(3);
+    let calls = 0;
+    const waits = [];
+    const f = async () => {
+      calls++;
+      if (calls <= 2) return { ok: false, status: 429, headers: { get: () => null } };
+      return { ok: true, headers: { get: () => "image/jpeg" }, arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length) };
+    };
+    const item = { id: "r", modality: "image", source: { url: "https://upload.wikimedia.org/r.jpg" } };
+    const r = await corpus.downloadCorpus([item], { dataDir: dir, fetch: f, pauseMs: 7, sleep: async (ms) => { waits.push(ms); } });
+    assert.equal(r.downloaded, 1);
+    assert.equal(calls, 3);
+    assert.deepEqual(waits, [5000, 10000, 7]);
+    const g = async () => ({ ok: false, status: 429, headers: { get: () => null } });
+    const r2 = await corpus.downloadCorpus([{ ...item, id: "s" }], { dataDir: dir, fetch: g, retries: 1, sleep: async () => {} });
+    assert.equal(r2.failed.length, 1);
+  });
   test("Download prueft sha256, fuehrt die Sperrdatei und laedt nichts doppelt", async () => {
     const dir = makeTempDir("media-bench-dl-");
     const bytes = jpeg(2);

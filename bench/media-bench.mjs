@@ -189,7 +189,7 @@ export async function main(argv, io = {}) {
     const { items: resolved, skipped } = await resolveCollections(manifest, { fetch: fetchImpl, pauseMs: io.pauseMs ?? 2000 });
     mkdirSync(dataDir, { recursive: true });
     writeFileSync(resolveBelow(dataDir, "resolved.json"), `${JSON.stringify({ items: resolved, skipped }, null, 2)}\n`);
-    const res = await downloadCorpus([...(manifest.items ?? []), ...resolved], { dataDir, fetch: fetchImpl, log });
+    const res = await downloadCorpus([...(manifest.items ?? []), ...resolved], { dataDir, fetch: fetchImpl, log, concurrency: 1, pauseMs: io.downloadPauseMs ?? io.pauseMs ?? 1500, ...(io.sleep ? { sleep: io.sleep } : {}) });
     log(`geladen ${res.downloaded}, vorhanden ${res.reused}, Fehler ${res.failed.length}; uebersprungene Dateien (Lizenz): ${JSON.stringify(skipped)}`);
     for (const f of res.failed) log(`  Fehler ${f.id}: ${f.error}`);
     const cur = countNeedsCuration(resolved);
