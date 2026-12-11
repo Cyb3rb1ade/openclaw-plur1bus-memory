@@ -348,6 +348,22 @@ describe("maintenance-gated generation switch", () => {
     assert.equal((await runtime.status("migration-0001")).state, "ready_to_switch");
   });
 
+  it("requireRollbackCredential: false lets a source without a secret reference switch (media); the default still refuses (T-S13)", async () => {
+    const stateStore = createMigrationStateStore({ stateRoot, now: () => 1_000 });
+    const { token } = await readyRecord(stateStore, { sourceSecretRef: null });
+    const mutated = [];
+    const runtime = createReembeddingSwitchRuntime({
+      stateStore,
+      now: () => 1_000,
+      maintenanceGate: { enter: async () => {}, exit: async () => {} },
+      mutateSelection: async (selection) => { mutated.push(selection.generation); },
+      requireRollbackCredential: false,
+    });
+    const switched = await runtime.switchGeneration({ id: "migration-0001", token });
+    assert.equal(switched.state, "switching");
+    assert.deepEqual(mutated, ["generation-target"]);
+  });
+
   it("plans manual rollback as a new reverse copy-on-write migration", async () => {
     const stateStore = createMigrationStateStore({ stateRoot, now: () => 1_000 });
     const { token } = await readyRecord(stateStore);
