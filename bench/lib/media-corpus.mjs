@@ -105,7 +105,8 @@ export function validateManifest(manifest) {
     if (col?.kind === "fleurs" && col.source === "archive") {
       if (!ARCHIVE_SPLITS.includes(col.split)) problems.push(`${where}: split fuer Archiv ${ARCHIVE_SPLITS.join(", ")}`);
       if (col.excludeSplits !== undefined && !(Array.isArray(col.excludeSplits) && col.excludeSplits.every((x) => ARCHIVE_SPLITS.includes(x)))) problems.push(`${where}: excludeSplits ungueltig`);
-      if (col.archiveSha256 !== undefined && !HEX64.test(col.archiveSha256)) problems.push(`${where}: archiveSha256 ungueltig`);
+      if (col.archiveSha256 === undefined) problems.push(`${where}: archiveSha256 fehlt (Pin ist Pflicht)`);
+      else if (!HEX64.test(col.archiveSha256)) problems.push(`${where}: archiveSha256 ungueltig`);
       if (col.archiveMaxBytes !== undefined && !(Number.isInteger(col.archiveMaxBytes) && col.archiveMaxBytes >= 1 && col.archiveMaxBytes <= 2 * 1024 ** 3)) problems.push(`${where}: archiveMaxBytes 1..2 GiB`);
     }
     if (col?.properNames !== undefined && !(Array.isArray(col.properNames) && col.properNames.every((n) => typeof n === "string"))) problems.push(`${where}: properNames ungueltig`);
@@ -299,6 +300,11 @@ function assertAllowedUrl(value) {
 }
 
 /** GET mit Weiterleitungen, die einzeln gegen HOST_ALLOW geprueft werden, und Wartezeit bei 429/503. */
+/** Verworfene Antwort abbrechen, damit die Verbindung frei wird (best effort: ein Abbruchfehler aendert nichts am Ergebnis). */
+async function discardBody(res) {
+  try { await res?.body?.cancel?.(); } catch { /* Abbruch ist best effort */ }
+}
+
 async function fetchChecked(fetchImpl, url, headers, { sleep, retries = 4, maxHops = 5, maxWaitSeconds = 300 } = {}) {
   for (let attempt = 0; ; attempt++) {
     let current = url;
@@ -308,15 +314,18 @@ async function fetchChecked(fetchImpl, url, headers, { sleep, retries = 4, maxHo
       res = await fetchImpl(current, { headers, redirect: "manual" });
       const location = res.status >= 300 && res.status < 400 ? res.headers?.get?.("location") : null;
       if (!location) break;
+      await discardBody(res);
       if (hop >= maxHops) throw new Error("zu viele Weiterleitungen");
       current = new URL(location, current).href;
     }
     if ((res.status === 429 || res.status === 503) && attempt < retries) {
       const retryAfter = Number(res.headers?.get?.("retry-after") ?? 0);
+      await discardBody(res);
       if (retryAfter > maxWaitSeconds) throw Object.assign(new Error(`HTTP ${res.status} (Retry-After ${retryAfter} s)`), { throttled: true });
       await sleep(Math.min(maxWaitSeconds * 1000, Math.max(5000 * 2 ** attempt, 1000 * retryAfter)));
       continue;
     }
+    if (!res.ok) await discardBody(res);
     if (res.status === 429 || res.status === 503) throw Object.assign(new Error(`HTTP ${res.status}`), { throttled: true });
     if (!res.ok) throw new Error(`HTTP ${res.status} von ${new URL(current).hostname}`);
     return res;

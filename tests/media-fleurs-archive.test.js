@@ -9,6 +9,7 @@ import { makeTempDir } from "./helpers/temp-dir.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const corpus = await import(join(ROOT, "bench/lib/media-corpus.mjs"));
+const cli = await import(join(ROOT, "bench/media-bench.mjs"));
 
 const CDN = "https://us.aws.cdn.hf.co/xet-bridge-us/abc/def?sig=1";
 const wavBytes = (c) => Buffer.concat([Buffer.from("RIFF"), Buffer.from([0, 0, 0, 0]), Buffer.from("WAVE"), Buffer.from([c, 0, 0, 0])]);
@@ -16,7 +17,7 @@ const row = (id, file, text, gender = "MALE") => [id, file, text, text.toLowerCa
 const tsv = (rows) => `${rows.join("\n")}\n`;
 const haveTar = spawnSync("tar", ["--version"], { stdio: "ignore" }).status === 0;
 
-const collection = (extra = {}) => ({ id: "fleurs-de-test", kind: "fleurs", source: "archive", dataset: "google/fleurs", config: "de_de", split: "test", excludeSplits: ["dev"], modality: "audio", group: "fleurs", count: 3, license: "CC-BY-4.0", ...extra });
+const collection = (extra = {}) => ({ id: "fleurs-de-test", kind: "fleurs", source: "archive", dataset: "google/fleurs", config: "de_de", split: "test", excludeSplits: ["dev"], modality: "audio", group: "fleurs", count: 3, license: "CC-BY-4.0", archiveSha256: "b".repeat(64), ...extra });
 
 function tsvFetch(files, log = []) {
   return async (url, init) => {
@@ -45,6 +46,7 @@ describe("FLEURS-Archivweg: Manifest", () => {
     assert.ok(bad({ source: "ftp" }).some((p) => /source/.test(p)));
     assert.ok(bad({ split: "../test" }).some((p) => /split/.test(p)));
     assert.ok(bad({ excludeSplits: ["x"] }).some((p) => /excludeSplits/.test(p)));
+    assert.ok(bad({ archiveSha256: undefined }).some((p) => /archiveSha256/.test(p)), "Pin ist Pflicht");
     assert.ok(bad({ archiveSha256: "xyz" }).some((p) => /archiveSha256/.test(p)));
     assert.ok(bad({ archiveMaxBytes: -1 }).some((p) => /archiveMaxBytes/.test(p)));
   });
@@ -59,6 +61,34 @@ describe("FLEURS-Archivweg: Manifest", () => {
 });
 
 describe("FLEURS-Archivweg: Aufloesen", () => {
+  test("429 beim Lesen der TSV: die verworfene Antwort wird abgebrochen, dann wiederholt", async () => {
+    let cancelled = 0;
+    let first = true;
+    const inner = tsvFetch({ "test.tsv": tsv([row("10", "1.wav", "Satz eins.")]), "dev.tsv": tsv([]) });
+    const f = async (url, init) => {
+      if (first) {
+        first = false;
+        return new Response(new ReadableStream({ start(c) { c.enqueue(new Uint8Array([1])); }, cancel() { cancelled++; } }), { status: 429, headers: { "retry-after": "1" } });
+      }
+      return inner(url, init);
+    };
+    const { items } = await corpus.resolveCollections({ collections: [collection({ count: 1, archiveSha256: "a".repeat(64) })] }, { fetch: f, sleep: async () => {} });
+    assert.equal(items.length, 1);
+    assert.equal(cancelled, 1);
+  });
+  test("fetch nennt Lizenz, Duplikat und dev getrennt von der Lizenzentscheidung", async () => {
+    const dir = makeTempDir("fleurs-skip-msg-");
+    const p = join(dir, "m.json");
+    writeFileSync(p, JSON.stringify({ version: 1, language: "de", collections: [collection({ count: 1, archiveSha256: "a".repeat(64) })] }));
+    const out = [];
+    const f = tsvFetch({ "test.tsv": tsv([row("10", "1.wav", "Satz eins."), row("10", "2.wav", "Satz eins.", "FEMALE")]), "dev.tsv": tsv([]) });
+    await cli.main(["fetch", "--yes-download", "--manifest", p, "--data-dir", dir], { log: (l) => out.push(l), fetch: f, pauseMs: 0, sleep: async () => {} });
+    const line = out.find((l) => /uebersprungen/.test(l));
+    assert.ok(line, out.join("\n"));
+    assert.match(line, /Duplikat/);
+    assert.match(line, /dev/);
+    assert.doesNotMatch(line, /uebersprungene Dateien \(Lizenz\)/);
+  });
   test("TSV je Split: Saetze einmal, ohne den Validierungs-Split, stabile Ids, nur Hugging-Face-Hosts", async () => {
     const log = [];
     const files = {

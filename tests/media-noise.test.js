@@ -133,6 +133,32 @@ describe("Rauschkorpus: Aufbau", () => {
     assert.equal(res.skipped, true);
     assert.equal(readFileSync(join(dir, "noise/corpus.jsonl"), "utf8"), "alt\n");
   });
+  test("transiente Fehler (500, 502, 504, fetch failed, kaputtes JSON) werden mit Wartezeit wiederholt", async () => {
+    const dir = makeTempDir("noise-transient-");
+    const inner = fakeServer();
+    const plan = ["502", "throw", "504", "500", "json"];
+    let rowsCalls = 0;
+    const waits = [];
+    const f = async (url, init) => {
+      if (new URL(url).pathname === "/rows") {
+        const step = plan[rowsCalls++];
+        if (step === "throw") throw new TypeError("fetch failed");
+        if (step === "json") return new Response("{kaputt", { status: 200 });
+        if (step) return new Response("x", { status: Number(step) });
+      }
+      return inner(url, init);
+    };
+    await noise.buildNoiseCorpus({ ...opts(dir), sleep: async (ms) => { waits.push(ms); }, fetch: f });
+    assert.equal(lines(join(dir, "noise/corpus.jsonl")).length, 100);
+    assert.ok(waits.filter((w) => w >= 5000).length >= 5, "je Wiederholung Wartezeit mit Backoff");
+  });
+  test("dauerhafter Netzfehler endet nach den Wiederholungen mit Fehler und schreibt nichts", async () => {
+    const dir = makeTempDir("noise-transient-dead-");
+    let calls = 0;
+    await assert.rejects(noise.buildNoiseCorpus({ ...opts(dir), fetch: async () => { calls++; throw new TypeError("fetch failed"); } }), /fetch failed/);
+    assert.ok(calls > 1 && calls <= 7);
+    assert.equal(existsSync(join(dir, "noise/corpus.jsonl")), false);
+  });
   test("HTTP 422 nennt den Zeilen-Dienst und schreibt nichts", async () => {
     const dir = makeTempDir("noise-422-");
     await assert.rejects(noise.buildNoiseCorpus({ ...opts(dir), fetch: fakeServer({ status: 422 }) }), /422/);
@@ -170,6 +196,31 @@ describe("Rauschkorpus: Leser", () => {
     assert.throws(() => noise.readNoiseCorpus(dir, m), /Zeile 2/);
     writeFileSync(join(dir, "noise/corpus.jsonl"), `${row("n1")}\n${row("n1")}\n`);
     assert.throws(() => noise.readNoiseCorpus(dir, m), /doppelt/);
+  });
+});
+
+describe("Rauschkorpus: Zeilenzahl", () => {
+  test("weicht die Zeilenzahl von noiseCorpus.count ab, meldet der Leser eine Warnung; sonst keine", () => {
+    const dir = makeTempDir("noise-count-");
+    mkdirSync(join(dir, "noise"));
+    const row = (id) => JSON.stringify({ id, text: "Text ".repeat(50), lang: "de" });
+    writeFileSync(join(dir, "noise/corpus.jsonl"), `${row("n1")}\n${row("n2")}\n`);
+    const short = noise.readNoiseCorpus(dir, { noiseCorpus: { path: "noise/corpus.jsonl", count: 5 } });
+    assert.equal(short.texts.length, 2);
+    assert.equal(short.warnings.length, 1);
+    assert.match(short.warnings[0], /2 .*5/);
+    assert.deepEqual(noise.readNoiseCorpus(dir, { noiseCorpus: { path: "noise/corpus.jsonl", count: 2 } }).warnings, []);
+  });
+  test("run meldet die Abweichung im Protokoll", async () => {
+    const dir = makeTempDir("noise-count-cli-");
+    mkdirSync(join(dir, "noise"));
+    const row = (id) => JSON.stringify({ id, text: "Text ".repeat(50), lang: "de" });
+    writeFileSync(join(dir, "noise/corpus.jsonl"), `${row("n1")}\n`);
+    const p = join(dir, "m.json");
+    writeFileSync(p, JSON.stringify({ version: 1, language: "de", noiseCorpus: { path: "noise/corpus.jsonl", count: 100 } }));
+    const out = [];
+    await cli.main(["run", "--estimate", "--manifest", p, "--data-dir", dir], { log: (l) => out.push(l) });
+    assert.ok(out.some((l) => /Rauschkorpus.*1 .*100/.test(l)), out.join("\n"));
   });
 });
 
@@ -266,6 +317,19 @@ describe("Kostenschaetzung", () => {
     assert.equal(e.stages.wer.chatCalls, 2 * 3);
     assert.equal(e.stages.describe.chatCalls, 1 * 3, "Ablenker ohne Transkript werden nicht beschrieben");
     assert.ok(e.embeddings.openai.calls >= Math.ceil((128 + 2 + 4) / 64), "Texte werden einmal je Lauf eingebettet");
+  });
+  test("fused ohne text-impact zaehlt die Hauptschleife (zwei Rerank-Aufrufe je Text-Anfrage) mit", () => {
+    const both = est.estimateRun({ items: items(), noiseTexts, opts: opts({ stages: ["recall", "text-impact", "fused"] }), rerankModel: "m" });
+    const onlyFused = est.estimateRun({ items: items(), noiseTexts, opts: opts({ stages: ["recall", "fused"] }), rerankModel: "m" });
+    const loop = onlyFused.stages["text-impact"];
+    assert.ok(loop, "Kosten der Schleife stehen unter text-impact");
+    assert.equal(loop.cohereCalls, both.stages["text-impact"].cohereCalls);
+    assert.equal(loop.cohereTokens, both.stages["text-impact"].cohereTokens);
+    assert.equal(onlyFused.total.cohereCalls, both.total.cohereCalls);
+    assert.equal(onlyFused.total.cohereTokens, both.total.cohereTokens);
+    assert.equal(onlyFused.total.mediaCalls, both.total.mediaCalls);
+    const capped = est.estimateRun({ items: items(), noiseTexts, opts: opts({ stages: ["fused"], cohereCap: 50_000 }), rerankModel: "m" });
+    assert.equal(capped.cap.fits, false);
   });
   test("weniger Wiederholungen: Cohere-Aufrufe skalieren linear, Einbettung des Textstores bleibt gleich", () => {
     const e3 = est.estimateRun({ items: items(), noiseTexts, opts: opts({ reps: 3 }), rerankModel: "m" });

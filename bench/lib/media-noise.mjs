@@ -88,24 +88,49 @@ async function getJson(fetchImpl, url, { sleep, pauseMs, retries = 5, maxWaitSec
   if (new URL(url).hostname !== HOST) throw new Error(`Host ${new URL(url).hostname} nicht zugelassen`);
   for (let attempt = 0; ; attempt++) {
     if (pauseMs > 0) await sleep(pauseMs);
-    const res = await fetchImpl(url, { headers: { "user-agent": USER_AGENT }, redirect: "manual" });
+    let res;
+    try {
+      res = await fetchImpl(url, { headers: { "user-agent": USER_AGENT }, redirect: "manual" });
+    } catch (error) {
+      // Netzwerkfehler (z. B. "fetch failed"): mit Wartezeit wiederholen
+      if (attempt < retries) { await sleep(Math.min(maxWaitSeconds * 1000, 5000 * 2 ** attempt)); continue; }
+      throw error;
+    }
     if (res.status >= 300 && res.status < 400) {
       const target = res.headers?.get?.("location");
       let host = "unbekannt";
       try { host = new URL(target, url).hostname; } catch { /* Ziel nicht lesbar */ }
       throw new Error(`Weiterleitung auf ${host} nicht zugelassen (nur ${HOST})`);
     }
-    if ((res.status === 429 || res.status === 503) && attempt < retries) {
+    if ([429, 503].includes(res.status) && attempt < retries) {
       const retryAfter = Number(res.headers?.get?.("retry-after") ?? 0);
       if (retryAfter > maxWaitSeconds) throw new Error(`HTTP ${res.status} (Retry-After ${retryAfter} s)`);
+      await discard(res);
       await sleep(Math.min(maxWaitSeconds * 1000, Math.max(5000 * 2 ** attempt, 1000 * retryAfter)));
       continue;
     }
+    if ([500, 502, 504].includes(res.status) && attempt < retries) {
+      await discard(res);
+      await sleep(Math.min(maxWaitSeconds * 1000, 5000 * 2 ** attempt));
+      continue;
+    }
     if (!res.ok) throw new Error(`Zeilen-Dienst lehnt die Anfrage ab (HTTP ${res.status} von ${HOST})`);
-    const body = await res.text();
-    if (body.length > MAX_BODY) throw new Error("Antwort des Zeilen-Dienstes zu gross");
-    return JSON.parse(body);
+    let body;
+    try {
+      body = await res.text();
+      if (body.length > MAX_BODY) throw new Error("Antwort des Zeilen-Dienstes zu gross");
+      return JSON.parse(body);
+    } catch (error) {
+      // abgebrochener Rumpf oder abgeschnittenes JSON: wie ein transienter Fehler behandeln (zu grosse Antwort nicht)
+      if (attempt < retries && !/zu gross/.test(error?.message ?? "")) { await sleep(Math.min(maxWaitSeconds * 1000, 5000 * 2 ** attempt)); continue; }
+      throw error;
+    }
   }
+}
+
+/** Verworfene Antwort abbrechen (best effort). */
+async function discard(res) {
+  try { await res?.body?.cancel?.(); } catch { /* Abbruch ist best effort */ }
 }
 
 /**
@@ -162,7 +187,9 @@ export async function buildNoiseCorpus({ manifest, dataDir, fetch: fetchImpl, sl
  * Rauschkorpus lesen; fehlt die Datei oder nennt das Manifest keinen Pfad, ist das Ergebnis `null` (Messlauf dann ohne Rauschkorpus).
  * @param {string} dataDir
  * @param {object} manifest
- * @returns {{path: string, texts: Array<{id: string, text: string}>}|null}
+ * Eine kaputte oder doppelte Zeile bricht hart ab (sonst entstuenden Laeufe mit unterschiedlicher Rauschmenge unter gleichem Namen);
+ * weicht die Zeilenzahl von `noiseCorpus.count` ab, steht eine Warnung in `warnings`.
+ * @returns {{path: string, texts: Array<{id: string, text: string}>, warnings: string[]}|null}
  */
 export function readNoiseCorpus(dataDir, manifest) {
   const s = noiseSettings(manifest);
@@ -180,5 +207,7 @@ export function readNoiseCorpus(dataDir, manifest) {
     ids.add(row.id);
     texts.push({ id: row.id, text: row.text });
   });
-  return { path, texts };
+  const warnings = [];
+  if (texts.length !== s.count) warnings.push(`Rauschkorpus hat ${texts.length} Zeilen, das Manifest nennt noiseCorpus.count ${s.count}: Messungen sind mit anderer Rauschmenge nicht vergleichbar`);
+  return { path, texts, warnings };
 }

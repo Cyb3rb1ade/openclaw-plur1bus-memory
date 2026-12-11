@@ -53,9 +53,10 @@ export function estimateRun({ items, noiseTexts, opts, rerankModel = null, ledge
   const armChars = o.rerankDocs * o.docChars;
   const perCall = (queries, withArm) => tokens(mean(queries.map((q) => q.length)) + cands * meanDoc + (withArm ? armChars : 0));
   const paid = (stages.has("text-impact") || stages.has("fused")) && textItems.length > 0;
-  if (stages.has("text-impact")) {
+  // Die Hauptschleife ueber die Text-Anfragen (zwei Rerank-Aufrufe je Anfrage) laeuft auch bei `fused` allein (impactStages).
+  if (stages.has("text-impact") || stages.has("fused")) {
     const n = paid ? impactQueries.length : 0;
-    add("text-impact", { queries: n, mediaCalls: n * reps, cohereCalls: n * 2 * reps, cohereTokens: n * (perCall(impactQueries, false) + perCall(impactQueries, true)) * reps, note: textItems.length ? "je Anfrage ein Rerank ohne und einer mit Arm" : "keine Transkripte im Korpus: Stufe entfaellt" });
+    add("text-impact", { queries: n, mediaCalls: n * reps, cohereCalls: n * 2 * reps, cohereTokens: n * (perCall(impactQueries, false) + perCall(impactQueries, true)) * reps, note: textItems.length ? `je Anfrage ein Rerank ohne und einer mit Arm${stages.has("text-impact") ? "" : " (Hauptschleife, laeuft mit fused)"}` : "keine Transkripte im Korpus: Stufe entfaellt" });
   }
   if (stages.has("fused")) {
     const n = paid ? mediaQueries.length : 0;
