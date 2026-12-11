@@ -1190,6 +1190,11 @@ export function registerChatCommands(ctx) {
     registerControlUiRuntime({
       api,
       write: controlUiWriteSurface,
+      // 7.27.0 (S-5): the banner dismissal works with writeActions off (it writes no config).
+      dismissSkillNotice: async () => {
+        await writeSkillDefaultDismissal(baseDbPath, { by: "dashboard:operator", version: PLUGIN_VERSION });
+        return { ok: true };
+      },
       getProjection: async () => {
         const workspacePolicies = workspacePolicyStore.list();
         const migrations = reembeddingStateStore.list();

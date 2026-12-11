@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import {
+  renderSkillDefaultPreview,
   SKILL_DEFAULT_NOTICE_FILE,
   createSkillDefaultMutator,
   readSkillDefaultDismissal,
@@ -257,6 +258,25 @@ describe("T-B15: revert deletes the two keys", () => {
     assert.deepEqual(host.config.plugins.entries["skill-workshop"], { enabled: true, config: { x: 1 } });
   });
 
+  it("an explicit off stays: revert never turns a switched-off curator into auto", async () => {
+    const initial = pluginBase();
+    initial.plugins.entries[PLUGIN].config.skillMiner.hostSync = { enabled: true };
+    initial.plugins.entries["skill-workshop"] = { enabled: true, config: { autonomous: { mode: "off" } } };
+    const host = fakeHost(initial);
+    const result = await make(host)({ action: "revert", authorized: true });
+    assert.equal(result.code, "restart-announced");
+    assert.deepEqual(host.config.plugins.entries["skill-workshop"], { enabled: true, config: { autonomous: { mode: "off" } } });
+    assert.equal(host.config.plugins.entries[PLUGIN].config.skillMiner?.hostSync?.enabled, undefined);
+  });
+
+  it("an explicit off alone leaves nothing to revert", async () => {
+    const initial = pluginBase();
+    initial.plugins.entries["skill-workshop"] = { enabled: true, config: { autonomous: { mode: "off" } } };
+    const host = fakeHost(initial);
+    assert.equal((await make(host)({ action: "revert", authorized: true })).code, "nothing-to-do");
+    assert.equal(host.writes, 0);
+  });
+
   it("nothing set means nothing to do", async () => {
     const host = fakeHost(pluginBase());
     assert.equal((await make(host)({ action: "revert", authorized: true })).code, "nothing-to-do");
@@ -305,5 +325,15 @@ describe("T-B16: schema default stays false", () => {
 describe("T-B18: manifest", () => {
   it("lib/setup/skill-default.js is a deploy file", () => {
     assert.ok(DEPLOY_FILES.includes("lib/setup/skill-default.js"));
+  });
+});
+
+describe("revert preview keeps an explicit off", () => {
+  it("lists the mode as unchanged and omits the auto warning", () => {
+    const { text } = renderSkillDefaultPreview({ action: "revert", state: { mode: "off", source: "config" }, hostSync: true, modeKeySet: true, nonce: "n1" }, "en");
+    assert.match(text, /autonomous\.mode: off[^\n]*unchanged/i);
+    assert.doesNotMatch(text, /runs its default mode auto/);
+    const none = renderSkillDefaultPreview({ action: "revert", state: { mode: "off", source: "config" }, hostSync: false, modeKeySet: true, nonce: "n1" }, "en");
+    assert.equal(none.reason, "nothing");
   });
 });

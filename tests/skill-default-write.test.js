@@ -143,6 +143,23 @@ describe("T-B13: dismissal ignores writeActions", () => {
     }
   });
 
+  it("registers the dismiss method without any write surface when a dismiss function is given", async () => {
+    const methods = new Map();
+    let called = 0;
+    registerControlUiRuntime({
+      api: { registerGatewayMethod: (name, handler, meta) => methods.set(name, { handler, meta }), registerHttpRoute() {}, registerControlUiDescriptor() {}, logger: { warn() {} } },
+      getProjection: async () => ({}),
+      write: null,
+      dismissSkillNotice: async () => { called += 1; return { ok: true }; },
+    });
+    assert.deepEqual(methods.get(CONTROL_UI_SKILL_NOTICE_METHOD)?.meta, { scope: "operator.write" });
+    let out;
+    await methods.get(CONTROL_UI_SKILL_NOTICE_METHOD).handler({ params: {}, respond: (ok, body) => { out = { ok, body }; } });
+    assert.equal(out.body.ok, true);
+    assert.equal(out.body.code, "skill_default_dismissed");
+    assert.equal(called, 1);
+  });
+
   it("the admin method takes the apply action and the general one refuses it", async () => {
     const methods = new Map();
     const applied = [];
