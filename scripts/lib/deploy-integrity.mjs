@@ -287,6 +287,7 @@ export const DEPLOY_FILES = [
   "lib/setup/feature-cron-native.js",
   "lib/setup/feature-cron-plugin-runtime.js",
   "lib/command-origin.js",
+  "lib/setup/skill-default.js",
   "lib/setup/skill-workshop-plugin-runtime.js",
   "lib/setup/skill-workshop-dashboard.js",
   "lib/setup/skill-workshop-host-actions.js",
