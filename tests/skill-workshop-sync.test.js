@@ -331,3 +331,27 @@ describe("T-Y1: without the option", () => {
     assert.equal(touched, 0);
   });
 });
+
+describe("sidecar location and own-action bookkeeping (found with the Telegram restore)", () => {
+  it("creates the ledger directory of an agent that has none yet instead of failing the refresh", async () => {
+    const dir = makeTempDir("plur1bus-sync-");
+    const host = createFakeWorkshopHost({ rootDir: join(dir, "workshop"), live: { "municipal-work": SKILL } });
+    const ledgerDir = join(dir, "not-created-yet");
+    const sync = createSkillWorkshopSync({ client: host.client, resolveLedgerDir: () => ledgerDir, enabled: true, minRefreshMs: 0 });
+    const round = await sync.refresh(AGENT, { force: true });
+    assert.equal(round.ok, true, JSON.stringify(round));
+    assert.equal(existsSync(join(ledgerDir, ".adaptive-learning", SYNC_SIDECAR_FILE)), true);
+    assert.equal(statSync(ledgerDir).mode & 0o777, 0o700);
+  });
+
+  it("never throws from ownAction when the sidecar cannot be written, so a restore goes on to the approval", () => {
+    const dir = makeTempDir("plur1bus-sync-");
+    const blocker = join(dir, "blocker");
+    writeFileSync(blocker, "a file where the ledger directory should be");
+    const warnings = [];
+    const sync = createSkillWorkshopSync({ client: createFakeWorkshopHost({ rootDir: join(dir, "w") }).client, resolveLedgerDir: () => join(blocker, "ledger"), enabled: true, logger: { warn: (m) => warnings.push(m), debug() {}, info() {} } });
+    assert.deepEqual(sync.ownAction(AGENT, { op: "restore", changeIds: ["c1"] }), { enabled: true, recorded: 0 });
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /could not remember own change ids of restore/);
+  });
+});
