@@ -46,6 +46,18 @@ test("media-space.md covers switching, the way back and discarding (B1-13)", () 
   assert.ok(!text.includes("Das Umschalten des Medien-Stores auf die Generation ist nicht gebaut"), "the old 'not built' paragraph is gone");
 });
 
+test("the docs describe the re-embedding group of the app card and the rules around it (B1-13b part 2)", () => {
+  const text = read("docs/media-space.md");
+  for (const needle of ["Medien-Re-Embedding", "reembed.latest.can", "Neustart bei Chat-Ruhe", "deleteStranded", "Pflicht-Haken", "3-Sekunden-Takt", "diese Frist gilt nicht für eine Generation, die Du behältst", "no_decoder", "Zeile „Re-Embedding“"]) assert.ok(text.includes(needle), needle);
+  assert.ok(!text.includes("Re-Embedding planen, starten und pausieren (`media reembed plan|run|pause|status`)"), "the CLI-only list no longer claims the card cannot do this");
+  assert.match(read("docs/reembedding.md"), /Karte „Medienraum“ der App bedient alle diese Schritte/);
+  const agents = read("AGENTS.md");
+  assert.match(agents, /\*\*Media generations \(B1-13\):\*\*/);
+  for (const needle of ["active-generation.json", "restartRequired", "--delete-stranded", "tokenFor", "never a generation you keep", "no_decoder"]) assert.ok(agents.includes(needle), needle);
+  assert.ok(!agents.includes("switching the media store to a generation is not built"));
+  assert.match(read("CHANGELOG.md"), /Medienraum, Karte für das Umschalten/);
+});
+
 test("the media docs are shipped and tracked", () => {
   assert.ok(JSON.parse(read("package.json")).files.includes("docs/media-space.md"));
   assert.match(read(".gitignore"), /^!docs\/media-space\.md$/m);
