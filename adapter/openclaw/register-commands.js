@@ -67,6 +67,7 @@ import { runSpeakerClearCommand, runSpeakerConfirmCommand, runSpeakerListCommand
 import { collectStatusData } from "../../lib/telegram-commands/status-data.js";
 import { renderStatus } from "../../lib/telegram-commands/status.js";
 import { safeDebug, safeWarn } from "../../lib/safe-logging.js";
+import { refreshSkillWorkshopForDashboard } from "../../lib/setup/skill-workshop-host-actions.js";
 import { createGatewayLogWatch, resolveGatewayLogFiles, scanGatewayLog } from "../../lib/health-watch.js";
 import { registerVoiceModeSwitch } from "./register-voice-mode.js";
 import { applyEpistemicStatusToLanceDb } from "../../engine/store/memory-db.js";
@@ -1292,21 +1293,7 @@ export function registerChatCommands(ctx) {
             : null,
           workspacePolicies,
           skillWorkshop: await (async () => {
-            if (skillWorkshopSync?.enabled) {
-              // Optional sync: one throttled round, capped at 2.5 s. A slower round keeps running in the
-              // background (single flight) and the page shows the previous sidecar state.
-              let timer;
-              try {
-                await Promise.race([
-                  skillWorkshopSync.refreshAll({ reason: "dashboard", timeoutMs: 2500 }),
-                  new Promise((resolve) => { timer = setTimeout(resolve, 2500); timer.unref?.(); }),
-                ]);
-              } catch (error) {
-                safeWarn(host.logger, "skill-workshop-sync.dashboard", error, {});
-              } finally {
-                clearTimeout(timer);
-              }
-            }
+            await refreshSkillWorkshopForDashboard(skillWorkshopSync, { logger: host.logger });
             return collectSkillWorkshopDashboard();
           })(),
           health: await controlHealth.snapshot(),
