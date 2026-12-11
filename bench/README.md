@@ -382,6 +382,13 @@ Gold-Anfragen
 aus Beschreibungen sind Ortstext, natürliche Chat-Fragen brauchen kuratierte
 `gold.queries`. Mediendateien liegen unter `data/media/` und sind ignoriert.
 
+Optional `curation` (Version 1): kuratierte deutsche Anfragen je aufgelöstem Bild
+(`items`: `queries` 1 bis 3, `properNames`, `check`), `exclude` (`persons`,
+`off-topic`, `broken`, `duplicate`) und `collections.<id>.autoGold` (`drop`
+oder `keep`). Die Kuratierung wirkt erst beim Lesen von `resolved.json`
+(`applyCuration`); `fetch` lädt ausgeschlossene Einträge nicht, `validate`
+meldet die Zeile „Kuratierung: …“. Einzelheiten: `docs/media-space.md`.
+
 Gemessen werden: Recall@1/5/10 und MRR (Text zu Bild/Audio/Video, Audio und
 Bild zu Text, je Gruppe, je Anfrage-Präfix), Kosinus-Verteilungen und
 Tor-Durchlauf (Grundlage für relatives Tor und `minScore`), Latenz p50/p95

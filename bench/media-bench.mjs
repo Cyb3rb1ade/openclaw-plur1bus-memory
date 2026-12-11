@@ -33,7 +33,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createChatMediaClient, createCohereRerank, createMediaClient, redactError } from "./lib/media-endpoint.mjs";
-import { corpusItems, countNeedsCuration, downloadCorpus, loadManifest, manifestGaps, readItemFile, resolveBelow, resolveCollections } from "./lib/media-corpus.mjs";
+import { applyCuration, corpusItems, curationSummary, countNeedsCuration, downloadCorpus, loadManifest, manifestGaps, readItemFile, resolveBelow, resolveCollections } from "./lib/media-corpus.mjs";
 import { createMediaStore } from "./lib/media-index.mjs";
 import { EXIT_COHERE_CAP, LEDGER_FILE, MediaCohereLedger, withCohereLedger } from "./lib/media-ledger.mjs";
 import { estimateRun, renderEstimate } from "./lib/media-estimate.mjs";
@@ -184,9 +184,10 @@ export async function main(argv, io = {}) {
     log(`Manifest gueltig: ${m.items?.length ?? 0} Eintraege, ${m.collections?.length ?? 0} Sammlungen.`);
     const resolved = readResolved(dataDir);
     for (const line of manifestGaps(m, resolved?.items ?? []).lines) log(line);
+    if (m.curation) log(curationSummary(applyCuration(resolved?.items ?? [], m.curation)));
     if (m.noiseCorpus?.path && !existsSync(resolveBelow(dataDir, m.noiseCorpus.path))) log(`Luecke Rauschkorpus: ${m.noiseCorpus.path} fehlt im Datenverzeichnis (noch nicht gebaut: fetch --yes-download --only noise)`);
     if (resolved) {
-      const c = countNeedsCuration(resolved.items);
+      const c = countNeedsCuration(applyCuration(resolved.items, m.curation).items);
       log(`Gold-Pflege (aufgeloeste Eintraege): needs-curation ${c.total}, davon nicht deutsch ${c.language} ${JSON.stringify(c.byLanguage)}, ohne Beschreibung ${c.noDescription}, doppelte Anfrage ${c.duplicate}, unnatuerliche Beschreibung ${c.unnatural}; Sprache unklar (bleibt Gold, ungeprueft) ${c.unknownLanguage}`);
     } else log("Gold-Pflege: noch nichts aufgeloest (fetch --yes-download), needs-curation unbekannt");
     return 0;
@@ -219,11 +220,11 @@ export async function main(argv, io = {}) {
     const { items: resolved, skipped } = await resolveCollections(manifest, { fetch: fetchImpl, ...uaOpt, pauseMs: io.pauseMs ?? 2000 });
     mkdirSync(dataDir, { recursive: true });
     writeFileSync(resolveBelow(dataDir, "resolved.json"), `${JSON.stringify({ items: resolved, skipped }, null, 2)}\n`);
-    const res = await downloadCorpus([...(manifest.items ?? []), ...resolved], { dataDir, fetch: fetchImpl, ...uaOpt, log, concurrency: 1, pauseMs: io.downloadPauseMs ?? io.pauseMs ?? 1500, ...(io.sleep ? { sleep: io.sleep } : {}) });
+    const res = await downloadCorpus([...(manifest.items ?? []), ...applyCuration(resolved, manifest.curation).items], { dataDir, fetch: fetchImpl, ...uaOpt, log, concurrency: 1, pauseMs: io.downloadPauseMs ?? io.pauseMs ?? 1500, ...(io.sleep ? { sleep: io.sleep } : {}) });
     log(`geladen ${res.downloaded}, vorhanden ${res.reused}, Fehler ${res.failed.length}; uebersprungen (Lizenz, Duplikat, dev-Satz; nach Sammlung): ${JSON.stringify(skipped)}`);
     if (res.stoppedEarly) log(`Abbruch: Wikimedia drosselt (HTTP 429); ${res.notAttempted} Datei(en) nicht versucht. fetch --yes-download spaeter erneut starten, geladene Dateien bleiben erhalten.`);
     for (const f of res.failed) log(`  Fehler ${f.id}: ${f.error}`);
-    const cur = countNeedsCuration(resolved);
+    const cur = countNeedsCuration(applyCuration(resolved, manifest.curation).items);
     log(`Gold-Pflege: needs-curation ${cur.total}, davon nicht deutsch ${cur.language} ${JSON.stringify(cur.byLanguage)}, ohne Beschreibung ${cur.noDescription}, doppelte Anfrage ${cur.duplicate}, unnatuerliche Beschreibung ${cur.unnatural}; Sprache unklar (bleibt Gold, ungeprueft) ${cur.unknownLanguage}; diese Eintraege dienen nicht als Gold-Anfrage.`);
     for (const line of manifestGaps(manifest, resolved).lines) log(line);
     const noiseCode = await buildNoise();

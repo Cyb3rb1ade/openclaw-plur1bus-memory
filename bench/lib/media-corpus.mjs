@@ -130,7 +130,110 @@ export function validateManifest(manifest) {
     const c = m.noiseCorpus?.count;
     if (c !== undefined && !(Number.isInteger(c) && c >= 100 && c <= 20000)) problems.push("noiseCorpus.count muss eine ganze Zahl von 100 bis 20000 sein");
   }
+  if (m.curation !== undefined) validateCuration(m, problems);
   return problems;
+}
+
+export const CURATION_EXCLUDE_REASONS = ["persons", "off-topic", "broken", "duplicate"];
+const ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,80}$/;
+
+/** Anfrage fuer den Duplikatvergleich normalisieren (Kleinschreibung, Leerraum). */
+function queryKey(q) {
+  return String(q).toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+/** Block `curation` pruefen; haengt Befunde an `problems`. */
+function validateCuration(m, problems) {
+  const c = m.curation;
+  if (!c || typeof c !== "object" || Array.isArray(c)) { problems.push("curation muss ein Objekt sein"); return; }
+  if (c.version !== 1) problems.push("curation.version muss 1 sein");
+  const plain = (v) => v && typeof v === "object" && !Array.isArray(v);
+  const seen = new Set();
+  for (const item of Array.isArray(m.items) ? m.items : []) if (Array.isArray(item?.gold?.queries)) for (const q of item.gold.queries) if (typeof q === "string") seen.add(queryKey(q));
+  if (c.collections !== undefined) {
+    if (!plain(c.collections)) problems.push("curation.collections muss ein Objekt sein");
+    else {
+      const colIds = new Set((Array.isArray(m.collections) ? m.collections : []).map((x) => x?.id));
+      for (const [id, v] of Object.entries(c.collections)) {
+        const where = `curation.collections ${id}`;
+        if (!ID_PATTERN.test(id)) problems.push(`${where}: id ungueltig`);
+        else if (!colIds.has(id)) problems.push(`${where}: Sammlung gibt es nicht`);
+        if (!plain(v) || !["drop", "keep"].includes(v.autoGold)) problems.push(`${where}: autoGold muss drop oder keep sein`);
+      }
+    }
+  }
+  const itemIds = new Set();
+  if (c.items !== undefined) {
+    if (!plain(c.items)) problems.push("curation.items muss ein Objekt sein");
+    else for (const [id, v] of Object.entries(c.items)) {
+      const where = `curation.items ${id}`;
+      itemIds.add(id);
+      if (!ID_PATTERN.test(id)) problems.push(`${where}: id ungueltig`);
+      if (!plain(v)) { problems.push(`${where}: muss ein Objekt sein`); continue; }
+      const q = v.queries;
+      if (!(Array.isArray(q) && q.length >= 1 && q.length <= 3 && q.every((x) => typeof x === "string" && x.trim() && x.length <= 200))) problems.push(`${where}: queries braucht 1 bis 3 nicht leere Texte bis 200 Zeichen`);
+      else for (const x of q) {
+        const key = queryKey(x);
+        if (seen.has(key)) problems.push(`${where}: Anfrage doppelt (${JSON.stringify(x)})`);
+        seen.add(key);
+      }
+      if (v.properNames !== undefined && !(Array.isArray(v.properNames) && v.properNames.every((n) => typeof n === "string"))) problems.push(`${where}: properNames ungueltig`);
+      if (v.check !== undefined && typeof v.check !== "string") problems.push(`${where}: check muss Text sein`);
+    }
+  }
+  if (c.exclude !== undefined) {
+    if (!plain(c.exclude)) problems.push("curation.exclude muss ein Objekt sein");
+    else for (const [id, reason] of Object.entries(c.exclude)) {
+      const where = `curation.exclude ${id}`;
+      if (!ID_PATTERN.test(id)) problems.push(`${where}: id ungueltig`);
+      if (!CURATION_EXCLUDE_REASONS.includes(reason)) problems.push(`${where}: Grund ${CURATION_EXCLUDE_REASONS.join(", ")}`);
+      if (itemIds.has(id)) problems.push(`${where}: steht auch in curation.items`);
+    }
+  }
+}
+
+/**
+ * Kuratierung auf aufgeloeste Eintraege anwenden (rein, veraendert die Eingabe nicht). Ohne `curation` kommt dieselbe Liste zurueck.
+ * @param {object[]} items aufgeloeste Eintraege (resolved.json)
+ * @param {object} [curation] Manifest-Block `curation`
+ * @returns {{items: object[], unknownIds: string[], stats: {curated: number, queries: number, excluded: Record<string, number>}}}
+ */
+export function applyCuration(items, curation) {
+  const stats = { curated: 0, queries: 0, excluded: {} };
+  if (!curation || typeof curation !== "object") return { items, unknownIds: [], stats };
+  const cItems = curation.items ?? {};
+  const cExclude = curation.exclude ?? {};
+  const cCols = curation.collections ?? {};
+  const known = new Set((items ?? []).map((i) => i?.id));
+  const unknownIds = [...new Set([...Object.keys(cItems), ...Object.keys(cExclude)])].filter((id) => !known.has(id));
+  const out = [];
+  for (const item of items ?? []) {
+    const id = item?.id;
+    if (Object.hasOwn(cExclude, id)) { stats.excluded[cExclude[id]] = (stats.excluded[cExclude[id]] ?? 0) + 1; continue; }
+    if (Object.hasOwn(cItems, id)) {
+      const c = cItems[id];
+      const { goldStateReason: _drop, ...rest } = item;
+      const gold = { ...(item.gold ?? {}), queries: [...c.queries] };
+      if (c.properNames !== undefined) gold.properNames = [...c.properNames];
+      out.push({ ...rest, distractor: false, goldState: "curated", gold });
+      stats.curated++;
+      stats.queries += c.queries.length;
+      continue;
+    }
+    if (cCols[item?.source?.collection]?.autoGold === "drop" && !item.distractor) {
+      out.push({ ...item, distractor: true, goldState: "needs-curation", goldStateReason: "not-curated" });
+      continue;
+    }
+    out.push(item);
+  }
+  return { items: out, unknownIds, stats };
+}
+
+/** Text fuer die Kuratierungs-Zeile von `validate`. */
+export function curationSummary(result) {
+  const { stats, unknownIds } = result;
+  const k = Object.values(stats.excluded).reduce((a, b) => a + b, 0);
+  return `Kuratierung: ${stats.curated} Eintraege, ${stats.queries} Anfragen, ausgeschlossen ${k} ${JSON.stringify(stats.excluded)}, unbekannte Ids ${unknownIds.length}`;
 }
 
 /**
@@ -141,6 +244,7 @@ export function validateManifest(manifest) {
  * @returns {{lines: string[], have: Record<string, number>, missing: Record<string, number>, noiseCorpus: string|null, unresolvedCollections: number}}
  */
 export function manifestGaps(manifest, resolved = []) {
+  if (manifest?.curation) resolved = applyCuration(resolved, manifest.curation).items;
   const targets = manifest?.targets ?? {};
   const have = { audio: 0, words: 0, images: 0, queries: 0, distractors: 0 };
   const resolvedCols = new Set(resolved.map((i) => i?.source?.collection).filter(Boolean));
@@ -174,6 +278,10 @@ export function manifestGaps(manifest, resolved = []) {
       continue;
     }
     if (got < want) { missing[key] = want - got; lines.push(`Luecke ${key}: ${got} von ${want} (fehlen ${want - got})`); }
+  }
+  if (manifest?.curation) {
+    const bare = resolved.filter((i) => i?.group === "landmark" && !i.distractor && !(Array.isArray(i.gold?.properNames) && i.gold.properNames.length)).length;
+    if (bare) lines.push(`Luecke Eigennamen: ${bare} Wahrzeichen ohne properNames nach der Kuratierung`);
   }
   const noise = manifest?.noiseCorpus?.path ?? null;
   if (!noise) lines.push("Luecke Rauschkorpus: noiseCorpus.path nicht gesetzt (Text-Recall im Rauschen, Spec 13.4, nicht messbar)");
@@ -523,7 +631,7 @@ export function naturalGoldQuery(description) {
 export function corpusItems(manifest, dataDir) {
   const resolvedPath = join(dataDir, "resolved.json");
   const resolved = existsSync(resolvedPath) ? JSON.parse(readFileSync(resolvedPath, "utf8")).items ?? [] : [];
-  return [...(manifest.items ?? []), ...resolved];
+  return [...(manifest.items ?? []), ...applyCuration(resolved, manifest.curation).items];
 }
 
 function atomicWrite(path, text) {
