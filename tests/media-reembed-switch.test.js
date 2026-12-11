@@ -18,6 +18,8 @@ import { fingerprintForProfile } from "../lib/local-inference/profiles.js";
 import { NEW, OLD } from "./helpers/media-switch-env.js";
 import { MEDIA_VECTOR_DIM, buildMediaEntry } from "../engine/store/media-db.js";
 import { readdirSync, lstatSync, writeFileSync } from "node:fs";
+import { readReembedStatus } from "../lib/media/reembed-status.js";
+import { recordDeletedSincePlan, readDeletedSincePlan } from "../lib/media/deleted-since-plan.js";
 
 describe("media switch", () => {
   const envs = [];
@@ -225,6 +227,114 @@ describe("media switch", () => {
     assert.ok(await env2.row(env2.rows.ok1.id));
   });
 
+  const statusOf = (env) => readReembedStatus({
+    baseDbPath: env.base, builtEpoch: env.space.builtEpoch(), builtRoom: env.space.builtRoom(), sealed: env.space.sealed(), targets: ["media-old", "media-new"],
+  });
+
+  it("T-S17: restartRequired follows the epoch the store was built with: true after the commit until a new build, also for a reload in the middle of the recovery", async () => {
+    const env = await seeded();
+    assert.equal(statusOf(env).latest.can.plan, true, "nothing moved yet");
+    const planned = await env.ready();
+    assert.equal((await env.runtime.switch({ id: planned.id, token: await env.runToken(planned.id) })).restartRequired, true);
+    // Before the restart: sealed store, the register is past the epoch it was built with.
+    assert.equal(env.space.sealed(), true);
+    assert.equal(env.space.builtEpoch(), 0);
+    assert.equal(readRegister({ baseDbPath: env.base }).epoch, 1);
+    let can = statusOf(env).latest.can;
+    assert.deepEqual([can.plan, can.rollback], [false, false], "the status still asks for the restart");
+    // A reload builds the store from the register again: the flag falls without a process restart.
+    await env.restart();
+    assert.ok(await env.row(env.rows.ok1.id), "the first access pins the register");
+    assert.equal(env.space.sealed(), false);
+    assert.equal(env.space.builtEpoch(), 1);
+    can = statusOf(env).latest.can;
+    assert.deepEqual([can.plan, can.rollback], [true, true], "built with the committed epoch: no restart needed");
+    // A store built before the register moved (no seal, an external write) needs the build too.
+    const env2 = await seeded();
+    const planned2 = await env2.ready();
+    const store = createMigrationStateStore({ stateRoot: stateRoot(env2) });
+    await store.transition(planned2.id, "ready_to_switch", "switching", { expectedRevision: store.get(planned2.id).revision });
+    const record = store.get(planned2.id);
+    const entry = (side) => ({ generation: side.generation, fingerprintId: embeddingFingerprintId(side.fingerprint), fingerprint: side.fingerprint, identityId: identityId(mediaIdentityFromFingerprint(side.fingerprint)), dimensions: MEDIA_VECTOR_DIM });
+    writeRegister({ baseDbPath: env2.base, expectedEpoch: 0, active: { ...entry(record.target), migrationId: planned2.id, since: 1 }, retained: [{ ...entry(record.source), role: "previous", strandedRows: 0, discardPending: false, discarding: false }] });
+    assert.equal(statusOf(env2).latest.can.plan, false, "the live store was built before the register moved");
+    // Reload in the middle of the recovery: the new store reads the register and the recovery then decides the record.
+    await env2.restart();
+    assert.equal(statusOf(env2).latest.can.plan, false, "an undecided record still blocks");
+    assert.equal((await env2.runtime.recover()).state, "completed");
+    assert.ok(await env2.row(env2.rows.ok1.id));
+    assert.equal(env2.space.builtEpoch(), 1);
+    assert.equal(statusOf(env2).latest.can.plan, true, "decided, and built with the committed epoch");
+  });
+
+  it("T-S2 (before `switching`): a crash while the record is ready_to_switch leaves the state and the old room; recovery has nothing to decide", async () => {
+    const env = await seeded();
+    const planned = await env.ready();
+    await env.restart();
+    assert.deepEqual(await env.runtime.recover(), { ok: true, recovered: false });
+    assert.equal((await env.runtime.status({ id: planned.id })).migration.state, "ready_to_switch");
+    assert.equal(readRegister({ baseDbPath: env.base }).present, false, "no register was written");
+    assert.ok(await env.row(env.rows.ok1.id), "the old room still answers");
+    assert.equal(statusOf(env).latest.can.switch, true);
+    // The switch is still possible afterwards.
+    assert.equal((await env.runtime.switch({ id: planned.id, token: await env.runToken(planned.id) })).ok, true);
+  });
+
+  it("T-S20: a crash between the write-ahead entry and the removal (id listed, row still there) refuses the switch with row_count; the retried delete completes and the switch then works", async () => {
+    const env = await seeded();
+    const planned = await env.ready();
+    // The crash: the id is on the list, the row was never removed.
+    recordDeletedSincePlan({ baseDbPath: env.base, ids: [env.rows.ok1.id] });
+    assert.deepEqual(readDeletedSincePlan({ baseDbPath: env.base, migrationId: planned.id }), [env.rows.ok1.id]);
+    const refused = await outcome(env.runtime.switch({ id: planned.id, token: await env.runToken(planned.id) }));
+    assert.equal(refused.ok, false);
+    assert.equal(refused.code, "validation_failed");
+    assert.equal(refused.reason, "row_count");
+    assert.equal(readRegister({ baseDbPath: env.base }).present, false, "nothing was switched");
+    assert.equal(env.gate.status().active, false);
+    assert.ok(await env.row(env.rows.ok1.id), "the row is still in the old room");
+    // The delete is repeated (housekeeping or the caller): it finds the row and removes it everywhere.
+    const again = await env.life.deleteMedia({ agentId: AGENT, ids: [env.rows.ok1.id], archiveDir: env.archive, workspaceDir: env.workspace });
+    assert.equal(again.ok, true, JSON.stringify(again));
+    assert.equal(again.results[0].state, "deleted");
+    const out = await env.runtime.switch({ id: planned.id, token: await env.runToken(planned.id) });
+    assert.equal(out.ok, true, JSON.stringify(out));
+    await env.restart();
+    assert.equal(await env.row(env.rows.ok1.id), null);
+    const dir = join(stateRoot(env), "generations", `generation-${planned.id}`, AGENT, "memories.lance");
+    const found = scanFilesForNeedles(walk(join(dir, "data")), [{ key: "id:x", bytes: Buffer.from(env.rows.ok1.id) }]);
+    assert.equal(found.size, 0, "no data file of the new generation holds it");
+    assert.ok(await env.row(env.rows.ok2.id));
+  });
+
+  it("T-S5: a catch-up that takes longer than the freeze limit (120 s) is catchup_timeout (retryable), the gate is released and the record stays ready_to_switch", async () => {
+    let jump = 0;
+    const env = await seeded({ monotonicNow: () => performance.now() + jump });
+    assert.equal((await import("../lib/media/reembed.js")).MEDIA_REEMBEDDING_DRIVER_LIMITS.freezeMaxMs, 120_000);
+    const planned = await env.ready();
+    for (let n = 40; n < 43; n += 1) await env.put(n);
+    // The clock moves past the limit while the catch-up pulls the three late rows in.
+    const real = env.provider.embedMedia;
+    env.provider.embedMedia = async (input) => { jump += 130_000; return real(input); };
+    jump += 130_000;
+    const out = await outcome(env.runtime.switch({ id: planned.id, token: await env.runToken(planned.id) }));
+    assert.equal(out.ok, false);
+    assert.equal(out.code, "catchup_timeout", JSON.stringify(out));
+    assert.equal(out.retryable, true);
+    assert.equal(env.gate.status().active, false);
+    assert.equal((await env.runtime.status({ id: planned.id })).migration.state, "ready_to_switch");
+    assert.equal(readRegister({ baseDbPath: env.base }).present, false);
+    env.provider.embedMedia = real;
+  });
+
+  it("T-S11: the run token of the plan triggers a switch (design 5.5) and works once", async () => {
+    const env = await seeded();
+    const planned = await env.ready();
+    const token = await env.runToken(planned.id);
+    assert.equal((await env.runtime.switch({ id: planned.id, token })).code, "reembed_switched");
+    assert.equal((await outcome(env.runtime.switch({ id: planned.id, token }))).ok, false, "a second use is refused");
+  });
+
   it("T-S21: a second switch before the restart is refused", async () => {
     const env = await seeded();
     const first = await env.ready();
@@ -236,6 +346,17 @@ describe("media switch", () => {
     assert.equal((await outcome(env.runtime.plan({ profile: "media-old" }))).code, "switch_pending_restart");
     assert.equal((await outcome(env.runtime.catchup({ id: first.id, token: "x" }))).code, "switch_pending_restart");
     assert.equal((await outcome(env.runtime.run({ id: first.id, token: "x" }))).code, "switch_pending_restart");
+  });
+
+  it("8.2: after the switch and the restart the active generation is the source of a plan: the profile it holds is same_space, the old one plans a counter migration", async () => {
+    const env = await seeded();
+    const planned = await env.ready();
+    assert.equal((await env.runtime.switch({ id: planned.id, token: await env.runToken(planned.id) })).ok, true);
+    await env.restart();
+    assert.equal((await outcome(env.runtime.plan({ profile: "media-new" }))).code, "same_space", "the new profile is the active one");
+    const back = await outcome(env.runtime.plan({ profile: "media-old" }));
+    assert.equal(back.ok, true, JSON.stringify(back));
+    assert.equal(back.sourceGeneration ?? `generation-${planned.id}`, `generation-${planned.id}`);
   });
 
   it("T-S22: a source without a movable row cannot be planned, and one that lost its last movable row after the plan is validation_failed (no_probe_rows)", async () => {

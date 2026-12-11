@@ -3722,11 +3722,20 @@ export function renderMediaCard(doc, ctx) {
     const ownId = reId ? { id: reId } : {};
     const planCounts = planRows ?? {};
     // Always: report (reads), status (reads), clean-up check (dry run) and clean-up.
+    // Age of a cancelled or failed target before a clean-up takes it (whole days, 0 to 3650); empty keeps the server default.
+    // Read at click time: typing patches the draft without a redraw.
+    const grace = () => {
+      const text = String(draft().re_graceDays ?? "").trim();
+      if (text === "") return { ok: true };
+      return /^\d{1,4}$/.test(text) && Number(text) <= 3650 ? { ok: true, value: Number(text) } : { ok: false };
+    };
+    const cleanupRequest = (days, extra = {}) => ({ operation: "reembed", action: "cleanup", ...(days.value !== undefined ? { graceDays: days.value } : {}), ...extra });
+    const graceNode = field("re_graceDays", "mediaReGraceDays", { type: "number" });
     const infoRow = row(
       button(t("mediaReembedBtn"), () => ask(t("mediaReembedBtn"), t("mediaReembedBody"), () => admin("reembed", { operation: "reembed" })), { key: "reembed" }),
       button(t("mediaReBtnStatus"), () => admin("reembed-status", { operation: "reembed", action: "status", ...ownId }), { key: "reembed-status" }),
-      button(t("mediaReBtnCleanup"), () => admin("reembed-cleanup", { operation: "reembed", action: "cleanup" }), { key: "reembed-cleanup" }),
-      button(t("mediaReBtnCleanupApply"), () => ask(t("mediaReCleanupTitle"), t("mediaReCleanupBody"), () => admin("reembed-cleanup-apply", { operation: "reembed", action: "cleanup", apply: true }), true), { danger: true, key: "reembed-cleanup-apply" }));
+      button(t("mediaReBtnCleanup"), () => { const days = grace(); return days.ok ? admin("reembed-cleanup", cleanupRequest(days)) : invalid("graceDays"); }, { key: "reembed-cleanup" }),
+      button(t("mediaReBtnCleanupApply"), () => { const days = grace(); return days.ok ? ask(t("mediaReCleanupTitle"), t("mediaReCleanupBody"), () => admin("reembed-cleanup-apply", cleanupRequest(days, { apply: true })), true) : invalid("graceDays"); }, { danger: true, key: "reembed-cleanup-apply" }));
 
     // Plan: the target is chosen from the profiles the status lists (code-shaped ids only).
     const planNode = reCan.plan === true ? el(doc, "div", { className: "pb-stack", "data-media-re-plan": "true" },
@@ -3756,7 +3765,7 @@ export function renderMediaCard(doc, ctx) {
     if (reCan.cancel === true && reId) runButtons.push(button(t("mediaReBtnCancel"),
       () => ask(t("mediaReCancelTitle"), t("mediaReCancelBody"), () => admin("reembed-cancel", { operation: "reembed", action: "cancel", id: reId }), true), { danger: true, key: "reembed-cancel" }));
     if (reCan.switch === true && reId) runButtons.push(button(t("mediaReBtnSwitch"), () => ask(t("mediaReSwitchTitle"),
-      [t("mediaReSwitchBody", { moving: num(planCounts.migratable), staying: num(staySum(planCounts)), delta: num(validation?.finalDeltaRows) }), validation && mediaCount(validation.probed) === 0 ? t("mediaReNoProbe") : ""].filter(Boolean).join("\n"),
+      [t("mediaReSwitchBody", { moving: num(planCounts.migratable), staying: num(staySum(planCounts)), list: stateParts(planCounts).join(", ") || t("mediaRe_none"), delta: num(validation?.finalDeltaRows) }), validation && mediaCount(validation.probed) === 0 ? t("mediaReNoProbe") : ""].filter(Boolean).join("\n"),
       () => admin("reembed-switch", { operation: "reembed", action: "switch", id: reId }, { tokenFor: "run" })), { primary: true, danger: false, key: "reembed-switch" }));
 
     // After the switch: the way back with loss (preview first, confirmed with a tick), the counter-migration without loss, discarding.
@@ -3797,6 +3806,7 @@ export function renderMediaCard(doc, ctx) {
       hint(t("mediaReHint")),
       rows.length ? el(doc, "dl", { className: "pb-dl", "data-media-reembed": "true" }, ...rows) : null,
       infoRow,
+      graceNode,
       planNode,
       runButtons.length ? row(...runButtons) : null,
       ...afterNodes);

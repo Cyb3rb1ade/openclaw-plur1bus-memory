@@ -969,3 +969,38 @@ test("start and discard-target dialogs name the target, the bytes that leave and
   action(failed.node, "reembed-discard-target").click();
   assert.match(failed.dialogs[0].body, /\(5,2 MB auf der Platte\)/);
 });
+
+test("clean-up: the age of a target (graceDays, 0 to 3650) goes into the check and the real run; a wrong value sends nothing and names the field", async () => {
+  const s = setup({ data: withReembed(reembedStatus()) });
+  assert.ok(field(s.node, "re_graceDays"), "the card offers the field");
+  type(s.node, "re_graceDays", "30");
+  action(s.node, "reembed-cleanup").click();
+  assert.deepEqual(s.calls[0].request, { operation: "reembed", action: "cleanup", graceDays: 30 });
+  action(s.node, "reembed-cleanup-apply").click();
+  await s.dialogs[0].onConfirm();
+  assert.deepEqual(s.calls[1].request, { operation: "reembed", action: "cleanup", graceDays: 30, apply: true });
+  type(s.node, "re_graceDays", "0");
+  action(s.node, "reembed-cleanup").click();
+  assert.deepEqual(s.calls[2].request, { operation: "reembed", action: "cleanup", graceDays: 0 }, "0 is a valid age");
+  everyRequestValid(s.calls);
+  for (const bad of ["3651", "-1", "1.5", "abc"]) {
+    const n = s.calls.length;
+    const dialogs = s.dialogs.length;
+    type(s.node, "re_graceDays", bad);
+    action(s.node, "reembed-cleanup").click();
+    action(s.node, "reembed-cleanup-apply").click();
+    assert.equal(s.calls.length, n, `${bad}: nothing sent`);
+    assert.equal(s.dialogs.length, dialogs, `${bad}: no dialog`);
+    assert.equal(s.state.mediaDraft.error, "graceDays");
+  }
+  assert.match(s.t("mediaInvalid_graceDays"), /0 bis 3650/);
+  assert.match(createTranslator("en").t("mediaInvalid_graceDays"), /0 to 3650/);
+});
+
+test("switch dialog: the rows that stay behind are listed per state, not only as a sum", () => {
+  const s = setup({ data: withReembed(reembedStatus({ state: "ready_to_switch", can: { switch: true } })) });
+  action(s.node, "reembed-switch").click();
+  const body = s.dialogs[0].body;
+  assert.match(body, /6 Zeilen bleiben zurück \(/);
+  for (const [name, count] of [["blob_missing", 2], ["no_decoder", 3], ["rejected", 1]]) assert.ok(body.includes(`${s.t(`mediaRe_state_${name}`)} ${count}`), `${name} ${count} is named`);
+});

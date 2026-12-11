@@ -30,7 +30,7 @@ export const LIMITS = { retryDelayMs: 0, batchRetries: 1, outageWaitMs: 40, outa
  * Build one environment. `env.space`, `env.runtime` and `env.life` are replaced by `env.restart()`.
  * @param {{answer?: Function, canary?: Function, driverLimits?: object, profiles?: object[]}} [options]
  */
-export async function buildEnv({ answer = () => ({ ok: true }), canary = null, driverLimits = {}, profiles = [OLD, NEW], currentProfile = OLD } = {}) {
+export async function buildEnv({ answer = () => ({ ok: true }), canary = null, driverLimits = {}, profiles = [OLD, NEW], currentProfile = OLD, monotonicNow = undefined } = {}) {
   const root = makeTempDir("media-switch-");
   const base = join(root, "base");
   const workspace = join(root, "ws");
@@ -69,7 +69,7 @@ export async function buildEnv({ answer = () => ({ ok: true }), canary = null, d
     const runtime = createMediaReembedRuntime({
       baseDbPath: base, getSpace: async () => space, maintenanceGate: watched,
       pauseWorker: async (agentId, fn) => { events.push(`pause:${agentId}`); try { return await fn(); } finally { events.push(`resume:${agentId}`); } },
-      currentProfile: () => currentProfile, profiles: () => profiles, createProvider: () => provider, driverLimits: { ...LIMITS, ...driverLimits },
+      currentProfile: () => currentProfile, profiles: () => profiles, createProvider: () => provider, driverLimits: { ...LIMITS, ...driverLimits }, ...(monotonicNow ? { monotonicNow } : {}),
       lifecycle: async () => life, workspaceDirOf: async () => { env.workspaceCalls += 1; return env.workspaceMissing || env.workspaceCalls === env.workspaceFailAt ? null : workspace; }, snapshots: () => env.snapshotLocation ?? null, archiveDir: () => archive,
       seal: (reason) => { sealed.push(reason); }, ...(canary ? { canary } : {}),
     });

@@ -12,6 +12,14 @@ import { listTargetGenerations, readRegister, writeRegister } from "../lib/media
 import { readReembedStatus } from "../lib/media/reembed-status.js";
 import { createSnapshot, listSnapshots } from "../lib/snapshot/store-snapshot.js";
 import { isMediaRowDeleted } from "../lib/media/queue.js";
+import { createMigrationStateStore } from "../lib/reembedding/state-store.js";
+import { readDeletedSincePlan } from "../lib/media/deleted-since-plan.js";
+import { createHash } from "node:crypto";
+import { embeddingFingerprintId } from "../lib/reembedding/fingerprint.js";
+import { identityId } from "../lib/providers/embedding-identity.js";
+import { mediaIdentityFromFingerprint } from "../lib/media/reembed.js";
+import { MEDIA_VECTOR_DIM } from "../engine/store/media-db.js";
+import { lstatSync } from "node:fs";
 
 const WEBP = Buffer.concat([Buffer.from("RIFF"), Buffer.from([0x10, 0, 0, 0]), Buffer.from("WEBPVP8 "), Buffer.from("webp-body")]);
 const auditLines = (env) => {
@@ -269,6 +277,128 @@ describe("media discard", () => {
     assert.equal(typeof out.snapshots.newestAgeMs, "number");
     assert.equal(JSON.stringify(await listSnapshots({ stateDir })), before, "no snapshot was changed");
     assert.ok(snapshot);
+  });
+
+  it("T-D1 (table): every state of the record answers a discard with its own code; only cancelled and failed targets are removed (rolled_back wants its token)", async () => {
+    const forced = async (path) => {
+      const env = await make();
+      await env.put(1);
+      await env.put(2);
+      const planned = await env.ready();
+      const store = createMigrationStateStore({ stateRoot: stateRoot(env) });
+      let state = "ready_to_switch";
+      for (const next of path) {
+        await store.transition(planned.id, state, next, { expectedRevision: store.get(planned.id).revision });
+        state = next;
+      }
+      return { env, planned };
+    };
+    const refusals = [
+      ["ready_to_switch", [], "discard_requires_cancel"],
+      ["running", ["running"], "discard_requires_cancel"],
+      ["validating", ["running", "validating"], "discard_requires_cancel"],
+    ];
+    for (const [label, path, code] of refusals) {
+      const { env, planned } = await forced(path);
+      const out = await outcome(env.runtime.discard({ id: planned.id }));
+      assert.equal(out.ok, false, label);
+      assert.equal(out.code, code, label);
+      assert.ok(existsSync(join(stateRoot(env), "generations", `generation-${planned.id}`)), `${label}: nothing was removed`);
+    }
+    // switching: the register is written, the record is not decided yet (a crash in between).
+    {
+      const { env, planned } = await forced(["switching"]);
+      const record = createMigrationStateStore({ stateRoot: stateRoot(env) }).get(planned.id);
+      const entry = (side) => ({ generation: side.generation, fingerprintId: embeddingFingerprintId(side.fingerprint), fingerprint: side.fingerprint, identityId: identityId(mediaIdentityFromFingerprint(side.fingerprint)), dimensions: MEDIA_VECTOR_DIM });
+      writeRegister({ baseDbPath: env.base, expectedEpoch: 0, active: { ...entry(record.target), migrationId: planned.id, since: 1 }, retained: [{ ...entry(record.source), role: "previous", strandedRows: 0, discardPending: false, discarding: false }] });
+      const out = await outcome(env.runtime.discard({ id: planned.id }));
+      assert.equal(out.code, "discard_blocked_switching");
+      assert.ok(existsSync(join(stateRoot(env), "generations", `generation-${planned.id}`)), "switching: nothing was removed");
+    }
+    // planned: the plan only (nothing ran yet).
+    const fresh = await make();
+    await fresh.put(1);
+    const plannedOnly = await fresh.plan();
+    assert.equal((await outcome(fresh.runtime.discard({ id: plannedOnly.id }))).code, "discard_requires_cancel");
+    // failed and cancelled end states are removed; the record stays.
+    for (const [label, path] of [["failed", ["running", "failed"]], ["cancelled", ["cancelled"]]]) {
+      const { env, planned } = await forced(path);
+      const out = await env.runtime.discard({ id: planned.id });
+      assert.equal(out.code, "reembed_discarded", label);
+      assert.equal(existsSync(join(stateRoot(env), "generations", `generation-${planned.id}`)), false, label);
+      assert.equal((await env.runtime.status({ id: planned.id })).migration.state, label);
+    }
+    // completed (the live generation) and rolled_back (held by the register as a rolled-back generation) are protected as targets.
+    const done = await switched();
+    assert.equal((await outcome(done.runtime.discard({ id: done.planned.id, scope: "target" }))).code, "discard_active_generation");
+    const back = await done.runtime.switchback({ id: done.planned.id, acknowledgeLostWrites: true });
+    assert.equal(back.ok, true, JSON.stringify(back));
+    await done.restart();
+    assert.equal((await done.runtime.status({ id: done.planned.id })).migration.state, "rolled_back");
+    // A rolled-back record only goes through the rolled-back discard, which wants its own token.
+    assert.equal((await outcome(done.runtime.discard({ id: done.planned.id }))).code, "invalid_token");
+    assert.equal((await outcome(done.runtime.discard({ id: done.planned.id, scope: "target" }))).code, "invalid_token");
+    assert.ok(existsSync(join(stateRoot(done), "generations", `generation-${done.planned.id}`)));
+  });
+
+  it("T-D12: the generations directory of the text space is not touched by a media discard or a cleanup", async () => {
+    const env = await make();
+    await env.put(1);
+    await env.put(2);
+    const textGen = join(env.base, "generations", "gen-text-1", AGENT, "memories.lance", "data");
+    mkdirSync(textGen, { recursive: true });
+    writeFileSync(join(textGen, "a.lance"), "text space rows");
+    writeFileSync(join(env.base, "generations", "gen-text-1", "generation.json"), "{}");
+    const textState = join(env.base, "_reembedding", "generations", "gen-text-2");
+    mkdirSync(textState, { recursive: true });
+    writeFileSync(join(textState, "b.lance"), "more text space rows");
+    const fingerprint = (dir) => {
+      const acc = [];
+      const visit = (path) => {
+        for (const name of readdirSync(path).sort()) {
+          const full = join(path, name);
+          if (lstatSync(full).isDirectory()) visit(full);
+          else acc.push(`${full}:${createHash("sha256").update(readFileSync(full)).digest("hex")}`);
+        }
+      };
+      visit(dir);
+      return acc;
+    };
+    const before = [fingerprint(join(env.base, "generations")), fingerprint(join(env.base, "_reembedding"))];
+    const planned = await env.ready();
+    await env.runtime.cancel({ id: planned.id });
+    assert.equal((await env.runtime.discard({ id: planned.id })).code, "reembed_discarded");
+    const second = await env.ready();
+    await env.runtime.cancel({ id: second.id });
+    assert.equal((await env.runtime.cleanup({ graceDays: 0, apply: true })).removed, 1);
+    assert.deepEqual([fingerprint(join(env.base, "generations")), fingerprint(join(env.base, "_reembedding"))], before);
+  });
+
+  it("T-D13: housekeeping (runCleanup) during the copy run and a hard delete neither removes a live blob nor loses the write-ahead entry", async () => {
+    const env = await make();
+    const rows = [await env.put(1), await env.put(2), await env.put(3)];
+    const planned = await env.plan();
+    const started = await env.runtime.run({ id: planned.id, token: planned.token });
+    assert.equal(started.ok, true, JSON.stringify(started));
+    const keep = { agentId: AGENT, archiveDir: env.archive, workspaceDir: env.workspace };
+    const [clean, del, clean2] = await Promise.all([
+      env.life.runCleanup(keep),
+      env.life.deleteMedia({ ...keep, ids: [rows[0].id] }),
+      env.life.runCleanup(keep),
+    ]);
+    assert.equal(clean.ok, true, JSON.stringify(clean));
+    assert.equal(clean2.ok, true, JSON.stringify(clean2));
+    assert.equal(del.ok, true, JSON.stringify(del));
+    await env.runtime.whenIdle();
+    assert.deepEqual(readDeletedSincePlan({ baseDbPath: env.base, migrationId: planned.id }), [rows[0].id], "the write-ahead list holds the id");
+    assert.equal((await env.runtime.status({ id: planned.id })).migration.state, "ready_to_switch");
+    for (const row of rows.slice(1)) assert.ok(existsSync(join(env.space.blobsFor(AGENT).agentRoot, row.blobPath)), "housekeeping left the blob of a live row");
+    const out = await env.runtime.switch({ id: planned.id, token: await env.runToken(planned.id) });
+    assert.equal(out.ok, true, JSON.stringify(out));
+    await env.restart();
+    assert.equal(await env.row(rows[0].id), null, "the deleted row is not in the new generation");
+    assert.ok(await env.row(rows[1].id));
+    assert.ok(await env.row(rows[2].id));
   });
 
   it("T-D3b: after a discard the status shows no pending restart and a new plan is possible", async () => {

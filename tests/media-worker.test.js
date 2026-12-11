@@ -780,6 +780,52 @@ describe("media worker registration", () => {
     }
   });
 
+  it("T-S18 gateway start: the recovery of an undecided switch runs before the first worker job; a failure is logged as recovery_failed and the worker still starts; without the flag nothing runs", async () => {
+    const waitFor = async (check) => { for (let i = 0; i < 200 && !check(); i += 1) await new Promise((r) => setTimeout(r, 5)); assert.ok(check(), "condition reached"); };
+    const timerOptions = { setTimer: () => ({ unref() {} }), clearTimer() {} };
+    const cfg = { mediaSpace: { enabled: true }, localInference: { embeddingProfiles: [mediaProfile] } };
+    // Order: recovery first, then the worker is bound and started.
+    const root = makeTempDir("media-worker-recover-");
+    const events = [];
+    const handle = { bindWorker: (w) => events.push(w ? "bind" : "unbind"), space: async () => null, lifecycle: async () => null, assertWritable() {} };
+    const { api, handlers } = fakeApi();
+    const reg = registerMediaWorker({ api, cfg, host: { stateDir: root }, stateRoot: root, mediaSpaceHandle: handle, bridge: createMediaWorkerBridge(), workerOptions: timerOptions });
+    reg.setRecover(async () => { events.push("recover-start"); await new Promise((r) => setTimeout(r, 30)); events.push("recover-end"); });
+    reg.registerLifecycle();
+    try {
+      handlers.get("gateway_start")();
+      await waitFor(() => events.includes("bind"));
+      assert.deepEqual(events.slice(0, 3), ["recover-start", "recover-end", "bind"]);
+      await globalThis[OWNER].worker.stop();
+      delete globalThis[OWNER];
+      // A failing recovery is logged with its code and does not keep the worker from starting.
+      const warnings = [];
+      const failEvents = [];
+      const failHandle = { bindWorker: (w) => failEvents.push(w ? "bind" : "unbind"), space: async () => null, lifecycle: async () => null, assertWritable() {} };
+      const second = fakeApi();
+      const failing = registerMediaWorker({
+        api: second.api, cfg, host: { stateDir: root }, stateRoot: root, mediaSpaceHandle: failHandle, bridge: createMediaWorkerBridge(),
+        logger: { warn: (m) => warnings.push(m) }, workerOptions: timerOptions,
+      });
+      failing.setRecover(async () => { throw Object.assign(new Error("boom"), { code: "media_register_unresolved" }); });
+      failing.registerLifecycle();
+      second.handlers.get("gateway_start")();
+      await waitFor(() => failEvents.includes("bind"));
+      assert.ok(warnings.some((m) => m === "plur1bus media worker: recovery_failed media_register_unresolved"), warnings.join("|"));
+      await globalThis[OWNER].worker.stop();
+      delete globalThis[OWNER];
+    } finally {
+      await globalThis[OWNER]?.worker.stop();
+      delete globalThis[OWNER];
+    }
+    // Without `enabled: true` there is no registration, so nothing is hooked and no recovery can run.
+    const off = fakeApi();
+    const dormant = registerMediaWorker({ api: off.api, cfg: { mediaSpace: { enabled: false } }, host: { stateDir: root }, stateRoot: root, mediaSpaceHandle: handle, bridge: createMediaWorkerBridge() });
+    assert.equal(dormant, null);
+    assert.equal(off.handlers.size, 0);
+    assert.equal(globalThis[OWNER], undefined);
+  });
+
   it("without a media profile the store stays closed and a warning is logged", async () => {
     const root = makeTempDir("media-worker-noprofile-");
     const warnings = [];
