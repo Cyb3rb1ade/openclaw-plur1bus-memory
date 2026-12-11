@@ -7,7 +7,10 @@
  * Dateien landen unter `data/media/files/`, aufgeloeste Eintraege in `data/media/resolved.json`, geprueft in `data/media/lock.json`.
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { keywordQuery } from "./media-metrics.mjs";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 
@@ -16,12 +19,16 @@ export const LICENSE_ALLOW = Object.freeze(["CC0-1.0", "CC-BY-4.0", "CC-BY-3.0",
 /** Quellen, die nie verwendet werden (Spec 13.2). */
 export const SOURCE_DENY = Object.freeze(["common_voice", "commonvoice", "voxpopuli", "mozilla-foundation"]);
 /** Hosts, von denen das Werkzeug laedt. */
-export const HOST_ALLOW = Object.freeze(["commons.wikimedia.org", "upload.wikimedia.org", "huggingface.co", "datasets-server.huggingface.co", "cdn-lfs.huggingface.co", "cdn-lfs-us-1.huggingface.co"]);
+export const HOST_ALLOW = Object.freeze(["commons.wikimedia.org", "upload.wikimedia.org", "huggingface.co", "datasets-server.huggingface.co", "cdn-lfs.huggingface.co", "cdn-lfs-us-1.huggingface.co", "us.aws.cdn.hf.co"]);
 export const MODALITIES = Object.freeze(["image", "audio", "text", "video"]);
 /** Gruppen mit besonderer Auswertung. */
 export const GROUPS = Object.freeze(["landmark", "telegram-voice", "phone-photo", "word", "fleurs", "general"]);
 
 const HEX64 = /^[0-9a-f]{64}$/;
+/** FLEURS-Archive je Split (Dateien `data/<config>/audio/<split>.tar.gz`, Metadaten `<split>.tsv`). */
+const ARCHIVE_SPLITS = Object.freeze(["dev", "test", "train"]);
+const ARCHIVE_MEMBER = /^(?:[A-Za-z0-9_-]+\/)?[A-Za-z0-9_.-]+\.wav$/;
+const normalizeSentence = (text) => String(text ?? "").toLowerCase().replace(/\s+/g, " ").trim();
 
 /**
  * Lizenzname auf die Schreibweise der Allow-Liste bringen ("CC BY-SA 3.0" wird "CC-BY-SA-3.0").
@@ -94,6 +101,13 @@ export function validateManifest(manifest) {
     if (!Number.isInteger(col?.count) || col.count < 1 || col.count > 2000) problems.push(`${where}: count 1..2000`);
     if (JSON.stringify(col ?? "").toLowerCase().match(new RegExp(SOURCE_DENY.join("|")))) problems.push(`${where}: verbotene Quelle`);
     if (col?.kind === "fleurs" && !(col.dataset === "google/fleurs" && col.config === "de_de")) problems.push(`${where}: FLEURS nur google/fleurs de_de`);
+    if (col?.kind === "fleurs" && col.source !== undefined && !["rows", "archive"].includes(col.source)) problems.push(`${where}: source rows oder archive`);
+    if (col?.kind === "fleurs" && col.source === "archive") {
+      if (!ARCHIVE_SPLITS.includes(col.split)) problems.push(`${where}: split fuer Archiv ${ARCHIVE_SPLITS.join(", ")}`);
+      if (col.excludeSplits !== undefined && !(Array.isArray(col.excludeSplits) && col.excludeSplits.every((x) => ARCHIVE_SPLITS.includes(x)))) problems.push(`${where}: excludeSplits ungueltig`);
+      if (col.archiveSha256 !== undefined && !HEX64.test(col.archiveSha256)) problems.push(`${where}: archiveSha256 ungueltig`);
+      if (col.archiveMaxBytes !== undefined && !(Number.isInteger(col.archiveMaxBytes) && col.archiveMaxBytes >= 1 && col.archiveMaxBytes <= 2 * 1024 ** 3)) problems.push(`${where}: archiveMaxBytes 1..2 GiB`);
+    }
     if (col?.properNames !== undefined && !(Array.isArray(col.properNames) && col.properNames.every((n) => typeof n === "string"))) problems.push(`${where}: properNames ungueltig`);
     if (col?.properNames !== undefined && !(Array.isArray(col.properNames) && col.properNames.every((n) => typeof n === "string"))) problems.push(`${where}: properNames ungueltig`);
     if (col?.kind === "commons-category" && !/^Category:/.test(col.category ?? "")) problems.push(`${where}: category muss mit Category: beginnen`);
@@ -275,6 +289,58 @@ function titleKey(raw) {
   return t.replace(/^.*\/wiki\//, "").replace(/^File:/i, "").replace(/_/g, " ").trim().toLowerCase();
 }
 
+/** Zugelassene Adresse pruefen (https, Host aus HOST_ALLOW); Fehlertext nennt nur den Host. */
+function assertAllowedUrl(value) {
+  const url = new URL(value);
+  if (url.protocol !== "https:") throw new Error("nur https");
+  if (!HOST_ALLOW.includes(url.hostname)) throw new Error(`Host ${url.hostname} nicht zugelassen`);
+}
+
+/** GET mit Weiterleitungen, die einzeln gegen HOST_ALLOW geprueft werden, und Wartezeit bei 429/503. */
+async function fetchChecked(fetchImpl, url, headers, { sleep, retries = 4, maxHops = 5, maxWaitSeconds = 300 } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    let current = url;
+    let res;
+    for (let hop = 0; ; hop++) {
+      assertAllowedUrl(current);
+      res = await fetchImpl(current, { headers, redirect: "manual" });
+      const location = res.status >= 300 && res.status < 400 ? res.headers?.get?.("location") : null;
+      if (!location) break;
+      if (hop >= maxHops) throw new Error("zu viele Weiterleitungen");
+      current = new URL(location, current).href;
+    }
+    if ((res.status === 429 || res.status === 503) && attempt < retries) {
+      const retryAfter = Number(res.headers?.get?.("retry-after") ?? 0);
+      if (retryAfter > maxWaitSeconds) throw Object.assign(new Error(`HTTP ${res.status} (Retry-After ${retryAfter} s)`), { throttled: true });
+      await sleep(Math.min(maxWaitSeconds * 1000, Math.max(5000 * 2 ** attempt, 1000 * retryAfter)));
+      continue;
+    }
+    if (res.status === 429 || res.status === 503) throw Object.assign(new Error(`HTTP ${res.status}`), { throttled: true });
+    if (!res.ok) throw new Error(`HTTP ${res.status} von ${new URL(current).hostname}`);
+    return res;
+  }
+}
+
+async function getText(fetchImpl, url, headers, { sleep, pauseMs = 0 }) {
+  if (pauseMs > 0) await sleep(pauseMs);
+  const res = await fetchChecked(fetchImpl, url, headers, { sleep });
+  const text = await res.text();
+  if (text.length > 8 * 1024 * 1024) throw new Error("TSV zu gross");
+  return text;
+}
+
+/** FLEURS-TSV (id, Datei, Rohtext, Text, Phoneme, Laenge, Geschlecht) lesen; andere Formen sind ein Fehler. */
+function parseFleursTsv(text, split) {
+  const rows = [];
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    const c = line.replace(/\r$/, "").split("\t");
+    if (c.length < 4 || !/^\d+$/.test(c[0]) || !/^[A-Za-z0-9_-]+\.wav$/.test(c[1]) || !c[3].trim()) throw new Error(`FLEURS-TSV ${split}: unerwartete Zeilenform.`);
+    rows.push({ id: c[0], file: c[1], raw: c[2], transcription: c[3] });
+  }
+  return rows;
+}
+
 async function getJson(fetchImpl, url, headers, { sleep, retries = 4 } = {}) {
   for (let attempt = 0; ; attempt++) {
     const res = await fetchImpl(url, { headers });
@@ -307,11 +373,32 @@ export async function resolveCollections(manifest, { fetch: fetchImpl, userAgent
   const skipped = {};
   const distractorCols = new Set(manifest.distractorCollections ?? []);
   const usedQueries = new Set();
+  const fleursSeen = new Set();
   const known = new Set((manifest.items ?? []).flatMap((i) => [i.source?.pageUrl, i.source?.url].filter(Boolean).map(titleKey)));
   const get = async (url) => { if (pauseMs > 0) await sleep(pauseMs); return getJson(fetchImpl, url, headers, { sleep }); };
   for (const col of manifest.collections ?? []) {
     skipped[col.id] = 0;
-    if (col.kind === "fleurs") {
+    if (col.kind === "fleurs" && col.source === "archive") {
+      const base = `https://huggingface.co/datasets/${col.dataset}/resolve/main/data/${col.config}`;
+      const readTsv = async (split) => parseFleursTsv(await getText(fetchImpl, `${base}/${split}.tsv`, headers, { sleep, pauseMs }), split);
+      const excluded = new Set(fleursSeen);
+      for (const split of col.excludeSplits ?? []) for (const r of await readTsv(split)) excluded.add(normalizeSentence(r.transcription));
+      const mine = new Set();
+      let count = 0;
+      for (const r of await readTsv(col.split)) {
+        const key = normalizeSentence(r.transcription);
+        if (excluded.has(key) || mine.has(key)) { skipped[col.id]++; continue; }
+        if (count >= col.count) continue;
+        mine.add(key);
+        count++;
+        items.push({
+          id: `${col.id}-${r.id}`, modality: "audio", group: col.group ?? "fleurs", license: col.license, author: col.attribution ?? "Google FLEURS",
+          source: { kind: "archive", url: `${base}/audio/${col.split}.tar.gz`, member: `${col.split}/${r.file}`, collection: col.id, ...(col.archiveSha256 ? { archiveSha256: col.archiveSha256 } : {}), ...(col.archiveMaxBytes ? { archiveMaxBytes: col.archiveMaxBytes } : {}) },
+          sha256: null, gold: { transcript: r.transcription, rawTranscript: r.raw },
+        });
+      }
+      for (const k of mine) fleursSeen.add(k);
+    } else if (col.kind === "fleurs") {
       let offset = col.offset ?? 0;
       const seen = new Set();
       let mine = 0;
@@ -328,6 +415,7 @@ export async function resolveCollections(manifest, { fetch: fetchImpl, userAgent
           seen.add(row.id); seen.add(row.transcription);
           if (mine >= col.count) break;
           mine++;
+          fleursSeen.add(normalizeSentence(row.transcription));
           items.push({
             id: `${col.id}-${row.id}`, modality: "audio", group: col.group ?? "fleurs", license: col.license, author: col.attribution ?? "Google FLEURS",
             source: { kind: "url", url: src, collection: col.id }, sha256: null,
@@ -442,10 +530,12 @@ function atomicWrite(path, text) {
  * @param {{dataDir: string, fetch: typeof fetch, concurrency?: number, maxBytes?: number, userAgent?: string, log?: (line: string) => void}} deps
  * @returns {Promise<{downloaded: number, reused: number, failed: Array<{id: string, error: string}>, lock: Record<string, {sha256: string, bytes: number, file: string}>}>}
  */
-export async function downloadCorpus(items, { dataDir, fetch: fetchImpl, concurrency = 3, maxBytes = 64 * 1024 * 1024, userAgent = "plur1bus-media-bench/1.0 (benchmark corpus)", log = () => {}, pauseMs = 0, retries = 5, maxWaitSeconds = 300, maxThrottled = 2, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+export async function downloadCorpus(items, { dataDir, fetch: fetchImpl, concurrency = 3, maxBytes = 64 * 1024 * 1024, userAgent = "plur1bus-media-bench/1.0 (benchmark corpus)", log = () => {}, pauseMs = 0, retries = 5, maxWaitSeconds = 300, maxThrottled = 2, maxArchiveBytes = 1024 ** 3, keepArchive = false, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
   const lockPath = join(dataDir, "lock.json");
   const lock = existsSync(lockPath) ? JSON.parse(readFileSync(lockPath, "utf8")) : {};
   const out = { downloaded: 0, reused: 0, failed: [], lock };
+  const all = items;
+  items = all.filter((i) => i.source?.kind !== "archive");
   let next = 0;
   async function one(item) {
     const known = lock[item.id];
@@ -480,6 +570,7 @@ export async function downloadCorpus(items, { dataDir, fetch: fetchImpl, concurr
     log(`geladen ${item.id}`);
     if (pauseMs > 0) await sleep(pauseMs);
   }
+  await downloadArchives(all.filter((i) => i.source?.kind === "archive"), { dataDir, fetch: fetchImpl, userAgent, lock, lockPath, out, log, retries, maxWaitSeconds, maxArchiveBytes, keepArchive, sleep });
   let throttledRun = 0;
   async function worker() {
     while (next < items.length && throttledRun < maxThrottled) {
@@ -498,6 +589,105 @@ export async function downloadCorpus(items, { dataDir, fetch: fetchImpl, concurr
   out.stoppedEarly = throttledRun >= maxThrottled;
   out.notAttempted = Math.max(0, items.length - next);
   return out;
+}
+
+/** tar mit fester Argumentliste, ohne Shell; ein Exit-Code != 0 wird gemeldet, aber nicht geraten. */
+function runTar(args, cwd) {
+  return new Promise((done) => {
+    const child = spawn("tar", args, { cwd, stdio: ["ignore", "ignore", "pipe"], shell: false, env: { PATH: process.env.PATH ?? "", LC_ALL: "C" } });
+    let err = "";
+    child.stderr.on("data", (d) => { if (err.length < 2000) err += d; });
+    child.on("error", (e) => done({ code: -1, err: String(e.message) }));
+    child.on("close", (code) => done({ code, err }));
+  });
+}
+
+async function downloadArchives(archiveItems, { dataDir, fetch: fetchImpl, userAgent, lock, lockPath, out, log, retries, maxWaitSeconds, maxArchiveBytes, keepArchive, sleep }) {
+  const groups = new Map();
+  for (const item of archiveItems) {
+    const known = lock[item.id];
+    if (known && existsSync(resolveBelow(dataDir, known.file))) { out.reused++; continue; }
+    const key = `${item.source.collection}\n${item.source.url}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(item);
+  }
+  for (const group of groups.values()) {
+    const first = group[0].source;
+    const col = String(first.collection ?? "archive");
+    const failAll = (error) => { for (const i of group) out.failed.push({ id: i.id, error: String(error?.message ?? error).slice(0, 200) }); };
+    if (!/^[a-z0-9][a-z0-9._-]{0,80}$/.test(col)) { failAll("Sammlungs-Id ungueltig"); continue; }
+    const bad = group.filter((i) => !(typeof i.source.member === "string" && ARCHIVE_MEMBER.test(i.source.member) && !i.source.member.split("/").includes("..")));
+    for (const i of bad) out.failed.push({ id: i.id, error: "Archiv-Mitglied ungueltig" });
+    const wanted = group.filter((i) => !bad.includes(i));
+    if (!wanted.length) continue;
+    const maxBytes = first.archiveMaxBytes ?? maxArchiveBytes;
+    const archiveDir = resolveBelow(dataDir, "archives");
+    const archivePath = resolveBelow(dataDir, "archives", `${col}.tar.gz`);
+    const tmpPath = `${archivePath}.tmp-${process.pid}`;
+    const extractDir = resolveBelow(dataDir, "archives", `${col}.extract`);
+    try {
+      mkdirSync(archiveDir, { recursive: true });
+      const res = await fetchChecked(fetchImpl, first.url, { "user-agent": userAgent }, { sleep, retries, maxWaitSeconds });
+      const declared = Number(res.headers?.get?.("content-length") ?? 0);
+      if (declared > maxBytes) throw new Error(`Groesse ${declared} ueber Obergrenze ${maxBytes}`);
+      const hash = createHash("sha256");
+      let bytes = 0;
+      const body = res.body ? Readable.fromWeb(res.body) : Readable.from([Buffer.from(await res.arrayBuffer())]);
+      await pipeline(body, async function* count(src) {
+        for await (const chunk of src) {
+          bytes += chunk.length;
+          if (bytes > maxBytes) throw new Error(`Groesse ueber Obergrenze ${maxBytes}`);
+          hash.update(chunk);
+          yield chunk;
+        }
+      }, createWriteStream(tmpPath));
+      const sha256 = hash.digest("hex");
+      if (bytes === 0) throw new Error("Archiv leer");
+      if (first.archiveSha256 && first.archiveSha256 !== sha256) throw new Error("sha256 des Archivs weicht vom Manifest ab");
+      renameSync(tmpPath, archivePath);
+      lock[`archive:${col}`] = { sha256, bytes, file: null };
+      log(`Archiv ${col}: ${bytes} Bytes, sha256 ${sha256.slice(0, 12)}`);
+      rmSync(extractDir, { recursive: true, force: true });
+      mkdirSync(extractDir, { recursive: true });
+      const listFile = resolveBelow(dataDir, "archives", `${col}.list`);
+      writeFileSync(listFile, `${[...new Set(wanted.map((i) => i.source.member))].join("\n")}\n`);
+      const tar = await runTar(["-xzf", archivePath, "-C", extractDir, "--no-same-owner", "--no-same-permissions", "-T", listFile], dataDir);
+      rmSync(listFile, { force: true });
+      let ok = 0;
+      for (const item of wanted) {
+        try {
+          const path = resolveBelow(extractDir, item.source.member);
+          const st = lstatSafe(path);
+          if (!st) throw new Error("Mitglied fehlt im Archiv");
+          if (!st.isFile()) throw new Error("Mitglied ist keine regulaere Datei");
+          const data = readFileSync(path);
+          if (data.length === 0 || data.length > 64 * 1024 * 1024) throw new Error(`Groesse ${data.length} ausserhalb 1..64 MiB`);
+          if (sniffType(data)?.format !== "wav") throw new Error("Mitglied ist keine WAV-Datei");
+          const sha = createHash("sha256").update(data).digest("hex");
+          const file = join("files", `${item.id}.wav`);
+          atomicWrite(resolveBelow(dataDir, file), data);
+          lock[item.id] = { sha256: sha, bytes: data.length, file };
+          out.downloaded++;
+          ok++;
+        } catch (error) {
+          out.failed.push({ id: item.id, error: String(error?.message ?? error).slice(0, 200) });
+        }
+      }
+      atomicWrite(lockPath, `${JSON.stringify(lock, null, 2)}\n`);
+      if (tar.code !== 0 && ok === 0) out.failed.push({ id: `archive:${col}`, error: `tar Exit ${tar.code}: ${tar.err.slice(0, 120)}` });
+      log(`Archiv ${col}: ${ok} von ${wanted.length} Dateien entpackt`);
+    } catch (error) {
+      failAll(error);
+    } finally {
+      rmSync(tmpPath, { force: true });
+      rmSync(extractDir, { recursive: true, force: true });
+      if (!keepArchive) rmSync(archivePath, { force: true });
+    }
+  }
+}
+
+function lstatSafe(path) {
+  try { return lstatSync(path); } catch { return null; }
 }
 
 /**

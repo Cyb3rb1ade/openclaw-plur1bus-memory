@@ -9,7 +9,7 @@
     "Bild-Gold: nur Beschreibungen, die die Heuristik sicher als Deutsch erkennt (goldLanguage de); unklare und fremdsprachige Dateien werden needs-curation (Bild zaehlt, Gold fehlt). Gleiche Anfrage bei zwei Dateien bleibt nur bei der ersten. Die Beschreibungen sind oft Orts- und Metadatentext, keine natuerliche Chat-Frage; kuratierte gold.queries (je Bild hoechstens 3, nach Sichtung) fehlen noch und sind der Weg zu 600 Anfragen.",
     "Gold ist die Id des Einzelmediums: keine Sammlungs-Anfragen ('ein Kuchen') verwenden, sie waeren fuer jedes Mitglied richtig.",
     "excludeTitles schliesst Titel mit Personen als Hauptmotiv aus; die Liste ist aus den Titeln, nicht aus Sichtung der Bilder entstanden. Vor --yes-download die Titel- und Gold-Liste durchsehen.",
-    "FLEURS: der Zeilen-Dienst liefert nur split validation (test/train: Scan-Limit 422); validation hat 363 Zeilen, davon nur 147 verschiedene Saetze (weitere Sprecher werden verworfen). Audio-Ziel 300 ist so nicht erreichbar.",
+  "FLEURS: der Zeilen-Dienst liefert nur split validation (dev, 363 Zeilen, 147 verschiedene Saetze; test/train: Scan-Limit 422). Die Sammlung fleurs-de-test (source archive) laedt audio/test.tar.gz (569 MB, sha256 gepinnt) plus test.tsv und dev.tsv, entpackt nur die benoetigten WAV-Dateien und nimmt je Satz eine Aufnahme, ohne die 147 Saetze von dev (347 verschiedene Saetze im Test-Split). Audio gesamt: 147 + 160 = 307 verschiedene Saetze.",
     "Lingua Libre deu: sieben Startpraefixe (startPrefix), damit nicht nur Wortbausteine mit Bindestrich kommen; Gold ist nur ein Wort aus Buchstaben (isPlainWord). Dasselbe Wort mehrerer Sprecher bekommt nur einmal Gold.",
     "Ablenker: Tulpen, Loewenzahn (Bilder) und Lingua Libre spa/fra (Audio), ohne Gold. Regenschirme, Brezeln und Fahrraeder wurden wegen Personen nicht aufgenommen.",
     "noiseCorpus.path ist nur benannt: es gibt noch keinen Leser und keinen fetch-Schritt, die Datei unter data/media/noise/ (gitignored) existiert nicht; validate meldet das. Vorschlag fuer die Quelle: deutsche Wikipedia (wikimedia/wikipedia 20231101.de, CC-BY-SA-3.0), noch nicht abgefragt.",
@@ -90,7 +90,25 @@
       "split": "validation",
       "modality": "audio",
       "group": "fleurs",
-      "count": 300,
+      "count": 147,
+      "license": "CC-BY-4.0",
+      "attribution": "Google FLEURS (CC BY 4.0)"
+    },
+    {
+      "id": "fleurs-de-test",
+      "kind": "fleurs",
+      "source": "archive",
+      "dataset": "google/fleurs",
+      "config": "de_de",
+      "split": "test",
+      "excludeSplits": [
+        "dev"
+      ],
+      "archiveSha256": "e86b42dfcdef749926cd92135045f87c25966c09e50d01c401adb04ee7d8628f",
+      "archiveMaxBytes": 600000000,
+      "modality": "audio",
+      "group": "fleurs",
+      "count": 160,
       "license": "CC-BY-4.0",
       "attribution": "Google FLEURS (CC BY 4.0)"
     },

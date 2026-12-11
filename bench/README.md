@@ -361,8 +361,10 @@ Gold). Frei lizenziert sind FLEURS `de_de` (CC BY 4.0) und Commons-Dateien
 mit zugelassener Lizenz; Common Voice und VoxPopuli lehnt die Prüfung ab. Die
 Antwortformen von Hugging Face (Zeilen-Dienst) und Commons (MediaWiki-API)
 wurden am 11.12.2026 gegen die Live-Dienste aufgelöst (nur Metadaten); bei
-Abweichung bricht `fetch` mit einer klaren Meldung ab. FLEURS liefert nur den
-Split `validation` (147 verschiedene Sätze), Commons-Sammlungen kennen
+Abweichung bricht `fetch` mit einer klaren Meldung ab. Der FLEURS-Zeilen-Dienst liefert nur den
+Split `validation` (147 verschiedene Sätze); `test` kommt über die Sammlung
+`fleurs-de-test` (`source: "archive"`, Archiv 569 MB, sha256 gepinnt, 160 weitere
+Sätze, Summe 307; Details in `docs/media-space.md`). Commons-Sammlungen kennen
 `startPrefix`, `mimes`, `goldLanguage` und `excludeTitles`. Das Rauschkorpus
 (`noiseCorpus.path`) ist nur benannt, es hat noch keinen Leser; Gold-Anfragen
 aus Beschreibungen sind Ortstext, natürliche Chat-Fragen brauchen kuratierte
