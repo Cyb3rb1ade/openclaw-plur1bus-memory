@@ -50,9 +50,16 @@ test("with a block: states and counters, no contents, no host, no path", async (
     assert.match(card, /Shadow/);
     assert.match(card, /7 \/ 2 \/ 1/);
     assert.match(card, /<th scope="row">main<\/th><td>4<\/td><td>2<\/td>/);
-    assert.match(card, /Canary geprüft/);
+    assert.match(card, /Bild: gespeichert/);
+    // Same words as the app card.
+    assert.match(card, /<th scope="row">Aufnahme<\/th>/);
+    assert.match(card, /<th scope="row">ffmpeg<\/th>/);
+    assert.match(card, /Blob fehlt/);
+    assert.match(card, /Egress Embedding/);
+    assert.match(card, /Medien unbegrenzt; Archiv 30 Tage/);
     assert.match(card, /nicht bestätigt/);
-    assert.match(card, /<code>maxFileBytes<\/code>/);
+    assert.match(card, /Fehlende Betriebsgrenzen<\/th><td>Dateigröße, /);
+    assert.doesNotMatch(card, /maxFileBytes/);
     assert.match(card, /openclaw plur1bus media/);
     assert.doesNotMatch(card, /<form|<button|\/root|gpu\.example/);
     assert.ok(html.indexOf('id="media-space"') > html.indexOf('id="local-instance"') || !html.includes('id="local-instance"'));

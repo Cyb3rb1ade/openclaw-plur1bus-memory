@@ -660,10 +660,10 @@ export function mountPlur1busApp(container, initialContext = {}) {
       const res = await host.request(method, request);
       state.busyKeys.delete(busyKey);
       const code = typeof res?.code === "string" ? res.code : "failed";
-      const vars = { code, list: Array.isArray(res?.missing) ? res.missing.join(", ") : "", n: Number.isFinite(res?.affected) ? res.affected : 0 };
+      const vars = { code, list: Array.isArray(res?.missing) ? res.missing.filter((name) => typeof name === "string").map((name) => { const label = t(`mediaLimShort_${name}`); return label !== `mediaLimShort_${name}` ? label : name; }).join(", ") : "", n: Number.isFinite(res?.affected) ? res.affected : 0 };
       const known = t(`mediaCode_${code}`, vars);
       const message = known !== `mediaCode_${code}` ? known : t(res?.ok === true ? "mediaDone" : "mediaRefused", vars);
-      const summary = mediaResultSummary(res);
+      const summary = mediaResultSummary(res, t);
       state.mediaLast = { ok: res?.ok === true, code, text: summary ? `${message} (${summary})` : message, details: mediaResultDetails(res, t, lang) };
       pushToast(message, res?.ok === true ? "is-ok" : "is-warn");
       await loadMedia();

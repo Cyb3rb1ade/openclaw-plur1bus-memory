@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createTranslator } from "../dist/control-ui/jev-key/i18n.js";
-import { mediaFfmpegPath, mediaLimitsPayload, mediaPositiveInt, mediaResultDetails, mediaResultSummary, renderMediaCard } from "../dist/control-ui/jev-key/views.js";
+import { mediaFfmpegPath, mediaLimitValue, mediaLimitsPayload, mediaPositiveInt, mediaResultDetails, mediaResultSummary, renderMediaCard } from "../dist/control-ui/jev-key/views.js";
 import { validateMediaRequest } from "../adapter/openclaw/register-media-api.js";
 import { validateInstanceRequest } from "../adapter/openclaw/register-local-inference.js";
 import { createFakeDom } from "./helpers/native-spa-harness.js";
@@ -143,11 +143,13 @@ test("capture mode on: needs the missing limits, shows the shadow counters, send
   assert.equal(s.dialogs.length, 1);
   assert.match(s.dialogs[0].body, /würde einreihen 9/);
   assert.match(s.dialogs[0].body, /Bildgröße 50 Megapixel/);
-  assert.match(s.dialogs[0].body, /Dateigröße 1 kB; Audiolänge 60 s/);
+  // Audio is switched off in this space: its stored limit is neither listed nor sent.
+  assert.doesNotMatch(s.dialogs[0].body, /Audiolänge/);
+  assert.match(s.dialogs[0].body, /Dateigröße 1 kB; Bildgröße/);
   await s.dialogs[0].onConfirm();
   assert.deepEqual(s.calls[0].request, {
     operation: "enable", mode: "on", evaluatedShadow: true,
-    limits: { maxFileBytes: 1000, maxAudioSeconds: 60, maxImagePixels: 50000000, maxBlobBytes: 1048576, maxStoreBytes: 1073741824 },
+    limits: { maxFileBytes: 1000, maxImagePixels: 50000000, maxBlobBytes: 1048576, maxStoreBytes: 1073741824 },
   });
   everyRequestValid(s.calls);
 });
@@ -260,16 +262,35 @@ test("endpoint model and media block: dialogs first, values keep profile and mod
   action(n, "model-gpu1-mediaEmbedding").click();
   assert.equal(s.calls.length, 0);
   assert.match(s.dialogs[0].body, /Egress-Bestätigung/);
+  // The dialog names the block, the endpoint and the model, and warns about the vector space for an embedding model.
+  assert.match(s.dialogs[0].title, /Modell ändern: gpu1 \(Embedding\)/);
+  assert.match(s.dialogs[0].body, /Embedding des Endpunkts gpu1.*Modell gemma-embed/);
+  assert.match(s.dialogs[0].body, /anderen Vektorraum.*Re-Embedding.*passen nicht mehr/);
   await s.dialogs[0].onConfirm();
   assert.deepEqual(s.calls[0].request, { operation: "set-endpoint-media", id: "gpu1", kind: "mediaEmbedding", value: { profile: "p-media", model: "gemma-embed", modalities: ["image", "audio"] } });
   action(n, "model-gpu1-description").click();
+  assert.match(s.dialogs[1].title, /Modell ändern: gpu1 \(Beschreibung\)/);
+  assert.doesNotMatch(s.dialogs[1].body, /Vektorraum/);
   await s.dialogs[1].onConfirm();
   assert.deepEqual(s.calls[1].request, { operation: "set-endpoint-media", id: "gpu1", kind: "description", value: { model: "gemma-vision" } });
   action(n, "remove-gpu1-description").click();
   assert.equal(s.dialogs[2].danger, true);
+  assert.match(s.dialogs[2].title, /Medien-Block entfernen: gpu1 \(Beschreibung\)/);
+  assert.match(s.dialogs[2].body, /wartende Beschreibungsaufträge bleiben liegen|Wartende Beschreibungsaufträge bleiben liegen/);
+  assert.match(s.dialogs[2].body, /Gespeicherte Medien und Beschreibungen bleiben/);
+  action(n, "remove-gpu1-mediaEmbedding").click();
+  assert.match(s.dialogs[3].title, /gpu1 \(Embedding\)/);
+  assert.match(s.dialogs[3].body, /nichts mehr eingebettet.*Vektoren bleiben/);
   await s.dialogs[2].onConfirm();
   assert.deepEqual(s.calls[2].request, { operation: "set-endpoint-media", id: "gpu1", kind: "description", value: null });
   everyRequestValid(s.calls);
+});
+
+test("purge without a number and unlimited retention does not say 'older than — days'", () => {
+  const s = setup({ data: status({ config: { storage: { retentionDays: null, archiveRetentionDays: 30 } } }) });
+  action(s.node, "purge").click();
+  assert.equal(s.dialogs[0].body.includes("—"), false);
+  assert.match(s.dialogs[0].body, /keine Frist eingetragen.*Verfallsdatum/);
 });
 
 test("deep check only on click and behind a dialog naming the hosts", async () => {
@@ -294,6 +315,7 @@ test("queue retry runs at once, clear and purge and the report sit behind dialog
   assert.deepEqual(s.calls[1].request, { operation: "queue", action: "clear" });
   action(s.node, "purge").click();
   assert.match(s.dialogs[1].body, /45 Tage/);
+  assert.match(s.dialogs[1].body, /alle Agenten.*endgültig entfernt.*Archiv-Frist liegen \(30 Tage\).*Snapshots.*halten das Medium weiter/);
   assert.equal(field(s.node, "purgeDays").getAttribute("placeholder"), "45");
   await s.dialogs[1].onConfirm();
   assert.deepEqual(s.calls[2].request, { operation: "purge" });
@@ -399,8 +421,8 @@ test("switches are labelled as actions; off is danger, on is normal", () => {
   assert.match(setup({ ctxLang: "en" }).node.textContent, /Switch off images/);
 });
 
-test("capture on without typed values uses the stored limits and sends all five; a missing one sends nothing", async () => {
-  const full = status({ config: { limits: { maxFileBytes: 1000, maxAudioSeconds: 60, maxImagePixels: 2000000, maxBlobBytes: 5000, maxStoreBytes: 9000000, missing: [] } } });
+test("capture on without typed values uses the stored limits of the active modalities; a missing one sends nothing", async () => {
+  const full = status({ config: { modalities: { image: true, audio: true }, limits: { maxFileBytes: 1000, maxAudioSeconds: 60, maxImagePixels: 2000000, maxBlobBytes: 5000, maxStoreBytes: 9000000, missing: [] } } });
   const s = setup({ data: full });
   action(s.node, "capture-on").click();
   assert.match(s.dialogs[0].body, /Bildgröße 2 Megapixel/);
@@ -418,6 +440,59 @@ test("capture on without typed values uses the stored limits and sends all five;
   assert.equal(gap.calls.length, 0);
   assert.equal(gap.dialogs.length, 0);
   assert.equal(gap.state.mediaDraft.error, "limitsMissing");
+  // The banner names the limits that are really missing (translated), not the whole list.
+  const banner = gap.rerender().querySelector("[data-media-invalid]").textContent;
+  assert.match(banner, /gespeicherte Kopie, Medienspeicher/);
+  assert.doesNotMatch(banner, /Audiolänge|Bildgröße|maxBlobBytes/);
+});
+
+test("capture on: an audio-only or image-only space needs no limit of the switched-off modality", async () => {
+  const limits = { maxFileBytes: 1000, maxBlobBytes: 5000, maxStoreBytes: 9000000, missing: [] };
+  const imageOnly = setup({ data: status({ config: { limits: { ...limits, maxImagePixels: 2000000, maxAudioSeconds: 0 } } }) });
+  action(imageOnly.node, "capture-on").click();
+  await imageOnly.dialogs[0].onConfirm();
+  assert.deepEqual(imageOnly.calls[0].request.limits, { maxFileBytes: 1000, maxImagePixels: 2000000, maxBlobBytes: 5000, maxStoreBytes: 9000000 });
+  const audioOnly = setup({ data: status({ config: { modalities: { image: false, audio: true }, limits: { ...limits, maxAudioSeconds: 60, maxImagePixels: 0 } } }) });
+  action(audioOnly.node, "capture-on").click();
+  assert.equal(audioOnly.dialogs.length, 1);
+  await audioOnly.dialogs[0].onConfirm();
+  assert.deepEqual(audioOnly.calls[0].request.limits, { maxFileBytes: 1000, maxAudioSeconds: 60, maxBlobBytes: 5000, maxStoreBytes: 9000000 });
+  // A value typed for the switched-off modality is not sent.
+  type(audioOnly.node, "lim_maxImagePixels", "7");
+  action(audioOnly.node, "capture-on").click();
+  await audioOnly.dialogs[1].onConfirm();
+  assert.equal(Object.hasOwn(audioOnly.calls[1].request.limits, "maxImagePixels"), false);
+  everyRequestValid([...imageOnly.calls, ...audioOnly.calls]);
+});
+
+test("small pixel limits show the pixel count, not zero megapixels", () => {
+  const { t } = createTranslator("de");
+  assert.equal(mediaLimitValue("maxImagePixels", 40_000, t, "de"), "40.000 Pixel");
+  assert.equal(mediaLimitValue("maxImagePixels", 100_000, t, "de"), "0,1 Megapixel");
+  assert.equal(mediaLimitValue("maxImagePixels", 2_000_000, t, "de"), "2 Megapixel");
+});
+
+test("describe switch has no aria-pressed; the label names the action", () => {
+  for (const enabled of [false, true]) {
+    const s = setup({ data: status({ config: { describe: { enabled, maxPerHour: 30 } } }) });
+    assert.equal(action(s.node, "describe").getAttribute("aria-pressed"), null);
+    assert.equal(action(s.node, "describe").textContent, enabled ? "Bildbeschreibung ausschalten" : "Bildbeschreibung einschalten");
+  }
+});
+
+test("overview shows translated limit names, retention with units and a translated result line", () => {
+  const s = setup({ last: { ok: false, code: "limits_required", text: "x" } });
+  const text = s.node.textContent;
+  assert.match(text, /Dateigröße 1 kB/);
+  assert.match(text, /Medien 45 Tage; Archiv 30 Tage/);
+  assert.match(text, /Für den Aufnahmemodus on fehlen noch Betriebsgrenzen: Bildgröße, gespeicherte Kopie, Medienspeicher/);
+  assert.equal(text.includes("maxBlobBytes"), false);
+  const unlimited = setup({ data: status({ config: { storage: { retentionDays: null, archiveRetentionDays: 30 } } }) });
+  assert.match(unlimited.node.textContent, /Medien unbegrenzt; Archiv 30 Tage/);
+  const { t } = createTranslator("de");
+  assert.equal(mediaResultSummary({ affected: 4, missing: ["maxBlobBytes", "bad"] }, t), "betroffen 4; gespeicherte Kopie");
+  assert.equal(mediaResultSummary({ results: [{ agentId: "main", selected: 3, deleted: 2 }] }, t), "main: 3 ausgewählt, 2 gelöscht");
+  assert.equal(mediaResultSummary({ endpoints: [{ id: "gpu1", ok: true }], ffmpeg: { available: true, state: "ok" } }, t), "gpu1: ok; ffmpeg gefunden");
 });
 
 test("image description: hint only without a stored rate, unit and placeholder visible", () => {

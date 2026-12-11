@@ -3245,9 +3245,12 @@ export function mediaLimitValue(name, value, t, lang = "en") {
   const n = Number(value);
   if (!(n > 0)) return t("mediaLimUnset");
   if (name === "maxAudioSeconds") return `${formatNumber(n, lang)} ${t("mediaUnitSeconds")}`;
-  if (name === "maxImagePixels") return `${formatNumber(Math.round(n / 100_000) / 10, lang)} ${t("mediaUnitMegapixel")}`;
+  // Below 0.1 megapixel the rounded value would read "0": show the pixel count itself.
+  if (name === "maxImagePixels") return n < 100_000 ? `${formatNumber(n, lang)} ${t("mediaUnitPixels")}` : `${formatNumber(Math.round(n / 100_000) / 10, lang)} ${t("mediaUnitMegapixel")}`;
   return formatBytes(Number.isSafeInteger(n) ? n : -1, lang);
 }
+/** Translated, comma-separated names of operating limits (unknown names are dropped). */
+const mediaLimitNames = (names, t) => names.filter((name) => MEDIA_LIMIT_NAMES.includes(name)).map((name) => t(`mediaLimShort_${name}`)).join(", ");
 const mediaLimitText = (name, value, t, lang) => `${t(`mediaLimShort_${name}`)} ${mediaLimitValue(name, value, t, lang)}`;
 
 const MEDIA_REEMBED_STATES = Object.freeze(["migratable", "blob_missing", "too_large", "no_decoder", "blob_changed", "rejected", "modality_unsupported", "embed_failed"]);
@@ -3310,25 +3313,33 @@ export function mediaResultDetails(res, t, lang = "en") {
 /**
  * Numbers and codes of one admin answer for the result line: no paths, no texts.
  * @param {object} res Answer of plur1bus.media.admin or plur1bus.instance.admin.
+ * @param {Function} [t] Translator; without it the raw codes are written (machine-readable form).
  * @returns {string}
  */
-export function mediaResultSummary(res) {
+export function mediaResultSummary(res, t) {
   const out = [];
-  if (Number.isFinite(res?.affected)) out.push(`n=${res.affected}`);
-  if (Array.isArray(res?.missing)) out.push(res.missing.filter((name) => MEDIA_LIMIT_NAMES.includes(name)).join(", "));
+  if (Number.isFinite(res?.affected)) out.push(t ? `${t("mediaSumAffected")} ${res.affected}` : `n=${res.affected}`);
+  if (Array.isArray(res?.missing)) out.push(t ? mediaLimitNames(res.missing, t) : res.missing.filter((name) => MEDIA_LIMIT_NAMES.includes(name)).join(", "));
   if (Array.isArray(res?.results)) {
     for (const r of res.results) {
       if (typeof r?.agentId === "string" && MEDIA_CODE_RE.test(r.agentId)) {
-        out.push(`${r.agentId}: ${typeof r.code === "string" && MEDIA_CODE_RE.test(r.code) ? r.code : `${r.selected ?? 0}/${r.deleted ?? 0}`}`);
+        const code = typeof r.code === "string" && MEDIA_CODE_RE.test(r.code) ? r.code : null;
+        out.push(`${r.agentId}: ${code ? (t ? mediaKnown(t, `mediaCode_${code}`, code) : code) : (t ? t("mediaSumRows", { selected: r.selected ?? 0, deleted: r.deleted ?? 0 }) : `${r.selected ?? 0}/${r.deleted ?? 0}`)}`);
       }
     }
   }
   if (Array.isArray(res?.endpoints)) {
     for (const e of res.endpoints) {
-      if (typeof e?.id === "string" && MEDIA_CODE_RE.test(e.id)) out.push(`${e.id}: ${typeof e.code === "string" && MEDIA_CODE_RE.test(e.code) ? e.code : (e.ok ? "ok" : "failed")}`);
+      if (typeof e?.id === "string" && MEDIA_CODE_RE.test(e.id)) {
+        const code = typeof e.code === "string" && MEDIA_CODE_RE.test(e.code) ? e.code : null;
+        out.push(`${e.id}: ${code ? (t ? mediaKnown(t, `mediaCode_${code}`, code) : code) : (t ? t(e.ok ? "mediaSumOk" : "mediaSumFailed") : (e.ok ? "ok" : "failed"))}`);
+      }
     }
   }
-  if (res?.ffmpeg && typeof res.ffmpeg === "object") out.push(`ffmpeg: ${res.ffmpeg.available ? "found" : "missing"}${typeof res.ffmpeg.state === "string" && MEDIA_CODE_RE.test(res.ffmpeg.state) ? `/${res.ffmpeg.state}` : ""}`);
+  if (res?.ffmpeg && typeof res.ffmpeg === "object") {
+    if (t) out.push(t("mediaSumFfmpeg", { state: res.ffmpeg.available ? t("mediaAvailable") : t("mediaMissing") }));
+    else out.push(`ffmpeg: ${res.ffmpeg.available ? "found" : "missing"}${typeof res.ffmpeg.state === "string" && MEDIA_CODE_RE.test(res.ffmpeg.state) ? `/${res.ffmpeg.state}` : ""}`);
+  }
   if (res?.report && typeof res.report === "object") {
     // The re-embedding report's version number says nothing to the reader; its numbers come through mediaResultDetails.
     for (const [name, n] of Object.entries(res.report)) if (name !== "schemaVersion" && MEDIA_CODE_RE.test(name) && Number.isFinite(n)) out.push(`${name}=${n}`);
@@ -3382,6 +3393,8 @@ export function renderMediaCard(doc, ctx) {
   const missing = Array.isArray(cfg.limits?.missing) ? cfg.limits.missing.filter((name) => MEDIA_LIMIT_NAMES.includes(name)) : [];
   const mode = cfg.capture?.mode ?? "off";
   const storedLimit = (name) => (Number(cfg.limits?.[name]) > 0 ? Number(cfg.limits[name]) : undefined);
+  // Days with unit; null means unlimited (spec 12.2), a missing field stays a dash.
+  const retentionText = (days) => (Number(days) > 0 ? `${formatNumber(Number(days), lang)} ${t("mediaUnitDays")}` : days === null ? t("mediaRetentionUnlimited") : "—");
   const nameList = (names, keyOf) => names.map((name) => t(keyOf(name))).join(", ") || t("mediaNone");
   const useMode = (value) => mediaKnown(t, { off: "instModeOff", auto: "instModeAuto", gpu: "instModeGpu", local: "instModeLocal" }[value] ?? "", "—");
   const slots = (raw.instance?.slots || []).filter((slot) => MEDIA_CODE_RE.test(String(slot?.slot)));
@@ -3399,19 +3412,25 @@ export function renderMediaCard(doc, ctx) {
     el(doc, "dt", { text: t("mediaLblShadow") }), dd(mediaCounterText(shadowSums, t), false),
     el(doc, "dt", { text: t("mediaLblQueue") }), dd(queued.length ? `${queuedTotal} (${queued.map(([agent, n]) => `${agent} ${Number(n) || 0}`).join(", ")})` : String(queuedTotal)),
     el(doc, "dt", { text: t("mediaLblLimits") }), dd(MEDIA_LIMIT_NAMES.map((name) => mediaLimitText(name, storedLimit(name), t, lang)).join("; "), false),
-    el(doc, "dt", { text: t("mediaLblRetention") }), dd(`${cfg.storage?.retentionDays ?? "—"} / ${cfg.storage?.archiveRetentionDays ?? "—"}`),
+    el(doc, "dt", { text: t("mediaLblRetention") }), dd(t("mediaRetentionValue", { media: retentionText(cfg.storage?.retentionDays), archive: retentionText(cfg.storage?.archiveRetentionDays) }), false),
     el(doc, "dt", { text: t("mediaLblUses") }), dd(raw.instance ? `${t("instUseMediaEmbedding")}: ${useMode(raw.instance.uses?.mediaEmbedding ?? "off")}; ${t("instUseImageDescription")}: ${useMode(raw.instance.uses?.imageDescription ?? "off")}` : "—", false),
     el(doc, "dt", { text: t("mediaLblSlots") }), dd(slots.length ? slots.map((slot) => `${mediaKnown(t, `mediaSlot_${slot.slot}`, slot.slot)}: ${MEDIA_CODE_RE.test(String(slot.state)) ? statusLabel(slot.state, lang) : "—"}`).join(", ") : "—", false));
+  // Capture mode on needs the limits of the modalities that are switched on; the server (missingLimits) asks the same.
+  const neededLimits = MEDIA_LIMIT_NAMES.filter((name) => (name === "maxAudioSeconds" ? cfg.modalities?.audio !== false : name === "maxImagePixels" ? cfg.modalities?.image !== false : true));
+  const unmetLimits = () => {
+    const typed = mediaLimitsPayload(draft()).limits;
+    return neededLimits.filter((name) => (typed[name] ?? storedLimit(name)) === undefined);
+  };
   const banners = [
     raw.restartRequired ? el(doc, "div", { className: "pb-banner is-warn", "data-media-restart": "true", text: t("mediaRestartRequired") }) : null,
-    missing.length ? el(doc, "div", { className: "pb-muted pb-text-sm", text: t("mediaLimitsMissing", { list: missing.join(", ") }) }) : null,
+    missing.length ? el(doc, "div", { className: "pb-muted pb-text-sm", text: t("mediaLimitsMissing", { list: mediaLimitNames(missing, t) }) }) : null,
     mode === "shadow" ? el(doc, "div", { className: "pb-muted pb-text-sm", text: t("mediaShadowHint") }) : null,
     state.mediaLast?.text ? el(doc, "div", { className: `pb-banner ${state.mediaLast.ok ? "is-ok" : "is-warn"}`, role: "status", "data-media-result": "true", text: state.mediaLast.text }) : null,
     Array.isArray(state.mediaLast?.details) && state.mediaLast.details.length
       ? el(doc, "dl", { className: "pb-dl", "data-media-result-details": "true" },
         ...state.mediaLast.details.flatMap(([label, value]) => [el(doc, "dt", { text: String(label) }), el(doc, "dd", { text: String(value) })]))
       : null,
-    isAdmin && draft().error ? el(doc, "div", { className: "pb-banner is-warn", role: "alert", "data-media-invalid": draft().error, text: t(`mediaInvalid_${draft().error}`) }) : null,
+    isAdmin && draft().error ? el(doc, "div", { className: "pb-banner is-warn", role: "alert", "data-media-invalid": draft().error, text: t(`mediaInvalid_${draft().error}`, { list: draft().error === "limitsMissing" ? mediaLimitNames(unmetLimits(), t) : "" }) }) : null,
   ];
   if (!isAdmin) return root(...banners, dl);
 
@@ -3475,20 +3494,21 @@ export function renderMediaCard(doc, ctx) {
       button(t("mediaCaptureOnBtn"), () => {
         const { limits: typed, bad } = typedLimits();
         if (bad) return invalid("limits");
-        // The dialog shows the effective limits (typed value, else the stored one) and the request carries exactly these five.
+        // The dialog shows the effective limits (typed value, else the stored one); the request carries exactly the ones of the active modalities.
         const effective = {};
-        for (const name of MEDIA_LIMIT_NAMES) {
+        for (const name of neededLimits) {
           const value = typed[name] ?? storedLimit(name);
           if (value !== undefined) effective[name] = value;
         }
-        if (Object.keys(effective).length !== MEDIA_LIMIT_NAMES.length) return invalid("limitsMissing");
+        if (Object.keys(effective).length !== neededLimits.length) return invalid("limitsMissing");
         patch({ error: null });
-        const listed = MEDIA_LIMIT_NAMES.map((name) => mediaLimitText(name, effective[name], t, lang)).join("; ");
+        const listed = neededLimits.map((name) => mediaLimitText(name, effective[name], t, lang)).join("; ");
         return ask(t("mediaCaptureOnBtn"), t("mediaCaptureOnBody", { counters: mediaCounterText(shadowSums, t), limits: listed }),
           () => admin("capture-on", { operation: "enable", mode: "on", limits: effective, evaluatedShadow: true }), true);
       }, { danger: true, key: "capture-on", disabled: !raw.enabled || mode === "on" })));
 
   // 3. Image description: switch and rate (needed when switching on for the first time).
+  // Like the switches above: the button names the action and carries no aria-pressed; the state is in the table.
   const describeOn = cfg.describe?.enabled === true;
   const rateOf = (fallback = "") => {
     const text = String(draft().maxPerHour ?? fallback).trim();
@@ -3506,7 +3526,7 @@ export function renderMediaCard(doc, ctx) {
         if (!rate.ok) return invalid("maxPerHour");
         patch({ error: null });
         return admin("describe", { operation: "describe", on: true, ...(rate.value ? { maxPerHour: rate.value } : {}) });
-      }, { key: "describe", pressed: describeOn, primary: !describeOn }),
+      }, { key: "describe", primary: !describeOn }),
       describeOn ? button(t("mediaRateSaveBtn"), () => {
         const rate = rateOf(String(Number(cfg.describe?.maxPerHour) > 0 ? cfg.describe.maxPerHour : ""));
         if (!rate.ok || !rate.value) return invalid("maxPerHour");
@@ -3574,10 +3594,12 @@ export function renderMediaCard(doc, ctx) {
           const value = kind === "mediaEmbedding"
             ? { profile: part.profile, model: typed, ...(modalities.length ? { modalities } : {}), ...(part.enabled === false ? { enabled: false } : {}) }
             : { model: typed, ...(part.enabled === false ? { enabled: false } : {}) };
-          return ask(t("mediaModelSaveBtn"), t("mediaModelChangeBody", { host: endpoint.host }),
+          const vars = { host: endpoint.host, id, kind: kindLabel, model: typed };
+          const body = [t("mediaModelChangeBody", vars), kind === "mediaEmbedding" && typed !== currentModel ? t("mediaModelChangeVectors") : ""].filter(Boolean).join("\n");
+          return ask(t("mediaModelChangeTitle", vars), body,
             () => instanceAdmin(`model-${id}-${kind}`, { operation: "set-endpoint-media", id, kind, value }), true);
         }, { key: `model-${id}-${kind}`, label: `${t("mediaModelSaveBtn")} ${id} (${kindLabel})`, disabled: !model || (kind === "mediaEmbedding" && !part.profile) }),
-        button(t("mediaBlockRemoveBtn"), () => ask(t("mediaBlockRemoveBtn"), t("mediaBlockRemoveBody", { host: endpoint.host }),
+        button(t("mediaBlockRemoveBtn"), () => ask(t("mediaBlockRemoveTitle", { id, kind: kindLabel }), `${t("mediaBlockRemoveBody", { host: endpoint.host, id, kind: kindLabel })}\n${t(kind === "description" ? "mediaBlockRemoveFollowDescription" : "mediaBlockRemoveFollowEmbedding")}`,
           () => instanceAdmin(`remove-${id}-${kind}`, { operation: "set-endpoint-media", id, kind, value: null }), true), { danger: true, key: `remove-${id}-${kind}`, label: `${t("mediaBlockRemoveBtn")} ${id} (${kindLabel})` })));
     }
     return el(doc, "div", { className: "pb-stack", "data-media-endpoint": id }, ...nodes);
@@ -3599,7 +3621,7 @@ export function renderMediaCard(doc, ctx) {
         const days = text === "" ? undefined : mediaPositiveInt(text, 36_500);
         if (days === null) return invalid("days");
         patch({ error: null });
-        return ask(t("mediaPurgeBtn"), t("mediaPurgeBody", { days: days ?? cfg.storage?.retentionDays ?? "—" }),
+        return ask(t("mediaPurgeBtn"), t((days ?? Number(cfg.storage?.retentionDays) > 0) ? "mediaPurgeBody" : "mediaPurgeBodyNoAge", { days: days ?? cfg.storage?.retentionDays, archive: retentionText(cfg.storage?.archiveRetentionDays) === "—" ? t("mediaArchiveUnknown") : retentionText(cfg.storage?.archiveRetentionDays) }),
           () => admin("purge", { operation: "purge", ...(days ? { olderThanDays: days } : {}) }), true);
       }, { danger: true, key: "purge" }),
       button(t("mediaReembedBtn"), () => ask(t("mediaReembedBtn"), t("mediaReembedBody"), () => admin("reembed", { operation: "reembed" })), { key: "reembed" })),
