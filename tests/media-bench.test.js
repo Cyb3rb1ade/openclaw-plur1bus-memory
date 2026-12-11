@@ -14,6 +14,8 @@ const corpus = await B("lib/media-corpus.mjs");
 const index = await B("lib/media-index.mjs");
 const run = await B("lib/media-run.mjs");
 const cli = await B("media-bench.mjs");
+const ledgerLib = await B("lib/media-ledger.mjs");
+const repsLib = await B("lib/media-reps.mjs");
 
 // Fake-Bytes: Marker im vierten (JPEG) bzw. dreizehnten (WAV) Byte bestimmt den Begriff.
 const jpeg = (c) => Buffer.from([0xff, 0xd8, 0xff, c, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
@@ -351,8 +353,9 @@ describe("Kommandozeile", () => {
     assert.throws(() => cli.parseMediaArgs(["run", "--name"]), /Wert/);
     assert.throws(() => cli.buildRunOptions({ stages: "nope" }), /unbekannt/);
     assert.throws(() => cli.buildRunOptions({ stages: "text-impact" }), /rerank-model/);
+    assert.throws(() => cli.buildRunOptions({ stages: "text-impact", "rerank-model": "m" }), /cohere-cap/);
     assert.throws(() => cli.buildRunOptions({ variants: "x" }), /telegram/);
-    assert.equal(cli.buildRunOptions({ stages: "text-impact", "rerank-model": "m", "relative-gate": "0.05" }).relativeGate, 0.05);
+    assert.equal(cli.buildRunOptions({ stages: "text-impact", "rerank-model": "m", "cohere-cap": "1000", "relative-gate": "0.05" }).relativeGate, 0.05);
   });
   test("Schreibziele im Zustandsverzeichnis des Gateways werden abgelehnt", () => {
     assert.throws(() => cli.assertNotGatewayDir(join(process.env.HOME ?? "/root", ".openclaw", "memory")), /Gateway/);
@@ -396,7 +399,7 @@ describe("Kommandozeile", () => {
 
 describe("Aus-Parität und Abgrenzung", () => {
   test("das Messwerkzeug importiert keinen Plugin-Code und keine Gateway-Schluessel", () => {
-    for (const f of ["media-metrics", "media-endpoint", "media-corpus", "media-index", "media-run"]) {
+    for (const f of ["media-metrics", "media-endpoint", "media-corpus", "media-index", "media-run", "media-ledger", "media-reps"]) {
       const src = readFileSync(join(ROOT, "bench/lib", `${f}.mjs`), "utf8");
       assert.ok(!/from\s+["'][^"']*\/(lib|engine|adapter)\//.test(src.replace(/from "\.\/media-[a-z]+\.mjs"/g, "")), f);
       assert.ok(!/\.openclaw|OPENCLAW_|common\.mjs/.test(src), f);
@@ -408,5 +411,381 @@ describe("Aus-Parität und Abgrenzung", () => {
     for (const f of ["engine/recall/assemble-prompt-context.js", "lib/recall-pipeline.js", "engine/recall/namespace-recall.js", "engine/recall/recall-params.js", "engine/recall/warm-recall-path.js"]) {
       assert.ok(!/media-bench|bench\/lib\/media/.test(readFileSync(join(ROOT, f), "utf8")), f);
     }
+  });
+});
+
+describe("Cohere-Deckel und Kostenbuch", () => {
+  test("ohne --cohere-cap kein bezahlter Lauf, mit Deckel ja; Wiederholungen werden geprueft", () => {
+    assert.throws(() => cli.buildRunOptions({ stages: "fused", "rerank-model": "m" }), /--cohere-cap/);
+    assert.throws(() => cli.buildRunOptions({ stages: "fused", "rerank-model": "m", "cohere-cap": "0" }), /--cohere-cap/);
+    assert.throws(() => cli.buildRunOptions({ stages: "fused", "rerank-model": "m", "cohere-cap": "abc" }), /keine Zahl/);
+    assert.equal(cli.buildRunOptions({ stages: "fused", "rerank-model": "m", "cohere-cap": "5000" }).cohereCap, 5000);
+    assert.equal(cli.buildRunOptions({}).reps, 1);
+    assert.equal(cli.buildRunOptions({ reps: "3" }).reps, 3);
+    assert.throws(() => cli.buildRunOptions({ reps: "0" }), /reps/);
+    assert.throws(() => cli.buildRunOptions({ reps: "1.5" }), /reps/);
+  });
+  test("Kostenbuch: Abbruch vor dem Ueberschreiten, Buchung, Sperre, Buch zaehlt ueber Laeufe", async () => {
+    const dir = makeTempDir("media-ledger-");
+    const path = join(dir, ledgerLib.LEDGER_FILE);
+    const calls = [];
+    const raw = async (q, docs) => { calls.push(q); return { ok: true, inputTokens: 100, results: docs.map((_, i) => ({ index: i, score: 1 - i / 10 })) }; };
+    const led = new ledgerLib.MediaCohereLedger({ path, cap: 150, tag: "a" }).open();
+    assert.throws(() => new ledgerLib.MediaCohereLedger({ path, cap: 150, tag: "b" }).open(), /gesperrt/);
+    const paid = ledgerLib.withCohereLedger(raw, led);
+    await paid("frage", ["x".repeat(400)], 1);
+    assert.equal(led.used(), 100);
+    await assert.rejects(paid("frage", ["x".repeat(400)], 1), (e) => e.code === "COHERE_CAP");
+    assert.equal(calls.length, 1, "der abgelehnte Aufruf geht nie hinaus");
+    assert.equal(led.summary().refusals, 1);
+    led.close();
+    const disk = JSON.parse(readFileSync(path, "utf8"));
+    assert.equal(disk.confirmedTokens, 100);
+    assert.equal(existsSync(`${path}.lock`), false);
+    // naechster Lauf, gleiches Buch: Verbrauch bleibt, ein hoeherer Deckel hebt das Buch nicht an
+    const again = new ledgerLib.MediaCohereLedger({ path, cap: 10_000, tag: "c" }).open();
+    assert.equal(again.used(), 100);
+    assert.equal(again.cap, 150);
+    again.close();
+  });
+  test("Aufruf ohne billed_units oder mit Fehler zaehlt als unbestaetigt", async () => {
+    const dir = makeTempDir("media-ledger-u-");
+    const led = new ledgerLib.MediaCohereLedger({ path: join(dir, "l.json"), cap: 100_000, tag: "u" }).open();
+    await ledgerLib.withCohereLedger(async () => ({ ok: true, inputTokens: null, results: [] }), led)("q", ["abc"], 1);
+    await assert.rejects(ledgerLib.withCohereLedger(async () => { throw new Error("netz"); }, led)("q", ["abc"], 1), /netz/);
+    const s = led.summary();
+    assert.equal(s.confirmedTokens, 0);
+    assert.ok(s.unconfirmedTokens > 0);
+    assert.equal(s.failedCalls, 2);
+    led.close();
+  });
+  test("Messlauf: Deckel beendet nur die bezahlten Stufen, Recall bleibt im Ergebnis", async () => {
+    const list = [
+      { id: "w1", modality: "audio", group: "fleurs", gold: { transcript: "Wetter heute regnerisch", queries: ["Wetter heute"] }, _b: wav(2) },
+      { id: "w2", modality: "audio", group: "fleurs", gold: { transcript: "Katze schläft lange", queries: ["Katze schläft"] }, _b: wav(3) },
+    ];
+    const led = new ledgerLib.MediaCohereLedger({ path: join(makeTempDir("media-ledger-r-"), "l.json"), cap: 110, tag: "r" }).open();
+    let n = 0;
+    const rerank = ledgerLib.withCohereLedger(async (q, docs) => { n++; return { ok: true, inputTokens: 100, results: docs.map((_, i) => ({ index: i, score: 1 - i / 10 })) }; }, led);
+    const textEmbed = async (texts) => texts.map((t) => unit(Math.max(0, CONCEPTS.findIndex((c) => t.toLowerCase().includes(c)))));
+    const r = await run.runMeasurement({ items: list, readBytes: (i) => list.find((x) => x.id === i.id)._b, media: fakeMedia(), textEmbed, rerank }, { stages: ["recall", "text-impact"], impactQueries: 10 });
+    led.close();
+    assert.equal(r.cohereCapReached, true);
+    assert.equal(n, 1);
+    assert.ok(r.recall["(kein Praefix)"]);
+    assert.equal(r.impact, undefined);
+    assert.ok(r.notes.some((x) => /Deckel/.test(x)));
+    assert.match(run.renderReport(r, {}), /Cohere-Deckel/);
+  });
+  test("CLI: Kostenbuch im Ergebnisverzeichnis, Exit 3 bei Deckel, zweiter Lauf zahlt nichts mehr", async () => {
+    const dir = makeTempDir("media-bench-cap-");
+    mkdirSync(join(dir, "files"), { recursive: true });
+    const audio = [["w1", "Wetter heute regnerisch", wav(2)], ["w2", "Katze schläft lange", wav(3)]];
+    const resolved = [];
+    const lock = {};
+    for (const [id, transcript, bytes] of audio) {
+      writeFileSync(join(dir, "files", `${id}.wav`), bytes);
+      lock[id] = { sha256: "0".repeat(64), bytes: bytes.length, file: `files/${id}.wav` };
+      resolved.push({ id, modality: "audio", group: "fleurs", license: "CC-BY-4.0", source: { kind: "url", url: "https://huggingface.co/x.wav" }, sha256: null, gold: { transcript, queries: [transcript.split(" ")[0]] } });
+    }
+    writeFileSync(join(dir, "lock.json"), JSON.stringify(lock));
+    writeFileSync(join(dir, "resolved.json"), JSON.stringify({ items: resolved, skipped: {} }));
+    let cohere = 0;
+    const f = async (url, init) => {
+      const body = JSON.parse(init.body);
+      const json = (o) => ({ ok: true, status: 200, text: async () => JSON.stringify(o), json: async () => o });
+      if (String(url).includes("cohere")) { cohere++; return json({ results: body.documents.map((_, i) => ({ index: i, relevance_score: 1 - i / 10 })), meta: { billed_units: { input_tokens: 100 } } }); }
+      if (String(url).includes("openai.com")) return json({ data: body.input.map((t) => ({ embedding: unit(Math.max(0, CONCEPTS.findIndex((c) => t.toLowerCase().includes(c)))) })) });
+      const input = body.input[0];
+      return json({ data: [{ embedding: typeof input === "string" ? unit(Math.max(0, CONCEPTS.findIndex((c) => input.toLowerCase().includes(c)))) : unit(0) }] });
+    };
+    const saved = { o: process.env.BENCH_OPENAI_API_KEY, c: process.env.BENCH_COHERE_API_KEY };
+    process.env.BENCH_OPENAI_API_KEY = "test-openai"; process.env.BENCH_COHERE_API_KEY = "test-cohere";
+    try {
+      const args = (name) => ["run", "--name", name, "--media-endpoint", "http://127.0.0.1:9", "--stages", "recall,text-impact", "--rerank-model", "rerank-v5.0-fast", "--cohere-cap", "110", "--data-dir", dir, "--results-dir", dir, "--db-dir", join(dir, `db-${name}`)];
+      const code = await cli.main(args("cap1"), { log: () => {}, fetch: f });
+      assert.equal(code, 3);
+      assert.equal(cohere, 1);
+      const ledger = JSON.parse(readFileSync(join(dir, ledgerLib.LEDGER_FILE), "utf8"));
+      assert.equal(ledger.confirmedTokens, 100);
+      const out = JSON.parse(readFileSync(join(dir, "media-cap1.json"), "utf8"));
+      assert.equal(out.meta.cohereCapReached, true);
+      assert.equal(out.meta.cohereLedger.cap, 110);
+      assert.ok(out.result.recall);
+      assert.equal(await cli.main(args("cap2"), { log: () => {}, fetch: f }), 3);
+      assert.equal(cohere, 1, "das Buch gilt ueber Laeufe: kein weiterer bezahlter Aufruf");
+      assert.equal(existsSync(join(dir, `${ledgerLib.LEDGER_FILE}.lock`)), false);
+    } finally {
+      for (const [k, v] of [["BENCH_OPENAI_API_KEY", saved.o], ["BENCH_COHERE_API_KEY", saved.c]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    }
+  });
+});
+
+describe("Wiederholungen", () => {
+  test("Mittel und Spanne je Kennzahl", () => {
+    const mk = (r5, p50) => ({ recall: { "(kein Praefix)": { byPath: { "text->image": { n: 4, recall: { "@5": r5 }, mrr: 0.5 } }, armTimeMs: { p50, p95: p50 * 2 } } }, latencyMs: {} });
+    const s = repsLib.summarizeReps([mk(0.5, 10), mk(0.75, 20), mk(1, 30)]);
+    const m = s.metrics["recall[(kein Praefix)] text->image R@5"];
+    assert.equal(s.reps, 3);
+    assert.equal(m.n, 3);
+    assert.equal(m.mean, 0.75);
+    assert.equal(m.min, 0.5);
+    assert.equal(m.max, 1);
+    assert.equal(s.metrics["recall[(kein Praefix)] arm p50 ms"].mean, 20);
+    assert.match(repsLib.renderRepsReport(s), /Wiederholungen \(3\)/);
+  });
+  test("run --reps 3 schreibt je Wiederholung eine Datei und die Zusammenfassung; --reps 1 aendert nichts", async () => {
+    const dir = makeTempDir("media-bench-reps-");
+    mkdirSync(join(dir, "files"), { recursive: true });
+    writeFileSync(join(dir, "files", "commons-golde33443.jpg"), jpeg(0));
+    writeFileSync(join(dir, "lock.json"), JSON.stringify({ "commons-golde33443": { sha256: "0".repeat(64), bytes: 16, file: "files/commons-golde33443.jpg" } }));
+    const f = async (url, init) => {
+      const input = JSON.parse(init.body).input[0];
+      const v = typeof input === "string" ? unit(input.toLowerCase().includes("hund") ? 0 : 7) : unit(0);
+      return { ok: true, status: 200, text: async () => JSON.stringify({ data: [{ embedding: v }] }) };
+    };
+    const base = (name, extra) => ["run", "--name", name, "--media-endpoint", "http://127.0.0.1:9", "--data-dir", dir, "--results-dir", dir, "--db-dir", join(dir, `db-${name}`), ...extra];
+    assert.equal(await cli.main(base("rp", ["--reps", "3"]), { log: () => {}, fetch: f }), 0);
+    for (const k of [1, 2, 3]) assert.ok(existsSync(join(dir, `media-rp-r${k}.json`)), `r${k}`);
+    const out = JSON.parse(readFileSync(join(dir, "media-rp.json"), "utf8"));
+    assert.equal(out.reps.reps, 3);
+    assert.ok(Object.values(out.reps.metrics).every((m) => m.n === 3));
+    assert.ok(out.result.recall, "result bleibt die erste Wiederholung (report-Verb)");
+    assert.match(readFileSync(join(dir, "media-rp.md"), "utf8"), /Wiederholungen \(3\)/);
+    // report-reps.mjs wertet die Einzelfragen-Dateien gepaart aus (Text-Recall ohne und mit Arm, Spec 13.3 Nr. 2)
+    assert.ok(existsSync(join(dir, "media-rp-impact-plain-r1.jsonl")) === false, "ohne text-impact keine Einzelfragen-Dateien");
+    assert.equal(await cli.main(base("one", []), { log: () => {}, fetch: f }), 0);
+    const one = JSON.parse(readFileSync(join(dir, "media-one.json"), "utf8"));
+    assert.equal(one.reps, undefined);
+    assert.equal(existsSync(join(dir, "media-one-r1.json")), false);
+  });
+});
+
+describe("report-reps-Kompatibilitaet", () => {
+  test("text-impact mit --reps schreibt Einzelfragen-Dateien, die bench/report-reps.mjs gepaart auswertet", async () => {
+    const { spawnSync } = await import("node:child_process");
+    const dir = makeTempDir("media-bench-rr-");
+    mkdirSync(join(dir, "files"), { recursive: true });
+    const audio = [["w1", "Wetter heute regnerisch", wav(2)], ["w2", "Katze schläft lange", wav(3)], ["w3", "Hund bellt laut", wav(0)], ["w4", "Tor schließt leise", wav(1)]];
+    const resolved = [];
+    const lock = {};
+    for (const [id, transcript, bytes] of audio) {
+      writeFileSync(join(dir, "files", `${id}.wav`), bytes);
+      lock[id] = { sha256: "0".repeat(64), bytes: bytes.length, file: `files/${id}.wav` };
+      resolved.push({ id, modality: "audio", group: "fleurs", license: "CC-BY-4.0", source: { kind: "url", url: "https://huggingface.co/x.wav" }, sha256: null, gold: { transcript, queries: [transcript.split(" ")[0]] } });
+    }
+    writeFileSync(join(dir, "lock.json"), JSON.stringify(lock));
+    writeFileSync(join(dir, "resolved.json"), JSON.stringify({ items: resolved, skipped: {} }));
+    const f = async (url, init) => {
+      const body = JSON.parse(init.body);
+      const json = (o) => ({ ok: true, status: 200, text: async () => JSON.stringify(o), json: async () => o });
+      const vec = (t) => unit(Math.max(0, CONCEPTS.findIndex((c) => String(t).toLowerCase().includes(c))));
+      if (String(url).includes("cohere")) return json({ results: body.documents.map((_, i) => ({ index: i, relevance_score: 1 - i / 10 })), meta: { billed_units: { input_tokens: 10 } } });
+      if (String(url).includes("openai.com")) return json({ data: body.input.map((t) => ({ embedding: vec(t) })) });
+      const input = body.input[0];
+      return json({ data: [{ embedding: typeof input === "string" ? vec(input) : unit(0) }] });
+    };
+    const saved = { o: process.env.BENCH_OPENAI_API_KEY, c: process.env.BENCH_COHERE_API_KEY };
+    process.env.BENCH_OPENAI_API_KEY = "test-openai"; process.env.BENCH_COHERE_API_KEY = "test-cohere";
+    try {
+      const code = await cli.main(["run", "--name", "rr", "--media-endpoint", "http://127.0.0.1:9", "--stages", "recall,text-impact", "--rerank-model", "rerank-v5.0-fast", "--cohere-cap", "100000", "--reps", "3", "--data-dir", dir, "--results-dir", dir, "--db-dir", join(dir, "db")], { log: () => {}, fetch: f });
+      assert.equal(code, 0);
+    } finally {
+      for (const [k, v] of [["BENCH_OPENAI_API_KEY", saved.o], ["BENCH_COHERE_API_KEY", saved.c]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    }
+    for (const arm of ["plain", "arm"]) for (const k of [1, 2, 3]) {
+      const lines = readFileSync(join(dir, `media-rr-impact-${arm}-r${k}.jsonl`), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      assert.equal(lines.length, 4);
+      assert.ok(lines.every((l) => typeof l.id === "string" && l.category === "fleurs" && typeof l.correct === "boolean"));
+    }
+    const out = join(dir, "paired.json");
+    const res = spawnSync(process.execPath, [join(ROOT, "bench/report-reps.mjs"), join(dir, "media-rr-impact-plain"), join(dir, "media-rr-impact-arm"), "--out", out], { encoding: "utf8", env: { ...process.env, BENCH_HOME: ROOT + "/bench" } });
+    assert.equal(res.status, 0, res.stderr);
+    assert.ok(existsSync(out));
+    assert.match(res.stdout, /media-rr-impact-plain/);
+    assert.match(res.stdout, /media-rr-impact-arm/);
+    const rep = [];
+    await cli.main(["report", join(dir, "media-rr.json")], { log: (l) => rep.push(l) });
+    assert.match(rep.join("\n"), /Wiederholungen \(3\)/);
+  });
+});
+
+describe("Gold-Sprache", () => {
+  test("Heuristik: deutsch, klar fremd, unklar", () => {
+    assert.equal(corpus.detectGoldLanguage("Blick auf die Stadt und den Fluss im Sommer").lang, "de");
+    assert.equal(corpus.detectGoldLanguage("Ein Haus in der Straße").lang, "de");
+    const en = corpus.detectGoldLanguage("View of the old church from the river");
+    assert.equal(en.lang, "other");
+    assert.equal(en.detected, "en");
+    assert.equal(corpus.detectGoldLanguage("Vue de la rue avec les maisons et le pont").detected, "fr");
+    assert.equal(corpus.detectGoldLanguage("Brandenburger Tor").lang, "unknown");
+    assert.equal(corpus.detectGoldLanguage("").lang, "unknown");
+    // Eigennamen mit einem fremden Stoppwort allein reichen nicht
+    assert.notEqual(corpus.detectGoldLanguage("Cathedral of Cologne").lang, "other");
+  });
+  test("nicht deutsche Commons-Beschreibung wird kein Gold, sondern needs-curation; Zaehler", async () => {
+    const f = async () => ({ ok: true, json: async () => ({ query: { pages: {
+      1: { pageid: 1, title: "File:a.jpg", imageinfo: [{ url: "https://upload.wikimedia.org/a.jpg", mime: "image/jpeg", extmetadata: { LicenseShortName: { value: "CC BY-SA 4.0" }, ImageDescription: { value: "<p>Blick auf die Kirche und den Fluss</p>" } } }] },
+      2: { pageid: 2, title: "File:b.jpg", imageinfo: [{ url: "https://upload.wikimedia.org/b.jpg", mime: "image/jpeg", extmetadata: { LicenseShortName: { value: "CC BY-SA 4.0" }, ImageDescription: { value: "View of the church from the river" } } }] },
+      3: { pageid: 3, title: "File:c.jpg", imageinfo: [{ url: "https://upload.wikimedia.org/c.jpg", mime: "image/jpeg", extmetadata: { LicenseShortName: { value: "CC BY-SA 4.0" } } }] },
+    } } }) });
+    const m = { collections: [{ id: "bilder", kind: "commons-category", category: "Category:X", modality: "image", goldFrom: "description", count: 5, license: "per-file" }] };
+    const { items } = await corpus.resolveCollections(m, { fetch: f });
+    const by = Object.fromEntries(items.map((i) => [i.id, i]));
+    assert.deepEqual(by["bilder-1"].gold.queries, ["Blick auf die Kirche und den Fluss"]);
+    assert.equal(by["bilder-2"].gold, undefined);
+    assert.equal(by["bilder-2"].goldState, "needs-curation");
+    assert.equal(by["bilder-2"].goldStateReason, "language");
+    assert.equal(by["bilder-2"].goldLang.detected, "en");
+    assert.equal(by["bilder-3"].goldStateReason, "no-description");
+    assert.deepEqual(run.queriesFor(by["bilder-2"]), []);
+    assert.deepEqual(corpus.countNeedsCuration(items), { total: 2, language: 1, noDescription: 1, byLanguage: { en: 1 }, unknownLanguage: 0 });
+  });
+  test("geprueft wird der Text, der Anfrage wird: englischer Anfang, deutsche Uebersetzung dahinter", async () => {
+    const long = `English: ${"View of the old church from the river and the city. ".repeat(4)} Deutsch: ${"Blick auf die alte Kirche und den Fluss in der Stadt mit der Brücke und dem Hafen und den Häusern. ".repeat(4)}`;
+    assert.ok(long.length > 200);
+    assert.equal(corpus.detectGoldLanguage(long).lang, "de", "ueber den ganzen Text sieht es deutsch aus");
+    const f = async () => ({ ok: true, json: async () => ({ query: { pages: { 1: { pageid: 1, title: "File:a.jpg", imageinfo: [{ url: "https://upload.wikimedia.org/a.jpg", mime: "image/jpeg", extmetadata: { LicenseShortName: { value: "CC BY-SA 4.0" }, ImageDescription: { value: long } } }] },
+      2: { pageid: 2, title: "File:b.jpg", imageinfo: [{ url: "https://upload.wikimedia.org/b.jpg", mime: "image/jpeg", extmetadata: { LicenseShortName: { value: "CC BY-SA 4.0" }, ImageDescription: { value: "Brandenburger Tor" } } }] } } } }) });
+    const m = { collections: [{ id: "bilder", kind: "commons-category", category: "Category:X", modality: "image", goldFrom: "description", count: 5, license: "per-file" }] };
+    const { items } = await corpus.resolveCollections(m, { fetch: f });
+    assert.equal(items[0].goldStateReason, "language");
+    assert.equal(items[0].gold, undefined);
+    assert.equal(items[1].gold.queries[0], "Brandenburger Tor");
+    assert.equal(items[1].goldLang.lang, "unknown");
+    assert.equal(corpus.countNeedsCuration(items).unknownLanguage, 1);
+  });
+  test("fetch und validate melden die Zahl", async () => {
+    const dir = makeTempDir("media-bench-lang-");
+    const manifestPath = join(dir, "manifest.json");
+    writeFileSync(manifestPath, JSON.stringify({ version: 1, language: "de", targets: { distractors: 5 }, items: [], collections: [{ id: "bilder", kind: "commons-category", category: "Category:X", modality: "image", goldFrom: "description", count: 5, license: "per-file" }] }));
+    const f = async (url) => {
+      if (String(url).includes("commons.wikimedia.org")) return { ok: true, json: async () => ({ query: { pages: { 2: { pageid: 2, title: "File:b.jpg", imageinfo: [{ url: "https://upload.wikimedia.org/b.jpg", mime: "image/jpeg", extmetadata: { LicenseShortName: { value: "CC BY-SA 4.0" }, ImageDescription: { value: "View of the church from the river" } } }] } } } }) };
+      return { ok: true, headers: new Map(), arrayBuffer: async () => jpeg(1).buffer.slice(0) };
+    };
+    const lines = [];
+    await cli.main(["fetch", "--yes-download", "--manifest", manifestPath, "--data-dir", dir], { log: (l) => lines.push(l), fetch: f });
+    assert.ok(lines.some((l) => /needs-curation 1, davon nicht deutsch 1.*unklar \(bleibt Gold, ungeprueft\) 0/.test(l)), lines.join("\n"));
+    const v = [];
+    assert.equal(await cli.main(["validate", "--manifest", manifestPath, "--data-dir", dir], { log: (l) => v.push(l) }), 0);
+    assert.ok(v.some((l) => /needs-curation 1, davon nicht deutsch 1/.test(l)), v.join("\n"));
+  });
+});
+
+describe("Latenz warm und kalt", () => {
+  test("Textanfrage direkt nach Medienauftrag und nach Leerlauf getrennt gemessen", async () => {
+    let busy = false;
+    const media = {
+      async embedImage(bytes) { busy = true; return { ok: true, ms: 40, vector: unit(bytes[3]) }; },
+      async embedAudio(bytes) { busy = true; return { ok: true, ms: 40, vector: unit(bytes[12]) }; },
+      async embedText(text) { const ms = busy ? 900 : 100; busy = false; return { ok: true, ms, vector: unit(Math.max(0, CONCEPTS.findIndex((c) => text.toLowerCase().includes(c)))) }; },
+    };
+    // Aufnahme und Anfragen laufen vor der Stufe; fuer die Stufe zaehlt nur der Zustand unmittelbar davor.
+    const sleeps = [];
+    const list = [{ id: "hund", modality: "image", group: "general", gold: { queries: ["ein Hund"], description: "Ein Hund." }, _b: jpeg(0) }];
+    const r = await run.runMeasurement({ items: list, readBytes: (i) => list.find((x) => x.id === i.id)._b, media, sleep: async (ms) => { sleeps.push(ms); busy = false; } },
+      { stages: ["latency"], latencySamples: 4, latencyIdleMs: [5000, 60000], armDeadlinesMs: [500, 2000] });
+    const ls = r.latencySplit;
+    assert.equal(ls.warm.n, 4);
+    assert.equal(ls.warm.textMs.p50, 900);
+    assert.equal(ls.cold["5000ms"].textMs.p50, 100);
+    assert.equal(ls.cold["60000ms"].n, 4);
+    assert.equal(ls.warm.armShareWithinDeadline["500ms"], 0);
+    assert.equal(ls.warm.armShareWithinDeadline["2000ms"], 1);
+    assert.equal(ls.cold["5000ms"].armShareWithinDeadline["500ms"], 1);
+    assert.deepEqual(sleeps, [5000, 5000, 5000, 5000, 60000, 60000, 60000, 60000]);
+    assert.match(run.renderReport(r, {}), /warm gegen kalt/);
+    assert.ok(repsLib.repMetrics(r)["latenz warm text p50"] === 900);
+  });
+  test("die Arm-Gesamtzeit schliesst die lokale Suche im Store ein", async () => {
+    let searches = 0;
+    const store = index.createMediaStore(null);
+    const orig = store.search.bind(store);
+    store.search = (...a) => { searches++; return orig(...a); };
+    const list = [{ id: "hund", modality: "image", group: "general", gold: { queries: ["ein Hund"] }, _b: jpeg(0) }];
+    const before = await run.runMeasurement({ items: list, readBytes: (i) => list.find((x) => x.id === i.id)._b, media: fakeMedia(), store }, {});
+    const base = searches;
+    await run.runMeasurement({ items: list, readBytes: (i) => list.find((x) => x.id === i.id)._b, media: fakeMedia(), store, sleep: async () => {} }, { stages: ["latency"], latencySamples: 2, latencyIdleMs: [1] });
+    assert.ok(searches >= base + 4, `Suche je Stichprobe (${searches} gegen ${base})`);
+    void before;
+  });
+  test("ohne die Stufe wird nichts zusaetzlich gesendet; ohne Medium entfaellt sie mit Vermerk", async () => {
+    const list = [{ id: "hund", modality: "image", group: "general", gold: { queries: ["ein Hund"] }, _b: jpeg(0) }];
+    const media = fakeMedia();
+    const r = await run.runMeasurement({ items: list, readBytes: (i) => list.find((x) => x.id === i.id)._b, media }, {});
+    assert.equal(r.latencySplit, undefined);
+    const none = await run.runMeasurement({ items: list, readBytes: () => null, media: fakeMedia() }, { stages: ["latency"] });
+    assert.ok(none.latencySplit.skipped);
+    assert.throws(() => cli.buildRunOptions({ "latency-samples": "0" }), /latency-samples/);
+    assert.deepEqual(cli.buildRunOptions({ "latency-idle-ms": "5000,30000" }).latencyIdleMs, [5000, 30000]);
+    assert.throws(() => cli.buildRunOptions({ "latency-idle-ms": "x" }), /latency-idle-ms/);
+    assert.ok(run.ALL_STAGES.includes("latency"));
+  });
+});
+
+describe("Manifest: Ablenker und Rauschkorpus", () => {
+  const base = () => ({ version: 1, language: "de", targets: { audio: 10, words: 0, images: 5, queries: 3, distractors: 8 },
+    items: [{ id: "a", modality: "image", license: "CC0-1.0", source: { kind: "url", url: "https://upload.wikimedia.org/a.jpg" }, gold: { queries: ["x"] } }],
+    collections: [{ id: "tonspur", kind: "fleurs", dataset: "google/fleurs", config: "de_de", modality: "audio", count: 10, license: "CC-BY-4.0" }, { id: "rest", kind: "commons-category", category: "Category:Y", modality: "image", goldFrom: "description", count: 6, license: "per-file" }] });
+  test("Felder sind optional und werden geprueft", () => {
+    assert.deepEqual(corpus.validateManifest(base()), []);
+    const ok = base(); ok.distractorCollections = ["rest"]; ok.noiseCorpus = { path: "noise/corpus.jsonl" };
+    assert.deepEqual(corpus.validateManifest(ok), []);
+    const nul = base(); nul.noiseCorpus = null; assert.deepEqual(corpus.validateManifest(nul), []);
+    const unknown = base(); unknown.distractorCollections = ["gibtsnicht"];
+    assert.ok(corpus.validateManifest(unknown).some((p) => /gibtsnicht/.test(p)));
+    for (const bad of ["/etc/passwd", "../x", "a/../../b", ""]) { const m = base(); m.noiseCorpus = { path: bad }; assert.ok(corpus.validateManifest(m).some((p) => /noiseCorpus/.test(p)), bad); }
+    const notList = base(); notList.distractorCollections = "rest"; assert.ok(corpus.validateManifest(notList).some((p) => /distractorCollections/.test(p)));
+  });
+  test("validate meldet die Luecke gegen targets", () => {
+    const g = corpus.manifestGaps(base());
+    assert.equal(g.have.audio, 10);
+    assert.equal(g.missing.distractors, 8);
+    assert.equal(g.missing.images, undefined);
+    assert.equal(g.have.images, 7, "Eintrag plus Sammlung mit ihrem count");
+    assert.ok(g.lines.some((l) => /Luecke distractors: 0 von 8/.test(l)));
+    assert.ok(g.lines.some((l) => /Luecke Rauschkorpus/.test(l)));
+    assert.ok(g.lines.some((l) => /Luecke Ablenker-Sammlungen/.test(l)));
+    const m = base(); m.distractorCollections = ["rest"]; m.noiseCorpus = { path: "noise" };
+    const g2 = corpus.manifestGaps(m);
+    assert.equal(g2.have.distractors, 6);
+    assert.equal(g2.missing.distractors, 2);
+    assert.ok(!g2.lines.some((l) => /Rauschkorpus|Ablenker-Sammlungen/.test(l)));
+  });
+  test("needs-curation fuellt die Ablenker-Luecke nicht; Anfragen werden wie im Messlauf gezaehlt, offene Sammlungen sind unbekannt", () => {
+    const m = base(); m.distractorCollections = ["rest"];
+    const resolved = [
+      { id: "r1", modality: "image", distractor: true, goldState: "distractor", source: { collection: "rest" } },
+      { id: "r2", modality: "image", distractor: true, goldState: "needs-curation", goldStateReason: "language", source: { collection: "rest" } },
+      { id: "t1", modality: "audio", group: "fleurs", gold: { transcript: "Wetter heute regnerisch und kalt" }, source: { collection: "tonspur" } },
+      { id: "t2", modality: "audio", group: "fleurs", gold: { transcript: "Katze schläft lange am Fenster", queries: ["Katze", "Fenster"] }, source: { collection: "tonspur" } },
+    ];
+    const g = corpus.manifestGaps(m, resolved);
+    assert.equal(g.have.distractors, 1, "needs-curation zaehlt nicht als Ablenker");
+    assert.equal(g.have.queries, 1 + 1 + 2, "Manifest-Eintrag mit 1 Anfrage, Stichwort-Anfrage, 2 kuratierte");
+    assert.equal(g.unresolvedCollections, 0);
+    const open = corpus.manifestGaps(base());
+    assert.equal(open.unresolvedCollections, 2);
+    assert.equal(open.missing.queries, undefined, "ungeloeste Sammlungen: Anfragen nicht als Luecke gemeldet");
+    assert.ok(open.lines.some((l) => /Anfragen: 1 von 3 bekannt|noch nicht aufgeloest/.test(l)) || open.have.queries >= 3);
+    const checked = corpus.manifestGaps(corpus.loadManifest(join(ROOT, "bench/data/media/manifest.json")));
+    assert.ok(!checked.lines.some((l) => /Luecke queries: \d+ von 600/.test(l)), "das eingecheckte Manifest meldet keine falsche Anfragen-Luecke");
+    assert.ok(checked.lines.some((l) => /Rauschkorpus/.test(l)));
+  });
+  test("aufgeloeste Ablenker-Sammlung markiert Eintraege, CLI validate meldet", async () => {
+    const m = base(); m.distractorCollections = ["rest"];
+    const f = async () => ({ ok: true, json: async () => ({ query: { pages: { 9: { pageid: 9, title: "File:z.jpg", imageinfo: [{ url: "https://upload.wikimedia.org/z.jpg", extmetadata: { LicenseShortName: { value: "CC0" }, ImageDescription: { value: "Blick auf die Stadt und den Berg" } } }] } } } }) });
+    m.collections = [m.collections[1]];
+    const { items } = await corpus.resolveCollections(m, { fetch: f });
+    assert.equal(items[0].distractor, true);
+    assert.equal(items[0].goldState, "distractor");
+    assert.deepEqual(run.queriesFor(items[0]), []);
+    assert.equal(corpus.manifestGaps(m, items).have.distractors, 1);
+    const dir = makeTempDir("media-bench-gaps-");
+    const path = join(dir, "m.json");
+    writeFileSync(path, JSON.stringify(base()));
+    const lines = [];
+    assert.equal(await cli.main(["validate", "--manifest", path, "--data-dir", dir], { log: (l) => lines.push(l) }), 0);
+    assert.ok(lines.some((l) => /Luecke distractors/.test(l)) && lines.some((l) => /Rauschkorpus/.test(l)), lines.join("\n"));
   });
 });

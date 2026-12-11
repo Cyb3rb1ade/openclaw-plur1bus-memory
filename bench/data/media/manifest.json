@@ -16,6 +16,8 @@
     "queries": 600,
     "distractors": 400
   },
+  "distractorCollections": [],
+  "noiseCorpus": null,
   "items": [
     {
       "id": "commons-golde33443",

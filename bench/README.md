@@ -347,8 +347,13 @@ node media-bench.mjs fetch --yes-download         # einmalig laden (Besitzer), L
 node media-bench.mjs run --media-endpoint http://127.0.0.1:PORT --name erst \
   --stages recall --variants telegram,downscale --ffmpeg /usr/bin/ffmpeg
 node media-bench.mjs run --media-endpoint ... --stages recall,text-impact,fused \
-  --rerank-model rerank-v5.0-fast               # Cohere und OpenAI über BENCH_*
+  --rerank-model rerank-v5.0-fast --cohere-cap 300000   # Cohere und OpenAI über BENCH_*, Deckel Pflicht
+node media-bench.mjs run --media-endpoint ... --stages recall,latency --reps 3 \
+  --latency-idle-ms 5000,30000,120000             # Wiederholungen, Latenz warm/kalt
 ```
+
+Kostenbuch, `--reps`, Gold-Sprache und die Latenzstufe: `docs/media-space.md`,
+Abschnitt Messwerkzeug.
 
 Das Manifest `data/media/manifest.json` enthält nur Metadaten (Quelle, Lizenz,
 Gold). Frei lizenziert sind FLEURS `de_de` (CC BY 4.0) und Commons-Dateien

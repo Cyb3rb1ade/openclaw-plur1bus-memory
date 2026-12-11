@@ -10,7 +10,7 @@ import {
 } from "./media-metrics.mjs";
 import { prepareForEndpoint, toTelegramVoice } from "./media-corpus.mjs";
 
-export const ALL_STAGES = Object.freeze(["recall", "text-impact", "fused", "wer", "describe", "video"]);
+export const ALL_STAGES = Object.freeze(["recall", "text-impact", "fused", "wer", "describe", "video", "latency"]);
 const baseId = (id) => String(id).replace(/[#@].*$/, "");
 
 /** Anfragen eines Eintrags: kuratierte Gold-Anfragen, sonst Stichwort-Anfrage aus dem Transkript. */
@@ -35,16 +35,18 @@ function latencyBlock(map) {
  * @param {{items: object[], readBytes: (item: object) => Buffer|null, media: {embedImage: Function, embedAudio: Function, embedText: Function},
  *   chat?: {transcribe: Function, describe: Function}|null, textEmbed?: ((texts: string[]) => Promise<number[][]>)|null,
  *   rerank?: ((q: string, docs: string[], topN: number) => Promise<object>)|null, ffmpeg?: ((args: string[], input: Buffer) => Promise<Buffer>)|null,
- *   store?: ReturnType<typeof createMediaStore>, log?: (line: string) => void}} deps
+ *   store?: ReturnType<typeof createMediaStore>, log?: (line: string) => void,
+ *   sleep?: (ms: number) => Promise<void>}} deps `sleep` ersetzt das Warten der kalten Latenzzeilen (Tests)
  * @param {{stages?: string[], ks?: number[], queryPrefixes?: string[], gates?: number[], rerankDocs?: number, docChars?: number, topN?: number,
  *   relativeGate?: number|null, minScore?: number|null, maxSlots?: number|null, variants?: string[], impactQueries?: number,
- *   candidates?: number, armDeadlinesMs?: number[], maxEdge?: number}} [opts]
+ *   candidates?: number, armDeadlinesMs?: number[], maxEdge?: number, latencySamples?: number, latencyIdleMs?: number[]}} [opts]
+ *   Stufe `latency`: `latencySamples` Stichproben je Zeile (Vorgabe 10), warm direkt nach einem Medienauftrag, kalt nach je einer Zeit aus `latencyIdleMs` (Vorgabe [30000]).
  * @returns {Promise<object>} Ergebnisobjekt (JSON-faehig, ohne Medieninhalte)
  */
 export async function runMeasurement(deps, opts = {}) {
   const o = {
     stages: ["recall"], ks: [1, 5, 10], queryPrefixes: [""], gates: [0.01, 0.02, 0.03, 0.05, 0.08, 0.12, 0.2], rerankDocs: 4, docChars: 300, topN: 15,
-    relativeGate: null, minScore: null, maxSlots: null, variants: [], impactQueries: 100, candidates: 30, armDeadlinesMs: [1000, 2000], maxEdge: 1024, ...opts,
+    relativeGate: null, minScore: null, maxSlots: null, variants: [], impactQueries: 100, latencySamples: 10, latencyIdleMs: [30000], candidates: 30, armDeadlinesMs: [1000, 2000], maxEdge: 1024, ...opts,
   };
   const stages = new Set(o.stages);
   const store = deps.store ?? createMediaStore(null);
@@ -203,12 +205,78 @@ export async function runMeasurement(deps, opts = {}) {
   // --- Text-Recall mit und ohne Arm; Fusion mit Beschreibung; Cohere-Tokens ---
   if ((stages.has("text-impact") || stages.has("fused"))) {
     if (!deps.textEmbed || !deps.rerank) result.notes.push("text-impact/fused uebersprungen: Texteinbettung oder Rerank fehlt (BENCH_OPENAI_API_KEY, BENCH_COHERE_API_KEY, --rerank-model)");
-    else Object.assign(result, await impactStages({ deps, o, items, store, stages, derived, fail, lat, byId }));
+    else {
+      try { Object.assign(result, await impactStages({ deps, o, items, store, stages, derived, fail, lat, byId })); } catch (error) {
+        if (error?.code !== "COHERE_CAP") throw error;
+        // Deckel erreicht: bezahlte Stufen enden, bis dahin Gemessenes (Recall, Latenz) bleibt erhalten.
+        result.cohereCapReached = true;
+        result.notes.push(`text-impact/fused abgebrochen: ${error.message}`);
+      }
+    }
   }
+  if (stages.has("latency")) result.latencySplit = await latencySplit({ deps, o, items, textQueries, fail, store });
   result.latencyMs = latencyBlock(lat);
   result.failures = failures;
   void log;
   return result;
+}
+
+/**
+ * Latenz der Textanfrage an den Medienendpunkt getrennt nach warm (unmittelbar nach einem Medienauftrag) und kalt (nach
+ * Leerlauf von `latencyIdleMs`), Spec 13.3 Nr. 3. Der Arm-Gesamtzeit-Anteil gilt gegen `armDeadlinesMs` (Kandidaten fuer
+ * `armTimeoutMs`); die kalten Wartezeiten zeigen, ab welchem Leerlauf der Endpunkt nicht mehr warm ist (`warmWindowMs`).
+ * Jede Stichprobe nutzt einen anderen Anfragetext. Ohne Medium mit Bytes entfaellt die Stufe mit Vermerk.
+ */
+async function latencySplit({ deps, o, items, textQueries, fail, store }) {
+  const sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const samples = o.latencySamples;
+  const gaps = o.latencyIdleMs;
+  let job = null;
+  for (const item of items) {
+    if (!["image", "audio"].includes(item.modality)) continue;
+    const bytes = deps.readBytes(item);
+    if (!bytes) continue;
+    const prep = await prepareForEndpoint(bytes, { ffmpeg: deps.ffmpeg ?? undefined, maxEdge: item.modality === "image" && deps.ffmpeg ? o.maxEdge : undefined });
+    if (prep.ok) { job = { modality: item.modality, prep }; break; }
+  }
+  if (!job) return { skipped: "kein geladenes Medium fuer den Medienauftrag" };
+  const texts = textQueries.length ? textQueries.map((q) => q.text) : ["Wetterbericht fuer morgen"];
+  let counter = 0;
+  const nextText = () => texts[counter++ % texts.length];
+  const runJob = () => (job.modality === "image" ? deps.media.embedImage(job.prep.bytes, job.prep.mime) : deps.media.embedAudio(job.prep.bytes, job.prep.format));
+  const block = (textMs, armMs) => ({
+    n: textMs.length, textMs: summarize(textMs), armTotalMs: summarize(armMs),
+    armShareWithinDeadline: Object.fromEntries(o.armDeadlinesMs.map((d) => [`${d}ms`, armMs.length ? armMs.filter((t) => t <= d).length / armMs.length : null])),
+  });
+  const timedText = async () => {
+    const emb = await deps.media.embedText(nextText());
+    if (!emb.ok) { fail("latency", "request"); return null; }
+    const s0 = performance.now();
+    store.search(emb.vector, { k: 100 });
+    return { ms: emb.ms, arm: emb.ms + (performance.now() - s0) };
+  };
+  const warmText = [];
+  const warmArm = [];
+  const jobMs = [];
+  for (let n = 0; n < samples; n++) {
+    const j = await runJob();
+    if (!j.ok) { fail("latency", "job"); continue; }
+    jobMs.push(j.ms);
+    const t = await timedText();
+    if (t) { warmText.push(t.ms); warmArm.push(t.arm); }
+  }
+  const cold = {};
+  for (const gap of gaps) {
+    const ms = [];
+    const arm = [];
+    for (let n = 0; n < samples; n++) {
+      await sleep(gap);
+      const t = await timedText();
+      if (t) { ms.push(t.ms); arm.push(t.arm); }
+    }
+    cold[`${gap}ms`] = block(ms, arm);
+  }
+  return { samples, jobModality: job.modality, jobMs: summarize(jobMs), warm: block(warmText, warmArm), cold, note: "warm = Textanfrage unmittelbar nach einem Medienauftrag; kalt = nach Leerlauf, je Wartezeit eine Zeile" };
 }
 
 function dedupeBase(hits) {
@@ -262,6 +330,7 @@ async function impactStages({ deps, o, items, store, stages, derived, fail, lat 
   const tokensArm = [];
   const estimates = [];
   const fused = [];
+  const rows = [];
   for (let n = 0; n < sample.length; n++) {
     const q = sample[n];
     const cands = textStore.search(qv[n], { k: o.candidates }).map((h) => ({ id: h.id, text: h.row.text, score: h.score }));
@@ -274,10 +343,12 @@ async function impactStages({ deps, o, items, store, stages, derived, fail, lat 
     const b = await fuse({ query: q.text, textCandidates: cands, arm, topN: o.topN, docChars: o.docChars, rerank: deps.rerank });
     plain.push({ rank: firstGoldRank(a.texts, [q.item.id]) });
     withArm.push({ rank: firstGoldRank(b.texts, [q.item.id]) });
+    rows.push({ id: `${q.item.id}#${n}`, category: q.item.group ?? "general", plain: plain[n].rank !== null && plain[n].rank <= 5, withArm: withArm[n].rank !== null && withArm[n].rank <= 5 });
     if (a.inputTokens !== null && b.inputTokens !== null && b.mediaDocs > 0) { tokensPlain.push(a.inputTokens); tokensArm.push(b.inputTokens); }
     estimates.push(b.mediaDocs * o.docChars / 4);
   }
   if (stages.has("text-impact")) {
+    out.impactRows = rows;
     out.impact = { queries: sample.length, withoutArm: recallAtK(plain, o.ks), withArm: recallAtK(withArm, o.ks), reorderedQueries: plain.filter((p, i) => p.rank !== withArm[i].rank).length };
     out.cohereTokens = {
       queriesWithMediaDocs: tokensArm.length, meanWithout: mean(tokensPlain), meanWith: mean(tokensArm), meanExtra: tokensArm.length ? mean(tokensArm) - mean(tokensPlain) : null,
@@ -329,6 +400,20 @@ export function renderReport(result, meta = {}) {
   if (result.impact) lines.push("## Einfluss auf Text-Recall", "", result.impact.skipped ?? `Anfragen ${result.impact.queries}: ohne Arm R@5 ${pct(result.impact.withoutArm.recall["@5"])}, mit Arm ${pct(result.impact.withArm.recall["@5"])}; geaenderte Rangfolgen ${result.impact.reorderedQueries}`, "");
   if (result.cohereTokens) lines.push("## Zusaetzliche Cohere-Tokens je Recall", "", `Gemessen im Mittel ${num(result.cohereTokens.meanExtra, 1)} (Schaetzung ${num(result.cohereTokens.estimateExtra, 1)}), Anfragen mit Mediendokumenten: ${result.cohereTokens.queriesWithMediaDocs}`, "");
   if (result.fused) lines.push("## Fusion (Medien im Rerank-Fenster und auf Zusatzplaetzen)", "", `R@5 gesamt ${pct(result.fused.recall?.["@5"])}, mit Text ${pct(result.fused.withDescriptionOrTranscript.recall["@5"])}, ohne Text ${pct(result.fused.withoutText.recall["@5"])}`, "");
+  if (result.latencySplit) {
+    const ls = result.latencySplit;
+    lines.push("## Latenz der Textanfrage: warm gegen kalt", "");
+    if (ls.skipped) lines.push(ls.skipped, "");
+    else {
+      lines.push(`Stichproben je Zeile: ${ls.samples}; Medienauftrag: ${ls.jobModality}, p50 ${num(ls.jobMs.p50, 0)} ms`, "", "| Zustand | n | Text p50 | Text p95 | Arm p50 | Arm p95 | Anteil innerhalb Frist |", "|---|---|---|---|---|---|---|");
+      const row = (label, b) => lines.push(`| ${label} | ${b.n} | ${num(b.textMs.p50, 0)} | ${num(b.textMs.p95, 0)} | ${num(b.armTotalMs.p50, 0)} | ${num(b.armTotalMs.p95, 0)} | ${JSON.stringify(b.armShareWithinDeadline)} |`);
+      row("warm (direkt nach Medienauftrag)", ls.warm);
+      for (const [gap, b] of Object.entries(ls.cold)) row(`kalt (Leerlauf ${gap})`, b);
+      lines.push("");
+    }
+  }
+  if (result.cohereCapReached) lines.push("## Cohere-Deckel", "", "Der Deckel wurde erreicht; bezahlte Stufen sind abgebrochen und ohne Ergebnis.", "");
+  if (meta.cohereLedger) lines.push("## Kostenbuch Cohere", "", `Verbraucht ${meta.cohereLedger.used} von ${meta.cohereLedger.cap} Tokens (bestaetigt ${meta.cohereLedger.confirmedTokens}, unbestaetigt ${meta.cohereLedger.unconfirmedTokens}), Aufrufe ${meta.cohereLedger.calls}, Ablehnungen ${meta.cohereLedger.refusals}`, "");
   if (result.wer) lines.push("## WER Transkription", "", `WER ${pct(result.wer.wer)} ueber ${result.wer.words} Woerter`, "");
   if (result.describe) lines.push("## Bildbeschreibung", "", `Falsche oder fehlende Eigennamen: ${pct(result.describe.wrongNameRate)} (${result.describe.namesFound}/${result.describe.namesTotal})`, "");
   lines.push("## Latenz (ms)", "", "| Pfad | n | p50 | p95 |", "|---|---|---|---|");
