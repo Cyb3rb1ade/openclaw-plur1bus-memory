@@ -9,7 +9,7 @@
     "Bild-Gold: nur Beschreibungen, die die Heuristik sicher als Deutsch erkennt (goldLanguage de); unklare und fremdsprachige Dateien werden needs-curation (Bild zaehlt, Gold fehlt). Gleiche Anfrage bei zwei Dateien bleibt nur bei der ersten. Die Beschreibungen sind oft Orts- und Metadatentext, keine natuerliche Chat-Frage; kuratierte gold.queries (je Bild hoechstens 3, nach Sichtung) fehlen noch und sind der Weg zu 600 Anfragen.",
     "Gold ist die Id des Einzelmediums: keine Sammlungs-Anfragen ('ein Kuchen') verwenden, sie waeren fuer jedes Mitglied richtig.",
     "excludeTitles schliesst Titel mit Personen als Hauptmotiv aus; die Liste ist aus den Titeln, nicht aus Sichtung der Bilder entstanden. Vor --yes-download die Titel- und Gold-Liste durchsehen.",
-  "FLEURS: der Zeilen-Dienst liefert nur split validation (dev, 363 Zeilen, 147 verschiedene Saetze; test/train: Scan-Limit 422). Die Sammlung fleurs-de-test (source archive) laedt audio/test.tar.gz (569 MB, sha256 gepinnt) plus test.tsv und dev.tsv, entpackt nur die benoetigten WAV-Dateien und nimmt je Satz eine Aufnahme, ohne die 147 Saetze von dev (347 verschiedene Saetze im Test-Split). Audio gesamt: 147 + 160 = 307 verschiedene Saetze.",
+    "FLEURS: der Zeilen-Dienst liefert nur split validation (dev, 363 Zeilen, 147 verschiedene Saetze; test/train: Scan-Limit 422). Die Sammlung fleurs-de-test (source archive) laedt audio/test.tar.gz (569 MB, sha256 gepinnt) plus test.tsv und dev.tsv, entpackt nur die benoetigten WAV-Dateien und nimmt je Satz eine Aufnahme, ohne die 147 Saetze von dev (347 verschiedene Saetze im Test-Split). Audio gesamt: 147 + 160 = 307 verschiedene Saetze.",
     "Lingua Libre deu: sieben Startpraefixe (startPrefix), damit nicht nur Wortbausteine mit Bindestrich kommen; Gold ist nur ein Wort aus Buchstaben (isPlainWord). Dasselbe Wort mehrerer Sprecher bekommt nur einmal Gold.",
     "Ablenker: Tulpen, Loewenzahn (Bilder) und Lingua Libre spa/fra (Audio), ohne Gold. Regenschirme, Brezeln und Fahrraeder wurden wegen Personen nicht aufgenommen.",
     "Rauschkorpus: `fetch --yes-download --only noise` baut data/media/noise/corpus.jsonl (gitignored) aus der deutschen Wikipedia (wikimedia/wikipedia 20231101.de, Zeilen-Dienst von Hugging Face; Datensatzkarte: CC-BY-SA-3.0 und GFDL). 3000 Absaetze von 200 bis 800 Zeichen, hoechstens zwei je Artikel, fester Seed. text-impact nimmt sie als zusaetzliche Textgedaechtnisse; ohne Datei laeuft die Stufe wie bisher und der Bericht vermerkt das.",
@@ -379,5 +379,1901 @@
       "count": 110,
       "license": "per-file"
     }
-  ]
+  ],
+  "curation": {
+    "version": 1,
+    "collections": {
+      "commons-warning-signs-de": {
+        "autoGold": "drop"
+      },
+      "commons-maps-germany": {
+        "autoGold": "drop"
+      },
+      "commons-lake-constance": {
+        "autoGold": "drop"
+      },
+      "commons-black-forest-cake": {
+        "autoGold": "drop"
+      },
+      "commons-currywurst": {
+        "autoGold": "drop"
+      },
+      "commons-fernsehturm": {
+        "autoGold": "drop"
+      },
+      "commons-brandenburg-gate": {
+        "autoGold": "drop"
+      }
+    },
+    "items": {
+      "commons-warning-signs-de-18080776": {
+        "queries": [
+          "Aushang Warnung Ruine keine ausreichende Standsicherheit, Sicherheitsabstand einhalten",
+          "zwei Zettel im Fenster, links chinesische Schrift, rechts Warnung vor Ruine"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-44096043": {
+        "queries": [
+          "Schild Achtung Gasbehälter Befahren verboten",
+          "grüner liegender Gastank im Garten neben Blautanne und kleinem Warnschild"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-12474607": {
+        "queries": [
+          "gelbes Schild am Mast Vorsicht schnelle Vorbeifahrten, erst betreten wenn Zug hält",
+          "Bahnsteig-Warnschild vor blauem Himmel mit Hausdach und grüner Leiter im Hintergrund"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-75485169": {
+        "queries": [
+          "Warndreieck mit Ausrufezeichen über Betreten auf eigene Gefahr, Stahltreppe und Fluss im Hintergrund",
+          "Aussichtsturm bei Unwetter und Gewitter nicht betreten Schild"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-56673384": {
+        "queries": [
+          "Holzfällung Durchgang verboten mit Absperrband im Fichtenwald",
+          "Gesperrter Waldweg, rundes Verbotsschild mit rotem Rand und Totenkopf-Tafel darunter"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-16211011": {
+        "queries": [
+          "Tafel Bremischer Deichverband Brücke geöffnet ab 22 Uhr, Überqueren auf eigene Gefahr",
+          "gelbes Schild Brücke verlassen bei Signal, Schranken schließen automatisch"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-18506326": {
+        "queries": [
+          "gelbes Schild Achtung freilaufender Hund Bitte klingeln hinter Gitterstäben",
+          "Hundewarnschild orange vor grauer Steinmauer mit Geländer"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-15482838": {
+        "queries": [
+          "Hinweiskasten mit Dach im Wald, Achtung Ruine Schloß Kargegg erhöhte Aufmerksamkeit",
+          "Holzpfosten mit Giebelkasten im Laubwald, Schild mit roter Überschrift Achtung"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-46682898": {
+        "queries": [
+          "gelbes Schild Warnung keine Steine hinabwerfen, Geldstrafe bis DM 5000",
+          "Emaille-Warnschild an Burgmauer mit Strafandrohung in D-Mark"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-178216513": {
+        "queries": [
+          "gelbes Warndreieck mit Zug und Pfeil nach links am Bahnsteigrand an einem grauen Herbsttag",
+          "Schild Zugverkehr beachten mit rotem Zug zwischen zwei Gleisen"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-2386562": {
+        "queries": [
+          "Holzschild auf rotem Kiesweg im Wald, Beware of Lions",
+          "handgemaltes englisches Löwen-Warnschild aus Holz, das quer über dem Waldweg liegt"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-1096619": {
+        "queries": [
+          "weißes Betreten-verboten-Schild vor hohem grünem Gestrüpp, unten Strom- und Hafenbau",
+          "Schild Spülfeld Lebensgefahr durch Versinken"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-113144877": {
+        "queries": [
+          "Achtung Eichenprozessionsspinner Allergiegefahr Schild mit rotem Dreieck vor grünen Bäumen",
+          "Warndreieck und weißes Schild, Allergiegefahr in roter Schrift, Laub und blauer Himmel dahinter"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-47313023": {
+        "queries": [
+          "Gasversorgungsanlage Schild ohne weiteren Text unter zwei runden Verbotsaufklebern",
+          "Tür mit EX-Dreieck, Feuerverbot und Stopp-Hand, gelbes Schild Gasversorgungsanlage"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-75365153": {
+        "queries": [
+          "Achtung Dachlawinen und herabfallende Eiszapfen Schild",
+          "Schild an Rauputzwand: Piktogramm Haus mit herabfallendem Schnee und Eiszapfen, Begehen und Parken auf eigene Gefahr"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-20254623": {
+        "queries": [
+          "geknicktes Schild Achtung Dachlawinen und Eiszapfen am Fallrohr",
+          "Warnschild mit orangem Achtung-Balken vor gelber Putzfassade"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-3177891": {
+        "queries": [
+          "Schild mit durchgestrichener Flasche und kleinen Männchen-Piktogrammen",
+          "Verkehrsschild mit großer schwarzer Fläche, Blick auf eine Stadt am Hang mit roten Dächern"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-2208485": {
+        "queries": [
+          "Plakat vom Landrat mit Todesstrafe für Plünderer, Gegenstände binnen 24 Stunden abliefern",
+          "alter orangefarbener Aushang in Frakturschrift, Plünderer werden mit dem Tode bestraft"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-146774078": {
+        "queries": [
+          "Weißes Dekoschild mit roter Schrift am grünen Gartentor, im Hintergrund Gras im Schatten"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-75488005": {
+        "queries": [
+          "Verbotsschild mit schwarzer Hand an Baum im Winterwald und grünes Rettungspunkt-Schild darunter",
+          "Schild Betreten des Steinbruchs verboten Lebensgefahr"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-15650405": {
+        "queries": [
+          "Kran Warnschild in großen Blockbuchstaben an Steinmauer",
+          "altes weißes Schild Achtung Verkehr unter der am Kran hängenden Last verboten"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-15482811": {
+        "queries": [
+          "Holzlattenzaun mit Warnschild am Sandweg in einer grünen Schlucht",
+          "Eingang zur Marienschlucht, Holztor mit Schild, dahinter Treppe zwischen moosigen Felsen"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-84315339": {
+        "queries": [
+          "Infotafel Baden auf eigene Gefahr am See und Schild Anglerbereich",
+          "Großes Hinweisschild am Seeufer mit Notruf 112, Wolken und kleinem Steg rechts"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-4126626": {
+        "queries": [
+          "Holzbrücke gesperrt, zwei Tafeln mit Plan und Wasser im Hintergrund",
+          "Achtung Gefahrenzone Lebensgefahr Schild und Einsturzgefahr-Aushang an einem Bauzaun"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-57361335": {
+        "queries": [
+          "gelbes Schild Eiszapfen Dachlawinen an grauer Steinwand",
+          "Achtung Eiszapfen und Dachlawinen, Schild neben Rollladen mit weißen Kreidekritzeleien"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-122017955": {
+        "queries": [
+          "Schild Achtung Lebensgefahr Moorschlammbecken Betreten verboten Eltern haften für ihre Kinder",
+          "Altes abgeblättertes Schild im Wald zwischen Farnen und Birkenstamm, rote Überschrift Achtung"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-113147262": {
+        "queries": [
+          "Laminiertes Blatt am Zaun vor einem See mit Holzsteg, Wappen der Gemeinde Bockhorst",
+          "Zettel Steganlage vorübergehend gesperrt Gefahr für Leib und Leben"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-149110599": {
+        "queries": [
+          "gelbes Schild Vorsicht Freilaufender Hund flach auf den Boden legen",
+          "Gelbes Schild an grauem Betonpfosten neben Thuja-Hecke, Spruch Viel Glück"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-86223081": {
+        "queries": [
+          "Hund verboten Schild mit Badestelle Jümmesee und Grillverbot",
+          "Mehrere Schilder an einem Holzpfosten am blauen See: Baden auf eigene Gefahr, offenes Feuer verboten"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-76757326": {
+        "queries": [
+          "Privatbrücke Betreten auf eigene Gefahr",
+          "Schild Privatbrücke Kein Winterdienst vor blauem Himmel"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-84315514": {
+        "queries": [
+          "Schild Keine Badeaufsicht, Kopfsprünge untersagt am See",
+          "Hinweistafel mit Notruf 112 auf Pfosten im Wasser, dahinter Bäume und ein Windrad"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-51353104": {
+        "queries": [
+          "Schild Lebensgefahr Dammböschung nicht betreten",
+          "Rot-weisses Warnschild am Geländer an der Straße, dahinter ein Stausee mit Nadelwald"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-52549932": {
+        "queries": [
+          "Warnung Schießplatz Putlos Todendorf Befahren der Warngebiete verboten",
+          "Langes Schild mit viel Text zu Lichtsignalen von Signaltürmen, Wasser- und Schifffahrtsamt Lübeck"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-10001229": {
+        "queries": [
+          "Friedhofsverwaltung Warnaufkleber auf schwarzem Granit mit Prüfdatum",
+          "gelber Zettel Unfallgefahr auf einem Grabstein, nicht mehr standsicher"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-9470272": {
+        "queries": [
+          "schwarzes Schild mit gelber Schrift und Wassertropfen am Gartenzaun",
+          "Gott sieht alles, unser Nachbar sieht mehr"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-29584587": {
+        "queries": [
+          "weißes Schild mit rotem Rahmen, schwarzer Totenkopf, gekreuzte Knochen",
+          "Totenkopf-Schild Vorsicht Kein Trinkwasser"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-75704852": {
+        "queries": [
+          "Leuchtend grünes Schild mit durchgestrichenem Fußgänger im Moos und Gras",
+          "grünes Schild Vorsicht Versackungsgefahr Hochmoorbeet"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-97124999": {
+        "queries": [
+          "Dunkler Wald mit weißem Schild mit rotem Rand an Kiefernstamm und oranger Markierung darunter",
+          "Schild Munitionsbelastetes Gebiet Lebensgefahr Betreten verboten am Baum"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-47243086": {
+        "queries": [
+          "Nahaufnahme Schild Für Ihre Sicherheit Tempoüberwachung gegen Raserei mit Kamera",
+          "weißes Schild mit Fotoapparat-Symbol und goldener Schrift vor Nadelhecke"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-15200345": {
+        "queries": [
+          "Rosenstrauch vor orangefarbenem Bauzaun, Schild Betreten verboten Steinschlaggefahr",
+          "gelbes Schild Steinschlaggefahr hinter orangem Netzzaun an weißer Wand mit Efeu"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-50936657": {
+        "queries": [
+          "Warnschild Lebensgefahr Speicherbecken und Kamera auf dem Mast am dunklen Wasser",
+          "Schild Achtung Wildwasserfahrer am Fluss mit Überwachungskamera"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-139527481": {
+        "queries": [
+          "Drei Schilder übereinander am Pfosten, unten grün mit Hundesilhouette",
+          "Betreten der Eisfläche verboten Schild mit Hund an der Leine im Herbstgebüsch"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-12089742": {
+        "queries": [
+          "altes Hinweisschild Flüssiggas mit schwarzer Schrift auf Blech",
+          "rostiges Schild Flüssiggas-Anlage, Feuer und Rauchen im Umkreis von 1 m verboten"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-47243030": {
+        "queries": [
+          "Straße mit parkenden Autos und Tempoüberwachung-Schild an der Mauer, Fachwerkhaus am Ende",
+          "Blick entlang einer Ortsstraße im Schwarzwald-Tal mit Blitzer-Hinweisschild rechts"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-91702010": {
+        "queries": [
+          "Warndreieck Absturz Steilküste mit Schild Uferschwalbenschutz vor dem Meer",
+          "Schild Kein öffentlicher Weg Lebensgefahr durch Absturz, Wanderweg verläuft am Strand"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-10087350": {
+        "queries": [
+          "Kessel im Maschinenraum, rotes Licht unten, Schild Vor jedem Anzünden Feuerzüge gut durchlüften",
+          "alter grauer Heizkessel mit Rohren und Schild Achtung Explosionsgefahr"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-63052957": {
+        "queries": [
+          "Eltern haften für ihre Kinder, Schild vor grünem Laub mit Spinnennetz am Pfosten",
+          "Schild Betreten der Hafenanlage auf eigene Gefahr WSC Fresenburg"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-12016262": {
+        "queries": [
+          "Schild Achtung Algenblüte Vergiftungsgefahr, Baden verboten",
+          "weißes Schild der Stadt Wilhelmshaven, Hunde an der Leine führen, rote Schrift Vergiftungsgefahr"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-76757292": {
+        "queries": [
+          "Asphaltweg zu einer kleinen Brücke mit Leitplanke und Feldern im Sonnenschein",
+          "Privatbrücke mit zwei kleinen Schildern an beiden Seiten unter blauem Himmel"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-27446122": {
+        "queries": [
+          "Schild abbrechende Steilküste Lebensgefahr vor dem Meer",
+          "Warnschild am Kliff mit blauem Wasser, Horizont und blühenden Wegwarten"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-156353149": {
+        "queries": [
+          "weißes DB-Schild an Metallstange mit Piktogramm Leitung und Blitz zwischen kahlen Birken",
+          "Bahnschild Stromschlag-Dreieck und Verbot auf Waggon zu klettern"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-7601266": {
+        "queries": [
+          "rot durchgestrichenes Streichholz-Schild unter gelber Warntafel auf einer Wiese",
+          "gelbes Schild Vorsicht Deponiegas mit Verbot offenes Feuer im Gras"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-108647030": {
+        "queries": [
+          "altes Emailleschild Deutsches Reichs-Strafgesetzbuch unverwahrtes Feuer und Licht",
+          "Beiges Metallschild mit viel Text, Geldstrafe bis zu DM 60 oder Haft bis vierzehn Tage"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-50671765": {
+        "queries": [
+          "Schild Ruine Tannenfels Betreten auf eigene Gefahr, Treppe im Winter verboten",
+          "weißes Schild mit rotem Feld an dunklem Felsen, Eltern haften für ihre Kinder, Gemeindeforstbetrieb"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-50914820": {
+        "queries": [
+          "Weißes Schild mit grüner Fraktur-Schrift unter einem kleinen Holzdach im Wald",
+          "Schild Historische Anlage Betreten auf eigene Gefahr grüne Schrift"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-61379206": {
+        "queries": [
+          "Schild Lebensgefahr bei Mühlenbetrieb",
+          "Weißes Schild Achtung Mühlenbetrieb vor brauner Holzmühle mit Backsteinsockel"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-72302293": {
+        "queries": [
+          "Schild Afrikanische Schweinepest mit durchgestrichenem Wildschwein",
+          "Mehrsprachige Tafel Speisereste nur in verschlossene Müllbehälter, rotes Schild im Wald"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-116128617": {
+        "queries": [
+          "Warnschild Eichenprozessionsspinner Allergiegefahr an der Landstraße",
+          "Reflektierendes Warndreieck mit weißem Zusatzschild, im Hintergrund ein weißes Auto auf der Straße und kahle Bäume"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-27068003": {
+        "queries": [
+          "rotes Schild Das Betreten des Dammes ist verboten mit Fußabdrücken",
+          "Verbotsschild mit zwei durchgestrichenen Schuhsohlen vor Brennnesseln und Weidenbaum"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-72137046": {
+        "queries": [
+          "Hochformat, rundes Schild mit Fußgänger und Fahrrad auf Metallstange in trockener Wiese bei Abendrot",
+          "Verbotsschild Fußgänger und Fahrrad mit Zusatzschild Lebensgefahr auf der Wiese"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-69306768": {
+        "queries": [
+          "Holzstiege über Weidezaun mit Schild Vorsicht Spannung in der Heide",
+          "Hunde bitte anleinen Schild neben Zaunübergang aus Holz an einer Wiese"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-63963934": {
+        "queries": [
+          "Schaltkasten mit gelben Zahlenschildern und Ex-Warndreieck neben einem Busch",
+          "grüner Gasschrank mit Graffiti und Stadtwerke Bad Homburg Aufkleber"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-20151177": {
+        "queries": [
+          "rundes rotes Schild mit Helm-Gesicht an Spielplatz mit Holzpfosten und Fichten",
+          "Verbotsschild Helm durchgestrichen über grünem Schild Für Hunde verboten"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-15303645": {
+        "queries": [
+          "Schild Betreten der Planie verboten am grünen Maschendrahtzaun",
+          "weißes Schild mit rotem Rand und dicken schwarzen Buchstaben hinter Stacheldraht, gelbe Blumen im Hintergrund"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-4614447": {
+        "queries": [
+          "Blindgänger-Warnschild mit Totenkopf vor Hügel und lila blühender Wiese",
+          "Schild Munitionsgelände betreten verboten auf rotem Pfosten, Wolkenhimmel"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-156353147": {
+        "queries": [
+          "gelbes Hochspannung-Lebensgefahr-Schild unter dem Bahnsteigdach vor blauem Himmel",
+          "Dachecke mit kleinem Warnschild und Stromleitungen am blauen Himmel"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-92623430": {
+        "queries": [
+          "Asphaltweg im Park mit Warnschild für Frisbee-Spieler unter Bäumen mit dunkelroten Blättern",
+          "Schild Achtung Frisbee Spieler im Park am Weg"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-59363483": {
+        "queries": [
+          "Weißes Schild mit rotem Rand im Laub, Aufschrift Absturzgefahr",
+          "Schild Steilufer Vorsicht Absturzgefahr Stadt Putbus"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-18266448": {
+        "queries": [
+          "Schild Blitzschlaggefahr an roter Sandsteinmauer, Ruinengelände bei Gewitter verlassen",
+          "kleines weißes Warnschild an Burgmauer aus rotem Stein, dunkler Hintergrund links"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-15478565": {
+        "queries": [
+          "graues Schild Bürgermeisteramt mit gelber Raute vor Lattenzaun und Bäumen",
+          "Schild Marienschlucht Betreten auf eigene Gefahr Nahaufnahme am Holzzaun"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-50916555": {
+        "queries": [
+          "Gelbes Verbotsschild auf Pfosten vor Tannenwald und weißem Haus, darunter Steinmauer",
+          "gelbes Schild Betriebsgelände Betreten verboten Lebensgefahr"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-84802479": {
+        "queries": [
+          "Schild Privater Wanderweg des Landes Niedersachsen Betreten auf eigene Gefahr",
+          "Blaues Rundschild mit Fußgängern, zugewachsen von grünen Blättern neben Birkenstamm"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-50916162": {
+        "queries": [
+          "Vorsicht Flurförderzeuge Schild neben Holzstapel",
+          "Blaues Warnschild mit Gabelstapler-Symbol vor einem riesigen Stapel Baumstämme an der Straße"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-10001099": {
+        "queries": [
+          "gelbes Schild am Holzzaun, Betreten der Baustelle verboten, Eltern haften für ihre Kinder",
+          "Baustellenschild gelb mit schwarzem Balken Eltern haften"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-80899135": {
+        "queries": [
+          "Rostiges Sprengsignale-Schild unter gelber Tafel im lichten Birkenwald",
+          "gelbes Schild Vorsicht Sprengarbeiten mit Uhrzeiten"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-70548744": {
+        "queries": [
+          "Vorsicht Hochdruck Schild über zwei Manometern",
+          "Schwarz-Weiß-Foto von zwei Druckmessern und Thermometern an einer weißen Wand mit Emailleschild"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-34995899": {
+        "queries": [
+          "Warnschild bei Gewitter Bereich räumen vor blauem Himmel mit Wolken und Wiese",
+          "Schild Achtung Blitzspannung mit Blitz und fallender Figur im roten Kreis"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-41233443": {
+        "queries": [
+          "Baumgruppe im Gegenlicht, Straße mit Vorfahrt-achten-Schild und Laterne unter Wolkenhimmel",
+          "hohe dunkle Eichen an einer Straßenkreuzung mit Wohnhaus mit rotem Ziegeldach"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-warning-signs-de-81741753": {
+        "queries": [
+          "Aushang Gefahr durch herabfallende Äste mit rotem Warndreieck",
+          "Dreisprachiger Zettel Achtung herabfallende Äste, Trockenheit und Hitze, Park"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-64953818": {
+        "queries": [
+          "Straßenkarte mit orangen Markierungen von Detmold bis Aquisgrana und blauen Linien zu den Namen",
+          "Karte Ruhrgebiet mit orangen Pins bei Duisburg, Essen und Dortmund"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-75628622": {
+        "queries": [
+          "Einfarbig graue Deutschlandkarte ohne Städte, nur schwarze Kürzel für Regionen",
+          "Graue Deutschlandkarte mit Buchstabenkürzeln wie SBH, NW und SO"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-5184854": {
+        "queries": [
+          "Karte mit Nordsee und Ostsee, grauen Nachbarländern und Landschaften wie Eifel und Odenwald",
+          "Bunte Deutschlandkarte mit Bundesländern, Landschaftsnamen und Hauptstädten"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-52172002": {
+        "queries": [
+          "Deutschlandkarte Hemerobieindex in Grün und Gelb mit schwarzen Landesgrenzen",
+          "Karte Hemerobie 2012, gelbe Flächen in Niedersachsen und Sachsen-Anhalt, grün in den Bergen"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-52112027": {
+        "queries": [
+          "Deutschlandkarte Schutzgebiete in dunkelgrün und gelb",
+          "Karte Anteil Schutzgebiete 2015, große grüne Flächen im Bayerischen Wald und Schwarzwald"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-115982171": {
+        "queries": [
+          "Stromtrasse als roter Strich auf Landkarte zwischen Kelsterbach und Nürnberg",
+          "Karte mit roter Linie von Borken über Trennfeld nach Ludersheim"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-52111886": {
+        "queries": [
+          "Karte Freiraumfläche 2012, Deutschland in Grün, gelbe Flecken bei Großstädten",
+          "Grüne Deutschlandkarte Anteil Freiraumfläche mit kleiner Datenalter-Karte unten rechts"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-37249423": {
+        "queries": [
+          "Graue Karte mit gelb umrandeten Bundesländern und Linien zwischen Osnabrück und Jena",
+          "Deutschlandkarte mit Städten und Jahreszahlen bei Osnabrück, Halle, Erfurt und Jena"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-64953894": {
+        "queries": [
+          "Karte mit drei orangen Pins bei Leipzig, Riesa und Dresden",
+          "Straßenkartenausschnitt Sachsen mit Markierungen und lateinischen Ortsnamen Lipsia und Dresda"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-52171696": {
+        "queries": [
+          "Karte mit grünen Inseln auf lachsfarbenem Grund, Titel mit größer als 50 km²",
+          "Orange Deutschlandkarte mit vielen kleinen grünen Flecken, unzerschnittene Freiräume über 50 Quadratkilometer"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-139819884": {
+        "queries": [
+          "Hellgrüne Deutschlandkarte mit Pins in einem großen beigen Kreis und Legende Zukunftszentrum",
+          "Karte der Zukunftszentren mit Pins und nummerierter Legende rechts"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-122936244": {
+        "queries": [
+          "Reliefkarte Deutschland mit schwedischem Text Läget för Düsseldorf",
+          "Bildschirmfoto einer Karte mit grünem Tiefland und braunen Bergen und schwedischer Bildunterschrift"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-120469790": {
+        "queries": [
+          "Deutschland aus blauen Quadraten mit Logos von Radiosendern in Kästen"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-18690167": {
+        "queries": [
+          "schwarzweiße Landkreiskarte Deutschland mit einzelnen schwarz ausgefüllten Kreisen",
+          "Deutschlandkarte mit weißen Landkreisen, ein paar schwarz markierte Kreise im Norden und im Osten"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-52111473": {
+        "queries": [
+          "Gelb-schwarze Deutschlandkarte Bodenversiegelungsgrad mit dunklen Flecken im Ruhrgebiet",
+          "Karte zur Versiegelung des Bodens, Deutschland gelb mit schwarzen Städten, Legende rechts"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-27713352": {
+        "queries": [
+          "Umrisskarte Deutschland mit Nürburgring, Hockenheim und AVUS Berlin",
+          "Karte mit drei schwarzen Punkten für die Rennstrecken Nürburgring, Hockenheim und AVUS samt Jahreszahlen"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-15335195": {
+        "queries": [
+          "grünes Deutschland neben gelben und magentafarbenen Flächen mit weißem Rand",
+          "Karte mit grünem Deutschland und bunten Gebieten in Gelb, Blau und Pink daneben auf blauviolettem Hintergrund"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-177782111": {
+        "queries": [
+          "Deutschlandkarte in Schwarz und Hellblau mit Prozentwerten, Bayern 39,3",
+          "Karte Stärkste Parteien in den Bundesländern mit Prozentzahlen"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-165913833": {
+        "queries": [
+          "Karte Grundwasser Deutschland in Grün und Rot mit Flussnamen in Kästen",
+          "Hier stimmt die Chemie nicht, Karte mit roten Flächen im Nordwesten"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-9459854": {
+        "queries": [
+          "Hellblaue Landkarte von Nordrhein-Westfalen, in der Mitte ein Gebiet mit der Beschriftung Soest",
+          "Karte von NRW in hellblau mit Soest und Bielefeld beschriftet"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-64888064": {
+        "queries": [
+          "Standorte der FAS und ASM Ausbildung Karte",
+          "Hellgrüne Deutschlandkarte mit Landeshauptstädten und gelben Nummern von 1 bis 10"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-37790745": {
+        "queries": [
+          "Bunte Deutschlandkarte in gelb, grün, rosa und hellblau ohne Beschriftung",
+          "Karte der Bundesländer in vier Farben, völlig ohne Zahlen und Namen"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-64954024": {
+        "queries": [
+          "Straßenkarte mit blauer Markierung bei Frankfurt und Beschriftung Francoforte",
+          "Karte Hessen mit orangen Pins bei Kassel, Hanau, Offenbach und Darmstadt"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-52172377": {
+        "queries": [
+          "Lila Deutschlandkarte, auf der Straßen und Städte wie Berlin und Hamburg dunkel hervortreten",
+          "Karte Anteil Verkehrsfläche Deutschland lila mit Straßennetz"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-20507378": {
+        "queries": [
+          "Deutschlandkarte grau mit rot markiertem Berlin",
+          "Graue Karte der Bundesländer, bei der nur Berlin rot eingefärbt ist"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-37790747": {
+        "queries": [
+          "Bunte Deutschlandkarte mit großen schwarzen Zahlen von 1 bis 16",
+          "Bundesländer-Karte, jedes Land nummeriert, Bayern ist die 10"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-46629980": {
+        "queries": [
+          "Karte von Nordrhein-Westfalen, ganz in Dunkelblau, in der Mitte groß Dortmund",
+          "Dunkelblaue NRW-Karte mit weißen Grenzen und weißer Schrift"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-52172279": {
+        "queries": [
+          "Karte Anteil Landwirtschaftsfläche Deutschland in Olivgrün und Gelb",
+          "Deutschlandkarte in gelbgrünen Tönen, die den Anteil der Landwirtschaft zeigt"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-61870409": {
+        "queries": [
+          "Bunte Deutschlandkarte mit vielen grünen Punkten und Ortsnamen und Tannenlogo oben links",
+          "Karte Beschäftigungsorte von Forsttechnikern mit grünen Punkten"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-84859961": {
+        "queries": [
+          "Karte der Bernstein-Standorte in Deutschland mit Weltkarte oben links",
+          "Hellblaue Deutschlandkarte mit weißen Linien zwischen Städten, roten Kreisen und englischer Legende"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-51507938": {
+        "queries": [
+          "Kartenausschnitt mit Rhein, Rur und Erft zwischen Aachen und Düsseldorf",
+          "Beige Karte mit schwarzen Ortspunkten Reuschenberg, Setterich und Eicks"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-25285475": {
+        "queries": [
+          "Karte DECCA-Kette mit Senderstandorten Zeven, Brilon, Coburg und Stadtkyll",
+          "Deutschlandkarte mit drei schwarzen Linien von Brilon zu einem grünen, roten und lila Punkt"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-52172127": {
+        "queries": [
+          "Türkisgrüne Kreiskarte Effektive Maschenweite mit Großstädten beschriftet",
+          "Deutschland nach Landkreisen in Grün und Türkis, Frankfurt am Main und Nürnberg mit Namen"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-40080195": {
+        "queries": [
+          "Deutschlandkarte mit roten Ländergrenzen, koreanischen Schriftzeichen und rosa Pfeilen zu Bremen und Berlin",
+          "Bundesländerkarte mit koreanischer Beschriftung"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-194485111": {
+        "queries": [
+          "Neun kleine blaue Deutschlandkarten mit Jahreszahlen und bunter Farbskala rechts unten",
+          "Feinstaub PM10 Karten von 2000 bis 2008 in Blau, Umweltbundesamt"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-44292110": {
+        "queries": [
+          "Skizze der Bahnstrecke von Valentin/Farge über Hagen nach Sandbostel mit roten Haltepunkten",
+          "Streckenplan mit schwarzer Linie, blauer Weser und Bundesstraßen B 6, B 71 und B 74 bei Bremerhaven und Bremervörde"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-18394860": {
+        "queries": [
+          "Graue Karte von Deutschland mit Straßennetz und einem roten Strich von Schleswig-Holstein nach Hamburg",
+          "Deutschlandkarte mit rot eingezeichneter Straße im Norden bei Hamburg"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-39732610": {
+        "queries": [
+          "Alte Kriegskarte mit roten Linien und blauen Pfeilen bei München und Innsbruck",
+          "Karte mit Frontverlauf im Mai bei Salzburg, Linz und Brenner, Beschriftung Austria"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-52171933": {
+        "queries": [
+          "Karte mit sehr wenigen grünen Gebieten, Titel größer als 100 km², Alpenrand grün",
+          "Orange Deutschlandkarte mit nur wenigen grünen Flecken, unzerschnittene Freiräume über 100 Quadratkilometer"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-40305785": {
+        "queries": [
+          "Deutschlandkarte mit vielen orangen Punkten für Firmenstandorte und Legende unten rechts",
+          "Grüne Karte der Bundesländer mit Standortmarkierungen rund um Kassel und einer langen Firmenliste"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-175753332": {
+        "queries": [
+          "Deutschlandkarte mit tausenden roter Kreise auf grünem Relief",
+          "Reliefkarte mit dicht verteilten roten Ringen entlang von Elbe und Rhein"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-52111975": {
+        "queries": [
+          "Braune Deutschlandkarte Reliefenergie mit dunklen Gebirgsregionen",
+          "Höhenunterschiede Deutschland in Braun und Beige, Legende in Metern bis 1640"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-107838384": {
+        "queries": [
+          "Bunte Karte in Blau, Gelb, Orange und Grün mit Beschriftung Landesverband Nordrhein-Westfalen",
+          "Deutschlandkarte mit farbigen Landesverbänden und Bezirksgruppe Bayern"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-maps-germany-34924203": {
+        "queries": [
+          "Kleine grüne Karte von Deutschland, bei der Berlin, Hamburg und Bremen violett eingefärbt sind",
+          "Grüne Deutschlandkarte mit lila markierten Stadtstaaten"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-71367330": {
+        "queries": [
+          "Foto vom Ufer mit Steg, kleinem Boot und weißen Ausflugsschiffen in der Ferne",
+          "Möwen am wolkenlosen blauen Himmel über dem See, links ein Steg"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-52904966": {
+        "queries": [
+          "blaues Schild Stopp Mensch Dein Revier endet hier",
+          "Kiesweg im Vorfrühling mit kahlen Büschen, daneben ein blaues Hinweisschild und liegengebliebene Plastikflaschen"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-59356883": {
+        "queries": [
+          "Waldiger Berg am Seeufer, ruhiges Wasser im Vordergrund, einzelne weiße Wolken",
+          "Segelboote im kleinen Hafen vor einem steilen Waldhügel"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-127269470": {
+        "queries": [
+          "Abendsonne, Kiesstrand zwischen grünen Bäumen, Segelboote in der Ferne",
+          "Flussmündung in den See mit Pavillon auf der Ufermauer"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-40223033": {
+        "queries": [
+          "Betonplatz am Wasser, Schatten im Vordergrund, hinten ein Bootssteg und Spaziergänger mit Hund",
+          "langer Steg über den See mit Wolkenhimmel und einem Findling links"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-4066030": {
+        "queries": [
+          "Blick durch Baumkronen auf Ausflugsschiff, Segler und Häuser am bewaldeten Hang",
+          "Fahrgastschiff mit österreichischer Flagge neben einem Segelboot"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-63746208": {
+        "queries": [
+          "verschneite Alpen hinter Häusern am Seeufer mit zwei Segelbooten",
+          "Blick von Konstanz auf Münsterlingen und die Schweizer Berge"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-92164003": {
+        "queries": [
+          "Drohnen-Rundumpanorama von Konstanz mit Rheinbrücke",
+          "Luftaufnahme der Stadt am Seeufer, türkisgrünes Wasser und dramatische Wolken, 360 Grad"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-59356956": {
+        "queries": [
+          "Luftschiff am Wolkenhimmel, darunter graues Wasser und ein bewaldeter Uferstreifen"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-52933815": {
+        "queries": [
+          "mächtige weiße Gewitterwolke über kahlen Bäumen am Kiesufer",
+          "Blauer Himmel mit riesiger Cumulus-Wolke, unten ein Strand aus Kies und rechts das Wasser"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-52925603": {
+        "queries": [
+          "Der See glänzt am Horizont hinter dunklem Wald, Wolkenlücke mit hellem Licht",
+          "Blick von oben über Tannenwälder und Wiesen auf den fernen See bei Sonnenuntergang"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-54418100": {
+        "queries": [
+          "Sonne bricht durch dunkle Wolken und spiegelt sich im See",
+          "Dunkler Abendhimmel über dem Wasser, Silhouette eines bewaldeten Ufers, Lichtstreifen auf den Wellen"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-3420506": {
+        "queries": [
+          "Balkengrafik auf Französisch, Phosphor in mg pro Kubikmeter von 1955 bis 2005, Höhepunkt um 1980",
+          "Diagramm zum Phosphorgehalt im Bodensee mit rot-gelben Balken"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-80476157": {
+        "queries": [
+          "Altes Urlaubsfoto vom Dampfer, rotes Geländer, Leuchtturm und Häuser am Ufer",
+          "Deutschlandfahne am Schiffsheck mit Blick auf Lindau"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-125735580": {
+        "queries": [
+          "Panoramablick auf Hafeneinfahrt, Segelboote am Steg und ein Fahrgastschiff, Sommerwetter",
+          "Lindauer Hafen von oben mit Löwe und Leuchtturm"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-113868053": {
+        "queries": [
+          "Hängende Zweige eines kahlen Baums vor orangem und violettem Abendhimmel am Wasser",
+          "Weide als Silhouette im Sonnenuntergang am See"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-119844705": {
+        "queries": [
+          "Möwenschwarm im Flug vor Gewitterwolken",
+          "Dutzende Möwen als schwarze Silhouetten am blauen Himmel"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-28058039": {
+        "queries": [
+          "Eine leere Parkbank mit Betonfüßen auf einer Wiese, dahinter eine junge Birke mit hellgrünem Laub und Gebüsch",
+          "Holzbank unter einer Birke im Frühling"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-54912495": {
+        "queries": [
+          "Schilffeld im Winter vor einem See mit schneebedeckten Hügeln",
+          "Braunes Schilf am Ufer, dahinter blaues Wasser, eine kleine Wolke am wolkenlosen Himmel"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-36806058": {
+        "queries": [
+          "Historische Ansichtskarte, Schaufelraddampfer mit rauchendem Schornstein vor grünem Ufer, rotes Gedicht oben links",
+          "alte Postkarte Gruss vom Bodensee mit Raddampfer"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-175225036": {
+        "queries": [
+          "alte Landkarte vom Bodensee mit lateinischer Beschriftung",
+          "historische kolorierte Karte, Segelschiffe auf dem See, Zierkartusche unten rechts"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-59356877": {
+        "queries": [
+          "Vom Schiff aus fotografiert: kleine Stadt am See, Tannenwald dahinter, Spiegelung im grünen Wasser",
+          "Uferort mit weißen Gebäuden und gelbem Baukran vor einem bewaldeten Hang"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-886243": {
+        "queries": [
+          "Weite graue Kieselfläche am Seeufer mit kahlen Bäumen dahinter",
+          "trockengefallener Kiesstrand bei Niedrigwasser im Winter"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-203671524": {
+        "queries": [
+          "Frühlingswiese mit Nadelwald, Kühe im Gras, weit unten der See",
+          "Aussicht von grüner Hügelwiese auf den See und die Stadt im Tal"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-60025657": {
+        "queries": [
+          "kleine Fähre weit draußen auf dem Wasser unter Quellwolken",
+          "Blick über den dunkelblauen See auf ein einzelnes Fährschiff am Horizont"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-23936109": {
+        "queries": [
+          "Ruhiger See an einem sonnigen Morgen, Laub rechts und links, am anderen Ufer ein Ort am Hang",
+          "Seeblick zwischen Buchen hindurch, abgestorbener Ast liegt im flachen Wasser"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-59356917": {
+        "queries": [
+          "Großer blauer Himmel mit weißen Wolken, unten schmaler Uferstreifen und glattes Wasser",
+          "Himmel voller Schleierwolken über dem See, rechts ein kleiner Ort am Hang"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-59356945": {
+        "queries": [
+          "Ein Luftschiff schwebt in einer Wolkenlücke am blauen Himmel",
+          "Zeppelin mit gelber Aufschrift vor Wolkenhimmel ohne Land"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-30264762": {
+        "queries": [
+          "Fähre ganz klein am Horizont im Dunst über dem See",
+          "Verschwommenes Schiff am Horizont, darunter dunkelblaues Wasser, darüber hellgrauer Himmel ohne Land"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-78766820": {
+        "queries": [
+          "nasses Kopfsteinpflaster in dunkler Altstadtgasse",
+          "Foto einer regennassen Gasse am Abend, schräg aufgenommen, orange erleuchtete Fenster rechts"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-119844704": {
+        "queries": [
+          "Sonne über dem See, Motorboot nahe einer Steinmole, Holzpfähle ragen aus dem Wasser",
+          "Boot fährt in den Hafen bei untergehender Sonne, Spiegelung im Wasser"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-59356991": {
+        "queries": [
+          "Nahaufnahme Zeppelin mit gelber Schrift vor tiefblauem Himmel",
+          "Das Luftschiff fliegt schräg nach rechts, quer durch den Himmel zieht ein heller Wolkenschleier"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-155769863": {
+        "queries": [
+          "Glutroter Sonnenuntergang mit dunklen Wolken und Spiegelung im Wasser",
+          "Rotorangener Abendhimmel hinter Baumsilhouetten am Ufer"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-57937649": {
+        "queries": [
+          "Panoramafoto von der Fähre mit Auto auf dem Deck und weitem blauem See",
+          "Fährdeck mit rotem Geländer, ein Auto und freier Blick über das Wasser bis zum fernen Ufer"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-119844707": {
+        "queries": [
+          "Graureiher, Boot mit Schweizer Flagge und Segelboot bei Wind auf dem See",
+          "Reiher auf Pfahl im Wasser neben rot-weißem Rautenschild"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-78769632": {
+        "queries": [
+          "Stürmisch bewegtes dunkelgraues Wasser mit Bergen im Dunst",
+          "Wellen auf dem See bei Regenwetter, graue Wolken, bewaldete Uferlinie"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-71355816": {
+        "queries": [
+          "blaue Stunde am See mit dunklen Wolken und einem Seezeichen links",
+          "Abenddämmerung, goldene Lichtstreifen über fernen Bergen am ruhigen Wasser"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-lake-constance-73367412": {
+        "queries": [
+          "Lange Reihe morscher Pfähle am Kieselstrand, neblig-grauer Himmel, schwarzweiß",
+          "Schwarzweißfoto Holzpfähle im glatten Wasser"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-94961509": {
+        "queries": [
+          "Torte mit glänzender Schokoglasur und dunklen Tropfen am Rand auf Goldkarton",
+          "Sahnetorte mit dreieckigen Schokoplatten und fünf Kirschen oben"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-127491302": {
+        "queries": [
+          "Von oben: runde Sahnetorte mit langen Kirschstielen, dunklen Röllchen in der Mitte, daneben eine Colaflasche",
+          "Torte in Pappschachtel mit Kirschen mit Stiel und Schokoröllchen"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-140843897": {
+        "queries": [
+          "Tortenstück mit Kirsche und Plastiklöffel auf glänzender Tischplatte, im Hintergrund Stühle und Leute",
+          "Kuchenstück auf Papierteller auf braunem Granittisch im Imbiss"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-41487464": {
+        "queries": [
+          "Sahnetorte mit Schokoraspeln am Rand und roten Kirschen im Kreis",
+          "Torte in Karton von oben mit glatter weißer Sahnemitte und acht Kirschen"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-131070959": {
+        "queries": [
+          "Rezeptbild mit Eiern, Butter, Zucker, Vanille und Kirschwasserflasche rund um eine Kirschtorte, Hintergrund schwarz-rot-gold",
+          "Zutaten-Grafik mit armenischer Schrift und Torte in der Mitte"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-22647493": {
+        "queries": [
+          "Biskuit in Streifen geschnitten auf dem Backblech mit rosa Pinsel",
+          "Kuchenstreifen auf Backpapier neben einem Lineal"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-130777355": {
+        "queries": [
+          "Ein weißes Stück mit hellen Schokospänen hinter einem dunklen Stück mit Kirsche auf der Sahnehaube",
+          "zwei Tortenstücke in heller Schachtel, ein weißes und ein dunkles"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-75636934": {
+        "queries": [
+          "kleiner Kuchen mit Schokodrops und Sirupschlieren",
+          "dunkler Schokokuchen mit Puderzuckerherz auf Teller mit lila Muster"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-22647492": {
+        "queries": [
+          "Sahne auf Biskuitplatte gestrichen mit vier Kirschen am Rand",
+          "Backpapier mit flacher Sahneschicht und einer Reihe Kirschen"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-40204347": {
+        "queries": [
+          "dreistöckige Hochzeitstorte mit dunkler Glasur und silbernen Bändern",
+          "Torte mit rosa Pfingstrosen oben vor Steinmauer"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-40204345": {
+        "queries": [
+          "dunkles Tortenstück auf blauer Tischdecke, goldgelber Tellerrand",
+          "Schokoladentorte mit heller Creme auf eckigem Teller mit Gabel"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-24902456": {
+        "queries": [
+          "Sahnetorte mit Schokoladenlocken in der Mitte, Schachtel und weißes Spitzendeckchen"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-135927969": {
+        "queries": [
+          "angeschnittene Torte mit Kirschfüllung vor heller Holzwand",
+          "Halbe Schwarzwälder Torte mit Schokoraspeln, Sahnetupfen und dunklen Kirschen, im Schnitt die Kirschschicht zu sehen"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-40764832": {
+        "queries": [
+          "angeschnittene Torte mit braunen Schokoraspeln auf Holztisch",
+          "runde Torte auf weißem Teller, Schnittfläche gelber Biskuit"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-64169274": {
+        "queries": [
+          "Tortenstück mit Schokoladenlocken und Gabel neben einer Tasse Kaffee",
+          "Kirschtorte im Café, weißer Teller, dunkelroter Tisch, rosa Bonbon auf der Sahne"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-89859091": {
+        "queries": [
+          "Kuchenvitrine mit Schild Tk. 1950 und Special Black Forest Cake",
+          "zwei Torten in Bäckereivitrine mit Preisschild Black Forest Cake 1500gm"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-22647628": {
+        "queries": [
+          "Torte mit Schokoraspeln in der Mitte und roten Kirschen rundherum auf blauem Blumenteller",
+          "Kirschtorte von oben auf Holztisch mit Kranz aus Sahnetupfen"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-22647499": {
+        "queries": [
+          "angeschnittene Torte mit Schokoladenschild Geburtstagsaufschrift und Kirschen",
+          "Torte auf Spitzendeckchen, Anschnitt zeigt helle und dunkle Biskuitstreifen"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-103823792": {
+        "queries": [
+          "Tortenstück Nahaufnahme mit roter Kirsche auf Sahnetupfen, weißer Untergrund",
+          "Das Kuchenstück mit den groben dunklen Schokoraspeln und der Kirsche auf weißer Sahne"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-20665407": {
+        "queries": [
+          "angeschnittene Torte mit Cocktailkirschen vor weißem Hintergrund",
+          "Schwarzwälder Kirschtorte freigestellt, ein Stück fehlt, rote Kirschen oben im Kreis"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-101159653": {
+        "queries": [
+          "Sahnetorte mit Schokoladendeko, Kirschen und rotem Geleedreieck, Schokoraspeln am Rand",
+          "Torte mit Schild Tort Czarny Las in der Vitrine"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-75454370": {
+        "queries": [
+          "Torte von oben mit vielen roten Kirschen im Kreis und feinen Schokoraspeln",
+          "Kirschtorte auf weißer Spitzenunterlage mit einer Kirsche in der Mitte"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-40897384": {
+        "queries": [
+          "zwei Tortenstücke von oben auf weißem Teller mit Schokostreuseln",
+          "Draufsicht zwei Stücke Torte mit je einer Kirsche"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-108061123": {
+        "queries": [
+          "zwei Kuchenstücke in Pappschachtel, links dunkle und rechts weiße Schokolade",
+          "Von oben fotografiert: ein Stück mit dunklen Locken, daneben eins mit weißen Schokoflocken und rosa Sahnehäubchen"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-22647491": {
+        "queries": [
+          "Biskuitrolle als Schnecke auf gelbem Tortenboden mit Beeren",
+          "aufgerollter Schokobiskuit mit Sahnespirale und Heidelbeeren auf Blümchenteller"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-114667715": {
+        "queries": [
+          "angeschnittene Torte mit blauer Kerze vor blauem Himmel",
+          "Ich halte ein Stück Schokotorte mit sichtbaren Schichten und einer blauen Geburtstagskerze in der Hand"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-2564240": {
+        "queries": [
+          "Kirschtorte auf Porzellanteller mit blauem Rand neben einer Glasflasche mit Holzstiel",
+          "Tortenstück draußen vor grauem Container und Flasche"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-114667722": {
+        "queries": [
+          "Das Foto von der Mini-Torte mit Schokobruch ringsum, die ich draußen unter blauem Himmel hochhalte",
+          "kleine ganze Torte mit blauer Kerze und großen Schokoladenplatten am Rand"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-126280931": {
+        "queries": [
+          "Torte mit brennender rosa Kerze und Kirschen auf Sahnetupfen",
+          "Geburtstagstorte mit angezündeter rosa Kerze, ringsum rote Kirschen und in der Mitte Schokosplitter"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-black-forest-cake-50042478": {
+        "queries": [
+          "Café-Vitrine mit vielen Kuchen abends durch die Scheibe, Leuchtschild Kandulski",
+          "beleuchtete Kuchentheke im Café mit Schild Płatność kartą do 25 zł"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-currywurst-58220271": {
+        "queries": [
+          "Currywurst mit Petersilie und Wellenpommes auf länglichem Teller",
+          "Sehr breites Bild: eine lange Wurst unter brauner Soße mit gehackten Kräutern, Wellenpommes obendrauf"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-currywurst-123055761": {
+        "queries": [
+          "Nahaufnahme vom Teller mit aufgeschnittener Wurst, Currypulver und Soßenresten auf einem Holztisch",
+          "angegessene Currywurst mit Pommes, Messer und Gabel auf Papierserviette"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-currywurst-52989833": {
+        "queries": [
+          "Ganz dicht dran: Pommes frites mit weißer Mayonnaise, links Wurstscheiben in orangeroter Soße",
+          "Nahaufnahme Pommes mit Mayo und Currywurstscheiben"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-currywurst-47888172": {
+        "queries": [
+          "Werbefoto: glänzende Wurststücke in roter Soße mit Currypulver, ohne Hintergrund",
+          "Freigestellte Currywurst-Stücke in weißer Schale mit Holzgabel"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-currywurst-128332392": {
+        "queries": [
+          "Currywurst Pommes Mayo auf dem Pappteller",
+          "Pommes mit Mayonnaise und Currywurst mit grünem Piekser auf rostbrauner Tischplatte"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-currywurst-125060579": {
+        "queries": [
+          "Goldbraun gebackenes Blätterteiggebäck mit Wurst innen, schräg fotografiert auf einem hellgelben Teller",
+          "Wurst im Blätterteig auf gelbem Teller"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-currywurst-77922245": {
+        "queries": [
+          "Currywurst scharf, Nahaufnahme mit orangem Pulver auf den Pommes",
+          "Eine dunkelrote Wurst und Pommes, alles mit orangefarbenem Gewürzpulver bestreut, nah fotografiert"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-currywurst-42926826": {
+        "queries": [
+          "Auf dem Tisch im Zug stehen ein Bierglas mit DB Bahn, ein Brötchen und Currywurststücke im Pappschälchen, daneben eine Bordbistro-Karte",
+          "Currywurst und Bier im Bordbistro"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-currywurst-47340270": {
+        "queries": [
+          "Aufgeschnittene Wurst, überzogen mit gelbem Currypulver, steckt eine hölzerne Pommesgabel mittendrin",
+          "Currywurst in weißer eckiger Schale mit Holzpiekser, weißer Hintergrund"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-currywurst-112159804": {
+        "queries": [
+          "Currywurst mit Brötchen und Haake-Beck-Flasche am Imbiss",
+          "Pappschale mit Wurststücken, ein Brötchen obendrauf, dahinter eine Pilsflasche und Preisschilder auf Glas"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-currywurst-47318296": {
+        "queries": [
+          "Curry-Wurst in dicker roter Soße mit Wellenpommes",
+          "Großaufnahme: halbrund gebogene Wurst mit leuchtend roter Soße und gewellten Pommes auf weißem Teller"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-currywurst-67025687": {
+        "queries": [
+          "Dicke Wurstscheiben mit gelbem und rotem Gewürz, oben dicke Pommes und ein Holzspieß, Draufsicht auf Eichenholz",
+          "Currywurst mit Pommes in der Pappschale auf Holztisch"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-currywurst-122833464": {
+        "queries": [
+          "Auf einem roten Tisch steht ein weißer Teller, die Pommes liegen als Haufen auf der Wurst in brauner Soße",
+          "Currywurst mit Pommes, Petersilie und Kirschtomate auf weißem Teller"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-currywurst-112159799": {
+        "queries": [
+          "Pappteller mit grünem Muster, Wurst, Pommes und ein Glas Paulaner, dahinter eine grüne Brücke über dem Wasser",
+          "Currywurst mit Pommes und Paulaner Bier im Biergarten am Fluss"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-currywurst-261034": {
+        "queries": [
+          "Eine lange Wurst mit Curry, daneben Weißkohlsalat mit Kidneybohne und ein helles Brötchen",
+          "Currywurst mit Krautsalat und Brötchen auf weißem Teller"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-currywurst-113544276": {
+        "queries": [
+          "Draufsicht auf drei Bratwürste mit gelben Maiskörnern, roter Paprika und Champignons in einer blattförmigen Glasschüssel",
+          "Würstchen mit Currypulver und Mais auf einer Glasschale"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-currywurst-22751152": {
+        "queries": [
+          "Bunter Teller mit gewellten Pommes, Dip mit Schnittlauch und einer Wurst mit viel Currypulver, dahinter zwei Gläser",
+          "Currywurst mit Wellenpommes auf buntem Blumenteller"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-currywurst-143107": {
+        "queries": [
+          "Auf einer roten Tischdecke liegt eine ganze Wurst mit Curry neben Pommes mit weißem Kräuterquark",
+          "Currywurst mit Pommes und Dip auf Pappteller, roter Untergrund"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-currywurst-143110": {
+        "queries": [
+          "Wurst mit Currypulver und eine Scheibe Weißbrot auf weißem Pappteller",
+          "Eine Wurst in dunkler Soße auf dem Teller, daneben nur ein Stück Toastbrot, alles auf rotem Tisch"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-currywurst-8893701": {
+        "queries": [
+          "Eine braune Wurst in roter Soße, darüber Pommes, links Tomatenscheibe mit Sprossen und Kichererbsen, Messer am Rand",
+          "Currywurst mit Pommes, Tomate und Gurke auf eckigem weißem Teller"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-currywurst-16099092": {
+        "queries": [
+          "Picknick im Freien: weißer Plastikteller auf roter Decke mit Bratwurst, Ketchup, Gabel und Tomatenvierteln",
+          "Wurst mit Brötchen und Tomaten auf Plastikteller im Gras"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-currywurst-4979711": {
+        "queries": [
+          "Wurststücke in roter Soße mit Kartoffelspalten auf blauem Teller",
+          "Auf einem blauen Teller liegen kleine Wurstscheiben in Tomatensoße und goldene Ofenkartoffeln"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-currywurst-6791451": {
+        "queries": [
+          "Currywurst und Pommes von oben auf Pappteller im Sonnenlicht",
+          "Die Wurst ist dick mit Ketchup und gelbem Currypulver bedeckt, daneben liegen helle Pommes auf grauem Untergrund"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-currywurst-75993175": {
+        "queries": [
+          "Teller mit Wurst und Pommes auf Holztisch, rechts ein Glas Astra, hinter dem Geländer ein roter Zug",
+          "Currywurst und Astra-Bier am Fenster mit Blick auf den Bahnsteig"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-currywurst-69443047": {
+        "queries": [
+          "Currywurst mit Rockfritten in Papiertüte und Mayo",
+          "Von oben: Wurststücke mit Gewürz, ein Schälchen Mayonnaise, daneben Kartoffelecken in einer spitzen Papiertüte"
+        ],
+        "check": "blind-pick"
+      },
+      "commons-fernsehturm-148483601": {
+        "queries": [
+          "Fernsehturm unter knallblauem Himmel mit einem dünnen Wolkenband, Platz mit Brunnen unten links",
+          "Sonniger Blick auf Berliner Dächer, Fernsehturm, blauer Himmel, Fensterreflexion"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Berliner Fernsehturm"
+        ]
+      },
+      "commons-fernsehturm-127718895": {
+        "queries": [
+          "Handyfoto Fernsehturm bei Regenwetter, dicke graue Wolken, Oberleitungen",
+          "Fernsehturm von unten fotografiert unter grauem bedecktem Himmel mit Straßenlaterne"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Berliner Fernsehturm"
+        ]
+      },
+      "commons-fernsehturm-148483572": {
+        "queries": [
+          "Fernsehturm rechts im Bild, links das runde C&A-Logo auf dem Dach und ein roter Backsteinturm",
+          "Nahaufnahme Fernsehturm aus dem Fenster mit dünnem Spiegelstrich, graue Wolken, Dächer darunter"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Berliner Fernsehturm",
+          "Rotes Rathaus"
+        ]
+      },
+      "commons-fernsehturm-56981344": {
+        "queries": [
+          "Hochformat Foto vom Fernsehturm von der Kugel bis zur Spitze ohne Gebäude drumherum",
+          "Fernsehturm Kugel und rot-weiße Antenne ganz nah, hellblauer Himmel, kleine Wolken"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Berliner Fernsehturm"
+        ]
+      },
+      "commons-fernsehturm-148483570": {
+        "queries": [
+          "Fensterblick im Querformat, Fernsehturm in der Mitte, rechts ein Kran, grauer Himmel",
+          "Fernsehturm und Rotes Rathaus von oben, Brunnen am unteren Rand, bewölkt"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Berliner Fernsehturm",
+          "Rotes Rathaus"
+        ]
+      },
+      "commons-fernsehturm-144976335": {
+        "queries": [
+          "Orange-rosa Abendhimmel, Stadtpanorama, Fernsehturm und gelber Kran",
+          "Sonnenuntergang über Berlin von oben mit Fernsehturm und bunt beleuchtetem Riesenrad"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Berliner Fernsehturm"
+        ]
+      },
+      "commons-fernsehturm-25631185": {
+        "queries": [
+          "Fernsehturm von unten mit dem Park Inn Hochhaus daneben und tiefblauem Himmel",
+          "Fernsehturm Schaft und Kugel, Sockel mit weißem Faltdach"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Berliner Fernsehturm"
+        ]
+      },
+      "commons-fernsehturm-120477568": {
+        "queries": [
+          "Statuen auf dem Dach eines alten Gebäudes, dahinter der Fernsehturm im blauen Himmel",
+          "Fernsehturm hinter Dachfiguren mit geflügeltem Pferd und goldenem Geländer"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Berliner Fernsehturm",
+          "Altes Museum"
+        ]
+      },
+      "commons-fernsehturm-46723179": {
+        "queries": [
+          "Fernsehturm Spitze im Gegenlicht über Laub",
+          "Fernsehturm Kugel und Antenne hinter dunkelgrünen Baumkronen, wolkenloser blauer Himmel"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Berliner Fernsehturm"
+        ]
+      },
+      "commons-fernsehturm-127719129": {
+        "queries": [
+          "Roter Baukran und Fernsehturm vor dunklem Abendhimmel",
+          "Fernsehturm in der Dämmerung mit Gewitterwolken und Straßenschild Hirtenstraße"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Berliner Fernsehturm",
+          "Hirtenstraße"
+        ]
+      },
+      "commons-fernsehturm-148483568": {
+        "queries": [
+          "Aussicht durch die Scheibe, großes Steingebäude, Brunnen links, Fernsehturm, düsterer Himmel",
+          "Blick von oben auf einen Platz mit türkisem Brunnen und Fernsehturm unter dicken Wolken"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Berliner Fernsehturm"
+        ]
+      },
+      "commons-fernsehturm-148483602": {
+        "queries": [
+          "Fernsehturm in kräftigem Blau, links das C&A-Zeichen und der Rathausturm aus Backstein",
+          "Hochformat Blick auf Fernsehturm und Dächer, Himmel tiefblau, dünne senkrechte Linie im Bild"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Berliner Fernsehturm",
+          "Rotes Rathaus"
+        ]
+      },
+      "commons-fernsehturm-148484674": {
+        "queries": [
+          "Alexanderplatz mit Bahnhofshalle, U-Bahn-Eingang, gelber Tram und Fernsehturm im Hintergrund",
+          "Roter Schriftzug Alexanderplatz am Bahnhof, McDonalds daneben, Oberleitungen vor dem Fernsehturm"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Berliner Fernsehturm",
+          "Alexanderplatz"
+        ]
+      },
+      "commons-fernsehturm-142830894": {
+        "queries": [
+          "Baustelle mit rot-weißen Absperrgittern, dahinter Hochhaus und Fernsehturm",
+          "Fernsehturm links neben hellem Plattenbau, davor Straßenbahn-Oberleitungen und Bauzäune"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Berliner Fernsehturm"
+        ]
+      },
+      "commons-fernsehturm-40718526": {
+        "queries": [
+          "Metallabzeichen, rechteckig, oben Berlin, unten Hauptstadt der DDR",
+          "silberne Anstecknadel mit Berlin Hauptstadt der DDR und Fernsehturm als Relief"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Berliner Fernsehturm"
+        ]
+      },
+      "commons-brandenburg-gate-177205986": {
+        "queries": [
+          "Das Tor in der Dämmerung, goldenes Licht an den Säulen, rechts eine Drehorgel",
+          "Brandenburger Tor im Abendlicht mit einer Drehorgel auf dem Platz"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Brandenburger Tor"
+        ]
+      },
+      "commons-brandenburg-gate-153013884": {
+        "queries": [
+          "Foto steil nach oben auf Säulen und Fries, dahinter blauer Himmel mit Bronzepferden",
+          "grüne Pferdeköpfe der Quadriga von unten gesehen über dem Säulengang"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Brandenburger Tor"
+        ]
+      },
+      "commons-brandenburg-gate-170553759": {
+        "queries": [
+          "Brandenburger Tor vor knallblauem wolkenlosem Himmel",
+          "Das Tor mit Menschenmenge davor, durch die Säulen sieht man in der Ferne die Siegessäule"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Brandenburger Tor",
+          "Siegessäule"
+        ]
+      },
+      "commons-brandenburg-gate-153013935": {
+        "queries": [
+          "verwitterte Säulen des Brandenburger Tors schräg von unten bei grauem Wolkenhimmel",
+          "Torsäulen in Großaufnahme, unten ein paar Touristen, Himmel bedeckt"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Brandenburger Tor"
+        ]
+      },
+      "commons-brandenburg-gate-177205982": {
+        "queries": [
+          "Blick über die leere Kreuzung aufs Tor, links ein dunkler Laternenmast, rechts ein grün-weißer Bus",
+          "Brandenburger Tor von der Straße aus mit Fahrbahnmarkierungen und Ampel"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Brandenburger Tor"
+        ]
+      },
+      "commons-brandenburg-gate-152969786": {
+        "queries": [
+          "Pariser Platz voller Leute, vorne ein Mann auf dem Fahrrad und ein blauer Wagen vor dem Tor",
+          "Brandenburger Tor mit dunkelblauem Kleinwagen und Radfahrer auf dem Pflaster"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Brandenburger Tor"
+        ]
+      },
+      "commons-brandenburg-gate-168127367": {
+        "queries": [
+          "Foto aus der Froschperspektive direkt an den Säulen vom Brandenburger Tor, oben die grünen Pferde"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Brandenburger Tor"
+        ]
+      },
+      "commons-brandenburg-gate-153013959": {
+        "queries": [
+          "Brandenburger Tor im Hochformat mit Reisende mit schwarzem Rollkoffer davor",
+          "Frau mit Rollkoffer auf dem Pflaster, hinter ihr das Tor mit der Quadriga und grüne Bäume"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Brandenburger Tor"
+        ]
+      },
+      "commons-brandenburg-gate-23280792": {
+        "queries": [
+          "zwei fast gleiche historische Ansichten des Brandenburger Tors nebeneinander auf einer Karte",
+          "altes Stereobild vom Brandenburger Tor in Sepia auf Pappkarte"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Brandenburger Tor"
+        ]
+      },
+      "commons-brandenburg-gate-153013941": {
+        "queries": [
+          "Platz vor dem Tor mit vielen Besuchern, rechts im Bild eine dunkle Jacke ganz nah"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Brandenburger Tor"
+        ]
+      },
+      "commons-brandenburg-gate-177205994": {
+        "queries": [
+          "Brandenburger Tor schräg von der Seite mit Säulenreihe und Reliefs",
+          "Seitenansicht vom Tor im tiefen Sonnenlicht, oben nur der Rand der Quadriga zu sehen"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Brandenburger Tor"
+        ]
+      },
+      "commons-brandenburg-gate-153013899": {
+        "queries": [
+          "Quadriga und Relieffries von schräg unten bei hellem, leicht bewölktem Himmel"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Brandenburger Tor"
+        ]
+      },
+      "commons-brandenburg-gate-155383381": {
+        "queries": [
+          "Das Tor mit der Quadriga über gepflastertem Platz, Himmel blass und dunstig, kaum Wolken",
+          "Brandenburger Tor von vorn bei bedecktem Himmel, links ein rundes Verkehrsschild an der Stange"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Brandenburger Tor"
+        ]
+      },
+      "commons-brandenburg-gate-153013947": {
+        "queries": [
+          "Brandenburger Tor von unten, oben die Pferde und der Adler, Himmel grau und wolkig"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Brandenburger Tor"
+        ]
+      },
+      "commons-brandenburg-gate-177205988": {
+        "queries": [
+          "Zoom auf die Pferde und die Siegesgöttin oben auf dem Tor, dahinter ein Flugzeug-Kondensstreifen",
+          "Quadriga mit Adler ganz nah, vier Pferde vor hellblauem Himmel"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Brandenburger Tor"
+        ]
+      },
+      "commons-brandenburg-gate-177206000": {
+        "queries": [
+          "Steinstatue mit Helm und Schwert in einer Wandnische",
+          "Der sitzende Krieger aus Stein mit Schild neben sich, helle Nische mit Sonnenfleck"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Brandenburger Tor"
+        ]
+      },
+      "commons-brandenburg-gate-153013923": {
+        "queries": [
+          "Brandenburger Tor mit Polizeibus und Absperrgittern davor"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Brandenburger Tor"
+        ]
+      },
+      "commons-brandenburg-gate-179927393": {
+        "queries": [
+          "Brandenburger Tor von oben vom Reichstag aus gesehen, Quadriga von hinten",
+          "Blick über die Dächer aufs Tor, links ein verzierter Steinaufsatz, dahinter ein geschwungenes weißes Glasdach"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Brandenburger Tor",
+          "Reichstagsgebäude"
+        ]
+      },
+      "commons-brandenburg-gate-177205993": {
+        "queries": [
+          "Relief und rundes Medaillon an der cremefarbenen Wand im Torbogen",
+          "Foto nach oben zwischen den Säulen, gelbliche Wand mit einem Steinrelief und einem Medaillon"
+        ],
+        "check": "blind-pick",
+        "properNames": [
+          "Brandenburger Tor"
+        ]
+      }
+    },
+    "exclude": {
+      "commons-warning-signs-de-146774079": "duplicate",
+      "commons-maps-germany-121779648": "duplicate",
+      "commons-lake-constance-4800149": "persons",
+      "commons-lake-constance-59356972": "duplicate",
+      "commons-brandenburg-gate-137227573": "off-topic",
+      "commons-brandenburg-gate-137227576": "off-topic",
+      "commons-brandenburg-gate-153013900": "duplicate",
+      "commons-brandenburg-gate-153013908": "persons",
+      "commons-brandenburg-gate-153013913": "duplicate",
+      "commons-brandenburg-gate-153013930": "duplicate",
+      "commons-brandenburg-gate-153013932": "duplicate",
+      "commons-brandenburg-gate-153013945": "duplicate",
+      "commons-brandenburg-gate-153013956": "duplicate",
+      "dx-tulips-65585528": "persons",
+      "dx-tulips-130964756": "persons"
+    }
+  }
 }
