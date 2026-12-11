@@ -14,7 +14,7 @@ import { applyDropInjected, previewDropInjected } from "../../lib/drop-injected-
 import { DEFAULT_TEMPERAMENTS } from "../../lib/emotional-state.js";
 import { t } from "../../lib/i18n.js";
 import { applyConflictViaSafeUpdate, findResolvableConflict, resolutionApplyId, resolutionApplyText } from "../../lib/jobs/apply-conflict-resolution.js";
-import { getPendingProposals } from "../../lib/jobs/skill-miner/proposal-writer.js";
+import { getPendingProposals, readProposals } from "../../lib/jobs/skill-miner/proposal-writer.js";
 import { createInternalJobBodies } from "../jobs/internal-job-bodies.js";
 import { INTERNAL_JOB_NAMES } from "../jobs/job-specs.js";
 import { withLlmCallContext } from "../../lib/llm-result-cache.js";
@@ -27,6 +27,7 @@ import { cancelReminder, findReminderRows, isActiveReminder, listReminders } fro
 import { isReminderVisible, reminderVisibility } from "../../lib/reminder-visibility.js";
 import { createConfirmation } from "../../lib/security.js";
 import { resolveEffectiveConfig } from "../../lib/setup/config-contract.js";
+import { restoreAndApproveSkillProposal } from "../../lib/setup/skill-workshop-host-actions.js";
 import { rerankerKeyConfigured } from "../../lib/setup/control-ui-write.js";
 import { EXPERIENCE_LEVELS } from "../../lib/setup/experience-levels.js";
 import {
@@ -403,7 +404,7 @@ export function createPlur1busCommandRunner(ctx) {
       return plur1busHelp("quick", resolveDenialLocale(commandCtx));
     }
     const subKey = sub.toLowerCase();
-    if (actionKey === "skills" && !["review", "list", "show", "approve", "reject", "confirm", "host"].includes(subKey)) {
+    if (actionKey === "skills" && !["review", "list", "show", "approve", "reject", "restore", "confirm", "host"].includes(subKey)) {
       const { lang, tone } = resolveDenialLocale(commandCtx);
       return { text: subKey ? t("plur1bus.skills_unknown", { lang, tone, vars: { sub: subKey } }) : t("plur1bus.skills_help", { lang, tone }) };
     }
@@ -892,13 +893,108 @@ export function createPlur1busCommandRunner(ctx) {
       if (!subKey || subKey === "help") {
         return { text: t("plur1bus.skills_help", { lang, tone }) };
       }
+      const restoreText = (key, vars = {}) => t(key, { lang, tone, vars });
+      // Names the sync sidecar lists as archived. Reads a file only (the module loads on first use after a restart); null without the sync option.
+      const sidecarArchivedNames = async () => {
+        if (!skillWorkshopSync?.enabled) return null;
+        await skillWorkshopSync.load();
+        const hostSkills = skillWorkshopSync.read(commandCtx.agentId || "default")?.skills;
+        return hostSkills
+          ? new Set(Object.entries(hostSkills).filter(([, entry]) => entry?.state === "archived").map(([name]) => name))
+          : null;
+      };
+      // 7.27.0 (option): restore the archived target of an update and approve it. Used by the confirmation only.
+      const runSkillRestore = async (proposalId) => {
+        const agentId = commandCtx.agentId || "default";
+        const ledgerDir = ledgerDirFor(proposalId);
+        const proposal = readProposals(ledgerDir).find((entry) => entry.id === proposalId);
+        const name = proposal?.skillName || "?";
+        const instance = skillWorkshopSync?.enabled ? await skillWorkshopSync.load() : null;
+        if (!instance) return restoreText("plur1bus.skills_restore_off");
+        let result;
+        try {
+          result = await restoreAndApproveSkillProposal(ledgerDir, proposalId, {
+            agentId,
+            skillWorkshop: openClawSkillWorkshop,
+            sync: instance,
+            logger: host.logger,
+            audit: (entry) => appendDestructiveOpLog(baseDbPath, entry),
+            activate: (dir, id) => activateSkillProposal(dir, id, {
+              lang,
+              tone,
+              agentId,
+              logger: host.logger,
+              skillWorkshop: openClawSkillWorkshop,
+              hostSyncEnabled: true,
+              memoryCtx,
+              loadEvidenceRecord: async (memoryId) => {
+                try {
+                  return await pool.withDb(agentId, (db) => db.getById(memoryId));
+                } catch (error) {
+                  host.logger.warn(`memory-lancedb-namespaced: evidence record unreadable for ${String(memoryId)}: ${describeError(error)}`);
+                  return null;
+                }
+              },
+              applyEpistemicStatus: async (memoryId, nextStatus) => pool.withWriteDb(agentId, (db) => applyEpistemicStatusToLanceDb(db, memoryId, nextStatus, {
+                ctx: memoryCtx,
+                actor: String(memoryCtx.userId || "human"),
+                actorTier: "human",
+                authorized: false,
+                workspaceDir,
+                reason: "skill-restore-approve",
+              })),
+            }),
+          });
+        } catch (error) {
+          host.logger.warn(`memory-lancedb-namespaced: skills restore ${proposalId} failed: ${describeError(error)}`);
+          return restoreText("skill.restore_failed", { reason: "host_error" });
+        }
+        if (result.ok) return restoreText("skill.restore_success", { name });
+        switch (result.reason) {
+          case "sync_off": return restoreText("plur1bus.skills_restore_off");
+          case "not_found": return restoreText("skill.approve_not_found", { id: proposalId });
+          case "not_pending": return restoreText("skill.approve_not_pending", { id: proposalId });
+          case "unbound": return restoreText("skill.restore_not_applicable", { id: proposalId });
+          case "target_not_archived": return restoreText("skill.restore_not_archived", { name });
+          case "workshop_base_changed": return restoreText("skill.restore_base_changed", { name, id: proposalId });
+          case "workshop_restored_not_applied": return restoreText("skill.restore_not_applied", { name, id: proposalId });
+          default: return restoreText("skill.restore_failed", { reason: String(result.reason || "unknown").slice(0, 60) });
+        }
+      };
+      if (subKey === "restore") {
+        const denied = await checkAuth(memoryCtx, { destructive: true, chatKind: memoryCtx.chatKind }, commandCtx);
+        if (denied) return denied;
+        if (!id) return { text: restoreText("plur1bus.skills_restore_usage") };
+        if (!skillWorkshopSync?.enabled) return { text: restoreText("plur1bus.skills_restore_off") };
+        // Display checks only (proposal shape, archive state); the confirmation repeats all of it.
+        const proposal = readProposals(ledgerDirFor(id)).find((entry) => entry.id === id);
+        if (!proposal) return { text: restoreText("skill.approve_not_found", { id }) };
+        if (proposal.status !== "pending_review") return { text: restoreText("skill.approve_not_pending", { id }) };
+        if (!proposal.openClawWorkshop?.proposalId || (proposal.openClawWorkshop.operation !== "update" && !proposal.updateOf)) {
+          return { text: restoreText("skill.restore_not_applicable", { id }) };
+        }
+        let archived = false;
+        try {
+          const state = await openClawSkillWorkshop?.workshopState?.({ agentId: commandCtx.agentId || "default", timeoutMs: 4000 });
+          archived = Boolean(state?.archived?.some((entry) => entry.name === proposal.skillName)) && !state.live.some((entry) => entry.name === proposal.skillName);
+        } catch (error) {
+          host.logger.warn(`memory-lancedb-namespaced: skills restore check failed: ${describeError(error)}`);
+        }
+        if (!archived) return { text: restoreText("skill.restore_not_archived", { name: proposal.skillName }) };
+        const identity = resolveConfirmationIdentity(memoryCtx);
+        const pending = createConfirmation({ userId: identity.userId, chatId: identity.chatId, command: "skills-restore", targetId: proposal.id });
+        rememberPendingConfirmation(confirmationStore, confirmationIndex, pending);
+        return { text: restoreText("skill.restore_confirm", { name: proposal.skillName, id: proposal.id, nonce: pending.nonce }) };
+      }
       if (subKey === "review") {
         const identity = resolveConfirmationIdentity(memoryCtx);
+        const archivedNames = await sidecarArchivedNames();
         const payload = buildSkillReviewPayload(workspaceDir, {
           lang,
           tone,
           userId: identity.userId,
           chatId: identity.chatId,
+          archivedNames,
         });
         for (const pending of payload.confirmations) {
           rememberPendingConfirmation(confirmationStore, confirmationIndex, pending);
@@ -927,6 +1023,19 @@ export function createPlur1busCommandRunner(ctx) {
           });
           reject = !completed.error;
         }
+        if (completed.error) {
+          const restoreDone = completePendingConfirmation({
+            confirmationStore,
+            confirmationIndex,
+            expectedCommand: "skills-restore",
+            memoryCtx,
+            nonce,
+          });
+          if (!restoreDone.error && restoreDone.pending) {
+            // Nothing from the request step is reused: every check runs again on the live host state.
+            return { text: await runSkillRestore(restoreDone.pending.targetId) };
+          }
+        }
         if (completed.error || !completed.pending) {
           return { text: t("skill.approve_not_found", { lang, tone, vars: { id: nonce || "?" } }) };
         }
@@ -950,6 +1059,7 @@ export function createPlur1busCommandRunner(ctx) {
           agentId: commandCtx.agentId || "default",
           logger: host.logger,
           skillWorkshop: openClawSkillWorkshop,
+          hostSyncEnabled: skillWorkshopSync?.enabled === true,
           memoryCtx,
           loadEvidenceRecord: async (memoryId) => {
             try {
@@ -982,7 +1092,7 @@ export function createPlur1busCommandRunner(ctx) {
         return { text: renderSkillHostStatus(instance.read(agentId), { lang, tone, lastError: round?.error || "" }) };
       }
       if (subKey === "list") {
-        return { text: listActiveSkills(workspaceDir, { lang, tone }) };
+        return { text: listActiveSkills(workspaceDir, { lang, tone, archivedNames: await sidecarArchivedNames() }) };
       }
       if (subKey === "show") {
         if (!id) return { text: t("plur1bus.skills_show_usage", { lang, tone }) };
@@ -998,6 +1108,7 @@ export function createPlur1busCommandRunner(ctx) {
           agentId: commandCtx.agentId || "default",
           logger: host.logger,
           skillWorkshop: openClawSkillWorkshop,
+          hostSyncEnabled: skillWorkshopSync?.enabled === true,
           memoryCtx,
           loadEvidenceRecord: async (memoryId) => {
             try {
