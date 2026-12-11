@@ -95,9 +95,18 @@ test("handle (B1-13): sealed(), builtEpoch() and restartRequired() create no spa
   assert.equal(result.spaceEpoch, 0, "no register file: epoch 0");
   assert.equal(result.handleEpoch, 0);
   assert.equal(result.restartAfter, false, "the register did not move");
+  assert.equal(result.restartAfterMove, true, "the register moved on after the store was built: a start is needed (13a-9)");
+  assert.equal(result.handleEpochAfterMove, 0, "the built epoch stays the one the store was built with");
   assert.ok(resolved.some((url) => /\/lib\/media\/generation-register\.js$/.test(url)), "the register is read only once the space exists");
-  assert.ok(!result.afterClose.includes("_media-reembedding"), "reading the register creates nothing");
-  assert.ok(!result.afterClose.includes("_media"));
+  assert.ok(!result.beforeMove.includes("_media-reembedding"), "reading the register creates nothing");
+  assert.ok(!result.beforeMove.includes("_media"));
   const idle = run(cfg, "plain");
   assert.deepEqual(idle.resolved, [], "the new register module is not resolved before the space is taken");
+});
+
+test("wiring (13a-9): the media commands take the active profile from the register and the restart flag from the engine handle", () => {
+  const source = readFileSync(join(ROOT, "adapter/openclaw/register-commands.js"), "utf8");
+  assert.match(source, /currentProfile: \(\) => resolveActiveMediaProfile\(\{ local: localConfig\(\), register: readRegister\(\{ baseDbPath \}\), resolveProfile, pickMediaProfile \}\)\.profile/);
+  assert.match(source, /restartRequired: \(\) => mediaSpaceHandle\?\.restartRequired\?\.\(\) \?\? false/);
+  assert.doesNotMatch(source, /currentProfile: \(\) => pickMediaProfile/);
 });

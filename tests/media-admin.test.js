@@ -348,3 +348,15 @@ test("B1-13: status shows the queue refusals as numbers and sets restartRequired
   moved = true;
   assert.equal((await withRegister.status()).restartRequired, true);
 });
+
+test("B1-13 T-S23: the status shows the number of media the queue refused at the cap, per agent", async () => {
+  const writer = memoryWriter({ enabled: true, modalities: { image: true, audio: true }, capture: { mode: "shadow" } });
+  const base = makeTempDir("media-admin-full-");
+  const job = (n) => ({ id: mediaJobId("main", `m${n}`, 0) });
+  assert.equal(enqueueMediaJob(base, "main", job(1), { cap: 1 }).status, "queued");
+  for (const n of [2, 3]) assert.equal(enqueueMediaJob(base, "main", job(n), { cap: 1 }).status, "full");
+  const admin = createMediaAdmin({ liveConfig: () => writer.file.block, writer, baseDbPath: base, restartRequired: undefined, worker: () => null, instance: () => null, shadowCounters: () => ({}) });
+  const status = await admin.status();
+  assert.deepEqual(status.queueFull, { main: 2 });
+  assert.deepEqual(status.queued, { main: 1 });
+});

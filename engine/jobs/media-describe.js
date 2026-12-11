@@ -253,6 +253,8 @@ export async function runDescribePass({ agentId, baseDbPath, space, runtime, con
     row = await space.store.getRow(agentId, safeUuid(todo.rowId));
   } catch (error) {
     if (typeof error?.code === "string" && error.code.startsWith("media_identity")) return { status: "deferred", rowId: todo.rowId, reason: "no_identity" };
+    // An undecided or damaged room register waits like the embedding path does (no warning per pass, no attempt booked).
+    if (typeof error?.code === "string" && error.code.startsWith("media_register")) return { status: "deferred", rowId: todo.rowId, reason: "register" };
     throw error;
   }
   const drop = (reason) => { removeTodo(baseDbPath, agentId, todo.rowId); bump(`describeDropped_${reason}`); return { status: "dropped", rowId: todo.rowId, reason }; };

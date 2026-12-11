@@ -267,6 +267,16 @@ test("a request key counts a failing request once: one broken job retried does n
   assert.equal(selector.get("a").state, "down", "three different failing requests still open it");
 });
 
+test("the request key only dedupes 5xx: the same key with a timeout or a transport error keeps counting (13a-11)", () => {
+  const { selector } = setup([ext("a")], { unhealthyAfter: 3 });
+  healthy(selector, "a");
+  selector.recordRequest("a", { ok: false, code: "timeout", key: "job-1" });
+  selector.recordRequest("a", { ok: false, code: "timeout", key: "job-1" });
+  assert.equal(selector.get("a").failures, 2, "a timeout is no poison-request signal: every one counts");
+  selector.recordRequest("a", { ok: false, code: "transport", key: "job-1" });
+  assert.equal(selector.get("a").state, "down", "a constant timeout or connection loss still opens the breaker");
+});
+
 test("a request without a key counts every time (unchanged), and a success forgets the keys", () => {
   const { selector } = setup([ext("a")], { unhealthyAfter: 3 });
   healthy(selector, "a");

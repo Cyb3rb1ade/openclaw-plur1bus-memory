@@ -10,7 +10,7 @@ import { createMediaWorker, classifyEmbedFailure, MEDIA_BACKOFF_MS, MEDIA_RETRY_
 import { DESCRIPTION_MAX_CHARS, countDescribeTodos, describeRequestBody, listDescribeTodos, readDescription, runDescribePass } from "../engine/jobs/media-describe.js";
 import { mediaEmbeddingIdentity, mediaRowId, MEDIA_VECTOR_DIM } from "../engine/store/media-db.js";
 import { createMediaSpace } from "../lib/media/space.js";
-import { enqueueMediaJob, listMediaJobs, mediaJobId, isMediaSeen, countMediaJobs, markMediaRowDeleted, pruneMediaSeen, sweepMediaQueueTemp } from "../lib/media/queue.js";
+import { enqueueMediaJob, listMediaJobs, mediaJobId, isMediaJobDeleted, isMediaSeen, countMediaJobs, markMediaRowDeleted, pruneMediaSeen, sweepMediaQueueTemp } from "../lib/media/queue.js";
 import { createMediaLifecycle } from "../lib/media/delete.js";
 import { OGG_OPUS_PROBE_SAMPLE } from "../lib/media/transcode.js";
 import { sha256Hex } from "../lib/media/blob-store.js";
@@ -491,6 +491,7 @@ describe("media worker: review fixes", () => {
     assert.equal(t.calls.length, embedded, "no endpoint call for the second offer");
     assert.equal(t.worker.counters().rejected_deleted, 1);
     assert.equal(countMediaJobs(t.base, AGENT), 0, "the job is removed, not retried");
+    assert.equal(isMediaJobDeleted(t.base, AGENT, mediaJobId(AGENT, "telegram:1:m8", 0)), true, "the worker leaves the job tombstone for the intake (13a-13)");
   });
 
   it("a crash between job file and marker leaves a job without marker, never a marker without a job; stale temp files are swept", async () => {
@@ -559,6 +560,31 @@ describe("media describe (option)", () => {
     assert.match(body.messages[0].content[0].image_url.url, /^data:image\/jpeg;base64,/);
     assert.match(body.messages[0].content[1].text, /Rate keine Eigennamen/);
     assert.equal(body.model, "gemma");
+  });
+
+  it("the describe request carries the failure key describe:<rowId>, so one broken image counts once against the endpoint (13a-11)", async () => {
+    const requests = [];
+    const runtime = { requestJson: async (_use, request) => { requests.push(request); return answer("Ein Baum."); } };
+    const t = setup({ raw: describeCfg(), runtime });
+    t.job(t.file("a.jpg", jpegBuf(10, 10)));
+    await t.worker.runOnce();
+    await t.worker.runOnce();
+    const [row] = await t.rows();
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].failureKey, `describe:${row.id}`);
+  });
+
+  it("a damaged or undecided register defers the description without a warning or an attempt (13a-15)", async () => {
+    const runtime = { requestJson: async () => assert.fail("no request may leave") };
+    const t = setup({ raw: describeCfg({ maxPerHour: 50 }), runtime });
+    t.job(t.file("a.jpg", jpegBuf(10, 10)));
+    await t.worker.runOnce();
+    for (const code of ["media_register_invalid", "media_register_unresolved"]) {
+      const broken = { ...t.space, store: { ...t.space.store, getRow: async () => { throw Object.assign(new Error("register"), { code }); } } };
+      const res = await runDescribePass({ agentId: AGENT, baseDbPath: t.base, space: broken, runtime, config: describeCfg({ maxPerHour: 50 }), now: () => t.clock.t });
+      assert.deepEqual([res.status, res.reason], ["deferred", "register"]);
+    }
+    assert.equal(listDescribeTodos(t.base, AGENT)[0].attempts, 0);
   });
 
   it("only message.content is read, whitespace is collapsed and the text is cut to a fixed length", () => {
@@ -920,6 +946,106 @@ describe("media worker: register states and the sealed store (B1-13)", () => {
     } finally {
       await globalThis[OWNER_KEY]?.worker.stop();
       delete globalThis[OWNER_KEY];
+    }
+  });
+});
+
+describe("register-aware worker build (13a-7, 13a-8)", () => {
+  const RAW = { id: "p1", model: "gemma-p1", backend: "llama-server", dimensions: MEDIA_VECTOR_DIM, artifactSha256: "e".repeat(64), media: { modalities: ["image", "audio"] } };
+  const OWNER_KEY = Symbol.for("plur1bus.openclaw.mediaWorkerOwner");
+
+  /** The real registration over a real store: returns the handle, the bridge, the owner and the warnings. */
+  async function activate(t, { localProfiles = [RAW], warnings = [] } = {}) {
+    const bridge = createMediaWorkerBridge();
+    const api = { registrationMode: "full", on() {}, registerService() {} };
+    const reg = registerMediaWorker({
+      api, cfg: { mediaSpace: config(), localInference: { embeddingProfiles: localProfiles } }, host: { stateDir: t.state }, stateRoot: t.base,
+      mediaSpaceHandle: { bindWorker() {}, space: async () => t.space, lifecycle: async () => null, assertWritable() {} }, bridge,
+      logger: { warn: (m) => warnings.push(m) }, workerOptions: { setTimer: () => ({ unref() {} }), clearTimer() {}, now: () => t.clock.t },
+    });
+    const owner = await reg.activate();
+    return { reg, bridge, owner, warnings };
+  }
+  const cleanup = async () => { await globalThis[OWNER_KEY]?.worker.stop(); delete globalThis[OWNER_KEY]; };
+  const attempts = (t) => listMediaJobs(t.base, AGENT).map((job) => job.attempts);
+
+  async function registerFor(base, raw) {
+    const { fingerprintForProfile, normalizeProfile } = await import("../lib/local-inference/profiles.js");
+    const { embeddingFingerprintId } = await import("../lib/reembedding/fingerprint.js");
+    const { identityId } = await import("../lib/providers/embedding-identity.js");
+    const { mediaIdentityFromFingerprint } = await import("../lib/media/reembed.js");
+    const { writeRegister, LEGACY_MEDIA_GENERATION } = await import("../lib/media/generation-register.js");
+    const profile = normalizeProfile(raw);
+    const fingerprint = fingerprintForProfile(profile);
+    const identityOfRegister = mediaIdentityFromFingerprint(fingerprint);
+    writeRegister({
+      baseDbPath: base, expectedEpoch: 0,
+      active: { generation: LEGACY_MEDIA_GENERATION, fingerprintId: embeddingFingerprintId(fingerprint), fingerprint: JSON.parse(JSON.stringify(fingerprint)), identityId: identityId(identityOfRegister), dimensions: MEDIA_VECTOR_DIM, since: 1 },
+    });
+    return { identityOfRegister, identityId, fingerprintId: embeddingFingerprintId(fingerprint) };
+  }
+
+  it("T-R10 without a provider (the register names a profile the configuration lacks) a queued medium writes no row, books no attempt and the store stays readable", async () => {
+    const t = setup();
+    await registerFor(t.base, { ...RAW, id: "gone", model: "gemma-gone", artifactSha256: "c".repeat(64) });
+    t.job(t.file("a.jpg", jpegBuf(10, 10)));
+    try {
+      const { owner } = await activate(t, { localProfiles: [{ ...RAW, id: "other", model: "gemma-other", artifactSha256: "d".repeat(64) }] });
+      assert.equal(owner.provider, null);
+      for (let i = 0; i < 4; i += 1) { t.clock.t += MEDIA_BACKOFF_MS.max + 1; await owner.worker.runOnce(); }
+      assert.deepEqual(await t.rows(), [], "no row, and reading the store does not throw");
+      assert.deepEqual(attempts(t), [0], "a missing provider is a wait, not a failed attempt");
+      assert.ok(owner.worker.status().counters.deferred_no_embedder >= 1);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("a damaged register: no provider, no identity, the code in the profile state, and no warning names a path", async () => {
+    const t = setup();
+    const control = join(t.base, "_media-reembedding", "media-space", "control");
+    mkdirSync(control, { recursive: true });
+    writeFileSync(join(control, "active-generation.json"), "{broken");
+    try {
+      const { reg, bridge, owner, warnings } = await activate(t);
+      assert.equal(owner.provider, null);
+      assert.equal(bridge.resolveIdentity(), null);
+      assert.deepEqual(reg.profileState(), { source: "config", mismatch: false, activeMissing: false, registerCode: "media_register_invalid" });
+      assert.ok(warnings.some((m) => /media_register_invalid/.test(m)));
+      assert.ok(!warnings.some((m) => m.includes(t.base)));
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("an active register with its profile in the configuration builds the provider and the identity of the register (not pickMediaProfile)", async () => {
+    const t = setup();
+    // Two profiles with a media block: pickMediaProfile would take the first; the register names the second.
+    const second = { ...RAW, id: "p2", model: "gemma-p2", artifactSha256: "f".repeat(64) };
+    const { identityOfRegister, identityId, fingerprintId } = await registerFor(t.base, second);
+    try {
+      const { reg, bridge, owner } = await activate(t, { localProfiles: [RAW, second] });
+      assert.ok(owner.provider, "a provider exists");
+      assert.equal(reg.profileState().source, "register");
+      assert.equal(reg.profileState().mismatch, true, "the configuration would pick another profile than the register");
+      assert.equal(owner.provider.fingerprintId, fingerprintId, "the provider is the register's profile, not the one the configuration picks");
+      assert.equal(identityId(bridge.resolveIdentity()), identityId(identityOfRegister));
+    } finally {
+      await cleanup();
+    }
+  });
+
+  it("T-R9 without a register file the identity the build puts on the bridge equals the identity a register of the same profile carries", async () => {
+    const t = setup();
+    const { fingerprintForProfile, normalizeProfile } = await import("../lib/local-inference/profiles.js");
+    const { identityId } = await import("../lib/providers/embedding-identity.js");
+    const { mediaIdentityFromFingerprint } = await import("../lib/media/reembed.js");
+    try {
+      const { reg, bridge } = await activate(t);
+      assert.equal(reg.profileState().source, "config");
+      assert.equal(identityId(bridge.resolveIdentity()), identityId(mediaIdentityFromFingerprint(fingerprintForProfile(normalizeProfile(RAW)))));
+    } finally {
+      await cleanup();
     }
   });
 });

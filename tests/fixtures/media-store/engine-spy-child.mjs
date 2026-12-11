@@ -52,6 +52,18 @@ if (mode === "handle") {
   out.spaceEpoch = space.builtEpoch();
   out.restartAfter = await handle.restartRequired();
   out.handleEpoch = handle.builtEpoch();
+  out.beforeMove = list();
+  // The register moves on after the store was built: the handle must now say that a start is needed.
+  const { fingerprintForProfile, normalizeProfile } = await load("lib/local-inference/profiles.js");
+  const { embeddingFingerprintId } = await load("lib/reembedding/fingerprint.js");
+  const { identityId } = await load("lib/providers/embedding-identity.js");
+  const { mediaIdentityFromFingerprint } = await load("lib/media/reembed.js");
+  const { writeRegister, LEGACY_MEDIA_GENERATION } = await load("lib/media/generation-register.js");
+  const profile = normalizeProfile({ id: "p", model: "gemma-p", backend: "llama-server", dimensions: 768, artifactSha256: "a".repeat(64), media: { modalities: ["image", "audio"] } });
+  const fingerprint = fingerprintForProfile(profile);
+  writeRegister({ baseDbPath, expectedEpoch: 0, active: { generation: LEGACY_MEDIA_GENERATION, fingerprintId: embeddingFingerprintId(fingerprint), fingerprint: JSON.parse(JSON.stringify(fingerprint)), identityId: identityId(mediaIdentityFromFingerprint(fingerprint)), dimensions: 768, since: 1 } });
+  out.restartAfterMove = await handle.restartRequired();
+  out.handleEpochAfterMove = handle.builtEpoch();
 }
 await engine.close();
 out.afterClose = list();

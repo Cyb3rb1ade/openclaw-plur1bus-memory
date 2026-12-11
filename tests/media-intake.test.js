@@ -62,6 +62,20 @@ describe("media intake: deleted media (B1-13a)", () => {
     assert.equal(mediaIntakeCounters("main").skippedDeleted, 1);
     assert.equal(isMediaSeen(join(base, "db"), "main", job.id), false, "no marker, no job: nothing was written");
   });
+
+  it("a tombstoned medium is counted as deleted in shadow mode too and nothing is written (13a-13)", async () => {
+    const p = file("a.jpg");
+    const media = [{ path: p, kind: "image" }];
+    await run(onConfig(), [user(media)]);
+    const [job] = jobs();
+    removeMediaJob(join(base, "db"), "main", job.id);
+    markMediaJobDeleted(join(base, "db"), "main", job.id);
+    resetMediaIntakeCounters();
+    const result = await run(shadowConfig(), [user(media)]);
+    assert.equal(result.status, "shadow");
+    assert.equal(mediaIntakeCounters("main").skippedDeleted, 1);
+    assert.equal(jobs().length, 0);
+  });
 });
 
 describe("media intake: gates", () => {

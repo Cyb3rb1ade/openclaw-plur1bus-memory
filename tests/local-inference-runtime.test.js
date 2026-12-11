@@ -560,18 +560,21 @@ test("a throwing body or validate callback releases the queue slot", async (t) =
   assert.equal(JSON.stringify(runtime.snapshot().endpoints[0].queue), before);
 });
 
+// Roomy time limits: under a loaded machine a 400 ms probe can time out and leave the endpoint without a candidate (no-candidate instead of http-503).
+const ROOMY = { ...PROBE, timeoutMs: 5000 };
+
 test("requestJson with a failureKey: one request that keeps answering 5xx books one failure; without a key every answer counts", async (t) => {
   const routes = { "POST /five": () => ({ status: 503, json: { error: "x" } }) };
   const [fake] = await servers(t, 1, [routes]);
-  const { runtime } = build({ config: cfgFor([endpointFor(fake)]) });
+  const { runtime } = build({ config: cfgFor([endpointFor(fake)], { probe: ROOMY }) });
   await runtime.probe();
-  const ask = (failureKey) => runtime.requestJson("decision", { need: "chat", path: "/five", body: {}, timeoutMs: 400, maxBytes: 1000, ...(failureKey ? { failureKey } : {}) });
+  const ask = (failureKey) => runtime.requestJson("decision", { need: "chat", path: "/five", body: {}, timeoutMs: 5000, maxBytes: 1000, ...(failureKey ? { failureKey } : {}) });
   for (let i = 0; i < 4; i += 1) assert.equal((await ask("job-1")).code, "http-503");
   const keyed = runtime.snapshot().endpoints[0];
   assert.equal(keyed.failures, 1, "four answers of one broken request are one failure");
   assert.notEqual(keyed.state, "down");
-  const { runtime: plain } = build({ config: cfgFor([endpointFor(fake)]) });
+  const { runtime: plain } = build({ config: cfgFor([endpointFor(fake)], { probe: ROOMY }) });
   await plain.probe();
-  for (let i = 0; i < 2; i += 1) await plain.requestJson("decision", { need: "chat", path: "/five", body: {}, timeoutMs: 400, maxBytes: 1000 });
+  for (let i = 0; i < 2; i += 1) await plain.requestJson("decision", { need: "chat", path: "/five", body: {}, timeoutMs: 5000, maxBytes: 1000 });
   assert.equal(plain.snapshot().endpoints[0].failures, 2, "without a key the old behaviour: every answer counts");
 });
