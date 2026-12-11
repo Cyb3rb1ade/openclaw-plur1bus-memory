@@ -63,6 +63,13 @@ import { findProposalWorkspace } from "../lib/telegram-commands/skill-commands.j
 import { readProposals as readSkillProposals } from "../lib/jobs/skill-miner/proposal-writer.js";
 import { isDestructiveAction } from "../lib/command-origin.js";
 import { collectSkillWorkshopProposals } from "../lib/setup/skill-workshop-dashboard.js";
+import {
+  createSkillDefaultMutator,
+  readSkillDefaultDismissal,
+  resolveHostSkillWorkshopState,
+  skillCuratorNotice,
+  workshopPluginBlocked,
+} from "../lib/setup/skill-default.js";
 import { pickTone, readSoulToneCached, resolveLocale, t } from "../lib/i18n.js";
 import { livePluginConfig, readLiveConfigValue } from "./config/live-config.js";
 import { createExperienceGate } from "../lib/setup/experience-levels.js";
@@ -552,6 +559,9 @@ export function createEngine(host, config, testOptions = {}) {
   // des Hosts (plugins.entries["skill-workshop"].config.autonomous.mode, Legacy-Fallback
   // skills.workshop.autonomous.mode); fehlt der Wert oder ist er unbekannt,
   // greift fail-closed "propose" (Entwuerfe warten auf Freigabe statt sofortiger Installation).
+  // 7.27.0 (S-5): Dieser Rueckfall weicht ABSICHTLICH von der Regel des Hosts ab (ohne Eintrag laeuft der Host
+  // im Modus auto) und dient nur dieser einen Entscheidung. Die Anzeige und die Hinweise lesen
+  // hostSkillWorkshopState() / hostSkillWorkshopEffectiveMode() (ohne Legacy-Fallback).
   const hostSkillWorkshopMode = () => {
     const hostCfg = host.runtime?.config?.current?.() || host.config();
     const workshopEntry = hostCfg?.plugins?.entries?.["skill-workshop"];
@@ -560,6 +570,17 @@ export function createEngine(host, config, testOptions = {}) {
       ?? hostCfg?.skills?.workshop?.autonomous?.mode;
     return mode === "auto" || mode === "off" || mode === "propose" ? mode : "propose";
   };
+  const hostConfigHandle = () => {
+    try {
+      return host.runtime?.config?.current?.() || host.config() || null;
+    } catch (error) {
+      host.logger.debug?.(`memory-lancedb-namespaced: host config unreadable for the Skill Workshop mode: ${String(error?.message || error)}`);
+      return null;
+    }
+  };
+  /** What the host really runs, with its source; `unknown` without a readable host config. */
+  const hostSkillWorkshopState = () => resolveHostSkillWorkshopState(hostConfigHandle());
+  const hostSkillWorkshopEffectiveMode = () => hostSkillWorkshopState().mode;
   const skillMinerAutoApplyMode = skillMinerCfg.autoApply === "on" || skillMinerCfg.autoApply === "off"
     ? skillMinerCfg.autoApply
     : "host";
@@ -2078,15 +2099,50 @@ export function createEngine(host, config, testOptions = {}) {
       agents,
       ...(skillWorkshopSync.enabled ? { reconcile: (agentId, proposals) => skillWorkshopSync.reconcile(agentId, proposals) } : {}),
     });
+    // 7.27.0 (S-5): the displayed mode is what the host reports through the sync (observed), else what the config says
+    // (no entry means auto, as in the host); never the fail-closed auto-apply fallback.
+    const configState = hostSkillWorkshopState();
+    const observedModes = agents
+      .map((entry) => entry.host)
+      .filter((view) => view && ["auto", "off", "propose"].includes(view.hostMode))
+      .sort((left, right) => (Number(right.lastOkAt) || 0) - (Number(left.lastOkAt) || 0));
+    const observedMode = observedModes[0]?.hostMode || "";
+    const diverges = Boolean(observedMode) && configState.mode !== "unknown" && observedMode !== configState.mode;
+    const displayedMode = observedMode || configState.mode;
+    const notice = skillCuratorNotice({
+      mode: displayedMode,
+      source: diverges ? "config" : configState.source,
+      minerEnabled: skillMinerEnabled,
+      hostSync: skillMinerHostSyncEnabled,
+      blocked: workshopPluginBlocked(hostConfigHandle()),
+      dismissed: Boolean(readSkillDefaultDismissal(baseDbPath)),
+    });
     return {
       ...collected,
       available: Boolean(openClawSkillWorkshop),
       mode: skillMinerAutoApplyMode,
-      hostMode: hostSkillWorkshopMode(),
+      hostMode: displayedMode,
+      hostModeSource: configState.source,
+      ...(diverges ? { hostModeConfig: configState.mode, hostModeObserved: observedMode } : {}),
+      ...(configState.legacyIgnored ? { legacyIgnored: configState.legacyIgnored } : {}),
       autoApply: skillMinerAutoApplyEffective(),
+      skillDefault: { notice: notice?.code ?? null, offer: notice?.offer === true, dismissed: Boolean(readSkillDefaultDismissal(baseDbPath)) },
       ...(skillWorkshopSync.enabled ? { hostSync: { enabled: true } } : {}),
     };
   };
+
+  // 7.27.0 (S-5): the one writer of the skill default (mode propose + skill sync). Built once, so the single-flight guard
+  // holds across dashboard and chat. Without mutateConfigFile there is no write path and nothing to offer.
+  const skillDefaultMutator = typeof host.runtime?.config?.mutateConfigFile === "function"
+    ? createSkillDefaultMutator({
+        mutateConfigFile: (params) => host.runtime.config.mutateConfigFile(params),
+        validate: resolveEffectiveConfig,
+        audit: (entry) => {
+          if (!appendDestructiveOpLog(baseDbPath, entry)) host.logger.warn("memory-lancedb-namespaced: skill default audit entry could not be written");
+        },
+        logger: host.logger,
+      })
+    : null;
 
   // 7.27.0: per-host data-egress acknowledgement for re-embedding targets with their own address (admin action only).
   const reembeddingEgress = createEgressAckStore({
@@ -3526,6 +3582,8 @@ export function createEngine(host, config, testOptions = {}) {
     skillMinerAutoApplyEvidence,
     skillMinerAutoApplyMinConfidence,
     skillWorkshopSync,
+    skillDefaultMutator,
+    hostSkillWorkshopState,
     skillMinerCfg,
     skillMinerHostSyncEnabled,
     skillMinerHostSyncMinRefreshMs,
@@ -3908,6 +3966,9 @@ export function createEngine(host, config, testOptions = {}) {
     skillActivationDeps,
     skillMinerHostSyncEnabled,
     skillWorkshopSync,
+    skillDefaultMutator,
+    hostSkillWorkshopState,
+    hostSkillWorkshopEffectiveMode,
     skillLedgerDirForAgent,
     skillMinerEnabled,
     snapshotNeoMessages,

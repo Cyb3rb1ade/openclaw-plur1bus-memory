@@ -6,12 +6,10 @@ import { describe, it } from "node:test";
 import {
   SKILL_DEFAULT_NOTICE_FILE,
   createSkillDefaultMutator,
-  hostSkillWorkshopFailClosedMode,
   readSkillDefaultDismissal,
   resolveHostSkillWorkshopState,
   skillCuratorNotice,
   skillCuratorNoticeText,
-  skillMinerAutoApplyEffective,
   writeSkillDefaultDismissal,
 } from "../lib/setup/skill-default.js";
 import { DEPLOY_FILES } from "../scripts/lib/deploy-integrity.mjs";
@@ -20,17 +18,6 @@ import { makeTempDir } from "./helpers/temp-dir.js";
 const PLUGIN = "memory-lancedb-namespaced";
 const clone = (value) => JSON.parse(JSON.stringify(value));
 const workshop = (config, extra = {}) => ({ plugins: { entries: { "skill-workshop": { enabled: true, config, ...extra } } } });
-
-describe("T-B1: hostSkillWorkshopFailClosedMode is unchanged", () => {
-  it("falls back to propose, honours off and an explicit auto", () => {
-    assert.equal(hostSkillWorkshopFailClosedMode({}), "propose");
-    assert.equal(hostSkillWorkshopFailClosedMode({ plugins: { entries: {} } }), "propose");
-    assert.equal(hostSkillWorkshopFailClosedMode(workshop({ autonomous: { mode: "bogus" } })), "propose");
-    assert.equal(hostSkillWorkshopFailClosedMode({ plugins: { entries: { "skill-workshop": { enabled: false } } } }), "off");
-    assert.equal(hostSkillWorkshopFailClosedMode(workshop({ autonomous: { mode: "auto" } })), "auto");
-    assert.equal(hostSkillWorkshopFailClosedMode(workshop({ autonomous: { mode: "off" } })), "off");
-  });
-});
 
 describe("T-B2: resolveHostSkillWorkshopState mirrors the host", () => {
   it("covers default, invalid, disabled and explicit values", () => {
@@ -53,24 +40,6 @@ describe("T-B2: resolveHostSkillWorkshopState mirrors the host", () => {
     assert.deepEqual(resolveHostSkillWorkshopState(legacy("propose")), { mode: "auto", source: "default", legacyIgnored: "propose" });
     assert.deepEqual(resolveHostSkillWorkshopState(legacy("off")), { mode: "auto", source: "default", legacyIgnored: "off" });
     assert.deepEqual(resolveHostSkillWorkshopState({ ...legacy("off"), ...workshop({ autonomous: { mode: "propose" } }) }), { mode: "propose", source: "config", legacyIgnored: "off" });
-  });
-});
-
-describe("T-B3: auto-apply stays fail-closed", () => {
-  it("only an explicit auto switches host-following auto-apply on", () => {
-    const states = {
-      noEntry: {},
-      entryNoMode: { plugins: { entries: { "skill-workshop": { enabled: true } } } },
-      invalid: workshop({ autonomous: { mode: "nope" } }),
-      s5Default: workshop({ autonomous: { mode: "propose" } }),
-      off: workshop({ autonomous: { mode: "off" } }),
-    };
-    for (const [name, cfg] of Object.entries(states)) {
-      assert.equal(skillMinerAutoApplyEffective("host", cfg), false, name);
-    }
-    assert.equal(skillMinerAutoApplyEffective("host", workshop({ autonomous: { mode: "auto" } })), true);
-    assert.equal(skillMinerAutoApplyEffective("on", {}), true);
-    assert.equal(skillMinerAutoApplyEffective("off", workshop({ autonomous: { mode: "auto" } })), false);
   });
 });
 

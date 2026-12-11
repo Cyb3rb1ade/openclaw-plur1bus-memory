@@ -75,7 +75,7 @@ export const ADMIN_CONTROL_ACTIONS = new Set([
 ]);
 // Approving, declining or withdrawing a mined skill changes the agent's active
 // instructions: admin-tier like the server's `controlActionTier`.
-export const ADMIN_SKILL_CONTROL_ACTIONS = new Set(["skill.approve", "skill.reject", "skill.retire", "skill.restoreApprove", "skill.draft.apply", "skill.draft.discard"]);
+export const ADMIN_SKILL_CONTROL_ACTIONS = new Set(["skill.approve", "skill.reject", "skill.retire", "skill.restoreApprove", "skill.draft.apply", "skill.draft.discard", "skill.default.apply"]);
 
 /**
  * Whether one dashboard action needs operator.admin. Mirrors the server's

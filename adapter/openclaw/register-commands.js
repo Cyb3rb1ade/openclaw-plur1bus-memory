@@ -61,6 +61,8 @@ import { appendDestructiveOpLog, safeUuid } from "../../lib/sql-safety.js";
 import { FEATURE_WHITELIST, listFeatures, renderFeatureList, renderToggleResult, toggleFeature } from "../../lib/telegram-commands/feature-toggle.js";
 import { parseCorrection, renderCandidateChoice, resolveCandidates, shareFailureCode } from "../../lib/telegram-commands/memory-edit.js";
 import { formatResults as formatMemoryResults, parseMemoryFeedback, parseQuery as parseMemoryQuery, queryMemoryAcrossAccessPools } from "../../lib/telegram-commands/memory-query.js";
+import { PLUGIN_VERSION } from "../../lib/plugin-meta.js";
+import { writeSkillDefaultDismissal } from "../../lib/setup/skill-default.js";
 import { applyForeignDraftAction, discardForeignDraftAction, restoreAndApproveSkillProposal } from "../../lib/setup/skill-workshop-host-actions.js";
 import { activateSkillProposal, rejectSkillProposal, rejectSkillProposalWithWorkshop, retireActiveSkill } from "../../lib/telegram-commands/skill-commands.js";
 import { runSpeakerClearCommand, runSpeakerConfirmCommand, runSpeakerListCommand, runSpeakerNameCommand, runSpeakerProposalsCommand, runSpeakerRejectCommand } from "../../lib/telegram-commands/speaker-mapping.js";
@@ -168,6 +170,7 @@ export function registerChatCommands(ctx) {
     runPlur1busCommand,
     sharedMemoryPool,
     skillActivationDeps,
+    skillDefaultMutator = null,
     skillLedgerDirForAgent,
     skillWorkshopSync,
     vectorDim,
@@ -1098,6 +1101,14 @@ export function registerChatCommands(ctx) {
               ? rejectSkillProposalWithWorkshop(ledgerDir, proposalId, { agentId, logger: host.logger, skillWorkshop: openClawSkillWorkshop })
               : rejectSkillProposal(ledgerDir, proposalId);
           }),
+          // 7.27.0 (S-5): the one skill-default writer (admin tier) and the dismissal of its banner (no config write).
+          ...(skillDefaultMutator
+            ? { applySkillDefault: ({ access }) => skillDefaultMutator({ action: "apply", authorized: access === "admin", actor: "dashboard:operator", via: "dashboard" }) }
+            : {}),
+          dismissSkillDefault: async () => {
+            await writeSkillDefaultDismissal(baseDbPath, { by: "dashboard:operator", version: PLUGIN_VERSION });
+            return { ok: true };
+          },
           // 7.27.0 (option skillMiner.hostSync.enabled): everything below answers `sync_off` without it.
           syncSkills: async ({ agentId }) => {
             if (!skillWorkshopSync?.enabled) return { ok: false, reason: "sync_off" };
