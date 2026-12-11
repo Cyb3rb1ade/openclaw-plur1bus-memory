@@ -61,6 +61,7 @@ import { appendDestructiveOpLog, safeUuid } from "../../lib/sql-safety.js";
 import { FEATURE_WHITELIST, listFeatures, renderFeatureList, renderToggleResult, toggleFeature } from "../../lib/telegram-commands/feature-toggle.js";
 import { parseCorrection, renderCandidateChoice, resolveCandidates, shareFailureCode } from "../../lib/telegram-commands/memory-edit.js";
 import { formatResults as formatMemoryResults, parseMemoryFeedback, parseQuery as parseMemoryQuery, queryMemoryAcrossAccessPools } from "../../lib/telegram-commands/memory-query.js";
+import { applyForeignDraftAction, discardForeignDraftAction, restoreAndApproveSkillProposal } from "../../lib/setup/skill-workshop-host-actions.js";
 import { activateSkillProposal, rejectSkillProposal, rejectSkillProposalWithWorkshop, retireActiveSkill } from "../../lib/telegram-commands/skill-commands.js";
 import { runSpeakerClearCommand, runSpeakerConfirmCommand, runSpeakerListCommand, runSpeakerNameCommand, runSpeakerProposalsCommand, runSpeakerRejectCommand } from "../../lib/telegram-commands/speaker-mapping.js";
 import { collectStatusData } from "../../lib/telegram-commands/status-data.js";
@@ -166,6 +167,8 @@ export function registerChatCommands(ctx) {
     runPlur1busCommand,
     sharedMemoryPool,
     skillActivationDeps,
+    skillLedgerDirForAgent,
+    skillWorkshopSync,
     vectorDim,
     workspacePolicyGuard,
     workspacePolicyStore,
@@ -1094,6 +1097,55 @@ export function registerChatCommands(ctx) {
               ? rejectSkillProposalWithWorkshop(ledgerDir, proposalId, { agentId, logger: host.logger, skillWorkshop: openClawSkillWorkshop })
               : rejectSkillProposal(ledgerDir, proposalId);
           }),
+          // 7.27.0 (option skillMiner.hostSync.enabled): everything below answers `sync_off` without it.
+          syncSkills: async ({ agentId }) => {
+            if (!skillWorkshopSync?.enabled) return { ok: false, reason: "sync_off" };
+            const instance = await skillWorkshopSync.load();
+            if (!instance) return { ok: false, reason: "sync_off" };
+            const result = await instance.refresh(agentId, { force: true, timeoutMs: 8000, reason: "dashboard-action" });
+            return { ok: result?.ok === true };
+          },
+          restoreApproveSkill: ({ agentId, proposalId, access }) => dashboardSkillAction(agentId, proposalId, async ({ ledgerDir, memoryCtx }) => {
+            if (!skillWorkshopSync?.enabled) return { ok: false, reason: "sync_off" };
+            if (access !== "admin") return { ok: false, reason: "admin_required" };
+            const instance = await skillWorkshopSync.load();
+            if (!instance) return { ok: false, reason: "sync_off" };
+            return restoreAndApproveSkillProposal(ledgerDir, proposalId, {
+              agentId,
+              skillWorkshop: openClawSkillWorkshop,
+              sync: instance,
+              logger: host.logger,
+              audit: (entry) => appendDestructiveOpLog(baseDbPath, entry),
+              activate: (dir, id) => activateSkillProposal(dir, id, skillActivationDeps(agentId, {
+                actor: "operator-dashboard",
+                actorTier: "human",
+                reason: "skill-restore-approve",
+                memoryCtx,
+              })),
+            });
+          }),
+          applyForeignDraft: async ({ agentId, draftId, rev, overwrite, access }) => {
+            if (!skillWorkshopSync?.enabled) return { ok: false, reason: "sync_off" };
+            if (access !== "admin") return { ok: false, reason: "admin_required" };
+            const instance = await skillWorkshopSync.load();
+            const ledgerDir = skillLedgerDirForAgent(agentId);
+            if (!instance || !ledgerDir) return { ok: false, reason: "sync_off" };
+            return applyForeignDraftAction(ledgerDir, { draftId, rev, overwrite }, {
+              agentId, skillWorkshop: openClawSkillWorkshop, sync: instance, logger: host.logger,
+              audit: (entry) => appendDestructiveOpLog(baseDbPath, entry),
+            });
+          },
+          discardForeignDraft: async ({ agentId, draftId, rev, access }) => {
+            if (!skillWorkshopSync?.enabled) return { ok: false, reason: "sync_off" };
+            if (access !== "admin") return { ok: false, reason: "admin_required" };
+            const instance = await skillWorkshopSync.load();
+            const ledgerDir = skillLedgerDirForAgent(agentId);
+            if (!instance || !ledgerDir) return { ok: false, reason: "sync_off" };
+            return discardForeignDraftAction(ledgerDir, { draftId, rev }, {
+              agentId, skillWorkshop: openClawSkillWorkshop, sync: instance, logger: host.logger,
+              audit: (entry) => appendDestructiveOpLog(baseDbPath, entry),
+            });
+          },
           retireSkill: ({ agentId, proposalId }) => dashboardSkillAction(agentId, proposalId, ({ ledgerDir }) => (
             retireActiveSkill(ledgerDir, proposalId, {
               logger: host.logger,
@@ -1239,7 +1291,24 @@ export function registerChatCommands(ctx) {
               }
             : null,
           workspacePolicies,
-          skillWorkshop: collectSkillWorkshopDashboard(),
+          skillWorkshop: await (async () => {
+            if (skillWorkshopSync?.enabled) {
+              // Optional sync: one throttled round, capped at 2.5 s. A slower round keeps running in the
+              // background (single flight) and the page shows the previous sidecar state.
+              let timer;
+              try {
+                await Promise.race([
+                  skillWorkshopSync.refreshAll({ reason: "dashboard", timeoutMs: 2500 }),
+                  new Promise((resolve) => { timer = setTimeout(resolve, 2500); timer.unref?.(); }),
+                ]);
+              } catch (error) {
+                safeWarn(host.logger, "skill-workshop-sync.dashboard", error, {});
+              } finally {
+                clearTimeout(timer);
+              }
+            }
+            return collectSkillWorkshopDashboard();
+          })(),
           health: await controlHealth.snapshot(),
           // The gc job runs from the main agent and reports on every agent.
           gcReport: readGcReport(resolveAgentWorkspaceDir(api.config, "main")),
