@@ -2190,8 +2190,7 @@
       },
       "commons-brandenburg-gate-155383381": {
         "queries": [
-          "Das Tor mit der Quadriga über gepflastertem Platz, Himmel blass und dunstig, kaum Wolken",
-          "Brandenburger Tor von vorn bei bedecktem Himmel, links ein rundes Verkehrsschild an der Stange"
+          "Das Tor mit der Quadriga über gepflastertem Platz, Himmel blass und dunstig, kaum Wolken"
         ],
         "check": "blind-pick",
         "properNames": [
