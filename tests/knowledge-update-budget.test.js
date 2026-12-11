@@ -151,7 +151,35 @@ describe("assessKnowledgeResult", () => {
   });
 });
 
+describe("assessKnowledgeResult: reviewer cases", () => {
+  const body = "- **2026-12-01**: Alpha entry with enough text\n".repeat(40);
+  it("a complete answer may be shorter (merged duplicates) when the host reports stop", () => {
+    const upd = body.slice(0, Math.floor(body.length * 0.75)) + "\n- done";
+    assert.equal(assessKnowledgeResult({ currentBody: body, updatedBody: upd, stopReason: "stop" }).ok, true);
+    assert.equal(assessKnowledgeResult({ currentBody: body, updatedBody: upd, outputTokens: 500, maxTokens: 6000 }).ok, true);
+    assert.equal(assessKnowledgeResult({ currentBody: body, updatedBody: upd }).reason, "shorter-than-before");
+  });
+  it("flags a result as unverifiable when neither stop reason nor usage is known", () => {
+    assert.equal(assessKnowledgeResult({ currentBody: body, updatedBody: body + "- ok\n" }).verifiable, false);
+    assert.equal(assessKnowledgeResult({ currentBody: body, updatedBody: body + "- ok\n", stopReason: "stop" }).verifiable, true);
+  });
+  it("odd bold markers only count on bullet lines", () => {
+    assert.equal(assessKnowledgeResult({ currentBody: "**Titel", updatedBody: "**Titel\nRest des Satzes**" }).ok, true);
+    assert.equal(assessKnowledgeResult({ currentBody: body, updatedBody: body + "- Notiz **hier" }).reason, "incomplete-last-line");
+  });
+  it("a bullet line with an odd marker that the stored body already ended with is carried over", () => {
+    const cur = body + "- Notiz endet auf Fett **hier";
+    assert.equal(assessKnowledgeResult({ currentBody: cur, updatedBody: cur + "\n- neu **hier" }).reason, "incomplete-last-line");
+    assert.equal(assessKnowledgeResult({ currentBody: cur, updatedBody: body + "- neu\n- Notiz endet auf Fett **hier" }).ok, true);
+  });
+});
+
 describe("dropIncompleteTail", () => {
+  it("keeps a legitimate last line with an odd bold marker", () => {
+    const b = "# T\n- **2026-12-10**: Notiz endet auf Fett **hier";
+    assert.deepEqual(dropIncompleteTail(b), { body: b, dropped: false });
+    assert.deepEqual(dropIncompleteTail("- Notiz **hier"), { body: "- Notiz **hier", dropped: false });
+  });
   it("drops a dangling fragment line and nothing else", () => {
     const r = dropIncompleteTail("# T\n- **2026-12-08**: ok\n- **2026-");
     assert.equal(r.dropped, true);
@@ -189,6 +217,13 @@ describe("verifyIntegratedMemories", () => {
     ]);
     assert.equal(r.verified.length, 3);
     assert.deepEqual(r.missing.map((m) => m.id), ["2", "4"]);
+  });
+  it("numbers and dates already in the body do not verify a card without its words", () => {
+    const b = "- **2026-12-10**: Termin am 12.12. um 10:30 Uhr\n- Unrelated entry";
+    const card = { id: "z", text: "Neuer Termin 12.12. 10:30 und 2026-12-10 bestätigt Zahnarztpraxis Müller wegen Wurzelbehandlung" };
+    assert.deepEqual(verifyIntegratedMemories(b, [card]).missing.map((m) => m.id), ["z"]);
+    const withWords = b + "\n- Zahnarztpraxis Müller: Wurzelbehandlung";
+    assert.equal(verifyIntegratedMemories(withWords, [card]).verified.length, 1);
   });
   it("cannot judge a card without distinctive terms and lets it pass", () => {
     assert.equal(verifyIntegratedMemories("x", [{ id: "z", text: "ja ok" }]).verified.length, 1);

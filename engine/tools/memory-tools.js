@@ -1006,7 +1006,7 @@ export function createMemoryTools(ctx) {
           try {
             try {
               const lockPath = resolveInside(toolCtx.workspaceDir, ".adaptive-learning", KNOWLEDGE_LOCK_FILE);
-              knowledgeLock = tryAcquireOwnedLock(lockPath, { staleMs: 5 * 60 * 1000 });
+              knowledgeLock = tryAcquireOwnedLock(lockPath, { staleMs: 15 * 60 * 1000 });
             } catch (_) {
               return { content: [{ type: "text", text: "knowledge_update: lock file check failed. Try again." }] };
             }
@@ -1055,7 +1055,7 @@ export function createMemoryTools(ctx) {
             // A body cut off by an earlier run ends in a fragment ("- **2026-"):
             // do not hand it to the model, it would copy it forward.
             const tail = dropIncompleteTail(storedBody);
-            const currentBody = tail.body;
+            const storedCurrentBody = tail.body;
             if (tail.dropped) {
               host.logger.info("memory-lancedb-namespaced: knowledge_update — unvollstaendige letzte Zeile des Bestands verworfen (Rest eines abgeschnittenen Laufs)");
             }
@@ -1071,9 +1071,61 @@ export function createMemoryTools(ctx) {
               : `(no pending memories — manual trigger${params?.note ? `: ${params.note}` : ""})`;
 
             const extraChars = newEntriesBlock.length + (params?.note ? String(params.note).length : 0);
+
+            // One compaction call, shared by the pre-pass for bodies that do not
+            // fit and the pass after integration.
+            const runCompaction = async (body) => {
+              const compactionBudget = resolveKnowledgeUpdateMaxTokens(body, { floor: 4000 });
+              const compaction = await callLlmChecked([
+                {
+                  role: "user",
+                  content: `The following KNOWLEDGE.md body has grown too large (>200 lines). Consolidate it thematically — do NOT simply truncate.\n\nRules:\n1. Keep ALL unique facts and decisions — lose no information.\n2. Group thematically related entries under a shared point.\n3. Structure: Domain → Category → consolidated fact (Context-Tree style).\n4. If multiple entries describe the same concept from different angles, write one entry covering all aspects.\n5. Keep the date of the oldest merged entry.\n6. Target: max 150 lines, achieved only through real consolidation.\n7. Return ONLY the updated Markdown body, NO YAML frontmatter, NO code block wrapper.\n\n${body}`,
+                },
+              ], withDeterministicLlmContext(
+                schicht15LlmCfg,
+                agentId,
+                LLM_RESULT_CACHE_PURPOSES.KNOWLEDGE_UPDATE,
+                // No temperature: providers like the Kimi coding endpoint allow exactly
+                // one value per thinking mode and answer HTTP 400 for anything else.
+                // Die Verdichtung soll kuerzen, braucht aber Luft fuer den
+                // Zwischenstand; das Ziel von 150 Zeilen deckelt das Ergebnis.
+                { maxTokens: compactionBudget, timeoutMs: resolveKnowledgeUpdateTimeoutMs(compactionBudget) },
+                { agentId },
+              ));
+              const compacted = compaction?.text;
+              // A compaction cut off by the token limit also has few lines.
+              const verdict = compacted
+                ? assessKnowledgeResult({
+                  currentBody: body,
+                  updatedBody: compacted,
+                  stopReason: compaction.stopReason,
+                  outputTokens: compaction.usage?.outputTokens,
+                  maxTokens: compactionBudget,
+                  mode: "compact",
+                })
+                : { ok: false, reason: "empty" };
+              return { compacted, lines: compacted?.split("\n").length ?? Infinity, verdict };
+            };
+
+            let currentBody = storedCurrentBody;
             if (!knowledgeBodyFitsBudget(currentBody.length, extraChars)) {
-              host.logger.warn(`memory-lancedb-namespaced: knowledge_update nicht aufgerufen — Bestand (${currentBody.length} Zeichen) passt nicht in ein Ausgabebudget; Verdichtung noetig, KNOWLEDGE.md bleibt unveraendert`);
-              return { content: [{ type: "text", text: "knowledge_update: body too large for one pass; compaction needed. KNOWLEDGE.md untouched, memories stay pending." }] };
+              // No single pass can return this body. Compact first, write only a
+              // complete, clearly shorter result, and integrate in the same run
+              // if it fits now; otherwise the queue waits for the next run.
+              const pre = await runCompaction(currentBody);
+              const shorter = pre.compacted && pre.compacted.trim().length < currentBody.trim().length * 0.9;
+              if (!pre.verdict.ok || !shorter) {
+                host.logger.warn(`memory-lancedb-namespaced: knowledge_update nicht aufgerufen — Bestand (${currentBody.length} Zeichen) passt nicht in ein Ausgabebudget und die Verdichtung blieb ohne brauchbares Ergebnis (reason=${pre.verdict.ok ? "not-shorter" : pre.verdict.reason}); KNOWLEDGE.md bleibt unveraendert, Operator-Eingriff noetig`);
+                return { content: [{ type: "text", text: "knowledge_update: body too large for one pass and compaction failed; KNOWLEDGE.md untouched, memories stay pending (manual compaction needed)." }] };
+              }
+              if (!existsSync(memDir)) mkdirSync(memDir, { recursive: true });
+              writeFileAtomicSync(knowledgePath, withFrontmatter(pre.compacted, { agentId, sourceMemoryIds: oldSourceIds, today }));
+              currentBody = pre.compacted;
+              host.logger.info(`memory-lancedb-namespaced: KNOWLEDGE.md vorab verdichtet (${storedCurrentBody.length} -> ${currentBody.length} Zeichen), Bestand passte nicht in ein Ausgabebudget`);
+              if (!knowledgeBodyFitsBudget(currentBody.length, extraChars)) {
+                host.logger.warn(`memory-lancedb-namespaced: knowledge_update — Bestand nach Verdichtung noch zu gross (${currentBody.length} Zeichen); Erinnerungen bleiben in der Warteschlange`);
+                return { content: [{ type: "text", text: "knowledge_update: body compacted but still too large for one pass; memories stay pending, next run compacts again." }] };
+              }
             }
             const integrationBudget = resolveKnowledgeUpdateMaxTokens(currentBody, { extraChars });
             const integration = await callLlmChecked([
@@ -1120,11 +1172,16 @@ export function createMemoryTools(ctx) {
               return { content: [{ type: "text", text: `knowledge_update: result discarded (reason=${verdict.reason}); KNOWLEDGE.md untouched, memories stay pending.` }] };
             }
 
+            if (verdict.verifiable === false) {
+              host.logger.warn("memory-lancedb-namespaced: knowledge_update — Host meldet weder stopReason noch Ausgabe-Token; Abschneiden nur ueber Zeilen- und Laengenpruefung erkennbar");
+            }
             // Nur was im neuen Koerper steht, zaehlt als uebernommen.
             const { verified, missing } = verifyIntegratedMemories(updated, pendingTexts);
             const noteOnly = pendingTexts.length === 0;
             if (!noteOnly && verified.length === 0) {
               const { dropped } = markKnowledgePendingVerifyFailures(toolCtx.workspaceDir, missing.map(m => m.pendingKey).filter(Boolean));
+              const droppedIds = missing.filter(m => dropped.includes(m.pendingKey)).map(m => m.id);
+              if (droppedIds.length > 0) host.logger.warn(`memory-lancedb-namespaced: knowledge_update — nach wiederholten Fehlversuchen aus der Warteschlange genommen, nicht uebernommen: ${droppedIds.join(", ")}`);
               host.logger.warn(`memory-lancedb-namespaced: knowledge_update verworfen (reason=memories-not-in-result) — ${missing.length} Erinnerungen nicht im Ergebnis, ${dropped.length} nach wiederholten Fehlversuchen aus der Warteschlange genommen; KNOWLEDGE.md bleibt unveraendert`);
               return { content: [{ type: "text", text: `knowledge_update: no memory found in the result (${missing.length} kept pending); KNOWLEDGE.md untouched.` }] };
             }
@@ -1135,37 +1192,7 @@ export function createMemoryTools(ctx) {
 
             // Compaction if >200 lines
             if (finalBody.split("\n").length > 200) {
-              const compactionBudget = resolveKnowledgeUpdateMaxTokens(finalBody, { floor: 4000 });
-              const compaction = await callLlmChecked([
-                {
-                  role: "user",
-                  content: `The following KNOWLEDGE.md body has grown too large (>200 lines). Consolidate it thematically — do NOT simply truncate.\n\nRules:\n1. Keep ALL unique facts and decisions — lose no information.\n2. Group thematically related entries under a shared point.\n3. Structure: Domain → Category → consolidated fact (Context-Tree style).\n4. If multiple entries describe the same concept from different angles, write one entry covering all aspects.\n5. Keep the date of the oldest merged entry.\n6. Target: max 150 lines, achieved only through real consolidation.\n7. Return ONLY the updated Markdown body, NO YAML frontmatter, NO code block wrapper.\n\n${finalBody}`,
-                },
-              ], withDeterministicLlmContext(
-                schicht15LlmCfg,
-                agentId,
-                LLM_RESULT_CACHE_PURPOSES.KNOWLEDGE_UPDATE,
-                // No temperature: providers like the Kimi coding endpoint allow exactly
-                // one value per thinking mode and answer HTTP 400 for anything else.
-                // Die Verdichtung soll kuerzen, braucht aber Luft fuer den
-                // Zwischenstand; das Ziel von 150 Zeilen deckelt das Ergebnis.
-                { maxTokens: compactionBudget, timeoutMs: resolveKnowledgeUpdateTimeoutMs(compactionBudget) },
-                { agentId },
-              ));
-
-              const compacted = compaction?.text;
-              const compactedLines = compacted?.split("\n").length ?? Infinity;
-              // A compaction cut off by the token limit also has few lines.
-              const compactionVerdict = compacted
-                ? assessKnowledgeResult({
-                  currentBody: finalBody,
-                  updatedBody: compacted,
-                  stopReason: compaction.stopReason,
-                  outputTokens: compaction.usage?.outputTokens,
-                  maxTokens: compactionBudget,
-                  mode: "compact",
-                })
-                : { ok: false, reason: "empty" };
+              const { compacted, lines: compactedLines, verdict: compactionVerdict } = await runCompaction(finalBody);
               if (compacted && compactionVerdict.ok && compactedLines <= 150) {
                 finalBody = compacted;
                 host.logger.info(`memory-lancedb-namespaced: KNOWLEDGE.md compacted to ${compactedLines} lines`);
@@ -1196,7 +1223,11 @@ export function createMemoryTools(ctx) {
             // tokens every night.
             let droppedCount = 0;
             if (missing.length > 0) {
-              droppedCount = markKnowledgePendingVerifyFailures(toolCtx.workspaceDir, missing.map(m => m.pendingKey).filter(Boolean)).dropped.length;
+              const { dropped } = markKnowledgePendingVerifyFailures(toolCtx.workspaceDir, missing.map(m => m.pendingKey).filter(Boolean));
+              droppedCount = dropped.length;
+              // Ids only (no texts), so a dropped card stays findable.
+              const droppedIds = missing.filter(m => dropped.includes(m.pendingKey)).map(m => m.id);
+              if (droppedIds.length > 0) host.logger.warn(`memory-lancedb-namespaced: knowledge_update — nach wiederholten Fehlversuchen aus der Warteschlange genommen, nicht uebernommen: ${droppedIds.join(", ")}`);
             }
 
             const lineCount = finalContent.split("\n").length;

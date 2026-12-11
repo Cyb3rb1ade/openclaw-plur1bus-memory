@@ -204,11 +204,26 @@ describe("schicht15-tracker daily window (stamp drift)", () => {
     assert.strictEqual(c.current, 2);
   });
 
-  it("stamps from 23 hours ago still block", () => {
+  it("stamps from 22 hours ago still block", () => {
+    const dir = makeTempDir("plur1bus-s15-");
+    recordKnowledgePromotion(dir, "ws", "ag", "mem-1", null, { at: T0 });
+    const c = checkMaxPromotions(dir, "ws", "ag", 1, { now: T0 + 22 * 60 * 60_000 });
+    assert.strictEqual(c.allowed, false);
+  });
+
+  it("a run 23 hours later (spring DST, delayed run) is not blocked", () => {
     const dir = makeTempDir("plur1bus-s15-");
     recordKnowledgePromotion(dir, "ws", "ag", "mem-1", null, { at: T0 });
     const c = checkMaxPromotions(dir, "ws", "ag", 1, { now: T0 + 23 * 60 * 60_000 });
-    assert.strictEqual(c.allowed, false);
+    assert.strictEqual(c.allowed, true);
+  });
+
+  it("the grace boundary is exact: 22h30 blocks, 22h30 plus 1 ms does not", () => {
+    const dir = makeTempDir("plur1bus-s15-");
+    recordKnowledgePromotion(dir, "ws", "ag", "mem-1", null, { at: T0 });
+    const edge = 24 * 60 * 60_000 - 90 * 60_000;
+    assert.strictEqual(checkMaxPromotions(dir, "ws", "ag", 1, { now: T0 + edge - 1 }).allowed, false);
+    assert.strictEqual(checkMaxPromotions(dir, "ws", "ag", 1, { now: T0 + edge }).allowed, true);
   });
 
   it("an explicit window option is honoured without the grace shaving a short window to nothing", () => {

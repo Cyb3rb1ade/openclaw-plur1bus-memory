@@ -157,14 +157,95 @@ test("the token budget follows the real ratio and the new entries", async (t) =>
   assert.ok(f.calls[0].maxTokens >= 5_000, `maxTokens ${f.calls[0].maxTokens}`);
 });
 
-test("a body too large for one pass is not sent; nothing is written or counted", async (t) => {
+test("a body too large for one pass is compacted first, then integrated in the same run", async (t) => {
+  const big = Array.from({ length: 150 }, (_, i) => `- Zeile ${i} ${"y".repeat(170)}`).join("\n");
+  const f = fixture(t, { initialBody: big });
+  f.seed(CARD_A);
+  const compactedBody = Array.from({ length: 60 }, (_, i) => `- verdichtet ${i} ${"Planung ".repeat(25)}`).join("\n");
+  f.state.behavior = (p) => {
+    if (p.messages[0].content.includes("has grown too large")) return { text: compactedBody, stopReason: "stop" };
+    return { text: currentBodyOf(p) + "\n" + CARD_A, stopReason: "stop" };
+  };
+  const res = await f.run();
+  assert.equal(f.calls.length, 2);
+  assert.ok(f.calls[0].messages[0].content.includes("has grown too large"));
+  assert.match(res.content[0].text, /1 memories integrated/);
+  assert.match(f.read(), /verdichtet 59/);
+  assert.match(f.read(), /Hetzner Falkenstein/);
+  assert.equal(f.queue().length, 0);
+});
+
+test("a body too large whose compaction fails stays untouched with a visible warning", async (t) => {
   const f = fixture(t, { initialBody: "y".repeat(30_000) });
   f.seed(CARD_A);
+  const before = f.read();
+  f.state.behavior = () => ({ text: "- Rest", stopReason: "length" });
   const res = await f.run();
-  assert.match(res.content[0].text, /body too large for one pass/);
-  assert.equal(f.calls.length, 0);
+  assert.match(res.content[0].text, /body too large for one pass and compaction failed/);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.read(), before);
   assert.equal(f.runState(), null);
   assert.equal(f.queue().length, 1);
+  assert.ok(f.warnings.some((w) => /Operator-Eingriff/.test(w)));
+});
+
+test("a body between 25k and 44k characters whose compaction still does not fit keeps the queue", async (t) => {
+  const f = fixture(t, { initialBody: "y".repeat(30_000) });
+  f.seed(CARD_A);
+  f.state.behavior = () => ({ text: "y".repeat(26_000), stopReason: "stop" });
+  const res = await f.run();
+  assert.match(res.content[0].text, /compacted but still too large/);
+  assert.equal(f.read().includes("y".repeat(26_000)), true);
+  assert.equal(f.queue().length, 1);
+});
+
+test("a small ordinary file passes through unchanged apart from the new entries", async (t) => {
+  const f = fixture(t, { initialBody: "## Notizen\n- **2026-12-01**: Erste Notiz zur Planung.\n" });
+  f.seed(CARD_A);
+  f.state.behavior = (p) => ({ text: currentBodyOf(p) + "\n" + CARD_A, stopReason: "stop" });
+  const res = await f.run();
+  assert.match(res.content[0].text, /1 memories integrated/);
+  assert.match(f.read(), /Erste Notiz zur Planung/);
+  assert.match(f.read(), /Hetzner Falkenstein/);
+  assert.equal(f.calls.length, 1);
+});
+
+test("a card whose numbers already stand in the body is not verified without its words", async (t) => {
+  const f = fixture(t, { initialBody: "## Termine\n- **2026-12-10**: Termin am 12.12. um 10:30 Uhr\n- Etwas anderes zum Thema\n" });
+  f.seed("Neuer Termin 12.12. 10:30 und 2026-12-10 bestätigt Zahnarztpraxis Müller wegen Wurzelbehandlung");
+  f.state.behavior = (p) => ({ text: currentBodyOf(p), stopReason: "stop" });
+  const res = await f.run();
+  assert.match(res.content[0].text, /no memory found in the result/);
+  assert.equal(f.queue().length, 1);
+});
+
+test("a stored last line with an unbalanced bold marker is kept and does not make the result fail", async (t) => {
+  const f = fixture(t, { initialBody: realisticBody + "\n- **2026-12-10**: Notiz endet auf Fett **hier" });
+  f.seed(CARD_A);
+  f.state.behavior = (p) => ({ text: currentBodyOf(p) + "\n" + CARD_A + "\n- **2026-12-10**: Notiz endet auf Fett **hier", stopReason: "stop" });
+  const res = await f.run();
+  assert.match(res.content[0].text, /1 memories integrated/);
+  assert.match(currentBodyOf(f.calls[0]), /Fett \*\*hier$/);
+});
+
+test("cards dropped after three misses are logged by id", async (t) => {
+  const f = fixture(t, { initialBody: realisticBody });
+  f.seed(CARD_A);
+  const idB = f.seed(CARD_B);
+  f.state.behavior = (p) => ({ text: currentBodyOf(p) + "\n" + CARD_A, stopReason: "stop" });
+  await f.run();
+  f.state.behavior = (p) => ({ text: currentBodyOf(p) + "\n- **2026-12-12**: nur ein anderer Eintrag über Gartenarbeit", stopReason: "stop" });
+  await f.run();
+  await f.run();
+  assert.ok(f.warnings.some((w) => w.includes(idB) && /aus der Warteschlange genommen/.test(w)));
+});
+
+test("a host without stopReason and usage is flagged as unverifiable in the log", async (t) => {
+  const f = fixture(t, { initialBody: realisticBody });
+  f.seed(CARD_A);
+  f.state.behavior = (p) => ({ text: currentBodyOf(p) + "\n" + CARD_A });
+  await f.run();
+  assert.ok(f.warnings.some((w) => /weder stopReason noch Ausgabe-Token/.test(w)));
 });
 
 test("a complete answer is written; memories are stamped with the run start and leave the queue", async (t) => {
