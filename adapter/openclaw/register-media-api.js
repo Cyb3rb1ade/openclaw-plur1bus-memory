@@ -59,9 +59,9 @@ function reembedFieldsOk(raw) {
     case "pause": case "cancel": case "rollback": case "switchbackPreview": return id() && only();
     case "switchback": return id() && bool("acknowledgeLostWrites") && only("acknowledgeLostWrites");
     case "discard":
-      return id() && (raw.scope === undefined || ["target", "previous", "rolledBack"].includes(raw.scope)) && (raw.token === undefined || text(raw.token, 1024))
-        && bool("deleteStranded") && bool("confirmUniqueRows") && bool("listSnapshots") && (raw.deleteStranded === undefined || raw.scope === "previous")
-        && (raw.confirmUniqueRows === undefined || raw.scope !== "previous") && only("scope", "token", "deleteStranded", "confirmUniqueRows", "listSnapshots");
+      return id() && (raw.scope === undefined || ["target", "previous", "holder", "rolledBack"].includes(raw.scope)) && (raw.token === undefined || text(raw.token, 1024))
+        && bool("deleteStranded") && bool("confirmUniqueRows") && bool("listSnapshots") && (raw.deleteStranded === undefined || raw.scope === "previous" || raw.scope === "holder")
+        && (raw.confirmUniqueRows === undefined || (raw.scope !== "previous" && raw.scope !== "holder")) && only("scope", "token", "deleteStranded", "confirmUniqueRows", "listSnapshots");
     case "cleanup": return !has("id") && (raw.graceDays === undefined || (Number.isSafeInteger(raw.graceDays) && raw.graceDays >= 0 && raw.graceDays <= 3650)) && bool("apply") && only("graceDays", "apply");
     default: return (!has("id") || id()) && only();
   }
@@ -243,7 +243,7 @@ export function planMediaCommand(verb, first, options = {}) {
         ...(options.confirmUniqueRows === true ? { confirmUniqueRows: true } : {}), ...(options.listSnapshots === true ? { listSnapshots: true } : {}),
         ...(options.graceDays !== undefined ? { graceDays: whole(options.graceDays) } : {}), ...(options.apply === true ? { apply: true } : {}) };
       // The token of a switch, a catch-up and an irreversible discard is read hidden from stdin by the command, never taken from argv (`run` keeps `--token`).
-      const hidden = request.token === undefined && (["run", "catchup", "switch"].includes(action) || (action === "discard" && ["previous", "rolledBack"].includes(request.scope)));
+      const hidden = request.token === undefined && (["run", "catchup", "switch"].includes(action) || (action === "discard" && ["previous", "holder", "rolledBack"].includes(request.scope)));
       // A placeholder keeps the request valid; the command replaces it with the hidden input before it sends.
       if (hidden) request.token = "pending";
       validateMediaRequest(request);
@@ -342,10 +342,10 @@ export function registerMediaCli(root, {
     .option("--id <id>", "reembed run, pause, status: migration id")
     .option("--token <token>", "reembed run: confirmation token of the plan (the other token actions read it hidden from stdin)")
     .option("--for <purpose>", "reembed token: run or discard-previous")
-    .option("--scope <scope>", "reembed discard: target, previous or rolledBack")
+    .option("--scope <scope>", "reembed discard: target, previous, holder or rolledBack")
     .option("--acknowledge-lost-writes", "reembed switchback: accept that rows only the newer generation holds stay behind")
     .option("--preview", "reembed switchback: only count what would stay behind")
-    .option("--delete-stranded", "reembed discard --scope previous: delete the rows that stayed behind (archive first)")
+    .option("--delete-stranded", "reembed discard --scope previous or holder: delete the rows that stayed behind (archive first)")
     .option("--confirm-unique-rows", "reembed discard --scope rolledBack: archive and drop the rows only that generation holds")
     .option("--grace-days <n>", "reembed cleanup: age of a cancelled or failed target")
     .option("--apply", "reembed cleanup: remove (default: dry run)")

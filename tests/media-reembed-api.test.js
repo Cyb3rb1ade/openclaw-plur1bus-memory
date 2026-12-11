@@ -28,6 +28,7 @@ describe("media reembed requests", () => {
     ok({ action: "discard", id: "media-1" });
     ok({ action: "discard", id: "media-1", scope: "previous", token: "t", deleteStranded: true, listSnapshots: true });
     ok({ action: "discard", id: "media-1", scope: "rolledBack", token: "t", confirmUniqueRows: true });
+    ok({ action: "discard", id: "media-1", scope: "holder", token: "t", deleteStranded: true, listSnapshots: true });
     ok({ action: "cleanup", graceDays: 14, apply: true });
     ok({ action: "status" });
     ok({ action: "status", id: "media-1" });
@@ -42,6 +43,7 @@ describe("media reembed requests", () => {
     bad({ action: "discard", id: "media-1", scope: "all" });
     bad({ action: "discard", id: "media-1", deleteStranded: true });
     bad({ action: "discard", id: "media-1", scope: "previous", confirmUniqueRows: true });
+    bad({ action: "discard", id: "media-1", scope: "holder", confirmUniqueRows: true });
     bad({ action: "discard", id: "media-1", profile: "p" });
     bad({ action: "cleanup", id: "media-1" });
     bad({ action: "cleanup", graceDays: -1 });
@@ -56,6 +58,7 @@ describe("media reembed requests", () => {
     assert.equal(planMediaCommand("reembed", "run", { id: "media-1", token: "legacy" }).readToken, undefined, "run keeps --token");
     assert.equal(planMediaCommand("reembed", "catchup", { id: "media-1" }).readToken, true);
     assert.equal(planMediaCommand("reembed", "discard", { id: "media-1", scope: "previous", deleteStranded: true }).readToken, true);
+    assert.equal(planMediaCommand("reembed", "discard", { id: "media-1", scope: "holder", deleteStranded: true }).readToken, true, "a holder discard reads the token hidden too");
     assert.equal(planMediaCommand("reembed", "discard", { id: "media-1" }).readToken, undefined, "a target discard takes no token");
     assert.deepEqual(planMediaCommand("reembed", "switchback", { id: "media-1", preview: true }).request, { operation: "reembed", action: "switchbackPreview", id: "media-1" });
     assert.deepEqual(planMediaCommand("reembed", "switchback", { id: "media-1", acknowledgeLostWrites: true }).request, { operation: "reembed", action: "switchback", id: "media-1", acknowledgeLostWrites: true });

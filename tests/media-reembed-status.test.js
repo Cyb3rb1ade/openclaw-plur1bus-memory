@@ -113,7 +113,7 @@ describe("media re-embedding status", () => {
     await env.runtime.switchback({ id: planned.id, acknowledgeLostWrites: true });
     await env.restart();
     can = read(env).latest.can;
-    assert.deepEqual([can.discardRolledBack, can.switchback, can.discardPrevious], [true, false, false]);
+    assert.deepEqual([can.discardRolledBack, can.switchback, can.discardPrevious, can.discardHolder], [true, false, false, false]);
     const second = await env.ready("media-new");
     await env.runtime.cancel({ id: second.id });
     can = read(env).latest.can;
