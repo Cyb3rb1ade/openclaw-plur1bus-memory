@@ -206,7 +206,10 @@ export async function runMeasurement(deps, opts = {}) {
   if ((stages.has("text-impact") || stages.has("fused"))) {
     if (!deps.textEmbed || !deps.rerank) result.notes.push("text-impact/fused uebersprungen: Texteinbettung oder Rerank fehlt (BENCH_OPENAI_API_KEY, BENCH_COHERE_API_KEY, --rerank-model)");
     else {
-      try { Object.assign(result, await impactStages({ deps, o, items, store, stages, derived, fail, lat, byId })); } catch (error) {
+      try {
+        Object.assign(result, await impactStages({ deps, o, items, store, stages, derived, fail, lat, byId }));
+        if (result.noiseTexts === 0) result.notes.push("Text-Recall ohne Rauschkorpus gemessen (kein noise/corpus.jsonl im Datenverzeichnis): der Text-Store enthaelt nur die Transkripte.");
+      } catch (error) {
         if (error?.code !== "COHERE_CAP") throw error;
         // Deckel erreicht: bezahlte Stufen enden, bis dahin Gemessenes (Recall, Latenz) bleibt erhalten.
         result.cohereCapReached = true;
@@ -316,9 +319,13 @@ async function impactStages({ deps, o, items, store, stages, derived, fail, lat 
   const textItems = items.filter((i) => (i.gold?.transcript && i.modality === "audio") || (i.modality === "text" && i.gold?.transcript));
   const out = {};
   if (textItems.length === 0) return { impact: { skipped: "keine Texte (Transkripte) im Korpus" } };
-  const vectors = await deps.textEmbed(textItems.map((i) => i.gold.transcript));
+  // Rauschtexte (Spec 13.3 Nr. 2): fremde Texte im selben Store, nie Gold, in jeder Wiederholung dieselben.
+  const noise = Array.isArray(deps.noiseTexts) ? deps.noiseTexts : [];
+  const vectors = await deps.textEmbed([...textItems.map((i) => i.gold.transcript), ...noise.map((n) => n.text)]);
   const textStore = createMediaStore(null);
   textItems.forEach((it, i) => textStore.add({ id: it.id, modality: "text", vector: vectors[i], text: it.gold.transcript, sourceId: it.id }));
+  noise.forEach((n, i) => textStore.add({ id: n.id, modality: "text", vector: vectors[textItems.length + i], text: n.text, sourceId: n.id, noise: true }));
+  out.noiseTexts = noise.length;
   const queries = [];
   for (const it of textItems) for (const q of queriesFor(it)) queries.push({ item: it, ...q });
   const sample = queries.slice(0, o.impactQueries);
@@ -349,7 +356,7 @@ async function impactStages({ deps, o, items, store, stages, derived, fail, lat 
   }
   if (stages.has("text-impact")) {
     out.impactRows = rows;
-    out.impact = { queries: sample.length, withoutArm: recallAtK(plain, o.ks), withArm: recallAtK(withArm, o.ks), reorderedQueries: plain.filter((p, i) => p.rank !== withArm[i].rank).length };
+    out.impact = { queries: sample.length, noiseTexts: noise.length, textStoreRows: textItems.length + noise.length, withoutArm: recallAtK(plain, o.ks), withArm: recallAtK(withArm, o.ks), reorderedQueries: plain.filter((p, i) => p.rank !== withArm[i].rank).length };
     out.cohereTokens = {
       queriesWithMediaDocs: tokensArm.length, meanWithout: mean(tokensPlain), meanWith: mean(tokensArm), meanExtra: tokensArm.length ? mean(tokensArm) - mean(tokensPlain) : null,
       estimateExtra: estimates.length ? mean(estimates) : null, note: "gemessen aus meta.billed_units.input_tokens; Schaetzung nur als Gegenprobe",
@@ -397,7 +404,7 @@ export function renderReport(result, meta = {}) {
     for (const [m, rows] of Object.entries(result.gateSweep)) lines.push(`- ${m}: ${rows.map((r) => `${r.relativeGate}: ${pct(r.goldKept)} / ${num(r.meanKept, 1)}`).join("; ")}`);
     lines.push("");
   }
-  if (result.impact) lines.push("## Einfluss auf Text-Recall", "", result.impact.skipped ?? `Anfragen ${result.impact.queries}: ohne Arm R@5 ${pct(result.impact.withoutArm.recall["@5"])}, mit Arm ${pct(result.impact.withArm.recall["@5"])}; geaenderte Rangfolgen ${result.impact.reorderedQueries}`, "");
+  if (result.impact) lines.push("## Einfluss auf Text-Recall", "", result.impact.skipped ?? `Anfragen ${result.impact.queries}: ohne Arm R@5 ${pct(result.impact.withoutArm.recall["@5"])}, mit Arm ${pct(result.impact.withArm.recall["@5"])}; geaenderte Rangfolgen ${result.impact.reorderedQueries}; ${result.impact.noiseTexts ? `Rauschtexte ${result.impact.noiseTexts} im Text-Store` : "ohne Rauschkorpus"}`, "");
   if (result.cohereTokens) lines.push("## Zusaetzliche Cohere-Tokens je Recall", "", `Gemessen im Mittel ${num(result.cohereTokens.meanExtra, 1)} (Schaetzung ${num(result.cohereTokens.estimateExtra, 1)}), Anfragen mit Mediendokumenten: ${result.cohereTokens.queriesWithMediaDocs}`, "");
   if (result.fused) lines.push("## Fusion (Medien im Rerank-Fenster und auf Zusatzplaetzen)", "", `R@5 gesamt ${pct(result.fused.recall?.["@5"])}, mit Text ${pct(result.fused.withDescriptionOrTranscript.recall["@5"])}, ohne Text ${pct(result.fused.withoutText.recall["@5"])}`, "");
   if (result.latencySplit) {

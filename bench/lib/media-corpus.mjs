@@ -126,6 +126,8 @@ export function validateManifest(manifest) {
   if (m.noiseCorpus !== undefined && m.noiseCorpus !== null) {
     const p = m.noiseCorpus?.path;
     if (typeof p !== "string" || !p || isAbsolute(p) || p.split(/[\\/]/).includes("..")) problems.push("noiseCorpus.path muss ein relativer Pfad ohne .. sein (unterhalb des Datenverzeichnisses)");
+    const c = m.noiseCorpus?.count;
+    if (c !== undefined && !(Number.isInteger(c) && c >= 100 && c <= 20000)) problems.push("noiseCorpus.count muss eine ganze Zahl von 100 bis 20000 sein");
   }
   return problems;
 }

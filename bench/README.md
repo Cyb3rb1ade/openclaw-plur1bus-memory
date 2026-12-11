@@ -345,6 +345,9 @@ node media-bench.mjs validate                     # Manifest prüfen, kein Netz
 node media-bench.mjs fetch                        # Trockenlauf: zeigt nur die Quellen
 node media-bench.mjs fetch --yes-download         # einmalig laden (Besitzer), Lizenz je Datei
                                                     # sequenziell, Bilder als 960-px-Vorschau; bei Wikimedia-Drosselung (429) Abbruch, spaeter wiederholen (setzt fort)
+node media-bench.mjs fetch --yes-download --only noise   # nur das Rauschkorpus (noise/corpus.jsonl), deutsche Wikipedia
+node media-bench.mjs run --estimate --stages recall,text-impact,fused --reps 3 \
+  --rerank-model rerank-v5.0-fast --cohere-cap 2000000   # nur schätzen: kein Netz, keine Schlüssel
 node media-bench.mjs run --media-endpoint http://127.0.0.1:PORT --name erst \
   --stages recall --variants telegram,downscale --ffmpeg /usr/bin/ffmpeg
 node media-bench.mjs run --media-endpoint ... --stages recall,text-impact,fused \
@@ -366,7 +369,13 @@ Split `validation` (147 verschiedene Sätze); `test` kommt über die Sammlung
 `fleurs-de-test` (`source: "archive"`, Archiv 569 MB, sha256 gepinnt, 160 weitere
 Sätze, Summe 307; Details in `docs/media-space.md`). Commons-Sammlungen kennen
 `startPrefix`, `mimes`, `goldLanguage` und `excludeTitles`. Das Rauschkorpus
-(`noiseCorpus.path`) ist nur benannt, es hat noch keinen Leser; Gold-Anfragen
+(`noiseCorpus.path`, `count` 100 bis 20000, Vorgabe 3000) baut `fetch --yes-download --only noise`
+(ohne `--only` am Ende von `fetch`) aus der deutschen Wikipedia über den
+Zeilen-Dienst von Hugging Face (`wikimedia/wikipedia`, `20231101.de`; Lizenz laut
+Datensatzkarte CC-BY-SA-3.0 und GFDL, steht in jeder Zeile); `text-impact` legt die
+Absätze als zusätzliche Textgedächtnisse in den Text-Store, nie als Gold. Ohne
+Datei läuft die Stufe wie bisher und der Bericht vermerkt „ohne Rauschkorpus“.
+Gold-Anfragen
 aus Beschreibungen sind Ortstext, natürliche Chat-Fragen brauchen kuratierte
 `gold.queries`. Mediendateien liegen unter `data/media/` und sind ignoriert.
 
