@@ -20,6 +20,9 @@ describe("media reembed requests", () => {
     ok({ action: "plan", profile: "p" });
     ok({ action: "token", id: "media-1", for: "run" });
     ok({ action: "token", id: "media-1", for: "discard-previous" });
+    ok({ action: "token", id: "media-1", for: "discard-previous", scope: "holder" });
+    bad({ action: "token", id: "media-1", for: "discard-previous", scope: "target" });
+    bad({ action: "token", id: "media-1", for: "run", scope: "previous" });
     ok({ action: "run", id: "media-1", token: "t" });
     ok({ action: "catchup", id: "media-1", token: "t" });
     ok({ action: "switch", id: "media-1", token: "t" });

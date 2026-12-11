@@ -46,7 +46,7 @@ describe("media discard", () => {
     const out = await env.runtime.switch({ id: env.planned.id, token: await env.runToken(env.planned.id) });
     assert.equal(out.ok, true, JSON.stringify(out));
     await env.restart();
-    env.discardToken = async (id = env.planned.id) => (await env.runtime.token({ id, for: "discard-previous" })).token;
+    env.discardToken = async (id = env.planned.id, scope) => (await env.runtime.token({ id, for: "discard-previous", ...(scope ? { scope } : {}) })).token;
     return env;
   }
 
@@ -464,14 +464,14 @@ describe("media discard", () => {
     assert.equal(before.discardPreview.holder.count, 1);
     assert.deepEqual([before.discardPreview.holder.stranded.blob_missing, before.discardPreview.holder.stranded.no_decoder], [1, 1], "the rows the first switch left behind");
     // the token of the dialog is issued for the holder too
-    const token = await env.discardToken(env.reverse.id);
+    const token = await env.discardToken(env.reverse.id, "holder");
     const blocked = await outcome(env.runtime.discard({ id: env.reverse.id, scope: "holder", token }));
     assert.equal(blocked.code, "discard_blocked_stranded");
     assert.equal(blocked.stranded, 3, "the two rows of the first switch and the row that lost its blob");
     assert.ok(existsSync(join(env.base, "_media", AGENT, "memories.lance")), "nothing was removed");
     assert.equal(readRegister({ baseDbPath: env.base }).retained.length, 2);
     assert.equal((await outcome(env.runtime.discard({ id: env.reverse.id, scope: "holder", token: "reemb_v1_".padEnd(52, "x"), deleteStranded: true }))).code, "invalid_token");
-    const out = await env.runtime.discard({ id: env.reverse.id, scope: "holder", token: await env.discardToken(env.reverse.id), deleteStranded: true });
+    const out = await env.runtime.discard({ id: env.reverse.id, scope: "holder", token: await env.discardToken(env.reverse.id, "holder"), deleteStranded: true });
     assert.equal(out.ok, true, JSON.stringify(out));
     assert.equal(out.code, "reembed_discarded_holder");
     assert.equal(out.strandedDeleted, 3);
@@ -499,7 +499,7 @@ describe("media discard", () => {
     assert.equal(mid.can.discardHolder, true, "the holder can still be discarded");
     assert.equal(mid.can.rollback, true, "an older generation is still kept");
     assert.deepEqual([mid.discardPreview.holder.stranded.blob_missing, mid.discardPreview.holder.stranded.no_decoder], [1, 1]);
-    const holder = await env.runtime.discard({ id: env.reverse.id, scope: "holder", token: await env.discardToken(env.reverse.id), deleteStranded: true });
+    const holder = await env.runtime.discard({ id: env.reverse.id, scope: "holder", token: await env.discardToken(env.reverse.id, "holder"), deleteStranded: true });
     assert.equal(holder.ok, true, JSON.stringify(holder));
     assert.equal(holder.strandedDeleted, 2, "only the two rows of the first switch are left in the holder");
     assert.equal(readRegister({ baseDbPath: env.base }).retained.length, 0);
@@ -511,6 +511,54 @@ describe("media discard", () => {
     assert.equal((await outcome(env.runtime.token({ id: env.reverse.id, for: "discard-previous" }))).code, "discard_not_allowed");
   });
 
+  it("T-D25: a discard token is bound to its scope: a previous token never removes the holders, a holder token never the previous generation", async () => {
+    const env = await countered();
+    const previousToken = await env.discardToken(env.reverse.id, "previous");
+    const refused = await outcome(env.runtime.discard({ id: env.reverse.id, scope: "holder", token: previousToken, deleteStranded: true }));
+    assert.equal(refused.code, "invalid_token");
+    assert.equal(readRegister({ baseDbPath: env.base }).retained.length, 2, "nothing was removed");
+    assert.ok(await env.holderView().getRow(AGENT, env.rows.ok1.id), "the stranded row is still there");
+    // the refused call did not use the token up: it still works for the scope it was issued for
+    const holderToken = await env.discardToken(env.reverse.id, "holder");
+    assert.equal((await outcome(env.runtime.discard({ id: env.reverse.id, scope: "previous", token: holderToken, deleteStranded: true }))).code, "invalid_token");
+    assert.equal(readRegister({ baseDbPath: env.base }).retained.length, 2);
+    const done = await env.runtime.discard({ id: env.reverse.id, scope: "holder", token: holderToken, deleteStranded: true });
+    assert.equal(done.ok, true, JSON.stringify(done));
+    // a token without `scope` is the one the default of `discard` needs: the previous generation
+    const plain = await env.discardToken(env.reverse.id);
+    const prev = await env.runtime.discard({ id: env.reverse.id, scope: "previous", token: plain, deleteStranded: true });
+    assert.equal(prev.ok, true, JSON.stringify(prev));
+  });
+
+  it("T-D26: the token request refuses a scope that has nothing to discard, and an unknown one", async () => {
+    const env = await switched();
+    assert.equal((await outcome(env.runtime.token({ id: env.planned.id, for: "discard-previous", scope: "holder" }))).code, "discard_not_allowed");
+    assert.equal((await outcome(env.runtime.token({ id: env.planned.id, for: "discard-previous", scope: "rolledBack" }))).code, "discard_not_allowed");
+    assert.equal((await outcome(env.runtime.token({ id: env.planned.id, for: "discard-previous", scope: "everything" }))).code, "denied_value");
+    assert.equal((await env.runtime.token({ id: env.planned.id, for: "discard-previous", scope: "previous" })).ok, true);
+  });
+
+  it("T-D27: a failure after the irreversible removal of a rolled-back generation does not leave the record undecided", async () => {
+    const env = await switched();
+    const back = await env.runtime.switchback({ id: env.planned.id, acknowledgeLostWrites: true });
+    assert.equal(back.ok, true, JSON.stringify(back));
+    await env.restart();
+    const token = await env.discardToken();
+    // no unique row is archived, so the workspace is first looked up by the blob clean-up, after the generation is gone
+    env.workspaceMissing = true;
+    const out = await outcome(env.runtime.discard({ id: env.planned.id, scope: "rolledBack", token }));
+    assert.equal(out.ok, true, JSON.stringify(out));
+    assert.equal(out.code, "reembed_discarded");
+    assert.equal(existsSync(join(stateRoot(env), "generations", `generation-${env.planned.id}`)), false);
+    assert.equal(readRegister({ baseDbPath: env.base }).retained.length, 0);
+    const record = createMigrationStateStore({ stateRoot: stateRoot(env) }).get(env.planned.id);
+    assert.ok(record.receipts?.discarded, "the record is marked as discarded");
+    env.workspaceMissing = false;
+    assert.equal((await env.runtime.discard({ id: env.planned.id, scope: "rolledBack", token: "x" })).alreadyDiscarded, true);
+    assert.equal(readReembedStatus({ baseDbPath: env.base, builtEpoch: env.space.builtEpoch(), builtRoom: env.space.builtRoom(), sealed: env.space.sealed(), targets: [] }).latest.can.discardRolledBack, false);
+    assert.ok(baseAudit(env).some((entry) => entry.event === "media.reembed.rolledback_discard_blobs_failed" && entry.blobsFailed > 0), "the failed blob clean-up is audited");
+  });
+
   it("T-D24: after a third switch two holders are discarded in one call, a holder in a generation directory goes with its directory", async () => {
     const env = await countered();
     const third = await env.ready("media-new");
@@ -520,7 +568,7 @@ describe("media discard", () => {
     assert.deepEqual(readRegister({ baseDbPath: env.base }).retained.map((entry) => entry.role).sort(), ["holder", "holder", "previous"]);
     const firstTarget = join(stateRoot(env), "generations", `generation-${env.planned.id}`);
     assert.ok(existsSync(firstTarget));
-    const out = await env.runtime.discard({ id: third.id, scope: "holder", token: await env.discardToken(third.id), deleteStranded: true });
+    const out = await env.runtime.discard({ id: third.id, scope: "holder", token: await env.discardToken(third.id, "holder"), deleteStranded: true });
     assert.equal(out.ok, true, JSON.stringify(out));
     assert.equal(out.generations, 2);
     assert.deepEqual(readRegister({ baseDbPath: env.base }).retained.map((entry) => entry.role), ["previous"]);

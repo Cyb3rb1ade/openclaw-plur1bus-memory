@@ -448,6 +448,39 @@ describe("Cohere-Deckel und Kostenbuch", () => {
     assert.equal(again.cap, 150);
     again.close();
   });
+  test("Deckel unter der Schaetzung des ersten Aufrufs: abgelehnt, bevor rerank laeuft, nichts verbraucht", async () => {
+    const dir = makeTempDir("media-ledger-first-");
+    const calls = [];
+    const raw = async (q, docs) => { calls.push(q); return { ok: true, inputTokens: 1, results: docs.map((_, i) => ({ index: i, score: 1 })) }; };
+    const led = new ledgerLib.MediaCohereLedger({ path: join(dir, ledgerLib.LEDGER_FILE), cap: 50, tag: "first" }).open();
+    const est = ledgerLib.estimateRerankTokens("frage", ["x".repeat(400)]);
+    assert.ok(est > 50, "die Schaetzung liegt ueber dem Deckel");
+    await assert.rejects(ledgerLib.withCohereLedger(raw, led)("frage", ["x".repeat(400)], 1), (e) => e.code === "COHERE_CAP");
+    assert.equal(calls.length, 0, "rerank wurde nie aufgerufen");
+    const s = led.summary();
+    assert.deepEqual([s.used, s.calls, s.refusals, led.reserved], [0, 0, 1, 0]);
+    led.close();
+  });
+  test("zwei gleichzeitige Reservierungen summieren sich, die dritte passt nicht mehr unter den Deckel", async () => {
+    const dir = makeTempDir("media-ledger-par-");
+    const est = ledgerLib.estimateRerankTokens("frage", ["x".repeat(400)]);
+    const led = new ledgerLib.MediaCohereLedger({ path: join(dir, ledgerLib.LEDGER_FILE), cap: est * 2 + 10, tag: "par" }).open();
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const calls = [];
+    const raw = async (q, docs) => { calls.push(q); await gate; return { ok: true, inputTokens: est, results: docs.map((_, i) => ({ index: i, score: 1 })) }; };
+    const paid = ledgerLib.withCohereLedger(raw, led);
+    const a = paid("frage", ["x".repeat(400)], 1);
+    const b = paid("frage", ["x".repeat(400)], 1);
+    assert.equal(led.reserved, est * 2, "beide Schaetzungen sind gleichzeitig reserviert");
+    await assert.rejects(paid("frage", ["x".repeat(400)], 1), (e) => e.code === "COHERE_CAP");
+    assert.equal(calls.length, 2, "der dritte Aufruf geht nie hinaus");
+    release();
+    await Promise.all([a, b]);
+    assert.equal(led.reserved, 0);
+    assert.equal(led.used(), est * 2);
+    led.close();
+  });
   test("Aufruf ohne billed_units oder mit Fehler zaehlt als unbestaetigt", async () => {
     const dir = makeTempDir("media-ledger-u-");
     const led = new ledgerLib.MediaCohereLedger({ path: join(dir, "l.json"), cap: 100_000, tag: "u" }).open();
@@ -476,6 +509,34 @@ describe("Cohere-Deckel und Kostenbuch", () => {
     assert.equal(r.impact, undefined);
     assert.ok(r.notes.some((x) => /Deckel/.test(x)));
     assert.match(run.renderReport(r, {}), /Cohere-Deckel/);
+  });
+  test("CLI: Deckel unter der ersten Schaetzung, Exit 3 und kein einziger Cohere-Aufruf", async () => {
+    const dir = makeTempDir("media-bench-cap0-");
+    mkdirSync(join(dir, "files"), { recursive: true });
+    const bytes = wav(2);
+    writeFileSync(join(dir, "files", "w1.wav"), bytes);
+    writeFileSync(join(dir, "lock.json"), JSON.stringify({ w1: { sha256: "0".repeat(64), bytes: bytes.length, file: "files/w1.wav" } }));
+    writeFileSync(join(dir, "resolved.json"), JSON.stringify({ items: [{ id: "w1", modality: "audio", group: "fleurs", license: "CC-BY-4.0", source: { kind: "url", url: "https://huggingface.co/x.wav" }, sha256: null, gold: { transcript: "Wetter heute regnerisch", queries: ["Wetter"] } }], skipped: {} }));
+    let cohere = 0;
+    const f = async (url, init) => {
+      const body = JSON.parse(init.body);
+      const json = (o) => ({ ok: true, status: 200, text: async () => JSON.stringify(o), json: async () => o });
+      if (String(url).includes("cohere")) { cohere++; return json({ results: body.documents.map((_, i) => ({ index: i, relevance_score: 1 })), meta: { billed_units: { input_tokens: 1 } } }); }
+      if (String(url).includes("openai.com")) return json({ data: body.input.map((t) => ({ embedding: unit(Math.max(0, CONCEPTS.findIndex((c) => t.toLowerCase().includes(c)))) })) });
+      const input = body.input[0];
+      return json({ data: [{ embedding: typeof input === "string" ? unit(Math.max(0, CONCEPTS.findIndex((c) => input.toLowerCase().includes(c)))) : unit(0) }] });
+    };
+    const saved = { o: process.env.BENCH_OPENAI_API_KEY, c: process.env.BENCH_COHERE_API_KEY };
+    process.env.BENCH_OPENAI_API_KEY = "test-openai"; process.env.BENCH_COHERE_API_KEY = "test-cohere";
+    try {
+      const code = await cli.main(["run", "--name", "cap0", "--media-endpoint", "http://127.0.0.1:9", "--stages", "recall,text-impact", "--rerank-model", "rerank-v5.0-fast", "--cohere-cap", "1", "--data-dir", dir, "--results-dir", dir, "--db-dir", join(dir, "db-cap0")], { log: () => {}, fetch: f });
+      assert.equal(code, 3);
+      assert.equal(cohere, 0, "kein bezahlter Aufruf ging hinaus");
+      const ledger = JSON.parse(readFileSync(join(dir, ledgerLib.LEDGER_FILE), "utf8"));
+      assert.deepEqual([ledger.confirmedTokens, ledger.unconfirmedTokens, ledger.calls, ledger.refusals.length], [0, 0, 0, 1]);
+    } finally {
+      for (const [k, v] of [["BENCH_OPENAI_API_KEY", saved.o], ["BENCH_COHERE_API_KEY", saved.c]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    }
   });
   test("CLI: Kostenbuch im Ergebnisverzeichnis, Exit 3 bei Deckel, zweiter Lauf zahlt nichts mehr", async () => {
     const dir = makeTempDir("media-bench-cap-");

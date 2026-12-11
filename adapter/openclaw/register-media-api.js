@@ -54,7 +54,7 @@ function reembedFieldsOk(raw) {
   switch (action) {
     case "report": return !has("id") && only();
     case "plan": return text(raw.profile, 128) && !has("id") && only("profile");
-    case "token": return id() && (raw.for === "run" || raw.for === "discard-previous") && only("for");
+    case "token": return id() && (raw.for === "run" || raw.for === "discard-previous") && (raw.scope === undefined || (raw.for === "discard-previous" && ["previous", "holder", "rolledBack"].includes(raw.scope))) && only("for", "scope");
     case "run": case "catchup": case "switch": return id() && text(raw.token, 1024) && only("token");
     case "pause": case "cancel": case "rollback": case "switchbackPreview": return id() && only();
     case "switchback": return id() && bool("acknowledgeLostWrites") && only("acknowledgeLostWrites");
@@ -341,7 +341,7 @@ export function registerMediaCli(root, {
     .option("--target-profile <id>", "reembed plan: target profile")
     .option("--id <id>", "reembed run, pause, status: migration id")
     .option("--token <token>", "reembed run: confirmation token of the plan (the other token actions read it hidden from stdin)")
-    .option("--for <purpose>", "reembed token: run or discard-previous")
+    .option("--for <purpose>", "reembed token: run or discard-previous (with --scope previous, holder or rolledBack: the token only works for that discard)")
     .option("--scope <scope>", "reembed discard: target, previous, holder or rolledBack")
     .option("--acknowledge-lost-writes", "reembed switchback: accept that rows only the newer generation holds stay behind")
     .option("--preview", "reembed switchback: only count what would stay behind")

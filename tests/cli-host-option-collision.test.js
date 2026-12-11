@@ -53,3 +53,10 @@ test("the hard-coded list still matches the installed host (skipped without a ho
   const quoted = [...source.matchAll(/"(--[a-z-]+)"/g)].map((m) => m[1]).filter((f) => f !== "--");
   for (const flag of quoted) assert.ok(HOST_GLOBAL_FLAGS.includes(flag), `host global option ${flag} missing from the test list`);
 });
+
+test("the changelog does not name the removed --profile option as a CLI flag (only the rename note may)", () => {
+  const text = readFileSync(new URL("../CHANGELOG.md", import.meta.url), "utf8");
+  const unreleased = text.slice(text.indexOf("## [Unreleased]"), text.indexOf("\n## [", text.indexOf("## [Unreleased]") + 5));
+  const bad = unreleased.split("\n").filter((line) => /(?<![-\w])--profile(?![-\w])/.test(line) && !/Umbenannt/.test(line));
+  assert.deepEqual(bad.map((line) => line.slice(0, 80)), []);
+});
