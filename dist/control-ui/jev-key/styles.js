@@ -342,6 +342,23 @@ export const NATIVE_STYLES = `
   background: color-mix(in srgb, var(--pb-danger) 10%, var(--pb-surface));
 }
 
+.plur1bus-app .pb-banner.is-muted {
+  border-color: var(--pb-border);
+  background: var(--pb-surface-2);
+  color: var(--pb-muted);
+  font-size: 12.5px;
+}
+
+.plur1bus-app .pb-slug {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow-wrap: normal;
+  vertical-align: bottom;
+}
+
 .plur1bus-app .pb-banner.is-info {
   border-color: color-mix(in srgb, var(--pb-info) 42%, transparent);
   background: color-mix(in srgb, var(--pb-info) 9%, var(--pb-surface));

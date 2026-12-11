@@ -195,6 +195,27 @@ export function richText(doc, text) {
   return parts.map((part, index) => (index % 2 === 1 ? el(doc, "code", { text: part }) : part)).filter((part) => part !== "");
 }
 
+/**
+ * Body paragraph of the confirm dialog: line breaks kept, `code` spans as DOM nodes, never markup from data.
+ * @param {Document} doc Document.
+ * @param {string} body Dialog text with optional `code` spans.
+ * @returns {Node} The paragraph element.
+ */
+export function renderConfirmBody(doc, body) {
+  return el(doc, "p", { className: "pb-panel-desc", style: { whiteSpace: "pre-line" } }, richText(doc, body));
+}
+
+/**
+ * A skill slug as one unbreakable code span: one line, cut with an ellipsis when too long, full name in the title.
+ * @param {Document} doc Document.
+ * @param {string} name Slug.
+ * @returns {Node} The code element.
+ */
+function slugCode(doc, name) {
+  const text = String(name ?? "");
+  return el(doc, "code", { className: "pb-slug", title: text, text });
+}
+
 export function badgeTone(state) {
   if (["ready", "enabled", "complete", "configured", "active", "ok"].includes(state)) return "is-ok";
   if (["degraded", "current", "attention", "missing", "pending_review", "activation_partial", "downloading", "validating", "warning", "interrupted", "next"].includes(state)) return "is-warn";
@@ -2469,14 +2490,18 @@ export function renderSkillDefaultBanner(doc, ctx, sw) {
   const offer = info.offer === true && info.dismissed !== true;
   const busy = busyKeys?.has?.("skilldefault") === true;
   const was = sw.hostMode && sw.hostMode !== "unknown" ? sw.hostMode : "auto";
+  const modeText = (value) => {
+    const raw = String(value ?? "").replaceAll("`", "");
+    return Object.hasOwn(SKILL_HOST_MODE_KEYS, raw) ? t(SKILL_HOST_MODE_KEYS[raw]) : raw;
+  };
   const lines = [
     el(doc, "div", { "data-skill-default-text": info.notice }, richText(doc, t(lead ? "skillDefaultNoticeAuto" : "skillDefaultNoticeSyncOff"))),
   ];
   if (sw.hostModeConfig && sw.hostModeObserved) {
-    lines.push(el(doc, "div", { className: "pb-muted", "data-skill-default-diverge": "true", text: t("skillDefaultDiverge", { config: sw.hostModeConfig, host: sw.hostModeObserved }) }));
+    lines.push(el(doc, "div", { className: "pb-muted", "data-skill-default-diverge": "true" }, richText(doc, t("skillDefaultDiverge", { config: modeText(sw.hostModeConfig), host: modeText(sw.hostModeObserved) }))));
   }
   if (sw.legacyIgnored) {
-    lines.push(el(doc, "div", { className: "pb-muted", "data-skill-default-legacy": "true", text: t("skillDefaultLegacy", { value: sw.legacyIgnored }) }));
+    lines.push(el(doc, "div", { className: "pb-muted", "data-skill-default-legacy": "true" }, richText(doc, t("skillDefaultLegacy", { value: String(sw.legacyIgnored).replaceAll("`", "") }))));
   }
   if (offer) {
     lines.push(el(doc, "div", { className: "pb-row" },
@@ -2500,7 +2525,7 @@ export function renderSkillDefaultBanner(doc, ctx, sw) {
       lines.push(el(doc, "div", { className: "pb-muted", "data-skill-default-admin": "true", "data-admin-required": "true" }, richText(doc, t("skillDefaultAdminRequired"))));
     }
   }
-  return el(doc, "div", { className: `pb-banner ${offer || !lead ? "is-info" : "is-warn"}`, "data-skill-default-notice": info.notice }, lines);
+  return el(doc, "div", { className: `pb-banner ${info.dismissed === true ? "is-muted" : offer || !lead ? "is-info" : "is-warn"}`, "data-skill-default-notice": info.notice }, lines);
 }
 
 /**
@@ -2617,7 +2642,7 @@ function renderSkillsHostSection(doc, ctx, sw) {
         ? el(doc, "ul", { className: "pb-list", style: { margin: "0", paddingLeft: "18px" }, "data-skills-host-events": "true" }, events.map((event) => el(doc, "li", { className: "pb-text-sm" },
           el(doc, "span", { className: "pb-badge is-muted", "data-event-origin": event.origin, text: t(SKILL_HOST_ORIGIN_KEYS[event.origin] || "skillsHostOriginUser") }),
           ` ${Object.hasOwn(SKILL_HOST_ACTION_KEYS, event.action) ? t(SKILL_HOST_ACTION_KEYS[event.action]) : event.action} `,
-          el(doc, "code", { text: event.skillName }),
+          slugCode(doc, event.skillName),
           event.createdAtMs ? el(doc, "span", { className: "pb-muted", "data-time": "event", style: { whiteSpace: "nowrap" }, text: ` · ${formatRelativeAge(event.createdAtMs, nowMs, lang)}` }) : null,
         )))
         : el(doc, "div", { className: "pb-muted", text: t("skillsHostNoEvents") }),

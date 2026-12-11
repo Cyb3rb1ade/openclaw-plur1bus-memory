@@ -123,7 +123,7 @@ describe("T-B12: the dialog names the actual values and the restart", () => {
   }
   it("config and host disagree: both values appear", () => {
     const { node } = renderSkills(renderSkillsView, statusWith(AUTO, { hostModeConfig: "propose", hostModeObserved: "auto" }));
-    assert.match(node.textContent, /config says propose, the host reports auto/i);
+    assert.match(node.textContent, /config says Curator: drafts only \(propose\), the host reports Curator archives after 30 days \(auto\)/i);
   });
 });
 
