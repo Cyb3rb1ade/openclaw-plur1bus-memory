@@ -92,3 +92,14 @@ test("runtime: a managed media slot sends '<id>,cpu' for probe, canary and reque
   assert.ok(posts.length >= 2);
   assert.ok(posts.every(r => r.body.model === "embeddinggemma2,cpu"), JSON.stringify(posts.map(r => r.body.model)));
 });
+
+test("a suffixed profile default never reaches a non-LiteRT endpoint, text embedding or the llama-server slot", () => {
+  for (const backend of ["other", "llama-server"]) {
+    assert.throws(() => norm({ embeddingProfiles: [MEDIA], endpoints: [ep({ backend, mediaEmbedding: { profile: "m4" } })] }), /LiteRT-LM backend suffix/, backend);
+  }
+  assert.equal(norm({ embeddingProfiles: [MEDIA], endpoints: [ep({ mediaEmbedding: { profile: "m4" } })] }).endpoints[0].mediaEmbedding.model, "embeddinggemma2,cpu");
+  const embedding = { profile: "m4", modelSha256: SHA };
+  assert.throws(() => norm({ embeddingProfiles: [MEDIA], endpoints: [ep({ embedding })] }), /LiteRT-LM backend suffix/);
+  assert.throws(() => norm({ embeddingProfiles: [MEDIA], endpoints: [ep({ backend: "other", embedding })] }), /LiteRT-LM backend suffix/);
+  assert.throws(() => norm({ embeddingProfiles: [MEDIA], local: { slots: { embedding: { profile: "m4" } } } }), /LiteRT-LM backend suffix/);
+});
