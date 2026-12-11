@@ -21,6 +21,7 @@ import {
   renderBadge,
   renderEmbeddingsView,
   renderFeaturesView,
+  mediaResultSummary,
   renderHelpTip,
   renderModelsView,
   renderOverviewView,
@@ -446,8 +447,11 @@ export function mountPlur1busApp(container, initialContext = {}) {
     snapshot: normalizeStatusPayload(null),
     // 7.27.0: status of the shared inference instance ({data, error}); stays null without a `localInference` block.
     instance: null,
-    // 7.27.0: status of the media space ({data, error}); asked for administrators only, stays null otherwise.
+    // 7.27.0: status of the media space ({data, error}); asked of every connected host (operator.read); only administrators see buttons.
     media: null,
+    // 7.27.0: text fields of the media card and the last answer of an administrator action (codes and numbers only).
+    mediaDraft: {},
+    mediaLast: null,
     instDraft: {},
     // UI state preserved across refreshes
     partitionTab: "agents",
@@ -622,10 +626,11 @@ export function mountPlur1busApp(container, initialContext = {}) {
     }
   }
 
-  // The media card asks only for administrators: everyone else sends no extra request and sees no card without a configuration.
+  // Every connected host reads the media status (operator.read); readers see counters of a configured space only, only administrators see buttons.
+  // A failed reload keeps the last data (state.media is replaced only on success).
   async function loadMedia() {
     if (disposed) return;
-    if (!computeWriteGates().canAdminAll || typeof host?.request !== "function") {
+    if (typeof host?.request !== "function") {
       state.media = null;
       return;
     }
@@ -633,9 +638,9 @@ export function mountPlur1busApp(container, initialContext = {}) {
       const res = await host.request(MEDIA_STATUS_METHOD, {});
       state.media = res && typeof res === "object" && res.ok !== false && res.configured !== undefined
         ? { data: res, error: null }
-        : { data: null, error: typeof res?.code === "string" ? res.code : "failed" };
+        : { data: state.media?.data ?? null, error: typeof res?.code === "string" ? res.code : "failed" };
     } catch {
-      state.media = { data: null, error: "failed" };
+      state.media = { data: state.media?.data ?? null, error: "failed" };
     }
   }
 
@@ -653,13 +658,19 @@ export function mountPlur1busApp(container, initialContext = {}) {
       const res = await host.request(method, request);
       state.busyKeys.delete(busyKey);
       const code = typeof res?.code === "string" ? res.code : "failed";
-      pushToast(res?.ok === true ? t("mediaDone", { code }) : t("mediaRefused", { code }), res?.ok === true ? "is-ok" : "is-warn");
+      const vars = { code, list: Array.isArray(res?.missing) ? res.missing.join(", ") : "", n: Number.isFinite(res?.affected) ? res.affected : 0 };
+      const known = t(`mediaCode_${code}`, vars);
+      const message = known !== `mediaCode_${code}` ? known : t(res?.ok === true ? "mediaDone" : "mediaRefused", vars);
+      const summary = mediaResultSummary(res);
+      state.mediaLast = { ok: res?.ok === true, code, text: summary ? `${message} (${summary})` : message };
+      pushToast(message, res?.ok === true ? "is-ok" : "is-warn");
       await loadMedia();
       await loadInstance();
       render();
       return res;
     } catch {
       state.busyKeys.delete(busyKey);
+      state.mediaLast = { ok: false, code: "failed", text: t("lblActionFailedToast") };
       pushToast(t("lblActionFailedToast"), "is-danger");
       render();
       return { ok: false, code: "failed" };

@@ -225,7 +225,7 @@ test("status counts only: worker counters, queue totals, instance media endpoint
   const admin = createMediaAdmin({
     liveConfig: () => ({ enabled: true, modalities: { image: true } }), writer: null, baseDbPath: makeTempDir("media-admin-"),
     worker: () => ({ status: () => ({ running: true, capture: "shadow", counters: { embedded: 2 }, agents: [{ agentId: "main", queued: 0 }] }) }),
-    instance: () => ({ snapshot: () => ({ instance: { uses: { mediaEmbedding: "gpu" }, endpoints: [{ id: "gpu1", host: "gpu.example", state: "healthy", media: { embedding: { egress: { acknowledged: false } }, description: null } }], local: [] } }) }),
+    instance: () => ({ snapshot: () => ({ instance: { uses: { mediaEmbedding: "gpu" }, endpoints: [{ id: "gpu1", host: "gpu.example", backend: "litert-lm", state: "healthy", media: { embedding: { egress: { acknowledged: false } }, description: null } }], local: [] } }) }),
     shadowCounters: () => ({ main: { wouldQueue: 1 } }),
   });
   const status = await admin.status();
@@ -234,6 +234,7 @@ test("status counts only: worker counters, queue totals, instance media endpoint
   assert.equal(status.worker.counters.embedded, 2);
   assert.deepEqual(status.shadow, { main: { wouldQueue: 1 } });
   assert.equal(status.instance.endpoints[0].id, "gpu1");
+  assert.equal(status.instance.endpoints[0].backend, "litert-lm");
   assert.ok(status.config.limits.missing.includes("maxFileBytes"));
 });
 
