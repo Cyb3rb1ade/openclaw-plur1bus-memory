@@ -1,0 +1,198 @@
+/**
+ * Discarding media generations (B1-13b, design 4): targets, the previous generation (with and without the rows that stay behind) and a
+ * rolled-back generation. Real Lance backend, state store and register; temp directories only.
+ */
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { after, describe, it } from "node:test";
+
+import { AGENT, buildEnv, JPEG, outcome } from "./helpers/media-switch-env.js";
+import { listTargetGenerations, readRegister } from "../lib/media/generation-register.js";
+import { isMediaRowDeleted } from "../lib/media/queue.js";
+
+const WEBP = Buffer.concat([Buffer.from("RIFF"), Buffer.from([0x10, 0, 0, 0]), Buffer.from("WEBPVP8 "), Buffer.from("webp-body")]);
+const auditLines = (env) => {
+  const path = join(env.workspace, ".adaptive-learning", "destructive-ops.jsonl");
+  return existsSync(path) ? readFileSync(path, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
+};
+const baseAudit = (env) => {
+  const path = join(env.base, ".adaptive-learning", "destructive-ops.jsonl");
+  return existsSync(path) ? readFileSync(path, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
+};
+const stateRoot = (env) => join(env.base, "_media-reembedding", "media-space");
+
+describe("media discard", () => {
+  const envs = [];
+  after(async () => { for (const env of envs) await env.cleanup(); });
+  const make = async (options) => { const env = await buildEnv(options); envs.push(env); return env; };
+
+  /** A switched and restarted room; `gone` (no copy) and `webp` (no decoder) stay behind in the old room. */
+  async function switched() {
+    const env = await make();
+    env.rows = { ok1: await env.put(1), ok2: await env.put(2), gone: await env.put(4), webp: await env.put(6, WEBP, "webp") };
+    env.space.blobsFor(AGENT).remove(env.rows.gone.blobPath);
+    env.planned = await env.ready();
+    const out = await env.runtime.switch({ id: env.planned.id, token: await env.runToken(env.planned.id) });
+    assert.equal(out.ok, true, JSON.stringify(out));
+    await env.restart();
+    env.discardToken = async (id = env.planned.id) => (await env.runtime.token({ id, for: "discard-previous" })).token;
+    return env;
+  }
+
+  it("T-D1/T-D2: a target is discarded only after cancel or failure; its directory, lists and token files go and the record stays", async () => {
+    const env = await make();
+    await env.put(1);
+    const planned = await env.ready();
+    assert.equal((await outcome(env.runtime.discard({ id: planned.id }))).code, "discard_requires_cancel");
+    const cancelled = await env.runtime.cancel({ id: planned.id });
+    assert.equal(cancelled.state, "cancelled");
+    const dir = join(stateRoot(env), "generations", `generation-${planned.id}`);
+    assert.ok(existsSync(dir));
+    assert.ok(existsSync(join(stateRoot(env), "confirmations", `${planned.id}.discard-previous.json`)) === false);
+    const out = await env.runtime.discard({ id: planned.id });
+    assert.equal(out.ok, true, JSON.stringify(out));
+    assert.equal(out.code, "reembed_discarded");
+    assert.equal(existsSync(dir), false);
+    assert.equal(existsSync(join(stateRoot(env), "exclusions", `${planned.id}.json`)), false);
+    assert.equal((await env.runtime.status({ id: planned.id })).migration.state, "cancelled", "the record stays as history");
+    assert.ok(baseAudit(env).some((entry) => entry.event === "reembedding.generation_discard"), "the audit entry is written");
+  });
+
+  it("T-D3: a failing audit refuses the removal", async () => {
+    const env = await make();
+    await env.put(1);
+    const planned = await env.ready();
+    await env.runtime.cancel({ id: planned.id });
+    writeFileSync(join(env.base, ".adaptive-learning"), "not a directory");
+    const out = await outcome(env.runtime.discard({ id: planned.id }));
+    assert.equal(out.code, "audit_failed");
+    assert.ok(existsSync(join(stateRoot(env), "generations", `generation-${planned.id}`)), "nothing was removed");
+  });
+
+  it("T-D4: the live generation is never discarded as a target", async () => {
+    const env = await switched();
+    assert.equal((await outcome(env.runtime.discard({ id: env.planned.id }))).code, "discard_active_generation");
+  });
+
+  it("T-D5: scope previous with rows that stay behind and without the switch is blocked with numbers and deletes nothing", async () => {
+    const env = await switched();
+    const out = await outcome(env.runtime.discard({ id: env.planned.id, scope: "previous", token: await env.discardToken() }));
+    assert.equal(out.ok, false);
+    assert.equal(out.code, "discard_blocked_stranded");
+    assert.equal(out.stranded, 2);
+    assert.equal(out.byState.blob_missing, 1);
+    assert.equal(out.byState.no_decoder, 1);
+    assert.ok(existsSync(join(env.base, "_media", AGENT, "memories.lance")));
+    assert.ok(readRegister({ baseDbPath: env.base }).retained.length === 1);
+  });
+
+  it("T-D6/T-D8: with deleteStranded each row goes through the hard delete (archive, blob copy, tombstone, audit) and the old tables go; blobs and foreign files stay", async () => {
+    const env = await switched();
+    writeFileSync(join(env.base, "_media", AGENT, "keep-me.txt"), "foreign");
+    const token = await env.discardToken();
+    const out = await env.runtime.discard({ id: env.planned.id, scope: "previous", token, deleteStranded: true });
+    assert.equal(out.ok, true, JSON.stringify(out));
+    assert.equal(out.code, "reembed_discarded_previous");
+    assert.equal(out.strandedDeleted, 2);
+    assert.equal(existsSync(join(env.base, "_media", AGENT, "memories.lance")), false);
+    assert.equal(existsSync(join(env.base, "_media", AGENT, "_embedding_identity.lance")), false);
+    assert.ok(existsSync(join(env.base, "_media", AGENT, "keep-me.txt")), "unknown files stay");
+    assert.ok(existsSync(join(env.base, "_media", AGENT, "blobs")), "the blobs directory stays");
+    // the moved rows keep their blob copies
+    assert.ok(existsSync(join(env.space.blobsFor(AGENT).agentRoot, env.rows.ok1.blobPath)));
+    // archive of the stranded rows, with the blob copy of the webp row
+    const archiveFiles = readdirSync(join(env.archive, AGENT, "media"));
+    assert.ok(archiveFiles.filter((name) => name.endsWith(".json") && !name.startsWith("rewrite")).length >= 2);
+    assert.ok(archiveFiles.some((name) => name.includes(".blob.webp")), "the blob copy is in the archive");
+    assert.equal(existsSync(join(env.space.blobsFor(AGENT).agentRoot, env.rows.webp.blobPath)), false, "the webp copy is removed");
+    assert.equal(auditLines(env).filter((entry) => entry.event === "media.deleted").length, 2);
+    assert.ok(baseAudit(env).some((entry) => entry.event === "media.reembed.previous_discard"));
+    assert.equal(readRegister({ baseDbPath: env.base }).retained.length, 0);
+    assert.equal(isMediaRowDeleted(env.base, AGENT, env.rows.webp.id), true, "a tombstone keeps the worker from taking it again");
+    // the token works once
+    assert.equal((await outcome(env.runtime.discard({ id: env.planned.id, scope: "previous", token, deleteStranded: true }))).alreadyDiscarded, true);
+  });
+
+  it("T-D9/T-D14: an aborted discard keeps the old room as a delete view and a second call finishes it; a wrong token refuses", async () => {
+    const env = await switched();
+    assert.equal((await outcome(env.runtime.discard({ id: env.planned.id, scope: "previous", token: "reemb_v1_".padEnd(52, "x"), deleteStranded: true }))).code, "invalid_token");
+    // The workspace of the agent is unknown: the discard stops after the flag was set, nothing is lost.
+    env.workspaceMissing = true;
+    const first = await outcome(env.runtime.discard({ id: env.planned.id, scope: "previous", token: await env.discardToken(), deleteStranded: true }));
+    assert.equal(first.code, "workspace_unknown");
+    const held = readRegister({ baseDbPath: env.base }).retained[0];
+    assert.equal(held.discardPending, true);
+    assert.ok(env.space.store.views().some((view) => view.role === "previous"), "the old room is still a delete view");
+    env.workspaceMissing = false;
+    const done = await env.runtime.discard({ id: env.planned.id, scope: "previous", token: await env.discardToken(), deleteStranded: true });
+    assert.equal(done.ok, true, JSON.stringify(done));
+    assert.equal(readRegister({ baseDbPath: env.base }).retained.length, 0);
+  });
+
+  it("T-D10: rows in the old room that nobody can explain stop the discard", async () => {
+    const env = await switched();
+    const old = env.space.store.views().find((view) => view.role === "previous");
+    await old.withWriteDb(AGENT, async (db) => {
+      const row = await db.getById(env.rows.ok1.id);
+      await db.store({ ...row, id: "11111111-2222-4333-8444-555555555555" });
+    });
+    const out = await outcome(env.runtime.discard({ id: env.planned.id, scope: "previous", token: await env.discardToken(), deleteStranded: true }));
+    assert.equal(out.code, "previous_has_unexplained_rows");
+    assert.ok(existsSync(join(env.base, "_media", AGENT, "memories.lance")));
+  });
+
+  it("T-D15: discarding a rolled-back generation asks for the unique rows, archives them first and removes the generation", async () => {
+    const env = await switched();
+    env.rows.fresh = await env.put(9, JPEG(9), "jpg", { fingerprintId: "new-fingerprint" });
+    const back = await env.runtime.switchback({ id: env.planned.id, acknowledgeLostWrites: true });
+    assert.equal(back.ok, true, JSON.stringify(back));
+    await env.restart();
+    const generation = `generation-${env.planned.id}`;
+    const blocked = await outcome(env.runtime.discard({ id: env.planned.id, scope: "rolledBack", token: await env.discardToken() }));
+    assert.equal(blocked.code, "discard_blocked_unique_rows");
+    assert.equal(blocked.uniqueRows, 1);
+    assert.ok(existsSync(join(stateRoot(env), "generations", generation)));
+    const out = await env.runtime.discard({ id: env.planned.id, scope: "rolledBack", token: await env.discardToken(), confirmUniqueRows: true });
+    assert.equal(out.ok, true, JSON.stringify(out));
+    assert.equal(out.uniqueRows, 1);
+    assert.equal(existsSync(join(stateRoot(env), "generations", generation)), false);
+    assert.equal(readRegister({ baseDbPath: env.base }).retained.length, 0);
+    const events = baseAudit(env).map((entry) => entry.event);
+    assert.ok(events.includes("media.reembed.rolledback_discard"));
+    assert.ok(readdirSync(join(env.archive, AGENT, "media")).some((name) => name.endsWith(".json")), "the unique row is archived");
+    assert.ok(existsSync(join(env.space.blobsFor(AGENT).agentRoot, env.rows.fresh.blobPath)), "its blob stays");
+  });
+
+  it("T-D16: the first generation stays registered as a holder after the second migration", async () => {
+    const env = await switched();
+    const second = await env.ready("media-old");
+    const out = await env.runtime.switch({ id: second.id, token: await env.runToken(second.id) });
+    assert.equal(out.ok, true, JSON.stringify(out));
+    const reg = readRegister({ baseDbPath: env.base });
+    assert.deepEqual(reg.retained.map((entry) => [entry.generation, entry.role]).sort(), [["generation-active", "holder"], [`generation-${env.planned.id}`, "previous"]].sort());
+  });
+
+  it("T-D17/T-D18: a hard delete reaches a cancelled target on disk, and cleanup removes only cancelled or failed targets", async () => {
+    const env = await make();
+    const row = await env.put(1);
+    await env.put(2);
+    const planned = await env.ready();
+    await env.runtime.cancel({ id: planned.id });
+    const del = await env.life.deleteMedia({ agentId: AGENT, ids: [row.id], archiveDir: env.archive, workspaceDir: env.workspace });
+    assert.equal(del.ok, true, JSON.stringify(del));
+    const target = listTargetGenerations({ baseDbPath: env.base }).find((entry) => entry.generation === `generation-${planned.id}`);
+    assert.ok(target);
+    const dry = await env.runtime.cleanup({ graceDays: 0 });
+    assert.equal(dry.dryRun, true);
+    assert.equal(dry.candidates.count, 1);
+    assert.ok(existsSync(join(stateRoot(env), "generations", `generation-${planned.id}`)));
+    const applied = await env.runtime.cleanup({ graceDays: 0, apply: true });
+    assert.equal(applied.removed, 1);
+    assert.equal(existsSync(join(stateRoot(env), "generations", `generation-${planned.id}`)), false);
+    // a retained generation is no candidate
+    const sw = await switched();
+    const after = await sw.runtime.cleanup({ graceDays: 0 });
+    assert.equal(after.candidates.count, 0);
+  });
+});

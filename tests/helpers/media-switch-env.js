@@ -70,7 +70,7 @@ export async function buildEnv({ answer = () => ({ ok: true }), canary = null, d
       baseDbPath: base, getSpace: async () => space, maintenanceGate: watched,
       pauseWorker: async (agentId, fn) => { events.push(`pause:${agentId}`); try { return await fn(); } finally { events.push(`resume:${agentId}`); } },
       currentProfile: () => currentProfile, profiles: () => profiles, createProvider: () => provider, driverLimits: { ...LIMITS, ...driverLimits },
-      lifecycle: async () => life, workspaceDirOf: async () => workspace, archiveDir: () => archive,
+      lifecycle: async () => life, workspaceDirOf: async () => (env.workspaceMissing ? null : workspace), archiveDir: () => archive,
       seal: (reason) => { sealed.push(reason); }, ...(canary ? { canary } : {}),
     });
     runtimes.push(runtime);
