@@ -29,6 +29,24 @@ describe("media re-embedding status", () => {
     baseDbPath: env.base, builtEpoch: env.space.builtEpoch(), builtRoom: env.space.builtRoom(), sealed: env.space.sealed(), targets: ["media-new"], queue: { waiting: 3, cap: 200, full: 1 }, ...extra,
   });
 
+  it("T-V10: the plan estimate stays in the status after a reload, and a cancelled target names its size on disk", async () => {
+    const env = await make();
+    await env.put(1);
+    const planned = await env.plan();
+    assert.ok(planned.estimate.egressBytes > 0);
+    await env.restart();
+    const plan = read(env).latest.plan;
+    assert.equal(plan.profile, "media-new");
+    assert.equal(plan.egressBytes, planned.estimate.egressBytes);
+    assert.deepEqual(plan.files, planned.estimate.files);
+    assert.deepEqual(Object.keys(plan.estimatedMs).sort(), ["maxMs", "minMs"]);
+    assert.equal(read(env).latest.discardPreview, null, "no preview while the run is not over");
+    await env.runtime.cancel({ id: planned.id });
+    const preview = read(env).latest.discardPreview;
+    assert.equal(Number.isSafeInteger(preview.bytes) && preview.bytes >= 0, true);
+    assert.equal(typeof preview.bytes, "number");
+  });
+
   it("T-V1/T-V3: creates no directory and no file, with a base path that does not exist and with one that holds nothing", () => {
     const ghost = join(makeTempDir("media-status-"), "not-created");
     const status = readReembedStatus({ baseDbPath: ghost, targets: ["media-new"] });

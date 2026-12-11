@@ -84,6 +84,26 @@ describe("media reembed requests", () => {
     assert.deepEqual(failed, [1]);
   });
 
+  it("discard without --scope asks for the token once when the runtime answers invalid_token (rolled-back migration)", async () => {
+    const commands = [];
+    const root = { command: () => {
+      const command = { description: () => command, argument: () => command, option: () => command, action: (fn) => { commands.push(fn); return command; } };
+      return command;
+    } };
+    const sent = [];
+    registerMediaCli(root, {
+      callGateway: async (_method, _o, params) => { sent.push(params); return params.token ? { ok: true, code: "reembed_discarded" } : { ok: false, code: "invalid_token" }; },
+      write: () => {}, setExitCode: () => {}, readToken: async () => "reemb_v1_hidden",
+    });
+    await commands[0]("reembed", "discard", { id: "media-1" });
+    assert.equal(sent.length, 2);
+    assert.equal(sent[0].token, undefined, "a target discard is first sent without a token");
+    assert.equal(sent[1].token, "reemb_v1_hidden");
+    sent.length = 0;
+    await commands[0]("reembed", "discard", { id: "media-1", scope: "target" });
+    assert.equal(sent.length, 1, "an explicit scope is never retried");
+  });
+
   it("the admin hands every action to the runtime and refuses without one", async () => {
     const calls = [];
     const runtime = new Proxy({}, { get: (_t, name) => (name === "then" ? undefined : async (request) => { calls.push([name, request]); return { ok: true, code: String(name) }; }) });
@@ -118,7 +138,27 @@ describe("media re-embedding read line of the page", () => {
     const handler = createControlUiHttpHandler({ getProjection: async () => buildControlPlaneProjection({ config: {}, mediaSpace: withLine }), write: null });
     await handler({ method: "GET", headers: { host: "localhost" } }, { setHeader() {}, end(body) { html = body; } });
     const card = html.slice(html.indexOf('id="media-space"'), html.indexOf("</section>", html.indexOf('id="media-space"')));
-    assert.match(card, /<th scope="row">Re-Embedding<\/th><td>completed; Neustart nötig: ja; Zeilen 8 von 10; zurückgeblieben 2; Stand 2<\/td>/);
+    assert.match(card, /<th scope="row">Re-Embedding<\/th><td>umgeschaltet; Neustart nötig: ja; Zeilen 8 von 10; zurückgeblieben 2; Stand 2<\/td>/);
     assert.doesNotMatch(card, /<form|<button/);
+  });
+
+  it("a failed status read shows a code, not \"keine Migration\"; rows that do not move count before any preview", async () => {
+    const raw = { enabled: true, modalities: { image: true, audio: false }, capture: { mode: "shadow", chatKinds: { direct: true, group: false } } };
+    const failed = await describeMediaSpace({ raw, reembed: { configured: true, error: { code: "failed" } } });
+    assert.equal(failed.reembed.error, "failed");
+    const damaged = await describeMediaSpace({ raw, reembed: { register: {}, latest: { error: { code: "reembedding_state_invalid" } } } });
+    assert.equal(damaged.reembed.error, "reembedding_state_invalid");
+    const planned = await describeMediaSpace({ raw, reembed: { latest: { state: "planned", plan: { rows: { total: 10, migratable: 7 } }, discardPreview: null } } });
+    assert.equal(planned.reembed.stranded, 3);
+    const render = async (line) => {
+      let html;
+      const handler = createControlUiHttpHandler({ getProjection: async () => buildControlPlaneProjection({ config: {}, mediaSpace: { ...failed, reembed: line } }), write: null });
+      await handler({ method: "GET", headers: { host: "localhost" } }, { setHeader() {}, end(body) { html = body; } });
+      return html.slice(html.indexOf('id="media-space"'), html.indexOf("</section>", html.indexOf('id="media-space"')));
+    };
+    const card = await render(failed.reembed);
+    assert.match(card, /Re-Embedding<\/th><td>Status nicht lesbar \(failed\)<\/td>/);
+    assert.doesNotMatch(card, /keine Migration/);
+    assert.match(await render(planned.reembed), /<td>geplant; Neustart nötig: nein; Zeilen 7 von 10; zurückgeblieben 3/);
   });
 });

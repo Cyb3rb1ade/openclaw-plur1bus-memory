@@ -393,17 +393,28 @@ export function registerMediaCli(root, {
       return emit(result);
     }
     let request = plan.request;
-    if (plan.readToken === true) {
-      // Hidden input (or one line on a piped stdin): the token never enters argv, the shell history or the process list.
-      const read = readToken ?? (async () => (await import("../../lib/setup/reembedding-plugin-runtime.js")).readHiddenConfirmationToken());
+    // Hidden input (or one line on a piped stdin): the token never enters argv, the shell history or the process list.
+    const read = readToken ?? (async () => (await import("../../lib/setup/reembedding-plugin-runtime.js")).readHiddenConfirmationToken());
+    const withToken = async (base) => {
       try {
-        request = { ...request, token: await read() };
+        return { ...base, token: await read() };
       } catch (error) {
-        if (error instanceof Error && /token/i.test(error.message)) return emit({ ok: false, code: "token_required" });
+        if (error instanceof Error && /token/i.test(error.message)) return null;
         throw error;
       }
+    };
+    if (plan.readToken === true) {
+      request = await withToken(request);
+      if (!request) return emit({ ok: false, code: "token_required" });
     }
     let result = await send(MEDIA_ADMIN_METHOD, request, "operator.admin");
+    // `discard` without `--scope` on a rolled-back migration means `rolledBack`, which needs the token: ask for it once, only when the runtime says so.
+    if (request.operation === "reembed" && request.action === "discard" && request.scope === undefined && request.token === undefined && result?.code === "invalid_token") {
+      const retry = await withToken(request);
+      if (!retry) return emit({ ok: false, code: "token_required" });
+      request = retry;
+      result = await send(MEDIA_ADMIN_METHOD, request, "operator.admin");
+    }
     // enable asks for the operating limits it is missing (spec 3.3); only when a person is at the terminal.
     if (request.operation === "enable" && result?.code === "limits_required" && interactive && typeof ask === "function") {
       const limits = { ...(request.limits ?? {}) };

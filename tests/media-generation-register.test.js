@@ -230,6 +230,14 @@ describe("media room register", () => {
     assert.throws(() => readRegister({ baseDbPath: broken }), (error) => error.code === "media_register_missing", "an unreadable state proves nothing");
   });
 
+  it("an unreadable state file with a register present counts as undecided (fail closed)", () => {
+    const dir = base();
+    writeRegister({ baseDbPath: dir, expectedEpoch: 0, active: entryOf(NEW, "generation-media-a") });
+    assert.equal(hasUnresolvedMigration({ baseDbPath: dir }), false, "no state file: nothing is open");
+    writeFileSync(join(mediaRegisterPaths(dir).controlDir, "reembedding-state.json"), "{broken");
+    assert.equal(hasUnresolvedMigration({ baseDbPath: dir }), true);
+  });
+
   it("active profile: without a register the configuration decides, with one the register wins, mismatch is a flag, a missing profile is activeMissing", () => {
     const local = { embeddingProfiles: [OLD, NEW], endpoints: [] };
     const none = resolveActiveMediaProfile({ local, register: { present: false }, resolveProfile, pickMediaProfile });

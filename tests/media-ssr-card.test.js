@@ -117,7 +117,7 @@ test("re-embedding row: read-only, states and numbers, restartRequired visible, 
   const view = await describeMediaSpace({ raw: RAW, worker: worker(), reembed, restartRequired: true });
   const html = await page(buildControlPlaneProjection({ config: {}, mediaSpace: view }), { mode: "all", applyAction: async () => ({ code: "denied_value" }), tokens: createFormTokenStore() });
   const card = html.slice(html.indexOf('id="media-space"'), html.indexOf("</section>", html.indexOf('id="media-space"')));
-  assert.match(card, /<th scope="row">Re-Embedding<\/th><td>completed; Neustart nötig: ja; Zeilen 14 von 20; zurückgeblieben 6; Stand 4<\/td>/);
+  assert.match(card, /<th scope="row">Re-Embedding<\/th><td>umgeschaltet; Neustart nötig: ja; Zeilen 14 von 20; zurückgeblieben 6; Stand 4<\/td>/);
   assert.doesNotMatch(card, /<form|<button|<input|\/root|media-run/);
   // Without the block the row is absent.
   const plain = await describeMediaSpace({ raw: RAW, worker: worker() });

@@ -151,6 +151,8 @@ describe("media discard", () => {
     assert.equal(back.ok, true, JSON.stringify(back));
     await env.restart();
     const generation = `generation-${env.planned.id}`;
+    const preview = readReembedStatus({ baseDbPath: env.base, builtEpoch: env.space.builtEpoch(), builtRoom: env.space.builtRoom(), sealed: env.space.sealed(), targets: [] });
+    assert.equal(preview.latest.discardPreview.uniqueRows, 1, "the status names the number before the dialog");
     const blocked = await outcome(env.runtime.discard({ id: env.planned.id, scope: "rolledBack", token: await env.discardToken() }));
     assert.equal(blocked.code, "discard_blocked_unique_rows");
     assert.equal(blocked.uniqueRows, 1);
@@ -173,6 +175,28 @@ describe("media discard", () => {
     assert.equal(out.ok, true, JSON.stringify(out));
     const reg = readRegister({ baseDbPath: env.base });
     assert.deepEqual(reg.retained.map((entry) => [entry.generation, entry.role]).sort(), [["generation-active", "holder"], [`generation-${env.planned.id}`, "previous"]].sort());
+  });
+
+  it("T-D19: scope previous refuses while this process still reads the directory generation (second switch without restart)", async () => {
+    const env = await switched();
+    const second = await env.ready("media-old");
+    const out = await env.runtime.switch({ id: second.id, token: await env.runToken(second.id) });
+    assert.equal(out.ok, true, JSON.stringify(out));
+    const generation = `generation-${env.planned.id}`;
+    const refused = await outcome(env.runtime.discard({ id: second.id, scope: "previous", token: await env.discardToken(second.id) }));
+    assert.equal(refused.code, "switch_pending_restart");
+    assert.ok(existsSync(join(stateRoot(env), "generations", generation)), "the pinned generation stays");
+    assert.ok(await env.row(env.rows.ok1.id), "the pinned store still answers");
+  });
+
+  it("T-D20: scope rolledBack refuses while this process still reads the rolled-back generation (no restart after the way back)", async () => {
+    const env = await switched();
+    const back = await env.runtime.switchback({ id: env.planned.id, acknowledgeLostWrites: true });
+    assert.equal(back.ok, true, JSON.stringify(back));
+    const generation = `generation-${env.planned.id}`;
+    const refused = await outcome(env.runtime.discard({ id: env.planned.id, scope: "rolledBack", token: await env.discardToken(), confirmUniqueRows: true }));
+    assert.equal(refused.code, "switch_pending_restart");
+    assert.ok(existsSync(join(stateRoot(env), "generations", generation)), "nothing was removed");
   });
 
   it("T-D17/T-D18: a hard delete reaches a cancelled target on disk, and cleanup removes only cancelled or failed targets", async () => {

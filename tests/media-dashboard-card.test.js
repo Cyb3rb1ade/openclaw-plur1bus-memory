@@ -620,7 +620,7 @@ test("re-embedding buttons follow the can flags of the status, one state at a ti
 test("plan: target from the closed id set, dialog first, request carries profile only", async () => {
   const s = setup({ data: withReembed(reembedStatus({ can: { plan: true } })) });
   const options = [...field(s.node, "re_target").querySelectorAll("option")].map((o) => o.value ?? o.getAttribute("value"));
-  assert.deepEqual(options, ["p-media", "p-new"], "ids that do not look like codes are dropped");
+  assert.deepEqual(options, ["p-media", "p-new", "x.y"], "profile-shaped ids (dots allowed) stay, others are dropped");
   field(s.node, "re_target").dispatchEvent({ type: "change", target: { value: "p-new" } });
   action(s.rerender(), "reembed-plan").click();
   assert.equal(s.calls.length, 0);
@@ -628,6 +628,13 @@ test("plan: target from the closed id set, dialog first, request carries profile
   await s.dialogs[0].onConfirm();
   assert.deepEqual(s.calls[0].request, { operation: "reembed", action: "plan", profile: "p-new" });
   everyRequestValid(s.calls);
+  // A profile id with a dot (PROFILE_ID_RE allows it) is offered and planned.
+  const dotted = setup({ data: withReembed(reembedStatus({ can: { plan: true }, targets: ["qwen3-vl-2b.q4"] })) });
+  assert.equal(action(dotted.node, "reembed-plan").disabled, false);
+  action(dotted.node, "reembed-plan").click();
+  await dotted.dialogs[0].onConfirm();
+  assert.deepEqual(dotted.calls[0].request, { operation: "reembed", action: "plan", profile: "qwen3-vl-2b.q4" });
+  everyRequestValid(dotted.calls);
   // Without any usable target the plan button stays off.
   const none = setup({ data: withReembed(reembedStatus({ can: { plan: true }, targets: ["../x"] })) });
   assert.equal(action(none.node, "reembed-plan").disabled, true);
@@ -746,6 +753,13 @@ test("discard of a replaced generation: confirmUniqueRows only with the tick; th
   everyRequestValid([...plain.calls, ...ticked.calls]);
   const { t } = createTranslator("de");
   assert.match(t("mediaCode_discard_blocked_unique_rows", { n: 12 }), /12 Zeilen stehen nur in dieser Generation/);
+});
+
+test("discard dialog of a replaced generation names the number of rows that exist only there", () => {
+  const data = withReembed(reembedStatus({ state: "rolled_back", can: { discardRolledBack: true }, latest: { discardPreview: { stranded: {}, bytes: null, uniqueRows: 17 } } }));
+  const s = setup({ data });
+  action(s.node, "reembed-discard-rolledback").click();
+  assert.match(s.dialogs[0].body, /17 Zeilen stehen nur dort/);
 });
 
 test("clean-up: the check is a dry run, the real one sits behind a danger dialog", async () => {
@@ -934,4 +948,24 @@ test("runMedia without a token from the server does not send the main request", 
     assert.deepEqual(sent, ["token"]);
     assert.match(container.querySelector("[data-media-result]").textContent, /Die Bestätigung ist abgelaufen/);
   } finally { handle.dispose(); }
+});
+
+test("every refusal code of the media switch has a mediaCode text in English and German", async () => {
+  const { PASS_CODES } = await import("../lib/media/reembed-switch.js");
+  const { readFileSync } = await import("node:fs");
+  const literal = [...readFileSync(new URL("../lib/media/reembed-switch.js", import.meta.url), "utf8").matchAll(/refuse\("([a-z_]+)"/g)].map((m) => m[1]);
+  for (const lang of ["en", "de"]) {
+    const t = createTranslator(lang).t;
+    for (const code of new Set([...PASS_CODES, ...literal])) assert.notEqual(t(`mediaCode_${code}`, { code }), `mediaCode_${code}`, `${lang}: ${code}`);
+  }
+});
+
+test("start and discard-target dialogs name the target, the bytes that leave and the size on disk", () => {
+  const planned = setup({ data: withReembed(reembedStatus({ state: "planned", can: { run: true, cancel: true }, latest: { plan: { rows: { total: 4, migratable: 4 }, profile: "qwen3-vl-2b.q4", egressBytes: 2048 } } })) });
+  action(planned.node, "reembed-run").click();
+  assert.match(planned.dialogs[0].body, /qwen3-vl-2b\.q4/);
+  assert.match(planned.dialogs[0].body, /Bytes des Plans: 2 kB/);
+  const failed = setup({ data: withReembed(reembedStatus({ state: "failed", can: { discardTarget: true }, latest: { discardPreview: { stranded: {}, bytes: 5 * 1024 * 1024 } } })) });
+  action(failed.node, "reembed-discard-target").click();
+  assert.match(failed.dialogs[0].body, /\(5,2 MB auf der Platte\)/);
 });

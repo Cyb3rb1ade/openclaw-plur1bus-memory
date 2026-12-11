@@ -3170,6 +3170,8 @@ const MEDIA_LIMIT_MAX = 1_099_511_627_776;
 const MEDIA_MODALITIES = Object.freeze(["image", "audio"]);
 const MEDIA_CHAT_KINDS = Object.freeze(["direct", "group"]);
 const MEDIA_CODE_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+// Profile ids may carry dots (lib/local-inference/profiles.js PROFILE_ID_RE); the target list of the re-embedding group uses this wider form.
+const MEDIA_PROFILE_ID_RE = /^[a-z][a-z0-9._-]{0,47}$/;
 /** Ids of a migration run: they travel inside requests only and are never shown. */
 const MEDIA_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** Model names shown in placeholders: like a code, with dots and colons for tags, never a path or free text. */
@@ -3681,7 +3683,7 @@ export function renderMediaCard(doc, ctx) {
     const stateParts = (counts) => stayStates.filter((name) => mediaCount(counts?.[name])).map((name) => `${t(`mediaRe_state_${name}`)} ${num(counts[name])}`);
     const staySum = (counts) => stayStates.reduce((sum, name) => sum + (mediaCount(counts?.[name]) ?? 0), 0);
     const flag = (name) => draft()[`re_${name}`] === true;
-    const targets = (Array.isArray(re.targets) ? re.targets : []).filter((id) => typeof id === "string" && MEDIA_CODE_RE.test(id));
+    const targets = (Array.isArray(re.targets) ? re.targets : []).filter((id) => typeof id === "string" && MEDIA_PROFILE_ID_RE.test(id));
     const chosen = targets.includes(draft().re_target) ? draft().re_target : targets[0];
     const reset = () => patch({ re_ackLost: false, re_deleteStranded: false, re_confirmUnique: false, re_listSnapshots: false }, false);
     const check = (name, labelKey) => el(doc, "label", { className: "pb-checkbox-label" },
@@ -3743,8 +3745,11 @@ export function renderMediaCard(doc, ctx) {
 
     // The run: start or resume (token of the plan, fetched inside runMedia), pause, catch up, cancel, switch.
     const runButtons = [];
+    const runPlan = reLatest?.plan && typeof reLatest.plan === "object" ? reLatest.plan : {};
+    const runTarget = typeof runPlan.profile === "string" && MEDIA_PROFILE_ID_RE.test(runPlan.profile) ? runPlan.profile : "—";
+    const runBytes = mediaCount(runPlan.egressBytes) !== null ? formatBytes(runPlan.egressBytes, lang) : "—";
     if (reCan.run === true && reId) runButtons.push(button(reState === "running" ? t("mediaReBtnResume") : t("mediaReBtnStart"),
-      () => ask(t("mediaReRunTitle"), t("mediaReRunBody"), () => admin("reembed-run", { operation: "reembed", action: "run", id: reId }, { tokenFor: "run" })), { primary: true, key: "reembed-run" }));
+      () => ask(t("mediaReRunTitle"), t("mediaReRunBody", { target: runTarget, bytes: runBytes }), () => admin("reembed-run", { operation: "reembed", action: "run", id: reId }, { tokenFor: "run" })), { primary: true, key: "reembed-run" }));
     if (reCan.pause === true && reId) runButtons.push(button(t("mediaReBtnPause"), () => admin("reembed-pause", { operation: "reembed", action: "pause", id: reId }), { key: "reembed-pause" }));
     if (reCan.catchup === true && reId) runButtons.push(button(t("mediaReBtnCatchup"),
       () => ask(t("mediaReCatchupTitle"), t("mediaReCatchupBody"), () => admin("reembed-catchup", { operation: "reembed", action: "catchup", id: reId }, { tokenFor: "run" })), { key: "reembed-catchup" }));
@@ -3769,10 +3774,10 @@ export function renderMediaCard(doc, ctx) {
     if (reCan.rollback === true && reId) afterNodes.push(row(button(t("mediaReBtnRollback"),
       () => ask(t("mediaReRollbackTitle"), t("mediaReRollbackBody"), () => admin("reembed-rollback", { operation: "reembed", action: "rollback", id: reId })), { key: "reembed-rollback" })));
     if (reCan.discardTarget === true && reId) afterNodes.push(row(button(t("mediaReBtnDiscardTarget"),
-      () => ask(t("mediaReDiscardTargetTitle"), t("mediaReDiscardTargetBody"), () => admin("reembed-discard-target", { operation: "reembed", action: "discard", id: reId, scope: "target" }), true), { danger: true, key: "reembed-discard-target" })));
+      () => ask(t("mediaReDiscardTargetTitle"), t("mediaReDiscardTargetBody", { bytes: mediaCount(reLatest?.discardPreview?.bytes) !== null ? formatBytes(reLatest.discardPreview.bytes, lang) : "—" }), () => admin("reembed-discard-target", { operation: "reembed", action: "discard", id: reId, scope: "target" }), true), { danger: true, key: "reembed-discard-target" })));
     if (reCan.discardRolledBack === true && reId) {
       afterNodes.push(check("confirmUnique", "mediaReChkUnique"), check("listSnapshots", "mediaReChkSnapshots"));
-      afterNodes.push(row(button(t("mediaReBtnDiscardRolledBack"), () => ask(t("mediaReDiscardRolledTitle"), t("mediaReDiscardRolledBody"), async () => {
+      afterNodes.push(row(button(t("mediaReBtnDiscardRolledBack"), () => ask(t("mediaReDiscardRolledTitle"), t("mediaReDiscardRolledBody", { n: num(reLatest?.discardPreview?.uniqueRows) }), async () => {
         const res = await admin("reembed-discard-rolledback", { operation: "reembed", action: "discard", id: reId, scope: "rolledBack", ...(flag("confirmUnique") ? { confirmUniqueRows: true } : {}), ...(flag("listSnapshots") ? { listSnapshots: true } : {}) }, { tokenFor: "discard-previous" });
         if (res?.ok === true) reset();
         return res;
