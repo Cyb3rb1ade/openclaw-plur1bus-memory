@@ -189,43 +189,76 @@ export function buildMediaEntry(input) {
 
 /**
  * Create the media store of an instance. Builds no pool and touches no file until a method needs one.
+ *
+ * Tables and blobs have separate roots (B1-13): the tables root follows the room register (`options.register`, see `lib/media/generation-register.js`),
+ * the blob root `<baseDbPath>/_media/<agentId>/blobs` never does. Without `register` the tables root is `<baseDbPath>/_media` as before. The store pins
+ * the register at its first access (Variant A: a switch takes effect with the next start); `views()` reads it again on every call.
  * @param {object} options
- * @param {string} options.baseDbPath Base database path; the stores live in `<baseDbPath>/_media/<agentId>`.
- * @param {() => object|null} options.resolveIdentity Identity of the media space (768 d). Without one every call fails closed with
+ * @param {string} options.baseDbPath Base database path; the legacy stores live in `<baseDbPath>/_media/<agentId>`.
+ * @param {() => object|null} options.resolveIdentity Identity of the media space (768 d) while no register names one. Without any identity every call fails closed with
  *   `media_identity_unavailable`: the store never falls back to the text identity or to a legacy (identity-less) store.
  * @param {((operation: string) => void)|null} [options.writeGate] Maintenance gate of the write pool (throws while closed).
  * @param {object|null} [options.logger] Optional logger.
  * @param {typeof AgentDbPool} [options.PoolClass] Pool class (default AgentDbPool).
- * @returns {{mediaRoot: string, withWriteDb: Function, withReadDb: Function, putRow: Function, getRow: Function, deleteRow: Function, hasStore: Function, reopenReaders: Function, shutdown: Function}}
+ * @param {{resolve: () => object, unresolved: () => boolean, targets?: () => object[]}|null} [options.register] Room register: `resolve()` is `resolveMediaRoots`
+ *   (throws `media_register_*`), `unresolved()` tells an undecided switch, `targets()` lists open target generations. Injected by `lib/media/space.js`, so this module imports nothing from `lib/media`.
+ * @param {(() => string|null)|null} [options.isSealed] External seal state (the engine handle); a non-empty return seals writing.
+ * @returns {{mediaRoot: string, tablesRoot: Function, withWriteDb: Function, withReadDb: Function, putRow: Function, getRow: Function, deleteRow: Function, hasStore: Function, reopenReaders: Function, views: Function, seal: Function, sealed: Function, builtEpoch: Function, shutdown: Function}}
  */
-export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null, logger = null, PoolClass = AgentDbPool }) {
+export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null, logger = null, PoolClass = AgentDbPool, register = null, isSealed = null }) {
   if (typeof baseDbPath !== "string" || !baseDbPath) throw new TypeError("media store needs a base path");
   if (typeof resolveIdentity !== "function") throw new TypeError("media store needs an identity resolver");
   const mediaRoot = resolve(baseDbPath, MEDIA_STORE_DIRNAME);
-  let writePool = null;
-  let readPool = null;
+  /** Pools by tables root: `{write, read}` each, built lazily. */
+  const pools = new Map();
+  let pinned = null;
+  let sealedReason = null;
 
-  function identityOrThrow() {
+  function poolsOf(root) {
+    let entry = pools.get(root);
+    if (!entry) {
+      entry = { write: null, read: null };
+      pools.set(root, entry);
+    }
+    return entry;
+  }
+
+  function canonical(identity) {
+    if (!identity) throw mediaError("media_identity_unavailable", "media embedding identity is not configured");
+    const value = embeddingIdentity(identity);
+    if (value.dimension !== MEDIA_VECTOR_DIM) throw mediaError("media_identity_dimension", `media embedding identity must have ${MEDIA_VECTOR_DIM} dimensions`);
+    return value;
+  }
+
+  /** Identity of the configuration (no register): the resolver's, failing closed. */
+  function configuredIdentity() {
     let identity;
     try {
       identity = resolveIdentity();
     } catch (error) {
       throw Object.assign(mediaError("media_identity_unavailable", "media embedding identity could not be resolved"), { cause: error });
     }
-    if (!identity) throw mediaError("media_identity_unavailable", "media embedding identity is not configured");
-    const canonical = embeddingIdentity(identity);
-    if (canonical.dimension !== MEDIA_VECTOR_DIM) throw mediaError("media_identity_dimension", `media embedding identity must have ${MEDIA_VECTOR_DIM} dimensions`);
-    return canonical;
+    return canonical(identity);
   }
 
   function options(identity, extra) {
     return { identityForStore: null, identity, extraFields: MEDIA_EXTRA_FIELDS, ...extra };
   }
 
-  /** Whether `<base>/_media/<agentId>` exists as a real directory. Never creates anything. */
-  function hasStore(agentId) {
+  /** The register as pinned at the first access; an undecided switch refuses every access (retryable), a damaged register throws its own code. */
+  function active() {
+    if (register) {
+      if (register.unresolved()) throw Object.assign(mediaError("media_register_unresolved", "media register switch is not decided yet"), { retryable: true });
+      pinned ??= register.resolve();
+      return { root: pinned.active.tablesRoot(), identity: () => (pinned.present ? canonical(pinned.active.identity()) : configuredIdentity()) };
+    }
+    return { root: mediaRoot, identity: configuredIdentity };
+  }
+
+  /** Whether `<root>/<agentId>` exists as a real directory below an existing root. Never creates anything. */
+  function hasStoreAt(root, agentId) {
     const id = safeAgentId(agentId);
-    for (const path of [mediaRoot, resolve(mediaRoot, id)]) {
+    for (const path of [root, resolve(root, id)]) {
       let stat;
       try {
         stat = lstatSync(path);
@@ -239,11 +272,46 @@ export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null
   }
 
   /** The store directories are private to the process owner (the pool creates them with the default mode). */
-  function tightenDirectories(agentId) {
+  function tightenDirectories(root, agentId) {
     if (process.platform === "win32") return;
-    for (const path of [mediaRoot, resolve(mediaRoot, safeAgentId(agentId))]) {
+    for (const path of [root, resolve(root, safeAgentId(agentId))]) {
       if (!lstatSync(path).isSymbolicLink()) securePath(path, { mode: 0o700 });
     }
+  }
+
+  async function writeAt(root, identity, agentId, fn) {
+    writeGate?.("media-store-open");
+    const entry = poolsOf(root);
+    entry.write ??= new PoolClass(root, MEDIA_VECTOR_DIM, logger, options(identity(), { writeGate }));
+    return entry.write.withDb(agentId, (db) => {
+      tightenDirectories(root, agentId);
+      return fn(db);
+    });
+  }
+
+  async function readAt(root, identity, agentId, fn, emptyValue) {
+    if (!hasStoreAt(root, agentId)) return emptyValue;
+    const entry = poolsOf(root);
+    entry.read ??= new PoolClass(root, MEDIA_VECTOR_DIM, logger, options(identity(), { readOnly: true }));
+    return entry.read.withDb(agentId, async (db) => ((await db.init()) === false ? emptyValue : fn(db)));
+  }
+
+  async function reopenAt(root) {
+    const entry = pools.get(root);
+    const pool = entry?.read;
+    if (entry) entry.read = null;
+    if (pool) await pool.shutdown();
+  }
+
+  /** Tables root of an agent under the pinned register (the directory that holds `<agentId>/memories.lance`). */
+  function tablesRoot(agentId) {
+    safeAgentId(agentId);
+    return active().root;
+  }
+
+  /** Whether the agent's store exists below the active tables root. Never creates anything. */
+  function hasStore(agentId) {
+    return hasStoreAt(active().root, agentId);
   }
 
   /**
@@ -253,12 +321,8 @@ export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null
    * @returns {Promise<unknown>}
    */
   async function withWriteDb(agentId, fn) {
-    writeGate?.("media-store-open");
-    writePool ??= new PoolClass(mediaRoot, MEDIA_VECTOR_DIM, logger, options(identityOrThrow(), { writeGate }));
-    return writePool.withDb(agentId, (db) => {
-      tightenDirectories(agentId);
-      return fn(db);
-    });
+    const { root, identity } = active();
+    return writeAt(root, identity, agentId, fn);
   }
 
   /**
@@ -269,19 +333,50 @@ export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null
    * @returns {Promise<unknown>}
    */
   async function withReadDb(agentId, fn, emptyValue = null) {
-    if (!hasStore(agentId)) return emptyValue;
-    readPool ??= new PoolClass(mediaRoot, MEDIA_VECTOR_DIM, logger, options(identityOrThrow(), { readOnly: true }));
-    return readPool.withDb(agentId, async (db) => ((await db.init()) === false ? emptyValue : fn(db)));
+    const { root, identity } = active();
+    return readAt(root, identity, agentId, fn, emptyValue);
+  }
+
+  /** Throws `migration_switching` once sealed. Only the writers of the worker and of the re-embedding call it: a delete never does. */
+  function assertNotSealed(operation = "media-write") {
+    const reason = sealedReason ?? isSealed?.() ?? null;
+    if (!reason) return;
+    throw Object.assign(mediaError("migration_switching", `media write "${String(operation).slice(0, 40)}" refused: the media store is sealed until the next start`), { retryable: true });
+  }
+
+  /**
+   * Seal the store for the writers of the worker and of the re-embedding until the next start. Reads and hard deletes keep working.
+   * @param {string} [reason] Short code kept for diagnostics.
+   */
+  function seal(reason = "sealed") {
+    sealedReason = typeof reason === "string" && reason ? reason : "sealed";
+  }
+
+  /** @returns {boolean} Whether writing is sealed. */
+  function sealed() {
+    return Boolean(sealedReason ?? isSealed?.());
+  }
+
+  /** @returns {number|null} Epoch of the register this store was built with (0 without a register file), or null before the first access. */
+  function builtEpoch() {
+    return pinned ? pinned.epoch : null;
+  }
+
+  /** Pin the register now (an error propagates with its code). Idempotent. */
+  function pin() {
+    active();
+    return pinned?.epoch ?? 0;
   }
 
   /**
    * Write a row; an existing row with the same id is replaced (idempotent per spec 5.2 point 6). The id is derived from the
-   * source message, index and original hash.
+   * source message, index and original hash. Refused with `migration_switching` once sealed.
    * @param {string} agentId
    * @param {object} input Fields for `buildMediaEntry` (without `agentId`).
    * @returns {Promise<{id: string, replaced: boolean}>}
    */
   async function putRow(agentId, input) {
+    assertNotSealed("media-put");
     const entry = buildMediaEntry({ ...input, agentId });
     return withWriteDb(agentId, async (db) => {
       const previous = await db.getById(entry.id);
@@ -325,27 +420,66 @@ export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null
   }
 
   /**
-   * Drop the read-only pool so the next read opens the table afresh. A hard delete rewrites the table; no read handle may keep the old files.
+   * Drop the read-only pool of the active tables root so the next read opens the table afresh. A hard delete rewrites the table; no read handle may keep the old files.
    * @returns {Promise<void>}
    */
   async function reopenReaders() {
-    const pool = readPool;
-    readPool = null;
-    if (pool) await pool.shutdown();
+    await reopenAt(active().root);
+  }
+
+  /** A view of one generation: its own pools (by tables root, lazy, shared with the store), its own identity, nothing created by reading. */
+  function viewOf({ generation, role, entry }) {
+    const root = () => entry.tablesRoot();
+    const identity = () => canonical(entry.identity());
+    return Object.freeze({
+      generation, role,
+      tablesRoot: root,
+      identity,
+      hasStore: (agentId) => hasStoreAt(root(), agentId),
+      withWriteDb: (agentId, fn) => writeAt(root(), identity, agentId, fn),
+      withReadDb: (agentId, fn, emptyValue = null) => readAt(root(), identity, agentId, fn, emptyValue),
+      reopenReaders: () => reopenAt(root()),
+    });
   }
 
   /**
-   * Close both pools. Pools that were never built need no closing.
+   * The views a lookup or a delete has to cover: the active generation, the retained ones (previous, holder, rolledBack; not one that is already discarded)
+   * and, with `includeTargets`, the open target generations on disk. Reads the register on every call (no cache); pools open lazily.
+   * @param {{includeTargets?: boolean}} [input]
+   * @returns {object[]} Views `{generation, role, tablesRoot, identity, hasStore, withWriteDb, withReadDb, reopenReaders}`.
+   */
+  function views({ includeTargets = false } = {}) {
+    if (!register) {
+      const legacy = { tablesRoot: () => mediaRoot, identity: configuredIdentity };
+      return [viewOf({ generation: "generation-active", role: "active", entry: legacy })];
+    }
+    if (register.unresolved()) throw Object.assign(mediaError("media_register_unresolved", "media register switch is not decided yet"), { retryable: true });
+    const roots = register.resolve();
+    const activeEntry = roots.present ? roots.active : { ...roots.active, identity: configuredIdentity };
+    const out = [viewOf({ generation: roots.active.generation, role: "active", entry: activeEntry })];
+    for (const entry of roots.retained) {
+      if (entry.discarding) continue;
+      out.push(viewOf({ generation: entry.generation, role: entry.role, entry }));
+    }
+    if (includeTargets && typeof register.targets === "function") {
+      for (const entry of register.targets()) out.push(viewOf({ generation: entry.generation, role: "target", entry }));
+    }
+    return out;
+  }
+
+  /**
+   * Close every pool. Pools that were never built need no closing.
    * @returns {Promise<void>}
    */
   async function shutdown() {
-    const pools = [writePool, readPool].filter(Boolean);
-    writePool = null;
-    readPool = null;
-    const results = await Promise.allSettled(pools.map((pool) => pool.shutdown()));
+    const all = [...pools.values()].flatMap((entry) => [entry.write, entry.read]).filter(Boolean);
+    pools.clear();
+    const results = await Promise.allSettled(all.map((pool) => pool.shutdown()));
     const failed = results.filter((result) => result.status === "rejected").map((result) => result.reason);
     if (failed.length > 0) throw new AggregateError(failed, "media store shutdown failed");
   }
 
-  return Object.freeze({ mediaRoot, withWriteDb, withReadDb, putRow, getRow, deleteRow, hasStore, reopenReaders, shutdown });
+  return Object.freeze({
+    mediaRoot, tablesRoot, activeIdentity: () => active().identity(), withWriteDb, withReadDb, putRow, getRow, deleteRow, hasStore, reopenReaders, views, seal, sealed, assertNotSealed, builtEpoch, pin, shutdown,
+  });
 }
