@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createTranslator } from "../dist/control-ui/jev-key/i18n.js";
-import { mediaFfmpegPath, mediaLimitsPayload, mediaPositiveInt, mediaResultSummary, renderMediaCard } from "../dist/control-ui/jev-key/views.js";
+import { mediaFfmpegPath, mediaLimitsPayload, mediaPositiveInt, mediaResultDetails, mediaResultSummary, renderMediaCard } from "../dist/control-ui/jev-key/views.js";
 import { validateMediaRequest } from "../adapter/openclaw/register-media-api.js";
 import { validateInstanceRequest } from "../adapter/openclaw/register-local-inference.js";
 import { createFakeDom } from "./helpers/native-spa-harness.js";
@@ -42,14 +42,14 @@ function status(over = {}) {
   };
 }
 
-function setup({ admin = true, data = status(), busy = [], draft = {}, last = null } = {}) {
+function setup({ admin = true, data = status(), busy = [], draft = {}, last = null, ctxLang = "de" } = {}) {
   const { doc } = createFakeDom();
-  const { t } = createTranslator("de");
+  const { t } = createTranslator(ctxLang);
   const calls = [];
   const dialogs = [];
   const state = { media: data === null ? null : { data, error: null }, mediaDraft: { ...draft }, mediaLast: last };
   const ctx = {
-    state, t, canAdminAll: admin, busyKeys: new Set(busy),
+    state, t, lang: ctxLang, canAdminAll: admin, busyKeys: new Set(busy),
     setState: (patch) => { Object.assign(state, patch); },
     runMedia: async (key, method, request) => { calls.push({ key, method, request }); return { ok: true, code: "enabled" }; },
     confirmAction: (dialog) => { dialogs.push(dialog); },
@@ -75,7 +75,7 @@ test("readers see counters but no buttons or fields; nothing without a configura
   assert.ok(node);
   assert.equal(node.querySelectorAll("button").length, 0);
   assert.equal(node.querySelectorAll("input").length, 0);
-  assert.match(node.textContent, /wouldQueue 9/);
+  assert.match(node.textContent, /würde einreihen 9/);
   assert.match(node.textContent, /3 \/ 2 \/ 1/);
 });
 
@@ -141,11 +141,13 @@ test("capture mode on: needs the missing limits, shows the shadow counters, send
   action(s.node, "capture-on").click();
   assert.equal(s.calls.length, 0);
   assert.equal(s.dialogs.length, 1);
-  assert.match(s.dialogs[0].body, /wouldQueue 9/);
-  assert.match(s.dialogs[0].body, /maxImagePixels 50000000/);
+  assert.match(s.dialogs[0].body, /würde einreihen 9/);
+  assert.match(s.dialogs[0].body, /Bildgröße 50 Megapixel/);
+  assert.match(s.dialogs[0].body, /Dateigröße 1 kB; Audiolänge 60 s/);
   await s.dialogs[0].onConfirm();
   assert.deepEqual(s.calls[0].request, {
-    operation: "enable", mode: "on", limits: { maxImagePixels: 50000000, maxBlobBytes: 1048576, maxStoreBytes: 1073741824 }, evaluatedShadow: true,
+    operation: "enable", mode: "on", evaluatedShadow: true,
+    limits: { maxFileBytes: 1000, maxAudioSeconds: 60, maxImagePixels: 50000000, maxBlobBytes: 1048576, maxStoreBytes: 1073741824 },
   });
   everyRequestValid(s.calls);
 });
@@ -225,7 +227,7 @@ test("egress dialogs name host, modalities, plain text, request texts and LiteRT
   const unacked = setup({ data: (() => { const d = status(); d.instance.endpoints[0].media.embedding.egress.acknowledged = false; return d; })() });
   action(unacked.node, "egress-gpu1-mediaEmbedding").click();
   const body = unacked.dialogs[0].body;
-  for (const part of [/gpu1\.example\.ts\.net:8443/, /image, audio/, /Bild- und Audiobytes/, /Klartext/, /Anfrage des Medien-Arms/, /Anfragetexte/, /LiteRT-LM/, /Authentifizierung/, /Dateipfade/]) assert.match(body, part);
+  for (const part of [/gpu1\.example\.ts\.net:8443/, /Bild, Audio/, /Bild- und Audiobytes/, /Klartext/, /Anfrage des Medien-Arms/, /Anfragetexte/, /LiteRT-LM/, /Authentifizierung/, /Dateipfade/]) assert.match(body, part);
   const llama = setup({ data: (() => { const d = status(); d.instance.endpoints[0].backend = "llama-server"; d.instance.endpoints[0].media.embedding.egress.acknowledged = false; return d; })() });
   action(llama.node, "egress-gpu1-mediaEmbedding").click();
   assert.doesNotMatch(llama.dialogs[0].body, /LiteRT|Authentifizierung/);
@@ -238,7 +240,7 @@ test("egress dialogs name host, modalities, plain text, request texts and LiteRT
 
 test("canary: stored state shown, store needs the egress confirmation and a dialog", async () => {
   const s = setup();
-  assert.match(s.node.querySelector("[data-media-endpoint]").textContent, /image: gespeichert, audio: nicht gespeichert/);
+  assert.match(s.node.querySelector("[data-media-endpoint]").textContent, /Bild: gespeichert, Audio: nicht gespeichert/);
   action(s.node, "canary-gpu1-audio").click();
   assert.equal(s.calls.length, 0);
   assert.match(s.dialogs[0].body, /gpu1\.example\.ts\.net:8443/);
@@ -372,4 +374,110 @@ test("endpoint buttons carry the endpoint id in their accessible name", () => {
   for (const key of ["egress-gpu1-description", "egress-gpu1-mediaEmbedding", "canary-gpu1-image", "model-gpu1-mediaEmbedding", "remove-gpu1-description"]) {
     assert.match(action(s.node, key).getAttribute("aria-label"), /gpu1/, key);
   }
+});
+
+test("overview table shows no raw values: translated modes, kinds, counters, limits with units, slots", () => {
+  const text = setup().node.querySelector("[data-media-state]").textContent;
+  for (const raw of ["wouldQueue", "maxFileBytes", "image,", "direct", "mediaEmbedding", "auto;"]) assert.equal(text.includes(raw), false, raw);
+  for (const part of [/Shadow \(zählt nur/, /BildChat/, /DirektRecallaus/, /Dateigröße 1 kB/, /Audiolänge 60 s/, /Bildgröße nicht gesetzt/, /Medien-Platz: bereit/, /Medien-Embedding: Automatisch/]) assert.match(text, part);
+  const on = setup({ data: status({ config: { recall: { mode: "shadow" }, describe: { enabled: true, maxPerHour: 1200 } } }) }).node.textContent;
+  assert.match(on, /Shadow \(nur Protokoll\)/);
+  assert.match(on, /an \(1\.200 pro Stunde\)/);
+  const unknown = setup({ data: status({ top: { shadow: { main: { brandNew: 2, "bad name": 1 } } } }) }).node.textContent;
+  assert.match(unknown, /brandNew 2/);
+  assert.equal(unknown.includes("bad name"), false);
+});
+
+test("switches are labelled as actions; off is danger, on is normal", () => {
+  const { node } = setup();
+  assert.equal(action(node, "modality-image").textContent, "Bilder ausschalten");
+  assert.equal(action(node, "modality-audio").textContent, "Audio einschalten");
+  assert.equal(action(node, "chat-direct").textContent, "Direktchats ausschalten");
+  assert.equal(action(node, "chat-group").textContent, "Gruppenchats einschalten");
+  assert.match(action(node, "modality-image").className, /pb-btn-danger/);
+  assert.doesNotMatch(action(node, "modality-audio").className, /pb-btn-danger/);
+  assert.match(setup({ ctxLang: "en" }).node.textContent, /Switch off images/);
+});
+
+test("capture on without typed values uses the stored limits and sends all five; a missing one sends nothing", async () => {
+  const full = status({ config: { limits: { maxFileBytes: 1000, maxAudioSeconds: 60, maxImagePixels: 2000000, maxBlobBytes: 5000, maxStoreBytes: 9000000, missing: [] } } });
+  const s = setup({ data: full });
+  action(s.node, "capture-on").click();
+  assert.match(s.dialogs[0].body, /Bildgröße 2 Megapixel/);
+  await s.dialogs[0].onConfirm();
+  assert.deepEqual(s.calls[0].request.limits, { maxFileBytes: 1000, maxAudioSeconds: 60, maxImagePixels: 2000000, maxBlobBytes: 5000, maxStoreBytes: 9000000 });
+  type(s.node, "lim_maxAudioSeconds", "90");
+  action(s.node, "capture-on").click();
+  await s.dialogs[1].onConfirm();
+  assert.equal(s.calls[1].request.limits.maxAudioSeconds, 90);
+  assert.match(s.dialogs[1].body, /Audiolänge 90 s/);
+  everyRequestValid(s.calls);
+  const gap = setup();
+  type(gap.node, "lim_maxImagePixels", "5");
+  action(gap.node, "capture-on").click();
+  assert.equal(gap.calls.length, 0);
+  assert.equal(gap.dialogs.length, 0);
+  assert.equal(gap.state.mediaDraft.error, "limitsMissing");
+});
+
+test("image description: hint only without a stored rate, unit and placeholder visible", () => {
+  const none = setup();
+  assert.ok(none.node.querySelector("[data-media-describe-hint]"));
+  assert.equal(none.node.querySelector('[data-media-unit="maxPerHour"]').textContent, "pro Stunde");
+  assert.equal(field(none.node, "maxPerHour").getAttribute("placeholder"), "noch nicht gesetzt");
+  const stored = setup({ data: status({ config: { describe: { enabled: false, maxPerHour: 30 } } }) });
+  assert.equal(stored.node.querySelector("[data-media-describe-hint]"), null);
+  assert.equal(field(stored.node, "maxPerHour").getAttribute("placeholder"), "aktuell: 30");
+});
+
+test("model fields have a visible label; the placeholder shows a harmless current model, never a path", () => {
+  const plain = setup();
+  assert.match(plain.node.querySelector("[data-media-endpoint]").textContent, /Modell \(Embedding\) an gpu1/);
+  assert.equal(field(plain.node, "model:gpu1:mediaEmbedding").getAttribute("placeholder"), "Standard des Profils");
+  const d = status();
+  d.instance.endpoints[0].media.embedding.model = "gemma-embed:2b";
+  d.instance.endpoints[0].media.description.model = SECRET_PATH;
+  const s = setup({ data: d });
+  assert.equal(field(s.node, "model:gpu1:mediaEmbedding").getAttribute("placeholder"), "aktuell: gemma-embed:2b");
+  assert.equal(field(s.node, "model:gpu1:description").getAttribute("placeholder"), "Standard des Profils");
+  assert.equal(s.node.textContent.includes("holiday"), false);
+});
+
+test("not configured: the enable button sits in a row, not a full-width block", () => {
+  const { node } = setup({ data: { ok: true, configured: false, enabled: false } });
+  assert.match(action(node, "enable").parentNode.className, /pb-row/);
+});
+
+test("re-embedding report answer is shown as readable lines without ids or paths", () => {
+  const res = {
+    ok: true, code: "reembed_report",
+    report: { schemaVersion: 1, rows: { total: 12, migratable: 9, blob_missing: 3 }, stayBehind: { blob_missing: { count: 3, ids: [SECRET_PATH], truncated: false } },
+      embedFailures: { [SECRET_PATH]: "http-502", "t:b": "http-502" }, ffmpeg: { enabled: true, available: false } },
+    estimate: { files: { image: 7, audio: 2 }, estimatedMs: { minMs: 30000, maxMs: 600000 }, egressBytes: 2500000, warnings: [SECRET_TEXT] },
+  };
+  assert.equal(mediaResultSummary(res), "");
+  const lines = mediaResultDetails(res, createTranslator("de").t, "de");
+  const text = lines.map(([k, v]) => `${k}: ${v}`).join("\n");
+  for (const part of [/gesamt 12; wandern 9; Kopie fehlt 3/, /Bleiben zurück: 3 \(Kopie fehlt 3\)/, /http-502 2/, /Bild 7, Audio 2/, /30 s – 10 min/, /2,5 MB/, /ffmpeg: an \(nicht gefunden\)/]) assert.match(text, part);
+  for (const leak of [SECRET_PATH, SECRET_TEXT, "holiday"]) assert.equal(text.includes(leak), false);
+  assert.deepEqual(mediaResultDetails({ ok: true, code: "enabled" }, createTranslator("de").t, "de"), []);
+  const s = setup({ last: { ok: true, code: "reembed_report", text: "Bericht", details: lines } });
+  assert.match(s.node.querySelector("[data-media-result-details]").textContent, /Bleiben zurück/);
+});
+
+test("egress dialogs: host and kind in the title, one confirmation for bytes and request texts, kind-specific revoke", async () => {
+  const d = status();
+  d.instance.endpoints[0].media.embedding.egress.acknowledged = false;
+  const s = setup({ data: d });
+  action(s.node, "egress-gpu1-mediaEmbedding").click();
+  assert.match(s.dialogs[0].title, /gpu1\.example\.ts\.net:8443 \(Embedding\)/);
+  assert.match(s.dialogs[0].body, /Art: Embedding/);
+  assert.match(s.dialogs[0].body, /eine zweite Bestätigung für die Anfragetexte gibt es nicht/);
+  action(s.node, "egress-gpu1-description").click();
+  assert.match(s.dialogs[1].body, /Bilder \(kein Audio\).*Klartext/);
+  assert.doesNotMatch(s.dialogs[1].body, /Anfragetexte/);
+  const acked = setup();
+  action(acked.node, "egress-gpu1-mediaEmbedding").click();
+  assert.match(acked.dialogs[0].title, /widerrufen/);
+  assert.match(acked.dialogs[0].body, /Widerruf: Bild- und Audiobytes sowie die Anfragetexte/);
 });

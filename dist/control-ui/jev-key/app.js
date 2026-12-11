@@ -21,6 +21,7 @@ import {
   renderBadge,
   renderEmbeddingsView,
   renderFeaturesView,
+  mediaResultDetails,
   mediaResultSummary,
   renderHelpTip,
   renderModelsView,
@@ -647,7 +648,8 @@ export function mountPlur1busApp(container, initialContext = {}) {
   async function runMedia(busyKey, method, request) {
     if (disposed) return { ok: false, code: "disposed" };
     const gates = computeWriteGates();
-    const { t } = createTranslator(effectiveLang());
+    const lang = effectiveLang();
+    const { t } = createTranslator(lang);
     if (!MEDIA_ADMIN_METHODS.has(method) || !gates.canAdminAll || typeof host?.request !== "function") {
       pushToast(t(gates.canAdmin ? "readOnlyBanner" : "adminRequired"), "is-danger");
       return { ok: false, code: gates.canAdmin ? "denied_mode" : "denied_admin" };
@@ -662,7 +664,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
       const known = t(`mediaCode_${code}`, vars);
       const message = known !== `mediaCode_${code}` ? known : t(res?.ok === true ? "mediaDone" : "mediaRefused", vars);
       const summary = mediaResultSummary(res);
-      state.mediaLast = { ok: res?.ok === true, code, text: summary ? `${message} (${summary})` : message };
+      state.mediaLast = { ok: res?.ok === true, code, text: summary ? `${message} (${summary})` : message, details: mediaResultDetails(res, t, lang) };
       pushToast(message, res?.ok === true ? "is-ok" : "is-warn");
       await loadMedia();
       await loadInstance();

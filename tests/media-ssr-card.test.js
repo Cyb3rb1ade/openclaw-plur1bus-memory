@@ -85,3 +85,22 @@ test("view builder reads nothing for a worker that throws", async () => {
   assert.equal(view.worker, null);
   assert.ok(!JSON.stringify(view).includes("boom"));
 });
+
+test("shadow counters speak German like the app card, spacing and scroll wrappers are in place", async () => {
+  const projection = buildControlPlaneProjection({ config: {}, mediaSpace: { enabled: true, mode: "shadow", modalities: {}, chatKinds: {}, limitsMissing: [], shadow: { wouldQueue: 4, brandNew: 1 },
+    worker: { running: true, counters: {}, agents: [{ agentId: "main", queued: 1, describeQueued: 0 }] }, endpoints: [{ id: "g", embedding: { egress: true, enabled: true, canary: {} } }] } });
+  const html = await page(projection);
+  const card = html.slice(html.indexOf('id="media-space"'), html.indexOf("</section>", html.indexOf('id="media-space"')));
+  assert.match(card, /<th scope="row">würde einreihen<\/th><td>4<\/td>/);
+  assert.match(card, /<th scope="row">brandNew<\/th>/);
+  assert.doesNotMatch(card, /wouldQueue/);
+  assert.equal((card.match(/<h3 class="media-sub">/g) || []).length, 3);
+  assert.equal((card.match(/<div class="table-wrap media-table">/g) || []).length, 4);
+  assert.match(html, /\.media-sub \{ margin-top: 18px; \}/);
+  assert.match(html, /\.table-wrap \{ overflow-x: auto;/);
+  const { MESSAGES } = await import("../dist/control-ui/jev-key/i18n.js").catch(() => ({}));
+  void MESSAGES;
+  const { createTranslator } = await import("../dist/control-ui/jev-key/i18n.js");
+  const de = createTranslator("de").t;
+  for (const [name, label] of [["wouldQueue", "würde einreihen"], ["skippedTooLarge", "übersprungen (zu groß)"], ["statOk", "Datei geprüft"]]) assert.equal(de(`mediaShadow_${name}`), label);
+});

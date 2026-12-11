@@ -118,6 +118,16 @@ Der Lauf bettet jedes Medium aus seiner Blob-Kopie in eine neue Generation ein, 
 
 `plur1bus-reembedding` reicht den Medienraum weiter nicht ein (`space_not_supported`).
 
+## Die Karte in der App und auf der SSR-Seite
+
+Die Karte „Medienraum“ in der PLUR1BUS-App (Embedding-Ansicht) ist die Bedienfläche, nur mit `operator.admin`. Lesende Zugriffe sehen Zustände und Zähler eines eingerichteten Raums, keine Schaltflächen. Die Übersicht nennt Aufnahme (aus, Shadow, an), Modalitäten, Chat-Arten, Recall, Shadow-Zähler, Betriebsgrenzen mit Einheiten, Instanz-Zwecke und Plätze in Klartext; Pfade, Texte und Schlüssel erscheinen nie.
+
+Was in der App geht: Hauptschalter, Modalitäten und Chat-Arten ein- und ausschalten (Gruppenchats und Aufnahmemodus on über einen Dialog), Betriebsgrenzen speichern, Aufnahmemodus on setzen (der Dialog zeigt die wirksamen Grenzen und die Shadow-Zähler), Bildbeschreibung mit Rate, ffmpeg erkennen/an/aus, Egress je Endpunkt und Zweck bestätigen oder widerrufen (eine Bestätigung deckt Bild-/Audiobytes und Anfragetexte), Canary speichern, Modell je Endpunkt setzen, Medien-Block entfernen, tiefe Prüfung, Warteschlange wiederholen oder leeren, Abgelaufenes bereinigen und der Re-Embedding-Bericht (nur lesend).
+
+Nur per CLI: einzelne Medien löschen (`media delete`), Plätze installieren (`instance install --slot media|vision`), Re-Embedding planen, starten und pausieren (`media reembed plan|run|pause|status`), Recall-Modus.
+
+Die lesende Karte auf der SSR-Seite zeigt dieselben Zustände und Zähler ohne Schaltflächen; geändert wird in der App oder mit `openclaw plur1bus media …`. Auf schmalen Bildschirmen brechen die Tabellen Text um und scrollen innerhalb ihres Rahmens.
+
 ## Datenschutz
 
 - **Gruppen:** Medien Dritter enthalten Gesichter und Stimmen. Gruppen sind standardmäßig aus und nur per Admin-Schalter an. Das Plugin ändert `groups.<id>.ingest` des Hosts nie.
