@@ -62,7 +62,7 @@ import { FEATURE_WHITELIST, listFeatures, renderFeatureList, renderToggleResult,
 import { parseCorrection, renderCandidateChoice, resolveCandidates, shareFailureCode } from "../../lib/telegram-commands/memory-edit.js";
 import { formatResults as formatMemoryResults, parseMemoryFeedback, parseQuery as parseMemoryQuery, queryMemoryAcrossAccessPools } from "../../lib/telegram-commands/memory-query.js";
 import { PLUGIN_VERSION } from "../../lib/plugin-meta.js";
-import { writeSkillDefaultDismissal } from "../../lib/setup/skill-default.js";
+import { readHostSyncEnabled, resolveHostSkillWorkshopState, skillDefaultStatusLine, writeSkillDefaultDismissal } from "../../lib/setup/skill-default.js";
 import { applyForeignDraftAction, discardForeignDraftAction, restoreAndApproveSkillProposal } from "../../lib/setup/skill-workshop-host-actions.js";
 import { activateSkillProposal, rejectSkillProposal, rejectSkillProposalWithWorkshop, retireActiveSkill } from "../../lib/telegram-commands/skill-commands.js";
 import { runSpeakerClearCommand, runSpeakerConfirmCommand, runSpeakerListCommand, runSpeakerNameCommand, runSpeakerProposalsCommand, runSpeakerRejectCommand } from "../../lib/telegram-commands/speaker-mapping.js";
@@ -390,6 +390,8 @@ export function registerChatCommands(ctx) {
         ...(experienceGate ? { experienceLine: renderExperienceLine(experienceGate.state(agentId), lang) } : {}),
         // 7.26.2: Route, Host und Nutzungen des Decision-Modells (nie Schluessel oder Texte).
         decisionLine: decisionStatusLine(lang),
+        // 7.27.0 (S-5): Skill-Workshop-Modus mit Quelle und Skill-Gleichlauf, eine Zeile.
+        skillDefaultLine: skillDefaultStatusLine(resolveHostSkillWorkshopState(host.runtime?.config?.current?.() || host.config() || null), readHostSyncEnabled(host.runtime?.config?.current?.() || host.config() || null), lang),
       });
       return { text: renderStatus(data, { lang, tone }) };
     } catch (err) {

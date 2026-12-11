@@ -26,6 +26,17 @@ import { runOverlayAuditCommand } from "../../lib/overlay-commands.js";
 import { cancelReminder, findReminderRows, isActiveReminder, listReminders } from "../../lib/reminder-store.js";
 import { isReminderVisible, reminderVisibility } from "../../lib/reminder-visibility.js";
 import { createConfirmation } from "../../lib/security.js";
+import {
+  readHostSyncEnabled,
+  readSkillDefaultDismissal,
+  skillDefaultStatusLine,
+  renderSkillDefaultPreview,
+  renderSkillDefaultResult,
+  renderSkillDefaultStatus,
+  resolveHostSkillWorkshopState,
+  skillDefaultChatTexts,
+  workshopPluginBlocked,
+} from "../../lib/setup/skill-default.js";
 import { resolveEffectiveConfig } from "../../lib/setup/config-contract.js";
 import { restoreAndApproveSkillProposal } from "../../lib/setup/skill-workshop-host-actions.js";
 import { rerankerKeyConfigured } from "../../lib/setup/control-ui-write.js";
@@ -167,6 +178,7 @@ export function createPlur1busCommandRunner(ctx) {
     skillMinerCfg,
     skillMinerEnabled,
     skillMinerLlmCfg,
+    skillDefaultMutator = null,
     storeMemoryFromToolParams,
     summarizeNeoStore,
     vectorDim,
@@ -734,6 +746,33 @@ export function createPlur1busCommandRunner(ctx) {
         }
         return formatJsonCommandResult(summary);
       }
+      // 7.27.0 (S-5): /plur1bus setup skills [status|revert]. Nicht Teil von recommended/safe. Vorschau, dann
+      // `skills confirm <nonce>` (gebunden an userId + chatId); geschrieben wird nur ueber den gemeinsamen Mutator.
+      if (profileName === "skills") {
+        const texts = skillDefaultChatTexts(lang);
+        const hostCfg = host.runtime?.config?.current?.() || host.config() || null;
+        const state = resolveHostSkillWorkshopState(hostCfg);
+        const hostSync = readHostSyncEnabled(hostCfg);
+        const blocked = workshopPluginBlocked(hostCfg);
+        const skillsArg = (tokens[2] || "").toLowerCase();
+        if (skillsArg === "status" || skillsArg === "show") {
+          return { text: renderSkillDefaultStatus({ state, hostSync, minerEnabled: skillMinerEnabled, blocked, dismissed: Boolean(readSkillDefaultDismissal(baseDbPath)) }, lang) };
+        }
+        if (skillsArg && skillsArg !== "revert") return { text: skillDefaultChatTexts(lang).previewHead + "\n/plur1bus setup skills [status|revert]" };
+        if (commandCtx?.channel === "cron" || commandCtx?.origin === "cron") return { text: texts.cron };
+        if (typeof skillDefaultMutator !== "function") return { text: texts.unavailable };
+        const action = skillsArg === "revert" ? "revert" : "apply";
+        const identity = resolveConfirmationIdentity(memoryCtx);
+        const pending = createConfirmation({ userId: identity.userId, chatId: identity.chatId, command: action === "revert" ? "skills-default-revert" : "skills-default", targetId: randomUUID() });
+        const preview = renderSkillDefaultPreview({
+          action, state, hostSync, blocked,
+          modeKeySet: hostCfg?.plugins?.entries?.["skill-workshop"]?.config?.autonomous?.mode !== undefined,
+          nonce: pending.nonce,
+        }, lang);
+        if (preview.reason) return { text: preview.text };
+        rememberPendingConfirmation(confirmationStore, confirmationIndex, pending);
+        return { text: preview.text };
+      }
       // 7.26.0: Stufenwahl. Derselbe Weg wie /plur1bus level <stufe> global: Vorschau,
       // Bestaetigung an userId+chatId+Nonce, Audit. Schreiben tut nur der Mutator
       // von runLevelCommand (experience.level, nie ein Einzelschalter).
@@ -1035,6 +1074,26 @@ export function createPlur1busCommandRunner(ctx) {
             // Nothing from the request step is reused: every check runs again on the live host state.
             return { text: await runSkillRestore(restoreDone.pending.targetId) };
           }
+          // 7.27.0 (S-5): the confirmation of /plur1bus setup skills [revert].
+          for (const [expectedCommand, defaultAction] of [["skills-default", "apply"], ["skills-default-revert", "revert"]]) {
+            const defaultDone = completePendingConfirmation({ confirmationStore, confirmationIndex, expectedCommand, memoryCtx, nonce });
+            if (defaultDone.error || !defaultDone.pending) continue;
+            if (cfg.security?.allowChatConfigCommands === false) return { text: t("plur1bus.setup_blocked", { lang, tone }) };
+            if (typeof skillDefaultMutator !== "function") return { text: skillDefaultChatTexts(lang).unavailable };
+            try {
+              // Every check runs again inside the write window (mode, plugin policy, keys already set).
+              const outcome = await skillDefaultMutator({
+                action: defaultAction,
+                authorized: true,
+                actor: `${commandCtx?.channel || "chat"}:${memoryCtx.userId || commandCtx?.senderId || "unknown"}`,
+                via: "chat",
+              });
+              return { text: renderSkillDefaultResult(outcome, lang) };
+            } catch (error) {
+              host.logger.warn(`memory-lancedb-namespaced: skill default ${defaultAction} failed: ${describeError(error)}`);
+              return { text: renderSkillDefaultResult({ code: "failed" }, lang) };
+            }
+          }
         }
         if (completed.error || !completed.pending) {
           return { text: t("skill.approve_not_found", { lang, tone, vars: { id: nonce || "?" } }) };
@@ -1084,12 +1143,15 @@ export function createPlur1busCommandRunner(ctx) {
       }
       if (subKey === "host") {
         // Read only. Without the option there is no host call at all; with it, one throttled round (4 s).
-        if (!skillWorkshopSync?.enabled) return { text: t("plur1bus.skills_host_off", { lang, tone }) };
+        // 7.27.0 (S-5): the same one-line mode (source in parentheses) with and without the sync.
+        const hostCfgNow = host.runtime?.config?.current?.() || host.config() || null;
+        const modeLine = skillDefaultStatusLine(resolveHostSkillWorkshopState(hostCfgNow), readHostSyncEnabled(hostCfgNow), lang);
+        if (!skillWorkshopSync?.enabled) return { text: `${modeLine}\n${t("plur1bus.skills_host_off", { lang, tone })}` };
         const agentId = commandCtx.agentId || "default";
         const instance = await skillWorkshopSync.load();
         if (!instance) return { text: t("plur1bus.skills_host_unavailable", { lang, tone, vars: { reason: "sync_unavailable" } }) };
         const round = await instance.refresh(agentId, { timeoutMs: 4000, reason: "telegram" });
-        return { text: renderSkillHostStatus(instance.read(agentId), { lang, tone, lastError: round?.error || "" }) };
+        return { text: `${modeLine}\n${renderSkillHostStatus(instance.read(agentId), { lang, tone, lastError: round?.error || "" })}` };
       }
       if (subKey === "list") {
         return { text: listActiveSkills(workspaceDir, { lang, tone, archivedNames: await sidecarArchivedNames() }) };
@@ -1228,6 +1290,11 @@ export function createPlur1busCommandRunner(ctx) {
       const statusReport = summarizeNeoStore(commandStore);
       const statusCronsHint = getFeatureCronsSetupHint(baseDbPath);
       if (statusCronsHint) statusReport.featureCronsHint = statusCronsHint;
+      {
+        // 7.27.0 (S-5): one line, the effective Skill Workshop mode with its source in parentheses.
+        const statusCfg = host.runtime?.config?.current?.() || host.config() || null;
+        statusReport.skillWorkshop = skillDefaultStatusLine(resolveHostSkillWorkshopState(statusCfg), readHostSyncEnabled(statusCfg), resolveCommandLocale(commandCtx).lang);
+      }
       return formatJsonCommandResult(statusReport);
     }
     if (action === "doctor") {
