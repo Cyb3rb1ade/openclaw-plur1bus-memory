@@ -209,12 +209,26 @@ export function registerChatCommands(ctx) {
         profiles: () => localConfig().embeddingProfiles.filter((profile) => profile.media),
         createProvider: (profile) => createMediaEmbeddingProvider({ profile, registry: { current: () => localInferenceRuntime?.runtime?.() ?? null }, logger: host.logger, cls: "background" }),
         logger: host.logger,
+        // B1-13b: the actions after the copy (switch, switch back, discard) hard-delete through the lifecycle of the space and audit into the workspace.
+        lifecycle: () => mediaSpaceHandle.lifecycle(), seal: (reason) => mediaSpaceHandle.seal?.(reason),
+        workspaceDirOf: (agentId) => host.workspaceDir(agentId),
+        archiveDir: () => {
+          const fromHost = typeof host.capabilities?.memoryArchiveDir === "function" ? host.capabilities.memoryArchiveDir() : "";
+          return typeof fromHost === "string" && fromHost ? fromHost : join(host.stateDir ?? "", "memory", "_archive");
+        },
+        snapshots: () => (host.stateDir ? { stateDir: host.stateDir } : null),
       });
       mediaSpaceHandle.addShutdownHook(() => runtime.shutdown());
       return runtime;
     })().catch((error) => { mediaReembedPromise = null; throw error; });
     return mediaReembedPromise;
   };
+
+  // B1-13b: a crash between the commit of a media switch and its probe is decided at gateway start (only behind `mediaSpace.enabled`; the import happens then).
+  mediaWorker?.setRecover?.(async () => {
+    const { hasUnresolvedMigration } = await import("../../lib/media/generation-register.js");
+    return hasUnresolvedMigration({ baseDbPath }) ? (await mediaReembedRuntime())?.recover() : null;
+  });
 
   // 7.27.0 media space (B1-10): status (operator.read) and admin (operator.admin). Registered without a block as well; the logic is a dynamic import.
   registerMediaApi({
@@ -223,6 +237,13 @@ export function registerChatCommands(ctx) {
       baseDbPath, worker: () => mediaWorker?.worker?.() ?? null, instance: () => localInferenceRuntime, reembed: mediaReembedRuntime,
       lifecycle: () => mediaSpaceHandle?.lifecycle?.() ?? Promise.resolve(null),
       restartRequired: () => mediaSpaceHandle?.restartRequired?.() ?? false,
+      builtEpoch: () => mediaSpaceHandle?.builtEpoch?.() ?? null, sealed: () => mediaSpaceHandle?.sealed?.() === true,
+      profileState: () => mediaWorker?.profileState?.() ?? null,
+      reembedTargets: async () => {
+        if (cfg.mediaSpace?.enabled !== true) return [];
+        const [{ normalizeLocalInferenceConfig }] = await Promise.all([import("../../lib/local-inference/config.js")]);
+        return normalizeLocalInferenceConfig(cfg.localInference, { embeddingProvider: cfg.embedding?.provider }).embeddingProfiles.filter((profile) => profile.media).map((profile) => profile.id);
+      },
       workspaceDirOf: (agentId) => host.workspaceDir(agentId),
       archiveDir: () => {
         const fromHost = typeof host.capabilities?.memoryArchiveDir === "function" ? host.capabilities.memoryArchiveDir() : "";
@@ -1134,8 +1155,18 @@ export function registerChatCommands(ctx) {
         })();
         const supersession = resolveSupersessionConfig(cfg.recall?.supersession);
         // 7.27.0: read-only media space summary; null (no key) without a `mediaSpace` block, nothing is imported then.
+        const mediaReembed = cfg.mediaSpace?.enabled === true && mediaSpaceHandle ? await (async () => {
+          try {
+            const { readReembedStatus } = await import("../../lib/media/reembed-status.js");
+            return readReembedStatus({ baseDbPath, builtEpoch: mediaSpaceHandle.builtEpoch?.() ?? null, sealed: mediaSpaceHandle.sealed?.() === true });
+          } catch (error) {
+            safeDebug(host.logger, "media.projection.reembed", error);
+            return null;
+          }
+        })() : null;
         const mediaSpace = cfg.mediaSpace === undefined || cfg.mediaSpace === null ? null : await (await import("../../lib/media/view.js")).describeMediaSpace({
           raw: cfg.mediaSpace, worker: mediaWorker?.worker?.() ?? null, instanceSnapshot: localInferenceRuntime?.snapshot(), logger: host.logger,
+          reembed: mediaReembed, restartRequired: (await mediaSpaceHandle?.restartRequired?.()) === true,
         });
         return buildControlPlaneProjection({
           config: cfg,

@@ -52,7 +52,7 @@ function reembedFieldsOk(raw) {
   // Only the listed extras may be present; every other one is refused.
   const only = (...allowed) => REEMBED_EXTRAS.every((name) => allowed.includes(name) || !has(name));
   switch (action) {
-    case "report": return only();
+    case "report": return !has("id") && only();
     case "plan": return text(raw.profile, 128) && !has("id") && only("profile");
     case "token": return id() && (raw.for === "run" || raw.for === "discard-previous") && only("for");
     case "run": case "catchup": case "switch": return id() && text(raw.token, 1024) && only("token");

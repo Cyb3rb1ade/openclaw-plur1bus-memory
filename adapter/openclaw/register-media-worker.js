@@ -194,14 +194,28 @@ export function registerMediaWorker({
     return created;
   }
 
+  /** Decides a media switch a crash left undecided (B1-13b); set by the commands registration, which owns the re-embedding runtime. */
+  let recoverFn = null;
   const activateService = () => {
-    void activate().catch((error) => logger?.warn?.(`plur1bus media worker: activation_failed ${error?.message ?? ""}`.trim()));
+    void (async () => {
+      // The recovery runs before the worker takes its first job: until a `switching` record is decided the store answers `media_register_unresolved`.
+      if (recoverFn) {
+        try {
+          await recoverFn();
+        } catch (error) {
+          logger?.warn?.(`plur1bus media worker: recovery_failed ${error?.code ?? ""}`.trim());
+        }
+      }
+      return activate();
+    })().catch((error) => logger?.warn?.(`plur1bus media worker: activation_failed ${error?.message ?? ""}`.trim()));
   };
 
   return {
     /** @returns {object|null} The running worker of this state root, or null. */
     worker: () => (globalThis[OWNER]?.root === root && !globalThis[OWNER].closing ? globalThis[OWNER].worker : null),
     activate,
+    /** @param {(() => Promise<unknown>)|null} fn Recovery of an undecided switch, run before the worker starts (gateway start and service start). */
+    setRecover(fn) { recoverFn = typeof fn === "function" ? fn : null; },
     /** @returns {{source: string, mismatch: boolean, activeMissing: boolean, registerCode: string|null}|null} Profile choice of the last build. */
     profileState: () => profileState,
     /** Register `gateway_start`, `gateway_stop` and the service that keeps the worker across a reload. */
