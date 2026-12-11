@@ -97,6 +97,10 @@ export function validateManifest(manifest) {
     if (col?.properNames !== undefined && !(Array.isArray(col.properNames) && col.properNames.every((n) => typeof n === "string"))) problems.push(`${where}: properNames ungueltig`);
     if (col?.properNames !== undefined && !(Array.isArray(col.properNames) && col.properNames.every((n) => typeof n === "string"))) problems.push(`${where}: properNames ungueltig`);
     if (col?.kind === "commons-category" && !/^Category:/.test(col.category ?? "")) problems.push(`${where}: category muss mit Category: beginnen`);
+    if (col?.startPrefix !== undefined && typeof col.startPrefix !== "string") problems.push(`${where}: startPrefix muss Text sein`);
+    if (col?.goldLanguage !== undefined && col.goldLanguage !== "de") problems.push(`${where}: goldLanguage nur "de"`);
+    if (col?.excludeTitles !== undefined && !(Array.isArray(col.excludeTitles) && col.excludeTitles.every((x) => typeof x === "string"))) problems.push(`${where}: excludeTitles ungueltig`);
+    if (col?.mimes !== undefined && !(Array.isArray(col.mimes) && col.mimes.every((x) => typeof x === "string"))) problems.push(`${where}: mimes ungueltig`);
     if (col?.kind === "commons-category" && !["title-word", "description"].includes(col.goldFrom)) problems.push(`${where}: goldFrom title-word oder description`);
   }
   if (m.distractorCollections !== undefined) {
@@ -236,12 +240,13 @@ export function detectGoldLanguage(text) {
  * @returns {{total: number, language: number, noDescription: number, byLanguage: Record<string, number>, unknownLanguage: number}}
  */
 export function countNeedsCuration(items) {
-  const out = { total: 0, language: 0, noDescription: 0, byLanguage: {}, unknownLanguage: 0 };
+  const out = { total: 0, language: 0, noDescription: 0, duplicate: 0, byLanguage: {}, unknownLanguage: 0 };
   for (const i of items ?? []) {
     if (i?.goldLang?.lang === "unknown" && i.goldState !== "needs-curation") out.unknownLanguage++;
     if (i?.goldState !== "needs-curation") continue;
     out.total++;
-    if (i.goldStateReason === "language") { out.language++; const l = i.goldLang?.detected ?? "?"; out.byLanguage[l] = (out.byLanguage[l] ?? 0) + 1; }
+    if (i.goldStateReason === "duplicate-query") out.duplicate++;
+    else if (i.goldStateReason === "language") { out.language++; const l = i.goldLang?.detected ?? "?"; out.byLanguage[l] = (out.byLanguage[l] ?? 0) + 1; }
     else out.noDescription++;
   }
   return out;
@@ -254,81 +259,129 @@ export function wordFromTitle(title) {
   return parts.length >= 4 ? parts.slice(3).join("-").trim() : "";
 }
 
-async function getJson(fetchImpl, url, headers) {
-  const res = await fetchImpl(url, { headers });
-  if (!res.ok) throw new Error(`HTTP ${res.status} von ${new URL(url).hostname}`);
-  return res.json();
+/** Ein Wort taugt als Chat-Anfrage: Buchstaben (auch mehrere Woerter), kein Wortbaustein mit Bindestrich oder Sonderzeichen. */
+export function isPlainWord(word) {
+  return /^\p{L}[\p{L} ]{1,40}$/u.test(String(word ?? "")) && String(word).replace(/ /g, "").length >= 3;
+}
+
+const MIME_DEFAULT = { image: ["image/jpeg", "image/png"], audio: ["audio/wav", "audio/x-wav", "audio/wave", "audio/mpeg", "audio/flac"] };
+
+/** Dateititel vergleichbar machen (Leerzeichen, Unterstrich, Kodierung, Gross/Klein des Anfangs). */
+function titleKey(raw) {
+  let t = String(raw ?? "");
+  try { t = decodeURIComponent(t); } catch { /* kein Prozent-Text */ }
+  return t.replace(/^.*\/wiki\//, "").replace(/^File:/i, "").replace(/_/g, " ").trim().toLowerCase();
+}
+
+async function getJson(fetchImpl, url, headers, { sleep, retries = 4 } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetchImpl(url, { headers });
+    if (res.ok) {
+      const body = await res.json();
+      // MediaWiki meldet maxlag als 200 mit error.code
+      if (body?.error?.code === "maxlag" && attempt < retries) { await sleep(Math.max(5000, 1000 * Number(res.headers?.get?.("retry-after") ?? 5))); continue; }
+      return body;
+    }
+    if ((res.status === 429 || res.status === 503) && attempt < retries) { await sleep(Math.min(60000, 1000 * Number(res.headers?.get?.("retry-after") ?? 5 * (attempt + 1)))); continue; }
+    throw new Error(`HTTP ${res.status} von ${new URL(url).hostname}`);
+  }
 }
 
 /**
  * Sammlungen zu Einzeleintraegen aufloesen (Netz, nur bei `fetch --yes-download`). FLEURS ueber den Zeilen-Dienst von
- * Hugging Face, Commons ueber die MediaWiki-API (Lizenz je Datei, nicht zugelassene Dateien fallen weg und werden gezaehlt).
+ * Hugging Face (doppelte Saetze anderer Sprecher fallen weg), Commons ueber die MediaWiki-API (Lizenz und Mime je Datei,
+ * nicht zugelassene Dateien fallen weg und werden gezaehlt; es wird gelesen, bis `count` taugliche Dateien da sind oder die
+ * Kategorie endet). Optionen je Commons-Sammlung: `startPrefix` (Sortierschluessel-Anfang), `mimes`, `goldLanguage: "de"`
+ * (nur sicher deutsche Beschreibungen sind Gold, unklare werden needs-curation). Dateien, die schon Einzeleintraege des
+ * Manifests sind, werden uebergangen. `pauseMs` wartet zwischen Netzaufrufen; 429/maxlag werden mit Wartezeit wiederholt.
  * Antwortformen sind nicht gegen die Live-Dienste geprueft; abweichende Formen fuehren zu einem klaren Fehler, nie zu Raten.
  * @param {object} manifest
- * @param {{fetch: typeof fetch, userAgent?: string}} deps
+ * @param {{fetch: typeof fetch, userAgent?: string, pauseMs?: number, sleep?: (ms: number) => Promise<void>}} deps
  * @returns {Promise<{items: object[], skipped: Record<string, number>}>}
  */
-export async function resolveCollections(manifest, { fetch: fetchImpl, userAgent = "plur1bus-media-bench/1.0 (open-source benchmark)" }) {
+export async function resolveCollections(manifest, { fetch: fetchImpl, userAgent = "plur1bus-media-bench/1.0 (benchmark corpus)", pauseMs = 0, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
   const headers = { "user-agent": userAgent };
   const items = [];
   const skipped = {};
   const distractorCols = new Set(manifest.distractorCollections ?? []);
+  const usedQueries = new Set();
+  const known = new Set((manifest.items ?? []).flatMap((i) => [i.source?.pageUrl, i.source?.url].filter(Boolean).map(titleKey)));
+  const get = async (url) => { if (pauseMs > 0) await sleep(pauseMs); return getJson(fetchImpl, url, headers, { sleep }); };
   for (const col of manifest.collections ?? []) {
     skipped[col.id] = 0;
     if (col.kind === "fleurs") {
       let offset = col.offset ?? 0;
-      let left = col.count;
-      while (left > 0) {
-        const length = Math.min(100, left);
+      const seen = new Set();
+      let mine = 0;
+      for (let pages = 0; mine < col.count && pages < 100; pages++) {
+        const length = 100;
         const url = `https://datasets-server.huggingface.co/rows?dataset=${encodeURIComponent(col.dataset)}&config=${col.config}&split=${col.split ?? "test"}&offset=${offset}&length=${length}`;
-        const page = await getJson(fetchImpl, url, headers);
+        const page = await get(url);
         if (!Array.isArray(page?.rows)) throw new Error("FLEURS-Antwort ohne rows: Form des Dienstes hat sich geaendert.");
         for (const { row } of page.rows) {
           const src = row?.audio?.[0]?.src;
           if (typeof src !== "string" || typeof row?.transcription !== "string") throw new Error("FLEURS-Zeile ohne audio.src oder transcription.");
+          // derselbe Satz kommt von mehreren Sprechern: nur die erste Aufnahme, sonst gaebe es doppelte Ids und Gold
+          if (seen.has(row.id) || seen.has(row.transcription)) { skipped[col.id]++; continue; }
+          seen.add(row.id); seen.add(row.transcription);
+          if (mine >= col.count) break;
+          mine++;
           items.push({
             id: `${col.id}-${row.id}`, modality: "audio", group: col.group ?? "fleurs", license: col.license, author: col.attribution ?? "Google FLEURS",
             source: { kind: "url", url: src, collection: col.id }, sha256: null,
             gold: { transcript: row.transcription, rawTranscript: row.raw_transcription ?? null },
           });
         }
-        if (page.rows.length === 0) break;
         offset += page.rows.length;
-        left -= page.rows.length;
+        if (page.rows.length < length) break;
       }
     } else {
-      const members = [];
+      const allowMimes = col.mimes ?? MIME_DEFAULT[col.modality] ?? null;
+      const eligible = [];
       let cont = "";
-      while (members.length < col.count) {
-        const url = `https://commons.wikimedia.org/w/api.php?action=query&format=json&generator=categorymembers&gcmtitle=${encodeURIComponent(col.category)}&gcmtype=file&gcmlimit=50&prop=imageinfo&iiprop=url|mime|extmetadata${cont}`;
-        const page = await getJson(fetchImpl, url, headers);
-        const pages = page?.query?.pages;
-        if (!pages) break;
-        members.push(...Object.values(pages));
+      for (let pages = 0; eligible.length < col.count && pages < 60; pages++) {
+        const prefix = col.startPrefix ? `&gcmstartsortkeyprefix=${encodeURIComponent(col.startPrefix)}` : "";
+        const url = `https://commons.wikimedia.org/w/api.php?action=query&format=json&maxlag=5&generator=categorymembers&gcmtitle=${encodeURIComponent(col.category)}&gcmtype=file&gcmlimit=50${prefix}&prop=imageinfo&iiprop=url|mime|extmetadata${cont}`;
+        const page = await get(url);
+        const found = page?.query?.pages;
+        if (!found) break;
+        for (const file of Object.values(found)) {
+          const info = file?.imageinfo?.[0];
+          const license = info?.extmetadata?.LicenseShortName?.value ?? "";
+          const mime = info?.mime;
+          const word = col.goldFrom === "title-word" ? wordFromTitle(file.title) : "";
+          if (!info?.url || !licenseAllowed(license) || (allowMimes && mime && !allowMimes.includes(mime)) || known.has(titleKey(file.title))
+            || (col.excludeTitles ?? []).some((t) => String(file.title).toLowerCase().includes(String(t).toLowerCase()))
+            || (col.goldFrom === "title-word" && !distractorCols.has(col.id) && !isPlainWord(word))) { skipped[col.id]++; continue; }
+          eligible.push(file);
+        }
         if (!page.continue?.gcmcontinue) break;
         cont = `&gcmcontinue=${encodeURIComponent(page.continue.gcmcontinue)}`;
       }
-      for (const file of members.slice(0, col.count * 3)) {
-        if (items.filter((i) => i.source.collection === col.id).length >= col.count) break;
-        const info = file?.imageinfo?.[0];
-        const meta = info?.extmetadata ?? {};
+      for (const file of eligible.slice(0, col.count)) {
+        const info = file.imageinfo[0];
+        const meta = info.extmetadata ?? {};
         const license = meta.LicenseShortName?.value ?? "";
-        if (!info?.url || !licenseAllowed(license)) { skipped[col.id]++; continue; }
         const description = stripHtml(meta.ImageDescription?.value);
         const word = col.goldFrom === "title-word" ? wordFromTitle(file.title) : "";
         // Beschreibungen, die klar nicht deutsch sind, dienen nicht als Gold-Anfrage (Spec: Gold-Beschreibung auf Deutsch).
         // Geprueft wird der Text, der wirklich Anfrage wird (die ersten 200 Zeichen); mehrsprachige Beschreibungen beginnen oft englisch.
         const queryText = description.slice(0, 200);
         const lang = col.goldFrom === "description" && description ? detectGoldLanguage(queryText) : null;
-        const foreign = lang?.lang === "other";
-        const queries = col.goldFrom === "title-word" ? (word ? [word] : []) : (description && !foreign ? [queryText] : []);
+        const strict = col.goldLanguage === "de";
+        const foreign = lang?.lang === "other" || (strict && lang !== null && lang.lang !== "de");
+        let queries = col.goldFrom === "title-word" ? (word ? [word] : []) : (description && !foreign ? [queryText] : []);
+        // dieselbe Anfrage fuer zwei Dateien (Bildserie, gleicher Sprecher-Satz) waere mehrdeutiges Gold: nur die erste behaelt sie
+        const dupe = !distractorCols.has(col.id) && queries.length > 0 && usedQueries.has(queries[0].toLowerCase());
+        if (dupe) queries = [];
+        else if (!distractorCols.has(col.id) && queries.length) usedQueries.add(queries[0].toLowerCase());
         const id = `${col.id}-${String(file.pageid)}`;
         items.push({
           id, modality: col.modality, group: col.group ?? "general", license: normalizeLicense(license),
           author: stripHtml(meta.Artist?.value) || null, source: { kind: "url", url: info.url, pageUrl: `https://commons.wikimedia.org/wiki/${encodeURIComponent(file.title)}`, collection: col.id },
           sha256: null, ...(distractorCols.has(col.id) ? { distractor: true, goldState: "distractor" }
             : queries.length ? { gold: { queries, ...(description ? { description } : {}), ...(col.properNames ? { properNames: col.properNames } : {}) }, ...(lang ? { goldLang: { lang: lang.lang, detected: lang.detected } } : {}) }
-              : { distractor: true, goldState: "needs-curation", goldStateReason: foreign ? "language" : "no-description", ...(foreign ? { goldLang: { lang: lang.lang, detected: lang.detected } } : {}) }),
+              : { distractor: true, goldState: "needs-curation", goldStateReason: foreign ? "language" : dupe ? "duplicate-query" : "no-description", ...(foreign ? { goldLang: { lang: lang.lang, detected: lang.detected } } : {}) }),
         });
       }
     }
@@ -363,7 +416,7 @@ function atomicWrite(path, text) {
  * @param {{dataDir: string, fetch: typeof fetch, concurrency?: number, maxBytes?: number, userAgent?: string, log?: (line: string) => void}} deps
  * @returns {Promise<{downloaded: number, reused: number, failed: Array<{id: string, error: string}>, lock: Record<string, {sha256: string, bytes: number, file: string}>}>}
  */
-export async function downloadCorpus(items, { dataDir, fetch: fetchImpl, concurrency = 3, maxBytes = 64 * 1024 * 1024, userAgent = "plur1bus-media-bench/1.0 (open-source benchmark)", log = () => {} }) {
+export async function downloadCorpus(items, { dataDir, fetch: fetchImpl, concurrency = 3, maxBytes = 64 * 1024 * 1024, userAgent = "plur1bus-media-bench/1.0 (benchmark corpus)", log = () => {} }) {
   const lockPath = join(dataDir, "lock.json");
   const lock = existsSync(lockPath) ? JSON.parse(readFileSync(lockPath, "utf8")) : {};
   const out = { downloaded: 0, reused: 0, failed: [], lock };

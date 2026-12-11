@@ -169,9 +169,10 @@ export async function main(argv, io = {}) {
     log(`Manifest gueltig: ${m.items?.length ?? 0} Eintraege, ${m.collections?.length ?? 0} Sammlungen.`);
     const resolved = readResolved(dataDir);
     for (const line of manifestGaps(m, resolved?.items ?? []).lines) log(line);
+    if (m.noiseCorpus?.path && !existsSync(resolveBelow(dataDir, m.noiseCorpus.path))) log(`Luecke Rauschkorpus: ${m.noiseCorpus.path} fehlt im Datenverzeichnis (kein Leser, kein fetch-Schritt; die Datei muss erst entstehen)`);
     if (resolved) {
       const c = countNeedsCuration(resolved.items);
-      log(`Gold-Pflege (aufgeloeste Eintraege): needs-curation ${c.total}, davon nicht deutsch ${c.language} ${JSON.stringify(c.byLanguage)}, ohne Beschreibung ${c.noDescription}; Sprache unklar (bleibt Gold, ungeprueft) ${c.unknownLanguage}`);
+      log(`Gold-Pflege (aufgeloeste Eintraege): needs-curation ${c.total}, davon nicht deutsch ${c.language} ${JSON.stringify(c.byLanguage)}, ohne Beschreibung ${c.noDescription}, doppelte Anfrage ${c.duplicate}; Sprache unklar (bleibt Gold, ungeprueft) ${c.unknownLanguage}`);
     } else log("Gold-Pflege: noch nichts aufgeloest (fetch --yes-download), needs-curation unbekannt");
     return 0;
   }
@@ -185,14 +186,14 @@ export async function main(argv, io = {}) {
       return 0;
     }
     const fetchImpl = io.fetch ?? globalThis.fetch;
-    const { items: resolved, skipped } = await resolveCollections(manifest, { fetch: fetchImpl });
+    const { items: resolved, skipped } = await resolveCollections(manifest, { fetch: fetchImpl, pauseMs: io.pauseMs ?? 2000 });
     mkdirSync(dataDir, { recursive: true });
     writeFileSync(resolveBelow(dataDir, "resolved.json"), `${JSON.stringify({ items: resolved, skipped }, null, 2)}\n`);
     const res = await downloadCorpus([...(manifest.items ?? []), ...resolved], { dataDir, fetch: fetchImpl, log });
     log(`geladen ${res.downloaded}, vorhanden ${res.reused}, Fehler ${res.failed.length}; uebersprungene Dateien (Lizenz): ${JSON.stringify(skipped)}`);
     for (const f of res.failed) log(`  Fehler ${f.id}: ${f.error}`);
     const cur = countNeedsCuration(resolved);
-    log(`Gold-Pflege: needs-curation ${cur.total}, davon nicht deutsch ${cur.language} ${JSON.stringify(cur.byLanguage)}, ohne Beschreibung ${cur.noDescription}; Sprache unklar (bleibt Gold, ungeprueft) ${cur.unknownLanguage}; diese Eintraege dienen nicht als Gold-Anfrage.`);
+    log(`Gold-Pflege: needs-curation ${cur.total}, davon nicht deutsch ${cur.language} ${JSON.stringify(cur.byLanguage)}, ohne Beschreibung ${cur.noDescription}, doppelte Anfrage ${cur.duplicate}; Sprache unklar (bleibt Gold, ungeprueft) ${cur.unknownLanguage}; diese Eintraege dienen nicht als Gold-Anfrage.`);
     for (const line of manifestGaps(manifest, resolved).lines) log(line);
     return res.failed.length ? 1 : 0;
   }

@@ -4,8 +4,15 @@
   "purpose": "Deutscher Messkorpus fuer den Medienraum (Spec v2 13.2). Nur Metadaten: Quellen, Lizenzen, Gold-Zuordnung. Dateien laedt erst `media-bench.mjs fetch --yes-download` (Besitzer).",
   "notes": [
     "Nicht verwenden: Common Voice, VoxPopuli (Validierung lehnt sie ab).",
-    "Commons-Lizenzen werden je Datei geprueft; Dateien ausserhalb der Allow-Liste fallen beim Aufloesen weg und werden gezaehlt.",
-    "Commons-Kategorienamen vor dem ersten Lauf auf Bestand pruefen (nicht gegen den Live-Dienst verifiziert). Dateien ohne deutsche Gold-Anfrage werden als needs-curation gefuehrt und nicht gewertet.",
+    "Commons-Lizenzen und Mime-Typen (Bild: jpeg/png, Audio: wav/mp3/flac) werden je Datei geprueft; Dateien ausserhalb fallen beim Aufloesen weg und werden gezaehlt. Dateien, die schon Einzeleintraege sind, werden uebergangen.",
+    "Kategorien am 11.12.2026 live aufgeloest (nur Metadaten, keine Dateien geladen); Namen bestehen. Die alte Kategorie 'Golden Retrievers' gibt es nicht; 'Golden Retriever' enthaelt Personenfotos und ist nicht aufgenommen (der Einzeleintrag commons-golde33443 bleibt).",
+    "Bild-Gold: nur Beschreibungen, die die Heuristik sicher als Deutsch erkennt (goldLanguage de); unklare und fremdsprachige Dateien werden needs-curation (Bild zaehlt, Gold fehlt). Gleiche Anfrage bei zwei Dateien bleibt nur bei der ersten. Die Beschreibungen sind oft Orts- und Metadatentext, keine natuerliche Chat-Frage; kuratierte gold.queries (je Bild hoechstens 3, nach Sichtung) fehlen noch und sind der Weg zu 600 Anfragen.",
+    "Gold ist die Id des Einzelmediums: keine Sammlungs-Anfragen ('ein Kuchen') verwenden, sie waeren fuer jedes Mitglied richtig.",
+    "excludeTitles schliesst Titel mit Personen als Hauptmotiv aus; die Liste ist aus den Titeln, nicht aus Sichtung der Bilder entstanden. Vor --yes-download die Titel- und Gold-Liste durchsehen.",
+    "FLEURS: der Zeilen-Dienst liefert nur split validation (test/train: Scan-Limit 422); validation hat 363 Zeilen, davon nur 147 verschiedene Saetze (weitere Sprecher werden verworfen). Audio-Ziel 300 ist so nicht erreichbar.",
+    "Lingua Libre deu: sieben Startpraefixe (startPrefix), damit nicht nur Wortbausteine mit Bindestrich kommen; Gold ist nur ein Wort aus Buchstaben (isPlainWord). Dasselbe Wort mehrerer Sprecher bekommt nur einmal Gold.",
+    "Ablenker: Tulpen, Loewenzahn (Bilder) und Lingua Libre spa/fra (Audio), ohne Gold. Regenschirme, Brezeln und Fahrraeder wurden wegen Personen nicht aufgenommen.",
+    "noiseCorpus.path ist nur benannt: es gibt noch keinen Leser und keinen fetch-Schritt, die Datei unter data/media/noise/ (gitignored) existiert nicht; validate meldet das. Vorschlag fuer die Quelle: deutsche Wikipedia (wikimedia/wikipedia 20231101.de, CC-BY-SA-3.0), noch nicht abgefragt.",
     "Zielumfang (Vorschlag Spec 13.2): 300 Audio, 100 Woerter, 200 Bilder, 600 Anfragen mit Gold, 400 Ablenker.",
     "Telegram-Sprachnachrichten und Telefonfotos entstehen als Varianten (--variants telegram,downscale, mit --ffmpeg), nicht als eigene Quellen."
   ],
@@ -16,8 +23,18 @@
     "queries": 600,
     "distractors": 400
   },
-  "distractorCollections": [],
-  "noiseCorpus": null,
+  "distractorCollections": [
+    "dx-tulips",
+    "dx-dandelions",
+    "dx-lingualibre-spa",
+    "dx-lingualibre-fra"
+  ],
+  "noiseCorpus": {
+    "path": "noise/corpus.jsonl",
+    "license": "CC-BY-SA-3.0",
+    "source": "wikimedia/wikipedia 20231101.de (Hugging Face Zeilen-Dienst)",
+    "status": "planned: no reader or fetch step yet, file not produced"
+  },
   "items": [
     {
       "id": "commons-golde33443",
@@ -70,7 +87,7 @@
       "kind": "fleurs",
       "dataset": "google/fleurs",
       "config": "de_de",
-      "split": "test",
+      "split": "validation",
       "modality": "audio",
       "group": "fleurs",
       "count": 300,
@@ -78,24 +95,171 @@
       "attribution": "Google FLEURS (CC BY 4.0)"
     },
     {
-      "id": "commons-lingualibre-deu",
+      "id": "commons-lingualibre-deu-b",
       "kind": "commons-category",
       "category": "Category:Lingua Libre pronunciation-deu",
       "modality": "audio",
       "group": "word",
       "goldFrom": "title-word",
-      "count": 100,
+      "startPrefix": "B",
+      "count": 15,
       "license": "per-file"
     },
     {
-      "id": "commons-golden-retriever",
+      "id": "commons-lingualibre-deu-f",
       "kind": "commons-category",
-      "category": "Category:Golden Retrievers",
+      "category": "Category:Lingua Libre pronunciation-deu",
+      "modality": "audio",
+      "group": "word",
+      "goldFrom": "title-word",
+      "startPrefix": "F",
+      "count": 15,
+      "license": "per-file"
+    },
+    {
+      "id": "commons-lingualibre-deu-h",
+      "kind": "commons-category",
+      "category": "Category:Lingua Libre pronunciation-deu",
+      "modality": "audio",
+      "group": "word",
+      "goldFrom": "title-word",
+      "startPrefix": "H",
+      "count": 15,
+      "license": "per-file"
+    },
+    {
+      "id": "commons-lingualibre-deu-k",
+      "kind": "commons-category",
+      "category": "Category:Lingua Libre pronunciation-deu",
+      "modality": "audio",
+      "group": "word",
+      "goldFrom": "title-word",
+      "startPrefix": "K",
+      "count": 15,
+      "license": "per-file"
+    },
+    {
+      "id": "commons-lingualibre-deu-m",
+      "kind": "commons-category",
+      "category": "Category:Lingua Libre pronunciation-deu",
+      "modality": "audio",
+      "group": "word",
+      "goldFrom": "title-word",
+      "startPrefix": "M",
+      "count": 15,
+      "license": "per-file"
+    },
+    {
+      "id": "commons-lingualibre-deu-s",
+      "kind": "commons-category",
+      "category": "Category:Lingua Libre pronunciation-deu",
+      "modality": "audio",
+      "group": "word",
+      "goldFrom": "title-word",
+      "startPrefix": "S",
+      "count": 15,
+      "license": "per-file"
+    },
+    {
+      "id": "commons-lingualibre-deu-w",
+      "kind": "commons-category",
+      "category": "Category:Lingua Libre pronunciation-deu",
+      "modality": "audio",
+      "group": "word",
+      "goldFrom": "title-word",
+      "startPrefix": "W",
+      "count": 15,
+      "license": "per-file"
+    },
+    {
+      "id": "commons-warning-signs-de",
+      "kind": "commons-category",
+      "category": "Category:Warning signs in Germany",
       "modality": "image",
       "group": "general",
       "goldFrom": "description",
-      "count": 50,
+      "goldLanguage": "de",
+      "count": 80,
+      "license": "per-file",
+      "excludeTitles": [
+        "Bundesarchiv"
+      ]
+    },
+    {
+      "id": "commons-maps-germany",
+      "kind": "commons-category",
+      "category": "Category:Maps of Germany",
+      "modality": "image",
+      "group": "general",
+      "goldFrom": "description",
+      "goldLanguage": "de",
+      "count": 45,
+      "license": "per-file",
+      "excludeTitles": [
+        "Bundesarchiv"
+      ]
+    },
+    {
+      "id": "commons-lake-constance",
+      "kind": "commons-category",
+      "category": "Category:Lake Constance",
+      "modality": "image",
+      "group": "general",
+      "goldFrom": "description",
+      "goldLanguage": "de",
+      "count": 40,
+      "license": "per-file",
+      "properNames": [
+        "Bodensee"
+      ],
+      "excludeTitles": [
+        "Studentinnen",
+        "Bundesarchiv"
+      ]
+    },
+    {
+      "id": "commons-black-forest-cake",
+      "kind": "commons-category",
+      "category": "Category:Black Forest cake",
+      "modality": "image",
+      "group": "general",
+      "goldFrom": "description",
+      "goldLanguage": "de",
+      "count": 30,
       "license": "per-file"
+    },
+    {
+      "id": "commons-currywurst",
+      "kind": "commons-category",
+      "category": "Category:Currywurst",
+      "modality": "image",
+      "group": "general",
+      "goldFrom": "description",
+      "goldLanguage": "de",
+      "count": 25,
+      "license": "per-file",
+      "excludeTitles": [
+        "Breschnew",
+        "Honecker",
+        "Schütze"
+      ]
+    },
+    {
+      "id": "commons-fernsehturm",
+      "kind": "commons-category",
+      "category": "Category:Berliner Fernsehturm",
+      "modality": "image",
+      "group": "landmark",
+      "goldFrom": "description",
+      "goldLanguage": "de",
+      "count": 15,
+      "license": "per-file",
+      "properNames": [
+        "Berliner Fernsehturm"
+      ],
+      "excludeTitles": [
+        "Körperwelten"
+      ]
     },
     {
       "id": "commons-brandenburg-gate",
@@ -104,10 +268,57 @@
       "modality": "image",
       "group": "landmark",
       "goldFrom": "description",
-      "count": 50,
+      "goldLanguage": "de",
+      "count": 30,
+      "license": "per-file",
       "properNames": [
         "Brandenburger Tor"
       ],
+      "excludeTitles": [
+        "Marathon",
+        "Bundesarchiv"
+      ]
+    },
+    {
+      "id": "dx-tulips",
+      "kind": "commons-category",
+      "category": "Category:Tulips",
+      "modality": "image",
+      "group": "general",
+      "goldFrom": "description",
+      "count": 120,
+      "license": "per-file"
+    },
+    {
+      "id": "dx-dandelions",
+      "kind": "commons-category",
+      "category": "Category:Dandelions",
+      "modality": "image",
+      "group": "general",
+      "goldFrom": "description",
+      "count": 90,
+      "license": "per-file"
+    },
+    {
+      "id": "dx-lingualibre-spa",
+      "kind": "commons-category",
+      "category": "Category:Lingua Libre pronunciation-spa",
+      "modality": "audio",
+      "group": "general",
+      "goldFrom": "title-word",
+      "startPrefix": "M",
+      "count": 110,
+      "license": "per-file"
+    },
+    {
+      "id": "dx-lingualibre-fra",
+      "kind": "commons-category",
+      "category": "Category:Lingua Libre pronunciation-fra",
+      "modality": "audio",
+      "group": "general",
+      "goldFrom": "title-word",
+      "startPrefix": "M",
+      "count": 110,
       "license": "per-file"
     }
   ]

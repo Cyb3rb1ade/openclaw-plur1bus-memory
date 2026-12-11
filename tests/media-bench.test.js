@@ -176,6 +176,53 @@ describe("Korpus", () => {
     assert.equal(skipped.words, 1);
     assert.ok(urls.every((u) => new URL(u).protocol === "https:"));
   });
+  test("Aufloesen: doppelte FLEURS-Saetze, Mime, Wortbausteine, Startpraefix, bekannte Einzeleintraege, strenge Sprache", async () => {
+    const urls = [];
+    const sleeps = [];
+    let tooMany = true;
+    const f = async (url) => {
+      urls.push(url);
+      const json = (o) => ({ ok: true, json: async () => o });
+      if (url.includes("datasets-server")) {
+        const row = (id, t) => ({ row: { id, audio: [{ src: `https://huggingface.co/${id}${t}.wav` }], transcription: t } });
+        return json({ rows: [row(1, "satz eins"), row(1, "satz eins"), row(2, "satz zwei")] });
+      }
+      if (tooMany) { tooMany = false; return { ok: false, status: 429, headers: { get: () => "1" } }; }
+      const file = (pageid, title, mime, desc, license = "CC BY-SA 4.0") => ({ pageid, title, imageinfo: [{ url: `https://upload.wikimedia.org/${pageid}`, mime, extmetadata: { LicenseShortName: { value: license }, ImageDescription: { value: desc } } }] });
+      return json({ query: { pages: {
+        1: file(1, "File:Haus.jpg", "image/jpeg", "Das Haus ist im Bild und der Garten"),
+        2: file(2, "File:Ton.ogg", "application/ogg", "Das ist ein Ton"),
+        3: file(3, "File:Bild.tiff", "image/tiff", "Das Bild"),
+        4: file(4, "File:Golde33443.jpg", "image/jpeg", "Ein Golden Retriever"),
+        5: file(5, "File:Cat.jpg", "image/jpeg", "Black forest cake"),
+        6: file(6, "File:Wort.wav", "audio/wav", "x"),
+        7: file(7, "File:Haus 2.jpg", "image/jpeg", "Das Haus ist im Bild und der Garten"),
+        8: file(8, "File:Studentinnen am See.jpg", "image/jpeg", "Das Haus ist am See und der Garten"),
+      } } });
+    };
+    const m = { items: [{ id: "x", source: { url: "https://commons.wikimedia.org/wiki/Special:FilePath/Golde33443.jpg", pageUrl: "https://commons.wikimedia.org/wiki/File:Golde33443.jpg" } }], collections: [
+      { id: "fl", kind: "fleurs", dataset: "google/fleurs", config: "de_de", split: "validation", modality: "audio", count: 5, license: "CC-BY-4.0" },
+      { id: "img", kind: "commons-category", category: "Category:X", modality: "image", goldFrom: "description", goldLanguage: "de", startPrefix: "B", excludeTitles: ["studentinnen"], count: 5, license: "per-file" },
+      { id: "wd", kind: "commons-category", category: "Category:Y", modality: "audio", group: "word", goldFrom: "title-word", count: 5, license: "per-file" },
+    ] };
+    const { items, skipped } = await corpus.resolveCollections(m, { fetch: f, pauseMs: 1, sleep: async (ms) => { sleeps.push(ms); } });
+    const fl = items.filter((i) => i.source.collection === "fl");
+    assert.deepEqual(fl.map((i) => i.id), ["fl-1", "fl-2"], "gleiche Saetze nur einmal, Ids eindeutig");
+    assert.equal(skipped.fl, 1);
+    assert.ok(urls.some((u) => u.includes("split=validation")));
+    assert.ok(sleeps.includes(1000), "429 wartet Retry-After ab");
+    const img = items.filter((i) => i.source.collection === "img");
+    assert.deepEqual(img.map((i) => i.id), ["img-1", "img-5", "img-7"], "ogg, tiff, ausgeschlossener Titel und bekannter Eintrag fallen weg");
+    assert.equal(img[2].goldStateReason, "duplicate-query", "gleiche Anfrage wie img-1: kein zweites Gold");
+    assert.equal(corpus.countNeedsCuration(img).duplicate, 1);
+    assert.ok(img[0].gold && img[0].goldLang.lang === "de");
+    assert.equal(img[1].goldState, "needs-curation", "unklare Sprache ist bei goldLanguage de kein Gold");
+    assert.ok(urls.some((u) => /gcmstartsortkeyprefix=B/.test(u) && /maxlag=5/.test(u)));
+    assert.deepEqual(items.filter((i) => i.source.collection === "wd").map((i) => i.id), [], "Dateititel ohne Wortform liefern kein Wort");
+    assert.equal(corpus.isPlainWord("-ab"), false);
+    assert.equal(corpus.isPlainWord("Haus"), true);
+    assert.equal(corpus.isPlainWord("Madame de Warens"), true);
+  });
   test("Download prueft sha256, fuehrt die Sperrdatei und laedt nichts doppelt", async () => {
     const dir = makeTempDir("media-bench-dl-");
     const bytes = jpeg(2);
@@ -700,7 +747,7 @@ describe("Gold-Sprache", () => {
     assert.equal(by["bilder-2"].goldLang.detected, "en");
     assert.equal(by["bilder-3"].goldStateReason, "no-description");
     assert.deepEqual(run.queriesFor(by["bilder-2"]), []);
-    assert.deepEqual(corpus.countNeedsCuration(items), { total: 2, language: 1, noDescription: 1, byLanguage: { en: 1 }, unknownLanguage: 0 });
+    assert.deepEqual(corpus.countNeedsCuration(items), { total: 2, language: 1, noDescription: 1, duplicate: 0, byLanguage: { en: 1 }, unknownLanguage: 0 });
   });
   test("geprueft wird der Text, der Anfrage wird: englischer Anfang, deutsche Uebersetzung dahinter", async () => {
     const long = `English: ${"View of the old church from the river and the city. ".repeat(4)} Deutsch: ${"Blick auf die alte Kirche und den Fluss in der Stadt mit der Brücke und dem Hafen und den Häusern. ".repeat(4)}`;
@@ -725,7 +772,7 @@ describe("Gold-Sprache", () => {
       return { ok: true, headers: new Map(), arrayBuffer: async () => jpeg(1).buffer.slice(0) };
     };
     const lines = [];
-    await cli.main(["fetch", "--yes-download", "--manifest", manifestPath, "--data-dir", dir], { log: (l) => lines.push(l), fetch: f });
+    await cli.main(["fetch", "--yes-download", "--manifest", manifestPath, "--data-dir", dir], { log: (l) => lines.push(l), fetch: f, pauseMs: 0 });
     assert.ok(lines.some((l) => /needs-curation 1, davon nicht deutsch 1.*unklar \(bleibt Gold, ungeprueft\) 0/.test(l)), lines.join("\n"));
     const v = [];
     assert.equal(await cli.main(["validate", "--manifest", manifestPath, "--data-dir", dir], { log: (l) => v.push(l) }), 0);
@@ -831,7 +878,16 @@ describe("Manifest: Ablenker und Rauschkorpus", () => {
     assert.ok(open.lines.some((l) => /Anfragen: 1 von 3 bekannt|noch nicht aufgeloest/.test(l)) || open.have.queries >= 3);
     const checked = corpus.manifestGaps(corpus.loadManifest(join(ROOT, "bench/data/media/manifest.json")));
     assert.ok(!checked.lines.some((l) => /Luecke queries: \d+ von 600/.test(l)), "das eingecheckte Manifest meldet keine falsche Anfragen-Luecke");
-    assert.ok(checked.lines.some((l) => /Rauschkorpus/.test(l)));
+    assert.equal(checked.noiseCorpus, "noise/corpus.jsonl", "das eingecheckte Manifest benennt den Pfad des Rauschkorpus");
+  });
+  test("validate meldet ein benanntes, aber fehlendes Rauschkorpus", async () => {
+    const dir = makeTempDir("media-bench-noise-");
+    const m = base(); m.noiseCorpus = { path: "noise/corpus.jsonl" };
+    const path = join(dir, "m.json");
+    writeFileSync(path, JSON.stringify(m));
+    const lines = [];
+    await cli.main(["validate", "--manifest", path, "--data-dir", dir], { log: (l) => lines.push(l) });
+    assert.ok(lines.some((l) => /Rauschkorpus: noise\/corpus.jsonl fehlt/.test(l)), lines.join("\n"));
   });
   test("aufgeloeste Ablenker-Sammlung markiert Eintraege, CLI validate meldet", async () => {
     const m = base(); m.distractorCollections = ["rest"];

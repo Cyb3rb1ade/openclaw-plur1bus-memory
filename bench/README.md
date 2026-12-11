@@ -359,8 +359,13 @@ Das Manifest `data/media/manifest.json` enthält nur Metadaten (Quelle, Lizenz,
 Gold). Frei lizenziert sind FLEURS `de_de` (CC BY 4.0) und Commons-Dateien
 mit zugelassener Lizenz; Common Voice und VoxPopuli lehnt die Prüfung ab. Die
 Antwortformen von Hugging Face (Zeilen-Dienst) und Commons (MediaWiki-API)
-sind nicht gegen die Live-Dienste geprüft; bei Abweichung bricht `fetch` mit
-einer klaren Meldung ab. Commons-Kategorien vor dem ersten Lauf prüfen.
+wurden am 11.12.2026 gegen die Live-Dienste aufgelöst (nur Metadaten); bei
+Abweichung bricht `fetch` mit einer klaren Meldung ab. FLEURS liefert nur den
+Split `validation` (147 verschiedene Sätze), Commons-Sammlungen kennen
+`startPrefix`, `mimes`, `goldLanguage` und `excludeTitles`. Das Rauschkorpus
+(`noiseCorpus.path`) ist nur benannt, es hat noch keinen Leser; Gold-Anfragen
+aus Beschreibungen sind Ortstext, natürliche Chat-Fragen brauchen kuratierte
+`gold.queries`. Mediendateien liegen unter `data/media/` und sind ignoriert.
 
 Gemessen werden: Recall@1/5/10 und MRR (Text zu Bild/Audio/Video, Audio und
 Bild zu Text, je Gruppe, je Anfrage-Präfix), Kosinus-Verteilungen und
