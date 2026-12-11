@@ -2434,6 +2434,7 @@ function hostBadges(doc, proposal, st, t) {
   return [];
 }
 
+const SKILL_HOST_ACTION_KEYS = Object.freeze({ archive: "skillsHostActionArchive", restore: "skillsHostActionRestore", create: "skillsHostActionCreate", patch: "skillsHostActionPatch" });
 const SKILL_HOST_ORIGIN_KEYS = Object.freeze({ plur1bus: "skillsHostOriginPlur1bus", curator: "skillsHostOriginCurator", review: "skillsHostOriginReview", agent: "skillsHostOriginAgent", user: "skillsHostOriginUser" });
 const SKILL_HOST_ERROR_KEYS = Object.freeze({ host_unreachable: "skillsHostErrHostUnreachable", scope_missing: "skillsHostErrScopeMissing", sync_unavailable: "skillsHostErrSyncUnavailable", bad_response: "skillsHostErrBadResponse" });
 /** The host stops taking drafts at 50; the display warns from 40 on. */
@@ -2550,7 +2551,7 @@ function renderSkillsHostSection(doc, ctx, sw) {
       events.length
         ? el(doc, "ul", { className: "pb-list", style: { margin: "0", paddingLeft: "18px" }, "data-skills-host-events": "true" }, events.map((event) => el(doc, "li", { className: "pb-text-sm" },
           el(doc, "span", { className: "pb-badge is-muted", "data-event-origin": event.origin, text: t(SKILL_HOST_ORIGIN_KEYS[event.origin] || "skillsHostOriginUser") }),
-          ` ${event.action} `,
+          ` ${Object.hasOwn(SKILL_HOST_ACTION_KEYS, event.action) ? t(SKILL_HOST_ACTION_KEYS[event.action]) : event.action} `,
           el(doc, "code", { text: event.skillName }),
           event.createdAtMs ? el(doc, "span", { className: "pb-muted", text: ` · ${formatRelativeAge(event.createdAtMs, nowMs, lang)}` }) : null,
         )))

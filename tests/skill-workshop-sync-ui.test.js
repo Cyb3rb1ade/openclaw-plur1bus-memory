@@ -253,6 +253,24 @@ describe("T-U7: Workshop events, drafts and warnings", () => {
     assert.equal(byAttr(draftCard(node, DRAFT), "data-draft-badge", "stale").length, 0);
   });
 
+  it("shows the host action in the app language, with the raw word for an unknown action", () => {
+    const events = [
+      ...["archive", "restore", "create", "patch"].map((action, i) => ({ id: `a${i}`, skillName: `s-${action}`, action, actor: "user", origin: "user", summary: "", createdAtMs: NOW - 1000 * (i + 1) })),
+      { id: "a9", skillName: "s-other", action: "write_file", actor: "user", origin: "user", summary: "", createdAtMs: NOW - 9000 },
+    ];
+    const textOf = (lang) => byAttr(renderSkills(renderSkillsView, syncedStatus({ events }), { lang }).node, "data-skills-host-events", "true")[0].querySelectorAll("li").map((li) => li.textContent);
+    const de = textOf("de").join("\n");
+    const en = textOf("en").join("\n");
+    assert.match(de, /archiviert s-archive/);
+    assert.match(de, /wiederhergestellt s-restore/);
+    assert.match(de, /angelegt s-create/);
+    assert.match(de, /geändert s-patch/);
+    assert.match(en, /archived s-archive/);
+    assert.match(en, /restored s-restore/);
+    assert.doesNotMatch(de, /\b(archive|restore|create|patch) s-/);
+    assert.match(de, /write_file s-other/);
+  });
+
   it("offers Apply only for foreign drafts, nothing while the content is not loaded, nothing without admin", () => {
     const { node } = renderSkills(renderSkillsView, syncedStatus());
     assert.equal(draftButton(node, "orphan-draft-3", "apply"), undefined);
@@ -330,7 +348,7 @@ describe("T-U8: German and English copy of every new key", () => {
   it("uses only keys that exist, and never falls back to the key name", () => {
     const views = readFileSync(new URL("../dist/control-ui/jev-key/views.js", import.meta.url), "utf8");
     const used = new Set([...views.matchAll(/\bt\("((?:skillsHost|skillsRestore|skillsHold)[A-Za-z0-9_]*)"/g)].map((match) => match[1]));
-    for (const key of ["skillsHostOriginPlur1bus", "skillsHostOriginCurator", "skillsHostOriginReview", "skillsHostOriginAgent", "skillsHostOriginUser", "skillsHostErrHostUnreachable", "skillsHostErrScopeMissing", "skillsHostErrSyncUnavailable", "skillsHostErrBadResponse"]) used.add(key);
+    for (const key of ["skillsHostOriginPlur1bus", "skillsHostOriginCurator", "skillsHostOriginReview", "skillsHostOriginAgent", "skillsHostOriginUser", "skillsHostActionArchive", "skillsHostActionRestore", "skillsHostActionCreate", "skillsHostActionPatch", "skillsHostErrHostUnreachable", "skillsHostErrScopeMissing", "skillsHostErrSyncUnavailable", "skillsHostErrBadResponse"]) used.add(key);
     assert.ok(used.size >= 30);
     for (const lang of ["en", "de"]) {
       const { t } = createTranslator(lang);
