@@ -32,7 +32,16 @@ import { checkMaxPromotions, computeContentHash, isKnowledgePromoted, recordKnow
 import { DEFAULT_MEMORY_DISPLAY_CHARS } from "../../lib/inject-budget.js";
 import { selectQueryMatchedExcerpt } from "../../lib/knowledge-lexical.js";
 import { isUserBoundKnowledgeSource, selectStalePendingKeys } from "../../lib/knowledge-pending-prune.js";
-import { isTruncatedKnowledgeBody, resolveKnowledgeUpdateMaxTokens, resolveKnowledgeUpdateTimeoutMs } from "../../lib/knowledge-update-budget.js";
+import {
+  assessKnowledgeResult,
+  dropIncompleteTail,
+  knowledgeBodyFitsBudget,
+  resolveKnowledgeUpdateMaxTokens,
+  resolveKnowledgeUpdateTimeoutMs,
+  verifyIntegratedMemories,
+} from "../../lib/knowledge-update-budget.js";
+import { markKnowledgePendingVerifyFailures } from "../knowledge/knowledge-pending.js";
+import { callLlmChecked } from "../runtime/llm-calls.js";
 import { LLM_RESULT_CACHE_PURPOSES } from "../../lib/llm-result-cache.js";
 import { applyDynamicsDefaults, createRetrievalLedgerEntry } from "../../lib/memory-dynamics.js";
 import { computeMemoryImportance, shouldPromoteMemory } from "../../lib/memory-fact-quality.js";
@@ -1017,6 +1026,10 @@ export function createMemoryTools(ctx) {
             const schicht15Limit = experienceGate
               ? experienceGate.value(agentId, "schicht15.maxPromotionsPerRun", schicht15MaxPromotions)
               : schicht15MaxPromotions;
+            // Stamps of this run carry its start, not the moment after the LLM call:
+            // the next daily run checks at its own start, a stamp 40 s later would
+            // still fall into its 24 h window.
+            const runStartedAt = Date.now();
             if (schicht15Limit > 0) {
               const promoCheck = checkMaxPromotions(toolCtx.workspaceDir, workspaceKey, agentId, schicht15Limit);
               if (!promoCheck.allowed) {
@@ -1038,15 +1051,18 @@ export function createMemoryTools(ctx) {
             } catch (_e) { dbg(_e); }
 
             // Strip frontmatter — LLM should never touch it
-            const { frontmatter: existingFm, body: currentBody } = stripFrontmatter(currentContent);
-            const sourceMemoryIds = pendingTexts.map(m => m.id);
-            let mergedSources = sourceMemoryIds;
+            const { frontmatter: existingFm, body: storedBody } = stripFrontmatter(currentContent);
+            // A body cut off by an earlier run ends in a fragment ("- **2026-"):
+            // do not hand it to the model, it would copy it forward.
+            const tail = dropIncompleteTail(storedBody);
+            const currentBody = tail.body;
+            if (tail.dropped) {
+              host.logger.info("memory-lancedb-namespaced: knowledge_update — unvollstaendige letzte Zeile des Bestands verworfen (Rest eines abgeschnittenen Laufs)");
+            }
+            let oldSourceIds = [];
             if (existingFm) {
               const m = existingFm.match(/source_memories:\s*\n((?:\s+-\s+.+\n?)*)/);
-              if (m) {
-                const oldIds = m[1].split("\n").map(l => l.replace(/^\s+-\s+/, "").trim()).filter(Boolean);
-                mergedSources = [...new Set([...oldIds, ...sourceMemoryIds])];
-              }
+              if (m) oldSourceIds = m[1].split("\n").map(l => l.replace(/^\s+-\s+/, "").trim()).filter(Boolean);
             }
 
             const today = new Date().toISOString().slice(0, 10);
@@ -1054,7 +1070,13 @@ export function createMemoryTools(ctx) {
               ? pendingTexts.map(m => `- category=${m.category}, importance=${m.importance.toFixed(1)}: ${m.text}`).join("\n")
               : `(no pending memories — manual trigger${params?.note ? `: ${params.note}` : ""})`;
 
-            const updated = await callLlm([
+            const extraChars = newEntriesBlock.length + (params?.note ? String(params.note).length : 0);
+            if (!knowledgeBodyFitsBudget(currentBody.length, extraChars)) {
+              host.logger.warn(`memory-lancedb-namespaced: knowledge_update nicht aufgerufen — Bestand (${currentBody.length} Zeichen) passt nicht in ein Ausgabebudget; Verdichtung noetig, KNOWLEDGE.md bleibt unveraendert`);
+              return { content: [{ type: "text", text: "knowledge_update: body too large for one pass; compaction needed. KNOWLEDGE.md untouched, memories stay pending." }] };
+            }
+            const integrationBudget = resolveKnowledgeUpdateMaxTokens(currentBody, { extraChars });
+            const integration = await callLlmChecked([
               {
                 role: "user",
                 content: `Current KNOWLEDGE.md body (empty = not yet created):\n${currentBody || "(empty)"}\n\nNew memories to integrate (date=${today}):\n${newEntriesBlock}${params?.note ? `\n\nCurator note: ${params.note}` : ""}\n\nIntegrate these into the KNOWLEDGE.md body.\n- Do not rewrite the document from scratch.\n- Preserve existing wording unless merging an exact duplicate or lightly compacting closely related points.\n- Only add or merge knowledge that is directly supported by the new memories.\n- Add entries under appropriate sections with today's date.\n- If an existing entry is logically identical, replace it instead of adding a duplicate.\n- Return ONLY the Markdown body, NO YAML frontmatter, NO explanation, NO code block wrapper.`,
@@ -1072,29 +1094,49 @@ export function createMemoryTools(ctx) {
               // Zeit und Menge gehoeren zusammen: der Standard von 30 s reicht
               // nur fuer eine kleine Datei. Fuer die gewachsenen lief derselbe
               // Aufruf seit dem 01.07.2026 in TimeoutError.
-              (() => {
-                const maxTokens = resolveKnowledgeUpdateMaxTokens(currentBody);
-                return { maxTokens, timeoutMs: resolveKnowledgeUpdateTimeoutMs(maxTokens) };
-              })(),
+              { maxTokens: integrationBudget, timeoutMs: resolveKnowledgeUpdateTimeoutMs(integrationBudget) },
               { agentId },
             ));
+            const updated = integration?.text;
 
             if (!updated) {
               return { content: [{ type: "text", text: "knowledge_update: LLM returned empty result." }] };
             }
-            // Der Aufruf soll integrieren, nicht kuerzen. Kaeme die Antwort
-            // abgeschnitten zurueck, wuerde sie hier ungeprueft ueber den
-            // Bestand geschrieben und Wissen vernichten.
-            if (isTruncatedKnowledgeBody(currentBody, updated)) {
-              host.logger.warn(`memory-lancedb-namespaced: knowledge_update verworfen — Antwort (${updated.trim().length} Zeichen) deutlich kuerzer als der Bestand (${currentBody.trim().length}); KNOWLEDGE.md bleibt unveraendert`);
-              return { content: [{ type: "text", text: "knowledge_update: the model returned a shortened body; KNOWLEDGE.md was left untouched." }] };
+            // Der Aufruf soll integrieren, nicht kuerzen, und die Antwort muss
+            // vollstaendig sein: eine an der Token-Grenze gekappte Antwort wuerde
+            // sonst ueber den Bestand geschrieben und die Karten zaehlten als
+            // uebernommen (10./11.12.2026: Ausgabe == Budget, Datei endete auf
+            // "- **2026-"). Nur die Klasse in die Zeile, keine Texte.
+            const verdict = assessKnowledgeResult({
+              currentBody,
+              updatedBody: updated,
+              stopReason: integration.stopReason,
+              outputTokens: integration.usage?.outputTokens,
+              maxTokens: integrationBudget,
+              mode: "integrate",
+            });
+            if (!verdict.ok) {
+              host.logger.warn(`memory-lancedb-namespaced: knowledge_update verworfen (reason=${verdict.reason}) — Antwort ${updated.trim().length} Zeichen, Bestand ${currentBody.trim().length}; KNOWLEDGE.md bleibt unveraendert`);
+              return { content: [{ type: "text", text: `knowledge_update: result discarded (reason=${verdict.reason}); KNOWLEDGE.md untouched, memories stay pending.` }] };
             }
+
+            // Nur was im neuen Koerper steht, zaehlt als uebernommen.
+            const { verified, missing } = verifyIntegratedMemories(updated, pendingTexts);
+            const noteOnly = pendingTexts.length === 0;
+            if (!noteOnly && verified.length === 0) {
+              const { dropped } = markKnowledgePendingVerifyFailures(toolCtx.workspaceDir, missing.map(m => m.pendingKey).filter(Boolean));
+              host.logger.warn(`memory-lancedb-namespaced: knowledge_update verworfen (reason=memories-not-in-result) — ${missing.length} Erinnerungen nicht im Ergebnis, ${dropped.length} nach wiederholten Fehlversuchen aus der Warteschlange genommen; KNOWLEDGE.md bleibt unveraendert`);
+              return { content: [{ type: "text", text: `knowledge_update: no memory found in the result (${missing.length} kept pending); KNOWLEDGE.md untouched.` }] };
+            }
+            const sourceMemoryIds = verified.map(m => m.id);
+            const mergedSources = [...new Set([...oldSourceIds, ...sourceMemoryIds])];
 
             let finalBody = updated;
 
             // Compaction if >200 lines
             if (finalBody.split("\n").length > 200) {
-              const compacted = await callLlm([
+              const compactionBudget = resolveKnowledgeUpdateMaxTokens(finalBody, { floor: 4000 });
+              const compaction = await callLlmChecked([
                 {
                   role: "user",
                   content: `The following KNOWLEDGE.md body has grown too large (>200 lines). Consolidate it thematically — do NOT simply truncate.\n\nRules:\n1. Keep ALL unique facts and decisions — lose no information.\n2. Group thematically related entries under a shared point.\n3. Structure: Domain → Category → consolidated fact (Context-Tree style).\n4. If multiple entries describe the same concept from different angles, write one entry covering all aspects.\n5. Keep the date of the oldest merged entry.\n6. Target: max 150 lines, achieved only through real consolidation.\n7. Return ONLY the updated Markdown body, NO YAML frontmatter, NO code block wrapper.\n\n${finalBody}`,
@@ -1107,19 +1149,30 @@ export function createMemoryTools(ctx) {
                 // one value per thinking mode and answer HTTP 400 for anything else.
                 // Die Verdichtung soll kuerzen, braucht aber Luft fuer den
                 // Zwischenstand; das Ziel von 150 Zeilen deckelt das Ergebnis.
-                (() => {
-                  const maxTokens = resolveKnowledgeUpdateMaxTokens(finalBody, { floor: 4000 });
-                  return { maxTokens, timeoutMs: resolveKnowledgeUpdateTimeoutMs(maxTokens) };
-                })(),
+                { maxTokens: compactionBudget, timeoutMs: resolveKnowledgeUpdateTimeoutMs(compactionBudget) },
                 { agentId },
               ));
 
+              const compacted = compaction?.text;
               const compactedLines = compacted?.split("\n").length ?? Infinity;
-              if (compacted && compactedLines <= 150) {
+              // A compaction cut off by the token limit also has few lines.
+              const compactionVerdict = compacted
+                ? assessKnowledgeResult({
+                  currentBody: finalBody,
+                  updatedBody: compacted,
+                  stopReason: compaction.stopReason,
+                  outputTokens: compaction.usage?.outputTokens,
+                  maxTokens: compactionBudget,
+                  mode: "compact",
+                })
+                : { ok: false, reason: "empty" };
+              if (compacted && compactionVerdict.ok && compactedLines <= 150) {
                 finalBody = compacted;
                 host.logger.info(`memory-lancedb-namespaced: KNOWLEDGE.md compacted to ${compactedLines} lines`);
               } else {
-                host.logger.warn(`memory-lancedb-namespaced: KNOWLEDGE.md compaction skipped: result (${compactedLines} lines) not ≤150`);
+                host.logger.warn(compactionVerdict.ok
+                  ? `memory-lancedb-namespaced: KNOWLEDGE.md compaction skipped: result (${compactedLines} lines) not ≤150`
+                  : `memory-lancedb-namespaced: KNOWLEDGE.md compaction skipped (reason=${compactionVerdict.reason})`);
               }
             }
 
@@ -1132,16 +1185,27 @@ export function createMemoryTools(ctx) {
 
             // Pending cleanup: under the KNOWLEDGE lock, briefly re-lock pending,
             // re-read current state, and subtract only successfully integrated keys.
-            removeKnowledgePending(toolCtx.workspaceDir, pendingTexts.map(m => m.pendingKey).filter(Boolean));
+            removeKnowledgePending(toolCtx.workspaceDir, verified.map(m => m.pendingKey).filter(Boolean));
 
             // Track promoted memories for dedupe (memoryId + contentHash)
-            for (const m of pendingTexts) {
-              recordKnowledgePromotion(toolCtx.workspaceDir, workspaceKey, agentId, m.id, computeContentHash(m));
+            for (const m of verified) {
+              recordKnowledgePromotion(toolCtx.workspaceDir, workspaceKey, agentId, m.id, computeContentHash(m), { at: runStartedAt });
+            }
+            // Cards the body does not show stay queued; after three misses they
+            // leave the queue unstamped so one undigestible card cannot cost
+            // tokens every night.
+            let droppedCount = 0;
+            if (missing.length > 0) {
+              droppedCount = markKnowledgePendingVerifyFailures(toolCtx.workspaceDir, missing.map(m => m.pendingKey).filter(Boolean)).dropped.length;
             }
 
             const lineCount = finalContent.split("\n").length;
-            host.logger.info(`memory-lancedb-namespaced: knowledge_update erfolgreich (agent=${agentId}, promoted=${pendingTexts.length})`);
-            return { content: [{ type: "text", text: `KNOWLEDGE.md updated (${pendingTexts.length} memories integrated, ${lineCount} lines total).` }] };
+            host.logger.info(`memory-lancedb-namespaced: knowledge_update erfolgreich (agent=${agentId}, promoted=${verified.length})`);
+            if (missing.length > 0) {
+              host.logger.warn(`memory-lancedb-namespaced: knowledge_update — ${missing.length} Erinnerungen nicht im Koerper gefunden (agent=${agentId}), ${droppedCount} nach wiederholten Fehlversuchen entfernt`);
+            }
+            const missingNote = missing.length > 0 ? `, ${missing.length} not found in body (kept pending)` : "";
+            return { content: [{ type: "text", text: `KNOWLEDGE.md updated (${verified.length} memories integrated${missingNote}, ${lineCount} lines total).` }] };
           } catch (err) {
             // Die Ursache stand bisher nur im strukturierten Teil, der nicht
             // serialisiert wird — im Log blieb eine Meldung ohne Aussage, und

@@ -55,6 +55,7 @@ function normalizeKnowledgePending(raw) {
         reason: item.reason || "schicht15-store-pending",
         category: item.category || "fact",
         importance: Number(item.importance ?? 0.5),
+        ...(Number(item.verifyFailures) > 0 ? { verifyFailures: Math.floor(Number(item.verifyFailures)) } : {}),
       });
     }
   }
@@ -197,6 +198,38 @@ function removeKnowledgePending(workspaceDir, removeKeys, removeLegacyIds = []) 
   finally { releaseKnowledgePendingLock(pendingLock); }
 }
 
+/**
+ * Count a miss for queue entries whose memory the updated body did not show.
+ * Entries reaching `maxFailures` leave the queue (not promoted).
+ *
+ * @param {string} workspaceDir
+ * @param {string[]} keys Pending keys that were not found in the body.
+ * @param {number} [maxFailures]
+ * @returns {{dropped: string[]}}
+ */
+function markKnowledgePendingVerifyFailures(workspaceDir, keys, maxFailures = 3) {
+  const dropped = [];
+  let pendingLock = null;
+  try {
+    const wanted = new Set(keys || []);
+    if (wanted.size === 0) return { dropped };
+    pendingLock = acquireKnowledgePendingLock(workspaceDir);
+    const state = readKnowledgePendingUnlocked(workspaceDir);
+    const kept = [];
+    for (const item of state.pending) {
+      if (!wanted.has(item.key)) { kept.push(item); continue; }
+      const failures = (item.verifyFailures || 0) + 1;
+      if (failures >= maxFailures) { dropped.push(item.key); continue; }
+      kept.push({ ...item, verifyFailures: failures });
+    }
+    state.pending = kept;
+    state.lastUpdateAt = new Date().toISOString();
+    writeKnowledgePendingUnlocked(workspaceDir, state);
+  } catch (_e) { dbg(_e); }
+  finally { releaseKnowledgePendingLock(pendingLock); }
+  return { dropped };
+}
+
 // ============================================================================
 // Schicht 1.5 — KNOWLEDGE.md
 // ============================================================================
@@ -286,4 +319,4 @@ async function updateKnowledgeMd(workspaceDir, text, category, importance, llmCf
   writeFileAtomicSync(knowledgePath, finalContent);
 }
 
-export { appendCurationLog, KNOWLEDGE_LOCK_FILE, readKnowledgePending, readKnowledgePendingSnapshot, trackKnowledgePending, removeKnowledgePending };
+export { appendCurationLog, KNOWLEDGE_LOCK_FILE, readKnowledgePending, readKnowledgePendingSnapshot, trackKnowledgePending, removeKnowledgePending, markKnowledgePendingVerifyFailures };

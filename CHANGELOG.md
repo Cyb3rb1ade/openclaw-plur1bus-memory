@@ -7,6 +7,13 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+### Korrigiert
+
+- **Wissensübernahme (`knowledge_update`) schnitt die KNOWLEDGE.md ab.** Das Ausgabebudget rechnete mit drei Zeichen je Token und ohne die neuen Einträge; gemessen sind höchstens 1,9 Zeichen je Token. Die Ausgabe lief nächtlich ins Limit (Bernd am 10. und 11.12.: 3401 und 3402 Token bei Budget 3402), die neuen Einträge am Ende fehlten und die Datei endete mitten in einer Zeile (`- **2026-`). Jetzt rechnet das Budget mit zwei Zeichen je Token plus 15 % und zählt die neuen Einträge mit (Rand 1500 Token, Obergrenze weiter 16 000, Zeitgrenze bis 300 s). Passt der Bestand nicht mehr in ein Budget unter der Obergrenze (rund 25 000 Zeichen), wird nicht aufgerufen und die Meldung verlangt eine Verdichtung.
+- **Abgeschnittene Antworten werden nicht mehr geschrieben.** Der Grund des Aufrufs (`stopReason`) läuft jetzt durch Router, Direktweg und Ergebnis-Cache; „length“ verwirft die Antwort, ebenso Ausgabe auf dem Limit ohne Grund, eine unvollständige letzte Zeile und eine Antwort unter 85 % des Bestands (bisher 60 %). Der Ergebnis-Cache speichert Antworten mit „length“ nicht mehr. Dasselbe gilt für die Verdichtung über 200 Zeilen: eine gekappte Antwort mit wenigen Zeilen ersetzte bisher den Bestand. Eine unvollständige letzte Zeile aus einem früheren Lauf wird vor dem Senden entfernt.
+- **Eine Erinnerung zählt nur noch als übernommen, wenn sie im neuen Text steht.** Je Karte werden markante Zahlen, Daten und Wörter im Ergebnis gesucht (mindestens die Hälfte). Gefundene Karten verlassen die Warteschlange und werden gezählt; nicht gefundene bleiben und werden nach drei Fehlversuchen ohne Zählung entfernt. Findet sich keine Karte, wird nichts geschrieben. Bisher als übernommen gezählte Karten, die nie im Text standen, werden nicht automatisch zurückgesetzt.
+- **Tageslimit (`schicht15.maxPromotionsPerRun`) galt faktisch je 48 Stunden.** Die Zählung nutzte einen gleitenden 24-Stunden-Zeitraum, der nächtliche Lauf prüft sofort beim Start, die Stempel entstanden aber erst nach dem LLM-Aufruf (rund 40 s später) und fielen in der Folgenacht noch in den Zeitraum (Bernhardine: „24/24“, Warteschlange 96). Die Stempel tragen jetzt den Laufbeginn, und der Standardzeitraum hat 15 Minuten Toleranz. Ein zweiter Lauf am selben Tag bleibt begrenzt.
+
 ## [7.26.2] — 2026-12-10
 
 ### Hinzugefügt
