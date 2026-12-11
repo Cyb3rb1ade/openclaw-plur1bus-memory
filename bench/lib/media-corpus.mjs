@@ -343,7 +343,7 @@ export async function resolveCollections(manifest, { fetch: fetchImpl, userAgent
       let cont = "";
       for (let pages = 0; eligible.length < col.count && pages < 60; pages++) {
         const prefix = col.startPrefix ? `&gcmstartsortkeyprefix=${encodeURIComponent(col.startPrefix)}` : "";
-        const url = `https://commons.wikimedia.org/w/api.php?action=query&format=json&maxlag=5&generator=categorymembers&gcmtitle=${encodeURIComponent(col.category)}&gcmtype=file&gcmlimit=50${prefix}&prop=imageinfo&iiprop=url|mime|extmetadata${cont}`;
+        const url = `https://commons.wikimedia.org/w/api.php?action=query&format=json&maxlag=5&generator=categorymembers&gcmtitle=${encodeURIComponent(col.category)}&gcmtype=file&gcmlimit=50${prefix}&prop=imageinfo&iiprop=url|mime|extmetadata&iiurlwidth=1024${cont}`;
         const page = await get(url);
         const found = page?.query?.pages;
         if (!found) break;
@@ -383,7 +383,7 @@ export async function resolveCollections(manifest, { fetch: fetchImpl, userAgent
         const id = `${col.id}-${String(file.pageid)}`;
         items.push({
           id, modality: col.modality, group: col.group ?? "general", license: normalizeLicense(license),
-          author: stripHtml(meta.Artist?.value) || null, source: { kind: "url", url: info.url, pageUrl: `https://commons.wikimedia.org/wiki/${encodeURIComponent(file.title)}`, collection: col.id },
+          author: stripHtml(meta.Artist?.value) || null, source: { kind: "url", url: (col.modality === "image" && info.thumburl) || info.url, pageUrl: `https://commons.wikimedia.org/wiki/${encodeURIComponent(file.title)}`, collection: col.id },
           sha256: null, ...(distractorCols.has(col.id) ? { distractor: true, goldState: "distractor" }
             : queries.length ? { gold: { queries, ...(description ? { description } : {}), ...(col.properNames ? { properNames: col.properNames } : {}) }, ...(lang ? { goldLang: { lang: lang.lang, detected: lang.detected } } : {}) }
               : { distractor: true, goldState: "needs-curation", goldStateReason: foreign ? "language" : dupe ? "duplicate-query" : description && !foreign && !natural ? "unnatural-query" : "no-description", ...(foreign ? { goldLang: { lang: lang.lang, detected: lang.detected } } : {}) }),
@@ -453,7 +453,7 @@ export async function downloadCorpus(items, { dataDir, fetch: fetchImpl, concurr
     let res;
     for (let attempt = 0; ; attempt++) {
       res = await fetchImpl(item.source.url, { headers: { "user-agent": userAgent } });
-      if ((res.status === 429 || res.status === 503) && attempt < retries) { await sleep(Math.min(120000, Math.max(5000 * 2 ** attempt, 1000 * Number(res.headers?.get?.("retry-after") ?? 0)))); continue; }
+      if ((res.status === 429 || res.status === 503) && attempt < retries) { await sleep(Math.min(900000, Math.max(5000 * 2 ** attempt, 1000 * Number(res.headers?.get?.("retry-after") ?? 0)))); continue; }
       break;
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);

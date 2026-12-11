@@ -194,6 +194,16 @@ describe("Korpus", () => {
     assert.equal(items[1].goldStateReason, "unnatural-query");
     assert.ok(corpus.validateManifest({ version: 1, language: "de", collections: [{ ...m.collections[0], queryRequires: [1] }] }).some((x) => x.includes("queryRequires")));
   });
+  test("Aufloesen: Bilder nutzen die 1024-px-Vorschau, Audio die Originaldatei", async () => {
+    const urls = [];
+    const f = async (u) => { urls.push(u); return { ok: true, json: async () => ({ query: { pages: {
+      1: { pageid: 1, title: "File:A.jpg", imageinfo: [{ url: "https://upload.wikimedia.org/orig.jpg", thumburl: "https://upload.wikimedia.org/thumb/1024px-A.jpg", mime: "image/jpeg", extmetadata: { LicenseShortName: { value: "CC BY-SA 4.0" } } }] },
+    } } }) }; };
+    const m = { collections: [{ id: "c", kind: "commons-category", category: "Category:X", modality: "image", count: 1, license: "per-file" }] };
+    const { items } = await corpus.resolveCollections(m, { fetch: f });
+    assert.ok(urls.some((u) => u.includes("iiurlwidth=1024")));
+    assert.equal(items[0].source.url, "https://upload.wikimedia.org/thumb/1024px-A.jpg");
+  });
   test("Aufloesen: doppelte FLEURS-Saetze, Mime, Wortbausteine, Startpraefix, bekannte Einzeleintraege, strenge Sprache", async () => {
     const urls = [];
     const sleeps = [];
