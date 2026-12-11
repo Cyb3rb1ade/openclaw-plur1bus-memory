@@ -130,3 +130,25 @@ describe("T-B17: nothing writes by itself", () => {
     assert.equal(writes[0].afterWrite.mode, "restart");
   });
 });
+
+describe("T-B17: only a user action reaches the writer (source)", () => {
+  it("the mutator is called only by the confirmed chat command and the dashboard action", async () => {
+    const { readdirSync, readFileSync: read } = await import("node:fs");
+    const callers = [];
+    const walk = (dir) => {
+      for (const entry of readdirSync(new URL(`../${dir}`, import.meta.url), { withFileTypes: true })) {
+        const rel = `${dir}/${entry.name}`;
+        if (entry.isDirectory()) walk(rel);
+        else if (entry.name.endsWith(".js") && /skillDefaultMutator\(/.test(read(new URL(`../${rel}`, import.meta.url), "utf8"))) callers.push(rel);
+      }
+    };
+    for (const dir of ["engine", "lib", "adapter"]) walk(dir);
+    assert.deepEqual(callers.sort(), ["adapter/openclaw/register-commands.js", "engine/commands/plur1bus-command.js"]);
+  });
+  it("the miner and the selftest never import the writer", async () => {
+    const { readFileSync: read } = await import("node:fs");
+    for (const file of ["lib/jobs/skill-miner.js", "lib/selftest/run-selftest.js"]) {
+      assert.equal(/createSkillDefaultMutator/.test(read(new URL(`../${file}`, import.meta.url), "utf8")), false, file);
+    }
+  });
+});
