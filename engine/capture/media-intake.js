@@ -20,7 +20,7 @@ import { lstat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { captureSourceFromProvenance } from "../../lib/categorize.js";
 import { normalizeMediaSpaceConfig } from "../../lib/media/config.js";
-import { enqueueMediaJob, isMediaSeen, mediaJobId } from "../../lib/media/queue.js";
+import { enqueueMediaJob, isMediaJobDeleted, isMediaSeen, mediaJobId } from "../../lib/media/queue.js";
 import { normalizeMemorySessionKey } from "../../lib/query-echo.js";
 import { chatContextFromSessionKey } from "../../lib/recall-context.js";
 import { safeDebug, safeWarn } from "../../lib/safe-logging.js";
@@ -289,6 +289,8 @@ export async function runMediaIntake({
       if (media.capture.sinceMs !== null && timestamp < media.capture.sinceMs) { count(id, "skippedBeforeSince"); continue; }
       if (chat.kind === "direct" && !provedUserPrincipal) { count(id, "skippedNoProvedUser"); continue; }
 
+      // A medium that was deleted for good is never offered to the queue again, also not after its seen marker was pruned.
+      if (isMediaJobDeleted(baseDbPath, agentId, id)) { count(id, "skippedDeleted"); continue; }
       if (!shadow && isMediaSeen(baseDbPath, agentId, id)) { bump(counters, "duplicate"); continue; }
       let ref = null;
       let size = item.sizeBytes;

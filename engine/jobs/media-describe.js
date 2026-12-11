@@ -273,7 +273,7 @@ export async function runDescribePass({ agentId, baseDbPath, space, runtime, con
   writeAtomic(window.path, { stamps: [...window.stamps, current] });
   const mime = /\.png$/i.test(row.blobPath) ? "image/png" : "image/jpeg";
   const result = await runtime.requestJson("imageDescription", {
-    need: "vision", path: "/v1/chat/completions", cls: "background", signal, timeoutMs: DESCRIBE_TIMEOUT_MS, maxBytes: DESCRIBE_MAX_RESPONSE_BYTES,
+    need: "vision", path: "/v1/chat/completions", cls: "background", signal, failureKey: `describe:${todo.rowId}`, timeoutMs: DESCRIBE_TIMEOUT_MS, maxBytes: DESCRIBE_MAX_RESPONSE_BYTES,
     body: ({ model }) => describeRequestBody({ model, bytes, mime }),
     validate: (response) => readDescription(response) !== "",
   });

@@ -6,7 +6,7 @@ import { mediaEmbeddingIdentity, MEDIA_VECTOR_DIM } from "../engine/store/media-
 import { createMediaSpace } from "../lib/media/space.js";
 import { createMediaLifecycle, scanFilesForNeedles, mediaArchiveDir } from "../lib/media/delete.js";
 import { createSnapshot, restoreSnapshot, compareStoreWithSnapshot, findSnapshotsHoldingMedia, MEDIA_SNAPSHOT_NAMES } from "../lib/snapshot/store-snapshot.js";
-import { isMediaRowDeleted, markMediaRowDeleted, pruneMediaSeen } from "../lib/media/queue.js";
+import { isMediaJobDeleted, isMediaRowDeleted, markMediaRowDeleted, mediaJobId, pruneMediaSeen } from "../lib/media/queue.js";
 import { createMemoryWrite } from "../engine/memory-ops/write.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
@@ -152,6 +152,30 @@ describe("media hard delete (spec v2 12.1)", () => {
     assert.equal(out.results[0].state, "error");
     closed = false;
     assert.ok(await env.space.store.getRow(AGENT, a.id));
+  });
+
+  it("a hard delete also leaves the job-id tombstone intake checks (the index is found from the row id)", async () => {
+    const env = setup();
+    const a = await put(env, 1, {}, Buffer.from("x1"));
+    const b = await env.space.writeMedium(AGENT, { blob: { bytes: Buffer.from("x2"), ext: "jpg" }, row: input(1, { index: 3, mediaSha256: sha(21) }) });
+    const out = await env.life.deleteMedia({ agentId: AGENT, ids: [a.id, b.id], archiveDir: env.archiveDir, workspaceDir: env.workspaceDir });
+    assert.equal(out.ok, true);
+    assert.equal(isMediaJobDeleted(env.base, AGENT, mediaJobId(AGENT, msgId(1), 0)), true);
+    assert.equal(isMediaJobDeleted(env.base, AGENT, mediaJobId(AGENT, msgId(1), 3)), true);
+    assert.equal(isMediaJobDeleted(env.base, AGENT, mediaJobId(AGENT, msgId(1), 1)), false);
+  });
+
+  it("a rewrite that failed everywhere leaves nothing for the retry to delete later: runCleanup keeps the row", async () => {
+    let closed = false;
+    const env = setup({ spaceExtra: { writeGate: () => { if (closed) throw Object.assign(new Error("switching"), { code: "migration_switching" }); } } });
+    const a = await put(env, 1);
+    closed = true;
+    const out = await env.life.deleteMedia({ agentId: AGENT, ids: [a.id], archiveDir: env.archiveDir, workspaceDir: env.workspaceDir });
+    assert.equal(out.results[0].changed, false);
+    assert.equal(readdirSync(mediaArchiveDir(env.archiveDir, AGENT)).some((n) => n.startsWith("pending-verify-")), false, "the write-ahead record of an unchanged row is dropped");
+    closed = false;
+    await env.life.runCleanup({ agentId: AGENT, archiveDir: env.archiveDir, workspaceDir: env.workspaceDir });
+    assert.ok(await env.space.store.getRow(AGENT, a.id), "housekeeping never deletes a row it was not asked to");
   });
 
   it("linked forgetting removes every medium of the source message and nothing else; a non-message id deletes nothing", async () => {
@@ -392,7 +416,7 @@ describe("media hard delete over generations (design 4.4 and 4.5)", async () => 
    * Legacy store (rows 1 and 2), generation A (active, row 1 again and row 3), register: A active, legacy previous.
    * Row 2 stands only in the legacy store (stranded), row 1 in both, row 3 only in A.
    */
-  async function fixture({ extraTarget = false, secondRegister = true } = {}) {
+  async function fixture({ extraTarget = false, secondRegister = true, pinLegacyFirst = false } = {}) {
     const root = makeTempDir("media-delete-gen-");
     const base = join(root, "base");
     const archiveDir = join(root, "archive");
@@ -423,12 +447,17 @@ describe("media hard delete over generations (design 4.4 and 4.5)", async () => 
       rows.target = await writeIn(b, 1, { text: MARKER, derivedTextSource: "image-description" });
       await b.shutdown();
     }
+    let pre = null;
+    if (pinLegacyFirst) {
+      pre = openSpace(base, () => identityOfProfile(OLD));
+      await pre.store.getRow(AGENT, rows.both.id); // first access: the room is pinned now
+    }
     register(NEW, "generation-media-a", [retainedOf(OLD, LEGACY_MEDIA_GENERATION, "previous")]);
     const active = openSpace(base, () => null);
     rows.activeOnly = await writeIn(active, 3);
     await writeIn(active, 1, { text: MARKER, derivedTextSource: "image-description" });
     const life = createMediaLifecycle({ getSpace: async () => active, baseDbPath: base, lockWaitMs: 0 });
-    return { root, base, archiveDir, workspaceDir, active, life, rows, stateRoot };
+    return { root, base, archiveDir, workspaceDir, active, life, rows, stateRoot, pre };
   }
   const base_ = (env) => ({ agentId: AGENT, archiveDir: env.archiveDir, workspaceDir: env.workspaceDir });
   const inView = (env, role, id) => env.active.store.views({ includeTargets: true, includeLegacy: true }).find((v) => v.role === role).getRow(AGENT, id);
@@ -574,6 +603,49 @@ describe("media hard delete over generations (design 4.4 and 4.5)", async () => 
     assert.ok(await inView(env, "previous", env.rows.stranded.id), "the kept generation's row is untouched");
   });
 
+  it("purgeExpired selects from the register's active view, not from the pinned root: after the register moved (before a restart) kept rows are still out", async () => {
+    const env = await fixture();
+    const past = Date.now() - 10_000;
+    const kept = env.active.store.views().find((v) => v.role === "previous");
+    await kept.withWriteDb(AGENT, async (db) => {
+      await db.init();
+      await db.table.update({ where: `id = '${env.rows.stranded.id}'`, values: { expiresAt: past } });
+    });
+    await kept.reopenReaders();
+    // The register switches back: the legacy room is active again, generation A is the kept one. The space still has A pinned.
+    const { readRegister } = await import("../lib/media/generation-register.js");
+    const current = readRegister({ baseDbPath: env.base });
+    writeRegister({ baseDbPath: env.base, expectedEpoch: current.epoch, active: entryOf(OLD, LEGACY_MEDIA_GENERATION), retained: [retainedOf(NEW, "generation-media-a", "rolledBack")] });
+    const out = await env.life.purgeExpired(base_(env));
+    assert.deepEqual(out.results.map((r) => r.id), [env.rows.stranded.id], "the legacy room is active now: its expired row is selected");
+    // And the other way round: a row that is expired only in the kept generation is not selected.
+    const env2 = await fixture();
+    const view = env2.active.store.views().find((v) => v.role === "active");
+    await view.withWriteDb(AGENT, async (db) => {
+      await db.init();
+      await db.table.update({ where: `id = '${env2.rows.activeOnly.id}'`, values: { expiresAt: past } });
+    });
+    await view.reopenReaders();
+    const reg = readRegister({ baseDbPath: env2.base });
+    writeRegister({ baseDbPath: env2.base, expectedEpoch: reg.epoch, active: entryOf(OLD, LEGACY_MEDIA_GENERATION), retained: [retainedOf(NEW, "generation-media-a", "rolledBack")] });
+    const none = await env2.life.purgeExpired(base_(env2));
+    assert.equal(none.selected, 0, "the expired row stands in the kept generation only");
+    assert.ok(await view.getRow(AGENT, env2.rows.activeOnly.id));
+  });
+
+  it("a retained generation that exists but cannot be resolved stops the delete and the orphan collection (fail closed)", async () => {
+    const env = await fixture();
+    const { rmSync } = await import("node:fs");
+    // Break the manifest of generation A (the active one): its directory is there, the layout check fails.
+    const manifest = join(env.stateRoot, "generations", "generation-media-a", "generation.json");
+    writeFileSync(manifest, "{broken");
+    await assert.rejects(env.life.deleteMedia({ ...base_(env), ids: [env.rows.stranded.id] }));
+    const orphans = await env.life.collectOrphanBlobs({ agentId: AGENT, workspaceDir: env.workspaceDir, graceMs: 0 }).catch((error) => ({ ok: false, error }));
+    assert.equal(orphans.ok, false);
+    assert.ok(existsSync(blobFile(env, env.rows.stranded)));
+    rmSync(join(env.stateRoot, "generations", "generation-media-a"), { recursive: true });
+  });
+
   it("deleteBySourceMessage reaches the media of a source message in every view", async () => {
     const env = await fixture();
     const out = await env.life.deleteBySourceMessage({ agentId: AGENT, sourceMessageId: msgId(2), archiveDir: env.archiveDir, workspaceDir: env.workspaceDir });
@@ -618,6 +690,33 @@ describe("media hard delete over generations (design 4.4 and 4.5)", async () => 
     assert.ok(await inView(env, "previous", env.rows.both.id));
   });
 
+  it("findSnapshotsHoldingMedia lists a snapshot that holds a real generation table (layout from createQuarantinedGeneration)", async () => {
+    const env = await fixture();
+    const stateDir = join(env.root, "state");
+    mkdirSync(stateDir, { recursive: true });
+    await env.active.shutdown();
+    const snap = await createSnapshot({ stateDir, baseDbPath: env.base });
+    const holders = await findSnapshotsHoldingMedia({ stateDir, agentId: AGENT, blobPaths: [env.rows.both.blobPath] });
+    assert.equal(holders.length, 1);
+    assert.equal(holders[0].id, snap.id);
+    assert.deepEqual(holders[0].holds, ["blob", "table"]);
+    const generationOnly = await createSnapshot({ stateDir, baseDbPath: env.base, excludeStoreNames: ["_media"], label: "gen-only" });
+    const only = (await findSnapshotsHoldingMedia({ stateDir, agentId: AGENT })).find((h) => h.id === generationOnly.id);
+    assert.deepEqual(only?.holds, ["table"], "the generation tables alone are found without the legacy store");
+  });
+
+  it("removeLegacyTables is refused while this process still reads the legacy tables (the register moved, no restart yet)", async () => {
+    const env = await fixture({ pinLegacyFirst: true });
+    const { readRegister } = await import("../lib/media/generation-register.js");
+    const current = readRegister({ baseDbPath: env.base });
+    writeRegister({ baseDbPath: env.base, expectedEpoch: current.epoch, active: entryOf(NEW, "generation-media-a"), retained: [{ ...retainedOf(OLD, LEGACY_MEDIA_GENERATION, "previous"), discarding: true }] });
+    assert.equal(env.pre.store.tablesRoot(AGENT), join(env.base, "_media"), "the early space still has the legacy room pinned");
+    const life = createMediaLifecycle({ getSpace: async () => env.pre, baseDbPath: env.base, lockWaitMs: 0 });
+    const out = await life.removeLegacyTables({ agentId: AGENT, workspaceDir: env.workspaceDir });
+    assert.deepEqual([out.ok, out.code], [false, "restart_required"]);
+    assert.ok(existsSync(join(env.base, "_media", AGENT, "memories.lance")));
+  });
+
   it("removeLegacyTables removes only memories.lance and _embedding_identity.lance, never blobs or foreign files; refused while the legacy room is kept", async () => {
     const env = await fixture();
     const agentDir = join(env.base, "_media", AGENT);
@@ -628,6 +727,8 @@ describe("media hard delete over generations (design 4.4 and 4.5)", async () => 
     const { readRegister } = await import("../lib/media/generation-register.js");
     const current = readRegister({ baseDbPath: env.base });
     writeRegister({ baseDbPath: env.base, expectedEpoch: current.epoch, active: entryOf(NEW, "generation-media-a"), retained: [{ ...retainedOf(OLD, LEGACY_MEDIA_GENERATION, "previous"), discarding: true }] });
+    const { readRegister: rr } = await import("../lib/media/generation-register.js");
+    assert.equal(rr({ baseDbPath: env.base }).retained[0].discarding, true);
     const out = await env.life.removeLegacyTables({ agentId: AGENT, workspaceDir: env.workspaceDir, reason: "test" });
     assert.deepEqual([out.ok, out.removed.sort()], [true, ["_embedding_identity.lance", "memories.lance"]]);
     assert.equal(existsSync(join(agentDir, "memories.lance")), false);

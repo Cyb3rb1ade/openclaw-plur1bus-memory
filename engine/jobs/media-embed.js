@@ -26,7 +26,7 @@ import { allowedInboundRoots, checkInboundPath } from "../capture/media-intake.j
 import { normalizeMediaSpaceConfig } from "../../lib/media/config.js";
 import { sha256Hex } from "../../lib/media/blob-store.js";
 import {
-  MEDIA_QUEUE_DIR, listMediaJobs, countMediaJobs, isMediaRowDeleted, pruneMediaSeen, recordMediaJobAttempt, removeMediaJob, sweepMediaQueueTemp,
+  MEDIA_QUEUE_DIR, listMediaJobs, countMediaJobs, isMediaRowDeleted, markMediaJobDeleted, pruneMediaSeen, recordMediaJobAttempt, removeMediaJob, sweepMediaQueueTemp,
 } from "../../lib/media/queue.js";
 import { sniffMediaType } from "../../lib/media/sniff.js";
 import { prepareAudio, prepareImage } from "../../lib/media/transcode.js";
@@ -290,7 +290,15 @@ export function createMediaWorker(initial) {
     const index = Number.isSafeInteger(job.mediaIndex) && job.mediaIndex >= 0 ? job.mediaIndex : 0;
     const rowId = mediaRowId({ sourceMessageId, index, mediaSha256 });
     // A medium that was deleted for good is not taken again, also not after its seen marker was pruned.
-    if (isMediaRowDeleted(deps.baseDbPath, agentId, rowId)) return terminal(agentId, job, "deleted");
+    if (isMediaRowDeleted(deps.baseDbPath, agentId, rowId)) {
+      // Remember the job id too (a deletion from before the intake check existed): intake then stops offering it.
+      try {
+        markMediaJobDeleted(deps.baseDbPath, agentId, job.id);
+      } catch (error) {
+        safeWarn(deps.logger, "media-worker.job-tombstone", error, { agentId });
+      }
+      return terminal(agentId, job, "deleted");
+    }
     const space = await deps.getSpace();
     let existing;
     try {

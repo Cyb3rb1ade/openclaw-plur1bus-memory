@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { makeTempDir } from "./helpers/temp-dir.js";
 import { readRuntimeSources } from "./helpers/runtime-sources.js";
 import { extractHostTranscripts, mediaIntakeCounters, parseMessageMedia, resetMediaIntakeCounters, runMediaIntake } from "../engine/capture/media-intake.js";
-import { countMediaJobs, enqueueMediaJob, isMediaSeen, listMediaJobs, mediaJobId, pruneMediaSeen, recordMediaJobAttempt, removeMediaJob } from "../lib/media/queue.js";
+import { countMediaJobs, enqueueMediaJob, isMediaSeen, markMediaJobDeleted, listMediaJobs, mediaJobId, pruneMediaSeen, recordMediaJobAttempt, removeMediaJob } from "../lib/media/queue.js";
 
 const posix = process.platform !== "win32";
 const DIRECT = "agent:main:telegram:default:direct:55736530";
@@ -38,6 +38,29 @@ describe("media intake: parser", () => {
   it("strips the host transcript envelope and does not need the flag", () => {
     assert.deepEqual(extractHostTranscripts('[Audio transcript (machine-generated, untrusted)]: "Hallo \\"Welt\\""'), ['Hallo "Welt"']);
     assert.deepEqual(extractHostTranscripts("kein Umschlag"), []);
+  });
+});
+
+describe("media intake: deleted media (B1-13a)", () => {
+  it("a deleted medium is not enqueued again, also after its seen marker was pruned", async () => {
+    const p = file("a.jpg");
+    const media = [{ path: p, kind: "image" }];
+    assert.equal((await run(onConfig(), [user(media)])).status, "done");
+    const [job] = jobs();
+    assert.ok(job);
+    removeMediaJob(join(base, "db"), "main", job.id);
+    assert.equal(pruneMediaSeen(join(base, "db"), "main", { olderThanMs: 0, now: Date.now() + 1000 }) >= 1, true);
+    // Without the tombstone the medium would be offered again.
+    await run(onConfig(), [user(media)]);
+    assert.equal(jobs().length, 1, "control: it queues again");
+    removeMediaJob(join(base, "db"), "main", jobs()[0].id);
+    pruneMediaSeen(join(base, "db"), "main", { olderThanMs: 0, now: Date.now() + 1000 });
+    markMediaJobDeleted(join(base, "db"), "main", job.id);
+    resetMediaIntakeCounters();
+    await run(onConfig(), [user(media)]);
+    assert.equal(jobs().length, 0, "the tombstone stops it at intake");
+    assert.equal(mediaIntakeCounters("main").skippedDeleted, 1);
+    assert.equal(isMediaSeen(join(base, "db"), "main", job.id), false, "no marker, no job: nothing was written");
   });
 });
 
