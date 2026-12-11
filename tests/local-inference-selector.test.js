@@ -289,3 +289,30 @@ test("a request without a key counts every time (unchanged), and a success forge
   selector.recordRequest("a", { ok: false, code: "http-500", key: "job-1" });
   assert.equal(selector.get("a").failures, 1, "after a success the same key counts again, from zero");
 });
+
+const mediaCaps = (verified, modality = "image") => caps({ mediaEmbeddings: { [modality]: { ok: true, dimensions: 4, verified } } });
+
+test("media: each space (fingerprint) has its own holder; a target profile without a canary is plannable and does not displace the source", () => {
+  const { selector } = setup([ext("src", { mediaIdentityId: FP, priority: 10 }), ext("dst", { mediaIdentityId: OTHER_FP, priority: 20 })]);
+  healthy(selector, "src", mediaCaps("canary"));
+  healthy(selector, "dst", mediaCaps("declared+probed"));
+  const pick = fp => selector.pick("mediaEmbedding", "auto", "mediaEmbeddings", { fingerprintId: fp, modality: "image" })?.id ?? null;
+  assert.equal(pick(FP), "src");
+  assert.equal(pick(OTHER_FP), "dst", "planning the target needs no stored canary");
+  assert.equal(pick(FP), "src", "the worker of the active profile keeps its endpoint while another profile is planned or copied");
+  assert.equal(pick(OTHER_FP), "dst");
+});
+
+test("media: within one space a change of holder still needs a passed canary", () => {
+  const { selector } = setup([ext("a", { mediaIdentityId: FP, priority: 10 }), ext("b", { mediaIdentityId: FP, priority: 20 })]);
+  healthy(selector, "a", mediaCaps("canary"));
+  healthy(selector, "b", mediaCaps("declared+probed"));
+  const pick = () => selector.pick("mediaEmbedding", "auto", "mediaEmbeddings", { fingerprintId: FP, modality: "image" })?.id ?? null;
+  assert.equal(pick(), "a");
+  selector.recordProbe("a", { ok: false, code: "transport" });
+  selector.recordProbe("a", { ok: false, code: "transport" });
+  selector.recordProbe("a", { ok: false, code: "transport" });
+  assert.equal(pick(), null, "b has no canary and may not take the space over from a");
+  selector.recordCaps("b", mediaCaps("canary"));
+  assert.equal(pick(), "b");
+});
