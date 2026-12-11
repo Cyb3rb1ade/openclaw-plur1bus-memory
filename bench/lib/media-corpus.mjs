@@ -100,6 +100,7 @@ export function validateManifest(manifest) {
     if (col?.startPrefix !== undefined && typeof col.startPrefix !== "string") problems.push(`${where}: startPrefix muss Text sein`);
     if (col?.goldLanguage !== undefined && col.goldLanguage !== "de") problems.push(`${where}: goldLanguage nur "de"`);
     if (col?.excludeTitles !== undefined && !(Array.isArray(col.excludeTitles) && col.excludeTitles.every((x) => typeof x === "string"))) problems.push(`${where}: excludeTitles ungueltig`);
+    if (col?.queryRequires !== undefined && !(Array.isArray(col.queryRequires) && col.queryRequires.every((x) => typeof x === "string" && x))) problems.push(`${where}: queryRequires ungueltig`);
     if (col?.mimes !== undefined && !(Array.isArray(col.mimes) && col.mimes.every((x) => typeof x === "string"))) problems.push(`${where}: mimes ungueltig`);
     if (col?.kind === "commons-category" && !["title-word", "description"].includes(col.goldFrom)) problems.push(`${where}: goldFrom title-word oder description`);
   }
@@ -240,12 +241,13 @@ export function detectGoldLanguage(text) {
  * @returns {{total: number, language: number, noDescription: number, byLanguage: Record<string, number>, unknownLanguage: number}}
  */
 export function countNeedsCuration(items) {
-  const out = { total: 0, language: 0, noDescription: 0, duplicate: 0, byLanguage: {}, unknownLanguage: 0 };
+  const out = { total: 0, language: 0, noDescription: 0, duplicate: 0, unnatural: 0, byLanguage: {}, unknownLanguage: 0 };
   for (const i of items ?? []) {
     if (i?.goldLang?.lang === "unknown" && i.goldState !== "needs-curation") out.unknownLanguage++;
     if (i?.goldState !== "needs-curation") continue;
     out.total++;
     if (i.goldStateReason === "duplicate-query") out.duplicate++;
+    else if (i.goldStateReason === "unnatural-query") out.unnatural++;
     else if (i.goldStateReason === "language") { out.language++; const l = i.goldLang?.detected ?? "?"; out.byLanguage[l] = (out.byLanguage[l] ?? 0) + 1; }
     else out.noDescription++;
   }
@@ -366,11 +368,14 @@ export async function resolveCollections(manifest, { fetch: fetchImpl, userAgent
         const word = col.goldFrom === "title-word" ? wordFromTitle(file.title) : "";
         // Beschreibungen, die klar nicht deutsch sind, dienen nicht als Gold-Anfrage (Spec: Gold-Beschreibung auf Deutsch).
         // Geprueft wird der Text, der wirklich Anfrage wird (die ersten 200 Zeichen); mehrsprachige Beschreibungen beginnen oft englisch.
-        const queryText = description.slice(0, 200);
+        let natural = col.goldFrom === "description" && description ? naturalGoldQuery(description) : null;
+        // Anfrage muss das Thema der Sammlung nennen (Ortsbeschriftungen ohne Bezug zum Bildinhalt sind keine natuerliche Frage nach dem Bild)
+        if (natural && Array.isArray(col.queryRequires) && col.queryRequires.length && !col.queryRequires.some((t) => natural.toLowerCase().includes(String(t).toLowerCase()))) natural = null;
+        const queryText = natural ?? description.slice(0, 200);
         const lang = col.goldFrom === "description" && description ? detectGoldLanguage(queryText) : null;
         const strict = col.goldLanguage === "de";
         const foreign = lang?.lang === "other" || (strict && lang !== null && lang.lang !== "de");
-        let queries = col.goldFrom === "title-word" ? (word ? [word] : []) : (description && !foreign ? [queryText] : []);
+        let queries = col.goldFrom === "title-word" ? (word ? [word] : []) : (description && !foreign && natural ? [natural] : []);
         // dieselbe Anfrage fuer zwei Dateien (Bildserie, gleicher Sprecher-Satz) waere mehrdeutiges Gold: nur die erste behaelt sie
         const dupe = !distractorCols.has(col.id) && queries.length > 0 && usedQueries.has(queries[0].toLowerCase());
         if (dupe) queries = [];
@@ -381,12 +386,33 @@ export async function resolveCollections(manifest, { fetch: fetchImpl, userAgent
           author: stripHtml(meta.Artist?.value) || null, source: { kind: "url", url: info.url, pageUrl: `https://commons.wikimedia.org/wiki/${encodeURIComponent(file.title)}`, collection: col.id },
           sha256: null, ...(distractorCols.has(col.id) ? { distractor: true, goldState: "distractor" }
             : queries.length ? { gold: { queries, ...(description ? { description } : {}), ...(col.properNames ? { properNames: col.properNames } : {}) }, ...(lang ? { goldLang: { lang: lang.lang, detected: lang.detected } } : {}) }
-              : { distractor: true, goldState: "needs-curation", goldStateReason: foreign ? "language" : dupe ? "duplicate-query" : "no-description", ...(foreign ? { goldLang: { lang: lang.lang, detected: lang.detected } } : {}) }),
+              : { distractor: true, goldState: "needs-curation", goldStateReason: foreign ? "language" : dupe ? "duplicate-query" : description && !foreign && !natural ? "unnatural-query" : "no-description", ...(foreign ? { goldLang: { lang: lang.lang, detected: lang.detected } } : {}) }),
         });
       }
     }
   }
   return { items, skipped };
+}
+
+/**
+ * Macht aus einer Commons-Beschreibung eine kurze, natuerliche Gold-Anfrage oder verwirft sie (null): hoechstens ein Satz,
+ * 2 bis 16 Woerter, kein Datum/Koordinaten/Hashtag/Dateiname, nicht mitten im Satz abgeschnitten.
+ * @param {string} description
+ * @returns {string|null}
+ */
+export function naturalGoldQuery(description) {
+  let text = String(description ?? "").replace(/\s+/g, " ").trim();
+  if (text.length > 120) {
+    const m = text.match(/^(.{8,120}?[.!?])(\s|$)/);
+    if (!m) return null;
+    text = m[1];
+  }
+  text = text.replace(/[.!?]+$/, "").trim();
+  const words = text.split(" ").filter(Boolean);
+  if (words.length < 2 || words.length > 16 || text.length < 8) return null;
+  if (/^[\d+#\[(]/.test(text) || /GMP|provided description|https?:|#\w|\.(jpe?g|png|tiff?|svg)\b|\b(Bild|Foto|IMG)\s*\d|\d{1,2}\.\d{1,2}\.\d{2,4}|\d{4}-\d{2}-\d{2}/i.test(text)) return null;
+  if ((text.match(/\d/g) ?? []).length > 4) return null;
+  return text;
 }
 
 /**

@@ -176,6 +176,24 @@ describe("Korpus", () => {
     assert.equal(skipped.words, 1);
     assert.ok(urls.every((u) => new URL(u).protocol === "https:"));
   });
+  test("naturalGoldQuery: kurzer Satz bleibt, Ortsprotokoll, Datum, Hashtag und lange Absaetze fallen weg", () => {
+    assert.equal(corpus.naturalGoldQuery("Ein Stück Schwarzwälder Kirschtorte."), "Ein Stück Schwarzwälder Kirschtorte");
+    assert.equal(corpus.naturalGoldQuery("Ein Warnschild. Aufgenommen am Rand der Stadt, von der Seite her fotografiert und danach noch lange bearbeitet, bis es passte und fertig war, wirklich lang."), "Ein Warnschild");
+    for (const bad of ["19.04.1990 O-8010 Dresden", "Leider hatte es Hochnebel #fog", "Wald", "IMG 1234 Bild", "2024-12-03 Warnschild an Bahn",
+      "Die Abbildungen zeigen die Anteile der Schutzgebiete an der Gebietsflaeche auf Kreisebene und weitere Werte ohne Satzende am Ende davon und noch viel mehr Text hier"]) assert.equal(corpus.naturalGoldQuery(bad), null, bad);
+  });
+  test("Aufloesen: queryRequires macht unpassende Beschreibung zu needs-curation (unnatural-query)", async () => {
+    const f = async () => ({ ok: true, json: async () => ({ query: { pages: {
+      1: { pageid: 1, title: "File:A.jpg", imageinfo: [{ url: "https://upload.wikimedia.org/1", mime: "image/jpeg", extmetadata: { LicenseShortName: { value: "CC BY-SA 4.0" }, ImageDescription: { value: "Ein Stück Currywurst mit Pommes" } } }] },
+      2: { pageid: 2, title: "File:B.jpg", imageinfo: [{ url: "https://upload.wikimedia.org/2", mime: "image/jpeg", extmetadata: { LicenseShortName: { value: "CC BY-SA 4.0" }, ImageDescription: { value: "Zum See in Detern" } } }] },
+    } } }) });
+    const m = { collections: [{ id: "c", kind: "commons-category", category: "Category:X", modality: "image", goldFrom: "description", queryRequires: ["Currywurst"], count: 5, license: "per-file" }] };
+    const { items } = await corpus.resolveCollections(m, { fetch: f });
+    assert.deepEqual(items[0].gold.queries, ["Ein Stück Currywurst mit Pommes"]);
+    assert.equal(items[1].goldState, "needs-curation");
+    assert.equal(items[1].goldStateReason, "unnatural-query");
+    assert.ok(corpus.validateManifest({ version: 1, language: "de", collections: [{ ...m.collections[0], queryRequires: [1] }] }).some((x) => x.includes("queryRequires")));
+  });
   test("Aufloesen: doppelte FLEURS-Saetze, Mime, Wortbausteine, Startpraefix, bekannte Einzeleintraege, strenge Sprache", async () => {
     const urls = [];
     const sleeps = [];
@@ -747,7 +765,7 @@ describe("Gold-Sprache", () => {
     assert.equal(by["bilder-2"].goldLang.detected, "en");
     assert.equal(by["bilder-3"].goldStateReason, "no-description");
     assert.deepEqual(run.queriesFor(by["bilder-2"]), []);
-    assert.deepEqual(corpus.countNeedsCuration(items), { total: 2, language: 1, noDescription: 1, duplicate: 0, byLanguage: { en: 1 }, unknownLanguage: 0 });
+    assert.deepEqual(corpus.countNeedsCuration(items), { total: 2, language: 1, noDescription: 1, duplicate: 0, unnatural: 0, byLanguage: { en: 1 }, unknownLanguage: 0 });
   });
   test("geprueft wird der Text, der Anfrage wird: englischer Anfang, deutsche Uebersetzung dahinter", async () => {
     const long = `English: ${"View of the old church from the river and the city. ".repeat(4)} Deutsch: ${"Blick auf die alte Kirche und den Fluss in der Stadt mit der Brücke und dem Hafen und den Häusern. ".repeat(4)}`;

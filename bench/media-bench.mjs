@@ -172,7 +172,7 @@ export async function main(argv, io = {}) {
     if (m.noiseCorpus?.path && !existsSync(resolveBelow(dataDir, m.noiseCorpus.path))) log(`Luecke Rauschkorpus: ${m.noiseCorpus.path} fehlt im Datenverzeichnis (kein Leser, kein fetch-Schritt; die Datei muss erst entstehen)`);
     if (resolved) {
       const c = countNeedsCuration(resolved.items);
-      log(`Gold-Pflege (aufgeloeste Eintraege): needs-curation ${c.total}, davon nicht deutsch ${c.language} ${JSON.stringify(c.byLanguage)}, ohne Beschreibung ${c.noDescription}, doppelte Anfrage ${c.duplicate}; Sprache unklar (bleibt Gold, ungeprueft) ${c.unknownLanguage}`);
+      log(`Gold-Pflege (aufgeloeste Eintraege): needs-curation ${c.total}, davon nicht deutsch ${c.language} ${JSON.stringify(c.byLanguage)}, ohne Beschreibung ${c.noDescription}, doppelte Anfrage ${c.duplicate}, unnatuerliche Beschreibung ${c.unnatural}; Sprache unklar (bleibt Gold, ungeprueft) ${c.unknownLanguage}`);
     } else log("Gold-Pflege: noch nichts aufgeloest (fetch --yes-download), needs-curation unbekannt");
     return 0;
   }
@@ -193,7 +193,7 @@ export async function main(argv, io = {}) {
     log(`geladen ${res.downloaded}, vorhanden ${res.reused}, Fehler ${res.failed.length}; uebersprungene Dateien (Lizenz): ${JSON.stringify(skipped)}`);
     for (const f of res.failed) log(`  Fehler ${f.id}: ${f.error}`);
     const cur = countNeedsCuration(resolved);
-    log(`Gold-Pflege: needs-curation ${cur.total}, davon nicht deutsch ${cur.language} ${JSON.stringify(cur.byLanguage)}, ohne Beschreibung ${cur.noDescription}, doppelte Anfrage ${cur.duplicate}; Sprache unklar (bleibt Gold, ungeprueft) ${cur.unknownLanguage}; diese Eintraege dienen nicht als Gold-Anfrage.`);
+    log(`Gold-Pflege: needs-curation ${cur.total}, davon nicht deutsch ${cur.language} ${JSON.stringify(cur.byLanguage)}, ohne Beschreibung ${cur.noDescription}, doppelte Anfrage ${cur.duplicate}, unnatuerliche Beschreibung ${cur.unnatural}; Sprache unklar (bleibt Gold, ungeprueft) ${cur.unknownLanguage}; diese Eintraege dienen nicht als Gold-Anfrage.`);
     for (const line of manifestGaps(manifest, resolved).lines) log(line);
     return res.failed.length ? 1 : 0;
   }

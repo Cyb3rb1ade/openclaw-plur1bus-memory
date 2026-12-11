@@ -182,7 +182,17 @@
       "count": 80,
       "license": "per-file",
       "excludeTitles": [
-        "Bundesarchiv"
+        "Bundesarchiv",
+        "Luge",
+        "World Cup"
+      ],
+      "queryRequires": [
+        "schild",
+        "warn",
+        "achtung",
+        "verbot",
+        "hinweis",
+        "gefahr"
       ]
     },
     {
@@ -197,6 +207,11 @@
       "license": "per-file",
       "excludeTitles": [
         "Bundesarchiv"
+      ],
+      "queryRequires": [
+        "karte",
+        "bundesländer",
+        "landkarte"
       ]
     },
     {
@@ -215,6 +230,9 @@
       "excludeTitles": [
         "Studentinnen",
         "Bundesarchiv"
+      ],
+      "queryRequires": [
+        "bodensee"
       ]
     },
     {
@@ -226,7 +244,12 @@
       "goldFrom": "description",
       "goldLanguage": "de",
       "count": 30,
-      "license": "per-file"
+      "license": "per-file",
+      "queryRequires": [
+        "torte",
+        "kirsch",
+        "kuchen"
+      ]
     },
     {
       "id": "commons-currywurst",
@@ -242,6 +265,9 @@
         "Breschnew",
         "Honecker",
         "Schütze"
+      ],
+      "queryRequires": [
+        "currywurst"
       ]
     },
     {
@@ -259,6 +285,9 @@
       ],
       "excludeTitles": [
         "Körperwelten"
+      ],
+      "queryRequires": [
+        "fernsehturm"
       ]
     },
     {
@@ -277,6 +306,9 @@
       "excludeTitles": [
         "Marathon",
         "Bundesarchiv"
+      ],
+      "queryRequires": [
+        "brandenburger tor"
       ]
     },
     {
@@ -287,7 +319,12 @@
       "group": "general",
       "goldFrom": "description",
       "count": 120,
-      "license": "per-file"
+      "license": "per-file",
+      "excludeTitles": [
+        "Family",
+        "Miss ",
+        "Festival"
+      ]
     },
     {
       "id": "dx-dandelions",
@@ -297,7 +334,10 @@
       "group": "general",
       "goldFrom": "description",
       "count": 90,
-      "license": "per-file"
+      "license": "per-file",
+      "excludeTitles": [
+        "Girls"
+      ]
     },
     {
       "id": "dx-lingualibre-spa",
