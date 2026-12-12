@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import os
 import re
 import stat
@@ -18,7 +17,7 @@ from .generation import _reject_symlink_components as reject_redirected_path
 from .inject_markers import is_injected_context_text, looks_like_prompt_injection
 from .validation import resolve_inside
 from .knowledge_budget import (
-    assess_result, compaction_limits, drop_incomplete_tail, fit_batch, integrated, max_tokens, strip_fence, units,
+    assess_result, compaction_limits, drop_incomplete_tail, fit_batch, integrated, max_tokens, plan_batch, strip_fence, units,
 )
 from .knowledge_completion import complete_edit
 from .valid_time import is_entry_live
@@ -199,10 +198,10 @@ def prepare_knowledge_edit(path: Path, entries: list[dict[str, str]], *, previou
 
 
 def edit_knowledge(backend: Any, body: str, card: str, *, confirmed: list[str], cap: int, fallback_models=()) -> dict:
-    """Integrate exactly the selected card, with one conditional compaction on either side."""
+    """Compact at most once before integrating the single confirmed card."""
     if backend is None or not callable(getattr(backend, "complete_knowledge", None)):
         return {"ok": False, "reason": "llm-unavailable"}
-    _, trigger, target = compaction_limits(cap)
+    _, _, target = compaction_limits(cap)
     body = drop_incomplete_tail(body)
     line = "- " + card
     extra = units(line)
@@ -243,7 +242,7 @@ def edit_knowledge(backend: Any, body: str, card: str, *, confirmed: list[str], 
                     or len(cleaned.encode("utf-8")) > _MAX_BYTES or is_confidential(cleaned)
                     or looks_like_prompt_injection(cleaned) or is_injected_context_text(cleaned)):
                 return "invalid-markdown"
-            if not pre and not integrated(cleaned, card):
+            if not compact and not integrated(cleaned, card):
                 return "memories-not-in-result"
             if any(not integrated(cleaned, value) for value in confirmed):
                 return "lost-confirmed-memory"
@@ -255,22 +254,17 @@ def edit_knowledge(backend: Any, body: str, card: str, *, confirmed: list[str], 
             result["body"] = strip_fence(result["body"]).strip()
         return result
 
-    if not fit_batch(units(body), [extra], cap=cap):
-        if not body:
-            return {"ok": False, "reason": "over-budget"}
-        pre = run(body, compact=True, pre=True)
+    fitted, compact = plan_batch(units(body), [extra], cap=cap)
+    if compact:
+        # A gain of just over 2% is allowed only when no eligible card fits.
+        pre = run(body, compact=True, pre=fitted == 0)
         if not pre["ok"]:
             return pre
         body = pre["body"]
-        if not fit_batch(units(body), [extra], cap=cap):
-            return {"ok": False, "reason": "over-budget"}
-    result = run(body)
-    if result["ok"] and units(result["body"]) > trigger:
-        smaller = run(result["body"], compact=True)
-        if smaller["ok"]:
-            return smaller
-        logging.getLogger(__name__).warning("Knowledge compaction skipped (%s)", smaller["reason"])
-    return result
+        fitted = fit_batch(units(body), [extra], cap=cap)
+    if not fitted:
+        return {"ok": False, "reason": "over-budget"}
+    return run(body)
 
 
 def write_confirmed_knowledge(path: Path, entries: list[dict[str, str]], *, edit: dict | None = None) -> None:

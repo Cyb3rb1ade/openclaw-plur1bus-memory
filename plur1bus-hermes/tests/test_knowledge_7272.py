@@ -15,7 +15,7 @@ from plur1bus_hermes.llm_cache import LlmResultCache
 class BudgetTests(unittest.TestCase):
     def test_limits(self):
         for cap, capacity, trigger, target in [
-            (16000, 25217, 21434, 15130), (32000, 53043, 45086, 31826), (128000, 220000, 187000, 132000)
+            (16000, 25217, 21435, 15130), (32000, 53043, 45087, 31826), (128000, 220000, 187000, 132000)
         ]:
             self.assertEqual(budget.compaction_limits(cap), (capacity, trigger, target))
             self.assertEqual(budget.fit_batch(capacity - 530, [530, 1], cap=cap), 1)
@@ -156,11 +156,12 @@ class EditTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 2)
         self.assertEqual(self.cache.metrics["persistWrites"], 0)
 
-    def test_postpass_cannot_drop_card(self):
-        before = self.previous + "x" * 1400
+    def test_crossing_threshold_on_integration_keeps_card_without_another_call(self):
+        before = self.previous.ljust(3694, "x")
         integrated = before + "\n" + self.line
         self.answers.extend([FakeResponse(integrated), FakeResponse(self.previous)])
         self.assertEqual(self.edit(before, ["Infrastructure planning"])["body"], integrated)
+        self.assertEqual(len(self.calls), 1)
         self.assertEqual(self.cache.metrics["persistWrites"], 1)
 
     def test_cache_rechecks_existing_and_preserves_stop(self):

@@ -11,6 +11,7 @@ from .feature_models import display_model
 from .llm_cache import normalize_stop_reason
 
 DEFAULT_CAP = 32_000
+MIN_USEFUL_BATCH = 8
 _HEADROOM = 1_500
 # The upstream estimator budgets two UTF-16 code units per token plus 15%.
 _UNITS_PER_TOKEN = 2 / 1.15
@@ -52,9 +53,9 @@ def resolve_knowledge_budget(schicht15: Mapping | None, agent_id: str | None = N
 
 
 def compaction_limits(cap: int = DEFAULT_CAP) -> tuple[int, int, int]:
-    """Return body capacity, exclusive trigger and target in characters."""
+    """Return body capacity, inclusive trigger and target in characters."""
     capacity = max(0, math.floor((cap - _HEADROOM) * _UNITS_PER_TOKEN))
-    return capacity, math.floor(capacity * 0.85), round(capacity * 0.60)
+    return capacity, math.ceil(capacity * 0.85), round(capacity * 0.60)
 
 
 def fit_batch(body_chars: int, cards: Sequence[int], *, note_chars: int = 0, cap: int = DEFAULT_CAP) -> int:
@@ -65,6 +66,15 @@ def fit_batch(body_chars: int, cards: Sequence[int], *, note_chars: int = 0, cap
         if remaining < 0:
             return i
     return len(cards)
+
+
+def plan_batch(body_chars: int, cards: Sequence[int], *, note_chars: int = 0,
+               cap: int = DEFAULT_CAP) -> tuple[int, bool]:
+    """Size one initial batch. After pre-compaction refit once without another trigger."""
+    fitted = fit_batch(body_chars, cards, note_chars=note_chars, cap=cap)
+    minimum = min(MIN_USEFUL_BATCH, len(cards))
+    trigger = compaction_limits(cap)[1]
+    return fitted, body_chars > 0 and (body_chars >= trigger or fitted < minimum)
 
 
 def max_tokens(body: str, *, cap: int = DEFAULT_CAP, extra_chars: int = 0, floor: int = 3000) -> int:

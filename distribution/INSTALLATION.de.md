@@ -411,3 +411,9 @@ Ausgabelimit. Bei Zeitüberschreitung, fehlender Berechtigung, abgeschnittener
 oder zu stark gekürzter Antwort endet der Lauf. Unbekannte Modellnamen werden
 mit einer Warnung übersprungen. Jeder ausgewählte Anbieter kann den vollständigen
 zu bearbeitenden Text und die neuen Karten erhalten und Kosten verursachen.
+
+Ab 85 % der Ausgabekapazität oder bei zu wenig Platz für die freigegebene
+Karte verdichtet Hermes den bisherigen Inhalt vor der Übernahme. Danach prüft
+es den verfügbaren Platz erneut. Beide Schritte werden gemeinsam erst nach
+erfolgreicher Prüfung der bisherigen und der neuen Inhalte gespeichert.
+Die nachträgliche Verdichtung entfällt.

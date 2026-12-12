@@ -372,3 +372,9 @@ a warning. Timeouts, authorization failures, truncation and collapsed outputs
 end the attempt. Each additional provider receives the entire managed body
 and any new cards in the task, which can incur charges. Refusal logs contain
 model and stop codes and omit prompt and completion text.
+
+Hermes checks the file before integrating a card. At 85% of the output capacity,
+or when the approved card does not fit, the model compacts the existing body
+first. The new size is checked once. The integrated result is verified and
+saved without a second compaction. Hermes commits both steps together only
+after verifying the approved card and the existing sources.

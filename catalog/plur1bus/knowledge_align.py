@@ -16,7 +16,7 @@ from .domain import Plur1busDomain
 from .file_lock import open_existing
 from .generation import _reject_symlink_components
 from .knowledge import content_fingerprint, is_invalidated, knowledge_path, read_knowledge
-from .knowledge_budget import compaction_limits, drop_incomplete_tail, fit_batch, integrated, resolve_knowledge_budget, units
+from .knowledge_budget import compaction_limits, drop_incomplete_tail, integrated, plan_batch, resolve_knowledge_budget, units
 from .namespaces import resolve_namespace_routes
 from .runtime_lease import exclusive_generation_lease
 from .sensitivity import is_confidential
@@ -122,7 +122,7 @@ def align_knowledge(domain: Plur1busDomain, *, since: str = DEFAULT_SINCE, show_
         chars = units(body)
         # Native Hermes confirms one card at a time. Days are only an estimate
         # of the per-day allowance, never a scheduled or automatic promotion.
-        fits = all(fit_batch(chars, [size], cap=cap) for size in lengths)
+        fits = all(plan_batch(chars, [size], cap=cap) == (1, False) for size in lengths)
         days = math.ceil(len(selected) / limit) if fits and limit else None
         report = {
             "agent": agent, "dryRun": not apply, **counts, "requeued": 0, "bodyChars": chars,

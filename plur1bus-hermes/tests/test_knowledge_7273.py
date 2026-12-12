@@ -206,3 +206,33 @@ def test_no_silent_upgrade_when_final_route_unknown(run):
     invoke, calls, _ = run
     assert invoke(response("Sorry."), models=["not-registered"])["reason"] == "llm-unavailable"
     assert len(calls) == 1
+
+
+def test_useful_batch_and_inclusive_threshold():
+    plan = knowledge_budget.plan_batch
+    assert plan(45086, [5]) == (1, False)
+    assert plan(45087, [5]) == (1, True)
+    assert plan(215, [7000] * 10) == (7, True)
+    assert plan(215, [7000] * 7) == (7, False)
+    assert plan(215, [6500] * 10) == (8, False)
+    assert plan(0, [60000]) == (0, False)
+    assert plan(215, [6500] * 10, note_chars=1000) == (7, True)
+
+
+def test_pre_compact_at_threshold_refit_once_and_no_postpass(run):
+    invoke, calls, _ = run
+    before = OLD.ljust(3695, "x")
+    integrated = OLD + "\n" + TEXT + " " + ("z" * 1380)
+    result = invoke(response(OLD), response(integrated), before=before)
+    assert result == {"ok": True, "body": integrated}
+    assert len(calls) == 2
+    assert CARD not in calls[0][2]["messages"][1]["content"]
+    assert f"Current body:\n{OLD.rstrip()}\n\nNew entry:" in calls[1][2]["messages"][1]["content"]
+    assert CARD in calls[1][2]["messages"][1]["content"]
+
+
+def test_no_integration_after_weak_pre_compaction_when_one_card_would_fit(run):
+    invoke, calls, _ = run
+    result = invoke(response(OLD.ljust(3560, "x")), before=OLD.ljust(3695, "x"))
+    assert result["reason"] == "not-shorter"
+    assert len(calls) == 1
