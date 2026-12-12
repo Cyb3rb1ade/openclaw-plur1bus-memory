@@ -93,7 +93,7 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       assert.ok(!text.includes(word), `configSchema must not contain ${word}`);
     }
     for (const key of ENGINE_ONLY_ROOT_KEYS) assert.ok(!Object.hasOwn(manifest.configSchema, key), key);
-    assert.equal(Object.keys(manifest.configSchema.properties).length, 60);
+    assert.equal(Object.keys(manifest.configSchema.properties).length, 63);
   });
 
   it("adapter-only keys stay off the engine schema and on the OpenClaw manifest", () => {
@@ -183,6 +183,32 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     const afterSchema = structuredClone(after.configSchema);
     // 7.26.0 adds exactly the experience block and lets emotion.jev.agents name any agent.
     delete afterSchema.properties.experience;
+    // 7.26.2 adds exactly the decisionModel block.
+    delete afterSchema.properties.decisionModel;
+    // 7.27.0 adds exactly the localInference block, the embedding provider local-inference and embedding.instance.
+    delete afterSchema.properties.localInference;
+    // 7.27.0 media space: exactly the mediaSpace block (opt-in, off by default).
+    delete afterSchema.properties.mediaSpace;
+    delete afterSchema.properties.embedding.properties.instance;
+    afterSchema.properties.embedding.properties.provider.enum = afterSchema.properties.embedding.properties.provider.enum.filter(value => value !== "local-inference");
+    delete afterSchema.properties.embedding.properties.provider.description;
+    // 7.27.0 skill workshop sync and confidence floor: exactly skillMiner.hostSync and skillMiner.autoApplyMinConfidence (both off by default).
+    delete afterSchema.properties.skillMiner.properties.hostSync;
+    delete afterSchema.properties.skillMiner.properties.autoApplyMinConfidence;
+    // 7.27.2: only the global knowledge cap defaults. Agent rows inherit it.
+    const promotion = afterSchema.properties.schicht15.properties;
+    const override = promotion.agents.additionalProperties.properties.knowledgeMaxTokens;
+    assert.equal(promotion.knowledgeMaxTokens.default, 32000);
+    assert.equal(override.default, undefined);
+    for (const limit of [promotion.knowledgeMaxTokens, override]) {
+      assert.equal(limit.type, "integer");
+      assert.equal(limit.minimum, 4000);
+      assert.equal(limit.maximum, 128000);
+    }
+    delete promotion.knowledgeMaxTokens;
+    delete promotion.agents;
+    // 7.26.2 also adds recall.decisionFilter.
+    delete afterSchema.properties.recall.properties.decisionFilter;
     delete afterSchema.properties.emotion.properties.jev.properties.agents.additionalProperties;
     afterSchema.properties.emotion.properties.jev.properties.agents.additionalProperties = false;
     // PR-10 adds vector-space routing only; the remaining adapter schema is frozen.
@@ -203,6 +229,11 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     ]) {
       assert.ok(Object.hasOwn(node.properties, "apiKeyRef"));
       delete node.properties.apiKeyRef;
+    }
+    // 7.26.1 adds exactly the classify-recent look-back and per-run card cap.
+    for (const key of ["lookbackHours", "maxCardsPerRun"]) {
+      assert.ok(Object.hasOwn(afterSchema.properties.criticalPush.properties, key));
+      delete afterSchema.properties.criticalPush.properties[key];
     }
     for (const key of ["baseUrl", "protocol", "maxDocuments", "maxRequestBytes", "maxResponseBytes"]) {
       assert.ok(Object.hasOwn(afterSchema.properties.reranker.properties, key));
@@ -350,6 +381,16 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     assert.ok(!Object.hasOwn(before.uiHints, "captureGroupSpeakerContext"));
     assert.ok(Object.hasOwn(afterHints, "captureGroupSpeakerContext"));
     delete afterHints.captureGroupSpeakerContext;
+    for (const path of ["schicht15.knowledgeMaxTokens", "schicht15.agents"]) {
+      assert.equal(afterHints[path]?.advanced, true, path);
+      delete afterHints[path];
+    }
+    // 7.27.0: two hints for the new off-by-default skillMiner keys.
+    for (const path of ["skillMiner.hostSync.enabled", "skillMiner.autoApplyMinConfidence"]) {
+      assert.ok(!Object.hasOwn(before.uiHints, path));
+      assert.equal(afterHints[path]?.advanced, true, path);
+      delete afterHints[path];
+    }
     assert.match(afterHints["skillMiner.enabled"]?.help || "", /fail-closed to pending review/);
     afterHints["skillMiner.enabled"] = structuredClone(before.uiHints["skillMiner.enabled"]);
     assert.deepStrictEqual(afterHints, before.uiHints);

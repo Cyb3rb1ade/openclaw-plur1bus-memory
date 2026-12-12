@@ -1,6 +1,6 @@
 # deepseek-flash gegen die gespeicherten Kimi-Urteile
 
-**Datum:** 2026-09-19 · **Stichprobe:** 20 der 691 heisenberg-Zeilen, die der
+**Datum:** 2026-09-19 · **Stichprobe:** 20 der 691 Zeilen eines Agenten-Stores, die der
 Pilot mit `kimi-for-coding-highspeed` bewertet hat; nach Textlänge
 gleichmäßig durchgegriffen. Kimi wurde nicht erneut gefragt — sein Urteil
 steht in der Datenbank. Rein lesend.
@@ -19,7 +19,7 @@ erzeugt. Für diese Aufgabe sind sie austauschbar; kein systematischer Versatz
 nach oben oder unten (0,319 gegen 0,297).
 
 **Verbrauch je Zeile:** 594 Tokens rein, 337 raus, davon **271 Denken**
-(80 %). Latenz 2,3 s. Für main + bernhardine (21.579 Zeilen) ergibt das
+(80 %). Latenz 2,3 s. Für die übrigen beiden Stores (21.579 Zeilen) ergibt das
 rund 12,8 Mio. Tokens rein und 7,3 Mio. raus.
 
 20 von 20 Antworten sauber geparst, keine Abbrüche bei 1500 Tokens.

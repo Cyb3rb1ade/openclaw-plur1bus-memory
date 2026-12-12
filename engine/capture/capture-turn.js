@@ -26,7 +26,9 @@ import { runReflectionJob } from "../../lib/jobs/reflection-job.js";
 import { withLlmCallContext } from "../../lib/llm-result-cache.js";
 import { isLlmRouteAvailable } from "../../lib/llm-router.js";
 import { expandForCapture, expandForCaptureDecided } from "../../lib/memory-chunking.js";
-import { createJevChunkDecider, resolveJevApiKey } from "../../lib/jev-chunk-decider.js";
+import { withLiveDecisionConfig } from "../../lib/decision/config.js";
+import { createClientChunkDecider } from "../../lib/jev-chunk-decider.js";
+import { createDecisionClient } from "../../lib/decision/client.js";
 import { chunkingModeAuto, decisionModelAllowsJev } from "../../lib/setup/experience-levels.js";
 import { applyDynamicsDefaults } from "../../lib/memory-dynamics.js";
 import { buildEdgesForSession, buildEpisodeAnchorEdges, createGraphMetrics, extractGraphSignals, readBoundGraph, writeGraphConstellationReport } from "../../lib/memory-graph.js";
@@ -50,6 +52,32 @@ import { extractMediaOutputIds, stripMediaOutputIdToken } from "../../lib/speake
 import { enqueuePostTurnWork } from "../../lib/post-turn-queue.js";
 import { createPostTurnWorkers, postTurnContext, shouldDeferPostTurnLlm } from "./post-turn-work.js";
 import { describeError } from "../../lib/log-redact.js";
+
+/** Maximum simultaneous duplicate checks per captured turn (7.26.1). */
+export const DEDUP_CHECK_CONCURRENCY = 4;
+
+/**
+ * Map `items` with at most `limit` calls in flight, keeping input order.
+ * The first rejection stops starting new work and is rethrown.
+ * @template T, R
+ * @param {T[]} items
+ * @param {number} limit
+ * @param {(item: T, index: number) => Promise<R>} fn
+ * @returns {Promise<R[]>}
+ */
+export async function mapWithConcurrency(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  let failed = false;
+  const worker = async () => {
+    while (!failed && next < items.length) {
+      const index = next++;
+      try { out[index] = await fn(items[index], index); } catch (err) { failed = true; throw err; }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
+  return out;
+}
 
 /**
  * Classifies a light-dream JobRun's effect on capture post-processing
@@ -305,17 +333,19 @@ export function createTurnCapture(ctx) {
   // Ohne Stufe bleibt es beim bisherigen Verhalten. Der Entscheider wird auch ohne
   // Stufe gebaut (billig, kein Netz bis zum Aufruf), damit ein Wechsel von Ungewaehlt
   // auf eine Stufe sofort greift; ob er genutzt wird, entscheidet chunkModeAuto je Turn.
-  const jevChunkDecider = (cfg?.captureChunkingMode === "automatisch" || (experienceGate && decisionModelAllowsJev(cfg)))
-    ? createJevChunkDecider({
-      apiKey: resolveJevApiKey(jevChunkCfg, process.env),
-      model: jevChunkCfg.model,
-      minConfidence: jevChunkCfg.minConfidence,
-      timeoutMs: jevChunkCfg.timeoutMs,
-      logger: host.logger,
-    })
+  // 7.26.2: the decider asks the decision client; each turn hands it the live
+  // configuration and the local runtime. Without a key (or with the decision model
+  // off) the turn stores as before: whole and parts.
+  // The decider is built whenever a level or the explicit mode could use it; whether the
+  // decision model allows it is read per turn from the live configuration.
+  const jevChunkDecider = (cfg?.captureChunkingMode === "automatisch" || experienceGate)
+    ? createClientChunkDecider({ minConfidence: jevChunkCfg.minConfidence, logger: host.logger })
     : null;
-  if (cfg?.captureChunkingMode === "automatisch" && !jevChunkDecider) {
-    host.logger.warn?.("memory-lancedb-namespaced: captureChunkingMode \"automatisch\" without a Jev API key; storing whole and parts");
+  if (cfg?.captureChunkingMode === "automatisch") {
+    const startup = createDecisionClient({ cfg, env: process.env }).peek("chunking");
+    if (startup.reason === "no-credential" || startup.reason === "off") {
+      host.logger.warn?.("memory-lancedb-namespaced: captureChunkingMode \"automatisch\" without a Jev API key; storing whole and parts");
+    }
   }
   const { runLightDreamPostTurn, runEpisodePostTurn } = createPostTurnWorkers({
     embeddings,
@@ -343,6 +373,41 @@ export function createTurnCapture(ctx) {
   let warnedMissingCaptureSessionKey = false;
   let warnedIncognitoClassifierDegraded = false;
   const warnLightDreamLedgerUnwritable = createLightDreamLedgerWarnOnce(host.logger);
+
+  const MAINTENANCE_DEFER_MAX = 50;
+  const MAINTENANCE_DEFER_POLL_MS = ctx.maintenanceDeferPollMs ?? 2_000;
+  const MAINTENANCE_DEFER_GIVE_UP_MS = 15 * 60 * 1000;
+  let deferredCaptures = 0;
+  const deferCaptureUntilMaintenanceEnds = (check, run, firstDeferredAt = Date.now()) => {
+    if (deferredCaptures >= MAINTENANCE_DEFER_MAX) {
+      trySafeWarn(host.logger, "auto-capture.deferred-queue-full", new Error("capture dropped during memory maintenance: deferred queue is full"));
+      return;
+    }
+    deferredCaptures += 1;
+    const startedAt = firstDeferredAt;
+    const poll = () => {
+      let decision;
+      try { decision = check(); } catch (error) {
+        deferredCaptures -= 1;
+        trySafeWarn(host.logger, "auto-capture.deferred-check", error);
+        return;
+      }
+      if (decision.allowed) {
+        deferredCaptures -= 1;
+        Promise.resolve().then(run).catch((error) => trySafeWarn(host.logger, "auto-capture.deferred-run", error));
+        return;
+      }
+      if (decision.reason !== "migration_switching" || Date.now() - startedAt > MAINTENANCE_DEFER_GIVE_UP_MS) {
+        deferredCaptures -= 1;
+        trySafeWarn(host.logger, "auto-capture.deferred-dropped", new Error("capture dropped: memory maintenance did not end in time"));
+        return;
+      }
+      const timer = setTimeout(poll, MAINTENANCE_DEFER_POLL_MS);
+      timer.unref?.();
+    };
+    const timer = setTimeout(poll, MAINTENANCE_DEFER_POLL_MS);
+    timer.unref?.();
+  };
 
   return async function captureTurn(event, hookCtx, opts = {}) {
     const runStartedAt = Number.isFinite(event?.durationMs) && event.durationMs >= 0
@@ -400,7 +465,11 @@ export function createTurnCapture(ctx) {
     const neoOn = xp("neo", neoEnabled);
     const metaCognitionOn = xp("metaCognition", metaCognitionEnabled);
     const chunkModeAuto = chunkingModeAuto(experienceGate, cfg, agentId);
-    const jevChunkOn = Boolean(jevChunkDecider) && chunkModeAuto;
+    const liveChunkCfg = withLiveDecisionConfig(cfg, opts.reminderRuntime);
+    const chunkClient = jevChunkDecider && chunkModeAuto && (cfg?.captureChunkingMode === "automatisch" || decisionModelAllowsJev(liveChunkCfg))
+      ? createDecisionClient({ cfg: liveChunkCfg, env: process.env, localHandle: opts.reminderRuntime?.localDecision ?? null })
+      : null;
+    const jevChunkOn = Boolean(chunkClient) && chunkClient.peek("chunking").available;
     const background = opts.agentContext ? opts.agentContext.background === true : isBackgroundTurn(event, hookCtx);
     if (opts.agentContext ? opts.agentContext.origin !== "user" : shouldSkipAutoCaptureForInternalTurn(event, hookCtx)) {
       host.logger.info(`memory-lancedb-namespaced: skipping durable capture for internal/background turn (agent=${agentId})`);
@@ -433,11 +502,26 @@ export function createTurnCapture(ctx) {
         host.logger.debug(`memory-lancedb-namespaced: capture memory context unavailable: ${describeError(err)}`);
       }
     }
-    if (!workspacePolicyGuard.automatic(memoryCtx).allowed) return undefined;
+    // 7.27.0: a re-embedding freeze or switch is short and retryable; keep the turn and capture it afterwards
+    // instead of losing it. In memory only and bounded; a restart drops what is still waiting.
+    // The gate is read once: a second read could flip to allowed and run the turn directly and again from the queue.
+    const captureGate = workspacePolicyGuard.automatic(memoryCtx);
+    if (captureGate.reason === "migration_switching") {
+      const deferredSince = opts.deferredSince ?? Date.now();
+      deferCaptureUntilMaintenanceEnds(() => workspacePolicyGuard.automatic(memoryCtx), () => {
+        const { signal: _staleSignal, ...rest } = opts;
+        return captureTurn(event, hookCtx, { ...rest, deferredCapture: true, deferredSince });
+      }, deferredSince);
+      return undefined;
+    }
+    if (!captureGate.allowed) {
+      if (opts.deferredCapture) trySafeWarn(host.logger, "auto-capture.deferred-dropped", new Error(`deferred capture dropped: ${captureGate.reason || "not allowed"}`));
+      return undefined;
+    }
 
     // Rückgabe des Capture-Promises ermöglicht Tests, auf Abschluss zu warten.
     const normalTimeoutMs = runtimeScheduler.config?.captureTimeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS;
-    const reminderCfg = opts.reminderRuntime ? { ...cfg, reminders: opts.reminderRuntime.reminders } : cfg;
+    const reminderCfg = withLiveDecisionConfig(cfg, opts.reminderRuntime);
     const localDecision = opts.reminderRuntime?.localDecision;
     const localBudgetMs = reminderCaptureJobTimeoutMs(reminderCfg, normalTimeoutMs, localDecision?.ready);
     const timeoutMs = localBudgetMs > normalTimeoutMs && !captureSource && reminderTurnSession({
@@ -465,6 +549,23 @@ export function createTurnCapture(ctx) {
       const contextKind = String(event?.kind || event?.type || hookCtx?.kind || hookCtx?.type || "").toLowerCase();
       const cronCapture = contextOrigin === "cron" || contextKind === "cron";
       const messages = Array.isArray(event.messages) ? event.messages : [];
+      // 7.27.0 media intake (option): one gated hook point. Without `mediaSpace.enabled` nothing is imported, read or written.
+      // The step only counts (shadow) or enqueues jobs; it never throws into the capture.
+      if (cfg?.mediaSpace?.enabled === true && !cronCapture) {
+        try {
+          const { runMediaIntake } = await import("./media-intake.js");
+          await runMediaIntake({
+            config: cfg.mediaSpace, agentId, baseDbPath, messages, sessionKey: captureSessionKey,
+            workspaceDir: typeof hookCtx?.workspaceDir === "string" ? hookCtx.workspaceDir : "",
+            extraWorkspaceDirs: typeof event?.workspaceDir === "string" ? [event.workspaceDir] : [],
+            stateDir: typeof host.stateDir === "string" ? host.stateDir : "",
+            provedUserPrincipal: opts.provedUserPrincipal || opts.memoryCtx?.userPrincipal || "",
+            turnId: event.turnId || event.runId || "", logger: host.logger,
+          });
+        } catch (mediaError) {
+          trySafeWarn(host.logger, "auto-capture.media-intake", mediaError);
+        }
+      }
       let hostAgent;
       try {
         const agents = (host.runtime?.config?.current?.() || host.config?.())?.agents?.list;
@@ -797,7 +898,7 @@ export function createTurnCapture(ctx) {
           ? await expandForCaptureDecided(preppedOk, {
             enabled: cfg.captureChunking !== false,
             makeGroupId: randomUUID,
-            decide: jevChunkDecider,
+            decide: (text) => jevChunkDecider(text, { client: chunkClient }),
             contextualChunks: contextualEmbeddingEnabled,
           })
           : expandForCapture(preppedOk, {
@@ -893,13 +994,24 @@ export function createTurnCapture(ctx) {
         releaseSources = await reserveCaptureSources(db, prepared, signal);
         throwIfCaptureAborted();
         // Phase 2: Dedup-Checks parallel (schnell mit ANN-Index)
-        let dedupFailed = 0;
+        // 7.26.1: bounded parallelism (an unbounded burst of ANN reads made
+        // them time out together), and a failed check never drops the item:
+        // a missed duplicate is repairable by consolidation, a lost memory is not.
+        let dedupUnchecked = 0;
+        // Circuit breaker: after the first timed-out check the store is
+        // considered unresponsive, so the remaining items skip the check
+        // instead of burning one timeout per round on the capture budget.
+        let dedupTripped = false;
         const answeredRows = new Set();
         const sourceRows = new Map();
-        const toStore = (await Promise.all(
-          prepared.filter(p => p.ok).map(async (p) => {
+        const toStore = (await mapWithConcurrency(
+          prepared.filter(p => p.ok), DEDUP_CHECK_CONCURRENCY, async (p) => {
+            if (dedupTripped) {
+              dedupUnchecked++;
+              return p;
+            }
+            const sourceId = p.it.sourceMessageId;
             try {
-              const sourceId = p.it.sourceMessageId;
               let duplicates;
               if (sourceId) {
                 if (!sourceRows.has(sourceId)) {
@@ -928,15 +1040,20 @@ export function createTurnCapture(ctx) {
               }
               return p;
             } catch (err) {
-              host.logger.warn(`memory-lancedb-namespaced: dedup-check failed: ${describeError(err)}`);
-              dedupFailed++;
-              return null;
+              if (signal?.aborted) throw err;
+              // A rejected cached lookup must not fail every later item of the same source.
+              if (sourceId) sourceRows.delete(sourceId);
+              if (err?.code === "ETIMEOUT" || err?.name === "TimeoutError") dedupTripped = true;
+              host.logger.warn(`memory-lancedb-namespaced: dedup-check failed, storing without duplicate check: ${describeError(err)}`);
+              dedupUnchecked++;
+              return p;
             }
-          })
+          },
         )).filter(Boolean);
         throwIfCaptureAborted();
 
         skipped = prepared.filter(p => p.ok).length - toStore.length;
+        if (dedupUnchecked > 0 && opts.report) opts.report.dedupUnchecked = dedupUnchecked;
 
         // Phase 3: Writes sequentiell (LanceDB-Versioning erfordert serielle Writes)
         const storedMemoryRows = [];
@@ -1123,7 +1240,7 @@ export function createTurnCapture(ctx) {
         releaseSources = undefined;
         throwIfCaptureAborted();
 
-        host.logger.info(`memory-lancedb-namespaced: capture complete - stored=${stored}, skipped=${skipped}${background ? " (background)" : ""}`);
+        host.logger.info(`memory-lancedb-namespaced: capture complete - stored=${stored}, skipped=${skipped}${dedupUnchecked > 0 ? `, dedupUnchecked=${dedupUnchecked}` : ""}${background ? " (background)" : ""}`);
         rowsSettled = true;
         // E5 Task 6: every stored row is a new LanceDB fragment; the fragment
         // compactor counts them and checks the table every few writes.
@@ -1135,7 +1252,7 @@ export function createTurnCapture(ctx) {
         // An item whose preparation, embedding, dedup check or write failed
         // was not stored: the turn is incomplete, so a replay may retry it.
         const failedItems = textPrep.filter((p) => !p.ok).length + prepared.filter((p) => !p.ok).length
-          + dedupFailed + storeFailed;
+          + storeFailed;
         if (opts.report) {
           Object.assign(opts.report, { stored, skipped });
           if (failedItems > 0) opts.report.incomplete = "capture-incomplete";

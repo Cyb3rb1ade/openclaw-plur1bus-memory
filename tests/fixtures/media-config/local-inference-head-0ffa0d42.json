@@ -1,0 +1,274 @@
+{
+  "undefined": {
+    "configured": false,
+    "uses": {
+      "decision": "off",
+      "embeddingTarget": "off",
+      "mediaEmbedding": "off"
+    },
+    "endpoints": [],
+    "embeddingProfiles": [],
+    "local": {
+      "backend": "llama-server",
+      "slots": {
+        "chat": {
+          "model": "d1-2b",
+          "run": false
+        },
+        "embedding": {
+          "profile": null,
+          "run": false
+        }
+      }
+    },
+    "decision": {
+      "wire": "systemone"
+    },
+    "probe": {
+      "intervalMs": 30000,
+      "timeoutMs": 2000,
+      "unhealthyAfter": 3,
+      "backoffMs": 5000,
+      "maxBackoffMs": 300000,
+      "returnAfter": 2,
+      "deepTtlMs": 600000
+    }
+  },
+  "null": {
+    "configured": false,
+    "uses": {
+      "decision": "off",
+      "embeddingTarget": "off",
+      "mediaEmbedding": "off"
+    },
+    "endpoints": [],
+    "embeddingProfiles": [],
+    "local": {
+      "backend": "llama-server",
+      "slots": {
+        "chat": {
+          "model": "d1-2b",
+          "run": false
+        },
+        "embedding": {
+          "profile": null,
+          "run": false
+        }
+      }
+    },
+    "decision": {
+      "wire": "systemone"
+    },
+    "probe": {
+      "intervalMs": 30000,
+      "timeoutMs": 2000,
+      "unhealthyAfter": 3,
+      "backoffMs": 5000,
+      "maxBackoffMs": 300000,
+      "returnAfter": 2,
+      "deepTtlMs": 600000
+    }
+  },
+  "empty": {
+    "configured": true,
+    "uses": {
+      "decision": "off",
+      "embeddingTarget": "off",
+      "mediaEmbedding": "off"
+    },
+    "endpoints": [],
+    "embeddingProfiles": [],
+    "local": {
+      "backend": "llama-server",
+      "slots": {
+        "chat": {
+          "model": "d1-2b",
+          "run": false
+        },
+        "embedding": {
+          "profile": null,
+          "run": false
+        }
+      }
+    },
+    "decision": {
+      "wire": "systemone"
+    },
+    "probe": {
+      "intervalMs": 30000,
+      "timeoutMs": 2000,
+      "unhealthyAfter": 3,
+      "backoffMs": 5000,
+      "maxBackoffMs": 300000,
+      "returnAfter": 2,
+      "deepTtlMs": 600000
+    }
+  },
+  "full": {
+    "configured": true,
+    "uses": {
+      "decision": "auto",
+      "embeddingTarget": "gpu",
+      "mediaEmbedding": "off"
+    },
+    "endpoints": [
+      {
+        "id": "gpu2",
+        "label": "gpu2",
+        "baseUrl": "https://gpu1.tailnet.ts.net:8443",
+        "backend": "other",
+        "enabled": true,
+        "priority": 5,
+        "model": "",
+        "apiKeyEnv": "",
+        "apiKeyRef": "",
+        "timeoutMs": 30000,
+        "maxConcurrent": 2,
+        "embedding": null,
+        "acknowledgeDataEgress": false,
+        "acknowledgedHostHash": ""
+      },
+      {
+        "id": "gpu1",
+        "label": "gpu1",
+        "baseUrl": "https://gpu1.tailnet.ts.net:8443",
+        "backend": "llama-server",
+        "enabled": true,
+        "priority": 100,
+        "model": "",
+        "apiKeyEnv": "",
+        "apiKeyRef": "",
+        "timeoutMs": 30000,
+        "maxConcurrent": 2,
+        "embedding": {
+          "profile": "p1",
+          "model": "emb-m",
+          "modelSha256": "62c66a7a5dd70c3146618063c344e531e6d4b59e379808443ce962b3abd63c5a"
+        },
+        "acknowledgeDataEgress": true,
+        "acknowledgedHostHash": "62c66a7a5dd70c3146618063c344e531e6d4b59e379808443ce962b3abd63c5a"
+      }
+    ],
+    "embeddingProfiles": [
+      {
+        "id": "p1",
+        "model": "emb-m",
+        "backend": "llama-server",
+        "dimensions": 8,
+        "dtype": "float32",
+        "pooling": "mean",
+        "normalization": "l2",
+        "queryPrefix": "",
+        "passagePrefix": "",
+        "tokenCap": null,
+        "artifactSha256": "62c66a7a5dd70c3146618063c344e531e6d4b59e379808443ce962b3abd63c5a",
+        "mrl": false,
+        "canary": {
+          "minCosine": 0.9,
+          "vector": null
+        }
+      }
+    ],
+    "local": {
+      "backend": "llama-server",
+      "threads": 3,
+      "slots": {
+        "chat": {
+          "model": "d1-2b",
+          "run": true
+        },
+        "embedding": {
+          "profile": "p1",
+          "run": true
+        }
+      }
+    },
+    "decision": {
+      "wire": "chat"
+    },
+    "probe": {
+      "intervalMs": 5000,
+      "timeoutMs": 2000,
+      "unhealthyAfter": 3,
+      "backoffMs": 5000,
+      "maxBackoffMs": 300000,
+      "returnAfter": 2,
+      "deepTtlMs": 600000
+    }
+  },
+  "__cases": {
+    "undefined": {
+      "raw": "__undefined__",
+      "ctx": {}
+    },
+    "null": {
+      "raw": null,
+      "ctx": {}
+    },
+    "empty": {
+      "raw": {},
+      "ctx": {}
+    },
+    "full": {
+      "raw": {
+        "uses": {
+          "decision": "auto",
+          "embeddingTarget": "gpu",
+          "mediaEmbedding": "off"
+        },
+        "embeddingProfiles": [
+          {
+            "id": "p1",
+            "model": "emb-m",
+            "dimensions": 8,
+            "artifactSha256": "62c66a7a5dd70c3146618063c344e531e6d4b59e379808443ce962b3abd63c5a",
+            "canary": {
+              "minCosine": 0.9
+            }
+          }
+        ],
+        "endpoints": [
+          {
+            "id": "gpu1",
+            "baseUrl": "https://gpu1.tailnet.ts.net:8443",
+            "backend": "llama-server",
+            "embedding": {
+              "profile": "p1",
+              "modelSha256": "62c66a7a5dd70c3146618063c344e531e6d4b59e379808443ce962b3abd63c5a"
+            },
+            "acknowledgeDataEgress": true,
+            "acknowledgedHostHash": "62c66a7a5dd70c3146618063c344e531e6d4b59e379808443ce962b3abd63c5a"
+          },
+          {
+            "id": "gpu2",
+            "baseUrl": "https://gpu1.tailnet.ts.net:8443",
+            "priority": 5
+          }
+        ],
+        "local": {
+          "backend": "llama-server",
+          "threads": 3,
+          "slots": {
+            "chat": {
+              "model": "d1-2b",
+              "run": true
+            },
+            "embedding": {
+              "profile": "p1",
+              "run": true
+            }
+          }
+        },
+        "decision": {
+          "wire": "chat"
+        },
+        "probe": {
+          "intervalMs": 5000
+        }
+      },
+      "ctx": {
+        "embeddingProvider": "local-inference"
+      }
+    }
+  }
+}

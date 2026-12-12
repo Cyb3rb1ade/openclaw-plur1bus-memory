@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import { applyControlUiWriteAction, controlActionTier, createFormTokenStore } from "../lib/setup/control-ui-write.js";
+import { applyControlUiWriteAction, controlActionTier, createFormTokenStore, writeResultText } from "../lib/setup/control-ui-write.js";
+import { RPC_RESULTS_DE } from "../dist/control-ui/jev-key/catalog-de.js";
 import { createControlUiHttpHandler, registerControlUiRuntime } from "../lib/setup/control-ui-plugin-runtime.js";
 import { projectSkillWorkshop } from "../lib/control-plane-projection.js";
 import { collectSkillWorkshopProposals } from "../lib/setup/skill-workshop-dashboard.js";
@@ -86,7 +87,7 @@ describe("7.12.48: mined skills in the projection", () => {
     assert.ok(card.description.length <= 600);
     assert.ok(card.instructions.length <= 4000);
     assert.equal(long.mode, "host");
-    assert.equal(long.hostMode, "propose");
+    assert.equal(long.hostMode, "unknown");
     assert.equal(long.available, false);
     const junk = projectSkillWorkshop({ workspaces: [{ id: "w", agents: [{ agentId: "../evil", proposals: [{ id: ID, status: "active" }] }, { agentId: "main", proposals: [{ id: "not-a-uuid", status: "active" }, { id: ID, status: "weird" }] }] }] });
     assert.deepEqual(junk.workspaces[0].agents.map((agent) => agent.agentId), ["main"]);
@@ -292,4 +293,55 @@ describe("skill actions: SPA classification matches the server", () => {
       assert.equal(controlActionTier(action, form({ agent: "main", proposal: ID })), "admin", action);
     }
   });
+});
+
+describe("7.27.0: typed Workshop refusals reach the dashboard", () => {
+  const CASES = {
+    workshop_target_archived: "skill_target_archived",
+    workshop_base_changed: "skill_base_changed",
+    workshop_revision_changed: "skill_revision_changed",
+    workshop_draft_queue_full: "skill_queue_full",
+    workshop_unavailable: "skill_workshop_unavailable",
+  };
+
+  it("T-U1 approve maps each typed reason to its own code with an English and a German text", async () => {
+    for (const [reason, code] of Object.entries(CASES)) {
+      const deps = { logger: { warn() {} }, approveSkill: async () => ({ ok: false, reason }) };
+      const result = await applyControlUiWriteAction({ action: "skill.approve", form: form({ agent: "main", proposal: ID }), mode: "all", access: "admin", deps });
+      assert.deepEqual(result, { ok: false, code }, reason);
+      assert.ok(writeResultText(code), `English text for ${code}`);
+      assert.ok(RPC_RESULTS_DE[code], `German text for ${code}`);
+      assert.notEqual(writeResultText(code), RPC_RESULTS_DE[code]);
+    }
+    assert.match(writeResultText("skill_target_archived"), /archived in the OpenClaw Skill Workshop/);
+    assert.match(writeResultText("skill_target_archived"), /Nothing was changed/);
+    assert.match(RPC_RESULTS_DE.skill_target_archived, /archiviert/);
+    assert.match(RPC_RESULTS_DE.skill_target_archived, /Es wurde nichts verändert/);
+    // Unknown reasons keep the generic text.
+    const generic = await applyControlUiWriteAction({
+      action: "skill.approve", form: form({ agent: "main", proposal: ID }), mode: "all", access: "admin",
+      deps: { logger: { warn() {} }, approveSkill: async () => ({ ok: false, reason: "workshop_apply_failed" }) },
+    });
+    assert.equal(generic.code, "skill_failed");
+  });
+
+  it("T-U4 the withdraw texts say archived, not removed (en and de)", () => {
+    assert.match(writeResultText("skill_retired"), /archived in the Workshop \(restorable\)/);
+    assert.match(RPC_RESULTS_DE.skill_retired, /Workshop-Archiv \(wiederherstellbar\)/);
+    assert.doesNotMatch(writeResultText("skill_retired"), /removed/);
+    assert.doesNotMatch(RPC_RESULTS_DE.skill_retired, /entfernt/);
+    assert.ok(writeResultText("skill_workshop_unavailable"));
+    assert.ok(RPC_RESULTS_DE.skill_workshop_unavailable);
+  });
+
+  it("T-U4 the SSR note and the app dialog describe the archive (en and de)", () => {
+    const ssr = readFileSync(new URL("../lib/setup/control-ui/views.js", import.meta.url), "utf8");
+    assert.match(ssr, /Withdraw archives it in the Workshop \(restorable\)/);
+    assert.doesNotMatch(ssr, /Withdraw removes its Workshop directory/);
+    const i18n = readFileSync(new URL("../dist/control-ui/jev-key/i18n.js", import.meta.url), "utf8");
+    assert.match(i18n, /This archives \\"\{name\}\\" in the Workshop of agent \{agent\} \(restorable\)/);
+    assert.match(i18n, /Archiviert „\{name\}“ im Workshop von Agent \{agent\} \(wiederherstellbar\)/);
+    assert.doesNotMatch(i18n, /from the Workshop directory|aus dem Workshop-Verzeichnis/);
+  });
+
 });

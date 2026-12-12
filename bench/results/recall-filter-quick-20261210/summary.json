@@ -1,0 +1,34 @@
+{
+  "test": "recall-filter-quick",
+  "date": "2026-12-10",
+  "plur1busVersion": "7.26.2",
+  "dataset": "GroupMemBench (Finance, Healthcare, Manufacturing)",
+  "recallListsFrom": "GroupMemBench run on 7.21.10, 2026-11-30",
+  "decisionModel": "hosted decision route, model jev-latest",
+  "sample": {
+    "questionsPlanned": 60,
+    "questionsRun": 52,
+    "stoppedBy": "token cap 300000 (checked before each call)",
+    "byType": { "knowledge_update": 26, "user_implicit": 15, "abstention": 11 },
+    "byDomain": { "Finance": 21, "Healthcare": 16, "Manufacturing": 15 },
+    "documents": 1560,
+    "documentsPerQuestion": 30,
+    "documentTruncationChars": 300,
+    "errors": 0,
+    "answerableQuestions": 41,
+    "goldCards": 67,
+    "goldCardsInLists": 38
+  },
+  "verdicts": { "relevant": 1260, "uncertain": 223, "irrelevant": 77, "maxIrrelevantConfidence": 0.86 },
+  "byThreshold": [
+    { "minConfidence": 0.95, "removed": 0, "removedPct": 0.0, "questionsAffected": 0, "goldRemoved": 0 },
+    { "minConfidence": 0.9, "removed": 0, "removedPct": 0.0, "questionsAffected": 0, "goldRemoved": 0 },
+    { "minConfidence": 0.8, "removed": 1, "removedPct": 0.06, "questionsAffected": 1, "goldRemoved": 0 },
+    { "minConfidence": 0.7, "removed": 8, "removedPct": 0.51, "questionsAffected": 5, "goldRemoved": 0, "removedInAbstention": 7 },
+    { "minConfidence": 0.6, "removed": 13, "removedPct": 0.83, "questionsAffected": 5, "goldRemoved": 0 },
+    { "minConfidence": 0.5, "removed": 20, "removedPct": 1.28, "questionsAffected": 6, "goldRemoved": 0, "removedInAbstention": 16 }
+  ],
+  "latencyMs": { "p50": 164, "p95": 208, "max": 367, "min": 142, "mean": 172 },
+  "tokens": { "input": 305582, "output": 69836, "inputPerCallMean": 5877 },
+  "note": "Filter-only measurement; no answer model or judge was run. Productive guards were not fully simulated."
+}

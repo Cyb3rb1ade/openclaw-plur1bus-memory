@@ -238,6 +238,13 @@ bisher. Gespeichert, archiviert oder gelöscht wird nichts.
 | `qualityWeighting.staleAssistant` | `boolean` | `true` | 7.21.1: alte Assistenten-Antworten und Floskeln zusätzlich abwerten (siehe unten). |
 | `mergeTurnParts` | `boolean` | `true` | 7.21.1: Einträge desselben Zugs und Sprechers zu einem zusammenlegen; Neo-Einträge, deren Wörter schon in einer gerenderten Erinnerung stehen, fallen aus dem Neo-Block. |
 | `keywordFallback.enabled` | `boolean` | `true` | 7.21.1: Schlüsselwort-/Jüngste-Einträge-Suche, wenn der Anfragevektor nicht rechtzeitig kommt (siehe „Recall-Budget und Rückfall“). |
+| `decisionFilter.mode` | `"off"`/`"shadow"`/`"on"` | `"on"` | 7.26.2: Recall-Filter des Decision-Modells, siehe „Recall-Filter“. `shadow` fragt und protokolliert, entfernt nichts. Ohne Decision-Route (kein TypeSafe-Schlüssel, Anbieter `off`/`parser`) fragt er nichts. Die Erlebnis-Stufe Aware schaltet ihn aus, ab Accurate gilt dieser Wert. |
+| `decisionFilter.tool` | `boolean` | `false` | Auch `memory_recall` filtern (sonst nur der automatische Recall). |
+| `decisionFilter.minConfidence` | `number` oder `{typesafe, custom, local}` (0,5–1) | `0.7` | Sicherheit, ab der ein „irrelevant“ zählt; je Route einstellbar. Bei `custom`/`local` müssen auch die Wahrscheinlichkeiten stimmig sein. |
+| `decisionFilter.maxDocChars` | `integer` (50–2000) | `300` | Zeichen je Treffer, die an den Provider gehen. |
+| `decisionFilter.timeoutMs` | `integer` | Route | Obergrenze der Anfrage; senkt nur das Zeitlimit der Route (typesafe 600, custom 1500 oder `decisionModel.custom.timeoutMs`, wenn gesetzt). Ohne diesen Wert gilt eine Kappung auf 2.000 ms. |
+| `decisionFilter.reserveMs` | `integer` | `1500` | Zeit, die bis zur weichen Frist des Recalls frei bleibt. |
+| `decisionFilter.localEstimateMs` | `number` | – | Gemessene Dauer des lokalen Modells; ohne sie ruht die lokale Route als zu langsam. |
 | `lexicalArm.mode` | `"off"`/`"shadow"`/`"on"` | `"off"` | Volltext-Arm (BM25) im Auto-Recall, siehe „Volltext-Arm“. `shadow` rechnet und protokolliert nur. |
 | `lexicalArm.topK` | `integer` (1–100) | `30` | Volltext-Treffer, die nach den Toren betrachtet werden. |
 | `lexicalArm.slots` | `integer` (0–100) | `30` | Höchstzahl hinzugefügter Kandidaten (Fusion `slots`), höchstens ein Drittel der Kandidatenliste. |
@@ -461,6 +468,90 @@ Einträge auf 300 Zeichen gekürzt, über alle Lanes nach Score sortiert, mit
 `created-at`/`age` aus `createdAt`.
 
 ---
+
+### Decision-Modell (`decisionModel`, 7.26.2)
+
+`decisionModel` wählt den Anbieter für alle Nutzungen des Decision-Modells: Reminder-Erkennung,
+Capture-Aufteilung, Emotion und Recall-Filter. Alle vier gehen durch einen gemeinsamen Client mit
+einem einzigen Netzwerkpfad.
+
+| Einstellung | Verhalten |
+|---|---|
+| `decisionModel.provider` | `auto`, `jev`, `local`, `custom` oder `off`. Kein Standardwert im Schema: Ohne den Schlüssel gelten weiter `reminders.decider` und `reminders.jev.*`. `auto` nimmt TypeSafe mit auflösbarem Schlüssel, dann ein bereitgestelltes lokales Modell, dann die eigene Adresse, sonst aus. `jev` ist der TypeSafe-Endpunkt. |
+| `decisionModel.custom.baseUrl` | Adresse eines eigenen System-One-kompatiblen Servers (`/v1/systemone` wird bei Bedarf angehängt). |
+| `decisionModel.custom.model` | Modellname, Vorgabe `jev-latest`. |
+| `decisionModel.custom.apiKeyEnv`, `apiKeyRef` | Name einer Umgebungsvariable oder eines Host-Geheimnisses, nie der Schlüssel selbst. `apiKeyRef` hat Vorrang. `TYPESAFE_API_KEY` wird nie an eine eigene Adresse geschickt: Ein Schlüssel gehört der Adresse, neben der er steht. |
+| `decisionModel.custom.timeoutMs` | Zeitlimit je Anfrage (Vorgabe je Nutzung, siehe unten). |
+| `decisionModel.custom.acknowledgeDataEgress`, `acknowledgedHostHash` | Bestätigung, dass Erinnerungstexte an diesen Host gehen dürfen, gebunden an den SHA-256 des Hosts (mit Port). Ein anderer Host verwirft sie. |
+| `decisionModel.acknowledgeDataEgress`, `acknowledgedHostHash` | Ohne Wirkung für den TypeSafe-Endpunkt (gilt mit Schlüssel als freigegeben); nur noch aus älteren Configs erhalten. |
+
+**Altbestand.** `reminders.decider` und `reminders.jev.*` (`baseUrl`, `apiKey`, `apiKeyEnv`, `model`, `timeoutMs`) bleiben gültig und
+werden beim Lesen als `decisionModel` gedeutet: `jev` mit `baseUrl` wird `custom`, `parser` wird `off`. Steht `decisionModel`
+in der Config, gewinnt es. Nichts wird automatisch umgeschrieben. Wer weder `decisionModel` noch neue Einstellungen setzt
+(`reminders.decider` nicht gesetzt, `TYPESAFE_API_KEY` in der Umgebung, `captureChunkingMode` automatisch), erlebt für Reminder, Aufteilung und Emotion genau das Verhalten von 7.26.0. Ausnahme ist der Recall-Filter: Er ist seit 7.26.2 Standard an und fragt mit TypeSafe-Schlüssel bei jedem automatischen Recall den Anbieter.
+
+**Wer setzt die eigene Adresse.** Nur die Config-Datei, die Server-CLI und der Admin-RPC (`operator.admin`, wie die Reranker-Adresse seit 7.25.4); eine Bedienoberfläche im Dashboard gibt es dafür noch nicht, die Karte zeigt nur den Stand. Nie das Schreib-Tier, nie der Chat, nie Agenten-Werkzeuge:
+
+```
+openclaw plur1bus decision set-custom --base-url https://decision.example --model jev-latest --api-key-env MY_DECISION_KEY --timeout-ms 1500
+openclaw plur1bus decision provider custom
+openclaw plur1bus decision acknowledge-egress custom
+openclaw plur1bus decision revoke-egress custom
+openclaw plur1bus decision clear-custom
+openclaw plur1bus decision status
+```
+
+`status` und die Dashboard-Karte „Decision-Modell“ zeigen Route, Host, Nutzungen und Bestätigungsstand, den Schlüssel nur als „gesetzt“.
+
+**Adressregeln.** `https` ist Pflicht. `http` gilt nur für Loopback, private Netze (RFC 1918), Tailnet (100.64.0.0/10, `*.ts.net`) und
+`*.local` und wird mit einem Hinweis angezeigt. Keine Zugangsdaten in der URL, keine Weiterleitungen. Link-Local und Metadaten
+(169.254.0.0/16, fe80::/10) sind immer verboten. Die aufgelöste Adresse wird beim Verbinden nach derselben Regel geprüft.
+
+**Datenabfluss.** Die TypeSafe-Route gilt für Recall-Filter, Capture-Aufteilung und Emotion als vom Betreiber freigegeben, sobald ein
+TypeSafe-Schlüssel eingerichtet ist; eine eigene Bestätigung ist nicht nötig. `openclaw plur1bus decision revoke-egress typesafe` (oder der Widerruf im Dashboard) speichert `decisionModel.typesafeEgressRevoked: true` und nimmt die Freigabe zurück: Recall-Filter, Aufteilung und Emotion senden dann nichts mehr an TypeSafe, bis `acknowledge-egress typesafe` den Widerruf aufhebt. Die Reminder-Erkennung bleibt unberührt. Eine eigene Adresse außerhalb privater Netze bekommt dafür
+erst nach der Bestätigung für genau diesen Host Texte; Dashboard und `/plur1bus state` nennen
+„Erinnerungstexte gehen an <Host>“. Die Reminder-Erkennung läuft wie bisher; Status und Dashboard zeigen das als „läuft wie bisher“. Die Bestätigung gilt nur für eigene Hosts.
+
+**Nutzungen.**
+
+| Nutzung | Routen | Zeitlimit |
+|---|---|---|
+| Reminder | TypeSafe, eigene Adresse, lokal | 3.000 / 60.000 / 60.000 ms |
+| Capture-Aufteilung | TypeSafe, eigene Adresse, lokal; nur `off`/`parser` sperrt | 5.000 / 5.000 / 20.000 ms |
+| Emotion | nur TypeSafe und eigene Adresse (ein Wert für lokal ist unbelegt) | 1.000 ms fest |
+| Recall-Filter | alle drei, siehe „Recall-Filter“ | 600 / 1.500 ms, lokal nur nach Schätzung |
+
+Die Schnittstelle erlaubt später je Nutzung einen anderen Anbietertyp (etwa ein ONNX-Klassifikator nur für den Recall-Filter). Gebaut ist das nicht.
+
+### Recall-Filter (7.26.2)
+
+`recall.decisionFilter` (Standard an, Schwelle 0,7) fragt am Ende des Recalls das Decision-Modell
+(`decisionModel`, alle Routen), ob einzelne Treffer zur Anfrage offensichtlich nicht passen.
+Er läuft nach Merge, Herkunftsgewichtung, Kappung, Dedup und Zugriffsprüfung, nie im
+Merge-Rerank-Fenster, nicht im Schlüsselwort-Rückfall, nicht in CRR, Semantic Lens oder
+Warm-Recall. Entfernt wird nur bei `irrelevant` mit Sicherheit ≥ 0,7 (je Route über `minConfidence` einstellbar). Geschützt sind die ersten drei
+Treffer, kanonische Treffer und Kernerinnerungen (`neverForget`); mindestens `min(5, n)` Treffer bleiben
+(zuerst fallen die hinteren), und würden mehr als 60 % entfallen, bleibt alles.
+
+Standard an: Ohne Eintrag läuft er mit einem TypeSafe-Schlüssel sofort. Ein eigener Anbieter außerhalb privater Netze braucht zuerst die Bestätigung des Hosts (sonst `egress-blocked`), das lokale CPU-Modell ruht mit `route-too-slow`. Ohne Route
+fragt er nichts und lässt alle Treffer stehen (Status `no-credential`, `off` oder `unsupported-use` in `/plur1bus state`). Die Erlebnis-Stufe Aware schaltet ihn aus, ab Accurate gilt der Config-Wert; `mode: "off"` schaltet ihn auf jeder Stufe ab. `shadow` fragt und protokolliert, entfernt aber nichts.
+Lokale CPU-Modelle (d1-2B braucht 25 bis 68 s für 5 bis 15 Dokumente) ruhen mit dem Status `route-too-slow`. Die lokale Route bekommt ohne Messwert eine Schätzung von 25 s und wird deshalb nie von selbst
+wirksam; sie wird es erst, wenn `decisionFilter.localEstimateMs` gesetzt ist und in das Zeitlimit passt. Ein eigener Anbieter auf GPU wird nach der ersten Messung wirksam.
+
+Er wartet nie: Er startet nur, wenn die weiche Frist abzüglich `reserveMs` das Zeitlimit der Route
+deckt, die Route nicht zu langsam geschätzt wird (lokale CPU-Modelle ruhen dort sichtbar),
+der Schutzschalter der Route zu ist und ein lokaler Server frei ist. Jeder Fehler lässt alle Treffer stehen.
+Treffertexte (auf `maxDocChars` gekürzt) gehen an den Provider; eine eigene Adresse außerhalb privater Netze braucht vorher die
+Bestätigung `acknowledgeDataEgress` für genau diesen Host, die TypeSafe-Route nicht (der eingerichtete Schlüssel gilt als Freigabe). Je Lauf entsteht eine Logzeile
+(`decision filter use=recallFilter … outcome=ok|shadow|timeout|breaker-open|skipped:budget|skipped:route-too-slow|egress-blocked`),
+ohne Texte und Schlüssel; Zähler stehen im Speicher, die Zeile „Decision-Modell“ in `/plur1bus state` nennt den Modus.
+Messung: `scripts/compare-recall.mjs --decision-base-url <url> --decision-key-env BENCH_<NAME>` fügt die Variante
+`decision100` hinzu (nur `BENCH_*`-Schlüssel).
+
+Kosten und Messwerte (Kurztest auf GroupMemBench, TypeSafe-Route): Je Recall gehen bei 30 Dokumenten rund 5.900 Eingabetokens
+an den Anbieter, Median der Antwortzeit 164 ms, Maximum 367 ms. Bei Schwelle 0,95 entfernte der Filter nichts (das höchste
+„irrelevant“-Urteil lag bei 0,86), bei 0,7 fielen 0,5 % der Treffer weg und keine Gold-Karte. Wer die Kosten nicht tragen will,
+setzt `recall.decisionFilter.mode` auf `off`.
 
 ## Deduplizierung
 
@@ -924,6 +1015,34 @@ Platzbedarf. Eine Abweichung erzeugt nur die Empfehlung fuer
 und `ready_to_switch` bleiben zwei getrennte explizite Bestaetigungen. Bei
 Fehler, Abbruch oder zu wenig Platz bleibt die aktive Generation unveraendert.
 
+### Gemeinsame Inferenz-Instanz (`localInference`, 7.27.0)
+
+Optionaler Block ohne Wirkung, solange er fehlt (Schema `additionalProperties: false`, wird beim Start gelesen).
+`uses.decision` und `uses.embeddingTarget` (`off`, `auto`, `gpu`, `local`, Standard `off`), `uses.mediaEmbedding`
+(nur `off`), `endpoints` (höchstens 8: `id`, `baseUrl`, `backend`, `priority`, `model`, `apiKeyEnv` oder
+`apiKeyRef`, `timeoutMs`, `maxConcurrent`, `embedding`, `acknowledgeDataEgress`), `embeddingProfiles` (höchstens
+4, mit eigenem `artifactSha256`), `local` (`threads`, `slots.chat`, `slots.embedding` mit `run`), `decision.wire`
+(`systemone` oder `chat`, experimentell) und `probe`. Geändert wird per CLI `openclaw plur1bus instance …` oder in
+der Dashboard-Karte "Lokale Instanz" (nur `operator.admin`), nie per Chat. Einzelheiten: `docs/local-inference.md`,
+Sicherheit: `docs/security-local-inference.md`.
+
+### Medienraum (`mediaSpace`, 7.27.0)
+
+Optionaler Block ohne Wirkung, solange er fehlt. Bilder und Sprachnachrichten aus Chats werden in einem eigenen Store je Agent als Vektoren abgelegt. Alle Schlüssel, Betriebsgrenzen und die Reihenfolge der Inbetriebnahme: `docs/media-space.md`. Geändert wird per `openclaw plur1bus media …` (nur `operator.admin`), nie per Chat.
+
+### Re-Embedding (7.27.0)
+
+Wechsel und Neu-Einbetten laufen ueber `plur1bus-reembedding` und die
+Dashboard-Karte "Embedding"; es gibt keine neue Config-Option, und ohne
+Aufruf aendert sich nichts gegenueber 7.26.1. Beim Umschalten ersetzt PLUR1BUS
+nur die Vektorraum-Schluessel des `embedding`-Blocks (`provider`, `model`,
+`baseUrl`, `dimensions`, Schluesselreferenzen, `revision`, `normalization`,
+`dtype`, `prefixScheme`, `instruction`, `local.model`/`revision`/Praefixe/
+`dtype`/`maxTokens`); `requestTimeoutMs`, `encodingFormat`, `cleanText`,
+`routes`, `fallback`, `rrfK`, `local.cacheDir` und `local.maxBatchSize` bleiben.
+Neo-Vektoren, Link-Index und Semantic Lens gehoeren zum Ablauf. Einzelheiten,
+CLI, Kosten und Rueckweg: `docs/reembedding.md`.
+
 ---
 
 ## HTTP-Reranker, `apiKeyRef` und Host-Egress (Vertrag 1.15.0)
@@ -1137,8 +1256,11 @@ Workshop.
 
 | Schlüssel | Typ | Default | Wirkung |
 | --- | --- | --- | --- |
-| `skillMiner.autoApply` | `"host" \| "on" \| "off"` | `"host"` | `host` folgt `plugins.entries["skill-workshop"].config.autonomous.mode` des Hosts (Fallback `skills.workshop.autonomous.mode`; ungesetzt/unbekannt → fail-closed `propose`; nur explizites `auto` wendet zulässige Direktchat-Evidenz automatisch an). `on` wendet zulässige Direktchat-Evidenz an, `off` wartet immer auf Freigabe. |
+| `skillMiner.autoApply` | `"host" \| "on" \| "off"` | `"host"` | `host` folgt `plugins.entries["skill-workshop"].config.autonomous.mode` des Hosts (Fallback `skills.workshop.autonomous.mode`; ungesetzt/unbekannt → fail-closed `propose`; nur explizites `auto` wendet zulässige Direktchat-Evidenz automatisch an). Anzeige und Auto-Apply sind getrennt: Das Dashboard zeigt den wirksamen Modus des Hosts (ohne Eintrag `auto`, ohne Legacy-Schlüssel, ohne lesbare Config `unknown`), Auto-Apply bleibt davon unberührt fail-closed (`hostSkillWorkshopEffectiveMode` für die Anzeige, `hostSkillWorkshopMode` nur für Auto-Apply; Details in `docs/skill-workshop-sync.md`). `on` wendet zulässige Direktchat-Evidenz an, `off` wartet immer auf Freigabe. |
 | `skillMiner.autoApplyEvidence` | `"reviewed" \| "direct-repeated"` | `"reviewed"` | Evidenzstufe für unbeaufsichtigtes Auto-Apply. `reviewed` (Default, fail-closed) verlangt `corroborated`/`trusted`-Direktchat-Belege. `direct-repeated` (explizites Opt-in) erlaubt zusätzlich mindestens zwei unabhängige, widerspruchsfreie, unbefleckte 1:1-DM-Nutzerbelege (`observed`); Gruppen-, Kanal-, Nicht-DM-, Nicht-Nutzer-, Alt- oder Injection-Belege bleiben immer gesperrt. |
+| `skillMiner.autoApplyMinConfidence` | `number \| null` (0 bis 1) | aus (`null`) | Option. Auto-Apply wendet nur an, wenn die Konfidenz des Vorschlags mindestens so hoch ist, zusätzlich zur Belegregel (UND). Fehlende Konfidenz gilt als unter der Schwelle; ungültige Werte schalten sie aus. Eine Freigabe durch einen Menschen ignoriert sie. Geschützte Einstellung. |
+| `skillMiner.hostSync.enabled` | boolean | `false` | Option. Liest Änderungsfeed und Liste des OpenClaw Skill Workshops, zeigt Host-Zustand, Ereignisse und fremde Entwürfe im Dashboard und in Telegram und schaltet „Wiederherstellen und freigeben“ sowie Übernehmen/Verwerfen fremder Entwürfe frei (nur Admin). Ohne den Schalter keine zusätzlichen Host-Aufrufe. Siehe `docs/skill-workshop-sync.md`. Der Schema-Default bleibt `false`; „PLUR1BUS führt“ (Modus `propose` plus dieser Schalter) wird nur auf eine Nutzeraktion gesetzt (Installer, `/plur1bus setup skills`, Dashboard-Knopf), siehe Abschnitt „Default: PLUR1BUS leads“ dort. |
+| `skillMiner.hostSync.minRefreshSeconds` | number (30 bis 3600) | `300` | Mindestabstand zwischen zwei Host-Runden des Abgleichs. Es gibt keinen eigenen Timer. |
 
 Angewandt wird über denselben Weg wie eine manuelle Freigabe: Workshop-Entwurf
 prüfen, hash-gebunden anwenden, Belegerinnerungen auf `corroborated` heben.
@@ -1339,7 +1461,7 @@ schreiben, was dort nicht steht, gleich was ein Formular behauptet.
 | Skill Miner | `skillMiner.autoApply` |
 | Merging | `merging.autoApply` |
 | Garbage Collection | `gc.maxMemoryCount` — abgewiesen unter dem größten laufenden Bestand |
-| Critical Push | `criticalPush.maxPerDay` |
+| Critical Push | `criticalPush.maxPerDay`, `criticalPush.lookbackHours`, `criticalPush.maxCardsPerRun` |
 | Neo Layer | `llmRouter.errorDiagnostics` |
 | Continuity Engine | `associativeRecall`, `patternSurfacing`, `tasteGate`, `overlays`, `contradictionDetection`, `doctor` (je `.enabled`) |
 | REM | `dreaming.narrative.enabled`, `.diary`, `.storeAsMemory` |
@@ -1484,6 +1606,16 @@ Modell-Einstellungen.
 in der Push-Karte ausgeblendet wird; `zugang_passwort` ist immer ausgeblendet.
 Seit 7.12.2 zeigt der Push fuer alle anderen Typen die bereinigte Vorschau, weil
 er nur in den Direktchat des Besitzers geht und dessen eigene Aussage zitiert.
+
+`criticalPush.lookbackHours` (1–168, Standard 24) bestimmt, wie weit der Lauf
+`classify-recent` nach noch nicht eingestuften Karten sucht; eingestufte Karten
+werden nie erneut angesehen. `criticalPush.maxCardsPerRun` (1–500, Standard 100)
+begrenzt die Karten je Lauf, neueste zuerst; der Rest folgt in den nächsten
+Läufen, solange er im Fenster liegt. `criticalPush.maxPerDay` (Standard 3) wird
+nach jedem Push fortgezählt und gilt je Kalendertag in der Zeitzone aus `timezone`, sonst der Systemzeit des Gateways, nicht
+mehr nach UTC. `maxCardsPerRun` wirkt nie über den Adapter-Scan hinaus (500
+Zeilen, neueste zuerst aus bis zu 5.000 gelesenen). Beim Umstellungstag können
+UTC- und lokaler Zähler einmalig zwei Kontingente ergeben.
 
 Seit 7.16.10 kommt jede Karte als eigene Telegram-Nachricht mit den Knöpfen
 „✅ Annehmen“ und „❌ Ablehnen“ (`criticalPush.buttons`, Standard `true`). Ein
@@ -1872,9 +2004,82 @@ Originalstelle. Überschrift und Zitat teilen sich im Prompt 400 Zeichen. Auch
 `full_text: true` geben beide Werkzeuge den vollständigen gefundenen Abschnitt aus.
 
 `schicht15.maxPromotionsPerRun` begrenzt die Übernahmen in die KNOWLEDGE.md je
-24-Stunden-Fenster (0 = unbegrenzt). Bis 7.12.2 wurde die lebenslange Zahl
+24-Stunden-Fenster (0 = unbegrenzt). Der Stempel einer Übernahme ist der
+Laufbeginn, und das Standardfenster hat 90 Minuten Toleranz: ein Lauf, der einen
+Tag später (auch 23 Stunden bei Sommerzeit) startet, zählt die Übernahmen des
+Vortags nicht mit, ein zweiter Lauf am selben Tag schon. Bis 7.12.2 wurde die lebenslange Zahl
 verglichen, was einen Workspace nach dem Erreichen des Limits dauerhaft
 blockierte.
+
+`knowledge_update` schreibt nur ein vollständiges Ergebnis. Es verwirft die
+Antwort („result discarded“, Datei und Warteschlange bleiben unverändert), wenn
+der Host „length“ meldet, die Ausgabe am Token-Limit endet, die letzte Zeile ein
+Bruchstück ist oder die Antwort deutlich kürzer als der Bestand ist (unter 60 %,
+ohne Host-Angaben unter 85 %). Eine Erinnerung zählt erst als übernommen, wenn
+ihre markanten Wörter im neuen Text stehen.
+
+### Ausgabelimit für KNOWLEDGE.md
+
+Seit 7.27.2 begrenzt `schicht15.knowledgeMaxTokens` die Ausgabe je Modellaufruf
+auf standardmäßig **32.000 Token**. Für einzelne Agenten hat
+`schicht15.agents.<agentId>.knowledgeMaxTokens` Vorrang. Erlaubt sind ganze
+Zahlen von 4.000 bis 128.000. Fehlt der Agentenwert, gilt das globale Limit.
+Erhält das Plugin einen ungültigen Wert, warnt es und verwendet 32.000 Token.
+Das Host-Schema kann ungültige Einträge bereits beim Einlesen ablehnen.
+
+Im folgenden Ausschnitt der Plugin-Konfiguration hat `main` ein Limit von
+64.000 Token. Alle anderen Agenten verwenden 40.000 Token.
+
+```json
+{
+  "schicht15": {
+    "knowledgeMaxTokens": 40000,
+    "agents": {
+      "main": { "knowledgeMaxTokens": 64000 }
+    }
+  }
+}
+```
+
+Unter **Modelle & Agenten → Chat-Modell** zeigt das Dashboard für jeden
+Chat-Agenten das wirksame Limit, seine Quelle (Agent, global oder Standard)
+und die daraus berechnete Kapazität in Zeichen.
+Mit `controlUi.writeActions: "all"` und `operator.write` kannst du den Wert
+speichern oder über **Agentenwert entfernen** wieder das globale Limit übernehmen.
+Die Änderung gilt ab dem nächsten Lauf ohne Hot-Reload oder Gateway-Neustart.
+
+Das angeforderte Budget wächst mit der Länge von Bestand und neuen Einträgen.
+Für 25.000 Zeichen Bestand und 24 Karten à 530 Zeichen reicht das Standardlimit,
+sofern das separate Übernahmelimit genügend Karten zulässt. Dieselbe Obergrenze
+gilt für die Verdichtung. Das Zeitlimit je Aufruf beträgt 25 ms pro angefordertem
+Token, mindestens 30 und höchstens 900 Sekunden. Modell und Anbieter können
+engere Grenzen setzen. Der Abgleich mit `scripts/knowledge-align.mjs` schätzt
+die nötigen Nächte anhand der aktuellen Dateigröße, der Kartenlängen und beider
+Limits. Muss zuerst verdichtet werden, bleibt die Zahl offen.
+
+Für den Textkörper ohne Frontmatter, die neuen Karten und den Kuratorhinweis
+stehen zusammen `⌊(Tokenlimit − 1.500) × 2 / 1,15⌋` Zeichen zur Verfügung.
+Die Rechnung reserviert 1.500 Token und berücksichtigt 15 % Sicherheitsaufschlag.
+Der Lauf nutzt die volle Kapazität für Karten in Warteschlangenreihenfolge.
+Die übrigen Karten bleiben offen und ohne Stempel.
+
+Nach der Integration verdichtet `knowledge_update` den Textkörper, sobald er
+**mehr als 85 %** der Kapazität belegt. Passt vor der Integration keine Karte
+neben den Bestand, verdichtet das Modell ihn vorab. Beide Durchgänge zielen
+auf **rund 60 %** der Kapazität, damit Platz für mehrere weitere Karten bleibt.
+Eine feste Zeilengrenze entfällt. Beim Standardlimit von 32.000 Token passen
+53.043 Zeichen in einen Aufruf. Die Verdichtung nach der Integration beginnt
+bei 45.087 Zeichen und zielt auf 31.826 Zeichen. Das Ergebnis muss alle gerade
+übernommenen Karten enthalten.
+
+Für die Verdichtung gelten eigene Prüfungen. Das Ergebnis muss mindestens
+10 % kürzer sein. Bei der Vorverdichtung genügt eine kleinere Kürzung, wenn
+sie Platz für eine Karte schafft. Als Untergrenze gegen zu starke Kürzungen
+gelten 35 % des Ausgangstextes. Übersteigt der Ausgangstext die Kapazität,
+gilt stattdessen die Hälfte der angestrebten Zeichenzahl als Untergrenze.
+Abgeschnittene oder leere Antworten, Ablehnungen und Ergebnisse mit verlorener
+Markdown-Struktur werden verworfen. Scheitert die nötige Vorverdichtung, meldet das Log
+„Operator-Eingriff noetig“.
 
 ---
 

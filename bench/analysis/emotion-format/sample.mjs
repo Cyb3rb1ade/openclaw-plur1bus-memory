@@ -5,9 +5,13 @@
  */
 import { join } from "node:path";
 import { writeFileSync } from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-const BASE = "/root/.openclaw/memory/lancedb-namespaced";
-const AGENTS = ["main", "bernhardine"];
+const RELEASE = process.env.PLUR1BUS_RELEASE || fileURLToPath(new URL("../../../", import.meta.url));
+// Basisverzeichnis der Agenten-Stores und Agenten-Ids, beides Pflicht.
+const BASE = process.env.BENCH_LANCEDB_BASE;
+const AGENTS = (process.env.BENCH_AGENTS || "").split(",").map((s) => s.trim()).filter(Boolean);
+if (!BASE || AGENTS.length === 0) throw new Error("BENCH_LANCEDB_BASE und BENCH_AGENTS (kommagetrennt) sind Pflicht");
 const N = Number(process.env.SAMPLE_N || 60);
 const OUT = new URL("./sample.jsonl", import.meta.url).pathname;
 
@@ -21,7 +25,7 @@ function rng(seed) {
   };
 }
 
-const lancedb = await import("/root/.openclaw/plur1bus-release/node_modules/@lancedb/lancedb/dist/index.js");
+const lancedb = await import(pathToFileURL(join(RELEASE, "node_modules/@lancedb/lancedb/dist/index.js")).href);
 
 const rows = [];
 for (const agentId of AGENTS) {

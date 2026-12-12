@@ -1040,3 +1040,14 @@ test("caller validation bypasses invalid pre-existing memory and persisted respo
  assert.equal(calls,1);
  assert.equal(cache.getMetrics("agent-a").persistHits,0);
 });
+
+test("a result with stopReason length is not stored, a stop result is", async () => {
+  let calls = 0;
+  const cache = createLlmResultCache({ ttlMs: 60_000 });
+  const cut = async () => ({ ...result(`cut-${++calls}`), stopReason: "length" });
+  assert.equal((await cache.getOrCompute(request(), cut)).text, "cut-1");
+  assert.equal((await cache.getOrCompute(request(), cut)).text, "cut-2");
+  const ok = async () => ({ ...result(`ok-${++calls}`), stopReason: "stop" });
+  assert.equal((await cache.getOrCompute(request(), ok)).text, "ok-3");
+  assert.equal((await cache.getOrCompute(request(), ok)).text, "ok-3");
+});

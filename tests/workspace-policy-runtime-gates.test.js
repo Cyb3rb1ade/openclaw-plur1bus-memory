@@ -50,7 +50,8 @@ describe("workspace policy runtime gates", () => {
     );
     assert.ok(indexDecisionCalls + engineDecisionCalls >= 4);
     assert.ok(allRuntimeSources.some(
-      (source) => /if \(!workspacePolicyGuard\.automatic\(memoryCtx\)\.allowed\) return undefined;/.test(source)
+      (source) => /const captureGate = workspacePolicyGuard\.automatic\(memoryCtx\);/.test(source)
+        && /if \(!captureGate\.allowed\) \{[^]*?return undefined;\s*\}/.test(source)
     ));
   });
 

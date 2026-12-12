@@ -453,10 +453,11 @@ function agentWorkspaceDir(hostConfig, agentId) {
  */
 export async function defaultCreateEmbedder(pluginConfig, options) {
   const pluginDir = dirname(dirname(fileURLToPath(import.meta.url)));
-  const [{ normalizeEmbeddingConfig }, { createEmbeddingProvider }] = await Promise.all([
+  const [{ assertScriptEmbeddingSupported, normalizeEmbeddingConfig }, { createEmbeddingProvider }] = await Promise.all([
     import(pathToFileURL(join(pluginDir, "lib", "providers", "config-normalize.js")).href),
     import(pathToFileURL(join(pluginDir, "lib", "providers", "factory.js")).href),
   ]);
+  assertScriptEmbeddingSupported(pluginConfig?.embedding, "reembed-clean");
   const normalized = normalizeEmbeddingConfig(pluginConfig?.embedding || {}, {
     acceptNonCommercialLicense: pluginConfig?.modelPreparation?.acceptNonCommercialLicense === true,
   });

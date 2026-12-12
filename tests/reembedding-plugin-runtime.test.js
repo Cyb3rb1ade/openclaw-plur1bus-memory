@@ -79,6 +79,26 @@ describe("reembedding OpenClaw operator runtime", () => {
     assert.deepStrictEqual(calls.map(([name]) => name), ["apply", "validate", "resume", "validate"]);
   });
 
+  it("leaves a driver-managed (copy) migration in validating without calling coordinator.validate", async () => {
+    const calls = [];
+    const coordinator = {
+      status: async () => null,
+      plan: async () => ({}),
+      apply: async () => ({}),
+      resume: async (request) => { calls.push("resume"); return { id: request.id, state: "validating", receipts: { copy: { phase: "validate" } } }; },
+      validate: async () => { calls.push("validate"); throw new Error("reembedding migration is driver-managed; resume it with run or validate --catch-up"); },
+    };
+    const handlers = createReembeddingGatewayHandlers({
+      coordinator,
+      switchRuntime: { switchGeneration: async () => ({}), planManualRollback: async () => ({}) },
+    });
+    const response = captureResponse();
+    await handlers.resume({ params: { id: "migration-1", token: "confirmation-token" }, respond: response.respond });
+    assert.equal(response.calls[0][0], true, JSON.stringify(response.calls));
+    assert.equal(response.calls[0][1].migration.state, "validating");
+    assert.deepStrictEqual(calls, ["resume"]);
+  });
+
   it("rejects credential material and unknown request fields before coordinator access", async () => {
     let plans = 0;
     const handlers = createReembeddingGatewayHandlers({

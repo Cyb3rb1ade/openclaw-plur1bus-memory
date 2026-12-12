@@ -287,6 +287,8 @@ describe("quarantined LanceDB reembedding generations", () => {
     const userTable = await userDb.createTable("memories", [{ ...rows[1], id: "44444444-4444-4444-8444-444444444444" }]);
     mkdirSync(join(colocatedRoot, "control"), { recursive: true });
     mkdirSync(join(colocatedRoot, "generations"), { recursive: true });
+    // The destructive-op log and the egress audit write here; a dot directory is never an agent partition.
+    mkdirSync(join(colocatedRoot, ".adaptive-learning"), { recursive: true });
     const backend = createLanceGenerationBackend({
       stateRoot: colocatedRoot,
       activeRoot: colocatedRoot,

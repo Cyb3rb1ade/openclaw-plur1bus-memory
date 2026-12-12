@@ -353,3 +353,22 @@ describe("runSelftest", () => {
     }
   });
 });
+
+describe("S-5 (7.27.0): skill notes in the warnings", () => {
+  const withMode = (mode, source, pluginConfig = {}) => ({ hostSkillWorkshop: { mode, source }, pluginConfig: { skillMiner: { enabled: true }, ...pluginConfig } });
+  it("warns skill-curator-auto when the curator runs on auto with the miner on, and stays ok", async () => {
+    const report = await run(sandbox(), withMode("auto", "default"));
+    assert.ok(report.warnings.includes("skill-curator-auto"));
+    assert.equal(report.ok, true);
+  });
+  it("warns skill-sync-off for propose without the sync, not with it", async () => {
+    assert.ok((await run(sandbox(), withMode("propose", "config"))).warnings.includes("skill-sync-off"));
+    const on = await run(sandbox(), withMode("propose", "config", { skillMiner: { enabled: true, hostSync: { enabled: true } } }));
+    assert.equal(on.warnings.some((code) => code.startsWith("skill-")), false);
+  });
+  it("gives no skill warning without the resolved value, with the miner off, or for mode off", async () => {
+    assert.equal((await run(sandbox(), { pluginConfig: { skillMiner: { enabled: true } } })).warnings.some((code) => code.startsWith("skill-")), false);
+    assert.equal((await run(sandbox(), withMode("auto", "default", { skillMiner: { enabled: false } }))).warnings.some((code) => code === "skill-curator-auto"), false);
+    assert.equal((await run(sandbox(), withMode("off", "config"))).warnings.some((code) => code.startsWith("skill-")), false);
+  });
+});

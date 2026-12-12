@@ -3,11 +3,9 @@
  * own config at run time.
  *
  * The engine reads its config once, from createEngine's `config` argument
- * (every key is readAt "construction" in 1.9.0). The exception is a
- * verification read: the re-embedding switch probe re-reads
- * `reembedding.activeGeneration` to confirm the host has switched. Paths that
- * may be re-read are listed in HOST_REREAD_PATHS; this list is deliberately not
- * `livePaths()` — a re-read does not make a key live.
+ * and re-reads only the paths in HOST_REREAD_PATHS for the re-embedding
+ * switch probe, experience levels and knowledge_update budgets. The schema
+ * still describes the initial construction-time read.
  *
  * Hosts differ in what `config()` returns: OpenClaw returns the whole host
  * config with the engine's config under its plugin entry (and may expose a
@@ -15,11 +13,14 @@
  * returns the engine config itself.
  */
 
+import { getProcessSingleton } from "../../lib/process-singleton.js";
+import { resolveKnowledgeBudget } from "../../lib/knowledge-update-budget.js";
+
 /** The engine's entry key in an OpenClaw-style host config. */
 export const PLUGIN_CONFIG_KEY = "memory-lancedb-namespaced";
 
 /** Config paths the engine may re-read from the host at run time. */
-export const HOST_REREAD_PATHS = Object.freeze(["reembedding.activeGeneration", "experience"]);
+export const HOST_REREAD_PATHS = Object.freeze(["reembedding.activeGeneration", "experience", "schicht15.knowledgeMaxTokens", "schicht15.agents"]);
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -65,4 +66,43 @@ export function readLiveConfigValue(host, path) {
     value = value[segment];
   }
   return value;
+}
+
+// Like experience.*, afterWrite "none" can leave runtime.config.current()
+// behind the file. Share only the changed numeric leaf across registrations.
+const pendingBudgets = () => getProcessSingleton("plur1bus.knowledge.budgets.v1", () => new Map());
+
+/**
+ * Publish a committed dashboard change until the host snapshot catches up.
+ * @param {string} agentId
+ * @param {number|undefined} before Host value before the write.
+ * @param {number|undefined} written Undefined removes the override.
+ */
+export function publishKnowledgeBudget(agentId, before, written) {
+  if (before === written) pendingBudgets().delete(agentId);
+  else pendingBudgets().set(agentId, { before, written });
+}
+
+/**
+ * Read one consistent budget for a run or dashboard row. A host change to
+ * the same leaf supersedes our overlay, including a change made externally.
+ * @param {object} host
+ * @param {string} agentId
+ * @param {object} fallback Construction-time promotion settings.
+ * @returns {{cap: number, source: string}}
+ */
+export function liveKnowledgeBudget(host, agentId, fallback) {
+  const raw = livePluginConfig(host);
+  const settings = raw == null || (host.runtime == null && !Object.hasOwn(raw, "schicht15"))
+    ? fallback : raw.schicht15;
+  const pending = pendingBudgets().get(agentId);
+  if (pending) {
+    if (raw == null || settings?.agents?.[agentId]?.knowledgeMaxTokens === pending.before) {
+      return pending.written === undefined
+        ? resolveKnowledgeBudget(settings, undefined, host.logger)
+        : { cap: pending.written, source: "agent" };
+    }
+    pendingBudgets().delete(agentId);
+  }
+  return resolveKnowledgeBudget(settings, agentId, host.logger);
 }

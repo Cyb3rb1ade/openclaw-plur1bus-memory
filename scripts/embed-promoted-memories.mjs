@@ -194,10 +194,11 @@ export async function runCli(argv, runtime = {}) {
       apply: options.apply,
       createEmbedder: async () => {
         if (typeof runtime.createEmbedder === "function") return runtime.createEmbedder(pluginConfig);
-        const [{ normalizeEmbeddingConfig }, { createEmbeddingProvider }] = await Promise.all([
+        const [{ assertScriptEmbeddingSupported, normalizeEmbeddingConfig }, { createEmbeddingProvider }] = await Promise.all([
           import(pathToFileURL(join(pluginDir, "lib", "providers", "config-normalize.js")).href),
           import(pathToFileURL(join(pluginDir, "lib", "providers", "factory.js")).href),
         ]);
+        assertScriptEmbeddingSupported(pluginConfig.embedding, "embed-promoted-memories");
         const normalized = normalizeEmbeddingConfig(pluginConfig.embedding || {}, {
           acceptNonCommercialLicense: pluginConfig.modelPreparation?.acceptNonCommercialLicense === true,
         });

@@ -1,0 +1,94 @@
+{
+ "unit": "reranker input tokens as billed (meta.billed_units.input_tokens)",
+ "model": "rerank-v5.0-fast unless stated",
+ "runs": [
+  {
+   "run": "Retrieval arms B0/C1 on LOCOMO (27 Nov, 7.21.8)",
+   "confirmedInputTokens": 5911294,
+   "unconfirmedInputTokens": 0,
+   "calls": 872,
+   "failedCalls": 0,
+   "capInputTokens": 6500000
+  },
+  {
+   "run": "GMB Technology baseline recall (28-29 Nov, 7.21.8)",
+   "confirmedInputTokens": 2608559,
+   "unconfirmedInputTokens": 0,
+   "calls": 213,
+   "failedCalls": 0,
+   "capInputTokens": 3500000
+  },
+  {
+   "run": "Lexical arm paid run (29 Nov)",
+   "confirmedInputTokens": 625882,
+   "unconfirmedInputTokens": 0,
+   "calls": 632,
+   "failedCalls": 0,
+   "capInputTokens": 1500000
+  },
+  {
+   "run": "Revision arm paid run (29 Nov)",
+   "confirmedInputTokens": 67783,
+   "unconfirmedInputTokens": 0,
+   "calls": 65,
+   "failedCalls": 0,
+   "capInputTokens": 200000
+  },
+  {
+   "run": "Held-out domain recalls, base and revision-arm variants (30 Nov)",
+   "confirmedInputTokens": 1268236,
+   "unconfirmedInputTokens": 0,
+   "calls": 208,
+   "failedCalls": 0,
+   "capInputTokens": 3500000
+  },
+  {
+   "run": "Context index panel (30 Nov)",
+   "confirmedInputTokens": 3862562,
+   "unconfirmedInputTokens": 0,
+   "calls": 200,
+   "failedCalls": 0,
+   "capInputTokens": 6000000
+  },
+  {
+   "run": "LOCOMO/LongMemEval cross-check (30 Nov - 1 Dec)",
+   "confirmedInputTokens": 4489832,
+   "unconfirmedInputTokens": 0,
+   "calls": 500,
+   "failedCalls": 0,
+   "capInputTokens": 5200000
+  },
+  {
+   "run": "Full run 7.21.11 (1 Dec)",
+   "confirmedInputTokens": 24242047,
+   "unconfirmedInputTokens": 26928,
+   "calls": 2680,
+   "failedCalls": 1,
+   "capInputTokens": 42000000
+  },
+  {
+   "run": "Reranker header test (1 Dec)",
+   "confirmedInputTokens": 3800119,
+   "unconfirmedInputTokens": 0,
+   "calls": 430,
+   "failedCalls": 0,
+   "capInputTokens": 5900000
+  },
+  {
+   "run": "Reranker header, all questions (1-2 Dec)",
+   "confirmedInputTokens": 5028675,
+   "unconfirmedInputTokens": 0,
+   "calls": 499,
+   "failedCalls": 0,
+   "capInputTokens": 8200000
+  },
+  {
+   "run": "Cohere pro model and relevant spans (2 Dec)",
+   "confirmedInputTokens": 5012804,
+   "unconfirmedInputTokens": 0,
+   "calls": 427,
+   "failedCalls": 0,
+   "capInputTokens": 6000000
+  }
+ ]
+}

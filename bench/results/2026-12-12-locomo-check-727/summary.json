@@ -1,0 +1,63 @@
+{
+  "name": "7.27.0 paired LOCOMO check",
+  "date": "2026-12-12",
+  "version": "7.27.0",
+  "commit": "002201ea",
+  "reference": { "version": "7.21.11", "date": "2026-12-01", "locomoOverall": 0.799, "locomoQuestions": 1540 },
+  "sample": {
+    "n": 180,
+    "population": 1540,
+    "categories": [1, 2, 3, 4],
+    "conversations": 10,
+    "design": "stratified by conversation x category (40 cells), proportional, rank by SHA-256 of seed and id, same question ids as the reference run",
+    "seed": "20261212-t727",
+    "perCategoryN": { "1": 32, "2": 38, "3": 13, "4": 97 }
+  },
+  "protocol": {
+    "answerModel": "gpt-6.2-sol",
+    "judgeModel": "gpt-6.1-terra",
+    "embeddings": "text-embedding-3-large",
+    "embeddingDimensions": 3072,
+    "reranker": "rerank-v5.0-fast",
+    "topN": 30,
+    "candidateTopK": 100,
+    "lexicalArm": { "enabled": true, "timeoutMs": 2000 },
+    "render": "prod",
+    "answersPerQuestion": 1,
+    "ingest": "fresh, all ten conversations, 7.27.0"
+  },
+  "rule": {
+    "similarIf": "abs(difference) <= 3.0 pp and paired bootstrap 95 % CI contains 0",
+    "bootstrap": { "draws": 10000, "seed": 20261212, "interval": "percentile 2.5 / 97.5" },
+    "preRegistered": true
+  },
+  "result": {
+    "accuracyReference": 0.7944,
+    "correctReference": 143,
+    "accuracy727": 0.7889,
+    "correct727": 142,
+    "differencePp": -0.56,
+    "ci95Pp": [-2.78, 1.67],
+    "onlyReferenceCorrect": 3,
+    "only727Correct": 2,
+    "errorSlots": 0,
+    "rerankApplied": 180,
+    "verdict": "similar"
+  },
+  "byCategory": {
+    "1": { "n": 32, "accuracyReference": 0.7188, "accuracy727": 0.75, "onlyReferenceCorrect": 0, "only727Correct": 1 },
+    "2": { "n": 38, "accuracyReference": 0.8158, "accuracy727": 0.7632, "onlyReferenceCorrect": 2, "only727Correct": 0 },
+    "3": { "n": 13, "accuracyReference": 0.2308, "accuracy727": 0.2308, "onlyReferenceCorrect": 0, "only727Correct": 0 },
+    "4": { "n": 97, "accuracyReference": 0.8866, "accuracy727": 0.8866, "onlyReferenceCorrect": 1, "only727Correct": 1 }
+  },
+  "cost": {
+    "cohereTokens": 862072,
+    "cohereCalls": 144,
+    "cohereCap": 1000000,
+    "embeddingTokens": 277605,
+    "embeddingCap": 1000000,
+    "decisionModelCalls": 19,
+    "decisionModelCap": 2000
+  },
+  "limitation": "Excludes regressions larger than about 3 pp; does not show equality to within 1 pp. LongMemEval-S and GroupMemBench were not re-run."
+}

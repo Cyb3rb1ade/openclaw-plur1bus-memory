@@ -1,0 +1,7 @@
+{"date":"2026-11-23","plugin":"7.20.2","dataset":"LOCOMO cat1-4 (conv-30/44/50)","questions":362,
+ "answerModel":"claude-sonnet-5-5 (gateway agent)","judge":"deepseek-v4-pro",
+ "run1":{"valid":false,"correct":96,"reason":"answer template sent with each question polluted recall via capture"},
+ "run2":{"valid":true,"correct":257,"accuracy":0.710,
+         "byCategory":{"cat1":[34,73],"cat2":[61,82],"cat3":[7,14],"cat4":[155,193]},
+         "medianAgentSeconds":12.6},
+ "harness7_20_2":{"correct":245,"accuracy":0.677,"answerModel":"deepseek flash"}}

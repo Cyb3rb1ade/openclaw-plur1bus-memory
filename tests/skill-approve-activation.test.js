@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeProposal, readProposals, patchProposal } from "../lib/jobs/skill-miner/proposal-writer.js";
-import { activateSkillProposal, rejectSkillProposal } from "../lib/telegram-commands/skill-commands.js";
+import { activateSkillProposal, approveProposal, rejectSkillProposal } from "../lib/telegram-commands/skill-commands.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
 function workspace() {
@@ -137,4 +137,40 @@ describe("skill approve activation", () => {
     rmSync(dir, { recursive: true, force: true });
     rmSync(rejectDir, { recursive: true, force: true });
   });
+});
+
+describe("T-U2: approving an extension of an archived Workshop skill", () => {
+  for (const lang of ["de", "en"]) {
+    it(`tells (${lang}) which skill is archived instead of the generic apply failure`, async () => {
+      const dir = workspace();
+      // An extension needs its base proposal to pass writeProposal; the ledger line is written directly.
+      mkdirSync(join(dir, ".adaptive-learning"), { recursive: true });
+      writeFileSync(join(dir, ".adaptive-learning", "skill-proposals.jsonl"), `${JSON.stringify({
+        id: "11111111-1111-4111-8111-111111111111",
+        skillName: "weekly-deploy",
+        skillTitle: "Weekly Deploy",
+        instructions: "Backup then deploy",
+        updateOf: "22222222-2222-4222-8222-222222222222",
+        agentId: "main",
+        status: "pending_review",
+        evidence: { memoryIds: [], score: 4, llmConfidence: 0.9, grade: "unreviewed-legacy" },
+        openClawWorkshop: { proposalId: "draft-1", revisionHash: "a".repeat(64), status: "pending", operation: "update", baseContentHash: "b".repeat(64) },
+      })}\n`, "utf8");
+      let applyCalls = 0;
+      const skillWorkshop = {
+        async inspectProposal() {
+          return { proposalId: "draft-1", skillName: "weekly-deploy", revisionHash: "a".repeat(64), status: "pending", targetArchived: true };
+        },
+        async applyProposal() { applyCalls++; return { proposalId: "draft-1", status: "applied" }; },
+      };
+      const result = await approveProposal(dir, "11111111-1111-4111-8111-111111111111", { lang, skillWorkshop, agentId: "main" });
+      assert.equal(result.ok, false);
+      assert.equal(result.reason, "workshop_target_archived");
+      assert.match(result.text, /weekly-deploy/);
+      assert.match(result.text, lang === "de" ? /archiviert/ : /archived/);
+      assert.doesNotMatch(result.text, /apply failed|abgebrochen: OpenClaw/);
+      assert.equal(applyCalls, 0);
+      assert.equal(readProposals(dir)[0].status, "pending_review");
+    });
+  }
 });

@@ -184,3 +184,34 @@ test('legacy generation fingerprints remain loadable while complete identity is 
     assert.equal(result[0].length, 384);
   } finally { await migrated.close({ budgetMs: 5000 }); }
 });
+
+test('embedBatch through the identity proxy keeps agentId and signal for both call forms', async () => {
+  const root = makeTempDir('embed-batch-proxy-');
+  const seen = [];
+  const recorder = (tag) => ({
+    embed: async () => [0, 1, 0], embedQuery: async () => [0, 1, 0], embedPassage: async () => [0, 1, 0], shutdown: async () => {},
+    embedBatch: async (texts, ...rest) => { seen.push({ tag, texts, rest }); return texts.map(() => [0, 1, 0]); },
+  });
+  const flat = { ...recorder('default'), embed: async () => Array(384).fill(0.1) };
+  const other = recorder('route-b');
+  const engine = createEngine(createStubHost({ stateDir: join(root, 'state') }), {
+    baseDbPath: join(root, 'stores'), autoCapture: false, autoRecall: false,
+    neo: { enabled: false }, gc: { enabled: false }, obsidianBridge: { enabled: false }, dreaming: { enabled: false }, skillMiner: { enabled: false },
+    embedding: { provider: 'local-transformers', local: { model: 'intfloat/multilingual-e5-small', dimensions: 384 }, routes: [{ agentId: 'agent-b', identity: b }] },
+  }, { internals: { embeddings: flat, identityProviders: new Map([[identityId(b), other]]) } });
+  try {
+    const embeddings = internalsOf(engine).embeddings;
+    const signal = new AbortController().signal;
+    await embeddings.embedBatch(['x'], 3, { agentId: 'agent-b', signal });
+    await embeddings.embedBatch(['y'], { agentId: 'agent-b', signal });
+    await embeddings.embedBatch(['z'], 3, { agentId: 'agent-a', signal });
+    await embeddings.embedBatch(['w']);
+    assert.deepEqual(seen.map(s => s.tag), ['route-b', 'route-b', 'default', 'default']);
+    for (const call of seen.slice(0, 3)) {
+      const options = call.rest.find(arg => arg && typeof arg === 'object');
+      assert.equal(options.signal, signal);
+      assert.equal(options.agentId, call.tag === 'route-b' ? 'agent-b' : 'agent-a');
+    }
+    assert.equal(seen[0].rest[0], 3);
+  } finally { await engine.close({ budgetMs: 5000 }); rmSync(root, { recursive: true, force: true }); }
+});

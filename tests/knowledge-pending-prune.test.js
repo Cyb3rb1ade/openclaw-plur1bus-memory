@@ -110,3 +110,22 @@ describe("selectSafeUuids", () => {
     assert.throws(() => selectSafeUuids("nope"), /not an array/);
   });
 });
+
+describe("markKnowledgePendingVerifyFailures", () => {
+  it("persists the miss count through the queue file and drops the entry at the limit", async () => {
+    const { makeTempDir } = await import("./helpers/temp-dir.js");
+    const { trackKnowledgePending, readKnowledgePending, markKnowledgePendingVerifyFailures } = await import("../engine/knowledge/knowledge-pending.js");
+    const dir = makeTempDir("ku-verify-fail-");
+    trackKnowledgePending(dir, { memoryId: ID_A, sourceAgent: "main" });
+    trackKnowledgePending(dir, { memoryId: ID_B, sourceAgent: "main" });
+    const key = readKnowledgePending(dir).pending.find((p) => p.memoryId === ID_A).key;
+    assert.deepEqual(markKnowledgePendingVerifyFailures(dir, [key]).dropped, []);
+    assert.equal(readKnowledgePending(dir).pending.find((p) => p.memoryId === ID_A).verifyFailures, 1);
+    markKnowledgePendingVerifyFailures(dir, [key]);
+    assert.equal(readKnowledgePending(dir).pending.find((p) => p.memoryId === ID_A).verifyFailures, 2);
+    assert.deepEqual(markKnowledgePendingVerifyFailures(dir, [key]).dropped, [key]);
+    const left = readKnowledgePending(dir).pending;
+    assert.deepEqual(left.map((p) => p.memoryId), [ID_B]);
+    assert.equal(left[0].verifyFailures, undefined);
+  });
+});

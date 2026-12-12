@@ -48,6 +48,8 @@ export class AgentDbPool {
     halfLifeOverrides = {},
     identity = null,
     identityForStore = null,
+    writeGate = null,
+    extraFields = [],
   } = {}) {
     if (pathGuard !== null && typeof pathGuard !== "function") {
       throw new TypeError("AgentDbPool pathGuard must be a function");
@@ -75,6 +77,8 @@ export class AgentDbPool {
     this.vectorDim = vectorDim;
     this.identity = identity;
     this.identityForStore = identityForStore;
+    this.writeGate = writeGate;
+    this.extraFields = extraFields;
     this.logger = logger;
     this.readOnly = readOnly === true;
     this.pathGuard = pathGuard;
@@ -197,6 +201,8 @@ export class AgentDbPool {
         identity,
         readOnly: this.readOnly,
         halfLifeOverrides: this.halfLifeOverrides,
+        writeGate: this.writeGate,
+        extraFields: this.extraFields,
         pathGuard: this.secureRouting
           ? () => this._assertSecureAgentCapability(id, directoryCapability)
           : () => this._assertAgentPath(id),

@@ -1,5 +1,5 @@
 /**
- * tests/engine-reembedding-validate.test.js — contract 1.17.0
+ * tests/engine-reembedding-validate.test.js — contract 1.18.0
  * `admin.reembedding.validate`:
  *   - the facade passes the call to the coordinator unchanged;
  *   - plan → apply → validate on a real temp LanceDB store reaches
@@ -98,7 +98,7 @@ async function planAndCopy(engine, id) {
   return record;
 }
 
-describe("admin.reembedding.validate (contract 1.17.0)", () => {
+describe("admin.reembedding.validate (contract 1.18.0)", () => {
   it("is on the facade and reaches the coordinator with its argument", async () => {
     const calls = [];
     const coordinator = {
@@ -110,7 +110,7 @@ describe("admin.reembedding.validate (contract 1.17.0)", () => {
       internals: { embeddings: flatEmbedder(), reembeddingCoordinator: coordinator },
     });
     try {
-      assert.equal(engine.contract, "1.17.0");
+      assert.equal(engine.contract, "1.18.0");
       assert.equal(typeof engine.admin.reembedding.validate, "function");
       assert.deepEqual(await engine.admin.reembedding.validate({ id: "m1" }), { id: "m1", state: "ready_to_switch" });
       assert.deepEqual(calls, [[{ id: "m1" }]]);

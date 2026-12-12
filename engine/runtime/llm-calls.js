@@ -5,7 +5,7 @@
  * imports what the host registration still uses and re-exports the public names.
  */
 
-import { callLlm as callOpenAiLlm } from "../../lib/llm-call.js";
+import { callLlmDetailed as callOpenAiLlm } from "../../lib/llm-call.js";
 import { completeFeatureLlm } from "../../lib/llm-router.js";
 import { LLM_RESULT_CACHE_PURPOSES, withLlmCallContext, withLlmResultCacheContext } from "../../lib/llm-result-cache.js";
 import { getOpenAI } from "../store/lancedb-loader.js";
@@ -40,6 +40,25 @@ export async function callLlmWithMetadata(messages, llmCfg) {
   });
 }
 
+/**
+ * Like {@link callLlm}, but also reports why the model stopped (`stopReason`,
+ * "length" = cut off by the token limit) and the token usage, so callers that
+ * write the answer over existing data can refuse a truncated one.
+ * @param {object[]} messages
+ * @param {object} llmCfg
+ * @returns {Promise<{text: string|null, stopReason?: string, usage?: object}>}
+ */
+async function callLlmChecked(messages, llmCfg) {
+  const result = await callLlmWithMetadata(messages, llmCfg);
+  if (result.status === "failed") throw result.error;
+  if (result.status !== "ok") return { text: null };
+  return {
+    text: result.text,
+    ...(result.stopReason ? { stopReason: result.stopReason } : {}),
+    ...(result.usage ? { usage: result.usage } : {}),
+  };
+}
+
 async function callLlm(messages, llmCfg) {
   const result = await callLlmWithMetadata(messages, llmCfg);
   if (result.status === "failed") throw result.error;
@@ -51,13 +70,17 @@ async function callLlm(messages, llmCfg) {
  * @param {object} llmCfg
  * @param {string} agentId
  * @param {string} purpose
- * @param {object} overrides
+ * @param {object} overrides `validateResult(text) => boolean` is not a model option: it
+ *   moves into the cache context, and the cache stores and replays only text it accepts.
  * @param {{agentId?: string, runtimeLlm?: object, signal?: AbortSignal}} [callContext]
  * @returns {object}
  */
 function withDeterministicLlmContext(llmCfg, agentId, purpose, overrides = {}, callContext = {}) {
+  const { validateResult, ...modelOverrides } = overrides || {};
+  const cfg = withLlmResultCacheContext({ ...llmCfg, ...modelOverrides }, agentId, purpose);
+  if (typeof validateResult === "function") cfg.resultCacheContext.validateResult = validateResult;
   return withLlmCallContext(
-    withLlmResultCacheContext({ ...llmCfg, ...overrides }, agentId, purpose),
+    cfg,
     callContext?.agentId || agentId,
     purpose,
     { runtimeLlm: callContext?.runtimeLlm, signal: callContext?.signal },
@@ -103,4 +126,4 @@ async function callMergeCheck(existingText, newText, llmCfg, agentId, callContex
   return parsed;
 }
 
-export { callLlm, withDeterministicLlmContext, callMergeCheck };
+export { callLlm, callLlmChecked, withDeterministicLlmContext, callMergeCheck };

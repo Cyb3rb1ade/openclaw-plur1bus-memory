@@ -51,6 +51,15 @@ function scheduledSupersessionAgents(host) {
   }))).map(({ id }) => id);
 }
 
+const clampInt = (value, min, max, fallback) => {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.floor(n))) : fallback;
+};
+/** criticalPush.lookbackHours: 1-168, Vorgabe 24. */
+export const criticalLookbackHours = (cpCfg) => clampInt(cpCfg?.lookbackHours, 1, 168, 24);
+/** criticalPush.maxCardsPerRun: 1-500, Vorgabe 100. */
+export const criticalMaxCardsPerRun = (cpCfg) => clampInt(cpCfg?.maxCardsPerRun, 1, 500, 100);
+
 /**
  * @param {Record<string, any>} ctx The command runner's context plus its factory-level helpers.
  * @returns {(name: string, jobCtx: object) => Promise<object>} Job body.
@@ -118,6 +127,8 @@ export function createInternalJobBodies(ctx) {
     skillLedgerDirsFor,
     skillMinerAutoApplyEffective,
     skillMinerAutoApplyEvidence,
+    skillMinerAutoApplyMinConfidence,
+    skillWorkshopSync,
     skillMinerCfg,
     skillMinerEnabled,
     skillMinerLlmCfg,
@@ -351,10 +362,13 @@ export function createInternalJobBodies(ctx) {
         const result = await runCriticalClassifier(memoryDbAdapter, internalAgent, {
           logger: host.logger,
           model: criticalModel,
-          // Ohne Konfiguration greift der Default aus
-          // findRecentUnclassified, der das 3h-Cron-Intervall überdeckt.
-          sinceMinutes: cpCfg.sinceMinutes,
+          // Rückschau in Stunden (Vorgabe 24, 1-168), Kartendeckel je Lauf und
+          // Tageslimit; der Tag wechselt nach cfg.timezone, sonst nach der
+          // lokalen Zeit des Gateways.
+          sinceMinutes: criticalLookbackHours(cpCfg) * 60,
+          maxCardsPerRun: criticalMaxCardsPerRun(cpCfg),
           maxPerDay: cpCfg.maxPerDay ?? 3,
+          timeZone: cfg.timezone || undefined,
           hideTypes: cpCfg.hideTypes,
         });
         host.logger.info(`plur1bus internal classify-recent[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(result))}`);
@@ -530,6 +544,22 @@ export function createInternalJobBodies(ctx) {
               purpose: LLM_RESULT_CACHE_PURPOSES.SKILL_EXTRACTION,
         };
         const skillRuns = [];
+        // Optional Workshop sync (default off): one forced round before the run, so archived targets and a
+        // full draft queue are known without a host call per cluster. A failure never stops the miner.
+        let hostArchivedNames;
+        let hostDraftCount;
+        if (skillWorkshopSync?.enabled) {
+          try {
+            const sync = await skillWorkshopSync.load();
+            if (sync) {
+              await sync.refresh(internalAgent, { force: true, reason: "before-miner" });
+              hostArchivedNames = sync.hostArchivedNames(internalAgent);
+              hostDraftCount = sync.hostDraftCount(internalAgent);
+            }
+          } catch (error) {
+            host.logger.warn(`plur1bus internal skill-miner[${internalAgent}]: workshop sync failed (${describeError(error)})`);
+          }
+        }
         const skillAclPartitions = buildRemPartitions(memoryCtx);
         if (skillAclPartitions.length === 0) {
           return jobCtx.skip("acl_partition_missing", formatJsonCommandResult({ job: "skill-miner", skipped: true, reason: "acl_partition_missing", partitions: [] }));
@@ -553,12 +583,14 @@ export function createInternalJobBodies(ctx) {
                 workspaceKey: skillAclPartition.workspaceIdentity,
                 skillWorkshop: openClawSkillWorkshop,
                 requireSkillWorkshop: openClawSkillWorkshop !== null,
+                ...(hostArchivedNames ? { hostArchivedNames, hostDraftCount } : {}),
                 // Applying a skill goes through the plugin's operator.admin Workshop
                 // client: a run started by a Gateway client with less than
                 // operator.admin (plur1bus.feature.run, plur1bus.command.run)
                 // still files proposals but applies none.
                 autoApply: openClawSkillWorkshop !== null && skillMinerAutoApplyEffective() && mayUseSkillWorkshopAdmin(commandCtx),
                 autoApplyEvidence: skillMinerAutoApplyEvidence,
+                autoApplyMinConfidence: skillMinerAutoApplyMinConfidence,
                 activateProposal: (proposal) => activateSkillProposal(skillWorkspaceDir, proposal.id, {
                   ...skillActivationDeps(internalAgent, {
                     actor: "plur1bus-skill-miner",
@@ -568,6 +600,7 @@ export function createInternalJobBodies(ctx) {
                   }),
                   autoApply: true,
                   autoApplyEvidence: skillMinerAutoApplyEvidence,
+                  autoApplyMinConfidence: skillMinerAutoApplyMinConfidence,
                 }),
                 llmCfg: withLlmCallContext(
                   skillMinerLlmCfg,

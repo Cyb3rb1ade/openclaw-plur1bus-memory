@@ -757,9 +757,9 @@ describe("Native Control UI SPA views, write gating, RPCs & 2026 UX", () => {
     }
   });
 
-  it("v7.25.1 DE completeness: translates 100% of all 205 settings, 34 feature cards, choices, tasks, signals, and RPC toasts", async () => {
-    // 1. Every single one of all 205 DASHBOARD_SETTINGS has non-empty German label & help
-    assert.ok(DASHBOARD_SETTINGS.length >= 205);
+  it("v7.25.1 DE completeness: translates 100% of all 206 settings, 34 feature cards, choices, tasks, signals, and RPC toasts", async () => {
+    // 1. Every single one of all 206 DASHBOARD_SETTINGS has non-empty German label & help
+    assert.ok(DASHBOARD_SETTINGS.length >= 206);
     const missingSettings = DASHBOARD_SETTINGS
       .filter((s) => !SETTINGS_DE[s.id]?.label?.trim() || !SETTINGS_DE[s.id]?.help?.trim())
       .map((s) => s.id);
@@ -860,16 +860,34 @@ describe("Native Control UI SPA views, write gating, RPCs & 2026 UX", () => {
     }
   });
 
-  it("v7.25.2 security: gates all 5 reembedding.* actions behind operator.admin (canAdmin) and routes exclusively to plur1bus.control.adminAction", async () => {
+  it("v7.25.2 security: gates every reembedding.* action behind operator.admin (canAdmin) and routes exclusively to plur1bus.control.adminAction", async () => {
     const expectedAdminActions = [
       "reembedding.plan",
       "reembedding.apply",
       "reembedding.resume",
       "reembedding.switch",
       "reembedding.rollback",
+      "reembedding.estimate",
+      "reembedding.run",
+      "reembedding.pause",
+      "reembedding.cancel",
+      "reembedding.discard",
+      "reembedding.switchback",
+      "reembedding.neorun",
+      "reembedding.neopause",
+      "reembedding.neoskip",
+      "reembedding.catchup",
+      "reembedding.cleanup",
+      "reembedding.egress.ack",
+      "reembedding.egress.revoke",
     ];
     assert.equal(CONTROL_UI_ADMIN_ACTION_METHOD, "plur1bus.control.adminAction");
-    assert.deepEqual([...ADMIN_CONTROL_ACTIONS].sort(), expectedAdminActions.slice().sort());
+    // 7.27.0: the shared inference instance's actions are admin tier too; nothing else is.
+    const instanceAdminActions = [
+      "instance.use", "instance.add", "instance.remove", "instance.probe", "instance.egress.ack", "instance.egress.revoke",
+      "instance.install", "instance.cancel", "instance.uninstall", "instance.start", "instance.stop", "instance.restart",
+    ];
+    assert.deepEqual([...ADMIN_CONTROL_ACTIONS].sort(), [...expectedAdminActions, ...instanceAdminActions].sort());
 
     const reembedBtnLabels = new Set([
       "Start dry run (Plan)",

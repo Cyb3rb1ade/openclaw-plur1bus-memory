@@ -20,7 +20,7 @@ import {
 const defaults = manifestConfigDefaults();
 const at = (obj, path) => path.reduce((cur, seg) => (cur && typeof cur === "object" ? cur[seg] : undefined), obj);
 // reactionNudge ist auto|true|false; "auto" zaehlt als an.
-const asOn = (value) => value !== false;
+const asOn = (value) => value !== false && value !== "off";
 
 test("jede Funktion der Stufentabelle hat in Manifest, Definition und Dashboard denselben Standard", () => {
   for (const feature of EXPERIENCE_FEATURES) {

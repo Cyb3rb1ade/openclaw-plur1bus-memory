@@ -105,7 +105,7 @@ assertTrue<Exact<Parameters<Engine["close"]>, [opts?: { budgetMs?: number }]>>()
 assertTrue<Exact<Parameters<typeof createEngine>[2], { internals?: Record<string, unknown> } | undefined>>();
 assertTrue<Exact<ReturnType<typeof createEngine>, Engine>>();
 assertTrue<Exact<Engine["contract"], ContractVersion>>();
-assertTrue<Exact<ContractVersion, "1.17.0">>();
+assertTrue<Exact<ContractVersion, "1.18.0">>();
 
 // 1.5.0: typed MemoryOps surface (E1 Task 2).
 assertTrue<Exact<Engine["memory"], MemoryOps>>();
@@ -250,5 +250,7 @@ void hostWithPorts;
 assertTrue<Exact<ProviderCredentialConfig["apiKeyRef"], string | undefined>>();
 assertTrue<Exact<RemoteRerankerConfig["provider"], "cohere" | "jina" | "voyage" | "remote">>();
 assertTrue<Exact<RerankProtocol, "cohere" | "jina" | "voyage" | "tei">>();
-// 1.17.0: AdminOps.reembedding.validate (additive).
-assertTrue<Exact<keyof AdminOps["reembedding"], "plan" | "apply" | "resume" | "validate" | "rollback" | "status" | "switch">>();
+// 1.17.0: AdminOps.reembedding.validate; 1.18.0: driver, lifecycle, estimate, neo and rollbackSwitch (additive).
+assertTrue<Exact<keyof AdminOps["reembedding"], "plan" | "apply" | "resume" | "validate" | "rollback" | "status" | "switch" | "driver" | "cancel" | "discard" | "cleanup" | "reissueToken" | "rollbackSwitch" | "estimate" | "neo">>();
+assertTrue<Exact<keyof AdminOps["reembedding"]["driver"], "start" | "pause" | "status">>();
+assertTrue<Exact<keyof AdminOps["reembedding"]["neo"], "scan" | "start" | "pause" | "skip" | "status">>();

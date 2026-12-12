@@ -342,6 +342,23 @@ export const NATIVE_STYLES = `
   background: color-mix(in srgb, var(--pb-danger) 10%, var(--pb-surface));
 }
 
+.plur1bus-app .pb-banner.is-muted {
+  border-color: var(--pb-border);
+  background: var(--pb-surface-2);
+  color: var(--pb-muted);
+  font-size: 12.5px;
+}
+
+.plur1bus-app .pb-slug {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow-wrap: normal;
+  vertical-align: bottom;
+}
+
 .plur1bus-app .pb-banner.is-info {
   border-color: color-mix(in srgb, var(--pb-info) 42%, transparent);
   background: color-mix(in srgb, var(--pb-info) 9%, var(--pb-surface));
@@ -1723,6 +1740,35 @@ export const NATIVE_STYLES = `
 .plur1bus-app .pb-exp-preview-group { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
 .plur1bus-app .pb-exp-list { margin: 0; padding-left: 18px; font-size: 12.5px; }
 .plur1bus-app .pb-exp-agents { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+
+/* Local instance card (7.27.0) */
+.plur1bus-app .pb-chip-row { display: flex; flex-wrap: wrap; gap: 4px; }
+.plur1bus-app .pb-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: var(--pb-radius-full);
+  border: 1px solid var(--pb-border-strong);
+  background: var(--pb-surface-2);
+  color: var(--pb-text);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.plur1bus-app .pb-chip-note { color: var(--pb-muted); margin-left: 3px; }
+
+/* Media card: blocks inside a group (an endpoint with its rows, the re-embedding target) keep room between their lines */
+.plur1bus-app .pb-stack { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.plur1bus-app [data-media-endpoint] { padding: 10px 0; border-top: 1px solid var(--pb-border); }
+.plur1bus-app [data-media-group] .pb-select { max-width: 100%; }
+/* One column on a narrow screen: a value and the next label must not run together */
+@media (max-width: 520px) {
+  .plur1bus-app .pb-dl[data-media-state] dd,
+  .plur1bus-app .pb-dl[data-media-reembed] dd,
+  .plur1bus-app .pb-dl[data-media-result-details] dd { margin-bottom: 8px; }
+  .plur1bus-app .pb-dl[data-media-state] dd:last-child,
+  .plur1bus-app .pb-dl[data-media-reembed] dd:last-child,
+  .plur1bus-app .pb-dl[data-media-result-details] dd:last-child { margin-bottom: 0; }
+}
 `;
 
 export function injectNativeStyles(doc = typeof document !== "undefined" ? document : null) {

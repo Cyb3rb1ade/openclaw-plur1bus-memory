@@ -10,6 +10,8 @@ import { CohereRerankerProvider } from "../lib/providers/reranker-cohere.js";
 import { createJevRecallFilter } from "../lib/jev-recall-filter.js";
 import { resolveJevApiKey } from "../lib/jev-chunk-decider.js";
 import { compareRecallSnapshot } from "../lib/recall-comparison.js";
+import { createDecisionClient } from "../lib/decision/client.js";
+import { checkDecisionUrl, decisionHostHash } from "../lib/decision/url-policy.js";
 
 const args = process.argv.slice(2);
 const option = (name, fallback) => args.includes(name) ? args[args.indexOf(name) + 1] : fallback;
@@ -18,7 +20,7 @@ const stateDir = resolve(option("--state-dir", resolve(homedir(), ".openclaw")))
 const config = JSON.parse(readFileSync(filePath(option("--config", resolveInside(stateDir, "openclaw.json"))), "utf8"));
 const queryPath = option("--queries");
 const outputPath = option("--output");
-if (!queryPath || !outputPath) throw new Error("Usage: compare-recall.mjs --queries <private.json> --output <private.json> [--state-dir <dir>]");
+if (!queryPath || !outputPath) throw new Error("Usage: compare-recall.mjs --queries <private.json> --output <private.json> [--state-dir <dir>] [--decision-base-url <url> --decision-key-env BENCH_<NAME> [--decision-model <id>] [--decision-timeout-ms <n>] [--decision-min-confidence <0.5..1>]]");
 const queries = JSON.parse(readFileSync(filePath(queryPath), "utf8"));
 if (!Array.isArray(queries) || queries.length !== 30) throw new Error("Exactly 30 benchmark questions required (10 per agent)");
 const cfg = config.plugins?.entries?.["memory-lancedb-namespaced"]?.config ?? {};
@@ -26,7 +28,23 @@ const embeddings = new OpenAIEmbeddingProvider({ ...cfg.embedding, embeddingCach
 const provider = new CohereRerankerProvider({ ...cfg.reranker, apiKey: process.env[cfg.reranker?.apiKeyEnv || "COHERE_API_KEY"] });
 const quietLogger = { warn() {} };
 const jevFilter = createJevRecallFilter({ apiKey: resolveJevApiKey(cfg.captureChunkingJev, process.env), logger: quietLogger });
-if (!jevFilter) throw new Error("Jev key required to compare both strategies");
+// 7.26.1 measuring hook: the decision recall filter (mode on) with an injected client. Only a BENCH_* key
+// from the environment, never a gateway key; the address passes the same URL rules as the gateway.
+const decisionBaseUrl = option("--decision-base-url");
+let decisionClient = null;
+const decisionFilterConfig = {};
+if (decisionBaseUrl) {
+  const keyEnv = option("--decision-key-env", "");
+  if (!/^BENCH_[A-Z0-9_]+$/.test(keyEnv)) throw new Error("--decision-key-env must name a BENCH_* variable");
+  const checked = checkDecisionUrl(decisionBaseUrl);
+  if (!checked.ok) throw new Error(`--decision-base-url refused: ${checked.reason}`);
+  decisionClient = createDecisionClient({
+    cfg: { decisionModel: { provider: "custom", custom: { baseUrl: decisionBaseUrl, model: option("--decision-model", "jev-latest"), apiKeyEnv: keyEnv, timeoutMs: Number(option("--decision-timeout-ms", 1500)) || 1500, acknowledgeDataEgress: true, acknowledgedHostHash: decisionHostHash(checked.host) } } },
+    env: { [keyEnv]: process.env[keyEnv] },
+  });
+  if (option("--decision-min-confidence")) decisionFilterConfig.minConfidence = Number(option("--decision-min-confidence"));
+  decisionFilterConfig.reserveMs = 0;
+} else if (!jevFilter) throw new Error("Jev key required to compare both strategies");
 const originalFetch = globalThis.fetch;
 const metered = {
   id: provider.id, lastUsage: null,
@@ -70,7 +88,7 @@ try {
         if (k === 100) snapshot = found;
       }
       const variants = await compareRecallSnapshot({ query: item.query, rows: snapshot, vector, agentId: agent,
-        workspaceId: `workspace-dir:v1:${resolve(workspace)}`, reranker: metered, jevFilter,
+        workspaceId: `workspace-dir:v1:${resolve(workspace)}`, reranker: metered, jevFilter, decisionClient, decisionFilterConfig,
         expectedIds: item.expectedIds ?? [], rerankerTimeoutMs: report.limits.rerankerTimeoutMs, softBudgetMs: report.limits.softBudgetMs, rotation: index % 4 });
       for (const variant of variants) variant.totalMs = embeddingMs + nativeTiming[variant.candidateTopK] + variant.elapsedMs;
       report.cases.push({ id: item.id, agentId: agent, type: item.type, expectedIds: item.expectedIds, embeddingMs, nativeTiming, variants });

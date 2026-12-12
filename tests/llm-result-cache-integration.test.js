@@ -106,6 +106,11 @@ function extractCallExpressions(source, callee) {
   return expressions;
 }
 
+/** `callLlm` and `callLlmChecked` (text plus stop reason) are the same guarded call surface. */
+function extractLlmCalls(source) {
+  return [...extractCallExpressions(source, "callLlm"), ...extractCallExpressions(source, "callLlmChecked")];
+}
+
 function callArguments(expression) {
   const open = expression.indexOf("(");
   const close = findClosingDelimiter(expression, open, "(", ")");
@@ -144,7 +149,7 @@ function callArguments(expression) {
 // temperature-pinned.
 function countDeterministicCalls(source, purpose, scope = "agentId", requireTemperatureZero = true) {
   const temperatureOk = (text) => !requireTemperatureZero || /\btemperature\s*:\s*0\b/.test(text);
-  return extractCallExpressions(source, "callLlm").filter((expression) => {
+  return extractLlmCalls(source).filter((expression) => {
     const args = callArguments(expression);
     if (args.length !== 2) return false;
     const composed = extractCallExpressions(args[1], "withDeterministicLlmContext");
@@ -174,7 +179,7 @@ const TEMPERATURE_FREE_PURPOSES = new Set([
 ]);
 
 function assertEveryCallIsDeterministic(source, purpose, expectedCount, scope = "agentId") {
-  const callCount = extractCallExpressions(source, "callLlm").length;
+  const callCount = extractLlmCalls(source).length;
   assert.equal(callCount, expectedCount, `unexpected callLlm count for ${purpose}`);
   assert.equal(
     countDeterministicCalls(source, purpose, scope, !TEMPERATURE_FREE_PURPOSES.has(purpose)),

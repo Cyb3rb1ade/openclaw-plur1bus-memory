@@ -187,14 +187,16 @@ describe("7.12.48: withdrawing an applied skill", () => {
     });
   }
 
-  it("removes the Workshop directory, marks the proposal rejected and blocks the name", (t) => {
+  it("archives the Workshop skill, marks the proposal rejected and blocks the name", async (t) => {
     const dir = workspace("retire-");
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const skillDir = join(dir, "agent", "workshop-skills", "weekly-deploy");
     mkdirSync(skillDir, { recursive: true });
     writeFileSync(join(skillDir, "SKILL.md"), "# x", "utf8");
     seedActive(dir, join(skillDir, "SKILL.md"));
-    const result = retireActiveSkill(dir, ID);
+    // The host archives (and so removes the live directory); PLUR1BUS never deletes it itself.
+    const skillWorkshop = { async archiveSkill() { rmSync(skillDir, { recursive: true, force: true }); return { changeId: "c-1", versionId: "v-1" }; } };
+    const result = await retireActiveSkill(dir, ID, { skillWorkshop, agentId: "main" });
     assert.equal(result.ok, true);
     assert.equal(result.removed, true);
     assert.equal(existsSync(skillDir), false);
@@ -206,32 +208,35 @@ describe("7.12.48: withdrawing an applied skill", () => {
     assert.deepEqual(writeProposal(dir, { id: "33333333-3333-4333-8333-333333333333", skillName: "weekly-deploy", status: "pending_review" }), { written: false, reason: "already_exists_or_rejected" });
   });
 
-  it("refuses paths outside a skills directory and tolerates an already removed one", (t) => {
+  it("refuses paths outside a skills directory and tolerates an already removed one", async (t) => {
     const dir = workspace("retire-guard-");
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const stray = join(dir, "agent", "SKILL.md");
     mkdirSync(join(dir, "agent"), { recursive: true });
     writeFileSync(stray, "keep", "utf8");
     seedActive(dir, stray);
-    assert.equal(retireActiveSkill(dir, ID).reason, "unsafe_skill_path");
+    assert.equal((await retireActiveSkill(dir, ID)).reason, "unsafe_skill_path");
     assert.equal(existsSync(stray), true);
     assert.equal(readProposals(dir)[0].status, "active");
 
     const dir2 = workspace("retire-missing-");
     t.after(() => rmSync(dir2, { recursive: true, force: true }));
     seedActive(dir2, join(dir2, "agent", "workshop-skills", "weekly-deploy", "SKILL.md"));
-    const gone = retireActiveSkill(dir2, ID);
+    const gone = await retireActiveSkill(dir2, ID, {
+      agentId: "main",
+      skillWorkshop: { async archiveSkill() { throw new Error('No workshop skill named "weekly-deploy". Call action=list'); } },
+    });
     assert.equal(gone.ok, true);
     assert.equal(gone.removed, false);
     assert.equal(readProposals(dir2)[0].status, "rejected");
   });
 
-  it("only withdraws active or partially applied proposals", (t) => {
+  it("only withdraws active or partially applied proposals", async (t) => {
     const dir = workspace("retire-status-");
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     seedActive(dir, "", { status: "pending_review" });
-    assert.equal(retireActiveSkill(dir, ID).reason, "not_active");
-    assert.equal(retireActiveSkill(dir, "44444444-4444-4444-8444-444444444444").reason, "not_found");
+    assert.equal((await retireActiveSkill(dir, ID)).reason, "not_active");
+    assert.equal((await retireActiveSkill(dir, "44444444-4444-4444-8444-444444444444")).reason, "not_found");
   });
 });
 
@@ -312,21 +317,21 @@ describe("7.12.50: cluster fingerprint memo", () => {
 });
 
 describe("7.12.48: withdraw never deletes a handwritten workspace skill", () => {
-  it("refuses a workspace skills/ entry without the miner provenance and keeps the proposal active", (t) => {
+  it("refuses a workspace skills/ entry without the miner provenance and keeps the proposal active", async (t) => {
     const dir = workspace("retire-foreign-");
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const skillDir = join(dir, "skills", "weekly-deploy");
     mkdirSync(skillDir, { recursive: true });
     writeFileSync(join(skillDir, "SKILL.md"), "---\nname: weekly-deploy\n---\nHandwritten by the operator.", "utf8");
     writeProposal(dir, { id: ID, skillName: "weekly-deploy", status: "active", activation: { skillPath: join(skillDir, "SKILL.md"), evidence: {} } });
-    const result = retireActiveSkill(dir, ID);
+    const result = await retireActiveSkill(dir, ID);
     assert.equal(result.ok, false);
     assert.equal(result.reason, "foreign_skill");
     assert.equal(existsSync(join(skillDir, "SKILL.md")), true);
     assert.equal(readProposals(dir)[0].status, "active");
   });
 
-  it("removes a workspace skills/ entry the miner wrote itself", (t) => {
+  it("removes a workspace skills/ entry the miner wrote itself", async (t) => {
     const dir = workspace("retire-own-");
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const skillDir = join(dir, "skills", "weekly-deploy");
@@ -334,8 +339,9 @@ describe("7.12.48: withdraw never deletes a handwritten workspace skill", () => 
     const md = renderSkillMd({ skillTitle: "Weekly Deploy", skillName: "weekly-deploy", description: "d", instructions: "i", evidence: { memoryIds: [] } });
     writeFileSync(join(skillDir, "SKILL.md"), md, "utf8");
     writeProposal(dir, { id: ID, skillName: "weekly-deploy", status: "active", activation: { skillPath: join(skillDir, "SKILL.md"), evidence: {} } });
-    const result = retireActiveSkill(dir, ID);
+    const result = await retireActiveSkill(dir, ID);
     assert.equal(result.ok, true);
+    assert.equal(result.via, "fs");
     assert.equal(existsSync(skillDir), false);
   });
 });

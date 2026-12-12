@@ -4,7 +4,8 @@
  * also misst die L1-Distanz genau das, was in der Datenbank ankäme.
  */
 import { readFileSync } from "node:fs";
-const RELEASE = process.env.PLUR1BUS_RELEASE || "/root/.openclaw/plur1bus-release";
+import { fileURLToPath, pathToFileURL } from "node:url";
+const RELEASE = process.env.PLUR1BUS_RELEASE || fileURLToPath(new URL("../../../", import.meta.url));
 const LIB = `${RELEASE}/lib`;
 const { EMOTION_DIMENSIONS } = await import(`${LIB}/emotion.js`);
 

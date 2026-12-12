@@ -15,7 +15,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { readExistingTableDimension } from "../lib/providers/dimension-guard.js";
-import { normalizeEmbeddingConfig } from "../lib/providers/config-normalize.js";
+import { assertScriptEmbeddingSupported, normalizeEmbeddingConfig } from "../lib/providers/config-normalize.js";
 
 const args = process.argv.slice(2);
 const getArg = (name) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : null; };
@@ -53,6 +53,7 @@ async function main() {
     process.exit(1);
   }
   const pluginCfg = config?.plugins?.entries?.["memory-lancedb-namespaced"]?.config || {};
+  assertScriptEmbeddingSupported(pluginCfg.embedding, "reindex-provider");
   const embCfg = normalizeEmbeddingConfig(pluginCfg.embedding || {}, {
     acceptNonCommercialLicense: pluginCfg.modelPreparation?.acceptNonCommercialLicense === true,
   });

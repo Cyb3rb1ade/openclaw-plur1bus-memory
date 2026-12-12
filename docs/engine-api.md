@@ -1,6 +1,6 @@
 # The PLUR1BUS engine API
 
-**Contract version 1.17.0** · frozen at 1.0.0 on 2026-09-22, amended seventeen times
+**Contract version 1.18.0** · frozen at 1.0.0 on 2026-09-22, amended eighteen times
 under the amendment policy · source of truth: `types/engine.d.ts`
 
 This document explains the contract; `types/engine.d.ts` *is* the contract, and
@@ -172,6 +172,14 @@ own changelog:
   migration. A failed validation rejects with the reason and leaves the
   record in `validating`; nothing is switched. The engine's own
   `switch`/`rollback` are unchanged. Additive member only.
+- **1.18.0** — `AdminOps.reembedding` gains the 7.27.0 actions as explicit
+  admin calls, nothing starts on its own: `driver.start|pause|status` (the
+  background copy driver), `cancel`, `discard`, `cleanup` (dry run unless
+  `apply: true`), `reissueToken`, `rollbackSwitch` (needs
+  `acknowledgeLostWrites: true`; rejects without host config mutation),
+  `estimate` (calls a provider only with `probe: true`) and
+  `neo.scan|start|pause|skip|status` (Neo candidate vectors in the sidecar).
+  Additive members only; the existing members are unchanged.
 
 ## The two halves
 

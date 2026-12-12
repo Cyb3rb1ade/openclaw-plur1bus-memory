@@ -1,7 +1,7 @@
 # Emotionskarte: volles Format vs. gekürztes Format
 
 **Datum:** 2026-09-19 · **Modell:** `kimi-for-coding-highspeed` (thinking an, Provider-Default)
-**Stichprobe:** 60 echte Erinnerungen aus `main` + `bernhardine`, nach Textlänge geschichtet (20 kurz / 20 mittel / 20 über 2000 Zeichen), fester Seed.
+**Stichprobe:** 60 echte Erinnerungen aus zwei Agenten-Stores, nach Textlänge geschichtet (20 kurz / 20 mittel / 20 über 2000 Zeichen), fester Seed.
 **Arme:** `full` (Produktions-Prompt), `short` (nur mitschwingende Dimensionen), `full2` (zweiter voller Lauf als Rauschboden).
 **Produktionscode unverändert** — beide Formate laufen durch denselben `parseEncodingResponse`; fehlende Dimensionen füllt der Parser schon heute mit 0.
 

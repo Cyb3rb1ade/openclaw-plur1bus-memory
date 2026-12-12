@@ -98,7 +98,7 @@ async function captureUnder(raw, extraCfg = {}, hooks = {}) {
     await handler(
       { success: true, runId: "r-xp", sessionKey: SESSION, messages },
       { agentId: "main", sessionKey: SESSION, senderId: "42", workspaceDir: makeTempDir("xp-capture-ws-") },
-      { incognitoClassified: true, agentContext: { origin: "user" }, memoryCtx: { agentId: "main" } },
+      { incognitoClassified: true, agentContext: { origin: "user" }, memoryCtx: { agentId: "main" }, ...(hooks.reminderRuntime ? { reminderRuntime: hooks.reminderRuntime } : {}) },
     );
     // Nachlaufende Arbeit (Light Dream, Episoden) laeuft ohne Warteschlange fire-and-forget.
     await new Promise((resolve) => setTimeout(resolve, 150));
@@ -148,6 +148,15 @@ describe("agent_end capture under an experience level", () => {
     assert.ok(result.counts.jev >= 1, "the decider built under an unchosen level is used after the switch");
     const stayed = await captureUnder({}, { captureChunkingMode: undefined });
     assert.equal(stayed.counts.jev, 0, "without a level and without the mode nothing changes");
+  });
+
+  it("a decision provider switched from off to on at run time enables the chunking decider built at start", async () => {
+    const raw = { experience: { level: "accurate" } };
+    const startOff = { decisionModel: { provider: "off" }, captureChunkingMode: undefined };
+    const stillOff = await captureUnder(raw, startOff, { reminderRuntime: { reminders: {}, decisionModel: { provider: "off" }, localDecision: { ready: false } } });
+    assert.equal(stillOff.counts.jev, 0, "the live configuration says off");
+    const switched = await captureUnder(raw, startOff, { reminderRuntime: { reminders: {}, decisionModel: undefined, localDecision: { ready: false } } });
+    assert.ok(switched.counts.jev >= 1, "the live configuration allows it again");
   });
 
   it("merging switched off in the config plus deferred post-turn work: aware and accurate still extract episodes inline", async () => {

@@ -19,8 +19,11 @@ import {
   el,
   FALLBACK_CARD_CATEGORY,
   renderBadge,
+  renderConfirmBody,
   renderEmbeddingsView,
   renderFeaturesView,
+  mediaResultDetails,
+  mediaResultSummary,
   renderHelpTip,
   renderModelsView,
   renderOverviewView,
@@ -39,16 +42,43 @@ const CADENCE_STORAGE_KEY = "plur1bus:liveCadence";
 export const LIVE_CADENCE_OPTIONS = Object.freeze(["auto", "3000", "10000", "30000", "paused"]);
 export const CONTROL_UI_ACTION_METHOD = "plur1bus.control.action";
 export const CONTROL_UI_ADMIN_ACTION_METHOD = "plur1bus.control.adminAction";
+/** 7.27.0 (S-5): dismiss the skill-default banner (operator.write, any write mode; changes no config). */
+export const CONTROL_UI_SKILL_NOTICE_METHOD = "plur1bus.control.dismissSkillNotice";
+/** Read-only status of the shared inference instance (operator.read); only asked while `status.localInference` exists. */
+export const INSTANCE_STATUS_METHOD = "plur1bus.instance.status";
+/** Media space (7.27.0): status is operator.read, every change operator.admin; the server refuses a read-scope caller whatever the page shows. */
+export const MEDIA_STATUS_METHOD = "plur1bus.media.status";
+export const MEDIA_ADMIN_METHOD = "plur1bus.media.admin";
+const MEDIA_ADMIN_METHODS = new Set([MEDIA_ADMIN_METHOD, "plur1bus.instance.admin"]);
+// Every instance action is admin tier: it changes addresses memory texts go to, starts processes or downloads files.
+export const INSTANCE_CONTROL_ACTIONS = Object.freeze([
+  "instance.use", "instance.add", "instance.remove", "instance.probe", "instance.egress.ack", "instance.egress.revoke",
+  "instance.install", "instance.cancel", "instance.uninstall", "instance.start", "instance.stop", "instance.restart",
+]);
 export const ADMIN_CONTROL_ACTIONS = new Set([
+  ...INSTANCE_CONTROL_ACTIONS,
   "reembedding.plan",
   "reembedding.apply",
   "reembedding.resume",
   "reembedding.switch",
   "reembedding.rollback",
+  "reembedding.estimate",
+  "reembedding.run",
+  "reembedding.pause",
+  "reembedding.cancel",
+  "reembedding.discard",
+  "reembedding.switchback",
+  "reembedding.neorun",
+  "reembedding.neopause",
+  "reembedding.neoskip",
+  "reembedding.catchup",
+  "reembedding.cleanup",
+  "reembedding.egress.ack",
+  "reembedding.egress.revoke",
 ]);
 // Approving, declining or withdrawing a mined skill changes the agent's active
 // instructions: admin-tier like the server's `controlActionTier`.
-export const ADMIN_SKILL_CONTROL_ACTIONS = new Set(["skill.approve", "skill.reject", "skill.retire"]);
+export const ADMIN_SKILL_CONTROL_ACTIONS = new Set(["skill.approve", "skill.reject", "skill.retire", "skill.restoreApprove", "skill.draft.apply", "skill.draft.discard", "skill.default.apply"]);
 
 /**
  * Whether one dashboard action needs operator.admin. Mirrors the server's
@@ -73,12 +103,12 @@ export function isAdminControlAction(action, payload = {}, settingsCatalog = [])
  * Compute next poll interval in milliseconds for the user's selected cadence.
  * Returns `null` when live auto-reload is paused.
  */
-export function resolvePollDelayMs(cadence, status, controlUi) {
+export function resolvePollDelayMs(cadence, status, controlUi, media = null) {
   if (cadence === "paused") return null;
   if (cadence === "3000") return 3_000;
   if (cadence === "10000") return 10_000;
   if (cadence === "30000") return 30_000;
-  return isLiveActivityActive(status, controlUi) ? ACTIVE_POLL_MS : IDLE_POLL_MS;
+  return isLiveActivityActive(status, controlUi, media) ? ACTIVE_POLL_MS : IDLE_POLL_MS;
 }
 
 function readSavedCadence(win) {
@@ -267,14 +297,28 @@ export function normalizeStatusPayload(raw) {
 }
 
 /**
+ * Whether the media re-embedding is working: a copy pass is active or a switch or way back is under way (the card then refreshes every 3 s).
+ * @param {object|null} media The media status answer (`state.media.data`).
+ * @returns {boolean}
+ */
+export function isMediaReembedActive(media) {
+  const latest = media?.reembed?.latest;
+  if (!latest || typeof latest !== "object") return false;
+  return latest.progress?.active === true || latest.state === "switching" || latest.state === "rolling_back" || latest.state === "rollback_planned";
+}
+
+/**
  * Determine whether live high-frequency (3s) polling should be active.
  * @param {object|null} status
  * @param {object|null} controlUi
  * @returns {boolean}
  */
-export function isLiveActivityActive(status, controlUi) {
+export function isLiveActivityActive(status, controlUi, media = null) {
+  if (isMediaReembedActive(media)) return true;
   if (!status || typeof status !== "object") return false;
   if (controlUi?.compaction?.active) return true;
+  if (controlUi?.reembedding?.active) return true;
+  if (controlUi?.reembedding?.neo?.active) return true;
   const prepState = status.modelPreparation?.state;
   if (prepState === "downloading" || prepState === "validating") return true;
   const migState = status.reembeddingWorkflow?.migration?.state || status.migration?.state;
@@ -417,6 +461,14 @@ export function mountPlur1busApp(container, initialContext = {}) {
     liveCadence: readSavedCadence(win),
     telemetry: [],
     snapshot: normalizeStatusPayload(null),
+    // 7.27.0: status of the shared inference instance ({data, error}); stays null without a `localInference` block.
+    instance: null,
+    // 7.27.0: status of the media space ({data, error}); asked of every connected host (operator.read); only administrators see buttons.
+    media: null,
+    // 7.27.0: text fields of the media card and the last answer of an administrator action (codes and numbers only).
+    mediaDraft: {},
+    mediaLast: null,
+    instDraft: {},
     // UI state preserved across refreshes
     partitionTab: "agents",
     partitionQuery: "",
@@ -548,7 +600,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
   function schedulePoll() {
     clearPollTimer();
     if (disposed || ctx?.signal?.aborted || host?.signal?.aborted) return;
-    const delay = resolvePollDelayMs(state.liveCadence, state.snapshot.status, state.snapshot.controlUi);
+    const delay = resolvePollDelayMs(state.liveCadence, state.snapshot.status, state.snapshot.controlUi, state.media?.data ?? null);
     if (delay === null) return;
     pollTimer = setTimeout(() => {
       pollTimer = null;
@@ -572,6 +624,95 @@ export function mountPlur1busApp(container, initialContext = {}) {
     elapsedTimer?.unref?.();
   }
 
+  // The card asks for the instance only while the status carries `localInference`: without the block no extra request goes out.
+  async function loadInstance() {
+    if (disposed) return;
+    // Admins without a block also read the (local, read-only) status once, so the empty card can offer the add form and the catalog.
+    if ((!state.snapshot?.status?.localInference && !computeWriteGates().canAdminAll) || typeof host?.request !== "function") {
+      state.instance = null;
+      return;
+    }
+    try {
+      const res = await host.request(INSTANCE_STATUS_METHOD, {});
+      state.instance = res && typeof res === "object" && res.ok !== false && res.configured !== undefined
+        ? { data: res, error: null }
+        : { data: null, error: typeof res?.code === "string" ? res.code : "failed" };
+    } catch {
+      state.instance = { data: null, error: "failed" };
+    }
+  }
+
+  // Every connected host reads the media status (operator.read); readers see counters of a configured space only, only administrators see buttons.
+  // A failed reload keeps the last data (state.media is replaced only on success).
+  async function loadMedia() {
+    if (disposed) return;
+    if (typeof host?.request !== "function") {
+      state.media = null;
+      return;
+    }
+    try {
+      const res = await host.request(MEDIA_STATUS_METHOD, {});
+      state.media = res && typeof res === "object" && res.ok !== false && res.configured !== undefined
+        ? { data: res, error: null }
+        : { data: state.media?.data ?? null, error: typeof res?.code === "string" ? res.code : "failed" };
+    } catch {
+      state.media = { data: state.media?.data ?? null, error: "failed" };
+    }
+  }
+
+  /**
+   * Administrator call of the media card. `options.tokenFor` ("run" or "discard-previous") asks the server for a fresh confirmation first and
+   * sends it with the request; the token lives in this function only: never in state, never in the DOM, never in a toast or banner.
+   */
+  async function runMedia(busyKey, method, request, options = {}) {
+    if (disposed) return { ok: false, code: "disposed" };
+    const gates = computeWriteGates();
+    const lang = effectiveLang();
+    const { t } = createTranslator(lang);
+    if (!MEDIA_ADMIN_METHODS.has(method) || !gates.canAdminAll || typeof host?.request !== "function") {
+      pushToast(t(gates.canAdmin ? "readOnlyBanner" : "adminRequired"), "is-danger");
+      return { ok: false, code: gates.canAdmin ? "denied_mode" : "denied_admin" };
+    }
+    state.busyKeys.add(busyKey);
+    render();
+    try {
+      const needsToken = options?.tokenFor === "run" || options?.tokenFor === "discard-previous";
+      let res;
+      if (needsToken) {
+        let issued = await host.request(method, { operation: "reembed", action: "token", id: request?.id, for: options.tokenFor, ...(options.tokenFor === "discard-previous" && typeof request?.scope === "string" ? { scope: request.scope } : {}) });
+        if (issued?.ok === true && typeof issued.token === "string" && issued.token) {
+          res = await host.request(method, { ...request, token: issued.token });
+        } else {
+          // A refused token request is the answer; the main request is never sent without its token.
+          res = { ok: false, code: typeof issued?.code === "string" ? issued.code : "failed" };
+        }
+        issued = null;
+      } else {
+        res = await host.request(method, request);
+      }
+      state.busyKeys.delete(busyKey);
+      const code = typeof res?.code === "string" ? res.code : "failed";
+      const vars = { code, list: Array.isArray(res?.missing) ? res.missing.filter((name) => typeof name === "string").map((name) => { const label = t(`mediaLimShort_${name}`); return label !== `mediaLimShort_${name}` ? label : name; }).join(", ") : "", n: [res?.affected, res?.uniqueRows, res?.rows, res?.stranded].find((value) => Number.isFinite(value)) ?? 0 };
+      const known = t(`mediaCode_${code}`, vars);
+      const message = known !== `mediaCode_${code}` ? known : t(res?.ok === true ? "mediaDone" : "mediaRefused", vars);
+      const summary = mediaResultSummary(res, t);
+      state.mediaLast = { ok: res?.ok === true, code, text: summary ? `${message} (${summary})` : message, details: mediaResultDetails(res, t, lang) };
+      // The toast is only a short sign; the result stays in the card (banner and details), not a third time here.
+      // A quiet call (a read whose answer feeds a dialog, such as the switch-back preview) shows no toast.
+      if (options?.quiet !== true) pushToast(t(res?.ok === true ? "mediaToastDone" : "mediaToastRefused"), res?.ok === true ? "is-ok" : "is-warn");
+      await loadMedia();
+      await loadInstance();
+      render();
+      return res;
+    } catch {
+      state.busyKeys.delete(busyKey);
+      state.mediaLast = { ok: false, code: "failed", text: t("lblActionFailedToast") };
+      pushToast(t("lblActionFailedToast"), "is-danger");
+      render();
+      return { ok: false, code: "failed" };
+    }
+  }
+
   async function fetchStatus({ silent = false } = {}) {
     if (disposed) return null;
     if (typeof host?.request !== "function") {
@@ -593,6 +734,9 @@ export function mountPlur1busApp(container, initialContext = {}) {
         state.snapshot = normalizeStatusPayload(res);
         state.telemetry = recordTelemetrySample(state.telemetry, state.snapshot);
         state.error = state.snapshot.status ? null : "Invalid PLUR1BUS control status response.";
+        await loadInstance();
+        await loadMedia();
+        if (disposed) return null;
         state.lastFetchedAt = Date.now();
         state.loading = false;
         state.refreshing = false;
@@ -661,6 +805,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
         }
         await fetchStatus({ silent: true });
       } else {
+        if (action.startsWith("instance.")) await loadInstance();
         render();
       }
       return res;
@@ -671,6 +816,35 @@ export function mountPlur1busApp(container, initialContext = {}) {
       pushToast(msg, "is-danger");
       render();
       return { ok: false, code: "failed", message: msg };
+    }
+  }
+
+  /** 7.27.0 (S-5): "do not show again" for the skill-default banner. Needs a connected session with write scope, not a write mode. */
+  async function dismissSkillNotice() {
+    if (disposed) return { ok: false, code: "disposed" };
+    const gates = computeWriteGates();
+    const { t } = createTranslator(effectiveLang());
+    if (!gates.connected || !gates.canWrite || typeof host?.request !== "function") {
+      pushToast(t("readOnlyBanner"), "is-warn");
+      return { ok: false, code: "denied_mode" };
+    }
+    const busyKey = "skilldefault:dismiss";
+    state.busyKeys.add(busyKey);
+    render();
+    try {
+      const res = await host.request(CONTROL_UI_SKILL_NOTICE_METHOD, {});
+      if (disposed) return res;
+      state.busyKeys.delete(busyKey);
+      pushToast(localizeRpcResult(res, effectiveLang()), res?.ok === true ? "is-ok" : "is-warn");
+      if (res?.ok === true) await fetchStatus({ silent: true });
+      else render();
+      return res;
+    } catch (err) {
+      if (disposed) return { ok: false, code: "disposed" };
+      state.busyKeys.delete(busyKey);
+      pushToast(err && typeof err.message === "string" && err.message ? err.message : t("lblActionFailedToast"), "is-danger");
+      render();
+      return { ok: false, code: "failed" };
     }
   }
 
@@ -795,7 +969,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
       },
         el(doc, "div", { className: "pb-modal" },
           el(doc, "h3", { className: "pb-panel-title", text: dlg.title }),
-          el(doc, "p", { className: "pb-panel-desc", text: dlg.body }),
+          renderConfirmBody(doc, dlg.body),
           el(doc, "div", { className: "pb-row", style: { justifyContent: "flex-end", marginTop: "6px" } },
             el(doc, "button", { type: "button", className: "pb-btn", text: t("cancel"), onClick: closeModal }),
             confirmBtn,
@@ -995,7 +1169,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
     const hostUrls = resolveHostUrls(host);
     const snap = state.snapshot;
     const status = snap.status;
-    const liveActive = isLiveActivityActive(status, snap.controlUi);
+    const liveActive = isLiveActivityActive(status, snap.controlUi, state.media?.data ?? null);
     const pendingSkillsCount = Number(status?.skillWorkshop?.counts?.pending) || 0;
 
     // Left Sidebar
@@ -1159,9 +1333,12 @@ export function mountPlur1busApp(container, initialContext = {}) {
         canWriteReranker: gates.canWriteReranker,
         canAdmin: gates.canAdmin,
         canAdminAll: gates.canAdminAll,
+        canDismissNotice: gates.connected && gates.canWrite,
+        dismissSkillNotice,
         busyKeys: state.busyKeys,
         telemetry: state.telemetry,
         runAction,
+        runMedia,
         confirmAction,
         navigateTab,
         copyText,

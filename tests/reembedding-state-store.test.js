@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -9,7 +9,7 @@ import {
   createMigrationConfirmation,
   verifyMigrationConfirmation,
 } from "../lib/reembedding/confirmation.js";
-import { createMigrationStateStore } from "../lib/reembedding/state-store.js";
+import { createMigrationStateStore, readMigrationStateFile } from "../lib/reembedding/state-store.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
 describe("durable reembedding state and confirmations", () => {
@@ -132,6 +132,34 @@ describe("durable reembedding state and confirmations", () => {
       store.create(record("migration-0002")),
     ]);
     assert.deepStrictEqual(results.map((result) => result.status).sort(), ["fulfilled", "rejected"]);
+  });
+
+  it("never retires a migration whose copy the driver already started", async () => {
+    let clock = 1_000;
+    const store = createMigrationStateStore({ stateRoot, now: () => clock });
+    const expired = createMigrationConfirmation({
+      planDigest: `sha256:${"a".repeat(64)}`,
+      expiresAt: 2_000,
+      randomBytes: () => Buffer.alloc(32, 1),
+    });
+    await store.create({
+      id: "migration-copying",
+      state: "planned",
+      planDigest: `sha256:${"a".repeat(64)}`,
+      confirmation: expired.persisted,
+      source: { generation: "generation-source", versions: [] },
+      target: { generation: "generation-copy", fingerprintId: `embedding:v1:sha256:${"b".repeat(64)}` },
+      receipts: { copy: { phase: "copying" } },
+    });
+    clock = 5_000;
+    await assert.rejects(store.create({
+      id: "migration-next",
+      state: "planned",
+      planDigest: `sha256:${"c".repeat(64)}`,
+      source: { generation: "generation-source", versions: [] },
+      target: { generation: "generation-new", fingerprintId: `embedding:v1:sha256:${"d".repeat(64)}` },
+    }), { code: "reembedding_active_conflict" });
+    assert.equal(store.get("migration-copying").state, "planned");
   });
 
   it("atomically fails an expired planned migration before creating its replacement", async () => {
@@ -260,6 +288,22 @@ describe("durable reembedding state and confirmations", () => {
     assert.equal(store.get("migration-blocked"), null);
   });
 
+  it("lets rollback_planned end completed (crash recovery) and nothing else", async () => {
+    const store = createMigrationStateStore({ stateRoot: join(stateRoot, "rb-completed"), now: () => 1_000 });
+    const confirmation = createMigrationConfirmation({ planDigest: `sha256:${"a".repeat(64)}`, expiresAt: 2_000, randomBytes });
+    let record = await store.create({
+      id: "migration-rb", state: "planned", planDigest: `sha256:${"a".repeat(64)}`, confirmation: confirmation.persisted,
+      source: { generation: "generation-source", versions: [] },
+      target: { generation: "generation-target", fingerprintId: `embedding:v1:sha256:${"b".repeat(64)}` },
+    });
+    for (const [from, to] of [["planned", "confirmed"], ["confirmed", "running"], ["running", "validating"], ["validating", "ready_to_switch"], ["ready_to_switch", "switching"], ["switching", "completed"], ["completed", "rollback_planned"]]) {
+      record = await store.transition(record.id, from, to, { expectedRevision: record.revision });
+    }
+    await assert.rejects(store.transition(record.id, "rollback_planned", "failed", { expectedRevision: record.revision }), /invalid migration transition/);
+    record = await store.transition(record.id, "rollback_planned", "completed", { expectedRevision: record.revision });
+    assert.equal(record.state, "completed");
+  });
+
   it("never auto-retires switching or rollback states after confirmation expiry", async (context) => {
     const cases = [
       ["switching", ["confirmed", "running", "validating", "ready_to_switch", "switching"]],
@@ -307,5 +351,19 @@ describe("durable reembedding state and confirmations", () => {
     const store = createMigrationStateStore({ stateRoot });
     writeFileSync(join(control, "reembedding-state.json"), "{broken", { mode: 0o600 });
     assert.throws(() => store.list(), (error) => error?.code === "reembedding_state_invalid");
+  });
+
+  it("the read-only reader creates nothing, reads an empty state for a missing file and validates like the store", async () => {
+    const root = join(stateRoot, "fresh");
+    assert.deepEqual(readMigrationStateFile(root), { schemaVersion: 1, revision: 0, migrations: {} });
+    assert.equal(existsSync(root), false, "the reader never creates the state root");
+    const store = createMigrationStateStore({ stateRoot });
+    await store.create({
+      id: "migration-read-only", state: "planned", planDigest: `sha256:${"a".repeat(64)}`,
+      source: { generation: "generation-source", versions: [] }, target: { generation: "generation-new", fingerprintId: `embedding:v1:sha256:${"d".repeat(64)}` },
+    });
+    assert.equal(readMigrationStateFile(stateRoot).migrations["migration-read-only"].state, "planned");
+    writeFileSync(join(stateRoot, "control", "reembedding-state.json"), "{broken", { mode: 0o600 });
+    assert.throws(() => readMigrationStateFile(stateRoot), (error) => error?.code === "reembedding_state_invalid");
   });
 });

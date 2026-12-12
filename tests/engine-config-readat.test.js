@@ -3,9 +3,9 @@
  * host-neutral re-read of the engine's own config.
  *
  * The engine reads its config once, from createEngine's `config` argument. The
- * only run-time re-read of the host config is the re-embedding switch probe's
- * check of `reembedding.activeGeneration`, which goes through
- * engine/config/live-config.js. Rulings E5-R1/R2 (preflight R1, R2): that key
+ * re-embedding probe, experience levels and knowledge_update budgets re-read
+ * selected paths through engine/config/live-config.js. Under E5-R1/R2
+ * the probe's `reembedding.activeGeneration` key
  * stays readAt "construction" (it picks the store layout), so livePaths() is []
  * and the re-read is allowed by its own list, HOST_REREAD_PATHS. Ruling R3: the
  * inventory regex also matches plain `entries[`, and the site set below is the
@@ -43,6 +43,7 @@ const CONFIG_MUTATION_SITES = Object.freeze({
   "lib/setup/experience-levels.js": "the experience-level mutator writes the level into the host config (read back through live-config.js)",
   "lib/setup/feature-cron-plan.js": "plans cron jobs from the authored host config at setup",
   "lib/setup/feature-profiles.js": "merges a feature profile into the host config",
+  "lib/setup/skill-default.js": "the S-5 mutator writes the skill default (skillMiner.hostSync.enabled) into the host config on a user action",
   "lib/telegram-commands/feature-toggle.js": "the Telegram toggle writes a feature switch into the host config",
   "lib/telegram-commands/status-data.js": "the Telegram status command shows the configured vault-sync switch",
   "lib/temperament-command.js": "the temperament command writes into, and shows, the host config",
@@ -69,7 +70,7 @@ const SOURCES = [...jsFilesUnder("engine"), ...jsFilesUnder("lib")].map((rel) =>
 describe("engine config readAt audit", () => {
   it("livePaths() is empty and every host re-read path is a construction-time schema key", () => {
     assert.deepEqual(livePaths(), []);
-    assert.deepEqual([...HOST_REREAD_PATHS], ["reembedding.activeGeneration", "experience"]);
+    assert.deepEqual([...HOST_REREAD_PATHS], ["reembedding.activeGeneration", "experience", "schicht15.knowledgeMaxTokens", "schicht15.agents"]);
     assert.ok(Object.isFrozen(HOST_REREAD_PATHS));
     for (const path of HOST_REREAD_PATHS) assert.equal(readAtOf(path), "construction", path);
   });

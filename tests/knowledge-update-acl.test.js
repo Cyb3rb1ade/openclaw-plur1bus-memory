@@ -50,7 +50,10 @@ function fixture(t, { merging = false, mainKey } = {}) {
     runtime: { llm: {
       async complete(params) {
         calls.push(params);
-        return { text: "# Knowledge\n\n- A curated decision.", model: "test", provider: "test" };
+        // A complete answer shows the new memories in the body (the tool checks that).
+        const prompt = params.messages[0].content;
+        const cards = [...prompt.matchAll(/^- category=[^\n]*?: (.+)$/gm)].map((m) => m[1]);
+        return { text: ["# Knowledge", "", "- A curated decision.", ...cards.map((c) => `- ${c}`)].join("\n"), stopReason: "stop", model: "test", provider: "test" };
       },
     } },
   });

@@ -68,6 +68,15 @@ describe("engine/recall/assemble-prompt-context", () => {
       assert.ok(timing.namespacePhases.some((p) => p.phase === "embedding"), "fine phases are always collected, separately");
     });
 
+    it("logs exactly one content-free phase line per successful recall", async () => {
+      const lines = [];
+      await runScenario(SCENARIOS[0], { infoSink: (line) => lines.push(String(line)) });
+      const phaseLines = lines.filter((line) => line.includes("recall phases "));
+      assert.equal(phaseLines.length, 1);
+      assert.match(phaseLines[0], /agent=\S+ origin=user queueWaitMs=\d+ embedMs=\d+ annMs=\d+ neoPreludeMs=\d+ rerankMs=\d+ mergeMs=\d+ totalMs=\d+ candidates=\d+ promptEntries=\d+/);
+      for (const memory of SCENARIOS[0].memories) assert.ok(!phaseLines[0].includes(memory.text));
+    });
+
     it("no test-only api property remains", () => {
       const { all } = readRuntimeSources();
       for (const source of all) assert.doesNotMatch(source, /__recallTimingSinkForTests|recallTimingSink/);

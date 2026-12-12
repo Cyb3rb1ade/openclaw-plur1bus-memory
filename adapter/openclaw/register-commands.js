@@ -16,6 +16,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import { supersessionMetrics, supersessionRecallSummary, resolveSupersessionConfig } from "../../lib/supersession-recall.js";
 import { buildControlPlaneProjection } from "../../lib/control-plane-projection.js";
 import { buildCriticalReplyCommand } from "../../lib/critical-reply-intent.js";
@@ -41,31 +42,41 @@ import { resolveEffectiveConfig } from "../../lib/setup/config-contract.js";
 import { boundTelegramAccountId } from "../../lib/setup/feature-cron-plan.js";
 import { createCompactionRunner, isPartitionId } from "../../lib/setup/control-ui-compaction.js";
 import { registerControlUiRuntime } from "../../lib/setup/control-ui-plugin-runtime.js";
+import { renderDecisionLine } from "../../lib/decision/describe.js";
 import { renderExperienceLine } from "../../lib/setup/experience-onboarding.js";
-import { applyControlUiWriteAction, createCaptureChunkingMutator, createCompactionModelMutator, createPendingCompactionModels, createJevApiKeyMutator, createConfirmationStore, createEmbeddingProfileMutator, createFeatureModelMutator, createChatModelMutator, createFormTokenStore, createRerankerMutator, RERANKER_CHOICES, createExperienceMutator as createControlUiExperienceMutator, createSettingMutator, createTemperamentMutator, rerankerKeyConfigured } from "../../lib/setup/control-ui-write.js";
+import { applyControlUiWriteAction, createCaptureChunkingMutator, createCompactionModelMutator, createPendingCompactionModels, createJevApiKeyMutator, createConfirmationStore, createEmbeddingProfileMutator, createFeatureModelMutator, createChatModelMutator, createFormTokenStore, createRerankerMutator, RERANKER_CHOICES, createExperienceMutator as createControlUiExperienceMutator, createSettingMutator, createKnowledgeBudgetMutator, createTemperamentMutator, rerankerKeyConfigured } from "../../lib/setup/control-ui-write.js";
 import { registerFeatureCronNativeDispatch, loadOpenClawPluginSdkRuntime } from "../../lib/setup/feature-cron-plugin-runtime.js";
 import { resolveAgentWorkspaceDir } from "../../lib/setup/memory-host-runtime.js";
 import { describeVaultCandidates, registerObsidianVaultRuntime } from "../../lib/setup/obsidian-vault-plugin-runtime.js";
 import { registerReembeddingRuntime } from "../../lib/setup/reembedding-plugin-runtime.js";
+import { describeReembeddingForDashboard } from "../../lib/setup/reembedding-dashboard.js";
 import { registerDecisionCli } from "./register-local-decision.js";
+import { registerInstanceApi, registerInstanceCli } from "./register-instance-api.js";
+import { registerMediaApi, registerMediaCli } from "./register-media-api.js";
+import { pickMediaProfile } from "./register-media-worker.js";
+import { describeInstance, renderInstanceLine } from "../../lib/local-inference/view.js";
 import { registerSelftestRuntime } from "../../lib/setup/selftest-plugin-runtime.js";
 import { registerWorkspacePolicyRuntime } from "../../lib/setup/workspace-policy-plugin-runtime.js";
 import { appendDestructiveOpLog, safeUuid } from "../../lib/sql-safety.js";
 import { FEATURE_WHITELIST, listFeatures, renderFeatureList, renderToggleResult, toggleFeature } from "../../lib/telegram-commands/feature-toggle.js";
 import { parseCorrection, renderCandidateChoice, resolveCandidates, shareFailureCode } from "../../lib/telegram-commands/memory-edit.js";
 import { formatResults as formatMemoryResults, parseMemoryFeedback, parseQuery as parseMemoryQuery, queryMemoryAcrossAccessPools } from "../../lib/telegram-commands/memory-query.js";
+import { PLUGIN_VERSION } from "../../lib/plugin-meta.js";
+import { readHostSyncEnabled, resolveHostSkillWorkshopState, skillDefaultStatusLine, writeSkillDefaultDismissal } from "../../lib/setup/skill-default.js";
+import { applyForeignDraftAction, discardForeignDraftAction, restoreAndApproveSkillProposal } from "../../lib/setup/skill-workshop-host-actions.js";
 import { activateSkillProposal, rejectSkillProposal, rejectSkillProposalWithWorkshop, retireActiveSkill } from "../../lib/telegram-commands/skill-commands.js";
 import { runSpeakerClearCommand, runSpeakerConfirmCommand, runSpeakerListCommand, runSpeakerNameCommand, runSpeakerProposalsCommand, runSpeakerRejectCommand } from "../../lib/telegram-commands/speaker-mapping.js";
 import { collectStatusData } from "../../lib/telegram-commands/status-data.js";
 import { renderStatus } from "../../lib/telegram-commands/status.js";
 import { safeDebug, safeWarn } from "../../lib/safe-logging.js";
+import { refreshSkillWorkshopForDashboard } from "../../lib/setup/skill-workshop-host-actions.js";
 import { createGatewayLogWatch, resolveGatewayLogFiles, scanGatewayLog } from "../../lib/health-watch.js";
 import { registerVoiceModeSwitch } from "./register-voice-mode.js";
 import { applyEpistemicStatusToLanceDb } from "../../engine/store/memory-db.js";
 import { principalFromMemoryContext } from "../../engine/identity/principal.js";
 import { isMemoryOpError } from "../../engine/memory-ops/errors.js";
 import { agentContextFromCommand } from "./turn-principal.js";
-import { livePluginConfig } from "../../engine/config/live-config.js";
+import { liveKnowledgeBudget, livePluginConfig, publishKnowledgeBudget } from "../../engine/config/live-config.js";
 import { createExperienceMutator } from "../../lib/setup/experience-levels.js";
 import { isHumanTurn } from "../../lib/command-origin.js";
 import { applyExperienceOverlay } from "../../lib/setup/experience-overlay.js";
@@ -74,6 +85,17 @@ import {
   resolveLevelTarget, storedLevel, describeLevelScope, featureLevelNote, levelButtonChannelData,
 } from "../../lib/telegram-commands/experience-level.js";
 import { describeError } from "../../lib/log-redact.js";
+
+/**
+ * The commands on the maintenance root `openclaw plur1bus`: the decision model and the shared inference instance.
+ * @param {object} root The `plur1bus` command.
+ * @param {object} [deps] Injection points of the two CLIs (tests).
+ */
+export function registerMaintenanceCli(root, deps) {
+  registerDecisionCli(root, deps);
+  registerInstanceCli(root, deps);
+  registerMediaCli(root, deps);
+}
 
 /**
  * Register every PLUR1BUS chat command on the OpenClaw plugin api.
@@ -117,6 +139,9 @@ export function registerChatCommands(ctx) {
     mergingEnabled,
     modelPreparationCoordinator,
     reminderDecisionRuntime,
+    localInferenceRuntime = null,
+    mediaWorker = null,
+    mediaSpaceHandle = null,
     namespaceLayout,
     normalizedEmbeddingCfg,
     obsidianVaultsConfirmed,
@@ -125,7 +150,13 @@ export function registerChatCommands(ctx) {
     pool,
     recallQueryLlmCfg,
     reembeddingConfigMutationAvailable,
+    reembeddingActiveFingerprint,
     reembeddingCoordinator,
+    reembeddingDriver,
+    reembeddingEgress,
+    reembeddingEstimate,
+    reembeddingLifecycle,
+    reembeddingNeoSidecar,
     reembeddingStateStore,
     reembeddingSwitchRuntime,
     registerPluginCommand,
@@ -139,6 +170,9 @@ export function registerChatCommands(ctx) {
     runPlur1busCommand,
     sharedMemoryPool,
     skillActivationDeps,
+    skillDefaultMutator = null,
+    skillLedgerDirForAgent,
+    skillWorkshopSync,
     vectorDim,
     workspacePolicyGuard,
     workspacePolicyStore,
@@ -147,8 +181,89 @@ export function registerChatCommands(ctx) {
   // `openclaw plur1bus selftest` (HM1-R5) runs in the CLI process without a
   // Gateway, so it only needs registerCli — on every registration mode.
   if (typeof api.registerCli === "function") {
-    registerSelftestRuntime({ api, registerMaintenanceCommands: registerDecisionCli });
+    // 7.27.0: the decision and the shared inference instance share the maintenance root.
+    registerSelftestRuntime({ api, registerMaintenanceCommands: registerMaintenanceCli });
   }
+
+  // 7.27.0: status (operator.read) and admin (operator.admin) of the shared inference instance; full registration only.
+  if (localInferenceRuntime) registerInstanceApi({ api, instance: localInferenceRuntime, logger: host.logger });
+
+  // 7.27.0 media re-embedding (B1-9): assembled on the first `media reembed` call, behind `mediaSpace.enabled` only (a dynamic import,
+  // nothing is loaded or created otherwise). An explicit admin action; nothing starts by itself.
+  let mediaReembedPromise = null;
+  const mediaReembedRuntime = () => {
+    if (cfg.mediaSpace?.enabled !== true || !mediaSpaceHandle) return Promise.resolve(null);
+    mediaReembedPromise ??= (async () => {
+      const [{ createMediaReembedRuntime }, { createMediaEmbeddingProvider }, { normalizeLocalInferenceConfig }, { resolveProfile }, { resolveActiveMediaProfile }, { readRegister }] = await Promise.all([
+        import("../../lib/media/reembed-runtime.js"),
+        import("../../lib/providers/embedding-media-inference.js"),
+        import("../../lib/local-inference/config.js"),
+        import("../../lib/local-inference/profiles.js"),
+        import("../../lib/media/active-profile.js"),
+        import("../../lib/media/generation-register.js"),
+      ]);
+      const localConfig = () => normalizeLocalInferenceConfig(cfg.localInference, { embeddingProvider: cfg.embedding?.provider });
+      const runtime = createMediaReembedRuntime({
+        baseDbPath, getSpace: () => mediaSpaceHandle.space(), maintenanceGate: mediaSpaceHandle.maintenanceGate,
+        pauseWorker: (agentId, fn) => {
+          const worker = mediaWorker?.worker?.();
+          if (worker?.withPaused) return worker.withPaused(agentId, fn);
+          host.logger?.warn?.(`plur1bus: media worker is not running, it was not paused for the re-embedding of ${agentId}`);
+          return fn();
+        },
+        // The register wins over the configuration once a generation was switched; a damaged register throws its code (never a guessed source).
+        currentProfile: () => resolveActiveMediaProfile({ local: localConfig(), register: readRegister({ baseDbPath }), resolveProfile, pickMediaProfile }).profile,
+        profiles: () => localConfig().embeddingProfiles.filter((profile) => profile.media),
+        createProvider: (profile) => createMediaEmbeddingProvider({ profile, registry: { current: () => localInferenceRuntime?.runtime?.() ?? null }, logger: host.logger, cls: "background" }),
+        logger: host.logger,
+        // B1-13b: the actions after the copy (switch, switch back, discard) hard-delete through the lifecycle of the space and audit into the workspace.
+        lifecycle: () => mediaSpaceHandle.lifecycle(), seal: (reason) => mediaSpaceHandle.seal?.(reason),
+        workspaceDirOf: (agentId) => host.workspaceDir(agentId),
+        archiveDir: () => {
+          const fromHost = typeof host.capabilities?.memoryArchiveDir === "function" ? host.capabilities.memoryArchiveDir() : "";
+          return typeof fromHost === "string" && fromHost ? fromHost : join(host.stateDir ?? "", "memory", "_archive");
+        },
+        snapshots: () => (host.stateDir ? { stateDir: host.stateDir } : null),
+      });
+      mediaSpaceHandle.addShutdownHook(() => runtime.shutdown());
+      return runtime;
+    })().catch((error) => { mediaReembedPromise = null; throw error; });
+    return mediaReembedPromise;
+  };
+
+  // B1-13b: a crash between the commit of a media switch and its probe is decided at gateway start (only behind `mediaSpace.enabled`; the import happens then).
+  mediaWorker?.setRecover?.(async () => {
+    const { hasUnresolvedMigration } = await import("../../lib/media/generation-register.js");
+    return hasUnresolvedMigration({ baseDbPath }) ? (await mediaReembedRuntime())?.recover() : null;
+  });
+
+  // 7.27.0 media space (B1-10): status (operator.read) and admin (operator.admin). Registered without a block as well; the logic is a dynamic import.
+  registerMediaApi({
+    api, cfg, logger: host.logger,
+    deps: {
+      baseDbPath, worker: () => mediaWorker?.worker?.() ?? null, instance: () => localInferenceRuntime, reembed: mediaReembedRuntime,
+      lifecycle: () => mediaSpaceHandle?.lifecycle?.() ?? Promise.resolve(null),
+      restartRequired: () => mediaSpaceHandle?.restartRequired?.() ?? false,
+      builtEpoch: () => mediaSpaceHandle?.builtEpoch?.() ?? null, builtRoom: () => mediaSpaceHandle?.builtRoom?.() ?? null, sealed: () => mediaSpaceHandle?.sealed?.() === true,
+      profileState: () => mediaWorker?.profileState?.() ?? null,
+      reembedTargets: async () => {
+        if (cfg.mediaSpace?.enabled !== true) return [];
+        const [{ normalizeLocalInferenceConfig }] = await Promise.all([import("../../lib/local-inference/config.js")]);
+        return normalizeLocalInferenceConfig(cfg.localInference, { embeddingProvider: cfg.embedding?.provider }).embeddingProfiles.filter((profile) => profile.media).map((profile) => profile.id);
+      },
+      workspaceDirOf: (agentId) => host.workspaceDir(agentId),
+      archiveDir: () => {
+        const fromHost = typeof host.capabilities?.memoryArchiveDir === "function" ? host.capabilities.memoryArchiveDir() : "";
+        return typeof fromHost === "string" && fromHost ? fromHost : join(host.stateDir ?? "", "memory", "_archive");
+      },
+      snapshots: () => (host.stateDir ? { stateDir: host.stateDir } : null),
+      findLinkedText: async ({ agentId, sourceMessageId }) => {
+        const rows = await pool?.withDb?.(agentId, (db) => db.findCaptureRowsBySourceMessageId(sourceMessageId)) ?? [];
+        return rows.map((row) => row.id);
+      },
+      forgetText: ({ agentId, id }) => engineMemory.forget(id, { agentId }, { origin: "user", background: false }),
+    },
+  });
 
   if (typeof api.registerGatewayMethod === "function" && typeof api.registerCli === "function") {
     registerFeatureCronNativeDispatch({
@@ -208,6 +323,35 @@ export function registerChatCommands(ctx) {
   // Diese Commands lesen die vollqualifizierte openclaw.json (mit
   // ".config." Schicht) und sind bewusst von den /plur1bus_*
   // Wartungs-Commands getrennt.
+  const decisionStatusLine = (lang) => {
+    let line = "";
+    try {
+      line = renderDecisionLine(reminderDecisionRuntime?.snapshot()?.decision, lang);
+    } catch (error) {
+      host.logger.debug(`memory-lancedb-namespaced: status decision line unavailable: ${describeError(error)}`);
+    }
+    // 7.27.0: one more line, only with a `localInference` block (an empty string otherwise).
+    try {
+      const instanceLine = renderInstanceLine(localInferenceRuntime?.snapshot(), lang);
+      if (instanceLine) line = line ? `${line}\n${instanceLine}` : instanceLine;
+    } catch (error) {
+      host.logger.debug(`memory-lancedb-namespaced: status instance line unavailable: ${describeError(error)}`);
+    }
+    // 7.27.0 media worker: one more line, only while `mediaSpace.enabled` and the worker runs (counters, never content).
+    try {
+      const status = cfg.mediaSpace?.enabled === true ? mediaWorker?.worker()?.status() : null;
+      if (status) {
+        const sum = (key) => status.agents.reduce((total, agent) => total + (agent[key] ?? 0), 0);
+        const mediaLine = t("media.status.line", {
+          lang, vars: { capture: status.capture, queued: sum("queued"), embedded: status.counters.embedded ?? 0, rejected: status.counters.rejected ?? 0, deferred: status.counters.deferred ?? 0 },
+        });
+        line = line ? `${line}\n${mediaLine}` : mediaLine;
+      }
+    } catch (error) {
+      host.logger.debug(`memory-lancedb-namespaced: status media line unavailable: ${describeError(error)}`);
+    }
+    return line;
+  };
   const runStatusCommand = async (commandCtx, suppliedMemoryCtx = null) => {
     try {
       const memoryCtx = suppliedMemoryCtx || await resolveRegisteredMemoryContext(commandCtx);
@@ -244,6 +388,10 @@ export function registerChatCommands(ctx) {
         workspaceDir: memoryCtx.workspaceDir,
         // 7.26.0: Erlebnis-Stufe dieses Agenten; ohne Stufe der Hinweis "Ungewaehlt".
         ...(experienceGate ? { experienceLine: renderExperienceLine(experienceGate.state(agentId), lang) } : {}),
+        // 7.26.2: Route, Host und Nutzungen des Decision-Modells (nie Schluessel oder Texte).
+        decisionLine: decisionStatusLine(lang),
+        // 7.27.0 (S-5): Skill-Workshop-Modus mit Quelle und Skill-Gleichlauf, eine Zeile.
+        skillDefaultLine: skillDefaultStatusLine(resolveHostSkillWorkshopState(host.runtime?.config?.current?.() || host.config() || null), readHostSyncEnabled(host.runtime?.config?.current?.() || host.config() || null), lang),
       });
       return { text: renderStatus(data, { lang, tone }) };
     } catch (err) {
@@ -701,6 +849,13 @@ export function registerChatCommands(ctx) {
       api,
       coordinator: reembeddingCoordinator,
       switchRuntime: reembeddingSwitchRuntime,
+      driver: reembeddingDriver,
+      lifecycle: reembeddingLifecycle,
+      neoSidecar: reembeddingNeoSidecar,
+      estimate: reembeddingEstimate,
+      stateStore: reembeddingStateStore,
+      activeFingerprint: reembeddingActiveFingerprint,
+      egress: reembeddingEgress,
     });
     // The vault confirmation flow existed but had no caller, so every
     // install stayed pending with no way to finish setup.
@@ -721,6 +876,10 @@ export function registerChatCommands(ctx) {
   // running configuration is a different security posture from one that
   // cannot, so an operator has to ask for it. Without the host's config
   // mutation capability it stays off regardless.
+  // The last dashboard estimate (in memory only; an estimate is advice, not state).
+  const reembeddingDashboardEstimate = { value: null };
+  // The last cleanup report (dry run or applied), likewise in memory only.
+  const reembeddingDashboardCleanup = { value: null };
   const controlUiWriteMode = reembeddingConfigMutationAvailable
     ? (cfg.controlUi?.writeActions === "reranker" || cfg.controlUi?.writeActions === "all"
         ? cfg.controlUi.writeActions
@@ -745,6 +904,11 @@ export function registerChatCommands(ctx) {
       loadModelSession: () => loadOpenClawPluginSdkRuntime("model-session-runtime"),
     });
     const setCompactionModel = createCompactionModelMutator({ api, pending: pendingCompactionModels });
+    const setKnowledgeBudget = createKnowledgeBudgetMutator({
+      api,
+      readHost: () => livePluginConfig(host) ?? api.pluginConfig,
+      onWritten: publishKnowledgeBudget,
+    });
     // Same key as /plur1bus temperament; a plugin-config write, so the
     // saved-vs-running marker covers the reload lag (no overlay needed).
     const setTemperament = createTemperamentMutator({ api, validate: resolveEffectiveConfig });
@@ -808,6 +972,19 @@ export function registerChatCommands(ctx) {
       rerankerKeyConfigured: keyConfigured,
       rerankerKeyStatus: keyStatus,
       hasReembeddingConfirmation: (migrationId) => confirmations.has(migrationId),
+      reembeddingUi: (migrationId) => describeReembeddingForDashboard({
+        migrationId,
+        driver: reembeddingDriver,
+        lifecycle: reembeddingLifecycle,
+        estimate: reembeddingEstimate,
+        switchRuntime: reembeddingSwitchRuntime,
+        stateStore: reembeddingStateStore,
+        activeFingerprint: reembeddingActiveFingerprint,
+        lastEstimate: reembeddingDashboardEstimate.value,
+        egress: reembeddingEgress,
+        neoSidecar: reembeddingNeoSidecar,
+        lastCleanup: reembeddingDashboardCleanup.value,
+      }),
       compactionStatus: () => compaction.status(),
       applyAction: ({ action, form, mode, access }) => applyControlUiWriteAction({
         action,
@@ -825,11 +1002,14 @@ export function registerChatCommands(ctx) {
           setChatModel,
           setCompactionModel,
           setTemperament,
+          setKnowledgeBudget,
           setExperience,
           experienceScopes,
           setCaptureChunking,
           setJevApiKey,
           reminderDecisionAction: reminderDecisionRuntime?.apply,
+          decisionAdminAction: reminderDecisionRuntime?.applyAdmin,
+          instanceAdminAction: localInferenceRuntime?.apply,
           setSetting,
           setEmbeddingProfile,
           rerankerKeyConfigured: keyConfigured,
@@ -855,7 +1035,53 @@ export function registerChatCommands(ctx) {
               ? reembeddingCoordinator.validate({ id: request.id })
               : migration;
           },
-          validateReembedding: (request) => reembeddingCoordinator.validate(request),
+          validateReembedding: async (request) => {
+            // 7.27.0: a copy-driver migration that died in validating resumes through the driver (progress kept).
+            const record = await reembeddingCoordinator.status(request?.id);
+            if (record?.state === "validating" && record.receipts?.copy && typeof reembeddingDriver?.start === "function" && request.token) {
+              return reembeddingDriver.start({ id: request.id, token: request.token });
+            }
+            return reembeddingCoordinator.validate({ id: request.id });
+          },
+          // 7.27.0: each exists only where its capability does; without it the action answers denied_action.
+          estimateReembedding: typeof reembeddingEstimate === "function"
+            ? async ({ resolved, probe }) => {
+                const result = await reembeddingEstimate({ target: resolved.target, probe });
+                reembeddingDashboardEstimate.value = { label: resolved.label, kind: resolved.kind, fingerprintId: resolved.fingerprintId, warnings: resolved.warnings, at: Date.now(), result };
+                return result;
+              }
+            : undefined,
+          // 7.27.0: per-host egress acknowledgement of own re-embedding addresses (admin tier, see controlActionTier).
+          acknowledgeReembeddingEgress: reembeddingEgress ? ({ baseUrl }) => reembeddingEgress.acknowledge(baseUrl) : undefined,
+          revokeReembeddingEgress: reembeddingEgress ? ({ baseUrl }) => reembeddingEgress.revoke(baseUrl) : undefined,
+          startReembedding: typeof reembeddingDriver?.start === "function" ? (request) => reembeddingDriver.start(request) : undefined,
+          pauseReembedding: typeof reembeddingDriver?.pause === "function" ? (request) => reembeddingDriver.pause(request) : undefined,
+          cancelReembedding: typeof reembeddingLifecycle?.cancel === "function" ? (request) => reembeddingLifecycle.cancel(request) : undefined,
+          discardReembedding: typeof reembeddingLifecycle?.discard === "function" ? (request) => reembeddingLifecycle.discard(request) : undefined,
+          reissueReembeddingToken: typeof reembeddingLifecycle?.reissueToken === "function" ? (request) => reembeddingLifecycle.reissueToken(request) : undefined,
+          // 7.27.0 Neo step, catch-up and cleanup; same capability gating (denied_action without it).
+          startNeoReembedding: typeof reembeddingNeoSidecar?.start === "function" ? (request) => reembeddingNeoSidecar.start(request) : undefined,
+          pauseNeoReembedding: typeof reembeddingNeoSidecar?.pause === "function" ? (request) => reembeddingNeoSidecar.pause(request) : undefined,
+          skipNeoReembedding: typeof reembeddingNeoSidecar?.skip === "function" ? (request) => reembeddingNeoSidecar.skip(request) : undefined,
+          catchUpReembedding: typeof reembeddingDriver?.catchUp === "function"
+            ? async ({ id, token }) => {
+                const record = await reembeddingCoordinator.status(id);
+                if (!record) throw Object.assign(new Error("reembedding migration not found"), { code: "migration_not_found" });
+                // Same rule as `validate [--catch-up]` of the CLI.
+                if (record.state === "validating" && record.receipts?.copy) return reembeddingDriver.start({ id, token });
+                if (record.state === "validating") return reembeddingCoordinator.validate({ id });
+                if (record.state === "ready_to_switch") return reembeddingDriver.catchUp({ id, token });
+                throw Object.assign(new Error(`nothing to catch up in state ${record.state}`), { code: "catchup_not_allowed" });
+              }
+            : undefined,
+          cleanupReembedding: typeof reembeddingLifecycle?.cleanup === "function"
+            ? async (request) => {
+                const result = await reembeddingLifecycle.cleanup(request);
+                reembeddingDashboardCleanup.value = { at: Date.now(), result };
+                return result;
+              }
+            : undefined,
+          switchBackReembedding: typeof reembeddingSwitchRuntime?.rollbackSwitch === "function" ? (request) => reembeddingSwitchRuntime.rollbackSwitch(request) : undefined,
           switchReembedding: (request) => reembeddingSwitchRuntime.switchGeneration(request),
           rollbackReembedding: async (request) => (
             reembeddingCoordinator.plan(await reembeddingSwitchRuntime.planManualRollback(request))
@@ -883,8 +1109,70 @@ export function registerChatCommands(ctx) {
               ? rejectSkillProposalWithWorkshop(ledgerDir, proposalId, { agentId, logger: host.logger, skillWorkshop: openClawSkillWorkshop })
               : rejectSkillProposal(ledgerDir, proposalId);
           }),
+          // 7.27.0 (S-5): the one skill-default writer (admin tier) and the dismissal of its banner (no config write).
+          ...(skillDefaultMutator
+            ? { applySkillDefault: ({ access }) => skillDefaultMutator({ action: "apply", authorized: access === "admin", actor: "dashboard:operator", via: "dashboard" }) }
+            : {}),
+          dismissSkillDefault: async () => {
+            await writeSkillDefaultDismissal(baseDbPath, { by: "dashboard:operator", version: PLUGIN_VERSION });
+            return { ok: true };
+          },
+          // 7.27.0 (option skillMiner.hostSync.enabled): everything below answers `sync_off` without it.
+          syncSkills: async ({ agentId }) => {
+            if (!skillWorkshopSync?.enabled) return { ok: false, reason: "sync_off" };
+            const instance = await skillWorkshopSync.load();
+            if (!instance) return { ok: false, reason: "sync_off" };
+            const result = await instance.refresh(agentId, { force: true, timeoutMs: 8000, reason: "dashboard-action" });
+            return { ok: result?.ok === true };
+          },
+          restoreApproveSkill: ({ agentId, proposalId, access }) => dashboardSkillAction(agentId, proposalId, async ({ ledgerDir, memoryCtx }) => {
+            if (!skillWorkshopSync?.enabled) return { ok: false, reason: "sync_off" };
+            if (access !== "admin") return { ok: false, reason: "admin_required" };
+            const instance = await skillWorkshopSync.load();
+            if (!instance) return { ok: false, reason: "sync_off" };
+            return restoreAndApproveSkillProposal(ledgerDir, proposalId, {
+              agentId,
+              skillWorkshop: openClawSkillWorkshop,
+              sync: instance,
+              logger: host.logger,
+              audit: (entry) => appendDestructiveOpLog(baseDbPath, entry),
+              activate: (dir, id) => activateSkillProposal(dir, id, skillActivationDeps(agentId, {
+                actor: "operator-dashboard",
+                actorTier: "human",
+                reason: "skill-restore-approve",
+                memoryCtx,
+              })),
+            });
+          }),
+          applyForeignDraft: async ({ agentId, draftId, rev, overwrite, access }) => {
+            if (!skillWorkshopSync?.enabled) return { ok: false, reason: "sync_off" };
+            if (access !== "admin") return { ok: false, reason: "admin_required" };
+            const instance = await skillWorkshopSync.load();
+            const ledgerDir = skillLedgerDirForAgent(agentId);
+            if (!instance || !ledgerDir) return { ok: false, reason: "sync_off" };
+            return applyForeignDraftAction(ledgerDir, { draftId, rev, overwrite }, {
+              agentId, skillWorkshop: openClawSkillWorkshop, sync: instance, logger: host.logger,
+              audit: (entry) => appendDestructiveOpLog(baseDbPath, entry),
+            });
+          },
+          discardForeignDraft: async ({ agentId, draftId, rev, access }) => {
+            if (!skillWorkshopSync?.enabled) return { ok: false, reason: "sync_off" };
+            if (access !== "admin") return { ok: false, reason: "admin_required" };
+            const instance = await skillWorkshopSync.load();
+            const ledgerDir = skillLedgerDirForAgent(agentId);
+            if (!instance || !ledgerDir) return { ok: false, reason: "sync_off" };
+            return discardForeignDraftAction(ledgerDir, { draftId, rev }, {
+              agentId, skillWorkshop: openClawSkillWorkshop, sync: instance, logger: host.logger,
+              audit: (entry) => appendDestructiveOpLog(baseDbPath, entry),
+            });
+          },
           retireSkill: ({ agentId, proposalId }) => dashboardSkillAction(agentId, proposalId, ({ ledgerDir }) => (
-            retireActiveSkill(ledgerDir, proposalId, { logger: host.logger })
+            retireActiveSkill(ledgerDir, proposalId, {
+              logger: host.logger,
+              agentId,
+              skillWorkshop: openClawSkillWorkshop,
+              audit: (entry) => appendDestructiveOpLog(baseDbPath, entry),
+            })
           )),
         },
       }),
@@ -908,6 +1196,11 @@ export function registerChatCommands(ctx) {
     registerControlUiRuntime({
       api,
       write: controlUiWriteSurface,
+      // 7.27.0 (S-5): the banner dismissal works with writeActions off (it writes no config).
+      dismissSkillNotice: async () => {
+        await writeSkillDefaultDismissal(baseDbPath, { by: "dashboard:operator", version: PLUGIN_VERSION });
+        return { ok: true };
+      },
       getProjection: async () => {
         const workspacePolicies = workspacePolicyStore.list();
         const migrations = reembeddingStateStore.list();
@@ -943,9 +1236,24 @@ export function registerChatCommands(ctx) {
           catch { return 0; }
         })();
         const supersession = resolveSupersessionConfig(cfg.recall?.supersession);
+        // 7.27.0: read-only media space summary; null (no key) without a `mediaSpace` block, nothing is imported then.
+        const mediaReembed = cfg.mediaSpace?.enabled === true && mediaSpaceHandle ? await (async () => {
+          try {
+            const { readReembedStatus } = await import("../../lib/media/reembed-status.js");
+            return readReembedStatus({ baseDbPath, builtEpoch: mediaSpaceHandle.builtEpoch?.() ?? null, builtRoom: mediaSpaceHandle.builtRoom?.() ?? null, sealed: mediaSpaceHandle.sealed?.() === true });
+          } catch (error) {
+            safeDebug(host.logger, "media.projection.reembed", error);
+            return null;
+          }
+        })() : null;
+        const mediaSpace = cfg.mediaSpace === undefined || cfg.mediaSpace === null ? null : await (await import("../../lib/media/view.js")).describeMediaSpace({
+          raw: cfg.mediaSpace, worker: mediaWorker?.worker?.() ?? null, instanceSnapshot: localInferenceRuntime?.snapshot(), logger: host.logger,
+          reembed: mediaReembed, restartRequired: (await mediaSpaceHandle?.restartRequired?.()) === true,
+        });
         return buildControlPlaneProjection({
           config: cfg,
           experienceRaw: liveExperienceRaw(),
+          knowledgeBudgetFor: (agentId) => liveKnowledgeBudget(host, agentId, api.pluginConfig?.schicht15),
           hostConfig: api.config,
           liveHostConfig: pendingCompactionModels.overlay(host.runtime?.config?.current?.() ?? null),
           supersessionRecall: supersession.mode === "off"
@@ -988,6 +1296,9 @@ export function registerChatCommands(ctx) {
           }),
           modelPreparation: modelPreparationCoordinator?.snapshot() || null,
           reminderDecision: reminderDecisionRuntime?.snapshot(),
+          // 7.27.0: only with a `localInference` block; the projection adds no key otherwise.
+          localInference: describeInstance(localInferenceRuntime?.snapshot()),
+          mediaSpace,
           namespaces: namespaceLayout.mode === "named"
             ? namespaceLayout.recallReadNamespaces.map((id) => ({ id, dimensions: vectorDim }))
             : [{ id: "legacy-flat", dimensions: vectorDim }],
@@ -1006,7 +1317,10 @@ export function registerChatCommands(ctx) {
               }
             : null,
           workspacePolicies,
-          skillWorkshop: collectSkillWorkshopDashboard(),
+          skillWorkshop: await (async () => {
+            await refreshSkillWorkshopForDashboard(skillWorkshopSync, { logger: host.logger });
+            return collectSkillWorkshopDashboard();
+          })(),
           health: await controlHealth.snapshot(),
           // The gc job runs from the main agent and reports on every agent.
           gcReport: readGcReport(resolveAgentWorkspaceDir(api.config, "main")),

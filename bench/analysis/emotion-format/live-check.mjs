@@ -4,12 +4,16 @@
  * deploytes Tokenbudget. Rein lesend — kein Schreibzugriff auf die Datenbank.
  */
 import { readFileSync } from "node:fs";
-import { execSync } from "node:child_process";
-const EXT = "/root/.openclaw/extensions/memory-lancedb-namespaced/lib";
+import { homedir } from "node:os";
+import { join } from "node:path";
+// Installierte Erweiterung: PLUR1BUS_EXT (Verzeichnis) oder unter OPENCLAW_HOME.
+const OPENCLAW_HOME = process.env.OPENCLAW_HOME || join(homedir(), ".openclaw");
+const EXT = join(process.env.PLUR1BUS_EXT || join(OPENCLAW_HOME, "extensions/memory-lancedb-namespaced"), "lib");
 const { buildEncodingPrompt, parseEncodingResponse } = await import(`${EXT}/encoding-llm.js`);
 const { serializeEmotionalValence } = await import(`${EXT}/emotion.js`);
 
-const KEY = execSync("grep -oh 'sk-[A-Za-z0-9_-]*HwGIw' /root/.openclaw/workspace/.kimi-coding-key-final.txt /root/.openclaw/workspace/.kimi-coding-key.txt 2>/dev/null | sort -u | head -1", { encoding: "utf8" }).trim();
+const KEY = (process.env.BENCH_KIMI_KEY || (process.env.BENCH_KIMI_KEY_FILE ? readFileSync(process.env.BENCH_KIMI_KEY_FILE, "utf8") : "")).trim();
+if (!KEY) throw new Error("BENCH_KIMI_KEY oder BENCH_KIMI_KEY_FILE fehlt");
 const MAX_TOKENS = 1500; // wie EMOTION_REFINE_ENCODING_MAX_TOKENS_DEFAULT im installierten index.js
 
 // Die längsten Texte der Stichprobe — dort brach das alte Budget ab.

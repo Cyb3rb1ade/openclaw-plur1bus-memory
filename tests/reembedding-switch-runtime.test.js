@@ -93,6 +93,60 @@ describe("maintenance-gated generation switch", () => {
     await recovery.shutdown();
   });
 
+  it("lets verifySourceUnchanged veto a switch before any state change and still releases the gate", async () => {
+    const stateStore = createMigrationStateStore({ stateRoot, now: () => 1_000 });
+    const { token } = await readyRecord(stateStore);
+    const events = [];
+    const runtime = createReembeddingSwitchRuntime({
+      stateStore,
+      now: () => 1_000,
+      maintenanceGate: { enter: async () => events.push("gate:enter"), exit: async () => events.push("gate:exit") },
+      mutateSelection: async () => events.push("mutate"),
+      verifySourceUnchanged: async () => { throw new Error("source changed"); },
+    });
+    await assert.rejects(runtime.switchGeneration({ id: "migration-0001", token }), /source changed/);
+    assert.deepStrictEqual(events, ["gate:enter", "gate:exit"]);
+    assert.equal(stateStore.get("migration-0001").state, "ready_to_switch");
+  });
+
+  it("continues with the record the catch-up hook returns and holds the gate around it", async () => {
+    const stateStore = createMigrationStateStore({ stateRoot, now: () => 1_000 });
+    const { token, record } = await readyRecord(stateStore);
+    const events = [];
+    const runtime = createReembeddingSwitchRuntime({
+      stateStore,
+      now: () => 1_000,
+      maintenanceGate: { enter: async () => events.push("gate:enter"), exit: async () => events.push("gate:exit") },
+      mutateSelection: async () => events.push("mutate"),
+      verifySourceUnchanged: async () => assert.fail("the catch-up hook replaces the strict check"),
+      catchUpSource: async (current) => {
+        events.push("catchup");
+        return stateStore.update(current.id, { expectedRevision: current.revision, expectedState: "ready_to_switch", patch: { error: null } });
+      },
+    });
+    const handedOff = await runtime.switchGeneration({ id: "migration-0001", token });
+    assert.equal(handedOff.state, "switching");
+    assert.ok(handedOff.revision > record.revision + 1, "the transition builds on the updated revision");
+    assert.deepStrictEqual(events, ["gate:enter", "catchup", "mutate", "gate:exit"]);
+  });
+
+  it("stays ready_to_switch and repeatable when the catch-up hook runs out of time", async () => {
+    const stateStore = createMigrationStateStore({ stateRoot, now: () => 1_000 });
+    const { token, record } = await readyRecord(stateStore);
+    const events = [];
+    const runtime = createReembeddingSwitchRuntime({
+      stateStore,
+      now: () => 1_000,
+      maintenanceGate: { enter: async () => events.push("gate:enter"), exit: async () => events.push("gate:exit") },
+      mutateSelection: async () => events.push("mutate"),
+      catchUpSource: async () => { throw Object.assign(new Error("slow"), { code: "reembedding_catchup_timeout", retryable: true }); },
+    });
+    await assert.rejects(runtime.switchGeneration({ id: "migration-0001", token }), (error) => error.code === "reembedding_catchup_timeout");
+    assert.deepStrictEqual(events, ["gate:enter", "gate:exit"]);
+    assert.equal(stateStore.get("migration-0001").state, "ready_to_switch");
+    assert.equal(stateStore.get("migration-0001").revision, record.revision);
+  });
+
   it("accepts the originally bound token after expiry but rejects a different token", async () => {
     const stateStore = createMigrationStateStore({ stateRoot, now: () => 1_000 });
     const { token } = await readyRecord(stateStore);
@@ -216,6 +270,36 @@ describe("maintenance-gated generation switch", () => {
     assert.deepStrictEqual(pending.error, { code: "switch_config_mutation_failed", rollbackRestored: false });
   });
 
+  it("ends a failed config mutation in failed when the config verifiably still names the source", async () => {
+    const stateStore = createMigrationStateStore({ stateRoot, now: () => 1_000 });
+    const { token } = await readyRecord(stateStore);
+    const runtime = createReembeddingSwitchRuntime({
+      stateStore,
+      now: () => 1_000,
+      maintenanceGate: { enter: async () => {}, exit: async () => {} },
+      readActiveSelection: () => ({ generation: null }),
+      mutateSelection: async () => { throw new Error("config mutation failed"); },
+    });
+    await assert.rejects(runtime.switchGeneration({ id: "migration-0001", token }), /config mutation failed/);
+    const record = stateStore.get("migration-0001");
+    assert.equal(record.state, "failed", "the durable gate does not wait for the next start");
+    assert.deepStrictEqual(record.error, { code: "switch_config_mutation_failed", rollbackRestored: true });
+  });
+
+  it("keeps the durable gate when the selection cannot be read after a failed config mutation", async () => {
+    const stateStore = createMigrationStateStore({ stateRoot, now: () => 1_000 });
+    const { token } = await readyRecord(stateStore);
+    const runtime = createReembeddingSwitchRuntime({
+      stateStore,
+      now: () => 1_000,
+      maintenanceGate: { enter: async () => {}, exit: async () => {} },
+      readActiveSelection: () => { throw new Error("config unreadable"); },
+      mutateSelection: async () => { throw new Error("config mutation failed"); },
+    });
+    await assert.rejects(runtime.switchGeneration({ id: "migration-0001", token }), /config mutation failed/);
+    assert.equal(stateStore.get("migration-0001").state, "switching");
+  });
+
   it("completes only after readiness, store, and recall pass under the gate", async () => {
     const stateStore = createMigrationStateStore({ stateRoot, now: () => 1_000 });
     const { token } = await readyRecord(stateStore);
@@ -262,6 +346,22 @@ describe("maintenance-gated generation switch", () => {
     );
     assert.equal(mutated, false);
     assert.equal((await runtime.status("migration-0001")).state, "ready_to_switch");
+  });
+
+  it("requireRollbackCredential: false lets a source without a secret reference switch (media); the default still refuses (T-S13)", async () => {
+    const stateStore = createMigrationStateStore({ stateRoot, now: () => 1_000 });
+    const { token } = await readyRecord(stateStore, { sourceSecretRef: null });
+    const mutated = [];
+    const runtime = createReembeddingSwitchRuntime({
+      stateStore,
+      now: () => 1_000,
+      maintenanceGate: { enter: async () => {}, exit: async () => {} },
+      mutateSelection: async (selection) => { mutated.push(selection.generation); },
+      requireRollbackCredential: false,
+    });
+    const switched = await runtime.switchGeneration({ id: "migration-0001", token });
+    assert.equal(switched.state, "switching");
+    assert.deepEqual(mutated, ["generation-target"]);
   });
 
   it("plans manual rollback as a new reverse copy-on-write migration", async () => {

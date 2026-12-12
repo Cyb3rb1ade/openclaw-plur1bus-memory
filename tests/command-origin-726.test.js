@@ -46,11 +46,11 @@ test("command-origin helpers: the gated set, the human-turn rule and the scope r
     ["temperament", "feurig", ["temperament", "feurig"]], ["curation", "resolve", ["curation", "resolve"]],
     ["curation", "apply-conflict", ["curation", "apply-conflict"]], ["curation", "confirm", ["curation", "confirm"]],
     ["reminder", "delete", ["reminder", "delete"]], ["reminders", "cancel", ["reminders", "cancel"]],
-    ["skills", "approve", ["skills", "approve"]], ["skills", "reject", ["skills", "reject"]], ["skills", "confirm", ["skills", "confirm"]],
+    ["skills", "approve", ["skills", "approve"]], ["skills", "reject", ["skills", "reject"]], ["skills", "restore", ["skills", "restore"]], ["skills", "confirm", ["skills", "confirm"]],
   ]) {
     assert.equal(requiresHumanTurn(action, sub, tokens), true, `${action} ${sub}`);
   }
-  for (const [action, sub] of [["status", ""], ["skills", "review"], ["skills", "list"], ["persona", ""], ["temperament", ""], ["internal", "consolidate-daily"], ["reminder", "list"]]) {
+  for (const [action, sub] of [["status", ""], ["skills", "review"], ["skills", "list"], ["skills", "host"], ["persona", ""], ["temperament", ""], ["internal", "consolidate-daily"], ["reminder", "list"]]) {
     assert.equal(requiresHumanTurn(action, sub, [action, sub]), false, `${action} ${sub}`);
   }
   assert.equal(isHumanTurn({ origin: "user", background: false }), true);
@@ -58,7 +58,9 @@ test("command-origin helpers: the gated set, the human-turn rule and the scope r
     assert.equal(isHumanTurn(agent), false, JSON.stringify(agent));
   }
   assert.equal(isSkillWorkshopAction("skills", "approve"), true);
+  assert.equal(isSkillWorkshopAction("skills", "restore"), true);
   assert.equal(isSkillWorkshopAction("skills", "review"), false);
+  assert.equal(isSkillWorkshopAction("skills", "host"), false);
   // null = not a Gateway caller; an array (even empty) = a Gateway client with exactly those scopes
   assert.equal(gatewayScopesOf({}), null);
   assert.deepEqual(gatewayScopesOf({ gatewayClientScopes: ["operator.write", 3] }), ["operator.write"]);
@@ -68,10 +70,10 @@ test("command-origin helpers: the gated set, the human-turn rule and the scope r
   assert.equal(mayUseSkillWorkshopAdmin({ gatewayClientScopes: ["operator.admin"] }), true);
   assert.deepEqual(gatewayClientScopesOf(undefined), []);
   assert.deepEqual(gatewayClientScopesOf({ connect: { scopes: ["operator.write"] } }), ["operator.write"]);
-  for (const line of ["/plur1bus skills approve x", "/plur1bus_skills approve x", "/PLUR1BUS SKILLS Reject x", "/plur1bus skills confirm n"]) {
+  for (const line of ["/plur1bus skills approve x", "/plur1bus_skills approve x", "/PLUR1BUS SKILLS Reject x", "/plur1bus skills confirm n", "/plur1bus skills restore x"]) {
     assert.equal(commandLineNeedsAdminScope(line), true, line);
   }
-  for (const line of ["/plur1bus skills review", "/plur1bus status", "/memory skills approve", "/forget x"]) {
+  for (const line of ["/plur1bus skills review", "/plur1bus skills host", "/plur1bus status", "/memory skills approve", "/forget x"]) {
     assert.equal(commandLineNeedsAdminScope(line), false, line);
   }
 });
@@ -324,7 +326,7 @@ test("Engine-style routing: a subagent or missing AgentContext cannot run any be
     "persona accept", "persona regenerate", "critical accept 1", "critical reject 1", "temperament feurig",
     "curation resolve x", "curation apply-conflict x", "curation drop-injected x", "curation confirm x",
     "reminder delete x", "reminders cancel x", "forget something", "correct a zu b", "enable x", "disable x", "setup",
-    "memory prune", "behavior promote x", "skills approve x", "skills reject x", "skills confirm x",
+    "memory prune", "behavior promote x", "skills approve x", "skills reject x", "skills restore x", "skills confirm x",
     "workspace disable rev1", "workspace enable rev1", "obsidian review apply", "obsidian init workspaces",
   ];
   const agents = [undefined, { origin: "subagent", background: false }, { origin: "user", background: true }, { origin: "system", background: true }];

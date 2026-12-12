@@ -37,7 +37,7 @@ function report(ok, overrides = {}) {
   };
 }
 
-function harness({ runResult = report(true), pluginConfig = { language: "en" } } = {}) {
+function harness({ runResult = report(true), pluginConfig = { language: "en" }, hostConfig = undefined } = {}) {
   const clis = [];
   const out = [];
   const err = [];
@@ -46,6 +46,7 @@ function harness({ runResult = report(true), pluginConfig = { language: "en" } }
   const exitCodes = [];
   const api = {
     pluginConfig,
+    ...(hostConfig ? { config: hostConfig } : {}),
     registerCli: (builder, options) => clis.push({ builder, options }),
   };
   registerSelftestRuntime({
@@ -200,5 +201,25 @@ describe("openclaw plur1bus selftest", () => {
     assert.equal(doc.ok, false);
     assert.match(doc.errors[0], /engine exploded/);
     assert.deepEqual(h.exitCodes, [1]);
+  });
+});
+
+describe("S-5 (7.27.0): the adapter hands the resolved Skill Workshop mode to the selftest", () => {
+  it("passes mode and source from the host config", async () => {
+    const h = harness({ hostConfig: { plugins: { entries: { "skill-workshop": { config: { autonomous: { mode: "propose" } } } } } } });
+    await h.parse(["plur1bus", "selftest"]);
+    assert.deepEqual(h.runs[0].hostSkillWorkshop, { mode: "propose", source: "config", blocked: null });
+  });
+  it("names a plugin policy that blocks the Workshop", async () => {
+    const h = harness({ hostConfig: { plugins: { deny: ["skill-workshop"] } } });
+    await h.parse(["plur1bus", "selftest"]);
+    assert.equal(h.runs[0].hostSkillWorkshop.blocked, "plugin-denied");
+  });
+  it("leaves it out without a readable plugin policy, so a partial config gives no warning", async () => {
+    for (const hostConfig of [undefined, {}, { plugins: null }]) {
+      const h = harness({ hostConfig });
+      await h.parse(["plur1bus", "selftest"]);
+      assert.equal(Object.hasOwn(h.runs[0], "hostSkillWorkshop"), false);
+    }
   });
 });

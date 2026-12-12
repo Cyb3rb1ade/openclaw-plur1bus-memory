@@ -39,6 +39,23 @@ one of the five supported ones, and that OpenClaw's Node matches the range;
 then reinstall the plugin. A failing selftest fails the install verify and
 triggers the rollback.
 
+**Warnings about the Skill Workshop (7.27.0, S-5).** Two entries of `warnings`
+note the state of the OpenClaw Skill Workshop. They change nothing, never
+flip `ok`, and the installer verify does not evaluate `warnings`. The adapter
+resolves the effective mode from the host config and hands it to the selftest;
+without a readable plugin policy there is no warning.
+
+- `skill-curator-auto`: the Workshop runs in `auto` (also when nothing is set)
+  and `skillMiner` is on. Its curator archives skills that were not used for 30
+  days and without skill sync PLUR1BUS does not see that. Fix: `/plur1bus setup skills` (or
+  `openclaw config set plugins.entries.skill-workshop.config.autonomous.mode propose`,
+  then restart the Gateway).
+- `skill-sync-off`: the mode is `propose` but `skillMiner.hostSync.enabled` is
+  not `true`. Fix: `/plur1bus setup skills`.
+
+Neither appears with mode `off`, with the Workshop plugin disabled by the
+plugin policy, or when the host config cannot be read.
+
 **`sharp` is optional.** `{ "name": "sharp", "ok": false, ... }` with warning
 `native_addon_unavailable:sharp` and `capabilities` containing
 `{ "id": "vision", "status": "degraded", "reason": "native_addon_unavailable:sharp" }`

@@ -133,13 +133,13 @@ const routingCapability = Object.freeze({
 /**
  * @param {object} pluginConfig
  */
-function makeApi(pluginConfig) {
+function makeApi(pluginConfig, infoSink = null) {
   const handlers = new Map();
   const noop = () => {};
   return {
     pluginConfig,
     config: {},
-    logger: { info: noop, warn: noop, error: noop, debug: noop },
+    logger: { info: infoSink || noop, warn: noop, error: noop, debug: noop },
     resolvePath: (value) => value,
     registerCommand: noop,
     registerTool(factory) { this.toolFactory = factory; },
@@ -255,7 +255,7 @@ export function baseConfig(baseDbPath, overrides = {}) {
  * @returns {Promise<string|null>} the exact prependContext, or null when the
  *   handler returned undefined.
  */
-export async function runScenario(scenario, { freezeClock: useFrozenClock = true, recallTimingSink = null, onTiming = null, hostEvents = null, embedderProbe = null, callerSignal = null, abortAfterMs = null, prepare = null, internals = null } = {}) {
+export async function runScenario(scenario, { freezeClock: useFrozenClock = true, recallTimingSink = null, onTiming = null, hostEvents = null, embedderProbe = null, callerSignal = null, abortAfterMs = null, prepare = null, internals = null, infoSink = null } = {}) {
   const topics = new Map(Object.entries(scenario.topics || {}));
   const topicOf = (text) => topics.get(String(text)) ?? String(text);
   const previousHome = process.env.OPENCLAW_HOME;
@@ -306,7 +306,7 @@ export async function runScenario(scenario, { freezeClock: useFrozenClock = true
         ...(memory.fields || {}),
       });
     }
-    const api = makeApi(baseConfig(baseDbPath, scenario.config));
+    const api = makeApi(baseConfig(baseDbPath, scenario.config), infoSink);
     const listeners = [hostEvents, recallTimingSink && {
       emit: (name, payload) => {
         if (name === "recall.completed") recallTimingSink({ agentId: payload.agentId, phases: payload.timing.phases, totalMs: payload.timing.totalMs, namespacePhases: payload.timing.namespacePhases });
