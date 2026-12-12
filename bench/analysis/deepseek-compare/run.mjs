@@ -1,23 +1,29 @@
 /**
  * run.mjs — deepseek-flash gegen die bereits gespeicherten Kimi-Urteile.
  *
- * Die 691 heisenberg-Zeilen tragen seit dem Piloten das Kimi-Urteil in
+ * Die 691 Zeilen des Vergleichs-Stores tragen seit dem Piloten das Kimi-Urteil in
  * importance/emotionalValence und ihren Vorzustand in updateEvidence. Der
  * Vergleich kostet deshalb nur DeepSeek-Aufrufe — Kimi wird nicht erneut
  * gefragt. Geschrieben wird nichts; die Datenbank wird nur gelesen.
  */
 import { readFileSync, writeFileSync } from "node:fs";
-const RELEASE = process.env.PLUR1BUS_RELEASE || "/root/.openclaw/plur1bus-release";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+const RELEASE = process.env.PLUR1BUS_RELEASE || fileURLToPath(new URL("../../../", import.meta.url));
+// Store des Vergleichs (Verzeichnis mit der LanceDB-Tabelle "memories"), Pflicht.
+const DB_DIR = process.env.BENCH_LANCEDB_DIR;
+if (!DB_DIR) throw new Error("BENCH_LANCEDB_DIR fehlt (Pfad zum LanceDB-Verzeichnis des Agenten)");
 const LIB = `${RELEASE}/lib`;
 const { buildEncodingPrompt, parseEncodingResponse } = await import(`${LIB}/encoding-llm.js`);
 const { EMOTION_DIMENSIONS, serializeEmotionalValence } = await import(`${LIB}/emotion.js`);
 
-const KEY = readFileSync("/tmp/claude-0/-root/7df64ac5-da5d-4940-b953-91fd1fd5fa7a/scratchpad/.deepseek-key", "utf8").trim();
+const KEY = (process.env.BENCH_DEEPSEEK_KEY || (process.env.BENCH_DEEPSEEK_KEY_FILE ? readFileSync(process.env.BENCH_DEEPSEEK_KEY_FILE, "utf8") : "")).trim();
+if (!KEY) throw new Error("BENCH_DEEPSEEK_KEY oder BENCH_DEEPSEEK_KEY_FILE fehlt");
 const MODEL = "deepseek-flash";
 const N = 20;
 
-const lancedb = await import("/root/.openclaw/plur1bus-release/node_modules/@lancedb/lancedb/dist/index.js");
-const db = await lancedb.connect("/root/.openclaw/memory/lancedb-namespaced/heisenberg");
+const lancedb = await import(pathToFileURL(join(RELEASE, "node_modules/@lancedb/lancedb/dist/index.js")).href);
+const db = await lancedb.connect(DB_DIR);
 const table = await db.openTable("memories");
 const all = await table.query().limit(5000).toArray();
 const judged = all.filter((r) => r.updateSource === "importance-v2" && String(r.text || "").length >= 20);
