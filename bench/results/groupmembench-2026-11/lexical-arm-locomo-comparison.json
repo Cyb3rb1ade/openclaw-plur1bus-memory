@@ -1,0 +1,210 @@
+{
+ "when": "2026-11-29T02:58:27.867Z",
+ "seed": 1,
+ "bootstrapDraws": 10000,
+ "excludedQuestions": 25,
+ "comparisons": {
+  "variant_vs_base (LOCOMO categories 1-4, 431 questions)": {
+   "all": {
+    "overall": {
+     "questions": 431,
+     "meanBase": 0.8097447795823666,
+     "meanVariant": 0.8136117556071153,
+     "diff": 0.0038669760247486474,
+     "ci95": [
+      -0.010827532869296209,
+      0.018561484918793506
+     ],
+     "better": 10,
+     "worse": 10,
+     "equal": 411,
+     "signTestP": 1
+    },
+    "cat1_4": {
+     "questions": 431,
+     "meanBase": 0.8097447795823666,
+     "meanVariant": 0.8136117556071153,
+     "diff": 0.0038669760247486474,
+     "ci95": [
+      -0.010827532869296209,
+      0.018561484918793506
+     ],
+     "better": 10,
+     "worse": 10,
+     "equal": 411,
+     "signTestP": 1
+    },
+    "cat1_2": {
+     "questions": 172,
+     "meanBase": 0.7151162790697675,
+     "meanVariant": 0.7073643410852714,
+     "diff": -0.007751937984496124,
+     "ci95": [
+      -0.029069767441860465,
+      0.013565891472868219
+     ],
+     "better": 5,
+     "worse": 8,
+     "equal": 159,
+     "signTestP": 0.5810546875
+    },
+    "locomo-cat1": {
+     "questions": 82,
+     "meanBase": 0.7195121951219511,
+     "meanVariant": 0.7154471544715447,
+     "diff": -0.004065040650406503,
+     "ci95": [
+      -0.044715447154471545,
+      0.036585365853658534
+     ],
+     "better": 3,
+     "worse": 4,
+     "equal": 75,
+     "signTestP": 1
+    },
+    "locomo-cat2": {
+     "questions": 90,
+     "meanBase": 0.711111111111111,
+     "meanVariant": 0.7,
+     "diff": -0.011111111111111108,
+     "ci95": [
+      -0.03333333333333333,
+      0.00740740740740741
+     ],
+     "better": 2,
+     "worse": 4,
+     "equal": 84,
+     "signTestP": 0.6875
+    },
+    "locomo-cat3": {
+     "questions": 27,
+     "meanBase": 0.4444444444444444,
+     "meanVariant": 0.4444444444444444,
+     "diff": 0,
+     "ci95": [
+      0,
+      0
+     ],
+     "better": 0,
+     "worse": 0,
+     "equal": 27,
+     "signTestP": 1
+    },
+    "locomo-cat4": {
+     "questions": 232,
+     "meanBase": 0.9224137931034483,
+     "meanVariant": 0.9353448275862069,
+     "diff": 0.01293103448275862,
+     "ci95": [
+      -0.008620689655172414,
+      0.034482758620689655
+     ],
+     "better": 5,
+     "worse": 2,
+     "equal": 225,
+     "signTestP": 0.453125
+    }
+   },
+   "without_excluded_questions": {
+    "overall": {
+     "questions": 406,
+     "meanBase": 0.8555008210180625,
+     "meanVariant": 0.8579638752052545,
+     "diff": 0.0024630541871921183,
+     "ci95": [
+      -0.012315270935960592,
+      0.017241379310344827
+     ],
+     "better": 9,
+     "worse": 9,
+     "equal": 388,
+     "signTestP": 1
+    },
+    "cat1_4": {
+     "questions": 406,
+     "meanBase": 0.8555008210180625,
+     "meanVariant": 0.8579638752052545,
+     "diff": 0.0024630541871921183,
+     "ci95": [
+      -0.012315270935960592,
+      0.017241379310344827
+     ],
+     "better": 9,
+     "worse": 9,
+     "equal": 388,
+     "signTestP": 1
+    },
+    "cat1_2": {
+     "questions": 156,
+     "meanBase": 0.7777777777777779,
+     "meanVariant": 0.7713675213675213,
+     "diff": -0.00641025641025641,
+     "ci95": [
+      -0.029914529914529912,
+      0.017094017094017092
+     ],
+     "better": 5,
+     "worse": 7,
+     "equal": 144,
+     "signTestP": 0.7744140625
+    },
+    "locomo-cat1": {
+     "questions": 81,
+     "meanBase": 0.728395061728395,
+     "meanVariant": 0.7242798353909464,
+     "diff": -0.004115226337448559,
+     "ci95": [
+      -0.04526748971193415,
+      0.037037037037037035
+     ],
+     "better": 3,
+     "worse": 4,
+     "equal": 74,
+     "signTestP": 1
+    },
+    "locomo-cat2": {
+     "questions": 75,
+     "meanBase": 0.831111111111111,
+     "meanVariant": 0.8222222222222222,
+     "diff": -0.008888888888888887,
+     "ci95": [
+      -0.035555555555555556,
+      0.013333333333333334
+     ],
+     "better": 2,
+     "worse": 3,
+     "equal": 70,
+     "signTestP": 1
+    },
+    "locomo-cat3": {
+     "questions": 21,
+     "meanBase": 0.5714285714285714,
+     "meanVariant": 0.5714285714285714,
+     "diff": 0,
+     "ci95": [
+      0,
+      0
+     ],
+     "better": 0,
+     "worse": 0,
+     "equal": 21,
+     "signTestP": 1
+    },
+    "locomo-cat4": {
+     "questions": 229,
+     "meanBase": 0.9344978165938864,
+     "meanVariant": 0.9432314410480349,
+     "diff": 0.008733624454148471,
+     "ci95": [
+      -0.013100436681222707,
+      0.03056768558951965
+     ],
+     "better": 4,
+     "worse": 2,
+     "equal": 223,
+     "signTestP": 0.6875
+    }
+   }
+  }
+ }
+}

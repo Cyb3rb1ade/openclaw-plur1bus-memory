@@ -1,0 +1,594 @@
+{
+ "description": "Full run on PLUR1BUS 7.21.11, 2026-12-01. Aggregates only; per-question data is not published.",
+ "plugin_version": "7.21.11",
+ "plugin_commit": "c5c0be1a",
+ "date": "2026-12-01",
+ "scope": "VOLL",
+ "models": {
+  "embeddings": "text-embedding-3-large",
+  "jev": "jev-latest",
+  "reranker": "rerank-v5.0-fast",
+  "answer": "gpt-6.2-sol",
+  "judge": "gpt-6.1-terra"
+ },
+ "recall": {
+  "lexicalArm": "on",
+  "timeoutMs": 2000,
+  "topN": 30,
+  "candidateTopK": 100,
+  "render": "prod"
+ },
+ "scoring": {
+  "unit": "question",
+  "bootstrap_resamples": 20000,
+  "seed": 261201,
+  "interval": "percentile 95 %",
+  "failed_slots": "count as 0",
+  "repetitions": {
+   "A": 1,
+   "B": 1,
+   "C1": 3,
+   "C2": 3
+  }
+ },
+ "locomo_categories_1_to_4_excluded_category_5": 446,
+ "longmemeval_s_source": {
+  "dataset": "longmemeval_s_cleaned",
+  "bytes": 277383467,
+  "sha256": "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442",
+  "sessions": 23867,
+  "messages": 246750
+ },
+ "results": {
+  "locomo": {
+   "overall": {
+    "n": 1540,
+    "slots": 1540,
+    "correct_slots": 1230,
+    "failed_slots": 0,
+    "accuracy": 0.7987,
+    "ci95": [
+     0.7786,
+     0.8188
+    ]
+   },
+   "by_type": {
+    "locomo-cat1": {
+     "n": 282,
+     "slots": 282,
+     "correct_slots": 178,
+     "failed_slots": 0,
+     "accuracy": 0.6312,
+     "ci95": [
+      0.5745,
+      0.6879
+     ]
+    },
+    "locomo-cat2": {
+     "n": 321,
+     "slots": 321,
+     "correct_slots": 255,
+     "failed_slots": 0,
+     "accuracy": 0.7944,
+     "ci95": [
+      0.7477,
+      0.838
+     ]
+    },
+    "locomo-cat3": {
+     "n": 96,
+     "slots": 96,
+     "correct_slots": 41,
+     "failed_slots": 0,
+     "accuracy": 0.4271,
+     "ci95": [
+      0.3333,
+      0.5312
+     ]
+    },
+    "locomo-cat4": {
+     "n": 841,
+     "slots": 841,
+     "correct_slots": 756,
+     "failed_slots": 0,
+     "accuracy": 0.8989,
+     "ci95": [
+      0.8787,
+      0.9191
+     ]
+    }
+   },
+   "fts_timeouts": 0,
+   "fts_errors": 0
+  },
+  "longmemeval_s": {
+   "overall": {
+    "n": 500,
+    "slots": 500,
+    "correct_slots": 468,
+    "failed_slots": 0,
+    "accuracy": 0.936,
+    "ci95": [
+     0.914,
+     0.956
+    ]
+   },
+   "by_type": {
+    "knowledge-update": {
+     "n": 78,
+     "slots": 78,
+     "correct_slots": 76,
+     "failed_slots": 0,
+     "accuracy": 0.9744,
+     "ci95": [
+      0.9359,
+      1
+     ]
+    },
+    "multi-session": {
+     "n": 133,
+     "slots": 133,
+     "correct_slots": 115,
+     "failed_slots": 0,
+     "accuracy": 0.8647,
+     "ci95": [
+      0.8045,
+      0.9173
+     ]
+    },
+    "single-session-assistant": {
+     "n": 56,
+     "slots": 56,
+     "correct_slots": 54,
+     "failed_slots": 0,
+     "accuracy": 0.9643,
+     "ci95": [
+      0.9107,
+      1
+     ]
+    },
+    "single-session-preference": {
+     "n": 30,
+     "slots": 30,
+     "correct_slots": 29,
+     "failed_slots": 0,
+     "accuracy": 0.9667,
+     "ci95": [
+      0.9,
+      1
+     ]
+    },
+    "single-session-user": {
+     "n": 70,
+     "slots": 70,
+     "correct_slots": 69,
+     "failed_slots": 0,
+     "accuracy": 0.9857,
+     "ci95": [
+      0.9571,
+      1
+     ]
+    },
+    "temporal-reasoning": {
+     "n": 133,
+     "slots": 133,
+     "correct_slots": 125,
+     "failed_slots": 0,
+     "accuracy": 0.9398,
+     "ci95": [
+      0.8947,
+      0.9774
+     ]
+    }
+   },
+   "abstention_items": {
+    "abstention": {
+     "n": 30,
+     "slots": 30,
+     "correct_slots": 27,
+     "failed_slots": 0,
+     "accuracy": 0.9,
+     "ci95": [
+      0.7667,
+      1
+     ]
+    },
+    "answerable": {
+     "n": 470,
+     "slots": 470,
+     "correct_slots": 441,
+     "failed_slots": 0,
+     "accuracy": 0.9383,
+     "ci95": [
+      0.9149,
+      0.9596
+     ]
+    }
+   },
+   "fts_timeouts": 2,
+   "fts_errors": 0
+  },
+  "groupmembench_c1_no_header": {
+   "overall": {
+    "n": 715,
+    "slots": 2145,
+    "correct_slots": 1388,
+    "failed_slots": 0,
+    "accuracy": 0.6471,
+    "ci95": [
+     0.6131,
+     0.6811
+    ]
+   },
+   "by_type": {
+    "abstention": {
+     "n": 109,
+     "slots": 327,
+     "correct_slots": 225,
+     "failed_slots": 0,
+     "accuracy": 0.6881,
+     "ci95": [
+      0.6024,
+      0.7676
+     ]
+    },
+    "knowledge_update": {
+     "n": 107,
+     "slots": 321,
+     "correct_slots": 137,
+     "failed_slots": 0,
+     "accuracy": 0.4268,
+     "ci95": [
+      0.3364,
+      0.5171
+     ]
+    },
+    "multi_hop": {
+     "n": 182,
+     "slots": 546,
+     "correct_slots": 390,
+     "failed_slots": 0,
+     "accuracy": 0.7143,
+     "ci95": [
+      0.6502,
+      0.7766
+     ]
+    },
+    "temporal": {
+     "n": 162,
+     "slots": 486,
+     "correct_slots": 401,
+     "failed_slots": 0,
+     "accuracy": 0.8251,
+     "ci95": [
+      0.7654,
+      0.8807
+     ]
+    },
+    "term_ambiguity": {
+     "n": 106,
+     "slots": 318,
+     "correct_slots": 154,
+     "failed_slots": 0,
+     "accuracy": 0.4843,
+     "ci95": [
+      0.3962,
+      0.5755
+     ]
+    },
+    "user_implicit": {
+     "n": 49,
+     "slots": 147,
+     "correct_slots": 81,
+     "failed_slots": 0,
+     "accuracy": 0.551,
+     "ci95": [
+      0.415,
+      0.6803
+     ]
+    }
+   },
+   "by_domain": {
+    "Finance": {
+     "n": 214,
+     "slots": 642,
+     "correct_slots": 421,
+     "failed_slots": 0,
+     "accuracy": 0.6558,
+     "ci95": [
+      0.595,
+      0.7165
+     ]
+    },
+    "Healthcare": {
+     "n": 130,
+     "slots": 390,
+     "correct_slots": 262,
+     "failed_slots": 0,
+     "accuracy": 0.6718,
+     "ci95": [
+      0.5923,
+      0.7487
+     ]
+    },
+    "Manufacturing": {
+     "n": 158,
+     "slots": 474,
+     "correct_slots": 317,
+     "failed_slots": 0,
+     "accuracy": 0.6688,
+     "ci95": [
+      0.597,
+      0.7384
+     ]
+    },
+    "Technology": {
+     "n": 213,
+     "slots": 639,
+     "correct_slots": 388,
+     "failed_slots": 0,
+     "accuracy": 0.6072,
+     "ci95": [
+      0.5415,
+      0.6714
+     ]
+    }
+   },
+   "fts_timeouts": 0,
+   "fts_errors": 0
+  },
+  "groupmembench_c2_production_header": {
+   "overall": {
+    "n": 715,
+    "slots": 2145,
+    "correct_slots": 1367,
+    "failed_slots": 12,
+    "accuracy": 0.6373,
+    "ci95": [
+     0.6028,
+     0.6718
+    ]
+   },
+   "by_type": {
+    "abstention": {
+     "n": 109,
+     "slots": 327,
+     "correct_slots": 220,
+     "failed_slots": 9,
+     "accuracy": 0.6728,
+     "ci95": [
+      0.5872,
+      0.7554
+     ]
+    },
+    "knowledge_update": {
+     "n": 107,
+     "slots": 321,
+     "correct_slots": 109,
+     "failed_slots": 3,
+     "accuracy": 0.3396,
+     "ci95": [
+      0.2555,
+      0.4268
+     ]
+    },
+    "multi_hop": {
+     "n": 182,
+     "slots": 546,
+     "correct_slots": 403,
+     "failed_slots": 0,
+     "accuracy": 0.7381,
+     "ci95": [
+      0.674,
+      0.8004
+     ]
+    },
+    "temporal": {
+     "n": 162,
+     "slots": 486,
+     "correct_slots": 373,
+     "failed_slots": 0,
+     "accuracy": 0.7675,
+     "ci95": [
+      0.7016,
+      0.8313
+     ]
+    },
+    "term_ambiguity": {
+     "n": 106,
+     "slots": 318,
+     "correct_slots": 160,
+     "failed_slots": 0,
+     "accuracy": 0.5031,
+     "ci95": [
+      0.4119,
+      0.5943
+     ]
+    },
+    "user_implicit": {
+     "n": 49,
+     "slots": 147,
+     "correct_slots": 102,
+     "failed_slots": 0,
+     "accuracy": 0.6939,
+     "ci95": [
+      0.5646,
+      0.8163
+     ]
+    }
+   },
+   "by_domain": {
+    "Finance": {
+     "n": 214,
+     "slots": 642,
+     "correct_slots": 406,
+     "failed_slots": 12,
+     "accuracy": 0.6324,
+     "ci95": [
+      0.5685,
+      0.6947
+     ]
+    },
+    "Healthcare": {
+     "n": 130,
+     "slots": 390,
+     "correct_slots": 245,
+     "failed_slots": 0,
+     "accuracy": 0.6282,
+     "ci95": [
+      0.5462,
+      0.7103
+     ]
+    },
+    "Manufacturing": {
+     "n": 158,
+     "slots": 474,
+     "correct_slots": 311,
+     "failed_slots": 0,
+     "accuracy": 0.6561,
+     "ci95": [
+      0.5844,
+      0.7278
+     ]
+    },
+    "Technology": {
+     "n": 213,
+     "slots": 639,
+     "correct_slots": 405,
+     "failed_slots": 0,
+     "accuracy": 0.6338,
+     "ci95": [
+      0.5712,
+      0.6948
+     ]
+    }
+   },
+   "fts_timeouts": 0,
+   "fts_errors": 4
+  }
+ },
+ "groupmembench_paired_c2_minus_c1": {
+  "overall": {
+   "n": 715,
+   "value": -0.0098,
+   "ci95": [
+    -0.0368,
+    0.0168
+   ]
+  },
+  "by_type": {
+   "abstention": {
+    "n": 109,
+    "value": -0.0153,
+    "ci95": [
+     -0.0734,
+     0.0398
+    ]
+   },
+   "knowledge_update": {
+    "n": 107,
+    "value": -0.0872,
+    "ci95": [
+     -0.1589,
+     -0.0187
+    ]
+   },
+   "multi_hop": {
+    "n": 182,
+    "value": 0.0238,
+    "ci95": [
+     -0.0238,
+     0.0714
+    ]
+   },
+   "temporal": {
+    "n": 162,
+    "value": -0.0576,
+    "ci95": [
+     -0.1235,
+     0.0082
+    ]
+   },
+   "term_ambiguity": {
+    "n": 106,
+    "value": 0.0189,
+    "ci95": [
+     -0.0472,
+     0.0818
+    ]
+   },
+   "user_implicit": {
+    "n": 49,
+    "value": 0.1429,
+    "ci95": [
+     0.0544,
+     0.2381
+    ]
+   }
+  },
+  "by_domain": {
+   "Finance": {
+    "n": 214,
+    "value": -0.0234,
+    "ci95": [
+     -0.0732,
+     0.0249
+    ]
+   },
+   "Healthcare": {
+    "n": 130,
+    "value": -0.0436,
+    "ci95": [
+     -0.1051,
+     0.0154
+    ]
+   },
+   "Manufacturing": {
+    "n": 158,
+    "value": -0.0127,
+    "ci95": [
+     -0.0802,
+     0.0549
+    ]
+   },
+   "Technology": {
+    "n": 213,
+    "value": 0.0266,
+    "ci95": [
+     -0.0125,
+     0.0657
+    ]
+   }
+  }
+ },
+ "reranker_input_tokens_confirmed": {
+  "locomo": 7321533,
+  "longmemeval_s": 6078965,
+  "groupmembench_c2": 7697350,
+  "groupmembench_c1_new_stores_only": 3144199,
+  "total": 24242047,
+  "note": "Cohere billed_units.input_tokens; C1 Technology had no new calls in this run."
+ },
+ "answer_judge_tokens": {
+  "locomo/answer": {
+   "calls": 1540,
+   "input": 6319712,
+   "output": 30286
+  },
+  "locomo/judge": {
+   "calls": 1540,
+   "input": 208202,
+   "output": 11546
+  },
+  "longmemeval_s/answer": {
+   "calls": 500,
+   "input": 2428642,
+   "output": 9875
+  },
+  "longmemeval_s/judge": {
+   "calls": 500,
+   "input": 79786,
+   "output": 3186
+  }
+ }
+}
