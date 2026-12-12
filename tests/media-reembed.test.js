@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { after, describe, it } from "node:test";
 
 import { MEDIA_VECTOR_DIM, mediaEmbeddingIdentity } from "../engine/store/media-db.js";
@@ -310,8 +310,8 @@ describe("media re-embedding (spec v2 chapter 11)", () => {
 
   it("the roots keep media generations apart from the text state root", () => {
     const roots = resolveMediaReembeddingRoots({ baseDbPath: "/data/db", stateRoot: "/data/state" });
-    assert.equal(roots.activeRoot, "/data/db/_media");
-    assert.equal(roots.stateRoot, "/data/state/media-space");
+    assert.equal(roots.activeRoot, resolve("/data/db", "_media"));
+    assert.equal(roots.stateRoot, resolve("/data/state", "media-space"));
     assert.throws(() => resolveMediaReembeddingRoots({ baseDbPath: "", stateRoot: "/x" }));
   });
 

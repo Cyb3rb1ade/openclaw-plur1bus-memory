@@ -11,7 +11,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { lstatSync } from "node:fs";
+import { lstatSync, mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { securePath } from "../../lib/platform.js";
 import { embeddingIdentity } from "../../lib/providers/embedding-identity.js";
@@ -275,6 +275,8 @@ export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null
   function tightenDirectories(root, agentId) {
     if (process.platform === "win32") return;
     for (const path of [root, resolve(root, safeAgentId(agentId))]) {
+      // The pool creates the agent directory lazily on some platforms (macOS): create it private now instead of failing on a missing one.
+      mkdirSync(path, { recursive: true, mode: 0o700 });
       if (!lstatSync(path).isSymbolicLink()) securePath(path, { mode: 0o700 });
     }
   }
