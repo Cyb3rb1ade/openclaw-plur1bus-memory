@@ -201,7 +201,7 @@ describe("media reembed runtime (connection of B1-9)", () => {
     const { planned } = await runToEnd(env);
     const file = join(env.base, "_media-reembedding", "media-space", "exclusions", `${planned.id}.json`);
     assert.equal(JSON.parse(readFileSync(file, "utf8")).rows.length, 1);
-    assert.equal(process.platform === "win32" || (await import("node:fs")).statSync(file).mode & 0o077, 0, "private file");
+    if (process.platform !== "win32") assert.equal((await import("node:fs")).statSync(file).mode & 0o077, 0, "private file");
     const fresh = env.create();
     const status = await fresh.status({ id: planned.id });
     assert.equal(status.migration.embedFailed.count, 1);
