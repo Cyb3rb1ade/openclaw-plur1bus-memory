@@ -379,3 +379,35 @@ Profile das Modell verwenden. Das Textmodell lässt sich unabhängig davon unter
 **Modelle & Speicher** wechseln. Bei vorhandenen Erinnerungen zuerst den
 Migrationsplan prüfen. Alte, noch nicht aktivierte Pläne mit separater
 Metadatentabelle bitte neu erstellen.
+
+## Ausweichmodelle für KNOWLEDGE.md
+
+Unter **Einstellungen → Wissen → Tokenlimit für KNOWLEDGE.md** siehst du für
+den aktiven Agenten die Reihenfolge der Ausweichmodelle. Das Ausgabelimit
+lässt sich hier ändern. Die Liste selbst wird in der Plugin-Konfiguration
+festgelegt. Die Standardeinstellung ist eine leere Liste.
+
+```json
+{
+  "schicht15": {
+    "knowledgeFallbackModels": [],
+    "agents": {
+      "writer": { "knowledgeFallbackModels": ["local/second"] }
+    }
+  }
+}
+```
+
+Dieses Beispiel setzt eine bereits eingerichtete Modellroute `local/second`
+unter `llmRouter.modelRoutes` voraus. Jede Route hat ihren eigenen Endpunkt
+und gegebenenfalls einen eigenen Zugang über `apiKeyEnv`. Die Liste eines
+Agenten ersetzt die globale Liste. Mit `[]` lässt sich der Wechsel für diesen
+Agenten abschalten. Neu eingerichtete Modellrouten brauchen einen Neustart.
+
+Nur eine Ablehnung löst den Wechsel aus. Bei der Verdichtung erhält das
+Primärmodell zuerst eine Klarstellung. Danach bekommt jedes Ausweichmodell
+höchstens einen Versuch mit der ursprünglichen Aufgabe und demselben
+Ausgabelimit. Bei Zeitüberschreitung, fehlender Berechtigung, abgeschnittener
+oder zu stark gekürzter Antwort endet der Lauf. Unbekannte Modellnamen werden
+mit einer Warnung übersprungen. Jeder ausgewählte Anbieter kann den vollständigen
+zu bearbeitenden Text und die neuen Karten erhalten und Kosten verursachen.

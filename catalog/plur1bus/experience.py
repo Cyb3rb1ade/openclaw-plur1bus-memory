@@ -103,7 +103,7 @@ def permitted(config, agent_id, feature, current, *, promote=True):
 
 
 _LIVE_FIELDS = {
-    "schicht15": ("knowledgeMaxTokens", "agents"),
+    "schicht15": ("knowledgeMaxTokens", "knowledgeFallbackModels", "agents"),
     "recall": ("decisionFilter",),
     "reminders": ("decider", "jev", "autoExtract"),
     "emotion": ("tier", "t3"),
@@ -204,7 +204,8 @@ class ExperienceGate:
             except (OSError, ValueError, UnicodeError, RecursionError) as error:
                 # A broken file must never leave a previously approved route active.
                 self._stamps = None
-                self._current = {**self._current, "decisionModel": {"provider": "off"}}
+                self._current = {**self._current, "decisionModel": {"provider": "off"},
+                                 "schicht15": {"knowledgeFallbackModels": []}}
                 LOG.debug("Experience selection reload failed (%s)", type(error).__name__)
             return self._current
 
@@ -213,8 +214,8 @@ class ExperienceGate:
         return self._read(fresh=True)
 
     def knowledge_settings(self):
-        """Read live token limits without refreshing unrelated task model settings."""
-        return _mapping(self._read().get("schicht15"))
+        """Read the budget and fallback permission from one fresh profile snapshot."""
+        return _mapping(self._read(fresh=True).get("schicht15"))
 
     def level(self):
         """Return the effective level for the owning agent."""

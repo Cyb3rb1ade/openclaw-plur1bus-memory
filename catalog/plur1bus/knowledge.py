@@ -20,6 +20,7 @@ from .validation import resolve_inside
 from .knowledge_budget import (
     assess_result, compaction_limits, drop_incomplete_tail, fit_batch, integrated, max_tokens, strip_fence, units,
 )
+from .knowledge_completion import complete_edit
 from .valid_time import is_entry_live
 from .sensitivity import is_confidential
 
@@ -183,7 +184,7 @@ def managed_digest(body: str, entries: list[dict[str, str]]) -> str:
 
 
 def prepare_knowledge_edit(path: Path, entries: list[dict[str, str]], *, previous_digest: str,
-                           backend: Any, cap: int) -> dict:
+                           backend: Any, cap: int, fallback_models=()) -> dict:
     """Never send unverified local edits, manual notes, source IDs or frontmatter to the model."""
     _, stored, revision = read_knowledge(path)
     cards = _entries(entries)
@@ -192,11 +193,12 @@ def prepare_knowledge_edit(path: Path, entries: list[dict[str, str]], *, previou
         stored = "\n".join("- " + entry["text"] for entry in prior)
     if is_injected_context_text(stored) or looks_like_prompt_injection(stored) or is_confidential(stored):
         return {"ok": False, "reason": "unsafe-history"}
-    result = edit_knowledge(backend, stored, cards[-1]["text"], confirmed=[e["text"] for e in prior], cap=cap)
+    result = edit_knowledge(backend, stored, cards[-1]["text"], confirmed=[e["text"] for e in prior],
+                            cap=cap, fallback_models=fallback_models)
     return {**result, "revision": revision}
 
 
-def edit_knowledge(backend: Any, body: str, card: str, *, confirmed: list[str], cap: int) -> dict:
+def edit_knowledge(backend: Any, body: str, card: str, *, confirmed: list[str], cap: int, fallback_models=()) -> dict:
     """Integrate exactly the selected card, with one conditional compaction on either side."""
     if backend is None or not callable(getattr(backend, "complete_knowledge", None)):
         return {"ok": False, "reason": "llm-unavailable"}
@@ -247,25 +249,11 @@ def edit_knowledge(backend: Any, body: str, card: str, *, confirmed: list[str], 
                 return "lost-confirmed-memory"
             return None
 
-        for attempt in range(2):
-            try:
-                text, usage = backend.complete_knowledge(
-                    messages, max_tokens=limit, validate=lambda text, usage: rejection(text, usage) is None,
-                )
-                reason = rejection(text, usage)
-            except Exception as error:
-                logging.getLogger(__name__).warning("Knowledge model unavailable (%s)", type(error).__name__)
-                return {"ok": False, "reason": "llm-unavailable"}
-            if reason is None:
-                return {"ok": True, "body": strip_fence(text).strip()}
-            if not compact or reason != "refusal" or attempt:
-                return {"ok": False, "reason": reason}
-            messages = [*messages,
-                        {"role": "assistant", "content": text[:500]},
-                        {"role": "user", "content": (
-                            "The previous message contains the complete Markdown file. "
-                            "Please edit that file and reply with its rewritten body only."
-                        )}]
+        result = complete_edit(backend, messages, limit=limit, compact=compact,
+                               fallback_models=fallback_models, rejection=rejection)
+        if result["ok"]:
+            result["body"] = strip_fence(result["body"]).strip()
+        return result
 
     if not fit_batch(units(body), [extra], cap=cap):
         if not body:

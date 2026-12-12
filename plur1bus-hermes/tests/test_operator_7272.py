@@ -37,6 +37,36 @@ def test_budget_is_per_agent_and_not_an_unbounded_option_list(tmp_path):
         admin.save_setting(view, key, 13000, result["revision"])
 
 
+@pytest.mark.parametrize("language,title,empty,cost,body", [
+    ("en", "Fallback models", "No fallback models", "cost", "full text"),
+    ("de", "Ausweichmodelle", "Keine Ausweichmodelle", "kosten", "vollständigen Text"),
+])
+def test_knowledge_fallbacks_are_read_only_scoped_and_ordered(tmp_path, language, title, empty, cost, body):
+    view = profile(tmp_path)
+    options = {"knowledgeFallbackModels": ["p/primary", "p/one", "p/two", "p/one",
+                                            "https://user:fixture-key@operator.invalid", {"token": "fixture-key"}],
+               "agents": {"other": {"knowledgeFallbackModels": ["p/foreign"]}}}
+    view.config = {"schicht15": options, "llmRouter": {"agentModels": {"writer": {"schicht15": "p/primary"}},
+        "modelRoutes": {"p/primary": {"model": "raw-id", "baseUrl": "http://operator.invalid", "apiKey": "fixture-key"}}}}
+
+    def budget_help():
+        result = admin.public_settings(view, language=language)
+        assert all(value not in json.dumps(result) for value in ("p/foreign", "operator.invalid", "fixture-key"))
+        fields = {s["id"]: s for s in result["settings"]}
+        assert "schicht15.knowledgeFallbackModels" not in fields
+        return fields["schicht15.knowledgeMaxTokens"]["description"]
+
+    text = budget_help()
+    assert f"{title} · p/one → p/two" in text and text.count("p/one") == 1
+    assert "p/primary" not in text and cost in text.lower() and body in text
+    options["agents"]["writer"] = {"knowledgeFallbackModels": ["p/agent"]}
+    assert "p/agent" in budget_help() and "p/one" not in budget_help()
+    options["agents"]["writer"] = {"knowledgeFallbackModels": []}
+    assert empty in budget_help() and "p/agent" not in budget_help()
+    with pytest.raises(ValueError, match="unsupported setting"):
+        admin.validate_change(view, "schicht15.knowledgeFallbackModels", ["p/new"])
+
+
 def test_media_rpc_refuses_chat_and_foreign_paths(tmp_path, monkeypatch):
     view = profile(tmp_path)
     monkeypatch.setattr(admin, "rpc_profile_view", lambda _: view)

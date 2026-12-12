@@ -56,7 +56,7 @@ def normalize_stop_reason(value: object) -> str | None:
 
 def _accepted(request: dict, text: str, usage: dict) -> bool:
     """Check current policy both on admission and on replay of older rows."""
-    if not isinstance(usage, dict) or normalize_stop_reason(usage.get("stopReason")) == "length":
+    if not isinstance(usage, dict) or normalize_stop_reason(usage.get("stopReason")) in {"length", "refusal"}:
         return False
     validate = request.get("validateResult")
     if validate is None:

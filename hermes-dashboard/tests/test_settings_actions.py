@@ -23,7 +23,8 @@ def test_settings_routes_default_to_english_and_allow_explicit_german(
 ):
     api = _load_api()
     view = SimpleNamespace(hermes_home=tmp_path, data_dir=tmp_path / "data", profile="default",
-        agent_id="default", config={}, scope_binding=binding_from_scope("default"),
+        agent_id="default", config={"schicht15": {"knowledgeFallbackModels": ["p/one", "p/two"]}},
+        scope_binding=binding_from_scope("default"),
         _writer_route=SimpleNamespace(path=tmp_path / "data/lancedb/default"))
     app = FastAPI()
     app.include_router(api.router)
@@ -36,6 +37,9 @@ def test_settings_routes_default_to_english_and_allow_explicit_german(
     assert settings["autoCapture"]["description"] == description
     assert settings["autoCapture"]["group"] == group
     assert settings["capture.mode"]["choiceLabels"]["automatisch"] == automatic
+    title = "Ausweichmodelle" if query == "?language=de" else "Fallback models"
+    assert f"{title} · p/one → p/two" in settings["schicht15.knowledgeMaxTokens"]["description"]
+    assert "schicht15.knowledgeFallbackModels" not in settings
 
 
 def test_numeric_recall_settings_preserve_integer_through_review_and_save(tmp_path):

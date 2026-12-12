@@ -555,7 +555,7 @@ const css = `
 .plur1bus-desktop .pb-setting-group summary{font-size:15px;font-weight:600;padding:18px 0}
 .plur1bus-desktop .pb-setting-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(140px,210px);gap:24px;align-items:center;padding:16px 0;border-top:1px solid var(--pb-line)}
 .plur1bus-desktop .pb-setting-row:first-of-type{border-top:0}.plur1bus-desktop .pb-setting-row label{font-weight:550;font-size:14px}
-.plur1bus-desktop .pb-setting-help{color:var(--pb-soft);font-size:12px;line-height:1.6;max-width:64ch;margin:5px 0 0}
+.plur1bus-desktop .pb-setting-help{color:var(--pb-soft);white-space:pre-line;overflow-wrap:anywhere;font-size:12px;line-height:1.6;max-width:64ch;margin:5px 0 0}
 .plur1bus-desktop .pb-setting-control{justify-self:end;width:100%;font-size:13px}
 .plur1bus-desktop .pb-settings-search{display:block;max-width:420px;margin:20px 0 8px;font-size:13px;font-weight:550}
 .plur1bus-desktop .pb-settings-search input{width:100%;margin-top:7px;font-weight:400}

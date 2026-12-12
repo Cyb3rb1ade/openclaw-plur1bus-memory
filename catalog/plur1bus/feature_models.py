@@ -41,6 +41,26 @@ def _model(value: Any) -> str | None:
     return value if isinstance(value, str) and MODEL_ID.fullmatch(value) else None
 
 
+_SAFE_ID = re.compile(r"(?i)(?:^|[/@:])(?:sk-|gh[pousr]_|github_pat_|AIza|xox[baprs]-)")
+
+
+def display_model(value: object) -> str | None:
+    """Only accept configured model IDs, excluding URLs and credential-like strings."""
+    if not _model(value) or "://" in value or _SAFE_ID.search(value):
+        return None
+    return value
+
+
+def knowledge_primary_model(config: dict, agent_id: str) -> str | None:
+    """Return the profile's route alias, even when its wire model has a different ID."""
+    router = _object(config.get("llmRouter"))
+    overrides = _object(_object(router.get("agentModels")).get(agent_id))
+    model = (_model(overrides.get("schicht15")) or _model(overrides.get("*"))
+             or _model(_object(config.get("schicht15")).get("model"))
+             or _model(_object(config.get("llm")).get("model")) or _model(router.get("defaultModel")))
+    return display_model(model)
+
+
 def configured_routes(config: dict) -> dict[str, dict]:
     """Return an internal catalogue; never expose these credential-bearing values."""
     base = _object(config.get("llm"))

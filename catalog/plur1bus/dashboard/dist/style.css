@@ -6,7 +6,7 @@
 .pb-page .pb-setting-row label { font-weight: 550; }
 .pb-page .pb-search { display: block; max-width: 30rem; margin: 1.2rem 0; color: var(--text-secondary, #a9b1bd); font-size: .875rem; }
 .pb-page .pb-search input { display: block; width: 100%; margin-top: .4rem; padding: .65rem .75rem; border: 1px solid var(--border, #30343b); border-radius: 6px; color: inherit; background: var(--background, #20232a); font: inherit; }
-.pb-page .pb-setting-help { color: var(--text-secondary, #a9b1bd); font-size: 13px; line-height: 1.6; margin: 5px 0 0; max-width: 64ch; }
+.pb-page .pb-setting-help { color: var(--text-secondary, #a9b1bd); white-space: pre-line; overflow-wrap: anywhere; font-size: 13px; line-height: 1.6; margin: 5px 0 0; max-width: 64ch; }
 .pb-page .pb-setting-row select { width: 100%; padding: 9px; border: 1px solid var(--border, #30343b); border-radius: 6px; color: inherit; background: var(--background, #20232a); }
 .pb-page footer { margin-top: 32px; padding-top: 18px; border-top: 1px solid var(--border, #30343b); color: var(--text-secondary, #a9b1bd); font-size: 12px; }
 @media (max-width: 640px) { .pb-page .pb-setting-row { grid-template-columns: 1fr; gap: 10px; } }

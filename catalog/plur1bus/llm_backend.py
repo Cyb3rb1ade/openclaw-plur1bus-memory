@@ -10,9 +10,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .llm_diagnostics import LlmErrorReporter
-from .llm_cache import normalize_stop_reason
+from .knowledge_completion import UnknownKnowledgeModel, classify_error, completion_metadata
 from .credentials import profile_secret
-from .feature_models import configured_routes, resolve_feature_route
+from .feature_models import configured_routes, knowledge_primary_model, resolve_feature_route
 from .health_watch import owner_key, record_failure
 
 
@@ -60,6 +60,7 @@ class InternalLlmBackend:
             if isinstance(default_model, str) and default_model.strip():
                 self.config["model"] = default_model.strip()
         self.agent_id = agent_id
+        self.knowledge_primary = knowledge_primary_model(config, agent_id)
         self.experience = None
         self.opener = opener
         self.cache = cache
@@ -93,10 +94,16 @@ class InternalLlmBackend:
             raise error_type(f"internal LLM failed: {fields['errorHint']}") from None
 
     def _prepare_request(self, purpose: str, messages: list[dict[str, str]], *,
-                         knowledge_tokens: int | None = None) -> tuple[Any, float, dict[str, Any]]:
+                         knowledge_tokens: int | None = None, fallback_model: str | None = None) -> tuple[Any, float, dict[str, Any]]:
         if not self.available():
             raise RuntimeError("internal LLM model is not configured")
-        route = resolve_feature_route(self._routing_config, self.config, self.agent_id, purpose)
+        if fallback_model is None:
+            route = resolve_feature_route(self._routing_config, self.config, self.agent_id, purpose)
+        else:
+            # Never substitute another model into the primary transport or reuse its credentials.
+            route = configured_routes(self._routing_config).get(fallback_model)
+            if purpose != "knowledge-update" or not route:
+                raise UnknownKnowledgeModel("unknown knowledge route")
         provider = str(route.get("provider") or "omlx").lower()
         base_url = str(route.get("baseUrl") or "").rstrip("/")
         if not base_url and provider == "omlx":
@@ -160,7 +167,7 @@ class InternalLlmBackend:
         return request, timeout, cache_request
 
     def complete_knowledge(self, messages: list[dict[str, str]], *, max_tokens: int,
-                           validate: Callable[[str, dict], bool]) -> tuple[str, dict]:
+                           validate: Callable[[str, dict], bool], fallback_model: str | None = None) -> tuple[str, dict]:
         """Request a Markdown edit and return finish/usage metadata even on cache hits."""
         purpose = "knowledge-update"
         if self.experience is not None and not self.experience.allows_model(purpose):
@@ -169,13 +176,25 @@ class InternalLlmBackend:
             raise ValueError("invalid knowledge output limit")
         try:
             request, timeout, cache_request = self._prepare_request(
-                purpose, messages, knowledge_tokens=max_tokens,
+                purpose, messages, knowledge_tokens=max_tokens, fallback_model=fallback_model,
             )
+
+            def compute():
+                try:
+                    return self._request_text(request, timeout, knowledge=True)
+                except Exception as error:
+                    refusal = classify_error(error)
+                    if refusal is not None:
+                        return refusal
+                    raise
+
             if self.cache is None:
-                return self._request_text(request, timeout)
+                return compute()
             cache_request["validateResult"] = validate
-            result = self.cache.get_or_compute_sync(cache_request, lambda: self._request_text(request, timeout))
+            result = self.cache.get_or_compute_sync(cache_request, compute)
             return result["text"], result["usage"]
+        except UnknownKnowledgeModel:
+            raise
         except Exception as error:
             fields = self._errors.report(error, purpose)
             record_failure(self._health_owner, agent_id=self.agent_id, feature=purpose,
@@ -213,7 +232,7 @@ class InternalLlmBackend:
             raise InvalidLlmResponse("internal LLM JSON result must be an object")
         return value
 
-    def _request_text(self, request: Any, timeout: float) -> tuple[str, dict[str, Any]]:
+    def _request_text(self, request: Any, timeout: float, *, knowledge: bool = False) -> tuple[str, dict[str, Any]]:
         """Retain normalized stop reasons within the cache's existing usage envelope."""
         with self.opener(request, timeout=timeout) as response:
             try:
@@ -221,16 +240,25 @@ class InternalLlmBackend:
             except ValueError as error:
                 raise InvalidLlmResponse("internal LLM returned invalid JSON") from error
         try:
+            if knowledge and isinstance(body, dict) and "error" in body:
+                refusal = classify_error(body["error"])
+                if refusal is not None:
+                    return refusal
+                raise InvalidLlmResponse("knowledge request failed")
+            if knowledge and isinstance(body, dict) and not body.get("choices"):
+                meta = completion_metadata(body)
+                if meta.get("stopReason") in {"refusal", "length"}:
+                    return "", meta
             choice = body["choices"][0]
-            message = choice["message"]
+            message = (choice.get("message") or {}) if knowledge else choice["message"]
             content = message.get("content")
-            stop = normalize_stop_reason(choice.get("finish_reason") or body.get("stop_reason"))
+            meta = completion_metadata(choice, body, {"stopReason": "refusal"} if message.get("refusal") else {})
             usage = dict(body.get("usage") or {})
             usage.pop("stopReason", None)
+            usage.pop("stopCategory", None)
+            usage.update(meta)
             if message.get("refusal"):
-                return "", {**usage, "stopReason": "refusal"}
-            if stop:
-                usage["stopReason"] = stop
+                return "", usage
             if content is not None and not isinstance(content, str):
                 raise TypeError("expected text")
             return content or "", usage

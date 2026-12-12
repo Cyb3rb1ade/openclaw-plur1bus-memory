@@ -282,6 +282,26 @@ class KnowledgePromotionTests(unittest.TestCase):
             self.domain._metadata_table = original
         self.assertEqual(ledger.read_bytes(), before)
 
+    def test_confirmation_uses_same_agent_budget_and_fallback_snapshot(self):
+        proposal = self.domain.propose_knowledge_promotions()["proposed"][0]
+        self.domain.config["schicht15"].update({
+            "llmIntegration": True, "knowledgeFallbackModels": ["different"],
+            "agents": {"main": {"knowledgeFallbackModels": ["local/second", "local/second"]}}})
+        calls = []
+
+        class Backend:
+            def complete_knowledge(self, messages, **options):
+                calls.append((options.get("fallback_model"), options["max_tokens"]))
+                if not options.get("fallback_model"):
+                    return "", {"stopReason": "refusal"}
+                return "- " + MEMORY_TEXT, {"stopReason": "stop"}
+
+        self.domain.set_llm_backend(Backend())
+        result = self.domain.confirm_knowledge_promotion(proposal["proposalId"])
+        self.assertTrue(result["confirmed"])
+        self.assertEqual(calls, [(None, 3000), ("local/second", 3000)])
+        self.assertIn(MEMORY_TEXT, (self.domain.workspace_dir / "KNOWLEDGE.md").read_text())
+
     def test_llm_rejection_does_not_confirm_and_third_miss_stops_retries(self):
         proposal = self.domain.propose_knowledge_promotions()["proposed"][0]
         self.domain.config["schicht15"]["llmIntegration"] = True

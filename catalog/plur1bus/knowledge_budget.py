@@ -7,6 +7,7 @@ import logging
 import math
 import re
 
+from .feature_models import display_model
 from .llm_cache import normalize_stop_reason
 
 DEFAULT_CAP = 32_000
@@ -23,6 +24,16 @@ def units(text: str) -> int:
 def valid_knowledge_cap(value: object) -> bool:
     """Accept only authored integral limits."""
     return type(value) is int and 4_000 <= value <= 128_000
+
+
+def resolve_knowledge_fallbacks(schicht15: Mapping | None, agent_id: str | None = None) -> list[str]:
+    """An explicit agent list replaces the global order, including the empty list."""
+    settings = schicht15 if isinstance(schicht15, Mapping) else {}
+    agents = settings.get("agents")
+    row = agents.get(agent_id) if agent_id and isinstance(agents, Mapping) else None
+    values = row if isinstance(row, Mapping) and "knowledgeFallbackModels" in row else settings
+    raw = values.get("knowledgeFallbackModels")
+    return list(dict.fromkeys(name for name in raw if display_model(name))) if isinstance(raw, list) else []
 
 
 def resolve_knowledge_budget(schicht15: Mapping | None, agent_id: str | None = None) -> dict:
@@ -112,8 +123,10 @@ def assess_result(body: str, response: str, *, stop: str | None = None, output_t
     stop = normalize_stop_reason(stop)
     if stop == "length":
         return "stop-reason-length"
-    if stop and stop != "stop":
+    if stop == "refusal":
         return "refusal"
+    if stop and stop != "stop":
+        return "unexpected-stop"
     if not text:
         return "empty"
     usage = type(output_tokens) in (int, float) and 0 <= output_tokens < math.inf and limit > 0

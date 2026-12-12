@@ -357,6 +357,25 @@ def _local_value(key, value):
         return False
 
 
+def _knowledge_fallback_help(view, german):
+    """Project the effective route names as read-only help in both Hermes clients."""
+    from .feature_models import knowledge_primary_model
+    from .knowledge_budget import resolve_knowledge_fallbacks
+
+    primary = knowledge_primary_model(view.config, view.agent_id)
+    models = resolve_knowledge_fallbacks(view.config.get("schicht15"), view.agent_id)
+    order = " → ".join(model for model in models if model != primary)
+    if not order:
+        return "Keine Ausweichmodelle" if german else "No fallback models"
+    if german:
+        return (f"Ausweichmodelle · {order}\n"
+                "Bei einer Ablehnung erhält jeder weitere angefragte Anbieter den vollständigen Text "
+                "und gegebenenfalls neue Karten. Das kann zusätzliche Kosten verursachen.")
+    return (f"Fallback models · {order}\n"
+            "After a refusal, each additional provider contacted receives the full text and any new cards. "
+            "This may incur extra costs.")
+
+
 def public_settings(view, *, language="en"):
     """Expose known scalar values and model IDs, never routes or credentials."""
     settings = [{"id": key, "value": _boolean_setting(view.config, key, default), "choices": [True, False]}
@@ -430,6 +449,8 @@ def public_settings(view, *, language="en"):
             "Modell für diese interne Aufgabe im aktiven Profil. Der Standard erbt die bestehende Modellzuordnung."
             if german else "Model for this internal task in the active profile. The default inherits the current assignment."
         ))
+        if key == "schicht15.knowledgeMaxTokens":
+            setting["description"] = _knowledge_fallback_help(view, german) + "\n" + setting["description"]
         setting["choiceLabels"] = choice_labels.get(key, {})
         governed = next((name for name, (_, path) in EXPERIENCE_FEATURES.items() if path == key), None)
         if governed is not None and level:

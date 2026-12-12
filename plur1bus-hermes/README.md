@@ -351,3 +351,24 @@ without changing the workspace, run the installed module in the Hermes environme
 
 Applying repairs requires a matching snapshot, stopped runtimes and explicit
 confirmation. It reopens proposals for review.
+
+## Knowledge model fallbacks
+
+In **Settings → Knowledge**, the KNOWLEDGE.md token limit includes the effective
+fallback order for the current agent. The limit is editable. Configure the
+read-only list through `schicht15.knowledgeFallbackModels` or
+`schicht15.agents.<agentId>.knowledgeFallbackModels`. The agent list replaces
+the global order. An empty list disables fallback. The default is empty.
+
+Use model IDs already registered in this profile's `llmRouter.modelRoutes`.
+Each route owns its endpoint and credentials. Registering a new transport
+requires a restart. The ordered list and budget are read together at the
+start of each confirmed edit.
+
+A refusal during compaction gives the primary model one clarification.
+On another refusal, or a refusal during integration, each configured fallback
+gets the original task once with the same token limit. Missing models generate
+a warning. Timeouts, authorization failures, truncation and collapsed outputs
+end the attempt. Each additional provider receives the entire managed body
+and any new cards in the task, which can incur charges. Refusal logs contain
+model and stop codes and omit prompt and completion text.

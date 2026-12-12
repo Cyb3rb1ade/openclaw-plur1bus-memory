@@ -10,12 +10,12 @@ ROOT = Path(__file__).resolve().parents[2]
 BASE = "bcb80ccef6ce5ab9e4604cfe923901885cc59d9e"
 TARGET = "039329d0c74525448190b0bd2ec3ef3551ed168f"
 HERMES_BASE = "34dfd2102a079ec818818aca39dba81134b69d2a"
-# Native 7.27.2 additions keep exact Git blob comparisons for post-port changes.
+# Native 7.27.3 additions keep exact Git blob comparisons for post-port changes.
 HERMES_REVIEWED_BLOBS = {
-    "plur1bus-hermes/src/plur1bus_hermes/llm_cache.py": "52b15d53cdae9dc1b703deeac8f70abf02fe4226",
+    "plur1bus-hermes/src/plur1bus_hermes/llm_cache.py": "684de92f6fb69ee0b445230427457db293b213b7",
     "plur1bus-hermes/src/plur1bus_hermes/snapshot.py": "2d5b9a66f5428095a7ac93e7a8a52d10cbf9e37d",
     "plur1bus-hermes/src/plur1bus_hermes/cognition.py": "e23d07645869b5470dc89ad35532d4a7e3f9c582",
-    "plur1bus-hermes/src/plur1bus_hermes/knowledge.py": "fdef665c8494571cca2193aa1b25c12372fa193f",
+    "plur1bus-hermes/src/plur1bus_hermes/knowledge.py": "ca6125c60dc948ff2211ade14269130d7a9ac25b",
     "plur1bus-hermes/src/plur1bus_hermes/mood.py": "16dc1acabca8dbb2e8c6221f2ca75fb58f909723",
     "plur1bus-hermes/src/plur1bus_hermes/query_refinement.py": "7fab5136af1e8b8de77b4e9cbd8cd5a1e1cd9ea2",
     "plur1bus-hermes/src/plur1bus_hermes/reembed.py": "afd7bf67ca56d0bc0d805863f9f2b3736ed6384c",

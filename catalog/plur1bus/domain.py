@@ -50,7 +50,7 @@ from .knowledge import (
     content_fingerprint, is_eligible, is_invalidated, knowledge_path, managed_digest,
     prepare_knowledge_edit, write_confirmed_knowledge,
 )
-from .knowledge_budget import resolve_knowledge_budget
+from .knowledge_budget import resolve_knowledge_budget, resolve_knowledge_fallbacks
 from .obsidian_maintenance import generate_obsidian_control_room
 from .persona_voice import evolve as evolve_persona_voice_file
 from .persona_voice import load_directive as load_persona_directive
@@ -1530,13 +1530,15 @@ class Plur1busDomain:
                 return plan
             if not plan["model"]:
                 return self._commit_knowledge_confirmation(plan, started)
-            cap = resolve_knowledge_budget(self.experience.knowledge_settings(), self.agent_id)["cap"]
+            settings = self.experience.knowledge_settings()
+            cap = resolve_knowledge_budget(settings, self.agent_id)["cap"]
+            fallbacks = resolve_knowledge_fallbacks(settings, self.agent_id)
 
         # A slow provider must not hold the shared writer lease. Recheck the
         # exact proposal, scope, canonical sources and file revision at commit.
         edit = prepare_knowledge_edit(
             plan["path"], plan["entries"], previous_digest=plan["previousDigest"],
-            backend=self._llm_backend, cap=cap,
+            backend=self._llm_backend, cap=cap, fallback_models=fallbacks,
         )
         with writer_lock(self.data_dir):
             current = self._knowledge_confirmation_plan(proposal_id, selector)
