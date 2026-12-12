@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { planMediaCommand, registerMediaCli, validateMediaRequest } from "../adapter/openclaw/register-media-api.js";
+import { MEDIA_ADMIN_METHOD, planMediaCommand, registerMediaApi, registerMediaCli, validateMediaRequest } from "../adapter/openclaw/register-media-api.js";
 import { createMediaAdmin } from "../lib/media/admin.js";
 import { describeMediaSpace } from "../lib/media/view.js";
 import { buildControlPlaneProjection } from "../lib/control-plane-projection.js";
@@ -166,5 +166,51 @@ describe("media re-embedding read line of the page", () => {
     assert.match(card, /Re-Embedding<\/th><td>Status nicht lesbar \(failed\)<\/td>/);
     assert.doesNotMatch(card, /keine Migration/);
     assert.match(await render(planned.reembed), /<td>geplant; Neustart nötig: nein; Zeilen 7 von 10; zurückgeblieben 3/);
+  });
+});
+
+describe("media reembed status without a runtime", () => {
+  const handlerFor = (cfg, deps) => {
+    const methods = new Map();
+    registerMediaApi({ api: { registerGatewayMethod: (name, fn) => methods.set(name, fn) }, cfg, deps });
+    return methods.get(MEDIA_ADMIN_METHOD);
+  };
+  const call = async (handler, params) => {
+    let answer;
+    await handler({ params, respond: (_ok, payload) => { answer = payload; } });
+    return answer;
+  };
+
+  it("answers read-only reembed actions at once with runtime_unavailable when the media space is off or absent", async () => {
+    for (const cfg of [{}, { mediaSpace: { enabled: false } }]) {
+      const handler = handlerFor(cfg, { writer: null });
+      for (const action of [undefined, "report", "status"]) {
+        const started = Date.now();
+        const answer = await call(handler, { operation: "reembed", ...(action ? { action } : {}) });
+        assert.deepEqual(answer, { ok: false, code: "runtime_unavailable" });
+        assert.ok(Date.now() - started < 500, "no import, no probe, no wait");
+      }
+    }
+  });
+
+  it("the command gives a read-only reembed call a short timeout and turns a silent gateway into gateway_timeout", async () => {
+    const seen = [];
+    const out = [];
+    const exits = [];
+    const commands = [];
+    const root = { command: () => {
+      const command = { description: () => command, argument: () => command, option: () => command, action: (fn) => { commands.push(fn); return command; } };
+      return command;
+    } };
+    registerMediaCli(root, {
+      callGateway: async (method, options) => { seen.push(options.timeout); if (seen.length === 1) throw new Error("gateway timeout after 10000ms"); return { ok: true }; },
+      write: (text) => out.push(text), setExitCode: (code) => exits.push(code),
+    });
+    await commands[0]("reembed", "status", {});
+    assert.equal(seen[0], "10000");
+    assert.match(out.join(""), /gateway_timeout/);
+    assert.deepEqual(exits, [1]);
+    await commands[0]("reembed", "pause", { id: "media-1" });
+    assert.equal(seen[1], "30000", "writing actions keep the long timeout");
   });
 });

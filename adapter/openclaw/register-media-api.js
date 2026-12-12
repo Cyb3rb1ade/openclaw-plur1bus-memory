@@ -14,6 +14,10 @@ import { loadOpenClawGatewayRuntime } from "../../lib/setup/feature-cron-plugin-
 export const MEDIA_STATUS_METHOD = "plur1bus.media.status";
 /** Gateway method of every change of the media space (operator.admin). */
 export const MEDIA_ADMIN_METHOD = "plur1bus.media.admin";
+/** Read-only re-embedding actions; they never need the runtime to be up, so they answer fast and the CLI waits only briefly. */
+const REEMBED_READ_ACTIONS = new Set([undefined, "report", "status"]);
+const isReembedRead = (request) => request?.operation === "reembed" && REEMBED_READ_ACTIONS.has(request.action);
+const READ_TIMEOUT_MS = "10000";
 const INSTANCE_ADMIN_METHOD = "plur1bus.instance.admin";
 const INSTANCE_STATUS_METHOD = "plur1bus.instance.status";
 const PLUGIN_ID = "memory-lancedb-namespaced";
@@ -152,6 +156,10 @@ export function registerMediaApi({ api, cfg = {}, deps = {}, logger } = {}) {
       validateMediaRequest(params);
     } catch {
       return respond(true, { ok: false, code: "denied_value" });
+    }
+    // Read-only re-embedding without an enabled media space: the runtime does not exist, so answer at once (no import, no probe).
+    if (isReembedRead(params) && cfg.mediaSpace?.enabled !== true) {
+      return respond(true, { ok: false, code: "runtime_unavailable" });
     }
     try {
       return respond(true, await (await load()).apply(params));
@@ -363,7 +371,15 @@ export function registerMediaCli(root, {
   cmd.action(async (verb, first, options) => {
     const send = async (method, params, scope) => {
       const fn = callGateway ?? (await loadOpenClawGatewayRuntime()).callGatewayFromCli;
-      return fn(method, { timeout: "30000", json: true }, params, { progress: false, scopes: [scope] });
+      // A read-only re-embedding call waits 10 s instead of 30 s; a gateway that does not answer ends as a clear code, never a hang.
+      const readOnly = method === MEDIA_ADMIN_METHOD && isReembedRead(params);
+      const timeout = readOnly ? READ_TIMEOUT_MS : "30000";
+      if (!readOnly) return fn(method, { timeout, json: true }, params, { progress: false, scopes: [scope] });
+      try {
+        return await fn(method, { timeout, json: true }, params, { progress: false, scopes: [scope] });
+      } catch {
+        return { ok: false, code: "gateway_timeout" };
+      }
     };
     const emit = (result) => {
       write(JSON.stringify(result, null, 2) + "\n");
