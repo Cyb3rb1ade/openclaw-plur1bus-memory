@@ -8,8 +8,8 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[2]
 UPSTREAM_BASE = "5a427be86ecab36a9f725974f980f01fa85e3312"  # v7.20.2
 PREVIOUS_UPSTREAM = "61a75142e31674e25ef4f4a6a9743c33cc3d056b"  # v7.26.0
-# PR #323 is pinned by commit until the upstream release tag exists.
-UPSTREAM_HEAD = "39b7e1ab534890ca9017d8584934274060fe0b98"
+# Retain the merged upstream commit also in source checkouts without release tags.
+UPSTREAM_HEAD = "5bc13d9dd133eef674e3deb4a3c0f20042d7a5e6"
 SOURCE_PATHS = ("index.js", "adapter/openclaw", "engine", "lib", "scripts", "tests", "test", ".openclaw", "dist/control-ui")
 # Hermes pack exclusions, portable validation fixtures, version assertions,
 # and normalized trailing blanks.
@@ -72,6 +72,8 @@ def assert_active_upstream_file(path):
 def test_current_upstream_release_is_retained_at_exact_pin():
     assert git("rev-parse", "v7.26.0^{}").strip() == PREVIOUS_UPSTREAM
     assert git("rev-parse", UPSTREAM_HEAD + "^{commit}").strip() == UPSTREAM_HEAD
+    if git("tag", "--list", "v7.27.2").strip():
+        assert git("rev-parse", "v7.27.2^{}").strip() == UPSTREAM_HEAD
     inventory = git("log", "--reverse", "--topo-order", "--format=%H%x09%P%x09%f",
                     f"{PREVIOUS_UPSTREAM}..{UPSTREAM_HEAD}")
     assert (ROOT / "docs/audits/hermes-7.27.2-upstream-commits.tsv").read_text().splitlines() == inventory.splitlines()

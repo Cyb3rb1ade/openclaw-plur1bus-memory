@@ -1,9 +1,9 @@
 # PLUR1BUS 7.27.2 for Hermes
 
 The starting point is the published 7.26.0-hermes.0 distribution. The reviewed
-OpenClaw input is [PR 323 at 39b7e1ab53](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/commit/39b7e1ab534890ca9017d8584934274060fe0b98).
+OpenClaw input is [merge of PR 323 at 5bc13d9dd1](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/commit/5bc13d9dd133eef674e3deb4a3c0f20042d7a5e6).
 The [complete inventory](hermes-7.27.2-upstream-commits.tsv) records the commit,
-parents and subject for all 241 commits since v7.26.0 (223 non-merge commits,
+parents and subject for all 242 commits since v7.26.0 (223 non-merge commits,
 399 files). Check the upstream tag against this pin before public release.
 
 ## Source and runtime
