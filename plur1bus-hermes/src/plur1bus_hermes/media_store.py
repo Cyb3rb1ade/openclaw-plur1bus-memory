@@ -210,25 +210,81 @@ class MediaStore:
                 _append_destructive_op_log(db, now, "delete" if row_id else "purge", deleted, row_id)
             return {"deleted": deleted, "expiredArchives": expired}
 
+    @staticmethod
+    def _generation(db):
+        # Matching model names alone miss a competing switch followed by a
+        # rollback or discard. The append-only audit also distinguishes those.
+        return tuple(db.execute(
+            "SELECT active, previous, (SELECT MAX(rowid) FROM audit WHERE operation='reembed') FROM room"
+        ).fetchone())
+
+    @staticmethod
+    def _source_data(db, item):
+        """Return one intact blob, allowing only removals since the initial inventory."""
+        if db is None:
+            raise ValidationError("Media database changed during reembedding")
+        row = db.execute("SELECT modality, digest, data FROM live WHERE id=?", (item["id"],)).fetchone()
+        if row is None:
+            return None
+        if row["modality"] != item["modality"] or row["digest"] != item["digest"]:
+            raise ValidationError("Media content changed during reembedding")
+        if hashlib.sha256(row["data"]).hexdigest() != item["digest"]:
+            raise ValidationError("Damaged media blob")
+        return row["data"]
+
     def reembed(self, now, embed):
-        """Rebuild from original bytes. Any damaged blob or model failure aborts the whole switch."""
-        with self._transaction(write=True) as db:
-            if db is None:
-                return {"reembedded": 0}
-            if db.execute("SELECT previous FROM room").fetchone()[0] is not None:
-                raise ValidationError("Rollback or discard the previous media generation first")
-            if db.execute(f"SELECT 1 FROM live WHERE {_EXPIRED} LIMIT 1", (now,)).fetchone():
-                raise ValidationError("Purge expired media before reembedding")
-            count = 0
-            for row in db.execute("SELECT id, modality, digest, data FROM live ORDER BY rowid"):
-                if hashlib.sha256(row["data"]).hexdigest() != row["digest"]:
-                    raise ValidationError("Damaged media blob")
-                vector = embed(row["modality"], row["data"])
-                db.execute("UPDATE live SET previous=vector, vector=? WHERE id=?", (vector, row["id"]))
-                count += 1
-            db.execute("UPDATE room SET previous=active, active=?", (self.identity,))
-            _append_destructive_op_log(db, now, "reembed", count)
-            return {"reembedded": count}
+        """Compute off-lock and atomically switch the surviving, unchanged rows."""
+        # Pin the root against offline restores for the whole operation. SQLite's
+        # private temporary database spills vectors to disk and is removed on close.
+        with closing(acquire_runtime_lease(self.root)), closing(sqlite3.connect("", isolation_level=None)) as stage:
+            stage.row_factory = sqlite3.Row
+            stage.execute("PRAGMA cache_size=-2048")
+            stage.execute("CREATE TABLE plan (id TEXT PRIMARY KEY, modality TEXT, digest TEXT, vector BLOB)")
+            with self._transaction() as db:
+                if db is None:
+                    return {"reembedded": 0}
+                generation = self._generation(db)
+                if generation[1] is not None:
+                    raise ValidationError("Rollback or discard the previous media generation first")
+                if db.execute(f"SELECT 1 FROM live WHERE {_EXPIRED} LIMIT 1", (now,)).fetchone():
+                    raise ValidationError("Purge expired media before reembedding")
+                with stage:
+                    stage.execute("BEGIN")
+                    stage.executemany("INSERT INTO plan(id, modality, digest) VALUES (?,?,?)",
+                                      db.execute("SELECT id, modality, digest FROM live ORDER BY rowid"))
+
+            # Finish both SELECTs before calling the model. No live or temporary
+            # database transaction spans inference, even when the model stalls.
+            cursor = 0
+            while True:
+                item = stage.execute("SELECT rowid, * FROM plan WHERE rowid > ? ORDER BY rowid LIMIT 1",
+                                     (cursor,)).fetchone()
+                if item is None:
+                    break
+                cursor = item["rowid"]
+                with self._transaction() as db:
+                    data = self._source_data(db, item)
+                if data is not None:
+                    vector = embed(item["modality"], data)
+                    stage.execute("UPDATE plan SET vector=? WHERE rowid=?", (vector, cursor))
+                    del data
+
+            with self._transaction(write=True) as db:
+                if db is None or self._generation(db) != generation:
+                    raise ValidationError("Media generation changed during reembedding")
+                count = 0
+                for item in stage.execute("SELECT * FROM plan WHERE vector IS NOT NULL"):
+                    if self._source_data(db, item) is None:
+                        continue
+                    db.execute("UPDATE live SET previous=vector, vector=? WHERE id=?", (item["vector"], item["id"]))
+                    count += 1
+                # Every updated ID was unique in the plan. Any extra live ID,
+                # even a re-upload of the same bytes, requires a fresh run.
+                if db.execute("SELECT COUNT(*) FROM live").fetchone()[0] != count:
+                    raise ValidationError("Media inventory changed during reembedding")
+                db.execute("UPDATE room SET previous=active, active=?", (self.identity,))
+                _append_destructive_op_log(db, now, "reembed", count)
+                return {"reembedded": count}
 
     def retire_generation(self, now, *, rollback):
         """Drop one generation. Refuse a rollback that would silently lose newer uploads."""

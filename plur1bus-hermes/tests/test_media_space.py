@@ -237,6 +237,73 @@ def test_atomic_reembed_rollback_and_hard_delete(tmp_path, settings, space, back
     assert not target.status()["hasPrevious"] and target.status()["rows"] == 2
 
 
+def test_reembed_allows_concurrent_delete_and_cleanup(tmp_path, settings, space):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    victim, survivor, pending = [space.ingest(data)["id"] for data in (png(), wav(), png(2))]
+    settings["embedding"]["model"] = "new"
+    backend = Backend()
+    target = media.MediaSpace(tmp_path, "abc", settings, backend)
+    started, resume = Event(), Event()
+    original = backend.embed_media
+
+    def paused(kind, data):
+        started.set()
+        assert resume.wait(10)
+        return original(kind, data)
+
+    backend.embed_media = paused
+    with ThreadPoolExecutor(4) as pool:
+        migration = pool.submit(target.action, "reembed", {"confirm": True})
+        try:
+            assert started.wait(5)
+            with pytest.raises(RuntimeError, match="active"), exclusive_generation_lease(tmp_path):
+                pytest.fail("snapshot must remain blocked throughout inference")
+            first = pool.submit(space.action, "purge", {"confirm": True})
+            deletion = pool.submit(space.action, "delete", {"confirm": True, "id": victim})
+            second = pool.submit(space.action, "purge", {"confirm": True})
+            assert deletion.result(timeout=3)["deleted"] == 1
+            assert first.result(timeout=3)["deleted"] == second.result(timeout=3)["deleted"] == 0
+            assert space.action("delete", {"confirm": True, "id": pending})["deleted"] == 1
+        finally:
+            resume.set()
+        assert migration.result(timeout=5) == {"reembedded": 1}
+    assert len(backend.calls) == 2
+    assert [row["id"] for row in target.search("red")] == [survivor]
+    assert target.action("rollback", {"confirm": True}) == {"rolledBack": 1}
+    assert [row["id"] for row in space.search("red")] == [survivor]
+    assert space.status()["archived"] == 2
+
+
+@pytest.mark.parametrize("change", ["replacement", "generation", "digest", "bytes"])
+def test_reembed_refuses_stale_copy(tmp_path, settings, space, change):
+    item = space.ingest(png())
+    settings["embedding"]["model"] = "next"
+    target = media.MediaSpace(tmp_path, "abc", settings, Backend())
+
+    def mutate(kind, data):
+        if change == "replacement":
+            space.action("delete", {"confirm": True, "id": item["id"]})
+            space.ingest(png())  # Same count and digest, new UUID.
+        elif change == "generation":
+            space.action("reembed", {"confirm": True})
+            space.action("discard", {"confirm": True})  # Same model, newer generation.
+        else:
+            with sqlite3.connect(next(tmp_path.rglob("media.sqlite3")), timeout=0) as db:
+                if change == "digest":
+                    db.execute("UPDATE live SET digest='unexpected'")
+                else:
+                    db.execute("UPDATE live SET data=?", (png(2),))
+        return [1, 0]
+
+    target.backend.embed_media = mutate
+    with pytest.raises(ValidationError, match="changed|Damaged"):
+        target.action("reembed", {"confirm": True})
+    assert not space.status()["needsReembed"] and not space.status()["hasPrevious"]
+    assert space.status()["rows"] == 1
+
+
 def test_snapshot_skips_operator_media_unless_included_and_reviewed(tmp_path, space):
     from plur1bus_hermes import snapshot
     space.ingest(png())
