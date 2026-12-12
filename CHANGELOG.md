@@ -7,6 +7,17 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.27.2] — 2026-12-12
+
+Korrektur zu 7.27.1. Die Verdichtung der KNOWLEDGE.md wurde von Haiku verweigert („I can't produce this consolidation ...“), und die Absage wurde 24 Stunden im Ergebnis-Cache gehalten. Absagen werden jetzt erkannt und nicht mehr gecacht, und die Prüfung gilt auch für die Integration.
+
+### Behoben
+
+- **Verdichtung von Haiku verweigert:** Der Verdichtungs-Auftrag ist als schlichte Bearbeitungsaufgabe formuliert. Eine Antwort, die wie eine Absage beginnt oder nur aus Fließtext statt aus Überschriften und Aufzählungen besteht, wird als `refusal` verworfen.
+- **Absagen wurden gecacht:** Der Ergebnis-Cache übernimmt nur Antworten, die die eigene Prüfung bestehen.
+- **Absage in der Integration:** Die Formprüfung gilt auch beim Einarbeiten neuer Karten, auch bei kleinem oder leerem Bestand und bei reinen Notiz-Läufen. Eine Absage kann nicht mehr als KNOWLEDGE.md geschrieben werden.
+- **Keine Fehlalarme bei gültigen Antworten:** Der Maßstab für den Anfang der Antwort kommt aus dem Bestand (beginnt er mit Fließtext, gilt keine Pflicht für Überschrift oder Aufzählung), und ein äußerer Codezaun (```markdown) wird vor Prüfung und Schreiben entfernt.
+
 ## [7.27.1] — 2026-12-12
 
 Korrektur der nächtlichen KNOWLEDGE.md-Beförderung. Am 12.12. brach der Lauf mit „Operator-Eingriff noetig“ ab, weil Bestand und neue Karten nicht in ein Ausgabebudget passten und die Verdichtung eine zu strenge Prüfung traf. Der Lauf nimmt jetzt so viele Karten, wie passen, und die Verdichtung wird eigens geprüft.
