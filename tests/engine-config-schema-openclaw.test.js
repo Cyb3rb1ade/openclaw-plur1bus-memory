@@ -195,6 +195,18 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     // 7.27.0 skill workshop sync and confidence floor: exactly skillMiner.hostSync and skillMiner.autoApplyMinConfidence (both off by default).
     delete afterSchema.properties.skillMiner.properties.hostSync;
     delete afterSchema.properties.skillMiner.properties.autoApplyMinConfidence;
+    // 7.27.2: only the global knowledge cap defaults. Agent rows inherit it.
+    const promotion = afterSchema.properties.schicht15.properties;
+    const override = promotion.agents.additionalProperties.properties.knowledgeMaxTokens;
+    assert.equal(promotion.knowledgeMaxTokens.default, 32000);
+    assert.equal(override.default, undefined);
+    for (const limit of [promotion.knowledgeMaxTokens, override]) {
+      assert.equal(limit.type, "integer");
+      assert.equal(limit.minimum, 4000);
+      assert.equal(limit.maximum, 128000);
+    }
+    delete promotion.knowledgeMaxTokens;
+    delete promotion.agents;
     // 7.26.2 also adds recall.decisionFilter.
     delete afterSchema.properties.recall.properties.decisionFilter;
     delete afterSchema.properties.emotion.properties.jev.properties.agents.additionalProperties;
@@ -369,6 +381,10 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     assert.ok(!Object.hasOwn(before.uiHints, "captureGroupSpeakerContext"));
     assert.ok(Object.hasOwn(afterHints, "captureGroupSpeakerContext"));
     delete afterHints.captureGroupSpeakerContext;
+    for (const path of ["schicht15.knowledgeMaxTokens", "schicht15.agents"]) {
+      assert.equal(afterHints[path]?.advanced, true, path);
+      delete afterHints[path];
+    }
     // 7.27.0: two hints for the new off-by-default skillMiner keys.
     for (const path of ["skillMiner.hostSync.enabled", "skillMiner.autoApplyMinConfidence"]) {
       assert.ok(!Object.hasOwn(before.uiHints, path));

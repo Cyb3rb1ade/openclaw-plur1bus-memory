@@ -179,11 +179,12 @@ test("callLlm forwards cancellation to the direct provider request", async () =>
 
   assert.equal(await callLlm(
     [{ role: "user", content: "hello" }],
-    { model: "m", signal },
+    { model: "m", signal, timeoutMs: 900_000 },
     { OpenAI: SignalAwareOpenAI },
   ), "live");
   assert.equal(requests.length, 1);
   assert.equal(requests[0].options.signal, signal);
+  assert.equal(requests[0].options.timeout, 900_000);
 });
 
 test("provider errors are not cached and cache persistence errors fail open", async (t) => {

@@ -1950,6 +1950,43 @@ export function renderExperienceSummary(doc, ctx) {
 /* --------------------------------------------------------------------------
  * VIEW 3: Models & Agents
  * -------------------------------------------------------------------------- */
+function renderKnowledgeBudget(doc, agent, ctx) {
+  const budget = agent.knowledgeBudget;
+  if (!budget) return null;
+  const { t, canWriteAll, busyKeys, runAction } = ctx;
+  const key = `knowledge.budget:${agent.id}`;
+  const disabled = !canWriteAll || busyKeys.has(key);
+  const own = budget.source === "agent";
+  const source = own ? t("knowledgeAgent") : budget.source === "global" ? t("knowledgeGlobal") : t("knowledgeDefault");
+  const save = (tokens) => runAction(key, "knowledge.budget", { agent: agent.id, tokens });
+  const input = el(doc, "input", {
+    type: "number", min: 4000, max: 128000, step: 1, required: true,
+    className: "pb-input pb-num", value: budget.cap, disabled,
+    "aria-label": `${t("knowledgeLimit")} (${agent.id})`,
+  });
+  const submit = () => {
+    if (typeof input.reportValidity === "function" && !input.reportValidity()) return;
+    save(input.value);
+  };
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); submit(); } });
+  return el(doc, "div", { className: "pb-setting-row", "data-knowledge-budget": agent.id },
+    el(doc, "div", { className: "pb-setting-label", text: t("knowledgeLimit") }),
+    el(doc, "div", { className: "pb-muted", text: t("knowledgeEffective", { val: budget.cap, source, chars: budget.capacityChars }) }),
+    el(doc, "div", { className: "pb-setting-help", text: t("knowledgeHelp") }),
+    el(doc, "div", { className: "pb-setting-control" },
+      input,
+      el(doc, "button", { type: "button", className: "pb-btn pb-btn-sm", disabled, text: t("save"), onClick: submit }),
+      own ? el(doc, "button", { type: "button", className: "pb-btn pb-btn-sm", disabled, text: t("knowledgeInherit"), onClick: () => save("inherit") }) : null,
+    ),
+  );
+}
+
+/**
+ * Render the Models & Agents tab, including each chat agent's output limit.
+ * @param {Document} doc
+ * @param {object} ctx
+ * @returns {Node}
+ */
 export function renderModelsView(doc, ctx) {
   const { status, state, setState, t, lang, pendingSet, canWriteAll, busyKeys, runAction, settingsByCard } = ctx;
   const featureModels = status.featureModels || {};
@@ -2043,6 +2080,7 @@ export function renderModelsView(doc, ctx) {
               t,
               onSelect: (model) => runAction(busyKey, "chat.model", { agent: agent.id, chat_model: model }),
             }),
+            renderKnowledgeBudget(doc, agent, ctx),
           );
         }))
       : el(doc, "div", { className: "pb-empty", text: t("modelsEmptyChat") }),

@@ -9,7 +9,13 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
+import { resolveEffectiveConfig } from "../lib/setup/config-contract.js";
 import {
+  COMPACTION_TRIGGER_RATIO,
+  COMPACTION_TARGET_RATIO,
+  knowledgeBodyCapacityChars,
+  knowledgeCompactionLimits,
+  resolveKnowledgeBudget,
   assessCompactionResult,
   assessKnowledgeResult,
   fitKnowledgeBatchSize,
@@ -38,7 +44,7 @@ describe("resolveKnowledgeUpdateMaxTokens", () => {
   });
 
   it("deckelt nach oben und akzeptiert Nicht-Zeichenketten", () => {
-    assert.equal(resolveKnowledgeUpdateMaxTokens("x".repeat(5_000_000)), 16_000);
+    assert.equal(resolveKnowledgeUpdateMaxTokens("x".repeat(5_000_000)), 32_000);
     assert.equal(resolveKnowledgeUpdateMaxTokens(undefined), 3_000);
     assert.equal(resolveKnowledgeUpdateMaxTokens(null), 3_000);
   });
@@ -84,7 +90,9 @@ describe("resolveKnowledgeUpdateTimeoutMs", () => {
   });
 
   it("deckelt nach oben und vertraegt Unsinn", () => {
-    assert.equal(resolveKnowledgeUpdateTimeoutMs(1_000_000), 300_000);
+    assert.equal(resolveKnowledgeUpdateTimeoutMs(32_000), 800_000);
+    assert.equal(resolveKnowledgeUpdateTimeoutMs(128_000), 900_000);
+    assert.equal(resolveKnowledgeUpdateTimeoutMs(1_000_000), 900_000);
     assert.equal(resolveKnowledgeUpdateTimeoutMs(undefined), 30_000);
     assert.equal(resolveKnowledgeUpdateTimeoutMs(-5), 30_000);
   });
@@ -106,8 +114,41 @@ describe("budget for the real ratio (<= 1.9 chars per token)", () => {
 
   it("knowledgeBodyFitsBudget refuses a body that cannot fit under the cap", () => {
     assert.equal(knowledgeBodyFitsBudget(6_606, 1_500), true);
-    assert.equal(knowledgeBodyFitsBudget(30_000, 1_500), false);
-    assert.equal(knowledgeBodyFitsBudget(30_000, 1_500, 64_000), true);
+    assert.equal(knowledgeBodyFitsBudget(54_000, 1_500), false);
+    assert.equal(knowledgeBodyFitsBudget(54_000, 1_500, 64_000), true);
+  });
+});
+
+describe("knowledge body capacity and compaction", () => {
+  for (const [cap, capacity, trigger, target] of [
+    [16_000, 25_217, 21_434, 15_130],
+    [32_000, 53_043, 45_086, 31_826],
+    [128_000, 220_000, 187_000, 132_000],
+  ]) {
+    it(`uses the full ${cap} token budget for batches and leaves room after compaction`, () => {
+      assert.equal(knowledgeBodyCapacityChars(cap), capacity);
+      assert.equal(knowledgeBodyFitsBudget(capacity, 0, cap), true);
+      assert.equal(knowledgeBodyFitsBudget(capacity, 1, cap), false);
+      assert.equal(fitKnowledgeBatchSize(capacity - 530, [530, 1], { cap }), 1);
+      assert.equal(fitKnowledgeBatchSize(target, Array(12).fill(530), { cap }), 12);
+      assert.equal(COMPACTION_TRIGGER_RATIO, 0.85);
+      assert.equal(COMPACTION_TARGET_RATIO, 0.6);
+      assert.deepEqual(knowledgeCompactionLimits(cap), { capacityChars: capacity, triggerChars: trigger, targetChars: target });
+      const currentBody = "x".repeat(trigger + 1);
+      assert.ok(target > currentBody.length * 0.35);
+      assert.ok(assessCompactionResult({ currentBody, compactedBody: "x".repeat(target), cap }).ok);
+    });
+  }
+
+  it("keeps the 35 % floor within capacity and uses half the target only for oversized bodies", () => {
+    const verdict = (before, after) => assessCompactionResult({
+      currentBody: "x".repeat(before), compactedBody: "y".repeat(after), cap: 16_000,
+    });
+    assert.equal(verdict(25_217, 8_825).reason, "collapsed");
+    assert.ok(verdict(25_217, 8_826).ok);
+    assert.ok(verdict(60_000, 15_130).ok);
+    assert.ok(verdict(60_000, 7_565).ok);
+    assert.equal(verdict(60_000, 7_564).reason, "collapsed");
   });
 });
 
@@ -258,16 +299,41 @@ describe("assessCompactionResult", () => {
 describe("fitKnowledgeBatchSize", () => {
   it("returns the largest batch that fits and 0 when not even one card fits or none exist", () => {
     const cards = Array.from({ length: 24 }, () => 526);
-    const n = fitKnowledgeBatchSize(17_686, cards);
+    const n = fitKnowledgeBatchSize(46_000, cards);
     assert.ok(n >= 1 && n < 24);
-    assert.equal(knowledgeBodyFitsBudget(17_686, n * 526 + n - 1), true);
-    assert.equal(knowledgeBodyFitsBudget(17_686, (n + 1) * 526 + n), false);
-    assert.equal(fitKnowledgeBatchSize(17_686, cards.slice(0, 2)), 2);
-    assert.equal(fitKnowledgeBatchSize(17_686, [60_000]), 0);
-    assert.equal(fitKnowledgeBatchSize(17_686, []), 0);
-    assert.equal(fitKnowledgeBatchSize(30_000, cards), 0);
+    assert.equal(knowledgeBodyFitsBudget(46_000, n * 526 + n - 1), true);
+    assert.equal(knowledgeBodyFitsBudget(46_000, (n + 1) * 526 + n), false);
+    assert.equal(fitKnowledgeBatchSize(46_000, cards.slice(0, 2)), 2);
+    assert.equal(fitKnowledgeBatchSize(46_000, [60_000]), 0);
+    assert.equal(fitKnowledgeBatchSize(46_000, []), 0);
+    assert.equal(fitKnowledgeBatchSize(54_000, cards), 0);
   });
   it("counts the curator note", () => {
-    assert.ok(fitKnowledgeBatchSize(17_686, [526, 526, 526], { noteChars: 6_000 }) < 3);
+    assert.ok(fitKnowledgeBatchSize(46_000, [526, 526, 526], { noteChars: 6_000 }) < 3);
+  });
+});
+
+describe("knowledge_update output limits", () => {
+  it("uses agent, global, then default and accepts both endpoints", () => {
+    const settings = { knowledgeMaxTokens: 4000, agents: { main: { knowledgeMaxTokens: 128000 } } };
+    assert.deepEqual(resolveKnowledgeBudget(settings, "main"), { cap: 128000, source: "agent" });
+    assert.deepEqual(resolveKnowledgeBudget(settings, "other"), { cap: 4000, source: "global" });
+    assert.deepEqual(resolveKnowledgeBudget({}, "main"), { cap: 32000, source: "default" });
+    assert.equal(resolveEffectiveConfig({}).schicht15.knowledgeMaxTokens, 32000);
+    assert.deepEqual(resolveEffectiveConfig({ schicht15: settings }).schicht15.agents, settings.agents);
+    assert.equal(fitKnowledgeBatchSize(25_000, Array(24).fill(530)), 24);
+  });
+
+  it("warns and uses the default even for an invalid override above a valid global", () => {
+    for (const bad of [3999, 128001, 4000.1, "5000", null, false, NaN, Infinity]) {
+      const warnings = [];
+      const logger = { warn: (line) => warnings.push(line) };
+      const settings = { knowledgeMaxTokens: 50000, agents: { main: { knowledgeMaxTokens: bad } } };
+      assert.deepEqual(resolveKnowledgeBudget(settings, "main", logger), { cap: 32000, source: "default" });
+      assert.equal(resolveEffectiveConfig({ schicht15: settings }, { logger }).schicht15.agents.main.knowledgeMaxTokens, 32000);
+      assert.equal(resolveEffectiveConfig({ schicht15: { knowledgeMaxTokens: bad } }, { logger }).schicht15.knowledgeMaxTokens, 32000);
+      assert.equal(warnings.length, 3);
+      assert.equal(settings.agents.main.knowledgeMaxTokens, bad);
+    }
   });
 });

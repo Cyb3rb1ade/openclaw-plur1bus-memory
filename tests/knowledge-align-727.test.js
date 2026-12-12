@@ -98,6 +98,47 @@ describe("knowledge-align: dry run", () => {
     assert.equal(existsSync(join(fx.base, "..", ".adaptive-learning")), false, "no audit entry for a dry run");
   });
 
+  it("uses the agent cap and rendered card lengths for the nightly estimate", async (t) => {
+    const fx = fixture(t, { body: "x".repeat(4200), memories: [row(1), row(2)] });
+    const config = JSON.parse(readFileSync(fx.config, "utf8"));
+    const settings = config.plugins.entries["memory-lancedb-namespaced"].config.schicht15;
+    settings.knowledgeMaxTokens = 64000;
+    settings.agents = { [fx.agentId]: { knowledgeMaxTokens: 4000 } };
+    const report = async () => {
+      writeFileSync(fx.config, JSON.stringify(config));
+      return (await runKnowledgeAlign(opts(fx), { loadMemories: fx.loadMemories })).agents[0];
+    };
+    assert.equal((await report()).nightsNeeded, 2);
+    writeFileSync(fx.knowledge, "x".repeat(55000));
+    const small = await report();
+    assert.equal(small.knowledge.budgetTokens, 4000);
+    assert.equal(small.knowledge.capacityChars, 4347);
+    assert.equal(small.knowledge.fitsBudget, false);
+    assert.equal(small.nightsNeeded, null);
+    delete settings.agents;
+    const large = await report();
+    assert.equal(large.knowledgeMaxTokens, 64000);
+    assert.equal(large.knowledge.capacityChars, 108695);
+    assert.equal(large.knowledge.fitsBudget, true);
+    assert.equal(large.nightsNeeded, 1);
+  });
+
+  it("uses the same promotion limit as the nightly run, including explicit zero", (t) => {
+    const fx = fixture(t);
+    const file = JSON.parse(readFileSync(fx.config, "utf8"));
+    const plugin = file.plugins.entries["memory-lancedb-namespaced"].config;
+    const limit = () => {
+      writeFileSync(fx.config, JSON.stringify(file));
+      return resolveAgentPaths(opts(fx)).agents[0].perRunLimit;
+    };
+    delete plugin.schicht15.maxPromotionsPerRun;
+    assert.equal(limit(), 0);
+    plugin.experience = { level: "active" };
+    assert.equal(limit(), 8);
+    plugin.schicht15.maxPromotionsPerRun = 0;
+    assert.equal(limit(), 0);
+  });
+
   it("prints numbers only: no ids, texts or titles", async (t) => {
     const fx = fixture(t);
     const report = await runKnowledgeAlign(opts(fx, ["--json"]), { loadMemories: fx.loadMemories, now: T_SINCE + 1000 });

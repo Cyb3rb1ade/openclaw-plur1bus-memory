@@ -70,13 +70,17 @@ async function callLlm(messages, llmCfg) {
  * @param {object} llmCfg
  * @param {string} agentId
  * @param {string} purpose
- * @param {object} overrides
+ * @param {object} overrides `validateResult(text) => boolean` is not a model option: it
+ *   moves into the cache context, and the cache stores and replays only text it accepts.
  * @param {{agentId?: string, runtimeLlm?: object, signal?: AbortSignal}} [callContext]
  * @returns {object}
  */
 function withDeterministicLlmContext(llmCfg, agentId, purpose, overrides = {}, callContext = {}) {
+  const { validateResult, ...modelOverrides } = overrides || {};
+  const cfg = withLlmResultCacheContext({ ...llmCfg, ...modelOverrides }, agentId, purpose);
+  if (typeof validateResult === "function") cfg.resultCacheContext.validateResult = validateResult;
   return withLlmCallContext(
-    withLlmResultCacheContext({ ...llmCfg, ...overrides }, agentId, purpose),
+    cfg,
     callContext?.agentId || agentId,
     purpose,
     { runtimeLlm: callContext?.runtimeLlm, signal: callContext?.signal },

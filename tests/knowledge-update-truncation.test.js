@@ -31,6 +31,7 @@ const owner = {
 };
 void channelIdentityUserPrincipal;
 
+const isCompaction = (p) => p.messages[0].role === "system" && p.messages[0].content.includes("You maintain a knowledge file");
 const CARD_A = "Hetzner Falkenstein Migration abgeschlossen am 2026-12-05, Budget 450 Euro, Ansprechpartner Meier.";
 const CARD_B = "Wartungsfenster Sonntag 03:00 Uhr, Rechnung Nummer 98765 bezahlt, Lieferant Schneider Logistik.";
 
@@ -40,11 +41,13 @@ function cardLines(params) {
 }
 function currentBodyOf(params) {
   const prompt = params.messages[0].content;
-  const start = prompt.indexOf("Current KNOWLEDGE.md body (empty = not yet created):\n") + 52;
+  const prefix = "Current KNOWLEDGE.md body (empty = not yet created):\n";
+  const start = prompt.indexOf(prefix) + prefix.length;
   return prompt.slice(start, prompt.indexOf("\n\nNew memories to integrate"));
 }
 
-function fixture(t, { initialBody, maxPromotions } = {}) {
+// Keep the original refusal and pre-pass cases at their historical cap.
+function fixture(t, { initialBody, maxPromotions, budget = { knowledgeMaxTokens: 16_000 }, current } = {}) {
   const stateDir = makeTempDir("ku-trunc-state-");
   const workspaceDir = makeTempDir("ku-trunc-ws-");
   const calls = [];
@@ -54,7 +57,7 @@ function fixture(t, { initialBody, maxPromotions } = {}) {
     stateDir,
     logger: { warn: (l) => warnings.push(l), debug() {}, info() {} },
     config: () => ({ channels: { telegram: { allowFrom: ["42"] } } }),
-    runtime: { llm: {
+    runtime: { config: { current }, llm: {
       async complete(params) {
         calls.push(params);
         const out = state.behavior ? await state.behavior(params) : { text: currentBodyOf(params) + "\n" + cardLines(params).join("\n") };
@@ -69,7 +72,7 @@ function fixture(t, { initialBody, maxPromotions } = {}) {
     neo: { enabled: false }, gc: { enabled: false }, obsidianBridge: { enabled: false },
     dreaming: { enabled: false }, skillMiner: { enabled: false },
     merging: { enabled: false, autoApply: false },
-    schicht15: { enabled: true, ...(maxPromotions ? { maxPromotionsPerRun: maxPromotions } : {}) },
+    schicht15: { enabled: true, ...budget, ...(maxPromotions ? { maxPromotionsPerRun: maxPromotions } : {}) },
   }, { internals: { embeddings: hashEmbedder() } });
   t.after(() => engine.close());
   const internals = internalsOf(engine);
@@ -163,12 +166,12 @@ test("a body too large for one pass is compacted first, then integrated in the s
   f.seed(CARD_A);
   const compactedBody = Array.from({ length: 60 }, (_, i) => `- verdichtet ${i} ${"Planung ".repeat(25)}`).join("\n");
   f.state.behavior = (p) => {
-    if (p.messages[0].content.includes("has grown too large")) return { text: compactedBody, stopReason: "stop" };
+    if (isCompaction(p)) return { text: compactedBody, stopReason: "stop" };
     return { text: currentBodyOf(p) + "\n" + CARD_A, stopReason: "stop" };
   };
   const res = await f.run();
   assert.equal(f.calls.length, 2);
-  assert.ok(f.calls[0].messages[0].content.includes("has grown too large"));
+  assert.ok(isCompaction(f.calls[0]));
   assert.match(res.content[0].text, /1 memories integrated/);
   assert.match(f.read(), /verdichtet 59/);
   assert.match(f.read(), /Hetzner Falkenstein/);
@@ -302,15 +305,15 @@ test("a dangling tail in the stored body is not sent back to the model", async (
 
 test("a compaction that ends on the token limit is not adopted even with few lines", async (t) => {
   const longBody = Array.from({ length: 230 }, (_, i) => `- Zeile ${i} mit Inhalt zur Planung und Infrastruktur Nummer ${i}`).join("\n");
-  const f = fixture(t, { initialBody: longBody });
+  const f = fixture(t, { initialBody: longBody, budget: { knowledgeMaxTokens: 10_000 } });
   f.seed(CARD_A);
   f.state.behavior = (p) => {
-    if (p.messages[0].content.includes("has grown too large")) return { text: "- Zeile 0 mit Inhalt", stopReason: "length" };
+    if (isCompaction(p)) return { text: "- Zeile 0 mit Inhalt", stopReason: "length" };
     return { text: currentBodyOf(p) + "\n" + CARD_A, stopReason: "stop" };
   };
   const res = await f.run();
   assert.match(res.content[0].text, /1 memories integrated/);
-  assert.ok(f.read().split("\n").length > 200, "full body kept");
+  assert.ok(f.read().includes(longBody), "full body kept");
   assert.ok(f.warnings.some((w) => /compaction skipped/.test(w)));
 });
 
@@ -318,16 +321,21 @@ test("a compaction that ends on the token limit is not adopted even with few lin
 
 const liveBody = () => Array.from({ length: 100 }, (_, i) => `- **2026-11-${String((i % 28) + 1).padStart(2, "0")}**: Eintrag ${i} ${"Infrastruktur ".repeat(11)}`).join("\n");
 const liveCard = (i) => `Karte ${i} Projekt Alpha${i} Budget ${1000 + i} Euro Ansprechpartner Meier${i}. ${"Detail zur Planung. ".repeat(24)}`.slice(0, 500) + ` Ende${i}.`;
-const isCompaction = (p) => p.messages[0].content.includes("has grown too large");
 
-test("live case 12.12.2026: body ~17.7k + 24 cards -> smaller batch, one integration call, success", async (t) => {
+
+test("live case 12.12.2026: body ~17.7k + 24 cards -> smaller batch, then compaction", async (t) => {
   const body = liveBody();
   assert.ok(body.length > 16_500 && body.length < 18_500, `body ${body.length}`);
   const f = fixture(t, { initialBody: body, maxPromotions: 30 });
   for (let i = 0; i < 24; i++) f.seed(liveCard(i));
-  f.state.behavior = (p) => ({ text: currentBodyOf(p) + "\n" + cardLines(p).join("\n"), stopReason: "stop" });
+  f.state.behavior = (p) => ({
+    text: isCompaction(p)
+      ? body.split("\n").slice(0, 45).concat(cardLines(f.calls[0])).join("\n")
+      : currentBodyOf(p) + "\n" + cardLines(p).join("\n"),
+    stopReason: "stop",
+  });
   const res = await f.run();
-  assert.equal(f.calls.length, 1, "no compaction needed");
+  assert.deepEqual(f.calls.map(isCompaction), [false, true]);
   const taken = cardLines(f.calls[0]).length;
   assert.ok(taken >= 1 && taken < 24, `taken ${taken}`);
   assert.ok(f.calls[0].maxTokens <= 16_000);
@@ -407,7 +415,7 @@ test("zero pending without a note does nothing and calls no LLM", async (t) => {
 
 test("a compaction after integration that drops an integrated card is not adopted; the card stays in the file", async (t) => {
   const longBody = Array.from({ length: 230 }, (_, i) => `- Zeile ${i} mit Inhalt zur Planung und Infrastruktur Nummer ${i}`).join("\n");
-  const f = fixture(t, { initialBody: longBody });
+  const f = fixture(t, { initialBody: longBody, budget: { knowledgeMaxTokens: 10_000 } });
   f.seed(CARD_A);
   // 60 % of the body, 140 lines, but without the new card.
   const lossy = Array.from({ length: 140 }, (_, i) => `- verdichtet ${i} Planung und Infrastruktur Nummer ${i} und mehr Text dazu`).join("\n");
@@ -425,14 +433,14 @@ test("a compaction after integration that drops an integrated card is not adopte
 
 test("a compaction after integration that keeps every card is still adopted", async (t) => {
   const longBody = Array.from({ length: 230 }, (_, i) => `- Zeile ${i} mit Inhalt zur Planung und Infrastruktur Nummer ${i}`).join("\n");
-  const f = fixture(t, { initialBody: longBody });
+  const f = fixture(t, { initialBody: longBody, budget: { knowledgeMaxTokens: 10_000 } });
   f.seed(CARD_A);
-  const good = Array.from({ length: 140 }, (_, i) => `- verdichtet ${i} Planung und Infrastruktur Nummer ${i} und mehr Text dazu`).join("\n") + "\n" + CARD_A;
+  const good = Array.from({ length: 160 }, (_, i) => `- verdichtet ${i} Planung und Infrastruktur Nummer ${i} und mehr Text dazu`).join("\n") + "\n" + CARD_A;
   f.state.behavior = (p) => (isCompaction(p)
     ? { text: good, stopReason: "stop" }
     : { text: currentBodyOf(p) + "\n" + CARD_A, stopReason: "stop" });
   await f.run();
-  assert.match(f.read(), /verdichtet 139/);
+  assert.match(f.read(), /verdichtet 159/);
   assert.match(f.read(), /Hetzner Falkenstein/);
 });
 
@@ -477,14 +485,145 @@ test("a compaction below 35 % is rejected even with many lines (7.27.0 floor kep
   assert.ok(f.warnings.some((w) => /reason=collapsed/.test(w)));
 });
 
-test("the compaction prompt names the real line count and a target that fits it", async (t) => {
+test("the pre-pass prompt targets 60 % of capacity in characters", async (t) => {
   const body = Array.from({ length: 100 }, (_, i) => `- Zeile ${i} ${"y".repeat(242)}`).join("\n");
   const f = fixture(t, { initialBody: body });
   f.seed(CARD_A);
   f.state.behavior = () => ({ text: "", stopReason: "stop" });
   await f.run();
-  const prompt = f.calls[0].messages[0].content;
+  const prompt = f.calls[0].messages[1].content;
   assert.ok(!prompt.includes(">200 lines"));
-  assert.match(prompt, /\(100 lines, \d+ characters\)/);
-  assert.match(prompt, /at most 70 lines/);
+  assert.match(prompt, /currently 100 lines, \d+ characters/);
+  assert.match(prompt, /Target: at most 15130 characters/);
+});
+
+test("250 short lines do not trigger compaction", async (t) => {
+  const body = Array.from({ length: 250 }, (_, i) => `- Punkt ${i}`).join("\n");
+  const f = fixture(t, { initialBody: body });
+  f.seed(CARD_A);
+  await f.run();
+  assert.deepEqual(f.calls.map(isCompaction), [false]);
+  assert.ok(f.read().includes(body));
+});
+
+for (const length of [186_999, 187_000, 187_001]) {
+  test(`post-pass triggers strictly above 85 % of the agent capacity (${length} characters)`, async (t) => {
+    const budget = { knowledgeMaxTokens: 16_000, agents: { curator: { knowledgeMaxTokens: 128_000 } } };
+    const f = fixture(t, { initialBody: "y".repeat(180_000), budget });
+    f.seed(CARD_A);
+    f.state.behavior = (p) => ({
+      text: CARD_A.padStart(isCompaction(p) ? 132_000 : length, "y"), stopReason: "stop",
+    });
+    await f.run();
+    assert.deepEqual(f.calls.map(isCompaction), length > 187_000 ? [false, true] : [false]);
+    if (length > 187_000) {
+      assert.match(f.calls[1].messages[1].content, /Target: at most 132000 characters/);
+      assert.ok(!f.read().includes("y".repeat(132_000)));
+    }
+    assert.equal(f.queue().length, 0);
+  });
+}
+
+test("pre-pass at 60 % of capacity rescues an oversized body and admits several cards", async (t) => {
+  const f = fixture(t, { initialBody: "y".repeat(60_000) });
+  f.seed(CARD_A);
+  f.seed(CARD_B);
+  f.state.behavior = (p) => ({
+    text: isCompaction(p) ? "z".repeat(15_130) : [currentBodyOf(p), ...cardLines(p)].join("\n"),
+    stopReason: "stop",
+  });
+  await f.run();
+  assert.deepEqual(f.calls.map(isCompaction), [true, false]);
+  assert.equal(currentBodyOf(f.calls[1]).length, 15_130);
+  assert.equal(cardLines(f.calls[1]).length, 2);
+  assert.equal(f.queue().length, 0);
+});
+
+// --- 7.27.2: refusal handling -----------------------------------------------
+
+const REFUSAL = "I can't produce this consolidation faithfully in the space available: the source body is very long and a real merge would require reproducing the full text.";
+const bigBody = () => Array.from({ length: 150 }, (_, i) => `- Zeile ${i} ${"y".repeat(170)}`).join("\n");
+const goodCompacted = () => Array.from({ length: 95 }, (_, i) => `- verdichtet ${i} ${"y".repeat(110)}`).join("\n");
+
+test("the compaction prompt is a plain editing task without 'lose no information'", async (t) => {
+  const f = fixture(t, { initialBody: bigBody() });
+  f.seed(CARD_A);
+  f.state.behavior = (p) => (isCompaction(p) ? { text: goodCompacted(), stopReason: "stop" } : { text: currentBodyOf(p) + "\n" + CARD_A, stopReason: "stop" });
+  await f.run();
+  const all = f.calls[0].messages.map((m) => m.content).join("\n");
+  assert.ok(!/lose no information/i.test(all));
+  assert.ok(!/Keep ALL/.test(all));
+  assert.equal(f.calls[0].messages[0].role, "system");
+  assert.match(f.calls[0].messages[0].content, /not a chat/);
+  assert.match(f.calls[0].messages[1].content, /at most \d+ characters/);
+});
+
+test("a refused compaction is retried exactly once, then given up without a write", async (t) => {
+  const body = bigBody();
+  const f = fixture(t, { initialBody: body });
+  f.seed(CARD_A);
+  f.state.behavior = () => ({ text: REFUSAL, stopReason: "stop" });
+  await f.run();
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.calls[1].messages.length, 4);
+  assert.equal(f.calls[1].messages[2].role, "assistant");
+  assert.equal(f.read(), body);
+  assert.ok(f.warnings.some((w) => /reason=refusal/.test(w) && /Operator-Eingriff/.test(w)));
+  assert.equal(f.queue().length, 1);
+});
+
+test("a refusal followed by a valid answer on the retry is accepted", async (t) => {
+  const f = fixture(t, { initialBody: bigBody() });
+  f.seed(CARD_A);
+  let compactionCalls = 0;
+  f.state.behavior = (p) => {
+    if (isCompaction(p)) { compactionCalls++; return compactionCalls === 1 ? { text: REFUSAL, stopReason: "stop" } : { text: goodCompacted(), stopReason: "stop" }; }
+    return { text: currentBodyOf(p) + "\n" + CARD_A, stopReason: "stop" };
+  };
+  const res = await f.run();
+  assert.equal(compactionCalls, 2);
+  assert.match(res.content[0].text, /1 memories integrated/);
+  assert.match(f.read(), /verdichtet 94/);
+});
+
+test("a refusal is not replayed from the cache on the next run", async (t) => {
+  const f = fixture(t, { initialBody: bigBody() });
+  f.seed(CARD_A);
+  f.state.behavior = () => ({ text: REFUSAL, stopReason: "stop" });
+  await f.run();
+  await f.run();
+  assert.equal(f.calls.length, 4, "the second run reaches the model again");
+});
+
+test("a non-refusal rejection (collapsed) is not retried", async (t) => {
+  const f = fixture(t, { initialBody: bigBody() });
+  f.seed(CARD_A);
+  f.state.behavior = () => ({ text: "# Wissen\n- a\n- b", stopReason: "stop" });
+  await f.run();
+  assert.equal(f.calls.length, 1);
+});
+
+test("25k characters and 24 cards fit one integration at the new default", async (t) => {
+  const f = fixture(t, { initialBody: "y".repeat(25_000), maxPromotions: 24, budget: {} });
+  for (let i = 0; i < 24; i++) f.seed(liveCard(i));
+  await f.run();
+  assert.equal(f.calls.length, 1);
+  assert.equal(cardLines(f.calls[0]).length, 24);
+  assert.ok(f.calls[0].maxTokens > 16_000 && f.calls[0].maxTokens <= 32_000);
+  assert.equal(f.queue().length, 0);
+});
+
+test("each run reads the agent limit again for compaction and integration", async (t) => {
+  const settings = { knowledgeMaxTokens: 64000, agents: { curator: { knowledgeMaxTokens: 4000 } } };
+  const current = () => ({ plugins: { entries: { "memory-lancedb-namespaced": { config: { schicht15: settings } } } } });
+  const f = fixture(t, { initialBody: "y".repeat(55_000), current });
+  f.seed(CARD_A);
+  f.state.behavior = () => ({ text: "", stopReason: "length" });
+  await f.run();
+  assert.ok(isCompaction(f.calls[0]));
+  assert.equal(f.calls[0].maxTokens, 4000);
+  delete settings.agents.curator;
+  await f.run();
+  assert.ok(!isCompaction(f.calls[1]));
+  assert.ok(f.calls[1].maxTokens > 32000);
 });
