@@ -112,11 +112,13 @@ describe("knowledge-align: dry run", () => {
     writeFileSync(fx.knowledge, "x".repeat(55000));
     const small = await report();
     assert.equal(small.knowledge.budgetTokens, 4000);
+    assert.equal(small.knowledge.capacityChars, 4347);
     assert.equal(small.knowledge.fitsBudget, false);
     assert.equal(small.nightsNeeded, null);
     delete settings.agents;
     const large = await report();
     assert.equal(large.knowledgeMaxTokens, 64000);
+    assert.equal(large.knowledge.capacityChars, 108695);
     assert.equal(large.knowledge.fitsBudget, true);
     assert.equal(large.nightsNeeded, 1);
   });

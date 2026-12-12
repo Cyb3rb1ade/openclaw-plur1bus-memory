@@ -13,6 +13,7 @@ Korrektur zu 7.27.1. Die Verdichtung der KNOWLEDGE.md wurde von Haiku verweigert
 
 ### Geändert
 
+- **Verdichtung der KNOWLEDGE.md** – Nach der Integration verdichtet `knowledge_update` den Text, sobald er mehr als 85 % der aus dem Agentenbudget berechneten Zeichenkapazität belegt. Ziel sind rund 60 % der Kapazität, auch bei der Vorverdichtung. Die feste Zeilengrenze entfällt.
 - **Ausgabebudget für KNOWLEDGE.md** – `knowledge_update` kann je Modellaufruf standardmäßig 32.000 statt 16.000 Token ausgeben. Das Limit lässt sich global und je Agent zwischen 4.000 und 128.000 Token einstellen. Im Dashboard unter „Modelle & Agenten“ gilt eine Änderung für den jeweiligen Chat-Agenten ab dem nächsten Lauf.
 
 ### Behoben

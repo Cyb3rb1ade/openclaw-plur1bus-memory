@@ -1971,7 +1971,7 @@ function renderKnowledgeBudget(doc, agent, ctx) {
   input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); submit(); } });
   return el(doc, "div", { className: "pb-setting-row", "data-knowledge-budget": agent.id },
     el(doc, "div", { className: "pb-setting-label", text: t("knowledgeLimit") }),
-    el(doc, "div", { className: "pb-muted", text: t("knowledgeEffective", { val: budget.cap, source }) }),
+    el(doc, "div", { className: "pb-muted", text: t("knowledgeEffective", { val: budget.cap, source, chars: budget.capacityChars }) }),
     el(doc, "div", { className: "pb-setting-help", text: t("knowledgeHelp") }),
     el(doc, "div", { className: "pb-setting-control" },
       input,

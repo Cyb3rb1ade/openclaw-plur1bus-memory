@@ -73,7 +73,7 @@ import { stripFrontmatter } from "../lib/frontmatter.js";
 import { writeFileAtomicSync } from "../lib/atomic-file.js";
 import { computeContentHash } from "../lib/jobs/schicht15-tracker.js";
 import {
-  DEFAULT_CAP_TOKENS, assessKnowledgeResult, dropIncompleteTail, fitKnowledgeBatchSize, knowledgeBodyFitsBudget,
+  DEFAULT_CAP_TOKENS, assessKnowledgeResult, dropIncompleteTail, fitKnowledgeBatchSize, knowledgeBodyCapacityChars,
   knowledgeEntryLine, resolveKnowledgeBudget, resolveKnowledgeUpdateMaxTokens, verifyIntegratedMemories,
 } from "../lib/knowledge-update-budget.js";
 import { levelValue } from "../lib/setup/experience-levels.js";
@@ -296,14 +296,15 @@ export function collectPromotions(state, agentId, sinceMs) {
 }
 
 /**
- * State of the KNOWLEDGE.md file: size, budget and a cut-off tail.
+ * Report body size, capacity in characters, token budget and a cut-off tail.
  * @param {string} workspaceDir
  * @param {number} [cap] Effective output limit.
  * @returns {{exists: boolean, body: string, summary: object}}
  */
 export function inspectKnowledgeFile(workspaceDir, cap = DEFAULT_CAP_TOKENS) {
   const path = resolveInside(workspaceDir, "memory", "KNOWLEDGE.md");
-  if (!existsSync(path)) return { exists: false, body: "", summary: { exists: false } };
+  const capacityChars = knowledgeBodyCapacityChars(cap);
+  if (!existsSync(path)) return { exists: false, body: "", summary: { exists: false, capacityChars } };
   const content = readFileSync(path, "utf8");
   const { body } = stripFrontmatter(content);
   const tail = assessKnowledgeResult({ currentBody: "", updatedBody: body });
@@ -318,7 +319,8 @@ export function inspectKnowledgeFile(workspaceDir, cap = DEFAULT_CAP_TOKENS) {
       truncatedTail,
       endsWithNewline: content.endsWith("\n"),
       budgetTokens: resolveKnowledgeUpdateMaxTokens(body, { cap }),
-      fitsBudget: knowledgeBodyFitsBudget(body.length, 0, cap),
+      capacityChars,
+      fitsBudget: body.length <= capacityChars,
     },
   };
 }
@@ -566,7 +568,7 @@ function formatReport(report, showIds) {
     lines.push(`${a.agent}: promotions since ${a.since} ${a.promotionsSince} (without timestamp, not counted: ${a.promotionsWithoutTimestamp})`);
     lines.push(`  found in KNOWLEDGE.md ${a.found}, missing ${a.missing} (memory no longer active or gone ${a.missingNotActive}, still active ${a.missingStillActive})`);
     lines.push(`  already pending ${a.alreadyPending}, ${report.apply ? "re-queued" : "would re-queue"} ${a.wouldRequeue}${a.deferredByQueueCap ? `, deferred (queue cap ${a.pendingCap}, pending ${a.pendingNow}) ${a.deferredByQueueCap}` : ""}`);
-    lines.push(`  estimated nights at current size (limit ${a.perRunLimit || "unlimited"}, cap ${a.knowledgeMaxTokens} tokens): ${a.nightsNeeded ?? "compaction required"} (queue incl. already pending), ${a.nightsForRequeuedOnly ?? "compaction required"} for the re-queued ones`);
+    lines.push(`  estimated nights at current size (limit ${a.perRunLimit || "unlimited"}, cap ${a.knowledgeMaxTokens} tokens, capacity ${k.capacityChars} chars): ${a.nightsNeeded ?? "compaction required"} (queue incl. already pending), ${a.nightsForRequeuedOnly ?? "compaction required"} for the re-queued ones`);
     lines.push(k.exists
       ? `  KNOWLEDGE.md ${k.bytes} bytes, body ${k.bodyChars} chars, budget ${k.budgetTokens} tokens, ${k.fitsBudget ? "fits" : "does NOT fit"} one pass; tail ${k.truncatedTail ? "CUT OFF (ends mid-line)" : "complete"}${k.endsWithNewline ? "" : ", no final newline"}`
       : "  KNOWLEDGE.md does not exist");

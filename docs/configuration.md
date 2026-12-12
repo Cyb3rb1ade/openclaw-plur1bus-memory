@@ -2042,7 +2042,8 @@ Im folgenden Ausschnitt der Plugin-Konfiguration hat `main` ein Limit von
 ```
 
 Unter **Modelle & Agenten → Chat-Modell** zeigt das Dashboard für jeden
-Chat-Agenten das wirksame Limit und seine Quelle (Agent, global oder Standard).
+Chat-Agenten das wirksame Limit, seine Quelle (Agent, global oder Standard)
+und die daraus berechnete Kapazität in Zeichen.
 Mit `controlUi.writeActions: "all"` und `operator.write` kannst du den Wert
 speichern oder über **Agentenwert entfernen** wieder das globale Limit übernehmen.
 Die Änderung gilt ab dem nächsten Lauf ohne Hot-Reload oder Gateway-Neustart.
@@ -2056,18 +2057,28 @@ engere Grenzen setzen. Der Abgleich mit `scripts/knowledge-align.mjs` schätzt
 die nötigen Nächte anhand der aktuellen Dateigröße, der Kartenlängen und beider
 Limits. Muss zuerst verdichtet werden, bleibt die Zahl offen.
 
-Wenn der Platz knapp wird, übernimmt der Lauf so viele Karten, wie in
-Warteschlangenreihenfolge passen. Die übrigen bleiben offen und ohne Stempel.
-Passt keine Karte neben den Bestand, verdichtet das Modell zuerst den Bestand.
-Nach der Integration löst ein Text mit mehr als 200 Zeilen eine weitere
-Verdichtung aus. Das Ergebnis muss alle gerade übernommenen Karten enthalten.
+Für den Textkörper ohne Frontmatter, die neuen Karten und den Kuratorhinweis
+stehen zusammen `⌊(Tokenlimit − 1.500) × 2 / 1,15⌋` Zeichen zur Verfügung.
+Die Rechnung reserviert 1.500 Token und berücksichtigt 15 % Sicherheitsaufschlag.
+Der Lauf nutzt die volle Kapazität für Karten in Warteschlangenreihenfolge.
+Die übrigen Karten bleiben offen und ohne Stempel.
+
+Nach der Integration verdichtet `knowledge_update` den Textkörper, sobald er
+**mehr als 85 %** der Kapazität belegt. Passt vor der Integration keine Karte
+neben den Bestand, verdichtet das Modell ihn vorab. Beide Durchgänge zielen
+auf **rund 60 %** der Kapazität, damit Platz für mehrere weitere Karten bleibt.
+Eine feste Zeilengrenze entfällt. Beim Standardlimit von 32.000 Token passen
+53.043 Zeichen in einen Aufruf. Die Verdichtung nach der Integration beginnt
+bei 45.087 Zeichen und zielt auf 31.826 Zeichen. Das Ergebnis muss alle gerade
+übernommenen Karten enthalten.
 
 Für die Verdichtung gelten eigene Prüfungen. Das Ergebnis muss mindestens
-10 % kürzer sein und mindestens 35 % des Ausgangstextes behalten. Bei der
-Vorverdichtung genügt eine kleinere Kürzung, wenn sie Platz für eine Karte
-schafft. Abgeschnittene oder leere Antworten, Ablehnungen und Ergebnisse mit
-verlorener Markdown-Struktur werden verworfen. Die 60-Prozent-Regel gilt nur
-für die Integration. Scheitert die nötige Vorverdichtung, meldet das Log
+10 % kürzer sein. Bei der Vorverdichtung genügt eine kleinere Kürzung, wenn
+sie Platz für eine Karte schafft. Als Untergrenze gegen zu starke Kürzungen
+gelten 35 % des Ausgangstextes. Übersteigt der Ausgangstext die Kapazität,
+gilt stattdessen die Hälfte der angestrebten Zeichenzahl als Untergrenze.
+Abgeschnittene oder leere Antworten, Ablehnungen und Ergebnisse mit verlorener
+Markdown-Struktur werden verworfen. Scheitert die nötige Vorverdichtung, meldet das Log
 „Operator-Eingriff noetig“.
 
 ---

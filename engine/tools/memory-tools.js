@@ -39,6 +39,7 @@ import {
   fitKnowledgeBatchSize,
   dropIncompleteTail,
   knowledgeBodyFitsBudget,
+  knowledgeCompactionLimits,
   knowledgeEntryLine,
   resolveKnowledgeUpdateMaxTokens,
   resolveKnowledgeUpdateTimeoutMs,
@@ -1072,17 +1073,14 @@ export function createMemoryTools(ctx) {
 
             const today = new Date().toISOString().slice(0, 10);
             const { cap } = liveKnowledgeBudget(host, agentId, cfg.schicht15);
+            const { triggerChars, targetChars } = knowledgeCompactionLimits(cap);
             // One compaction call, shared by the pre-pass for bodies that do not
             // fit and the pass after integration.
             // `maxRatio`: the pre-pass only needs room for one card, so any real
             // shortening is accepted there; the pass after integration keeps 90 %.
             const runCompaction = async (body, { maxRatio } = {}) => {
               const bodyLineCount = body.split("\n").length;
-              const targetLines = Math.max(10, Math.min(150, Math.floor(bodyLineCount * 0.7)));
-              // One consistent target: about 70 % of the characters, less when the
-              // line target is tighter (never below 40 %, the collapse floor is 35 %).
-              const targetRatio = Math.min(0.7, Math.max(0.4, targetLines / bodyLineCount));
-              const targetChars = Math.max(100, Math.round((body.length * targetRatio) / 100) * 100);
+              const check = { currentBody: body, cap, maxRatio };
               const compactionBudget = resolveKnowledgeUpdateMaxTokens(body, { floor: 4000, cap });
               // Plain editing task: the role and the "this is a file, not a chat"
               // note go in the system message, the request and the complete file in
@@ -1094,7 +1092,7 @@ export function createMemoryTools(ctx) {
                 },
                 {
                   role: "user",
-                  content: `Rewrite this KNOWLEDGE.md body more compactly (currently ${bodyLineCount} lines, ${body.length} characters).\n\n- Merge duplicates and closely related entries into one entry.\n- Shorten wording; drop details that newer entries supersede or that are trivial.\n- Keep every distinct fact that is still relevant, and keep the dates.\n- Keep the Markdown structure: the headings and the "- **YYYY-MM-DD**: ..." bullets as in the file.\n- Target: at most ${targetLines} lines and about ${targetChars} characters.\n- Output ONLY the rewritten file, starting with its first heading. NO YAML frontmatter, NO code block wrapper, NO comments.\n\n${body}`,
+                  content: `Rewrite this KNOWLEDGE.md body more compactly (currently ${bodyLineCount} lines, ${body.length} characters).\n\n- Merge duplicates and closely related entries into one entry.\n- Shorten wording; drop details that newer entries supersede or that are trivial.\n- Keep every distinct fact that is still relevant, and keep the dates.\n- Keep the Markdown structure: the headings and the "- **YYYY-MM-DD**: ..." bullets as in the file.\n- Target: at most ${targetChars} characters.\n- Output ONLY the rewritten file, starting with its first heading. NO YAML frontmatter, NO code block wrapper, NO comments.\n\n${body}`,
                 },
               ];
               const attempt = async (messages) => {
@@ -1104,14 +1102,12 @@ export function createMemoryTools(ctx) {
                   LLM_RESULT_CACHE_PURPOSES.KNOWLEDGE_UPDATE,
                   // No temperature: providers like the Kimi coding endpoint allow exactly
                   // one value per thinking mode and answer HTTP 400 for anything else.
-                  // Die Verdichtung soll kuerzen, braucht aber Luft fuer den
-                  // Zwischenstand; das Ziel von 150 Zeilen deckelt das Ergebnis.
                   {
                     maxTokens: compactionBudget,
                     timeoutMs: resolveKnowledgeUpdateTimeoutMs(compactionBudget),
                     // The result cache stores and replays only what our own acceptance
                     // check accepts (also guards entries stored by older versions).
-                    validateResult: (text) => assessCompactionResult({ currentBody: body, compactedBody: text, maxRatio }).ok,
+                    validateResult: (text) => assessCompactionResult({ ...check, compactedBody: text }).ok,
                   },
                   { agentId },
                 ));
@@ -1119,14 +1115,13 @@ export function createMemoryTools(ctx) {
                 // Own acceptance check: a good compaction is far shorter than the
                 // body, so the integration's "shorter-than-before" rule must not apply.
                 const verdict = assessCompactionResult({
-                  currentBody: body,
+                  ...check,
                   compactedBody: compacted,
                   stopReason: compaction?.stopReason,
                   outputTokens: compaction?.usage?.outputTokens,
                   maxTokens: compactionBudget,
-                  maxRatio,
                 });
-                return { compacted, lines: compacted?.split("\n").length ?? Infinity, verdict };
+                return { compacted, verdict };
               };
               let result = await attempt(compactionMessages);
               if (!result.verdict.ok && result.verdict.reason === "refusal") {
@@ -1247,24 +1242,19 @@ export function createMemoryTools(ctx) {
 
             let finalBody = updated;
 
-            // Compaction if >200 lines
-            if (finalBody.split("\n").length > 200) {
-              const { compacted, lines: compactedLines, verdict: compactionVerdict } = await runCompaction(finalBody);
-              // The cards were verified against the text before compaction; the
-              // compacted text must still show every one of them, otherwise a
-              // card would be stamped and dequeued without being in the file.
-              const lostByCompaction = compacted && compactionVerdict.ok
-                ? verifyIntegratedMemories(compacted, verified).missing.length
-                : 0;
-              if (compacted && compactionVerdict.ok && compactedLines <= 150 && lostByCompaction === 0) {
-                finalBody = compacted;
-                host.logger.info(`memory-lancedb-namespaced: KNOWLEDGE.md compacted to ${compactedLines} lines`);
-              } else if (lostByCompaction > 0 && compactedLines <= 150) {
-                host.logger.warn(`memory-lancedb-namespaced: KNOWLEDGE.md compaction skipped: ${lostByCompaction} integrated memories missing from the compacted text`);
+            if (finalBody.length > triggerChars) {
+              const { compacted, verdict: compactionVerdict } = await runCompaction(finalBody);
+              // Never stamp and dequeue a card that disappeared during compaction.
+              if (!compactionVerdict.ok) {
+                host.logger.warn(`memory-lancedb-namespaced: KNOWLEDGE.md compaction skipped (reason=${compactionVerdict.reason})`);
               } else {
-                host.logger.warn(compactionVerdict.ok
-                  ? `memory-lancedb-namespaced: KNOWLEDGE.md compaction skipped: result (${compactedLines} lines) not ≤150`
-                  : `memory-lancedb-namespaced: KNOWLEDGE.md compaction skipped (reason=${compactionVerdict.reason})`);
+                const lost = verifyIntegratedMemories(compacted, verified).missing.length;
+                if (lost > 0) {
+                  host.logger.warn(`memory-lancedb-namespaced: KNOWLEDGE.md compaction skipped: ${lost} integrated memories missing from the compacted text`);
+                } else {
+                  finalBody = compacted;
+                  host.logger.info(`memory-lancedb-namespaced: KNOWLEDGE.md compacted to ${compacted.length} characters`);
+                }
               }
             }
 

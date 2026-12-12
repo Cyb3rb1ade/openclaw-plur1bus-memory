@@ -96,17 +96,18 @@ test("one leaf, no reload, repeated writes and reset while the host snapshot lag
 test("projection and SSR show the effective limit and its source only on chat rows", () => {
   const status = buildControlPlaneProjection({ config, hostConfig });
   assert.deepEqual(status.chatModels.agents.map((a) => [a.id, a.knowledgeBudget]), [
-    ["main", { cap: 48000, source: "global" }], ["second", { cap: 64000, source: "agent" }],
+    ["main", { cap: 48000, source: "global", capacityChars: 80869 }],
+    ["second", { cap: 64000, source: "agent", capacityChars: 108695 }],
   ]);
   const render = (s, write) => renderProjection(s, Date.now(), write, {}, () => "");
   const html = render(status, { mode: "all", token: "tok", result: "", nonce: "n" });
-  assert.match(html, /48000 tokens \(global\)/);
-  assert.match(html, /64000 tokens \(agent\)/);
+  assert.match(html, /48000 tokens \(global\) · 80869 characters per call/);
+  assert.match(html, /64000 tokens \(agent\) · 108695 characters per call/);
   assert.match(html, /value="knowledge.budget"/);
   assert.match(html, /name="tokens" min="4000" max="128000"/);
   assert.match(html, /value="inherit"/);
   const readonly = render(buildControlPlaneProjection({ hostConfig }), null);
-  assert.match(readonly, /32000 tokens \(default\)/);
+  assert.match(readonly, /32000 tokens \(default\) · 53043 characters per call/);
   assert.doesNotMatch(readonly, /value="knowledge.budget"/);
 });
 
@@ -115,13 +116,13 @@ test("the German app submits the edited number through the normal write RPC", as
   const container = doc.createElement("div");
   doc.body.appendChild(container);
   const statusPayload = buildRichMockPayload({ language: "de" });
-  statusPayload.status.chatModels.agents[0].knowledgeBudget = { cap: 32000, source: "default" };
+  statusPayload.status.chatModels.agents[0].knowledgeBudget = { cap: 32000, source: "default", capacityChars: 53043 };
   const mock = createMockHost({ locale: "de-DE", statusPayload, onAction: async () => ({ ok: true, code: "knowledge_budget_saved" }) });
   const handle = mountPlur1busApp(container, { host: mock.host, props: { tab: "models" } });
   try {
     await flushMicrotasks();
     const card = container.querySelector('[data-knowledge-budget="main"]');
-    assert.match(card.textContent, /32000 Token \(Standard\)/);
+    assert.match(card.textContent, /32000 Token \(Standard\) · 53043 Zeichen je Aufruf/);
     const input = card.querySelector("input");
     input.value = "52000";
     card.querySelector("button").click();
