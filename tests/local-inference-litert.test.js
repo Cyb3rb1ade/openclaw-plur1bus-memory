@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
@@ -140,7 +141,7 @@ function installer(t, overrides = {}) {
   };
   const downloads = [];
   const install = createLitertInstall({
-    stateRoot, platform: "linux", arch: "x64", run, models: fakeModels, pathEnv: "", now: () => 1000,
+    stateRoot, platform: "linux", arch: "x64", run, models: fakeModels, pathEnv: "", now: () => 1000, fileExists: () => true,
     download: async (artifact, path) => { downloads.push(artifact.url); await writeFile(path, MODEL_BYTES); },
     ...overrides.options,
   });
@@ -456,7 +457,7 @@ test("controller: media and vision start only with an explicit thread count and 
   assert.deepEqual(await controller.apply({ operation: "start", slot: "media" }, writer), { ok: true, code: "started", slot: "media" });
   const spec = f.selects.findLast(([slot]) => slot === "media")[1];
   assert.equal(spec.backend, "litert-lm");
-  assert.equal(spec.threads, 3);
+  assert.equal(spec.threads, instanceThreads({ threads: 3, slots: ["media"] }).media, "the explicit count, bounded by the host's thread budget (cores - 2)");
   assert.equal(spec.model, "embeddinggemma2,cpu");
   assert.equal(spec.artifactSha256, LITERT_MODELS["embeddinggemma2-litertlm"].sha256);
   assert.equal(controller.snapshot().slots.media.files.state, "ready");
@@ -492,12 +493,12 @@ test("controller: vision install takes the catalog pair and records both names; 
 // --- off parity: the new modules are only imported on demand ----------------------------------------------------------------
 
 test("off parity: no existing module imports the LiteRT modules statically", () => {
-  const roots = ["adapter/openclaw", "lib", "engine"].map(dir => new URL(`../${dir}/`, import.meta.url));
+  const roots = ["adapter/openclaw", "lib", "engine"].map(dir => fileURLToPath(new URL(`../${dir}/`, import.meta.url)));
   const offenders = [];
   const walk = (dir) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const path = join(dir.pathname ?? dir, entry.name);
-      if (entry.isDirectory()) walk(new URL(`${entry.name}/`, dir.href ?? `file://${dir}/`));
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
       else if (entry.name.endsWith(".js")) {
         const text = readFileSync(path, "utf8");
         if (/^\s*import[^;]*from\s+["'][^"']*litert-(install|output)\.js["']/m.test(text)) offenders.push(path);
