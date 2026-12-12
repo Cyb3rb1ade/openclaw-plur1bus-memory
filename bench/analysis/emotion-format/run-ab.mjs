@@ -13,9 +13,9 @@
  * 0 — der kurze Prompt braucht deshalb keine Parser-Änderung.
  */
 import { readFileSync, appendFileSync, existsSync } from "node:fs";
-import { execSync } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-const RELEASE = process.env.PLUR1BUS_RELEASE || "/root/.openclaw/plur1bus-release";
+const RELEASE = process.env.PLUR1BUS_RELEASE || fileURLToPath(new URL("../../../", import.meta.url));
 const LIB = `${RELEASE}/lib`;
 const { buildEncodingPrompt, parseEncodingResponse } = await import(`${LIB}/encoding-llm.js`);
 const { EMOTION_DIMENSIONS } = await import(`${LIB}/emotion.js`);
@@ -27,11 +27,8 @@ const MODEL = process.env.AB_MODEL || "kimi-for-coding-highspeed";
 const MAX_TOKENS = Number(process.env.AB_MAX_TOKENS || 1500);
 const CONCURRENCY = 3;
 
-const KEY = execSync(
-  "grep -oh 'sk-[A-Za-z0-9_-]*HwGIw' /root/.openclaw/workspace/.kimi-coding-key-final.txt /root/.openclaw/workspace/.kimi-coding-key.txt 2>/dev/null | sort -u | head -1",
-  { encoding: "utf8" },
-).trim();
-if (!KEY) throw new Error("kein kimi-coding-Key gefunden");
+const KEY = (process.env.BENCH_KIMI_KEY || (process.env.BENCH_KIMI_KEY_FILE ? readFileSync(process.env.BENCH_KIMI_KEY_FILE, "utf8") : "")).trim();
+if (!KEY) throw new Error("BENCH_KIMI_KEY oder BENCH_KIMI_KEY_FILE fehlt");
 
 const SYSTEM_PROMPT = "Du bewertest Erinnerungen eines persönlichen Assistenten. Antworte ausschließlich mit JSON.";
 

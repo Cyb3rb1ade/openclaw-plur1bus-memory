@@ -116,6 +116,13 @@ Pool 40, 3 Wiederholungen:
 
 ## Messstand ab 7.21.1 (24./25.11.2026)
 
+> Die Zahlen in diesem Abschnitt (431 Fragen aus drei LOCOMO-Gesprächen,
+> DeepSeek als Antwortmodell und Jury, Daten auf 2026 verschoben) stammen aus
+> einer anderen Methode als der Gesamtlauf im Haupt-README (alle zehn
+> Gespräche, 1.540 Fragen, Codex-Modelle, 30 / 100). Sie sind nicht miteinander
+> vergleichbar. Alle Messungen mit Vergleichbarkeitshinweisen stehen in
+> [`docs/benchmarks.md`](../docs/benchmarks.md) (englisch).
+
 ### Recall-Cache
 
 `run.mjs` holt den Recall je Frage aus `results/recall-cache/`, wenn Store,
@@ -331,3 +338,76 @@ was 200 Plätze anderswo holen, holen hier fünfzehn.
 
 Die Stichproben dieser Analysen stehen **nicht** im Git: Sie enthalten echte
 Erinnerungen aus den Produktivstores.
+
+## Medienraum messen (7.27.0)
+
+`media-bench.mjs` misst den Medienraum (Bild und Audio) gegen einen
+ausdrücklich genannten Endpunkt. Es baut Anfragevektor, Suche und Fusion
+selbst nach (`lib/media-*.mjs`, kein Plugin-Code) und berührt keinen
+Recall-Pfad des Plugins. Nur `BENCH_*`-Schlüssel aus `.env.bench`, Stores nur
+unter `db-media/<name>/` (Wegwerf), nie ein Produktivagent.
+
+```bash
+node media-bench.mjs validate                     # Manifest prüfen, kein Netz
+node media-bench.mjs fetch                        # Trockenlauf: zeigt nur die Quellen
+node media-bench.mjs fetch --yes-download         # einmalig laden (Besitzer), Lizenz je Datei
+                                                    # sequenziell, Bilder als 960-px-Vorschau; bei Wikimedia-Drosselung (429) Abbruch, spaeter wiederholen (setzt fort)
+node media-bench.mjs fetch --yes-download --only noise   # nur das Rauschkorpus (noise/corpus.jsonl), deutsche Wikipedia
+                                                    # Wikimedia verlangt fuer Skripte eine Kontaktangabe im User-Agent. Die Vorgabe nennt das
+                                                    # oeffentliche Repository als Kontakt (plur1bus-media-bench-bot/1.0 (https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory; ...));
+                                                    # wer eigenen Kontakt angeben will: --user-agent "<Name/Version (Kontakt)>" (ueberschreibt
+                                                    # die Vorgabe fuer alle Netzaufrufe von fetch)
+node media-bench.mjs run --estimate --stages recall,text-impact,fused --reps 3 \
+  --rerank-model rerank-v5.0-fast --cohere-cap 2000000   # nur schätzen: kein Netz, keine Schlüssel
+node media-bench.mjs run --media-endpoint http://127.0.0.1:PORT --name erst \
+  --stages recall --variants telegram,downscale --ffmpeg /usr/bin/ffmpeg
+node media-bench.mjs run --media-endpoint ... --stages recall,text-impact,fused \
+  --rerank-model rerank-v5.0-fast --cohere-cap 300000   # Cohere und OpenAI über BENCH_*, Deckel Pflicht
+node media-bench.mjs run --media-endpoint ... --stages recall,latency --reps 3 \
+  --latency-idle-ms 5000,30000,120000             # Wiederholungen, Latenz warm/kalt
+```
+
+Kostenbuch, `--reps`, Gold-Sprache und die Latenzstufe: `docs/media-space.md`,
+Abschnitt Messwerkzeug.
+
+Das Manifest `data/media/manifest.json` enthält nur Metadaten (Quelle, Lizenz,
+Gold). Frei lizenziert sind FLEURS `de_de` (CC BY 4.0) und Commons-Dateien
+mit zugelassener Lizenz; Common Voice und VoxPopuli lehnt die Prüfung ab. Die
+Antwortformen von Hugging Face (Zeilen-Dienst) und Commons (MediaWiki-API)
+wurden am 11.12.2026 gegen die Live-Dienste aufgelöst (nur Metadaten); bei
+Abweichung bricht `fetch` mit einer klaren Meldung ab. Der FLEURS-Zeilen-Dienst liefert nur den
+Split `validation` (147 verschiedene Sätze); `test` kommt über die Sammlung
+`fleurs-de-test` (`source: "archive"`, Archiv 569 MB, sha256 gepinnt, 160 weitere
+Sätze, Summe 307; Details in `docs/media-space.md`). Commons-Sammlungen kennen
+`startPrefix`, `mimes`, `goldLanguage` und `excludeTitles`. Das Rauschkorpus
+(`noiseCorpus.path`, `count` 100 bis 20000, Vorgabe 3000) baut `fetch --yes-download --only noise`
+(ohne `--only` am Ende von `fetch`) aus der deutschen Wikipedia über den
+Zeilen-Dienst von Hugging Face (`wikimedia/wikipedia`, `20231101.de`; Lizenz laut
+Datensatzkarte CC-BY-SA-3.0 und GFDL, steht in jeder Zeile); `text-impact` legt die
+Absätze als zusätzliche Textgedächtnisse in den Text-Store, nie als Gold. Ohne
+Datei läuft die Stufe wie bisher und der Bericht vermerkt „ohne Rauschkorpus“.
+Gold-Anfragen
+aus Beschreibungen sind Ortstext, natürliche Chat-Fragen brauchen kuratierte
+`gold.queries`. Mediendateien liegen unter `data/media/` und sind ignoriert.
+
+Optional `curation` (Version 1): kuratierte deutsche Anfragen je aufgelöstem Bild
+(`items`: `queries` 1 bis 3, `properNames`, `check`), `exclude` (`persons`,
+`off-topic`, `broken`, `duplicate`) und `collections.<id>.autoGold` (`drop`
+oder `keep`). Die Kuratierung wirkt erst beim Lesen von `resolved.json`
+(`applyCuration`); `fetch` lädt ausgeschlossene Einträge nicht, `validate`
+meldet die Zeile „Kuratierung: …“. Einzelheiten: `docs/media-space.md`.
+
+Gemessen werden: Recall@1/5/10 und MRR (Text zu Bild/Audio/Video, Audio und
+Bild zu Text, je Gruppe, je Anfrage-Präfix), Kosinus-Verteilungen und
+Tor-Durchlauf (Grundlage für relatives Tor und `minScore`), Latenz p50/p95
+je Pfad, Anteil der Anfragen, bei denen der Arm innerhalb einer Frist fertig
+ist, Text-Recall mit und ohne Arm (Cohere-Fenster, `top_n` um die Zahl der
+Mediendokumente erhöht), zusätzliche Cohere-Tokens aus
+`meta.billed_units.input_tokens`, WER der Transkripte und falsche
+Eigennamen der Bildbeschreibung (`--chat-endpoint`), Video als Einzelbilder.
+Anfragen ohne kuratierte Gold-Anfrage entstehen deterministisch aus
+Stichwörtern des Transkripts (im Ergebnis als `keywords` gekennzeichnet).
+
+Das Ergebnis des Laufs `mac-1212` (mit bekanntem Korpusfehler bei den Bildern)
+steht aggregiert in `results/media-mac-1212/`, die Auswertung in
+[`docs/benchmarks.md`](../docs/benchmarks.md).

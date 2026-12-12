@@ -1,0 +1,1 @@
+Run mac-1212 aggregate results. See docs/benchmarks.md, section "Media space measurement", for method. The image corpus mixes 960 px previews and full-resolution originals from Wikimedia Commons; every image is scaled to a maximum edge of 1024 px before embedding. `media-mac-1212.json` holds per-run aggregates only; per-query data is not published.

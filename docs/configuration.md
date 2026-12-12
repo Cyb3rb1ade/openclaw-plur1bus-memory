@@ -1015,6 +1015,34 @@ Platzbedarf. Eine Abweichung erzeugt nur die Empfehlung fuer
 und `ready_to_switch` bleiben zwei getrennte explizite Bestaetigungen. Bei
 Fehler, Abbruch oder zu wenig Platz bleibt die aktive Generation unveraendert.
 
+### Gemeinsame Inferenz-Instanz (`localInference`, 7.27.0)
+
+Optionaler Block ohne Wirkung, solange er fehlt (Schema `additionalProperties: false`, wird beim Start gelesen).
+`uses.decision` und `uses.embeddingTarget` (`off`, `auto`, `gpu`, `local`, Standard `off`), `uses.mediaEmbedding`
+(nur `off`), `endpoints` (höchstens 8: `id`, `baseUrl`, `backend`, `priority`, `model`, `apiKeyEnv` oder
+`apiKeyRef`, `timeoutMs`, `maxConcurrent`, `embedding`, `acknowledgeDataEgress`), `embeddingProfiles` (höchstens
+4, mit eigenem `artifactSha256`), `local` (`threads`, `slots.chat`, `slots.embedding` mit `run`), `decision.wire`
+(`systemone` oder `chat`, experimentell) und `probe`. Geändert wird per CLI `openclaw plur1bus instance …` oder in
+der Dashboard-Karte "Lokale Instanz" (nur `operator.admin`), nie per Chat. Einzelheiten: `docs/local-inference.md`,
+Sicherheit: `docs/security-local-inference.md`.
+
+### Medienraum (`mediaSpace`, 7.27.0)
+
+Optionaler Block ohne Wirkung, solange er fehlt. Bilder und Sprachnachrichten aus Chats werden in einem eigenen Store je Agent als Vektoren abgelegt. Alle Schlüssel, Betriebsgrenzen und die Reihenfolge der Inbetriebnahme: `docs/media-space.md`. Geändert wird per `openclaw plur1bus media …` (nur `operator.admin`), nie per Chat.
+
+### Re-Embedding (7.27.0)
+
+Wechsel und Neu-Einbetten laufen ueber `plur1bus-reembedding` und die
+Dashboard-Karte "Embedding"; es gibt keine neue Config-Option, und ohne
+Aufruf aendert sich nichts gegenueber 7.26.1. Beim Umschalten ersetzt PLUR1BUS
+nur die Vektorraum-Schluessel des `embedding`-Blocks (`provider`, `model`,
+`baseUrl`, `dimensions`, Schluesselreferenzen, `revision`, `normalization`,
+`dtype`, `prefixScheme`, `instruction`, `local.model`/`revision`/Praefixe/
+`dtype`/`maxTokens`); `requestTimeoutMs`, `encodingFormat`, `cleanText`,
+`routes`, `fallback`, `rrfK`, `local.cacheDir` und `local.maxBatchSize` bleiben.
+Neo-Vektoren, Link-Index und Semantic Lens gehoeren zum Ablauf. Einzelheiten,
+CLI, Kosten und Rueckweg: `docs/reembedding.md`.
+
 ---
 
 ## HTTP-Reranker, `apiKeyRef` und Host-Egress (Vertrag 1.15.0)
@@ -1228,8 +1256,11 @@ Workshop.
 
 | Schlüssel | Typ | Default | Wirkung |
 | --- | --- | --- | --- |
-| `skillMiner.autoApply` | `"host" \| "on" \| "off"` | `"host"` | `host` folgt `plugins.entries["skill-workshop"].config.autonomous.mode` des Hosts (Fallback `skills.workshop.autonomous.mode`; ungesetzt/unbekannt → fail-closed `propose`; nur explizites `auto` wendet zulässige Direktchat-Evidenz automatisch an). `on` wendet zulässige Direktchat-Evidenz an, `off` wartet immer auf Freigabe. |
+| `skillMiner.autoApply` | `"host" \| "on" \| "off"` | `"host"` | `host` folgt `plugins.entries["skill-workshop"].config.autonomous.mode` des Hosts (Fallback `skills.workshop.autonomous.mode`; ungesetzt/unbekannt → fail-closed `propose`; nur explizites `auto` wendet zulässige Direktchat-Evidenz automatisch an). Anzeige und Auto-Apply sind getrennt: Das Dashboard zeigt den wirksamen Modus des Hosts (ohne Eintrag `auto`, ohne Legacy-Schlüssel, ohne lesbare Config `unknown`), Auto-Apply bleibt davon unberührt fail-closed (`hostSkillWorkshopEffectiveMode` für die Anzeige, `hostSkillWorkshopMode` nur für Auto-Apply; Details in `docs/skill-workshop-sync.md`). `on` wendet zulässige Direktchat-Evidenz an, `off` wartet immer auf Freigabe. |
 | `skillMiner.autoApplyEvidence` | `"reviewed" \| "direct-repeated"` | `"reviewed"` | Evidenzstufe für unbeaufsichtigtes Auto-Apply. `reviewed` (Default, fail-closed) verlangt `corroborated`/`trusted`-Direktchat-Belege. `direct-repeated` (explizites Opt-in) erlaubt zusätzlich mindestens zwei unabhängige, widerspruchsfreie, unbefleckte 1:1-DM-Nutzerbelege (`observed`); Gruppen-, Kanal-, Nicht-DM-, Nicht-Nutzer-, Alt- oder Injection-Belege bleiben immer gesperrt. |
+| `skillMiner.autoApplyMinConfidence` | `number \| null` (0 bis 1) | aus (`null`) | Option. Auto-Apply wendet nur an, wenn die Konfidenz des Vorschlags mindestens so hoch ist, zusätzlich zur Belegregel (UND). Fehlende Konfidenz gilt als unter der Schwelle; ungültige Werte schalten sie aus. Eine Freigabe durch einen Menschen ignoriert sie. Geschützte Einstellung. |
+| `skillMiner.hostSync.enabled` | boolean | `false` | Option. Liest Änderungsfeed und Liste des OpenClaw Skill Workshops, zeigt Host-Zustand, Ereignisse und fremde Entwürfe im Dashboard und in Telegram und schaltet „Wiederherstellen und freigeben“ sowie Übernehmen/Verwerfen fremder Entwürfe frei (nur Admin). Ohne den Schalter keine zusätzlichen Host-Aufrufe. Siehe `docs/skill-workshop-sync.md`. Der Schema-Default bleibt `false`; „PLUR1BUS führt“ (Modus `propose` plus dieser Schalter) wird nur auf eine Nutzeraktion gesetzt (Installer, `/plur1bus setup skills`, Dashboard-Knopf), siehe Abschnitt „Default: PLUR1BUS leads“ dort. |
+| `skillMiner.hostSync.minRefreshSeconds` | number (30 bis 3600) | `300` | Mindestabstand zwischen zwei Host-Runden des Abgleichs. Es gibt keinen eigenen Timer. |
 
 Angewandt wird über denselben Weg wie eine manuelle Freigabe: Workshop-Entwurf
 prüfen, hash-gebunden anwenden, Belegerinnerungen auf `corroborated` heben.
@@ -1973,9 +2004,22 @@ Originalstelle. Überschrift und Zitat teilen sich im Prompt 400 Zeichen. Auch
 `full_text: true` geben beide Werkzeuge den vollständigen gefundenen Abschnitt aus.
 
 `schicht15.maxPromotionsPerRun` begrenzt die Übernahmen in die KNOWLEDGE.md je
-24-Stunden-Fenster (0 = unbegrenzt). Bis 7.12.2 wurde die lebenslange Zahl
+24-Stunden-Fenster (0 = unbegrenzt). Der Stempel einer Übernahme ist der
+Laufbeginn, und das Standardfenster hat 90 Minuten Toleranz: ein Lauf, der einen
+Tag später (auch 23 Stunden bei Sommerzeit) startet, zählt die Übernahmen des
+Vortags nicht mit, ein zweiter Lauf am selben Tag schon. Bis 7.12.2 wurde die lebenslange Zahl
 verglichen, was einen Workspace nach dem Erreichen des Limits dauerhaft
 blockierte.
+
+`knowledge_update` schreibt nur ein vollständiges Ergebnis. Es verwirft die
+Antwort („result discarded“, Datei und Warteschlange bleiben unverändert), wenn
+der Host „length“ meldet, die Ausgabe am Token-Limit endet, die letzte Zeile ein
+Bruchstück ist oder die Antwort deutlich kürzer als der Bestand ist (unter 60 %,
+ohne Host-Angaben unter 85 %). Eine Erinnerung zählt erst als übernommen, wenn
+ihre markanten Wörter im neuen Text stehen. Das Ausgabebudget wächst mit dem
+Bestand bis 16 000 Token (rund 25 000 Zeichen Bestand); darüber wird zuerst
+verdichtet und erst dann eingearbeitet. Scheitert die Verdichtung, steht im Log
+„Operator-Eingriff noetig“.
 
 ---
 

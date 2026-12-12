@@ -18,7 +18,10 @@ import * as lancedb from "@lancedb/lancedb";
 import { makeTempDir } from "./helpers/temp-dir.js";
 import {
   MAX_SNAPSHOTS,
+  MEDIA_SNAPSHOT_NAMES,
   SNAPSHOT_SCHEMA,
+  findSnapshotsHoldingMedia,
+  mediaSnapshotExclusions,
   SnapshotError,
   compareStoreWithSnapshot,
   createSnapshot,
@@ -532,5 +535,62 @@ describe("store snapshot: a custom snapshotsDir (ruling F18)", () => {
     await assert.rejects(createSnapshot({ stateDir, baseDbPath: inside, snapshotsDir }), (e) => e instanceof SnapshotError && e.reason === "unsafe-path");
     await assert.rejects(restoreSnapshot({ stateDir, baseDbPath: inside, snapshotsDir, id: b.id }), (e) => e.reason === "unsafe-path");
     await assert.rejects(createSnapshot({ stateDir, baseDbPath, snapshotsDir: join(baseDbPath, "snaps") }), (e) => e.reason === "unsafe-path");
+  });
+});
+
+describe("store snapshot: the media space names (7.27.0, B1-13a)", () => {
+  const plant = (baseDbPath, parts, text = "x") => {
+    const dir = join(baseDbPath, ...parts.slice(0, -1));
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(baseDbPath, ...parts), text);
+  };
+
+  it("MEDIA_SNAPSHOT_NAMES keeps _media at index 0 and lists _media-reembedding third", () => {
+    assert.deepEqual([...MEDIA_SNAPSHOT_NAMES], ["_media", ".media-queue", "_media-reembedding"]);
+  });
+
+  it("findSnapshotsHoldingMedia finds a table of a generation (and only for that agent)", async () => {
+    const { stateDir, baseDbPath } = await makeState();
+    plant(baseDbPath, ["_media-reembedding", "media-space", "generations", "generation-media-a", "bernd", "memories.lance", "data", "f.lance"]);
+    const snap = await createSnapshot({ stateDir, baseDbPath });
+    const holders = await findSnapshotsHoldingMedia({ stateDir, agentId: "bernd" });
+    assert.equal(holders.length, 1);
+    assert.equal(holders[0].id, snap.id);
+    assert.deepEqual(holders[0].holds, ["table"]);
+    assert.deepEqual(await findSnapshotsHoldingMedia({ stateDir, agentId: "heisenberg" }), []);
+  });
+
+  it("an excluded media snapshot leaves the generations out too, and the finder then lists nothing", async () => {
+    const { stateDir, baseDbPath } = await makeState();
+    plant(baseDbPath, ["_media-reembedding", "media-space", "generations", "generation-media-a", "bernd", "memories.lance", "data", "f.lance"]);
+    const snap = await createSnapshot({ stateDir, baseDbPath, excludeStoreNames: [...MEDIA_SNAPSHOT_NAMES] });
+    const manifest = JSON.parse(readFileSync(join(snap.dir, "snapshot.json"), "utf8"));
+    assert.equal(manifest.files.some((f) => f.path.includes("_media-reembedding")), false);
+    assert.deepEqual(await findSnapshotsHoldingMedia({ stateDir, agentId: "bernd" }), []);
+  });
+
+  it("mediaSnapshotExclusions: only an enabled space with storage.snapshot false leaves the media space out", () => {
+    assert.deepEqual(mediaSnapshotExclusions(undefined), []);
+    assert.deepEqual(mediaSnapshotExclusions({}), []);
+    assert.deepEqual(mediaSnapshotExclusions({ mediaSpace: { enabled: true } }), []);
+    assert.deepEqual(mediaSnapshotExclusions({ mediaSpace: { enabled: false, storage: { snapshot: false } } }), []);
+    assert.deepEqual(mediaSnapshotExclusions({ mediaSpace: { enabled: true, storage: { snapshot: true } } }), []);
+    assert.deepEqual(mediaSnapshotExclusions({ mediaSpace: { enabled: true, storage: { snapshot: false } } }), [...MEDIA_SNAPSHOT_NAMES]);
+  });
+
+  it("the CLI create reads storage.snapshot: false from openclaw.json and leaves the media space out; without it the space stays in", async () => {
+    const { stateDir, baseDbPath } = await makeState();
+    plant(baseDbPath, ["_media", "bernd", "memories.lance", "data", "f.lance"]);
+    const cli = (...args) => spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8", timeout: CLI_TIMEOUT_MS, killSignal: "SIGKILL" });
+    const manifestOf = (out) => JSON.parse(readFileSync(join(JSON.parse(out).result.dir, "snapshot.json"), "utf8"));
+    const plain = cli("create", "--state-dir", stateDir, "--base-db-path", baseDbPath, "--label", "plain", "--json");
+    assert.equal(plain.status, 0, plain.stderr);
+    assert.equal("excluded" in manifestOf(plain.stdout), false);
+    writeFileSync(join(stateDir, "openclaw.json"), JSON.stringify({ plugins: { entries: { "memory-lancedb-namespaced": { config: { mediaSpace: { enabled: true, storage: { snapshot: false } } } } } } }));
+    const left = cli("create", "--state-dir", stateDir, "--base-db-path", baseDbPath, "--label", "left", "--json");
+    assert.equal(left.status, 0, left.stderr);
+    const manifest = manifestOf(left.stdout);
+    assert.deepEqual(manifest.excluded, [...MEDIA_SNAPSHOT_NAMES]);
+    assert.equal(manifest.files.some((f) => f.path.startsWith("store/_media/")), false);
   });
 });

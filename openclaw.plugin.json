@@ -2,7 +2,7 @@
   "id": "memory-lancedb-namespaced",
   "name": "PLUR1BUS Memory: Make your agent yours",
   "description": "PLUR1BUS neo-arch cognitive memory augment with per-agent LanceDB memory, OpenClaw-native turn journal, provenance, curation, recall, emotion-aware retrieval, ACL-scoped access, temporal reasoning, and meta-cognition.",
-  "version": "7.26.2",
+  "version": "7.27.0",
   "kind": "memory",
   "controlUi": {
     "entry": "dist/control-ui/jev-key/index.js"
@@ -214,6 +214,16 @@
       "label": "Skill Miner",
       "help": "Mine skills from memory evidence into the OpenClaw Skill Workshop; defaults fail-closed to pending review unless self-learning is explicitly enabled and evidence is reviewed direct-chat input."
     },
+    "skillMiner.hostSync.enabled": {
+      "label": "Skill Workshop sync",
+      "advanced": true,
+      "help": "Read the OpenClaw Skill Workshop change feed and list to show curator, review, agent and user changes and foreign drafts in the dashboard and Telegram. Default off: no additional Workshop calls."
+    },
+    "skillMiner.autoApplyMinConfidence": {
+      "label": "Auto-apply confidence floor",
+      "advanced": true,
+      "help": "Optional 0 to 1. Unattended auto-apply additionally needs at least this model confidence; the evidence rule still applies. Empty = off."
+    },
     "featureCronSetup.auto": {
       "label": "Automatic Feature Cron Setup",
       "advanced": true,
@@ -305,8 +315,23 @@
             "enum": [
               "openai",
               "openai-compatible",
-              "local-transformers"
-            ]
+              "local-transformers",
+              "local-inference"
+            ],
+            "description": "local-inference (7.27.0) takes vectors from the shared inference instance (localInference) and needs embedding.instance.profile and localInference.uses.embeddingTarget other than off."
+          },
+          "instance": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "profile"
+            ],
+            "description": "Used with provider local-inference: the embedding profile (localInference.embeddingProfiles) whose vector space this store uses. dimensions comes from the profile; no URL is stored here.",
+            "properties": {
+              "profile": {
+                "type": "string"
+              }
+            }
           },
           "model": {
             "type": "string"
@@ -451,7 +476,11 @@
                   ],
                   "properties": {
                     "provider": {
-                      "type": "string"
+                      "type": "string",
+                      "not": {
+                        "const": "local-inference"
+                      },
+                      "description": "local-inference (the shared inference instance) is not allowed in a route; select it with embedding.provider and embedding.instance.profile."
                     },
                     "model": {
                       "type": "string"
@@ -996,6 +1025,946 @@
           }
         },
         "description": "Decision model used by all decision features. Without provider the legacy reminders.decider and reminders.jev.* settings stay in force."
+      },
+      "localInference": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "7.27.0: shared inference instance. One place that serves decision (System One or chat), the re-embedding target and later media from your own endpoints (a GPU host in the tailnet, a managed local llama-server). Everything is off by default: without this block nothing is started, probed or sent. Endpoints, profiles, purpose switches, installation and start/stop are set only by an operator.admin action (CLI `openclaw plur1bus instance ...` or the dashboard), never from chat. Every endpoint needs a data-egress acknowledgement bound to its host hash, also inside a tailnet.",
+        "properties": {
+          "uses": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Which purposes the instance may serve. off (default) never; auto tries external endpoints first, then the local slots; gpu external endpoints only; local the managed local slots only.",
+            "properties": {
+              "decision": {
+                "type": "string",
+                "enum": [
+                  "off",
+                  "auto",
+                  "gpu",
+                  "local"
+                ],
+                "default": "off"
+              },
+              "embeddingTarget": {
+                "type": "string",
+                "enum": [
+                  "off",
+                  "auto",
+                  "gpu",
+                  "local"
+                ],
+                "default": "off",
+                "description": "Must not be off while embedding.provider is local-inference."
+              },
+              "mediaEmbedding": {
+                "type": "string",
+                "enum": [
+                  "off",
+                  "auto",
+                  "gpu",
+                  "local"
+                ],
+                "default": "off",
+                "description": "Media space: image and audio embeddings on your own endpoints (endpoints[].mediaEmbedding) or the managed media slot. off (default) never. Set only by an operator.admin action; needs the media egress acknowledgement of an external host."
+              },
+              "imageDescription": {
+                "type": "string",
+                "enum": [
+                  "off",
+                  "auto",
+                  "gpu",
+                  "local"
+                ],
+                "description": "Media space: image descriptions by a vision model (endpoints[].description or the managed vision slot). off (default) never. Descriptions are stored as machine-generated text. Needs the description egress acknowledgement of an external host. Default: \"off\"."
+              }
+            }
+          },
+          "endpoints": {
+            "type": "array",
+            "maxItems": 8,
+            "description": "External OpenAI-compatible endpoints. Order is the tie-break; a smaller priority is tried first.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "baseUrl"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9-]{0,31}$",
+                  "description": "\"local\" is reserved for the managed slots."
+                },
+                "label": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "baseUrl": {
+                  "type": "string",
+                  "minLength": 1,
+                  "pattern": "^https?://",
+                  "description": "https is required. http is accepted only for loopback, private (RFC 1918) and Tailscale addresses (100.64.0.0/10, *.ts.net) and *.local. No credentials in the URL, no redirects; link-local and metadata addresses are always refused. A trailing /v1 is removed."
+                },
+                "backend": {
+                  "type": "string",
+                  "enum": [
+                    "llama-server",
+                    "litert-lm",
+                    "other"
+                  ],
+                  "default": "other",
+                  "description": "Selects the probe adapter. litert-lm binds to 0.0.0.0 by default and brings no authentication: bind it to the tailnet or put a proxy in front."
+                },
+                "enabled": {
+                  "type": "boolean",
+                  "default": true
+                },
+                "priority": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 1000,
+                  "default": 100
+                },
+                "model": {
+                  "type": "string",
+                  "description": "Model name the server expects for chat and System One."
+                },
+                "apiKeyEnv": {
+                  "type": "string",
+                  "description": "Name of the environment variable that holds the key. Provider keys of other addresses (TYPESAFE_API_KEY, OPENAI_API_KEY, COHERE_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, GOOGLE_API_KEY) are refused."
+                },
+                "apiKeyRef": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$",
+                  "description": "Name of the key in the host's secret store (HostServices.secrets). Preferred over apiKeyEnv; excludes it."
+                },
+                "timeoutMs": {
+                  "type": "integer",
+                  "minimum": 100,
+                  "maximum": 120000,
+                  "default": 30000
+                },
+                "maxConcurrent": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 16,
+                  "default": 2
+                },
+                "embedding": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "profile",
+                    "modelSha256"
+                  ],
+                  "description": "Declares that this endpoint serves the embedding profile. modelSha256 must equal the profile's artifactSha256: it is the only source of the hash for a foreign server.",
+                  "properties": {
+                    "profile": {
+                      "type": "string"
+                    },
+                    "model": {
+                      "type": "string",
+                      "description": "Model name the server expects for embeddings. Default: the profile's model."
+                    },
+                    "modelSha256": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$"
+                    }
+                  }
+                },
+                "acknowledgeDataEgress": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "Confirms that memory texts may be sent to this endpoint. Valid only together with acknowledgedHostHash; every endpoint needs it, also in private networks."
+                },
+                "acknowledgedHostHash": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$",
+                  "description": "SHA-256 of the lower-case host (with port) the acknowledgement applies to. A different host needs a new acknowledgement."
+                },
+                "mediaEmbedding": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "Declares that this endpoint serves the media embedding of a profile that has a media block. Needs its own media egress acknowledgement (a text acknowledgement never counts); that acknowledgement also covers the request texts the media arm sends to this host.",
+                  "required": [
+                    "profile"
+                  ],
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean",
+                      "description": "Default: true."
+                    },
+                    "profile": {
+                      "type": "string",
+                      "description": "Embedding profile with a media block."
+                    },
+                    "model": {
+                      "type": "string",
+                      "description": "Model name the server expects for media embeddings. Default: the profile's model."
+                    },
+                    "modalities": {
+                      "type": "array",
+                      "maxItems": 2,
+                      "uniqueItems": true,
+                      "items": {
+                        "type": "string",
+                        "enum": [
+                          "image",
+                          "audio"
+                        ]
+                      },
+                      "description": "Subset of the profile's media modalities. Default: all of them."
+                    },
+                    "acknowledgeMediaEgress": {
+                      "type": "boolean",
+                      "description": "Confirms that media bytes and the query texts of the media arm may be sent to this endpoint. Valid only together with acknowledgedMediaHostHash. Default: false."
+                    },
+                    "acknowledgedMediaHostHash": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$",
+                      "description": "SHA-256 of the lower-case host (with port) the media acknowledgement applies to."
+                    }
+                  }
+                },
+                "description": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "Declares that this endpoint may describe images. Needs its own description egress acknowledgement per host.",
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean",
+                      "description": "Default: true."
+                    },
+                    "model": {
+                      "type": "string",
+                      "description": "Model name the server expects for image descriptions."
+                    },
+                    "acknowledgeDescriptionEgress": {
+                      "type": "boolean",
+                      "description": "Confirms that images may be sent to this endpoint for a description. Valid only together with acknowledgedDescriptionHostHash. Default: false."
+                    },
+                    "acknowledgedDescriptionHostHash": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$",
+                      "description": "SHA-256 of the lower-case host (with port) the description acknowledgement applies to."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "embeddingProfiles": {
+            "type": "array",
+            "maxItems": 4,
+            "description": "Embedding profiles defined by the operator. A profile fixes the vector space: model, backend, dimension, pooling, normalisation, prefixes, token cap and the SHA-256 of the model file. The fingerprint never contains a URL or a port.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "model",
+                "dimensions",
+                "artifactSha256"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9._-]{0,47}$"
+                },
+                "model": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "backend": {
+                  "type": "string",
+                  "enum": [
+                    "llama-server",
+                    "litert-lm",
+                    "other"
+                  ],
+                  "default": "llama-server"
+                },
+                "revision": {
+                  "type": "string",
+                  "description": "Immutable revision label. Default: the profile id."
+                },
+                "dimensions": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 16384
+                },
+                "dtype": {
+                  "type": "string",
+                  "default": "float32"
+                },
+                "pooling": {
+                  "type": "string",
+                  "enum": [
+                    "mean",
+                    "cls",
+                    "last",
+                    "none",
+                    "rank"
+                  ],
+                  "default": "mean"
+                },
+                "normalization": {
+                  "type": "string",
+                  "enum": [
+                    "l2",
+                    "none"
+                  ],
+                  "default": "l2"
+                },
+                "queryPrefix": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "passagePrefix": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "tokenCap": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1048576
+                },
+                "artifactSha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                },
+                "mrl": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "The server may return more dimensions than the profile; the vector is cut and renormalised."
+                },
+                "canary": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "Reference check against a vector produced with the pinned model (scripts/localInferenceCanary.mjs).",
+                  "properties": {
+                    "minCosine": {
+                      "type": "number",
+                      "exclusiveMinimum": 0,
+                      "maximum": 1,
+                      "default": 0.98
+                    },
+                    "vector": {
+                      "type": "array",
+                      "maxItems": 16384,
+                      "items": {
+                        "type": "number"
+                      },
+                      "description": "Reference vector; exactly `dimensions` values."
+                    }
+                  }
+                },
+                "media": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "modalities"
+                  ],
+                  "description": "Marks a media profile: the modalities its vector space covers and the fixed preprocessing that produced the vectors.",
+                  "properties": {
+                    "modalities": {
+                      "type": "array",
+                      "minItems": 1,
+                      "maxItems": 2,
+                      "uniqueItems": true,
+                      "items": {
+                        "type": "string",
+                        "enum": [
+                          "image",
+                          "audio"
+                        ]
+                      }
+                    },
+                    "preprocessing": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "imageMaxEdgePx": {
+                          "type": "integer",
+                          "minimum": 64,
+                          "maximum": 8192
+                        },
+                        "imageFormat": {
+                          "type": "string",
+                          "enum": [
+                            "jpeg",
+                            "png"
+                          ]
+                        },
+                        "audioFormat": {
+                          "type": "string",
+                          "enum": [
+                            "wav"
+                          ]
+                        },
+                        "audioSampleRate": {
+                          "type": "integer",
+                          "minimum": 8000,
+                          "maximum": 96000
+                        },
+                        "audioChannels": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 2
+                        }
+                      }
+                    },
+                    "canary": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "description": "Per-modality reference check of the media vector space (7.27.0). Without a passed canary the media space does not move from one endpoint to another.",
+                      "properties": {
+                        "image": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {
+                            "vector": {
+                              "type": "array",
+                              "maxItems": 16384,
+                              "items": {
+                                "type": "number"
+                              },
+                              "description": "Reference vector of the fixed image probe constant; exactly `dimensions` values. Stored by the administrator's setup action."
+                            },
+                            "minCosine": {
+                              "type": "number",
+                              "exclusiveMinimum": 0,
+                              "maximum": 1,
+                              "description": "Tolerance of the image canary. Empty until measured: with no tolerance the canary cannot pass, so the media space never moves to another endpoint."
+                            }
+                          }
+                        },
+                        "audio": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {
+                            "vector": {
+                              "type": "array",
+                              "maxItems": 16384,
+                              "items": {
+                                "type": "number"
+                              },
+                              "description": "Reference vector of the fixed audio probe constant; exactly `dimensions` values. Stored by the administrator's setup action."
+                            },
+                            "minCosine": {
+                              "type": "number",
+                              "exclusiveMinimum": 0,
+                              "maximum": 1,
+                              "description": "Tolerance of the audio canary. Empty until measured: with no tolerance the canary cannot pass, so the media space never moves to another endpoint."
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "local": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Managed local fallback: one llama-server per slot, bound to 127.0.0.1. A slot starts only with run true.",
+            "properties": {
+              "backend": {
+                "type": "string",
+                "enum": [
+                  "llama-server",
+                  "litert-lm"
+                ],
+                "default": "llama-server",
+                "description": "Default backend label of the block. The media slot always runs litert-lm, the other slots llama-server."
+              },
+              "threads": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1024,
+                "description": "Threads per slot. Default: chat min(4, cores - 2), embedding 2."
+              },
+              "slots": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "chat": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "model": {
+                        "type": "string",
+                        "default": "d1-2b",
+                        "description": "Model id of the catalogue."
+                      },
+                      "run": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Desired state: the gateway starts the slot only when this is true."
+                      }
+                    }
+                  },
+                  "embedding": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "profile": {
+                        "type": "string"
+                      },
+                      "run": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Desired state; needs a profile."
+                      }
+                    }
+                  },
+                  "media": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Managed LiteRT-LM server for media embeddings (bound to 127.0.0.1, own Python environment, installed only by an administrator).",
+                    "properties": {
+                      "model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "Model id of the catalogue."
+                      },
+                      "run": {
+                        "type": "boolean",
+                        "description": "Desired state; needs a model. Default: false."
+                      }
+                    }
+                  },
+                  "vision": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Managed llama-server with an image projector for image descriptions (bound to 127.0.0.1).",
+                    "properties": {
+                      "model": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "Model id of the catalogue."
+                      },
+                      "mmproj": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "Id of the image projector (mmproj) file."
+                      },
+                      "run": {
+                        "type": "boolean",
+                        "description": "Desired state; needs a model. Default: false."
+                      }
+                    }
+                  }
+                }
+              },
+              "litert": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Settings of the managed LiteRT-LM environment. Nothing is installed or started without an administrator action.",
+                "properties": {
+                  "python": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 1024,
+                    "description": "Absolute path of a CPython 3.12. Empty: the installer searches for python3.12."
+                  },
+                  "wheelDir": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 1024,
+                    "description": "Absolute path of a directory with the hash-locked wheels (no network). Empty: an administrator-confirmed download."
+                  },
+                  "cpuList": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 64,
+                    "description": "Optional CPU list for taskset, for example 8-11. Not required: OMP_NUM_THREADS limits the threads, a list only gains speed."
+                  }
+                }
+              }
+            }
+          },
+          "decision": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "wire": {
+                "type": "string",
+                "enum": [
+                  "systemone",
+                  "chat"
+                ],
+                "default": "systemone",
+                "description": "systemone sends POST /v1/systemone (the endpoint needs the capability). chat is experimental and unmeasured: JSON answers over /v1/chat/completions; switch it on only after a measurement, with the recall filter on shadow first."
+              }
+            }
+          },
+          "probe": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Timing of the background probes (only while a purpose is on).",
+            "properties": {
+              "intervalMs": {
+                "type": "integer",
+                "minimum": 1000,
+                "maximum": 3600000,
+                "default": 30000
+              },
+              "timeoutMs": {
+                "type": "integer",
+                "minimum": 100,
+                "maximum": 60000,
+                "default": 2000
+              },
+              "unhealthyAfter": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100,
+                "default": 3
+              },
+              "backoffMs": {
+                "type": "integer",
+                "minimum": 100,
+                "maximum": 3600000,
+                "default": 5000
+              },
+              "maxBackoffMs": {
+                "type": "integer",
+                "minimum": 100,
+                "maximum": 86400000,
+                "default": 300000
+              },
+              "returnAfter": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100,
+                "default": 2
+              },
+              "deepTtlMs": {
+                "type": "integer",
+                "minimum": 1000,
+                "maximum": 86400000,
+                "default": 600000
+              }
+            }
+          }
+        }
+      },
+      "mediaSpace": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "7.27.0 media space (opt-in, off by default): image and audio memories in their own vector space per agent, found by an extra recall arm. Without this block (or with enabled false) nothing is loaded, stored, probed or sent. Switching it on, installing, downloading, starting and the egress acknowledgements are administrator actions (CLI or dashboard with operator.admin), never chat. capture.mode on needs sinceMs and the operating limits (maxFileBytes, maxBlobBytes, maxStoreBytes, maxAudioSeconds with audio, maxImagePixels with images, describe.maxPerHour with describe.enabled); recall.mode on needs the measured thresholds (maxSlots, relativeGate, minScore per modality).",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Main switch. Off: no code path, the module is not loaded. Default: false."
+          },
+          "modalities": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Which media kinds are taken. Video is never taken.",
+            "properties": {
+              "image": {
+                "type": "boolean",
+                "description": "Default: false."
+              },
+              "audio": {
+                "type": "boolean",
+                "description": "Default: false."
+              }
+            }
+          },
+          "capture": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "off",
+                  "shadow",
+                  "on"
+                ],
+                "description": "off, shadow (counts only: nothing stored, no job, no file) or on (stores). on needs the operating limits. Default: \"off\"."
+              },
+              "sinceMs": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0,
+                "description": "Only media of messages from this time on (Unix ms). The administrator action that enables the media space stamps the time of activation here. Required for capture.mode on: a config without it is refused, so a session backlog is never taken. Default: none."
+              },
+              "chatKinds": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Direct chats are on with enabled; groups are an own administrator switch; channels and unknown chats are never taken.",
+                "properties": {
+                  "direct": {
+                    "type": "boolean",
+                    "description": "Default: true."
+                  },
+                  "group": {
+                    "type": "boolean",
+                    "description": "Default: false."
+                  }
+                }
+              },
+              "maxFileBytes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 1073741824,
+                "description": "Operating limit per file. Required for capture.mode on. Default: none."
+              },
+              "maxAudioSeconds": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 86400,
+                "description": "Operating limit per audio file. Required for capture.mode on with audio. Default: none."
+              },
+              "maxImagePixels": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 1000000000,
+                "description": "Operating limit in pixels (width x height). Required for capture.mode on with images. Default: none."
+              },
+              "queueCap": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100000,
+                "description": "Maximum open capture jobs per agent. Default: 200."
+              },
+              "maxAttempts": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 20,
+                "description": "Maximum attempts per job. Empty: 3. Default: none."
+              }
+            }
+          },
+          "blob": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "imageMaxEdgePx": {
+                "type": "integer",
+                "minimum": 64,
+                "maximum": 8192,
+                "description": "Longest edge of the stored image copy; reduced only with the ffmpeg switch. Default: 1024."
+              },
+              "maxBlobBytes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 1073741824,
+                "description": "Size limit of the stored copy; above it only a reference is kept. Required for capture.mode on. Default: none."
+              },
+              "maxStoreBytes": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 1099511627776,
+                "description": "Total limit of the media store per agent; reached: new media are rejected. Required for capture.mode on. Default: none."
+              }
+            }
+          },
+          "transcode": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "System ffmpeg for audio and image preparation, only behind this administrator switch. Detected, never downloaded.",
+            "properties": {
+              "ffmpeg": {
+                "type": "boolean",
+                "description": "Default: false."
+              },
+              "ffmpegPath": {
+                "type": "string",
+                "maxLength": 1024,
+                "description": "Absolute path of an ffmpeg binary. Empty: search the system path. Default: \"\"."
+              }
+            }
+          },
+          "describe": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Image descriptions (machine-generated text, stored marked as such).",
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "description": "Default: false."
+              },
+              "maxPerHour": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 100000,
+                "description": "Load limit. Required once enabled is true. Default: none."
+              }
+            }
+          },
+          "recall": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Recall arm. Works only in the automatic prompt recall.",
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "off",
+                  "shadow",
+                  "on"
+                ],
+                "description": "off, shadow (logs, adds nothing) or on. on needs the measured thresholds. Default: \"off\"."
+              },
+              "maxRerankDocs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4,
+                "description": "Media documents with text in the rerank window. Never above 4, never 0 with mode on. Default: 4."
+              },
+              "rerankDocChars": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 1400,
+                "description": "Characters per media document; in effect never above reranker.maxDocChars. Default: 300."
+              },
+              "maxSlots": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 20,
+                "description": "Extra places for media hits without text. Measured threshold; required for mode on. Default: none."
+              },
+              "relativeGate": {
+                "type": [
+                  "number",
+                  "null"
+                ],
+                "exclusiveMinimum": 0,
+                "maximum": 1,
+                "description": "Relative gate. Measured threshold; required for mode on. Default: none."
+              },
+              "minScore": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Minimum score per modality (not recallMinScore). Measured threshold; required for mode on for every enabled modality.",
+                "properties": {
+                  "image": {
+                    "type": [
+                      "number",
+                      "null"
+                    ],
+                    "minimum": -1,
+                    "maximum": 1,
+                    "description": "Default: none."
+                  },
+                  "audio": {
+                    "type": [
+                      "number",
+                      "null"
+                    ],
+                    "minimum": -1,
+                    "maximum": 1,
+                    "description": "Default: none."
+                  }
+                }
+              },
+              "armTimeoutMs": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 50,
+                "maximum": 60000,
+                "description": "Hard time limit of the arm. Empty: the lesser of 2000 ms and the time left to the soft limit. Default: none."
+              },
+              "warmWindowMs": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1000,
+                "maximum": 86400000,
+                "description": "The arm starts only if the last successful request to the media endpoint is younger. Empty: no warm check. Default: none."
+              }
+            }
+          },
+          "storage": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "retentionDays": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1,
+                "maximum": 36500,
+                "description": "Days until a media memory expires. Empty: unlimited. Default: none."
+              },
+              "archiveRetentionDays": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 3650,
+                "description": "Days a deleted medium stays in the archive before it is deleted for good (with audit). In effect only while the media space is enabled. Snapshots are never changed. Default: 30."
+              },
+              "snapshot": {
+                "type": "boolean",
+                "description": "Whether snapshots include the media store. In effect only with enabled. Default: true."
+              }
+            }
+          },
+          "reconcile": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "description": "Reconciliation run that adds media without a row from the host transcript. Default: false."
+              }
+            }
+          }
+        }
       },
       "neo": {
         "type": "object",
@@ -1977,6 +2946,35 @@
             ],
             "default": "reviewed",
             "description": "Evidence bar required for unattended Skill Miner auto-apply. \"reviewed\" (default, fail-closed) requires corroborated or trusted direct-chat user evidence only. \"direct-repeated\" (explicit single-owner opt-in) additionally allows at least two independent, non-contradictory, untainted direct 1:1 DM user observed memories; group/channel, non-DM, non-user, legacy, or prompt-injection-like rows remain permanently blocked."
+          },
+          "autoApplyMinConfidence": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 1,
+            "default": null,
+            "description": "Optional confidence floor for unattended Skill Miner auto-apply (0 to 1; null or unset = off). Applies in addition to the evidence rule (both must pass) and never replaces it: a proposal whose model confidence is below the floor stays pending for owner approval. Owner approval in the dashboard or Telegram ignores it."
+          },
+          "hostSync": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "default": false,
+                "description": "Read the OpenClaw Skill Workshop change feed and list (changes by the curator, review, agents and users, drafts OpenClaw proposes) and show them in the dashboard and in Telegram. Also enables the foreign-draft and restore-and-approve admin actions. Off by default: with it off, PLUR1BUS makes no additional Workshop calls."
+              },
+              "minRefreshSeconds": {
+                "type": "number",
+                "minimum": 30,
+                "maximum": 3600,
+                "default": 300,
+                "description": "Minimum seconds between two Workshop reads per agent (dashboard opens and commands share it). There is no timer."
+              }
+            },
+            "description": "Optional Skill Workshop sync (default off)."
           },
           "model": {
             "type": "string",

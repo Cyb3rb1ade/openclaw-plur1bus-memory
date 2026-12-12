@@ -171,3 +171,65 @@ describe("schicht15-tracker", () => {
     assert.strictEqual(isKnowledgePromoted(dir, ws, agent, "unknown-mem", ""), false);
   });
 });
+
+describe("schicht15-tracker daily window (stamp drift)", () => {
+  const T0 = Date.UTC(2026, 11, 10, 1, 30, 0, 300);
+  const DAY = 24 * 60 * 60 * 1000;
+
+  it("recordKnowledgePromotion writes exactly the given stamp", () => {
+    const dir = makeTempDir("plur1bus-s15-");
+    recordKnowledgePromotion(dir, "ws", "ag", "mem-1", "h1", { at: T0 });
+    const p = readPromotedKnowledgeIds(dir, "ws", "ag");
+    assert.strictEqual(p.promotedAt["mem-1"], T0);
+    assert.strictEqual(p.lastRunAt, T0);
+  });
+
+  it("a daily run is not blocked by the previous night's stamps (jitter and post-LLM stamps)", () => {
+    const dir = makeTempDir("plur1bus-s15-");
+    // Stamped 40 s after the cron start, as the old code did after the LLM call.
+    recordKnowledgePromotion(dir, "ws", "ag", "mem-1", null, { at: T0 + 40_000 });
+    recordKnowledgePromotion(dir, "ws", "ag", "mem-2", null, { at: T0 + 40_000 });
+    const next = T0 + DAY - 200; // next night, started 200 ms earlier than the previous run
+    const c = checkMaxPromotions(dir, "ws", "ag", 2, { now: next });
+    assert.strictEqual(c.allowed, true);
+    assert.strictEqual(c.current, 0);
+  });
+
+  it("a second run ten minutes later still sees the first run's stamps", () => {
+    const dir = makeTempDir("plur1bus-s15-");
+    recordKnowledgePromotion(dir, "ws", "ag", "mem-1", null, { at: T0 });
+    recordKnowledgePromotion(dir, "ws", "ag", "mem-2", null, { at: T0 });
+    const c = checkMaxPromotions(dir, "ws", "ag", 2, { now: T0 + 10 * 60_000 });
+    assert.strictEqual(c.allowed, false);
+    assert.strictEqual(c.current, 2);
+  });
+
+  it("stamps from 22 hours ago still block", () => {
+    const dir = makeTempDir("plur1bus-s15-");
+    recordKnowledgePromotion(dir, "ws", "ag", "mem-1", null, { at: T0 });
+    const c = checkMaxPromotions(dir, "ws", "ag", 1, { now: T0 + 22 * 60 * 60_000 });
+    assert.strictEqual(c.allowed, false);
+  });
+
+  it("a run 23 hours later (spring DST, delayed run) is not blocked", () => {
+    const dir = makeTempDir("plur1bus-s15-");
+    recordKnowledgePromotion(dir, "ws", "ag", "mem-1", null, { at: T0 });
+    const c = checkMaxPromotions(dir, "ws", "ag", 1, { now: T0 + 23 * 60 * 60_000 });
+    assert.strictEqual(c.allowed, true);
+  });
+
+  it("the grace boundary is exact: 22h30 blocks, 22h30 plus 1 ms does not", () => {
+    const dir = makeTempDir("plur1bus-s15-");
+    recordKnowledgePromotion(dir, "ws", "ag", "mem-1", null, { at: T0 });
+    const edge = 24 * 60 * 60_000 - 90 * 60_000;
+    assert.strictEqual(checkMaxPromotions(dir, "ws", "ag", 1, { now: T0 + edge - 1 }).allowed, false);
+    assert.strictEqual(checkMaxPromotions(dir, "ws", "ag", 1, { now: T0 + edge }).allowed, true);
+  });
+
+  it("an explicit window option is honoured without the grace shaving a short window to nothing", () => {
+    const dir = makeTempDir("plur1bus-s15-");
+    recordKnowledgePromotion(dir, "ws", "ag", "mem-1", null, { at: T0 });
+    const c = checkMaxPromotions(dir, "ws", "ag", 1, { now: T0 + 1000, windowMs: 60_000 });
+    assert.strictEqual(c.allowed, false);
+  });
+});

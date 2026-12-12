@@ -469,7 +469,7 @@ describe("Reranker full 6 providers, 18 embedding profiles & re-embedding resume
       "recall.adaptiveWidth.minAnchorScore",
       "recall.supersession.includeExplicitStores",
     ];
-    assert.equal(DASHBOARD_SETTINGS.length, 208);
+    assert.equal(DASHBOARD_SETTINGS.length, 211);
     for (const id of v7240Ids) {
       const setting = dashboardSetting(id);
       assert.ok(setting, `missing v7.24.0 switch ${id}`);

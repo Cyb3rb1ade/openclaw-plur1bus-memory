@@ -5,6 +5,8 @@ import { decisionError } from "../../lib/local-decision/download.js";
 import { createDecisionPreparation } from "../../lib/local-decision/preparation.js";
 import { hostLoopbackFetch } from "../../lib/host-network.js";
 import { createDecisionClient } from "../../lib/decision/client.js";
+import { createChatWireTransport } from "../../lib/local-inference/decision-chat-wire.js";
+import { describeDecisionServing } from "../../lib/local-inference/decision-handle.js";
 import { DECISION_PROVIDERS, normalizeDecisionConfig } from "../../lib/decision/config.js";
 import { describeDecisionModel } from "../../lib/decision/describe.js";
 import { checkCustomEndpoint, egressState } from "../../lib/decision/endpoint-policy.js";
@@ -75,7 +77,7 @@ function validateAdminRequest(raw) {
 
 /** Backend shared by the dashboard and CLI, with a live config snapshot for capture. */
 export function createReminderDecisionController({
-  cfg = {}, runtime, preparation, supervisor, logger, env = process.env, resolveHost, decisionFetchers = {},
+  cfg = {}, runtime, preparation, supervisor, logger, env = process.env, resolveHost, decisionFetchers = {}, instance = null,
 } = {}) {
   let reminders = cfg.reminders ?? {};
   // The decision model block is held here, not read from the host's config: a
@@ -87,9 +89,23 @@ export function createReminderDecisionController({
   let recall = cfg.recall;
   let experience = cfg.experience;
   let client = null;
+  let clientChatWire = false;
   let actionTail = Promise.resolve();
   let suspended = false;
   let stopped = false;
+  // 7.27.0: the shared inference instance (a runtime, or a getter for it). Without it, or with uses.decision off, nothing
+  // below differs from 7.26.2.
+  let instanceSource = instance;
+  let unwatchInstance = null;
+  let reconciling = false;
+  const instanceRuntime = () => (typeof instanceSource === "function" ? instanceSource() : instanceSource) ?? null;
+  // What the instance does for the decision use right now: its switch, the wire and the candidate it would serve with.
+  function instanceView() {
+    const rt = instanceRuntime();
+    if (!rt || typeof rt.snapshot !== "function") return { use: "off", wire: "systemone", serving: null };
+    const view = describeDecisionServing(rt.snapshot());
+    return { use: view.mode, wire: view.need === "chat" ? "chat" : "systemone", serving: view.serving };
+  }
 
   const decisionConfig = () => normalizeDecisionConfig({ reminders, decisionModel });
   const routeOf = (normalized, ready) => {
@@ -101,19 +117,34 @@ export function createReminderDecisionController({
     if (typeof decisionModel?.provider !== "string") return reminders.decider ?? DEFAULT_REMINDER_DECIDER;
     return { jev: "typesafe", custom: "jev", off: "parser" }[normalized.provider] ?? normalized.provider;
   }
+  // The experimental chat wire (decision.wire = "chat") replaces the client's local transport; nothing else does.
+  const chatWireActive = () => {
+    const view = instanceView();
+    return view.use !== "off" && view.wire === "chat";
+  };
   function currentClient() {
-    client ??= createDecisionClient({
-      cfg: { reminders, decisionModel, captureChunkingJev }, env, localHandle: () => forRecall(),
-      fetchers: { ...(resolveHost ? { resolveHost } : {}), ...decisionFetchers },
-    });
+    if (!client) {
+      clientChatWire = chatWireActive();
+      client = createDecisionClient({
+        cfg: { reminders, decisionModel, captureChunkingJev }, env, localHandle: () => forRecall(),
+        fetchers: { ...(resolveHost ? { resolveHost } : {}), ...decisionFetchers },
+        ...(clientChatWire ? { transports: { local: createChatWireTransport({ handle: () => forRecall() }) } } : {}),
+      });
+    }
     return client;
+  }
+  // The handle of the instance when it can serve (or has something to report), else the controller's own.
+  function withInstance(base, target) {
+    // Only where the configured provider may use the local route at all (jev, custom and a TypeSafe key never do).
+    if (suspended || stopped || !target.canUseLocal) return base;
+    return instanceRuntime()?.decisionHandle?.(base) ?? base;
   }
   function forRecall() {
     const target = selection();
-    return { ready: target.route === "local" && target.ready && !suspended && !stopped,
+    return withInstance({ ready: target.route === "local" && target.ready && !suspended && !stopped,
       tryEndpoint: () => supervisor.tryEndpoint?.(target.key) ?? null, busy: () => supervisor.busy?.() === true,
       beginWork: () => supervisor.beginWork?.() ?? (() => {}), fetch: hostLoopbackFetch,
-      endpoint: signal => supervisor.endpoint(target.key, signal) };
+      endpoint: signal => supervisor.endpoint(target.key, signal) }, target);
   }
 
   function selection() {
@@ -123,9 +154,13 @@ export function createReminderDecisionController({
     const routeWithoutLocal = routeOf(normalized, false);
     const canUseLocal = normalized.provider === "local" || (normalized.provider === "auto" && routeWithoutLocal !== "typesafe");
     const isReady = id => preparation.status(id).state === "ready";
+    // 7.27.0 (E-2): while the instance serves the decision use, the local route is ready exactly when the instance has a
+    // healthy candidate. The own server is not started then, so a prepared model alone does not make the route ready.
+    const via = instanceView();
+    const viaInstance = via.use !== "off";
     let model = preferred;
-    let ready = canUseLocal && isReady(preferred);
-    if (canUseLocal && mode === "auto" && !ready) {
+    let ready = canUseLocal && (viaInstance ? Boolean(via.serving) : isReady(preferred));
+    if (!viaInstance && canUseLocal && mode === "auto" && !ready) {
       const alternative = Object.keys(LOCAL_DECISION_MODELS).find(id => id !== preferred && isReady(id));
       if (alternative) {
         model = alternative;
@@ -135,7 +170,7 @@ export function createReminderDecisionController({
     const route = routeOf(normalized, ready);
     const threads = decisionThreads(reminders.local?.threads);
     const key = model + ":" + threads;
-    return { mode, preferred, model, route, threads, key, ready };
+    return { mode, preferred, model, route, threads, key, ready, viaInstance, canUseLocal };
   }
 
   // Capture requests count as work too, so a recall never queues behind them.
@@ -148,9 +183,32 @@ export function createReminderDecisionController({
     }
   }
 
+  // The instance reports a state change (endpoint down, slot up, config): the route may flip, so look again.
+  function watchInstance() {
+    if (unwatchInstance || stopped) return;
+    const rt = instanceRuntime();
+    if (!rt || typeof rt.onChange !== "function") return;
+    unwatchInstance = rt.onChange(() => {
+      if (reconciling || stopped) return;
+      reconcile();
+    });
+  }
+
   function reconcile() {
+    reconciling = true;
+    try {
+      return reconcileOnce();
+    } finally {
+      reconciling = false;
+    }
+  }
+
+  function reconcileOnce() {
+    watchInstance();
+    // A changed wire means another transport: rebuild the client (its measurements start over, like after any config change).
+    if (client && chatWireActive() !== clientChatWire) client = null;
     const target = selection();
-    supervisor.select(!suspended && !stopped && target.route === "local" && target.ready && reminders.autoExtract !== false
+    supervisor.select(!target.viaInstance && !suspended && !stopped && target.route === "local" && target.ready && reminders.autoExtract !== false
       ? { key: target.key, model: target.model, threads: target.threads, prepare: signal => preparation.prepare(target.model, signal) }
       : null);
     return target;
@@ -307,9 +365,10 @@ export function createReminderDecisionController({
     },
     forCapture() {
       const target = reconcile();
-      return { reminders, decisionModel, localDecision: {
-        ready: target.ready, endpoint: signal => supervisor.endpoint(target.key, signal), fetch: trackedLoopbackFetch,
-      } };
+      const base = { ready: target.ready, endpoint: signal => supervisor.endpoint(target.key, signal), fetch: trackedLoopbackFetch };
+      // The capture side builds its own clients without the chat transport: a chat-only endpoint is not offered to them.
+      const localDecision = chatWireActive() ? { ...base, ready: false } : withInstance(base, target);
+      return { reminders, decisionModel, localDecision };
     },
     /**
      * Handle for callers that must never wait for the managed server, such as
@@ -337,8 +396,22 @@ export function createReminderDecisionController({
       actionTail = current;
       return current;
     },
+    /**
+     * Point the controller at the instance of a new Gateway generation (the owner outlives a hot reload).
+     * @param {{instance?: object|(() => object|null)|null}} next The new instance source.
+     * @returns {void}
+     */
+    attach({ instance: next } = {}) {
+      unwatchInstance?.();
+      unwatchInstance = null;
+      instanceSource = next ?? null;
+      client = null;
+      reconcile();
+    },
     async stop() {
       stopped = true;
+      unwatchInstance?.();
+      unwatchInstance = null;
       await Promise.all([supervisor.stop(), preparation.stop()]);
       await actionTail;
       // An action already waiting on a config commit may have crossed stop().
@@ -385,14 +458,15 @@ function configWriter(api) {
 }
 
 /** Register a Gateway generation's Decision API and return its lifecycle/capture adapters. */
-export function registerLocalDecision({ api, cfg, stateRoot, logger, createController } = {}) {
+export function registerLocalDecision({ api, cfg, stateRoot, logger, createController, instance } = {}) {
   if ((api.registrationMode && api.registrationMode !== "full") || typeof api.registerService !== "function") return null;
   const root = resolve(stateRoot);
   const writer = configWriter(api);
   const runtime = runtimeArtifact();
   const token = Symbol(SERVICE_ID);
+  // `instance` is the shared inference instance (() => handle|null). The decision consumer of it follows in a later package.
   const makeController = createController ?? (() => createReminderDecisionController({
-    cfg, runtime, logger,
+    cfg, runtime, logger, instance,
     preparation: createDecisionPreparation({ stateRoot: root, runtime, extract: extractDecisionRuntime, logger }),
     supervisor: createDecisionSupervisor({ logger }),
   }));
@@ -418,6 +492,7 @@ export function registerLocalDecision({ api, cfg, stateRoot, logger, createContr
       clearTimeout(owner.timer);
       if (owner.token !== token) {
         owner.token = token;
+        owner.controller.attach?.({ instance });
         owner.controller.replaceConfig(cfg);
       }
       return owner.controller;

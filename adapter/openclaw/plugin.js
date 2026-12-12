@@ -45,6 +45,8 @@ import { registerDeferredFeatureCronBootstrap, registerUnsafeDirectCronGuard } f
 import { registerGatewayShutdownServices, registerNeoServiceLifecycle, registerNeoWorkerWarmUp, registerObsidianBridgeLifecycle } from "./register-gateway.js";
 import { registerRecallPrewarm } from "./register-recall-prewarm.js";
 import { registerLocalDecision } from "./register-local-decision.js";
+import { registerLocalInference } from "./register-local-inference.js";
+import { createMediaWorkerBridge, registerMediaWorker } from "./register-media-worker.js";
 import { registerReminderDelivery } from "./register-reminder-delivery.js";
 import { registerReminderQuestions } from "./register-reminder-questions.js";
 import { createProvedTurnPrincipals } from "./proved-turn-principals.js";
@@ -61,7 +63,7 @@ import { registerAfterthoughtActivityHooks } from "./afterthought-hooks.js";
 import { observeAfterthoughtActivity } from "../../lib/afterthought-reflection.js";
 import { createAfterthoughtHost } from "./afterthought-host.js";
 import { createOpenClawSkillWorkshopClient } from "../../lib/setup/skill-workshop-plugin-runtime.js";
-import { createOpenClawEmbeddingSelectionMutator } from "../../lib/reembedding/runtime-config.js";
+import { createOpenClawEmbeddingSelectionMutator, createOpenClawEmbeddingSelectionReader } from "../../lib/reembedding/runtime-config.js";
 import { deliverCriticalButtonPush } from "../../lib/critical-button-delivery.js";
 import { boundTelegramAccountId } from "../../lib/setup/feature-cron-plan.js";
 import { warnIfStoreInsideHarnessHome } from "../../lib/setup/harness-coexistence.js";
@@ -150,10 +152,13 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
     printMorningReviewCronCommand,
     buildWorkspaceReviewCronJobs,
   });
+  // 7.27.0: the media worker hands the media embedding identity to the engine through this bridge (null until it started).
+  const mediaWorkerBridge = createMediaWorkerBridge();
   const host = createHostServices(api, {
     events: hostEvents,
     ...(importRouting ? { routing: importRouting } : {}),
     capabilities: {
+      mediaEmbeddingIdentity: () => mediaWorkerBridge.resolveIdentity(),
       registrationMode: api.registrationMode,
       coordinatesLocalModelGeneration: shouldCoordinateLocalModelGeneration(api),
       resolvePath: (value) => api.resolvePath(value),
@@ -164,11 +169,15 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
         ? registeredSkillWorkshop
         : (
             typeof api.registerGatewayMethod === "function" && typeof api.registerCli === "function"
-              ? createOpenClawSkillWorkshopClient()
+              // The provenance prefix in a draft's .reason is written only with the Workshop sync on.
+              ? createOpenClawSkillWorkshopClient(pluginConfig.skillMiner?.hostSync?.enabled === true
+                ? { provenancePrefix: "PLUR1BUS skill miner: " }
+                : {})
               : null
           ),
       detectReactions: makeReactionsCapabilityChecker(api),
       createEmbeddingSelectionMutator: () => createOpenClawEmbeddingSelectionMutator({ api }),
+      readEmbeddingSelectionFromFile: () => createOpenClawEmbeddingSelectionReader({ api }),
       configMutationNotice: configMutationLogNotice(api),
       resolveNeoHooksConfig: (commandConfig) => resolveNeoHooksConfig(api, commandConfig),
       commandRuntimeHooks,
@@ -263,7 +272,13 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
     pool,
     recallQueryLlmCfg,
     reembeddingConfigMutationAvailable,
+    reembeddingActiveFingerprint,
     reembeddingCoordinator,
+    reembeddingDriver,
+    reembeddingEgress,
+    reembeddingEstimate,
+    reembeddingLifecycle,
+    reembeddingNeoSidecar,
     reembeddingStateStore,
     reembeddingSwitchRecovery,
     reembeddingSwitchRuntime,
@@ -286,6 +301,8 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
     sessionWorkspaceKeys,
     sharedMemoryPool,
     skillActivationDeps,
+    skillDefaultMutator,
+    hostSkillWorkshopState,
     temporalContextEnabled,
     turnRouteState,
     vectorDim,
@@ -307,7 +324,17 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
   registerNeoWorkerWarmUp({ api, host, neoWorkerRuntime });
   // 4b. 7.21.1: read-only warm recall per chat agent shortly after the start.
   registerRecallPrewarm({ api, host, engine, cfg });
-  const reminderDecisionRuntime = registerLocalDecision({ api, cfg, stateRoot: baseDbPath, logger: host.logger });
+  // 7.27.0: the shared inference instance is created first so the decision registration can reach it; it stays dormant without `localInference`.
+  const localInferenceRuntime = registerLocalInference({ api, cfg, stateRoot: baseDbPath, logger: host.logger });
+  // 7.27.0 media space (option; anchor for the capture hook and the worker): null unless `mediaSpace.enabled` is true, and nothing is imported here.
+  const mediaSpaceHandle = internals.mediaSpace ?? null;
+  // The media worker (option): null unless `mediaSpace.enabled` and a fully registered gateway; its lifecycle is registered with the others.
+  const mediaWorker = registerMediaWorker({
+    api, cfg, host, stateRoot: baseDbPath, mediaSpaceHandle, localInference: localInferenceRuntime, bridge: mediaWorkerBridge, logger: host.logger,
+  });
+  const reminderDecisionRuntime = registerLocalDecision({
+    api, cfg, stateRoot: baseDbPath, logger: host.logger, instance: () => localInferenceRuntime?.runtime() ?? null,
+  });
   // 7.26.2: the recall filter asks the same decision client as the other uses.
   internals.decisionFilter?.bindClient?.(() => reminderDecisionRuntime?.decisionClient?.() ?? null);
   // The emotion use follows the same live client, so a revoked acknowledgement applies at once.
@@ -474,6 +501,9 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
         mergingEnabled,
         modelPreparationCoordinator,
         reminderDecisionRuntime,
+        localInferenceRuntime,
+        mediaWorker,
+        mediaSpaceHandle,
         namespaceLayout,
         normalizedEmbeddingCfg,
         obsidianVaultsConfirmed,
@@ -482,7 +512,13 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
         pool,
         recallQueryLlmCfg,
         reembeddingConfigMutationAvailable,
+        reembeddingActiveFingerprint,
         reembeddingCoordinator,
+        reembeddingDriver,
+        reembeddingEgress,
+        reembeddingEstimate,
+        reembeddingLifecycle,
+        reembeddingNeoSidecar,
         reembeddingStateStore,
         reembeddingSwitchRuntime,
         registerPluginCommand,
@@ -498,6 +534,8 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
         runPlur1busCommand,
         sharedMemoryPool,
         skillActivationDeps,
+        skillDefaultMutator,
+        hostSkillWorkshopState,
         vectorDim,
         workspacePolicyGuard,
         workspacePolicyStore,
@@ -775,6 +813,8 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
     closeResources,
     reminderDelivery,
     reminderDecisionRuntime,
+    localInferenceRuntime,
+    mediaWorker,
     coordinatesLocalModelGeneration,
     embeddings,
     modelPreparationCoordinator,

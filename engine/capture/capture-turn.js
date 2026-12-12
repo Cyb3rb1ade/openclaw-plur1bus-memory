@@ -374,6 +374,41 @@ export function createTurnCapture(ctx) {
   let warnedIncognitoClassifierDegraded = false;
   const warnLightDreamLedgerUnwritable = createLightDreamLedgerWarnOnce(host.logger);
 
+  const MAINTENANCE_DEFER_MAX = 50;
+  const MAINTENANCE_DEFER_POLL_MS = ctx.maintenanceDeferPollMs ?? 2_000;
+  const MAINTENANCE_DEFER_GIVE_UP_MS = 15 * 60 * 1000;
+  let deferredCaptures = 0;
+  const deferCaptureUntilMaintenanceEnds = (check, run, firstDeferredAt = Date.now()) => {
+    if (deferredCaptures >= MAINTENANCE_DEFER_MAX) {
+      trySafeWarn(host.logger, "auto-capture.deferred-queue-full", new Error("capture dropped during memory maintenance: deferred queue is full"));
+      return;
+    }
+    deferredCaptures += 1;
+    const startedAt = firstDeferredAt;
+    const poll = () => {
+      let decision;
+      try { decision = check(); } catch (error) {
+        deferredCaptures -= 1;
+        trySafeWarn(host.logger, "auto-capture.deferred-check", error);
+        return;
+      }
+      if (decision.allowed) {
+        deferredCaptures -= 1;
+        Promise.resolve().then(run).catch((error) => trySafeWarn(host.logger, "auto-capture.deferred-run", error));
+        return;
+      }
+      if (decision.reason !== "migration_switching" || Date.now() - startedAt > MAINTENANCE_DEFER_GIVE_UP_MS) {
+        deferredCaptures -= 1;
+        trySafeWarn(host.logger, "auto-capture.deferred-dropped", new Error("capture dropped: memory maintenance did not end in time"));
+        return;
+      }
+      const timer = setTimeout(poll, MAINTENANCE_DEFER_POLL_MS);
+      timer.unref?.();
+    };
+    const timer = setTimeout(poll, MAINTENANCE_DEFER_POLL_MS);
+    timer.unref?.();
+  };
+
   return async function captureTurn(event, hookCtx, opts = {}) {
     const runStartedAt = Number.isFinite(event?.durationMs) && event.durationMs >= 0
       ? Date.now() - event.durationMs
@@ -467,7 +502,22 @@ export function createTurnCapture(ctx) {
         host.logger.debug(`memory-lancedb-namespaced: capture memory context unavailable: ${describeError(err)}`);
       }
     }
-    if (!workspacePolicyGuard.automatic(memoryCtx).allowed) return undefined;
+    // 7.27.0: a re-embedding freeze or switch is short and retryable; keep the turn and capture it afterwards
+    // instead of losing it. In memory only and bounded; a restart drops what is still waiting.
+    // The gate is read once: a second read could flip to allowed and run the turn directly and again from the queue.
+    const captureGate = workspacePolicyGuard.automatic(memoryCtx);
+    if (captureGate.reason === "migration_switching") {
+      const deferredSince = opts.deferredSince ?? Date.now();
+      deferCaptureUntilMaintenanceEnds(() => workspacePolicyGuard.automatic(memoryCtx), () => {
+        const { signal: _staleSignal, ...rest } = opts;
+        return captureTurn(event, hookCtx, { ...rest, deferredCapture: true, deferredSince });
+      }, deferredSince);
+      return undefined;
+    }
+    if (!captureGate.allowed) {
+      if (opts.deferredCapture) trySafeWarn(host.logger, "auto-capture.deferred-dropped", new Error(`deferred capture dropped: ${captureGate.reason || "not allowed"}`));
+      return undefined;
+    }
 
     // Rückgabe des Capture-Promises ermöglicht Tests, auf Abschluss zu warten.
     const normalTimeoutMs = runtimeScheduler.config?.captureTimeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS;
@@ -499,6 +549,23 @@ export function createTurnCapture(ctx) {
       const contextKind = String(event?.kind || event?.type || hookCtx?.kind || hookCtx?.type || "").toLowerCase();
       const cronCapture = contextOrigin === "cron" || contextKind === "cron";
       const messages = Array.isArray(event.messages) ? event.messages : [];
+      // 7.27.0 media intake (option): one gated hook point. Without `mediaSpace.enabled` nothing is imported, read or written.
+      // The step only counts (shadow) or enqueues jobs; it never throws into the capture.
+      if (cfg?.mediaSpace?.enabled === true && !cronCapture) {
+        try {
+          const { runMediaIntake } = await import("./media-intake.js");
+          await runMediaIntake({
+            config: cfg.mediaSpace, agentId, baseDbPath, messages, sessionKey: captureSessionKey,
+            workspaceDir: typeof hookCtx?.workspaceDir === "string" ? hookCtx.workspaceDir : "",
+            extraWorkspaceDirs: typeof event?.workspaceDir === "string" ? [event.workspaceDir] : [],
+            stateDir: typeof host.stateDir === "string" ? host.stateDir : "",
+            provedUserPrincipal: opts.provedUserPrincipal || opts.memoryCtx?.userPrincipal || "",
+            turnId: event.turnId || event.runId || "", logger: host.logger,
+          });
+        } catch (mediaError) {
+          trySafeWarn(host.logger, "auto-capture.media-intake", mediaError);
+        }
+      }
       let hostAgent;
       try {
         const agents = (host.runtime?.config?.current?.() || host.config?.())?.agents?.list;

@@ -1,5 +1,8 @@
 # Datensätze von Dritten — nicht unser Material, 18 MB
-data/
+data/*
+!data/media/
+data/media/*
+!data/media/manifest.json
 
 # LanceDB-Stores, zusammen mehrere hundert Megabyte. Werden aus data/
 # neu aufgebaut: node ingest-capture.mjs locomo
@@ -40,3 +43,7 @@ results/recall-cache/
 
 # Logdateien der Laeufe
 results/*.log
+
+# Medien-Messwerkzeug: Wegwerf-Stores und Zwischenstaende
+db-media/
+results/media-*.log

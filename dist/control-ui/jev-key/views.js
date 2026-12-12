@@ -182,6 +182,40 @@ export function el(doc, tag, attrs = null, ...children) {
   return node;
 }
 
+/**
+ * Text with `code` spans as DOM nodes: backtick pairs become <code> elements, everything else stays a text node
+ * (never as markup). An unpaired backtick stays as it is.
+ * @param {Document} doc Document.
+ * @param {string} text Text with optional `code` spans.
+ * @returns {Array<string|Node>} Children for el().
+ */
+export function richText(doc, text) {
+  const parts = String(text ?? "").split("`");
+  if (parts.length % 2 === 0) return [String(text ?? "")];
+  return parts.map((part, index) => (index % 2 === 1 ? el(doc, "code", { text: part }) : part)).filter((part) => part !== "");
+}
+
+/**
+ * Body paragraph of the confirm dialog: line breaks kept, `code` spans as DOM nodes, never markup from data.
+ * @param {Document} doc Document.
+ * @param {string} body Dialog text with optional `code` spans.
+ * @returns {Node} The paragraph element.
+ */
+export function renderConfirmBody(doc, body) {
+  return el(doc, "p", { className: "pb-panel-desc", style: { whiteSpace: "pre-line" } }, richText(doc, body));
+}
+
+/**
+ * A skill slug as one unbreakable code span: one line, cut with an ellipsis when too long, full name in the title.
+ * @param {Document} doc Document.
+ * @param {string} name Slug.
+ * @returns {Node} The code element.
+ */
+function slugCode(doc, name) {
+  const text = String(name ?? "");
+  return el(doc, "code", { className: "pb-slug", title: text, text });
+}
+
 export function badgeTone(state) {
   if (["ready", "enabled", "complete", "configured", "active", "ok"].includes(state)) return "is-ok";
   if (["degraded", "current", "attention", "missing", "pending_review", "activation_partial", "downloading", "validating", "warning", "interrupted", "next"].includes(state)) return "is-warn";
@@ -1216,6 +1250,7 @@ export function renderOverviewView(doc, ctx) {
   );
 
   return el(doc, "div", { style: { display: "flex", flexDirection: "column", gap: "18px" } },
+    renderSkillDefaultBanner(doc, ctx, status.skillWorkshop),
     kpiGrid,
     renderExperienceSummary(doc, ctx),
     pipelinePanel,
@@ -2294,6 +2329,7 @@ export function renderSkillsView(doc, ctx) {
       renderBadge(doc, available ? "ready" : "unavailable", lang, t("lblAutoApplyBadge", { mode: localizeValueLabel(null, sw.mode || "host", lang, t) })),
     ),
     !available ? el(doc, "div", { className: "pb-banner is-warn", text: t("skillsUnavailable") }) : null,
+    renderSkillDefaultBanner(doc, ctx, sw),
     el(doc, "div", { className: "pb-toolbar" },
       el(doc, "div", { className: "pb-pills" }, [
         ["pending", t("skillsTabPending", { n: counts.pending || 0 })],
@@ -2339,9 +2375,22 @@ export function renderSkillsView(doc, ctx) {
         let adminHint = null;
         if (canWriteAll && available) {
           if (adminLocked) {
-            adminHint = el(doc, "div", { className: "pb-muted", "data-admin-required": "true", text: t("skillsAdminRequired") });
+            adminHint = el(doc, "div", { className: "pb-muted", "data-admin-required": "true" }, richText(doc, t("skillsAdminRequired")));
           }
-          if (st === "pending_review" && proposal.bound) {
+          if (st === "pending_review" && proposal.bound && proposal.targetArchived === true) {
+            // 7.27.0 (sync option): the target is archived in the Workshop, so a plain approval cannot work.
+            // The server repeats every check (archive state, base hash, liveness) when the dialog is confirmed.
+            actions.push(el(doc, "button", {
+              type: "button", className: "pb-btn pb-btn-sm pb-btn-primary", disabled: busy || adminLocked, text: t("skillsRestoreApprove"),
+              "data-skill-action": "restore-approve",
+              onClick: () => confirmAction({
+                title: t("skillsRestoreConfirmTitle"),
+                body: t("skillsRestoreConfirmBody", { name: proposal.skillName, agent: agentId }),
+                danger: false,
+                onConfirm: () => runAction(busyKey, "skill.restoreApprove", { agent: agentId, proposal: proposal.id, ack: "restore-approve" }),
+              }),
+            }));
+          } else if (st === "pending_review" && proposal.bound) {
             actions.push(el(doc, "button", {
               type: "button", className: "pb-btn pb-btn-sm pb-btn-primary", disabled: busy || adminLocked, text: t("skillsApprove"),
               onClick: () => runAction(busyKey, "skill.approve", { agent: agentId, proposal: proposal.id }),
@@ -2381,12 +2430,19 @@ export function renderSkillsView(doc, ctx) {
               el(doc, "h3", { className: "pb-card-title", text: proposal.title || proposal.skillName }),
               el(doc, "div", { className: "pb-muted" }, el(doc, "code", { text: workspace }), " / ", el(doc, "code", { text: agentId }), " · ", el(doc, "code", { text: proposal.skillName })),
             ),
-            renderBadge(doc, st, lang),
+            (() => {
+              const extraBadges = hostBadges(doc, proposal, st, t);
+              return extraBadges.length ? el(doc, "div", { className: "pb-row" }, renderBadge(doc, st, lang), ...extraBadges) : renderBadge(doc, st, lang);
+            })(),
           ),
           el(doc, "div", { className: "pb-text-sm", text: proposal.description || "" }),
           proposal.benefit ? el(doc, "div", { className: "pb-muted" }, el(doc, "strong", { text: `${t("skillsBenefit")}: ` }), proposal.benefit) : null,
           el(doc, "div", { className: "pb-muted pb-num", text: t("lblSkillMeta", { cat: proposal.category || "workflow", memories: proposal.memories ?? 0, conf, date: (proposal.discoveredAt || "").slice(0, 10) || "—" }) }),
           st === "pending_review" && !proposal.bound ? el(doc, "div", { className: "pb-muted", text: t("skillsUnboundNote") }) : null,
+          st === "pending_review" && proposal.targetArchived === true ? el(doc, "div", { className: "pb-banner is-warn", "data-skill-note": "target-archived", text: t("skillsRestoreApproveNote") }) : null,
+          proposal.autoApplyHold === "low_confidence_for_auto_apply"
+            ? el(doc, "div", { className: "pb-muted", "data-skill-note": "confidence-hold", text: t("skillsHoldConfidence", { have: Number.isFinite(proposal.confidence) ? Math.round(proposal.confidence * 100) : "?", floor: Number.isFinite(proposal.autoApplyMinConfidence) ? Math.round(proposal.autoApplyMinConfidence * 100) : "?" }) })
+            : null,
           el(doc, "details", { className: "pb-adv-drawer" },
             el(doc, "summary", { text: t("skillsInstructions") }),
             el(doc, "pre", { className: "pb-pre", text: proposal.instructions || "—" }),
@@ -2397,12 +2453,1659 @@ export function renderSkillsView(doc, ctx) {
       }))
     : el(doc, "div", { className: "pb-empty", text: t("skillsEmpty") });
 
-  return el(doc, "div", { style: { display: "flex", flexDirection: "column", gap: "16px" } }, header, cards);
+  return el(doc, "div", { style: { display: "flex", flexDirection: "column", gap: "16px" } }, header, cards, renderSkillsHostSection(doc, ctx, sw));
+}
+
+/** Host-state badges of a skill card. Empty unless the Workshop sync supplied `hostState`. */
+function hostBadges(doc, proposal, st, t) {
+  if (st === "pending_review" && proposal.targetArchived === true) {
+    return [el(doc, "span", { className: "pb-badge is-warn", "data-skill-badge": "target-archived", text: t("skillsHostBadgeTargetArchived") })];
+  }
+  if (st === "active" && proposal.hostState === "archived") {
+    return [el(doc, "span", { className: "pb-badge is-warn", "data-skill-badge": "archived", text: t("skillsHostBadgeArchived") })];
+  }
+  if (st === "active" && proposal.hostState === "missing") {
+    return [el(doc, "span", { className: "pb-badge is-muted", "data-skill-badge": "missing", text: t("skillsHostBadgeMissing") })];
+  }
+  return [];
+}
+
+const SKILL_HOST_ACTION_KEYS = Object.freeze({ archive: "skillsHostActionArchive", restore: "skillsHostActionRestore", create: "skillsHostActionCreate", patch: "skillsHostActionPatch" });
+const SKILL_HOST_ORIGIN_KEYS = Object.freeze({ plur1bus: "skillsHostOriginPlur1bus", curator: "skillsHostOriginCurator", review: "skillsHostOriginReview", agent: "skillsHostOriginAgent", user: "skillsHostOriginUser" });
+const SKILL_HOST_MODE_KEYS = Object.freeze({ auto: "skillsHostModeAuto", propose: "skillsHostModePropose", off: "skillsHostModeOff" });
+const SKILL_HOST_ERROR_KEYS = Object.freeze({ host_unreachable: "skillsHostErrHostUnreachable", scope_missing: "skillsHostErrScopeMissing", sync_unavailable: "skillsHostErrSyncUnavailable", bad_response: "skillsHostErrBadResponse" });
+/** The host stops taking drafts at 50; the display warns from 40 on. */
+const SKILL_HOST_DRAFT_WARN_AT = 40;
+
+/**
+ * 7.27.0 (S-5): the note about the Workshop curator and the skill sync, with the one-click default for installs without the
+ * installer. The note comes from the server (`skillDefault.notice`); the text is the same sentence the selftest and the
+ * chat status use. Everything is set with textContent / DOM nodes. Returns null when there is nothing to say.
+ */
+export function renderSkillDefaultBanner(doc, ctx, sw) {
+  const info = sw?.skillDefault;
+  if (!info || (info.notice !== "skill-curator-auto" && info.notice !== "skill-sync-off")) return null;
+  const { t, canAdminAll, busyKeys, runAction, confirmAction } = ctx;
+  const lead = info.notice === "skill-curator-auto";
+  const offer = info.offer === true && info.dismissed !== true;
+  const busy = busyKeys?.has?.("skilldefault") === true;
+  const was = sw.hostMode && sw.hostMode !== "unknown" ? sw.hostMode : "auto";
+  const modeText = (value) => {
+    const raw = String(value ?? "").replaceAll("`", "");
+    return Object.hasOwn(SKILL_HOST_MODE_KEYS, raw) ? t(SKILL_HOST_MODE_KEYS[raw]) : raw;
+  };
+  const lines = [
+    el(doc, "div", { "data-skill-default-text": info.notice }, richText(doc, t(lead ? "skillDefaultNoticeAuto" : "skillDefaultNoticeSyncOff"))),
+  ];
+  if (sw.hostModeConfig && sw.hostModeObserved) {
+    lines.push(el(doc, "div", { className: "pb-muted", "data-skill-default-diverge": "true" }, richText(doc, t("skillDefaultDiverge", { config: modeText(sw.hostModeConfig), host: modeText(sw.hostModeObserved) }))));
+  }
+  if (sw.legacyIgnored) {
+    lines.push(el(doc, "div", { className: "pb-muted", "data-skill-default-legacy": "true" }, richText(doc, t("skillDefaultLegacy", { value: String(sw.legacyIgnored).replaceAll("`", "") }))));
+  }
+  if (offer) {
+    lines.push(el(doc, "div", { className: "pb-row" },
+      el(doc, "button", {
+        type: "button", className: "pb-btn pb-btn-sm pb-btn-primary", "data-skill-default-action": "apply",
+        disabled: !canAdminAll || busy, text: t(lead ? "skillDefaultLead" : "skillDefaultSync"),
+        onClick: () => confirmAction({
+          title: t(lead ? "skillDefaultLeadTitle" : "skillDefaultSyncTitle"),
+          body: t(lead ? "skillDefaultLeadBody" : "skillDefaultSyncBody", { was }),
+          danger: false,
+          onConfirm: () => runAction("skilldefault", "skill.default.apply", { ack: "lead-default" }),
+        }),
+      }),
+      el(doc, "button", {
+        type: "button", className: "pb-btn pb-btn-sm", "data-skill-default-action": "dismiss",
+        disabled: ctx.canDismissNotice !== true || busyKeys?.has?.("skilldefault:dismiss") === true, text: t("skillDefaultDismiss"),
+        onClick: () => ctx.dismissSkillNotice?.(),
+      }),
+    ));
+    if (!canAdminAll) {
+      lines.push(el(doc, "div", { className: "pb-muted", "data-skill-default-admin": "true", "data-admin-required": "true" }, richText(doc, t("skillDefaultAdminRequired"))));
+    }
+  }
+  return el(doc, "div", { className: `pb-banner ${info.dismissed === true ? "is-muted" : offer || !lead ? "is-info" : "is-warn"}`, "data-skill-default-notice": info.notice }, lines);
+}
+
+/**
+ * "Im Workshop passiert": per agent the host mode, the last sync, the latest Workshop changes
+ * (curator, review, agent, user, PLUR1BUS) and the drafts OpenClaw created. Rendered only when the
+ * optional Workshop sync is on and delivered a `host` block; everything is set with textContent.
+ */
+function renderSkillsHostSection(doc, ctx, sw) {
+  if (sw.hostSync?.enabled !== true) return null;
+  const { t, lang, canWriteAll, canAdminAll, busyKeys, runAction, confirmAction } = ctx;
+  const nowMs = Number.isFinite(ctx.nowMs) ? ctx.nowMs : Date.now();
+  const agents = [];
+  for (const ws of Array.isArray(sw.workspaces) ? sw.workspaces : []) {
+    for (const ag of Array.isArray(ws.agents) ? ws.agents : []) {
+      if (ag.host) agents.push(ag);
+    }
+  }
+  if (!agents.length) return null;
+  const adminLocked = !canAdminAll;
+  const blocks = agents.map((ag) => {
+    const host = ag.host;
+    const syncKey = `skillsync:${ag.agentId}`;
+    const archivedNames = new Set(Array.isArray(host.archived) ? host.archived : []);
+    const warnings = [];
+    if (host.lastError) warnings.push(t(SKILL_HOST_ERROR_KEYS[host.lastError.code] || "skillsHostErrSyncUnavailable"));
+    if (host.gap) warnings.push(t(host.gap.kind === "gap" ? "skillsHostGap" : "skillsHostFeedReset"));
+    if ((Number(host.hostDraftCount) || 0) >= SKILL_HOST_DRAFT_WARN_AT) warnings.push(t("skillsHostQueueWarn", { n: host.hostDraftCount }));
+    const events = (Array.isArray(host.events) ? host.events : []).slice(0, 20);
+    const drafts = (Array.isArray(host.drafts) ? host.drafts : []).filter((draft) => draft.kind !== "plur1bus");
+    const draftCards = drafts.map((draft) => {
+      const draftKey = `draft:${ag.agentId}:${draft.id}`;
+      const busy = busyKeys.has(draftKey);
+      const stale = draft.staleAgainstLive === true;
+      // Who changed the skill after the draft, from the events the sidecar holds (newest first); unknown stays generic.
+      const lastChange = stale
+        ? (Array.isArray(host.events) ? host.events : []).find((event) => event.skillName === draft.skillName && event.action !== "archive" && Number(event.createdAtMs) > Number(draft.createdAtMs || 0))
+        : null;
+      const buttons = [];
+      if (canWriteAll) {
+        if (draft.kind === "foreign") {
+          buttons.push(el(doc, "button", {
+            type: "button", className: "pb-btn pb-btn-sm pb-btn-primary", "data-draft-action": "apply",
+            disabled: busy || adminLocked || !draft.rev, text: t("skillsHostApply"),
+            onClick: () => confirmAction({
+              title: t("skillsHostApplyTitle"),
+              body: [
+                t("skillsHostApplyBody", { name: draft.skillName, agent: ag.agentId }),
+                stale
+                  ? (lastChange
+                    ? t("skillsHostApplyStaleWhenBody", { when: formatRelativeAge(lastChange.createdAtMs, nowMs, lang), who: t(SKILL_HOST_ORIGIN_KEYS[lastChange.origin] || "skillsHostOriginUser") })
+                    : t("skillsHostApplyStaleBody"))
+                  : "",
+                archivedNames.has(draft.skillName) ? t("skillsHostApplyArchivedBody") : "",
+              ].filter(Boolean).join("\n\n"),
+              danger: stale,
+              onConfirm: () => runAction(draftKey, "skill.draft.apply", { agent: ag.agentId, draft: draft.id, rev: draft.rev, ack: stale ? "apply-draft-overwrite" : "apply-draft" }),
+            }),
+          }));
+        }
+        buttons.push(el(doc, "button", {
+          type: "button", className: "pb-btn pb-btn-sm pb-btn-danger", "data-draft-action": "discard",
+          disabled: busy || adminLocked || !draft.rev, text: t("skillsHostDiscard"),
+          onClick: () => confirmAction({
+            title: t("skillsHostDiscardTitle"),
+            body: t("skillsHostDiscardBody", { name: draft.skillName, agent: ag.agentId }),
+            danger: true,
+            onConfirm: () => runAction(draftKey, "skill.draft.discard", { agent: ag.agentId, draft: draft.id, rev: draft.rev, ack: "discard-draft" }),
+          }),
+        }));
+      }
+      return el(doc, "article", { className: "pb-card", "data-draft-id": draft.id },
+        el(doc, "div", { className: "pb-card-head" },
+          el(doc, "div", null,
+            el(doc, "h3", { className: "pb-card-title", text: draft.skillName || draft.id }),
+            el(doc, "div", { className: "pb-muted", text: draft.summary || "" }),
+          ),
+          el(doc, "div", { className: "pb-row" },
+            el(doc, "span", { className: "pb-badge is-info", text: t(draft.kind === "orphan" ? "skillsHostDraftOrphan" : "skillsHostDraftForeign") }),
+            stale ? el(doc, "span", { className: "pb-badge is-warn", "data-draft-badge": "stale", text: t("skillsHostDraftStale") }) : null,
+          ),
+        ),
+        draft.rev ? null : el(doc, "div", { className: "pb-muted", text: t("skillsHostDraftNoRev") }),
+        draft.excerpt
+          ? el(doc, "details", { className: "pb-adv-drawer" },
+            el(doc, "summary", { text: t("skillsHostExcerpt") }),
+            el(doc, "pre", { className: "pb-pre", text: draft.excerpt }))
+          : null,
+        buttons.length ? el(doc, "div", { className: "pb-row" }, ...buttons) : null,
+      );
+    });
+    return el(doc, "article", { className: "pb-card", "data-skills-host": ag.agentId },
+      el(doc, "div", { className: "pb-card-head" },
+        el(doc, "div", null,
+          el(doc, "h3", { className: "pb-card-title", text: t("skillsHostAgent", { agent: ag.agentId }) }),
+          // Each part is its own span so a narrow screen breaks between the parts, not inside "vor 1 h 32 min".
+          el(doc, "div", { className: "pb-muted pb-num" }, [
+            el(doc, "span", { "data-host-mode": host.hostMode || "unknown", text: t(SKILL_HOST_MODE_KEYS[host.hostMode] || "skillsHostModeUnknown") }),
+            " · ",
+            el(doc, "span", { "data-time": "sync", style: { whiteSpace: "nowrap" }, text: host.lastSyncAt ? t("skillsHostLastSync", { age: formatRelativeAge(host.lastSyncAt, nowMs, lang) }) : t("skillsHostNeverSynced") }),
+            " · ",
+            el(doc, "span", { text: t("skillsHostCounts", { archived: host.counts?.archived ?? 0, curator: host.counts?.curatorArchived ?? 0, drafts: host.counts?.foreignDrafts ?? 0 }) }),
+          ]),
+        ),
+        canWriteAll
+          ? el(doc, "button", {
+            type: "button", className: "pb-btn pb-btn-sm", "data-skills-host-sync": ag.agentId, disabled: busyKeys.has(syncKey), text: t("skillsHostSync"),
+            onClick: () => runAction(syncKey, "skill.sync", { agent: ag.agentId }),
+          })
+          : null,
+      ),
+      ...warnings.map((text) => el(doc, "div", { className: "pb-banner is-warn", "data-skills-host-warning": "true", text })),
+      el(doc, "h4", { className: "pb-card-title", text: t("skillsHostEvents") }),
+      events.length
+        ? el(doc, "ul", { className: "pb-list", style: { margin: "0", paddingLeft: "18px" }, "data-skills-host-events": "true" }, events.map((event) => el(doc, "li", { className: "pb-text-sm" },
+          el(doc, "span", { className: "pb-badge is-muted", "data-event-origin": event.origin, text: t(SKILL_HOST_ORIGIN_KEYS[event.origin] || "skillsHostOriginUser") }),
+          ` ${Object.hasOwn(SKILL_HOST_ACTION_KEYS, event.action) ? t(SKILL_HOST_ACTION_KEYS[event.action]) : event.action} `,
+          slugCode(doc, event.skillName),
+          event.createdAtMs ? el(doc, "span", { className: "pb-muted", "data-time": "event", style: { whiteSpace: "nowrap" }, text: ` · ${formatRelativeAge(event.createdAtMs, nowMs, lang)}` }) : null,
+        )))
+        : el(doc, "div", { className: "pb-muted", text: t("skillsHostNoEvents") }),
+      el(doc, "h4", { className: "pb-card-title", text: t("skillsHostDrafts") }),
+      drafts.length ? el(doc, "div", { className: "pb-grid-2" }, draftCards) : el(doc, "div", { className: "pb-muted", text: t("skillsHostNoDrafts") }),
+      canWriteAll && adminLocked && drafts.length ? el(doc, "div", { className: "pb-muted", "data-admin-required": "true" }, richText(doc, t("skillsHostAdminRequired"))) : null,
+    );
+  });
+  return el(doc, "section", { className: "pb-panel", "data-skills-host-section": "true" },
+    el(doc, "div", { className: "pb-panel-head" },
+      el(doc, "div", null,
+        el(doc, "h2", { className: "pb-panel-title", text: t("skillsHostTitle") }),
+        el(doc, "p", { className: "pb-panel-desc", text: t("skillsHostDesc") }),
+      ),
+    ),
+    ...blocks,
+  );
+}
+
+/* --------------------------------------------------------------------------
+ * 7.27.0 Embedding card: active identity, target choice (local, OpenAI, own
+ * endpoint), estimate, background copy progress and job control. Rendered only
+ * when the backend reports `controlUi.reembedding`; otherwise the 7.26 panels
+ * stay as they were.
+ * -------------------------------------------------------------------------- */
+const REE_PHASE_KEYS = Object.freeze({
+  copy: "reePhaseCopy", delta: "reePhaseDelta", freeze: "reePhaseFreeze", validate: "reePhaseValidate", ready: "reePhaseReady", failed: "reePhaseFailed",
+});
+const REE_UNFINISHED = new Set(["planned", "confirmed", "running", "validating", "ready_to_switch"]);
+
+export function shortFingerprint(value) {
+  const hash = typeof value === "string" ? value.split(":").pop() : "";
+  return hash ? hash.slice(0, 12) : "—";
+}
+
+function formatDurationMs(ms, lang) {
+  if (!Number.isFinite(ms) || ms <= 0) return "—";
+  const seconds = Math.round(ms / 1000);
+  if (seconds < 90) return `${seconds} s`;
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 90) return `${minutes} min`;
+  const hours = Math.round(minutes / 6) / 10;
+  return `${hours.toLocaleString(lang === "de" ? "de-DE" : "en-US")} h`;
+}
+
+/** The draft target the form holds, filled from the catalog where the operator has not chosen yet. */
+export function resolveReembeddingDraft(draft, reemb) {
+  const targets = Array.isArray(reemb?.targets) ? reemb.targets : [];
+  const locals = targets.filter((entry) => entry.kind === "local");
+  const remotes = targets.filter((entry) => entry.kind === "remote");
+  const kind = ["local", "openai", "endpoint"].includes(draft?.kind) ? draft.kind : "local";
+  const out = { kind, probe: draft?.probe === true, apiKeyEnv: draft?.apiKeyEnv || "", baseUrl: draft?.baseUrl || "" };
+  if (kind === "local") {
+    out.profile = draft?.profile && locals.some((entry) => entry.id === draft.profile)
+      ? draft.profile
+      : (locals.find((entry) => entry.current !== true) || locals[0])?.id || "";
+    const entry = locals.find((candidate) => candidate.id === out.profile);
+    return { ...out, provider: "local-transformers", model: entry?.model || "", dimensions: entry?.dimensions ?? null, current: entry?.current === true };
+  }
+  if (kind === "openai") {
+    const model = draft?.model && remotes.some((entry) => entry.model === draft.model) ? draft.model : remotes[0]?.model || "";
+    const entry = remotes.find((candidate) => candidate.model === model);
+    const wanted = Number.parseInt(draft?.dimensions, 10);
+    const dimensions = Number.isSafeInteger(wanted) && wanted > 0 && entry?.dimensionMode !== "fixed" ? wanted : (entry?.defaultDimensions ?? null);
+    return { ...out, provider: "openai", model, dimensions, entry, current: entry?.current === true && dimensions === (reemb?.activeDimensions ?? null) };
+  }
+  const wanted = Number.parseInt(draft?.dimensions, 10);
+  return { ...out, provider: "openai-compatible", model: String(draft?.model || "").trim(), dimensions: Number.isSafeInteger(wanted) && wanted > 0 ? wanted : null, current: false };
+}
+
+/** Form fields (snake_case, as the action expects them) for a resolved draft. */
+export function reembeddingDraftPayload(draft) {
+  if (draft.kind === "local") return { profile: draft.profile };
+  if (draft.kind === "openai") {
+    return { provider: "openai", model: draft.model, ...(draft.dimensions ? { dimensions: draft.dimensions } : {}) };
+  }
+  return {
+    provider: "openai-compatible",
+    model: draft.model,
+    ...(draft.dimensions ? { dimensions: draft.dimensions } : {}),
+    ...(draft.apiKeyEnv.trim() ? { api_key_env: draft.apiKeyEnv.trim() } : {}),
+    ...(draft.baseUrl.trim() ? { base_url: draft.baseUrl.trim() } : {}),
+  };
+}
+
+function estimateMatchesDraft(estimate, draft) {
+  const target = estimate?.target;
+  if (!target || !draft) return false;
+  return target.provider === draft.provider && target.model === draft.model
+    && (draft.dimensions === null || draft.dimensions === target.dimensions);
+}
+
+function renderReembeddingEstimate(doc, estimate, { t, lang }) {
+  const totals = estimate.totals || {};
+  const price = estimate.price || {};
+  const priceText = price.known === true
+    ? (price.amount === 0 ? t("reePriceLocal") : `${price.currency || "USD"} ${formatNumber(price.amount, lang)}`)
+    : t("reePriceUnknown");
+  const duration = estimate.duration?.estimatedMs ? formatDurationMs(estimate.duration.estimatedMs, lang) : t("reeDurationUnknown");
+  return el(doc, "article", { className: "pb-card", "data-reembedding-estimate": "true" },
+    el(doc, "h3", { className: "pb-card-title", text: t("reeEstimateTitle") }),
+    el(doc, "dl", { className: "pb-dl" },
+      el(doc, "dt", { text: t("reeRows") }), el(doc, "dd", { className: "pb-num", text: formatNumber(totals.rows, lang) }),
+      el(doc, "dt", { text: t("reeTokens") }), el(doc, "dd", { className: "pb-num", text: formatNumber(totals.tokens, lang) }),
+      el(doc, "dt", { text: t("reePrice") }), el(doc, "dd", { text: priceText }),
+      el(doc, "dt", { text: t("reeDisk") }), el(doc, "dd", { text: `${formatBytes(totals.requiredFreeBytes, lang)} / ${formatBytes(totals.freeBytes, lang)}` }),
+      el(doc, "dt", { text: t("reeDuration") }), el(doc, "dd", { text: duration }),
+    ),
+    Array.isArray(estimate.warnings) ? estimate.warnings.map((warning) => el(doc, "div", { className: "pb-muted pb-text-sm", text: warning })) : null,
+  );
+}
+
+function renderReembeddingProgress(doc, progress, { t, lang, reemb }) {
+  if (!progress) return null;
+  const phaseKey = REE_PHASE_KEYS[progress.phase];
+  const rows = [
+    [t("reePhase"), `${phaseKey ? t(phaseKey) : (progress.phase || "—")}${progress.paused ? ` (${t("reePaused")})` : ""}`],
+    [t("lblProgress"), `${formatNumber(progress.rowsDone, lang)} / ${formatNumber(progress.rowsTotal, lang)}${Number.isFinite(progress.percent) ? ` (${Math.round(progress.percent)} %)` : ""}`],
+  ];
+  if (Number.isFinite(progress.pass) && progress.pass > 0) rows.push([t("reePass"), String(progress.pass)]);
+  if (Number.isFinite(progress.rowsPerSec) && progress.rowsPerSec > 0) rows.push([t("reeSpeed"), `${formatNumber(Math.round(progress.rowsPerSec * 10) / 10, lang)} / s`]);
+  if (Number.isFinite(progress.etaMs) && progress.etaMs > 0) rows.push([t("reeEta"), formatDurationMs(progress.etaMs, lang)]);
+  if (Number.isFinite(progress.changes) && progress.changes > 0) rows.push([t("reeChanges"), formatNumber(progress.changes, lang)]);
+  return el(doc, "div", { "data-reembedding-progress": "true", style: { display: "flex", flexDirection: "column", gap: "8px" } },
+    el(doc, "h3", { className: "pb-card-title", text: t("reeProgressTitle") }),
+    el(doc, "dl", { className: "pb-dl" }, rows.map(([label, value]) => [el(doc, "dt", { text: label }), el(doc, "dd", { className: "pb-num", text: value })])),
+    Number(progress.rowsTotal) > 0 ? renderProgress(doc, progress.rowsDone, progress.rowsTotal, progress.paused ? "is-warn" : "") : null,
+  );
+}
+
+export function renderEmbeddingCard(doc, ctx) {
+  const { status, controlUi, state, setState, t, lang, canWriteAll, canAdminAll, busyKeys, runAction, confirmAction } = ctx;
+  const reemb = controlUi?.reembedding;
+  if (!reemb || typeof reemb !== "object") return null;
+  const caps = reemb.capabilities || {};
+  const embedding = status.providers?.embedding || {};
+  const migration = status.reembeddingWorkflow?.migration || null;
+  const record = migration?.id && Array.isArray(reemb.migrations) ? reemb.migrations.find((entry) => entry.id === migration.id) : null;
+  const migState = migration?.state || null;
+  const draft = resolveReembeddingDraft(state.reDraft, { ...reemb, activeDimensions: embedding.dimensions ?? null });
+  const payload = reembeddingDraftPayload(draft);
+  const estimateOk = estimateMatchesDraft(reemb.estimate, draft);
+  const busy = busyKeys.has("reembed");
+  const patchDraft = (patch, silent = false) => setState({ reDraft: { ...(state.reDraft || {}), ...patch } }, silent ? { silent: true } : {});
+  const locals = (reemb.targets || []).filter((entry) => entry.kind === "local");
+  const remotes = (reemb.targets || []).filter((entry) => entry.kind === "remote");
+  const canTarget = canAdminAll && (caps.estimate || caps.run);
+
+  const identity = el(doc, "dl", { className: "pb-dl", "data-reembedding-identity": "true" },
+    el(doc, "dt", { text: t("lblProvider") }), el(doc, "dd", null, el(doc, "code", { text: embedding.provider || "—" })),
+    el(doc, "dt", { text: t("lblModel") }), el(doc, "dd", { text: embedding.model || "—" }),
+    el(doc, "dt", { text: t("reeDimensions") }), el(doc, "dd", { className: "pb-num", text: embedding.dimensions ?? "—" }),
+    el(doc, "dt", { text: t("reeFingerprint") }), el(doc, "dd", null, el(doc, "code", { text: shortFingerprint(embedding.fingerprint) })),
+  );
+
+  const field = (label, control, hint) => el(doc, "label", { className: "pb-setting-row" },
+    el(doc, "span", { className: "pb-setting-label", text: label }), control,
+    hint ? el(doc, "span", { className: "pb-setting-help", text: hint }) : null);
+  const fields = [];
+  if (draft.kind === "local") {
+    fields.push(field(t("reeProfile"), el(doc, "select", {
+      className: "pb-select", "aria-label": t("reeProfile"), disabled: busy,
+      onChange: (e) => patchDraft({ profile: e.target.value }),
+    }, locals.map((entry) => el(doc, "option", {
+      value: entry.id, selected: entry.id === draft.profile,
+      text: `${entry.id} (${entry.dimensions}d)${entry.current ? " *" : ""}`,
+    })))));
+  } else if (draft.kind === "openai") {
+    fields.push(field(t("reeModel"), el(doc, "select", {
+      className: "pb-select", "aria-label": t("reeModel"), disabled: busy,
+      onChange: (e) => patchDraft({ model: e.target.value, dimensions: "" }),
+    }, remotes.map((entry) => el(doc, "option", { value: entry.model, selected: entry.model === draft.model, text: entry.model })))));
+    const entry = draft.entry;
+    if (entry && entry.dimensionMode !== "fixed") {
+      fields.push(field(t("reeDimensions"), el(doc, "input", {
+        type: "number", className: "pb-input pb-num", min: "1", max: String(entry.maxDimensions || 4096), step: "1",
+        value: draft.dimensions ?? "", "aria-label": t("reeDimensions"), disabled: busy,
+        onInput: (e) => patchDraft({ dimensions: e.target.value }, true),
+      })));
+    }
+  } else {
+    fields.push(field(t("reeBaseUrl"), el(doc, "input", {
+      type: "url", className: "pb-input", placeholder: "https://embeddings.example.com/v1", value: draft.baseUrl,
+      "aria-label": t("reeBaseUrl"), disabled: busy, onInput: (e) => patchDraft({ baseUrl: e.target.value }, true),
+      // The egress step depends on the host: show it once the field is left (a render per keystroke would drop the focus).
+      onChange: (e) => patchDraft({ baseUrl: e.target.value }),
+    })));
+    fields.push(field(t("reeModel"), el(doc, "input", {
+      type: "text", className: "pb-input", value: draft.model, "aria-label": t("reeModel"), disabled: busy,
+      onInput: (e) => patchDraft({ model: e.target.value }, true),
+    })));
+    fields.push(field(t("reeDimensions"), el(doc, "input", {
+      type: "number", className: "pb-input pb-num", min: "1", step: "1", value: draft.dimensions ?? "",
+      "aria-label": t("reeDimensions"), disabled: busy, onInput: (e) => patchDraft({ dimensions: e.target.value }, true),
+    })));
+    fields.push(field(t("reeApiKeyEnv"), el(doc, "input", {
+      type: "text", className: "pb-input", placeholder: "EMBEDDING_API_KEY", value: draft.apiKeyEnv,
+      "aria-label": t("reeApiKeyEnv"), disabled: busy, onInput: (e) => patchDraft({ apiKeyEnv: e.target.value }, true),
+    }), t("reeApiKeyEnvHint")));
+  }
+
+  // 7.27.0: an own address needs a per-host acknowledgement before probe and plan (server-enforced; this card only offers it).
+  const egressHost = (() => {
+    if (draft.kind !== "endpoint" || !draft.baseUrl.trim()) return null;
+    try { return new URL(draft.baseUrl.trim()).host.toLowerCase(); } catch { return null; }
+  })();
+  const egressAcked = egressHost !== null && Array.isArray(reemb.egress) && reemb.egress.some((entry) => String(entry.host).toLowerCase() === egressHost);
+  const egressBlocked = egressHost !== null && !egressAcked;
+  const egressNode = canTarget && caps.egress && egressHost
+    ? el(doc, "div", { className: "pb-row", "data-reembedding-egress": egressAcked ? "acknowledged" : "required", style: { flexDirection: "column", alignItems: "flex-start", gap: "6px" } },
+        el(doc, "strong", { text: t("reeEgressTitle") }),
+        el(doc, "div", { className: "pb-muted pb-text-sm", text: egressAcked ? t("reeEgressOk", { host: egressHost }) : t("reeEgressBody", { host: egressHost }) }),
+        el(doc, "button", {
+          type: "button", className: `pb-btn${egressAcked ? "" : " pb-btn-primary"}`, disabled: busy,
+          text: egressAcked ? t("reeEgressRevokeBtn") : t("reeEgressAckBtn"),
+          onClick: () => confirmAction({
+            title: egressAcked ? t("reeEgressRevokeBtn") : t("reeEgressConfirmTitle"),
+            body: egressAcked ? t("reeEgressConfirmRevokeBody", { host: egressHost }) : t("reeEgressConfirmBody", { host: egressHost }),
+            danger: egressAcked,
+            onConfirm: () => runAction("reembed", egressAcked ? "reembedding.egress.revoke" : "reembedding.egress.ack", { base_url: draft.baseUrl.trim(), ...(egressAcked ? {} : { acknowledge: "yes" }) }),
+          }),
+        }),
+      )
+    : null;
+
+  const targetForm = canTarget
+    ? el(doc, "article", { className: "pb-card", "data-reembedding-target": "true" },
+        el(doc, "h3", { className: "pb-card-title", text: t("reeTargetTitle") }),
+        renderSegmented(doc, {
+          ariaLabel: t("reeTargetTitle"), value: draft.kind, disabled: busy,
+          options: [{ value: "local", label: t("reeKindLocal") }, { value: "openai", label: t("reeKindOpenai") }, { value: "endpoint", label: t("reeKindEndpoint") }],
+          onChange: (kind) => patchDraft({ kind }),
+        }),
+        fields,
+        egressNode,
+        draft.kind !== "local"
+          ? el(doc, "label", { className: "pb-checkbox-label" },
+              el(doc, "input", { type: "checkbox", checked: draft.probe && !egressBlocked, disabled: busy || egressBlocked, onChange: (e) => patchDraft({ probe: e.target.checked }) }),
+              t("reeProbe"))
+          : null,
+        draft.current ? el(doc, "div", { className: "pb-muted", text: t("reeCurrentTarget") }) : null,
+        el(doc, "div", { className: "pb-row" },
+          caps.estimate
+            ? el(doc, "button", {
+                type: "button", className: "pb-btn", disabled: busy || !draft.model,
+                text: t("reeEstimateBtn"),
+                onClick: () => runAction("reembed", "reembedding.estimate", { ...payload, ...(draft.probe && !egressBlocked && draft.kind !== "local" ? { probe: "yes" } : {}) }),
+              })
+            : null,
+          caps.run && (!migration?.id || !REE_UNFINISHED.has(migState))
+            ? el(doc, "button", {
+                type: "button", className: "pb-btn pb-btn-primary",
+                disabled: busy || draft.current || egressBlocked || (caps.estimate && !estimateOk),
+                text: t("reePlanBtn"),
+                onClick: () => runAction("reembed", "reembedding.plan", payload),
+              })
+            : null,
+        ),
+        egressBlocked && egressNode ? el(doc, "div", { className: "pb-muted pb-text-sm", text: t("reeEgressBlocked") }) : null,
+        caps.estimate && !estimateOk ? el(doc, "div", { className: "pb-muted pb-text-sm", text: t("reeEstimateFirst") }) : null,
+      )
+    : null;
+
+  const estimateNode = reemb.estimate && estimateOk ? renderReembeddingEstimate(doc, reemb.estimate, { t, lang }) : null;
+
+  // Job controls for the current migration.
+  const jobButtons = [];
+  const progress = reemb.progress;
+  if (canAdminAll && migration?.id) {
+    const id = migration.id;
+    const button = (text, onClick, extra = {}) => el(doc, "button", {
+      type: "button", className: `pb-btn${extra.primary ? " pb-btn-primary" : ""}${extra.danger ? " pb-btn-danger" : ""}`,
+      disabled: busy || extra.disabled === true, text, onClick,
+    });
+    const runLabel = migState === "planned" || migState === "confirmed" ? t("reeRunBtn") : t("reeResumeBtn");
+    const askRun = () => confirmAction({
+      title: t("reeConfirmRunTitle"),
+      body: t("reeConfirmRunBody", {
+        target: `${record?.target?.model || "—"} (${record?.target?.dimensions ?? migration.targetDimensions ?? "?"}d)`,
+        price: reemb.estimate?.price?.known === true ? (reemb.estimate.price.amount === 0 ? t("reePriceLocal") : `${reemb.estimate.price.currency || "USD"} ${formatNumber(reemb.estimate.price.amount, lang)}`) : t("reePriceUnknown"),
+      }),
+      danger: false,
+      onConfirm: () => runAction("reembed", "reembedding.run", { migration: id }),
+    });
+    const askCancel = () => confirmAction({
+      title: t("reeConfirmCancelTitle"), body: t("reeConfirmCancelBody", { id }), danger: true,
+      onConfirm: () => runAction("reembed", "reembedding.cancel", { migration: id }),
+    });
+    if (REE_UNFINISHED.has(migState)) {
+      if (caps.run && ["planned", "confirmed"].includes(migState)) jobButtons.push(button(runLabel, askRun, { primary: true }));
+      if (caps.run && ["running", "validating"].includes(migState)) {
+        if (reemb.active && !progress?.paused) {
+          if (caps.pause) jobButtons.push(button(t("reePauseBtn"), () => runAction("reembed", "reembedding.pause", { migration: id })));
+        } else {
+          jobButtons.push(button(runLabel, askRun, { primary: true }));
+        }
+      }
+      if (migState === "ready_to_switch" && caps.catchup) {
+        jobButtons.push(button(t("reeCatchUpBtn"), () => confirmAction({
+          title: t("reeConfirmCatchUpTitle"), body: t("reeConfirmCatchUpBody", { id }), danger: false,
+          onConfirm: () => runAction("reembed", "reembedding.catchup", { migration: id }),
+        })));
+      }
+      if (migState === "ready_to_switch") {
+        jobButtons.push(button(t("embSwitchBtn"), () => confirmAction({
+          title: t("embConfirmSwitchTitle"),
+          body: t("embConfirmSwitchBody", { id, dims: migration.targetDimensions ?? "?" }),
+          danger: false,
+          onConfirm: () => runAction("reembed", "reembedding.switch", { migration: id }),
+        }), { primary: true }));
+      }
+      if (caps.cancel) jobButtons.push(button(t("reeCancelBtn"), askCancel, { danger: true }));
+    } else if (["failed", "cancelled", "rolled_back"].includes(migState) && caps.discard) {
+      jobButtons.push(button(t("reeDiscardBtn"), () => confirmAction({
+        title: t("reeConfirmDiscardTitle"), body: t("reeConfirmDiscardBody", { id }), danger: true,
+        onConfirm: () => runAction("reembed", "reembedding.discard", { migration: id }),
+      }), { danger: true }));
+    } else if (migState === "completed" && caps.switchback && record?.targetActive) {
+      const acknowledged = state.reAckLostWrites === id;
+      jobButtons.push(el(doc, "label", { className: "pb-checkbox-label" },
+        el(doc, "input", { type: "checkbox", checked: acknowledged, disabled: busy, onChange: (e) => setState({ reAckLostWrites: e.target.checked ? id : null }) }),
+        t("reeAckLostWrites")));
+      jobButtons.push(button(t("reeSwitchBackBtn"), () => confirmAction({
+        title: t("reeConfirmSwitchBackTitle"), body: t("reeConfirmSwitchBackBody", { id }), danger: true,
+        onConfirm: () => runAction("reembed", "reembedding.switchback", { migration: id, acknowledge: "yes" }),
+      }), { danger: true, disabled: !acknowledged }));
+    }
+  }
+
+  const neoNode = renderReembeddingNeo(doc, ctx, { reemb, caps, migration, migState, busy });
+  const cleanupNode = renderReembeddingCleanup(doc, ctx, { reemb, caps, busy });
+  const adminNotice = !canAdminAll && canWriteAll
+    ? el(doc, "div", { className: "pb-banner is-info", role: "status", "data-admin-required": "true" }, richText(doc, t("embAdminRequired")))
+    : null;
+  const history = Array.isArray(reemb.migrations) ? reemb.migrations.filter((entry) => entry.id !== migration?.id).slice(-4).reverse() : [];
+
+  return el(doc, "section", { className: "pb-panel", "data-reembedding-card": "true" },
+    el(doc, "div", { className: "pb-panel-head" },
+      el(doc, "div", null,
+        el(doc, "h2", { className: "pb-panel-title", text: t("reeCardTitle") }),
+        el(doc, "p", { className: "pb-panel-desc", text: t("reeCardDesc") }),
+      ),
+      renderBadge(doc, migState || "current", lang),
+    ),
+    el(doc, "h3", { className: "pb-card-title", text: t("reeActiveTitle") }),
+    identity,
+    targetForm,
+    estimateNode,
+    renderReembeddingProgress(doc, progress, { t, lang, reemb }),
+    neoNode,
+    migration?.failureCode ? el(doc, "div", { className: "pb-banner is-danger", text: t("embFailureCode", { code: migration.failureCode }) }) : null,
+    record?.error?.message ? el(doc, "div", { className: "pb-muted pb-text-sm", text: record.error.message }) : null,
+    adminNotice,
+    jobButtons.length ? el(doc, "div", { className: "pb-row", "data-reembedding-controls": "true" }, ...jobButtons) : null,
+    history.length
+      ? el(doc, "details", { className: "pb-adv-drawer" },
+          el(doc, "summary", { text: t("reeHistoryTitle") }),
+          el(doc, "ul", { className: "pb-choice-list" }, history.map((entry) => el(doc, "li", { className: "pb-choice-item" },
+            el(doc, "code", { text: entry.id }),
+            el(doc, "span", { className: "pb-muted", text: `${entry.source?.model || "—"} → ${entry.target?.model || "—"}` }),
+            renderBadge(doc, entry.state, lang),
+          ))),
+        )
+      : null,
+    cleanupNode,
+  );
+}
+
+const REE_NEO_STATE_KEYS = Object.freeze({
+  pending: "reeNeoStatePending", running: "reeNeoStateRunning", paused: "reeNeoStatePaused",
+  complete: "reeNeoStateComplete", skipped: "reeNeoStateSkipped", failed: "reeNeoStateFailed",
+});
+
+/** Neo step of the Embedding card: status and progress for everyone, start, pause and skip for operator.admin. */
+function renderReembeddingNeo(doc, ctx, { reemb, caps, migration, migState, busy }) {
+  const { t, lang, canAdminAll, runAction, confirmAction } = ctx;
+  const neo = reemb.neo;
+  if (!neo || typeof neo !== "object" || !migration?.id) return null;
+  const id = migration.id;
+  const unfinished = REE_UNFINISHED.has(migState);
+  if (!unfinished && neo.state === "pending") return null;
+  const stateKey = REE_NEO_STATE_KEYS[neo.state];
+  const rows = [[t("reeNeoState"), `${stateKey ? t(stateKey) : neo.state}${neo.adopted ? ` (${t("reeNeoAdopted")})` : ""}`]];
+  if (Number(neo.rowsTotal) > 0) rows.push([t("lblProgress"), `${formatNumber(neo.rowsDone, lang)} / ${formatNumber(neo.rowsTotal, lang)}${Number.isFinite(neo.percent) ? ` (${Math.round(neo.percent)} %)` : ""}`]);
+  if (Number.isFinite(neo.rowsPerSec) && neo.rowsPerSec > 0) rows.push([t("reeSpeed"), `${formatNumber(Math.round(neo.rowsPerSec * 10) / 10, lang)} / s`]);
+  if (Number.isFinite(neo.etaMs) && neo.etaMs > 0) rows.push([t("reeEta"), formatDurationMs(neo.etaMs, lang)]);
+  const button = (text, onClick, extra = {}) => el(doc, "button", {
+    type: "button", className: `pb-btn${extra.primary ? " pb-btn-primary" : ""}`, disabled: busy, text, onClick,
+  });
+  const buttons = [];
+  if (canAdminAll && caps.neo && unfinished && !neo.adopted && neo.state !== "skipped") {
+    if (neo.active) {
+      buttons.push(button(t("reeNeoPauseBtn"), () => runAction("reembed", "reembedding.neopause", { migration: id })));
+    } else if (neo.state !== "complete") {
+      buttons.push(button(neo.state === "pending" ? t("reeNeoRunBtn") : t("reeNeoResumeBtn"), () => confirmAction({
+        title: t("reeConfirmNeoRunTitle"), body: t("reeConfirmNeoRunBody"), danger: false,
+        onConfirm: () => runAction("reembed", "reembedding.neorun", { migration: id }),
+      }), { primary: true }));
+    }
+    if (!neo.active && neo.state !== "complete") {
+      buttons.push(button(t("reeNeoSkipBtn"), () => confirmAction({
+        title: t("reeConfirmNeoSkipTitle"), body: t("reeConfirmNeoSkipBody", { id }), danger: true,
+        onConfirm: () => runAction("reembed", "reembedding.neoskip", { migration: id, acknowledge: "yes" }),
+      })));
+    }
+  }
+  const workspaces = Array.isArray(neo.workspaces) ? neo.workspaces : [];
+  return el(doc, "div", { "data-reembedding-neo": "true", style: { display: "flex", flexDirection: "column", gap: "8px" } },
+    el(doc, "h3", { className: "pb-card-title", text: t("reeNeoTitle") }),
+    el(doc, "p", { className: "pb-muted pb-text-sm", text: t("reeNeoDesc") }),
+    el(doc, "dl", { className: "pb-dl" }, rows.map(([label, value]) => [el(doc, "dt", { text: label }), el(doc, "dd", { className: "pb-num", text: value })])),
+    Number(neo.rowsTotal) > 0 ? renderProgress(doc, neo.rowsDone, neo.rowsTotal, neo.state === "paused" ? "is-warn" : "") : null,
+    workspaces.length
+      ? el(doc, "ul", { className: "pb-choice-list" }, workspaces.map((w) => el(doc, "li", { className: "pb-choice-item pb-text-sm", text: t("reeNeoWorkspace", {
+          name: w.name, done: w.done ?? 0, total: w.total ?? 0, behavior: w.behavior ?? 0, turn: w.turn ?? 0, stale: w.stale ?? 0, missing: w.missing ?? 0,
+        }) })))
+      : null,
+    neo.error?.message ? el(doc, "div", { className: "pb-banner is-danger", text: neo.error.message }) : null,
+    buttons.length ? el(doc, "div", { className: "pb-row", "data-reembedding-neo-controls": "true" }, ...buttons) : null,
+  );
+}
+
+/** Cleanup of unused generation folders: dry run and confirmed delete (operator.admin), plus the last report. */
+function renderReembeddingCleanup(doc, ctx, { reemb, caps, busy }) {
+  const { t, lang, state, setState, canAdminAll, runAction, confirmAction } = ctx;
+  const report = reemb.cleanup && typeof reemb.cleanup === "object" ? reemb.cleanup : null;
+  if (!(canAdminAll && caps.cleanup) && !report) return null;
+  const rawDays = state.reGraceDays;
+  const graceDays = /^\d{1,4}$/.test(String(rawDays ?? "")) && Number(rawDays) <= 3650 ? String(rawDays) : "14";
+  const list = (entries, total) => (entries.length
+    ? el(doc, "ul", { className: "pb-choice-list" }, entries.map((entry) => el(doc, "li", { className: "pb-choice-item pb-text-sm" },
+        el(doc, "code", { text: entry.generation }),
+        el(doc, "span", { className: "pb-muted", text: `${formatBytes(entry.bytes, lang)}${Number.isFinite(entry.ageDays) ? `, ${entry.ageDays} d` : ""}` }))))
+    : el(doc, "div", { className: "pb-muted pb-text-sm", text: total === 0 ? t("reeCleanupNone") : "" }));
+  let reportNode = null;
+  if (report) {
+    const keptText = Object.entries(report.kept || {}).map(([reason, count]) => `${reason}: ${count}`).join(", ") || t("reeCleanupNone");
+    reportNode = el(doc, "div", { "data-reembedding-cleanup-report": "true", style: { display: "flex", flexDirection: "column", gap: "6px" } },
+      el(doc, "h4", { className: "pb-card-title", text: report.dryRun ? t("reeCleanupDryTitle") : t("reeCleanupDoneTitle") }),
+      el(doc, "div", { className: "pb-text-sm", text: report.dryRun ? t("reeCleanupCandidates") : t("reeCleanupRemoved") }),
+      report.dryRun ? list(report.candidates || [], report.candidateCount) : list(report.removed || [], report.removedCount),
+      Array.isArray(report.failed) && report.failed.length
+        ? el(doc, "div", { className: "pb-banner is-danger", text: `${t("reeCleanupFailed")}: ${report.failed.map((entry) => `${entry.generation} (${entry.code || "?"})`).join(", ")}` })
+        : null,
+      el(doc, "div", { className: "pb-muted pb-text-sm", text: `${t("reeCleanupKept")}: ${keptText}` }),
+    );
+  }
+  const controls = canAdminAll && caps.cleanup
+    ? el(doc, "div", { className: "pb-row", "data-reembedding-cleanup-controls": "true" },
+        el(doc, "label", { className: "pb-setting-row" },
+          el(doc, "span", { className: "pb-setting-label", text: t("reeGraceDays") }),
+          el(doc, "input", {
+            type: "number", className: "pb-input pb-num", min: "0", max: "3650", step: "1", value: graceDays,
+            "aria-label": t("reeGraceDays"), disabled: busy,
+            onInput: (e) => setState({ reGraceDays: e.target.value }, { silent: true }),
+          })),
+        el(doc, "button", {
+          type: "button", className: "pb-btn", disabled: busy, text: t("reeCleanupDryBtn"),
+          onClick: () => runAction("reembed", "reembedding.cleanup", { grace_days: graceDays }),
+        }),
+        el(doc, "button", {
+          type: "button", className: "pb-btn pb-btn-danger", disabled: busy || !(report && report.dryRun && report.candidateCount > 0), text: t("reeCleanupApplyBtn"),
+          onClick: () => confirmAction({
+            title: t("reeConfirmCleanupTitle"), body: t("reeConfirmCleanupBody", { days: graceDays }), danger: true,
+            onConfirm: () => runAction("reembed", "reembedding.cleanup", { grace_days: graceDays, apply: "yes", acknowledge: "yes" }),
+          }),
+        }))
+    : null;
+  return el(doc, "div", { "data-reembedding-cleanup": "true", style: { display: "flex", flexDirection: "column", gap: "8px" } },
+    el(doc, "h3", { className: "pb-card-title", text: t("reeCleanupTitle") }),
+    el(doc, "p", { className: "pb-muted pb-text-sm", text: t("reeCleanupDesc") }),
+    controls,
+    reportNode,
+  );
 }
 
 /* --------------------------------------------------------------------------
  * VIEW 5: Embeddings & Migration
  * -------------------------------------------------------------------------- */
+/* --------------------------------------------------------------------------
+ * Card "Local instance" (7.27.0): purposes, endpoints, local fallback.
+ * Data comes from plur1bus.instance.status (state.instance); every change is an
+ * admin-tier instance.* action. The card exists only while the status carries
+ * `localInference`, i.e. while a localInference block is configured.
+ * -------------------------------------------------------------------------- */
+const INSTANCE_USES = Object.freeze([
+  ["decision", "instUseDecision"], ["embeddingTarget", "instUseEmbeddingTarget"], ["mediaEmbedding", "instUseMediaEmbedding"],
+  ["imageDescription", "instUseImageDescription"],
+]);
+const INSTANCE_MODES = Object.freeze([["off", "instModeOff"], ["auto", "instModeAuto"], ["gpu", "instModeGpu"], ["local", "instModeLocal"]]);
+const INSTANCE_BADGE_STATE = Object.freeze({
+  healthy: "ok", degraded: "degraded", down: "failed", blocked: "blocked", disabled: "disabled", probing: "validating", unknown: "unknown",
+});
+const INSTANCE_ENDPOINT_ID = /^[a-z][a-z0-9-]{0,31}$/;
+
+/** Host part of an address as the dashboard shows it for the egress confirmation; "" when it is no address. */
+export function instanceHostOf(baseUrl) {
+  try {
+    const url = new URL(String(baseUrl || "").trim());
+    return /^https?:$/.test(url.protocol) ? url.host : "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Add-form draft to the strictly typed payload of `instance.add`. Returns null while id or address are missing or
+ * malformed. Only the name of a key variable is carried, never a key.
+ */
+export function instanceAddPayload(draft) {
+  const d = draft || {};
+  const id = String(d.id || "").trim();
+  const baseUrl = String(d.baseUrl || "").trim();
+  if (!INSTANCE_ENDPOINT_ID.test(id) || !instanceHostOf(baseUrl)) return null;
+  const payload = { id, baseUrl };
+  for (const [key, name] of [["label", "label"], ["backend", "backend"], ["model", "model"], ["apiKeyEnv", "apiKeyEnv"], ["embeddingProfile", "embeddingProfile"], ["modelSha256", "modelSha256"]]) {
+    const value = String(d[key] ?? "").trim();
+    if (value) payload[name] = value;
+  }
+  for (const key of ["priority", "timeoutMs"]) {
+    const value = String(d[key] ?? "").trim();
+    if (value) {
+      if (!/^\d{1,9}$/.test(value)) return null;
+      payload[key] = value;
+    }
+  }
+  if (d.acknowledge === true) payload.acknowledge = "yes";
+  return payload;
+}
+
+export function renderInstanceCard(doc, ctx) {
+  const { status, state, setState, t, lang, canAdminAll, busyKeys, runAction, confirmAction } = ctx;
+  const blockInStatus = Boolean(status?.localInference) && typeof status.localInference === "object";
+  // 7.27.0 (F6): without a localInference block the card exists for admins only (empty state with the add form), so the
+  // first endpoint can be set up in the GUI. Everyone else sees nothing, as before.
+  if (!blockInStatus && canAdminAll !== true) return null;
+  const raw = state.instance?.data || null;
+  const configured = blockInStatus || raw?.configured === true;
+  const head = el(doc, "div", { className: "pb-panel-head" },
+    el(doc, "div", null,
+      el(doc, "h2", { className: "pb-panel-title", text: t("instTitle") }),
+      el(doc, "p", { className: "pb-panel-desc", text: t("instDesc") })),
+  );
+  const root = (...children) => el(doc, "section", { className: "pb-panel", "data-instance-card": "true" }, head, ...children);
+  if (!raw) {
+    return root(el(doc, "div", { className: "pb-empty", text: state.instance?.error ? t("instUnavailable") : t("instLoading") }));
+  }
+  const emptyState = !configured;
+  const inst = raw.instance || {};
+  const uses = inst.uses || {};
+  const endpoints = Array.isArray(inst.endpoints) ? inst.endpoints : [];
+  const profiles = Array.isArray(inst.profiles) ? inst.profiles : [];
+  const chosen = inst.chosen || {};
+  const chosenOf = (use) => {
+    const key = Object.keys(chosen).find((entry) => entry.startsWith(`${use}:`));
+    const id = key ? chosen[key] : null;
+    if (!id) return "—";
+    return endpoints.find((endpoint) => endpoint.id === id)?.label || (id.startsWith("local:") ? (id.endsWith("embedding") ? t("instSlotEmbedding") : t("instSlotChat")) : id);
+  };
+  const busyAny = [...busyKeys].some((key) => String(key).startsWith("inst:"));
+  const act = (key, action, payload) => runAction(`inst:${key}`, action, payload);
+  const button = (text, onClick, extra = {}) => el(doc, "button", {
+    type: "button", className: `pb-btn pb-btn-sm${extra.primary ? " pb-btn-primary" : ""}${extra.danger ? " pb-btn-danger" : ""}`,
+    disabled: !canAdminAll || busyAny || extra.disabled === true, text, onClick,
+  });
+  const chip = (text, note) => el(doc, "span", { className: "pb-chip", title: note || null },
+    text, note ? el(doc, "span", { className: "pb-chip-note", text: ` (${note})` }) : null);
+
+  // 1. Purposes.
+  // imageDescription has a row only once it is configured, so the table stays as before without it.
+  const usesRows = INSTANCE_USES.filter(([use]) => use !== "imageDescription" || uses.imageDescription !== undefined).map(([use, labelKey]) => {
+    const select = el(doc, "select", {
+      className: "pb-select", "aria-label": t(labelKey), "data-instance-use": use, disabled: !canAdminAll || busyAny,
+      onChange: (event) => {
+        const mode = event.target.value;
+        if (mode !== uses[use]) act(`use-${use}`, "instance.use", { use, mode });
+      },
+    }, INSTANCE_MODES.map(([mode, key]) => el(doc, "option", { value: mode, selected: (uses[use] || "off") === mode, text: t(key) })));
+    return el(doc, "tr", null,
+      el(doc, "th", { scope: "row", text: t(labelKey) }),
+      el(doc, "td", null, select),
+      el(doc, "td", { text: chosenOf(use) }));
+  });
+  const usesTable = el(doc, "div", { className: "pb-table-wrap" }, el(doc, "table", { className: "pb-table", "data-instance-uses": "true" },
+    el(doc, "thead", null, el(doc, "tr", null, [t("instUseColPurpose"), t("instUseColMode"), t("instUseColChosen")].map((h) => el(doc, "th", { text: h })))),
+    el(doc, "tbody", null, usesRows)));
+
+  // 2. Endpoint table with capability chips.
+  const capChips = (endpoint) => {
+    const caps = endpoint.capabilities;
+    if (!caps) return el(doc, "span", { className: "pb-muted", text: t("instCapUnchecked") });
+    const emb = caps.embeddings && typeof caps.embeddings === "object" ? caps.embeddings : null;
+    const out = [];
+    if (caps.chat) out.push(chip(t("instCapChat")));
+    if (caps.systemone) out.push(chip(t("instCapSystemOne")));
+    if (emb?.ok) out.push(chip(t("instCapEmbeddings", { dimensions: emb.dimensions ?? "?", verified: t(`instVerified_${emb.verified || "unverified"}`) })));
+    if (caps.vision === "yes") out.push(chip(t("instCapVision"), t("instCapDetected")));
+    if (caps.audio === "yes") out.push(chip(t("instCapAudio"), t("instCapDetected")));
+    return out.length ? out : el(doc, "span", { className: "pb-muted", text: t("instCapNone") });
+  };
+  const endpointRows = endpoints.map((endpoint) => {
+    const acked = endpoint.egress?.acknowledged === true;
+    const shown = endpoint.state || "unknown";
+    return el(doc, "tr", { "data-instance-endpoint": endpoint.id },
+      el(doc, "td", { className: "pb-num", text: endpoint.priority ?? "—" }),
+      el(doc, "th", { scope: "row" }, endpoint.label || endpoint.id, el(doc, "div", { className: "pb-muted pb-text-sm" }, el(doc, "code", { text: endpoint.id }))),
+      el(doc, "td", { text: endpoint.host || "—" }),
+      el(doc, "td", null, renderBadge(doc, INSTANCE_BADGE_STATE[shown] || "unknown", lang, t(`instState_${shown}`)),
+        endpoint.blocked ? el(doc, "div", { className: "pb-muted pb-text-sm", text: endpoint.blocked }) : null),
+      el(doc, "td", { className: "pb-num", text: Number.isFinite(endpoint.latencyMs) ? `${endpoint.latencyMs} ms` : "—" }),
+      el(doc, "td", null, renderBadge(doc, acked ? "ok" : "blocked", lang, acked ? t("instAcked") : t("instNotAcked"))),
+      el(doc, "td", null, el(doc, "div", { className: "pb-chip-row" }, capChips(endpoint))),
+      el(doc, "td", null, el(doc, "div", { className: "pb-row" },
+        button(t("instProbeBtn"), () => act(`probe-${endpoint.id}`, "instance.probe", { id: endpoint.id })),
+        button(t("instProbeDeepBtn"), () => act(`probe-${endpoint.id}`, "instance.probe", { id: endpoint.id, deep: "yes" })),
+        acked
+          ? button(t("instRevokeBtn"), () => confirmAction({
+              title: t("instConfirmRevokeTitle"), body: t("instConfirmRevokeBody", { host: endpoint.host || endpoint.id }), danger: false,
+              onConfirm: () => act(`egress-${endpoint.id}`, "instance.egress.revoke", { id: endpoint.id }),
+            }))
+          : button(t("instAckBtn"), () => confirmAction({
+              title: t("instConfirmAckTitle"), body: t("instConfirmAckBody", { host: endpoint.host || endpoint.id }), danger: false,
+              onConfirm: () => act(`egress-${endpoint.id}`, "instance.egress.ack", { id: endpoint.id }),
+            }), { primary: true }),
+        button(t("instRemoveBtn"), () => confirmAction({
+          title: t("instConfirmRemoveTitle"), body: t("instConfirmRemoveBody", { id: endpoint.id }), danger: true,
+          onConfirm: () => act(`remove-${endpoint.id}`, "instance.remove", { id: endpoint.id }),
+        }), { danger: true }))));
+  });
+  const endpointTable = endpoints.length
+    ? el(doc, "div", { className: "pb-table-wrap" }, el(doc, "table", { className: "pb-table", "data-instance-endpoints": "true" },
+        el(doc, "thead", null, el(doc, "tr", null, ["instColPriority", "instColEndpoint", "instColHost", "instColState", "instColLatency", "instColEgress", "instColCaps", "instColActions"].map((key) => el(doc, "th", { text: t(key) })))),
+        el(doc, "tbody", null, endpointRows)))
+    : el(doc, "div", { className: "pb-empty", text: t("instNoEndpoints") });
+
+  // 3. Add form with the egress confirmation next to the host it binds to.
+  const draft = state.instDraft || {};
+  const patch = (change, silent = false) => setState({ instDraft: { ...(state.instDraft || {}), ...change } }, silent ? { silent: true } : {});
+  const host = instanceHostOf(draft.baseUrl);
+  const textField = (key, labelKey, extra = {}) => el(doc, "label", { className: "pb-setting-row" },
+    el(doc, "span", { className: "pb-setting-label", text: t(labelKey) }),
+    el(doc, "input", {
+      type: extra.type || "text", className: "pb-input", value: draft[key] ?? "", placeholder: extra.placeholder || null, "aria-label": t(labelKey),
+      disabled: !canAdminAll || busyAny, "data-instance-field": key, onInput: (event) => patch({ [key]: event.target.value }, true),
+    }));
+  const addPayload = instanceAddPayload(emptyState ? { ...draft, acknowledge: false } : draft);
+  const addForm = canAdminAll ? el(doc, "article", { className: "pb-card", "data-instance-add": "true" },
+    el(doc, "h3", { className: "pb-card-title", text: t("instAddTitle") }),
+    textField("id", "instFieldId", { placeholder: "gpu1" }),
+    textField("label", "instFieldLabel"),
+    textField("baseUrl", "instFieldBaseUrl", { type: "url", placeholder: "https://gpu1.example.ts.net:8443" }),
+    el(doc, "label", { className: "pb-setting-row" },
+      el(doc, "span", { className: "pb-setting-label", text: t("instFieldBackend") }),
+      el(doc, "select", {
+        className: "pb-select", "aria-label": t("instFieldBackend"), disabled: busyAny, "data-instance-field": "backend",
+        onChange: (event) => patch({ backend: event.target.value }),
+      }, ["other", "llama-server", "litert-lm"].map((value) => el(doc, "option", { value, selected: (draft.backend || "other") === value, text: value })))),
+    textField("priority", "instFieldPriority"),
+    textField("model", "instFieldModel"),
+    textField("apiKeyEnv", "instFieldKeyEnv", { placeholder: "GPU1_KEY" }),
+    el(doc, "label", { className: "pb-setting-row" },
+      el(doc, "span", { className: "pb-setting-label", text: t("instFieldProfile") }),
+      el(doc, "select", {
+        className: "pb-select", "aria-label": t("instFieldProfile"), disabled: busyAny, "data-instance-field": "embeddingProfile",
+        onChange: (event) => patch({ embeddingProfile: event.target.value }),
+      }, [el(doc, "option", { value: "", selected: !draft.embeddingProfile, text: t("instNoProfile") }),
+        ...profiles.map((profile) => el(doc, "option", { value: profile.id, selected: draft.embeddingProfile === profile.id, text: `${profile.id} (${profile.dimensions ?? "?"}d)` }))])),
+    draft.embeddingProfile ? textField("modelSha256", "instFieldSha") : null,
+    textField("timeoutMs", "instFieldTimeout"),
+    el(doc, "div", { className: "pb-muted pb-text-sm", text: t("instKeyHint") }),
+    // Empty state: the confirmation is its own step after adding (button in the endpoint row), never ticked along.
+    emptyState
+      ? el(doc, "div", { className: "pb-muted pb-text-sm", "data-instance-ack-step": "true", text: t("instAckOwnStep") })
+      : el(doc, "label", { className: "pb-checkbox-label", "data-instance-egress": "true" },
+          el(doc, "input", { type: "checkbox", checked: draft.acknowledge === true, disabled: busyAny, onChange: (event) => patch({ acknowledge: event.target.checked }) }),
+          host ? t("instAckLabel", { host }) : t("instAckNoHost")),
+    draft.showErrors === true && !addPayload ? el(doc, "div", { className: "pb-banner is-warn", "data-instance-incomplete": "true", text: t("instAddIncomplete") }) : null,
+    el(doc, "div", { className: "pb-row" },
+      el(doc, "button", {
+        type: "button", className: "pb-btn pb-btn-primary", disabled: busyAny, text: t("instAddBtn"),
+        // The text fields update the draft without a re-render, so the payload is built from the draft at click time.
+        onClick: async () => {
+          const payload = instanceAddPayload(emptyState ? { ...(state.instDraft || {}), acknowledge: false } : state.instDraft);
+          if (!payload) return setState({ instDraft: { ...(state.instDraft || {}), showErrors: true } });
+          const res = await act("add", "instance.add", payload);
+          if (res?.ok === true) setState({ instDraft: {} });
+          return res;
+        },
+      })))
+    : null;
+
+  // 4. Local fallback: two slots.
+  const models = Array.isArray(raw.models) ? raw.models : [];
+  const slotRows = ["chat", "embedding"].map((slot) => {
+    const info = (raw.slots || {})[slot] || {};
+    const files = info.files || { state: "missing" };
+    const processState = info.process?.state || "idle";
+    const model = slot === "chat" ? models.find((entry) => entry.id === info.model) : null;
+    const downloading = files.state === "downloading" || files.state === "validating";
+    const ready = files.state === "ready";
+    const cells = [
+      el(doc, "th", { scope: "row", text: slot === "chat" ? t("instSlotChat") : t("instSlotEmbedding") }),
+      el(doc, "td", { text: (slot === "chat" ? info.model : info.profile) || "—" }),
+      el(doc, "td", null, renderBadge(doc, ready ? "ready" : files.state === "failed" ? "failed" : downloading ? "downloading" : files.state === "unsupported" ? "disabled" : "missing", lang, t(`instFiles_${files.state}`)),
+        model?.size ? el(doc, "div", { className: "pb-muted pb-text-sm", text: formatBytes(model.size, lang) }) : null,
+        downloading && Number(files.bytesTotal) > 0 ? renderProgress(doc, files.bytesCompleted, files.bytesTotal, "is-warn") : null,
+        files.errorCode ? el(doc, "div", { className: "pb-muted pb-text-sm", text: formatDecisionError(files.errorCode, lang) }) : null),
+      el(doc, "td", null, renderBadge(doc, processState === "running" ? "ready" : processState === "failed" ? "failed" : processState === "idle" || processState === "not-installed" ? "disabled" : "validating", lang, t(`instProc_${processState}`)),
+        info.process?.errorCode ? el(doc, "div", { className: "pb-muted pb-text-sm", text: formatDecisionError(info.process.errorCode, lang) }) : null),
+      el(doc, "td", { text: info.run ? t("instTargetRun") : t("instTargetStop") }),
+    ];
+    const licenseKey = `instance:${slot}`;
+    const needsLicense = model?.requiresLicense === true && !model.acceptedAt && !ready;
+    const accepted = state.remLicenseAck?.has?.(licenseKey) === true;
+    const actions = [];
+    if (slot === "chat" && !ready && !downloading) {
+      actions.push(button(files.state === "interrupted" ? t("instResumeBtn") : t("instInstallBtn"),
+        () => act(`install-${slot}`, "instance.install", { slot, ...(info.model ? { model: info.model } : {}), ...(needsLicense ? { accept_license: true } : {}) }),
+        { primary: true, disabled: needsLicense && !accepted }));
+    }
+    if (downloading) actions.push(button(t("instCancelBtn"), () => act(`cancel-${slot}`, "instance.cancel", { slot })));
+    if (ready && !info.run) actions.push(button(t("instStartBtn"), () => act(`start-${slot}`, "instance.start", { slot }), { primary: true }));
+    if (info.run || ["starting", "running", "restarting"].includes(processState)) actions.push(button(t("instStopBtn"), () => act(`stop-${slot}`, "instance.stop", { slot })));
+    if (processState === "failed") actions.push(button(t("instRestartBtn"), () => act(`restart-${slot}`, "instance.restart", { slot })));
+    if (files.state !== "missing" && !downloading) {
+      actions.push(button(t("instUninstallBtn"), () => confirmAction({
+        title: t("instConfirmUninstallTitle"), body: t("instConfirmUninstallBody", { model: (slot === "chat" ? info.model : info.profile) || slot }), danger: true,
+        onConfirm: () => act(`uninstall-${slot}`, "instance.uninstall", { slot }),
+      }), { danger: true }));
+    }
+    const extras = [];
+    if (needsLicense) {
+      extras.push(el(doc, "label", { className: "pb-checkbox-label", "data-instance-license": slot },
+        el(doc, "input", {
+          type: "checkbox", checked: accepted, disabled: !canAdminAll || busyAny,
+          onChange: (event) => {
+            const next = new Set(state.remLicenseAck || []);
+            if (event.target.checked) next.add(licenseKey); else next.delete(licenseKey);
+            setState({ remLicenseAck: next });
+          },
+        }), t("instLicenseLabel", { license: model.license || "—" })));
+    }
+    if (slot === "embedding" && !ready && !downloading) extras.push(el(doc, "div", { className: "pb-muted pb-text-sm", "data-instance-no-pin": "true", text: t("instNoEmbeddingPin") }));
+    cells.push(el(doc, "td", null, el(doc, "div", { className: "pb-row" }, actions), extras));
+    return el(doc, "tr", { "data-instance-slot": slot }, cells);
+  });
+  const slotTable = el(doc, "div", { className: "pb-table-wrap" }, el(doc, "table", { className: "pb-table", "data-instance-slots": "true" },
+    el(doc, "thead", null, el(doc, "tr", null, ["instColSlot", "instColModel", "instColFiles", "instColProcess", "instColTarget", "instColActions"].map((key) => el(doc, "th", { text: t(key) })))),
+    el(doc, "tbody", null, slotRows)));
+
+  // 5. Queue.
+  const queueLines = [...endpoints, ...(Array.isArray(inst.local) ? inst.local : [])].map((entry) => {
+    const queue = entry.queue || {};
+    const waiting = Object.values(queue.waiting || {}).reduce((sum, value) => sum + (Number(value) || 0), 0);
+    return { id: entry.label || entry.id, inflight: Number(queue.inflight) || 0, waiting };
+  }).filter((entry) => entry.inflight > 0 || entry.waiting > 0);
+
+  if (emptyState) {
+    const hasCatalog = Array.isArray(raw.models) && raw.models.length > 0;
+    return root(
+      el(doc, "div", { className: "pb-empty", "data-instance-empty": "true", text: t("instEmptyHint") }),
+      addForm,
+      hasCatalog ? el(doc, "h3", { className: "pb-card-title", text: t("instLocalTitle") }) : null,
+      hasCatalog ? el(doc, "p", { className: "pb-panel-desc", text: t("instLocalDesc") }) : null,
+      hasCatalog ? slotTable : null,
+    );
+  }
+  return root(
+    raw.valid === false ? el(doc, "div", { className: "pb-banner is-danger", text: t("instInvalid") }) : null,
+    el(doc, "h3", { className: "pb-card-title", text: t("instUsesTitle") }), usesTable,
+    el(doc, "h3", { className: "pb-card-title", text: t("instEndpointsTitle") }), endpointTable,
+    addForm,
+    el(doc, "h3", { className: "pb-card-title", text: t("instLocalTitle") }),
+    el(doc, "p", { className: "pb-panel-desc", text: t("instLocalDesc") }),
+    slotTable,
+    queueLines.length
+      ? el(doc, "div", { className: "pb-muted pb-text-sm", "data-instance-queue": "true" },
+          `${t("instQueueTitle")}: `, queueLines.map((entry) => `${entry.id} ${t("instQueueLine", { inflight: entry.inflight, waiting: entry.waiting })}`).join("; "))
+      : null,
+    el(doc, "div", { className: "pb-muted pb-text-sm", text: t("instEmbeddingHint") }),
+    canAdminAll ? null : el(doc, "div", { className: "pb-muted pb-text-sm", "data-instance-readonly": "true" }, richText(doc, t("instReadOnly"))),
+  );
+}
+
+export const MEDIA_LIMIT_NAMES = Object.freeze(["maxFileBytes", "maxAudioSeconds", "maxImagePixels", "maxBlobBytes", "maxStoreBytes"]);
+const MEDIA_LIMIT_MAX = 1_099_511_627_776;
+const MEDIA_MODALITIES = Object.freeze(["image", "audio"]);
+const MEDIA_CHAT_KINDS = Object.freeze(["direct", "group"]);
+const MEDIA_CODE_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+// Profile ids may carry dots (lib/local-inference/profiles.js PROFILE_ID_RE); the target list of the re-embedding group uses this wider form.
+const MEDIA_PROFILE_ID_RE = /^[a-z][a-z0-9._-]{0,47}$/;
+/** Ids of a migration run: they travel inside requests only and are never shown. */
+const MEDIA_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+/** Model names shown in placeholders: like a code, with dots and colons for tags, never a path or free text. */
+const MEDIA_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+
+/**
+ * Positive whole number from a text field (digits only), or null.
+ * @param {unknown} value Field text.
+ * @param {number} [max] Upper bound.
+ * @returns {number|null}
+ */
+export function mediaPositiveInt(value, max = MEDIA_LIMIT_MAX) {
+  const text = String(value ?? "").trim();
+  if (!/^\d{1,13}$/.test(text)) return null;
+  const n = Number(text);
+  return Number.isSafeInteger(n) && n > 0 && n <= max ? n : null;
+}
+
+/**
+ * Operating limits the administrator typed into the card; empty fields are left out.
+ * @param {object|undefined} draft Card draft (`lim_<name>` keys).
+ * @returns {{limits: object, invalid: boolean}}
+ */
+export function mediaLimitsPayload(draft) {
+  const limits = {};
+  let invalid = false;
+  for (const name of MEDIA_LIMIT_NAMES) {
+    const raw = draft?.[`lim_${name}`];
+    if (raw === undefined || String(raw).trim() === "") continue;
+    const n = mediaPositiveInt(raw);
+    if (n === null) invalid = true; else limits[name] = n;
+  }
+  return { limits, invalid };
+}
+
+/**
+ * Absolute ffmpeg path from the field: undefined when empty, null when malformed (same rule as the server).
+ * @param {unknown} value
+ * @returns {string|undefined|null}
+ */
+export function mediaFfmpegPath(value) {
+  const text = String(value ?? "").trim();
+  if (!text) return undefined;
+  return text.length <= 1024 && text.startsWith("/") && !text.includes("..") ? text : null;
+}
+
+/** Counter names and numbers only, summed over agents (shadow counters carry no content). */
+function mediaCounterSums(source) {
+  const sums = {};
+  for (const counters of Object.values(source && typeof source === "object" ? source : {})) {
+    for (const [name, value] of Object.entries(counters && typeof counters === "object" ? counters : {})) {
+      if (!MEDIA_CODE_RE.test(name) || !Number.isFinite(value)) continue;
+      sums[name] = (sums[name] || 0) + value;
+    }
+  }
+  return sums;
+}
+/** Translation of a closed key, or the fallback when the catalog has none. */
+const mediaKnown = (t, key, fallback) => {
+  const text = t(key);
+  return text !== key ? text : fallback;
+};
+/** Shadow counters with translated names for the known ones; unknown names (already code-shaped) stay as they are. */
+const mediaCounterText = (sums, t) => Object.entries(sums).map(([name, n]) => `${mediaKnown(t, `mediaShadow_${name}`, name)} ${n}`).join(", ") || "0";
+
+/**
+ * One operating limit with its unit: bytes through formatBytes, seconds, megapixels.
+ * @param {string} name Limit name.
+ * @param {unknown} value Stored or typed value.
+ * @param {Function} t Translator.
+ * @param {string} lang Language code.
+ * @returns {string}
+ */
+export function mediaLimitValue(name, value, t, lang = "en") {
+  const n = Number(value);
+  if (!(n > 0)) return t("mediaLimUnset");
+  if (name === "maxAudioSeconds") return `${formatNumber(n, lang)} ${t("mediaUnitSeconds")}`;
+  // Below 0.1 megapixel the rounded value would read "0": show the pixel count itself.
+  if (name === "maxImagePixels") return n < 100_000 ? `${formatNumber(n, lang)} ${t("mediaUnitPixels")}` : `${formatNumber(Math.round(n / 100_000) / 10, lang)} ${t("mediaUnitMegapixel")}`;
+  return formatBytes(Number.isSafeInteger(n) ? n : -1, lang);
+}
+/** Translated, comma-separated names of operating limits (unknown names are dropped). */
+const mediaLimitNames = (names, t) => names.filter((name) => MEDIA_LIMIT_NAMES.includes(name)).map((name) => t(`mediaLimShort_${name}`)).join(", ");
+const mediaLimitText = (name, value, t, lang) => `${t(`mediaLimShort_${name}`)} ${mediaLimitValue(name, value, t, lang)}`;
+
+const MEDIA_REEMBED_STATES = Object.freeze(["migratable", "blob_missing", "too_large", "no_decoder", "blob_changed", "rejected", "modality_unsupported", "embed_failed"]);
+const mediaCount = (value) => (Number.isSafeInteger(value) && value >= 0 ? value : null);
+function mediaDuration(ms, t, lang) {
+  const seconds = Math.round(ms / 1000);
+  if (seconds < 60) return `${seconds} ${t("mediaUnitSeconds")}`;
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes} ${t("mediaRe_minutes")}`;
+  return `${formatNumber(Math.round(minutes / 6) / 10, lang)} ${t("mediaRe_hours")}`;
+}
+
+/**
+ * Readable lines of a re-embedding report answer (rows per state, rows that stay behind, failure codes, estimate): numbers and codes only,
+ * never ids, paths or texts. Any other answer gives no lines.
+ * @param {object} res Answer of plur1bus.media.admin.
+ * @param {Function} t Translator.
+ * @param {string} [lang] Language code.
+ * @returns {Array<[string, string]>} Label and value pairs.
+ */
+export function mediaResultDetails(res, t, lang = "en") {
+  const out = [];
+  if (!res || typeof res !== "object") return out;
+  const report = MEDIA_REEMBED_REPORT_CODES.includes(res.code) && res.report && typeof res.report === "object" ? res.report : null;
+  if (report) mediaReportLines(report, res, out, t, lang);
+  // The way back before it happens: rows that are lost and rows that lose their newer version (numbers only).
+  if (res.code === "reembed_switchback_preview") {
+    const lost = res.lostRows && typeof res.lostRows === "object" ? res.lostRows : {};
+    out.push([t("mediaRe_lost"), `${t("mediaModalityImage")} ${formatNumber(mediaCount(lost.image) ?? 0, lang)}, ${t("mediaModalityAudio")} ${formatNumber(mediaCount(lost.audio) ?? 0, lang)}`]);
+    if (mediaCount(res.changedRows) !== null) out.push([t("mediaRe_changed"), formatNumber(res.changedRows, lang)]);
+  }
+  if (res.code === "reembed_discarded" || res.code === "reembed_discarded_previous" || res.code === "reembed_discarded_holder") {
+    if (mediaCount(res.uniqueRows) !== null) out.push([t("mediaRe_unique"), formatNumber(res.uniqueRows, lang)]);
+    if (mediaCount(res.strandedDeleted) !== null) out.push([t("mediaRe_deleted"), formatNumber(res.strandedDeleted, lang)]);
+  }
+  // Snapshots are only counted, never changed: number and age of the newest one.
+  const snap = res.snapshots && typeof res.snapshots === "object" ? res.snapshots : null;
+  if (snap && mediaCount(snap.count) !== null) {
+    out.push([t("mediaRe_snapshots"), t("mediaRe_snapshotText", { count: formatNumber(snap.count, lang), age: mediaCount(snap.newestAgeMs) !== null ? mediaDuration(snap.newestAgeMs, t, lang) : "—" })]);
+  }
+  if (res.code === "reembed_cleanup" && res.candidates && typeof res.candidates === "object") {
+    out.push([t("mediaRe_cleanup"), `${formatNumber(mediaCount(res.candidates.count) ?? 0, lang)}${mediaCount(res.candidates.bytes) ? ` (${formatBytes(res.candidates.bytes, lang)})` : ""}; ${t("mediaRe_deleted")} ${formatNumber(mediaCount(res.removed) ?? 0, lang)}`]);
+  }
+  return out;
+}
+
+const MEDIA_REEMBED_REPORT_CODES = Object.freeze(["reembed_report", "reembed_planned", "reembed_rollback_planned"]);
+/** Rows, stay-behind, failures, estimate and ffmpeg lines of a report (shared by the report, the plan and the counter-migration plan). */
+function mediaReportLines(report, res, out, t, lang) {
+  const rows = report.rows && typeof report.rows === "object" ? report.rows : {};
+  const total = mediaCount(rows.total);
+  if (total !== null) {
+    // "ready" is listed when the report carries it, so that the parts add up to the total.
+    const parts = [`${t("mediaRe_total")} ${formatNumber(total, lang)}`];
+    for (const state of ["ready", ...MEDIA_REEMBED_STATES]) if (mediaCount(rows[state])) parts.push(`${t(`mediaRe_state_${state}`)} ${formatNumber(rows[state], lang)}`);
+    out.push([t("mediaRe_rows"), parts.join("; ")]);
+  }
+  const stay = report.stayBehind && typeof report.stayBehind === "object" ? report.stayBehind : null;
+  if (stay) {
+    const parts = MEDIA_REEMBED_STATES.filter((state) => mediaCount(stay[state]?.count)).map((state) => `${t(`mediaRe_state_${state}`)} ${formatNumber(stay[state].count, lang)}`);
+    const sum = MEDIA_REEMBED_STATES.reduce((acc, state) => acc + (mediaCount(stay[state]?.count) ?? 0), 0);
+    out.push([t("mediaRe_stayBehind"), parts.length ? `${formatNumber(sum, lang)} (${parts.join(", ")})` : t("mediaRe_none")]);
+  }
+  if (report.embedFailures && typeof report.embedFailures === "object") {
+    const codes = {};
+    for (const reason of Object.values(report.embedFailures)) if (typeof reason === "string" && MEDIA_CODE_RE.test(reason)) codes[reason] = (codes[reason] || 0) + 1;
+    const list = Object.entries(codes).slice(0, 12).map(([code, n]) => `${code} ${n}`);
+    if (list.length) out.push([t("mediaRe_failures"), list.join(", ")]);
+  }
+  const est = res.estimate && typeof res.estimate === "object" ? res.estimate : null;
+  if (est) {
+    const files = est.files && typeof est.files === "object" ? est.files : {};
+    if (mediaCount(files.image) !== null || mediaCount(files.audio) !== null) {
+      out.push([t("mediaRe_files"), `${t("mediaModalityImage")} ${formatNumber(mediaCount(files.image) ?? 0, lang)}, ${t("mediaModalityAudio")} ${formatNumber(mediaCount(files.audio) ?? 0, lang)}`]);
+    }
+    const span = est.estimatedMs && typeof est.estimatedMs === "object" ? est.estimatedMs : {};
+    if (mediaCount(span.minMs) !== null && mediaCount(span.maxMs) !== null) out.push([t("mediaRe_time"), `${mediaDuration(span.minMs, t, lang)} – ${mediaDuration(span.maxMs, t, lang)}`]);
+    if (mediaCount(est.egressBytes) !== null) out.push([t("mediaRe_egress"), formatBytes(est.egressBytes, lang)]);
+    // Warnings come as codes; only a code with a stored translation is shown, free text never.
+    const notes = (Array.isArray(est.warnings) ? est.warnings : []).filter((code) => typeof code === "string" && MEDIA_CODE_RE.test(code) && t(`mediaWarn_${code}`) !== `mediaWarn_${code}`).slice(0, 6);
+    if (notes.length) out.push([t("mediaRe_warnings"), notes.map((code) => t(`mediaWarn_${code}`)).join(" ")]);
+  }
+  if (report.ffmpeg && typeof report.ffmpeg === "object") {
+    out.push([t("mediaRe_ffmpeg"), `${report.ffmpeg.enabled ? t("mediaOn") : t("mediaOff")} (${report.ffmpeg.available ? t("mediaAvailable") : t("mediaMissing")})`]);
+  }
+}
+
+/**
+ * Numbers and codes of one admin answer for the result line: no paths, no texts.
+ * @param {object} res Answer of plur1bus.media.admin or plur1bus.instance.admin.
+ * @param {Function} [t] Translator; without it the raw codes are written (machine-readable form).
+ * @returns {string}
+ */
+export function mediaResultSummary(res, t) {
+  const out = [];
+  if (Number.isFinite(res?.affected)) out.push(t ? `${t("mediaSumAffected")} ${res.affected}` : `n=${res.affected}`);
+  if (Array.isArray(res?.missing)) out.push(t ? mediaLimitNames(res.missing, t) : res.missing.filter((name) => MEDIA_LIMIT_NAMES.includes(name)).join(", "));
+  if (Array.isArray(res?.results)) {
+    for (const r of res.results) {
+      if (typeof r?.agentId === "string" && MEDIA_CODE_RE.test(r.agentId)) {
+        const code = typeof r.code === "string" && MEDIA_CODE_RE.test(r.code) ? r.code : null;
+        out.push(`${r.agentId}: ${code ? (t ? mediaKnown(t, `mediaCode_${code}`, code) : code) : (t ? t("mediaSumRows", { selected: r.selected ?? 0, deleted: r.deleted ?? 0 }) : `${r.selected ?? 0}/${r.deleted ?? 0}`)}`);
+      }
+    }
+  }
+  if (Array.isArray(res?.endpoints)) {
+    for (const e of res.endpoints) {
+      if (typeof e?.id === "string" && MEDIA_CODE_RE.test(e.id)) {
+        const code = typeof e.code === "string" && MEDIA_CODE_RE.test(e.code) ? e.code : null;
+        out.push(`${e.id}: ${code ? (t ? mediaKnown(t, `mediaCode_${code}`, code) : code) : (t ? t(e.ok ? "mediaSumOk" : "mediaSumFailed") : (e.ok ? "ok" : "failed"))}`);
+      }
+    }
+  }
+  if (res?.ffmpeg && typeof res.ffmpeg === "object") {
+    if (t) out.push(t("mediaSumFfmpeg", { state: res.ffmpeg.available ? t("mediaAvailable") : t("mediaMissing") }));
+    else out.push(`ffmpeg: ${res.ffmpeg.available ? "found" : "missing"}${typeof res.ffmpeg.state === "string" && MEDIA_CODE_RE.test(res.ffmpeg.state) ? `/${res.ffmpeg.state}` : ""}`);
+  }
+  if (res?.report && typeof res.report === "object") {
+    // The re-embedding report's version number says nothing to the reader; its numbers come through mediaResultDetails.
+    for (const [name, n] of Object.entries(res.report)) if (name !== "schemaVersion" && MEDIA_CODE_RE.test(name) && Number.isFinite(n)) out.push(`${name}=${n}`);
+  }
+  return out.filter(Boolean).join("; ");
+}
+
+/* --------------------------------------------------------------------------
+ * Card "Media space" (7.27.0): state, counters and the administrator switches.
+ * Data comes from plur1bus.media.status (state.media). Every change goes to plur1bus.media.admin or
+ * plur1bus.instance.admin, both operator.admin on the server; hiding a button here is only a convenience.
+ * Nothing is switched on by the card itself, nothing is probed when it opens, and it shows counters and codes only, never
+ * transcripts, descriptions or media paths. Text fields live in `state.mediaDraft`.
+ * -------------------------------------------------------------------------- */
+export function renderMediaCard(doc, ctx) {
+  const { state, setState, t, canAdminAll, busyKeys, runMedia, confirmAction } = ctx;
+  const lang = ctx.lang || "en";
+  const isAdmin = canAdminAll === true;
+  const raw = state.media?.data || null;
+  // Readers see state and counters of a configured space; the first enable stays an administrator task.
+  if (!isAdmin && (!raw || raw.configured !== true || !raw.config)) return null;
+  const head = el(doc, "div", { className: "pb-panel-head" },
+    el(doc, "div", null,
+      el(doc, "h2", { className: "pb-panel-title", text: t("mediaTitle") }),
+      el(doc, "p", { className: "pb-panel-desc", text: t("mediaDesc") })));
+  const root = (...children) => el(doc, "section", { className: "pb-panel", "data-media-card": "true" }, head, ...children);
+  if (!raw) return root(el(doc, "div", { className: "pb-empty", text: state.media?.error ? t("mediaUnavailable") : t("mediaLoading") }));
+  const busyAny = [...busyKeys].some((key) => String(key).startsWith("media:"));
+  const admin = (key, request, options) => runMedia(`media:${key}`, "plur1bus.media.admin", request, options);
+  const instanceAdmin = (key, request) => runMedia(`media:${key}`, "plur1bus.instance.admin", request);
+  const button = (text, onClick, extra = {}) => el(doc, "button", {
+    type: "button", className: `pb-btn pb-btn-sm${extra.primary ? " pb-btn-primary" : ""}${extra.danger ? " pb-btn-danger" : ""}`,
+    disabled: busyAny || extra.disabled === true, "aria-busy": extra.key && busyKeys.has(`media:${extra.key}`) ? "true" : null,
+    "aria-pressed": extra.pressed === undefined ? null : String(extra.pressed), "aria-label": extra.label || null,
+    "data-media-action": extra.key || null, text, onClick,
+  });
+  if (raw.configured !== true || !raw.config) {
+    return root(
+      el(doc, "div", { className: "pb-empty", "data-media-empty": "true", text: t("mediaNotConfigured") }),
+      el(doc, "div", { className: "pb-row" }, button(t("mediaEnableShadowBtn"), () => admin("enable", { operation: "enable", mode: "shadow" }), { primary: true, key: "enable" })),
+    );
+  }
+  const cfg = raw.config;
+  const counters = raw.worker?.counters || {};
+  const draft = () => state.mediaDraft || {};
+  const patch = (change, silent = true) => { if (typeof setState === "function") setState({ mediaDraft: { ...draft(), ...change } }, silent ? { silent: true } : {}); };
+  const invalid = (field) => patch({ error: field }, false);
+  const shadowSums = mediaCounterSums(raw.shadow);
+  const queued = Object.entries(raw.queued || {}).filter(([agent]) => MEDIA_CODE_RE.test(agent));
+  const queuedTotal = queued.reduce((sum, [, n]) => sum + (Number(n) || 0), 0);
+  const missing = Array.isArray(cfg.limits?.missing) ? cfg.limits.missing.filter((name) => MEDIA_LIMIT_NAMES.includes(name)) : [];
+  const mode = cfg.capture?.mode ?? "off";
+  const storedLimit = (name) => (Number(cfg.limits?.[name]) > 0 ? Number(cfg.limits[name]) : undefined);
+  // Days with unit; null means unlimited (spec 12.2), a missing field stays a dash.
+  const retentionText = (days) => (Number(days) > 0 ? `${formatNumber(Number(days), lang)} ${t("mediaUnitDays")}` : days === null ? t("mediaRetentionUnlimited") : "—");
+  const nameList = (names, keyOf) => names.map((name) => t(keyOf(name))).join(", ") || t("mediaNone");
+  const useMode = (value) => mediaKnown(t, { off: "instModeOff", auto: "instModeAuto", gpu: "instModeGpu", local: "instModeLocal" }[value] ?? "", "—");
+  const slots = (raw.instance?.slots || []).filter((slot) => MEDIA_CODE_RE.test(String(slot?.slot)));
+  // Re-embedding block of plur1bus.media.status (only for an enabled space): state, numbers and the capability flags `can`.
+  const re = raw.reembed && typeof raw.reembed === "object" && !Array.isArray(raw.reembed) ? raw.reembed : null;
+  const reLatest = re?.latest && typeof re.latest === "object" ? re.latest : null;
+  const reState = typeof reLatest?.state === "string" && MEDIA_CODE_RE.test(reLatest.state) ? reLatest.state : null;
+  const reId = typeof reLatest?.id === "string" && MEDIA_ID_RE.test(reLatest.id) ? reLatest.id : null;
+  const reCan = reLatest?.can && typeof reLatest.can === "object" ? reLatest.can : {};
+  const reStateText = reState ? mediaKnown(t, `mediaReState_${reState}`, reState) : t("mediaReState_none");
+  const dd = (text, num = true) => el(doc, "dd", { className: num ? "pb-num" : null, text });
+  const dl = el(doc, "dl", { className: "pb-dl", "data-media-state": "true" },
+    el(doc, "dt", { text: t("mediaLblEnabled") }), dd(raw.enabled ? t("mediaOn") : t("mediaOff"), false),
+    el(doc, "dt", { text: t("mediaLblCapture") }), dd(mediaKnown(t, `mediaCaptureMode_${mode}`, "—"), false),
+    el(doc, "dt", { text: t("mediaLblModalities") }), dd(nameList(MEDIA_MODALITIES.filter((name) => cfg.modalities?.[name]), (name) => (name === "image" ? "mediaModalityImage" : "mediaModalityAudio")), false),
+    el(doc, "dt", { text: t("mediaLblChatKinds") }), dd(nameList(MEDIA_CHAT_KINDS.filter((name) => cfg.capture?.chatKinds?.[name]), (name) => (name === "direct" ? "mediaChatDirect" : "mediaChatGroup")), false),
+    el(doc, "dt", { text: t("mediaLblRecall") }), dd(mediaKnown(t, `mediaRecallMode_${cfg.recall?.mode ?? "off"}`, "—"), false),
+    el(doc, "dt", { text: t("mediaLblDescribe") }), dd(`${cfg.describe?.enabled ? t("mediaOn") : t("mediaOff")}${Number(cfg.describe?.maxPerHour) > 0 ? ` (${formatNumber(Number(cfg.describe.maxPerHour), lang)} ${t("mediaUnitPerHour")})` : ""}`, false),
+    el(doc, "dt", { text: t("mediaLblFfmpeg") }), dd(`${raw.ffmpeg?.enabled ? t("mediaOn") : t("mediaOff")} (${raw.ffmpeg?.available ? t("mediaAvailable") : t("mediaMissing")})`, false),
+    el(doc, "dt", { text: t("mediaLblCounters") }), dd(`${counters.embedded ?? 0} / ${counters.rejected ?? 0} / ${counters.deferred ?? 0}`),
+    el(doc, "dt", { text: t("mediaLblCountersMore") }), dd(`${counters.blobMissing ?? 0} / ${counters.failed ?? 0} / ${counters.dropped ?? 0}`),
+    el(doc, "dt", { text: t("mediaLblShadow") }), dd(mediaCounterText(shadowSums, t), false),
+    el(doc, "dt", { text: t("mediaLblQueue") }), dd(queued.length ? `${queuedTotal} (${queued.map(([agent, n]) => `${agent} ${Number(n) || 0}`).join(", ")})` : String(queuedTotal)),
+    el(doc, "dt", { text: t("mediaLblLimits") }), dd(MEDIA_LIMIT_NAMES.map((name) => mediaLimitText(name, storedLimit(name), t, lang)).join("; "), false),
+    el(doc, "dt", { text: t("mediaLblRetention") }), dd(t("mediaRetentionValue", { media: retentionText(cfg.storage?.retentionDays), archive: retentionText(cfg.storage?.archiveRetentionDays) }), false),
+    el(doc, "dt", { text: t("mediaLblUses") }), dd(raw.instance ? `${t("instUseMediaEmbedding")}: ${useMode(raw.instance.uses?.mediaEmbedding ?? "off")}; ${t("instUseImageDescription")}: ${useMode(raw.instance.uses?.imageDescription ?? "off")}` : "—", false),
+    el(doc, "dt", { text: t("mediaLblSlots") }), dd(slots.length ? slots.map((slot) => `${mediaKnown(t, `mediaSlot_${slot.slot}`, slot.slot)}: ${MEDIA_CODE_RE.test(String(slot.state)) ? statusLabel(slot.state, lang) : "—"}`).join(", ") : "—", false),
+    ...(re ? [el(doc, "dt", { text: t("mediaReLblLine") }), dd(`${reStateText}${raw.restartRequired ? `; ${t("mediaReLblRestart")}` : ""}`, false)] : []));
+  // Capture mode on needs the limits of the modalities that are switched on; the server (missingLimits) asks the same.
+  const neededLimits = MEDIA_LIMIT_NAMES.filter((name) => (name === "maxAudioSeconds" ? cfg.modalities?.audio !== false : name === "maxImagePixels" ? cfg.modalities?.image !== false : true));
+  const unmetLimits = () => {
+    const typed = mediaLimitsPayload(draft()).limits;
+    return neededLimits.filter((name) => (typed[name] ?? storedLimit(name)) === undefined);
+  };
+  const banners = [
+    raw.restartRequired ? el(doc, "div", { className: "pb-banner is-warn", "data-media-restart": "true", text: re ? `${t("mediaRestartRequired")} ${t("mediaRestartQuiet")}` : t("mediaRestartRequired") }) : null,
+    missing.length ? el(doc, "div", { className: "pb-muted pb-text-sm", text: t("mediaLimitsMissing", { list: mediaLimitNames(missing, t) }) }) : null,
+    mode === "shadow" ? el(doc, "div", { className: "pb-muted pb-text-sm", text: t("mediaShadowHint") }) : null,
+    state.mediaLast?.text ? el(doc, "div", { className: `pb-banner ${state.mediaLast.ok ? "is-ok" : "is-warn"}`, role: "status", "data-media-result": "true", text: state.mediaLast.text }) : null,
+    Array.isArray(state.mediaLast?.details) && state.mediaLast.details.length
+      ? el(doc, "dl", { className: "pb-dl", "data-media-result-details": "true" },
+        ...state.mediaLast.details.flatMap(([label, value]) => [el(doc, "dt", { text: String(label) }), el(doc, "dd", { text: String(value) })]))
+      : null,
+    isAdmin && draft().error ? el(doc, "div", { className: "pb-banner is-warn", role: "alert", "data-media-invalid": draft().error, text: t(`mediaInvalid_${draft().error}`, { list: draft().error === "limitsMissing" ? mediaLimitNames(unmetLimits(), t) : "" }) }) : null,
+  ];
+  if (!isAdmin) return root(...banners, dl);
+
+  const group = (id, titleKey, ...children) => el(doc, "article", { className: "pb-card", role: "group", "aria-label": t(titleKey), "data-media-group": id },
+    el(doc, "h3", { className: "pb-card-title", text: t(titleKey) }), ...children);
+  const row = (...children) => el(doc, "div", { className: "pb-row" }, ...children);
+  const hint = (text, attrs = {}) => el(doc, "div", { className: "pb-muted pb-text-sm", ...attrs, text });
+  const field = (key, labelKey, extra = {}) => el(doc, "label", { className: "pb-setting-row" },
+    el(doc, "span", { className: "pb-setting-label", text: extra.label || t(labelKey) }),
+    el(doc, "input", {
+      type: extra.type || "text", className: "pb-input", value: draft()[key] ?? extra.fallback ?? "", "aria-label": `${extra.label || t(labelKey)}${extra.unit ? ` (${extra.unit})` : ""}`,
+      placeholder: extra.placeholder || null, inputmode: extra.type === "number" ? "numeric" : null, "data-media-field": key,
+      disabled: busyAny, onInput: (event) => patch({ [key]: event.target.value }),
+    }),
+    extra.unit ? el(doc, "span", { className: "pb-muted pb-text-sm", "data-media-unit": key, text: extra.unit }) : null);
+  const ask = (title, body, onConfirm, danger = false) => confirmAction({ title, body, danger, onConfirm });
+
+  // 1. Main switch, modalities and chat kinds (the block has no per-agent key: the server refuses `agent`).
+  // The server's enable operation also sets the main switch: switching a part on stays closed while the space is off.
+  // The state is in the text only (no aria-pressed), so screen readers do not read it twice.
+  // The button names the action ("Switch off images"); the current state is in the table above. Switching off is the danger style.
+  const toggle = (labelKey, on, key, enableRequest, disableRequest, confirmBody) => {
+    const liveBody = mode === "on" ? t("mediaCaptureLiveBody") : "";
+    const body = [confirmBody, liveBody].filter(Boolean).join("\n");
+    return button(
+      t(on ? "mediaActOff" : "mediaActOn", { name: t(`mediaActName_${key.slice(key.indexOf("-") + 1)}`) }),
+      () => (on
+        ? ask(t("mediaOffTitle", { name: t(labelKey) }), t("mediaOffBody"), () => admin(key, disableRequest), true)
+        : (body ? ask(t("mediaOnTitle", { name: t(labelKey) }), body, () => admin(key, enableRequest)) : admin(key, enableRequest))),
+      { key, danger: on, disabled: !on && !raw.enabled });
+  };
+  const switchGroup = group("switch", "mediaGroupSwitch",
+    row(raw.enabled
+      ? button(t("mediaDisableBtn"), () => ask(t("mediaDisableBtn"), t("mediaDisableBody"), () => admin("disable", { operation: "disable" }), true), { danger: true, key: "disable" })
+      : button(t("mediaEnableShadowBtn"), () => admin("enable", { operation: "enable", mode: "shadow" }), { primary: true, key: "enable" })),
+    row(...MEDIA_MODALITIES.map((name) => toggle(name === "image" ? "mediaModImage" : "mediaModAudio", cfg.modalities?.[name] === true, `modality-${name}`,
+      { operation: "enable", modality: name }, { operation: "disable", modality: name }))),
+    row(...MEDIA_CHAT_KINDS.map((name) => toggle(name === "direct" ? "mediaKindDirect" : "mediaKindGroup", cfg.capture?.chatKinds?.[name] === true, `chat-${name}`,
+      { operation: "enable", chatKind: name }, { operation: "disable", chatKind: name }, name === "group" ? t("mediaGroupOnBody") : null))),
+    raw.enabled ? null : hint(t("mediaNeedMainSwitch"), { "data-media-need-main": "true" }),
+    hint(t("mediaNoAgentScope")));
+
+  // 2. Capture mode on: operating limits are typed here, the dialog shows the shadow counters first.
+  const limitFields = MEDIA_LIMIT_NAMES.map((name) => field(`lim_${name}`, `mediaLimit_${name}`, { type: "number", fallback: storedLimit(name) ? String(storedLimit(name)) : "" }));
+  const typedLimits = () => {
+    // Prefilled values are not part of the draft: only what the administrator typed is sent.
+    const { limits, invalid: bad } = mediaLimitsPayload(draft());
+    return { limits, bad };
+  };
+  const captureGroup = group("capture", "mediaGroupCapture",
+    hint(t("mediaCaptureHint")),
+    raw.enabled ? null : hint(t("mediaNeedMainSwitch"), { "data-media-need-main": "true" }),
+    ...limitFields,
+    row(
+      button(t("mediaLimitsSaveBtn"), () => {
+        const { limits, bad } = typedLimits();
+        if (bad || !Object.keys(limits).length) return invalid("limits");
+        patch({ error: null });
+        return admin("limits", { operation: "enable", limits });
+      }, { key: "limits", disabled: !raw.enabled }),
+      button(t("mediaCaptureOnBtn"), () => {
+        const { limits: typed, bad } = typedLimits();
+        if (bad) return invalid("limits");
+        // The dialog shows the effective limits (typed value, else the stored one); the request carries exactly the ones of the active modalities.
+        const effective = {};
+        for (const name of neededLimits) {
+          const value = typed[name] ?? storedLimit(name);
+          if (value !== undefined) effective[name] = value;
+        }
+        if (Object.keys(effective).length !== neededLimits.length) return invalid("limitsMissing");
+        patch({ error: null });
+        const listed = neededLimits.map((name) => mediaLimitText(name, effective[name], t, lang)).join("; ");
+        return ask(t("mediaCaptureOnBtn"), t("mediaCaptureOnBody", { counters: mediaCounterText(shadowSums, t), limits: listed }),
+          () => admin("capture-on", { operation: "enable", mode: "on", limits: effective, evaluatedShadow: true }), true);
+      }, { danger: true, key: "capture-on", disabled: !raw.enabled || mode === "on" })));
+
+  // 3. Image description: switch and rate (needed when switching on for the first time).
+  // Like the switches above: the button names the action and carries no aria-pressed; the state is in the table.
+  const describeOn = cfg.describe?.enabled === true;
+  const rateOf = (fallback = "") => {
+    const text = String(draft().maxPerHour ?? fallback).trim();
+    return text === "" ? { ok: true, value: undefined } : { ok: mediaPositiveInt(text, 100_000) !== null, value: mediaPositiveInt(text, 100_000) };
+  };
+  const describeGroup = group("describe", "mediaGroupDescribe",
+    field("maxPerHour", "mediaMaxPerHour", {
+      type: "number", fallback: Number(cfg.describe?.maxPerHour) > 0 ? String(cfg.describe.maxPerHour) : "", unit: t("mediaUnitPerHour"),
+      placeholder: Number(cfg.describe?.maxPerHour) > 0 ? t("mediaPlaceholderStored", { value: formatNumber(Number(cfg.describe.maxPerHour), lang) }) : t("mediaPlaceholderNone"),
+    }),
+    row(
+      button(describeOn ? t("mediaDescribeOffBtn") : t("mediaDescribeOnBtn"), () => {
+        if (describeOn) return admin("describe", { operation: "describe", on: false });
+        const rate = rateOf();
+        if (!rate.ok) return invalid("maxPerHour");
+        patch({ error: null });
+        return admin("describe", { operation: "describe", on: true, ...(rate.value ? { maxPerHour: rate.value } : {}) });
+      }, { key: "describe" }),
+      describeOn ? button(t("mediaRateSaveBtn"), () => {
+        const rate = rateOf(String(Number(cfg.describe?.maxPerHour) > 0 ? cfg.describe.maxPerHour : ""));
+        if (!rate.ok || !rate.value) return invalid("maxPerHour");
+        patch({ error: null });
+        return admin("describe-rate", { operation: "describe", on: true, maxPerHour: rate.value });
+      }, { key: "describe-rate" }) : null),
+    // The rate is only needed for the first switch-on; once one is stored the note would be noise.
+    Number(cfg.describe?.maxPerHour) > 0 ? null : hint(t("mediaDescribeHint"), { "data-media-describe-hint": "true" }));
+
+  // 4. ffmpeg.
+  const ffmpegGroup = group("ffmpeg", "mediaGroupFfmpeg",
+    field("ffmpegPath", "mediaFfmpegPath", { placeholder: "/usr/bin/ffmpeg" }),
+    row(
+      button(t("mediaFfmpegDetect"), () => admin("ffmpeg-detect", { operation: "ffmpeg", action: "detect" }), { key: "ffmpeg-detect" }),
+      button(t("mediaFfmpegOn"), () => {
+        const path = mediaFfmpegPath(draft().ffmpegPath);
+        if (path === null) return invalid("path");
+        patch({ error: null });
+        return admin("ffmpeg-on", { operation: "ffmpeg", action: "on", ...(path ? { path } : {}) });
+      }, { key: "ffmpeg-on", disabled: raw.ffmpeg?.enabled === true && !String(draft().ffmpegPath ?? "").trim() }),
+      button(t("mediaFfmpegOff"), () => admin("ffmpeg-off", { operation: "ffmpeg", action: "off" }), { key: "ffmpeg-off", disabled: raw.ffmpeg?.enabled !== true })));
+
+  // 5. Endpoints: egress per purpose, canary, model, removal. Each of them is its own click.
+  const hostsOf = () => (raw.instance?.endpoints || []).map((endpoint) => String(endpoint.host || "")).filter(Boolean).join(", ") || "—";
+  const endpointNodes = (raw.instance?.endpoints || []).map((endpoint) => {
+    const id = endpoint.id;
+    const parts = [["embedding", endpoint.media?.embedding, "mediaEmbedding"], ["description", endpoint.media?.description, "description"]].filter(([, part]) => part);
+    const nodes = [row(el(doc, "span", { text: `${id} (${endpoint.host})` }))];
+    for (const [label, part, kind] of parts) {
+      const acknowledged = part.egress?.acknowledged === true;
+      const kindLabel = t(label === "embedding" ? "mediaKindEmbedding" : "mediaKindDescription");
+      const modalities = Array.isArray(part.modalities) ? part.modalities.filter((name) => MEDIA_MODALITIES.includes(name)) : [];
+      const modalityNames = modalities.map((name) => t(name === "image" ? "mediaModalityImage" : "mediaModalityAudio")).join(", ");
+      // Only a harmless model name is shown (no path, no spaces); anything else counts as unknown.
+      const currentModel = typeof part.model === "string" && MEDIA_MODEL_RE.test(part.model) ? part.model : "";
+      const model = String(draft()[`model:${id}:${kind}`] ?? "").trim();
+      const modelKey = `model:${id}:${kind}`;
+      const canaryText = kind === "mediaEmbedding"
+        ? MEDIA_MODALITIES.filter((name) => modalities.includes(name)).map((name) => `${t(name === "image" ? "mediaModalityImage" : "mediaModalityAudio")}: ${part.capabilities?.[name]?.verified === "canary" ? t("mediaCanaryStored") : t("mediaCanaryNone")}`).join(", ")
+        : "";
+      nodes.push(row(
+        el(doc, "span", { className: "pb-muted pb-text-sm", text: `${kindLabel}${modalities.length ? ` (${modalityNames})` : ""}${canaryText ? `; ${t("mediaCanary")}: ${canaryText}` : ""}` }),
+        button(`${t(acknowledged ? "mediaRevokeBtn" : "mediaAckBtn")} (${kindLabel})`, () => ask(
+          t(acknowledged ? "mediaRevokeTitle" : "mediaEgressTitle", { host: endpoint.host, kind: kindLabel }),
+          acknowledged ? t(kind === "description" ? "mediaRevokeBodyDescription" : "mediaRevokeBodyEmbedding") : `${t(kind === "description" ? "mediaEgressDescription" : "mediaEgressEmbedding", { host: endpoint.host })}${kind === "mediaEmbedding" ? `\n${t("mediaEgressModalities", { list: modalityNames || "—" })}` : ""}${endpoint.backend === "litert-lm" ? `\n${t("mediaEgressLitert")}` : ""}`,
+          () => instanceAdmin(`egress-${id}-${kind}`, { operation: acknowledged ? "revoke-media-egress" : "acknowledge-media-egress", id, kind }), acknowledged),
+        { danger: acknowledged, key: `egress-${id}-${kind}`, label: `${t(acknowledged ? "mediaRevokeBtn" : "mediaAckBtn")} (${kindLabel}) ${id}` }),
+        ...(kind === "mediaEmbedding" ? modalities.map((name) => button(`${t("mediaCanaryStoreBtn")} (${t(name === "image" ? "mediaModalityImage" : "mediaModalityAudio")})`, () => ask(
+          t("mediaCanaryStoreBtn"), t("mediaCanaryBody", { host: endpoint.host, modality: t(name === "image" ? "mediaModalityImage" : "mediaModalityAudio") }),
+          () => instanceAdmin(`canary-${id}-${name}`, { operation: "store-media-canary", id, modality: name })),
+        { key: `canary-${id}-${name}`, label: `${t("mediaCanaryStoreBtn")} (${t(name === "image" ? "mediaModalityImage" : "mediaModalityAudio")}) ${id}`, disabled: !acknowledged || !part.profile })) : [])));
+      const modelLabel = t("mediaModelFieldLabel", { kind: kindLabel, id });
+      nodes.push(el(doc, "label", { className: "pb-setting-row" },
+        el(doc, "span", { className: "pb-setting-label", text: modelLabel }),
+        el(doc, "input", {
+          type: "text", className: "pb-input", value: draft()[modelKey] ?? "", "aria-label": modelLabel,
+          placeholder: currentModel ? t("mediaModelPlaceholderCurrent", { model: currentModel }) : t("mediaModelPlaceholderDefault"),
+          "data-media-field": modelKey, disabled: busyAny, onInput: (event) => patch({ [modelKey]: event.target.value }),
+        })));
+      nodes.push(row(
+        button(t("mediaModelSaveBtn"), () => {
+          const typed = String(state.mediaDraft?.[modelKey] ?? "").trim();
+          if (!typed || typed.length > 200) return invalid("model");
+          patch({ error: null });
+          const value = kind === "mediaEmbedding"
+            ? { profile: part.profile, model: typed, ...(modalities.length ? { modalities } : {}), ...(part.enabled === false ? { enabled: false } : {}) }
+            : { model: typed, ...(part.enabled === false ? { enabled: false } : {}) };
+          const vars = { host: endpoint.host, id, kind: kindLabel, model: typed };
+          const body = [t("mediaModelChangeBody", vars), kind === "mediaEmbedding" && typed !== currentModel ? t("mediaModelChangeVectors") : ""].filter(Boolean).join("\n");
+          return ask(t("mediaModelChangeTitle", vars), body,
+            () => instanceAdmin(`model-${id}-${kind}`, { operation: "set-endpoint-media", id, kind, value }), true);
+        }, { key: `model-${id}-${kind}`, label: `${t("mediaModelSaveBtn")} ${id} (${kindLabel})`, disabled: !model || (kind === "mediaEmbedding" && !part.profile) }),
+        button(t("mediaBlockRemoveBtn"), () => ask(t("mediaBlockRemoveTitle", { id, kind: kindLabel }), `${t("mediaBlockRemoveBody", { host: endpoint.host, id, kind: kindLabel })}\n${t(kind === "description" ? "mediaBlockRemoveFollowDescription" : "mediaBlockRemoveFollowEmbedding")}`,
+          () => instanceAdmin(`remove-${id}-${kind}`, { operation: "set-endpoint-media", id, kind, value: null }), true), { danger: true, key: `remove-${id}-${kind}`, label: `${t("mediaBlockRemoveBtn")} ${id} (${kindLabel})` })));
+    }
+    return el(doc, "div", { className: "pb-stack", "data-media-endpoint": id }, ...nodes);
+  });
+  const endpointGroup = group("endpoints", "mediaGroupEndpoints",
+    hint(t("mediaEndpointsHint")),
+    ...endpointNodes,
+    row(button(t("mediaDetectBtn"), () => ask(t("mediaDetectBtn"), t("mediaDetectBody", { hosts: hostsOf() }), () => admin("detect", { operation: "detect" })), { key: "detect" })));
+
+  // 6. Queue and retention.
+  const queueGroup = group("queue", "mediaGroupQueue",
+    row(
+      button(t("mediaRetryBtn"), () => admin("retry", { operation: "queue", action: "retry" }), { key: "retry" }),
+      button(t("mediaQueueClearBtn"), () => ask(t("mediaQueueClearBtn"), t("mediaQueueClearBody", { n: queuedTotal }), () => admin("queue-clear", { operation: "queue", action: "clear" }), true), { danger: true, key: "queue-clear", disabled: queuedTotal === 0 })),
+    field("purgeDays", "mediaPurgeDays", { type: "number", placeholder: String(cfg.storage?.retentionDays ?? "") }),
+    row(
+      button(t("mediaPurgeBtn"), () => {
+        const text = String(state.mediaDraft?.purgeDays ?? "").trim();
+        const days = text === "" ? undefined : mediaPositiveInt(text, 36_500);
+        if (days === null) return invalid("days");
+        patch({ error: null });
+        return ask(t("mediaPurgeBtn"), t((days ?? Number(cfg.storage?.retentionDays) > 0) ? "mediaPurgeBody" : "mediaPurgeBodyNoAge", { days: days ?? cfg.storage?.retentionDays, archive: retentionText(cfg.storage?.archiveRetentionDays) === "—" ? t("mediaArchiveUnknown") : retentionText(cfg.storage?.archiveRetentionDays) }),
+          () => admin("purge", { operation: "purge", ...(days ? { olderThanDays: days } : {}) }), true);
+      }, { danger: true, key: "purge" }),
+      re ? null : button(t("mediaReembedBtn"), () => ask(t("mediaReembedBtn"), t("mediaReembedBody"), () => admin("reembed", { operation: "reembed" })), { key: "reembed" })),
+    hint(t("mediaCliHint")));
+
+  // 7. Media re-embedding (package B1-13b): which buttons show follows `reembed.latest.can` of the status, never a state of the card.
+  // Dangerous steps sit behind a dialog. A confirmation token is fetched and used inside `runMedia` (`tokenFor`); it never reaches state or DOM.
+  // The card shows numbers and codes only: no run id, no row id, no path.
+  const reembedGroup = re ? (() => {
+    const progress = reLatest?.progress && typeof reLatest.progress === "object" ? reLatest.progress : null;
+    const planRows = reLatest?.plan?.rows && typeof reLatest.plan.rows === "object" ? reLatest.plan.rows : null;
+    const validation = reLatest?.validation && typeof reLatest.validation === "object" ? reLatest.validation : null;
+    const catchUp = reLatest?.switchCatchUp && typeof reLatest.switchCatchUp === "object" ? reLatest.switchCatchUp : null;
+    const register = re.register && typeof re.register === "object" ? re.register : {};
+    const queue = re.queue && typeof re.queue === "object" ? re.queue : null;
+    const profile = re.profile && typeof re.profile === "object" ? re.profile : null;
+    const num = (value) => formatNumber(mediaCount(value) ?? 0, lang);
+    const stayStates = MEDIA_REEMBED_STATES.filter((name) => name !== "migratable");
+    const stateParts = (counts) => stayStates.filter((name) => mediaCount(counts?.[name])).map((name) => `${t(`mediaRe_state_${name}`)} ${num(counts[name])}`);
+    const staySum = (counts) => stayStates.reduce((sum, name) => sum + (mediaCount(counts?.[name]) ?? 0), 0);
+    const flag = (name) => draft()[`re_${name}`] === true;
+    const targets = (Array.isArray(re.targets) ? re.targets : []).filter((id) => typeof id === "string" && MEDIA_PROFILE_ID_RE.test(id));
+    const chosen = targets.includes(draft().re_target) ? draft().re_target : targets[0];
+    const reset = () => patch({ re_ackLost: false, re_deleteStranded: false, re_deleteStrandedHolder: false, re_confirmUnique: false, re_listSnapshots: false }, false);
+    const check = (name, labelKey) => el(doc, "label", { className: "pb-checkbox-label" },
+      el(doc, "input", { type: "checkbox", checked: flag(name), disabled: busyAny, "data-media-field": `re_${name}`, onChange: (event) => patch({ [`re_${name}`]: event.target.checked === true }, false) }),
+      t(labelKey));
+    const rows = [];
+    const add = (labelKey, value, attr) => { if (value) rows.push(el(doc, "dt", { text: t(labelKey) }), el(doc, "dd", { text: value, "data-media-re": attr })); };
+    add("mediaReLblState", reStateText, "state");
+    if (reLatest?.error && typeof reLatest.error.code === "string" && MEDIA_CODE_RE.test(reLatest.error.code)) add("mediaReLblError", mediaKnown(t, `mediaCode_${reLatest.error.code}`, reLatest.error.code), "error");
+    if (progress) {
+      const bits = [`${num(progress.percent)} %`];
+      if (mediaCount(progress.rowsTotal)) bits.push(t("mediaReRowsOf", { done: num(progress.rowsDone), total: num(progress.rowsTotal) }));
+      if (mediaCount(progress.pass)) bits.push(t("mediaRePass", { pass: num(progress.pass) }));
+      if (mediaCount(progress.etaMs) && progress.active) bits.push(t("mediaReEta", { time: mediaDuration(progress.etaMs, t, lang) }));
+      if (progress.paused === true) bits.push(t("mediaRePaused"));
+      if (progress.active === true) bits.push(t("mediaReActive"));
+      add("mediaReLblProgress", bits.join("; "), "progress");
+    }
+    if (planRows) {
+      const parts = [`${t("mediaRe_total")} ${num(planRows.total)}`];
+      for (const name of MEDIA_REEMBED_STATES) if (mediaCount(planRows[name])) parts.push(`${t(`mediaRe_state_${name}`)} ${num(planRows[name])}`);
+      add("mediaReLblRows", parts.join("; "), "rows");
+    }
+    if (validation) add("mediaReLblValidation", t("mediaReValidationText", { probed: num(validation.probed), rows: num(validation.rows), ms: num(validation.freezeMs), delta: num(validation.finalDeltaRows) }), "validation");
+    if (catchUp) add("mediaReLblCatchUp", t("mediaReCatchUpText", { rows: num(catchUp.rows), ms: num(catchUp.ms) }), "catchup");
+    if (mediaCount(reLatest?.embedFailed?.count)) add("mediaReLblFailed", num(reLatest.embedFailed.count), "failed");
+    if (queue) add("mediaReLblQueue", t("mediaReQueueText", { waiting: num(queue.waiting), cap: num(queue.cap), full: num(queue.full) }), "queue");
+    const retained = (Array.isArray(register.retained) ? register.retained : []).filter((entry) => entry && typeof entry.role === "string" && MEDIA_CODE_RE.test(entry.role));
+    add("mediaReLblRegister", [...(register.sealed === true ? [t("mediaReSealed")] : []), ...(retained.length
+      ? retained.map((entry) => t("mediaReRetained", { role: mediaKnown(t, `mediaReRole_${entry.role}`, entry.role), rows: num(entry.strandedRows), flags: `${entry.discardPending ? `, ${t("mediaReFlagPending")}` : ""}${entry.discarding ? `, ${t("mediaReFlagDiscarding")}` : ""}` }))
+      : [t("mediaReNoRetained")])].join("; "), "register");
+    if (profile) {
+      // Ids come from the configuration and are shown only when code-shaped (no path, no text).
+      const profileName = (value) => (typeof value === "string" && MEDIA_PROFILE_ID_RE.test(value) ? value : null);
+      const activeProfile = profileName(profile.activeId);
+      const configuredProfile = profileName(profile.configuredId);
+      const bits = [];
+      if (activeProfile || configuredProfile) bits.push(t("mediaReProfileIds", { active: activeProfile ?? "—", configured: configuredProfile ?? "—" }));
+      if (profile.activeMissing === true) bits.push(t("mediaReProfileMissing"));
+      else if (profile.mismatch === true) bits.push(t("mediaReProfileMismatch"));
+      if (bits.length) add("mediaReLblProfile", bits.join("; "), "profile");
+    }
+    const history = (Array.isArray(re.history) ? re.history : []).map((entry) => entry?.state).filter((value) => typeof value === "string" && MEDIA_CODE_RE.test(value));
+    if (history.length > 1) add("mediaReLblHistory", history.slice(0, -1).map((name) => mediaKnown(t, `mediaReState_${name}`, name)).join(", "), "history");
+
+    const ownId = reId ? { id: reId } : {};
+    const planCounts = planRows ?? {};
+    // Always: report (reads), status (reads), clean-up check (dry run) and clean-up.
+    // Age of a cancelled or failed target before a clean-up takes it (whole days, 0 to 3650); empty keeps the server default.
+    // Read at click time: typing patches the draft without a redraw.
+    const grace = () => {
+      const text = String(draft().re_graceDays ?? "").trim();
+      if (text === "") return { ok: true };
+      return /^\d{1,4}$/.test(text) && Number(text) <= 3650 ? { ok: true, value: Number(text) } : { ok: false };
+    };
+    const cleanupRequest = (days, extra = {}) => ({ operation: "reembed", action: "cleanup", ...(days.value !== undefined ? { graceDays: days.value } : {}), ...extra });
+    const graceNode = field("re_graceDays", "mediaReGraceDays", { type: "number" });
+    const infoRow = row(
+      button(t("mediaReembedBtn"), () => ask(t("mediaReembedBtn"), t("mediaReembedBody"), () => admin("reembed", { operation: "reembed" })), { key: "reembed" }),
+      button(t("mediaReBtnStatus"), () => admin("reembed-status", { operation: "reembed", action: "status", ...ownId }), { key: "reembed-status" }),
+      button(t("mediaReBtnCleanup"), () => { const days = grace(); return days.ok ? admin("reembed-cleanup", cleanupRequest(days)) : invalid("graceDays"); }, { key: "reembed-cleanup" }),
+      button(t("mediaReBtnCleanupApply"), () => { const days = grace(); return days.ok ? ask(t("mediaReCleanupTitle"), t("mediaReCleanupBody"), () => admin("reembed-cleanup-apply", cleanupRequest(days, { apply: true })), true) : invalid("graceDays"); }, { danger: true, key: "reembed-cleanup-apply" }));
+
+    // Plan: the target is chosen from the profiles the status lists (code-shaped ids only).
+    const planNode = reCan.plan === true ? el(doc, "div", { className: "pb-stack", "data-media-re-plan": "true" },
+      el(doc, "label", { className: "pb-setting-row" },
+        el(doc, "span", { className: "pb-setting-label", text: t("mediaReTargetLabel") }),
+        el(doc, "select", {
+          className: "pb-select", "aria-label": t("mediaReTargetLabel"), disabled: busyAny || !targets.length, "data-media-field": "re_target",
+          onChange: (event) => patch({ re_target: event.target.value }),
+        }, targets.map((id) => el(doc, "option", { value: id, selected: id === chosen, text: id })))),
+      targets.length ? null : hint(t("mediaReNoTarget")),
+      row(button(t("mediaReBtnPlan"), () => {
+        const pick = targets.includes(draft().re_target) ? draft().re_target : targets[0];
+        if (!pick) return null;
+        return ask(t("mediaRePlanTitle"), t("mediaRePlanBody", { profile: pick }), () => admin("reembed-plan", { operation: "reembed", action: "plan", profile: pick }));
+      }, { primary: true, key: "reembed-plan", disabled: !targets.length }))) : null;
+
+    // The run: start or resume (token of the plan, fetched inside runMedia), pause, catch up, cancel, switch.
+    const runButtons = [];
+    const runPlan = reLatest?.plan && typeof reLatest.plan === "object" ? reLatest.plan : {};
+    const runTarget = typeof runPlan.profile === "string" && MEDIA_PROFILE_ID_RE.test(runPlan.profile) ? runPlan.profile : "—";
+    const runBytes = mediaCount(runPlan.egressBytes) !== null ? formatBytes(runPlan.egressBytes, lang) : "—";
+    if (reCan.run === true && reId) runButtons.push(button(reState === "running" ? t("mediaReBtnResume") : t("mediaReBtnStart"),
+      () => ask(t("mediaReRunTitle"), t("mediaReRunBody", { target: runTarget, bytes: runBytes }), () => admin("reembed-run", { operation: "reembed", action: "run", id: reId }, { tokenFor: "run" })), { primary: true, key: "reembed-run" }));
+    if (reCan.pause === true && reId) runButtons.push(button(t("mediaReBtnPause"), () => admin("reembed-pause", { operation: "reembed", action: "pause", id: reId }), { key: "reembed-pause" }));
+    if (reCan.catchup === true && reId) runButtons.push(button(t("mediaReBtnCatchup"),
+      () => ask(t("mediaReCatchupTitle"), t("mediaReCatchupBody"), () => admin("reembed-catchup", { operation: "reembed", action: "catchup", id: reId }, { tokenFor: "run" })), { key: "reembed-catchup" }));
+    if (reCan.cancel === true && reId) runButtons.push(button(t("mediaReBtnCancel"),
+      () => ask(t("mediaReCancelTitle"), t("mediaReCancelBody"), () => admin("reembed-cancel", { operation: "reembed", action: "cancel", id: reId }), true), { danger: true, key: "reembed-cancel" }));
+    if (reCan.switch === true && reId) runButtons.push(button(t("mediaReBtnSwitch"), () => ask(t("mediaReSwitchTitle"),
+      [t("mediaReSwitchBody", { moving: num(planCounts.migratable), staying: num(staySum(planCounts)), list: stateParts(planCounts).join(", ") || t("mediaRe_none"), delta: num(validation?.finalDeltaRows) }), validation && mediaCount(validation.probed) === 0 ? t("mediaReNoProbe") : ""].filter(Boolean).join("\n"),
+      () => admin("reembed-switch", { operation: "reembed", action: "switch", id: reId }, { tokenFor: "run" })), { primary: true, danger: false, key: "reembed-switch" }));
+
+    // After the switch: the way back with loss (preview first, confirmed with a tick), the counter-migration without loss, discarding.
+    const afterNodes = [];
+    if (reCan.switchback === true && reId) {
+      afterNodes.push(check("ackLost", "mediaReChkLost"));
+      afterNodes.push(row(button(t("mediaReBtnSwitchback"), async () => {
+        // The preview only reads: its numbers go into the dialog, not into a "done" toast.
+        const preview = await admin("reembed-switchback", { operation: "reembed", action: "switchbackPreview", id: reId }, { quiet: true });
+        if (preview?.code !== "reembed_switchback_preview") return preview;
+        const lost = (mediaCount(preview.lostRows?.image) ?? 0) + (mediaCount(preview.lostRows?.audio) ?? 0);
+        return ask(t("mediaReSwitchbackTitle"), t("mediaReSwitchbackBody", { lost: formatNumber(lost, lang), changed: num(preview.changedRows) }),
+          async () => { const res = await admin("reembed-switchback-do", { operation: "reembed", action: "switchback", id: reId, acknowledgeLostWrites: true }); reset(); return res; }, true);
+      }, { danger: true, key: "reembed-switchback", disabled: !flag("ackLost") })));
+    }
+    if (reCan.rollback === true && reId) afterNodes.push(row(button(t("mediaReBtnRollback"),
+      () => ask(t("mediaReRollbackTitle"), t("mediaReRollbackBody"), () => admin("reembed-rollback", { operation: "reembed", action: "rollback", id: reId })), { key: "reembed-rollback" })));
+    if (reCan.discardTarget === true && reId) afterNodes.push(row(button(t("mediaReBtnDiscardTarget"),
+      () => ask(t("mediaReDiscardTargetTitle"), t("mediaReDiscardTargetBody", { bytes: mediaCount(reLatest?.discardPreview?.bytes) !== null ? formatBytes(reLatest.discardPreview.bytes, lang) : "—" }), () => admin("reembed-discard-target", { operation: "reembed", action: "discard", id: reId, scope: "target" }), true), { danger: true, key: "reembed-discard-target" })));
+    if (reCan.discardRolledBack === true && reId) {
+      afterNodes.push(check("confirmUnique", "mediaReChkUnique"), check("listSnapshots", "mediaReChkSnapshots"));
+      afterNodes.push(row(button(t("mediaReBtnDiscardRolledBack"), () => ask(t("mediaReDiscardRolledTitle"), t("mediaReDiscardRolledBody", { n: num(reLatest?.discardPreview?.uniqueRows) }), async () => {
+        const res = await admin("reembed-discard-rolledback", { operation: "reembed", action: "discard", id: reId, scope: "rolledBack", ...(flag("confirmUnique") ? { confirmUniqueRows: true } : {}), ...(flag("listSnapshots") ? { listSnapshots: true } : {}) }, { tokenFor: "discard-previous" });
+        if (res?.ok === true) reset();
+        return res;
+      }, true), { danger: true, key: "reembed-discard-rolledback" })));
+    }
+    if (reCan.discardPrevious === true && reId) {
+      const stranded = reLatest?.discardPreview?.stranded && typeof reLatest.discardPreview.stranded === "object" ? reLatest.discardPreview.stranded : {};
+      // B1-13-3: rows that stayed behind go only with the tick, so the button waits for it and the dialog says they are deleted.
+      const strandedSum = staySum(stranded);
+      const needsTick = strandedSum > 0 && !flag("deleteStranded");
+      const prevBody = t("mediaReDiscardPrevBody", { staying: num(strandedSum), list: stateParts(stranded).join(", ") || t("mediaRe_none") });
+      afterNodes.push(hint([prevBody, needsTick ? t("mediaReDiscardPrevNeedsTick") : ""].filter(Boolean).join(" "), { "data-media-re-stranded": "true" }));
+      afterNodes.push(check("deleteStranded", "mediaReChkStranded"), check("listSnapshots", "mediaReChkSnapshots"));
+      afterNodes.push(row(button(t("mediaReBtnDiscardPrevious"), () => ask(t("mediaReDiscardPrevTitle"), [prevBody, strandedSum > 0 && flag("deleteStranded") ? t("mediaReDiscardPrevDeletes", { staying: num(strandedSum) }) : ""].filter(Boolean).join("\n"), async () => {
+        const res = await admin("reembed-discard-previous", { operation: "reembed", action: "discard", id: reId, scope: "previous", ...(flag("deleteStranded") ? { deleteStranded: true } : {}), ...(flag("listSnapshots") ? { listSnapshots: true } : {}) }, { tokenFor: "discard-previous" });
+        if (res?.ok === true) reset();
+        return res;
+      }, true), { danger: true, key: "reembed-discard-previous", disabled: needsTick })));
+    }
+    if (reCan.discardHolder === true && reId) {
+      // The older generations a counter-migration leaves behind: the same rules as for the old generation (tick, token, dialog).
+      const holder = reLatest?.discardPreview?.holder && typeof reLatest.discardPreview.holder === "object" ? reLatest.discardPreview.holder : {};
+      const holderStranded = holder.stranded && typeof holder.stranded === "object" ? holder.stranded : {};
+      const holderSum = staySum(holderStranded);
+      const holderNeedsTick = holderSum > 0 && !flag("deleteStrandedHolder");
+      const holderBody = t("mediaReDiscardHolderBody", { n: num(holder.count), staying: num(holderSum), list: stateParts(holderStranded).join(", ") || t("mediaRe_none") });
+      afterNodes.push(hint([holderBody, holderNeedsTick ? t("mediaReDiscardPrevNeedsTick") : ""].filter(Boolean).join(" "), { "data-media-re-holder": "true" }));
+      afterNodes.push(check("deleteStrandedHolder", "mediaReChkStranded"), check("listSnapshots", "mediaReChkSnapshots"));
+      afterNodes.push(row(button(t("mediaReBtnDiscardHolder"), () => ask(t("mediaReDiscardHolderTitle"), [holderBody, holderSum > 0 && flag("deleteStrandedHolder") ? t("mediaReDiscardPrevDeletes", { staying: num(holderSum) }) : ""].filter(Boolean).join("\n"), async () => {
+        const res = await admin("reembed-discard-holder", { operation: "reembed", action: "discard", id: reId, scope: "holder", ...(flag("deleteStrandedHolder") ? { deleteStranded: true } : {}), ...(flag("listSnapshots") ? { listSnapshots: true } : {}) }, { tokenFor: "discard-previous" });
+        if (res?.ok === true) reset();
+        return res;
+      }, true), { danger: true, key: "reembed-discard-holder", disabled: holderNeedsTick })));
+    }
+    return group("reembed", "mediaGroupReembed",
+      hint(t("mediaReHint")),
+      rows.length ? el(doc, "dl", { className: "pb-dl", "data-media-reembed": "true" }, ...rows) : null,
+      infoRow,
+      graceNode,
+      planNode,
+      runButtons.length ? row(...runButtons) : null,
+      ...afterNodes);
+  })() : null;
+  return root(...banners, dl, switchGroup, captureGroup, describeGroup, ffmpegGroup, endpointGroup, queueGroup, reembedGroup);
+}
+
 export function renderEmbeddingsView(doc, ctx) {
   const { status, controlUi, state, setState, t, lang, pendingSet, canWriteAll, canAdminAll, busyKeys, runAction, confirmAction } = ctx;
   const dimProfiles = Array.isArray(status.embeddingDimensionProfiles) ? status.embeddingDimensionProfiles : [];
@@ -2567,16 +4270,17 @@ export function renderEmbeddingsView(doc, ctx) {
     }
   };
 
-  const adminNoticeNode = (!canAdminAll && canWriteAll)
+  const copyDriver = controlUi?.reembedding?.capabilities?.run === true;
+  const adminNoticeNode = (!canAdminAll && canWriteAll && !copyDriver)
     ? el(doc, "div", {
         className: "pb-banner is-info",
         role: "status",
         "data-admin-required": "true",
-        text: t("embAdminRequired"),
-      })
+      }, richText(doc, t("embAdminRequired")))
     : null;
 
-  if (canAdminAll) {
+  // With the background copy, the Embedding card above owns plan, start, pause, cancel, switch and rollback.
+  if (canAdminAll && !copyDriver) {
     if (!migration?.id || ["completed", "failed", "rolled_back"].includes(migState)) {
       if (prepReady) {
         actionNodes.push(el(doc, "button", {
@@ -2691,7 +4395,13 @@ export function renderEmbeddingsView(doc, ctx) {
     actionNodes.length ? el(doc, "div", { className: "pb-row" }, ...actionNodes) : null,
   );
 
+  const embeddingCard = renderEmbeddingCard(doc, ctx);
+  const instanceCard = renderInstanceCard(doc, ctx);
+  const mediaCard = renderMediaCard(doc, ctx);
   return el(doc, "div", { style: { display: "flex", flexDirection: "column", gap: "16px" } },
+    embeddingCard,
+    instanceCard,
+    mediaCard,
     spacePanel,
     prepPanel,
     reembedPanel,

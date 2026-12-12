@@ -78,7 +78,7 @@ describe("engine-config.schema.json", () => {
   it("the schema carries every manifest key with type, description, readAt and x-tier", () => {
     const keys = engineConfigKeys();
     const manifestKeys = Object.keys(manifest.configSchema.properties);
-    assert.equal(keys.length, 60);
+    assert.equal(keys.length, 62);
     for (const key of ADAPTER_ONLY_TOP_LEVEL_KEYS) {
       assert.ok(manifestKeys.includes(key), `OpenClaw adapter-only key ${key}`);
     }
@@ -91,7 +91,7 @@ describe("engine-config.schema.json", () => {
       assert.equal(k.tier, "advanced", k.key);
     }
     const schema = loadEngineConfigSchema();
-    assert.equal(schema["x-contract"], "1.17.0");
+    assert.equal(schema["x-contract"], "1.18.0");
     assert.equal(schema.$schema, "https://json-schema.org/draft/2020-12/schema");
     assert.equal(schema.$id, "plur1bus-engine-config");
     assert.equal(ENGINE_CONFIG_SCHEMA_FILE, "engine/config/engine-config.schema.json");

@@ -43,6 +43,7 @@ const CONFIG_MUTATION_SITES = Object.freeze({
   "lib/setup/experience-levels.js": "the experience-level mutator writes the level into the host config (read back through live-config.js)",
   "lib/setup/feature-cron-plan.js": "plans cron jobs from the authored host config at setup",
   "lib/setup/feature-profiles.js": "merges a feature profile into the host config",
+  "lib/setup/skill-default.js": "the S-5 mutator writes the skill default (skillMiner.hostSync.enabled) into the host config on a user action",
   "lib/telegram-commands/feature-toggle.js": "the Telegram toggle writes a feature switch into the host config",
   "lib/telegram-commands/status-data.js": "the Telegram status command shows the configured vault-sync switch",
   "lib/temperament-command.js": "the temperament command writes into, and shows, the host config",

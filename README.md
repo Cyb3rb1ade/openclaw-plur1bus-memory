@@ -5,8 +5,8 @@ automatically captures messages into a per-agent LanceDB store, retrieves
 relevant memories for later turns, and can mirror memory cards to an
 Obsidian vault for browsing and review.
 
-**PLUR1BUS 7.26.2** ·
-[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.26.2) ·
+**PLUR1BUS 7.27.0** ·
+[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.27.0) ·
 [GitHub Packages](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/pkgs/npm/plur1bus-memory) ·
 [ClawHub](https://clawhub.ai/plugins/@cyb3rb1ade/plur1bus-memory)
 
@@ -103,7 +103,7 @@ This behavior was checked with Telegram. Other channels are unverified.
 Install the pinned release through ClawHub.
 
 ```bash
-openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.26.2
+openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.27.0
 ```
 
 For GitHub Packages, use an npm configuration with read access to the
@@ -112,9 +112,9 @@ it through OpenClaw.
 
 ```bash
 npm pack --@cyb3rb1ade:registry=https://npm.pkg.github.com \
-  @cyb3rb1ade/plur1bus-memory@7.26.2
+  @cyb3rb1ade/plur1bus-memory@7.27.0
 openclaw plugins install \
-  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.26.2.tgz \
+  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.27.0.tgz \
   --force --accept-capabilities
 ```
 
@@ -254,6 +254,8 @@ only when a decision route exists (a TypeSafe key, a custom provider or the loca
 confirmation once its key is set up, the level Aware switches the filter off, and `recall.decisionFilter.mode: "off"` disables it. See [configuration](docs/configuration.md).
 
 ## Measurements
+
+Latest overall status: the last full run is PLUR1BUS 7.21.11 (2026-12-01) with LOCOMO 79.9 %, LongMemEval-S 93.6 % and GroupMemBench 63.7 %. A paired LOCOMO check on 7.27.0 (180 questions, 78.9 % against 79.4 % for 7.21.11 on the same questions, difference -0.56 pp) stayed within the pre-registered 3 pp limit, so these numbers stand as current; LongMemEval-S and GroupMemBench were not re-run, and releases 7.21.12 to 7.26.2 have only targeted checks. Every measurement, what it can be compared with and what was not measured is listed in [docs/benchmarks.md](docs/benchmarks.md).
 
 The 7.22.0 provenance check followed three distinct messages from capture
 through LanceDB to the prompt in German and English. All three retained

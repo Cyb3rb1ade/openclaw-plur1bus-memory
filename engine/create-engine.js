@@ -29,13 +29,18 @@ import { createWorkspacePolicyStore } from "../lib/workspace-policy.js";
 import { createMemoryMaintenanceGate } from "../lib/memory-maintenance-gate.js";
 import { resolveEmbeddingGenerationLayout } from "../lib/reembedding/generation-layout.js";
 import { createMigrationStateStore } from "../lib/reembedding/state-store.js";
+import { createEgressAckStore, createEgressGate } from "../lib/reembedding/egress-ack.js";
 import { createLanceGenerationBackend } from "../lib/reembedding/lance-backend.js";
 import { createReembeddingCoordinator } from "../lib/reembedding/coordinator.js";
 import { createReembeddingSwitchRecovery, createReembeddingSwitchRuntime } from "../lib/reembedding/switch-runtime.js";
+import { createReembeddingLifecycle } from "../lib/reembedding/lifecycle.js";
+import { createCopyDriver } from "../lib/reembedding/copy-driver.js";
+import { estimateReembedding } from "../lib/reembedding/estimate.js";
 import { createGenerationRuntimeProbe } from "../lib/reembedding/runtime-probe.js";
 import { createFailedModelPreparationCoordinator, createModelPreparationCoordinator } from "../lib/model-preparation/coordinator.js";
 import { embeddingFingerprintId } from "../lib/reembedding/fingerprint.js";
 import { embeddingFingerprintFromNormalizedConfig, localEmbeddingOptionsFromFingerprint, redactedEmbeddingSecretRef } from "../lib/reembedding/runtime-config.js";
+import { FORBIDDEN_KEY_ENVS } from "../lib/local-inference/endpoint-policy.js";
 import { createControlPlaneHealthInspector, createControlPlaneHealthScan } from "../lib/control-plane-health.js";
 import { createWorkspacePolicyGuard } from "../lib/workspace-policy-guard.js";
 import { createObsidianBridgeService, discoverObsidianWorkspaces } from "../lib/obsidian-bridge.js";
@@ -58,6 +63,13 @@ import { findProposalWorkspace } from "../lib/telegram-commands/skill-commands.j
 import { readProposals as readSkillProposals } from "../lib/jobs/skill-miner/proposal-writer.js";
 import { isDestructiveAction } from "../lib/command-origin.js";
 import { collectSkillWorkshopProposals } from "../lib/setup/skill-workshop-dashboard.js";
+import {
+  createSkillDefaultMutator,
+  readSkillDefaultDismissal,
+  resolveHostSkillWorkshopState,
+  skillCuratorNotice,
+  workshopPluginBlocked,
+} from "../lib/setup/skill-default.js";
 import { pickTone, readSoulToneCached, resolveLocale, t } from "../lib/i18n.js";
 import { livePluginConfig, readLiveConfigValue } from "./config/live-config.js";
 import { createExperienceGate } from "../lib/setup/experience-levels.js";
@@ -82,6 +94,10 @@ import { normalizeEmbeddingConfig, resolveLocalModelCacheDir } from "../lib/prov
 import { applyLegacyProviderDefaults } from "../lib/providers/legacy-provider-migration.js";
 import { EMBEDDING_DIMENSIONS } from "../lib/providers/dimensions.js";
 import { OpenAIEmbeddingProvider } from "../lib/providers/embedding-openai.js";
+import { LocalInferenceEmbeddingProvider } from "../lib/providers/embedding-local-inference.js";
+import { current as currentInstanceRuntime } from "../lib/local-inference/registry.js";
+import { normalizeLocalInferenceConfig } from "../lib/local-inference/config.js";
+import { BUILTIN_EMBEDDING_PROFILES, fingerprintForProfile } from "../lib/local-inference/profiles.js";
 import { LocalTransformersEmbeddingProvider } from "../lib/providers/embedding-local-transformers.js";
 import { ReloadSafeIpcScopedEmbeddingProvider, createScopedEmbeddingIpcServer, resolveScopedEmbeddingIpcPaths } from "../lib/providers/scoped-embedding-ipc.js";
 import { pinnedLocalModelProfile, validatePinnedModelArtifacts } from "../lib/providers/local-model-artifacts.js";
@@ -117,6 +133,9 @@ import { createJobRegistry } from "./jobs/job-registry.js";
 import { createStatusReporter } from "./status/status-reporter.js";
 import { dbg, getPluginLogger, runSpeakerProposalPipeline, setPluginLogger } from "./runtime/debug-log.js";
 import { DEFAULT_BASE_DB_PATH, DEFAULT_MODEL, EPISODED_TURN_ID_MEMORY, MAX_POSTPROCESSING_RETRIES, MAX_PROMPT_REPLY_OUTCOME_READ_BYTES } from "./runtime/constants.js";
+import { setActiveEmbeddingSpace } from "../lib/embedding-space.js";
+import { setNeoVectorSpace } from "../lib/neo-vector-space.js";
+import { createNeoSidecar } from "../lib/reembedding/neo-sidecar.js";
 import { runSemanticDiscoveryBatches, selectSemanticDiscoveryWorkspaces } from "./runtime/semantic-discovery.js";
 import { callLlm, callMergeCheck, withDeterministicLlmContext } from "./runtime/llm-calls.js";
 import { resolveContextWeightingConfig } from "../lib/recall-context.js";
@@ -381,8 +400,10 @@ export function createEngine(host, config, testOptions = {}) {
   const normalizedEmbeddingCfg = normalizeEmbeddingConfig(embeddingCfg, {
     mode: "existing",
     acceptNonCommercialLicense: nonCommercialModelAccepted,
+    localInference: cfg.localInference,
   });
-  const apiKey = normalizedEmbeddingCfg.provider === "local-transformers"
+  // 7.27.0: local-transformers and local-inference carry no key of their own.
+  const apiKey = normalizedEmbeddingCfg.provider === "local-transformers" || normalizedEmbeddingCfg.provider === "local-inference"
     ? undefined
     : resolveConfiguredApiKey(normalizedEmbeddingCfg, "${OPENAI_API_KEY}");
   const model = normalizedEmbeddingCfg.model || DEFAULT_MODEL;
@@ -538,6 +559,9 @@ export function createEngine(host, config, testOptions = {}) {
   // des Hosts (plugins.entries["skill-workshop"].config.autonomous.mode, Legacy-Fallback
   // skills.workshop.autonomous.mode); fehlt der Wert oder ist er unbekannt,
   // greift fail-closed "propose" (Entwuerfe warten auf Freigabe statt sofortiger Installation).
+  // 7.27.0 (S-5): Dieser Rueckfall weicht ABSICHTLICH von der Regel des Hosts ab (ohne Eintrag laeuft der Host
+  // im Modus auto) und dient nur dieser einen Entscheidung. Die Anzeige und die Hinweise lesen
+  // hostSkillWorkshopState() / hostSkillWorkshopEffectiveMode() (ohne Legacy-Fallback).
   const hostSkillWorkshopMode = () => {
     const hostCfg = host.runtime?.config?.current?.() || host.config();
     const workshopEntry = hostCfg?.plugins?.entries?.["skill-workshop"];
@@ -546,12 +570,39 @@ export function createEngine(host, config, testOptions = {}) {
       ?? hostCfg?.skills?.workshop?.autonomous?.mode;
     return mode === "auto" || mode === "off" || mode === "propose" ? mode : "propose";
   };
+  const hostConfigHandle = () => {
+    try {
+      return host.runtime?.config?.current?.() || host.config() || null;
+    } catch (error) {
+      host.logger.debug?.(`memory-lancedb-namespaced: host config unreadable for the Skill Workshop mode: ${String(error?.message || error)}`);
+      return null;
+    }
+  };
+  /** What the host really runs, with its source; `unknown` without a readable host config. */
+  const hostSkillWorkshopState = () => resolveHostSkillWorkshopState(hostConfigHandle());
+  const hostSkillWorkshopEffectiveMode = () => hostSkillWorkshopState().mode;
   const skillMinerAutoApplyMode = skillMinerCfg.autoApply === "on" || skillMinerCfg.autoApply === "off"
     ? skillMinerCfg.autoApply
     : "host";
   const skillMinerAutoApplyEvidence = skillMinerCfg.autoApplyEvidence === "direct-repeated"
     ? "direct-repeated"
     : "reviewed";
+  // Optional confidence floor for unattended auto-apply (default off). Anything that is not a
+  // finite number in [0, 1] means off, with a warning, so a typo never loosens or tightens silently.
+  const skillMinerAutoApplyMinConfidence = (() => {
+    const raw = skillMinerCfg.autoApplyMinConfidence;
+    if (raw === undefined || raw === null) return null;
+    if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0 && raw <= 1) return raw;
+    host.logger.warn(`memory-lancedb-namespaced: skillMiner.autoApplyMinConfidence ignored (expected a number from 0 to 1, got ${typeof raw})`);
+    return null;
+  })();
+  // Optional Skill Workshop sync (default off). The one place the option is read; without it the
+  // sync module is not even imported.
+  const skillMinerHostSyncEnabled = skillMinerCfg.hostSync?.enabled === true;
+  const skillMinerHostSyncMinRefreshMs = (() => {
+    const seconds = skillMinerCfg.hostSync?.minRefreshSeconds;
+    return (Number.isFinite(seconds) && seconds >= 30 && seconds <= 3600 ? seconds : 300) * 1000;
+  })();
   const skillMinerAutoApplyEffective = () => skillMinerAutoApplyMode === "on"
     || (skillMinerAutoApplyMode === "host" && hostSkillWorkshopMode() === "auto");
 
@@ -862,11 +913,11 @@ export function createEngine(host, config, testOptions = {}) {
   const reembeddingStateStore = createMigrationStateStore({ stateRoot: baseDbPath, logger: host.logger });
   const memoryMaintenanceGate = createMemoryMaintenanceGate({
     externalStatus: () => {
-      const switching = reembeddingStateStore.list().find((record) => record.state === "switching");
+      const switching = reembeddingStateStore.list().find((record) => record.state === "switching" || record.state === "rolling_back");
       return switching
         ? {
             active: true,
-            reason: "reembedding_switch",
+            reason: switching.state === "rolling_back" ? "reembedding_rollback" : "reembedding_switch",
             since: Date.parse(switching.updatedAt),
           }
         : { active: false };
@@ -898,6 +949,22 @@ export function createEngine(host, config, testOptions = {}) {
   const neoCfg = cfg.neo || {};
   const neoEnabled = neoCfg.enabled !== false; // 3.0 default: additive cognitive layer on
   const neoRoot = resolvePath(neoCfg.statePath || join(baseDbPath, "_neo"));
+  // 7.27.0: the embedding space this engine queries with. Derived indexes and the Neo vector sidecar compare
+  // their marker with it; without a marker (every install before a re-embedding switch) nothing changes.
+  // Registered only when a generation is active or a migration has reached the switch stage (any later state);
+  // an engine that never took part in a re-embedding keeps the exact 7.26.1 behavior: no stamps, no marker lookups.
+  const reembeddingSwitchHistory = (() => {
+    const SWITCH_STAGE = new Set(["ready_to_switch", "switching", "completed", "failed", "rollback_planned", "rolling_back", "rolled_back"]);
+    try { return reembeddingStateStore.list().some((record) => SWITCH_STAGE.has(record.state)); } catch (error) {
+      safeWarn(host.logger, "reembedding.space-history", error);
+      return true;
+    }
+  })();
+  const reembeddingSpaceActive = embeddingGenerationLayout.selection.mode === "generation" || reembeddingSwitchHistory;
+  setActiveEmbeddingSpace(reembeddingSpaceActive
+    ? { space: activeEmbeddingFingerprintId, switched: embeddingGenerationLayout.selection.mode === "generation" }
+    : null);
+  setNeoVectorSpace(neoRoot, reembeddingSpaceActive ? activeEmbeddingFingerprintId : null);
   const neoMode = neoCfg.mode || "augment";
   const neoEmbeddingDrainCfg = neoCfg.embeddingDrain || {};
   const neoEmbeddingAutoDrainEnabled = neoEmbeddingDrainCfg.enabled !== false;
@@ -1454,7 +1521,7 @@ export function createEngine(host, config, testOptions = {}) {
       (!route.scope || basePath.split(/[\\/]/).at(-1) === (route.scope === "workspace" ? "workspaces" : "users")));
     return match?.identity ?? defaultIdentity;
   };
-  const EngineAgentDbPool = AgentDbPool.withOptions({ halfLifeOverrides, identityForStore });
+  const EngineAgentDbPool = AgentDbPool.withOptions({ halfLifeOverrides, identityForStore, writeGate: (operation) => memoryMaintenanceGate.assertWritable(operation) });
   const pool = new MultiNamespacePool(namespaceLayout, vectorDim, EngineAgentDbPool, host.logger);
   const sharedMemoryPool = new SharedMemoryPool(
     embeddingGenerationLayout.sharedBaseDir,
@@ -1597,7 +1664,24 @@ export function createEngine(host, config, testOptions = {}) {
   // consumer built below (the DB adapter, the store helper, the command
   // runner, the scoped IPC server, the resource closer) and the registration
   // views use the same object. No real provider is constructed then.
-  const defaultEmbeddings = testOptions.internals?.embeddings ?? (normalizedEmbeddingCfg.provider === "local-transformers"
+  const defaultEmbeddings = testOptions.internals?.embeddings ?? (normalizedEmbeddingCfg.provider === "local-inference"
+    // 7.27.0: the shared inference instance; the endpoint is resolved per call, never at construction.
+    ? new LocalInferenceEmbeddingProvider({
+        profile: normalizedEmbeddingCfg.instance.profile,
+        requestTimeoutMs: normalizedEmbeddingCfg.requestTimeoutMs,
+        embeddingCacheEnabled: cfg.runtime?.embeddingCacheEnabled,
+        cacheMaxEntries: cfg.runtime?.embeddingCacheMaxEntries ?? normalizedEmbeddingCfg.cacheMaxEntries,
+        cacheTtlMs: cfg.runtime?.embeddingCacheTtlMs ?? normalizedEmbeddingCfg.cacheTtlMs,
+        embeddingCachePersist: cfg.runtime?.embeddingCachePersist,
+        embeddingCachePersistDebug: cfg.runtime?.embeddingCachePersistDebug,
+        embeddingCacheCoalesce: cfg.runtime?.embeddingCacheCoalesce,
+        embeddingCacheMetrics: cfg.runtime?.embeddingCacheMetrics,
+        embeddingCacheScope: cfg.runtime?.embeddingCacheScope,
+        embeddingCacheMaxBytes: cfg.runtime?.embeddingCacheMaxBytes,
+        cacheBasePath: baseDbPath,
+        logger: host.logger,
+      })
+    : normalizedEmbeddingCfg.provider === "local-transformers"
     ? (requiresActiveSharedModelOwner
         ? new ReloadSafeIpcScopedEmbeddingProvider({
             stateRoot: baseDbPath,
@@ -1869,6 +1953,9 @@ export function createEngine(host, config, testOptions = {}) {
     // E1 Task 8: correct writes through safeUpdate with the Neo store, as /correct always did.
     getNeoStore,
     logger: host.logger,
+    // 7.27.0: media hard delete behind `/forget`; `mediaSpaceHandle` is null (and nothing is imported) unless `mediaSpace.enabled` is true.
+    getMediaLifecycle: () => mediaSpaceHandle?.lifecycle() ?? null,
+    mediaSnapshots: () => (host.stateDir ? { stateDir: host.stateDir } : null),
   });
 
   // Change proposals (E2 Task 5, D31): a reader of a shared copy who is not
@@ -1912,6 +1999,7 @@ export function createEngine(host, config, testOptions = {}) {
     tone,
     logger: host.logger,
     skillWorkshop: openClawSkillWorkshop,
+    hostSyncEnabled: skillMinerHostSyncEnabled,
     // 7.12.52: Mit welcher Stufe die Belege gehoben werden. Die
     // Workshop-Stufe darf nur nach corroborated; die Aktivierung überspringt
     // dann alles andere, statt an einem illegalen Übergang zu scheitern.
@@ -1961,30 +2049,141 @@ export function createEngine(host, config, testOptions = {}) {
     const proposal = readSkillProposals(ledgerDir).find((entry) => entry.id === proposalId);
     return run({ ledgerDir, memoryCtx, proposal });
   };
-  const collectSkillWorkshopDashboard = () => {
+  const skillAgentEntries = () => {
     const entries = (host.runtime?.config?.current?.() || host.config())?.agents?.entries;
+    return Object.entries(entries && typeof entries === "object" ? entries : {});
+  };
+  // Optional Skill Workshop sync (skillMiner.hostSync.enabled, default off). Without the option this
+  // handle is inert and the sync module is never imported; with it, the module loads on first use.
+  const skillWorkshopSync = (() => {
+    if (!skillMinerHostSyncEnabled) {
+      return { enabled: false, load: async () => null, read: () => null, reconcile: () => null, refreshAll: async () => [] };
+    }
+    let instance = null;
+    let loading = null;
+    const load = () => {
+      loading ??= import("../lib/setup/skill-workshop-sync.js").then((module) => {
+        instance = module.createSkillWorkshopSync({
+          client: openClawSkillWorkshop,
+          resolveLedgerDir: skillLedgerDirForAgent,
+          listAgents: () => skillAgentEntries().map(([agentId]) => agentId).filter((agentId) => skillLedgerDirForAgent(agentId)),
+          enabled: true,
+          minRefreshMs: skillMinerHostSyncMinRefreshMs,
+          logger: host.logger,
+        });
+        return instance;
+      }).catch((error) => {
+        loading = null;
+        host.logger.warn(`memory-lancedb-namespaced: skill workshop sync unavailable (${describeError(error)})`);
+        return null;
+      });
+      return loading;
+    };
+    return {
+      enabled: true,
+      load,
+      read: (agentId) => instance?.read(agentId) ?? null,
+      reconcile: (agentId, proposals) => instance?.reconcile(agentId, proposals) ?? null,
+      refreshAll: async (options) => (await load())?.refreshAll(options) ?? [],
+    };
+  })();
+  const collectSkillWorkshopDashboard = () => {
     const agents = [];
-    for (const [agentId, entry] of Object.entries(entries && typeof entries === "object" ? entries : {})) {
+    for (const [agentId, entry] of skillAgentEntries()) {
       const ledgerDir = skillLedgerDirForAgent(agentId);
       if (!ledgerDir) continue;
-      agents.push({ agentId, workspace: entry?.workspace, ledgerDirs: [ledgerDir] });
+      const hostView = skillWorkshopSync.read(agentId);
+      agents.push({ agentId, workspace: entry?.workspace, ledgerDirs: [ledgerDir], ...(hostView ? { host: hostView } : {}) });
     }
+    const collected = collectSkillWorkshopProposals({
+      agents,
+      ...(skillWorkshopSync.enabled ? { reconcile: (agentId, proposals) => skillWorkshopSync.reconcile(agentId, proposals) } : {}),
+    });
+    // 7.27.0 (S-5): the displayed mode is what the host reports through the sync (observed), else what the config says
+    // (no entry means auto, as in the host); never the fail-closed auto-apply fallback.
+    const configState = hostSkillWorkshopState();
+    const observedModes = agents
+      .map((entry) => entry.host)
+      .filter((view) => view && ["auto", "off", "propose"].includes(view.hostMode))
+      .sort((left, right) => (Number(right.lastOkAt) || 0) - (Number(left.lastOkAt) || 0));
+    const observedMode = observedModes[0]?.hostMode || "";
+    const diverges = Boolean(observedMode) && configState.mode !== "unknown" && observedMode !== configState.mode;
+    const displayedMode = observedMode || configState.mode;
+    const notice = skillCuratorNotice({
+      mode: displayedMode,
+      source: diverges ? "config" : configState.source,
+      minerEnabled: skillMinerEnabled,
+      hostSync: skillMinerHostSyncEnabled,
+      blocked: workshopPluginBlocked(hostConfigHandle()),
+      dismissed: Boolean(readSkillDefaultDismissal(baseDbPath)),
+    });
     return {
-      ...collectSkillWorkshopProposals({ agents }),
+      ...collected,
       available: Boolean(openClawSkillWorkshop),
       mode: skillMinerAutoApplyMode,
-      hostMode: hostSkillWorkshopMode(),
+      hostMode: displayedMode,
+      hostModeSource: configState.source,
+      ...(diverges ? { hostModeConfig: configState.mode, hostModeObserved: observedMode } : {}),
+      ...(configState.legacyIgnored ? { legacyIgnored: configState.legacyIgnored } : {}),
       autoApply: skillMinerAutoApplyEffective(),
+      skillDefault: { notice: notice?.code ?? null, offer: notice?.offer === true, dismissed: Boolean(readSkillDefaultDismissal(baseDbPath)) },
+      ...(skillWorkshopSync.enabled ? { hostSync: { enabled: true } } : {}),
     };
   };
 
+  // 7.27.0 (S-5): the one writer of the skill default (mode propose + skill sync). Built once, so the single-flight guard
+  // holds across dashboard and chat. Without mutateConfigFile there is no write path and nothing to offer.
+  const skillDefaultMutator = typeof host.runtime?.config?.mutateConfigFile === "function"
+    ? createSkillDefaultMutator({
+        mutateConfigFile: (params) => host.runtime.config.mutateConfigFile(params),
+        validate: resolveEffectiveConfig,
+        audit: (entry) => {
+          if (!appendDestructiveOpLog(baseDbPath, entry)) host.logger.warn("memory-lancedb-namespaced: skill default audit entry could not be written");
+        },
+        logger: host.logger,
+      })
+    : null;
+
+  // 7.27.0: per-host data-egress acknowledgement for re-embedding targets with their own address (admin action only).
+  const reembeddingEgress = createEgressAckStore({
+    stateRoot: baseDbPath,
+    appendAudit: (entry) => appendDestructiveOpLog(baseDbPath, entry),
+    logger: host.logger,
+  });
+  const reembeddingEgressGate = createEgressGate(reembeddingEgress);
   const createTargetEmbeddingProvider = async ({ fingerprint, secretRef } = {}) => {
     if (!fingerprint || typeof fingerprint !== "object") {
       throw new Error("reembedding target fingerprint is required");
     }
+    // Last line of defence: every provider a re-embedding target creates (plan probe, copy, validation, switch probe,
+    // estimate probe) passes here. The up-front checks in the coordinator, the driver and the estimate fail earlier.
+    reembeddingEgressGate.assert(fingerprint, "the provider call");
+    // An own address gets only the key the operator named for it: a plan written by hand without a secretRef would fall
+    // back to the default OpenAI key, and a key that belongs to another address is never sent here (same rule as targets.js).
+    if (fingerprint.provider === "openai-compatible" && typeof fingerprint.endpoint === "string" && fingerprint.endpoint) {
+      if (!secretRef) {
+        throw new Error("reembedding target with an own address needs its own secretRef (apiKeyEnv); the default OpenAI key is never sent to another host");
+      }
+      if (secretRef.source === "env" && FORBIDDEN_KEY_ENVS.some((name) => name.toUpperCase() === String(secretRef.id).toUpperCase())) {
+        throw new Error(`reembedding target key ${secretRef.id} belongs to another address and is never sent to an own endpoint`);
+      }
+    }
     // Test-only, like testOptions.internals.embeddings: a stub target provider, so a migration runs without a model load.
     const injectedTargetProvider = testOptions.internals?.reembeddingTargetProvider;
     if (typeof injectedTargetProvider === "function") return injectedTargetProvider({ fingerprint, secretRef });
+    if (fingerprint.provider === "local-inference") {
+      // 7.27.0: the profile is found by its logical fingerprint: the live instance's profiles first (a profile added since the
+      // start is only there), then the configuration's. A target never reaches an endpoint of another vector space.
+      const wanted = embeddingFingerprintId(fingerprint);
+      const known = [
+        ...(currentInstanceRuntime()?.profiles?.() ?? []),
+        ...normalizeLocalInferenceConfig(cfg.localInference).embeddingProfiles,
+        ...BUILTIN_EMBEDDING_PROFILES,
+      ];
+      const profile = known.find((candidate) => embeddingFingerprintId(fingerprintForProfile(candidate)) === wanted);
+      if (!profile) throw new Error("reembedding target profile is unknown");
+      return new LocalInferenceEmbeddingProvider({ profile, embeddingCacheEnabled: false, logger: host.logger, cls: "background" });
+    }
     if (fingerprint.provider === "local-transformers") {
       // The pinned model, revision, width, canonical prompts and (for a model that pins several) the dtype variant.
       const localOptions = localEmbeddingOptionsFromFingerprint(fingerprint);
@@ -2015,6 +2214,8 @@ export function createEngine(host, config, testOptions = {}) {
       ...(secretRef ? { apiKey: secretRef } : {}),
       credentialResolver,
       embeddingCacheEnabled: false,
+      // An own address: no redirect and a check of the resolved addresses, like the decision client.
+      guardOwnEndpoint: typeof fingerprint.endpoint === "string" && fingerprint.endpoint.length > 0,
       logger: host.logger,
     });
   };
@@ -2052,12 +2253,17 @@ export function createEngine(host, config, testOptions = {}) {
   const withTargetGenerationDb = async ({ generation, agentId, dimensions: targetDimensions }, operation) => {
     // EngineAgentDbPool, not AgentDbPool: re-embedding reads rank with the
     // same recall.halfLifeDaysMap as every other pool the engine opens.
-    const generationIdentity = (await reembeddingBackend.describeGeneration(generation)).identity ?? null;
+    // 7.27.0: generation === null is the legacy store (probe after a switch back to it): it has no generation
+    // manifest and keeps the pool's configured identity routing.
+    const generationIdentity = generation === null
+      ? null
+      : (await reembeddingBackend.describeGeneration(generation)).identity ?? null;
     const targetPool = new EngineAgentDbPool(
       targetGenerationDataRoot(generation),
       targetDimensions,
       host.logger,
-      { identityForStore: null, identity: generationIdentity },
+      // The target generation is written by the copy driver and the probes while the gate is held: no write gate here.
+      generation === null ? { writeGate: null } : { identityForStore: null, identity: generationIdentity, writeGate: null },
     );
     let operationError = null;
     let result;
@@ -2079,10 +2285,31 @@ export function createEngine(host, config, testOptions = {}) {
   };
   const readConfiguredReembeddingSelection = () =>
     Object.freeze({ generation: readLiveConfigValue(host, "reembedding.activeGeneration") ?? null });
+  // 7.27.0: the completion probe and the recovery read the persisted config file, not runtime.config.current()
+  // (which can still show the old selection right after a write). Hosts without the capability keep the live read.
+  const readEmbeddingSelectionFromFile = capabilities.readEmbeddingSelectionFromFile?.() ?? null;
+  const readPersistedReembeddingSelection = async () => {
+    if (readEmbeddingSelectionFromFile) {
+      try {
+        const persisted = await readEmbeddingSelectionFromFile();
+        if (persisted) return Object.freeze(persisted);
+      } catch (error) {
+        safeWarn(host.logger, "reembedding.persisted-selection-read", error);
+      }
+    }
+    return readConfiguredReembeddingSelection();
+  };
+  // Lifecycle protection (cancel/discard/cleanup) must not fall back to the live config when the file cannot be read:
+  // right after a config write with afterWrite none the live value can lag and show the active generation as unused.
+  const readPersistedReembeddingSelectionStrict = async () => {
+    if (!readEmbeddingSelectionFromFile) return readConfiguredReembeddingSelection();
+    const persisted = await readEmbeddingSelectionFromFile();
+    return persisted ? Object.freeze(persisted) : readConfiguredReembeddingSelection();
+  };
   const runTargetGenerationRuntimeProbe = async (input) => {
     const provider = await createTargetEmbeddingProvider(input);
     const probe = createGenerationRuntimeProbe({
-      readActiveSelection: readConfiguredReembeddingSelection,
+      readActiveSelection: readPersistedReembeddingSelection,
       embedTarget: ({ text, purpose }) => embedWithTargetProvider(provider, text, purpose),
       withTargetDb: withTargetGenerationDb,
       appendAudit: (entry) => appendDestructiveOpLog(baseDbPath, entry),
@@ -2101,6 +2328,22 @@ export function createEngine(host, config, testOptions = {}) {
     const disk = statfsSync(baseDbPath);
     const freeBytes = Math.floor(Number(disk.bavail) * Number(disk.bsize));
     return { freeBytes: Math.min(Number.MAX_SAFE_INTEGER, freeBytes) };
+  };
+  const reembeddingValidationProbes = async ({ record, backend, provider }) => {
+    const table = record.source.tables.find((candidate) => candidate.rowCount > 0);
+    // A source without memories (an agent's table that exists but is empty) has nothing to recall: the generation
+    // check before this probe is the whole validation. Rows written since the plan are source drift, refused earlier.
+    if (!table) return { semanticRecall: true, validationMemoryId: null, validationTable: null };
+    const [sourceRow] = await backend.readSourceBatch(table.tableId, { offset: 0, limit: 1 });
+    if (!sourceRow || typeof sourceRow.text !== "string" || !sourceRow.text.trim()) {
+      throw new Error("reembedding semantic validation source memory is invalid");
+    }
+    const queryVector = await embedWithTargetProvider(provider, sourceRow.text, "query");
+    const recalled = await backend.searchTarget(record.target.generation, table.tableId, queryVector, { limit: 5 });
+    if (!recalled.some((candidate) => candidate.id === sourceRow.id)) {
+      throw new Error("reembedding target generation did not recall the source validation memory");
+    }
+    return { semanticRecall: true, validationMemoryId: sourceRow.id, validationTable: table.tableId };
   };
   const reembeddingCoordinator = createReembeddingCoordinator({
     stateStore: reembeddingStateStore,
@@ -2144,22 +2387,8 @@ export function createEngine(host, config, testOptions = {}) {
       },
     },
     readPolicySnapshot: async () => workspacePolicyStore.list(),
-    runValidationProbes: async ({ record, backend, provider }) => {
-      const table = record.source.tables.find((candidate) => candidate.rowCount > 0);
-      // A source without memories (an agent's table that exists but is empty) has nothing to recall: the generation
-      // check before this probe is the whole validation. Rows written since the plan are source drift, refused earlier.
-      if (!table) return { semanticRecall: true, validationMemoryId: null, validationTable: null };
-      const [sourceRow] = await backend.readSourceBatch(table.tableId, { offset: 0, limit: 1 });
-      if (!sourceRow || typeof sourceRow.text !== "string" || !sourceRow.text.trim()) {
-        throw new Error("reembedding semantic validation source memory is invalid");
-      }
-      const queryVector = await embedWithTargetProvider(provider, sourceRow.text, "query");
-      const recalled = await backend.searchTarget(record.target.generation, table.tableId, queryVector, { limit: 5 });
-      if (!recalled.some((candidate) => candidate.id === sourceRow.id)) {
-        throw new Error("reembedding target generation did not recall the source validation memory");
-      }
-      return { semanticRecall: true, validationMemoryId: sourceRow.id, validationTable: table.tableId };
-    },
+    runValidationProbes: reembeddingValidationProbes,
+    egressGate: reembeddingEgressGate,
   });
   let modelPreparationCoordinator = null;
   if (cfg.modelPreparation) {
@@ -2181,6 +2410,53 @@ export function createEngine(host, config, testOptions = {}) {
       });
     }
   }
+  // 7.27.0: the background copy driver. Creating it starts nothing; a job runs only after an explicit start().
+  const reembeddingDriver = createCopyDriver({
+    coordinator: reembeddingCoordinator,
+    stateStore: reembeddingStateStore,
+    backend: reembeddingBackend,
+    maintenanceGate: memoryMaintenanceGate,
+    runValidationProbes: reembeddingValidationProbes,
+    egressGate: reembeddingEgressGate,
+    logger: host.logger,
+  });
+  // 7.27.0: cost/size estimate. Reads only; a provider is called only for an explicit timing probe.
+  const reembeddingEstimate = async ({ target, probe = false } = {}) => {
+    const [inventory] = await reembeddingBackend.inventoryActiveGeneration();
+    return estimateReembedding({
+      inventory,
+      target,
+      backend: reembeddingBackend,
+      statDisk: readReembeddingDiskStatus,
+      probe,
+      egressGate: reembeddingEgressGate,
+      ...(probe
+        ? {
+            embedProbe: async ({ target: probeTarget, texts }) => {
+              const provider = await createTargetEmbeddingProvider(probeTarget);
+              let operationError = null;
+              try {
+                if (typeof provider.embedBatch === "function") await provider.embedBatch(texts, 3, { purpose: "reembedding" });
+                else for (const text of texts) await embedWithTargetProvider(provider, text, "passage");
+              } catch (error) {
+                operationError = error;
+              }
+              await shutdownTargetProvider(provider, operationError);
+              if (operationError) throw operationError;
+            },
+          }
+        : {}),
+    });
+  };
+  // 7.27.0: Neo candidate vectors per generation. Creating it starts nothing.
+  const reembeddingNeoSidecar = createNeoSidecar({
+    neoRoot,
+    stateStore: reembeddingStateStore,
+    generationPath: (generation) => reembeddingBackend.generationPath(generation),
+    getProvider: (record) => reembeddingCoordinator.driverKit.targetProvider(record),
+    logger: host.logger,
+  });
+  reembeddingCoordinator.driverKit.onShutdown(() => reembeddingNeoSidecar.stop());
   const reembeddingConfigMutationAvailable = typeof host.runtime?.config?.mutateConfigFile === "function";
   const reembeddingSelectionMutator = reembeddingConfigMutationAvailable
     ? (capabilities.createEmbeddingSelectionMutator?.() ?? null)
@@ -2190,6 +2466,14 @@ export function createEngine(host, config, testOptions = {}) {
         stateStore: reembeddingStateStore,
         maintenanceGate: memoryMaintenanceGate,
         mutateSelection: reembeddingSelectionMutator,
+        readActiveSelection: readPersistedReembeddingSelection,
+        verifySourceUnchanged: reembeddingDriver.verifySourceUnchanged,
+        catchUpSource: reembeddingDriver.catchUpForSwitch,
+        prepareNeoSidecar: reembeddingNeoSidecar.prepareSwitch,
+        revertNeoSidecar: reembeddingNeoSidecar.revertSwitch,
+        generationExists: async (generation) => {
+          try { return Boolean(await reembeddingBackend.describeGeneration(generation)); } catch { return false; }
+        },
       })
     : Object.freeze({
         async switchGeneration() {
@@ -2202,11 +2486,23 @@ export function createEngine(host, config, testOptions = {}) {
   const reembeddingSwitchRecovery = reembeddingConfigMutationAvailable
     ? createReembeddingSwitchRecovery({
         stateStore: reembeddingStateStore,
-        readActiveSelection: readConfiguredReembeddingSelection,
+        readActiveSelection: readPersistedReembeddingSelection,
         mutateSelection: reembeddingSelectionMutator,
         probeRuntime: runTargetGenerationRuntimeProbe,
+        revertNeoSidecar: reembeddingNeoSidecar.revertSwitch,
+        appendAudit: (entry) => appendDestructiveOpLog(baseDbPath, entry),
+        logger: host.logger,
       })
     : null;
+  const reembeddingLifecycle = createReembeddingLifecycle({
+    stateStore: reembeddingStateStore,
+    backend: reembeddingBackend,
+    driver: reembeddingDriver,
+    readActiveSelection: readPersistedReembeddingSelectionStrict,
+    activeGeneration: () => (embeddingGenerationLayout.selection.mode === "generation" ? embeddingGenerationLayout.selection.generation : null),
+    neoSidecar: reembeddingNeoSidecar,
+    appendAudit: (entry) => appendDestructiveOpLog(baseDbPath, entry),
+  });
   const configMutationNotice = capabilities.configMutationNotice ?? null;
   if (configMutationNotice) {
     host.logger?.[configMutationNotice.level]?.(configMutationNotice.message);
@@ -3226,6 +3522,8 @@ export function createEngine(host, config, testOptions = {}) {
     isDestructiveAction,
     isSensitiveChatRead,
     jobs,
+    // 7.27.0: the `/plur1bus media` branch reaches the media worker through this thunk (null without `mediaSpace.enabled`).
+    getMediaWorker: () => mediaSpaceHandle?.worker?.() ?? null,
     knownPlur1busActions,
     legacyMigrationShutdown,
     memoryCompactionLlmCfg,
@@ -3282,7 +3580,13 @@ export function createEngine(host, config, testOptions = {}) {
     skillLedgerDirsFor,
     skillMinerAutoApplyEffective,
     skillMinerAutoApplyEvidence,
+    skillMinerAutoApplyMinConfidence,
+    skillWorkshopSync,
+    skillDefaultMutator,
+    hostSkillWorkshopState,
     skillMinerCfg,
+    skillMinerHostSyncEnabled,
+    skillMinerHostSyncMinRefreshMs,
     skillMinerEnabled,
     skillMinerLlmCfg,
     storeMemoryFromToolParams,
@@ -3333,6 +3637,109 @@ export function createEngine(host, config, testOptions = {}) {
     return undefined;
   }
 
+  // 7.27.0 media space (option): the module is imported on first use and only when `mediaSpace.enabled` is true in the raw config; an absent
+  // block, an empty one or `enabled: false` import nothing and leave `internals` as it was. The media embedding identity comes from
+  // `testOptions.mediaIdentityResolver` or the host capability `mediaEmbeddingIdentity`; without one every store access fails closed.
+  let mediaSpacePromise = null;
+  let mediaLifecyclePromise = null;
+  let mediaWorker = null;
+  // B1-13: once a media generation was switched the store is sealed for the writers of the worker and of the re-embedding until the next start
+  // (Variant A). The state lives in this closure: `sealed()` and `builtEpoch()` never create the space, so they import nothing.
+  let mediaSealedReason = null;
+  let mediaSpaceInstance = null;
+  const mediaShutdownHooks = [];
+  const mediaSpaceHandle = cfg.mediaSpace?.enabled === true
+    ? Object.freeze({
+        /** @returns {Promise<object>} The media space of this engine (created on first call). */
+        space: () => {
+          mediaSpacePromise ??= import("../lib/media/space.js")
+            .then(({ createMediaSpace }) => createMediaSpace({
+              config: cfg.mediaSpace,
+              baseDbPath,
+              resolveIdentity: testOptions.mediaIdentityResolver ?? capabilities.mediaEmbeddingIdentity ?? (() => null),
+              writeGate: (operation) => memoryMaintenanceGate.assertWritable(operation),
+              logger: host.logger,
+              PoolClass: EngineAgentDbPool,
+              isSealed: () => mediaSealedReason,
+            }))
+            .then((created) => { mediaSpaceInstance = created; return created; })
+            .catch((error) => { mediaSpacePromise = null; throw error; });
+          return mediaSpacePromise;
+        },
+        /** @returns {Promise<object>} The media lifecycle (hard delete, retention, archive pruning; `lib/media/delete.js`), created on first call. */
+        lifecycle: () => {
+          mediaLifecyclePromise ??= import("../lib/media/delete.js")
+            .then(({ createMediaLifecycle }) => createMediaLifecycle({
+              getSpace: () => mediaSpaceHandle.space(), baseDbPath, logger: host.logger,
+              // A hard delete rewrites the media table: the media worker (B1-7) pauses for that agent meanwhile.
+              withWorkerPaused: (agentId, fn) => (mediaWorker?.withPaused ? mediaWorker.withPaused(agentId, fn) : fn()),
+            }))
+            .catch((error) => { mediaLifecyclePromise = null; throw error; });
+          return mediaLifecyclePromise;
+        },
+        /**
+         * Gate of the media worker's write path only (throws `migration_switching` while a re-embedding holds the gate or the store is sealed).
+         * Hard deletes and checks do not call it: they keep working on a sealed store.
+         */
+        assertWritable: (operation) => {
+          memoryMaintenanceGate.assertWritable(operation);
+          if (mediaSealedReason) {
+            throw Object.assign(new Error(`PLUR1BUS media write "${String(operation).slice(0, 40)}" refused: the media store is sealed until the next start`), { code: "migration_switching", retryable: true });
+          }
+        },
+        /** @param {string} [reason] Seal writing (worker, re-embedding) until the next start. Reads and hard deletes stay open. */
+        seal: (reason = "sealed") => {
+          mediaSealedReason = typeof reason === "string" && reason ? reason : "sealed";
+          mediaSpaceInstance?.seal(mediaSealedReason);
+        },
+        /** @returns {boolean} Whether the media store is sealed. Does not create the space. */
+        sealed: () => mediaSealedReason !== null,
+        /** @returns {number|null} Epoch of the media room register this engine's store was built with; null before the space exists. Does not create the space. */
+        builtEpoch: () => mediaSpaceInstance?.builtEpoch?.() ?? null,
+        /** @returns {string|null} Key of the room this engine's store was built with; null before the space exists. Does not create the space. */
+        builtRoom: () => mediaSpaceInstance?.builtRoom?.() ?? null,
+        /** @returns {Promise<boolean>} True when the register names another room than the one this store was built with (the next start applies it). Does not create the space. */
+        restartRequired: async () => {
+          const built = mediaSpaceInstance?.builtEpoch?.() ?? null;
+          if (built === null) return false;
+          try {
+            const { readRegister, roomKey } = await import("../lib/media/generation-register.js");
+            const register = readRegister({ baseDbPath });
+            // A discard bumps the epoch without changing what is served: compare the room (register present, generation, fingerprint), the epoch only where it is unknown.
+            const room = mediaSpaceInstance?.builtRoom?.() ?? null;
+            return room !== null ? roomKey(register) !== room : register.epoch !== built;
+          } catch (error) {
+            safeWarn(host.logger, "media.register.epoch", error);
+            return false;
+          }
+        },
+        /** The maintenance gate itself, for the media re-embedding's freeze (`lib/media/reembed-runtime.js`). */
+        maintenanceGate: memoryMaintenanceGate,
+        /** @param {() => Promise<unknown>} hook Runs first at shutdown (the media re-embedding runtime stops its job here). */
+        addShutdownHook: (hook) => { if (typeof hook === "function") mediaShutdownHooks.push(hook); },
+        /** @param {object|null} worker The media worker of the adapter (`engine/jobs/media-embed.js`); null unbinds it. */
+        bindWorker: (worker) => { mediaWorker = worker ?? null; },
+        /** @returns {object|null} The bound media worker, or null before it started. */
+        worker: () => mediaWorker,
+        /** Close the media space when it was created; nothing to do otherwise. */
+        shutdown: async () => {
+          mediaLifecyclePromise = null;
+          for (const hook of mediaShutdownHooks.splice(0)) {
+            try { await hook(); } catch (error) { safeWarn(host.logger, "media.shutdown-hook", error); }
+          }
+          // The worker writes through the pools below: it stops first (a no-op when the adapter handed it to a successor).
+          const worker = mediaWorker;
+          mediaWorker = null;
+          await worker?.stop?.();
+          const pending = mediaSpacePromise;
+          if (!pending) return;
+          mediaSpacePromise = null;
+          mediaSpaceInstance = null;
+          await (await pending).shutdown();
+        },
+      })
+    : null;
+
   // The engine's close path. The OpenClaw adapter registers the same closer as
   // the host's runtime-lifecycle cleanup and gateway_stop handler
   // (registerGatewayShutdownServices), so every caller shares one promise.
@@ -3343,6 +3750,7 @@ export function createEngine(host, config, testOptions = {}) {
       shutdown: async () => {
         legacyMigrationShutdown.abort();
         await pool.shutdown();
+        await mediaSpaceHandle?.shutdown();
       },
     },
     sharedMemoryPool,
@@ -3515,7 +3923,13 @@ export function createEngine(host, config, testOptions = {}) {
     recallMinScore,
     recallQueryLlmCfg,
     reembeddingConfigMutationAvailable,
+    reembeddingActiveFingerprint: () => activeEmbeddingFingerprint,
     reembeddingCoordinator,
+    reembeddingDriver,
+    reembeddingEgress,
+    reembeddingEstimate,
+    reembeddingLifecycle,
+    reembeddingNeoSidecar,
     reembeddingStateStore,
     reembeddingSwitchRecovery,
     reembeddingSwitchRuntime,
@@ -3550,6 +3964,11 @@ export function createEngine(host, config, testOptions = {}) {
     sessionWorkspaceKeys,
     sharedMemoryPool,
     skillActivationDeps,
+    skillMinerHostSyncEnabled,
+    skillWorkshopSync,
+    skillDefaultMutator,
+    hostSkillWorkshopState,
+    hostSkillWorkshopEffectiveMode,
     skillLedgerDirForAgent,
     skillMinerEnabled,
     snapshotNeoMessages,
@@ -3933,6 +4352,7 @@ export function createEngine(host, config, testOptions = {}) {
   });
   internals.rerankerProbe = rerankerProbe;
   internals.modelsService = modelsService;
+  if (mediaSpaceHandle) internals.mediaSpace = mediaSpaceHandle;
 
   // StatusReporter (1.8.0, E4 Task 4): Engine.status() delegates to it —
   // ledger-derived job health, model readiness, an optional host journal
@@ -3946,7 +4366,7 @@ export function createEngine(host, config, testOptions = {}) {
     expectedSchema: STORE_SCHEMA_VERSION,
     openedAgents,
     host,
-    contract: "1.17.0",
+    contract: "1.18.0",
   });
   internals.statusReporter = statusReporter;
 
@@ -3983,6 +4403,28 @@ export function createEngine(host, config, testOptions = {}) {
       switch: (...args) => (internals.reembeddingSwitchRuntime
         ? internals.reembeddingSwitchRuntime.switchGeneration(...args)
         : notInM1b1("admin.reembedding.switch without host config mutation")()),
+      // 1.18.0 (7.27.0): background copy driver, lifecycle, estimate, Neo sidecar and switch rollback. All explicit admin
+      // calls; nothing here starts on its own.
+      driver: Object.freeze({
+        start: (...args) => internals.reembeddingDriver.start(...args),
+        pause: (...args) => internals.reembeddingDriver.pause(...args),
+        status: (...args) => internals.reembeddingDriver.status(...args),
+      }),
+      cancel: (...args) => internals.reembeddingLifecycle.cancel(...args),
+      discard: (...args) => internals.reembeddingLifecycle.discard(...args),
+      cleanup: (...args) => internals.reembeddingLifecycle.cleanup(...args),
+      reissueToken: (...args) => internals.reembeddingLifecycle.reissueToken(...args),
+      rollbackSwitch: (...args) => (internals.reembeddingSwitchRuntime?.rollbackSwitch
+        ? internals.reembeddingSwitchRuntime.rollbackSwitch(...args)
+        : notInM1b1("admin.reembedding.rollbackSwitch without host config mutation")()),
+      estimate: (...args) => internals.reembeddingEstimate(...args),
+      neo: Object.freeze({
+        scan: (...args) => internals.reembeddingNeoSidecar.scan(...args),
+        start: (...args) => internals.reembeddingNeoSidecar.start(...args),
+        pause: (...args) => internals.reembeddingNeoSidecar.pause(...args),
+        skip: (...args) => internals.reembeddingNeoSidecar.skip(...args),
+        status: (...args) => internals.reembeddingNeoSidecar.status(...args),
+      }),
     }),
     workspacePolicy: Object.freeze({
       get: async (...args) => internals.workspacePolicyStore.get(...args),
@@ -4005,7 +4447,7 @@ export function createEngine(host, config, testOptions = {}) {
     if (closing) throw memoryOpError("storage", "engine is closed");
   };
 
-  // The Engine (types/engine.d.ts, contract 1.17.0).
+  // The Engine (types/engine.d.ts, contract 1.18.0).
   const storeAdopt = createStoreAdopt({
     baseDbPath,
     pool,
@@ -4019,7 +4461,7 @@ export function createEngine(host, config, testOptions = {}) {
   });
   internals.storeAdopt = storeAdopt;
   const engine = {
-    contract: "1.17.0",
+    contract: "1.18.0",
     // 1.16.0: feature flags a harness can test instead of parsing the contract version.
     capabilities: ENGINE_CAPABILITIES,
     async open(agentId) {

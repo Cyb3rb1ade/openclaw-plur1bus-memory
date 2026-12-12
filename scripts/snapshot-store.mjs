@@ -13,10 +13,12 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  MEDIA_SNAPSHOT_NAMES,
   SNAPSHOT_SCHEMA,
   SnapshotError,
   createSnapshot,
   listSnapshots,
+  mediaSnapshotExclusions,
   pruneSnapshots,
   restoreSnapshot,
   verifySnapshot,
@@ -36,17 +38,18 @@ const REQUIRED = {
   restore: ["stateDir", "baseDbPath", "id"],
   prune: ["stateDir"],
 };
-const USAGE = "usage: snapshot-store.mjs <create|list|verify|restore|prune> --state-dir <d> [--base-db-path <p>] [--label <l>] [--id <id>] [--json]";
+const USAGE = "usage: snapshot-store.mjs <create|list|verify|restore|prune> --state-dir <d> [--base-db-path <p>] [--label <l>] [--id <id>] [--exclude-media] [--json]";
 
 class UsageError extends Error {}
 
 function parseArgs(argv) {
   const [command, ...rest] = argv;
   if (!COMMANDS.has(command)) throw new UsageError(command ? `unknown command ${command}` : "missing command");
-  const opts = { json: false };
+  const opts = { json: false, excludeMedia: false };
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i];
     if (arg === "--json") opts.json = true;
+    else if (arg === "--exclude-media") opts.excludeMedia = true;
     else if (VALUE_OPTS.has(arg)) {
       const value = rest[++i];
       if (value === undefined || value.startsWith("--")) throw new UsageError(`${arg} needs a value`);
@@ -68,10 +71,22 @@ function pluginVersion() {
   }
 }
 
+/** Store names to leave out: `--exclude-media`, or `mediaSpace.storage.snapshot: false` of the plugin config in `<state-dir>/openclaw.json`. */
+function excludedStoreNames(o) {
+  if (o.excludeMedia) return [...MEDIA_SNAPSHOT_NAMES];
+  try {
+    const config = JSON.parse(readFileSync(join(o.stateDir, "openclaw.json"), "utf8"));
+    return mediaSnapshotExclusions(config?.plugins?.entries?.["memory-lancedb-namespaced"]?.config);
+  } catch (e) {
+    if (e?.code !== "ENOENT") process.stderr.write(`snapshot-store: warning: plugin config not read (${e?.code ?? e?.name}); the media space stays in the snapshot\n`);
+    return [];
+  }
+}
+
 async function run(command, o) {
   switch (command) {
     case "create":
-      return createSnapshot({ stateDir: o.stateDir, baseDbPath: o.baseDbPath, label: o.label, pluginVersion: pluginVersion() });
+      return createSnapshot({ stateDir: o.stateDir, baseDbPath: o.baseDbPath, label: o.label, pluginVersion: pluginVersion(), ...(excludedStoreNames(o).length > 0 ? { excludeStoreNames: excludedStoreNames(o) } : {}) });
     case "list":
       return listSnapshots({ stateDir: o.stateDir });
     case "verify":

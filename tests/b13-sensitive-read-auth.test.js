@@ -115,6 +115,8 @@ describe("B13 sensitive command-read authorization matrix", () => {
       destructive: new Set(["setup", "enable", "disable", "forget", "correct", "migrate-legacy-shared", "level"]),
       "internal-cron": new Set(["internal"]),
       "B14-obsidian": new Set(["obsidian", "conflicts", "cron", "dashboards", "evening", "evening-review", "morning", "morning-review", "review"]),
+      // 7.27.0 media space: only with `mediaSpace.enabled`; the branch runs its own checkAuth (read) and human-turn plus destructive check (run, reconcile).
+      "media-own-auth": new Set(["media"]),
     };
     for (const action of observed) {
       const matches = Object.values(classes).filter((actions) => actions.has(action));

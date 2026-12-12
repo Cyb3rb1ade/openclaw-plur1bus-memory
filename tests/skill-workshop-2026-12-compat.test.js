@@ -847,3 +847,21 @@ describe("autoApplyEvidence direct-repeated security boundaries", () => {
     );
   });
 });
+
+describe("workshopState checks the answer shape like listChanges", () => {
+  const clientWith = (list) => createOpenClawSkillWorkshopClient({
+    loadGatewayRuntime: async () => ({ async callGatewayFromCli(method) { if (method === "skills.workshop.list") return list; throw new Error(`Unexpected ${method}`); } }),
+  });
+
+  it("rejects an answer without a skills array as workshop_bad_response", async () => {
+    for (const bad of [{}, null, { skills: "x" }, { mode: "auto", archived: [], drafts: [] }]) {
+      await assert.rejects(clientWith(bad).workshopState({ agentId: "main" }), (error) => error.code === "workshop_bad_response");
+    }
+  });
+
+  it("still accepts an empty but well-formed answer", async () => {
+    const state = await clientWith({ mode: "auto", skills: [], archived: [], drafts: [] }).workshopState({ agentId: "main" });
+    assert.deepEqual(state.live, []);
+    assert.equal(state.mode, "auto");
+  });
+});

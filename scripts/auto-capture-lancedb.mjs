@@ -133,6 +133,7 @@ export async function loadPluginModules(pluginDir = PLUGIN_DIR) {
   return {
     createEmbeddingProvider: factoryMod.createEmbeddingProvider,
     normalizeEmbeddingConfig: normalizeMod.normalizeEmbeddingConfig,
+    assertScriptEmbeddingSupported: normalizeMod.assertScriptEmbeddingSupported,
     distanceToScore: scoreMod.distanceToScore,
     categorizeMemory: categorizeMod.categorizeMemory,
     lancedb: lanceMod,
@@ -163,7 +164,9 @@ export function buildEmbeddingConfig(pluginConfig = {}, env = process.env) {
 }
 
 export function createEmbeddings(modules, pluginConfig = readPluginConfig()) {
-  const embeddingConfig = modules.normalizeEmbeddingConfig(buildEmbeddingConfig(pluginConfig), {
+  const rawEmbedding = buildEmbeddingConfig(pluginConfig);
+  modules.assertScriptEmbeddingSupported?.(rawEmbedding, "auto-capture-lancedb");
+  const embeddingConfig = modules.normalizeEmbeddingConfig(rawEmbedding, {
     acceptNonCommercialLicense: pluginConfig.modelPreparation?.acceptNonCommercialLicense === true,
   });
   const provider = modules.createEmbeddingProvider(embeddingConfig);

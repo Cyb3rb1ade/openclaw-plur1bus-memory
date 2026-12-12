@@ -38,11 +38,14 @@ function messageForCode(code) {
 }
 
 /**
- * @param {{opsContext: object, memoryDbAdapter: object, baseDbPath: string, pool: object, sharedMemoryPool: object, embeddings: object, getNeoStore?: Function, logger?: object, shareCopy?: Function}} deps
+ * @param {{opsContext: object, memoryDbAdapter: object, baseDbPath: string, pool: object, sharedMemoryPool: object, embeddings: object, getNeoStore?: Function, logger?: object, shareCopy?: Function, getMediaLifecycle?: (() => Promise<object>|null)|null, mediaSnapshots?: (() => {stateDir: string, snapshotsDir?: string}|null)|null}} deps
  *   `shareCopy` is a test seam for the re-share step of a shared-copy refresh (defaults to shareCard).
+ *   `getMediaLifecycle` (7.27.0, only with `mediaSpace.enabled`) returns the media lifecycle of `lib/media/delete.js`: `forget` then also hard-deletes a
+ *   media row by id and forgets the media of the same source message after a text forget. Without it `forget` is exactly as before.
+ *   `mediaSnapshots` names where the snapshots live, so the result of a media delete can list the ones that still hold the medium.
  * @returns {{forget: Function, correct: Function, share: Function, shared: {findSharedRow: Function, retractSharedRow: Function, refreshShare: Function}}}
  */
-export function createMemoryWrite({ opsContext, memoryDbAdapter, baseDbPath, pool, sharedMemoryPool, embeddings, getNeoStore, logger, shareCopy }) {
+export function createMemoryWrite({ opsContext, memoryDbAdapter, baseDbPath, pool, sharedMemoryPool, embeddings, getNeoStore, logger, shareCopy, getMediaLifecycle = null, mediaSnapshots = null }) {
   // Shared copies (E2 Task 4, D31): retract/refresh by the sharer. Consumed
   // here by forget/correct/share and by later tasks through `.shared`.
   const sharedOps = createSharedMemoryOps({ opsContext, pool, sharedMemoryPool, memoryDbAdapter, embeddings, baseDbPath, applyCorrection, logger, ...(shareCopy ? { shareCopy } : {}) });
@@ -124,6 +127,46 @@ export function createMemoryWrite({ opsContext, memoryDbAdapter, baseDbPath, poo
     });
   }
 
+  /**
+   * Hard-delete a medium by row id (spec v2 12.1). Returns null when the media space is off or holds no such row (the caller goes on as before).
+   * @returns {Promise<{id: string, archived: true, tombstoneId: null, alreadyForgotten: false, media: object}|null>}
+   */
+  async function forgetMediaRow({ id, agentId, memoryCtx, workspaceDir, archiveDir }) {
+    const lifecycle = typeof getMediaLifecycle === "function" ? await getMediaLifecycle() : null;
+    if (!lifecycle) return null;
+    let outcome;
+    try {
+      outcome = await lifecycle.deleteMedia({
+        agentId, ids: [id], archiveDir, workspaceDir, ctx: memoryCtx, source: "forget", actor: memoryCtx.userPrincipal || `principal:${agentId}`,
+        reason: "MemoryOps.forget", snapshots: mediaSnapshots?.() ?? null,
+      });
+    } catch (err) {
+      logger?.warn?.(`memory-ops.forget: media delete failed for agent '${agentId}'/'${id}': ${err?.message || err}`);
+      throw memoryOpError("storage", messageForCode("storage"));
+    }
+    const row = outcome.results[0];
+    if (!row || row.state === "not_found") return null;
+    if (!outcome.ok) throw memoryOpError("storage", "media row is not completely deleted; retry");
+    return { id, archived: true, tombstoneId: null, alreadyForgotten: false, media: { snapshots: outcome.snapshots ?? [], blob: row.blob ?? "none" } };
+  }
+
+  /** Forget the media of the same source message after a text forget. A failure never undoes or fails the text forget; it is reported. */
+  async function forgetLinkedMedia({ card, agentId, memoryCtx, workspaceDir, archiveDir }) {
+    if (typeof getMediaLifecycle !== "function" || !card?.sourceMessageId) return null;
+    try {
+      const lifecycle = await getMediaLifecycle();
+      if (!lifecycle) return null;
+      const outcome = await lifecycle.deleteBySourceMessage({
+        agentId, sourceMessageId: card.sourceMessageId, archiveDir, workspaceDir, source: "forget-linked",
+        actor: memoryCtx.userPrincipal || `principal:${agentId}`, reason: "MemoryOps.forget", snapshots: mediaSnapshots?.() ?? null,
+      });
+      return outcome.results.length === 0 ? null : { ok: outcome.ok, deleted: outcome.results.filter((r) => r.state === "deleted").length, snapshots: outcome.snapshots ?? [] };
+    } catch (err) {
+      logger?.warn?.(`memory-ops.forget: linked media delete failed for agent '${agentId}': ${err?.message || err}`);
+      return { ok: false, deleted: 0, snapshots: [] };
+    }
+  }
+
   async function forget(id, p, a) {
     const { agentId, memoryCtx, workspaceDir, archiveDir } = await opsContext.resolve(p, a, { destructive: true });
 
@@ -146,6 +189,8 @@ export function createMemoryWrite({ opsContext, memoryDbAdapter, baseDbPath, poo
     // crash-backfill of a half-committed forget). Any other non-live state
     // is not-found, same as show() — unless the id is a shared copy.
     if (!card || (card.status !== "deleted" && !isLive(card))) {
+      const mediaResult = card ? null : await forgetMediaRow({ id: safeId, agentId, memoryCtx, workspaceDir, archiveDir });
+      if (mediaResult) return mediaResult;
       const shared = await requireSharedRow(agentId, safeId, memoryCtx);
       if (!isSharer(shared.card, agentId)) throw memoryOpError("denied", "only the sharing agent can retract a shared copy");
       opsContext.assertOpen?.();
@@ -168,11 +213,13 @@ export function createMemoryWrite({ opsContext, memoryDbAdapter, baseDbPath, poo
     if (!result.ok) {
       throw memoryOpError(result.code ?? "storage", messageForCode(result.code ?? "storage"));
     }
+    const linkedMedia = await forgetLinkedMedia({ card, agentId, memoryCtx, workspaceDir, archiveDir });
     return {
       id: result.id ?? safeId,
       archived: !result.alreadyTombstoned,
       tombstoneId: result.tombstoneId ?? null,
       alreadyForgotten: Boolean(result.alreadyTombstoned),
+      ...(linkedMedia ? { media: linkedMedia } : {}),
     };
   }
 
