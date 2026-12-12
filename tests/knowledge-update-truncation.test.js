@@ -31,6 +31,7 @@ const owner = {
 };
 void channelIdentityUserPrincipal;
 
+const isCompaction = (p) => p.messages[0].role === "system" && p.messages[0].content.includes("You maintain a knowledge file");
 const CARD_A = "Hetzner Falkenstein Migration abgeschlossen am 2026-12-05, Budget 450 Euro, Ansprechpartner Meier.";
 const CARD_B = "Wartungsfenster Sonntag 03:00 Uhr, Rechnung Nummer 98765 bezahlt, Lieferant Schneider Logistik.";
 
@@ -163,12 +164,12 @@ test("a body too large for one pass is compacted first, then integrated in the s
   f.seed(CARD_A);
   const compactedBody = Array.from({ length: 60 }, (_, i) => `- verdichtet ${i} ${"Planung ".repeat(25)}`).join("\n");
   f.state.behavior = (p) => {
-    if (p.messages[0].content.includes("has grown too large")) return { text: compactedBody, stopReason: "stop" };
+    if (isCompaction(p)) return { text: compactedBody, stopReason: "stop" };
     return { text: currentBodyOf(p) + "\n" + CARD_A, stopReason: "stop" };
   };
   const res = await f.run();
   assert.equal(f.calls.length, 2);
-  assert.ok(f.calls[0].messages[0].content.includes("has grown too large"));
+  assert.ok(isCompaction(f.calls[0]));
   assert.match(res.content[0].text, /1 memories integrated/);
   assert.match(f.read(), /verdichtet 59/);
   assert.match(f.read(), /Hetzner Falkenstein/);
@@ -305,7 +306,7 @@ test("a compaction that ends on the token limit is not adopted even with few lin
   const f = fixture(t, { initialBody: longBody });
   f.seed(CARD_A);
   f.state.behavior = (p) => {
-    if (p.messages[0].content.includes("has grown too large")) return { text: "- Zeile 0 mit Inhalt", stopReason: "length" };
+    if (isCompaction(p)) return { text: "- Zeile 0 mit Inhalt", stopReason: "length" };
     return { text: currentBodyOf(p) + "\n" + CARD_A, stopReason: "stop" };
   };
   const res = await f.run();
@@ -318,7 +319,7 @@ test("a compaction that ends on the token limit is not adopted even with few lin
 
 const liveBody = () => Array.from({ length: 100 }, (_, i) => `- **2026-11-${String((i % 28) + 1).padStart(2, "0")}**: Eintrag ${i} ${"Infrastruktur ".repeat(11)}`).join("\n");
 const liveCard = (i) => `Karte ${i} Projekt Alpha${i} Budget ${1000 + i} Euro Ansprechpartner Meier${i}. ${"Detail zur Planung. ".repeat(24)}`.slice(0, 500) + ` Ende${i}.`;
-const isCompaction = (p) => p.messages[0].content.includes("has grown too large");
+
 
 test("live case 12.12.2026: body ~17.7k + 24 cards -> smaller batch, one integration call, success", async (t) => {
   const body = liveBody();
@@ -483,8 +484,72 @@ test("the compaction prompt names the real line count and a target that fits it"
   f.seed(CARD_A);
   f.state.behavior = () => ({ text: "", stopReason: "stop" });
   await f.run();
-  const prompt = f.calls[0].messages[0].content;
+  const prompt = f.calls[0].messages[1].content;
   assert.ok(!prompt.includes(">200 lines"));
-  assert.match(prompt, /\(100 lines, \d+ characters\)/);
-  assert.match(prompt, /at most 70 lines/);
+  assert.match(prompt, /currently 100 lines, \d+ characters/);
+  assert.match(prompt, /at most 70 lines and about \d+ characters/);
+});
+
+// --- 7.27.2: refusal handling -----------------------------------------------
+
+const REFUSAL = "I can't produce this consolidation faithfully in the space available: the source body is very long and a real merge would require reproducing the full text.";
+const bigBody = () => Array.from({ length: 150 }, (_, i) => `- Zeile ${i} ${"y".repeat(170)}`).join("\n");
+const goodCompacted = () => Array.from({ length: 95 }, (_, i) => `- verdichtet ${i} ${"y".repeat(110)}`).join("\n");
+
+test("the compaction prompt is a plain editing task without 'lose no information'", async (t) => {
+  const f = fixture(t, { initialBody: bigBody() });
+  f.seed(CARD_A);
+  f.state.behavior = (p) => (isCompaction(p) ? { text: goodCompacted(), stopReason: "stop" } : { text: currentBodyOf(p) + "\n" + CARD_A, stopReason: "stop" });
+  await f.run();
+  const all = f.calls[0].messages.map((m) => m.content).join("\n");
+  assert.ok(!/lose no information/i.test(all));
+  assert.ok(!/Keep ALL/.test(all));
+  assert.equal(f.calls[0].messages[0].role, "system");
+  assert.match(f.calls[0].messages[0].content, /not a chat/);
+  assert.match(f.calls[0].messages[1].content, /about \d+ characters/);
+});
+
+test("a refused compaction is retried exactly once, then given up without a write", async (t) => {
+  const body = bigBody();
+  const f = fixture(t, { initialBody: body });
+  f.seed(CARD_A);
+  f.state.behavior = () => ({ text: REFUSAL, stopReason: "stop" });
+  await f.run();
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.calls[1].messages.length, 4);
+  assert.equal(f.calls[1].messages[2].role, "assistant");
+  assert.equal(f.read(), body);
+  assert.ok(f.warnings.some((w) => /reason=refusal/.test(w) && /Operator-Eingriff/.test(w)));
+  assert.equal(f.queue().length, 1);
+});
+
+test("a refusal followed by a valid answer on the retry is accepted", async (t) => {
+  const f = fixture(t, { initialBody: bigBody() });
+  f.seed(CARD_A);
+  let compactionCalls = 0;
+  f.state.behavior = (p) => {
+    if (isCompaction(p)) { compactionCalls++; return compactionCalls === 1 ? { text: REFUSAL, stopReason: "stop" } : { text: goodCompacted(), stopReason: "stop" }; }
+    return { text: currentBodyOf(p) + "\n" + CARD_A, stopReason: "stop" };
+  };
+  const res = await f.run();
+  assert.equal(compactionCalls, 2);
+  assert.match(res.content[0].text, /1 memories integrated/);
+  assert.match(f.read(), /verdichtet 94/);
+});
+
+test("a refusal is not replayed from the cache on the next run", async (t) => {
+  const f = fixture(t, { initialBody: bigBody() });
+  f.seed(CARD_A);
+  f.state.behavior = () => ({ text: REFUSAL, stopReason: "stop" });
+  await f.run();
+  await f.run();
+  assert.equal(f.calls.length, 4, "the second run reaches the model again");
+});
+
+test("a non-refusal rejection (collapsed) is not retried", async (t) => {
+  const f = fixture(t, { initialBody: bigBody() });
+  f.seed(CARD_A);
+  f.state.behavior = () => ({ text: "# Wissen\n- a\n- b", stopReason: "stop" });
+  await f.run();
+  assert.equal(f.calls.length, 1);
 });
