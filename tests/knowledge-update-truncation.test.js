@@ -253,7 +253,9 @@ test("a complete answer is written; memories are stamped with the run start and 
   f.seed(CARD_A);
   f.seed(CARD_B);
   const t0 = Date.now();
+  let llmStart = Infinity;
   f.state.behavior = async (p) => {
+    llmStart = Date.now();
     await new Promise((r) => setTimeout(r, 60));
     return { text: currentBodyOf(p) + "\n" + cardLines(p).join("\n"), stopReason: "stop", usage: { outputTokens: 800 } };
   };
@@ -264,7 +266,7 @@ test("a complete answer is written; memories are stamped with the run start and 
   const promoted = Object.values(f.runState().promotedKnowledge)[0];
   const stamps = Object.values(promoted.promotedAt);
   assert.equal(stamps.length, 2);
-  for (const at of stamps) assert.ok(at >= t0 && at <= t0 + 50, `stamp ${at - t0} ms after the run started`);
+  for (const at of stamps) assert.ok(at >= t0 && at <= llmStart, `stamp ${at - t0} ms after t0, LLM call started at ${llmStart - t0} ms: must be stamped before the LLM call`);
 });
 
 test("only memories found in the body are counted; the others stay pending and are dropped after three misses", async (t) => {
