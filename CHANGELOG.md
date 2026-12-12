@@ -13,6 +13,10 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 - **Ausweichmodelle für KNOWLEDGE.md** – Lehnt das Modell die Integration oder Verdichtung ab, kann `knowledge_update` weitere Modelle in der Reihenfolge von `schicht15.knowledgeFallbackModels` aufrufen. Die Liste ist standardmäßig leer. Ein Agent kann sie mit `schicht15.agents.<agentId>.knowledgeFallbackModels` ersetzen. Das Dashboard zeigt die wirksame Reihenfolge beim Ausgabelimit an.
 
+### Geändert
+
+- **Messdoku** – Die LOCOMO-Dokumentation enthält jetzt die Datumsprüfung, den Vergleich über 80 Fragen und den Wechsel der Jury von Terra zu Astra.
+
 ### Behoben
 
 - **KNOWLEDGE.md vor der Übernahme verdichten** – `knowledge_update` verdichtet den Bestand, sobald er 85 % der Kapazität erreicht oder weniger als acht Einträge ins Budget passen. Sind weniger Einträge für den Lauf vorgesehen, zählt deren Anzahl. Danach berechnet der Lauf den verfügbaren Platz neu. Die Nachverdichtung entfällt, damit frisch übernommene Karten im selben Lauf erhalten bleiben.
