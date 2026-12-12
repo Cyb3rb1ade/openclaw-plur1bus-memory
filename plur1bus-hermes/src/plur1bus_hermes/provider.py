@@ -55,7 +55,7 @@ from .runtime_scheduler import AdmissionRejected, BoundedExecutor
 _PROFILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _DEFAULT_EMBEDDING_MODEL = "intfloat/multilingual-e5-base"
 _DEFAULT_RERANKER_MODEL = "BAAI/bge-reranker-v2-m3"
-_EMBEDDING_PROVIDERS = frozenset({"local-transformers", "local-onnx", "omlx", "openai-compatible", "engine-ipc"})
+_EMBEDDING_PROVIDERS = frozenset({"local-transformers", "local-onnx", "omlx", "openai-compatible", "engine-ipc", "litert-lm"})
 # Hermes applies an 8 s external provider deadline. Keep recall below it while
 # allowing the embedding and reranking round-trip to finish on a normal turn.
 _CURRENT_RECALL_WAIT_SECONDS = 7.0
@@ -289,6 +289,14 @@ class Plur1busMemoryProvider(MemoryProvider):
             or kwargs.get("context")
         )
         request_scope = normalize_scope_context(request_context)
+        # The CLI sets agent_workspace="hermes" for every profile. Preserve the
+        # actual scope fields and distinguish that marker from a real workspace.
+        cli_marker = (kwargs.get("platform") == "cli" and kwargs.get("agent_workspace") == "hermes"
+                      and not request_scope["workspace"] and not self.config.get("workspaceId"))
+        routed_session = any(kwargs.get(key) for key in (
+            "user_id", "user_id_alt", "user_name", "chat_id", "chat_name", "chat_type",
+            "thread_id", "gateway_session_key", "parent_session_id",
+        ))
         direct_scope = normalize_scope_context({
             "scopeType": kwargs.get("scope_type") or kwargs.get("scopeType"),
             "workspace": kwargs.get("agent_workspace"),
@@ -316,7 +324,8 @@ class Plur1busMemoryProvider(MemoryProvider):
             self._runtime = Plur1busRuntime(
                 self._base_path(),
                 {**self.config, "hermesHome": str(self._hermes_home.resolve()),
-                 "_hermesProfile": profile_name},
+                 "_hermesProfile": profile_name, "_hermesAgentContext": self._agent_context,
+                 "_hermesCliWorkspace": cli_marker, "_hermesRoutedSession": routed_session},
                 runtime_agent,
                 request_scope,
             )
@@ -596,7 +605,12 @@ class Plur1busMemoryProvider(MemoryProvider):
             merged["reranker"].pop("baseUrl", None)
         if merged["reranker"]["provider"] == "omlx":
             merged["reranker"]["apiKeyEnv"] = "OMLX_API_KEY"
-        fallback_default = "disabled" if merged["embedding"]["provider"] == "local-onnx" else "local-transformers"
+        if merged["embedding"]["provider"] == "litert-lm":
+            # The Hermes setup form has no LiteRT socket controls. Preserve the reviewed target.
+            from .litert_embedding import FIELDS as litert_fields
+            merged["embedding"] = {key: value for key, value in merged["embedding"].items()
+                                   if key in litert_fields or key.startswith("cache")}
+        fallback_default = "disabled" if merged["embedding"]["provider"] in {"local-onnx", "litert-lm"} else "local-transformers"
         fallback_provider = str(values.get("embeddingFallbackProvider", existing.get("embedding", {}).get("fallback", {}).get("provider", fallback_default)))
         if fallback_provider == "disabled":
             merged["embedding"].pop("fallback", None)
@@ -998,7 +1012,9 @@ class Plur1busMemoryProvider(MemoryProvider):
             if generation != self._prefetch_generation:
                 return
             self._prefetch_futures.pop(key, None)
-            if result:
+            # A deleted or expired media reference must never be replayed from
+            # completed prefetch state. An in-flight caller still gets the result.
+            if result and "<memory-media>" not in result:
                 self._prefetch_cache[key] = result
                 if len(self._prefetch_cache) > 32:
                     self._prefetch_cache.pop(next(iter(self._prefetch_cache)))
@@ -1131,6 +1147,8 @@ class Plur1busMemoryProvider(MemoryProvider):
             )
         except ValidationError:
             return False
+        if existing_embedding.get("provider") == "litert-lm":
+            return False  # A central route with the same model name is a different export.
         existing_model = str(existing_embedding.get("model") or "").strip()
         central_model = str(central_embedding.get("model") or "").strip()
         return dimensions_match and bool(existing_model) and existing_model == central_model

@@ -177,7 +177,7 @@ class AutomaticRecallTests(unittest.TestCase):
                 b'{"results":[{"index":0,"relevance_score":0.7}]}'
             )
             with patch("plur1bus_hermes.runtime.profile_secret", return_value="test-key"), patch(
-                "plur1bus_hermes.runtime.urllib.request.urlopen", return_value=response
+                "plur1bus_hermes.runtime._open_retrieval", return_value=response
             ) as urlopen:
                 ranked = reranker._rerank_cohere({}, "example", rows)
             payload = json.loads(urlopen.call_args.args[0].data)

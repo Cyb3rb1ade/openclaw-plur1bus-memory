@@ -13,6 +13,7 @@ import logging
 import math
 import os
 import re
+import stat
 import tempfile
 import time
 import uuid
@@ -21,6 +22,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from .feature_profiles import parity_feature_enabled
+from .file_lock import open_existing
 from .namespaces import ScopeBinding, scope_where_clause
 from .validation import ValidationError, resolve_inside, safe_agent_id, safe_memory_id
 from .snapshot import append_destructive_op_log
@@ -153,7 +155,61 @@ class SkillWorkshop:
             except FileNotFoundError:
                 pass
 
-    def list(self) -> list[dict[str, Any]]:
+    def _settings(self, key: str) -> Mapping[str, Any]:
+        config = getattr(self.runtime, "config", {})
+        value = config.get(key) if isinstance(config, Mapping) else None
+        return value if isinstance(value, Mapping) else {}
+
+    def _confidence_floor(self) -> float | None:
+        # A stricter explicit floor from either configuration wins. Never
+        # replace the native evidence and baseline confidence checks.
+        floors = [self._settings(key).get("autoApplyMinConfidence") for key in ("skillWorkshop", "skillMiner")]
+        return max((float(value) for value in floors if type(value) in (int, float)
+                    and 0 <= value <= 1), default=None)
+
+    def _require_automatic_policy(self, proposal: Mapping[str, Any]) -> None:
+        settings = self._settings("skillWorkshop")
+        floor = self._confidence_floor()
+        threshold = max(.6, _confidence(settings.get("minConfidence")) or 0, floor or 0)
+        confidence = _confidence(proposal.get("confidence"))
+        if (settings.get("autoApply") != "on" or settings.get("enabled") is not True
+                or self.binding.scope_type != "agent-private" or len(proposal["evidence"]) < 3
+                or confidence is None or confidence < threshold):
+            raise ValidationError("automatic approval policy is not satisfied")
+
+    def _host_state(self, proposal: dict, hermes_home: Path) -> str:
+        """Inspect only our exact published SKILL.md. Never follow persisted file paths."""
+        sync = self._settings("skillWorkshop").get("hostSync", self._settings("skillMiner").get("hostSync"))
+        if (not isinstance(sync, Mapping) or sync.get("enabled") is not True
+                or self.binding.scope_type != "agent-private"
+                or proposal.get("status") not in {"published", "approved"} or not proposal.get("nativeSkill")
+                or proposal.get("approvedRevision") != proposal.get("revision")):
+            return "unknown"
+        try:
+            home = Path(hermes_home).expanduser()
+            if not home.is_absolute() or home.is_symlink():
+                return "unknown"
+            target = self._target(proposal, home)
+            expected = self._render_skill(proposal).encode("utf-8")
+            if (str(target) != proposal["nativeSkill"]
+                    or proposal.get("publishedHash") != hashlib.sha256(expected).hexdigest()):
+                return "unknown"
+            with os.fdopen(open_existing(target), "rb") as stream:
+                before = os.fstat(stream.fileno())
+                if not stat.S_ISREG(before.st_mode):
+                    return "unknown"
+                matches = before.st_size == len(expected) and stream.read(len(expected) + 1) == expected
+                after = self._target(proposal, home).lstat()
+                if not os.path.samestat(before, after) or before.st_mtime_ns != after.st_mtime_ns:
+                    return "unknown"
+                return "current" if matches else "modified"
+        except FileNotFoundError:
+            return "missing"
+        except (OSError, ValueError, RuntimeError) as error:
+            logging.getLogger(__name__).debug("Workshop file check unavailable: %s", type(error).__name__)
+            return "unknown"
+
+    def list(self, *, hermes_home: Path | None = None) -> list[dict[str, Any]]:
         """Return scope-bound review metadata, excluding card text."""
         return [
             {
@@ -165,12 +221,17 @@ class SkillWorkshop:
                 "benefit": item.get("benefit", ""), "confidence": item.get("confidence"),
                 "category": item.get("category"), "activationPartial": item.get("activationPartial", False),
                 "rejectedAt": item.get("rejectedAt"), "withdrawnAt": item.get("withdrawnAt"),
+                **{key: item[key] for key in ("autoApplyHold", "autoApplyMinConfidence") if key in item},
+                **({"hostState": self._host_state(item, hermes_home)} if hermes_home is not None else {}),
             }
             for item in self._read()
         ]
 
-    def inspect(self, proposal_id: str) -> dict[str, Any]:
+    def inspect(self, proposal_id: str, *, hermes_home: Path | None = None) -> dict[str, Any]:
+        """Return one bound revision with optional read-only native file status."""
         proposal = self._find(proposal_id)
+        if hermes_home is not None:
+            return {**proposal, "hostState": self._host_state(proposal, hermes_home)}
         # The caller already holds the runtime scope; evidence IDs are useful for review,
         # while raw memory content never leaves the workshop state.
         return dict(proposal)
@@ -366,6 +427,9 @@ class SkillWorkshop:
             "category": candidate.get("category") if isinstance(candidate.get("category"), str)
                 and candidate.get("category") in _CATEGORIES else "workflow",
         }
+        floor = self._confidence_floor()
+        if floor is not None and (proposal["confidence"] is None or proposal["confidence"] < floor):
+            proposal.update({"autoApplyHold": "low_confidence_for_auto_apply", "autoApplyMinConfidence": floor})
         proposal["revision"] = _revision(proposal)
         return proposal
 
@@ -374,13 +438,12 @@ class SkillWorkshop:
         """Mine proposals; auto-publish only with explicit policy and profile home."""
         proposals = self._read()
         created: list[dict[str, Any]] = []
-        runtime_config = getattr(self.runtime, "config", {})
-        config = runtime_config.get("skillWorkshop", {}) if isinstance(runtime_config, Mapping) else {}
-        config = config if isinstance(config, Mapping) else {}
+        config = self._settings("skillWorkshop")
         mode = config.get("autoApply", "host")
         auto_apply_enabled = mode == "on" and config.get("enabled") is True
         report = {"created": 0, "proposals": [], "skippedKnownCluster": 0, "skippedDuplicate": 0,
                   "autoApplied": 0, "autoApplyFailed": 0, "autoApplySkipped": 0,
+                  "autoApplySkippedConfidence": 0, "autoApplySkippedReview": 0,
                   "backendCalls": 0, "backendFailed": 0,
                   "autoApplyRequested": mode == "on",
                   "autoApplySupported": auto_apply_enabled and hermes_home is not None and self.binding.scope_type == "agent-private"}
@@ -463,18 +526,18 @@ class SkillWorkshop:
                 evidence_ids = {entry["id"] for entry in item["evidence"]}
                 evidence_rows = [evidence_by_id.get(identifier) for identifier in evidence_ids]
                 if (not report["autoApplySupported"] or len(item["evidence"]) < 3
-                        or item.get("confidence") is None or item["confidence"] < threshold
                         or any(row is None or str(row.get("epistemicStatus") or "") not in {"observed", "corroborated", "trusted"}
                                for row in evidence_rows)):
+                    report["autoApplySkippedReview"] += 1
+                    report["autoApplySkipped"] += 1
+                    continue
+                if item.get("autoApplyHold") or item.get("confidence") is None or item["confidence"] < threshold:
+                    report["autoApplySkippedConfidence"] += 1
                     report["autoApplySkipped"] += 1
                     continue
                 try:
-                    current = self._read()
-                    saved = self._find(item["id"], current)
-                    saved["approvalMode"] = "auto"
-                    self._write(current)
-                    self.approve(item["id"], item["revision"])
-                    result = self.publish(item["id"], item["revision"], hermes_home)
+                    self.approve(item["id"], item["revision"], automatic=True)
+                    result = self.publish(item["id"], item["revision"], hermes_home, automatic=True)
                     report["autoApplyFailed" if result.get("activationPartial") else "autoApplied"] += 1
                 except Exception as error:
                     report["autoApplyFailed"] += 1
@@ -615,7 +678,7 @@ class SkillWorkshop:
         return {"withdrawn": True, "id": proposal["id"], "removed": removed, "archivePath": str(archive)}
 
     @serialized_memory_write
-    def approve(self, proposal_id: str, expected_revision: str) -> dict[str, Any]:
+    def approve(self, proposal_id: str, expected_revision: str, *, automatic: bool = False) -> dict[str, Any]:
         """Approve exactly the reviewed immutable revision; this never writes a skill."""
         if not _REVISION_RE.fullmatch(str(expected_revision)):
             raise ValidationError("expected revision must be a SHA-256 hash")
@@ -629,6 +692,9 @@ class SkillWorkshop:
             return {"approved": True, "id": proposal["id"], "revision": expected_revision, "idempotent": True}
         if proposal.get("status") != "pending_review":
             raise ValidationError("only pending Skill Workshop proposals can be approved")
+        if automatic:
+            self._require_automatic_policy(proposal)
+            proposal["approvalMode"] = "auto"
         proposal.update({"status": "approved", "approvedAt": _utcnow(), "approvedRevision": expected_revision})
         self._write(proposals)
         return {"approved": True, "id": proposal["id"], "revision": expected_revision}
@@ -745,7 +811,8 @@ class SkillWorkshop:
                 "skillName": proposal["skillName"], "idempotent": idempotent, **promotion}
 
     @serialized_memory_write
-    def publish(self, proposal_id: str, expected_revision: str, hermes_home: Path) -> dict[str, Any]:
+    def publish(self, proposal_id: str, expected_revision: str, hermes_home: Path, *,
+                automatic: bool = False) -> dict[str, Any]:
         """Publish approved private evidence as a profile-wide native Hermes skill."""
         if self.binding.scope_type != "agent-private":
             raise ValidationError("native skill publication is unavailable for shared, user, or chat scopes")
@@ -761,6 +828,10 @@ class SkillWorkshop:
             raise ValidationError("proposal revision changed; inspect and confirm the new revision")
         if not self._evidence_is_current(proposal):
             raise ValidationError("proposal evidence changed, was deleted, or is no longer active")
+        if automatic:
+            self._require_automatic_policy(proposal)
+            if proposal.get("approvalMode") != "auto":
+                raise ValidationError("automatic approval required")
         rendered = self._render_skill(proposal).encode("utf-8")
         rendered_hash = hashlib.sha256(rendered).hexdigest()
         target = self._target(proposal, hermes_home)

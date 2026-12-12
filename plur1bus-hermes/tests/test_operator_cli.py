@@ -86,6 +86,21 @@ class OperatorCliTests(unittest.TestCase):
                                    "--target-embedding", "/missing", "--apply", "--activate"]), 1)
         self.assertIn('"operator_action_failed"', output.getvalue())
 
+    def test_apply_binds_credentials_to_profile_home_not_external_store(self):
+        runtime = SimpleNamespace(data_dir=Path("/external/store"), agent_id="writer",
+                                  hermes_home=Path("/isolated/profiles/alpha"), config={"hermesHome": "wrong"})
+        with tempfile.TemporaryDirectory() as directory:
+            target, saved = Path(directory) / "target.json", Path(directory) / "plan.json"
+            target.write_text(json.dumps({"model": "m", "dimensions": 2}), encoding="utf-8")
+            saved.write_text(json.dumps({"planId": "b" * 24}), encoding="utf-8")
+            with patch("plur1bus_hermes.operator_cli.runtime_view", return_value=runtime), \
+                 patch("plur1bus_hermes.reembed_staged.apply_staged_reembed", return_value={}) as apply, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["--hermes-home", "/isolated", "--agent", "alpha", "reembed",
+                                       "--target-embedding", str(target), "--plan", str(saved), "--apply"]), 0)
+            self.assertEqual(apply.call_args.args[3]["hermesHome"], str(runtime.hermes_home))
+            self.assertEqual(runtime.config["hermesHome"], "wrong")
+
     def test_recover_uses_raw_view_and_exact_approval(self):
         plan = {"planId": "b" * 24}
         runtime = SimpleNamespace(data_dir=Path("/data"), agent_id="default", config={"embedding": {}})

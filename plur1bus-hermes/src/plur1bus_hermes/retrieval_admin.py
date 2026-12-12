@@ -17,12 +17,12 @@ from .runtime_lease import exclusive_generation_lease
 from .writer_lock import writer_lock
 from .validation import ValidationError, safe_agent_id
 
-EMBEDDING_PROVIDERS = ["local-onnx", "local-transformers", "engine-ipc", "openai-compatible", "omlx"]
+EMBEDDING_PROVIDERS = ["local-onnx", "local-transformers", "engine-ipc", "openai-compatible", "omlx", "litert-lm"]
 RERANKER_PROVIDERS = ["local-transformers", "local-onnx", "openai-compatible", "cohere", "omlx", "disabled"]
 IPC_FIELDS = {"stateRoot", "fingerprintId", "pipeMode"}
 FIELDS = {"provider", "model", "dimensions", "baseUrl", "apiKeyEnv", "modelDir", "cacheDir",
           "revision", "queryPrefix", "passagePrefix", "license", "licenseAccepted", "localFilesOnly",
-          "maxTokens", "batchSize", "dtype"} | IPC_FIELDS
+          "maxTokens", "batchSize", "dtype", "socketPath"} | IPC_FIELDS
 
 
 def active_profile_name(home=None) -> str:
@@ -116,6 +116,8 @@ def validate_target(kind: str, value: dict) -> dict:
             raise ValidationError("Engine IPC settings accept only a local endpoint and pinned identity")
     elif IPC_FIELDS & result.keys():
         raise ValidationError("Engine IPC settings require the matching provider")
+    if "socketPath" in result and result["provider"] != "litert-lm":
+        raise ValidationError("socketPath is only for the shared LiteRT-LM provider")
     for key, item in result.items():
         if key in {"licenseAccepted", "localFilesOnly"}:
             if type(item) is not bool:
@@ -207,6 +209,22 @@ def gemma_default_target(view, dtype: str) -> dict:
     return default_config(directory, dtype=dtype)
 
 
+def shared_litert_target(view) -> dict | None:
+    """Return one default socket for the root and all its Hermes profiles."""
+    import sys
+    from .litert_embedding import target_config
+
+    if sys.platform not in {"darwin", "linux"}:
+        return None
+    home = Path(view.hermes_home).resolve()
+    root = home.parent.parent if home.parent.name == "profiles" else home
+    try:
+        return target_config(root / "plur1bus" / "litert" / "embed.sock")
+    except ValidationError:
+        # Long custom roots can configure a shorter socket through the operator CLI.
+        return None
+
+
 def embedding_migration_plan(view, target: dict) -> dict | None:
     """Plan a preserved-source migration, or identify an empty store."""
     from .generation import generation_namespace, read_generation
@@ -239,7 +257,7 @@ def _probe_embedding(view, target: dict) -> None:
     backend = EmbeddingBackend(target, view.hermes_home, credential_home=base)
     try:
         _finite_vector(backend.embed("PLUR1BUS configuration probe"), target["dimensions"])
-        if target["provider"] in {"local-onnx", "engine-ipc"}:
+        if target["provider"] in {"local-onnx", "engine-ipc", "litert-lm"}:
             _finite_vector(backend.embed("PLUR1BUS configuration probe", purpose="query"), target["dimensions"])
     finally:
         backend.close()
@@ -337,7 +355,8 @@ def stage_embedding(view, target: dict, plan: dict, progress, *, revision: str |
     """Snapshot the source, re-embed into a separate table, then verify all metadata."""
     from .reembed_staged import apply_staged_reembed, _validate_plan
     from .generation import _validate_complete
-    config = {**view.config, "embedding": target}
+    # Resolve credentials against the same profile as the configuration probe.
+    config = {**view.config, "embedding": target, "hermesHome": config_path(view).parents[2]}
     with exclusive_generation_lease(view.data_dir), writer_lock(view.data_dir):
         if revision is not None and context_revision(view) != revision:
             raise ValidationError("configuration changed; review again")

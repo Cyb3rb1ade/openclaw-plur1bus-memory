@@ -289,3 +289,65 @@ state root must already exist. The command creates or checks the private IPC
 directory and exits without starting a listener or issuing a token. Existing
 unsafe permissions are refused. Give the Node owner and Hermes client the same
 state-root spelling. A Hermes foreground owner prepares its scope at startup.
+
+### Shared LiteRT-LM embedding service
+
+On Apple Silicon or Linux, one local service can embed text, images and audio for
+multiple PLUR1BUS profiles, including profiles served by different Hermes
+processes. It owns the model and does not own or read any profile's memory index.
+It uses an owner-only Unix socket and does not listen on a network port. Install
+the SDK in the service's Python environment, where the PLUR1BUS Hermes wheel is
+available. Download the [official EmbeddingGemma 2
+export](https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm)
+file named `embeddinggemma-2-740m.litertlm`.
+
+```sh
+python -m pip install 'litert-lm-api==0.20.1'
+python -m plur1bus_hermes.litert_embedding \
+  --socket-path "$HOME/.hermes/plur1bus/litert/embed.sock" \
+  --model-file /absolute/path/to/embeddinggemma-2-740m.litertlm
+```
+
+The service verifies the model checksum and prints the target configuration once
+it is ready. Keep the service running while profiles use it. In PLUR1BUS
+**Providers & Dimensions**, select **LiteRT-LM · EmbeddingGemma 2** for each
+profile that should use the service. In an existing store the provider switch
+uses the staged migration flow, even if the dimension stays the same. Use the
+same socket for all the profiles. The service supports 128, 256, 512 and 768
+dimensions without loading a second model. Other providers continue to be
+available to profiles that select them.
+
+## Media and decision settings
+
+In **Settings → Media library**, enable the library and select images or audio.
+Review and save the suggested input size, stored file size, quota and the limits
+for the selected formats. In shadow mode you can validate files without storing
+or embedding them. Choose On to import media from the Media tab. The local
+service runs separately and is shared across profiles. Media search always
+uses 768 dimensions, even when text vectors have a smaller width. The text
+provider stays unchanged until you explicitly select and migrate it.
+
+Use a private primary local session for automatic media references. Save the
+result count, timeout and measured similarity thresholds before turning this
+on. Tune thresholds with representative searches. Uploaded filenames and
+binary data are excluded from the injected references. Media files are
+excluded from snapshots by default. Use --include-media on both snapshot
+steps to include them. Restoring a snapshot without media preserves the
+current media store.
+
+For local decisions, start a compatible loopback server. In **Decision model**
+set its local address and optional model ID, then select System One or Chat.
+Choose Local for both the local decision permission and the decision provider.
+Preconfigured multi-host or credential-bearing routes remain operator managed.
+Selecting Automatic can send excerpts to TypeSafe if the profile has opted in.
+Use the transfer block to revoke that route. Switching on the relevance check
+alone does not supply a provider.
+
+In **Knowledge**, the per-agent output limit defaults to 32,000 tokens.
+Model integration is opt-in. To check approved cards for missing material
+without changing the workspace, run the installed module in the Hermes environment.
+
+    python -m plur1bus_hermes.knowledge_align --hermes-home "$HOME/.hermes" --agent default
+
+Applying repairs requires a matching snapshot, stopped runtimes and explicit
+confirmation. It reopens proposals for review.

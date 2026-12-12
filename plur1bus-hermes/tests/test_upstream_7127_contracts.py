@@ -70,7 +70,7 @@ def test_remote_embedding_honors_bounded_timeout_without_retries(tmp_path, provi
     backend = EmbeddingBackend({'provider': provider, 'model': 'embed', 'dimensions': 2,
         'apiKey': 'fixture-key', **setting}, tmp_path)
     try:
-        with patch('urllib.request.urlopen', side_effect=TimeoutError) as request:
+        with patch('plur1bus_hermes.runtime._open_retrieval', side_effect=TimeoutError) as request:
             with pytest.raises(RuntimeError):
                 backend.embed('fixture')
         assert request.call_count == 1

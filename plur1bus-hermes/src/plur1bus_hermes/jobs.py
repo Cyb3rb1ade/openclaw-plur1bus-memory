@@ -167,6 +167,11 @@ def run_jobs(
                 "dynamics", 3_600, lambda: scoped_call(domain.run_dynamics)
             )
             if mode in {"hourly", "all"}:
+                repair = getattr(domain, "classify_recent_criticals", None)
+                if callable(repair):
+                    results["criticalClassification"] = gate.run(
+                        "classify-recent", 3600, lambda: scoped_call(repair, table)
+                    )
                 from .encoding_job import run_encoding
                 results["encoding"] = (
                     gate.run("encoding", 3_600, lambda: run_encoding(domain, table, **scope_kwargs))

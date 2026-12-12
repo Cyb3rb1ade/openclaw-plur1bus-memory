@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .llm_diagnostics import LlmErrorReporter
+from .llm_cache import normalize_stop_reason
 from .credentials import profile_secret
 from .feature_models import configured_routes, resolve_feature_route
 from .health_watch import owner_key, record_failure
@@ -91,7 +92,8 @@ class InternalLlmBackend:
                 error_type = InvalidLlmResponse
             raise error_type(f"internal LLM failed: {fields['errorHint']}") from None
 
-    def _complete_json(self, purpose: str, system: str, user: str) -> dict[str, Any]:
+    def _prepare_request(self, purpose: str, messages: list[dict[str, str]], *,
+                         knowledge_tokens: int | None = None) -> tuple[Any, float, dict[str, Any]]:
         if not self.available():
             raise RuntimeError("internal LLM model is not configured")
         route = resolve_feature_route(self._routing_config, self.config, self.agent_id, purpose)
@@ -103,10 +105,7 @@ class InternalLlmBackend:
             raise RuntimeError("internal LLM baseUrl is not configured")
         payload = {
             "model": str(route["model"]),
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
+            "messages": messages,
             "max_tokens": self.encoding_max_tokens if purpose == "memory-encoding" else 300,
             "response_format": {"type": "json_object"},
         }
@@ -128,6 +127,12 @@ class InternalLlmBackend:
         if isinstance(extra, dict):
             payload.update({key: value for key, value in extra.items()
                             if key not in {"model", "messages"}})
+        if knowledge_tokens is not None:
+            # These requests return Markdown. A route's JSON overrides must
+            # not silently reinstate a fixed output limit or a JSON wrapper.
+            for name in ("response_format", "max_completion_tokens", "max_output_tokens", "stream"):
+                payload.pop(name, None)
+            payload["max_tokens"] = knowledge_tokens
         headers = {"Content-Type": "application/json"}
         api_key = profile_secret(str(route.get("apiKeyEnv") or ""), self._routing_config.get("hermesHome"))
         api_key = api_key or str(route.get("apiKey") or "")
@@ -139,15 +144,49 @@ class InternalLlmBackend:
             headers=headers,
             method="POST",
         )
-        timeout = max(0.1, min(float(route.get("timeoutSeconds") or 4), 30))
+        if knowledge_tokens is not None:
+            from .knowledge_budget import timeout_seconds
+            timeout = timeout_seconds(knowledge_tokens)
+        else:
+            timeout = max(0.1, min(float(route.get("timeoutSeconds") or 4), 30))
         cache_request = {
             "purpose": _CACHE_PURPOSES.get(purpose, purpose), "scopeId": self.agent_id,
             "endpoint": request.full_url, "credential": api_key,
             "model": payload.get("model"), "messages": payload.get("messages"),
             "maxTokens": payload.get("max_tokens"),
-            "temperature": payload.get("temperature"), "jsonMode": True,
+            "temperature": payload.get("temperature"), "jsonMode": knowledge_tokens is None,
             "headers": headers, "payload": payload,
         }
+        return request, timeout, cache_request
+
+    def complete_knowledge(self, messages: list[dict[str, str]], *, max_tokens: int,
+                           validate: Callable[[str, dict], bool]) -> tuple[str, dict]:
+        """Request a Markdown edit and return finish/usage metadata even on cache hits."""
+        purpose = "knowledge-update"
+        if self.experience is not None and not self.experience.allows_model(purpose):
+            raise RuntimeError("internal model purpose is disabled by the experience level")
+        if not 3_000 <= max_tokens <= 128_000:
+            raise ValueError("invalid knowledge output limit")
+        try:
+            request, timeout, cache_request = self._prepare_request(
+                purpose, messages, knowledge_tokens=max_tokens,
+            )
+            if self.cache is None:
+                return self._request_text(request, timeout)
+            cache_request["validateResult"] = validate
+            result = self.cache.get_or_compute_sync(cache_request, lambda: self._request_text(request, timeout))
+            return result["text"], result["usage"]
+        except Exception as error:
+            fields = self._errors.report(error, purpose)
+            record_failure(self._health_owner, agent_id=self.agent_id, feature=purpose,
+                           hint=fields.get("errorHint"), error_class=fields.get("errorClass"), error=error)
+            raise RuntimeError("knowledge model unavailable") from None
+
+    def _complete_json(self, purpose: str, system: str, user: str) -> dict[str, Any]:
+        request, timeout, cache_request = self._prepare_request(purpose, [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ])
         compute = lambda: self._request_json(request, timeout, purpose)
         result = self.cache.get_or_compute_sync(cache_request, compute) if self.cache is not None else {
             "text": compute()[0],
@@ -174,17 +213,36 @@ class InternalLlmBackend:
             raise InvalidLlmResponse("internal LLM JSON result must be an object")
         return value
 
-    def _request_json(self, request: Any, timeout: float, purpose: str) -> tuple[str, dict[str, Any]]:
-        """Validate the live result before it can enter the exact cache."""
+    def _request_text(self, request: Any, timeout: float) -> tuple[str, dict[str, Any]]:
+        """Retain normalized stop reasons within the cache's existing usage envelope."""
         with self.opener(request, timeout=timeout) as response:
             try:
                 body = json.loads(response.read().decode("utf-8"))
             except ValueError as error:
                 raise InvalidLlmResponse("internal LLM returned invalid JSON") from error
         try:
-            content = body["choices"][0]["message"]["content"]
-            if content is None or (isinstance(content, str) and not content.strip()):
-                raise EmptyLlmResponse("internal LLM returned an empty completion")
+            choice = body["choices"][0]
+            message = choice["message"]
+            content = message.get("content")
+            stop = normalize_stop_reason(choice.get("finish_reason") or body.get("stop_reason"))
+            usage = dict(body.get("usage") or {})
+            usage.pop("stopReason", None)
+            if message.get("refusal"):
+                return "", {**usage, "stopReason": "refusal"}
+            if stop:
+                usage["stopReason"] = stop
+            if content is not None and not isinstance(content, str):
+                raise TypeError("expected text")
+            return content or "", usage
+        except (AttributeError, TypeError, ValueError, KeyError, IndexError) as error:
+            raise InvalidLlmResponse("internal LLM returned invalid content") from error
+
+    def _request_json(self, request: Any, timeout: float, purpose: str) -> tuple[str, dict[str, Any]]:
+        """Validate the live result before it can enter the exact cache."""
+        content, usage = self._request_text(request, timeout)
+        if not content.strip():
+            raise EmptyLlmResponse("internal LLM returned an empty completion")
+        try:
             value = json.loads(content)
         except (TypeError, ValueError, KeyError, IndexError) as error:
             raise InvalidLlmResponse("internal LLM returned invalid JSON") from error
@@ -194,4 +252,4 @@ class InternalLlmBackend:
             query = value.get("query")
             if not isinstance(query, str) or not 1 <= len(query.strip()) <= 2048:
                 raise RuntimeError("internal LLM returned invalid query refinement")
-        return content, dict(body.get("usage") or {})
+        return content, usage

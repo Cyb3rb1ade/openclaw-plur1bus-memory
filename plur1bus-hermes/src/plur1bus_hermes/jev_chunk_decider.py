@@ -1,8 +1,9 @@
 """Bounded TypeSafe Jev decisions for explicitly enabled automatic capture."""
-import json
-import logging
+from functools import partial
 import math
-from urllib.request import Request, urlopen
+
+from .decision import DecisionClient, numeric
+from .decision_endpoint import fixed_opener as urlopen, post
 
 from .credentials import profile_secret
 
@@ -26,7 +27,7 @@ def storage_for_answer(answer, minimum=0.85):
         confidence = float(answer.get("confidence"))
     except (TypeError, ValueError):
         return "both"
-    if not math.isfinite(confidence) or confidence < minimum:
+    if not math.isfinite(confidence) or not minimum <= confidence <= 1:
         return "both"
     return {"coherent": "whole", "independent": "parts"}.get(answer.get("choice"), "both")
 
@@ -48,23 +49,19 @@ def credential_status(config, *, hermes_home=None):
             "editable": editable}
 
 
-def decide_storage(text, config):
-    """Call the upstream fixed endpoint; log no message, secret or response."""
-    options, key, _ = _credentials(config)
-    if not key or not text.strip():
+def decide_storage(text, config, client=None):
+    """Ask the selected route once. Unavailable and uncertain decisions keep both."""
+    if not text.strip():
         return "both"
-    timeout = options.get("timeoutMs", 5000)
-    timeout = timeout if type(timeout) in (int, float) and math.isfinite(timeout) and timeout > 0 else 5000
-    minimum = options.get("minConfidence", 0.85)
-    minimum = minimum if type(minimum) in (int, float) and math.isfinite(minimum) else 0.85
-    data = json.dumps({"model": options.get("model") or "jev-latest", "state": text[:60000],
-                       "questions": {"structure": QUESTION}}).encode()
-    request = Request("https://api.typesafe.ai/v1/systemone", data=data,
-                      headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
-    try:
-        with urlopen(request, timeout=timeout / 1000) as response:
-            body = json.loads(response.read(1024 * 1024))
-        return storage_for_answer(body.get("answers", {}).get("structure"), minimum)
-    except Exception as error:
-        logging.getLogger(__name__).warning("Jev decision failed: %s; retaining whole and parts", type(error).__name__)
+    if client is None:
+        client = DecisionClient(config, transport=partial(post, opener=urlopen))
+    live = client.settings()
+    if live.get("captureChunking") is False or live.get("captureChunkingMode", "automatisch") != "automatisch":
         return "both"
+    options = live.get("captureChunkingJev")
+    options = options if isinstance(options, dict) else {}
+    minimum = numeric(options.get("minConfidence"), .85, 0, 1)
+    result = client.ask("chunking", text[:60000], {"structure": QUESTION})
+    if not result["ok"]:
+        return "both"
+    return storage_for_answer(result["answers"]["structure"], minimum)

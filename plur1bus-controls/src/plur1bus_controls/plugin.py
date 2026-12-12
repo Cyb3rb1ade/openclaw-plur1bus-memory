@@ -487,6 +487,9 @@ class Plur1busControlsPlugin:
                 if str(item.get("id") or "") not in notified_ids
                 and not item.get("notifiedAt")
             ]
+            limiter = getattr(domain, "limit_critical_notifications", None)
+            if criticals and callable(limiter):
+                criticals = limiter(criticals, **scope_kwargs)
             binding = getattr(runtime, "scope_binding", None)
             proactive = (
                 domain.proactive_messages()

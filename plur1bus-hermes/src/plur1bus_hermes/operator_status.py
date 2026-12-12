@@ -41,7 +41,7 @@ def _credential_state(
     """Report credential configuration without exporting a key or env name."""
     if provider == "disabled":
         return "disabled"
-    if provider in {"local-transformers", "local-onnx"}:
+    if provider in {"local-transformers", "local-onnx", "litert-lm"}:
         return "not_required"
     if not reranker and provider == "engine-ipc":
         return "local_control_token"
@@ -200,6 +200,17 @@ def read_operator_status(
     ) else "ready"
     # Hermes has no verified equivalent of OpenClaw's gateway log signal map.
     # Keep it unavailable until native signals are explicitly mapped and tested.
+    from .decision import DecisionClient
+    decision = DecisionClient({**config, "hermesHome": str(hermes_home or ""),
+                               "_hermesProfile": getattr(runtime, "profile", None) or config.get("_hermesProfile")})
+    # Bound the status probe independently of task-model timeouts and report
+    # only routes that could actually be selected, never their credentials.
+    projection["decision"] = decision.peek("recallFilter", budget_ms=250)
+    uses = {}
+    for key in ("chunking", "reminder", "emotion"):
+        route = decision.peek(key, budget_ms=250)
+        uses[key] = route["route"] if route["available"] else route["reason"]
+    projection["decision"]["uses"] = uses
     projection["health"] = {
         "status": "degraded" if llm_state == "degraded" else "unavailable",
         "windowHours": 24,

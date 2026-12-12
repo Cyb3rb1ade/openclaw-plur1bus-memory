@@ -84,7 +84,7 @@ def _file_hash(path):
         return {"bytes": size, "sha256": digest.hexdigest(), "executable": os.name != "nt" and bool(before.st_mode & 0o111)}
 
 
-def _inventory(root: Path, *, missing=False):
+def _inventory(root: Path, *, missing=False, exclude_media=False):
     if not root.exists():
         if missing:
             return None
@@ -105,6 +105,10 @@ def _inventory(root: Path, *, missing=False):
             relative = path.relative_to(root).as_posix()
             safe = resolve_inside(str(root), relative)
             if stat.S_ISDIR(metadata.st_mode):
+                if exclude_media and relative.casefold() == "_media":
+                    # Export only. Verification and restore inspect every payload entry.
+                    children.remove(name)
+                    continue
                 directories.append(relative)
             elif stat.S_ISREG(metadata.st_mode):
                 if not _ephemeral(relative):
@@ -121,8 +125,8 @@ def _outside(snapshot, roots):
             raise ValidationError("snapshot directory must be outside every target root")
 
 
-def _root_inventory(item, *, missing=False):
-    inventory = _inventory(Path(item["path"]), missing=missing)
+def _root_inventory(item, *, missing=False, exclude_media=False):
+    inventory = _inventory(Path(item["path"]), missing=missing, exclude_media=exclude_media and item["data"])
     if item["data"] and inventory is not None and inventory["kind"] == "directory":
         # Runtime coordination creates this otherwise empty directory when
         # taking the first lease; account for it without making preview writes.
@@ -130,8 +134,10 @@ def _root_inventory(item, *, missing=False):
     return inventory
 
 
-def plan_export(data_dirs, includes, destination: Path):
+def plan_export(data_dirs, includes, destination: Path, *, include_media=False):
     """Read a concrete export plan without creating files or acquiring leases."""
+    if type(include_media) is not bool:
+        raise ValidationError("media snapshot inclusion must be explicit")
     roots, destination = _roots(data_dirs, includes), _path(destination)
     _outside(destination, roots)
     if destination.exists():
@@ -141,12 +147,15 @@ def plan_export(data_dirs, includes, destination: Path):
         root = Path(item["path"])
         if item["data"]:
             assert_restore_idle(root)
-        inventory = _root_inventory(item)
+        inventory = _root_inventory(item, exclude_media=not include_media)
         if item["data"] and inventory["kind"] != "directory":
             raise ValidationError("data root must be a directory")
         entries.append({**item, "inventory": inventory})
     plan = {"version": 1, "operation": "export", "destination": str(destination), "roots": entries,
-            "warning": "Private plaintext snapshot: memories/configs may contain credentials. Keep it private."}
+            "includeMedia": include_media,
+            "warning": "Private plaintext snapshot: memories/configs may contain credentials. Keep it private. "
+                       + ("Includes operator media and deleted-media archives." if include_media else
+                          "Excludes _media in data roots. Restore preserves the current media store.")}
     return {**plan, "confirmation": _digest(plan)}
 
 
@@ -162,7 +171,7 @@ def _offline(roots, *, restoring=False):
         yield stack
 
 
-def _copy_tree(source, destination, inventory):
+def _copy_tree(source, destination, inventory, *, media_source=None):
     if destination.exists() or destination.is_symlink():
         raise ValidationError("staging destination already exists")
     if inventory["kind"] == "directory":
@@ -170,7 +179,8 @@ def _copy_tree(source, destination, inventory):
         for relative in inventory["directories"]:
             resolve_inside(str(destination), relative).mkdir(parents=True, exist_ok=True, mode=0o700)
     for relative, expected in inventory["files"].items():
-        src = resolve_inside(str(source), relative) if relative else source
+        origin = media_source if media_source is not None and relative.startswith("_media/") else source
+        src = resolve_inside(str(origin), relative) if relative else origin
         dest = resolve_inside(str(destination), relative) if relative else destination
         dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = open_existing(src)
@@ -215,19 +225,19 @@ def _move_root(source, destination):
     _sync_directory(destination.parent)
 
 
-def export_snapshot(data_dirs, includes, destination: Path, *, confirmation: str, stopped: bool):
+def export_snapshot(data_dirs, includes, destination: Path, *, confirmation: str, stopped: bool, include_media=False):
     """Export offline with complete manifest last; interrupted copies are not valid."""
-    plan = plan_export(data_dirs, includes, destination)
+    plan = plan_export(data_dirs, includes, destination, include_media=include_media)
     if not stopped or confirmation != plan["confirmation"]:
         raise ValidationError("stop all writers and approve the exact export plan")
     with _offline(plan["roots"]):
-        if plan_export(data_dirs, includes, destination) != plan:
+        if plan_export(data_dirs, includes, destination, include_media=include_media) != plan:
             raise ValidationError("source changed before snapshot lease")
         directory = Path(plan["destination"])
         directory.mkdir(mode=0o700)
         for index, item in enumerate(plan["roots"]):
             _copy_tree(Path(item["path"]), directory / str(index), item["inventory"])
-        manifest = {"version": 1, "roots": plan["roots"], "complete": True}
+        manifest = {"version": 1, "roots": plan["roots"], "complete": True, "includeMedia": include_media}
         _atomic_json(directory / "snapshot.json", {**manifest, "digest": _digest(manifest)})
     return {"complete": True, "snapshot": str(directory), "digest": _digest(manifest)}
 
@@ -243,14 +253,20 @@ def verify_snapshot(snapshot: Path):
         raise ValidationError("snapshot is incomplete or unsupported")
     if value.get("digest") != _digest({k: v for k, v in value.items() if k != "digest"}):
         raise ValidationError("snapshot manifest checksum mismatch")
+    if "includeMedia" in value and type(value["includeMedia"]) is not bool:
+        raise ValidationError("invalid media inclusion marker")
     roots = value.get("roots")
     if not isinstance(roots, list) or not 1 <= len(roots) <= 64:
         raise ValidationError("invalid snapshot root list")
     if {path.name for path in snapshot.iterdir()} != {"snapshot.json", *(str(i) for i in range(len(roots)))}:
         raise ValidationError("snapshot contains unexpected entries")
     for index, item in enumerate(roots):
-        if _inventory(snapshot / str(index)) != item.get("inventory"):
+        payload = _inventory(snapshot / str(index))
+        if payload != item.get("inventory"):
             raise ValidationError("snapshot payload checksum mismatch")
+        if (item["data"] and value.get("includeMedia") is False
+                and any(name.casefold() == "_media" for name in payload["directories"])):
+            raise ValidationError("unexpected media in a media-excluded snapshot")
     return value
 
 
@@ -265,7 +281,10 @@ def plan_restore(snapshot: Path, data_dirs, includes):
     current = [_root_inventory(item, missing=True) for item in roots]
     plan = {"version": 1, "operation": "restore", "snapshot": str(snapshot), "digest": manifest["digest"],
             "roots": roots, "before": current,
-            "warning": "Full point-in-time rollback, including memories forgotten since this snapshot and old configuration. Current roots are retained separately."}
+            "warning": "Point-in-time rollback, including memories forgotten since this snapshot and old configuration. "
+                       "Current roots are retained separately. "
+                       + ("Media will also roll back." if manifest.get("includeMedia") else
+                          "Media excluded from the snapshot stays current.")}
     return {**plan, "confirmation": _digest(plan)}
 
 
@@ -285,6 +304,19 @@ def append_destructive_op_log(journal_path, event, confirmation, **details):
             "at": datetime.now(timezone.utc).isoformat(), **details}, sort_keys=True) + "\n")
         stream.flush()
         os.fsync(stream.fileno())
+
+
+def _restore_inventory(manifest, index, before):
+    """For excluded media, pin the active tree to the approved pre-restore checksums."""
+    item = manifest["roots"][index]
+    expected = item["inventory"]
+    if (not item["data"] or not before or manifest.get("includeMedia")
+            or "_media" in expected["directories"] or "_media" not in before["directories"]):
+        return expected, False
+    directories = [p for p in before["directories"] if p == "_media" or p.startswith("_media/")]
+    files = {k: v for k, v in before["files"].items() if k.startswith("_media/")}
+    return {**expected, "directories": sorted(expected["directories"] + directories),
+            "files": {**expected["files"], **files}}, True
 
 
 def restore_snapshot(snapshot: Path, data_dirs, includes, *, confirmation: str, stopped: bool, resume=False):
@@ -356,7 +388,8 @@ def restore_snapshot(snapshot: Path, data_dirs, includes, *, confirmation: str, 
                 root = Path(item["path"])
                 new = root.with_name(f".{root.name}.plur1bus-{token}-new")
                 old = root.with_name(f".{root.name}.plur1bus-{token}-old")
-                expected = manifest["roots"][index]["inventory"]
+                expected, preserve_media = _restore_inventory(manifest, index, plan["before"][index])
+                media_options = {"media_source": old if old.exists() else root} if preserve_media else {}
                 for path in (root, new, old):
                     _path(path)
                 if plan["before"][index] is None and root.exists() and _inventory(root) == expected:
@@ -372,12 +405,12 @@ def restore_snapshot(snapshot: Path, data_dirs, includes, *, confirmation: str, 
                     if root.exists():
                         raise ValidationError("restore target changed while transaction was interrupted")
                 if not new.exists():
-                    _copy_tree(_path(snapshot) / str(index), new, expected)
+                    _copy_tree(_path(snapshot) / str(index), new, expected, **media_options)
                 elif _inventory(new) != expected:
                     if not resume:
                         raise ValidationError("restore staging is incomplete or changed")
                     _move_root(new, new.with_name(new.name + "-incomplete-" + uuid.uuid4().hex))
-                    _copy_tree(_path(snapshot) / str(index), new, expected)
+                    _copy_tree(_path(snapshot) / str(index), new, expected, **media_options)
                 if not old.exists() and root.exists():
                     if plan["before"][index] is not None and _inventory(root) != plan["before"][index]:
                         raise ValidationError("target changed since restore approval")
@@ -407,11 +440,15 @@ def main(argv=None):
     parser.add_argument("--snapshot", required=True, type=Path)
     parser.add_argument("--data-dir", type=Path, action="append", default=[])
     parser.add_argument("--include", type=Path, action="append", default=[])
+    parser.add_argument("--include-media", action="store_true",
+                        help="Export private media and deleted-media archives in data roots (off by default)")
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--confirm", default="")
     parser.add_argument("--runtimes-stopped", action="store_true")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args(argv)
+    if args.action != "export" and args.include_media:
+        parser.error("--include-media applies only to export")
     if args.action == "verify":
         if args.apply or args.resume:
             parser.error("verification is read-only")
@@ -421,7 +458,8 @@ def main(argv=None):
         if args.resume:
             parser.error("an interrupted export is not a complete snapshot; choose a new destination")
         result = export_snapshot(args.data_dir, args.include, args.snapshot, confirmation=args.confirm,
-            stopped=args.runtimes_stopped) if args.apply else plan_export(args.data_dir, args.include, args.snapshot)
+            stopped=args.runtimes_stopped, include_media=args.include_media) if args.apply else plan_export(
+                args.data_dir, args.include, args.snapshot, include_media=args.include_media)
     else:
         if args.resume and not args.apply:
             parser.error("--resume requires --apply")

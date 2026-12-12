@@ -7,7 +7,7 @@ Einrichtungsassistenten. Bei älteren Assets startet man nach dem PKG noch
 `Install PLUR1BUS.command` in
 `/Applications/PLUR1BUS Installer`.
 
-Diese Anleitung beschreibt den Hermes-Installer **7.26.0-hermes.0**.
+Diese Anleitung beschreibt den Hermes-Installer **7.27.2-hermes.0**.
 Der macOS-Assistent folgt der System- bzw. App-Sprache. Deutsch und Englisch
 sind enthalten; für andere Sprachen gilt Englisch als Rückfall. Auch die
 Begrüßungs- und Abschlussseiten des PKG sind übersetzt. Technische
@@ -354,3 +354,28 @@ meldet den Backup-/Receipt-Pfad. Danach Hermes selbst neu starten.
 Die Release Notes sind maßgeblich für die **tatsächlich getesteten** Plattformen,
 bekannte Einschränkungen und verfügbare Assets. CI-Erfolg, Installation,
 Oberflächentest und realer Modellbetrieb sind getrennte Prüfschritte.
+
+## Medienraum und lokale Modelle in 7.27.2
+
+Der Installer ändert keine Modellwahl und migriert keine vorhandenen Vektoren.
+Unter **PLUR1BUS → Einstellungen → Medienraum** kannst du Bild und Audio einzeln
+zulassen. Speichere die vorgeschlagenen Grenzwerte für Eingabegröße, Dateigröße
+und Speicherplatz sowie Pixelzahl oder Audiodauer. Ein Testlauf prüft die Datei
+ohne Speicherung. Erst der Modus **An** speichert sie.
+
+Für die Suche und den Import im Modus **An** muss der lokale LiteRT-LM-Dienst
+laufen. Auf macOS und Linux verwenden alle Profile denselben Dienst und getrennte
+Medienindizes. Das Modell gehört nicht zum Installer.
+Lade für den Dienst die Datei
+[embeddinggemma-2-740m.litertlm](https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm)
+herunter. Verwende eine eigene Python-Umgebung mit installiertem PLUR1BUS-Hermes-Wheel
+und passe den Pfad zur Modelldatei an.
+
+    python -m pip install 'litert-lm-api==0.20.1'
+    python -m plur1bus_hermes.litert_embedding --socket-path "$HOME/.hermes/plur1bus/litert/embed.sock" --model-file /Pfad/zu/embeddinggemma-2-740m.litertlm
+
+Der Dienst prüft die SHA-256-Summe beim Start. Lass ihn laufen, solange die
+Profile das Modell verwenden. Das Textmodell lässt sich unabhängig davon unter
+**Modelle & Speicher** wechseln. Bei vorhandenen Erinnerungen zuerst den
+Migrationsplan prüfen. Alte, noch nicht aktivierte Pläne mit separater
+Metadatentabelle bitte neu erstellen.

@@ -154,7 +154,8 @@ class Plur1busDashboardTests(unittest.TestCase):
             def __init__(self, _runtime):
                 pass
 
-            def list(self):
+            def list(self, *, hermes_home):
+                assert hermes_home == view.hermes_home
                 return [{"id": proposal_id, "revision": revision, "title": "Scoped"}]
 
             def inspect(self, identifier):

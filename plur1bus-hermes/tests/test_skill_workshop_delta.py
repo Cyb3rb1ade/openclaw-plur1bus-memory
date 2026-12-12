@@ -400,6 +400,71 @@ class WorkshopDeltaTests(unittest.TestCase):
         self.assertTrue(all(row["epistemicStatus"] == "observed" for row in self.rows))
         self.assertTrue(any(call.args[0].get("recovered") for call in self.runtime._domain.audit_mutation.call_args_list))
 
+    def test_local_sync_is_opt_in_scoped_and_read_only(self):
+        proposal, _ = self._publish()
+        target = Path(self.workshop.inspect(proposal["id"])["nativeSkill"])
+        ledger = self.workshop._proposal_file.read_bytes()
+        with patch.object(self.workshop, "_target", side_effect=AssertionError("unexpected host read")):
+            self.assertEqual(self.workshop.list(hermes_home=self.home)[0]["hostState"], "unknown")
+        self.runtime.config["skillWorkshop"]["hostSync"] = {"enabled": True}
+        self.assertEqual(self.workshop.list(hermes_home=self.home)[0]["hostState"], "current")
+        self.assertEqual(self.workshop.list(hermes_home=self.root / "foreign")[0]["hostState"], "unknown")
+        target.write_bytes(target.read_bytes().replace(b"\n", b"\r\n"))
+        self.assertEqual(self.workshop.inspect(proposal["id"], hermes_home=self.home)["hostState"], "modified")
+        target.unlink()
+        self.assertEqual(self.workshop.list(hermes_home=self.home)[0]["hostState"], "missing")
+        target.symlink_to(self.workshop._proposal_file)
+        self.assertEqual(self.workshop.list(hermes_home=self.home)[0]["hostState"], "unknown")
+        self.assertEqual(self.workshop._proposal_file.read_bytes(), ledger)
+
+    def test_automatic_confidence_hold_does_not_block_reviewed_publication(self):
+        self.runtime.config["skillWorkshop"]["autoApply"] = "on"
+        self.runtime.config["skillMiner"] = {"autoApplyMinConfidence": .9}
+        result = self.workshop.mine(hermes_home=self.home)
+        self.assertEqual(result["autoApplySkippedConfidence"], 1)
+        self.assertEqual(result["autoApplied"], 0)
+        self.assertEqual(self.table.updates, [])
+        item = self.workshop.list()[0]
+        self.assertEqual(item["autoApplyHold"], "low_confidence_for_auto_apply")
+        self.assertEqual(item["autoApplyMinConfidence"], .9)
+        self.assertEqual(item["status"], "pending_review")
+        self.assertFalse((self.home / "skills").exists())
+        self.workshop.approve(item["id"], item["revision"])
+        self.assertTrue(self.workshop.publish(item["id"], item["revision"], self.home)["published"])
+
+    def test_confidence_floor_is_inclusive_and_missing_confidence_fails_closed(self):
+        self.runtime.config["skillWorkshop"].update({"autoApply": "on", "autoApplyMinConfidence": .85})
+        self.assertEqual(self.workshop.mine(hermes_home=self.home)["autoApplied"], 1)
+        for confidence in [None, float("nan"), "1", True]:
+            with self.subTest(confidence=confidence):
+                root = self.root / str(uuid.uuid4())
+                candidate = {**self.candidate, "confidence": confidence}
+                runtime = _runtime(root / "data", self.binding, self.rows, [candidate])
+                runtime.config["skillWorkshop"].update({"autoApply": "on", "autoApplyMinConfidence": 0})
+                result = SkillWorkshop(runtime).mine(hermes_home=root / "home")
+                self.assertEqual(result["autoApplied"], 0)
+                self.assertEqual(result["autoApplySkippedConfidence"], 1)
+
+    def test_configured_floor_never_weakens_existing_evidence_requirement(self):
+        self.runtime.config["skillWorkshop"].update({"autoApply": "on", "autoApplyMinConfidence": .3})
+        self.candidate["evidenceIds"] = self.ids[:2]
+        result = self.workshop.mine(hermes_home=self.home)
+        self.assertEqual(result["autoApplied"], 0)
+        self.assertEqual(result["autoApplySkippedConfidence"], 0)
+        self.assertEqual(result["autoApplySkipped"], 1)
+
+    def test_automatic_policy_rechecked_at_approval_and_publication(self):
+        self.runtime.config["skillWorkshop"].update({"autoApply": "on", "autoApplyMinConfidence": .9})
+        proposal = self._mine()
+        with self.assertRaisesRegex(ValidationError, "automatic approval"):
+            self.workshop.approve(proposal["id"], proposal["revision"], automatic=True)
+        self.runtime.config["skillWorkshop"]["autoApplyMinConfidence"] = .85
+        self.workshop.approve(proposal["id"], proposal["revision"], automatic=True)
+        self.runtime.config["skillWorkshop"]["autoApplyMinConfidence"] = .95
+        with self.assertRaisesRegex(ValidationError, "automatic approval"):
+            self.workshop.publish(proposal["id"], proposal["revision"], self.home, automatic=True)
+        self.assertFalse(self.home.exists())
+
     def test_explicit_auto_apply_uses_bound_home_and_system_corroboration(self):
         self.runtime.config["skillWorkshop"]["autoApply"] = "on"
         result = self.workshop.mine(hermes_home=self.home)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import http.client
 import json
 from html import escape
 import copy
@@ -11,12 +12,12 @@ import logging
 import math
 import os
 from .file_io import replace_file, sync_parent
+import socket
 import struct
 import threading
 import time
-import urllib.error
 import urllib.request
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 import uuid
 import weakref
 from collections.abc import Mapping
@@ -32,6 +33,7 @@ from . import lexical_arm
 from .chunking import capture_options, capture_rows
 from .experience import ExperienceGate
 from .credentials import profile_secret
+from .decision_endpoint import _address_kind, endpoint_for
 from .domain import Plur1busDomain
 from .feature_profiles import parity_feature_enabled
 from .epistemic import (
@@ -144,6 +146,74 @@ _ACL_BINDING_STRING_COLUMNS = (
 )
 
 
+_RETRIEVAL_LOOPBACK = {"localhost", "127.0.0.1", "::1"}
+
+
+def _retrieval_endpoint(url: str) -> SplitResult:
+    """Apply the shared address exclusions and Hermes' stricter HTTP loopback policy."""
+    try:
+        # Reuse only the origin policy. The provider owns its exact API path.
+        endpoint_for(url)
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        authority = f"[{host}]" if ":" in host else host
+        if parsed.port is not None:
+            authority += f":{parsed.port}"
+        if parsed.netloc.lower() != authority or (parsed.scheme == "http" and host not in _RETRIEVAL_LOOPBACK):
+            raise ValueError("unapproved retrieval origin")
+    except ValueError:
+        raise ValidationError("use an HTTPS retrieval endpoint or a loopback HTTP URL without credentials or query") from None
+    return parsed
+
+
+@contextmanager
+def _open_retrieval(request: urllib.request.Request, *, timeout: float):
+    """POST once to the checked host. Direct connections use no environment proxy or redirect handler."""
+    parsed = _retrieval_endpoint(request.full_url)
+    cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    connection = cls(parsed.hostname, parsed.port, timeout=timeout)
+    deadline = time.monotonic() + timeout
+    records = socket.getaddrinfo(connection.host, connection.port, type=socket.SOCK_STREAM)
+    if not records:
+        raise OSError("retrieval host unavailable")
+    try:
+        for *_, address in records:
+            loopback, _ = _address_kind(address[0])
+            if parsed.hostname in _RETRIEVAL_LOOPBACK and not loopback:
+                raise ValueError("non-loopback resolution")
+    except ValueError:
+        raise ValidationError("retrieval address is not allowed") from None
+
+    def connect_checked(_address, _timeout, _source_address):
+        # Pin the numeric destination while retaining the original Host and TLS
+        # server name. Only connection establishment may try another address.
+        for index, (*_, address) in enumerate(records):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            try:
+                return socket.create_connection((address[0], connection.port), timeout=remaining)
+            except OSError:
+                if index == len(records) - 1:
+                    raise
+                LOGGER.debug("Retrieval connection failed, trying the next checked address")
+
+    connection._create_connection = connect_checked
+    try:
+        connection.connect()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        connection.sock.settimeout(remaining)
+        connection.request("POST", parsed.path, body=request.data, headers=dict(request.header_items()))
+        with connection.getresponse() as response:
+            if not 200 <= response.status < 300:
+                raise OSError("retrieval HTTP request refused")
+            yield response
+    finally:
+        connection.close()
+
+
 def _omlx_config(config: dict[str, Any]) -> dict[str, Any]:
     """Apply safe local oMLX defaults without persisting a credential."""
     base_url = str(config.get("baseUrl") or OMLX_BASE_URL)
@@ -169,6 +239,7 @@ def _embedding_timeout_seconds(config: Mapping[str, Any]) -> float:
 
 def _request_json(url: str, payload: dict[str, Any], config: dict[str, Any], *, hermes_home: Path) -> dict[str, Any]:
     """Post an OpenAI-compatible request and return its JSON response."""
+    _retrieval_endpoint(url)
     key = profile_secret(str(config["apiKeyEnv"]), hermes_home) or str(config.get("apiKey", ""))
     if not key and url.startswith("http://127.0.0.1:"):
         key = "local"
@@ -185,10 +256,10 @@ def _request_json(url: str, payload: dict[str, Any], config: dict[str, Any], *, 
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=_embedding_timeout_seconds(config)) as response:
+        with _open_retrieval(request, timeout=_embedding_timeout_seconds(config)) as response:
             loaded = json.loads(response.read().decode("utf-8"))
-    except (OSError, urllib.error.HTTPError, urllib.error.URLError) as error:
-        raise RuntimeError("oMLX request failed") from error
+    except (OSError, http.client.HTTPException):
+        raise RuntimeError("oMLX request failed") from None
     if not isinstance(loaded, dict):
         raise RuntimeError("oMLX returned an invalid response")
     return loaded
@@ -214,13 +285,16 @@ def validate_native_embedding_config(config: Mapping[str, Any]) -> None:
             validate_ipc_config(config)
         except (ValueError, RuntimeError) as error:
             raise ValidationError(str(error)) from error
+    elif provider == "litert-lm":
+        from .litert_embedding import validate_config as validate_litert
+        validate_litert(config)
     elif is_pinned_model(config.get("model")):
-        raise ValidationError("Jina v5 Nano and EmbeddingGemma 2 require the pinned local-onnx provider")
+        raise ValidationError("Jina v5 Nano and EmbeddingGemma 2 require a supported pinned provider")
     if isinstance(fallback, Mapping) and (
-        fallback.get("provider") in {"local-onnx", "engine-ipc"}
+        fallback.get("provider") in {"local-onnx", "engine-ipc", "litert-lm"}
         or is_pinned_model(fallback.get("model"))
     ):
-        raise ValidationError("Pinned ONNX and Engine IPC providers cannot be automatic embedding fallbacks")
+        raise ValidationError("Pinned ONNX, LiteRT-LM and Engine IPC providers cannot be automatic embedding fallbacks")
 
 
 class EmbeddingBackend:
@@ -242,6 +316,13 @@ class EmbeddingBackend:
 
     def embed(self, text: str, *, purpose: str = "passage") -> list[float]:
         return self.embed_many([text], purpose=purpose)[0]
+
+    def embed_media(self, kind: str, data: bytes) -> list[float]:
+        """Embed explicitly supplied media via this profile's shared LiteRT-LM route."""
+        if self.config.get("provider") != "litert-lm":
+            raise ValidationError("media embeddings require the selected shared LiteRT-LM provider")
+        from .litert_embedding import LiteRTEmbedding
+        return LiteRTEmbedding(self.config).embed_media(kind, data)
 
     def _embed_one_uncached(self, text: str, *, purpose: str) -> list[float]:
         try:
@@ -328,6 +409,9 @@ class EmbeddingBackend:
                 return encoder.embed(text, purpose=purpose)
         if provider == "engine-ipc":
             return self._ipc_encoder(config).embed(text, purpose=purpose)
+        if provider == "litert-lm":
+            from .litert_embedding import LiteRTEmbedding
+            return LiteRTEmbedding(config).embed(text, purpose=purpose)
         if provider == "local-transformers":
             return self._embed_local(config, text, purpose=purpose)
         if provider == "omlx":
@@ -392,14 +476,14 @@ class EmbeddingBackend:
         )
 
     def _embed_remote(self, config: dict[str, Any], text: str, *, purpose: str) -> list[float]:
+        base_url = str(config.get("baseUrl") or "https://api.openai.com/v1").rstrip("/")
+        endpoint = _retrieval_endpoint(base_url)
         key = str(config.get("apiKey") or "")
         if not key:
             name = str(config.get("apiKeyEnv") or "PLUR1BUS_EMBEDDING_API_KEY")
             key = profile_secret(name, self._credential_home)
         if not key:
             raise RuntimeError("remote embedding API key is not configured")
-        base_url = str(config.get("baseUrl") or "https://api.openai.com/v1").rstrip("/")
-        endpoint = urlsplit(base_url)
         native = (endpoint.scheme == "https" and endpoint.hostname == "api.openai.com"
                   and endpoint.port in (None, 443) and endpoint.username is None and not endpoint.query
                   and not endpoint.fragment)
@@ -423,10 +507,10 @@ class EmbeddingBackend:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=_embedding_timeout_seconds(config)) as response:
+            with _open_retrieval(request, timeout=_embedding_timeout_seconds(config)) as response:
                 payload = json.loads(response.read().decode("utf-8"))
-        except (OSError, urllib.error.HTTPError, urllib.error.URLError) as error:
-            raise RuntimeError("remote embedding request failed") from error
+        except (OSError, http.client.HTTPException):
+            raise RuntimeError("remote embedding request failed") from None
         raw = payload["data"][0]["embedding"]
         if isinstance(raw, str) and encoding == "base64":
             try:
@@ -622,10 +706,10 @@ class RerankerBackend:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=float(config.get("timeoutSeconds", 10))) as response:
+            with _open_retrieval(request, timeout=float(config.get("timeoutSeconds", 10))) as response:
                 payload = json.loads(response.read().decode("utf-8"))
-        except (OSError, urllib.error.HTTPError, urllib.error.URLError) as error:
-            raise RuntimeError("Cohere reranking request failed") from error
+        except (OSError, http.client.HTTPException):
+            raise RuntimeError("Cohere reranking request failed") from None
         ranked = []
         seen = set()
         for result in payload.get("results", []):
@@ -797,6 +881,7 @@ class Plur1busRuntime:
             data_dir=data_dir, scope_key=self.scope_key,
         )
         self._domain.experience = self.experience
+        self._domain.decision.experience = self.experience
         self._internal_llm.experience = self.experience
         self._domain.set_llm_backend(self._internal_llm)
         # Restore-safe epistemic cutoff, created on the first upgrade before
@@ -820,6 +905,14 @@ class Plur1busRuntime:
             max_workers=1, max_queue=0, queue_timeout_ms=5_000,
             thread_name_prefix="plur1bus-lexical-recall",
         )
+        media = config.get("mediaSpace")
+        self._media_executor = None
+        if (isinstance(media, Mapping) and media.get("enabled") is True
+                and isinstance(media.get("recall"), Mapping) and media["recall"].get("mode") == "on"):
+            self._media_executor = BoundedExecutor(
+                max_workers=1, max_queue=0, queue_timeout_ms=2000,
+                thread_name_prefix="plur1bus-media-recall",
+            )
         self._booster_executor = BoundedExecutor(
             max_workers=1, max_queue=0, queue_timeout_ms=50,
             thread_name_prefix="plur1bus-recall-booster",
@@ -1311,6 +1404,7 @@ class Plur1busRuntime:
                 session_id: str = "", full_text: bool = False, automatic: bool = False,
                 timeout_seconds: float = 7.0) -> str:
         """Recall active, unexpired memories, optionally at an asserted valid time."""
+        started_at = time.monotonic()
         parsed_valid_at = None
         if valid_at is not None:
             parsed_valid_at = normalize_timestamp(valid_at)
@@ -1372,6 +1466,7 @@ class Plur1busRuntime:
             return vector, None
 
         vector, identity_vectors = encode_queries(semantic_query, embedding_query)
+        embedded_at = time.monotonic()
         use_fallback = not identity_vectors if identities.active else vector is None
         fallback_cfg = recall_config.get("keywordFallback")
         if use_fallback and (
@@ -1527,8 +1622,19 @@ class Plur1busRuntime:
             include_compatible=vector is None,
         )
         lexical_shares = lifecycle_rows(heuristic_rows(lexical_shares) if using_heuristic else lexical_shares)
+        def optional_media_block():
+            if not automatic or use_fallback or self._media_executor is None:
+                return ""
+            from .media_recall import media_recall_block
+            return media_recall_block(self, semantic_query, session_id=session_id, deadline=recall_deadline)
+
         if not rows and not recall_tables and not lexical_shares:
-            return ""
+            # A private media library can exist before the first text memory.
+            media_block = optional_media_block()
+            return apply_global_inject_budget(
+                blocks=[{"name": "media", "text": media_block, "droppable": True}],
+                max_chars=recall_config.get("globalInjectMaxChars", 17_000),
+            ) if media_block else ""
         quality_rows = ([row for row in rows if row.get("_embeddingIdentity") == identities.primary]
                         if identities.active else rows)
         poor_first_pass = not rows or (bool(quality_rows) and all(
@@ -1720,6 +1826,12 @@ class Plur1busRuntime:
                 and is_recallable_epistemic(row) and (is_echo is None or not is_echo(row)))
         ]
         rows = rows[:adaptive_limit]
+        ranked_at = time.monotonic()
+        decision = getattr(getattr(self, "_domain", None), "decision", None)
+        if rows and decision is not None:
+            rows = decision.filter_recall(semantic_query, rows, automatic=automatic, deadline=recall_deadline,
+                                          fallback=use_fallback, experience=self.experience)
+        filtered_at = time.monotonic()
         if automatic and not use_fallback:
             def read_neighbor_windows(namespace, session, windows, size):
                 origin = session.replace("'", "''")
@@ -1814,6 +1926,7 @@ class Plur1busRuntime:
                 {"name": "explanation", "text": explanation, "droppable": True},
                 {"name": "cognitive", "text": cognitive_blocks, "droppable": True},
                 {"name": "compression", "text": compression, "droppable": False},
+                {"name": "media", "text": optional_media_block(), "droppable": True},
             ],
             max_chars=max_chars,
         )
@@ -1827,6 +1940,9 @@ class Plur1busRuntime:
                 self._executor.submit(self._reinforce_recall, eligible)
             except Exception as error:
                 LOGGER.debug("usage reinforcement not queued: %s", type(error).__name__)
+        LOGGER.info("recall phases embedMs=%.1f retrievalMs=%.1f filterMs=%.1f renderMs=%.1f",
+                    (embedded_at - started_at) * 1000, (ranked_at - embedded_at) * 1000,
+                    (filtered_at - ranked_at) * 1000, (time.monotonic() - filtered_at) * 1000)
         return output
 
     def _lexical_recall_groups(self, text, top_k, valid_at, deadline):
@@ -2443,6 +2559,8 @@ class Plur1busRuntime:
         self._reactivation_executor.shutdown(wait=False, cancel_futures=True)
         self._recall_embedding_executor.shutdown(wait=False, cancel_futures=True)
         self._lexical_executor.shutdown(wait=False, cancel_futures=True)
+        if self._media_executor is not None:
+            self._media_executor.shutdown(wait=False, cancel_futures=True)
         self.flush(timeout_seconds)
         self._executor.shutdown(wait=False, cancel_futures=False)
 
@@ -2455,6 +2573,8 @@ class Plur1busRuntime:
             self._reactivation_executor.shutdown(wait=True, cancel_futures=True)
             self._recall_embedding_executor.shutdown(wait=True, cancel_futures=True)
             self._lexical_executor.shutdown(wait=True, cancel_futures=True)
+            if self._media_executor is not None:
+                self._media_executor.shutdown(wait=True, cancel_futures=True)
             with writer_lock(self.data_dir):
                 self._closed = True
                 try:
@@ -2473,6 +2593,8 @@ class Plur1busRuntime:
         pending += self._reactivation_executor.metrics.get("pending", 0)
         pending += self._recall_embedding_executor.metrics.get("pending", 0)
         pending += self._lexical_executor.metrics.get("pending", 0)
+        if self._media_executor is not None:
+            pending += self._media_executor.metrics.get("pending", 0)
         if pending:
             threading.Thread(target=finalize, name="plur1bus-drain", daemon=True).start()
         else:
@@ -2514,7 +2636,9 @@ class Plur1busRuntime:
                     if experience is not None and not experience.at_least("accurate"):
                         decisions[role] = "both"
                     else:
-                        decisions[role] = decide_storage(text, self.config) if len(plan_chunks(text)) > 1 else "whole"
+                        decisions[role] = decide_storage(
+                            text, self.config, getattr(getattr(self, "_domain", None), "decision", None)
+                        ) if len(plan_chunks(text)) > 1 else "whole"
                 decision = decisions[role]
                 if decision not in {"whole", "parts", "both"}:
                     raise ValueError("invalid persisted chunking decision")

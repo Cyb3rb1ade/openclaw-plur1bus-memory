@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from .valid_time import normalize_timestamp
 from typing import Any
 
 from .critical_review import keyword_eligible
@@ -231,3 +234,42 @@ def classify_critical(
         "suppressContent": secret_like,
         "sourceRole": str(source_role or ""),
     }
+
+
+def local_day_key(value, time_zone=None):
+    """Calendar day in an operator-specified IANA zone, otherwise the host's local zone."""
+    try:
+        zone = ZoneInfo(time_zone) if isinstance(time_zone, str) and time_zone else None
+    except (ValueError, ZoneInfoNotFoundError):
+        zone = None
+    if not isinstance(value, datetime):
+        stamp = normalize_timestamp(value)
+        if not stamp:
+            return None
+        value = datetime.fromtimestamp(stamp / 1000, timezone.utc)
+    return value.astimezone(zone).date().isoformat()
+
+
+def push_options(config):
+    """Bound the native repair window independently of the daily notification quota."""
+    raw = config.get("criticalPush", {})
+    block = raw if isinstance(raw, dict) else {}
+    def limit(key, default, minimum, maximum):
+        value = block.get(key)
+        return min(maximum, max(minimum, value)) if type(value) is int else default
+    return {
+        "enabled": raw is not False and block.get("enabled", True) is True,
+        "maxPerDay": limit("maxPerDay", 3, 0, 500),
+        "maxCardsPerRun": limit("maxCardsPerRun", 100, 1, 500),
+        "lookbackHours": limit("lookbackHours", 24, 1, 168),
+        "timezone": config.get("timezone"),
+    }
+
+
+def push_count(entries, now, zone, *, delivered=False):
+    """Count each card once; route metadata and delivery transitions repeat IDs."""
+    day = local_day_key(now, zone)
+    key = "notifiedAt" if delivered else "createdAt"
+    return len({entry["id"] for entry in entries if entry.get("id")
+                and entry.get("status") == "pending_review" and (delivered or not entry.get("notifiedAt"))
+                and local_day_key(entry.get(key), zone) == day})

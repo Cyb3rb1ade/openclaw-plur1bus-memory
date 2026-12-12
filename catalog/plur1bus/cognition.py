@@ -215,6 +215,7 @@ def analyze_text_tiered(
     *,
     now: datetime | None = None,
     complete_json=None,
+    decision=None,
     t2_classifier: Callable[[str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Route emotion analysis through T1/T2/T3 with explicit fail-soft metadata."""
@@ -255,7 +256,16 @@ def analyze_text_tiered(
             )
         )
     )
-    if not should_use_t3:
+    if not should_use_t3 or (emotion_config.get("t3") or {}).get("enabled") is False:
+        return result
+    if decision is not None and decision.uses_emotion():
+        from .emotion_decision import assess_emotion
+        assessment = assess_emotion(decision, text)
+        if assessment is None:
+            result["emotion"]["fallback"] = f"t3-unavailable-to-{result['emotion']['tierUsed']}"
+        else:
+            result["emotion"].pop("fallback", None)
+            result["emotion"].update({**assessment, "tierUsed": "t3"})
         return result
     if complete_json is None:
         result["emotion"]["fallback"] = f"t3-unavailable-to-{result['emotion']['tierUsed']}"

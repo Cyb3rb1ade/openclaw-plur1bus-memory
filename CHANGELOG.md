@@ -9,7 +9,11 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [7.27.2-hermes.0] — 2026-12-12
 
-- Hermes-Port des OpenClaw-Stands 7.27.2 mit profilgebundenen Einstellungen und lokaler multimodaler Inferenz.
+- Hermes Desktop und Dashboard bieten Medienimport und -suche, das Wissensbudget je Agent, lokale Entscheidungswege und die Kontrolle veröffentlichter Skills.
+- Ein optionaler LiteRT-LM-Dienst verarbeitet Text, Bild und Audio für mehrere Profile. Die Medienindizes sind voneinander getrennt. Automatischer Medien-Recall ist auf private lokale Hauptsitzungen beschränkt.
+- KNOWLEDGE.md prüft Modellabsagen, Abbrüche und den Erhalt freigegebener Inhalte. Der Offline-Abgleich legt fehlende Karten erneut zur Prüfung vor.
+- Die gestufte Embedding-Migration prüft auch die separate Metadatentabelle. Die Profilzuordnung der Zugangsdaten bleibt erhalten. Die HTTP-Pfade für Retrieval folgen keinen Umleitungen.
+- [Abdeckung und Unterschiede zu OpenClaw](docs/audits/hermes-7.27.2-coverage.md).
 
 ## [7.27.2] — 2026-12-12
 

@@ -145,6 +145,28 @@ def _settings_actor(request, verb=None):
     return actor
 
 
+class _MediaRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    verb: str = Field(pattern="^(status|list|search|upload|delete|purge|reembed|rollback|discard)$")
+    payload: dict = Field(default_factory=dict, max_length=4)
+
+
+@router.post("/media")
+@router.post("/desktop/media")
+def media_request(body: _MediaRequest, request: Request):
+    """Require the operator transport even for a media inventory."""
+    if request.url.path.endswith("/desktop/media"):
+        _desktop_actor(request)
+    else:
+        _actor(request)
+        _same_origin_confirmation(request, "media-" + body.verb)
+    from plur1bus_hermes.media_space import media_action
+    try:
+        return media_action(_active_runtime_view(), {"verb": body.verb, "payload": body.payload})
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(409, "media_request_failed") from None
+
+
 @router.get("/settings")
 @router.get("/desktop/settings")
 def settings_options(request: Request):
@@ -417,7 +439,7 @@ def desktop_obsidian_sync(action: _ObsidianAction, request: Request) -> dict[str
 def workshop_list() -> dict[str, Any]:
     """List metadata for proposals in the server-selected scope only."""
     with _runtime_lease() as (runtime, _view):
-        return {"proposals": SkillWorkshop(runtime).list()}
+        return {"proposals": SkillWorkshop(runtime).list(hermes_home=_view.hermes_home)}
 
 
 @router.get("/workshop/proposals/{proposal_id}")

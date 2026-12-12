@@ -23,7 +23,7 @@ def test_embedding_base64_requires_native_openai_origin(tmp_path, endpoint, requ
     backend = EmbeddingBackend({"provider": "openai-compatible", "model": "text-embedding-3-small",
                                 "dimensions": 2, "baseUrl": endpoint, "encodingFormat": requested,
                                 "apiKey": "fixture"}, tmp_path)
-    with patch("urllib.request.urlopen", return_value=io.BytesIO(
+    with patch("plur1bus_hermes.runtime._open_retrieval", return_value=io.BytesIO(
             json.dumps({"data": [{"embedding": raw}]}).encode())) as open_url:
         assert backend.embed("example") == vector
     assert json.loads(open_url.call_args.args[0].data)["encoding_format"] == actual
@@ -34,7 +34,7 @@ def test_embedding_base64_requires_native_openai_origin(tmp_path, endpoint, requ
 def test_embedding_rejects_malformed_and_nonfinite_wire_vectors(tmp_path, raw):
     backend = EmbeddingBackend({"provider": "openai-compatible", "model": "text-embedding-3-small",
                                 "dimensions": 1, "encodingFormat": "base64", "apiKey": "fixture"}, tmp_path)
-    with patch("urllib.request.urlopen", return_value=io.BytesIO(
+    with patch("plur1bus_hermes.runtime._open_retrieval", return_value=io.BytesIO(
             json.dumps({"data": [{"embedding": raw}]}).encode())), pytest.raises(ValidationError):
         backend.embed("example")
     backend.close()

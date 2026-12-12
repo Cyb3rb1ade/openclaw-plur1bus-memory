@@ -15,7 +15,7 @@ class RetrievalContracts(unittest.TestCase):
             backend = EmbeddingBackend({"provider": "openai-compatible", "model": "text-embedding-3-small", "dimensions": 2}, Path(root))
             response = MagicMock()
             response.__enter__.return_value.read.return_value = b'{"data":[{"embedding":[0.2,0.1]}]}'
-            with patch.dict("os.environ", {"PLUR1BUS_EMBEDDING_API_KEY": "test-only"}, clear=True), patch("urllib.request.urlopen", return_value=response) as request:
+            with patch.dict("os.environ", {"PLUR1BUS_EMBEDDING_API_KEY": "test-only"}, clear=True), patch("plur1bus_hermes.runtime._open_retrieval", return_value=response) as request:
                 self.assertEqual(backend.embed("test"), [0.2, 0.1])
                 sent = request.call_args.args[0]
                 self.assertEqual(json.loads(sent.data)["dimensions"], 2)
@@ -29,7 +29,7 @@ class RetrievalContracts(unittest.TestCase):
                     "provider": "openai-compatible", "model": "test",
                     "baseUrl": "https://embeddings.example.invalid/v1", **selection,
                 }, Path(root))
-                with patch.dict("os.environ", {"OPENAI_API_KEY": "another-account"}, clear=True), patch("urllib.request.urlopen") as request:
+                with patch.dict("os.environ", {"OPENAI_API_KEY": "another-account"}, clear=True), patch("plur1bus_hermes.runtime._open_retrieval") as request:
                     with self.assertRaisesRegex(RuntimeError, "key"):
                         backend.embed("test")
                     request.assert_not_called()
@@ -38,7 +38,7 @@ class RetrievalContracts(unittest.TestCase):
     def test_invalid_known_width_rejected_before_request(self):
         with tempfile.TemporaryDirectory() as root:
             backend = EmbeddingBackend({"provider": "openai-compatible", "model": "text-embedding-3-small", "dimensions": 1537, "apiKey": "test"}, Path(root))
-            with patch("urllib.request.urlopen") as request:
+            with patch("plur1bus_hermes.runtime._open_retrieval") as request:
                 with self.assertRaises(ValidationError):
                     backend.embed("test")
                 request.assert_not_called()

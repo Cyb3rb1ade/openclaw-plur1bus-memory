@@ -219,6 +219,9 @@ def main(argv: list[str] | None = None) -> int:
                         approved_plan_id=args.approved_plan_id,
                     )
                 else:
+                    # Only the embedding pass resolves credentials. Activation
+                    # and crash recovery use the raw, offline generation view.
+                    config["hermesHome"] = str(runtime.hermes_home)
                     result = apply_staged_reembed(plan, runtime.data_dir, runtime.agent_id, config,
                                                  batch_size=args.batch_size)
             else:

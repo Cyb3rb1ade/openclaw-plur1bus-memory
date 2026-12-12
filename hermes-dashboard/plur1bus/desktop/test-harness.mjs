@@ -20,7 +20,7 @@ const react = new vm.SyntheticModule(['default'], function () {
 });
 // Execute the actual distributed ESM, with only its documented host imports injected.
 const source = await readFile(new URL('./plugin.js', import.meta.url), 'utf8');
-const plugin = new vm.SourceTextModule(source + '\nexport { FeatureSettings, FeatureStatus, Overview, Partition, HealthWatch, RetrievalSettings, writeFeatureSetting };');
+const plugin = new vm.SourceTextModule(source + '\nexport { ValueEditor, MediaPanel, FeatureSettings, FeatureStatus, Overview, Partition, HealthWatch, RetrievalSettings, writeFeatureSetting };');
 await plugin.link(name => {
   if (name === 'react') return react;
   if (name === '@hermes/plugin-sdk') return sdk;
@@ -48,6 +48,20 @@ const numericTree = plugin.namespace.FeatureSettings({ rest: async () => ({}) })
 const slider = elements(numericTree, 'input').find(input => input[1].type === 'range');
 assert.equal(slider[1].type, 'range');
 assert.equal(slider[1].min, 5);
+hookValues = [];
+hookCursor = 0;
+const budget = plugin.namespace.ValueEditor({ setting: { id: 'schicht15.knowledgeMaxTokens', minimum: 4000, maximum: 128000, value: 32000 } });
+const budgetField = elements(budget, 'input')[0][1];
+assert.equal(budgetField.type, 'number');
+assert.equal(budgetField.max, 128000);
+assert.equal(budgetField.value, '32000');
+hookValues = [{ enabled: true, images: 1, audio: 0, rows: 1, mode: 'shadow', bytes: 50 }, [{ id: 'test', modality: 'image', label: 'Example', bytes: 50 }]];
+hookCursor = 0;
+const library = plugin.namespace.MediaPanel({});
+assert.match(plainText(library), /Check without saving/);
+assert.match(plainText(library), /Example/);
+assert.equal(elements(library, 'input')[0][1].accept, '.jpg,.jpeg,.png,.wav');
+hookValues = [];
 assert.equal(slider[1].max, 100);
 assert.equal(slider[1]['aria-describedby'], 'pb-help-recall.candidateTopK');
 assert.equal(plainText(elements(numericTree, 'output')[0]), '40');
@@ -126,6 +140,13 @@ assert.deepEqual(JSON.parse(JSON.stringify(profileCalls.at(-1))), {
   body: { identifier: 'capture.mode', value: 'geteilt', revision: 'r', expectedProfile: 'alpha' },
 });
 assert.ok(settingsCalls.some(({ path }) => path === '/desktop/settings?language=en&expectedProfile=alpha'));
+await hostedSettingsTransport('/desktop/media', {
+  method: 'POST', body: { expectedProfile: 'beta', verb: 'status', payload: {}, directory: '/other' },
+});
+assert.deepEqual(JSON.parse(JSON.stringify(profileCalls.at(-1))), {
+  route: profileRoute, method: 'plugin.plur1bus.media.local',
+  body: { verb: 'status', payload: {}, expectedProfile: 'alpha' },
+});
 assert.ok(settingsCalls.every(({ path }) => path.startsWith('/desktop/')), 'SDK calls stay in plugin namespace');
 const remote = { ...compatibleHost, profileRoutes: async () => [{ ...profileRoute, mode: 'remote' }] };
 const remoteTransport = createProfileTransport(compatibilityRest, remote, owner, identityAlpha, identityAlpha());
@@ -158,8 +179,8 @@ assert.equal(localModelCalls[1].dimensions, 256);
 assert.equal(localModelCalls[1].baseUrl, undefined);
 assert.equal(localModelCalls[2].client, localModelCalls[0].client);
 
-assert.deepEqual(profileCalls.map(({ body }) => body.language || body.identifier || 'capability'),
-  ['en', 'capability', 'capture.mode'], 'older local backends can use REST reads and the narrower RPC write');
+assert.deepEqual(profileCalls.map(({ body }) => body.language || body.identifier || body.verb || 'capability'),
+  ['en', 'capability', 'capture.mode', 'status'], 'older local backends can use REST reads and the narrower RPC write');
 const folders = {
   alpha: [{ id: 'autoCapture', value: true }],
   beta: [{ id: 'autoCapture', value: false }],

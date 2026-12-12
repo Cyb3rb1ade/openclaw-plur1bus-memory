@@ -196,6 +196,14 @@ export function createProfileTransport(rest, runtime, owner, current, identity) 
       return result;
     };
     const verified = result => result?.profileBinding === 1 && result.profile === route.targetProfile;
+    if (path === '/desktop/media' && options.method === 'POST' && localSettingsRpc) {
+      const { verb, payload } = options.body;
+      check();
+      const result = await runtime.requestProfile(route, 'plugin.plur1bus.media.local',
+        { expectedProfile: route.targetProfile, verb, payload }, 30000);
+      check();
+      return result;
+    }
     const settingsEndpoint = path.split('?')[0] === '/desktop/settings';
     const retrievalPath = path.split('?')[0];
     const retrievalEndpoint = retrievalPath === '/desktop/retrieval' || retrievalPath.startsWith('/desktop/retrieval/');
@@ -211,7 +219,7 @@ export function createProfileTransport(rest, runtime, owner, current, identity) 
       const body = options.body || {};
       if (retrievalPath === '/desktop/retrieval/preview' && options.method === 'POST') {
         return body.kind === 'activate' ? retrievalRpc('activate', { job: body.job })
-          : retrievalRpc('preview', { kind: body.kind, modelVariant: body.target?.dtype, dimensions: body.target?.dimensions });
+          : retrievalRpc('preview', { kind: body.kind, modelVariant: body.target?.provider === 'litert-lm' ? 'litert-lm' : body.target?.dtype, dimensions: body.target?.dimensions });
       }
       if (retrievalPath === '/desktop/retrieval/commit' && options.method === 'POST') {
         return retrievalRpc('commit', { nonce: body.nonce, confirmation: body.confirmation });
@@ -477,6 +485,9 @@ function Workshop({ rest, proposals, error, loading, refresh }) {
       h('strong', null, String(p.title || p.skillName || tr("Untitled proposal", "Unbenannter Vorschlag"))),
       h('small', null, `Status: ${p.status || 'unbekannt'} · Revision: ${String(p.revision || '').slice(0, 12)}`),
       h('small', null, `Kategorie: ${p.category || '—'} · Konfidenz: ${p.confidence ?? '—'} · Belege: ${p.evidenceCount || 0}`),
+      p.status === 'published' && p.hostState && p.hostState !== 'unknown' ? h('small', null, tr('Local skill', 'Lokaler Skill') + ' · ' +
+        ({ current: tr('Current', 'Aktuell'), missing: tr('Missing', 'Fehlt'), modified: tr('Edited', 'Geändert') })[p.hostState]) : null,
+      p.autoApplyHold ? h('small', null, tr('Manual review required', 'Manuelle Prüfung erforderlich')) : null,
       p.benefit ? h('p', null, String(p.benefit).slice(0, 500)) : null,
       p.createdAt ? h('small', null, `Gefunden: ${String(p.createdAt).slice(0, 10)}`) : null,
       h('div', { className: 'pb-actions' },
@@ -497,6 +508,19 @@ function Workshop({ rest, proposals, error, loading, refresh }) {
             reject: tr("Confirm rejection", "Ablehnung bestätigen"), withdraw: tr("Confirm withdrawal", "Rücknahme bestätigen") })[review.verb]) : null)) : null);
 }
 const css = `
+.pb-media .pb-actions,.pb-number{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:.75rem 0}
+.pb-media input,.pb-number input{border:1px solid var(--border,#555);color:inherit;background:transparent;border-radius:6px;padding:8px;min-width:0;max-width:100%;font:inherit}
+.pb-number input{width:100%}.pb-number small,.pb-media small{opacity:.78}
+.pb-media input[type=search]{flex:1 1 15rem}.pb-media ul{list-style:none;padding:0}
+.pb-media li{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 0;border-bottom:1px solid var(--border,#555)}
+.pb-media li strong{flex:1 1 12rem;overflow-wrap:anywhere}.pb-media summary{cursor:pointer}
+.pb-media .pb-media-grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(115px,1fr));margin:20px 0}
+.pb-media .pb-media-grid>div{border:1px solid var(--border,#555);border-radius:9px;padding:12px}
+.pb-media .pb-media-grid dt{margin:0;font-size:12px;opacity:.8}
+.pb-media .pb-media-grid dd{font-size:18px;font-weight:550;margin:6px 0 0}
+.pb-media input::file-selector-button{border:1px solid var(--border,#555);background:var(--muted,transparent);border-radius:5px;color:inherit;padding:4px 8px;cursor:pointer}
+.pb-media .pb-review{padding:14px;border:1px solid var(--border,#555);border-radius:8px}
+
 .plur1bus-desktop{padding:24px;max-width:1200px;width:100%;height:100%;overflow:auto;margin:0 auto;color:var(--foreground);font:inherit}
 .plur1bus-desktop header{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:20px}
 .plur1bus-desktop h1{font-size:24px;font-weight:650}.plur1bus-desktop h2{font-size:16px;font-weight:600;margin-bottom:12px}
@@ -606,12 +630,122 @@ function FeatureStatus({ settings }) {
     h('span', null, label));
 }
 
-function FeatureSettings({ rest }) {
+
+function ValueEditor({ setting, busy, preview }) {
+  const [draft, setDraft] = React.useState(String(setting.value));
+  const value = Number(draft);
+  const valid = setting.editor === "text" ? draft.length <= 128 : /^\d+$/.test(draft) && Number.isSafeInteger(value) && value >= setting.minimum && value <= setting.maximum;
+  return h('div', { className: 'pb-number' },
+    setting.editor === 'text' ? h('input', { type: 'text', id: 'pb-' + setting.id, maxLength: 128,
+      autoComplete: 'off', value: draft, placeholder: setting.placeholder, disabled: busy,
+      'aria-describedby': 'pb-help-' + setting.id, onChange: event => setDraft(event.target.value) }) :
+    h('input', { type: 'number', min: setting.minimum, max: setting.maximum, step: 1, value: draft,
+      id: 'pb-' + setting.id, 'aria-describedby': 'pb-help-' + setting.id, 'aria-invalid': !valid, disabled: busy,
+      onChange: event => setDraft(event.target.value) }),
+    setting.editor === 'text' ? null : h('small', null, (setting.suggestion ? tr('Suggested · ', 'Vorschlag · ') : '') +
+      setting.minimum.toLocaleString() + ' – ' + setting.maximum.toLocaleString()),
+    h('button', { type: 'button', disabled: busy || !valid || (!setting.suggestion && value === setting.value),
+      onClick: () => preview(setting.id, setting.editor === 'text' ? draft : value) }, tr('Review', 'Prüfen')));
+}
+
+function MediaPanel({ call, openSettings }) {
+  const [report, setReport] = React.useState(null);
+  const [rows, setRows] = React.useState([]);
+  const [query, setQuery] = React.useState('');
+  const [file, setFile] = React.useState(null);
+  const [pending, setPending] = React.useState(null);
+  const [busy, setBusy] = React.useState(false);
+  const [message, setMessage] = React.useState('');
+  const mounted = React.useRef(false);
+  const names = { delete: tr('Archive file', 'Datei archivieren'), purge: tr('Clean up expired items', 'Abgelaufene Einträge bereinigen'),
+    reembed: tr('Rebuild vectors', 'Vektoren neu berechnen'), rollback: tr('Restore previous vectors', 'Vorige Vektoren wiederherstellen'),
+    discard: tr('Delete previous vectors permanently', 'Vorige Vektoren endgültig löschen') };
+  async function run(verb, payload = {}) {
+    if (busy) return;
+    setBusy(true);
+    setMessage('');
+    setPending(null);
+    try {
+      if (verb === 'upload') {
+        if (!file || file.size < 1 || file.size > 12582912) throw new Error('invalid size');
+        const buffer = new Uint8Array(await file.arrayBuffer());
+        if (!mounted.current) return;
+        let raw = '';
+        for (let i = 0; i < buffer.length; i += 8192) raw += String.fromCharCode(...buffer.subarray(i, i + 8192));
+        payload = { data: btoa(raw), label: file.name.slice(0, 200) };
+      }
+      const result = await call(verb, payload);
+      if (!mounted.current) return;
+      if (verb === 'search' || verb === 'list') {
+        setRows(result.rows);
+        return;
+      }
+      const status = verb === 'status' ? result : await call('status', {});
+      if (!mounted.current) return;
+      setReport(status);
+      setRows([]);
+      if (status.enabled && status.rows) {
+        const recent = await call('list', { limit: 10 });
+        if (mounted.current) setRows(recent.rows);
+      }
+      if (verb !== 'status') setMessage(result.shadow ? tr('File checked. Nothing stored.', 'Datei geprüft. Nichts gespeichert.')
+        : result.duplicate ? tr('Already in this library.', 'Bereits in diesem Medienraum.') : tr('Done.', 'Erledigt.'));
+    } catch {
+      if (mounted.current) setMessage(tr('Could not complete the action. Check profile permissions, limits and the local LiteRT-LM service.',
+        'Aktion fehlgeschlagen. Profilrechte, Grenzwerte und lokalen LiteRT-LM-Dienst prüfen.'));
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+  }
+  React.useEffect(() => {
+    mounted.current = true;
+    void run('status');
+    return () => { mounted.current = false; };
+  }, []);
+  const action = (verb, row) => h('button', { type: 'button', disabled: busy, key: verb,
+    onClick: () => setPending({ verb, row }) }, names[verb]);
+  return h('section', { className: 'pb-media', id: 'pb-media', tabIndex: -1, 'aria-busy': busy },
+    h('h2', null, tr('Media library', 'Medienraum')),
+    h('p', { className: 'pb-setting-help' }, tr('Search local images and audio with text. EmbeddingGemma 2 runs on the shared LiteRT-LM service. Files stay in this profile.',
+      'Lokale Bilder und Audio per Text finden. EmbeddingGemma 2 läuft im gemeinsamen LiteRT-LM-Dienst. Dateien bleiben in diesem Profil.')),
+    h('div', { className: 'pb-actions' },
+      h('button', { type: 'button', onClick: openSettings }, tr('Media settings', 'Medieneinstellungen')),
+      h('button', { type: 'button', disabled: busy, onClick: () => run('status') }, tr('Refresh', 'Aktualisieren'))),
+    h('p', { role: 'status' }, busy ? tr('Working…', 'Wird verarbeitet…') : message),
+    report && !report.enabled ? h('p', null, tr('Off for this profile. Choose formats and save limits in Settings.', 'Für dieses Profil aus. Formate und Grenzen in den Einstellungen festlegen.')) : null,
+    report?.enabled ? h('div', null,
+      h('dl', { className: 'pb-media-grid' }, field(tr('Images', 'Bilder'), report.images), field('Audio', report.audio),
+        field(tr('Storage', 'Speicher'), (report.bytes / 1048576).toFixed(2) + ' MiB'),
+        field(tr('Archived', 'Archiviert'), report.archived), field(tr('Expired', 'Abgelaufen'), report.expired)),
+      report.needsReembed ? h('p', { role: 'alert' }, tr('The model changed. Rebuild vectors before searching.', 'Modell geändert. Vor der Suche Vektoren neu berechnen.')) : null,
+      report.mode !== 'off' ? h('div', { className: 'pb-actions' },
+        h('input', { type: 'file', disabled: busy, accept: '.jpg,.jpeg,.png,.wav', 'aria-label': tr('Select JPEG, PNG or WAV', 'JPEG, PNG oder WAV wählen'),
+          onChange: e => setFile(e.target.files?.[0] || null) }),
+        h('button', { type: 'button', disabled: !file || busy, onClick: () => run('upload') },
+          report.mode === 'shadow' ? tr('Check without saving', 'Ohne Speichern prüfen') : tr('Import into this profile', 'In dieses Profil importieren'))) : null,
+      h('form', { className: 'pb-actions', onSubmit: e => { e.preventDefault(); void run(query.trim() ? 'search' : 'list', query.trim() ? { query: query.trim() } : {}); } },
+        h('input', { type: 'search', value: query, maxLength: 500, 'aria-label': tr('Find media', 'Medien suchen'),
+          placeholder: tr('Describe an image or sound', 'Bild oder Ton beschreiben'), onChange: e => setQuery(e.target.value) }),
+        h('button', { type: 'submit', disabled: busy }, query.trim() ? tr('Search', 'Suchen') : tr('Recent items', 'Letzte Einträge'))),
+      h('ul', null, ...rows.map(row => h('li', { key: row.id },
+        h('strong', null, row.label || row.modality), h('small', null, (row.modality === 'image' ? tr('Image', 'Bild') : 'Audio') + ' · ' + Math.ceil(row.bytes / 1024) + ' KiB' +
+          (Number.isFinite(row.score) ? ' · ' + row.score.toFixed(3) : '')), action('delete', row)))),
+      !rows.length && !busy ? h('p', null, tr('No results.', 'Keine Treffer.')) : null,
+      h('details', null, h('summary', null, tr('Storage and recovery', 'Speicher und Wiederherstellung')),
+        h('div', { className: 'pb-actions' }, action('purge'), action('reembed'), report.canRollback ? action('rollback') : null, report.hasPrevious ? action('discard') : null)),
+      pending ? h('div', { className: 'pb-review', role: 'alert' },
+        h('p', null, names[pending.verb] + ' · ' + (pending.row?.label || pending.row?.id || tr('Current profile', 'Aktuelles Profil'))),
+        h('button', { type: 'button', onClick: () => setPending(null) }, tr('Cancel', 'Abbrechen')),
+        h('button', { type: 'button', onClick: () => run(pending.verb, { confirm: true, ...(pending.row ? { id: pending.row.id } : {}) }) },
+          tr('Confirm', 'Bestätigen'))) : null) : null);
+}
+
+function FeatureSettings({ rest, initialSearch = "" }) {
   const language = locale();
   const request = useRequests(rest);
   const [settings, setSettings] = React.useState(null), [review, setReview] = React.useState(null);
   const [busy, setBusy] = React.useState(false), [notice, setNotice] = React.useState('');
-  const [search, setSearch] = React.useState('');
+  const [search, setSearch] = React.useState(initialSearch);
   React.useEffect(() => { setSettings(null); setReview(null); setNotice(''); void load(); }, [rest, language]);
   async function load() {
     setBusy(true); setReview(null);
@@ -682,6 +816,8 @@ function FeatureSettings({ rest }) {
           ? tr("Paused by level", "Durch Stufe pausiert") : setting.value ? tr("On", "An") : tr("Off", "Aus"),
         h('input', { id: `pb-${setting.id}`, type: 'checkbox', role: 'switch', checked: setting.value, disabled: busy || settings.readOnly,
           'aria-describedby': `pb-help-${setting.id}`, onChange: event => { void preview(setting.id, event.target.checked); } })) :
+      setting.editor === 'text' || (Number.isInteger(setting.minimum) && (setting.suggestion || setting.choices?.length === 0))
+        ? h(ValueEditor, { key: settings.revision, setting, busy: busy || settings.readOnly, preview }) :
       Number.isInteger(setting.minimum) ? h('div', null, h('output', { htmlFor: `pb-${setting.id}` },
         `${new Intl.NumberFormat(locale()).format(setting.value)}${setting.unit ? ` ${setting.unit}` : ''}`), h('input', { id: `pb-${setting.id}`, className: 'pb-setting-control', type: 'range',
         min: setting.minimum, max: setting.maximum, step: 1, value: setting.value, disabled: busy || settings.readOnly,
@@ -749,7 +885,9 @@ function RetrievalSettings({ rest }) {
     if (result.error) setError(tr("Provider settings unavailable. Update the backend or check the connection.", "Provider-Einstellungen nicht erreichbar. Backend aktualisieren oder Verbindung prüfen."));
     else {
       setSettings(result.value); setKind('embedding');
-      edit(result.value.localModelOnly ? result.value.embeddingGemma2.q8 : result.value.embedding);
+      const initial = result.value.localModelOnly && result.value.embedding.provider !== 'litert-lm'
+        ? result.value.embeddingGemma2.q8 : result.value.embedding;
+      edit(initial);
       if (result.value.readOnly) return;
       const recent = await request.current?.run('/desktop/retrieval/jobs');
       if (!recent || recent.stale) return;
@@ -790,13 +928,14 @@ function RetrievalSettings({ rest }) {
         if (event.target.value) next[key] = event.target.value; else delete next[key];
         edit(next);
       } }));
-  const providers = settings?.localModelOnly ? ['local-onnx']
+  const providers = settings?.localModelOnly ? ['local-onnx', ...(settings.sharedLitert ? ['litert-lm'] : [])]
     : settings?.[kind === 'embedding' ? 'embeddingProviders' : 'rerankerProviders'] || [];
   const gemmaPresets = settings?.embeddingGemma2;
   const nativeEmbedding = kind === 'embedding' && target.provider === 'local-onnx';
   const gemma = nativeEmbedding && target.model === 'google/embeddinggemma-2';
   const modelOptions = nativeEmbedding && gemmaPresets?.q8;
-  const dimensionsControl = gemma
+  const sharedLitert = kind === 'embedding' && target.provider === 'litert-lm';
+  const dimensionsControl = gemma || sharedLitert
     ? h('select', { value: target.dimensions, disabled: busy,
       onChange: event => edit({ ...target, dimensions: Number(event.target.value) }) },
       ...[128, 256, 512, 768].map(value => h('option', { key: value, value }, value)))
@@ -815,14 +954,16 @@ function RetrievalSettings({ rest }) {
         !settings.localModelOnly ? h('label', null, tr("Area", "Bereich"), h('select', { value: kind, disabled: busy, onChange: event => {
           setKind(event.target.value); edit(settings[event.target.value]);
         } }, h('option', { value: 'embedding' }, tr('Embeddings / Dimensions', 'Embeddings / Dimensionen')), h('option', { value: 'reranker' }, 'Reranking'))) : null,
-        !settings.localModelOnly ? h('label', null, tr('Target provider', 'Ziel-Provider'), h('select', { value: target.provider || '', disabled: busy,
+        (!settings.localModelOnly || providers.length > 1) ? h('label', null, tr('Target provider', 'Ziel-Provider'), h('select', { value: target.provider || '', disabled: busy,
           onChange: event => {
             const provider = event.target.value;
             if (provider === settings[kind].provider) edit({ ...settings[kind] });
             else if (provider === 'local-onnx' && kind === 'embedding' && gemmaPresets?.q8) edit({ ...gemmaPresets.q8 });
+            else if (provider === 'litert-lm') edit({ ...settings.sharedLitert });
             else edit(retrievalDefaults(provider, kind));
-          } }, providers.map(value => h('option', { key: value, value }, value)))) : null,
-        settings.localModelOnly ? h('strong', null, 'EmbeddingGemma 2') : modelOptions ? h('label', null, tr("Local model", "Lokales Modell"), h('select', {
+          } }, providers.map(value => h('option', { key: value, value },
+            value === 'litert-lm' ? 'LiteRT-LM · EmbeddingGemma 2' : value)))) : null,
+        settings.localModelOnly || sharedLitert ? h('strong', null, 'EmbeddingGemma 2') : modelOptions ? h('label', null, tr("Local model", "Lokales Modell"), h('select', {
           value: target.model, disabled: busy, onChange: event => {
             const selected = event.target.value;
             if (selected === settings.embedding.model && settings.embedding.provider === 'local-onnx') {
@@ -855,6 +996,11 @@ function RetrievalSettings({ rest }) {
         textField('apiKeyEnv', tr("API key environment variable", "API-Key: Name der Umgebungsvariable"))) : null,
       target.provider === 'local-transformers' ? h('div', { className: 'pb-actions' }, textField('revision', tr('Model revision (optional)', 'Modell-Revision (optional)')),
         textField('cacheDir', tr('Model cache (optional)', 'Modell-Cache (optional)'))) : null,
+      sharedLitert ? h(React.Fragment, null,
+        h('p', null, tr("Start the shared LiteRT-LM service at the socket below before switching this profile.",
+          "Starte vor der Umstellung dieses Profils den gemeinsamen LiteRT-LM-Dienst am unten angegebenen Socket.")),
+        settings.localModelOnly ? h('code', null, settings.sharedLitert?.socketPath)
+          : textField('socketPath', tr("Local socket", "Lokaler Socket"), true)) : null,
       target.provider === 'engine-ipc' ? h(React.Fragment, null,
         h('p', null, tr("Start the local Engine embedding service. Copy its model, dimensions and fingerprint. The fingerprint binds the vector space.",
           "Starte den lokalen Engine-Embedding-Dienst. Übernimm das Modell, die Dimensionen und den Fingerabdruck aus seiner Ausgabe. Der Fingerabdruck bindet den Vektorraum.")),
@@ -880,6 +1026,10 @@ function RetrievalSettings({ rest }) {
     error ? h('p', { role: 'alert' }, error) : null,
     review ? h('div', { className: 'pb-review' }, h('h3', null, tr("Confirm change", "Änderung bestätigen")),
       h('p', null, `Profil ${review.profile} · Agent ${review.agentId} · ${review.target.provider} · ${review.target.model || 'deaktiviert'}`),
+      review.vectorBytes > 0 ? h('p', { className: 'pb-setting-help' },
+        tr('Target vectors alone need {0} MiB. Allow additional space for a full backup, metadata and the new table.',
+           'Die Zielvektoren allein benötigen {0} MiB. Zusätzlichen Platz für Sicherung, Metadaten und neue Tabelle einplanen.',
+           (review.vectorBytes / 1048576).toFixed(2))) : null,
       review.cards != null ? h('p', null, `${review.cards} Erinnerungen → ${review.target.dimensions} Dimensionen`) : null,
       review.externalData ? h('p', { role: 'alert' }, tr("This provider receives memory text over its API. Check the endpoint and potential costs before confirming.", "Achtung: Dieser Provider erhält Erinnerungstexte über seine API. Prüfe den Endpoint und mögliche Kosten vor der Bestätigung.")) : null,
       review.target.provider === 'engine-ipc' ? h('p', null, tr("The selected Engine service receives the text to embed. Verify the service that owns this directory before confirming.",
@@ -911,6 +1061,8 @@ function Overview({ status, openPanel }) {
   const metrics = [
     [tr('Private memories', 'Private Erinnerungen'), count === null ? unknown : new Intl.NumberFormat(locale()).format(count)],
     [tr('Embedding model', 'Embedding-Modell'), status?.embedding?.model || unknown],
+    [tr('Decision model', 'Entscheidungsmodell'), [status.decision?.route || status.decision?.provider, status.decision?.host,
+      status.decision?.available ? tr('Configured', 'Eingerichtet') : status.decision?.reason].filter(Boolean).join(' · ') || unknown],
     [tr('Reranking model', 'Reranking-Modell'), status?.reranker?.model || unknown],
   ];
   const steps = [
@@ -958,12 +1110,17 @@ function Partition({ rest, profile, sdkRest }) {
         view.loading ? tr("Loading…", "Wird geladen…") : tr("Refresh", "Aktualisieren")))),
     view.error ? h('p', { role: 'alert', className: 'pb-error' }, view.error) : null,
     h('nav', { className: 'pb-nav', 'aria-label': tr('PLUR1BUS sections', 'PLUR1BUS-Bereiche') },
-      ...[['overview', tr('Overview', 'Übersicht')], ['settings', tr("Settings", "Einstellungen")], ['models', tr("Models & Storage", "Modelle & Speicher")], ['memories', tr("Memories", "Erinnerungen")], ['workshop', 'Skill Workshop'], ['diagnostics', tr("Diagnostics", "Diagnose")]].map(([id, label]) =>
-        h('button', { key: id, type: 'button', 'aria-pressed': panel === id, onClick: () => setPanel(id) }, label))),
+      ...[['overview', tr('Overview', 'Übersicht')], ['settings', tr("Settings", "Einstellungen")], ['models', tr("Models & Storage", "Modelle & Speicher")], ['memories', tr("Memories", "Erinnerungen")], ['media', tr('Media', 'Medien')], ['workshop', 'Skill Workshop'], ['diagnostics', tr("Diagnostics", "Diagnose")]].map(([id, label]) =>
+        h('button', { key: id, type: 'button', 'aria-pressed': (panel === 'media-settings' ? 'settings' : panel) === id, onClick: () => setPanel(id) }, label))),
     s && panel === 'overview' ? h(Overview, { status: s, openPanel: setPanel }) : null,
     panel === 'diagnostics' ? h(HostCompatibility, { key: scopeKey(), rest: sdkRest }) : null,
     view.loading ? h('p', { role: 'status' }, tr("Reading the active memory partition…", "Aktive Memory-Partition wird gelesen…")) : null,
     s && panel === 'diagnostics' ? h(React.Fragment, null,
+      s.decision ? h('section', null, h('h2', null, tr('Decision routes', 'Entscheidungswege')),
+        h('dl', { className: 'pb-grid' }, field('Recall', s.decision.route),
+          field(tr('Storage', 'Speicherung'), s.decision.uses?.chunking),
+          field(tr('Reminders', 'Erinnerungsaufgaben'), s.decision.uses?.reminder),
+          field('Emotion', s.decision.uses?.emotion))) : null,
       h('p', { role: 'status' }, s.configured && s.storage?.status === 'ready'
         ? tr("Memory partition is configured and reachable.", "Memory-Partition konfiguriert und erreichbar.") : tr("The memory partition needs attention.", "Memory-Partition benötigt Aufmerksamkeit.")),
       h('div', { className: 'pb-grid' },
@@ -986,7 +1143,10 @@ function Partition({ rest, profile, sdkRest }) {
     s && panel === 'models' ? h(React.Fragment, null,
       h('p', { className: 'pb-intro' }, `Embeddings: ${embedding.model || tr("Not configured", "Nicht konfiguriert")} (${embedding.dimensions || '—'} Dimensionen). Reranking: ${reranker.model || tr("Not configured", "Nicht konfiguriert")}.`),
       h(RetrievalSettings, { rest })) : null,
-    panel === 'settings' ? h(FeatureSettings, { rest }) : null,
+    panel === 'settings' || panel === 'media-settings' ? h(FeatureSettings, { rest, key: panel,
+      initialSearch: panel === 'media-settings' ? 'mediaSpace.' : '' }) : null,
+    panel === 'media' ? h(MediaPanel, { key: scopeKey(), openSettings: () => setPanel('media-settings'),
+      call: (verb, payload) => rest('/desktop/media', { method: 'POST', body: { verb, payload } }) }) : null,
     s && panel === 'memories' ? h(MemoryBrowser, { rest }) : null,
     s && panel === 'memories' ? h(Obsidian, { rest, refresh: () => { void reader.current?.load(); } }) : null,
     s && panel === 'workshop' ? h(Workshop, { rest, proposals: view.proposals, error: view.workshopError, loading: view.loading,

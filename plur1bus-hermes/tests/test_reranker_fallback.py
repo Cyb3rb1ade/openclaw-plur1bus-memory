@@ -83,7 +83,7 @@ class RerankerFallbackTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {SET_KEY_ENV: "test-key"}), mock.patch.dict(
             sys.modules, {"sentence_transformers": _stubbed_sentence_transformers()}
         ), mock.patch(
-            "urllib.request.urlopen",
+            "plur1bus_hermes.runtime._open_retrieval",
             side_effect=urllib.error.URLError("connection refused"),
         ):
             result = self._backend(config).rerank("query", _rows())

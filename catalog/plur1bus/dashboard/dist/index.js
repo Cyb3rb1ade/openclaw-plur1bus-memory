@@ -63,6 +63,117 @@
         React.createElement("button", { disabled: busy || !review.files.length, onClick: confirm }, "Import reviewed notes")) : null);
   }
 
+  const h = React.createElement, tr = label;
+
+function ValueEditor({ setting, busy, preview }) {
+  const [draft, setDraft] = React.useState(String(setting.value));
+  const value = Number(draft);
+  const valid = setting.editor === "text" ? draft.length <= 128 : /^\d+$/.test(draft) && Number.isSafeInteger(value) && value >= setting.minimum && value <= setting.maximum;
+  return h('div', { className: 'pb-number' },
+    setting.editor === 'text' ? h('input', { type: 'text', id: 'pb-' + setting.id, maxLength: 128,
+      autoComplete: 'off', value: draft, placeholder: setting.placeholder, disabled: busy,
+      'aria-describedby': 'pb-help-' + setting.id, onChange: event => setDraft(event.target.value) }) :
+    h('input', { type: 'number', min: setting.minimum, max: setting.maximum, step: 1, value: draft,
+      id: 'pb-' + setting.id, 'aria-describedby': 'pb-help-' + setting.id, 'aria-invalid': !valid, disabled: busy,
+      onChange: event => setDraft(event.target.value) }),
+    setting.editor === 'text' ? null : h('small', null, (setting.suggestion ? tr('Suggested · ', 'Vorschlag · ') : '') +
+      setting.minimum.toLocaleString() + ' – ' + setting.maximum.toLocaleString()),
+    h('button', { type: 'button', disabled: busy || !valid || (!setting.suggestion && value === setting.value),
+      onClick: () => preview(setting.id, setting.editor === 'text' ? draft : value) }, tr('Review', 'Prüfen')));
+}
+
+function MediaPanel({ call, openSettings }) {
+  const [report, setReport] = React.useState(null);
+  const [rows, setRows] = React.useState([]);
+  const [query, setQuery] = React.useState('');
+  const [file, setFile] = React.useState(null);
+  const [pending, setPending] = React.useState(null);
+  const [busy, setBusy] = React.useState(false);
+  const [message, setMessage] = React.useState('');
+  const mounted = React.useRef(false);
+  const names = { delete: tr('Archive file', 'Datei archivieren'), purge: tr('Clean up expired items', 'Abgelaufene Einträge bereinigen'),
+    reembed: tr('Rebuild vectors', 'Vektoren neu berechnen'), rollback: tr('Restore previous vectors', 'Vorige Vektoren wiederherstellen'),
+    discard: tr('Delete previous vectors permanently', 'Vorige Vektoren endgültig löschen') };
+  async function run(verb, payload = {}) {
+    if (busy) return;
+    setBusy(true);
+    setMessage('');
+    setPending(null);
+    try {
+      if (verb === 'upload') {
+        if (!file || file.size < 1 || file.size > 12582912) throw new Error('invalid size');
+        const buffer = new Uint8Array(await file.arrayBuffer());
+        if (!mounted.current) return;
+        let raw = '';
+        for (let i = 0; i < buffer.length; i += 8192) raw += String.fromCharCode(...buffer.subarray(i, i + 8192));
+        payload = { data: btoa(raw), label: file.name.slice(0, 200) };
+      }
+      const result = await call(verb, payload);
+      if (!mounted.current) return;
+      if (verb === 'search' || verb === 'list') {
+        setRows(result.rows);
+        return;
+      }
+      const status = verb === 'status' ? result : await call('status', {});
+      if (!mounted.current) return;
+      setReport(status);
+      setRows([]);
+      if (status.enabled && status.rows) {
+        const recent = await call('list', { limit: 10 });
+        if (mounted.current) setRows(recent.rows);
+      }
+      if (verb !== 'status') setMessage(result.shadow ? tr('File checked. Nothing stored.', 'Datei geprüft. Nichts gespeichert.')
+        : result.duplicate ? tr('Already in this library.', 'Bereits in diesem Medienraum.') : tr('Done.', 'Erledigt.'));
+    } catch {
+      if (mounted.current) setMessage(tr('Could not complete the action. Check profile permissions, limits and the local LiteRT-LM service.',
+        'Aktion fehlgeschlagen. Profilrechte, Grenzwerte und lokalen LiteRT-LM-Dienst prüfen.'));
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+  }
+  React.useEffect(() => {
+    mounted.current = true;
+    void run('status');
+    return () => { mounted.current = false; };
+  }, []);
+  const action = (verb, row) => h('button', { type: 'button', disabled: busy, key: verb,
+    onClick: () => setPending({ verb, row }) }, names[verb]);
+  return h('section', { className: 'pb-media', id: 'pb-media', tabIndex: -1, 'aria-busy': busy },
+    h('h2', null, tr('Media library', 'Medienraum')),
+    h('p', { className: 'pb-setting-help' }, tr('Search local images and audio with text. EmbeddingGemma 2 runs on the shared LiteRT-LM service. Files stay in this profile.',
+      'Lokale Bilder und Audio per Text finden. EmbeddingGemma 2 läuft im gemeinsamen LiteRT-LM-Dienst. Dateien bleiben in diesem Profil.')),
+    h('div', { className: 'pb-actions' },
+      h('button', { type: 'button', onClick: openSettings }, tr('Media settings', 'Medieneinstellungen')),
+      h('button', { type: 'button', disabled: busy, onClick: () => run('status') }, tr('Refresh', 'Aktualisieren'))),
+    h('p', { role: 'status' }, busy ? tr('Working…', 'Wird verarbeitet…') : message),
+    report && !report.enabled ? h('p', null, tr('Off for this profile. Choose formats and save limits in Settings.', 'Für dieses Profil aus. Formate und Grenzen in den Einstellungen festlegen.')) : null,
+    report?.enabled ? h('div', null,
+      h('dl', { className: 'pb-media-grid' }, field(tr('Images', 'Bilder'), report.images), field('Audio', report.audio),
+        field(tr('Storage', 'Speicher'), (report.bytes / 1048576).toFixed(2) + ' MiB'),
+        field(tr('Archived', 'Archiviert'), report.archived), field(tr('Expired', 'Abgelaufen'), report.expired)),
+      report.needsReembed ? h('p', { role: 'alert' }, tr('The model changed. Rebuild vectors before searching.', 'Modell geändert. Vor der Suche Vektoren neu berechnen.')) : null,
+      report.mode !== 'off' ? h('div', { className: 'pb-actions' },
+        h('input', { type: 'file', disabled: busy, accept: '.jpg,.jpeg,.png,.wav', 'aria-label': tr('Select JPEG, PNG or WAV', 'JPEG, PNG oder WAV wählen'),
+          onChange: e => setFile(e.target.files?.[0] || null) }),
+        h('button', { type: 'button', disabled: !file || busy, onClick: () => run('upload') },
+          report.mode === 'shadow' ? tr('Check without saving', 'Ohne Speichern prüfen') : tr('Import into this profile', 'In dieses Profil importieren'))) : null,
+      h('form', { className: 'pb-actions', onSubmit: e => { e.preventDefault(); void run(query.trim() ? 'search' : 'list', query.trim() ? { query: query.trim() } : {}); } },
+        h('input', { type: 'search', value: query, maxLength: 500, 'aria-label': tr('Find media', 'Medien suchen'),
+          placeholder: tr('Describe an image or sound', 'Bild oder Ton beschreiben'), onChange: e => setQuery(e.target.value) }),
+        h('button', { type: 'submit', disabled: busy }, query.trim() ? tr('Search', 'Suchen') : tr('Recent items', 'Letzte Einträge'))),
+      h('ul', null, ...rows.map(row => h('li', { key: row.id },
+        h('strong', null, row.label || row.modality), h('small', null, (row.modality === 'image' ? tr('Image', 'Bild') : 'Audio') + ' · ' + Math.ceil(row.bytes / 1024) + ' KiB' +
+          (Number.isFinite(row.score) ? ' · ' + row.score.toFixed(3) : '')), action('delete', row)))),
+      !rows.length && !busy ? h('p', null, tr('No results.', 'Keine Treffer.')) : null,
+      h('details', null, h('summary', null, tr('Storage and recovery', 'Speicher und Wiederherstellung')),
+        h('div', { className: 'pb-actions' }, action('purge'), action('reembed'), report.canRollback ? action('rollback') : null, report.hasPrevious ? action('discard') : null)),
+      pending ? h('div', { className: 'pb-review', role: 'alert' },
+        h('p', null, names[pending.verb] + ' · ' + (pending.row?.label || pending.row?.id || tr('Current profile', 'Aktuelles Profil'))),
+        h('button', { type: 'button', onClick: () => setPending(null) }, tr('Cancel', 'Abbrechen')),
+        h('button', { type: 'button', onClick: () => run(pending.verb, { confirm: true, ...(pending.row ? { id: pending.row.id } : {}) }) },
+          tr('Confirm', 'Bestätigen'))) : null) : null);
+}
+
   function SettingsPanel() {
     const [data, setData] = React.useState(null), [review, setReview] = React.useState(null), [search, setSearch] = React.useState("");
     const [notice, setNotice] = React.useState(""), [busy, setBusy] = React.useState(false);
@@ -111,6 +222,8 @@
         data.settings.filter(setting => (setting.group || "Features") === group && matchesSetting(setting)).map(setting => React.createElement("div", { key: setting.id, className: "pb-setting-row" },
         React.createElement("div", null, React.createElement("label", { htmlFor: "pb-" + setting.id }, setting.label || setting.id),
           React.createElement("p", { id: "pb-help-" + setting.id, className: "pb-setting-help" }, setting.description || "Setting for the active profile.")),
+        setting.editor === 'text' || (Number.isInteger(setting.minimum) && (setting.suggestion || setting.choices?.length === 0))
+          ? React.createElement(ValueEditor, { key: data.revision, setting, busy: busy || data.readOnly, preview }) :
         Number.isInteger(setting.minimum) ? React.createElement("div", null,
           React.createElement("output", { htmlFor: "pb-" + setting.id }, new Intl.NumberFormat().format(setting.value) + (setting.unit ? " " + setting.unit : "")),
           React.createElement("input", { id: "pb-" + setting.id, type: "range", min: setting.minimum, max: setting.maximum,
@@ -168,7 +281,7 @@
       data ? React.createElement("nav", { className: "pb-jump", "aria-label": label("Memory pipeline", "Gedächtnis-Pipeline") },
         ...[["pb-features", label("Capture and recall", "Erfassen und erinnern")],
           ["pb-retrieval", label("Embedding and storage", "Embedding und Speicher")],
-          ["pb-vault", "Obsidian"], ["pb-workshop", "Skill Workshop"]].map(([id, title]) =>
+          ["pb-media", label("Media", "Medien")], ["pb-vault", "Obsidian"], ["pb-workshop", "Skill Workshop"]].map(([id, title]) =>
           React.createElement(Button, { key: id, onClick: event => jumpTo(event, id), type: "button" }, title))) : null,
       React.createElement("div", { className: "pb-signal " + (configured ? "is-ready" : "is-degraded") }, React.createElement("span", { "aria-hidden": "true" }), configured ? "Memory partition configured" : "Memory partition needs attention"),
       notice ? React.createElement(Panel, { className: "pb-error" }, React.createElement(Content, null, notice)) : null,
@@ -192,6 +305,9 @@
           return React.createElement("li", { key: proposal.id },
             React.createElement("div", null, React.createElement("strong", null, proposal.title || proposal.skillName || "Untitled proposal"),
               React.createElement("small", null, String(proposal.status || "") + " · " + String(proposal.category || "workflow") + " · confidence " + String(proposal.confidence ?? "—") + " · evidence " + String(proposal.evidenceCount || 0)),
+              proposal.hostState && proposal.hostState !== "unknown" ? React.createElement("small", null,
+                label("Local skill", "Lokaler Skill") + " · " + proposal.hostState) : null,
+              proposal.autoApplyHold ? React.createElement("small", null, label("Manual review required", "Manuelle Prüfung erforderlich")) : null,
               React.createElement("small", null, String(proposal.createdAt || "").slice(0, 10)),
               React.createElement("p", null, String(proposal.benefit || "").slice(0, 500))),
             ...actions.map(function (action) { return React.createElement(Button, { key: action[0], onClick: function () { preview(action[0], proposal); }, disabled: busy }, action[1]); }));
@@ -199,6 +315,13 @@
 
       reviewed ? React.createElement(Panel, { className: "pb-review" }, React.createElement(Content, null, React.createElement("h2", null, ({ publish: "Review profile-wide publication", approve: "Review approval", reject: "Reject proposal", withdraw: "Withdraw generated skill", inspect: "Mined skill" })[review.verb]), review.warning ? React.createElement("p", { className: "pb-warning" }, review.warning) : null, React.createElement("dl", null, field("Skill", reviewed.skillName), field("Status", reviewed.status), field("Evidence records", Array.isArray(reviewed.evidence) ? reviewed.evidence.length : 0)), React.createElement("h3", null, reviewed.title || "Untitled proposal"), React.createElement("p", null, reviewed.description || "No description"), React.createElement("p", null, reviewed.benefit || ""), React.createElement("pre", { className: "pb-instructions" }, reviewed.instructions || "No instructions"), React.createElement("div", { className: "pb-actions" }, React.createElement(Button, { onClick: function () { setReview(null); }, disabled: busy }, "Cancel"), review.verb !== "inspect" ? React.createElement(Button, { onClick: confirm, disabled: busy }, busy ? "Submitting…" : ({ publish: "Confirm publish", approve: "Confirm approval", reject: "Confirm rejection", withdraw: "Confirm withdrawal" })[review.verb]) : null))) : null,
       data ? React.createElement(ObsidianPanel) : null,
+      data ? React.createElement(Panel, null, React.createElement(Content, null,
+        React.createElement("h2", null, label("Decision model", "Entscheidungsmodell")),
+        React.createElement("p", null, [data.decision?.route || data.decision?.provider, data.decision?.host, data.decision?.reason].filter(Boolean).join(" · ")),
+        React.createElement(MediaPanel, { key: data.agentId,
+          openSettings: event => jumpTo(event, "pb-features"),
+          call: (verb, payload) => json("/media", { method: "POST", headers: {
+            "Content-Type": "application/json", "X-Plur1bus-Confirm": "media-" + verb }, body: JSON.stringify({ verb, payload }) }) }))) : null,
       data ? React.createElement(SettingsPanel) : null,
       loading ? React.createElement("p", { className: "pb-loading" }, "Reading active memory status…") : null,
       React.createElement("footer", { "aria-label": "PLUR1BUS version" }, data?.version ? "PLUR1BUS " + data.version + " · Hermes" : "PLUR1BUS · Version unavailable"));

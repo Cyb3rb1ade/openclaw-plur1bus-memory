@@ -282,6 +282,168 @@ class KnowledgePromotionTests(unittest.TestCase):
             self.domain._metadata_table = original
         self.assertEqual(ledger.read_bytes(), before)
 
+    def test_llm_rejection_does_not_confirm_and_third_miss_stops_retries(self):
+        proposal = self.domain.propose_knowledge_promotions()["proposed"][0]
+        self.domain.config["schicht15"]["llmIntegration"] = True
+        ledger = self.domain.state_dir / "knowledge-promotions.jsonl"
+        answers = iter(["Ich kann das nicht.", "- unrelated weather", "- unrelated weather", "- unrelated weather"])
+
+        class Backend:
+            def complete_knowledge(self, messages, **options):
+                return next(answers), {"stopReason": "stop"}
+
+        self.domain.set_llm_backend(Backend())
+        before = ledger.read_bytes()
+        result = self.domain.confirm_knowledge_promotion(proposal["proposalId"])
+        self.assertEqual(result["reason"], "refusal")
+        self.assertEqual(before, ledger.read_bytes())
+        for attempt in range(1, 4):
+            result = self.domain.confirm_knowledge_promotion(proposal["proposalId"])
+            self.assertEqual(result["reason"], "memories-not-in-result")
+            last = json.loads(ledger.read_text().splitlines()[-1])
+            self.assertEqual(last["verifyFailures"], attempt)
+            self.assertEqual(last["status"], "pending" if attempt < 3 else "unverified")
+        self.assertFalse((self.domain.workspace_dir / "KNOWLEDGE.md").exists())
+        self.assertEqual(self.domain.propose_knowledge_promotions()["proposed"], [])
+
+    def test_model_never_receives_manual_notes_or_private_markers_and_uses_start_stamp(self):
+        self.domain.config["schicht15"]["llmIntegration"] = True
+        target = self.domain.workspace_dir / "KNOWLEDGE.md"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("# Private notes\n\nmanual text\n")
+        proposal = self.domain.propose_knowledge_promotions()["proposed"][0]
+        calls = []
+
+        class Backend:
+            def complete_knowledge(self, messages, **options):
+                calls.append((messages, datetime.now(timezone.utc)))
+                return "- " + MEMORY_TEXT, {"stopReason": "stop"}
+
+        self.domain.set_llm_backend(Backend())
+        result = self.domain.confirm_knowledge_promotion(proposal["proposalId"])
+        self.assertTrue(result["confirmed"], result)
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("manual text", str(calls[0][0]))
+        self.assertNotIn(MEMORY_ID, str(calls[0][0]))
+        self.assertIn("manual text", target.read_text())
+        self.assertIn(MEMORY_TEXT, target.read_text())
+        self.assertIn(MEMORY_ID, target.read_text())
+        ledger = self.domain.state_dir / "knowledge-promotions.jsonl"
+        last = json.loads(ledger.read_text().splitlines()[-1])
+        self.assertLessEqual(datetime.fromisoformat(last["confirmedAt"]), calls[0][1])
+
+    def test_source_revalidated_after_model_call(self):
+        self.domain.config["schicht15"]["llmIntegration"] = True
+        proposal = self.domain.propose_knowledge_promotions()["proposed"][0]
+        table = self.domain._memory_table()
+
+        class Backend:
+            def complete_knowledge(self, messages, **options):
+                table.update(where=f"id = '{MEMORY_ID}'", values={"status": "archived"})
+                return "- " + MEMORY_TEXT, {"stopReason": "stop"}
+
+        self.domain.set_llm_backend(Backend())
+        result = self.domain.confirm_knowledge_promotion(proposal["proposalId"])
+        self.assertFalse(result["confirmed"])
+        self.assertFalse((self.domain.workspace_dir / "KNOWLEDGE.md").exists())
+
+    def test_daily_window_has_dst_grace(self):
+        proposal = self.domain.propose_knowledge_promotions()["proposed"][0]
+        stamp = datetime.now(timezone.utc) - timedelta(hours=23)
+        row = {**proposal, "status": "confirmed", "confirmedAt": stamp.isoformat()}
+        self.assertEqual(self.domain._recent_knowledge_promotions([row], self.domain._scope_selector()), 0)
+
+    def test_alignment_private_snapshot_gate_idempotence_and_reconfirmation(self):
+        from plur1bus_hermes.knowledge_align import align_knowledge
+        from plur1bus_hermes.runtime_lease import acquire_runtime_lease
+        from plur1bus_hermes.snapshot import export_snapshot, plan_export
+        proposal = self.domain.propose_knowledge_promotions()["proposed"][0]
+        self.assertTrue(self.domain.confirm_knowledge_promotion(proposal["proposalId"])["confirmed"])
+        target = self.domain.workspace_dir / "KNOWLEDGE.md"
+        target.write_text(target.read_text().replace(MEMORY_TEXT, "missing entry"))
+        ledger = self.domain.state_dir / "knowledge-promotions.jsonl"
+        original = (target.read_bytes(), ledger.read_bytes())
+        report = align_knowledge(self.domain, since="2000-01-01")
+        self.assertNotIn(MEMORY_ID, str(report))
+        self.assertNotIn(MEMORY_TEXT, str(report))
+        self.assertEqual(report["wouldRequeue"], 1)
+        self.assertEqual(align_knowledge(self.domain, since="2000-01-01", show_ids=True)["ids"], [MEMORY_ID])
+        with self.assertRaises(ValueError):
+            align_knowledge(self.domain, apply=True)
+        self.assertEqual(original, (target.read_bytes(), ledger.read_bytes()))
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot = Path(directory) / "bundle"
+            plan = plan_export([self.root], [], snapshot)
+            export_snapshot([self.root], [], snapshot, stopped=True, confirmation=plan["confirmation"])
+            options = dict(since="2000-01-01", apply=True, stopped=True, snapshot=snapshot)
+            lease = acquire_runtime_lease(self.root)
+            try:
+                with self.assertRaises(RuntimeError):
+                    align_knowledge(self.domain, **options)
+            finally:
+                lease.close()
+            self.assertEqual(align_knowledge(self.domain, **options)["requeued"], 1)
+            audit = self.domain.state_dir / "destructive-operations.jsonl"
+            after = (audit.read_bytes(), ledger.read_bytes())
+            self.assertNotIn(MEMORY_TEXT, audit.read_text())
+            self.assertNotIn(MEMORY_ID, audit.read_text())
+            self.assertEqual(json.loads(ledger.read_text().splitlines()[-1])["status"], "pending")
+            self.assertEqual(original[0], target.read_bytes())
+            self.assertEqual(align_knowledge(self.domain, **options)["requeued"], 0)
+            self.assertEqual(after, (audit.read_bytes(), ledger.read_bytes()))
+            self.assertTrue(self.domain.confirm_knowledge_promotion(proposal["proposalId"])["confirmed"])
+            self.assertIn(MEMORY_TEXT, target.read_text())
+
+    def test_alignment_skips_inactive_and_unchanged_sources(self):
+        from plur1bus_hermes.knowledge_align import align_knowledge
+        proposal = self.domain.propose_knowledge_promotions()["proposed"][0]
+        self.assertTrue(self.domain.confirm_knowledge_promotion(proposal["proposalId"])["confirmed"])
+        self.assertEqual(align_knowledge(self.domain, since="2000-01-01")["found"], 1)
+        (self.domain.workspace_dir / "KNOWLEDGE.md").write_text("# Manual notes\n" + MEMORY_TEXT)
+        self.domain._memory_table().update(where=f"id = '{MEMORY_ID}'", values={"status": "archived"})
+        report = align_knowledge(self.domain, since="2000-01-01")
+        self.assertEqual(report["missingInactive"], 1)
+        self.assertEqual(report["wouldRequeue"], 0)
+
+    def test_alignment_cli_respects_profile_overrides_and_id_visibility(self):
+        import contextlib
+        import io
+        from plur1bus_hermes.knowledge_align import main
+        proposal = self.domain.propose_knowledge_promotions()["proposed"][0]
+        self.assertTrue(self.domain.confirm_knowledge_promotion(proposal["proposalId"])["confirmed"])
+        target = self.domain.workspace_dir / "KNOWLEDGE.md"
+        target.write_text("# Manual only")
+        home = self.root / "home"
+        config = home / "plugins" / "plur1bus" / "config.json"
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({"dataDir": str(self.root), "agentAliases": {"default": "main"},
+                                      "profileSettings": {"default": {"schicht15": {"knowledgeMaxTokens": 8100}}}}))
+        options = ["--hermes-home", str(home.resolve()), "--since", "2000-01-01"]
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(main(options + ["--all"]), 0)
+        self.assertEqual(json.loads(output.getvalue())[0]["cap"], 8100)
+        self.assertNotIn(MEMORY_ID, output.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            main(options + ["--all", "--show-ids"])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(main(options + ["--agent", "default", "--show-ids"]), 0)
+        self.assertEqual(json.loads(output.getvalue())[0]["ids"], [MEMORY_ID])
+        self.assertNotIn(MEMORY_TEXT, output.getvalue())
+
+    def test_knowledge_rejects_a_redirected_ledger(self):
+        proposal = self.domain.propose_knowledge_promotions()["proposed"][0]
+        ledger = self.domain.state_dir / "knowledge-promotions.jsonl"
+        redirected = self.root / "manual-review.jsonl"
+        ledger.rename(redirected)
+        ledger.symlink_to(redirected)
+        before = redirected.read_bytes()
+        with self.assertRaises(ValueError):
+            self.domain.confirm_knowledge_promotion(proposal["proposalId"])
+        self.assertFalse((self.domain.workspace_dir / "KNOWLEDGE.md").exists())
+        self.assertEqual(redirected.read_bytes(), before)
+
     def test_confirmation_is_idempotent(self) -> None:
         proposal = self.domain.propose_knowledge_promotions()["proposed"][0]
         self.assertTrue(self.domain.confirm_knowledge_promotion(proposal["proposalId"])["confirmed"])

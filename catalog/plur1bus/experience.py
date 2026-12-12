@@ -26,6 +26,7 @@ FEATURES = {
     "neighborExpansion": ("aware", "recall.neighborExpansion.enabled"),
     "chronologicalGrouping": ("aware", "recall.chronologicalGrouping"),
     "reranker": ("accurate", "reranker.enabled"),
+    "decisionFilter": ("accurate", "recall.decisionFilter.mode"),
     "queryRefinement": ("accurate", "recall.queryRefinement.enabled"),
     "semanticLens": ("accurate", "semanticLens.enabled"),
     "merging": ("active", "merging.enabled"),
@@ -45,6 +46,7 @@ MODEL_LEVELS = {
     "reminder-extraction": "aware",
     "query-refinement": "accurate",
     "merge-decision": "active",
+    "knowledge-update": "active",
     "episode-extraction": "active",
     "memory-encoding": "active",
     "emotion-classification": "active",
@@ -93,7 +95,28 @@ def permitted(config, agent_id, feature, current, *, promote=True):
     if not level or feature not in FEATURES:
         return current
     minimum, path = FEATURES[feature]
-    return (current or promote) and _nested(config, path) is not False and _RANK[level] >= _RANK[minimum]
+    explicit = _nested(config, path)
+    if feature == "decisionFilter":
+        return (current is not False and current != "off" and explicit is not False
+                and explicit != "off" and _RANK[level] >= _RANK[minimum])
+    return (current or promote) and explicit is not False and _RANK[level] >= _RANK[minimum]
+
+
+_LIVE_FIELDS = {
+    "schicht15": ("knowledgeMaxTokens", "agents"),
+    "recall": ("decisionFilter",),
+    "reminders": ("decider", "jev", "autoExtract"),
+    "emotion": ("tier", "t3"),
+}
+_LIVE_BLOCKS = ("decisionModel", "captureChunkingJev", "localInference", "captureChunkingMode", "captureChunking")
+
+
+def _overlay(base, own):
+    """Mirror the recursive profile overlay without accepting a profile from a tool."""
+    value = dict(_mapping(base))
+    for key, item in _mapping(own).items():
+        value[key] = _overlay(value.get(key), item) if isinstance(item, Mapping) else item
+    return value
 
 
 class ExperienceGate:
@@ -109,13 +132,14 @@ class ExperienceGate:
         self._expires = 0.0
         self._current = config
         self._stamps = None
+        self._observed = set()
 
-    def _read(self):
+    def _read(self, *, fresh=False):
         if self.home is None:
             return self.config
         with self._lock:
             now = time.monotonic()
-            if now < self._expires:
+            if not fresh and now < self._expires:
                 return self._current
             self._expires = now + 0.75
             relative = Path("plugins", "plur1bus", "config.json")
@@ -141,7 +165,7 @@ class ExperienceGate:
                         paths.append(path)
                 if stamps == self._stamps:
                     return self._current
-                experience = {}
+                merged = {}
                 for path in paths:
                     with path.open("rb") as stream:
                         contents = stream.read(4 * 1024 * 1024 + 1)
@@ -150,19 +174,47 @@ class ExperienceGate:
                     raw = json.loads(contents)
                     if not isinstance(raw, dict):
                         raise ValueError("invalid experience configuration")
-                    base = _mapping(raw.get("experience", experience))
-                    own = _mapping(_mapping(_mapping(raw.get("profileSettings")).get(self.profile)).get("experience"))
-                    if own:
-                        experience = {**base, **own, "agents": {
-                            **_mapping(base.get("agents")), **_mapping(own.get("agents")),
-                        }}
-                    else:
-                        experience = dict(base)
-                self._current = {**self.config, "experience": experience} if paths or self._stamps else self.config
+                    merged.update(raw)
+                own = _mapping(merged.get("profileSettings")).get(self.profile)
+                live = _overlay({key: merged[key] for key in (*_LIVE_BLOCKS, *_LIVE_FIELDS, "experience")
+                                 if key in merged}, own)
+                current = dict(self.config)
+                if paths or self._stamps:
+                    current["experience"] = _mapping(live.get("experience"))
+                # Do not erase explicit runtime-only settings on the first read.
+                # Once a field was file-owned, deleting it must clear stale startup values.
+                for name in _LIVE_BLOCKS:
+                    if name in live:
+                        self._observed.add(name)
+                        current[name] = live[name]
+                    elif name in self._observed:
+                        current.pop(name, None)
+                for name, fields in _LIVE_FIELDS.items():
+                    block = dict(_mapping(self.config.get(name)))
+                    for key in fields:
+                        if key in _mapping(live.get(name)):
+                            self._observed.add((name, key))
+                            block[key] = live[name][key]
+                        elif (name, key) in self._observed:
+                            block.pop(key, None)
+                    if block or name in self.config:
+                        current[name] = block
+                self._current = current
                 self._stamps = stamps
-            except (OSError, ValueError, UnicodeError) as error:
+            except (OSError, ValueError, UnicodeError, RecursionError) as error:
+                # A broken file must never leave a previously approved route active.
+                self._stamps = None
+                self._current = {**self._current, "decisionModel": {"provider": "off"}}
                 LOG.debug("Experience selection reload failed (%s)", type(error).__name__)
             return self._current
+
+    def decision_settings(self):
+        """Check profile writes again before sending any content, including revocations."""
+        return self._read(fresh=True)
+
+    def knowledge_settings(self):
+        """Read live token limits without refreshing unrelated task model settings."""
+        return _mapping(self._read().get("schicht15"))
 
     def level(self):
         """Return the effective level for the owning agent."""

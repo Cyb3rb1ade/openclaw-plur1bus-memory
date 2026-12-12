@@ -133,10 +133,52 @@ def _table_version(table: Any, rows: list[dict[str, Any]]) -> str:
     return str(value) if value is not None else f"manifest:{_digest(rows)}"
 
 
-def _source_snapshot(source: Path, connect: Callable[[str], Any] | None) -> tuple[list[dict[str, Any]], str, str]:
-    table = _connect(source, connect).open_table("memories")
+def _metadata_snapshot(database: Any) -> Any:
+    """Read the optional private table without treating read errors as absence."""
+    if hasattr(database, "__contains__"):
+        if "metadata" not in database:
+            return None
+        table = database.open_table("metadata")
+    else:
+        # Mapping-backed adapters signal an absent table with KeyError.
+        try:
+            table = database.open_table("metadata")
+        except KeyError:
+            return None
+    return table.to_arrow()
+
+
+def _snapshot_with_metadata(source: Path, connect: Callable[[str], Any] | None) -> tuple[list[dict[str, Any]], str, str, Any]:
+    database = _connect(source, connect)
+    table = database.open_table("memories")
     rows = [dict(row) for row in table.to_arrow().to_pylist()]
-    return rows, _table_version(table, rows), _digest(rows)
+    metadata = _metadata_snapshot(database)
+    fingerprint = _digest(rows)
+    if metadata is not None:
+        # Preserve existing pins for stores without a separate metadata table.
+        fingerprint = _digest({
+            "memories": fingerprint,
+            "metadataSchema": hashlib.sha256(metadata.schema.serialize().to_pybytes()).hexdigest(),
+            "metadata": metadata.to_pylist(),
+        })
+    return rows, _table_version(table, rows), fingerprint, metadata
+
+
+def _source_snapshot(source: Path, connect: Callable[[str], Any] | None) -> tuple[list[dict[str, Any]], str, str]:
+    rows, version, fingerprint, _ = _snapshot_with_metadata(source, connect)
+    return rows, version, fingerprint
+
+
+def _check_metadata(database: Any, expected: Any, *, initialize: bool = False) -> None:
+    """Copy the pinned Arrow table once and reject missing, extra or altered data."""
+    actual = _metadata_snapshot(database)
+    if initialize and expected is not None and actual is None:
+        database.create_table("metadata", data=expected)
+        actual = _metadata_snapshot(database)
+    if (actual is None) != (expected is None) or (
+        expected is not None and not expected.equals(actual, check_metadata=True)
+    ):
+        raise ValidationError("staged target metadata differs from pinned source")
 
 
 def _schema_preserving_data(cards: list[dict[str, Any]], table: Any, dimensions: int) -> Any:
@@ -243,6 +285,11 @@ def _make_plan(source: Path, agent_id: str, rows: list[dict[str, Any]], source_v
 
 
 def _validate_plan(plan: Mapping[str, Any], data_dir: Path, agent_id: str, config: Mapping[str, Any], connect: Callable[[str], Any] | None) -> tuple[Path, list[dict[str, Any]]]:
+    source, rows, _ = _validated_snapshot(plan, data_dir, agent_id, config, connect)
+    return source, rows
+
+
+def _validated_snapshot(plan: Mapping[str, Any], data_dir: Path, agent_id: str, config: Mapping[str, Any], connect: Callable[[str], Any] | None) -> tuple[Path, list[dict[str, Any]], Any]:
     if not isinstance(plan, Mapping) or int(plan.get("planVersion", 0)) != _PLAN_VERSION or str(plan.get("agentId") or "") != agent_id:
         raise ValidationError("staged re-embedding plan does not match this agent")
     source = _exact_source_route(data_dir, agent_id, config)
@@ -256,13 +303,13 @@ def _validate_plan(plan: Mapping[str, Any], data_dir: Path, agent_id: str, confi
         raise ValidationError("staged re-embedding active source changed")
     if str(source) != str(plan.get("sourceRoute") or ""):
         raise ValidationError("staged re-embedding source route changed")
-    rows, version, fingerprint = _source_snapshot(source, connect)
+    rows, version, fingerprint, metadata = _snapshot_with_metadata(source, connect)
     if version != str(plan.get("sourceVersion") or "") or fingerprint != str(plan.get("sourceFingerprint") or ""):
         raise ValidationError("source table changed; create a new staged plan")
     expected = _make_plan(source, agent_id, rows, version, fingerprint, config)
     if dict(plan) != expected:
         raise ValidationError("staged re-embedding plan does not match verified source and target")
-    return source, rows
+    return source, rows, metadata
 
 
 def _finite_vector(vector: Any, dimensions: int) -> list[float]:
@@ -289,14 +336,14 @@ def _target_row_count(target: Path, connect: Callable[[str], Any] | None) -> int
 
 def _apply_staged_reembed_unlocked(
     plan: Mapping[str, Any], data_dir: Path, agent_id: str, config: Mapping[str, Any], *, batch_size: int = 100,
-    connect: Callable[[str], Any] | None = None, backend_factory: Callable[[dict[str, Any], Path], Any] = EmbeddingBackend,
+    connect: Callable[[str], Any] | None = None, backend_factory: Callable[[dict[str, Any], Path], Any] | None = None,
 ) -> dict[str, Any]:
     """Write at most one resumable batch to the separate staged target table."""
     agent_id = safe_agent_id(agent_id)
     if batch_size < 1 or batch_size > 1000:
         raise ValidationError("batch_size must be between 1 and 1000")
     data_dir = Path(data_dir).expanduser().absolute()
-    source, rows = _validate_plan(plan, data_dir, agent_id, config, connect)
+    source, rows, metadata = _validated_snapshot(plan, data_dir, agent_id, config, connect)
     target = _target_dir(source, agent_id, str(plan["planId"]))
     checkpoint_file = _checkpoint_path(target)
     existing_table_rows: int | None = None
@@ -321,12 +368,16 @@ def _apply_staged_reembed_unlocked(
     if cursor < 0 or cursor > len(rows):
         raise ValidationError("staged re-embedding checkpoint cursor is invalid")
     if cursor == len(rows) and checkpoint.get("completed"):
+        _check_metadata(_connect(target, connect), metadata)
         return {"completion": "staged", "active": False, "targetRoute": str(target), "cursor": cursor, "cards": len(rows)}
     if cursor and existing_table_rows != cursor:
         raise ValidationError("staged target/checkpoint mismatch; refusing duplicate batch")
     if cursor == 0 and existing_table_rows not in {None, 0}:
         raise ValidationError("staged target/checkpoint mismatch; refusing duplicate batch")
-    backend = backend_factory(dict(config["embedding"]), data_dir.parent)
+    if backend_factory is None:
+        backend = EmbeddingBackend(dict(config["embedding"]), data_dir.parent, credential_home=config.get("hermesHome"))
+    else:
+        backend = backend_factory(dict(config["embedding"]), data_dir.parent)
     batch = rows[cursor:cursor + batch_size]
     cards: list[dict[str, Any]] = []
     dimensions = int(plan["targetEmbedding"]["dimensions"])
@@ -348,6 +399,7 @@ def _apply_staged_reembed_unlocked(
     # Revalidate the exact pinned snapshot before the first target mutation.
     _validate_plan(plan, data_dir, agent_id, config, connect)
     database = _connect(target, connect)
+    _check_metadata(database, metadata, initialize=cursor == 0 and existing_table_rows is None)
     if cursor == 0 and existing_table_rows is None:
         source_table = _connect(source, connect).open_table("memories")
         database.create_table("memories", data=_schema_preserving_data(cards, source_table, dimensions))
@@ -361,7 +413,7 @@ def _apply_staged_reembed_unlocked(
 
 def apply_staged_reembed(
     plan: Mapping[str, Any], data_dir: Path, agent_id: str, config: Mapping[str, Any], *, batch_size: int = 100,
-    connect: Callable[[str], Any] | None = None, backend_factory: Callable[[dict[str, Any], Path], Any] = EmbeddingBackend,
+    connect: Callable[[str], Any] | None = None, backend_factory: Callable[[dict[str, Any], Path], Any] | None = None,
 ) -> dict[str, Any]:
     """Serialize one safe staged apply for the verified, deterministic plan."""
     safe_agent = safe_agent_id(agent_id)
@@ -387,7 +439,7 @@ def validate_staged_reembed(
     if str(plan.get("agentId") or "") != agent_id:
         raise ValidationError("staged re-embedding plan does not match this agent")
     # Never call a target valid while its source pin cannot be verified live.
-    source, _ = _validate_plan(plan, Path(data_dir).expanduser().absolute(), agent_id, config, connect)
+    source, _, metadata = _validated_snapshot(plan, Path(data_dir).expanduser().absolute(), agent_id, config, connect)
     plan_id = str(plan.get("planId") or "")
     target = Path(str(plan.get("targetRoute") or "")).expanduser().absolute()
     if target != _target_dir(source, agent_id, plan_id) or target.is_symlink() or not target.is_dir():
@@ -395,7 +447,9 @@ def validate_staged_reembed(
     checkpoint = _read_checkpoint(_checkpoint_path(target))
     if checkpoint.get("plan") != dict(plan) or not checkpoint.get("completed"):
         raise ValidationError("staged re-embedding is incomplete or belongs to another plan")
-    target_table = _connect(target, connect).open_table("memories").to_arrow()
+    database = _connect(target, connect)
+    _check_metadata(database, metadata)
+    target_table = database.open_table("memories").to_arrow()
     rows = [dict(row) for row in target_table.to_pylist()]
     dimensions = int((plan.get("targetEmbedding") or {}).get("dimensions", 0))
     if len(rows) != int(plan.get("sourceCards", -1)):

@@ -1,6 +1,6 @@
 """Installable Hermes memory-provider plugin for PLUR1BUS."""
 
-__version__ = "7.26.0"
+__version__ = "7.27.2"
 
 if __name__ == "plur1bus_hermes":
     from .provider import Plur1busMemoryProvider
@@ -22,9 +22,10 @@ def register(ctx) -> None:
     """Register the provider through Hermes' memory-plugin collector."""
     ctx.register_memory_provider(Plur1busMemoryProvider())
     if callable(getattr(ctx, "register_rpc", None)):
-        from plur1bus_hermes.settings_admin import settings_rpc
+        from plur1bus_hermes.settings_admin import media_rpc, settings_rpc
         from plur1bus_hermes.retrieval_operations import local_retrieval_rpc
         ctx.register_rpc("settings", settings_rpc)
+        ctx.register_rpc("media.local", media_rpc)
         ctx.register_rpc("retrieval.local", local_retrieval_rpc)
 
 

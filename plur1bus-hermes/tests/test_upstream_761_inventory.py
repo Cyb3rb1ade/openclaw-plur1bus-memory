@@ -10,22 +10,19 @@ ROOT = Path(__file__).resolve().parents[2]
 BASE = "bcb80ccef6ce5ab9e4604cfe923901885cc59d9e"
 TARGET = "039329d0c74525448190b0bd2ec3ef3551ed168f"
 HERMES_BASE = "34dfd2102a079ec818818aca39dba81134b69d2a"
-# The 7.20.2 Hermes.2 Torch fix intentionally updates this native path.
-# Keep the reviewed revision pinned so later drift still fails the inventory.
-HERMES_REVIEWED_UPDATES = {
-    "plur1bus-hermes/src/plur1bus_hermes/cognition.py": "c8366c240a892862c1cb22036f0efc63ad105b57",
-}
-# Exact 7.21.8 native ports for temperament, recall, confidentiality and
-# preserving the recorded embedding-input mode on re-embedding.
+# Native 7.27.2 additions keep exact Git blob comparisons for post-port changes.
 HERMES_REVIEWED_BLOBS = {
-    "plur1bus-hermes/src/plur1bus_hermes/knowledge.py": "85353d2972f174045b6d596bbb98a044d649ad0a",
+    "plur1bus-hermes/src/plur1bus_hermes/llm_cache.py": "52b15d53cdae9dc1b703deeac8f70abf02fe4226",
+    "plur1bus-hermes/src/plur1bus_hermes/snapshot.py": "2d5b9a66f5428095a7ac93e7a8a52d10cbf9e37d",
+    "plur1bus-hermes/src/plur1bus_hermes/cognition.py": "e23d07645869b5470dc89ad35532d4a7e3f9c582",
+    "plur1bus-hermes/src/plur1bus_hermes/knowledge.py": "fdef665c8494571cca2193aa1b25c12372fa193f",
     "plur1bus-hermes/src/plur1bus_hermes/mood.py": "16dc1acabca8dbb2e8c6221f2ca75fb58f909723",
     "plur1bus-hermes/src/plur1bus_hermes/query_refinement.py": "7fab5136af1e8b8de77b4e9cbd8cd5a1e1cd9ea2",
     "plur1bus-hermes/src/plur1bus_hermes/reembed.py": "afd7bf67ca56d0bc0d805863f9f2b3736ed6384c",
     # Hermes.1 certified recall identities and safe retrieval setup.
-    "plur1bus-hermes/src/plur1bus_hermes/generation.py": "1e3ef5b532f57eeddc1961a5cb85f10ab601458e",
+    "plur1bus-hermes/src/plur1bus_hermes/generation.py": "11cbc6ce344084b89ab1a9978d986889591dd1de",
     "plur1bus-hermes/src/plur1bus_hermes/namespaces.py": "5441b42c08d9fe12e2beeac38f410121b0dab16f",
-    "plur1bus-hermes/src/plur1bus_hermes/reembed_staged.py": "4653e1b5b0b640b59d4b253867e0854c6713a4a1",
+    "plur1bus-hermes/src/plur1bus_hermes/reembed_staged.py": "9920ace225a6017aee8e8672c9c6faf27df5a499",
     "plur1bus-hermes/src/plur1bus_hermes/setup_retrieval.py": "acee2b715ba777e817e1b46627b74d9578f385db",
     "plur1bus-hermes/src/plur1bus_hermes/shared_pools.py": "54db4ab7dc0ba8239d90d8e39287691245afb950",
 }
@@ -116,6 +113,6 @@ class Upstream761InventoryTests(unittest.TestCase):
                 # changing source; binary files remain byte-exact.
                 expected = HERMES_REVIEWED_BLOBS.get(path)
                 if expected is None:
-                    baseline = HERMES_REVIEWED_UPDATES.get(path, HERMES_BASE)
+                    baseline = HERMES_BASE
                     expected = git("rev-parse", baseline + ":" + path).strip()
                 self.assertEqual(git("hash-object", "--path=" + path, path).strip(), expected)

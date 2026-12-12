@@ -29,10 +29,13 @@ def _owned(job, view, actor):
 def retrieval_options(view, actor) -> dict[str, Any]:
     """Return editable, secret-free settings for the authenticated current profile."""
     from sys import platform
-    from .retrieval_admin import public_config, gemma_default_target, EMBEDDING_PROVIDERS, RERANKER_PROVIDERS
+    from .retrieval_admin import (public_config, gemma_default_target, shared_litert_target,
+                                  EMBEDDING_PROVIDERS, RERANKER_PROVIDERS)
+    litert = shared_litert_target(view)
     return {"embedding": public_config(view.config.get("embedding", {})),
             "reranker": public_config(view.config.get("reranker", {})),
-            "embeddingProviders": EMBEDDING_PROVIDERS, "rerankerProviders": RERANKER_PROVIDERS,
+            "embeddingProviders": [provider for provider in EMBEDDING_PROVIDERS if provider != "litert-lm" or litert],
+            "rerankerProviders": RERANKER_PROVIDERS, "sharedLitert": litert,
             "embeddingGemma2": {dtype: gemma_default_target(view, dtype) for dtype in ("q8", "q4", "fp32")},
             "engineIpcWindows": platform == "win32",
             "readOnly": actor == "hosted:read-only"}
@@ -69,6 +72,7 @@ def retrieval_preview(view, actor, *, kind, target, job_id="") -> dict[str, Any]
         return {"nonce": nonce, "kind": kind, "profile": view.profile, "agentId": view.agent_id,
                 "target": target, "cards": plan["sourceCards"] if plan else (0 if kind == "embedding" else None),
                 "planId": plan["planId"] if plan else None,
+                "vectorBytes": plan["sourceCards"] * target["dimensions"] * 4 if plan else None,
                 "requiresStoppedRuntimes": kind != "embedding-prepare",
                 "externalData": target.get("provider") in {"openai-compatible", "omlx", "cohere"}}
     except RetrievalError:
@@ -159,7 +163,7 @@ def retrieval_job(view, actor, identifier) -> dict[str, Any]:
 
 def local_retrieval_rpc(params, *, session_id=None):
     """Use Hermes session control for server-pinned, local EmbeddingGemma models only."""
-    from .retrieval_admin import gemma_default_target
+    from .retrieval_admin import gemma_default_target, shared_litert_target
     from .settings_admin import rpc_profile_view
 
     fields = set(params) - {"profile"}
@@ -196,10 +200,16 @@ def local_retrieval_rpc(params, *, session_id=None):
             raise ValueError("Invalid PLUR1BUS retrieval review.")
         return retrieval_commit(view, actor, nonce=nonce, confirmation=confirmation)
     variant, kind, dimensions = params["modelVariant"], params["kind"], params["dimensions"]
-    if (not isinstance(variant, str) or variant not in ("q8", "q4", "fp32")
+    if (not isinstance(variant, str) or variant not in ("q8", "q4", "fp32", "litert-lm")
             or kind not in ("embedding", "embedding-prepare") or type(dimensions) is not int
             or dimensions not in (128, 256, 512, 768)):
         raise ValueError("Only pinned local EmbeddingGemma 2 variants are available on this route.")
-    target = {**gemma_default_target(view, variant), "dimensions": dimensions}
+    if variant == "litert-lm":
+        target = shared_litert_target(view)
+        if kind != "embedding" or target is None:
+            raise ValueError("The shared LiteRT-LM service must be set up locally first.")
+    else:
+        target = gemma_default_target(view, variant)
+    target = {**target, "dimensions": dimensions}
     # Native operators can select any supported width while keeping the model path pinned.
     return retrieval_preview(view, actor, kind=kind, target=target)

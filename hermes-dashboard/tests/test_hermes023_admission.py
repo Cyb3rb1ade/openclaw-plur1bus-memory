@@ -40,7 +40,7 @@ def test_status_and_retrieval_use_profile_credentials_with_a_separate_store(tmp_
         assert status["embedding"]["credentials"] == "default_environment_configured"
         assert status["reranker"]["credentials"] == "environment_configured"
         assert "beta-embed" not in repr(status) and "beta-rerank" not in repr(status)
-        with patch("urllib.request.urlopen", side_effect=[
+        with patch("plur1bus_hermes.runtime._open_retrieval", side_effect=[
             BytesIO(b'{"data":[{"embedding":[0.2,0.1]}]}'),
             BytesIO(b'{"results":[{"index":0,"relevance_score":0.7}]}'),
         ]) as call:
@@ -271,3 +271,20 @@ def test_native_provider_schema_saves_a_profile_scoped_jev_key(tmp_path, monkeyp
             if host is not None:
                 host.shutdown()
         set_multiplex_active(was_multiplexed)
+
+
+def test_media_api_requires_owner_and_exact_action(tmp_path):
+    api, app, view = _fixture(tmp_path)
+    body = {"verb": "status", "payload": {}}
+    with patch("hermes_constants.profile_name_for_home", return_value="beta"), patch.object(
+        api, "_active_runtime_view", return_value=view
+    ), patch.object(api, "_actor", return_value="operator"), TestClient(app) as client:
+        route = "/media?expectedProfile=beta"
+        assert client.post(route, json=body).status_code == 403
+        headers = {"X-Plur1bus-Confirm": "media-status", "Origin": "http://testserver"}
+        assert client.post(route, headers=headers, json=body).json()["enabled"] is False
+        assert client.post(route, headers=headers, json={**body, "verb": "purge"}).status_code == 403
+        assert client.post("/media?expectedProfile=alpha", headers=headers, json=body).status_code == 409
+        assert client.post("/desktop/media", headers=headers, json=body).status_code == 403
+        assert client.post("/desktop/media", json={**body, "profile": "alpha"}).status_code == 422
+        assert not view.data_dir.exists()

@@ -40,6 +40,34 @@ def _hash(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def normalize_stop_reason(value: object) -> str | None:
+    """Canonicalize provider finish markers before evaluating or persisting results."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    key = value.strip().lower()
+    if key in {"length", "max_tokens", "max_output_tokens"}:
+        return "length"
+    if key in {"stop", "end_turn", "stop_sequence"}:
+        return "stop"
+    if key in {"tooluse", "tool_use", "tool_calls"}:
+        return "tool"
+    return key
+
+
+def _accepted(request: dict, text: str, usage: dict) -> bool:
+    """Check current policy both on admission and on replay of older rows."""
+    if not isinstance(usage, dict) or normalize_stop_reason(usage.get("stopReason")) == "length":
+        return False
+    validate = request.get("validateResult")
+    if validate is None:
+        return True
+    try:
+        return validate(text, usage) is True
+    except Exception as error:
+        logging.getLogger(__name__).warning("LLM cache validation bypassed: %s", type(error).__name__)
+        return False
+
+
 class LlmResultCache:
     """Cache deterministic internal LLM results without persisting prompts or secrets."""
 
@@ -186,7 +214,8 @@ class LlmResultCache:
         now = self._now_ms()
         with self._lock:
             cached = self._memory.get(cache_key)
-            if cached and cached[0] > now:
+            if (cached and cached[0] > now
+                    and _accepted(request, cached[1]["text"], cached[1]["usage"])):
                 self._memory.move_to_end(cache_key)
                 self.metrics["hits"] += 1
                 self.metrics["avoidedTokens"] += int(
@@ -207,6 +236,9 @@ class LlmResultCache:
                         "usage": json.loads(row[1]),
                         "cached": True,
                     }
+                    if not _accepted(request, result["text"], result["usage"]):
+                        self.metrics["misses"] += 1
+                        return None
                     self._connection.execute("UPDATE results SET accessed_at=? WHERE cache_key=?", (now, cache_key))
                     self._connection.commit()
                     self._remember(cache_key, int(row[2]), result)
@@ -231,6 +263,8 @@ class LlmResultCache:
         cache_key = self.make_key(request)
         response_text = str(text or "")
         if cache_key is None or not self.max_entries or self._closed or not response_text.strip():
+            return False
+        if not _accepted(request, response_text, usage or {}):
             return False
         if request.get("jsonMode"):
             try:

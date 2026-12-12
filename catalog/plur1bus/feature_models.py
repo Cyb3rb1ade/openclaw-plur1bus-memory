@@ -23,6 +23,7 @@ FEATURE_PATHS = {
     "criticalPush": ("criticalPush",),
 }
 PURPOSE_FEATURE = {
+    "knowledge-update": "schicht15",
     "merge-decision": "merging", "query-refinement": "recall-query-summary",
     "memory-encoding": "emotion-encoding", "emotion-classification": "emotionT3",
     "skill-workshop-mining": "skillMiner", "skill-workshop-benefit-backfill": "skillMiner",

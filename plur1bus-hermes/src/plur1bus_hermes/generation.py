@@ -203,7 +203,8 @@ def _manifest_valid(manifest: Any, data_dir: Path, agent_id: str, depth: int = 0
         raise ValidationError("generation manifest embedding is invalid") from error
     if dimensions <= 0 or not isinstance(selected.get("model"), str) or not selected["model"]:
         raise ValidationError("generation manifest embedding is invalid")
-    if not isinstance(manifest.get("embeddingFingerprint"), str) or not manifest["embeddingFingerprint"]:
+    from .reembed_staged import _embedding_fingerprint
+    if manifest.get("embeddingFingerprint") != _embedding_fingerprint({"embedding": selected})["fingerprint"]:
         raise ValidationError("generation manifest embedding is invalid")
     if manifest.get("selectedEmbeddingFingerprint") != _digest(selected) or _without_secrets(selected) != selected:
         raise ValidationError("generation manifest selected embedding is invalid")
@@ -226,8 +227,12 @@ def _journal_valid(value: Any, data_dir: Path, agent_id: str, *, require_verifie
     if not isinstance(plan, dict) or not isinstance(manifest, dict):
         raise ValidationError("generation journal is invalid")
     checked = _manifest_valid(manifest, data_dir, agent_id, namespace=namespace)
-    if str(plan.get("planId") or "") != checked["planId"] or str(plan.get("agentId") or "") != agent_id:
-        raise ValidationError("generation journal does not match manifest")
+    from .reembed_staged import _embedding_fingerprint
+    if (plan.get("planId") != checked["planId"] or plan.get("agentId") != agent_id
+            or plan.get("sourceFingerprint") != checked["sourcePin"]
+            or plan.get("sourceRoute") != checked["sourceRoute"] or plan.get("targetRoute") != checked["targetRoute"]
+            or plan.get("targetEmbedding") != _embedding_fingerprint({"embedding": checked["selectedEmbedding"]})):
+        raise ValidationError("generation journal does not match expected manifest")
     return value
 
 
@@ -308,14 +313,8 @@ def _manifest(plan: Mapping[str, Any], source: Path, target: Path, agent_id: str
     if _without_secrets(selected) != selected:
         raise ValidationError("generation activation requires credential environment references")
     target_embedding = plan.get("targetEmbedding")
-    if not isinstance(target_embedding, Mapping):
-        raise ValidationError("staged generation embedding fingerprint is invalid")
-    try:
-        dimensions = int(selected.get("dimensions", 0))
-    except (TypeError, ValueError) as error:
-        raise ValidationError("target generation embedding is invalid") from error
-    if (not str(target_embedding.get("fingerprint") or "") or dimensions != int(target_embedding.get("dimensions", 0))
-            or str(selected.get("model") or "") != str(target_embedding.get("model") or "")):
+    from .reembed_staged import _embedding_fingerprint
+    if target_embedding != _embedding_fingerprint(target_config):
         raise ValidationError("staged generation embedding does not match plan")
     value = {"version": 1, "agentId": agent_id, "planId": str(plan["planId"]),
              "sourceRoute": str(source), "targetRoute": str(target), "sourcePin": str(plan["sourceFingerprint"]),

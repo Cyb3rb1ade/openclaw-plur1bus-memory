@@ -27,7 +27,9 @@ from .cognitive_prompt import fresh_dream_echo, style_directive
 from .code_index import query_code_index, rebuild_code_index
 from .feature_profiles import parity_feature_enabled
 from .experience import ExperienceGate
+from .decision import DecisionClient
 from .critical import CRITICAL_TYPES, NON_CRITICAL_TYPE, classify_critical, find_covered_chunk_ids, is_confirmed, is_dream_card
+from .critical import push_count, push_options
 from .critical_review import (
     assign_short_refs,
     decode_critical_cursor,
@@ -44,7 +46,11 @@ from .neo_retention import JOURNALS, NeoRetention
 from .epistemic import is_recallable_epistemic
 from .generation import effective_generation_config
 from .graph_edges import EdgeJournalIndex, edge_key, entity_strength, graph_topics
-from .knowledge import content_fingerprint, is_eligible, is_invalidated, write_confirmed_knowledge
+from .knowledge import (
+    content_fingerprint, is_eligible, is_invalidated, knowledge_path, managed_digest,
+    prepare_knowledge_edit, write_confirmed_knowledge,
+)
+from .knowledge_budget import resolve_knowledge_budget
 from .obsidian_maintenance import generate_obsidian_control_room
 from .persona_voice import evolve as evolve_persona_voice_file
 from .persona_voice import load_directive as load_persona_directive
@@ -63,7 +69,7 @@ from .proactive import ProactiveEngine
 from .speakers import SpeakerMappingStore
 from .shared_pools import SharedPoolStore, SharedPrincipal
 from .validation import safe_agent_id, safe_memory_id
-from .valid_time import is_entry_live
+from .valid_time import is_entry_live, normalize_timestamp
 from .turn_identity import (
     canonical_capture_id,
     canonical_captured_at,
@@ -202,6 +208,7 @@ class Plur1busDomain:
         self._mood = MoodEngine(self.workspace_dir, preset=preset)
         self._llm_backend = None
         self.experience = ExperienceGate(self.config, self.agent_id)
+        self.decision = DecisionClient(self.config, experience=self.experience)
         self._lock = threading.RLock()
         # Reactivation is deliberately per session.  A process-wide timestamp
         # leaks one conversation's cadence into another and cannot model a
@@ -664,6 +671,7 @@ class Plur1busDomain:
         """Retain human scoring while taking content and type from the source."""
         return {
             **dict(metadata),
+            **({"sensitivity": "confidential"} if source.get("sensitivity") == "confidential" else {}),
             "text": str(source.get("content") or "").strip(),
             "content": str(source.get("content") or "").strip(),
             "type": str(source.get("type") or ""),
@@ -1162,19 +1170,121 @@ class Plur1busDomain:
             critical_group_context=critical_group_context,
         )
 
+    def _critical_settings(self):
+        options = push_options(self.config)
+        options["enabled"] = self.experience.enabled("criticalPush", options["enabled"], promote=False)
+        return options
+
+    def _critical_batch(self, selector, options):
+        folder = self._scope_state_dir(selector)
+        known = {row.get("id") for row in self._read_jsonl(folder / "critical-classification.jsonl")
+                 if _row_matches_scope(row, selector)}
+        entries = [item for item in self._read_jsonl(folder / "critical-push.jsonl")
+                   if _row_matches_scope(item, selector)]
+        known.update(entry.get("id") for entry in entries)
+        stamp = _utcnow()
+        return {"known": known, "stamp": stamp, "options": options,
+                "used": push_count(entries, stamp, options["timezone"])}
+
+    @serialized_memory_write
+    def classify_recent_criticals(self, table, *, acl_bindings=None, scope_key=None):
+        """Repair missing classifications in the active writer only, newest first."""
+        options = self._critical_settings()
+        selector = self._scope_selector(acl_bindings=acl_bindings, scope_key=scope_key)
+        if not options["enabled"] or selector.binding is None:
+            return {"skipped": True, "reason": "disabled-or-unbound"}
+        batch = self._critical_batch(selector, options)
+        now = _now_ms()
+        since = now - options["lookbackHours"] * 3600000
+        # Native rows carry UTC ISO timestamps. Allow the preceding calendar day
+        # in SQL for older rows with offsets, then enforce the precise instant.
+        lower = datetime.fromtimestamp((since - 86400000) / 1000, timezone.utc).date().isoformat()
+        where = scope_where_clause(selector.binding, include_legacy_private=False)
+        try:
+            columns = [name for name in table.schema.names if name != "vector"]
+            query = table.search().where(f"{where} AND status = 'active' AND createdAt >= '{lower}'")
+            raw = query.select(columns).limit(5000).to_list()
+        except Exception as error:
+            logging.getLogger(__name__).warning("Critical repair scan failed (%s)", type(error).__name__)
+            return {"complete": False, "reason": "scan-failed"}
+        context = []
+        for item in raw:
+            if (not self._critical_acl_matches(item, selector) or item.get("status") != "active"
+                    or is_dream_card(item) or item.get("type") == "dream"
+                    or not is_entry_live(item, now) or not is_recallable_epistemic(item)
+                    or not since <= normalize_timestamp(item.get("createdAt")) <= now):
+                continue
+            try:
+                safe_memory_id(item.get("id"))
+            except ValueError:
+                continue
+            context.append(item)
+        pending = [item for item in context if item["id"] not in batch["known"]
+                   and not is_confirmed(item.get("confirmed"))
+                   and item.get("type") in (None, "", "observation", "fact")]
+        pending.sort(key=lambda item: normalize_timestamp(item["createdAt"]), reverse=True)
+        pending = pending[:500]
+        processed = skipped = covered = 0
+        for start in range(0, len(pending), 50):
+            chunk = pending[start:start + 50]
+            found = self._metadata_rows_by_ids(selector, [item["id"] for item in chunk])
+            if not found["complete"] and found["rows"]:
+                return {"complete": False, "reason": "ambiguous-metadata", "processed": processed}
+            metadata = {row["id"]: self._metadata_json(row) for row in found["rows"]}
+            for item in chunk:
+                details = metadata.get(item["id"], item)
+                if (item["id"] in batch["known"] or is_dream_card(details) or is_confirmed(details.get("confirmed"))
+                        or details.get("status", "active") != "active" or not is_entry_live(details, now)
+                        or not is_recallable_epistemic(details)
+                        or ("text" in details and details["text"] != item.get("content"))):
+                    continue
+                if item.get("chunkGroupId") and item.get("sourceTurnId"):
+                    same_turn = [row for row in context if row.get("sourceTurnId") == item["sourceTurnId"]
+                                 and row.get("sourceRole") == item.get("sourceRole")]
+                    if item["id"] in find_covered_chunk_ids(same_turn):
+                        self._classify_materialized_memory(
+                            item, details, selector, critical_group_context=same_turn, batch=batch)
+                        covered += 1
+                        continue
+                if processed >= options["maxCardsPerRun"]:
+                    skipped += 1
+                    continue
+                self._classify_materialized_memory(item, details, selector, batch=batch)
+                processed += 1
+        return {"processed": processed, "skippedCap": skipped, "skippedChunks": covered}
+
+    def limit_critical_notifications(self, items, *, acl_bindings=None, scope_key=None):
+        """Cap proactive delivery only. Never truncate the human review queue."""
+        options = self._critical_settings()
+        selector = self._scope_selector(acl_bindings=acl_bindings, scope_key=scope_key)
+        if not options["enabled"] or not options["maxPerDay"] or selector.binding is None:
+            return []
+        ledger = [entry for entry in self._read_jsonl(self._scope_state_dir(selector) / "critical-push.jsonl")
+                  if _row_matches_scope(entry, selector)]
+        available = options["maxPerDay"] - push_count(ledger, _utcnow(), options["timezone"], delivered=True)
+        excluded = {entry.get("id") for entry in ledger if entry.get("notifiedAt")
+                    or entry.get("status") in ("budget_suppressed", "accepted", "rejected")}
+        pending = [item for item in items if item.get("id") not in excluded
+                   and self._critical_acl_matches(item, selector)]
+        pending.sort(key=lambda row: normalize_timestamp(row.get("createdAt")), reverse=True)
+        return pending[:max(0, available)]
+
+    @serialized_memory_write
     def _classify_materialized_memory(self, record: dict[str, Any], metadata: dict[str, Any],
                                      selector: _ScopeSelector, *,
-                                     critical_group_context: list[dict[str, Any]] | None = None) -> None:
+                                     critical_group_context: list[dict[str, Any]] | None = None,
+                                     batch=None) -> None:
         """Classify an inserted memory at most once, including explicit repair."""
-        if is_dream_card(record) or is_dream_card(metadata) or not self.experience.enabled("criticalPush"):
+        options = batch["options"] if batch is not None else self._critical_settings()
+        if is_dream_card(record) or is_dream_card(metadata) or not options["enabled"]:
             return
         state_dir = self._scope_state_dir(selector)
         source_role = str(record.get("sourceRole") or "")
-        classifications = self._read_jsonl(
-            state_dir / "critical-classification.jsonl"
-        )
-        if any(str(item.get("id") or "") == str(record["id"]) for item in classifications):
+        if batch is None:
+            batch = self._critical_batch(selector, options)
+        if record["id"] in batch["known"]:
             return
+        batch["known"].add(record["id"])
         # A delayed writer must not create a review proposal for a record that
         # is no longer recall-eligible.
         if str(record.get("status") or "active") != "active":
@@ -1224,29 +1334,20 @@ class Plur1busDomain:
                     "classifiedAt": _utcnow(),
                 })
                 return
-        today = _utcnow()[:10]
-        max_per_day = max(
-            0,
-            int((self.config.get("criticalPush") or {}).get("maxPerDay", 3)),
-        )
-        pushed_today = sum(
-            str(item.get("createdAt") or "").startswith(today)
-            and item.get("status") == "pending_review"
-            for item in self._read_jsonl(state_dir / "critical-push.jsonl")
-        )
         classification = {
             "id": record["id"],
             "agentId": self.agent_id,
             "scopeKey": selector.scope_key,
             "aclBindings": selector.acl_bindings,
             **critical,
-            "classifiedAt": _utcnow(),
+            "classifiedAt": batch["stamp"],
         }
         self._append_jsonl(
             state_dir / "critical-classification.jsonl",
             classification,
         )
-        if critical["eligible"] and pushed_today < max_per_day:
+        if critical["eligible"] and batch["used"] < options["maxPerDay"]:
+            batch["used"] += 1
             self._append_jsonl(state_dir / "critical-push.jsonl", {
                 "id": record["id"],
                 "agentId": self.agent_id,
@@ -1257,7 +1358,7 @@ class Plur1busDomain:
                 "sourceRole": source_role,
                 "contentSuppressed": critical["suppressContent"],
                 "status": "pending_review",
-                "createdAt": _utcnow(),
+                "createdAt": batch["stamp"],
             })
         elif critical["eligible"]:
             self._append_jsonl(state_dir / "critical-push.jsonl", {
@@ -1269,7 +1370,7 @@ class Plur1busDomain:
                 "reason": critical["reason"],
                 "sourceRole": source_role,
                 "status": "budget_suppressed",
-                "createdAt": _utcnow(),
+                "createdAt": batch["stamp"],
             })
 
     @serialized_memory_write
@@ -1292,7 +1393,7 @@ class Plur1busDomain:
         selector = self._scope_selector(acl_bindings=acl_bindings, scope_key=scope_key)
         config = self.config.get("schicht15")
         config = config if isinstance(config, Mapping) else {}
-        if not parity_feature_enabled(self.config, "schicht15"):
+        if not self.experience.enabled("schicht15", parity_feature_enabled(self.config, "schicht15"), promote=False):
             return {"proposed": [], "skipped": True, "reason": "disabled"}
         # KNOWLEDGE.md is a prompt-adjacent file.  Shared/workspace scopes must
         # never create one silently, even when the caller can read that scope.
@@ -1303,8 +1404,7 @@ class Plur1busDomain:
         except (TypeError, ValueError):
             minimum = 0.7
         minimum = max(0.0, min(1.0, minimum))
-        state_dir = self._scope_state_dir(selector)
-        ledger_path = state_dir / "knowledge-promotions.jsonl"
+        ledger_path = knowledge_path(self.data_dir, "state", self.agent_id, "knowledge-promotions.jsonl")
         ledger = self._read_jsonl(ledger_path)
         metadata_rows = self._metadata_rows_for_scope(selector)
         pending_ids: list[str] = []
@@ -1345,7 +1445,7 @@ class Plur1busDomain:
         known = {
             (str(item.get("memoryId") or ""), str(item.get("fingerprint") or ""))
             for item in latest.values()
-            if str(item.get("status") or "") in {"pending", "confirmed"}
+            if str(item.get("status") or "") in {"pending", "confirmed", "unverified"}
         }
         cognition = {
             str(item.get("id") or ""): item
@@ -1386,7 +1486,7 @@ class Plur1busDomain:
             text = str(source.get("content") or "").strip()
             category = str(source.get("type") or "")
             fingerprint = content_fingerprint(text, category, selector.scope_key)
-            if (memory_id, fingerprint) in known:
+            if len(text) > 2000 or (memory_id, fingerprint) in known:
                 continue
             proposal = {
                 "proposalId": str(uuid.uuid4()),
@@ -1406,7 +1506,6 @@ class Plur1busDomain:
             proposed.append(proposal)
         return {"proposed": proposed, "skipped": False, "scopeKey": selector.scope_key}
 
-    @serialized_memory_write
     def confirm_knowledge_promotion(
         self,
         proposal_id: str,
@@ -1424,13 +1523,57 @@ class Plur1busDomain:
         acl_bindings = aclBindings if aclBindings is not None else acl_bindings
         scope_key = scopeKey if scopeKey is not None else scope_key
         selector = self._scope_selector(acl_bindings=acl_bindings, scope_key=scope_key)
+        started = _utcnow()
+        with writer_lock(self.data_dir):
+            plan = self._knowledge_confirmation_plan(proposal_id, selector)
+            if "confirmed" in plan:
+                return plan
+            if not plan["model"]:
+                return self._commit_knowledge_confirmation(plan, started)
+            cap = resolve_knowledge_budget(self.experience.knowledge_settings(), self.agent_id)["cap"]
+
+        # A slow provider must not hold the shared writer lease. Recheck the
+        # exact proposal, scope, canonical sources and file revision at commit.
+        edit = prepare_knowledge_edit(
+            plan["path"], plan["entries"], previous_digest=plan["previousDigest"],
+            backend=self._llm_backend, cap=cap,
+        )
+        with writer_lock(self.data_dir):
+            current = self._knowledge_confirmation_plan(proposal_id, selector)
+            if "confirmed" in current:
+                return current
+            if current != plan:
+                return {"confirmed": False, "reason": "proposal-stale"}
+            if not edit["ok"]:
+                reason = edit["reason"]
+                if reason == "memories-not-in-result":
+                    proposal = plan["proposal"]
+                    failures = int(proposal.get("verifyFailures", 0)) + 1
+                    self._append_jsonl(plan["ledger"], {
+                        **proposal, "verifyFailures": failures,
+                        "status": "unverified" if failures >= 3 else "pending",
+                    })
+                return {"confirmed": False, "reason": reason}
+            return self._commit_knowledge_confirmation(plan, started, edit)
+
+    def _commit_knowledge_confirmation(self, plan: dict, started: str, edit: dict | None = None) -> dict:
+        """Write the private file before recording an accepted proposal."""
+        write_confirmed_knowledge(plan["path"], plan["entries"], edit=edit)
+        event = {**plan["proposal"], "status": "confirmed", "confirmedAt": started}
+        if edit is not None:
+            event["managedDigest"] = managed_digest(edit["body"], plan["entries"])
+        self._append_jsonl(plan["ledger"], event)
+        return {"confirmed": True, "proposalId": event["proposalId"], "memoryId": event["memoryId"]}
+
+    def _knowledge_confirmation_plan(self, proposal_id: str, selector: _ScopeSelector) -> dict:
+        """Build a scope-bound immutable comparison snapshot while holding the writer lease."""
         if selector.scope_type != "agent-private":
             return {"confirmed": False, "reason": "private-scope-required"}
         config = self.config.get("schicht15")
         config = config if isinstance(config, Mapping) else {}
-        if not parity_feature_enabled(self.config, "schicht15"):
+        if not self.experience.enabled("schicht15", parity_feature_enabled(self.config, "schicht15"), promote=False):
             return {"confirmed": False, "reason": "disabled"}
-        ledger_path = self._scope_state_dir(selector) / "knowledge-promotions.jsonl"
+        ledger_path = knowledge_path(self.data_dir, "state", self.agent_id, "knowledge-promotions.jsonl")
         ledger = self._read_jsonl(ledger_path)
         latest = self._latest_knowledge_events(ledger, selector)
         proposal = latest.get(proposal_id)
@@ -1478,26 +1621,47 @@ class Plur1busDomain:
             is_invalidated(metadata)
             or not is_eligible(candidate, cognition.get(memory_id, {}), minimum)
             or fingerprint != proposal.get("fingerprint")
+            or len(text) > 2000 or text != proposal.get("text")
         ):
             return {"confirmed": False, "reason": "proposal-stale"}
+        model = config.get("llmIntegration") is True
         confirmed = [item for item in latest.values() if item.get("status") == "confirmed"]
         entries_by_memory: dict[str, dict[str, str]] = {}
-        for item in [*confirmed, {"memoryId": memory_id, "text": text[:2000]}]:
-            confirmed_memory_id = str(item["memoryId"])
+        for item in [*confirmed, proposal]:
+            key = str(item["memoryId"])
             if is_confidential(str(item["text"])):
                 continue
-            # Re-insertion makes the newest explicit confirmation authoritative
-            # for one UUID while retaining the append-only confirmation ledger.
-            entries_by_memory.pop(confirmed_memory_id, None)
-            entries_by_memory[confirmed_memory_id] = {
-                "id": confirmed_memory_id,
-                "text": str(item["text"]),
-            }
+            entries_by_memory.pop(key, None)
+            entries_by_memory[key] = {"id": key, "text": " ".join(str(item["text"]).split())}
         entries = list(entries_by_memory.values())
-        write_confirmed_knowledge(self._scope_workspace_dir(selector) / "KNOWLEDGE.md", entries)
-        event = {**proposal, "status": "confirmed", "confirmedAt": _utcnow()}
-        self._append_jsonl(ledger_path, event)
-        return {"confirmed": True, "proposalId": proposal_id, "memoryId": memory_id}
+        if model and not self._approved_knowledge_history(selector, entries[:-1]):
+            return {"confirmed": False, "reason": "canonical-source-unavailable"}
+        return {
+            "path": knowledge_path(self.data_dir, "profiles", self.agent_id, "workspace", "KNOWLEDGE.md"),
+            "ledger": ledger_path, "proposal": proposal, "entries": entries, "model": model,
+            "previousDigest": confirmed[-1].get("managedDigest", "") if confirmed else "",
+        }
+
+    def _approved_knowledge_history(self, selector: _ScopeSelector, entries: list[dict]) -> bool:
+        """Never transfer old ledger content after source retirement or a confidentiality change."""
+        for offset in range(0, len(entries), 100):
+            block = entries[offset:offset + 100]
+            ids = [entry["id"] for entry in block]
+            sources = self._knowledge_sources_by_ids(selector, ids)
+            metadata = self._metadata_rows_by_ids(selector, ids)
+            if not sources["complete"] or not metadata["complete"]:
+                return False
+            canonical = {row["id"]: row for row in sources["rows"]}
+            projections = {row["id"]: self._metadata_json(row) for row in metadata["rows"]}
+            for entry in block:
+                source, meta = canonical.get(entry["id"]), projections.get(entry["id"])
+                if (source is None or meta is None or self._knowledge_source_lifecycle(source) != "eligible"
+                        or is_invalidated(meta) or source.get("type") not in ("fact", "decision")
+                        or " ".join(str(source.get("content") or "").split()) != entry["text"]
+                        or is_confidential(entry["text"], meta.get("sensitivity"))
+                        or source.get("sensitivity") == "confidential"):
+                    return False
+        return True
 
     @staticmethod
     def _latest_knowledge_events(
@@ -1508,6 +1672,9 @@ class Plur1busDomain:
         for item in ledger:
             proposal_id = str(item.get("proposalId") or "")
             if proposal_id and _row_matches_scope(item, selector):
+                # Confirmation order, not proposal order, selects the newest
+                # reviewed text when a source UUID has multiple revisions.
+                latest.pop(proposal_id, None)
                 latest[proposal_id] = item
         return latest
 
@@ -1586,15 +1753,15 @@ class Plur1busDomain:
 
     @staticmethod
     def _recent_knowledge_promotions(ledger, selector) -> int:
-        """Count unique confirmations in the last 24h; retain lifetime dedup separately."""
+        """Count unique daily confirmations with 90 minutes of DST and schedule grace."""
         now = time.time()
         recent = set()
-        for item in ledger:
-            if item.get("status") != "confirmed" or not _row_matches_scope(item, selector):
+        for item in Plur1busDomain._latest_knowledge_events(ledger, selector).values():
+            if item.get("status") != "confirmed":
                 continue
             try:
                 stamp = datetime.fromisoformat(str(item.get("confirmedAt") or "").replace("Z", "+00:00"))
-                if stamp.tzinfo is not None and now - 86400 < stamp.timestamp() <= now:
+                if stamp.tzinfo is not None and now - (86_400 - 5_400) < stamp.timestamp() <= now:
                     recent.add(str(item.get("proposalId") or item.get("memoryId")))
             except (ValueError, TypeError, OverflowError):
                 continue  # Legacy entries without timestamps remain lifetime dedup only.
@@ -2085,7 +2252,7 @@ class Plur1busDomain:
         config = self.config.get("reminders")
         if not isinstance(config, Mapping) or config.get("autoExtract") is not True:
             return {"proposed": [], "reason": "disabled"}
-        backend = self._llm_backend
+        backend = self.decision.reminder_backend(self._llm_backend, user=user)
         if backend is None or not backend.available():
             return {"proposed": [], "reason": "llm-unavailable"}
         # A shared transcript must not turn one participant's request into a
@@ -3731,6 +3898,7 @@ class Plur1busDomain:
             self.config,
             now=now,
             complete_json=complete,
+            decision=self.decision if self.experience.enabled("emotionT3") else None,
         )
 
     def mood_state(self) -> dict[str, Any]:

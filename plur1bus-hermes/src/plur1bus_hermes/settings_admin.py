@@ -168,6 +168,96 @@ EN_MODEL_LABELS = {
 }
 
 
+
+# Each field is shown only through the authenticated, profile-bound settings view.
+# Large integer ranges are bounded at both ends without expanding every option.
+EXTENSIONS = {
+    "skillWorkshop.hostSync.enabled": (False, "Check published skills", "Veröffentlichte Skills prüfen",
+        "Compare published skills with the files in this profile. Manual edits are preserved.",
+        "Veröffentlichte Skills mit den Dateien dieses Profils abgleichen. Manuelle Änderungen bleiben erhalten."),
+    "mediaSpace.recall.mode": (("off", "on"), "Include media in recall", "Medien beim Erinnern",
+        "For private local sessions only. Save the result limit, timeout and measured thresholds before enabling.",
+        "Nur für private lokale Sitzungen. Vor dem Einschalten Trefferzahl, Zeitlimit und gemessene Schwellen speichern."),
+    "mediaSpace.recall.maxSlots": ((2, 1, 4), "Media results", "Medientreffer", "Maximum additional results for a private recall.", "Höchstzahl zusätzlicher Treffer im privaten Recall."),
+    "mediaSpace.recall.armTimeoutMs": ((300, 50, 2000), "Media time limit (ms)", "Zeitlimit für Medien (ms)", "Skip the media search when this budget expires.", "Nach Ablauf wird die Mediensuche übersprungen."),
+    "mediaSpace.recall.relativeGatePercent": ((90, 1, 100), "Relative threshold (%)", "Relative Schwelle (%)", "Minimum similarity relative to the best match.", "Mindestähnlichkeit im Verhältnis zum besten Treffer."),
+    "mediaSpace.recall.imageMinScorePercent": ((50, 1, 100), "Image threshold (%)", "Bildschwelle (%)", "Set from your measured image similarity scores.", "Nach den gemessenen Ähnlichkeiten für Bilder einstellen."),
+    "mediaSpace.recall.audioMinScorePercent": ((50, 1, 100), "Audio threshold (%)", "Audioschwelle (%)", "Set from your measured audio similarity scores.", "Nach den gemessenen Ähnlichkeiten für Audio einstellen."),
+    "criticalPush.enabled": (True, "Critical reviews", "Kritische Hinweise", "Queue potentially important memories for review.", "Potenziell wichtige Erinnerungen zur Prüfung vormerken."),
+    "criticalPush.maxPerDay": ((3, 0, 500), "Reviews per day", "Hinweise pro Tag", "Daily budget in the configured time zone.", "Tagesbudget in der eingestellten Zeitzone."),
+    "criticalPush.lookbackHours": ((24, 1, 168), "Lookback (hours)", "Rückblick (Stunden)", "Consider recent unclassified cards in this window.", "Noch ungeprüfte Karten aus diesem Zeitraum einbeziehen."),
+    "criticalPush.maxCardsPerRun": ((100, 1, 500), "Cards per pass", "Karten je Prüfung", "Inspect the newest unclassified cards first.", "Die neuesten ungeprüften Karten zuerst prüfen."),
+    "skillWorkshop.autoApplyMinConfidence": ((60, 60, 100), "Minimum confidence for auto-apply (%)", "Mindestkonfidenz zur automatischen Freigabe (%)",
+        "Only applies when auto-apply is already enabled. Evidence and permission checks still apply.",
+        "Gilt nur bei bereits aktivierter automatischer Freigabe. Belege und Berechtigungen werden weiterhin geprüft."),
+    "schicht15.knowledgeMaxTokens": ((32000, 4000, 128000), "KNOWLEDGE.md token limit", "Tokenlimit für KNOWLEDGE.md",
+        "Maximum output per knowledge edit for this agent. Larger budgets allow longer edits and may cost more.",
+        "Maximale Ausgabe pro Wissensbearbeitung für diesen Agenten. Größere Budgets erlauben längere Texte und können mehr kosten."),
+    "schicht15.llmIntegration": (False, "Integrate reviewed knowledge with a model", "Geprüftes Wissen mit Modell einarbeiten",
+        "Use the configured task model for approved private cards. The model receives the existing knowledge and new material.",
+        "Das konfigurierte Aufgabenmodell erhält den Wissensbestand und freigegebene private Karten zur Einarbeitung."),
+    "decisionModel.provider": (("", "auto", "jev", "local", "custom", "off"), "Decision provider", "Entscheidungsmodell",
+        "Routes capture, emotion, reminders and recall. Auto can send content to TypeSafe with a configured key. Local and custom require an operator-configured endpoint.",
+        "Steuert Aufteilung, Emotion, Erinnerungsaufgaben und Recall. Automatik kann Inhalte mit hinterlegtem Schlüssel an TypeSafe senden. Lokal und eigener Dienst erfordern eine eingerichtete Adresse."),
+    "localInference.uses.decision": (("off", "local", "auto"), "Allow local decisions", "Lokale Entscheidungen zulassen",
+        "Select Local here and as the decision provider to use an existing loopback server.",
+        "Hier und beim Entscheidungsmodell Lokal wählen, um einen laufenden Dienst auf diesem Rechner zu nutzen."),
+    "localInference.decision.wire": (("systemone", "chat"), "Local interface", "Lokale Schnittstelle",
+        "Choose System One for a decision server or Chat for a compatible local model.",
+        "System One für einen Entscheidungsdienst oder Chat für ein kompatibles lokales Modell wählen."),
+    "decisionModel.typesafeEgressRevoked": (False, "Block TypeSafe transfers", "Übertragung an TypeSafe sperren",
+        "Prevent decision requests to TypeSafe even with a configured key.", "Anfragen des Entscheidungsmodells an TypeSafe auch bei hinterlegtem Schlüssel sperren."),
+    "recall.decisionFilter.mode": (("on", "shadow", "off"), "Relevance check", "Relevanzprüfung",
+        "The decision provider receives the query and short excerpts. Shadow mode evaluates hits without hiding any.",
+        "Das Entscheidungsmodell erhält Suchanfrage und kurze Auszüge. Der Testlauf bewertet Treffer, ohne sie auszublenden."),
+    "recall.decisionFilter.tool": (False, "Filter manual recall", "Manuelle Suche filtern",
+        "Also check results requested through the memory tool. This can add latency and provider costs.",
+        "Auch Ergebnisse des Memory-Tools prüfen. Das kann die Suche verlängern und Kosten verursachen."),
+    "recall.decisionFilter.minConfidence": ((70, 50, 100), "Confidence threshold (%)", "Konfidenzschwelle (%)",
+        "Only hide a hit when the provider is at least this confident it is irrelevant.",
+        "Einen Treffer nur ausblenden, wenn das Modell ihn mindestens mit dieser Sicherheit für unpassend hält."),
+    "mediaSpace.enabled": (False, "Media library", "Medienraum",
+        "Opt in to separate profile storage. Image and audio search uses the shared local LiteRT-LM service.",
+        "Separaten Speicher für dieses Profil einschalten. Die Bild- und Audiosuche verwendet den gemeinsamen lokalen LiteRT-LM-Dienst."),
+    "mediaSpace.modalities.image": (False, "Images", "Bilder", "Allow local JPEG and PNG imports for this profile.", "Lokale JPEG- und PNG-Dateien für dieses Profil zulassen."),
+    "mediaSpace.modalities.audio": (False, "Audio", "Audio", "Allow local uncompressed PCM WAV recordings.", "Lokale unkomprimierte PCM-WAV-Aufnahmen zulassen."),
+    "mediaSpace.capture.mode": (("off", "shadow", "on"), "Media import", "Medienimport",
+        "Shadow checks the file without saving. Before switching on, enable a format and explicitly save all required size and duration limits below.",
+        "Der Testlauf prüft die Datei ohne Speicherung. Vor dem Einschalten ein Format wählen und alle nötigen Größen- und Zeitlimits unten ausdrücklich speichern."),
+    "mediaSpace.capture.maxFileBytes": ((12582912, 1, 12582912), "Input size (bytes)", "Eingabegröße (Bytes)", "Maximum size of an individual imported file.", "Maximale Größe einer einzelnen importierten Datei."),
+    "mediaSpace.capture.maxImagePixels": ((20000000, 1, 100000000), "Image pixels", "Bildpixel", "Required for images. Bounds decoded image size.", "Für Bilder erforderlich. Begrenzt die entpackte Bildgröße."),
+    "mediaSpace.capture.maxAudioSeconds": ((120, 1, 86400), "Audio duration (seconds)", "Audiodauer (Sekunden)", "Required for audio. Longer recordings are rejected.", "Für Audio erforderlich. Längere Aufnahmen werden abgewiesen."),
+    "mediaSpace.blob.maxBlobBytes": ((12582912, 1, 12582912), "Stored file size (bytes)", "Dateigröße im Speicher (Bytes)", "Maximum size of each saved media item.", "Maximale Größe einer gespeicherten Mediendatei."),
+    "mediaSpace.blob.maxStoreBytes": ((1073741824, 1, 1099511627776), "Library quota (bytes)", "Speicherlimit (Bytes)", "Storage budget for this profile's media files.", "Speicherbudget für die Medien dieses Profils."),
+    "mediaSpace.storage.retentionDays": ((0, 0, 36500), "Keep media (days)", "Medien aufbewahren (Tage)", "Zero keeps items indefinitely. Expired items disappear from search.", "Null bedeutet unbegrenzt. Abgelaufene Einträge verschwinden aus der Suche."),
+    "mediaSpace.storage.archiveRetentionDays": ((30, 1, 3650), "Keep archived files (days)", "Archivfrist (Tage)", "Retention period for archived media before cleanup.", "Aufbewahrungsfrist für archivierte Medien vor der Bereinigung."),
+}
+for _key, (_spec, _en, _de, _en_help, _de_help) in EXTENSIONS.items():
+    EN_LABELS[_key], LABELS[_key] = _en, _de
+    EN_HELP[_key], HELP[_key] = _en_help, _de_help
+    if isinstance(_spec, bool):
+        BOOLEANS[_key] = _spec
+    elif isinstance(_spec[0], int):
+        INTEGERS[_key] = _spec
+    else:
+        ENUMS[_key] = _spec
+HELP["capture.mode"] = "Volltext, Segmente oder beide Varianten speichern. Automatisch verwendet das Entscheidungsmodell und fällt ohne verfügbare Route auf beide Varianten zurück."
+EN_HELP["capture.mode"] = "Store full text, segments or both. Automatic uses the decision provider and falls back to both when no route is available."
+
+
+def media_rpc(params, *, session_id=None):
+    """Restrict local media operations to operator RPC for the server-selected profile."""
+    if (session_id or not isinstance(params, dict) or set(params) - {"profile"} != {"expectedProfile", "verb", "payload"}
+            or not isinstance(params["payload"], dict) or not isinstance(params["verb"], str)):
+        raise ValueError("Invalid PLUR1BUS media request.")
+    view = rpc_profile_view(params)
+    from .media_space import media_action
+    try:
+        return media_action(view, params)
+    except (OSError, RuntimeError, ValueError):
+        raise ValueError("PLUR1BUS media operation failed.") from None
+
+
 def rpc_profile_view(params):
     """Require the active provider in the profile already bound by Hermes."""
     from hermes_cli.config import load_config_readonly
@@ -238,6 +328,35 @@ def _boolean_setting(config, key, default):
     return value if type(value) is bool else default
 
 
+_LOCAL_FIELDS = {"localInference.endpointUrl": "baseUrl", "localInference.model": "model"}
+
+
+def _editable_endpoint(config):
+    """Never change a credential-bearing, externally managed or multi-host route."""
+    endpoints = _get(config, "localInference.endpoints", [])
+    if endpoints == []:
+        return {}
+    if (isinstance(endpoints, list) and len(endpoints) == 1 and isinstance(endpoints[0], dict)
+            and endpoints[0].get("id") == "hermes-decision" and set(endpoints[0]) <= {"id", "model", "baseUrl"}):
+        return endpoints[0]
+    return None
+
+
+def _local_value(key, value):
+    from .decision import MODEL_NAME
+    from .decision_endpoint import endpoint_for
+    if not isinstance(value, str):
+        return False
+    if key == "localInference.model":
+        return not value or bool(MODEL_NAME.fullmatch(value))
+    if not re.fullmatch(r"https?://(?:127[.]0[.]0[.]1|localhost|\[::1\])(?::[0-9]{1,5})?(?:/v1)?/?", value):
+        return False
+    try:
+        return endpoint_for(value, local=True).loopback
+    except ValueError:
+        return False
+
+
 def public_settings(view, *, language="en"):
     """Expose known scalar values and model IDs, never routes or credentials."""
     settings = [{"id": key, "value": _boolean_setting(view.config, key, default), "choices": [True, False]}
@@ -247,13 +366,23 @@ def public_settings(view, *, language="en"):
     settings.append({"id": "capture.mode", "value": mode, "choices": ["ganz", "beides", "geteilt", "automatisch"]})
     level, level_source = selection(view.config, view.agent_id)
     for key, choices in ENUMS.items():
-        value = level if key == "experience.level" else _get(view.config, key, choices[0])
+        fallback = "off" if key == "recall.decisionFilter.mode" and view.config.get("setupProfile") == "safe" else choices[0]
+        value = level if key == "experience.level" else _get(view.config, key, fallback)
+        if key == "decisionModel.provider" and value == "typesafe":
+            value = "jev"
         settings.append({"id": key, "value": value if value in choices else choices[0], "choices": list(choices)})
     router = view.config.get("llmRouter") or {}
     for key, (default, minimum, maximum) in INTEGERS.items():
         value = _get(view.config, key, default)
+        if key == "schicht15.knowledgeMaxTokens":
+            from .knowledge_budget import resolve_knowledge_budget
+            value = resolve_knowledge_budget(view.config.get("schicht15"), view.agent_id)["cap"]
+        if key in {"recall.decisionFilter.minConfidence", "skillWorkshop.autoApplyMinConfidence"}:
+            raw = _get(view.config, key)
+            value = round(raw * 100) if type(raw) in (int, float) and 0 <= raw <= 1 else default
         value = max(minimum, min(maximum, value)) if type(value) is int else default
-        settings.append({"id": key, "value": value, "choices": list(range(minimum, maximum + 1)),
+        settings.append({"id": key, "value": value, "choices": [] if maximum - minimum > 100 else list(range(minimum, maximum + 1)),
+                         "suggestion": key.startswith("mediaSpace.") and _get(view.config, key) is None and ".storage." not in key,
                          "minimum": minimum, "maximum": maximum})
     overrides = (router.get("agentModels") or {}).get(view.agent_id) or {}
     catalog = configured_routes(view.config)
@@ -262,7 +391,21 @@ def public_settings(view, *, language="en"):
         settings.append({"id": "model." + task, "value": selected if isinstance(selected, str) and selected in catalog else "",
                          "choices": ["", *catalog]})
     german = language == "de"
+    local = _editable_endpoint(view.config)
+    if local is not None:
+        for key, field in _LOCAL_FIELDS.items():
+            value = local.get(field)
+            settings.append({"id": key, "value": value if _local_value(key, value) else "",
+                             "editor": "text", "choices": [], "placeholder":
+                             "http://127.0.0.1:8080" if field == "baseUrl" else "model-id"})
     labels, help_text, task_labels = (LABELS, HELP, MODEL_LABELS) if german else (EN_LABELS, EN_HELP, EN_MODEL_LABELS)
+    labels = {**labels, "localInference.endpointUrl": "Lokale Adresse" if german else "Local address",
+              "localInference.model": "Lokales Entscheidungsmodell" if german else "Local decision model"}
+    help_text = {**help_text, "localInference.endpointUrl": (
+        "Nur localhost oder Loopback mit Port. Keine Schlüssel eingeben. Der Dienst muss bereits laufen."
+        if german else "Use localhost or a loopback address and port. Never enter keys here. The server must already be running."),
+        "localInference.model": ("Modell-ID des lokalen Dienstes. Leer übernimmt dessen Standardmodell."
+        if german else "Model ID on the local server. Leave blank to use its default model.")}
     capture_labels = ({"ganz": "Volltext", "geteilt": "Segmente", "beides": "Volltext und Segmente", "automatisch": "Automatisch (Jev)"}
         if german else {"ganz": "Full text", "geteilt": "Segments", "beides": "Full text and segments", "automatisch": "Automatic (Jev)"})
     decay_labels = {"batch": "Gebündelt (Batch)", "rows": "Einzelzeilen"} if german else {"batch": "Batch", "rows": "Per row"}
@@ -274,7 +417,11 @@ def public_settings(view, *, language="en"):
                          **{level: level.title() for level in LEVELS}}
     choice_labels = {"experience.level": experience_labels, "capture.mode": capture_labels, "dailyConsolidation.decayMode": decay_labels,
                      "emotion.temperament": temperament_labels, "recall.lexicalArm.mode": lexical_labels,
-                     "recall.adaptiveWidth.mode": lexical_labels}
+                     "recall.adaptiveWidth.mode": lexical_labels, "mediaSpace.capture.mode": lexical_labels,
+                     "recall.decisionFilter.mode": lexical_labels, "mediaSpace.recall.mode": lexical_labels,
+                     "decisionModel.provider": {"": "Bestehende Regeln" if german else "Existing rules", "auto": "Automatisch" if german else "Automatic", "jev": "Jev / TypeSafe",
+                         "local": "Lokal" if german else "Local", "custom": "Eigener Dienst" if german else "Custom",
+                         "off": lexical_labels["off"]}}
     for setting in settings:
         key = setting["id"]
         task = key.removeprefix("model.")
@@ -289,6 +436,16 @@ def public_settings(view, *, language="en"):
             setting["effectiveValue"] = permitted(view.config, view.agent_id, governed, setting["value"], promote=False)
         if key == "experience.level":
             setting["group"] = "Erlebnisstufe" if german else "Experience level"
+        elif key.startswith("criticalPush."):
+            setting["group"] = "Kritische Hinweise" if german else "Critical reviews"
+        elif key.startswith("skillWorkshop."):
+            setting["group"] = "Skill Workshop"
+        elif key.startswith("mediaSpace."):
+            setting["group"] = "Medienraum" if german else "Media library"
+        elif key.startswith(("decisionModel.", "recall.decisionFilter.", "localInference.")):
+            setting["group"] = "Entscheidungsmodell" if german else "Decision model"
+        elif key.startswith("schicht15."):
+            setting["group"] = "Wissen" if german else "Knowledge"
         elif key.startswith("model."):
             setting["group"] = "Aufgabenmodelle" if german else "Task models"
         elif key in {"capture.mode", "autoCapture", "merging.enabled", "gc.enabled", "dailyConsolidation.decayMode"}:
@@ -307,6 +464,10 @@ def public_settings(view, *, language="en"):
 
 def validate_change(view, identifier, value):
     """Reject unknown fields, coerced booleans and models without owned routes."""
+    if identifier in _LOCAL_FIELDS:
+        if _editable_endpoint(view.config) is not None and _local_value(identifier, value):
+            return
+        raise ValidationError("invalid or managed local decision endpoint")
     if identifier in BOOLEANS and type(value) is bool:
         return
     if identifier in INTEGERS and type(value) is int:
@@ -343,6 +504,25 @@ def save_setting(view, identifier, value, revision):
             scoped["captureChunking"] = value != "ganz"
             if value != "ganz":
                 scoped["captureChunkingMode"] = value
+        elif identifier in _LOCAL_FIELDS:
+            endpoint = {**_editable_endpoint(view.config), "id": "hermes-decision", _LOCAL_FIELDS[identifier]: value}
+            _put(scoped, ["localInference", "endpoints"], [endpoint])
+        elif identifier == "decisionModel.provider" and value == "":
+            decision = scoped.get("decisionModel", {})
+            if not isinstance(decision, dict):
+                raise ValidationError("invalid decision configuration")
+            decision.pop("provider", None)
+        elif identifier == "schicht15.knowledgeMaxTokens":
+            _put(scoped, ["schicht15", "agents", view.agent_id, "knowledgeMaxTokens"], value)
+        elif identifier in {"recall.decisionFilter.minConfidence", "skillWorkshop.autoApplyMinConfidence"}:
+            _put(scoped, identifier.split("."), value / 100)
+        elif identifier.startswith("mediaSpace."):
+            from .media_space import validate_media_config
+            leaf = None if identifier == "mediaSpace.storage.retentionDays" and value == 0 else value
+            effective = copy.deepcopy(view.config.get("mediaSpace", {}))
+            _put(effective, identifier.split(".")[1:], leaf)
+            validate_media_config(effective)
+            _put(scoped, identifier.split("."), leaf)
         elif identifier == "experience.level":
             section = scoped.setdefault("experience", {})
             if not isinstance(section, dict) or not isinstance(section.get("agents", {}), dict):
