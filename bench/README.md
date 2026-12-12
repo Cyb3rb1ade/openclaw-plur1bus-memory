@@ -116,6 +116,13 @@ Pool 40, 3 Wiederholungen:
 
 ## Messstand ab 7.21.1 (24./25.11.2026)
 
+> Die Zahlen in diesem Abschnitt (431 Fragen aus drei LOCOMO-Gesprächen,
+> DeepSeek als Antwortmodell und Jury, Daten auf 2026 verschoben) stammen aus
+> einer anderen Methode als der Gesamtlauf im Haupt-README (alle zehn
+> Gespräche, 1.540 Fragen, Codex-Modelle, 30 / 100). Sie sind nicht miteinander
+> vergleichbar. Alle Messungen mit Vergleichbarkeitshinweisen stehen in
+> [`docs/benchmarks.md`](../docs/benchmarks.md) (englisch).
+
 ### Recall-Cache
 
 `run.mjs` holt den Recall je Frage aus `results/recall-cache/`, wenn Store,
@@ -399,3 +406,7 @@ Mediendokumente erhöht), zusätzliche Cohere-Tokens aus
 Eigennamen der Bildbeschreibung (`--chat-endpoint`), Video als Einzelbilder.
 Anfragen ohne kuratierte Gold-Anfrage entstehen deterministisch aus
 Stichwörtern des Transkripts (im Ergebnis als `keywords` gekennzeichnet).
+
+Das Ergebnis des Laufs `mac-1212` (mit bekanntem Korpusfehler bei den Bildern)
+steht aggregiert in `results/media-mac-1212/`, die Auswertung in
+[`docs/benchmarks.md`](../docs/benchmarks.md).
