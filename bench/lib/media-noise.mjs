@@ -17,7 +17,7 @@ import { resolveBelow } from "./media-corpus.mjs";
 export const NOISE_LICENSE = "CC-BY-SA-3.0 OR GFDL";
 export const NOISE_DEFAULTS = Object.freeze({ count: 3000, seed: 727, perArticle: 2, rowsPerRequest: 10, dataset: "wikimedia/wikipedia", config: "20231101.de", split: "train" });
 const HOST = "datasets-server.huggingface.co";
-const DEFAULT_USER_AGENT = "plur1bus-media-bench/1.0 (benchmark corpus)";
+const DEFAULT_USER_AGENT = "plur1bus-media-bench-bot/1.0 (https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory; benchmark corpus download)";
 const MAX_BODY = 32 * 1024 * 1024;
 
 /**

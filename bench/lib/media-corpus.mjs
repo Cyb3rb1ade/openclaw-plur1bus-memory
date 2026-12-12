@@ -486,7 +486,7 @@ async function getJson(fetchImpl, url, headers, { sleep, retries = 4 } = {}) {
  * @param {{fetch: typeof fetch, userAgent?: string, pauseMs?: number, sleep?: (ms: number) => Promise<void>}} deps
  * @returns {Promise<{items: object[], skipped: Record<string, number>}>}
  */
-export async function resolveCollections(manifest, { fetch: fetchImpl, userAgent = "plur1bus-media-bench/1.0 (benchmark corpus)", pauseMs = 0, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+export async function resolveCollections(manifest, { fetch: fetchImpl, userAgent = "plur1bus-media-bench-bot/1.0 (https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory; benchmark corpus download)", pauseMs = 0, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
   const headers = { "user-agent": userAgent };
   const items = [];
   const skipped = {};
@@ -649,7 +649,7 @@ function atomicWrite(path, text) {
  * @param {{dataDir: string, fetch: typeof fetch, concurrency?: number, maxBytes?: number, userAgent?: string, log?: (line: string) => void}} deps
  * @returns {Promise<{downloaded: number, reused: number, failed: Array<{id: string, error: string}>, lock: Record<string, {sha256: string, bytes: number, file: string}>}>}
  */
-export async function downloadCorpus(items, { dataDir, fetch: fetchImpl, concurrency = 3, maxBytes = 64 * 1024 * 1024, userAgent = "plur1bus-media-bench/1.0 (benchmark corpus)", log = () => {}, pauseMs = 0, retries = 5, maxWaitSeconds = 300, maxThrottled = 2, maxArchiveBytes = 1024 ** 3, keepArchive = false, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+export async function downloadCorpus(items, { dataDir, fetch: fetchImpl, concurrency = 3, maxBytes = 64 * 1024 * 1024, userAgent = "plur1bus-media-bench-bot/1.0 (https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory; benchmark corpus download)", log = () => {}, pauseMs = 0, retries = 5, maxWaitSeconds = 300, maxThrottled = 2, maxArchiveBytes = 1024 ** 3, keepArchive = false, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
   const lockPath = join(dataDir, "lock.json");
   const lock = existsSync(lockPath) ? JSON.parse(readFileSync(lockPath, "utf8")) : {};
   const out = { downloaded: 0, reused: 0, failed: [], lock };

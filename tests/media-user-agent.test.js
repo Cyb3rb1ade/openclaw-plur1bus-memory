@@ -11,7 +11,7 @@ const corpus = await import(join(ROOT, "bench/lib/media-corpus.mjs"));
 const noise = await import(join(ROOT, "bench/lib/media-noise.mjs"));
 const cli = await import(join(ROOT, "bench/media-bench.mjs"));
 
-const DEFAULT_UA = "plur1bus-media-bench/1.0 (benchmark corpus)";
+const DEFAULT_UA = "plur1bus-media-bench-bot/1.0 (https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory; benchmark corpus download)";
 const CUSTOM_UA = "test-agent/1.0 (contact: placeholder)";
 const haveTar = spawnSync("tar", ["--version"], { stdio: "ignore" }).status === 0;
 const CDN = "https://us.aws.cdn.hf.co/xet-bridge-us/abc/def?sig=1";

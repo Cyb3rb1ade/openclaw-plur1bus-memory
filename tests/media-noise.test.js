@@ -97,7 +97,7 @@ describe("Rauschkorpus: Aufbau", () => {
     for (const r of rows) perTitle[r.source.title] = (perTitle[r.source.title] ?? 0) + 1;
     assert.ok(Math.max(...Object.values(perTitle)) <= 2);
     for (const { init } of log) {
-      assert.equal(init.headers["user-agent"], "plur1bus-media-bench/1.0 (benchmark corpus)");
+      assert.equal(init.headers["user-agent"], "plur1bus-media-bench-bot/1.0 (https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory; benchmark corpus download)");
       assert.deepEqual(Object.keys(init.headers), ["user-agent"]);
       assert.equal(init.redirect, "manual");
     }
