@@ -7,6 +7,16 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.27.3] — 2026-12-12
+
+### Hinzugefügt
+
+- **Ausweichmodelle für KNOWLEDGE.md** – Lehnt das Modell die Integration oder Verdichtung ab, kann `knowledge_update` weitere Modelle in der Reihenfolge von `schicht15.knowledgeFallbackModels` aufrufen. Die Liste ist standardmäßig leer. Ein Agent kann sie mit `schicht15.agents.<agentId>.knowledgeFallbackModels` ersetzen. Das Dashboard zeigt die wirksame Reihenfolge beim Ausgabelimit an.
+
+### Behoben
+
+- **Ablehnungsgrund im Log** – Bei einer Ablehnung protokolliert `knowledge_update` das Modell, den Stoppgrund und die vom Host gelieferte Kategorie. Prompt und Antwort bleiben vertraulich. Ein explizites `refusal` verhindert auch dann das Schreiben und Zwischenspeichern der Antwort, wenn sie wie eine gültige Datei aussieht.
+
 ## [7.27.2] — 2026-12-12
 
 Korrektur zu 7.27.1. Die Verdichtung der KNOWLEDGE.md wurde von Haiku verweigert („I can't produce this consolidation ...“), und die Absage wurde 24 Stunden im Ergebnis-Cache gehalten. Absagen werden jetzt erkannt und nicht mehr gecacht, und die Prüfung gilt auch für die Integration.
