@@ -650,6 +650,8 @@ export const DEPLOY_FILES = [
   "scripts/sensitivity-backfill.mjs",
   // 7.21.5: origin.sessionKey fuer alte Neo-Kandidaten (Host-DBs nur lesend).
   "scripts/neo-origin-backfill.mjs",
+  // 7.27.0: KNOWLEDGE.md nach dem Abschneiden wieder angleichen (Operator, Probelauf Standard).
+  "scripts/knowledge-align.mjs",
   "scripts/group-speaker-backfill.mjs",
   "scripts/session-key-backfill.mjs",
   "scripts/lib/host-run-keys.mjs",

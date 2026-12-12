@@ -167,6 +167,13 @@ These features sit **after** normal recall and only append results. They must ne
   non-UUID ids. Do not add `.where()` prefilters to the FTS query (measured
   ~3× slower); the gate filters inactive rows.
 
+### KNOWLEDGE.md alignment (7.27.0)
+
+- `scripts/knowledge-align.mjs` brings KNOWLEDGE.md back in line after the truncation of 2026-10-30 to 2026-12-11 (the nightly `knowledge_update` cut the file at the token budget and still stamped the queued memories as promoted in `run-state.json`). It takes the recorded promotions since `--since` (default 2026-10-30) and applies the nightly check (`verifyIntegratedMemories`) to the current body. `--agent <id>` (repeatable) or `--all` (main, bernhardine, heisenberg); paths come from the OpenClaw config (`--config`, read-only).
+- Default is a dry run, numbers only, also while the gateway runs: promotions, found, missing (memory gone or no longer active vs. still active), already pending, would re-queue, nights needed at the per-run limit, size and budget of the body, cut-off tail. Never memory text, ids or titles; `--show-ids` prints ids and is refused for every agent but main.
+- `--apply` needs the gateway stopped and `--snapshot <existing dir>` that holds the agent's store. It queues the missing, still active memories (`trackKnowledgePending`, reason `knowledge-align`) and removes their promotion stamps from `run-state.json`, because the nightly run skips stamped memories. It never edits KNOWLEDGE.md, never deletes memories, fills only the free slots of the 200-entry queue (the rest stays stamped for a later run), takes the `knowledge-update.lock`, copies `run-state.json` and `knowledge-pending.json` to `<workspace>/.adaptive-learning/knowledge-align-<stamp>/` and logs counts to `destructive-ops.jsonl` (op `knowledge-align`). A second run writes nothing.
+- The nightly run then integrates at most `schicht15.maxPromotionsPerRun` memories per night; the dry run names the number of nights.
+
 ### Main-thread work in agent_end (7.21.4)
 
 - **Embedding drain:** in-process checkpoint per queue file (`journalIdentity`: dev, inode, size, first bytes). Unchanged → no work; grown → only the appended range (`readJsonlRange`) plus the open entries. Anything that rewrites `embedding-queue.jsonl` must change inode or size/head (atomic rename does). Target journals are read lazily. Embedder failures (`deferred`) are retried at most every 10 min without new lines.

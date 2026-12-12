@@ -72,6 +72,7 @@ BREAKING_CHANGE_AUDIT.md
 !scripts/reembed-clean.mjs
 !scripts/sensitivity-backfill.mjs
 !scripts/neo-origin-backfill.mjs
+!scripts/knowledge-align.mjs
 !scripts/localInferenceCanary.mjs
 !scripts/group-speaker-backfill.mjs
 !scripts/session-key-backfill.mjs
