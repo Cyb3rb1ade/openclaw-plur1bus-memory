@@ -2004,9 +2004,22 @@ Originalstelle. Überschrift und Zitat teilen sich im Prompt 400 Zeichen. Auch
 `full_text: true` geben beide Werkzeuge den vollständigen gefundenen Abschnitt aus.
 
 `schicht15.maxPromotionsPerRun` begrenzt die Übernahmen in die KNOWLEDGE.md je
-24-Stunden-Fenster (0 = unbegrenzt). Bis 7.12.2 wurde die lebenslange Zahl
+24-Stunden-Fenster (0 = unbegrenzt). Der Stempel einer Übernahme ist der
+Laufbeginn, und das Standardfenster hat 90 Minuten Toleranz: ein Lauf, der einen
+Tag später (auch 23 Stunden bei Sommerzeit) startet, zählt die Übernahmen des
+Vortags nicht mit, ein zweiter Lauf am selben Tag schon. Bis 7.12.2 wurde die lebenslange Zahl
 verglichen, was einen Workspace nach dem Erreichen des Limits dauerhaft
 blockierte.
+
+`knowledge_update` schreibt nur ein vollständiges Ergebnis. Es verwirft die
+Antwort („result discarded“, Datei und Warteschlange bleiben unverändert), wenn
+der Host „length“ meldet, die Ausgabe am Token-Limit endet, die letzte Zeile ein
+Bruchstück ist oder die Antwort deutlich kürzer als der Bestand ist (unter 60 %,
+ohne Host-Angaben unter 85 %). Eine Erinnerung zählt erst als übernommen, wenn
+ihre markanten Wörter im neuen Text stehen. Das Ausgabebudget wächst mit dem
+Bestand bis 16 000 Token (rund 25 000 Zeichen Bestand); darüber wird zuerst
+verdichtet und erst dann eingearbeitet. Scheitert die Verdichtung, steht im Log
+„Operator-Eingriff noetig“.
 
 ---
 

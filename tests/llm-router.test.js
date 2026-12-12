@@ -1231,3 +1231,26 @@ test("a successful call warms its key", async () => {
   assert.equal(isWarm(key), true);
   markCold(key);
 });
+
+test("native dispatch passes the host stopReason through, normalised", async () => {
+  const mk = (stopReason) => resolveFeatureLlmRoute({}, {
+    feature: "knowledge-update",
+    runtimeLlm: { async complete() { return { text: "partial", stopReason, usage: { outputTokens: 3402 } }; } },
+    logger: createLogger(),
+  });
+  const run = (stopReason) => completeFeatureLlm([{ role: "user", content: "x" }], mk(stopReason), { maxTokens: 3402 }, createTimerHarness());
+  assert.equal((await run("length")).stopReason, "length");
+  assert.equal((await run("max_tokens")).stopReason, "length");
+  assert.equal((await run("stop")).stopReason, "stop");
+  assert.equal((await run("toolUse")).stopReason, "tool");
+  assert.equal(Object.hasOwn(await run(undefined), "stopReason"), false);
+});
+
+test("direct dispatch passes a stopReason object result through", async () => {
+  const route = resolveFeatureLlmRoute({ model: "vendor/m", apiKey: "k", baseUrl: "https://x/v1" }, { feature: "knowledge-update", logger: createLogger() });
+  const res = await completeFeatureLlm([{ role: "user", content: "x" }], route, { maxTokens: 10 }, {
+    directCall: async () => ({ text: "cut", stopReason: "length", usage: { outputTokens: 10 } }),
+  });
+  assert.equal(res.status, "ok");
+  assert.equal(res.stopReason, "length");
+});

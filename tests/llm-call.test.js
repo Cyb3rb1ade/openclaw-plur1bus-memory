@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { callLlm } from "../lib/llm-call.js";
+import { callLlm, callLlmDetailed } from "../lib/llm-call.js";
 import {
   LLM_RESULT_CACHE_PURPOSES,
   createLlmResultCache,
@@ -11,7 +11,7 @@ import {
 } from "../lib/llm-result-cache.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
-function makeResponse({ text, reasoningContent, usage }) {
+function makeResponse({ text, reasoningContent, usage, finishReason }) {
   return {
     id: "chatcmpl-test",
     object: "chat.completion",
@@ -24,7 +24,7 @@ function makeResponse({ text, reasoningContent, usage }) {
         content: text ?? null,
         ...(reasoningContent === undefined ? {} : { reasoning_content: reasoningContent }),
       },
-      finish_reason: "stop",
+      finish_reason: finishReason ?? "stop",
     }],
     ...(usage === undefined ? {} : { usage }),
   };
@@ -238,4 +238,37 @@ test("provider errors are not cached and cache persistence errors fail open", as
   assert.equal(warnings.length, 1);
   assert.match(warnings[0][0], /llm-result-cache.*Error textLen=12 sha=[0-9a-f]{12}/);
   assert.ok(!warnings[0][0].includes("chmod denied"), "the raw error message stays out of the log");
+});
+
+test("callLlmDetailed reports the finish reason as stopReason", async () => {
+  const OpenAI = makeFakeOpenAI([], [
+    { text: "cut off", finishReason: "length", usage: { completion_tokens: 50 } },
+    { text: "done", finishReason: "stop" },
+    { text: "anthropic style", finishReason: "max_tokens" },
+  ]);
+  const cfg = { model: "m", apiKey: "k", baseUrl: "https://example/v1", maxTokens: 50 };
+  const messages = [{ role: "user", content: "q" }];
+  const a = await callLlmDetailed(messages, cfg, { OpenAI });
+  assert.equal(a.text, "cut off");
+  assert.equal(a.stopReason, "length");
+  assert.equal(a.usage.outputTokens, 50);
+  assert.equal((await callLlmDetailed(messages, cfg, { OpenAI })).stopReason, "stop");
+  assert.equal((await callLlmDetailed(messages, cfg, { OpenAI })).stopReason, "length");
+});
+
+test("a result cut off by the token limit is never cached", async () => {
+  const cache = createLlmResultCache();
+  const calls = [];
+  const OpenAI = makeFakeOpenAI(calls, [
+    { text: "cut off", finishReason: "length" },
+    { text: "complete", finishReason: "stop" },
+    { text: "never asked", finishReason: "stop" },
+  ]);
+  const cfg = withLlmResultCacheContext({ model: "m", apiKey: "k", baseUrl: "https://example/v1", maxTokens: 50 },
+    "agent-a", LLM_RESULT_CACHE_PURPOSES.KNOWLEDGE_UPDATE);
+  const messages = [{ role: "user", content: "same" }];
+  assert.equal(await callLlm(messages, cfg, { OpenAI, resultCache: cache }), "cut off");
+  assert.equal(await callLlm(messages, cfg, { OpenAI, resultCache: cache }), "complete");
+  assert.equal(await callLlm(messages, cfg, { OpenAI, resultCache: cache }), "complete");
+  assert.equal(calls.length, 2);
 });

@@ -1,0 +1,313 @@
+/**
+ * Regression 11.12.2026: knowledge_update ran into its token limit every night,
+ * the answer was cut mid-line ("- **2026-"), was written over KNOWLEDGE.md and
+ * the memories still counted as promoted. Now: budget for the real ratio, a
+ * truncated answer is discarded, and a memory counts only when it is in the body.
+ */
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+
+import { registerMemoryTools } from "../adapter/openclaw/register-tools.js";
+import { createEngine } from "../engine/create-engine.js";
+import { internalsOf } from "../engine/internals.js";
+import { readKnowledgePending, trackKnowledgePending } from "../engine/knowledge/knowledge-pending.js";
+import { createMemoryTools } from "../engine/tools/memory-tools.js";
+import { createStubHost } from "../lib/host-services.js";
+import { channelIdentityUserPrincipal } from "../lib/memory-request-context.js";
+import { hashEmbedder } from "./helpers/hash-embedder.js";
+import { makeTempDir } from "./helpers/temp-dir.js";
+
+const agentId = "curator";
+const owner = {
+  agentId,
+  sessionKey: "agent:curator:telegram:default:direct:42",
+  messageChannel: "telegram",
+  agentAccountId: "default",
+  requesterSenderId: "42",
+  nativeChannelId: "42",
+};
+void channelIdentityUserPrincipal;
+
+const CARD_A = "Hetzner Falkenstein Migration abgeschlossen am 2026-12-05, Budget 450 Euro, Ansprechpartner Meier.";
+const CARD_B = "Wartungsfenster Sonntag 03:00 Uhr, Rechnung Nummer 98765 bezahlt, Lieferant Schneider Logistik.";
+
+function cardLines(params) {
+  const prompt = params.messages[0].content;
+  return [...prompt.matchAll(/^- category=[^\n]*?: (.+)$/gm)].map((m) => m[1]);
+}
+function currentBodyOf(params) {
+  const prompt = params.messages[0].content;
+  const start = prompt.indexOf("Current KNOWLEDGE.md body (empty = not yet created):\n") + 52;
+  return prompt.slice(start, prompt.indexOf("\n\nNew memories to integrate"));
+}
+
+function fixture(t, { initialBody } = {}) {
+  const stateDir = makeTempDir("ku-trunc-state-");
+  const workspaceDir = makeTempDir("ku-trunc-ws-");
+  const calls = [];
+  const warnings = [];
+  const state = { behavior: null };
+  const host = createStubHost({
+    stateDir,
+    logger: { warn: (l) => warnings.push(l), debug() {}, info() {} },
+    config: () => ({ channels: { telegram: { allowFrom: ["42"] } } }),
+    runtime: { llm: {
+      async complete(params) {
+        calls.push(params);
+        const out = state.behavior ? await state.behavior(params) : { text: currentBodyOf(params) + "\n" + cardLines(params).join("\n") };
+        return { model: "test", provider: "test", ...out };
+      },
+    } },
+  });
+  const engine = createEngine(host, {
+    baseDbPath: join(stateDir, "db"),
+    embedding: { provider: "local-transformers", local: { dimensions: 384 } },
+    autoCapture: false, autoRecall: false,
+    neo: { enabled: false }, gc: { enabled: false }, obsidianBridge: { enabled: false },
+    dreaming: { enabled: false }, skillMiner: { enabled: false },
+    merging: { enabled: false, autoApply: false },
+    schicht15: { enabled: true },
+  }, { internals: { embeddings: hashEmbedder() } });
+  t.after(() => engine.close());
+  const internals = internalsOf(engine);
+  const rows = new Map();
+  const db = {
+    init: async () => true,
+    table: { query: () => ({ where: (where) => ({
+      toArray: async () => [...rows.values()].filter((row) => where.includes(`'${row.id}'`)),
+    }) }) },
+    findSimilar: async () => [], findMergeCandidate: async () => null,
+    getById: async (id) => rows.get(id), store: async (row) => rows.set(row.id, row),
+  };
+  t.mock.method(internals.pool, "withWriteDb", async (_a, fn) => fn(db));
+  t.mock.method(internals.pool, "withAuthoritativeReadDb", async (_a, fn) => fn(db));
+  let factory;
+  registerMemoryTools({
+    ...internals.toolContext,
+    toolFactory: createMemoryTools(internals.toolContext),
+    api: { on() {}, registerTool: (registered) => { factory = registered; } },
+  });
+  const knowledgePath = join(workspaceDir, "memory", "KNOWLEDGE.md");
+  if (initialBody !== undefined) {
+    mkdirSync(dirname(knowledgePath), { recursive: true });
+    writeFileSync(knowledgePath, initialBody);
+  }
+  const statePath = join(workspaceDir, "run-state.json");
+  return {
+    calls, warnings, state, knowledgePath, statePath, workspaceDir,
+    seed(text) {
+      const row = { id: randomUUID(), agentId, text, scope: "agent-private", category: "fact", importance: 0.8 };
+      rows.set(row.id, row);
+      trackKnowledgePending(workspaceDir, { memoryId: row.id, sourceAgent: agentId });
+      return row.id;
+    },
+    queue: () => readKnowledgePending(workspaceDir).pending,
+    read: () => (existsSync(knowledgePath) ? readFileSync(knowledgePath, "utf8") : null),
+    runState: () => (existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) : null),
+    run: () => factory({ ...owner, workspaceDir }).find((i) => i.name === "knowledge_update").execute("c", {}),
+  };
+}
+
+const realisticBody = ("## Projekte\n" + Array.from({ length: 60 }, (_, i) => `- **2026-11-${String((i % 28) + 1).padStart(2, "0")}**: Eintrag ${i} zur Infrastruktur und Planung mit Details.`).join("\n"));
+
+test("a result that stopped on the token limit is discarded: file, state and queue stay as they were", async (t) => {
+  const f = fixture(t, { initialBody: realisticBody });
+  f.seed(CARD_A);
+  const before = f.read();
+  f.state.behavior = (p) => ({ text: currentBodyOf(p) + "\n- **2026-12-11**: ok", stopReason: "length" });
+  const res = await f.run();
+  assert.match(res.content[0].text, /discarded \(reason=stop-reason-length\)/);
+  assert.equal(f.read(), before);
+  assert.equal(f.runState(), null);
+  assert.equal(f.queue().length, 1);
+  assert.ok(f.warnings.some((w) => /knowledge_update verworfen \(reason=stop-reason-length\)/.test(w)));
+});
+
+test("output exactly at the limit without a host stopReason is discarded", async (t) => {
+  const f = fixture(t, { initialBody: realisticBody });
+  f.seed(CARD_A);
+  const before = f.read();
+  f.state.behavior = (p) => ({ text: currentBodyOf(p) + "\n" + CARD_A, usage: { outputTokens: p.maxTokens } });
+  const res = await f.run();
+  assert.match(res.content[0].text, /reason=output-at-limit/);
+  assert.equal(f.read(), before);
+  assert.equal(f.queue().length, 1);
+});
+
+test("an answer ending in a dangling bullet stub (the real file's end) is discarded", async (t) => {
+  const f = fixture(t, { initialBody: realisticBody });
+  f.seed(CARD_A);
+  const before = f.read();
+  f.state.behavior = (p) => ({ text: currentBodyOf(p) + "\n" + CARD_A + "\n- **2026-" });
+  const res = await f.run();
+  assert.match(res.content[0].text, /reason=incomplete-last-line/);
+  assert.equal(f.read(), before);
+  assert.equal(f.runState(), null);
+});
+
+test("the token budget follows the real ratio and the new entries", async (t) => {
+  const body = "x".repeat(6_606);
+  const f = fixture(t, { initialBody: body });
+  f.seed(CARD_A);
+  f.state.behavior = (p) => ({ text: body + "\n" + CARD_A, stopReason: "stop" });
+  await f.run();
+  assert.ok(f.calls[0].maxTokens >= 5_000, `maxTokens ${f.calls[0].maxTokens}`);
+});
+
+test("a body too large for one pass is compacted first, then integrated in the same run", async (t) => {
+  const big = Array.from({ length: 150 }, (_, i) => `- Zeile ${i} ${"y".repeat(170)}`).join("\n");
+  const f = fixture(t, { initialBody: big });
+  f.seed(CARD_A);
+  const compactedBody = Array.from({ length: 60 }, (_, i) => `- verdichtet ${i} ${"Planung ".repeat(25)}`).join("\n");
+  f.state.behavior = (p) => {
+    if (p.messages[0].content.includes("has grown too large")) return { text: compactedBody, stopReason: "stop" };
+    return { text: currentBodyOf(p) + "\n" + CARD_A, stopReason: "stop" };
+  };
+  const res = await f.run();
+  assert.equal(f.calls.length, 2);
+  assert.ok(f.calls[0].messages[0].content.includes("has grown too large"));
+  assert.match(res.content[0].text, /1 memories integrated/);
+  assert.match(f.read(), /verdichtet 59/);
+  assert.match(f.read(), /Hetzner Falkenstein/);
+  assert.equal(f.queue().length, 0);
+});
+
+test("a body too large whose compaction fails stays untouched with a visible warning", async (t) => {
+  const f = fixture(t, { initialBody: "y".repeat(30_000) });
+  f.seed(CARD_A);
+  const before = f.read();
+  f.state.behavior = () => ({ text: "- Rest", stopReason: "length" });
+  const res = await f.run();
+  assert.match(res.content[0].text, /body too large for one pass and compaction failed/);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.read(), before);
+  assert.equal(f.runState(), null);
+  assert.equal(f.queue().length, 1);
+  assert.ok(f.warnings.some((w) => /Operator-Eingriff/.test(w)));
+});
+
+test("a body between 25k and 44k characters whose compaction still does not fit keeps the queue", async (t) => {
+  const f = fixture(t, { initialBody: "y".repeat(30_000) });
+  f.seed(CARD_A);
+  f.state.behavior = () => ({ text: "y".repeat(26_000), stopReason: "stop" });
+  const res = await f.run();
+  assert.match(res.content[0].text, /compacted but still too large/);
+  assert.equal(f.read().includes("y".repeat(26_000)), true);
+  assert.equal(f.queue().length, 1);
+});
+
+test("a small ordinary file passes through unchanged apart from the new entries", async (t) => {
+  const f = fixture(t, { initialBody: "## Notizen\n- **2026-12-01**: Erste Notiz zur Planung.\n" });
+  f.seed(CARD_A);
+  f.state.behavior = (p) => ({ text: currentBodyOf(p) + "\n" + CARD_A, stopReason: "stop" });
+  const res = await f.run();
+  assert.match(res.content[0].text, /1 memories integrated/);
+  assert.match(f.read(), /Erste Notiz zur Planung/);
+  assert.match(f.read(), /Hetzner Falkenstein/);
+  assert.equal(f.calls.length, 1);
+});
+
+test("a card whose numbers already stand in the body is not verified without its words", async (t) => {
+  const f = fixture(t, { initialBody: "## Termine\n- **2026-12-10**: Termin am 12.12. um 10:30 Uhr\n- Etwas anderes zum Thema\n" });
+  f.seed("Neuer Termin 12.12. 10:30 und 2026-12-10 bestätigt Zahnarztpraxis Müller wegen Wurzelbehandlung");
+  f.state.behavior = (p) => ({ text: currentBodyOf(p), stopReason: "stop" });
+  const res = await f.run();
+  assert.match(res.content[0].text, /no memory found in the result/);
+  assert.equal(f.queue().length, 1);
+});
+
+test("a stored last line with an unbalanced bold marker is kept and does not make the result fail", async (t) => {
+  const f = fixture(t, { initialBody: realisticBody + "\n- **2026-12-10**: Notiz endet auf Fett **hier" });
+  f.seed(CARD_A);
+  f.state.behavior = (p) => ({ text: currentBodyOf(p) + "\n" + CARD_A + "\n- **2026-12-10**: Notiz endet auf Fett **hier", stopReason: "stop" });
+  const res = await f.run();
+  assert.match(res.content[0].text, /1 memories integrated/);
+  assert.match(currentBodyOf(f.calls[0]), /Fett \*\*hier$/);
+});
+
+test("cards dropped after three misses are logged by id", async (t) => {
+  const f = fixture(t, { initialBody: realisticBody });
+  f.seed(CARD_A);
+  const idB = f.seed(CARD_B);
+  f.state.behavior = (p) => ({ text: currentBodyOf(p) + "\n" + CARD_A, stopReason: "stop" });
+  await f.run();
+  f.state.behavior = (p) => ({ text: currentBodyOf(p) + "\n- **2026-12-12**: nur ein anderer Eintrag über Gartenarbeit", stopReason: "stop" });
+  await f.run();
+  await f.run();
+  assert.ok(f.warnings.some((w) => w.includes(idB) && /aus der Warteschlange genommen/.test(w)));
+});
+
+test("a host without stopReason and usage is flagged as unverifiable in the log", async (t) => {
+  const f = fixture(t, { initialBody: realisticBody });
+  f.seed(CARD_A);
+  f.state.behavior = (p) => ({ text: currentBodyOf(p) + "\n" + CARD_A });
+  await f.run();
+  assert.ok(f.warnings.some((w) => /weder stopReason noch Ausgabe-Token/.test(w)));
+});
+
+test("a complete answer is written; memories are stamped with the run start and leave the queue", async (t) => {
+  const f = fixture(t, { initialBody: realisticBody });
+  f.seed(CARD_A);
+  f.seed(CARD_B);
+  const t0 = Date.now();
+  f.state.behavior = async (p) => {
+    await new Promise((r) => setTimeout(r, 60));
+    return { text: currentBodyOf(p) + "\n" + cardLines(p).join("\n"), stopReason: "stop", usage: { outputTokens: 800 } };
+  };
+  const res = await f.run();
+  assert.match(res.content[0].text, /2 memories integrated/);
+  assert.match(f.read(), /Hetzner Falkenstein/);
+  assert.equal(f.queue().length, 0);
+  const promoted = Object.values(f.runState().promotedKnowledge)[0];
+  const stamps = Object.values(promoted.promotedAt);
+  assert.equal(stamps.length, 2);
+  for (const at of stamps) assert.ok(at >= t0 && at <= t0 + 50, `stamp ${at - t0} ms after the run started`);
+});
+
+test("only memories found in the body are counted; the others stay pending and are dropped after three misses", async (t) => {
+  const f = fixture(t, { initialBody: realisticBody });
+  const idA = f.seed(CARD_A);
+  const idB = f.seed(CARD_B);
+  f.state.behavior = (p) => ({ text: currentBodyOf(p) + "\n" + CARD_A, stopReason: "stop" });
+  const res = await f.run();
+  assert.match(res.content[0].text, /1 memories integrated.*1 not found in body/);
+  const promoted = Object.values(f.runState().promotedKnowledge)[0];
+  assert.deepEqual(promoted.ids, [idA]);
+  assert.deepEqual(f.queue().map((q) => q.memoryId), [idB]);
+  assert.equal(f.queue()[0].verifyFailures, 1);
+  // Second and third night: the model keeps leaving it out.
+  f.state.behavior = (p) => ({ text: currentBodyOf(p) + "\n- **2026-12-12**: " + "nur ein anderer Eintrag über Gartenarbeit", stopReason: "stop" });
+  const second = await f.run();
+  assert.match(second.content[0].text, /no memory found in the result/);
+  assert.equal(f.queue()[0].verifyFailures, 2);
+  await f.run();
+  assert.equal(f.queue().length, 0);
+  assert.deepEqual(Object.values(f.runState().promotedKnowledge)[0].ids, [idA]);
+});
+
+test("a dangling tail in the stored body is not sent back to the model", async (t) => {
+  const f = fixture(t, { initialBody: realisticBody + "\n- **2026-" });
+  f.seed(CARD_A);
+  f.state.behavior = (p) => ({ text: currentBodyOf(p) + "\n" + CARD_A, stopReason: "stop" });
+  const res = await f.run();
+  assert.match(res.content[0].text, /1 memories integrated/);
+  assert.ok(!/\*\*2026-\s*$/.test(currentBodyOf(f.calls[0])));
+  assert.ok(!/\*\*2026-\s*$/.test(f.read()));
+});
+
+test("a compaction that ends on the token limit is not adopted even with few lines", async (t) => {
+  const longBody = Array.from({ length: 230 }, (_, i) => `- Zeile ${i} mit Inhalt zur Planung und Infrastruktur Nummer ${i}`).join("\n");
+  const f = fixture(t, { initialBody: longBody });
+  f.seed(CARD_A);
+  f.state.behavior = (p) => {
+    if (p.messages[0].content.includes("has grown too large")) return { text: "- Zeile 0 mit Inhalt", stopReason: "length" };
+    return { text: currentBodyOf(p) + "\n" + CARD_A, stopReason: "stop" };
+  };
+  const res = await f.run();
+  assert.match(res.content[0].text, /1 memories integrated/);
+  assert.ok(f.read().split("\n").length > 200, "full body kept");
+  assert.ok(f.warnings.some((w) => /compaction skipped/.test(w)));
+});
