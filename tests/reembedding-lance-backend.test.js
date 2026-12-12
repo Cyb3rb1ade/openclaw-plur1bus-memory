@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
@@ -49,6 +50,36 @@ describe("quarantined LanceDB reembedding generations", () => {
     stateRoot = join(root, "state");
     sourceDb = await connect(join(activeRoot, "agent-a"));
     sourceTable = await sourceDb.createTable("memories", rows);
+  });
+
+  it("keeps the live table in the size estimate when a Lance transaction vanishes during path validation", async (t) => {
+    const backend = createLanceGenerationBackend({
+      stateRoot, activeRoot, activeGeneration: "generation-active",
+      activeFingerprint: { dimensions: 3, fingerprintId: "embedding:v1:sha256:source" },
+    });
+    const directory = join(activeRoot, "agent-a", "memories.lance", "_transactions");
+    mkdirSync(directory, { recursive: true });
+    const candidate = join(fs.realpathSync(directory), "inventory-race.txn");
+    try {
+      const before = (await backend.inventoryActiveGeneration())[0].tables[0];
+      fs.writeFileSync(candidate, "temporary transaction");
+      const exists = fs.existsSync;
+      const check = t.mock.method(fs, "existsSync", (path) => {
+        const found = exists(path);
+        // Lance optimizes the table between existsSync and realpathSync.
+        if (found && path === candidate) fs.unlinkSync(candidate);
+        return found;
+      });
+      syncBuiltinESMExports();
+      t.after(() => { check.mock.restore(); syncBuiltinESMExports(); });
+      const after = (await backend.inventoryActiveGeneration())[0].tables[0];
+      assert.equal(exists(candidate), false);
+      assert.equal(after.rowCount, 2);
+      assert.equal(after.estimatedBytes, before.estimatedBytes);
+      assert.ok(after.estimatedBytes > 0);
+    } finally {
+      await backend.close();
+    }
   });
 
   it("honors the inventory AbortSignal on the real Lance backend without creating a target generation", async () => {
