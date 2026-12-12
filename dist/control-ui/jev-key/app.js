@@ -19,6 +19,7 @@ import {
   el,
   FALLBACK_CARD_CATEGORY,
   renderBadge,
+  renderConfirmBody,
   renderEmbeddingsView,
   renderFeaturesView,
   mediaResultDetails,
@@ -41,6 +42,8 @@ const CADENCE_STORAGE_KEY = "plur1bus:liveCadence";
 export const LIVE_CADENCE_OPTIONS = Object.freeze(["auto", "3000", "10000", "30000", "paused"]);
 export const CONTROL_UI_ACTION_METHOD = "plur1bus.control.action";
 export const CONTROL_UI_ADMIN_ACTION_METHOD = "plur1bus.control.adminAction";
+/** 7.27.0 (S-5): dismiss the skill-default banner (operator.write, any write mode; changes no config). */
+export const CONTROL_UI_SKILL_NOTICE_METHOD = "plur1bus.control.dismissSkillNotice";
 /** Read-only status of the shared inference instance (operator.read); only asked while `status.localInference` exists. */
 export const INSTANCE_STATUS_METHOD = "plur1bus.instance.status";
 /** Media space (7.27.0): status is operator.read, every change operator.admin; the server refuses a read-scope caller whatever the page shows. */
@@ -75,7 +78,7 @@ export const ADMIN_CONTROL_ACTIONS = new Set([
 ]);
 // Approving, declining or withdrawing a mined skill changes the agent's active
 // instructions: admin-tier like the server's `controlActionTier`.
-export const ADMIN_SKILL_CONTROL_ACTIONS = new Set(["skill.approve", "skill.reject", "skill.retire", "skill.restoreApprove", "skill.draft.apply", "skill.draft.discard"]);
+export const ADMIN_SKILL_CONTROL_ACTIONS = new Set(["skill.approve", "skill.reject", "skill.retire", "skill.restoreApprove", "skill.draft.apply", "skill.draft.discard", "skill.default.apply"]);
 
 /**
  * Whether one dashboard action needs operator.admin. Mirrors the server's
@@ -816,6 +819,35 @@ export function mountPlur1busApp(container, initialContext = {}) {
     }
   }
 
+  /** 7.27.0 (S-5): "do not show again" for the skill-default banner. Needs a connected session with write scope, not a write mode. */
+  async function dismissSkillNotice() {
+    if (disposed) return { ok: false, code: "disposed" };
+    const gates = computeWriteGates();
+    const { t } = createTranslator(effectiveLang());
+    if (!gates.connected || !gates.canWrite || typeof host?.request !== "function") {
+      pushToast(t("readOnlyBanner"), "is-warn");
+      return { ok: false, code: "denied_mode" };
+    }
+    const busyKey = "skilldefault:dismiss";
+    state.busyKeys.add(busyKey);
+    render();
+    try {
+      const res = await host.request(CONTROL_UI_SKILL_NOTICE_METHOD, {});
+      if (disposed) return res;
+      state.busyKeys.delete(busyKey);
+      pushToast(localizeRpcResult(res, effectiveLang()), res?.ok === true ? "is-ok" : "is-warn");
+      if (res?.ok === true) await fetchStatus({ silent: true });
+      else render();
+      return res;
+    } catch (err) {
+      if (disposed) return { ok: false, code: "disposed" };
+      state.busyKeys.delete(busyKey);
+      pushToast(err && typeof err.message === "string" && err.message ? err.message : t("lblActionFailedToast"), "is-danger");
+      render();
+      return { ok: false, code: "failed" };
+    }
+  }
+
   function confirmAction({ title, body, danger = false, onConfirm }) {
     state.confirmDialog = { title, body, danger, onConfirm };
     renderOverlaysOnly();
@@ -937,7 +969,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
       },
         el(doc, "div", { className: "pb-modal" },
           el(doc, "h3", { className: "pb-panel-title", text: dlg.title }),
-          el(doc, "p", { className: "pb-panel-desc", style: { whiteSpace: "pre-line" }, text: dlg.body }),
+          renderConfirmBody(doc, dlg.body),
           el(doc, "div", { className: "pb-row", style: { justifyContent: "flex-end", marginTop: "6px" } },
             el(doc, "button", { type: "button", className: "pb-btn", text: t("cancel"), onClick: closeModal }),
             confirmBtn,
@@ -1301,6 +1333,8 @@ export function mountPlur1busApp(container, initialContext = {}) {
         canWriteReranker: gates.canWriteReranker,
         canAdmin: gates.canAdmin,
         canAdminAll: gates.canAdminAll,
+        canDismissNotice: gates.connected && gates.canWrite,
+        dismissSkillNotice,
         busyKeys: state.busyKeys,
         telemetry: state.telemetry,
         runAction,
