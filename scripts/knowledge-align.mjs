@@ -65,7 +65,7 @@
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 
@@ -444,7 +444,7 @@ export function applyAgent(agent, analysis, opts, ctx) {
     mkdirSync(backupDir, { recursive: true });
     for (const name of ["run-state.json", join(".adaptive-learning", "knowledge-pending.json")]) {
       const src = join(workspaceDir, name);
-      if (existsSync(src)) copyFileSync(src, join(backupDir, name.split("/").pop()));
+      if (existsSync(src)) copyFileSync(src, join(backupDir, basename(name)));
     }
     const started = appendDestructiveOpLog(logDir, {
       timestamp: new Date().toISOString(), op: "knowledge-align", phase: "started", agent: agentId, snapshot: opts.snapshot,
