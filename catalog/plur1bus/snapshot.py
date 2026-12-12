@@ -84,6 +84,11 @@ def _file_hash(path):
         return {"bytes": size, "sha256": digest.hexdigest(), "executable": os.name != "nt" and bool(before.st_mode & 0o111)}
 
 
+def _in_media_tree(relative: str) -> bool:
+    """Match only the top-level media tree, retaining the original path for copies."""
+    return relative.partition("/")[0].casefold() == "_media"
+
+
 def _inventory(root: Path, *, missing=False, exclude_media=False):
     if not root.exists():
         if missing:
@@ -105,7 +110,7 @@ def _inventory(root: Path, *, missing=False, exclude_media=False):
             relative = path.relative_to(root).as_posix()
             safe = resolve_inside(str(root), relative)
             if stat.S_ISDIR(metadata.st_mode):
-                if exclude_media and relative.casefold() == "_media":
+                if exclude_media and _in_media_tree(relative):
                     # Export only. Verification and restore inspect every payload entry.
                     children.remove(name)
                     continue
@@ -179,7 +184,7 @@ def _copy_tree(source, destination, inventory, *, media_source=None):
         for relative in inventory["directories"]:
             resolve_inside(str(destination), relative).mkdir(parents=True, exist_ok=True, mode=0o700)
     for relative, expected in inventory["files"].items():
-        origin = media_source if media_source is not None and relative.startswith("_media/") else source
+        origin = media_source if media_source is not None and _in_media_tree(relative) else source
         src = resolve_inside(str(origin), relative) if relative else origin
         dest = resolve_inside(str(destination), relative) if relative else destination
         dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -265,7 +270,7 @@ def verify_snapshot(snapshot: Path):
         if payload != item.get("inventory"):
             raise ValidationError("snapshot payload checksum mismatch")
         if (item["data"] and value.get("includeMedia") is False
-                and any(name.casefold() == "_media" for name in payload["directories"])):
+                and any(map(_in_media_tree, payload["directories"]))):
             raise ValidationError("unexpected media in a media-excluded snapshot")
     return value
 
@@ -311,10 +316,12 @@ def _restore_inventory(manifest, index, before):
     item = manifest["roots"][index]
     expected = item["inventory"]
     if (not item["data"] or not before or manifest.get("includeMedia")
-            or "_media" in expected["directories"] or "_media" not in before["directories"]):
+            or any(map(_in_media_tree, expected["directories"]))):
         return expected, False
-    directories = [p for p in before["directories"] if p == "_media" or p.startswith("_media/")]
-    files = {k: v for k, v in before["files"].items() if k.startswith("_media/")}
+    directories = [p for p in before["directories"] if _in_media_tree(p)]
+    if not directories:
+        return expected, False
+    files = {k: v for k, v in before["files"].items() if "/" in k and _in_media_tree(k)}
     return {**expected, "directories": sorted(expected["directories"] + directories),
             "files": {**expected["files"], **files}}, True
 

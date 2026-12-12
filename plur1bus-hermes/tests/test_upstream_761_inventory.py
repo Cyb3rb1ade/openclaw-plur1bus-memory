@@ -15,7 +15,7 @@ HERMES_REVIEWED_BLOBS = {
     # 7.27.3. Knowledge provider diagnostics omit the managed file even when enabled.
     "plur1bus-hermes/src/plur1bus_hermes/llm_diagnostics.py": "836662cbb469c688829cfeda94bd27fa88841b7a",
     "plur1bus-hermes/src/plur1bus_hermes/llm_cache.py": "684de92f6fb69ee0b445230427457db293b213b7",
-    "plur1bus-hermes/src/plur1bus_hermes/snapshot.py": "2d5b9a66f5428095a7ac93e7a8a52d10cbf9e37d",
+    "plur1bus-hermes/src/plur1bus_hermes/snapshot.py": "6c61c8d5240707ded8fba7fc7f144ac3679fc626",
     "plur1bus-hermes/src/plur1bus_hermes/cognition.py": "e23d07645869b5470dc89ad35532d4a7e3f9c582",
     "plur1bus-hermes/src/plur1bus_hermes/knowledge.py": "c649a6601fe29a437427379e5f9c47773f7ea873",
     "plur1bus-hermes/src/plur1bus_hermes/mood.py": "16dc1acabca8dbb2e8c6221f2ca75fb58f909723",

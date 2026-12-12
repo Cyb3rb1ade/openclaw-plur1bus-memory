@@ -40,6 +40,26 @@ def exported(sample):
     return sample
 
 
+@pytest.mark.parametrize("name", ["_Media", "_MEDIA"])
+def test_excluded_media_keep_current_bytes_and_directory_case(sample, name):
+    data, config, bundle = sample
+    blob = data / name / "profile" / "asset.bin"
+    blob.parent.mkdir(parents=True)
+    blob.write_bytes(b"old")
+    ordinary = data / "_media-extra" / "asset.bin"
+    ordinary.parent.mkdir()
+    ordinary.write_bytes(b"backed up")
+    exported(sample)
+    assert not (bundle / "0" / name).exists()
+    blob.write_bytes(b"current")
+    ordinary.write_bytes(b"changed")
+    plan = api.plan_restore(bundle, [data], [config])
+    api.restore_snapshot(bundle, [data], [config], confirmation=plan["confirmation"], stopped=True)
+    assert name in {entry.name for entry in data.iterdir()}
+    assert blob.read_bytes() == b"current"
+    assert ordinary.read_bytes() == b"backed up"
+
+
 def restore(sample, *, mutate=True):
     data, config, bundle = exported(sample)
     if mutate:
