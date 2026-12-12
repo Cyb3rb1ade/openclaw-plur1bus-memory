@@ -39,10 +39,12 @@ import {
   fitKnowledgeBatchSize,
   dropIncompleteTail,
   knowledgeBodyFitsBudget,
+  knowledgeEntryLine,
   resolveKnowledgeUpdateMaxTokens,
   resolveKnowledgeUpdateTimeoutMs,
   verifyIntegratedMemories,
 } from "../../lib/knowledge-update-budget.js";
+import { liveKnowledgeBudget } from "../config/live-config.js";
 import { markKnowledgePendingVerifyFailures } from "../knowledge/knowledge-pending.js";
 import { callLlmChecked } from "../runtime/llm-calls.js";
 import { LLM_RESULT_CACHE_PURPOSES } from "../../lib/llm-result-cache.js";
@@ -1069,6 +1071,7 @@ export function createMemoryTools(ctx) {
             }
 
             const today = new Date().toISOString().slice(0, 10);
+            const { cap } = liveKnowledgeBudget(host, agentId, cfg.schicht15);
             // One compaction call, shared by the pre-pass for bodies that do not
             // fit and the pass after integration.
             // `maxRatio`: the pre-pass only needs room for one card, so any real
@@ -1080,7 +1083,7 @@ export function createMemoryTools(ctx) {
               // line target is tighter (never below 40 %, the collapse floor is 35 %).
               const targetRatio = Math.min(0.7, Math.max(0.4, targetLines / bodyLineCount));
               const targetChars = Math.max(100, Math.round((body.length * targetRatio) / 100) * 100);
-              const compactionBudget = resolveKnowledgeUpdateMaxTokens(body, { floor: 4000 });
+              const compactionBudget = resolveKnowledgeUpdateMaxTokens(body, { floor: 4000, cap });
               // Plain editing task: the role and the "this is a file, not a chat"
               // note go in the system message, the request and the complete file in
               // the user message (7.27.2: the old prompt made Haiku refuse).
@@ -1139,14 +1142,13 @@ export function createMemoryTools(ctx) {
             };
 
             let currentBody = storedCurrentBody;
-            const entryLine = (m) => `- category=${m.category}, importance=${m.importance.toFixed(1)}: ${m.text}`;
             const noteChars = params?.note ? String(params.note).length : 0;
             const noPendingBlock = `(no pending memories — manual trigger${params?.note ? `: ${params.note}` : ""})`;
             // How many cards (in queue order) fit one call together with the body;
             // without cards the note-only block must fit. 0 = nothing fits.
             const fittingBatch = () => (pendingTexts.length > 0
-              ? fitKnowledgeBatchSize(currentBody.length, pendingTexts.map((m) => entryLine(m).length), { noteChars })
-              : (knowledgeBodyFitsBudget(currentBody.length, noPendingBlock.length + noteChars) ? 1 : 0));
+              ? fitKnowledgeBatchSize(currentBody.length, pendingTexts.map((m) => knowledgeEntryLine(m).length), { noteChars, cap })
+              : (knowledgeBodyFitsBudget(currentBody.length, noPendingBlock.length + noteChars, cap) ? 1 : 0));
             let fitted = fittingBatch();
             if (fitted === 0) {
               // Not even the body plus one card fits one pass. Compact first, write
@@ -1173,10 +1175,10 @@ export function createMemoryTools(ctx) {
               pendingTexts = pendingTexts.slice(0, fitted);
             }
             const newEntriesBlock = pendingTexts.length > 0
-              ? pendingTexts.map(entryLine).join("\n")
+              ? pendingTexts.map(knowledgeEntryLine).join("\n")
               : noPendingBlock;
             const extraChars = newEntriesBlock.length + noteChars;
-            const integrationBudget = resolveKnowledgeUpdateMaxTokens(currentBody, { extraChars });
+            const integrationBudget = resolveKnowledgeUpdateMaxTokens(currentBody, { extraChars, cap });
             const integration = await callLlmChecked([
               {
                 role: "user",

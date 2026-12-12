@@ -1254,3 +1254,17 @@ test("direct dispatch passes a stopReason object result through", async () => {
   assert.equal(res.status, "ok");
   assert.equal(res.stopReason, "length");
 });
+
+test("a cold host does not cut a long knowledge update off after 180 seconds", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const route = resolveFeatureLlmRoute({ model: "anthropic/claude-haiku-5-5" }, {
+    feature: "schicht15",
+    runtimeLlm: { complete({ signal }) {
+      t.mock.timers.tick(850_000);
+      assert.equal(signal.aborted, false);
+      return { text: "done" };
+    } },
+  });
+  const result = await completeFeatureLlm([], route, { agentId: "cold-knowledge", timeoutMs: 900_000 });
+  assert.equal(result.status, "ok");
+});

@@ -233,7 +233,7 @@ export function createEngine(host, config, testOptions = {}) {
   };
   const rawPluginConfig = config || {};
   const namespacesExplicit = Object.hasOwn(rawPluginConfig, "namespaces");
-  let cfg = resolveEffectiveConfig(rawPluginConfig);
+  let cfg = resolveEffectiveConfig(rawPluginConfig, { logger: host.logger });
   const coordinatesLocalModelGeneration = capabilities.coordinatesLocalModelGeneration === true;
   const requiresActiveSharedModelOwner = typeof capabilities.registrationMode === "string"
     && capabilities.registrationMode !== "full";

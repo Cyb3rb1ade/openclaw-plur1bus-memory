@@ -156,6 +156,16 @@
       "advanced": true,
       "help": "Direct-transport HTTP headers (for example Authorization); masked as a whole. Plain values only, no SecretRef."
     },
+    "schicht15.knowledgeMaxTokens": {
+      "label": "KNOWLEDGE.md output token limit",
+      "advanced": true,
+      "help": "4000 to 128000 tokens per call. Defaults to 32000."
+    },
+    "schicht15.agents": {
+      "label": "KNOWLEDGE.md limits by agent",
+      "advanced": true,
+      "help": "Set knowledgeMaxTokens for an agent to override the global limit."
+    },
     "schicht15.apiKey": {
       "label": "Knowledge Promotion API Key",
       "sensitive": true,
@@ -2718,6 +2728,32 @@
           "minImportance": {
             "type": "number",
             "default": 0.7
+          },
+          "knowledgeMaxTokens": {
+            "type": "integer",
+            "minimum": 4000,
+            "maximum": 128000,
+            "default": 32000,
+            "description": "Maximum output tokens per KNOWLEDGE.md integration or compaction call. The actual request grows with the file and new entries."
+          },
+          "agents": {
+            "type": "object",
+            "description": "Per-agent overrides for knowledge_update. An absent value inherits the global limit.",
+            "propertyNames": {
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            },
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "knowledgeMaxTokens": {
+                  "type": "integer",
+                  "minimum": 4000,
+                  "maximum": 128000,
+                  "description": "Maximum KNOWLEDGE.md output tokens for this agent."
+                }
+              }
+            }
           },
           "maxPromotionsPerRun": {
             "type": "number",

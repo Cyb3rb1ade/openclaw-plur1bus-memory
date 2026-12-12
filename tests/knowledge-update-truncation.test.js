@@ -45,7 +45,8 @@ function currentBodyOf(params) {
   return prompt.slice(start, prompt.indexOf("\n\nNew memories to integrate"));
 }
 
-function fixture(t, { initialBody, maxPromotions } = {}) {
+// Keep the original refusal and pre-pass cases at their historical cap.
+function fixture(t, { initialBody, maxPromotions, budget = { knowledgeMaxTokens: 16_000 }, current } = {}) {
   const stateDir = makeTempDir("ku-trunc-state-");
   const workspaceDir = makeTempDir("ku-trunc-ws-");
   const calls = [];
@@ -55,7 +56,7 @@ function fixture(t, { initialBody, maxPromotions } = {}) {
     stateDir,
     logger: { warn: (l) => warnings.push(l), debug() {}, info() {} },
     config: () => ({ channels: { telegram: { allowFrom: ["42"] } } }),
-    runtime: { llm: {
+    runtime: { config: { current }, llm: {
       async complete(params) {
         calls.push(params);
         const out = state.behavior ? await state.behavior(params) : { text: currentBodyOf(params) + "\n" + cardLines(params).join("\n") };
@@ -70,7 +71,7 @@ function fixture(t, { initialBody, maxPromotions } = {}) {
     neo: { enabled: false }, gc: { enabled: false }, obsidianBridge: { enabled: false },
     dreaming: { enabled: false }, skillMiner: { enabled: false },
     merging: { enabled: false, autoApply: false },
-    schicht15: { enabled: true, ...(maxPromotions ? { maxPromotionsPerRun: maxPromotions } : {}) },
+    schicht15: { enabled: true, ...budget, ...(maxPromotions ? { maxPromotionsPerRun: maxPromotions } : {}) },
   }, { internals: { embeddings: hashEmbedder() } });
   t.after(() => engine.close());
   const internals = internalsOf(engine);
@@ -552,4 +553,29 @@ test("a non-refusal rejection (collapsed) is not retried", async (t) => {
   f.state.behavior = () => ({ text: "# Wissen\n- a\n- b", stopReason: "stop" });
   await f.run();
   assert.equal(f.calls.length, 1);
+});
+
+test("25k characters and 24 cards fit one integration at the new default", async (t) => {
+  const f = fixture(t, { initialBody: "y".repeat(25_000), maxPromotions: 24, budget: {} });
+  for (let i = 0; i < 24; i++) f.seed(liveCard(i));
+  await f.run();
+  assert.equal(f.calls.length, 1);
+  assert.equal(cardLines(f.calls[0]).length, 24);
+  assert.ok(f.calls[0].maxTokens > 16_000 && f.calls[0].maxTokens <= 32_000);
+  assert.equal(f.queue().length, 0);
+});
+
+test("each run reads the agent limit again for compaction and integration", async (t) => {
+  const settings = { knowledgeMaxTokens: 64000, agents: { curator: { knowledgeMaxTokens: 4000 } } };
+  const current = () => ({ plugins: { entries: { "memory-lancedb-namespaced": { config: { schicht15: settings } } } } });
+  const f = fixture(t, { initialBody: "y".repeat(55_000), current });
+  f.seed(CARD_A);
+  f.state.behavior = () => ({ text: "", stopReason: "length" });
+  await f.run();
+  assert.ok(isCompaction(f.calls[0]));
+  assert.equal(f.calls[0].maxTokens, 4000);
+  delete settings.agents.curator;
+  await f.run();
+  assert.ok(!isCompaction(f.calls[1]));
+  assert.ok(f.calls[1].maxTokens > 32000);
 });
