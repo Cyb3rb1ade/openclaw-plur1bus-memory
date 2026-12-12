@@ -8,9 +8,9 @@
  "configs": {
   "locomo-bl-jev2-k14-prod": {
    "files": [
-    "/root/plur1bus-bench-2611/results/locomo-bl-jev2-k14-prod-r1.jsonl",
-    "/root/plur1bus-bench-2611/results/locomo-bl-jev2-k14-prod-r2.jsonl",
-    "/root/plur1bus-bench-2611/results/locomo-bl-jev2-k14-prod-r3.jsonl"
+    "<bench>/results/locomo-bl-jev2-k14-prod-r1.jsonl",
+    "<bench>/results/locomo-bl-jev2-k14-prod-r2.jsonl",
+    "<bench>/results/locomo-bl-jev2-k14-prod-r3.jsonl"
    ],
    "reps": 3,
    "alle": {
