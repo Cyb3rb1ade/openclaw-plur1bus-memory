@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-import json
 import copy
+import hashlib
+import json
 import logging
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
 from .llm_diagnostics import LlmErrorReporter
-from .knowledge_completion import UnknownKnowledgeModel, classify_error, completion_metadata
+from .knowledge_completion import (
+    DuplicateKnowledgeRoute, UnknownKnowledgeModel, classify_error, completion_metadata,
+)
 from .credentials import profile_secret
 from .feature_models import configured_routes, knowledge_primary_model, resolve_feature_route
 from .health_watch import owner_key, record_failure
@@ -167,7 +170,8 @@ class InternalLlmBackend:
         return request, timeout, cache_request
 
     def complete_knowledge(self, messages: list[dict[str, str]], *, max_tokens: int,
-                           validate: Callable[[str, dict], bool], fallback_model: str | None = None) -> tuple[str, dict]:
+                           validate: Callable[[str, dict], bool], fallback_model: str | None = None,
+                           attempted_routes: set[bytes] | None = None) -> tuple[str, dict]:
         """Request a Markdown edit and return finish/usage metadata even on cache hits."""
         purpose = "knowledge-update"
         if self.experience is not None and not self.experience.allows_model(purpose):
@@ -178,6 +182,14 @@ class InternalLlmBackend:
             request, timeout, cache_request = self._prepare_request(
                 purpose, messages, knowledge_tokens=max_tokens, fallback_model=fallback_model,
             )
+            if attempted_routes is not None:
+                # Resolve aliases and profile-owned credentials before comparing transports.
+                # The one clarification on the primary is intentional.
+                identity = [cache_request[key] for key in ("endpoint", "model", "credential")]
+                digest = hashlib.sha256(json.dumps(identity).encode("utf-8")).digest()
+                if fallback_model is not None and digest in attempted_routes:
+                    raise DuplicateKnowledgeRoute()
+                attempted_routes.add(digest)
 
             def compute():
                 try:
@@ -193,7 +205,7 @@ class InternalLlmBackend:
             cache_request["validateResult"] = validate
             result = self.cache.get_or_compute_sync(cache_request, compute)
             return result["text"], result["usage"]
-        except UnknownKnowledgeModel:
+        except (UnknownKnowledgeModel, DuplicateKnowledgeRoute):
             raise
         except Exception as error:
             fields = self._errors.report(error, purpose)

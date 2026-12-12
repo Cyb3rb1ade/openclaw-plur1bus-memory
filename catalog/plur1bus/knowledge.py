@@ -19,7 +19,7 @@ from .validation import resolve_inside
 from .knowledge_budget import (
     assess_result, compaction_limits, drop_incomplete_tail, fit_batch, integrated, max_tokens, plan_batch, strip_fence, units,
 )
-from .knowledge_completion import complete_edit
+from .knowledge_completion import complete_edit, output_token_count
 from .valid_time import is_entry_live
 from .sensitivity import is_confidential
 
@@ -232,7 +232,7 @@ def edit_knowledge(backend: Any, body: str, card: str, *, confirmed: list[str], 
         def rejection(text: str, usage: dict) -> str | None:
             reason = assess_result(
                 current, text, stop=usage.get("stopReason"),
-                output_tokens=usage.get("completion_tokens", usage.get("output_tokens")),
+                output_tokens=output_token_count(usage),
                 limit=limit, compact=compact, pre=pre, cap=cap,
             )
             if reason:

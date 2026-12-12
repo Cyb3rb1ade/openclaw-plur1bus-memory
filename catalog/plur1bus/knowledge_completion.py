@@ -11,6 +11,16 @@ from .feature_models import display_model
 from .llm_cache import normalize_stop_reason
 
 
+class DuplicateKnowledgeRoute(RuntimeError):
+    """This edit has already tried the model under a different alias."""
+
+
+def output_token_count(usage: dict) -> int | float | None:
+    """Do not let a zero-valued compatibility field mask a near-limit completion."""
+    values = (usage.get(key) for key in ("completion_tokens", "output_tokens", "outputTokens", "completionTokens"))
+    return max((v for v in values if type(v) in (int, float) and 0 <= v < float("inf")), default=None)
+
+
 class UnknownKnowledgeModel(RuntimeError):
     """No implementation for a named model. Never used for authorization failures."""
 
@@ -101,15 +111,20 @@ def complete_edit(backend, messages, *, limit, compact, fallback_models, rejecti
     primary = display_model(getattr(backend, "knowledge_primary", None))
     fallbacks = list(dict.fromkeys(name for name in fallback_models if display_model(name) and name != primary))
     attempts = [None] * (2 if compact else 1) + fallbacks
+    attempted_routes = set()
     request = messages
     for index, model in enumerate(attempts):
         name = model or primary or "default"
         route = {"fallback_model": model} if model else {}
+        if fallbacks:
+            route["attempted_routes"] = attempted_routes
         try:
             text, usage = backend.complete_knowledge(
                 request, max_tokens=limit, validate=lambda t, u: rejection(t, u) is None, **route,
             )
             reason = rejection(text, usage)
+        except DuplicateKnowledgeRoute:
+            continue
         except UnknownKnowledgeModel:
             log.warning("Knowledge model not registered model=%s", name)
             if model and index + 1 < len(attempts):

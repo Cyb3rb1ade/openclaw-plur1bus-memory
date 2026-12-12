@@ -17,6 +17,9 @@ MODELS = ["main", "unregistered", "host/b", "host/b", "host/c"]
 CONFIG = {
     "llm": {"model": "main", "baseUrl": "https://a.invalid", "apiKey": "private-main"},
     "llmRouter": {"modelRoutes": {
+        "alias": {"model": "main", "baseUrl": "https://a.invalid/", "apiKey": "private-main"},
+        "alias2": {"model": "beta", "baseUrl": "https://b.invalid", "apiKey": "private-backup"},
+        "independent": {"model": "main", "baseUrl": "https://c.invalid", "apiKey": "private-main"},
         "host/b": {"model": "beta", "baseUrl": "https://b.invalid", "apiKey": "private-backup"},
         "host/c": {"model": "gamma", "baseUrl": "https://c.invalid"},
     }},
@@ -157,9 +160,10 @@ def test_contradictory_provider_markers_never_admit_bad_response(run, choice, to
     assert len(calls) == 2
 
 
-def test_rejected_results_are_recomputed(run):
+@pytest.mark.parametrize("field", ["completion_tokens", "output_tokens", "outputTokens", "completionTokens"])
+def test_rejected_results_are_recomputed(run, field):
     invoke, calls, cache = run
-    near_limit = {**response(TEXT), "usage": {"completion_tokens": 2999}}
+    near_limit = {**response(TEXT), "usage": {"completion_tokens": 0, field: 2999}}
     for _ in range(2):
         assert invoke(near_limit)["reason"] == "output-at-limit"
     for _ in range(3):
@@ -235,4 +239,19 @@ def test_no_integration_after_weak_pre_compaction_when_one_card_would_fit(run):
     invoke, calls, _ = run
     result = invoke(response(OLD.ljust(3560, "x")), before=OLD.ljust(3695, "x"))
     assert result["reason"] == "not-shorter"
+    assert len(calls) == 1
+
+
+def test_route_aliases_share_a_single_attempt_per_edit(run):
+    invoke, calls, _ = run
+    result = invoke(response("Sorry."), response("Sorry."), response(TEXT),
+                    models=["alias", "host/b", "alias2", "independent"])
+    assert result["ok"]
+    assert [c[0] for c in calls] == [f"https://{s}.invalid/chat/completions" for s in "abc"]
+    assert [c[2]["model"] for c in calls] == ["main", "beta", "main"]
+
+
+def test_last_alias_preserves_the_original_refusal(run):
+    invoke, calls, _ = run
+    assert invoke(response("Sorry."), models=["alias"])["reason"] == "refusal"
     assert len(calls) == 1
