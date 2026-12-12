@@ -3,7 +3,7 @@
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { MEDIA_VECTOR_DIM, mediaEmbeddingIdentity } from "../engine/store/media-db.js";
 import { fingerprintForProfile, normalizeProfile } from "../lib/local-inference/profiles.js";
@@ -160,7 +160,7 @@ describe("media room register", () => {
     writeRegister({ baseDbPath: dir, expectedEpoch: 0, active: entryOf(NEW, "generation-media-a") });
     const roots = resolveMediaRoots({ baseDbPath: dir });
     assert.equal(roots.legacy, false);
-    assert.equal(roots.active.tablesRoot(), generationDir);
+    assert.equal(roots.active.tablesRoot(), realpathSync(generationDir));
     assert.equal(resolveBlobRoot(dir, "bernd"), join(dir, "_media", "bernd", "blobs"), "the blob root never follows the register");
     assert.throws(() => resolveBlobRoot(dir, "../x"));
   });

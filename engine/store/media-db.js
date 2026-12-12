@@ -276,8 +276,19 @@ export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null
     if (process.platform === "win32") return;
     for (const path of [root, resolve(root, safeAgentId(agentId))]) {
       // The pool creates the agent directory lazily on some platforms (macOS): create it private now instead of failing on a missing one.
-      mkdirSync(path, { recursive: true, mode: 0o700 });
-      if (!lstatSync(path).isSymbolicLink()) securePath(path, { mode: 0o700 });
+      try {
+        mkdirSync(path, { recursive: true, mode: 0o700 });
+      } catch (error) {
+        if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR" && error?.code !== "EEXIST") throw error;
+      }
+      let stat;
+      try {
+        stat = lstatSync(path);
+      } catch (error) {
+        if (error?.code === "ENOENT" || error?.code === "ENOTDIR") continue;
+        throw error;
+      }
+      if (!stat.isSymbolicLink()) securePath(path, { mode: 0o700 });
     }
   }
 
@@ -285,9 +296,11 @@ export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null
     writeGate?.("media-store-open");
     const entry = poolsOf(root);
     entry.write ??= new PoolClass(root, MEDIA_VECTOR_DIM, logger, options(identity(), { writeGate }));
-    return entry.write.withDb(agentId, (db) => {
+    return entry.write.withDb(agentId, async (db) => {
       tightenDirectories(root, agentId);
-      return fn(db);
+      const result = await fn(db);
+      tightenDirectories(root, agentId);
+      return result;
     });
   }
 

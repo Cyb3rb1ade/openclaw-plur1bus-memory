@@ -199,7 +199,7 @@ describe("media intake: gates", () => {
     if (posix) { symlinkSync(outside, join(inbound, "link.jpg")); entries.push({ path: join(inbound, "link.jpg"), kind: "image" }); }
     const result = await run(onConfig(), [user(entries)]);
     assert.equal(result.counters.queued, 2, JSON.stringify(result.counters));
-    assert.deepEqual(jobs().map((j) => j.ref.path.split("/").pop()).sort(), ["flat.jpg", "own.jpg"]);
+    assert.deepEqual(jobs().map((j) => j.ref.path.split(/[\\/]/).pop()).sort(), ["flat.jpg", "own.jpg"]);
     assert.ok(result.counters.skippedPathoutside >= 4); assert.equal(result.counters.skippedPathnot_file, 1);
     if (posix) assert.equal(result.counters.skippedPathsymlink, 1);
   });

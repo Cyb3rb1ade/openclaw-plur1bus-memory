@@ -4,7 +4,7 @@
  */
 import { describe, it, after } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { MEDIA_VECTOR_DIM } from "../engine/store/media-db.js";
 import { fingerprintForProfile, normalizeProfile } from "../lib/local-inference/profiles.js";
@@ -78,7 +78,7 @@ describe("media store over generations", () => {
     assert.equal(before.builtEpoch(), 0);
     writeRegister({ baseDbPath: base, expectedEpoch: 0, active: entryOf(NEW, "generation-media-a"), retained: [retainedOf(OLD, LEGACY_MEDIA_GENERATION, "previous")] });
     const after2 = open(base, () => null);
-    assert.equal(after2.store.tablesRoot(AGENT), generationDir);
+    assert.equal(after2.store.tablesRoot(AGENT), realpathSync(generationDir));
     assert.equal(after2.builtEpoch(), 1);
     assert.equal(before.store.tablesRoot(AGENT), join(base, "_media"), "the pinned store keeps its root (no rebuild in the process)");
     assert.equal(after2.activeSpaceId(), identityId(identityOf(NEW)), "the register's identity wins over the resolver");
