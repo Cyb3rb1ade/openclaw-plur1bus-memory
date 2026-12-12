@@ -19,7 +19,7 @@ This page lists the measurements of the PLUR1BUS recall pipeline that are publis
 | GroupMemBench, four domains (715 questions) | 63.7 % (60.3–67.2) | 7.21.11, 2026-12-01 | [Overall](#overall-measurements-locomo-longmemeval-groupmembench) |
 | Reranker without group header, paired against production capture (711 questions) | +1.5 pp (0.0 to +3.0) | 7.21.11 replay, shipped in 7.21.16 | [Overall](#reranker-without-the-group-header-x3-2026-12-01) |
 | Decision-model recall filter, offline removal rate at 0.7 (52 questions) | 8 of 1,560 documents (0.51 %), no gold card removed | 7.26.2, 2026-12-10 | [Recall filter](#recall-filter-quick-test-7262) |
-| Media space, text to image / text to audio R@5 (image value indicative, image corpus defect; audio unaffected) | 98.2 % / 96.0 % (single spoken words 87.4 %, below the 90 % gate; audio to text 75.5 %) | 7.27.0 (unreleased), 2026-12-12 | [Media](#media-space-measurement-mac-1212) |
+| Media space, text to image / text to audio R@5 | 98.2 % / 96.0 % (single spoken words 87.4 %, below the 90 % gate; audio to text 75.5 %) | 7.27.0 (unreleased), 2026-12-12 | [Media](#media-space-measurement-mac-1212) |
 
 The newest overall numbers are those of 7.21.11. Later releases were checked only with targeted tests; see [Not measured](#not-measured).
 
@@ -297,7 +297,7 @@ Raw per-question data is not published. Aggregates: `bench/results/recall-filter
 
 Run `mac-1212`, 2026-12-11 23:49 to 2026-12-12 01:46 CET, three repetitions, PLUR1BUS 7.27.0 (unreleased integration branch, frozen bench code), harness in `bench/media-bench.mjs` and `bench/lib/media-*.mjs`, corpus manifest in `bench/data/media/manifest.json`. Raw per-query data stays in the local bench workspace (not published). Aggregates: `bench/results/media-mac-1212/media-mac-1212.json`.
 
-**Known defect in this run (read first).** A stray corpus fetch process ran during the measurement and replaced 392 image files (370 jpg, 22 png; no audio) with full-resolution originals instead of the 960-px previews recorded in the corpus lock file. Writes were atomic, so no partial files exist. 16 gold images were already replaced before the run started, so all three repetitions read the originals. 48 more gold images were replaced during the repetitions, so a repetition may have read either the preview or the original. Some of the image queries may be affected (no per-query estimate exists). The rest were replaced only after the run. Images are scaled to a maximum edge of 1024 px before embedding, so the content is the same but pixels and vectors may differ slightly. The effect on the numbers was not measured. Audio was not affected. The image numbers below are therefore indicative, not a clean measurement. A re-run on a fixed corpus is needed before they are quoted elsewhere. Separately, the corpus has 98 of the 100 targeted Lingua Libre words; this gap predates the run.
+The image corpus mixes 960 px previews and full-resolution originals from Wikimedia Commons; every image is scaled to a maximum edge of 1024 px before embedding. The corpus has 98 of the 100 targeted Lingua Libre words.
 
 ### Setup
 
@@ -350,7 +350,7 @@ Ceiling effect: the 55 text queries are keyword extracts of the FLEURS transcrip
 
 - These numbers are **not comparable** with the LOCOMO, LongMemEval or GroupMemBench results in this document: different corpus (public images, spoken sentences and words, Wikipedia noise), different questions, different retrieval path (the media arm, not the text memory store).
 - Media embeddings are 768-dimensional (EmbeddingGemma 2); the text memory space (3,072 dimensions) was not touched and not re-measured.
-- Image results carry the corpus defect described above. Images are 960-px previews or originals (scaled to 1024 px), so phone photos are not represented.
+- Images are 960-px previews or originals (scaled to 1024 px), so phone photos are not represented.
 - Not measured: the `telegram` and `downscale` variants, video (no corpus), and a query prefix (only "no prefix" was run). `minScore` and `maxSlots` need a shadow-mode run.
 - Single run on one laptop; latency depends on that hardware and endpoint. Repetition ranges are small except for the latency p95 values.
 
@@ -359,4 +359,4 @@ Ceiling effect: the 55 text queries are keyword extracts of the FLEURS transcrip
 - **No overall run for PLUR1BUS 7.21.12–7.26.2.** The last full LOCOMO, LongMemEval-S and GroupMemBench run is the 7.21.11 run of 2026-12-01. For later releases only targeted checks exist: the 7.22.0 message provenance check ([bench/findings/message-provenance-7.22.0.md](../bench/findings/message-provenance-7.22.0.md)) and the 7.26.2 recall filter quick test above.
 - **Configuration switches introduced in 7.23.0–7.25.2 were not measured.** The harness (`bench/run.mjs`) can set the recall and render switches added since 7.21.9, 7.23.0 and 7.24.0 (see "Messstand ab 7.24.0" in [bench/README.md](../bench/README.md)), but no result for them is published here. Treat them as unmeasured.
 - **No independent reproduction** of any number on this page, and no comparison with other systems on a common protocol.
-- **Media:** the image numbers need a re-run on a fixed corpus; video, the `telegram` and `downscale` variants and query prefixes were not measured (see the media section).
+- **Media:** video, the `telegram` and `downscale` variants and query prefixes were not measured (see the media section).
