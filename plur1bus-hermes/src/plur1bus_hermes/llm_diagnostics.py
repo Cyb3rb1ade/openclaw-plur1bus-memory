@@ -204,7 +204,9 @@ class LlmErrorReporter:
                            feature, fields["errorClass"], fields["errorHint"], fields.get("errorCode", "none"))
         except Exception:
             pass  # A foreign logging handler must not replace the LLM outcome.
-        if not self.enabled:
+        # A knowledge provider may echo the entire managed file in an error.
+        # Keep only the allowlisted operational fields, even with opt-in diagnostics.
+        if not self.enabled or purpose == "knowledge-update":
             return fields
         try:
             message, name, code = _error_fields(error)

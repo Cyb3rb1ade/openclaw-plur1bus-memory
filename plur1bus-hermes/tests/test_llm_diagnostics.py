@@ -123,6 +123,15 @@ class DiagnosticTests(unittest.TestCase):
             self.assertNotIn(self.secret, "".join(logs.output))
         self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_knowledge_error_never_persists_provider_echo_even_when_diagnostics_enabled(self):
+        reporter = self.reporter()
+        with self.assertLogs("plur1bus_hermes.llm_diagnostics") as logs:
+            reporter.report(RuntimeError("verbatim private knowledge body"), "knowledge-update")
+        self.assertNotIn("verbatim private knowledge body", "".join(logs.output))
+        self.assertEqual(self.files(), [])
+        reporter.report(RuntimeError("ordinary diagnostic"), "query-refinement")
+        self.assertEqual(len(self.files()), 1)
+
     def test_opt_in_redacts_all_error_fields_and_normal_log_has_no_raw_data(self):
         error = RuntimeError("private prompt fragment; key=" + self.secret + "\nBearer sk-notconfiguredlongsecret\nhttps://user:password@host/path?token=querysecret")
         error.name = self.secret
