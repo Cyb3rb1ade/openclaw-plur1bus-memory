@@ -233,9 +233,15 @@ describe("verifyIntegratedMemories", () => {
 describe("assessCompactionResult", () => {
   const body = ("## Bereich\n" + Array.from({ length: 200 }, (_, i) => `- Eintrag ${i} mit Inhalt zur Planung`).join("\n"));
   const lines = (n) => "## Bereich\n" + Array.from({ length: n }, (_, i) => `- verdichtet ${i} mit Inhalt`).join("\n");
-  it("accepts strong shortening (about 45 %) and an aggressive but real consolidation (<20 % with many bullets)", () => {
+  it("accepts strong shortening (about 45 %) but not a result below 35 % even with many bullets", () => {
     assert.equal(assessCompactionResult({ currentBody: body, compactedBody: body.slice(0, body.length * 0.45).replace(/\n[^\n]*$/, ""), stopReason: "stop" }).ok, true);
-    assert.equal(assessCompactionResult({ currentBody: body, compactedBody: lines(20), stopReason: "stop" }).ok, true);
+    assert.equal(assessCompactionResult({ currentBody: body, compactedBody: lines(20), stopReason: "stop" }).reason, "collapsed");
+  });
+  it("maxRatio lets the caller accept a smaller gain, but never no gain", () => {
+    const ninetyFive = body.slice(0, body.length * 0.95).replace(/\n[^\n]*$/, "");
+    assert.equal(assessCompactionResult({ currentBody: body, compactedBody: ninetyFive }).reason, "not-shorter");
+    assert.equal(assessCompactionResult({ currentBody: body, compactedBody: ninetyFive, maxRatio: 0.98 }).ok, true);
+    assert.equal(assessCompactionResult({ currentBody: body, compactedBody: body, maxRatio: 5 }).reason, "not-shorter");
   });
   it("rejects empty, truncated, incomplete, not-shorter, collapsed and heading-less results", () => {
     assert.equal(assessCompactionResult({ currentBody: body, compactedBody: "  " }).reason, "empty");
@@ -245,7 +251,7 @@ describe("assessCompactionResult", () => {
     assert.equal(assessCompactionResult({ currentBody: body, compactedBody: lines(50) + "\n- **2026-" }).reason, "incomplete-last-line");
     assert.equal(assessCompactionResult({ currentBody: body, compactedBody: body.slice(0, body.length * 0.95) }).reason, "not-shorter");
     assert.equal(assessCompactionResult({ currentBody: body, compactedBody: lines(3) }).reason, "collapsed");
-    assert.equal(assessCompactionResult({ currentBody: body, compactedBody: lines(50).replace("## Bereich\n", "") }).reason, "lost-headings");
+    assert.equal(assessCompactionResult({ currentBody: body, compactedBody: lines(110).replace("## Bereich\n", "") }).reason, "lost-headings");
   });
 });
 

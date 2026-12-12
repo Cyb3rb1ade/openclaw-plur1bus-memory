@@ -387,7 +387,7 @@ test("a single card larger than the budget takes the compaction path", async (t)
   const f = fixture(t, { initialBody: body });
   const huge = "Riesenkarte Projekt Zeta " + "Detail Planung ".repeat(1_100);
   f.seed(huge);
-  const compacted = Array.from({ length: 40 }, (_, i) => `- verdichtet ${i} ${"y".repeat(60)}`).join("\n");
+  const compacted = Array.from({ length: 40 }, (_, i) => `- verdichtet ${i} ${"y".repeat(250)}`).join("\n");
   f.state.behavior = (p) => (isCompaction(p)
     ? { text: compacted, stopReason: "stop" }
     : { text: currentBodyOf(p) + "\n" + cardLines(p).join("\n"), stopReason: "stop" });
@@ -401,4 +401,90 @@ test("zero pending without a note does nothing and calls no LLM", async (t) => {
   const res = await f.run();
   assert.match(res.content[0].text, /No pending memories/);
   assert.equal(f.calls.length, 0);
+});
+
+// --- 7.27.1 review findings --------------------------------------------------
+
+test("a compaction after integration that drops an integrated card is not adopted; the card stays in the file", async (t) => {
+  const longBody = Array.from({ length: 230 }, (_, i) => `- Zeile ${i} mit Inhalt zur Planung und Infrastruktur Nummer ${i}`).join("\n");
+  const f = fixture(t, { initialBody: longBody });
+  f.seed(CARD_A);
+  // 60 % of the body, 140 lines, but without the new card.
+  const lossy = Array.from({ length: 140 }, (_, i) => `- verdichtet ${i} Planung und Infrastruktur Nummer ${i} und mehr Text dazu`).join("\n");
+  f.state.behavior = (p) => (isCompaction(p)
+    ? { text: lossy, stopReason: "stop" }
+    : { text: currentBodyOf(p) + "\n" + CARD_A, stopReason: "stop" });
+  const res = await f.run();
+  assert.ok(f.calls.some(isCompaction), "compaction ran");
+  assert.match(res.content[0].text, /1 memories integrated/);
+  assert.match(f.read(), /Hetzner Falkenstein/, "stamped card is in the written file");
+  assert.ok(!/verdichtet 139/.test(f.read()), "lossy compaction discarded");
+  assert.ok(f.warnings.some((w) => /missing from the compacted text/.test(w)));
+  assert.equal(f.queue().length, 0);
+});
+
+test("a compaction after integration that keeps every card is still adopted", async (t) => {
+  const longBody = Array.from({ length: 230 }, (_, i) => `- Zeile ${i} mit Inhalt zur Planung und Infrastruktur Nummer ${i}`).join("\n");
+  const f = fixture(t, { initialBody: longBody });
+  f.seed(CARD_A);
+  const good = Array.from({ length: 140 }, (_, i) => `- verdichtet ${i} Planung und Infrastruktur Nummer ${i} und mehr Text dazu`).join("\n") + "\n" + CARD_A;
+  f.state.behavior = (p) => (isCompaction(p)
+    ? { text: good, stopReason: "stop" }
+    : { text: currentBodyOf(p) + "\n" + CARD_A, stopReason: "stop" });
+  await f.run();
+  assert.match(f.read(), /verdichtet 139/);
+  assert.match(f.read(), /Hetzner Falkenstein/);
+});
+
+test("pre-pass: a dense body compacted by only ~5 % is accepted when it makes room for a card", async (t) => {
+  const body = Array.from({ length: 100 }, (_, i) => `- Zeile ${i} ${"y".repeat(242)}`).join("\n");
+  assert.ok(body.length > 25_200 && body.length < 25_600, `body ${body.length}`);
+  const f = fixture(t, { initialBody: body });
+  f.seed(CARD_A);
+  const compacted = Array.from({ length: 100 }, (_, i) => `- Zeile ${i} ${"y".repeat(228)}`).join("\n");
+  assert.ok(compacted.length / body.length > 0.92 && compacted.length / body.length < 0.96);
+  f.state.behavior = (p) => (isCompaction(p)
+    ? { text: compacted, stopReason: "stop" }
+    : { text: currentBodyOf(p) + "\n" + CARD_A, stopReason: "stop" });
+  const res = await f.run();
+  assert.ok(isCompaction(f.calls[0]));
+  assert.match(res.content[0].text, /1 memories integrated/);
+  assert.equal(f.queue().length, 0);
+  assert.ok(!f.warnings.some((w) => /Operator-Eingriff/.test(w)));
+});
+
+test("pre-pass: a result that is not shorter at all is still rejected", async (t) => {
+  const body = Array.from({ length: 100 }, (_, i) => `- Zeile ${i} ${"y".repeat(242)}`).join("\n");
+  const f = fixture(t, { initialBody: body });
+  f.seed(CARD_A);
+  const before = f.read();
+  f.state.behavior = () => ({ text: body, stopReason: "stop" });
+  await f.run();
+  assert.equal(f.read(), before);
+  assert.ok(f.warnings.some((w) => /reason=not-shorter/.test(w)));
+});
+
+test("a compaction below 35 % is rejected even with many lines (7.27.0 floor kept)", async (t) => {
+  const body = Array.from({ length: 150 }, (_, i) => `- Zeile ${i} ${"y".repeat(170)}`).join("\n");
+  const f = fixture(t, { initialBody: body });
+  f.seed(CARD_A);
+  const before = f.read();
+  const tiny = Array.from({ length: 40 }, (_, i) => `- verdichtet ${i} ${"y".repeat(20)}`).join("\n");
+  assert.ok(tiny.length / body.length < 0.2);
+  f.state.behavior = () => ({ text: tiny, stopReason: "stop" });
+  await f.run();
+  assert.equal(f.read(), before);
+  assert.ok(f.warnings.some((w) => /reason=collapsed/.test(w)));
+});
+
+test("the compaction prompt names the real line count and a target that fits it", async (t) => {
+  const body = Array.from({ length: 100 }, (_, i) => `- Zeile ${i} ${"y".repeat(242)}`).join("\n");
+  const f = fixture(t, { initialBody: body });
+  f.seed(CARD_A);
+  f.state.behavior = () => ({ text: "", stopReason: "stop" });
+  await f.run();
+  const prompt = f.calls[0].messages[0].content;
+  assert.ok(!prompt.includes(">200 lines"));
+  assert.match(prompt, /\(100 lines, \d+ characters\)/);
+  assert.match(prompt, /at most 70 lines/);
 });

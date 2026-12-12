@@ -26,7 +26,7 @@ test("the page is shipped, not ignored and states the rules that must not drift"
 test("configuration table, changelog and agent guide name the new keys and the sync section", () => {
   const configuration = read("docs/configuration.md");
   for (const key of ["skillMiner.hostSync.enabled", "skillMiner.hostSync.minRefreshSeconds", "skillMiner.autoApplyMinConfidence"]) assert.ok(configuration.includes(`\`${key}\``), key);
-  const unreleased = read("CHANGELOG.md").split(/^## \[/m)[2];
+  const unreleased = read("CHANGELOG.md").split(/^## \[/m).find((section) => section.startsWith("7.27.0]"));
   assert.match(unreleased, /Skill-Workshop-Abgleich/);
   assert.match(unreleased, /Konfidenz-Schwelle/);
   assert.match(unreleased, /workshop_target_archived/);

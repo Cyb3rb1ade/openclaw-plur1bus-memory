@@ -2023,10 +2023,12 @@ Karten des Laufs nicht zusammen in ein Budget, nimmt der Lauf nur so viele Karte
 Karten verkleinert“); die übrigen bleiben offen und ohne Stempel. Erst wenn nicht
 einmal eine Karte neben den Bestand passt, wird zuerst verdichtet. Die Verdichtung
 hat eine eigene Prüfung: verworfen wird sie nur bei Abschneiden, leerer Antwort,
-weniger als 10 % Verkürzung, Zusammenbruch (unter 20 % des Bestands und weniger
-als 12 nichtleere Zeilen) oder verlorenen Überschriften; die 60-%-Regel gilt nur
-für die Integration. Nur in diesen Sackgassen steht im Log „Operator-Eingriff
-noetig“.
+weniger als 10 % Verkürzung (in der Vorverdichtung genügt jede echte Verkürzung,
+die Platz für eine Karte schafft), Zusammenbruch (unter 35 % des Bestands) oder
+verlorenen Überschriften; die 60-%-Regel gilt nur für die Integration. Die
+Verdichtung nach der Integration wird nur übernommen, wenn alle gerade
+übernommenen Karten darin noch stehen. Nur in den Sackgassen steht im Log
+„Operator-Eingriff noetig“.
 
 ---
 

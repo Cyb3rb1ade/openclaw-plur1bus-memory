@@ -1070,12 +1070,16 @@ export function createMemoryTools(ctx) {
             const today = new Date().toISOString().slice(0, 10);
             // One compaction call, shared by the pre-pass for bodies that do not
             // fit and the pass after integration.
-            const runCompaction = async (body) => {
+            // `maxRatio`: the pre-pass only needs room for one card, so any real
+            // shortening is accepted there; the pass after integration keeps 90 %.
+            const runCompaction = async (body, { maxRatio } = {}) => {
+              const bodyLineCount = body.split("\n").length;
+              const targetLines = Math.max(10, Math.min(150, Math.floor(bodyLineCount * 0.7)));
               const compactionBudget = resolveKnowledgeUpdateMaxTokens(body, { floor: 4000 });
               const compaction = await callLlmChecked([
                 {
                   role: "user",
-                  content: `The following KNOWLEDGE.md body has grown too large (>200 lines). Consolidate it thematically — do NOT simply truncate.\n\nRules:\n1. Keep ALL unique facts and decisions — lose no information.\n2. Group thematically related entries under a shared point.\n3. Structure: Domain → Category → consolidated fact (Context-Tree style).\n4. If multiple entries describe the same concept from different angles, write one entry covering all aspects.\n5. Keep the date of the oldest merged entry.\n6. Target: max 150 lines, achieved only through real consolidation.\n7. Return ONLY the updated Markdown body, NO YAML frontmatter, NO code block wrapper.\n\n${body}`,
+                  content: `The following KNOWLEDGE.md body has grown too large (${bodyLineCount} lines, ${body.length} characters). Consolidate it thematically — do NOT simply truncate.\n\nRules:\n1. Keep ALL unique facts and decisions — lose no information.\n2. Group thematically related entries under a shared point.\n3. Structure: Domain → Category → consolidated fact (Context-Tree style).\n4. If multiple entries describe the same concept from different angles, write one entry covering all aspects.\n5. Keep the date of the oldest merged entry.\n6. Target: at most ${targetLines} lines, achieved only through real consolidation.\n7. Return ONLY the updated Markdown body, NO YAML frontmatter, NO code block wrapper.\n\n${body}`,
                 },
               ], withDeterministicLlmContext(
                 schicht15LlmCfg,
@@ -1097,6 +1101,7 @@ export function createMemoryTools(ctx) {
                 stopReason: compaction?.stopReason,
                 outputTokens: compaction?.usage?.outputTokens,
                 maxTokens: compactionBudget,
+                maxRatio,
               });
               return { compacted, lines: compacted?.split("\n").length ?? Infinity, verdict };
             };
@@ -1115,7 +1120,7 @@ export function createMemoryTools(ctx) {
               // Not even the body plus one card fits one pass. Compact first, write
               // only a complete, clearly shorter result, then fit the batch again;
               // if nothing fits even now, the queue waits for the next run.
-              const pre = await runCompaction(currentBody);
+              const pre = await runCompaction(currentBody, { maxRatio: 0.98 });
               if (!pre.verdict.ok) {
                 host.logger.warn(`memory-lancedb-namespaced: knowledge_update nicht aufgerufen — Bestand (${currentBody.length} Zeichen) passt nicht in ein Ausgabebudget und die Verdichtung blieb ohne brauchbares Ergebnis (reason=${pre.verdict.reason}); KNOWLEDGE.md bleibt unveraendert, Operator-Eingriff noetig`);
                 return { content: [{ type: "text", text: "knowledge_update: body too large for one pass and compaction failed; KNOWLEDGE.md untouched, memories stay pending (manual compaction needed)." }] };
@@ -1204,9 +1209,17 @@ export function createMemoryTools(ctx) {
             // Compaction if >200 lines
             if (finalBody.split("\n").length > 200) {
               const { compacted, lines: compactedLines, verdict: compactionVerdict } = await runCompaction(finalBody);
-              if (compacted && compactionVerdict.ok && compactedLines <= 150) {
+              // The cards were verified against the text before compaction; the
+              // compacted text must still show every one of them, otherwise a
+              // card would be stamped and dequeued without being in the file.
+              const lostByCompaction = compacted && compactionVerdict.ok
+                ? verifyIntegratedMemories(compacted, verified).missing.length
+                : 0;
+              if (compacted && compactionVerdict.ok && compactedLines <= 150 && lostByCompaction === 0) {
                 finalBody = compacted;
                 host.logger.info(`memory-lancedb-namespaced: KNOWLEDGE.md compacted to ${compactedLines} lines`);
+              } else if (lostByCompaction > 0 && compactedLines <= 150) {
+                host.logger.warn(`memory-lancedb-namespaced: KNOWLEDGE.md compaction skipped: ${lostByCompaction} integrated memories missing from the compacted text`);
               } else {
                 host.logger.warn(compactionVerdict.ok
                   ? `memory-lancedb-namespaced: KNOWLEDGE.md compaction skipped: result (${compactedLines} lines) not ≤150`
