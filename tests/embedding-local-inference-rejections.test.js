@@ -61,7 +61,7 @@ describe("maintenance scripts reject local-inference", () => {
       plugins: { entries: { "memory-lancedb-namespaced": { config: { embedding: LI } } } },
     }));
     const result = spawnSyncBounded(process.execPath, [join(ROOT, "scripts", "reindex-provider.mjs"), "--from", "a", "--to", "b"], {
-      env: { ...process.env, HOME: home }, encoding: "utf8",
+      env: { ...process.env, HOME: home, USERPROFILE: home }, encoding: "utf8",
     });
     assert.equal(result.status, 1);
     assert.match(result.stderr, MESSAGE);

@@ -2,6 +2,7 @@
  * Media space, instance part (B1-2): selector needs, egress per purpose, media probe and depth probe, canary, slot roles, routes.
  * Fake servers only (tests/helpers/local-inference-fake.js); no model, no binary, no gateway key.
  */
+import { pathToFileURL } from "node:url";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -454,7 +455,7 @@ test("off-parity: a text-only instance reports no media fields and resolves no m
     const hook = `import { appendFileSync } from "node:fs"; export async function resolve(s, c, n) { const out = await n(s, c); if (/media-probe|embedding-media-inference/.test(out.url)) appendFileSync(${JSON.stringify(log)}, out.url + "\\n"); return out; }`;
     writeFileSync(join(dir, `${name}-boot.mjs`), `import { register } from "node:module"; register("data:text/javascript," + encodeURIComponent(${JSON.stringify(hook)}), import.meta.url);`);
     writeFileSync(join(dir, `${name}.mjs`), child(text));
-    const out = spawnSync(process.execPath, ["--import", join(dir, `${name}-boot.mjs`), join(dir, `${name}.mjs`)], { encoding: "utf8", timeout: 20000 });
+    const out = spawnSync(process.execPath, ["--import", pathToFileURL(join(dir, `${name}-boot.mjs`)).href, join(dir, `${name}.mjs`)], { encoding: "utf8", timeout: 20000 });
     assert.equal(out.status, 0, out.stderr);
     return { result: JSON.parse(out.stdout), resolved: existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean) : [] };
   };

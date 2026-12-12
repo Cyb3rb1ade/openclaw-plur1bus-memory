@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { requestCanary } from "../scripts/localInferenceCanary.mjs";
 import { CANARY_TEXT } from "../lib/local-inference/probe-adapters.js";
 import { normalizeProfile } from "../lib/local-inference/profiles.js";
@@ -10,7 +11,7 @@ import { PROFILE, startFake, unitVector } from "./helpers/local-inference-fake.j
 import { makeTempDir } from "./helpers/temp-dir.js";
 
 const profile = normalizeProfile(PROFILE);
-const script = new URL("../scripts/localInferenceCanary.mjs", import.meta.url).pathname;
+const script = fileURLToPath(new URL("../scripts/localInferenceCanary.mjs", import.meta.url));
 
 function run(args, env = {}) {
   return new Promise((resolve) => {
