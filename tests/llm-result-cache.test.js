@@ -1051,3 +1051,60 @@ test("a result with stopReason length is not stored, a stop result is", async ()
   assert.equal((await cache.getOrCompute(request(), ok)).text, "ok-3");
   assert.equal((await cache.getOrCompute(request(), ok)).text, "ok-3");
 });
+
+test("persistent knowledge validation receives the original stop and usage on replay", async (t) => {
+  if (!(await hasNodeSqlite())) return t.skip("node:sqlite unavailable");
+  const dir = makeTempDir("plur1bus-llm-cache-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const req = request({ purpose: LLM_RESULT_CACHE_PURPOSES.KNOWLEDGE_UPDATE, maxTokens: 3000 });
+  const first = createLlmResultCache({ persist: true, baseDbPath: dir });
+  await first.getOrCompute(req, async () => ({ text: "complete", stopReason: "stop", usage: { outputTokens: 2999 } }));
+  await first.close();
+  const reopened = createLlmResultCache({ persist: true, baseDbPath: dir });
+  try {
+    const validateResult = (text, value) => text === "complete" && value?.stopReason === "stop"
+      && value.usage.outputTokens === 2999;
+    const hit = await reopened.getOrCompute({ ...req, validateResult }, async () => ({ text: "unexpected miss" }));
+    assert.equal(hit.text, "complete");
+    assert.equal(hit.stopReason, "stop");
+    assert.equal(hit.usage.outputTokens, 2999);
+  } finally {
+    await reopened.close();
+  }
+});
+
+test("an older database gains stop metadata without losing other cached values or inventing a stop", async (t) => {
+  if (!(await hasNodeSqlite())) return t.skip("node:sqlite unavailable");
+  const { DatabaseSync } = await import("node:sqlite");
+  const dir = makeTempDir("plur1bus-llm-legacy-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const req = request({ purpose: LLM_RESULT_CACHE_PURPOSES.KNOWLEDGE_UPDATE, maxTokens: 3000 });
+  const first = createLlmResultCache({ persist: true, baseDbPath: dir });
+  await first.getOrCompute(req, async () => ({ text: "legacy", usage: { outputTokens: 2999 } }));
+  await first.getOrCompute(request(), async () => ({ text: "retained" }));
+  await first.close();
+
+  const db = new DatabaseSync(join(dir, "llm-result-cache-v1", "agent-a.db"));
+  try {
+    db.exec("ALTER TABLE llm_results DROP COLUMN stop_reason");
+  } finally {
+    db.close();
+  }
+
+  let calls = 0;
+  for (let run = 0; run < 2; run++) {
+    const cache = createLlmResultCache({ persist: true, baseDbPath: dir });
+    try {
+      const validateResult = (_, value) => value.stopReason === "stop" || value.usage.outputTokens < 2940;
+      const fresh = await cache.getOrCompute({ ...req, validateResult }, async () => {
+        calls++;
+        return { text: "fresh", stopReason: "stop", usage: { outputTokens: 2999 } };
+      });
+      assert.equal(fresh.text, "fresh");
+      assert.equal((await cache.getOrCompute(request(), async () => ({ text: "miss" }))).text, "retained");
+    } finally {
+      await cache.close();
+    }
+  }
+  assert.equal(calls, 1);
+});
