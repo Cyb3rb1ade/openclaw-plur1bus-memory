@@ -22,12 +22,14 @@
  * night), through the fixed, truncation-safe path.
  *
  *   node scripts/knowledge-align.mjs --all
- *   node scripts/knowledge-align.mjs --agent main --show-ids
+ *   node scripts/knowledge-align.mjs --agent <id> --show-ids
  *   node scripts/knowledge-align.mjs --all --apply --snapshot ~/.openclaw/.snapshots/plur1bus-YYYYMMDD-HHMMSS
  *
  * Options:
  *   --agent <id>             repeatable; agent whose workspace is aligned
- *   --all                    main, bernhardine, heisenberg
+ *   --all                    every agent of the OpenClaw config that has a
+ *                            workspace (resolved as for --agent); agents
+ *                            without one are skipped
  *   --since <YYYY-MM-DD>     only promotions stamped from this day on
  *                            (default 2026-10-30)
  *   --dry-run                default: read and count, write nothing; works
@@ -36,8 +38,9 @@
  *   --snapshot <dir>         existing snapshot directory (scripts/backup-
  *                            snapshot.sh) that holds the agent's store
  *   --show-ids               print the ids of the memories that would be
- *                            re-queued; only for agent main (refused for
- *                            others: other people's data)
+ *                            re-queued; only together with exactly one
+ *                            --agent (refused with --all or several agents:
+ *                            other people's data). Ids only, never text
  *   --config <file>          default ~/.openclaw/openclaw.json (read-only)
  *   --base <dir>             default plugin dbPath or
  *                            ~/.openclaw/memory/lancedb-namespaced
@@ -45,7 +48,7 @@
  *   --allow-running-gateway  only for copies outside ~/.openclaw
  *
  * Output is numbers only: never memory text, ids or titles (except
- * --show-ids for main). The audit entry (destructive-ops.jsonl next to the
+ * --show-ids with a single --agent). The audit entry (destructive-ops.jsonl next to the
  * store, op "knowledge-align") holds counts, the snapshot path and the backup
  * directory only.
  *
@@ -83,8 +86,8 @@ import { checkApplyPreconditions, isInsideDir } from "./neo-origin-backfill.mjs"
 
 const require = createRequire(import.meta.url);
 
-/** The three operator agents `--all` selects. */
-export const ALL_AGENTS = Object.freeze(["main", "bernhardine", "heisenberg"]);
+/** OpenClaw's default agent id; it falls back to `agents.defaults.workspace`. */
+const DEFAULT_AGENT_ID = "main";
 /** First night of the truncation (about 2026-10-30). */
 export const DEFAULT_SINCE = "2026-10-30";
 /** Pending queue size (KNOWLEDGE_PENDING_CAP in engine/knowledge/knowledge-pending.js). */
@@ -122,6 +125,17 @@ function readJsonFile(path, label) {
 // ---------------------------------------------------------------------------
 
 /**
+ * --show-ids prints memory ids of one agent's store, so it is allowed only
+ * together with exactly one --agent (never with --all or several agents).
+ * @param {{showIds: boolean, all: boolean, agents: string[]}} opts
+ */
+function assertShowIdsScope(opts) {
+  if (opts.showIds && (opts.all || opts.agents.length !== 1)) {
+    throw new Error("--show-ids is allowed only with exactly one --agent (not with --all or several agents)");
+  }
+}
+
+/**
  * Parse the command line.
  * @param {string[]} argv arguments after the script name
  * @param {string} [home] home directory for the defaults
@@ -156,11 +170,8 @@ export function parseArgs(argv, home = homedir()) {
     else if (a === "--allow-running-gateway") opts.allowRunningGateway = true;
     else throw new Error(`unknown argument: ${a}`);
   }
-  if (opts.all) for (const id of ALL_AGENTS) if (!opts.agents.includes(id)) opts.agents.push(id);
-  if (opts.agents.length === 0) throw new Error("--agent <id> (repeatable) or --all is required");
-  if (opts.showIds && opts.agents.some((id) => id !== "main")) {
-    throw new Error("--show-ids is allowed for agent main only (other agents hold other people's data)");
-  }
+  if (opts.agents.length === 0 && !opts.all) throw new Error("--agent <id> (repeatable) or --all is required");
+  assertShowIdsScope(opts);
   return opts;
 }
 
@@ -185,13 +196,30 @@ export function resolveAgentPaths(opts) {
   }
   const limit = Number(pluginCfg.schicht15?.maxPromotionsPerRun);
   const limitFromConfig = Number.isFinite(limit) && limit > 0;
-  const agents = opts.agents.map((agentId) => {
+  const workspaceOf = (agentId) => {
     const entry = entries[agentId] || list.find((item) => item?.id === agentId) || null;
-    const workspace = entry?.workspace || (agentId === "main" ? config.agents?.defaults?.workspace : "");
-    if (typeof workspace !== "string" || !workspace.trim()) throw new Error(`agent ${agentId}: no workspace in ${opts.config}`);
+    const workspace = entry?.workspace || (agentId === DEFAULT_AGENT_ID ? config.agents?.defaults?.workspace : "");
+    return typeof workspace === "string" && workspace.trim() ? workspace : "";
+  };
+  const ids = [...opts.agents];
+  if (opts.all) {
+    const configured = [...Object.keys(entries), ...list.map((item) => item?.id), DEFAULT_AGENT_ID];
+    for (const candidate of configured) {
+      let id;
+      try { id = safeAgentId(candidate); } catch (error) {
+        process.stderr.write(`knowledge-align: skipping config agent with an invalid id (${describe(error)})\n`);
+        continue;
+      }
+      if (!ids.includes(id) && workspaceOf(id)) ids.push(id);
+    }
+  }
+  const agents = ids.map((agentId) => {
+    const workspace = workspaceOf(agentId);
+    if (!workspace) throw new Error(`agent ${agentId}: no workspace in ${opts.config}`);
     const workspaceDir = isAbsolute(workspace) ? workspace : resolve(configDir, workspace);
     return { agentId, workspaceDir, perRunLimit: limitFromConfig ? Math.floor(limit) : FALLBACK_PROMOTIONS_PER_RUN, limitFromConfig };
   });
+  if (agents.length === 0) throw new Error(`no agent with a workspace in ${opts.config}`);
   return { base, agents };
 }
 
@@ -466,7 +494,7 @@ export async function runKnowledgeAlign(opts, deps = {}) {
   const home = deps.home || homedir();
   const { base, agents } = resolveAgentPaths(opts);
   const resolved = { ...opts, base };
-  if (opts.showIds && agents.some((a) => a.agentId !== "main")) throw new Error("--show-ids is allowed for agent main only");
+  assertShowIdsScope({ showIds: opts.showIds, all: opts.all, agents: agents.map((a) => a.agentId) });
   if (opts.allowRunningGateway && isInsideDir(join(home, ".openclaw"), base)) {
     throw new Error("--allow-running-gateway is only allowed for a copy outside ~/.openclaw");
   }

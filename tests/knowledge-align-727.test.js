@@ -12,7 +12,7 @@ import { makeTempDir } from "./helpers/temp-dir.js";
 import { isKnowledgePromoted } from "../lib/jobs/schicht15-tracker.js";
 import { readKnowledgePendingSnapshot } from "../engine/knowledge/knowledge-pending.js";
 import {
-  PENDING_CAP, analyzeAgent, collectPromotions, inspectKnowledgeFile, parseArgs, runKnowledgeAlign,
+  PENDING_CAP, analyzeAgent, collectPromotions, inspectKnowledgeFile, parseArgs, resolveAgentPaths, runKnowledgeAlign,
 } from "../scripts/knowledge-align.mjs";
 
 const T_SINCE = Date.parse("2026-11-15T01:00:00Z");
@@ -32,10 +32,10 @@ function row(n, extra = {}) {
 }
 
 /**
- * Fixture: agent "main" with a workspace, promotions 1..5 since the cut and 6
+ * Fixture: agent "agent-a" with a workspace, promotions 1..5 since the cut and 6
  * before it, KNOWLEDGE.md showing only memory 1, a cut-off tail.
  */
-function fixture(t, { agentId = "main", body, memories, pending = [], promoted } = {}) {
+function fixture(t, { agentId = "agent-a", body, memories, pending = [], promoted } = {}) {
   const root = makeTempDir("plur1bus-kalign-");
   const workspaceDir = join(root, "workspace");
   const base = join(root, "memory", "lancedb-namespaced");
@@ -128,36 +128,55 @@ describe("knowledge-align: dry run", () => {
   });
 
   it("--since limits the promotions; unstamped ids are counted separately", () => {
-    const state = { promotedKnowledge: { "schicht15:/ws:main": { ids: ["a", "b", "c"], promotedAt: { a: T_SINCE, b: T_OLD } } } };
-    const p = collectPromotions(state, "main", Date.parse("2026-10-30T00:00:00Z"));
+    const state = { promotedKnowledge: { "schicht15:/ws:agent-a": { ids: ["a", "b", "c"], promotedAt: { a: T_SINCE, b: T_OLD } } } };
+    const p = collectPromotions(state, "agent-a", Date.parse("2026-10-30T00:00:00Z"));
     assert.deepEqual([...p.since.keys()], ["a"]);
     assert.equal(p.unstamped, 1);
     assert.equal(p.total, 3);
-    assert.equal(collectPromotions(state, "bernhardine", 0).total, 0);
+    assert.equal(collectPromotions(state, "agent-b", 0).total, 0);
   });
 });
 
 describe("knowledge-align: arguments", () => {
-  it("--show-ids is refused for any agent but main", async (t) => {
-    assert.throws(() => parseArgs(["--agent", "bernhardine", "--show-ids"]), /main only/);
-    assert.throws(() => parseArgs(["--all", "--show-ids"]), /main only/);
-    assert.throws(() => parseArgs(["--agent", "main", "--agent", "heisenberg", "--show-ids"]), /main only/);
-    assert.doesNotThrow(() => parseArgs(["--agent", "main", "--show-ids"]));
-    const fx = fixture(t, { agentId: "bernhardine" });
+  it("--show-ids is allowed only with exactly one --agent", async (t) => {
+    const refused = /exactly one --agent/;
+    assert.throws(() => parseArgs(["--all", "--show-ids"]), refused);
+    assert.throws(() => parseArgs(["--agent", "agent-a", "--agent", "agent-b", "--show-ids"]), refused);
+    assert.throws(() => parseArgs(["--agent", "agent-a", "--all", "--show-ids"]), refused);
+    assert.doesNotThrow(() => parseArgs(["--agent", "agent-b", "--show-ids"]));
+    const fx = fixture(t, { agentId: "agent-b" });
     const o = opts(fx);
     o.showIds = true;
-    await assert.rejects(runKnowledgeAlign(o, { loadMemories: fx.loadMemories }), /main only/);
+    o.all = true;
+    await assert.rejects(runKnowledgeAlign(o, { loadMemories: fx.loadMemories }), refused);
   });
 
-  it("--show-ids for main prints ids only", async (t) => {
-    const fx = fixture(t);
+  it("--show-ids with one agent prints ids only", async (t) => {
+    const fx = fixture(t, { agentId: "agent-b" });
     const report = await runKnowledgeAlign(opts(fx, ["--show-ids"]), { loadMemories: fx.loadMemories, now: T_SINCE + 1000 });
     assert.deepEqual(report.agents[0].ids.sort(), [uuid(2), uuid(3), uuid(4), uuid(5)].sort());
     assert.ok(!JSON.stringify(report).includes("Kubernetes"));
   });
 
-  it("--all selects the three agents; unknown arguments and bad dates fail", () => {
-    assert.deepEqual(parseArgs(["--all"]).agents, ["main", "bernhardine", "heisenberg"]);
+  it("--all selects every config agent that has a workspace; unknown arguments and bad dates fail", (t) => {
+    const root = makeTempDir("plur1bus-kalign-all-");
+    const config = join(root, "openclaw.json");
+    writeFileSync(config, JSON.stringify({
+      agents: {
+        defaults: { workspace: join(root, "ws-default") },
+        entries: { "agent-a": { workspace: join(root, "ws-a") }, "agent-b": { workspace: "ws-b" }, "agent-none": {} },
+        list: [{ id: "agent-c", workspace: join(root, "ws-c") }, { id: "agent-a", workspace: join(root, "ignored") }, { id: "../bad", workspace: join(root, "ws-x") }],
+      },
+    }));
+    const o = parseArgs(["--all", "--config", config, "--base", join(root, "base")]);
+    assert.deepEqual(o.agents, []);
+    const { agents } = resolveAgentPaths(o);
+    assert.deepEqual(agents.map((a) => a.agentId).sort(), ["agent-a", "agent-b", "agent-c", "main"]);
+    assert.equal(agents.find((a) => a.agentId === "agent-b").workspaceDir, join(root, "ws-b"));
+    assert.equal(agents.find((a) => a.agentId === "agent-a").workspaceDir, join(root, "ws-a"));
+    const withExplicit = resolveAgentPaths(parseArgs(["--all", "--agent", "agent-c", "--config", config]));
+    assert.equal(withExplicit.agents.filter((a) => a.agentId === "agent-c").length, 1);
+    assert.throws(() => resolveAgentPaths(parseArgs(["--agent", "agent-none", "--config", config])), /no workspace/);
     assert.throws(() => parseArgs(["--all", "--bogus"]), /unknown argument/);
     assert.throws(() => parseArgs(["--all", "--since", "gestern"]), /YYYY-MM-DD/);
     assert.throws(() => parseArgs([]), /--all is required/);
@@ -165,7 +184,7 @@ describe("knowledge-align: arguments", () => {
 });
 
 describe("knowledge-align: --apply", () => {
-  function snapshotFor(fx, agentId = "main") {
+  function snapshotFor(fx, agentId = "agent-a") {
     const snap = join(fx.root, "snap");
     mkdirSync(join(snap, "memory", "lancedb-namespaced", agentId), { recursive: true });
     return snap;
@@ -181,7 +200,7 @@ describe("knowledge-align: --apply", () => {
     await assert.rejects(runKnowledgeAlign(opts(fx, ["--apply", "--snapshot", snap]), { ...base, gatewayRunning: () => ({ running: true, systemd: "active", processes: [], unreadable: 0 }) }), /gateway is running/);
     const empty = join(fx.root, "empty-snap");
     mkdirSync(empty);
-    await assert.rejects(runKnowledgeAlign(opts(fx, ["--apply", "--snapshot", empty]), base), /holds no store for agent main/);
+    await assert.rejects(runKnowledgeAlign(opts(fx, ["--apply", "--snapshot", empty]), base), /holds no store for agent agent-a/);
     assert.equal(existsSync(join(fx.base, "..", ".adaptive-learning")), false, "nothing written");
     assert.equal(readKnowledgePendingSnapshot(fx.workspaceDir, { readOnly: true }).pending.length, 0);
   });
@@ -203,8 +222,8 @@ describe("knowledge-align: --apply", () => {
     assert.equal(readFileSync(fx.knowledge, "utf8"), knowledgeBefore, "KNOWLEDGE.md untouched");
 
     // The nightly run skips stamped memories: the requeued ones must be free now.
-    for (const n of [2, 3, 5]) assert.equal(isKnowledgePromoted(fx.workspaceDir, fx.workspaceDir, "main", uuid(n), null), false);
-    for (const n of [1, 4, 6]) assert.equal(isKnowledgePromoted(fx.workspaceDir, fx.workspaceDir, "main", uuid(n), null), true, "found, inactive and old stay stamped");
+    for (const n of [2, 3, 5]) assert.equal(isKnowledgePromoted(fx.workspaceDir, fx.workspaceDir, "agent-a", uuid(n), null), false);
+    for (const n of [1, 4, 6]) assert.equal(isKnowledgePromoted(fx.workspaceDir, fx.workspaceDir, "agent-a", uuid(n), null), true, "found, inactive and old stay stamped");
     const state = JSON.parse(readFileSync(join(fx.workspaceDir, "run-state.json"), "utf8"));
     assert.equal(state.other, "keep");
     assert.equal(state.promotedKnowledge[fx.key].count, state.promotedKnowledge[fx.key].ids.length);
@@ -233,7 +252,7 @@ describe("knowledge-align: --apply", () => {
     writeFileSync(join(fx.workspaceDir, ".adaptive-learning", "knowledge-pending.json"), JSON.stringify({
       schema: 2, pending: filler.map((id) => ({ key: `other:${id}`, sourceAgent: "other", memoryId: id, queuedAt: "2026-12-01T00:00:00Z", importance: 0.9 })),
     }));
-    const analysis = await analyzeAgent({ agentId: "main", workspaceDir: fx.workspaceDir, perRunLimit: 2 }, { since: "2026-10-30" }, { loadMemories: fx.loadMemories, now: T_SINCE + 1000 });
+    const analysis = await analyzeAgent({ agentId: "agent-a", workspaceDir: fx.workspaceDir, perRunLimit: 2 }, { since: "2026-10-30" }, { loadMemories: fx.loadMemories, now: T_SINCE + 1000 });
     assert.equal(analysis.counts.wouldRequeue, 1);
     assert.equal(analysis.counts.deferredByQueueCap, 3);
     const snap = snapshotFor(fx);
