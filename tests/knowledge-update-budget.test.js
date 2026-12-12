@@ -10,7 +10,9 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  assessCompactionResult,
   assessKnowledgeResult,
+  fitKnowledgeBatchSize,
   dropIncompleteTail,
   isTruncatedKnowledgeBody,
   knowledgeBodyFitsBudget,
@@ -140,11 +142,9 @@ describe("assessKnowledgeResult", () => {
     assert.equal(assessKnowledgeResult({ currentBody: body, updatedBody: body + "- **2026-12-11**: new thing\n", stopReason: "stop", outputTokens: 900, maxTokens: 6000 }).ok, true);
     assert.equal(assessKnowledgeResult({ currentBody: "", updatedBody: "# Fresh\n- a" }).ok, true);
   });
-  it("compaction: tolerates strong shortening but not a fragment", () => {
+  it("integration ignores the removed compact mode: 50 % is still shorter-than-before", () => {
     const big = "line of knowledge number x\n".repeat(300);
-    assert.equal(assessKnowledgeResult({ currentBody: big, updatedBody: big.slice(0, big.length * 0.5), mode: "compact" }).ok, true);
-    assert.equal(assessKnowledgeResult({ currentBody: big, updatedBody: big.slice(0, big.length * 0.2), mode: "compact" }).reason, "shorter-than-before");
-    assert.equal(assessKnowledgeResult({ currentBody: big, updatedBody: "short", stopReason: "length", mode: "compact" }).reason, "stop-reason-length");
+    assert.equal(assessKnowledgeResult({ currentBody: big, updatedBody: big.slice(0, big.length * 0.5), mode: "compact" }).reason, "shorter-than-before");
   });
   it("treats missing host fields as fail-open but keeps the line and length checks", () => {
     assert.equal(assessKnowledgeResult({ currentBody: body, updatedBody: body + "- fine\n" }).ok, true);
@@ -227,5 +227,47 @@ describe("verifyIntegratedMemories", () => {
   });
   it("cannot judge a card without distinctive terms and lets it pass", () => {
     assert.equal(verifyIntegratedMemories("x", [{ id: "z", text: "ja ok" }]).verified.length, 1);
+  });
+});
+
+describe("assessCompactionResult", () => {
+  const body = ("## Bereich\n" + Array.from({ length: 200 }, (_, i) => `- Eintrag ${i} mit Inhalt zur Planung`).join("\n"));
+  const lines = (n) => "## Bereich\n" + Array.from({ length: n }, (_, i) => `- verdichtet ${i} mit Inhalt`).join("\n");
+  it("accepts strong shortening (about 45 %) but not a result below 35 % even with many bullets", () => {
+    assert.equal(assessCompactionResult({ currentBody: body, compactedBody: body.slice(0, body.length * 0.45).replace(/\n[^\n]*$/, ""), stopReason: "stop" }).ok, true);
+    assert.equal(assessCompactionResult({ currentBody: body, compactedBody: lines(20), stopReason: "stop" }).reason, "collapsed");
+  });
+  it("maxRatio lets the caller accept a smaller gain, but never no gain", () => {
+    const ninetyFive = body.slice(0, body.length * 0.95).replace(/\n[^\n]*$/, "");
+    assert.equal(assessCompactionResult({ currentBody: body, compactedBody: ninetyFive }).reason, "not-shorter");
+    assert.equal(assessCompactionResult({ currentBody: body, compactedBody: ninetyFive, maxRatio: 0.98 }).ok, true);
+    assert.equal(assessCompactionResult({ currentBody: body, compactedBody: body, maxRatio: 5 }).reason, "not-shorter");
+  });
+  it("rejects empty, truncated, incomplete, not-shorter, collapsed and heading-less results", () => {
+    assert.equal(assessCompactionResult({ currentBody: body, compactedBody: "  " }).reason, "empty");
+    assert.equal(assessCompactionResult({ currentBody: body, compactedBody: lines(50), stopReason: "length" }).reason, "stop-reason-length");
+    assert.equal(assessCompactionResult({ currentBody: body, compactedBody: lines(50), stopReason: "max_tokens" }).reason, "stop-reason-length");
+    assert.equal(assessCompactionResult({ currentBody: body, compactedBody: lines(50), outputTokens: 990, maxTokens: 1000 }).reason, "output-at-limit");
+    assert.equal(assessCompactionResult({ currentBody: body, compactedBody: lines(50) + "\n- **2026-" }).reason, "incomplete-last-line");
+    assert.equal(assessCompactionResult({ currentBody: body, compactedBody: body.slice(0, body.length * 0.95) }).reason, "not-shorter");
+    assert.equal(assessCompactionResult({ currentBody: body, compactedBody: lines(3) }).reason, "collapsed");
+    assert.equal(assessCompactionResult({ currentBody: body, compactedBody: lines(110).replace("## Bereich\n", "") }).reason, "lost-headings");
+  });
+});
+
+describe("fitKnowledgeBatchSize", () => {
+  it("returns the largest batch that fits and 0 when not even one card fits or none exist", () => {
+    const cards = Array.from({ length: 24 }, () => 526);
+    const n = fitKnowledgeBatchSize(17_686, cards);
+    assert.ok(n >= 1 && n < 24);
+    assert.equal(knowledgeBodyFitsBudget(17_686, n * 526 + n - 1), true);
+    assert.equal(knowledgeBodyFitsBudget(17_686, (n + 1) * 526 + n), false);
+    assert.equal(fitKnowledgeBatchSize(17_686, cards.slice(0, 2)), 2);
+    assert.equal(fitKnowledgeBatchSize(17_686, [60_000]), 0);
+    assert.equal(fitKnowledgeBatchSize(17_686, []), 0);
+    assert.equal(fitKnowledgeBatchSize(30_000, cards), 0);
+  });
+  it("counts the curator note", () => {
+    assert.ok(fitKnowledgeBatchSize(17_686, [526, 526, 526], { noteChars: 6_000 }) < 3);
   });
 });
