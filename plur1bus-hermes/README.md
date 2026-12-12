@@ -322,8 +322,12 @@ available to profiles that select them.
 In **Settings → Media library**, enable the library and select images or audio.
 Review and save the suggested input size, stored file size, quota and the limits
 for the selected formats. In shadow mode you can validate files without storing
-or embedding them. Choose On to import media from the Media tab. The local
-service runs separately and is shared across profiles. Media search always
+or embedding them. Choose On to import media from the Media tab. The plugin
+does not read file paths mentioned in chat. Hermes sends a text summary of
+a multimodal turn to the memory provider. Use the Media tab to select the
+original file explicitly.
+
+The local service runs separately and is shared across profiles. Media search always
 uses 768 dimensions, even when text vectors have a smaller width. The text
 provider stays unchanged until you explicitly select and migrate it.
 
@@ -367,7 +371,9 @@ start of each confirmed edit.
 
 A refusal during compaction gives the primary model one clarification.
 On another refusal, or a refusal during integration, each configured fallback
-gets the original task once with the same token limit. Missing models generate
+gets the original task once with the same token limit. Aliases that resolve
+to the same endpoint, model and credentials share one attempt. A different
+endpoint can serve the same model independently. Missing models generate
 a warning. Timeouts, authorization failures, truncation and collapsed outputs
 end the attempt. Each additional provider receives the entire managed body
 and any new cards in the task, which can incur charges. Refusal logs contain
