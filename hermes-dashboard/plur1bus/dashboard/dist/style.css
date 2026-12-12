@@ -55,3 +55,27 @@
 .pb-media .pb-media-grid dd{font-size:18px;font-weight:550;margin:6px 0 0}
 .pb-media input::file-selector-button{border:1px solid var(--border,#555);background:var(--muted,transparent);border-radius:5px;color:inherit;padding:4px 8px;cursor:pointer}
 .pb-media .pb-review{padding:14px;border:1px solid var(--border,#555);border-radius:8px}
+.pb-page :is(.pb-media, .pb-number, .pb-review) button {
+  padding: .5rem .8rem;
+  border: 1px solid var(--border, #4c5565);
+  border-radius: .45rem;
+  background: var(--surface, transparent);
+  color: inherit;
+  font: inherit;
+  font-size: .875rem;
+  cursor: pointer;
+}
+.pb-page :is(.pb-media, .pb-number, .pb-review) button:enabled:hover {
+  border-color: currentColor;
+}
+.pb-page :is(.pb-media, .pb-number, .pb-review) button:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+}
+.pb-page :is(.pb-media, .pb-number, .pb-review) button:disabled {
+  opacity: .62;
+  cursor: default;
+}
+.pb-page .pb-number button:enabled { background: #4844a8; color: white; border-color: #7774cf; }
+.pb-page .pb-number { justify-content: space-between; }
+.pb-page .pb-number input { box-sizing: border-box; }

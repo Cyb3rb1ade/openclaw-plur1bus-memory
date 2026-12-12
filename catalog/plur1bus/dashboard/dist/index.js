@@ -179,7 +179,7 @@ function MediaPanel({ call, openSettings }) {
     const [notice, setNotice] = React.useState(""), [busy, setBusy] = React.useState(false);
     async function load() {
       try { setData(await json(german ? "/settings?language=de" : "/settings")); }
-      catch (_error) { setNotice("Settings unavailable for this authenticated profile."); }
+      catch (_error) { setNotice(tr("Settings unavailable for this authenticated profile.", "Die Einstellungen für dieses Profil konnten nicht geladen werden.")); }
     }
     React.useEffect(function () { load(); }, []);
     async function preview(identifier, value) {
@@ -189,7 +189,7 @@ function MediaPanel({ call, openSettings }) {
         setReview(await json("/settings/preview", { method: "POST",
           headers: { "Content-Type": "application/json", "X-Plur1bus-Confirm": "settings-preview" },
           body: JSON.stringify({ identifier, value, revision: data.revision }) }));
-      } catch (_error) { setNotice("Setting changed or unavailable. Refresh before reviewing again."); }
+      } catch (_error) { setNotice(tr("Setting changed or unavailable. Refresh before reviewing again.", "Die Einstellung hat sich geändert oder ist nicht verfügbar. Lade die Seite vor der Prüfung neu.")); }
       finally { setBusy(false); }
     }
     async function save() {
@@ -200,9 +200,9 @@ function MediaPanel({ call, openSettings }) {
           headers: { "Content-Type": "application/json", "X-Plur1bus-Confirm": "settings" },
           body: JSON.stringify({ identifier: review.identifier, value: review.value,
             revision: review.revision, nonce: review.nonce }) });
-        setNotice("Saved. Restart the Hermes gateway to activate; running state is not yet verified.");
+        setNotice(tr("Saved. Restart the Hermes gateway to activate these changes.", "Gespeichert. Starte das Hermes-Gateway neu, damit die Änderungen wirksam werden."));
         await load();
-      } catch (_error) { setNotice("Save rejected. Review the setting again."); }
+      } catch (_error) { setNotice(tr("Save rejected. Review the setting again.", "Speichern abgelehnt. Prüfe die Einstellung erneut.")); }
       finally { setReview(null); setBusy(false); }
     }
     const matchesSetting = setting => {
@@ -211,17 +211,17 @@ function MediaPanel({ call, openSettings }) {
         .some(value => String(value || "").toLocaleLowerCase().includes(query));
     };
     return React.createElement("section", { className: "pb-workshop", id: "pb-features", tabIndex: -1 },
-      React.createElement("h2", null, "Features, storage mode & task models"),
-      React.createElement("p", null, "Saved settings for the active profile — not a live gateway status. Empty model selection inherits the default."),
-      React.createElement("label", { className: "pb-search" }, "Search settings",
-        React.createElement("input", { type: "search", value: search, placeholder: "Name, description, or setting ID",
-          onChange: event => setSearch(event.target.value), "aria-label": "Search settings" })),
+      React.createElement("h2", null, tr("Features, storage mode & task models", "Funktionen, Speicherweise und Aufgabenmodelle")),
+      React.createElement("p", null, tr("Saved settings for the active profile. An empty model selection uses the default.", "Hier siehst du die gespeicherten Einstellungen des aktiven Profils. Ohne eigene Modellauswahl gilt der Standard.")),
+      React.createElement("label", { className: "pb-search" }, tr("Search settings", "Einstellungen suchen"),
+        React.createElement("input", { type: "search", value: search, placeholder: tr("Name, description, or setting ID", "Name, Beschreibung oder Einstellungs-ID"),
+          onChange: event => setSearch(event.target.value), "aria-label": tr("Search settings", "Einstellungen suchen") })),
       notice ? React.createElement("p", { role: "status" }, notice) : null,
       data ? React.createElement("div", null, [...new Set(data.settings.filter(matchesSetting).map(setting => setting.group || "Features"))].map(group =>
         React.createElement("details", { key: group, className: "pb-setting-group", open: Boolean(search.trim()) || group === "Speicherung" || group === "Storage" }, React.createElement("summary", null, group),
         data.settings.filter(setting => (setting.group || "Features") === group && matchesSetting(setting)).map(setting => React.createElement("div", { key: setting.id, className: "pb-setting-row" },
         React.createElement("div", null, React.createElement("label", { htmlFor: "pb-" + setting.id }, setting.label || setting.id),
-          React.createElement("p", { id: "pb-help-" + setting.id, className: "pb-setting-help" }, setting.description || "Setting for the active profile.")),
+          React.createElement("p", { id: "pb-help-" + setting.id, className: "pb-setting-help" }, setting.description || tr("Setting for the active profile.", "Einstellung für das aktive Profil."))),
         setting.editor === 'text' || (Number.isInteger(setting.minimum) && (setting.suggestion || setting.choices?.length === 0))
           ? React.createElement(ValueEditor, { key: data.revision, setting, busy: busy || data.readOnly, preview }) :
         Number.isInteger(setting.minimum) ? React.createElement("div", null,
@@ -232,13 +232,13 @@ function MediaPanel({ call, openSettings }) {
         React.createElement("select", { id: "pb-" + setting.id, "aria-describedby": "pb-help-" + setting.id, disabled: busy, value: String(setting.choices.indexOf(setting.value)),
           onChange: event => preview(setting.id, setting.choices[Number(event.target.value)]) },
         setting.choices.map((value, index) => React.createElement("option", { key: index, value: String(index) },
-          value === "" ? "Inherit default" : value === true ? "Enabled" : value === false ? "Disabled" : setting.choiceLabels?.[value] || String(value))))))))) : null,
-      data && !data.settings.some(matchesSetting) ? React.createElement("p", { role: "status" }, "No matching settings.") : null,
+          value === "" ? tr("Inherit default", "Standard übernehmen") : value === true ? tr("Enabled", "An") : value === false ? tr("Disabled", "Aus") : setting.choiceLabels?.[value] || String(value))))))))) : null,
+      data && !data.settings.some(matchesSetting) ? React.createElement("p", { role: "status" }, tr("No matching settings.", "Keine passenden Einstellungen.")) : null,
       review ? React.createElement("div", { className: "pb-review" },
         React.createElement("p", null, "Agent " + review.agentId + ": " + review.identifier + " → " + String(review.value)),
-        React.createElement("p", null, "Requires a gateway restart. No memory records will be migrated or deleted."),
-        React.createElement("button", { disabled: busy, onClick: () => setReview(null) }, "Cancel"),
-        React.createElement("button", { disabled: busy, onClick: save }, "Confirm save")) : null);
+        React.createElement("p", null, tr("Requires a gateway restart. No memory records will be migrated or deleted.", "Erfordert einen Gateway-Neustart. Die gespeicherten Erinnerungen bleiben unverändert.")),
+        React.createElement("button", { disabled: busy, onClick: () => setReview(null) }, tr("Cancel", "Abbrechen")),
+        React.createElement("button", { disabled: busy, onClick: save }, tr("Confirm save", "Speichern bestätigen"))) : null);
   }
 
   function StatusPage() {
