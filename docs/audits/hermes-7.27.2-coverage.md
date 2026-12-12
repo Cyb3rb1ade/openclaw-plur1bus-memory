@@ -4,13 +4,18 @@ The starting point is the published 7.26.0-hermes.0 distribution. The reviewed
 OpenClaw input is [merge of PR 323 at 5bc13d9dd1](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/commit/5bc13d9dd133eef674e3deb4a3c0f20042d7a5e6).
 The [complete inventory](hermes-7.27.2-upstream-commits.tsv) records the commit,
 parents and subject for all 242 commits since v7.26.0 (223 non-merge commits,
-399 files). Check the upstream tag against this pin before public release.
+399 files). The published v7.27.2 tag resolves to this exact commit.
 
 ## Source and runtime
 
 The distribution retains the JavaScript sources, bundled Control UI and
-OpenClaw adapter. The only difference under lib, engine, adapter and
-dist/control-ui is a trailing blank line in lib/local-inference/runtime.js.
+OpenClaw adapter. The differences under lib, engine, adapter and
+dist/control-ui are a trailing blank line in lib/local-inference/runtime.js
+and [PR 324](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/pull/324).
+The latter tolerates a transaction file pruned during a Lance size estimate.
+The native media store stages new vectors outside the write transaction.
+It rechecks the generation and surviving IDs and digests at cutover.
+Deleted rows stay deleted on rollback. New uploads require a fresh plan.
 The upstream inventory tests verify the package-specific differences under
 scripts and tests separately. Hermes uses its own Python runtime, Dashboard
 and Desktop extension. Including an OpenClaw command in npm does not expose

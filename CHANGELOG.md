@@ -13,6 +13,7 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 - Ein optionaler LiteRT-LM-Dienst verarbeitet Text, Bild und Audio für mehrere Profile. Die Medienindizes sind voneinander getrennt. Automatischer Medien-Recall ist auf private lokale Hauptsitzungen beschränkt.
 - KNOWLEDGE.md prüft Modellabsagen, Abbrüche und den Erhalt freigegebener Inhalte. Der Offline-Abgleich legt fehlende Karten erneut zur Prüfung vor.
 - Die gestufte Embedding-Migration prüft auch die separate Metadatentabelle. Die Profilzuordnung der Zugangsdaten bleibt erhalten. Die HTTP-Pfade für Retrieval folgen keinen Umleitungen.
+- Während der Medien-Neuindizierung bleiben Löschungen und Bereinigung möglich. Der Wechsel prüft den Bestand erneut. Die mitgelieferte OpenClaw-Version enthält außerdem den [Fix für parallel bereinigte Lance-Transaktionen](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/pull/324).
 - [Abdeckung und Unterschiede zu OpenClaw](docs/audits/hermes-7.27.2-coverage.md).
 
 ## [7.27.2] — 2026-12-12

@@ -14,6 +14,9 @@ SOURCE_PATHS = ("index.js", "adapter/openclaw", "engine", "lib", "scripts", "tes
 # Hermes pack exclusions, portable validation fixtures, version assertions,
 # and normalized trailing blanks.
 REVIEWED_JS_BLOBS = {
+    # Upstream PR 324. A pruned Lance transaction must not abort a media copy.
+    "lib/reembedding/lance-backend.js": "62f5a6c542c36988982cb2913def0030bfe872f2",
+    "tests/reembedding-lance-backend.test.js": "f6699717968c2c7fb472d03e078e7591197e241b",
     "lib/local-inference/runtime.js": "7c26df7f66893673cdc8b3c278f711869f7f13b1",
     "scripts/lib/deploy-integrity.mjs": "684fe0c0d0f0e7f83ec5424439c1cce2fc72282a",
     "tests/db-adapter-timeouts.test.js": "019aa6650d7b272a13d3acdcdde53e2a34532f7b",
