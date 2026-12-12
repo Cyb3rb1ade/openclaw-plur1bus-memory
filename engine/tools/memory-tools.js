@@ -35,6 +35,7 @@ import { isUserBoundKnowledgeSource, selectStalePendingKeys } from "../../lib/kn
 import {
   assessKnowledgeResult,
   assessCompactionResult,
+  stripOuterCodeFence,
   fitKnowledgeBatchSize,
   dropIncompleteTail,
   knowledgeBodyFitsBudget,
@@ -1111,7 +1112,7 @@ export function createMemoryTools(ctx) {
                   },
                   { agentId },
                 ));
-                const compacted = compaction?.text;
+                const compacted = typeof compaction?.text === "string" ? stripOuterCodeFence(compaction.text) : compaction?.text;
                 // Own acceptance check: a good compaction is far shorter than the
                 // body, so the integration's "shorter-than-before" rule must not apply.
                 const verdict = assessCompactionResult({
@@ -1204,7 +1205,7 @@ export function createMemoryTools(ctx) {
               },
               { agentId },
             ));
-            const updated = integration?.text;
+            const updated = typeof integration?.text === "string" ? stripOuterCodeFence(integration.text) : integration?.text;
 
             if (!updated) {
               return { content: [{ type: "text", text: "knowledge_update: LLM returned empty result." }] };

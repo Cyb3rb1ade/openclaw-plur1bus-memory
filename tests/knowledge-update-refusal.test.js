@@ -84,3 +84,43 @@ test("an already cached refusal is not replayed when the call validates", async 
   assert.equal(calls, 1);
   assert.ok(r.text.startsWith("## Infrastruktur"));
 });
+
+// --- 7.27.2 review findings --------------------------------------------------
+import { assessKnowledgeResult, stripOuterCodeFence } from "../lib/knowledge-update-budget.js";
+
+test("integration: a refusal is rejected even when the stored body is tiny", () => {
+  const refusal = "I can’t integrate this because the supplied text is not a file. Please provide it again.";
+  for (const currentBody of ["- a thing\n- other thing", "", "- ok"]) {
+    assert.deepEqual(assessKnowledgeResult({ currentBody, updatedBody: refusal, stopReason: "stop" }), { ok: false, reason: "refusal" });
+  }
+  assert.equal(assessKnowledgeResult({ currentBody: "- a\n- b", updatedBody: "- a\n- b\n- c", stopReason: "stop" }).ok, true);
+});
+
+test("integration: structured body answered with prose only is rejected", () => {
+  const r = assessKnowledgeResult({ currentBody: "# A\n- a", updatedBody: "Alles erledigt, die Datei ist aktuell.", stopReason: "stop" });
+  assert.equal(r.reason, "refusal");
+});
+
+test("compaction: a body that starts with prose does not force a heading/bullet start", () => {
+  const b = ["Stand der Notizen, gepflegt von Bernd.", "", ...Array.from({ length: 30 }, (_, i) => `- Eintrag ${i} ${"x".repeat(40)}`)].join("\n");
+  const kept = ["Stand der Notizen, gepflegt von Bernd.", "", ...Array.from({ length: 18 }, (_, i) => `- Eintrag ${i} ${"x".repeat(40)}`)].join("\n");
+  assert.deepEqual(assessCompactionResult({ currentBody: b, compactedBody: kept, stopReason: "stop" }), { ok: true });
+  // still a refusal when the answer is prose only or opens like a refusal
+  assert.equal(assessCompactionResult({ currentBody: b, compactedBody: "Das kann ich so nicht umsetzen.\n".repeat(20), stopReason: "stop" }).reason, "refusal");
+  assert.equal(assessCompactionResult({ currentBody: b, compactedBody: "I can't do this.\n" + kept, stopReason: "stop" }).reason, "refusal");
+});
+
+test("compaction: an outer code fence is ignored for the check and stripped", () => {
+  const b = body();
+  const good = goodCompaction(b);
+  const fenced = "```markdown\n" + good + "\n```";
+  assert.deepEqual(assessCompactionResult({ currentBody: b, compactedBody: fenced, stopReason: "stop" }), { ok: true });
+  assert.equal(stripOuterCodeFence(fenced), good);
+  assert.equal(stripOuterCodeFence("- a\n```js\nx\n```\n- b"), "- a\n```js\nx\n```\n- b");
+  assert.equal(stripOuterCodeFence(undefined), "");
+});
+
+test("compaction: body starting with heading still requires heading/bullet first line", () => {
+  const b = body();
+  assert.equal(assessCompactionResult({ currentBody: b, compactedBody: "Hier ist die Datei:\n" + goodCompaction(b), stopReason: "stop" }).reason, "refusal");
+});
