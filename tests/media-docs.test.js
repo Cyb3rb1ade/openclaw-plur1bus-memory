@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { DEPLOY_FILES } from "../scripts/lib/deploy-integrity.mjs";
@@ -64,12 +66,39 @@ test("the media docs are shipped and tracked", () => {
   assert.ok(existsSync(new URL("docs/media-space.md", root)));
 });
 
-test("every runtime file the media packages added is in DEPLOY_FILES and exists", () => {
-  const added = execFileSync("git", ["diff", "--name-status", "0ffa0d42", "HEAD"], { cwd: root, encoding: "utf8" })
-    .split("\n").filter(line => line.startsWith("A\t")).map(line => line.slice(2))
-    .filter(file => /^(lib|engine|adapter)\//.test(file) && !file.endsWith(".md"));
-  assert.ok(added.length > 20);
-  for (const file of added) {
+function addedSinceBaseline() {
+  try {
+    return execFileSync("git", ["diff", "--name-status", "0ffa0d42", "HEAD"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
+      .split("\n").filter(line => line.startsWith("A\t")).map(line => line.slice(2));
+  } catch {
+    return null; // shallow checkout: the baseline commit is not available
+  }
+}
+
+test("every runtime file the media packages added is in DEPLOY_FILES and exists", t => {
+  // History-free check: every runtime file in the media directory is deployed, and every deployed file exists.
+  const rootDir = fileURLToPath(root);
+  const onDisk = [];
+  const walk = dir => {
+    for (const entry of readdirSync(join(rootDir, dir), { withFileTypes: true })) {
+      const rel = `${dir}/${entry.name}`;
+      if (entry.isDirectory()) walk(rel);
+      else if (/\.(js|mjs|cjs)$/.test(entry.name)) onDisk.push(rel);
+    }
+  };
+  walk("lib/media");
+  assert.ok(onDisk.length > 5);
+  for (const file of onDisk) assert.ok(DEPLOY_FILES.includes(file), `${file} missing in DEPLOY_FILES`);
+  for (const file of DEPLOY_FILES) assert.ok(existsSync(new URL(file, root)), `${file} listed in DEPLOY_FILES but missing`);
+
+  const added = addedSinceBaseline();
+  if (added === null) {
+    t.diagnostic("git baseline 0ffa0d42 unavailable (shallow checkout); only the history-free check ran");
+    return;
+  }
+  const runtime = added.filter(file => /^(lib|engine|adapter)\//.test(file) && !file.endsWith(".md"));
+  assert.ok(runtime.length > 20);
+  for (const file of runtime) {
     assert.ok(existsSync(new URL(file, root)), file);
     assert.ok(DEPLOY_FILES.includes(file), `${file} missing in DEPLOY_FILES`);
   }
