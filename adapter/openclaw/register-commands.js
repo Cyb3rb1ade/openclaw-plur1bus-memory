@@ -44,7 +44,7 @@ import { createCompactionRunner, isPartitionId } from "../../lib/setup/control-u
 import { registerControlUiRuntime } from "../../lib/setup/control-ui-plugin-runtime.js";
 import { renderDecisionLine } from "../../lib/decision/describe.js";
 import { renderExperienceLine } from "../../lib/setup/experience-onboarding.js";
-import { applyControlUiWriteAction, createCaptureChunkingMutator, createCompactionModelMutator, createPendingCompactionModels, createJevApiKeyMutator, createConfirmationStore, createEmbeddingProfileMutator, createFeatureModelMutator, createChatModelMutator, createFormTokenStore, createRerankerMutator, RERANKER_CHOICES, createExperienceMutator as createControlUiExperienceMutator, createSettingMutator, createTemperamentMutator, rerankerKeyConfigured } from "../../lib/setup/control-ui-write.js";
+import { applyControlUiWriteAction, createCaptureChunkingMutator, createCompactionModelMutator, createPendingCompactionModels, createJevApiKeyMutator, createConfirmationStore, createEmbeddingProfileMutator, createFeatureModelMutator, createChatModelMutator, createFormTokenStore, createRerankerMutator, RERANKER_CHOICES, createExperienceMutator as createControlUiExperienceMutator, createSettingMutator, createKnowledgeBudgetMutator, createTemperamentMutator, rerankerKeyConfigured } from "../../lib/setup/control-ui-write.js";
 import { registerFeatureCronNativeDispatch, loadOpenClawPluginSdkRuntime } from "../../lib/setup/feature-cron-plugin-runtime.js";
 import { resolveAgentWorkspaceDir } from "../../lib/setup/memory-host-runtime.js";
 import { describeVaultCandidates, registerObsidianVaultRuntime } from "../../lib/setup/obsidian-vault-plugin-runtime.js";
@@ -76,7 +76,7 @@ import { applyEpistemicStatusToLanceDb } from "../../engine/store/memory-db.js";
 import { principalFromMemoryContext } from "../../engine/identity/principal.js";
 import { isMemoryOpError } from "../../engine/memory-ops/errors.js";
 import { agentContextFromCommand } from "./turn-principal.js";
-import { livePluginConfig } from "../../engine/config/live-config.js";
+import { liveKnowledgeBudget, livePluginConfig, publishKnowledgeBudget } from "../../engine/config/live-config.js";
 import { createExperienceMutator } from "../../lib/setup/experience-levels.js";
 import { isHumanTurn } from "../../lib/command-origin.js";
 import { applyExperienceOverlay } from "../../lib/setup/experience-overlay.js";
@@ -904,6 +904,11 @@ export function registerChatCommands(ctx) {
       loadModelSession: () => loadOpenClawPluginSdkRuntime("model-session-runtime"),
     });
     const setCompactionModel = createCompactionModelMutator({ api, pending: pendingCompactionModels });
+    const setKnowledgeBudget = createKnowledgeBudgetMutator({
+      api,
+      readHost: () => livePluginConfig(host) ?? api.pluginConfig,
+      onWritten: publishKnowledgeBudget,
+    });
     // Same key as /plur1bus temperament; a plugin-config write, so the
     // saved-vs-running marker covers the reload lag (no overlay needed).
     const setTemperament = createTemperamentMutator({ api, validate: resolveEffectiveConfig });
@@ -997,6 +1002,7 @@ export function registerChatCommands(ctx) {
           setChatModel,
           setCompactionModel,
           setTemperament,
+          setKnowledgeBudget,
           setExperience,
           experienceScopes,
           setCaptureChunking,
@@ -1247,6 +1253,7 @@ export function registerChatCommands(ctx) {
         return buildControlPlaneProjection({
           config: cfg,
           experienceRaw: liveExperienceRaw(),
+          knowledgeBudgetFor: (agentId) => liveKnowledgeBudget(host, agentId, api.pluginConfig?.schicht15),
           hostConfig: api.config,
           liveHostConfig: pendingCompactionModels.overlay(host.runtime?.config?.current?.() ?? null),
           supersessionRecall: supersession.mode === "off"

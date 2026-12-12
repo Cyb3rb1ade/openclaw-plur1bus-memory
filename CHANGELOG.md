@@ -11,6 +11,10 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 Korrektur zu 7.27.1. Die Verdichtung der KNOWLEDGE.md wurde von Haiku verweigert („I can't produce this consolidation ...“), und die Absage wurde 24 Stunden im Ergebnis-Cache gehalten. Absagen werden jetzt erkannt und nicht mehr gecacht, und die Prüfung gilt auch für die Integration.
 
+### Geändert
+
+- **Ausgabebudget für KNOWLEDGE.md** – `knowledge_update` kann je Modellaufruf standardmäßig 32.000 statt 16.000 Token ausgeben. Das Limit lässt sich global und je Agent zwischen 4.000 und 128.000 Token einstellen. Im Dashboard unter „Modelle & Agenten“ gilt eine Änderung für den jeweiligen Chat-Agenten ab dem nächsten Lauf.
+
 ### Behoben
 
 - **Verdichtung von Haiku verweigert:** Der Verdichtungs-Auftrag ist als schlichte Bearbeitungsaufgabe formuliert. Eine Antwort, die wie eine Absage beginnt oder nur aus Fließtext statt aus Überschriften und Aufzählungen besteht, wird als `refusal` verworfen.
