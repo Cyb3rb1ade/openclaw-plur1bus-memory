@@ -3,9 +3,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   embeddingCatalogBySha, EMBEDDING_MODELS, LITERT_MODELS, litertCatalogModel, VISION_MODELS, visionCatalogModel,
@@ -148,6 +148,11 @@ function installer(t, overrides = {}) {
   return { install, calls, downloads, stateRoot };
 }
 
+// The product may report the realpath of the temp dir (macOS: /var -> /private/var); accept either spelling of the state root.
+function isUnder(path, root) {
+  return [root, realpathSync(root)].some(prefix => path.startsWith(prefix + sep));
+}
+
 test("installer: python 3.12 is checked with -I, venv, hash-pinned offline pip install from the state-folder lock, pip check, model import", async () => {
   const { install, calls, downloads, stateRoot } = installer(null);
   const wheels = makeTempDir("litert-wheels-");
@@ -158,7 +163,7 @@ test("installer: python 3.12 is checked with -I, venv, hash-pinned offline pip i
   assert.deepEqual(downloads, [FAKE_MODEL.url]);
   const pipInstall = calls.find(call => call.args.includes("install"));
   const lockPath = pipInstall.args[pipInstall.args.indexOf("-r") + 1];
-  assert.ok(lockPath.startsWith(stateRoot), "pip reads the hash-checked copy in the state folder, not the repo file");
+  assert.ok(isUnder(lockPath, stateRoot), "pip reads the hash-checked copy in the state folder, not the repo file");
   assert.equal(sha(readFileSync(lockPath)), LITERT_LOCK_SHA256);
   assert.deepEqual(pipInstall.args.slice(0, 4), ["-I", "-m", "pip", "install"]);
   for (const flag of ["--require-hashes", "--only-binary", ":all:", "--no-deps", "--no-index"]) assert.ok(pipInstall.args.includes(flag), flag);
@@ -172,12 +177,12 @@ test("installer: python 3.12 is checked with -I, venv, hash-pinned offline pip i
   assert.equal(env.PIP_NO_INPUT, "1");
   assert.equal(env.PIP_DISABLE_PIP_VERSION_CHECK, "1");
   assert.equal(env.PATH, "/usr/bin:/bin");
-  assert.ok(env.HOME.startsWith(stateRoot) && env.TMPDIR.startsWith(stateRoot) && env.PIP_CACHE_DIR.startsWith(stateRoot));
+  assert.ok(isUnder(env.HOME, stateRoot) && isUnder(env.TMPDIR, stateRoot) && isUnder(env.PIP_CACHE_DIR, stateRoot));
   assert.deepEqual(Object.keys(env).filter(key => /KEY|TOKEN|SECRET/i.test(key)), []);
   const prepared = await install.prepare(FAKE_MODEL.id);
   assert.ok(prepared.executable.endsWith(join("venv", "bin", "litert-lm")));
   assert.equal(prepared.requestModel, "embeddinggemma2,cpu");
-  assert.ok(prepared.home.startsWith(stateRoot));
+  assert.ok(isUnder(prepared.home, stateRoot));
   if (process.platform !== "win32") assert.equal(statSync(join(stateRoot, "_local-inference", "_litert")).mode & 0o777, 0o700);
   assert.deepEqual(readdirSync(join(stateRoot, "_local-inference", "_litert", "dl")), [], "the downloaded source is removed after the import");
   assert.equal(install.status(FAKE_MODEL.id).state, "ready");

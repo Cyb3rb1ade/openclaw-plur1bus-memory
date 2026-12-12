@@ -309,9 +309,12 @@ describe("media re-embedding (spec v2 chapter 11)", () => {
   });
 
   it("the roots keep media generations apart from the text state root", () => {
-    const roots = resolveMediaReembeddingRoots({ baseDbPath: "/data/db", stateRoot: "/data/state" });
-    assert.equal(roots.activeRoot, resolve("/data/db", "_media"));
-    assert.equal(roots.stateRoot, resolve("/data/state", "media-space"));
+    // Absolute, platform-native inputs: the product joins what it is given (activeRoot = <base>/_media, stateRoot = <state>/media-space).
+    const base = resolve("/data/db");
+    const state = resolve("/data/state");
+    const roots = resolveMediaReembeddingRoots({ baseDbPath: base, stateRoot: state });
+    assert.equal(roots.activeRoot, join(base, "_media"));
+    assert.equal(roots.stateRoot, join(state, "media-space"));
     assert.throws(() => resolveMediaReembeddingRoots({ baseDbPath: "", stateRoot: "/x" }));
   });
 

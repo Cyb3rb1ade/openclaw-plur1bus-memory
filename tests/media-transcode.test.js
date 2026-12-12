@@ -146,7 +146,9 @@ describe("ffmpeg-Aufruf (Fake)", () => {
     }
     const call = fake.call();
     assert.equal(JSON.stringify(call.env).includes("geheim"), false, "kein Schlüssel im Kind");
-    assert.deepEqual(Object.keys(call.env).sort(), ["HOME", "LANG", "LC_ALL", "PATH", "TMPDIR"]);
+    // macOS CoreFoundation injects __CF_USER_TEXT_ENCODING into every process; it is not passed by the product.
+    const childKeys = Object.keys(call.env).filter(key => !(process.platform === "darwin" && key === "__CF_USER_TEXT_ENCODING"));
+    assert.deepEqual(childKeys.sort(), ["HOME", "LANG", "LC_ALL", "PATH", "TMPDIR"]);
     assert.equal(call.env.TMPDIR, call.cwdDir);
     assert.equal(call.cwd.endsWith(call.cwdDir.split("/").pop()) || call.cwd === call.cwdDir || /plur1bus-ffmpeg-/.test(call.cwd), true, "Arbeitsverzeichnis ist der Temp-Ordner");
   });
