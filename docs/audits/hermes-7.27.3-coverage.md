@@ -9,10 +9,11 @@ parents and subject for all 246 commits since v7.26.0 (227 non-merge commits,
 ## Source and runtime
 
 The distribution retains the JavaScript sources, bundled Control UI and
-OpenClaw adapter. The differences under lib, engine, adapter and
-dist/control-ui are a trailing blank line in lib/local-inference/runtime.js
-and [PR 324](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/pull/324).
-The latter tolerates a transaction file pruned during a Lance size estimate.
+OpenClaw adapter. The reviewed JS differences include a trailing blank line in lib/local-inference/runtime.js,
+[PR 324](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/pull/324)
+for sizing tables during Lance cleanup, and
+[PR 326](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/pull/326)
+for completion status, provider selection and knowledge cache validation.
 The native media store stages new vectors outside the write transaction.
 It rechecks the generation and surviving IDs and digests at cutover.
 Deleted rows stay deleted on rollback. New uploads require a fresh plan.
@@ -31,7 +32,7 @@ that command in Hermes.
 | Media recall | Explicit measured thresholds, independent executor, reference-only injection subject to the global budget | test_media_recall.py. Only eligible private primary local sessions. No group, delegated or foreign-profile lookup. No media content or labels sent to the conversation. |
 | Text re-embedding | Pinned target and source, resumable staged copy, full backup, table and metadata checks, separate activation, profile-bound credentials, direct HTTP without redirects | test_reembed_metadata_7272.py and test_retrieval_transport_7272.py. Old unactivated stages with a separate metadata table need a fresh plan. Active stores are unaffected. Hermes requires stopped writers. There is no live delta switch or independent OpenClaw Neo vector queue in the native path. |
 | Knowledge fallback models | Empty by default. Fresh agent and global settings, one clarification for compaction, one original-budget attempt per registered fallback after a refusal. Desktop and Dashboard show the effective order beside the token limit. | test_knowledge_7273.py, test_knowledge_promotions.py and test_llm_diagnostics.py. Requires a profile-owned model route. No chat model override. Authorization and transport errors stop the chain. Errors omit the knowledge body even with diagnostic logs enabled. |
-| Knowledge integration and compaction | Agent-specific 4,000–128,000 token cap (32,000 default), guarded LLM editing, refusal and truncation checks, invalid cache eviction, post-edit evidence checks, offline alignment | test_knowledge_7272.py, test_knowledge_promotions.py. The native private promotion flow keeps one reviewed card per approval and its 256 KiB file limit. No silent mass approval. |
+| Knowledge integration and compaction | Agent-specific 4,000–128,000 token cap (32,000 default), guarded LLM editing, refusal and truncation checks, invalid cache eviction, post-edit evidence checks, offline alignment | test_knowledge_7272.py, test_knowledge_promotions.py. The native private promotion flow keeps one reviewed card per approval and its 256 KiB file limit. It pre-compacts at 85% capacity or if that card does not fit. The eight-card minimum is capped to the one confirmed card. A failed integration leaves both the original file and the approval intact. The native writer commits both steps together. No silent mass approval. |
 | Skill Workshop | Read-only drift detection for published files, confidence floor plus existing evidence and permission gates | test_skill_workshop_delta.py. Opt-in, preserves local edits. No OpenClaw skill feed, global curator takeover, external skill deletion or blind republishing. |
 | User interface | Profile-scoped Desktop and Dashboard controls for knowledge, decisions, media and critical review. Media status, import, search, cleanup and recovery. Diagnostics and local skill drift. Desktop model picker, dimension migration and target storage estimate | test_operator_7272.py, test_hermes023_admission.py and desktop/test-harness.mjs. Remote authorizations and credentials remain with the operator. |
 | OpenClaw-only operations | Control UI, Telegram commands, Engine service management, source audits and benchmark tooling travel with the JS sources | The native provider does not patch Hermes core or claim these host facilities. |

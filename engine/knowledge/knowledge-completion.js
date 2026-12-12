@@ -12,10 +12,14 @@ function warn(logger, message) {
 
 // A generic output rejection, authorization failure or empty response is
 // insufficient. The host must identify the refusal specifically.
-function refusalError(error) {
-  if (["TimeoutError", "AbortError"].includes(error?.name)
-    || ["LLM_COMPLETION_TIMEOUT", "LLM_COMPLETION_ABORTED", "LLM_COMPLETION_NOT_AUTHORIZED"].includes(error?.code)) return null;
-  for (const detail of [error, error?.cause, error?.error]) {
+function blocksRetry(detail) {
+  return ["TimeoutError", "AbortError"].includes(detail?.name)
+    || ["LLM_COMPLETION_TIMEOUT", "LLM_COMPLETION_ABORTED", "LLM_COMPLETION_NOT_AUTHORIZED", "ETIMEOUT", "ABORT_ERR"].includes(detail?.code)
+    || [401, 403, 408].includes(detail?.status);
+}
+
+function refusalError(details) {
+  for (const detail of details) {
     if (!detail) continue;
     const stop = completionStop(detail);
     if (stop.stopReason === "refusal" || detail.reason === "refusal" || detail.errorKind === "refusal"
@@ -50,17 +54,21 @@ function clarification(messages, text) {
  * @returns {Promise<{text: string, verdict: object}>}
  */
 export async function completeKnowledgeUpdate({
-  route, agentId, fallbackModels, logger, messages, maxTokens, assess, compaction = false,
+  route, agentId, fallbackModels, logger, messages, maxTokens, assess, compaction = false, verifyForCache,
 }) {
   const primary = Object.hasOwn(route.agentModels || {}, agentId) ? route.agentModels[agentId] : route.model;
-  const models = fallbackModels.filter((id) => id !== primary);
+  const attempted = new Set([primary]);
   const phase = compaction ? "Verdichtung" : "Integration";
   const options = {
     maxTokens,
     timeoutMs: resolveKnowledgeUpdateTimeoutMs(maxTokens),
-    // Revalidate older cache entries as complete answers. The cache itself
-    // excludes explicit length and refusal stops before persisting text.
-    validateResult: (text) => assess({ text, stopReason: "stop" }).ok,
+    // The same evidence must hold at admission and replay, including for
+    // older entries with usage but no explicit stop marker.
+    validateResult: (raw, result) => {
+      const text = stripOuterCodeFence(raw);
+      return Boolean(text) && assess({ text, stopReason: result?.stopReason,
+        outputTokens: result?.usage?.outputTokens, maxTokens }).ok && (!verifyForCache || verifyForCache(text));
+    },
   };
   async function attempt(selected, request, requested, { retry = false, skipUnknown = false } = {}) {
     let result;
@@ -69,12 +77,14 @@ export async function completeKnowledgeUpdate({
         selected, agentId, LLM_RESULT_CACHE_PURPOSES.KNOWLEDGE_UPDATE, options, { agentId },
       ));
     } catch (error) {
-      if (unknownModel(error)) {
+      const details = [error, error?.cause, error?.error];
+      if (details.some(blocksRetry)) throw error;
+      if (details.some(unknownModel)) {
         warn(logger, `unbekanntes Modell ${modelId(requested) || "host-default"}`);
         if (skipUnknown) return null;
         throw error;
       }
-      result = refusalError(error);
+      result = refusalError(details);
       if (!result) throw error;
     }
     const text = stripOuterCodeFence(result.text);
@@ -86,6 +96,7 @@ export async function completeKnowledgeUpdate({
     const actual = modelId(result.model);
     const provider = modelId(result.provider);
     const effective = actual && provider && !actual.includes("/") ? `${provider}/${actual}` : actual;
+    if (effective) attempted.add(effective);
     const model = modelId(requested) || effective || "host-default";
     const stop = /^[a-z][a-z0-9_-]{0,63}$/i.test(result.stopReason || "") ? result.stopReason : "unknown";
     const category = result.stopCategory;
@@ -100,8 +111,10 @@ export async function completeKnowledgeUpdate({
   if (compaction && result.refusal) {
     result = await attempt(route, clarification(messages, result.text), primary);
   }
+  const models = [...new Set(fallbackModels)].filter(id => !attempted.has(id));
   for (const [index, fallback] of models.entries()) {
     if (!result.refusal) break;
+    if (attempted.has(fallback)) continue;
     // A fresh host override carries neither the primary's direct transport
     // nor agentModels (which would silently select the primary again).
     const selected = resolveFeatureLlmRoute(

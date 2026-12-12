@@ -14,6 +14,15 @@ SOURCE_PATHS = ("index.js", "adapter/openclaw", "engine", "lib", "scripts", "tes
 # Hermes pack exclusions, portable validation fixtures, version assertions,
 # and normalized trailing blanks.
 REVIEWED_JS_BLOBS = {
+    # PR 326. Preserve provider stops and validate knowledge before replay.
+    "engine/knowledge/knowledge-completion.js": "d97a0b3c8e6ff23883c4b93773270a9b49b5bc8a",
+    "engine/runtime/llm-calls.js": "a084e04f53d21483afc509374e88ca7b422bd279",
+    "engine/tools/memory-tools.js": "386f5be7399e984d01a2cf31fca1048598ceedbf",
+    "lib/llm-call.js": "31fc5599898cc27f557977dc7b4ace705233b9b5",
+    "lib/llm-result-cache.js": "29b10d59f44d3bf8fd9930605d0b0d87c15b8eca",
+    "tests/knowledge-update-truncation.test.js": "8e2acd9cd7aa18c9ac9b636986155af2201360b9",
+    "tests/llm-call.test.js": "19cb958687efcbae0ebc2da8870ebca238134cd8",
+    "tests/llm-result-cache.test.js": "b711de13c708cbef1bab31acf05c608f8fd986a4",
     # Upstream PR 324. A pruned Lance transaction must not abort a media copy.
     "lib/reembedding/lance-backend.js": "62f5a6c542c36988982cb2913def0030bfe872f2",
     "tests/reembedding-lance-backend.test.js": "f6699717968c2c7fb472d03e078e7591197e241b",
