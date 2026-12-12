@@ -2017,9 +2017,16 @@ der Host „length“ meldet, die Ausgabe am Token-Limit endet, die letzte Zeile
 Bruchstück ist oder die Antwort deutlich kürzer als der Bestand ist (unter 60 %,
 ohne Host-Angaben unter 85 %). Eine Erinnerung zählt erst als übernommen, wenn
 ihre markanten Wörter im neuen Text stehen. Das Ausgabebudget wächst mit dem
-Bestand bis 16 000 Token (rund 25 000 Zeichen Bestand); darüber wird zuerst
-verdichtet und erst dann eingearbeitet. Scheitert die Verdichtung, steht im Log
-„Operator-Eingriff noetig“.
+Bestand bis 16 000 Token (rund 25 000 Zeichen Bestand). Passen Bestand und die
+Karten des Laufs nicht zusammen in ein Budget, nimmt der Lauf nur so viele Karten
+(in Warteschlangenreihenfolge, mindestens eine), wie passen („Batch auf N von M
+Karten verkleinert“); die übrigen bleiben offen und ohne Stempel. Erst wenn nicht
+einmal eine Karte neben den Bestand passt, wird zuerst verdichtet. Die Verdichtung
+hat eine eigene Prüfung: verworfen wird sie nur bei Abschneiden, leerer Antwort,
+weniger als 10 % Verkürzung, Zusammenbruch (unter 20 % des Bestands und weniger
+als 12 nichtleere Zeilen) oder verlorenen Überschriften; die 60-%-Regel gilt nur
+für die Integration. Nur in diesen Sackgassen steht im Log „Operator-Eingriff
+noetig“.
 
 ---
 
