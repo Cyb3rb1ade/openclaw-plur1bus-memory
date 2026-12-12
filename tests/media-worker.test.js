@@ -154,7 +154,7 @@ describe("media worker: outcomes", () => {
     assert.equal(existsSync(join(t.base, "_media")), false, "nothing was created");
   });
 
-  it("OGG/Opus with the ffmpeg switch: the throwaway WAV is embedded, the copy is the original OGG", async () => {
+  it("OGG/Opus with the ffmpeg switch: the throwaway WAV is embedded, the copy is the original OGG", { skip: process.platform === "win32" && "the fake ffmpeg is a shebang script, which Windows cannot execute" }, async () => {
     const dir = makeTempDir("media-worker-ffmpeg-");
     const script = join(dir, "ffmpeg");
     writeFileSync(script, `#!${process.execPath}\nconst fs = require("node:fs"); const a = process.argv.slice(2); const w = Buffer.alloc(64, 1); w.write("RIFF", 0); w.write("WAVE", 8); fs.writeFileSync(a[a.length - 1], w);\n`);

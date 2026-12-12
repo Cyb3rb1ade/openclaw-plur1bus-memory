@@ -39,6 +39,8 @@ fs.writeFileSync(args[args.length - 1], Buffer.alloc(mode.outBytes || 100, 7));
   chmodSync(script, 0o755);
   return { dir, script, call: () => JSON.parse(readFileSync(join(dir, "call.json"), "utf8")) };
 }
+/** Windows cannot execute the extensionless shebang script the fake ffmpeg is; the real binary there is ffmpeg.exe. */
+const NO_FAKE_EXEC = process.platform === "win32" ? "the fake ffmpeg is a shebang script, which Windows cannot execute" : false;
 const opts = (fake, extra = {}) => ({ ffmpeg: { enabled: true, path: fake.script }, wrappers: "off", ...extra });
 
 describe("sniffMediaType", () => {
@@ -74,7 +76,10 @@ describe("detectFfmpeg", () => {
     assert.deepEqual(detectFfmpeg({ ffmpegPath: fake.script }), { available: true, path: fake.script, source: "config" });
     assert.equal(detectFfmpeg({ ffmpegPath: join(fake.dir, "nope") }).available, false);
     assert.equal(detectFfmpeg({ ffmpegPath: "relativ/ffmpeg" }).available, false);
-    assert.deepEqual(detectFfmpeg({ env: { PATH: fake.dir } }), { available: true, path: fake.script, source: "path" });
+    // On win32 the PATH lookup is off by design (only ffmpegPath counts), see detectFfmpeg.
+    assert.deepEqual(detectFfmpeg({ env: { PATH: fake.dir } }), process.platform === "win32"
+      ? { available: false, path: "", source: "none" }
+      : { available: true, path: fake.script, source: "path" });
     assert.equal(detectFfmpeg({ env: { PATH: "" } }).available, false);
   });
 });
@@ -111,7 +116,7 @@ describe("Aufbereitung ohne ffmpeg", () => {
 });
 
 describe("ffmpeg-Aufruf (Fake)", () => {
-  it("feste Argumente, -f aus dem Sniff, 0o700-Ordner, Aufräumen", async () => {
+  it("feste Argumente, -f aus dem Sniff, 0o700-Ordner, Aufräumen", { skip: NO_FAKE_EXEC }, async () => {
     const fake = makeFake({ outBytes: 200 });
     const r = await prepareAudio(OGG_OPUS_PROBE_SAMPLE, opts(fake, { limits: { maxAudioSeconds: 30 } }));
     assert.equal(r.ok, true);
@@ -129,7 +134,7 @@ describe("ffmpeg-Aufruf (Fake)", () => {
     assert.equal(call.inExists, true);
     assert.equal(existsSync(call.cwdDir), false, "Temp-Ordner aufgeräumt");
   });
-  it("das Kind bekommt eine Minimal-Umgebung ohne Gateway-Schlüssel und läuft im Temp-Ordner", async () => {
+  it("das Kind bekommt eine Minimal-Umgebung ohne Gateway-Schlüssel und läuft im Temp-Ordner", { skip: NO_FAKE_EXEC }, async () => {
     const fake = makeFake({ outBytes: 200 });
     const saved = { OPENAI_API_KEY: process.env.OPENAI_API_KEY, COHERE_API_KEY: process.env.COHERE_API_KEY, TELEGRAM_BOT_TOKEN: process.env.TELEGRAM_BOT_TOKEN };
     Object.assign(process.env, { OPENAI_API_KEY: "sk-geheim", COHERE_API_KEY: "co-geheim", TELEGRAM_BOT_TOKEN: "tg-geheim" });
@@ -145,7 +150,7 @@ describe("ffmpeg-Aufruf (Fake)", () => {
     assert.equal(call.env.TMPDIR, call.cwdDir);
     assert.equal(call.cwd.endsWith(call.cwdDir.split("/").pop()) || call.cwd === call.cwdDir || /plur1bus-ffmpeg-/.test(call.cwd), true, "Arbeitsverzeichnis ist der Temp-Ordner");
   });
-  it("Bild: WebP wird zu JPEG mit Skalierung auf die Kantengrenze", async () => {
+  it("Bild: WebP wird zu JPEG mit Skalierung auf die Kantengrenze", { skip: NO_FAKE_EXEC }, async () => {
     const fake = makeFake({ outBytes: 50 });
     const r = await prepareImage(webpBuf(), opts(fake, { imageMaxEdgePx: 512 }));
     assert.equal(r.ok, true);
@@ -154,19 +159,19 @@ describe("ffmpeg-Aufruf (Fake)", () => {
     assert.equal(a[a.indexOf("-f") + 1], "webp_pipe");
     assert.match(a[a.indexOf("-vf") + 1], /min\(512,iw\)/);
   });
-  it("kleines JPEG/PNG innerhalb der Kante geht ohne ffmpeg-Lauf durch, großes wird verkleinert", async () => {
+  it("kleines JPEG/PNG innerhalb der Kante geht ohne ffmpeg-Lauf durch, großes wird verkleinert", { skip: NO_FAKE_EXEC }, async () => {
     const fake = makeFake({ outBytes: 50 });
     assert.equal((await prepareImage(jpegBuf(800, 600), opts(fake))).transcoded, false);
     assert.equal(existsSync(join(fake.dir, "call.json")), false);
     assert.equal((await prepareImage(jpegBuf(3000, 2000), opts(fake))).transcoded, true);
   });
-  it("Zeitgrenze: Klasse timeout, Temp-Ordner weg", async () => {
+  it("Zeitgrenze: Klasse timeout, Temp-Ordner weg", { skip: NO_FAKE_EXEC }, async () => {
     const fake = makeFake({ sleep: 5000 });
     const r = await prepareAudio(OGG_OPUS_PROBE_SAMPLE, opts(fake, { limits: { timeoutMs: 300 } }));
     assert.deepEqual([r.ok, r.state, r.reason], [false, "rejected", "timeout"]);
     assert.equal(existsSync(fake.call().cwdDir), false);
   });
-  it("Ausgabegrenze: Klasse limit", async () => {
+  it("Ausgabegrenze: Klasse limit", { skip: NO_FAKE_EXEC }, async () => {
     const fake = makeFake({ outBytes: 5000 });
     const r = await prepareImage(webpBuf(), opts(fake, { limits: { maxOutputBytes: 1000 } }));
     assert.equal(r.reason, "limit");
@@ -177,7 +182,7 @@ describe("ffmpeg-Aufruf (Fake)", () => {
     assert.equal(r.reason, "limit");
     assert.equal(existsSync(join(fake.dir, "call.json")), false);
   });
-  it("stderr erreicht weder Ergebnis noch Log, nur Exit-Code und Zeilenzahl", async () => {
+  it("stderr erreicht weder Ergebnis noch Log, nur Exit-Code und Zeilenzahl", { skip: NO_FAKE_EXEC }, async () => {
     const secret = "/home/user/geheim/voice-4711.ogg Stream #0";
     const fake = makeFake({ exit: 1, stderr: `${secret}\nzweite Zeile\n` });
     const lines = [];
@@ -188,7 +193,7 @@ describe("ffmpeg-Aufruf (Fake)", () => {
     assert.equal(dump.includes("geheim"), false);
     assert.equal(dump.includes("4711"), false);
   });
-  it("Formatfehler wird klassifiziert, ohne stderr zu zeigen", async () => {
+  it("Formatfehler wird klassifiziert, ohne stderr zu zeigen", { skip: NO_FAKE_EXEC }, async () => {
     const fake = makeFake({ exit: 1, stderr: "x: Invalid data found when processing input\n" });
     const r = await prepareAudio(OGG_OPUS_PROBE_SAMPLE, opts(fake));
     assert.equal(r.reason, "format");
