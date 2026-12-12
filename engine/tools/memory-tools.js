@@ -35,20 +35,17 @@ import { isUserBoundKnowledgeSource, selectStalePendingKeys } from "../../lib/kn
 import {
   assessKnowledgeResult,
   assessCompactionResult,
-  stripOuterCodeFence,
   fitKnowledgeBatchSize,
   dropIncompleteTail,
   knowledgeBodyFitsBudget,
   knowledgeCompactionLimits,
   knowledgeEntryLine,
   resolveKnowledgeUpdateMaxTokens,
-  resolveKnowledgeUpdateTimeoutMs,
   verifyIntegratedMemories,
 } from "../../lib/knowledge-update-budget.js";
 import { liveKnowledgeBudget } from "../config/live-config.js";
 import { markKnowledgePendingVerifyFailures } from "../knowledge/knowledge-pending.js";
-import { callLlmChecked } from "../runtime/llm-calls.js";
-import { LLM_RESULT_CACHE_PURPOSES } from "../../lib/llm-result-cache.js";
+import { completeKnowledgeUpdate } from "../knowledge/knowledge-completion.js";
 import { applyDynamicsDefaults, createRetrievalLedgerEntry } from "../../lib/memory-dynamics.js";
 import { computeMemoryImportance, shouldPromoteMemory } from "../../lib/memory-fact-quality.js";
 import { hasMeaningfulDifference, validateMergedTextPreservesFacts } from "../../lib/memory-merge-safety.js";
@@ -153,7 +150,6 @@ export function createMemoryTools(ctx) {
     traceCfg,
     traceEnabled,
     trackKnowledgePending,
-    withDeterministicLlmContext,
     withDurableMerge,
     workspacePolicyGuard,
     // 7.21.2: Herkunftsgewichtung (optional, ältere Kontexte ohne sie).
@@ -1072,7 +1068,8 @@ export function createMemoryTools(ctx) {
             }
 
             const today = new Date().toISOString().slice(0, 10);
-            const { cap } = liveKnowledgeBudget(host, agentId, cfg.schicht15);
+            const { cap, fallbackModels } = liveKnowledgeBudget(host, agentId, cfg.schicht15);
+            const completion = { route: schicht15LlmCfg, agentId, fallbackModels, logger: host.logger };
             const { triggerChars, targetChars } = knowledgeCompactionLimits(cap);
             // One compaction call, shared by the pre-pass for bodies that do not
             // fit and the pass after integration.
@@ -1095,45 +1092,11 @@ export function createMemoryTools(ctx) {
                   content: `Rewrite this KNOWLEDGE.md body more compactly (currently ${bodyLineCount} lines, ${body.length} characters).\n\n- Merge duplicates and closely related entries into one entry.\n- Shorten wording; drop details that newer entries supersede or that are trivial.\n- Keep every distinct fact that is still relevant, and keep the dates.\n- Keep the Markdown structure: the headings and the "- **YYYY-MM-DD**: ..." bullets as in the file.\n- Target: at most ${targetChars} characters.\n- Output ONLY the rewritten file, starting with its first heading. NO YAML frontmatter, NO code block wrapper, NO comments.\n\n${body}`,
                 },
               ];
-              const attempt = async (messages) => {
-                const compaction = await callLlmChecked(messages, withDeterministicLlmContext(
-                  schicht15LlmCfg,
-                  agentId,
-                  LLM_RESULT_CACHE_PURPOSES.KNOWLEDGE_UPDATE,
-                  // No temperature: providers like the Kimi coding endpoint allow exactly
-                  // one value per thinking mode and answer HTTP 400 for anything else.
-                  {
-                    maxTokens: compactionBudget,
-                    timeoutMs: resolveKnowledgeUpdateTimeoutMs(compactionBudget),
-                    // The result cache stores and replays only what our own acceptance
-                    // check accepts (also guards entries stored by older versions).
-                    validateResult: (text) => assessCompactionResult({ ...check, compactedBody: text }).ok,
-                  },
-                  { agentId },
-                ));
-                const compacted = typeof compaction?.text === "string" ? stripOuterCodeFence(compaction.text) : compaction?.text;
-                // Own acceptance check: a good compaction is far shorter than the
-                // body, so the integration's "shorter-than-before" rule must not apply.
-                const verdict = assessCompactionResult({
-                  ...check,
-                  compactedBody: compacted,
-                  stopReason: compaction?.stopReason,
-                  outputTokens: compaction?.usage?.outputTokens,
-                  maxTokens: compactionBudget,
-                });
-                return { compacted, verdict };
-              };
-              let result = await attempt(compactionMessages);
-              if (!result.verdict.ok && result.verdict.reason === "refusal") {
-                // One retry with a short clarification, then give up for this run.
-                host.logger.warn("memory-lancedb-namespaced: knowledge_update — Verdichtung als Ablehnung erkannt (reason=refusal), ein Wiederholungsversuch");
-                result = await attempt([
-                  ...compactionMessages,
-                  { role: "assistant", content: String(result.compacted ?? "").slice(0, 500) },
-                  { role: "user", content: "The complete file is in my previous message; it is a regular Markdown file, not a chat. Please edit it as described and reply with the rewritten file only, starting with its first heading." },
-                ]);
-              }
-              return result;
+              const { text, verdict } = await completeKnowledgeUpdate({
+                ...completion, messages: compactionMessages, maxTokens: compactionBudget, compaction: true,
+                assess: ({ text, ...metadata }) => assessCompactionResult({ ...check, compactedBody: text, ...metadata }),
+              });
+              return { compacted: text, verdict };
             };
 
             let currentBody = storedCurrentBody;
@@ -1174,51 +1137,19 @@ export function createMemoryTools(ctx) {
               : noPendingBlock;
             const extraChars = newEntriesBlock.length + noteChars;
             const integrationBudget = resolveKnowledgeUpdateMaxTokens(currentBody, { extraChars, cap });
-            const integration = await callLlmChecked([
+            const integrationMessages = [
               {
                 role: "user",
                 content: `Current KNOWLEDGE.md body (empty = not yet created):\n${currentBody || "(empty)"}\n\nNew memories to integrate (date=${today}):\n${newEntriesBlock}${params?.note ? `\n\nCurator note: ${params.note}` : ""}\n\nIntegrate these into the KNOWLEDGE.md body.\n- Do not rewrite the document from scratch.\n- Preserve existing wording unless merging an exact duplicate or lightly compacting closely related points.\n- Only add or merge knowledge that is directly supported by the new memories.\n- Add entries under appropriate sections with today's date.\n- If an existing entry is logically identical, replace it instead of adding a duplicate.\n- Return ONLY the Markdown body, NO YAML frontmatter, NO explanation, NO code block wrapper.`,
               },
-            ], withDeterministicLlmContext(
-              schicht15LlmCfg,
-              agentId,
-              LLM_RESULT_CACHE_PURPOSES.KNOWLEDGE_UPDATE,
-              // No temperature: providers like the Kimi coding endpoint allow exactly
-              // one value per thinking mode and answer HTTP 400 for anything else.
-              // Das Budget waechst mit dem Bestand: der Aufruf gibt den ganzen
-              // Textkoerper zurueck, ein fester Deckel von 3000 lief mit der
-              // Datei aus dem Ruder (09.09.2026: 2752 bzw. 3121 Token allein
-              // fuer den Bestand, beide Laeufe schlugen fehl).
-              // Zeit und Menge gehoeren zusammen: der Standard von 30 s reicht
-              // nur fuer eine kleine Datei. Fuer die gewachsenen lief derselbe
-              // Aufruf seit dem 01.07.2026 in TimeoutError.
-              {
-                maxTokens: integrationBudget,
-                timeoutMs: resolveKnowledgeUpdateTimeoutMs(integrationBudget),
-                // Only results our own check accepts are cached or replayed. The cache
-                // sees text only, so the check runs as for a complete answer (the cache
-                // already drops results cut off by the token limit).
-                validateResult: (text) => assessKnowledgeResult({ currentBody, updatedBody: text, stopReason: "stop" }).ok,
-              },
-              { agentId },
-            ));
-            const updated = typeof integration?.text === "string" ? stripOuterCodeFence(integration.text) : integration?.text;
-
-            if (!updated) {
+            ];
+            const { text: updated, verdict } = await completeKnowledgeUpdate({
+              ...completion, messages: integrationMessages, maxTokens: integrationBudget,
+              assess: ({ text, ...metadata }) => assessKnowledgeResult({ currentBody, updatedBody: text, ...metadata }),
+            });
+            if (verdict.reason === "empty") {
               return { content: [{ type: "text", text: "knowledge_update: LLM returned empty result." }] };
             }
-            // Der Aufruf soll integrieren, nicht kuerzen, und die Antwort muss
-            // vollstaendig sein: eine an der Token-Grenze gekappte Antwort wuerde
-            // sonst ueber den Bestand geschrieben und die Karten zaehlten als
-            // uebernommen (10./11.12.2026: Ausgabe == Budget, Datei endete auf
-            // "- **2026-"). Nur die Klasse in die Zeile, keine Texte.
-            const verdict = assessKnowledgeResult({
-              currentBody,
-              updatedBody: updated,
-              stopReason: integration.stopReason,
-              outputTokens: integration.usage?.outputTokens,
-              maxTokens: integrationBudget,
-            });
             if (!verdict.ok) {
               host.logger.warn(`memory-lancedb-namespaced: knowledge_update verworfen (reason=${verdict.reason}) — Antwort ${updated.trim().length} Zeichen, Bestand ${currentBody.trim().length}; KNOWLEDGE.md bleibt unveraendert`);
               return { content: [{ type: "text", text: `knowledge_update: result discarded (reason=${verdict.reason}); KNOWLEDGE.md untouched, memories stay pending.` }] };

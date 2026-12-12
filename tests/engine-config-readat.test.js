@@ -70,7 +70,7 @@ const SOURCES = [...jsFilesUnder("engine"), ...jsFilesUnder("lib")].map((rel) =>
 describe("engine config readAt audit", () => {
   it("livePaths() is empty and every host re-read path is a construction-time schema key", () => {
     assert.deepEqual(livePaths(), []);
-    assert.deepEqual([...HOST_REREAD_PATHS], ["reembedding.activeGeneration", "experience", "schicht15.knowledgeMaxTokens", "schicht15.agents"]);
+    assert.deepEqual([...HOST_REREAD_PATHS], ["reembedding.activeGeneration", "experience", "schicht15.knowledgeMaxTokens", "schicht15.knowledgeFallbackModels", "schicht15.agents"]);
     assert.ok(Object.isFrozen(HOST_REREAD_PATHS));
     for (const path of HOST_REREAD_PATHS) assert.equal(readAtOf(path), "construction", path);
   });

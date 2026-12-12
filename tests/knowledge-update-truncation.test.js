@@ -47,7 +47,7 @@ function currentBodyOf(params) {
 }
 
 // Keep the original refusal and pre-pass cases at their historical cap.
-function fixture(t, { initialBody, maxPromotions, budget = { knowledgeMaxTokens: 16_000 }, current } = {}) {
+function fixture(t, { initialBody, maxPromotions, budget = { knowledgeMaxTokens: 16_000 }, current, llmRouter } = {}) {
   const stateDir = makeTempDir("ku-trunc-state-");
   const workspaceDir = makeTempDir("ku-trunc-ws-");
   const calls = [];
@@ -72,6 +72,7 @@ function fixture(t, { initialBody, maxPromotions, budget = { knowledgeMaxTokens:
     neo: { enabled: false }, gc: { enabled: false }, obsidianBridge: { enabled: false },
     dreaming: { enabled: false }, skillMiner: { enabled: false },
     merging: { enabled: false, autoApply: false },
+    ...(llmRouter ? { llmRouter } : {}),
     schicht15: { enabled: true, ...budget, ...(maxPromotions ? { maxPromotionsPerRun: maxPromotions } : {}) },
   }, { internals: { embeddings: hashEmbedder() } });
   t.after(() => engine.close());
@@ -626,4 +627,147 @@ test("each run reads the agent limit again for compaction and integration", asyn
   await f.run();
   assert.ok(!isCompaction(f.calls[1]));
   assert.ok(f.calls[1].maxTokens > 32000);
+});
+
+// --- 7.27.3: host refusals, ordered fallback routes and content-free logs -----
+const haiku = "anthropic/claude-haiku-5-5";
+const opus = "anthropic/claude-opus-4-7";
+const fallbackBudget = { model: haiku, knowledgeMaxTokens: 16000, knowledgeFallbackModels: [opus] };
+
+test("pre-compaction: retry Haiku once, use Opus with the same budget, then integrate with Haiku", async (t) => {
+  const f = fixture(t, { initialBody: bigBody(), budget: fallbackBudget });
+  f.seed(CARD_A);
+  f.state.behavior = (p) => {
+    if (!isCompaction(p)) return { text: currentBodyOf(p) + "\n- " + CARD_A, stopReason: "stop" };
+    if (p.model === opus) return { text: goodCompacted(), stopReason: "stop" };
+    return { text: "", stop_reason: "refusal", stop_details: { category: "reasoning_extraction", message: CARD_B } };
+  };
+  await f.run();
+  assert.deepEqual(f.calls.map(p => p.model), [haiku, haiku, opus, haiku]);
+  assert.deepEqual(f.calls.slice(0, 3).map(p => p.maxTokens), [16000, 16000, 16000]);
+  assert.deepEqual(f.calls[2].messages, f.calls[0].messages);
+  assert.ok(f.calls[1].messages.every(m => m.content));
+  assert.match(f.read(), /verdichtet 94/);
+  assert.ok(f.read().includes(CARD_A));
+  assert.equal(f.queue().length, 0);
+  const logs = f.warnings.join("\n");
+  assert.match(logs, /model=anthropic\/claude-haiku-5-5.*stopReason=refusal.*category=reasoning_extraction/);
+  assert.ok(logs.includes(`knowledge_update — Ausweichmodell ${opus} nach Ablehnung (refusal/reasoning_extraction)`));
+  assert.doesNotMatch(logs, /Hetzner|Schneider|Zeile 0|Rewrite this/);
+});
+
+test("valid-looking refused bodies are never written or cached, including on the fallback", async (t) => {
+  const f = fixture(t, { initialBody: bigBody(), budget: fallbackBudget });
+  f.seed(CARD_A);
+  f.state.behavior = () => ({ text: goodCompacted(), stopReason: "refusal", stopDetails: { category: "unsafe\n" + CARD_B } });
+  await f.run();
+  await f.run();
+  assert.deepEqual(f.calls.map(p => p.model), [haiku, haiku, opus, haiku, haiku, opus]);
+  assert.equal(f.read(), bigBody());
+  assert.equal(f.queue().length, 1);
+  assert.equal(f.runState(), null);
+  assert.ok(f.warnings.some(w => w.includes(opus) && w.includes("stopReason=refusal")));
+  assert.doesNotMatch(f.warnings.join("\n"), /unsafe|Schneider|verdichtet 94/);
+});
+
+test("integration uses the live agent list, skips unknown models and never retries a fallback", async (t) => {
+  const settings = { knowledgeFallbackModels: ["global/other"], agents: { curator: {
+    knowledgeFallbackModels: [haiku, "provider/unknown", "provider/denies", "provider/denies", opus],
+  } } };
+  const current = () => ({ plugins: { entries: { "memory-lancedb-namespaced": { config: { schicht15: settings } } } } });
+  const f = fixture(t, { initialBody: realisticBody, budget: fallbackBudget, current });
+  f.seed(CARD_A);
+  f.state.behavior = (p) => {
+    if (p.model === haiku) return { text: REFUSAL };
+    if (p.model === "provider/unknown") throw new Error("Plugin LLM completion failed: Unknown model: provider/unknown " + CARD_B);
+    if (p.model === "provider/denies") throw Object.assign(new Error(CARD_B), {
+      stopReason: "refusal", stopDetails: { category: "reasoning_extraction" },
+    });
+    return { text: currentBodyOf(p) + "\n- " + CARD_A, stopReason: "stop" };
+  };
+  await f.run();
+  assert.deepEqual(f.calls.map(p => p.model), [haiku, "provider/unknown", "provider/denies", opus]);
+  assert.ok(f.calls.every(p => p.maxTokens === f.calls[0].maxTokens));
+  assert.ok(f.read().includes(CARD_A));
+  assert.equal(f.queue().length, 0);
+  const logs = f.warnings.join("\n");
+  assert.match(logs, /Integration.*stopReason=unknown/);
+  assert.match(logs, /unbekanntes Modell provider\/unknown/);
+  assert.match(logs, /provider\/denies.*category=reasoning_extraction/);
+  assert.doesNotMatch(logs, /Schneider|Hetzner|produce this consolidation/);
+});
+
+test("post-compaction: a host refusal error gets one clarification and Opus preserves the integrated card", async (t) => {
+  const body = bigBody().split("\n").slice(0, 120).join("\n");
+  const f = fixture(t, { initialBody: body, budget: fallbackBudget });
+  f.seed(CARD_A);
+  f.state.behavior = (p) => {
+    if (!isCompaction(p)) return { text: body + "\n- " + CARD_A, stopReason: "stop" };
+    if (p.model === haiku) throw new Error("Isolated completion failed with stop reason refusal.");
+    return { text: goodCompacted() + "\n- " + CARD_A, stopReason: "stop" };
+  };
+  await f.run();
+  assert.deepEqual(f.calls.map(p => p.model), [haiku, haiku, haiku, opus]);
+  assert.match(f.read(), /verdichtet 94/);
+  assert.ok(f.read().includes(CARD_A));
+  assert.equal(f.queue().length, 0);
+});
+
+for (const [label, behavior] of [
+  ["timeout", () => { throw Object.assign(new Error("timeout"), { name: "TimeoutError" }); }],
+  ["collapsed", () => ({ text: "# Wissen\n- a\n- b", stopReason: "stop" })],
+  ["truncated", () => ({ text: REFUSAL, stop_reason: "max_tokens" })],
+  ["empty", () => ({ text: "" })],
+  ["unknown primary", () => { throw new Error("Plugin LLM completion failed: Unknown model: " + haiku); }],
+  ["policy denial", () => { throw Object.assign(new Error("denied"), { code: "LLM_COMPLETION_NOT_AUTHORIZED" }); }],
+]) test(`no model change for ${label}`, async (t) => {
+  const f = fixture(t, { initialBody: bigBody(), budget: fallbackBudget });
+  f.seed(CARD_A);
+  f.state.behavior = behavior;
+  await f.run();
+  assert.deepEqual(f.calls.map(p => p.model), [haiku]);
+  assert.equal(f.read(), bigBody());
+  assert.equal(f.queue().length, 1);
+});
+
+test("an empty agent list disables the global list and preserves single-attempt integration", async (t) => {
+  const budget = { ...fallbackBudget, agents: { curator: { knowledgeFallbackModels: [] } } };
+  const f = fixture(t, { initialBody: realisticBody, budget });
+  f.seed(CARD_A);
+  f.state.behavior = () => ({ text: realisticBody + "\n- " + CARD_A, stopReason: "refusal" });
+  await f.run();
+  assert.deepEqual(f.calls.map(p => p.model), [haiku]);
+  assert.equal(f.read(), realisticBody);
+  assert.equal(f.queue().length, 1);
+  assert.match(f.warnings.join("\n"), /Integration.*stopReason=refusal/);
+});
+
+test("an agent route cannot overwrite a fallback, and a truncated fallback ends the chain", async (t) => {
+  const budget = { model: "provider/base", knowledgeFallbackModels: [haiku, opus, "provider/last"] };
+  const llmRouter = { agentModels: { curator: { schicht15: haiku } } };
+  const f = fixture(t, { initialBody: realisticBody, budget, llmRouter });
+  f.seed(CARD_A);
+  f.state.behavior = (p) => p.model === haiku
+    ? { text: "", stopReason: "refusal" }
+    : { text: REFUSAL, stopReason: "length" };
+  await f.run();
+  assert.deepEqual(f.calls.map(p => p.model), [haiku, opus]);
+  assert.equal(f.read(), realisticBody);
+  assert.equal(f.queue().length, 1);
+});
+
+test("unknown final fallback aborts without writing or exposing provider errors", async (t) => {
+  const f = fixture(t, { initialBody: realisticBody, budget: fallbackBudget });
+  f.seed(CARD_A);
+  f.state.behavior = (p) => {
+    if (p.model === haiku) return { text: REFUSAL, stopReason: "stop" };
+    throw new Error("Plugin LLM completion failed: Unknown model: " + opus + " " + CARD_B);
+  };
+  await f.run();
+  assert.deepEqual(f.calls.map(p => p.model), [haiku, opus]);
+  assert.equal(f.read(), realisticBody);
+  assert.equal(f.runState(), null);
+  assert.equal(f.queue().length, 1);
+  assert.ok(f.warnings.some(w => w.includes("unbekanntes Modell " + opus)));
+  assert.doesNotMatch(f.warnings.join("\n"), /Schneider|Hetzner|produce this consolidation/);
 });

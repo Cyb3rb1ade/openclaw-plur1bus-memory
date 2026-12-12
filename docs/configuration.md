@@ -2081,6 +2081,57 @@ Abgeschnittene oder leere Antworten, Ablehnungen und Ergebnisse mit verlorener
 Markdown-Struktur werden verworfen. Scheitert die nötige Vorverdichtung, meldet das Log
 „Operator-Eingriff noetig“.
 
+### Ausweichmodelle bei Ablehnung
+
+Seit 7.27.3 legt `schicht15.knowledgeFallbackModels` die Reihenfolge der
+Ausweichmodelle für Integration und Verdichtung fest. Standard ist `[]`.
+Die Liste unter `schicht15.agents.<agentId>.knowledgeFallbackModels` ersetzt
+die globale Liste vollständig. Mit `[]` schaltest du das Ausweichen für
+einen Agenten aus. Das Dashboard zeigt die wirksame Reihenfolge in der Zeile
+**Ausgabelimit für KNOWLEDGE.md** an. Bearbeiten kannst du die Liste in der Konfiguration.
+
+Dieses Beispiel aktiviert Opus 4.7 als Ausweichmodell nur für `main`.
+
+```json
+{
+  "schicht15": {
+    "model": "anthropic/claude-haiku-5-5",
+    "knowledgeFallbackModels": [],
+    "agents": {
+      "main": { "knowledgeFallbackModels": ["anthropic/claude-opus-4-7"] }
+    }
+  }
+}
+```
+
+Jeder Durchgang beginnt mit dem regulären Modell für `schicht15`. Bei der
+Verdichtung erhält es nach einer Ablehnung einmal eine Klarstellung. Lehnt
+es erneut ab oder lehnt es die Integration ab, versucht das Plugin jedes
+Ausweichmodell einmal mit dem ursprünglichen Auftrag und demselben
+Ausgabebudget. Die erste gültige Antwort beendet die Suche. Unbekannte
+Ausweichmodelle überspringt das Plugin mit einer Warnung. Bei einem Timeout,
+einer abgeschnittenen oder zu stark gekürzten Antwort endet der Versuch
+ohne weiteren Modellwechsel. Das gilt auch für leere Antworten ohne Stoppgrund.
+
+Die Modelle müssen in OpenClaw verfügbar und für das Plugin freigegeben sein
+(`llm.allowModelOverride` sowie gegebenenfalls `llm.allowedModels` und
+`llm.allowedCompletionModels` im Plugin-Eintrag). Jeder Wechsel kann Kosten
+verursachen. Der jeweilige Anbieter erhält den vollständigen Textkörper und
+bei der Integration auch die neuen Karten. Ausweichmodelle verwenden die
+Host-Konfiguration, auch wenn das erste Modell einen direkten Endpunkt hat.
+
+Als Ablehnung gilt ein explizites `refusal` der API, ein entsprechender
+Hostfehler oder eine von der Formprüfung erkannte Absage. Auch eine leere
+Antwort mit `stop_reason: "refusal"` zählt. Das Log nennt Modell, Stoppgrund
+und, falls verfügbar, die Kategorie. Prompt und Antwort bleiben außen vor.
+OpenClaw 2026.8.33 gibt dem Plugin weder Stoppgrund noch Kategorie zurück.
+Bei einer erkannten Absage steht dann `stopReason=unknown` im Log.
+
+**Filter-Hinweis.** Bei der Kompaktierung von `main` im November 2026
+löste Sonnet 5.5 den Filter `reasoning_extraction` aus. Opus 4.7 verarbeitete
+denselben Fall ohne diesen Filter. Das ist eine Beobachtung aus diesem Lauf.
+Eine kurze Antwortzeit allein belegt die Kategorie bei Haiku nicht.
+
 ---
 
 ## Emotion Tier-Config

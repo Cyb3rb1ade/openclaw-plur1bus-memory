@@ -1972,7 +1972,11 @@ function renderKnowledgeBudget(doc, agent, ctx) {
   return el(doc, "div", { className: "pb-setting-row", "data-knowledge-budget": agent.id },
     el(doc, "div", { className: "pb-setting-label", text: t("knowledgeLimit") }),
     el(doc, "div", { className: "pb-muted", text: t("knowledgeEffective", { val: budget.cap, source, chars: budget.capacityChars }) }),
-    el(doc, "div", { className: "pb-setting-help", text: t("knowledgeHelp") }),
+    el(doc, "div", { className: "pb-setting-help" },
+      el(doc, "div", { text: budget.fallbackModels?.length
+        ? t("knowledgeFallbacks", { models: budget.fallbackModels.join(" → ") }) : t("knowledgeNoFallbacks") }),
+      el(doc, "div", { text: t("knowledgeHelp") }),
+    ),
     el(doc, "div", { className: "pb-setting-control" },
       input,
       el(doc, "button", { type: "button", className: "pb-btn pb-btn-sm", disabled, text: t("save"), onClick: submit }),

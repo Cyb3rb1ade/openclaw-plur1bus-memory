@@ -86,6 +86,7 @@ const ENGINE_PATHS = Object.freeze({
   fragmentCompactor: "engine/store/fragment-compactor.js",
   debugLog: "engine/runtime/debug-log.js",
   envConfig: "engine/runtime/env-config.js",
+  knowledgeCompletion: "engine/knowledge/knowledge-completion.js",
   knowledgePending: "engine/knowledge/knowledge-pending.js",
   lancedbLoader: "engine/store/lancedb-loader.js",
   embeddingService: "engine/providers/embedding-service.js",

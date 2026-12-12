@@ -46,7 +46,7 @@ export async function callLlmWithMetadata(messages, llmCfg) {
  * write the answer over existing data can refuse a truncated one.
  * @param {object[]} messages
  * @param {object} llmCfg
- * @returns {Promise<{text: string|null, stopReason?: string, usage?: object}>}
+ * @returns {Promise<{text: string|null, stopReason?: string, stopCategory?: string, model?: string, provider?: string, usage?: object}>}
  */
 async function callLlmChecked(messages, llmCfg) {
   const result = await callLlmWithMetadata(messages, llmCfg);
@@ -54,6 +54,9 @@ async function callLlmChecked(messages, llmCfg) {
   if (result.status !== "ok") return { text: null };
   return {
     text: result.text,
+    ...(result.model ? { model: result.model } : {}),
+    ...(result.provider ? { provider: result.provider } : {}),
+    ...(result.stopCategory ? { stopCategory: result.stopCategory } : {}),
     ...(result.stopReason ? { stopReason: result.stopReason } : {}),
     ...(result.usage ? { usage: result.usage } : {}),
   };

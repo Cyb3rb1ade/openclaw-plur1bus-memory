@@ -337,3 +337,14 @@ describe("knowledge_update output limits", () => {
     }
   });
 });
+
+it("knowledge fallback lists default globally only, and both levels reject invalid model IDs", () => {
+  assert.deepEqual(resolveEffectiveConfig({}).schicht15.knowledgeFallbackModels, []);
+  const settings = { knowledgeFallbackModels: ["provider/a"], agents: { main: {}, other: { knowledgeFallbackModels: [] } } };
+  assert.deepEqual(resolveEffectiveConfig({ schicht15: settings }).schicht15.agents, settings.agents);
+  for (const knowledgeFallbackModels of ["model", [42], [""], ["a\nb"]]) {
+    const row = { knowledgeFallbackModels };
+    assert.throws(() => resolveEffectiveConfig({ schicht15: row }), /knowledgeFallbackModels/);
+    assert.throws(() => resolveEffectiveConfig({ schicht15: { agents: { main: row } } }), /knowledgeFallbackModels/);
+  }
+});

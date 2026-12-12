@@ -11,7 +11,7 @@ import {
 } from "../lib/llm-result-cache.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
-function makeResponse({ text, reasoningContent, usage, finishReason }) {
+function makeResponse({ text, reasoningContent, usage, finishReason, stopDetails }) {
   return {
     id: "chatcmpl-test",
     object: "chat.completion",
@@ -25,6 +25,7 @@ function makeResponse({ text, reasoningContent, usage, finishReason }) {
         ...(reasoningContent === undefined ? {} : { reasoning_content: reasoningContent }),
       },
       finish_reason: finishReason ?? "stop",
+      ...(stopDetails ? { stop_details: stopDetails } : {}),
     }],
     ...(usage === undefined ? {} : { usage }),
   };
@@ -271,5 +272,23 @@ test("a result cut off by the token limit is never cached", async () => {
   assert.equal(await callLlm(messages, cfg, { OpenAI, resultCache: cache }), "cut off");
   assert.equal(await callLlm(messages, cfg, { OpenAI, resultCache: cache }), "complete");
   assert.equal(await callLlm(messages, cfg, { OpenAI, resultCache: cache }), "complete");
+  assert.equal(calls.length, 2);
+});
+
+test("direct calls forward only the category and never cache a refusal with valid-looking text", async () => {
+  const calls = [];
+  const OpenAI = makeFakeOpenAI(calls, [
+    { text: "# File", finishReason: "refusal", stopDetails: { category: "reasoning_extraction", message: "private" } },
+    { text: "# Updated file" },
+  ]);
+  const resultCache = createLlmResultCache({ enabled: true });
+  const cfg = withLlmResultCacheContext({ model: "vendor/m" }, "main", LLM_RESULT_CACHE_PURPOSES.KNOWLEDGE_UPDATE);
+  const run = () => callLlmDetailed([], cfg, { OpenAI, resultCache });
+  const rejected = await run();
+  assert.equal(rejected.stopReason, "refusal");
+  assert.equal(rejected.stopCategory, "reasoning_extraction");
+  assert.doesNotMatch(JSON.stringify(rejected), /private/);
+  assert.equal((await run()).text, "# Updated file");
+  assert.equal((await run()).text, "# Updated file");
   assert.equal(calls.length, 2);
 });
