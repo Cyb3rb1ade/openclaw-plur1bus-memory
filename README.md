@@ -5,8 +5,8 @@ automatically captures messages into a per-agent LanceDB store, retrieves
 relevant memories for later turns, and can mirror memory cards to an
 Obsidian vault for browsing and review.
 
-**PLUR1BUS 7.27.2** ·
-[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.27.2) ·
+**PLUR1BUS 7.27.3** ·
+[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.27.3) ·
 [GitHub Packages](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/pkgs/npm/plur1bus-memory) ·
 [ClawHub](https://clawhub.ai/plugins/@cyb3rb1ade/plur1bus-memory)
 
@@ -14,11 +14,11 @@ Obsidian vault for browsing and review.
 2.27 or newer), macOS on Apple silicon, and Windows x64 and arm64.
 See the [OpenClaw compatibility contract](docs/compatibility-openclaw.md).
 
-**PLUR1BUS 7.27.2-hermes.0 — Hermes port**
+**PLUR1BUS 7.27.3-hermes.0 — Hermes port**
 
-Python distributions: **7.27.2**. This port includes the complete
-[OpenClaw 7.27.2 source](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/tree/5bc13d9dd133eef674e3deb4a3c0f20042d7a5e6)
-and the native Hermes payload. See the [7.27.2 feature coverage](docs/audits/hermes-7.27.2-coverage.md),
+Python distributions: **7.27.3**. This port includes the complete
+[OpenClaw 7.27.3 source](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/tree/6ce7ca4e90f4bf27a51c16ca1f0592a147d3bf61)
+and the native Hermes payload. See the [7.27.3 feature coverage](docs/audits/hermes-7.27.3-coverage.md),
 the [catalog and Neo retention review](docs/audits/hermes-7.19.3-catalog-review.md),
 the [previous delta and parity review](docs/audits/hermes-7.19.2-delta-review.md)
 and [installation guide](distribution/INSTALLATION.de.md).
@@ -115,7 +115,7 @@ This behavior was checked with Telegram. Other channels are unverified.
 Install the pinned release through ClawHub.
 
 ```bash
-openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.27.2
+openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.27.3
 ```
 
 For GitHub Packages, use an npm configuration with read access to the
@@ -124,9 +124,9 @@ it through OpenClaw.
 
 ```bash
 npm pack --@cyb3rb1ade:registry=https://npm.pkg.github.com \
-  @cyb3rb1ade/plur1bus-memory@7.27.2
+  @cyb3rb1ade/plur1bus-memory@7.27.3
 openclaw plugins install \
-  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.27.2.tgz \
+  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.27.3.tgz \
   --force --accept-capabilities
 ```
 

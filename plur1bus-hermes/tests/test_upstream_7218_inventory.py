@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 UPSTREAM_BASE = "5a427be86ecab36a9f725974f980f01fa85e3312"  # v7.20.2
 PREVIOUS_UPSTREAM = "61a75142e31674e25ef4f4a6a9743c33cc3d056b"  # v7.26.0
 # Retain the merged upstream commit also in source checkouts without release tags.
-UPSTREAM_HEAD = "5bc13d9dd133eef674e3deb4a3c0f20042d7a5e6"
+UPSTREAM_HEAD = "6ce7ca4e90f4bf27a51c16ca1f0592a147d3bf61"
 SOURCE_PATHS = ("index.js", "adapter/openclaw", "engine", "lib", "scripts", "tests", "test", ".openclaw", "dist/control-ui")
 # Hermes pack exclusions, portable validation fixtures, version assertions,
 # and normalized trailing blanks.
@@ -18,10 +18,10 @@ REVIEWED_JS_BLOBS = {
     "lib/reembedding/lance-backend.js": "62f5a6c542c36988982cb2913def0030bfe872f2",
     "tests/reembedding-lance-backend.test.js": "f6699717968c2c7fb472d03e078e7591197e241b",
     "lib/local-inference/runtime.js": "7c26df7f66893673cdc8b3c278f711869f7f13b1",
-    "scripts/lib/deploy-integrity.mjs": "684fe0c0d0f0e7f83ec5424439c1cce2fc72282a",
+    "scripts/lib/deploy-integrity.mjs": "db08905473180bef2ed312efebf2d638fb34e93b",
     "tests/db-adapter-timeouts.test.js": "019aa6650d7b272a13d3acdcdde53e2a34532f7b",
-    "tests/dev-openclaw-pin.test.js": "71cb3b16b10b01d39bfb714c51d5f80e6622fd6a",
-    "tests/release-750-compat.test.js": "f428a346d097a1e5c9e303fa3832f3e201ae2c79",
+    "tests/dev-openclaw-pin.test.js": "8eea9de81178136589ebcdbd564fa11938a59219",
+    "tests/release-750-compat.test.js": "1df51d2d43f739f8a85d546c28e767802e90cd6e",
     "scripts/lib/host-run-keys.mjs": "8a80a5f8dcf3c219d10ad9581a9d1e7393d07209",
     "scripts/lib/memory-backfill.mjs": "98f7162b8a6355c96db3ff41179e3c4ea4c9a2b5",
 }
@@ -75,11 +75,11 @@ def assert_active_upstream_file(path):
 def test_current_upstream_release_is_retained_at_exact_pin():
     assert git("rev-parse", "v7.26.0^{}").strip() == PREVIOUS_UPSTREAM
     assert git("rev-parse", UPSTREAM_HEAD + "^{commit}").strip() == UPSTREAM_HEAD
-    if git("tag", "--list", "v7.27.2").strip():
-        assert git("rev-parse", "v7.27.2^{}").strip() == UPSTREAM_HEAD
+    if git("tag", "--list", "v7.27.3").strip():
+        assert git("rev-parse", "v7.27.3^{}").strip() == UPSTREAM_HEAD
     inventory = git("log", "--reverse", "--topo-order", "--format=%H%x09%P%x09%f",
                     f"{PREVIOUS_UPSTREAM}..{UPSTREAM_HEAD}")
-    assert (ROOT / "docs/audits/hermes-7.27.2-upstream-commits.tsv").read_text().splitlines() == inventory.splitlines()
+    assert (ROOT / "docs/audits/hermes-7.27.3-upstream-commits.tsv").read_text().splitlines() == inventory.splitlines()
     for target in (UPSTREAM_BASE, PREVIOUS_UPSTREAM, UPSTREAM_HEAD):
         subprocess.run(["git", "merge-base", "--is-ancestor", target, "HEAD"], cwd=ROOT, check=True)
     assert upstream_delta()

@@ -121,8 +121,8 @@ describe("budget for the real ratio (<= 1.9 chars per token)", () => {
 
 describe("knowledge body capacity and compaction", () => {
   for (const [cap, capacity, trigger, target] of [
-    [16_000, 25_217, 21_434, 15_130],
-    [32_000, 53_043, 45_086, 31_826],
+    [16_000, 25_217, 21_435, 15_130],
+    [32_000, 53_043, 45_087, 31_826],
     [128_000, 220_000, 187_000, 132_000],
   ]) {
     it(`uses the full ${cap} token budget for batches and leaves room after compaction`, () => {
@@ -336,4 +336,15 @@ describe("knowledge_update output limits", () => {
       assert.equal(settings.agents.main.knowledgeMaxTokens, bad);
     }
   });
+});
+
+it("knowledge fallback lists default globally only, and both levels reject invalid model IDs", () => {
+  assert.deepEqual(resolveEffectiveConfig({}).schicht15.knowledgeFallbackModels, []);
+  const settings = { knowledgeFallbackModels: ["provider/a"], agents: { main: {}, other: { knowledgeFallbackModels: [] } } };
+  assert.deepEqual(resolveEffectiveConfig({ schicht15: settings }).schicht15.agents, settings.agents);
+  for (const knowledgeFallbackModels of ["model", [42], [""], ["a\nb"]]) {
+    const row = { knowledgeFallbackModels };
+    assert.throws(() => resolveEffectiveConfig({ schicht15: row }), /knowledgeFallbackModels/);
+    assert.throws(() => resolveEffectiveConfig({ schicht15: { agents: { main: row } } }), /knowledgeFallbackModels/);
+  }
 });

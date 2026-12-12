@@ -137,7 +137,7 @@ import { setActiveEmbeddingSpace } from "../lib/embedding-space.js";
 import { setNeoVectorSpace } from "../lib/neo-vector-space.js";
 import { createNeoSidecar } from "../lib/reembedding/neo-sidecar.js";
 import { runSemanticDiscoveryBatches, selectSemanticDiscoveryWorkspaces } from "./runtime/semantic-discovery.js";
-import { callLlm, callMergeCheck, withDeterministicLlmContext } from "./runtime/llm-calls.js";
+import { callLlm, callMergeCheck } from "./runtime/llm-calls.js";
 import { resolveContextWeightingConfig } from "../lib/recall-context.js";
 import { normalizeAdaptiveWidthConfig } from "../lib/recall-adaptive-width.js";
 import { createSensitivityStore } from "../lib/sensitivity-queue.js";
@@ -4258,7 +4258,6 @@ export function createEngine(host, config, testOptions = {}) {
     resolveRuntimeRecallBudget,
     runMergedNamespaceRecall,
     trackKnowledgePending,
-    withDeterministicLlmContext,
   });
   // The capture handler is built at most once: createTurnCapture binds the
   // light-dream job owner when it runs, and a second call would throw. It is

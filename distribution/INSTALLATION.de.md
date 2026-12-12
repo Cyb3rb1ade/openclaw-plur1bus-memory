@@ -7,7 +7,7 @@ Einrichtungsassistenten. Bei älteren Assets startet man nach dem PKG noch
 `Install PLUR1BUS.command` in
 `/Applications/PLUR1BUS Installer`.
 
-Diese Anleitung beschreibt den Hermes-Installer **7.27.2-hermes.0**.
+Diese Anleitung beschreibt den Hermes-Installer **7.27.3-hermes.0**.
 Der macOS-Assistent folgt der System- bzw. App-Sprache. Deutsch und Englisch
 sind enthalten; für andere Sprachen gilt Englisch als Rückfall. Auch die
 Begrüßungs- und Abschlussseiten des PKG sind übersetzt. Technische
@@ -355,7 +355,7 @@ Die Release Notes sind maßgeblich für die **tatsächlich getesteten** Plattfor
 bekannte Einschränkungen und verfügbare Assets. CI-Erfolg, Installation,
 Oberflächentest und realer Modellbetrieb sind getrennte Prüfschritte.
 
-## Medienraum und lokale Modelle in 7.27.2
+## Medienraum und lokale Modelle in 7.27.3
 
 Der Installer ändert keine Modellwahl und migriert keine vorhandenen Vektoren.
 Unter **PLUR1BUS → Einstellungen → Medienraum** kannst du Bild und Audio einzeln

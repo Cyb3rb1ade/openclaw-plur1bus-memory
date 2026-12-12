@@ -205,6 +205,11 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       assert.equal(limit.minimum, 4000);
       assert.equal(limit.maximum, 128000);
     }
+    assert.deepEqual(promotion.knowledgeFallbackModels.default, []);
+    const models = promotion.agents.additionalProperties.properties.knowledgeFallbackModels;
+    assert.equal(models.default, undefined);
+    assert.deepEqual(models.items, promotion.knowledgeFallbackModels.items);
+    delete promotion.knowledgeFallbackModels;
     delete promotion.knowledgeMaxTokens;
     delete promotion.agents;
     // 7.26.2 also adds recall.decisionFilter.
@@ -381,7 +386,7 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     assert.ok(!Object.hasOwn(before.uiHints, "captureGroupSpeakerContext"));
     assert.ok(Object.hasOwn(afterHints, "captureGroupSpeakerContext"));
     delete afterHints.captureGroupSpeakerContext;
-    for (const path of ["schicht15.knowledgeMaxTokens", "schicht15.agents"]) {
+    for (const path of ["schicht15.knowledgeMaxTokens", "schicht15.knowledgeFallbackModels", "schicht15.agents"]) {
       assert.equal(afterHints[path]?.advanced, true, path);
       delete afterHints[path];
     }

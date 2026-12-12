@@ -72,17 +72,17 @@ test("write RPC validates the range, agent and mode before changing anything", a
 test("one leaf, no reload, repeated writes and reset while the host snapshot lags", async () => {
   const h = harness();
   const read = () => liveKnowledgeBudget(h.host, "main", {});
-  assert.deepEqual(read(), { cap: 48000, source: "global" });
+  assert.deepEqual(read(), { cap: 48000, source: "global", fallbackModels: [] });
   assert.equal((await h.rpc("4000")).code, "knowledge_budget_saved");
   const expected = structuredClone(h.snapshot);
   expected.plugins.entries[pluginId].config.schicht15.agents.main = { knowledgeMaxTokens: 4000 };
   assert.deepEqual(h.draft, expected);
-  assert.deepEqual(read(), { cap: 4000, source: "agent" });
+  assert.deepEqual(read(), { cap: 4000, source: "agent", fallbackModels: [] });
   assert.equal((await h.rpc(4000)).code, "knowledge_budget_unchanged");
   assert.equal((await h.rpc(128000)).code, "knowledge_budget_saved");
   assert.equal(read().cap, 128000);
   assert.equal((await h.rpc("inherit")).code, "knowledge_budget_reset");
-  assert.deepEqual(read(), { cap: 48000, source: "global" });
+  assert.deepEqual(read(), { cap: 48000, source: "global", fallbackModels: [] });
   assert.deepEqual(h.draft, h.snapshot);
   assert.deepEqual(h.writes.map((w) => w.mode), ["none", "none", "none"]);
   assert.equal(h.audit.length, 3);
@@ -96,8 +96,8 @@ test("one leaf, no reload, repeated writes and reset while the host snapshot lag
 test("projection and SSR show the effective limit and its source only on chat rows", () => {
   const status = buildControlPlaneProjection({ config, hostConfig });
   assert.deepEqual(status.chatModels.agents.map((a) => [a.id, a.knowledgeBudget]), [
-    ["main", { cap: 48000, source: "global", capacityChars: 80869 }],
-    ["second", { cap: 64000, source: "agent", capacityChars: 108695 }],
+    ["main", { cap: 48000, source: "global", capacityChars: 80869, fallbackModels: [] }],
+    ["second", { cap: 64000, source: "agent", capacityChars: 108695, fallbackModels: [] }],
   ]);
   const render = (s, write) => renderProjection(s, Date.now(), write, {}, () => "");
   const html = render(status, { mode: "all", token: "tok", result: "", nonce: "n" });
@@ -116,13 +116,14 @@ test("the German app submits the edited number through the normal write RPC", as
   const container = doc.createElement("div");
   doc.body.appendChild(container);
   const statusPayload = buildRichMockPayload({ language: "de" });
-  statusPayload.status.chatModels.agents[0].knowledgeBudget = { cap: 32000, source: "default", capacityChars: 53043 };
+  statusPayload.status.chatModels.agents[0].knowledgeBudget = { cap: 32000, source: "default", capacityChars: 53043, fallbackModels: ["provider/alpha", "provider/beta"] };
   const mock = createMockHost({ locale: "de-DE", statusPayload, onAction: async () => ({ ok: true, code: "knowledge_budget_saved" }) });
   const handle = mountPlur1busApp(container, { host: mock.host, props: { tab: "models" } });
   try {
     await flushMicrotasks();
     const card = container.querySelector('[data-knowledge-budget="main"]');
     assert.match(card.textContent, /32000 Token \(Standard\) · 53043 Zeichen je Aufruf/);
+    assert.match(card.textContent, /Ausweichmodelle · provider\/alpha → provider\/beta/);
     const input = card.querySelector("input");
     input.value = "52000";
     card.querySelector("button").click();
@@ -134,11 +135,21 @@ test("the German app submits the edited number through the normal write RPC", as
 });
 
 test("budget labels and RPC results exist in German and English", () => {
-  for (const key of ["knowledgeLimit", "knowledgeEffective", "knowledgeAgent", "knowledgeGlobal", "knowledgeDefault", "knowledgeInherit", "knowledgeHelp"]) {
+  for (const key of ["knowledgeLimit", "knowledgeEffective", "knowledgeAgent", "knowledgeGlobal", "knowledgeDefault", "knowledgeInherit", "knowledgeHelp", "knowledgeFallbacks", "knowledgeNoFallbacks"]) {
     for (const lang of ["en", "de"]) assert.notEqual(createTranslator(lang).t(key), key);
   }
   for (const suffix of ["saved", "reset", "unchanged"]) {
     const code = "knowledge_budget_" + suffix;
     assert.ok(writeResultText(code) && RPC_RESULTS_DE[code]);
   }
+});
+
+test("SSR lists inherited and overridden knowledge models in order, without editable fields", () => {
+  const schicht15 = { model: "p/main", knowledgeFallbackModels: ["p/main", "p/one", "p/two", "p/one"],
+    agents: { second: { knowledgeFallbackModels: ["p/agent"] } } };
+  const status = buildControlPlaneProjection({ config: { schicht15 }, hostConfig });
+  const html = renderProjection(status, Date.now(), null, {}, () => "");
+  assert.match(html, /Fallback models · p\/one → p\/two/);
+  assert.match(html, /Fallback models · p\/agent/);
+  assert.doesNotMatch(html, /name="knowledgeFallbackModels"/);
 });

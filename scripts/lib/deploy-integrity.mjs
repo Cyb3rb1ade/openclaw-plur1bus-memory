@@ -85,6 +85,7 @@ export const DEPLOY_FILES = [
   "engine/jobs/job-specs.js",
   "engine/jobs/rem-outcome.js",
   "engine/jobs/run-state-migration.js",
+  "engine/knowledge/knowledge-completion.js",
   "engine/knowledge/knowledge-pending.js",
   "engine/lifecycle/close-resources.js",
   "engine/memory-ops/context.js",

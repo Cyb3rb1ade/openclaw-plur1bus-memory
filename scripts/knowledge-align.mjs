@@ -73,8 +73,8 @@ import { stripFrontmatter } from "../lib/frontmatter.js";
 import { writeFileAtomicSync } from "../lib/atomic-file.js";
 import { computeContentHash } from "../lib/jobs/schicht15-tracker.js";
 import {
-  DEFAULT_CAP_TOKENS, assessKnowledgeResult, dropIncompleteTail, fitKnowledgeBatchSize, knowledgeBodyCapacityChars,
-  knowledgeEntryLine, resolveKnowledgeBudget, resolveKnowledgeUpdateMaxTokens, verifyIntegratedMemories,
+  DEFAULT_CAP_TOKENS, assessKnowledgeResult, dropIncompleteTail, knowledgeBodyCapacityChars,
+  knowledgeEntryLine, planKnowledgeBatch, resolveKnowledgeBudget, resolveKnowledgeUpdateMaxTokens, verifyIntegratedMemories,
 } from "../lib/knowledge-update-budget.js";
 import { levelValue } from "../lib/setup/experience-levels.js";
 import { isRecallEntryLive } from "../lib/recall-pipeline.js";
@@ -327,7 +327,8 @@ export function inspectKnowledgeFile(workspaceDir, cap = DEFAULT_CAP_TOKENS) {
 
 /**
  * Analyse one agent (read-only): which recorded promotions are missing from
- * KNOWLEDGE.md and what would be re-queued.
+ * KNOWLEDGE.md and what would be re-queued. Estimated nights are null when
+ * pre-compaction is required or no card fits.
  * @param {{agentId: string, workspaceDir: string, perRunLimit: number, knowledgeMaxTokens?: number}} agent
  * @param {{since: string}} opts
  * @param {{loadMemories: (agentId: string, ids: string[]) => Promise<Map<string, object>>, now?: number}} deps
@@ -374,9 +375,9 @@ export async function analyzeAgent(agent, opts, deps) {
     const limit = perRunLimit > 0 ? Math.min(perRunLimit, 100) : 100;
     let runs = 0;
     for (let i = 0; i < lengths.length; runs++) {
-      const fit = fitKnowledgeBatchSize(bodyChars, lengths.slice(i, i + limit), { cap });
-      if (!fit) return null;
-      i += fit;
+      const { fitted, compact } = planKnowledgeBatch(bodyChars, lengths.slice(i, i + limit), { cap });
+      if (compact || !fitted) return null;
+      i += fitted;
     }
     return runs;
   };

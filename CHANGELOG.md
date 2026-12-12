@@ -7,14 +7,31 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
-## [7.27.2-hermes.0] — 2026-12-12
+## [7.27.3-hermes.0] — 2026-12-13
 
 - Hermes Desktop und Dashboard bieten Medienimport und -suche, das Wissensbudget je Agent, lokale Entscheidungswege und die Kontrolle veröffentlichter Skills.
 - Ein optionaler LiteRT-LM-Dienst verarbeitet Text, Bild und Audio für mehrere Profile. Die Medienindizes sind voneinander getrennt. Automatischer Medien-Recall ist auf private lokale Hauptsitzungen beschränkt.
 - KNOWLEDGE.md prüft Modellabsagen, Abbrüche und den Erhalt freigegebener Inhalte. Der Offline-Abgleich legt fehlende Karten erneut zur Prüfung vor.
 - Die gestufte Embedding-Migration prüft auch die separate Metadatentabelle. Die Profilzuordnung der Zugangsdaten bleibt erhalten. Die HTTP-Pfade für Retrieval folgen keinen Umleitungen.
 - Während der Medien-Neuindizierung bleiben Löschungen und Bereinigung möglich. Der Wechsel prüft den Bestand erneut. Die mitgelieferte OpenClaw-Version enthält außerdem den [Fix für parallel bereinigte Lance-Transaktionen](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/pull/324).
-- [Abdeckung und Unterschiede zu OpenClaw](docs/audits/hermes-7.27.2-coverage.md).
+- Für KNOWLEDGE.md sind optionale Ausweichmodelle je Agent verfügbar. Das Dashboard zeigt die wirksame Reihenfolge neben dem Ausgabelimit. Die Liste ist standardmäßig leer.
+- Berechtigungsfehler und Zeitüberschreitungen beenden den Versuch. Abgelehnte, abgeschnittene oder ungeprüfte Antworten werden bei der nächsten Anfrage neu berechnet. Modellfehler werden ohne Wissensinhalt protokolliert.
+- [Abdeckung und Unterschiede zu OpenClaw](docs/audits/hermes-7.27.3-coverage.md).
+
+## [7.27.3] — 2026-12-12
+
+### Hinzugefügt
+
+- **Ausweichmodelle für KNOWLEDGE.md** – Lehnt das Modell die Integration oder Verdichtung ab, kann `knowledge_update` weitere Modelle in der Reihenfolge von `schicht15.knowledgeFallbackModels` aufrufen. Die Liste ist standardmäßig leer. Ein Agent kann sie mit `schicht15.agents.<agentId>.knowledgeFallbackModels` ersetzen. Das Dashboard zeigt die wirksame Reihenfolge beim Ausgabelimit an.
+
+### Geändert
+
+- **Messdoku** – Die LOCOMO-Dokumentation enthält jetzt die Datumsprüfung, den Vergleich über 80 Fragen und den Wechsel der Jury von Terra zu Astra.
+
+### Behoben
+
+- **KNOWLEDGE.md vor der Übernahme verdichten** – `knowledge_update` verdichtet den Bestand, sobald er 85 % der Kapazität erreicht oder weniger als acht Einträge ins Budget passen. Sind weniger Einträge für den Lauf vorgesehen, zählt deren Anzahl. Danach berechnet der Lauf den verfügbaren Platz neu. Die Nachverdichtung entfällt, damit frisch übernommene Karten im selben Lauf erhalten bleiben.
+- **Ablehnungsgrund im Log** – Bei einer Ablehnung protokolliert `knowledge_update` das Modell, den Stoppgrund und die vom Host gelieferte Kategorie. Prompt und Antwort bleiben vertraulich. Ein explizites `refusal` verhindert auch dann das Schreiben und Zwischenspeichern der Antwort, wenn sie wie eine gültige Datei aussieht.
 
 ## [7.27.2] — 2026-12-12
 
@@ -159,15 +176,6 @@ Lokale Inferenz, Re-Embedding und Medienraum. Eine gemeinsame Inferenz-Instanz b
   - Symptom: Am 08./09.12. gab es 272 Zeitüberschreitungen bei der Duplikatprüfung. Die betroffenen Einträge wurden nicht gespeichert.
   - Ursache: Die Prüfung lief unbegrenzt parallel, ein Fehler oder Timeout verwarf den Eintrag, und jede weitere Runde wartete erneut auf ein Timeout, bis das Capture-Budget gesprengt war.
   - Fix: Die Prüfung läuft mit höchstens 4 gleichzeitigen Abfragen. Schlägt sie fehl oder läuft in ein Zeitlimit, wird die Erinnerung trotzdem gespeichert. Hängt die Prüfung, werden die restlichen Einträge des Turns ohne weitere Prüfung gespeichert. Die Zahl der ungeprüften Einträge steht als `dedupUnchecked` in der Abschlusszeile und im Report.
-
-
-## [7.26.0-hermes.0] — 2026-12-09
-
-- Portiert PLUR1BUS v7.26.0 samt OpenClaw-Quellstand und dokumentiert die Hermes-Abdeckung.
-- Hermes Desktop zeigt Profilübersicht, Gedächtnis-Pipeline, Skill Workshop und die Erlebnisstufen Aware, Accurate, Active und Alive. Die Stufenwahl pro Profil wird zur Laufzeit eingelesen.
-- Auf gemeinsamen lokalen Hermes-Gateways kann das aktive Profil EmbeddingGemma 2 vorbereiten und die Zielgröße von 128, 256, 512 oder 768 Dimensionen für die geprüfte Migration wählen.
-- Automatischer Recall ergänzt optional passende Quellnachbarn, gezielte Suche in Quellunterhaltungen, querybezogene Auszüge und eine begrenzte adaptive Trefferzahl. `memory_expand` öffnet einen Originaleintrag oder seine Quellnachbarn.
-- Angepasste Paket- und UI-Metadaten für die Hermes-Installer. Die Installationsanleitung beschreibt Migration und Aktivierung getrennt.
 
 ## [7.26.0] — 2026-12-10
 
@@ -601,23 +609,6 @@ Für den Rückweg auf 7.21.10 muss nach der Tabellenmigration der Snapshot von v
 
 - **Sprecher und Ort in neuen Gruppenerinnerungen.** Der Capture liest die Metadaten je Nachricht und speichert einen kurzen Kopf wie `Ada in „Build team“: …` auch in jedem Teilstück. Der Kopf bleibt bei der Embedding-Bereinigung erhalten und ist über den Volltextindex auf `text` auffindbar. Sechs leere Standardspalten halten Sprechername, Sprecher-ID, Sprecherart, Gruppentitel, Thread und Antwortbezug fest. Gleichlautende Aussagen verschiedener erkennbarer Sprecher bleiben getrennt. `captureGroupSpeakerContext` ist standardmäßig an. Der Bestand wird nicht nachgetragen, der Neo-Pfad bleibt beim bisherigen Format.
 - **Package-Version 7.21.11.**
-
-## [7.21.10-hermes.1] — 2026-11-29
-
-- Der Installer erkennt den CPython-Ressourcenmanager eines verifizierten
-  Hermes-Gateways und wartet beim regulären Herunterfahren auf dessen Ende.
-- Der macOS-Assistent unterscheidet einen Abbruch vor dem Herunterfahren von
-  einer Wiederherstellung bereits gestoppter Hermes-Laufzeiten.
-
-## [7.21.10-hermes.0] — 2026-11-29
-
-- Hermes unterstützt den optionalen Volltext-Arm aus 7.21.9 im Auto-Recall.
-  Der Modus Aus, Testlauf oder An ist in der PLUR1BUS-Oberfläche pro Profil
-  einstellbar. Volltexttreffer durchlaufen die Speicher- und Freigabeprüfungen.
-- Die tägliche Hermes-Wartung legt bei aktiviertem Volltext-Arm einen fehlenden
-  Index für den aktiven Speicher und für kompatible, lokale Freigabe-Pools an.
-  Der Native Operator-Befehl `lexical-index` kann den Writer-Index gezielt prüfen
-  und auf Bestätigung anlegen.
 
 ## [7.21.10] — 2026-11-29
 
