@@ -7,6 +7,16 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.27.1] — 2026-12-12
+
+Korrektur der nächtlichen KNOWLEDGE.md-Beförderung. Am 12.12. brach der Lauf mit „Operator-Eingriff noetig“ ab, weil Bestand und neue Karten nicht in ein Ausgabebudget passten und die Verdichtung eine zu strenge Prüfung traf. Der Lauf nimmt jetzt so viele Karten, wie passen, und die Verdichtung wird eigens geprüft.
+
+### Behoben
+
+- **KNOWLEDGE.md-Beförderung: Batch nach Budget:** Passen Bestand und alle Karten des Laufs nicht zusammen in ein Ausgabebudget, nimmt der Lauf nur so viele Karten (in Warteschlangenreihenfolge, mindestens eine), wie passen. Die übrigen bleiben offen und ohne Stempel und kommen im nächsten Lauf dran. Verdichtet wird erst, wenn nicht einmal eine Karte neben den Bestand passt.
+- **KNOWLEDGE.md-Verdichtung mit eigener Prüfung:** Die Verdichtung wurde bisher an der Regel für die Integration (Ergebnis mindestens 60 % des Bestands) gemessen und deshalb verworfen. Sie hat jetzt eine eigene Prüfung: verworfen wird sie bei abgeschnittener oder leerer Antwort, unvollständiger letzter Zeile, fehlender Verkürzung, Zusammenbruch unter 35 % des Bestands (die Untergrenze von 7.27.0 bleibt) und verlorenen Überschriften. Die Vorverdichtung, die nur Platz für eine Karte schaffen soll, nimmt jede echte Verkürzung an, damit ein schon dichter Bestand nicht jede Nacht an derselben Hürde scheitert. Der Verdichtungs-Auftrag nennt die tatsächliche Zeilenzahl und ein dazu passendes Ziel statt fester „200“ und „150“ Zeilen.
+- **Verdichtung nach der Integration verliert keine Karte mehr:** Die gerade übernommenen Karten werden gegen das verdichtete Ergebnis erneut geprüft. Fehlt eine, wird die Verdichtung nicht übernommen (die Datei behält den integrierten Text), statt dass eine Karte als übernommen gestempelt und aus der Warteschlange genommen wird, ohne in der Datei zu stehen.
+
 ## [7.27.0] — 2026-12-12
 
 Lokale Inferenz, Re-Embedding und Medienraum. Eine gemeinsame Inferenz-Instanz bedient Decision-Modell und Embedding-Ziel; das Re-Embedding wechselt den Embedding-Raum der Erinnerungen und der Neo-Vektoren mit Delta-Nachzug, Umschalten und Rückweg. Der neue Medienraum bettet Bilder und Audio in einen eigenen Store ein und kennt Umschalten, Rückweg und Verwerfen einer Medien-Generation. Der Skill-Abgleich mit dem OpenClaw Skill Workshop kommt dazu, einschließlich des Standards „PLUR1BUS führt“ (S-5). Behoben ist das Abschneiden der KNOWLEDGE.md durch `knowledge_update`; das Operator-Skript `scripts/knowledge-align.mjs` holt die damals fehlenden Erinnerungen zurück. Alle neuen Funktionen sind Optionen und standardmäßig aus; die Fehlerbehebungen gelten sofort.
