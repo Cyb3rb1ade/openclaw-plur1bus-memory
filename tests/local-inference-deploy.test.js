@@ -21,9 +21,9 @@ test("the canary script is allowed by the .gitignore allowlist", () => {
   assert.equal(result.status, 1, "git must not ignore the script");
 });
 
-test("the CHANGELOG mentions the instance under [Unreleased] and opens no version section", () => {
+test("the CHANGELOG mentions the instance under 7.27.0 and keeps an empty [Unreleased] above it", () => {
   const text = readFileSync(new URL("CHANGELOG.md", ROOT), "utf8");
-  const unreleased = text.slice(text.indexOf("## [Unreleased]"), text.indexOf("\n## [7."));
-  assert.match(unreleased, /Gemeinsame Inferenz-Instanz/);
+  const release = text.slice(text.indexOf("## [7.27.0]"), text.indexOf("\n## [7.26.2]"));
+  assert.match(release, /Gemeinsame Inferenz-Instanz/);
   assert.doesNotMatch(text.slice(0, text.indexOf("## [Unreleased]")), /## \[7\./);
 });

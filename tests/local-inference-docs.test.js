@@ -28,5 +28,5 @@ test("the I4 runtime files are in DEPLOY_FILES and exist; the docs are linked fr
   assert.match(configuration, /docs\/local-inference\.md/);
   assert.match(read("docs/reembedding.md"), /instance-<profil-id>/);
   const changelog = read("CHANGELOG.md");
-  assert.match(changelog.slice(changelog.indexOf("## [Unreleased]"), changelog.indexOf("\n## [7.")), /CLI, Gateway-Methoden und Dashboard/);
+  assert.match(changelog.slice(changelog.indexOf("## [7.27.0]"), changelog.indexOf("\n## [7.26.2]")), /CLI, Gateway-Methoden und Dashboard/);
 });
