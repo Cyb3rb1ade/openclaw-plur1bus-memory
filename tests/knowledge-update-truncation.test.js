@@ -185,7 +185,7 @@ test("a body too large whose compaction fails stays untouched with a visible war
   const before = f.read();
   f.state.behavior = () => ({ text: "- Rest", stopReason: "length" });
   const res = await f.run();
-  assert.match(res.content[0].text, /body too large for one pass and compaction failed/);
+  assert.match(res.content[0].text, /compaction failed/);
   assert.equal(f.calls.length, 1);
   assert.equal(f.read(), before);
   assert.equal(f.runState(), null);
@@ -304,18 +304,16 @@ test("a dangling tail in the stored body is not sent back to the model", async (
   assert.ok(!/\*\*2026-\s*$/.test(f.read()));
 });
 
-test("a compaction that ends on the token limit is not adopted even with few lines", async (t) => {
-  const longBody = Array.from({ length: 230 }, (_, i) => `- Zeile ${i} mit Inhalt zur Planung und Infrastruktur Nummer ${i}`).join("\n");
-  const f = fixture(t, { initialBody: longBody, budget: { knowledgeMaxTokens: 10_000 } });
+test("a truncated pre-compaction blocks integration even when one card fits", async (t) => {
+  const body = "y".repeat(22_000);
+  const f = fixture(t, { initialBody: body });
   f.seed(CARD_A);
-  f.state.behavior = (p) => {
-    if (isCompaction(p)) return { text: "- Zeile 0 mit Inhalt", stopReason: "length" };
-    return { text: currentBodyOf(p) + "\n" + CARD_A, stopReason: "stop" };
-  };
-  const res = await f.run();
-  assert.match(res.content[0].text, /1 memories integrated/);
-  assert.ok(f.read().includes(longBody), "full body kept");
-  assert.ok(f.warnings.some((w) => /compaction skipped/.test(w)));
+  f.state.behavior = () => ({ text: "- Zeile 0 mit Inhalt", stopReason: "length" });
+  await f.run();
+  assert.deepEqual(f.calls.map(isCompaction), [true]);
+  assert.equal(f.read(), body);
+  assert.equal(f.queue().length, 1);
+  assert.ok(f.warnings.some((w) => /reason=stop-reason-length/.test(w)));
 });
 
 // --- 7.27.1: compaction acceptance and budget-fitted batch -------------------
@@ -324,26 +322,21 @@ const liveBody = () => Array.from({ length: 100 }, (_, i) => `- **2026-11-${Stri
 const liveCard = (i) => `Karte ${i} Projekt Alpha${i} Budget ${1000 + i} Euro Ansprechpartner Meier${i}. ${"Detail zur Planung. ".repeat(24)}`.slice(0, 500) + ` Ende${i}.`;
 
 
-test("live case 12.12.2026: body ~17.7k + 24 cards -> smaller batch, then compaction", async (t) => {
+test("live case 12.12.2026: body ~17.7k + 24 cards -> smaller batch without post-compaction", async (t) => {
   const body = liveBody();
   assert.ok(body.length > 16_500 && body.length < 18_500, `body ${body.length}`);
   const f = fixture(t, { initialBody: body, maxPromotions: 30 });
   for (let i = 0; i < 24; i++) f.seed(liveCard(i));
-  f.state.behavior = (p) => ({
-    text: isCompaction(p)
-      ? body.split("\n").slice(0, 45).concat(cardLines(f.calls[0])).join("\n")
-      : currentBodyOf(p) + "\n" + cardLines(p).join("\n"),
-    stopReason: "stop",
-  });
+  f.state.behavior = (p) => ({ text: [currentBodyOf(p), ...cardLines(p)].join("\n"), stopReason: "stop" });
   const res = await f.run();
-  assert.deepEqual(f.calls.map(isCompaction), [false, true]);
+  assert.deepEqual(f.calls.map(isCompaction), [false]);
   const taken = cardLines(f.calls[0]).length;
-  assert.ok(taken >= 1 && taken < 24, `taken ${taken}`);
+  assert.ok(taken >= 8 && taken < 24, `taken ${taken}`);
   assert.ok(f.calls[0].maxTokens <= 16_000);
   assert.match(res.content[0].text, new RegExp(`${taken} memories integrated`));
   assert.equal(f.queue().length, 24 - taken, "cards not taken stay pending");
-  assert.ok(f.warnings.length === 0);
-  assert.equal(Object.keys(f.runState()?.promotions ?? f.runState() ?? {}).length > 0, true);
+  assert.deepEqual(f.warnings, []);
+  assert.equal(Object.values(f.runState().promotedKnowledge)[0].ids.length, taken);
 });
 
 test("a compaction returning ~45 % of the body is accepted", async (t) => {
@@ -412,37 +405,71 @@ test("zero pending without a note does nothing and calls no LLM", async (t) => {
   assert.equal(f.calls.length, 0);
 });
 
-// --- 7.27.1 review findings --------------------------------------------------
-
-test("a compaction after integration that drops an integrated card is not adopted; the card stays in the file", async (t) => {
-  const longBody = Array.from({ length: 230 }, (_, i) => `- Zeile ${i} mit Inhalt zur Planung und Infrastruktur Nummer ${i}`).join("\n");
-  const f = fixture(t, { initialBody: longBody, budget: { knowledgeMaxTokens: 10_000 } });
-  f.seed(CARD_A);
-  // 60 % of the body, 140 lines, but without the new card.
-  const lossy = Array.from({ length: 140 }, (_, i) => `- verdichtet ${i} Planung und Infrastruktur Nummer ${i} und mehr Text dazu`).join("\n");
-  f.state.behavior = (p) => (isCompaction(p)
-    ? { text: lossy, stopReason: "stop" }
-    : { text: currentBodyOf(p) + "\n" + CARD_A, stopReason: "stop" });
+test("55,000 characters and 97 pending cards: compact to 60 % before integrating a full batch", async (t) => {
+  const f = fixture(t, { initialBody: "y".repeat(55_000), maxPromotions: 24, budget: {} });
+  const ids = Array.from({ length: 97 }, (_, i) => f.seed(liveCard(i)));
+  f.state.behavior = (p) => ({
+    text: isCompaction(p) ? "z".repeat(31_826) : [currentBodyOf(p), ...cardLines(p)].join("\n"),
+    stopReason: "stop",
+  });
   const res = await f.run();
-  assert.ok(f.calls.some(isCompaction), "compaction ran");
-  assert.match(res.content[0].text, /1 memories integrated/);
-  assert.match(f.read(), /Hetzner Falkenstein/, "stamped card is in the written file");
-  assert.ok(!/verdichtet 139/.test(f.read()), "lossy compaction discarded");
-  assert.ok(f.warnings.some((w) => /missing from the compacted text/.test(w)));
-  assert.equal(f.queue().length, 0);
+  assert.deepEqual(f.calls.map(isCompaction), [true, false]);
+  assert.match(f.calls[0].messages[1].content, /Target: at most 31826 characters/);
+  assert.doesNotMatch(f.calls[0].messages[1].content, /Projekt Alpha/);
+  assert.equal(currentBodyOf(f.calls[1]).length, 31_826);
+  assert.equal(cardLines(f.calls[1]).length, 24);
+  assert.match(res.content[0].text, /24 memories integrated/);
+  assert.ok(f.read().includes(liveCard(23)));
+  assert.deepEqual(Object.values(f.runState().promotedKnowledge)[0].ids, ids.slice(0, 24));
+  assert.deepEqual(f.queue().map(q => q.memoryId).sort(), ids.slice(24).sort());
 });
 
-test("a compaction after integration that keeps every card is still adopted", async (t) => {
-  const longBody = Array.from({ length: 230 }, (_, i) => `- Zeile ${i} mit Inhalt zur Planung und Infrastruktur Nummer ${i}`).join("\n");
-  const f = fixture(t, { initialBody: longBody, budget: { knowledgeMaxTokens: 10_000 } });
-  f.seed(CARD_A);
-  const good = Array.from({ length: 160 }, (_, i) => `- verdichtet ${i} Planung und Infrastruktur Nummer ${i} und mehr Text dazu`).join("\n") + "\n" + CARD_A;
-  f.state.behavior = (p) => (isCompaction(p)
-    ? { text: good, stopReason: "stop" }
-    : { text: currentBodyOf(p) + "\n" + CARD_A, stopReason: "stop" });
+for (const [length, count, compact, taken] of [
+  [21_000, 24, true, 18], // Only seven fit before compaction.
+  [20_500, 24, false, 8],
+  [21_000, 7, false, 7],
+]) {
+  test(`below 85 %: ${length} characters and ${count} cards, compact=${compact}`, async (t) => {
+    const f = fixture(t, { initialBody: "y".repeat(length), maxPromotions: 24 });
+    for (let i = 0; i < count; i++) f.seed(liveCard(i));
+    f.state.behavior = (p) => ({
+      text: isCompaction(p) ? "z".repeat(15_130) : [currentBodyOf(p), ...cardLines(p)].join("\n"),
+      stopReason: "stop",
+    });
+    await f.run();
+    assert.deepEqual(f.calls.map(isCompaction), compact ? [true, false] : [false]);
+    assert.equal(cardLines(f.calls.at(-1)).length, taken);
+    assert.equal(f.queue().length, count - taken);
+  });
+}
+
+test("an empty file has nothing to compact even if fewer than eight cards fit", async (t) => {
+  const f = fixture(t, { budget: { knowledgeMaxTokens: 4_000 }, maxPromotions: 8 });
+  for (let i = 0; i < 8; i++) f.seed(liveCard(i).padEnd(600, "x"));
+  f.state.behavior = (p) => ({ text: cardLines(p).join("\n"), stopReason: "stop" });
   await f.run();
-  assert.match(f.read(), /verdichtet 159/);
-  assert.match(f.read(), /Hetzner Falkenstein/);
+  assert.deepEqual(f.calls.map(isCompaction), [false]);
+  assert.equal(f.queue().length, 2);
+});
+
+test("integration above capacity is kept until the next run compacts before integrating", async (t) => {
+  const f = fixture(t, { initialBody: "y".repeat(21_000) });
+  const first = f.seed(CARD_A);
+  const second = f.seed(CARD_B);
+  f.state.behavior = () => ({ text: "y".repeat(26_000) + "\n" + CARD_A, stopReason: "stop" });
+  await f.run();
+  assert.deepEqual(f.calls.map(isCompaction), [false]);
+  assert.ok(f.read().endsWith(CARD_A));
+  assert.deepEqual(Object.values(f.runState().promotedKnowledge)[0].ids, [first]);
+  assert.deepEqual(f.queue().map(q => q.memoryId), [second]);
+  f.state.behavior = (p) => ({
+    text: isCompaction(p) ? "z".repeat(15_130) + "\n" + CARD_A : currentBodyOf(p) + "\n" + CARD_B,
+    stopReason: "stop",
+  });
+  await f.run();
+  assert.deepEqual(f.calls.map(isCompaction), [false, true, false]);
+  assert.ok(f.read().endsWith(CARD_A + "\n" + CARD_B));
+  assert.equal(f.queue().length, 0);
 });
 
 test("pre-pass: a dense body compacted by only ~5 % is accepted when it makes room for a card", async (t) => {
@@ -508,17 +535,17 @@ test("250 short lines do not trigger compaction", async (t) => {
 });
 
 for (const length of [186_999, 187_000, 187_001]) {
-  test(`post-pass triggers strictly above 85 % of the agent capacity (${length} characters)`, async (t) => {
+  test(`pre-pass triggers at or above 85 % of the agent capacity (${length} characters)`, async (t) => {
     const budget = { knowledgeMaxTokens: 16_000, agents: { curator: { knowledgeMaxTokens: 128_000 } } };
-    const f = fixture(t, { initialBody: "y".repeat(180_000), budget });
+    const f = fixture(t, { initialBody: "y".repeat(length), budget });
     f.seed(CARD_A);
     f.state.behavior = (p) => ({
-      text: CARD_A.padStart(isCompaction(p) ? 132_000 : length, "y"), stopReason: "stop",
+      text: isCompaction(p) ? "z".repeat(132_000) : currentBodyOf(p) + "\n" + CARD_A, stopReason: "stop",
     });
     await f.run();
-    assert.deepEqual(f.calls.map(isCompaction), length > 187_000 ? [false, true] : [false]);
-    if (length > 187_000) {
-      assert.match(f.calls[1].messages[1].content, /Target: at most 132000 characters/);
+    assert.deepEqual(f.calls.map(isCompaction), length >= 187_000 ? [true, false] : [false]);
+    if (length >= 187_000) {
+      assert.match(f.calls[0].messages[1].content, /Target: at most 132000 characters/);
       assert.ok(!f.read().includes("y".repeat(132_000)));
     }
     assert.equal(f.queue().length, 0);
@@ -656,16 +683,19 @@ test("pre-compaction: retry Haiku once, use Opus with the same budget, then inte
   assert.doesNotMatch(logs, /Hetzner|Schneider|Zeile 0|Rewrite this/);
 });
 
-test("valid-looking refused bodies are never written or cached, including on the fallback", async (t) => {
-  const f = fixture(t, { initialBody: bigBody(), budget: fallbackBudget });
-  f.seed(CARD_A);
+test("refusals through the last fallback leave even a partially fitting batch untouched and uncached", async (t) => {
+  const body = "y".repeat(21_000);
+  const f = fixture(t, { initialBody: body, budget: fallbackBudget, maxPromotions: 8 });
+  for (let i = 0; i < 8; i++) f.seed(liveCard(i));
   f.state.behavior = () => ({ text: goodCompacted(), stopReason: "refusal", stopDetails: { category: "unsafe\n" + CARD_B } });
   await f.run();
   await f.run();
   assert.deepEqual(f.calls.map(p => p.model), [haiku, haiku, opus, haiku, haiku, opus]);
-  assert.equal(f.read(), bigBody());
-  assert.equal(f.queue().length, 1);
+  assert.ok(f.calls.every(isCompaction));
+  assert.equal(f.read(), body);
+  assert.equal(f.queue().length, 8);
   assert.equal(f.runState(), null);
+  assert.ok(f.warnings.some(w => w.includes("Operator-Eingriff")));
   assert.ok(f.warnings.some(w => w.includes(opus) && w.includes("stopReason=refusal")));
   assert.doesNotMatch(f.warnings.join("\n"), /unsafe|Schneider|verdichtet 94/);
 });
@@ -697,17 +727,17 @@ test("integration uses the live agent list, skips unknown models and never retri
   assert.doesNotMatch(logs, /Schneider|Hetzner|produce this consolidation/);
 });
 
-test("post-compaction: a host refusal error gets one clarification and Opus preserves the integrated card", async (t) => {
+test("pre-compaction above 85 %: host refusal error gets one clarification, then Opus", async (t) => {
   const body = bigBody().split("\n").slice(0, 120).join("\n");
   const f = fixture(t, { initialBody: body, budget: fallbackBudget });
   f.seed(CARD_A);
   f.state.behavior = (p) => {
-    if (!isCompaction(p)) return { text: body + "\n- " + CARD_A, stopReason: "stop" };
+    if (!isCompaction(p)) return { text: currentBodyOf(p) + "\n- " + CARD_A, stopReason: "stop" };
     if (p.model === haiku) throw new Error("Isolated completion failed with stop reason refusal.");
-    return { text: goodCompacted() + "\n- " + CARD_A, stopReason: "stop" };
+    return { text: goodCompacted(), stopReason: "stop" };
   };
   await f.run();
-  assert.deepEqual(f.calls.map(p => p.model), [haiku, haiku, haiku, opus]);
+  assert.deepEqual(f.calls.map(p => p.model), [haiku, haiku, opus, haiku]);
   assert.match(f.read(), /verdichtet 94/);
   assert.ok(f.read().includes(CARD_A));
   assert.equal(f.queue().length, 0);

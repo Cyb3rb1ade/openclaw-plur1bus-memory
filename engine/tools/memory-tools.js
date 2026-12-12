@@ -37,9 +37,9 @@ import {
   assessCompactionResult,
   fitKnowledgeBatchSize,
   dropIncompleteTail,
-  knowledgeBodyFitsBudget,
   knowledgeCompactionLimits,
   knowledgeEntryLine,
+  planKnowledgeBatch,
   resolveKnowledgeUpdateMaxTokens,
   verifyIntegratedMemories,
 } from "../../lib/knowledge-update-budget.js";
@@ -1057,7 +1057,7 @@ export function createMemoryTools(ctx) {
             // A body cut off by an earlier run ends in a fragment ("- **2026-"):
             // do not hand it to the model, it would copy it forward.
             const tail = dropIncompleteTail(storedBody);
-            const storedCurrentBody = tail.body;
+            let currentBody = tail.body;
             if (tail.dropped) {
               host.logger.info("memory-lancedb-namespaced: knowledge_update — unvollstaendige letzte Zeile des Bestands verworfen (Rest eines abgeschnittenen Laufs)");
             }
@@ -1070,14 +1070,18 @@ export function createMemoryTools(ctx) {
             const today = new Date().toISOString().slice(0, 10);
             const { cap, fallbackModels } = liveKnowledgeBudget(host, agentId, cfg.schicht15);
             const completion = { route: schicht15LlmCfg, agentId, fallbackModels, logger: host.logger };
-            const { triggerChars, targetChars } = knowledgeCompactionLimits(cap);
-            // One compaction call, shared by the pre-pass for bodies that do not
-            // fit and the pass after integration.
-            // `maxRatio`: the pre-pass only needs room for one card, so any real
-            // shortening is accepted there; the pass after integration keeps 90 %.
-            const runCompaction = async (body, { maxRatio } = {}) => {
+            const noteChars = params?.note ? String(params.note).length : 0;
+            const noPendingBlock = `(no pending memories — manual trigger${params?.note ? `: ${params.note}` : ""})`;
+            const entries = pendingTexts.length ? pendingTexts.map(knowledgeEntryLine) : [noPendingBlock];
+            const lengths = entries.map(line => line.length);
+            const plan = planKnowledgeBatch(currentBody.length, lengths, { noteChars, cap });
+            let fitted = plan.fitted;
+            if (plan.compact) {
+              const body = currentBody;
+              const { targetChars } = knowledgeCompactionLimits(cap);
               const bodyLineCount = body.split("\n").length;
-              const check = { currentBody: body, cap, maxRatio };
+              // Keep the smaller minimum gain for the case where nothing fits.
+              const check = { currentBody: body, cap, maxRatio: fitted === 0 ? 0.98 : undefined };
               const compactionBudget = resolveKnowledgeUpdateMaxTokens(body, { floor: 4000, cap });
               // Plain editing task: the role and the "this is a file, not a chat"
               // note go in the system message, the request and the complete file in
@@ -1092,49 +1096,31 @@ export function createMemoryTools(ctx) {
                   content: `Rewrite this KNOWLEDGE.md body more compactly (currently ${bodyLineCount} lines, ${body.length} characters).\n\n- Merge duplicates and closely related entries into one entry.\n- Shorten wording; drop details that newer entries supersede or that are trivial.\n- Keep every distinct fact that is still relevant, and keep the dates.\n- Keep the Markdown structure: the headings and the "- **YYYY-MM-DD**: ..." bullets as in the file.\n- Target: at most ${targetChars} characters.\n- Output ONLY the rewritten file, starting with its first heading. NO YAML frontmatter, NO code block wrapper, NO comments.\n\n${body}`,
                 },
               ];
-              const { text, verdict } = await completeKnowledgeUpdate({
+              const { text: compacted, verdict } = await completeKnowledgeUpdate({
                 ...completion, messages: compactionMessages, maxTokens: compactionBudget, compaction: true,
                 assess: ({ text, ...metadata }) => assessCompactionResult({ ...check, compactedBody: text, ...metadata }),
               });
-              return { compacted: text, verdict };
-            };
-
-            let currentBody = storedCurrentBody;
-            const noteChars = params?.note ? String(params.note).length : 0;
-            const noPendingBlock = `(no pending memories — manual trigger${params?.note ? `: ${params.note}` : ""})`;
-            // How many cards (in queue order) fit one call together with the body;
-            // without cards the note-only block must fit. 0 = nothing fits.
-            const fittingBatch = () => (pendingTexts.length > 0
-              ? fitKnowledgeBatchSize(currentBody.length, pendingTexts.map((m) => knowledgeEntryLine(m).length), { noteChars, cap })
-              : (knowledgeBodyFitsBudget(currentBody.length, noPendingBlock.length + noteChars, cap) ? 1 : 0));
-            let fitted = fittingBatch();
-            if (fitted === 0) {
-              // Not even the body plus one card fits one pass. Compact first, write
-              // only a complete, clearly shorter result, then fit the batch again;
-              // if nothing fits even now, the queue waits for the next run.
-              const pre = await runCompaction(currentBody, { maxRatio: 0.98 });
-              if (!pre.verdict.ok) {
-                host.logger.warn(`memory-lancedb-namespaced: knowledge_update nicht aufgerufen — Bestand (${currentBody.length} Zeichen) passt nicht in ein Ausgabebudget und die Verdichtung blieb ohne brauchbares Ergebnis (reason=${pre.verdict.reason}); KNOWLEDGE.md bleibt unveraendert, Operator-Eingriff noetig`);
-                return { content: [{ type: "text", text: "knowledge_update: body too large for one pass and compaction failed; KNOWLEDGE.md untouched, memories stay pending (manual compaction needed)." }] };
+              if (!verdict.ok) {
+                host.logger.warn(`memory-lancedb-namespaced: knowledge_update — Vorverdichtung fehlgeschlagen (reason=${verdict.reason}, Bestand ${body.length} Zeichen); KNOWLEDGE.md bleibt unveraendert, Operator-Eingriff noetig`);
+                return { content: [{ type: "text", text: "knowledge_update: pre-compaction failed; KNOWLEDGE.md untouched, memories stay pending (manual compaction needed)." }] };
               }
               if (!existsSync(memDir)) mkdirSync(memDir, { recursive: true });
-              writeFileAtomicSync(knowledgePath, withFrontmatter(pre.compacted, { agentId, sourceMemoryIds: oldSourceIds, today }));
-              currentBody = pre.compacted;
-              host.logger.info(`memory-lancedb-namespaced: KNOWLEDGE.md vorab verdichtet (${storedCurrentBody.length} -> ${currentBody.length} Zeichen), Bestand passte nicht in ein Ausgabebudget`);
-              fitted = fittingBatch();
-              if (fitted === 0) {
-                host.logger.warn(`memory-lancedb-namespaced: knowledge_update — Bestand nach Verdichtung noch zu gross (${currentBody.length} Zeichen); Erinnerungen bleiben in der Warteschlange`);
-                return { content: [{ type: "text", text: "knowledge_update: body compacted but still too large for one pass; memories stay pending, next run compacts again." }] };
-              }
+              writeFileAtomicSync(knowledgePath, withFrontmatter(compacted, { agentId, sourceMemoryIds: oldSourceIds, today }));
+              currentBody = compacted;
+              host.logger.info(`memory-lancedb-namespaced: KNOWLEDGE.md vorab verdichtet (${body.length} -> ${currentBody.length} Zeichen)`);
+              fitted = fitKnowledgeBatchSize(currentBody.length, lengths, { noteChars, cap });
+            }
+            if (fitted === 0) {
+              host.logger.warn(`memory-lancedb-namespaced: knowledge_update — kein Eintrag passt ins Budget (Bestand ${currentBody.length} Zeichen); Erinnerungen bleiben in der Warteschlange`);
+              const reason = plan.compact ? "body compacted but still too large for one pass" : "entry too large for one pass";
+              return { content: [{ type: "text", text: `knowledge_update: ${reason}; memories stay pending.` }] };
             }
             if (pendingTexts.length > fitted) {
               // Cards not taken stay pending and are not stamped.
               host.logger.info(`memory-lancedb-namespaced: knowledge_update — Batch auf ${fitted} von ${pendingTexts.length} Karten verkleinert (Budget)`);
               pendingTexts = pendingTexts.slice(0, fitted);
             }
-            const newEntriesBlock = pendingTexts.length > 0
-              ? pendingTexts.map(knowledgeEntryLine).join("\n")
-              : noPendingBlock;
+            const newEntriesBlock = entries.slice(0, fitted).join("\n");
             const extraChars = newEntriesBlock.length + noteChars;
             const integrationBudget = resolveKnowledgeUpdateMaxTokens(currentBody, { extraChars, cap });
             const integrationMessages = [
@@ -1171,26 +1157,8 @@ export function createMemoryTools(ctx) {
             const sourceMemoryIds = verified.map(m => m.id);
             const mergedSources = [...new Set([...oldSourceIds, ...sourceMemoryIds])];
 
-            let finalBody = updated;
-
-            if (finalBody.length > triggerChars) {
-              const { compacted, verdict: compactionVerdict } = await runCompaction(finalBody);
-              // Never stamp and dequeue a card that disappeared during compaction.
-              if (!compactionVerdict.ok) {
-                host.logger.warn(`memory-lancedb-namespaced: KNOWLEDGE.md compaction skipped (reason=${compactionVerdict.reason})`);
-              } else {
-                const lost = verifyIntegratedMemories(compacted, verified).missing.length;
-                if (lost > 0) {
-                  host.logger.warn(`memory-lancedb-namespaced: KNOWLEDGE.md compaction skipped: ${lost} integrated memories missing from the compacted text`);
-                } else {
-                  finalBody = compacted;
-                  host.logger.info(`memory-lancedb-namespaced: KNOWLEDGE.md compacted to ${compacted.length} characters`);
-                }
-              }
-            }
-
             // Re-attach frontmatter (last_verified updated, source_memories merged)
-            const finalContent = withFrontmatter(finalBody, { agentId, sourceMemoryIds: mergedSources, today });
+            const finalContent = withFrontmatter(updated, { agentId, sourceMemoryIds: mergedSources, today });
 
             // Atomic write
             if (!existsSync(memDir)) mkdirSync(memDir, { recursive: true });

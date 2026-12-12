@@ -2063,18 +2063,21 @@ Die Rechnung reserviert 1.500 Token und berücksichtigt 15 % Sicherheitsaufschla
 Der Lauf nutzt die volle Kapazität für Karten in Warteschlangenreihenfolge.
 Die übrigen Karten bleiben offen und ohne Stempel.
 
-Nach der Integration verdichtet `knowledge_update` den Textkörper, sobald er
-**mehr als 85 %** der Kapazität belegt. Passt vor der Integration keine Karte
-neben den Bestand, verdichtet das Modell ihn vorab. Beide Durchgänge zielen
-auf **rund 60 %** der Kapazität, damit Platz für mehrere weitere Karten bleibt.
-Eine feste Zeilengrenze entfällt. Beim Standardlimit von 32.000 Token passen
-53.043 Zeichen in einen Aufruf. Die Verdichtung nach der Integration beginnt
-bei 45.087 Zeichen und zielt auf 31.826 Zeichen. Das Ergebnis muss alle gerade
-übernommenen Karten enthalten.
+Seit 7.27.3 verdichtet `knowledge_update` den Bestand **vor der Übernahme**,
+sobald der Textkörper **85 % der Kapazität** erreicht oder **weniger als acht
+Karten** ins Budget passen. Sind für diesen Lauf weniger als acht Karten
+offen oder zugelassen, müssen nur diese Platz finden. Die Verdichtung zielt
+auf **rund 60 % der Kapazität**. Beim Standardlimit von 32.000 Token sind das
+31.826 von 53.043 Zeichen. Die 85-%-Schwelle liegt bei 45.087 Zeichen.
 
-Für die Verdichtung gelten eigene Prüfungen. Das Ergebnis muss mindestens
-10 % kürzer sein. Bei der Vorverdichtung genügt eine kleinere Kürzung, wenn
-sie Platz für eine Karte schafft. Als Untergrenze gegen zu starke Kürzungen
+Nach der Verdichtung berechnet der Lauf neu, wie viele Karten passen.
+Nur Karten, die die Prüfung im integrierten Text findet, zählen als übernommen.
+Die Nachverdichtung entfällt. Überschreitet das Ergebnis die Kapazität,
+verdichtet der nächste Lauf mit neuen Einträgen den Bestand vor der Übernahme.
+
+Für die Verdichtung gelten eigene Prüfungen. Das Ergebnis muss mehr als
+10 % kürzer sein. Passte zuvor kein Eintrag, genügen mehr als 2 % Kürzung.
+Als Untergrenze gegen zu starke Kürzungen
 gelten 35 % des Ausgangstextes. Übersteigt der Ausgangstext die Kapazität,
 gilt stattdessen die Hälfte der angestrebten Zeichenzahl als Untergrenze.
 Abgeschnittene oder leere Antworten, Ablehnungen und Ergebnisse mit verlorener

@@ -121,8 +121,8 @@ describe("budget for the real ratio (<= 1.9 chars per token)", () => {
 
 describe("knowledge body capacity and compaction", () => {
   for (const [cap, capacity, trigger, target] of [
-    [16_000, 25_217, 21_434, 15_130],
-    [32_000, 53_043, 45_086, 31_826],
+    [16_000, 25_217, 21_435, 15_130],
+    [32_000, 53_043, 45_087, 31_826],
     [128_000, 220_000, 187_000, 132_000],
   ]) {
     it(`uses the full ${cap} token budget for batches and leaves room after compaction`, () => {

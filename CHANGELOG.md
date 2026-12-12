@@ -15,6 +15,7 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ### Behoben
 
+- **KNOWLEDGE.md vor der Übernahme verdichten** – `knowledge_update` verdichtet den Bestand, sobald er 85 % der Kapazität erreicht oder weniger als acht Einträge ins Budget passen. Sind weniger Einträge für den Lauf vorgesehen, zählt deren Anzahl. Danach berechnet der Lauf den verfügbaren Platz neu. Die Nachverdichtung entfällt, damit frisch übernommene Karten im selben Lauf erhalten bleiben.
 - **Ablehnungsgrund im Log** – Bei einer Ablehnung protokolliert `knowledge_update` das Modell, den Stoppgrund und die vom Host gelieferte Kategorie. Prompt und Antwort bleiben vertraulich. Ein explizites `refusal` verhindert auch dann das Schreiben und Zwischenspeichern der Antwort, wenn sie wie eine gültige Datei aussieht.
 
 ## [7.27.2] — 2026-12-12
