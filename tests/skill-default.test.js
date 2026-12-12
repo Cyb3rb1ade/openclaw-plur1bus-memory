@@ -294,7 +294,7 @@ describe("T-B13: dismissal sidecar", () => {
     const file = join(base, SKILL_DEFAULT_NOTICE_FILE);
     assert.equal(SKILL_DEFAULT_NOTICE_FILE, "skill-default-notice.json");
     assert.equal(existsSync(file), true);
-    assert.equal(statSync(file).mode & 0o777, 0o600);
+    if (process.platform !== "win32") assert.equal(statSync(file).mode & 0o777, 0o600); // no POSIX modes on win32
     const stored = JSON.parse(readFileSync(file, "utf8"));
     assert.equal(stored.schema, 1);
     assert.equal(stored.dismissedBy, "dashboard:op");

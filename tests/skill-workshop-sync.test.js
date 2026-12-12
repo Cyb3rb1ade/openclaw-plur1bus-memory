@@ -213,8 +213,10 @@ describe("T-Y7: sidecar", () => {
     const dir = join(ledgerDir, ".adaptive-learning");
     const file = join(dir, SYNC_SIDECAR_FILE);
     assert.ok(existsSync(file));
-    assert.equal(statSync(file).mode & 0o777, 0o600);
-    assert.equal(statSync(dir).mode & 0o777, 0o700);
+    if (process.platform !== "win32") { // win32 has no POSIX modes (stat reports 0o666/0o777)
+      assert.equal(statSync(file).mode & 0o777, 0o600);
+      assert.equal(statSync(dir).mode & 0o777, 0o700);
+    }
     assert.deepEqual(readdirSync(dir).filter((name) => name.endsWith(".tmp")), []);
     const summary = sync.read(AGENT).events[0].summary;
     assert.ok(summary.length <= 300);
@@ -366,7 +368,7 @@ describe("sidecar location and own-action bookkeeping (found with the Telegram r
     const round = await sync.refresh(AGENT, { force: true });
     assert.equal(round.ok, true, JSON.stringify(round));
     assert.equal(existsSync(join(ledgerDir, ".adaptive-learning", SYNC_SIDECAR_FILE)), true);
-    assert.equal(statSync(ledgerDir).mode & 0o777, 0o700);
+    if (process.platform !== "win32") assert.equal(statSync(ledgerDir).mode & 0o777, 0o700); // no POSIX modes on win32
   });
 
   it("never throws from ownAction when the sidecar cannot be written, so a restore goes on to the approval", () => {
