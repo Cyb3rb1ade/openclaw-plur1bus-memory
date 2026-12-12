@@ -3,11 +3,11 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import test, { describe } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const B = (p) => import(join(ROOT, "bench", p));
+const B = (p) => import(pathToFileURL(join(ROOT, "bench", p)).href);
 const metrics = await B("lib/media-metrics.mjs");
 const endpoint = await B("lib/media-endpoint.mjs");
 const corpus = await B("lib/media-corpus.mjs");

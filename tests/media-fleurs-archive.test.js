@@ -4,12 +4,12 @@ import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import test, { describe } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const corpus = await import(join(ROOT, "bench/lib/media-corpus.mjs"));
-const cli = await import(join(ROOT, "bench/media-bench.mjs"));
+const corpus = await import(pathToFileURL(join(ROOT, "bench/lib/media-corpus.mjs")).href);
+const cli = await import(pathToFileURL(join(ROOT, "bench/media-bench.mjs")).href);
 
 const CDN = "https://us.aws.cdn.hf.co/xet-bridge-us/abc/def?sig=1";
 const wavBytes = (c) => Buffer.concat([Buffer.from("RIFF"), Buffer.from([0, 0, 0, 0]), Buffer.from("WAVE"), Buffer.from([c, 0, 0, 0])]);

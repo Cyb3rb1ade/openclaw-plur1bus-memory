@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import test, { describe } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const B = (p) => import(join(ROOT, "bench", p));
+const B = (p) => import(pathToFileURL(join(ROOT, "bench", p)).href);
 const corpus = await B("lib/media-corpus.mjs");
 const noise = await B("lib/media-noise.mjs");
 const est = await B("lib/media-estimate.mjs");

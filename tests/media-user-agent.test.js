@@ -3,13 +3,13 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import test, { describe } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const corpus = await import(join(ROOT, "bench/lib/media-corpus.mjs"));
-const noise = await import(join(ROOT, "bench/lib/media-noise.mjs"));
-const cli = await import(join(ROOT, "bench/media-bench.mjs"));
+const corpus = await import(pathToFileURL(join(ROOT, "bench/lib/media-corpus.mjs")).href);
+const noise = await import(pathToFileURL(join(ROOT, "bench/lib/media-noise.mjs")).href);
+const cli = await import(pathToFileURL(join(ROOT, "bench/media-bench.mjs")).href);
 
 const DEFAULT_UA = "plur1bus-media-bench-bot/1.0 (https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory; benchmark corpus download)";
 const CUSTOM_UA = "test-agent/1.0 (contact: placeholder)";
