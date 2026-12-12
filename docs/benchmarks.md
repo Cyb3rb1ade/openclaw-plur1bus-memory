@@ -21,7 +21,7 @@ This page lists the measurements of the PLUR1BUS recall pipeline that are publis
 | Decision-model recall filter, offline removal rate at 0.7 (52 questions) | 8 of 1,560 documents (0.51 %), no gold card removed | 7.26.2, 2026-12-10 | [Recall filter](#recall-filter-quick-test-7262) |
 | Media space, text to image / text to audio R@5 | 98.2 % / 96.0 % (single spoken words 87.4 %, below the 90 % gate; audio to text 75.5 %) | 7.27.0 (unreleased), 2026-12-12 | [Media](#media-space-measurement-mac-1212) |
 
-The newest overall numbers are those of 7.21.11. Later releases were checked only with targeted tests; see [Not measured](#not-measured).
+The numbers for LOCOMO, LongMemEval-S and GroupMemBench are those of 7.21.11. They are the current published numbers: a paired LOCOMO check on 7.27.0 (180 questions, 78.9 % against 79.4 % for 7.21.11 on the same questions) found no difference beyond the pre-registered limit of 3 pp, see [7.27.0 paired LOCOMO check](#7270-paired-locomo-check-2026-12-12). LongMemEval-S and GroupMemBench were not re-run. Other targeted checks are listed under [Not measured](#not-measured).
 
 
 ## Overall measurements (LOCOMO, LongMemEval, GroupMemBench)
@@ -45,7 +45,7 @@ What this means in practice:
 - **Category 5 of LOCOMO** (446 adversarial questions with a separate answer field) is not part of the headline numbers of any generation here (all use categories 1–4). Numbers that include it (marked "with cat. 5") must not be set beside the others.
 - **GroupMemBench has no earlier overall run.** Its first full result is generation C. A single-domain pilot (Technology only, 213 questions, 7.21.8–7.21.9) exists and is not an overall measurement.
 - **Published figures of other systems** use other dataset variants, exclusions, retrieval budgets, models and judges. These numbers give no basis for a ranking.
-- **PLUR1BUS 7.21.12–7.26.2 have no overall measurement.** For these releases only targeted checks exist (for example the 7.22.0 message provenance check and a 7.26.2 recall-filter quick test on GroupMemBench). The newest overall numbers are those of 7.21.11 (2026-12-01); treat them as the last full baseline, not as a statement about later releases.
+- **No full overall run since 7.21.11.** For 7.21.12–7.26.2 only targeted checks exist (for example the 7.22.0 message provenance check and a 7.26.2 recall-filter quick test on GroupMemBench). 7.27.0 was checked with a paired LOCOMO sample (see the section below), which confirmed the 7.21.11 LOCOMO number within the pre-registered limit; the 7.21.11 numbers (2026-12-01) remain the published baseline.
 
 ### Full run, 2026-12-01 (generation C)
 
@@ -293,6 +293,45 @@ Not comparable:
 
 Raw per-question data is not published. Aggregates: `bench/results/recall-filter-quick-20261210/summary.json`.
 
+## 7.27.0 paired LOCOMO check (2026-12-12)
+
+A cheap paired check of whether PLUR1BUS 7.27.0 (commit 002201ea) measures similar to the last overall run (7.21.11, 2026-12-01; LOCOMO 79.9 %, LongMemEval-S 93.6 %, GroupMemBench 63.7 %). The operator decided beforehand: if the result is similar, the 7.21.11 numbers stay the published current numbers. This is a screening test, not a replacement for a full run.
+
+### Protocol
+
+- **Sample:** 180 of the 1,540 LOCOMO questions (categories 1-4), the same question ids as in the 7.21.11 run. Stratified by conversation and category (40 cells, proportional, ranking by SHA-256 of seed and id; seed `20261212-t727`). All ten conversations are covered; categories 1/2/3/4 have 32/38/13/97 questions.
+- **Ingest:** all ten conversations freshly captured with 7.27.0 (7.21.11 had reused older stores for three conversations).
+- **Settings as in 7.21.11:** answer model gpt-6.2-sol, judge gpt-6.1-terra, embeddings text-embedding-3-large (3,072 d), reranker rerank-v5.0-fast, topN 30, candidateTopK 100, lexical arm on with 2,000 ms, production render, one answer per question.
+- **Differences from the 7.21.11 run:** the render configuration was reconstructed from logged values (the original file no longer exists; the values 7.27.0 logged match), the answer client was created without retries (no errors occurred), and the rerank score cache was pre-filled as before, which lowers cost only.
+- **Rule, written before the first paid call:** "similar" if the absolute difference is at most 3.0 pp and the 95 % interval of the difference (paired bootstrap over questions, 10,000 draws, seed 20261212, percentile interval) contains 0.
+
+### Result
+
+| | Accuracy |
+| --- | ---: |
+| 7.21.11 on the 180 ids | 79.4 % (143/180) |
+| 7.27.0 | 78.9 % (142/180) |
+| Difference | -0.56 pp, 95 % CI -2.78 to +1.67 pp |
+
+Questions answered correctly only by 7.27.0: 2; only by 7.21.11: 3. Error slots: 0. Rerank applied to 180 of 180 questions. Verdict by the rule: similar.
+
+| Category | n | 7.21.11 | 7.27.0 | Only 7.21.11 / only 7.27.0 correct |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 32 | 71.9 % | 75.0 % | 0 / 1 |
+| 2 | 38 | 81.6 % | 76.3 % | 2 / 0 |
+| 3 | 13 | 23.1 % | 23.1 % | 0 / 0 |
+| 4 | 97 | 88.7 % | 88.7 % | 1 / 1 |
+
+Categories are descriptive only. The pre-registered rule applies to the overall difference.
+
+### Cost
+
+Cohere rerank 862,072 tokens (144 calls, none unconfirmed; cap 1,000,000), OpenAI embeddings 277,605 tokens (cap 1,000,000), decision-model (JEV) calls 19 (cap 2,000). The run took about 12 minutes.
+
+### Limitation
+
+With 180 questions and 5 discordant pairs the interval is about 2.3 pp wide on each side and discrete, so its lower bound depends on the bootstrap seed (another seed gave -3.33 pp). The check excludes regressions larger than about 3 pp. It does not show equality to within 1 pp. LongMemEval-S and GroupMemBench were not re-run; LOCOMO stands in for them. Aggregates: `bench/results/2026-12-12-locomo-check-727/summary.json`; per-question data is not published.
+
 ## Media space measurement (mac-1212)
 
 Run `mac-1212`, 2026-12-11 23:49 to 2026-12-12 01:46 CET, three repetitions, PLUR1BUS 7.27.0 (unreleased integration branch, frozen bench code), harness in `bench/media-bench.mjs` and `bench/lib/media-*.mjs`, corpus manifest in `bench/data/media/manifest.json`. Raw per-query data stays in the local bench workspace (not published). Aggregates: `bench/results/media-mac-1212/media-mac-1212.json`.
@@ -356,7 +395,7 @@ Ceiling effect: the 55 text queries are keyword extracts of the FLEURS transcrip
 
 ## Not measured
 
-- **No overall run for PLUR1BUS 7.21.12–7.26.2.** The last full LOCOMO, LongMemEval-S and GroupMemBench run is the 7.21.11 run of 2026-12-01. For later releases only targeted checks exist: the 7.22.0 message provenance check ([bench/findings/message-provenance-7.22.0.md](../bench/findings/message-provenance-7.22.0.md)) and the 7.26.2 recall filter quick test above.
+- **No full overall run since PLUR1BUS 7.21.11.** The last full LOCOMO, LongMemEval-S and GroupMemBench run is the 7.21.11 run of 2026-12-01. For later releases only targeted checks exist: the 7.22.0 message provenance check ([bench/findings/message-provenance-7.22.0.md](../bench/findings/message-provenance-7.22.0.md)), the 7.26.2 recall filter quick test and the 7.27.0 paired LOCOMO check above. 7.27.0 was checked on a 180-question LOCOMO sample only; LongMemEval-S and GroupMemBench were not re-run on it (the ingest alone would cost about 77 M and about 8 M embedding tokens), so the LOCOMO sample stands in for them.
 - **Configuration switches introduced in 7.23.0–7.25.2 were not measured.** The harness (`bench/run.mjs`) can set the recall and render switches added since 7.21.9, 7.23.0 and 7.24.0 (see "Messstand ab 7.24.0" in [bench/README.md](../bench/README.md)), but no result for them is published here. Treat them as unmeasured.
 - **No independent reproduction** of any number on this page, and no comparison with other systems on a common protocol.
 - **Media:** video, the `telegram` and `downscale` variants and query prefixes were not measured (see the media section).

@@ -49,6 +49,7 @@ Lokale Inferenz, Re-Embedding und Medienraum. Eine gemeinsame Inferenz-Instanz b
 
 - **Dashboard, Embedding-Karte:** Die Karte zeigt jetzt den Neo-Schritt (Zustand, Fortschritt je Workspace) und bietet mit `operator.admin` Neo-Vektoren neu einbetten, pausieren und überspringen (mit Bestätigung), Nachziehen (Catch-up mit Token) sowie die Bereinigung alter Generationen (Trockenlauf, Löschen mit Bestätigung). Alle Aktionen sind Admin-Aktionen und nur mit der jeweiligen Fähigkeit verfügbar; die serverseitige Seite zeigt den Stand nur lesend. Ohne Migration und ohne Admin-Sitzung ändert sich nichts.
 - **Re-Embedding, Neo-Vektoren:** Vektoren von Verhaltenskarten und Turn-Journal werden im Neo-Sidecar je Generation ebenfalls neu eingebettet, aus `statement` bzw. `content` der jüngsten Journal-Revision (nie aus `rebuildCandidateIndex`), fortsetzbar wie die Kandidaten. Einträge ohne Text werden je Workspace gemeldet (`missing`, `missingIds`), nicht erfunden.
+- **Messergebnisse veröffentlicht (`docs/benchmarks.md`):** Die Stichprobe 7.27.0 auf LOCOMO (180 gepaarte Fragen, 78,9 % gegen 79,4 % bei 7.21.11, Differenz -0,56 pp, Grenze 3 pp vorab festgelegt) bestätigt den Stand 7.21.11; LongMemEval-S und GroupMemBench wurden nicht neu gemessen. Aggregate unter `bench/results/2026-12-12-locomo-check-727/`.
 
 ### Behoben
 

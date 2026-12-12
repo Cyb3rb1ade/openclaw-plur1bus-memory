@@ -255,7 +255,7 @@ confirmation once its key is set up, the level Aware switches the filter off, an
 
 ## Measurements
 
-Latest overall status: the last full run is PLUR1BUS 7.21.11 (2026-12-01) with LOCOMO 79.9 %, LongMemEval-S 93.6 % and GroupMemBench 63.7 %. Releases 7.21.12 to 7.26.2 have no overall run, only targeted checks. Every measurement, what it can be compared with and what was not measured is listed in [docs/benchmarks.md](docs/benchmarks.md).
+Latest overall status: the last full run is PLUR1BUS 7.21.11 (2026-12-01) with LOCOMO 79.9 %, LongMemEval-S 93.6 % and GroupMemBench 63.7 %. A paired LOCOMO check on 7.27.0 (180 questions, 78.9 % against 79.4 % for 7.21.11 on the same questions, difference -0.56 pp) stayed within the pre-registered 3 pp limit, so these numbers stand as current; LongMemEval-S and GroupMemBench were not re-run, and releases 7.21.12 to 7.26.2 have only targeted checks. Every measurement, what it can be compared with and what was not measured is listed in [docs/benchmarks.md](docs/benchmarks.md).
 
 The 7.22.0 provenance check followed three distinct messages from capture
 through LanceDB to the prompt in German and English. All three retained
