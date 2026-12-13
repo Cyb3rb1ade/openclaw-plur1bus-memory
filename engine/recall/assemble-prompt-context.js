@@ -1382,7 +1382,7 @@ export function createPromptContextAssembler(ctx) {
       const { lang, tone } = resolveCommandLocaleRecall({ messages: event?.messages || [] });
       const { knowledgeNudge: nudge, conflictNudge } = buildMaintenanceNudges({
         workspaceDir: hookCtx?.workspaceDir,
-        schicht15On,
+        schicht15Enabled: schicht15On,
         lang,
         tone,
         logger: host.logger,
