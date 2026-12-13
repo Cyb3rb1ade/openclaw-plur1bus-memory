@@ -2473,6 +2473,15 @@
           "type": "number",
           "default": 0.7
         },
+        "knowledgeFallbackModels": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,255}$"
+          },
+          "default": [],
+          "description": "Ordered OpenClaw model IDs tried once each after a knowledge_update refusal."
+        },
         "knowledgeMaxTokens": {
           "type": "integer",
           "minimum": 4000,
@@ -2482,12 +2491,20 @@
         },
         "agents": {
           "type": "object",
-          "description": "Per-agent overrides for knowledge_update. An absent value inherits the global limit.",
+          "description": "Per-agent overrides for knowledge_update. Absent values inherit the corresponding global settings.",
           "propertyNames": { "pattern": "^[A-Za-z0-9_-]{1,64}$" },
           "additionalProperties": {
             "type": "object",
             "additionalProperties": false,
             "properties": {
+              "knowledgeFallbackModels": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,255}$"
+                },
+                "description": "Replaces the global fallback list for this agent. An empty list disables fallback."
+              },
               "knowledgeMaxTokens": {
                 "type": "integer",
                 "minimum": 4000,

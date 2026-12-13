@@ -1,0 +1,39 @@
+{
+  "name": "LOCOMO paired date check",
+  "date": "2026-12-12",
+  "version": "7.27.2",
+  "reference": { "run": "T", "version": "7.21.11", "judge": "gpt-6.1-terra", "locomoOverall": 0.799, "locomoQuestions": 1540 },
+  "sample": {
+    "n": 80,
+    "seed": "20261212-t727-locomo80",
+    "design": "First 20 per category ranked by SHA-256 of seed, colon and question id",
+    "byConversation": { "conv-26": 46, "conv-49": 34 }
+  },
+  "corrections": {
+    "now": "24 hours after the last session with messages",
+    "clockChanged": { "conversation": "conv-26", "sample": 46, "referencePopulation": 152 },
+    "validAt": "Set to the conversation clock for all 80 questions",
+    "numericGoldYears": { "conversation": "conv-26", "from": 2022, "to": 2024, "sample": 2, "referencePopulation": 4 }
+  },
+  "protocol": {
+    "answerModel": "gpt-6.2-sol",
+    "terra": "gpt-6.1-terra",
+    "astra": "gpt-6.3-astra",
+    "bootstrap": { "draws": 100000, "seed": 727280, "method": "Paired percentile bootstrap stratified by category" }
+  },
+  "result": {
+    "correctT": 56, "accuracyT": 0.7,
+    "correctTerra": 55, "accuracyTerra": 0.6875,
+    "correctAstra": 54, "accuracyAstra": 0.675,
+    "comparison": "7.27.2 Terra minus T",
+    "differencePp": -1.25, "ci95Pp": [-6.25, 3.75],
+    "gains": 2, "losses": 3,
+    "astraMinusTerraPp": -1.25, "judgeAgreements": 79
+  },
+  "byCategory": {
+    "1": { "n": 20, "correctT": 13, "correctTerra": 13, "correctAstra": 12, "differencePp": 0, "ci95Pp": [0, 0] },
+    "2": { "n": 20, "correctT": 16, "correctTerra": 17, "correctAstra": 17, "differencePp": 5, "ci95Pp": [-10, 20] },
+    "3": { "n": 20, "correctT": 10, "correctTerra": 8, "correctAstra": 8, "differencePp": -10, "ci95Pp": [-25, 0] },
+    "4": { "n": 20, "correctT": 17, "correctTerra": 17, "correctAstra": 17, "differencePp": 0, "ci95Pp": [0, 0] }
+  }
+}

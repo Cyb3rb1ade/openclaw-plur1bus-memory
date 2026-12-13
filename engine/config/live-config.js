@@ -4,7 +4,7 @@
  *
  * The engine reads its config once, from createEngine's `config` argument
  * and re-reads only the paths in HOST_REREAD_PATHS for the re-embedding
- * switch probe, experience levels and knowledge_update budgets. The schema
+ * switch probe, experience levels and knowledge_update settings. The schema
  * still describes the initial construction-time read.
  *
  * Hosts differ in what `config()` returns: OpenClaw returns the whole host
@@ -14,13 +14,14 @@
  */
 
 import { getProcessSingleton } from "../../lib/process-singleton.js";
+import { knowledgeFallbackModels } from "../../lib/featureModels.js";
 import { resolveKnowledgeBudget } from "../../lib/knowledge-update-budget.js";
 
 /** The engine's entry key in an OpenClaw-style host config. */
 export const PLUGIN_CONFIG_KEY = "memory-lancedb-namespaced";
 
 /** Config paths the engine may re-read from the host at run time. */
-export const HOST_REREAD_PATHS = Object.freeze(["reembedding.activeGeneration", "experience", "schicht15.knowledgeMaxTokens", "schicht15.agents"]);
+export const HOST_REREAD_PATHS = Object.freeze(["reembedding.activeGeneration", "experience", "schicht15.knowledgeMaxTokens", "schicht15.knowledgeFallbackModels", "schicht15.agents"]);
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -84,25 +85,27 @@ export function publishKnowledgeBudget(agentId, before, written) {
 }
 
 /**
- * Read one consistent budget for a run or dashboard row. A host change to
+ * Read one consistent budget and fallback list for a run or dashboard row. A host change to
  * the same leaf supersedes our overlay, including a change made externally.
  * @param {object} host
  * @param {string} agentId
  * @param {object} fallback Construction-time promotion settings.
- * @returns {{cap: number, source: string}}
+ * @returns {{cap: number, source: string, fallbackModels: string[]}}
  */
 export function liveKnowledgeBudget(host, agentId, fallback) {
   const raw = livePluginConfig(host);
   const settings = raw == null || (host.runtime == null && !Object.hasOwn(raw, "schicht15"))
     ? fallback : raw.schicht15;
+  const fallbackModels = knowledgeFallbackModels(settings, agentId);
   const pending = pendingBudgets().get(agentId);
   if (pending) {
     if (raw == null || settings?.agents?.[agentId]?.knowledgeMaxTokens === pending.before) {
-      return pending.written === undefined
+      const budget = pending.written === undefined
         ? resolveKnowledgeBudget(settings, undefined, host.logger)
         : { cap: pending.written, source: "agent" };
+      return { ...budget, fallbackModels };
     }
     pendingBudgets().delete(agentId);
   }
-  return resolveKnowledgeBudget(settings, agentId, host.logger);
+  return { ...resolveKnowledgeBudget(settings, agentId, host.logger), fallbackModels };
 }

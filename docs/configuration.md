@@ -2063,23 +2063,77 @@ Die Rechnung reserviert 1.500 Token und berücksichtigt 15 % Sicherheitsaufschla
 Der Lauf nutzt die volle Kapazität für Karten in Warteschlangenreihenfolge.
 Die übrigen Karten bleiben offen und ohne Stempel.
 
-Nach der Integration verdichtet `knowledge_update` den Textkörper, sobald er
-**mehr als 85 %** der Kapazität belegt. Passt vor der Integration keine Karte
-neben den Bestand, verdichtet das Modell ihn vorab. Beide Durchgänge zielen
-auf **rund 60 %** der Kapazität, damit Platz für mehrere weitere Karten bleibt.
-Eine feste Zeilengrenze entfällt. Beim Standardlimit von 32.000 Token passen
-53.043 Zeichen in einen Aufruf. Die Verdichtung nach der Integration beginnt
-bei 45.087 Zeichen und zielt auf 31.826 Zeichen. Das Ergebnis muss alle gerade
-übernommenen Karten enthalten.
+Seit 7.27.3 verdichtet `knowledge_update` den Bestand **vor der Übernahme**,
+sobald der Textkörper **85 % der Kapazität** erreicht oder **weniger als acht
+Karten** ins Budget passen. Sind für diesen Lauf weniger als acht Karten
+offen oder zugelassen, müssen nur diese Platz finden. Die Verdichtung zielt
+auf **rund 60 % der Kapazität**. Beim Standardlimit von 32.000 Token sind das
+31.826 von 53.043 Zeichen. Die 85-%-Schwelle liegt bei 45.087 Zeichen.
 
-Für die Verdichtung gelten eigene Prüfungen. Das Ergebnis muss mindestens
-10 % kürzer sein. Bei der Vorverdichtung genügt eine kleinere Kürzung, wenn
-sie Platz für eine Karte schafft. Als Untergrenze gegen zu starke Kürzungen
+Nach der Verdichtung berechnet der Lauf neu, wie viele Karten passen.
+Nur Karten, die die Prüfung im integrierten Text findet, zählen als übernommen.
+Die Nachverdichtung entfällt. Überschreitet das Ergebnis die Kapazität,
+verdichtet der nächste Lauf mit neuen Einträgen den Bestand vor der Übernahme.
+
+Für die Verdichtung gelten eigene Prüfungen. Das Ergebnis muss mehr als
+10 % kürzer sein. Passte zuvor kein Eintrag, genügen mehr als 2 % Kürzung.
+Als Untergrenze gegen zu starke Kürzungen
 gelten 35 % des Ausgangstextes. Übersteigt der Ausgangstext die Kapazität,
 gilt stattdessen die Hälfte der angestrebten Zeichenzahl als Untergrenze.
 Abgeschnittene oder leere Antworten, Ablehnungen und Ergebnisse mit verlorener
 Markdown-Struktur werden verworfen. Scheitert die nötige Vorverdichtung, meldet das Log
 „Operator-Eingriff noetig“.
+
+### Ausweichmodelle bei Ablehnung
+
+Seit 7.27.3 legt `schicht15.knowledgeFallbackModels` die Reihenfolge der
+Ausweichmodelle für Integration und Verdichtung fest. Standard ist `[]`.
+Die Liste unter `schicht15.agents.<agentId>.knowledgeFallbackModels` ersetzt
+die globale Liste vollständig. Mit `[]` schaltest du das Ausweichen für
+einen Agenten aus. Das Dashboard zeigt die wirksame Reihenfolge in der Zeile
+**Ausgabelimit für KNOWLEDGE.md** an. Bearbeiten kannst du die Liste in der Konfiguration.
+
+Dieses Beispiel aktiviert Opus 4.7 als Ausweichmodell nur für `main`.
+
+```json
+{
+  "schicht15": {
+    "model": "anthropic/claude-haiku-5-5",
+    "knowledgeFallbackModels": [],
+    "agents": {
+      "main": { "knowledgeFallbackModels": ["anthropic/claude-opus-4-7"] }
+    }
+  }
+}
+```
+
+Jeder Durchgang beginnt mit dem regulären Modell für `schicht15`. Bei der
+Verdichtung erhält es nach einer Ablehnung einmal eine Klarstellung. Lehnt
+es erneut ab oder lehnt es die Integration ab, versucht das Plugin jedes
+Ausweichmodell einmal mit dem ursprünglichen Auftrag und demselben
+Ausgabebudget. Die erste gültige Antwort beendet die Suche. Unbekannte
+Ausweichmodelle überspringt das Plugin mit einer Warnung. Bei einem Timeout,
+einer abgeschnittenen oder zu stark gekürzten Antwort endet der Versuch
+ohne weiteren Modellwechsel. Das gilt auch für leere Antworten ohne Stoppgrund.
+
+Die Modelle müssen in OpenClaw verfügbar und für das Plugin freigegeben sein
+(`llm.allowModelOverride` sowie gegebenenfalls `llm.allowedModels` und
+`llm.allowedCompletionModels` im Plugin-Eintrag). Jeder Wechsel kann Kosten
+verursachen. Der jeweilige Anbieter erhält den vollständigen Textkörper und
+bei der Integration auch die neuen Karten. Ausweichmodelle verwenden die
+Host-Konfiguration, auch wenn das erste Modell einen direkten Endpunkt hat.
+
+Als Ablehnung gilt ein explizites `refusal` der API, ein entsprechender
+Hostfehler oder eine von der Formprüfung erkannte Absage. Auch eine leere
+Antwort mit `stop_reason: "refusal"` zählt. Das Log nennt Modell, Stoppgrund
+und, falls verfügbar, die Kategorie. Prompt und Antwort bleiben außen vor.
+OpenClaw 2026.8.33 gibt dem Plugin weder Stoppgrund noch Kategorie zurück.
+Bei einer erkannten Absage steht dann `stopReason=unknown` im Log.
+
+**Filter-Hinweis.** Bei der Kompaktierung von `main` im November 2026
+löste Sonnet 5.5 den Filter `reasoning_extraction` aus. Opus 4.7 verarbeitete
+denselben Fall ohne diesen Filter. Das ist eine Beobachtung aus diesem Lauf.
+Eine kurze Antwortzeit allein belegt die Kategorie bei Haiku nicht.
 
 ---
 

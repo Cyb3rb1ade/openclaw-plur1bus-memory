@@ -545,7 +545,9 @@ describe("deterministic LLM result-cache allowlist", () => {
     assertEveryCallIsDeterministic(recallSection, "RECALL_QUERY_SUMMARY", 1);
     assertEveryCallIsDeterministic(mergeSection, "MERGE_DECISION", 1);
     assertEveryCallIsDeterministic(knowledgeSection, "KNOWLEDGE_UPDATE", 2);
-    assertEveryCallIsDeterministic(knowledgeToolSection, "KNOWLEDGE_UPDATE", 2);
+    assert.equal(extractCallExpressions(knowledgeToolSection, "completeKnowledgeUpdate").length, 2);
+    assertEveryCallIsDeterministic(knowledgeToolSection, "KNOWLEDGE_UPDATE", 0);
+    assertEveryCallIsDeterministic(engine.knowledgeCompletion, "KNOWLEDGE_UPDATE", 1);
 
     // PR-03e (engine-extraction M1a) moved the agent_end capture pipeline's
     // summarizeForCapture(...) call site out of index.js into

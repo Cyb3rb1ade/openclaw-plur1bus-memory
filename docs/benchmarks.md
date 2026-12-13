@@ -332,6 +332,16 @@ Cohere rerank 862,072 tokens (144 calls, none unconfirmed; cap 1,000,000), OpenA
 
 With 180 questions and 5 discordant pairs the interval is about 2.3 pp wide on each side and discrete, so its lower bound depends on the bootstrap seed (another seed gave -3.33 pp). The check excludes regressions larger than about 3 pp. It does not show equality to within 1 pp. LongMemEval-S and GroupMemBench were not re-run; LOCOMO stands in for them. Aggregates: `bench/results/2026-12-12-locomo-check-727/summary.json`; per-question data is not published.
 
+### Date handling and judge check (2026-12-12)
+
+We fixed three issues in the benchmark scripts. In `conv-26`, the runner used dates from empty sessions to set “now”, so it asked questions about 2.5 months after the last message. This affected 152 of 1,540 questions in the full 7.21.11 run (T). The runner now sets “now” to 24 hours after the last session with messages and sets the previously unset `validAt` to the same time. The year shift also missed four numeric gold answers in `conv-26`, leaving 2022 where 2024 was correct.
+
+With corrected dates, 7.27.2 scored 55/80 (68.75 %) against T’s 56/80 (70 %) on the same questions with Terra as judge. The [paired difference](../bench/results/2026-12-12-locomo-check-727/summary-80-date-fixed.json) was −1.25 pp (95 % bootstrap CI −6.25 to +3.75 pp). Both gains involved corrected gold years. The four gold corrections alone could change T by at most about 0.3 pp (4/1,540). T’s published accuracy remains **79.9 %**.
+
+In a separate 40-question diagnostic, Terra gave identical verdicts on 7.21.11 and 7.27.1 (32/40 each). The two temporal questions missed in the earlier check were ambiguous. Their gold answers assumed facts the conversations never established, including when someone started reading a book and who accompanied someone to an exhibition. The diagnostic found no date-handling bug in the plugin.
+
+For future runs, `gpt-6.3-astra` replaces `gpt-6.1-terra` as judge. On the same 80 answers from 7.27.2, Astra accepted 54 and Terra accepted 55, agreeing on 79/80 verdicts. Both rejected “Probably, yes.”, “Yes, likely.” and “Yoga.” The shared judge prompt treats qualified or partial answers as incorrect, even when the question asks for a likelihood or a single example. These rejections reflect a protocol limitation shared by both models. T retains its Terra scores because the original answer texts were not preserved.
+
 ## Media space measurement (mac-1212)
 
 Run `mac-1212`, 2026-12-11 23:49 to 2026-12-12 01:46 CET, three repetitions, PLUR1BUS 7.27.0 (unreleased integration branch, frozen bench code), harness in `bench/media-bench.mjs` and `bench/lib/media-*.mjs`, corpus manifest in `bench/data/media/manifest.json`. Raw per-query data stays in the local bench workspace (not published). Aggregates: `bench/results/media-mac-1212/media-mac-1212.json`.

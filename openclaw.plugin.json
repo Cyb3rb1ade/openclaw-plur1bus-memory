@@ -2,7 +2,7 @@
   "id": "memory-lancedb-namespaced",
   "name": "PLUR1BUS Memory: Make your agent yours",
   "description": "PLUR1BUS neo-arch cognitive memory augment with per-agent LanceDB memory, OpenClaw-native turn journal, provenance, curation, recall, emotion-aware retrieval, ACL-scoped access, temporal reasoning, and meta-cognition.",
-  "version": "7.27.2",
+  "version": "7.27.3",
   "kind": "memory",
   "controlUi": {
     "entry": "dist/control-ui/jev-key/index.js"
@@ -161,10 +161,15 @@
       "advanced": true,
       "help": "4000 to 128000 tokens per call. Defaults to 32000."
     },
-    "schicht15.agents": {
-      "label": "KNOWLEDGE.md limits by agent",
+    "schicht15.knowledgeFallbackModels": {
+      "label": "KNOWLEDGE.md fallback models",
       "advanced": true,
-      "help": "Set knowledgeMaxTokens for an agent to override the global limit."
+      "help": "Ordered OpenClaw model IDs for refusals only. Empty by default."
+    },
+    "schicht15.agents": {
+      "label": "KNOWLEDGE.md settings by agent",
+      "advanced": true,
+      "help": "Override knowledgeMaxTokens or knowledgeFallbackModels for an agent."
     },
     "schicht15.apiKey": {
       "label": "Knowledge Promotion API Key",
@@ -2729,6 +2734,15 @@
             "type": "number",
             "default": 0.7
           },
+          "knowledgeFallbackModels": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,255}$"
+            },
+            "default": [],
+            "description": "Ordered OpenClaw model IDs tried once each after a knowledge_update refusal."
+          },
           "knowledgeMaxTokens": {
             "type": "integer",
             "minimum": 4000,
@@ -2738,7 +2752,7 @@
           },
           "agents": {
             "type": "object",
-            "description": "Per-agent overrides for knowledge_update. An absent value inherits the global limit.",
+            "description": "Per-agent overrides for knowledge_update. Absent values inherit the corresponding global settings.",
             "propertyNames": {
               "pattern": "^[A-Za-z0-9_-]{1,64}$"
             },
@@ -2746,6 +2760,14 @@
               "type": "object",
               "additionalProperties": false,
               "properties": {
+                "knowledgeFallbackModels": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,255}$"
+                  },
+                  "description": "Replaces the global fallback list for this agent. An empty list disables fallback."
+                },
                 "knowledgeMaxTokens": {
                   "type": "integer",
                   "minimum": 4000,

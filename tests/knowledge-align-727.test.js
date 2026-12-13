@@ -108,7 +108,9 @@ describe("knowledge-align: dry run", () => {
       writeFileSync(fx.config, JSON.stringify(config));
       return (await runKnowledgeAlign(opts(fx), { loadMemories: fx.loadMemories })).agents[0];
     };
-    assert.equal((await report()).nightsNeeded, 2);
+    assert.equal((await report()).nightsNeeded, null, "85 % reached, even though a card fits");
+    writeFileSync(fx.knowledge, "x".repeat(3500));
+    assert.equal((await report()).nightsNeeded, 1);
     writeFileSync(fx.knowledge, "x".repeat(55000));
     const small = await report();
     assert.equal(small.knowledge.budgetTokens, 4000);
@@ -121,6 +123,14 @@ describe("knowledge-align: dry run", () => {
     assert.equal(large.knowledge.capacityChars, 108695);
     assert.equal(large.knowledge.fitsBudget, true);
     assert.equal(large.nightsNeeded, 1);
+  });
+
+  it("leaves nights open below 85 % if only one of two eligible cards fits", async (t) => {
+    const memories = [row(1), row(2)].map(m => ({ ...m, text: m.text.padEnd(5_000, "a") }));
+    const fx = fixture(t, { body: "x".repeat(44_000), memories });
+    const report = await runKnowledgeAlign(opts(fx), { loadMemories: fx.loadMemories });
+    assert.equal(report.agents[0].nightsNeeded, null);
+    assert.equal(report.agents[0].nightsForRequeuedOnly, null);
   });
 
   it("uses the same promotion limit as the nightly run, including explicit zero", (t) => {
