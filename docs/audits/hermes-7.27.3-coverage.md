@@ -1,17 +1,17 @@
 # PLUR1BUS 7.27.3 for Hermes
 
 The starting point is the published 7.26.0-hermes.0 distribution. The reviewed
-OpenClaw input is [release source at 6ce7ca4e90](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/commit/6ce7ca4e90f4bf27a51c16ca1f0592a147d3bf61).
+OpenClaw input is [the v7.27.3 tag at f19b8cd030](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/commit/f19b8cd030a709ba625ac73131814b31f5426e14).
 The [complete inventory](hermes-7.27.3-upstream-commits.tsv) records the commit,
-parents and subject for all 246 commits since v7.26.0 (227 non-merge commits,
-402 files). Verify the final tag against this candidate before packaging.
+parents and subject for all 247 commits since v7.26.0 (227 non-merge commits,
+402 files).
 
 ## Source and runtime
 
 The distribution retains the JavaScript sources, bundled Control UI and
-OpenClaw adapter. The reviewed JS differences include a trailing blank line in lib/local-inference/runtime.js,
+OpenClaw adapter. The reviewed source includes
 [PR 324](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/pull/324)
-for sizing tables during Lance cleanup, and
+for sizing tables during Lance cleanup and
 [PR 326](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/pull/326)
 for completion status, provider selection and knowledge cache validation.
 The native media store stages new vectors outside the write transaction.

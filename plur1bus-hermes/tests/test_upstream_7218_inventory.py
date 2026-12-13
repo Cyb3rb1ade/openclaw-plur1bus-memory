@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 UPSTREAM_BASE = "5a427be86ecab36a9f725974f980f01fa85e3312"  # v7.20.2
 PREVIOUS_UPSTREAM = "61a75142e31674e25ef4f4a6a9743c33cc3d056b"  # v7.26.0
 # Retain the merged upstream commit also in source checkouts without release tags.
-UPSTREAM_HEAD = "6ce7ca4e90f4bf27a51c16ca1f0592a147d3bf61"
+UPSTREAM_HEAD = "f19b8cd030a709ba625ac73131814b31f5426e14"
 SOURCE_PATHS = ("index.js", "adapter/openclaw", "engine", "lib", "scripts", "tests", "test", ".openclaw", "dist/control-ui")
 # Hermes pack exclusions, portable validation fixtures, version assertions,
 # and normalized trailing blanks.
