@@ -13,6 +13,7 @@ import { isDestructiveAction } from "../lib/command-origin.js";
 import { isAuthorized } from "../lib/security.js";
 import { appendTombstoneToRegistry, buildTombstone } from "../lib/tombstone.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
+import { prepareWin32SharedBase } from "./helpers/win32-shared-owner.js";
 import { resetProcessSingleton } from "../lib/process-singleton.js";
 
 const MERGED = "The nightly export starts at midnight UTC.";
@@ -283,7 +284,7 @@ it("requires a verified replacement before archiving the sources", async t => {
 
 it("the registered host command finds daily proposals in the same private namespace and confirms under the scoped DB guard", async t => {
   const { default: plugin } = await import("../index.js");
-  const baseDbPath = makeTempDir("merge-host-db-");
+  const baseDbPath = prepareWin32SharedBase(makeTempDir("merge-host-db-"));
   const workspaceDir = makeTempDir("merge-host-ws-");
   const commands = [];
   const stops = [];
