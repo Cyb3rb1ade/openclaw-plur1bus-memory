@@ -141,7 +141,7 @@ describe("Neo behavior-card and turn vectors in the re-embedding (7.27.0)", () =
     const queryVector = newVector(CARD_TEXT);
     const live = createNeoStore(neoRoot, "ws");
     setNeoVectorSpace(neoRoot, SOURCE_SPACE);
-    const before = live.readBehaviorCards(10)[0];
+    const before = live.maintenance.readBehaviorCards(10)[0];
     assert.equal(before.embedding.length, 3);
     // A 4-d query against 3-d vectors yields no vector score at all.
     const lexicalOnly = scoreNeoRecallItem(before, query, "behavior", { queryVector });
@@ -153,8 +153,8 @@ describe("Neo behavior-card and turn vectors in the re-embedding (7.27.0)", () =
     assert.deepEqual(result.unmigratedVectors, {});
     setNeoVectorSpace(neoRoot, TARGET_SPACE);
 
-    const cards = live.readBehaviorCards(10);
-    const turns = live.readTurns(10);
+    const cards = live.maintenance.readBehaviorCards(10);
+    const turns = live.maintenance.readTurns(10);
     assert.equal(cards[0].embedding.length, 4);
     assert.equal(turns[0].embedding.length, 4);
     assert.deepEqual(live.readVector("bc-1"), Array.from(Float32Array.from(newVector(CARD_TEXT))));
@@ -163,6 +163,6 @@ describe("Neo behavior-card and turn vectors in the re-embedding (7.27.0)", () =
     // The old engine masked out of the new sidecar reads nothing.
     setNeoVectorSpace(neoRoot, SOURCE_SPACE);
     assert.equal(live.readVector("bc-1"), undefined);
-    assert.equal(live.readBehaviorCards(10)[0].embedding, undefined);
+    assert.equal(live.maintenance.readBehaviorCards(10)[0].embedding, undefined);
   });
 });

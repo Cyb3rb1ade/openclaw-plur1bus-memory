@@ -79,7 +79,7 @@ function sameNumber(a, b) {
  * @param {object} deps.importLedger the `memory.import` ledger instance (shared with import)
  * @param {object} [deps.linkLedger] 1.16.0: the `memory.link` ledger instance (shared with link);
  *   links recorded under the run are unlinked, the linked cards stay untouched.
- * @param {Function} [deps.derivedCleanup] 1.15.0: `({agentId, workspaceDir, archiveDir, ids}) =>
+ * @param {Function} [deps.derivedCleanup] 1.15.0: `({agentId, memoryCtx, workspaceDir, archiveDir, ids}) =>
  *   {graphEdgesRemoved, mirrorsArchived, cleanupErrors}` — drops graph edges and archives
  *   Obsidian mirrors of the undone cards; best-effort, never throws into the call.
  * @param {object} [deps.hooks] test seam: `afterIntent(cardId)`, `afterTombstone(cardId)`,
@@ -567,7 +567,7 @@ export function createMemoryUnimport({
           fence();
           let cleaned = null;
           try {
-            cleaned = await derivedCleanup({ agentId, workspaceDir, archiveDir, ids: [...cleanupIds] });
+            cleaned = await derivedCleanup({ agentId, memoryCtx: resolved.memoryCtx, workspaceDir, archiveDir, ids: [...cleanupIds] });
           } catch (err) {
             logger?.warn?.(`memory-ops.unimport: derived cleanup failed for agent '${agentId}': ${err?.code || "error"}`);
             cleaned = { graphEdgesRemoved: 0, mirrorsArchived: 0, cleanupErrors: 1 };

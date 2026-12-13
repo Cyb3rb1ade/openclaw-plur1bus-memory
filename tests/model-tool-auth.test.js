@@ -43,7 +43,7 @@ describe("model-facing destructive tool auth", () => {
     rmSync(workspaceDir, { recursive: true, force: true });
   });
 
-  it("allows model-facing destructive tools by default", async () => {
+  it("keeps the tools registered but never applies an unbound model call by default", async () => {
     const api = makeApi(baseDbPath);
     plugin.register(api);
     const tools = api._toolFactory({ agentId: "tool-agent", workspaceDir });
@@ -53,8 +53,8 @@ describe("model-facing destructive tool auth", () => {
     const forgetResult = await forgetTool.execute("call-1", { memoryId: "11111111-1111-1111-1111-111111111111" });
     const knowledgeResult = await knowledgeTool.execute("call-2", { note: "test" });
 
-    assert.doesNotMatch(forgetResult.content[0].text, /allowModelDestructiveMemoryOps=true/);
-    assert.doesNotMatch(knowledgeResult.content[0].text, /allowModelDestructiveMemoryOps=true/);
+    assert.match(forgetResult.content[0].text, /requires an authorized private chat/);
+    assert.equal(knowledgeResult.content[0].text, "knowledge_update is unavailable in this context.");
   });
 
   it("blocks model-facing destructive tools when explicitly disabled", async () => {

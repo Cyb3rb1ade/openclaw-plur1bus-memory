@@ -111,7 +111,7 @@ describe("afterthought logging (I-3)", () => {
     const MARK = "zzpromptmarkerzz";
     const dir = makeTempDir("l2-at-");
     mkdirSync(join(dir, ".adaptive-learning"), { recursive: true });
-    const entry = { timestamp: T0 - 45 * M, outcome: "asked_details", userPrompt: `wie richte ich ${MARK} ein?` };
+    const entry = { agentId: "a", timestamp: T0 - 45 * M, outcome: "asked_details", userPrompt: `wie richte ich ${MARK} ein?` };
     writeFileSync(join(dir, ".adaptive-learning", "reply-outcomes.jsonl"), `${JSON.stringify(entry)}\n`, "utf8");
     const { calls, logger } = captureLogger();
     const res = await runAfterthoughtJob({
@@ -156,7 +156,7 @@ describe("internal job body logging (I-3, I-4)", () => {
     const dir = makeTempDir("l2-atb-");
     mkdirSync(join(dir, ".adaptive-learning"), { recursive: true });
     const now = Date.now();
-    const entry = { timestamp: now - 45 * 60000, outcome: "asked_details", userPrompt: `wie richte ich ${MARK} ein?` };
+    const entry = { agentId: "a", timestamp: now - 45 * 60000, outcome: "asked_details", userPrompt: `wie richte ich ${MARK} ein?` };
     writeFileSync(join(dir, ".adaptive-learning", "reply-outcomes.jsonl"), `${JSON.stringify(entry)}\n`, "utf8");
     const { calls, logger } = captureLogger();
     const host = createStubHost();

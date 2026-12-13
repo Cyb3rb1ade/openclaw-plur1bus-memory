@@ -9,6 +9,7 @@ import { makeTempDir } from "./helpers/temp-dir.js";
 
 // 7.12.27: Suche ueber alle Kandidaten auf dem Vektor-Sidecar.
 const NOW = Date.parse("2026-09-10T00:00:00Z");
+const requester = { requesterAgentId: "bernhardine" };
 const DAY = 86_400_000;
 const VECTORS = {
   "mem-tea": [1, 0, 0, 0],
@@ -50,7 +51,8 @@ describe("searchNeoCandidatesGlobal", () => {
     try {
       const store = await seedStore(root);
       const query = [1, 0, 0, 0];
-      const result = searchNeoCandidatesGlobal(store, { queryVector: query, now: NOW, minSimilarity: 0.5, halfLifeDays: 30 });
+      assert.deepEqual(searchNeoCandidatesGlobal(store, { queryVector: query, now: NOW }).hits, []);
+      const result = searchNeoCandidatesGlobal(store, { requester, queryVector: query, now: NOW, minSimilarity: 0.5, halfLifeDays: 30 });
       // 7.12.28: die Suche laeuft ueber den Metadatenindex (eine Zeile je
       // Append, keine Statuszeilen des Drains) — scanned zaehlt IDs.
       assert.equal(result.scanned, 5, "index holds one entry per id");
@@ -68,9 +70,9 @@ describe("searchNeoCandidatesGlobal", () => {
       assert.ok(Array.isArray(result.hits[0].item.embedding), "batch-loaded vector is materialised on the record for later scoring");
       assert.ok(result.ms >= 0);
 
-      const topOne = searchNeoCandidatesGlobal(store, { queryVector: query, now: NOW, topK: 1 });
+      const topOne = searchNeoCandidatesGlobal(store, { requester, queryVector: query, now: NOW, topK: 1 });
       assert.deepEqual(topOne.hits.map((h) => h.item.id), ["mem-tea"]);
-      const excluded = searchNeoCandidatesGlobal(store, { queryVector: query, now: NOW, excludeIds: new Set(["mem-tea"]) });
+      const excluded = searchNeoCandidatesGlobal(store, { requester, queryVector: query, now: NOW, excludeIds: new Set(["mem-tea"]) });
       assert.equal(excluded.hits[0].item.id, "mem-coffee", "without the fresh tea hit, coffee outranks the discounted old tea");
       assert.deepEqual(searchNeoCandidatesGlobal(store, { queryVector: null }).hits, []);
     } finally {
@@ -96,8 +98,8 @@ describe("searchNeoCandidatesGlobal", () => {
     try {
       const store = await seedStore(root);
       const query = [1, 0, 0, 0];
-      const window = store.readCandidates(1); // nur der juengste Datensatz im Fenster
-      const global = searchNeoCandidatesGlobal(store, { queryVector: query, now: NOW, excludeIds: new Set(window.map((r) => r.id)) });
+      const window = store.readCandidates(1, requester); // nur der juengste Datensatz im Fenster
+      const global = searchNeoCandidatesGlobal(store, { requester, queryVector: query, now: NOW, excludeIds: new Set(window.map((r) => r.id)) });
       const items = [...window, ...global.hits.map((h) => h.item)];
       // Lane-Routing prueft die ACL: agent-private Datensaetze brauchen den passenden Requester.
       const lanes = routeNeoRecall(items, "Tee", { requesterAgentId: "bernhardine", queryVector: query, maxPerLane: 2, minScore: 0.08 });

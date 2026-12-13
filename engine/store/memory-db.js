@@ -12,6 +12,7 @@ import { basename, dirname, resolve } from "node:path";
 import { distanceToScore } from "../../lib/score.js";
 import { normalizeImportanceStatus } from "../../lib/importance-status.js";
 import { transitionEpistemicStatus } from "../../lib/epistemic-status.js";
+import { canUseForAutomation, criticalRecallClause, isConfirmedValue, isWithheldFromRecall } from "../../lib/critical-review.js";
 import { buildValidTimeClosePatch } from "../../lib/valid-time.js";
 import { checkAccess } from "../../lib/acl-middleware.js";
 import { appendDestructiveOpLog, resolveInside, safeStatus, safeTimestamp, safeUuid, sqlString } from "../../lib/sql-safety.js";
@@ -1230,7 +1231,7 @@ class MemoryDB {
       // kleinen Lesevorgang ohne Spaltenauswahl.
       const bekannt = felder && felder.size > 0;
       const spalten = Array.isArray(fields)
-        ? [...new Set(["id", "createdAt", "text", "sessionId", "sourceTurnId", ...fields])].filter(hat)
+        ? [...new Set(["id", "createdAt", "text", "sessionId", "sourceTurnId", "type", "confirmed", "status", "epistemicStatus", ...fields])].filter(hat)
         : bekannt ? [...felder].filter((name) => name !== "vector") : null;
       let rows = [];
       const grenze180 = Math.floor(now - 180 * 86_400_000);
@@ -1249,7 +1250,8 @@ class MemoryDB {
         let query = this.table.query().where(where);
         if (spalten && typeof query.select === "function") query = query.select(spalten);
         const gelesen = await this._read(query.limit(spalten ? 20_000 : limit * 2).toArray(), "MemoryDB.getRecentForGraph");
-        rows = rest ? [...rows, ...gelesen] : gelesen;
+        const eligible = gelesen.filter(canUseForAutomation);
+        rows = rest ? [...rows, ...eligible] : eligible;
         if (!spalten || rows.length >= limit || tage === null || !hat("createdAt")) break;
       }
 
@@ -1322,7 +1324,7 @@ class MemoryDB {
       entry: {
         id: r.id,
         type: r.type || "memory",
-        confirmed: r.confirmed === true,
+        confirmed: isConfirmedValue(r.confirmed),
         text: r.text,
         summary: r.summary || "",
         origin: r.origin || "dm",
@@ -1457,7 +1459,7 @@ class MemoryDB {
     if (!(await this._hasAnyRows("MemoryDB.findMergeCandidate.countRows"))) return null;
     const results = await this.vectorSearchActive(vector, 5);
     // Manual stores have no message attribution to carry into a replacement.
-    const candidates = results.filter((r) => !groupSpeakerKey(r))
+    const candidates = results.filter((r) => canUseForAutomation(r) && !groupSpeakerKey(r))
       .map(r => ({
         entry: {
           id: r.id,
@@ -1495,7 +1497,10 @@ class MemoryDB {
         // AND binds tighter than OR in SQL, so appending the epistemicStatus
         // clause unparenthesized here would let an invalidated row with
         // status='active' through.
-        return await this._read(builder.where("(status = 'active' OR status = '' OR status IS NULL) AND (epistemicStatus IS NULL OR epistemicStatus != 'invalidated')").limit(limit).toArray(), "MemoryDB.vectorSearchActive");
+        const review = criticalRecallClause(this.schemaFieldNames);
+        const where = "(status = 'active' OR status = '' OR status IS NULL) AND (epistemicStatus IS NULL OR epistemicStatus != 'invalidated')";
+        const rows = await this._read(builder.where(review ? `${where} AND ${review}` : where).limit(limit).toArray(), "MemoryDB.vectorSearchActive");
+        return rows.filter((row) => !isWithheldFromRecall(row));
       }
     } catch (err) {
       // Older LanceDB/query-builder surfaces and old schemas fall back here.
@@ -1503,7 +1508,7 @@ class MemoryDB {
       if (err instanceof TimeoutError) throw err;
     }
     const rows = await this._read(this.table.vectorSearch(vector).limit(fetchLimit).toArray(), "MemoryDB.vectorSearchActive.fallback");
-    return rows.filter((row) => (!row.status || row.status === "active") && row.epistemicStatus !== "invalidated").slice(0, limit);
+    return rows.filter((row) => (!row.status || row.status === "active") && !isWithheldFromRecall(row)).slice(0, limit);
   }
 
   /**
@@ -1708,6 +1713,9 @@ class MemoryDB {
     return {
       id: r.id,
       type: r.type || "memory",
+      confirmed: isConfirmedValue(r.confirmed),
+      epistemicStatus: r.epistemicStatus || "",
+      expiresAt: r.expiresAt ?? 0,
       // LanceDB liefert ein Arrow-Vector-Objekt, kein Array. Der frühere
       // Array.isArray-Test machte jeden Vektor zu null, die Link-Erkennung
       // übersprang deshalb seit Juni jede Zeile (processed 0, skipped 500).
@@ -1743,6 +1751,7 @@ class MemoryDB {
       // braucht sie nicht, die Link-Erkennung schon.
       query = query.select([
         "id", "type", ...(withVectors ? ["vector"] : []), "text", "summary", "category", "importance", "createdAt",
+        ...["confirmed", "epistemicStatus", "expiresAt"].filter((name) => this.schemaFieldNames?.has(name)),
         "scope", "agentId", "storedBy", "workspaceId", "workspaceKey", "memoryKind", "ownerUserId", "status",
         "updatedAt", "versionCreatedAt", "sourceTimestamp", "neverForget", "memoryClass",
       ]);

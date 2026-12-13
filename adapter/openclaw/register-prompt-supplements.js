@@ -11,6 +11,7 @@
  */
 
 import { sanitizeMemoryTextForPrompt } from "../../lib/memory-context-sanitize.js";
+import { canUseForAutomation, isWithheldFromRecall } from "../../lib/critical-review.js";
 import { routeNeoRecall, stripNeoHiddenPlaceholders, workspaceKeyFromContext } from "../../lib/neo-arch.js";
 import { buildSystemSupplement } from "../../engine/recall/system-supplement.js";
 import { describeError } from "../../lib/log-redact.js";
@@ -78,7 +79,8 @@ export function registerPromptSupplements(ctx) {
             title: row.item.category,
             kind: lane,
             score: row.score,
-            snippet: sanitizeMemoryTextForPrompt(stripNeoHiddenPlaceholders(row.item.statement || row.item.content || ""), 500),
+            snippet: (canUseForAutomation(row.item) ? "" : "[Conflicting evidence — human review required] ")
+              + sanitizeMemoryTextForPrompt(stripNeoHiddenPlaceholders(row.item.statement || row.item.content || ""), 500),
             id: row.item.id,
             source: "plur1bus-neo",
             provenanceLabel: row.item.origin?.kind || "unknown",
@@ -99,13 +101,13 @@ export function registerPromptSupplements(ctx) {
         const store = getNeoStore({}, { agentSessionKey: params?.agentSessionKey, workspaceKey: params?.workspaceKey });
         const id = String(params?.lookup || "").split("/").pop();
         const record = findNeoRecord(store, id, requester);
-        if (!record) return null;
+        if (isWithheldFromRecall(record)) return null;
         return {
           corpus: "plur1bus",
           path: `neo/${record.workspaceKey || workspaceKey}/${record.id}`,
           title: record.category,
           kind: record.status,
-          content: JSON.stringify(record, null, 2),
+          content: JSON.stringify(canUseForAutomation(record) ? record : { ...record, action: "review_required" }, null, 2),
           fromLine: 1,
           lineCount: 1,
           id: record.id,

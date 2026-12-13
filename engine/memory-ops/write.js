@@ -12,6 +12,7 @@
 import { forgetCard, correctCard, shareCard } from "../../lib/telegram-commands/memory-edit.js";
 import { safeUuid } from "../../lib/sql-safety.js";
 import { safeUpdate } from "../../lib/safe-update.js";
+import { isCurrentMemoryRow } from "../../lib/recall-pipeline.js";
 import { groupSpeakerPrefix } from "../../lib/group-speaker-context.js";
 import { applyRetrievalReinforcement } from "../../lib/memory-dynamics.js";
 import { sanitizeMemoryTextForPrompt } from "../../lib/memory-context-sanitize.js";
@@ -107,6 +108,7 @@ export function createMemoryWrite({ opsContext, memoryDbAdapter, baseDbPath, poo
             // and the gate would block legitimate large corrections. The drift
             // is still recorded as `semanticDrift` on the reconsolidation event.
             skipDriftGate: true,
+            requestContext: memoryCtx,
             workspaceAliases: memoryCtx.workspaceAliases,
           },
         ));
@@ -186,9 +188,9 @@ export function createMemoryWrite({ opsContext, memoryDbAdapter, baseDbPath, poo
       throw memoryOpError("storage", messageForCode("storage"));
     }
     // A "deleted" card must still reach forgetCard below (idempotency +
-    // crash-backfill of a half-committed forget). Any other non-live state
-    // is not-found, same as show() — unless the id is a shared copy.
-    if (!card || (card.status !== "deleted" && !isLive(card))) {
+    // crash-backfill of a half-committed forget). A pending classification
+    // blocks recall and sharing but must never prevent a human deletion.
+    if (!card || (card.status !== "deleted" && !isCurrentMemoryRow(card))) {
       const mediaResult = card ? null : await forgetMediaRow({ id: safeId, agentId, memoryCtx, workspaceDir, archiveDir });
       if (mediaResult) return mediaResult;
       const shared = await requireSharedRow(agentId, safeId, memoryCtx);
@@ -246,7 +248,8 @@ export function createMemoryWrite({ opsContext, memoryDbAdapter, baseDbPath, poo
       logger?.warn?.(`memory-ops.correct: getCard failed for agent '${agentId}'/'${safeId}': ${err?.message || err}`);
       throw memoryOpError("storage", messageForCode("storage"));
     }
-    if (!card || !isLive(card)) {
+    // /critical edit uses this authorized correction flow.
+    if (!isCurrentMemoryRow(card)) {
       const shared = await requireSharedRow(agentId, safeId, memoryCtx);
       if (!isSharer(shared.card, agentId)) throw memoryOpError("denied", "shared copies are changed through a proposal (memory.propose)");
       opsContext.assertOpen?.();

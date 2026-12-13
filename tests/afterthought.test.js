@@ -11,7 +11,7 @@ import { makeTempDir } from "./helpers/temp-dir.js";
 const M = 60000;
 const T0 = 1750000000000;
 function o(agoMin, outcome, userPrompt = "wie richte ich das Backup ein?") {
-  return { timestamp: T0 - agoMin * M, outcome, userPrompt };
+  return { agentId: "a", timestamp: T0 - agoMin * M, outcome, userPrompt };
 }
 
 describe("findAfterthoughtCandidate", () => {

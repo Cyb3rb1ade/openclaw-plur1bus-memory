@@ -4704,7 +4704,7 @@
     "featureCronSetup": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Controls gateway_start provisioning for exactly eight owner-gated jobs: persona-evolve: personaVoice.enabled && skillMiner.enabled; afterthought: afterthought.enabled && (skillMiner.enabled || merging.enabled); consolidate-daily: dailyConsolidation.enabled; classify-recent: criticalPush.enabled; rem-dream: merging.enabled; skill-miner: skillMiner.enabled; discover-semantic-links: obsidianBridge.enabled && obsidianBridge.graphLinks.semanticDiscovery.enabled; gc-run: gc.enabled. Raw sourceConfig owns gates/schedules; effective runtimeConfig owns bindings/accounts/delivery. Outbound delivery uses concrete peer.id/defaultTo, never allowFrom, and fails closed without model or credential overrides.",
+      "description": "Controls gateway_start provisioning for exactly eight owner-gated jobs: persona-evolve: personaVoice.enabled && skillMiner.enabled; afterthought: afterthought.enabled && (skillMiner.enabled || merging.enabled); consolidate-daily: dailyConsolidation.enabled; classify-recent: criticalPush.enabled; rem-dream: merging.enabled; skill-miner: skillMiner.enabled; discover-semantic-links: semanticLens.enabled || (obsidianBridge.enabled && obsidianBridge.graphLinks.semanticDiscovery.enabled); gc-run: gc.enabled. Raw sourceConfig owns gates/schedules; effective runtimeConfig owns bindings/accounts/delivery. Outbound delivery uses concrete peer.id/defaultTo, never allowFrom, and fails closed without model or credential overrides.",
       "properties": {
         "auto": {
           "type": "boolean",
@@ -4726,7 +4726,12 @@
         "allowModelDestructiveMemoryOps": {
           "type": "boolean",
           "default": true,
-          "description": "Allow model-facing memory_forget and knowledge_update tool calls unless explicitly disabled."
+          "description": "Allow model-facing memory_forget and knowledge_update proposals. False disables both tools, including scheduled updates."
+        },
+        "requireModelDestructiveConfirmation": {
+          "type": "boolean",
+          "default": true,
+          "description": "Require a human preview and confirmation in a private chat for memory_forget and interactive knowledge_update. Set false only to opt into direct execution. Verified scheduled knowledge maintenance ignores model notes."
         },
         "allowedUserIds": {
           "type": "array",

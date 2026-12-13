@@ -34,6 +34,7 @@ const messages = [msg(TURNS[0]), msg(TURNS[1], "assistant"), msg(OVERSIZE), msg(
 
 async function captureUnder(raw, extraCfg = {}, hooks = {}) {
   const neoRoot = makeTempDir("xp-capture-neo-");
+  const store = createNeoStore(neoRoot, "main", { hookAgentId: "main" });
   const baseDbPath = makeTempDir("xp-capture-db-");
   const counts = { llm: 0, summarize: 0, jev: 0, neo: 0, stored: 0, episodes: 0 };
   const originalFetch = globalThis.fetch;
@@ -76,7 +77,7 @@ async function captureUnder(raw, extraCfg = {}, hooks = {}) {
       textSuggestsGroupOrigin: () => false,
       waitForTimeoutSettlement: async () => ({ status: "fulfilled" }),
       rememberNeoWorkspace: () => "main",
-      getNeoStore: () => createNeoStore(neoRoot, "main"),
+      getNeoStore: () => store,
       neoWorkerRuntime: { runNeoAgentEnd: async () => { counts.neo += 1; return null; } },
       snapshotNeoMessages: (list) => list,
       snapshotNeoString: (v) => (typeof v === "string" ? v : ""),
@@ -102,7 +103,7 @@ async function captureUnder(raw, extraCfg = {}, hooks = {}) {
     );
     // Nachlaufende Arbeit (Light Dream, Episoden) laeuft ohne Warteschlange fire-and-forget.
     await new Promise((resolve) => setTimeout(resolve, 150));
-    counts.episodes = createNeoStore(neoRoot, "main").readEpisodes(50).length;
+    counts.episodes = createNeoStore(neoRoot, "main").readEpisodes(50, { agentId: "main" }).length;
   } finally {
     globalThis.fetch = originalFetch;
   }

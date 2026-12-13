@@ -32,7 +32,7 @@ const cron = {
 const privateText = "We decided to publish the deployment guide every Thursday.";
 const workspaceText = "We decided to review the release checklist every Friday.";
 
-function fixture(t, { merging = false, mainKey } = {}) {
+function fixture(t, { merging = false, mainKey, direct = false } = {}) {
   const stateDir = makeTempDir("knowledge-acl-state-");
   const workspaceDir = makeTempDir("knowledge-acl-ws-");
   const calls = [];
@@ -58,6 +58,7 @@ function fixture(t, { merging = false, mainKey } = {}) {
     } },
   });
   const engine = createEngine(host, {
+    ...(direct ? { security: { requireModelDestructiveConfirmation: false } } : {}),
     baseDbPath: join(stateDir, "db"),
     embedding: { provider: "local-transformers", local: { dimensions: 384 } },
     autoCapture: false,
@@ -170,7 +171,7 @@ for (const [label, ctx, trigger] of [
   ["isolated heartbeat in the owner DM", { ...cron, sessionKey: `${owner.sessionKey}:heartbeat` }, "heartbeat"],
 ]) {
   test(`${label} promotes agent-private and workspace sources`, async (t) => {
-    const f = fixture(t);
+    const f = fixture(t, { direct: !trigger });
     f.seed({ text: privateText });
     f.seed({ text: workspaceText, scope: "workspace", workspaceId: f.workspaceIdentity });
     const result = await f.promote(ctx, { trigger });
@@ -248,6 +249,18 @@ test("a background grant belongs to the tool call and is consumed once", async (
   assert.equal(f.calls.length, 1);
 });
 
+test("scheduled approval excludes model notes, pending reviews and disputed sources", async (t) => {
+  const f = fixture(t);
+  f.seed({});
+  const pending = f.seed({ type: "person", confirmed: false, text: "Pending source." });
+  const disputed = f.seed({ status: "conflict", text: "Contradictory source." });
+  const result = await f.promote(cron, { trigger: "cron", note: "Unapproved model note." });
+  assert.match(result.content[0].text, /1 memories integrated/);
+  assert.equal(f.calls.length, 1);
+  assert.doesNotMatch(JSON.stringify(f.calls[0]), /Unapproved model note|Pending source|Contradictory source/);
+  assert.deepEqual(new Set(f.queue()), new Set([pending, disputed]));
+});
+
 test("a configured main session can carry group messages and does not prove a direct chat", async (t) => {
   const f = fixture(t, { mainKey: "telegram:default:direct:42" });
   f.seed({});
@@ -260,7 +273,7 @@ test("a configured main session can carry group messages and does not prove a di
 });
 
 test("prunes a mixed old queue and excludes ACL-denied and inactive sources from the prompt", async (t) => {
-  const f = fixture(t);
+  const f = fixture(t, { direct: true });
   f.seed({});
   const excluded = [
     { text: "User scoped decision.", scope: "user", ownerUserId: principal },
@@ -337,7 +350,7 @@ test("scheduled knowledge_update with only unreadable entries leaves the queue u
 });
 
 test("the proved owner can curate with a note and an empty queue", async (t) => {
-  const f = fixture(t);
+  const f = fixture(t, { direct: true });
   const result = await f.promote(owner, { note: "Wöchentliche Wartung" });
   assert.match(result.content[0].text, /0 memories integrated/);
   assert.equal(f.calls.length, 1);

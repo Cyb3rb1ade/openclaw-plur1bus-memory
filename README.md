@@ -5,8 +5,8 @@ automatically captures messages into a per-agent LanceDB store, retrieves
 relevant memories for later turns, and can mirror memory cards to an
 Obsidian vault for browsing and review.
 
-**PLUR1BUS 7.27.4** ·
-[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.27.4) ·
+**PLUR1BUS 7.28.0** ·
+[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.28.0) ·
 [GitHub Packages](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/pkgs/npm/plur1bus-memory) ·
 [ClawHub](https://clawhub.ai/plugins/@cyb3rb1ade/plur1bus-memory)
 
@@ -103,7 +103,7 @@ This behavior was checked with Telegram. Other channels are unverified.
 Install the pinned release through ClawHub.
 
 ```bash
-openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.27.4
+openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.28.0
 ```
 
 For GitHub Packages, use an npm configuration with read access to the
@@ -112,9 +112,9 @@ it through OpenClaw.
 
 ```bash
 npm pack --@cyb3rb1ade:registry=https://npm.pkg.github.com \
-  @cyb3rb1ade/plur1bus-memory@7.27.4
+  @cyb3rb1ade/plur1bus-memory@7.28.0
 openclaw plugins install \
-  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.27.4.tgz \
+  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.28.0.tgz \
   --force --accept-capabilities
 ```
 
@@ -189,6 +189,8 @@ The table shows defaults before applying a feature profile.
 | --- | --- | --- |
 | `autoCapture` | `true` | Capture eligible conversation turns automatically. |
 | `autoRecall` | `true` | Add recalled memories to the context for replies. |
+| `security.requireModelDestructiveConfirmation` | `true` | Require a private preview and confirmation for model-proposed deletion and interactive knowledge updates. |
+| `security.allowModelDestructiveMemoryOps` | `true` | Set to `false` to disable both tools, including scheduled knowledge updates. |
 | `captureGroupSpeakerContext` | `true` | Include available speaker and group metadata in new group memories. |
 | `recall.maxPromptMemories` | `12` | Set the number of memory results selected for the prompt. |
 | `recall.lexicalArm.mode` | `off` | Use `on` to add full-text matches, or `shadow` to measure candidates without adding them. |
@@ -203,6 +205,10 @@ The table shows defaults before applying a feature profile.
 Reranker timeout (`reranker.timeoutMs`, default 5s) bounds the reranking step.
 Vector recall can continue on a reranker error.
 `merging.autoApply` defaults to `false`, so merge proposals await review.
+Critical memories stay out of automatic recall until a person decides, for up to 24 hours.
+Without a response, they become ordinary notes and are eligible for recall again.
+A conflict remains visible as disputed evidence and requires review before automatic use.
+The nightly semantic discovery job builds the Semantic Lens index per agent and workspace, even with Obsidian disabled.
 The Obsidian bridge defaults to `augment` mode, with
 reviews marked `pending_setup` until configured.
 [Full configuration reference](docs/configuration.md)
@@ -219,6 +225,10 @@ reviews marked `pending_setup` until configured.
 | `/mf <id> +` (or `-`, `~`) | Mark a memory result positive, negative, or neutral. |
 | `/correct <old> zu <new>` | Correct a memory with authorization and archive-first handling. |
 | `/forget <text>` | Forget a memory with authorization and archive-first handling. |
+| `/plur1bus review-op <id>` | Preview a model proposal in the original authorized private chat. Follow the displayed confirmation or rejection command. |
+| `/plur1bus curation merges list` | List pending merges. Use `preview <id>` to inspect the source cards, then accept with the displayed token or reject by ID. |
+| `/plur1bus critical list` | List pending critical cards. Use `/plur1bus critical show <ref>` to see a privacy-filtered preview. |
+| `/plur1bus critical accept <id>` or `reject <id>` | Confirm a critical classification or return the card to a regular note. |
 | `/share <id>` or `/share <id> --user` | Request a confirmed copy to the workspace or user pool. |
 
 ## PLUR1BUS experience

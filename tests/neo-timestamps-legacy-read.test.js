@@ -130,17 +130,19 @@ describe("createNeoStore — legacy-path merge on read (Aufgabe B)", () => {
     const store = createNeoStore(root, "legacy-merge-ws");
 
     writeJsonlLine(store.paths.episodes, {
+      agentId: "main",
       id: "ep-canonical-only",
       startTime: "2026-02-02T00:00:00.000Z",
       createdAt: "2026-02-02T00:00:00.000Z",
     });
     writeJsonlLine(store.legacyPaths.episodes, {
+      agentId: "main",
       id: "ep-legacy-only",
       startTime: "2026-01-01T00:00:00.000Z",
       createdAt: "2026-01-01T00:00:00.000Z",
     });
 
-    const episodes = store.readEpisodes(10);
+    const episodes = store.readEpisodes(10, { agentId: "main" });
     const ids = episodes.map((e) => e.id);
 
     assert.ok(ids.includes("ep-canonical-only"), "canonical-only episode must be visible");
@@ -165,11 +167,12 @@ describe("createNeoStore — legacy-path merge on read (Aufgabe B)", () => {
     const store = createNeoStore(root, "tenant/a");
     writeJsonlLine(join(root, "workspaces", "tenant_a", "episodes.jsonl"), {
       id: "ambiguous-legacy-episode",
+      agentId: "main",
       startTime: "2026-01-01T00:00:00.000Z",
       createdAt: "2026-01-01T00:00:00.000Z",
     });
 
-    assert.strictEqual(store.readEpisodes(10).length, 0, "a legacy dir reachable only via lossy sanitization must stay invisible until an explicit migration resolves the ambiguity");
+    assert.strictEqual(store.readEpisodes(10, { agentId: "main" }).length, 0, "a legacy dir reachable only via lossy sanitization must stay invisible until an explicit migration resolves the ambiguity");
   });
 
   it("dedupes a record with the same id present in both directories, canonical wins", (t) => {
@@ -178,12 +181,14 @@ describe("createNeoStore — legacy-path merge on read (Aufgabe B)", () => {
     const store = createNeoStore(root, "legacy-dedupe-ws");
 
     writeJsonlLine(store.paths.episodes, {
+      agentId: "main",
       id: "ep-shared-id",
       startTime: "2026-03-03T00:00:00.000Z",
       createdAt: "2026-03-03T00:00:00.000Z",
       summary: "canonical version",
     });
     writeJsonlLine(store.legacyPaths.episodes, {
+      agentId: "main",
       id: "ep-shared-id",
       startTime: "2026-01-01T00:00:00.000Z",
       createdAt: "2026-01-01T00:00:00.000Z",
@@ -195,13 +200,14 @@ describe("createNeoStore — legacy-path merge on read (Aufgabe B)", () => {
     // proof the legacy file was actually read, not just that "only one
     // survived" by coincidence of legacy being ignored entirely.
     writeJsonlLine(store.legacyPaths.episodes, {
+      agentId: "main",
       id: "ep-legacy-unique",
       startTime: "2026-01-05T00:00:00.000Z",
       createdAt: "2026-01-05T00:00:00.000Z",
       summary: "legacy-only, no canonical counterpart",
     });
 
-    const episodes = store.readEpisodes(10);
+    const episodes = store.readEpisodes(10, { agentId: "main" });
     const ids = episodes.map((e) => e.id);
 
     assert.strictEqual(ids.length, 2, "expected the deduped shared id once plus the unique legacy record");
@@ -236,7 +242,7 @@ describe("createNeoStore — legacy-path merge on read (Aufgabe B)", () => {
 
     // Sanity: without a requester both are merged in (proves this is an ACL
     // rejection, not the legacy record failing to merge at all).
-    const unfiltered = store.readTurns(10);
+    const unfiltered = store.maintenance.readTurns(10);
     assert.deepStrictEqual(
       unfiltered.map((r) => r.id).sort(),
       ["turn-canonical-accessible", "turn-legacy-foreign"],

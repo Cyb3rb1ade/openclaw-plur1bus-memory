@@ -77,7 +77,7 @@ describe("Neo-Status-Transition — die veraltete Kopie darf nicht gewinnen", ()
       store.appendCandidates([original]);
       store.appendCandidates([transitionRecordStatus(original, "demoted")]);
 
-      const stored = store.readCandidates(500).filter((r) => r.id === original.id);
+      const stored = store.maintenance.readCandidates(500).filter((r) => r.id === original.id);
       assert.equal(stored.length, 2, "append-only: beide Revisionen liegen im Store");
       assert.deepEqual(stored.map((r) => r.status), ["active", "demoted"]);
     } finally {
@@ -93,7 +93,7 @@ describe("Neo-Status-Transition — die veraltete Kopie darf nicht gewinnen", ()
       store.appendCandidates([original]);
       store.appendCandidates([transitionRecordStatus(original, "demoted")]);
 
-      const stored = store.readCandidates(500);
+      const stored = store.maintenance.readCandidates(500);
       const surfaced = surfacedFor(stored);
 
       // Der demoted-Record fällt unter minScore — er darf gar nicht erscheinen.

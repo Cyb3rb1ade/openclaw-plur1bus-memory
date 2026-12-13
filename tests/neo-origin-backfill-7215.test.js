@@ -245,7 +245,7 @@ describe("neo-origin-backfill (7.21.5)", () => {
     const fx = await fixture();
     runNeoOriginBackfill(fx.apply(), fx.deps);
     const requester = { requesterAgentId: "main", requesterWorkspaceKey: "main" };
-    const lanes = routeNeoRecall(fx.store.readCandidates(500), "Diagnose beim Facharzt", { ...requester, queryVector: V_DIRECT, maxPerLane: 10 });
+    const lanes = routeNeoRecall(fx.store.readCandidates(500, requester), "Diagnose beim Facharzt", { ...requester, queryVector: V_DIRECT, maxPerLane: 10 });
     const routed = Object.values(lanes).flat().find((row) => row.item.id === "c-direct");
     assert.ok(routed, "c-direct is routed");
     assert.equal(routed.item.origin.sessionKey, DIRECT);
@@ -263,7 +263,7 @@ describe("neo-origin-backfill (7.21.5)", () => {
     const fx = await fixture();
     runNeoOriginBackfill(fx.apply(), fx.deps);
     assert.deepEqual(fx.store.readVector("c-direct"), V_DIRECT);
-    const latest = fx.store.readCandidates(500).filter((r) => r.id === "c-group").at(-1);
+    const latest = fx.store.maintenance.readCandidates(500).filter((r) => r.id === "c-group").at(-1);
     assert.equal(latest.origin.sessionKey, GROUP);
     assert.deepEqual(latest.embedding, V_GROUP, "lazy vector on the keyed revision");
   });

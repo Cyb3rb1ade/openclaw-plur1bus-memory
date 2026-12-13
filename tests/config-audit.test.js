@@ -445,6 +445,8 @@ describe("Schema-Default-Typen (Core Features)", () => {
     assertBooleanDefault("obsidianBridge.soulPatch.migrateLegacy", false));
   it("security.allowModelDestructiveMemoryOps ist default true", () =>
     assertBooleanDefault("security.allowModelDestructiveMemoryOps", true));
+  it("security.requireModelDestructiveConfirmation ist default true", () =>
+    assertBooleanDefault("security.requireModelDestructiveConfirmation", true));
   it("temporalContext.enabled ist default true", () =>
     assertBooleanDefault("temporalContext.enabled", true));
   it("metaCognition.enabled ist default true", () =>

@@ -36,7 +36,7 @@ describe("derived record ACL", () => {
     try {
       const store = createNeoStore(root, "workspace-a");
       store.appendPatterns([{ id: "p1", agentId: "agent-a", patternKey: "k" }]);
-      const own = store.readPatterns(10);
+      const own = store.readPatterns(10, { requesterAgentId: "agent-a" });
       assert.equal(own[0].visibility.agentId, "agent-a");
       assert.ok(own[0].visibility.scope);
       const foreign = store.readPatterns(10, { requesterAgentId: "agent-b" });

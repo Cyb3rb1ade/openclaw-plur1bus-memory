@@ -398,7 +398,7 @@ describe("memory_store durable merge boundary (BUG-02 / BUG-09)", () => {
     assert.deepEqual(readDestructiveOps(), []);
   });
 
-  it("preserves disputed epistemic state and records merge provenance on the replacement", async () => {
+  it("leaves a disputed original untouched and stores new evidence separately without calling the merge model", async () => {
     const updatedAt = Date.now() - 1000;
     await seedDb.update(ORIGINAL_ID, {
       epistemicStatus: "disputed",
@@ -409,12 +409,35 @@ describe("memory_store durable merge boundary (BUG-02 / BUG-09)", () => {
     });
 
     const result = await executeStore();
+    assert.equal(result.details?.action, "stored");
+    assert.equal(mergeLlmCalls, 0);
+    const rows = await readRows();
+    assert.equal(rows.length, 2);
+    const original = rows.find((row) => row.id === ORIGINAL_ID);
+    assert.equal(original.epistemicStatus, "disputed");
+    assert.equal(original.epistemicStatusActor, "human:reviewer");
+    assert.equal(Number(original.epistemicStatusUpdatedAt), updatedAt);
+    assert.equal(rows.find((row) => row.id === result.details.id).text, "Additional cat fact");
+    assert.deepEqual(readArchiveEntries(), []);
+    assert.deepEqual(readDestructiveOps(), []);
+  });
 
+  it("records merge provenance and preserves the lower trust level for eligible evidence", async () => {
+    const updatedAt = Date.now() - 1000;
+    await seedDb.update(ORIGINAL_ID, {
+      epistemicStatus: "observed",
+      previousEpistemicStatus: "untrusted",
+      epistemicStatusActor: "human:reviewer",
+      epistemicStatusReason: "direct observation",
+      epistemicStatusUpdatedAt: updatedAt,
+    });
+    const result = await executeStore();
     assert.equal(result.details?.action, "merged");
+    assert.equal(mergeLlmCalls, 1);
     const replacement = (await readRows()).find((row) => row.id === result.details.id);
     assert.ok(replacement);
-    assert.equal(replacement.epistemicStatus, "disputed");
-    assert.equal(replacement.previousEpistemicStatus, "disputed");
+    assert.equal(replacement.epistemicStatus, "untrusted");
+    assert.equal(replacement.previousEpistemicStatus, "observed");
     assert.equal(replacement.epistemicStatusActor, "system:merge");
     assert.match(replacement.epistemicStatusReason, new RegExp(ORIGINAL_ID));
     assert.ok(Number(replacement.epistemicStatusUpdatedAt) > updatedAt);

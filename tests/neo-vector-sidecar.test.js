@@ -56,7 +56,7 @@ describe("neo vector sidecar", () => {
       assert.ok(existsSync(join(store.paths.workspaceDir, "vectors.0.f32")));
       assert.equal(statSync(join(store.paths.workspaceDir, "vectors.0.f32")).size, V1.length * 4);
 
-      const latest = store.readCandidates(10).at(-1);
+      const latest = store.maintenance.readCandidates(10).at(-1);
       assert.equal(latest.embeddingStatus, "fresh");
       assert.deepStrictEqual(latest.embedding, V1, "lazy getter returns the float32-exact vector as a plain array");
       assert.deepStrictEqual(latest.embedding, V1, "getter is memoised and stable");
@@ -78,7 +78,7 @@ describe("neo vector sidecar", () => {
       store.appendCandidates([item]);
       store.appendEmbeddingQueue([item]);
       await drainWith(store, V1);
-      const record = store.readCandidates(10).at(-1);
+      const record = store.maintenance.readCandidates(10).at(-1);
       record.embedding = V2;
       assert.deepStrictEqual(record.embedding, V2);
       assert.equal(Object.hasOwn({ ...record }, "embedding"), true);
@@ -138,10 +138,10 @@ describe("neo vector sidecar", () => {
       const item = candidate("mem-eq", "Gleichheit.");
       // Altformat simulieren: Inline-Vektor in der Zeile.
       store.appendCandidates([{ ...item, embedding: V2, embeddingStatus: "fresh" }]);
-      const before = store.readCandidates(10).at(-1).embedding;
+      const before = store.maintenance.readCandidates(10).at(-1).embedding;
       migrateInlineVectorsToSidecar(store.paths.workspaceDir);
       const fresh = createNeoStore(root, "ws");
-      const after = fresh.readCandidates(10).at(-1).embedding;
+      const after = fresh.maintenance.readCandidates(10).at(-1).embedding;
       assert.deepStrictEqual(after, before);
       assert.deepStrictEqual(after, V2);
     } finally {

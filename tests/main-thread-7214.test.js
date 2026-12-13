@@ -44,7 +44,7 @@ describe("7.21.4 embedding drain checkpoint", () => {
     const appended = await store.drainEmbeddingQueue({ impact: "low", dimensions: 2, embedder: third.embed });
     assert.equal(appended.processed, 1);
     assert.deepEqual(third.calls, ["statement c"]);
-    assert.equal(store.readCandidates(10).filter((c) => c.id === "c").at(-1)?.embeddingStatus, "fresh");
+    assert.equal(store.maintenance.readCandidates(10).filter((c) => c.id === "c").at(-1)?.embeddingStatus, "fresh");
   });
 
   it("retries an embedder failure only after the retry interval, a missing embedder at once", async () => {
@@ -114,7 +114,7 @@ describe("7.21.4 graph edge existence index", () => {
     for (const limit of [10_000, 3]) {
       resetGraphEdgeIndexes();
       const index = graphEdgeExistenceIndex(store, limit);
-      const { adjacency } = readBoundGraph(store.readGraphEdges(limit));
+      const { adjacency } = readBoundGraph(store.readGraphEdges(limit, { agentId: "agent-a", workspaceAliases: { paths: [], aliases: [] } }));
       if (limit === 10_000) assert.ok(index.has("m1", "m2", "semantic"), "fixture edges are bound");
       const ids = ["m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9"];
       for (const a of ids) for (const b of ids) for (const t of ["semantic", "entity", "episode"]) {

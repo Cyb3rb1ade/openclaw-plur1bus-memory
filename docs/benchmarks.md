@@ -10,6 +10,21 @@ This page lists the measurements of the PLUR1BUS recall pipeline that are publis
 - Only aggregates are published (`bench/results/`). Per-question answers, stores and live data stay in a local bench workspace (not published).
 - All numbers are single-author measurements with our own answer models and judges. They have not been reproduced independently.
 
+## Offline memory integrity check
+
+Run these commands from the repository root with the project's dependencies installed.
+
+```sh
+node bench/memory-integrity.mjs
+node --test tests/bench-memory-integrity.test.js
+```
+
+The first command prints JSON and exits with code 1 on a regression. It creates temporary LanceDB and Neo stores, uses fixed synthetic records and computes binary word vectors locally. It needs no gateway, dataset, model or API key.
+
+- **Retrieval.** Twelve questions each have one correct card among similar projects and properties. The report gives recall at ranks 1 and 3 and mean reciprocal rank over the first three hits, with misses scoring zero. Each of four additional questions requires both supporting cards in the top three. These scores test the retrieval code on this fixture. They cannot predict answer quality on LOCOMO or LongMemEval.
+- **Visibility.** A second handle is already reading the table when each write starts. The benchmark measures `MemoryDB.store` and the time from its completion until `runRecallPipeline` returns the new ID in the top three. The latter includes the lookup and a 10 ms pause between retries. A miss after two seconds of polling fails the check and stays out of the latency percentiles. The 12 samples exclude document embedding and initialization. Timing varies with host load.
+- **Isolation and review.** The same five requests exercise LanceDB and derived Neo patterns, changing the agent, workspace or user individually, and omitting the requester entirely. Both unexpected disclosures and missing authorized results fail. A critical record must become visible on confirmation and disappear on invalidation. A contradictory Neo revision must carry a review warning in the prompt and be ineligible for automation. Demotion must hide it while keeping the active alternative.
+
 ## Latest result per benchmark
 
 | Benchmark | Latest result | Version, date | Section |

@@ -383,7 +383,7 @@ describe("neo-origin-backfill --id-map", () => {
     assert.ok(hit, "index-only entry found by its own vector");
     assert.equal(hit.item.origin.sessionKey, GROUP_A);
     assert.ok(hit.item.sensitivity);
-    const lanes = routeNeoRecall(fx.store.readCandidates(500), "Tee statt Kaffee am Morgen", { ...requester, queryVector: V_JOURNAL, maxPerLane: 10 });
+    const lanes = routeNeoRecall(fx.store.readCandidates(500, requester), "Tee statt Kaffee am Morgen", { ...requester, queryVector: V_JOURNAL, maxPerLane: 10 });
     const routed = Object.values(lanes).flat().find((row) => row.item.id === J_MAP);
     assert.ok(routed, "journal entry routed");
     assert.equal(routed.item.origin.sessionKey, DIRECT);

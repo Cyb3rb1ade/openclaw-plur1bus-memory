@@ -7,6 +7,37 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.28.0] — 2026-12-13
+
+### Geändert / Sicherheit
+
+- **Modellvorschläge** – `security.requireModelDestructiveConfirmation` ist standardmäßig `true`. `memory_forget` und das interaktive `knowledge_update` erfordern eine Vorschau und eine persönliche Bestätigung im ursprünglichen autorisierten Privatchat. Für `knowledge_update` muss es der Privatchat des Besitzers sein. `/plur1bus review-op <id>` öffnet die Vorschau. Die letzte Seite zeigt den Befehl `/plur1bus review-op confirm <token>`. Der Vorschlag verfällt nach zehn Minuten oder bei einem Prozessneustart. Mit `security.requireModelDestructiveConfirmation: false` lassen sich beide Werkzeuge im bisherigen Berechtigungsrahmen wieder direkt ausführen.
+- **Geplante Wissenspflege** – Bei Cron- und Heartbeat-Läufen, für die der Host den einzelnen Werkzeugaufruf verifiziert, verarbeitet `knowledge_update` ohne Rückfrage nur die Warteschlange des Agenten. Notizen des Modells werden ignoriert. Diese Ausnahme gilt nur für `knowledge_update`. `security.allowModelDestructiveMemoryOps: false` sperrt beide Werkzeuge einschließlich der geplanten Wissenspflege.
+- **Merge-Vorschläge** – `/plur1bus curation merges list` zeigt im autorisierten Privatchat offene Vorschläge der täglichen Konsolidierung. `preview <id>` zeigt die Ausgangskarten und die geplante Änderung. Für `accept <token>` ist das Token der letzten Vorschauseite nötig. Vor der Übernahme prüft PLUR1BUS die Karten und Zugriffsrechte erneut. Bei `reject <id>` bleiben beide Karten unverändert.
+- **Abgeleitete Erinnerungen** – Neo prüft bei Mustern, Träumen und Episoden je nach Freigabe den Agenten, den Workspace oder den Nutzer. Für eine gebundene Graphkante müssen beide Endpunkte lesbar sein. Reflexion und Feedback trennen die Daten verschiedener Agenten auch bei gleicher Sitzungskennung.
+- **Kritische Erinnerungen und umstrittene Belege** – Unbestätigte kritische Karten erscheinen nicht im automatischen Abruf, solange die Entscheidung offen ist. Bleibt eine Karte 24 Stunden ohne Antwort, setzt `auto-accept-stale` sie wie bisher (seit 7.16.10) auf eine normale Notiz. Sie bleibt erhalten und ist danach wieder abrufbar. Automatisch angenommen wird nie. Neo kennzeichnet Konflikte im Prompt mit `action="review_required"`. Automatische Zusammenführungen, Ableitungen und die Übernahme in die KNOWLEDGE.md überspringen umstrittene Belege.
+
+### Hinzugefügt
+
+- **Semantic Lens** – Der Job `discover-semantic-links` baut auch ohne Obsidian aus den vorhandenen LanceDB-Vektoren einen privaten Index je Agent und Workspace unter `<baseDbPath>/_semantic-lens/` auf. Bis zum ersten Aufbau nutzen Lens und CRR den bisherigen Workspace-Index als reinen Lese-Fallback. Beim Abruf prüfen sie die Zugriffsrechte erneut.
+- **Offline-Messung** – `node bench/memory-integrity.mjs` misst mit synthetischen Daten die Trefferqualität und die Zeit, bis neue Karten beim Abruf sichtbar sind. Das Skript prüft außerdem die Zugriffstrennung und den Umgang mit kritischen und widersprüchlichen Belegen. Es benötigt weder Gateway noch API-Schlüssel.
+
+### Behoben
+
+- **Neo-Hook-Status** – Beim Umstieg übernimmt jeder Agent die gemeinsamen Kennungen bereits verarbeiteter Turns, Episoden und Träume. Nur bei passender Agent-ID übernimmt er auch die Zähler. Fehlt beim Umstieg ein brauchbares Wasserzeichen, beginnt die Nachverarbeitung beim aktuellen Nachrichtenstand. Neue Workspaces starten bei 0.
+- **Chat-Bindung bei Merges** – Vorschlag und Übernahme prüfen Chat und Herkunft beider Karten. Die Vorschau zeigt Chat-Art und Sensitivität je Quelle. Für die neue Karte gilt die strengere Einstufung.
+- **REM-Muster** – Zusammenfassungen aus den Besitzerpartitionen und dem früheren Workspace erscheinen nur im verifizierten Direktchat des Besitzers.
+- **Semantic Lens und CRR** – Teilaufbauten speichern den Fortschritt. Der bisherige Index bleibt bis zum ersten vollständigen, fehlerfreien Durchlauf in Gebrauch.
+- **Lens-Diagnose** – Fehlgeschlagene Nachbarsuchen erzeugen eine Warnung ohne Karteninhalt und werden beim nächsten Lauf wiederholt.
+- **Prüfprotokoll** – Übernommene Merges und Duplikat-Archivierungen erscheinen mit Akteur, Geltungsbereich, Karten-IDs und Ergebnis in `destructive-ops.jsonl`.
+- **Konsolidierung** – Die tägliche Prüfung schreibt identische Vorschläge nur einmal ins Journal. Geänderte Quellen oder ein anderer Ergebnistext erzeugen einen neuen Vorschlag.
+- **Modellprüfung** – Pro Agent und Nutzer sind bis zu acht Vorschläge gleichzeitig offen. Wiederholte Anfragen im selben Chat verwenden dieselbe Kennung, ohne die Frist zu verlängern.
+- **Ähnliche Karten** – Eine hohe Vektorähnlichkeit allein führt zu einem Ähnlichkeitshinweis. Beide Karten bleiben erhalten.
+- **Medien-Re-Embedding (T-D13)** – Größenschätzungen und Inventuren laufen weiter, wenn Lance zwischenzeitlich Dateien entfernt. Nur die verschwundenen Einträge zählen mit 0 Bytes. Quellabfragen und die Bereinigung alter Tabellenversionen beim endgültigen Löschen laufen je Agent nacheinander.
+- **Hinweis auf `knowledge_update`** – Bei aktivierter Wissenspflege erscheint der Hinweis ab drei ausstehenden Einträgen wieder mit Auto-Recall. Seit 7.26.0 übergab Auto-Recall den Schalter unter dem falschen Parameternamen `schicht15On` anstelle von `schicht15Enabled`.
+
+**Upgrade-Hinweis** – Betreiber sollten prüfen, welche Automatisierungen auf die direkte Ausführung der beiden Werkzeuge angewiesen sind und ob der Host geplante Wissenspflege als Cron- oder Heartbeat-Lauf bestätigt. `/plur1bus critical list` zeigt ausstehende Entscheidungen; was 24 Stunden offen bleibt, wird zur normalen Notiz. In gemeinsam genutzten Workspaces führt Neo offene Episoden jetzt je Agent getrennt. Episoden aus der bisherigen gemeinsamen Datei werden nicht fortgesetzt. Ältere Overlays ohne eindeutige Agentenzuordnung bleiben gespeichert, sind im Chat aber ausgeblendet.
+
 ## [7.27.4] — 2026-12-13
 
 ### Geändert

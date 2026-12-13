@@ -21,7 +21,7 @@ describe("resolveCurationRecord", () => {
     const out = resolveCurationRecord(store, rec, "keep", { authorized: true });
     assert.equal(resolveCurationRecord(store, rec, "keep", { authorized: false }).ok, false);
     assert.equal(out.ok, true);
-    const newest = store.readCandidates(50).filter((row) => row.id === rec.id).at(-1);
+    const newest = store.maintenance.readCandidates(50).filter((row) => row.id === rec.id).at(-1);
     assert.equal(newest.status, "promoted");
     rmSync(dir, { recursive: true, force: true });
   });

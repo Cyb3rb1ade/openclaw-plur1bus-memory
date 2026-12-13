@@ -238,9 +238,11 @@ test("multi-identity recall: aware skips the merge rerank, alive and no level ke
   assert.equal(await run({ experience: { level: "alive" } }), 1);
 });
 
-test("jobs: discover-semantic-links needs a vault even at alive", () => {
+test("jobs: discover-semantic-links maintains the private Lens from accurate without a vault", () => {
   const raw = { experience: { level: "alive" } };
-  assert.equal(jobAllowed(raw, "a", "discover-semantic-links"), false);
+  assert.equal(jobAllowed({ experience: { level: "aware" } }, "a", "discover-semantic-links"), false);
+  assert.equal(jobAllowed({ experience: { level: "accurate" } }, "a", "discover-semantic-links"), true);
+  assert.equal(jobAllowed(raw, "a", "discover-semantic-links"), true);
   assert.equal(jobAllowed({ ...raw, obsidianBridge: { vaultPath: "/vault" } }, "a", "discover-semantic-links"), true);
   assert.equal(jobAllowed({ obsidianBridge: {} }, "a", "discover-semantic-links"), true, "no level: as before");
 });

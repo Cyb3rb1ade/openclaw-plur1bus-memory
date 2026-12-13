@@ -167,6 +167,28 @@ test("critical list zeigt ausstehende Reviews mit Kurzreferenzen und verständli
   assert.match(result.text, /Information über eine Person/);
   assert.doesNotMatch(result.text, /person/);
   assert.doesNotMatch(result.text, new RegExp(id, "i"));
+  assert.doesNotMatch(result.text, /Projektleiterin/);
+  const preview = await findCommand(api).handler(telegramContext(agentId, workspaceDir, "critical show 9a018"));
+  assert.match(preview.text, /Eva ist die neue Projektleiterin/);
+});
+
+test("critical show and edit suppress credentials, including the correction command", async (t) => {
+  const { baseDbPath, workspaceDir } = withTempPaths(t);
+  installEmbeddingStub(t);
+  const agentId = "critical-secret-agent";
+  const pluginModule = await loadFreshPlugin();
+  await seedCriticalCard(pluginModule, baseDbPath, agentId, {
+    id: "a4563cc9-7611-4528-992a-075f8889a01b", type: "zugang_passwort",
+    text: "secret-sentinel", sourceMessageRole: "user",
+  });
+  const api = createApi(baseDbPath);
+  pluginModule.default.register(api, { importRouting: async () => routingCapability });
+  const command = findCommand(api);
+  const show = await command.handler(telegramContext(agentId, workspaceDir, "critical show 9a01b"));
+  assert.match(show.text, /ausgeblendet/);
+  const edit = await command.handler(telegramContext(agentId, workspaceDir, "critical edit 9a01b"));
+  assert.match(edit.text, /plur1bus correct/);
+  assert.doesNotMatch(show.text + edit.text, /secret-sentinel/);
 });
 
 test("critical accept bestätigt die Kennzeichnung (nicht-destruktiv)", async (t) => {
