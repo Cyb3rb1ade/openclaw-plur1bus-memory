@@ -250,3 +250,21 @@ test("long knowledge files show the exact changed lines in the reviewer's langua
   assert.doesNotMatch(preview, /Unchanged information/);
   assert.match(await f.run(`reject ${proposal}`, { lang: "de" }), /abgelehnt/);
 });
+
+test("one actor cannot exhaust all agents' review slots and retries reuse the same proposal", async t => {
+  const { createModelReview } = await import("../engine/tools/model-review.js");
+  const { resolveMemoryRequestContext } = await import("../lib/memory-request-context.js");
+  const queue = createModelReview({ cfg: {}, baseDbPath: makeTempDir("review-quota-") });
+  t.after(() => queue.close());
+  const workspaceDir = makeTempDir("review-workspace-");
+  const propose = (agentId, revision) => queue.propose({
+    memoryCtx: resolveMemoryRequestContext({ agentId, workspaceDir, userId: "42", channel: "telegram",
+      accountId: "default", chatKind: "private", chatId: "42", sessionKey: `agent:${agentId}:telegram:default:direct:42` }),
+    tool: "memory_forget", memoryId: "card", revision,
+  });
+  const first = token(propose("one", "v1"));
+  for (let i = 0; i < 32; i++) assert.equal(token(propose("one", "v1")), first);
+  for (let i = 2; i <= 8; i++) assert.notEqual(token(propose("one", "v" + i)), first);
+  assert.match(propose("one", "v9").content[0].text, /queue full/);
+  assert.notEqual(token(propose("two", "v1")), first);
+});

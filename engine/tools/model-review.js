@@ -3,7 +3,7 @@
  * proposal id. The private command issues a separate, human-only nonce after
  * showing the proposed change. Nothing here is registered as a model tool.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { getProcessSingleton } from "../../lib/process-singleton.js";
 import { createConfirmation, isAuthorized } from "../../lib/security.js";
 import { appendDestructiveOpLog } from "../../lib/sql-safety.js";
@@ -12,6 +12,7 @@ import { completePendingConfirmation, rememberPendingConfirmation, resolveConfir
 
 const COMMAND = "review-op";
 const MAX_PENDING = 32;
+const MAX_PER_ACTOR = 8;
 const MAX_AGE = 10 * 60_000;
 const toolReply = (text) => ({ content: [{ type: "text", text }] });
 
@@ -71,13 +72,26 @@ export function createModelReview({ cfg, baseDbPath, activeRoot, review }) {
   });
   // Each operation reloads its source on both preview and commit. It must
   // call authorize() synchronously after revalidation and before any write.
+  const proposed = entry => toolReply(`No change made. Ask the user to review this ${entry.tool} proposal within 10 minutes in this private chat:\n/plur1bus review-op ${entry.id}`);
   function propose({ memoryCtx, ...draft }) {
     const { tool, memoryId } = draft;
     const identity = binding(memoryCtx, cfg);
     if (!enabled() || !identity) return toolReply(`${tool} requires an authorized private chat for human review.`);
-    if (records.size >= MAX_PENDING) return toolReply("Review queue full. Try again after earlier proposals expire.");
+    const key = createHash("sha256").update(JSON.stringify(tool === "memory_forget"
+      ? [tool, memoryId, draft.revision] : { ...draft, runStartedAt: undefined })).digest("hex");
+    let pending = 0;
+    for (const entry of records.values()) {
+      if (entry.expiresAt <= Date.now()) { remove(entry); continue; }
+      if (entry.agentId !== memoryCtx.agentId || entry.actorPrincipal !== memoryCtx.userPrincipal) continue;
+      pending++;
+      // A retry never extends the original expiry or crosses a chat or generation.
+      if (entry.store === store && entry.identity === identity && entry.key === key) return proposed(entry);
+    }
+    if (pending >= MAX_PER_ACTOR || records.size >= MAX_PENDING) {
+      return toolReply("Review queue full. Try again after earlier proposals expire.");
+    }
     const entry = {
-      id: randomUUID(), tool, memoryId, identity, agentId: memoryCtx.agentId,
+      id: randomUUID(), key, tool, memoryId, identity, agentId: memoryCtx.agentId,
       actorPrincipal: memoryCtx.userPrincipal, expiresAt: Date.now() + MAX_AGE,
       store, draft, lastPage: 0,
     };
@@ -85,7 +99,7 @@ export function createModelReview({ cfg, baseDbPath, activeRoot, review }) {
     entry.timer = setTimeout(remove, MAX_AGE, entry);
     entry.timer.unref();
     records.set(entry.id, entry);
-    return toolReply(`No change made. Ask the user to review this ${tool} proposal within 10 minutes in this private chat:\n/plur1bus review-op ${entry.id}`);
+    return proposed(entry);
   }
 
   async function run(memoryCtx, args, lang = "en") {
