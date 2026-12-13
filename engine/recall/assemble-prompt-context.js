@@ -64,7 +64,7 @@ import { compressMemorySlotsForPrompt, generateSummary as libGenerateSummary, sl
 import { hourInTimeZone } from "../../lib/time-window.js";
 import { describeError } from "../../lib/log-redact.js";
 import { classifyRecallOrigin, formatRecallPhaseLine } from "../../lib/recall-phase-line.js";
-import { applyContextWeightingToNeoLanes, buildContextPolicy, contextAllows, isSubagentCompletionTurn } from "../../lib/recall-context.js";
+import { applyContextWeightingToNeoLanes, buildContextPolicy, contextAllows, isSubagentCompletionTurn, verifyOwnerDirectChat } from "../../lib/recall-context.js";
 import { groupQuoteMarks, ownerIdSet } from "../../lib/group-safety.js";
 
 /**
@@ -805,10 +805,14 @@ export function createPromptContextAssembler(ctx) {
           });
         }
 
-        if (patternCfg.enabled !== false) {
+        // A summary may quote members absent from this recall. Overlap
+        // cannot authorize them, including in the legacy hook workspace.
+        if (patternCfg.enabled !== false && verifyOwnerDirectChat({
+          memoryCtx, agentId, sessionKey: hookCtx?.sessionKey || event?.sessionKey,
+          owners: cfg?.recall?.contextWeighting?.owners,
+          hostConfig: typeof host.config === "function" ? host.config() : null,
+        }) === true) {
           try {
-            // REM writes into owner partitions. Older deployments used the
-            // hook workspace, which can be shared by multiple agents.
             const stores = [getNeoStore(hookCtx, event)];
             if (createOwnerBoundNeoStore) {
               for (const partition of buildRemPartitions(memoryCtx)) {

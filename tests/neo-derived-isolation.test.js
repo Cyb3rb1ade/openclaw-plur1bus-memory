@@ -101,13 +101,13 @@ test("graph pruning and unimport preserve other agents, concurrent appends and r
   assert.deepEqual(store.readGraphEdges(10, bob).map(item => item.id), ["b1"]);
 });
 
-test("Engine.recall reads the caller's REM partition and rejects foreign patterns despite identical card ids", async t => {
+test("only a proved owner DM reads REM partitions, even with weighting off and identical card ids", async t => {
   const { randomUUID } = await import("node:crypto");
   const { createEngine } = await import("../engine/create-engine.js");
   const { internalsOf } = await import("../engine/internals.js");
   const { createStubHost } = await import("../lib/host-services.js");
   const { buildRemPartitions } = await import("../lib/dreaming/rem-dream.js");
-  const { config, flatEmbedder, principal } = await import("./helpers/shared-workspace-engine.js");
+  const { config, flatEmbedder } = await import("./helpers/shared-workspace-engine.js");
   const workspaceDir = makeTempDir("acl-prompt-ws-");
   const embeddings = flatEmbedder();
   const engine = createEngine(createStubHost({
@@ -116,7 +116,7 @@ test("Engine.recall reads the caller's REM partition and rejects foreign pattern
     ...config(makeTempDir("acl-prompt-db-")),
     neo: { enabled: true },
     continuityEngine: { enabled: true, patternSurfacing: { enabled: true } },
-    recall: { contextWeighting: { enabled: false } },
+    recall: { contextWeighting: { enabled: false, owners: { alice: ["telegram:42"], bob: ["telegram:42"] } } },
   }, { internals: { embeddings } });
   t.after(() => engine.close({ budgetMs: 5_000 }));
   const { pool, getNeoStore, recallContext } = internalsOf(engine);
@@ -135,15 +135,25 @@ test("Engine.recall reads the caller's REM partition and rejects foreign pattern
   recallContext.createOwnerBoundNeoStore(partition).appendPatterns([pattern], partition);
   const hookStore = getNeoStore({ agentId: "bob", workspaceDir });
   hookStore.appendPatterns([{ ...pattern, id: "legacy", description: "Alice hook marker", confidence: 0.9 }], { agentId: "alice" });
-  const recall = async agentId => {
-    const result = await engine.recall({
-      query: "How do volunteers maintain the orchard irrigation system?",
-      principal: principal(agentId), agent: { origin: "user", background: false }, signal: AbortSignal.timeout(15_000),
+  const { createPromptContextAssembler } = await import("../engine/recall/assemble-prompt-context.js");
+  const { resolveMemoryRequestContext } = await import("../lib/memory-request-context.js");
+  const assemble = createPromptContextAssembler(recallContext);
+  const recall = async (agentId, kind = "direct", userId = "42") => {
+    const chatId = kind === "direct" ? "42" : "-100";
+    const sessionKey = `agent:${agentId}:telegram:default:${kind}:${chatId}`;
+    const hook = { agentId, workspaceDir, sessionKey, channel: "telegram", accountId: "default",
+      chatKind: kind === "direct" ? "private" : "group", chatId, userId };
+    const promptText = "How do volunteers maintain the orchard irrigation system?";
+    const result = await assemble({ prompt: promptText, messages: [{ role: "user", content: promptText }] }, hook, {
+      memoryCtx: resolveMemoryRequestContext(hook), agentContext: { origin: "user", background: false },
+      signal: AbortSignal.timeout(15_000),
     });
     const prompt = result.blocks.map(block => block.text).join("\n");
     for (const fact of text) assert.ok(prompt.includes(fact), prompt);
     return prompt;
   };
+  assert.doesNotMatch(await recall("alice", "group"), /Alice|rem-pattern/);
+  assert.doesNotMatch(await recall("alice", "direct", "7"), /Alice|rem-pattern/);
   assert.match(await recall("alice"), /Alice private synthesis/);
   assert.doesNotMatch(await recall("bob"), /Alice|rem-pattern/);
 });
