@@ -4,11 +4,10 @@
  * policy before entering here. Neither a file path nor a partition is input.
  */
 import { createHash } from "node:crypto";
-import { appendFileSync, createReadStream, existsSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { buildRemPartitions } from "../../lib/dreaming/rem-dream.js";
-import { applyReviewedCompaction, inspectCompactionProposal, isCompactionProposalFor } from "../../lib/jobs/memory-compaction.js";
+import { applyReviewedCompaction, compactionProposalId, inspectCompactionProposal, isCompactionProposalFor, readCompactionProposals } from "../../lib/jobs/memory-compaction.js";
 import { chatContextFromSessionKey, effectiveSensitivity } from "../../lib/recall-context.js";
 import { isSuppressedType } from "../../lib/critical-review.js";
 import { acquireJobLock, releaseJobLock } from "../../lib/job-lock.js";
@@ -31,12 +30,6 @@ function confirmations() {
   }));
 }
 
-// The same action may occur every night. Ignore the batch date and model's
-// explanation, but bind the decision to both snapshots and the exact result.
-function proposalId(action) {
-  return digest([action.type, action.id, action.targetId, action.aclBindings, action.expectedRows, action.mergedText]).slice(0, 24);
-}
-
 async function* pendingProposals(ctx, memoryCtx, wanted) {
   const seen = new Set();
   for (const partition of buildRemPartitions(memoryCtx)) {
@@ -48,25 +41,13 @@ async function* pendingProposals(ctx, memoryCtx, wanted) {
     const journal = resolveInside(outputDir, ".adaptive-learning", "merge-proposals.jsonl");
     if (!existsSync(journal)) continue;
     const reviews = existsSync(ownerDir) ? resolveInside(ownerDir, "merge-reviews") : join(ownerDir, "merge-reviews");
-    const input = createReadStream(journal, { encoding: "utf8" });
-    const lines = createInterface({ input, crlfDelay: Infinity });
-    try {
-      for await (const line of lines) {
-        let batch;
-        try { batch = JSON.parse(line); } catch { continue; }
-        if (batch?.status !== "pending" || !Array.isArray(batch.actions)) continue;
-        for (const action of batch.actions) {
-          if (!isCompactionProposalFor(action, partition)) continue;
-          const id = proposalId(action);
-          if ((wanted && wanted !== id) || seen.has(id)) continue;
-          seen.add(id);
-          const receipt = join(reviews, id + ".jsonl");
-          if (!existsSync(receipt)) yield { action, id, partition, outputDir, reviews, receipt };
-        }
-      }
-    } finally {
-      lines.close();
-      input.destroy();
+    for await (const action of readCompactionProposals(journal)) {
+      if (!isCompactionProposalFor(action, partition)) continue;
+      const id = compactionProposalId(action);
+      if ((wanted && wanted !== id) || seen.has(id)) continue;
+      seen.add(id);
+      const receipt = join(reviews, id + ".jsonl");
+      if (!existsSync(receipt)) yield { action, id, partition, outputDir, reviews, receipt };
     }
   }
 }

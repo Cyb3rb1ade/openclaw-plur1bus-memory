@@ -82,7 +82,7 @@ async function fixture(t, { scope = "agent-private", same = false, disjoint = fa
   const runner = createPlur1busCommandRunner(ctx);
   const command = async (args = "list", overrides = {}, opts = {}) =>
     (await runner({ ...owner, ...overrides, args: "curation merges " + args }, [], opts)).text;
-  return { a, b, db, ctx, memoryCtx, journal, entry, outputDir, command, reads: () => reads };
+  return { a, b, db, ctx, memoryCtx, journal, entry, outputDir, command, opts, reads: () => reads };
 }
 
 it("daily private proposals become reviewable, then a confirmed merge creates one replacement before archiving both sources", async t => {
@@ -364,4 +364,19 @@ it("threads of one DM share a chat and the stricter sensitivity survives the rev
   const [active] = await db.table.query().where("status = 'active'").toArray();
   assert.equal(active.sensitivity, "confidential");
   assert.equal(active.sessionKey, dm.sessionKey);
+});
+
+it("nightly compaction writes each proposal once across multiple runs and retains changed results", async t => {
+  const { db, opts, journal, command } = await fixture(t, { daily: true });
+  const rerun = async () => (await runConsolidation(db, "agent-a", { ...opts, compactionLlmCfg: {} })).compaction;
+  const first = readFileSync(journal, "utf8");
+  const repeat = await rerun();
+  assert.equal(repeat.proposalsPersisted, 0);
+  assert.equal(repeat.errors, 0);
+  assert.match(await command("reject " + parseId(await command())), /^Rejected/);
+  assert.equal((await rerun()).proposalsPersisted, 0);
+  assert.equal(readFileSync(journal, "utf8"), first);
+  opts.callLlm = async () => JSON.stringify({ merge: true, mergedText: MERGED + " Revised." });
+  assert.equal((await rerun()).proposalsPersisted, 1);
+  assert.equal(readFileSync(journal, "utf8").trim().split("\n").length, 2);
 });
