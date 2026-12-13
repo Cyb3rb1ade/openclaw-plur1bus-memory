@@ -1131,6 +1131,9 @@ export function createMemoryTools(ctx) {
             ];
             const { text: updated, verdict } = await completeKnowledgeUpdate({
               ...completion, messages: integrationMessages, maxTokens: integrationBudget,
+              // Partial live responses can still promote verified cards below.
+              // Replaying one must never count as a new miss for the others.
+              verifyForCache: text => verifyIntegratedMemories(text, pendingTexts).missing.length === 0,
               assess: ({ text, ...metadata }) => assessKnowledgeResult({ currentBody, updatedBody: text, ...metadata }),
             });
             if (verdict.reason === "empty") {
