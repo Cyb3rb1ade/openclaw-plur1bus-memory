@@ -18,6 +18,7 @@ import { resetProcessSingleton } from "../lib/process-singleton.js";
 const MERGED = "The nightly export starts at midnight UTC.";
 const NOW = Date.now();
 const parseId = text => text.match(/^([a-f0-9]{24}) ·/m)?.[1];
+const audit = ctx => JSON.parse(readFileSync(join(ctx.baseDbPath, ".adaptive-learning", "destructive-ops.jsonl"), "utf8"));
 const accept = text => text.match(/merges accept ([a-f0-9-]{36})/)?.[1];
 
 async function fixture(t, { scope = "agent-private", same = false, disjoint = false, daily = false,
@@ -114,6 +115,13 @@ it("daily private proposals become reviewable, then a confirmed merge creates on
   const active = await db.table.query().where("status = 'active'").toArray();
   assert.equal(active.length, 1);
   assert.equal(active[0].text, MERGED);
+  const event = audit(ctx);
+  assert.equal(event.event, "compaction.review");
+  assert.equal(event.actorPrincipal, memoryCtx.userPrincipal);
+  assert.deepEqual(event.sourceIds, [a.id, b.id]);
+  assert.equal(event.mergedId, active[0].id);
+  assert.equal(event.result, "applied");
+  assert.doesNotMatch(JSON.stringify(event), /nightly/);
   assert.equal(Number(active[0].validFrom), 10);
   assert.equal(Number(active[0].validUntil), 30);
   assert.deepEqual(Array.from(active[0].vector), [0, 1]);
@@ -143,7 +151,7 @@ it("explicit rejection takes the proposal out of circulation even when an approv
 });
 
 it("shared workspace proposals remain agent-scoped, a confirmed duplicate aliases and archives only the older card", async t => {
-  const { command, a, b, db, reads } = await fixture(t, { scope: "workspace", same: true });
+  const { command, a, b, db, reads, ctx } = await fixture(t, { scope: "workspace", same: true });
   const id = parseId(await command());
   assert.ok(id);
   assert.match(await command("list", { agentId: "agent-b" }), /No pending/);
@@ -159,6 +167,9 @@ it("shared workspace proposals remain agent-scoped, a confirmed duplicate aliase
   assert.match(await command("accept " + accept(preview)), /^Accepted/);
   assert.equal((await db.getById(a.id)).status, "active");
   assert.equal((await db.getById(b.id)).status, "archived");
+  assert.equal(audit(ctx).action, "delete");
+  assert.equal(audit(ctx).scope, "workspace");
+  assert.deepEqual(audit(ctx).sourceIds, [b.id, a.id]);
   assert.equal(await db.table.countRows(), 2);
 });
 

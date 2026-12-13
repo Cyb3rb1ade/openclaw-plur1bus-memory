@@ -14,7 +14,7 @@ import { isSuppressedType } from "../../lib/critical-review.js";
 import { acquireJobLock, releaseJobLock } from "../../lib/job-lock.js";
 import { ensurePrivateDir } from "../../lib/private-fs.js";
 import { getProcessSingleton } from "../../lib/process-singleton.js";
-import { resolveInside } from "../../lib/sql-safety.js";
+import { appendDestructiveOpLog, resolveInside } from "../../lib/sql-safety.js";
 import { createConfirmation } from "../../lib/security.js";
 import { completePendingConfirmation, rememberPendingConfirmation, resolveConfirmationIdentity } from "./command-helpers.js";
 import { quoteReviewText } from "../tools/model-review.js";
@@ -192,15 +192,27 @@ export async function runMergeReview(ctx, memoryCtx, args, lang = "en") {
         db.writeGate?.("compaction-review");
         claim(item, memoryCtx.userPrincipal, "applying");
         let result;
+        let audited = true;
         try {
           result = await applyReviewedCompaction(db, action, { ...opts, fingerprint: current.fingerprint });
         } finally {
           // Even a partially applied merge may already have archived a source.
+          if (action.type === "merge" || action.type === "delete") {
+            audited = appendDestructiveOpLog(ctx.baseDbPath, {
+              event: "compaction.review", timestamp: new Date().toISOString(),
+              actorPrincipal: memoryCtx.userPrincipal, agentId: memoryCtx.agentId, scope: partition.scope,
+              proposalId: id, action: action.type, sourceIds: [action.id, action.targetId],
+              mergedId: result?.mergedId, result: result?.ok ? "applied" : "failed",
+            });
+          }
           ctx.runtimeScheduler?.invalidateRecallCache?.();
         }
         appendFileSync(receipt, JSON.stringify({
           status: result.ok ? "accepted" : "failed", at: Date.now(), error: result.error,
         }) + "\n", { flush: true });
+        if (!audited) return { text: de
+          ? "Ergebnis konnte nicht protokolliert werden. Bitte den Status prüfen."
+          : "Outcome audit unavailable. Check the proposal status." };
         if (!result.ok) return { text: de ? "Zusammenführung fehlgeschlagen. Bitte den Status prüfen." : "Could not apply proposal. Check its status." };
         if (action.type === "merge") return { text: de
           ? "Angenommen. Die neue Erinnerung ist gespeichert und beide Originale sind archiviert."
