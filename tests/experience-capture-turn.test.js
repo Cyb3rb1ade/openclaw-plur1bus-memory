@@ -34,6 +34,8 @@ const messages = [msg(TURNS[0]), msg(TURNS[1], "assistant"), msg(OVERSIZE), msg(
 
 async function captureUnder(raw, extraCfg = {}, hooks = {}) {
   const neoRoot = makeTempDir("xp-capture-neo-");
+  const store = createNeoStore(neoRoot, "main", { hookAgentId: "main" });
+  store.readHooks(0); // Exercise post-processing with an established, empty history.
   const baseDbPath = makeTempDir("xp-capture-db-");
   const counts = { llm: 0, summarize: 0, jev: 0, neo: 0, stored: 0, episodes: 0 };
   const originalFetch = globalThis.fetch;
@@ -76,7 +78,7 @@ async function captureUnder(raw, extraCfg = {}, hooks = {}) {
       textSuggestsGroupOrigin: () => false,
       waitForTimeoutSettlement: async () => ({ status: "fulfilled" }),
       rememberNeoWorkspace: () => "main",
-      getNeoStore: () => createNeoStore(neoRoot, "main"),
+      getNeoStore: () => store,
       neoWorkerRuntime: { runNeoAgentEnd: async () => { counts.neo += 1; return null; } },
       snapshotNeoMessages: (list) => list,
       snapshotNeoString: (v) => (typeof v === "string" ? v : ""),

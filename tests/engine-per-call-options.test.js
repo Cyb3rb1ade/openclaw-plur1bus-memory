@@ -68,6 +68,10 @@ test('real parallel captures queue only the deferred turn; scheduler drains its 
     { role: 'assistant', content: 'Understood, the release freeze begins two days earlier.' },
   ] });
   try {
+    // A known empty session makes all four messages new on both routes.
+    for (const agentId of ['agent-deferred', 'agent-inline']) {
+      f.internals.getNeoStore({ agentId, workspaceDir: await f.host.workspaceDir(agentId) }).readHooks(0);
+    }
     const [deferred, inline] = await Promise.all([f.engine.capture(record('agent-deferred'), { deferPostTurnLlm: true }).done, f.engine.capture(record('agent-inline'), { deferPostTurnLlm: false }).done]);
     assert.ok(deferred.stored >= 1, JSON.stringify(deferred)); assert.ok(inline.stored >= 1, JSON.stringify(inline));
     assert.equal(countPostTurnWork(f.baseDbPath, 'agent-deferred'), 1); assert.equal(countPostTurnWork(f.baseDbPath, 'agent-inline'), 0);
