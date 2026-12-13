@@ -83,10 +83,10 @@ describe("Neo B8 closure", () => {
     const slash = createNeoStore(stateRoot, "tenant/a");
     const underscore = createNeoStore(stateRoot, "tenant_a");
     assert.notEqual(slash.paths.workspaceDir, underscore.paths.workspaceDir);
-    assert.equal(slash.readCandidates(10).length, 0);
+    assert.equal(slash.maintenance.readCandidates(10).length, 0);
     const migration = migrateNeoWorkspaces(stateRoot, { dryRun: false, requireBackup: false, mappings: [{ legacyKey: "tenant_a", workspaceKey: "tenant/a" }] });
     assert.equal(migration.ok, true);
-    assert.equal(slash.readCandidates(10).some((record) => record.id === "legacy"), true);
+    assert.equal(slash.maintenance.readCandidates(10).some((record) => record.id === "legacy"), true);
     const ambiguous = migrateNeoWorkspaces(stateRoot, { mappings: [{ legacyKey: "tenant_a", workspaceKey: "tenant/a" }, { legacyKey: "tenant_a", workspaceKey: "tenant:a" }] });
     assert.equal(ambiguous.ok, false);
   });
@@ -124,7 +124,7 @@ describe("Neo B8 closure", () => {
     });
     assert.equal(migration.ok, true);
     assert.equal(migration.mappings.length, 1);
-    assert.deepStrictEqual(canonical.readCandidates(10).map((record) => record.id), ["same-name-legacy"]);
+    assert.deepStrictEqual(canonical.maintenance.readCandidates(10).map((record) => record.id), ["same-name-legacy"]);
   });
 
   it("merges nested JSON state without overwriting canonical collisions", () => {
@@ -339,10 +339,10 @@ describe("Neo B8 closure", () => {
     store.appendEmbeddingQueue([candidate]);
     const deferred = await store.drainEmbeddingQueue({ impact: "low" });
     assert.equal(deferred.processed, 0);
-    assert.notEqual(store.readCandidates(10).at(-1).embeddingStatus, "fresh");
+    assert.notEqual(store.maintenance.readCandidates(10).at(-1).embeddingStatus, "fresh");
     const drained = await store.drainEmbeddingQueue({ impact: "low", embedder: () => [0, 1], dimensions: 2 });
     assert.equal(drained.processed, 1);
-    const fresh = store.readCandidates(10).at(-1);
+    const fresh = store.maintenance.readCandidates(10).at(-1);
     assert.deepStrictEqual(fresh.embedding, [0, 1]);
     assert.equal(fresh.embeddingStatus, "fresh");
     const recalled = routeNeoRecall([fresh], "cat", { requesterAgentId: "agent-a", requesterWorkspaceKey: "vectors", queryVector: [0, 1], lanes: ["workspace_facts"], minScore: 0.6 });
@@ -356,7 +356,7 @@ describe("Neo B8 closure", () => {
     store.appendEmbeddingQueue([candidate]);
     const drained = await store.drainEmbeddingQueue({ impact: "low", dimensions: 2, embedder: async () => [1, 0] });
     assert.equal(drained.processed, 1);
-    const stored = store.readCandidates(10).at(-1);
+    const stored = store.maintenance.readCandidates(10).at(-1);
     assert.deepStrictEqual(stored.embedding, [1, 0]);
     assert.equal(routeNeoRecall([stored], "dog", { requesterAgentId: "agent-a", requesterWorkspaceKey: "runtime-vectors", queryVector: [1, 0], lanes: ["workspace_facts"], minScore: 0.6 }).workspace_facts[0].item.id, "runtime-vector");
   });

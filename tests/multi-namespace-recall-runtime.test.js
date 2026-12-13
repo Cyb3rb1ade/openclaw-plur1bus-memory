@@ -438,7 +438,12 @@ describe("multi-namespace registered recall", namespaceRoutingOptions, () => {
       };
       return true;
     };
+    const owner = { schemaVersion: 1, scope: "agent-private", agentId: AGENT_ID, workspaceIdentity: "", ownerUserId: "" };
     createNeoStore(join(baseDbPath, "_neo"), "namespace-workspace").appendGraphEdges([{
+      sourceOwnership: owner,
+      targetOwnership: owner,
+      ownership: { source: owner, target: owner },
+      ownershipStatus: "bound",
       source: seedId,
       target: neighborId,
       type: "semantic",

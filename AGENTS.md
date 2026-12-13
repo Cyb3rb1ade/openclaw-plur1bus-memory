@@ -116,7 +116,7 @@ These features sit **after** normal recall and only append results. They must ne
 
 ### Semantic Lens
 
-- Loads precomputed `.plur1bus/semantic-lens-index.json` from the workspace.
+- `discover-semantic-links` builds the private index under `<baseDbPath>/_semantic-lens/` for the current agent and workspace. Lens and CRR use `semanticLensStorage`. The old workspace index is a read-only fallback until the first build.
 - Adds community/bridge/faded memories after normal recall; dedupes against base recall IDs.
 - Default `enabled: true`; caps `maxLensMemories: 3`, `maxBridgeMemories: 2`, `maxFadedMemories: 1`, `maxCommunities: 2`.
 - Hydrated raw rows must pass the canonical request ACL before Lens projection or selection quotas; index membership grants no access.

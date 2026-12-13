@@ -7,6 +7,8 @@ import { runOverlayAuditCommand } from "../lib/overlay-commands.js";
 import { InterpretationOverlayStore } from "../lib/interpretation-overlay.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
+const access = { memoryCtx: { agentId: "agent-a" }, readableIds: ids => new Set(ids) };
+
 describe("overlay-commands doctor", () => {
   function tmpDir() {
     return makeTempDir("plur1bus-doctor-cmd-");
@@ -18,6 +20,7 @@ describe("overlay-commands doctor", () => {
       const result = await runOverlayAuditCommand({
         subCommand: "doctor",
         workspaceDir: dir,
+        access,
         doctorCfg: { enabled: true, maxAgeDays: 90 },
       });
       const parsed = JSON.parse(result.text);
@@ -31,13 +34,14 @@ describe("overlay-commands doctor", () => {
   it("doctor memory <id> works with a non-UUID memory id", async () => {
     const dir = tmpDir();
     try {
-      const store = new InterpretationOverlayStore(dir);
+      const store = new InterpretationOverlayStore(dir, access);
       await store.append({ targetMemoryId: "custom-mem-123", shiftType: "meaning", shiftDescription: "Custom memory.", triggerContext: "a" });
       const result = await runOverlayAuditCommand({
         subCommand: "doctor",
         id: "memory",
         extraArgs: ["custom-mem-123"],
         workspaceDir: dir,
+        access,
         doctorCfg: { enabled: true, maxAgeDays: 90 },
       });
       const parsed = JSON.parse(result.text);
@@ -52,13 +56,14 @@ describe("overlay-commands doctor", () => {
   it("doctor memory <id> diagnoses a memory", async () => {
     const dir = tmpDir();
     try {
-      const store = new InterpretationOverlayStore(dir);
+      const store = new InterpretationOverlayStore(dir, access);
       await store.append({ targetMemoryId: "m1", shiftType: "meaning", shiftDescription: "Postgres.", triggerContext: "a" });
       const result = await runOverlayAuditCommand({
         subCommand: "doctor",
         id: "memory",
         extraArgs: ["m1"],
         workspaceDir: dir,
+        access,
         doctorCfg: { enabled: true, maxAgeDays: 90 },
       });
       const parsed = JSON.parse(result.text);
@@ -73,7 +78,7 @@ describe("overlay-commands doctor", () => {
   it("doctor overlay <id> diagnoses an overlay", async () => {
     const dir = tmpDir();
     try {
-      const store = new InterpretationOverlayStore(dir);
+      const store = new InterpretationOverlayStore(dir, access);
       await store.append({ targetMemoryId: "m1", shiftType: "meaning", shiftDescription: "Postgres.", triggerContext: "a" });
       const all = await store.loadAllOverlays(["m1"]);
       const id = all[0].id;
@@ -82,6 +87,7 @@ describe("overlay-commands doctor", () => {
         id: "overlay",
         extraArgs: [id],
         workspaceDir: dir,
+        access,
         doctorCfg: { enabled: true, maxAgeDays: 90 },
       });
       const parsed = JSON.parse(result.text);

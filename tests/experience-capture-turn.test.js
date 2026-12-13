@@ -102,7 +102,7 @@ async function captureUnder(raw, extraCfg = {}, hooks = {}) {
     );
     // Nachlaufende Arbeit (Light Dream, Episoden) laeuft ohne Warteschlange fire-and-forget.
     await new Promise((resolve) => setTimeout(resolve, 150));
-    counts.episodes = createNeoStore(neoRoot, "main").readEpisodes(50).length;
+    counts.episodes = createNeoStore(neoRoot, "main").readEpisodes(50, { agentId: "main" }).length;
   } finally {
     globalThis.fetch = originalFetch;
   }

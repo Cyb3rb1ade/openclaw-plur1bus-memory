@@ -70,7 +70,7 @@ describe("drop injected behavior conflicts", () => {
     });
     assert.equal(out.ok, true);
     assert.equal(out.dropped, 1);
-    const newest = Object.fromEntries(store.readBehaviorCards(50).map((row) => [row.id, row]));
+    const newest = Object.fromEntries(store.maintenance.readBehaviorCards(50).map((row) => [row.id, row]));
     assert.equal(newest[injectedId].status, "demoted");
     assert.equal(newest[realId].status, "conflict");
     assert.equal(newest[activeId].status, "active");
@@ -100,7 +100,7 @@ describe("drop injected behavior conflicts", () => {
       expectedHash: preview.hash,
       expectedCount: preview.count,
     });
-    const newest = Object.fromEntries(store.readBehaviorCards(50).map((row) => [row.id, row]));
+    const newest = Object.fromEntries(store.maintenance.readBehaviorCards(50).map((row) => [row.id, row]));
     assert.equal(newest[foreignId].status, "conflict");
     rmSync(dir, { recursive: true, force: true });
   });
@@ -120,7 +120,7 @@ describe("drop injected behavior conflicts", () => {
       expectedHash: "deadbeef",
       expectedCount: preview.count,
     }).reason, "drift");
-    const newest = store.readBehaviorCards(50).find((row) => row.id.startsWith("11111111"));
+    const newest = store.maintenance.readBehaviorCards(50).find((row) => row.id.startsWith("11111111"));
     assert.equal(newest.status, "conflict");
     rmSync(dir, { recursive: true, force: true });
   });
@@ -149,7 +149,7 @@ describe("drop injected behavior conflicts", () => {
       expectedCount: preview.count,
     });
     assert.equal(afterInsert.reason, "drift");
-    const newest = Object.fromEntries(store.readBehaviorCards(50).map((row) => [row.id, row]));
+    const newest = Object.fromEntries(store.maintenance.readBehaviorCards(50).map((row) => [row.id, row]));
     assert.equal(newest[id].status, "conflict");
     rmSync(dir, { recursive: true, force: true });
   });
@@ -192,7 +192,7 @@ describe("drop injected behavior conflicts", () => {
       nonce: pending.nonce,
     });
     assert.ok(replay.error);
-    assert.equal(store.readBehaviorCards(50).find((row) => row.id.startsWith("11111111")).status, "conflict");
+    assert.equal(store.maintenance.readBehaviorCards(50).find((row) => row.id.startsWith("11111111")).status, "conflict");
     rmSync(dir, { recursive: true, force: true });
   });
 });

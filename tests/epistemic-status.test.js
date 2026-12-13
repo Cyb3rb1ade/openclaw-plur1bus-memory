@@ -722,7 +722,8 @@ describe("epistemic-status — lib/jobs/memory-compaction.js (§7a/§7b, real ru
 
     assert.equal(table._archived.has(disputedId), false);
     assert.equal(result.executed, 0);
-    assert.equal(result.proposals, 1);
+    assert.equal(result.note, "too_few_candidates", "disputed evidence must not become a compaction input");
+    assert.equal(result.candidates, 1);
   });
 
   // §7b integration-test note: `executeActions`'s "merge" case (the code

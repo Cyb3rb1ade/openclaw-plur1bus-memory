@@ -80,7 +80,7 @@ describe("job result logs (U-1/U-2)", () => {
     const MARK = "zzfeedbackqueryzz";
     const dir = makeTempDir("l3-fb-");
     try {
-      recordFeedback(dir, `wie geht ${MARK}`, "mem-1", "negative", { semantic: 0.1 });
+      recordFeedback(dir, `wie geht ${MARK}`, "mem-1", "negative", { semantic: 0.1 }, { agentId: "a" });
       const { calls, logger } = captureLogger();
       const host = createStubHost();
       host.logger = logger;
@@ -101,14 +101,13 @@ describe("job result logs (U-1/U-2)", () => {
     const host = createStubHost();
     host.logger = logger;
     const memoryDbAdapter = {
-      findUnconfirmedCritical: async () => [{ id: "c-1" }],
-      markCriticalRejected: async () => { throw new Error(`update failed where text = '${MARK}'`); },
+      findUnconfirmedCritical: async () => { throw new Error(`query failed where text = '${MARK}'`); },
     };
     const out = await makeRunner(host, { memoryDbAdapter })("auto-accept-stale", { commandCtx: { agentId: "a" } });
     assert.ok(String(out).includes(MARK), "the job return value keeps the error detail");
     const all = dump(calls);
     assert.match(all, /internal auto-accept-stale\[a\]: .*"errors":1/);
-    assert.match(all, /markCriticalRejected failed for c-1: Error textLen=\d+ sha=[0-9a-f]{12}/);
+    assert.match(all, /findUnconfirmedCritical failed: Error textLen=\d+ sha=[0-9a-f]{12}/);
     assert.ok(!all.includes(MARK), `error text leaked:\n${all}`);
   });
 

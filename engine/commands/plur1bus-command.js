@@ -16,6 +16,7 @@ import { t } from "../../lib/i18n.js";
 import { applyConflictViaSafeUpdate, findResolvableConflict, resolutionApplyId, resolutionApplyText } from "../../lib/jobs/apply-conflict-resolution.js";
 import { getPendingProposals, readProposals } from "../../lib/jobs/skill-miner/proposal-writer.js";
 import { createInternalJobBodies } from "../jobs/internal-job-bodies.js";
+import { runMergeReview } from "./merge-review.js";
 import { INTERNAL_JOB_NAMES } from "../jobs/job-specs.js";
 import { withLlmCallContext } from "../../lib/llm-result-cache.js";
 import { isLlmRouteAvailable } from "../../lib/llm-router.js";
@@ -23,6 +24,10 @@ import { buildNeoDoctorReport, migrateNeoWorkspaces, transitionRecordStatus } fr
 import { isObsidianCommandDestructive, resolveCommandVaultPath } from "../../lib/obsidian-control-room.js";
 import { describeOwnedVaultConfirmation, isOwnedVaultConfirmed } from "../../lib/obsidian-vault-authority.js";
 import { runOverlayAuditCommand } from "../../lib/overlay-commands.js";
+import { checkAccess } from "../../lib/acl-middleware.js";
+import { buildContextPolicy, contextAllows } from "../../lib/recall-context.js";
+import { isRecallEntryLive, projectRecallEntry } from "../../lib/recall-pipeline.js";
+import { withAccessReadDbs } from "../../lib/shared-memory.js";
 import { cancelReminder, findReminderRows, isActiveReminder, listReminders } from "../../lib/reminder-store.js";
 import { isReminderVisible, reminderVisibility } from "../../lib/reminder-visibility.js";
 import { createConfirmation } from "../../lib/security.js";
@@ -429,7 +434,7 @@ export function createPlur1busCommandRunner(ctx) {
     if ((actionKey === "persona" && !["", "regenerate", "accept"].includes(subKey))
       || (actionKey === "behavior" && !["show", "candidates", "explain", "promote", "demote", "prune"].includes(subKey))
       || ((actionKey === "reminder" || actionKey === "reminders") && !["", "list", "show", "help", "cancel", "delete"].includes(subKey))
-      || (actionKey === "curation" && !["", "conflicts", "stale", "promoted", "resolve", "apply-conflict", "drop-injected", "confirm"].includes(subKey))) {
+      || (actionKey === "curation" && !["", "conflicts", "stale", "promoted", "resolve", "apply-conflict", "drop-injected", "confirm", "merges"].includes(subKey))) {
       return plur1busHelp("quick", resolveDenialLocale(commandCtx));
     }
     // Behaviour-changing actions (forget, correct, enable, persona accept, skill
@@ -516,6 +521,19 @@ export function createPlur1busCommandRunner(ctx) {
     } else if (isSensitiveChatRead(actionKey, subKey)) {
       const denied = await checkAuth(memoryCtx, { chatKind: memoryCtx.chatKind }, commandCtx);
       if (denied) return denied;
+    }
+    if (actionKey === "review-op" || (actionKey === "curation" && subKey === "merges")) {
+      // Only the host's private channel command can redeem an approval.
+      // Neither a replay through Engine.runCommand nor a scheduled command
+      // carries the host-resolved conversation proof.
+      if (opts.memoryCtx || commandCtx.channel === "cron" || commandCtx.background || Array.isArray(commandCtx.gatewayClientScopes)
+          || commandCtx.isAuthorizedSender !== true || (commandCtx.origin && commandCtx.origin !== "user")
+          || ["system", "cron", "subagent", "heartbeat", "background"].includes(commandCtx.source)
+          || (commandCtx.inputProvenance && commandCtx.inputProvenance.kind !== "external_user")) {
+        return { text: t("plur1bus.security.origin_not_user", resolveDenialLocale(commandCtx)) };
+      }
+      if (actionKey === "review-op") return ctx.modelReview.run(memoryCtx, tokens.slice(1), resolveCommandLocale(commandCtx).lang);
+      return runMergeReview(ctx, memoryCtx, tokens.slice(2), resolveCommandLocale(commandCtx).lang);
     }
     // Denselben Neo-Store wie die Hooks: nur der vom Host aufgeloeste
     // Workspace-Pfad geht hinein, kein Schluessel. workspaceKeyFromContext
@@ -1287,7 +1305,7 @@ export function createPlur1busCommandRunner(ctx) {
       return { text: t("reminder.unknown", { lang, tone, vars: { sub: subKey } }) };
     }
     if (action === "status") {
-      const statusReport = summarizeNeoStore(commandStore);
+      const statusReport = summarizeNeoStore(commandStore, neoRequester(commandCtx, {}));
       const statusCronsHint = getFeatureCronsSetupHint(baseDbPath);
       if (statusCronsHint) statusReport.featureCronsHint = statusCronsHint;
       {
@@ -1329,6 +1347,7 @@ export function createPlur1busCommandRunner(ctx) {
         const record = findNeoRecord(commandStore, id, neoRequester(commandCtx, {}));
         const result = resolveCurationRecord(commandStore, record, keepOrDrop, { authorized: true });
         if (result.ok) {
+          runtimeScheduler?.invalidateRecallCache?.();
           appendDestructiveOpLog(commandCtx?.workspaceDir, {
             event: "curation.resolve",
             source: "plur1bus_curation",
@@ -1400,6 +1419,7 @@ export function createPlur1busCommandRunner(ctx) {
             expectedCount: dropped.pending?.payload?.count,
           });
           if (result.ok) {
+            runtimeScheduler?.invalidateRecallCache?.();
             appendDestructiveOpLog(commandCtx?.workspaceDir, {
               event: "curation.drop_injected",
               source: "plur1bus_curation",
@@ -1434,7 +1454,7 @@ export function createPlur1busCommandRunner(ctx) {
           return applyConflictViaSafeUpdate(
             rawDb,
             { existingMemoryId: applyId, mergedText: text, reason: entry.reason },
-            { confirm: true, vector, neoStore: commandStore, logger: host.logger, agentId: memoryCtx.agentId },
+            { confirm: true, vector, neoStore: commandStore, logger: host.logger, agentId: memoryCtx.agentId, requestContext: memoryCtx },
           );
         });
         if (result.ok) {
@@ -1467,13 +1487,39 @@ export function createPlur1busCommandRunner(ctx) {
         }
         const extraArgs = ["supersede-overlay", "doctor"].includes(subKey) ? tokens.slice(3) : [];
         const doctorCfg = cfg?.continuityEngine?.doctor ?? { enabled: false };
-        const auditAgentId = commandCtx?.agentId || "default";
+        const auditAgentId = memoryCtx.agentId;
+        const policy = buildContextPolicy({
+          contextWeightingCfg: ctx.contextWeightingCfg, sensitivityStore: ctx.sensitivityStore,
+          sessionKey: memoryCtx.sessionKey || commandCtx.sessionKey, memoryCtx, agentId: auditAgentId,
+          owners: cfg?.recall?.contextWeighting?.owners, hostConfig: host.config?.(),
+        });
+        const readableIds = async (ids) => {
+          const safeIds = selectSafeUuids(ids, ids.length);
+          if (!safeIds.length) return new Set();
+          // Batch-check targets and trigger cards before lineage, deduplication,
+          // operator writes, or any contradiction prompt can consume an overlay.
+          return withAccessReadDbs(pool, sharedMemoryPool, auditAgentId, memoryCtx, async sources => {
+            const allowed = new Set();
+            for (const { db } of sources) {
+              const rows = await db.getByIds(safeIds);
+              for (const [id, row] of rows) {
+                if (row?.id !== id || !checkAccess(memoryCtx, row).allowed) continue;
+                const entry = projectRecallEntry(row);
+                if (!isRecallEntryLive(entry)) continue;
+                if (policy && !contextAllows(entry, { ...policy, enqueueClassification: null })) continue;
+                allowed.add(id);
+              }
+            }
+            return allowed;
+          }, { readOnly: true });
+        };
         const sessionRuntime = commandCtx?.runtimeContext?.llm;
         const result = await runOverlayAuditCommand({
           subCommand: subKey,
           id,
           extraArgs,
-          workspaceDir: commandCtx?.workspaceDir,
+          workspaceDir: memoryCtx.workspaceDir,
+          access: { memoryCtx, readableIds },
           callLlm,
           overlayAuditLlmCfg: xpFor(auditAgentId, "merging", mergingEnabled) ? withLlmCallContext(
             overlayAuditLlmCfg,
@@ -1484,10 +1530,10 @@ export function createPlur1busCommandRunner(ctx) {
           doctorCfg,
         });
         if ((subKey === "disable-overlay" || subKey === "supersede-overlay") && result.ok) {
-          appendDestructiveOpLog(commandCtx?.workspaceDir, {
+          appendDestructiveOpLog(memoryCtx.workspaceDir, {
             event: subKey === "disable-overlay" ? "overlay.disabled" : "overlay.superseded",
             source: "plur1bus_memory",
-            agentId: commandCtx.agentId || "command",
+            agentId: auditAgentId,
             overlayId: id,
             timestamp: new Date().toISOString(),
           });
@@ -1512,6 +1558,7 @@ export function createPlur1busCommandRunner(ctx) {
         const next = sub === "tombstone" ? "tombstoned" : `${sub}d`;
         const updated = transitionRecordStatus(record, next);
         commandStore.appendCandidates([updated]);
+        runtimeScheduler?.invalidateRecallCache?.();
         commandStore.appendEmbeddingQueue([updated]);
         return formatJsonCommandResult(updated);
       }
@@ -1540,6 +1587,7 @@ export function createPlur1busCommandRunner(ctx) {
         if (!card) return { text: `No BehaviorCard found for ${id}` };
         const updated = transitionRecordStatus(card, `${sub}d`);
         commandStore.appendBehaviorCards([updated]);
+        runtimeScheduler?.invalidateRecallCache?.();
         commandStore.appendEmbeddingQueue([updated]);
         return formatJsonCommandResult(updated);
       }

@@ -588,7 +588,7 @@ export function createTurnCapture(ctx) {
       if (neoOn) {
         try {
           const neoWorkspaceKey = rememberNeoWorkspace(hookCtx, event);
-          const neoStore = createNeoStore(neoRoot, neoWorkspaceKey);
+          const neoStore = createNeoStore(neoRoot, neoWorkspaceKey, { hookAgentId: agentId });
           const neoHookMeta = {
             agentId,
             sessionId: event?.sessionId || event?.sessionKey || event?.runId ||
@@ -1301,6 +1301,8 @@ export function createTurnCapture(ctx) {
               const reflectionWorkspaceDir = memoryCtx?.workspaceDir || snapshotNeoString(hookCtx?.workspaceDir) || snapshotNeoString(event?.workspaceDir);
               const reflectResult = await runReflectionJob({
                 store: neoStore,
+                agentId,
+                capturedSessionId: memoryCtx?.sessionId || memoryCtx?.sessionKey,
                 workspaceDir: reflectionWorkspaceDir,
                 logger: host.logger,
                 llmReport: metaCognitionLlmReport,
@@ -1609,7 +1611,7 @@ export function createTurnCapture(ctx) {
             if (edgeIndex) {
               edgeExists = (edge) => edgeIndex.has(edge.source, edge.target, edge.type);
             } else {
-              const { adjacency: existingAdj } = readBoundGraph(neoStore.readGraphEdges(10_000));
+              const { adjacency: existingAdj } = readBoundGraph(neoStore.readGraphEdges(10_000, memoryCtx));
               edgeExists = (edge) => Boolean(existingAdj.get(edge.source)?.find(e => e.target === edge.target && e.type === edge.type));
             }
 
@@ -1644,7 +1646,7 @@ export function createTurnCapture(ctx) {
             ) : [];
 
             // Episode-Anchor-Edges — nur für Episoden im aktuellen Zeitfenster
-            const allEpisodes = neoStore.readEpisodes(100);
+            const allEpisodes = neoStore.readEpisodes(100, memoryCtx);
             const twoHoursAgo = captureTimestamp - 2 * 60 * 60 * 1000;
             const recentEpisodes = allEpisodes.filter(ep => {
               const epStart = new Date(ep.startTime).getTime();
@@ -1672,7 +1674,7 @@ export function createTurnCapture(ctx) {
             // Vault-Ausgabe: Memory Constellation Report
             if (hookCtx?.workspaceDir && Math.random() < 0.1) {
               try {
-                const allEdges = neoStore.readGraphEdges(5_000);
+                const allEdges = neoStore.readGraphEdges(5_000, memoryCtx);
                 const reportPath = writeGraphConstellationReport(allEdges, hookCtx.workspaceDir);
                 if (reportPath) {
                   host.logger.info(`memory-graph: constellation report written to ${reportPath}`);

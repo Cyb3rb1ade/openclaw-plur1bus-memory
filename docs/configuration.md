@@ -16,6 +16,73 @@ Zusammenspiel mit anderen Schlüsseln: Ein Einzelschalter, der ausdrücklich `fa
 
 ---
 
+## Freigaben und Zugriff auf abgeleitete Erinnerungen
+
+**Modellvorschläge.** Mit den Standardeinstellungen erzeugen `memory_forget`
+und interaktive Aufrufe von `knowledge_update` zunächst einen Vorschlag.
+In einem autorisierten Direktchat mit dem ursprünglichen Absender gilt folgender Ablauf.
+
+1. Mit `/plur1bus review-op <id>` den konkreten Vorschlag öffnen. Bei längerem
+   Inhalt zeigt jede Seite den Befehl `/plur1bus review-op <id> <Seite>` zum Weiterblättern.
+2. Auf der letzten Seite mit `/plur1bus review-op confirm <token>` bestätigen oder
+   mit `/plur1bus review-op reject <id>` ablehnen.
+3. Der Vorgang verfällt nach zehn Minuten oder beim Prozessneustart. Bei
+   geänderten Quelldaten einen neuen Vorschlag anfordern.
+
+`security.requireModelDestructiveConfirmation` hat den Standardwert `true`.
+Wer den Schalter ausdrücklich auf `false` setzt, erlaubt die direkte Ausführung
+im bisherigen Berechtigungsrahmen. `security.allowModelDestructiveMemoryOps: false`
+sperrt beide Werkzeuge einschließlich geplanter Wissenspflege. Bei aktivierten
+Werkzeugen darf ein durch den Host bestätigter Cron- oder Heartbeat-Lauf die
+Warteschlange ohne Modellnotiz bearbeiten. Die reguläre Löschung behält
+Archiv und Löschmarkierung bei. Sie garantiert keine physische Entfernung aller Kopien.
+
+**Merge-Vorschläge.** Bei `merging.autoApply: false` bleiben Vorschläge der
+Konsolidierung zur Prüfung offen. Die folgenden Befehle laufen im autorisierten
+Direktchat. Der Zugriff auf die betroffenen Karten wird erneut geprüft.
+
+| Befehl nach `/plur1bus curation merges` | Wirkung |
+| --- | --- |
+| `list [Seite]` | Offene Vorschläge mit Kennung und Geltungsbereich auflisten. |
+| `preview <id>` | Die betroffenen Karten und die vorgesehene Änderung anzeigen. |
+| `more <token>` | Zur nächsten Seite wechseln. |
+| `accept <token>` | Den geprüften Vorschlag mit dem Token der letzten Seite anwenden. |
+| `reject <id>` | Vorschlag schließen und beide Karten unverändert lassen. |
+
+Jede Entscheidung erhält im zugehörigen Neo-Verzeichnis einen Beleg unter
+`merge-reviews/<id>.jsonl`. Bleibt nach einem Abbruch nur der Eintrag
+`applying` zurück, ist der Vorschlag gegen erneute Ausführung gesperrt.
+Vor weiteren Änderungen die Originale, die Ersatzkarte und den Archivstatus prüfen.
+
+**Kritische Erinnerungen.** `/plur1bus critical list` zeigt offene Karten mit
+Kurzreferenzen. `/plur1bus critical show <ref>` zeigt eine Vorschau, soweit
+die Regeln für sensible Inhalte das erlauben. `/plur1bus critical accept <ref>`
+bestätigt die Einstufung. `/plur1bus critical reject <ref>` gibt den Inhalt
+als normale Notiz frei. Bei aufgeteilten Karten gilt die Freigabe nur für die
+gewählten Referenzen. Ausbleibende Antworten lassen die Prüfung offen.
+
+**Recall.** Unbestätigte kritische Karten und Einträge mit `pending_review`,
+`demoted` oder `invalidated` bleiben aus dem automatischen Abruf ausgeschlossen.
+Ein Konflikt (`conflict`) bleibt als Warnung sichtbar. Automatische Folgeschritte
+überspringen strittige Belege. Bei Neo-Konflikten entscheidet eine berechtigte
+Person mit `/plur1bus curation resolve <id> keep` oder `drop`.
+
+**Umstieg.** Der Neo-Store prüft bei Patterns, Träumen, Episoden und Graphkanten
+den Aufrufer. Bei gebundenen Kanten müssen beide Endpunkte lesbar sein. Der
+neue Hook-Zustand startet je Agent mit einer eigenen Datei im Workspace.
+Offene Episoden aus der früheren gemeinsamen Datei werden nicht fortgesetzt.
+Ältere Overlays ohne nachweisbare Agentenzuordnung bleiben gespeichert und
+werden im Chat ausgeblendet.
+
+**Semantic Lens.** Der vorhandene Job `discover-semantic-links` baut ab Stufe
+Accurate auch ohne Obsidian einen lokalen Index aus agentenprivaten Karten.
+Er liegt unter `<baseDbPath>/_semantic-lens/` und ist an Agent und Workspace
+gebunden. Bis zum ersten Aufbau können Lens und CRR auf den alten
+Workspace-Index zurückgreifen. Beim Abruf prüfen sie die Karten erneut.
+Mit `semanticLens.enabled: false` lässt sich diese Funktion abschalten.
+
+---
+
 ## Gruppen-Sicherheit (7.21.14)
 
 In einer Gruppe kann jeder Teilnehmer eine Nachricht schreiben, die als Erinnerung gespeichert und später in den Prompt gelegt wird. Die Gruppen-Sicherheit sagt dem Modell, von wem eine solche Erinnerung stammt.
@@ -1279,7 +1346,7 @@ Konfidenz, Nutzen und der Anleitung, der der Agent folgen würde. Mit
 
 Der Miner läuft **jede Nacht um 05:00** (je Agent +15 min), also nach dem
 Speicher-Management: Konsolidierung 04:00–04:30, Persona-Evolution
-04:15–04:25, GC 04:45, auto-accept-stale (Verfall unbestätigter Criticals) 04:50–04:54. Er bewertet damit genau
+04:15–04:25, GC 04:45, auto-accept-stale (Zählung offener Criticals) 04:50–04:54. Er bewertet damit genau
 die Erinnerungen, die diese Jobs zuvor angefasst haben.
 
 Bis 7.12.49 lief er wöchentlich. Weil jeder Lauf bei `maxPerRun` gedeckelt ist
@@ -1635,10 +1702,11 @@ Sitzungen `agent:<agent>:discord:channel:<id>` für jeden Raum aus
 `channels.discord.voice.allowedChannels`; das Modell der Sitzung wird nie
 gepatcht, Light wechselt es pro Lauf über `before_model_resolve`.
 
-Unbestätigte Karten verfallen seit 7.16.10 nach 24 Stunden zur normalen
-Erinnerung (Job `auto-accept-stale`, Name aus Kompatibilitätsgründen
-beibehalten). Vorher wurden sie automatisch als Critical akzeptiert, sodass
-eine Fehlklassifikation ohne Antwort dauerhaft hervorgehoben blieb.
+Unbestätigte kritische Karten bleiben bis zur menschlichen Entscheidung
+offen. Der Job `auto-accept-stale` zählt nach 24 Stunden die ausstehenden
+Karten. Er verändert weder die Einstufung noch die Bestätigung.
+`/plur1bus critical accept <id>` bestätigt die Einstufung. Mit
+`/plur1bus critical reject <id>` bleibt der Inhalt als normale Notiz erhalten.
 
 `schicht15`, `skillMiner`, `criticalPush` und `emotion.t3` übernehmen insbesondere weder
 `merging.model` noch dessen Endpoint, Credential oder Header.
@@ -1986,8 +2054,9 @@ Hintergrundfreigaben mit einem festen Grundcode auf Debug-Ebene und nach
 erfolgreicher Übernahme die Anzahl der übernommenen Einträge auf Info-Ebene.
 Wenn nach den Filtern nichts aussteht, endet ein Hintergrundlauf auch mit
 Notiz ohne Modellaufruf und protokolliert `reason=no_pending` auf Info-Ebene.
-Im nachgewiesenen Besitzer-Direktchat genügt eine Notiz weiterhin für die
-Kuratierung.
+Im nachgewiesenen Besitzer-Direktchat genügt eine Notiz für einen
+Kuratierungsvorschlag. Die Übernahme erfordert standardmäßig die oben
+beschriebene Freigabe.
 
 Für die Übernahme kommen aktive, nicht abgelaufene agentenprivate und
 workspace-gebundene Zeilen infrage, die der Aufrufer lesen darf. Nutzergebundene

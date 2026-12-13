@@ -262,7 +262,7 @@ test('autoAcceptStale: skipt graceful wenn db.findUnconfirmedCritical fehlt', as
   assert.match(result.note, /findUnconfirmedCritical missing/);
 });
 
-test('autoAcceptStale: markiert pending cards als confirmed', async () => {
+test('autoAcceptStale: zählt ausstehende Karten ohne sie zu bestätigen', async () => {
   const marked = [];
   const fakeDb = {
     findUnconfirmedCritical: async () => [
@@ -274,15 +274,15 @@ test('autoAcceptStale: markiert pending cards als confirmed', async () => {
     },
   };
   const result = await autoAcceptStale(fakeDb, 'agent-x', { hours: 24 });
-  assert.strictEqual(result.autoAccepted, 2);
+  assert.strictEqual(result.autoAccepted, 0);
+  assert.strictEqual(result.pending, 2);
   assert.strictEqual(result.scanned, 2);
-  assert.deepStrictEqual(marked.sort(), ['c1', 'c2']);
+  assert.deepStrictEqual(marked, []);
 });
 
-test('autoAcceptStale: zählt errors wenn markConfirmed wirft', async () => {
+test('autoAcceptStale: meldet einen Fehler beim Lesen der offenen Prüfungen', async () => {
   const fakeDb = {
-    findUnconfirmedCritical: async () => [{ id: 'c1', type: 'person' }],
-    markConfirmed: async () => { throw new Error('mark boom'); },
+    findUnconfirmedCritical: async () => { throw new Error('scan failed'); },
   };
   const result = await autoAcceptStale(fakeDb, 'agent-x', { hours: 24 });
   assert.strictEqual(result.autoAccepted, 0);

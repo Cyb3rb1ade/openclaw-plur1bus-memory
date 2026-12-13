@@ -24,6 +24,7 @@ function makeMockApi(baseDbPath) {
   const noop = () => {};
   return {
     pluginConfig: {
+      security: { requireModelDestructiveConfirmation: false }, // exercise direct-mode tombstones
       baseDbPath,
       embedding: { provider: "local-transformers", local: { dimensions: VECTOR_DIM } },
       autoCapture: false,
@@ -49,8 +50,10 @@ describe("tombstone end-to-end (real plugin store → forget → re-store)", () 
   let baseDbPath;
   let originalEmbedQuery;
 
+  const previousHome = process.env.OPENCLAW_HOME;
   before(() => {
     testRoot = makeTempDir("plur1bus-tombstone-e2e-");
+    process.env.OPENCLAW_HOME = testRoot;
     baseDbPath = join(testRoot, "db");
     mkdirSync(baseDbPath);
     originalEmbedQuery = LocalTransformersEmbeddingProvider.prototype.embedQuery;
@@ -61,6 +64,8 @@ describe("tombstone end-to-end (real plugin store → forget → re-store)", () 
   });
 
   after(() => {
+    if (previousHome === undefined) delete process.env.OPENCLAW_HOME;
+    else process.env.OPENCLAW_HOME = previousHome;
     LocalTransformersEmbeddingProvider.prototype.embedQuery = originalEmbedQuery;
     rmSync(testRoot, { recursive: true, force: true });
   });

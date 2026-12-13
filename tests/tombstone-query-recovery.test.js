@@ -29,6 +29,7 @@ function makeMockApi(baseDbPath) {
   const noop = () => {};
   return {
     pluginConfig: {
+      security: { requireModelDestructiveConfirmation: false }, // exercise direct-mode tombstones
       baseDbPath,
       embedding: { provider: "local-transformers", local: { dimensions: VECTOR_DIM } },
       forgetThreshold: 0.9,
@@ -56,8 +57,10 @@ describe("query audit recovery respektiert forgetThreshold ohne Klartext", () =>
   let originalEmbedQuery;
   let originalEmbedPassage;
 
+  const previousHome = process.env.OPENCLAW_HOME;
   before(() => {
     testRoot = makeTempDir("plur1bus-query-recovery-");
+    process.env.OPENCLAW_HOME = testRoot;
     baseDbPath = join(testRoot, "db");
     mkdirSync(baseDbPath);
     originalEmbedQuery = LocalTransformersEmbeddingProvider.prototype.embedQuery;
@@ -73,6 +76,8 @@ describe("query audit recovery respektiert forgetThreshold ohne Klartext", () =>
   });
 
   after(() => {
+    if (previousHome === undefined) delete process.env.OPENCLAW_HOME;
+    else process.env.OPENCLAW_HOME = previousHome;
     LocalTransformersEmbeddingProvider.prototype.embedQuery = originalEmbedQuery;
     LocalTransformersEmbeddingProvider.prototype.embedPassage = originalEmbedPassage;
     rmSync(testRoot, { recursive: true, force: true });

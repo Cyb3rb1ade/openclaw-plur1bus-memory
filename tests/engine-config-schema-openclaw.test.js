@@ -181,6 +181,14 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     // release line healthWatch (7.18.0) and runtime.detachPostTurnWork
     // (7.18.3). Anything else must still match.
     const afterSchema = structuredClone(after.configSchema);
+    // Human review is on by default. Disabling the pre-existing gate
+    // still prevents the model from creating a proposal at all.
+    const security = afterSchema.properties.security.properties;
+    assert.equal(security.requireModelDestructiveConfirmation.type, "boolean");
+    assert.equal(security.requireModelDestructiveConfirmation.default, true);
+    delete security.requireModelDestructiveConfirmation;
+    assert.match(security.allowModelDestructiveMemoryOps.description, /False disables both tools/);
+    security.allowModelDestructiveMemoryOps.description = before.configSchema.properties.security.properties.allowModelDestructiveMemoryOps.description;
     // 7.26.0 adds exactly the experience block and lets emotion.jev.agents name any agent.
     delete afterSchema.properties.experience;
     // 7.26.2 adds exactly the decisionModel block.

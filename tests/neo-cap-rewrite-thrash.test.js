@@ -148,7 +148,8 @@ describe("appendJsonl Cap — kein Vollrewrite bei jedem Append", () => {
       // NEO_MAX_RECORDS + Slack (10 %). Entscheidend ist, dass sie BESCHRÄNKT
       // bleibt — nicht, dass sie exakt auf dem Cap steht.
       const slack = Math.max(25, Math.ceil(MAX_RECORDS * 0.1));
-      const count = store.readTurns(MAX_RECORDS * 4).length;
+      const count = store.maintenance.readTurns(MAX_RECORDS * 4).length;
+      assert.ok(count > 0);
       assert.ok(
         count <= MAX_RECORDS + slack,
         `Der Cap muss weiterhin greifen (sind ${count} Records, erlaubt ${MAX_RECORDS + slack})`,

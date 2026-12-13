@@ -10,7 +10,81 @@ import { discoverSemanticLinks } from "../../lib/obsidian/semantic-link-discover
 import { writeMemoryNotesAsync } from "../../lib/obsidian/memory-note-writer.js";
 import { mutationAllowed } from "../../lib/obsidian-mutation-policy.js";
 import { loadLinkIndexAsync } from "../../lib/obsidian/link-index.js";
-import { buildSemanticLensIndexAsync, saveSemanticLensIndexAsync } from "../../lib/semantic-lens-writer.js";
+import { buildSemanticLensIndexAsync, loadLensNeighbours, saveAgentLens, saveSemanticLensIndexAsync } from "../../lib/semantic-lens-writer.js";
+import { createHash } from "node:crypto";
+import { setImmediate as yieldToEventLoop } from "node:timers/promises";
+import { checkAccess } from "../../lib/acl-middleware.js";
+import { canUseForAutomation } from "../../lib/critical-review.js";
+import { embeddingSpaceStamp } from "../../lib/embedding-space.js";
+
+// Cron has an agent identity, never a user's authority. The engine hydrates
+// Lens results from this same private table; do not mix in shared namespaces.
+function indexable(row, requestContext, now) {
+  return row?.id && (row.scope || "agent-private") === "agent-private"
+    && !row.ownerUserId
+    && (!(row.workspaceId || row.workspaceKey) || checkAccess(requestContext, { ...row, scope: "workspace" }).allowed)
+    && (!row.memoryKind || row.memoryKind === "memory")
+    && (!row.status || row.status === "active")
+    && !(row.expiresAt > 0 && row.expiresAt <= now)
+    && canUseForAutomation(row) && checkAccess(requestContext, row).allowed;
+}
+
+/**
+ * Build the private Lens from the vectors already in LanceDB. Scan active IDs on
+ * every run to retire removals even when the search budget is exhausted. Cache
+ * neighbour IDs by vector digest so subsequent runs progress through large DBs.
+ * Do not import a vault link index: it may cover another agent or embedding.
+ */
+export async function refreshAgentLens({ db, baseDbPath, requestContext, maxPerRun = 500 }) {
+  const space = embeddingSpaceStamp();
+  const previous = await loadLensNeighbours(baseDbPath, requestContext);
+  const entries = Object.create(null);
+  const records = [];
+  const active = new Set();
+  const changed = new Set();
+  const reused = new Set();
+  const now = Date.now();
+  let processed = 0, errors = 0, deferred = 0;
+  for await (const batch of db.scanActiveBatches({ batchSize: 250, withVectors: true })) {
+    for (const row of batch) {
+      if (!indexable(row, requestContext, now) || !row.vector?.length) continue;
+      const { id, category, importance, createdAt, vector } = row;
+      active.add(id);
+      records.push({ id, category, importance, createdAt, agentId: requestContext.agentId });
+      const hash = createHash("sha256").update(Float32Array.from(vector)).digest("hex");
+      const prior = previous[id];
+      if (prior?.hash === hash && !prior.retry && Array.isArray(prior.similar)) {
+        entries[id] = { hash, similar: prior.similar };
+        reused.add(id);
+        continue;
+      }
+      if (prior && prior.hash !== hash) changed.add(id);
+      if (processed + errors >= maxPerRun) { deferred++; continue; }
+      try {
+        const hits = await db.search(vector, 15, 0.78);
+        const similar = hits.map(hit => hit.entry)
+          .filter(other => indexable(other, requestContext, now) && other.id !== id)
+          .slice(0, 5).map(other => other.id);
+        entries[id] = { hash, similar };
+        processed++;
+      } catch {
+        // A failed search must be retried, never cached as an empty match.
+        errors++;
+      }
+    }
+    await yieldToEventLoop();
+  }
+  for (const [id, links] of Object.entries(entries)) {
+    // Old incoming edges are invalid too if a target vector changed. Refresh
+    // affected sources next time and drop stale edges before publishing.
+    const current = links.similar.filter(other => active.has(other) && !(reused.has(id) && changed.has(other)));
+    if (current.length !== links.similar.length) links.retry = true;
+    links.similar = current;
+  }
+  const index = await buildSemanticLensIndexAsync({ linkIndex: { entries }, records });
+  await saveAgentLens({ baseDbPath, requestContext, entries, index, space });
+  return { written: true, processed, errors, deferred, unchanged: reused.size, ...index.stats };
+}
 
 function semanticDiscoveryStats() {
   return {
@@ -49,7 +123,7 @@ export function selectSemanticDiscoveryWorkspaces(rawConfig = {}, agentId) {
   return discoverObsidianWorkspaces(rawConfig, { workspace: workspaceAgentId });
 }
 
-async function runSemanticDiscoveryBatches({ db, semVaultCfg, pool, logger, defaultAgentId, mutationPolicy }) {
+async function runSemanticDiscoveryBatches({ db, semVaultCfg, pool, logger, defaultAgentId, mutationPolicy, exportLens = true }) {
   const discoveryCfg = semVaultCfg?.graphLinks?.semanticDiscovery || {};
   const batchSize = Math.max(1, Math.min(Number(discoveryCfg.batchSize || 500), 5000));
   let remaining = Math.max(1, Number(discoveryCfg.maxPerRun || 500));
@@ -89,6 +163,9 @@ async function runSemanticDiscoveryBatches({ db, semVaultCfg, pool, logger, defa
     if (result.batchAborted || remaining <= 0) break;
   }
 
+  // Only explicit vault exports retain this legacy copy. Engine jobs publish
+  // the authoritative private Lens independently of the vault.
+  if (!exportLens) return total;
   // Die Semantic Lens liest ihre Communities aus semantic-lens-index.json; der
   // Index wird aus den Nachbarlisten von link-index.json gebaut, also nach der
   // Erkennung. Ein Fehler hier darf die Erkennung nicht scheitern lassen.

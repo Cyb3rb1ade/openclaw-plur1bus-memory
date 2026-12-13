@@ -185,7 +185,7 @@ describe("runProactiveCheck End-to-End", () => {
       };
 
       const mockStore = {
-        readTurns: (n) => turns.slice(-n),
+        readTurns: (n) => turns.slice(-n).map(turn => ({ ...turn, agentId: "test-agent", visibility: { scope: "agent_private" } })),
       };
 
       const result = await runProactiveCheck(mockStore, "test-agent", {
@@ -233,7 +233,7 @@ describe("runProactiveCheck End-to-End", () => {
         return [0, 0];
       };
 
-      const mockStore = { readTurns: (n) => turns.slice(-n) };
+      const mockStore = { readTurns: (n) => turns.slice(-n).map(turn => ({ ...turn, agentId: "test-agent", visibility: { scope: "agent_private" } })) };
 
       // Erster Run → generiert Nudge
       const result1 = await runProactiveCheck(mockStore, "test-agent", {
@@ -288,7 +288,7 @@ describe("runProactiveCheck End-to-End", () => {
         { id: "t2", content: "Ich arbeite an der API heute", createdAt: now - 50 * 3600_000 },
         { id: "t3", content: "Ich arbeite an der API morgen", createdAt: now - 74 * 3600_000 },
       ];
-      const mockStore = { readTurns: (n) => turns.slice(-n) };
+      const mockStore = { readTurns: (n) => turns.slice(-n).map(turn => ({ ...turn, agentId: "test-agent", visibility: { scope: "agent_private" } })) };
 
       await runProactiveCheck(mockStore, "test-agent", {
         workspaceDir: dir,

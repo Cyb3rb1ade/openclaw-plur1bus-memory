@@ -170,7 +170,7 @@ describe("candidate index", () => {
     assert.ok(prune.candidates.after <= 2);
     assert.equal(prune.candidateIndex.after, 4, "index keeps every candidate");
     assert.equal(prune.vectors.orphans, 0, "vectors of indexed candidates survive compaction");
-    assert.equal(store.readCandidates(10).some((r) => r.id === "mem-old"), false, "journal window no longer holds mem-old");
+    assert.equal(store.maintenance.readCandidates(10).some((r) => r.id === "mem-old"), false, "journal window no longer holds mem-old");
     const result = searchNeoCandidatesGlobal(store, { queryVector: [0, 0, 1, 0], requester: REQUESTER, now: NOW, minSimilarity: 0.5 });
     assert.deepEqual(result.hits.map((h) => h.item.id), ["mem-old"]);
     assert.equal(result.hits[0].item.statement, "Der Server steht im Keller.");

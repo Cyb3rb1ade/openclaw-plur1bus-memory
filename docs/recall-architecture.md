@@ -143,10 +143,9 @@ prompt-compressor stage in this path; that runtime feature remains B12-P.
 
 After primary recall finalizes, the caller may append:
 
-- **Semantic Lens** results from the precomputed workspace lens index. Each
-  hydrated raw row must pass the canonical request ACL before projection or
-  selection quotas; denied rows consume no Lens slot. Workspace index membership
-  grants no access to user, agent-private, or workspace memories.
+- **Semantic Lens** results from the precomputed agent and workspace index.
+  Each hydrated raw row must pass the canonical request ACL and review checks
+  before projection or selection quotas. Denied rows consume no Lens slot.
 - **Conversation Reactivation Recall (CRR)** results for bounded reactivation
   triggers.
 
@@ -154,3 +153,24 @@ Semantic Lens is enabled by default; CRR requires explicit opt-in. Both stages
 deduplicate against primary result IDs, have strict caps/timeouts, and fall back
 to the unchanged primary recall on an error. Neither stage replaces primary
 recall, performs a second authoritative write path, or mutates memory records.
+
+### Maintaining the private Semantic Lens
+
+The nightly `discover-semantic-links` job builds the index from active,
+agent-private LanceDB rows even with Obsidian disabled. It uses existing
+vectors for up to 500 local neighbour searches per run. Each run checks all
+active IDs, drops removed or ineligible rows and resumes work on changed or
+missing vectors. A large initial build may take several runs. No embedding or
+LLM call is required. A host can run the job with
+`engine.jobs.run("discover-semantic-links", agentId)`.
+
+Both readers use `<baseDbPath>/_semantic-lens/<binding>.json`. The binding
+hash covers the agent ID and canonical workspace identity. A separate
+`<binding>.links.json` checkpoint holds neighbour IDs and vector digests.
+Neither file contains memory text or vectors. Both carry the current embedding
+space. The optional Obsidian export still requires its own mutation policy.
+
+Until the first build, the engine can hydrate IDs from a legacy version 1
+`<workspaceDir>/.plur1bus/semantic-lens-index.json` through the same access
+checks. A corrupt, mismatched or stale private index disables the extra
+results until a successful rebuild.

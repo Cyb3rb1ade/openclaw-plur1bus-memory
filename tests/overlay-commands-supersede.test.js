@@ -7,11 +7,13 @@ import { runOverlayAuditCommand } from "../lib/overlay-commands.js";
 import { InterpretationOverlayStore } from "../lib/interpretation-overlay.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
+const access = { memoryCtx: { agentId: "agent-a" }, readableIds: ids => new Set(ids) };
+
 describe("supersede-overlay command", () => {
   it("supersedes an overlay and returns ok", async () => {
     const dir = makeTempDir("plur1bus-cmd-super-");
     try {
-      const store = new InterpretationOverlayStore(dir);
+      const store = new InterpretationOverlayStore(dir, access);
       await store.append({ targetMemoryId: "m1", shiftType: "meaning", shiftDescription: "Old", triggerContext: "a" });
       const content = readFileSync(store.filePath, "utf8");
       const oldId = JSON.parse(content.split("\n").filter(Boolean)[0]).id;
@@ -21,6 +23,7 @@ describe("supersede-overlay command", () => {
         id: oldId,
         extraArgs: ["New", "interpretation"],
         workspaceDir: dir,
+        access,
       });
       assert.strictEqual(result.ok, true);
       assert.ok(result.text.includes("superseded"));

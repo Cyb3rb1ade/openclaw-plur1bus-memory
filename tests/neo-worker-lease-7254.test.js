@@ -95,7 +95,7 @@ describe("Neo worker leases across module copies (7.25.4)", () => {
       await lease.current().close();
       await run("session-heal-2");
       assert.equal(logger.warnings.filter((w) => /Neo worker runtime was closed/.test(w)).length, 1, "one warning per lease");
-      assert.equal(createNeoStore(rootDir, "workspace-heal").readTurns(10).length, 2);
+      assert.equal(createNeoStore(rootDir, "workspace-heal").maintenance.readTurns(10).length, 2);
     } finally {
       await lease.release();
     }

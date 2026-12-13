@@ -30,6 +30,8 @@ import { buildMoodStyleDirective } from "../../lib/mood-style-directive.js";
 import { dedupeNeoLanesAgainstTexts, filterNeoItemsAgainstTexts, formatNeoRecallContext, routeNeoRecall } from "../../lib/neo-arch.js";
 import { OPEN_THREADS_SHOWN_FILE, collectOpenThreads, formatOpenThreadsContext, normalizeTopic } from "../../lib/open-threads.js";
 import { OverlayGenerator } from "../../lib/overlay-generator.js";
+import { buildRemPartitions } from "../../lib/dreaming/rem-dream.js";
+import { canUseForAutomation } from "../../lib/critical-review.js";
 import { findBestPattern } from "../../lib/pattern-surface.js";
 import { addTraceDecision, addTraceStoreDecision, attachTraceToMemory, createRecallDecisionTrace, getMemoryTrace } from "../../lib/recall-decision-trace.js";
 import { createRecallPhaseTimer, minProcessingFromRatio } from "../../lib/recall-phase-timer.js";
@@ -102,6 +104,7 @@ export function createPromptContextAssembler(ctx) {
     jevEmotionRuntime,
     gcEnabled,
     getNeoStore,
+    createOwnerBoundNeoStore,
     host,
     makeQuerySummarizer,
     markNeoRecallInjection,
@@ -202,11 +205,15 @@ export function createPromptContextAssembler(ctx) {
     // A caller-resolved memory context (Engine.recall) keys the cache by the
     // whole principal, never by agent + text alone: two principals asking
     // the same agent the same thing must never share a cached answer. The
-    // OpenClaw hook path (no memoryCtx) keeps its session-scoped key.
+    // OpenClaw hook resolves its principal inside the scheduler. Before
+    // that proof, a session key alone must not select a cached answer.
     // A warm recall must not fill the cache (the next real recall would be
     // served its empty answer) nor be answered from it: "" is neither read
     // nor written by the scheduler.
-    const cacheKey = warmOnly ? "" : opts.memoryCtx
+    // Internal maintenance returns no memory blocks and has its own cache namespace.
+    const cacheKey = warmOnly ? "" : skipInternalRecall
+      ? `maintenance:${JSON.stringify([agentIdForCache, hookCtx?.workspaceDir, sessionKeyForCache, promptForCache])}`
+      : opts.memoryCtx
       ? `principal:${JSON.stringify([
         opts.memoryCtx.agentId ?? agentIdForCache,
         opts.memoryCtx.workspaceIdentity ?? "",
@@ -219,7 +226,7 @@ export function createPromptContextAssembler(ctx) {
         sessionKeyForCache,
         promptForCache,
       ])}`
-      : `${agentIdForCache}:${sessionKeyForCache}:${promptForCache}`;
+      : "";
     // Honest timing (E5 Task 8): the clock runs from the caller's start
     // (`Engine.recall` entry) or, on the OpenClaw hook path, from here. So
     // `timing.totalMs` and the soft budget include the queue wait, principal
@@ -542,7 +549,7 @@ export function createPromptContextAssembler(ctx) {
       let graphEdges = [];
       try {
         const neoStore = getNeoStore(hookCtx, event);
-        graphEdges = neoStore.readGraphEdges(5_000);
+        graphEdges = neoStore.readGraphEdges(5_000, memoryCtx);
       } catch (_e) { dbg(_e); }
       // Inner Continuity Engine config (Phase 1)
       const continuityCfg = cfg.continuityEngine || {};
@@ -553,12 +560,11 @@ export function createPromptContextAssembler(ctx) {
       const overlayCfg = continuityCfg.overlays || {};
       const autoCreateOverlays = continuityEnabled && overlayCfg.autoCreateOnRecall === true;
       let overlayGenerator = null;
-      let overlayStore = null;
-      if (autoCreateOverlays
-        && mergingOn
-        && isLlmRouteAvailable(overlayLlmCfg)
-        && hookCtx?.workspaceDir) {
-        overlayStore = new InterpretationOverlayStore(hookCtx.workspaceDir);
+      const overlayIds = new Set();
+      const overlayStore = continuityEnabled && overlayCfg.enabled !== false && hookCtx?.workspaceDir
+        ? new InterpretationOverlayStore(hookCtx.workspaceDir, { memoryCtx, readableIds: () => overlayIds })
+        : null;
+      if (autoCreateOverlays && overlayStore && mergingOn && isLlmRouteAvailable(overlayLlmCfg)) {
         const overlayCallCfg = mergingOn ? withLlmCallContext(
           overlayLlmCfg,
           agentId,
@@ -743,6 +749,8 @@ export function createPromptContextAssembler(ctx) {
         ? { lensMemories: [] }
         : await applySemanticLensToRecall(ordered, {
           semanticLens: semanticLensCfg,
+          baseDbPath,
+          requestContext: memoryCtx,
           contextWeighting: contextPolicy?.config,
           workspaceDir: hookCtx?.workspaceDir,
           getMemoryById: async (memoryId) => {
@@ -799,11 +807,19 @@ export function createPromptContextAssembler(ctx) {
 
         if (patternCfg.enabled !== false) {
           try {
-            const patternRecords = getNeoStore(hookCtx, event).readPatterns(100);
+            // REM writes into owner partitions. Older deployments used the
+            // hook workspace, which can be shared by multiple agents.
+            const stores = [getNeoStore(hookCtx, event)];
+            if (createOwnerBoundNeoStore) {
+              for (const partition of buildRemPartitions(memoryCtx)) {
+                stores.push(createOwnerBoundNeoStore(partition));
+              }
+            }
+            const patternRecords = stores.flatMap(store => store.readPatterns(100, memoryCtx));
             matchedPattern = await findBestPattern({
-              recentMemoryIds: ordered.map(r => r.entry.id),
+              recentMemoryIds: ordered.filter(r => canUseForAutomation(r.entry)).map(r => r.entry.id),
               threshold: patternCfg.patternThreshold ?? 0.7,
-              patternRecords: Array.isArray(patternRecords) ? patternRecords : [],
+              patternRecords: patternRecords.filter(canUseForAutomation),
             });
             if (tasteEnabled) {
               const emotionalState = emotionalPool.get(agentId);
@@ -824,13 +840,12 @@ export function createPromptContextAssembler(ctx) {
 
       // Inner Continuity Engine: interpretation overlays
       let overlays = [];
-      if (continuityEnabled && overlayCfg.enabled !== false && hookCtx?.workspaceDir) {
-        const targetIds = associativeItems.map((item) => item.id);
+      if (overlayStore && associativeItems.length) {
+        // Only actual memory cards that survived this turn's ACL and chat filters.
+        for (const { entry } of ordered) overlayIds.add(entry.id);
+        const targetIds = associativeItems.map((item) => item.id).filter(id => overlayIds.has(id));
         try {
-          if (!overlayStore) {
-            overlayStore = new InterpretationOverlayStore(hookCtx.workspaceDir);
-          }
-          overlays = await overlayStore.loadForTargets(targetIds, overlayCfg.maxAgeDays ?? 30);
+          if (targetIds.length) overlays = await overlayStore.loadForTargets(targetIds, overlayCfg.maxAgeDays ?? 30);
         } catch (e) {
           host.logger.warn?.(`continuity-engine: overlay load failed: ${describeError(e)}`);
         }
@@ -1011,6 +1026,7 @@ export function createPromptContextAssembler(ctx) {
               baseRecallIds,
               baseRecallTopScore,
               workspaceDir: hookCtx?.workspaceDir,
+              baseDbPath,
               neoStore,
               graphEdges,
               cfg: crrCfg,
@@ -1274,6 +1290,8 @@ export function createPromptContextAssembler(ctx) {
             let rawEntries = [];
             try {
               rawEntries = readReplyOutcomeLog(resolvedWorkspaceDir, {
+                agentId,
+                sessionKey: memoryCtx.sessionKey || memoryCtx.sessionId || "",
                 maxBytes: MAX_PROMPT_REPLY_OUTCOME_READ_BYTES,
               });
               // reply-outcomes.jsonl has no "topic" field — derive one from userPrompt
@@ -1305,24 +1323,8 @@ export function createPromptContextAssembler(ctx) {
           if (echoCooldownOk) {
             const { loadFreshDreamEcho, formatDreamEchoContext } = await import("../../lib/dream-echo.js");
             const { loadGovernorState, saveGovernorState, applyOutcomeAdjustments, evaluateGovernor, recordProactiveSend, withGovernorLock } = await import("../../lib/proactive-governor.js");
-            // A caller-resolved Principal (Engine.recall) is the read
-            // context as is; only the hook path re-resolves from hookCtx.
-            let echoRequestContext = opts.memoryCtx ?? null;
-            if (!echoRequestContext) {
-              try {
-                echoRequestContext = resolveMemoryRequestContext({
-                  agentId: hookCtx?.agentId || "default",
-                  workspaceDir: hookCtx.workspaceDir,
-                  userId: hookCtx?.userId ?? hookCtx?.senderId,
-                  channel: hookCtx?.channel ?? hookCtx?.messageProvider,
-                  accountId: hookCtx?.accountId ?? hookCtx?.channelContext?.accountId,
-                  chatId: hookCtx?.chatId,
-                }, { workspaceAliases: memoryWorkspaceAliases });
-              } catch (err) {
-                host.logger.debug(`plur1bus dream echo context unavailable: ${err?.message || "invalid context"}`);
-              }
-            }
-            const echo = loadFreshDreamEcho(hookCtx.workspaceDir, { now: nowMs, requestContext: echoRequestContext });
+            // Use the same resolved principal as the rest of this recall.
+            const echo = loadFreshDreamEcho(hookCtx.workspaceDir, { now: nowMs, requestContext: memoryCtx });
             if (echo) {
               // Advisory cross-process lock (closes the lost-update window
               // with lib/afterthought.js's runAfterthoughtJob, which may run
@@ -1334,7 +1336,7 @@ export function createPromptContextAssembler(ctx) {
                 let gov = loadGovernorState(hookCtx.workspaceDir);
                 gov = applyOutcomeAdjustments(
                   gov,
-                  readReplyOutcomeLog(hookCtx.workspaceDir, 100, { maxBytes: MAX_PROMPT_REPLY_OUTCOME_READ_BYTES }),
+                  readReplyOutcomeLog(hookCtx.workspaceDir, 100, { agentId, maxBytes: MAX_PROMPT_REPLY_OUTCOME_READ_BYTES }),
                   { now: nowMs },
                 );
                 if (evaluateGovernor(gov, nowMs).allowed) {

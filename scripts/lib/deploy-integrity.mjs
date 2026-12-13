@@ -71,6 +71,7 @@ export const DEPLOY_FILES = [
   "engine/capture/turn-replay-guard.js",
   "engine/checkpoint/checkpoint-store.js",
   "engine/commands/command-helpers.js",
+  "engine/commands/merge-review.js",
   "engine/commands/plur1bus-command.js",
   "engine/config/engine-config-schema.js",
   "engine/config/engine-config.schema.json",
@@ -132,6 +133,7 @@ export const DEPLOY_FILES = [
   "engine/store/memory-db.js",
   "engine/store/schema-version.js",
   "engine/tools/memory-tools.js",
+  "engine/tools/model-review.js",
   "engine/tools/memory-expand.js",
   "engine/tools/memory-tool-output.js",
   // ── core runtime ──────────────────────────────────────────────────────────
