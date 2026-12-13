@@ -205,7 +205,8 @@ The table shows defaults before applying a feature profile.
 Reranker timeout (`reranker.timeoutMs`, default 5s) bounds the reranking step.
 Vector recall can continue on a reranker error.
 `merging.autoApply` defaults to `false`, so merge proposals await review.
-Critical memories stay out of automatic recall until a person reviews them.
+Critical memories stay out of automatic recall until a person decides, for up to 24 hours.
+Without a response, they become ordinary notes and are eligible for recall again.
 A conflict remains visible as disputed evidence and requires review before automatic use.
 The nightly semantic discovery job builds the Semantic Lens index per agent and workspace, even with Obsidian disabled.
 The Obsidian bridge defaults to `augment` mode, with

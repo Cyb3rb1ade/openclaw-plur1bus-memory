@@ -39,7 +39,9 @@ Archiv und Löschmarkierung bei. Sie garantiert keine physische Entfernung aller
 
 **Merge-Vorschläge.** Bei `merging.autoApply: false` bleiben Vorschläge der
 Konsolidierung zur Prüfung offen. Die folgenden Befehle laufen im autorisierten
-Direktchat. Der Zugriff auf die betroffenen Karten wird erneut geprüft.
+Direktchat. Vorschläge und Übernahme setzen dieselbe Chat-Bindung und
+Herkunft beider Karten voraus. Die Vorschau zeigt je Quelle die Chat-Art und
+Sensitivität. Die neue Karte erhält die strengere Einstufung.
 
 | Befehl nach `/plur1bus curation merges` | Wirkung |
 | --- | --- |
@@ -59,9 +61,11 @@ Kurzreferenzen. `/plur1bus critical show <ref>` zeigt eine Vorschau, soweit
 die Regeln für sensible Inhalte das erlauben. `/plur1bus critical accept <ref>`
 bestätigt die Einstufung. `/plur1bus critical reject <ref>` gibt den Inhalt
 als normale Notiz frei. Bei aufgeteilten Karten gilt die Freigabe nur für die
-gewählten Referenzen. Ausbleibende Antworten lassen die Prüfung offen.
+gewählten Referenzen. Bis zur Entscheidung bleibt die Karte für den
+automatischen Abruf gesperrt, höchstens 24 Stunden. Ohne Antwort gibt
+`auto-accept-stale` sie danach als normale Notiz wieder für den Abruf frei.
 
-**Recall.** Unbestätigte kritische Karten und Einträge mit `pending_review`,
+**Recall.** Einträge mit `pending_review`,
 `demoted` oder `invalidated` bleiben aus dem automatischen Abruf ausgeschlossen.
 Ein Konflikt (`conflict`) bleibt als Warnung sichtbar. Automatische Folgeschritte
 überspringen strittige Belege. Bei Neo-Konflikten entscheidet eine berechtigte
@@ -69,15 +73,19 @@ Person mit `/plur1bus curation resolve <id> keep` oder `drop`.
 
 **Umstieg.** Der Neo-Store prüft bei Patterns, Träumen, Episoden und Graphkanten
 den Aufrufer. Bei gebundenen Kanten müssen beide Endpunkte lesbar sein. Der
-neue Hook-Zustand startet je Agent mit einer eigenen Datei im Workspace.
-Offene Episoden aus der früheren gemeinsamen Datei werden nicht fortgesetzt.
+neue Hook-Zustand übernimmt den Verarbeitungsstand aus der gemeinsamen
+Datei nur für den dort genannten Agenten. Fehlt ein brauchbarer Stand,
+beginnt die Nachverarbeitung beim aktuellen Nachrichtenstand. Offene
+Episoden werden nicht übernommen. REM-Muster erscheinen nur im
+verifizierten Direktchat des Besitzers. Auch für bereits offene kritische
+Karten gilt die Frist von 24 Stunden.
 Ältere Overlays ohne nachweisbare Agentenzuordnung bleiben gespeichert und
 werden im Chat ausgeblendet.
 
 **Semantic Lens.** Der vorhandene Job `discover-semantic-links` baut ab Stufe
 Accurate auch ohne Obsidian einen lokalen Index aus agentenprivaten Karten.
 Er liegt unter `<baseDbPath>/_semantic-lens/` und ist an Agent und Workspace
-gebunden. Bis zum ersten Aufbau können Lens und CRR auf den alten
+gebunden. Bis zum ersten vollständigen Aufbau können Lens und CRR auf den alten
 Workspace-Index zurückgreifen. Beim Abruf prüfen sie die Karten erneut.
 Mit `semanticLens.enabled: false` lässt sich diese Funktion abschalten.
 
