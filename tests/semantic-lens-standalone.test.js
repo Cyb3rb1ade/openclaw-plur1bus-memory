@@ -132,7 +132,12 @@ test("legacy hints honor their owner across cache hits and cannot replace a brok
   assert.equal(f.load({ requestContext: resolveMemoryRequestContext({
     agentId: "agent-b", workspaceDir: f.workspaceDir,
   }) }), null);
-  await f.refresh();
+  const legacy = f.load().path;
+  assert.equal((await f.refresh(1)).complete, false);
+  assert.ok(existsSync(f.storage.linksPath));
+  assert.equal(existsSync(f.storage.path), false);
+  assert.equal(f.load().path, legacy);
+  assert.equal((await f.refresh(1)).complete, true);
   assert.equal(f.load().path, f.storage.path);
   writeFileSync(f.storage.path, "invalid");
   assert.equal(f.load(), null);

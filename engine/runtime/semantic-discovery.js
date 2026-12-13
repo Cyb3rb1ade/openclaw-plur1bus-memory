@@ -81,9 +81,12 @@ export async function refreshAgentLens({ db, baseDbPath, requestContext, maxPerR
     if (current.length !== links.similar.length) links.retry = true;
     links.similar = current;
   }
-  const index = await buildSemanticLensIndexAsync({ linkIndex: { entries }, records });
+  // Only the checkpoint advances on a partial run. Readers keep the last
+  // complete index (or the legacy workspace fallback) until publication.
+  const complete = deferred === 0 && errors === 0;
+  const index = complete ? await buildSemanticLensIndexAsync({ linkIndex: { entries }, records }) : null;
   await saveAgentLens({ baseDbPath, requestContext, entries, index, space });
-  return { written: true, processed, errors, deferred, unchanged: reused.size, ...index.stats };
+  return { written: true, complete, processed, errors, deferred, unchanged: reused.size, ...index?.stats };
 }
 
 function semanticDiscoveryStats() {

@@ -170,7 +170,8 @@ hash covers the agent ID and canonical workspace identity. A separate
 Neither file contains memory text or vectors. Both carry the current embedding
 space. The optional Obsidian export still requires its own mutation policy.
 
-Until the first build, the engine can hydrate IDs from a legacy version 1
+Partial runs update only the checkpoint. Until the first complete build,
+the engine can hydrate IDs from a legacy version 1
 `<workspaceDir>/.plur1bus/semantic-lens-index.json` through the same access
 checks. A corrupt, mismatched or stale private index disables the extra
 results until a successful rebuild.
