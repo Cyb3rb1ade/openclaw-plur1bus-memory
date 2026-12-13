@@ -380,3 +380,13 @@ it("nightly compaction writes each proposal once across multiple runs and retain
   assert.equal((await rerun()).proposalsPersisted, 1);
   assert.equal(readFileSync(journal, "utf8").trim().split("\n").length, 2);
 });
+
+it("similar wording alone is advisory and does not establish a contradiction", async t => {
+  const { entry, command, db } = await fixture(t, { second: { text: "Exports run every night." } });
+  assert.equal(entry.actions[0].type, "mark_redundant");
+  assert.equal(entry.actions[0].reason, "semantic_similarity");
+  const preview = await command("preview " + parseId(await command()));
+  assert.match(preview, /Record similarity, keep both/);
+  assert.match(await command("accept " + accept(preview)), /^Accepted/);
+  assert.equal(await db.table.countRows("status = 'active'"), 2);
+});

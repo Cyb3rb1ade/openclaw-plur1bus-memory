@@ -32,6 +32,7 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 - **Prüfprotokoll** – Übernommene Merges und Duplikat-Archivierungen erscheinen mit Akteur, Geltungsbereich, Karten-IDs und Ergebnis in `destructive-ops.jsonl`.
 - **Konsolidierung** – Die tägliche Prüfung schreibt identische Vorschläge nur einmal ins Journal. Geänderte Quellen oder ein anderer Ergebnistext erzeugen einen neuen Vorschlag.
 - **Modellprüfung** – Pro Agent und Nutzer sind bis zu acht Vorschläge gleichzeitig offen. Wiederholte Anfragen im selben Chat verwenden dieselbe Kennung, ohne die Frist zu verlängern.
+- **Ähnliche Karten** – Eine hohe Vektorähnlichkeit allein führt zu einem Ähnlichkeitshinweis. Beide Karten bleiben erhalten.
 - **Medien-Re-Embedding (T-D13)** – Größenschätzungen und Inventuren laufen weiter, wenn Lance zwischenzeitlich Dateien entfernt. Nur die verschwundenen Einträge zählen mit 0 Bytes. Quellabfragen und die Bereinigung alter Tabellenversionen beim endgültigen Löschen laufen je Agent nacheinander.
 - **Hinweis auf `knowledge_update`** – Bei aktivierter Wissenspflege erscheint der Hinweis ab drei ausstehenden Einträgen wieder mit Auto-Recall. Seit 7.26.0 übergab Auto-Recall den Schalter unter dem falschen Parameternamen `schicht15On` anstelle von `schicht15Enabled`.
 
