@@ -24,6 +24,7 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ### Behoben
 
+- **Neo-Hook-Status** – Beim Umstieg übernimmt jeder Agent nur seine eigenen Zähler und Verarbeitungskennungen. Ohne brauchbares Wasserzeichen beginnt die Nachverarbeitung beim aktuellen Nachrichtenstand.
 - **Medien-Re-Embedding (T-D13)** – Größenschätzungen und Inventuren laufen weiter, wenn Lance zwischenzeitlich Dateien entfernt. Nur die verschwundenen Einträge zählen mit 0 Bytes. Quellabfragen und die Bereinigung alter Tabellenversionen beim endgültigen Löschen laufen je Agent nacheinander.
 - **Hinweis auf `knowledge_update`** – Bei aktivierter Wissenspflege erscheint der Hinweis ab drei ausstehenden Einträgen wieder mit Auto-Recall. Seit 7.26.0 übergab Auto-Recall den Schalter unter dem falschen Parameternamen `schicht15On` anstelle von `schicht15Enabled`.
 

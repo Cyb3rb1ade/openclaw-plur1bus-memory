@@ -1,3 +1,4 @@
+import { readFileSync, writeFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createNeoStore, isDerivedRecordAccessible, stampDerivedVisibility } from "../lib/neo-arch.js";
@@ -163,4 +164,42 @@ test("journal reads require a requester and private content dedupe stays within 
     assert.deepEqual(read(10, { requesterAgentId: "alice" }).map(item => item.id), ["one"]);
     assert.deepEqual(read(10, { requesterAgentId: "bob" }).map(item => item.id), ["two"]);
   }
+});
+
+test("first counter write migrates only matching text-free agent_end fields", async () => {
+  const root = makeTempDir("neo-hooks-");
+  const legacy = createNeoStore(root, "team");
+  const fields = { lastProcessedMessageCount: 122, episodedTurnIds: ["t"], processedEpisodes: ["e"],
+    processedDreams: ["d"], postProcessingFailures: 2 };
+  legacy.recordHook("agent_end", { agentId: "alice", ...fields, openEpisode: { text: "private" }, sessionId: "secret" });
+  const original = readFileSync(legacy.paths.hooks);
+  const store = createNeoStore(root, "team", { hookAgentId: "alice" });
+  await store.recordHookAsync("before_prompt_build");
+  assert.deepEqual(store.readHooks(124).agent_end, fields);
+  assert.deepEqual(readFileSync(legacy.paths.hooks), original);
+});
+
+for (const scenario of ["foreign", "missing", "malformed"]) {
+  test("first agent_end starts at the current count when legacy state is " + scenario, async () => {
+    const root = makeTempDir("neo-hooks-");
+    const legacy = createNeoStore(root, "team");
+    if (scenario !== "missing") legacy.recordHook("agent_end", { agentId: "bob", lastProcessedMessageCount: 2, processedDreams: ["private"] });
+    if (scenario === "malformed") writeFileSync(legacy.paths.hooks, "{");
+    const store = createNeoStore(root, "team", { hookAgentId: "alice" });
+    await store.recordHookAsync("agent_end", { agentId: "alice" });
+    assert.equal(store.readHooks(38).agent_end.lastProcessedMessageCount, 38);
+    assert.equal(store.readHooks().agent_end.processedDreams, undefined);
+    assert.equal(createNeoStore(root, "team", { hookAgentId: "alice" }).readHooks(40).agent_end.lastProcessedMessageCount, 38);
+  });
+}
+
+test("second start keeps the agent watermark even when legacy state changed", () => {
+  const root = makeTempDir("neo-hooks-");
+  const legacy = createNeoStore(root, "team");
+  const open = () => createNeoStore(root, "team", { hookAgentId: "alice" });
+  legacy.recordHook("agent_end", { agentId: "alice", lastProcessedMessageCount: 8 });
+  assert.equal(open().readHooks(10).agent_end.lastProcessedMessageCount, 8);
+  open().recordHook("agent_end", { lastProcessedMessageCount: 10 });
+  legacy.recordHook("agent_end", { lastProcessedMessageCount: 25 });
+  assert.equal(open().readHooks(12).agent_end.lastProcessedMessageCount, 10);
 });

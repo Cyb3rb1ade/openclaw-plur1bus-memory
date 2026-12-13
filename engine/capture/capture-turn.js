@@ -1326,9 +1326,9 @@ export function createTurnCapture(ctx) {
 
         // High-Watermark: Nur neue Messages seit letztem Durchlauf verarbeiten
         const neoStore = getNeoStore(hookCtx, event);
-        const hooks = neoStore.readHooks();
-        const recordedCount = hooks?.agent_end?.lastProcessedMessageCount || 0;
         const currentCount = event.messages?.length || 0;
+        const hooks = neoStore.readHooks(currentCount);
+        const recordedCount = hooks?.agent_end?.lastProcessedMessageCount ?? currentCount;
         // 7.12.24: Nach einer Kompaktierung ist der Verlauf kuerzer als die
         // Marke (z. B. 274 → 221); ohne Reset blieb dieser Block stumm, bis
         // der Verlauf die alte Laenge wieder ueberschritt.
