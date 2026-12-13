@@ -395,7 +395,8 @@ describe("media discard", () => {
     assert.equal(del.ok, true, JSON.stringify(del));
     await env.runtime.whenIdle();
     assert.deepEqual(readDeletedSincePlan({ baseDbPath: env.base, migrationId: planned.id }), [rows[0].id], "the write-ahead list holds the id");
-    assert.equal((await env.runtime.status({ id: planned.id })).migration.state, "ready_to_switch");
+    const { migration } = await env.runtime.status({ id: planned.id });
+    assert.equal(migration.state, "ready_to_switch", JSON.stringify(migration.error));
     for (const row of rows.slice(1)) assert.ok(existsSync(join(env.space.blobsFor(AGENT).agentRoot, row.blobPath)), "housekeeping left the blob of a live row");
     const out = await env.runtime.switch({ id: planned.id, token: await env.runToken(planned.id) });
     assert.equal(out.ok, true, JSON.stringify(out));
@@ -403,6 +404,34 @@ describe("media discard", () => {
     assert.equal(await env.row(rows[0].id), null, "the deleted row is not in the new generation");
     assert.ok(await env.row(rows[1].id));
     assert.ok(await env.row(rows[2].id));
+  });
+
+  it("T-D13b: an inventory started during a hard delete reads the surviving version", async () => {
+    const queued = Promise.withResolvers();
+    let report;
+    const env = await make({
+      withWorkerPaused: async (_agentId, rewrite) => {
+        // Hold the delete just before it replaces the table and prunes the old files.
+        // An unguarded inventory finishes here against the old version.
+        report = env.runtime.report();
+        await Promise.race([queued.promise, report]);
+        return rewrite();
+      },
+    });
+    const life = env.life;
+    env.life = {
+      ...life,
+      withSourceRead(agentId, read) {
+        const pending = life.withSourceRead(agentId, read);
+        queued.resolve();
+        return pending;
+      },
+    };
+    const removed = await env.put(1);
+    await env.put(2);
+    const del = await life.deleteMedia({ agentId: AGENT, ids: [removed.id], archiveDir: env.archive, workspaceDir: env.workspace });
+    assert.equal(del.ok, true, JSON.stringify(del));
+    assert.equal((await report).report.rows.total, 1);
   });
 
   it("T-D3b: after a discard the status shows no pending restart and a new plan is possible", async () => {

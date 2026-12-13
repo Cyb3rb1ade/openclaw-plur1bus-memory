@@ -52,6 +52,85 @@ describe("quarantined LanceDB reembedding generations", () => {
     sourceTable = await sourceDb.createTable("memories", rows);
   });
 
+  function sizeBackend(t) {
+    const backend = createLanceGenerationBackend({
+      stateRoot, activeRoot, activeGeneration: "generation-active",
+      activeFingerprint: { dimensions: 3, fingerprintId: "embedding:v1:sha256:source" },
+    });
+    t.after(() => backend.close());
+    return backend;
+  }
+
+  // Run the real filesystem operation after pruning the entry it was about to inspect.
+  function beforePath(t, fsApi, method, candidate, action) {
+    const original = fsApi[method];
+    const hook = t.mock.method(fsApi, method, (path, ...args) => {
+      if (path === candidate) action();
+      return original(path, ...args);
+    });
+    syncBuiltinESMExports();
+    t.after(() => { hook.mock.restore(); syncBuiltinESMExports(); });
+  }
+
+  it("keeps the table descriptor when the size walk root vanishes before readdir", async (t) => {
+    const backend = sizeBackend(t);
+    const partition = fs.realpathSync(join(activeRoot, "agent-a"));
+    beforePath(t, fs.promises, "readdir", partition, () => fs.renameSync(partition, join(root, "pruned")));
+    const [inventory] = await backend.inventoryActiveGeneration();
+    assert.equal(inventory.tables[0].rowCount, rows.length);
+    assert.equal(inventory.tables[0].estimatedBytes, 0);
+  });
+
+  for (const method of ["realpathSync", "lstat", "readdir"]) {
+    it(`counts surviving generation files when Lance prunes an entry before ${method}`, async (t) => {
+      const backend = sizeBackend(t);
+      const dir = join(fs.realpathSync(stateRoot), "generations", "old", "memories.lance");
+      mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(join(dir, "keep.lance"), "keep");
+      const candidate = join(dir, method === "readdir" ? "_transactions" : "old.txn");
+      if (method === "readdir") mkdirSync(candidate);
+      else fs.writeFileSync(candidate, "gone");
+      beforePath(t, method === "realpathSync" ? fs : fs.promises, method, candidate, () => rmSync(candidate, { recursive: true }));
+      const [generation] = await backend.listGenerations();
+      assert.equal(fs.existsSync(candidate), false);
+      assert.equal(generation.bytes, 4);
+    });
+  }
+
+  it("propagates an abort even when the size root vanishes", async (t) => {
+    const backend = sizeBackend(t);
+    const controller = new AbortController();
+    const partition = fs.realpathSync(join(activeRoot, "agent-a"));
+    beforePath(t, fs.promises, "readdir", partition, () => {
+      controller.abort();
+      fs.renameSync(partition, join(root, "pruned"));
+    });
+    await assert.rejects(backend.inventoryActiveGeneration({ signal: controller.signal }), { name: "AbortError" });
+  });
+
+  it("propagates size walk I/O errors other than ENOENT", async (t) => {
+    const backend = sizeBackend(t);
+    const partition = fs.realpathSync(join(activeRoot, "agent-a"));
+    beforePath(t, fs.promises, "readdir", partition, () => { throw Object.assign(new Error("read failed"), { code: "EIO" }); });
+    await assert.rejects(backend.inventoryActiveGeneration(), { code: "EIO" });
+  });
+
+  it("lists no generations when the generations root disappeared", async (t) => {
+    const backend = sizeBackend(t);
+    fs.rmdirSync(join(stateRoot, "generations"));
+    assert.deepEqual(await backend.listGenerations(), []);
+  });
+
+  it("skips a generation pruned after listing and keeps its siblings", async (t) => {
+    const backend = sizeBackend(t);
+    const generations = fs.realpathSync(join(stateRoot, "generations"));
+    const gone = join(generations, "gone");
+    mkdirSync(gone);
+    mkdirSync(join(generations, "kept"));
+    beforePath(t, fs.promises, "lstat", gone, () => fs.rmdirSync(gone));
+    assert.deepEqual((await backend.listGenerations()).map((entry) => entry.generation), ["kept"]);
+  });
+
   it("keeps the live table in the size estimate when a Lance transaction vanishes during path validation", async (t) => {
     const backend = createLanceGenerationBackend({
       stateRoot, activeRoot, activeGeneration: "generation-active",
