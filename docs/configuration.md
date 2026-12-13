@@ -1346,7 +1346,7 @@ Konfidenz, Nutzen und der Anleitung, der der Agent folgen würde. Mit
 
 Der Miner läuft **jede Nacht um 05:00** (je Agent +15 min), also nach dem
 Speicher-Management: Konsolidierung 04:00–04:30, Persona-Evolution
-04:15–04:25, GC 04:45, auto-accept-stale (Zählung offener Criticals) 04:50–04:54. Er bewertet damit genau
+04:15–04:25, GC 04:45, auto-accept-stale (Verfall offener Criticals nach 24 h) 04:50–04:54. Er bewertet damit genau
 die Erinnerungen, die diese Jobs zuvor angefasst haben.
 
 Bis 7.12.49 lief er wöchentlich. Weil jeder Lauf bei `maxPerRun` gedeckelt ist
@@ -1702,9 +1702,11 @@ Sitzungen `agent:<agent>:discord:channel:<id>` für jeden Raum aus
 `channels.discord.voice.allowedChannels`; das Modell der Sitzung wird nie
 gepatcht, Light wechselt es pro Lauf über `before_model_resolve`.
 
-Unbestätigte kritische Karten bleiben bis zur menschlichen Entscheidung
-offen. Der Job `auto-accept-stale` zählt nach 24 Stunden die ausstehenden
-Karten. Er verändert weder die Einstufung noch die Bestätigung.
+Unbestätigte kritische Karten erscheinen nicht im Abruf, solange die
+Entscheidung offen ist. Bleibt eine Karte 24 Stunden ohne Antwort, setzt der
+Job `auto-accept-stale` sie wie bei einer Ablehnung auf eine normale Notiz
+(`confirmed=1`, `type="note"`). Sie bleibt erhalten und ist danach wieder im
+Abruf. Automatisch angenommen wird nie.
 `/plur1bus critical accept <id>` bestätigt die Einstufung. Mit
 `/plur1bus critical reject <id>` bleibt der Inhalt als normale Notiz erhalten.
 

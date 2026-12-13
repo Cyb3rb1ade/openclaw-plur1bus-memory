@@ -18,7 +18,7 @@ import { buildRemPartitions, describeRemPartitionRun, resolveRemOutputRoot, runR
 import { ledgerBackedCompletion, remJobOutcome } from "./rem-outcome.js";
 import { findEpisodeCardPath, rebuildEpisode, writeEpisodeToVault } from "../../lib/episodes.js";
 import { classifierPartialFailureWarning, formatAfterthoughtCronReply, formatClassifierCronReply } from "../../lib/internal-cron-reply.js";
-import { countStaleCriticals } from "../../lib/jobs/auto-accept-stale-criticals.js";
+import { expireStaleCriticals } from "../../lib/jobs/auto-accept-stale-criticals.js";
 import { runClassifier as runCriticalClassifier } from "../../lib/jobs/critical-classifier.js";
 import { runConsolidation as runDailyConsolidation } from "../../lib/jobs/daily-consolidation.js";
 import { runFeedbackAnalyzer } from "../../lib/jobs/feedback-analyzer.js";
@@ -416,8 +416,9 @@ export function createInternalJobBodies(ctx) {
           : formatJsonCommandResult({ job: "classify-recent", ...result });
       }
       if (subKey === "auto-accept-stale") {
-        // Keep the legacy schedule ID. Only an authorized review can release a card.
-        const result = await countStaleCriticals(memoryDbAdapter, internalAgent, { logger: host.logger, hours: 24 });
+        // Keep the legacy schedule ID. Unanswered for 24 h, a critical card lapses
+        // to a plain note (same write as a reject); it is never auto-accepted.
+        const result = await expireStaleCriticals(memoryDbAdapter, internalAgent, { logger: host.logger, hours: 24 });
         host.logger.info(`plur1bus internal auto-accept-stale[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(result))}`);
         return formatJsonCommandResult({ job: "auto-accept-stale", ...result });
       }
