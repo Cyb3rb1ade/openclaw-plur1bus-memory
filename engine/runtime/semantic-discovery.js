@@ -15,6 +15,7 @@ import { createHash } from "node:crypto";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { checkAccess } from "../../lib/acl-middleware.js";
 import { canUseForAutomation } from "../../lib/critical-review.js";
+import { safeWarn } from "../../lib/safe-logging.js";
 import { embeddingSpaceStamp } from "../../lib/embedding-space.js";
 
 // Cron has an agent identity, never a user's authority. The engine hydrates
@@ -35,7 +36,7 @@ function indexable(row, requestContext, now) {
  * neighbour IDs by vector digest so subsequent runs progress through large DBs.
  * Do not import a vault link index: it may cover another agent or embedding.
  */
-export async function refreshAgentLens({ db, baseDbPath, requestContext, maxPerRun = 500 }) {
+export async function refreshAgentLens({ db, baseDbPath, requestContext, maxPerRun = 500, logger = db.logger ?? console }) {
   const space = embeddingSpaceStamp();
   const previous = await loadLensNeighbours(baseDbPath, requestContext);
   const entries = Object.create(null);
@@ -67,7 +68,8 @@ export async function refreshAgentLens({ db, baseDbPath, requestContext, maxPerR
           .slice(0, 5).map(other => other.id);
         entries[id] = { hash, similar };
         processed++;
-      } catch {
+      } catch (error) {
+        safeWarn(logger, "semantic-lens.search", typeof error === "string" ? new Error(error) : error);
         // A failed search must be retried, never cached as an empty match.
         errors++;
       }

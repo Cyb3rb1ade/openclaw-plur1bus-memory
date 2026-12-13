@@ -202,3 +202,20 @@ test("Engine.jobs refreshes Lens for Engine.recall with no Obsidian and no exist
   assert.equal(existsSync(join(workspaceDir, ".plur1bus", "semantic-lens-index.json")), false);
   assert.match(await recall(), /<memory-semantic-lens>[\s\S]*drip hoses/);
 });
+
+test("failed Lens searches log a content-free warning and retry before publication", async () => {
+  const f = fixture();
+  const warnings = [];
+  const search = f.db.search;
+  f.db.logger = { warn: line => warnings.push(line) };
+  f.db.search = async () => { throw new Error("private orchard text"); };
+  const failed = await f.refresh();
+  assert.equal(failed.errors, 2);
+  assert.equal(warnings.length, 2);
+  assert.match(warnings[0], /semantic-lens.search/);
+  assert.doesNotMatch(warnings.join(" "), /private|orchard/);
+  assert.equal(existsSync(f.storage.path), false);
+  f.db.search = search;
+  assert.equal((await f.refresh()).processed, 2);
+  assert.equal(f.load().path, f.storage.path);
+});

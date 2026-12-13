@@ -28,6 +28,7 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 - **Chat-Bindung bei Merges** – Vorschlag und Übernahme prüfen Chat und Herkunft beider Karten. Die Vorschau zeigt Chat-Art und Sensitivität je Quelle. Für die neue Karte gilt die strengere Einstufung.
 - **REM-Muster** – Zusammenfassungen aus den Besitzerpartitionen und dem früheren Workspace erscheinen nur im verifizierten Direktchat des Besitzers.
 - **Semantic Lens und CRR** – Teilaufbauten speichern den Fortschritt. Der bisherige Index bleibt bis zum ersten vollständigen, fehlerfreien Durchlauf in Gebrauch.
+- **Lens-Diagnose** – Fehlgeschlagene Nachbarsuchen erzeugen eine Warnung ohne Karteninhalt und werden beim nächsten Lauf wiederholt.
 - **Medien-Re-Embedding (T-D13)** – Größenschätzungen und Inventuren laufen weiter, wenn Lance zwischenzeitlich Dateien entfernt. Nur die verschwundenen Einträge zählen mit 0 Bytes. Quellabfragen und die Bereinigung alter Tabellenversionen beim endgültigen Löschen laufen je Agent nacheinander.
 - **Hinweis auf `knowledge_update`** – Bei aktivierter Wissenspflege erscheint der Hinweis ab drei ausstehenden Einträgen wieder mit Auto-Recall. Seit 7.26.0 übergab Auto-Recall den Schalter unter dem falschen Parameternamen `schicht15On` anstelle von `schicht15Enabled`.
 
