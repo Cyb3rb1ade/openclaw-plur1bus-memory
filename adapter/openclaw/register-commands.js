@@ -39,7 +39,8 @@ import { checkRuntimePressure } from "../../lib/runtime-pressure-gate.js";
 import { createConfirmation, isAuthorized } from "../../lib/security.js";
 import { normalizeCommandInput } from "../../lib/semantic-input.js";
 import { resolveEffectiveConfig } from "../../lib/setup/config-contract.js";
-import { boundTelegramAccountId } from "../../lib/setup/feature-cron-plan.js";
+import { REVIEW_NAMESPACE } from "../../engine/commands/review-buttons.js";
+import { boundTelegramAccountId, deriveDeliveryFromChannelConfig } from "../../lib/setup/feature-cron-plan.js";
 import { createCompactionRunner, isPartitionId } from "../../lib/setup/control-ui-compaction.js";
 import { registerControlUiRuntime } from "../../lib/setup/control-ui-plugin-runtime.js";
 import { renderDecisionLine } from "../../lib/decision/describe.js";
@@ -121,6 +122,8 @@ export function registerChatCommands(ctx) {
     confirmationStore,
     controlHealth,
     criticalButtonState,
+    reviewTransport,
+    reviewButtons,
     cronDirectDispatchReady,
     dashboardSkillAction,
     dimensions,
@@ -1890,6 +1893,67 @@ export function registerChatCommands(ctx) {
       } catch (error) {
         host.logger.warn(`memory-lancedb-namespaced: could not listen on ${hookName}: ${error?.message || error}`);
       }
+    }
+  }
+
+  // Bind the owner again on each tap. An inbound allowlist is never a
+  // delivery address. Reject group/topic syntax even if it normalizes to
+  // what looks like a positive numeric peer.
+  if (reviewButtons && reviewTransport && typeof api.registerInteractiveHandler === "function"
+      && (cfg.review?.mergePush !== false || cfg.review?.modelButtons !== false)) {
+    const resolveOwner = async (agentId, originalSession) => {
+      const delivery = deriveDeliveryFromChannelConfig(agentId, api.config, { directOnly: true });
+      if (!delivery) return null;
+      const { to, accountId } = delivery;
+      const owners = cfg.recall?.contextWeighting?.owners?.[agentId];
+      if (owners && !owners.some(value => [to, "telegram:" + to].includes(String(value)))) return null;
+      const sessionKey = originalSession || `agent:${agentId}:telegram:${accountId}:direct:${to}`;
+      const memoryCtx = await resolveRegisteredMemoryContext({
+        agentId, sessionKey, channel: "telegram", accountId, senderId: to, config: api.config,
+        from: "telegram:direct:" + to, to: "telegram:direct:" + to,
+        getCurrentConversationBinding: () => null,
+        message: { from: { id: to }, chat: { id: to, type: "private" } },
+      }, { requireWorkspace: true, requireUser: true });
+      if (memoryCtx.accountId !== accountId || memoryCtx.chatId !== to || memoryCtx.userId !== to) return null;
+      return {
+        memoryCtx,
+        async send({ text, buttons }) {
+          const adapter = await api.runtime.channel.outbound.loadAdapter("telegram");
+          await adapter.sendPayload({
+            cfg: api.config, accountId, to, text,
+            payload: { text, channelData: { telegram: { buttons } } },
+          });
+        },
+      };
+    };
+    try {
+      api.registerInteractiveHandler({
+        channel: "telegram", namespace: REVIEW_NAMESPACE,
+        async handler(event) {
+          const payload = event?.callback?.payload;
+          if (typeof payload !== "string" || !/^[pr]:[a-f0-9]{48}$/.test(payload)) return { handled: false };
+          const senderId = String(event.senderId ?? "");
+          const chatId = String(event.conversationId ?? event.callback.chatId ?? "");
+          const handled = { handled: true };
+          if (event.isGroup !== false || event.auth?.isAuthorizedSender !== true || !senderId || senderId !== chatId
+            || String(event.callback.chatId ?? chatId) !== chatId || !event.accountId) return handled;
+          try {
+            const result = await reviewButtons.click({ payload, senderId, chatId, accountId: event.accountId });
+            if (!result) return handled;
+            if (!result.text) await event.respond.clearButtons();
+            else {
+              try { await event.respond.editMessage({ text: result.text }); }
+              catch { await event.respond.reply({ text: result.text }); }
+            }
+          } catch {
+            host.logger.warn("plur1bus review: interactive handling failed");
+          }
+          return handled;
+        },
+      });
+      reviewTransport.owner = resolveOwner;
+    } catch {
+      host.logger.warn("plur1bus review: interactive handler unavailable");
     }
   }
 

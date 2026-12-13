@@ -72,6 +72,7 @@ export const DEPLOY_FILES = [
   "engine/checkpoint/checkpoint-store.js",
   "engine/commands/command-helpers.js",
   "engine/commands/merge-review.js",
+  "engine/commands/review-buttons.js",
   "engine/commands/plur1bus-command.js",
   "engine/config/engine-config-schema.js",
   "engine/config/engine-config.schema.json",

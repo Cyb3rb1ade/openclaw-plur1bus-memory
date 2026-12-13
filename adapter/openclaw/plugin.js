@@ -130,6 +130,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
   // 7.16.10: Der Critical Push kommt nur dann mit Telegram-Knöpfen, wenn der
   // Klick-Handler beim Host registriert ist (registerChatCommands setzt
   // ready); sonst bleibt es beim Text.
+  const reviewTransport = {};
   const criticalButtonState = { ready: false };
   // The capabilities below are built — inspectCronNativeCapabilities runs,
   // the skill-workshop client and the reactions checker are constructed —
@@ -158,6 +159,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
     events: hostEvents,
     ...(importRouting ? { routing: importRouting } : {}),
     capabilities: {
+      reviewTransport,
       mediaEmbeddingIdentity: () => mediaWorkerBridge.resolveIdentity(),
       registrationMode: api.registrationMode,
       coordinatesLocalModelGeneration: shouldCoordinateLocalModelGeneration(api),
@@ -483,6 +485,8 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
         confirmationStore,
         controlHealth,
         criticalButtonState,
+        reviewTransport,
+        reviewButtons: internals.reviewButtons,
         cronDirectDispatchReady,
         dashboardSkillAction,
         dimensions,

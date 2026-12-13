@@ -1,0 +1,213 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createReviewButtons } from "../engine/commands/review-buttons.js";
+import { createModelReview } from "../engine/tools/model-review.js";
+import { runMergeReview } from "../engine/commands/merge-review.js";
+import { resolveMemoryRequestContext } from "../lib/memory-request-context.js";
+import { deriveDeliveryFromChannelConfig } from "../lib/setup/feature-cron-plan.js";
+import { compactionProposalId } from "../lib/jobs/memory-compaction.js";
+import { dashboardSetting } from "../lib/dashboard-settings.js";
+import { makeTempDir } from "./helpers/temp-dir.js";
+
+const DAY = 86_400_000;
+const agentId = "reviewer";
+const senderId = "42";
+const accountId = "one";
+const sessionKey = "agent:reviewer:telegram:one:direct:42";
+
+function fixture({ count = 1, long = false, review = {}, fail = false } = {}) {
+  const baseDbPath = makeTempDir("owner-review-");
+  const c = resolveMemoryRequestContext({
+    agentId, sessionKey, channel: "telegram", accountId, userId: senderId, chatId: senderId,
+    workspaceDir: baseDbPath, chatKind: "private", conversationPrincipal: "proved",
+  });
+  const messages = [], warnings = [], actions = [], rows = [];
+  const aclBindings = { scope: "agent-private", agentId, ownerUserId: "", workspaceIdentity: "" };
+  const now = Date.now();
+  for (let i = 0; i < count; i++) {
+    const pair = ["Alpha", "Beta"].map(text => ({
+      id: randomUUID(), text: text + i + (long ? "x".repeat(900) : ""), status: "active",
+      agentId, storedBy: agentId, scope: "agent-private", epistemicStatus: "trusted",
+      vector: [1, 0], category: "fact", createdAt: now,
+    }));
+    rows.push(...pair);
+    actions.push({
+      type: "mark_redundant", id: pair[0].id, targetId: pair[1].id, aclBindings,
+      expectedRows: pair.map(row => ({
+        id: row.id, status: row.status, aclBindings, epistemicStatus: row.epistemicStatus,
+        textHash: createHash("sha256").update(row.text).digest("hex"),
+      })),
+    });
+  }
+  const ids = new Set(actions.map(compactionProposalId));
+  const ownerDir = join(baseDbPath, "agent-private");
+  mkdirSync(join(ownerDir, ".adaptive-learning"), { recursive: true });
+  writeFileSync(join(ownerDir, ".adaptive-learning", "merge-proposals.jsonl"),
+    JSON.stringify({ proposedAt: now, actions, status: "pending" }) + "\n");
+  const table = {
+    query() { return { where(sql) { return { toArray: async () => rows.filter(row => sql.includes(row.id)) }; } }; },
+  };
+  const cfg = { language: "de", review };
+  let writes = 0;
+  const ctx = {
+    cfg, baseDbPath, workspacePolicyGuard: { decision: () => ({ allowed: true }) },
+    createOwnerBoundNeoStore: p => ({ paths: { workspaceDir: join(baseDbPath, p.scope) } }),
+    pool: { withDb: (_, fn) => fn({ init: async () => true, table }) },
+    createPartitionScopedDb: db => db,
+    host: {
+      logger: { warn: line => warnings.push(line) },
+      capabilities: { reviewTransport: { owner: async () => ({
+        memoryCtx: c,
+        async send(message) {
+          if (fail) throw new Error("private provider text");
+          messages.push(message);
+        },
+      }) } },
+    },
+  };
+  const restart = () => {
+    ctx.modelReview = createModelReview({ cfg, baseDbPath, review: async (_, draft, authorize) => {
+      if (!authorize) return long ? "y".repeat(1600) : "private preview";
+      authorize();
+      writes++;
+      return "done";
+    } });
+    return createReviewButtons(ctx);
+  };
+  const buttons = restart();
+  const tap = (message, index = 0, overrides = {}) => {
+    const data = message.buttons[0][index].callback_data;
+    assert.ok(Buffer.byteLength(data) <= 64);
+    assert.match(data, /^plurr:[pr]:[0-9a-f]{48}$/);
+    return restart().click({ payload: data.slice(6), senderId, chatId: senderId, accountId, ...overrides });
+  };
+  const propose = () => ctx.modelReview.propose({
+    memoryCtx: c, tool: "memory_forget", memoryId: actions[0].id, revision: "v1",
+  }, buttons.pushModel);
+  const audit = () => readFileSync(join(baseDbPath, ".adaptive-learning", "destructive-ops.jsonl"), "utf8");
+  return { buttons, messages, tap, c, ids, restart, ctx, propose, warnings, audit, now, ownerDir, writes: () => writes };
+}
+
+test("only concrete positive Telegram peers qualify, never an allowlist or group", () => {
+  const match = { channel: "telegram", accountId };
+  const account = { allowFrom: ["42"] };
+  const config = { channels: { telegram: { accounts: { one: account } } }, bindings: [{ agentId, match }] };
+  const target = () => deriveDeliveryFromChannelConfig(agentId, config, { directOnly: true })?.to;
+  assert.equal(target(), undefined);
+  account.defaultTo = "telegram:42";
+  assert.equal(target(), "42");
+  for (const bad of ["group:42", "-42", "42:topic:8", "@other", "0"]) {
+    account.defaultTo = bad;
+    assert.equal(target(), undefined);
+  }
+  match.peer = { kind: "group", id: "-42" };
+  assert.equal(target(), undefined);
+  match.peer = { kind: "direct", id: "77" };
+  assert.equal(target(), "77");
+  for (const id of ["review.mergePush", "review.modelButtons"]) assert.equal(dashboardSetting(id).defaultValue, true);
+});
+
+test("model cards survive restarts, expose no command, and require the bound peer and the final page", async () => {
+  const f = fixture({ long: true });
+  const reply = await f.propose();
+  assert.match(reply.content[0].text, /Bestätigungskarte/);
+  assert.doesNotMatch(JSON.stringify(reply), /review-op|plurr|yyyy/);
+  assert.deepEqual(await f.propose(), reply);
+  assert.equal(f.messages.length, 1);
+  const [first] = f.messages;
+  assert.equal(first.buttons[0][0].text, "Weiter");
+  for (const fields of [{ senderId: "7" }, { chatId: "7" }, { accountId: "other" }, { payload: "confirm fake" }]) {
+    assert.equal(await f.tap(first, 0, fields), null);
+  }
+  await f.tap(first);
+  await f.tap(first);
+  assert.equal(f.messages.length, 2);
+  assert.equal(f.writes(), 0);
+  assert.equal(f.messages[1].buttons[0][0].text, "✅ Bestätigen");
+  const dir = join(f.ctx.baseDbPath, "_reviews");
+  if (process.platform !== "win32") {
+    assert.equal(statSync(dir).mode & 0o777, 0o700);
+    assert.equal(statSync(join(dir, agentId + ".pending.json")).mode & 0o777, 0o600);
+  }
+  await Promise.all([f.tap(f.messages[1]), f.tap(f.messages[1])]);
+  assert.equal(f.writes(), 1);
+  assert.equal(readFileSync(join(dir, agentId + ".pending.json"), "utf8"), "[]");
+});
+
+test("merge pages are one-use, a replay cannot reopen the proposal", async () => {
+  const f = fixture({ long: true });
+  await f.buttons.pushMerges(agentId, f.ids);
+  const [first] = f.messages;
+  assert.match(first.text, /Alpha0/);
+  assert.equal(first.buttons[0][0].text, "Weiter");
+  await f.tap(first);
+  await f.tap(first);
+  assert.equal(f.messages.length, 2);
+  assert.equal(f.messages[1].buttons[0][0].text, "✅ Übernehmen");
+  assert.match((await f.tap(f.messages[1])).text, /Angenommen/);
+  assert.match((await runMergeReview(f.ctx, f.c, ["list"])).text, /No pending/);
+});
+
+test("five individual cards, six in one summary, review sequentially or reject only the listed ids", async () => {
+  for (const count of [5, 6]) {
+    const f = fixture({ count });
+    await f.buttons.pushMerges(agentId, f.ids);
+    await f.restart().pushMerges(agentId, f.ids);
+    assert.equal(f.messages.length, count === 5 ? 5 : 1);
+    if (count === 5) continue;
+    assert.match(f.messages[0].text, /6 Merge-Vorschläge offen/);
+    assert.deepEqual(f.messages[0].buttons[0].map(b => b.text), ["Einzeln durchsehen", "Alle verwerfen"]);
+    await f.tap(f.messages[0]);
+    assert.match(f.messages[1].text, /Alpha0/);
+    await f.tap(f.messages[1], 1);
+    assert.match(f.messages[2].text, /Alpha1/);
+  }
+  const f = fixture({ count: 6 });
+  await f.buttons.pushMerges(agentId, f.ids);
+  assert.match((await f.tap(f.messages[0], 1)).text, /6 Vorschläge verworfen/);
+  assert.match((await runMergeReview(f.ctx, f.c, ["list"])).text, /No pending/);
+  await f.restart().pushMerges(agentId, f.ids);
+  assert.equal(f.messages.length, 1);
+});
+
+for (const sweep of [true, false]) test("24 h expiry never executes either operation, sweep=" + sweep, async t => {
+  const f = fixture();
+  await f.propose();
+  await f.buttons.pushMerges(agentId, f.ids);
+  t.mock.method(Date, "now", () => f.now + DAY + 1000);
+  if (sweep) await f.restart().expire(f.c);
+  assert.equal(f.messages.length, 2);
+  for (const message of f.messages) assert.match((await f.tap(message)).text, /Abgelaufen/);
+  assert.equal(f.writes(), 0);
+  assert.match(f.audit(), /model.review.expired/);
+  assert.match(f.audit(), /compaction.review.expired/);
+  assert.doesNotMatch(f.audit(), /Alpha|private preview/);
+  assert.match(readFileSync(join(f.ownerDir, "merge-reviews", [...f.ids][0] + ".jsonl"), "utf8"), /expired/);
+  assert.match(readFileSync(join(f.ctx.baseDbPath, "_reviews", agentId + ".receipts.jsonl"), "utf8"), /expired/);
+  await f.restart().pushMerges(agentId, f.ids);
+  assert.equal(f.messages.length, 2);
+});
+
+test("disabled or failed pushes preserve typed review and expiry without leaking provider errors", async t => {
+  const off = fixture({ review: { modelButtons: false, mergePush: false } });
+  const failed = fixture({ fail: true });
+  for (const f of [off, failed]) {
+    const result = await f.propose();
+    assert.match(result.content[0].text, /review-op/);
+    await f.buttons.pushMerges(agentId, f.ids);
+    assert.equal(f.messages.length, 0);
+    assert.match((await runMergeReview(f.ctx, f.c, ["list"])).text, /Record similarity/);
+    assert.doesNotMatch(JSON.stringify(f.warnings), /private provider text/);
+  }
+  assert.ok(failed.warnings.length);
+  t.mock.method(Date, "now", () => failed.now + 2 * DAY);
+  for (const f of [off, failed]) {
+    await f.buttons.expire(f.c);
+    assert.equal(f.writes(), 0);
+    assert.match(f.audit(), /model.review.expired/);
+    assert.match(f.audit(), /compaction.review.expired/);
+  }
+});

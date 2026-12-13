@@ -282,7 +282,10 @@ it("requires a verified replacement before archiving the sources", async t => {
   assert.equal(existsSync(join(outputDir, ".adaptive-learning", "memory-aliases.jsonl")), false);
 });
 
-it("the registered host command finds daily proposals in the same private namespace and confirms under the scoped DB guard", async t => {
+for (const buttons of [false, true]) it("registered daily proposals confirm under the scoped DB guard, buttons=" + buttons, async t => {
+  const sent = [];
+  let click;
+  const peer = buttons ? "42" : "owner";
   const { default: plugin } = await import("../index.js");
   const baseDbPath = prepareWin32SharedBase(makeTempDir("merge-host-db-"));
   const workspaceDir = makeTempDir("merge-host-ws-");
@@ -304,21 +307,28 @@ it("the registered host command finds daily proposals in the same private namesp
     normalizeMessageChannel: key => key?.toLowerCase(),
   };
   plugin.register({
+    config: {
+      bindings: [{ agentId, match: { channel: "telegram", accountId: "default" } }],
+      channels: { telegram: { accounts: { default: { defaultTo: "42" } } } },
+    },
+    registerInteractiveHandler(spec) { if (spec.namespace === "plurr") click = spec.handler; },
     pluginConfig: {
+      review: { mergePush: buttons },
       baseDbPath, embedding: { provider: "local-transformers", local: { dimensions: 384 } },
       merging: { enabled: false }, neo: { enabled: false }, autoCapture: false, autoRecall: false,
-      obsidianBridge: { enabled: false }, security: { allowedUserIds: ["owner"] },
+      obsidianBridge: { enabled: false }, security: { allowedUserIds: [peer] },
     },
     logger: { info() {}, debug() {}, warn() {}, error() {} },
-    runtime: { agent: { resolveAgentWorkspaceDir: async () => workspaceDir } },
+    runtime: { agent: { resolveAgentWorkspaceDir: async () => workspaceDir },
+      channel: { outbound: { loadAdapter: async () => ({ sendPayload: async msg => sent.push(msg) }) } } },
     resolvePath: path => path, registerCommand: c => commands.push(c),
     registerTool() {}, registerService() {}, on(event, fn) { if (event === "gateway_stop") stops.push(fn); },
   }, { importRouting: async () => routing });
   t.after(async () => { for (const fn of stops) await fn(); });
   const { handler } = commands.find(c => c.name === "plur1bus");
   const command = async args => (await handler({
-    agentId, senderId: "owner", channel: "telegram", accountId: "default", isAuthorizedSender: true,
-    sessionKey: "agent:agent-a:telegram:direct:owner", from: "telegram:direct:owner", to: "telegram:direct:owner",
+    agentId, senderId: peer, channel: "telegram", accountId: "default", isAuthorizedSender: true,
+    sessionKey: "agent:agent-a:telegram:direct:" + peer, from: "telegram:direct:" + peer, to: "telegram:direct:" + peer,
     getCurrentConversationBinding: () => null, args: "curation merges " + args,
   })).text;
   const run = await handler({ agentId, channel: "cron", args: "internal consolidate-daily" });
@@ -327,7 +337,14 @@ it("the registered host command finds daily proposals in the same private namesp
   assert.ok(id, JSON.stringify({ run, list }));
   const preview = await command("preview " + id);
   assert.match(preview, /Duplicate report/);
-  const reply = await command("accept " + accept(preview));
+  assert.equal(sent.length, buttons ? 1 : 0);
+  let reply;
+  if (buttons) {
+    assert.match(sent[0].text, /Duplicate report/);
+    const payload = sent[0].payload.channelData.telegram.buttons[0][0].callback_data.slice(6);
+    await click({ auth: { isAuthorizedSender: true }, isGroup: false, senderId: peer, conversationId: peer,
+      accountId: "default", callback: { payload }, respond: { editMessage: async m => { reply = m.text; } } });
+  } else reply = await command("accept " + accept(preview));
   assert.match(reply, /Accepted|Angenommen/);
   assert.doesNotMatch(await command("list"), new RegExp(id));
 });

@@ -4534,6 +4534,25 @@
       "x-tier": "advanced",
       "description": "Critical push, which classifies recent memories and sends urgent findings to the operator, with a daily limit, hidden memory types, buttons and a model route."
     },
+    "review": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mergePush": {
+          "type": "boolean",
+          "default": true,
+          "description": "Send new merge proposals to the owner's private Telegram chat."
+        },
+        "modelButtons": {
+          "type": "boolean",
+          "default": true,
+          "description": "Send private confirmation cards for memory_forget and interactive knowledge_update."
+        }
+      },
+      "readAt": "construction",
+      "x-tier": "advanced",
+      "description": "Private Telegram review cards. Turning off delivery does not disable human approval or the 24-hour expiry."
+    },
     "dailyConsolidation": {
       "type": "object",
       "additionalProperties": false,

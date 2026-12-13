@@ -59,14 +59,18 @@ function fixture(t, { knowledge } = {}) {
   const internals = internalsOf(engine);
   const tool = (name, params, fields = {}) => internals.getToolFactory()({ ...owner, workspaceDir, ...fields })
     .find(item => item.name === name).execute("model", params);
+  const sent = [];
+  let click, tools;
   function register(overrides = {}) {
     let command;
     const noop = () => {};
     plugin.register({
       pluginConfig: { ...config, ...overrides }, config: hostConfig,
-      runtime: { llm, agent: { resolveAgentWorkspaceDir: async settings => settings?.workspaceDir || workspaceDir } },
+      runtime: { llm, channel: { outbound: { loadAdapter: async () => ({ sendPayload: async m => sent.push(m) }) } }, agent: { resolveAgentWorkspaceDir: async settings => settings?.workspaceDir || workspaceDir } },
       logger: { info: noop, warn: noop, error: noop, debug: noop }, resolvePath: value => value,
-      registerTool: noop, registerService: noop, on: noop,
+      registerTool(factory, opts) { if (opts?.names?.includes("memory_forget")) tools = factory; },
+      registerInteractiveHandler(spec) { if (spec.namespace === "plurr") click = spec.handler; },
+      registerService: noop, on: noop,
       registerCommand(spec) { if (spec.name === "plur1bus") command = spec.handler; },
     }, { importRouting: async () => routing });
     return async (args, fields = {}) => (await command({
@@ -89,6 +93,18 @@ function fixture(t, { knowledge } = {}) {
   const auditPath = join(baseDbPath, ".adaptive-learning", "destructive-ops.jsonl");
   return {
     engine, workspaceDir, baseDbPath, db, seed, tool, register, run: register(), calls, auditPath,
+    sent, hostConfig,
+    hostTool: (name, args) => tools({ ...owner, workspaceDir }).find(t => t.name === name).execute("host", args),
+    tap: async (index, fields = {}) => {
+      const payload = sent[index].payload.channelData.telegram.buttons[0][0].callback_data.slice(6);
+      let result = "";
+      await click({
+        auth: { isAuthorizedSender: true }, senderId: "42", conversationId: "42", isGroup: false,
+        accountId: "default", callback: { payload, chatId: "42" },
+        respond: { editMessage: async m => { result = m.text; } }, ...fields,
+      });
+      return result;
+    },
     knowledgePath: join(workspaceDir, "memory", "KNOWLEDGE.md"),
     audit: () => readFileSync(auditPath, "utf8").trim().split("\n").map(line => JSON.parse(line)),
   };
@@ -120,7 +136,8 @@ test("a model obtains no nonce or plaintext, only human preview in the same priv
     { agentId: "other", sessionKey: "agent:other:telegram:default:direct:42" },
     { origin: "subagent" }, { origin: "operator" }, { background: true }, { isAuthorizedSender: false },
     { isAuthorizedSender: undefined }, { inputProvenance: { kind: "inter_session" } },
-    { inputProvenance: { kind: "internal_system" } }, { source: "subagent" }, { gatewayClientScopes: ["operator.admin"] },
+    { inputProvenance: { kind: "internal_system" } }, { source: "subagent" }, { source: "assistant" }, { source: "model" }, { message: { role: "assistant" } },
+    { message: { from: { is_bot: true } } }, { gatewayClientScopes: ["operator.admin"] },
   ]) {
     assert.doesNotMatch(await f.run(proposalId, fields), /garden meeting|review-op confirm/);
   }
@@ -267,4 +284,35 @@ test("one actor cannot exhaust all agents' review slots and retries reuse the sa
   for (let i = 2; i <= 8; i++) assert.notEqual(token(propose("one", "v" + i)), first);
   assert.match(propose("one", "v9").content[0].text, /queue full/);
   assert.notEqual(token(propose("two", "v1")), first);
+});
+
+test("registered Telegram handler rejects foreign events and model text, rechecks both tools after registration changes", async t => {
+  const f = fixture(t);
+  f.hostConfig.bindings = [{ agentId, match: { channel: "telegram", accountId: "default" } }];
+  f.hostConfig.channels.telegram.accounts = { default: { defaultTo: "42" } };
+  f.register({ language: "en" });
+  const memoryId = await f.seed("Review before removal.");
+  const answer = await f.hostTool("memory_forget", { memoryId });
+  assert.match(answer.content[0].text, /Confirmation card/);
+  assert.doesNotMatch(JSON.stringify(answer), /review-op|plurr|Review before/);
+  assert.equal(f.sent[0].to, "42");
+  assert.match(f.sent[0].text, /Review before removal/);
+  const nonce = f.sent[0].payload.channelData.telegram.buttons[0][0].callback_data;
+  for (const fields of [{ isGroup: true }, { senderId: "7" }, { conversationId: "7" },
+    { accountId: "two" }, { auth: { isAuthorizedSender: false } }]) assert.equal(await f.tap(0, fields), "");
+  assert.doesNotMatch(await f.run("confirm " + nonce, { source: "assistant" }), /forgotten/);
+  assert.equal((await f.db.getById(memoryId)).status, "active");
+  await f.db.update(memoryId, { text: "Changed after delivery." });
+  f.register({ language: "en" });
+  assert.match(await f.tap(0), /stale/);
+  assert.equal((await f.db.getById(memoryId)).status, "active");
+  await f.hostTool("memory_forget", { memoryId });
+  assert.match(await f.tap(1), /forgotten/);
+  assert.doesNotMatch(await f.tap(1), /forgotten/);
+  assert.equal((await f.db.getById(memoryId)).status, "deleted");
+  await f.hostTool("knowledge_update", { note: "Review this update." });
+  assert.match(f.sent[2].text, /Replace KNOWLEDGE/);
+  assert.equal(existsSync(f.knowledgePath), false);
+  assert.match(await f.tap(2), /KNOWLEDGE.md updated/);
+  assert.match(readFileSync(f.knowledgePath, "utf8"), /The reviewed update/);
 });
