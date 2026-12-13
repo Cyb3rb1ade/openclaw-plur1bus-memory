@@ -51,14 +51,16 @@ export function createReviewButtons(ctx) {
     const path = resolveInside(tickets(), hash(nonce) + ".json");
     const ticket = { ...state, agentId: c.agentId, sessionKey: c.sessionKey, binding: routeKey(c) };
     writeFileSync(path, JSON.stringify(ticket), { mode: 0o600, flag: "wx", flush: true });
-    const button = (key, choice, style) => ({
-      text: t("review." + key, { lang }), callback_data: REVIEW_NAMESPACE + ":" + choice + ":" + nonce, style,
+    const button = (text, choice, style) => ({
+      text, callback_data: REVIEW_NAMESPACE + ":" + choice + ":" + nonce, style,
     });
-    const primary = ids ? "start" : next ? "next" : model ? "confirm" : "accept";
+    const primary = ids ? t("review.start", { lang }) : next ? t("review.next", { lang })
+      : model ? t("review.confirm", { lang }) : t("review.accept", { lang });
+    const reject = ids ? t("review.all", { lang }) : t("review.reject", { lang });
     try {
       await withTimeout(route.send({
         text: text + "\n\n" + t("review.hint", { lang }),
-        buttons: [[button(primary, "p", "success"), button(ids ? "all" : "reject", "r", "danger")]],
+        buttons: [[button(primary, "p", "success"), button(reject, "r", "danger")]],
       }), 5000, "review delivery");
       return true;
     } catch (error) {
