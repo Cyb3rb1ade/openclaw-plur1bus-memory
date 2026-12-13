@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { buildRemPartitions } from "../../lib/dreaming/rem-dream.js";
 import { applyReviewedCompaction, inspectCompactionProposal, isCompactionProposalFor } from "../../lib/jobs/memory-compaction.js";
+import { chatContextFromSessionKey, effectiveSensitivity } from "../../lib/recall-context.js";
 import { isSuppressedType } from "../../lib/critical-review.js";
 import { acquireJobLock, releaseJobLock } from "../../lib/job-lock.js";
 import { ensurePrivateDir } from "../../lib/private-fs.js";
@@ -94,7 +95,11 @@ function preview(memoryCtx, item, current, page, binding, de) {
   const { action, id, partition } = item;
   const body = [
     describe(action.type, de),
-    ...current.rows.map((row, i) => (i ? "B " : "A ") + row.id + "\n" + quoteReviewText(row.text)),
+    ...current.rows.map((row, i) => {
+      const { kind } = chatContextFromSessionKey(row.sessionKey);
+      const level = effectiveSensitivity(row).sensitivity || (de ? "nicht eingestuft" : "unclassified");
+      return [(i ? "B " : "A ") + row.id, kind, level].join(" · ") + "\n" + quoteReviewText(row.text);
+    }),
     ...(action.type === "merge" ? [(de ? "Neue Erinnerung\n" : "New memory\n") + quoteReviewText(action.mergedText)] : []),
   ].join("\n\n");
   const pages = body.match(/[\s\S]{1,1400}/gu);

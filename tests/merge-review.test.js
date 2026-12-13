@@ -21,7 +21,7 @@ const parseId = text => text.match(/^([a-f0-9]{24}) ·/m)?.[1];
 const accept = text => text.match(/merges accept ([a-f0-9-]{36})/)?.[1];
 
 async function fixture(t, { scope = "agent-private", same = false, disjoint = false, daily = false,
-  extra = {}, mergedText = MERGED } = {}) {
+  extra = {}, second = {}, blocked = false, mergedText = MERGED } = {}) {
   const baseDbPath = join(makeTempDir("merge-review-"), "db");
   t.after(() => resetProcessSingleton("plur1bus.merge-review.v1"));
   const workspaceDir = makeTempDir("merge-chat-");
@@ -41,7 +41,7 @@ async function fixture(t, { scope = "agent-private", same = false, disjoint = fa
   };
   const a = { ...row, id: randomUUID(), createdAt: NOW, validFrom: 10, validUntil: 20 };
   const b = { ...row, id: randomUUID(), text: same ? row.text : row.text + " starts at midnight", createdAt: NOW - 1000,
-    validFrom: disjoint ? 25 : 15, validUntil: 30 };
+    validFrom: disjoint ? 25 : 15, validUntil: 30, ...second };
   await db.store(a);
   await db.store(b);
   const createOwnerBoundNeoStore = p => ({ aclBindings: p, paths: { workspaceDir: join(baseDbPath, "neo", p.key) } });
@@ -57,6 +57,11 @@ async function fixture(t, { scope = "agent-private", same = false, disjoint = fa
     : await runMemoryCompaction(db, {
       ...opts, autoApply: false, llmCfg: {}, proposalSink: { outputDir, aclBindings: partition },
     });
+  if (blocked) {
+    assert.equal(result.planned, 0, JSON.stringify(result));
+    assert.equal(await db.table.countRows("status = 'active'"), 2);
+    return;
+  }
   assert.equal(result.proposalsPersisted, 1, JSON.stringify(result));
   const journal = join(outputDir, ".adaptive-learning", "merge-proposals.jsonl");
   const entry = JSON.parse(readFileSync(journal, "utf8"));
@@ -313,4 +318,39 @@ it("the registered host command finds daily proposals in the same private namesp
   const reply = await command("accept " + accept(preview));
   assert.match(reply, /Accepted|Angenommen/);
   assert.doesNotMatch(await command("list"), new RegExp(id));
+});
+
+const dm = { sessionKey: "agent:agent-a:telegram:one:direct:u1", origin: "dm", sensitivity: "confidential" };
+const group = { sessionKey: "agent:agent-a:telegram:one:group:-100", origin: "group", sensitivity: "banal" };
+for (const [label, other] of Object.entries({
+  group, missing: { sessionKey: "" }, peer: { sessionKey: dm.sessionKey + "2" }, origin: { origin: "group" },
+})) {
+  it("compaction refuses mixed chat bindings before proposing a merge: " + label, async t => {
+    await fixture(t, { extra: { ...dm, ...other }, second: dm, blocked: true });
+  });
+}
+
+it("a legacy proposal cannot be accepted after the private target becomes a group row", async t => {
+  const { command, db, a, entry, journal } = await fixture(t, { extra: dm });
+  for (const row of entry.actions[0].expectedRows) delete row.contextHash;
+  writeFileSync(journal, JSON.stringify(entry) + "\n");
+  const id = parseId(await command());
+  const nonce = accept(await command("preview " + id));
+  assert.ok(nonce);
+  await db.table.update({ where: "id = '" + a.id + "'", values: group });
+  assert.doesNotMatch(await command("accept " + nonce), /^Accepted/);
+  assert.doesNotMatch(await command("preview " + id), /merges accept/);
+  assert.equal(await db.table.countRows("status = 'active'"), 2);
+});
+
+it("threads of one DM share a chat and the stricter sensitivity survives the review", async t => {
+  const { command, db } = await fixture(t, { extra: { ...dm, sensitivity: "personal" },
+    second: { ...dm, sessionKey: dm.sessionKey + ":thread:7" } });
+  const preview = await command("preview " + parseId(await command()));
+  assert.match(preview, /direct · personal/);
+  assert.match(preview, /direct · confidential/);
+  assert.match(await command("accept " + accept(preview)), /^Accepted/);
+  const [active] = await db.table.query().where("status = 'active'").toArray();
+  assert.equal(active.sensitivity, "confidential");
+  assert.equal(active.sessionKey, dm.sessionKey);
 });
