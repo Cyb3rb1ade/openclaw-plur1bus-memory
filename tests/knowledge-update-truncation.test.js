@@ -801,3 +801,59 @@ test("unknown final fallback aborts without writing or exposing provider errors"
   assert.ok(f.warnings.some(w => w.includes("unbekanntes Modell " + opus)));
   assert.doesNotMatch(f.warnings.join("\n"), /Schneider|Hetzner|produce this consolidation/);
 });
+
+for (const code of ["LLM_COMPLETION_NOT_AUTHORIZED", "LLM_COMPLETION_ABORTED", "LLM_COMPLETION_TIMEOUT"]) {
+  test(`structured ${code} ends the chain even when the error says unknown model`, async (t) => {
+    const budget = { ...fallbackBudget, knowledgeFallbackModels: [opus, "provider/unreached"] };
+    const f = fixture(t, { initialBody: realisticBody, budget });
+    f.seed(CARD_A);
+    f.state.behavior = (p) => {
+      if (p.model === haiku) return { text: "", stopReason: "refusal" };
+      throw Object.assign(new Error("Unknown model: " + opus), { code });
+    };
+    await f.run();
+    assert.deepEqual(f.calls.map(p => p.model), [haiku, opus]);
+    assert.equal(f.read(), realisticBody);
+    assert.equal(f.queue().length, 1);
+  });
+}
+
+test("an implicit primary reported by the host is skipped in the fallback list", async (t) => {
+  const budget = { knowledgeFallbackModels: ["vendor/primary", opus] };
+  const f = fixture(t, { initialBody: realisticBody, budget });
+  f.seed(CARD_A);
+  f.state.behavior = p => p.model === opus
+    ? { text: realisticBody + "\n- " + CARD_A, stopReason: "stop" }
+    : { text: "", model: "primary", provider: "vendor", stopReason: "refusal" };
+  await f.run();
+  assert.deepEqual(f.calls.map(p => p.model), [undefined, opus]);
+  assert.equal(f.queue().length, 0);
+});
+
+test("an unstopped near-limit update is neither accepted nor replayed on the next run", async (t) => {
+  const f = fixture(t, { initialBody: realisticBody });
+  f.seed(CARD_A);
+  const text = realisticBody + "\n- " + CARD_A;
+  f.state.behavior = p => ({ text, usage: { outputTokens: p.maxTokens - 1 } });
+  const first = await f.run();
+  assert.match(first.content[0].text, /reason=output-at-limit/);
+  assert.equal(f.read(), realisticBody);
+  f.state.behavior = () => ({ text, stopReason: "stop" });
+  await f.run();
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.queue().length, 0);
+});
+
+test("a missing card gets a fresh provider attempt on each identical integration", async (t) => {
+  const f = fixture(t, { initialBody: realisticBody });
+  f.seed(CARD_A);
+  f.state.behavior = () => ({ text: realisticBody, stopReason: "stop" });
+  await f.run();
+  await f.run();
+  assert.equal(f.queue()[0].verifyFailures, 2);
+  f.state.behavior = () => ({ text: realisticBody + "\n- " + CARD_A, stopReason: "stop" });
+  await f.run();
+  assert.equal(f.calls.length, 3);
+  assert.match(f.read(), /Hetzner Falkenstein/);
+  assert.equal(f.queue().length, 0);
+});

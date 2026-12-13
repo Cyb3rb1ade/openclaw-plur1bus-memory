@@ -73,7 +73,7 @@ async function callLlm(messages, llmCfg) {
  * @param {object} llmCfg
  * @param {string} agentId
  * @param {string} purpose
- * @param {object} overrides `validateResult(text) => boolean` is not a model option: it
+ * @param {object} overrides `validateResult(text, result) => boolean` is not a model option: it
  *   moves into the cache context, and the cache stores and replays only text it accepts.
  * @param {{agentId?: string, runtimeLlm?: object, signal?: AbortSignal}} [callContext]
  * @returns {object}

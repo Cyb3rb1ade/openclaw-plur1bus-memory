@@ -11,16 +11,17 @@ import {
 } from "../lib/llm-result-cache.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
-function makeResponse({ text, reasoningContent, usage, finishReason, stopDetails }) {
+function makeResponse({ text, reasoningContent, usage, finishReason, stopDetails, stopReason, refusal }) {
   return {
     id: "chatcmpl-test",
     object: "chat.completion",
     created: 1_700_000_000,
     model: "m",
+    stop_reason: stopReason,
     choices: [{
       index: 0,
       message: {
-        role: "assistant",
+        role: "assistant", refusal,
         content: text ?? null,
         ...(reasoningContent === undefined ? {} : { reasoning_content: reasoningContent }),
       },
@@ -291,4 +292,20 @@ test("direct calls forward only the category and never cache a refusal with vali
   assert.equal((await run()).text, "# Updated file");
   assert.equal((await run()).text, "# Updated file");
   assert.equal(calls.length, 2);
+});
+
+test("a normal envelope cannot mask a truncated or refused choice, and truncation wins", async () => {
+  const calls = [];
+  const OpenAI = makeFakeOpenAI(calls, [
+    { text: "blocked", finishReason: "refusal", stopReason: "stop" },
+    { text: "cut", finishReason: "length", stopReason: "stop" },
+    { text: "cut", finishReason: "refusal", stopReason: "max_tokens", refusal: "declined" },
+    { text: "complete" },
+  ]);
+  const resultCache = createLlmResultCache();
+  const cfg = withLlmResultCacheContext({ model: "vendor/m" }, "main", LLM_RESULT_CACHE_PURPOSES.KNOWLEDGE_UPDATE);
+  const run = () => callLlmDetailed([], cfg, { OpenAI, resultCache });
+  for (const stop of ["refusal", "length", "length", "stop"]) assert.equal((await run()).stopReason, stop);
+  assert.equal((await run()).text, "complete");
+  assert.equal(calls.length, 4);
 });
