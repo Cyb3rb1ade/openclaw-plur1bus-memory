@@ -5,8 +5,8 @@ automatically captures messages into a per-agent LanceDB store, retrieves
 relevant memories for later turns, and can mirror memory cards to an
 Obsidian vault for browsing and review.
 
-**PLUR1BUS 7.27.3** ·
-[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.27.3) ·
+**PLUR1BUS 7.27.4** ·
+[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.27.4) ·
 [GitHub Packages](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/pkgs/npm/plur1bus-memory) ·
 [ClawHub](https://clawhub.ai/plugins/@cyb3rb1ade/plur1bus-memory)
 
@@ -103,7 +103,7 @@ This behavior was checked with Telegram. Other channels are unverified.
 Install the pinned release through ClawHub.
 
 ```bash
-openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.27.3
+openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.27.4
 ```
 
 For GitHub Packages, use an npm configuration with read access to the
@@ -112,9 +112,9 @@ it through OpenClaw.
 
 ```bash
 npm pack --@cyb3rb1ade:registry=https://npm.pkg.github.com \
-  @cyb3rb1ade/plur1bus-memory@7.27.3
+  @cyb3rb1ade/plur1bus-memory@7.27.4
 openclaw plugins install \
-  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.27.3.tgz \
+  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.27.4.tgz \
   --force --accept-capabilities
 ```
 
@@ -255,31 +255,32 @@ confirmation once its key is set up, the level Aware switches the filter off, an
 
 ## Measurements
 
-Latest overall status: the last full run is PLUR1BUS 7.21.11 (2026-12-01) with LOCOMO 79.9 %, LongMemEval-S 93.6 % and GroupMemBench 63.7 %. A paired LOCOMO check on 7.27.0 (180 questions, 78.9 % against 79.4 % for 7.21.11 on the same questions, difference -0.56 pp) stayed within the pre-registered 3 pp limit, so these numbers stand as current; LongMemEval-S and GroupMemBench were not re-run, and releases 7.21.12 to 7.26.2 have only targeted checks. Every measurement, what it can be compared with and what was not measured is listed in [docs/benchmarks.md](docs/benchmarks.md).
+**[LOCOMO J-score of 89.35 % on PLUR1BUS 7.27.3](docs/benchmarks.md#locomo-full-run-on-7273-2026-12-13)**
+(2026-12-13). Using Mem0’s standard instructions, `gpt-6.3-astra` accepted
+1,376 of 1,540 answers across all ten conversations (categories 1–4).
+With the stricter LongMemEval instructions, the same answers scored
+79.42 %. The earlier 79.9 % on 7.21.11 also used the strict instructions.
 
-The 7.22.0 provenance check followed three distinct messages from capture
-through LanceDB to the prompt in German and English. All three retained
-their own citations in each language, up from one per language on 7.21.23.
-This measures source attribution. [Release measurements](bench/findings/message-provenance-7.22.0.md)
+LongMemEval-S and GroupMemBench retain their 7.21.11 results from
+2026-12-01, each with its own standard judge instructions. See the
+[benchmark protocols and comparisons](docs/benchmarks.md) for details.
 
-Full run with PLUR1BUS 7.21.11 on 2026-12-01: every LOCOMO conversation,
-LongMemEval-S with the full history, and all four GroupMemBench domains.
-One recall per question in the production configuration (embeddings
-`text-embedding-3-large`, reranker `rerank-v5.0-fast`, full-text arm on,
-100 candidates, 30 memories in the prompt). Answer model `gpt-6.2-sol`,
-judge `gpt-6.1-terra`. The measurement harness is in [bench/](bench/).
+The [measurement harness](bench/) ran one recall per question with
+`text-embedding-3-large`, `rerank-v5.0-fast`, the lexical arm enabled,
+100 candidates and up to 30 memories in the prompt. The answer model
+was `gpt-6.2-sol`. The 7.21.11 run used `gpt-6.1-terra` as judge.
 
-| Benchmark | Scope | Questions | Accuracy (95 % interval) |
-| --- | --- | ---: | --- |
-| LOCOMO | all ten conversations, categories 1–4 | 1,540 | 79.9 % (77.9–81.9) |
-| LongMemEval-S | full history per question | 500 | 93.6 % (91.4–95.6) |
-| GroupMemBench | four domains, six question types, three answers per question | 715 | 63.7 % (60.3–67.2) |
+| Benchmark | Version | Scope | Questions | Result |
+| --- | --- | --- | ---: | --- |
+| LOCOMO | 7.27.3 | all ten conversations, categories 1–4 | 1,540 | 89.35 % (Mem0 J-score) |
+| LongMemEval-S | 7.21.11 | full history per question | 500 | 93.6 % (91.4–95.6) |
+| GroupMemBench | 7.21.11 | four domains, six question types, three answers per question | 715 | 63.7 % (60.3–67.2) |
 
-By category:
+### Results by category
 
-- **LOCOMO:** cat. 1 63.1 % (282), cat. 2 79.4 % (321), cat. 3 42.7 % (96),
-  cat. 4 89.9 % (841). Category 5 (446 adversarial questions with a
-  separate answer field) is excluded.
+- **LOCOMO J-score** for cat. 1 was 90.43 % (282), cat. 2 86.29 % (321),
+  cat. 3 58.33 % (96) and cat. 4 93.70 % (841). Category 5 (446 adversarial
+  questions with a separate answer field) is excluded.
 - **LongMemEval-S:** knowledge update 97.4 % (78), multi-session 86.5 %
   (133), single-session assistant 96.4 % (56), preference 96.7 % (30),
   user 98.6 % (70), temporal reasoning 94.0 % (133).
@@ -297,15 +298,22 @@ group header to the reranker, as in 7.21.16, gained 1.5 percentage points
 overall (0.0 to 3.0) and 5.7 points on changed facts (1.3 to 10.4) in the
 paired comparison against reranking with the header.
 
-Intervals are percentile bootstraps over questions. On GroupMemBench, 12
-of 2,145 answers failed with an error of the answer model (four
-questions) and count as wrong.
+The 95 % intervals use percentile bootstraps over questions. On
+GroupMemBench, the answer model failed on 12 of 2,145 answers (four
+questions). Those answers count as wrong.
 
-The answer model, the LLM judge and the setup are specific to this run,
+The answer model, the LLM judge and the setup are specific to each run,
 and the results have not been independently reproduced. Published
 figures of other systems differ in dataset variant, excluded questions,
 retrieval budget, answer model and judge, so these numbers provide no
 basis for a ranking.
+
+### Source attribution
+
+The 7.22.0 provenance check followed three distinct messages from capture
+through LanceDB to the prompt in German and English. All three retained
+their own citations in each language, up from one per language on 7.21.23.
+This measures source attribution. [Release measurements](bench/findings/message-provenance-7.22.0.md)
 
 ## Operations
 

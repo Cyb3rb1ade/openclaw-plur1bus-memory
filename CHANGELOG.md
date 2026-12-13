@@ -7,6 +7,17 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.27.4] — 2026-12-13
+
+### Geändert
+
+- **LOCOMO** – Der [Gesamtlauf auf 7.27.3](docs/benchmarks.md#locomo-full-run-on-7273-2026-12-13) erreichte bei 1.540 Fragen einen J-Score von 89,35 % nach Mem0-Standard.
+
+### Behoben
+
+- **Medien-Re-Embedding (#324)** – Räumt Lance während des Kopierens eine Transaktionsdatei auf, läuft das Re-Embedding weiter. Die Größenschätzung zählt die verschwundene Datei mit 0 Bytes.
+- **Ausweichmodelle und Cache für KNOWLEDGE.md (#326)** – Bei Zugriffsfehlern, Abbruch oder Timeout gibt `knowledge_update` den Inhalt an kein Ausweichmodell weiter. Endgültige Stoppsignale bleiben erhalten. `knowledge_update` prüft Cache-Einträge bei der Aufnahme und vor jeder Wiederverwendung erneut.
+
 ## [7.27.3] — 2026-12-12
 
 ### Hinzugefügt

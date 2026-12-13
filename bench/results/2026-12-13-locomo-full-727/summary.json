@@ -1,0 +1,77 @@
+{
+  "benchmark": "LOCOMO",
+  "date": "2026-12-13",
+  "version": "7.27.3",
+  "commit": "f19b8cd030a709ba625ac73131814b31f5426e14",
+  "n": 1540,
+  "correct": 1376,
+  "jScorePct": 89.35,
+  "strictCorrect": 1223,
+  "strictPct": 79.42,
+  "errors": 0,
+  "categories": {
+    "locomo-cat1": {
+      "n": 282,
+      "correct": 255,
+      "jScorePct": 90.43,
+      "strictCorrect": 174,
+      "strictPct": 61.7
+    },
+    "locomo-cat2": {
+      "n": 321,
+      "correct": 277,
+      "jScorePct": 86.29,
+      "strictCorrect": 257,
+      "strictPct": 80.06
+    },
+    "locomo-cat3": {
+      "n": 96,
+      "correct": 56,
+      "jScorePct": 58.33,
+      "strictCorrect": 40,
+      "strictPct": 41.67
+    },
+    "locomo-cat4": {
+      "n": 841,
+      "correct": 788,
+      "jScorePct": 93.7,
+      "strictCorrect": 752,
+      "strictPct": 89.42
+    }
+  },
+  "protocol": {
+    "conversations": 10,
+    "answersPerQuestion": 1,
+    "weighting": "Each question counts once under each prompt.",
+    "answerModel": "gpt-6.2-sol",
+    "judgeModel": "gpt-6.3-astra",
+    "judgeEffort": "medium",
+    "jScorePrompt": {
+      "source": "mem0ai/mem0",
+      "commit": "aae5989e",
+      "file": "llm_judge.py",
+      "verbatim": true
+    },
+    "strictPrompt": "LongMemEval multi-session",
+    "embeddings": "text-embedding-3-large",
+    "embeddingDimensions": 3072,
+    "reranker": "rerank-v5.0-fast",
+    "candidateTopK": 100,
+    "topN": 30,
+    "lexicalArm": {
+      "enabled": true,
+      "timeoutMs": 2000
+    },
+    "render": "prod",
+    "referenceTime": "Last shifted session with messages + 24 hours (UTC)",
+    "validAt": "referenceTime",
+    "numericGoldYears": "Four numeric years shifted from 2022 to 2024."
+  },
+  "cost": {
+    "cohereTokens": 7338291,
+    "cohereCalls": 1236,
+    "embeddingTokens": 291768,
+    "embeddingCalls": 1601,
+    "jevCalls": 19
+  }
+}

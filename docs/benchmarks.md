@@ -14,15 +14,14 @@ This page lists the measurements of the PLUR1BUS recall pipeline that are publis
 
 | Benchmark | Latest result | Version, date | Section |
 | --- | --- | --- | --- |
-| LOCOMO, categories 1–4, all ten conversations (1,540 questions) | 79.9 % (77.9–81.9) | 7.21.11, 2026-12-01 | [Overall](#overall-measurements-locomo-longmemeval-groupmembench) |
+| LOCOMO, categories 1–4, all ten conversations (1,540 questions) | **89.35 % J-score** (Mem0) | 7.27.3, 2026-12-13 | [Full run](#locomo-full-run-on-7273-2026-12-13) |
 | LongMemEval-S, full history (500 questions) | 93.6 % (91.4–95.6) | 7.21.11, 2026-12-01 | [Overall](#overall-measurements-locomo-longmemeval-groupmembench) |
 | GroupMemBench, four domains (715 questions) | 63.7 % (60.3–67.2) | 7.21.11, 2026-12-01 | [Overall](#overall-measurements-locomo-longmemeval-groupmembench) |
 | Reranker without group header, paired against production capture (711 questions) | +1.5 pp (0.0 to +3.0) | 7.21.11 replay, shipped in 7.21.16 | [Overall](#reranker-without-the-group-header-x3-2026-12-01) |
 | Decision-model recall filter, offline removal rate at 0.7 (52 questions) | 8 of 1,560 documents (0.51 %), no gold card removed | 7.26.2, 2026-12-10 | [Recall filter](#recall-filter-quick-test-7262) |
 | Media space, text to image / text to audio R@5 | 98.2 % / 96.0 % (single spoken words 87.4 %, below the 90 % gate; audio to text 75.5 %) | 7.27.0 (unreleased), 2026-12-12 | [Media](#media-space-measurement-mac-1212) |
 
-The numbers for LOCOMO, LongMemEval-S and GroupMemBench are those of 7.21.11. They are the current published numbers: a paired LOCOMO check on 7.27.0 (180 questions, 78.9 % against 79.4 % for 7.21.11 on the same questions) found no difference beyond the pre-registered limit of 3 pp, see [7.27.0 paired LOCOMO check](#7270-paired-locomo-check-2026-12-12). LongMemEval-S and GroupMemBench were not re-run. Other targeted checks are listed under [Not measured](#not-measured).
-
+LongMemEval-S and GroupMemBench retain their 7.21.11 results. Each used its own standard judge instructions. Only LOCOMO was rerun in full on 7.27.3.
 
 ## Overall measurements (LOCOMO, LongMemEval, GroupMemBench)
 
@@ -30,22 +29,43 @@ This section lists every overall measurement of the recall pipeline that was run
 
 ### Which numbers are comparable
 
-The harness changed answer model, judge, question set and recall budget between generations. Compare only within a generation (same column values below).
+For direct comparisons, match the question set, models, judge instructions, date handling and recall budget.
 
 | Generation | Period | Question set | Answer / judge | Recall budget (prompt / pool) | Comparable with |
 | --- | --- | --- | --- | --- | --- |
 | A. Early runs | 2026-09-18 to 09-20 | LOCOMO, 10 conversations, categories 1–4 = 1,540 questions (1,986 with category 5); LongMemEval **oracle**, 500 questions | `gpt-5.6-luna` / `gpt-5.6-terra`, or DeepSeek (`deepseek-flash` / `deepseek-v4-pro`) | 12 or 15 or 30 | Only inside this generation. Dates not shifted. |
 | B. Measurement state 7.20.x–7.21.1 | 2026-11-23 to 11-25 | LOCOMO conversations 44, 47, 50 only, categories 1–4 = 431 questions; LongMemEval oracle, **100** questions; dates shifted to 2026 | DeepSeek (`deepseek-flash` / `deepseek-v4-pro`) | 15 / 40, later 30 / 100 | Only inside this generation. Not with A (other model, other questions) and not with C. |
 | C. Full run 7.21.11 | 2026-12-01 | LOCOMO **all ten** conversations, categories 1–4 = 1,540; LongMemEval-**S** (full history), 500; GroupMemBench, four domains, 715 | `gpt-6.2-sol` / `gpt-6.1-terra` (Codex) | 30 / 100, lexical arm on, `rerank-v5.0-fast` | Only inside this generation. |
-
-What this means in practice:
+| D. LOCOMO full run 7.27.3 | 2026-12-13 | All ten conversations, categories 1–4 = 1,540 | `gpt-6.2-sol` / `gpt-6.3-astra` (medium) | 30 / 100, lexical arm on, `rerank-v5.0-fast` | Same answers scored with Mem0 and strict LongMemEval instructions. |
 
 - **LOCOMO 79.9 % (C) is not an improvement over 74.7 % (B).** The question set grew from 431 to 1,540, the answer model and judge changed, and the seven added conversations were never measured before. The same holds for LongMemEval: 93.6 % on the full-history S variant (C, 500 questions) is not comparable with 94 % on the oracle variant (B, 100 questions), nor with 83.8 % (A, oracle, 500 questions, other model).
 - **LongMemEval oracle vs. S:** oracle contains only the evidence sessions; S contains the full history (about 115,000 tokens per question). Oracle numbers measure answering, S numbers also measure finding.
 - **Category 5 of LOCOMO** (446 adversarial questions with a separate answer field) is not part of the headline numbers of any generation here (all use categories 1–4). Numbers that include it (marked "with cat. 5") must not be set beside the others.
 - **GroupMemBench has no earlier overall run.** Its first full result is generation C. A single-domain pilot (Technology only, 213 questions, 7.21.8–7.21.9) exists and is not an overall measurement.
 - **Published figures of other systems** use other dataset variants, exclusions, retrieval budgets, models and judges. These numbers give no basis for a ranking.
-- **No full overall run since 7.21.11.** For 7.21.12–7.26.2 only targeted checks exist (for example the 7.22.0 message provenance check and a 7.26.2 recall-filter quick test on GroupMemBench). 7.27.0 was checked with a paired LOCOMO sample (see the section below), which confirmed the 7.21.11 LOCOMO number within the pre-registered limit; the 7.21.11 numbers (2026-12-01) remain the published baseline.
+- **LOCOMO scoring changed between C and D.** The 79.9 % in C used the strict LongMemEval instructions. Comparing it directly with the Mem0 J-score in D would mix changes in scoring, date handling and plugin version.
+
+### LOCOMO full run on 7.27.3 (2026-12-13)
+
+PLUR1BUS 7.27.3 (`f19b8cd0`) scored **89.35 %** on the Mem0 J-score. This is the usual comparison metric for LOCOMO because it uses the same grading instructions as Mem0’s published evaluation. The judge scores each answer against the reference answer. The percentage is the share it accepts across all ten conversations, with each question counting once.
+
+| Category | Questions | Mem0 J-score | Strict (LongMemEval) |
+| --- | ---: | ---: | ---: |
+| 1 | 282 | 90.43 % (255/282) | 61.70 % (174/282) |
+| 2 | 321 | 86.29 % (277/321) | 80.06 % (257/321) |
+| 3 | 96 | 58.33 % (56/96) | 41.67 % (40/96) |
+| 4 | 841 | 93.70 % (788/841) | 89.42 % (752/841) |
+| **Overall** | **1,540** | **89.35 % (1,376/1,540)** | **79.42 % (1,223/1,540)** |
+
+**Retrieval and answers.** The harness captured all ten conversations afresh with `text-embedding-3-large` (3,072 dimensions). Each question triggered one recall with the lexical arm enabled (2,000 ms), `candidateTopK` 100, `rerank-v5.0-fast` and `topN` 30. The answer model `gpt-6.2-sol` received the production prompt and answered once per question.
+
+**Judging.** For each answer, `gpt-6.3-astra` (medium reasoning effort) applied two prompts separately. The J-score uses the prompt verbatim from [`mem0ai/mem0@aae5989e`, `evaluation/metrics/llm_judge.py`](https://github.com/mem0ai/mem0/blob/aae5989e/evaluation/metrics/llm_judge.py). The strict column uses the LongMemEval multi-session instructions, which can reject qualified or partial answers. All 1,540 answers received both verdicts. The difference between columns measures the effect of the judge instructions on those same answers.
+
+**Dates.** The harness set the reference time to 24 hours after the last shifted session with messages in each conversation. Recall used that time for `validAt`, and the rendered context and answer prompt used it for “now”. The harness also shifted four numeric reference years from 2022 to 2024. The [date and judge check](#date-handling-and-judge-check-2026-12-12) explains these corrections.
+
+**Costs.** Cohere billed 7,338,291 reranker input tokens across 1,236 calls. OpenAI embeddings used 291,768 tokens across 1,601 calls. JEV handled 19 calls. The ledgers record usage only, with no price for answer or judge calls under the subscription. [Aggregate results](../bench/results/2026-12-13-locomo-full-727/summary.json)
+
+**Historical comparison.** Run T on 7.21.11 (2026-12-01) scored 79.9 % (1,230/1,540) under the strict instructions. The corresponding 7.27.3 score was 79.42 % (1,223/1,540). The judge model and date handling also changed, so the seven-answer difference cannot be attributed to the plugin alone.
 
 ### Full run, 2026-12-01 (generation C)
 
@@ -53,7 +73,7 @@ PLUR1BUS 7.21.11 (commit `c5c0be1a`), full scope. One recall per question in the
 
 | Date | Version | Protocol | Metric | Result | Decision |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-01 | 7.21.11 | LOCOMO, all ten conversations, categories 1–4, one answer per question | Accuracy, n = 1,540 | 79.9 % (77.9–81.9), 0 failed slots | Baseline for later changes |
+| 2026-12-01 | 7.21.11 | LOCOMO, all ten conversations, categories 1–4, one answer per question | Strict LongMemEval accuracy, n = 1,540 | 79.9 % (77.9–81.9), 0 failed slots | Historical run T |
 | 2026-12-01 | 7.21.11 | LongMemEval-S, full history, one answer per question | Accuracy, n = 500 | 93.6 % (91.4–95.6), 0 failed slots, 2 full-text timeouts | Baseline |
 | 2026-12-01 | 7.21.11 | GroupMemBench, C2 (production capture with author and channel header), three answers per question | Accuracy, n = 715 | 63.7 % (60.3–67.2), 12 of 2,145 slots failed (count as 0) | Headline GroupMemBench figure |
 | 2026-12-01 | 7.21.11 | GroupMemBench, C1 (earlier header-free capture), three answers per question | Accuracy, n = 715 | 64.7 % (61.3–68.1), 0 failed slots | Comparison only |
@@ -142,7 +162,7 @@ Do not put numbers from different rows side by side unless the protocol matches.
 - Technology was used for development and calibration. Gains there did not carry over to the held-out domains. Only the held-out rows count as confirmation.
 - The GroupMemBench paper uses a different answer model and judge; its absolute numbers are not comparable with ours.
 - The "gold ceiling" (91.8 %) is for 56 clean knowledge-update questions on the held-out panel when only the gold evidence is shown. It is not a benchmark-wide ceiling.
-- The full-run figures in the README (7.21.11) use the complete protocol on all questions; the LOCOMO subset here (431 questions, own store) scores 81.0 % in the 29 Nov lexical-arm comparison (7.21.8, lexical arm off; 81.4 % with the arm on). The full run used the lexical arm, rerank-v5.0-fast and 7.21.11 capture, so the settings differ and the two figures must not be compared with 79.9 %.
+- The [7.21.11 full-run figures](#full-run-2026-12-01-generation-c) use the complete protocol on all questions; the LOCOMO subset here (431 questions, own store) scores 81.0 % in the 29 Nov lexical-arm comparison (7.21.8, lexical arm off; 81.4 % with the arm on). The full run used the lexical arm, rerank-v5.0-fast and 7.21.11 capture, so the settings differ and the two figures must not be compared with 79.9 %.
 
 ### 1. Baseline and retrieval arms on LOCOMO (27–29 November)
 
@@ -295,7 +315,7 @@ Raw per-question data is not published. Aggregates: `bench/results/recall-filter
 
 ## 7.27.0 paired LOCOMO check (2026-12-12)
 
-A cheap paired check of whether PLUR1BUS 7.27.0 (commit 002201ea) measures similar to the last overall run (7.21.11, 2026-12-01; LOCOMO 79.9 %, LongMemEval-S 93.6 %, GroupMemBench 63.7 %). The operator decided beforehand: if the result is similar, the 7.21.11 numbers stay the published current numbers. This is a screening test, not a replacement for a full run.
+This paired check compared PLUR1BUS 7.27.0 (commit `002201ea`) with run T on 7.21.11 using the same strict LongMemEval instructions. It preceded the [full run on 7.27.3](#locomo-full-run-on-7273-2026-12-13).
 
 ### Protocol
 
@@ -330,17 +350,19 @@ Cohere rerank 862,072 tokens (144 calls, none unconfirmed; cap 1,000,000), OpenA
 
 ### Limitation
 
-With 180 questions and 5 discordant pairs the interval is about 2.3 pp wide on each side and discrete, so its lower bound depends on the bootstrap seed (another seed gave -3.33 pp). The check excludes regressions larger than about 3 pp. It does not show equality to within 1 pp. LongMemEval-S and GroupMemBench were not re-run; LOCOMO stands in for them. Aggregates: `bench/results/2026-12-12-locomo-check-727/summary.json`; per-question data is not published.
+With 180 questions and 5 discordant pairs the interval is about 2.3 pp wide on each side and discrete, so its lower bound depends on the bootstrap seed (another seed gave -3.33 pp). The check excludes regressions larger than about 3 pp. It does not show equality to within 1 pp. The check covered LOCOMO only. Aggregates: `bench/results/2026-12-12-locomo-check-727/summary.json`; per-question data is not published.
 
 ### Date handling and judge check (2026-12-12)
 
 We fixed three issues in the benchmark scripts. In `conv-26`, the runner used dates from empty sessions to set “now”, so it asked questions about 2.5 months after the last message. This affected 152 of 1,540 questions in the full 7.21.11 run (T). The runner now sets “now” to 24 hours after the last session with messages and sets the previously unset `validAt` to the same time. The year shift also missed four numeric gold answers in `conv-26`, leaving 2022 where 2024 was correct.
 
-With corrected dates, 7.27.2 scored 55/80 (68.75 %) against T’s 56/80 (70 %) on the same questions with Terra as judge. The [paired difference](../bench/results/2026-12-12-locomo-check-727/summary-80-date-fixed.json) was −1.25 pp (95 % bootstrap CI −6.25 to +3.75 pp). Both gains involved corrected gold years. The four gold corrections alone could change T by at most about 0.3 pp (4/1,540). T’s published accuracy remains **79.9 %**.
+With corrected dates and the strict LongMemEval instructions, 7.27.2 scored 55/80 (68.75 %) against T’s 56/80 (70 %) on the same questions with Terra as judge. The [paired difference](../bench/results/2026-12-12-locomo-check-727/summary-80-date-fixed.json) was −1.25 pp (95 % bootstrap CI −6.25 to +3.75 pp). Both gains involved corrected gold years. The four gold corrections alone could change T by at most about 0.3 pp (4/1,540). T’s historical strict score remains 79.9 %.
 
 In a separate 40-question diagnostic, Terra gave identical verdicts on 7.21.11 and 7.27.1 (32/40 each). The two temporal questions missed in the earlier check were ambiguous. Their gold answers assumed facts the conversations never established, including when someone started reading a book and who accompanied someone to an exhibition. The diagnostic found no date-handling bug in the plugin.
 
-For future runs, `gpt-6.3-astra` replaces `gpt-6.1-terra` as judge. On the same 80 answers from 7.27.2, Astra accepted 54 and Terra accepted 55, agreeing on 79/80 verdicts. Both rejected “Probably, yes.”, “Yes, likely.” and “Yoga.” The shared judge prompt treats qualified or partial answers as incorrect, even when the question asks for a likelihood or a single example. These rejections reflect a protocol limitation shared by both models. T retains its Terra scores because the original answer texts were not preserved.
+The 7.27.3 run switched judges from `gpt-6.1-terra` to `gpt-6.3-astra`. With the strict prompt on the same 80 answers from 7.27.2, Astra accepted 54 and Terra accepted 55, agreeing on 79/80 verdicts. Both rejected “Probably, yes.”, “Yes, likely.” and “Yoga.” The strict prompt treats qualified or partial answers as incorrect, even when the question asks for a likelihood or a single example. These rejections reflect a protocol limitation shared by both models. T retains its Terra scores because the original answer texts were not preserved.
+
+With the Mem0 prompt, Astra accepted 69/80 answers (86.25 %) on 7.27.2 and 70/80 (87.50 %) on the same questions in the 7.27.3 run. This sample gave each category 20 questions. The full-run J-score of 89.35 % reflects the actual category sizes.
 
 ## Media space measurement (mac-1212)
 
@@ -405,7 +427,7 @@ Ceiling effect: the 55 text queries are keyword extracts of the FLEURS transcrip
 
 ## Not measured
 
-- **No full overall run since PLUR1BUS 7.21.11.** The last full LOCOMO, LongMemEval-S and GroupMemBench run is the 7.21.11 run of 2026-12-01. For later releases only targeted checks exist: the 7.22.0 message provenance check ([bench/findings/message-provenance-7.22.0.md](../bench/findings/message-provenance-7.22.0.md)), the 7.26.2 recall filter quick test and the 7.27.0 paired LOCOMO check above. 7.27.0 was checked on a 180-question LOCOMO sample only; LongMemEval-S and GroupMemBench were not re-run on it (the ingest alone would cost about 77 M and about 8 M embedding tokens), so the LOCOMO sample stands in for them.
+- **LongMemEval-S and GroupMemBench** were last measured in full on 7.21.11 (2026-12-01). Later checks covered [message provenance on 7.22.0](../bench/findings/message-provenance-7.22.0.md), the 7.26.2 recall filter and a paired LOCOMO sample on 7.27.0. The full run on 7.27.3 covered LOCOMO only.
 - **Configuration switches introduced in 7.23.0–7.25.2 were not measured.** The harness (`bench/run.mjs`) can set the recall and render switches added since 7.21.9, 7.23.0 and 7.24.0 (see "Messstand ab 7.24.0" in [bench/README.md](../bench/README.md)), but no result for them is published here. Treat them as unmeasured.
 - **No independent reproduction** of any number on this page, and no comparison with other systems on a common protocol.
 - **Media:** video, the `telegram` and `downscale` variants and query prefixes were not measured (see the media section).
