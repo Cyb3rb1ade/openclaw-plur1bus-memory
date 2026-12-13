@@ -9,7 +9,7 @@ import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync 
 import { join } from "node:path";
 import { describe, it, test } from "node:test";
 
-import { internalsOf } from "../engine/internals.js";
+import { createNeoStore, workspaceKeyFromContext } from "../lib/neo-arch.js";
 import { createEngine } from "../engine/create-engine.js";
 import { LocalTransformersEmbeddingProvider } from "../lib/providers/embedding-local-transformers.js";
 import { createStubHost } from "../lib/host-services.js";
@@ -171,7 +171,6 @@ describe("shouldDeferPostTurnLlm", () => {
       duplicateThreshold: 1.01,
     }, { internals: { embeddings: flatEmbedder(), reranker: null } });
     try {
-      internalsOf(engine).getNeoStore({ agentId: "agent-a", workspaceDir }).readHooks(0);
       const outcome = await engine.capture({
         agentId: "agent-a",
         principal: { agentId: "agent-a", workspace: "workspace:v1:main", channel: "telegram", accountId: "default", chat: { id: "c1", kind: "direct" }, trust: "inferred" },
@@ -315,6 +314,8 @@ async function runTurn(t, runtimeOverrides) {
     senderId: "owner",
     chatId: "private-chat",
   };
+  const legacy = createNeoStore(join(baseDbPath, "_neo"), workspaceKeyFromContext(context));
+  legacy.recordHook("agent_end", { agentId: "developer", lastProcessedMessageCount: 1 });
   const history = [
     { role: "user", content: "Remember that the team uses the north office every Monday." },
     { role: "assistant", content: "I will remember the location." },
@@ -322,7 +323,7 @@ async function runTurn(t, runtimeOverrides) {
   await api._emit("agent_end", {
     success: true, runId: "run-existing-history", sessionKey, sessionId: context.sessionId, messages: history,
   }, context);
-  assert.equal(entryFiles(baseDbPath, agentId).length, 0, "a missing watermark must not replay old history");
+  assert.equal(entryFiles(baseDbPath, agentId).length, 0, "an upgrade with a foreign watermark must not replay old history");
   await api._emit("agent_end", {
     success: true,
     runId: "run-post-turn",

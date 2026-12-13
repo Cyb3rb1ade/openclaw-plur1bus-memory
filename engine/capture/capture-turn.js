@@ -1328,7 +1328,7 @@ export function createTurnCapture(ctx) {
         const neoStore = getNeoStore(hookCtx, event);
         const currentCount = event.messages?.length || 0;
         const hooks = neoStore.readHooks(currentCount);
-        const recordedCount = hooks?.agent_end?.lastProcessedMessageCount ?? currentCount;
+        const recordedCount = hooks?.agent_end?.lastProcessedMessageCount ?? 0;
         // 7.12.24: Nach einer Kompaktierung ist der Verlauf kuerzer als die
         // Marke (z. B. 274 → 221); ohne Reset blieb dieser Block stumm, bis
         // der Verlauf die alte Laenge wieder ueberschritt.

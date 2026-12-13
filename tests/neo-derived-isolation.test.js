@@ -189,16 +189,37 @@ test("first counter write migrates only matching text-free agent_end fields", as
   assert.deepEqual(readFileSync(legacy.paths.hooks), original);
 });
 
-for (const scenario of ["foreign", "missing", "malformed"]) {
+test("main inherits shared dedupe sets but no counters when a subagent wrote last", async () => {
+  const root = makeTempDir("neo-hooks-");
+  const legacy = createNeoStore(root, "team");
+  const shared = { episodedTurnIds: ["t"], processedEpisodes: ["e"], processedDreams: ["d"] };
+  legacy.recordHook("agent_end", { agentId: "main", ...shared, lastProcessedMessageCount: 122,
+    postProcessingFailures: 2, openEpisode: { text: "private" } });
+  legacy.recordHook("agent_end", { agentId: "developer" });
+  const main = createNeoStore(root, "team", { hookAgentId: "main" });
+  await main.recordHookAsync("before_prompt_build");
+  assert.deepEqual(main.readHooks().agent_end, shared);
+  assert.deepEqual(main.readHooks(124).agent_end, { ...shared, lastProcessedMessageCount: 124 });
+});
+
+test("a fresh workspace starts at zero even after the first agent_end counter write", async () => {
+  const root = makeTempDir("neo-hooks-");
+  const store = createNeoStore(root, "team", { hookAgentId: "alice" });
+  await store.recordHookAsync("agent_end", { agentId: "alice" });
+  assert.equal(store.readHooks(4).agent_end.lastProcessedMessageCount, 0);
+  assert.equal(createNeoStore(root, "team", { hookAgentId: "alice" }).readHooks(6).agent_end.lastProcessedMessageCount, 0);
+});
+
+for (const scenario of ["foreign", "malformed"]) {
   test("first agent_end starts at the current count when legacy state is " + scenario, async () => {
     const root = makeTempDir("neo-hooks-");
     const legacy = createNeoStore(root, "team");
-    if (scenario !== "missing") legacy.recordHook("agent_end", { agentId: "bob", lastProcessedMessageCount: 2, processedDreams: ["private"] });
+    legacy.recordHook("agent_end", { agentId: "bob", lastProcessedMessageCount: 2, processedDreams: ["d"] });
     if (scenario === "malformed") writeFileSync(legacy.paths.hooks, "{");
     const store = createNeoStore(root, "team", { hookAgentId: "alice" });
     await store.recordHookAsync("agent_end", { agentId: "alice" });
     assert.equal(store.readHooks(38).agent_end.lastProcessedMessageCount, 38);
-    assert.equal(store.readHooks().agent_end.processedDreams, undefined);
+    assert.deepEqual(store.readHooks().agent_end.processedDreams, scenario === "foreign" ? ["d"] : undefined);
     assert.equal(createNeoStore(root, "team", { hookAgentId: "alice" }).readHooks(40).agent_end.lastProcessedMessageCount, 38);
   });
 }

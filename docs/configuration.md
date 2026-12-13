@@ -72,11 +72,14 @@ Ein Konflikt (`conflict`) bleibt als Warnung sichtbar. Automatische Folgeschritt
 Person mit `/plur1bus curation resolve <id> keep` oder `drop`.
 
 **Umstieg.** Der Neo-Store prüft bei Patterns, Träumen, Episoden und Graphkanten
-den Aufrufer. Bei gebundenen Kanten müssen beide Endpunkte lesbar sein. Der
-neue Hook-Zustand übernimmt den Verarbeitungsstand aus der gemeinsamen
-Datei nur für den dort genannten Agenten. Fehlt ein brauchbarer Stand,
-beginnt die Nachverarbeitung beim aktuellen Nachrichtenstand. Offene
-Episoden werden nicht übernommen. REM-Muster erscheinen nur im
+den Aufrufer. Bei gebundenen Kanten müssen beide Endpunkte lesbar sein.
+Beim Anlegen seiner Hook-Datei übernimmt jeder Agent aus der gemeinsamen
+`hook-state.json` die Kennungen bereits verarbeiteter Turns, Episoden und
+Träume. Nur der dort genannte Agent übernimmt auch den Nachrichtenstand und
+den Fehlerzähler. Fehlt beim Umstieg ein brauchbarer Nachrichtenstand für
+den Agenten, beginnt die Nachverarbeitung bei der aktuellen Nachrichtenzahl.
+Ohne gemeinsame Datei startet sie bei 0 und erfasst so den ersten Turn.
+Offene Episoden werden nie übernommen. REM-Muster erscheinen nur im
 verifizierten Direktchat des Besitzers. Auch für bereits offene kritische
 Karten gilt die Frist von 24 Stunden.
 Ältere Overlays ohne nachweisbare Agentenzuordnung bleiben gespeichert und

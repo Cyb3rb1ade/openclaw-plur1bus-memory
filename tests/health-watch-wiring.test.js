@@ -69,20 +69,11 @@ async function runScenario(t, pluginConfig) {
   });
   const { default: plugin } = await import(`../index.js?hw-wiring=${Date.now()}-${Math.random()}`);
   plugin.register(api, { importRouting: async () => ({ isIncognitoSessionKey: () => false }) });
-  // Establish the initial history before measuring the next turn's LLM work.
-  const history = [
-    { role: "user", content: "Remember the weekly meeting on Thursday mornings." },
-    { role: "assistant", content: "Noted." },
-  ];
-  await api.emit("agent_end", {
-    success: true, turnId: "turn-0", sessionKey: "agent:main:main", messages: history,
-  }, { agentId: "main", workspaceDir: baseDbPath });
   await turnStorage.run({ turn: 1 }, () => api.emit("agent_end", {
     success: true,
     turnId: "turn-1",
     sessionKey: "agent:main:main",
     messages: [
-      ...history,
       { role: "user", content: "I prefer dark mode and two spaces indentation." },
       { role: "assistant", content: "Noted, I will remember that preference." },
     ],

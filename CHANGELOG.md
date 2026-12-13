@@ -24,7 +24,7 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ### Behoben
 
-- **Neo-Hook-Status** – Beim Umstieg übernimmt jeder Agent nur seine eigenen Zähler und Verarbeitungskennungen. Ohne brauchbares Wasserzeichen beginnt die Nachverarbeitung beim aktuellen Nachrichtenstand.
+- **Neo-Hook-Status** – Beim Umstieg übernimmt jeder Agent die gemeinsamen Kennungen bereits verarbeiteter Turns, Episoden und Träume. Nur bei passender Agent-ID übernimmt er auch die Zähler. Fehlt beim Umstieg ein brauchbares Wasserzeichen, beginnt die Nachverarbeitung beim aktuellen Nachrichtenstand. Neue Workspaces starten bei 0.
 - **Chat-Bindung bei Merges** – Vorschlag und Übernahme prüfen Chat und Herkunft beider Karten. Die Vorschau zeigt Chat-Art und Sensitivität je Quelle. Für die neue Karte gilt die strengere Einstufung.
 - **REM-Muster** – Zusammenfassungen aus den Besitzerpartitionen und dem früheren Workspace erscheinen nur im verifizierten Direktchat des Besitzers.
 - **Semantic Lens und CRR** – Teilaufbauten speichern den Fortschritt. Der bisherige Index bleibt bis zum ersten vollständigen, fehlerfreien Durchlauf in Gebrauch.
