@@ -3474,7 +3474,7 @@ export function createEngine(host, config, testOptions = {}) {
     review: (...args) => reviewModelOperation(internals.toolContext, ...args),
   });
   const reviewButtons = createReviewButtons({
-    cfg, baseDbPath, host, modelReview, pool, sharedMemoryPool, workspacePolicyGuard,
+    cfg, baseDbPath, neoRoot, host, modelReview, pool, sharedMemoryPool, workspacePolicyGuard,
     createOwnerBoundNeoStore, createPartitionScopedDb, embeddings, runtimeScheduler,
   });
   const callCommandLlm = async (messages, llmCfg) => {

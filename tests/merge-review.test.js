@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { MemoryDB } from "../engine/store/memory-db.js";
+import { createReviewButtons } from "../engine/commands/review-buttons.js";
 import { createPlur1busCommandRunner } from "../engine/commands/plur1bus-command.js";
 import { resolveMemoryRequestContext } from "../lib/memory-request-context.js";
 import { buildRemPartitions } from "../lib/dreaming/rem-dream.js";
@@ -407,4 +408,42 @@ it("similar wording alone is advisory and does not establish a contradiction", a
   assert.match(preview, /Record similarity, keep both/);
   assert.match(await command("accept " + accept(preview)), /^Accepted/);
   assert.equal(await db.table.countRows("status = 'active'"), 2);
+});
+
+it("a pushed merge reveals both sources and exact output, then uses the normal audit and receipt", async t => {
+  const { ctx, command, a, b, memoryCtx, db, outputDir } = await fixture(t, { daily: true });
+  const id = parseId(await command());
+  let card;
+  ctx.host.capabilities = { reviewTransport: { owner: async () => ({ memoryCtx, send: m => { card = m; } }) } };
+  await createReviewButtons(ctx).pushMerges(memoryCtx.agentId, new Set([id]));
+  for (const text of [a.text, b.text, MERGED]) assert.ok(card.text.includes(JSON.stringify(text)));
+  assert.doesNotMatch(card.text, /merges accept/);
+  const payload = card.buttons[0][0].callback_data.slice(6);
+  resetProcessSingleton("plur1bus.merge-review.v1");
+  const reply = await createReviewButtons(ctx).click({
+    payload, senderId: memoryCtx.userId, chatId: memoryCtx.chatId, accountId: memoryCtx.accountId,
+  });
+  assert.match(reply.text, /Angenommen/);
+  assert.equal((await db.getById(a.id)).status, "archived");
+  assert.equal((await db.getById(b.id)).status, "archived");
+  assert.equal((await db.getById(audit(ctx).mergedId)).text, MERGED);
+  assert.match(readFileSync(join(outputDir, "merge-reviews", id + ".jsonl"), "utf8"), /accepted/);
+});
+
+it("expiry while preparing a merge prevents the first write and a repeat on the following run", async t => {
+  const { ctx, command, entry, db, opts, journal } = await fixture(t, { daily: true });
+  const id = parseId(await command());
+  const nonce = accept(await command("preview " + id));
+  const before = readFileSync(journal, "utf8");
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  ctx.embeddings.embed = async () => {
+    now = entry.proposedAt + 86_400_000;
+    return [0, 1];
+  };
+  assert.match(await command("accept " + nonce), /expired/);
+  assert.equal(audit(ctx).event, "compaction.review.expired");
+  assert.equal(await db.table.countRows("status = 'active'"), 2);
+  assert.equal((await runConsolidation(db, "agent-a", { ...opts, compactionLlmCfg: {} })).compaction.proposalsPersisted, 0);
+  assert.equal(readFileSync(journal, "utf8"), before);
 });

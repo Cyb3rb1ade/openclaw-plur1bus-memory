@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { buildRemPartitions } from "../lib/dreaming/rem-dream.js";
+import { createNeoStore } from "../lib/neo-arch.js";
 import { createReviewButtons } from "../engine/commands/review-buttons.js";
 import { createModelReview } from "../engine/tools/model-review.js";
 import { runMergeReview } from "../engine/commands/merge-review.js";
@@ -88,7 +90,7 @@ function fixture({ count = 1, long = false, review = {}, fail = false } = {}) {
     memoryCtx: c, tool: "memory_forget", memoryId: actions[0].id, revision: "v1",
   }, buttons.pushModel);
   const audit = () => readFileSync(join(baseDbPath, ".adaptive-learning", "destructive-ops.jsonl"), "utf8");
-  return { buttons, messages, tap, c, ids, restart, ctx, propose, warnings, audit, now, ownerDir, writes: () => writes };
+  return { actions, rows, buttons, messages, tap, c, ids, restart, ctx, propose, warnings, audit, now, ownerDir, writes: () => writes };
 }
 
 test("only concrete positive Telegram peers qualify, never an allowlist or group", () => {
@@ -210,4 +212,63 @@ test("disabled or failed pushes preserve typed review and expiry without leaking
     assert.match(f.audit(), /model.review.expired/);
     assert.match(f.audit(), /compaction.review.expired/);
   }
+});
+
+test("a senderless job expires a user partition without transport or access to a memory DB", async t => {
+  const f = fixture({ review: { mergePush: false, modelButtons: false } });
+  const { ctx, c, now, actions } = f;
+  ctx.neoRoot = join(ctx.baseDbPath, "neo");
+  ctx.host.capabilities = {};
+  ctx.pool = null;
+  ctx.createOwnerBoundNeoStore = p => createNeoStore(ctx.neoRoot, "acl-owner-v1:" + p.scope + ":" + p.agentId + ":" + p.key);
+  const partition = buildRemPartitions(c).find(p => p.scope === "user");
+  const userDir = ctx.createOwnerBoundNeoStore(partition).paths.workspaceDir;
+  mkdirSync(join(userDir, ".adaptive-learning"), { recursive: true });
+  const action = actions[0];
+  Object.assign(action.aclBindings, { scope: "user", ownerUserId: c.userPrincipal });
+  writeFileSync(join(userDir, ".adaptive-learning", "merge-proposals.jsonl"),
+    JSON.stringify({ actions, status: "pending", proposedAt: now }) + "\n");
+  const id = compactionProposalId(action);
+  const cron = resolveMemoryRequestContext({ agentId, channel: "cron", workspaceDir: c.workspaceDir });
+  t.mock.method(Date, "now", () => now + DAY);
+  await f.restart().expire(cron);
+  await f.restart().expire(cron);
+  assert.match(readFileSync(join(userDir, "merge-reviews", id + ".jsonl"), "utf8"), /expired/);
+  assert.equal(f.audit().split(id).length, 2);
+});
+
+test("a different DM inside an agent-private partition never enters the push", async () => {
+  const f = fixture();
+  for (const row of f.rows) row.sessionKey = "agent:reviewer:telegram:one:direct:77";
+  await f.buttons.pushMerges(agentId, f.ids);
+  assert.equal(f.messages.length, 0);
+});
+
+test("a typed approval expires at the exact deadline even after a last-millisecond preview", async t => {
+  const f = fixture();
+  const response = await f.ctx.modelReview.propose({
+    memoryCtx: f.c, tool: "memory_forget", memoryId: f.actions[0].id, revision: "v2",
+  });
+  const id = response.content[0].text.split(" ").at(-1);
+  const cutoff = JSON.parse(readFileSync(join(f.ctx.baseDbPath, "_reviews", agentId + ".pending.json"), "utf8"))[0].expiresAt;
+  let now = cutoff - 1;
+  t.mock.method(Date, "now", () => now);
+  const preview = await f.ctx.modelReview.run(f.c, [id]);
+  const nonce = preview.text.match(/confirm ([a-f0-9-]+)/)[1];
+  now = cutoff;
+  assert.match((await f.ctx.modelReview.run(f.c, ["confirm", nonce])).text, /expired/);
+  assert.equal(f.writes(), 0);
+  assert.match(f.audit(), /model.review.expired/);
+});
+
+test("button rejection invalidates the independent typed approval token too", async () => {
+  const f = fixture();
+  await f.propose();
+  const id = f.messages[0].text.match(/[a-f0-9-]{36}/)[0];
+  const preview = await f.ctx.modelReview.run(f.c, [id]);
+  const nonce = preview.text.match(/confirm ([a-f0-9-]+)/)[1];
+  assert.match((await f.tap(f.messages[0], 1)).text, /abgelehnt/);
+  assert.match((await f.ctx.modelReview.run(f.c, ["confirm", nonce])).text, /unavailable/);
+  await f.tap(f.messages[0]);
+  assert.equal(f.writes(), 0);
 });

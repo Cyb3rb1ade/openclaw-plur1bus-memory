@@ -10,7 +10,7 @@ import { ensurePrivateDir } from "../../lib/private-fs.js";
 import { resolveInside, safeAgentId } from "../../lib/sql-safety.js";
 import { withTimeout } from "../../lib/with-timeout.js";
 import { isAuthorized } from "../../lib/security.js";
-import { pendingProposals, runMergeReview } from "./merge-review.js";
+import { expireMergeReviews, pendingProposals, rejectMergeProposals, runMergeReview } from "./merge-review.js";
 
 /** Telegram interactive namespace for private reviews. */
 export const REVIEW_NAMESPACE = "plurr";
@@ -122,15 +122,13 @@ export function createReviewButtons(ctx) {
   }
 
   async function sweep(c) {
-    modelReview.expire(c.agentId);
-    for await (const _ of pendingProposals(ctx, c)) { /* reading settles elapsed entries */ }
+    try { modelReview.expire(c.agentId); } catch { warn(c.agentId); }
+    try { await expireMergeReviews(ctx, c); } catch { warn(c.agentId); }
   }
 
   async function expire(memoryCtx) {
     try {
       await sweep(memoryCtx);
-      const route = await owner(memoryCtx.agentId);
-      if (route && route.memoryCtx.userPrincipal !== memoryCtx.userPrincipal) await sweep(route.memoryCtx);
       if (!existsSync(baseDbPath) || !existsSync(resolveInside(baseDbPath, "_reviews", "buttons"))) return;
       const dir = tickets();
       for (const name of readdirSync(dir)) {
@@ -170,10 +168,7 @@ export function createReviewButtons(ctx) {
     const reject = match[1] === "r";
     if (ids) {
       if (!reject) return await showNext(route, ids, lang) ? {} : expired;
-      let count = 0;
-      for (const target of ids) {
-        if ((await runMergeReview(ctx, c, ["reject", target], lang)).rejected) count++;
-      }
+      const count = await rejectMergeProposals(ctx, c, ids);
       return { text: t("review.rejected", { lang, vars: { count } }) };
     }
     let result;
@@ -187,7 +182,10 @@ export function createReviewButtons(ctx) {
     if (result.reviewPage) {
       return await send(route, result.text, { ...result.reviewPage, model, remaining, lang }) ? {} : expired;
     }
-    if (remaining?.length) await showNext(route, remaining, lang);
+    if (remaining?.length) {
+      // The decision already completed. A failed next card must not hide it.
+      try { await showNext(route, remaining, lang); } catch { warn(agentId); }
+    }
     return { text: result.text };
   }
   return { pushModel, pushMerges, click, expire };
