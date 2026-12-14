@@ -60,6 +60,58 @@ function elements(tree, type) {
   const name = typeof tree.type === 'function' ? tree.type.name : tree.type;
   return [...(name === type ? [tree] : []), ...(Array.isArray(tree) ? tree : tree.children || []).flatMap(child => elements(child, type))];
 }
+const reviewSwitches = { groupHelp: { 'Private approvals': 'Requires Telegram. Proposals expire after 24 hours.' },
+  settings: ['mergePush', 'modelButtons'].map((key, i) => ({ id: 'review.' + key, label: key, editor: 'switch',
+    description: 'Proposal delivery', group: 'Private approvals', choices: [true, false], value: i === 0 })) };
+for (const readOnly of [true, false]) {
+  cursor = 0;
+  data = { ...reviewSwitches, readOnly };
+  const approvals = settingsNode.type();
+  const controls = elements(approvals, 'input').map(node => node.props).filter(input => input.role === 'switch');
+  assert.deepEqual(controls.map(input => input.id), ['pb-review.mergePush', 'pb-review.modelButtons']);
+  assert.deepEqual(controls.map(input => input.checked), [true, false]);
+  assert.equal(text(approvals).split('Requires Telegram.').length, 2);
+  for (const input of controls) {
+    assert.equal(input.disabled, readOnly);
+    assert.ok(input['aria-describedby'].includes(input.id.replace('pb-', 'pb-help-')));
+    assert.ok(elements(approvals, 'p').some(p => p.props?.id && input['aria-describedby'].includes(p.props.id)
+        && text(p).includes('24 hours')));
+  }
+}
+// Do not claim delivery preferences were saved when reloading returns a different value or profile.
+const originalHooks = React.useState, sdk = context.window.__HERMES_PLUGIN_SDK__, originalJSON = sdk.fetchJSON;
+for (const readback of ['ok', 'stale', 'foreign']) {
+  cursor = 0;
+  const before = { ...reviewSwitches, agentId: 'A', profile: 'alpha', revision: 'first' };
+  const state = [before, null, '', '', false];
+  React.useState = () => {
+    const slot = cursor++;
+    return [state[slot], value => { state[slot] = value; }];
+  };
+  const expected = { identifier: 'review.mergePush', value: false, revision: 'first' };
+  sdk.fetchJSON = async (path, opts) => {
+    if (path.endsWith('/preview')) {
+      assert.deepEqual(JSON.parse(opts.body), expected);
+      return { ...expected, agentId: 'A', nonce: 'nonce1', restartRequired: true };
+    }
+    if (opts.method === 'POST') {
+      assert.deepEqual(JSON.parse(opts.body), { ...expected, nonce: 'nonce1' });
+      return { saved: true, restartRequired: true };
+    }
+    return { ...before, profile: readback === 'foreign' ? 'beta' : 'alpha', revision: 'next',
+      settings: [{ ...before.settings[0], value: readback === 'stale' }, before.settings[1]] };
+  };
+  const toggle = elements(settingsNode.type(), 'input').find(node => node.props.role === 'switch');
+  await toggle.props.onChange({ target: { checked: false } });
+  cursor = 0;
+  const save = elements(settingsNode.type(), 'button').find(node => text(node) === 'Confirm save');
+  assert.ok(save);
+  await save.props.onClick();
+  assert.equal(state[1], null);
+  assert.match(state[3], readback === 'ok' ? /Saved/ : /could not be confirmed/);
+}
+React.useState = originalHooks;
+sdk.fetchJSON = originalJSON;
 const inputs = elements(numericTree, 'input');
 assert.ok(inputs.some(input => input.props.type === 'search' && input.props['aria-label'] === 'Search settings'));
 const slider = inputs.find(input => input.props.id === 'pb-recall.maxPromptMemories');

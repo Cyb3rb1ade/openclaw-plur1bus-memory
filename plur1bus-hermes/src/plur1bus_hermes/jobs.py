@@ -5,7 +5,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import os
+import re
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -23,7 +26,7 @@ from .fts_index_maintenance import (
 from .namespaces import binding_from_scope
 from .validation import safe_agent_id
 from .rate_gate import JobRateGate
-from . import file_lock
+from . import credentials, file_lock
 from .validation import resolve_inside
 
 
@@ -75,6 +78,116 @@ def _owner_state_dir(
     )
 
 
+def _scheduled_telegram_owner(config, agent_id):
+    """Authorize the profile's own private Telegram partition, never a destination from a row."""
+    profile = config.get("_hermesProfile") or agent_id
+    aliases = config.get("agentAliases", {})
+    controls, security = config.get("controls", {}), config.get("security", {})
+    if not all(isinstance(item, dict) for item in (aliases, controls, security)):
+        return None
+    if aliases.get(profile, profile) != agent_id:
+        return None
+
+    def allowed(key, *sources):
+        for source in sources:
+            values = source.get(key, [])
+            if (not isinstance(values, (list, tuple, set))
+                    or any(type(v) not in (int, str) or not str(v).strip() for v in values)):
+                raise ValueError("invalid admission list")
+            if values:
+                return {str(v) for v in values}
+        return set()
+
+    try:
+        users = allowed("allowedUserIds", controls, config)
+        chats = allowed("allowedChatIds", controls, config)
+        policies = ((users, chats), (allowed("allowedUserIds", security), allowed("allowedChatIds", security)))
+        home = config.get("hermesHome")
+        owner = credentials.profile_secret("TELEGRAM_HOME_CHANNEL", home) if home else ""
+        if not owner and len(users) == 1:
+            owner = next(iter(users))
+        if not isinstance(owner, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", owner):
+            return None
+        for permitted_users, permitted_chats in policies:
+            if (permitted_users or permitted_chats) and (
+                    owner not in permitted_users or permitted_chats and owner not in permitted_chats):
+                return None
+        return owner
+    except Exception as error:
+        logging.getLogger(__name__).warning("No verified maintenance owner (%s)", type(error).__name__)
+        return None
+
+
+def _owner_partitions(domain, table, owner, *, consolidation):
+    """Discover complete owner stamps. A shared private scope key is not an actor proof."""
+    from .critical import can_use_for_automation
+    from .domain import _normalized_text
+    from .namespaces import scope_where_clause
+    from .validation import safe_memory_id
+
+    schema = set(table.schema.names)
+    if not {"id", "agentId", "scopeKey", "aclBindings", "status"} <= schema:
+        return {}
+    fields = schema & {
+        "id", "agentId", "scopeType", "scopeKey", "ownerKey", "workspaceIdentity", "ownerPlatform",
+        "ownerUser", "chatScope", "account", "aclBindings", "visibility", "origin", "status", "type",
+        "epistemicStatus", "confirmed", "hardDeleted", "workspaceId", "workspaceKey",
+    }
+    if consolidation and "content" in schema:
+        fields.add("content")
+    base = binding_from_scope(domain.agent_id)
+    clause = scope_where_clause(base, include_legacy_private=False) + " AND status = 'active'"
+    for key, value in (("ownerUser", owner), ("chatScope", owner), ("ownerPlatform", "telegram")):
+        if key in schema:
+            clause += f" AND {key} = '{value}'"
+    partitions = {}
+    offset = 0
+    while True:
+        rows = table.search().where(clause).select(sorted(fields)).offset(offset).limit(500).to_list()
+        for row in rows:
+            acl = row.get("aclBindings")
+            if not isinstance(acl, dict):
+                continue
+            try:
+                binding = binding_from_scope(domain.agent_id, acl)
+                key = safe_memory_id(row.get("id"))
+            except ValueError:
+                continue
+            if (binding.scope_type != "agent-private" or binding.platform != "telegram"
+                    or binding.user_id != owner or binding.chat_id != owner
+                    or binding.workspace_identity not in ("", "hermes", domain.config.get("workspaceId"),
+                                                           domain.config.get("workspaceIdentity"))
+                    or binding.account == "*" or not domain._critical_acl_matches(
+                        row, domain._scope_selector(acl_bindings=binding))):
+                continue
+            # Empty bot account is a real legacy partition, never a wildcard.
+            batch = partitions.setdefault(binding, {"groups": {}, "recent": deque(maxlen=50), "scanned": 0})
+            batch["scanned"] += 1
+            if consolidation and row.get("content") and can_use_for_automation(row):
+                digest = hashlib.sha256(_normalized_text(row["content"]).encode()).digest()
+                batch["groups"].setdefault(digest, []).append(key)
+                batch["recent"].append(key)
+        if len(rows) < 500:
+            return partitions
+        offset += len(rows)
+
+
+def _stage_owner_partitions(domain, table, partitions, result):
+    """Stage through the normal canonical rechecks; never rerun agent-wide jobs or share cursors."""
+    from .owner_review import stage_consolidation_reviews
+    from .review_compaction import stage_compatible
+
+    for binding, batch in partitions.items():
+        selector = domain._scope_selector(acl_bindings=binding)
+        duplicates = [ids for ids in batch["groups"].values() if len(ids) > 1]
+        added = stage_consolidation_reviews(domain, table, selector, duplicates)
+        compatible, hints = stage_compatible(domain, selector, list(batch["recent"]))
+        result["cardsScanned"] += batch["scanned"]
+        result["pendingMergeReviews"] += added + compatible
+        result["semanticHints"] += hints
+    return result
+
+
 def run_jobs(
     data_dir: Path,
     config: dict[str, Any],
@@ -93,6 +206,12 @@ def run_jobs(
     scope_key = scopeKey if scopeKey is not None else scope_key
     if acl_bindings is None and scope is not None:
         acl_bindings = scope
+    scheduled_private = (acl_bindings is None and scope_key is None
+                         and config.get("scopeType", "agent-private") == "agent-private"
+                         and not any(config.get(k) for k in ("userId", "ownerUserId", "chatId", "platform", "account")))
+    aliases = config.get("agentAliases")
+    if scheduled_private and isinstance(aliases, dict) and agent_id == config.get("_hermesProfile"):
+        agent_id = aliases.get(agent_id, agent_id)
     if acl_bindings is None and config.get("scopeType"):
         acl_bindings = {
             "scopeType": config.get("scopeType"),
@@ -161,6 +280,45 @@ def run_jobs(
             def scoped_call(method: Callable[..., Any], *args: Any) -> Any:
                 return method(*args, **scope_kwargs) if scope_kwargs else method(*args)
 
+            partitions = None
+
+            def owner_partitions():
+                nonlocal partitions
+                if partitions is None:
+                    owner = _scheduled_telegram_owner(config, agent_id) if scheduled_private else None
+                    partitions = (_owner_partitions(domain, table, owner, consolidation=mode in {"daily", "all"})
+                                  if owner and domain.agent_id == agent_id else {})
+                return partitions
+
+            def critical_pass(method, *args):
+                result = scoped_call(method, *args)
+                for binding in owner_partitions():
+                    extra = method(*args, acl_bindings=binding.as_dict(), scope_key=binding.scope_key)
+                    # Keep each owner's IDs out of the shared scheduler report.
+                    for key in ("processed", "skippedChunks", "skippedCap", "count"):
+                        if key in extra:
+                            result[key] = result.get(key, 0) + extra[key]
+                    if extra.get("complete") is False:
+                        result["complete"] = False
+                return result
+
+            def consolidate():
+                result = scoped_call(domain.run_consolidation, table)
+                if result.get("complete") and owner_partitions():
+                    return _stage_owner_partitions(domain, table, owner_partitions(), result)
+                return result
+
+            # A timeout is never an approval. Cleanup runs even when delivery,
+            # classification or other optional features are disabled.
+            expire = getattr(domain, "auto_accept_stale_criticals", None)
+            if callable(expire):
+                results["criticalAutoAccept"] = gate.run(
+                    "critical-expiry", 3_600, lambda: critical_pass(expire)
+                )
+            sweep = getattr(domain, "expire_owner_reviews", None)
+            if callable(sweep):
+                results["ownerReviewExpiry"] = gate.run("owner-review-expiry", 3_600, sweep)
+
             # Retain the native one-hour cadence while sharing one gate across
             # hourly, daily and all entry points.  "all" must never decay twice.
             results["dynamics"] = gate.run(
@@ -170,7 +328,7 @@ def run_jobs(
                 repair = getattr(domain, "classify_recent_criticals", None)
                 if callable(repair):
                     results["criticalClassification"] = gate.run(
-                        "classify-recent", 3600, lambda: scoped_call(repair, table)
+                        "classify-recent", 3600, lambda: critical_pass(repair, table)
                     )
                 from .encoding_job import run_encoding
                 results["encoding"] = (
@@ -243,13 +401,8 @@ def run_jobs(
                     if scope_type == "agent-private" and callable(getattr(domain, "ensure_persona_voice_seed", None))
                     else {"skipped": True, "reason": "agent-private-only-or-unavailable"}
                 )
-                results["criticalAutoAccept"] = gate.run(
-                    "critical-auto-accept",
-                    86_400,
-                    lambda: scoped_call(domain.auto_accept_stale_criticals),
-                )
                 results["consolidation"] = gate.run(
-                    "consolidation", 43_200, lambda: scoped_call(domain.run_consolidation, table)
+                    "consolidation", 43_200, consolidate
                 )
                 if parity_feature_enabled(config, "gc"):
                     results["gc"] = gate.run(
@@ -345,9 +498,8 @@ def _bind_profile_home(config: dict[str, Any], config_path: Path, explicit: Path
             root_path = resolve_inside(str(home.parent.parent), "plugins", "plur1bus", "config.json")
             inherited = Plur1busMemoryProvider._read_json(root_path)
             bound = {**inherited, **bound}
-        profiles = bound.get("profileSettings")
-        if isinstance(profiles, dict) and isinstance(profiles.get(profile), dict):
-            bound = Plur1busMemoryProvider._deep_merge(bound, profiles[profile])
+        bound = Plur1busMemoryProvider.resolve_profile_snapshot(home, profile, bound)
+        bound["_hermesProfile"] = profile
         bound["hermesHome"] = str(home)
     elif bound.get("profileSettings"):
         raise ValueError("reviewed settings require an explicit scheduled Hermes profile home")

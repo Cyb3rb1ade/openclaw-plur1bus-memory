@@ -88,7 +88,8 @@ def run_encoding(domain: Any, memories: Any, *, acl_bindings: Any = None,
         memory_id = safe_memory_id(row["id"])
         where = selector.where(f" AND id = '{memory_id}' AND status = 'active'")
         current = memories.search().where(where).limit(2).to_list()
-        if len(current) != 1 or current[0].get("content") != metadata.get("text"):
+        if (len(current) != 1 or current[0].get("content") != metadata.get("text")
+                or not domain._automation_rows(current, selector)):
             counts["conflicts"] += 1
             continue
         try:
@@ -120,7 +121,8 @@ def run_encoding(domain: Any, memories: Any, *, acl_bindings: Any = None,
             # Recheck lifecycle after network I/O; CAS protects concurrent agent
             # edits, decay, corrections and rollback provenance from lost updates.
             fresh = memories.search().where(where).limit(2).to_list()
-            if len(fresh) != 1 or fresh[0].get("content") != metadata.get("text"):
+            if (len(fresh) != 1 or fresh[0].get("content") != metadata.get("text")
+                    or not domain._automation_rows(fresh, selector)):
                 counts["conflicts"] += 1
                 continue
             if update_cas(domain, table, selector, row, {**metadata, **patch}):
@@ -157,7 +159,8 @@ def reinforce_recall(domain: Any, rows: list[dict], *, acl_bindings: Any = None)
                     continue
                 memory_id = safe_memory_id(row["id"])
                 current = memories.search().where(selector.where(f" AND id = '{memory_id}' AND status = 'active'")).limit(2).to_list()
-                if len(current) != 1 or current[0].get("content") != metadata.get("text"):
+                if (len(current) != 1 or current[0].get("content") != metadata.get("text")
+                        or not domain._automation_rows(current, selector)):
                     continue
                 update_cas(domain, table, selector, row, reinforce_metadata(metadata, int(time.time() * 1000)))
     except Exception as error:

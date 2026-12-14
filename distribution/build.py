@@ -48,6 +48,16 @@ def tracked(prefix):
     return [p.decode() for p in output.split(b"\0") if p]
 
 
+def tracked_package(prefix):
+    """Reject incomplete source checkouts instead of silently shipping a broken import."""
+    paths = tracked(prefix)
+    modules = {p.relative_to(REPO).as_posix() for p in (REPO / prefix).rglob("*.py")}
+    missing = modules.difference(paths)
+    if missing:
+        raise ValueError("Python modules missing from the Git index: " + ", ".join(sorted(missing)))
+    return paths
+
+
 def copy(source, target):
     if source.is_symlink() or not source.is_file():
         raise ValueError("only regular source files are distributable: " + str(source))
@@ -252,7 +262,7 @@ def build(output, mac_pkg=False, windows_exe=False, intel_wheel=None, intel_sha2
         ("plur1bus-controls", "plur1bus_controls", "plugins/plur1bus-controls"),
     ):
         source_root = package + "/src/" + module + "/"
-        for relative in tracked(source_root):
+        for relative in tracked_package(source_root):
             copy(REPO / relative, bundle / "payload" / destination / relative[len(source_root):])
         (bundle / "payload" / destination / "pyproject.toml").write_bytes(directory_project(
             package, module, pm_arm_sources=(package == "plur1bus-hermes" and bool(pm_arm_vendors))))

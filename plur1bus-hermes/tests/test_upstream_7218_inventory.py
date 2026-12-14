@@ -7,30 +7,18 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 UPSTREAM_BASE = "5a427be86ecab36a9f725974f980f01fa85e3312"  # v7.20.2
-PREVIOUS_UPSTREAM = "61a75142e31674e25ef4f4a6a9743c33cc3d056b"  # v7.26.0
+PREVIOUS_UPSTREAM = "f19b8cd030a709ba625ac73131814b31f5426e14"  # v7.27.3
 # Retain the merged upstream commit also in source checkouts without release tags.
-UPSTREAM_HEAD = "f19b8cd030a709ba625ac73131814b31f5426e14"
+UPSTREAM_HEAD = "0375b900ac685ee49b1ec7374ba08e3ad6869046"
 SOURCE_PATHS = ("index.js", "adapter/openclaw", "engine", "lib", "scripts", "tests", "test", ".openclaw", "dist/control-ui")
 # Hermes pack exclusions, portable validation fixtures, version assertions,
 # and normalized trailing blanks.
 REVIEWED_JS_BLOBS = {
-    # PR 326. Preserve provider stops and validate knowledge before replay.
-    "engine/knowledge/knowledge-completion.js": "d97a0b3c8e6ff23883c4b93773270a9b49b5bc8a",
-    "engine/runtime/llm-calls.js": "a084e04f53d21483afc509374e88ca7b422bd279",
-    "engine/tools/memory-tools.js": "386f5be7399e984d01a2cf31fca1048598ceedbf",
-    "lib/llm-call.js": "31fc5599898cc27f557977dc7b4ace705233b9b5",
-    "lib/llm-result-cache.js": "29b10d59f44d3bf8fd9930605d0b0d87c15b8eca",
-    "tests/knowledge-update-truncation.test.js": "8e2acd9cd7aa18c9ac9b636986155af2201360b9",
-    "tests/llm-call.test.js": "19cb958687efcbae0ebc2da8870ebca238134cd8",
-    "tests/llm-result-cache.test.js": "b711de13c708cbef1bab31acf05c608f8fd986a4",
-    # Upstream PR 324. A pruned Lance transaction must not abort a media copy.
-    "lib/reembedding/lance-backend.js": "62f5a6c542c36988982cb2913def0030bfe872f2",
-    "tests/reembedding-lance-backend.test.js": "f6699717968c2c7fb472d03e078e7591197e241b",
     "lib/local-inference/runtime.js": "7c26df7f66893673cdc8b3c278f711869f7f13b1",
-    "scripts/lib/deploy-integrity.mjs": "db08905473180bef2ed312efebf2d638fb34e93b",
+    "scripts/lib/deploy-integrity.mjs": "95fbd3ca5b7827f16eb03df5984503ed10d30299",
     "tests/db-adapter-timeouts.test.js": "019aa6650d7b272a13d3acdcdde53e2a34532f7b",
-    "tests/dev-openclaw-pin.test.js": "8eea9de81178136589ebcdbd564fa11938a59219",
-    "tests/release-750-compat.test.js": "1df51d2d43f739f8a85d546c28e767802e90cd6e",
+    "tests/dev-openclaw-pin.test.js": "5c68051098aa353ca802e0bdc71c056884deb2b7",
+    "tests/release-750-compat.test.js": "018a9ea120655b455f78b21bb945176f0d1e337b",
     "scripts/lib/host-run-keys.mjs": "8a80a5f8dcf3c219d10ad9581a9d1e7393d07209",
     "scripts/lib/memory-backfill.mjs": "98f7162b8a6355c96db3ff41179e3c4ea4c9a2b5",
 }
@@ -82,13 +70,13 @@ def assert_active_upstream_file(path):
 
 
 def test_current_upstream_release_is_retained_at_exact_pin():
-    assert git("rev-parse", "v7.26.0^{}").strip() == PREVIOUS_UPSTREAM
+    assert git("rev-parse", "v7.27.3^{}").strip() == PREVIOUS_UPSTREAM
     assert git("rev-parse", UPSTREAM_HEAD + "^{commit}").strip() == UPSTREAM_HEAD
-    if git("tag", "--list", "v7.27.3").strip():
-        assert git("rev-parse", "v7.27.3^{}").strip() == UPSTREAM_HEAD
+    if git("tag", "--list", "v7.29.0").strip():
+        assert git("rev-parse", "v7.29.0^{}").strip() == UPSTREAM_HEAD
     inventory = git("log", "--reverse", "--topo-order", "--format=%H%x09%P%x09%f",
                     f"{PREVIOUS_UPSTREAM}..{UPSTREAM_HEAD}")
-    assert (ROOT / "docs/audits/hermes-7.27.3-upstream-commits.tsv").read_text().splitlines() == inventory.splitlines()
+    assert (ROOT / "docs/audits/hermes-7.29.0-upstream-commits.tsv").read_text().splitlines() == inventory.splitlines()
     for target in (UPSTREAM_BASE, PREVIOUS_UPSTREAM, UPSTREAM_HEAD):
         subprocess.run(["git", "merge-base", "--is-ancestor", target, "HEAD"], cwd=ROOT, check=True)
     assert upstream_delta()

@@ -556,6 +556,7 @@ const css = `
 .plur1bus-desktop .pb-setting-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(140px,210px);gap:24px;align-items:center;padding:16px 0;border-top:1px solid var(--pb-line)}
 .plur1bus-desktop .pb-setting-row:first-of-type{border-top:0}.plur1bus-desktop .pb-setting-row label{font-weight:550;font-size:14px}
 .plur1bus-desktop .pb-setting-help{color:var(--pb-soft);white-space:pre-line;overflow-wrap:anywhere;font-size:12px;line-height:1.6;max-width:64ch;margin:5px 0 0}
+.plur1bus-desktop .pb-group-help{max-width:72ch;margin:0 0 8px;padding:0 0 0 12px;border-inline-start:3px solid var(--pb-accent);color:var(--pb-soft);line-height:1.55;font-size:13px}
 .plur1bus-desktop .pb-setting-control{justify-self:end;width:100%;font-size:13px}
 .plur1bus-desktop .pb-settings-search{display:block;max-width:420px;margin:20px 0 8px;font-size:13px;font-weight:550}
 .plur1bus-desktop .pb-settings-search input{width:100%;margin-top:7px;font-weight:400}
@@ -571,6 +572,7 @@ const css = `
 .plur1bus-desktop :is(button,input,select,summary):focus-visible{outline:2px solid var(--pb-accent);outline-offset:3px}
 .plur1bus-desktop .pb-review{position:sticky;bottom:0;background:var(--background,#18181c);border-radius:8px;box-shadow:0 -4px 18px #0002;z-index:2}
 .plur1bus-desktop .pb-setting-row .pb-review{position:static;grid-column:1/-1}
+.plur1bus-desktop .pb-setting-row .pb-review button+button{margin-inline-start:.5rem}
 .plur1bus-desktop .pb-jev-key{grid-column:1/-1}
 .plur1bus-desktop footer{margin-top:32px;padding:18px 0;border-top:1px solid var(--pb-line);font-size:12px;color:var(--pb-soft)}
 @media(max-width:680px){.plur1bus-desktop{padding:20px 16px}.plur1bus-desktop .pb-setting-row{grid-template-columns:1fr;gap:10px}.plur1bus-desktop .pb-toggle{justify-content:flex-start}.plur1bus-desktop .pb-setting-control{justify-self:start}}
@@ -792,7 +794,7 @@ function FeatureSettings({ rest, initialSearch = "" }) {
   }
   const normalizedSearch = search.trim().toLocaleLowerCase(locale());
   const visibleSettings = (settings?.settings || []).filter(setting =>
-    !normalizedSearch || [setting.label, setting.id, setting.description, setting.group]
+    !normalizedSearch || [setting.label, setting.id, setting.description, setting.group, settings.groupHelp?.[setting.group]]
       .some(value => String(value || '').toLocaleLowerCase(locale()).includes(normalizedSearch)));
   const visibleGroups = [...new Set(visibleSettings.map(setting => setting.group || 'Features'))];
   return h('section', { className: 'pb-settings' }, h('h2', null, tr("How your memory works", "So arbeitet dein Gedächtnis")),
@@ -805,9 +807,10 @@ function FeatureSettings({ rest, initialSearch = "" }) {
       h('input', { type: 'search', value: search, placeholder: tr("Name, description or setting ID", "Name, Beschreibung oder Einstellungs-ID"),
         onChange: event => setSearch(event.target.value), 'aria-label': tr("Search settings", "Einstellungen suchen") })),
     notice ? h('p', { role: 'status' }, notice) : null,
-    ...visibleGroups.map(group =>
+    ...visibleGroups.map((group, groupIndex) =>
       h('details', { key: group, className: 'pb-setting-group', open: Boolean(normalizedSearch)
         || [tr("Storage", "Speicherung"), tr("Experience level", "Erlebnisstufe")].includes(group) }, h('summary', null, group),
+      settings.groupHelp?.[group] ? h('p', { id: `pb-group-${groupIndex}`, className: 'pb-group-help' }, settings.groupHelp[group]) : null,
       ...visibleSettings.filter(setting => (setting.group || 'Features') === group).map(setting => h('div', { key: setting.id, className: 'pb-setting-row' },
       h('div', null, h('label', { htmlFor: `pb-${setting.id}` }, setting.label || setting.id),
         h('p', { id: `pb-help-${setting.id}`, className: 'pb-setting-help' }, setting.description || tr("Setting for the active profile.", "Einstellung des aktiven Profils."))),
@@ -815,7 +818,8 @@ function FeatureSettings({ rest, initialSearch = "" }) {
         setting.effectiveValue === false && setting.value
           ? tr("Paused by level", "Durch Stufe pausiert") : setting.value ? tr("On", "An") : tr("Off", "Aus"),
         h('input', { id: `pb-${setting.id}`, type: 'checkbox', role: 'switch', checked: setting.value, disabled: busy || settings.readOnly,
-          'aria-describedby': `pb-help-${setting.id}`, onChange: event => { void preview(setting.id, event.target.checked); } })) :
+          'aria-describedby': `pb-help-${setting.id}` + (settings.groupHelp?.[group] ? ` pb-group-${groupIndex}` : ''),
+          onChange: event => { void preview(setting.id, event.target.checked); } })) :
       setting.editor === 'text' || (Number.isInteger(setting.minimum) && (setting.suggestion || setting.choices?.length === 0))
         ? h(ValueEditor, { key: settings.revision, setting, busy: busy || settings.readOnly, preview }) :
       Number.isInteger(setting.minimum) ? h('div', null, h('output', { htmlFor: `pb-${setting.id}` },

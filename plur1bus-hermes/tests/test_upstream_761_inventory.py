@@ -12,12 +12,23 @@ TARGET = "039329d0c74525448190b0bd2ec3ef3551ed168f"
 HERMES_BASE = "34dfd2102a079ec818818aca39dba81134b69d2a"
 # Native 7.27.3 additions keep exact Git blob comparisons for post-port changes.
 HERMES_REVIEWED_BLOBS = {
+    # 7.29.0. Review routes and ownership checks are covered by the native scenarios.
+    "plur1bus-controls/src/plur1bus_controls/commands.py": "44112a4b141739448d5ab0f6e1dfcd5397dcf9d6",
+    "plur1bus-hermes/src/plur1bus_hermes/automatic_merge.py": "9a4b262c9d262bafe803ddcedc5dcf2967e88af5",
+    "plur1bus-hermes/src/plur1bus_hermes/cognitive_prompt.py": "090412dd064830113bf6ab3bbea90d5807dff232",
+    "plur1bus-hermes/src/plur1bus_hermes/dreaming.py": "4457e9fb3f368e9f0b7a43456c36247ef6146a6e",
+    "plur1bus-hermes/src/plur1bus_hermes/durable_merge.py": "19264b33c2addabdcd4345d766fec20b31bbb8fa",
+    "plur1bus-hermes/src/plur1bus_hermes/contradiction_disclosure.py": "3e4bb317e31d02d9738c73ae5d06897f008bef43",
+    "plur1bus-hermes/src/plur1bus_hermes/legacy_assets.py": "ef63e79d48eea06875e2fd44b7b8f2c658c4e228",
+    "plur1bus-hermes/src/plur1bus_hermes/knowledge.py": "32cdce1346cd0739eced3f107b4e0d98d1203e50",
+    "plur1bus-hermes/src/plur1bus_hermes/proactive.py": "3a4e8e07a1a93cf338789352912f9436a9a876b3",
+    "plur1bus-hermes/src/plur1bus_hermes/shared_pools.py": "ebb19a3f3069c328ba3b6bd4c408655e9dba2fa3",
+    "plur1bus-hermes/src/plur1bus_hermes/validation.py": "db323a6956997d0b904c10a5f961e7ee09c6ee70",
     # 7.27.3. Knowledge provider diagnostics omit the managed file even when enabled.
     "plur1bus-hermes/src/plur1bus_hermes/llm_diagnostics.py": "836662cbb469c688829cfeda94bd27fa88841b7a",
     "plur1bus-hermes/src/plur1bus_hermes/llm_cache.py": "684de92f6fb69ee0b445230427457db293b213b7",
     "plur1bus-hermes/src/plur1bus_hermes/snapshot.py": "6c61c8d5240707ded8fba7fc7f144ac3679fc626",
     "plur1bus-hermes/src/plur1bus_hermes/cognition.py": "e23d07645869b5470dc89ad35532d4a7e3f9c582",
-    "plur1bus-hermes/src/plur1bus_hermes/knowledge.py": "c649a6601fe29a437427379e5f9c47773f7ea873",
     "plur1bus-hermes/src/plur1bus_hermes/mood.py": "16dc1acabca8dbb2e8c6221f2ca75fb58f909723",
     "plur1bus-hermes/src/plur1bus_hermes/query_refinement.py": "7fab5136af1e8b8de77b4e9cbd8cd5a1e1cd9ea2",
     "plur1bus-hermes/src/plur1bus_hermes/reembed.py": "afd7bf67ca56d0bc0d805863f9f2b3736ed6384c",
@@ -26,7 +37,6 @@ HERMES_REVIEWED_BLOBS = {
     "plur1bus-hermes/src/plur1bus_hermes/namespaces.py": "5441b42c08d9fe12e2beeac38f410121b0dab16f",
     "plur1bus-hermes/src/plur1bus_hermes/reembed_staged.py": "9920ace225a6017aee8e8672c9c6faf27df5a499",
     "plur1bus-hermes/src/plur1bus_hermes/setup_retrieval.py": "acee2b715ba777e817e1b46627b74d9578f385db",
-    "plur1bus-hermes/src/plur1bus_hermes/shared_pools.py": "54db4ab7dc0ba8239d90d8e39287691245afb950",
 }
 
 

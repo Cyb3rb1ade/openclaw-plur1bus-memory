@@ -18,6 +18,11 @@ PARITY_DEFAULT_FEATURES = ("merging", "gc", "schicht15", "skillWorkshop", "seman
 def parity_feature_enabled(config: Mapping[str, Any], name: str) -> bool:
     """Resolve a default-on feature without materializing defaults into profile config."""
     section = config.get(name, {})
+    if name == "semanticLens" and config.get(name) is None:
+        # An explicit top-level choice supersedes the older recall block.
+        recall = config.get("recall")
+        if isinstance(recall, Mapping):
+            section = recall.get(name, {})
     if isinstance(section, Mapping):
         return section.get("enabled", config.get("setupProfile") != "safe") is True
     return section is True

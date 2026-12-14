@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .cognition import contradiction_score
+from .critical import can_use_for_automation
+from .evidence_scope import consistent_owner
 from .namespaces import (
     ScopeBinding,
     binding_from_scope,
@@ -136,6 +138,7 @@ def build_rem_dream(
         }
         for row in rows
         if _row_matches(row, agent_id, resolved_key, scope_type)
+        if consistent_owner(row, normalized_acl) and can_use_for_automation(row)
         if str(row.get("content") or "").strip()
     ]
     associations = []

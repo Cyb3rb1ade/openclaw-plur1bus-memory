@@ -19,7 +19,6 @@ from .migrate import (
     _as_path,
     _copy_snapshot_assets,
     _inventory_agents,
-    _migration_scope_key,
     _stage_reminder_import,
     _stage_security_and_index_state,
     _validate_mapping,
@@ -27,7 +26,7 @@ from .migrate import (
 from .legacy_assets import normalize_legacy_status, stage_card_metadata, stage_complete_assets
 from .reembed import _read_json
 from .runtime import EmbeddingBackend
-from .tombstone import partition_cards_by_tombstone_guard
+from .migration_owner import card_fields, partition_import
 from .validation import ValidationError, safe_agent_id, safe_memory_id, safe_status, safe_type
 
 
@@ -122,11 +121,10 @@ def _workspace_card(
         memory_type = "observation"
     card = {
         "id": card_id,
-        "agentId": agent_id,
-        "scopeKey": _migration_scope_key(),
+        **card_fields(row, source_agent, agent_id),
         "sessionId": str(row.get("sessionId", row.get("sourceSessionId", "workspace-migration"))),
         "content": content,
-        "status": normalize_legacy_status(row.get("status")),
+        "status": "deleted" if row.get("hardDeleted") is True else normalize_legacy_status(row.get("status")),
         "type": memory_type,
         "sourceRole": "workspace-migration",
         "sourceTurnId": str(row.get("sourceTurnId") or ""),
@@ -271,7 +269,17 @@ def _stage_agents(
     old_dimensions: dict[str, dict[int, int]] = {}
     id_maps: dict[str, dict[str, str]] = {}
     for source_agent, target_agent in mapping.items():
-        rows = _legacy_rows(snapshot, source_agent)
+        source_rows = _legacy_rows(snapshot, source_agent)
+        # Validate the full batch before writing metadata or submitting any
+        # text to the configured embedding provider. Bind guards to the live
+        # target, including on a resumed migration.
+        candidates = [{**card_fields(row, source_agent, target_agent), "index": i, "content": _portable_content(row)}
+                      for i, row in enumerate(source_rows)]
+        allowed, blocked_rows = partition_import(tombstone_base or staging, target_agent, candidates)
+        rows = [source_rows[item["index"]] for item in allowed]
+        if blocked_rows:
+            _append_event(log_file, "tombstone_blocked", sourceAgent=source_agent,
+                          targetAgent=target_agent, blockedCards=len(blocked_rows))
         id_map = {
             str(row.get("id") or ""): _portable_memory_id(row.get("id"), source_agent)
             for row in rows
@@ -289,34 +297,23 @@ def _stage_agents(
                 raise RuntimeError(f"unable to resume staged agent {target_agent}") from error
         else:
             agent_dir.mkdir(parents=True, exist_ok=False)
+        if existing_rows:
+            # Reject staging produced by a pre-ACL serializer, a different
+            # snapshot, or a previous run under a different target registry.
+            def proof(card):
+                return (card["id"], card["content"], card["status"], card["type"],
+                        card.get("epistemicStatus") or "",
+                        json.dumps({key: card.get(key) for key in (
+                            "agentId", "scopeKey", "scopeType", "aclBindings", "confirmed", "ownerKey",
+                            "ownerPlatform", "ownerUser", "chatScope", "workspaceIdentity", "expiresAt",
+                            "validFrom", "validUntil")}, sort_keys=True))
+
+            expected = Counter(proof(_workspace_card(row, target_agent, source_agent, [])) for row in rows)
+            if Counter(proof(item) for item in existing_rows) - expected:
+                raise ValidationError("staging ownership or lifecycle changed; restart from the snapshot")
         metadata_count = stage_card_metadata(agent_dir, source_agent, target_agent, rows, id_map)
         pending_rows, contents = _pending_resume_rows(rows, existing_rows, source_agent)
-        # Canonical reinsert guard (upstream 7.4.0): forgotten text bound to
-        # the migration target scope is never revived by a bulk re-embed.
-        # The registry consulted is the live target's, not the empty staging
-        # directory's. Blocked rows are skipped before embedding and counted
-        # honestly.
-        _, blocked_rows = partition_cards_by_tombstone_guard(
-            tombstone_base or staging, target_agent,
-            [{"content": content} for content in contents],
-            scope="workspace", workspace_identity="default",
-        )
-        if blocked_rows:
-            blocked_contents = {str(card["content"]) for card in blocked_rows}
-            kept = [
-                (row, content)
-                for row, content in zip(pending_rows, contents, strict=True)
-                if content not in blocked_contents
-            ]
-            pending_rows = [row for row, _ in kept]
-            contents = [content for _, content in kept]
-            _append_event(
-                log_file,
-                "tombstone_blocked",
-                sourceAgent=source_agent,
-                targetAgent=target_agent,
-                blockedCards=len(blocked_rows),
-            )
+        preserve_epistemic = any(row.get("epistemicStatus") for row in rows)
         completed_rows = len(existing_rows)
         _append_event(
             log_file,
@@ -333,6 +330,9 @@ def _stage_agents(
                 _workspace_card(row, target_agent, source_agent, vector)
                 for row, vector in zip(batch_rows, vectors, strict=True)
             ]
+            if preserve_epistemic:
+                for card in cards:
+                    card.setdefault("epistemicStatus", "")
             if table is None:
                 table = lancedb.connect(str(agent_dir)).create_table("memories", data=cards)
             else:
@@ -354,8 +354,8 @@ def _stage_agents(
         copied.append({
             "sourceAgent": source_agent,
             "targetAgent": target_agent,
-            "cardsReembedded": len(rows) - len(blocked_rows),
-            "cardsResumed": len(rows) - len(pending_rows) - len(blocked_rows),
+            "cardsReembedded": len(rows),
+            "cardsResumed": len(existing_rows),
             "cardsTombstoneBlocked": len(blocked_rows),
             "metadataPreserved": metadata_count,
         })
@@ -388,6 +388,12 @@ def run_migrate(args: argparse.Namespace) -> dict[str, Any]:
     snapshot = _as_path(args.snapshot)
     target = _as_path(args.target)
     staging = _as_path(args.resume_staging) if args.resume_staging else target.parent / f".{target.name}.workspace-migration-{uuid.uuid4().hex}"
+    if args.resume_staging and any(
+            staging.is_relative_to(protected) or protected.is_relative_to(staging)
+            for protected in (target, snapshot, _as_path(args.source))):
+        report["status"] = "blocked"
+        report.setdefault("errors", []).append("staging must be separate from the target and the source snapshot")
+        return report
     if args.resume_staging and not staging.is_dir():
         report["status"] = "blocked"
         report.setdefault("errors", []).append("--resume-staging must name an existing staging directory")

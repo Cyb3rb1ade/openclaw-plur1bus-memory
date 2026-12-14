@@ -7,6 +7,14 @@ and memory dynamics, Persona Voice, consolidation, optional dreaming and Dream
 Echo, an Obsidian bridge, and a Skill Workshop. The Desktop extension has settings,
 model and storage controls, a memory browser, and diagnostics.
 
+## Private approvals
+
+The catalog source includes the provider and user interface. For chat commands,
+approval delivery and verified scheduled updates, also install PLUR1BUS Controls
+from the matching Hermes installer. Both switches under **Private approvals**
+control delivery. They do not grant access. An unverified caller cannot authorize
+a change. The installer leaves your existing chat allowlists alone.
+
 ## Setup
 
 1. Install PLUR1BUS from the Hermes Plugin Catalog.

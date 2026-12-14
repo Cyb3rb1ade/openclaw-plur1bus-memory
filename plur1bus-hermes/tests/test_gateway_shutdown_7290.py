@@ -17,6 +17,12 @@ def _identity(kind="private"):
     return RequestIdentity("telegram", "73", "73" if kind == "private" else "-88", kind, "test", False)
 
 
+def _host_dispatch(plugin, event, identity):
+    event.source = SimpleNamespace(platform=identity.platform, user_id=identity.user_id, chat_id=identity.chat_id,
+                                   chat_type=identity.chat_type, thread_id=identity.thread_id)
+    return plugin._on_gateway_dispatch(event, SimpleNamespace(_is_user_authorized_for_source=lambda _: True), identity)
+
+
 def test_group_rejected_before_runtime_open(tmp_path):
     plugin = Plur1busControlsPlugin({"hermesHome": tmp_path})
     plugin._background = Mock()
@@ -63,7 +69,7 @@ def test_loop_keeps_processing_while_shutdown_waits_for_writer(tmp_path, branch)
             plugin._delivery_tasks.add("telegram:73:test")
         event = SimpleNamespace(text="/plur1bus" if branch == "control" else "hi")
         try:
-            plugin._on_gateway_dispatch(event, object(), _identity("group" if branch == "denied" else "private"))
+            _host_dispatch(plugin, event, _identity("group" if branch == "denied" else "private"))
             assert await asyncio.to_thread(entered.wait, 2)
             # The loop must be able to deliver another callback *before* the writer drains.
             marker = asyncio.Event()
@@ -103,7 +109,7 @@ def test_async_cleanup_reports_error_and_releases_next_runtime(monkeypatch):
     assert "RuntimeError" in str(errors) and "SENSITIVE" not in str(errors)
 
 async def _dispatch(plugin, event, identity):
-    task = plugin._on_gateway_dispatch(event, object(), identity)
+    task = _host_dispatch(plugin, event, identity)
     assert task is not None
     await task
 
@@ -129,7 +135,7 @@ def test_constructor_and_writer_drain_cannot_hold_up_another_turn(tmp_path, canc
     async def exercise():
         plugin = Plur1busControlsPlugin({"hermesHome": tmp_path})
         with patch("plur1bus_controls.plugin.Plur1busRuntime", side_effect=create):
-            active = plugin._on_gateway_dispatch(SimpleNamespace(text="/plur1bus status"), object(), _identity())
+            active = _host_dispatch(plugin, SimpleNamespace(text="/plur1bus status"), _identity())
             assert await asyncio.to_thread(started.wait, 2)
             await asyncio.wait_for(_dispatch(plugin, SimpleNamespace(text="other"), _identity("group")), 2)
             assert worker.is_alive()
@@ -156,3 +162,43 @@ def test_constructor_and_writer_drain_cannot_hold_up_another_turn(tmp_path, canc
     finally:
         release.set()
         worker.join(3)
+
+
+def test_gateway_permission_precedes_proactive_and_critical_access(tmp_path):
+    async def check():
+        main_thread = threading.get_ident()
+        plugin = Plur1busControlsPlugin({"hermesHome": tmp_path})
+        plugin._runtime = Mock(return_value=None)
+        for typ in ("group", "private"):
+            who = _identity(typ)
+            src = SimpleNamespace(platform="telegram", user_id=who.user_id, chat_id=who.chat_id, chat_type=typ)
+            event = SimpleNamespace(text="accept", source=src)
+            called = []
+            def denied(source):
+                called.append((source.user_id, threading.get_ident()))
+                return False
+            await plugin._on_gateway_dispatch(event, SimpleNamespace(_is_user_authorized_for_source=denied), who)
+            assert called and called[0][0] == who.user_id and called[0][1] != main_thread
+            plugin._runtime.assert_not_called()
+    asyncio.run(check())
+
+
+def test_timer_revalidates_transport_authorization_and_user(tmp_path):
+    async def check():
+        plugin = Plur1busControlsPlugin({"hermesHome": tmp_path})
+        plugin._background = Mock()
+        runtime = SimpleNamespace(config={"proactiveDelivery": {"background": {"enabled": True}}})
+        plugin._runtime = Mock(return_value=runtime)
+        class Gateway:
+            allowed = True
+            def _is_user_authorized_for_source(self, source):
+                return self.allowed and source.user_id == "73"
+        gateway = Gateway()
+        source = SimpleNamespace(platform="telegram", user_id="73", chat_id="73", chat_type="private")
+        await plugin._on_gateway_dispatch(SimpleNamespace(text="/plur1bus status", source=source), gateway, _identity())
+        tick = plugin._background.register.call_args.args[1]
+        gateway.allowed = False
+        await tick()
+        assert plugin._runtime.call_count == 1
+        plugin._background.unregister.assert_called_with("telegram:73:test")
+    asyncio.run(check())

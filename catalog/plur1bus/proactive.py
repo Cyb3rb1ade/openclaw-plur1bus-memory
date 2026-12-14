@@ -14,6 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .critical import can_use_for_automation
+from .evidence_scope import consistent_owner
 from .file_lock import open_existing
 from .validation import resolve_inside
 
@@ -87,10 +89,17 @@ def _nearest_pattern_cluster(vector: list[float], clusters: list[dict], threshol
 class ProactiveEngine:
     """Agent-local persistent governor for nudges, afterthoughts, and reflection."""
 
-    def __init__(self, state_dir: Path, neo_dir: Path, workspace_dir: Path) -> None:
+    def __init__(self, state_dir: Path, neo_dir: Path, workspace_dir: Path, *, owner=None) -> None:
+        self.owner = dict(owner or {})
         self.state_dir = Path(state_dir)
         self.neo_dir = Path(neo_dir)
         self.workspace_dir = Path(workspace_dir)
+
+    def _owned(self, row):
+        if not can_use_for_automation(row):
+            return False
+        return not self.owner or (row.get("agentId") == self.owner["agentId"]
+                                  and consistent_owner(row, self.owner))
 
     def _jsonl(self, path: Path) -> list[dict[str, Any]]:
         if not path.is_file():
@@ -101,7 +110,7 @@ class ProactiveEngine:
                 value = json.loads(line)
             except (TypeError, ValueError):
                 continue
-            if isinstance(value, dict):
+            if isinstance(value, dict) and self._owned(value):
                 values.append(value)
         return values
 
@@ -138,7 +147,7 @@ class ProactiveEngine:
                     except (TypeError, ValueError):
                         logging.getLogger(__name__).debug('Skipping malformed proactive journal record')
                         continue  # Same malformed-record policy as _jsonl.
-                    if isinstance(value, dict):
+                    if isinstance(value, dict) and self._owned(value):
                         values.append(value)
                         if len(values) == limit:
                             return True
@@ -236,6 +245,7 @@ class ProactiveEngine:
 
     def _enqueue(self, kind: str, topic_id: str, text: str) -> dict[str, Any]:
         message = {
+            **({"agentId": self.owner["agentId"], "scopeKey": self.owner["scopeKey"]} if self.owner else {}),
             "id": str(uuid.uuid4()),
             "kind": kind,
             "topicId": topic_id,

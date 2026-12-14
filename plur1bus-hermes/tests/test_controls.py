@@ -51,7 +51,8 @@ class ControlsTests(unittest.TestCase):
         self.assertEqual(commands[0][0], "plur1bus")
         self.assertEqual(
             set(hooks),
-            {"on_session_start", "on_session_end", "pre_llm_call", "post_llm_call", "pre_gateway_dispatch"},
+            {"on_session_start", "on_session_end", "pre_llm_call", "post_llm_call", "pre_gateway_dispatch",
+             "post_gateway_admission", "post_tool_call", "on_tool_start"},
         )
         self.assertEqual(hooks["pre_gateway_dispatch"](event=None), {"action": "allow"})
 
@@ -326,8 +327,11 @@ class BackgroundRegistrationTests(unittest.IsolatedAsyncioTestCase):
             platform="telegram", chat_id="chat", thread_id=None, profile="main",
         ))
 
+        event.source.user_id = identity.user_id
+
         class Gateway:
-            pass
+            def _is_user_authorized_for_source(self, source):
+                return source.user_id == identity.user_id
 
         await plugin._on_gateway_dispatch(event, Gateway(), identity)
 
@@ -357,7 +361,8 @@ class BackgroundRegistrationTests(unittest.IsolatedAsyncioTestCase):
         identity = RequestIdentity("telegram", "user", "chat", "private", "main", True)
         event = SimpleNamespace(source=SimpleNamespace(platform="telegram", chat_id="chat"))
 
-        await plugin._on_gateway_dispatch(event, SimpleNamespace(), identity)
+        event.source.user_id = identity.user_id
+        await plugin._on_gateway_dispatch(event, SimpleNamespace(_is_user_authorized_for_source=lambda _: True), identity)
 
         self.assertEqual(calls, ["telegram:chat:main"])
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from .valid_time import normalize_timestamp
@@ -12,6 +13,7 @@ from .critical_review import keyword_eligible
 
 
 CRITICAL_TYPES = frozenset({
+    "critical",  # Native rule signal without a model-assigned category.
     "person",
     "beziehung",
     "geburtstag",
@@ -29,6 +31,48 @@ def is_confirmed(value: Any) -> bool:
     if isinstance(value, str):
         return value.strip().lower() in {"true", "1"}
     return False
+
+
+_WITHHELD = frozenset({
+    "pending_review", "demoted", "invalidated", "pruned", "tombstoned",
+    "deleted", "archived", "superseded",
+})
+
+
+def is_pending_critical_review(row: Mapping[str, Any]) -> bool:
+    """Derive the decision from the authoritative card, never a delivery receipt."""
+    return str(row.get("type") or "") in CRITICAL_TYPES and not is_confirmed(row.get("confirmed"))
+
+
+def is_withheld_from_recall(row: Mapping[str, Any] | None) -> bool:
+    """Apply hard exclusions before ranking, adding derived evidence or rendering."""
+    if not isinstance(row, Mapping):
+        return True
+    status = str(row.get("status") or row.get("plur1bus_status") or "").strip().lower()
+    return (row.get("hardDeleted") is True or status in _WITHHELD
+            or str(row.get("epistemicStatus") or "").strip().lower() == "invalidated"
+            or is_pending_critical_review(row))
+
+
+def can_use_for_automation(row: Mapping[str, Any]) -> bool:
+    """Keep disputed evidence inspectable but out of merges, summaries and promotions."""
+    return (not is_withheld_from_recall(row)
+            and str(row.get("status") or row.get("plur1bus_status") or "").strip().lower() != "conflict"
+            and str(row.get("epistemicStatus") or "").strip().lower() != "disputed")
+
+
+def critical_decision_clause() -> str:
+    """Lance supports canonical Bool and legacy integer and text confirmations."""
+    return "lower(trim(CAST(confirmed AS VARCHAR))) IN ('1', 'true')"
+
+
+def critical_recall_clause(fields) -> str:
+    """Keep pending rows from consuming an ANN or lexical candidate slot."""
+    if "type" not in fields:
+        return ""
+    types = ", ".join(f"'{name}'" for name in sorted(CRITICAL_TYPES))
+    decision = f" OR {critical_decision_clause()}" if "confirmed" in fields else ""
+    return f"(type IS NULL OR type NOT IN ({types}){decision})"
 
 
 _CRITICAL_PATTERNS = (
@@ -152,32 +196,50 @@ def _normalized_content(record: dict[str, Any]) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^\w\s]|_", " ", text, flags=re.UNICODE)).strip()
 
 
-def find_covered_chunk_ids(records: list[dict[str, Any]]) -> set[str]:
-    """Return chunk IDs covered by a whole memory from the same source turn."""
+def _chunk_source(record: Mapping[str, Any]) -> tuple:
+    return tuple(str(record.get(key) or "") for key in (
+        "sourceTurnId", "sourceMessageId", "sourceRole", "sourceMessageRole", "agentId",
+        "scopeKey", "scopeType", "scope", "workspaceIdentity", "workspaceId", "workspaceKey",
+        "ownerUser", "ownerUserId", "ownerPlatform", "chatScope", "storedBy",
+    ))
+
+
+def covered_chunks(records: list[dict[str, Any]]) -> dict[str, str]:
+    """Map a chunk to a unique, same-author, same-scope whole message."""
     groups: dict[str, list[dict[str, Any]]] = {}
-    wholes: dict[str, list[str]] = {}
+    wholes: dict[tuple, list[dict[str, Any]]] = {}
     for record in records:
         turn = record.get("sourceTurnId")
-        if not isinstance(turn, str) or not turn:
+        if (not isinstance(turn, str) or not turn or not record.get("id")
+                or record.get("status", "active") != "active" or is_dream_card(record)
+                or not can_use_for_automation(record)):
             continue
         group_id = record.get("chunkGroupId")
         if group_id:
             groups.setdefault(str(group_id), []).append(record)
         else:
-            wholes.setdefault(turn, []).append(_normalized_content(record))
-    covered: set[str] = set()
+            wholes.setdefault(_chunk_source(record), []).append(record)
+    covered: dict[str, str] = {}
     for parts in groups.values():
-        turn = parts[0].get("sourceTurnId")
-        if any(part.get("sourceTurnId") != turn for part in parts):
+        source = _chunk_source(parts[0])
+        if any(_chunk_source(part) != source for part in parts):
             continue
-        texts = [_normalized_content(part) for part in parts]
-        texts = [text for text in texts if text]
+        texts = [value for part in parts if (value := _normalized_content(part))]
         if not texts:
             continue
-        if any(sum(text in whole for text in texts) * 2 >= len(texts)
-               for whole in wholes.get(turn, [])):
-            covered.update(str(part.get("id") or "") for part in parts if part.get("id"))
+        matches = []
+        for whole in wholes.get(source, []):
+            text = _normalized_content(whole)
+            if sum(value in text for value in texts) * 2 >= len(texts):
+                matches.append(str(whole["id"]))
+        if len(matches) == 1:
+            covered.update((str(part["id"]), matches[0]) for part in parts)
     return covered
+
+
+def find_covered_chunk_ids(records: list[dict[str, Any]]) -> set[str]:
+    """Only an unambiguous whole can substitute for classifying a chunk."""
+    return set(covered_chunks(records))
 
 
 def classify_critical(
@@ -197,7 +259,7 @@ def classify_critical(
     """
     # Classification may be invoked from an asynchronous capture path.  A
     # non-active record is never eligible for a new critical-review proposal.
-    if str(status or "active") != "active" or is_dream_card(metadata):
+    if str(status or "active") != "active" or is_dream_card(metadata) or not can_use_for_automation(metadata):
         return {
             "eligible": False,
             "reason": "not_critical",

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from copy import copy
+import hashlib
 import shlex
 import asyncio
 import json
 import os
 import logging
 import weakref
-from contextvars import copy_context
+from contextvars import ContextVar, copy_context
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from datetime import datetime, timezone
@@ -35,6 +37,7 @@ from .request_context import RequestIdentity, current_identity, is_mutation_auth
 from .command_parse import parse_correction
 from .confirmations import ConfirmationStore
 from .background_delivery import BackgroundDelivery
+from .telegram_reviews import TelegramReviews
 
 LOGGER = logging.getLogger(__name__)
 
@@ -48,7 +51,7 @@ def _utcnow() -> str:
     return datetime.now(tz=timezone.utc).isoformat()
 
 
-class Plur1busControlsPlugin:
+class Plur1busControlsPlugin(TelegramReviews):
     """Registers the single canonical ``/plur1bus`` command and passive hooks."""
 
     def __init__(self, config: dict[str, Any] | None = None) -> None:
@@ -58,6 +61,8 @@ class Plur1busControlsPlugin:
         self._dispatch_tasks: set[asyncio.Task] = set()
         self._confirmations = ConfirmationStore()
         self._background = BackgroundDelivery()
+        self._review_actor = ContextVar("plur1bus_private_review", default=None)
+        self._review_proof = ContextVar("plur1bus_review_command", default=None)
 
     @staticmethod
     def _shutdown_runtime(runtime: Any) -> None:
@@ -89,14 +94,26 @@ class Plur1busControlsPlugin:
 
     @staticmethod
     def _source_snapshot(source: Any) -> Any:
-        """Retain only outbound routing fields, never the inbound message or text."""
-        return SimpleNamespace(**{
-            name: getattr(source, name, None)
-            for name in (
-                "platform", "chat_id", "thread_id", "profile", "scope_id",
-                "guild_id", "parent_chat_id", "delivered_via_upstream_relay",
-            )
-        })
+        """Retain the typed session route and its transport pin, never the inbound event."""
+        return copy(source)
+
+    @staticmethod
+    def _host_allows(gateway, source, identity):
+        """The ingress hook precedes host authorization. Recheck the transport on a worker."""
+        check = getattr(gateway, "_is_user_authorized_for_source", None)
+        if not callable(check):
+            check = getattr(gateway, "_is_user_authorized", None)
+        if (not callable(check) or source is None or not identity.user_id
+                or str(getattr(source, "user_id", "") or "") != identity.user_id
+                or str(getattr(source, "chat_id", "") or "") != identity.chat_id
+                or Plur1busControlsPlugin._host_platform(source) != identity.platform
+                or str(getattr(source, "thread_id", "") or "") != identity.thread_id):
+            return False
+        try:
+            return check(source) is True
+        except Exception as exc:
+            LOGGER.warning("Host declined proactive authorization (%s)", type(exc).__name__)
+            return False
 
     def _is_control_event(self, event: Any) -> bool:
         """Konservativ Slash-/Control-Ereignisse erkennen.
@@ -281,8 +298,15 @@ class Plur1busControlsPlugin:
 
     def _on_gateway_dispatch(self, event: Any, gateway: Any, identity: Any):
         """Keep the gateway hook synchronous and non-blocking on every exit path."""
+        self._review_actor.set(None)
         if event is None or gateway is None or identity is None:
             return None
+        try:
+            actor = self._observe_review(event, gateway, identity)
+            if actor is not None:
+                self._review_actor.set(actor)
+        except Exception as exc:
+            LOGGER.warning("Skipping unverified review route (%s)", type(exc).__name__)
         agent = identity.profile or self.config.get("defaultAgentId") or "default"
         route_key = f"{identity.platform}:{identity.chat_id}:{agent}"
         try:
@@ -295,6 +319,9 @@ class Plur1busControlsPlugin:
             LOGGER.warning("Controls delivery busy, skipping this pass")
             return None
         task = loop.create_task(self._dispatch_delivery(event, gateway, identity, agent, route_key))
+        return self._track_dispatch(task)
+
+    def _track_dispatch(self, task):
         self._dispatch_tasks.add(task)
 
         def completed(done):
@@ -306,7 +333,9 @@ class Plur1busControlsPlugin:
         task.add_done_callback(completed)
         return task
 
-    def _prepare_delivery(self, agent, identity, event):
+    def _prepare_delivery(self, agent, identity, event, gateway, source):
+        if not self._host_allows(gateway, source, identity):
+            return None
         runtime = self._runtime(agent, identity, True)
         if runtime is None:
             return None
@@ -323,7 +352,8 @@ class Plur1busControlsPlugin:
 
     async def _dispatch_delivery(self, event, gateway, identity, agent, route_key):
         runtime = await self._delivery_io(
-            self._prepare_delivery, agent, identity, event, dispose=self._shutdown_runtime
+            self._prepare_delivery, agent, identity, event, gateway, getattr(event, "source", None),
+            dispose=self._shutdown_runtime
         )
         if runtime is None:
             self._background.unregister(route_key)
@@ -344,7 +374,8 @@ class Plur1busControlsPlugin:
                         self._background.unregister(route_key)
                         return
                     current = await self._delivery_io(
-                        self._prepare_delivery, agent, identity, None, dispose=self._shutdown_runtime
+                        self._prepare_delivery, agent, identity, None, live_gateway, source_snapshot,
+                        dispose=self._shutdown_runtime
                     )
                     if current is None or not self._background_enabled(current):
                         if current is not None:
@@ -404,9 +435,8 @@ class Plur1busControlsPlugin:
             or str(getattr(binding, "agent_id", "") or "") != str(getattr(runtime, "agent_id", "") or "")
         ):
             return False
-        return str(getattr(runtime, "agent_id", "") or "") == str(
-            identity.profile or getattr(runtime, "agent_id", "")
-        )
+        profile = runtime.config.get("_hermesProfile") or getattr(runtime, "agent_id", "")
+        return str(profile) == str(identity.profile or profile)
 
     def _render_critical_message(self, item: dict[str, Any], ref: str, *, hide_types: Any = None) -> str:
         """Verständliche Critical-Review-Nachricht statt ``reason=...``-Rohwerten."""
@@ -611,6 +641,10 @@ class Plur1busControlsPlugin:
             del tokens[index:index + 2]
         if command not in CANONICAL_SUBCOMMANDS:
             return "PLUR1BUS commands: " + ", ".join(CANONICAL_SUBCOMMANDS)
+        if command in {"review-op", "curation", "yes", "no", "ja", "nein"}:
+            if confirmation_nonce is not None or "--agent" in tokens:
+                return "PLUR1BUS: private review unavailable."
+            return self._handle_review_command(command, tokens[1:])
         try:
             agent, arguments = self._agent_and_arguments(tokens[1:])
             identity = current_identity()
@@ -1142,11 +1176,45 @@ class Plur1busControlsPlugin:
         except Exception as error:
             return json.dumps({"status": "error", "errorType": type(error).__name__, "error": str(error)})
 
+    def _handle_review_command(self, command, arguments):
+        from plur1bus_hermes.owner_review import review_command
+        from plur1bus_hermes.review_routes import verified_telegram_owner
+        denied = "PLUR1BUS: private review unavailable."
+        identity, source = self._review_actor.get(), current_identity()
+        if (not identity or not source or (identity.platform, identity.user_id, identity.chat_id)
+                != (source.platform, source.user_id, source.chat_id)):
+            return denied
+        self._review_actor.set(None)
+        proof = self._review_proof.get()
+        self._review_proof.set(None)
+        if (identity.platform == "telegram"
+                and proof != hashlib.sha256(" ".join([command, *arguments]).encode()).digest()):
+            return denied
+        runtime = None
+        try:
+            runtime = self._runtime(identity.profile, identity, True, review_only=True)
+            if runtime is None:
+                return denied
+            who = self._review_scope(runtime, identity)
+            if identity.platform != "telegram":
+                return self._review_routes.command(runtime, who, command, arguments)
+            return review_command(runtime, who, command, arguments,
+                                  verified_owner=verified_telegram_owner(who, self._hermes_home()))
+        except Exception as error:
+            LOGGER.warning("Private review command unavailable (%s)", type(error).__name__)
+            return denied
+        finally:
+            if runtime is not None:
+                self._shutdown_runtime(runtime)
+
     def bootstrap(self, ctx: Any) -> None:
         register_command = getattr(ctx, "register_command", None)
         if callable(register_command):
             register_command("plur1bus", handler=self.handle_command, description="PLUR1BUS persistent-memory controls")
         HookCollector(self._on_gateway_dispatch, self.config).register(ctx)
+        from plur1bus_hermes.scheduled_knowledge import register_scheduled_knowledge
+        register_scheduled_knowledge(ctx)
+        self._register_reviews(ctx)
         PLUR1BUS_CONTROLS_CONTAINER.put("last_bootstrap_at", _utcnow())
         PLUR1BUS_CONTROLS_CONTAINER.put("commands", self.commands)
 
@@ -1168,9 +1236,10 @@ class Plur1busControlsPlugin:
         return Path(get_hermes_home()).expanduser()
 
     def _runtime(self, agent: str, identity: RequestIdentity | None = None,
-                 delivery_only: bool = False) -> Plur1busRuntime | None:
-        hermes_home = self._hermes_home()
-        config_path = self._config_path()
+                 delivery_only: bool = False, *, bound_home: Path | None = None,
+                 review_only: bool = False) -> Plur1busRuntime | None:
+        hermes_home = bound_home or self._hermes_home()
+        config_path = hermes_home / "plugins" / "plur1bus" / "config.json"
         try:
             provider_config = json.loads(config_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -1180,17 +1249,43 @@ class Plur1busControlsPlugin:
                 LOGGER.warning("Skipping delivery because the profile configuration is unreadable")
                 return None
             raise
+        if not isinstance(provider_config, dict):
+            if delivery_only:
+                return None
+            raise ValueError("Invalid PLUR1BUS configuration")
+        profile = (identity.profile if identity else None) or (
+            hermes_home.name if hermes_home.parent.name == "profiles" else "default")
+        settings = provider_config.get("profileSettings", {})
+        if not isinstance(settings, dict) or not isinstance(settings.get(profile, {}), dict):
+            if delivery_only:
+                return None
+            raise ValueError("Invalid PLUR1BUS profile settings")
+        raw_config = provider_config
+        provider_config = Plur1busMemoryProvider._deep_merge(provider_config, settings.get(profile, {}))
+        aliases = provider_config.get("agentAliases", {})
+        if isinstance(aliases, dict):
+            agent = str(aliases.get(agent, agent))
+        if review_only and (not identity or identity.platform != "telegram"):
+            recall = provider_config.get("recall", {})
+            weighting = recall.get("contextWeighting", {}) if isinstance(recall, dict) else {}
+            owners = weighting.get("owners", {}) if isinstance(weighting, dict) else {}
+            peers = owners.get(agent) if isinstance(owners, dict) else None
+            if (not identity or identity.platform not in {"slack", "discord"} or not isinstance(peers, list)
+                    or f"{identity.platform}:{identity.user_id}" not in peers):
+                return None
         # Use the exact same policy snapshot for authorization and construction.
         # An unrelated group must not open a store, start workers or acquire a lease.
         if delivery_only and (not isinstance(provider_config, dict)
                               or not is_mutation_authorized(provider_config, identity)):
             return None
+        provider_config = Plur1busMemoryProvider.resolve_profile_snapshot(hermes_home, profile, raw_config)
+        provider_config.update(hermesHome=str(hermes_home), _hermesProfile=profile)
         data_dir = Path(str(provider_config.get("dataDir") or "plur1bus")).expanduser()
         if not data_dir.is_absolute():
             data_dir = hermes_home / data_dir
         scope = identity.as_scope() if identity is not None else {}
-        if not scope and provider_config.get("scopeType"):
-            scope = {"scopeType": provider_config["scopeType"]}
+        if (identity is None or not identity.scope_type) and provider_config.get("scopeType"):
+            scope["scopeType"] = provider_config["scopeType"]
         return Plur1busRuntime(data_dir, provider_config, agent, scope)
 
     def _config_path(self) -> Path:

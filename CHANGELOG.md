@@ -7,6 +7,14 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.29.0-hermes.0] — 2026-12-14
+
+- **Gateway** – Eine abgewiesene Nachricht öffnet keinen PLUR1BUS-Speicher. Laufende Schreibvorgänge blockieren beim Öffnen oder Beenden des Hintergrunddienstes die Nachrichtenverarbeitung nicht mehr.
+- **Freigaben** – Private Vorschauen für Zusammenführungen, `memory_forget` und `knowledge_update` mit einmaligen Bestätigungen. Desktop und Dashboard bieten zwei getrennte Versandschalter je Profil. Offene Vorschläge verfallen nach 24 Stunden.
+- **Gedächtnis** – Ausstehende kritische Karten bleiben bis zur Entscheidung oder Rückstufung zur Notiz ausgeblendet. Umstrittene Aussagen bleiben prüfbar und sind für automatische Verarbeitung gesperrt.
+- **Isolation** – Agent, Arbeitsbereich und Herkunft werden auch bei abgeleiteten Daten, Migrationen und beim Profilwechsel geprüft. Semantic Lens funktioniert ohne Obsidian.
+- [Funktionsumfang, Host-Voraussetzungen und Tests](docs/audits/hermes-7.29.0-coverage.md)
+
 ## [7.29.0] — 2026-12-14
 
 ### Hinzugefügt

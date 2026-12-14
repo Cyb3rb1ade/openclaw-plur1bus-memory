@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from html import escape
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -43,9 +43,11 @@ def fresh_dream_echo(
     scope_key: str,
     enabled_config: Mapping[str, Any],
     now_ms: int,
+    accept: Callable[[Mapping], bool] | None = None,
 ) -> str:
     """Return one recent same-scope dream echo, never a raw diary or foreign row."""
-    if not _enabled(enabled_config, "dreamEcho") or not path.is_file():
+    if (not _enabled(enabled_config, "dreamEcho") or path.parent.is_symlink()
+            or path.is_symlink() or not path.is_file()):
         return ""
     try:
         # Echo is an optional prompt adornment, never a reason to ingest an
@@ -60,6 +62,8 @@ def fresh_dream_echo(
         return ""
     for row in reversed(rows[-100:]):
         if not isinstance(row, Mapping) or str(row.get("scopeKey") or "") != scope_key:
+            continue
+        if accept is not None and not accept(row):
             continue
         try:
             created = datetime.fromisoformat(str(row.get("createdAt") or "").replace("Z", "+00:00"))

@@ -174,7 +174,8 @@ class CriticalHostWiringTests(unittest.TestCase):
             identity = RequestIdentity("telegram", "user", "chat", "private", "main", True)
             with patch.object(plugin, "_runtime", return_value=runtime):
                 async def exercise():
-                    await plugin._on_gateway_dispatch(event, SimpleNamespace(), identity)
+                    event.source.user_id = identity.user_id
+                    await plugin._on_gateway_dispatch(event, SimpleNamespace(_is_user_authorized_for_source=lambda _: True), identity)
                 asyncio.run(exercise())
             self.assertEqual(domain.reviewed, [])
 

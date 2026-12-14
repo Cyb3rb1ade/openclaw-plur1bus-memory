@@ -10,6 +10,7 @@ import uuid
 from typing import Any
 
 from .durable_merge import build_proposal, persist_proposal, proposal_revision
+from .critical import can_use_for_automation
 from .namespaces import scope_where_clause
 from .valid_time import has_disjoint_validity_windows, normalize_timestamp
 from .validation import resolve_inside
@@ -25,6 +26,7 @@ def try_store_merge(runtime: Any, incoming: dict[str, Any], vector: list[float])
     config = runtime.config.get("merging") or {}
     if (config.get("enabled") is not True or config.get("autoApply") is not True
         or runtime.scope_binding.scope_type != "agent-private"
+        or not can_use_for_automation(incoming)
         or incoming.get("sourceRole") != "user" or incoming.get("expiresAt")
         or len(incoming["content"]) > 6000):
         return None
@@ -58,8 +60,11 @@ def try_store_merge(runtime: Any, incoming: dict[str, Any], vector: list[float])
         ).limit(5).to_list()
         threshold = max(0.9, min(1.0, float(config.get("similarityThreshold", 0.95))))
         candidate = None
+        conflicts = runtime._domain._conflicted_ids(runtime._domain._scope_selector(
+            acl_bindings=runtime.scope_binding.as_dict()))
         for row in rows:
-            if (not runtime._card_matches_scope(row) or row.get("status") != "active"
+            if (not can_use_for_automation(row) or row.get("id") in conflicts
+                or not runtime._card_matches_scope(row) or row.get("status") != "active"
                 or row.get("sourceRole") not in {"user", "merge"}
                 or normalize_timestamp(row.get("expiresAt"))
                 or has_disjoint_validity_windows(row, incoming)):

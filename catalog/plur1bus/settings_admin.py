@@ -77,7 +77,7 @@ HELP = {
     "obsidianBridge.autoApplyLowRisk": "Nur beim aktivierten Obsidian-Watch: kurze, risikoarme Notizen automatisch als unbestätigte Erinnerungen im privaten Profil speichern. Gemeinsame Speicher und KNOWLEDGE.md bleiben unangetastet.",
     "skillWorkshop.enabled": "Wiederkehrende Abläufe als Skill-Vorschläge aufbereiten. Vorschläge lassen sich im Skill Workshop prüfen und veröffentlichen.",
     "schicht15.enabled": "Zusätzliche kognitive Verarbeitung aktivieren. Verfügbarkeit und LLM-Nutzung hängen von den eingerichteten Funktionen ab.",
-    "semanticLens.enabled": "Vorbereitete semantische Verbindungen als Ergänzung zum normalen Recall nutzen. Ersetzt weder die Suche noch ihren Trefferbestand.",
+    "semanticLens.enabled": "Den Abruf um semantisch verknüpfte Erinnerungen ergänzen. Der private Index funktioniert auch ohne Obsidian. Bei gewählter Erlebnisstufe ist dafür mindestens Accurate nötig.",
     "conversationReactivationRecall.enabled": "Nach Gesprächspausen passende Erinnerungen und offene Themen ergänzen, damit der Wiedereinstieg leichter fällt.",
     "dreamEcho.enabled": "Passende Ergebnisse der Hintergrundverarbeitung in den Recall einbeziehen. Dafür müssen entsprechende Ergebnisse vorhanden sein.",
     "personaVoice.enabled": "Die konfigurierte Persona bei dafür vorgesehenen internen Verarbeitungsschritten berücksichtigen. Ändert nicht das Chat-Modell.",
@@ -139,7 +139,7 @@ EN_HELP = {
     "obsidianBridge.autoApplyLowRisk": "With Obsidian watching enabled, save short low-risk notes as unverified private memories.",
     "skillWorkshop.enabled": "Turn recurring workflows into skill proposals. Review and publish proposals in the Skill Workshop.",
     "schicht15.enabled": "Enable additional cognitive processing for the configured features and models.",
-    "semanticLens.enabled": "Supplement normal recall with prepared semantic connections.",
+    "semanticLens.enabled": "Supplement recall with semantically related memories. The private index works without Obsidian. When using experience levels, choose Accurate or higher.",
     "conversationReactivationRecall.enabled": "Surface relevant memories and open topics when a conversation resumes.",
     "dreamEcho.enabled": "Include related results from background processing in recall when those results are available.",
     "personaVoice.enabled": "Use the configured persona for supported internal tasks. The chat model stays the same.",
@@ -183,7 +183,21 @@ EXTENSIONS = {
     "mediaSpace.recall.relativeGatePercent": ((90, 1, 100), "Relative threshold (%)", "Relative Schwelle (%)", "Minimum similarity relative to the best match.", "Mindestähnlichkeit im Verhältnis zum besten Treffer."),
     "mediaSpace.recall.imageMinScorePercent": ((50, 1, 100), "Image threshold (%)", "Bildschwelle (%)", "Set from your measured image similarity scores.", "Nach den gemessenen Ähnlichkeiten für Bilder einstellen."),
     "mediaSpace.recall.audioMinScorePercent": ((50, 1, 100), "Audio threshold (%)", "Audioschwelle (%)", "Set from your measured audio similarity scores.", "Nach den gemessenen Ähnlichkeiten für Audio einstellen."),
-    "criticalPush.enabled": (True, "Critical reviews", "Kritische Hinweise", "Queue potentially important memories for review.", "Potenziell wichtige Erinnerungen zur Prüfung vormerken."),
+    "review.mergePush": (True, "Merge proposals", "Merge-Vorschläge",
+        "Send daily consolidation proposals to Telegram, grouped from six onwards. Without a Telegram route, "
+        "show one request in the next verified Discord or Slack DM. List all with /plur1bus curation merges list.",
+        "Vorschläge der täglichen Konsolidierung an Telegram senden, ab sechs als Übersicht. Ohne Telegram-Ziel "
+        "erscheint eine Frage im nächsten bestätigten Discord- oder Slack-Privatchat. Alle mit /plur1bus curation merges list anzeigen."),
+    "review.modelButtons": (True, "Model review requests", "Bestätigung für Modellvorschläge",
+        "Ask for confirmation of memory_forget or interactive knowledge_update in the original private chat. "
+        "Use the Telegram buttons, reply with Yes or No and the reference, or type /plur1bus review-op <id>.",
+        "Im ursprünglichen Privatchat um Bestätigung für memory_forget oder interaktives knowledge_update bitten. "
+        "Nutze die Telegram-Schaltflächen, antworte mit Ja oder Nein plus Referenz oder gib /plur1bus review-op <id> ein."),
+    "criticalPush.enabled": (True, "Critical reviews", "Kritische Hinweise",
+        "Flag potentially critical memories for review. Pending cards stay out of automatic recall. "
+        "After 24 hours without a decision, they become regular notes.",
+        "Mögliche kritische Erinnerungen zur Prüfung vormerken. Offene Karten bleiben vom automatischen Abruf ausgeschlossen. "
+        "Ohne Entscheidung werden sie nach 24 Stunden zu normalen Notizen."),
     "criticalPush.maxPerDay": ((3, 0, 500), "Reviews per day", "Hinweise pro Tag", "Daily budget in the configured time zone.", "Tagesbudget in der eingestellten Zeitzone."),
     "criticalPush.lookbackHours": ((24, 1, 168), "Lookback (hours)", "Rückblick (Stunden)", "Consider recent unclassified cards in this window.", "Noch ungeprüfte Karten aus diesem Zeitraum einbeziehen."),
     "criticalPush.maxCardsPerRun": ((100, 1, 500), "Cards per pass", "Karten je Prüfung", "Inspect the newest unclassified cards first.", "Die neuesten ungeprüften Karten zuerst prüfen."),
@@ -321,6 +335,11 @@ def _put(config, path, value):
 def _boolean_setting(config, key, default):
     if key in {"recall.scopeArm.enabled", "recall.neighborExpansion.enabled"}:
         return targeted_recall_arm(config, key.split(".")[1]).get("enabled") is True
+    if key.startswith("review."):
+        # Delivery defaults on only for absent fields. Match the runtime's
+        # fail-closed handling of invalid hand-written configuration.
+        review = config.get("review", {})
+        return isinstance(review, dict) and review.get(key.removeprefix("review."), default) is True
     section = key.removesuffix(".enabled")
     if section in PARITY_DEFAULT_FEATURES:
         return parity_feature_enabled(config, section)
@@ -410,6 +429,16 @@ def public_settings(view, *, language="en"):
         settings.append({"id": "model." + task, "value": selected if isinstance(selected, str) and selected in catalog else "",
                          "choices": ["", *catalog]})
     german = language == "de"
+    review_group = "Private Freigaben" if german else "Private approvals"
+    review_help = (
+        "PLUR1BUS Controls sendet Anfragen nur in verifizierte Privatchats. Für Discord und Slack musst du den "
+        "Besitzer pro Agent hinterlegen. Telegram unterstützt Schaltflächen. Ohne Entscheidung verfallen Vorschläge "
+        "nach 24 Stunden. Die Befehle bleiben auch bei ausgeschaltetem Versand verfügbar."
+        if german else
+        "PLUR1BUS Controls sends requests only to verified private chats. For Discord and Slack, assign an owner "
+        "to this agent. Telegram supports buttons. Undecided proposals expire after 24 hours. "
+        "Review commands remain available when delivery is off."
+    )
     local = _editable_endpoint(view.config)
     if local is not None:
         for key, field in _LOCAL_FIELDS.items():
@@ -457,6 +486,17 @@ def public_settings(view, *, language="en"):
             setting["effectiveValue"] = permitted(view.config, view.agent_id, governed, setting["value"], promote=False)
         if key == "experience.level":
             setting["group"] = "Erlebnisstufe" if german else "Experience level"
+        elif key.startswith("review."):
+            setting["group"] = review_group
+            setting["editor"] = "switch"
+            # These controls govern delivery only. A profile's security policy
+            # is enforced independently and never enters the writable schema.
+            security = view.config.get("security", {})
+            if key == "review.modelButtons" and (not isinstance(security, dict)
+                    or security.get("allowModelDestructiveMemoryOps", True) is not True):
+                notice = ("Modellvorschläge sind für dieses Profil gesperrt." if german
+                          else "Model requests are blocked for this profile.")
+                setting["description"] = notice + "\n" + setting["description"]
         elif key.startswith("criticalPush."):
             setting["group"] = "Kritische Hinweise" if german else "Critical reviews"
         elif key.startswith("skillWorkshop."):
@@ -478,6 +518,7 @@ def public_settings(view, *, language="en"):
     return {"agentId": view.agent_id, "profile": view.profile,
             "jevCredentials": jev_credential_status(view.config, hermes_home=view.hermes_home),
             "revision": context_revision(view), "settings": settings,
+            "groupHelp": {review_group: review_help},
             "experience": {"level": level, "source": level_source},
             "activation": "unknown", "restartRequiredAfterSave": True,
             "notice": "Saved profile configuration. Running gateway activation is not inferred from this view."}

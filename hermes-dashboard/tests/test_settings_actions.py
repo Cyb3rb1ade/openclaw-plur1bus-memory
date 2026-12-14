@@ -36,10 +36,51 @@ def test_settings_routes_default_to_english_and_allow_explicit_german(
     assert settings["autoCapture"]["label"] == label
     assert settings["autoCapture"]["description"] == description
     assert settings["autoCapture"]["group"] == group
+    delivery_group = "Private Freigaben" if query == "?language=de" else "Private approvals"
+    for channel in ("Telegram", "Discord", "Slack"):
+        assert channel in response.json()["groupHelp"][delivery_group]
+    assert settings["review.mergePush"]["group"] == delivery_group
+    assert settings["review.modelButtons"]["value"] is True
     assert settings["capture.mode"]["choiceLabels"]["automatisch"] == automatic
     title = "Ausweichmodelle" if query == "?language=de" else "Fallback models"
     assert f"{title} · p/one → p/two" in settings["schicht15.knowledgeMaxTokens"]["description"]
     assert "schicht15.knowledgeFallbackModels" not in settings
+
+
+@pytest.mark.parametrize("route", ["/settings", "/desktop/settings"])
+@pytest.mark.parametrize("key", ["modelButtons", "mergePush"])
+def test_review_notification_writes_require_bound_confirmation(tmp_path, route, key):
+    api = _load_api()
+    original = {"security": {"allowModelDestructiveMemoryOps": False, "requireModelDestructiveConfirmation": True},
+                "criticalPush": {"enabled": False}, "review": {"mergePush": True, "modelButtons": True}}
+    path = tmp_path / "plugins/plur1bus/config.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(original))
+    view = SimpleNamespace(hermes_home=tmp_path, data_dir=tmp_path / "data", profile="default",
+                           agent_id="default", config=original, scope_binding=binding_from_scope("default"),
+                           _writer_route=SimpleNamespace(path=tmp_path / "data/lancedb/default"))
+    app = FastAPI()
+    app.include_router(api.router)
+    headers = {"X-Hermes-Session-Token": "test-token"}
+    preview = dict(headers)
+    commit = dict(headers)
+    if route == "/settings":
+        preview.update({"Origin": "http://testserver", "X-Plur1bus-Confirm": "settings-preview"})
+        commit.update({"Origin": "http://testserver", "X-Plur1bus-Confirm": "settings"})
+    with patch.object(api, "_active_runtime_view", return_value=view), TestClient(app, client=("127.0.0.1", 50000)) as client:
+        state = client.get(route, headers=headers).json()
+        change = {"identifier": f"review.{key}", "value": False, "revision": state["revision"]}
+        for invalid in ({"identifier": "security.requireModelDestructiveConfirmation"}, {"value": 0},
+                        {"value": "false"}, {"profile": "other"}):
+            assert client.post(route + "/preview", json={**change, **invalid}, headers=preview).status_code in {400, 422}
+        result = client.post(route + "/preview", json=change, headers=preview)
+        assert result.status_code == 200 and result.json()["value"] is False
+        assert result.json()["restartRequired"]
+        assert json.loads(path.read_text()) == original
+        approved = {**change, "nonce": result.json()["nonce"]}
+        assert client.post(route, json=approved, headers=commit).status_code == 200
+        assert client.post(route, json=approved, headers=commit).status_code == 409
+    assert json.loads(path.read_text()) == {**original, "profileSettings": {"default": {"review": {key: False}}}}
 
 
 def test_numeric_recall_settings_preserve_integer_through_review_and_save(tmp_path):

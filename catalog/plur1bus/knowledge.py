@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .critical import can_use_for_automation
 from .file_lock import open_existing
 from .generation import _reject_symlink_components as reject_redirected_path
 from .inject_markers import is_injected_context_text, looks_like_prompt_injection
@@ -69,7 +70,7 @@ def is_invalidated(metadata: dict[str, Any], *, now_ms: int | None = None) -> bo
     """
     if str(metadata.get("status") or "active").strip().lower() != "active":
         return True
-    if str(metadata.get("epistemicStatus") or "").strip().lower() == "invalidated":
+    if not can_use_for_automation(metadata):
         return True
     current_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     return not is_entry_live(metadata, current_ms)

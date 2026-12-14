@@ -19,6 +19,7 @@ KNOWN_TYPES = {
     "preference",
     "knowledge",
     "dream",
+    "note", "critical", "person", "beziehung", "geburtstag", "geld_konto", "gesundheit", "zugang_passwort",
 }
 
 

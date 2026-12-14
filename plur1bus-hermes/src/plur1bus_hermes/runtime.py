@@ -33,6 +33,8 @@ from . import lexical_arm
 from .chunking import capture_options, capture_rows
 from .experience import ExperienceGate
 from .credentials import profile_secret
+from .critical import can_use_for_automation, critical_recall_clause, is_withheld_from_recall
+from .evidence_scope import consistent_owner
 from .decision_endpoint import _address_kind, endpoint_for
 from .domain import Plur1busDomain
 from .feature_profiles import parity_feature_enabled
@@ -1383,6 +1385,65 @@ class Plur1busRuntime:
         finally:
             lease.close()
 
+    def _knowledge_reminder(self) -> str:
+        """Give only a verified owner a count, never raw pending text or a decision."""
+        security = self.config.get("security", {})
+        if (getattr(self, "_verified_owner_dm", False) is not True
+                or self.scope_binding.scope_type != "agent-private"
+                or not isinstance(security, dict)
+                or security.get("allowModelDestructiveMemoryOps", True) is not True
+                or not self.experience.enabled("schicht15", parity_feature_enabled(
+                    self.config, "schicht15"), promote=False)):
+            return ""
+        from .file_lock import open_existing
+        from .knowledge import knowledge_path
+        import stat
+        try:
+            path = knowledge_path(self.data_dir, "state", self.agent_id, "knowledge-promotions.jsonl")
+            with os.fdopen(open_existing(path), "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    return ""
+                # A long journal can yield a conservative lower bound. Never
+                # reuse a pending event when a newer decision is unreadable.
+                offset = max(0, info.st_size - 262144)
+                stream.seek(offset)
+                data = stream.read(262144)
+                if offset:
+                    data = data.partition(b"\n")[2]
+                if not data.endswith(b"\n") or os.fstat(stream.fileno()).st_size != info.st_size:
+                    return ""
+            selector = self._domain._scope_selector(acl_bindings=self.scope_binding.as_dict())
+            events = [json.loads(line) for line in data.splitlines() if line.strip()]
+            if any(not isinstance(item, dict) for item in events):
+                return ""
+            latest = self._domain._latest_knowledge_events(events, selector)
+            pending = {safe_memory_id(event["memoryId"]) for event in latest.values()
+                       if event.get("status") == "pending" and event.get("agentId") == self.agent_id}
+            if len(pending) < 3:
+                return ""
+            updates = [normalize_timestamp(event.get("confirmedAt")) for event in latest.values()
+                       if event.get("status") == "confirmed"]
+            last = max(updates, default=0)
+            days = (time.time_ns() // 1_000_000 - last) // 86_400_000 if last else 0
+            german = str(self.config.get("language", "")).lower().startswith("de")
+            if german:
+                body = (f"Mindestens {len(pending)} Wissensvorschläge sind offen. "
+                        "knowledge_update kann eine persönliche Freigabe anfordern.")
+                if days >= 7:
+                    body += f" Letzte Freigabe vor {days} Tagen."
+            else:
+                body = (f"At least {len(pending)} knowledge suggestions are pending. "
+                        "knowledge_update can request a personal review.")
+                if days >= 7:
+                    body += f" Last confirmed update was {days} days ago."
+            return f"<knowledge-update-reminder>\n{body}\n</knowledge-update-reminder>"
+        except FileNotFoundError:
+            return ""
+        except (KeyError, ValueError, TypeError, OSError, RecursionError) as error:
+            LOGGER.debug("Knowledge reminder unavailable (%s)", type(error).__name__)
+            return ""
+
     def _automatic_embedding(self, query: str, deadline: float) -> list[float] | None:
         """Reserve an embedding slot only while automatic recall has time left."""
         if deadline <= time.monotonic():
@@ -1515,12 +1576,15 @@ class Plur1busRuntime:
                 if routed_vectors is not None and identity not in routed_vectors:
                     continue
                 route_vector = routed_vectors[identity] if routed_vectors is not None else search_vector
-                include_epistemic = "epistemicStatus" in self._schema_names(recall_table)
+                columns = self._schema_names(recall_table)
+                include_epistemic = "epistemicStatus" in columns
+                decision = critical_recall_clause(columns)
+                eligible = f"{legacy_where} AND {decision}" if decision else legacy_where
                 where, expiry_where, scoped_where = predicate_set(
-                    legacy_where, include_epistemic=include_epistemic,
+                    eligible, include_epistemic=include_epistemic,
                 )
                 epistemic_fallback = (
-                    predicate_set(legacy_where, include_epistemic=False)
+                    predicate_set(eligible, include_epistemic=False)
                     if include_epistemic else None
                 )
                 try:
@@ -1547,7 +1611,7 @@ class Plur1busRuntime:
                 row.get("status", "active") == "active"
                 and is_entry_live(row, now_ms)
                 and is_entry_valid_at(row, parsed_valid_at)
-                and is_recallable_epistemic(row)
+                and is_recallable_epistemic(row) and not is_withheld_from_recall(row)
                 and (is_echo is None or not is_echo(row))
             )
 
@@ -1823,7 +1887,7 @@ class Plur1busRuntime:
         rows = [
             row for row in rows
             if (is_entry_live(row, now_ms) and is_entry_valid_at(row, parsed_valid_at)
-                and is_recallable_epistemic(row) and (is_echo is None or not is_echo(row)))
+                and is_recallable_epistemic(row) and not is_withheld_from_recall(row) and (is_echo is None or not is_echo(row)))
         ]
         rows = rows[:adaptive_limit]
         ranked_at = time.monotonic()
@@ -1873,8 +1937,9 @@ class Plur1busRuntime:
                 except ValueError:
                     LOGGER.debug("Recall row has no valid expansion reference")
             context_note = "[adjacent source turn]" if row.get("_neighborExpansion") else ""
+            warning = '[action="review_required"] ' if not can_use_for_automation(row) else ""
             item = " ".join(part for part in (
-                f"- {escape(text)}", validity_label(row), created_at_label(row), reference, context_note,
+                f"- {warning}{escape(text)}", validity_label(row), created_at_label(row), reference, context_note,
             ) if part)
             rendered.append((row, item))
         memory_items = [item for _, item in rendered]
@@ -1888,6 +1953,7 @@ class Plur1busRuntime:
         overlay = "\n\n".join(block for block in (contradiction, overlay) if block)
         explanation = self._domain.explain_recall(rows, acl_bindings=self.scope_binding.as_dict()) if explain else ""
         cognitive_blocks = "\n\n".join(self._domain.cognitive_prompt_blocks(
+            verified_owner_dm=getattr(self, "_verified_owner_dm", False) is True,
             acl_bindings=self.scope_binding.as_dict(), scope_key=self.scope_key,
         ))
         compression = (
@@ -1925,6 +1991,7 @@ class Plur1busRuntime:
                 {"name": "overlay", "text": overlay, "droppable": True},
                 {"name": "explanation", "text": explanation, "droppable": True},
                 {"name": "cognitive", "text": cognitive_blocks, "droppable": True},
+                {"name": "knowledge", "text": self._knowledge_reminder() if automatic else "", "droppable": True},
                 {"name": "compression", "text": compression, "droppable": False},
                 {"name": "media", "text": optional_media_block(), "droppable": True},
             ],
@@ -1964,6 +2031,9 @@ class Plur1busRuntime:
                     return groups
                 columns = self._schema_names(table)
                 where = self._scope_where(" AND status = 'active'")
+                decision = critical_recall_clause(columns)
+                if decision:
+                    where += f" AND {decision}"
                 if "epistemicStatus" in columns:
                     where += f" AND {epistemic_recall_where_clause()}"
                 if "expiresAt" in columns:
@@ -1973,7 +2043,7 @@ class Plur1busRuntime:
                 candidates = lexical_arm.search_lexical_index(table, text, where, min(100, top_k * 2))
                 groups.append([
                     {**row, "_namespace": route.name, "_embeddingIdentity": route.embedding_fingerprint}
-                    for row in candidates if self._lexical_scope_allows(row)
+                    for row in candidates if not is_withheld_from_recall(row) and self._lexical_scope_allows(row)
                 ][:top_k])
             except Exception as error:
                 LOGGER.debug("lexical arm table unavailable (%s)", type(error).__name__)
@@ -2032,10 +2102,13 @@ class Plur1busRuntime:
 
         def eligible(row):
             return (row.get("sessionId") == session_id and row.get("status") == "active"
-                    and is_entry_live(row, now) and is_recallable_epistemic(row) and self._lexical_scope_allows(row))
+                    and is_entry_live(row, now) and is_recallable_epistemic(row) and not is_withheld_from_recall(row) and self._lexical_scope_allows(row))
 
         origin = session_id.replace("'", "''")
         where = f"{where} AND status = 'active' AND sessionId = '{origin}'"
+        decision = critical_recall_clause(self._schema_names(table))
+        if decision:
+            where += f" AND {decision}"
         rows = table.search().where(f"id = '{card_id}' AND {where}").limit(2).to_list()
         if len(rows) != 1:
             return None
@@ -2511,6 +2584,15 @@ class Plur1busRuntime:
             return None
         return safe_memory_id(str(best.get("id") or ""))
 
+    def _eligible_merge_source(self, row: dict[str, Any]) -> bool:
+        """Revalidate ownership, lifetime and unresolved reviews even after materialization."""
+        binding = self.scope_binding.as_dict()
+        if (not can_use_for_automation(row) or not consistent_owner(row, binding)
+                or not is_entry_live(row, time.time_ns() // 1_000_000)):
+            return False
+        selector = self._domain._scope_selector(acl_bindings=binding)
+        return row.get("id") not in self._domain._conflicted_ids(selector)
+
     def create_merge_proposal(self, incoming_text: str, session_id: str, *, valid_from: Any = None,
                               valid_until: Any = None) -> dict[str, Any] | None:
         """Create (never apply) a scope-bound merge proposal."""
@@ -2525,10 +2607,12 @@ class Plur1busRuntime:
         if table is None:
             return None
         vector = self._embedding.embed(prepare_embedding_text(text, self._embedding_text_mode)[0])
-        rows = table.search(vector).where(
-            f"{scope_where_clause(self.scope_binding, include_legacy_private=False)} AND status = 'active'"
-        ).limit(1).to_list()
-        if not rows or not self._card_matches_scope(rows[0]):
+        where = f"{scope_where_clause(self.scope_binding, include_legacy_private=False)} AND status = 'active'"
+        decision = critical_recall_clause(self._schema_names(table))
+        if decision:
+            where += f" AND {decision}"
+        rows = table.search(vector).where(where).limit(1).to_list()
+        if not rows or not self._card_matches_scope(rows[0]) or not self._eligible_merge_source(rows[0]):
             return None
         start, end = normalize_validity_window(valid_from, valid_until)
         candidate = {key: value for key, value in rows[0].items() if key != "vector"}
@@ -2713,6 +2797,7 @@ class Plur1busRuntime:
                   record_id: str | None = None, merged_from: list[str] | None = None,
                   chunk_group_id: str = "", source_turn_id: str = "",
                   force_untrusted: bool = False, ttl_reference: str | None = None,
+                  merge_sensitivity: str | None = None, prepared_merge_vector: list[float] | None = None,
                   critical_group_context: list[dict[str, Any]] | None = None) -> str | None:
         if record_id is not None:
             record_id = safe_memory_id(record_id)
@@ -2783,16 +2868,12 @@ class Plur1busRuntime:
                         raise ValueError("stable memory materialization requires review")
                     return record_id
         embedding_text, embedding_mode = prepare_embedding_text(content, self._embedding_text_mode)
-        vector = self._embedding.embed(embedding_text)
-        if (record_id is None and merged_from is None and importance is None and not chunk_group_id
-                and self.experience.enabled("merging")):
-            from .automatic_merge import try_store_merge
-            replacement = try_store_merge(self, {
-                "content": content, "sessionId": session_id, "sourceRole": source_role,
-                "validFrom": valid_from_ms, "validUntil": valid_until_ms, "expiresAt": expiry_ms,
-            }, vector)
-            if replacement is not None:
-                return replacement
+        if prepared_merge_vector is not None:
+            if source_role != "merge" or not merged_from or not record_id:
+                raise ValueError("prepared vectors require an approved merge")
+            vector = prepared_merge_vector
+        else:
+            vector = self._embedding.embed(embedding_text)
         record = {
             "id": record_id or str(uuid.uuid4()),
             "agentId": self.agent_id,
@@ -2830,16 +2911,38 @@ class Plur1busRuntime:
         }
         if self._embedding_text_mode != RAW:
             record["embeddingTextMode"] = embedding_mode
+        classifier = getattr(self._domain, "capture_review_type", None)
+        if callable(classifier):
+            category = classifier(record, importance=importance, critical_group_context=critical_group_context)
+            if isinstance(category, str) and category:
+                record["type"] = category
+        if (record_id is None and merged_from is None and importance is None and not chunk_group_id
+                and can_use_for_automation(record) and self.experience.enabled("merging")):
+            from .automatic_merge import try_store_merge
+            replacement = try_store_merge(self, {
+                "type": record["type"], "content": content, "sessionId": session_id, "sourceRole": source_role,
+                "validFrom": valid_from_ms, "validUntil": valid_until_ms, "expiresAt": expiry_ms,
+            }, vector)
+            if replacement is not None:
+                return replacement
         table, inserted = self._table(create=True, first_record=record)
         if table is not None and not inserted:
             self._ensure_capture_columns(table)
             names = self._schema_names(table)
+            if "confirmed" in names:
+                field = getattr(table.schema, "field", None)
+                kind = str(field("confirmed").type) if callable(field) else ""
+                record["confirmed"] = False if kind == "bool" else "0" if kind in ("string", "large_string") else 0
             if "embeddingTextMode" in names:
                 record.setdefault("embeddingTextMode", RAW)
             elif "embeddingTextMode" in record:
                 table.add_columns({"embeddingTextMode": "'raw'"})
             table.add([record])
         if table is not None:
+            if source_role == "merge" and merge_sensitivity:
+                from .sensitivity import SENSITIVITY_LEVELS, classify_sensitivity
+                record = {**record, "_mergeSensitivity": max(
+                    merge_sensitivity, classify_sensitivity(content), key=SENSITIVITY_LEVELS.index)}
             if importance is None:
                 self._domain.on_memory(record, table, critical_group_context=critical_group_context)
             else:
@@ -2969,7 +3072,9 @@ class Plur1busRuntime:
             proposal["state"] = "applied"
             persist_proposal(path, proposal)
             return True
-        if len(rows) != 1 or not self._same_correction_source(snapshot, rows[0]):
+        if (len(rows) != 1 or not self._same_correction_source(snapshot, rows[0])
+                or not can_use_for_automation(incoming) or not self._eligible_merge_source(snapshot)
+                or not self._eligible_merge_source(rows[0])):
             return conflict()
         if existing and not replacement_matches(existing):
             return conflict()
@@ -3004,10 +3109,12 @@ class Plur1busRuntime:
                 return False
             proposal["state"] = "materialized"
             persist_proposal(path, proposal)
-        if not replacement_matches(read(replacement_id)):
+        replacement = read(replacement_id)
+        if not replacement_matches(replacement) or not self._eligible_merge_source(replacement[0]):
             return conflict()
         latest = read(candidate_id)
-        if len(latest) != 1 or not self._same_correction_source(snapshot, latest[0]):
+        if (len(latest) != 1 or not self._same_correction_source(snapshot, latest[0])
+                or not self._eligible_merge_source(latest[0])):
             if replacement_matches(read(replacement_id)):
                 self._abandon_correction_replacement(replacement_id, "merge_source_revalidation_failed")
             return conflict()

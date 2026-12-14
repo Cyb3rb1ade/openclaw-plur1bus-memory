@@ -42,6 +42,7 @@ except ImportError:  # Older Hermes may have MemoryProvider but no status shape.
             self.glyph = glyph
 
 from .service import PLUR1BUS_SERVICE
+from .review_routes import bind_runtime, current_owner, request_review
 from .credentials import profile_secret
 from .runtime import Plur1busRuntime, validate_native_embedding_config
 from .namespaces import binding_from_scope, normalize_scope_context
@@ -99,6 +100,8 @@ class Plur1busMemoryProvider(MemoryProvider):
         self._closed = False
         self._capture_queue: Queue[dict[str, Any]] = Queue(maxsize=1024)
         self._runtime: Plur1busRuntime | None = None
+        self._review_binding = None
+        self._scheduled = None
         # One completed-turn prefetch must never prevent the next turn's current
         # query from being recalled during Hermes's bounded prefetch hook.
         self._prefetch_executor = BoundedExecutor(max_workers=2, max_queue=8,
@@ -333,6 +336,10 @@ class Plur1busMemoryProvider(MemoryProvider):
             self._closed = True
             state.last_health = {"status": "initialization_failed", "at": _utcnow_iso()}
             raise
+        self._review_binding = bind_runtime(self._runtime, kwargs)
+        if self._agent_context == "cron" and kwargs.get("platform") == "cron":
+            from .scheduled_knowledge import bind_scheduled_knowledge
+            self._scheduled = bind_scheduled_knowledge(self._runtime, self._session_id, kwargs)
         self._active_runtime_agent = runtime_agent
         state.active_profiles[runtime_agent] = {
             "sessionId": self._session_id,
@@ -356,6 +363,8 @@ class Plur1busMemoryProvider(MemoryProvider):
     def _release_previous_runtime(self) -> None:
         """Release session-bound state before a repeated ``initialize`` replaces it."""
         self._invalidate_prefetch()
+        self._review_binding = None
+        self._scheduled = None
         previous = self._runtime
         self._runtime = None
         if previous is None:
@@ -377,9 +386,18 @@ class Plur1busMemoryProvider(MemoryProvider):
             "message, memory record, host time context or tool result, or ask when unknown."
         )
 
+    def _refresh_owner_context(self) -> None:
+        """Do not reuse a private prompt after a sender change or route revocation."""
+        if self._review_binding and self._runtime is not None:
+            current = current_owner(self._review_binding)
+            if self._runtime._verified_owner_dm != current:
+                self._invalidate_prefetch()
+                self._runtime._verified_owner_dm = current
+
     def prefetch(self, query: str, *, session_id: str = "", **kwargs: Any) -> str:
         """Return only this query's recall after a short, fail-open bounded wait."""
         del kwargs
+        self._refresh_owner_context()
         self._last_recall_status = None
         if not self._feature_enabled("autoRecall"):
             return ""
@@ -433,6 +451,7 @@ class Plur1busMemoryProvider(MemoryProvider):
         text = str(query).strip()
         if not text:
             return
+        self._refresh_owner_context()
         active_session = session_id or self._session_id
         self._queue_recall(text, active_session, self._experience_prefetch_key(text, active_session))
 
@@ -501,6 +520,7 @@ class Plur1busMemoryProvider(MemoryProvider):
         **kwargs: Any,
     ) -> None:
         del parent_session_id, reset, kwargs
+        self._scheduled = None
         self._flush_captures()
         if self._runtime:
             self._runtime.flush()
@@ -514,6 +534,8 @@ class Plur1busMemoryProvider(MemoryProvider):
 
     def shutdown(self) -> None:
         self._closed = True
+        self._review_binding = None
+        self._scheduled = None
         try:
             self._flush_captures()
             self._prefetch_executor.shutdown(wait=False, cancel_futures=True)
@@ -626,7 +648,7 @@ class Plur1busMemoryProvider(MemoryProvider):
         target.write_text(json.dumps(merged, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
     def get_tool_schemas(self) -> list[dict[str, Any]]:
-        return [
+        schemas = [
             self._tool_schema(
                 "memory_store",
                 "Store a durable PLUR1BUS memory. Reserve exactly 1.0 importance for a memory you decide must never be forgotten.",
@@ -665,8 +687,45 @@ class Plur1busMemoryProvider(MemoryProvider):
             ),
         ]
 
+        # MemoryManager indexes tool names BEFORE initialize(), then asks for
+        # schemas again in the actual agent context. Only the latter reaches the model.
+        if not self._closed and self._runtime is not None and self._scheduled is not None:
+            from .scheduled_knowledge import supports_scheduled_knowledge
+            if supports_scheduled_knowledge(self._runtime, self._scheduled):
+                scheduled = self._tool_schema(
+                    "knowledge_update",
+                    "Integrate already pending private knowledge from a verified schedule. "
+                    "No note or target parameters accepted.", {}, [])
+                scheduled["parameters"]["additionalProperties"] = False
+                schemas.append(scheduled)
+        elif not self._closed and (self._runtime is None or self._review_binding and self._review_binding.model_enabled):
+            proposal = self._tool_schema(
+                "memory_forget",
+                "Propose archiving one memory at the user's explicit request. Supply only one of id, memoryId or query. "
+                "No change occurs without private human confirmation. Never confirm a proposal yourself.",
+                {"id": {"type": "string", "format": "uuid"}, "memoryId": {"type": "string", "format": "uuid"},
+                 "query": {"type": "string", "minLength": 1, "maxLength": 2000}}, [])
+            proposal["parameters"]["additionalProperties"] = False
+            schemas.append(proposal)
+            if self._runtime is None or self._review_binding.owner:
+                knowledge = self._tool_schema(
+                    "knowledge_update",
+                    "Propose an interactive update to private knowledge for human confirmation. Optionally select "
+                    "an existing promotion by proposalId. Do not send note text. The tool never applies the edit.",
+                    {"proposalId": {"type": "string", "format": "uuid"}}, [])
+                knowledge["parameters"]["additionalProperties"] = False
+                schemas.append(knowledge)
+        return schemas
+
     def handle_tool_call(self, tool_name: str, args: Mapping[str, Any] | None, **kwargs: Any) -> str:
         """Return JSON text, the format expected by Hermes tool dispatch."""
+        if tool_name == "knowledge_update" and not self._closed and self._scheduled is not None:
+            from .scheduled_knowledge import scheduled_knowledge_update
+            # The host's on_tool_start proof is tied to the exact argument object.
+            return json.dumps(scheduled_knowledge_update(self._runtime, self._scheduled, args, kwargs))
+        if tool_name in {"memory_forget", "knowledge_update"}:
+            binding = self._review_binding if not self._closed and self._capture_allowed(kwargs) else None
+            return json.dumps(request_review(self._runtime, binding, tool_name, args, kwargs))
         arguments = dict(args or {})
         if tool_name == "memory_store":
             text = str(arguments.get("text", "")).strip()
@@ -702,6 +761,7 @@ class Plur1busMemoryProvider(MemoryProvider):
                 return json.dumps({"ok": True, "accepted": True, "queued": True, "textHash": _fingerprint(text)})
             return json.dumps({"ok": False, "error": "text is required"})
         if tool_name == "memory_recall":
+            self._refresh_owner_context()
             query = str(arguments.get("query", "")).strip()
             limit = arguments.get("limit", 5)
             if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
@@ -720,8 +780,6 @@ class Plur1busMemoryProvider(MemoryProvider):
             except ValueError as error:
                 return json.dumps({"ok": False, "error": str(error)})
             return json.dumps({"ok": True, "query": query, "context": context})
-        if tool_name == "memory_forget":
-            return json.dumps({"ok": False, "error": "memory_forget is available only through authorized PLUR1BUS controls"})
         if tool_name == "memory_expand":
             try:
                 page = self._runtime.expand_memory(
@@ -1033,6 +1091,19 @@ class Plur1busMemoryProvider(MemoryProvider):
             merged.update(self._read_json(
                 self._hermes_home / "profiles" / profile / "plugins" / "plur1bus" / "config.json"
             ))
+        return self._resolved_profile(profile, merged)
+
+    @classmethod
+    def resolve_profile_snapshot(cls, home, profile, config):
+        """Resolve the same writer for scheduled and Controls calls without reopening the policy file."""
+        resolver = cls()
+        resolver._hermes_home = Path(home)
+        try:
+            return resolver._resolved_profile(profile, dict(config))
+        finally:
+            resolver._prefetch_executor.shutdown(wait=False, cancel_futures=True)
+
+    def _resolved_profile(self, profile, merged):
         retrieval_override = merged.get("retrieval")
         override_enabled = (
             isinstance(retrieval_override, Mapping)

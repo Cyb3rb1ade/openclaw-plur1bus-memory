@@ -14,7 +14,7 @@ def test_directory_project_installs_canonical_package():
                             ("plur1bus-controls", "plur1bus_controls")):
         data = tomllib.loads(BUILD.directory_project(package, module).decode())
         assert data["project"]["name"] == package
-        assert data["project"]["version"] == "7.27.3"
+        assert data["project"]["version"] == "7.29.0"
         assert data["tool"]["setuptools"]["packages"] == [module]
         assert data["tool"]["setuptools"]["package-dir"] == {module: "."}
         assert "readme" not in data["project"]
@@ -61,3 +61,17 @@ def test_cp314_arm_keeps_pypi_tokenizer_abi3_and_onnx_runtime_dependencies():
     assert "tokenizers" not in data["tool"]["uv"]["sources"]
     cp314_arm_tags = {str(tag) for tag in cpython_tags((3, 14), abis=["cp314"], platforms=["win_arm64"])}
     assert "cp310-abi3-win_arm64" in cp314_arm_tags
+
+
+def test_new_provider_modules_cannot_be_silently_missing_from_wheels(tmp_path, monkeypatch):
+    import pytest
+    monkeypatch.setattr(BUILD, "REPO", tmp_path)
+    package = tmp_path / "provider/src/runtime"
+    package.mkdir(parents=True)
+    (package / "active.py").write_text("from . import delivery")
+    (package / "delivery.py").write_text("ENABLED = True")
+    monkeypatch.setattr(BUILD.subprocess, "check_output", lambda *a, **kw: b"provider/src/runtime/active.py\x00")
+    with pytest.raises(ValueError, match="delivery.py"):
+        BUILD.tracked_package("provider/src/runtime/")
+    (package / "delivery.py").unlink()
+    assert BUILD.tracked_package("provider/src/runtime/") == ["provider/src/runtime/active.py"]

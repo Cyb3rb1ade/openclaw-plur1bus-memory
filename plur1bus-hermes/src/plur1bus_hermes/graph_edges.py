@@ -88,7 +88,13 @@ def _parse_edge(line: bytes) -> dict | None:
         strength = float(row.get('strength', 0))
     except (TypeError, ValueError, OverflowError):
         strength = 0.0
-    return {'source': source, 'target': target, 'scopeKey': scope, 'agentId': agent, 'type': kind,
+    # Never discard either endpoint's ownership stamp when caching the tail.
+    claims = {key: row[key] for key in (
+        'scopeType', 'ownerKey', 'workspaceIdentity', 'ownerUser', 'ownerUserId', 'ownerPlatform',
+        'ownerId', 'chatScope', 'aclBindings', 'visibility', 'origin', 'workspaceKey', 'workspaceId',
+        'ownershipStatus', 'sourceOwnership', 'targetOwnership', 'ownership', 'status', 'epistemicStatus', 'hardDeleted',
+    ) if key in row}
+    return {**claims, 'source': source, 'target': target, 'scopeKey': scope, 'agentId': agent, 'type': kind,
             'directed': bool(row.get('directed')),
             'strength': strength if math.isfinite(strength) else 0.0}
 

@@ -178,12 +178,22 @@ function MediaPanel({ call, openSettings }) {
     const [data, setData] = React.useState(null), [review, setReview] = React.useState(null), [search, setSearch] = React.useState("");
     const [notice, setNotice] = React.useState(""), [busy, setBusy] = React.useState(false);
     async function load() {
-      try { setData(await json(german ? "/settings?language=de" : "/settings")); }
+      try {
+        const latest = await json(german ? "/settings?language=de" : "/settings");
+        if (data && (latest.profile !== data.profile || latest.agentId !== data.agentId)) {
+          setData(null);
+          setNotice(tr("The profile changed. The new value could not be confirmed. Reload the page.",
+            "Das Profil hat gewechselt. Der neue Wert konnte nicht bestätigt werden. Lade die Seite erneut."));
+          return;
+        }
+        setData(latest);
+        return latest;
+      }
       catch (_error) { setNotice(tr("Settings unavailable for this authenticated profile.", "Die Einstellungen für dieses Profil konnten nicht geladen werden.")); }
     }
     React.useEffect(function () { load(); }, []);
     async function preview(identifier, value) {
-      if (!data || busy) return;
+      if (!data || data.readOnly || busy) return;
       setBusy(true); setReview(null); setNotice("");
       try {
         setReview(await json("/settings/preview", { method: "POST",
@@ -193,52 +203,91 @@ function MediaPanel({ call, openSettings }) {
       finally { setBusy(false); }
     }
     async function save() {
-      if (!review || busy) return;
+      if (!review || data?.readOnly || busy) return;
       setBusy(true);
       try {
-        await json("/settings", { method: "POST",
+        const result = await json("/settings", { method: "POST",
           headers: { "Content-Type": "application/json", "X-Plur1bus-Confirm": "settings" },
           body: JSON.stringify({ identifier: review.identifier, value: review.value,
             revision: review.revision, nonce: review.nonce }) });
-        setNotice(tr("Saved. Restart the Hermes gateway to activate these changes.", "Gespeichert. Starte das Hermes-Gateway neu, damit die Änderungen wirksam werden."));
-        await load();
+        const latest = await load();
+        if (!latest) return;
+        const field = latest.settings?.find(item => item.id === review.identifier);
+        if (!result?.saved || (typeof review.value === "boolean" && field?.value !== review.value)) {
+          setNotice(tr("The new value could not be confirmed after reloading.", "Der neue Wert konnte beim Neuladen nicht bestätigt werden."));
+        } else if (result.restartRequired === false) {
+          setNotice(tr("Saved. Applies on the next recall or capture.", "Gespeichert. Gilt beim nächsten Abruf oder Speichern."));
+        } else {
+          setNotice(tr("Saved. Restart the Hermes gateway to activate these changes.", "Gespeichert. Starte das Hermes-Gateway neu, damit die Änderungen wirksam werden."));
+        }
       } catch (_error) { setNotice(tr("Save rejected. Review the setting again.", "Speichern abgelehnt. Prüfe die Einstellung erneut.")); }
       finally { setReview(null); setBusy(false); }
     }
     const matchesSetting = setting => {
       const query = search.trim().toLocaleLowerCase();
-      return !query || [setting.label, setting.id, setting.description, setting.group]
+      return !query || [setting.label, setting.id, setting.description, setting.group, data.groupHelp?.[setting.group]]
         .some(value => String(value || "").toLocaleLowerCase().includes(query));
     };
-    return React.createElement("section", { className: "pb-workshop", id: "pb-features", tabIndex: -1 },
-      React.createElement("h2", null, tr("Features, storage mode & task models", "Funktionen, Speicherweise und Aufgabenmodelle")),
-      React.createElement("p", null, tr("Saved settings for the active profile. An empty model selection uses the default.", "Hier siehst du die gespeicherten Einstellungen des aktiven Profils. Ohne eigene Modellauswahl gilt der Standard.")),
-      React.createElement("label", { className: "pb-search" }, tr("Search settings", "Einstellungen suchen"),
-        React.createElement("input", { type: "search", value: search, placeholder: tr("Name, description, or setting ID", "Name, Beschreibung oder Einstellungs-ID"),
+    const disabled = busy || Boolean(data?.readOnly);
+    const visible = (data?.settings || []).filter(matchesSetting);
+    const groups = [...new Set(visible.map(setting => setting.group || "Features"))];
+    function control(setting, groupHint) {
+      const attributes = { id: "pb-" + setting.id, disabled,
+        "aria-describedby": "pb-help-" + setting.id + (groupHint ? " " + groupHint : "") };
+      if (setting.editor === "switch" && typeof setting.value === "boolean") {
+        return h("div", { className: "pb-toggle" },
+          setting.value ? tr("On", "An") : tr("Off", "Aus"),
+          h("input", { ...attributes, type: "checkbox", role: "switch", checked: setting.value,
+            onChange: event => preview(setting.id, event.target.checked) }));
+      }
+      if (setting.editor === "text" || (Number.isInteger(setting.minimum) && (setting.suggestion || setting.choices?.length === 0))) {
+        return h(ValueEditor, { key: data.revision, setting, busy: disabled, preview });
+      }
+      if (Number.isInteger(setting.minimum)) return h("div", null,
+        h("output", { htmlFor: attributes.id }, new Intl.NumberFormat().format(setting.value) + (setting.unit ? " " + setting.unit : "")),
+        h("input", { ...attributes, type: "range", min: setting.minimum, max: setting.maximum,
+          step: 1, value: setting.value, onChange: event => preview(setting.id, Number(event.target.value)) }));
+      return h("select", { ...attributes, value: String(setting.choices.indexOf(setting.value)),
+        onChange: event => preview(setting.id, setting.choices[Number(event.target.value)]) },
+      setting.choices.map((value, index) => h("option", { key: index, value: String(index) },
+        value === "" ? tr("Inherit default", "Standard übernehmen") : value === true ? tr("Enabled", "An") : value === false ? tr("Disabled", "Aus") : setting.choiceLabels?.[value] || String(value))));
+    }
+    function confirmChange(setting) {
+      if (review?.identifier !== setting.id || data.readOnly) return null;
+      const choice = review.value === true ? tr("Enable", "Aktivieren") : review.value === false ? tr("Disable", "Deaktivieren")
+        : setting.choiceLabels?.[review.value] || (review.value === "" ? tr("Inherit default", "Standard übernehmen") : String(review.value));
+      return h("div", { className: "pb-review", role: "region", "aria-label": tr("Review change", "Änderung prüfen") },
+        h("strong", null, setting.label || setting.id, " · ", choice),
+        h("p", null, "Agent ", review.agentId, " · ", review.restartRequired === false
+          ? tr("Applies on the next recall or capture.", "Gilt beim nächsten Abruf oder Speichern.")
+          : tr("Restart this profile’s gateway after saving.", "Nach dem Speichern das Gateway dieses Profils neu starten.")),
+        h("button", { type: "button", autoFocus: true, disabled: busy, onClick: () => setReview(null) }, tr("Cancel", "Abbrechen")),
+        h("button", { type: "button", disabled: busy, onClick: save }, tr("Confirm save", "Speichern bestätigen")));
+    }
+    return h("section", { className: "pb-workshop", id: "pb-features", tabIndex: -1 },
+      h("h2", null, tr("Features, storage mode & task models", "Funktionen, Speicherweise und Aufgabenmodelle")),
+      h("p", null, data?.readOnly
+        ? tr("You have read-only access to this profile.", "Diese Verbindung erlaubt nur Lesezugriff auf das Profil.")
+        : tr("Saved settings for the active profile. An empty model selection uses the default.", "Hier siehst du die gespeicherten Einstellungen des aktiven Profils. Ohne eigene Modellauswahl gilt der Standard.")),
+      h("label", { className: "pb-search" }, tr("Search settings", "Einstellungen suchen"),
+        h("input", { type: "search", value: search, placeholder: tr("Name, description, or setting ID", "Name, Beschreibung oder Einstellungs-ID"),
           onChange: event => setSearch(event.target.value), "aria-label": tr("Search settings", "Einstellungen suchen") })),
-      notice ? React.createElement("p", { role: "status" }, notice) : null,
-      data ? React.createElement("div", null, [...new Set(data.settings.filter(matchesSetting).map(setting => setting.group || "Features"))].map(group =>
-        React.createElement("details", { key: group, className: "pb-setting-group", open: Boolean(search.trim()) || group === "Speicherung" || group === "Storage" }, React.createElement("summary", null, group),
-        data.settings.filter(setting => (setting.group || "Features") === group && matchesSetting(setting)).map(setting => React.createElement("div", { key: setting.id, className: "pb-setting-row" },
-        React.createElement("div", null, React.createElement("label", { htmlFor: "pb-" + setting.id }, setting.label || setting.id),
-          React.createElement("p", { id: "pb-help-" + setting.id, className: "pb-setting-help" }, setting.description || tr("Setting for the active profile.", "Einstellung für das aktive Profil."))),
-        setting.editor === 'text' || (Number.isInteger(setting.minimum) && (setting.suggestion || setting.choices?.length === 0))
-          ? React.createElement(ValueEditor, { key: data.revision, setting, busy: busy || data.readOnly, preview }) :
-        Number.isInteger(setting.minimum) ? React.createElement("div", null,
-          React.createElement("output", { htmlFor: "pb-" + setting.id }, new Intl.NumberFormat().format(setting.value) + (setting.unit ? " " + setting.unit : "")),
-          React.createElement("input", { id: "pb-" + setting.id, type: "range", min: setting.minimum, max: setting.maximum,
-            step: 1, value: setting.value, disabled: busy, "aria-describedby": "pb-help-" + setting.id,
-            onChange: event => preview(setting.id, Number(event.target.value)) })) :
-        React.createElement("select", { id: "pb-" + setting.id, "aria-describedby": "pb-help-" + setting.id, disabled: busy, value: String(setting.choices.indexOf(setting.value)),
-          onChange: event => preview(setting.id, setting.choices[Number(event.target.value)]) },
-        setting.choices.map((value, index) => React.createElement("option", { key: index, value: String(index) },
-          value === "" ? tr("Inherit default", "Standard übernehmen") : value === true ? tr("Enabled", "An") : value === false ? tr("Disabled", "Aus") : setting.choiceLabels?.[value] || String(value))))))))) : null,
-      data && !data.settings.some(matchesSetting) ? React.createElement("p", { role: "status" }, tr("No matching settings.", "Keine passenden Einstellungen.")) : null,
-      review ? React.createElement("div", { className: "pb-review" },
-        React.createElement("p", null, "Agent " + review.agentId + ": " + review.identifier + " → " + String(review.value)),
-        React.createElement("p", null, tr("Requires a gateway restart. No memory records will be migrated or deleted.", "Erfordert einen Gateway-Neustart. Die gespeicherten Erinnerungen bleiben unverändert.")),
-        React.createElement("button", { disabled: busy, onClick: () => setReview(null) }, tr("Cancel", "Abbrechen")),
-        React.createElement("button", { disabled: busy, onClick: save }, tr("Confirm save", "Speichern bestätigen"))) : null);
+      notice ? h("p", { role: "status" }, notice) : null,
+      groups.map((group, index) => {
+        const hint = data.groupHelp?.[group], hintId = hint ? "pb-group-" + index : "";
+        return h("details", { key: group, className: "pb-setting-group",
+            open: Boolean(search.trim()) || group === "Speicherung" || group === "Storage" },
+          h("summary", null, group),
+          hint ? h("p", { id: hintId, className: "pb-group-help" }, hint) : null,
+          visible.filter(setting => (setting.group || "Features") === group).map(setting =>
+            h("div", { key: setting.id, className: "pb-setting-row" },
+              h("div", null,
+                h("label", { htmlFor: "pb-" + setting.id }, setting.label || setting.id),
+                h("p", { id: "pb-help-" + setting.id, className: "pb-setting-help" },
+                  setting.description || tr("Setting for the active profile.", "Einstellung für das aktive Profil."))),
+              control(setting, hintId), confirmChange(setting))));
+      }),
+      data && !visible.length ? h("p", { role: "status" }, tr("No matching settings.", "Keine passenden Einstellungen.")) : null);
   }
 
   function StatusPage() {

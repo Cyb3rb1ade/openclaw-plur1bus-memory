@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .tombstone import partition_cards_by_tombstone_guard
+from .migration_owner import card_fields, partition_import
 from .validation import ValidationError, safe_agent_id
 from .validation import safe_memory_id, safe_status, safe_type
 
@@ -61,17 +61,14 @@ def _validate_mapping(raw_map: dict[str, Any], agents: list[dict[str, Any]], aut
         mapping[only_agent] = only_agent
     elif legacy_ids:
         errors.append("explicit --agent-map is required unless exactly one legacy agent is present with --auto-map")
+    if len(set(mapping.values())) != len(mapping):
+        errors.append("each legacy agent needs its own target agent")
     return mapping, errors
 
 
 def _manifest_hash(report: dict[str, Any]) -> str:
     canonical = json.dumps(report, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-def _migration_scope_key() -> str:
-    scope = {"workspace": "default", "user": "", "chat": ""}
-    return uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(scope, sort_keys=True)).hex
 
 
 def _as_list(value: Any) -> list[float] | None:
@@ -85,7 +82,7 @@ def _as_list(value: Any) -> list[float] | None:
         return None
 
 
-def _card_from_legacy(row: dict[str, Any], target_agent: str) -> dict[str, Any]:
+def _card_from_legacy(row: dict[str, Any], target_agent: str, source_agent: str | None = None) -> dict[str, Any]:
     card_id = safe_memory_id(str(row.get("id", "")))
     content = next((str(row[key]).strip() for key in ("content", "text", "memory", "summary") if row.get(key)), "")
     if not content:
@@ -101,11 +98,10 @@ def _card_from_legacy(row: dict[str, Any], target_agent: str) -> dict[str, Any]:
         memory_type = "observation"
     card = {
         "id": card_id,
-        "agentId": target_agent,
-        "scopeKey": _migration_scope_key(),
+        **card_fields(row, source_agent or target_agent, target_agent),
         "sessionId": str(row.get("sessionId", row.get("sourceSessionId", "migration"))),
         "content": content,
-        "status": status,
+        "status": "deleted" if row.get("hardDeleted") is True else status,
         "type": memory_type,
         "sourceRole": "migration",
         "sourceTurnId": str(row.get("sourceTurnId") or ""),
@@ -125,7 +121,8 @@ def _card_from_legacy(row: dict[str, Any], target_agent: str) -> dict[str, Any]:
     return card
 
 
-def _copy_agent_cards(snapshot: Path, target: Path, source_agent: str, target_agent: str) -> dict[str, Any]:
+def _copy_agent_cards(snapshot: Path, target: Path, source_agent: str, target_agent: str,
+                      *, tombstone_base: Path | None = None) -> dict[str, Any]:
     try:
         import lancedb
     except ImportError as error:
@@ -137,13 +134,11 @@ def _copy_agent_cards(snapshot: Path, target: Path, source_agent: str, target_ag
     except Exception as error:
         raise RuntimeError(f"legacy memories table is unreadable for {source_agent}") from error
     rows = source_table.to_arrow().to_pylist()
-    cards = [_card_from_legacy(dict(row), target_agent) for row in rows]
+    cards = [_card_from_legacy(dict(row), target_agent, source_agent) for row in rows]
     # Canonical reinsert guard (upstream 7.4.0): a forgotten text bound to the
     # migration target scope is never revived by a bulk copy. Blocked cards are
     # skipped and counted honestly instead of failing the whole migration.
-    cards, blocked_cards = partition_cards_by_tombstone_guard(
-        target, target_agent, cards, scope="workspace", workspace_identity="default",
-    )
+    cards, blocked_cards = partition_import(tombstone_base or target, target_agent, cards)
     target_dir = target / "lancedb" / target_agent
     if target_dir.exists():
         raise RuntimeError(f"target agent directory already exists: {target_dir}")
@@ -153,6 +148,9 @@ def _copy_agent_cards(snapshot: Path, target: Path, source_agent: str, target_ag
         if any("embeddingTextMode" in card for card in cards):
             for card in cards:
                 card.setdefault("embeddingTextMode", "raw")
+        if any("epistemicStatus" in card for card in cards):
+            for card in cards:
+                card.setdefault("epistemicStatus", "")
         target_db.create_table("memories", data=cards)
     return {
         "sourceAgent": source_agent,
@@ -327,7 +325,7 @@ def run_migrate(args: argparse.Namespace) -> dict[str, Any]:
     copied = []
     try:
         for source_agent, target_agent in report["agentMap"].items():
-            copied.append(_copy_agent_cards(snapshot, staging, source_agent, target_agent))
+            copied.append(_copy_agent_cards(snapshot, staging, source_agent, target_agent, tombstone_base=target))
         assets = _copy_snapshot_assets(snapshot, staging)
         reminder_import = _stage_reminder_import(snapshot, staging, report["agentMap"])
         migration_state = _stage_security_and_index_state(snapshot, staging)

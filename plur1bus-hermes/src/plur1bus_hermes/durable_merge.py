@@ -13,6 +13,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from .critical import can_use_for_automation
 from .valid_time import has_disjoint_validity_windows, normalize_validity_window
 
 
@@ -44,6 +45,8 @@ def preserves_facts(a: str, b: str, merged: str) -> bool:
 
 def build_proposal(agent_id: str, candidate: dict[str, Any], incoming: dict[str, Any], merged_text: str) -> dict[str, Any] | None:
     """Build an immutable proposal or refuse unsafe/disjoint/fact-losing input."""
+    if not can_use_for_automation(candidate) or not can_use_for_automation(incoming):
+        return None
     if has_disjoint_validity_windows(candidate, incoming) or not preserves_facts(str(candidate.get("content") or ""), str(incoming.get("content") or ""), merged_text):
         return None
     replacement_id = stable_replacement_id(agent_id, str(candidate.get("id") or ""), str(incoming.get("content") or ""))

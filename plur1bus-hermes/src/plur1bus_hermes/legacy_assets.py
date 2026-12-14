@@ -8,6 +8,9 @@ from pathlib import Path
 from typing import Any
 
 from .identity_migrate import ensure_hermes_identity, sanitize_hermes_context_files
+from .migration_owner import card_fields, mapped_owner
+from .evidence_scope import consistent_owner
+from .validation import ValidationError
 
 SAFE_STATUSES = {"active", "superseded", "archived", "deleted"}
 # Dokumentierter Legacy-Kompatibilitätspfad: OpenClaw-Workflow-Zustände, die in
@@ -52,21 +55,29 @@ def stage_card_metadata(
     except ImportError as error:
         raise RuntimeError("metadata migration requires lancedb") from error
     database = lancedb.connect(str(agent_dir))
-    if "metadata" in database.table_names():
-        return database.open_table("metadata").count_rows()
     records = []
     for row in rows:
         original_id = str(row.get("id") or "")
         metadata = {key: value for key, value in row.items() if key != "vector"}
+        canonical = card_fields(row, source_agent, target_agent)
+        metadata.update(canonical)
+        metadata.setdefault("text", row.get("content", ""))
         records.append({
             "id": id_map[original_id],
             "agentId": target_agent,
+            "scopeKey": canonical["scopeKey"],
             "sourceAgent": source_agent,
             "originalId": original_id,
             "legacyStatus": str(row.get("status") or ""),
             "metadataJson": json.dumps(metadata, ensure_ascii=True, sort_keys=True, default=str),
         })
-    if records:
+    if "metadata" in database.table_names():
+        table = database.open_table("metadata")
+        if (not {"agentId", "id", "scopeKey", "metadataJson"} <= set(table.schema.names)
+                or sorted(json.dumps(record, sort_keys=True) for record in table.to_arrow().to_pylist())
+                != sorted(json.dumps(record, sort_keys=True) for record in records)):
+            raise ValidationError("staged metadata does not match the owner snapshot")
+    elif records:
         database.create_table("metadata", data=records)
     return len(records)
 
@@ -84,6 +95,7 @@ def stage_complete_assets(
         "criticalPushFilesCopied": 0,
         "neoFilesConverted": 0,
         "neoRecordsConverted": 0,
+        "neoRecordsExcluded": 0,
         "workspaceFilesCopied": 0,
         "workspaceFilesExcluded": 0,
         "profilesCreated": 0,
@@ -128,20 +140,25 @@ def _stage_neo(
         aliases = {source_agent, f"workspace-{source_agent}"}
         if source_agent == "main":
             aliases.add("workspace")
-        merged: dict[str, dict[str, dict[str, Any]]] = {}
+        merged: dict[str, dict[tuple[str, str], dict[str, Any]]] = {}
         for alias in sorted(aliases):
             source_dir = source_root / alias
-            if not source_dir.is_dir():
+            if not source_dir.is_dir() or source_dir.is_symlink():
                 continue
             for source_file in sorted(path for path in source_dir.iterdir() if path.is_file()):
+                # Hook snapshots contain unpartitioned open turns. Hermes
+                # resumes from its own bound receipts, never OpenClaw hooks.
+                if source_file.name.startswith("hook-state") or source_file.is_symlink():
+                    continue
                 destination = staging / "neo" / target_agent / "sources" / alias / source_file.name
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 if source_file.suffix == ".jsonl":
-                    records = _convert_jsonl(source_file, destination, target_agent, id_maps[source_agent])
+                    records = _convert_jsonl(source_file, destination, source_agent, target_agent,
+                                             id_maps[source_agent], result)
                     result["neoRecordsConverted"] += len(records)
                     by_id = merged.setdefault(source_file.name, {})
                     for record in records:
-                        key = str(record.get("id") or json.dumps(record, sort_keys=True, default=str))
+                        key = (record["scopeKey"], str(record.get("id") or json.dumps(record, sort_keys=True, default=str)))
                         by_id[key] = record
                 elif source_file.suffix == ".json":
                     _convert_json_file(source_file, destination, target_agent, id_maps[source_agent])
@@ -156,7 +173,8 @@ def _stage_neo(
                     handle.write(json.dumps(record, ensure_ascii=True, sort_keys=True, default=str) + "\n")
 
 
-def _convert_jsonl(source: Path, destination: Path, target_agent: str, id_map: dict[str, str]) -> list[dict[str, Any]]:
+def _convert_jsonl(source: Path, destination: Path, source_agent: str, target_agent: str,
+                   id_map: dict[str, str], report: dict) -> list[dict[str, Any]]:
     records = []
     with source.open("r", encoding="utf-8", errors="replace") as input_handle:
         for line in input_handle:
@@ -165,7 +183,19 @@ def _convert_jsonl(source: Path, destination: Path, target_agent: str, id_map: d
             except json.JSONDecodeError:
                 continue
             if isinstance(loaded, dict):
-                records.append(_transform_record(loaded, target_agent, id_map))
+                try:
+                    binding = mapped_owner(loaded, source_agent, target_agent, require_agent=True)
+                    if any(key in loaded for key in ("ownership", "sourceOwnership", "targetOwnership", "ownershipStatus")):
+                        previous = mapped_owner(loaded, source_agent, source_agent, require_agent=True)
+                        if not consistent_owner({k: v for k, v in loaded.items() if k != "workspaceKey"},
+                                                previous.as_dict()):
+                            raise ValidationError("graph endpoint mismatch")
+                except ValidationError:
+                    report["neoRecordsExcluded"] += 1
+                    continue
+                record = _transform_record(loaded, target_agent, id_map)
+                record.update(agentId=target_agent, scopeKey=binding.scope_key, aclBindings=binding.as_dict())
+                records.append(record)
     with destination.open("w", encoding="utf-8") as output_handle:
         for record in records:
             output_handle.write(json.dumps(record, ensure_ascii=True, sort_keys=True, default=str) + "\n")

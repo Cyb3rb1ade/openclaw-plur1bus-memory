@@ -7,7 +7,7 @@ Einrichtungsassistenten. Bei älteren Assets startet man nach dem PKG noch
 `Install PLUR1BUS.command` in
 `/Applications/PLUR1BUS Installer`.
 
-Diese Anleitung beschreibt den Hermes-Installer **7.27.3-hermes.0**.
+Diese Anleitung beschreibt den Hermes-Installer **7.29.0-hermes.0**.
 Der macOS-Assistent folgt der System- bzw. App-Sprache. Deutsch und Englisch
 sind enthalten; für andere Sprachen gilt Englisch als Rückfall. Auch die
 Begrüßungs- und Abschlussseiten des PKG sind übersetzt. Technische
@@ -417,3 +417,32 @@ Karte verdichtet Hermes den bisherigen Inhalt vor der Übernahme. Danach prüft
 es den verfügbaren Platz erneut. Beide Schritte werden gemeinsam erst nach
 erfolgreicher Prüfung der bisherigen und der neuen Inhalte gespeichert.
 Die nachträgliche Verdichtung entfällt.
+
+## Private Freigaben in Hermes 7.29.0
+
+Wähle zuerst das gewünschte Profil und öffne **PLUR1BUS → Einstellungen → Private Freigaben**.
+Die Schalter für Merge-Vorschläge und Bestätigungskarten lassen sich getrennt
+speichern. Beide sind standardmäßig an. Ein ausgeschalteter Schalter stoppt
+den jeweiligen Versand. Er gibt dem Modell keine zusätzlichen Rechte.
+
+Der vollständige Installer liefert auch **PLUR1BUS Controls**. Aktiviere
+beide Plugins im gewünschten Profil. Hermes und PLUR1BUS müssen den
+Absender zulassen. Die Einrichtung ändert keine Telegram-Freigaben.
+
+- Öffne einen Modellvorschlag im ursprünglichen Privatchat mit
+  `/plur1bus review-op <id>` oder tippe auf die Karte.
+- Mit `/plur1bus curation merges list` siehst du offene Zusammenführungen.
+  `/plur1bus curation merges preview <id>` zeigt die Quellen und das Ergebnis.
+  Ab sechs Vorschlägen erhältst du in Telegram eine Übersicht.
+- Lies die Vorschau bis zur letzten Seite. Erst dort kannst du bestätigen.
+  Persönliche Bestätigungscodes gehören ausschließlich in den Privatchat.
+- Discord und Slack unterstützen verifizierte Direktnachrichten mit
+  `Ja <Referenz>` oder `Nein <Referenz>`. Dafür muss der Besitzer dem Agenten
+  unter `recall.contextWeighting.owners.<agentId>` ausdrücklich zugeordnet sein,
+  zum Beispiel mit `["discord:123456789"]`. In Slack ist die Referenz erforderlich.
+
+Offene Vorschläge verfallen nach 24 Stunden ohne Ausführung. Nach einem Neustart
+kannst du offene Vorschläge weiter prüfen. Nach dem Wiederherstellen eines Backups
+sind frühere Freigaben ungültig. Unbestätigte kritische Erinnerungen bleiben beim
+Abruf ausgeblendet. Nach 24 Stunden ohne Antwort macht die nächste Wartung daraus
+gewöhnliche Notizen.

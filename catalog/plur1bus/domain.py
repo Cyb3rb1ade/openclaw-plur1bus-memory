@@ -14,6 +14,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Callable
 
@@ -29,7 +30,10 @@ from .feature_profiles import parity_feature_enabled
 from .experience import ExperienceGate
 from .decision import DecisionClient
 from .critical import CRITICAL_TYPES, NON_CRITICAL_TYPE, classify_critical, find_covered_chunk_ids, is_confirmed, is_dream_card
-from .critical import push_count, push_options
+from .critical import (
+    can_use_for_automation, covered_chunks, critical_decision_clause, critical_recall_clause,
+    is_pending_critical_review, is_withheld_from_recall, push_count, push_options,
+)
 from .critical_review import (
     assign_short_refs,
     decode_critical_cursor,
@@ -41,10 +45,12 @@ from .dream_diary import append_dream_diary_entry
 from .dynamics import index_feedback_events, transform_metadata
 from .encoding import AGENT_BAND_MIN
 from .sensitivity import classify_sensitivity, is_confidential
+from .semantic_lens import AgentLens
 from .writer_lock import serialized_memory_write, writer_lock
 from .neo_retention import JOURNALS, NeoRetention
 from .epistemic import is_recallable_epistemic
-from .generation import effective_generation_config
+from .evidence_scope import consistent_owner
+from .generation import _reject_symlink_components, effective_generation_config
 from .graph_edges import EdgeJournalIndex, edge_key, entity_strength, graph_topics
 from .knowledge import (
     content_fingerprint, is_eligible, is_invalidated, knowledge_path, managed_digest,
@@ -114,6 +120,10 @@ class _ScopeSelector:
 
     @property
     def acl_bindings(self) -> dict[str, str]:
+        return self._owner_claims.copy()
+
+    @cached_property
+    def _owner_claims(self) -> dict[str, str]:
         if self.binding is not None:
             return self.binding.as_dict()
         return {
@@ -148,8 +158,7 @@ def _row_scope_key(row: Mapping[str, Any]) -> str:
 
 
 def _row_matches_scope(row: Mapping[str, Any], selector: _ScopeSelector) -> bool:
-    row_agent = str(row.get("agentId") or "").strip()
-    if row_agent and row_agent != selector.agent_id:
+    if not consistent_owner(row, selector._owner_claims):
         return False
     row_scope_key = _row_scope_key(row)
     if not row_scope_key:
@@ -197,11 +206,13 @@ class Plur1busDomain:
         self.neo_dir = data_dir / "neo" / self.agent_id
         self._neo_retention = NeoRetention(data_dir)
         self._graph_index = EdgeJournalIndex(data_dir)
+        self._agent_lens = AgentLens(self)
+        self._conflict_snapshot = None
         self.workspace_dir = data_dir / "profiles" / self.agent_id / "workspace"
         self.state_dir = data_dir / "state" / self.agent_id
         self._speakers = SpeakerMappingStore(self.neo_dir / "speaker-mappings.json")
         self._proactive = ProactiveEngine(
-            self.state_dir, self.neo_dir, self.workspace_dir
+            self.state_dir, self.neo_dir, self.workspace_dir, owner=binding_from_scope(self.agent_id).as_dict()
         )
         emotion_config = self.config.get("emotion")
         preset = emotion_config.get("temperament") if isinstance(emotion_config, Mapping) else None
@@ -269,6 +280,9 @@ class Plur1busDomain:
         if record is not None and acl_bindings is None and scope_key is None:
             record_scope_key = _row_scope_key(record)
             if record_scope_key:
+                if record_scope_key == binding_from_scope(self.agent_id).scope_key:
+                    return self._scope_selector(acl_bindings=record.get("aclBindings") or binding_from_scope(self.agent_id),
+                                                scope_key=record_scope_key)
                 record_scope_type = str(
                     record.get("scopeType")
                     or record.get("scope_type")
@@ -351,6 +365,9 @@ class Plur1busDomain:
             normalized_key = str(scope_key).strip()
             if not normalized_key:
                 raise ValueError("scopeKey is required")
+            private = binding_from_scope(self.agent_id)
+            if normalized_key == private.scope_key:
+                return _ScopeSelector(self.agent_id, private.scope_key, private.scope_type, private)
             return _ScopeSelector(self.agent_id, normalized_key, "opaque")
 
         binding = binding_from_scope(self.agent_id)
@@ -407,14 +424,80 @@ class Plur1busDomain:
         selector: _ScopeSelector,
     ) -> list[dict[str, Any]]:
         """Read the owner partition plus filtered legacy rows for compatibility."""
-        rows = self._read_jsonl(scoped_root / name)
-        if scoped_root != root:
-            rows.extend(
-                row
-                for row in self._read_jsonl(root / name)
-                if _row_matches_scope(row, selector)
-            )
-        return rows
+        def owned(directory):
+            path = directory / name
+            try:
+                _reject_symlink_components(self.data_dir, path, message="unsafe journal path")
+            except ValueError:
+                if name == "contradiction-disclosure.jsonl":
+                    raise  # Unknown conflict status can never authorize an automatic edit.
+                logging.getLogger(__name__).warning("Skipped unsafe scoped journal")
+                return []
+            return self._filter_rows(self._read_jsonl(path), selector)
+
+        rows = owned(scoped_root)
+        if scoped_root == root:
+            return rows
+        legacy = owned(root)
+        # A scope migration can leave the same immutable event in both files.
+        # Compare identities only *after* ownership checks. Distinct turns with
+        # the same text and append-only decision transitions must be retained.
+        event_key = {
+            "turn-journal.jsonl": "id", "episodes.jsonl": "id", "dream-diary.jsonl": "id",
+            "episode-narratives.jsonl": "key", ".adaptive-learning/feedback-log.jsonl": "id",
+        }.get(name)
+        if event_key:
+            present = {row[event_key] for row in rows
+                       if isinstance(row.get(event_key), str) and row[event_key]}
+            legacy = [row for row in legacy if str(row.get(event_key) or "") not in present]
+        return legacy + rows
+
+    def _conflict_state(self, selector: _ScopeSelector):
+        """Reuse a single filtered snapshot for the exact ACL and immutable file revision."""
+        name = "contradiction-disclosure.jsonl"
+        directory = self._scope_neo_dir(selector)
+        paths = tuple(root / name for root in dict.fromkeys((self.neo_dir, directory)))
+
+        def signature():
+            identities = []
+            for path in paths:
+                _reject_symlink_components(self.data_dir, path, message="unsafe conflict journal")
+                try:
+                    stat = path.stat()
+                except FileNotFoundError:
+                    identities.append(None)
+                else:
+                    identities.append((stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size))
+            return selector, paths, tuple(identities)
+
+        key = signature()
+        prior = self._conflict_snapshot
+        if prior and prior[0] == key:
+            return prior[1]
+        latest = {}
+        for item in self._scoped_jsonl(self.neo_dir, directory, name, selector):
+            pair = (str(item.get("newMemoryId") or ""), str(item.get("existingMemoryId") or ""))
+            latest[pair] = {field: item.get(field) for field in ("newMemoryId", "existingMemoryId", "score", "status")}
+        blocked = frozenset(memory_id for pair, item in latest.items()
+                            if item.get("status") == "requires_review" for memory_id in pair if memory_id)
+        state = latest, blocked
+        if key == signature():
+            self._conflict_snapshot = key, state
+        return state
+
+    def _latest_conflicts(self, selector: _ScopeSelector) -> dict[tuple[str, str], dict]:
+        return self._conflict_state(selector)[0]
+
+    def _conflicted_ids(self, selector: _ScopeSelector) -> set[str]:
+        """Keep unresolved pairs inspectable but out of automatic maintenance."""
+        return set(self._conflict_state(selector)[1])
+
+    def _automation_rows(self, rows, selector):
+        disputed = self._conflicted_ids(selector)
+        now = _now_ms()
+        return [row for row in rows if row.get("status", "active") == "active"
+                and row.get("id") not in disputed and can_use_for_automation(row)
+                and is_entry_live(row, now) and _row_matches_scope(row, selector)]
 
     def _job_page(
         self,
@@ -492,7 +575,7 @@ class Plur1busDomain:
         for row in self._metadata_rows():
             metadata = self._metadata_json(row)
             candidate = metadata if _row_scope_key(metadata) else row
-            if _row_matches_scope(candidate, selector):
+            if consistent_owner(row, selector.acl_bindings) and _row_matches_scope(candidate, selector):
                 selected.append(row)
         return selected
 
@@ -539,7 +622,7 @@ class Plur1busDomain:
             returned_ids.add(row_id)
             metadata = self._metadata_json(row)
             candidate = metadata if _row_scope_key(metadata) else row
-            if not _row_matches_scope(candidate, selector):
+            if not consistent_owner(row, selector.acl_bindings) or not _row_matches_scope(candidate, selector):
                 complete = False
                 continue
             rows.append(row)
@@ -630,6 +713,7 @@ class Plur1busDomain:
         complete = len(raw_rows) <= len(queried_ids)
         rows: list[dict[str, Any]] = []
         requested = set(queried_ids)
+        disputed = self._conflicted_ids(selector)
         returned_ids: set[str] = set()
         for row in raw_rows:
             try:
@@ -648,7 +732,7 @@ class Plur1busDomain:
                 complete = False
                 continue
             returned_ids.add(row_id)
-            rows.append(row)
+            rows.append({**row, "epistemicStatus": "disputed"} if row_id in disputed else row)
         return {"queriedIds": queried_ids, "rows": rows, "complete": complete}
 
     @staticmethod
@@ -660,7 +744,7 @@ class Plur1busDomain:
         if status != "active":
             return "incomplete"
         current_ms = _now_ms() if now_ms is None else int(now_ms)
-        if not is_recallable_epistemic(row) or not is_entry_live(dict(row), current_ms):
+        if not can_use_for_automation(row) or not is_entry_live(dict(row), current_ms):
             return "inactive"
         return "eligible"
 
@@ -1087,8 +1171,8 @@ class Plur1busDomain:
         with writer_lock(self.data_dir):
             # Owner partitions can contain legacy/misfiled rows. Apply the same
             # ownership gate to evidence and success receipts before any LLM work.
-            turns = self._filter_rows(self._scoped_jsonl(
-                self.neo_dir, neo_dir, "turn-journal.jsonl", selector), selector)[-100:]
+            turns = [row for row in self._scoped_jsonl(
+                self.neo_dir, neo_dir, "turn-journal.jsonl", selector) if can_use_for_automation(row)][-100:]
             completed = {row["key"] for row in self._filter_rows(self._scoped_jsonl(
                 self.neo_dir, neo_dir, "episode-narratives.jsonl", selector), selector)
                 if isinstance(row.get("key"), str)}
@@ -1170,6 +1254,43 @@ class Plur1busDomain:
             critical_group_context=critical_group_context,
         )
 
+    def capture_review_type(self, record: dict[str, Any], *, importance=None, critical_group_context=None) -> str:
+        """Stamp the first insert so no concurrent read can leak a waiting card or a slice."""
+        original = record.get("type") or "observation"
+        if original not in {"observation", "fact"} or not self._critical_settings()["enabled"]:
+            return original
+        if (is_dream_card(record) or not can_use_for_automation(record) or is_confirmed(record.get("confirmed"))
+                or record.get("status", "active") != "active"):
+            return original
+        source = record
+        if record.get("chunkGroupId") and isinstance(critical_group_context, list):
+            owner = covered_chunks(critical_group_context).get(record.get("id"))
+            if owner:
+                same = next((r for r in critical_group_context if r.get("id") == owner), None)
+                if same and all(same.get(key) == record.get(key) for key in
+                                ("agentId", "scopeKey", "sourceRole", "sourceTurnId")):
+                    source = same
+        text, role = str(source.get("content") or ""), str(source.get("sourceRole") or "")
+        weight = self._importance(text, role) if importance is None else importance
+        decision = classify_critical(text, {"importance": weight}, source_role=role)
+        if not decision["eligible"]:
+            return original
+        return "zugang_passwort" if decision["suppressContent"] else "critical"
+
+    @staticmethod
+    def _stamp_repair_group(table, selector, rows, category):
+        """A single update hides a newly classified whole and its unique covered chunks."""
+        ids = ", ".join(f"'{safe_memory_id(row['id'])}'" for row in rows)
+        where = (f"agentId = '{selector.agent_id}' AND scopeKey = '{selector.scope_key.replace(chr(39), chr(39)*2)}'"
+                 f" AND id IN ({ids}) AND status = 'active' AND type IN ('observation', 'fact')")
+        if "confirmed" in table.schema.names:
+            where += f" AND (confirmed IS NULL OR NOT ({critical_decision_clause()}))"
+        if "epistemicStatus" in table.schema.names:
+            where += " AND (epistemicStatus IS NULL OR lower(trim(epistemicStatus)) NOT IN ('disputed', 'invalidated'))"
+        result = table.update(where=where, values={"type": category})
+        if getattr(result, "rows_updated", len(rows)) != len(rows):
+            raise RuntimeError("critical classification target changed")
+
     def _critical_settings(self):
         options = push_options(self.config)
         options["enabled"] = self.experience.enabled("criticalPush", options["enabled"], promote=False)
@@ -1208,10 +1329,11 @@ class Plur1busDomain:
             logging.getLogger(__name__).warning("Critical repair scan failed (%s)", type(error).__name__)
             return {"complete": False, "reason": "scan-failed"}
         context = []
+        disputed = self._conflicted_ids(selector)
         for item in raw:
-            if (not self._critical_acl_matches(item, selector) or item.get("status") != "active"
+            if (item.get("id") in disputed or not self._critical_acl_matches(item, selector) or item.get("status") != "active"
                     or is_dream_card(item) or item.get("type") == "dream"
-                    or not is_entry_live(item, now) or not is_recallable_epistemic(item)
+                    or not is_entry_live(item, now) or not can_use_for_automation(item)
                     or not since <= normalize_timestamp(item.get("createdAt")) <= now):
                 continue
             try:
@@ -1219,6 +1341,23 @@ class Plur1busDomain:
             except ValueError:
                 continue
             context.append(item)
+        covered_by = covered_chunks(context)
+        parts_by_owner = {}
+        for item in context:
+            owner = covered_by.get(item["id"])
+            if owner and not is_confirmed(item.get("confirmed")) and item.get("type") in ("observation", "fact"):
+                parts_by_owner.setdefault(owner, []).append(item)
+        # Older Hermes builds recorded a pending push without changing the card.
+        # Re-evaluate those signals against the current scoped card before repairing it.
+        legacy = {r.get("id"): r for r in self._read_jsonl(
+            self._scope_state_dir(selector) / "critical-push.jsonl") if _row_matches_scope(r, selector)}
+        for item in context:
+            if (legacy.get(item["id"], {}).get("status") not in {"pending_review", "budget_suppressed"}
+                    or item.get("type") not in ("observation", "fact") or is_confirmed(item.get("confirmed"))):
+                continue
+            category = self.capture_review_type(item)
+            if category in CRITICAL_TYPES:
+                self._stamp_repair_group(table, selector, [item, *parts_by_owner.get(item["id"], [])], category)
         pending = [item for item in context if item["id"] not in batch["known"]
                    and not is_confirmed(item.get("confirmed"))
                    and item.get("type") in (None, "", "observation", "fact")]
@@ -1235,7 +1374,7 @@ class Plur1busDomain:
                 details = metadata.get(item["id"], item)
                 if (item["id"] in batch["known"] or is_dream_card(details) or is_confirmed(details.get("confirmed"))
                         or details.get("status", "active") != "active" or not is_entry_live(details, now)
-                        or not is_recallable_epistemic(details)
+                        or not can_use_for_automation(details)
                         or ("text" in details and details["text"] != item.get("content"))):
                     continue
                 if item.get("chunkGroupId") and item.get("sourceTurnId"):
@@ -1249,6 +1388,9 @@ class Plur1busDomain:
                 if processed >= options["maxCardsPerRun"]:
                     skipped += 1
                     continue
+                category = self.capture_review_type(item, importance=details.get("importance"))
+                if category in CRITICAL_TYPES and item.get("type") in ("observation", "fact"):
+                    self._stamp_repair_group(table, selector, [item, *parts_by_owner.get(item["id"], [])], category)
                 self._classify_materialized_memory(item, details, selector, batch=batch)
                 processed += 1
         return {"processed": processed, "skippedCap": skipped, "skippedChunks": covered}
@@ -1287,13 +1429,14 @@ class Plur1busDomain:
         batch["known"].add(record["id"])
         # A delayed writer must not create a review proposal for a record that
         # is no longer recall-eligible.
-        if str(record.get("status") or "active") != "active":
+        if (str(record.get("status") or "active") != "active"
+                or (not can_use_for_automation(record) and not is_pending_critical_review(record))):
             return
         chunk_group = str(record.get("chunkGroupId") or "")
         source_turn = str(record.get("sourceTurnId") or "")
         critical = classify_critical(
             str(record.get("content") or ""),
-            metadata,
+            {**metadata, "type": "observation"} if is_pending_critical_review(record) else metadata,
             source_role=source_role,
             status=str(record.get("status") or "active"),
         )
@@ -1777,14 +1920,11 @@ class Plur1busDomain:
         selector = self._scope_for_rows(rows, acl_bindings=acl_bindings)
         if selector is None:
             return ""
-        scoped = {str(row.get("id") or ""): row for row in self._filter_rows(rows, selector)}
+        scoped = {str(row.get("id") or ""): row for row in self._filter_rows(rows, selector)
+                  if not is_withheld_from_recall(row) and is_entry_live(row, _now_ms())}
         if len(scoped) < 2:
             return ""
-        latest = {}
-        for item in self._scoped_jsonl(self.neo_dir, self._scope_neo_dir(selector), "contradiction-disclosure.jsonl", selector):
-            if _row_matches_scope(item, selector):
-                key = (str(item.get("newMemoryId") or ""), str(item.get("existingMemoryId") or ""))
-                latest[key] = item
+        latest = self._latest_conflicts(selector)
         from .contradiction_disclosure import format_contradiction
         for (new, old), item in reversed(list(latest.items())):
             if new in scoped and old in scoped and item.get("status") == "requires_review":
@@ -1808,6 +1948,7 @@ class Plur1busDomain:
             rows, acl_bindings=acl_bindings, scope_key=scope_key
         )
         rows = self._filter_rows(rows, selector) if selector is not None else []
+        rows = [row for row in rows if not is_withheld_from_recall(row) and is_entry_live(row, _now_ms())]
         if not rows or not self._feature_enabled("continuityEngine"):
             return ""
         analysis = analyze_text(query)
@@ -1825,14 +1966,9 @@ class Plur1busDomain:
         neo_dir = self._scope_neo_dir(selector)
         contradictions = [
             item
-            for item in self._scoped_jsonl(
-                self.neo_dir,
-                neo_dir,
-                "contradiction-disclosure.jsonl",
-                selector,
-            )
+            for item in self._latest_conflicts(selector).values()
             if (self.config.get("contradictionDisclosure") or {}).get("enabled") is not False
-            and _row_matches_scope(item, selector)
+            and item.get("status") in {None, "requires_review"}
             and (str(item.get("newMemoryId") or "") in recalled_ids
             or str(item.get("existingMemoryId") or "") in recalled_ids
             )
@@ -1857,12 +1993,17 @@ class Plur1busDomain:
         payload = {
             "confidence": round(confidence, 4),
             "recalledMemoryIds": sorted(recalled_ids),
+            "reviewRequiredIds": sorted(
+                {str(row["id"]) for row in rows if row.get("id") and not can_use_for_automation(row)}
+                | {key for item in contradictions if item.get("status") == "requires_review"
+                   for key in (item.get("existingMemoryId"), item.get("newMemoryId")) if key in recalled_ids}
+            ),
             "temporalContext": analysis["temporal"],
             "openThreads": open_threads,
             "contradictionsRequireReview": [
                 {
-                    "newMemoryId": item.get("newMemoryId"),
-                    "existingMemoryId": item.get("existingMemoryId"),
+                    "newMemoryId": item.get("newMemoryId") if item.get("newMemoryId") in recalled_ids else None,
+                    "existingMemoryId": item.get("existingMemoryId") if item.get("existingMemoryId") in recalled_ids else None,
                     "score": item.get("score"),
                 }
                 for item in contradictions
@@ -1961,17 +2102,21 @@ class Plur1busDomain:
         if not rows:
             return rows
         seen = {str(row.get("id") or "") for row in rows}
-        graph_ids = self._graph_neighbor_ids(seen, acl_bindings=selector.acl_bindings) if include_graph_lens else set()
+        disputed = self._conflicted_ids(selector)
+        seeds = {str(row["id"]) for row in rows if row.get("id") and row.get("id") not in disputed
+                 and can_use_for_automation(row) and is_entry_live(row, _now_ms())}
+        if not seeds:
+            return rows
+        graph_ids = self._graph_neighbor_ids(seeds, acl_bindings=selector.acl_bindings) if include_graph_lens else set()
         lens_ids: set[str] = set()
         lens_deadline: float | None = None
         # The lens adds scoped candidates within the existing recall budget.
         if include_graph_lens and self.experience.enabled("semanticLens", parity_feature_enabled(self.config, "semanticLens"), promote=False):
-            lens_cfg = self.config.get("semanticLens")
-            lens_cfg = lens_cfg if isinstance(lens_cfg, Mapping) else {}
+            lens_cfg = self._lens_config()
             lens_budget_ms = self._bounded_int(lens_cfg.get("timeoutMs"), 50, 1, 50)
             lens_deadline = time.monotonic() + lens_budget_ms / 1000
             lens_ids.update(
-                self._semantic_lens_ids(seen, acl_bindings=selector.acl_bindings)
+                self._semantic_lens_ids(seeds, acl_bindings=selector.acl_bindings)
             )
         reactivation_ids: set[str] = set()
         reactivation_deadline: float | None = None
@@ -2024,7 +2169,7 @@ class Plur1busDomain:
             reactivation_deadline = time.monotonic() + reactivation_budget_ms / 1000
             reactivation_ids.update(
                 self._reactivation_ids(
-                    seen,
+                    seeds,
                     acl_bindings=selector.acl_bindings,
                     max_candidates=self._bounded_int(
                         reactivation_cfg.get("maxReactivationMemories"), 3, 1, 3
@@ -2108,7 +2253,7 @@ class Plur1busDomain:
         rows = table.search().where(
             f"id = '{card_id}' AND {selector.where()} AND status = 'active'"
         ).limit(1).to_list()
-        rows = self._filter_rows(rows, selector)
+        rows = self._automation_rows(rows, selector)
         if not rows:
             raise ValueError("memory not found or inactive")
         card = rows[0]
@@ -2402,6 +2547,45 @@ class Plur1busDomain:
             hashes[candidate["path"]] = candidate["sha256"]
         self._write_json(state_path, {"updatedAt": _utcnow(), "hashes": hashes})
 
+    def _lens_config(self):
+        section = self.config.get("semanticLens")
+        recall = self.config.get("recall")
+        if section is None and isinstance(recall, Mapping):
+            section = recall.get("semanticLens")
+        return section if isinstance(section, Mapping) else {}
+
+    @staticmethod
+    def _build_ann(table):
+        try:
+            table.create_index(metric="cosine", vector_column_name="vector", replace=True)
+            return "created"
+        except Exception as error:
+            return f"failed:{type(error).__name__}"
+
+    def _refresh_private_indexes(self, table):
+        enabled = self.experience.enabled("semanticLens", parity_feature_enabled(self.config, "semanticLens"),
+                                          promote=False)
+        lens = {"written": False, "complete": True, "reason": "disabled"}
+        if enabled:
+            obsidian = self.config.get("obsidianBridge")
+            links = obsidian.get("graphLinks") if isinstance(obsidian, Mapping) else None
+            discovery = links.get("semanticDiscovery") if isinstance(links, Mapping) else None
+            default = discovery.get("maxPerRun") if isinstance(discovery, Mapping) else None
+            budget = self._bounded_int(self._lens_config().get("maxPerRun", default), 500, 1, 100_000)
+            try:
+                lens = self._agent_lens.refresh(table, budget)
+            except Exception as error:
+                logging.getLogger(__name__).warning("private lens refresh failed (%s)", type(error).__name__)
+                lens = {"written": False, "complete": False, "errors": 1, "reason": type(error).__name__}
+        result = {
+            "graphEdges": lens.get("edges", 0), "communities": lens.get("communities", 0),
+            "linkedMemories": lens.get("linkedMemories", 0), "generatedAt": _utcnow(),
+            "privateLens": lens, "complete": lens["complete"],
+            "annIndex": self._build_ann(table) if lens["complete"] else "deferred",
+        }
+        self._write_json(self.state_dir / "index-rebuild.json", result)
+        return result
+
     def rebuild_indexes(
         self,
         table: Any,
@@ -2411,10 +2595,12 @@ class Plur1busDomain:
         aclBindings: Any = None,
         scopeKey: str | None = None,
     ) -> dict[str, Any]:
-        """Rebuild model-independent graph link and semantic-lens indexes."""
+        """Prefer the private vector index. Preserve the scoped, graph-only export API."""
         acl_bindings = aclBindings if aclBindings is not None else acl_bindings
         scope_key = scopeKey if scopeKey is not None else scope_key
         selector = self._scope_selector(acl_bindings=acl_bindings, scope_key=scope_key)
+        if selector.scope_type == "agent-private" and callable(getattr(table, "search", None)):
+            return self._refresh_private_indexes(table)
         neo_dir = self._scope_neo_dir(selector)
         workspace_dir = self._scope_workspace_dir(selector)
         state_dir = self._scope_state_dir(selector)
@@ -2476,12 +2662,7 @@ class Plur1busDomain:
                 for memory_id, neighbors in adjacency.items()
             },
         })
-        ann_status = "not-created"
-        try:
-            table.create_index(metric="cosine", vector_column_name="vector", replace=True)
-            ann_status = "created"
-        except Exception as error:
-            ann_status = f"failed:{type(error).__name__}"
+        ann_status = self._build_ann(table)
         result = {
             "graphEdges": len(edges),
             "communities": len(communities),
@@ -2513,6 +2694,7 @@ class Plur1busDomain:
             where_suffix=" AND status = 'active'",
             page_size=max_memories,
         )
+        rows = self._automation_rows(rows, selector)
         dream = build_rem_dream(
             rows,
             self.agent_id,
@@ -2611,14 +2793,17 @@ class Plur1busDomain:
         backend = self._llm_backend
         if backend is None or not backend.available():
             return {"executed": False, "reason": "llm-unavailable"}
-        episodes = self._scoped_jsonl(self.neo_dir, self._scope_neo_dir(selector), "episodes.jsonl", selector)[-5:]
+        episodes = [row for row in self._scoped_jsonl(
+            self.neo_dir, self._scope_neo_dir(selector), "episodes.jsonl", selector)
+            if can_use_for_automation(row)][-5:]
         if not episodes:
             return {"executed": False, "reason": "no-episodes"}
         payload = [{"summary": str(item.get("summary") or "")[:800], "emotion": str(item.get("emotionalDominant") or "")}
                    for item in episodes]
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
         path = self._scope_neo_dir(selector) / "light-dreams.jsonl"
-        if any(item.get("digest") == digest for item in self._read_jsonl(path)):
+        if any(item.get("digest") == digest and _row_matches_scope(item, selector)
+               for item in self._read_jsonl(path)):
             return {"executed": False, "reason": "already-processed"}
         try:
             result = backend.complete_json(
@@ -2641,7 +2826,9 @@ class Plur1busDomain:
             return {"executed": False, "reason": "invalid-response"}
         record = {"id": str(uuid.uuid4()), "agentId": self.agent_id, "scopeKey": selector.scope_key,
                   "aclBindings": selector.acl_bindings, "digest": digest, "insights": insights,
-                  "episodeCount": len(payload), "createdAt": _utcnow(), "visibility": "derived-not-memory"}
+                  "episodeCount": len(payload), "createdAt": _utcnow(),
+                  "visibility": {"scope": selector.scope_type, "agentId": selector.agent_id,
+                                 "recallable": False, "promptInjectable": False}}
         self._append_jsonl(path, record)
         dreaming = self.config.get("dreaming")
         narrative = dreaming.get("narrative") if isinstance(dreaming, Mapping) else None
@@ -2687,6 +2874,7 @@ class Plur1busDomain:
         accumulator_path = state_dir / "job-cursors" / "consolidation-accumulator.json"
         groups: dict[str, list[str]] = {}
         scanned_before = 0
+        candidates = []
         if page["offset"]:
             accumulator = self._read_json(accumulator_path)
             if not accumulator or not isinstance(accumulator.get("groups"), dict):
@@ -2697,7 +2885,13 @@ class Plur1busDomain:
                 if isinstance(values, list)
             }
             scanned_before = int(accumulator.get("cardsScanned") or 0)
-        for row in rows:
+            if (accumulator.get("agentId") == self.agent_id and accumulator.get("scopeKey") == selector.scope_key
+                    and isinstance(accumulator.get("compatibleIds"), list)):
+                candidates = accumulator["compatibleIds"][-50:]
+        eligible = self._automation_rows(rows, selector)
+        candidates.extend(row["id"] for row in eligible if row.get("id") and row.get("vector") is not None)
+        candidates = candidates[-50:]
+        for row in eligible:
             digest = hashlib.sha256(_normalized_text(str(row.get("content") or "")).encode("utf-8")).hexdigest()
             groups.setdefault(digest, []).append(str(row.get("id") or ""))
         cards_scanned = scanned_before + len(rows)
@@ -2708,6 +2902,7 @@ class Plur1busDomain:
                     "agentId": self.agent_id,
                     "scopeKey": selector.scope_key,
                     "cardsScanned": cards_scanned,
+                    "compatibleIds": candidates,
                     "groups": groups,
                     "updatedAt": _utcnow(),
                 },
@@ -2729,6 +2924,12 @@ class Plur1busDomain:
             self._commit_job_page(page)
             return report
         duplicates = [ids for ids in groups.values() if len(ids) > 1]
+        review_count = 0
+        if duplicates:
+            from .owner_review import stage_consolidation_reviews
+            review_count = stage_consolidation_reviews(self, table, selector, duplicates)
+        from .review_compaction import stage_compatible
+        compatible_count, hints = stage_compatible(self, selector, candidates)
         proposals = []
         for memory_ids in duplicates:
             proposal = {
@@ -2749,13 +2950,8 @@ class Plur1busDomain:
             {"generatedAt": _utcnow(), "proposals": proposals},
         )
         conflict_recommendations = []
-        for conflict in self._scoped_jsonl(
-            self.neo_dir,
-            neo_dir,
-            "contradiction-disclosure.jsonl",
-            selector,
-        ):
-            if not _row_matches_scope(conflict, selector):
+        for conflict in self._latest_conflicts(selector).values():
+            if conflict.get("status") not in {None, "requires_review"}:
                 continue
             conflict_recommendations.append({
                 "newMemoryId": conflict.get("newMemoryId"),
@@ -2783,6 +2979,8 @@ class Plur1busDomain:
             "cardsScanned": cards_scanned,
             "duplicateGroups": duplicates,
             "mergeProposals": len(proposals),
+            "pendingMergeReviews": review_count + compatible_count,
+            "semanticHints": hints,
             "conflictRecommendations": len(conflict_recommendations),
             "dynamics": dynamics,
             "hookStorePrune": neo_prune["hook"],
@@ -2840,11 +3038,18 @@ class Plur1busDomain:
         planned = 0
         from .tombstone import archive_card_atomically, archive_path_for
 
+        disputed = self._conflicted_ids(selector)
         for row in rows:
             memory_id = safe_memory_id(str(row.get("id") or ""))
-            expires_at = int(
-                metadata_by_id.get(memory_id, {}).get("expiresAt") or 0
-            )
+            details = metadata_by_id.get(memory_id, {})
+            # Superseded rows remain collectable. An outstanding owner decision,
+            # a disputed fact or an explicit core marker still protects them.
+            if (memory_id in disputed or any(
+                    item.get("memoryClass") == "core" or item.get("neverForget") in (True, 1)
+                    for item in (details, row))
+                    or not can_use_for_automation({**details, **row, "status": "active"})):
+                continue
+            expires_at = normalize_timestamp(row.get("expiresAt") or details.get("expiresAt"))
             if not expires_at or expires_at > now:
                 continue
             planned += 1
@@ -3064,9 +3269,43 @@ class Plur1busDomain:
                        metadata.get("status") if "status" in metadata else None):
             if status is not None and status != "active":
                 return None
-        if not is_recallable_epistemic(metadata):
+        if not is_recallable_epistemic(metadata) or not can_use_for_automation(metadata):
             return None
         return memory_id, metadata
+
+    def _protected_dynamics_ids(self, selector, ids):
+        """Check canonical decisions before applying a decay page or retrying one."""
+        protected = self._conflicted_ids(selector)
+        if not ids:
+            return protected
+        table = self._memory_table()
+        if table is None:
+            if (self._metadata_path / "memories.lance").exists():
+                raise RuntimeError("dynamics canonical lookup unavailable")
+            return protected  # Legacy metadata-only namespace.
+        fields = set(table.schema.names)
+        columns = sorted(fields & {
+            "id", "agentId", "scopeType", "scopeKey", "ownerKey", "ownerUser", "ownerPlatform",
+            "workspaceIdentity", "chatScope", "aclBindings", "status", "type", "confirmed", "expiresAt",
+            "epistemicStatus", "hardDeleted", "visibility",
+        })
+        now = _now_ms()
+        for start in range(0, len(ids), 250):
+            batch = ids[start:start + 250]
+            safe_ids = ", ".join(f"'{safe_memory_id(key)}'" for key in batch)
+            rows = table.search().where(selector.where(f" AND id IN ({safe_ids})")).select(columns).limit(
+                len(batch) + 1).to_list()
+            if len(rows) > len(batch):
+                raise RuntimeError("ambiguous dynamics source")
+            seen = set()
+            for row in rows:
+                key = row["id"]
+                if (key in seen or not _row_matches_scope(row, selector) or row.get("status") != "active"
+                        or not can_use_for_automation(row) or not is_entry_live(row, now)):
+                    protected.add(key)
+                seen.add(key)
+            protected.update(set(batch) - seen)
+        return protected
 
     def _dynamics_commit_cursor(
         self, path: Path, selector: _ScopeSelector, cursor_id: str | None, *, complete: bool
@@ -3270,6 +3509,9 @@ class Plur1busDomain:
             if time.monotonic() >= deadline:
                 return result(mode="batch", complete=False, truncated=True, deadlineHit=True,
                               nextCursor=cursor_id, reason="deadline-before-batch")
+            if self._protected_dynamics_ids(selector, ids).intersection(ids):
+                return result(mode="batch", complete=False, failed=1, nextCursor=cursor_id,
+                              reason="prepared-source-not-eligible")
             version = int(table.version)
             ok, reason_code = self._dynamics_execute_batch(
                 table, selector, operation_rows, target_rows, version
@@ -3299,7 +3541,8 @@ class Plur1busDomain:
             ".adaptive-learning/feedback-log.jsonl",
             selector,
         )
-        scoped_feedback = [item for item in feedback if _row_matches_scope(item, selector)]
+        scoped_feedback = [item for item in feedback if item.get("agentId") == selector.agent_id
+                           and can_use_for_automation(item)]
         feedback_by_id = index_feedback_events(scoped_feedback)
         now = _now_ms()
         where_suffix = f" AND id > '{self._dynamics_sql(cursor_id)}'" if cursor_id else ""
@@ -3344,6 +3587,12 @@ class Plur1busDomain:
                 skipped += 1
                 continue
             sparse_by_id[memory_id] = (row, metadata)
+        try:
+            for key in self._protected_dynamics_ids(selector, list(sparse_by_id)):
+                if sparse_by_id.pop(key, None) is not None:
+                    skipped += 1
+        except Exception:
+            return result(complete=False, failed=1, nextCursor=cursor_id, reason="canonical-dynamics-source-unavailable")
         if duplicate or malformed_id:
             return result(complete=False, failed=1, skipped=skipped, nextCursor=cursor_id,
                           reason="duplicate-dynamics-id" if duplicate else "malformed-dynamics-id")
@@ -3566,7 +3815,8 @@ class Plur1busDomain:
     @staticmethod
     def _critical_acl_matches(card: Mapping[str, Any], selector: _ScopeSelector) -> bool:
         """Require the card's explicit binding to agree with the request owner."""
-        if str(card.get("agentId") or "").strip() != selector.agent_id:
+        if (str(card.get("agentId") or "").strip() != selector.agent_id
+                or not consistent_owner(card, selector.acl_bindings)):
             return False
         if _row_scope_key(card) != selector.scope_key:
             return False
@@ -3601,32 +3851,49 @@ class Plur1busDomain:
                 return False
         return True
 
+    def _review_rows(self, table, selector, memory_id=None):
+        """Read pending cards without vectors, or at most two rows for a decision CAS."""
+        if table is None or not callable(getattr(table, "search", None)):
+            return [row for row in self._memory_rows()
+                    if (memory_id is None or row.get("id") == memory_id)
+                    and _row_matches_scope(row, selector)]
+        fields = set(table.schema.names)
+        if not {"id", "scopeKey", "agentId", "status", "type"} <= fields:
+            return []
+        scoped = (f"agentId = '{selector.agent_id}' AND "
+                  f"scopeKey = '{self._dynamics_sql(selector.scope_key)}'")
+        projection = sorted(fields - {"vector"})
+        if memory_id:
+            query = table.search().where(f"{scoped} AND id = '{safe_memory_id(memory_id)}'")
+            return query.select(projection).limit(2).to_list()
+        types = ", ".join(f"'{t}'" for t in sorted(CRITICAL_TYPES))
+        where = f"{scoped} AND status = 'active' AND type IN ({types})"
+        if "confirmed" in fields:
+            where += f" AND (confirmed IS NULL OR NOT ({critical_decision_clause()}))"
+        # Apply ownership in Python before slicing the page. The SQL projection
+        # has already excluded ordinary cards and decided classifications.
+        return table.search().where(where).select(projection).limit(None).to_list()
+
+    def _review_card(self, row, selector):
+        if row.get("aclBindings") is None:
+            # Old Hermes tables stored the ACL only in their sidecar. A missing
+            # canonical card must never be resurrected from the sidecar alone.
+            found = self._metadata_rows_by_ids(selector, [row.get("id")])
+            if found["complete"] and len(found["rows"]) == 1:
+                projection = self._metadata_json(found["rows"][0])
+                if projection.get("text", row.get("content")) == row.get("content"):
+                    row = {**row, "aclBindings": projection.get("aclBindings")}
+        return row if self._critical_acl_matches(row, selector) else None
+
     def _critical_cards(self, selector: _ScopeSelector) -> list[dict[str, Any]]:
-        """Join cards with their transactionally bound metadata projection."""
-        metadata_by_id: dict[tuple[str, str], dict[str, Any]] = {}
-        for row in self._metadata_rows():
-            card_id = str(row.get("id") or "")
-            metadata = self._metadata_json(row)
-            if card_id:
-                key = (card_id, _row_scope_key(metadata) or _row_scope_key(row))
-                metadata_by_id[key] = {**metadata, **row}
-        cards: dict[tuple[str, str], dict[str, Any]] = {}
-        for row in self._memory_rows():
-            card_id = str(row.get("id") or "")
-            if not card_id:
-                continue
-            key = (card_id, _row_scope_key(row))
-            cards[key] = {**metadata_by_id.get(key, {}), **row}
-            if not isinstance(cards[key].get("aclBindings"), Mapping):
-                projected = metadata_by_id.get(key, {}).get("aclBindings")
-                if isinstance(projected, Mapping):
-                    cards[key]["aclBindings"] = projected
-        for key, row in metadata_by_id.items():
-            cards.setdefault(key, row)
-        return [
-            card for card in cards.values()
-            if self._critical_acl_matches(card, selector)
-        ]
+        """A delivery receipt or metadata projection cannot create a pending card."""
+        rows = self._review_rows(self._memory_table(), selector)
+        cards = {}
+        for row in rows:
+            key = row.get("id")
+            if isinstance(key, str) and key:
+                cards[key] = self._review_card(row, selector) if key not in cards else None
+        return [row for row in cards.values() if row]
 
     def _critical_candidates(
         self,
@@ -3641,7 +3908,8 @@ class Plur1busDomain:
                 continue
             if str(card.get("status") or "") != "active":
                 continue
-            if is_confirmed(card.get("confirmed")):
+            if (is_confirmed(card.get("confirmed")) or not is_recallable_epistemic(card)
+                    or card.get("hardDeleted") is True):
                 continue
             created_at = self._critical_timestamp(card.get("createdAt"))
             if older_than_ms is not None and (created_at is None or created_at > older_than_ms):
@@ -3772,7 +4040,7 @@ class Plur1busDomain:
         for card in self._critical_candidates(selector):
             memory_id = str(card.get("id") or "")
             ledger = latest.get(memory_id)
-            if ledger is not None and ledger.get("status") != "pending_review":
+            if ledger is not None and ledger.get("status") not in {"pending_review", "budget_suppressed"}:
                 continue
             item = dict(card)
             if ledger is not None:
@@ -3914,6 +4182,7 @@ class Plur1busDomain:
         scope_key: str | None = None,
         aclBindings: Any = None,
         scopeKey: str | None = None,
+        verified_owner_dm: bool | None = None,
     ) -> list[str]:
         """Return enabled, scope-bound prompt blocks for the runtime."""
         acl_bindings = aclBindings if aclBindings is not None else acl_bindings
@@ -3930,11 +4199,16 @@ class Plur1busDomain:
             )
             if directive:
                 blocks.append(f"<plur1bus-persona-voice>{directive}</plur1bus-persona-voice>")
-        if self.experience.enabled("dreamEcho"):
+        # Direct local preview has no chat context. A runtime call always carries
+        # a binding and must explicitly establish a private owner session.
+        preview = verified_owner_dm is None and acl_bindings is None and scope_key is None
+        if (self.experience.enabled("dreamEcho") and (verified_owner_dm is True or preview)
+                and selector.scope_type in {"agent-private", "user"}):
             blocks.append(fresh_dream_echo(
                 self._scope_neo_dir(selector) / "dream-echo.jsonl",
                 scope_key=selector.scope_key,
                 enabled_config=self.config,
+                accept=lambda row: _row_matches_scope(row, selector) and can_use_for_automation(row),
                 now_ms=_now_ms(),
             ))
         return [block for block in blocks if block]
@@ -4103,15 +4377,17 @@ class Plur1busDomain:
     @staticmethod
     def _ensure_confirmed_column(table: Any) -> None:
         """Ensure old memory tables can persist the review confirmation bit."""
-        schema = table.schema() if callable(getattr(table, "schema", None)) else None
-        fields = getattr(schema, "fields", ()) if schema is not None else ()
-        names = {str(getattr(field, "name", "")) for field in fields}
+        schema = getattr(table, "schema", None)
+        schema = schema() if callable(schema) else schema
+        fields = getattr(schema, "fields", ())
+        names = set(getattr(schema, "names", ())) | {str(getattr(field, "name", "")) for field in fields}
         if "confirmed" not in names:
             add_columns = getattr(table, "add_columns", None)
             if not callable(add_columns):
                 raise RuntimeError("critical card confirmation column unavailable")
             add_columns({"confirmed": "0"})
 
+    @serialized_memory_write
     def review_critical(
         self,
         memory_id: str,
@@ -4121,6 +4397,8 @@ class Plur1busDomain:
         scope_key: str | None = None,
         aclBindings: Any = None,
         scopeKey: str | None = None,
+        expected_type: str | None = None,
+        expected_created_at: Any = None,
     ) -> dict[str, Any]:
         """Revalidate and mutate the current card before appending ledger state."""
         memory_id = safe_memory_id(memory_id)
@@ -4129,30 +4407,20 @@ class Plur1busDomain:
         acl_bindings = aclBindings if aclBindings is not None else acl_bindings
         scope_key = scopeKey if scopeKey is not None else scope_key
         selector = self._scope_selector(acl_bindings=acl_bindings, scope_key=scope_key)
-        pending = {
-            item["id"]: item
-            for item in self._all_pending_critical_items(selector)
-        }
-        if memory_id not in pending:
-            return {"updated": False, "reason": "not-pending", "id": memory_id}
-        current = next(
-            (card for card in self._critical_candidates(selector) if str(card.get("id")) == memory_id),
-            None,
-        )
-        actual = next(
-            (
-                row
-                for row in self._memory_rows()
-                if str(row.get("id") or "") == memory_id
-                and _row_matches_scope(row, selector)
-            ),
-            None,
-        )
-        if current is None or actual is None:
-            return {"updated": False, "reason": "card-changed", "id": memory_id}
         table = self._memory_table()
         if table is None:
             return {"updated": False, "reason": "card-unavailable", "id": memory_id}
+        matches = self._review_rows(table, selector, memory_id)
+        if len(matches) != 1:
+            return {"updated": False, "reason": "card-changed", "id": memory_id}
+        actual = matches[0]
+        current = self._review_card(actual, selector)
+        if (not current or current.get("status") != "active" or not is_pending_critical_review(current)
+                or current.get("hardDeleted") is True or not is_recallable_epistemic(current)):
+            return {"updated": False, "reason": "not-pending", "id": memory_id}
+        if expected_type is not None and (
+                current.get("type") != expected_type or current.get("createdAt") != expected_created_at):
+            return {"updated": False, "reason": "card-changed", "id": memory_id}
         try:
             self._ensure_confirmed_column(table)
             safe_agent = self.agent_id.replace("'", "''")
@@ -4162,10 +4430,15 @@ class Plur1busDomain:
                 f"id = '{memory_id}' AND agentId = '{safe_agent}' "
                 f"AND scopeKey = '{safe_scope}' AND status = 'active' "
                 f"AND type = '{safe_type}' "
-                "AND (confirmed IS NULL OR confirmed = false OR confirmed = 0)"
+                f"AND (confirmed IS NULL OR NOT ({critical_decision_clause()}))"
             ]
+            if expected_type is not None:
+                stamp = (str(expected_created_at) if type(expected_created_at) in (int, float)
+                         else f"'{self._dynamics_sql(str(expected_created_at))}'")
+                clauses.append(f"createdAt = {stamp}")
             direct_fields = {
                 "scopeType": current.get("scopeType"),
+                "ownerKey": current.get("ownerKey"),
                 "workspaceIdentity": current.get("workspaceIdentity"),
                 "ownerPlatform": current.get("ownerPlatform"),
                 "ownerUser": current.get("ownerUser"),
@@ -4174,9 +4447,15 @@ class Plur1busDomain:
             }
             for field, value in direct_fields.items():
                 if field in actual:
-                    clauses.append(f"{field} = '{str(value or '').replace(chr(39), chr(39) * 2)}'")
+                    clauses.append(f"{field} IS NULL" if value is None else
+                                   f"{field} = '{self._dynamics_sql(str(value))}'")
             where = " AND ".join(clauses)
-            values = {"confirmed": 1}
+            schema = getattr(table, "schema", None)
+            schema = schema() if callable(schema) else schema
+            field = getattr(schema, "field", None)
+            kind = str(field("confirmed").type) if callable(field) else ""
+            confirmed = True if kind == "bool" else "1" if kind in ("string", "large_string") else 1
+            values = {"confirmed": confirmed}
             if decision == "reject":
                 values["type"] = NON_CRITICAL_TYPE
             update_result = table.update(where=where, values=values)
@@ -4185,15 +4464,8 @@ class Plur1busDomain:
                 return {"updated": False, "reason": "card-changed", "id": memory_id}
         except Exception:
             return {"updated": False, "reason": "card-update-failed", "id": memory_id}
-        verified = next(
-            (
-                row
-                for row in self._memory_rows()
-                if str(row.get("id") or "") == memory_id
-                and _row_matches_scope(row, selector)
-            ),
-            None,
-        )
+        matches = self._review_rows(table, selector, memory_id)
+        verified = self._review_card(matches[0], selector) if len(matches) == 1 else None
         expected_type = NON_CRITICAL_TYPE if decision == "reject" else str(current["type"])
         if (
             verified is None
@@ -4202,10 +4474,15 @@ class Plur1busDomain:
             or str(verified.get("type") or "") != expected_type
         ):
             return {"updated": False, "reason": "card-update-unverified", "id": memory_id}
+        # The current row is authoritative. Keep a matching sidecar in step
+        # without replacing concurrent edits or unrelated metadata.
+        projection = self._project_review_decision(selector, verified)
         transition = {
             "id": memory_id,
             "agentId": self.agent_id,
             "scopeKey": selector.scope_key,
+            "aclBindings": selector.acl_bindings,
+            "metadataProjection": projection,
             "status": "accepted" if decision == "accept" else "rejected",
             "reviewedAt": _utcnow(),
         }
@@ -4223,6 +4500,24 @@ class Plur1busDomain:
             self._scope_state_dir(selector) / "critical-push.jsonl", transition
         )
         return {"updated": True, **transition}
+
+    def _project_review_decision(self, selector, card):
+        from .encoding_job import update_cas
+        try:
+            found = self._metadata_rows_by_ids(selector, [card["id"]])
+            if not found["rows"]:
+                return "missing"
+            if not found["complete"] or len(found["rows"]) != 1:
+                return "ambiguous"
+            row = found["rows"][0]
+            metadata = self._metadata_json(row)
+            if metadata.get("text") != card.get("content") or metadata.get("status", "active") != "active":
+                return "changed"
+            metadata.update(type=card["type"], confirmed=True)
+            return "updated" if update_cas(self, self._metadata_table(), selector, row, metadata) else "changed"
+        except Exception as error:
+            logging.getLogger(__name__).warning("review projection unavailable (%s)", type(error).__name__)
+            return "unavailable"
 
     def mark_criticals_notified(
         self,
@@ -4261,6 +4556,11 @@ class Plur1busDomain:
             notified.append(memory_id)
         return {"notified": notified, "count": len(notified)}
 
+    def expire_owner_reviews(self):
+        """Expire model/merge proposals, irrespective of whether a card was delivered."""
+        from .owner_review import expire_reviews
+        return {"count": expire_reviews(self)}
+
     def auto_accept_stale_criticals(
         self,
         max_age_ms: int = 86_400_000,
@@ -4286,6 +4586,8 @@ class Plur1busDomain:
                 "reject",
                 acl_bindings=acl_bindings,
                 scope_key=scope_key,
+                expected_type=item.get("type"),
+                expected_created_at=item.get("createdAt"),
             )
             if result["updated"]:
                 expired.append(str(item["id"]))
@@ -4402,14 +4704,14 @@ class Plur1busDomain:
             "summary": content[:500],
             "importance": importance_value,
             "importanceStatus": "pending" if importance is None else "final",
-            "sensitivity": classify_sensitivity(content),
-            "sensitivitySource": "rules",
+            "sensitivity": record.get("_mergeSensitivity") or classify_sensitivity(content),
+            "sensitivitySource": "reviewed-merge" if record.get("_mergeSensitivity") else "rules",
             "category": "conversation",
             "scope": str(record.get("scopeType") or "agent-private"),
             "scopeKey": str(record.get("scopeKey") or ""),
             "aclBindings": record.get("aclBindings") or {},
             "type": str(record.get("type") or "observation"),
-            "confirmed": bool(record.get("confirmed", False)),
+            "confirmed": is_confirmed(record.get("confirmed")),
             "emotionalDominant": emotion,
             "emotionalIntensity": intensity,
             "moodContextAtCapture": self._mood.state(),
@@ -4452,7 +4754,14 @@ class Plur1busDomain:
             "metadataJson": json.dumps(metadata, ensure_ascii=False, sort_keys=True),
         }
         if "metadata" in database.table_names():
-            database.open_table("metadata").add([row])
+            table = database.open_table("metadata")
+            # Earlier sidecars stored just the payload and primary identity.
+            # Blank defaults leave unknown legacy provenance unclaimed.
+            missing = {key: "''" for key in ("agentId", "scopeKey", "sourceAgent", "originalId", "legacyStatus")
+                       if key not in table.schema.names}
+            if missing:
+                table.add_columns(missing)
+            table.add([row])
         else:
             database.create_table("metadata", data=[row])
 
@@ -4464,7 +4773,9 @@ class Plur1busDomain:
         neo_dir = self._scope_neo_dir(selector)
         state_dir = self._scope_state_dir(selector)
         now = _now_ms()
-        if (not _row_matches_scope(record, selector) or record.get("status", "active") != "active"
+        disputed = self._conflicted_ids(selector)
+        if (record.get("id") in disputed or not can_use_for_automation(record)
+                or not _row_matches_scope(record, selector) or record.get("status", "active") != "active"
                 or not is_recallable_epistemic(record) or not is_entry_live(record, now)):
             return
         try:
@@ -4477,12 +4788,16 @@ class Plur1busDomain:
         columns = frozenset(getattr(schema, "names", ()))
         if "epistemicStatus" in columns:
             where += f" AND {epistemic_recall_where_clause()}"
+            where += " AND (epistemicStatus IS NULL OR epistemicStatus != 'disputed')"
+        if gate := critical_recall_clause(columns):
+            where += f" AND {gate}"
         if "expiresAt" in columns:
             where += f" AND (expiresAt IS NULL OR expiresAt = 0 OR expiresAt > {now})"
 
         def eligible_targets(neighbors):
             for neighbor in self._filter_rows(neighbors, selector):
-                if (neighbor.get("status", "active") != "active" or not is_recallable_epistemic(neighbor)
+                if (neighbor.get("id") in disputed or not can_use_for_automation(neighbor)
+                        or neighbor.get("status", "active") != "active" or not is_recallable_epistemic(neighbor)
                         or not is_entry_live(neighbor, now)):
                     continue
                 try:
@@ -4522,7 +4837,9 @@ class Plur1busDomain:
             from lancedb.query import ColumnOrdering
 
             projection = sorted(columns & {"id", "agentId", "scopeKey", "status", "content", "createdAt",
-                                           "expiresAt", "epistemicStatus"})
+                                           "expiresAt", "epistemicStatus", "type", "confirmed", "ownerKey",
+                                           "workspaceIdentity", "scopeType", "ownerUser", "ownerPlatform",
+                                           "chatScope", "aclBindings", "visibility", "hardDeleted"})
             try:
                 recent = (table.search().where(where).select(projection)
                           .order_by([ColumnOrdering(column_name="createdAt", ascending=False),
@@ -4645,7 +4962,8 @@ class Plur1busDomain:
                 logging.getLogger(__name__).debug("graph journal unavailable (%s)", type(error).__name__)
                 continue
             for edge in edges:
-                if edge["strength"] >= 0.5 and _row_matches_scope(edge, selector):
+                if (edge["strength"] >= 0.5 and _row_matches_scope(edge, selector)
+                        and can_use_for_automation(edge)):
                     other = edge["target"] if edge["source"] in seeds else edge["source"]
                     if other not in seeds:
                         candidates.append((other, edge["strength"]))
@@ -4663,8 +4981,7 @@ class Plur1busDomain:
         if not self.experience.enabled("semanticLens", parity_feature_enabled(self.config, "semanticLens"), promote=False):
             return set()
         started = time.monotonic()
-        lens_cfg = self.config.get("semanticLens")
-        lens_cfg = lens_cfg if isinstance(lens_cfg, Mapping) else {}
+        lens_cfg = self._lens_config()
         max_candidates = self._bounded_int(
             lens_cfg.get("maxLensMemories"), 3, 1, 3
         )
@@ -4673,47 +4990,37 @@ class Plur1busDomain:
         max_faded = self._bounded_int(lens_cfg.get("maxFadedMemories"), 1, 0, 1)
         budget_ms = self._bounded_int(lens_cfg.get("timeoutMs"), 50, 1, 50)
         selector = self._scope_selector(acl_bindings=acl_bindings, scope_key=scope_key)
-        scoped_path = (
-            self._scope_workspace_dir(selector)
-            / ".plur1bus"
-            / "semantic-lens-index.json"
-        )
-        index = self._read_json(scoped_path)
-        if not index and scoped_path != self.workspace_dir / ".plur1bus" / "semantic-lens-index.json":
-            index = self._read_json(
-                self.workspace_dir / ".plur1bus" / "semantic-lens-index.json"
-            )
-        index_scope = str(index.get("scopeKey") or "")
-        if (
-            index_scope not in {selector.scope_key, legacy_agent_private_scope_key()}
-            and not (selector.scope_type == "agent-private" and not index_scope)
-        ):
-            return set()
-        memory_to_community = index.get("memoryToCommunity", {})
+        index = self._agent_lens.index(selector)
+        membership = index.get("memoryToCommunity", {})
         communities = index.get("communities", {})
-        community_ids = {memory_to_community.get(seed) for seed in seeds if memory_to_community.get(seed)}
+        if not isinstance(membership, Mapping) or not isinstance(communities, Mapping):
+            return set()
+        community_ids = {membership.get(seed) for seed in seeds if isinstance(membership.get(seed), str)}
         candidates = set()
-        for community_id in sorted(str(value) for value in community_ids if value)[:max_communities]:
-            if (time.monotonic() - started) * 1000 >= budget_ms:
-                break
-            community = communities.get(community_id, {})
-            for key in ("members", "memoryIds", "ids"):
-                if (time.monotonic() - started) * 1000 >= budget_ms:
-                    break
-                values = community.get(key, []) if isinstance(community, dict) else []
-                if isinstance(values, list):
-                    for value in values:
-                        if (time.monotonic() - started) * 1000 >= budget_ms:
-                            break
-                        candidate = str(value)
-                        if candidate and candidate not in seeds:
-                            candidates.add(candidate)
-                        if len(candidates) >= max_candidates:
-                            break
-                if len(candidates) >= max_candidates:
-                    break
-            if len(candidates) >= max_candidates:
-                break
+        counts = {"bridge": 0, "faded": 0}
+        for community_id in sorted(community_ids)[:max_communities]:
+            community = communities.get(community_id)
+            if not isinstance(community, Mapping):
+                continue
+            for key, role, cap in (
+                ("bridgeMemoryIds", "bridge", max_bridges),
+                ("representativeMemoryIds", "normal", max_candidates),
+                ("fadedCandidateMemoryIds", "faded", max_faded),
+                ("members", "normal", max_candidates), ("memoryIds", "normal", max_candidates),
+                ("ids", "normal", max_candidates),
+            ):
+                values = community.get(key)
+                if not isinstance(values, list):
+                    continue
+                for candidate in values:
+                    if (time.monotonic() - started) * 1000 >= budget_ms:
+                        return set()
+                    if len(candidates) >= max_candidates or counts.get(role, 0) >= cap:
+                        break
+                    if isinstance(candidate, str) and candidate and candidate not in seeds and candidate not in candidates:
+                        candidates.add(candidate)
+                        counts[role] = counts.get(role, 0) + 1
+
         def collect_optional(raw: Any, maximum: int) -> None:
             if not isinstance(raw, list) or maximum <= 0:
                 return
@@ -4753,28 +5060,15 @@ class Plur1busDomain:
         if deadline is not None and time.monotonic() >= deadline:
             return set()
         selector = self._scope_selector(acl_bindings=acl_bindings, scope_key=scope_key)
-        scoped_path = (
-            self._scope_workspace_dir(selector) / ".plur1bus" / "link-index.json"
-        )
-        index = self._read_json(scoped_path)
-        if not index and scoped_path != self.workspace_dir / ".plur1bus" / "link-index.json":
-            index = self._read_json(
-                self.workspace_dir / ".plur1bus" / "link-index.json"
-            )
-        index_scope = str(index.get("scopeKey") or "")
-        if (
-            index_scope not in {selector.scope_key, legacy_agent_private_scope_key()}
-            and not (selector.scope_type == "agent-private" and not index_scope)
-        ):
-            return set()
+        index = self._agent_lens.index(selector, links=True)
         entries = index.get("entries", {})
         candidates = set()
         for seed in seeds:
             if deadline is not None and time.monotonic() >= deadline:
                 return candidates
             entry = entries.get(seed, {}) if isinstance(entries, dict) else {}
-            if isinstance(entry, dict) and str(entry.get("scopeKey") or "") in {"", selector.scope_key, legacy_agent_private_scope_key()}:
-                for key in ("links", "targets", "memoryIds"):
+            if isinstance(entry, dict) and consistent_owner(entry, selector.acl_bindings):
+                for key in ("links", "similar", "targets", "memoryIds"):
                     values = entry.get(key, [])
                     if isinstance(values, list):
                         for value in values[:max(1, min(3, max_candidates))]:
@@ -4814,13 +5108,21 @@ class Plur1busDomain:
             return []
         where = " OR ".join(f"id = '{value}'" for value in valid[:50])
         try:
-            rows = table.search().where(
-                f"({where}) AND {selector.where()} AND status = 'active'"
-            ).limit(limit).to_list()
+            schema = getattr(table, "schema", None)
+            fields = set(getattr(schema() if callable(schema) else schema, "names", ()))
+            gate = critical_recall_clause(fields)
+            clause = f"({where}) AND {selector.where()} AND status = 'active'"
+            if gate:
+                clause += f" AND {gate}"
+            rows = table.search().where(clause).limit(len(valid[:50])).to_list()
             if deadline is not None and time.monotonic() >= deadline:
                 return []
-            return self._filter_rows(rows, selector)[:limit]
-        except Exception:
+            eligible = self._automation_rows(rows, selector)
+            if deadline is not None and time.monotonic() >= deadline:
+                return []
+            return [row for row in eligible if row.get("id") in valid[:50]][:limit]
+        except Exception as error:
+            logging.getLogger(__name__).debug("candidate hydration unavailable (%s)", type(error).__name__)
             return []
 
     def _metadata_table(self) -> Any | None:

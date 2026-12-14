@@ -41,6 +41,25 @@ const toggle = elements(featureTree, 'input').find(input => input[1].role === 's
 assert.equal(toggle[1].role, 'switch');
 assert.equal(toggle[1]['aria-describedby'], 'pb-help-autoCapture');
 assert.equal(elements(featureTree, 'input')[0][1].type, 'search', 'settings can be searched by label, description, or identifier');
+const reviewSwitches = { groupHelp: { 'Private approvals': 'Requires Telegram. Proposals expire after 24 hours.' },
+  settings: ['mergePush', 'modelButtons'].map((key, i) => ({ id: 'review.' + key, label: key, editor: 'switch',
+    description: 'Proposal delivery', group: 'Private approvals', choices: [true, false], value: i === 0 })) };
+for (const readOnly of [true, false]) {
+  hookCursor = 0;
+  hookValues = [{ ...reviewSwitches, readOnly }];
+  const approvals = plugin.namespace.FeatureSettings({ rest: async () => ({}), initialSearch: '24 hours' });
+  const controls = elements(approvals, 'input').map(entry => entry[1]).filter(input => input.role === 'switch');
+  assert.deepEqual(controls.map(input => input.id), ['pb-review.mergePush', 'pb-review.modelButtons']);
+  assert.deepEqual(controls.map(input => input.checked), [true, false]);
+  assert.equal(plainText(approvals).split('Requires Telegram.').length, 2);
+  assert.equal(elements(approvals, 'details')[0][1].open, true);
+  for (const input of controls) {
+    assert.equal(input.disabled, readOnly);
+    assert.ok(input['aria-describedby'].includes(input.id.replace('pb-', 'pb-help-')));
+    assert.ok(elements(approvals, 'p').some(p => p[1]?.id && input['aria-describedby'].includes(p[1].id)
+        && plainText(p).includes('24 hours')));
+  }
+}
 hookValues = [{ settings: [{ id: 'recall.candidateTopK', value: 40, minimum: 5, maximum: 100,
   label: 'Suchkandidaten', description: 'Kandidaten vor dem Ranking', group: 'Gedächtnisfunktionen' }] }];
 hookCursor = 0;

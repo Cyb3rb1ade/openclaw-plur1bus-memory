@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .critical import critical_recall_clause, is_pending_critical_review, is_withheld_from_recall
 from .embedding_text import RAW
 from .epistemic import epistemic_recall_where_clause, is_missing_epistemic_status_column_error, is_recallable_epistemic
 from .generation import _atomic_json, _read_json_existing, _reject_symlink_components
@@ -35,6 +36,8 @@ def _digest(value: str) -> str:
 
 def _shareable(record: dict[str, Any]) -> bool:
     """Shared pool membership does not establish the card's original chat."""
+    if is_pending_critical_review(record):
+        return False
     content = record.get("content")
     if not isinstance(content, str) or not content.strip():
         return False
@@ -327,6 +330,9 @@ class SharedPoolStore:
         base_where = (f"sharedScope = '{pool_kind}' AND principalHash = '{principal_hash}' "
                       f"AND status = 'active'{predicate}")
         columns = _schema_names(table)
+        critical = critical_recall_clause(columns)
+        if critical:
+            base_where += ' AND ' + critical
         include_epistemic = 'epistemicStatus' in columns
         scoped_where = base_where + (f' AND {epistemic_recall_where_clause()}' if include_epistemic else '')
         expires = (f' AND (expiresAt IS NULL OR expiresAt = 0 OR expiresAt > {now_ms})'
@@ -347,6 +353,7 @@ class SharedPoolStore:
         for row in candidates:
             if (row.get('sharedScope') == pool_kind and row.get('principalHash') == principal_hash
                     and row.get('status') == 'active' and is_recallable_epistemic(row)
+                    and not is_withheld_from_recall(row)
                     and is_entry_live(row, now_ms) and is_entry_valid_at(row, valid_at)
                     and _shareable(row) and self._is_current_copy(path, row, table_name)):
                 yield row
