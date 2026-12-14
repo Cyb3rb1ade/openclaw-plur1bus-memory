@@ -1,6 +1,6 @@
 # PLUR1BUS 7.29.0 for Hermes
 
-[Reviewed OpenClaw tree](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/commit/0375b900ac685ee49b1ec7374ba08e3ad6869046) · [all 37 commits](hermes-7.29.0-upstream-commits.tsv) · [installation](../../distribution/README.md)
+[Reviewed OpenClaw tree](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/commit/5c1d37e3a2bfe24fca464828929aa38e44c49ef6) · [all 38 commits](hermes-7.29.0-upstream-commits.tsv) · [installation](../../distribution/README.md)
 
 The baseline is v7.27.3 at f19b8cd030. The review covers 32 non-merge commits and 162 changed files. The Git inventory includes merge parents. The inventory tests compare active source blobs, deletions and version-specific packaging changes. The npm archive includes the upstream JavaScript engine, OpenClaw adapter and Control UI. Hermes runs the Python provider and Controls, with separate Dashboard and Desktop clients.
 

@@ -17,7 +17,7 @@ See the [OpenClaw compatibility contract](docs/compatibility-openclaw.md).
 **PLUR1BUS 7.29.0-hermes.0 — Hermes port**
 
 Python distributions: **7.29.0**. This port includes the complete
-[OpenClaw 7.29.0 source](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/tree/0375b900ac685ee49b1ec7374ba08e3ad6869046)
+[OpenClaw 7.29.0 source](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/tree/5c1d37e3a2bfe24fca464828929aa38e44c49ef6)
 and the native Hermes payload. See the [7.29.0 feature coverage](docs/audits/hermes-7.29.0-coverage.md),
 the [catalog and Neo retention review](docs/audits/hermes-7.19.3-catalog-review.md),
 the [previous delta and parity review](docs/audits/hermes-7.19.2-delta-review.md)
