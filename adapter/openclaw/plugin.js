@@ -742,7 +742,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
   }
 
   if (getMemoryTurnRoutes) {
-    registerTurnRouteHooks({ api, host, autoRecall, getMemoryTurnRoutes, turnRouteState, observeGroupAddress: groupAddressFacts?.observe });
+    registerTurnRouteHooks({ api, host, reviewTransport, autoRecall, getMemoryTurnRoutes, turnRouteState, observeGroupAddress: groupAddressFacts?.observe });
   } else if (groupAddressFacts) {
     registerGroupAddressObserver(api, groupAddressFacts.observe);
   }

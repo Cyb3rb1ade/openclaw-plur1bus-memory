@@ -122,6 +122,7 @@ const ADAPTER_PATHS = Object.freeze({
   captureHook: "adapter/openclaw/register-capture-hook.js",
   captureTranscriptSources: "adapter/openclaw/capture-transcript-sources.js",
   commands: "adapter/openclaw/register-commands.js",
+  reviewQuestions: "adapter/openclaw/review-questions.js",
   cron: "adapter/openclaw/register-cron.js",
   gateway: "adapter/openclaw/register-gateway.js",
   joinRecall: "adapter/openclaw/join-recall.js",

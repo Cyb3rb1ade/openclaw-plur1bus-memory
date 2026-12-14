@@ -212,7 +212,7 @@ export function createInternalJobBodies(ctx) {
               : await pool.withDb(internalAgent, runDailyPartition);
           dailyRuns.push({ scope: dailyPartition.scope, result: partitionResult });
         }
-        await ctx.reviewButtons?.pushMerges(internalAgent, newProposalIds);
+        await ctx.reviewButtons?.pushMerges(internalAgent, newProposalIds, memoryCtx);
         // 7.12.24: Graph-Kanten auf geloeschte oder zusammengefuehrte
         // Erinnerungen wurden nie entfernt (main: 800 von 5004, bernhardine:
         // 73 von 5026 am 09.09.2026) und belegten Platz unter dem 5000er-Cap.

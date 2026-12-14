@@ -41,6 +41,28 @@ autorisierte Chat sein. Fehlt das Ziel oder scheitert die Zustellung, bleiben
 die Befehle unten verfügbar. Nach erfolgreichem Versand erhält das Modell
 nur einen Hinweis auf die Karte. Seine Antwort kann keine Freigabe erteilen.
 
+**Andere Messenger und OpenClaw-App.** Fehlt ein privates Telegram-Ziel,
+wartet ein neuer Merge-Vorschlag auf den nächsten verifizierten privaten
+Kontakt im selben Workspace. Pro Kontakt erscheint eine offene Karte.
+Ein Modellwunsch bleibt im ursprünglichen privaten Dialog. Die Antwort
+enthält Ja/Nein-Aktionen für Clients mit nativen Buttons. Textclients
+können die Frage direkt zitieren und mit `Ja` oder `Nein` beantworten.
+Ohne Zitat ist die angezeigte Referenz nötig, etwa `Ja 0123456789abcdef`.
+Auf einer Zwischenseite öffnet Ja nur die nächste Seite. Nein verwirft
+den einzelnen Vorschlag. Die englischen Antworten sind `Yes` und `No`.
+
+Der Host muss den privaten Eingang und einen autorisierten Absender
+nachweisen und die Zustellung im laufenden Turn erlauben. Für Messenger
+gilt eine konkrete Direktbindung oder das private Standardziel des Kontos.
+Alternativ ordnet `recall.contextWeighting.owners.<agentId>` einen
+kanalgebundenen Besitzer zu, z. B. `discord:<id>`. Die App braucht dort
+`webchat:<id>`, einen authentifizierten Administrator und die Gerätebindung.
+Die ID ist die vom Host ausgewiesene Sender-ID oder bei fehlender Sender-ID
+die geprüfte Geräte-ID. Bei konfigurierter Freigabeliste muss die ID auch
+in `security.allowedUserIds` stehen. Keine Freigabe über anonymen Webchat,
+fremde Geräte, Hintergrundnachrichten oder aus dem Modelltext.
+Die Zuordnung ersetzt keine bestehenden Rechte der Speicherwerkzeuge.
+
 Pro Agent und Lauf kommen bis zu fünf Einzelkarten. Ab sechs Vorschlägen zeigt
 eine Sammelkarte die Anzahl. **Einzeln durchsehen** öffnet die erste Karte.
 Nach der Entscheidung folgt die nächste. **Alle verwerfen** gilt nur für die

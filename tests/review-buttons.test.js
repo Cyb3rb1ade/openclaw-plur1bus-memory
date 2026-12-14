@@ -1,3 +1,4 @@
+import { createReviewQuestions } from "../adapter/openclaw/review-questions.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
@@ -291,4 +292,118 @@ test("button rejection invalidates the independent typed approval token too", as
   assert.match((await f.ctx.modelReview.run(f.c, ["confirm", nonce])).text, /unavailable/);
   await f.tap(f.messages[0]);
   assert.equal(f.writes(), 0);
+});
+
+function privateTurn(f, channel, { session = "direct" } = {}) {
+  const accountId = "default";
+  const sessionKey = session === "main" ? "agent:reviewer:main" : "agent:reviewer:" + channel + ":default:direct:42";
+  const c = resolveMemoryRequestContext({
+    agentId, channel, accountId, sessionKey, userId: senderId, chatId: senderId, chatKind: "private",
+    workspaceDir: f.c.workspaceDir, conversationPrincipal: "proved",
+  });
+  const api = { config: {
+    channels: { [channel]: { accounts: { default: { defaultTo: senderId } } } },
+    bindings: [{ agentId, match: { channel, accountId } }],
+  } };
+  if (channel === "webchat") f.ctx.cfg.recall = { contextWeighting: { owners: { [agentId]: ["webchat:42"] } } };
+  const host = { runtime: { agent: { resolveAgentWorkspaceDir: () => c.workspaceDir } }, logger: f.ctx.host.logger };
+  const transport = createReviewQuestions({ api, host, cfg: f.ctx.cfg, reviewButtons: f.buttons,
+    resolveRegisteredMemoryContext: async () => c });
+  f.ctx.host.capabilities.reviewTransport = transport;
+  const messages = [];
+  const send = m => { messages.push(m); return true; };
+  const hook = { dispatchKind: "agent", dispatcher: {
+    sendBlockReply: send, sendFinalReply: send, getQueuedCounts: () => ({ final: messages.length }),
+  } };
+  const dispatch = (body, patch = {}) => transport.dispatch({
+    ctx: { ChatType: "direct", Provider: channel, AccountId: accountId, SenderId: senderId, CommandAuthorized: true,
+      ...(channel === "webchat" ? { ApprovalReviewerDeviceId: "bound", GatewayClientScopes: ["operator.admin"] } : {}),
+      RawBody: body, ...patch },
+    runId: "turn", sessionKey, sendPolicy: "allow",
+  }, hook);
+  return { c, api, dispatch, transport, messages };
+}
+
+test("plain replies need the exact private page. Model text, groups and stale pages cannot confirm", async () => {
+  const f = fixture({ long: true });
+  const { dispatch, messages, c, transport } = privateTurn(f, "discord");
+  await dispatch("hello");
+  const reply = await f.ctx.modelReview.propose({ memoryCtx: c, tool: "memory_forget",
+    memoryId: f.actions[0].id, revision: "v1" }, f.buttons.pushModel);
+  assert.match(reply.content[0].text, /Bestätigungskarte/);
+  const first = messages[0];
+  const buttons = first.presentation.blocks[0].buttons;
+  assert.deepEqual(buttons.map(b => b.label), ["Ja", "Nein"]);
+  assert.match(first.text, /Nächste Seite/);
+  const cmd = buttons[0].action.command;
+  for (const patch of [{ SenderId: "7" }, { ChatType: "group" }, { InputProvenance: { kind: "inter_session" } },
+    { SenderIsBot: true }, { CommandAuthorized: false }, { AccountId: "other" }]) {
+    assert.equal(await dispatch(cmd, patch), undefined);
+  }
+  assert.equal(await dispatch("Ja"), undefined);
+  assert.equal(f.writes(), 0);
+  assert.equal((await dispatch(cmd)).handled, true);
+  assert.equal(f.writes(), 0);
+  const page = messages.at(-1);
+  assert.match(page.text, /bestätigen/);
+  await dispatch(cmd);
+  assert.equal(f.writes(), 0);
+  const quote = { ReplyToId: "reply", ReplyToBody: page.text };
+  await dispatch("Ja", quote);
+  await dispatch("Ja", quote);
+  assert.equal(f.writes(), 1);
+  transport.finish("turn");
+  assert.equal(transport.active(c), null);
+});
+
+test("app fallback defers a merge to the authorized workspace, binds the device, and supports a typed No", async () => {
+  const f = fixture();
+  const { dispatch, messages } = privateTurn(f, "webchat", { session: "main" });
+  await f.buttons.pushMerges(agentId, f.ids, f.c);
+  for (const patch of [{ GatewayClientScopes: ["operator.read"] }, { ApprovalReviewerDeviceId: "" },
+    { SenderId: "7" }, { ChatType: "group" }]) await dispatch("hello", patch);
+  assert.equal(messages.length, 0);
+  await dispatch("hello");
+  assert.equal(messages.length, 1);
+  const ref = messages[0].text.match(/\[PLUR1BUS ([a-f0-9]{16})\]/)[1];
+  await dispatch("Nein " + ref, { ApprovalReviewerDeviceId: "different" });
+  const receipt = join(f.ownerDir, "merge-reviews", [...f.ids][0] + ".jsonl");
+  assert.throws(() => readFileSync(receipt), { code: "ENOENT" });
+  await dispatch("Nein " + ref);
+  assert.match(readFileSync(receipt, "utf8"), /rejected/);
+  await dispatch("hello");
+  assert.equal(messages.length, 3);
+  assert.equal(f.writes(), 0);
+});
+
+test("an app review in the main session needs a mapped owner and a live authenticated device", async () => {
+  const f = fixture();
+  const { dispatch, messages, c } = privateTurn(f, "webchat", { session: "main" });
+  await dispatch("hello");
+  await f.ctx.modelReview.propose({ memoryCtx: c, tool: "memory_forget",
+    memoryId: f.actions[0].id, revision: "v1" }, f.buttons.pushModel);
+  const cmd = messages[0].presentation.blocks[0].buttons[0].action.command;
+  await dispatch(cmd, { ApprovalReviewerDeviceId: "different" });
+  assert.equal(f.writes(), 0);
+  await dispatch(cmd);
+  assert.equal(f.writes(), 1);
+  f.ctx.cfg.recall.contextWeighting.owners = {};
+  assert.equal(f.ctx.modelReview.canPropose(c), false);
+});
+
+test("fallback queues cannot move between workspaces or send a second copy after a restart", async () => {
+  const f = fixture();
+  const { dispatch, messages } = privateTurn(f, "discord");
+  await f.buttons.pushMerges(agentId, f.ids, { ...f.c, workspaceIdentity: "another" });
+  await dispatch("hello");
+  assert.equal(messages.length, 0);
+  await f.buttons.pushMerges(agentId, f.ids, f.c);
+  await dispatch("hello");
+  await dispatch("hello again");
+  assert.equal(messages.length, 1);
+  const route = f.ctx.host.capabilities.reviewTransport.active;
+  assert.equal(typeof route, "function");
+  const next = privateTurn({ ...f, buttons: f.restart() }, "discord");
+  await next.dispatch("hello again");
+  assert.equal(next.messages.length, 0);
 });

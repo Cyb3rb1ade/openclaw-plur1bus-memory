@@ -51,6 +51,7 @@ export const DEPLOY_FILES = [
   "adapter/openclaw/register-capture-hook.js",
   "adapter/openclaw/capture-transcript-sources.js",
   "adapter/openclaw/register-commands.js",
+  "adapter/openclaw/review-questions.js",
   "adapter/openclaw/register-prompt-supplements.js",
   "adapter/openclaw/register-tools.js",
   "adapter/openclaw/register-gateway.js",
