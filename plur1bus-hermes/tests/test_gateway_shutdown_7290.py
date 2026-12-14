@@ -85,6 +85,37 @@ def test_loop_keeps_processing_while_shutdown_waits_for_writer(tmp_path, branch)
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("command", ["status", "doctor"])
+def test_command_releases_generation_without_waiting_for_gc(tmp_path, command):
+    from plur1bus_hermes.runtime_lease import exclusive_generation_lease
+    plugin = Plur1busControlsPlugin({"hermesHome": str(tmp_path), "agentId": "main"})
+    runtime = plugin._runtime("main")
+    # Keep a strong reference so a GC finalizer cannot mask a leaked file handle.
+    try:
+        with patch.object(plugin, "_runtime", return_value=runtime):
+            assert json.loads(plugin.handle_command(command)).get("status") != "error"
+        with exclusive_generation_lease(runtime.data_dir):
+            assert runtime._generation_lease.fd is None
+    finally:
+        runtime.shutdown()
+
+
+@pytest.mark.parametrize("command,expected", [("forget", "denied"), ("doctor", "error")])
+def test_unfinished_command_closes_exactly_once(command, expected):
+    plugin = Plur1busControlsPlugin({"agentId": "main"})
+    runtime = SimpleNamespace(
+        config={}, _domain=object(), shutdown=Mock(),
+        _table=Mock(return_value=(None, None)), scope_binding=None,
+    )
+    if expected == "error":
+        runtime._table.side_effect = OSError("unavailable")
+    with patch.object(plugin, "_runtime", return_value=runtime), patch(
+        "plur1bus_controls.plugin.current_identity", return_value=None
+    ):
+        assert json.loads(plugin.handle_command(command))["status"] == expected
+    runtime.shutdown.assert_called_once_with()
+
+
 def test_synchronous_cli_still_closes_before_return():
     shutdown = Mock()
     Plur1busControlsPlugin._shutdown_runtime(SimpleNamespace(shutdown=shutdown))

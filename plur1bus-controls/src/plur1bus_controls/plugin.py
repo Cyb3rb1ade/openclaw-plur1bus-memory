@@ -645,6 +645,7 @@ class Plur1busControlsPlugin(TelegramReviews):
             if confirmation_nonce is not None or "--agent" in tokens:
                 return "PLUR1BUS: private review unavailable."
             return self._handle_review_command(command, tokens[1:])
+        runtime = None
         try:
             agent, arguments = self._agent_and_arguments(tokens[1:])
             identity = current_identity()
@@ -1175,6 +1176,9 @@ class Plur1busControlsPlugin(TelegramReviews):
             return f"PLUR1BUS `{command}` is not supported."
         except Exception as error:
             return json.dumps({"status": "error", "errorType": type(error).__name__, "error": str(error)})
+        finally:
+            if runtime is not None:
+                self._shutdown_runtime(runtime)
 
     def _handle_review_command(self, command, arguments):
         from plur1bus_hermes.owner_review import review_command
