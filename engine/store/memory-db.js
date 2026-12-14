@@ -1463,6 +1463,7 @@ class MemoryDB {
       .map(r => ({
         entry: {
           id: r.id,
+          sessionKey: r.sessionKey || "",
           sourceMessageId: r.sourceMessageId || "",
           text: r.text,
           importance: r.importance ?? 0.5,

@@ -10,7 +10,7 @@ import { boundTelegramAccountId } from "../../lib/setup/feature-cron-plan.js";
 import { isSafeAgentId, safeUuid } from "../../lib/sql-safety.js";
 import { reminderQuestionCutoff, sendReminderTelegram } from "./register-reminder-delivery.js";
 
-const NAMESPACE = "plurr";
+const NAMESPACE = "plurq";
 const ACTION_CODES = Object.freeze({ yes: "y", no: "n", hour: "h", tomorrow: "t" });
 const AGENT_TOKEN = /^(?:[A-Za-z0-9_-]{1,32}|~[0-9a-f]{24})$/;
 const reservationsKey = Symbol.for("plur1bus.openclaw.reminderQuestionReservations");
@@ -91,9 +91,10 @@ function reminderTime(action, saved, now, timeZone) {
 
 /**
  * Register the Telegram callback and return a capture handoff that prepares a deferred send.
+ * @param {object} options Registration dependencies. onLegacyHandler receives the same authenticated handler for old plurr buttons.
  * @returns {Function|undefined}
  */
-export function registerReminderQuestions({ api, host, cfg, pool, baseDbPath, reminderDelivery, clock = Date.now }) {
+export function registerReminderQuestions({ api, host, cfg, pool, baseDbPath, reminderDelivery, onLegacyHandler, clock = Date.now }) {
   if ((api.registrationMode && api.registrationMode !== "full") || typeof api.registerInteractiveHandler !== "function") return;
   const warn = (code) => host.logger.warn?.(`plur1bus-reminder: code=${code}`);
   const timeZone = cfg.timezone?.trim() || undefined;
@@ -170,6 +171,8 @@ export function registerReminderQuestions({ api, host, cfg, pool, baseDbPath, re
     return;
   }
 
+  // Previously sent questions keep their original Telegram callback data.
+  onLegacyHandler?.(handle);
   if (cfg.reminders?.ask?.enabled === false || typeof api.runtime?.channel?.outbound?.loadAdapter !== "function") return;
 
   return async ({ row, db, save, signal }) => {

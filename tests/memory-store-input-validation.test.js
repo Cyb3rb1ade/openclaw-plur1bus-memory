@@ -245,6 +245,31 @@ describe("memory_store input validation", () => {
     );
   });
 
+  it("persists the host session and separates identical private cards in two chats", async () => {
+    const api = makeMockApi(basePath);
+    plugin.register(api);
+    const agentId = "testagent-validation-origin";
+    const text = "The internal deployment window starts every Thursday.";
+    const session = (peer) => `agent:${agentId}:telegram:primary:direct:${peer}`;
+    const store = (peer) => api._toolFactory({ ...toolContext(agentId, peer), sessionKey: session(peer) })
+      .find((tool) => tool.name === "memory_store")
+      .execute("store", { text, category: "fact", sessionKey: session("99") });
+
+    const first = await store("42");
+    const second = await store("77");
+    assert.equal(first.details.action, "stored");
+    assert.equal(second.details.action, "stored");
+    assert.ok(!JSON.stringify(second).includes(first.details.id));
+    const repeat = await store("42");
+    assert.equal(repeat.details.action, "duplicate");
+    assert.equal(repeat.details.id, first.details.id);
+    assert.ok(!repeat.content[0].text.includes(text));
+    const db = new MemoryDB(join(basePath, agentId), VECTOR_DIM);
+    await db.init();
+    const rows = await db.table.query().toArray();
+    assert.deepEqual(rows.map((row) => row.sessionKey).sort(), [session("42"), session("77")]);
+  });
+
   it("does not expose a foreign user-scoped memory as a duplicate for another scope", async () => {
     const api = makeMockApi(basePath);
     plugin.register(api);

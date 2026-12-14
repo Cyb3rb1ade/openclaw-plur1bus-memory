@@ -7,6 +7,21 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.29.2] — 2026-12-14
+
+### Behoben
+
+- **Telegram-Reviews** – Die Knöpfe „Übernehmen“ und „Verwerfen“ erreichen wieder die Review-Prüfung. Das Plugin registriert `plurr` nur einmal. Neue Erinnerungsfragen verwenden `plurq`.
+- **Bereits versandte Karten** – Offene Erinnerungsfragen mit dem alten Präfix werden anhand ihres Aktionscodes an die bisherige Berechtigungsprüfung weitergereicht. Die Gültigkeitsfristen bleiben unverändert. Fehlgeschlagene Klicks werden nicht automatisch nachgeholt.
+
+## [7.29.1] — 2026-12-14
+
+### Behoben / Sicherheit
+
+- **`memory_store`** gibt bei Duplikaten und Zusammenführungen keinen vorhandenen Kartentext mehr aus. Die Entscheidungsspur enthält keine Freitextbegründung des Merge-Modells mehr.
+- **Chat-Trennung** – Beide Speicherwege übernehmen den Sitzungsschlüssel aus dem Host. Bei Chat-Aufrufen bleiben Karten aus anderen Sitzungen und Altkarten ohne eindeutige Zuordnung von der Duplikat-, Merge- und Konfliktprüfung ausgeschlossen. Gleiche Inhalte können deshalb in mehreren Chats getrennt gespeichert werden.
+- **Zusammenführungen** – Vor dem Ersetzen der ursprünglichen Karte wird die Sitzungszuordnung erneut geprüft. Bestehende Karten werden beim Update nicht geändert.
+
 ## [7.29.0-hermes.0] — 2026-12-14
 
 - **Gateway** – Eine abgewiesene Nachricht öffnet keinen PLUR1BUS-Speicher. Laufende Schreibvorgänge blockieren beim Öffnen oder Beenden des Hintergrunddienstes die Nachrichtenverarbeitung nicht mehr.

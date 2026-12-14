@@ -681,7 +681,10 @@ describe("auto-capture uses embedBatch when available", () => {
       } };
     } } } };
     pluginModule.default.register(api, CLASSIFIED_HOST);
-    assert.ok(interactive.some(entry => entry.channel === "telegram" && entry.namespace === "plurr"));
+    const namespaces = interactive.filter(entry => entry.channel === "telegram").map(entry => entry.namespace);
+    assert.equal(new Set(namespaces).size, namespaces.length, "each Telegram namespace has a single owner");
+    assert.ok(namespaces.includes("plurr"));
+    assert.ok(namespaces.includes("plurq"));
     const ctx = { agentId, workspaceDir: basePath, sessionKey };
     const event = {
       success: true, turnId: "question-fixture-turn", sessionKey,

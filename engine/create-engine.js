@@ -141,7 +141,7 @@ import { setNeoVectorSpace } from "../lib/neo-vector-space.js";
 import { createNeoSidecar } from "../lib/reembedding/neo-sidecar.js";
 import { runSemanticDiscoveryBatches, selectSemanticDiscoveryWorkspaces } from "./runtime/semantic-discovery.js";
 import { callLlm, callMergeCheck } from "./runtime/llm-calls.js";
-import { resolveContextWeightingConfig } from "../lib/recall-context.js";
+import { chatContextFromSessionKey, resolveContextWeightingConfig } from "../lib/recall-context.js";
 import { normalizeAdaptiveWidthConfig } from "../lib/recall-adaptive-width.js";
 import { createSensitivityStore } from "../lib/sensitivity-queue.js";
 import { classifySensitivityByRules } from "../lib/sensitivity.js";
@@ -2558,6 +2558,7 @@ export function createEngine(host, config, testOptions = {}) {
       ownershipFields: Object.freeze({
         agentId: memoryCtx.agentId,
         storedBy: memoryCtx.agentId,
+        sessionKey: memoryCtx.sessionKey || "",
         workspaceId: workspaceIdentity,
         workspaceKey: workspaceIdentity,
         ownerUserId: scope === "user" ? memoryCtx.userPrincipal : "",
@@ -2566,8 +2567,27 @@ export function createEngine(host, config, testOptions = {}) {
   }
 
   function candidateVisibleForStore(candidate, accessCtx) {
-    if (!canUseForAutomation(candidate?.entry)) return false;
-    return checkAccess(accessCtx, candidate.entry).allowed;
+    const entry = candidate?.entry;
+    if (!canUseForAutomation(entry) || !checkAccess(accessCtx, entry).allowed) return false;
+
+    // A write must not reveal or replace a card from another session, even
+    // when recall weighting is off. Only headless imports can match unbound rows.
+    const key = accessCtx.sessionKey || "";
+    if ((entry.sessionKey || "") !== key) return false;
+    if (!key) {
+      return !accessCtx.channel && !accessCtx.userId && !accessCtx.chatId
+        && !accessCtx.userPrincipal && !accessCtx.conversationPrincipal
+        && (!accessCtx.chatKind || accessCtx.chatKind === "unknown");
+    }
+    const chat = chatContextFromSessionKey(key);
+    if (!chat.chatKey) return false;
+    if (chat.kind !== "direct") return accessCtx.chatKind !== "private";
+    const [channel, account, , ...peer] = chat.chatKey.split(":");
+    return Boolean(accessCtx.userPrincipal)
+      && !["group", "channel"].includes(accessCtx.chatKind)
+      && accessCtx.channel?.toLowerCase() === channel
+      && (!account || accessCtx.accountId?.toLowerCase() === account)
+      && accessCtx.userId?.toLowerCase() === peer.join(":");
   }
 
   function findSafeDuplicateForValidity(candidates, text, validityWindow) {
@@ -2882,6 +2902,7 @@ export function createEngine(host, config, testOptions = {}) {
   function isExpectedMergeReplacement(entry, replacementId, candidateId, expectedEntry, expectedCandidate) {
     if (!canUseForAutomation(entry) || entry.id !== replacementId || entry.text !== expectedEntry.text || entry.sourceMessageId) return false;
     if (entry.status && entry.status !== "active") return false;
+    if ((entry.sessionKey || "") !== (expectedEntry.sessionKey || "")) return false;
     const stableFields = [
       "agentId",
       "storedBy",
@@ -3100,6 +3121,8 @@ export function createEngine(host, config, testOptions = {}) {
       messageChannel: storeCtx.messageChannel,
       agentAccountId: storeCtx.agentAccountId,
       requesterSenderId: storeCtx.requesterSenderId,
+      chatId: storeCtx.chatId,
+      chatKind: storeCtx.chatKind,
       deliveryContext: storeCtx.deliveryContext,
     }, { workspaceAliases: memoryWorkspaceAliases });
     const storeAgentId = memoryCtx.agentId;
@@ -3196,7 +3219,7 @@ export function createEngine(host, config, testOptions = {}) {
         } else {
           if (storeCtx.workspaceDir) appendCurationLog(storeCtx.workspaceDir, storeAgentId, { event: "memory.rejected_duplicate", timestamp: new Date().toISOString(), agentId: storeAgentId, memoryId: safeDuplicate.entry.id, text: params.text.slice(0, 200), category, origin, reason: `duplicate_score:${safeDuplicate.score.toFixed(3)}`, relatedId: safeDuplicate.entry.id });
           addTraceStoreDecision(trace, { action: "safe_duplicate", memoryId: safeDuplicate.entry.id, reason: `duplicate_score:${safeDuplicate.score.toFixed(3)}` });
-          return { content: [{ type: "text", text: `Similar memory already exists: "${safeDuplicate.entry.text}"` }], details: { action: "duplicate", id: safeDuplicate.entry.id, decisionTrace: trace } };
+          return { content: [{ type: "text", text: "Similar memory already exists." }], details: { action: "duplicate", id: safeDuplicate.entry.id, decisionTrace: trace } };
         }
       }
 
@@ -3283,8 +3306,8 @@ export function createEngine(host, config, testOptions = {}) {
                 && shouldPromoteMemory(category, mergedImportance, importanceResult.factQuality, schicht15MinImportance)) {
               trackKnowledgePending(storeCtx.workspaceDir, { sourceAgent: storeAgentId, memoryId: mergedEntry.id, category, importance: mergedImportance });
             }
-            addTraceStoreDecision(trace, { action: "merge_allowed", memoryId: mergedEntry.id, reason: `merged_with:${authoritativeCandidate.id} (${mergeResult.reason || ""})` });
-            return { content: [{ type: "text", text: `Memory merged [${category}|${origin}]: "${mergeResult.mergedText}" (ID: ${mergedEntry.id})` }], details: { action: "merged", id: mergedEntry.id, decisionTrace: trace } };
+            addTraceStoreDecision(trace, { action: "merge_allowed", memoryId: mergedEntry.id, reason: `merged_with:${authoritativeCandidate.id}` });
+            return { content: [{ type: "text", text: `Memory merged [${category}|${origin}] (ID: ${mergedEntry.id})` }], details: { action: "merged", id: mergedEntry.id, decisionTrace: trace } };
           }
         }
       } else if (category === "decision" && storeCtx.workspaceDir) {
