@@ -163,7 +163,7 @@ describe("memory_store durable merge boundary (BUG-02 / BUG-09)", () => {
           message: {
             content: JSON.stringify({
               merge: true,
-              reason: "test",
+              reason: "private model explanation",
               mergedText: mergedText(existingText, incomingText),
             }),
           },
@@ -365,6 +365,8 @@ describe("memory_store durable merge boundary (BUG-02 / BUG-09)", () => {
     const result = await executeStore(incomingText);
 
     assert.equal(result.details?.action, "merged");
+    assert.ok(!JSON.stringify(result).includes(ORIGINAL_TEXT));
+    assert.ok(!JSON.stringify(result).includes("private model explanation"));
     const rows = await readRows();
     assert.ok(!rows.some((row) => row.id === ORIGINAL_ID), "original should be absent only after a durable merge");
     const replacement = rows.find((row) => row.id === result.details.id);
@@ -391,6 +393,17 @@ describe("memory_store durable merge boundary (BUG-02 / BUG-09)", () => {
     MemoryDB.prototype.getById = async function readReplacement(id) {
       const row = await originalGetById.call(this, id);
       return row && id !== ORIGINAL_ID ? { ...row, sourceMessageId: "msg-" + "a".repeat(64) } : row;
+    };
+    const result = await executeStore();
+    assert.match(result.content[0].text, /Memory store failed:.*verification/i);
+    assert.ok((await readRows()).some(row => row.id === ORIGINAL_ID));
+    assert.deepEqual(readDestructiveOps(), []);
+  });
+
+  it("keeps the original if the replacement changes sessions at readback", async () => {
+    MemoryDB.prototype.getById = async function readReplacement(id) {
+      const row = await originalGetById.call(this, id);
+      return row && id !== ORIGINAL_ID ? { ...row, sessionKey: "agent:other:telegram:default:direct:42" } : row;
     };
     const result = await executeStore();
     assert.match(result.content[0].text, /Memory store failed:.*verification/i);
