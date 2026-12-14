@@ -26,6 +26,15 @@ const toolReply = (text) => ({ content: [{ type: "text", text }] });
 // and additionally prove the persisted conversation for the nonce exchange.
 function binding(ctx, cfg) {
   const { userPrincipal, userId, agentId, workspaceDir, workspaceIdentity, sessionKey } = ctx;
+  // An app main session carries no DM address in the session key. It
+  // needs its own named sender, explicit owner mapping and private ACL.
+  // Only the device-bound inbound adapter can issue the answer ticket.
+  if (ctx.channel === "webchat" && sessionKey === "agent:" + agentId + ":main" && userPrincipal
+      && workspaceDir && workspaceIdentity && ctx.chatKind === "private" && ctx.chatId === userId
+      && cfg.recall?.contextWeighting?.owners?.[agentId]?.includes("webchat:" + userId)
+      && isAuthorized(ctx, cfg, { destructive: true, chatKind: "private" }).authorized) {
+    return digest([userPrincipal, agentId, workspaceDir, workspaceIdentity, sessionKey, userId]);
+  }
   const chat = chatContextFromSessionKey(sessionKey);
   if (chat.kind !== "direct" || ctx.chatKind === "group" || !userPrincipal || !workspaceDir || !workspaceIdentity
       || !sessionKey.startsWith(`agent:${agentId}:`)) return "";

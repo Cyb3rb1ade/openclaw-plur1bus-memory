@@ -40,6 +40,7 @@ import { createConfirmation, isAuthorized } from "../../lib/security.js";
 import { normalizeCommandInput } from "../../lib/semantic-input.js";
 import { resolveEffectiveConfig } from "../../lib/setup/config-contract.js";
 import { REVIEW_NAMESPACE } from "../../engine/commands/review-buttons.js";
+import { createReviewQuestions } from "./review-questions.js";
 import { boundTelegramAccountId, deriveDeliveryFromChannelConfig } from "../../lib/setup/feature-cron-plan.js";
 import { createCompactionRunner, isPartitionId } from "../../lib/setup/control-ui-compaction.js";
 import { registerControlUiRuntime } from "../../lib/setup/control-ui-plugin-runtime.js";
@@ -1894,6 +1895,12 @@ export function registerChatCommands(ctx) {
         host.logger.warn(`memory-lancedb-namespaced: could not listen on ${hookName}: ${error?.message || error}`);
       }
     }
+  }
+
+  if (reviewButtons && reviewTransport && (cfg.review?.mergePush !== false || cfg.review?.modelButtons !== false)) {
+    Object.assign(reviewTransport, createReviewQuestions({
+      api, host, cfg, reviewButtons, memoryWorkspaceAliases, resolveRegisteredMemoryContext,
+    }));
   }
 
   // Bind the owner again on each tap. An inbound allowlist is never a

@@ -78,6 +78,10 @@ export function registerTurnRouteHooks(ctx) {
   // Handler-Zeile, `pending=0`; statisch war im Host kein Gate zu finden.
   let replyDispatchInvocations = 0;
   const replyDispatchRegistration = api.on("reply_dispatch", async (event, hookCtx) => {
+    if (ctx.reviewTransport?.dispatch) {
+      const decision = await ctx.reviewTransport.dispatch(event, hookCtx);
+      if (decision?.handled) return decision;
+    }
     observeGroupAddress?.(event);
     replyDispatchInvocations += 1;
     host.logger.info(`memory-turn-routes: reply_dispatch handler invoked #${replyDispatchInvocations} dispatchKind=${String(hookCtx?.dispatchKind || "")} hasCtx=${Boolean(event?.ctx)} sessionKey=${describeSessionKey(event?.sessionKey || event?.ctx?.SessionKey || "")}`);
@@ -98,6 +102,7 @@ export function registerTurnRouteHooks(ctx) {
   host.logger.info(`memory-turn-routes: reply_dispatch hook registered result=${replyDispatchRegistration === undefined ? "undefined" : typeof replyDispatchRegistration} autoRecall=${autoRecall}`);
 
   api.on("agent_end", async (event, hookCtx) => {
+    ctx.reviewTransport?.finish?.(hookCtx?.runId ?? event?.runId);
     if (!turnRouteState.initPromise) return;
     const turnRoutes = await turnRouteState.initPromise;
     const runId = hookCtx?.runId ?? event?.runId;

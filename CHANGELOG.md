@@ -12,6 +12,7 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 ### Hinzugefügt
 
 - **Freigaben in Telegram** – Merge-Vorschläge und Modellwünsche für `memory_forget` und `knowledge_update` kommen als Karten in den Privatchat des Besitzers. Ab sechs Merge-Vorschlägen gibt es eine Sammelkarte. Erst die letzte Vorschauseite erlaubt eine einzelne Übernahme. Beide Schalter sind standardmäßig an, die Tippbefehle bleiben verfügbar.
+- **Weitere Messenger und OpenClaw-App** – Im autorisierten Privatchat des Workspaces gibt es Ja/Nein-Knöpfe oder eine Antwort mit Kartenreferenz.
 - **Verfall** – Offene Vorschläge überstehen Neustarts und verfallen nach 24 Stunden ohne Ausführung. Das gilt auch bei abgeschaltetem oder fehlgeschlagenem Versand.
 
 ## [7.28.0] — 2026-12-13
