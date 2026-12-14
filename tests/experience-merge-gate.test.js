@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { registerMemoryTools } from "../adapter/openclaw/register-tools.js";
+import { MemoryDB } from "../engine/store/memory-db.js";
 import { createEngine } from "../engine/create-engine.js";
 import { internalsOf } from "../engine/internals.js";
 import { createMemoryTools } from "../engine/tools/memory-tools.js";
@@ -26,7 +27,7 @@ const owner = {
 };
 const TEXT = "We decided to publish the deployment guide every Thursday.";
 
-function fixture(t, experience) {
+function fixture(t, experience, caller = owner) {
   const stateDir = makeTempDir("xp-merge-state-");
   const workspaceDir = makeTempDir("xp-merge-ws-");
   const llmCalls = [];
@@ -55,7 +56,7 @@ function fixture(t, experience) {
   const engine = createEngine(host, pluginConfig, { internals: { embeddings: hashEmbedder() } });
   t.after(() => engine.close());
   const internals = internalsOf(engine);
-  const existing = { id: "11111111-1111-4111-8111-111111111111", agentId, text: TEXT, scope: "agent-private", status: "active" };
+  const existing = { id: "11111111-1111-4111-8111-111111111111", agentId, sessionKey: owner.sessionKey, text: TEXT, scope: "agent-private", status: "active" };
   const rows = new Map([[existing.id, existing]]);
   const db = {
     init: async () => true,
@@ -73,13 +74,15 @@ function fixture(t, experience) {
     toolFactory: createMemoryTools(internals.toolContext),
     api: { on() {}, registerTool: (registered) => { factory = registered; } },
   });
-  const tool = () => factory({ ...owner, workspaceDir }).find((item) => item.name === "memory_store");
+  const tool = () => factory({ ...caller, workspaceDir }).find((item) => item.name === "memory_store");
   return {
     llmCalls,
+    db,
+    existing,
     rows,
     store: (path, params) => (path === "memory_store"
       ? tool().execute("store", params)
-      : internals.storeMemoryFromToolParams({ ...owner, workspaceDir }, params)),
+      : internals.storeMemoryFromToolParams({ ...caller, workspaceDir }, params)),
   };
 }
 
@@ -120,5 +123,73 @@ for (const path of ["memory_store", "storeMemoryFromToolParams"]) {
     const f = fixture(t, { level: "alive", agents: { [agentId]: "aware" } });
     await f.store(path, params);
     assert.equal(f.llmCalls.length, 0);
+  });
+}
+
+test("the merge projection preserves the chat binding", async () => {
+  const db = {
+    init: async () => true,
+    _hasAnyRows: async () => true,
+    vectorSearchActive: async () => [{ text: TEXT, sessionKey: owner.sessionKey, _distance: 0.1 }],
+  };
+  const hit = await MemoryDB.prototype.findMergeCandidate.call(db, [], 0, 1);
+  assert.equal(hit.entry.sessionKey, owner.sessionKey);
+});
+
+for (const path of ["memory_store", "storeMemoryFromToolParams"]) {
+  test(`${path}: a duplicate confirms the action without quoting the stored card`, async (t) => {
+    const f = fixture(t);
+    f.existing.text = TEXT.toUpperCase();
+    f.db.findSimilar = async () => [{ entry: f.existing, score: 1 }];
+    const result = await f.store(path, params);
+    assert.equal(result.details.action, "duplicate");
+    assert.equal(result.details.id, f.existing.id);
+    assert.ok(!JSON.stringify(result).includes(f.existing.text));
+    assert.equal(f.rows.size, 1);
+  });
+
+  for (const [label, sessionKey] of [
+    ["another direct chat", "agent:curator:telegram:default:direct:77"],
+    ["another bot", "agent:curator:telegram:other:direct:42"],
+    ["a group", "agent:curator:telegram:default:group:42"],
+    ["an unbound legacy card", ""],
+  ]) {
+    test(`${path}: ignores duplicates and merge candidates from ${label}`, async (t) => {
+      const f = fixture(t);
+      Object.assign(f.existing, { sessionKey, sensitivity: "confidential" });
+      f.db.findSimilar = async () => [{ entry: f.existing, score: 1 }];
+      const result = await f.store(path, { ...params, sessionKey });
+      assert.equal(result.details.action, "stored");
+      assert.ok(!JSON.stringify(result).includes(f.existing.id));
+      assert.equal(f.llmCalls.length, 0);
+      assert.equal(f.rows.size, 2);
+      assert.equal(f.rows.get(result.details.id).sessionKey, owner.sessionKey);
+    });
+  }
+
+  test(`${path}: a shared direct key does not authorize another sender`, async (t) => {
+    const f = fixture(t, null, { ...owner, requesterSenderId: "77" });
+    f.db.findSimilar = async () => [{ entry: f.existing, score: 1 }];
+    const result = await f.store(path, params);
+    assert.equal(result.details.action, "stored");
+    assert.equal(f.llmCalls.length, 0);
+    assert.ok(!JSON.stringify(result).includes(f.existing.id));
+  });
+
+  test(`${path}: a messenger without a session cannot match an unbound card`, async (t) => {
+    const f = fixture(t, null, { ...owner, sessionKey: "" });
+    f.existing.sessionKey = "";
+    f.db.findSimilar = async () => [{ entry: f.existing, score: 1 }];
+    const result = await f.store(path, params);
+    assert.equal(result.details.action, "stored");
+    assert.equal(f.llmCalls.length, 0);
+  });
+
+  test(`${path}: a group never passes a private candidate to the merge model or trace`, async (t) => {
+    const f = fixture(t, null, { ...owner, sessionKey: "agent:curator:telegram:default:group:123" });
+    const result = await f.store(path, params);
+    assert.equal(f.llmCalls.length, 0);
+    assert.equal(result.details.action, "stored");
+    assert.ok(!JSON.stringify(result).includes(f.existing.id));
   });
 }
