@@ -51,7 +51,7 @@ test("callback round trip retains a UUID and fits Telegram for every agent ID le
     for (const [index, action] of ["hour", "tomorrow", "no"].entries()) {
       const data = buttons[index].callback_data;
       assert.ok(Buffer.byteLength(data) <= 64);
-      assert.ok(data.startsWith("plurr:"));
+      assert.ok(data.startsWith("plurq:"));
       assert.deepEqual(parseReminderButtonPayload(data.slice(6), [agentId]), { action, agentId, id });
     }
   }
@@ -114,7 +114,7 @@ async function telegramFixture(t, settings = {}) {
   const warnings = [];
   const config = { bindings: [{ agentId: "main", match: { channel: "telegram", accountId: "fixture-bot" } }] };
   let now = start;
-  let handler;
+  let handler, legacyHandler;
   let failure = false;
   let reads = 0;
   let workspacesAllowed = true;
@@ -153,7 +153,7 @@ async function telegramFixture(t, settings = {}) {
       config,
       registerInteractiveHandler: registration => {
         assert.equal(registration.channel, "telegram");
-        assert.equal(registration.namespace, "plurr");
+        assert.equal(registration.namespace, "plurq");
         handler = registration.handler;
       },
       runtime: { channel: { outbound: { loadAdapter: async channel => {
@@ -175,7 +175,7 @@ async function telegramFixture(t, settings = {}) {
     },
     clock: () => now,
   };
-  const ask = registerReminderQuestions(ctx);
+  const ask = registerReminderQuestions({ ...ctx, onLegacyHandler(fn) { legacyHandler = fn; } });
   function seed(fields = {}) {
     const id = randomUUID();
     return {
@@ -190,12 +190,12 @@ async function telegramFixture(t, settings = {}) {
     await send?.();
     return row;
   }
-  async function tap(row, action, changes = {}) {
+  async function tap(row, action, changes = {}, dispatch = handler) {
     const code = { yes: "y", no: "n", hour: "h", tomorrow: "t" }[action];
     const payload = buildReminderQuestionPayload(row, { lang: "de", timeZone: ctx.cfg.timezone });
-    const data = payload.channelData.telegram.buttons[0].find(button => button.callback_data.startsWith(`plurr:${code}:`)).callback_data;
+    const data = payload.channelData.telegram.buttons[0].find(button => button.callback_data.startsWith(`plurq:${code}:`)).callback_data;
     const edits = [];
-    const result = await handler({
+    const result = await dispatch({
       isGroup: false, senderId: "42", accountId: "fixture-bot", conversationId: "42",
       auth: { isAuthorizedSender: true },
       callback: { payload: data.slice(6), chatId: "42" },
@@ -206,6 +206,7 @@ async function telegramFixture(t, settings = {}) {
   }
   return {
     seed, capture, tap, sent, rows, updates, notified, warnings,
+    tapLegacy: (row, action, changes) => tap(row, action, changes, legacyHandler),
     reads: () => reads,
     clockTo: at => { now = at; },
     rejectSends: () => { failure = true; },
@@ -241,6 +242,19 @@ test("question authorization matches sender, private conversation, bound bot, wo
   assert.deepEqual((await f.tap(own, "yes")).edits, []);
   await f.capture(f.seed());
   assert.equal(f.sent.length, 1);
+});
+
+test("pre-upgrade reminder buttons keep the same authorization and single-use check", async t => {
+  const f = await telegramFixture(t);
+  const row = await f.capture(f.seed());
+  assert.deepEqual((await f.tapLegacy(row, "yes", { senderId: "43" })).edits, []);
+  assert.equal(f.reads(), 0);
+  assert.equal((await f.tapLegacy(row, "yes")).result.handled, true);
+  assert.equal(row.reminderStatus, "scheduled");
+  await f.tap(row, "no");
+  assert.equal(row.reminderStatus, "scheduled");
+  assert.equal(f.updates.length, 1);
+  assert.equal(f.notified.length, 1);
 });
 
 test("one conditional click schedules, edits and records exactly one genuine answer", async t => {

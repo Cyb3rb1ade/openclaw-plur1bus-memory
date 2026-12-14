@@ -125,6 +125,7 @@ export function registerChatCommands(ctx) {
     criticalButtonState,
     reviewTransport,
     reviewButtons,
+    legacyReminderHandler,
     cronDirectDispatchReady,
     dashboardSkillAction,
     dimensions,
@@ -1897,7 +1898,8 @@ export function registerChatCommands(ctx) {
     }
   }
 
-  if (reviewButtons && reviewTransport && (cfg.review?.mergePush !== false || cfg.review?.modelButtons !== false)) {
+  const reviewsEnabled = reviewButtons && reviewTransport && (cfg.review?.mergePush !== false || cfg.review?.modelButtons !== false);
+  if (reviewsEnabled) {
     Object.assign(reviewTransport, createReviewQuestions({
       api, host, cfg, reviewButtons, memoryWorkspaceAliases, resolveRegisteredMemoryContext,
     }));
@@ -1906,8 +1908,7 @@ export function registerChatCommands(ctx) {
   // Bind the owner again on each tap. An inbound allowlist is never a
   // delivery address. Reject group/topic syntax even if it normalizes to
   // what looks like a positive numeric peer.
-  if (reviewButtons && reviewTransport && typeof api.registerInteractiveHandler === "function"
-      && (cfg.review?.mergePush !== false || cfg.review?.modelButtons !== false)) {
+  if ((reviewsEnabled || legacyReminderHandler) && typeof api.registerInteractiveHandler === "function") {
     const resolveOwner = async (agentId, originalSession) => {
       const delivery = deriveDeliveryFromChannelConfig(agentId, api.config, { directOnly: true });
       if (!delivery) return null;
@@ -1938,7 +1939,11 @@ export function registerChatCommands(ctx) {
         channel: "telegram", namespace: REVIEW_NAMESPACE,
         async handler(event) {
           const payload = event?.callback?.payload;
-          if (typeof payload !== "string" || !/^[pr]:[a-f0-9]{48}$/.test(payload)) return { handled: false };
+          // Through 7.29.1 Telegram reminders also used plurr. Forward only
+          // their action codes to the original parser and authorization checks.
+          if (typeof payload !== "string") return { handled: false };
+          if (legacyReminderHandler && /^[ynht]:/.test(payload)) return legacyReminderHandler(event);
+          if (!reviewsEnabled || !/^[pr]:[a-f0-9]{48}$/.test(payload)) return { handled: false };
           const senderId = String(event.senderId ?? "");
           const chatId = String(event.conversationId ?? event.callback.chatId ?? "");
           const handled = { handled: true };
@@ -1958,7 +1963,7 @@ export function registerChatCommands(ctx) {
           return handled;
         },
       });
-      reviewTransport.owner = resolveOwner;
+      if (reviewsEnabled) reviewTransport.owner = resolveOwner;
     } catch {
       host.logger.warn("plur1bus review: interactive handler unavailable");
     }
