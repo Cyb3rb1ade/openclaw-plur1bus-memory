@@ -7,6 +7,8 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.29.0] — 2026-12-14
+
 ### Hinzugefügt
 
 - **Freigaben in Telegram** – Merge-Vorschläge und Modellwünsche für `memory_forget` und `knowledge_update` kommen als Karten in den Privatchat des Besitzers. Ab sechs Merge-Vorschlägen gibt es eine Sammelkarte. Erst die letzte Vorschauseite erlaubt eine einzelne Übernahme. Beide Schalter sind standardmäßig an, die Tippbefehle bleiben verfügbar.
