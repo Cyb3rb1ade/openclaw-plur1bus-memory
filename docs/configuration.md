@@ -32,7 +32,10 @@ von `criticalPush.enabled`. Nur eine ausdrückliche Änderung durch den Betreibe
 
 Das Telegram-Konto des Agenten braucht eine eindeutige Bindung mit direkter
 `peer.id` oder einem konkreten `defaultTo` für den Privatchat. Nur positive
-numerische Nutzer-IDs kommen infrage. Gruppen, Topics, Namen und `allowFrom`
+numerische Nutzer-IDs kommen infrage. Andere Kanäle und eine zusätzliche
+Telegram-Bindung mit `accountId: "*"` ohne Peer zählen bei der Zielwahl
+nicht mit. Widersprechen sich konkrete Telegram-Bindungen, entfällt der
+Versand. Gruppen, Topics, Namen und `allowFrom`
 sind keine Versandziele. Für Modellvorschläge muss es der ursprüngliche
 autorisierte Chat sein. Fehlt das Ziel oder scheitert die Zustellung, bleiben
 die Befehle unten verfügbar. Nach erfolgreichem Versand erhält das Modell

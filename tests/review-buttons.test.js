@@ -112,6 +112,26 @@ test("only concrete positive Telegram peers qualify, never an allowlist or group
   for (const id of ["review.mergePush", "review.modelButtons"]) assert.equal(dashboardSetting(id).defaultValue, true);
 });
 
+test("review DMs use the explicit Telegram bot alongside unrelated channels and a wildcard", () => {
+  const match = { channel: "telegram", accountId: "default" };
+  const bindings = [
+    { agentId, match: { channel: "discord", accountId: "default" } },
+    { agentId, match: { channel: "telegram", accountId: "*" } },
+  ];
+  const accounts = { default: { defaultTo: "42" }, other: { defaultTo: "43" } };
+  const config = { channels: { telegram: { accounts } }, bindings };
+  const target = () => deriveDeliveryFromChannelConfig(agentId, config, { directOnly: true });
+  assert.equal(target(), null);
+  bindings.push({ agentId, match });
+  assert.deepEqual(target(), { channel: "telegram", accountId: "default", to: "42" });
+  assert.equal(deriveDeliveryFromChannelConfig(agentId, config), null);
+  bindings.push({ agentId, match: { channel: "telegram", accountId: "other" } });
+  assert.equal(target(), null);
+  bindings.pop();
+  bindings.push({ agentId, match: { ...match, peer: { kind: "direct", id: "43" } } });
+  assert.equal(target(), null);
+});
+
 test("model cards survive restarts, expose no command, and require the bound peer and the final page", async () => {
   const f = fixture({ long: true });
   const reply = await f.propose();
