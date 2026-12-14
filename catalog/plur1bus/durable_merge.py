@@ -13,8 +13,32 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .critical import can_use_for_automation
+from .critical import can_use_for_automation, critical_recall_clause
+from .namespaces import scope_where_clause
+from .store_session import same_store_session, store_session_clause
 from .valid_time import has_disjoint_validity_windows, normalize_validity_window
+
+
+def candidate_clause(runtime: Any, table: Any, incoming: dict[str, Any]) -> str | None:
+    """Filter sessions before the ANN limit in both the automatic and explicit paths."""
+    fields = runtime._schema_names(table)
+    if fields and "sessionId" not in fields:
+        return None
+    session = store_session_clause(runtime, incoming)
+    if not session:
+        return None
+    scope = scope_where_clause(runtime.scope_binding, include_legacy_private=False)
+    where = f"{scope} AND status = 'active' AND ({session})"
+    decision = critical_recall_clause(fields)
+    return f"{where} AND {decision}" if decision else where
+
+
+def proposal_matches_session(runtime: Any, proposal: dict[str, Any]) -> bool:
+    """Old approvals may bind two different chats despite a valid journal revision."""
+    incoming = proposal.get("incomingSnapshot")
+    candidate = proposal.get("candidateSnapshot")
+    return (isinstance(incoming, dict) and isinstance(candidate, dict)
+            and same_store_session(runtime, incoming, candidate))
 
 
 def stable_replacement_id(agent_id: str, candidate_id: str, incoming_text: str) -> str:

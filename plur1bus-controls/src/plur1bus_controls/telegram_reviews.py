@@ -7,8 +7,9 @@ import hashlib
 import logging
 import re
 import weakref
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 from plur1bus_hermes import owner_review
 from .request_context import RequestIdentity
@@ -62,7 +63,14 @@ def _markup(card):
     from telegram import InlineKeyboardButton, InlineKeyboardMarkup
     if not card.get("buttons"):
         return None
-    return InlineKeyboardMarkup([[InlineKeyboardButton(**button) for button in row] for row in card["buttons"]])
+    styled = hasattr(InlineKeyboardButton, "style")
+
+    def make_button(button):
+        if styled:
+            return InlineKeyboardButton(**button)
+        return InlineKeyboardButton(text=button["text"], callback_data=button["callback_data"])
+
+    return InlineKeyboardMarkup([[make_button(button) for button in row] for row in card["buttons"]])
 
 
 def _review(runtime, who, action, value):
@@ -75,12 +83,42 @@ def _review(runtime, who, action, value):
     return owner_review.delivery_cards(runtime, who, review_id=value, verified_owner=verified)
 
 
+@dataclass(eq=False)
+class _ReviewHandler:
+    """One first-match PTB handler per application, with a replaceable profile binding."""
+
+    controls: TelegramReviews
+    app: Any
+    adapter: Any
+    route: tuple[str, Path, Any]
+
+    async def dispatch(self, update, context):
+        query = getattr(update, "callback_query", None)
+        adapter, route = self.adapter, self.route
+        if (query is None or getattr(context, "bot", None) is not route[2]
+                or getattr(adapter, "_app", self.app) is not self.app
+                or self.controls._review_bots.get(adapter) is not route):
+            return
+        try:
+            await self.controls._review_tap(adapter, route, query)
+        except Exception as exc:
+            _LOG.warning("Private Telegram review unavailable (%s)", type(exc).__name__)
+
+    def attached(self):
+        # When Hermes has removed the old handler during a reload, wire a fresh one.
+        table = getattr(self.app, "handlers", None)
+        return not isinstance(table, dict) or any(
+            getattr(getattr(h, "callback", None), "__self__", None) is self for h in table.get(0, ())
+        )
+
+
 class TelegramReviews:
     """Scoped handler factory and bounded, asynchronous delivery for the Controls plugin."""
 
     def _register_reviews(self, ctx):
         from plur1bus_hermes.review_routes import ReviewRoutes
         self._review_bots = weakref.WeakKeyDictionary()
+        self._review_handlers = weakref.WeakValueDictionary()
         self._review_routes = ReviewRoutes(self._wake_model_review, controls=self)
         hook = getattr(ctx, "register_hook", None)
         if callable(hook):
@@ -96,6 +134,8 @@ class TelegramReviews:
     def _wire_telegram(self, app, adapter):
         # Hermes registers its own catch-all afterwards. Claim only our nonce namespace.
         from telegram.ext import CallbackQueryHandler
+        if self._review_routes.closed or getattr(adapter, "_app", app) is not app:
+            return
         launch = self._hermes_home()
         if not self.config.get("hermesHome"):
             try:
@@ -105,22 +145,24 @@ class TelegramReviews:
             else:
                 launch = Path(get_routing_process_hermes_home())
         profile, home = _binding(adapter, launch)
-        bot = app.bot
-
-        async def handle(update, context):
-            query = getattr(update, "callback_query", None)
-            if query is None or getattr(context, "bot", None) is not bot:
-                return
-            try:
-                await self._review_tap(adapter, profile, home, bot, query)
-            except Exception as exc:
-                _LOG.warning("Private Telegram review unavailable (%s)", type(exc).__name__)
-
-        app.add_handler(CallbackQueryHandler(handle, pattern=_PATTERN))
-        self._review_bots[adapter] = (profile, home, bot)
+        route = (profile, home, app.bot)
+        handler = self._review_handlers.get(id(app))
+        if handler is not None and handler.attached():
+            if self._review_bots.get(handler.adapter) is handler.route:
+                if (handler.adapter is adapter and handler.route[:2] == (profile, home)
+                        and handler.route[2] is app.bot):
+                    return
+                self._review_bots.pop(handler.adapter)
+            handler.adapter, handler.route = adapter, route
+        else:
+            handler = _ReviewHandler(self, app, adapter, route)
+            app.add_handler(CallbackQueryHandler(handler.dispatch, pattern=_PATTERN))
+            self._review_handlers[id(app)] = handler
+        self._review_bots[adapter] = route
 
     def _bound_bot(self, adapter, who):
-        if (who is None or who.platform != "telegram" or who.thread_id or who.user_id != who.chat_id
+        if (self._review_routes.closed or who is None or who.platform != "telegram" or who.thread_id
+                or who.user_id != who.chat_id
                 or who.chat_type.lower() not in {"dm", "direct", "private"}
                 or not re.fullmatch("[1-9][0-9]{0,19}", who.user_id)):
             return None
@@ -132,6 +174,11 @@ class TelegramReviews:
                 or who.account != str(bot.id) or (getattr(adapter, "_hermes_profile_name", None) or name) != name):
             return None
         return bot
+
+    def _current_binding(self, adapter, route, who):
+        """A reconnect or profile switch invalidates I/O awaiting the prior binding."""
+        return (route is not None and self._review_bots.get(adapter) is route
+                and self._bound_bot(adapter, who) is route[2])
 
     def _observe_review(self, event, gateway, who):
         self._review_proof.set(None)
@@ -190,18 +237,23 @@ class TelegramReviews:
             return
         adapter = gateway._adapter_for_source(source)
         bot = self._bound_bot(adapter, identity)
+        route = self._review_bots.get(adapter)
         if bot is None or not await self._delivery_io(_authorized, adapter, identity):
             return
-        home = self._review_bots[adapter][1]
+        if gateway._adapter_for_source(source) is not adapter or not self._current_binding(adapter, route, identity):
+            return
+        home = route[1]
         runtime = await self._delivery_io(self._review_runtime, identity, home, dispose=self._shutdown_runtime)
         if runtime is None:
             return
         try:
             who = self._review_scope(runtime, identity)
+            if not self._current_binding(adapter, route, who):
+                return
             cards = await self._delivery_step(runtime, _review, runtime, who, "send", review_id)
             for n, card in enumerate(cards):
                 try:
-                    if (gateway._adapter_for_source(source) is not adapter or self._bound_bot(adapter, who) is not bot):
+                    if gateway._adapter_for_source(source) is not adapter or not self._current_binding(adapter, route, who):
                         raise ValueError("Telegram route changed")
                     await bot.send_message(chat_id=who.chat_id, text=card["text"], reply_markup=_markup(card),
                                            parse_mode=None, disable_web_page_preview=True, protect_content=True)
@@ -219,7 +271,8 @@ class TelegramReviews:
     def _review_scope(runtime, identity):
         return replace(identity, scope_type=identity.scope_type or runtime.scope_binding.scope_type)
 
-    async def _review_tap(self, adapter, profile, home, bot, query):
+    async def _review_tap(self, adapter, route, query):
+        profile, home, bot = route
         msg = getattr(query, "message", None)
         chat, actor = getattr(msg, "chat", None), getattr(query, "from_user", None)
         sender = getattr(msg, "from_user", None)
@@ -233,15 +286,19 @@ class TelegramReviews:
         if self._bound_bot(adapter, identity) is not bot or not await self._delivery_io(_authorized, adapter, identity):
             return
         await query.answer()
+        if not self._current_binding(adapter, route, identity):
+            return
         runtime = await self._delivery_io(self._review_runtime, identity, home, dispose=self._shutdown_runtime)
         if runtime is None:
             return
         try:
             who = self._review_scope(runtime, identity)
-            if self._bound_bot(adapter, who) is not bot:
+            if not self._current_binding(adapter, route, who):
                 return
             card = await self._delivery_step(runtime, _review, runtime, who, "tap", query.data)
             try:
+                if not self._current_binding(adapter, route, who):
+                    raise ValueError("Telegram route changed")
                 await query.edit_message_text(text=card["text"], reply_markup=_markup(card),
                                               parse_mode=None, disable_web_page_preview=True)
             except (Exception, asyncio.CancelledError):

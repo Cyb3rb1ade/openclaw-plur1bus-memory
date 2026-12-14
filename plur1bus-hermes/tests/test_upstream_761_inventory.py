@@ -14,10 +14,10 @@ HERMES_BASE = "34dfd2102a079ec818818aca39dba81134b69d2a"
 HERMES_REVIEWED_BLOBS = {
     # 7.29.0. Review routes and ownership checks are covered by the native scenarios.
     "plur1bus-controls/src/plur1bus_controls/commands.py": "44112a4b141739448d5ab0f6e1dfcd5397dcf9d6",
-    "plur1bus-hermes/src/plur1bus_hermes/automatic_merge.py": "9a4b262c9d262bafe803ddcedc5dcf2967e88af5",
+    "plur1bus-hermes/src/plur1bus_hermes/automatic_merge.py": "a10f01f49a76d7e4ed94b22feda622a86007ea46",
     "plur1bus-hermes/src/plur1bus_hermes/cognitive_prompt.py": "090412dd064830113bf6ab3bbea90d5807dff232",
     "plur1bus-hermes/src/plur1bus_hermes/dreaming.py": "4457e9fb3f368e9f0b7a43456c36247ef6146a6e",
-    "plur1bus-hermes/src/plur1bus_hermes/durable_merge.py": "19264b33c2addabdcd4345d766fec20b31bbb8fa",
+    "plur1bus-hermes/src/plur1bus_hermes/durable_merge.py": "60188b6081b031ffb33fe543f9491acb28e0c2b1",
     "plur1bus-hermes/src/plur1bus_hermes/contradiction_disclosure.py": "3e4bb317e31d02d9738c73ae5d06897f008bef43",
     "plur1bus-hermes/src/plur1bus_hermes/legacy_assets.py": "ef63e79d48eea06875e2fd44b7b8f2c658c4e228",
     "plur1bus-hermes/src/plur1bus_hermes/knowledge.py": "32cdce1346cd0739eced3f107b4e0d98d1203e50",

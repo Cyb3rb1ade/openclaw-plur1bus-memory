@@ -9,9 +9,11 @@ import math
 import uuid
 from typing import Any
 
-from .durable_merge import build_proposal, persist_proposal, proposal_revision
+from .durable_merge import (
+    build_proposal, candidate_clause, persist_proposal, proposal_matches_session, proposal_revision,
+)
 from .critical import can_use_for_automation
-from .namespaces import scope_where_clause
+from .store_session import same_store_session
 from .valid_time import has_disjoint_validity_windows, normalize_timestamp
 from .validation import resolve_inside
 
@@ -48,6 +50,11 @@ def try_store_merge(runtime: Any, incoming: dict[str, Any], vector: list[float])
             or proposal.get("scopeKey") != runtime.scope_key or proposal.get("agentId") != runtime.agent_id
             or proposal.get("proposalId") != proposal_id or proposal.get("revision") != proposal_revision(proposal)):
             raise ValueError("automatic merge proposal identity differs")
+        # A legacy proposal ID alone is not authority to reuse another chat's
+        # receipt, even for a byte-identical message and the same agent.
+        if (not proposal_matches_session(runtime, proposal)
+                or not same_store_session(runtime, incoming, proposal["candidateSnapshot"])):
+            return None
     else:
         backend = runtime._internal_llm
         if not backend.available():
@@ -55,16 +62,18 @@ def try_store_merge(runtime: Any, incoming: dict[str, Any], vector: list[float])
         table, _ = runtime._table(create=False)
         if table is None:
             return None
-        rows = table.search(vector).where(
-            f"{scope_where_clause(runtime.scope_binding, include_legacy_private=False)} AND status = 'active'"
-        ).limit(5).to_list()
+        where = candidate_clause(runtime, table, incoming)
+        if not where:
+            return None
+        rows = table.search(vector).where(where).limit(5).to_list()
         threshold = max(0.9, min(1.0, float(config.get("similarityThreshold", 0.95))))
         candidate = None
         conflicts = runtime._domain._conflicted_ids(runtime._domain._scope_selector(
             acl_bindings=runtime.scope_binding.as_dict()))
         for row in rows:
-            if (not can_use_for_automation(row) or row.get("id") in conflicts
-                or not runtime._card_matches_scope(row) or row.get("status") != "active"
+            if (not same_store_session(runtime, incoming, row)
+                or not can_use_for_automation(row) or row.get("id") in conflicts
+                or row.get("status") != "active"
                 or row.get("sourceRole") not in {"user", "merge"}
                 or normalize_timestamp(row.get("expiresAt"))
                 or has_disjoint_validity_windows(row, incoming)):

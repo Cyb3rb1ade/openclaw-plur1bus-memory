@@ -625,6 +625,29 @@ class Plur1busControlsPlugin(TelegramReviews):
             self._record_critical_delivery(domain, runtime, criticals, source, result_id)
         domain.mark_proactive_sent([str(item["id"]) for item in proactive])
 
+    @staticmethod
+    def _merge_session(identity: RequestIdentity | None) -> str:
+        """Only a bound Hermes turn can supply a routed proposal's session."""
+        try:
+            from gateway.session_context import bound_session_env as read
+        except ImportError:
+            return ""
+        if identity is None:
+            # No messenger context can be inherited by a standalone command.
+            if any(read("HERMES_SESSION_" + field) for field in ("CHAT_ID", "USER_ID", "ACTOR_ID")):
+                return ""
+        else:
+            actor = read("HERMES_SESSION_ACTOR_ID")
+            if (not identity.user_id or not identity.chat_id
+                    or read("HERMES_SESSION_USER_ID") != identity.user_id
+                    or (actor and actor != identity.user_id)
+                    or read("HERMES_SESSION_CHAT_ID") != identity.chat_id
+                    or read("HERMES_SESSION_THREAD_ID") != identity.thread_id
+                    or read("HERMES_SESSION_PLATFORM") != identity.platform
+                    or (identity.profile and read("HERMES_SESSION_PROFILE") != identity.profile)):
+                return ""
+        return read("HERMES_SESSION_ID") or ""
+
     def handle_command(self, raw_args: str = "") -> str:
         """Handle canonical PLUR1BUS operations through the Python domain runtime."""
         try:
@@ -1083,6 +1106,7 @@ class Plur1busControlsPlugin(TelegramReviews):
                     )
                 return "Usage: /plur1bus persona [--agent ID] seed|evolve"
             if command == "merge":
+                runtime._store_session_id = self._merge_session(identity)
                 if not arguments or arguments[0] == "list":
                     if len(arguments) > 1:
                         return "Usage: /plur1bus merge [--agent ID] list|propose TEXT|repair PROPOSAL_ID REVISION|apply PROPOSAL_ID REVISION"
@@ -1095,8 +1119,10 @@ class Plur1busControlsPlugin(TelegramReviews):
                     ]
                     return json.dumps({"proposals": proposals}, ensure_ascii=False, indent=2)
                 if arguments[0] == "propose" and len(arguments) > 1:
+                    if identity is not None and not runtime._store_session_id:
+                        return json.dumps({"proposed": False, "reason": "no-bound-chat-session"})
                     proposal = runtime.create_merge_proposal(
-                        " ".join(arguments[1:]), "plur1bus-merge-command"
+                        " ".join(arguments[1:]), runtime._store_session_id
                     )
                     if proposal is None:
                         return json.dumps({"proposed": False, "reason": "no-safe-scoped-candidate"})

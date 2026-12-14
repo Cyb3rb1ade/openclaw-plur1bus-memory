@@ -7,6 +7,13 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.29.2-hermes.0] — 2026-12-14
+
+- **Chat-Trennung** – Hermes bestimmt die Sitzung beim Speichern. Duplikate, Widersprüche und Zusammenführungen berücksichtigen die Herkunft der Karten. Fehlermeldungen enthalten keine Kartentexte oder Modellbegründungen.
+- **Wiederholungen** – Fehlgeschlagene Speichervorgänge bleiben ihrem Chat zugeordnet. Ältere Einträge mit unklarer Herkunft bleiben zur Prüfung in der Warteschlange.
+- **Telegram** – „Übernehmen“ und „Verwerfen“ bleiben nach einem Verbindungswechsel erreichbar. Ein Profilwechsel sperrt veraltete Zuordnungen. Offene Hermes-Karten behalten ihre ursprüngliche Frist.
+- [Änderungen seit 7.29.0 und Grenzen der Host-Anbindung](docs/audits/hermes-7.29.2-coverage.md)
+
 ## [7.29.2] — 2026-12-14
 
 ### Behoben

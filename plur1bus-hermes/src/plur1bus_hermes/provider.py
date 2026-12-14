@@ -97,6 +97,7 @@ class Plur1busMemoryProvider(MemoryProvider):
         except ImportError:  # Package inspection before Hermes is installed.
             self._hermes_home = Path.home() / ".hermes"
         self._session_id = ""
+        self._gateway_session_key = ""
         self._closed = False
         self._capture_queue: Queue[dict[str, Any]] = Queue(maxsize=1024)
         self._runtime: Plur1busRuntime | None = None
@@ -271,6 +272,7 @@ class Plur1busMemoryProvider(MemoryProvider):
         self._validate_runtime_config()
         self._release_previous_runtime()
         self._session_id = str(session_id or "")
+        self._gateway_session_key = str(kwargs.get("gateway_session_key") or "")
         self._closed = False
         self._agent_context = str(kwargs.get("agent_context") or "primary").lower()
         root = self._base_path()
@@ -328,6 +330,9 @@ class Plur1busMemoryProvider(MemoryProvider):
                 self._base_path(),
                 {**self.config, "hermesHome": str(self._hermes_home.resolve()),
                  "_hermesProfile": profile_name, "_hermesAgentContext": self._agent_context,
+                 "_hermesGatewayKey": self._gateway_session_key,
+                 "_hermesThreadId": str(kwargs.get("thread_id") or ""),
+                 "_hermesChatType": str(kwargs.get("chat_type") or ""),
                  "_hermesCliWorkspace": cli_marker, "_hermesRoutedSession": routed_session},
                 runtime_agent,
                 request_scope,
@@ -401,18 +406,18 @@ class Plur1busMemoryProvider(MemoryProvider):
         self._last_recall_status = None
         if not self._feature_enabled("autoRecall"):
             return ""
-        if session_id:
-            self._session_id = session_id
+        # A speculative or late read does not rotate the host's write session.
+        active_session = session_id or self._session_id
         text = str(query).strip()
         if not text:
             return ""
-        key = self._experience_prefetch_key(text, self._session_id)
+        key = self._experience_prefetch_key(text, active_session)
         with self._prefetch_lock:
             result = self._prefetch_cache.pop(key, "")
         if result:
             return self._format_recall_context(result)
 
-        future = self._queue_recall(text, self._session_id, key)
+        future = self._queue_recall(text, active_session, key)
         if future is None:
             # A background callback may have completed between the cache check
             # and queue lookup. It is still safe only for this exact query key.
@@ -519,6 +524,7 @@ class Plur1busMemoryProvider(MemoryProvider):
         reset: bool = False,
         **kwargs: Any,
     ) -> None:
+        # Hermes rotates the session ID here. A different route requires initialize().
         del parent_session_id, reset, kwargs
         self._scheduled = None
         self._flush_captures()
@@ -742,6 +748,9 @@ class Plur1busMemoryProvider(MemoryProvider):
                     return json.dumps({"ok": False, "error": "provider is not initialized"})
                 if not self._capture_allowed(kwargs):
                     return json.dumps({"ok": False, "error": "memory_store is not allowed for this agent context"})
+                # Only host kwargs carry routing authority. Tool arguments are model input.
+                if kwargs.get("caller_gsk", "") != self._gateway_session_key:
+                    return json.dumps({"ok": False, "error": "memory_store session mismatch"})
                 error = self._tool_temporal_error(arguments)
                 if error:
                     return json.dumps({"ok": False, "error": error})
@@ -757,7 +766,8 @@ class Plur1busMemoryProvider(MemoryProvider):
                         ttl=arguments.get("ttl"),
                     )
                 except (ValueError, RuntimeError) as error:
-                    return json.dumps({"ok": False, "error": str(error)})
+                    logger.warning("Memory store admission failed (%s)", type(error).__name__)
+                    return json.dumps({"ok": False, "error": "memory_store could not queue the write"})
                 return json.dumps({"ok": True, "accepted": True, "queued": True, "textHash": _fingerprint(text)})
             return json.dumps({"ok": False, "error": "text is required"})
         if tool_name == "memory_recall":

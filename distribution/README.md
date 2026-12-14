@@ -4,7 +4,7 @@
 **New in 7.12.47-hermes.0:** Graphical macOS setup and guided
 all-profiles/activation defaults. Older assets may still stage the terminal
 `.command` launcher.
-This document describes the `7.29.0-hermes.0` Hermes installer. Portable archives and
+This document describes the `7.29.2-hermes.0` Hermes installer. Portable archives and
 Python wheels are release artifacts; native installer files are platform-
 qualified and must be treated according to the signature/notarization status
 shown in the release asset list and `SHA256SUMS`.
@@ -547,7 +547,16 @@ first. The new size is checked once. The integrated result is verified and
 saved without a second compaction. Hermes commits both steps together only
 after verifying the approved card and the existing sources.
 
-## Private approvals in Hermes 7.29.0
+## Upgrading to 7.29.2
+
+Existing profiles and memory records retain their settings and bindings. Unexpired
+Hermes review cards remain valid until their original deadline. A failed tap is
+never retried automatically. Reopen the proposal in its original private chat
+and review the preview before confirming. Reminder proposals still require the
+destination memory ID. Older failed captures without an unambiguous chat binding
+remain in the retry queue for inspection.
+
+## Private approvals in Hermes
 
 Open **PLUR1BUS → Settings → Private approvals** in the selected profile.
 Telegram merge proposals and model review buttons are independent. Both

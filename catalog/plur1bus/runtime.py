@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import http.client
 import json
 from html import escape
@@ -928,6 +929,22 @@ class Plur1busRuntime:
         self._retry_lock = threading.RLock()
         self._retry_inflight: set[tuple[str, ...]] = set()
         self._legacy_retry_queue_warned = False
+        # Agent-private scopes intentionally share an ACL across chats. Bind
+        # retries more narrowly without writing raw transport IDs to the queue.
+        route = [config.get(name) or "" for name in (
+            "_hermesGatewayKey", "_hermesThreadId", "_hermesChatType", "_hermesRoutedSession",
+        )]
+        self._retry_route = hashlib.sha256(json.dumps(
+            ["retry-route-v1", self.scope_binding.as_dict(), config.get("_hermesProfile") or "", route],
+            sort_keys=True, separators=(",", ":"),
+        ).encode()).digest()
+        # Only a headless, unrouted runtime may replay pre-stamp entries.
+        # The CLI shares this queue with messengers, so it too needs a stamp.
+        # All new entries, including CLI captures, receive one on first failure.
+        self._allow_legacy_retry = (
+            not self.scope_binding.platform and not any(route)
+            and not (self.scope_binding.user or self.scope_binding.chat or self.scope_binding.account)
+        )
 
     def capture_async(self, user: str, assistant: str, session_id: str, *, importance: float | None = None,
                       valid_from: Any = None, valid_until: Any = None, expires_at: Any = None,
@@ -1101,12 +1118,18 @@ class Plur1busRuntime:
             return entry
         return {**entry, "captureId": normalized_id, "capturedAt": normalized_at}
 
+    def _retry_origin(self, entry: dict[str, Any]) -> str:
+        """Keep the original turn's session even after the same chat resumes."""
+        return hashlib.sha256(self._retry_route + json.dumps(entry.get("sessionId")).encode()).hexdigest()
+
     def _retry_entry_is_owned(self, entry: dict[str, Any]) -> bool:
-        """Accept retry work only when every persisted scope binding is exact."""
+        """Reject ambiguous legacy retries before assigning an ID, replaying or removing them."""
         return (
             entry.get("agentId") == self.agent_id
             and entry.get("scopeKey") == self.scope_key
             and entry.get("aclBinding") == self.scope_binding.acl_binding
+            and (entry["retryOrigin"] == self._retry_origin(entry) if "retryOrigin" in entry
+                 else self._allow_legacy_retry)
         )
 
     def _read_capture_retry_contents_locked(self) -> tuple[list[dict[str, Any]], list[str]]:
@@ -1180,7 +1203,8 @@ class Plur1busRuntime:
             changed = False
             for index, entry in enumerate(entries):
                 if not self._retry_entry_is_owned(entry):
-                    LOGGER.warning("refusing capture retry with a mismatched agent or scope binding")
+                    if "retryOrigin" not in entry or entry.get("aclBinding") != self.scope_binding.acl_binding:
+                        LOGGER.warning("refusing capture retry with a mismatched agent or scope binding")
                     continue
                 identified = self._assign_legacy_retry_identity(entry)
                 if identified is None:
@@ -1241,6 +1265,8 @@ class Plur1busRuntime:
             self._append_capture_dead_letters_locked(entries)
 
     def _remove_capture_retry(self, payload: dict[str, Any]) -> None:
+        if not self._retry_entry_is_owned(payload):
+            raise ValidationError("refusing to remove an unowned capture retry")
         key = self._retry_key(payload)
         with self._locked_capture_retry_queue():
             entries = self._read_capture_retries_locked()
@@ -1251,6 +1277,8 @@ class Plur1busRuntime:
 
     def _record_capture_retry(self, payload: dict[str, Any], attempts: int) -> None:
         """Requeue a failed capture payload, or give up once attempts hit the cap."""
+        if "retryOrigin" in payload and not self._retry_entry_is_owned(payload):
+            raise ValidationError("refusing to reassign an unowned capture retry")
         receipt_required = payload.get("receiptRequired") is True
         if not receipt_required and payload.get("captureId"):
             try:
@@ -1266,6 +1294,7 @@ class Plur1busRuntime:
             "agentId": self.agent_id,
             "scopeKey": self.scope_key,
             "aclBinding": self.scope_binding.acl_binding,
+            "retryOrigin": self._retry_origin(payload),
             # Once a capture has materialized its prepared receipt, its loss
             # must not turn a retry into a fresh text-derived admission.
             "receiptRequired": receipt_required,
@@ -2596,6 +2625,9 @@ class Plur1busRuntime:
     def create_merge_proposal(self, incoming_text: str, session_id: str, *, valid_from: Any = None,
                               valid_until: Any = None) -> dict[str, Any] | None:
         """Create (never apply) a scope-bound merge proposal."""
+        from .durable_merge import candidate_clause, proposal_revision
+        from .store_session import same_store_session
+
         if not self.experience.enabled("merging", parity_feature_enabled(self.config, "merging"), promote=False):
             return None
         text = incoming_text.strip()
@@ -2606,25 +2638,23 @@ class Plur1busRuntime:
         table, _ = self._table(create=False)
         if table is None:
             return None
-        vector = self._embedding.embed(prepare_embedding_text(text, self._embedding_text_mode)[0])
-        where = f"{scope_where_clause(self.scope_binding, include_legacy_private=False)} AND status = 'active'"
-        decision = critical_recall_clause(self._schema_names(table))
-        if decision:
-            where += f" AND {decision}"
-        rows = table.search(vector).where(where).limit(1).to_list()
-        if not rows or not self._card_matches_scope(rows[0]) or not self._eligible_merge_source(rows[0]):
-            return None
         start, end = normalize_validity_window(valid_from, valid_until)
+        incoming = {"content": text, "sessionId": session_id, "validFrom": start, "validUntil": end}
+        where = candidate_clause(self, table, incoming)
+        if not where:
+            return None
+        vector = self._embedding.embed(prepare_embedding_text(text, self._embedding_text_mode)[0])
+        rows = table.search(vector).where(where).limit(1).to_list()
+        if (not rows or not same_store_session(self, incoming, rows[0])
+                or not self._eligible_merge_source(rows[0])):
+            return None
         candidate = {key: value for key, value in rows[0].items() if key != "vector"}
         # Native adapter has no merge LLM authority here: only propose the
         # lossless concatenation, leaving explicit apply to controls.
-        proposal = build_proposal(self.agent_id, candidate, {
-            "content": text, "sessionId": session_id, "validFrom": start, "validUntil": end,
-        }, f"{candidate.get('content', '')}\n{text}")
+        proposal = build_proposal(self.agent_id, candidate, incoming, f"{candidate.get('content', '')}\n{text}")
         if proposal is None:
             return None
         proposal["scopeKey"] = self.scope_key
-        from .durable_merge import proposal_revision
         proposal["revision"] = proposal_revision(proposal)
         proposal_path = resolve_inside(str(self.data_dir), "state", "merge-proposals", f"{proposal['proposalId']}.json")
         persist_proposal(proposal_path, proposal)
@@ -2916,6 +2946,12 @@ class Plur1busRuntime:
             category = classifier(record, importance=importance, critical_group_context=critical_group_context)
             if isinstance(category, str) and category:
                 record["type"] = category
+        if (source_role == "tool" and record_id is None and not merged_from and importance is None
+                and not chunk_group_id and can_use_for_automation(record)):
+            from .store_session import duplicate_tool_card
+            existing_id = duplicate_tool_card(self, record)
+            if existing_id:
+                return existing_id
         if (record_id is None and merged_from is None and importance is None and not chunk_group_id
                 and can_use_for_automation(record) and self.experience.enabled("merging")):
             from .automatic_merge import try_store_merge
@@ -2960,6 +2996,7 @@ class Plur1busRuntime:
                 candidate = persisted[0]
                 if (
                     self._card_matches_scope(candidate)
+                    and candidate.get("sessionId") == session_id
                     and str(candidate.get("content") or "") == content
                     and normalize_validity_window(candidate.get("validFrom"), candidate.get("validUntil"))
                     == (valid_from_ms, valid_until_ms)
@@ -2970,7 +3007,7 @@ class Plur1busRuntime:
 
     def list_merge_proposals(self) -> list[dict[str, Any]]:
         """List only valid proposals belonging to the current exact scope."""
-        from .durable_merge import proposal_revision
+        from .durable_merge import proposal_matches_session, proposal_revision
         directory = resolve_inside(str(self.data_dir), "state", "merge-proposals")
         result = []
         if not directory.is_dir():
@@ -2985,7 +3022,8 @@ class Plur1busRuntime:
                 continue
             if (isinstance(proposal, dict) and proposal.get("agentId") == self.agent_id
                 and proposal.get("scopeKey") == self.scope_key
-                and proposal.get("revision") == proposal_revision(proposal)):
+                and proposal.get("revision") == proposal_revision(proposal)
+                and proposal_matches_session(self, proposal)):
                 result.append(proposal)
         return result
 
@@ -2997,7 +3035,10 @@ class Plur1busRuntime:
     def apply_merge_proposal(self, proposal_id: str, *, approved_revision: str | None = None,
                              repair_only: bool = False) -> bool:
         """Explicit crash-safe merge apply; source is retired only last."""
-        from .durable_merge import stable_replacement_id, valid_time_marker, combined_window, proposal_revision
+        from .durable_merge import (
+            stable_replacement_id, valid_time_marker, combined_window, proposal_matches_session, proposal_revision,
+        )
+        from .store_session import same_store_session
         proposal_id = safe_memory_id(proposal_id)
         if not isinstance(approved_revision, str) or not approved_revision:
             return False
@@ -3019,10 +3060,10 @@ class Plur1busRuntime:
             return False
         if proposal.get("state") not in {"proposed", "prepared", "materialized", "applied", "repair_required"}:
             return False
-        snapshot = proposal.get("candidateSnapshot") or {}
-        incoming = proposal.get("incomingSnapshot") or {}
-        if not isinstance(snapshot, dict) or not isinstance(incoming, dict) or not self._card_matches_scope(snapshot):
+        if not proposal_matches_session(self, proposal):
             return False
+        snapshot = proposal["candidateSnapshot"]
+        incoming = proposal["incomingSnapshot"]
         candidate_id = safe_memory_id(str(proposal.get("candidateId") or ""))
         replacement_id = safe_memory_id(str(proposal.get("replacementId") or ""))
         expected_id = stable_replacement_id(self.agent_id, candidate_id, str(incoming.get("content") or ""))
@@ -3042,7 +3083,7 @@ class Plur1busRuntime:
             return table.search().where(f"id = '{identifier}' AND {scope_where_clause(self.scope_binding, include_legacy_private=False)}").limit(2).to_list()
 
         def replacement_matches(rows):
-            if len(rows) != 1 or not self._card_matches_scope(rows[0]):
+            if len(rows) != 1 or not same_store_session(self, incoming, rows[0]):
                 return False
             row = rows[0]
             try:
@@ -3059,22 +3100,26 @@ class Plur1busRuntime:
             persist_proposal(path, proposal)
             return False
 
-        def retired_source_matches(rows):
-            return (len(rows) == 1 and rows[0].get("status") == "deleted"
-                and self._same_correction_source(snapshot, {**rows[0], "status": "active"}))
+        def source_matches(rows, *, retired=False):
+            if len(rows) != 1 or not same_store_session(self, incoming, rows[0]):
+                return False
+            row = rows[0]
+            if retired:
+                return (row.get("status") == "deleted"
+                        and self._same_correction_source(snapshot, {**row, "status": "active"}))
+            return self._same_correction_source(snapshot, row) and self._eligible_merge_source(row)
 
         rows = read(candidate_id)
         existing = read(replacement_id)
         if proposal["state"] == "applied":
-            return replacement_matches(existing) and retired_source_matches(rows)
+            return replacement_matches(existing) and source_matches(rows, retired=True)
         # Recovery after source retirement but before proposal acknowledgement.
-        if proposal["state"] == "materialized" and replacement_matches(existing) and retired_source_matches(rows):
+        if proposal["state"] == "materialized" and replacement_matches(existing) and source_matches(rows, retired=True):
             proposal["state"] = "applied"
             persist_proposal(path, proposal)
             return True
-        if (len(rows) != 1 or not self._same_correction_source(snapshot, rows[0])
-                or not can_use_for_automation(incoming) or not self._eligible_merge_source(snapshot)
-                or not self._eligible_merge_source(rows[0])):
+        if (not source_matches(rows) or not can_use_for_automation(incoming)
+                or not self._eligible_merge_source(snapshot)):
             return conflict()
         if existing and not replacement_matches(existing):
             return conflict()
@@ -3086,6 +3131,8 @@ class Plur1busRuntime:
             report = repair_materialization(self._domain, existing[0], table)
             if not report.get("complete"):
                 return False
+            if not replacement_matches(read(replacement_id)) or not source_matches(read(candidate_id)):
+                return conflict()
             # Repair never archives the source. A separate approved apply is
             # required, and repeats source/lineage checks after this boundary.
             proposal["state"] = "materialized"
@@ -3112,9 +3159,7 @@ class Plur1busRuntime:
         replacement = read(replacement_id)
         if not replacement_matches(replacement) or not self._eligible_merge_source(replacement[0]):
             return conflict()
-        latest = read(candidate_id)
-        if (len(latest) != 1 or not self._same_correction_source(snapshot, latest[0])
-                or not self._eligible_merge_source(latest[0])):
+        if not source_matches(read(candidate_id)):
             if replacement_matches(read(replacement_id)):
                 self._abandon_correction_replacement(replacement_id, "merge_source_revalidation_failed")
             return conflict()

@@ -4819,14 +4819,14 @@ class Plur1busDomain:
             record_error("graph-neighbor-search", error)
             neighbors = []
         content = str(record.get("content") or "")
+        from .store_session import same_graph_session
         for target, neighbor in eligible_targets(neighbors):
-            contradiction = contradiction_score(
-                content,
-                str(neighbor.get("content") or ""),
-            )
-            if contradiction:
-                key = (target, "contradiction")
-                proposed[key] = max(contradiction, proposed.get(key, 0))
+            # A semantic edge is not authority to inspect a different chat for conflicts.
+            if same_graph_session(selector.binding, record, neighbor):
+                contradiction = contradiction_score(content, str(neighbor.get("content") or ""))
+                if contradiction:
+                    key = (target, "contradiction")
+                    proposed[key] = max(contradiction, proposed.get(key, 0))
             distance = neighbor.get("_distance", 1.0)
             if type(distance) in (int, float) and math.isfinite(distance) and distance <= 0.5:
                 key = (target, "semantic")

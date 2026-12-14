@@ -131,6 +131,18 @@ async def verify(home: Path):
                 assert "memory_forget" in {schema["name"] for schema in provider.get_tool_schemas()}
                 assert runtime.config["embedding"]["dimensions"] == 4
                 runtime._embedding.embed = lambda *_args, **_kwargs: [1., 0., 0., 0.]
+                store = resolve_invoke_tool_executor(agent, "memory_store")
+                params = {"text": "This note belongs to this session.", "sessionKey": "model-supplied"}
+                provider.prefetch("", session_id="unrelated-read")
+                for _ in range(2):
+                    queued = await asyncio.to_thread(store, agent, params, None)
+                    assert json.loads(queued)["queued"] and params["text"] not in queued
+                await asyncio.to_thread(runtime.flush)
+                written = runtime._table(False)[0].search().limit(3).to_list()
+                assert len(written) == 1 and written[0]["sessionId"] == turn.session_id
+                assert written[0]["content"] == params["text"] and written[0]["id"] not in queued
+                assert written[0]["ownerUser"] == written[0]["chatScope"] == event.source.user_id
+                print("PASS · Hermes selected the write session. Repeated tool writes stored one private card.")
                 uid = runtime._remember("The team meets on Monday.", turn.session_id, "user")
                 tool, args = "memory_forget", {"id": uid}
                 executor = resolve_invoke_tool_executor(agent, tool)
@@ -150,7 +162,7 @@ async def verify(home: Path):
                 await ingress(case)
                 reply = await runner._hm_run_plugin_handler(controls.handle_command, case, case.source)
                 assert ("Monday" in reply) is visible
-            assert runtime._table(False)[0].search().limit(1).to_list()[0]["status"] == "active"
+            assert runtime._table(False)[0].search().where(f"id = '{uid}'").limit(1).to_list()[0]["status"] == "active"
             print("PASS · Hermes admitted a private proposal and delivered one review card. "
                   "Only the original DM command returned its preview. The memory is unchanged.")
         finally:

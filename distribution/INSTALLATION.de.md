@@ -7,7 +7,7 @@ Einrichtungsassistenten. Bei älteren Assets startet man nach dem PKG noch
 `Install PLUR1BUS.command` in
 `/Applications/PLUR1BUS Installer`.
 
-Diese Anleitung beschreibt den Hermes-Installer **7.29.0-hermes.0**.
+Diese Anleitung beschreibt den Hermes-Installer **7.29.2-hermes.0**.
 Der macOS-Assistent folgt der System- bzw. App-Sprache. Deutsch und Englisch
 sind enthalten; für andere Sprachen gilt Englisch als Rückfall. Auch die
 Begrüßungs- und Abschlussseiten des PKG sind übersetzt. Technische
@@ -418,7 +418,18 @@ es den verfügbaren Platz erneut. Beide Schritte werden gemeinsam erst nach
 erfolgreicher Prüfung der bisherigen und der neuen Inhalte gespeichert.
 Die nachträgliche Verdichtung entfällt.
 
-## Private Freigaben in Hermes 7.29.0
+## Beim Update auf Hermes 7.29.2
+
+Gespeicherte Einstellungen und vorhandene Karten bleiben erhalten. Bereits versandte
+Hermes-Karten gelten bis zu ihrer ursprünglichen Frist. Ein Klick, der vor dem
+Update ohne Wirkung blieb, wird nicht automatisch wiederholt. Öffne den offenen
+Vorschlag im ursprünglichen Privatchat und prüfe die Vorschau vor der Bestätigung.
+Für einen Erinnerungsvorschlag braucht Hermes weiterhin die ID der Zielkarte.
+
+Ältere fehlgeschlagene Speichervorgänge ohne eindeutige Chat-Zuordnung bleiben
+in der Warteschlange. So kann kein anderer Chat diese Einträge übernehmen.
+
+## Private Freigaben in Hermes
 
 Wähle zuerst das gewünschte Profil und öffne **PLUR1BUS → Einstellungen → Private Freigaben**.
 Die Schalter für Merge-Vorschläge und Bestätigungskarten lassen sich getrennt

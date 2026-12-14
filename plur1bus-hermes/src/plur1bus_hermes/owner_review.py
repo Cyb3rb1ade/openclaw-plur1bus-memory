@@ -251,8 +251,11 @@ def _card(store, who, text, actions, proposal, deadline, page=1, remainder=()):
     for verb, caption in actions:
         token = store.ticket(who.route, "button", verb, proposal, deadline, page=page,
                              remainder=remainder, family=family)
-        buttons.append({"text": caption, "callback_data": _PREFIX + token})
-    return {"text": text, "buttons": [buttons]}
+        style = "danger" if verb in ("reject", "reject-batch") else "success"
+        buttons.append({"text": caption, "callback_data": _PREFIX + token, "style": style})
+    hint = _local(who, "Unanswered proposals expire after 24 hours.",
+                  "Ohne Antwort verfällt der Vorschlag nach 24 Stunden.")
+    return {"text": text + "\n\n" + hint, "buttons": [buttons]}
 
 
 def _show(store, who, row, page=1, remainder=()):
@@ -260,19 +263,18 @@ def _show(store, who, row, page=1, remainder=()):
     if not last:
         positive = ("next", _local(who, "Next", "Weiter"))
     elif row["kind"] == "merge":
-        positive = ("approve", _local(who, "Accept", "Annehmen"))
+        positive = ("approve", _local(who, "✅ Accept", "✅ Übernehmen"))
     else:
-        positive = ("approve", _local(who, "Confirm", "Bestätigen"))
-    negative = ("reject", _local(who, "Reject", "Ablehnen"))
+        positive = ("approve", _local(who, "✅ Confirm", "✅ Bestätigen"))
+    negative = ("reject", _local(who, "❌ Reject", "❌ Verwerfen"))
     return _card(store, who, text, (positive, negative), row["id"], row["deadline"], page + 1, remainder)
 
 
 def _summary(store, who, merges):
     count = len(merges)
-    text = _local(who, f"{count} merge proposals. Review each or reject this batch?",
-                  f"{count} Zusammenführungen. Einzeln prüfen oder alle aus dieser Liste ablehnen?")
-    actions = (("batch", _local(who, "Review individually", "Einzeln prüfen")),
-               ("reject-batch", _local(who, "Reject all", "Alle ablehnen")))
+    text = _local(who, f"{count} pending merge proposals", f"{count} Merge-Vorschläge offen")
+    actions = (("batch", _local(who, "Review individually", "Einzeln durchsehen")),
+               ("reject-batch", _local(who, "Reject all", "Alle verwerfen")))
     return _card(store, who, text, actions, "set-" + secrets.token_hex(12),
                  max(row["deadline"] for row in merges), remainder=[row["id"] for row in merges])
 
@@ -373,7 +375,7 @@ def review_callback(runtime, identity, data, *, verified_owner=False) -> dict:
                     if who.permits(row) and row["kind"] == "merge":
                         store.finish(row, "rejected", who.actor)
                         count += 1
-                return {"text": _local(who, f"Rejected {count} proposals.", f"{count} Vorschläge abgelehnt."),
+                return {"text": _local(who, f"Rejected {count} proposals.", f"{count} Vorschläge verworfen."),
                         "buttons": []}
             row = store.get(who.scope, key)
             if not who.permits(row) or not who.push(row["kind"]):
