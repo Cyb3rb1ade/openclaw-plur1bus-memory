@@ -93,7 +93,7 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       assert.ok(!text.includes(word), `configSchema must not contain ${word}`);
     }
     for (const key of ENGINE_ONLY_ROOT_KEYS) assert.ok(!Object.hasOwn(manifest.configSchema, key), key);
-    assert.equal(Object.keys(manifest.configSchema.properties).length, 63);
+    assert.equal(Object.keys(manifest.configSchema.properties).length, 64);
   });
 
   it("adapter-only keys stay off the engine schema and on the OpenClaw manifest", () => {
@@ -183,6 +183,14 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     const afterSchema = structuredClone(after.configSchema);
     // Human review is on by default. Disabling the pre-existing gate
     // still prevents the model from creating a proposal at all.
+    for (const key of ["mergePush", "modelButtons"]) {
+      const field = afterSchema.properties.review.properties[key];
+      assert.equal(field.type, "boolean");
+      assert.equal(field.default, true);
+      assert.match(after.uiHints["review." + key].label, /Vorschläge|vorschläge/);
+      assert.match(after.uiHints["review." + key].label, /proposals|buttons/);
+    }
+    delete afterSchema.properties.review;
     const security = afterSchema.properties.security.properties;
     assert.equal(security.requireModelDestructiveConfirmation.type, "boolean");
     assert.equal(security.requireModelDestructiveConfirmation.default, true);
@@ -379,6 +387,8 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     // Allow-list of uiHints additions since 72b6697f (E5-R24 owner ruling):
     // exactly the five plain-only sensitive paths, each sensitive and advanced.
     const afterHints = structuredClone(after.uiHints);
+    delete afterHints["review.mergePush"];
+    delete afterHints["review.modelButtons"];
     for (const path of SENSITIVE_PLAIN) {
       assert.ok(!Object.hasOwn(before.uiHints, path), `${path} was not hinted before`);
       assert.equal(afterHints[path]?.sensitive, true, path);

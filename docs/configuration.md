@@ -18,6 +18,75 @@ Zusammenspiel mit anderen Schlüsseln: Ein Einzelschalter, der ausdrücklich `fa
 
 ## Freigaben und Zugriff auf abgeleitete Erinnerungen
 
+### Private Telegram-Karten
+
+| Schalter in der Plugin-Konfiguration | Standard | Wirkung |
+| --- | --- | --- |
+| `review.mergePush` | `true` | Die tägliche Konsolidierung sendet neue Merge-Vorschläge. |
+| `review.modelButtons` | `true` | PLUR1BUS sendet Bestätigungskarten für `memory_forget` und interaktives `knowledge_update`. |
+
+Beide Schalter stehen im Config-Formular der Control UI und im PLUR1BUS-Dashboard
+bei der täglichen Konsolidierung bzw. beim Critical Push. Sie gelten unabhängig
+von `criticalPush.enabled`. Nur eine ausdrückliche Änderung durch den Betreiber
+ändert die Konfiguration. Mit `false` bleibt die Prüfung per Befehl.
+
+Das Telegram-Konto des Agenten braucht eine eindeutige Bindung mit direkter
+`peer.id` oder einem konkreten `defaultTo` für den Privatchat. Nur positive
+numerische Nutzer-IDs kommen infrage. Andere Kanäle und eine zusätzliche
+Telegram-Bindung mit `accountId: "*"` ohne Peer zählen bei der Zielwahl
+nicht mit. Widersprechen sich konkrete Telegram-Bindungen, entfällt der
+Versand. Gruppen, Topics, Namen und `allowFrom`
+sind keine Versandziele. Für Modellvorschläge muss es der ursprüngliche
+autorisierte Chat sein. Fehlt das Ziel oder scheitert die Zustellung, bleiben
+die Befehle unten verfügbar. Nach erfolgreichem Versand erhält das Modell
+nur einen Hinweis auf die Karte. Seine Antwort kann keine Freigabe erteilen.
+
+**Andere Messenger und OpenClaw-App.** Fehlt ein privates Telegram-Ziel,
+wartet ein neuer Merge-Vorschlag auf den nächsten verifizierten privaten
+Kontakt im selben Workspace. Pro Kontakt erscheint eine offene Karte.
+Ein Modellwunsch bleibt im ursprünglichen privaten Dialog. Die Antwort
+enthält Ja/Nein-Aktionen für Clients mit nativen Buttons. Textclients
+können die Frage direkt zitieren und mit `Ja` oder `Nein` beantworten.
+Ohne Zitat ist die angezeigte Referenz nötig, etwa `Ja 0123456789abcdef`.
+Auf einer Zwischenseite öffnet Ja nur die nächste Seite. Nein verwirft
+den einzelnen Vorschlag. Die englischen Antworten sind `Yes` und `No`.
+
+Der Host muss den privaten Eingang und einen autorisierten Absender
+nachweisen und die Zustellung im laufenden Turn erlauben. Für Messenger
+gilt eine konkrete Direktbindung oder das private Standardziel des Kontos.
+Alternativ ordnet `recall.contextWeighting.owners.<agentId>` einen
+kanalgebundenen Besitzer zu, z. B. `discord:<id>`. Die App braucht dort
+`webchat:<id>`, einen authentifizierten Administrator und die Gerätebindung.
+Die ID ist die vom Host ausgewiesene Sender-ID oder bei fehlender Sender-ID
+die geprüfte Geräte-ID. Bei konfigurierter Freigabeliste muss die ID auch
+in `security.allowedUserIds` stehen. Keine Freigabe über anonymen Webchat,
+fremde Geräte, Hintergrundnachrichten oder aus dem Modelltext.
+Die Zuordnung ersetzt keine bestehenden Rechte der Speicherwerkzeuge.
+
+Pro Agent und Lauf kommen bis zu fünf Einzelkarten. Ab sechs Vorschlägen zeigt
+eine Sammelkarte die Anzahl. **Einzeln durchsehen** öffnet die erste Karte.
+Nach der Entscheidung folgt die nächste. **Alle verwerfen** gilt nur für die
+angezeigte Gruppe. Bei langen Vorschauen führt **Weiter** zur nächsten Seite.
+Erst die letzte Seite bietet **Übernehmen** oder **Bestätigen** an.
+Ein Klick gilt einmal und nur im zugehörigen Privatchat über dasselbe Bot-Konto.
+
+Die Frist von **24 Stunden** beginnt mit der Ablage und läuft auch ohne
+Versand weiter. Danach gilt der Vorschlag als verworfen. Die Prüfung beim
+Lesen und die vorhandenen Jobs `auto-accept-stale` und `consolidate-daily`
+vermerken `expired` in Quittung und Audit. Es erfolgt keine automatische
+Freigabe. Ein unveränderter Merge-Vorschlag wird nach Verwerfen oder Verfall
+nicht erneut angekündigt. Der Versandversuch wird vor der Zustellung markiert,
+damit ein Neustart nach dem Senden keine Doppelzustellung auslöst.
+
+Unter `<baseDbPath>/_reviews/` liegen die offenen Modellvorgänge, Quittungen
+und kurzlebigen Knopfreferenzen. Verzeichnisse sind unter POSIX nur für den
+Besitzer zugänglich (0700), Dateien nur für ihn les- und schreibbar (0600).
+Ein Wissensvorschlag enthält die vorgeschlagene neue Datei im Klartext.
+Die bisherigen Inhalte werden vor Freigabe neu gelesen und mit Prüfsummen
+verglichen. Nach Abschluss oder Verfall entfernt PLUR1BUS den Entwurf.
+
+### Prüfung per Befehl
+
 **Modellvorschläge.** Mit den Standardeinstellungen erzeugen `memory_forget`
 und interaktive Aufrufe von `knowledge_update` zunächst einen Vorschlag.
 In einem autorisierten Direktchat mit dem ursprünglichen Absender gilt folgender Ablauf.
@@ -26,8 +95,8 @@ In einem autorisierten Direktchat mit dem ursprünglichen Absender gilt folgende
    Inhalt zeigt jede Seite den Befehl `/plur1bus review-op <id> <Seite>` zum Weiterblättern.
 2. Auf der letzten Seite mit `/plur1bus review-op confirm <token>` bestätigen oder
    mit `/plur1bus review-op reject <id>` ablehnen.
-3. Der Vorgang verfällt nach zehn Minuten oder beim Prozessneustart. Bei
-   geänderten Quelldaten einen neuen Vorschlag anfordern.
+3. Bei geänderten Quelldaten einen neuen Vorschlag anfordern. Die Frist von
+   24 Stunden bleibt über einen Neustart hinweg bestehen.
 
 `security.requireModelDestructiveConfirmation` hat den Standardwert `true`.
 Wer den Schalter ausdrücklich auf `false` setzt, erlaubt die direkte Ausführung

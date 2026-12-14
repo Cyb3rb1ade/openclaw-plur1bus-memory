@@ -141,6 +141,9 @@ export function createInternalJobBodies(ctx) {
     const { commandCtx, memoryCtx, cronInternal, commandStore, id, tokens } = jobCtx.input;
     const subKey = name;
     const internalAgent = commandCtx.agentId || "default";
+    if (name === "auto-accept-stale" || name === "consolidate-daily") {
+      await ctx.reviewButtons?.expire(memoryCtx);
+    }
     // 7.26.0 Erlebnis-Stufe: der Job laeuft nur, wenn die Stufe des Agenten ihn
     // enthaelt (JOB_MIN_LEVEL). Billig, kein LLM; Ungewaehlt laesst jeden Job laufen.
     if (experienceGate && !experienceGate.job(internalAgent, subKey)) {
@@ -160,6 +163,7 @@ export function createInternalJobBodies(ctx) {
           || (experienceGate.enabled(internalAgent, "dailyConsolidation", true)
             && experienceGate.enabled(internalAgent, "merging", true));
         const dailyRuns = [];
+        const newProposalIds = new Set();
         const dailyStoreDirs = new Set();
         for (const dailyPartition of buildRemPartitions(memoryCtx)) {
           const dailyStore = createOwnerBoundNeoStore(dailyPartition);
@@ -183,7 +187,7 @@ export function createInternalJobBodies(ctx) {
                 dynamicsDecayMode: dcCfg.decayMode === "rows" ? "rows" : "batch",
                 workspaceDir: dailyWorkspaceDir,
                 workspaceKey: dailyPartition.workspaceIdentity || dailyPartition.ownerUserId || dailyPartition.agentId,
-                compaction: { hideTypes: cfg.criticalPush?.hideTypes },
+                compaction: { newProposalIds, hideTypes: cfg.criticalPush?.hideTypes },
                 compactionLlmCfg: mergingEnabled && dailyLlmAllowed ? withLlmCallContext(
                   memoryCompactionLlmCfg,
                   internalAgent,
@@ -208,6 +212,7 @@ export function createInternalJobBodies(ctx) {
               : await pool.withDb(internalAgent, runDailyPartition);
           dailyRuns.push({ scope: dailyPartition.scope, result: partitionResult });
         }
+        await ctx.reviewButtons?.pushMerges(internalAgent, newProposalIds, memoryCtx);
         // 7.12.24: Graph-Kanten auf geloeschte oder zusammengefuehrte
         // Erinnerungen wurden nie entfernt (main: 800 von 5004, bernhardine:
         // 73 von 5026 am 09.09.2026) und belegten Platz unter dem 5000er-Cap.

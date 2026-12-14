@@ -4,16 +4,17 @@
  * policy before entering here. Neither a file path nor a partition is input.
  */
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { buildRemPartitions } from "../../lib/dreaming/rem-dream.js";
+import { appendFileSync, existsSync, readdirSync, writeFileSync } from "node:fs";
+import { t } from "../../lib/i18n.js";
+import { USER_PRINCIPAL_PATTERN } from "../../lib/memory-request-context.js";
+import { buildRemPartition, buildRemPartitions } from "../../lib/dreaming/rem-dream.js";
 import { applyReviewedCompaction, compactionProposalId, inspectCompactionProposal, isCompactionProposalFor, readCompactionProposals } from "../../lib/jobs/memory-compaction.js";
 import { chatContextFromSessionKey, effectiveSensitivity } from "../../lib/recall-context.js";
 import { isSuppressedType } from "../../lib/critical-review.js";
 import { acquireJobLock, releaseJobLock } from "../../lib/job-lock.js";
 import { ensurePrivateDir } from "../../lib/private-fs.js";
 import { getProcessSingleton } from "../../lib/process-singleton.js";
-import { appendDestructiveOpLog, resolveInside } from "../../lib/sql-safety.js";
+import { appendDestructiveOpLog, resolveInside, safeAgentId } from "../../lib/sql-safety.js";
 import { createConfirmation } from "../../lib/security.js";
 import { completePendingConfirmation, rememberPendingConfirmation, resolveConfirmationIdentity } from "./command-helpers.js";
 import { quoteReviewText } from "../tools/model-review.js";
@@ -30,9 +31,63 @@ function confirmations() {
   }));
 }
 
-async function* pendingProposals(ctx, memoryCtx, wanted) {
+// The journal remains the dedupe record even after a terminal receipt.
+function expire(ctx, item) {
+  if (existsSync(item.receipt)) return;
+  try {
+    claim(item, "system", "expired");
+  } catch (error) {
+    if (error.code === "EEXIST") return;
+    throw error;
+  }
+  appendDestructiveOpLog(ctx.baseDbPath, {
+    event: "compaction.review.expired", timestamp: new Date().toISOString(),
+    agentId: item.partition.agentId, proposalId: item.id, result: "expired",
+  });
+}
+
+// A scheduled run has no user principal. Discover journals for expiry only.
+// The prefix narrows the search. Recompute the exact partition directory
+// before writing a receipt. Never use these bindings to preview or approve.
+async function* userJournals(ctx, agentId) {
+  if (!ctx.neoRoot || !existsSync(ctx.neoRoot)) return;
+  const root = resolveInside(ctx.neoRoot, "workspaces");
+  if (!existsSync(root)) return;
+  const prefix = ("acl-owner-v1_user_" + safeAgentId(agentId) + "_").slice(0, 80);
+  for (const dir of readdirSync(root, { withFileTypes: true })) {
+    if (!dir.isDirectory() || !dir.name.startsWith(prefix)) continue;
+    const ownerDir = resolveInside(root, dir.name);
+    const journal = resolveInside(ownerDir, ".adaptive-learning", "merge-proposals.jsonl");
+    if (!existsSync(journal)) continue;
+    for await (const { aclBindings: acl } of readCompactionProposals(journal)) {
+      if (acl?.scope !== "user" || acl.agentId !== agentId || acl.workspaceIdentity || !USER_PRINCIPAL_PATTERN.test(acl.ownerUserId)) continue;
+      const partition = buildRemPartition(acl, { agentId, userPrincipal: acl.ownerUserId });
+      const expected = ctx.createOwnerBoundNeoStore(partition).paths.workspaceDir;
+      if (existsSync(expected) && resolveInside(expected, ".adaptive-learning", "merge-proposals.jsonl") === journal) {
+        yield partition;
+        break;
+      }
+    }
+  }
+}
+
+/** Settle elapsed proposals without a transport, active user session or DB. */
+export async function expireMergeReviews(ctx, memoryCtx) {
+  const partitions = buildRemPartitions(memoryCtx);
+  for await (const partition of userJournals(ctx, memoryCtx.agentId)) {
+    if (!partitions.some(p => p.key === partition.key)) partitions.push(partition);
+  }
+  for await (const _ of scanProposals(ctx, memoryCtx, partitions)) { /* expiry is checked during the scan */ }
+}
+
+/** Read the owner's journal and settle elapsed entries without opening a DB. */
+export async function* pendingProposals(ctx, memoryCtx, wanted) {
+  yield* scanProposals(ctx, memoryCtx, buildRemPartitions(memoryCtx), wanted);
+}
+
+async function* scanProposals(ctx, memoryCtx, partitions, wanted) {
   const seen = new Set();
-  for (const partition of buildRemPartitions(memoryCtx)) {
+  for (const partition of partitions) {
     const ownerDir = ctx.createOwnerBoundNeoStore(partition).paths.workspaceDir;
     // Mirror runInternalJob('consolidate-daily'). Prior workspace proposals
     // already live in the host-resolved workspace, including across upgrades.
@@ -40,14 +95,20 @@ async function* pendingProposals(ctx, memoryCtx, wanted) {
     if (!existsSync(outputDir)) continue;
     const journal = resolveInside(outputDir, ".adaptive-learning", "merge-proposals.jsonl");
     if (!existsSync(journal)) continue;
-    const reviews = existsSync(ownerDir) ? resolveInside(ownerDir, "merge-reviews") : join(ownerDir, "merge-reviews");
+    if (!existsSync(ownerDir)) ensurePrivateDir(ownerDir);
+    const reviews = resolveInside(ownerDir, "merge-reviews");
+    if (!existsSync(reviews)) ensurePrivateDir(reviews);
     for await (const action of readCompactionProposals(journal)) {
       if (!isCompactionProposalFor(action, partition)) continue;
       const id = compactionProposalId(action);
       if ((wanted && wanted !== id) || seen.has(id)) continue;
       seen.add(id);
-      const receipt = join(reviews, id + ".jsonl");
-      if (!existsSync(receipt)) yield { action, id, partition, outputDir, reviews, receipt };
+      const receipt = resolveInside(reviews, id + ".jsonl");
+      if (existsSync(receipt)) continue;
+      const expiresAt = Number.isSafeInteger(action.proposedAt) ? action.proposedAt + 86_400_000 : 0;
+      const item = { action, id, partition, outputDir, reviews, receipt, expiresAt };
+      if (Date.now() >= expiresAt) expire(ctx, item);
+      else yield item;
     }
   }
 }
@@ -72,7 +133,7 @@ function describe(type, de) {
 
 /** Show the exact input and output. A long preview issues only a one-use
  * continuation token until the reviewer reaches its final page. */
-function preview(memoryCtx, item, current, page, binding, de) {
+function preview(memoryCtx, item, current, page, binding, de, button) {
   const { action, id, partition } = item;
   const body = [
     describe(action.type, de),
@@ -84,15 +145,24 @@ function preview(memoryCtx, item, current, page, binding, de) {
     ...(action.type === "merge" ? [(de ? "Neue Erinnerung\n" : "New memory\n") + quoteReviewText(action.mergedText)] : []),
   ].join("\n\n");
   const pages = body.match(/[\s\S]{1,1400}/gu);
+  if (!pages[page]) throw new Error("invalid review page");
   const verb = page + 1 === pages.length ? "accept" : "more";
   const pending = createConfirmation({
     ...resolveConfirmationIdentity(memoryCtx), command: "merges-" + verb + "-" + binding, targetId: action.id,
   });
   pending.payload = { id, fingerprint: current.fingerprint, page: page + 1 };
+  const header = [memoryCtx.agentId, partition.scope, id, (page + 1) + "/" + pages.length].join(" · ");
+  if (button) {
+    pending.expiresAt = item.expiresAt;
+    return {
+      text: [header, pages[page]].join("\n"),
+      reviewPage: { id, expiresAt: item.expiresAt, next: verb === "more" ? page + 1 : null, pending },
+    };
+  }
   const { confirmationStore, confirmationIndex } = confirmations();
   rememberPendingConfirmation(confirmationStore, confirmationIndex, pending);
   return { text: [
-    [memoryCtx.agentId, partition.scope, id, (page + 1) + "/" + pages.length].join(" · "),
+    header,
     pages[page], "", COMMAND + " " + verb + " " + pending.nonce, COMMAND + " reject " + id,
   ].join("\n") };
 }
@@ -104,8 +174,31 @@ function claim(item, actor, status) {
   writeFileSync(item.receipt, line, { flag: "wx", mode: 0o600, flush: true });
 }
 
+/** Reject only the ids covered by this review. A summary scans the journal once. */
+export async function rejectMergeProposals(ctx, memoryCtx, ids) {
+  const targets = new Set(ids);
+  let count = 0;
+  for await (const item of pendingProposals(ctx, memoryCtx)) {
+    if (!targets.has(item.id)) continue;
+    const lock = acquireJobLock(resolveInside(item.reviews, "review.lock"));
+    try {
+      if (existsSync(item.receipt)) continue;
+      if (Date.now() >= item.expiresAt) {
+        expire(ctx, item);
+        continue;
+      }
+      claim(item, memoryCtx.userPrincipal, "rejected");
+      count++;
+      if (count === targets.size) break;
+    } finally {
+      releaseJobLock(lock);
+    }
+  }
+  return count;
+}
+
 /** A host-authenticated, private chat invocation after the router's auth gates. */
-export async function runMergeReview(ctx, memoryCtx, args, lang = "en") {
+export async function runMergeReview(ctx, memoryCtx, args, lang = "en", button = null) {
   const de = lang === "de";
   const unavailable = { text: de ? "Vorschlag nicht verfügbar oder Freigabe abgelaufen." : "Proposal unavailable or confirmation expired." };
   if (memoryCtx?.chatKind !== "private" || !memoryCtx.userPrincipal || !memoryCtx.userId
@@ -137,8 +230,11 @@ export async function runMergeReview(ctx, memoryCtx, args, lang = "en") {
     }
     let payload;
     if (verb === "accept" || verb === "more") {
+      // Button tokens are held only in the authenticated one-shot ticket.
+      const state = button ? { confirmationStore: new Map(), confirmationIndex: new Map() } : confirmations();
+      if (button) rememberPendingConfirmation(state.confirmationStore, state.confirmationIndex, button.pending);
       const { pending } = completePendingConfirmation({
-        ...confirmations(),
+        ...state,
         expectedCommand: "merges-" + verb + "-" + binding, memoryCtx, nonce: input,
       });
       if (!pending?.payload) return unavailable;
@@ -146,28 +242,45 @@ export async function runMergeReview(ctx, memoryCtx, args, lang = "en") {
     }
     const id = payload?.id || input;
     if (!/^[a-f0-9]{24}$/.test(id)) return unavailable;
+    if (verb === "reject") {
+      if (!await rejectMergeProposals(ctx, memoryCtx, [id])) return unavailable;
+      return { text: de ? "Abgelehnt. Beide Erinnerungen bleiben unverändert." : "Rejected. Both memories are unchanged." };
+    }
     for await (const item of pendingProposals(ctx, memoryCtx, id)) {
       const { partition, action, outputDir, reviews, receipt } = item;
-      if (verb === "accept" || verb === "reject") {
+      if (verb === "accept") {
         ensurePrivateDir(reviews);
-        lock = acquireJobLock(join(reviews, "review.lock"));
+        lock = acquireJobLock(resolveInside(reviews, "review.lock"));
         if (existsSync(receipt)) return unavailable;
-      }
-      if (verb === "reject") {
-        claim(item, memoryCtx.userPrincipal, "rejected");
-        return { text: de ? "Abgelehnt. Beide Erinnerungen bleiben unverändert." : "Rejected. Both memories are unchanged." };
       }
       return await withPartition(ctx, memoryCtx, partition, async db => {
         const opts = { partition, requestContext: memoryCtx, logger: ctx.host.logger, outputDir, baseDbPath: ctx.baseDbPath };
         const current = await inspectCompactionProposal(db.table, action, opts);
         if (!current || (payload && payload.fingerprint !== current.fingerprint)
           || current.rows.some(row => isSuppressedType(row.type, ctx.cfg?.criticalPush?.hideTypes))) return unavailable;
-        if (verb !== "accept") return preview(memoryCtx, item, current, payload?.page || 0, binding, de);
+        // An agent-private partition can contain DMs from multiple peers.
+        // Never forward another peer’s private conversation to the owner.
+        if (button && current.rows.some(row => {
+          const chat = chatContextFromSessionKey(row.sessionKey);
+          if (chat.kind !== "direct") return false;
+          const [provider, account, , ...peer] = chat.chatKey.split(":");
+          return provider !== memoryCtx.channel || (account && account !== memoryCtx.accountId)
+            || peer.join(":") !== memoryCtx.userId;
+        })) return unavailable;
+        if (Date.now() >= item.expiresAt) {
+          expire(ctx, item);
+          return { text: t("review.expired", { lang }) };
+        }
+        if (verb !== "accept") return preview(memoryCtx, item, current, payload?.page || 0, binding, de, button);
         if (action.type === "merge") {
           const vector = await ctx.embeddings.embed(action.mergedText, { agentId: memoryCtx.agentId });
           if (!vector?.length || vector.length !== current.rows[0].vector?.length
             || !Array.from(vector).every(Number.isFinite)) return unavailable;
           opts.preparedVector = vector;
+        }
+        if (Date.now() >= item.expiresAt) {
+          expire(ctx, item);
+          return { text: t("review.expired", { lang }) };
         }
         if (db.readOnly) return unavailable;
         db.writeGate?.("compaction-review");

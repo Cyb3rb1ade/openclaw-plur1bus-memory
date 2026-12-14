@@ -449,6 +449,24 @@ describe("Reranker full 6 providers, 18 embedding profiles & re-embedding resume
     assert.equal(settingValue({ obsidianBridge: { morningReview: { enabled: false } }, morningReview: { enabled: true } }, setting), false);
   });
 
+  it("switches each Telegram review setting independently without changing the approval policy", async () => {
+    const { api, draft } = makeMutateApi({ security: { requireModelDestructiveConfirmation: true } });
+    const mutate = createSettingMutator({ api, validate: resolveEffectiveConfig });
+    const entry = draft.plugins.entries["memory-lancedb-namespaced"];
+    for (const key of ["mergePush", "modelButtons"]) {
+      const id = "review." + key;
+      assert.equal(dashboardSetting(id).defaultValue, true);
+      assert.equal(schemaNode(dashboardSetting(id).path).default, true);
+      for (const value of [false, true]) {
+        await mutate({ id, value: String(value) });
+        const effective = resolveEffectiveConfig(entry.config);
+        assert.equal(effective.review[key], value);
+        assert.equal(effective.review[key === "mergePush" ? "modelButtons" : "mergePush"], true);
+        assert.equal(effective.security.requireModelDestructiveConfirmation, true);
+      }
+    }
+  });
+
   it("exposes and validates all 17 new v7.24.0 recall and embedding switches", async () => {
     const v7240Ids = [
       "embedding.cleanText.contextual",
@@ -469,7 +487,7 @@ describe("Reranker full 6 providers, 18 embedding profiles & re-embedding resume
       "recall.adaptiveWidth.minAnchorScore",
       "recall.supersession.includeExplicitStores",
     ];
-    assert.equal(DASHBOARD_SETTINGS.length, 211);
+    assert.equal(DASHBOARD_SETTINGS.length, 213);
     for (const id of v7240Ids) {
       const setting = dashboardSetting(id);
       assert.ok(setting, `missing v7.24.0 switch ${id}`);

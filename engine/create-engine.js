@@ -128,6 +128,7 @@ import { createWarmRecallPath } from "./recall/warm-recall-path.js";
 import { recallResult } from "./recall/recall-result.js";
 import { buildSystemSupplement } from "./recall/system-supplement.js";
 import { createMemoryTools, reviewModelOperation } from "./tools/memory-tools.js";
+import { createReviewButtons } from "./commands/review-buttons.js";
 import { createModelReview } from "./tools/model-review.js";
 import { createChannelRegistry, memoryContextFromPrincipal } from "./identity/principal.js";
 import { createCheckpointStore } from "./checkpoint/checkpoint-store.js";
@@ -3472,6 +3473,10 @@ export function createEngine(host, config, testOptions = {}) {
     cfg, baseDbPath, activeRoot: embeddingGenerationLayout.activeRoot,
     review: (...args) => reviewModelOperation(internals.toolContext, ...args),
   });
+  const reviewButtons = createReviewButtons({
+    cfg, baseDbPath, neoRoot, host, modelReview, pool, sharedMemoryPool, workspacePolicyGuard,
+    createOwnerBoundNeoStore, createPartitionScopedDb, embeddings, runtimeScheduler,
+  });
   const callCommandLlm = async (messages, llmCfg) => {
     emitCommandRuntimeHook("onLlmCallContext", llmCfg?.callContext);
     return callLlm(messages, llmCfg);
@@ -3492,6 +3497,7 @@ export function createEngine(host, config, testOptions = {}) {
     contextWeightingCfg,
     sensitivityStore,
     modelReview,
+    reviewButtons,
     experienceGate,
     afterthoughtLlmCfg,
     aggregateSkillMinerRuns,
@@ -3842,6 +3848,7 @@ export function createEngine(host, config, testOptions = {}) {
     closeResources,
     collectSkillWorkshopDashboard,
     commandBodies,
+    reviewButtons,
     configuredObsidianWorkspaces,
     confirmationIndex,
     confirmationStore,
@@ -4259,6 +4266,7 @@ export function createEngine(host, config, testOptions = {}) {
   ], {
     KNOWLEDGE_LOCK_FILE,
     modelReview,
+    reviewButtons,
     appendConflictLog,
     appendCurationLog,
     callLlm,

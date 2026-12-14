@@ -528,7 +528,8 @@ export function createPlur1busCommandRunner(ctx) {
       // carries the host-resolved conversation proof.
       if (opts.memoryCtx || commandCtx.channel === "cron" || commandCtx.background || Array.isArray(commandCtx.gatewayClientScopes)
           || commandCtx.isAuthorizedSender !== true || (commandCtx.origin && commandCtx.origin !== "user")
-          || ["system", "cron", "subagent", "heartbeat", "background"].includes(commandCtx.source)
+          || commandCtx.message?.from?.is_bot === true || ["assistant", "tool"].includes(commandCtx.message?.role)
+          || ["system", "cron", "subagent", "heartbeat", "background", "assistant", "model", "tool"].includes(commandCtx.source)
           || (commandCtx.inputProvenance && commandCtx.inputProvenance.kind !== "external_user")) {
         return { text: t("plur1bus.security.origin_not_user", resolveDenialLocale(commandCtx)) };
       }

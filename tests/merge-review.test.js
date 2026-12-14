@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { MemoryDB } from "../engine/store/memory-db.js";
+import { createReviewButtons } from "../engine/commands/review-buttons.js";
 import { createPlur1busCommandRunner } from "../engine/commands/plur1bus-command.js";
 import { resolveMemoryRequestContext } from "../lib/memory-request-context.js";
 import { buildRemPartitions } from "../lib/dreaming/rem-dream.js";
@@ -282,7 +283,10 @@ it("requires a verified replacement before archiving the sources", async t => {
   assert.equal(existsSync(join(outputDir, ".adaptive-learning", "memory-aliases.jsonl")), false);
 });
 
-it("the registered host command finds daily proposals in the same private namespace and confirms under the scoped DB guard", async t => {
+for (const buttons of [false, true]) it("registered daily proposals confirm under the scoped DB guard, buttons=" + buttons, async t => {
+  const sent = [];
+  let click;
+  const peer = buttons ? "42" : "owner";
   const { default: plugin } = await import("../index.js");
   const baseDbPath = prepareWin32SharedBase(makeTempDir("merge-host-db-"));
   const workspaceDir = makeTempDir("merge-host-ws-");
@@ -304,21 +308,28 @@ it("the registered host command finds daily proposals in the same private namesp
     normalizeMessageChannel: key => key?.toLowerCase(),
   };
   plugin.register({
+    config: {
+      bindings: [{ agentId, match: { channel: "telegram", accountId: "default" } }],
+      channels: { telegram: { accounts: { default: { defaultTo: "42" } } } },
+    },
+    registerInteractiveHandler(spec) { if (spec.namespace === "plurr") click = spec.handler; },
     pluginConfig: {
+      review: { mergePush: buttons },
       baseDbPath, embedding: { provider: "local-transformers", local: { dimensions: 384 } },
       merging: { enabled: false }, neo: { enabled: false }, autoCapture: false, autoRecall: false,
-      obsidianBridge: { enabled: false }, security: { allowedUserIds: ["owner"] },
+      obsidianBridge: { enabled: false }, security: { allowedUserIds: [peer] },
     },
     logger: { info() {}, debug() {}, warn() {}, error() {} },
-    runtime: { agent: { resolveAgentWorkspaceDir: async () => workspaceDir } },
+    runtime: { agent: { resolveAgentWorkspaceDir: async () => workspaceDir },
+      channel: { outbound: { loadAdapter: async () => ({ sendPayload: async msg => sent.push(msg) }) } } },
     resolvePath: path => path, registerCommand: c => commands.push(c),
     registerTool() {}, registerService() {}, on(event, fn) { if (event === "gateway_stop") stops.push(fn); },
   }, { importRouting: async () => routing });
   t.after(async () => { for (const fn of stops) await fn(); });
   const { handler } = commands.find(c => c.name === "plur1bus");
   const command = async args => (await handler({
-    agentId, senderId: "owner", channel: "telegram", accountId: "default", isAuthorizedSender: true,
-    sessionKey: "agent:agent-a:telegram:direct:owner", from: "telegram:direct:owner", to: "telegram:direct:owner",
+    agentId, senderId: peer, channel: "telegram", accountId: "default", isAuthorizedSender: true,
+    sessionKey: "agent:agent-a:telegram:direct:" + peer, from: "telegram:direct:" + peer, to: "telegram:direct:" + peer,
     getCurrentConversationBinding: () => null, args: "curation merges " + args,
   })).text;
   const run = await handler({ agentId, channel: "cron", args: "internal consolidate-daily" });
@@ -327,7 +338,14 @@ it("the registered host command finds daily proposals in the same private namesp
   assert.ok(id, JSON.stringify({ run, list }));
   const preview = await command("preview " + id);
   assert.match(preview, /Duplicate report/);
-  const reply = await command("accept " + accept(preview));
+  assert.equal(sent.length, buttons ? 1 : 0);
+  let reply;
+  if (buttons) {
+    assert.match(sent[0].text, /Duplicate report/);
+    const payload = sent[0].payload.channelData.telegram.buttons[0][0].callback_data.slice(6);
+    await click({ auth: { isAuthorizedSender: true }, isGroup: false, senderId: peer, conversationId: peer,
+      accountId: "default", callback: { payload }, respond: { editMessage: async m => { reply = m.text; } } });
+  } else reply = await command("accept " + accept(preview));
   assert.match(reply, /Accepted|Angenommen/);
   assert.doesNotMatch(await command("list"), new RegExp(id));
 });
@@ -390,4 +408,42 @@ it("similar wording alone is advisory and does not establish a contradiction", a
   assert.match(preview, /Record similarity, keep both/);
   assert.match(await command("accept " + accept(preview)), /^Accepted/);
   assert.equal(await db.table.countRows("status = 'active'"), 2);
+});
+
+it("a pushed merge reveals both sources and exact output, then uses the normal audit and receipt", async t => {
+  const { ctx, command, a, b, memoryCtx, db, outputDir } = await fixture(t, { daily: true });
+  const id = parseId(await command());
+  let card;
+  ctx.host.capabilities = { reviewTransport: { owner: async () => ({ memoryCtx, send: m => { card = m; } }) } };
+  await createReviewButtons(ctx).pushMerges(memoryCtx.agentId, new Set([id]));
+  for (const text of [a.text, b.text, MERGED]) assert.ok(card.text.includes(JSON.stringify(text)));
+  assert.doesNotMatch(card.text, /merges accept/);
+  const payload = card.buttons[0][0].callback_data.slice(6);
+  resetProcessSingleton("plur1bus.merge-review.v1");
+  const reply = await createReviewButtons(ctx).click({
+    payload, senderId: memoryCtx.userId, chatId: memoryCtx.chatId, accountId: memoryCtx.accountId,
+  });
+  assert.match(reply.text, /Angenommen/);
+  assert.equal((await db.getById(a.id)).status, "archived");
+  assert.equal((await db.getById(b.id)).status, "archived");
+  assert.equal((await db.getById(audit(ctx).mergedId)).text, MERGED);
+  assert.match(readFileSync(join(outputDir, "merge-reviews", id + ".jsonl"), "utf8"), /accepted/);
+});
+
+it("expiry while preparing a merge prevents the first write and a repeat on the following run", async t => {
+  const { ctx, command, entry, db, opts, journal } = await fixture(t, { daily: true });
+  const id = parseId(await command());
+  const nonce = accept(await command("preview " + id));
+  const before = readFileSync(journal, "utf8");
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  ctx.embeddings.embed = async () => {
+    now = entry.proposedAt + 86_400_000;
+    return [0, 1];
+  };
+  assert.match(await command("accept " + nonce), /expired/);
+  assert.equal(audit(ctx).event, "compaction.review.expired");
+  assert.equal(await db.table.countRows("status = 'active'"), 2);
+  assert.equal((await runConsolidation(db, "agent-a", { ...opts, compactionLlmCfg: {} })).compaction.proposalsPersisted, 0);
+  assert.equal(readFileSync(journal, "utf8"), before);
 });

@@ -2,7 +2,7 @@
   "id": "memory-lancedb-namespaced",
   "name": "PLUR1BUS Memory: Make your agent yours",
   "description": "PLUR1BUS neo-arch cognitive memory augment with per-agent LanceDB memory, OpenClaw-native turn journal, provenance, curation, recall, emotion-aware retrieval, ACL-scoped access, temporal reasoning, and meta-cognition.",
-  "version": "7.28.0",
+  "version": "7.29.0",
   "kind": "memory",
   "controlUi": {
     "entry": "dist/control-ui/jev-key/index.js"
@@ -102,6 +102,14 @@
     }
   },
   "uiHints": {
+    "review.mergePush": {
+      "label": "Merge-Vorschläge per Telegram / Telegram merge proposals",
+      "help": "Neue Merge-Vorschläge zur Prüfung an den Telegram-Privatchat des Besitzers senden. / Send new merge proposals to the owner's private Telegram chat."
+    },
+    "review.modelButtons": {
+      "label": "Knöpfe für Modellvorschläge / Model review buttons",
+      "help": "Private Bestätigungskarten für memory_forget und interaktives knowledge_update senden. / Send private confirmation cards for memory_forget and interactive knowledge_update."
+    },
     "embedding.apiKey": {
       "label": "Embedding API Key",
       "sensitive": true,
@@ -4811,6 +4819,23 @@
           }
         },
         "description": "Critical push, which classifies recent memories and sends urgent findings to the operator, with a daily limit, hidden memory types, buttons and a model route."
+      },
+      "review": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "mergePush": {
+            "type": "boolean",
+            "default": true,
+            "description": "Send new merge proposals to the owner's private Telegram chat."
+          },
+          "modelButtons": {
+            "type": "boolean",
+            "default": true,
+            "description": "Send private confirmation cards for memory_forget and interactive knowledge_update."
+          }
+        },
+        "description": "Private Telegram review cards. Turning off delivery does not disable human approval or the 24-hour expiry."
       },
       "dailyConsolidation": {
         "type": "object",

@@ -239,6 +239,12 @@ function knowledgePreview(draft, de) {
   return lines.join("\n");
 }
 
+// Persist the proposed file and source fingerprints only. The prior file
+// and the source cards for the diff come from a fresh authorized read.
+function knowledgeDigest(value) {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
 /**
  * Revalidate and preview, or commit exactly the reviewed change. The live
  * command registration owns all capabilities, even if the tool's registration
@@ -281,12 +287,16 @@ export async function reviewModelOperation(ctx, memoryCtx, draft, authorize, de 
     if (!lock) return null;
     try {
       const latest = ctx.readKnowledgePendingSnapshot(workspaceDir, { readOnly: true }).pending.filter(p => p.sourceAgent === agentId);
-      if (JSON.stringify(latest) !== JSON.stringify(draft.agentPending)) return null;
+      if (knowledgeDigest(latest) !== draft.pendingHash) return null;
       const fresh = await loadKnowledgeSources(ctx, memoryCtx, draft.workspaceKey, reader, latest);
       const path = resolveInside(workspaceDir, "memory", "KNOWLEDGE.md");
+      const initialFile = existsSync(path) ? readFileSync(path, "utf8") : null;
       if (JSON.stringify(fresh.staleKeys) !== JSON.stringify(draft.staleKeys)
-          || JSON.stringify(fresh.texts) !== JSON.stringify(draft.texts)
-          || (existsSync(path) ? readFileSync(path, "utf8") : null) !== draft.initialFile) return null;
+          || knowledgeDigest(fresh.texts) !== draft.sourceHash
+          || knowledgeDigest(initialFile) !== draft.fileHash) return null;
+      const verified = draft.verifiedIds.map(id => fresh.texts.find(row => row.id === id));
+      if (verified.some(row => !row)) return null;
+      draft = { ...draft, verified, initialFile, missing: Array(draft.missingCount) };
       if (!authorize) return knowledgePreview(draft, de);
       const max = ctx.experienceGate?.value(agentId, "schicht15.maxPromotionsPerRun", ctx.schicht15MaxPromotions) ?? ctx.schicht15MaxPromotions;
       const limit = checkMaxPromotions(workspaceDir, draft.workspaceKey, agentId, max);
@@ -402,7 +412,7 @@ export function createMemoryTools(ctx) {
     });
     const modelDestructiveToolsAllowed = () => (cfg.security?.allowModelDestructiveMemoryOps !== false);
     const requireReview = cfg.security?.requireModelDestructiveConfirmation !== false;
-    const propose = (options) => ctx.modelReview?.propose({ memoryCtx, ...options })
+    const propose = (options) => ctx.modelReview?.propose({ memoryCtx, ...options }, ctx.reviewButtons?.pushModel)
       ?? { content: [{ type: "text", text: "Human review unavailable. No change made." }] };
     const blockModelDestructiveTool = (toolName) => ({
       content: [{
@@ -907,7 +917,7 @@ export function createMemoryTools(ctx) {
               return { content: [{ type: "text", text: "Invalid memory search query." }] };
             }
             const lease = requireReview ? "withAuthoritativeReadDb" : "withWriteDb";
-            return await pool[lease](agentId, async (db) => {
+            const outcome = await pool[lease](agentId, async (db) => {
             if (requireReview && await db.init() === false) {
               return { content: [{ type: "text", text: "No matching memory found." }] };
             }
@@ -963,7 +973,7 @@ export function createMemoryTools(ctx) {
             const forget = async (card, via) => {
               const memoryId = safeUuid(card.id);
               if (requireReview) {
-                return propose({ tool: "memory_forget", memoryId, via, revision: forgetRevision(card) });
+                return { proposal: { tool: "memory_forget", memoryId, via, revision: forgetRevision(card) } };
               }
               try {
                 const query = via === "query" ? params.query.slice(0, 200) : undefined;
@@ -1043,6 +1053,7 @@ export function createMemoryTools(ctx) {
             }
             return { content: [{ type: "text", text: "Provide query or memoryId." }] };
             });
+            return outcome.proposal ? propose(outcome.proposal) : outcome;
           } catch (err) {
             return { content: [{ type: "text", text: `Memory forget failed: ${String(err)}` }] };
           }
@@ -1114,7 +1125,7 @@ export function createMemoryTools(ctx) {
             if (texts.length === 0 && staleKeys.length === 0) return noPending();
           }
 
-          return pool[needsApproval && pool.withAuthoritativeReadDb ? "withAuthoritativeReadDb" : "withWriteDb"](agentId, async (db) => {
+          const outcome = await pool[needsApproval && pool.withAuthoritativeReadDb ? "withAuthoritativeReadDb" : "withWriteDb"](agentId, async (db) => {
           // Take a fresh snapshot before the knowledge lock, in case another
           // promotion completed between the read-only preflight and this run.
           const agentPending = pendingForAgent(backgroundTurn || needsApproval);
@@ -1295,7 +1306,11 @@ export function createMemoryTools(ctx) {
               const text = commitKnowledge(ctx, memoryCtx, draft, false);
               return { content: [{ type: "text", text }] };
             }
-            return propose({ tool: "knowledge_update", ...draft, initialFile, agentPending, texts });
+            return { proposal: {
+              tool: "knowledge_update", workspaceKey, staleKeys, finalContent, runStartedAt,
+              verifiedIds: sourceMemoryIds, missingCount: missing.length,
+              fileHash: knowledgeDigest(initialFile), pendingHash: knowledgeDigest(agentPending), sourceHash: knowledgeDigest(texts),
+            } };
           } catch (err) {
             // Die Ursache stand bisher nur im strukturierten Teil, der nicht
             // serialisiert wird — im Log blieb eine Meldung ohne Aussage, und
@@ -1319,6 +1334,7 @@ export function createMemoryTools(ctx) {
             try { knowledgeLock?.release(); } catch (_e) { dbg(_e); }
           }
           });
+          return outcome.proposal ? propose(outcome.proposal) : outcome;
         },
       },
     ];
