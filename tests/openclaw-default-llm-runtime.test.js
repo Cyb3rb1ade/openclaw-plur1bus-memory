@@ -135,6 +135,7 @@ async function seedMemory(pluginModule, baseDbPath, agentId, overrides = {}) {
     createdAt: Date.now(),
     storedBy: agentId,
     origin: overrides.origin || "dm",
+    sessionKey: overrides.sessionKey || "",
     epistemicStatus: overrides.epistemicStatus || "",
     type: overrides.type || "",
     status: "active",
@@ -390,7 +391,8 @@ test("Obsidian command merge uses its session-bound runtime without agentId", as
   });
 
   const pluginModule = await loadFreshPlugin();
-  await seedMemory(pluginModule, baseDbPath, agentId);
+  const sessionKey = `agent:${agentId}:telegram:default:direct:command-owner`;
+  await seedMemory(pluginModule, baseDbPath, agentId, { sessionKey });
   const api = createApi(baseDbPath, {
     duplicateThreshold: 0.9999,
     merging: { enabled: true, autoApply: true },
@@ -430,15 +432,15 @@ test("Obsidian command merge uses its session-bound runtime without agentId", as
     senderId: "command-owner",
     channel: "telegram",
     accountId: "default",
-    sessionKey: `agent:${agentId}:main`,
-    from: "telegram:command-private",
-    to: "telegram:command-private",
+    sessionKey,
+    from: "telegram:command-owner",
+    to: "telegram:command-owner",
     config: { workspaceDir },
     getCurrentConversationBinding: () => null,
     runtimeContext: { llm: sessionRuntime },
     message: {
       from: { id: "command-owner" },
-      chat: { id: "command-private", type: "private" },
+      chat: { id: "command-owner", type: "private" },
     },
   });
 
