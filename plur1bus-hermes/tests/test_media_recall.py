@@ -224,3 +224,26 @@ def test_cli_workspace_sentinel_never_authorizes_other_sessions(media_runtime, t
         assert bool(calls) == allowed
     finally:
         provider.shutdown()
+
+
+def test_only_newly_opted_in_private_recall_can_warm_prepared_service(media_runtime, monkeypatch):
+    from plur1bus_hermes import litert_embedding, litert_service
+    runtime, _, _ = media_runtime
+    starts = []
+    def offline(*args):
+        raise litert_embedding.ServiceOffline("offline")
+    monkeypatch.setattr(litert_embedding.LiteRTEmbedding, "_request", offline)
+    monkeypatch.setattr(litert_service, "service_status", lambda view: "available")
+    monkeypatch.setattr(litert_service, "ensure_service", lambda view: starts.append(view.profile) or "starting")
+    runtime.recall("a red apple", automatic=True, session_id="cli")
+    assert not starts
+    runtime.config["mediaSpace"]["recall"]["startOnDemand"] = True
+    runtime.config["_hermesRoutedSession"] = True
+    runtime.recall("a red apple", automatic=True, session_id="cli")
+    assert not starts
+    runtime.config["_hermesRoutedSession"] = False
+    runtime.recall("a red apple", automatic=True, session_id="cli")
+    assert starts == ["p1"]
+    monkeypatch.setattr(litert_service, "service_status", lambda view: "missing_model")
+    runtime.recall("a red apple", automatic=True, session_id="cli")
+    assert starts == ["p1"]

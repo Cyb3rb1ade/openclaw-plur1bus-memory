@@ -7,6 +7,12 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.29.2-hermes.1] — 2026-12-14
+
+- **Medien einrichten** – Desktop und Dashboard zeigen fehlende Voraussetzungen direkt am jeweiligen Schalter. Beim Einschalten können alle noch fehlenden Werte zusammen geprüft und gespeichert werden. Bestehende Einstellungen bleiben erhalten.
+- **Lokale Suche** – Nach Bestätigung lädt die Oberfläche das geprüfte EmbeddingGemma-2-Modell und bei Bedarf das passende LiteRT-LM-SDK. Ein vorbereiteter Dienst lässt sich aus der Oberfläche starten und wird bei Bedarf von einer angeforderten Medienoperation gestartet. Der Textanbieter bleibt unverändert.
+- **Schwellen kalibrieren** – Ein ausgewählter Suchtreffer liefert einen Vorschlag für die Mindestähnlichkeit des Formats und die relative Schwelle für beide Formate. Erst nach Bestätigung werden diese beiden Werte im aktiven Profil gespeichert.
+
 ## [7.29.2-hermes.0] — 2026-12-14
 
 - **Chat-Trennung** – Hermes bestimmt die Sitzung beim Speichern. Duplikate, Widersprüche und Zusammenführungen berücksichtigen die Herkunft der Karten. Fehlermeldungen enthalten keine Kartentexte oder Modellbegründungen.

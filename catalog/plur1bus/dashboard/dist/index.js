@@ -82,10 +82,35 @@ function ValueEditor({ setting, busy, preview }) {
       onClick: () => preview(setting.id, setting.editor === 'text' ? draft : value) }, tr('Review', 'Prüfen')));
 }
 
-function MediaPanel({ call, openSettings }) {
+function mediaServiceHint(state) {
+  switch (state) {
+    case 'ready': return tr('LiteRT-LM is ready.', 'LiteRT-LM ist bereit.');
+    case 'available': return tr('LiteRT-LM starts locally when needed. You can also start it now.',
+      'LiteRT-LM startet bei Bedarf lokal. Du kannst den Dienst auch jetzt starten.');
+    case 'start_failed': return tr('LiteRT-LM failed to start. Check the model checksum and SDK, then start it again.',
+      'LiteRT-LM konnte nicht starten. Prüfe Modellprüfsumme und SDK und starte den Dienst erneut.');
+    case 'starting': return tr('LiteRT-LM is starting. Refresh in a moment.',
+      'LiteRT-LM startet. Bitte gleich noch einmal aktualisieren.');
+    case 'preparing': return tr('Preparing LiteRT-LM. Refresh in a few minutes to check the download.',
+      'LiteRT-LM wird eingerichtet. Aktualisiere in ein paar Minuten, um den Download zu prüfen.');
+    case 'prepare_failed': return tr('Setup failed. Check disk space and network access, then retry.',
+      'Einrichtung fehlgeschlagen. Prüfe Speicherplatz und Internetverbindung und versuche es erneut.');
+    case 'missing_model': return tr('Model missing in the main Hermes folder', 'Modell fehlt im Hermes-Hauptordner') +
+      ' · plur1bus/litert/embeddinggemma-2-740m.litertlm';
+    case 'missing_sdk': return tr('Missing local dependency', 'Lokale Abhängigkeit fehlt') + ' · litert-lm-api==0.20.1';
+    case 'unsupported': return tr('Local media search requires Apple Silicon or Linux.',
+      'Die lokale Mediensuche benötigt Apple Silicon oder Linux.');
+    case 'unavailable': return tr('LiteRT-LM is unavailable. Check the local service and its socket permissions.',
+      'LiteRT-LM ist nicht erreichbar. Prüfe den lokalen Dienst und die Zugriffsrechte auf den Socket.');
+    default: return '';
+  }
+}
+
+function MediaPanel({ call, openSettings, onCalibrated }) {
   const [report, setReport] = React.useState(null);
   const [rows, setRows] = React.useState([]);
   const [query, setQuery] = React.useState('');
+  const [searched, setSearched] = React.useState('');
   const [file, setFile] = React.useState(null);
   const [pending, setPending] = React.useState(null);
   const [busy, setBusy] = React.useState(false);
@@ -94,11 +119,14 @@ function MediaPanel({ call, openSettings }) {
   const names = { delete: tr('Archive file', 'Datei archivieren'), purge: tr('Clean up expired items', 'Abgelaufene Einträge bereinigen'),
     reembed: tr('Rebuild vectors', 'Vektoren neu berechnen'), rollback: tr('Restore previous vectors', 'Vorige Vektoren wiederherstellen'),
     discard: tr('Delete previous vectors permanently', 'Vorige Vektoren endgültig löschen') };
-  async function run(verb, payload = {}) {
-    if (busy) return;
-    setBusy(true);
-    setMessage('');
+  function resetSelection() {
     setPending(null);
+    setMessage('');
+  }
+  async function run(verb, payload = {}) {
+    if (!mounted.current || busy) return;
+    setBusy(true);
+    resetSelection();
     try {
       if (verb === 'upload') {
         if (!file || file.size < 1 || file.size > 12582912) throw new Error('invalid size');
@@ -110,22 +138,56 @@ function MediaPanel({ call, openSettings }) {
       }
       const result = await call(verb, payload);
       if (!mounted.current) return;
+      if (verb !== 'status' && result?.service && Object.keys(result).length === 1) {
+        setReport({ ...report, service: result.service });
+        if (verb !== 'start' && verb !== 'prepare') setMessage(tr(
+          'Action incomplete. Refresh when the service is ready and try again.',
+          'Aktion noch offen. Aktualisiere, sobald der Dienst bereit ist, und versuche es erneut.'));
+        return;
+      }
+      if (verb === 'start' || verb === 'prepare') throw new Error('Missing service status');
+      if (verb === 'calibrate') {
+        if (payload.confirm) {
+          if (result?.saved !== true) throw new Error('Missing save receipt');
+          onCalibrated?.();
+          setMessage(tr('Thresholds saved. Restart the gateway to apply them.',
+            'Schwellen gespeichert. Starte das Gateway neu, damit sie wirksam werden.'));
+          return;
+        }
+        const row = rows.find(item => item.id === payload.id);
+        const percent = n => Number.isInteger(n) && n >= 1 && n <= 100;
+        if (!row || row.modality !== result?.modality || !['image', 'audio'].includes(row.modality) ||
+            !percent(result.minimum) || !percent(result.relative) || !result.revision || typeof result.revision !== 'string') {
+          setMessage(tr('No usable measurement. Search again and choose a relevant match.',
+            'Keine brauchbare Messung. Suche erneut und wähle einen passenden Treffer.'));
+          return;
+        }
+        setPending({ verb, row, query: payload.query, estimate: result });
+        return;
+      }
       if (verb === 'search' || verb === 'list') {
+        if (!Array.isArray(result?.rows)) throw new Error('Missing search results');
+        setSearched(verb === 'search' ? payload.query : '');
         setRows(result.rows);
         return;
       }
       const status = verb === 'status' ? result : await call('status', {});
       if (!mounted.current) return;
       setReport(status);
+      setSearched('');
       setRows([]);
       if (status.enabled && status.rows) {
         const recent = await call('list', { limit: 10 });
-        if (mounted.current) setRows(recent.rows);
+        if (!mounted.current) return;
+        setRows(recent.rows);
       }
       if (verb !== 'status') setMessage(result.shadow ? tr('File checked. Nothing stored.', 'Datei geprüft. Nichts gespeichert.')
         : result.duplicate ? tr('Already in this library.', 'Bereits in diesem Medienraum.') : tr('Done.', 'Erledigt.'));
     } catch {
-      if (mounted.current) setMessage(tr('Could not complete the action. Check profile permissions, limits and the local LiteRT-LM service.',
+      if (mounted.current) setMessage(verb === 'calibrate'
+        ? tr('Could not confirm the thresholds. Refresh, search and review the match again.',
+          'Die Schwellen konnten nicht bestätigt werden. Aktualisiere, suche und prüfe den Treffer erneut.')
+        : tr('Could not complete the action. Check profile permissions, limits and the local LiteRT-LM service.',
         'Aktion fehlgeschlagen. Profilrechte, Grenzwerte und lokalen LiteRT-LM-Dienst prüfen.'));
     } finally {
       if (mounted.current) setBusy(false);
@@ -136,47 +198,171 @@ function MediaPanel({ call, openSettings }) {
     void run('status');
     return () => { mounted.current = false; };
   }, []);
+  const cancel = h('button', { type: 'button', onClick: resetSelection }, tr('Cancel', 'Abbrechen'));
+  function calibrationReview({ row, query, estimate }) {
+    const label = row.modality === 'image' ? tr('Image threshold', 'Bildschwelle') : tr('Audio threshold', 'Audioschwelle');
+    return h('div', { className: 'pb-review', role: 'region', 'aria-label': tr('Review thresholds', 'Schwellen prüfen') },
+      h('strong', null, label + ' ' + estimate.minimum + '% · ' +
+        tr('Relative threshold across formats', 'Relative Schwelle für alle Formate') + ' ' + estimate.relative + '%'),
+      h('p', null, tr('Measured from one example', 'Gemessen an einem Beispiel') + ' · “' + query + '” → ' + (row.label || row.id)),
+      h('p', null, tr('These percentages use this match’s score and its ratio to the best score, rounded down. Saving only sets these two thresholds. It leaves automatic recall unchanged. Restart the gateway to apply them.',
+        'Grundlage sind der Trefferwert und sein Verhältnis zum besten Treffer, jeweils abgerundet. Du speicherst nur diese beiden Schwellen. Der automatische Abruf bleibt wie eingestellt. Starte danach das Gateway neu.')),
+      onCalibrated ? h('p', null, tr('Settings will reload. Review pending edits again.',
+        'Die Einstellungen werden neu geladen. Prüfe offene Änderungen danach erneut.')) : null,
+      h('div', { className: 'pb-actions' }, cancel, h('button', { type: 'button', disabled: busy,
+        onClick: () => run('calibrate', { query, id: row.id, revision: estimate.revision, confirm: true }) },
+      tr('Save thresholds', 'Schwellen speichern'))));
+  }
   const action = (verb, row) => h('button', { type: 'button', disabled: busy, key: verb,
-    onClick: () => setPending({ verb, row }) }, names[verb]);
+    onClick: () => { setMessage(''); setPending({ verb, row }); } }, names[verb]);
   return h('section', { className: 'pb-media', id: 'pb-media', tabIndex: -1, 'aria-busy': busy },
     h('h2', null, tr('Media library', 'Medienraum')),
     h('p', { className: 'pb-setting-help' }, tr('Search local images and audio with text. EmbeddingGemma 2 runs on the shared LiteRT-LM service. Files stay in this profile.',
       'Lokale Bilder und Audio per Text finden. EmbeddingGemma 2 läuft im gemeinsamen LiteRT-LM-Dienst. Dateien bleiben in diesem Profil.')),
     h('div', { className: 'pb-actions' },
-      h('button', { type: 'button', onClick: openSettings }, tr('Media settings', 'Medieneinstellungen')),
+      h('button', { type: 'button', disabled: busy, onClick: event => { resetSelection(); openSettings(event); } }, tr('Media settings', 'Medieneinstellungen')),
       h('button', { type: 'button', disabled: busy, onClick: () => run('status') }, tr('Refresh', 'Aktualisieren'))),
     h('p', { role: 'status' }, busy ? tr('Working…', 'Wird verarbeitet…') : message),
-    report && !report.enabled ? h('p', null, tr('Off for this profile. Choose formats and save limits in Settings.', 'Für dieses Profil aus. Formate und Grenzen in den Einstellungen festlegen.')) : null,
+    report && !report.enabled ? h('p', null, tr('Enable the media library and choose formats in Media settings, then refresh here.', 'Aktiviere den Medienraum und wähle die Formate in den Medieneinstellungen. Aktualisiere danach diese Ansicht.')) : null,
     report?.enabled ? h('div', null,
+      report.service ? h('p', { role: 'status', className: 'pb-setting-help' }, mediaServiceHint(report.service)) : null,
+      ['available', 'start_failed'].includes(report.service) ? h('button', { type: 'button', disabled: busy,
+        onClick: () => run('start', { confirm: true }) }, tr('Start LiteRT-LM', 'LiteRT-LM starten')) : null,
+      ['missing_model', 'missing_sdk', 'prepare_failed'].includes(report.service) && pending?.verb !== 'prepare'
+        ? h('button', { type: 'button', disabled: busy, onClick: () => { setMessage(''); setPending({ verb: 'prepare' }); } },
+          tr('Set up LiteRT-LM', 'LiteRT-LM einrichten')) : null,
+      pending?.verb === 'prepare' ? h('div', { className: 'pb-review', role: 'region',
+        'aria-label': tr('Review download', 'Download prüfen') },
+        h('p', null, tr('Download the missing model and SDK from huggingface.co and files.pythonhosted.org (up to about 514 MB). All profiles share the local service. No profile data is sent. Your text model stays unchanged.',
+          'Fehlendes Modell und SDK von huggingface.co und files.pythonhosted.org herunterladen (bis zu ca. 514 MB). Alle Profile teilen sich den lokalen Dienst. Es werden keine Profildaten gesendet. Dein Textmodell bleibt unverändert.')),
+        h('a', { href: 'https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm',
+          target: '_blank', rel: 'noopener noreferrer' }, tr('Model information and terms', 'Modellinformationen und Bedingungen')),
+        h('div', { className: 'pb-actions' }, cancel, h('button', { type: 'button', disabled: busy,
+          onClick: () => run('prepare', { confirm: true }) }, tr('Download and set up', 'Herunterladen und einrichten')))) : null,
       h('dl', { className: 'pb-media-grid' }, field(tr('Images', 'Bilder'), report.images), field('Audio', report.audio),
         field(tr('Storage', 'Speicher'), (report.bytes / 1048576).toFixed(2) + ' MiB'),
         field(tr('Archived', 'Archiviert'), report.archived), field(tr('Expired', 'Abgelaufen'), report.expired)),
       report.needsReembed ? h('p', { role: 'alert' }, tr('The model changed. Rebuild vectors before searching.', 'Modell geändert. Vor der Suche Vektoren neu berechnen.')) : null,
       report.mode !== 'off' ? h('div', { className: 'pb-actions' },
         h('input', { type: 'file', disabled: busy, accept: '.jpg,.jpeg,.png,.wav', 'aria-label': tr('Select JPEG, PNG or WAV', 'JPEG, PNG oder WAV wählen'),
-          onChange: e => setFile(e.target.files?.[0] || null) }),
+          onChange: e => { resetSelection(); setFile(e.target.files?.[0] || null); } }),
         h('button', { type: 'button', disabled: !file || busy, onClick: () => run('upload') },
           report.mode === 'shadow' ? tr('Check without saving', 'Ohne Speichern prüfen') : tr('Import into this profile', 'In dieses Profil importieren'))) : null,
       h('form', { className: 'pb-actions', onSubmit: e => { e.preventDefault(); void run(query.trim() ? 'search' : 'list', query.trim() ? { query: query.trim() } : {}); } },
-        h('input', { type: 'search', value: query, maxLength: 500, 'aria-label': tr('Find media', 'Medien suchen'),
-          placeholder: tr('Describe an image or sound', 'Bild oder Ton beschreiben'), onChange: e => setQuery(e.target.value) }),
+        h('input', { type: 'search', disabled: busy, value: query, maxLength: 500, 'aria-label': tr('Find media', 'Medien suchen'),
+          placeholder: tr('Describe an image or sound', 'Bild oder Ton beschreiben'), onChange: e => {
+            resetSelection();
+            setSearched('');
+            setQuery(e.target.value);
+          } }),
         h('button', { type: 'submit', disabled: busy }, query.trim() ? tr('Search', 'Suchen') : tr('Recent items', 'Letzte Einträge'))),
       h('ul', null, ...rows.map(row => h('li', { key: row.id },
         h('strong', null, row.label || row.modality), h('small', null, (row.modality === 'image' ? tr('Image', 'Bild') : 'Audio') + ' · ' + Math.ceil(row.bytes / 1024) + ' KiB' +
-          (Number.isFinite(row.score) ? ' · ' + row.score.toFixed(3) : '')), action('delete', row)))),
+          (Number.isFinite(row.score) ? ' · ' + row.score.toFixed(3) : '')),
+        searched && Number.isFinite(row.score) ? h('button', { type: 'button', disabled: busy,
+          onClick: () => run('calibrate', { query: searched, id: row.id }) },
+        tr('Calibrate from this match', 'Mit diesem Treffer kalibrieren')) : null,
+        action('delete', row),
+        pending?.verb === 'calibrate' && pending.row.id === row.id ? calibrationReview(pending) : null))),
       !rows.length && !busy ? h('p', null, tr('No results.', 'Keine Treffer.')) : null,
       h('details', null, h('summary', null, tr('Storage and recovery', 'Speicher und Wiederherstellung')),
         h('div', { className: 'pb-actions' }, action('purge'), action('reembed'), report.canRollback ? action('rollback') : null, report.hasPrevious ? action('discard') : null)),
-      pending ? h('div', { className: 'pb-review', role: 'alert' },
+      pending && names[pending.verb] ? h('div', { className: 'pb-review', role: 'alert' },
         h('p', null, names[pending.verb] + ' · ' + (pending.row?.label || pending.row?.id || tr('Current profile', 'Aktuelles Profil'))),
-        h('button', { type: 'button', onClick: () => setPending(null) }, tr('Cancel', 'Abbrechen')),
+        cancel,
         h('button', { type: 'button', onClick: () => run(pending.verb, { confirm: true, ...(pending.row ? { id: pending.row.id } : {}) }) },
           tr('Confirm', 'Bestätigen'))) : null) : null);
 }
 
-  function SettingsPanel() {
+// The two standalone clients receive the same profile-scoped plan with their settings.
+function mediaPlan(setting, fields) {
+  if (!setting?.setup) return null;
+  const { blocked, missing, service } = setting.setup;
+  const proposed = missing.map(id => fields.find(field => field.id === id));
+  const incomplete = proposed.some(field => !field?.suggestion || !Number.isSafeInteger(field.value));
+  const notes = [];
+  if (blocked.includes('library')) notes.push(tr('Enable the media library first.', 'Aktiviere zuerst den Medienraum.'));
+  if (blocked.includes('format')) notes.push(tr('Choose Images or Audio.', 'Wähle Bilder oder Audio.'));
+  if (incomplete) notes.push(tr('Reload settings to see all limits.', 'Lade die Einstellungen neu, um alle Grenzwerte zu sehen.'));
+  else if (!blocked.length && service !== 'unsupported' && proposed.length) {
+    notes.push(tr('Choose On to review these suggested values together', 'Wähle An, um diese Vorschläge gemeinsam zu prüfen') +
+      ' · ' + proposed.map(field => field.label || field.id).join(', '));
+  }
+  if (service === 'available') {
+    notes.push(tr('LiteRT-LM starts locally on demand.', 'LiteRT-LM startet bei Bedarf lokal.'));
+  } else if (service === 'missing_model' || service === 'missing_sdk') {
+    notes.push(tr('Set up LiteRT-LM in Media to use search and import.', 'Richte LiteRT-LM für Suche und Import unter Medien ein.'));
+  } else if (service !== 'disabled' && service !== 'ready') notes.push(mediaServiceHint(service));
+  return { blocked: Boolean(blocked.length || incomplete || service === 'unsupported'), proposed, hint: notes.filter(Boolean).join('\n') };
+}
+
+function mediaHint(setting, fields) {
+  const hint = mediaPlan(setting, fields)?.hint;
+  return hint ? h('span', { className: 'pb-setup-hint' }, hint) : null;
+}
+
+function settingSelect(setting, fields, review, preview, attributes) {
+  const plan = mediaPlan(setting, fields);
+  const pending = plan && review?.identifier === setting.id;
+  const selected = pending ? (review.value === 'on-with-defaults' ? 'on' : review.value) : setting.value;
+  return h('select', { ...attributes, value: String(setting.choices.indexOf(selected)),
+    onChange: event => {
+      const value = setting.choices[Number(event.target.value)];
+      if (value === 'on' && plan?.blocked) return;
+      return preview(setting.id, value === 'on' && plan?.proposed.length ? 'on-with-defaults' : value);
+    } },
+  ...setting.choices.map((value, index) => h('option', { key: index, value: String(index), disabled: value === 'on' && Boolean(plan?.blocked) },
+    value === '' ? tr('Inherit default', 'Standard übernehmen') : value === true ? tr('Enabled', 'An')
+      : value === false ? tr('Disabled', 'Aus') : setting.choiceLabels?.[value] || String(value))));
+}
+
+function mediaReview(setting, fields, review) {
+  if (!setting.setup || review.value !== 'on-with-defaults') return null;
+  const plan = mediaPlan(setting, fields);
+  if (plan.blocked) return null;
+  const formatter = new Intl.NumberFormat(tr('en', 'de'));
+  return h('div', null,
+    h('p', null, tr('The following suggestions will be saved together. Your existing values stay unchanged.',
+      'Diese Vorschläge werden gemeinsam gespeichert. Deine bisherigen Werte bleiben erhalten.')),
+    h('dl', { className: 'pb-media-limits' }, ...plan.proposed.map(field => h('div', { key: field.id },
+      h('dt', null, field.label || field.id), h('dd', null, formatter.format(field.value))))),
+    setting.id === 'mediaSpace.recall.mode' ? h('p', null, tr(
+      'These are starting values. Calibrate thresholds with your own searches in Media.',
+      'Das sind Startwerte. Kalibriere die Schwellen mit eigenen Suchanfragen unter Medien.')) : null);
+}
+
+function settingConfirmed(before, latest, change) {
+  if (latest.profile !== before.profile || latest.agentId !== before.agentId) return false;
+  const mode = latest.settings?.find(field => field.id === change.identifier);
+  if (change.value !== 'on-with-defaults' || !change.identifier.startsWith('mediaSpace.')) return mode?.value === change.value;
+  const plan = mediaPlan(before.settings.find(field => field.id === change.identifier), before.settings);
+  return mode?.value === 'on' && mode.setup?.missing?.length === 0 && plan?.proposed.length > 0 &&
+    plan.proposed.every(field => {
+      const saved = latest.settings.find(item => item.id === field.id);
+      return saved?.value === field.value && saved.suggestion === false;
+    });
+}
+
+function mediaFormatHint(identifier, value, fields) {
+  if (!identifier.startsWith('mediaSpace.modalities.')) return '';
+  const field = id => fields.find(item => item.id === 'mediaSpace.' + id);
+  const capture = field('capture.mode')?.value === 'on', recall = field('recall.mode')?.value === 'on';
+  const image = identifier.endsWith('.image');
+  if (!value && (capture || recall) && !field(image ? 'modalities.audio' : 'modalities.image')?.value) {
+    return tr('Turn off media import and recall before disabling the last format.',
+      'Schalte Medienimport und Medien beim Erinnern aus, bevor du das letzte Format deaktivierst.');
+  }
+  if (!value) return '';
+  const missing = [capture && field(image ? 'capture.maxImagePixels' : 'capture.maxAudioSeconds'),
+    recall && field(image ? 'recall.imageMinScorePercent' : 'recall.audioMinScorePercent')].filter(item => item?.suggestion);
+  return missing.length ? tr('Save these settings first', 'Speichere zuerst diese Werte') +
+    ' · ' + missing.map(item => item.label || item.id).join(', ') : '';
+}
+
+  function SettingsPanel({ mediaRequest = 0 } = {}) {
     const [data, setData] = React.useState(null), [review, setReview] = React.useState(null), [search, setSearch] = React.useState("");
     const [notice, setNotice] = React.useState(""), [busy, setBusy] = React.useState(false);
+    const [noticeField, setNoticeField] = React.useState(null);
     async function load() {
       try {
         const latest = await json(german ? "/settings?language=de" : "/settings");
@@ -192,8 +378,12 @@ function MediaPanel({ call, openSettings }) {
       catch (_error) { setNotice(tr("Settings unavailable for this authenticated profile.", "Die Einstellungen für dieses Profil konnten nicht geladen werden.")); }
     }
     React.useEffect(function () { load(); }, []);
+    React.useEffect(() => { if (mediaRequest) setSearch('mediaSpace.'); }, [mediaRequest]);
     async function preview(identifier, value) {
       if (!data || data.readOnly || busy) return;
+      setNoticeField(identifier.startsWith('mediaSpace.') ? identifier : null);
+      const hint = mediaFormatHint(identifier, value, data.settings);
+      if (hint) { setReview(null); setNotice(hint); return; }
       setBusy(true); setReview(null); setNotice("");
       try {
         setReview(await json("/settings/preview", { method: "POST",
@@ -212,8 +402,7 @@ function MediaPanel({ call, openSettings }) {
             revision: review.revision, nonce: review.nonce }) });
         const latest = await load();
         if (!latest) return;
-        const field = latest.settings?.find(item => item.id === review.identifier);
-        if (!result?.saved || (typeof review.value === "boolean" && field?.value !== review.value)) {
+        if (!result?.saved || !settingConfirmed(data, latest, review)) {
           setNotice(tr("The new value could not be confirmed after reloading.", "Der neue Wert konnte beim Neuladen nicht bestätigt werden."));
         } else if (result.restartRequired === false) {
           setNotice(tr("Saved. Applies on the next recall or capture.", "Gespeichert. Gilt beim nächsten Abruf oder Speichern."));
@@ -247,17 +436,15 @@ function MediaPanel({ call, openSettings }) {
         h("output", { htmlFor: attributes.id }, new Intl.NumberFormat().format(setting.value) + (setting.unit ? " " + setting.unit : "")),
         h("input", { ...attributes, type: "range", min: setting.minimum, max: setting.maximum,
           step: 1, value: setting.value, onChange: event => preview(setting.id, Number(event.target.value)) }));
-      return h("select", { ...attributes, value: String(setting.choices.indexOf(setting.value)),
-        onChange: event => preview(setting.id, setting.choices[Number(event.target.value)]) },
-      setting.choices.map((value, index) => h("option", { key: index, value: String(index) },
-        value === "" ? tr("Inherit default", "Standard übernehmen") : value === true ? tr("Enabled", "An") : value === false ? tr("Disabled", "Aus") : setting.choiceLabels?.[value] || String(value))));
+      return settingSelect(setting, data.settings, review, preview, attributes);
     }
     function confirmChange(setting) {
       if (review?.identifier !== setting.id || data.readOnly) return null;
       const choice = review.value === true ? tr("Enable", "Aktivieren") : review.value === false ? tr("Disable", "Deaktivieren")
-        : setting.choiceLabels?.[review.value] || (review.value === "" ? tr("Inherit default", "Standard übernehmen") : String(review.value));
+        : review.value === 'on-with-defaults' ? tr('On', 'An') : setting.choiceLabels?.[review.value] || (review.value === "" ? tr("Inherit default", "Standard übernehmen") : String(review.value));
       return h("div", { className: "pb-review", role: "region", "aria-label": tr("Review change", "Änderung prüfen") },
         h("strong", null, setting.label || setting.id, " · ", choice),
+        mediaReview(setting, data.settings, review),
         h("p", null, "Agent ", review.agentId, " · ", review.restartRequired === false
           ? tr("Applies on the next recall or capture.", "Gilt beim nächsten Abruf oder Speichern.")
           : tr("Restart this profile’s gateway after saving.", "Nach dem Speichern das Gateway dieses Profils neu starten.")),
@@ -272,7 +459,7 @@ function MediaPanel({ call, openSettings }) {
       h("label", { className: "pb-search" }, tr("Search settings", "Einstellungen suchen"),
         h("input", { type: "search", value: search, placeholder: tr("Name, description, or setting ID", "Name, Beschreibung oder Einstellungs-ID"),
           onChange: event => setSearch(event.target.value), "aria-label": tr("Search settings", "Einstellungen suchen") })),
-      notice ? h("p", { role: "status" }, notice) : null,
+      notice && !visible.some(item => item.id === noticeField) ? h("p", { role: "status" }, notice) : null,
       groups.map((group, index) => {
         const hint = data.groupHelp?.[group], hintId = hint ? "pb-group-" + index : "";
         return h("details", { key: group, className: "pb-setting-group",
@@ -284,8 +471,11 @@ function MediaPanel({ call, openSettings }) {
               h("div", null,
                 h("label", { htmlFor: "pb-" + setting.id }, setting.label || setting.id),
                 h("p", { id: "pb-help-" + setting.id, className: "pb-setting-help" },
-                  setting.description || tr("Setting for the active profile.", "Einstellung für das aktive Profil."))),
-              control(setting, hintId), confirmChange(setting))));
+                  setting.description || tr("Setting for the active profile.", "Einstellung für das aktive Profil."),
+                  mediaHint(setting, data.settings))),
+              control(setting, hintId),
+              notice && noticeField === setting.id ? h("p", { className: "pb-notice", role: "status" }, notice) : null,
+              confirmChange(setting))));
       }),
       data && !visible.length ? h("p", { role: "status" }, tr("No matching settings.", "Keine passenden Einstellungen.")) : null);
   }
@@ -297,6 +487,8 @@ function MediaPanel({ call, openSettings }) {
     const l = React.useState(true), loading = l[0], setLoading = l[1];
     const n = React.useState(""), notice = n[0], setNotice = n[1];
     const b = React.useState(false), busy = b[0], setBusy = b[1];
+    const [settingsEpoch, setSettingsEpoch] = React.useState(0);
+    const [mediaRequest, requestMediaSettings] = React.useState(0);
     const Panel = C.Card || "section", Content = C.CardContent || "div", Button = C.Button || "button";
     const load = React.useCallback(function (completedNotice) {
       const message = typeof completedNotice === "string" ? completedNotice : "";
@@ -367,11 +559,11 @@ function MediaPanel({ call, openSettings }) {
       data ? React.createElement(Panel, null, React.createElement(Content, null,
         React.createElement("h2", null, label("Decision model", "Entscheidungsmodell")),
         React.createElement("p", null, [data.decision?.route || data.decision?.provider, data.decision?.host, data.decision?.reason].filter(Boolean).join(" · ")),
-        React.createElement(MediaPanel, { key: data.agentId,
-          openSettings: event => jumpTo(event, "pb-features"),
+        React.createElement(MediaPanel, { key: data.agentId, onCalibrated: () => setSettingsEpoch(n => n + 1),
+          openSettings: event => { requestMediaSettings(n => n + 1); jumpTo(event, "pb-features"); },
           call: (verb, payload) => json("/media", { method: "POST", headers: {
             "Content-Type": "application/json", "X-Plur1bus-Confirm": "media-" + verb }, body: JSON.stringify({ verb, payload }) }) }))) : null,
-      data ? React.createElement(SettingsPanel) : null,
+      data ? React.createElement(SettingsPanel, { key: settingsEpoch, mediaRequest }) : null,
       loading ? React.createElement("p", { className: "pb-loading" }, "Reading active memory status…") : null,
       React.createElement("footer", { "aria-label": "PLUR1BUS version" }, data?.version ? "PLUR1BUS " + data.version + " · Hermes" : "PLUR1BUS · Version unavailable"));
   }

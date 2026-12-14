@@ -146,9 +146,29 @@ separate task and has its own model settings.
 On Apple Silicon or Linux, one local service can embed text, images and audio for
 multiple PLUR1BUS profiles, including profiles served by different Hermes
 processes. It owns the model and does not own or read any profile's memory index.
-It uses an owner-only Unix socket and does not listen on a network port. Install
-the SDK in the service's Python environment, where the PLUR1BUS Hermes wheel is
-available. Download the [official EmbeddingGemma 2
+It uses an owner-only Unix socket and does not listen on a network port.
+
+In **Media → Media settings**, enable the library and select your formats.
+Return to **Media**, refresh the status and choose **Set up LiteRT-LM** if
+components are missing. **Download and set up** confirms the download of
+the pinned model from Hugging Face and the SDK from PyPI. The model lives
+under the main Hermes home in `plur1bus/litert/embeddinggemma-2-740m.litertlm`.
+The service uses the matching SDK in the Hermes interpreter when available.
+Otherwise setup installs it separately under
+`~/.local/share/plur1bus/litert/sdk`. This leaves the Hermes environment intact.
+
+Choose **Start LiteRT-LM** to load the model. An explicit import or search
+that needs embeddings can also start a prepared service. If it is starting,
+wait for the ready status and repeat the operation. Reading status never downloads or starts anything. Enabling media recall
+in the UI allows a private local lookup to start an already prepared service
+in the background for the next turn. Earlier profiles keep their previous
+behavior. No recall downloads dependencies. The managed
+service exits when the Hermes process that started it closes. Close that
+process before upgrading. Other profiles can start the service again from
+**Media**. Text embeddings keep their current provider.
+
+For an independently managed service, use a separate Python environment
+containing the PLUR1BUS Hermes wheel. Download the [official EmbeddingGemma 2
 export](https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm)
 file named `embeddinggemma-2-740m.litertlm`.
 
@@ -170,21 +190,25 @@ available to profiles that select them.
 
 ## Media and decision settings
 
-In **Settings → Media library**, enable the library and select images or audio.
-Review and save the suggested input size, stored file size, quota and the limits
-for the selected formats. In shadow mode you can validate files without storing
-or embedding them. Choose On to import media from the Media tab. The local
-service runs separately and is shared across profiles. Media search always
-uses 768 dimensions, even when text vectors have a smaller width. The text
-provider stays unchanged until you explicitly select and migrate it.
+In **Settings → Media library**, enable the library and choose Images, Audio
+or both. Pick **On** next to **Media import** or **Include media in recall**.
+Review missing limits together and confirm once per mode. Existing limits,
+including inherited values, are preserved. Test mode validates a selected file
+without storing it. Real imports use the files you choose under **Media**.
+Restart the profile gateway after saving settings.
 
-Use a private primary local session for automatic media references. Save the
-result count, timeout and measured similarity thresholds before turning this
-on. Tune thresholds with representative searches. Uploaded filenames and
-binary data are excluded from the injected references. Media files are
-excluded from snapshots by default. Use --include-media on both snapshot
-steps to include them. Restoring a snapshot without media preserves the
-current media store.
+The displayed thresholds are starting values. To measure them locally, search
+for a known image or sound in **Media**, select a relevant result and review
+the proposed thresholds. Confirmation saves the selected format's minimum
+similarity and the relative threshold shared by both formats. Both percentages
+round down. Selecting the best result sets the relative threshold to 100%,
+which restricts matches to ties for the highest score. Review with more queries
+and adjust as needed. Calibration never enables automatic recall.
+
+Automatic media references are limited to private local primary sessions.
+Only IDs and file types are injected. Media files are excluded from snapshots
+by default. Use `--include-media` at both snapshot steps to include them.
+Restoring a snapshot without media preserves the current media store.
 
 For local decisions, start a compatible loopback server. In **Decision model**
 set its local address and optional model ID, then select System One or Chat.

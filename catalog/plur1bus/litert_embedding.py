@@ -78,6 +78,10 @@ def validate_config(config: Mapping) -> None:
     _socket_path(config.get("socketPath"))
 
 
+class ServiceOffline(RuntimeError):
+    """Transport unavailable. Only explicit operator requests may start a local service."""
+
+
 class LiteRTEmbedding:
     """Send only the requested content to the owner-only model socket."""
 
@@ -113,7 +117,7 @@ class LiteRTEmbedding:
                 _write_frame(connection, request, _REQUEST_LIMIT, deadline)
                 result = _read_frame(connection, _RESPONSE_LIMIT, deadline)
         except (OSError, EngineIpcError):
-            raise RuntimeError("shared LiteRT-LM embedding service is unavailable") from None
+            raise ServiceOffline("shared LiteRT-LM embedding service is unavailable") from None
         if result.get("revision") != REVISION or result.get("dimensions") != self.dimensions or "vector" not in result:
             raise RuntimeError("shared LiteRT-LM service rejected the request or returned a different vector space")
         try:
@@ -222,10 +226,13 @@ def shared_server(socket_path: Path, open_model):
         except BlockingIOError:
             raise RuntimeError("shared LiteRT-LM service is already running on this socket") from None
         _remove_stale_socket(path)
-        with socketserver.UnixStreamServer(str(path), _Handler) as server:
+        with socketserver.UnixStreamServer(str(path), _Handler, bind_and_activate=False) as server:
+            server.server_bind()
             try:
                 path.chmod(0o600)
                 with open_model() as server.embed:
+                    # An owner check can connect only once inference is ready.
+                    server.server_activate()
                     yield server
             finally:
                 path.unlink()

@@ -11,6 +11,7 @@ import base64
 from contextlib import contextmanager
 import binascii
 import hashlib
+import hmac
 import heapq
 import json
 import math
@@ -19,6 +20,7 @@ import sqlite3
 import struct
 import time
 
+from .litert_embedding import ServiceOffline
 from .media_formats import inspect_media, MAX_FILE_BYTES, MAX_PIXELS, MAX_SECONDS
 from .media_store import MediaStore
 from .validation import resolve_inside, safe_agent_id, safe_memory_id, ValidationError
@@ -86,7 +88,10 @@ def validate_media_config(settings: dict) -> dict:
             _integer(section.get(key), key, maximum)
     recall = _section(block.get("recall", {}), "recall", {
         "mode", "maxSlots", "armTimeoutMs", "relativeGatePercent", "imageMinScorePercent", "audioMinScorePercent",
+        "startOnDemand",
     })
+    if type(recall.get("startOnDemand", False)) is not bool:
+        raise ValidationError("Invalid media service preference")
     if recall.setdefault("mode", "off") not in ("off", "on"):
         raise ValidationError("Invalid media recall mode")
     on = recall["mode"] == "on"
@@ -261,13 +266,76 @@ class MediaSpace:
         return self.store.retire_generation(now, rollback=verb == "rollback")
 
 
+def media_service_status(view):
+    """Never activate, download or inspect an opted-out profile's service."""
+    block = view.config.get("mediaSpace")
+    if not isinstance(block, dict) or block.get("enabled") is not True:
+        return "disabled"
+    from .litert_service import service_status
+    from .litert_prepare import preparation_state
+    return preparation_state(view) or service_status(view)
+
+
+def _calibrate(view, space, payload):
+    """Preview a user-selected match, then recompute before committing the two cutoffs."""
+    from .settings_admin import context_revision, save_calibration
+    if (not isinstance(payload, dict)
+            or set(payload) not in ({"query", "id"}, {"query", "id", "confirm", "revision"})
+            or "confirm" in payload and payload["confirm"] is not True):
+        raise ValidationError("Invalid media calibration")
+    query = _text(payload["query"], "query", 500, required=True)
+    row_id = safe_memory_id(payload["id"])
+    revision = context_revision(view)
+    rows = space.search(query)
+    enabled = [row for row in rows if space.config["modalities"].get(row["modality"])]
+    match = next((row for row in enabled if row["id"] == row_id), None)
+    if not match or not 0.01 <= match["score"] <= 1:
+        return {"unavailable": True}
+    # Round down so this positive example passes both gates. Do not train on
+    # labels or infer that other candidates are negative examples.
+    best = max(row["score"] for row in enabled)
+    minimum = math.floor(100 * match["score"])
+    relative = math.floor(100 * (match["score"] / best))
+    kind = match["modality"]
+    digest = hashlib.sha256(json.dumps(
+        [revision, query, row_id, kind, minimum, relative], separators=(",", ":")).encode()).hexdigest()
+    if "confirm" not in payload:
+        return {"revision": digest, "minimum": minimum, "relative": relative, "modality": kind}
+    token = payload["revision"]
+    if not isinstance(token, str) or not token.isascii() or not hmac.compare_digest(token, digest):
+        raise ValidationError("Media calibration changed")
+    return save_calibration(view, revision, kind, minimum, relative)
+
+
 def media_action(view, params):
     """Use the server-resolved profile and pinned shared model after operator authorization."""
     if not isinstance(params, dict):
         raise ValidationError("Invalid media request")
+    verb = params.get("verb")
+    payload = params.get("payload", {})
+    if verb in ("start", "prepare"):
+        if (not isinstance(payload, dict) or set(payload) != {"confirm"} or payload["confirm"] is not True
+                or not validate_media_config(view.config.get("mediaSpace", {}))["enabled"]):
+            raise ValidationError("Enable media and confirm service setup")
+        if verb == "prepare":
+            from .litert_prepare import prepare_service
+            return {"service": prepare_service(view)}
+        from .litert_service import ensure_service
+        return {"service": ensure_service(view)}
     try:
-        with profile_media_space(view, params.get("verb")) as space:
-            return space.action(params.get("verb"), params.get("payload", {}))
+        with profile_media_space(view, "search" if verb == "calibrate" else verb) as space:
+            if verb == "calibrate":
+                return _calibrate(view, space, payload)
+            result = space.action(verb, payload)
+            if verb == "status":
+                result["service"] = media_service_status(view)
+            return result
+    except ServiceOffline:
+        # Only a validated operator operation that actually needed inference
+        # can start a prepared service. A retry never replays a write here.
+        from .litert_service import ensure_service
+        state = media_service_status(view)
+        return {"service": ensure_service(view) if state == "available" else state}
     except sqlite3.Error:
         raise ValidationError("Media database unavailable") from None
 

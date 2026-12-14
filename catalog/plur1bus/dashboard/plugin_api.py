@@ -147,7 +147,7 @@ def _settings_actor(request, verb=None):
 
 class _MediaRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    verb: str = Field(pattern="^(status|list|search|upload|delete|purge|reembed|rollback|discard)$")
+    verb: str = Field(pattern="^(status|list|search|upload|delete|purge|reembed|rollback|discard|start|prepare|calibrate)$")
     payload: dict = Field(default_factory=dict, max_length=4)
 
 

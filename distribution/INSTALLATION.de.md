@@ -7,7 +7,17 @@ Einrichtungsassistenten. Bei älteren Assets startet man nach dem PKG noch
 `Install PLUR1BUS.command` in
 `/Applications/PLUR1BUS Installer`.
 
-Diese Anleitung beschreibt den Hermes-Installer **7.29.2-hermes.0**.
+Diese Anleitung beschreibt den Hermes-Installer **7.29.2-hermes.1**.
+
+### Medien einrichten
+
+1. Unter **PLUR1BUS → Medien → Medieneinstellungen** den Medienraum und Bilder oder Audio aktivieren.
+2. Für Medienimport und automatisches Erinnern jeweils **An** wählen, die fehlenden Werte prüfen und **Speichern bestätigen**. Bestehende Werte bleiben erhalten.
+3. Auf Apple Silicon und Linux unter **Medien** bei Bedarf LiteRT-LM einrichten. Erst nach Bestätigung werden das Modell von Hugging Face und das passende SDK von PyPI heruntergeladen, zusammen bis zu 514 MB. Das Textmodell bleibt unverändert.
+4. Das Profil-Gateway nach dem Speichern neu starten. Anschließend den Dienst unter **Medien** starten oder beim nächsten Import starten lassen. Falls beim Import „Startet“ erscheint, nach dem Start aktualisieren und den Import erneut auslösen.
+5. Für die Kalibrierung nach einer bekannten Datei suchen und am passenden Treffer die gemessenen Werte prüfen. Die relative Schwelle gilt für beide Medientypen. Beim besten Treffer beträgt sie 100 %, damit werden nur gleich gute Treffer berücksichtigt. Die Kalibrierung lässt sich vor dem Speichern abbrechen.
+
+Automatische Medienverweise erscheinen nur in privaten lokalen Hauptsitzungen. Die gespeicherten Dateien bleiben beim jeweiligen Profil. Der Dienst wird von den Profilen gemeinsam genutzt und endet mit dem Hermes-Prozess, der ihn gestartet hat.
 Der macOS-Assistent folgt der System- bzw. App-Sprache. Deutsch und Englisch
 sind enthalten; für andere Sprachen gilt Englisch als Rückfall. Auch die
 Begrüßungs- und Abschlussseiten des PKG sind übersetzt. Technische

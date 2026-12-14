@@ -10,6 +10,7 @@ import time
 from types import SimpleNamespace
 
 from .media_space import profile_media_space, validate_media_config
+from .litert_embedding import ServiceOffline
 from .namespaces import ScopeBinding
 
 _LOG = logging.getLogger(__name__)
@@ -42,8 +43,18 @@ def _private_view(runtime, session_id):
 def _references(view, query, deadline):
     if time.monotonic() >= deadline:
         return ""
-    with profile_media_space(view, "search") as space:
-        refs = space.references(query, deadline)
+    try:
+        with profile_media_space(view, "search") as space:
+            refs = space.references(query, deadline)
+    except ServiceOffline:
+        # This is the private, bounded worker. Never download or replay a query.
+        # Only a new opt-in may warm an already prepared server for the next turn.
+        if (time.monotonic() < deadline
+                and view.config["mediaSpace"]["recall"].get("startOnDemand") is True):
+            from .litert_service import service_status, ensure_service
+            if service_status(view) == "available":
+                ensure_service(view)
+        return ""
     if not refs or time.monotonic() >= deadline:
         return ""
     # Strict UUID and modality allowlist are the entire projection. A label

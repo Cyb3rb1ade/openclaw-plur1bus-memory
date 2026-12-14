@@ -17,8 +17,8 @@ REVIEWED_JS_BLOBS = {
     "lib/local-inference/runtime.js": "7c26df7f66893673cdc8b3c278f711869f7f13b1",
     "scripts/lib/deploy-integrity.mjs": "95fbd3ca5b7827f16eb03df5984503ed10d30299",
     "tests/db-adapter-timeouts.test.js": "019aa6650d7b272a13d3acdcdde53e2a34532f7b",
-    "tests/dev-openclaw-pin.test.js": "0ac39cb1436436001a05deeed7f74795d5a137d8",
-    "tests/release-750-compat.test.js": "b537b2b697cd3dbbd85d96813c754ad13bae9fac",
+    "tests/dev-openclaw-pin.test.js": "8bb26608be53ad15c8e85034b854334db721c5e4",
+    "tests/release-750-compat.test.js": "6c963a79bc3a88e25c9a6ceccfb8ca942460b5e1",
     "scripts/lib/host-run-keys.mjs": "8a80a5f8dcf3c219d10ad9581a9d1e7393d07209",
     "scripts/lib/memory-backfill.mjs": "98f7162b8a6355c96db3ff41179e3c4ea4c9a2b5",
 }

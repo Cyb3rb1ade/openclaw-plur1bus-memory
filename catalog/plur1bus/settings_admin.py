@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from contextlib import contextmanager
 import json
 import re
 
@@ -176,8 +177,8 @@ EXTENSIONS = {
         "Compare published skills with the files in this profile. Manual edits are preserved.",
         "Veröffentlichte Skills mit den Dateien dieses Profils abgleichen. Manuelle Änderungen bleiben erhalten."),
     "mediaSpace.recall.mode": (("off", "on"), "Include media in recall", "Medien beim Erinnern",
-        "For private local sessions only. Save the result limit, timeout and measured thresholds before enabling.",
-        "Nur für private lokale Sitzungen. Vor dem Einschalten Trefferzahl, Zeitlimit und gemessene Schwellen speichern."),
+        "Only for private local sessions. Switching on allows a prepared local service to start when needed. Calibrate thresholds from a search result in Media.",
+        "Nur für private lokale Sitzungen. Nach dem Einschalten darf der eingerichtete Dienst bei Bedarf starten. Unter Medien kannst du die Schwellen mit einem Suchtreffer kalibrieren."),
     "mediaSpace.recall.maxSlots": ((2, 1, 4), "Media results", "Medientreffer", "Maximum additional results for a private recall.", "Höchstzahl zusätzlicher Treffer im privaten Recall."),
     "mediaSpace.recall.armTimeoutMs": ((300, 50, 2000), "Media time limit (ms)", "Zeitlimit für Medien (ms)", "Skip the media search when this budget expires.", "Nach Ablauf wird die Mediensuche übersprungen."),
     "mediaSpace.recall.relativeGatePercent": ((90, 1, 100), "Relative threshold (%)", "Relative Schwelle (%)", "Minimum similarity relative to the best match.", "Mindestähnlichkeit im Verhältnis zum besten Treffer."),
@@ -236,8 +237,8 @@ EXTENSIONS = {
     "mediaSpace.modalities.image": (False, "Images", "Bilder", "Allow local JPEG and PNG imports for this profile.", "Lokale JPEG- und PNG-Dateien für dieses Profil zulassen."),
     "mediaSpace.modalities.audio": (False, "Audio", "Audio", "Allow local uncompressed PCM WAV recordings.", "Lokale unkomprimierte PCM-WAV-Aufnahmen zulassen."),
     "mediaSpace.capture.mode": (("off", "shadow", "on"), "Media import", "Medienimport",
-        "Shadow checks the file without saving. Before switching on, enable a format and explicitly save all required size and duration limits below.",
-        "Der Testlauf prüft die Datei ohne Speicherung. Vor dem Einschalten ein Format wählen und alle nötigen Größen- und Zeitlimits unten ausdrücklich speichern."),
+        "Test mode checks files without storing them. Select a format and review any missing limits together when switching on.",
+        "Der Testlauf prüft Dateien ohne Speicherung. Wähle ein Format und bestätige fehlende Grenzwerte beim Einschalten gemeinsam."),
     "mediaSpace.capture.maxFileBytes": ((12582912, 1, 12582912), "Input size (bytes)", "Eingabegröße (Bytes)", "Maximum size of an individual imported file.", "Maximale Größe einer einzelnen importierten Datei."),
     "mediaSpace.capture.maxImagePixels": ((20000000, 1, 100000000), "Image pixels", "Bildpixel", "Required for images. Bounds decoded image size.", "Für Bilder erforderlich. Begrenzt die entpackte Bildgröße."),
     "mediaSpace.capture.maxAudioSeconds": ((120, 1, 86400), "Audio duration (seconds)", "Audiodauer (Sekunden)", "Required for audio. Longer recordings are rejected.", "Für Audio erforderlich. Längere Aufnahmen werden abgewiesen."),
@@ -395,6 +396,41 @@ def _knowledge_fallback_help(view, german):
             "This may incur extra costs.")
 
 
+_MEDIA_MODES = {
+    "mediaSpace.capture.mode": ("capture.maxFileBytes", "blob.maxBlobBytes", "blob.maxStoreBytes"),
+    "mediaSpace.recall.mode": ("recall.maxSlots", "recall.armTimeoutMs", "recall.relativeGatePercent"),
+}
+
+
+def _media_setup(config, identifier):
+    """Only fill absent fields. Inherited limits belong to the user too."""
+    block = config.get("mediaSpace")
+    required = list(_MEDIA_MODES[identifier])
+    blocked = []
+    if _get(block, "enabled") is not True:
+        blocked.append("library")
+    for kind, limit in (("image", "maxImagePixels"), ("audio", "maxAudioSeconds")):
+        if _get(block, "modalities." + kind) is True:
+            required.append("capture." + limit if identifier == "mediaSpace.capture.mode"
+                            else "recall." + kind + "MinScorePercent")
+    if len(required) == len(_MEDIA_MODES[identifier]):
+        blocked.append("format")
+    return {"missing": ["mediaSpace." + key for key in required if _get(block, key) is None],
+            "blocked": blocked}
+
+
+def _apply_media(scoped, config, changes):
+    from .media_space import validate_media_config
+    effective = copy.deepcopy(config.get("mediaSpace", {}))
+    if not isinstance(effective, dict):
+        raise ValidationError("invalid media settings")
+    for key, value in changes.items():
+        _put(effective, key.split(".")[1:], value)
+    validate_media_config(effective)
+    for key, value in changes.items():
+        _put(scoped, key.split("."), value)
+
+
 def public_settings(view, *, language="en"):
     """Expose known scalar values and model IDs, never routes or credentials."""
     settings = [{"id": key, "value": _boolean_setting(view.config, key, default), "choices": [True, False]}
@@ -403,12 +439,16 @@ def public_settings(view, *, language="en"):
             view.config.get("captureChunkingMode") if view.config.get("captureChunkingMode") in {"geteilt", "automatisch"} else "beides")
     settings.append({"id": "capture.mode", "value": mode, "choices": ["ganz", "beides", "geteilt", "automatisch"]})
     level, level_source = selection(view.config, view.agent_id)
+    from .media_space import media_service_status
+    service = media_service_status(view)
     for key, choices in ENUMS.items():
         fallback = "off" if key == "recall.decisionFilter.mode" and view.config.get("setupProfile") == "safe" else choices[0]
         value = level if key == "experience.level" else _get(view.config, key, fallback)
         if key == "decisionModel.provider" and value == "typesafe":
             value = "jev"
         settings.append({"id": key, "value": value if value in choices else choices[0], "choices": list(choices)})
+        if key in _MEDIA_MODES:
+            settings[-1]["setup"] = {**_media_setup(view.config, key), "service": service}
     router = view.config.get("llmRouter") or {}
     for key, (default, minimum, maximum) in INTEGERS.items():
         value = _get(view.config, key, default)
@@ -526,6 +566,11 @@ def public_settings(view, *, language="en"):
 
 def validate_change(view, identifier, value):
     """Reject unknown fields, coerced booleans and models without owned routes."""
+    if identifier in _MEDIA_MODES and value == "on-with-defaults":
+        plan = _media_setup(view.config, identifier)
+        if plan["blocked"] or not plan["missing"]:
+            raise ValidationError("media setup unavailable or already configured")
+        return
     if identifier in _LOCAL_FIELDS:
         if _editable_endpoint(view.config) is not None and _local_value(identifier, value):
             return
@@ -547,12 +592,12 @@ def validate_change(view, identifier, value):
     raise ValidationError("unsupported setting or value")
 
 
-def save_setting(view, identifier, value, revision):
-    """Atomically back up and save one reviewed setting for the active profile."""
+@contextmanager
+def _edit_profile(view, revision):
+    """Share revision checks, profile binding, backup and atomic commit across edits."""
     with writer_lock(view.data_dir):
         if context_revision(view) != revision:
             raise ValidationError("configuration changed; review again")
-        validate_change(view, identifier, value)
         path = config_path(view)
         original = json.loads(path.read_text()) if path.exists() else {}
         if not isinstance(original, dict):
@@ -561,7 +606,33 @@ def save_setting(view, identifier, value, revision):
         profiles = updated.setdefault("profileSettings", {})
         if not isinstance(profiles, dict) or not isinstance(profiles.get(view.profile, {}), dict):
             raise ValidationError("invalid profile settings")
-        scoped = profiles.setdefault(view.profile, {})
+        yield profiles.setdefault(view.profile, {})
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            backup = path.with_name("config.before-settings-" + revision[:16] + ".json")
+            _reject_symlink_components(view.hermes_home, backup, message="unsafe settings backup")
+            if not backup.exists():
+                _atomic_json(backup, original)
+        _atomic_json(path, updated)
+
+
+def save_calibration(view, revision, kind, minimum, relative):
+    """Save only the two reviewed, locally measured thresholds."""
+    if kind not in ("image", "audio"):
+        raise ValidationError("invalid media type")
+    changes = {f"mediaSpace.recall.{kind}MinScorePercent": minimum,
+               "mediaSpace.recall.relativeGatePercent": relative}
+    with _edit_profile(view, revision) as scoped:
+        for identifier, value in changes.items():
+            validate_change(view, identifier, value)
+        _apply_media(scoped, view.config, changes)
+    return {"saved": True, "restartRequired": True, "activation": "unverified"}
+
+
+def save_setting(view, identifier, value, revision):
+    """Atomically back up and save a reviewed setting in the active profile."""
+    with _edit_profile(view, revision) as scoped:
+        validate_change(view, identifier, value)
         if identifier == "capture.mode":
             scoped["captureChunking"] = value != "ganz"
             if value != "ganz":
@@ -579,12 +650,16 @@ def save_setting(view, identifier, value, revision):
         elif identifier in {"recall.decisionFilter.minConfidence", "skillWorkshop.autoApplyMinConfidence"}:
             _put(scoped, identifier.split("."), value / 100)
         elif identifier.startswith("mediaSpace."):
-            from .media_space import validate_media_config
             leaf = None if identifier == "mediaSpace.storage.retentionDays" and value == 0 else value
-            effective = copy.deepcopy(view.config.get("mediaSpace", {}))
-            _put(effective, identifier.split(".")[1:], leaf)
-            validate_media_config(effective)
-            _put(scoped, identifier.split("."), leaf)
+            changes = {identifier: leaf}
+            if value == "on-with-defaults":
+                plan = _media_setup(view.config, identifier)
+                changes = {key: INTEGERS[key][0] for key in plan["missing"]}
+                changes[identifier] = "on"
+            if (identifier == "mediaSpace.recall.mode" and changes[identifier] == "on"
+                    and _get(view.config, "mediaSpace.recall.startOnDemand") is None):
+                changes["mediaSpace.recall.startOnDemand"] = True
+            _apply_media(scoped, view.config, changes)
         elif identifier == "experience.level":
             section = scoped.setdefault("experience", {})
             if not isinstance(section, dict) or not isinstance(section.get("agents", {}), dict):
@@ -601,11 +676,4 @@ def save_setting(view, identifier, value, revision):
         else:
             parts = identifier.split(".")
             _put(scoped, parts, value)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists():
-            backup = path.with_name("config.before-settings-" + revision[:16] + ".json")
-            _reject_symlink_components(view.hermes_home, backup, message="unsafe settings backup")
-            if not backup.exists():
-                _atomic_json(backup, original)
-        _atomic_json(path, updated)
-        return {"saved": True, "restartRequired": identifier != "experience.level", "activation": "unverified"}
+    return {"saved": True, "restartRequired": identifier != "experience.level", "activation": "unverified"}
