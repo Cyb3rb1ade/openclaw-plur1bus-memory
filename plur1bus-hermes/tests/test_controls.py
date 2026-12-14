@@ -293,6 +293,10 @@ class ControlsTests(unittest.TestCase):
 
 class BackgroundRegistrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_background_route_registers_only_after_authorized_opt_in(self) -> None:
+        import asyncio
+        import threading
+
+        closed = threading.Event()
         calls = []
 
         class Background:
@@ -311,6 +315,7 @@ class BackgroundRegistrationTests(unittest.IsolatedAsyncioTestCase):
 
             def shutdown(self):
                 self.closed = True
+                closed.set()
 
         runtime = Runtime()
         identity = RequestIdentity("telegram", "user", "chat", "private", "main", True)
@@ -324,9 +329,10 @@ class BackgroundRegistrationTests(unittest.IsolatedAsyncioTestCase):
         class Gateway:
             pass
 
-        plugin._on_gateway_dispatch(event, Gateway(), identity)
+        await plugin._on_gateway_dispatch(event, Gateway(), identity)
 
         self.assertEqual(calls[0][0], "register")
+        self.assertTrue(await asyncio.to_thread(closed.wait, 2))
         self.assertTrue(runtime.closed)
         snapshot = calls[0][2].__closure__
         self.assertIsNotNone(snapshot)
@@ -351,7 +357,7 @@ class BackgroundRegistrationTests(unittest.IsolatedAsyncioTestCase):
         identity = RequestIdentity("telegram", "user", "chat", "private", "main", True)
         event = SimpleNamespace(source=SimpleNamespace(platform="telegram", chat_id="chat"))
 
-        plugin._on_gateway_dispatch(event, SimpleNamespace(), identity)
+        await plugin._on_gateway_dispatch(event, SimpleNamespace(), identity)
 
         self.assertEqual(calls, ["telegram:chat:main"])
 

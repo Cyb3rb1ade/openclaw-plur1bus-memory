@@ -8,6 +8,8 @@ import json
 import os
 import logging
 import weakref
+from contextvars import copy_context
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -36,6 +38,11 @@ from .background_delivery import BackgroundDelivery
 
 LOGGER = logging.getLogger(__name__)
 
+# Finalization takes the same writer lock as background classification. Never
+# occupy Hermes' event loop or its shared DNS / I/O executor while waiting.
+_DELIVERY_IO = ThreadPoolExecutor(max_workers=2, thread_name_prefix="plur1bus-controls-io")
+_RUNTIME_CLOSER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="plur1bus-controls-close")
+
 
 def _utcnow() -> str:
     return datetime.now(tz=timezone.utc).isoformat()
@@ -48,19 +55,30 @@ class Plur1busControlsPlugin:
         self.config = dict(config or {})
         self.commands = build_command_table()
         self._delivery_tasks: set[str] = set()
+        self._dispatch_tasks: set[asyncio.Task] = set()
         self._confirmations = ConfirmationStore()
         self._background = BackgroundDelivery()
 
     @staticmethod
     def _shutdown_runtime(runtime: Any) -> None:
         shutdown = getattr(runtime, "shutdown", None)
-        if callable(shutdown):
+        if not callable(shutdown):
+            return
+
+        def close() -> None:
             try:
                 shutdown()
             except Exception as error:
-                PLUR1BUS_CONTROLS_CONTAINER.put(
-                    "last_delivery_error", f"{type(error).__name__}: {error}"
-                )
+                PLUR1BUS_CONTROLS_CONTAINER.put("last_delivery_error", type(error).__name__)
+                LOGGER.warning("Controls runtime shutdown failed (%s)", type(error).__name__)
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            close()  # Synchronous CLI callers retain their completion guarantee.
+        else:
+            # This work outlives the current dispatch, even if that task is cancelled.
+            _RUNTIME_CLOSER.submit(close)
 
     @staticmethod
     def _background_enabled(runtime: Any) -> bool:
@@ -244,38 +262,80 @@ class Plur1busControlsPlugin:
                     LOGGER.warning("Critical reply feedback write failed: %s", type(error).__name__)
                     continue
 
-    def _on_gateway_dispatch(self, event: Any, gateway: Any, identity: Any) -> None:
-        """Schedule one non-blocking proactive delivery pass for an authorized route."""
-        if event is None or gateway is None or identity is None:
-            return
-        agent = identity.profile or self.config.get("defaultAgentId") or "default"
+    @staticmethod
+    async def _delivery_io(operation, *args, dispose=None):
+        """Keep storage waits off the loop and finish owned work after cancellation."""
+        future = _DELIVERY_IO.submit(copy_context().run, operation, *args)
         try:
-            runtime = (
-                self._runtime(agent, identity)
-                if identity is not None
-                else self._runtime(agent)
-            )
-        except Exception as error:
-            PLUR1BUS_CONTROLS_CONTAINER.put(
-                "last_delivery_error", f"{type(error).__name__}: {error}"
-            )
-            return
+            return await asyncio.wrap_future(future)
+        except asyncio.CancelledError:
+            if dispose is not None:
+                def cleanup(done):
+                    if done.cancelled() or done.exception() is not None:
+                        return
+                    result = done.result()
+                    if result is not None:
+                        dispose(result)
+                future.add_done_callback(cleanup)
+            raise
+
+    def _on_gateway_dispatch(self, event: Any, gateway: Any, identity: Any):
+        """Keep the gateway hook synchronous and non-blocking on every exit path."""
+        if event is None or gateway is None or identity is None:
+            return None
+        agent = identity.profile or self.config.get("defaultAgentId") or "default"
         route_key = f"{identity.platform}:{identity.chat_id}:{agent}"
-        if not is_mutation_authorized(runtime.config, identity):
-            self._background.unregister(route_key)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        # Bound pending passes if a writer stalls. A later dispatch or timer
+        # still observes all undelivered records in the persistent ledger.
+        if len(self._dispatch_tasks) >= 32:
+            LOGGER.warning("Controls delivery busy, skipping this pass")
+            return None
+        task = loop.create_task(self._dispatch_delivery(event, gateway, identity, agent, route_key))
+        self._dispatch_tasks.add(task)
+
+        def completed(done):
+            self._dispatch_tasks.discard(done)
+            if not done.cancelled() and (error := done.exception()) is not None:
+                PLUR1BUS_CONTROLS_CONTAINER.put("last_delivery_error", type(error).__name__)
+                LOGGER.warning("Controls delivery failed (%s)", type(error).__name__)
+
+        task.add_done_callback(completed)
+        return task
+
+    def _prepare_delivery(self, agent, identity, event):
+        runtime = self._runtime(agent, identity, True)
+        if runtime is None:
+            return None
+        try:
+            if is_mutation_authorized(runtime.config, identity):
+                if event is not None:
+                    self._apply_trusted_critical_reply(event, runtime, identity)
+                return runtime
+        except BaseException:
             self._shutdown_runtime(runtime)
+            raise
+        self._shutdown_runtime(runtime)
+        return None
+
+    async def _dispatch_delivery(self, event, gateway, identity, agent, route_key):
+        runtime = await self._delivery_io(
+            self._prepare_delivery, agent, identity, event, dispose=self._shutdown_runtime
+        )
+        if runtime is None:
+            self._background.unregister(route_key)
             return
-        self._apply_trusted_critical_reply(event, runtime, identity)
-        if self._background_enabled(runtime):
+        try:
             source = getattr(event, "source", None)
-            if source is not None:
+            if self._background_enabled(runtime) and source is not None:
                 source_snapshot = self._source_snapshot(source)
                 try:
                     gateway_ref = weakref.ref(gateway)
                 except TypeError:
-                    # Some lightweight host test doubles cannot be weakly referenced.
-                    # Do not retain a live gateway just to make background delivery work.
-                    self._shutdown_runtime(runtime)
+                    self._background.unregister(route_key)
                     return
 
                 async def tick() -> None:
@@ -283,61 +343,38 @@ class Plur1busControlsPlugin:
                     if live_gateway is None:
                         self._background.unregister(route_key)
                         return
-                    current = None
-                    try:
-                        current = self._runtime(agent, identity)
-                        if (
-                            not self._background_enabled(current)
-                            or not is_mutation_authorized(current.config, identity)
-                        ):
-                            self._background.unregister(route_key)
-                            return
-                        if route_key in self._delivery_tasks:
-                            return
-                        self._delivery_tasks.add(route_key)
-                        await self._deliver_proactive(
-                            SimpleNamespace(source=source_snapshot), live_gateway, current, identity
-                        )
-                        current = None  # delivery owns and closes it in its finally block
-                    finally:
-                        self._delivery_tasks.discard(route_key)
+                    current = await self._delivery_io(
+                        self._prepare_delivery, agent, identity, None, dispose=self._shutdown_runtime
+                    )
+                    if current is None or not self._background_enabled(current):
                         if current is not None:
                             self._shutdown_runtime(current)
+                        self._background.unregister(route_key)
+                        return
+                    await self._deliver_once(
+                        route_key, SimpleNamespace(source=source_snapshot), live_gateway, current, identity
+                    )
 
                 self._background.register(route_key, tick)
-        else:
-            self._background.unregister(route_key)
-        if self._is_control_event(event):
-            self._shutdown_runtime(runtime)
-            return
+            else:
+                self._background.unregister(route_key)
+            if self._is_control_event(event):
+                return
+            owned, runtime = runtime, None
+            await self._deliver_once(route_key, event, gateway, owned, identity)
+        finally:
+            if runtime is not None:
+                self._shutdown_runtime(runtime)
+
+    async def _deliver_once(self, route_key, event, gateway, runtime, identity):
         if route_key in self._delivery_tasks:
             self._shutdown_runtime(runtime)
             return
         self._delivery_tasks.add(route_key)
         try:
-            task = asyncio.create_task(
-                self._deliver_proactive(event, gateway, runtime, identity)
-            )
-        except RuntimeError as error:
+            await self._deliver_proactive(event, gateway, runtime, identity)
+        finally:
             self._delivery_tasks.discard(route_key)
-            self._shutdown_runtime(runtime)
-            PLUR1BUS_CONTROLS_CONTAINER.put(
-                "last_delivery_error", f"{type(error).__name__}: {error}"
-            )
-            return
-
-        def completed(future):
-            self._delivery_tasks.discard(route_key)
-            if future.cancelled():
-                return
-            error = future.exception()
-            if error is not None:
-                PLUR1BUS_CONTROLS_CONTAINER.put(
-                    "last_delivery_error",
-                    f"{type(error).__name__}: {error}",
-                )
-
-        task.add_done_callback(completed)
 
     @staticmethod
     def _critical_hide_types(runtime: Any) -> Any:
@@ -440,111 +477,123 @@ class Plur1busControlsPlugin:
             adapter = resolve_adapter(source) if callable(resolve_adapter) else None
             if adapter is None or source is None:
                 return
-            domain = runtime._domain
-            scope_kwargs = self._scope_kwargs(runtime)
-            reminders = domain.due_reminders(**scope_kwargs)
-            # Critical content is eligible for a preview only on the direct,
-            # authenticated owner route. Keep unrelated reminder/proactive
-            # delivery behavior unchanged for other authorized routes.
-            pending_criticals = (
-                domain.critical_items("pending_review", **scope_kwargs)
-                if private_owner_route
-                else []
-            )
-            # ``critical_items`` intentionally projects cards, not delivery
-            # metadata. Fold the scoped append-only ledger here so a successful
-            # prior delivery is never re-notified merely because its card stays
-            # pending for a human decision.
-            notified_ids: set[str] = set()
-            ledger_api = all(callable(getattr(domain, name, None)) for name in (
-                "_scope_selector", "_scope_state_dir", "_read_jsonl",
-            ))
-            if ledger_api:
-                try:
-                    selector = domain._scope_selector(**scope_kwargs)
-                    state_dir = domain._scope_state_dir(selector)
-                    latest: dict[str, dict[str, Any]] = {}
-                    for entry in domain._read_jsonl(state_dir / "critical-push.jsonl"):
-                        if not isinstance(entry, dict):
-                            continue
-                        memory_id = str(entry.get("id") or "")
-                        if (
-                            memory_id
-                            and str(entry.get("agentId") or "") == str(runtime.agent_id)
-                            and str(entry.get("scopeKey") or "") == str(runtime.scope_key)
-                        ):
-                            latest[memory_id] = entry
-                    notified_ids = {
-                        memory_id for memory_id, entry in latest.items()
-                        if entry.get("status") == "pending_review" and entry.get("notifiedAt")
-                    }
-                except Exception as error:
-                    # The domain remains authoritative for pending cards; degrade to
-                    # its legacy projection if its ledger cannot be read.
-                    LOGGER.warning("Cannot read critical notification ledger: %s", type(error).__name__)
-            criticals = [
-                item for item in pending_criticals
-                if str(item.get("id") or "") not in notified_ids
-                and not item.get("notifiedAt")
-            ]
-            limiter = getattr(domain, "limit_critical_notifications", None)
-            if criticals and callable(limiter):
-                criticals = limiter(criticals, **scope_kwargs)
-            binding = getattr(runtime, "scope_binding", None)
-            proactive = (
-                domain.proactive_messages()
-                if getattr(binding, "scope_type", "agent-private") == "agent-private"
-                else []
-            )
-            if not reminders and not criticals and not proactive:
+            delivery = await self._delivery_step(runtime, self._pending_delivery, runtime, private_owner_route)
+            if delivery is None:
                 return
-            ref_map = domain.critical_reference_map(**scope_kwargs) if criticals else {}
-            lines = []
-            if reminders:
-                lines.append("PLUR1BUS reminders:")
-                lines.extend(
-                    f"- [{item['id']}] {str(item.get('text') or '')[:500]}"
-                    for item in reminders
-                )
-            if criticals:
-                for item in criticals:
-                    ref = str(item.get("shortRef") or ref_map.get(str(item["id"]), ""))
-                    lines.append(self._render_critical_message(
-                        item, ref, hide_types=self._critical_hide_types(runtime)
-                    ))
-            if proactive:
-                lines.extend(str(item.get("text") or "") for item in proactive)
+            lines, reminders, criticals, proactive = delivery
             metadata = {}
             thread_id = getattr(source, "thread_id", None)
             if thread_id:
                 metadata["thread_id"] = thread_id
-            result = await adapter.send(
-                str(source.chat_id),
-                "\n\n".join(lines),
-                metadata=metadata or None,
-            )
-            result_success = bool(getattr(result, "success", False))
-            result_id = str(getattr(result, "message_id", "") or "")
+            result = await adapter.send(str(source.chat_id), "\n\n".join(lines), metadata=metadata or None)
             if isinstance(result, dict):
-                result_success = bool(result.get("success", False))
-                result_id = str(result.get("message_id") or "")
-            if result_success:
-                for reminder in reminders:
-                    domain.update_reminder(
-                        str(reminder["id"]), "present", **scope_kwargs
-                    )
-                domain.mark_criticals_notified(
-                    [str(item["id"]) for item in criticals], **scope_kwargs
-                )
-                if result_id:
-                    self._record_critical_delivery(
-                        domain, runtime, criticals, source, result_id
-                    )
-                domain.mark_proactive_sent(
-                    [str(item["id"]) for item in proactive]
+                success = result.get("success", False)
+                message_id = result.get("message_id")
+            else:
+                success = getattr(result, "success", False)
+                message_id = getattr(result, "message_id", None)
+            if success:
+                await self._delivery_step(
+                    runtime, self._mark_delivery, runtime, source, str(message_id or ""), reminders, criticals, proactive
                 )
         finally:
             self._shutdown_runtime(runtime)
+
+    async def _delivery_step(self, runtime, operation, *args):
+        # Never close a runtime under a worker that is still using it.
+        work = asyncio.get_running_loop().run_in_executor(_DELIVERY_IO, copy_context().run, operation, *args)
+        try:
+            return await asyncio.shield(work)
+        except asyncio.CancelledError:
+            await asyncio.shield(work)
+            raise
+
+    def _pending_delivery(self, runtime, private_owner_route):
+        domain = runtime._domain
+        scope_kwargs = self._scope_kwargs(runtime)
+        reminders = domain.due_reminders(**scope_kwargs)
+        # Critical content is eligible for a preview only on the direct,
+        # authenticated owner route. Keep unrelated reminder/proactive
+        # delivery behavior unchanged for other authorized routes.
+        pending_criticals = (
+            domain.critical_items("pending_review", **scope_kwargs)
+            if private_owner_route
+            else []
+        )
+        # ``critical_items`` intentionally projects cards, not delivery
+        # metadata. Fold the scoped append-only ledger here so a successful
+        # prior delivery is never re-notified merely because its card stays
+        # pending for a human decision.
+        notified_ids: set[str] = set()
+        ledger_api = all(callable(getattr(domain, name, None)) for name in (
+            "_scope_selector", "_scope_state_dir", "_read_jsonl",
+        ))
+        if ledger_api:
+            try:
+                selector = domain._scope_selector(**scope_kwargs)
+                state_dir = domain._scope_state_dir(selector)
+                latest: dict[str, dict[str, Any]] = {}
+                for entry in domain._read_jsonl(state_dir / "critical-push.jsonl"):
+                    if not isinstance(entry, dict):
+                        continue
+                    memory_id = str(entry.get("id") or "")
+                    if (
+                        memory_id
+                        and str(entry.get("agentId") or "") == str(runtime.agent_id)
+                        and str(entry.get("scopeKey") or "") == str(runtime.scope_key)
+                    ):
+                        latest[memory_id] = entry
+                notified_ids = {
+                    memory_id for memory_id, entry in latest.items()
+                    if entry.get("status") == "pending_review" and entry.get("notifiedAt")
+                }
+            except Exception as error:
+                # The domain remains authoritative for pending cards; degrade to
+                # its legacy projection if its ledger cannot be read.
+                LOGGER.warning("Cannot read critical notification ledger: %s", type(error).__name__)
+        criticals = [
+            item for item in pending_criticals
+            if str(item.get("id") or "") not in notified_ids
+            and not item.get("notifiedAt")
+        ]
+        limiter = getattr(domain, "limit_critical_notifications", None)
+        if criticals and callable(limiter):
+            criticals = limiter(criticals, **scope_kwargs)
+        binding = getattr(runtime, "scope_binding", None)
+        proactive = (
+            domain.proactive_messages()
+            if getattr(binding, "scope_type", "agent-private") == "agent-private"
+            else []
+        )
+        if not reminders and not criticals and not proactive:
+            return
+        ref_map = domain.critical_reference_map(**scope_kwargs) if criticals else {}
+        lines = []
+        if reminders:
+            lines.append("PLUR1BUS reminders:")
+            lines.extend(
+                f"- [{item['id']}] {str(item.get('text') or '')[:500]}"
+                for item in reminders
+            )
+        if criticals:
+            for item in criticals:
+                ref = str(item.get("shortRef") or ref_map.get(str(item["id"]), ""))
+                lines.append(self._render_critical_message(
+                    item, ref, hide_types=self._critical_hide_types(runtime)
+                ))
+        if proactive:
+            lines.extend(str(item.get("text") or "") for item in proactive)
+        return lines, reminders, criticals, proactive
+
+    def _mark_delivery(self, runtime, source, result_id, reminders, criticals, proactive):
+        domain = runtime._domain
+        scope_kwargs = self._scope_kwargs(runtime)
+        for reminder in reminders:
+            domain.update_reminder(str(reminder["id"]), "present", **scope_kwargs)
+        domain.mark_criticals_notified([str(item["id"]) for item in criticals], **scope_kwargs)
+        if result_id:
+            self._record_critical_delivery(domain, runtime, criticals, source, result_id)
+        domain.mark_proactive_sent([str(item["id"]) for item in proactive])
 
     def handle_command(self, raw_args: str = "") -> str:
         """Handle canonical PLUR1BUS operations through the Python domain runtime."""
@@ -1118,13 +1167,24 @@ class Plur1busControlsPlugin:
             return Path.home() / ".hermes"
         return Path(get_hermes_home()).expanduser()
 
-    def _runtime(self, agent: str, identity: RequestIdentity | None = None) -> Plur1busRuntime:
+    def _runtime(self, agent: str, identity: RequestIdentity | None = None,
+                 delivery_only: bool = False) -> Plur1busRuntime | None:
         hermes_home = self._hermes_home()
         config_path = self._config_path()
         try:
             provider_config = json.loads(config_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except FileNotFoundError:
             provider_config = {}
+        except (OSError, ValueError):
+            if delivery_only:
+                LOGGER.warning("Skipping delivery because the profile configuration is unreadable")
+                return None
+            raise
+        # Use the exact same policy snapshot for authorization and construction.
+        # An unrelated group must not open a store, start workers or acquire a lease.
+        if delivery_only and (not isinstance(provider_config, dict)
+                              or not is_mutation_authorized(provider_config, identity)):
+            return None
         data_dir = Path(str(provider_config.get("dataDir") or "plur1bus")).expanduser()
         if not data_dir.is_absolute():
             data_dir = hermes_home / data_dir

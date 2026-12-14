@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import tempfile
 import unittest
@@ -172,7 +173,9 @@ class CriticalHostWiringTests(unittest.TestCase):
             )
             identity = RequestIdentity("telegram", "user", "chat", "private", "main", True)
             with patch.object(plugin, "_runtime", return_value=runtime):
-                plugin._on_gateway_dispatch(event, SimpleNamespace(), identity)
+                async def exercise():
+                    await plugin._on_gateway_dispatch(event, SimpleNamespace(), identity)
+                asyncio.run(exercise())
             self.assertEqual(domain.reviewed, [])
 
 
