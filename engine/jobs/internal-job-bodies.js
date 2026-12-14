@@ -18,7 +18,7 @@ import { buildRemPartitions, describeRemPartitionRun, resolveRemOutputRoot, runR
 import { ledgerBackedCompletion, remJobOutcome } from "./rem-outcome.js";
 import { findEpisodeCardPath, rebuildEpisode, writeEpisodeToVault } from "../../lib/episodes.js";
 import { classifierPartialFailureWarning, formatAfterthoughtCronReply, formatClassifierCronReply } from "../../lib/internal-cron-reply.js";
-import { expireStaleCriticals as runExpireStaleCriticals } from "../../lib/jobs/auto-accept-stale-criticals.js";
+import { expireStaleCriticals } from "../../lib/jobs/auto-accept-stale-criticals.js";
 import { runClassifier as runCriticalClassifier } from "../../lib/jobs/critical-classifier.js";
 import { runConsolidation as runDailyConsolidation } from "../../lib/jobs/daily-consolidation.js";
 import { runFeedbackAnalyzer } from "../../lib/jobs/feedback-analyzer.js";
@@ -41,6 +41,7 @@ import { mayUseSkillWorkshopAdmin } from "../../lib/command-origin.js";
 import { activateSkillProposal } from "../../lib/telegram-commands/skill-commands.js";
 import { describeError, shortHash, summarizeJobResultForLog, summarizeAfterthoughtResultForLog, summarizePersonaResultForLog, summarizeReminderResultForLog } from "../../lib/log-redact.js";
 import { withTimeout } from "../../lib/with-timeout.js";
+import { refreshAgentLens } from "../runtime/semantic-discovery.js";
 
 function scheduledSupersessionAgents(host) {
   const hostConfig = host.runtime?.config?.current?.() || host.config?.();
@@ -77,6 +78,7 @@ export function createInternalJobBodies(ctx) {
     createFeatureRoute,
     createOwnerBoundMemoryStore,
     createOwnerBoundNeoStore,
+    neoRequester,
     createOwnerBoundTarget,
     createPartitionScopedDb,
     dreamEchoLlmCfg,
@@ -139,6 +141,9 @@ export function createInternalJobBodies(ctx) {
     const { commandCtx, memoryCtx, cronInternal, commandStore, id, tokens } = jobCtx.input;
     const subKey = name;
     const internalAgent = commandCtx.agentId || "default";
+    if (name === "auto-accept-stale" || name === "consolidate-daily") {
+      await ctx.reviewButtons?.expire(memoryCtx);
+    }
     // 7.26.0 Erlebnis-Stufe: der Job laeuft nur, wenn die Stufe des Agenten ihn
     // enthaelt (JOB_MIN_LEVEL). Billig, kein LLM; Ungewaehlt laesst jeden Job laufen.
     if (experienceGate && !experienceGate.job(internalAgent, subKey)) {
@@ -158,6 +163,7 @@ export function createInternalJobBodies(ctx) {
           || (experienceGate.enabled(internalAgent, "dailyConsolidation", true)
             && experienceGate.enabled(internalAgent, "merging", true));
         const dailyRuns = [];
+        const newProposalIds = new Set();
         const dailyStoreDirs = new Set();
         for (const dailyPartition of buildRemPartitions(memoryCtx)) {
           const dailyStore = createOwnerBoundNeoStore(dailyPartition);
@@ -181,6 +187,7 @@ export function createInternalJobBodies(ctx) {
                 dynamicsDecayMode: dcCfg.decayMode === "rows" ? "rows" : "batch",
                 workspaceDir: dailyWorkspaceDir,
                 workspaceKey: dailyPartition.workspaceIdentity || dailyPartition.ownerUserId || dailyPartition.agentId,
+                compaction: { newProposalIds, hideTypes: cfg.criticalPush?.hideTypes },
                 compactionLlmCfg: mergingEnabled && dailyLlmAllowed ? withLlmCallContext(
                   memoryCompactionLlmCfg,
                   internalAgent,
@@ -205,6 +212,7 @@ export function createInternalJobBodies(ctx) {
               : await pool.withDb(internalAgent, runDailyPartition);
           dailyRuns.push({ scope: dailyPartition.scope, result: partitionResult });
         }
+        await ctx.reviewButtons?.pushMerges(internalAgent, newProposalIds);
         // 7.12.24: Graph-Kanten auf geloeschte oder zusammengefuehrte
         // Erinnerungen wurden nie entfernt (main: 800 von 5004, bernhardine:
         // 73 von 5026 am 09.09.2026) und belegten Platz unter dem 5000er-Cap.
@@ -213,7 +221,7 @@ export function createInternalJobBodies(ctx) {
         // reads, rewrites); give the event loop a turn between them.
         await yieldToEventLoop();
         try {
-          const graphEdges = commandStore.readGraphEdges(100_000);
+          const graphEdges = commandStore.readGraphEdges(100_000, memoryCtx);
           if (graphEdges.length > 0) {
             const liveRows = await pool.withDb(internalAgent, async (agentDb) => {
               if (!agentDb?.table && typeof agentDb?.init === "function") await agentDb.init();
@@ -224,9 +232,12 @@ export function createInternalJobBodies(ctx) {
               const liveMemoryIds = new Set(liveRows
                 .filter((row) => !row.status || row.status === "active")
                 .map((row) => String(row.id)));
-              const episodeIds = new Set(commandStore.readEpisodes(100_000).map((episode) => String(episode.id)));
+              const episodeIds = new Set(commandStore.readEpisodes(100_000, memoryCtx).map((episode) => String(episode.id)));
               const pruned = pruneGraphEdges(graphEdges, { liveMemoryIds, episodeIds });
-              if (pruned.after !== pruned.before) commandStore.rewriteGraphEdges(pruned.kept);
+              if (pruned.after !== pruned.before) {
+                const kept = new Set(pruned.kept);
+                commandStore.removeGraphEdges(graphEdges.filter(edge => !kept.has(edge)), memoryCtx);
+              }
               const { kept: _kept, ...graphPruneCounts } = pruned;
               graphPrune = graphPruneCounts;
             }
@@ -410,10 +421,9 @@ export function createInternalJobBodies(ctx) {
           : formatJsonCommandResult({ job: "classify-recent", ...result });
       }
       if (subKey === "auto-accept-stale") {
-        // Seit 7.16.10 verfallen unbestätigte Criticals zur normalen
-        // Notiz statt automatisch als Critical akzeptiert zu werden.
-        // Name und Cron bleiben für bestehende Installationen gleich.
-        const result = await runExpireStaleCriticals(memoryDbAdapter, internalAgent, { logger: host.logger, hours: 24 });
+        // Keep the legacy schedule ID. Unanswered for 24 h, a critical card lapses
+        // to a plain note (same write as a reject); it is never auto-accepted.
+        const result = await expireStaleCriticals(memoryDbAdapter, internalAgent, { logger: host.logger, hours: 24 });
         host.logger.info(`plur1bus internal auto-accept-stale[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(result))}`);
         return formatJsonCommandResult({ job: "auto-accept-stale", ...result });
       }
@@ -733,7 +743,7 @@ export function createInternalJobBodies(ctx) {
         const { evolvePersonaVoice } = await import("../../lib/persona-voice.js");
         // 7.12.38: 300 statt 200 — Heartbeat-Turns (~12/Woche je Agent)
         // stehen mit im Log und werden erst in evolvePersonaVoice gefiltert.
-        const outcomes = readReplyOutcomeLog(commandCtx.workspaceDir, 300);
+        const outcomes = readReplyOutcomeLog(commandCtx.workspaceDir, 300, { agentId: internalAgent });
         const sessionRuntime = commandCtx?.runtimeContext?.llm;
         const result = await evolvePersonaVoice({
           workspaceDir: commandCtx.workspaceDir,
@@ -782,9 +792,10 @@ export function createInternalJobBodies(ctx) {
         const rebuildDryRun = rebuildArgs.includes("--dry-run");
         const neoStore = getNeoStore(commandCtx, {}, "episodes-rebuild");
         const since = Date.now() - rebuildDays * 86400000;
-        const episodes = neoStore.readEpisodes(2000).filter((ep) => new Date(ep.createdAt || ep.startTime || 0).getTime() >= since);
+        const episodes = neoStore.readEpisodes(2000, memoryCtx).filter((ep) => ep.agentId === internalAgent && new Date(ep.createdAt || ep.startTime || 0).getTime() >= since);
         const turnsById = new Map();
-        for (const turn of neoStore.readTurns(5000)) if (turn?.id) turnsById.set(String(turn.id), turn);
+        const requester = neoRequester?.(commandCtx, {}) ?? { requesterAgentId: internalAgent };
+        for (const turn of neoStore.readTurns(5000, requester)) if (turn?.id && turn.agentId === internalAgent) turnsById.set(String(turn.id), turn);
         const sessionRuntime = commandCtx?.runtimeContext?.llm;
         const rebuildLlmCfg = mergingEnabled ? withLlmCallContext(
           episodeExtractionLlmCfg,
@@ -951,7 +962,7 @@ export function createInternalJobBodies(ctx) {
         });
         const refineResult = await drainPostTurnWork(baseDbPath, internalAgent, async (entry) => {
           if (entry?.agentId !== internalAgent || !Array.isArray(entry?.turns) || typeof entry?.neoWorkspaceKey !== "string") return false;
-          const neoStore = createNeoStore(neoRoot, entry.neoWorkspaceKey);
+          const neoStore = createNeoStore(neoRoot, entry.neoWorkspaceKey, { hookAgentId: internalAgent });
           return pool.withDb(internalAgent, async (db) => {
             if (!db?.table && typeof db?.init === "function") await db.init();
             let ok = true;
@@ -1138,17 +1149,34 @@ export function createInternalJobBodies(ctx) {
         if (!commandCtx.workspaceDir) {
           return jobCtx.skip("no_workspace", formatJsonCommandResult({ job: "feedback-report", skipped: true, reason: "no_workspace" }));
         }
-        const result = await runFeedbackAnalyzer(commandCtx.workspaceDir);
+        const result = await runFeedbackAnalyzer(commandCtx.workspaceDir, internalAgent);
         host.logger.info(`plur1bus internal feedback-report[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(result))}`);
         return formatJsonCommandResult({ job: "feedback-report", ...result });
       }
       if (subKey === "discover-semantic-links") {
         const semBridgeCfg = obsidianBridgeCfg || {};
-        const workspaces = selectSemanticDiscoveryWorkspaces(semBridgeCfg, internalAgent);
-        if (!workspaces.length) {
+        const lensEnabled = (cfg.semanticLens ?? cfg.recall?.semanticLens)?.enabled !== false
+          && (!experienceGate || experienceGate.enabled(internalAgent, "semanticLens", true));
+        const vaultEnabled = semBridgeCfg.enabled !== false
+          && semBridgeCfg.graphLinks?.semanticDiscovery?.enabled !== false
+          && (!experienceGate || experienceGate.enabled(internalAgent, "obsidianBridge", true));
+        const workspaces = vaultEnabled ? selectSemanticDiscoveryWorkspaces(semBridgeCfg, internalAgent) : [];
+        if (!workspaces.length && !lensEnabled) {
           return jobCtx.skip("no_workspace_for_agent", formatJsonCommandResult({ job: "discover-semantic-links", skipped: true, reason: "no_workspace_for_agent" }));
         }
         let totalProcessed = 0, totalSkipped = 0, totalUnchanged = 0, totalErrors = 0, totalBlocked = 0;
+        let lens;
+        if (lensEnabled) {
+          try {
+            if (memoryCtx?.agentId !== internalAgent) throw new Error("Missing semantic lens agent binding");
+            lens = await pool.withDb(internalAgent, db => refreshAgentLens({ db, baseDbPath, requestContext: memoryCtx }));
+            totalErrors += lens.errors;
+          } catch (err) {
+            host.logger.warn(`[discover-semantic-links] lens build failed: ${describeError(err)}`);
+            lens = { written: false, reason: "error" };
+            totalErrors++;
+          }
+        }
         for (const ws of workspaces) {
           try {
             const semVaultCfg = { ...semBridgeCfg, vaultPath: ws.path };
@@ -1170,6 +1198,7 @@ export function createInternalJobBodies(ctx) {
                 logger: host.logger,
                 defaultAgentId: wsAgentId,
                 mutationPolicy,
+                exportLens: false,
               }));
             host.logger.info(`plur1bus internal discover-semantic-links[${wsAgentId}]: ${JSON.stringify(semResult)}`);
             totalProcessed += semResult.processed;
@@ -1182,7 +1211,8 @@ export function createInternalJobBodies(ctx) {
             totalErrors++;
           }
         }
-        return formatJsonCommandResult({ job: "discover-semantic-links", processed: totalProcessed, skipped: totalSkipped, unchanged: totalUnchanged, errors: totalErrors, blocked: totalBlocked });
+        const reply = formatJsonCommandResult({ job: "discover-semantic-links", processed: totalProcessed, skipped: totalSkipped, unchanged: totalUnchanged, errors: totalErrors, blocked: totalBlocked, lens });
+        return lens && (!lens.written || lens.errors) ? jobCtx.incomplete("lens_build_failed", reply) : reply;
       }
       if (subKey === "proactive-check") {
         if (!commandCtx.workspaceDir) {
@@ -1191,7 +1221,7 @@ export function createInternalJobBodies(ctx) {
         const neoStore = createNeoStore(neoRoot, rememberNeoWorkspace(commandCtx, {}));
         const result = await runProactiveCheck(neoStore, internalAgent, {
           workspaceDir: commandCtx.workspaceDir,
-          workspaceKey: commandCtx.workspaceKey || "default",
+          workspaceKey: ctx.neoRequester?.(commandCtx, {})?.requesterWorkspaceKey || "",
           embedFn: async (text) => embeddings.embed(text, { agentId: commandCtx?.agentId || "default" }),
           logger: host.logger,
         });
@@ -1205,6 +1235,8 @@ export function createInternalJobBodies(ctx) {
         const neoStore = createNeoStore(neoRoot, rememberNeoWorkspace(commandCtx, {}));
         const result = await runReflectionJob({
           store: neoStore,
+          agentId: internalAgent,
+          workspaceKey: ctx.neoRequester?.(commandCtx, {})?.requesterWorkspaceKey || "",
           workspaceDir: commandCtx.workspaceDir,
           logger: host.logger,
           llmReport: metaCognitionLlmReport,

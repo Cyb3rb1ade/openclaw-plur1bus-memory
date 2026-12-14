@@ -160,12 +160,18 @@ function findNeoRecord(store, id, requester = {}) {
   return findLatestNeoRecord(store, id, requester);
 }
 
-function summarizeNeoStore(store) {
+function summarizeNeoStore(store, requester = {}) {
+  // Only health metadata. The hook file can contain complete conversation turns.
+  const hooks = {};
+  const state = store.readHooks();
+  for (const name of ["agent_end", "before_prompt_build"]) {
+    if (state[name]) hooks[name] = { count: state[name].count, lastFiredAt: state[name].lastFiredAt };
+  }
   return {
-    turns: store.readTurns(10_000).length,
-    candidates: store.readCandidates(10_000).length,
-    behaviorCards: store.readBehaviorCards(10_000).length,
-    hooks: store.readHooks(),
+    turns: store.readTurns(10_000, requester).length,
+    candidates: store.readCandidates(10_000, requester).length,
+    behaviorCards: store.readBehaviorCards(10_000, requester).length,
+    hooks,
   };
 }
 

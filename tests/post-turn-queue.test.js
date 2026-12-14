@@ -9,6 +9,7 @@ import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync 
 import { join } from "node:path";
 import { describe, it, test } from "node:test";
 
+import { createNeoStore, workspaceKeyFromContext } from "../lib/neo-arch.js";
 import { createEngine } from "../engine/create-engine.js";
 import { LocalTransformersEmbeddingProvider } from "../lib/providers/embedding-local-transformers.js";
 import { createStubHost } from "../lib/host-services.js";
@@ -136,9 +137,10 @@ describe("shouldDeferPostTurnLlm", () => {
     const baseDbPath = join(makeTempDir("pt-inline-root-"), "lancedb-namespaced");
     const purposes = [];
     const warnings = [];
+    const workspaceDir = makeTempDir("pt-inline-ws-");
     const host = createStubHost({
       stateDir: makeTempDir("pt-inline-state-"),
-      workspaceDir: async () => makeTempDir("pt-inline-ws-"),
+      workspaceDir: async () => workspaceDir,
       logger: { warn: (message) => warnings.push(String(message)) },
       runtime: {
         llm: {
@@ -303,18 +305,7 @@ async function runTurn(t, runtimeOverrides) {
   pluginModule.default.register(api, { importRouting: async () => routingCapability });
 
   const sessionKey = `agent:${agentId}:main`;
-  await api._emit("agent_end", {
-    success: true,
-    runId: "run-post-turn",
-    sessionKey,
-    sessionId: "session-post-turn",
-    messages: [
-      { role: "user", content: "We decided to move the weekly planning meeting to Thursday mornings from now on." },
-      { role: "assistant", content: "Noted: weekly planning moves to Thursday mornings." },
-      { role: "user", content: "Also remember that the release freeze starts two days before every planning meeting." },
-      { role: "assistant", content: "Understood, the release freeze begins two days earlier." },
-    ],
-  }, {
+  const context = {
     agentId,
     workspaceDir: baseDbPath,
     sessionKey,
@@ -322,7 +313,30 @@ async function runTurn(t, runtimeOverrides) {
     messageProvider: "telegram",
     senderId: "owner",
     chatId: "private-chat",
-  });
+  };
+  const legacy = createNeoStore(join(baseDbPath, "_neo"), workspaceKeyFromContext(context));
+  legacy.recordHook("agent_end", { agentId: "developer", lastProcessedMessageCount: 1 });
+  const history = [
+    { role: "user", content: "Remember that the team uses the north office every Monday." },
+    { role: "assistant", content: "I will remember the location." },
+  ];
+  await api._emit("agent_end", {
+    success: true, runId: "run-existing-history", sessionKey, sessionId: context.sessionId, messages: history,
+  }, context);
+  assert.equal(entryFiles(baseDbPath, agentId).length, 0, "an upgrade with a foreign watermark must not replay old history");
+  await api._emit("agent_end", {
+    success: true,
+    runId: "run-post-turn",
+    sessionKey,
+    sessionId: "session-post-turn",
+    messages: [
+      ...history,
+      { role: "user", content: "We decided to move the weekly planning meeting to Thursday mornings from now on." },
+      { role: "assistant", content: "Noted: weekly planning moves to Thursday mornings." },
+      { role: "user", content: "Also remember that the release freeze starts two days before every planning meeting." },
+      { role: "assistant", content: "Understood, the release freeze begins two days earlier." },
+    ],
+  }, context);
 
   return { api, baseDbPath, agentId, purposes };
 }

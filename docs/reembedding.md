@@ -120,8 +120,10 @@ je Workspace in `vectors.<n>.f32` und `vector-index.json`, im alten Raum.
 
 ## Link-Index und Semantic Lens
 
-`.plur1bus/link-index.json`, `.plur1bus/semantic-lens-index.json` und das
-Checkpoint des Link-Index tragen die Raummarke `embeddingSpace` (Fingerprint-Id).
+Der private Index und sein Checkpoint unter `<baseDbPath>/_semantic-lens/`,
+die älteren Dateien `.plur1bus/link-index.json` und
+`.plur1bus/semantic-lens-index.json` sowie der Checkpoint des Link-Index
+tragen die Raummarke `embeddingSpace` (Fingerprint-Id).
 Eine Datei ohne Marke (von vor 7.27) bleibt gültig, bis eine Generation
 umgeschaltet wurde. Danach, und nach einem Rückweg für Dateien der anderen
 Seite, gilt der Index als veraltet:

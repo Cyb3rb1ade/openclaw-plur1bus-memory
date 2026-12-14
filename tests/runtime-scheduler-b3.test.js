@@ -36,6 +36,19 @@ async function timedFallback(scheduler, cacheKey, timeoutMs = 5) {
 }
 
 describe("runtime scheduler B3 timeout admission and recall cache", () => {
+  it("a review change clears the fallback and a late recall cannot refill it", async () => {
+    const scheduler = schedulerWith();
+    const gate = deferred();
+    await scheduler.runRecall({ cacheKey: "old" }, async () => "prior evidence");
+    const late = scheduler.runRecall({ cacheKey: "in-flight" }, () => gate.promise);
+    scheduler.invalidateRecallCache();
+    gate.resolve("prior evidence");
+    await late;
+    assert.equal(scheduler.status().recall.cacheSize, 0);
+    await scheduler.runRecall({ cacheKey: "new" }, async () => "reviewed");
+    assert.equal(scheduler.status().recall.cacheSize, 1);
+  });
+
   it("answers a timed-out capture promptly but retains the same-agent slot until callback settlement", async (t) => {
     const scheduler = schedulerWith({
       captureTimeoutMs: 20,

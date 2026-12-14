@@ -18,8 +18,10 @@
  */
 
 import { classifySensitivityByRules } from "../../lib/sensitivity.js";
+import { canUseForAutomation, isSuppressedType } from "../../lib/critical-review.js";
 import { buildContextPolicy, chatContextFromSessionKey, contextAllows, isSubagentCompletionTurn, originRelation, resolveContextWeightingConfig, verifyOwnerDirectChat } from "../../lib/recall-context.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { diff } from "node:util";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { applyAuthoritativeSupersession, recordRenderedSupersession } from "../../lib/supersession-recall.js";
 import { checkAccess } from "../../lib/acl-middleware.js";
@@ -27,7 +29,7 @@ import { categorizeMemoryWithReason, MEMORY_CATEGORIES, MEMORY_ORIGINS, MEMORY_S
 import { serializeEmotionalValence } from "../../lib/emotion.js";
 import { decideEpistemicStatusForCapture } from "../../lib/epistemic-capture.js";
 import { stripFrontmatter, withFrontmatter } from "../../lib/frontmatter.js";
-import { validateMemoryText } from "../../lib/input-limits.js";
+import { validateMemoryText, validateSearchQuery } from "../../lib/input-limits.js";
 import { checkMaxPromotions, computeContentHash, isKnowledgePromoted, recordKnowledgePromotion } from "../../lib/jobs/schicht15-tracker.js";
 import { DEFAULT_MEMORY_DISPLAY_CHARS } from "../../lib/inject-budget.js";
 import { selectQueryMatchedExcerpt } from "../../lib/knowledge-lexical.js";
@@ -55,7 +57,7 @@ import { createRecallPhaseTimer } from "../../lib/recall-phase-timer.js";
 import { isRecallEntryLive } from "../../lib/recall-pipeline.js";
 import { tryAcquireOwnedLock } from "../../lib/registry-lock.js";
 import { withAccessReadDbs } from "../../lib/shared-memory.js";
-import { resolveInside, safeUuidList, selectSafeUuids } from "../../lib/sql-safety.js";
+import { resolveInside, safeUuid, safeUuidList, selectSafeUuids } from "../../lib/sql-safety.js";
 import { archiveCard } from "../../lib/telegram-commands/memory-edit.js";
 import { generateSummary as libGenerateSummary, sliceUtf16Safe } from "../../lib/text-utils.js";
 import { findBlockingTombstoneForCapture } from "../../lib/tombstone.js";
@@ -65,9 +67,248 @@ import { describeError, describeText } from "../../lib/log-redact.js";
 import { prepareEmbeddingText } from "../../lib/embedding-text.js";
 import { writeFileAtomicSync } from "../../lib/atomic-file.js";
 import { withTimeout } from "../../lib/with-timeout.js";
+import { quoteReviewText } from "./model-review.js";
 import { createMemoryExpandTool } from "./memory-expand.js";
 import { formatToolMemoryBody, formatToolMemoryHeader, toolQuoteOwners } from "./memory-tool-output.js";
 import { decisionFilterFor } from "../../lib/decision-recall-filter.js";
+
+// Bind the preview to the actual record, including confidentiality and scope.
+// Access statistics can legitimately change during human review.
+function forgetRevision(row) {
+  const values = [
+    row.id, row.text, row.summary, row.createdAt, row.updatedAt, row.status, row.epistemicStatus, row.type, row.confirmed,
+    row.agentId, row.storedBy, row.scope, row.workspaceId, row.workspaceKey, row.ownerUserId,
+    row.origin, row.sessionKey, row.sensitivity, row.validFrom, row.validUntil, row.previousVersion,
+  ];
+  return createHash("sha256").update(JSON.stringify(values, (_k, v) => typeof v === "bigint" ? String(v) : v)).digest("hex");
+}
+
+function ownerContext(ctx, memoryCtx) {
+  return {
+    agentId: memoryCtx.agentId, sessionKey: memoryCtx.sessionKey, memoryCtx,
+    owners: ctx.cfg?.recall?.contextWeighting?.owners,
+    hostConfig: typeof ctx.host.config === "function" ? ctx.host.config() : null,
+  };
+}
+
+function forgetAccess(ctx, memoryCtx, forgetBackgroundTurn = false) {
+  const owner = ownerContext(ctx, memoryCtx);
+  const args = { ...owner, sensitivityStore: ctx.sensitivityStore, backgroundTurn: forgetBackgroundTurn };
+  const activePolicy = buildContextPolicy({ ...args, contextWeightingCfg: ctx.contextWeightingCfg })
+    || buildContextPolicy({ ...args, contextWeightingCfg: resolveContextWeightingConfig({ enabled: true }) });
+  const forgetPolicy = activePolicy ? { ...activePolicy, enqueueClassification: null } : null;
+  const forgetOwnerDirect = forgetPolicy && verifyOwnerDirectChat({ ...owner, backgroundTurn: forgetBackgroundTurn }) === true;
+  const callerIsGroupOrChannel = memoryCtx.chatKind === "group"
+    || memoryCtx.chatKind === "channel"
+    || forgetPolicy?.request?.kind === "group"
+    || forgetPolicy?.request?.kind === "channel";
+  const cardAllowedForForget = (card) => {
+    if (!card) return false;
+    if (!checkAccess(memoryCtx, card).allowed) return false;
+    const cardChat = chatContextFromSessionKey(card.sessionKey);
+    const cardOrigin = String(card.origin || "").trim().toLowerCase();
+    if (callerIsGroupOrChannel && (cardChat.kind === "direct" || (!cardChat.chatKey && cardOrigin === "dm"))) {
+      return false;
+    }
+    if (forgetPolicy) {
+      const relation = originRelation(card, forgetPolicy.request);
+      if (relation === "sameChat") return true;
+      // Foreign-chat records require both recall confidentiality clearance
+      // and a verified owner direct chat; groups/channels/non-owners and
+      // foreign private DMs are never cross-deletable.
+      if (callerIsGroupOrChannel || !forgetOwnerDirect || relation === "foreignDirect") {
+        return false;
+      }
+      return contextAllows(card, forgetPolicy);
+    }
+    // Sessionless caller context fails closed on chat-bound and legacy DM records.
+    if (cardChat.chatKey || cardOrigin === "dm") return false;
+    return true;
+  };
+  return { forgetPolicy, cardAllowedForForget };
+}
+
+async function commitForget(ctx, memoryCtx, db, card, via, policy, query) {
+  const { agentId, workspaceDir } = memoryCtx;
+  const deleted = card.status === "deleted";
+  const archivePath = deleted ? "" : archiveCard(card, agentId);
+  const outcome = await ctx.tombstoneMemoryWithAudit({
+    db, card, agentId, workspaceDir, baseDbPath: ctx.baseDbPath,
+    source: "memory_forget", via, archivePath, query,
+    actorPrincipal: memoryCtx.userPrincipal || "", chatKind: policy?.request?.kind || memoryCtx.chatKind || "unknown",
+  });
+  if (outcome?.notFound) throw new Error("Memory unavailable");
+  if (via === "id") return `Memory ${card.id} forgotten (tombstoned).`;
+  return deleted ? `Forgotten (audit recovered for ${card.id}).` : `Forgotten: ${card.id} (tombstoned).`;
+}
+
+async function loadKnowledgeSources(ctx, memoryCtx, workspaceKey, db, agentPending) {
+  const { host } = ctx;
+  const { agentId, workspaceDir } = memoryCtx;
+  const pendingIds = agentPending.map(p => p.memoryId);
+  const inList = safeUuidList(pendingIds, 100);
+  if (!pendingIds.length) return { texts: [], staleKeys: [] };
+  if (inList === null) {
+    host.logger.warn(`memory-lancedb-namespaced: knowledge_update — keine valid UUIDs in ${pendingIds.length} pending IDs`);
+    return { texts: [], staleKeys: [] };
+  }
+  try {
+    if (await db.init() === false) return { texts: [], staleKeys: [] };
+    const pendingQuery = db.table.query().where(`id IN (${inList})`).toArray();
+    const rows = typeof db._read === "function"
+      ? await db._read(pendingQuery, `knowledge_update.pending:${agentId}`)
+      : await withTimeout(pendingQuery, 30_000, `knowledge_update.pending:${agentId}`);
+    const keyById = new Map(agentPending.map(p => [p.memoryId, p.key]));
+    const staleKeys = selectStalePendingKeys({ pending: agentPending, rows, queriedIds: selectSafeUuids(pendingIds, 100) });
+    const stale = new Set(staleKeys);
+    const now = Date.now();
+    const texts = rows
+      .filter(r => keyById.has(r.id) && !stale.has(keyById.get(r.id))
+        && canUseForAutomation(r) && !isSuppressedType(r.type, ctx.cfg?.criticalPush?.hideTypes)
+        && isRecallEntryLive(r, now) && checkAccess(memoryCtx, r).allowed)
+      .map(r => ({ id: r.id, text: r.text, category: r.category || "fact", scope: r.scope || "agent-private", importance: r.importance ?? 0.5, pendingKey: keyById.get(r.id) }))
+      .filter(m => !isKnowledgePromoted(workspaceDir, workspaceKey, agentId, m.id, computeContentHash(m)));
+    return { texts, staleKeys };
+  } catch (fetchErr) {
+    host.logger.warn(`memory-lancedb-namespaced: knowledge_update DB fetch failed: ${String(fetchErr)}`);
+    return { texts: [], staleKeys: [] };
+  }
+}
+
+function commitKnowledge(ctx, memoryCtx, draft, needsApproval) {
+  const { host, removeKnowledgePending } = ctx;
+  const { workspaceDir, agentId } = memoryCtx;
+  const { workspaceKey, verified, missing, staleKeys, finalContent, runStartedAt } = draft;
+  const memDir = resolveInside(workspaceDir, "memory");
+  const knowledgePath = resolveInside(workspaceDir, "memory", "KNOWLEDGE.md");
+  // Atomic write
+  if (!existsSync(memDir)) mkdirSync(memDir, { recursive: true });
+  writeFileAtomicSync(knowledgePath, finalContent);
+
+  // Pending cleanup: under the KNOWLEDGE lock, briefly re-lock pending,
+  // re-read current state, and subtract only successfully integrated keys.
+  removeKnowledgePending(workspaceDir, [...(needsApproval ? staleKeys : []), ...verified.map(m => m.pendingKey).filter(Boolean)]);
+
+  // Track promoted memories for dedupe (memoryId + contentHash)
+  for (const m of verified) {
+    recordKnowledgePromotion(workspaceDir, workspaceKey, agentId, m.id, computeContentHash(m), { at: runStartedAt });
+  }
+  // Cards the body does not show stay queued; after three misses they
+  // leave the queue unstamped so one undigestible card cannot cost
+  // tokens every night.
+  let droppedCount = 0;
+  if (!needsApproval && missing.length > 0) {
+    const { dropped } = markKnowledgePendingVerifyFailures(workspaceDir, missing.map(m => m.pendingKey).filter(Boolean));
+    droppedCount = dropped.length;
+    // Ids only (no texts), so a dropped card stays findable.
+    const droppedIds = missing.filter(m => dropped.includes(m.pendingKey)).map(m => m.id);
+    if (droppedIds.length > 0) host.logger.warn(`memory-lancedb-namespaced: knowledge_update — nach wiederholten Fehlversuchen aus der Warteschlange genommen, nicht uebernommen: ${droppedIds.join(", ")}`);
+  }
+
+  const lineCount = finalContent.split("\n").length;
+  host.logger.info(`memory-lancedb-namespaced: knowledge_update erfolgreich (agent=${agentId}, promoted=${verified.length})`);
+  if (!needsApproval && missing.length > 0) {
+    host.logger.warn(`memory-lancedb-namespaced: knowledge_update — ${missing.length} Erinnerungen nicht im Koerper gefunden (agent=${agentId}), ${droppedCount} nach wiederholten Fehlversuchen entfernt`);
+  }
+  const missingNote = missing.length > 0 ? `, ${missing.length} not found in body (kept pending)` : "";
+  return `KNOWLEDGE.md updated (${verified.length} memories integrated${missingNote}, ${lineCount} lines total).`;
+}
+
+// Show exactly the changed lines of a long document without repeating every
+// unrelated fact. Limit line counts before running the diff algorithm.
+function knowledgePreview(draft, de) {
+  const before = draft.initialFile ?? "";
+  const after = draft.finalContent;
+  const lines = [de
+    ? `KNOWLEDGE.md ersetzen, ${draft.verified.length} Erinnerungen übernehmen und ${draft.staleKeys.length} veraltete Einträge aus der Warteschlange entfernen.`
+    : `Replace KNOWLEDGE.md, promote ${draft.verified.length} memories and remove ${draft.staleKeys.length} stale queue entries.`];
+  const oldLines = before.split("\n");
+  const newLines = after.split("\n");
+  if (before.length + after.length > 1200 && oldLines.length + newLines.length <= 3000) {
+    let oldNo = 0;
+    let newNo = 0;
+    for (const [change, value] of diff(newLines, oldLines)) {
+      if (change <= 0) oldNo++;
+      if (change >= 0) newNo++;
+      if (change) lines.push(`${change > 0 ? "+" + newNo : "-" + oldNo} ${quoteReviewText(value)}`);
+    }
+  } else {
+    lines.push((de ? "Bisher " : "Before ") + quoteReviewText(before));
+    lines.push((de ? "Neu " : "After ") + quoteReviewText(after));
+  }
+  return lines.join("\n");
+}
+
+// Persist the proposed file and source fingerprints only. The prior file
+// and the source cards for the diff come from a fresh authorized read.
+function knowledgeDigest(value) {
+  return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+/**
+ * Revalidate and preview, or commit exactly the reviewed change. The live
+ * command registration owns all capabilities, even if the tool's registration
+ * has already closed. The shared proposal holds data only.
+ * @param {object} ctx Live engine tool context.
+ * @param {object} memoryCtx Verified command context.
+ * @param {object} draft Proposal snapshot.
+ * @param {Function|null} authorize One-use, fail-closed approval audit before mutation.
+ * @param {boolean} de Render the human response in German.
+ * @returns {Promise<string|null>} Preview, outcome, or null if no longer valid.
+ */
+export async function reviewModelOperation(ctx, memoryCtx, draft, authorize, de = false) {
+  const { agentId, workspaceDir } = memoryCtx;
+  const { pool } = ctx;
+  if (draft.tool === "memory_forget") {
+    return pool[authorize ? "withWriteDb" : "withAuthoritativeReadDb"](agentId, async (db) => {
+      if (await db.init() === false) return null;
+      const current = await db.getById(safeUuid(draft.memoryId));
+      const { forgetPolicy, cardAllowedForForget } = forgetAccess(ctx, memoryCtx);
+      if (!cardAllowedForForget(current) || forgetRevision(current) !== draft.revision
+          || isSuppressedType(current.type, ctx.cfg.criticalPush?.hideTypes)) return null;
+      if (!authorize) {
+        const text = current.text?.trim() ? current.text : current.summary;
+        if (current.status === "deleted") return de
+          ? `Löschprotokoll für ${draft.memoryId} ergänzen.` : `Repair the deletion audit for ${draft.memoryId}.`;
+        const title = de ? `Erinnerung ${draft.memoryId} archivieren und ausblenden. Der Text kann erneut gespeichert werden.`
+          : `Archive and hide memory ${draft.memoryId}. The text may be stored again.`;
+        return text ? `${title}\n${quoteReviewText(text)}` : null;
+      }
+      authorize();
+      const result = await commitForget(ctx, memoryCtx, db, current, draft.via, forgetPolicy);
+      if (!de) return result;
+      return current.status === "deleted" ? "Löschprotokoll ergänzt." : "Erinnerung archiviert und ausgeblendet.";
+    });
+  }
+  if (draft.tool !== "knowledge_update" || !ctx.schicht15Enabled || !ctx.schicht15LlmCfg
+      || verifyOwnerDirectChat(ownerContext(ctx, memoryCtx)) !== true) return null;
+  return pool.withAuthoritativeReadDb(agentId, async (reader) => {
+    const lock = tryAcquireOwnedLock(resolveInside(workspaceDir, ".adaptive-learning", ctx.KNOWLEDGE_LOCK_FILE), { staleMs: 15 * 60 * 1000 });
+    if (!lock) return null;
+    try {
+      const latest = ctx.readKnowledgePendingSnapshot(workspaceDir, { readOnly: true }).pending.filter(p => p.sourceAgent === agentId);
+      if (knowledgeDigest(latest) !== draft.pendingHash) return null;
+      const fresh = await loadKnowledgeSources(ctx, memoryCtx, draft.workspaceKey, reader, latest);
+      const path = resolveInside(workspaceDir, "memory", "KNOWLEDGE.md");
+      const initialFile = existsSync(path) ? readFileSync(path, "utf8") : null;
+      if (JSON.stringify(fresh.staleKeys) !== JSON.stringify(draft.staleKeys)
+          || knowledgeDigest(fresh.texts) !== draft.sourceHash
+          || knowledgeDigest(initialFile) !== draft.fileHash) return null;
+      const verified = draft.verifiedIds.map(id => fresh.texts.find(row => row.id === id));
+      if (verified.some(row => !row)) return null;
+      draft = { ...draft, verified, initialFile, missing: Array(draft.missingCount) };
+      if (!authorize) return knowledgePreview(draft, de);
+      const max = ctx.experienceGate?.value(agentId, "schicht15.maxPromotionsPerRun", ctx.schicht15MaxPromotions) ?? ctx.schicht15MaxPromotions;
+      const limit = checkMaxPromotions(workspaceDir, draft.workspaceKey, agentId, max);
+      if (max > 0 && (!limit.allowed || limit.current + draft.verified.length > max)) return null;
+      authorize();
+      const result = commitKnowledge(ctx, memoryCtx, draft, true);
+      return de ? `KNOWLEDGE.md aktualisiert und ${draft.verified.length} Erinnerungen übernommen.` : result;
+    } finally {
+      lock.release();
+    }
+  });
+}
 
 /**
  * Build the OpenClaw tool factory from an already-resolved engine context.
@@ -130,7 +371,6 @@ export function createMemoryTools(ctx) {
     readKnowledgePendingSnapshot,
     recallMinScore,
     recallQueryLlmCfg,
-    removeKnowledgePending,
     rerankCandidates,
     reranker,
     rerankerCfg,
@@ -146,7 +386,6 @@ export function createMemoryTools(ctx) {
     softBudgetFallback,
     softBudgetMs,
     summaryMaxWords,
-    tombstoneMemoryWithAudit,
     traceCfg,
     traceEnabled,
     trackKnowledgePending,
@@ -162,12 +401,7 @@ export function createMemoryTools(ctx) {
   return (toolCtx) => {
     const memoryCtx = resolveToolMemoryRequestContext(toolCtx, { workspaceAliases: memoryWorkspaceAliases });
     const agentId = memoryCtx.agentId;
-    const ownerChatContext = () => ({
-      sessionKey: toolCtx?.sessionKey,
-      agentId,
-      owners: cfg?.recall?.contextWeighting?.owners,
-      hostConfig: typeof host.config === "function" ? host.config() : null,
-    });
+    const ownerChatContext = () => ownerContext(ctx, memoryCtx);
     const requestContextPolicy = () => buildContextPolicy({
       ...ownerChatContext(),
       contextWeightingCfg,
@@ -177,6 +411,9 @@ export function createMemoryTools(ctx) {
       backgroundTurn: !toolCtx?.requesterSenderId && !toolCtx?.nativeChannelId && isSubagentCompletionTurn(toolCtx),
     });
     const modelDestructiveToolsAllowed = () => (cfg.security?.allowModelDestructiveMemoryOps !== false);
+    const requireReview = cfg.security?.requireModelDestructiveConfirmation !== false;
+    const propose = (options) => ctx.modelReview?.propose({ memoryCtx, ...options }, ctx.reviewButtons?.pushModel)
+      ?? { content: [{ type: "text", text: "Human review unavailable. No change made." }] };
     const blockModelDestructiveTool = (toolName) => ({
       content: [{
         type: "text",
@@ -223,7 +460,7 @@ export function createMemoryTools(ctx) {
             let graphEdges = [];
             try {
               const neoStore = getNeoStore(toolCtx, {});
-              graphEdges = neoStore.readGraphEdges(5_000);
+              graphEdges = neoStore.readGraphEdges(5_000, memoryCtx);
             } catch (_e) { dbg(_e); }
             // v1.9.0 — komplette Pipeline aus shared module
             const trace = traceEnabled
@@ -660,7 +897,7 @@ export function createMemoryTools(ctx) {
       {
         name: "memory_forget",
         label: "Memory Forget",
-        description: "Remove a memory from long-term storage.",
+        description: "Propose forgetting a memory. By default the user must review and confirm in the original private chat. Never confirm for them.",
         parameters: {
           type: "object",
           properties: {
@@ -673,7 +910,17 @@ export function createMemoryTools(ctx) {
             if (!modelDestructiveToolsAllowed()) {
               return blockModelDestructiveTool("memory_forget");
             }
-            return await pool.withWriteDb(agentId, async (db) => {
+            if (requireReview && !ctx.modelReview?.canPropose(memoryCtx)) {
+              return { content: [{ type: "text", text: "memory_forget requires an authorized private chat for human review." }] };
+            }
+            if (params.query && !validateSearchQuery(params.query).ok) {
+              return { content: [{ type: "text", text: "Invalid memory search query." }] };
+            }
+            const lease = requireReview ? "withAuthoritativeReadDb" : "withWriteDb";
+            const outcome = await pool[lease](agentId, async (db) => {
+            if (requireReview && await db.init() === false) {
+              return { content: [{ type: "text", text: "No matching memory found." }] };
+            }
             // Fail-closed Scope-, Vertraulichkeits- und Lösch-Autorisierung:
             // jeder Treffer (ID, aktive Suche, gelöschte Audit-Recovery) muss
             // Scope-ACL, Cross-Chat-Vertraulichkeit (recall-context.js) und die
@@ -682,53 +929,7 @@ export function createMemoryTools(ctx) {
             const forgetBackgroundTurn = !toolCtx?.requesterSenderId
               && !toolCtx?.nativeChannelId
               && isSubagentCompletionTurn(toolCtx);
-            const activePolicy = requestContextPolicy() || buildContextPolicy({
-              ...ownerChatContext(),
-              contextWeightingCfg: resolveContextWeightingConfig({ enabled: true }),
-              sensitivityStore,
-              memoryCtx,
-              backgroundTurn: forgetBackgroundTurn,
-            });
-            const forgetPolicy = activePolicy ? { ...activePolicy, enqueueClassification: null } : null;
-            const forgetOwnerDirect = forgetPolicy
-              ? verifyOwnerDirectChat({
-                ...ownerChatContext(),
-                memoryCtx,
-                sessionKey: toolCtx?.sessionKey,
-                backgroundTurn: forgetBackgroundTurn,
-              }) === true
-              : false;
-            const callerIsGroupOrChannel = memoryCtx.chatKind === "group"
-              || memoryCtx.chatKind === "channel"
-              || forgetPolicy?.request?.kind === "group"
-              || forgetPolicy?.request?.kind === "channel";
-            const auditContext = {
-              actorPrincipal: memoryCtx.userPrincipal || "",
-              chatKind: forgetPolicy?.request?.kind || memoryCtx.chatKind || "unknown",
-            };
-            const cardAllowedForForget = (card) => {
-              if (!card) return false;
-              if (!checkAccess(memoryCtx, card).allowed) return false;
-              const cardChat = chatContextFromSessionKey(card.sessionKey);
-              const cardOrigin = String(card.origin || "").trim().toLowerCase();
-              if (callerIsGroupOrChannel && (cardChat.kind === "direct" || (!cardChat.chatKey && cardOrigin === "dm"))) {
-                return false;
-              }
-              if (forgetPolicy) {
-                const relation = originRelation(card, forgetPolicy.request);
-                if (relation === "sameChat") return true;
-                // Foreign-chat records require both recall confidentiality clearance
-                // and a verified owner direct chat; groups/channels/non-owners and
-                // foreign private DMs are never cross-deletable.
-                if (callerIsGroupOrChannel || !forgetOwnerDirect || relation === "foreignDirect") {
-                  return false;
-                }
-                return contextAllows(card, forgetPolicy);
-              }
-              // Sessionless caller context fails closed on chat-bound and legacy DM records.
-              if (cardChat.chatKey || cardOrigin === "dm") return false;
-              return true;
-            };
+            const { forgetPolicy, cardAllowedForForget } = forgetAccess(ctx, memoryCtx, forgetBackgroundTurn);
             const FORGET_QUERY_PREFILTER_LIMIT = 25;
             const FORGET_QUERY_MAX_RESULTS = 5;
             const loadCardsByIds = async (ids) => {
@@ -767,40 +968,29 @@ export function createMemoryTools(ctx) {
               }
               return meta.length > 0 ? `${card.id} (${meta.join(", ")})` : card.id;
             };
-            if (params.memoryId) {
-              // Kanonischer Tombstone-Vorgang (Archive-First, kein physischer Delete).
-              // Bereits gelöschte Karten laufen durch denselben Recovery-Vertrag
-              // (tombstoneMemoryWithAudit trägt fehlendes Audit nach) — kein
-              // früher Return, der die Audit-Recovery umgehen würde.
-              const card = await db.getById(params.memoryId);
-              // Bewusst dieselbe Meldung wie bei ACL-/Vertraulichkeitsverweigerung:
-              // ein eigener "not found"-Text wäre ein Existenz-Orakel für fremde IDs.
-              if (!card || !cardAllowedForForget(card)) {
-                return { content: [{ type: "text", text: "No matching memory found." }] };
-              }
-              let archivePath = "";
-              if (String(card.status || "") !== "deleted") {
-                try {
-                  archivePath = archiveCard(card, agentId || "default");
-                } catch (archiveErr) {
-                  return { content: [{ type: "text", text: `Archive failed — NOT tombstoned: ${String(archiveErr)}` }] };
-                }
+            // All three selection paths converge here. Approval always targets
+            // this exact id/revision and never replays a semantic search.
+            const forget = async (card, via) => {
+              const memoryId = safeUuid(card.id);
+              if (requireReview) {
+                return { proposal: { tool: "memory_forget", memoryId, via, revision: forgetRevision(card) } };
               }
               try {
-                await tombstoneMemoryWithAudit({
-                  db, card, agentId,
-                  workspaceDir: toolCtx?.workspaceDir,
-                  baseDbPath,
-                  source: "memory_forget",
-                  via: "id",
-                  archivePath,
-                  ...auditContext,
-                });
+                const query = via === "query" ? params.query.slice(0, 200) : undefined;
+                const text = await commitForget(ctx, memoryCtx, db, card, via, forgetPolicy, query);
+                return { content: [{ type: "text", text }] };
               } catch (err) {
-                host.logger.warn(`memory-lancedb-namespaced: memory_forget tombstone failed for agent=${agentId} memory=${params.memoryId}: ${describeError(err)}`);
-                return { content: [{ type: "text", text: `Memory forget failed: ${String(err)}` }] };
+                host.logger.warn(`memory-lancedb-namespaced: memory_forget failed for agent=${agentId} memory=${memoryId}: ${describeError(err)}`);
+                return { content: [{ type: "text", text: `Memory forget failed for ${memoryId}: ${String(err)}` }] };
               }
-              return { content: [{ type: "text", text: `Memory ${params.memoryId} forgotten (tombstoned).` }] };
+            };
+            if (params.memoryId) {
+              const card = await db.getById(safeUuid(params.memoryId));
+              // No existence oracle for foreign ids.
+              if (!cardAllowedForForget(card)) {
+                return { content: [{ type: "text", text: "No matching memory found." }] };
+              }
+              return forget(card, "id");
             }
             if (params.query) {
               const vector = typeof embeddings.embedQuery === "function"
@@ -853,57 +1043,17 @@ export function createMemoryTools(ctx) {
                 if (accessibleDeleted.length > 1) {
                   return { content: [{ type: "text", text: `Found ${accessibleDeleted.length} already-forgotten candidates. Specify memoryId:\n${accessibleDeleted.map((item) => item.id).join("\n")}` }] };
                 }
-                const { id: deletedId, card: deletedCard } = accessibleDeleted[0];
-                try {
-                  await tombstoneMemoryWithAudit({
-                    db, card: deletedCard, agentId,
-                    workspaceDir: toolCtx?.workspaceDir,
-                    baseDbPath,
-                    source: "memory_forget",
-                    via: "query",
-                    query: params.query.slice(0, 200),
-                    archivePath: "",
-                    ...auditContext,
-                  });
-                } catch (err) {
-                  host.logger.warn(`memory-lancedb-namespaced: memory_forget recovery failed for agent=${agentId} memory=${deletedId}: ${describeError(err)}`);
-                  return { content: [{ type: "text", text: `Memory forget failed for ${deletedId}: ${String(err)}` }] };
-                }
-                return { content: [{ type: "text", text: `Forgotten (audit recovered for ${deletedId}).` }] };
+                return forget(accessibleDeleted[0].card, "query");
               }
               if (results.length > 1) {
                 const list = results.map((r) => formatForgetCandidateLine(r)).join("\n");
                 return { content: [{ type: "text", text: `Found ${results.length} candidates. Specify memoryId:\n${list}` }] };
               }
-              const card = results[0].card;
-              const targetId = card.id;
-              let archivePath = "";
-              try {
-                if (String(card.status || "") !== "deleted") {
-                  archivePath = archiveCard(card, agentId || "default");
-                }
-              } catch (archiveErr) {
-                return { content: [{ type: "text", text: `Archive failed — NOT tombstoned: ${String(archiveErr)}` }] };
-              }
-              try {
-                await tombstoneMemoryWithAudit({
-                  db, card, agentId,
-                  workspaceDir: toolCtx?.workspaceDir,
-                  baseDbPath,
-                  source: "memory_forget",
-                  via: "query",
-                  query: params.query.slice(0, 200),
-                  archivePath,
-                  ...auditContext,
-                });
-              } catch (err) {
-                host.logger.warn(`memory-lancedb-namespaced: memory_forget tombstone failed for agent=${agentId} memory=${targetId}: ${describeError(err)}`);
-                return { content: [{ type: "text", text: `Memory forget failed for ${targetId}: ${String(err)}` }] };
-              }
-              return { content: [{ type: "text", text: `Forgotten: ${targetId} (tombstoned).` }] };
+              return forget(results[0].card, "query");
             }
             return { content: [{ type: "text", text: "Provide query or memoryId." }] };
             });
+            return outcome.proposal ? propose(outcome.proposal) : outcome;
           } catch (err) {
             return { content: [{ type: "text", text: `Memory forget failed: ${String(err)}` }] };
           }
@@ -912,7 +1062,7 @@ export function createMemoryTools(ctx) {
       {
         name: "knowledge_update",
         label: "Knowledge Update",
-        description: "Curate important decisions and facts into KNOWLEDGE.md. Available in the agent owner's verified direct chat and in scheduled agent turns without an inbound message, when Schicht 1.5 is enabled.",
+        description: "Propose a KNOWLEDGE.md update for private human review. Only the verified owner DM and host-scheduled maintenance can use this tool. Scheduled runs integrate queued memories only.",
         parameters: {
           type: "object",
           properties: {
@@ -944,46 +1094,29 @@ export function createMemoryTools(ctx) {
           if (!schicht15Enabled || !schicht15LlmCfg) {
             return { content: [{ type: "text", text: "Schicht 1.5 is not enabled. Enable it in plugin config." }] };
           }
-          if (!toolCtx.workspaceDir) {
+          // A one-use host grant authorizes scheduled maintenance of the queue
+          // only. A model cannot use that route to insert a free-form note.
+          if (backgroundTurn) params = {};
+          const needsApproval = requireReview && !backgroundTurn;
+          if (needsApproval && ctx.modelReview && !ctx.modelReview.canPropose(memoryCtx)) {
+            return { content: [{ type: "text", text: "knowledge_update is unavailable in this context." }] };
+          }
+          const workspaceDir = memoryCtx.workspaceDir;
+          if (!workspaceDir) {
             return { content: [{ type: "text", text: "knowledge_update: workspaceDir not available." }] };
           }
 
-          const workspaceKey = toolCtx.workspaceKey || toolCtx.workspaceDir || "default";
+          if (params?.note && !validateMemoryText(params.note).ok) {
+            return { content: [{ type: "text", text: "Invalid knowledge note." }] };
+          }
+          const workspaceKey = toolCtx.workspaceKey || workspaceDir || "default";
           const noPending = () => {
             host.logger.info(`memory-lancedb-namespaced: knowledge_update übersprungen (agent=${agentId}, reason=no_pending)`);
             return { content: [{ type: "text", text: "No pending memories to integrate into KNOWLEDGE.md." }] };
           };
-          const pendingForAgent = (readOnly) => readKnowledgePendingSnapshot(toolCtx.workspaceDir, { readOnly })
+          const pendingForAgent = (readOnly) => readKnowledgePendingSnapshot(workspaceDir, { readOnly })
             .pending.filter(p => p.sourceAgent === agentId);
-          const loadPending = async (db, agentPending) => {
-            const pendingIds = agentPending.map(p => p.memoryId);
-            const inList = safeUuidList(pendingIds, 100);
-            if (!pendingIds.length) return { texts: [], staleKeys: [] };
-            if (inList === null) {
-              host.logger.warn(`memory-lancedb-namespaced: knowledge_update — keine valid UUIDs in ${pendingIds.length} pending IDs`);
-              return { texts: [], staleKeys: [] };
-            }
-            try {
-              if (await db.init() === false) return { texts: [], staleKeys: [] };
-              const pendingQuery = db.table.query().where(`id IN (${inList})`).toArray();
-              const rows = typeof db._read === "function"
-                ? await db._read(pendingQuery, `knowledge_update.pending:${agentId}`)
-                : await withTimeout(pendingQuery, 30_000, `knowledge_update.pending:${agentId}`);
-              const keyById = new Map(agentPending.map(p => [p.memoryId, p.key]));
-              const staleKeys = selectStalePendingKeys({ pending: agentPending, rows, queriedIds: selectSafeUuids(pendingIds, 100) });
-              const stale = new Set(staleKeys);
-              const now = Date.now();
-              const texts = rows
-                .filter(r => keyById.has(r.id) && !stale.has(keyById.get(r.id))
-                  && isRecallEntryLive(r, now) && checkAccess(memoryCtx, r).allowed)
-                .map(r => ({ id: r.id, text: r.text, category: r.category || "fact", scope: r.scope || "agent-private", importance: r.importance ?? 0.5, pendingKey: keyById.get(r.id) }))
-                .filter(m => !isKnowledgePromoted(toolCtx.workspaceDir, workspaceKey, agentId, m.id, computeContentHash(m)));
-              return { texts, staleKeys };
-            } catch (fetchErr) {
-              host.logger.warn(`memory-lancedb-namespaced: knowledge_update DB fetch failed: ${String(fetchErr)}`);
-              return { texts: [], staleKeys: [] };
-            }
-          };
+          const loadPending = (db, pending) => loadKnowledgeSources(ctx, memoryCtx, workspaceKey, db, pending);
 
           if (backgroundTurn) {
             const pending = pendingForAgent(true);
@@ -992,10 +1125,10 @@ export function createMemoryTools(ctx) {
             if (texts.length === 0 && staleKeys.length === 0) return noPending();
           }
 
-          return pool.withWriteDb(agentId, async (db) => {
+          const outcome = await pool[needsApproval && pool.withAuthoritativeReadDb ? "withAuthoritativeReadDb" : "withWriteDb"](agentId, async (db) => {
           // Take a fresh snapshot before the knowledge lock, in case another
           // promotion completed between the read-only preflight and this run.
-          const agentPending = pendingForAgent(backgroundTurn);
+          const agentPending = pendingForAgent(backgroundTurn || needsApproval);
           if (backgroundTurn && agentPending.length === 0) return noPending();
 
           // Mutex via lock file, ownership protocol of lib/registry-lock.js (N1):
@@ -1007,7 +1140,8 @@ export function createMemoryTools(ctx) {
           let knowledgeLock = null;
           try {
             try {
-              const lockPath = resolveInside(toolCtx.workspaceDir, ".adaptive-learning", KNOWLEDGE_LOCK_FILE);
+              if (needsApproval) mkdirSync(resolveInside(workspaceDir, ".adaptive-learning"), { recursive: true });
+              const lockPath = resolveInside(workspaceDir, ".adaptive-learning", KNOWLEDGE_LOCK_FILE);
               knowledgeLock = tryAcquireOwnedLock(lockPath, { staleMs: 15 * 60 * 1000 });
             } catch (_) {
               return { content: [{ type: "text", text: "knowledge_update: lock file check failed. Try again." }] };
@@ -1018,8 +1152,8 @@ export function createMemoryTools(ctx) {
 
             const { texts, staleKeys } = await loadPending(db, agentPending);
             let pendingTexts = texts;
-            if (staleKeys.length > 0) {
-              removeKnowledgePending(toolCtx.workspaceDir, staleKeys);
+            if (!needsApproval && staleKeys.length > 0) {
+              ctx.removeKnowledgePending(workspaceDir, staleKeys);
               host.logger.info(`memory-lancedb-namespaced: knowledge_update — ${staleKeys.length} nicht promotbare Warteschlangeneinträge entfernt (agent=${agentId})`);
             }
             if (pendingTexts.length === 0 && (backgroundTurn || !params?.note)) return noPending();
@@ -1033,7 +1167,7 @@ export function createMemoryTools(ctx) {
             // still fall into its 24 h window.
             const runStartedAt = Date.now();
             if (schicht15Limit > 0) {
-              const promoCheck = checkMaxPromotions(toolCtx.workspaceDir, workspaceKey, agentId, schicht15Limit);
+              const promoCheck = checkMaxPromotions(workspaceDir, workspaceKey, agentId, schicht15Limit);
               if (!promoCheck.allowed) {
                 return { content: [{ type: "text", text: `KNOWLEDGE.md promotion limit reached (${promoCheck.current}/${promoCheck.max}). Try again later.` }] };
               }
@@ -1045,12 +1179,11 @@ export function createMemoryTools(ctx) {
             }
 
             // Build update prompt
-            const memDir = resolveInside(toolCtx.workspaceDir, "memory");
-            const knowledgePath = resolveInside(toolCtx.workspaceDir, "memory", "KNOWLEDGE.md");
-            let currentContent = "";
-            try {
-              if (existsSync(knowledgePath)) currentContent = readFileSync(knowledgePath, "utf8");
-            } catch (_e) { dbg(_e); }
+            const memDir = resolveInside(workspaceDir, "memory");
+            const knowledgePath = resolveInside(workspaceDir, "memory", "KNOWLEDGE.md");
+            const readKnowledge = () => existsSync(knowledgePath) ? readFileSync(knowledgePath, "utf8") : null;
+            const initialFile = readKnowledge();
+            const currentContent = initialFile ?? "";
 
             // Strip frontmatter — LLM should never touch it
             const { frontmatter: existingFm, body: storedBody } = stripFrontmatter(currentContent);
@@ -1104,8 +1237,10 @@ export function createMemoryTools(ctx) {
                 host.logger.warn(`memory-lancedb-namespaced: knowledge_update — Vorverdichtung fehlgeschlagen (reason=${verdict.reason}, Bestand ${body.length} Zeichen); KNOWLEDGE.md bleibt unveraendert, Operator-Eingriff noetig`);
                 return { content: [{ type: "text", text: "knowledge_update: pre-compaction failed; KNOWLEDGE.md untouched, memories stay pending (manual compaction needed)." }] };
               }
-              if (!existsSync(memDir)) mkdirSync(memDir, { recursive: true });
-              writeFileAtomicSync(knowledgePath, withFrontmatter(compacted, { agentId, sourceMemoryIds: oldSourceIds, today }));
+              if (!needsApproval) {
+                if (!existsSync(memDir)) mkdirSync(memDir, { recursive: true });
+                writeFileAtomicSync(knowledgePath, withFrontmatter(compacted, { agentId, sourceMemoryIds: oldSourceIds, today }));
+              }
               currentBody = compacted;
               host.logger.info(`memory-lancedb-namespaced: KNOWLEDGE.md vorab verdichtet (${body.length} -> ${currentBody.length} Zeichen)`);
               fitted = fitKnowledgeBatchSize(currentBody.length, lengths, { noteChars, cap });
@@ -1151,7 +1286,10 @@ export function createMemoryTools(ctx) {
             const { verified, missing } = verifyIntegratedMemories(updated, pendingTexts);
             const noteOnly = pendingTexts.length === 0;
             if (!noteOnly && verified.length === 0) {
-              const { dropped } = markKnowledgePendingVerifyFailures(toolCtx.workspaceDir, missing.map(m => m.pendingKey).filter(Boolean));
+              if (needsApproval) {
+                return { content: [{ type: "text", text: "No source verified. File and pending queue untouched." }] };
+              }
+              const { dropped } = markKnowledgePendingVerifyFailures(workspaceDir, missing.map(m => m.pendingKey).filter(Boolean));
               const droppedIds = missing.filter(m => dropped.includes(m.pendingKey)).map(m => m.id);
               if (droppedIds.length > 0) host.logger.warn(`memory-lancedb-namespaced: knowledge_update — nach wiederholten Fehlversuchen aus der Warteschlange genommen, nicht uebernommen: ${droppedIds.join(", ")}`);
               host.logger.warn(`memory-lancedb-namespaced: knowledge_update verworfen (reason=memories-not-in-result) — ${missing.length} Erinnerungen nicht im Ergebnis, ${dropped.length} nach wiederholten Fehlversuchen aus der Warteschlange genommen; KNOWLEDGE.md bleibt unveraendert`);
@@ -1163,37 +1301,16 @@ export function createMemoryTools(ctx) {
             // Re-attach frontmatter (last_verified updated, source_memories merged)
             const finalContent = withFrontmatter(updated, { agentId, sourceMemoryIds: mergedSources, today });
 
-            // Atomic write
-            if (!existsSync(memDir)) mkdirSync(memDir, { recursive: true });
-            writeFileAtomicSync(knowledgePath, finalContent);
-
-            // Pending cleanup: under the KNOWLEDGE lock, briefly re-lock pending,
-            // re-read current state, and subtract only successfully integrated keys.
-            removeKnowledgePending(toolCtx.workspaceDir, verified.map(m => m.pendingKey).filter(Boolean));
-
-            // Track promoted memories for dedupe (memoryId + contentHash)
-            for (const m of verified) {
-              recordKnowledgePromotion(toolCtx.workspaceDir, workspaceKey, agentId, m.id, computeContentHash(m), { at: runStartedAt });
+            const draft = { workspaceKey, verified, missing, staleKeys, finalContent, runStartedAt };
+            if (!needsApproval) {
+              const text = commitKnowledge(ctx, memoryCtx, draft, false);
+              return { content: [{ type: "text", text }] };
             }
-            // Cards the body does not show stay queued; after three misses they
-            // leave the queue unstamped so one undigestible card cannot cost
-            // tokens every night.
-            let droppedCount = 0;
-            if (missing.length > 0) {
-              const { dropped } = markKnowledgePendingVerifyFailures(toolCtx.workspaceDir, missing.map(m => m.pendingKey).filter(Boolean));
-              droppedCount = dropped.length;
-              // Ids only (no texts), so a dropped card stays findable.
-              const droppedIds = missing.filter(m => dropped.includes(m.pendingKey)).map(m => m.id);
-              if (droppedIds.length > 0) host.logger.warn(`memory-lancedb-namespaced: knowledge_update — nach wiederholten Fehlversuchen aus der Warteschlange genommen, nicht uebernommen: ${droppedIds.join(", ")}`);
-            }
-
-            const lineCount = finalContent.split("\n").length;
-            host.logger.info(`memory-lancedb-namespaced: knowledge_update erfolgreich (agent=${agentId}, promoted=${verified.length})`);
-            if (missing.length > 0) {
-              host.logger.warn(`memory-lancedb-namespaced: knowledge_update — ${missing.length} Erinnerungen nicht im Koerper gefunden (agent=${agentId}), ${droppedCount} nach wiederholten Fehlversuchen entfernt`);
-            }
-            const missingNote = missing.length > 0 ? `, ${missing.length} not found in body (kept pending)` : "";
-            return { content: [{ type: "text", text: `KNOWLEDGE.md updated (${verified.length} memories integrated${missingNote}, ${lineCount} lines total).` }] };
+            return { proposal: {
+              tool: "knowledge_update", workspaceKey, staleKeys, finalContent, runStartedAt,
+              verifiedIds: sourceMemoryIds, missingCount: missing.length,
+              fileHash: knowledgeDigest(initialFile), pendingHash: knowledgeDigest(agentPending), sourceHash: knowledgeDigest(texts),
+            } };
           } catch (err) {
             // Die Ursache stand bisher nur im strukturierten Teil, der nicht
             // serialisiert wird — im Log blieb eine Meldung ohne Aussage, und
@@ -1217,6 +1334,7 @@ export function createMemoryTools(ctx) {
             try { knowledgeLock?.release(); } catch (_e) { dbg(_e); }
           }
           });
+          return outcome.proposal ? propose(outcome.proposal) : outcome;
         },
       },
     ];

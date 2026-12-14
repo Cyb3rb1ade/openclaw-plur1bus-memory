@@ -211,11 +211,17 @@ describe("Neo-Block: created-at, age und Stand", () => {
     assert.match(out, / created-at="2026-09-14T04:56:38\.072Z" age="71d ago"/);
   });
 
-  it("eine demoted-Revision ändert das Alter nicht", () => {
+  it("eine aktive Revision behält das ursprüngliche Alter im Prompt", () => {
+    const revised = transitionRecordStatus(record(), "active", { now: "2026-11-24T11:00:00.000Z" });
+    assert.notEqual(revised.updatedAt, record().updatedAt);
+    assert.match(render(revised), / created-at="2026-09-14T04:56:38\.072Z" age="71d ago"/);
+  });
+
+  it("eine demoted-Revision behält createdAt und bleibt aus dem Prompt", () => {
     const demoted = transitionRecordStatus(record(), "demoted", { now: "2026-11-24T11:00:00.000Z" });
     assert.notEqual(demoted.updatedAt, record().updatedAt, "transitionRecordStatus setzt updatedAt neu");
-    const out = render(demoted);
-    assert.match(out, / created-at="2026-09-14T04:56:38\.072Z" age="71d ago"/);
+    assert.equal(demoted.createdAt, record().createdAt);
+    assert.equal(render(demoted), "");
   });
 
   it("ohne createdAt kein Zeitattribut, auch wenn updatedAt da ist", () => {

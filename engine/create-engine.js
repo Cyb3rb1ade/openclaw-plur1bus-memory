@@ -78,6 +78,7 @@ import { logUnchosenOnce } from "../lib/setup/experience-onboarding.js";
 import { detectPendingFeatures, isApplyBlocked, reportDormantFeature } from "../lib/setup/feature-profiles.js";
 import { PLUGIN_CONFIG_PATH, resolveEffectiveConfig } from "../lib/setup/config-contract.js";
 import { checkAccess } from "../lib/acl-middleware.js";
+import { canUseForAutomation } from "../lib/critical-review.js";
 import { buildMemoryAccountTopology, buildMemoryWorkspaceAliases, createHostIncognitoSessionClassifier, createHostRoutingLoader, describePrimaryAgentIds, describeUserPoolLabels, describeWorkspacePoolLabels, getSharedMemoryTurnRouteRegistry, normalizeWorkspaceTarget, resolveMemoryRequestContext, resolveToolMemoryRequestContext, workspacePoolKey } from "../lib/memory-request-context.js";
 import { appendDestructiveOpLog, resolveInside, safeAgentId, safeUuid } from "../lib/sql-safety.js";
 import { measureControlHealthStorage } from "../lib/control-plane-storage.js";
@@ -126,7 +127,9 @@ import { createPromptContextAssembler } from "./recall/assemble-prompt-context.j
 import { createWarmRecallPath } from "./recall/warm-recall-path.js";
 import { recallResult } from "./recall/recall-result.js";
 import { buildSystemSupplement } from "./recall/system-supplement.js";
-import { createMemoryTools } from "./tools/memory-tools.js";
+import { createMemoryTools, reviewModelOperation } from "./tools/memory-tools.js";
+import { createReviewButtons } from "./commands/review-buttons.js";
+import { createModelReview } from "./tools/model-review.js";
 import { createChannelRegistry, memoryContextFromPrincipal } from "./identity/principal.js";
 import { createCheckpointStore } from "./checkpoint/checkpoint-store.js";
 import { createJobRegistry } from "./jobs/job-registry.js";
@@ -1239,7 +1242,7 @@ export function createEngine(host, config, testOptions = {}) {
   const getNeoStore = (ctx = {}, event = {}, purpose = "general") => {
     const workspaceKey = rememberNeoWorkspace(ctx, event);
     emitCommandRuntimeHook("onNeoStore", { purpose, workspaceKey });
-    return createNeoStore(neoRoot, workspaceKey);
+    return createNeoStore(neoRoot, workspaceKey, { hookAgentId: ctx.agentId || event.agentId || "default" });
   };
   // The warm-only recall's neo store (E5 Task 9): the same workspace key as
   // getNeoStore, but the session map is only read (never updated), no
@@ -1806,6 +1809,7 @@ export function createEngine(host, config, testOptions = {}) {
   // on hosts without the optional chat-command registration capability.
   const memoryDbAdapter = createDbAdapter({
     basePath: embeddingGenerationLayout.activeRoot,
+    onReviewChange: runtimeScheduler.invalidateRecallCache,
     // 7.25.3: advisory cross-process optimize lock; runtime.lancedbCompaction.crossProcessLock: false switches it off.
     ...(cfg.runtime?.lancedbCompaction?.crossProcessLock === false ? { optimizeFileLock: false } : {}),
     getEmbedding: async (text) => {
@@ -1872,13 +1876,13 @@ export function createEngine(host, config, testOptions = {}) {
   // mirror notes (moved into the archive, never deleted outright; only in
   // vaults of this agent that allow vault_write). Best-effort: a failure is
   // counted and logged, never undoes the unimport.
-  const unimportDerivedCleanup = ({ agentId, workspaceDir, archiveDir, ids }) => {
+  const unimportDerivedCleanup = ({ agentId, memoryCtx, workspaceDir, archiveDir, ids }) => {
     const out = { graphEdgesRemoved: 0, mirrorsArchived: 0, cleanupErrors: 0 };
     if (!Array.isArray(ids) || ids.length === 0) return out;
     try {
       const neoStore = getNeoStore({ agentId, workspaceDir }, {}, "unimport");
       if (typeof neoStore?.removeGraphEdgesTouching === "function") {
-        out.graphEdgesRemoved = Number(neoStore.removeGraphEdgesTouching(ids)?.removed) || 0;
+        out.graphEdgesRemoved = Number(neoStore.removeGraphEdgesTouching(ids, memoryCtx)?.removed) || 0;
       }
     } catch (err) {
       out.cleanupErrors += 1;
@@ -2562,7 +2566,7 @@ export function createEngine(host, config, testOptions = {}) {
   }
 
   function candidateVisibleForStore(candidate, accessCtx) {
-    if (!candidate) return false;
+    if (!canUseForAutomation(candidate?.entry)) return false;
     return checkAccess(accessCtx, candidate.entry).allowed;
   }
 
@@ -2731,6 +2735,9 @@ export function createEngine(host, config, testOptions = {}) {
     let committed = false;
     const commitTombstone = (already) => {
       if (committed) return true;
+      // A late write settlement can also hide a previously cached card.
+      // Invalidate even if recording its audit subsequently fails.
+      runtimeScheduler.invalidateRecallCache();
       // In-Memory-Commit-Flag erst NACH erfolgreicher Persistierung setzen,
       // damit ein fehlgeschlagener Append keinen falschen "committed"-Zustand
       // vortäuscht und ein erneuter Forget nachtragen kann.
@@ -2873,7 +2880,7 @@ export function createEngine(host, config, testOptions = {}) {
   }
 
   function isExpectedMergeReplacement(entry, replacementId, candidateId, expectedEntry, expectedCandidate) {
-    if (!entry || entry.id !== replacementId || entry.text !== expectedEntry.text || entry.sourceMessageId) return false;
+    if (!canUseForAutomation(entry) || entry.id !== replacementId || entry.text !== expectedEntry.text || entry.sourceMessageId) return false;
     if (entry.status && entry.status !== "active") return false;
     const stableFields = [
       "agentId",
@@ -3373,7 +3380,7 @@ export function createEngine(host, config, testOptions = {}) {
             if (!Array.isArray(records)) {
               throw new TypeError("Obsidian memory mirror scan must return an array");
             }
-            return records.filter((record) => checkAccess(memoryCtx, record).allowed);
+            return records.filter((record) => canUseForAutomation(record) && checkAccess(memoryCtx, record).allowed);
           });
         },
         mutationPolicyForWorkspace: (workspace) => obsidianServiceMutationPolicy(workspace),
@@ -3451,7 +3458,7 @@ export function createEngine(host, config, testOptions = {}) {
   };
   const knownPlur1busActions = new Set([
     ...SENSITIVE_READ_ACTIONS, "setup", "enable", "disable", "forget", "correct",
-    "internal", "migrate-legacy-shared", "neo", "critical", "level",
+    "internal", "migrate-legacy-shared", "neo", "critical", "level", "review-op",
   ]);
   // Pending-confirmation state, shared by the /plur1bus dispatcher and by
   // the user-facing command handlers registered further down. Both hold
@@ -3462,6 +3469,14 @@ export function createEngine(host, config, testOptions = {}) {
   // this point, and a `const` declared later is in its temporal dead zone.
   const confirmationStore = new Map();
   const confirmationIndex = new Map();
+  const modelReview = createModelReview({
+    cfg, baseDbPath, activeRoot: embeddingGenerationLayout.activeRoot,
+    review: (...args) => reviewModelOperation(internals.toolContext, ...args),
+  });
+  const reviewButtons = createReviewButtons({
+    cfg, baseDbPath, neoRoot, host, modelReview, pool, sharedMemoryPool, workspacePolicyGuard,
+    createOwnerBoundNeoStore, createPartitionScopedDb, embeddings, runtimeScheduler,
+  });
   const callCommandLlm = async (messages, llmCfg) => {
     emitCommandRuntimeHook("onLlmCallContext", llmCfg?.callContext);
     return callLlm(messages, llmCfg);
@@ -3479,6 +3494,10 @@ export function createEngine(host, config, testOptions = {}) {
   // never sees the OpenClaw plugin handle.
   const runPlur1busCommandWithIdentity = createPlur1busCommandRunner({
     __pluginDir,
+    contextWeightingCfg,
+    sensitivityStore,
+    modelReview,
+    reviewButtons,
     experienceGate,
     afterthoughtLlmCfg,
     aggregateSkillMinerRuns,
@@ -3770,6 +3789,7 @@ export function createEngine(host, config, testOptions = {}) {
   let closing = null;
   const closeEngine = (budgetMs) => {
     if (closing) return closing;
+    modelReview.close();
     const budget = Number.isFinite(budgetMs) && budgetMs > 0 ? budgetMs : 30_000;
     // close() never rejects (final review m4): a resource that fails to
     // close is logged, and the engine is closed either way. The closer is
@@ -3828,6 +3848,7 @@ export function createEngine(host, config, testOptions = {}) {
     closeResources,
     collectSkillWorkshopDashboard,
     commandBodies,
+    reviewButtons,
     configuredObsidianWorkspaces,
     confirmationIndex,
     confirmationStore,
@@ -4097,6 +4118,7 @@ export function createEngine(host, config, testOptions = {}) {
     "sensitivityStore",
   ];
   const recallContextExtras = {
+    createOwnerBoundNeoStore,
     MAX_PROMPT_REPLY_OUTCOME_READ_BYTES,
     buildMaintenanceNudges,
     callLlm,
@@ -4243,6 +4265,8 @@ export function createEngine(host, config, testOptions = {}) {
     "sensitivityStore",
   ], {
     KNOWLEDGE_LOCK_FILE,
+    modelReview,
+    reviewButtons,
     appendConflictLog,
     appendCurationLog,
     callLlm,

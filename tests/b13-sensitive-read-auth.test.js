@@ -87,9 +87,11 @@ const ACTION_FIXTURES = [
   ["sensitive-read", "behavior show"], ["sensitive-read", "behavior candidates"], ["sensitive-read", "behavior explain record-id"],
   ["sensitive-read", "embeddings"], ["sensitive-read", "dreaming"], ["sensitive-read", "neo workspaces migrate --dry-run"],
   ["destructive", "setup safe"], ["destructive", "enable"], ["destructive", "disable"], ["destructive", "forget record-id"], ["destructive", "correct record-id text"],
-  ["destructive", "critical accept 9a018"], ["destructive", "critical reject 9a018"], ["destructive", "critical edit 9a018"],
+  ["destructive", "review-op proposal-id"], ["destructive", "review-op confirm token"], ["destructive", "review-op reject proposal-id"],
+  ["destructive", "critical accept 9a018"], ["destructive", "critical reject 9a018"], ["destructive", "critical edit 9a018"], ["destructive", "critical show 9a018"],
   ["destructive", "temperament calm"], ["destructive", "persona regenerate"], ["destructive", "persona accept"],
   ["destructive", "skills approve proposal-id"], ["destructive", "skills reject proposal-id"],
+  ["destructive", "curation merges list"], ["destructive", "curation merges preview id"], ["destructive", "curation merges accept token"], ["destructive", "curation merges reject id"],
   ["destructive", "curation resolve record-id keep"], ["destructive", "curation apply-conflict record-id"], ["destructive", "curation drop-injected"], ["destructive", "curation confirm 00000000-0000-4000-8000-000000000001"],
   ["destructive", "reminder cancel reminder-id"], ["destructive", "reminders delete reminder-id"],
   ["destructive", "memory promote record-id"], ["destructive", "memory demote record-id"], ["destructive", "memory prune record-id"], ["destructive", "memory tombstone record-id"], ["destructive", "memory disable-overlay record-id"], ["destructive", "memory supersede-overlay record-id"],
@@ -112,7 +114,7 @@ describe("B13 sensitive command-read authorization matrix", () => {
     const classes = {
       "public-help": new Set(),
       "sensitive-read": new Set(["behavior", "curation", "doctor", "dreaming", "embeddings", "memory", "origin", "persona", "recall", "reminder", "reminders", "skills", "start", "state", "status", "temperament", "neo", "critical", "workspace"]),
-      destructive: new Set(["setup", "enable", "disable", "forget", "correct", "migrate-legacy-shared", "level"]),
+      destructive: new Set(["setup", "enable", "disable", "forget", "review-op", "correct", "migrate-legacy-shared", "level"]),
       "internal-cron": new Set(["internal"]),
       "B14-obsidian": new Set(["obsidian", "conflicts", "cron", "dashboards", "evening", "evening-review", "morning", "morning-review", "review"]),
       // 7.27.0 media space: only with `mediaSpace.enabled`; the branch runs its own checkAuth (read) and human-turn plus destructive check (run, reconcile).

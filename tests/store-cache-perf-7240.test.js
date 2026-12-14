@@ -440,13 +440,13 @@ describe("Track 2 v7.24.0 — Neo caches, Supersession batch store, Hydration, a
     const dir = tempDir("plur1bus-neo-");
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const store = createNeoStore(dir, { workspaceKey: "ws", agentId: "main" });
-    store.appendGraphEdges([{ id: "e1", source: "a", target: "b", createdAt: "2026-12-01T00:00:00Z" }]);
-    const first = store.readGraphEdges(100);
-    const second = store.readGraphEdges(100);
+    store.appendGraphEdges([{ id: "e1", agentId: "main", source: "a", target: "b", createdAt: "2026-12-01T00:00:00Z" }]);
+    const first = store.readGraphEdges(100, { agentId: "main" });
+    const second = store.readGraphEdges(100, { agentId: "main" });
     assert.equal(first.length, 1);
     assert.equal(second.length, 1);
-    store.appendGraphEdges([{ id: "e2", source: "b", target: "c", createdAt: "2026-12-02T00:00:00Z" }]);
-    const third = store.readGraphEdges(100);
+    store.appendGraphEdges([{ id: "e2", agentId: "main", source: "b", target: "c", createdAt: "2026-12-02T00:00:00Z" }]);
+    const third = store.readGraphEdges(100, { agentId: "main" });
     assert.equal(third.length, 2, "stat cache must invalidate immediately after append");
 
     // Batch capture writes turns/candidates in one lock

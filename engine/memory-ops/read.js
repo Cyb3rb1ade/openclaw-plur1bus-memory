@@ -8,6 +8,7 @@
 
 import { queryMemoryAcrossAccessPools, findMemoryAcrossAccessPools } from "../../lib/telegram-commands/memory-query.js";
 import { safeUuid } from "../../lib/sql-safety.js";
+import { criticalRecallClause } from "../../lib/critical-review.js";
 import { readTombstonesFromRegistry } from "../../lib/tombstone.js";
 import { memoryOpError } from "./errors.js";
 
@@ -63,11 +64,12 @@ function toMemoryCard(card, { includeScore, imported, links }) {
 // state()'s live-card predicate must agree with list()/show(), i.e. with
 // isRecallEntryLive() (lib/recall-pipeline.js), not just with the lifecycle
 // SQL memory-query.js's queryMemoryDbCandidates pushes into LanceDB (fix
-// round 1, E1-R11). isRecallEntryLive checks four things:
+// round 1, E1-R11). isRecallEntryLive checks five things:
 //   1. status is "active" or null/absent           — lifecycle SQL below
 //   2. epistemicStatus is not "invalidated"         — lifecycle SQL below
 //   3. expiresAt (TTL) has not passed               — lifecycle SQL below
 //   4. isEntryValidAt(entry, validAt)                — deliberately NOT mirrored
+//   5. no pending critical review                  — criticalRecallClause
 // (4) is a real check in the function, but neither list() nor show() ever
 // pass a validAt to isRecallEntryLive (both call sites use the 2-arg form,
 // `isRecallEntryLive(card, now)`), so isEntryValidAt's own `validAt == null
@@ -100,6 +102,8 @@ function lifecycleFilterSql(db, now) {
   if (hasColumn("epistemicStatus")) {
     parts.push("(epistemicStatus IS NULL OR epistemicStatus != 'invalidated')");
   }
+  const review = criticalRecallClause(fields);
+  if (review) parts.push(review);
   return parts.join(" AND ");
 }
 

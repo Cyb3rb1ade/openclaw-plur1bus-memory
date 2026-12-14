@@ -180,8 +180,8 @@ describe("neo-arch file I/O", () => {
 
     assert.equal(result.processed, 1);
     assert.equal(result.pending, 0);
-    assert.equal(store.readCandidates(10).at(-1).embeddingStatus, "fresh");
-    assert.deepStrictEqual(store.readCandidates(10).at(-1).embedding, [0.25, 0.75]);
+    assert.equal(store.maintenance.readCandidates(10).at(-1).embeddingStatus, "fresh");
+    assert.deepStrictEqual(store.maintenance.readCandidates(10).at(-1).embedding, [0.25, 0.75]);
     assert.ok(
       readFileSync(store.paths.embeddings, "utf8").includes('"status":"done"'),
       "queue entry should be rewritten as done",
@@ -215,10 +215,10 @@ describe("neo-arch file I/O", () => {
 
     const first = captureNeoFromAgentEnd(event, ctx, store);
     const countsAfterFirst = {
-      turns: store.readTurns(50).length,
-      candidates: store.readCandidates(50).length,
+      turns: store.maintenance.readTurns(50).length,
+      candidates: store.maintenance.readCandidates(50).length,
       reactions: readJsonl(store.paths.reactions).length,
-      behaviorCards: store.readBehaviorCards(50).length,
+      behaviorCards: store.maintenance.readBehaviorCards(50).length,
       embeddings: readJsonl(store.paths.embeddings).length,
     };
     const second = captureNeoFromAgentEnd(event, ctx, store);
@@ -233,10 +233,10 @@ describe("neo-arch file I/O", () => {
     assert.deepStrictEqual(second.behaviorCards.map((card) => card.id), first.behaviorCards.map((card) => card.id));
     assert.deepStrictEqual(
       {
-        turns: store.readTurns(50).length,
-        candidates: store.readCandidates(50).length,
+        turns: store.maintenance.readTurns(50).length,
+        candidates: store.maintenance.readCandidates(50).length,
         reactions: readJsonl(store.paths.reactions).length,
-        behaviorCards: store.readBehaviorCards(50).length,
+        behaviorCards: store.maintenance.readBehaviorCards(50).length,
         embeddings: readJsonl(store.paths.embeddings).length,
       },
       countsAfterFirst,
@@ -296,7 +296,7 @@ describe("neo-arch file I/O", () => {
     const appended = store.appendCandidates([first, duplicateContent]);
 
     assert.deepStrictEqual(appended.map((candidate) => candidate.id), [first.id]);
-    assert.deepStrictEqual(store.readCandidates(10).map((candidate) => candidate.id), [first.id]);
+    assert.deepStrictEqual(store.maintenance.readCandidates(10).map((candidate) => candidate.id), [first.id]);
   });
 
   it("preserves candidate status transitions with duplicate statement text", () => {
@@ -319,7 +319,7 @@ describe("neo-arch file I/O", () => {
     store.appendCandidates([candidate]);
     const appended = store.appendCandidates([promoted]);
     store.pruneAll();
-    const records = store.readCandidates(10);
+    const records = store.maintenance.readCandidates(10);
 
     assert.deepStrictEqual(appended.map((record) => record.id), [candidate.id]);
     assert.equal(records.length, 2);
@@ -345,8 +345,8 @@ describe("neo-arch file I/O", () => {
     const second = captureNeoFromAgentEnd(event, { agentId: "bernhardine", sessionId: "ctx-session-b" }, store);
 
     assert.notStrictEqual(first.turns[0].id, second.turns[0].id);
-    assert.equal(store.readTurns(10).length, 2);
-    assert.equal(store.readCandidates(10).length, 1);
+    assert.equal(store.maintenance.readTurns(10).length, 2);
+    assert.equal(store.maintenance.readCandidates(10).length, 1);
   });
 
   it("keeps replay idempotent after the original id falls outside the JSONL tail window", () => {

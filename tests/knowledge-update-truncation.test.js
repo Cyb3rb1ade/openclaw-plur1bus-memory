@@ -66,6 +66,7 @@ function fixture(t, { initialBody, maxPromotions, budget = { knowledgeMaxTokens:
     } },
   });
   const engine = createEngine(host, {
+    security: { requireModelDestructiveConfirmation: false }, // exercise direct-mode write and retry semantics
     baseDbPath: join(stateDir, "db"),
     embedding: { provider: "local-transformers", local: { dimensions: 384 } },
     autoCapture: false, autoRecall: false,

@@ -109,8 +109,8 @@ describe("runReflectionJob End-to-End", () => {
     try {
       // Feedback-Log erstellen
       const feedbackLog = [
-        { timestamp: Date.now(), query: "q1", memoryId: "m1", feedback: "positive", scoreComponents: {} },
-        { timestamp: Date.now(), query: "q2", memoryId: "m2", feedback: "negative", scoreComponents: {} },
+        { agentId: "a", timestamp: Date.now(), query: "q1", memoryId: "m1", feedback: "positive", scoreComponents: {} },
+        { agentId: "a", timestamp: Date.now(), query: "q2", memoryId: "m2", feedback: "negative", scoreComponents: {} },
       ];
       const adaptiveDir = join(dir, ".adaptive-learning");
       mkdirSync(adaptiveDir, { recursive: true });
@@ -118,12 +118,12 @@ describe("runReflectionJob End-to-End", () => {
 
       const mockStore = {
         readTurns: (n) => [
-          { id: "t1", sessionId: "s1", content: "API Design" },
-          { id: "t2", sessionId: "s1", content: "API Patterns" },
+          { id: "t1", agentId: "a", visibility: { scope: "agent_private" }, sessionId: "s1", content: "API Design" },
+          { id: "t2", agentId: "a", visibility: { scope: "agent_private" }, sessionId: "s1", content: "API Patterns" },
         ],
         readRetrievalLedger: (n) => [
-          { sessionId: "s1", memory: { id: "m1", text: "API Design", topics: ["api"], memoryStrength: 0.9 } },
-          { sessionId: "s1", memory: { id: "m2", text: "React Hooks", topics: ["frontend"], memoryStrength: 0.3 } },
+          { agentId: "a", sessionId: "s1", memory: { id: "m1", text: "API Design", topics: ["api"], memoryStrength: 0.9 } },
+          { agentId: "a", sessionId: "s1", memory: { id: "m2", text: "React Hooks", topics: ["frontend"], memoryStrength: 0.3 } },
         ],
         hasCompletedRun: () => false,
         markRunCompleted: () => {},
@@ -138,6 +138,7 @@ describe("runReflectionJob End-to-End", () => {
 
       const result = await runReflectionJob({
         store: mockStore,
+        agentId: "a",
         workspaceDir: dir,
         logger: { info: () => {}, warn: () => {} },
       });

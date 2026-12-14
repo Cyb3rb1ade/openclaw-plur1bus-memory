@@ -128,9 +128,9 @@ describe("neo worker runtime", () => {
 
       const store = createNeoStore(rootDir, "workspace-drain");
       assert.equal(latestById(readJsonl(store.paths.embeddings)).every((item) => item.status === "deferred"), true);
-      assert.equal(latestById(store.readTurns(10)).every((turn) => turn.embeddingStatus !== "fresh"), true);
-      assert.equal(latestById(store.readCandidates(10)).every((candidate) => candidate.embeddingStatus !== "fresh"), true);
-      assert.equal(latestById(store.readBehaviorCards(10)).every((card) => card.embeddingStatus !== "fresh"), true);
+      assert.equal(latestById(store.maintenance.readTurns(10)).every((turn) => turn.embeddingStatus !== "fresh"), true);
+      assert.equal(latestById(store.maintenance.readCandidates(10)).every((candidate) => candidate.embeddingStatus !== "fresh"), true);
+      assert.equal(latestById(store.maintenance.readBehaviorCards(10)).every((card) => card.embeddingStatus !== "fresh"), true);
     } finally {
       await runtime.close();
     }
@@ -176,7 +176,7 @@ describe("neo worker runtime", () => {
       assert.equal(result.drain.deferred, 1);
       assert.equal(result.drain.pending, 0);
       assert.equal(readJsonl(store.paths.turns).length, 0);
-      assert.notEqual(store.readCandidates(10).at(-1).embeddingStatus, "fresh");
+      assert.notEqual(store.maintenance.readCandidates(10).at(-1).embeddingStatus, "fresh");
       assert.deepStrictEqual(store.readHooks(), {});
     } finally {
       await runtime.close();
@@ -208,7 +208,7 @@ describe("neo worker runtime", () => {
 
       assert.equal(result.workspaceKey, "workspace-error");
       assert.equal(result.capture.turns, 1);
-      assert.equal(createNeoStore(rootDir, "workspace-error").readTurns(10).length, 1);
+      assert.equal(createNeoStore(rootDir, "workspace-error").maintenance.readTurns(10).length, 1);
     } finally {
       await runtime.close();
     }

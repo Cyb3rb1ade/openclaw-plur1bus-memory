@@ -46,8 +46,9 @@ Jobs prüfen zur Laufzeit die Stufe des Agenten und beenden sich bei zu niedrige
 | Ab Stufe | Jobs |
 | --- | --- |
 | immer | `embedding-drain`, `gc-run`, `reminder-dispatch`, `consolidate-daily` (Neo-Aufbewahrung, Index- und Vektorpflege, Graph-Prune und LanceDB-Optimize laufen auf jeder Stufe; die LLM-Verdichtung und die Konfliktauflösung darin erst ab Active) |
+| Accurate | `discover-semantic-links` für den privaten Semantic-Lens-Index, auch ohne Obsidian |
 | Active | `emotion-refine`, `post-turn-refine`, `supersession-scan`, `classify-recent`, `auto-accept-stale`, `rem-dream`, `episodes-rebuild`, `light-dream` |
-| Alive | `skill-miner`, `skill-benefit-backfill`, `persona-evolve`, `afterthought`, `meta-reflect`, `feedback-report`, `proactive-check`, die Reviews und `discover-semantic-links` (nur mit Vault) |
+| Alive | `skill-miner`, `skill-benefit-backfill`, `persona-evolve`, `afterthought`, `meta-reflect`, `feedback-report`, `proactive-check`, die Reviews und der optionale Obsidian-Export von `discover-semantic-links` (nur mit Vault) |
 
 ## Wählen
 

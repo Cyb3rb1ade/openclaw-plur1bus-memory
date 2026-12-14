@@ -173,14 +173,14 @@ describe("Engine.memory.unimport with sourceRef runs (contract 1.15.0)", () => {
       { id: "e1", source: idOf("g1"), target: idOf("h1"), type: "semantic", strength: 0.9 },
       { id: "e2", source: idOf("h2"), target: idOf("g1"), type: "semantic", strength: 0.8 },
       { id: "e3", source: idOf("h1"), target: idOf("h2"), type: "semantic", strength: 0.7 },
-    ]);
+    ], { agentId: AGENT });
     // An unparseable line survives verbatim.
     writeFileSync(neo.paths.graph, `${readFileSync(neo.paths.graph, "utf8")}{not json\n`);
     const res = await unimport(engine, "runG");
     assert.equal(res.unimported, 1);
     assert.equal(res.derived.graphEdgesRemoved, 2);
     assert.equal(res.derived.cleanupErrors, 0);
-    const left = neo.readGraphEdges(100);
+    const left = neo.readGraphEdges(100, { agentId: AGENT });
     assert.deepEqual(left.map((e) => e.id), ["e3"]);
     assert.match(readFileSync(neo.paths.graph, "utf8"), /\{not json\n$/);
     // A rerun converges: nothing left to remove.

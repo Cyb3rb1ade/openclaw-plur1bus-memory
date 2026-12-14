@@ -34,6 +34,7 @@ function makeMockApi(baseDbPath) {
   const noop = () => {};
   return {
     pluginConfig: {
+      security: { requireModelDestructiveConfirmation: false }, // exercise direct-mode tombstones
       baseDbPath,
       embedding: { provider: "local-transformers", local: { dimensions: VECTOR_DIM } },
       autoCapture: false,

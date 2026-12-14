@@ -22,6 +22,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import { loadCompactionCandidates } from "../lib/jobs/memory-compaction.js";
+import { resolveMemoryRequestContext } from "../lib/memory-request-context.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
 const VECTOR_DIM = 8;
@@ -73,6 +74,24 @@ async function seed(pluginModule, baseDbPath, { alt, frisch }) {
 }
 
 describe("loadCompactionCandidates — Deckel darf nicht die Auswahl treffen", () => {
+  it("findet Windows-Workspace-Pfade mit Backslashes und Apostroph in LanceDB", async (t) => {
+    const pluginModule = await loadFreshPlugin();
+    const db = new pluginModule.MemoryDB(join(tempBase(t), AGENT), VECTOR_DIM);
+    const workspaceId = String.raw`workspace-dir:v1:C:\Users\O'Brien\workspace`;
+    const requestContext = resolveMemoryRequestContext({ agentId: AGENT, workspaceId });
+    const aclPartition = { scope: "workspace", agentId: AGENT, workspaceIdentity: workspaceId };
+    try {
+      await db.store({
+        id: uuidFor(1), text: "aktiv", vector: Array(VECTOR_DIM).fill(0.1), createdAt: Date.now(),
+        scope: "workspace", agentId: AGENT, storedBy: AGENT, workspaceId, workspaceKey: workspaceId,
+      });
+      const candidates = await loadCompactionCandidates(db.table, 30, { requestContext, aclPartition });
+      assert.deepEqual(candidates.map(c => c.id), [uuidFor(1)]);
+    } finally {
+      await db.shutdown();
+    }
+  });
+
   it("findet frische Kandidaten hinter einem vollen Präfix alter Zeilen", async (t) => {
     const baseDbPath = tempBase(t);
     const pluginModule = await loadFreshPlugin();

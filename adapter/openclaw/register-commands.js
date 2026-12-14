@@ -21,7 +21,7 @@ import { supersessionMetrics, supersessionRecallSummary, resolveSupersessionConf
 import { buildControlPlaneProjection } from "../../lib/control-plane-projection.js";
 import { buildCriticalReplyCommand } from "../../lib/critical-reply-intent.js";
 import { CRITICAL_BUTTON_NAMESPACE, criticalDecisionLine, parseCriticalButtonPayload } from "../../lib/critical-buttons.js";
-import { assignShortRefs, resolveShortRef, translateType } from "../../lib/critical-review.js";
+import { assignShortRefs, buildPreview, resolveShortRef, translateType } from "../../lib/critical-review.js";
 import { readGcReport } from "../../lib/dashboard-operations.js";
 import { GUARDED_SETTING_IDS, largestKnownAgentCount, readPluginConfigFile } from "../../lib/dashboard-settings.js";
 import { experienceScopeIds } from "../../lib/setup/experience-webui.js";
@@ -39,7 +39,8 @@ import { checkRuntimePressure } from "../../lib/runtime-pressure-gate.js";
 import { createConfirmation, isAuthorized } from "../../lib/security.js";
 import { normalizeCommandInput } from "../../lib/semantic-input.js";
 import { resolveEffectiveConfig } from "../../lib/setup/config-contract.js";
-import { boundTelegramAccountId } from "../../lib/setup/feature-cron-plan.js";
+import { REVIEW_NAMESPACE } from "../../engine/commands/review-buttons.js";
+import { boundTelegramAccountId, deriveDeliveryFromChannelConfig } from "../../lib/setup/feature-cron-plan.js";
 import { createCompactionRunner, isPartitionId } from "../../lib/setup/control-ui-compaction.js";
 import { registerControlUiRuntime } from "../../lib/setup/control-ui-plugin-runtime.js";
 import { renderDecisionLine } from "../../lib/decision/describe.js";
@@ -121,6 +122,8 @@ export function registerChatCommands(ctx) {
     confirmationStore,
     controlHealth,
     criticalButtonState,
+    reviewTransport,
+    reviewButtons,
     cronDirectDispatchReady,
     dashboardSkillAction,
     dimensions,
@@ -1687,11 +1690,11 @@ export function registerChatCommands(ctx) {
         return { text: lines.join("\n") };
       }
 
-      if (!["accept", "reject", "edit"].includes(subKey)) {
+      if (!["accept", "reject", "edit", "show"].includes(subKey)) {
         return { text: t("critical.usage", { lang, tone }) };
       }
 
-      // Mutation → destructive Auth (fail-closed in Gruppen/ohne Whitelist).
+      // Showing pending evidence requires the same human authority as editing it.
       const denied = await checkAuth(memoryCtx, { destructive: true, chatKind: memoryCtx.chatKind }, commandCtx);
       if (denied) return denied;
 
@@ -1702,7 +1705,8 @@ export function registerChatCommands(ctx) {
       // unknown or ambiguous ones are reported, the rest is applied.
       const refs = tokens.slice(1);
       const wantsAll = refs.length === 1 && refs[0].toLowerCase() === "all";
-      if (subKey !== "edit" && (wantsAll || refs.length > 1)) {
+      const pendingById = new Map(pending.map((card) => [card.id, card]));
+      if (["accept", "reject"].includes(subKey) && (wantsAll || refs.length > 1)) {
         if (!pending || pending.length === 0) return { text: t("critical.list_empty", { lang, tone }) };
         const targets = [];
         const skipped = [];
@@ -1720,8 +1724,8 @@ export function registerChatCommands(ctx) {
         const failed = [];
         for (const id of targets) {
           const result = subKey === "accept"
-            ? await memoryDbAdapter.markCriticalAccepted(agentId, id)
-            : await memoryDbAdapter.markCriticalRejected(agentId, id);
+            ? await memoryDbAdapter.markCriticalAccepted(agentId, id, pendingById.get(id).type)
+            : await memoryDbAdapter.markCriticalRejected(agentId, id, pendingById.get(id).type);
           if (result?.ok) done += 1;
           else failed.push(refMap.get(id) || id.slice(-5));
         }
@@ -1743,20 +1747,25 @@ export function registerChatCommands(ctx) {
         return { text: t("critical.not_found", { lang, tone, vars: { ref } }) };
       }
       const fullId = resolved.id;
+      const card = pendingById.get(fullId);
+      if (!card) return { text: t("critical.not_found", { lang, tone, vars: { ref } }) };
 
       if (subKey === "accept") {
-        const result = await memoryDbAdapter.markCriticalAccepted(agentId, fullId);
+        const result = await memoryDbAdapter.markCriticalAccepted(agentId, fullId, card.type);
         if (!result?.ok) return { text: t("critical.failed", { lang, tone, vars: { error: result?.error || "unknown" } }) };
         return { text: t("critical.accepted", { lang, tone }), outcome: "accepted" };
       }
       if (subKey === "reject") {
-        const result = await memoryDbAdapter.markCriticalRejected(agentId, fullId);
+        const result = await memoryDbAdapter.markCriticalRejected(agentId, fullId, card.type);
         if (!result?.ok) return { text: t("critical.failed", { lang, tone, vars: { error: result?.error || "unknown" } }) };
         return { text: t("critical.rejected", { lang, tone }), outcome: "rejected" };
       }
-      // edit → in den vorhandenen sicheren Korrekturablauf führen.
-      const card = (pending || []).find((c) => c.id === fullId);
-      const title = card?.title || "";
+      const preview = buildPreview(card, { lang, hideTypes: cfg.criticalPush?.hideTypes });
+      if (subKey === "show") {
+        return { text: [`[${refMap.get(fullId)}] ${translateType(card.type, lang)}`, preview.text || preview.reason, t("critical.usage", { lang, tone })].join("\n") };
+      }
+      // Never reveal a suppressed credential in a correction hint.
+      const title = preview.text.slice(0, 80);
       const command = title
         ? `/plur1bus correct ${title} zu <korrigierter Text>`
         : "/plur1bus correct <Beschreibung> zu <korrigierter Text>";
@@ -1884,6 +1893,67 @@ export function registerChatCommands(ctx) {
       } catch (error) {
         host.logger.warn(`memory-lancedb-namespaced: could not listen on ${hookName}: ${error?.message || error}`);
       }
+    }
+  }
+
+  // Bind the owner again on each tap. An inbound allowlist is never a
+  // delivery address. Reject group/topic syntax even if it normalizes to
+  // what looks like a positive numeric peer.
+  if (reviewButtons && reviewTransport && typeof api.registerInteractiveHandler === "function"
+      && (cfg.review?.mergePush !== false || cfg.review?.modelButtons !== false)) {
+    const resolveOwner = async (agentId, originalSession) => {
+      const delivery = deriveDeliveryFromChannelConfig(agentId, api.config, { directOnly: true });
+      if (!delivery) return null;
+      const { to, accountId } = delivery;
+      const owners = cfg.recall?.contextWeighting?.owners?.[agentId];
+      if (owners && !owners.some(value => [to, "telegram:" + to].includes(String(value)))) return null;
+      const sessionKey = originalSession || `agent:${agentId}:telegram:${accountId}:direct:${to}`;
+      const memoryCtx = await resolveRegisteredMemoryContext({
+        agentId, sessionKey, channel: "telegram", accountId, senderId: to, config: api.config,
+        from: "telegram:direct:" + to, to: "telegram:direct:" + to,
+        getCurrentConversationBinding: () => null,
+        message: { from: { id: to }, chat: { id: to, type: "private" } },
+      }, { requireWorkspace: true, requireUser: true });
+      if (memoryCtx.accountId !== accountId || memoryCtx.chatId !== to || memoryCtx.userId !== to) return null;
+      return {
+        memoryCtx,
+        async send({ text, buttons }) {
+          const adapter = await api.runtime.channel.outbound.loadAdapter("telegram");
+          await adapter.sendPayload({
+            cfg: api.config, accountId, to, text,
+            payload: { text, channelData: { telegram: { buttons } } },
+          });
+        },
+      };
+    };
+    try {
+      api.registerInteractiveHandler({
+        channel: "telegram", namespace: REVIEW_NAMESPACE,
+        async handler(event) {
+          const payload = event?.callback?.payload;
+          if (typeof payload !== "string" || !/^[pr]:[a-f0-9]{48}$/.test(payload)) return { handled: false };
+          const senderId = String(event.senderId ?? "");
+          const chatId = String(event.conversationId ?? event.callback.chatId ?? "");
+          const handled = { handled: true };
+          if (event.isGroup !== false || event.auth?.isAuthorizedSender !== true || !senderId || senderId !== chatId
+            || String(event.callback.chatId ?? chatId) !== chatId || !event.accountId) return handled;
+          try {
+            const result = await reviewButtons.click({ payload, senderId, chatId, accountId: event.accountId });
+            if (!result) return handled;
+            if (!result.text) await event.respond.clearButtons();
+            else {
+              try { await event.respond.editMessage({ text: result.text }); }
+              catch { await event.respond.reply({ text: result.text }); }
+            }
+          } catch {
+            host.logger.warn("plur1bus review: interactive handling failed");
+          }
+          return handled;
+        },
+      });
+      reviewTransport.owner = resolveOwner;
+    } catch {
+      host.logger.warn("plur1bus review: interactive handler unavailable");
     }
   }
 
@@ -2123,7 +2193,7 @@ export function registerChatCommands(ctx) {
       if (!target || String(target.status || "") === "deleted") {
         return { text: t("plur1bus.mf_not_found", { lang, tone, vars: { id: parsed.memoryId } }) };
       }
-      recordFeedback(workspaceDir, "", parsed.memoryId, parsed.feedback, {});
+      recordFeedback(workspaceDir, "", parsed.memoryId, parsed.feedback, {}, { agentId: memoryCtx.agentId });
       return { text: t("plur1bus.mf_done", { lang, tone, vars: { id: parsed.memoryId, feedback: parsed.feedback } }) };
     } catch (err) {
       const { lang, tone } = resolveDenialLocale(commandCtx);

@@ -30,7 +30,7 @@ function makeTurns(now) {
     { id: "gamma-1", content: "gammawork gg", createdAt: now - 26 * HOUR_MS },
     { id: "gamma-2", content: "gammawork hh", createdAt: now - 50 * HOUR_MS },
     { id: "gamma-3", content: "gammawork ii", createdAt: now - 74 * HOUR_MS },
-  ];
+  ].map(turn => ({ ...turn, agentId: "agent-a", visibility: { scope: "agent_private" } }));
 }
 
 function readNudges(workspaceDir) {

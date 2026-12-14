@@ -144,7 +144,7 @@ export function createWarmRecallPath(ctx) {
         // An agent without a table: nothing to warm, and nothing is created.
         if (readDbs.length === 0) return;
         let graphEdges = [];
-        try { graphEdges = peekNeoStore(hookCtx, event).readGraphEdges(5_000); } catch (_e) { graphEdges = []; }
+        try { graphEdges = peekNeoStore(hookCtx, event).readGraphEdges(5_000, memoryCtx); } catch (_e) { graphEdges = []; }
         const continuityCfg = cfg.continuityEngine || {};
         const assocCfg = continuityCfg.associativeRecall || {};
         const useAssociative = computeUseAssociative(continuityCfg.enabled !== false, assocCfg);

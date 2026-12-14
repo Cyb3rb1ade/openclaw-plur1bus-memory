@@ -34,7 +34,7 @@ function recorder(cards, { failClassify = false } = {}) {
     get calls() { return calls; },
     db: {
       findRecentUnclassified: async () => cards,
-      updateCardType: async (_agent, id, type) => { typed.push([id, type]); },
+      updateCardType: async (_agent, id, type, parts = []) => { typed.push([id, type, parts]); },
     },
     model: {
       complete: async () => {
@@ -64,17 +64,25 @@ describe("findCoveredChunkIds", () => {
     cards.push({ id: "whole-other", content: WHOLE, chunkGroupId: "", sourceTurnId: "turn-2" });
     assert.strictEqual(findCoveredChunkIds(cards).size, 0);
   });
+
+  it("verbindet keine Teilstücke über Eigentümer oder Rollen hinweg", () => {
+    for (const field of ["agentId", "workspaceId", "ownerUserId", "sourceMessageId", "sourceMessageRole"]) {
+      const cards = cardsFor();
+      cards[0][field] = "other";
+      assert.strictEqual(findCoveredChunkIds(cards).size, 0);
+    }
+  });
 });
 
 describe("runClassifier mit Ganzem und Teilen", () => {
-  it("pusht nur das Ganze, ruft das Modell einmal und typt die Teile als fakt", async () => {
+  it("pusht nur das Ganze und stellt seine Teilstücke im selben Schreibvorgang zur Prüfung", async () => {
     const r = recorder(cardsFor());
     const res = await runClassifier(r.db, "agentChunk", { model: r.model, statePath: makeTempDir("crit-state-") });
     assert.strictEqual(r.calls, 1);
     assert.strictEqual(res.pushed, 1);
     assert.deepStrictEqual(res.pushMessages.map((m) => m.id), ["whole"]);
     assert.strictEqual(res.skippedChunks, 3);
-    assert.deepStrictEqual(r.typed, [["whole", "gesundheit"], ["part-0", "fakt"], ["part-1", "fakt"], ["part-2", "fakt"]]);
+    assert.deepStrictEqual(r.typed, [["whole", "gesundheit", ["part-0", "part-1", "part-2"]]]);
   });
 
   it("klassifiziert Teile ohne Ganzes wie bisher", async () => {
@@ -85,11 +93,11 @@ describe("runClassifier mit Ganzem und Teilen", () => {
     assert.strictEqual(res.skippedChunks, undefined);
   });
 
-  it("typt die Teile auch, wenn die Klassifikation des Ganzen scheitert", async () => {
+  it("lässt auch die Teilstücke für einen erneuten Versuch offen, wenn die Klassifikation scheitert", async () => {
     const r = recorder(cardsFor(), { failClassify: true });
     const res = await runClassifier(r.db, "agentFail", { model: r.model, statePath: makeTempDir("crit-state-") });
     assert.strictEqual(res.pushed, 0);
-    assert.strictEqual(res.skippedChunks, 3);
-    assert.deepStrictEqual(r.typed.map(([id]) => id), ["part-0", "part-1", "part-2"]);
+    assert.strictEqual(res.skippedChunks, undefined);
+    assert.deepStrictEqual(r.typed, []);
   });
 });

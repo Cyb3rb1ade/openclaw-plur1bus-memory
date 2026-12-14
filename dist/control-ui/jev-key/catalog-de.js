@@ -690,6 +690,14 @@ export const SETTINGS_DE = Object.freeze({
     label: "Karten pro Einstufungslauf",
     help: "Höchstzahl der Karten, die ein Lauf an das Modell gibt, neueste zuerst; der Rest folgt in späteren Läufen.",
   },
+  "review.mergePush": {
+    label: "Merge-Vorschläge per Telegram",
+    help: "Neue Merge-Vorschläge zur Prüfung an den Telegram-Privatchat des Besitzers senden.",
+  },
+  "review.modelButtons": {
+    label: "Knöpfe für Modellvorschläge",
+    help: "Private Bestätigungskarten für memory_forget und interaktives knowledge_update senden.",
+  },
   "criticalPush.buttons": {
     label: "Interaktive Antwort-Buttons",
     help: "Hängt Buttons zum Annehmen oder Verwerfen an kritische Telegram-Hinweise an.",

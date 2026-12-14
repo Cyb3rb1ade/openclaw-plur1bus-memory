@@ -88,7 +88,7 @@ test('resolveCandidates reicht ACL-Kontext an searchByTopic weiter', async () =>
   const ctx = { agentId: 'agent', workspaceId: 'ws-1', userId: 'u1' };
   const result = await resolveCandidates(fakeDb, 'agent', 'Eva Geburtstag', { ctx });
   assert.strictEqual(result.unique, true);
-  assert.deepStrictEqual(calls, [{ limit: 5, ctx }]);
+  assert.deepStrictEqual(calls, [{ limit: 5, ctx, forHumanEdit: true }]);
 });
 
 // ─── forgetCard — Archive-First-Garantie ─────────────────────────────────
