@@ -285,7 +285,7 @@ it("requires a verified replacement before archiving the sources", async t => {
 
 for (const buttons of [false, true]) it("registered daily proposals confirm under the scoped DB guard, buttons=" + buttons, async t => {
   const sent = [];
-  let click;
+  const handlers = new Map();
   const peer = buttons ? "42" : "owner";
   const { default: plugin } = await import("../index.js");
   const baseDbPath = prepareWin32SharedBase(makeTempDir("merge-host-db-"));
@@ -312,7 +312,10 @@ for (const buttons of [false, true]) it("registered daily proposals confirm unde
       bindings: [{ agentId, match: { channel: "telegram", accountId: "default" } }],
       channels: { telegram: { accounts: { default: { defaultTo: "42" } } } },
     },
-    registerInteractiveHandler(spec) { if (spec.namespace === "plurr") click = spec.handler; },
+    registerInteractiveHandler({ channel, namespace, handler }) {
+      // The gateway keeps the first registration for each channel and namespace.
+      if (channel === "telegram" && !handlers.has(namespace)) handlers.set(namespace, handler);
+    },
     pluginConfig: {
       review: { mergePush: buttons },
       baseDbPath, embedding: { provider: "local-transformers", local: { dimensions: 384 } },
@@ -342,7 +345,24 @@ for (const buttons of [false, true]) it("registered daily proposals confirm unde
   let reply;
   if (buttons) {
     assert.match(sent[0].text, /Duplicate report/);
-    const payload = sent[0].payload.channelData.telegram.buttons[0][0].callback_data.slice(6);
+    const data = sent[0].payload.channelData.telegram.buttons[0][0].callback_data;
+    const [namespace, ...parts] = data.split(":");
+    const payload = parts.join(":");
+    assert.equal(namespace, "plurr");
+    const click = handlers.get(namespace);
+    const reminder = handlers.get("plurq");
+    assert.equal(typeof reminder, "function");
+    assert.notEqual(click, reminder);
+    assert.deepEqual(await reminder({ callback: { payload } }), { handled: false });
+    // Old reminder buttons use plurr, too. Even a well-formed old callback
+    // must reach reminder authorization, never a review action.
+    const ref = Buffer.from(randomUUID().replaceAll("-", ""), "hex").toString("base64url");
+    for (const code of ["y", "n", "h", "t"]) {
+      const event = { isGroup: true, callback: { payload: code + ":" + agentId + ":" + ref } };
+      assert.deepEqual(await click(event), { handled: true });
+      assert.deepEqual(await reminder(event), { handled: true });
+    }
+    assert.deepEqual(await click({ callback: { payload: "n:bad" } }), { handled: false });
     await click({ auth: { isAuthorizedSender: true }, isGroup: false, senderId: peer, conversationId: peer,
       accountId: "default", callback: { payload }, respond: { editMessage: async m => { reply = m.text; } } });
   } else reply = await command("accept " + accept(preview));

@@ -344,7 +344,11 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
   const reminderDelivery = registerReminderDelivery({
     api, host, cfg, pool, baseDbPath, automaticWorkspacePolicyDecision,
   });
-  const askReminderQuestion = registerReminderQuestions({ api, host, cfg, pool, baseDbPath, reminderDelivery });
+  let legacyReminderHandler;
+  const askReminderQuestion = registerReminderQuestions({
+    api, host, cfg, pool, baseDbPath, reminderDelivery,
+    onLegacyHandler(handler) { legacyReminderHandler = handler; },
+  });
   // 7.21.1: recall → capture hand-over of proved user principals per turn.
   const provedTurnPrincipals = createProvedTurnPrincipals();
   // 4a. 7.19.0: the independent Jev mood owner (lib/jevEmotionRuntime.js),
@@ -487,6 +491,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
         criticalButtonState,
         reviewTransport,
         reviewButtons: internals.reviewButtons,
+        legacyReminderHandler,
         cronDirectDispatchReady,
         dashboardSkillAction,
         dimensions,
