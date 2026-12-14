@@ -7,6 +7,13 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.29.2] — 2026-12-14
+
+### Behoben
+
+- **Telegram-Reviews** – Die Knöpfe „Übernehmen“ und „Verwerfen“ erreichen wieder die Review-Prüfung. Das Plugin registriert `plurr` nur einmal. Neue Erinnerungsfragen verwenden `plurq`.
+- **Bereits versandte Karten** – Offene Erinnerungsfragen mit dem alten Präfix werden anhand ihres Aktionscodes an die bisherige Berechtigungsprüfung weitergereicht. Die Gültigkeitsfristen bleiben unverändert. Fehlgeschlagene Klicks werden nicht automatisch nachgeholt.
+
 ## [7.29.1] — 2026-12-14
 
 ### Behoben / Sicherheit
