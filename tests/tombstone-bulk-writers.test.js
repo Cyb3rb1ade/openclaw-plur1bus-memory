@@ -70,8 +70,8 @@ describe("tombstone bulk writers", () => {
       table,
       { type: "merge", id: idA, targetId: idB, mergedText: "forgotten merge text" },
       new Map([
-        [idA, { id: idA, text: "keep", scope: "agent-private", agentId: "agent-a", storedBy: "agent-a", vector: [0, 1] }],
-        [idB, { id: idB, text: "other", scope: "agent-private", agentId: "agent-a", storedBy: "agent-a", vector: [0, 1] }],
+        [idA, { id: idA, text: "keep", sourceMessageRole: "user", scope: "agent-private", agentId: "agent-a", storedBy: "agent-a", vector: [0, 1] }],
+        [idB, { id: idB, text: "other", sourceMessageRole: "user", scope: "agent-private", agentId: "agent-a", storedBy: "agent-a", vector: [0, 1] }],
       ]),
       { warn() {}, info() {} },
       join(root, "out"),

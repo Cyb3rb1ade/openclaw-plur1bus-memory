@@ -309,8 +309,8 @@ describe("valid-time — lib/jobs/memory-compaction.js (§8b, real runMemoryComp
     // (mem's validUntil <= keep's validFrom) — this must redirect to the
     // existing mark_redundant action, never a merge action.
     const rows = [
-      { id: keepId, text: "works at Firma B in the platform team full time", vector: [1, 0, 0], createdAt: Date.now(), importance: 0.5, category: "other", origin: "dm", storedBy: "", confirmed: false, epistemicStatus: "", validFrom: 2_000_000, validUntil: 0 },
-      { id: memId, text: "works at Firma B in the platform team", vector: [1, 0, 0], createdAt: Date.now() - 1000, importance: 0.5, category: "other", origin: "dm", storedBy: "", confirmed: false, epistemicStatus: "", validFrom: 0, validUntil: 1_000_000 },
+      { id: keepId, text: "works at Firma B in the platform team full time", vector: [1, 0, 0], createdAt: Date.now(), importance: 0.5, category: "other", sourceMessageRole: "user", origin: "dm", storedBy: "", confirmed: false, epistemicStatus: "", validFrom: 2_000_000, validUntil: 0 },
+      { id: memId, text: "works at Firma B in the platform team", vector: [1, 0, 0], createdAt: Date.now() - 1000, importance: 0.5, category: "other", sourceMessageRole: "user", origin: "dm", storedBy: "", confirmed: false, epistemicStatus: "", validFrom: 0, validUntil: 1_000_000 },
     ];
     const table = makeDbTable(rows);
     const workspaceDir = tmpRoot("plur1bus-compaction-validtime-");
@@ -336,11 +336,11 @@ describe("valid-time — lib/jobs/memory-compaction.js (§8b, real runMemoryComp
     const rows = [
       {
         id: newerId, text: "same historical assignment", vector: [1, 0, 0], createdAt: Date.now(),
-        importance: 0.5, category: "fact", origin: "dm", validFrom: 2_000_000, validUntil: 3_000_000,
+        importance: 0.5, category: "fact", sourceMessageRole: "user", origin: "dm", validFrom: 2_000_000, validUntil: 3_000_000,
       },
       {
         id: olderId, text: "same historical assignment", vector: [1, 0, 0], createdAt: Date.now() - 1000,
-        importance: 0.5, category: "fact", origin: "dm", validFrom: 500_000, validUntil: 1_000_000,
+        importance: 0.5, category: "fact", sourceMessageRole: "user", origin: "dm", validFrom: 500_000, validUntil: 1_000_000,
       },
     ];
     const table = makeDbTable(rows);

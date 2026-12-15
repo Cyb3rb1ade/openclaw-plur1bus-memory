@@ -37,7 +37,7 @@ async function fixture(t, { scope = "agent-private", same = false, disjoint = fa
   const db = new MemoryDB(join(baseDbPath, "agent-a"), 2);
   t.after(() => db.shutdown());
   const row = {
-    text: "The nightly export", summary: "Export", vector: [1, 0], category: "fact",
+    sourceMessageRole: "user", text: "The nightly export", summary: "Export", vector: [1, 0], category: "fact",
     agentId: owner.agentId, storedBy: owner.agentId, scope, workspaceId: partition.workspaceIdentity,
     workspaceKey: partition.workspaceIdentity, ownerUserId: partition.ownerUserId, status: "active",
     epistemicStatus: "trusted", epistemicStatusUpdatedAt: NOW - 5000, ...extra,
@@ -55,6 +55,8 @@ async function fixture(t, { scope = "agent-private", same = false, disjoint = fa
     requestContext: memoryCtx, aclPartition: partition, workspaceDir, logger, neoStore,
     callLlm: async () => JSON.stringify({ merge: true, reason: "same event", mergedText }),
   };
+  const newProposalIds = new Set();
+  opts.newProposalIds = newProposalIds;
   const result = daily
     ? (await runConsolidation(db, owner.agentId, { ...opts, compactionLlmCfg: {} })).compaction
     : await runMemoryCompaction(db, {
@@ -84,7 +86,7 @@ async function fixture(t, { scope = "agent-private", same = false, disjoint = fa
   const runner = createPlur1busCommandRunner(ctx);
   const command = async (args = "list", overrides = {}, opts = {}) =>
     (await runner({ ...owner, ...overrides, args: "curation merges " + args }, [], opts)).text;
-  return { a, b, db, ctx, memoryCtx, journal, entry, outputDir, command, opts, reads: () => reads };
+  return { newProposalIds, a, b, db, ctx, memoryCtx, journal, entry, outputDir, command, opts, reads: () => reads };
 }
 
 it("daily private proposals become reviewable, then a confirmed merge creates one replacement before archiving both sources", async t => {
@@ -100,6 +102,7 @@ it("daily private proposals become reviewable, then a confirmed merge creates on
   assert.doesNotMatch(list, /nightly/);
   assert.doesNotMatch(await command("accept " + id), /^Accepted/);
   const preview = await command("preview " + id);
+  assert.equal(preview.match(/ · User · /g)?.length, 2);
   for (const value of [a.text, b.text, MERGED]) assert.ok(preview.includes(value), preview);
   const nonce = accept(preview);
   assert.ok(nonce, preview);
@@ -127,6 +130,7 @@ it("daily private proposals become reviewable, then a confirmed merge creates on
   assert.equal(Number(active[0].validFrom), 10);
   assert.equal(Number(active[0].validUntil), 30);
   assert.deepEqual(Array.from(active[0].vector), [0, 1]);
+  assert.equal(active[0].sourceMessageRole, "");
   assert.deepEqual(JSON.parse(active[0].mergedFrom), [a.id, b.id]);
   const aliases = readFileSync(join(outputDir, ".adaptive-learning", "memory-aliases.jsonl"), "utf8");
   assert.equal(aliases.trim().split("\n").length, 2);
@@ -176,7 +180,8 @@ it("shared workspace proposals remain agent-scoped, a confirmed duplicate aliase
 });
 
 it("disjoint historical facts can only be acknowledged, never merged or archived", async t => {
-  const { command, db } = await fixture(t, { disjoint: true });
+  const { command, db, newProposalIds } = await fixture(t, { disjoint: true });
+  assert.equal(newProposalIds.size, 0);
   const preview = await command("preview " + parseId(await command()));
   assert.match(preview, /keep both/);
   assert.doesNotMatch(preview, /New memory/);
@@ -294,7 +299,7 @@ for (const buttons of [false, true]) it("registered daily proposals confirm unde
   const stops = [];
   const agentId = "agent-a";
   const db = new MemoryDB(join(baseDbPath, agentId), 384);
-  const row = { text: "Duplicate report", vector: Array(384).fill(0.05), agentId, storedBy: agentId, scope: "agent-private" };
+  const row = { sourceMessageRole: "user", text: "Duplicate report", vector: Array(384).fill(0.05), agentId, storedBy: agentId, scope: "agent-private" };
   await db.store({ ...row, id: randomUUID(), createdAt: NOW });
   await db.store({ ...row, id: randomUUID(), createdAt: NOW - 1000 });
   await db.shutdown();
@@ -466,4 +471,37 @@ it("expiry while preparing a merge prevents the first write and a repeat on the 
   assert.equal(await db.table.countRows("status = 'active'"), 2);
   assert.equal((await runConsolidation(db, "agent-a", { ...opts, compactionLlmCfg: {} })).compaction.proposalsPersisted, 0);
   assert.equal(readFileSync(journal, "utf8"), before);
+});
+
+for (const [left, right] of [["assistant", "assistant"], ["assistant", "user"], ["user", "assistant"],
+  ["", "user"], ["", ""], ["system", "system"]]) {
+  it("compaction isolates message authors " + JSON.stringify([left, right]), async t => {
+    const opts = { extra: { sourceMessageRole: left }, second: { sourceMessageRole: right }, blocked: true };
+    await fixture(t, opts);
+    if (left !== "assistant" || right !== "assistant") await fixture(t, { ...opts, same: true });
+    else await fixture(t, { ...opts, second: { text: "the nightly export" } });
+  });
+}
+
+it("only literal duplicates of agent messages are reviewable and both sources are labelled", async t => {
+  const { command, db, newProposalIds } = await fixture(t, { same: true, extra: { sourceMessageRole: "assistant" } });
+  const id = parseId(await command());
+  assert.ok(newProposalIds.has(id));
+  const preview = await command("preview " + id);
+  assert.equal(preview.match(/ · Assistant · /g)?.length, 2);
+  assert.match(await command("accept " + accept(preview)), /^Accepted/);
+  assert.equal(await db.table.countRows("status = 'active'"), 1);
+});
+
+it("a pre-upgrade merge cannot be applied or previewed after a source becomes an assistant message", async t => {
+  const { command, db, a, entry, journal } = await fixture(t);
+  for (const row of entry.actions[0].expectedRows) delete row.sourceMessageRole;
+  writeFileSync(journal, JSON.stringify(entry) + "\n");
+  const id = parseId(await command());
+  const token = accept(await command("preview " + id));
+  assert.ok(token);
+  await db.table.update({ where: "id = '" + a.id + "'", values: { sourceMessageRole: "assistant" } });
+  assert.doesNotMatch(await command("preview " + id), /nightly/);
+  assert.doesNotMatch(await command("accept " + token), /^Accepted/);
+  assert.equal(await db.table.countRows("status = 'active'"), 2);
 });

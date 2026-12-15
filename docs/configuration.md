@@ -109,8 +109,21 @@ Archiv und Löschmarkierung bei. Sie garantiert keine physische Entfernung aller
 **Merge-Vorschläge.** Bei `merging.autoApply: false` bleiben Vorschläge der
 Konsolidierung zur Prüfung offen. Die folgenden Befehle laufen im autorisierten
 Direktchat. Vorschläge und Übernahme setzen dieselbe Chat-Bindung und
-Herkunft beider Karten voraus. Die Vorschau zeigt je Quelle die Chat-Art und
-Sensitivität. Die neue Karte erhält die strengere Einstufung.
+Herkunft beider Karten voraus. Die Vorschau zeigt für A und B jeweils Urheber,
+Chat-Art und Sensitivität. Die neue Karte erhält die strengere Einstufung.
+
+Die Konsolidierung führt nur Nachrichten mit der gespeicherten Rolle
+`user` zusammen. Bei zwei Agentenantworten (`assistant`) kommt nur die
+Archivierung einer wortgleichen Kopie infrage. Großschreibung und Leerzeichen
+zählen dabei mit. Die bisherigen Prüfungen von Nachrichtenkennung,
+Gültigkeitszeitraum und Gruppensprecher bleiben bestehen. Bei gemischten oder unbekannten Rollen
+bleiben beide Karten erhalten. Die Prüfung gilt auch für offene Vorschläge.
+Nach dem Update kann eine neue Vorschau per Befehl erforderlich sein.
+
+Reine Ähnlichkeitshinweise bleiben im Journal und per Befehl einsehbar.
+Sie lösen keine Rückfrage aus und zählen bei Sammelkarten nicht mit.
+`memory_store` behandelt manuelle Einträge getrennt von Karten mit
+Nachrichtenherkunft. Die Regeln für zwei manuelle Einträge bleiben bestehen.
 
 | Befehl nach `/plur1bus curation merges` | Wirkung |
 | --- | --- |

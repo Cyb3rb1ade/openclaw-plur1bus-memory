@@ -23,6 +23,7 @@ import { MEMORY_ORIGINS, MEMORY_SCOPES, categorizeMemoryWithReason } from "../li
 import { computeMemoryImportance, shouldPromoteMemory } from "../lib/memory-fact-quality.js";
 import { isUserBoundKnowledgeSource } from "../lib/knowledge-pending-prune.js";
 import { hasMeaningfulDifference, isSafeDuplicate, validateMergedTextPreservesFacts } from "../lib/memory-merge-safety.js";
+import { hasMessageProvenance } from "../lib/source-message-id.js";
 import { groupSpeakerKey } from "../lib/group-speaker-context.js";
 import { featureModelOverrides } from "../lib/featureModels.js";
 import { createWorkspacePolicyStore } from "../lib/workspace-policy.js";
@@ -2568,7 +2569,7 @@ export function createEngine(host, config, testOptions = {}) {
 
   function candidateVisibleForStore(candidate, accessCtx) {
     const entry = candidate?.entry;
-    if (!canUseForAutomation(entry) || !checkAccess(accessCtx, entry).allowed) return false;
+    if (!canUseForAutomation(entry) || hasMessageProvenance(entry) || !checkAccess(accessCtx, entry).allowed) return false;
 
     // A write must not reveal or replace a card from another session, even
     // when recall weighting is off. Only headless imports can match unbound rows.
@@ -2900,7 +2901,7 @@ export function createEngine(host, config, testOptions = {}) {
   }
 
   function isExpectedMergeReplacement(entry, replacementId, candidateId, expectedEntry, expectedCandidate) {
-    if (!canUseForAutomation(entry) || entry.id !== replacementId || entry.text !== expectedEntry.text || entry.sourceMessageId) return false;
+    if (!canUseForAutomation(entry) || entry.id !== replacementId || entry.text !== expectedEntry.text || hasMessageProvenance(entry)) return false;
     if (entry.status && entry.status !== "active") return false;
     if ((entry.sessionKey || "") !== (expectedEntry.sessionKey || "")) return false;
     const stableFields = [

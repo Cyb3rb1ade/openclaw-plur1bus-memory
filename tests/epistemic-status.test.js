@@ -653,8 +653,8 @@ describe("epistemic-status — lib/jobs/memory-compaction.js (§7a/§7b, real ru
 
   it("§7a: an invalidated memory is excluded from compaction candidates entirely (never merged, never a merge target)", async () => {
     const rows = [
-      { id: "81d38141-96b8-4656-9e6c-d57e7d534ef0", text: "alpha beta gamma", vector: [1, 0, 0], createdAt: Date.now(), importance: 0.5, category: "other", origin: "dm", storedBy: "", confirmed: false, epistemicStatus: "trusted" },
-      { id: "7c82b440-0e5d-4e6e-b3b1-adea8b574996", text: "alpha beta gamma", vector: [1, 0, 0], createdAt: Date.now() - 1000, importance: 0.5, category: "other", origin: "dm", storedBy: "", confirmed: false, epistemicStatus: "invalidated" },
+      { id: "81d38141-96b8-4656-9e6c-d57e7d534ef0", text: "alpha beta gamma", vector: [1, 0, 0], createdAt: Date.now(), importance: 0.5, category: "other", sourceMessageRole: "user", origin: "dm", storedBy: "", confirmed: false, epistemicStatus: "trusted" },
+      { id: "7c82b440-0e5d-4e6e-b3b1-adea8b574996", text: "alpha beta gamma", vector: [1, 0, 0], createdAt: Date.now() - 1000, importance: 0.5, category: "other", sourceMessageRole: "user", origin: "dm", storedBy: "", confirmed: false, epistemicStatus: "invalidated" },
     ];
     const table = makeDbTable(rows);
     const workspaceDir = tmpRoot("plur1bus-compaction-invalidated-");
@@ -678,7 +678,7 @@ describe("epistemic-status — lib/jobs/memory-compaction.js (§7a/§7b, real ru
         createdAt: now,
         importance: 0.5,
         category: "other",
-        origin: "dm",
+        sourceMessageRole: "user", origin: "dm",
         storedBy: "",
         confirmed: false,
         epistemicStatus: "trusted",
@@ -694,7 +694,7 @@ describe("epistemic-status — lib/jobs/memory-compaction.js (§7a/§7b, real ru
         createdAt: now - 1000,
         importance: 0.5,
         category: "other",
-        origin: "dm",
+        sourceMessageRole: "user", origin: "dm",
         storedBy: "",
         confirmed: false,
         epistemicStatus: "disputed",

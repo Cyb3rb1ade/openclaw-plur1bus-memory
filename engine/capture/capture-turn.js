@@ -840,7 +840,7 @@ export function createTurnCapture(ctx) {
         const captureList = [];
         for (const it of [...userUrlItems.slice(-3), ...items.slice(-5)]) {
           const attribution = groupSpeakerEnabled ? attribute(it) : null;
-          const key = JSON.stringify([it.sourceMessageId, attribution?.speakerKey ?? "", it.text]);
+          const key = JSON.stringify([it.role, it.sourceMessageId, attribution?.speakerKey ?? "", it.text]);
           if (!seenTexts.has(key)) {
             seenTexts.add(key);
             captureList.push({ ...it, attribution });
@@ -1020,11 +1020,13 @@ export function createTurnCapture(ctx) {
                 // A later turn can supply a new group title for the same
                 // original. Compare the body without the generated header.
                 duplicates = (await sourceRows.get(sourceId)).filter(row =>
-                  groupSpeakerBody(row, { allowEmbeddingModeFallback: false }) === p.text);
+                  row.sourceMessageRole === p.it.role && groupSpeakerBody(row, { allowEmbeddingModeFallback: false }) === p.text);
               } else {
                 const existing = await db.search(p.vector, groupSpeakerEnabled ? 10 : 1, duplicateThreshold);
                 duplicates = existing.map(hit => hit.entry).filter(entry =>
-                  !groupSpeakerEnabled || groupSpeakerKey(entry) === p.it.attribution?.speakerKey);
+                  entry.sourceMessageRole === p.it.role
+                  && (!groupSpeakerEnabled || groupSpeakerKey(entry) === p.it.attribution?.speakerKey)
+                  && (p.it.role === "user" || groupSpeakerBody(entry, { allowEmbeddingModeFallback: false }) === p.text));
               }
               if (duplicates.length > 0) {
                 if (turnId && addressing.get(p.it.msg) === true && p.it.role === "user") {

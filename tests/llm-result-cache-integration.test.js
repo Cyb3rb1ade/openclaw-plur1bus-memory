@@ -206,14 +206,14 @@ function makeCompactionDb() {
       id: "11111111-1111-1111-1111-111111111111",
       text: "alpha beta gamma",
       vector: [1, 0],
-      createdAt: now,
+      sourceMessageRole: "user", createdAt: now,
       status: "active",
     },
     {
       id: "22222222-2222-2222-2222-222222222222",
       text: "alpha beta",
       vector: [1, 0],
-      createdAt: now - 1,
+      sourceMessageRole: "user", createdAt: now - 1,
       status: "active",
     },
   ];

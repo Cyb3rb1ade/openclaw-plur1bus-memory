@@ -7,6 +7,14 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.29.3] — 2026-12-15
+
+### Behoben
+
+- **Merge-Vorschläge** – PLUR1BUS schlägt nur noch vor, zwei Nutzernachrichten zusammenzuführen. Bei Agentenantworten kommen ausschließlich identische Duplikate für die Archivierung infrage. Gemischte oder unbekannte Rollen bleiben getrennt. Auch offene Vorschläge werden vor der Übernahme geprüft.
+- **Review-Karten** – Die Vorschau kennzeichnet beide Quellen als Nutzer, Agent oder unbekannt. Reine Ähnlichkeitshinweise bleiben per Befehl einsehbar und lösen keine Rückfragen mehr aus. Bei älteren Karten kann eine erneute Vorschau erforderlich sein.
+- **Speichern** – Die Erfassung unterscheidet Nutzer und Agent auch bei gleichem Wortlaut. `memory_store` führt manuelle Einträge nicht mit erfassten Nachrichten zusammen.
+
 ## [7.29.2] — 2026-12-14
 
 ### Behoben
