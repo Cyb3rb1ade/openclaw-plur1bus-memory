@@ -19,7 +19,7 @@ async function fixture(t) {
   const row = {
     id, text: "The export uses 48 rows.", summary: "48 rows", vector: [1, 0], category: "fact",
     importance: 0.5, createdAt: Date.now(), scope: "agent-private", agentId: "agent-a",
-    storedBy: "agent-a", sourceMessageId: SOURCE,
+    storedBy: "agent-a", sourceMessageRole: "user", sourceMessageId: SOURCE,
   };
   await db.store(row);
   return { dir, db, id, row };

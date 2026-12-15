@@ -16,7 +16,7 @@ import { canUseForAutomation, criticalRecallClause, isConfirmedValue, isWithheld
 import { buildValidTimeClosePatch } from "../../lib/valid-time.js";
 import { checkAccess } from "../../lib/acl-middleware.js";
 import { appendDestructiveOpLog, resolveInside, safeStatus, safeTimestamp, safeUuid, sqlString } from "../../lib/sql-safety.js";
-import { isSourceMessageId } from "../../lib/source-message-id.js";
+import { hasMessageProvenance, isSourceMessageId } from "../../lib/source-message-id.js";
 import { coerceNewWriteEpistemicStatus } from "../../lib/epistemic-capture.js";
 import { readEpistemicCutoff } from "../../lib/epistemic-cutoff.js";
 import { assertCardWriteAllowed, isContentChangingUpdate, splitAgentDbPath } from "../../lib/tombstone-write-guard.js";
@@ -1331,11 +1331,10 @@ class MemoryDB {
         sessionKey: r.sessionKey || "",
         sensitivity: r.sensitivity || "",
         sensitivitySource: r.sensitivitySource || "",
-        ...(isSourceMessageId(r.sourceMessageId) ? {
-          sourceMessageId: r.sourceMessageId, sessionKey: r.sessionKey || "", sourceMessageRole: r.sourceMessageRole || "",
-        } : {}),
+        sourceMessageRole: r.sourceMessageRole || "",
+        ...(isSourceMessageId(r.sourceMessageId) ? { sourceMessageId: r.sourceMessageId } : {}),
         ...(r.origin === "group" ? {
-          ...groupSpeakerFields(r), sourceMessageRole: r.sourceMessageRole || "", sessionKey: r.sessionKey || "",
+          ...groupSpeakerFields(r),
           sourceTurnId: r.sourceTurnId || "", addressedToAgent: readAddressedToAgent(r.addressedToAgent),
           embeddingTextMode: r.embeddingTextMode || "raw",
         } : {}),
@@ -1459,7 +1458,7 @@ class MemoryDB {
     if (!(await this._hasAnyRows("MemoryDB.findMergeCandidate.countRows"))) return null;
     const results = await this.vectorSearchActive(vector, 5);
     // Manual stores have no message attribution to carry into a replacement.
-    const candidates = results.filter((r) => canUseForAutomation(r) && !groupSpeakerKey(r))
+    const candidates = results.filter((r) => canUseForAutomation(r) && !hasMessageProvenance(r) && !groupSpeakerKey(r))
       .map(r => ({
         entry: {
           id: r.id,

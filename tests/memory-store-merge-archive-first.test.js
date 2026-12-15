@@ -207,7 +207,6 @@ describe("memory_store durable merge boundary (BUG-02 / BUG-09)", () => {
       id: ORIGINAL_ID,
       text: ORIGINAL_TEXT,
       summary: "Complete original summary",
-      sourceMessageId: "msg-" + "e".repeat(64),
       origin: "dm",
       vector: makeVector(),
       importance: 0.7,
@@ -256,6 +255,18 @@ describe("memory_store durable merge boundary (BUG-02 / BUG-09)", () => {
       process.env.OPENCLAW_HOME = originalOpenClawHome;
     }
   });
+
+  for (const fields of [{ sourceMessageRole: "assistant" }, { sourceMessageRole: "user" },
+    { sourceMessageId: "msg-" + "e".repeat(64) }, { sourceTurnId: "legacy" }]) {
+    it("keeps manual stores separate from message evidence " + JSON.stringify(fields), async () => {
+      await seedDb.table.update({ where: "id = '" + ORIGINAL_ID + "'", values: fields });
+      const result = await executeStore();
+      assert.notEqual(result.details?.action, "merged");
+      assert.equal(mergeLlmCalls, 0);
+      assert.equal((await readRows()).length, 2);
+      assert.deepEqual(readArchiveEntries(), []);
+    });
+  }
 
   it("preserves the original memory when merged embedding fails", async () => {
     let embedCallCount = 0;
@@ -378,7 +389,7 @@ describe("memory_store durable merge boundary (BUG-02 / BUG-09)", () => {
     const archives = readArchiveEntries();
     assert.equal(archives.length, 1);
     assert.deepEqual(archives[0].card, jsonClone(authoritativeOriginal));
-    assert.equal(archives[0].card.sourceMessageId, "msg-" + "e".repeat(64));
+    assert.equal(archives[0].card.sourceMessageId, "");
     assert.equal(replacement.sourceMessageId, "");
 
     const mergeLogs = readDestructiveOps().filter((entry) => entry.source === "memory_store_merge");

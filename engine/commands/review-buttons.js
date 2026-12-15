@@ -133,7 +133,7 @@ export function createReviewButtons(ctx) {
       }
       const items = [];
       for await (const item of pendingProposals(ctx, route.memoryCtx)) {
-        if (!fresh.has(item.id)) continue;
+        if (!fresh.has(item.id) || item.action.type === "mark_redundant") continue;
         // Reserve before sending. Even a crash after a successful Telegram
         // request must not result in a second notification.
         const marker = resolveInside(item.reviews, item.id + ".push");
@@ -204,7 +204,7 @@ export function createReviewButtons(ctx) {
     }
     if (!waiting.size) return null;
     for await (const item of pendingProposals(ctx, c)) {
-      if (!waiting.has(item.id)) continue;
+      if (!waiting.has(item.id) || item.action.type === "mark_redundant") continue;
       const marker = resolveInside(item.reviews, item.id + ".push");
       if (existsSync(marker)) continue;
       const result = await runMergeReview(ctx, c, ["preview", item.id], language, {});

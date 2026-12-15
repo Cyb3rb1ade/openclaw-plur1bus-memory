@@ -21,7 +21,7 @@ const senderId = "42";
 const accountId = "one";
 const sessionKey = "agent:reviewer:telegram:one:direct:42";
 
-function fixture({ count = 1, long = false, review = {}, fail = false } = {}) {
+function fixture({ count = 1, hints = 0, long = false, review = {}, fail = false } = {}) {
   const baseDbPath = makeTempDir("owner-review-");
   const c = resolveMemoryRequestContext({
     agentId, sessionKey, channel: "telegram", accountId, userId: senderId, chatId: senderId,
@@ -31,14 +31,15 @@ function fixture({ count = 1, long = false, review = {}, fail = false } = {}) {
   const aclBindings = { scope: "agent-private", agentId, ownerUserId: "", workspaceIdentity: "" };
   const now = Date.now();
   for (let i = 0; i < count; i++) {
-    const pair = ["Alpha", "Beta"].map(text => ({
+    const pair = ["Alpha", "Alpha"].map(text => ({
       id: randomUUID(), text: text + i + (long ? "x".repeat(900) : ""), status: "active",
       agentId, storedBy: agentId, scope: "agent-private", epistemicStatus: "trusted",
-      vector: [1, 0], category: "fact", createdAt: now,
+      sourceMessageRole: "user", vector: [1, 0], category: "fact", createdAt: now,
     }));
     rows.push(...pair);
     actions.push({
-      type: "mark_redundant", id: pair[0].id, targetId: pair[1].id, aclBindings,
+      ...(i < hints ? { type: "mark_redundant" } : { type: "delete", reason: "identical_duplicate" }),
+      id: pair[0].id, targetId: pair[1].id, aclBindings,
       expectedRows: pair.map(row => ({
         id: row.id, status: row.status, aclBindings, epistemicStatus: row.epistemicStatus,
         textHash: createHash("sha256").update(row.text).digest("hex"),
@@ -51,6 +52,7 @@ function fixture({ count = 1, long = false, review = {}, fail = false } = {}) {
   writeFileSync(join(ownerDir, ".adaptive-learning", "merge-proposals.jsonl"),
     JSON.stringify({ proposedAt: now, actions, status: "pending" }) + "\n");
   const table = {
+    async update({ where, values }) { Object.assign(rows.find(row => where.includes(row.id)), values); return { rowsUpdated: 1 }; },
     query() { return { where(sql) { return { toArray: async () => rows.filter(row => sql.includes(row.id)) }; } }; },
   };
   const cfg = { language: "de", review };
@@ -222,7 +224,7 @@ test("disabled or failed pushes preserve typed review and expiry without leaking
     assert.match(result.content[0].text, /review-op/);
     await f.buttons.pushMerges(agentId, f.ids);
     assert.equal(f.messages.length, 0);
-    assert.match((await runMergeReview(f.ctx, f.c, ["list"])).text, /Record similarity/);
+    assert.match((await runMergeReview(f.ctx, f.c, ["list"])).text, /Archive duplicate/);
     assert.doesNotMatch(JSON.stringify(f.warnings), /private provider text/);
   }
   assert.ok(failed.warnings.length);
@@ -406,4 +408,23 @@ test("fallback queues cannot move between workspaces or send a second copy after
   const next = privateTurn({ ...f, buttons: f.restart() }, "discord");
   await next.dispatch("hello again");
   assert.equal(next.messages.length, 0);
+});
+
+test("similarity notes never trigger a question or count toward a summary", async () => {
+  const only = fixture({ hints: 6, count: 6 });
+  await only.buttons.pushMerges(agentId, only.ids);
+  assert.equal(only.messages.length, 0);
+  const mixed = fixture({ hints: 5, count: 6 });
+  await mixed.buttons.pushMerges(agentId, mixed.ids);
+  assert.equal(mixed.messages.length, 1);
+  assert.equal(mixed.messages[0].text.match(/ · Nutzer · /g)?.length, 2);
+  assert.match(mixed.messages[0].text, /Alpha5/);
+});
+
+test("the app does not pick up a legacy waiting ticket for a similarity note", async () => {
+  const f = fixture({ hints: 1 });
+  const { dispatch, messages } = privateTurn(f, "webchat", { session: "main" });
+  await f.buttons.pushMerges(agentId, f.ids, f.c);
+  await dispatch("hello");
+  assert.equal(messages.length, 0);
 });

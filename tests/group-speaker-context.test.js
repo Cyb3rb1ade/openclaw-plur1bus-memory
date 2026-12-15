@@ -279,7 +279,7 @@ test("equal text and display names from two speaker IDs survive capture and reca
 });
 
 test("compaction exact fingerprints keep different speakers and still detect copies from one speaker", async () => {
-  const row = { text: `„Ada“: ${BODY}`, vector: [0, 1], origin: "group", speakerName: "Ada", createdAt: Date.now() };
+  const row = { sourceMessageRole: "user", text: `„Ada“: ${BODY}`, vector: [0, 1], origin: "group", speakerName: "Ada", createdAt: Date.now() };
   const rows = ["41", "42", "42"].map((speakerId, index) => ({
     ...row, speakerId, id: `00000000-0000-4000-8000-00000000000${index}`, addressedToAgent: index === 1,
   }));
@@ -461,4 +461,16 @@ test("every Jev storage decision carries one opaque original key through the ind
     }
   }
   assert.equal(keys.size, 1);
+});
+
+test("direct capture keeps the same words from different roles and similar assistant replies", async () => {
+  const sessionKey = "agent:main:telegram:direct:42";
+  const user = message(BODY);
+  const assistant = message(BODY, {}, "assistant");
+  const pair = await capture([user, assistant], { sessionKey });
+  assert.deepEqual(pair.rows.map(row => row.sourceMessageRole).sort(), ["assistant", "user"]);
+  const prior = pair.rows.filter(row => row.sourceMessageRole === "assistant");
+  assert.equal((await capture([user], { sessionKey, prior })).rows.length, 1);
+  assert.equal((await capture([assistant], { sessionKey, prior })).rows.length, 0);
+  assert.equal((await capture([message(BODY + " Again.", {}, "assistant")], { sessionKey, prior })).rows.length, 1);
 });

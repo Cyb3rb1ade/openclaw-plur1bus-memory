@@ -140,7 +140,10 @@ function preview(memoryCtx, item, current, page, binding, de, button) {
     ...current.rows.map((row, i) => {
       const { kind } = chatContextFromSessionKey(row.sessionKey);
       const level = effectiveSensitivity(row).sensitivity || (de ? "nicht eingestuft" : "unclassified");
-      return [(i ? "B " : "A ") + row.id, kind, level].join(" · ") + "\n" + quoteReviewText(row.text);
+      const author = row.sourceMessageRole === "user" ? (de ? "Nutzer" : "User")
+        : row.sourceMessageRole === "assistant" ? (de ? "Agent" : "Assistant")
+          : (de ? "Unbekannt" : "Unknown");
+      return [(i ? "B " : "A ") + row.id, author, kind, level].join(" · ") + "\n" + quoteReviewText(row.text);
     }),
     ...(action.type === "merge" ? [(de ? "Neue Erinnerung\n" : "New memory\n") + quoteReviewText(action.mergedText)] : []),
   ].join("\n\n");
@@ -248,6 +251,7 @@ export async function runMergeReview(ctx, memoryCtx, args, lang = "en", button =
     }
     for await (const item of pendingProposals(ctx, memoryCtx, id)) {
       const { partition, action, outputDir, reviews, receipt } = item;
+      if (button && action.type === "mark_redundant") return unavailable;
       if (verb === "accept") {
         ensurePrivateDir(reviews);
         lock = acquireJobLock(resolveInside(reviews, "review.lock"));

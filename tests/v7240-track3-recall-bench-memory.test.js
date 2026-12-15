@@ -509,13 +509,13 @@ describe("v7.24.0 Track 3 — Lexical, Query-Refiner, Promotion, Latent Defects 
     const c1 = makeMemoryRow(1, "Checklist item one: verify TLS certificates carefully before deploy", {
       chunkGroupId: "cg-shared",
       sourceTurnId: "turn-1",
-      sourceMessageId: "msg-1",
+      sourceMessageRole: "user", sourceMessageId: "msg-1",
       vector: [1, 0, 0],
     });
     const c2 = makeMemoryRow(2, "Checklist item two: verify TLS certificates carefully before deploy", {
       chunkGroupId: "cg-shared",
       sourceTurnId: "turn-1",
-      sourceMessageId: "msg-1",
+      sourceMessageRole: "user", sourceMessageId: "msg-1",
       vector: [0.999, 0.01, 0],
     });
     const fakeTable = {
@@ -540,13 +540,13 @@ describe("v7.24.0 Track 3 — Lexical, Query-Refiner, Promotion, Latent Defects 
     const d1 = makeMemoryRow(3, "Checklist item one: verify TLS certificates carefully before deploy", {
       chunkGroupId: "cg-a",
       sourceTurnId: "turn-a",
-      sourceMessageId: "msg-a",
+      sourceMessageRole: "user", sourceMessageId: "msg-a",
       vector: [1, 0, 0],
     });
     const d2 = makeMemoryRow(4, "Checklist item one: verify TLS certificates carefully before deploy", {
       chunkGroupId: "cg-b",
       sourceTurnId: "turn-b",
-      sourceMessageId: "msg-b",
+      sourceMessageRole: "user", sourceMessageId: "msg-b",
       vector: [0.999, 0.01, 0],
     });
     const fakeTableDistinct = {

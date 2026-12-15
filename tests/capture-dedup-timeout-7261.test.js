@@ -101,7 +101,7 @@ describe("capture dedup check (7.26.1)", () => {
   });
 
   it("still drops real duplicates when the lookup works", async () => {
-    const { rows } = await run(async () => [{ entry: { id: "x", text: "dup" }, score: 0.99 }], 5);
+    const { rows } = await run(async () => [{ entry: { id: "x", text: "dup", sourceMessageRole: "user" }, score: 0.99 }], 5);
     assert.equal(rows.length, 0);
   });
 });

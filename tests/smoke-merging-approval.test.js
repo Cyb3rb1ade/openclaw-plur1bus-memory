@@ -37,9 +37,22 @@ describe("merging-approval-gate", () => {
   }
 
   const candidates = [
-    { id: "81d38141-96b8-4656-9e6c-d57e7d534ef0", text: "alpha beta gamma", vector: [1, 0, 0], createdAt: Date.now(), importance: 0.5, category: "other", origin: "dm", storedBy: "", confirmed: false },
-    { id: "7c82b440-0e5d-4e6e-b3b1-adea8b574996", text: "alpha beta gamma", vector: [1, 0, 0], createdAt: Date.now() - 1000, importance: 0.5, category: "other", origin: "dm", storedBy: "", confirmed: false },
+    { id: "81d38141-96b8-4656-9e6c-d57e7d534ef0", text: "alpha beta gamma", vector: [1, 0, 0], createdAt: Date.now(), importance: 0.5, category: "other", sourceMessageRole: "user", origin: "dm", storedBy: "", confirmed: false },
+    { id: "7c82b440-0e5d-4e6e-b3b1-adea8b574996", text: "alpha beta gamma", vector: [1, 0, 0], createdAt: Date.now() - 1000, importance: 0.5, category: "other", sourceMessageRole: "user", origin: "dm", storedBy: "", confirmed: false },
   ];
+
+  it("separates exact clusters by role, even across batches, before any automatic archive", async () => {
+    const rows = ["user", "assistant", "", "user", "assistant"].map((sourceMessageRole, i) => ({
+      ...candidates[0], sourceMessageRole, createdAt: Date.now() - i * 1000,
+      id: "11111111-1111-4111-8111-11111111111" + i,
+    }));
+    const table = makeDbTable(rows);
+    const result = await runMemoryCompaction({ table }, {
+      maxBatchSize: 2, autoApply: true, dryRun: false, logger: {}, workspaceDir: makeTempDir("compaction-roles-"),
+    });
+    assert.equal(result.planned, 2);
+    assert.deepEqual(table._archived, new Set([rows[3].id, rows[4].id]));
+  });
 
   it("does NOT modify DB when autoApply=false", async () => {
     const table = makeDbTable(candidates);
