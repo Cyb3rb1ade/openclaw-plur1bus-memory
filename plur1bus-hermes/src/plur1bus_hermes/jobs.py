@@ -387,7 +387,7 @@ def run_jobs(
                 # Without the host's credential service a process-wide home channel
                 # would answer for every profile. That proves nothing about this one.
                 owner = (_scheduled_telegram_owner(profile, agent_id)
-                         if profile and domain.agent_id == agent_id
+                         if profile and getattr(domain, "agent_id", None) == agent_id
                          and (not borrowed or credentials.host_scopes_profiles()) else None)
 
                 def own_selector(card):
