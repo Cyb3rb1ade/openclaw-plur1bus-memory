@@ -7,13 +7,16 @@ from pathlib import Path
 
 
 def host_scopes_profiles() -> bool:
-    """Whether the host can read one profile's credentials apart from the process environment."""
+    """Whether profile_secret() can use the host service instead of the process environment."""
     try:
-        from agent.secret_scope import build_profile_secret_scope
-        from hermes_constants import get_routing_process_hermes_home
+        from agent.secret_scope import (  # noqa: F401 - the exact names profile_secret() needs
+            UnscopedSecretError, build_profile_secret_scope, current_secret_scope_home,
+            get_secret, reset_secret_scope, set_secret_scope,
+        )
+        from hermes_constants import get_routing_process_hermes_home  # noqa: F401
     except ImportError:
         return False
-    return callable(build_profile_secret_scope) and callable(get_routing_process_hermes_home)
+    return True
 
 
 def profile_secret(name: str, home: str | Path | None = None) -> str:

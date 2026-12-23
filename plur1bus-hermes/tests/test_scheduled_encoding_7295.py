@@ -262,7 +262,6 @@ def test_duplicate_canonical_cards_are_never_sent(tmp_path):
     own = job.add(gateway(), "Single card.")
     # Every copy lies in front of the valid card, so a short read would lose it.
     job.cards[1:1] = [dict(job.cards[0]) for _ in range(9)]
-    job.metadata[1:1] = [dict(job.metadata[0]) for _ in range(9)]
     job.run()
     assert job.refined() == {own} and len(job.backend.prompts) == 1
 
@@ -336,6 +335,15 @@ def test_metadata_that_changes_hands_while_waiting_is_never_sent(tmp_path):
     assert len(job.backend.prompts) == 1 and len(job.refined()) == 1
 
 
+def test_a_second_metadata_row_for_the_same_card_blocks_it(tmp_path):
+    job = Hourly(tmp_path)
+    job.add(gateway())
+    value = {**json.loads(job.metadata[0]["metadataJson"]), "aclBindings": gateway(STRANGER).as_dict()}
+    job.metadata.append({**job.metadata[0], "metadataJson": json.dumps(value)})
+    assert job.run()["refined"] == 0
+    assert not job.backend.prompts
+
+
 def test_progress_survives_a_storage_error(tmp_path, monkeypatch):
     job = Hourly(tmp_path)
     for _ in range(2):
@@ -395,6 +403,21 @@ def test_lazy_host_modules_next_to_an_editable_agent_package_are_importable(tmp_
     jobs._expose_host_modules()
     jobs._expose_host_modules()
     assert sys.path.count(str(tmp_path)) == 1 and sys.path[0] == first and sys.path[-1] == str(tmp_path)
+
+
+@pytest.mark.parametrize("missing", ["current_secret_scope_home", "build_profile_secret_scope", "get_secret"])
+def test_an_incomplete_host_service_does_not_count_as_profile_scoped(monkeypatch, missing):
+    from plur1bus_hermes import credentials
+    names = {name: (lambda *a: None) for name in (
+        "UnscopedSecretError", "build_profile_secret_scope", "current_secret_scope_home",
+        "get_secret", "reset_secret_scope", "set_secret_scope")}
+    service = SimpleNamespace(**names)
+    monkeypatch.setitem(sys.modules, "agent", SimpleNamespace(__path__=[], secret_scope=service))
+    monkeypatch.setitem(sys.modules, "agent.secret_scope", service)
+    monkeypatch.setitem(sys.modules, "hermes_constants", SimpleNamespace(get_routing_process_hermes_home=str))
+    assert credentials.host_scopes_profiles() is True
+    delattr(service, missing)
+    assert credentials.host_scopes_profiles() is False
 
 
 def root_install(tmp_path, *, profiles=("alpha",), aliases=None, data_dir=None, root_aliases=None,

@@ -27,11 +27,10 @@ PENDING = (
 
 
 def _is_current(domain: Any, table: Any, selector: Any, row: dict) -> bool:
-    """Whether exactly this metadata row is still stored, in the latest table version."""
+    """Whether this is the card's only metadata row, unchanged in the latest table version."""
     table.checkout_latest()
-    baseline = domain._dynamics_sql(str(row.get("metadataJson") or ""))
-    where = selector.where(f" AND id = '{safe_memory_id(row['id'])}' AND metadataJson = '{baseline}'")
-    return len(table.search().where(where).limit(2).to_list()) == 1
+    stored = table.search().where(selector.where(f" AND id = '{safe_memory_id(row['id'])}'")).limit(2).to_list()
+    return len(stored) == 1 and stored[0].get("metadataJson") == row.get("metadataJson")
 
 
 def _complete(query: Callable[[], Any], expected: int) -> list[dict]:
