@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import sys
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
@@ -118,6 +119,72 @@ def _scheduled_telegram_owner(config, agent_id):
         return None
 
 
+def _agent_profile_config(config, agent_id, data_dir):
+    """Resolve the one profile that routes to this agent when a job carries the root config.
+
+    The installer passes a single root config for all agents, while each profile
+    keeps its alias in its own config. The root profile's home channel may belong
+    to somebody else, so every profile is resolved and exactly one must match.
+    """
+    home = config.get("hermesHome")
+    if config.get("_hermesProfile") != "default" or not home:
+        return config
+
+    def routed(bound, name):
+        aliases = bound.get("agentAliases", {})
+        if not isinstance(aliases, dict) or aliases.get(name, name) != agent_id:
+            return False
+        store = Path(str(bound.get("dataDir", "plur1bus"))).expanduser()
+        store = store if store.is_absolute() else Path(bound["hermesHome"]) / store
+        return store.resolve() == Path(data_dir).resolve()
+
+    try:
+        aliases = config.get("agentAliases", {})
+        root_owns = isinstance(aliases, dict) and aliases.get("default", "default") == agent_id
+        matches = [config] if root_owns else []
+        root = Path(home) / "profiles"
+        for entry in sorted(root.iterdir()) if root.is_dir() else ():
+            if not entry.is_dir():
+                continue
+            path = resolve_inside(str(root), entry.name, "plugins", "plur1bus", "config.json")
+            own = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+            bound = _bind_profile_home(own, path)
+            if routed(bound, entry.name):
+                matches.append(bound)
+        return matches[0] if len(matches) == 1 else None
+    except Exception as error:
+        # An unreadable profile could be a second match. Never guess around it.
+        logging.getLogger(__name__).warning("No agent profile for maintenance (%s)", type(error).__name__)
+        return None
+
+
+def _owner_binding(domain, row, owner, *, config=None):
+    """Return the card's complete binding if it is stamped for this verified Telegram owner.
+
+    Without ``config`` only the owner's direct chat counts. The scheduled encoding
+    passes the owner's profile config and also accepts that owner's group chats.
+    """
+    acl = row.get("aclBindings")
+    if not isinstance(acl, dict):
+        return None
+    try:
+        binding = binding_from_scope(domain.agent_id, acl)
+    except ValueError:
+        return None
+    own_chat = binding.chat_id == owner or (
+        config is not None and re.fullmatch(r"-[1-9][0-9]{0,19}", binding.chat_id) is not None)
+    profile = domain.config if config is None else config
+    if (binding.scope_type != "agent-private" or binding.platform != "telegram"
+            or binding.user_id != owner or not own_chat
+            or binding.workspace_identity not in ("", "hermes", profile.get("workspaceId"),
+                                                   profile.get("workspaceIdentity"))
+            # Empty bot account is a real legacy partition, never a wildcard.
+            or binding.account == "*" or not domain._critical_acl_matches(
+                row, domain._scope_selector(acl_bindings=binding))):
+        return None
+    return binding
+
+
 def _owner_partitions(domain, table, owner, *, consolidation):
     """Discover complete owner stamps. A shared private scope key is not an actor proof."""
     from .critical import can_use_for_automation
@@ -145,22 +212,13 @@ def _owner_partitions(domain, table, owner, *, consolidation):
     while True:
         rows = table.search().where(clause).select(sorted(fields)).offset(offset).limit(500).to_list()
         for row in rows:
-            acl = row.get("aclBindings")
-            if not isinstance(acl, dict):
-                continue
+            binding = _owner_binding(domain, row, owner)
             try:
-                binding = binding_from_scope(domain.agent_id, acl)
                 key = safe_memory_id(row.get("id"))
             except ValueError:
                 continue
-            if (binding.scope_type != "agent-private" or binding.platform != "telegram"
-                    or binding.user_id != owner or binding.chat_id != owner
-                    or binding.workspace_identity not in ("", "hermes", domain.config.get("workspaceId"),
-                                                           domain.config.get("workspaceIdentity"))
-                    or binding.account == "*" or not domain._critical_acl_matches(
-                        row, domain._scope_selector(acl_bindings=binding))):
+            if binding is None:
                 continue
-            # Empty bot account is a real legacy partition, never a wildcard.
             batch = partitions.setdefault(binding, {"groups": {}, "recent": deque(maxlen=50), "scanned": 0})
             batch["scanned"] += 1
             if consolidation and row.get("content") and can_use_for_automation(row):
@@ -308,6 +366,22 @@ def run_jobs(
                     return _stage_owner_partitions(domain, table, owner_partitions(), result)
                 return result
 
+            def encoding_pass():
+                """Judge each card on its own, against the exact chat it was captured in."""
+                from .encoding_job import run_encoding
+                if not scheduled_private:
+                    return run_encoding(domain, table, **scope_kwargs)
+                profile = _agent_profile_config(config, agent_id, data_dir)
+                owner = (_scheduled_telegram_owner(profile, agent_id)
+                         if profile and domain.agent_id == agent_id else None)
+
+                def own_selector(card):
+                    binding = _owner_binding(domain, card, owner, config=profile) if owner else None
+                    return domain._scope_selector(acl_bindings=binding) if binding else None
+
+                result = run_encoding(domain, table, **scope_kwargs, own_selector=own_selector)
+                return {**result, "ownerVerified": owner is not None}
+
             # A timeout is never an approval. Cleanup runs even when delivery,
             # classification or other optional features are disabled.
             expire = getattr(domain, "auto_accept_stale_criticals", None)
@@ -330,9 +404,8 @@ def run_jobs(
                     results["criticalClassification"] = gate.run(
                         "classify-recent", 3600, lambda: critical_pass(repair, table)
                     )
-                from .encoding_job import run_encoding
                 results["encoding"] = (
-                    gate.run("encoding", 3_600, lambda: run_encoding(domain, table, **scope_kwargs))
+                    gate.run("encoding", 3_600, encoding_pass)
                     if experience.at_least("active")
                     else {"skipped": True, "reason": "experience-level"}
                 )
@@ -473,11 +546,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--agent", required=True)
     parser.add_argument("--mode", choices=("hourly", "daily", "all"), default="all")
     arguments = parser.parse_args(argv)
+    _expose_host_modules()
     config = json.loads(arguments.config.read_text(encoding="utf-8"))
     config = _bind_profile_home(config, arguments.config, arguments.hermes_home)
     result = run_jobs(arguments.data_dir, config, arguments.agent, arguments.mode)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result["status"] in {"completed", "skipped"} else 1
+
+
+def _expose_host_modules() -> None:
+    """Let the host's credential service find its own top-level modules.
+
+    An editable Hermes install can expose the ``agent`` package but not newer
+    sibling modules it imports lazily. Appending keeps every installed package first.
+    """
+    try:
+        import agent
+        root = Path(next(iter(agent.__path__))).resolve().parent
+    except (ImportError, AttributeError, StopIteration):
+        return
+    if (root / "hermes_constants.py").is_file() and str(root) not in sys.path:
+        sys.path.append(str(root))
 
 
 def _bind_profile_home(config: dict[str, Any], config_path: Path, explicit: Path | None = None) -> dict[str, Any]:

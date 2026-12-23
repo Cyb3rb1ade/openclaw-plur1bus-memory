@@ -7,6 +7,14 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+### Behoben (Hermes)
+
+- **Stündliche Verfeinerung** – Der geplante private Lauf bearbeitet wieder Erinnerungen, die über das Gateway in Gruppen und Direktchats entstanden sind. Seit 7.29.0 lehnte er jede davon ab. Jede Karte wird jetzt gegen genau den Chat geprüft, in dem sie entstanden ist, und nur, wenn sie dem nachgewiesenen Telegram-Besitzer des Profils gehört. Karten anderer Agenten, Profile, Workspaces und Personen bleiben ausgeschlossen. Recall und interaktive Wege sind unverändert.
+- **Warteschlange** – Abgelehnte, dauerhaft fehlschlagende oder gleichzeitig geänderte Karten halten die dahinterliegenden nicht mehr auf. Der Lauf merkt sich seine Position und beginnt nach dem Ende wieder von vorn.
+- **Besitznachweis im Zeitplan** – Übergibt ein Job die gemeinsame Hauptkonfiguration, zählt der Home-Kanal des einen Profils, das zu diesem Agenten gehört. Ist die Zuordnung nicht eindeutig, bleibt der Lauf gesperrt.
+- **Gleichzeitige Änderungen** – Die Verfeinerung liest den aktuellen Stand der Karte unmittelbar vor dem Modellaufruf und noch einmal vor dem Speichern. Bisher blieb eine Änderung aus einem anderen Prozess unbemerkt.
+- **Bericht** – `encoding` nennt zusätzlich `scanned`, `notOwned`, `ownerVerified` und `pendingInScope`. Der letzte Wert zählt alle offenen Karten des Agenten, auch die ausgeschlossenen.
+
 ## [7.29.2-hermes.1] — 2026-12-14
 
 - **Medien einrichten** – Desktop und Dashboard zeigen fehlende Voraussetzungen direkt am jeweiligen Schalter. Beim Einschalten können alle noch fehlenden Werte zusammen geprüft und gespeichert werden. Bestehende Einstellungen bleiben erhalten.
