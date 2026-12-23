@@ -52,6 +52,22 @@ def test_a_table_is_merged_without_changing_a_row(tmp_path, name):
     assert f"{name}-" not in json.dumps(result) and str(tmp_path) not in json.dumps(result)
 
 
+def test_a_failed_count_afterwards_does_not_undo_the_success(tmp_path, monkeypatch):
+    runtime, database = store(tmp_path, settings())
+    original, calls = table_maintenance._shape, []
+
+    def shape(table):
+        calls.append(1)
+        if len(calls) > 1:
+            raise OSError("listing failed")
+        return original(table)
+
+    monkeypatch.setattr(table_maintenance, "_shape", shape)
+    result = compact_table(runtime, "memories")
+    assert result["complete"] is True and result["after"] is None
+    assert fragments(database, "memories") == 1
+
+
 @pytest.mark.parametrize("config", [{}, {"maintenance": {}}, {"maintenance": {"compaction": True}},
                                     {"maintenance": {"compaction": {"enabled": "true"}}}])
 def test_disabled_by_default(tmp_path, config):

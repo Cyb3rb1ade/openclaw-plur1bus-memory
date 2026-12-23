@@ -88,7 +88,12 @@ def compact_table(runtime: Any, name: str) -> dict[str, Any]:
             outcome = optimize_runtime_table(
                 runtime, authorized=True, table_name=name, retry_budget_seconds=300,
                 keep_versions_for=timedelta(days=options["keepDays"]))
-            after = _shape(_open_exact_table(runtime, None, name))
+            try:
+                after = _shape(_open_exact_table(runtime, None, name))
+            except Exception as error:
+                # The merge itself is done. A failed count must not repeat it.
+                LOGGER.warning("compacted table could not be measured (%s)", type(error).__name__)
+                after = None
         return {"complete": outcome["ok"], "code": outcome["code"], "before": before, "after": after,
                 "writerWaitMs": outcome.get("writerWaitMs", 0), "ms": round((time.monotonic() - started) * 1000)}
     except Exception as error:
