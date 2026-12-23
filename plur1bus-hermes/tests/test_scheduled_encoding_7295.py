@@ -260,7 +260,9 @@ def test_duplicate_canonical_cards_are_never_sent(tmp_path):
     job = Hourly(tmp_path)
     job.add(gateway(), "Doubled card.")
     own = job.add(gateway(), "Single card.")
-    job.cards += [dict(job.cards[0]) for _ in range(4)]
+    # Every copy lies in front of the valid card, so a short read would lose it.
+    job.cards[1:1] = [dict(job.cards[0]) for _ in range(9)]
+    job.metadata[1:1] = [dict(job.metadata[0]) for _ in range(9)]
     job.run()
     assert job.refined() == {own} and len(job.backend.prompts) == 1
 
@@ -319,6 +321,43 @@ def test_a_card_that_changes_hands_while_waiting_is_never_sent(tmp_path):
     assert (result["refined"], result["conflicts"] + result["notOwned"]) == (1, 1)
 
 
+def test_metadata_that_changes_hands_while_waiting_is_never_sent(tmp_path):
+    job = Hourly(tmp_path)
+    keys = [job.add(gateway(), "First card."), job.add(gateway(), "Second card.")]
+
+    def move(prompt):
+        waiting = keys[1] if "First" in prompt else keys[0]
+        row = next(item for item in job.metadata if item["id"] == waiting)
+        value = {**json.loads(row["metadataJson"]), "aclBindings": gateway(STRANGER).as_dict()}
+        job.db.open_table("metadata").update(where=f"id = '{waiting}'", values={"metadataJson": json.dumps(value)})
+
+    job.backend.hook = move
+    job.run()
+    assert len(job.backend.prompts) == 1 and len(job.refined()) == 1
+
+
+def test_progress_survives_a_storage_error(tmp_path, monkeypatch):
+    job = Hourly(tmp_path)
+    for _ in range(2):
+        job.add(gateway())
+    original = encoding_job.update_cas
+    monkeypatch.setattr(encoding_job, "update_cas", lambda *a: (_ for _ in ()).throw(OSError("disk")))
+    with pytest.raises(OSError):
+        job.run()
+    monkeypatch.setattr(encoding_job, "update_cas", original)
+    first = job.backend.prompts[0]
+    job.run()
+    assert len(job.refined()) == 1 and first not in job.backend.prompts[1:]
+
+
+def test_a_lone_surrogate_from_the_model_is_stored_safely(tmp_path):
+    job = Hourly(tmp_path)
+    own = job.add(gateway())
+    job.backend.complete_json = lambda *a: {"importance": 0.95, "dominant": "neutral", "reason": "bad \ud83c text"}
+    job.run()
+    assert job.refined() == {own}
+
+
 def test_an_owner_change_during_inference_is_not_written(tmp_path):
     job = Hourly(tmp_path)
     job.add(gateway(chat=GROUP))
@@ -358,7 +397,8 @@ def test_lazy_host_modules_next_to_an_editable_agent_package_are_importable(tmp_
     assert sys.path.count(str(tmp_path)) == 1 and sys.path[0] == first and sys.path[-1] == str(tmp_path)
 
 
-def root_install(tmp_path, *, profiles=("alpha",), aliases=None, data_dir=None, root_aliases=None, **extra):
+def root_install(tmp_path, *, profiles=("alpha",), aliases=None, data_dir=None, root_aliases=None,
+                 root_store=None, **extra):
     """Match the cutover: one root config for all jobs, the alias only in the profile's own config."""
     aliases = aliases or {"alpha": "writer"}
     data = tmp_path / "store"
@@ -369,10 +409,11 @@ def root_install(tmp_path, *, profiles=("alpha",), aliases=None, data_dir=None, 
         path.write_text(json.dumps({"dataDir": str(data_dir or data), "agentAliases": own, **extra}))
     data.mkdir()
     return Hourly(data, _hermesProfile="default", hermesHome=str(tmp_path), controls={},
-                  agentAliases=root_aliases or {})
+                  agentAliases=root_aliases or {}, dataDir=str(root_store or data))
 
 
 def home_channel(monkeypatch, owners):
+    monkeypatch.setattr("plur1bus_hermes.credentials.host_scopes_profiles", lambda: True)
     monkeypatch.setattr("plur1bus_hermes.credentials.profile_secret",
                         lambda key, home: owners.get(str(home), "") if key == "TELEGRAM_HOME_CHANNEL" else "")
 
@@ -395,6 +436,37 @@ def test_the_workspace_comes_from_the_same_profile_as_the_owner(tmp_path, monkey
     job.add(gateway(workspace="root-space"))
     job.run()
     assert job.refined() == {own}
+
+
+def test_a_shared_gateway_may_use_a_relative_store_and_ignores_backups(tmp_path, monkeypatch):
+    home_channel(monkeypatch, {str(tmp_path / "profiles/alpha"): OWNER})
+    job = root_install(tmp_path, profiles=("alpha", "alpha.backup"), aliases={"alpha": "writer", "alpha.backup": "writer"},
+                       data_dir="store")
+    own = job.add(gateway(chat=GROUP))
+    job.run()
+    assert job.refined() == {own}
+
+
+def test_the_profile_must_write_to_the_same_namespace(tmp_path, monkeypatch):
+    home_channel(monkeypatch, {str(tmp_path / "profiles/alpha"): OWNER})
+    job = root_install(tmp_path, namespaces={"activeWriteNamespace": "new", "activeRecallNamespaces": ["new"]})
+    job.add(gateway())
+    assert job.run()["ownerVerified"] is False and not job.refined()
+
+
+def test_the_profiles_own_experience_level_is_respected(tmp_path, monkeypatch):
+    home_channel(monkeypatch, {str(tmp_path / "profiles/alpha"): OWNER})
+    job = root_install(tmp_path, experience={"level": "aware"})
+    job.add(gateway())
+    assert job.run() == {"skipped": True, "reason": "experience-level"}
+
+
+def test_a_process_wide_home_channel_proves_no_profile(tmp_path, monkeypatch):
+    home_channel(monkeypatch, {str(tmp_path / "profiles/alpha"): OWNER})
+    monkeypatch.setattr("plur1bus_hermes.credentials.host_scopes_profiles", lambda: False)
+    job = root_install(tmp_path)
+    job.add(gateway())
+    assert job.run()["ownerVerified"] is False and not job.refined()
 
 
 @pytest.mark.parametrize("layout", [

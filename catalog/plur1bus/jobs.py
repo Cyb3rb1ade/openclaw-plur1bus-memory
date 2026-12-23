@@ -126,26 +126,35 @@ def _agent_profile_config(config, agent_id, data_dir):
     keeps its alias in its own config. The root profile's home channel may belong
     to somebody else, so every profile is resolved and exactly one must match.
     """
+    from .generation import effective_generation_config
+    from .namespaces import resolve_namespace_routes
+    from .provider import _PROFILE_NAME
+
     home = config.get("hermesHome")
     if config.get("_hermesProfile") != "default" or not home:
         return config
+
+    def writer(bound):
+        route, _ = resolve_namespace_routes(
+            Path(data_dir), agent_id, effective_generation_config(Path(data_dir), agent_id, bound))
+        return route.path.resolve()
 
     def routed(bound, name):
         aliases = bound.get("agentAliases", {})
         if not isinstance(aliases, dict) or aliases.get(name, name) != agent_id:
             return False
         store = Path(str(bound.get("dataDir", "plur1bus"))).expanduser()
-        store = store if store.is_absolute() else Path(bound["hermesHome"]) / store
-        return store.resolve() == Path(data_dir).resolve()
+        # One gateway for all profiles resolves a relative directory from the root home.
+        stores = [store] if store.is_absolute() else [Path(home) / store, Path(bound["hermesHome"]) / store]
+        return (Path(data_dir).resolve() in [path.resolve() for path in stores]
+                and writer(bound) == writer(config))
 
     try:
-        aliases = config.get("agentAliases", {})
-        root_owns = isinstance(aliases, dict) and aliases.get("default", "default") == agent_id
-        matches = [config] if root_owns else []
+        matches = [config] if routed(config, "default") else []
         root = Path(home) / "profiles"
         for entry in sorted(root.iterdir()) if root.is_dir() else ():
-            if not entry.is_dir():
-                continue
+            if not entry.is_dir() or not _PROFILE_NAME.fullmatch(entry.name):
+                continue  # The provider never serves such a directory, for example a backup.
             path = resolve_inside(str(root), entry.name, "plugins", "plur1bus", "config.json")
             own = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
             bound = _bind_profile_home(own, path)
@@ -372,8 +381,14 @@ def run_jobs(
                 if not scheduled_private:
                     return run_encoding(domain, table, **scope_kwargs)
                 profile = _agent_profile_config(config, agent_id, data_dir)
+                borrowed = profile is not None and profile is not config
+                if borrowed and not ExperienceGate(profile, agent_id).at_least("active"):
+                    return {"skipped": True, "reason": "experience-level"}
+                # Without the host's credential service a process-wide home channel
+                # would answer for every profile. That proves nothing about this one.
                 owner = (_scheduled_telegram_owner(profile, agent_id)
-                         if profile and domain.agent_id == agent_id else None)
+                         if profile and domain.agent_id == agent_id
+                         and (not borrowed or credentials.host_scopes_profiles()) else None)
 
                 def own_selector(card):
                     binding = _owner_binding(domain, card, owner, config=profile) if owner else None
