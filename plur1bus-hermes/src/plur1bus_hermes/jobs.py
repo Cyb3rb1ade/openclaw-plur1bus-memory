@@ -408,8 +408,9 @@ def run_jobs(
 
             # Decay, expiry and ratings treat every card on its own and write nothing for
             # a chat. Jobs that combine cards keep the exact scope, so chats never mix.
+            # Without a proved profile only local cards match, under the same strict checks.
             own_cards = (domain.own_cards_selector(own_binding)
-                         if profile is not None and callable(getattr(domain, "own_cards_selector", None)) else None)
+                         if scheduled_private and callable(getattr(domain, "own_cards_selector", None)) else None)
             own_scope = {} if own_cards is None else {"own_scope": own_cards}
 
             def card_call(method, *args):
@@ -418,7 +419,7 @@ def run_jobs(
             def expire_cards():
                 if own_cards is None:
                     return scoped_call(domain.run_gc, table)
-                if not parity_feature_enabled(profile, "gc"):
+                if profile is not None and not parity_feature_enabled(profile, "gc"):
                     return {"skipped": True, "reason": "disabled-in-profile"}
                 from .own_expiry import expire_own_cards
                 return expire_own_cards(domain, table, own_cards)

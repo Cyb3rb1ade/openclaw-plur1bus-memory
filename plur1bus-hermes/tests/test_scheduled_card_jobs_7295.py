@@ -10,7 +10,8 @@ import pytest
 from plur1bus_hermes import jobs, own_expiry
 from plur1bus_hermes.dynamics import DAY_MS
 from plur1bus_hermes.namespaces import binding_from_scope
-from test_scheduled_encoding_7295 import GROUP, OWNER, STRANGER, Hourly, desktop, gateway, home_channel, root_install
+from test_scheduled_encoding_7295 import (
+    GROUP, OWNER, STRANGER, Hourly, at_home, desktop, gateway, home_channel, root_install)
 
 
 class Jobs(Hourly):
@@ -32,14 +33,17 @@ class Jobs(Hourly):
         if "memories" not in self.db.table_names():
             self.db.create_table("memories", data=self.cards)
             self.db.create_table("metadata", data=self.metadata)
-        (self.domain.state_dir / "job-rate-limits.json").unlink(missing_ok=True)
+        for gate in self.domain.state_dir.rglob("job-rate-limits.json"):
+            gate.unlink()  # Explicit runs keep their own gate below scopes/.
 
         def factory(data, effective, agent_id, scope):
             return SimpleNamespace(_domain=self.domain, _table=lambda **kw: (self.db.open_table("memories"), False),
                                    config=effective, shutdown=lambda **kw: None, agent_id=agent_id,
                                    scope_binding=binding_from_scope(agent_id, scope))
 
-        return jobs.run_jobs(self.root, self.config, "writer", mode, runtime_factory=factory, **kwargs)["results"]
+        results = jobs.run_jobs(self.root, self.config, "writer", mode, runtime_factory=factory, **kwargs)["results"]
+        assert all(item.get("reason") != "rate-limited" for item in results.values() if isinstance(item, dict))
+        return results
 
     def strength(self):
         return {row["id"]: json.loads(row["metadataJson"])["memoryStrength"]
@@ -62,7 +66,7 @@ def cast(job, monkeypatch, **extra):
 
 
 def test_decay_reaches_every_own_chat_and_nobody_elses(tmp_path, monkeypatch):
-    job = Jobs(tmp_path)
+    job = Jobs(tmp_path, **at_home(tmp_path))
     own = cast(job, monkeypatch)
     result = job.daily(mode="hourly")["dynamics"]
     assert {key for key, value in job.strength().items() if value < 1.0} == own
@@ -70,7 +74,7 @@ def test_decay_reaches_every_own_chat_and_nobody_elses(tmp_path, monkeypatch):
 
 
 def test_expired_cards_are_archived_in_every_own_chat_and_nobody_elses(tmp_path, monkeypatch):
-    job = Jobs(tmp_path)
+    job = Jobs(tmp_path, **at_home(tmp_path))
     own = cast(job, monkeypatch, expiresAt=int(time.time() * 1000) - DAY_MS)
     result = job.daily()["gc"]
     assert {key for key, value in job.status().items() if value == "archived"} == own
@@ -128,6 +132,62 @@ def test_a_dispute_marked_in_the_projection_keeps_the_card(tmp_path):
     assert job.status()[key] == "active"
 
 
+@pytest.mark.parametrize("status", ["conflict", "pending_review", "archived"])
+def test_a_status_that_blocks_the_projection_keeps_the_card(tmp_path, status):
+    job = Jobs(tmp_path)
+    key, old = job.add(gateway(), expiresAt=PAST, details={"status": status}), job.add(
+        gateway(), expiresAt=PAST, status="superseded", details={"status": "superseded"})
+    assert job.daily()["gc"]["archived"] == [old]
+    assert job.status()[key] == "active"
+
+
+def test_local_cards_get_the_strict_checks_without_a_proved_profile(tmp_path):
+    job = Jobs(tmp_path, _hermesProfile="beta")
+    local = binding_from_scope("writer")
+    damaged, old, foreign = job.add(local, expiresAt=PAST), job.add(local, expiresAt=PAST), job.add(
+        gateway(), expiresAt=PAST)
+    job.metadata[0]["metadataJson"] = "{broken"
+    assert job.daily()["gc"]["archived"] == [old]
+    assert (job.status()[damaged], job.status()[foreign]) == ("active", "active")
+
+
+def test_expiry_stops_at_its_time_limit_and_continues_behind_the_last_card(tmp_path, monkeypatch):
+    monkeypatch.setattr(own_expiry, "MAX_SECONDS", 0)
+    job = Jobs(tmp_path)
+    keys = [job.add(gateway(), expiresAt=PAST) for _ in range(3)]
+    for count in range(1, 4):
+        assert job.daily()["gc"]["archived"] == [keys[count - 1]]
+
+
+def test_a_busy_writer_ends_expiry_without_losing_the_position(tmp_path, monkeypatch):
+    job = Jobs(tmp_path)
+    keys = [job.add(gateway(), expiresAt=PAST) for _ in range(2)]
+    original, calls = own_expiry.writer_lock, []
+
+    def busy(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            raise own_expiry.WriterLockTimeout("busy")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(own_expiry, "writer_lock", busy)
+    first = job.daily()["gc"]
+    assert (first["archived"], first["complete"]) == ([keys[0]], False)
+    assert job.daily()["gc"]["archived"] == [keys[1]]
+
+
+def test_a_prepared_decay_page_with_a_blocked_card_is_planned_again(tmp_path, monkeypatch):
+    job = Jobs(tmp_path)
+    moved, own = job.add(gateway()), job.add(gateway())
+    monkeypatch.setattr(job.domain, "_dynamics_execute_batch", lambda *a: (False, "batch-write-failed"))
+    assert job.daily(mode="hourly")["dynamics"]["reason"] == "batch-write-failed"
+    monkeypatch.undo()
+    job.db.open_table("memories").update(where=f"id = '{moved}'", values={"ownerUser": STRANGER})
+    assert job.daily(mode="hourly")["dynamics"]["reason"] == "prepared-source-not-eligible"
+    job.daily(mode="hourly")
+    assert job.strength()[own] < 1.0 and job.strength()[moved] == 1.0
+
+
 @pytest.mark.parametrize("change", ["protect", "dispute", "move", "extend"])
 def test_a_card_that_changes_during_the_run_is_checked_again(tmp_path, monkeypatch, change):
     job = Jobs(tmp_path)
@@ -162,10 +222,10 @@ def test_expiry_walks_past_other_cards_broken_ids_and_foreign_changes(tmp_path, 
         job.add(gateway(chat=GROUP))
     expired = {job.add(gateway(), expiresAt=PAST) for _ in range(3)}
     job.cards.append({**job.cards[-1], "id": "broken"})
-    for number in range(3):
+    for number in range(5):
         job.daily()
         # Neither foreign changes nor a manual run in between may move the position.
-        job.db.open_table("memories").update(where=f"id = '{foreign[number]}'", values={"status": "archived"})
+        job.db.open_table("memories").update(where=f"id = '{foreign[number % 3]}'", values={"status": "archived"})
         job.daily(acl_bindings=binding_from_scope("writer").as_dict())
     status = job.status()
     assert {key for key in expired if status[key] == "archived"} == expired and status["broken"] == "active"

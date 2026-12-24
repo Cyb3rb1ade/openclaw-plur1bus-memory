@@ -11,7 +11,7 @@ from .critical import can_use_for_automation
 from .domain import _own_chat, _row_matches_scope
 from .valid_time import normalize_timestamp
 from .validation import safe_memory_id
-from .writer_lock import writer_lock
+from .writer_lock import WriterLockTimeout, writer_lock
 
 LOGGER = logging.getLogger(__name__)
 PAGE = 2_000
@@ -43,6 +43,8 @@ def _is_expired(row: Mapping[str, Any], details: Mapping[str, Any] | None, selec
         return False
     if not _row_matches_scope(row, chat) or not _row_matches_scope(details, chat):
         return False
+    if any(item.get("status") not in (None, "", "active", "superseded") for item in (row, details)):
+        return False
     if any(item.get("memoryClass") == "core" or item.get("neverForget") in (True, 1) for item in (row, details)):
         return False
     # The canonical row carries the owner's decision on the type. Every other mark counts from both.
@@ -51,6 +53,23 @@ def _is_expired(row: Mapping[str, Any], details: Mapping[str, Any] | None, selec
         return False
     expiry = max(normalize_timestamp(row.get("expiresAt")), normalize_timestamp(details.get("expiresAt")))
     return bool(expiry) and expiry <= now
+
+
+def _archive_if_still_expired(domain: Any, table: Any, metadata_table: Any, selector: Any, memory_id: str,
+                              now: int, timeout: float) -> bool:
+    """Read the card again under the writer lock. Another process may have protected,
+    moved or duplicated it since the page was read."""
+    with writer_lock(domain.data_dir, timeout=timeout):
+        table.checkout_latest()
+        metadata_table.checkout_latest()
+        current = table.search().where(selector.where(f" AND id = '{memory_id}'")).limit(2).to_list()
+        if len(current) != 1:
+            return False
+        details = _projections(domain, metadata_table, selector, [memory_id]).get(memory_id)
+        if not _is_expired(current[0], details, selector, domain._conflicted_ids(selector), now):
+            return False
+        domain._archive_expired_card(table, _own_chat(current[0], selector), current[0])
+        return True
 
 
 def expire_own_cards(domain: Any, table: Any, selector: Any, *, now_ms: int | None = None) -> dict[str, Any]:
@@ -70,10 +89,10 @@ def expire_own_cards(domain: Any, table: Any, selector: Any, *, now_ms: int | No
     position = position if isinstance(position, str) else ""
     columns = [name for name in table.schema.names if name != "vector"]
     archived: list[str] = []
-    scanned = malformed = 0
-    finished = False
+    scanned = malformed = attempts = 0
+    finished = stopped = False
     deadline = time.monotonic() + MAX_SECONDS
-    while not finished:
+    while not finished and not stopped:
         rows = table.search().where(selector.where(
             f" AND {_COLLECTABLE} AND id > '{domain._dynamics_sql(position)}'")).select(columns).order_by(
             [ColumnOrdering(column_name="id", ascending=True)]).limit(PAGE).to_list()
@@ -88,26 +107,26 @@ def expire_own_cards(domain: Any, table: Any, selector: Any, *, now_ms: int | No
         disputed = domain._conflicted_ids(selector)
         details = _projections(domain, metadata_table, selector, list(cards))
         for memory_id, row in cards.items():
-            if not _is_expired(row, details.get(memory_id), selector, disputed, now):
-                continue
-            with writer_lock(domain.data_dir):
-                # Another process may have protected, moved or duplicated the card since.
-                table.checkout_latest()
-                metadata_table.checkout_latest()
-                current = table.search().where(selector.where(f" AND id = '{memory_id}'")).limit(2).to_list()
-                if len(current) != 1 or current[0].get("status") not in ("active", "superseded"):
-                    continue
-                stored = _projections(domain, metadata_table, selector, [memory_id]).get(memory_id)
-                if not _is_expired(current[0], stored, selector, domain._conflicted_ids(selector), now):
-                    continue
-                domain._archive_expired_card(table, _own_chat(current[0], selector), current[0])
-                archived.append(memory_id)
-        position = "" if finished else str(rows[-1]["id"])
+            if _is_expired(row, details.get(memory_id), selector, disputed, now):
+                # Always try one card, so a slow store cannot stall the walk for good.
+                if attempts and time.monotonic() >= deadline:
+                    stopped = True
+                    break
+                attempts += 1
+                try:
+                    if _archive_if_still_expired(domain, table, metadata_table, selector, memory_id, now,
+                                                 max(1, deadline - time.monotonic())):
+                        archived.append(memory_id)
+                except WriterLockTimeout:
+                    stopped = True
+                    break
+            position = str(row["id"])
+        if not stopped:
+            position = "" if finished else str(rows[-1]["id"])
+            stopped = time.monotonic() >= deadline
         domain._write_json(path, {"schemaVersion": 1, "agentId": selector.agent_id,
                                   "scopeKey": selector.scope_key, "afterId": position})
-        if time.monotonic() >= deadline:
-            break
     if malformed:
         LOGGER.warning("expiry skipped %d cards without a valid ID", malformed)
     return {"scanned": scanned, "archived": archived, "count": len(archived), "hardDeleted": 0,
-            "malformed": malformed, "complete": finished}
+            "malformed": malformed, "complete": finished and position == ""}

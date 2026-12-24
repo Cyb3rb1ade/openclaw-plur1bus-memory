@@ -3562,6 +3562,10 @@ class Plur1busDomain:
             if self._protected_dynamics_ids(selector, ids, {
                     item["id"]: self._metadata_json({"metadataJson": item.get("baselineMetadata")})
                     for item in operation_rows}).intersection(ids):
+                # The readback above proved that nothing was written. Kept, the batch would
+                # fail on the same card forever. The next run plans this page again.
+                if not prepared_path.is_symlink():
+                    prepared_path.unlink()
                 return result(mode="batch", complete=False, failed=1, nextCursor=cursor_id,
                               reason="prepared-source-not-eligible")
             version = int(table.version)
