@@ -79,14 +79,16 @@ def _owner_state_dir(
     )
 
 
+def _routes_to(config, agent_id):
+    """Whether the config's own profile writes to this agent."""
+    profile, aliases = config.get("_hermesProfile") or agent_id, config.get("agentAliases", {})
+    return isinstance(aliases, dict) and aliases.get(profile, profile) == agent_id
+
+
 def _scheduled_telegram_owner(config, agent_id):
     """Authorize the profile's own private Telegram partition, never a destination from a row."""
-    profile = config.get("_hermesProfile") or agent_id
-    aliases = config.get("agentAliases", {})
     controls, security = config.get("controls", {}), config.get("security", {})
-    if not all(isinstance(item, dict) for item in (aliases, controls, security)):
-        return None
-    if aliases.get(profile, profile) != agent_id:
+    if not isinstance(controls, dict) or not isinstance(security, dict) or not _routes_to(config, agent_id):
         return None
 
     def allowed(key, *sources):
@@ -167,11 +169,21 @@ def _agent_profile_config(config, agent_id, data_dir):
         return None
 
 
-def _owner_binding(domain, row, owner, *, config=None):
-    """Return the card's complete binding if it is stamped for this verified Telegram owner.
+def _local_account():
+    """The label Hermes stamps on desktop turns after the kernel confirmed the peer's account.
 
-    Without ``config`` only the owner's direct chat counts. The scheduled encoding
-    passes the owner's profile config and also accepts that owner's group chats.
+    A scheduled job runs under the same account, so an equal label is the same person's
+    login. Hosts without system account numbers have no such proof.
+    """
+    return f"uid:{os.getuid()}" if hasattr(os, "getuid") else None
+
+
+def _owner_binding(domain, row, owner, *, config=None):
+    """Return the card's complete binding if it is stamped for the profile's verified owner.
+
+    Without ``config`` only the Telegram owner's direct chat counts. The scheduled
+    encoding passes the owner's profile config. It also accepts that owner's group
+    chats, and desktop chats of the system account that runs the job.
     """
     acl = row.get("aclBindings")
     if not isinstance(acl, dict):
@@ -180,11 +192,14 @@ def _owner_binding(domain, row, owner, *, config=None):
         binding = binding_from_scope(domain.agent_id, acl)
     except ValueError:
         return None
-    own_chat = binding.chat_id == owner or (
-        config is not None and re.fullmatch(r"-[1-9][0-9]{0,19}", binding.chat_id) is not None)
+    if binding.platform == "telegram":
+        own = bool(owner) and binding.user_id == owner and (binding.chat_id == owner or (
+            config is not None and re.fullmatch(r"-[1-9][0-9]{0,19}", binding.chat_id) is not None))
+    else:
+        own = (config is not None and binding.platform == "desktop" and bool(binding.chat_id)
+               and binding.user_id == _local_account())
     profile = domain.config if config is None else config
-    if (binding.scope_type != "agent-private" or binding.platform != "telegram"
-            or binding.user_id != owner or not own_chat
+    if (binding.scope_type != "agent-private" or not own
             or binding.workspace_identity not in ("", "hermes", profile.get("workspaceId"),
                                                    profile.get("workspaceIdentity"))
             # Empty bot account is a real legacy partition, never a wildcard.
@@ -390,8 +405,12 @@ def run_jobs(
                          if profile and getattr(domain, "agent_id", None) == agent_id
                          and (not borrowed or credentials.host_scopes_profiles()) else None)
 
+                # The desktop proof needs no Telegram owner, but the same routing.
+                routed = (profile is not None and getattr(domain, "agent_id", None) == agent_id
+                          and _routes_to(profile, agent_id))
+
                 def own_selector(card):
-                    binding = _owner_binding(domain, card, owner, config=profile) if owner else None
+                    binding = _owner_binding(domain, card, owner, config=profile) if routed else None
                     return domain._scope_selector(acl_bindings=binding) if binding else None
 
                 result = run_encoding(domain, table, **scope_kwargs, own_selector=own_selector)

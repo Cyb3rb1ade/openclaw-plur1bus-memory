@@ -139,6 +139,45 @@ def test_another_profile_or_an_unproved_owner_unlocks_nothing(tmp_path, settings
     assert result["ownerVerified"] is False and result["notOwned"] == 2
 
 
+def desktop(uid, *, workspace="hermes", chat="window-1", platform="desktop"):
+    return gateway(f"uid:{uid}", chat, workspace=workspace, platform=platform)
+
+
+@pytest.mark.parametrize("settings", [{}, {"controls": {}}])
+def test_desktop_cards_of_the_same_system_account_are_refined(tmp_path, monkeypatch, settings):
+    """The host stamps ``uid:N`` only after the kernel confirmed the peer runs as its own account."""
+    monkeypatch.setattr(jobs.os, "getuid", lambda: 501, raising=False)
+    job = Hourly(tmp_path, **settings)
+    own = {job.add(desktop(501)), job.add(desktop(501, chat="window-2"))}
+    job.add(desktop(502), "Secret of another system account.")
+    job.add(desktop(501, workspace="other"), "Secret of another workspace.")
+    job.add(binding_from_scope("writer", {"platform": "desktop", "userId": "uid:501", "workspaceIdentity": "hermes"}),
+            "Secret without a chat.")
+    job.add(gateway("501", "window-1", platform="desktop"), "Secret with an unproved label.")
+    job.add(desktop(501, platform="telegram"), "Secret on another platform.")
+    job.add(gateway(STRANGER, GROUP), "Secret of another person.")
+    result = job.run()
+    assert job.refined() == own and "Secret" not in "".join(job.backend.prompts)
+    assert result["ownerVerified"] is (not settings)
+
+
+@pytest.mark.parametrize("settings", [{"_hermesProfile": "beta"}, {"agentAliases": {"alpha": "another"}}])
+def test_desktop_cards_of_another_profile_stay_closed(tmp_path, monkeypatch, settings):
+    monkeypatch.setattr(jobs.os, "getuid", lambda: 501, raising=False)
+    job = Hourly(tmp_path, **settings)
+    job.add(desktop(501))
+    job.run()
+    assert not job.refined()
+
+
+def test_desktop_cards_stay_closed_without_system_accounts(tmp_path, monkeypatch):
+    monkeypatch.delattr(jobs.os, "getuid", raising=False)
+    job = Hourly(tmp_path)
+    job.add(desktop(501))
+    job.run()
+    assert not job.refined()
+
+
 def test_rejected_rows_cannot_block_a_valid_card_behind_them(tmp_path):
     job = Hourly(tmp_path)
     for number in range(1, 151):
