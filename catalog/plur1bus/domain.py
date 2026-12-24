@@ -159,11 +159,19 @@ def _row_scope_key(row: Mapping[str, Any]) -> str:
     return ""
 
 
+def _own_chat(row: Mapping[str, Any], selector: _ScopeSelector) -> _ScopeSelector | None:
+    """The exact selector of the one chat a row belongs to, for a run across several own chats."""
+    if consistent_owner(row, selector._owner_claims):
+        return replace(selector, own=None)
+    binding = selector.own(row) if selector.own is not None else None
+    return replace(selector, binding=binding, own=None) if binding is not None else None
+
+
 def _row_matches_scope(row: Mapping[str, Any], selector: _ScopeSelector) -> bool:
     if not consistent_owner(row, selector._owner_claims):
         # The rule stays exact. An own row is only measured against its own chat.
-        binding = selector.own(row) if selector.own is not None else None
-        return binding is not None and _row_matches_scope(row, replace(selector, binding=binding, own=None))
+        chat = _own_chat(row, selector)
+        return chat is not None and _row_matches_scope(row, chat)
     row_scope_key = _row_scope_key(row)
     if not row_scope_key:
         return selector.include_legacy_private
@@ -594,8 +602,6 @@ class Plur1busDomain:
         for row in self._metadata_rows():
             metadata = self._metadata_json(row)
             candidate = metadata if _row_scope_key(metadata) else row
-            if selector.own is not None:
-                candidate = {"agentId": row.get("agentId"), **candidate}  # Projections omit it.
             if consistent_owner(row, selector.acl_bindings) and _row_matches_scope(candidate, selector):
                 selected.append(row)
         return selected
@@ -3025,6 +3031,52 @@ class Plur1busDomain:
         self._write_json(accumulator_path, {})
         return report
 
+    def _archive_expired_card(self, table: Any, selector: _ScopeSelector, row: Mapping[str, Any]) -> None:
+        """Archive, audit, update and verify one expired card."""
+        from .tombstone import archive_card_atomically, archive_path_for
+
+        memory_id = safe_memory_id(str(row.get("id") or ""))
+        archive_path = archive_path_for(
+            self.data_dir,
+            self.agent_id,
+            selector.scope_key,
+            memory_id,
+        )
+        archive_card_atomically(archive_path, row)
+        audit_base = {
+            "operation": "gc-archive-expired",
+            "id": memory_id,
+            "agentId": self.agent_id,
+            "scopeKey": selector.scope_key,
+            "aclBindings": selector.acl_bindings,
+            "archivePath": str(archive_path),
+            "previousStatus": str(row.get("status") or ""),
+            "newStatus": "archived",
+            "contentFingerprint": hashlib.sha256(
+                _normalized_text(str(row.get("content") or "")).encode("utf-8")
+            ).hexdigest(),
+        }
+        self.audit_mutation({**audit_base, "result": "attempted"})
+        update_result = table.update(
+            where=(
+                f"id = '{memory_id}' AND {selector.where()} "
+                "AND (status = 'active' OR status = 'superseded')"
+            ),
+            values={"status": "archived"},
+        )
+        rows_updated = getattr(update_result, "rows_updated", None)
+        if rows_updated is not None and int(rows_updated) != 1:
+            raise RuntimeError("GC lifecycle mutation did not update exactly one card")
+        verified = self._filter_rows(
+            table.search().where(
+                f"id = '{memory_id}' AND {selector.where()}"
+            ).limit(2).to_list(),
+            selector,
+        )
+        if len(verified) != 1 or str(verified[0].get("status") or "") != "archived":
+            raise RuntimeError("GC lifecycle mutation could not be verified")
+        self.audit_mutation({**audit_base, "result": "committed"})
+
     def run_gc(
         self,
         table: Any,
@@ -3058,16 +3110,13 @@ class Plur1busDomain:
             job="gc",
             where_suffix=" AND (status = 'active' OR status = 'superseded')",
             page_size=page_size,
+            mutates_predicate=True,
         )
         archived = []
         planned = 0
-        from .tombstone import archive_card_atomically, archive_path_for
-
         disputed = self._conflicted_ids(selector)
         for row in rows:
             memory_id = safe_memory_id(str(row.get("id") or ""))
-            if selector.own is not None and memory_id not in metadata_by_id:
-                continue  # Its core and neverForget markers are unknown.
             details = metadata_by_id.get(memory_id, {})
             # Superseded rows remain collectable. An outstanding owner decision,
             # a disputed fact or an explicit core marker still protects them.
@@ -3080,52 +3129,8 @@ class Plur1busDomain:
             if not expires_at or expires_at > now:
                 continue
             planned += 1
-            chat = selector.own(row) if selector.own is not None else None
-            archive_path = archive_path_for(
-                self.data_dir,
-                self.agent_id,
-                selector.scope_key,
-                memory_id,
-            )
-            archive_card_atomically(archive_path, row)
-            audit_base = {
-                "operation": "gc-archive-expired",
-                "id": memory_id,
-                "agentId": self.agent_id,
-                "scopeKey": selector.scope_key,
-                "aclBindings": chat.as_dict() if chat is not None else selector.acl_bindings,
-                "archivePath": str(archive_path),
-                "previousStatus": str(row.get("status") or ""),
-                "newStatus": "archived",
-                "contentFingerprint": hashlib.sha256(
-                    _normalized_text(str(row.get("content") or "")).encode("utf-8")
-                ).hexdigest(),
-            }
-            self.audit_mutation({**audit_base, "result": "attempted"})
-            update_result = table.update(
-                where=(
-                    f"id = '{memory_id}' AND {selector.where()} "
-                    "AND (status = 'active' OR status = 'superseded')"
-                ),
-                values={"status": "archived"},
-            )
-            rows_updated = getattr(update_result, "rows_updated", None)
-            if rows_updated is not None and int(rows_updated) != 1:
-                raise RuntimeError("GC lifecycle mutation did not update exactly one card")
-            verified = self._filter_rows(
-                table.search().where(
-                    f"id = '{memory_id}' AND {selector.where()}"
-                ).limit(2).to_list(),
-                selector,
-            )
-            if len(verified) != 1 or str(verified[0].get("status") or "") != "archived":
-                raise RuntimeError("GC lifecycle mutation could not be verified")
-            self.audit_mutation({**audit_base, "result": "committed"})
+            self._archive_expired_card(table, selector, row)
             archived.append(memory_id)
-        if page["cursorState"]["nextOffset"]:
-            # Archived cards left the predicate, so the following ones moved up.
-            page["cursorState"]["nextOffset"] = max(0, page["cursorState"]["nextOffset"] - len(archived))
-            page["nextCursor"] = "continue"
         result = {
             "scanned": len(rows),
             "archived": archived,
@@ -3305,8 +3310,12 @@ class Plur1busDomain:
             return None
         return memory_id, metadata
 
-    def _protected_dynamics_ids(self, selector, ids):
-        """Check canonical decisions before applying a decay page or retrying one."""
+    def _protected_dynamics_ids(self, selector, ids, metadata=None, chats=None):
+        """Check canonical decisions before applying a decay page or retrying one.
+
+        A run across several own chats also compares each card's ``metadata`` with the
+        chat of its canonical row and reports that chat in ``chats``.
+        """
         protected = self._conflicted_ids(selector)
         if not ids:
             return protected
@@ -3335,6 +3344,12 @@ class Plur1busDomain:
                 if (key in seen or not _row_matches_scope(row, selector) or row.get("status") != "active"
                         or not can_use_for_automation(row) or not is_entry_live(row, now)):
                     protected.add(key)
+                elif selector.own is not None:
+                    chat, details = _own_chat(row, selector), (metadata or {}).get(key)
+                    if not details or not _row_matches_scope(details, chat):
+                        protected.add(key)
+                    elif chats is not None:
+                        chats[key] = chat
                 seen.add(key)
             protected.update(set(batch) - seen)
         return protected
@@ -3455,8 +3470,11 @@ class Plur1busDomain:
             return result(complete=False, failed=1, reason="metadata-schema-incomplete")
 
         state_root = self._scope_state_dir(selector) / "job-cursors"
-        cursor_path = state_root / "dynamics-decay.json"
-        prepared_path = state_root / "dynamics-decay-prepared.json"
+        # An explicit private run holds another maintenance lock and skips the other
+        # chats, so it must not move the position of the run across all own chats.
+        suffix = "-own" if selector.own is not None else ""
+        cursor_path = state_root / f"dynamics-decay{suffix}.json"
+        prepared_path = state_root / f"dynamics-decay{suffix}-prepared.json"
         try:
             cursor_state = self._dynamics_read_private(cursor_path, max_bytes=64 * 1024)
             cursor_id = (
@@ -3541,7 +3559,9 @@ class Plur1busDomain:
             if time.monotonic() >= deadline:
                 return result(mode="batch", complete=False, truncated=True, deadlineHit=True,
                               nextCursor=cursor_id, reason="deadline-before-batch")
-            if self._protected_dynamics_ids(selector, ids).intersection(ids):
+            if self._protected_dynamics_ids(selector, ids, {
+                    item["id"]: self._metadata_json({"metadataJson": item.get("baselineMetadata")})
+                    for item in operation_rows}).intersection(ids):
                 return result(mode="batch", complete=False, failed=1, nextCursor=cursor_id,
                               reason="prepared-source-not-eligible")
             version = int(table.version)
@@ -3595,6 +3615,7 @@ class Plur1busDomain:
         page = sparse[:max_rows]
         page_ids: list[str] = []
         sparse_by_id: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+        chats: dict[str, _ScopeSelector] = {}
         skipped = 0
         duplicate = False
         malformed_id = False
@@ -3620,7 +3641,8 @@ class Plur1busDomain:
                 continue
             sparse_by_id[memory_id] = (row, metadata)
         try:
-            for key in self._protected_dynamics_ids(selector, list(sparse_by_id)):
+            for key in self._protected_dynamics_ids(selector, list(sparse_by_id), {
+                    key: metadata for key, (_, metadata) in sparse_by_id.items()}, chats):
                 if sparse_by_id.pop(key, None) is not None:
                     skipped += 1
         except Exception:
@@ -3658,9 +3680,10 @@ class Plur1busDomain:
                 return result(complete=False, failed=1, skipped=skipped, nextCursor=cursor_id,
                               reason="dynamics-row-changed")
             memory_id, metadata = verified
-            transformed = transform_metadata(
-                metadata, feedback_by_id.get(memory_id, ()), now_ms=now
-            )
+            ratings = feedback_by_id.get(memory_id, ())
+            if selector.own is not None:  # A rating counts for the chat it was given in.
+                ratings = [item for item in ratings if _row_matches_scope(item[1], chats[memory_id])]
+            transformed = transform_metadata(metadata, ratings, now_ms=now)
             skipped += int(transformed["skippedFeedback"])
             if not transformed["changed"]:
                 continue
@@ -4324,7 +4347,8 @@ class Plur1busDomain:
         """Count ratings. The report holds numbers only, so several own chats may share it."""
         if scope is None:
             return self._proactive.meta_reflect()
-        return self._proactive.meta_reflect(lambda row: can_use_for_automation(row) and _row_matches_scope(row, scope))
+        return self._proactive.meta_reflect(lambda row: row.get("agentId") == self.agent_id
+                                            and can_use_for_automation(row) and _row_matches_scope(row, scope))
 
     def run_meta_reflection(self, *, own_scope: _ScopeSelector | None = None) -> dict[str, Any]:
         """Compute feedback-derived precision, recall, F1, and coverage state."""

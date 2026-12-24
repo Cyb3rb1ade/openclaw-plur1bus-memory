@@ -415,6 +415,14 @@ def run_jobs(
             def card_call(method, *args):
                 return scoped_call(method, *args) if own_cards is None else method(*args, acl_bindings=own_cards)
 
+            def expire_cards():
+                if own_cards is None:
+                    return scoped_call(domain.run_gc, table)
+                if not parity_feature_enabled(profile, "gc"):
+                    return {"skipped": True, "reason": "disabled-in-profile"}
+                from .own_expiry import expire_own_cards
+                return expire_own_cards(domain, table, own_cards)
+
             def owner_partitions():
                 """Prepare direct chat cards for delivery, only under the owner's own config.
 
@@ -560,8 +568,7 @@ def run_jobs(
                 )
                 if parity_feature_enabled(config, "gc"):
                     results["gc"] = gate.run(
-                        "gc", 86_400, lambda: (card_call if profile and parity_feature_enabled(profile, "gc")
-                                               else scoped_call)(domain.run_gc, table)
+                        "gc", 86_400, expire_cards
                     )
                 results["dreaming"] = (
                     gate.run("rem-dream", 604_800, lambda: scoped_call(domain.run_dreaming, table))

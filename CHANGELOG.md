@@ -18,7 +18,8 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 - **Besitznachweis im Zeitplan** – Übergibt ein Job die gemeinsame Hauptkonfiguration, zählt der Home-Kanal des einen Profils, das zu diesem Agenten gehört. Ist die Zuordnung nicht eindeutig, bleibt der Lauf gesperrt.
 - **Gleichzeitige Änderungen** – Die Verfeinerung liest den aktuellen Stand der Karte unmittelbar vor dem Modellaufruf und noch einmal vor dem Speichern. Bisher blieb eine Änderung aus einem anderen Prozess unbemerkt.
 - **Weitere geplante Jobs** – Verfall, Aufräumen abgelaufener Karten und die Auswertung von Rückmeldungen erreichen wieder die eigenen Karten aus allen eigenen Chats. Sie hatten denselben Fehler. Jobs, die mehrere Karten verbinden (Träume, Wissensvorschläge, Episoden, Anstöße), bleiben auf ihren genauen Bereich beschränkt, damit sich Chats nicht vermischen. Kritische Karten und Zusammenführungen aus dem Direktchat bearbeitet der Zeitplan weiterhin nur, wenn der Job die Konfiguration des Besitzerprofils bekommt.
-- **Aufräumen** – Karten ohne Ablaufdatum verdecken abgelaufene Karten hinter der ersten Seite nicht mehr. Der geplante Lauf archiviert nichts, wenn die Schutzangaben einer Karte fehlen.
+- **Aufräumen im Zeitplan** – Der geplante Lauf geht die ganze Tabelle durch, sodass andere Karten eine abgelaufene nicht mehr verdecken. Jede Karte wird unter der Schreibsperre erneut geprüft, bevor sie ins Archiv wandert. Sind ihre Schutzangaben unlesbar, doppelt oder widersprüchlich, bleibt sie erhalten.
+- **Beschädigte Metadaten** – Eine unlesbare Zeile bricht die Obsidian-Ansicht und damit den Tageslauf nicht mehr ab.
 - **Bericht** – `encoding` nennt zusätzlich `scanned`, `notOwned`, `ownerVerified` und `pendingInScope`. Der letzte Wert zählt alle offenen Karten des Agenten, auch die ausgeschlossenen.
 
 ## [7.29.2-hermes.1] — 2026-12-14
