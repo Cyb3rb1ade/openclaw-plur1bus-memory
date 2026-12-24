@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import cached_property
 from pathlib import Path
@@ -49,7 +49,7 @@ from .semantic_lens import AgentLens
 from .writer_lock import serialized_memory_write, writer_lock
 from .neo_retention import JOURNALS, NeoRetention
 from .epistemic import is_recallable_epistemic
-from .evidence_scope import consistent_owner
+from .evidence_scope import Disputes, consistent_owner
 from .generation import _reject_symlink_components, effective_generation_config
 from .graph_edges import EdgeJournalIndex, edge_key, entity_strength, graph_topics
 from .knowledge import (
@@ -117,6 +117,8 @@ class _ScopeSelector:
     scope_key: str
     scope_type: str
     binding: ScopeBinding | None = None
+    # Scheduled jobs only: maps a row to the owner's chat it is stamped for, or to None.
+    own: Callable[[Mapping[str, Any]], ScopeBinding | None] | None = None
 
     @property
     def acl_bindings(self) -> dict[str, str]:
@@ -159,7 +161,9 @@ def _row_scope_key(row: Mapping[str, Any]) -> str:
 
 def _row_matches_scope(row: Mapping[str, Any], selector: _ScopeSelector) -> bool:
     if not consistent_owner(row, selector._owner_claims):
-        return False
+        # The rule stays exact. An own row is only measured against its own chat.
+        binding = selector.own(row) if selector.own is not None else None
+        return binding is not None and _row_matches_scope(row, replace(selector, binding=binding, own=None))
     row_scope_key = _row_scope_key(row)
     if not row_scope_key:
         return selector.include_legacy_private
@@ -208,6 +212,7 @@ class Plur1busDomain:
         self._graph_index = EdgeJournalIndex(data_dir)
         self._agent_lens = AgentLens(self)
         self._conflict_snapshot = None
+        self._disputes = Disputes(self)
         self.workspace_dir = data_dir / "profiles" / self.agent_id / "workspace"
         self.state_dir = data_dir / "state" / self.agent_id
         self._speakers = SpeakerMappingStore(self.neo_dir / "speaker-mappings.json")
@@ -277,6 +282,10 @@ class Plur1busDomain:
         record: Mapping[str, Any] | None = None,
     ) -> _ScopeSelector:
         """Resolve one explicit canonical consumer scope without defaults."""
+        if isinstance(acl_bindings, _ScopeSelector):
+            if acl_bindings.agent_id != self.agent_id:
+                raise ValueError("selector agent does not match domain agent")
+            return acl_bindings
         if record is not None and acl_bindings is None and scope_key is None:
             record_scope_key = _row_scope_key(record)
             if record_scope_key:
@@ -372,6 +381,14 @@ class Plur1busDomain:
 
         binding = binding_from_scope(self.agent_id)
         return _ScopeSelector(self.agent_id, binding.scope_key, binding.scope_type, binding)
+
+    def own_cards_selector(self, own: Callable[[Mapping[str, Any]], ScopeBinding | None]) -> _ScopeSelector:
+        """Select the private scope plus every card that ``own`` proves to be the owner's.
+
+        Only for scheduled jobs that treat each card on its own. A job that combines
+        cards or writes text for a chat needs the exact selector of that one chat.
+        """
+        return replace(self._scope_selector(), own=own)
 
     def _scope_for_rows(
         self,
@@ -490,7 +507,9 @@ class Plur1busDomain:
 
     def _conflicted_ids(self, selector: _ScopeSelector) -> set[str]:
         """Keep unresolved pairs inspectable but out of automatic maintenance."""
-        return set(self._conflict_state(selector)[1])
+        blocked = set(self._conflict_state(selector)[1])
+        # A run across several chats must also respect a dispute recorded in any of them.
+        return blocked | self._disputes.ids() if selector.own is not None else blocked
 
     def _automation_rows(self, rows, selector):
         disputed = self._conflicted_ids(selector)
@@ -575,6 +594,8 @@ class Plur1busDomain:
         for row in self._metadata_rows():
             metadata = self._metadata_json(row)
             candidate = metadata if _row_scope_key(metadata) else row
+            if selector.own is not None:
+                candidate = {"agentId": row.get("agentId"), **candidate}  # Projections omit it.
             if consistent_owner(row, selector.acl_bindings) and _row_matches_scope(candidate, selector):
                 selected.append(row)
         return selected
@@ -2852,8 +2873,13 @@ class Plur1busDomain:
         scope_key: str | None = None,
         aclBindings: Any = None,
         scopeKey: str | None = None,
+        decay_scope: _ScopeSelector | None = None,
     ) -> dict[str, Any]:
-        """Generate a non-destructive duplicate and dynamics maintenance report."""
+        """Generate a non-destructive duplicate and dynamics maintenance report.
+
+        ``decay_scope`` widens only the decay page, which shares its cursor with the
+        separate decay job. Duplicates are never compared across chats.
+        """
         acl_bindings = aclBindings if aclBindings is not None else acl_bindings
         scope_key = scopeKey if scopeKey is not None else scope_key
         selector = self._scope_selector(acl_bindings=acl_bindings, scope_key=scope_key)
@@ -2971,7 +2997,7 @@ class Plur1busDomain:
                 "recommendations": conflict_recommendations,
             },
         )
-        dynamics = self.run_dynamics(acl_bindings=selector.acl_bindings)
+        dynamics = self.run_dynamics(acl_bindings=decay_scope or selector.acl_bindings)
         neo_prune = self._neo_retention.consolidate(self.neo_dir, neo_dir)
         report = {
             "agentId": self.agent_id,
@@ -3032,7 +3058,6 @@ class Plur1busDomain:
             job="gc",
             where_suffix=" AND (status = 'active' OR status = 'superseded')",
             page_size=page_size,
-            mutates_predicate=True,
         )
         archived = []
         planned = 0
@@ -3041,6 +3066,8 @@ class Plur1busDomain:
         disputed = self._conflicted_ids(selector)
         for row in rows:
             memory_id = safe_memory_id(str(row.get("id") or ""))
+            if selector.own is not None and memory_id not in metadata_by_id:
+                continue  # Its core and neverForget markers are unknown.
             details = metadata_by_id.get(memory_id, {})
             # Superseded rows remain collectable. An outstanding owner decision,
             # a disputed fact or an explicit core marker still protects them.
@@ -3053,6 +3080,7 @@ class Plur1busDomain:
             if not expires_at or expires_at > now:
                 continue
             planned += 1
+            chat = selector.own(row) if selector.own is not None else None
             archive_path = archive_path_for(
                 self.data_dir,
                 self.agent_id,
@@ -3065,7 +3093,7 @@ class Plur1busDomain:
                 "id": memory_id,
                 "agentId": self.agent_id,
                 "scopeKey": selector.scope_key,
-                "aclBindings": selector.acl_bindings,
+                "aclBindings": chat.as_dict() if chat is not None else selector.acl_bindings,
                 "archivePath": str(archive_path),
                 "previousStatus": str(row.get("status") or ""),
                 "newStatus": "archived",
@@ -3094,6 +3122,10 @@ class Plur1busDomain:
                 raise RuntimeError("GC lifecycle mutation could not be verified")
             self.audit_mutation({**audit_base, "result": "committed"})
             archived.append(memory_id)
+        if page["cursorState"]["nextOffset"]:
+            # Archived cards left the predicate, so the following ones moved up.
+            page["cursorState"]["nextOffset"] = max(0, page["cursorState"]["nextOffset"] - len(archived))
+            page["nextCursor"] = "continue"
         result = {
             "scanned": len(rows),
             "archived": archived,
@@ -4288,11 +4320,17 @@ class Plur1busDomain:
         """Run the governed 30-180 minute afterthought workflow."""
         return self._proactive.afterthought()
 
-    def run_meta_reflection(self) -> dict[str, Any]:
-        """Compute feedback-derived precision, recall, F1, and coverage state."""
-        return self._proactive.meta_reflect()
+    def _feedback_metrics(self, scope: _ScopeSelector | None) -> dict[str, Any]:
+        """Count ratings. The report holds numbers only, so several own chats may share it."""
+        if scope is None:
+            return self._proactive.meta_reflect()
+        return self._proactive.meta_reflect(lambda row: can_use_for_automation(row) and _row_matches_scope(row, scope))
 
-    def run_llm_meta_reflection(self) -> dict[str, Any]:
+    def run_meta_reflection(self, *, own_scope: _ScopeSelector | None = None) -> dict[str, Any]:
+        """Compute feedback-derived precision, recall, F1, and coverage state."""
+        return self._feedback_metrics(own_scope)
+
+    def run_llm_meta_reflection(self, *, own_scope: _ScopeSelector | None = None) -> dict[str, Any]:
         """Create a non-operative, bounded reflection over local feedback metrics."""
         config = self.config.get("metaCognition")
         if not isinstance(config, Mapping) or config.get("enabled") is not True:
@@ -4300,7 +4338,7 @@ class Plur1busDomain:
         backend = self._llm_backend
         if backend is None or not backend.available():
             return {"executed": False, "reason": "llm-unavailable"}
-        metrics = self._proactive.meta_reflect()
+        metrics = self._feedback_metrics(own_scope)
         try:
             result = backend.complete_json(
                 "meta-reflection",
