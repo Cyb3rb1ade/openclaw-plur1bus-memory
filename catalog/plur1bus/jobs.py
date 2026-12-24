@@ -185,7 +185,7 @@ def _agent_profile_config(config, agent_id, data_dir):
 def _shares_store(config, agent_id, data_dir):
     """Whether another profile writes to the same store. Cards do not name their profile."""
     if not config.get("hermesHome"):
-        return False
+        return True  # Without a home nobody can look for the other profiles.
     try:
         name = config.get("_hermesProfile") or "default"
         return bool(_agent_profiles(config, agent_id, data_dir).keys() - {name})

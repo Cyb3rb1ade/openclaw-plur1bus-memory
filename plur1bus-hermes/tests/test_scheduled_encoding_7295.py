@@ -139,6 +139,11 @@ def test_another_profile_or_an_unproved_owner_unlocks_nothing(tmp_path, settings
     assert result["ownerVerified"] is False and result["notOwned"] == 2
 
 
+def at_home(root, **settings):
+    """A job that can look at every profile of its Hermes home."""
+    return {"hermesHome": str(root / "home/profiles/alpha"), "dataDir": str(root), **settings}
+
+
 def desktop(uid, *, workspace="hermes", chat="window-1", platform="desktop"):
     return gateway(f"uid:{uid}", chat, workspace=workspace, platform=platform)
 
@@ -147,7 +152,7 @@ def desktop(uid, *, workspace="hermes", chat="window-1", platform="desktop"):
 def test_desktop_cards_of_the_same_system_account_are_refined(tmp_path, monkeypatch, settings):
     """The host stamps ``uid:N`` only after the kernel confirmed the peer runs as its own account."""
     monkeypatch.setattr(jobs, "_local_account", lambda: "uid:501")
-    job = Hourly(tmp_path, **settings)
+    job = Hourly(tmp_path, **at_home(tmp_path, **settings))
     own = {job.add(desktop(501)), job.add(desktop(501, chat="window-2"))}
     job.add(desktop(502), "Secret of another system account.")
     job.add(desktop(501, workspace="other"), "Secret of another workspace.")
@@ -161,10 +166,18 @@ def test_desktop_cards_of_the_same_system_account_are_refined(tmp_path, monkeypa
     assert result["ownerVerified"] is (not settings)
 
 
+def test_desktop_cards_stay_closed_when_no_home_can_be_searched(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobs, "_local_account", lambda: "uid:501")
+    job = Hourly(tmp_path)
+    job.add(desktop(501))
+    job.run()
+    assert not job.refined()
+
+
 @pytest.mark.parametrize("settings", [{"_hermesProfile": "beta"}, {"agentAliases": {"alpha": "another"}}])
 def test_desktop_cards_of_another_profile_stay_closed(tmp_path, monkeypatch, settings):
     monkeypatch.setattr(jobs, "_local_account", lambda: "uid:501")
-    job = Hourly(tmp_path, **settings)
+    job = Hourly(tmp_path, **at_home(tmp_path, **settings))
     job.add(desktop(501))
     job.run()
     assert not job.refined()
@@ -174,7 +187,7 @@ def test_desktop_cards_stay_closed_without_system_accounts(tmp_path, monkeypatch
     monkeypatch.setattr(jobs, "os", SimpleNamespace(**{key: getattr(jobs.os, key) for key in dir(jobs.os)
                                                       if key != "getuid"}))
     assert jobs._local_account() is None
-    job = Hourly(tmp_path)
+    job = Hourly(tmp_path, **at_home(tmp_path))
     job.add(desktop(501))
     job.run()
     assert not job.refined()
