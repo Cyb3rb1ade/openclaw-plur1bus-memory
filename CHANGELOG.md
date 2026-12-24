@@ -7,6 +7,10 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+### Neu (Hermes)
+
+- **Tabellen zusammenführen (Option, aus)** – Mit `maintenance.compaction.enabled: true` führt der geplante Tageslauf die Tabellen `memories` und `metadata` des Agenten zusammen und entfernt Versionen, die älter als `keepDays` sind (Vorgabe 7, erlaubt 1 bis 3.650 Tage). Er beginnt erst ab `minFragments` (100) oder `minVersions` (500) und wartet je Tabelle mindestens 20 Stunden bis zum nächsten Mal. Eine ungültige Angabe stoppt den Schritt, statt auf die Vorgabe zurückzufallen. Karteninhalte ändern sich nicht. Während des Zusammenführens warten alle Schreibvorgänge desselben Datenverzeichnisses.
+
 ## [7.29.2-hermes.1] — 2026-12-14
 
 - **Medien einrichten** – Desktop und Dashboard zeigen fehlende Voraussetzungen direkt am jeweiligen Schalter. Beim Einschalten können alle noch fehlenden Werte zusammen geprüft und gespeichert werden. Bestehende Einstellungen bleiben erhalten.

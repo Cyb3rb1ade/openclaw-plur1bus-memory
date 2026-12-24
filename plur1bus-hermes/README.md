@@ -257,6 +257,9 @@ and PLUR1BUS dependencies are installed into the same environment.
 - `plur1bus-hermes` – lightweight CLI wrapper for status/help.
 - `plur1bus-hermes-migrate` – migration command scaffold.
 - `plur1bus-hermes-jobs` – scope-bound scheduled maintenance runner.
+  Set `maintenance.compaction.enabled` to `true` to let the daily run compact the
+  agent's LanceDB tables and prune versions older than `keepDays` (default 7, 1 to
+  3650). Every writer of the data directory waits while a table is being merged.
 - `plur1bus-hermes-repair-tombstones` – fail-closed recovery for a process
   interruption between soft-delete and the committed tombstone append. It is a
   read-only dry run by default; pass `--apply` only after reviewing the report:
