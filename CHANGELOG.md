@@ -7,6 +7,10 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+### Neu (Hermes)
+
+- **Tabellen zusammenführen (Option, aus)** – Mit `maintenance.compaction.enabled: true` führt der geplante Tageslauf die Tabellen `memories` und `metadata` des Agenten zusammen und entfernt Versionen, die älter als `keepDays` sind (Vorgabe 7, erlaubt 1 bis 3.650 Tage). Er beginnt erst ab `minFragments` (100) oder `minVersions` (500) und wartet je Tabelle mindestens 20 Stunden bis zum nächsten Mal. Eine ungültige Angabe stoppt den Schritt, statt auf die Vorgabe zurückzufallen. Karteninhalte ändern sich nicht. Während des Zusammenführens warten alle Schreibvorgänge desselben Datenverzeichnisses.
+
 ### Behoben (Hermes)
 
 - **Stündliche Verfeinerung** – Der geplante private Lauf bearbeitet wieder Erinnerungen, die über das Gateway in Gruppen und Direktchats entstanden sind. Seit 7.29.0 lehnte er jede davon ab. Jede Karte wird jetzt gegen genau den Chat geprüft, in dem sie entstanden ist, und nur, wenn sie dem nachgewiesenen Telegram-Besitzer des Profils gehört. Karten anderer Agenten, Profile, Workspaces und Personen bleiben ausgeschlossen. Recall und interaktive Wege sind unverändert.

@@ -528,6 +528,18 @@ def run_jobs(
                         if scope_type == "agent-private"
                         else {"skipped": True, "reason": "agent-private-only"}
                     )
+            if mode in {"daily", "all"} and scheduled_private:
+                from .table_maintenance import TABLES, compact_table
+                maintenance = config.get("maintenance")
+                options = maintenance.get("compaction") if isinstance(maintenance, dict) else None
+                if isinstance(options, dict) and options.get("enabled") is True:
+                    # Last, so the other jobs' new fragments are merged as well. Each
+                    # table has its own gate: a failing one never repeats the other.
+                    results["tableCompaction"] = {
+                        name: gate.run(f"table-compaction-{name}", 72_000, lambda name=name: compact_table(runtime, name))
+                        for name in TABLES}
+                    if any(item.get("complete") is False for item in results["tableCompaction"].values()):
+                        results["tableCompaction"]["complete"] = False
             incomplete = any(
                 isinstance(result, dict) and result.get("complete") is False
                 for result in results.values()

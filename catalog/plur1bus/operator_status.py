@@ -12,6 +12,7 @@ import threading
 import time
 import math
 from collections.abc import Callable, Mapping
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,7 @@ from .jev_chunk_decider import credential_status as jev_credential_status
 
 _PUBLIC_VALUE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 _OPTIMIZE_LOCK = threading.Lock()
+_TABLES = ("memories", "metadata")
 
 
 def _public_value(value: Any) -> str | None:
@@ -162,8 +164,15 @@ def _connect(path: Path, connect: Callable[[str], Any] | None) -> Any:
     return connect(str(path))
 
 
-def _open_exact_table(runtime: Any, connect: Callable[[str], Any] | None) -> Any:
-    return _connect(_exact_route(runtime), connect).open_table("memories")
+def _open_exact_table(runtime: Any, connect: Callable[[str], Any] | None, name: str = "memories") -> Any:
+    if name not in _TABLES:
+        raise ValueError("unknown runtime table")
+    route = _exact_route(runtime)
+    path = route / f"{name}.lance"
+    if path.is_symlink() or path.resolve() != path:
+        # A linked table may belong to a store that this writer lock does not cover.
+        raise ValueError("unsafe runtime table path")
+    return _connect(route, connect).open_table(name)
 
 
 def read_operator_status(
@@ -294,6 +303,8 @@ def optimize_runtime_table(
     max_attempts: int = 12,
     retry_delay_seconds: float = 3,
     retry_budget_seconds: float = 600,
+    table_name: str = "memories",
+    keep_versions_for: timedelta | None = None,
 ) -> dict[str, Any]:
     """Compact exactly runtime's existing table after caller-side authorization.
 
@@ -330,11 +341,11 @@ def optimize_runtime_table(
                     writer_wait_seconds += time.monotonic() - waiting_since
                     if time.monotonic() >= deadline:
                         return {"ok": False, "code": "optimize_retry_budget_exhausted"}
-                    table = _open_exact_table(runtime, connect)
+                    table = _open_exact_table(runtime, connect, table_name)
                     optimize = getattr(table, "optimize", None)
                     if not callable(optimize):
                         return {"ok": False, "code": "optimize_unavailable"}
-                    stats = optimize()
+                    stats = optimize() if keep_versions_for is None else optimize(cleanup_older_than=keep_versions_for)
                 return {"ok": True, "code": "optimized", "stats": _safe_stats(stats), "attempts": attempt,
                         "writerWaitMs": round(writer_wait_seconds * 1000)}
             except WriterLockTimeout:
