@@ -11,6 +11,14 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 - **Tabellen zusammenführen (Option, aus)** – Mit `maintenance.compaction.enabled: true` führt der geplante Tageslauf die Tabellen `memories` und `metadata` des Agenten zusammen und entfernt Versionen, die älter als `keepDays` sind (Vorgabe 7, erlaubt 1 bis 3.650 Tage). Er beginnt erst ab `minFragments` (100) oder `minVersions` (500) und wartet je Tabelle mindestens 20 Stunden bis zum nächsten Mal. Eine ungültige Angabe stoppt den Schritt, statt auf die Vorgabe zurückzufallen. Karteninhalte ändern sich nicht. Während des Zusammenführens warten alle Schreibvorgänge desselben Datenverzeichnisses.
 
+### Behoben (Hermes)
+
+- **Stündliche Verfeinerung** – Der geplante private Lauf bearbeitet wieder Erinnerungen, die über das Gateway in Gruppen und Direktchats entstanden sind. Seit 7.29.0 lehnte er jede davon ab. Jede Karte wird jetzt gegen genau den Chat geprüft, in dem sie entstanden ist, und nur, wenn sie dem nachgewiesenen Besitzer des Profils gehört. Nachgewiesen sind der Telegram-Besitzer und am Desktop das Systemkonto, unter dem auch der Job läuft. Teilen sich zwei Profile denselben Speicher, bleiben Desktop-Karten ausgeschlossen. Karten anderer Agenten, Profile, Workspaces und Personen bleiben ausgeschlossen. Recall und interaktive Wege sind unverändert.
+- **Warteschlange** – Abgelehnte, dauerhaft fehlschlagende oder gleichzeitig geänderte Karten halten die dahinterliegenden nicht mehr auf. Der Lauf merkt sich seine Position und beginnt nach dem Ende wieder von vorn.
+- **Besitznachweis im Zeitplan** – Übergibt ein Job die gemeinsame Hauptkonfiguration, zählt der Home-Kanal des einen Profils, das zu diesem Agenten gehört. Ist die Zuordnung nicht eindeutig, bleibt der Lauf gesperrt.
+- **Gleichzeitige Änderungen** – Die Verfeinerung liest den aktuellen Stand der Karte unmittelbar vor dem Modellaufruf und noch einmal vor dem Speichern. Bisher blieb eine Änderung aus einem anderen Prozess unbemerkt.
+- **Bericht** – `encoding` nennt zusätzlich `scanned`, `notOwned`, `ownerVerified` und `pendingInScope`. Der letzte Wert zählt alle offenen Karten des Agenten, auch die ausgeschlossenen.
+
 ## [7.29.2-hermes.1] — 2026-12-14
 
 - **Medien einrichten** – Desktop und Dashboard zeigen fehlende Voraussetzungen direkt am jeweiligen Schalter. Beim Einschalten können alle noch fehlenden Werte zusammen geprüft und gespeichert werden. Bestehende Einstellungen bleiben erhalten.
