@@ -146,7 +146,7 @@ def desktop(uid, *, workspace="hermes", chat="window-1", platform="desktop"):
 @pytest.mark.parametrize("settings", [{}, {"controls": {}}])
 def test_desktop_cards_of_the_same_system_account_are_refined(tmp_path, monkeypatch, settings):
     """The host stamps ``uid:N`` only after the kernel confirmed the peer runs as its own account."""
-    monkeypatch.setattr(jobs.os, "getuid", lambda: 501, raising=False)
+    monkeypatch.setattr(jobs, "_local_account", lambda: "uid:501")
     job = Hourly(tmp_path, **settings)
     own = {job.add(desktop(501)), job.add(desktop(501, chat="window-2"))}
     job.add(desktop(502), "Secret of another system account.")
@@ -163,7 +163,7 @@ def test_desktop_cards_of_the_same_system_account_are_refined(tmp_path, monkeypa
 
 @pytest.mark.parametrize("settings", [{"_hermesProfile": "beta"}, {"agentAliases": {"alpha": "another"}}])
 def test_desktop_cards_of_another_profile_stay_closed(tmp_path, monkeypatch, settings):
-    monkeypatch.setattr(jobs.os, "getuid", lambda: 501, raising=False)
+    monkeypatch.setattr(jobs, "_local_account", lambda: "uid:501")
     job = Hourly(tmp_path, **settings)
     job.add(desktop(501))
     job.run()
@@ -171,7 +171,9 @@ def test_desktop_cards_of_another_profile_stay_closed(tmp_path, monkeypatch, set
 
 
 def test_desktop_cards_stay_closed_without_system_accounts(tmp_path, monkeypatch):
-    monkeypatch.delattr(jobs.os, "getuid", raising=False)
+    monkeypatch.setattr(jobs, "os", SimpleNamespace(**{key: getattr(jobs.os, key) for key in dir(jobs.os)
+                                                      if key != "getuid"}))
+    assert jobs._local_account() is None
     job = Hourly(tmp_path)
     job.add(desktop(501))
     job.run()
@@ -529,6 +531,21 @@ def test_a_process_wide_home_channel_proves_no_profile(tmp_path, monkeypatch):
     job = root_install(tmp_path)
     job.add(gateway())
     assert job.run()["ownerVerified"] is False and not job.refined()
+
+
+@pytest.mark.parametrize("second,own", [({}, True), ({"beta": "writer"}, False)])
+def test_a_store_shared_by_two_profiles_closes_the_desktop_proof(tmp_path, monkeypatch, second, own):
+    """Both profiles run under one account, so the account cannot tell whose card it is."""
+    monkeypatch.setattr(jobs, "_local_account", lambda: "uid:501")
+    aliases = {"alpha": "writer", **second}
+    root = root_install(tmp_path, profiles=("alpha", "beta"), aliases=aliases)
+    home = tmp_path / "profiles/alpha"
+    job = root
+    job.config = {**root.config, "_hermesProfile": "alpha", "hermesHome": str(home), "agentAliases": {"alpha": "writer"},
+                  "controls": {"allowedUserIds": [OWNER]}}
+    laptop, chat = job.add(desktop(501)), job.add(gateway())
+    job.run()
+    assert job.refined() == ({laptop, chat} if own else {chat})
 
 
 @pytest.mark.parametrize("layout", [

@@ -121,20 +121,18 @@ def _scheduled_telegram_owner(config, agent_id):
         return None
 
 
-def _agent_profile_config(config, agent_id, data_dir):
-    """Resolve the one profile that routes to this agent when a job carries the root config.
+def _agent_profiles(config, agent_id, data_dir):
+    """Every profile of this Hermes home that writes to this agent's store, by name.
 
-    The installer passes a single root config for all agents, while each profile
-    keeps its alias in its own config. The root profile's home channel may belong
-    to somebody else, so every profile is resolved and exactly one must match.
+    Raises when a profile cannot be read: it could be another writer of the store.
     """
     from .generation import effective_generation_config
     from .namespaces import resolve_namespace_routes
     from .provider import _PROFILE_NAME
 
-    home = config.get("hermesHome")
-    if config.get("_hermesProfile") != "default" or not home:
-        return config
+    own_home = Path(config["hermesHome"])
+    home = own_home.parent.parent if own_home.parent.name == "profiles" else own_home
+    own_name = config.get("_hermesProfile") or "default"
 
     def writer(bound):
         route, _ = resolve_namespace_routes(
@@ -147,26 +145,53 @@ def _agent_profile_config(config, agent_id, data_dir):
             return False
         store = Path(str(bound.get("dataDir", "plur1bus"))).expanduser()
         # One gateway for all profiles resolves a relative directory from the root home.
-        stores = [store] if store.is_absolute() else [Path(home) / store, Path(bound["hermesHome"]) / store]
+        stores = [store] if store.is_absolute() else [home / store, Path(bound["hermesHome"]) / store]
         return (Path(data_dir).resolve() in [path.resolve() for path in stores]
                 and writer(bound) == writer(config))
 
+    def load(path):
+        own = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        return _bind_profile_home(own, path)
+
+    candidates = {"default": config if own_name == "default" else load(
+        resolve_inside(str(home), "plugins", "plur1bus", "config.json"))}
+    root = home / "profiles"
+    for entry in sorted(root.iterdir()) if root.is_dir() else ():
+        # The provider never serves any other directory, for example a backup.
+        if entry.is_dir() and _PROFILE_NAME.fullmatch(entry.name):
+            candidates[entry.name] = config if entry.name == own_name else load(
+                resolve_inside(str(root), entry.name, "plugins", "plur1bus", "config.json"))
+    return {name: bound for name, bound in candidates.items() if routed(bound, name)}
+
+
+def _agent_profile_config(config, agent_id, data_dir):
+    """Resolve the one profile that routes to this agent when a job carries the root config.
+
+    The installer passes a single root config for all agents, while each profile
+    keeps its alias in its own config. The root profile's home channel may belong
+    to somebody else, so every profile is resolved and exactly one must match.
+    """
+    if config.get("_hermesProfile") != "default" or not config.get("hermesHome"):
+        return config
     try:
-        matches = [config] if routed(config, "default") else []
-        root = Path(home) / "profiles"
-        for entry in sorted(root.iterdir()) if root.is_dir() else ():
-            if not entry.is_dir() or not _PROFILE_NAME.fullmatch(entry.name):
-                continue  # The provider never serves such a directory, for example a backup.
-            path = resolve_inside(str(root), entry.name, "plugins", "plur1bus", "config.json")
-            own = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-            bound = _bind_profile_home(own, path)
-            if routed(bound, entry.name):
-                matches.append(bound)
+        matches = list(_agent_profiles(config, agent_id, data_dir).values())
         return matches[0] if len(matches) == 1 else None
     except Exception as error:
         # An unreadable profile could be a second match. Never guess around it.
         logging.getLogger(__name__).warning("No agent profile for maintenance (%s)", type(error).__name__)
         return None
+
+
+def _shares_store(config, agent_id, data_dir):
+    """Whether another profile writes to the same store. Cards do not name their profile."""
+    if not config.get("hermesHome"):
+        return False
+    try:
+        name = config.get("_hermesProfile") or "default"
+        return bool(_agent_profiles(config, agent_id, data_dir).keys() - {name})
+    except Exception as error:
+        logging.getLogger(__name__).warning("Cannot rule out a shared store (%s)", type(error).__name__)
+        return True
 
 
 def _local_account():
@@ -178,12 +203,12 @@ def _local_account():
     return f"uid:{os.getuid()}" if hasattr(os, "getuid") else None
 
 
-def _owner_binding(domain, row, owner, *, config=None):
+def _owner_binding(domain, row, owner, *, config=None, account=None):
     """Return the card's complete binding if it is stamped for the profile's verified owner.
 
     Without ``config`` only the Telegram owner's direct chat counts. The scheduled
     encoding passes the owner's profile config. It also accepts that owner's group
-    chats, and desktop chats of the system account that runs the job.
+    chats, and desktop chats of ``account``, the system account that runs the job.
     """
     acl = row.get("aclBindings")
     if not isinstance(acl, dict):
@@ -197,7 +222,7 @@ def _owner_binding(domain, row, owner, *, config=None):
             config is not None and re.fullmatch(r"-[1-9][0-9]{0,19}", binding.chat_id) is not None))
     else:
         own = (config is not None and binding.platform == "desktop" and bool(binding.chat_id)
-               and binding.user_id == _local_account())
+               and account is not None and binding.user_id == account)
     profile = domain.config if config is None else config
     if (binding.scope_type != "agent-private" or not own
             or binding.workspace_identity not in ("", "hermes", profile.get("workspaceId"),
@@ -405,12 +430,15 @@ def run_jobs(
                          if profile and getattr(domain, "agent_id", None) == agent_id
                          and (not borrowed or credentials.host_scopes_profiles()) else None)
 
-                # The desktop proof needs no Telegram owner, but the same routing.
+                # The desktop proof needs no Telegram owner, but the same routing. Two profiles
+                # of one account can share a store, and then the account names no profile.
                 routed = (profile is not None and getattr(domain, "agent_id", None) == agent_id
                           and _routes_to(profile, agent_id))
+                account = _local_account() if routed and not _shares_store(profile, agent_id, data_dir) else None
 
                 def own_selector(card):
-                    binding = _owner_binding(domain, card, owner, config=profile) if routed else None
+                    binding = _owner_binding(domain, card, owner, config=profile,
+                                             account=account) if routed else None
                     return domain._scope_selector(acl_bindings=binding) if binding else None
 
                 result = run_encoding(domain, table, **scope_kwargs, own_selector=own_selector)
