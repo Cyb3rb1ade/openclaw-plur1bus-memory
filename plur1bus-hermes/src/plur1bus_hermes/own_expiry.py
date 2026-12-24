@@ -43,7 +43,10 @@ def _is_expired(row: Mapping[str, Any], details: Mapping[str, Any] | None, selec
         return False
     if not _row_matches_scope(row, chat) or not _row_matches_scope(details, chat):
         return False
-    if any(item.get("status") not in (None, "", "active", "superseded") for item in (row, details)):
+    if row.get("status") not in ("active", "superseded"):
+        return False
+    if any(item.get(name) not in (None, "", "active", "superseded")
+           for item in (row, details) for name in ("status", "plur1bus_status")):
         return False
     if any(item.get("memoryClass") == "core" or item.get("neverForget") in (True, 1) for item in (row, details)):
         return False
@@ -90,7 +93,7 @@ def expire_own_cards(domain: Any, table: Any, selector: Any, *, now_ms: int | No
     columns = [name for name in table.schema.names if name != "vector"]
     archived: list[str] = []
     scanned = malformed = attempts = 0
-    finished = stopped = False
+    finished = stopped = interrupted = False
     deadline = time.monotonic() + MAX_SECONDS
     while not finished and not stopped:
         rows = table.search().where(selector.where(
@@ -110,7 +113,7 @@ def expire_own_cards(domain: Any, table: Any, selector: Any, *, now_ms: int | No
             if _is_expired(row, details.get(memory_id), selector, disputed, now):
                 # Always try one card, so a slow store cannot stall the walk for good.
                 if attempts and time.monotonic() >= deadline:
-                    stopped = True
+                    stopped = interrupted = True
                     break
                 attempts += 1
                 try:
@@ -118,10 +121,10 @@ def expire_own_cards(domain: Any, table: Any, selector: Any, *, now_ms: int | No
                                                  max(1, deadline - time.monotonic())):
                         archived.append(memory_id)
                 except WriterLockTimeout:
-                    stopped = True
+                    stopped = interrupted = True
                     break
             position = str(row["id"])
-        if not stopped:
+        if not interrupted:
             position = "" if finished else str(rows[-1]["id"])
             stopped = time.monotonic() >= deadline
         domain._write_json(path, {"schemaVersion": 1, "agentId": selector.agent_id,
@@ -129,4 +132,4 @@ def expire_own_cards(domain: Any, table: Any, selector: Any, *, now_ms: int | No
     if malformed:
         LOGGER.warning("expiry skipped %d cards without a valid ID", malformed)
     return {"scanned": scanned, "archived": archived, "count": len(archived), "hardDeleted": 0,
-            "malformed": malformed, "complete": finished and position == ""}
+            "malformed": malformed, "complete": finished and not interrupted}

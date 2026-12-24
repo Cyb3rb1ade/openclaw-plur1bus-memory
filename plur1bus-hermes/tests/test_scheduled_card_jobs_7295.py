@@ -132,10 +132,11 @@ def test_a_dispute_marked_in_the_projection_keeps_the_card(tmp_path):
     assert job.status()[key] == "active"
 
 
+@pytest.mark.parametrize("name", ["status", "plur1bus_status"])
 @pytest.mark.parametrize("status", ["conflict", "pending_review", "archived"])
-def test_a_status_that_blocks_the_projection_keeps_the_card(tmp_path, status):
+def test_a_status_that_blocks_the_projection_keeps_the_card(tmp_path, name, status):
     job = Jobs(tmp_path)
-    key, old = job.add(gateway(), expiresAt=PAST, details={"status": status}), job.add(
+    key, old = job.add(gateway(), expiresAt=PAST, details={name: status}), job.add(
         gateway(), expiresAt=PAST, status="superseded", details={"status": "superseded"})
     assert job.daily()["gc"]["archived"] == [old]
     assert job.status()[key] == "active"
@@ -157,6 +158,16 @@ def test_expiry_stops_at_its_time_limit_and_continues_behind_the_last_card(tmp_p
     keys = [job.add(gateway(), expiresAt=PAST) for _ in range(3)]
     for count in range(1, 4):
         assert job.daily()["gc"]["archived"] == [keys[count - 1]]
+
+
+def test_a_writer_that_is_busy_from_the_start_leaves_the_run_incomplete(tmp_path, monkeypatch):
+    job = Jobs(tmp_path)
+    key = job.add(gateway(), expiresAt=PAST)
+    monkeypatch.setattr(own_expiry, "writer_lock", lambda *a, **kw: (_ for _ in ()).throw(
+        own_expiry.WriterLockTimeout("busy")))
+    assert job.daily()["gc"]["complete"] is False
+    monkeypatch.undo()
+    assert job.daily()["gc"]["archived"] == [key]
 
 
 def test_a_busy_writer_ends_expiry_without_losing_the_position(tmp_path, monkeypatch):
@@ -188,7 +199,7 @@ def test_a_prepared_decay_page_with_a_blocked_card_is_planned_again(tmp_path, mo
     assert job.strength()[own] < 1.0 and job.strength()[moved] == 1.0
 
 
-@pytest.mark.parametrize("change", ["protect", "dispute", "move", "extend"])
+@pytest.mark.parametrize("change", ["protect", "dispute", "move", "extend", "clear"])
 def test_a_card_that_changes_during_the_run_is_checked_again(tmp_path, monkeypatch, change):
     job = Jobs(tmp_path)
     first, second = job.add(gateway(), expiresAt=PAST), job.add(gateway(chat=GROUP), expiresAt=PAST)
@@ -205,12 +216,14 @@ def test_a_card_that_changes_during_the_run_is_checked_again(tmp_path, monkeypat
                 "agentId": "writer", "scopeKey": stamp.key, "aclBindings": stamp.as_dict(),
                 "newMemoryId": second, "existingMemoryId": first, "status": "requires_review"})
         else:
-            values = {"ownerUser": STRANGER} if change == "move" else {"expiresAt": int(time.time() * 1000) + DAY_MS}
+            values = {"move": {"ownerUser": STRANGER}, "clear": {"status": ""},
+                      "extend": {"expiresAt": int(time.time() * 1000) + DAY_MS}}[change]
             job.db.open_table("memories").update(where=f"id = '{second}'", values=values)
 
     monkeypatch.setattr(job.domain, "_archive_expired_card", archive)
     assert job.daily()["gc"]["archived"] == [first]
-    assert job.status()[second] == "active"
+    assert job.status()[second] == ("" if change == "clear" else "active")
+    assert not list((tmp_path / "archives").rglob(f"{second}*"))
 
 
 def test_expiry_walks_past_other_cards_broken_ids_and_foreign_changes(tmp_path, monkeypatch):
