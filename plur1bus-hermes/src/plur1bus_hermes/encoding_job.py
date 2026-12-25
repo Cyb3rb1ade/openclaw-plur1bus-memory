@@ -9,7 +9,6 @@ from typing import Any
 
 from .encoding import encoding_prompt, normalize_importance_status, refine_patch
 from .dynamics import reinforce_metadata
-from .generation import _reject_symlink_components
 from .llm_backend import EmptyLlmResponse, InvalidLlmResponse
 from .validation import safe_memory_id
 from .writer_lock import writer_lock
@@ -90,32 +89,6 @@ def _active_cards(memories: Any, selector: Any, memory_ids: list[str]) -> dict[s
     return found
 
 
-class _Disputes:
-    """IDs disputed in any chat of this agent, for a run that spans several chats."""
-
-    def __init__(self, domain: Any) -> None:
-        self._domain, self._revision, self._ids = domain, (), set()
-
-    def ids(self) -> set[str]:
-        """Read the journal again only after another writer changed it."""
-        path = self._domain.neo_dir / "contradiction-disclosure.jsonl"
-        _reject_symlink_components(self._domain.data_dir, path, message="unsafe conflict journal")
-        try:
-            stat = path.stat()
-            revision = stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
-        except FileNotFoundError:
-            revision = None
-        if revision != self._revision:
-            latest: dict[tuple[str, str], Any] = {}
-            for item in self._domain._read_jsonl(path):
-                pair = str(item.get("newMemoryId") or ""), str(item.get("existingMemoryId") or "")
-                latest[pair] = item.get("status")
-            self._ids = {memory_id for pair, status in latest.items() if status == "requires_review"
-                         for memory_id in pair if memory_id}
-            self._revision = revision
-        return self._ids
-
-
 def run_encoding(domain: Any, memories: Any, *, acl_bindings: Any = None, scope_key: str | None = None,
                  own_selector: Callable[[dict], Any] | None = None) -> dict:
     """Refine a durable owner-bound queue without holding a writer lock during inference.
@@ -155,7 +128,6 @@ def run_encoding(domain: Any, memories: Any, *, acl_bindings: Any = None, scope_
     tried = {key for key in scan.get("tried") or () if isinstance(key, str)} if isinstance(
         scan.get("tried"), list) else set()
     now = int(time.time())
-    disputes = _Disputes(domain) if own_selector is not None else None
 
     def defer(memory_id: str) -> None:
         retry_at.pop(memory_id, None)
@@ -168,7 +140,7 @@ def run_encoding(domain: Any, memories: Any, *, acl_bindings: Any = None, scope_
 
         Cards are grouped by chat, so each conflict journal is filtered once per page.
         """
-        disputed = disputes.ids() if disputes is not None else set()
+        disputed = domain._disputes.ids() if own_selector is not None else set()
         reasons: list[str | None] = ["conflicts"] * len(entries)
         chats: dict[Any, list[int]] = {}
         for index, (cards, metadata) in enumerate(entries):

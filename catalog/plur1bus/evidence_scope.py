@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from .generation import _reject_symlink_components
 from .namespaces import legacy_agent_private_scope_key
 
 _LEGACY_PRIVATE = legacy_agent_private_scope_key()
@@ -69,3 +70,29 @@ def consistent_owner(row: Mapping, expected: Mapping) -> bool:
         if identity and not stamp.get(identity):
             return False
     return True
+
+
+class Disputes:
+    """IDs disputed in any chat of this agent, for a run that spans several chats."""
+
+    def __init__(self, domain) -> None:
+        self._domain, self._revision, self._ids = domain, (), set()
+
+    def ids(self) -> set[str]:
+        """Read the journal again only after another writer changed it."""
+        path = self._domain.neo_dir / "contradiction-disclosure.jsonl"
+        _reject_symlink_components(self._domain.data_dir, path, message="unsafe conflict journal")
+        try:
+            stat = path.stat()
+            revision = stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
+        except FileNotFoundError:
+            revision = None
+        if revision != self._revision:
+            latest: dict[tuple[str, str], object] = {}
+            for item in self._domain._read_jsonl(path):
+                pair = str(item.get("newMemoryId") or ""), str(item.get("existingMemoryId") or "")
+                latest[pair] = item.get("status")
+            self._ids = {memory_id for pair, status in latest.items() if status == "requires_review"
+                         for memory_id in pair if memory_id}
+            self._revision = revision
+        return self._ids

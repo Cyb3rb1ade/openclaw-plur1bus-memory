@@ -79,7 +79,8 @@ def generate_obsidian_control_room(
             value = json.loads(str(row.get("metadataJson") or "{}"))
         except (TypeError, ValueError):
             value = {}
-        metadata.append(value)
+        # One damaged row must not stop every job that follows in the daily run.
+        metadata.append(value if isinstance(value, dict) else {})
     statuses = Counter(str(item.get("status") or "active") for item in metadata)
     categories = Counter(str(item.get("category") or "other") for item in metadata)
     active_threads = [

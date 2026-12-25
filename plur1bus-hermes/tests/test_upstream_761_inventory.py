@@ -12,6 +12,9 @@ TARGET = "039329d0c74525448190b0bd2ec3ef3551ed168f"
 HERMES_BASE = "34dfd2102a079ec818818aca39dba81134b69d2a"
 # Native 7.27.3 additions keep exact Git blob comparisons for post-port changes.
 HERMES_REVIEWED_BLOBS = {
+    # Scheduled jobs per card. Covered by test_scheduled_card_jobs_7295.
+    "plur1bus-hermes/src/plur1bus_hermes/obsidian_maintenance.py": "3e58e75a195c4716839311baa154156d46482b41",
+    "plur1bus-hermes/src/plur1bus_hermes/proactive.py": "ac749bfe3ec9ad46b10b897bf90e51313ca1bec7",
     # 7.29.0. Review routes and ownership checks are covered by the native scenarios.
     "plur1bus-controls/src/plur1bus_controls/commands.py": "44112a4b141739448d5ab0f6e1dfcd5397dcf9d6",
     "plur1bus-hermes/src/plur1bus_hermes/automatic_merge.py": "a10f01f49a76d7e4ed94b22feda622a86007ea46",
@@ -21,7 +24,6 @@ HERMES_REVIEWED_BLOBS = {
     "plur1bus-hermes/src/plur1bus_hermes/contradiction_disclosure.py": "3e4bb317e31d02d9738c73ae5d06897f008bef43",
     "plur1bus-hermes/src/plur1bus_hermes/legacy_assets.py": "ef63e79d48eea06875e2fd44b7b8f2c658c4e228",
     "plur1bus-hermes/src/plur1bus_hermes/knowledge.py": "32cdce1346cd0739eced3f107b4e0d98d1203e50",
-    "plur1bus-hermes/src/plur1bus_hermes/proactive.py": "3a4e8e07a1a93cf338789352912f9436a9a876b3",
     "plur1bus-hermes/src/plur1bus_hermes/shared_pools.py": "ebb19a3f3069c328ba3b6bd4c408655e9dba2fa3",
     "plur1bus-hermes/src/plur1bus_hermes/validation.py": "db323a6956997d0b904c10a5f961e7ee09c6ee70",
     # 7.27.3. Knowledge provider diagnostics omit the managed file even when enabled.

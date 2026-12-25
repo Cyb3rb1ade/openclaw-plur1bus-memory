@@ -10,6 +10,7 @@ import os
 import re
 import stat
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -101,7 +102,7 @@ class ProactiveEngine:
         return not self.owner or (row.get("agentId") == self.owner["agentId"]
                                   and consistent_owner(row, self.owner))
 
-    def _jsonl(self, path: Path) -> list[dict[str, Any]]:
+    def _jsonl(self, path: Path, accept: Callable[[dict[str, Any]], bool] | None = None) -> list[dict[str, Any]]:
         if not path.is_file():
             return []
         values = []
@@ -110,7 +111,7 @@ class ProactiveEngine:
                 value = json.loads(line)
             except (TypeError, ValueError):
                 continue
-            if isinstance(value, dict) and self._owned(value):
+            if isinstance(value, dict) and (accept or self._owned)(value):
                 values.append(value)
         return values
 
@@ -311,9 +312,9 @@ class ProactiveEngine:
         )
         return {"skipped": False, "message": message}
 
-    def meta_reflect(self) -> dict[str, Any]:
+    def meta_reflect(self, accept: Callable[[dict[str, Any]], bool] | None = None) -> dict[str, Any]:
         feedback = self._jsonl(
-            self.workspace_dir / ".adaptive-learning" / "feedback-log.jsonl"
+            self.workspace_dir / ".adaptive-learning" / "feedback-log.jsonl", accept
         )
         labels = [
             str(

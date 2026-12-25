@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import cached_property
 from pathlib import Path
@@ -49,7 +49,7 @@ from .semantic_lens import AgentLens
 from .writer_lock import serialized_memory_write, writer_lock
 from .neo_retention import JOURNALS, NeoRetention
 from .epistemic import is_recallable_epistemic
-from .evidence_scope import consistent_owner
+from .evidence_scope import Disputes, consistent_owner
 from .generation import _reject_symlink_components, effective_generation_config
 from .graph_edges import EdgeJournalIndex, edge_key, entity_strength, graph_topics
 from .knowledge import (
@@ -117,6 +117,8 @@ class _ScopeSelector:
     scope_key: str
     scope_type: str
     binding: ScopeBinding | None = None
+    # Scheduled jobs only: maps a row to the owner's chat it is stamped for, or to None.
+    own: Callable[[Mapping[str, Any]], ScopeBinding | None] | None = None
 
     @property
     def acl_bindings(self) -> dict[str, str]:
@@ -157,9 +159,19 @@ def _row_scope_key(row: Mapping[str, Any]) -> str:
     return ""
 
 
+def _own_chat(row: Mapping[str, Any], selector: _ScopeSelector) -> _ScopeSelector | None:
+    """The exact selector of the one chat a row belongs to, for a run across several own chats."""
+    if consistent_owner(row, selector._owner_claims):
+        return replace(selector, own=None)
+    binding = selector.own(row) if selector.own is not None else None
+    return replace(selector, binding=binding, own=None) if binding is not None else None
+
+
 def _row_matches_scope(row: Mapping[str, Any], selector: _ScopeSelector) -> bool:
     if not consistent_owner(row, selector._owner_claims):
-        return False
+        # The rule stays exact. An own row is only measured against its own chat.
+        chat = _own_chat(row, selector)
+        return chat is not None and _row_matches_scope(row, chat)
     row_scope_key = _row_scope_key(row)
     if not row_scope_key:
         return selector.include_legacy_private
@@ -208,6 +220,7 @@ class Plur1busDomain:
         self._graph_index = EdgeJournalIndex(data_dir)
         self._agent_lens = AgentLens(self)
         self._conflict_snapshot = None
+        self._disputes = Disputes(self)
         self.workspace_dir = data_dir / "profiles" / self.agent_id / "workspace"
         self.state_dir = data_dir / "state" / self.agent_id
         self._speakers = SpeakerMappingStore(self.neo_dir / "speaker-mappings.json")
@@ -277,6 +290,10 @@ class Plur1busDomain:
         record: Mapping[str, Any] | None = None,
     ) -> _ScopeSelector:
         """Resolve one explicit canonical consumer scope without defaults."""
+        if isinstance(acl_bindings, _ScopeSelector):
+            if acl_bindings.agent_id != self.agent_id:
+                raise ValueError("selector agent does not match domain agent")
+            return acl_bindings
         if record is not None and acl_bindings is None and scope_key is None:
             record_scope_key = _row_scope_key(record)
             if record_scope_key:
@@ -372,6 +389,14 @@ class Plur1busDomain:
 
         binding = binding_from_scope(self.agent_id)
         return _ScopeSelector(self.agent_id, binding.scope_key, binding.scope_type, binding)
+
+    def own_cards_selector(self, own: Callable[[Mapping[str, Any]], ScopeBinding | None]) -> _ScopeSelector:
+        """Select the private scope plus every card that ``own`` proves to be the owner's.
+
+        Only for scheduled jobs that treat each card on its own. A job that combines
+        cards or writes text for a chat needs the exact selector of that one chat.
+        """
+        return replace(self._scope_selector(), own=own)
 
     def _scope_for_rows(
         self,
@@ -490,7 +515,9 @@ class Plur1busDomain:
 
     def _conflicted_ids(self, selector: _ScopeSelector) -> set[str]:
         """Keep unresolved pairs inspectable but out of automatic maintenance."""
-        return set(self._conflict_state(selector)[1])
+        blocked = set(self._conflict_state(selector)[1])
+        # A run across several chats must also respect a dispute recorded in any of them.
+        return blocked | self._disputes.ids() if selector.own is not None else blocked
 
     def _automation_rows(self, rows, selector):
         disputed = self._conflicted_ids(selector)
@@ -2852,8 +2879,13 @@ class Plur1busDomain:
         scope_key: str | None = None,
         aclBindings: Any = None,
         scopeKey: str | None = None,
+        decay_scope: _ScopeSelector | None = None,
     ) -> dict[str, Any]:
-        """Generate a non-destructive duplicate and dynamics maintenance report."""
+        """Generate a non-destructive duplicate and dynamics maintenance report.
+
+        ``decay_scope`` widens only the decay page, which shares its cursor with the
+        separate decay job. Duplicates are never compared across chats.
+        """
         acl_bindings = aclBindings if aclBindings is not None else acl_bindings
         scope_key = scopeKey if scopeKey is not None else scope_key
         selector = self._scope_selector(acl_bindings=acl_bindings, scope_key=scope_key)
@@ -2971,7 +3003,7 @@ class Plur1busDomain:
                 "recommendations": conflict_recommendations,
             },
         )
-        dynamics = self.run_dynamics(acl_bindings=selector.acl_bindings)
+        dynamics = self.run_dynamics(acl_bindings=decay_scope or selector.acl_bindings)
         neo_prune = self._neo_retention.consolidate(self.neo_dir, neo_dir)
         report = {
             "agentId": self.agent_id,
@@ -2998,6 +3030,52 @@ class Plur1busDomain:
         self._commit_job_page(page)
         self._write_json(accumulator_path, {})
         return report
+
+    def _archive_expired_card(self, table: Any, selector: _ScopeSelector, row: Mapping[str, Any]) -> None:
+        """Archive, audit, update and verify one expired card."""
+        from .tombstone import archive_card_atomically, archive_path_for
+
+        memory_id = safe_memory_id(str(row.get("id") or ""))
+        archive_path = archive_path_for(
+            self.data_dir,
+            self.agent_id,
+            selector.scope_key,
+            memory_id,
+        )
+        archive_card_atomically(archive_path, row)
+        audit_base = {
+            "operation": "gc-archive-expired",
+            "id": memory_id,
+            "agentId": self.agent_id,
+            "scopeKey": selector.scope_key,
+            "aclBindings": selector.acl_bindings,
+            "archivePath": str(archive_path),
+            "previousStatus": str(row.get("status") or ""),
+            "newStatus": "archived",
+            "contentFingerprint": hashlib.sha256(
+                _normalized_text(str(row.get("content") or "")).encode("utf-8")
+            ).hexdigest(),
+        }
+        self.audit_mutation({**audit_base, "result": "attempted"})
+        update_result = table.update(
+            where=(
+                f"id = '{memory_id}' AND {selector.where()} "
+                "AND (status = 'active' OR status = 'superseded')"
+            ),
+            values={"status": "archived"},
+        )
+        rows_updated = getattr(update_result, "rows_updated", None)
+        if rows_updated is not None and int(rows_updated) != 1:
+            raise RuntimeError("GC lifecycle mutation did not update exactly one card")
+        verified = self._filter_rows(
+            table.search().where(
+                f"id = '{memory_id}' AND {selector.where()}"
+            ).limit(2).to_list(),
+            selector,
+        )
+        if len(verified) != 1 or str(verified[0].get("status") or "") != "archived":
+            raise RuntimeError("GC lifecycle mutation could not be verified")
+        self.audit_mutation({**audit_base, "result": "committed"})
 
     def run_gc(
         self,
@@ -3036,8 +3114,6 @@ class Plur1busDomain:
         )
         archived = []
         planned = 0
-        from .tombstone import archive_card_atomically, archive_path_for
-
         disputed = self._conflicted_ids(selector)
         for row in rows:
             memory_id = safe_memory_id(str(row.get("id") or ""))
@@ -3053,46 +3129,7 @@ class Plur1busDomain:
             if not expires_at or expires_at > now:
                 continue
             planned += 1
-            archive_path = archive_path_for(
-                self.data_dir,
-                self.agent_id,
-                selector.scope_key,
-                memory_id,
-            )
-            archive_card_atomically(archive_path, row)
-            audit_base = {
-                "operation": "gc-archive-expired",
-                "id": memory_id,
-                "agentId": self.agent_id,
-                "scopeKey": selector.scope_key,
-                "aclBindings": selector.acl_bindings,
-                "archivePath": str(archive_path),
-                "previousStatus": str(row.get("status") or ""),
-                "newStatus": "archived",
-                "contentFingerprint": hashlib.sha256(
-                    _normalized_text(str(row.get("content") or "")).encode("utf-8")
-                ).hexdigest(),
-            }
-            self.audit_mutation({**audit_base, "result": "attempted"})
-            update_result = table.update(
-                where=(
-                    f"id = '{memory_id}' AND {selector.where()} "
-                    "AND (status = 'active' OR status = 'superseded')"
-                ),
-                values={"status": "archived"},
-            )
-            rows_updated = getattr(update_result, "rows_updated", None)
-            if rows_updated is not None and int(rows_updated) != 1:
-                raise RuntimeError("GC lifecycle mutation did not update exactly one card")
-            verified = self._filter_rows(
-                table.search().where(
-                    f"id = '{memory_id}' AND {selector.where()}"
-                ).limit(2).to_list(),
-                selector,
-            )
-            if len(verified) != 1 or str(verified[0].get("status") or "") != "archived":
-                raise RuntimeError("GC lifecycle mutation could not be verified")
-            self.audit_mutation({**audit_base, "result": "committed"})
+            self._archive_expired_card(table, selector, row)
             archived.append(memory_id)
         result = {
             "scanned": len(rows),
@@ -3273,8 +3310,12 @@ class Plur1busDomain:
             return None
         return memory_id, metadata
 
-    def _protected_dynamics_ids(self, selector, ids):
-        """Check canonical decisions before applying a decay page or retrying one."""
+    def _protected_dynamics_ids(self, selector, ids, metadata=None, chats=None):
+        """Check canonical decisions before applying a decay page or retrying one.
+
+        A run across several own chats also compares each card's ``metadata`` with the
+        chat of its canonical row and reports that chat in ``chats``.
+        """
         protected = self._conflicted_ids(selector)
         if not ids:
             return protected
@@ -3303,6 +3344,12 @@ class Plur1busDomain:
                 if (key in seen or not _row_matches_scope(row, selector) or row.get("status") != "active"
                         or not can_use_for_automation(row) or not is_entry_live(row, now)):
                     protected.add(key)
+                elif selector.own is not None:
+                    chat, details = _own_chat(row, selector), (metadata or {}).get(key)
+                    if not details or not _row_matches_scope(details, chat):
+                        protected.add(key)
+                    elif chats is not None:
+                        chats[key] = chat
                 seen.add(key)
             protected.update(set(batch) - seen)
         return protected
@@ -3423,8 +3470,11 @@ class Plur1busDomain:
             return result(complete=False, failed=1, reason="metadata-schema-incomplete")
 
         state_root = self._scope_state_dir(selector) / "job-cursors"
-        cursor_path = state_root / "dynamics-decay.json"
-        prepared_path = state_root / "dynamics-decay-prepared.json"
+        # An explicit private run holds another maintenance lock and skips the other
+        # chats, so it must not move the position of the run across all own chats.
+        suffix = "-own" if selector.own is not None else ""
+        cursor_path = state_root / f"dynamics-decay{suffix}.json"
+        prepared_path = state_root / f"dynamics-decay{suffix}-prepared.json"
         try:
             cursor_state = self._dynamics_read_private(cursor_path, max_bytes=64 * 1024)
             cursor_id = (
@@ -3509,7 +3559,13 @@ class Plur1busDomain:
             if time.monotonic() >= deadline:
                 return result(mode="batch", complete=False, truncated=True, deadlineHit=True,
                               nextCursor=cursor_id, reason="deadline-before-batch")
-            if self._protected_dynamics_ids(selector, ids).intersection(ids):
+            if self._protected_dynamics_ids(selector, ids, {
+                    item["id"]: self._metadata_json({"metadataJson": item.get("baselineMetadata")})
+                    for item in operation_rows}).intersection(ids):
+                # The readback above proved that nothing was written. Kept, the batch would
+                # fail on the same card forever. The next run plans this page again.
+                if not prepared_path.is_symlink():
+                    prepared_path.unlink()
                 return result(mode="batch", complete=False, failed=1, nextCursor=cursor_id,
                               reason="prepared-source-not-eligible")
             version = int(table.version)
@@ -3563,6 +3619,7 @@ class Plur1busDomain:
         page = sparse[:max_rows]
         page_ids: list[str] = []
         sparse_by_id: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+        chats: dict[str, _ScopeSelector] = {}
         skipped = 0
         duplicate = False
         malformed_id = False
@@ -3588,7 +3645,8 @@ class Plur1busDomain:
                 continue
             sparse_by_id[memory_id] = (row, metadata)
         try:
-            for key in self._protected_dynamics_ids(selector, list(sparse_by_id)):
+            for key in self._protected_dynamics_ids(selector, list(sparse_by_id), {
+                    key: metadata for key, (_, metadata) in sparse_by_id.items()}, chats):
                 if sparse_by_id.pop(key, None) is not None:
                     skipped += 1
         except Exception:
@@ -3626,9 +3684,10 @@ class Plur1busDomain:
                 return result(complete=False, failed=1, skipped=skipped, nextCursor=cursor_id,
                               reason="dynamics-row-changed")
             memory_id, metadata = verified
-            transformed = transform_metadata(
-                metadata, feedback_by_id.get(memory_id, ()), now_ms=now
-            )
+            ratings = feedback_by_id.get(memory_id, ())
+            if selector.own is not None:  # A rating counts for the chat it was given in.
+                ratings = [item for item in ratings if _row_matches_scope(item[1], chats[memory_id])]
+            transformed = transform_metadata(metadata, ratings, now_ms=now)
             skipped += int(transformed["skippedFeedback"])
             if not transformed["changed"]:
                 continue
@@ -4288,11 +4347,18 @@ class Plur1busDomain:
         """Run the governed 30-180 minute afterthought workflow."""
         return self._proactive.afterthought()
 
-    def run_meta_reflection(self) -> dict[str, Any]:
-        """Compute feedback-derived precision, recall, F1, and coverage state."""
-        return self._proactive.meta_reflect()
+    def _feedback_metrics(self, scope: _ScopeSelector | None) -> dict[str, Any]:
+        """Count ratings. The report holds numbers only, so several own chats may share it."""
+        if scope is None:
+            return self._proactive.meta_reflect()
+        return self._proactive.meta_reflect(lambda row: row.get("agentId") == self.agent_id
+                                            and can_use_for_automation(row) and _row_matches_scope(row, scope))
 
-    def run_llm_meta_reflection(self) -> dict[str, Any]:
+    def run_meta_reflection(self, *, own_scope: _ScopeSelector | None = None) -> dict[str, Any]:
+        """Compute feedback-derived precision, recall, F1, and coverage state."""
+        return self._feedback_metrics(own_scope)
+
+    def run_llm_meta_reflection(self, *, own_scope: _ScopeSelector | None = None) -> dict[str, Any]:
         """Create a non-operative, bounded reflection over local feedback metrics."""
         config = self.config.get("metaCognition")
         if not isinstance(config, Mapping) or config.get("enabled") is not True:
@@ -4300,7 +4366,7 @@ class Plur1busDomain:
         backend = self._llm_backend
         if backend is None or not backend.available():
             return {"executed": False, "reason": "llm-unavailable"}
-        metrics = self._proactive.meta_reflect()
+        metrics = self._feedback_metrics(own_scope)
         try:
             result = backend.complete_json(
                 "meta-reflection",

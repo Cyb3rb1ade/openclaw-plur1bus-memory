@@ -388,13 +388,52 @@ def run_jobs(
                 return method(*args, **scope_kwargs) if scope_kwargs else method(*args)
 
             partitions = None
+            profile = owner = account = None
+            if scheduled_private and getattr(domain, "agent_id", None) == agent_id:
+                profile = _agent_profile_config(config, agent_id, data_dir)
+                if profile is not None and not _routes_to(profile, agent_id):
+                    profile = None
+                # Without the host's credential service a process-wide home channel
+                # would answer for every profile. That proves nothing about this one.
+                if profile is not None and (profile is config or credentials.host_scopes_profiles()):
+                    owner = _scheduled_telegram_owner(profile, agent_id)
+                # Two profiles of one account can share a store. Then the account names no profile.
+                if profile is not None and not _shares_store(profile, agent_id, data_dir):
+                    account = _local_account()
+
+            def own_binding(row):
+                if profile is None:
+                    return None
+                return _owner_binding(domain, row, owner, config=profile, account=account)
+
+            # Decay, expiry and ratings treat every card on its own and write nothing for
+            # a chat. Jobs that combine cards keep the exact scope, so chats never mix.
+            # Without a proved profile only local cards match, under the same strict checks.
+            own_cards = (domain.own_cards_selector(own_binding)
+                         if scheduled_private and callable(getattr(domain, "own_cards_selector", None)) else None)
+            own_scope = {} if own_cards is None else {"own_scope": own_cards}
+
+            def card_call(method, *args):
+                return scoped_call(method, *args) if own_cards is None else method(*args, acl_bindings=own_cards)
+
+            def expire_cards():
+                if own_cards is None:
+                    return scoped_call(domain.run_gc, table)
+                if profile is not None and not parity_feature_enabled(profile, "gc"):
+                    return {"skipped": True, "reason": "disabled-in-profile"}
+                from .own_expiry import expire_own_cards
+                return expire_own_cards(domain, table, own_cards)
 
             def owner_partitions():
+                """Prepare direct chat cards for delivery, only under the owner's own config.
+
+                A review carries the profile and settings it was staged with. Staged under
+                the root config, the owner's gateway would never show it.
+                """
                 nonlocal partitions
                 if partitions is None:
-                    owner = _scheduled_telegram_owner(config, agent_id) if scheduled_private else None
                     partitions = (_owner_partitions(domain, table, owner, consolidation=mode in {"daily", "all"})
-                                  if owner and domain.agent_id == agent_id else {})
+                                  if owner and profile is config else {})
                 return partitions
 
             def critical_pass(method, *args):
@@ -410,7 +449,8 @@ def run_jobs(
                 return result
 
             def consolidate():
-                result = scoped_call(domain.run_consolidation, table)
+                result = (scoped_call(domain.run_consolidation, table) if own_cards is None
+                          else domain.run_consolidation(table, decay_scope=own_cards, **scope_kwargs))
                 if result.get("complete") and owner_partitions():
                     return _stage_owner_partitions(domain, table, owner_partitions(), result)
                 return result
@@ -420,25 +460,12 @@ def run_jobs(
                 from .encoding_job import run_encoding
                 if not scheduled_private:
                     return run_encoding(domain, table, **scope_kwargs)
-                profile = _agent_profile_config(config, agent_id, data_dir)
-                borrowed = profile is not None and profile is not config
-                if borrowed and not ExperienceGate(profile, agent_id).at_least("active"):
+                if profile is not None and profile is not config \
+                        and not ExperienceGate(profile, agent_id).at_least("active"):
                     return {"skipped": True, "reason": "experience-level"}
-                # Without the host's credential service a process-wide home channel
-                # would answer for every profile. That proves nothing about this one.
-                owner = (_scheduled_telegram_owner(profile, agent_id)
-                         if profile and getattr(domain, "agent_id", None) == agent_id
-                         and (not borrowed or credentials.host_scopes_profiles()) else None)
-
-                # The desktop proof needs no Telegram owner, but the same routing. Two profiles
-                # of one account can share a store, and then the account names no profile.
-                routed = (profile is not None and getattr(domain, "agent_id", None) == agent_id
-                          and _routes_to(profile, agent_id))
-                account = _local_account() if routed and not _shares_store(profile, agent_id, data_dir) else None
 
                 def own_selector(card):
-                    binding = _owner_binding(domain, card, owner, config=profile,
-                                             account=account) if routed else None
+                    binding = own_binding(card)
                     return domain._scope_selector(acl_bindings=binding) if binding else None
 
                 result = run_encoding(domain, table, **scope_kwargs, own_selector=own_selector)
@@ -458,7 +485,7 @@ def run_jobs(
             # Retain the native one-hour cadence while sharing one gate across
             # hourly, daily and all entry points.  "all" must never decay twice.
             results["dynamics"] = gate.run(
-                "dynamics", 3_600, lambda: scoped_call(domain.run_dynamics)
+                "dynamics", 3_600, lambda: card_call(domain.run_dynamics)
             )
             if mode in {"hourly", "all"}:
                 repair = getattr(domain, "classify_recent_criticals", None)
@@ -506,7 +533,7 @@ def run_jobs(
                         "episode-narratives", 86_400, lambda: scoped_call(domain.run_episode_narratives)
                     )
                 results["metaReflection"] = (
-                    gate.run("meta-reflection", 604_800, domain.run_meta_reflection)
+                    gate.run("meta-reflection", 604_800, lambda: domain.run_meta_reflection(**own_scope))
                     if scope_type == "agent-private"
                     else {"skipped": True, "reason": "agent-private-only"}
                 )
@@ -514,7 +541,8 @@ def run_jobs(
                 # prompt-path work.  Each implementation validates its own
                 # configured opt-in and returns a clear skipped reason.
                 results["llmMetaReflection"] = (
-                    gate.run("llm-meta-reflection", 604_800, domain.run_llm_meta_reflection)
+                    gate.run("llm-meta-reflection", 604_800,
+                             lambda: domain.run_llm_meta_reflection(**own_scope))
                     if scope_type == "agent-private" and experience.enabled("metaCognition")
                     and callable(getattr(domain, "run_llm_meta_reflection", None))
                     else {"skipped": True, "reason": "agent-private-only-or-unavailable"}
@@ -541,7 +569,7 @@ def run_jobs(
                 )
                 if parity_feature_enabled(config, "gc"):
                     results["gc"] = gate.run(
-                        "gc", 86_400, lambda: scoped_call(domain.run_gc, table)
+                        "gc", 86_400, expire_cards
                     )
                 results["dreaming"] = (
                     gate.run("rem-dream", 604_800, lambda: scoped_call(domain.run_dreaming, table))
