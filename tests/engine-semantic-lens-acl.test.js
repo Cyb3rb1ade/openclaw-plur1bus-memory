@@ -4,8 +4,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { buildRemPartitions } from "../lib/dreaming/rem-dream.js";
 import { createEngine } from "../engine/create-engine.js";
 import { internalsOf } from "../engine/internals.js";
+import { MemoryDB } from "../engine/store/memory-db.js";
 import { checkAccess } from "../lib/acl-middleware.js";
 import { createStubHost } from "../lib/host-services.js";
 import { memoryContextFromPrincipal } from "../engine/identity/principal.js";
@@ -106,9 +108,25 @@ async function fixture(t, scope, role, mode) {
     version: 1, memoryToCommunity: { [base.id]: "orchard" },
     communities: { orchard: { id: "orchard", [roleFields[role]]: ids } },
   }));
+  // Every read of a lens row counts, whether it asks for one id or for several.
+  const lensReads = [];
+  for (const name of ["getById", "getByIds"]) {
+    const original = MemoryDB.prototype[name];
+    t.mock.method(MemoryDB.prototype, name, function (wanted, ...rest) {
+      if ([wanted].flat().some((id) => ids.includes(id))) lensReads.push(name);
+      return original.call(this, wanted, ...rest);
+    });
+  }
+  // Lens races its LanceDB read against a timer. Exercise ACLs
+  // independently of scheduler load while keeping real I/O and the outer watchdog.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const result = await engine.recall({ query: "How was orchard irrigation planning arranged?", principal, agent: { origin: "user", background: false }, signal: AbortSignal.timeout(10_000) });
-  const ledger = internals.getNeoStore({ agentId: AGENT, workspaceDir }, {}).readRetrievalLedger();
-  return { result, ledger, logs, base, allowed, denied };
+  t.mock.timers.reset();
+  const ledger = buildRemPartitions(memoryCtx)
+    .flatMap(p => internals.recallContext.createOwnerBoundNeoStore(p).readRetrievalLedger());
+  assert.equal(ledger.find(entry => entry.selectedIds.includes(base.id))?.workspaceKey, AGENT);
+  assert.deepEqual(internals.getNeoStore({ agentId: AGENT, workspaceDir }, {}).readRetrievalLedger(), []);
+  return { result, ledger, logs, lensReads, base, allowed, denied };
 }
 
 describe("Engine.recall Semantic Lens ownership boundary (#276)", () => {
@@ -116,7 +134,7 @@ describe("Engine.recall Semantic Lens ownership boundary (#276)", () => {
     for (const scope of ["user", "agent-private", "workspace"]) {
       for (const role of Object.keys(roleFields)) {
         it(`${mode}: ${scope} ${role} hydration rejects denied rows before consuming the single slot`, async (t) => {
-          const { result, ledger, logs, base, allowed, denied } = await fixture(t, scope, role, mode);
+          const { result, ledger, logs, lensReads, base, allowed, denied } = await fixture(t, scope, role, mode);
           assert.equal(result.degraded, null);
           const context = result.blocks.map((block) => block.text).join("\n");
           assert.ok(context.includes(base.id), "normal authorized recall remains present");
@@ -128,6 +146,7 @@ describe("Engine.recall Semantic Lens ownership boundary (#276)", () => {
           }
           assert.equal(context.includes(allowed.id), mode !== "off", "denials preserve the role and total allowance for the next authorized row");
           assert.equal(context.includes("authorized-detail"), mode !== "off");
+          assert.deepEqual(lensReads, mode === "off" ? [] : ["getByIds"], "one read fetches all lens rows");
           assert.ok(ledger.some((entry) => entry.selectedIds.includes(base.id)), "the real retrieval ledger records the authorized base recall");
         });
       }

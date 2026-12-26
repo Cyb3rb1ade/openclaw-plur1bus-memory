@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync, writeFileSync, renameSync, readdirSync, realpathSync, statSync, unlinkSync, existsSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 const original = '\t\t\tagentId: context?.hookContext?.agentId ?? params.agentId,\n\t\t\tsessionKey: context?.hookContext?.sessionKey ?? params.defaults?.sessionKey,\n\t\t\t...sessionId ? { sessionId } : {},\n\t\t\tmessageProvider: params.defaults?.messageProvider,';
 const forwarded = original.replace('\n\t\t\tmessageProvider:', '\n\t\t\t...(context?.hookContext?.runId ?? params.defaults?.runId ? { runId: context?.hookContext?.runId ?? params.defaults?.runId } : {}),\n\t\t\t...(context?.hookContext?.workspaceDir ? { workspaceDir: context.hookContext.workspaceDir } : {}),\n\t\t\tmessageProvider:');
@@ -145,7 +145,8 @@ export function patchExecContextDirectory(directory, apply = false, expectedTarg
   })), changed: targets.some(({source,next}) => source!==next), applied: apply };
 }
 
-if (process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).href) {
+// Installed as a single file, so it cannot import scripts/lib/is-main.mjs.
+if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1])===realpathSync(fileURLToPath(import.meta.url))) {
   try {
     const expectedIndex = process.argv.indexOf('--expected-targets', 3);
     const expectedTargets = expectedIndex === -1 ? undefined : JSON.parse(process.argv[expectedIndex+1]);

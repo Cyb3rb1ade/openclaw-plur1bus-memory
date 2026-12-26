@@ -12,13 +12,15 @@
  * unangetastet, und bereits geschützte Zeilen werden nicht angefasst.
  */
 
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { homedir } from "node:os";
 
 import { CORE_MEMORY_HALF_LIFE_DAYS, MANUAL_CORE_IMPORTANCE, isLiveRow } from "../lib/memory-dynamics.js";
 import { STORE_SCAN_LIMIT } from "../lib/store-limits.js";
-import { safeAgentId } from "../lib/sql-safety.js";
+import { configuredWriterRoot, openclawStateDir, readPluginConfigFile } from "../lib/store-location.js";
+import { listAgentTables } from "./lib/agent-tables.mjs";
+import { parseScriptArgs } from "./lib/cli-args.mjs";
+import { isMain } from "./lib/is-main.mjs";
 
 /**
  * Zeilen, die der Agent bewusst markiert hat und die den Schutz noch nicht tragen.
@@ -36,55 +38,42 @@ export function selectManualCoreRows(rows = []) {
   });
 }
 
-function openclawHome() {
-  return process.env.OPENCLAW_HOME || join(homedir(), ".openclaw");
-}
-
 function parseArgs(argv) {
-  const args = { apply: false, baseDbPath: null };
-  for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === "--apply") args.apply = true;
-    else if (argv[i] === "--base-db-path" && argv[i + 1]) args.baseDbPath = argv[++i];
-  }
-  return args;
+  const { values } = parseScriptArgs(argv, { apply: { type: "boolean" }, "base-db-path": { type: "string" } });
+  return { apply: values.apply === true, baseDbPath: values["base-db-path"] ?? null };
 }
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  const baseDbPath = args.baseDbPath || join(openclawHome(), "memory", "lancedb-namespaced");
+  const stateDir = openclawStateDir();
+  const baseDbPath = args.baseDbPath || configuredWriterRoot(readPluginConfigFile(stateDir), stateDir);
   if (!existsSync(baseDbPath)) {
     process.stdout.write(JSON.stringify({ error: `base db path not found: ${baseDbPath}` }, null, 2) + "\n");
     return 1;
   }
 
   const lancedb = await import("@lancedb/lancedb");
-  const agents = readdirSync(baseDbPath, { withFileTypes: true })
-    .filter((entry) => (
-      entry.isDirectory()
-      && !entry.isSymbolicLink()
-      && !entry.name.startsWith("_")
-      && (
-        existsSync(join(baseDbPath, entry.name, "memories.lance"))
-        || existsSync(join(baseDbPath, entry.name, "memories"))
-      )
-    ))
-    .map((entry) => safeAgentId(entry.name));
-
-  const report = { mode: args.apply ? "apply" : "dry-run", baseDbPath, agents: [], total: 0, failed: 0 };
+  const { agents, skipped } = listAgentTables(baseDbPath);
+  const report = { mode: args.apply ? "apply" : "dry-run", baseDbPath, agents: [], ...(skipped.length ? { skipped } : {}), total: 0, failed: 0 };
 
   for (const agentId of agents) {
     let table;
+    let rows;
     try {
       const db = await lancedb.connect(join(baseDbPath, agentId));
       table = await db.openTable("memories");
-    } catch {
-      continue; // kein memories-Table (z.B. Hilfsverzeichnis)
+      // Fails for a table that has not been opened since before these columns.
+      rows = await table.query()
+        .select(["id", "importance", "neverForget", "memoryClass", "status"])
+        .limit(STORE_SCAN_LIMIT)
+        .toArray();
+    } catch (err) {
+      // Only directories with a table get here, so its cards would silently stay unprotected.
+      report.failed += 1;
+      report.agents.push({ agentId, error: err?.message || String(err) });
+      continue;
     }
 
-    const rows = await table.query()
-      .select(["id", "importance", "neverForget", "memoryClass", "status", "text"])
-      .limit(STORE_SCAN_LIMIT)
-      .toArray();
     const treffer = selectManualCoreRows(rows);
     if (treffer.length === 0) continue;
 
@@ -93,7 +82,6 @@ async function main() {
       found: treffer.length,
       updated: 0,
       ids: treffer.map((r) => r.id),
-      preview: treffer.slice(0, 3).map((r) => String(r.text ?? "").slice(0, 80).replace(/\s+/g, " ")),
     };
 
     if (args.apply) {
@@ -130,6 +118,6 @@ async function main() {
 }
 
 // Nur ausführen, wenn direkt aufgerufen — der Test importiert die reine Auswahl.
-if (process.argv[1] && process.argv[1].endsWith("backfill-manual-core-markers.mjs")) {
+if (isMain(import.meta.url)) {
   process.exitCode = await main();
 }

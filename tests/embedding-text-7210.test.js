@@ -24,6 +24,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const source = [
   "engine/create-engine.js",
   "engine/store/memory-db.js",
+  "lib/memory-columns.js",
   "engine/capture/capture-turn.js",
   "engine/tools/memory-tools.js",
   "engine/recall/recall-params.js",

@@ -60,3 +60,11 @@ test("an installed addition is not appended again with the same or fresh support
  }
  assert.equal(matching.findRelatedSkill({skillName:"municipal-work",targetSkillName:"municipal-work",instructions:"Record a new statutory consultation.",evidence:{memoryIds:["fresh"]}},[active]).kind,"extension");
 });
+test("focused cohorts count the chunks of one message as one origin",()=>{
+ const chunk=(i,source)=>({id:`c${source}${i}`,text:`Samtgemeinde Zuständigkeit Abschnitt ${i} prüfen`,category:"decision",epistemicStatus:"observed",scope:"agent-private",agentId:"a",storedBy:"a",createdAt:100+i,...source&&{sourceMessageId:source}});
+ const scores=rows=>matching.prepareSkillEvidenceGroups(rows,[]).map(group=>group.score);
+ const oneMessage=scores([0,1,2,3].map(i=>chunk(i,"msg-1")));
+ assert.ok(oneMessage.length>0);assert.ok(oneMessage.every(score=>score===1));
+ assert.ok(scores([0,1,2,3].map(i=>chunk(i,`msg-${i}`))).includes(4));
+ assert.ok(scores([0,1,2,3].map(i=>chunk(i,""))).includes(4),"rows without provenance keep counting one by one");
+});

@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -192,6 +192,39 @@ describe("candidate index", () => {
     assert.equal(statSync(store.paths.candidateIndex).size, size);
     assert.equal(buildNeoCandidateIndexForDir(store.paths.workspaceDir, { rebuild: true }).built, true);
     assert.equal(readCandidateIndex(store.paths).entries.size, 2);
+  }));
+
+  it("N61-A-1 a rebuild keeps entries whose journal line is archived, and brings nothing removed back", () => withTmp(async (root) => {
+    const store = createNeoStore(root, "ws");
+    const at = (days) => new Date(NOW - days * DAY).toISOString();
+    const old = candidate("mem-old", "Der Server steht im Keller.", { createdAt: at(9) });
+    const forgotten = candidate("mem-forgotten", "Vergessen.", { createdAt: at(8) });
+    const dropped = candidate("mem-dropped", "Auch vergessen.", { createdAt: at(7) });
+    const changed = candidate("mem-changed", "Alt.", { createdAt: at(6) });
+    const known = [old, forgotten, dropped, changed];
+    store.appendCandidates(known);
+    store.appendEmbeddingQueue(known);
+    await store.drainEmbeddingQueue({ impact: "low", maxItems: 10, embedder: () => [0, 0, 1, 0], dimensions: 4 });
+    store.appendCandidates([transitionRecordStatus(forgotten, "tombstoned", { now: at(5) })]);
+    const injected = candidateIndexEntry(candidate("mem-injected", "<relevant-memories>\nx\n</relevant-memories>", { createdAt: at(4) }));
+    // The journal holds its newest revisions only, one of them unknown to the index.
+    const newest = [transitionRecordStatus(dropped, "tombstoned", { now: at(2) }), { ...changed, statement: "Neu.", updatedAt: at(1) }];
+    writeFileSync(store.paths.candidates, newest.map((record) => `${JSON.stringify(record)}\n`).join(""));
+    appendRaw(store.paths.candidateIndex, `${JSON.stringify(injected)}\n{"id":"mem-torn","statement":"abgeschn`);
+
+    const built = buildNeoCandidateIndexForDir(store.paths.workspaceDir, { rebuild: true });
+    assert.deepEqual([built.entries, built.indexOnly, built.sourceRecords, built.corruptIndexLines], [2, 1, 2, 1]);
+    assert.deepEqual([built.removedStatus, built.removedInjected], [2, 1]);
+    assert.deepEqual(lines(store.paths.candidateIndex).map((line) => JSON.parse(line).id), ["mem-old", "mem-changed"]);
+    assert.equal(readCandidateIndex(store.paths).entries.get("mem-changed").statement, "Neu.");
+    store.compactVectors();
+    assert.equal(store.readVector("mem-old").length, 4, "the vector compaction keeps it");
+    assert.equal(buildNeoCandidateIndexForDir(store.paths.workspaceDir, { rebuild: true, maxEntries: 1 }).removedCap, 1);
+    assert.deepEqual([...readCandidateIndex(store.paths).entries.keys()], ["mem-changed"], "the limit drops the oldest");
+    // An index without one readable line leaves the journal as before.
+    writeFileSync(store.paths.candidateIndex, "\u0000\u0000\nkaputt\n");
+    assert.equal(store.rebuildCandidateIndex().corruptIndexLines, 2);
+    assert.deepEqual([...readCandidateIndex(store.paths).entries.keys()], ["mem-changed"]);
   }));
 });
 

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import plugin, { MemoryDB } from "../index.js";
 import { LocalTransformersEmbeddingProvider } from "../lib/providers/embedding-local-transformers.js";
-import { tombstoneRegistryDir } from "../lib/tombstone.js";
+import { readRemovals, readTombstonesFromRegistry, tombstoneRegistryDir } from "../lib/tombstone.js";
 import { withTimeout } from "../lib/with-timeout.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
@@ -28,7 +28,7 @@ function makeVector() {
   return vector;
 }
 
-const OWNER_ID = "owner-1";
+const OWNER_ID = "1001";
 
 function makeMockApi(baseDbPath) {
   const noop = () => {};
@@ -242,7 +242,8 @@ describe("memory_forget late tombstone audit continuation", () => {
     assert.equal(logs[0].source, "memory_forget");
     assert.equal(logs[0].via, "query");
     assert.equal(logs[0].memoryId, testCase.memoryId);
-    assert.equal(logs[0].query, query);
+    assert.equal(Object.hasOwn(logs[0], "query"), false);
+    assert.ok(!JSON.stringify(logs).includes(query));
     assert.equal(logs[0].result, "committed");
     assert.ok(logs[0].tombstoneId);
   });
@@ -261,9 +262,24 @@ describe("memory_forget late tombstone audit continuation", () => {
     assert.ok(logs[0].tombstoneId);
   });
 
+  it("N55-A-4 notes a deletion for a later restore without blocking the text", async () => {
+    const testCase = await createCase();
+    const noted = () => readRemovals(baseDbPath, testCase.agentId).removals.map((note) => note.memoryId);
+    MemoryDB.prototype.tombstone = async () => { throw new Error("disk"); };
+    await testCase.forgetTool.execute("forget-id-fails", { memoryId: testCase.memoryId });
+    assert.deepEqual(noted(), [], "a card that is still there must not be closed by a restore");
+    MemoryDB.prototype.tombstone = originalTombstone;
+    await testCase.forgetTool.execute("forget-id-noted", { memoryId: testCase.memoryId });
+    assert.deepEqual(noted(), [testCase.memoryId]);
+    MemoryDB.prototype.tombstone = async () => { throw new Error("disk"); };
+    await testCase.forgetTool.execute("forget-id-again", { memoryId: testCase.memoryId });
+    assert.deepEqual(noted(), [testCase.memoryId], "a failed repetition keeps the note");
+    assert.deepEqual(readTombstonesFromRegistry(baseDbPath, testCase.agentId), []);
+  });
+
   it("tombstones and logs a normal query request", async () => {
     const testCase = await createCase();
-    const query = `normal semantic query ${sequence}`;
+    const query = `semantic target query ${sequence}`;
 
     const result = await testCase.forgetTool.execute("forget-query-normal", { query });
 
@@ -272,7 +288,8 @@ describe("memory_forget late tombstone audit continuation", () => {
     const logs = readDestructiveOps(testCase.workspaceDir);
     assert.equal(logs.length, 1);
     assert.equal(logs[0].via, "query");
-    assert.equal(logs[0].query, query);
+    assert.equal(Object.hasOwn(logs[0], "query"), false);
+    assert.ok(!JSON.stringify(logs).includes(query));
     assert.equal(logs[0].result, "committed");
     assert.ok(logs[0].tombstoneId);
   });
@@ -332,5 +349,84 @@ describe("memory_forget late tombstone audit continuation", () => {
     assert.ok(existsSync(auditPath), "Audit muss nach Wiederholung existieren");
     const events = readFileSync(auditPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
     assert.ok(events.some((e) => e.memoryId === memoryId && (e.result === "committed" || e.result === "already_tombstoned")));
+  });
+
+  it("N20-2-3/S-21: returns prompt timeout while AgentDbPool retains its lease until late tombstone settlement completes", async (t) => {
+    const isolatedRoot = makeTempDir("forget-pool-lease-");
+    const isolatedDbPath = join(isolatedRoot, "db");
+    const isolatedWs = join(isolatedRoot, "ws");
+    mkdirSync(isolatedDbPath, { recursive: true });
+    mkdirSync(isolatedWs, { recursive: true });
+    const hooks = new Map();
+    const isolatedApi = {
+      ...makeMockApi(isolatedDbPath),
+      on(eventName, handler) {
+        if (!hooks.has(eventName)) hooks.set(eventName, []);
+        hooks.get(eventName).push(handler);
+      },
+    };
+    plugin.register(isolatedApi);
+
+    const agentId = "leaseagent";
+    const memoryId = randomUUID();
+    const seedDb = new MemoryDB(join(isolatedDbPath, agentId), VECTOR_DIM);
+    await seedDb.init();
+    await seedDb.store({
+      id: memoryId,
+      text: "lease retention fact",
+      summary: "lease retention fact",
+      origin: "dm",
+      vector: makeVector(),
+      importance: 0.6,
+      category: "fact",
+      createdAt: Date.now(),
+      storedBy: agentId,
+      workspaceKey: isolatedWs,
+      scope: "agent-private",
+      status: "active",
+    });
+    await seedDb.shutdown();
+
+    const gate = deferred();
+    const started = deferred();
+    let rawTombstone;
+    MemoryDB.prototype.tombstone = function timedOutLeaseTombstone(id) {
+      if (id !== memoryId) return originalTombstone.call(this, id);
+      rawTombstone = (async () => {
+        started.resolve();
+        await gate.promise;
+        return originalTombstone.call(this, id);
+      })();
+      return withTimeout(rawTombstone, 20, `MemoryDB.tombstone:${id}`);
+    };
+    t.after(async () => {
+      gate.resolve();
+      await Promise.allSettled([rawTombstone].filter(Boolean));
+      rmSync(isolatedRoot, { recursive: true, force: true });
+    });
+
+    const tools = await isolatedApi._toolFactory(ownerToolCtx(agentId, isolatedWs));
+    const forgetTool = tools.find((tool) => tool.name === "memory_forget");
+    const execution = forgetTool.execute("forget-lease-check", { memoryId });
+    await started.promise;
+
+    // 1. Tool returns prompt timeout BEFORE gate resolves (S-21).
+    const result = await execution;
+    assert.match(result.content[0].text, /Memory forget failed.*timed out/i);
+
+    // 2. Pool shutdown must wait for the in-flight late settlement (N20-2-3).
+    const stopHandlers = hooks.get("gateway_stop") || [];
+    assert.ok(stopHandlers.length >= 1);
+    let stopped = false;
+    const stopPromise = Promise.all(stopHandlers.map((h) => Promise.resolve(h()))).then(() => { stopped = true; });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(stopped, false, "AgentDbPool lease must stay held until late tombstone settlement completes");
+
+    gate.resolve();
+    await stopPromise;
+    assert.equal(stopped, true);
+    const logs = readDestructiveOps(isolatedWs);
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0].result, "committed");
   });
 });

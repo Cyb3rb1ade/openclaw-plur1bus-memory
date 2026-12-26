@@ -107,19 +107,24 @@ test("Jev resolves calendar time in the configured zone and rejects past or skip
   }
 });
 
-test("An explicit relative span wins in the message, even across a clock change", async () => {
+test("An explicit relative span is taken without time questions, days and weeks at the same time of day over a clock change", async () => {
   const now = Date.parse("2026-03-29T00:55:00.250Z");
   const cases = [
-    ["Erinnere mich in fünf Minuten. Um 19 Uhr bin ich weg.", 5],
-    ["Erinnere mich in einer Woche an die Pflanzen.", 10080],
-    ["Erinnere mich in vier Wochen an den Filter.", 40320],
-    ["Remind me in twelve weeks to check the lamp.", 120960],
+    ["Erinnere mich in fünf Minuten an den Tee.", 5],
+    ["Erinnere mich in einer Woche an die Pflanzen.", 10080 - 60],
+    ["Erinnere mich in vier Wochen an den Filter.", 40320 - 60],
+    ["Remind me in twelve weeks to check the lamp.", 120960 - 60],
   ];
   for (const [text, minutes] of cases) {
     const { decide, calls } = fixture();
     assert.deepEqual(await decide({ text, timestamp: now }), { verdict: "reminder", dueAt: now + minutes * 60_000 });
     assert.equal(calls.length, 1);
   }
+  // Another time in the message is for the model to settle.
+  const second = fixture({ time: { hour: "19" } });
+  assert.deepEqual(await second.decide({ text: "Erinnere mich in fünf Minuten. Morgen um 19 Uhr bin ich weg.", timestamp: now }),
+    { verdict: "reminder", dueAt: Date.parse("2026-03-30T17:00:00Z") });
+  assert.equal(second.calls.length, 2);
   const offer = fixture({ time: { source: "offer_delay" } });
   assert.equal((await offer.decide({ text: "Yes, please.", previousAssistant: "Shall I remind you in two hours?", timestamp: now })).dueAt,
     now + 120 * 60_000);

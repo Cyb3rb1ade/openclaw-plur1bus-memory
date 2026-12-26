@@ -348,3 +348,11 @@ describe("legacy dreaming sidecar compatibility switch", () => {
     }
   });
 });
+
+it("T5-30 review cards describe the real sources without a calendar-day cutoff", async () => {
+  const { FEATURE_CARDS_DE } = await import("../dist/control-ui/jev-key/catalog-de.js");
+  for (const [id, source, quelle] of [["morning-review", /vault/i, /Vault/], ["evening-review", /open.*bundle/i, /offen.*Paket/i]]) {
+    assert.match(FEATURE_CARD_DEFINITIONS.find(card => card.id === id).purpose, source);
+    assert.match(FEATURE_CARDS_DE[id].purpose, quelle);
+  }
+});

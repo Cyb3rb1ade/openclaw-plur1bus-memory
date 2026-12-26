@@ -74,6 +74,33 @@ describe("reembedding CLI and gateway: targets, estimate, job control", () => {
     assert.equal(secret.ok, false);
   });
 
+  it("preserves dry-run for stdin JSON plans through the gateway", async () => {
+    const saved = [];
+    const handlers = createReembeddingGatewayHandlers({
+      coordinator: baseCoordinator({ plan: async r => saved.push(r), planPreview: async r => r }), switchRuntime,
+    });
+    const planRequest = { id: "m-raw", target: { fingerprint: { model: "model" } } };
+    const result = await executeReembeddingCli({
+      operation: "plan", planRequest, options: { dryRun: true }, write() {},
+      callGateway: async (_method, _options, params) => (await call(handlers.plan, params)).result,
+    });
+    assert.equal(result.dryRun, true);
+    assert.deepEqual(result.migration, planRequest);
+    assert.equal(saved.length, 0);
+    assert.equal((await call(handlers.plan, { ...planRequest, dryRun: "yes" })).ok, false);
+  });
+
+  it("preserves known switch codes and retryability for gateway callers", async () => {
+    const handlers = createReembeddingGatewayHandlers({
+      coordinator: baseCoordinator(), switchRuntime: { ...switchRuntime, switchGeneration: async () => {
+        throw Object.assign(new Error("timeout"), { code: "reembedding_catchup_timeout", retryable: true });
+      } },
+    });
+    const result = await call(handlers.switch, { id: "m1", token: "tok" });
+    assert.equal(result.error.code, "reembedding_catchup_timeout");
+    assert.equal(result.error.retryable, true);
+  });
+
   it("estimate resolves the target and passes the probe flag only when set", async () => {
     const seen = [];
     const handlers = createReembeddingGatewayHandlers({
@@ -158,7 +185,7 @@ describe("reembedding CLI and gateway: targets, estimate, job control", () => {
   it("CLI --wait polls status, prints progress to the progress stream and stops at ready_to_switch", async () => {
     const states = [
       { migration: { state: "running" }, progress: { phase: "copy", percent: 10, rowsDone: 1, rowsTotal: 10, etaMs: 60000 }, active: true },
-      { migration: { state: "running" }, progress: { phase: "copy", percent: 90 }, active: true },
+      { migration: { state: "validating" }, progress: { phase: "validate", percent: 90 }, active: true },
       { migration: { state: "ready_to_switch" }, progress: null, active: false },
     ];
     let index = 0;

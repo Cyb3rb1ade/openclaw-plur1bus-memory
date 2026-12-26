@@ -1,7 +1,11 @@
+import { transportOutcome, reminderState, ReminderRejection, telegramFailure } from "../../lib/reminder-lifecycle.js";
+import { sessionChatRoute } from "../../lib/chat-route.js";
+import { sendTelegramVerbatim } from "../../lib/critical-button-delivery.js";
+import { agentConfigIds, boundAgentIds, configAgentId, configuredAgentIds } from "../../lib/featureModels.js";
 import { resolveLocale, t } from "../../lib/i18n.js";
 import { pruneReminderAnswers } from "../../lib/reminder-learning.js";
 import { channelIdentityUserPrincipal } from "../../lib/memory-request-context.js";
-import { claimTelegramDispatch, expireReminderQuestions, finishTelegramDispatch, listTelegramDispatchCandidates, nextTelegramAttemptAt, reminderQuestionSource } from "../../lib/reminder-store.js";
+import { beginTelegramTransport, claimTelegramDispatch, releaseTelegramClaim, expireReminderQuestions, finishTelegramDispatch, listTelegramDispatchCandidates, nextTelegramAttemptAt, reminderQuestionSource } from "../../lib/reminder-store.js";
 import { isReminderVisible, normalizeReminderSessionKey } from "../../lib/reminder-visibility.js";
 import { boundTelegramAccountId } from "../../lib/setup/feature-cron-plan.js";
 import { isSafeAgentId } from "../../lib/sql-safety.js";
@@ -19,12 +23,12 @@ const gatewayStarts = globalThis[gatewayStartsKey] ??= new Set();
  * @returns {{to: string, accountId: string}|null}
  */
 export function reminderTelegramTarget(row, agentId, config) {
-  if (!row || row.storedBy !== agentId || row.origin !== "dm" || typeof row.sessionKey !== "string"
-    || !/^agent:[^:]+:telegram:[a-z0-9_-]+:direct:[1-9][0-9]*(?::(?:thread|topic):[0-9]+(?::[0-9]+)*)?$/i.test(row.sessionKey.trim())) return null;
+  if (!row || row.storedBy !== agentId || row.origin !== "dm") return null;
+  const route = sessionChatRoute(row.sessionKey);
+  const { agentId: sessionAgent, accountId, peerId: to, threadId } = route;
+  if (route.provider !== "telegram" || route.rawKind !== "direct" || !/^[a-z0-9_-]+$/.test(accountId)
+      || !/^[1-9][0-9]*$/.test(to) || (threadId && !/^\d+$/.test(threadId))) return null;
   const sessionKey = normalizeReminderSessionKey(row.sessionKey);
-  const match = /^agent:([^:]+):telegram:([a-z0-9_-]+):direct:([1-9][0-9]*)$/.exec(sessionKey);
-  if (!match) return null;
-  const [, sessionAgent, accountId, to] = match;
   if (sessionAgent !== agentId.toLowerCase() || boundTelegramAccountId(agentId, config) !== accountId) return null;
   const userPrincipal = channelIdentityUserPrincipal("telegram", to, accountId);
   return isReminderVisible(row, { sessionKey, userPrincipal, includeLegacy: false }) ? { to, accountId } : null;
@@ -35,11 +39,18 @@ export function reminderTelegramTarget(row, agentId, config) {
  * @param {object} args Verified route, effective host config and outbound loader.
  * @returns {Promise<void>}
  */
-export async function sendReminderTelegram({ config, target, payload, loadAdapter, signal }) {
-  const adapter = await loadAdapter("telegram");
+export async function sendReminderTelegram({ config, target, payload, loadAdapter, signal, beforeTransport, onTransportStart, timeout }) {
+  const adapter = await raceAbort(loadAdapter("telegram"), signal, "Reminder adapter");
   signal?.throwIfAborted();
   if (typeof adapter?.sendPayload !== "function") throw new Error("telegram_adapter_unavailable");
-  await adapter.sendPayload({ cfg: config, ...target, text: payload.text, payload });
+  if (beforeTransport && !await beforeTransport()) return false;
+  signal?.throwIfAborted();
+  onTransportStart?.();
+  const sending = sendTelegramVerbatim(adapter, { cfg: config, ...target, payload });
+  const receipt = timeout ? await raceAbort(sending, timeout, "Reminder delivery") : await sending;
+  const outcome = transportOutcome(receipt, "telegram");
+  if (outcome === "unknown") throw new Error("telegram_outcome_unknown");
+  if (outcome === "rejected") throw new ReminderRejection("telegram_send_rejected");
 }
 
 /**
@@ -53,19 +64,11 @@ export function reminderQuestionCutoff(cfg, now) {
 function configuredAgents(config, cfg) {
   return new Set([
     "main",
-    ...Object.keys(cfg.chatModels ?? {}),
-    ...(cfg.obsidianBridge?.workspaces ?? []).map(workspace => workspace?.agentId),
-    ...(config?.agents?.list ?? []).map(agent => agent?.id),
-    ...(config?.bindings ?? []).map(binding => binding?.agentId),
+    ...agentConfigIds(cfg.chatModels),
+    ...(cfg.obsidianBridge?.workspaces ?? []).map(workspace => workspace?.agentId).filter(isSafeAgentId).map(configAgentId),
+    ...configuredAgentIds(config),
+    ...boundAgentIds(config),
   ].filter(isSafeAgentId));
-}
-
-function ambiguousSendFailure(error) {
-  for (const cause of [error, error?.cause]) {
-    if (["AbortError", "TimeoutError", "HttpError"].includes(cause?.name)
-      || /^(?:ETIMEDOUT|ECONNRESET|EPIPE|UND_ERR_)/.test(cause?.code ?? "")) return true;
-  }
-  return false;
 }
 
 /**
@@ -123,22 +126,47 @@ export function registerReminderDelivery({
         const now = clock();
         return claimTelegramDispatch(db, row, now, firstAttemptCutoff(now));
       });
-      if (!claim || stopped) return 0;
-      const cfgNow = config();
-      const target = targetFor(agentId, row, cfgNow);
-      if (!target) return 0;
-      const lang = resolveLocale({ config: cfg.language, messages: [{ role: "user", content: row.text }] });
-      const text = t("reminder.telegram_message", { lang, vars: { text: row.text } });
-      let sent = false;
+      if (!claim) return 0;
+      const release = () => pool.withWriteDb(agentId, async db => {
+        await db.init();
+        await releaseTelegramClaim(db, claim, { neverSent: true });
+      });
+      let cfgNow, target, text;
       try {
-        const timeout = AbortSignal.timeout(SEND_TIMEOUT_MS);
-        await raceAbort(sendReminderTelegram({
-          config: cfgNow, target, payload: { text }, signal: AbortSignal.any([timeout, stopping.signal]),
+        cfgNow = config();
+        target = !stopped && targetFor(agentId, row, cfgNow);
+        if (!target) return 0;
+        const lang = resolveLocale({ config: cfg.language, messages: [{ role: "user", content: row.text }] });
+        text = t("reminder.telegram_message", { lang, vars: { text: row.text } });
+        if (!text) return 0;
+      } finally {
+        if (!text) await release();
+      }
+      let sent = false, startedTransport = false;
+      const timeout = AbortSignal.timeout(SEND_TIMEOUT_MS);
+      const signal = AbortSignal.any([timeout, stopping.signal]);
+      try {
+        const outcome = await sendReminderTelegram({
+          config: cfgNow, target, payload: { text }, signal, timeout,
+          beforeTransport: () => pool.withWriteDb(agentId, async db => {
+            await db.init();
+            signal.throwIfAborted();
+            return beginTelegramTransport(db, claim);
+          }),
+          onTransportStart() { startedTransport = true; },
           loadAdapter: channel => api.runtime?.channel?.outbound?.loadAdapter?.(channel),
-        }), timeout, "Reminder delivery");
+        });
+        if (outcome === false) return 0;
         sent = true;
       } catch (error) {
-        if (ambiguousSendFailure(error)) {
+        // The loader may finish after cancellation, but it can no longer
+        // start a send. Once the adapter has been called, wait for proof.
+        const action = telegramFailure(error, startedTransport, signal.aborted);
+        if (action === "release") {
+          await release();
+          return 0;
+        }
+        if (action === "unknown") {
           warn("telegram_outcome_unknown");
           return 0;
         }
@@ -183,7 +211,7 @@ export function registerReminderDelivery({
         if (retryAt) next = Math.min(next, retryAt);
       }
       if (stopped) return;
-      if (expireBefore !== null && rows.some(row => row.reminderStatus === "pending_confirmation"
+      if (expireBefore !== null && rows.some(row => reminderState(row, { now }).question
           && Number(row.createdAt) <= expireBefore && reminderQuestionSource(row))) {
         await pool.withWriteDb(agentId, async (db) => {
           if (await db.init() !== false && db.table) await expireReminderQuestions(db, agentId, now, expireBefore);

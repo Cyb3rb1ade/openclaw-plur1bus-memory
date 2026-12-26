@@ -4,23 +4,32 @@ import { runMemoryCompaction } from "../lib/jobs/memory-compaction.js";
 
 describe("memory-compaction timeout", () => {
   it("returns timeout reason when loadCompactionCandidates hangs", async () => {
+    let releaseQuery;
+    let querySettled = false;
     const db = {
       table: {
         query: () => ({
           limit: () => ({
-            toArray: () => new Promise(() => {}), // never resolves
+            toArray: () => new Promise((resolve) => {
+              releaseQuery = () => { querySettled = true; resolve([]); };
+            }),
           }),
         }),
       },
     };
 
-    const result = await runMemoryCompaction(db, {
+    const runPromise = runMemoryCompaction(db, {
       policy: { maxMemoryCount: 100 },
-      timeoutMs: 50,
+      timeoutMs: 30,
     });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.strictEqual(querySettled, false);
+    releaseQuery();
+    const result = await runPromise;
 
+    assert.strictEqual(querySettled, true);
     assert.strictEqual(result.note, "timeout");
-    assert.strictEqual(result.timeoutMs, 50);
+    assert.strictEqual(result.timeoutMs, 30);
     assert.strictEqual(result.compacted, 0);
   });
 

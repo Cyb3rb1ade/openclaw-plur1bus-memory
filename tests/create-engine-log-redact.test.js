@@ -69,7 +69,7 @@ describe("create-engine.js log redaction", () => {
           model: "text-embedding-3-small",
           dimensions: 384,
           baseUrl: "https://api.example.com/v1",
-          fallback: { baseUrl: leakUrl, model: "fallback-model" },
+          fallback: { baseUrl: leakUrl },
         },
       }),
       { internals: { embeddings: flatEmbedder() } },

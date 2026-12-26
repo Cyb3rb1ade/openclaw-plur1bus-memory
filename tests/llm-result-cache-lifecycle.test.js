@@ -289,8 +289,12 @@ describe("LLM result cache lifecycle", () => {
     assert.match(source, /requiresActiveSharedModelOwner[\s\S]*?new ReloadSafeIpcScopedEmbeddingProvider\(\{[\s\S]*?stateRoot:\s*baseDbPath/s);
     assert.match(
       source,
-      /createScopedEmbeddingIpcServer\(\{\s*stateRoot:\s*baseDbPath,\s*embeddings,\s*fingerprintId:\s*activeEmbeddingFingerprintId,\s*logger:\s*host\.logger/s,
+      /createScopedEmbeddingIpcServer\(\{\s*stateRoot:\s*baseDbPath,\s*embeddings:\s*defaultEmbeddings,\s*fingerprintId:\s*activeEmbeddingFingerprintId,\s*logger:\s*host\.logger/s,
     );
+    // A writable namespace proxy could resolve a different model than the
+    // advertised default fingerprint. All three entry points use its owner.
+    assert.match(source, /createEmbeddingServing\(\{\s*stateRoot:\s*baseDbPath,\s*getEmbeddings:\s*\(\) => defaultEmbeddings,/);
+    assert.match(source, /createEmbeddingProbe\(\{\s*getEmbeddings:\s*\(\) => defaultEmbeddings,/);
     // PR-03i: this registration moved with the shutdown boundary.
     const gatewaySource = adapter.gateway;
     assert.match(gatewaySource, /registerScopedEmbeddingIpcServiceAfterLifecycle\(\{\s*api,\s*server:\s*scopedEmbeddingServer,\s*enabled:\s*Boolean\(scopedEmbeddingServer\),\s*lifecycleRegistered:\s*gatewayShutdownRegistered/s);

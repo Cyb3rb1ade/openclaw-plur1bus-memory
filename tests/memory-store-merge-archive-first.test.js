@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  writeFileSync,
   readdirSync,
   realpathSync,
   rmSync,
@@ -35,7 +36,7 @@ function makeMockApi(baseDbPath) {
     pluginConfig: {
       baseDbPath,
       embedding: { provider: "local-transformers", local: { dimensions: VECTOR_DIM } },
-      merging: { enabled: true, autoApply: true, model: "mock-model", apiKey: "sk-test" },
+      merging: { enabled: true, autoApply: true, policy: "semantic", model: "mock-model", apiKey: "sk-test" },
       duplicateThreshold: 0.99,
       obsidianBridge: { enabled: false },
       runtime: { llmResultCacheEnabled: false },
@@ -109,6 +110,13 @@ describe("memory_store durable merge boundary (BUG-02 / BUG-09)", () => {
         const path = join(archiveAgentDir, name);
         return { path, card: JSON.parse(readFileSync(path, "utf8")) };
       });
+  }
+
+  function assertMergeFinalized(rows) {
+    const id = rows.find(row => JSON.parse(row.mergedFrom || "[]").includes(ORIGINAL_ID)).id;
+    const log = readFileSync(join(workspaceDir, ".adaptive-learning", "curation-log.jsonl"), "utf8")
+      .trim().split("\n").map(line => JSON.parse(line));
+    assert.equal(log.filter(entry => entry.event === "memory.merged" && entry.memoryId === id).length, 1, "U2-11");
   }
 
   function readDestructiveOps() {
@@ -371,9 +379,40 @@ describe("memory_store durable merge boundary (BUG-02 / BUG-09)", () => {
     assert.equal(readDestructiveOps().filter((entry) => entry.source === "memory_store_merge").length, 1);
   });
 
+  for (const values of [{ type: "zugang_passwort", confirmed: 1 }, { memoryKind: "wiki" }]) {
+    it("V2-4/V2-20 keeps protected rows out of the model and merge: " + JSON.stringify(values), async () => {
+      await seedDb.table.update({ where: `id = "${ORIGINAL_ID}"`, values });
+      assert.equal((await executeStore()).details.action, "stored");
+      assert.equal(mergeLlmCalls, 0);
+      assert.ok((await readRows()).some(row => row.id === ORIGINAL_ID));
+    });
+  }
+
+  for (const complete of [true, false]) it("N42-2-3 classified tool replacement, complete=" + complete, async () => {
+    const result = await executeStore("Additional cat fact", { importance: 0.75 });
+    assert.equal(result.details.action, "merged");
+    const id = result.details.id;
+    const db = new MemoryDB(join(basePath, agentId), VECTOR_DIM);
+    try {
+      await db.init();
+      await db.table.update({ where: 'id = "' + id + '"', values: { type: "fakt" } });
+      const row = await db.getById(id);
+      const dir = join(workspaceDir, ".adaptive-learning");
+      if (!complete) {
+        const intent = readDestructiveOps().find(op => op.event === "memory.delete_pending");
+        writeFileSync(join(dir, "destructive-ops.jsonl"), JSON.stringify(intent) + "\n");
+        writeFileSync(join(dir, "curation-log.jsonl"), "");
+      }
+      assert.equal((await executeStore(row.text)).details.action, "duplicate");
+      assert.equal(readDestructiveOps().filter(op => op.event === "memory.deleted").length, 1);
+      const curation = readFileSync(join(dir, "curation-log.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+      assert.equal(curation.filter(op => op.event === "memory.merged" && op.memoryId === id).length, 1);
+    } finally { await db.shutdown(); }
+  });
+
   it("stores and verifies the replacement before deleting and logging the original", async () => {
     const incomingText = "Additional cat fact";
-    const result = await executeStore(incomingText);
+    const result = await executeStore(incomingText, { importance: 0.75 });
 
     assert.equal(result.details?.action, "merged");
     assert.ok(!JSON.stringify(result).includes(ORIGINAL_TEXT));
@@ -398,6 +437,18 @@ describe("memory_store durable merge boundary (BUG-02 / BUG-09)", () => {
     assert.equal(mergeLogs[0].agentId, agentId);
     assert.equal(mergeLogs[0].memoryId, ORIGINAL_ID);
     assert.equal(mergeLogs[0].archivePath, archives[0].path);
+
+    const file = join(workspaceDir, ".adaptive-learning", "destructive-ops.jsonl");
+    const intent = readDestructiveOps().find(op => op.event === "memory.delete_pending");
+    // V2-15: crash after deletion, before the audit and both follow-up steps.
+    assert.equal(intent.promote, 1);
+    writeFileSync(file, JSON.stringify(intent) + "\n");
+    writeFileSync(join(workspaceDir, ".adaptive-learning", "curation-log.jsonl"), "");
+    writeFileSync(join(workspaceDir, ".adaptive-learning", "knowledge-pending.json"), '{"pending":[]}');
+    for (let n = 0; n < 2; n++) assert.equal((await executeStore(replacement.text)).details.action, "duplicate");
+    assert.equal(readDestructiveOps().filter(op => op.recovered === 1).length, 1);
+    assertMergeFinalized(rows);
+    assert.equal(JSON.parse(readFileSync(join(workspaceDir, ".adaptive-learning", "knowledge-pending.json"))).pending.length, 1);
   });
 
   it("keeps the original if a merged row claims direct message provenance at readback", async () => {
@@ -586,6 +637,7 @@ describe("memory_store durable merge boundary (BUG-02 / BUG-09)", () => {
     assert.match(secondResult.content[0].text, /stale|no longer active|not found/i);
 
     const rows = await readRows();
+    assertMergeFinalized(rows);
     assert.equal(rows.some((row) => row.id === ORIGINAL_ID), false);
     assert.equal(
       rows.filter((row) => JSON.parse(row.mergedFrom || "[]").includes(ORIGINAL_ID)).length,
@@ -657,6 +709,7 @@ describe("memory_store durable merge boundary (BUG-02 / BUG-09)", () => {
     assert.match(secondResult.content[0].text, /stale|no longer active|not found/i);
 
     const rows = await readRows();
+    assertMergeFinalized(rows);
     assert.equal(rows.some((row) => row.id === ORIGINAL_ID), false);
     assert.equal(
       rows.filter((row) => JSON.parse(row.mergedFrom || "[]").includes(ORIGINAL_ID)).length,
@@ -806,6 +859,41 @@ describe("memory_store durable merge boundary (BUG-02 / BUG-09)", () => {
 
     const afterRetry = await readRows();
     assert.ok(afterRetry.some((row) => row.id === ORIGINAL_ID));
+    assert.deepEqual(readDestructiveOps().map(op => op.event), ["memory.delete_pending"]);
+  });
+
+  it("a cut-off audit line does not block a later store of the merged text", async () => {
+    const merged = await executeStore();
+    assert.equal(merged.details.action, "merged", merged.content[0].text);
+    const saved = await seedDb.getById(merged.details.id);
+    for (const log of ["destructive-ops.jsonl", "curation-log.jsonl"]) {
+      const path = join(workspaceDir, ".adaptive-learning", log);
+      writeFileSync(path, readFileSync(path, "utf8") + '{"event":"memory.merged","replacementId":"' + merged.details.id + '","memoryId":"' + merged.details.id + '","rel\n');
+    }
+    const again = await executeStore(saved.text);
+    assert.equal(again.details?.action, "duplicate", again.content[0].text);
+    assert.equal(again.details.id, merged.details.id);
+  });
+
+  it("keeps the original if the ordinary tool cannot record its delete intent", async () => {
+    mkdirSync(join(workspaceDir, ".adaptive-learning", "destructive-ops.jsonl"), { recursive: true });
+    const result = await executeStore();
+    assert.match(result.content[0].text, /audit unavailable/);
+    assert.ok(await seedDb.getById(ORIGINAL_ID));
+  });
+
+  it("rechecks the replacement after reading the original under the write lock", async () => {
+    let replacement;
+    MemoryDB.prototype.getById = async function (id) {
+      const row = await originalGetById.call(this, id);
+      if (row && id !== ORIGINAL_ID) replacement = id;
+      if (replacement && id === ORIGINAL_ID) {
+        await this.table.update({ where: "id = '" + replacement + "'", values: { status: "archived" } });
+      }
+      return row;
+    };
+    assert.match((await executeStore()).content[0].text, /verification failed/);
+    assert.ok(await seedDb.getById(ORIGINAL_ID));
     assert.deepEqual(readDestructiveOps(), []);
   });
 
@@ -1094,5 +1182,108 @@ describe("memory_store durable merge boundary (BUG-02 / BUG-09)", () => {
       1,
       "the verified replacement remains repairable without deleting the changed original",
     );
+  });
+
+  it("N53-2-4 reserves one insert across concurrent LF, CR and CRLF requests", async () => {
+    const barrier = deferred();
+    let arrivals = 0;
+    MemoryDB.prototype.findSimilar = async () => {
+      if (++arrivals === 3) barrier.resolve();
+      await barrier.promise;
+      return [];
+    };
+    MemoryDB.prototype.findMergeCandidate = async () => null;
+    const texts = ["\n", "\r", "\r\n"].map(eol => "Office rooms" + eol + "The west wing has four rooms.");
+    await Promise.all(texts.map(text => executeStore(text)));
+    const saved = (await readRows()).filter(row => texts.includes(row.text));
+    assert.equal(saved.length, 1);
+  });
+
+  it("N15-2-10 failed insertMemoryOnce without settlement does not poison concurrent withStorePreparation waiters", async () => {
+    const { withStorePreparation, insertMemoryOnce, pendingInsert } = await import("../lib/memory-write-lock.js");
+    const key = "n15-2-10-key-" + randomUUID();
+    const firstFailed = deferred();
+    const releaseSecond = deferred();
+    const p1 = withStorePreparation(key, async () => {
+      await assert.rejects(
+        () => insertMemoryOnce(key, { store: async () => { throw new Error("migration_switching"); } }, { id: "id-1" }, () => {}),
+        /migration_switching/,
+      );
+      firstFailed.resolve();
+      await releaseSecond.promise;
+    });
+    const p2 = withStorePreparation(key, async () => {
+      await firstFailed.promise;
+      assert.equal(pendingInsert(key), undefined, "failed non-timeout insert must be evicted immediately");
+      const savedId = await insertMemoryOnce(key, { store: async () => {} }, { id: "id-2" }, () => {});
+      releaseSecond.resolve();
+      return savedId;
+    });
+    const [, secondId] = await Promise.all([p1, p2]);
+    assert.equal(secondId, "id-2");
+  });
+
+  it("N16-2-7 late rejected timeout settlement in insertMemoryOnce does not poison concurrent waiters", async () => {
+    const { withStorePreparation, insertMemoryOnce, pendingInsert } = await import("../lib/memory-write-lock.js");
+    const key = "n16-2-7-key-" + randomUUID();
+    const lateReject = deferred();
+    const firstTimedOut = deferred();
+    const releaseSecond = deferred();
+    const p1 = withStorePreparation(key, async () => {
+      await assert.rejects(
+        () => insertMemoryOnce(key, {
+          store: async () => {
+            const err = new Error("store timed out");
+            err.label = "MemoryDB.store";
+            err.settlement = lateReject.promise;
+            throw err;
+          },
+        }, { id: "id-timeout" }, () => {}),
+        /store timed out/,
+      );
+      firstTimedOut.resolve();
+      await releaseSecond.promise;
+    });
+    const p2 = withStorePreparation(key, async () => {
+      await firstTimedOut.promise;
+      lateReject.reject(new Error("late native failure"));
+      await sleep(10);
+      assert.equal(pendingInsert(key), undefined, "rejected late settlement must be evicted even while preparing");
+      const savedId = await insertMemoryOnce(key, { store: async () => {} }, { id: "id-fresh" }, () => {});
+      releaseSecond.resolve();
+      return savedId;
+    });
+    const [, secondId] = await Promise.all([p1, p2]);
+    assert.equal(secondId, "id-fresh");
+  });
+
+  it("N15-2-13/N15-4-5 MemoryDB.findSimilar exact-text lookup finds stored rows containing backslashes", async () => {
+    const backslashText = String.raw`Config path is C:\Users\Pat\plan.md with regex \d+ and \alpha`;
+    const db = new MemoryDB(makeTempDir("n15-2-13-db-"), VECTOR_DIM);
+    await db.init();
+    const id = randomUUID();
+    const storedVec = new Array(VECTOR_DIM).fill(0);
+    storedVec[0] = 1;
+    const orthogonalVec = new Array(VECTOR_DIM).fill(0);
+    orthogonalVec[1] = 1;
+    await db.store({
+      id,
+      text: backslashText,
+      summary: backslashText,
+      vector: storedVec,
+      category: "fact",
+      importance: 0.7,
+      origin: "dm",
+      storedBy: AGENT_ID_PREFIX,
+      agentId: AGENT_ID_PREFIX,
+      scope: "agent-private",
+      status: "active",
+      createdAt: Date.now(),
+    });
+    // Use an orthogonal query vector so only the exact SQL text fast-path can match.
+    const hits = await db.findSimilar(orthogonalVec, backslashText, 0.99, (hit) => hit.entry.id === id);
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].entry.id, id);
+    await db.shutdown();
   });
 });

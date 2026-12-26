@@ -18,8 +18,7 @@ import {
   SELECTION_FIELD_ORDER,
   selectSurvivingRow,
   findDuplicateGroups,
-  findNonPairGroupIds,
-  findStrayNonActiveIds,
+  findUnrepairableIds,
   buildDedupePlan,
   verifyRepair,
   repairGroup,
@@ -115,24 +114,21 @@ describe("findDuplicateGroups / Anomalie-Erkennung", () => {
     assert.equal(findDuplicateGroups(rows).length, 0);
   });
 
-  it("findNonPairGroupIds meldet Gruppen mit mehr oder weniger als zwei Zeilen", () => {
-    const groups = [
-      [{ id: "pair" }, { id: "pair" }],
-      [{ id: "triple" }, { id: "triple" }, { id: "triple" }],
-    ];
-    assert.deepEqual(findNonPairGroupIds(groups), ["triple"]);
-  });
-
-  it("findStrayNonActiveIds findet eine nicht-aktive Zeile, die dieselbe id wie ein Duplikat-Paar trägt", () => {
+  it("N62-A-1 findUnrepairableIds meldet jede mehrfache id mit Status, die kein Paar aus zwei aktiven Zeilen ist", () => {
     const rows = [
-      { id: "a", status: "active" },
-      { id: "a", status: "active" },
-      { id: "a", status: "deleted" },
-      { id: "b", status: "active" },
-      { id: "b", status: "active" },
+      { id: "pair", status: "active" }, { id: "pair" },
+      { id: "triple", status: "active" }, { id: "triple", status: "active" }, { id: "triple", status: "active" },
+      { id: "stray", status: "active" }, { id: "stray", status: "active" }, { id: "stray", status: "deleted" },
+      { id: "mixed", status: "active" }, { id: "mixed", status: "archived" },
+      { id: "gone", status: "superseded" }, { id: "gone", status: "archived" },
+      { id: "solo", status: "archived" },
     ];
-    const groups = findDuplicateGroups(rows);
-    assert.deepEqual(findStrayNonActiveIds(rows, groups), ["a"]);
+    assert.deepEqual(findUnrepairableIds(rows), [
+      { id: "triple", statuses: ["active", "active", "active"] },
+      { id: "stray", statuses: ["active", "active", "deleted"] },
+      { id: "mixed", statuses: ["active", "archived"] },
+      { id: "gone", statuses: ["superseded", "archived"] },
+    ]);
   });
 
   it("buildDedupePlan schließt Anomalien von den Entscheidungen aus, zählt sie aber", () => {
@@ -149,7 +145,7 @@ describe("findDuplicateGroups / Anomalie-Erkennung", () => {
     const plan = buildDedupePlan(rows);
     assert.equal(plan.groupCount, 3);
     assert.deepEqual(plan.decisions.map((d) => d.id), ["clean"]);
-    assert.deepEqual([...plan.anomalyIds].sort(), ["stray", "triple"]);
+    assert.deepEqual(plan.anomalies.map((a) => a.id).sort(), ["stray", "triple"]);
   });
 
   it("buildDedupePlan liefert keine Entscheidungen und keine Anomalien für einen sauberen Store", () => {
@@ -157,7 +153,7 @@ describe("findDuplicateGroups / Anomalie-Erkennung", () => {
     const plan = buildDedupePlan(rows);
     assert.equal(plan.groupCount, 0);
     assert.deepEqual(plan.decisions, []);
-    assert.deepEqual(plan.anomalyIds, []);
+    assert.deepEqual(plan.anomalies, []);
   });
 });
 

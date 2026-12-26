@@ -99,12 +99,12 @@ events ["first:start:1","second:start:2","first:end:2","second:end:1"]
 
 **Ursache:** `deriveDeliveryFromChannelConfig()` filtert nur nach Agent, Channel und Account. Ein vorhandenes `match.peer` wird ignoriert. Danach wird der einzige `account.allowFrom`-Wert als Outbound-Chat-Ziel verwendet.
 
-**Auswirkung:** Bei einer Bindung wie `peer: {kind: "group", id: "-100123"}` und einem einzigen autorisierten Admin `allowFrom: [55736530]` wird der Afterthought-Cron aktiviert und an die private User-ID `55736530` statt an den gebundenen Gruppen-Peer geplant. Das kann gruppenbezogenen Workspace-Inhalt falsch zustellen. OpenClaw dokumentiert `allowFrom` primär als menschliche Sender-ID; eine explizite Telegram-Gruppenzustellung verwendet die negative Gruppen-Chat-ID.
+**Auswirkung:** Bei einer Bindung wie `peer: {kind: "group", id: "-100123"}` und einem einzigen autorisierten Admin `allowFrom: [55500111]` wird der Afterthought-Cron aktiviert und an die private User-ID `55500111` statt an den gebundenen Gruppen-Peer geplant. Das kann gruppenbezogenen Workspace-Inhalt falsch zustellen. OpenClaw dokumentiert `allowFrom` primär als menschliche Sender-ID; eine explizite Telegram-Gruppenzustellung verwendet die negative Gruppen-Chat-ID.
 
 **Reproduktion:** Der Pure-Function-PoC ergab für genau diese Config:
 
 ```text
-groupPeerMisdelivery {"channel":"telegram","to":"55736530","accountId":"main"}
+groupPeerMisdelivery {"channel":"telegram","to":"55500111","accountId":"main"}
 ```
 
 **Gegenprüfung:** Für eine reine Account-/DM-Bindung kann ein einzelner `allowFrom`-Owner ein sinnvoller Proaktiv-DM-Empfänger sein. Der Fehler ist das ungeprüfte Gleichsetzen auch bei einer engeren Peer-Bindung.

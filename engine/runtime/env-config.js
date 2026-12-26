@@ -5,8 +5,7 @@
  * imports what the host registration still uses and re-exports the public names.
  */
 
-import { closeSync, fstatSync, openSync, readSync } from "node:fs";
-import { generateSummary as libGenerateSummary } from "../../lib/text-utils.js";
+import { generateSummary as libGenerateSummary, sliceUtf16Safe } from "../../lib/text-utils.js";
 import { safeWarnLlmFailure } from "../../lib/llm-failure.js";
 import { LLM_RESULT_CACHE_PURPOSES, withLlmCallContext, withLlmResultCacheContext } from "../../lib/llm-result-cache.js";
 import { callLlm } from "./llm-calls.js";
@@ -63,25 +62,6 @@ function commandOption(tokens = [], flag, fallback = "") {
 // generateSummary kommt jetzt aus lib/text-utils.js — re-export für Tests
 const generateSummary = libGenerateSummary;
 
-// Liest die ersten `maxBytes` einer Datei synchron als String.
-// Verwendet explizite Datei-Handles, um große Dateien nicht komplett in den
-// Speicher zu laden (P1 Performance-Audit H1).
-function readFileHeadSync(path, maxBytes = 8192) {
-  let fd;
-  try {
-    fd = openSync(path, "r");
-    const size = fstatSync(fd).size;
-    const toRead = Math.min(size, maxBytes);
-    const buf = Buffer.alloc(toRead);
-    const bytesRead = readSync(fd, buf, 0, toRead, 0);
-    return buf.toString("utf8", 0, bytesRead);
-  } catch (_) {
-    return "";
-  } finally {
-    if (typeof fd === "number") closeSync(fd);
-  }
-}
-
 // ============================================================================
 // LLM-based summarization for long messages (auto-capture)
 // ============================================================================
@@ -118,7 +98,7 @@ async function summarizeForCapture(text, maxChars, llmCfg, logger, agentId, call
     safeWarnLlmFailure(logger, "capture-summary.llm", e, { fallback: "truncate" });
   }
   // Fallback: truncate if LLM fails
-  return text.slice(0, maxChars);
+  return sliceUtf16Safe(text, 0, maxChars);
 }
 
 // Baut eine querySummarizer-Funktion für runRecallPipeline.
@@ -155,4 +135,4 @@ function makeQuerySummarizer(llmCfg, logger, agentId, callContext = {}) {
   };
 }
 
-export { resolveEnvVars, resolveOptionalEnvVars, resolveConfiguredApiKey, normalizedLlmErrorClass, commandOption, generateSummary, readFileHeadSync, summarizeForCapture, makeQuerySummarizer };
+export { resolveEnvVars, resolveOptionalEnvVars, resolveConfiguredApiKey, normalizedLlmErrorClass, commandOption, generateSummary, summarizeForCapture, makeQuerySummarizer };

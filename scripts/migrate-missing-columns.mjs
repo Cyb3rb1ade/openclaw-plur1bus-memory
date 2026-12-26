@@ -13,95 +13,43 @@
  *   1 = Fehler (Tabelle nicht gefunden, addColumns nicht unterstützt, etc.)
  */
 
-import { existsSync, lstatSync, readdirSync } from "node:fs";
-import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
-import { resolveInside, safeAgentId } from "../lib/sql-safety.js";
+import { existsSync, lstatSync } from "node:fs";
+import { basename, dirname, resolve } from "node:path";
+import { memoryColumns } from "../lib/memory-columns.js";
+import { resolveEmbeddingGenerationLayout } from "../lib/reembedding/generation-layout.js";
+import { resolveNamespaceLayout } from "../lib/namespace-config.js";
+import { resolveInside } from "../lib/sql-safety.js";
+import { configuredStoreRoot, openclawStateDir, readPluginConfigFile } from "../lib/store-location.js";
+import { listAgentTables } from "./lib/agent-tables.mjs";
+import { parseScriptArgs } from "./lib/cli-args.mjs";
 
 async function getLanceDB() {
   const lancedb = await import("@lancedb/lancedb");
   return lancedb;
 }
 
-const DEFAULT_DB_PATH = join(homedir(), ".openclaw", "memory", "lancedb-namespaced");
 const TABLE_NAME = "memories";
+// Directories the plugin keeps next to the agents; without a table they are no target.
+const NON_AGENT_DIRS = new Set(["generations", "embedding-cache-v2", "llm-result-cache-v1"]);
 
-const ALL_COLUMNS = [
-  { name: "summary", valueSql: "''" },
-  { name: "origin", valueSql: "'dm'" },
-  { name: "mergedFrom", valueSql: "'[]'" },
-  { name: "expiresAt", valueSql: "0" },
-  { name: "storedBy", valueSql: "''" },
-  { name: "sourceTurnId", valueSql: "''" },
-  { name: "sourceMessageId", valueSql: "''" },
-  { name: "sourceMessageRole", valueSql: "''" },
-  { name: "sourceTimestamp", valueSql: "0" },
-  { name: "sourceUrl", valueSql: "''" },
-  { name: "evidenceQuote", valueSql: "''" },
-  { name: "scope", valueSql: "'agent-private'" },
-  { name: "type", valueSql: "'memory'" },
-  { name: "confirmed", valueSql: "false" },
-  { name: "emotionalValence", valueSql: "''" },
-  { name: "emotionalIntensity", valueSql: "0.0" },
-  { name: "emotionalDominant", valueSql: "'neutral'" },
-  { name: "moodContextAtCapture", valueSql: "''" },
-  { name: "replayCount", valueSql: "0" },
-  { name: "lastReplayed", valueSql: "0" },
-  { name: "retrievalCount", valueSql: "0" },
-  { name: "lastRetrievedAt", valueSql: "0" },
-  { name: "memoryStrength", valueSql: "1.0" },
-  { name: "halfLifeDays", valueSql: "30" },
-  { name: "lastStrengthenedAt", valueSql: "0" },
-  { name: "lastDynamicsAt", valueSql: "0" },
-  { name: "memoryClass", valueSql: "'standard'" },
-  { name: "neverForget", valueSql: "0" },
-  { name: "coreMemoryScore", valueSql: "0.0" },
-  { name: "coreMemoryReason", valueSql: "''" },
-  { name: "versionNumber", valueSql: "1" },
-  { name: "previousVersion", valueSql: "''" },
-  { name: "supersededBy", valueSql: "''" },
-  { name: "updateSource", valueSql: "''" },
-  { name: "updateEvidence", valueSql: "''" },
-  { name: "reconsolidationConfidence", valueSql: "0.0" },
-  { name: "status", valueSql: "'active'" },
-  { name: "versionCreatedAt", valueSql: "0" },
-  { name: "updatedAt", valueSql: "0" },
-  { name: "memoryKind", valueSql: "'memory'" },
-  { name: "reminderStatus", valueSql: "''" },
-  { name: "remindAt", valueSql: "0" },
-  { name: "remindedAt", valueSql: "0" },
-  { name: "dispatchedAt", valueSql: "0" },
-  { name: "acknowledgedAt", valueSql: "0" },
-  { name: "cancelledAt", valueSql: "0" },
-  { name: "reminderKey", valueSql: "''" },
-  { name: "dispatchCount", valueSql: "0" },
-  { name: "lastDispatchAttemptAt", valueSql: "0" },
-  { name: "nextDispatchAttemptAt", valueSql: "0" },
-  { name: "workspaceKey", valueSql: "''" },
-];
+function defaultWriter() {
+  const home = openclawStateDir();
+  const config = readPluginConfigFile(home);
+  const base = configuredStoreRoot(config, home);
+  const namespaceLayout = resolveNamespaceLayout(base, config?.namespaces, { explicit: config?.namespaces != null });
+  return resolveEmbeddingGenerationLayout({ stateRoot: base, namespaceLayout, selection: config?.reembedding }).activeRoot;
+}
 
 function selectDefaultTargets(base) {
   if (!existsSync(base)) throw new Error(`LanceDB-Basispfad nicht gefunden: ${base}`);
   if (lstatSync(base).isSymbolicLink()) throw new Error(`Unsicherer LanceDB-Basispfad (Symlink): ${base}`);
   const resolvedBase = resolveInside(base);
-  const targets = [];
-  const rejected = [];
-
-  for (const entry of readdirSync(resolvedBase, { withFileTypes: true })) {
-    if (entry.isSymbolicLink()) {
-      rejected.push({ label: entry.name, error: "unsicheres Symlink-Ziel außerhalb der per-Agent-Auswahl" });
-      continue;
-    }
-    if (!entry.isDirectory()) continue;
-    try {
-      const agentId = safeAgentId(entry.name);
-      targets.push({ label: agentId, dbPath: resolveInside(resolvedBase, agentId) });
-    } catch (error) {
-      rejected.push({ label: entry.name, error: error.message });
-    }
-  }
-
-  return { targets, rejected };
+  const { agents, skipped, withoutTable, links } = listAgentTables(resolvedBase);
+  // An agent folder without a table stays a target: that its table is missing is reported as an error.
+  const targets = [...agents, ...withoutTable.filter((name) => !NON_AGENT_DIRS.has(name))].sort()
+    .map((agentId) => ({ label: agentId, dbPath: resolveInside(resolvedBase, agentId) }));
+  const rejected = links.map((label) => ({ label, error: "unsicheres Symlink-Ziel außerhalb der per-Agent-Auswahl" }));
+  return { targets, rejected, skipped };
 }
 
 function selectExplicitTarget(inputPath) {
@@ -111,12 +59,12 @@ function selectExplicitTarget(inputPath) {
   if (targetStat.isSymbolicLink()) throw new Error(`Unsicherer expliziter LanceDB-Symlink: ${absolutePath}`);
   if (!targetStat.isDirectory()) throw new Error(`Expliziter LanceDB-Pfad ist kein Verzeichnis: ${absolutePath}`);
   const dbPath = resolveInside(dirname(absolutePath), basename(absolutePath));
-  return { targets: [{ label: dbPath, dbPath }], rejected: [] };
+  return { targets: [{ label: dbPath, dbPath }], rejected: [], skipped: [] };
 }
 
 async function migrateTarget(lancedb, { label, dbPath }) {
   console.log(`\n[migrate] Ziel ${label}: ${dbPath}`);
-  let db;
+  let db, table;
   let ok = false;
   try {
     db = await lancedb.connect(dbPath);
@@ -124,11 +72,14 @@ async function migrateTarget(lancedb, { label, dbPath }) {
     if (!tables.includes(TABLE_NAME)) {
       throw new Error(`Tabelle '${TABLE_NAME}' nicht gefunden (verfügbar: ${tables.join(", ") || "keine"})`);
     }
-    const table = await db.openTable(TABLE_NAME);
+    table = await db.openTable(TABLE_NAME);
     const beforeRows = await table.countRows();
     const schema = await table.schema();
+    const text = schema.fields.find(field => field.name === "text");
+    if (!text?.type) throw new Error("Missing authoritative text field");
+    const columns = memoryColumns(text.type).map(({ securityCritical, ...column }) => column);
     const fieldNames = new Set(schema.fields.map((field) => field.name));
-    const missing = ALL_COLUMNS.filter((column) => !fieldNames.has(column.name));
+    const missing = columns.filter((column) => !fieldNames.has(column.name));
 
     let added = 0;
     let failed = 0;
@@ -145,7 +96,7 @@ async function migrateTarget(lancedb, { label, dbPath }) {
 
     const verifySchema = await table.schema();
     const verifyFieldNames = new Set(verifySchema.fields.map((field) => field.name));
-    const stillMissing = ALL_COLUMNS.filter((column) => !verifyFieldNames.has(column.name));
+    const stillMissing = columns.filter((column) => !verifyFieldNames.has(column.name));
     const afterRows = await table.countRows();
     if (afterRows !== beforeRows) {
       throw new Error(`Zeilenprüfung fehlgeschlagen: vorher ${beforeRows}, nachher ${afterRows}`);
@@ -159,6 +110,7 @@ async function migrateTarget(lancedb, { label, dbPath }) {
   } catch (error) {
     console.error(`[migrate] ${label} FEHLER: ${error.message}`);
   } finally {
+    try { await table?.close(); } catch { ok = false; }
     if (db) {
       try {
         await db.close();
@@ -172,16 +124,17 @@ async function migrateTarget(lancedb, { label, dbPath }) {
 }
 
 async function main() {
-  const explicitPath = process.argv[2];
+  const [explicitPath] = parseScriptArgs(process.argv.slice(2), {}, { positionals: 1 }).positionals;
   let selection;
   try {
-    selection = explicitPath ? selectExplicitTarget(explicitPath) : selectDefaultTargets(DEFAULT_DB_PATH);
+    selection = explicitPath ? selectExplicitTarget(explicitPath) : selectDefaultTargets(defaultWriter());
   } catch (error) {
     console.error(`[migrate] FEHLER: ${error.message}`);
     process.exit(1);
   }
 
   const lancedb = await getLanceDB();
+  if (selection.skipped.length > 0) console.log(`[migrate] übersprungen, kein Agentenname: ${selection.skipped.join(", ")}`);
   let failed = selection.rejected.length;
   for (const rejection of selection.rejected) {
     console.error(`[migrate] ${rejection.label} FEHLER: ${rejection.error}`);

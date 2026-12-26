@@ -18,8 +18,9 @@ import { withTimeout } from "../../lib/with-timeout.js";
 import { planUnsafeDirectCronDisables } from "../../lib/setup/feature-cron-plan.js";
 import { describeFeatureCronBootstrapResult, shouldRunCronBootstrap } from "../../lib/setup/feature-cron-bootstrap.js";
 import { PLUGIN_ROOT, PLUGIN_VERSION } from "../../lib/plugin-meta.js";
-import { featureCronsMarkerPath, parseFeatureCronBootstrapLastPlanCreateCount, resetFeatureCronsHintCache } from "../../lib/feature-crons-hint.js";
+import { featureCronsMarkerPath, parseFeatureCronBootstrapLastPlanCreateCount, recordFeatureCronsSetup, resetFeatureCronsHintCache } from "../../lib/feature-crons-hint.js";
 import { describeError } from "../../lib/log-redact.js";
+import { agentsWithQueuedChats } from "../../lib/post-turn-queue.js";
 
 function resolveNeoHooksConfig(api, commandConfig) {
   try {
@@ -94,7 +95,9 @@ async function reconcileUnsafeDirectCronsWithService(api, gatewayContext) {
     return { available: true, disabled: 0, failed: 1 };
   }
 
-  const unsafeJobs = planUnsafeDirectCronDisables(jobs);
+  const skipped = [];
+  const unsafeJobs = planUnsafeDirectCronDisables(jobs, { skipped });
+  for (const job of skipped) api.logger?.warn?.("plur1bus-feature-crons: feature_manual_check " + job.id);
   let disabled = 0;
   let failed = 0;
   for (const job of unsafeJobs) {
@@ -131,7 +134,8 @@ async function reconcileUnsafeDirectCronsWithService(api, gatewayContext) {
  *
  * Throttled via the same marker file the doctor/status hint reads
  * (see shouldRunCronBootstrap): skipped when a successful run for the current
- * plugin version happened in the last 20h. Host-patch failure forces the
+ * plugin version happened in the last 20h, unless a chat waits in the queue of
+ * an agent without a channel that this run did not know about. Host-patch failure forces the
  * safety run regardless of the marker.
  */
 async function runDeferredFeatureCronBootstrap(api, {
@@ -150,9 +154,25 @@ async function runDeferredFeatureCronBootstrap(api, {
     marker = null;
   }
 
-  if (!force && !shouldRunCronBootstrap(marker, { pluginVersion: PLUGIN_VERSION })) {
+  let waitingAgents = [];
+  try {
+    const hostConfig = runtimeIfUsable(api)?.config?.current?.() ?? api.config;
+    if (hostConfig) waitingAgents = agentsWithQueuedChats(baseDbPath, hostConfig, { logger: api.logger });
+  } catch (err) {
+    api.logger?.warn?.(`plur1bus-feature-crons: queues of agents without a channel not checked: ${describeError(err)}`);
+  }
+
+  if (!force && !shouldRunCronBootstrap(marker, { pluginVersion: PLUGIN_VERSION, waitingAgents })) {
     api.logger?.debug?.("plur1bus-feature-crons: deferred bootstrap skipped (recent run recorded)");
     return { ok: true, safetyPending: false, attempts: 0 };
+  }
+  if (marker && waitingAgents.length > 0) {
+    // Recorded before the run: one that fails must not repeat at every start.
+    try {
+      writeJsonAtomic(markerPath, { ...marker, postTurnAgents: [...new Set([...(marker.postTurnAgents ?? []), ...waitingAgents])].sort() }, { pretty: true });
+    } catch (err) {
+      api.logger?.warn?.(`plur1bus-feature-crons: marker write failed: ${describeError(err)}`);
+    }
   }
 
   const scriptPath = join(PLUGIN_ROOT, "scripts", "setup-feature-crons.mjs");
@@ -193,7 +213,7 @@ async function runDeferredFeatureCronBootstrap(api, {
         child.on("close", (code) => resolvePromise(code === 0));
       });
     } catch (err) {
-      api.logger?.debug?.(`plur1bus-feature-crons: deferred bootstrap spawn failed: ${err?.message || err}`);
+      api.logger?.debug?.(`plur1bus-feature-crons: deferred bootstrap spawn failed: ${describeError(err)}`);
     }
 
     let parsedResult = null;
@@ -205,25 +225,22 @@ async function runDeferredFeatureCronBootstrap(api, {
 
     if (ok) {
       const lastPlanCreateCount = parseFeatureCronBootstrapLastPlanCreateCount(stdout);
+      const reported = Array.isArray(parsedResult?.postTurnAgents) ? parsedResult.postTurnAgents : [];
+      const postTurnAgents = [...new Set([...waitingAgents, ...reported])].sort();
       try {
-        writeJsonAtomic(
-          markerPath,
-          {
-            pluginVersion: PLUGIN_VERSION,
-            lastRunAt: new Date().toISOString(),
-            ...(lastPlanCreateCount !== undefined ? { lastPlanCreateCount } : {}),
-          },
-          { pretty: true },
-        );
+        recordFeatureCronsSetup(baseDbPath, { lastPlanCreateCount, postTurnAgents });
       } catch (err) {
-        api.logger?.debug?.(`plur1bus-feature-crons: marker write failed: ${err?.message || err}`);
+        api.logger?.debug?.(`plur1bus-feature-crons: marker write failed: ${describeError(err)}`);
       }
       resetFeatureCronsHintCache();
       api.logger?.info?.(
         `plur1bus-feature-crons: deferred bootstrap ran (ok=${ok}${lastPlanCreateCount !== undefined ? `, planCreateCount=${lastPlanCreateCount}` : ""})`,
       );
-      if (lastPlanCreateCount > 0) {
-        const detail = describeFeatureCronBootstrapResult(parsedResult);
+      const pending = lastPlanCreateCount > 0
+        || (Array.isArray(parsedResult?.results) && parsedResult.results.some((result) => result?.ok === false));
+      const skip = parsedResult?.plan?.skip;
+      if (pending || (Array.isArray(skip) && skip.some(entry => entry?.representativeChanged))) {
+        const detail = describeFeatureCronBootstrapResult(pending ? parsedResult : { plan: { skip } });
         if (detail) api.logger?.info?.(`plur1bus-feature-crons: pending ${detail}`);
       }
     } else {

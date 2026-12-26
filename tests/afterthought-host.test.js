@@ -251,6 +251,21 @@ test("does not mirror an adapter's explicit not_sent result", async () => {
   assert.equal(state.appended.length, 0);
 });
 
+test("N27-1-1 rejects ok:false and false receipts as not_sent without mirroring or marking uncertain", async () => {
+  for (const receipt of [
+    false,
+    { ok: false, messageId: "placeholder-id" },
+    { channel: "telegram", ok: false, messageId: "" },
+  ]) {
+    const { host, state } = fixture({ receipt });
+    await host.readConversation(session);
+    const result = await host.deliver(session, { text: "Follow-up", idempotencyKey: "key" });
+    assert.deepEqual(result, { sent: false, reason: "not_sent" });
+    assert.equal(state.appended.length, 0);
+    assert.equal(state.contextNotes.length, 0);
+  }
+});
+
 test("refuses delivery when the public provider-context writer is unavailable", async () => {
   const { host, state } = fixture({ missingContextWriter: true });
   await host.readConversation(session);

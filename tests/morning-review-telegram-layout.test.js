@@ -14,8 +14,8 @@ const note = (target, text, risk = "low") => ({
 const linkFinding = (file) => ({ severity: "warning", code: "generated_link_review", message: `link ${file}` });
 
 const morning = (items, findings = []) => ({
-  bundle: { createdAt: "2026-11-07T08:00:00.000Z" },
-  items,
+  bundle: { bundleId: "rb-123", status: "pending_user_review", createdAt: "2026-11-07T08:00:00.000Z" },
+  items: items.map((item, id) => ({ ...item, id })),
   morningReview: true,
   maintenance: { findings },
 });
@@ -60,7 +60,7 @@ describe("Morgen-Review: Telegram-Layout", () => {
 
   it("verweist auf einen echten Befehl", () => {
     const text = reviewBundleSummary(morning(items), "PLUR1BUS Morning Review");
-    assert.match(text, /👉 Übernehmen: \/plur1bus review quickapply/);
+    assert.match(text, /👉 Übernehmen: \/plur1bus review quickapply rb-123/);
     assert.doesNotMatch(text, /approve low-risk → apply/);
   });
 

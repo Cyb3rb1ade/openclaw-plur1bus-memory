@@ -14,6 +14,7 @@ import assert from "node:assert";
 import { mkdtempSync, writeFileSync, mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createHash } from "node:crypto";
 import { readMemoryNotes, buildRecordIndex } from "../lib/obsidian/record-index.js";
 import {
   formatLinkTarget,
@@ -284,6 +285,21 @@ describe("graph-link-writer: writeGraphLinks", () => {
     assert.strictEqual(result.updated, 0);
   });
 
+  it("keeps a graph block without an unambiguous checksum byte-for-byte", async () => {
+    const vault = makeVault();
+    const record = { plur1bus_id: "dec-003", plur1bus_type: "decision", path: "records/decisions/dec-003.md" };
+    const path = join(vault, "plur1bus", record.path);
+    const hash = "sha256:" + createHash("sha256").update("Private").digest("hex");
+    for (const attr of ["", ' hash=""', ` data-hash="${hash}"`, ` hash="${hash}" hash="other"`]) {
+      const manual = `# Notes\n<!-- plur1bus:managed:start id="graph-links" version="4.2.18"${attr} -->\nPrivate\n<!-- plur1bus:managed:end -->\n`;
+      writeFileSync(path, manual);
+      const result = await writeGraphLinks({ vaultPath: vault }, [record]);
+      assert.deepStrictEqual(result.conflicts, ["dec-003"]);
+      assert.strictEqual(result.updated, 0);
+      assert.strictEqual(readFileSync(path, "utf8"), manual);
+    }
+  });
+
   it("detects conflict when block was manually edited", async () => {
     const vault = makeVault();
     const record = {
@@ -303,6 +319,29 @@ describe("graph-link-writer: writeGraphLinks", () => {
     assert.strictEqual(result.updated, 0);
     const content = readFileSync(join(vault, "plur1bus/records/decisions/dec-003.md"), "utf8");
     assert.match(content, /manually edited/);
+  });
+
+  it("O-20 never logs raw file paths for graph-link conflicts without a record ID", async () => {
+    const vault = makeVault();
+    const secretRelPath = "records/decisions/private-diary-secret-o20.md";
+    const record = {
+      plur1bus_type: "decision",
+      path: secretRelPath,
+      title: "Conflicted",
+      memoryIds: [],
+      sourceRefs: [],
+    };
+    const tampered = `# Conflicted\n\n<!-- plur1bus:managed:start id="graph-links" version="4.2.18" hash="sha256:badhash" -->\n- manually edited\n<!-- plur1bus:managed:end -->\n`;
+    writeNote(vault, `plur1bus/${secretRelPath}`, tampered);
+    const warnings = [];
+    const result = await writeGraphLinks({ vaultPath: vault, reviewRoot: "plur1bus" }, [record], {
+      logger: { warn: (msg) => warnings.push(String(msg)) },
+    });
+    assert.strictEqual(result.conflicts.length, 1);
+    assert.ok(!result.conflicts[0].includes("private-diary-secret-o20"));
+    assert.match(result.conflicts[0], /^record:[a-f0-9]{12}$/);
+    assert.ok(warnings.length >= 1);
+    assert.ok(warnings.every((line) => !line.includes("private-diary-secret-o20")));
   });
 
   it("skips unreadable note paths without aborting the batch", async () => {
@@ -834,5 +873,87 @@ describe("readMemoryNotes", () => {
     assert.ok(index.byMemoryId[uuid], `byMemoryId should contain ${uuid}`);
     assert.strictEqual(index.byMemoryId[uuid].memory_id, uuid);
     assert.strictEqual(index.byMemoryId[uuid].title, "A Memory");
+  });
+
+  it("N15-5-8 hashes plur1bus_id values containing path separators in graph-link conflict logs", async () => {
+    const vault = makeTempDir("plur1bus-n15-5-8-");
+    const recDir = join(vault, "plur1bus", "records", "sources");
+    mkdirSync(recDir, { recursive: true });
+    writeFileSync(
+      join(recDir, "bad.md"),
+      [
+        "# Private Note",
+        '<!-- plur1bus:managed:start id="graph-links" version="4.2.18" hash="sha256:0000000000000000" -->',
+        "- manual tamper",
+        "<!-- plur1bus:managed:end -->",
+      ].join("\n"),
+      "utf8",
+    );
+    const warnings = [];
+    const rawConfig = { vaultPath: vault, reviewRoot: "plur1bus" };
+    const result = await writeGraphLinks(rawConfig, [{
+      plur1bus_id: "notes/privat/plan.md",
+      plur1bus_type: "source",
+      path: "records/sources/bad.md",
+      title: "Private Note",
+      memoryIds: [],
+      sourceRefs: [],
+    }], {
+      logger: { warn: (msg) => warnings.push(String(msg)) },
+    });
+    assert.ok(result.conflicts.length >= 1);
+    assert.ok(warnings.length >= 1, "expected conflict warning");
+    assert.ok(warnings.every((w) => !w.includes("notes/privat/plan.md")), `conflict warning leaked path-like id: ${warnings.join("\n")}`);
+    assert.ok(warnings.some((w) => /record:[0-9a-f]{12}/.test(w)), `expected hashed record id: ${warnings.join("\n")}`);
+  });
+
+  it("N20-4-7 escapes truncated or unclosed managed markers in graph-link titles and rejects corrupted managed output", async () => {
+    const { replaceManagedBlock, validTaskMarkers } = await import("../lib/obsidian/managed-blocks.js");
+    const vault = makeTempDir("plur1bus-n20-4-7-");
+    const recDir = join(vault, "plur1bus", "records", "sources");
+    const decDir = join(vault, "plur1bus", "records", "decisions");
+    mkdirSync(recDir, { recursive: true });
+    mkdirSync(decDir, { recursive: true });
+
+    const maliciousTarget = {
+      plur1bus_id: "src-evil",
+      plur1bus_type: "source",
+      path: "records/sources/src-evil.md",
+      summary: "Short prefix before <!-- plur1bus:managed:start id=\"evil\" --> tail",
+      memoryIds: [],
+      sourceRefs: [],
+    };
+    const hostRecord = {
+      plur1bus_id: "dec-host",
+      plur1bus_type: "decision",
+      path: "records/decisions/dec-host.md",
+      title: "Host Decision",
+      memoryIds: [],
+      sourceRefs: ["src-evil"],
+    };
+    writeFileSync(join(recDir, "src-evil.md"), "# Evil\n", "utf8");
+    writeFileSync(join(decDir, "dec-host.md"), "# Host Decision\n", "utf8");
+
+    const rawConfig = { vaultPath: vault, reviewRoot: "plur1bus" };
+    const first = await writeGraphLinks(rawConfig, [hostRecord, maliciousTarget]);
+    assert.strictEqual(first.updated, 1);
+    assert.strictEqual(first.conflicts.length, 0);
+    const written = readFileSync(join(decDir, "dec-host.md"), "utf8");
+    assert.strictEqual(validTaskMarkers(written, { taskFile: false }), true);
+    assert.ok(written.includes("&lt;!-- plur1bus:managed:"));
+
+    // Second run must stay clean and idempotent (not blocked by managed_block_structure).
+    const second = await writeGraphLinks(rawConfig, [hostRecord, maliciousTarget]);
+    assert.strictEqual(second.updated, 0);
+    assert.strictEqual(second.unchanged, 2);
+    assert.strictEqual(second.conflicts.length, 0);
+
+    // Defense in depth: replaceManagedBlock rejects any body containing raw managed markers.
+    const rejected = replaceManagedBlock("# Note\n", {
+      id: "graph-links",
+      body: "evil <!-- plur1bus:managed:end --> break",
+    });
+    assert.strictEqual(rejected.changed, false);
+    assert.strictEqual(rejected.conflict?.type, "managed_block_structure");
   });
 });

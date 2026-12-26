@@ -16,7 +16,7 @@ import { makeTempDir } from "./helpers/temp-dir.js";
 import { sha256TextVector } from "./helpers/text-vector.js";
 
 const VECTOR_DIM = 384;
-const OWNER_ID = "55736530";
+const OWNER_ID = "55500111";
 const FOREIGN_USER_ID = "99887766";
 const OWNER_DM_SESSION = `agent:conf-agent:telegram:default:direct:${OWNER_ID}`;
 const FOREIGN_DM_SESSION = `agent:conf-agent:telegram:default:direct:${FOREIGN_USER_ID}`;
@@ -124,6 +124,8 @@ describe("memory_forget cross-chat confidentiality & deletion authorization", ()
         workspaceKey: workspaceDir,
         scope: "agent-private",
         status: row.status || "active",
+        memoryKind: row.memoryKind || "memory",
+        reminderStatus: row.reminderStatus || "",
       });
     } finally {
       await db.shutdown();
@@ -247,6 +249,32 @@ describe("memory_forget cross-chat confidentiality & deletion authorization", ()
     assert.equal((await readMemory(legacyDmId)).status, "active");
   });
 
+  for (const byId of [false, true]) it("N52-2-2 keep pending reminders out of memory_forget, byId=" + byId, async () => {
+    const id = randomUUID();
+    const text = "Upcoming appointment " + id;
+    await seedRow({ id, text, sessionKey: OWNER_DM_SESSION, memoryKind: "reminder", reminderStatus: "pending" });
+    const tool = forgetToolFor({ sessionKey: OWNER_DM_SESSION, chatKind: "direct", messageChannel: "telegram",
+      agentAccountId: "default", requesterSenderId: OWNER_ID });
+    const res = await tool.execute("keep-reminder", byId ? { memoryId: id } : { query: text });
+    assert.equal(res.content[0].text, "No matching memory found.");
+    assert.equal((await readMemory(id)).status, "active");
+  });
+
+  it("N52-2-10 read past 25 expired candidates before attempting audit recovery", async t => {
+    const id = randomUUID();
+    const text = "Meeting records " + id;
+    await seedRow({ id, text, sessionKey: OWNER_DM_SESSION });
+    const card = await readMemory(id);
+    const rows = Array.from({ length: 25 }, () => ({ ...card, id: randomUUID(), expiresAt: 1 }));
+    rows.push(card);
+    t.mock.method(MemoryDB.prototype, "search", async (_vector, limit) =>
+      rows.slice(0, limit).map(entry => ({ entry, score: 1 })));
+    const tool = forgetToolFor({ sessionKey: OWNER_DM_SESSION, chatKind: "direct", messageChannel: "telegram",
+      agentAccountId: "default", requesterSenderId: OWNER_ID });
+    const res = await tool.execute("forget-current", { query: text });
+    assert.equal(res.content[0].text, "Forgotten: " + id + " (tombstoned).");
+  });
+
   it("allows verified owner DM to delete own memories without leaking raw text and logs trusted principal in audit", async () => {
     const singleId = randomUUID();
     const singleText = `sensitive owner note ${randomUUID()}`;
@@ -307,6 +335,20 @@ describe("memory_forget cross-chat confidentiality & deletion authorization", ()
     assert.match(evt.actorPrincipal, /^user:v1:[a-f0-9]{64}$/);
     assert.equal(evt.text, undefined);
     assert.equal(evt.card, undefined);
+  });
+
+  it("N60-F-1 a lone hit that the query does not name is offered, not forgotten", async () => {
+    const id = randomUUID();
+    const query = "Rasenmäher " + randomUUID();
+    await seedRow({ id, text: "Garagentor: Code 4711", sessionKey: OWNER_DM_SESSION, vector: textVector(query) });
+    const tool = forgetToolFor({ sessionKey: OWNER_DM_SESSION, chatKind: "direct", messageChannel: "telegram",
+      agentAccountId: "default", requesterSenderId: OWNER_ID });
+    const offered = await tool.execute("lone-hit", { query });
+    assert.match(offered.content[0].text, new RegExp(`^Found 1 candidates\\. Specify memoryId:\\n${id}`));
+    assert.equal((await readMemory(id)).status, "active");
+    assert.match((await tool.execute("by-id", { memoryId: id })).content[0].text, /forgotten \(tombstoned\)/);
+    const deleted = await tool.execute("lone-deleted-hit", { query });
+    assert.equal(deleted.content[0].text, `Found 1 already-forgotten candidates. Specify memoryId:\n${id}`);
   });
 
   it("enforces recall confidentiality for foreign group memories even in verified owner DM", async () => {

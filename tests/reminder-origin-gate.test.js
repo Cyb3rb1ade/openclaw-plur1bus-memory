@@ -251,7 +251,7 @@ test("queued DB rows supply origin and only queued delivered IDs are removed", a
 test("a queued nudge preserves a failed dispatch's scheduled external retry", async () => {
   const f = fixture();
   const nextDispatchAttemptAt = Date.now() + 60_000;
-  const row = f.seed(ownerDm, { reminderStatus: "failed", nextDispatchAttemptAt });
+  const row = f.seed(ownerDm, { reminderStatus: "failed", dispatchedAt: -3, nextDispatchAttemptAt });
   await f.queue(row);
   assert.match(await f.deliver(ownerDm, "42"), /Review the delivery schedule/);
   assert.equal(row.reminderStatus, "failed");
@@ -316,9 +316,9 @@ test("cancellation during the reminder read leaves the table and queue untouched
   assert.deepEqual(await f.pendingBytes(), before);
 });
 
-function reminderCommands(f, workspace = { workspaceDir: f.workspaceDir }) {
+function reminderCommands(f, workspace = { workspaceDir: f.workspaceDir }, baseDbPath) {
   const command = createPlur1busCommandRunner({
-    host: { logger: log }, pool: f.pool, cfg: { recall: { contextWeighting: { owners, enabled: false } } },
+    baseDbPath, host: { logger: log }, pool: f.pool, cfg: { timezone: "Europe/Berlin", recall: { contextWeighting: { owners, enabled: false } } },
     checkArgsLength: () => null, checkAuth: (_ctx, _options, commandCtx) => commandCtx.denied ? { text: "Denied" } : null,
     getNeoStore: () => ({}), resolveCommandLocale: () => ({ lang: "en" }),
     parsePlur1busArgs: ({ args }) => args.split(" "),
@@ -482,6 +482,24 @@ test("capture saves the inbound DM origin and proved principal, and rejects grou
   assert.equal(unproved?.ownerUserId, "");
 });
 
+for (const accountId of ["group", "channel"]) test("capture extracts private reminders on Telegram bot " + accountId, async t => {
+  const f = fixture();
+  const { internals } = engineFixture(t, f);
+  const sessionKey = "agent:main:telegram:" + accountId + ":direct:42";
+  const principal = resolveMemoryRequestContext({
+    agentId, channel: "telegram", accountId, sessionKey, userId: "42", chatKind: "private",
+  }).userPrincipal;
+  await internals.getCaptureTurn()({
+    success: true, turnId: randomUUID(), messages: [{ role: "user", content: "Check the latest delivery in 30 minutes." }],
+  }, { agentId, workspaceDir: f.workspaceDir, sessionKey, channel: "telegram", accountId, senderId: "42" },
+  { incognitoClassified: true, provedUserPrincipal: principal });
+  const reminders = f.rows.filter(row => row.memoryKind === "reminder");
+  assert.equal(reminders.length, 1);
+  assert.equal(reminders[0].origin, "dm");
+  assert.equal(reminders[0].sessionKey, sessionKey);
+  assert.equal(reminders[0].ownerUserId, principal);
+});
+
 test("full and minimal prompt recall independently exclude internal turns and deliver legacy to the proved owner with weighting disabled", async (t) => {
   const f = fixture();
   const { internals, host, stateDir } = engineFixture(t, f);
@@ -592,11 +610,326 @@ test("short prompts surface a bound Telegram delivery once without running embed
 
 test("a prompt waits for a planned Telegram dispatch and takes over after the final failure", async () => {
   const f = fixture();
-  const row = f.seed(ownerDm, { reminderStatus: "failed", reminderDeliveryChannel: "telegram",
+  const row = f.seed(ownerDm, { reminderStatus: "failed", dispatchedAt: -3, reminderDeliveryChannel: "telegram",
     dispatchCount: 1, nextDispatchAttemptAt: Date.now() + 120_000 });
   assert.equal(await f.deliver(ownerDm, "42", { canDispatch: () => true }), "");
   row.dispatchCount = 3;
   row.nextDispatchAttemptAt = 0;
   assert.match(await f.deliver(ownerDm, "42", { canDispatch: () => true }), /Review the delivery schedule/);
   assert.equal(row.reminderStatus, "presented");
+});
+
+for (const local of [false, true]) test("N34-2-4 a due external retry survives chat once, local=" + local, async t => {
+  const { runReminderDispatch } = await import("../lib/jobs/reminder-dispatch.js");
+  const { MemoryDB } = await import("../engine/store/memory-db.js");
+  const f = fixture();
+  const db = new MemoryDB(join(f.workspaceDir, "db"), 2);
+  t.after(() => db.shutdown());
+  const row = f.seed(ownerDm, { reminderStatus: "failed", dispatchedAt: -3, nextDispatchAttemptAt: Date.now() - 1,
+    vector: [1, 0], category: "fact", status: "active" });
+  await db.store(row);
+  await f.queue(row);
+  const deliver = () => deliverReminderNudge(db, f.args(ownerDm, "42"));
+  assert.match(await deliver(), /Review the delivery schedule/);
+  assert.equal((await db.getById(row.id)).reminderStatus, "failed");
+  assert.equal(await deliver(), "");
+  let calls = 0;
+  const result = await runReminderDispatch(db, agentId, { workspaceDir: f.workspaceDir, workspaceKey: f.workspaceDir,
+    deliveryMode: local ? "pending_only" : "host_callback", callApi: async () => ++calls });
+  assert.equal(result.failed, 0);
+  assert.equal(calls, local ? 0 : 1);
+  assert.equal((await db.getById(row.id)).reminderStatus, local ? "presented" : "dispatched");
+  assert.equal(await deliver(), "");
+  assert.deepEqual(await f.pending(), {});
+});
+
+test("N34-2-7 reminder list errors differ from a successful empty read", async () => {
+  const f = fixture();
+  const run = reminderCommands(f);
+  assert.match((await run("list")).text, /No open reminders/);
+  f.onQuery(() => { throw new Error("offline"); });
+  for (const args of ["list", "list all"]) assert.match((await run(args)).text, /Could not load reminders/);
+  f.pool.withAuthoritativeReadDb = async () => { throw new Error("offline"); };
+  assert.match((await run("list")).text, /Could not load reminders/);
+});
+
+for (const late of [false, true]) test("N34-2-8 remove only the cancelled occurrence, late=" + late, async () => {
+  const { TimeoutError } = await import("../lib/with-timeout.js");
+  const f = fixture();
+  const row = f.seed(ownerDm, { reminderStatus: "pending" });
+  const other = f.seed(otherDm, { reminderStatus: "pending" });
+  await f.queue(row);
+  await f.queue(other);
+  if (late) {
+    const update = f.db.table.update;
+    f.db.table.update = spec => { throw new TimeoutError("MemoryDB.reminder.cancel", 1, update(spec)); };
+  }
+  assert.match((await reminderCommands(f)("cancel " + row.id)).text, /cancelled/);
+  assert.deepEqual(Object.keys(await f.pending()), [other.id]);
+  await f.queue(row);
+  assert.equal(await f.deliver(ownerDm, "42"), "");
+  assert.deepEqual(Object.keys(await f.pending()), [other.id]);
+});
+
+test("N35-2-2 inbound chat cannot consume the external attempt before its outcome", async t => {
+  const { runReminderDispatch } = await import("../lib/jobs/reminder-dispatch.js");
+  const { MemoryDB } = await import("../engine/store/memory-db.js");
+  const f = fixture();
+  const db = new MemoryDB(join(f.workspaceDir, "db"), 2);
+  t.after(() => db.shutdown());
+  const row = f.seed(ownerDm, { vector: [1, 0], category: "fact", status: "active" });
+  await db.store(row);
+  const deliver = () => deliverReminderNudge(db, f.args(ownerDm, "42"));
+  let during;
+  const result = await runReminderDispatch(db, agentId, { workspaceDir: f.workspaceDir, workspaceKey: f.workspaceDir,
+    deliveryMode: "host_callback", callApi: async () => { during = await deliver(); return false; } });
+  assert.equal(during, "");
+  assert.equal(result.failed, 1);
+  const failed = await db.getById(row.id);
+  assert.equal(failed.reminderStatus, "failed");
+  assert.ok(Number(failed.nextDispatchAttemptAt) > Date.now());
+  assert.match(await deliver(), /Review the delivery schedule/);
+  assert.equal(await deliver(), "");
+});
+
+test("N35-2-6 reminder pages sort before limiting, with stable IDs for ties", async () => {
+  const f = fixture();
+  const run = reminderCommands(f);
+  const now = Date.now();
+  const later = Array.from({ length: 205 }, (_, i) =>
+    f.seed(ownerDm, { text: "Later-" + i, remindAt: now + 86400000 }));
+  const next = f.seed(ownerDm, { text: "Soon", remindAt: now + 1000 });
+  f.seed(otherDm, { text: "Other", remindAt: now });
+  later.sort((a, b) => a.id.localeCompare(b.id));
+  for (const view of ["list", "list all"]) {
+    const first = (await run(view)).text;
+    assert.ok(first.includes(next.id));
+    assert.ok(first.includes(later[8].id) && !first.includes(later[9].id));
+    assert.ok(first.includes("/plur1bus reminders " + view + " 2"));
+    assert.doesNotMatch(first, /Other/);
+    const second = (await run(view + " 2")).text;
+    assert.ok(second.includes(later[9].id) && !second.includes(later[8].id));
+    const last = (await run(view + " 21")).text;
+    assert.ok(last.includes(later.at(-1).id));
+    assert.ok(!last.includes(view + " 22"));
+  }
+});
+
+for (const late of [false, true]) for (const cancel of [false, true]) test("N36-2-3 interrupted presentation, late=" + late + " cancelled=" + cancel, async () => {
+  const { TimeoutError } = await import("../lib/with-timeout.js");
+  const f = fixture();
+  const controller = new AbortController();
+  const row = f.seed(ownerDm, { reminderStatus: late ? "pending" : "scheduled" });
+  if (late) await f.queue(row);
+  const update = f.db.table.update;
+  let once = true;
+  f.db.table.update = spec => {
+    if (!once) return update(spec);
+    once = false;
+    const commit = update(spec).then(result => {
+      controller.abort();
+      if (cancel) row.reminderStatus = "cancelled";
+      return result;
+    });
+    if (late) throw new TimeoutError("MemoryDB.reminder.present", 1, commit);
+    return commit;
+  };
+  await assert.rejects(f.deliver(ownerDm, "42", { signal: controller.signal, withWriteDb: fn => fn(f.db) }), /abort/i);
+  assert.equal(row.reminderStatus, cancel ? "cancelled" : late ? "pending" : "scheduled");
+  const next = await f.deliver(ownerDm, "42");
+  if (cancel) assert.equal(next, "");
+  else assert.match(next, /Review the delivery schedule/);
+  assert.equal(await f.deliver(ownerDm, "42"), "");
+  assert.equal(Object.keys(await f.pending()).length, 0);
+});
+
+test("N36-2-6 retry failed pending removal only for the presented occurrence", async () => {
+  const { rename, mkdir } = await import("node:fs/promises");
+  const f = fixture();
+  const row = f.seed(ownerDm, { reminderStatus: "pending" });
+  const changed = f.seed(ownerDm, { reminderStatus: "presented" });
+  await f.queue(row);
+  await f.queue({ ...changed, remindAt: changed.remindAt + 1 });
+  const update = f.db.table.update;
+  f.db.table.update = async spec => {
+    await rename(f.pendingPath, f.pendingPath + ".saved");
+    await mkdir(f.pendingPath);
+    return update(spec);
+  };
+  assert.match(await f.deliver(ownerDm, "42"), /Review the delivery schedule/);
+  assert.equal(row.reminderStatus, "presented");
+  await rename(f.pendingPath, f.pendingPath + ".blocked");
+  await rename(f.pendingPath + ".saved", f.pendingPath);
+  assert.equal(await f.deliver(ownerDm, "42"), "");
+  assert.deepEqual(Object.keys(await f.pending()), [changed.id]);
+});
+
+test("N36-2-3 a real store can reverse its confirmed presentation and retry exactly once", async t => {
+  const { MemoryDB } = await import("../engine/store/memory-db.js");
+  const f = fixture();
+  const db = new MemoryDB(join(f.workspaceDir, "db"), 2);
+  t.after(() => db.shutdown());
+  const row = f.seed(ownerDm, { vector: [1, 0], category: "fact", status: "active" });
+  await db.store(row);
+  const controller = new AbortController();
+  const args = f.args(ownerDm, "42", { signal: controller.signal, async withWriteDb(fn) {
+    await fn(db);
+    controller.abort();
+  } });
+  await assert.rejects(deliverReminderNudge(db, args), /abort/i);
+  assert.equal((await db.getById(row.id)).reminderStatus, "scheduled");
+  assert.match(await deliverReminderNudge(db, f.args(ownerDm, "42")), /Review the delivery schedule/);
+  assert.equal(await deliverReminderNudge(db, f.args(ownerDm, "42")), "");
+});
+
+test("N37-2-4 only the recall removing the failed external occurrence can show it", async () => {
+  const f = fixture();
+  const row = f.seed(ownerDm, { reminderStatus: "failed", dispatchedAt: -3, nextDispatchAttemptAt: Date.now() + 60000 });
+  await f.queue(row);
+  const query = f.db.table.query;
+  let waiting = 0;
+  const gate = Promise.withResolvers();
+  f.db.table.query = () => {
+    const q = query();
+    const where = q.where;
+    q.where = sql => {
+      if (sql.startsWith("id IN")) {
+        const read = q.toArray;
+        q.toArray = async () => {
+          if (++waiting === 2) gate.resolve();
+          await gate.promise;
+          return read();
+        };
+      }
+      return where.call(q, sql);
+    };
+    return q;
+  };
+  const replies = await Promise.all([f.deliver(ownerDm, "42"), f.deliver(ownerDm, "42")]);
+  assert.equal(waiting, 2);
+  assert.equal(replies.filter(Boolean).length, 1);
+  assert.equal(row.reminderStatus, "failed");
+  assert.deepEqual(await f.pending(), {});
+});
+
+test("N37-2-4 a failed local claim leaves the external retry and nudge pending", async () => {
+  const { renameSync, mkdirSync } = await import("node:fs");
+  const f = fixture();
+  const row = f.seed(ownerDm, { reminderStatus: "failed", dispatchedAt: -3, nextDispatchAttemptAt: Date.now() + 60000 });
+  await f.queue(row);
+  f.onQuery(sql => {
+    if (!sql.startsWith("id IN")) return;
+    renameSync(f.pendingPath, f.pendingPath + ".saved");
+    mkdirSync(f.pendingPath);
+    f.onQuery(() => {});
+  });
+  assert.equal(await f.deliver(ownerDm, "42"), "");
+  renameSync(f.pendingPath, f.pendingPath + ".blocked");
+  renameSync(f.pendingPath + ".saved", f.pendingPath);
+  assert.match(await f.deliver(ownerDm, "42"), /Review the delivery schedule/);
+  assert.equal(row.reminderStatus, "failed");
+  assert.equal(await f.deliver(ownerDm, "42"), "");
+});
+
+for (const active of [true, false]) test("N38-2-5 an earlier recall cannot claim a renewed retry, active=" + active, async t => {
+  const { trackReminderSend } = await import("../lib/reminder-store.js");
+  const f = fixture();
+  const a = f.seed(ownerDm, { text: "Retry A", reminderStatus: "failed", dispatchedAt: -3, nextDispatchAttemptAt: Date.now() + 60000 });
+  f.seed(ownerDm, { text: "Due B" });
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  await f.queue(a);
+  const started = Promise.withResolvers(), resume = Promise.withResolvers();
+  const recall = f.deliver(ownerDm, "42", { withWriteDb: async fn => {
+    started.resolve();
+    await resume.promise;
+    return fn(f.db);
+  } });
+  await started.promise;
+  await f.queue(a);
+  const release = active ? trackReminderSend(a.id) : null;
+  try {
+    resume.resolve();
+    const block = await recall;
+    assert.match(block, /Due B/);
+    assert.doesNotMatch(block, /Retry A/);
+    assert.ok((await f.pending())[a.id]);
+  } finally { release?.(); }
+  assert.match(await f.deliver(ownerDm, "42"), /Retry A/);
+});
+
+test("N40-2-2 explain that cancellation cannot recall an in-flight message", async () => {
+  const f = fixture();
+  const row = f.seed(ownerDm, { reminderStatus: "dispatching", reminderDeliveryChannel: "telegram", dispatchedAt: 0 });
+  const result = await reminderCommands(f)("cancel " + row.id);
+  assert.match(result.text, /cancelled/);
+  assert.match(result.text, /may still arrive/);
+});
+
+test("N41-2-6 cancellation includes an external transport already in flight", async () => {
+  const { trackReminderSend } = await import("../lib/reminder-store.js");
+  const f = fixture();
+  const row = f.seed(ownerDm, { reminderStatus: "pending", dispatchedAt: Date.now() });
+  const release = trackReminderSend(row.id);
+  try {
+    const reply = await reminderCommands(f)("cancel " + row.id);
+    assert.match(reply.text, /may still arrive/);
+  } finally { release(); }
+});
+
+test("N42-2-6 recovering the cancellation audit also restores the in-flight warning", async () => {
+  const { mkdir, rmdir } = await import("node:fs/promises");
+  const f = fixture();
+  const cmd = reminderCommands(f, undefined, makeTempDir("audit-retry-"));
+  const file = join(f.workspaceDir, ".adaptive-learning", "destructive-ops.jsonl");
+  await mkdir(file, { recursive: true });
+  const row = f.seed(ownerDm, { reminderStatus: "dispatching", reminderDeliveryChannel: "telegram", dispatchedAt: 0 });
+  assert.match((await cmd("cancel " + row.id)).text, /audit_missing/);
+  await rmdir(file);
+  assert.match((await cmd("cancel " + row.id)).text, /may still arrive/);
+});
+
+test("N50-2-11 reminders list uses the confirmation time zone", async () => {
+  const f = fixture();
+  f.seed(ownerDm, { text: "Berlin appointment", remindAt: Date.parse("2099-01-15T08:00:00Z") });
+  const result = await reminderCommands(f)("list", ownerDm, "42");
+  assert.match(result.text, /2099-01-15 09:00/);
+});
+
+test("A7 cancellation of a legacy external start warns even after restart", async () => {
+  const f = fixture();
+  const row = f.seed(ownerDm, { reminderStatus: "pending", dispatchedAt: 123 });
+  assert.match((await reminderCommands(f)("cancel " + row.id)).text, /may still arrive/);
+});
+
+for (const ongoing of [false, true]) test("A7 cancellation rechecks a late lost race, ongoing=" + ongoing, async () => {
+  const { TimeoutError } = await import("../lib/with-timeout.js");
+  const f = fixture();
+  const row = f.seed(ownerDm, { reminderStatus: "pending", dispatchedAt: -1 });
+  const update = f.db.table.update;
+  let writes = 0;
+  f.db.table.update = spec => {
+    if (++writes === 1) {
+      row.dispatchedAt = -2;
+      throw new TimeoutError("MemoryDB.reminder.cancel", 1, Promise.resolve({ rowsUpdated: 0 }));
+    }
+    return ongoing ? Promise.resolve({ rowsUpdated: 0 }) : update(spec);
+  };
+  const result = await reminderCommands(f)("cancel " + row.id);
+  assert.match(result.text, ongoing ? /conflict/ : /may still arrive/);
+  assert.equal(row.reminderStatus, ongoing ? "pending" : "cancelled");
+  assert.equal(writes, 2);
+});
+
+test("A7 abort after queue removal restores the local hint with its external receipt", async () => {
+  const { recordPendingReceipt } = await import("../lib/reminder-pending.js");
+  const { readFileSync } = await import("node:fs");
+  const f = fixture();
+  const row = f.seed(ownerDm, { reminderStatus: "pending", dispatchedAt: -2 });
+  await f.queue(row);
+  await recordPendingReceipt(f.workspaceDir, row.workspaceKey, agentId, row.id, 123, dueAt);
+  const signal = { get aborted() { return Boolean(JSON.parse(readFileSync(f.pendingPath, "utf8")).presented?.[row.id]); } };
+  await assert.rejects(f.deliver(ownerDm, "42", { signal }), /abort/i);
+  assert.equal((await f.pending())[row.id].dispatchedAt, 123);
+  assert.match(await f.deliver(ownerDm, "42"), /Review the delivery schedule/);
+  assert.equal(await f.deliver(ownerDm, "42"), "");
 });

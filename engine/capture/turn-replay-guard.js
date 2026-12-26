@@ -59,6 +59,7 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rm
 import { join } from "node:path";
 import { isAbortError, raceAbort } from "../../lib/abort.js";
 import { selectSafeUuids } from "../../lib/sql-safety.js";
+import { describeError } from "../../lib/log-redact.js";
 
 export const REPLAY_GUARD_MAX_ENTRIES = 512;
 export const REPLAY_GUARD_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -145,7 +146,7 @@ export function createTurnReplayGuard({ root, clock = Date.now, logger }) {
       raw = readFileSync(join(root, fileNameOf(agentId)), "utf8");
     } catch (error) {
       if (error?.code !== "ENOENT") {
-        warn(`plur1bus: capture replay guard state unreadable for agent=${agentId}; treating it as empty (${String(error?.code || error?.message || error).slice(0, 120)})`);
+        warn(`plur1bus: capture replay guard state unreadable for agent=${agentId}; treating it as empty (${describeError(error)})`);
       }
     }
     if (raw !== null) {
@@ -204,7 +205,7 @@ export function createTurnReplayGuard({ root, clock = Date.now, logger }) {
     try {
       persist(agentId, kept);
     } catch (error) {
-      warn(`plur1bus: capture replay guard state not written for agent=${agentId} (${String(error?.code || error?.message || error).slice(0, 120)})`);
+      warn(`plur1bus: capture replay guard state not written for agent=${agentId} (${describeError(error)})`);
     }
   }
 
@@ -243,7 +244,7 @@ export function createTurnReplayGuard({ root, clock = Date.now, logger }) {
         } catch (error) {
           // record() already fails open on the write; this only guards the
           // callback contract (the pipeline calls it mid-capture).
-          warn(`plur1bus: capture replay guard could not record a turn for agent=${agentId} (${String(error?.message || error).slice(0, 120)})`);
+          warn(`plur1bus: capture replay guard could not record a turn for agent=${agentId} (${describeError(error)})`);
         }
       };
       // E4.3: rows of an earlier capture of this turn that never settled.
@@ -253,7 +254,7 @@ export function createTurnReplayGuard({ root, clock = Date.now, logger }) {
         try {
           record(agentId, key, pending);
         } catch (error) {
-          warn(`plur1bus: capture replay guard could not ${label} a turn for agent=${agentId} (${String(error?.message || error).slice(0, 120)})`);
+          warn(`plur1bus: capture replay guard could not ${label} a turn for agent=${agentId} (${describeError(error)})`);
         }
       };
       const pending = Object.freeze({

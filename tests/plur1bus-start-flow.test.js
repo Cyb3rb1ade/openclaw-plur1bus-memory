@@ -98,6 +98,32 @@ describe("/plur1bus start", () => {
     }
   });
 
+  it("names the default temperament of an agent named like an object property", async () => {
+    const baseDbPath = makeTempDir("plur1bus-start-db-");
+    const api = makeApi(baseDbPath, { emotion: { temperaments: {} } });
+    plugin.register(api, { importRouting: async () => routingCapability });
+    const result = await api._commands.find((item) => item.name === "plur1bus_start").handler({
+      args: "", workspaceDir: baseDbPath, agentId: "constructor", channel: "telegram", accountId: "default",
+      sessionKey: "agent:constructor:main", from: "telegram:private-chat", to: "telegram:private-chat",
+      config: { workspaceDir: baseDbPath }, getCurrentConversationBinding: () => null,
+      userId: "owner", chatId: "private-chat", chatType: "private",
+    });
+    assert.match(result.text, /Temperament \(constructor\): ausgewogen/);
+  });
+
+  it("N56-A-20 names the configured temperament whatever spelling the config uses", async () => {
+    const baseDbPath = makeTempDir("plur1bus-start-db-");
+    const api = makeApi(baseDbPath, { emotion: { temperaments: { "Agent-A": { preset: "stoisch" } } } });
+    plugin.register(api, { importRouting: async () => routingCapability });
+    const result = await api._commands.find((item) => item.name === "plur1bus_start").handler({
+      args: "", workspaceDir: baseDbPath, agentId: "agent-a", channel: "telegram", accountId: "default",
+      sessionKey: "agent:agent-a:main", from: "telegram:private-chat", to: "telegram:private-chat",
+      config: { workspaceDir: baseDbPath }, getCurrentConversationBinding: () => null,
+      userId: "owner", chatId: "private-chat", chatType: "private",
+    });
+    assert.match(result.text, /Temperament \(agent-a\): stoisch/);
+  });
+
   it("keeps PLUR1BUS control commands registered when neo is disabled", () => {
     const baseDbPath = makeTempDir("plur1bus-start-db-");
     try {

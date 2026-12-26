@@ -120,6 +120,7 @@ export function autoRecallParams(ctx, {
   const adaptiveWidthCfg = normalizeAdaptiveWidthConfig(ctx.adaptiveWidthCfg ?? ctx.cfg?.recall?.adaptiveWidth);
   return {
     query,
+    timeZone: ctx.cfg?.timezone,
     // Kanonische Treffer zusaetzlich zu maxPromptMemories (7.20.6).
     canonicalOutsideLimit: true,
     autoRecallPolicy,

@@ -21,6 +21,9 @@ import {
 } from "../lib/shared-memory-migration.js";
 import { normalizeAndFreezeWorkspaceAliases } from "../lib/memory-request-context.js";
 import { stableDirectoryCapabilitiesSupported } from "../lib/directory-capability.js";
+import { internalsOf } from "../engine/internals.js";
+import { resolveMemoryRequestContext } from "../lib/memory-request-context.js";
+import { flatEmbedder, principal, seedAndGetId, setup, userAgent } from "./helpers/shared-workspace-engine.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
 // Report publishing routes through fd-backed directory capabilities, which are only
@@ -121,7 +124,10 @@ function fixture(sourceRows, {
   ])].map((name) => ({ name, type: { name: "utf8" } }));
   const currentOnlyFields = fields.filter((field) => field.name !== "status");
   let checkedOut = false;
+  let openedTables = 0;
+  let closedTables = 0;
   const pinnedTable = {
+    close() { closedTables += 1; },
     async schema() {
       return { fields: schemaRequiresCheckout && !checkedOut ? currentOnlyFields : fields };
     },
@@ -135,7 +141,16 @@ function fixture(sourceRows, {
   };
   const readDb = {
     readOnly: true,
-    table: pinnedTable,
+    // The leased handle belongs to every reader of the pool and must not be touched.
+    table: {},
+    db: {
+      async openTable(name) {
+        assert.equal(name, "memories");
+        openedTables += 1;
+        checkedOut = false;
+        return pinnedTable;
+      },
+    },
     async init() { return true; },
   };
   const writerDb = {
@@ -220,6 +235,8 @@ function fixture(sourceRows, {
         activeWriteLeases,
         activeTargetLeases,
         addColumns,
+        openedTables,
+        closedTables,
       };
     },
     readDb,
@@ -450,6 +467,28 @@ describe("legacy workspace_shared migration", () => {
     }), /mode|restart without a cursor/i);
   });
 
+  it("N63-F-4: a token whose table version is gone is rejected input, any other failed checkout an error", requiresDirectoryCapabilities, async () => {
+    const sourceRows = [row("11111111-1111-4111-8111-111111111111"), row("22222222-2222-4222-8222-222222222222")];
+    const run = (source, continuationToken) => migrateLegacySharedRows({
+      ...source, agentId: "agent-a", workspaceAliases: aliases(), apply: false, reportDir: reportRoot(), maxRows: 1, continuationToken,
+    });
+    const { continuationToken } = await run(fixture(sourceRows));
+    assert.ok(continuationToken);
+    // Compaction has removed the version.
+    const failure = async (token) => {
+      const source = fixture(sourceRows);
+      const lease = source.privatePool.withAuthoritativeReadDb;
+      source.privatePool.withAuthoritativeReadDb = (agentId, fn) => lease.call(source.privatePool, agentId, (db) => fn({
+        ...db, db: { openTable: async (name) => ({ ...await db.db.openTable(name), checkout: async () => { throw new Error("Dataset version not found"); } }) },
+      }));
+      return run(source, token).then(() => null, (error) => error);
+    };
+    assert.match((await failure(continuationToken)).replyText({ lang: "de" }), /^Das Token aus --cursor/);
+    const other = await failure(null);
+    assert.match(other.message, /pinned source version unavailable/);
+    assert.equal(other.replyText, undefined);
+  });
+
   it("checks out the pinned version before inspecting its schema on resume", requiresDirectoryCapabilities, async () => {
     const sourceRows = [
       row("11111111-1111-4111-8111-111111111111"),
@@ -611,6 +650,7 @@ describe("legacy workspace_shared migration", () => {
         assert.ok(result.continuationToken, phase);
         assert.equal(f.sourceUpdateCalls.length, 0, `${phase} must not claim a completed marker`);
         assert.equal(f.counts.activeReadLeases, 0, phase);
+        assert.equal(f.counts.closedTables, f.counts.openedTables, phase);
         assert.equal(f.counts.activeWriteLeases, 0, phase);
         assert.equal(f.counts.activeTargetLeases, 0, phase);
         assert.equal(reportWrites, 1, `${phase} must still produce exactly one report`);
@@ -625,6 +665,52 @@ describe("legacy workspace_shared migration", () => {
     } finally {
       process.off("unhandledRejection", onUnhandled);
     }
+  });
+});
+
+describe("legacy migration and its report", () => {
+  it("refuses a taken report name before it shares anything", requiresDirectoryCapabilities, async () => {
+    const root = reportRoot();
+    const run = (f, options) => migrateLegacySharedRows({
+      ...f, agentId: "agent-a", workspaceAliases: aliases(), reportDir: root, reportName: "audit.json", ...options,
+    });
+    const dry = await run(fixture([row()]), { apply: false });
+    const before = readFileSync(dry.reportPath, "utf8");
+
+    const f = fixture([row()]);
+    await assert.rejects(run(f, { apply: true }), (error) => {
+      assert.match(error.replyText({ lang: "de" }), /^Nichts geändert: .*audit\.json.*--report/);
+      assert.match(error.replyText({ lang: "en" }), /^Nothing changed: .*audit\.json.*--report/);
+      return true;
+    });
+    assert.equal(f.targetRows.length, 0, "nothing was shared");
+    assert.equal(f.sourceUpdateCalls.length, 0);
+    assert.equal(readFileSync(dry.reportPath, "utf8"), before);
+
+    const applied = await run(f, { apply: true, reportName: "audit-2.json" });
+    assert.equal(applied.migrated, 1);
+    assert.equal(applied.reportFailed, undefined);
+    assert.ok(existsSync(applied.reportPath));
+  });
+
+  it("keeps the counts and the token when the report cannot be written after the run", async () => {
+    const f = fixture([row(), row("22222222-2222-4222-8222-222222222222")]);
+    const warnings = [];
+    const options = {
+      ...f, agentId: "agent-a", workspaceAliases: aliases(), apply: true, reportDir: "/unused", maxRows: 1,
+      logger: { warn: (line) => warnings.push(String(line)) },
+    };
+    const result = await migrateLegacySharedRows({
+      ...options, writeReport() { throw Object.assign(new Error("private path"), { code: "ENOSPC" }); },
+    });
+    assert.deepEqual([result.migrated, result.reportPath, result.reportFailed], [1, null, true]);
+    assert.equal(warnings.filter((line) => line.includes("legacy-shared-migration.report")).length, 1);
+    assert.doesNotMatch(warnings.join("\n"), /private path/);
+
+    const rest = await migrateLegacySharedRows({
+      ...options, continuationToken: result.continuationToken, writeReport: () => "/unused/report.json",
+    });
+    assert.equal(rest.migrated, 1, "the token continues with the next row");
   });
 });
 
@@ -673,6 +759,124 @@ describe("legacy marker schema and parser", () => {
       /loadConfig/,
       /process\.argv/,
     ]) assert.doesNotMatch(source, forbidden);
+  });
+});
+
+describe("legacy migration and the shared read pool", () => {
+  for (const apply of [false, true]) {
+    it(`${apply ? "an apply run" : "a dry-run"} leaves the pooled reader on the latest version`, requiresDirectoryCapabilities, async (t) => {
+      const { engine, workspaceDir } = setup("b13-pool-");
+      t.after(() => engine.close({ budgetMs: 5_000 }));
+      const { pool, sharedMemoryPool } = internalsOf(engine);
+      const read = (fn) => pool.withAuthoritativeReadDb("anna", async (db) => { await db.init(); return fn(db); });
+      const first = await seedAndGetId(engine, "anna", "The office plants are watered every Tuesday morning.", "office plants");
+      assert.ok(await read((db) => db.getById(first)), "the pooled reader is open before the migration");
+
+      const run = () => migrateLegacySharedRows({
+        privatePool: pool,
+        sharedPool: sharedMemoryPool,
+        embeddings: { embed: async () => [] },
+        agentId: "anna",
+        workspaceAliases: resolveMemoryRequestContext({ agentId: "anna", workspaceDir }).workspaceAliases,
+        apply,
+        reportDir: workspaceDir,
+      });
+      const before = await run();
+      const second = await seedAndGetId(engine, "anna", "The parking garage closes at eleven in the evening.", "parking garage");
+      await engine.memory.forget(first, principal("anna"), userAgent);
+
+      assert.ok(await read((db) => db.getById(second)), "a row stored after the run is visible");
+      assert.equal((await read((db) => db.getById(first))).status, "deleted", "a row forgotten after the run is not active any more");
+      assert.ok((await run()).sourceVersion > before.sourceVersion, "the next run reads the current table");
+    });
+  }
+});
+
+describe("N65-B-2 an ID that several rows carry does not hold up a legacy migration", () => {
+  const [one, two, three] = ["1", "2", "3"].map((digit) => `${digit.repeat(8)}-1111-4111-8111-111111111111`);
+  const ambiguous = () => Object.assign(new Error("Ambiguous memory ID"), { code: "PLUR1BUS_AMBIGUOUS_ID" });
+  const migrate = (f, options = {}) => migrateLegacySharedRows({
+    ...f, agentId: "agent-a", workspaceAliases: aliases(), apply: true, reportDir: reportRoot(), ...options,
+  });
+  const reasons = (result) => JSON.parse(readFileSync(result.reportPath, "utf8")).repair.map((entry) => [entry.memoryId, entry.reason]);
+
+  it("no row of such an ID is shared, whatever its twin says, and the rows behind it are", requiresDirectoryCapabilities, async (t) => {
+    const { engine, workspaceDir } = setup("b13-twin-");
+    t.after(() => engine.close({ budgetMs: 5_000 }));
+    const { pool, sharedMemoryPool } = internalsOf(engine);
+    const twins = [
+      ["The office plants are watered every Tuesday morning.", "office plants", {}],
+      ["The parking garage closes at eleven in the evening.", "parking garage", { status: "deleted" }],
+      ["The coffee machine needs new filters from the basement.", "coffee machine", { text: "something confidential" }],
+      ["The meeting room on the third floor has a new projector.", "projector", { scope: "agent_private" }],
+    ];
+    const seeded = [];
+    for (const [text, topic] of twins) seeded.push(await seedAndGetId(engine, "anna", text, topic));
+    const ordinary = await seedAndGetId(engine, "anna", "The bicycle shed gets a second lock next week.", "bicycle shed");
+    const { workspaceIdentity, workspaceAliases } = resolveMemoryRequestContext({ agentId: "anna", workspaceDir });
+    await pool.withWriteDb("anna", async (db) => {
+      await db.init();
+      await db.table.update({ where: "id <> '__schema__'", values: { scope: "workspace_shared", workspaceId: workspaceIdentity, workspaceKey: workspaceIdentity } });
+      for (const [index, [, , twin]] of twins.entries()) {
+        const [stored] = await db.table.query().where(`id = '${seeded[index]}'`).limit(1).toArray();
+        await db.table.add([{ ...Object.fromEntries(Object.entries(stored).map(([key, value]) => [key, key === "vector" ? Array.from(value) : value])), ...twin }]);
+      }
+    });
+    const run = () => migrateLegacySharedRows({
+      privatePool: pool, sharedPool: sharedMemoryPool, embeddings: flatEmbedder(), agentId: "anna", workspaceAliases, apply: true, reportDir: workspaceDir,
+    });
+    // The deleted twin and the private one are no candidates themselves.
+    const expected = [seeded[0], seeded[0], seeded[1], seeded[2], seeded[2], seeded[3]].sort().map((id) => [id, "ambiguous_memory_id"]);
+
+    const first = await run();
+    assert.deepEqual([first.migrated, first.repairCount, first.incomplete, first.continuationToken], [1, 6, false, null]);
+    assert.deepEqual(reasons(first).sort(), expected);
+    const copies = await sharedMemoryPool.withWorkspaceDb({ agentId: "anna", workspaceIdentity, workspaceId: workspaceIdentity, workspaceAliases }, async (db) => {
+      await db.init();
+      return db.table.query().where("sourceMemoryId <> ''").toArray();
+    });
+    assert.deepEqual(copies.map((copy) => copy.sourceMemoryId), [ordinary]);
+
+    const again = await run();
+    assert.deepEqual([again.migrated, again.alreadyMigrated, again.repairCount, again.incomplete], [0, 1, 6, false], "still reported, nothing shared twice");
+  });
+
+  it("a twin that appears during the embedding stops the copy, not the run", requiresDirectoryCapabilities, async () => {
+    let embedded = 0;
+    const f = fixture([row(one), row(two)], { onEmbed() { embedded += 1; } });
+    const { getById } = f.writerDb;
+    f.writerDb.getById = async (id) => { if (id === one && embedded > 0) throw ambiguous(); return getById(id); };
+    const result = await migrate(f);
+    assert.deepEqual([result.migrated, result.repairCount, result.incomplete], [1, 1, false]);
+    assert.deepEqual(f.targetRows.map((copy) => copy.sourceMemoryId), [two]);
+    assert.deepEqual(reasons(result), [[one, "ambiguous_memory_id"]]);
+  });
+
+  it("a twin that appears before the marker is reported, and the source is copied only once", requiresDirectoryCapabilities, async () => {
+    const f = fixture([row(one), row(two)]);
+    const { update } = f.writerDb;
+    f.writerDb.update = async (id, patch) => { if (id === one) throw ambiguous(); return update(id, patch); };
+    const result = await migrate(f);
+    assert.deepEqual([result.migrated, result.repairCount, result.incomplete, result.uncertainSourceMarkerWrites], [2, 1, false, 0]);
+    assert.deepEqual(reasons(result), [[one, "ambiguous_memory_id"]]);
+    f.writerDb.update = update;
+    assert.equal((await migrate(f)).migrated, 1);
+    assert.deepEqual(f.targetRows.map((copy) => copy.sourceMemoryId), [one, two]);
+  });
+
+  it("any other failure, or an ambiguous ID in the target, still stops at the row", requiresDirectoryCapabilities, async () => {
+    const broken = (name) => (f) => { f.writerDb[name] = async () => { throw new Error("disk"); }; };
+    for (const [fail, copies] of [
+      [broken("getById"), 0], [broken("update"), 1],
+      [(f) => { f.targetDb.store = async () => { throw ambiguous(); }; }, 0],
+    ]) {
+      const f = fixture([row(one), row(two), row(three)]);
+      fail(f);
+      const result = await migrate(f);
+      assert.deepEqual([result.migrated, result.repairCount, result.incomplete, result.nextOffset], [0, 0, true, 0]);
+      assert.ok(result.continuationToken);
+      assert.equal(f.targetRows.length, copies);
+    }
   });
 });
 

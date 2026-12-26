@@ -121,6 +121,23 @@ describe("persona-voice", () => {
     assert.strictEqual(loadPersonaEmojiPalette(dir), "🌊 🧭 ✨");
   });
 
+  it("loadPersonaEmojiPalette erkennt die Bezeichnung aus dem Seed-Prompt, auch hervorgehoben und englisch", () => {
+    const palette = (line) => {
+      const dir = makeTempDir("pv-");
+      writePersonaVoice(dir, `${line}\n- Lieblingswendung: „passt schon“.`);
+      return loadPersonaEmojiPalette(dir);
+    };
+    for (const label of [
+      "**Emoji-Palette:**", "**Emoji-Palette**:", "__Emoji palette__:", "*Palette:*", "Emoji-Palette und -Frequenz:",
+      "**Emoji-Palette und -Frequenz:**", "Emoji-Palette & Häufigkeit:", "Emoji palette and frequency:", "**Emoji Palette and Emoji Frequency**:",
+    ]) {
+      assert.strictEqual(palette(`- ${label} 🌊 🧭, höchstens 1–2 je Nachricht`), "🌊 🧭", label);
+    }
+    for (const label of ["**Emoji-Frequenz:**", "Emojis:", "**Palettenwechsel:**", "Emoji-Palette und Anrede:"]) {
+      assert.strictEqual(palette(`- ${label} 🌊 🧭`), null, label);
+    }
+  });
+
   it("loadPersonaEmojiPalette behandelt Frequenz-Notizen nicht als Palette", () => {
     const dir = makeTempDir("pv-");
     writePersonaVoice(dir, "- Emojis sparsam: 🙂 gelegentlich.\n- Lieblingswendung: „passt schon“.");
@@ -228,6 +245,44 @@ const T1 = 1750000000000;
 function outcome(ts, kind) { return { timestamp: ts, outcome: kind }; }
 
 describe("persona evolution", () => {
+  it("N53-9-28 a full seed neither consumes evidence nor starts the evolution cooldown", async () => {
+    const workspaceDir = makeTempDir("pv-");
+    const seed = Array.from({ length: 6 }, (_, i) => "- Core " + i).join("\n");
+    assert.ok(writePersonaVoice(workspaceDir, seed));
+    const path = join(workspaceDir, "persona-voice.md");
+    const before = readFileSync(path, "utf8");
+    const evolve = maxBullets => evolvePersonaVoice({
+      workspaceDir, maxBullets, llmCfg: { model: "x" }, now: T1, callLlm: async () => "ADD: - Short sentences.",
+      outcomes: Array.from({ length: 12 }, (_, i) => outcome(T1 - i * 1000, "confirmed_or_continued")),
+    });
+    assert.equal((await evolve(6)).evolved, false);
+    assert.equal(readFileSync(path, "utf8"), before);
+    assert.ok(!readPersonaEvolutionState(workspaceDir).lastEvolvedAt);
+    writeFileSync(path, before + "\n" + PROPOSAL_HEADER + "\n- Proposal\n");
+    assert.equal(acceptPersonaProposal(workspaceDir, { maxBullets: 6 }).accepted, false);
+    assert.match(readFileSync(path, "utf8"), /- Proposal/);
+    assert.ok((await evolve(7)).evolved);
+    assert.match(readPersonaFile(workspaceDir).managedBlock, /Short sentences/);
+  });
+
+  it("N53-9-29 an empty legacy proposal never consumes the next section's list", () => {
+    const dir = seededDir();
+    const path = join(dir, "persona-voice.md");
+    const initial = readFileSync(path, "utf8");
+    for (const heading of ["## Manual", "# Notes", "### Heading", "  ##\tOther"]) {
+      const manual = heading + "\r\n- Personal item\r\n  \r\n";
+      const before = initial + "\r\n" + PROPOSAL_HEADER + "\r\n\r\n" + manual;
+      writeFileSync(path, before);
+      assert.equal(acceptPersonaProposal(dir).accepted, false);
+      assert.equal(readFileSync(path, "utf8"), before);
+    }
+    const tail = "### Manual\n- Personal item\n  \n";
+    writeFileSync(path, initial + "\n" + PROPOSAL_HEADER + "\n- Learned\n" + tail);
+    assert.ok(acceptPersonaProposal(dir).accepted);
+    assert.ok(readFileSync(path, "utf8").endsWith(tail));
+    assert.ok(!readPersonaFile(dir).managedBlock.includes("Personal item"));
+  });
+
   function seededDir() {
     const dir = makeTempDir("pv-");
     writePersonaVoice(dir, SEED);

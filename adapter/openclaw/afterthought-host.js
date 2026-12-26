@@ -231,7 +231,9 @@ export function createAfterthoughtHost({
       const receipt = adapter.sendPayload
         ? await adapter.sendPayload({ ...context, payload: { text, ...(documentPath ? { mediaUrl: documentPath } : {}) } })
         : await adapter.sendText(context);
-      if (receipt?.outcome === "not_sent") return { sent: false, reason: "not_sent" };
+      if (receipt === false || receipt?.ok === false || receipt?.outcome === "not_sent") {
+        return { sent: false, reason: "not_sent" };
+      }
       if (!receipt?.messageId) return { sent: false, uncertain: true, reason: "unconfirmed_delivery" };
       sent = true;
       // A provider send cannot be transacted with inbound session activity.

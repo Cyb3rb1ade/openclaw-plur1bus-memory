@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import plugin from "../index.js";
+import plugin, { MemoryDB } from "../index.js";
 import { LocalTransformersEmbeddingProvider } from "../lib/providers/embedding-local-transformers.js";
 import { tombstoneRegistryDir } from "../lib/tombstone.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
@@ -142,5 +142,29 @@ describe("query audit recovery respektiert forgetThreshold ohne Klartext", () =>
     const events = readFileSync(auditPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
     assert.ok(events.some((e) => e.memoryId === memoryId && (e.result === "committed" || e.result === "already_tombstoned")));
     rmSync(workspaceDir, { recursive: true, force: true });
+  });
+
+  it("N56-E-9 finds an own forgotten card behind a page of forgotten cards from another chat", async () => {
+    const agentId = "query-recovery-page";
+    const workspaceDir = makeTempDir("plur1bus-query-recovery-page-ws-");
+    const query = "Termin beim Steuerberater";
+    const exact = textVector(query);
+    const near = exact.map((value, i) => value + (i === 0 ? 0.05 : 0)); // still above forgetThreshold
+    const sessionOf = (peer) => `agent:${agentId}:telegram:default:direct:${peer}`;
+    const row = (text, vector, peer) => ({
+      id: randomUUID(), text, summary: text, vector, category: "fact", importance: 0.7, createdAt: Date.now(), origin: "dm",
+      sessionKey: sessionOf(peer), storedBy: agentId, agentId, workspaceKey: workspaceDir, scope: "agent-private", status: "deleted",
+    });
+    const own = row("Termin mit dem Steuerberater", near, OWNER_ID);
+    const db = new MemoryDB(join(baseDbPath, agentId), VECTOR_DIM);
+    for (let i = 0; i < 30; i++) await db.store(row(`${query} ${i}`, exact, "77"));
+    await db.store(own);
+    await db.shutdown();
+    const forget = api._toolFactory({
+      agentId, workspaceDir, sessionKey: sessionOf(OWNER_ID), chatKind: "direct", messageChannel: "telegram",
+      agentAccountId: "default", requesterSenderId: OWNER_ID, nativeChannelId: OWNER_ID,
+    }).find((tool) => tool.name === "memory_forget");
+    const { text } = (await forget.execute("forget", { query })).content[0];
+    assert.match(text, new RegExp(own.id), text);
   });
 });

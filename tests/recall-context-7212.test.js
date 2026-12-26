@@ -23,18 +23,18 @@ import {
 import { classifySensitivityByRules } from "../lib/sensitivity.js";
 import { createSensitivityStore } from "../lib/sensitivity-queue.js";
 
-const DM_CHRISTIAN = "agent:main:telegram:default:direct:55736530:thread:55736530:64934";
+const DM_CHRISTIAN = "agent:main:telegram:default:direct:55500111:thread:55500111:64934";
 const DM_OTHER = "agent:main:telegram:default:direct:99999999";
-const GROUP = "agent:main:telegram:group:-1003839640481:topic:5778";
+const GROUP = "agent:main:telegram:group:-1003830000333:topic:5778";
 const GROUP_B = "agent:main:telegram:group:-1009999999999";
 const config = resolveContextWeightingConfig(undefined);
 
 describe("chatContextFromSessionKey", () => {
   it("whole DM and whole group, without thread or topic", () => {
-    assert.deepEqual(chatContextFromSessionKey(DM_CHRISTIAN), { kind: "direct", chatKey: "telegram:default:direct:55736530" });
-    assert.deepEqual(chatContextFromSessionKey("agent:main:telegram:default:direct:55736530"), { kind: "direct", chatKey: "telegram:default:direct:55736530" });
-    assert.deepEqual(chatContextFromSessionKey(GROUP), { kind: "group", chatKey: "telegram:group:-1003839640481" });
-    assert.deepEqual(chatContextFromSessionKey("agent:main:telegram:group:-1003839640481"), { kind: "group", chatKey: "telegram:group:-1003839640481" });
+    assert.deepEqual(chatContextFromSessionKey(DM_CHRISTIAN), { kind: "direct", chatKey: "telegram:default:direct:55500111" });
+    assert.deepEqual(chatContextFromSessionKey("agent:main:telegram:default:direct:55500111"), { kind: "direct", chatKey: "telegram:default:direct:55500111" });
+    assert.deepEqual(chatContextFromSessionKey(GROUP), { kind: "group", chatKey: "telegram:group:-1003830000333" });
+    assert.deepEqual(chatContextFromSessionKey("agent:main:telegram:group:-1003830000333"), { kind: "group", chatKey: "telegram:group:-1003830000333" });
     assert.deepEqual(chatContextFromSessionKey("agent:main:discord:channel:123"), { kind: "channel", chatKey: "discord:channel:123" });
     assert.equal(chatContextFromSessionKey("agent:main:main").kind, "unknown");
     assert.equal(chatContextFromSessionKey("").kind, "unknown");
@@ -45,11 +45,16 @@ describe("originRelation", () => {
   const dm = { ...chatContextFromSessionKey(DM_CHRISTIAN), ownerDirect: true };
   const group = chatContextFromSessionKey(GROUP);
   it("same chat by session key, foreign DM, other group, group in DM", () => {
-    assert.equal(originRelation({ sessionKey: "agent:main:telegram:default:direct:55736530:thread:55736530:1" }, dm), "sameChat");
+    assert.equal(originRelation({ sessionKey: "agent:main:telegram:default:direct:55500111:thread:55500111:1" }, dm), "sameChat");
     assert.equal(originRelation({ sessionKey: DM_OTHER }, dm), "foreignDirect");
     assert.equal(originRelation({ sessionKey: DM_CHRISTIAN }, group), "foreignDirect");
     assert.equal(originRelation({ sessionKey: GROUP_B }, group), "otherGroup");
     assert.equal(originRelation({ sessionKey: GROUP }, dm), "groupInDirect");
+  });
+  it("N55-D-7 a direct key without a provider still names the person", () => {
+    assert.equal(originRelation({ origin: "dm", sessionKey: "agent:main:direct:99999999" }, dm), "foreignDirect");
+    assert.equal(originRelation({ origin: "dm", sessionKey: "agent:main:direct:55500111" }, dm), "sameChat");
+    assert.equal(originRelation({ origin: "dm", sessionKey: "agent:main:main" }, dm), "sameChat");
   });
   it("legacy rows (no sessionKey): origin dm is the owner DM, a foreign DM in groups; the rest unknown", () => {
     assert.equal(originRelation({ origin: "dm" }, dm), "sameChat");
@@ -83,7 +88,7 @@ describe("applyContextWeighting", () => {
     const { results, counts } = applyContextWeighting([
       row("groupOwn", 0.3, { sessionKey: GROUP }),
       row("dmRules", 0.9, { origin: "dm", ...banal }),
-      row("dmLlm", 0.95, { origin: "dm", sensitivity: "personal", sensitivitySource: "llm" }),
+      row("dmLlm", 0.95, { origin: "dm", text: "Eva mag Tee", sensitivity: "personal", sensitivitySource: "llm" }),
       row("dmUnclassified", 0.99, { origin: "dm", text: "x" }),
     ], { request, config, enqueueClassification: (e) => queued.push(e.id) });
     assert.deepEqual(results.map((r) => r.entry.id), ["dmLlm", "groupOwn"]);
@@ -95,7 +100,7 @@ describe("applyContextWeighting", () => {
   it("a sidecar LLM verdict wins over the row", () => {
     const request = chatContextFromSessionKey(GROUP);
     const lookup = (id) => (id === "dm" ? { sensitivity: "banal", source: "llm" } : null);
-    const { results } = applyContextWeighting([row("dm", 0.9, { origin: "dm" })], { request, config, sensitivityLookup: lookup });
+    const { results } = applyContextWeighting([row("dm", 0.9, { origin: "dm", text: "Eva mag Tee" })], { request, config, sensitivityLookup: lookup });
     assert.equal(results.length, 1);
     const confidential = (id) => (id === "dm" ? { sensitivity: "confidential", source: "llm" } : null);
     assert.equal(applyContextWeighting([row("dm", 0.9, { origin: "dm", ...banal })], { request: chatContextFromSessionKey(DM_OTHER), config, sensitivityLookup: confidential }).results.length, 0);
@@ -121,6 +126,13 @@ describe("applyContextWeighting", () => {
 });
 
 describe("Neo lanes and single memories", () => {
+  it("N54-C-1 a session without a chat does not turn an owner memory into a foreign one", () => {
+    const request = { ...chatContextFromSessionKey(DM_CHRISTIAN), ownerDirect: true };
+    for (const sessionKey of ["agent:main:main", "agent:main:cron:job-1", "agent:main:heartbeat"]) {
+      assert.equal(contextAllows({ id: "x", origin: "dm", sessionKey }, { request, config }), true, sessionKey);
+    }
+  });
+
   it("Neo items without session key are treated like legacy DM rows", () => {
     const lanes = {
       facts: [
@@ -143,15 +155,15 @@ describe("Neo lanes and single memories", () => {
 });
 
 describe("owner DM and policy", () => {
-  const hostConfig = { channels: { telegram: { accounts: { default: { allowFrom: [55736530] }, bernhardine: { allowFrom: [1211667028, 1] } } } } };
+  const hostConfig = { channels: { telegram: { accounts: { default: { allowFrom: [55500111] }, bernhardine: { allowFrom: [1210000111, 1] } } } } };
   it("needs a proved sender, a direct chat and the single allowed person (or configured owners)", () => {
     const base = { sessionKey: DM_CHRISTIAN, userPrincipal: "user:v1:abc", agentId: "main", hostConfig };
     assert.equal(isOwnerDirectChat(base), true);
     assert.equal(isOwnerDirectChat({ ...base, userPrincipal: "" }), false, "unproved sender");
     assert.equal(isOwnerDirectChat({ ...base, sessionKey: GROUP }), false);
-    assert.equal(isOwnerDirectChat({ ...base, sessionKey: "agent:bernhardine:telegram:bernhardine:direct:1211667028" }), false, "allowlist with two people");
-    assert.equal(isOwnerDirectChat({ ...base, sessionKey: "agent:bernhardine:telegram:bernhardine:direct:1211667028", owners: { main: ["x"] }, agentId: "bernhardine" }), false);
-    assert.equal(isOwnerDirectChat({ ...base, sessionKey: "agent:bernhardine:telegram:bernhardine:direct:1211667028", owners: { bernhardine: ["telegram:1211667028"] }, agentId: "bernhardine" }), true);
+    assert.equal(isOwnerDirectChat({ ...base, sessionKey: "agent:bernhardine:telegram:bernhardine:direct:1210000111" }), false, "allowlist with two people");
+    assert.equal(isOwnerDirectChat({ ...base, sessionKey: "agent:bernhardine:telegram:bernhardine:direct:1210000111", owners: { main: ["x"] }, agentId: "bernhardine" }), false);
+    assert.equal(isOwnerDirectChat({ ...base, sessionKey: "agent:bernhardine:telegram:bernhardine:direct:1210000111", owners: { bernhardine: ["telegram:1210000111"] }, agentId: "bernhardine" }), true);
   });
 
   it("no policy for unknown chats (CLI, webchat) or when disabled", () => {
@@ -198,6 +210,69 @@ describe("sensitivity queue", () => {
     await store.processBatch({ complete: async () => { throw new Error("down"); } });
     assert.equal(store.pending(), 1);
   });
+
+  /** A model that answers nothing usable as soon as `refuse` matches the request. */
+  const model = (refuse, how = () => "Dabei kann ich nicht helfen.") => {
+    const calls = [];
+    return { calls, complete: async (messages, agentId) => {
+      const ids = [...messages[1].content.matchAll(/\[([\w-]+)\]/g)].map((match) => match[1]);
+      calls.push([agentId, ids]);
+      if (refuse(ids)) return how();
+      return JSON.stringify(Object.fromEntries(ids.map((id) => [id, "banal"])));
+    } };
+  };
+
+  for (const [name, how] of [
+    ["a refusal", undefined],
+    ["a refusal as JSON", () => '{"error":"content_filter"}'],
+    ["an error", () => { throw new Error("400 content_filter"); }],
+  ]) {
+    it(`N57-C-6: one text that always ends in ${name} holds up no other one, comes to an end and stays without a verdict`, async (t) => {
+      const dir = makeTempDir("plur1bus-sens-");
+      t.after(() => rmSync(dir, { recursive: true, force: true }));
+      const store = createSensitivityStore({ baseDir: dir });
+      const good = Array.from({ length: 24 }, (_, i) => `m${i}`);
+      store.enqueue({ id: "bad", text: "schwierig" }, "main");
+      for (const id of good) store.enqueue({ id, text: `Notiz ${id}` }, "main");
+      store.enqueue({ id: "b1", text: "Notiz" }, "bernhardine");
+      const { complete, calls } = model((ids) => ids.includes("bad"), how);
+
+      await store.processBatch({ complete });
+      await store.processBatch({ complete });
+      await store.processBatch({ complete });
+      assert.equal(store.lookup("b1")?.sensitivity, "banal", "the other agent is not held up");
+      let runs = 3;
+      for (; store.pending() > 0 && runs < 40; runs++) await store.processBatch({ complete });
+      assert.equal(store.pending(), 0, "the queue empties");
+      assert.ok(good.every((id) => store.lookup(id)?.sensitivity === "banal"));
+      assert.equal(calls.filter(([, ids]) => ids.length === 1 && ids[0] === "bad").length, 3);
+      assert.equal(store.lookup("bad"), null, "given up is not harmless");
+      assert.doesNotMatch(readFileSync(join(dir, "_sensitivity", "verdicts.jsonl"), "utf8"), /"bad"|"probe"/);
+
+      // Seen again in a group: asked alone, so the others go through at once.
+      calls.length = 0;
+      assert.equal(store.enqueue({ id: "bad", text: "schwierig" }, "main"), true);
+      store.enqueue({ id: "later", text: "Notiz" }, "main");
+      await store.processBatch({ complete });
+      await store.processBatch({ complete });
+      assert.equal(store.lookup("later")?.sensitivity, "banal");
+      assert.deepEqual(calls.map(([, ids]) => ids), [["bad"], ["probe"], ["later"]]);
+    });
+  }
+
+  it("N57-C-6: a model that is down uses up no item, keeps the batches whole and gives every agent its turn", async () => {
+    const store = createSensitivityStore({ baseDir: "" });
+    for (let i = 0; i < 5; i++) { store.enqueue({ id: `a${i}`, text: "x y" }, "main"); store.enqueue({ id: `b${i}`, text: "x y" }, "bernhardine"); }
+    let up = false;
+    const { complete, calls } = model(() => !up, () => { throw new Error("timeout"); });
+    for (let i = 0; i < 20; i++) await store.processBatch({ complete });
+    assert.equal(store.pending(), 10);
+    assert.deepEqual(calls.filter(([, ids]) => ids[0] !== "probe").slice(0, 4).map(([agentId]) => agentId), ["main", "bernhardine", "main", "bernhardine"]);
+    up = true;
+    assert.equal((await store.processBatch({ complete })).classified, 5);
+    assert.equal((await store.processBatch({ complete })).classified, 5);
+  });
+
 });
 
 describe("rules are deterministic and cheap", () => {
@@ -208,7 +283,7 @@ describe("rules are deterministic and cheap", () => {
 
 describe("unaddressed group weighting", () => {
   const hit = (id, sessionKey, addressedToAgent, score = 1) => ({
-    entry: { id, origin: "group", sessionKey, addressedToAgent, sensitivity: "banal", sensitivitySource: "llm" },
+    entry: { id, text: "Notiz", origin: "group", sessionKey, addressedToAgent, sensitivity: "banal", sensitivitySource: "llm" },
     score,
   });
 
@@ -254,4 +329,54 @@ it("keeps the Neo address verdict in the candidate index without changing salien
   assert.equal(unaddressed.id, legacy.id);
   assert.deepEqual(unaddressed.visibility, legacy.visibility);
   assert.equal(markedCandidate.salience, legacyCandidate.salience);
+});
+
+it("V1-12 distinguishes the thread account from a real thread suffix", () => {
+  for (const suffix of ["", ":thread:42:11", ":topic:7", ":direct-topic:7"]) {
+    const sessionKey = "agent:main:telegram:thread:direct:42" + suffix;
+    assert.equal(chatContextFromSessionKey(sessionKey).chatKey, "telegram:thread:direct:42");
+    assert.equal(isOwnerDirectChat({ sessionKey, agentId: "main", userPrincipal: "proved",
+      hostConfig: { channels: { telegram: { accounts: { Thread: { allowFrom: ["42"] } } } } } }), true);
+  }
+});
+
+it("N23-1-2 strips :direct-topic: suffixes in chatContextFromSessionKey for groups and account-bound DMs", () => {
+  assert.deepEqual(
+    chatContextFromSessionKey("agent:main:telegram:group:-1001234567890:direct-topic:7"),
+    { kind: "group", chatKey: "telegram:group:-1001234567890" },
+  );
+  assert.deepEqual(
+    chatContextFromSessionKey("agent:main:telegram:group:direct:55500111:direct-topic:7"),
+    { kind: "direct", chatKey: "telegram:group:direct:55500111" },
+  );
+  assert.deepEqual(
+    chatContextFromSessionKey("agent:main:telegram:channel:direct:55500111:direct-topic:9"),
+    { kind: "direct", chatKey: "telegram:channel:direct:55500111" },
+  );
+  assert.equal(
+    originRelation(
+      { sessionKey: "agent:main:telegram:group:-1001234567890:direct-topic:7" },
+      chatContextFromSessionKey("agent:main:telegram:group:-1001234567890:direct-topic:8"),
+    ),
+    "sameChat",
+  );
+});
+
+it("V2-1: an unreadable file blocks writes, a malformed line protects only its own memory", async () => {
+  const fs = await import("node:fs");
+  const { synthesisSensitivity } = await import("../lib/memory-merge-safety.js");
+  const dir = makeTempDir("bad-verdicts-");
+  const path = join(dir, "_sensitivity", "verdicts.jsonl");
+  fs.mkdirSync(join(dir, "_sensitivity"));
+  const store = createSensitivityStore({ baseDir: dir });
+  const merge = () => synthesisSensitivity([{ id: "a", sensitivity: "banal" }], "Test", store);
+  fs.mkdirSync(path);
+  assert.throws(merge, /unavailable/);
+  fs.rmdirSync(path);
+  fs.writeFileSync(path, '{"id":"a","sensitivity":"banal"}\n{"id":"b","sensi');
+  assert.equal(merge().sensitivity, "banal");
+  fs.writeFileSync(path, '{"id":"b","sensitivity":"banal"}\n{"id":"a"');
+  assert.equal(merge().sensitivity, "confidential", "a lost verdict must not fall back to the row's level");
+  fs.writeFileSync(path, '{"id":"a","sensitivity":"confidential"}');
+  assert.equal(merge().sensitivity, "confidential");
 });

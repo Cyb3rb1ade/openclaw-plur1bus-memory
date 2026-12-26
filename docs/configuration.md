@@ -12,23 +12,262 @@ liegen entsprechend unter `plugins.entries.memory-lancedb-namespaced.config.runt
 
 `experience.level` (`aware`, `accurate`, `active`, `alive`) und `experience.agents.<agentId>` (auch `default`) wählen die Stufe global oder je Agent. Beide Schlüssel haben keinen Standardwert: Fehlen sie, gilt „Ungewählt“ und das Verhalten wie bisher. Sie werden zur Laufzeit neu gelesen (`HOST_REREAD_PATHS`, kleiner TTL-Cache), eine Änderung gilt also beim nächsten Turn ohne Neustart. Gewählt wird mit `/plur1bus level <stufe> [agent <id>|default|global]` (Vorschau und Bestätigung) oder im Dashboard; `/plur1bus setup <stufe>` setzt die globale Stufe. Von Hand muss nichts bearbeitet werden. Die Stufen, das Decision-Modell je Stufe und die Hintergrundjobs stehen in [experience-levels.md](experience-levels.md).
 
-Zusammenspiel mit anderen Schlüsseln: Ein Einzelschalter, der ausdrücklich `false` ist, bleibt auch bei höherer Stufe aus. `captureChunkingMode` wählt die Stufe ab Accurate auf `automatisch`, wenn der Schlüssel nicht gesetzt ist und das Decision-Modell erreichbar ist (`reminders.decider` nicht `parser` oder `local`, Schlüssel vorhanden). `emotion.jev.agents` nimmt jede gültige Agenten-ID.
+Zusammenspiel mit anderen Schlüsseln: Ein Einzelschalter, der ausdrücklich `false` ist, bleibt auch bei höherer Stufe aus. `captureChunkingMode` wählt die Stufe ab Accurate auf `automatisch`, wenn der Schlüssel nicht gesetzt ist und das Decision-Modell erreichbar ist (nicht mit `decisionModel.provider: "off"` oder `reminders.decider: "parser"` abgeschaltet; auch ein lokales Modell oder ein eigener Server genügt). `emotion.jev.agents` nimmt jede gültige Agenten-ID.
 
 ---
 
+## Rückweg auf 7.29.3 (7.29.5)
+
+7.29.3 lehnt diese Schlüssel ab, der Gateway startet dann nicht:
+`reminders.autoExtract`, `merging.policy`, `obsidianBridge.noteImportExclude`,
+`obsidianBridge.noteImportExcludeReplaceDefaults` und `review.morningButtons`.
+Bis auf `noteImportExclude` tragen der Installer mit `--accept-defaults` und
+`/plur1bus setup safe` oder `recommended` sie ein. Vor einem Rückweg aus
+`openclaw.json` entfernen oder die Sicherung von vor dem Update einsetzen.
+`--rollback` des Installers setzt die passende Sicherung selbst ein.
+
+**Node-Snapshots aus 7.29.5 nicht nach der Anleitung von 7.29.3 zurückspielen.**
+Diese Anleitung verlangt für `--base-db-path` den aktiven Schreibpfad. Ein mit
+`scripts/snapshot-store.mjs` ab 7.29.5 erstellter Snapshot enthält aber den
+ganzen Speicher. Mit benannten Namespaces oder einer aktiven Embedding-Generation
+legt das Skript von 7.29.3 ihn dann eine Ebene zu tief ab. Es meldet Erfolg, die
+Agenten starten trotzdem mit leerem Speicher. Der vorige Stand liegt danach neben
+dem Schreibpfad in einem Ordner mit `.pre-restore-` im Namen, der Snapshot bleibt
+vollständig.
+
+Sicher sind diese Wege, jeweils bei gestopptem Gateway:
+
+- den Snapshot von vor dem Update einspielen, den 7.29.3 selbst erstellt hat
+- den Snapshot aus 7.29.5 noch mit dem Skript von 7.29.5 einspielen und erst
+  danach auf den Code von 7.29.3 wechseln
+- mit dem Skript von 7.29.3 als `--base-db-path` das Hauptverzeichnis des
+  Speichers (`baseDbPath`) angeben, nie den Schreibpfad. Namespaces, Pools und
+  Neo-Ordner außerhalb dieses Verzeichnisses spielt 7.29.3 nicht zurück.
+
+## Sprache (`language`)
+
+Sprache für Befehlsantworten, Karten, Jobs und den Stimm-Seed, zum Beispiel `de`
+oder `en`. Ohne Eintrag antworten Chat-Befehle auf Englisch; die Obsidian- und
+Review-Befehle, Karten, Jobs und der Seed sind deutsch.
+
+## Zeitzone (`timezone`)
+
+IANA-Zeitzone wie `Europe/Berlin` für Reminder, das Tageslimit der Critical-Pushes,
+Ruhezeiten, das Traumtagebuch und die Zeitangaben im Prompt. Ohne Eintrag gilt die
+Systemzeitzone des Gateways; `<time-context>` und die Wochen der REM-Träume richten
+sich dann nach Europe/Zurich.
+
+Nicht nach `timezone` richten sich:
+
+- Morgen- und Abend-Review: eigener Schlüssel `obsidianBridge.morningReview.timezone`
+  und `obsidianBridge.eveningReview.timezone`, Vorgabe `Europe/Berlin`. Ohne eigenen
+  Eintrag übernimmt das Abend-Review die Zone des Morgen-Reviews.
+- die eingerichteten Feature-Crons: je nach Job fest `Europe/Berlin` oder die Zone des
+  Gateways (`lib/feature-cron-specs.js`). Für den Skill-Miner und die Persona-Stimme
+  ändern `skillMiner.timezone` und `personaVoice.timezone` die Zone.
+- die Kalenderwoche im Konsolidierungsbericht und in der Wochensynthese:
+  Systemzeitzone.
+
 ## Freigaben und Zugriff auf abgeleitete Erinnerungen
 
-### Private Telegram-Karten
+### Private Review-Karten
 
 | Schalter in der Plugin-Konfiguration | Standard | Wirkung |
 | --- | --- | --- |
 | `review.mergePush` | `true` | Die tägliche Konsolidierung sendet neue Merge-Vorschläge. |
+| `review.morningButtons` | `true` | Die [Morgen-Review](morning-review.md) bietet die Übernahme bei niedrigem Risiko und die Einzelprüfung an. |
 | `review.modelButtons` | `true` | PLUR1BUS sendet Bestätigungskarten für `memory_forget` und interaktives `knowledge_update`. |
 
-Beide Schalter stehen im Config-Formular der Control UI und im PLUR1BUS-Dashboard
-bei der täglichen Konsolidierung bzw. beim Critical Push. Sie gelten unabhängig
+Die drei Schalter stehen im Config-Formular der Control UI und im PLUR1BUS-Dashboard
+bei der täglichen Konsolidierung, der Morgen-Review und beim Critical Push. Sie gelten unabhängig
 von `criticalPush.enabled`. Nur eine ausdrückliche Änderung durch den Betreiber
 ändert die Konfiguration. Mit `false` bleibt die Prüfung per Befehl.
+
+`review.morningButtons` steuert die Karten und den Abschluss bei der
+Erstellung, auch über `review prepare` und `weekly`. Morgen-Karten gibt es
+nur im privaten Telegram- oder Discord-Chat. Bei Discord mit
+Progress-Streaming und im Webchat einschließlich App entfallen sie.
+Bei aktivem `obsidianBridge.autoApplyLowRisk` läuft die automatische Übernahme
+vor dem Kartenversand. Die Karte nennt das Ergebnis und bietet die
+verbleibenden entscheidbaren Vorschläge an. Bei aktiven Knöpfen schließt PLUR1BUS Pakete
+ohne entscheidbare Vorschläge ab, sobald alle Freigaben ausgeführt sind.
+Hinweise zur Vault-Pflege verarbeitet PLUR1BUS beim Abschluss automatisch.
+Das Ergebnis von `runMorningReview()` meldet als `applyMode` je nach
+Konfiguration `manual` oder `auto_low_risk`. Bei aktiver Automatik nennt
+`note` die Zahl der tatsächlichen Änderungen, auch bei null Übernahmen.
+
+Bei `review.morningButtons: false` ignoriert der Dispatcher Morgen-Referenzen
+mit `m`-Präfix. Merge- und Modellkarten behalten ihre bisherigen Referenzen.
+Die stille Morgen-Vorbereitung für Discord und Webchat entfällt.
+
+**Quellen für Review-Vorschläge**
+
+Die Morgen-Review wählt Vault-Dateien nach Aktualität aus. Die Abend-Review
+prüft offene geschützte Pakete unabhängig vom Erstellungsdatum und
+analysiert die Vault-Datensätze. Es gibt keine Beschränkung auf den
+Vortag oder den aktuellen Kalendertag.
+
+`obsidianBridge.maxItems` erwartet eine positive ganze Zahl (Standard 200).
+Die Review liest nach den Pfadfiltern bis zu 80 Markdown-Dateien, beginnend
+mit der jüngsten. Sie stoppt früher, sobald sie `maxItems` geeignete Quellen
+gefunden hat. Leere und anhand ihres Inhalts ausgeschlossene Dateien zählen
+nur zur Lesegrenze. Andere Werte, etwa 0 oder eine Bruchzahl, fallen auf den Standard zurück.
+`maxItems` begrenzt auch das Paket. Notizen haben Vorrang, bis zu ein Viertel der
+Plätze bleibt aber für offene Aufgaben frei. Die Aufgaben kommen reihum aus den
+einzelnen Dateien. Wie viele nicht mehr hineinpassten, steht in der Zusammenfassung
+und im Ergebnis als `omittedTasks`. Fehlen bei kleinem `maxItems` ältere Notizen,
+hilft ein höherer Wert.
+
+`obsidianBridge.noteImportExclude` ergänzt die Standardausschlüsse um
+Muster relativ zum Vault, etwa `["Privat/**", "**/Entwurf-?.md"]`.
+`*` und `?` bleiben im selben Pfadabschnitt, `**` erfasst Unterverzeichnisse.
+Mit `obsidianBridge.noteImportExcludeReplaceDefaults: true` ersetzt die
+Liste die Standardmuster. Papierkorb, Löscharchiv, eigene Review-Ausgaben
+und geschützte Pfade bleiben ausgeschlossen. Die Einstellung gilt für
+Notizen und Aufgaben. `includeGlobs` und `ignoreGlobs` steuern separat die
+Synchronisation. Sie kennen nur `*` und `**`; `?` und eckige Klammern gelten
+wörtlich.
+
+**Ausführung der Reviews**
+
+`obsidianBridge.morningReview.enabled` und `obsidianBridge.eveningReview.enabled`
+stehen standardmäßig auf `true`. Bei `false` überspringen auch bereits
+eingerichtete Crons die jeweilige Review. Der Runner meldet `review_disabled`
+und Exit-Code 1. Das gilt unabhängig von der Wahl der Erlebnisstufe.
+Die Abend-Review akzeptiert benutzerdefinierte Agenten mit bestätigter
+Workspace-Zuordnung. Für Altaufrufe ohne diese Zuordnung gilt die bisherige
+Namensregel. Fehlt der Ordner eines Workspace, etwa auf einem nicht
+eingehängten Laufwerk, weist PLUR1BUS nur die Anfragen seines Agenten ab. Ist
+der Ordner wieder da, gilt er ohne Neustart.
+
+Ohne eigene Werte in `obsidianBridge.eveningReview` gelten `delivery`,
+`session` und `timezone` aus `obsidianBridge.morningReview` auch abends.
+Das Dashboard zeigt den geerbten Wert. Eine ausdrückliche Abendwahl hat Vorrang.
+
+Für die Abendprüfung gelten unter `obsidianBridge` folgende Schalter.
+Deaktivierte Prüfungen erscheinen im Bericht. Die Sicherheitsprüfung
+vor einer Übernahme bleibt immer aktiv.
+
+- `deepMaintenance.enabled` steuert Wartung, Bereinigung und Duplikatsuche.
+  `deepMaintenance.semanticDuplicateScan` schaltet die Duplikatsuche separat.
+  `deepMaintenance.staleDecisionAfterDays` betrifft offene Entscheidungen
+  (Standard 45 Tage). Für Pakete gilt weiter `staleBundleMaxAgeDays`.
+- `adversarialDeep.enabled` steuert die Tiefenprüfung und
+  `adversarialDeep.evidenceScoring` die Belegwertung im Abendbericht.
+  Der Vergleich auf Widersprüche braucht zusätzlich
+  `adversarialDeep.semanticContradictionScan` und `semanticGraph.enabled`.
+- `provenanceGraph.enabled` und `impactAnalysis.enabled` steuern die
+  Herkunfts- und die Auswirkungsanalyse. Mit `dashboardLayer.records: false`
+  entfallen die datensatzschreibenden Prüfungen einschließlich Wartung.
+- Die Markdown-Dashboards brauchen `dashboardLayer.enabled` und
+  `dashboardLayer.markdownDashboards` beim Dienst und bei der Abendprüfung.
+  Der Abendbericht, der Paketverfall, die Spiegelung und die Graph-Aktualisierung
+  bleiben unabhängig davon.
+
+`obsidianBridge.bundleCooldownMs` legt die Wartezeit zwischen automatisch
+benannten Paketen in Millisekunden fest (Standard 0). Sie beginnt mit der
+geschützten Veröffentlichung pro Agent, Workspace und Vault. Auch gleichzeitig
+gestartete Reviews prüfen die Wartezeit vor dem Speichern erneut.
+Die frühere gemeinsame `bundle-cooldown.json` enthält keine eindeutige
+Zuordnung und bleibt ungenutzt und unverändert.
+
+**Fehlerbehebungen auch bei ausgeschalteten Morgen-Knöpfen**
+
+- `/plur1bus review show`, Morgenkarte und Zusammenfassungen nennen
+  weitere offene Pakete mit ID und passendem `show`- oder `apply`-Befehl.
+  Ausstehende Aufgabenfreigaben sind eingeschlossen. Der Abendbericht im
+  Vault und im Chat zählt offene Einträge aus dem geschützten Paketstand.
+  Veraltete Anzeigedateien haben darauf keinen Einfluss.
+  `/plur1bus review backlog` blättert durch jeweils fünf offene Pakete.
+  Bei Anzeigefehlern schreibt `/plur1bus review refresh <Paket-ID>`
+  ausschließlich die geprüfte Vault-Anzeige im bestätigten Vault.
+- Zurückgestellte Dateien fallen vor der Begrenzung auf 80 Dateien heraus.
+  Pro Agent und Workspace veröffentlicht PLUR1BUS Pakete nacheinander und
+  prüft die Zurückstellungen unmittelbar davor erneut. Kartenzeiger und
+  Befehle verwenden dieselbe zeitliche Reihenfolge.
+- Die Aufgabenliste übernimmt den geprüften Text mit Quellpfad.
+  Agent, Workspace, Pfad und Aufgabentext bilden die stabile Identität.
+  Manuelle Änderungen am Block führen zu einem Schreibkonflikt.
+  Bei einer unterbrochenen Übernahme bleibt nur die betroffene Aufgabe
+  gesperrt. Mit `review reject <Paket-ID> <Eintrags-ID> --keep-task`
+  beendest du den Versuch und behältst die Datei unverändert.
+  Neue Quellenadressen verwenden den kanonischen Workspace-Schlüssel.
+  Bereits gespeicherte Adressen bleiben unverändert.
+- `apply` und `quickapply` zählen nur die Ergebnisse ihres Aufrufs.
+  `show` und `explain` zeigen die Paketbilanz. Neue Schreibvorgänge,
+  Duplikate, wiederaufgenommene Vorgänge und Pflege zählen getrennt.
+- Sammelentscheidungen mit `all` oder `low-risk` ändern keine früheren
+  Entscheidungen. Ab mittlerem Risiko benötigt `approve` eine einzelne ID.
+  `apply` prüft diese Auswahl bei neuen Freigaben. `--items` gilt für
+  `approve`, `reject`, `snooze`, `quickapply` und `apply`.
+  Der Audit-Eintrag enthält Entscheider und betroffene IDs ohne Notizinhalt.
+- Der Befehl `/plur1bus review quickapply` verwendet dieselbe Auswahl wie der
+  Knopf. Nur offene, zulässige Vorschläge mit niedrigem Risiko kommen infrage.
+  Verwerfen und Zurückstellen bleiben wirksam. Offene Pflegehinweise
+  verarbeitet `quickapply` auch ohne übernahmefähige Vorschläge.
+  Die Antwort zählt Sicherheitsblockaden getrennt und nennt nur passende
+  Risikostufen. Stehen nur noch Freigaben zur Ausführung an, nennt sie
+  deren Zahl und verweist auf `/plur1bus review apply <Paket-ID>`.
+- Der Dashboard-Dienst prüft beim Start und bei jedem Neuaufbau
+  `obsidianBridge.staleBundleMaxAgeDays` (Standard 7 Tage ab Erstellung).
+  Die Prüfung läuft auch bei pausierter Dashboard-Erzeugung weiter.
+  Ohne Workspace-ID gilt die Zuordnung aus dem Arbeitsverzeichnis des
+  Hosts und den Aliasen. Der Spiegelordner darf davon abweichen.
+  Voraussetzungen sind `enabled: true`, `watch: true`, `mode: "apply"`,
+  `dryRun: false`, `allowWrite: true` und eine bestätigte Ablage.
+  Bei `vaultPath` ohne `workspaces` muss genau eine Bestätigung zum
+  kanonischen Pfad, Agenten und Workspace passen. Ohne eindeutige
+  Zuordnung ändert der Dienst nichts. Bei einer Workspace-Liste gilt für
+  Reviews ebenfalls der explizite `vaultPath`, falls gesetzt. Deaktivierte
+  Workspaces und laufende Generationswechsel sperren den Verfall.
+  Ein ungültiges Erstellungsdatum löst keinen Verfall aus. Der Dienst
+  überspringt beschädigte Pakete. Fehler beim Verfall zählen getrennt
+  von Fehlern beim Dashboard-Aufbau.
+- Für den Verfall hat der Dienst nur `review_expire`. Er schreibt keine
+  Erinnerungen. Offene Einträge werden mit `auto_expired` abgelehnt,
+  unausgeführte Freigaben wechseln mit diesem Grund auf `expired`.
+  Ihre Quellen können erneut vorgeschlagen werden. Den aktuellen Status
+  zeigt `review show`. Der Dienst schreibt die Vault-Kopien nicht neu.
+  Bei Verfall, Abschluss oder Ablösung entfallen auch wartende Referenzen.
+  Bis zum Statuswechsel bleiben Befehle über die Frist hinaus möglich.
+  Beim Klick müssen Frist, Paket-ID und Inhalt zur aktuellen Karte passen.
+- Bis zum Verfall hält eine ausstehende Freigabe das Paket offen, auch bei Aufgaben.
+  `approve`, `quickapply` und `apply` melden bei `reviewed` oder `expired`
+  den Grund für die Sperre.
+- Morgen-Cron und Morgenbefehl haben kein `memory_write`. Notizimporte
+  bleiben deshalb auch bei automatischer Übernahme auf `pending` und können
+  am nächsten Tag wieder erscheinen. Bereits freigegebene, ungeschriebene
+  Notizen bleiben bis zum Verfall sichtbar und können übernommen werden.
+  `review explain` zählt sie einmal. Mit bestätigtem Inhaltsprüfwert
+  stehen sie bei den wartenden Freigaben, sonst bei den offenen Vorschlägen.
+  Die automatische Übernahme meldet Aufgaben und geschriebene
+  Gedächtniseinträge getrennt.
+  Der Dashboard-Dienst führt keinen Morgen-Import aus.
+- Ohne ID verwenden alle Review-Befehle das zuletzt erstellte Paket.
+  Nur bei fehlendem oder ungültigem `createdAt` zählt die Änderungszeit.
+  Nach Abschluss oder Verfall gibt es keinen automatischen Rückgriff
+  auf ältere Pakete. Mit Knöpfen nennt der Übernahmehinweis der
+  Morgen-Review die Paket-ID und erscheint nur bei gespeicherten Paketen
+  mit zulässigen offenen Vorschlägen mit niedrigem Risiko. Ohne Knöpfe
+  bleibt der bisherige Morgenhinweis ohne ID.
+- `review snooze <Eintrags-ID> --until <ISO-Zeitpunkt>` unterdrückt die
+  Quelle auch in späteren Paketen bis zum Termin. Gültig sind Kalenderdaten
+  im Format `YYYY-MM-DD` (UTC) und ISO-Zeitpunkte mit Zeitzone.
+  Die Abendzusammenfassung
+  nennt `quickapply` mit Paket-ID nur bei zulässigen offenen Vorschlägen
+  mit niedrigem Risiko im jüngsten Paket.
+- Nach einer Teilübernahme nennt `review show` die bereits verarbeiteten
+  Einträge, Gedächtniseinträge und Aufgaben. `tombstone_blocked` gilt als
+  Blockade durch den Löschschutz. Nach einem Abbruch prüft PLUR1BUS die
+  vor dem Schreiben im Paket hinterlegte Speicher-ID gegen LanceDB, um
+  doppelte Einträge zu vermeiden. Die Paketsperre überdauert einen Timeout
+  bis zum endgültigen Schreibergebnis. Vor dem Verfall prüft der Dienst
+  offene Schreibbelege nur lesend. Bei Lesefehlern und ausstehender
+  Nacharbeit bleibt das Paket offen. Nur eine berechtigte Übernahme
+  kann den Merge abschließen und fehlende Audit-Einträge oder
+  KNOWLEDGE-Vormerkungen nachtragen.
+- Beim Speichern per Review-Befehl oder Karte entfällt der gesamte
+  Eintrag im Kurationsprotokoll einschließlich der Metadaten.
 
 Das Telegram-Konto des Agenten braucht eine eindeutige Bindung mit direkter
 `peer.id` oder einem konkreten `defaultTo` für den Privatchat. Nur positive
@@ -36,18 +275,48 @@ numerische Nutzer-IDs kommen infrage. Andere Kanäle und eine zusätzliche
 Telegram-Bindung mit `accountId: "*"` ohne Peer zählen bei der Zielwahl
 nicht mit. Widersprechen sich konkrete Telegram-Bindungen, entfällt der
 Versand. Gruppen, Topics, Namen und `allowFrom`
-sind keine Versandziele. Für Modellvorschläge muss es der ursprüngliche
+sind keine Versandziele. Für `classify-recent` und `afterthought` braucht der
+Agent, der die ungebundenen Nachrichten erhält, keine Bindung. Ziel ist dann
+das `defaultTo` des Telegram-Standardkontos, sofern es eine positive
+numerische Nutzer-ID ist und keine andere Bindung diesen Privatchat
+beantwortet. Der Critical Push kommt in diesem Fall als Text. Knöpfe und
+Review-Karten verlangen weiterhin eine Bindung. Für Modellvorschläge muss es der ursprüngliche
 autorisierte Chat sein. Fehlt das Ziel oder scheitert die Zustellung, bleiben
 die Befehle unten verfügbar. Nach erfolgreichem Versand erhält das Modell
 nur einen Hinweis auf die Karte. Seine Antwort kann keine Freigabe erteilen.
 
-**Andere Messenger und OpenClaw-App.** Fehlt ein privates Telegram-Ziel,
+Bei mehreren Bots genügt eine eindeutige Kontobindung je Agent auch ohne
+globales Standardkonto. Für Review-Crons gilt zuerst `delivery.accountId`,
+dann das Telegram-Konto der zuständigen Sitzung, dann die Bindung des Agenten
+und zuletzt das Standardkonto. Bei Themen ohne eigene Zustellroute prüft
+PLUR1BUS die Elternsitzung, auch bei mehrteiligen Telegram-Thread-IDs.
+Ein Bot auf Kanalebene über `botToken`, `tokenFile` oder
+`TELEGRAM_BOT_TOKEN` zählt als Konto `default`. Ein einzelnes zusätzliches
+Konto verdrängt ihn nicht. Kontonamen wie `Work` und `work` bezeichnen
+denselben Bot. Bei mehreren gleich normalisierten Schlüsseln entfällt
+die private Zustellung. Konto und Empfänger müssen zum ermittelten
+Besitzer passen. Eine konfigurierte Liste `recall.contextWeighting.owners.<agentId>`
+muss ihn ebenfalls enthalten. Das gilt auch für Zusammenfassungen ohne Karte.
+Bei deaktivierten privaten Inline-Knöpfen (etwa `capabilities.inlineButtons: "group"`
+oder `"off"`) entfallen Telegram-Inline-Knöpfe einheitlich für Review-,
+Erinnerungs- und Critical-Push-Karten; Textbefehle und Zusammenfassungen
+bleiben verfügbar.
+Eine leere `capabilities`-Liste des Kontos übernimmt die Kanaleinstellung.
+Die Einmalreferenz einer Telegram-Karte gilt bereits beim Versand.
+Bei einem wiederholbaren Fehler oder einem gleichzeitigen Klick antwortet
+PLUR1BUS separat und lässt die Karte mit ihren Knöpfen stehen.
+
+**Andere Messenger.** Fehlt ein privates Telegram-Ziel,
 wartet ein neuer Merge-Vorschlag auf den nächsten verifizierten privaten
 Kontakt im selben Workspace. Pro Kontakt erscheint eine offene Karte.
 Ein Modellwunsch bleibt im ursprünglichen privaten Dialog. Die Antwort
 enthält Ja/Nein-Aktionen für Clients mit nativen Buttons. Textclients
 können die Frage direkt zitieren und mit `Ja` oder `Nein` beantworten.
-Ohne Zitat ist die angezeigte Referenz nötig, etwa `Ja 0123456789abcdef`.
+Wenn die Morgen-Knöpfe aktiv sind und der Host die Nachrichten-ID liefert,
+muss das Zitat genau diese Nachricht betreffen. Ohne ID genügt wie bisher ein direktes Zitat mit
+einer eindeutigen Kartenreferenz. Das gilt für Merge-, Modell- und
+Morgen-Karten. Ohne Zitat ist die angezeigte Referenz nötig, etwa
+`Ja m0123456789abcdef` bei einer Morgen-Karte.
 Auf einer Zwischenseite öffnet Ja nur die nächste Seite. Nein verwirft
 den einzelnen Vorschlag. Die englischen Antworten sind `Yes` und `No`.
 
@@ -55,22 +324,98 @@ Der Host muss den privaten Eingang und einen autorisierten Absender
 nachweisen und die Zustellung im laufenden Turn erlauben. Für Messenger
 gilt eine konkrete Direktbindung oder das private Standardziel des Kontos.
 Alternativ ordnet `recall.contextWeighting.owners.<agentId>` einen
-kanalgebundenen Besitzer zu, z. B. `discord:<id>`. Die App braucht dort
-`webchat:<id>`, einen authentifizierten Administrator und die Gerätebindung.
-Die ID ist die vom Host ausgewiesene Sender-ID oder bei fehlender Sender-ID
-die geprüfte Geräte-ID. Bei konfigurierter Freigabeliste muss die ID auch
-in `security.allowedUserIds` stehen. Keine Freigabe über anonymen Webchat,
-fremde Geräte, Hintergrundnachrichten oder aus dem Modelltext.
-Die Zuordnung ersetzt keine bestehenden Rechte der Speicherwerkzeuge.
+kanalgebundenen Besitzer zu, z. B. `discord:<id>`.
 
-Pro Agent und Lauf kommen bis zu fünf Einzelkarten. Ab sechs Vorschlägen zeigt
+Für einen Discord-Morgen-Cron hat `delivery.accountId` Vorrang. Fehlt es,
+prüft PLUR1BUS das Discord-Konto der vom Host verwendeten Sitzung
+(Cron-Sitzung, sonst Hauptsitzung des Agenten). Liefert die Sitzung kein
+Discord-Konto, folgt die eindeutige Kontobindung des Agenten, dann das
+Standardkonto. Kontonamen werden normalisiert und ohne Rücksicht auf
+Groß- und Kleinschreibung nachgeschlagen. Dabei bleibt `work-` erhalten.
+Auch `auto` und `last` sind gültige Konto-IDs. Bei Sitzungsschlüsseln
+erkennt der Host auch das Präfix `Agent:`. Bei einem Lesefehler, mehreren
+passenden Kontobindungen oder mehrdeutigen Namen entfällt die Morgen-Karte.
+Mit einem ausdrücklichen `delivery.accountId` lässt sich das Konto festlegen.
+
+Bei Discord ist `user:<id>` ein Direktziel. Eine nackte ID gilt nur dann als
+Direktziel, wenn sie im wirksamen `allowFrom` des Kontos steht. Die Liste
+des Kontos hat Vorrang vor der Kanalliste. Ein Stern genügt nicht.
+`channel:<id>` bleibt auch bei einer Besitzerzuordnung ein Kanal.
+Ein Discord-Ziel mit `delivery.threadId` erhält keine Morgen-Karte,
+auch bei `to: "user:42"`.
+Für bestehende Merge- und Modellkarten in autorisierten privaten Dialogen
+genügt weiterhin die zum Absender passende `defaultTo`-ID des gebundenen
+Kontos, auch ohne `allowFrom`.
+
+Discord-Morgen-Karten benötigen `session.dmScope` mit dem Wert
+`per-channel-peer` oder `per-account-channel-peer`. Bei `main` (Standard)
+und `per-peer` fehlt der Kanal im Sitzungsschlüssel. Beim ersten bestätigten
+Discord-Ziel warnt PLUR1BUS dann einmal pro Registrierung. Die Karte wartet
+auf einen verifizierten direkten Kontakt. Bei nachweislich unsichtbarer
+Zustellung bleibt die Vormerkung bestehen. Bei Erfolg oder ungewissem
+Ausgang ersetzt eine einmal einlösbare Referenz die Vormerkung.
+Ohne abschließende Rückmeldung bestätigt der Host nur die Aufnahme in die Warteschlange.
+Für die Knöpfe gilt die eigene Frist des Discord-Hosts von standardmäßig
+30 Minuten und höchstens 24 Stunden. Die Textreferenz bleibt danach
+nutzbar, solange die Morgen-Karte gültig ist.
+
+Das endgültige Discord-Zustellergebnis gilt auch für Merge- und Modellkarten.
+Bleibt die Karte nachweislich unsichtbar, kann die nächste private Nachricht
+den Merge-Vorschlag erneut abrufen. Bei ungewissem Ausgang bleibt der Versand
+reserviert. Ohne bestätigte Modellkarte bleibt der Befehl `review-op` verfügbar.
+
+Bei `streaming.mode: "progress"` entfallen alle drei Kartenarten und die
+Morgen-Vormerkung, auch bei aktivierten Blockantworten.
+Maßgeblich ist der `streaming`-Block des Kontos, sonst der von `channels.discord`.
+Ersetzt `session.identityLinks` die Discord-Nutzer-ID durch einen anderen
+Sitzungsnamen, entfällt die Vormerkung mit der einmaligen Warnung
+`discord_identityLinks_unsupported`.
+
+Für den Webchat muss die Geräte-ID als `webchat:<Geräte-ID>` und als
+Cron-Ziel eingetragen sein. Eine gemeinsame Client-Kennung wie
+`openclaw-ios` genügt nicht. Der Cron bereitet das Paket still vor.
+`/plur1bus` ist wie in 7.29.3 im Webchat nicht registriert. Da der Host
+Antworten an weitere berechtigte Clients der Sitzung verteilt, erhält
+der Webchat einschließlich der App keine Morgen-, Merge- oder Modellkarten.
+
+Alle laufenden oder aktiven Jobs für dieselbe Review (einschließlich
+deaktivierter Jobs während eines manuellen Laufs, fremder Agenten-Jobs mit
+passendem Ziel sowie einfacher Shell-Aufrufe) müssen dasselbe private Ziel
+bestätigen. Ein widersprüchlicher Job ohne gültiges Ziel oder unter einem
+anderen Agenten sperrt die private Cron-Ausführung einschließlich
+`classify-recent`-Knöpfen. Negative Telegram-IDs sind Gruppenziele und ergeben keine
+Direktsitzung. Bei einem eindeutigen privaten Telegram-Ziel sendet der
+Kanaladapter die Zusammenfassung direkt, wenn keine Karte vorgesehen ist
+oder der Versand innerhalb von 30 Sekunden nachweislich fehlschlägt.
+Mit und ohne Knöpfe steht auf der Cron-Standardausgabe nur `NO_REPLY`.
+Beide Crons prüfen das strukturierte Ergebnis `reviewRun.ok`. Nur ein
+bestätigter Erfolg zählt. Ein deaktivierter Workspace, verweigerte Rechte
+und fachliche Fehler führen zu Exit-Code 1. Bei verweigerter
+Schreibfreigabe erhält der Runner zusätzlich `policyDenied`.
+Bei konfigurierter Freigabeliste muss die Nutzer-ID in
+`security.allowedUserIds` stehen.
+
+**Merge-Vorschläge.** Liste, Vorschau und Entscheidung prüfen die aktuellen
+Quellen für den jeweiligen Privatchat. Alte Direktnachrichten ohne
+Sitzungsschlüssel sind nur im nachgewiesenen Besitzerchat zugänglich.
+Fehlt das Konto im Sitzungsschlüssel, zählt das beim Eingang bestätigte
+Bot-Konto. Ohne konfigurierte Besitzerliste muss die Freigabeliste des
+zuständigen Kontos genau eine Person nennen. Gruppen- und Kanalquellen
+darf der Besitzer nur prüfen, wenn beide Originale eingestuft sind und
+keines vertraulich ist. Quellen unbekannter Herkunft bleiben ausgeschlossen.
+Auch **Alle verwerfen** prüft jeden
+Vorschlag vor der Entscheidung erneut. Pro Agent und Lauf kommen bis zu fünf Einzelkarten. Ab sechs Vorschlägen zeigt
 eine Sammelkarte die Anzahl. **Einzeln durchsehen** öffnet die erste Karte.
 Nach der Entscheidung folgt die nächste. **Alle verwerfen** gilt nur für die
 angezeigte Gruppe. Bei langen Vorschauen führt **Weiter** zur nächsten Seite.
 Erst die letzte Seite bietet **Übernehmen** oder **Bestätigen** an.
 Ein Klick gilt einmal und nur im zugehörigen Privatchat über dasselbe Bot-Konto.
+Während der Prüfung ist die Karte für weitere Klicks gesperrt. Scheitert
+das Lesen des Vorschlags vor der Freigabe, kannst du den Knopf erneut
+verwenden. Eine abgeschlossene Entscheidung bleibt gültig, auch wenn
+die nächste Karte nicht ankommt.
 
-Die Frist von **24 Stunden** beginnt mit der Ablage und läuft auch ohne
+Die Frist von **24 Stunden** für Merge- und Modellvorschläge beginnt mit der Ablage und läuft auch ohne
 Versand weiter. Danach gilt der Vorschlag als verworfen. Die Prüfung beim
 Lesen und die vorhandenen Jobs `auto-accept-stale` und `consolidate-daily`
 vermerken `expired` in Quittung und Audit. Es erfolgt keine automatische
@@ -79,11 +424,18 @@ nicht erneut angekündigt. Der Versandversuch wird vor der Zustellung markiert,
 damit ein Neustart nach dem Senden keine Doppelzustellung auslöst.
 
 Unter `<baseDbPath>/_reviews/` liegen die offenen Modellvorgänge, Quittungen
-und kurzlebigen Knopfreferenzen. Verzeichnisse sind unter POSIX nur für den
+und die einmal verwendbaren Knopfreferenzen. Verzeichnisse sind unter POSIX nur für den
 Besitzer zugänglich (0700), Dateien nur für ihn les- und schreibbar (0600).
 Ein Wissensvorschlag enthält die vorgeschlagene neue Datei im Klartext.
 Die bisherigen Inhalte werden vor Freigabe neu gelesen und mit Prüfsummen
-verglichen. Nach Abschluss oder Verfall entfernt PLUR1BUS den Entwurf.
+verglichen. Bei belegter KNOWLEDGE-Sperre oder einem vorübergehenden
+Datenbankfehler vor der Freigabe bleiben Entwurf und Bestätigung für
+einen erneuten Versuch erhalten. Nach Abschluss oder Verfall entfernt
+PLUR1BUS den Entwurf.
+Ist die Warteschlange eines anderen Agenten unlesbar, überspringt PLUR1BUS
+sie bei der Platzprüfung und protokolliert eine Warnung ohne Dateiinhalte.
+Die Datei bleibt erhalten. Der betroffene Agent kann erst nach der
+Reparatur wieder eigene Vorschläge anlegen.
 
 ### Prüfung per Befehl
 
@@ -105,9 +457,31 @@ sperrt beide Werkzeuge einschließlich geplanter Wissenspflege. Bei aktivierten
 Werkzeugen darf ein durch den Host bestätigter Cron- oder Heartbeat-Lauf die
 Warteschlange ohne Modellnotiz bearbeiten. Die reguläre Löschung behält
 Archiv und Löschmarkierung bei. Sie garantiert keine physische Entfernung aller Kopien.
+Ohne Prüfung löscht `memory_forget` per Suchtext nur, wenn der Text die Karte
+eindeutig benennt. Sonst nennt es die Kandidaten, und die ID ist nötig.
 
-**Merge-Vorschläge.** Bei `merging.autoApply: false` bleiben Vorschläge der
-Konsolidierung zur Prüfung offen. Die folgenden Befehle laufen im autorisierten
+`/wiki delete <Begriff>` löscht nur einen Eintrag, der genau so heißt. Bei
+mehreren gleichnamigen oder nur ähnlichen Einträgen zeigt der Befehl eine
+Auswahl, gelöscht wird dann mit `/wiki delete id:<UUID>`.
+
+**Automatische Dubletten.** `merging.policy` legt fest, was ohne Rückfrage
+entfallen darf.
+
+| Wert | Wirkung |
+|---|---|
+| `exact` (Standard) | Nur derselbe Text entfällt. Als einzige Angleichung zählen einheitliche Zeilenenden. Herkunft, Berechtigung, Vertraulichkeit, Gültigkeit, Aufbewahrung und Löschvermerke müssen passen. Ähnliche Erinnerungen bleiben getrennt. |
+| `semantic` | Verhalten bis 7.29.3. Beim Speichern entfallen auch sehr ähnliche Texte. Mit `merging.autoApply: true` darf das Modell dabei zwei Erinnerungen durch eine Zusammenfassung ersetzen. |
+
+Bei `exact` hat `merging.autoApply` keine Wirkung. Die Regel gilt für
+`memory_store`, übernommene Review-Einträge, `/wiki add` und automatische
+Archivierung bei der Konsolidierung. Eine Ersetzung, die unter der früheren
+Regel begonnen hat, entfernt das Original nicht mehr, auch wenn die neue
+Fassung denselben Text trägt. Ist sie
+schon gespeichert, bleiben beide Karten bestehen und der Review-Eintrag meldet
+einen Konflikt. Ein Wechsel der Einstellung wirkt nur auf spätere Vorgänge.
+
+**Merge-Vorschläge.** Vorschläge der Konsolidierung bleiben zur Prüfung
+offen, unabhängig von `merging.autoApply`. Die folgenden Befehle laufen im autorisierten
 Direktchat. Vorschläge und Übernahme setzen dieselbe Chat-Bindung und
 Herkunft beider Karten voraus. Die Vorschau zeigt für A und B jeweils Urheber,
 Chat-Art und Sensitivität. Die neue Karte erhält die strengere Einstufung.
@@ -135,8 +509,12 @@ Nachrichtenherkunft. Die Regeln für zwei manuelle Einträge bleiben bestehen.
 
 Jede Entscheidung erhält im zugehörigen Neo-Verzeichnis einen Beleg unter
 `merge-reviews/<id>.jsonl`. Bleibt nach einem Abbruch nur der Eintrag
-`applying` zurück, ist der Vorschlag gegen erneute Ausführung gesperrt.
-Vor weiteren Änderungen die Originale, die Ersatzkarte und den Archivstatus prüfen.
+`applying` zurück, kann dieselbe Person den Vorschlag innerhalb seiner Frist erneut
+ausführen; für andere ist er gesperrt. Vor jeder Änderung prüft PLUR1BUS die Originale
+und die Ersatzkarte noch einmal.
+Eine Datei ohne vollständige erste Zeile zählt als nicht begonnen, der
+Vorschlag bleibt offen. Ist nur die Ergebniszeile abgeschnitten, kann dieselbe
+Person den Vorschlag erneut ausführen.
 
 **Kritische Erinnerungen.** `/plur1bus critical list` zeigt offene Karten mit
 Kurzreferenzen. `/plur1bus critical show <ref>` zeigt eine Vorschau, soweit
@@ -161,17 +539,24 @@ Träume. Nur der dort genannte Agent übernimmt auch den Nachrichtenstand und
 den Fehlerzähler. Fehlt beim Umstieg ein brauchbarer Nachrichtenstand für
 den Agenten, beginnt die Nachverarbeitung bei der aktuellen Nachrichtenzahl.
 Ohne gemeinsame Datei startet sie bei 0 und erfasst so den ersten Turn.
+Dieser Nachrichtenstand steuert die Nachverarbeitung nicht mehr. Bereits
+verarbeitete Turns erkennt sie an ihren IDs.
 Offene Episoden werden nie übernommen. REM-Muster erscheinen nur im
 verifizierten Direktchat des Besitzers. Auch für bereits offene kritische
 Karten gilt die Frist von 24 Stunden.
 Ältere Overlays ohne nachweisbare Agentenzuordnung bleiben gespeichert und
-werden im Chat ausgeblendet.
+werden im Chat ausgeblendet. Overlays speichern Sitzung und Vertraulichkeit
+des Auslösers. Ältere Overlays ohne diese Angabe erscheinen nur noch im
+Direktchat des Besitzers.
 
 **Semantic Lens.** Der vorhandene Job `discover-semantic-links` baut ab Stufe
 Accurate auch ohne Obsidian einen lokalen Index aus agentenprivaten Karten.
 Er liegt unter `<baseDbPath>/_semantic-lens/` und ist an Agent und Workspace
-gebunden. Bis zum ersten vollständigen Aufbau können Lens und CRR auf den alten
+gebunden. Der Job läuft für jeden gebundenen Agenten, auch bei gemeinsamem
+Workspace. Bis zum ersten vollständigen Aufbau können Lens und CRR auf den alten
 Workspace-Index zurückgreifen. Beim Abruf prüfen sie die Karten erneut.
+Große Bestände brauchen dafür einige Nächte; die Cron-Ausgabe nennt `complete`
+und `deferred`.
 Mit `semanticLens.enabled: false` lässt sich diese Funktion abschalten.
 
 ---
@@ -191,7 +576,11 @@ Die Marken:
 - `group-member`: Die Zeile hat keine Sprecher-ID (vor 7.21.11 gespeichert), oder für den Agenten lässt sich kein Besitzer bestimmen.
 - Nachrichten des Besitzers und Antworten des Agenten bleiben ohne Marke.
 
-Wer der Besitzer ist, liest das Plugin aus `recall.contextWeighting.owners` (`{ "<agentId>": ["telegram:55736530"] }`). Fehlt der Eintrag, gilt der einzige `allowFrom`-Eintrag des Kontos, das der Host dem Agenten auf dem Kanal zuordnet (`bindings`). Nennt das Konto mehrere Personen, gibt es keinen Besitzer. Es entscheidet allein die Sprecher-ID aus den Host-Metadaten; Namen und Nachrichtentext werden nie verglichen.
+Wer der Besitzer ist, liest das Plugin aus `recall.contextWeighting.owners` (`{ "<agentId>": ["telegram:55500111"] }`). Fehlt der Eintrag, gilt der einzige Eintrag in der Freigabeliste für Direktchats des Kontos, das der Host dem Agenten auf dem Kanal zuordnet (`bindings`). Die Liste heißt meist `allowFrom`, bei Matrix `dm.allowFrom`, bei Synology Chat `allowedUserIds` und bei Tlon `ownerShip`, sonst `dmAllowlist`. Hat ein Konto keine eigene Liste, gilt wie bei OpenClaw die des Kanals. Ausnahmen: WhatsApp liest vor dem Kanal noch `accounts.default`, Google Chat danach. Twitch-Konten übernehmen nichts; das Twitch-Standardkonto liest den Kanal, wenn dort `username` steht, sonst `accounts.default`. Das Standardkonto von Tlon und Nostr insgesamt lesen nur die Angaben am Kanal. Steht bei Telegram am Konto `*` und nennt der Kanal Personen, gelten die übrigen Einträge des Kontos, ohne solche die Kanalliste. Ohne Liste in der Konfiguration zählen `SYNOLOGY_ALLOWED_USER_IDS` und beim SMS-Standardkonto `SMS_ALLOWED_USERS`. Nennt das Konto mehrere Personen, gibt es keinen Besitzer. Es gelten die Schreibweisen, die OpenClaw für Personen annimmt (`42`, `tg:42`, `user:42`, `<@42>`). `*`, `accessGroup:…`, Gruppen-IDs und Einträge anderer Kanäle nennen keinen Besitzer. Eine bloße Kanal-ID bei Slack, Discord oder Mattermost und ein Kanalname mit `#` bei Slack, Discord, Mattermost und Twitch wirken dagegen wie ein Name.
+
+Ein Name statt einer ID (`@alice`, bei IRC auch ein Nick ohne Host) passt auf niemanden, weil ihn auch andere annehmen können. PLUR1BUS weiß dann, dass es einen Besitzer gibt, kann ihn aber nicht zuordnen. `/memory`, `/wiki` und die Auswahllisten von `/forget` und `/correct` halten deshalb im Direktchat jedem vertrauliche und noch nicht eingestufte Erinnerungen aus anderen Chats vor, auch dem Besitzer. Abhilfe ist die eigene ID in `recall.contextWeighting.owners`, zum Beispiel `{ "main": ["telegram:55500111", "matrix:@ich:example.org", "irc:nick!user@host"] }`. Bei Telegram ist das die Zahl, die `/whoami` im Direktchat mit dem Bot anzeigt.
+
+Im Direktchat zählt die vom Host belegte ID des Absenders, auch wenn die Sitzung anders heißt (`session.identityLinks`, Google Chat, IRC). Nur bei Zügen ohne eingehende Nachricht, etwa einem Heartbeat, zählt die Person im Sitzungsschlüssel. In Gruppen entscheidet allein die Sprecher-ID aus den Host-Metadaten; Namen und Nachrichtentext werden nie verglichen. Agentennamen vergleicht PLUR1BUS überall so, wie OpenClaw sie führt: `Main` und `main` sind derselbe Agent. Stehen in `owners` zwei Schreibweisen desselben Agenten, gilt niemand als Besitzer.
 
 Die Wortmuster für `instruction-like` decken Englisch und Deutsch ab und prüfen die Nachricht ohne den erzeugten Sprecherkopf, nach Unicode-Normalisierung und ohne unsichtbare Zeichen. Sie sind ein Hinweis, kein Filter: Umformulierungen entgehen ihnen, und Sätze unter Menschen („Du bist jetzt dran mit dem Einkaufen“) treffen sie auch. Mit `groupSafetyStrict` werden deshalb auch gewöhnliche Gruppen-Erinnerungen zurückgehalten.
 
@@ -209,6 +598,12 @@ des Agenten im Kopf. Fehlt der Gruppentitel oder die Themen-ID, übernimmt
 der Capture den jeweils neuesten Wert aus demselben Hook-Ereignis mit exakt
 passendem Sitzungsschlüssel. Nachrichten mit fremder Herkunft sind davon
 ausgenommen. IDs bleiben in den Spalten.
+
+Fehlt die Nachrichten-ID, sucht PLUR1BUS pro Sitzung und Rolle gemeinsam
+nach den Texten des aktuellen Durchgangs. Die Suche liest höchstens 256
+Treffer pro Seite und berücksichtigt auch einen früheren Gruppentitel.
+Für die Wiederholungserkennung müssen Sprecher und Nachrichtentext
+übereinstimmen und der Zugriff auf den Treffer muss erlaubt sein.
 
 | Host-Version | Angaben in neuen Gruppenerinnerungen |
 | --- | --- |
@@ -231,6 +626,11 @@ unter `recall.lexicalArm`. Hinweise zu Neo und Altbestand stehen in
 [Gruppensprecher im Bestand](group-speaker-backfill.md).
 
 ## Recall-Pipeline
+
+Zeitangaben in der Anfrage wie „gestern“, „am Dienstag“ oder „im Mai“ meinen
+Kalendertage in `timezone`, sonst in der Systemzeitzone des Gateways.
+Dasselbe gilt für `/memory`, seine Datumsfilter und die angezeigten Tage. Ein
+Monat ohne Jahr meint den zuletzt begonnenen.
 
 | Key | Typ | Default | Beschreibung |
 |-----|-----|---------|--------------|
@@ -274,7 +674,7 @@ Der äußere `memories`-Block, den `applyGlobalInjectBudget` tatsächlich sieht,
 ist größer — er hängt an diese bereits gedeckelte Ausgabe zusätzlich die
 Persona-/Mood-/Reaction-/Dream-Echo-/Open-Threads-/Widerspruchs- und
 Reaktivierungs-Direktiven sowie die Knowledge-Update-, Konflikt- und
-Skill-Proposal-Nudges an (`engine/recall/assemble-prompt-context.js:1085,1190`)
+Skill-Proposal-Nudges an (`engine/recall/assemble-prompt-context.js`)
 — Text, den `memoriesMaxChars` nicht kennt und nicht begrenzt. Ob
 `globalInjectMaxChars` überhaupt bindet, hängt also von der Summe aus dem
 `memoriesMaxChars`-gedeckelten Anteil, diesen zusätzlichen Direktiven/Nudges
@@ -334,6 +734,8 @@ Erinnerungsblock oder in `memory_recall`/`memory_search`.
   Nutzer- und Assistentenzeilen desselben Chats einschließlich Thema oder
   Thread. Die Suche beginnt drei Tage um den Record und erweitert das
   Fenster einmal auf 30 Tage je Richtung, wenn auf einer Seite Zeilen fehlen.
+  Teilstücke der eigenen Nachricht zählen nicht als Nachbarn. Ist eine
+  Nachbarnachricht vollständig gespeichert, erscheint sie statt ihrer Teile.
   Bei Fristablauf zeigt das Werkzeug die bereits geprüften Treffer mit
   einem Hinweis. Bei Altbestand ohne Sitzungsschlüssel erscheint der Record
   allein. `neighbors` liefert den Gesprächszusammenhang. Ein echter
@@ -479,6 +881,18 @@ der leere Wert „unbekannt“. Der Recall kann solche Bestände weiterhin lesen
 `recall.contextWeighting` gilt für den Auto-Recall, CRR, Semantic Lens, den
 Neo-Block und `memory_recall`/`memory_search` in einem erkennbaren Chat (nicht
 für CLI und Webchat). Derselbe Chat ist die ganze Gruppe bzw. der ganze DM.
+Active Memory und Heartbeats mit eigener Sitzung (`<Chat>:active-memory:<hash>`,
+`<Chat>:heartbeat`) gelten in einem DM ohne Thema als anderer Direktchat: Sie sehen
+Erinnerungen aus diesem DM, aber keine vertraulichen oder noch nicht eingestuften.
+In einem DM-Thema gelten sie als derselbe Chat. Erinnerungen ohne `sessionKey`
+zählen dort nur mit belegtem Absender dazu. In Gruppen und Telegram-Gruppenthemen
+gelten für diese Sitzungen die Regeln für fremde Erinnerungen, in Threads von
+Slack- und Discord-Kanälen zählen sie als derselbe Chat.
+Seit 7.29.5 gelten die Regeln auch für `/memory`, `/wiki`, die Auswahl von
+`/forget` und `/correct`, `critical show|edit` und die Neo-Ansichten: in Gruppen
+für jeden Absender, in Direktchats für alle außer dem Besitzer, sofern einer
+bekannt ist. Wiki-Einträge ohne Einstufung werden wie Erinnerungen eingestuft und
+erscheinen in Gruppen erst danach.
 
 | Key | Typ | Default | Beschreibung |
 |-----|-----|---------|--------------|
@@ -490,10 +904,10 @@ für CLI und Webchat). Derselbe Chat ist die ganze Gruppe bzw. der ganze DM.
 | `contextWeighting.weights.foreignDirect` | `number` | `0.35` | DM-Erinnerung in einer Gruppe oder einem anderen DM. |
 | `contextWeighting.unaddressedGroup` | `number` (0–1) | `0.8` | Zusätzlicher Faktor für Gruppenbeiträge ohne Ansprache. Mit `1` entfällt dieser Faktor. |
 | `contextWeighting.maxForeignPerBlock` | `integer` (0–100) | `5` | Höchstens so viele fremde Erinnerungen je Block. |
-| `contextWeighting.owners` | `{agentId: string[]}` | – | Besitzer je Agent (`telegram:<id>`); ohne Eintrag die Allowlist des Kanal-Kontos, wenn sie genau eine Person nennt. Im DM mit dem Besitzer (bewiesener Absender) zählt Altbestand ohne `sessionKey` als derselbe Chat. |
+| `contextWeighting.owners` | `{agentId: string[]}` | – | Besitzer je Agent (`telegram:<id>`); ohne Eintrag die Allowlist des Kanal-Kontos, wenn sie genau eine Person nennt. Ein Name statt einer ID passt auf niemanden. Bloße IDs und die Schreibweisen des Kanals (`tg:<id>`, `user:<id>`, `<@id>`) gelten ebenso. Eine bloße ID passt auf jeden Kanal; für die Rückfrage zu einem Modellvorschlag in der App muss der Eintrag `webchat:<id>` lauten. Review-Karten gibt es in der App nicht. Im DM mit dem Besitzer (bewiesener Absender) zählt Altbestand ohne `sessionKey` als derselbe Chat. |
 | `contextWeighting.classifier.enabled` | `boolean` | `true` | Hintergrund-Einstufung eingereihter fremder Erinnerungen per LLM (Route von `criticalPush`, sonst `merging`). |
 | `contextWeighting.classifier.intervalMs` | `number` | `120000` | Abstand der Läufe (mindestens 30 s). |
-| `contextWeighting.classifier.batchSize` | `integer` (1–50) | `20` | Erinnerungen je LLM-Aufruf. |
+| `contextWeighting.classifier.batchSize` | `integer` (1–50) | `20` | Abschnitte je LLM-Aufruf (höchstens 600 Zeichen; die meisten Erinnerungen bestehen aus einem Abschnitt). |
 
 Capture speichert Gruppenbeiträge auch ohne Ansprache. Als Ansprache gelten
 eine vom Host gemeldete Erwähnung, der Bot-Username (auch in einem Befehl),
@@ -513,6 +927,33 @@ Persönliches, alles andere `banal`. Fremde vertrauliche oder nicht eingestufte
 Erinnerungen erscheinen nie; in Gruppen braucht eine fremde Erinnerung ein
 LLM-Urteil, sonst wird sie beim ersten Auftreten zurückgehalten und eingereiht.
 Die Urteile liegen in `{baseDbPath}/_sensitivity/verdicts.jsonl` (ohne Text).
+Das Modell liest den ganzen Text, lange Texte in überlappenden Abschnitten.
+Das strengste Urteil gilt, gespeichert wird erst, wenn alle Abschnitte
+beantwortet sind. Mildere Urteile aus Versionen bis 7.29.3 gelten nur für
+Texte bis 600 Zeichen, solche aus der Gefühlsauswertung bis 2000. Längere
+Erinnerungen werden zurückgehalten und beim nächsten Auftreten neu eingestuft.
+Finden die Regeln in einer Erinnerung ohne eigene Einstufung etwas
+Vertrauliches, bleibt sie vertraulich. Stuft ein Modell eine Erinnerung als
+vertraulich ein, bleibt sie es, auch wenn ein anderes Modell milder urteilt.
+Mit `/share` geteilte Kopien übernehmen dieses Urteil vom Original.
+Beantwortet das Modell einen einzelnen Text nie, wird er nach drei Versuchen
+aufgegeben und bleibt zurückgehalten; beim nächsten Auftreten wird er erneut
+eingereiht. Ein Ausfall des Modells verbraucht keine Versuche.
+Ist eine Zeile beschädigt, gilt die darin genannte Erinnerung als vertraulich,
+bis sie beim nächsten Auftreten neu eingestuft ist. Nennt die Zeile keine
+Erinnerung, bleiben fremde Erinnerungen ohne Urteil zurückgehalten. Jede wird
+beim nächsten Auftreten neu eingestuft und ist danach wieder nutzbar. Die Zeile
+muss dafür nicht entfernt werden. Ging das Urteil einer Erinnerung verloren,
+die in einer zusammengeführten steckt, wird die zusammengeführte neu
+eingestuft. Das Log nennt die Anzahl. Ein Neustart ist nicht nötig, und
+Speichern, `/correct` und `knowledge_update` laufen weiter. `confidential` mit
+leerer `sensitivitySource` heißt: nur angenommen, das Urteil steht noch aus.
+
+Zurückgehaltene Erinnerungen scheiden vor Rangfolge, Rerank und
+Zusammenführung aus. `maxForeignPerBlock` und `topN` gelten nach Gewichtung
+und Entdoppelung. Traum-Echo und Skill-Vorschlags-Hinweis erscheinen in einem
+erkennbaren Chat nur im Direktchat mit dem Besitzer. Nennt die Kanal-Allowlist
+mehrere Personen, muss er dafür unter `contextWeighting.owners` stehen.
 
 ### Recall-Budget und Rückfall (7.21.1)
 
@@ -533,6 +974,8 @@ nicht vom Neo-Vorlauf aufgebraucht wird:
   (Lebenszyklus, ACL, Echo, Qualitätsgewicht). Der Block trägt
   `retrieval="keyword-recent-fallback"` und einen Hinweis an das Modell; das
   Ergebnis meldet `degraded.reason = "embedding-unavailable"`.
+  Treffen mehr Zeilen zu, als eine Abfrage liest, bestimmt eine zweite im
+  selben Zeitbudget die besten.
   `recall.keywordFallback.enabled: false` stellt den alten Weg wieder her.
 - Ein Stall des Main-Threads (Logzeile `main-thread stall`) unterbricht auch
   Timer; ist er länger als das Budget, bleibt der Recall leer.
@@ -547,8 +990,7 @@ nicht vom Neo-Vorlauf aufgebraucht wird:
 
 Nach dem Rerank holt der Recall zu den besten Treffern die benachbarten Turns
 derselben Sitzung (`sessionKey`) dazu, mit denselben Lebenszyklus- und
-ACL-Toren wie der Hauptweg. Der Code schaltet das nur bei `enabled: true` ein;
-das empfohlene Profil setzt es.
+ACL-Toren wie der Hauptweg. Standardmäßig an; `enabled: false` schaltet es ab.
 
 | Feld | Vorgabe | Wirkung |
 |------|---------|---------|
@@ -562,6 +1004,9 @@ Die Lesungen sind je Sitzung gebündelt. Mit BTree-Indizes auf `sessionKey` und
 legt die tägliche Konsolidierung (`consolidate-daily`) beim LanceDB-optimize an,
 innerhalb der Optimize-Sperre und nur, wenn mindestens 60 s des Budgets übrig
 sind. Ein Fehler dabei bricht den optimize nicht ab.
+
+Steht ein Nachbar schon als schwächerer Treffer in der Liste, rückt er auf und
+zählt gegen `maxAddedRecords`.
 
 ### Volltext-Arm (`recall.lexicalArm`, Standard aus)
 
@@ -580,8 +1025,10 @@ sind. Ein Fehler dabei bricht den optimize nicht ab.
   --dry-run`, dann mit `--apply` bei gestopptem Gateway. Danach hält die
   nächtliche LanceDB-Kompaktierung (`dailyConsolidation.lancedbOptimize`) den
   Index aktuell; neue Zeilen dazwischen werden ungeindext mitdurchsucht.
-  `--all` schließt seit 7.21.10 die gemeinsamen Pools unter
-  `.plur1bus-shared` ein.
+  Ohne `--base` erfasst `--all` alle Recall-Namespaces und seit 7.21.10 die
+  gemeinsamen Pools unter `.plur1bus-shared`. Ordner ohne gültigen
+  Agentennamen (etwa eine Kopie `main.bak-…`) lässt es aus und nennt sie; eine
+  solche Tabelle erreicht `--table-dir`.
 - Seit 7.21.10 legt die nächtliche Konsolidierung (`consolidate-daily`) einen
   fehlenden Index selbst an, solange der Arm auf `shadow` oder `on` steht:
   für die Agententabelle nach dem LanceDB-Optimize (in dessen Sperre) und für
@@ -647,7 +1094,10 @@ einem einzigen Netzwerkpfad.
 
 **Altbestand.** `reminders.decider` und `reminders.jev.*` (`baseUrl`, `apiKey`, `apiKeyEnv`, `model`, `timeoutMs`) bleiben gültig und
 werden beim Lesen als `decisionModel` gedeutet: `jev` mit `baseUrl` wird `custom`, `parser` wird `off`. Steht `decisionModel`
-in der Config, gewinnt es. Nichts wird automatisch umgeschrieben. Wer weder `decisionModel` noch neue Einstellungen setzt
+in der Config, gewinnt es. `decision provider custom` braucht `decisionModel.custom`; eine Adresse in `reminders.jev` wird
+über `reminders.decider: "jev"` gewählt. Solange nur diese Adresse gilt, lehnt `decision provider auto` mit
+`legacy_address` ab und nennt den aktiven Weg (`route`), denn `auto` liest sie nicht. Nennt eine Antwort `ignored: "reminders.jev.baseUrl"`,
+bleibt die Adresse ungenutzt, bis sie mit `decision set-custom` übernommen wird. Nichts wird automatisch umgeschrieben. Wer weder `decisionModel` noch neue Einstellungen setzt
 (`reminders.decider` nicht gesetzt, `TYPESAFE_API_KEY` in der Umgebung, `captureChunkingMode` automatisch), erlebt für Reminder, Aufteilung und Emotion genau das Verhalten von 7.26.0. Ausnahme ist der Recall-Filter: Er ist seit 7.26.2 Standard an und fragt mit TypeSafe-Schlüssel bei jedem automatischen Recall den Anbieter.
 
 **Wer setzt die eigene Adresse.** Nur die Config-Datei, die Server-CLI und der Admin-RPC (`operator.admin`, wie die Reranker-Adresse seit 7.25.4); eine Bedienoberfläche im Dashboard gibt es dafür noch nicht, die Karte zeigt nur den Stand. Nie das Schreib-Tier, nie der Chat, nie Agenten-Werkzeuge:
@@ -720,7 +1170,7 @@ setzt `recall.decisionFilter.mode` auf `off`.
 | `dedup` | `boolean` | `true` | Near-Duplicate-Erkennung aktivieren |
 | `dedupJaccard` | `number` | `0.78` | Jaccard-ähnlichkeits-Threshold für Near-Duplicates (0.0–1.0) |
 
-> **Hinweis:** Ein höherer `dedup`-Wert führt zu aggressiverer Entfernung. `0.78` bedeutet, dass Memories mit ≥78 % Token-Überlappung als Duplikate gelten.
+> **Hinweis:** Je höher `dedupJaccard`, desto weniger wird entfernt. `0.78` bedeutet, dass Memories mit mindestens 78 % Token-Überlappung als Duplikate gelten.
 
 ---
 
@@ -736,7 +1186,7 @@ ergänzt noch bestehende Daten verschoben.
 | `namespaces.activeWriteNamespace` | `string` | `lancedb-namespaced` innerhalb eines expliziten Objekts | Einziger Namespace für neue und verändernde DB-Operationen |
 | `namespaces.activeRecallNamespaces` | `string[]` | `[activeWriteNamespace]` | Aktive Recall-Namespaces; neue Writes gehen weiterhin ausschließlich in den Writer |
 | `namespaces.legacyReadOnlyNamespaces` | `string[]` | `[]` | Zusätzliche, strikt nicht mutierende Legacy-Quellen |
-| `namespaces.crossNamespaceRecall` | `boolean` | `false` | Nimmt Legacy-Quellen nur bei exakt `true` in Recall auf |
+| `namespaces.crossNamespaceRecall` | `boolean` | `false` | Nimmt Legacy-Quellen nur bei exakt `true` in Recall auf. Im Dashboard nur speicherbar, wenn der Block `namespaces` schon existiert; der Block selbst schaltet auf das benannte Layout um. |
 
 Alle Namespace-IDs müssen `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$` erfüllen.
 `activeRecallNamespaces` muss den Writer enthalten; aktive und
@@ -760,8 +1210,9 @@ Bei expliziter Konfiguration darf `baseDbPath` entweder der gemeinsame Root
 (`~/.openclaw/memory`) oder bereits das aktive Writer-Leaf
 (`~/.openclaw/memory/lancedb-local`) sein. Endet der Pfad stattdessen auf einem
 konfigurierten Nicht-Writer, wird das Layout als mehrdeutig abgelehnt.
-Aufgelöste Namespace- und Agent-Pfade bleiben kanonisch innerhalb ihres Roots;
-Symlink-Substitutionen und kanonische Pfadkollisionen schlagen fail-closed fehl.
+Ein Link im Pfad bis zum Namespace-Root ist erlaubt und wird aufgelöst.
+Namespace- und Agent-Pfade bleiben kanonisch innerhalb dieses Roots; Links
+darunter und kanonische Pfadkollisionen schlagen fail-closed fehl.
 
 Legacy-Read-only-Tabellen werden nicht angelegt, migriert oder beschrieben.
 Eine tatsächlich fehlende Legacy-Tabelle wird übersprungen; andere Init- oder
@@ -852,6 +1303,11 @@ auch für Zusammenfassungen. Besteht das Dokument nur aus dem Kopf, bleibt
 der ursprüngliche Text erhalten. Cohere wendet `maxDocChars` danach an.
 `"keep"` stellt das bisherige Verhalten wieder her.
 
+Gehostete Reranker lesen ihren Schlüssel aus `apiKey`, `apiKeyRef` oder der in
+`apiKeyEnv` genannten Variable. Die übliche Variable des Anbieters allein
+genügt nicht. Beim Wechsel des Anbieters im Dashboard entfallen Schlüssel,
+Modell und Protokoll des bisherigen.
+
 ### Cohere-Reranker: Modell und Kostenbremse (7.20.10)
 
 `reranker.model` wählt das Cohere-Modell; seit 7.21.1 ist der Default
@@ -901,11 +1357,9 @@ nicht benoetigt.
 
 Seit 7.11.0 ist zusaetzlich das Jina-v5-Text-Nano-Embedding gepinnt (Retrieval-
 Adapter in die Gewichte gemischt, EuroBERT-Encoder, 239M Parameter, 15
-europaeische Sprachen, Last-Token-Pooling). Seit 7.12.0 ist es die Vorgabe des
-Installers bei Neuinstallation (Labortest vom 05.09.2026: Rangqualitaet
-gleichauf mit v3, klarere Trennung vom Rauschen, dreifache
-Migrationsgeschwindigkeit, halber Speicher); Bestandsinstallationen wechseln
-nur ueber die Re-Embedding-Migration im Dashboard. `dimensions`
+europäische Sprachen, Last-Token-Pooling). Der Installer bietet es zur Wahl an,
+seine Vorgabe bei Neuinstallation ist EmbeddingGemma 2 (siehe unten).
+Bestandsinstallationen wechseln nur über die Re-Embedding-Migration im Dashboard. `dimensions`
 darf 32, 64, 128, 256, 512 oder 768 sein. Anfrage und Dokument werden ueber die
 veroeffentlichten Praefixe `Query: ` und `Document: ` unterschieden; der
 Provider verweigert abweichende Praefixe, damit ein kopierter v3-Block (leere
@@ -939,12 +1393,10 @@ bewusst an und rechnet mit dem entsprechenden Arbeitsspeicher.
 }
 ```
 
-Provider-Wizard und Installer empfehlen es als erste Option (einheitlicher lokaler
-Standard); Jina v5 Nano (CC BY-NC 4.0) und E5 bleiben waehlbar.
-
-Seit der naechsten Version ist `google/embeddinggemma-2` (Apache-2.0, 768
-Dimensionen, 8K Kontext, Mean-Pooling) als lokales Embedding gepinnt, ohne
-Lizenzbestaetigung. Es ist der Standard fuer **neu angelegte** Stores, die
+`google/embeddinggemma-2` (Apache-2.0, 768 Dimensionen, 8K Kontext, Mean-Pooling)
+ist als lokales Embedding gepinnt, ohne Lizenzbestätigung. Provider-Wizard
+und Installer empfehlen es als erste Option; Jina v5 Nano (CC BY-NC 4.0) und E5
+bleiben wählbar. Es ist der Standard für **neu angelegte** Stores, die
 keinen Provider waehlen (kein `embedding.provider`, noch keine Speicherdaten);
 ein Store mit Daten und jede ausdrueckliche Provider-Wahl bleiben unveraendert,
 auch ein bloßes `"provider": "local-transformers"` nimmt weiter E5. Ein Wechsel
@@ -981,7 +1433,7 @@ grosse Batches.
 Das Plugin registriert über `registerEmbeddingProvider` und `contracts.embeddingProviders` vier
 Embedding-Adapter für OpenClaw:
 - `plur1bus-embeddinggemma-2`: Lokales EmbeddingGemma 2 (`google/embeddinggemma-2`, Apache-2.0, keine
-  Lizenzbestätigung). Standard-Präzision `q8` (alternativ `q4`, `fp32` über `local.dtype` wählbar),
+  Lizenzbestätigung). Standard-Präzision `q8` (alternativ `q4`, `fp32` über `local.dtype`, nur in der Konfiguration; ein Wechsel ändert den Vektorraum und braucht eine Migration),
   Standard-Dimension 768d mit Matryoshka-Optionen 128, 256, 512, 768. Empfohlener lokaler Eintrag.
 - `plur1bus-openai`: Remote-Adapter für `text-embedding-3-large` (oder konfiguriertes Modell).
 - `plur1bus-openai-compatible`: Generischer OpenAI-kompatibler Remote-Adapter.
@@ -1086,6 +1538,19 @@ node scripts/reembed-clean.mjs --agent main --dry-run          # Anzahl, Regeln,
 node scripts/reembed-clean.mjs --agent main --apply --snapshot ~/.openclaw/.snapshots/plur1bus-YYYYMMDD-HHMMSS
 ```
 
+`backup-snapshot.sh` sichert den in `openclaw.json` eingestellten Store nach
+`memory/lancedb-namespaced` im Snapshot. Namespaces und Pools neben dem Store
+und ein mit `neo.statePath` ausgelagerter Neo-Ordner liegen unter `places/`.
+Wartungsskripte lösen `$include`
+nicht auf: Gib den Store-Pfad an oder setze `OPENCLAW_CONFIG_PATH` auf eine
+Kopie der Konfiguration ohne `$include`. Restore und `reembed-clean --apply`
+brauchen immer die vollständige Datei.
+
+Bis 7.29.3 konnte `reembed-clean --apply` den Index auf `id` beschädigen; Abfragen
+nach einer ID enden dann mit „from_sorted_iter called with non-sorted input“. Die
+Zeilen selbst bleiben heil. Baue den Index in diesem Fall bei gestopptem Gateway neu:
+`table.createIndex("id", { config: Index.btree(), replace: true })`.
+
 Das Skript wählt Zeilen mit `embeddingTextMode = 'raw'` (Standard nur
 `status = 'active'`, `--status all` für alle). Ändert die Bereinigung den Text
 nicht, stellt es nur den Modus um (kein API-Aufruf); sonst bettet es über den
@@ -1098,9 +1563,14 @@ Vektoren aus einem fremden Raum bei gleicher Dimension, etwa ein falsches
 Modell oder ein `OPENAI_BASE_URL` in der Shell; `0` schaltet ab), am Ende
 Zeilenzahl und fehlende Vektoren, danach `table.optimize()` (`--no-optimize`
 schaltet ab; bei `--max-rows` erst nach dem letzten Teil). Im Produktivpfad verlangt
-`--apply` einen gestoppten Gateway, ein ausgeliefertes Plugin ≥ 7.20.10 und
+`--apply` einen gestoppten Gateway (auch ein offenes `openclaw tui` oder
+`openclaw logs -f` blockiert, die Meldung nennt die PID), ein ausgeliefertes Plugin ≥ 7.20.10 und
 einen Snapshot unter `~/.openclaw/.snapshots` mit denselben LanceDB-Versionen
-wie live. Jeder Lauf schreibt `started`/`committed`/`failed` per
+wie live. Steht eine zu schreibende ID in mehreren Zeilen, bricht `--apply` ab.
+`scripts/dedupe-memory-ids.mjs --apply` repariert Paare aus zwei aktiven Zeilen.
+Alle anderen mehrfachen IDs, etwa eine aktive neben einer archivierten Zeile,
+listet es mit Status auf und lässt sie stehen. Welche Zeile bleibt, muss dann von
+Hand entschieden werden; bis dahin bleibt `--apply` gesperrt. Jeder Lauf schreibt `started`/`committed`/`failed` per
 `appendDestructiveOpLog` in den Workspace des Agenten; Checkpoint und Bericht
 liegen unter `memory/reembed-clean/`. Der Checkpoint entsteht vor dem ersten
 Schreibzugriff und hält nach jedem eigenen Schreibzugriff den Versionsstand der
@@ -1149,7 +1619,8 @@ werden vor dem Umschalten durch eine echte Providerantwort validiert.
 ### Automatische Modellvorbereitung
 
 OpenClaw Config bietet unter `modelPreparation.profile` eine geschlossene
-Auswahl aus E5 384d und den sieben Jina-v3-Matryoshka-Profilen. Speichern der
+Auswahl aus E5 384d, sieben Profilen für Jina v3, sechs für Jina v5 Nano (32 bis
+768 Dimensionen) und vier für EmbeddingGemma 2 (128 bis 768 Dimensionen). Speichern der
 Auswahl startet im Gateway nur Download und SHA-256-Validierung. Fortschritt,
 Dateizahl, Revision und Ziel-Fingerprint werden dauerhaft unter dem
 PLUR1BUS-State gespeichert und nach einem erneuten Oeffnen der Operator-Seite
@@ -1178,10 +1649,10 @@ Fehler, Abbruch oder zu wenig Platz bleibt die aktive Generation unveraendert.
 ### Gemeinsame Inferenz-Instanz (`localInference`, 7.27.0)
 
 Optionaler Block ohne Wirkung, solange er fehlt (Schema `additionalProperties: false`, wird beim Start gelesen).
-`uses.decision` und `uses.embeddingTarget` (`off`, `auto`, `gpu`, `local`, Standard `off`), `uses.mediaEmbedding`
-(nur `off`), `endpoints` (höchstens 8: `id`, `baseUrl`, `backend`, `priority`, `model`, `apiKeyEnv` oder
+`uses.decision`, `uses.embeddingTarget`, `uses.mediaEmbedding` und `uses.imageDescription` (je `off`, `auto`, `gpu` oder
+`local`, Standard `off`; die beiden letzten gehören zum Medienraum, siehe `docs/media-space.md`), `endpoints` (höchstens 8: `id`, `baseUrl`, `backend`, `priority`, `model`, `apiKeyEnv` oder
 `apiKeyRef`, `timeoutMs`, `maxConcurrent`, `embedding`, `acknowledgeDataEgress`), `embeddingProfiles` (höchstens
-4, mit eigenem `artifactSha256`), `local` (`threads`, `slots.chat`, `slots.embedding` mit `run`), `decision.wire`
+4, mit eigenem `artifactSha256`), `local` (`threads`, `slots.chat`, `slots.embedding`, `slots.media` und `slots.vision`, je mit `run`), `decision.wire`
 (`systemone` oder `chat`, experimentell) und `probe`. Geändert wird per CLI `openclaw plur1bus instance …` oder in
 der Dashboard-Karte "Lokale Instanz" (nur `operator.admin`), nie per Chat. Einzelheiten: `docs/local-inference.md`,
 Sicherheit: `docs/security-local-inference.md`.
@@ -1200,6 +1671,8 @@ nur die Vektorraum-Schluessel des `embedding`-Blocks (`provider`, `model`,
 `dtype`, `prefixScheme`, `instruction`, `local.model`/`revision`/Praefixe/
 `dtype`/`maxTokens`); `requestTimeoutMs`, `encodingFormat`, `cleanText`,
 `routes`, `fallback`, `rrfK`, `local.cacheDir` und `local.maxBatchSize` bleiben.
+`local.maxBatchSize` wirkt nur bei EmbeddingGemma 2; andere lokale Modelle
+ignorieren den Wert, und nach einem Rueckweg gilt er wieder.
 Neo-Vektoren, Link-Index und Semantic Lens gehoeren zum Ablauf. Einzelheiten,
 CLI, Kosten und Rueckweg: `docs/reembedding.md`.
 
@@ -1213,10 +1686,10 @@ Vorgaben, die alle überschreibbar sind; `remote` hat keine Vorgaben.
 
 | Option | Bedeutung |
 |---|---|
-| `baseUrl` | Basis-URL; Ziel ist `{baseUrl}/rerank`, außer die URL endet schon auf `/rerank`. Vorgaben: `https://api.cohere.com/v2`, `https://api.jina.ai/v1`, `https://api.voyageai.com/v1`; bei `remote` Pflicht. Keine Zugangsdaten in der URL. |
+| `baseUrl` | Basis-URL; Ziel ist `{baseUrl}/rerank`, außer die URL endet schon auf `/rerank`. Vorgaben: `https://api.cohere.com/v2`, `https://api.jina.ai/v1`, `https://api.voyageai.com/v1`; bei `remote` Pflicht. Keine Zugangsdaten in der URL. Solange ein lokales Modell läuft, kann der Wert auf `#owner=<anbieter>` enden. Das hält fest, wem der gespeicherte Schlüssel gehört, und verschwindet beim Zurückschalten. |
 | `protocol` | `cohere`/`jina` (`{model, query, documents, top_n}` → `results`; Cohere, Jina, vLLM, Infinity, LocalAI), `voyage` (`top_k` → `data`), `tei` (`{query, texts}` → `[{index, score}]`). Vorgabe aus dem Preset, bei `remote` `cohere`. |
 | `model` | Vorgaben `rerank-v5.0-fast` (seit 7.21.1, vorher `rerank-v3.5`), `jina-reranker-v2-base-multilingual`, `rerank-2.5`; bei `remote` ohne Vorgabe (Server-Standard). |
-| `apiKeyRef` / `apiKeyEnv` / `apiKey` | Schlüsselquelle, Reihenfolge wie genannt, danach `COHERE_API_KEY`/`JINA_API_KEY`/`VOYAGE_API_KEY`. `remote` darf ohne Schlüssel laufen. |
+| `apiKeyRef` / `apiKeyEnv` / `apiKey` | Schlüsselquelle, Reihenfolge wie genannt. Ohne eine dieser Angaben bleibt ein gehosteter Reranker aus, auch wenn `COHERE_API_KEY`, `JINA_API_KEY` oder `VOYAGE_API_KEY` gesetzt ist. `remote` darf ohne Schlüssel laufen. |
 | `maxDocuments` / `maxRequestBytes` / `maxResponseBytes` | Grenzen pro Aufruf, Vorgaben 1000 / 4 MiB / 1 MiB. |
 
 `enabled: true` bleibt nötig. Antworten werden geprüft und auf
@@ -1319,6 +1792,21 @@ in allen `workspace*`-Verzeichnissen unter dem OpenClaw-Home gesucht. Vaults
 kennt die Bridge nur ueber `obsidianBridge.workspaces` (Eintraege mit `id`,
 `agentId`, `path`) oder `vaultPath`; der Standard ist eine leere Liste.
 
+Setze in `obsidianBridge.workspaces` und `neo.workspaces` bei jedem Eintrag
+`agentId`. Ist der Ordner eines Eintrags ohne `agentId` nicht erreichbar,
+bekommen Agenten, die zu keinem anderen erreichbaren Eintrag gehören, kein
+Gedächtnis: PLUR1BUS kann nicht erkennen, ob der Eintrag ihnen gehört. Das Log
+nennt den Eintrag, und nach der Rückkehr des Ordners geht es ohne Neustart weiter.
+
+Mehrere Agenten können denselben Vault nutzen, wenn jeder Eintrag eine `agentId`
+hat. Der Vault steht dann für keinen Workspace; wer geteilte Karten sieht, richtet
+sich nach dem Workspace-Ordner des Agenten. Arbeitet ein Agent selbst in diesem
+Ordner, ordne ihn in `neo.workspaces` einer ID zu:
+`{ "workspaceKey": "main", "agentId": "main", "path": "…" }`. Sonst ändert sich
+seine Workspace-Kennung, und geteilte Karten, Freigaben und Abschaltungen unter der
+alten ID gelten nicht mehr. Der Installer trägt das bei `reconfigure` selbst ein,
+sonst weist das Plugin beim Start darauf hin.
+
 Die Reranker-Wahl ist eine reine Laufzeitentscheidung ohne Datenwanderung:
 lokal BGE, lokal JinaAI (beide ohne Schluessel), Cohere (nur wenn ein
 Schluessel hinterlegt ist) oder aus. Das Embedding-Ziel wird dagegen nur
@@ -1372,7 +1860,9 @@ Mit `true` läuft diese Arbeit in einem Snapshot, der bei der Plugin-Registrieru
 
 ## Light-Traum und Episoden nach dem Turn (7.18.14)
 
-`runtime.deferPostTurnLlm` reiht Light-Traum und Episoden-Extraktion nach `agent_end` in eine Dateischlange ein. In der Engine ist der Standard `false` (inline, inklusive `jobs.run("light-dream")`). Unter OpenClaw setzt der Adapter `true` und plant den Cron `post-turn-refine` (alle 20 Minuten, FIFO je Agent), weil Plugin-LLM-Aufrufe nach dem Turn sonst abgelehnt werden. Fehlt die Planung (`capabilities.postTurnRefineScheduled`), fällt die Engine auf den Inline-Pfad zurück.
+`runtime.deferPostTurnLlm` reiht Light-Traum und Episoden-Extraktion nach `agent_end` in eine Dateischlange ein. In der Engine ist der Standard `false` (inline, inklusive `jobs.run("light-dream")`). Unter OpenClaw setzt der Adapter `true` und plant den Cron `post-turn-refine` (alle 20 Minuten, FIFO je Agent), weil Plugin-LLM-Aufrufe nach dem Turn sonst abgelehnt werden. Fehlt die Planung (`capabilities.postTurnRefineScheduled`), fällt die Engine auf den Inline-Pfad zurück, sofern der Host Modellaufrufe nach dem Turn erlaubt. Der Auftrag wird für jeden gebundenen Agenten angelegt, auch bei gemeinsamem Workspace. Agenten ohne Kanal bekommen ihn, sobald ein Gespräch wartet (angelegt bei der nächsten Einrichtung: Gateway-Start oder `/plur1bus setup crons`; scheitert das Anlegen, folgt der nächste Versuch frühestens nach 20 Stunden oder mit dem Befehl). Ihre Subagent-Läufe werden nicht nachbearbeitet.
+
+Der Leichtschlaf braucht mindestens drei Nachrichten. Kürzere Läufe warten im Sitzungszustand, getrennt nach Absender, Chat und Konto. Es warten höchstens 50 Nachrichten je Sitzung; nach 7 Tagen verfallen sie. Das gilt inline und in der Warteschlange. Scheitert der Leichtschlaf am Modell, bleiben die Nachrichten offen. Neue Versuche folgen frühestens nach 10 Minuten, 1 Stunde, 6 Stunden und 24 Stunden, nach fünf Fehlversuchen werden sie aufgegeben.
 
 ## Registrierungen nachverfolgen (7.18.5)
 
@@ -1408,7 +1898,7 @@ Prüfablauf begründen; sie ersetzen keine Prüfung der aktuellen Rechtslage.
 
 ## Skill Miner: Auto-Apply und Freigabe im Dashboard (7.12.48)
 
-Der Skill Miner läuft wöchentlich je Agent, bündelt belastbare Erinnerungen
+Der Skill Miner läuft jede Nacht je Agent, bündelt belastbare Erinnerungen
 der letzten 30 Tage nach gemeinsamen Stichworten und lässt das Modell daraus
 wiederkehrende Abläufe als Skill formulieren (Titel, Beschreibung, Nutzen,
 Anleitung, Beispiele). Jeder Fund landet als Entwurf im OpenClaw Skill
@@ -1434,8 +1924,9 @@ Konfidenz, Nutzen und der Anleitung, der der Agent folgen würde. Mit
 
 - **Approve**: Entwurf im Workshop anwenden, Belege bestätigen.
 - **Decline**: Entwurf ablehnen, Name für künftiges Mining sperren.
-- **Withdraw**: bereits angewandten Skill entfernen (Workshop-Verzeichnis des
-  Skills wird gelöscht), Name sperren.
+- **Withdraw**: bereits angewandten Skill zurückziehen und den Namen sperren. Der
+  Skill wird im Workshop archiviert und lässt sich dort wiederherstellen. Gelöscht
+  wird nur ein Skill, der noch im alten Verzeichnis `skills/` des Workspace liegt.
 
 Der Miner läuft **jede Nacht um 05:00** (je Agent +15 min), also nach dem
 Speicher-Management: Konsolidierung 04:00–04:30, Persona-Evolution
@@ -1465,9 +1956,11 @@ Workshop-Entwurf bleibt unverändert, weil sein Text an den Revisions-Hash
 gebunden ist, den die Freigabe prüft.
 
 Vorschläge aus der Zeit vor der Workshop-Anbindung haben keine Bindung und
-lassen sich nur ablehnen. Das Vorschlags-Ledger liegt je ACL-Partition unter
-`_neo/workspaces/acl-owner-v1_…/.adaptive-learning/skill-proposals.jsonl`;
-auch `/plur1bus skills …` liest seit 7.12.48 dort.
+lassen sich nur ablehnen. Das Ledger agent-privater Vorschläge liegt unter
+`_neo/workspaces/acl-owner-v1_…/.adaptive-learning/skill-proposals.jsonl`, das
+der Workspace-Vorschläge unter
+`<Agenten-Workspace>/.adaptive-learning/skill-proposals.jsonl`.
+`/plur1bus skills …` und das Dashboard lesen beide.
 
 ## B13 Shared-Memory-Routen und Hook-Grenze
 
@@ -1494,7 +1987,13 @@ Alte `workspace_shared`-Zeilen werden nicht neu gedeutet: workspace_shared
 legacy rows are not reinterpreted. Nur der destruktiv autorisierte,
 initialisierte Runtime-Befehl `/plur1bus migrate-legacy-shared` kann sie nach
 Dry-run mit `--apply` kopieren. `--cursor <token>` ist opak und nur für den
-passenden Dry-run/Quellversions-Stand gültig. Pro Lauf gelten 250 Zeilen,
+passenden Dry-run/Quellversions-Stand gültig; passt es nicht mehr, startet der
+Befehl ohne `--cursor` neu. `--report <Dateiname>` schreibt einen Bericht. Den
+Namen darf es noch nicht geben, sonst lehnt der Befehl ab, ohne etwas zu ändern.
+Kommt eine ID mehrfach vor, wird keine dieser Zeilen geteilt. Der Bericht nennt
+sie als `ambiguous_memory_id`, und ein neuer Lauf ohne `--cursor` prüft sie erneut.
+Lässt sich der Bericht am Ende nicht schreiben, enthält die Antwort
+`reportFailed: true` sowie Zähler und Token. Pro Lauf gelten 250 Zeilen,
 4 MiB, 100 Provider-Aufrufe und 60 Sekunden; Version-/Modus-/Bindungsfehler,
 Timeout oder unklare Commits brechen ab und verlangen Fortsetzung oder Neustart.
 Es gibt keinen separaten DB-, Config- oder Credential-Bootstrap. Multi-Namespace,
@@ -1534,6 +2033,20 @@ credentials ändern sich dadurch nicht.
 
 ---
 
+## Modellwahl beim ersten Start
+
+Wählt PLUR1BUS für einen neuen Speicher automatisch ein lokales Modell,
+merkt es sich den Modellnamen unter `baseDbPath` in
+`.local-embedding-default-v1` bzw. `.local-reranker-default-v1`. So bleibt die
+Wahl nach dem ersten Schreibvorgang erhalten. Eine explizite Einstellung
+hat Vorrang. Alte Speicher ohne diese Dateien bleiben unverändert.
+
+Der Ersatz für den Embedding-Anbieter benötigt einen eigenen Schlüssel
+oder `OPENAI_API_KEY_FALLBACK`. Modell und Dimension müssen übereinstimmen.
+Für gleiche Modellgewichte auf beiden Servern ist der Betreiber verantwortlich.
+Mit `reranker.fallbackOnError: false` reicht der Reranker den Fehler des
+Anbieters auch bei deaktiviertem lokalem Ersatz weiter.
+
 ## Embedding-Cache
 
 | Key | Typ | Default | Beschreibung |
@@ -1542,7 +2055,7 @@ credentials ändern sich dadurch nicht.
 | `runtime.embeddingCacheMaxEntries` | `number` | `128` | Maximale Anzahl im Memory-Cache; Legacy-Alias ist `embeddingCacheMaxEntries`. |
 | `runtime.embeddingCacheTtlMs` | `number` | `300000` | TTL eines Cache-Eintrags in Millisekunden (5 Minuten). |
 | `runtime.embeddingCachePersist` | `boolean` | `false` | SQLite-Persistenz nach `embeddingCacheScope` (`agent`/`shared`) aktivieren. |
-| `runtime.embeddingCachePersistDebug` | `boolean` | `false` | Persistenz-Debugs im Logger aktivieren. |
+| `runtime.embeddingCachePersistDebug` | `boolean` | `false` | Speichert mit `embeddingCachePersist` zusätzlich den Klartext jedes Eintrags (Nachrichten, Recall-Anfragen) in der Datenbank, Spalte `debug_text`. Nur zur Fehlersuche; ins Log schreibt der Schalter nichts. |
 | `runtime.embeddingCacheCoalesce` | `boolean` | `true` | Identische Anfragen deduplizieren (ein Call statt N Calls). |
 | `runtime.embeddingCacheMetrics` | `boolean` | `false` | Metriken für Hits, Misses, Persist-Hits und Coalescing emitten. |
 | `runtime.embeddingCacheScope` | `"agent" \| "shared"` | `"agent"` | Scope-Kennung für den Cache-Key. `shared` teilt Cache-Scope pro Plugin. |
@@ -1550,7 +2063,7 @@ credentials ändern sich dadurch nicht.
 
 ### Verhalten
 
-- Der Cache-Key ist `provider + model + dimensions + scopeId + cacheVersion + sha256(normalizedText)`.
+- Der Cache-Key ist `provider + model + dimensions + scopeId + cacheVersion + identityHash + sha256(text)`. Groß- und Kleinschreibung sowie Leerzeichen bleiben erhalten. Die Version `v2-exact` trennt neue Treffer von älteren Einträgen.
 - Treffer vermeiden wiederholte Embedding-Anfragen und beschleunigen den Recall-Hot-Path typischerweise deutlich.
 - Bei Cache-Miss wird der Embedding-Provider wie gewohnt aufgerufen; Ergebnis wird per Request-Coalescing in den LRU-Cache geschrieben.
 - Mit aktivierter Persistenz wird der Cache zusätzlich nach `embeddingCacheScope` in SQLite (`embedding-cache-v2/*.db`) gespeichert; bei hartem Byte-Limit wird auf Soft-Limit-Backoff umgeschaltet.
@@ -1571,6 +2084,7 @@ credentials ändern sich dadurch nicht.
 
 ### Verhalten
 
+- Native Host-Aufrufe umgehen den Cache. Direkte Aufrufe teilen die laufende Berechnung nur bei gleichem Zeitlimit. Jeder Aufrufer kann unabhängig abbrechen. Bereits gespeicherte Treffer gelten unabhängig vom Zeitlimit.
 - Es werden ausschließlich exakte, agent-scoped Ergebnisse einer Allowlist deterministischer interner Transformationen gecacht (Capture-/Recall-Zusammenfassungen, Merge- und Konflikt-Entscheidungen, Emotions-, Episoden-, Skill- und REM-Analysen, KNOWLEDGE-Updates). Hauptchat, Critical-Classifier, Dream-Narrative und andere nicht-deterministische Pfade bleiben immer live.
 - Der Cache-Key ist ein SHA-256 über Version, Purpose, Scope, Endpoint, Credential-Hash, Modell, Messages und Generierungsoptionen; Prompts, Credentials und Header fließen nur gehasht ein und werden nie persistiert.
 - Die Persistenz speichert Antworttexte im Klartext unter `llm-result-cache-v1/{agentId}.db` (Verzeichnis `0o700`, Datei `0o600`) — daher Opt-in.
@@ -1581,7 +2095,7 @@ credentials ändern sich dadurch nicht.
 
 ## LanceDB-Fragment-Kompaktierung (`runtime.lancedbCompaction`)
 
-Jedes `add()`/`update()` schreibt ein neues LanceDB-Fragment. Bisher lief `optimize()` nur im nächtlichen `dailyConsolidation.lancedbOptimize`-Job, der standardmäßig aus ist — ohne ihn wuchsen Capture- und Recall-Latenz mit jedem weiteren Turn. Seit E5 zählt ein eigener Kompaktierer die Schreibzugriffe je Agent und stößt `optimizeTable` an, sobald die Fragmentzahl die Schwelle erreicht — unabhängig vom nächtlichen Job.
+Jedes `add()`/`update()` schreibt ein neues LanceDB-Fragment. Bisher lief `optimize()` nur im nächtlichen `dailyConsolidation.lancedbOptimize`-Job; bis dahin wuchsen Capture- und Recall-Latenz mit jedem weiteren Turn. Seit E5 zählt ein eigener Kompaktierer die Schreibzugriffe je Agent und stößt `optimizeTable` an, sobald die Fragmentzahl die Schwelle erreicht — unabhängig vom nächtlichen Job.
 
 | Key | Typ | Default | Beschreibung |
 |-----|-----|---------|--------------|
@@ -1613,27 +2127,21 @@ Einstellung mit Auswahl- oder Zahlenfeld. Was angeboten wird, steht als
 geschlossene Liste in `lib/dashboard-settings.js`; die Seite kann nichts
 schreiben, was dort nicht steht, gleich was ein Formular behauptet.
 
-| Karte | Einstellungen |
-| --- | --- |
-| jede Feature-Karte | der Feature-Schalter (`<feature>.enabled` bzw. `autoCapture`, `autoRecall`) |
-| Recall | `recall.candidateTopK`, `recall.maxPromptMemories`, `recall.supersession.timeoutMs` (10–2.000 ms, Vorgabe 150), `recall.supersession.mode` (`off`, `shadow`, `on`) |
-| Knowledge Promotion | `schicht15.maxPromotionsPerRun` |
-| Skill Miner | `skillMiner.autoApply` |
-| Merging | `merging.autoApply` |
-| Garbage Collection | `gc.maxMemoryCount` — abgewiesen unter dem größten laufenden Bestand |
-| Critical Push | `criticalPush.maxPerDay`, `criticalPush.lookbackHours`, `criticalPush.maxCardsPerRun` |
-| Neo Layer | `llmRouter.errorDiagnostics` |
-| Continuity Engine | `associativeRecall`, `patternSurfacing`, `tasteGate`, `overlays`, `contradictionDetection`, `doctor` (je `.enabled`) |
-| REM | `dreaming.narrative.enabled`, `.diary`, `.storeAsMemory` |
-| Emotion Engine (T3) | `memoryDynamics.flashbulbEncoding` |
-| Style Directive | `styleDirective.timeOfDay`, `.opinion`, `.askBack` |
-| LLM Tasks | `llmRouter.defaultModel` |
+Die Einstellungen stehen im Reiter nach Gruppen geordnet, jeweils mit Erklärung:
+Erfassung und Recall mit Supersession und Reranker, Embedding, Verdichtung und
+Pflege (Merging, Garbage Collection, Tageskonsolidierung), Knowledge und Skill Miner, REM und Emotion, Kontinuität und Stil, Critical Push und
+Reminder, Obsidian mit Morgen- und Abend-Review sowie Laufzeit. Ein Teil davon ist
+geschützt (`GUARDED_SETTING_IDS`) und nur mit `operator.admin` zu ändern.
+`gc.maxMemoryCount` wird unter dem größten laufenden Bestand abgewiesen. Dabei zählen
+nur Karten, die auch die Bereinigung gegen die Grenze rechnet.
 
 Der Abschnitt **Capacity & Runtime** darunter ist rein lesend: Füllstand je
-Agent gegen `gc.maxMemoryCount`, der letzte GC-Lauf aus
-`<Workspace des Hauptagenten>/.adaptive-learning/gc-report.json`, der
+Agent gegen `gc.maxMemoryCount`, der letzte GC-Lauf aus dem neuesten
+`.adaptive-learning/gc-report.json` aller Agenten-Workspaces, der
 aktuelle Speicherdruck des Gateway-Prozesses gegen `runtime.rssWarningBytes`
-und `runtime.rssCriticalBytes`, und zwölf wirksame `runtime`-Grenzen.
+und `runtime.rssCriticalBytes`, und zwölf wirksame `runtime`-Grenzen. Lässt
+sich der Bestand nicht ermitteln, steht dort „—“, und die Grenze lässt sich
+nicht ändern.
 
 Unter den Feature-Karten zeigt **Supersession since gateway start** die
 Nachschläge je Agent und insgesamt, ihre mittlere und längste Dauer,
@@ -1649,12 +2157,12 @@ gespeicherte Zeile mit **pending**; oben steht, wie viele Änderungen betroffen
 sind. Bleibt es länger als drei Minuten dabei, ist der Reload vermutlich
 gescheitert (auf diesem Host etwa, wenn ein anderes Plugin beim Neustart in
 sein Zeitlimit läuft) — dann hilft ein Gateway-Neustart. Verglichen wird nur
-die Liste oben plus Speicherweise und Modellwahlen; gelesen wird ausschließlich
+diese Liste plus Speicherweise und Modellwahlen; gelesen wird ausschließlich
 `plugins.entries.memory-lancedb-namespaced.config`.
 
 Nicht schreibbar aus dem Reiter: `security.*`, `controlUi.writeActions`,
-`featureCronSetup.auto`, `dreaming.enabled` (Sidecar) und Schwellenwerte
-außerhalb der Liste oben.
+`dreaming.enabled` (Sidecar), Geheimnisse und Schwellenwerte außerhalb dieser
+Liste, zum Beispiel `recall.dedupJaccard`.
 Jede Einstellung wird vor dem Schreiben gegen das Schema geprüft; ein
 abgelehnter Wert erreicht `openclaw.json` nie. Änderungen gehen durch
 OpenClaws reguläres Neuladen der Konfiguration.
@@ -1772,9 +2280,20 @@ er nur in den Direktchat des Besitzers geht und dessen eigene Aussage zitiert.
 werden nie erneut angesehen. `criticalPush.maxCardsPerRun` (1–500, Standard 100)
 begrenzt die Karten je Lauf, neueste zuerst; der Rest folgt in den nächsten
 Läufen, solange er im Fenster liegt. `criticalPush.maxPerDay` (Standard 3) wird
-nach jedem Push fortgezählt und gilt je Kalendertag in der Zeitzone aus `timezone`, sonst der Systemzeit des Gateways, nicht
-mehr nach UTC. `maxCardsPerRun` wirkt nie über den Adapter-Scan hinaus (500
-Zeilen, neueste zuerst aus bis zu 5.000 gelesenen). Beim Umstellungstag können
+für den Kalendertag der Reservierung nach der Einstufung gezählt. Die
+Zeitzone kommt aus `timezone`, sonst gilt die Systemzeit des Gateways.
+Bei eindeutig ausgebliebener Zustellung gibt der Gateway die betreffenden
+Plätze wieder frei. Bereits versandte Karten und unklare Antworten nach
+Versandbeginn zählen weiter. Bei der Reservierung entfernt der Dienst
+Tageszähler, die älter als sieben Tage sind. Bleibt die Modellantwort
+leer, steht die Nachricht beim nächsten Lauf wieder zur Auswahl.
+Der Adapter wählt höchstens 500 Karten aus den ersten 5.000 Treffern,
+neueste zuerst. Bei ausgeschöpfter Lesegrenze prüft er die ausgewählten
+Quellgruppen mit einer eigenen begrenzten Abfrage. Passt eine erkannte
+Nachricht mit ihren Teilen nicht mehr in den Stapel, kommt sie gemeinsam
+im nächsten Lauf an die Reihe. Nach Ende der Speicherfrist darf die
+Karte auch vor der physischen Bereinigung nicht mehr bestätigt oder
+abgelehnt werden. Beim Umstellungstag können
 UTC- und lokaler Zähler einmalig zwei Kontingente ergeben.
 
 Seit 7.16.10 kommt jede Karte als eigene Telegram-Nachricht mit den Knöpfen
@@ -1782,9 +2301,28 @@ Seit 7.16.10 kommt jede Karte als eigene Telegram-Nachricht mit den Knöpfen
 Tipp führt denselben autorisierten Befehl aus wie `/plur1bus critical accept`
 bzw. `reject` und schreibt das Ergebnis unter die Karte. Der Host prüft den
 Absender vorher gegen die Telegram-Allowlist, und ein Klick zählt nur über den
-Bot des Agenten, dem die Karte gehört. Ohne Telegram-Ziel, ohne Outbound-Adapter
-oder mit `buttons: false` bleibt es bei der Textnachricht mit Befehlen. Alle auf
-einmal geht weiter per `/plur1bus critical accept all` oder zitierter Antwort.
+Bot des Agenten, dem die Karte gehört. Bei einem Datenbankfehler bleiben die Knöpfe
+erhalten. Ohne Knöpfe oder nach Teilversand sendet der Gateway die übrigen
+Karten als Text mit Befehlen über den Kanaladapter an das eindeutige
+Ankündigungsziel des Jobs. Für Telegram nimmt er das Bot-Konto des Jobs,
+sonst das Konto aus der eindeutigen Bindung des Agenten. Nennt auch die Bindung
+kein `accountId` oder gibt es keine, gilt für Text der Bot, den OpenClaw selbst
+wählen würde. Das setzt voraus, dass die Bindungen den Chat bei diesem Bot demselben
+Agenten zuordnen; ein eigener `agentId` an einem Gruppenthema wird dabei nicht
+beachtet. Ein eingetragenes `defaultTo` muss zum Ziel passen, außer eine Bindung
+nennt genau diesen Chat. Ohne eigene Bindung darf das Ziel auch nicht als `defaultTo`
+eines anderen Kontos eingetragen sein. Lässt sich das Konto so nicht bestimmen,
+bleibt ein neuer Auftrag deaktiviert. Bei bestehenden Aufträgen zeigt die Einrichtung
+`missingAccount` an. Dann hilft ein `accountId` in der Bindung oder am Job. Fehlt das Ziel oder scheitert die
+Zustellung, schlägt der Lauf fehl. Die Cron-Ausgabe bleibt `NO_REPLY`.
+Konkrete Referenzen gelten für alle sichtbaren offenen Karten.
+Die Liste und `critical accept all` oder `reject all` umfassen jeweils die
+ersten 500 sichtbaren Karten. Im Push steht hinter der Kurzreferenz ein
+Punkt und eine kompakte Kennung der Karte. Diese Zuordnung bleibt bei
+Knöpfen, zitierten Antworten und kopierten Befehlen auch nach einem
+Neustart erhalten. Alte Knöpfe und Zitate ohne Kennung entscheiden nichts.
+Dafür bitte die aktuelle Liste abrufen. Passen die Rückrufdaten mit
+Agentennamen und Kennung nicht in 64 Byte, kommt die Karte als Text.
 
 **Discord-Sprachräume: Persona/Light (seit 7.17.0).** Der Modus steht je Agent in
 `<baseDbPath>/.plur1bus-voice-mode/<agent>.json` (Standard `persona`). `/modus`,
@@ -1796,7 +2334,12 @@ Sitzungen `agent:<agent>:discord:channel:<id>` für jeden Raum aus
 gepatcht, Light wechselt es pro Lauf über `before_model_resolve`.
 
 Unbestätigte kritische Karten erscheinen nicht im Abruf, solange die
-Entscheidung offen ist. Bleibt eine Karte 24 Stunden ohne Antwort, setzt der
+Entscheidung offen ist. Die Antwortfrist beginnt mit der Einstufung.
+Dafür speichert der Adapter in `_critical-review/<agent>.json` unter dem
+Datenbankstamm nur den Hash aus ID, Erfassungszeit und Typ sowie die
+Zeit der Einstufung. Einträge über sieben Tage entfernt er beim nächsten
+Eintrag. Für Altbestände ohne Nachweis gilt weiter die Erfassungszeit.
+Bleibt eine Karte 24 Stunden ohne Antwort, setzt der
 Job `auto-accept-stale` sie wie bei einer Ablehnung auf eine normale Notiz
 (`confirmed=1`, `type="note"`). Sie bleibt erhalten und ist danach wieder im
 Abruf. Automatisch angenommen wird nie.
@@ -1819,9 +2362,9 @@ Engine-Config-Schema `x-sensitive` (Owner-Entscheidung zu E5-R24): jede
 Oberfläche maskiert sie — in OpenClaw über `uiHints[…].sensitive` (eine
 Header-Map wird als Ganzes durch den Redaktions-Platzhalter ersetzt und beim
 Speichern wiederhergestellt), in Engine/Harness über
-`redactSensitiveConfig`. Anders als die acht `*.apiKey`-Felder sind sie
-**keine** OpenClaw-SecretInputs (`configContracts.secretInputs.paths` bleibt
-bei acht Pfaden): Werte werden weiterhin im Klartext eingetragen, ein
+`redactSensitiveConfig`. Anders als die `*.apiKey`-Felder sind sie
+**keine** OpenClaw-SecretInputs (`configContracts.secretInputs.paths` im
+Manifest nennt sie nicht): Werte werden weiterhin im Klartext eingetragen, ein
 SecretRef-Objekt wird dort nicht aufgelöst. Ein `${VAR}` in
 `reminders.webhookUrl` löst die Engine wie bisher selbst gegen ihre
 Allow-List auf.
@@ -1931,7 +2474,19 @@ Das benannte Modell ist nur ein explizites Override-Beispiel, kein Default.
 Memory-Plugin verpflichtend. OpenClaw registriert sonst den fail-closed
 `before_agent_reply`-Schutz der direkten Feature-Crons nicht. Der Installer
 stellt ausschließlich diese notwendige Berechtigung auch im Preserve-Modus
-sicher; sonstige Hook- und Feature-Entscheidungen bleiben erhalten.
+sicher. Sonstige Hook- und Feature-Entscheidungen bleiben erhalten.
+
+`/plur1bus setup crons` läuft asynchron. Zur automatischen Umstellung eines
+Pflichtjobs müssen der PLUR1BUS-Name und der vollständige ausgelieferte
+Befehl oder eine bekannte alte Vorlage übereinstimmen. Angepasste Jobs
+bleiben erhalten und erscheinen mit ihrer ID als `feature_manual_check`.
+Wechselt der zuständige Agent eines gemeinsamen Workspace, bleiben die
+bisherigen Aufträge aktiv und erscheinen ebenso. Entferne sie oder schalte
+sie ab, dann legt die nächste Einrichtung die neuen an.
+Die Option `--account`, Critical-Push und Reminder verwenden normalisierte
+Telegram-Kontonamen. Auch `auto`, `last` und `thread` sind gültige Namen.
+Für Knöpfe bei Critical-Push und Remindern ist eine eindeutige ausdrückliche
+Bot-Bindung erforderlich.
 
 ---
 
@@ -1939,11 +2494,16 @@ sicher; sonstige Hook- und Feature-Entscheidungen bleiben erhalten.
 
 Die automatische Erfassung prüft mit einem Decision-Modell bis zu sechs aufeinanderfolgende
 Nutzernachrichten im Direktchat. Ohne OpenClaw-Metadaten wird nur die
-eingehende Nachricht geprüft. Gruppen, Kanäle, Bots, Befehle und interne Läufe
-sind ausgeschlossen. Ein positives Modellurteil mit aufgelöstem Termin erzeugt
+eingehende Nachricht geprüft. Gruppen, Kanäle, Bot-Nachrichten, Befehle und
+interne Läufe sind ausgeschlossen. Direktnachrichten an ein Bot-Konto namens
+`group` oder `channel` bleiben privat und für die Erkennung zugelassen. Ein positives Modellurteil mit aufgelöstem Termin erzeugt
 einen geplanten Reminder. Die Zeile erhält den Sitzungsschlüssel und den Absender-Principal,
 sofern der Host ihn für diesen Zug nachweist.
-`reminders.autoExtract: false` schaltet die automatische Erfassung ab.
+`reminders.autoExtract: false` schaltet die automatische Erfassung ab
+(Vorgabe `true`). Der
+verwaltete Modellserver startet dann nicht. Auch Capture-Aufteilung und
+Recall-Filter nutzen ihn in diesem Fall nicht. Eine eigene Adresse oder die
+lokale Inferenzinstanz bleiben verfügbar.
 
 | Einstellung | Verhalten |
 |---|---|
@@ -1958,18 +2518,107 @@ sofern der Host ihn für diesen Zug nachweist.
 | `reminders.jev.yesThreshold`, `noThreshold` | Die obere Grenze liegt standardmäßig bei 0,7. Für die untere Grenze gelten 0,3 bei TypeSafe und 0,45 am eigenen Endpunkt. Explizit konfigurierte Werte haben bei TypeSafe und der eigenen Adresse Vorrang. Das verwaltete Modell verwendet als untere Grenze 0,45. |
 | `reminders.skipWhenAgentScheduled` | Bei `true` (Vorgabe) hat ein Automationsaufruf des Agenten im selben Lauf Vorrang. |
 | `reminders.delivery` | `telegram` (Vorgabe) sendet fällige Reminder in den ursprünglichen Telegram-Direktchat mit eindeutig gebundenem Bot-Konto. `prompt` verwendet ausschließlich Prompt-Hinweise. |
-| `reminders.deliveryMaxLateMinutes` | Der erste Telegram-Versuch ist bis einschließlich 120 Minuten nach dem Termin möglich. Ältere Reminder erscheinen beim nächsten passenden Nutzerzug im Prompt. `0` hebt die Grenze auf. Begonnene Zustellversuche behalten ihre bisherigen Wiederholungen. |
+| `reminders.deliveryMaxLateMinutes` | Der erste Telegram-Versuch ist bis einschließlich 120 Minuten nach dem Termin möglich. Ältere Reminder erscheinen beim nächsten passenden Nutzerzug im Prompt. `0` hebt die Grenze auf. Nach einer eindeutigen Ablehnung bleiben bis zu zwei Wiederholungen im Abstand von zwei Minuten möglich. Dazu zählen ein nicht gefundener Chat, ein blockierter Bot und ein Ratenlimit mit mehr als fünf Minuten Wartezeit. Bei kürzeren Sperren wartet der Host selbst und sendet danach. Scheitern alle Versuche, erscheint der Reminder beim nächsten passenden Nutzerzug im Prompt. Kann die Nachricht ganz oder teilweise angekommen sein, sendet der Dienst sie nicht noch einmal. |
 
 Termine beziehen sich auf den Zeitstempel der Nachricht. Für Kalenderangaben
 gilt `timezone` aus der Plugin-Konfiguration, sonst die lokale Zeitzone des
-Servers. Das Decision-Modell erhält den Nachrichtentext und begrenzte Ausschnitte der vorherigen
+Servers.
+Der Zeitparser setzt einen Termin nur bei einer Bitte mit Dauer und Thema, etwa
+„Hallo Bernd, erinnere mich bitte in 10 Minuten an den Müll, danke!“, „Kannst du
+mich in 2 Stunden daran erinnern, Tom anzurufen?“, „In 10 Minuten bitte an den
+Tee erinnern“ oder „Erinnere mich in 10 Minuten: Herd ausmachen“. Das Thema darf
+eine Aufzählung sein, aber kein einschränkendes, verzweigendes oder wiederholendes
+Wort wie „wenn“, „nur“, „bis“, „oder“, „es sei denn“ oder „fünfmal“ enthalten.
+
+Vor der Bitte darf ein eigener Text stehen, den ein Komma, ein Punkt oder ein
+Ausrufezeichen abtrennt („Der Kuchen ist im Ofen. Erinnere mich in 10 Minuten
+daran.“). Enthält er eine Frage, einen Doppelpunkt, eine Klammer, ein Zitat in
+Anführungszeichen, einen Zeilenumbruch, eine weitere Zeit, eine zweite Bitte oder
+ein solches Bindewort, gilt die Zeit als unklar. Hinter dem Thema sind nur Dank,
+Gruß und eine einzelne Begründung mit „weil“, „denn“ oder „sonst“ erlaubt. Zum
+Dank gehören übliche Floskeln und ein Name („danke dir Bernd“). Der Name muss
+großgeschrieben sein: „…, lg Eva“ wird gesetzt, „…, lg eva“ gilt als unklar, weil
+es sich nicht von „…, lg passt“ unterscheiden lässt. Jeder andere Zusatz dahinter
+macht die Zeit unklar, eine Rücknahme („danke geht schon“, „danke für die Info
+passt“) ebenso wie ein harmloser Satz („…, das ist wichtig“).
+Ohne Entscheidungsmodell fragt PLUR1BUS dann nach.
+
+Was wie eine Aussage aussieht, erkennt der Zeitparser nicht als Einschränkung.
+Er setzt den Termin deshalb auch bei einer Bedingung ohne Bindewort („Kommt Tom
+heim, erinnere mich in 10 Minuten an den Kuchen“, „Bei Regen, erinnere mich …“),
+bei einem Zitat ohne Anführungszeichen und Doppelpunkt („Eva schreibt, erinnere
+mich …“) und bei einem Umstand im Thema („an die Wäsche bei Regen“). Der ganze
+Wortlaut steht im Reminder. Ist ein Entscheidungsmodell eingerichtet und der Text
+vor der Bitte mit einem Komma angeschlossen, entscheidet es über die Zeit. Ist es
+unsicher, folgt eine Rückfrage. Fällt es aus, setzt der Zeitparser den Termin.
+
+Nennt eine Nachricht einen Reminder, Wecker, Timer, Weckruf, Countdown, eine
+Erinnerung oder Benachrichtigung, ohne um einen neuen zu bitten („Den Reminder in
+10 Minuten löschen“, „Do I have a reminder in 2 hours?“), oder sagt sie etwas ab
+(„Storniere das Meeting in 2 Stunden“), gilt die Zeit ebenfalls als unklar.
+Dasselbe gilt für Aussagen und Fragen zu einem schon gestellten („I just set an
+alarm in 30 minutes“, „Ich stelle mir einen Wecker in 30 Minuten“, „Werde ich in 2
+Stunden geweckt?“). Sonst gilt eine einzelne, eindeutige Dauer ohne Bitte als Plan
+(„Die Pizza ist in 10 Minuten fertig“). Ausgenommen sind Aufträge wie „Erklär das
+in 5 Minuten“ samt Text hinter ihrem Doppelpunkt („Übersetze: Ich komme in 10
+Minuten“), Suchen und unpersönliche Fragen („Kommt der Bus in 10 Minuten?“).
+Ohne Modell bleibt das eine Näherung. Im Zweifel entsteht ein Plan, auch aus
+Rückblicken („Ich war in 20 Minuten fertig“), aus anderen Textaufträgen
+(„Korrigiere: Ich bin in 10 Minuten da“) und aus „Schreib Tom, dass ich in 20
+Minuten da bin“.
+
+Bei Tagen und Wochen darf eine Uhrzeit folgen („in 2 Tagen um 15 Uhr“). Sie
+zählen im Kalender der Zeitzone: „in 1 Tag“ meint morgen zur selben Uhrzeit,
+auch über die Zeitumstellung. Jeder andere Zeitbezug macht die Angabe unklar.
+Dann bekommt das Decision-Modell die gefundenen Dauern zur Auswahl. Ohne
+Modell oder bei dessen Ausfall fragt PLUR1BUS nach einer klaren Zeit, auch wenn
+irgendwo im Satz eine Bitte an den Agenten steht und keine Zeit lesbar ist („Du
+musst mich morgen an den Arzt erinnern“, „Wecker auf 7 Uhr“). Solche Bitten erkennt es an Wortmustern: Im Zweifel fragt
+es nach, einzelne Formulierungen kann es übersehen. Ist keine Rückfrage möglich,
+entsteht kein Reminder.
+
+Gespeichert wird bis 200 Zeichen die ganze Nachricht, sonst der Satz mit der
+Bitte und der Satz davor. Nimmst du ein Angebot des Agenten
+an, steht dessen Satz im Reminder. Enthält deine Zusage mehr als Zustimmung und
+Dank („Ja, danke und Tee“), steht sie dahinter.
+
+Das Decision-Modell erhält den Nachrichtentext und begrenzte Ausschnitte der vorherigen
 Nutzer- und Assistant-Nachricht. Zur Deduplizierung speichert das Plugin je Agent
 bis zu 2.000 Nachrichten-Hashes für höchstens 30 Tage.
 
 ### Auswahl im Bash-Installer
 
+`scripts/install-memory-system.sh` braucht eine `openclaw.json` in striktem JSON,
+ohne Kommentare. `--rollback` verlangt einen gestoppten Gateway. Der ersetzte
+Speicher bleibt als `*.pre-restore-*` liegen, die ersetzte Konfiguration als
+`openclaw.json.pre-rollback.*`.
+
+Die Datei darf in `plugins` (Slots, eigener Eintrag, active-memory) und
+`agents` kein `$include` enthalten. `--update-plugin-only` geht trotzdem.
+Gehört das Ziel einem anderen Benutzer, läuft der Installer als dieser weiter
+oder bricht ab. PLUR1BUS braucht `plugins.slots.memory:
+"memory-lancedb-namespaced"`. Die Feature-Crons legst du danach mit `/plur1bus
+setup crons` an.
+
+Exit-Code 3 heißt: installiert, aber `openclaw.json` schließt PLUR1BUS aus.
+Bei `--update-plugin-only` ist das nur eine Warnung.
+
+`reconfigure` ändert nur die abgefragten Einstellungen. Bei Embedding,
+Reranker und Obsidian ist `keep` die Vorgabe. Liegt der Speicher nicht im
+Ziel, fragt der Installer nach dem Ort; ohne Dialog muss `baseDbPath`
+eingetragen sein. Die Konfigurationssicherung `openclaw.json.bak.<Stempel>`
+gehört zum Snapshot `lancedb-<Stempel>.tar.gz`; `--rollback` verwendet nur ein
+solches Paar.
+
+Ein Snapshot des Installers besteht aus `lancedb-<Stempel>.tar.gz`,
+`lancedb-<Stempel>.json`, je nach Speicherort `lancedb-<Stempel>.store` und den
+Dateien `lancedb-<Stempel>.place-<n>.tgz`. Verschiebe oder kopiere sie nur
+zusammen. Enthält `openclaw.json` `$include` und gibt es Löschungen, setze den
+Inhalt vor dem Rollback in die Konfigurationssicherung ein.
+
 Nach der Embedding-Wahl bietet `scripts/install-memory-system.sh` vier Optionen
-für die Reminder-Erkennung an.
+für die Reminder-Erkennung an. Ist `reminders.decider` schon gesetzt, lässt eine
+fünfte Option die Einstellung unverändert.
 Mit einem vorhandenen TypeSafe-Schlüssel ist Jev die Vorgabe. Die Eingabetaste
 übernimmt den hinterlegten Schlüssel oder einen Verweis auf `TYPESAFE_API_KEY`.
 Beim Verweis muss die Variable dem Gateway zur Verfügung stehen, etwa in der
@@ -2005,8 +2654,9 @@ gewünschten Modell **Herunterladen**. Für d1-2B bestätigst du vorher die
 Lizenzbedingungen. Sobald der Status **bereit** ist, wähle **Lokales Modell**
 und klicke **Übernehmen**. Die Auswahl gilt ohne Gateway-Neustart. Bei
 **Automatisch** kann das geladene Modell direkt verwendet werden, wenn kein
-TypeSafe-Schlüssel auflösbar ist. **Entfernen** stoppt den zugehörigen Server,
-löscht die Dateien des Modells und setzt die Auswahl auf **Automatisch**.
+TypeSafe-Schlüssel auflösbar ist. **Entfernen** stoppt den zugehörigen Server und
+löscht die Dateien des Modells. War **Lokales Modell** mit diesem Modell
+gewählt, wechselt die Auswahl auf **Automatisch**.
 Zeigt der Modellserver den Status **Fehler**, startest du ihn mit
 **Neu starten** oder durch erneutes **Übernehmen** derselben Auswahl.
 Die Karte benötigt für Änderungen `controlUi.writeActions: "all"`.
@@ -2077,6 +2727,8 @@ Bot-Bindung, Sichtbarkeit und Workspace-Regel wie bei der Zustellung. Ist ein
 Termin bekannt, erscheinen „Ja“ und „Nein“. Sonst stehen „In 1 Std.“,
 „Morgen 9:00“ und „Nein“ zur Wahl. Die Stunde läuft ab dem Klick. „Morgen“
 bezieht sich auf den nächsten Kalendertag in der Plugin-Zeitzone.
+Die Frage ohne Termin bittet um eine eindeutige Zeit. Ein „Nein“ darauf kommt
+nicht ins Antwortbuch, weil es nur die vorgeschlagenen Zeiten ablehnt.
 
 | Einstellung | Verhalten |
 |---|---|
@@ -2112,9 +2764,23 @@ beim nächsten Nutzerzug im Ursprungsgespräch einmalig einen Hinweis mit dem
 Zustelldatum und der Uhrzeit in der Plugin-Zeitzone, sonst in Serverzeit.
 Für andere Kanäle und nach drei erfolglosen Versandversuchen
 erscheint der fällige Reminder im Prompt. Die Versuche liegen mindestens zwei
-Minuten auseinander. Bleibt das Ergebnis eines bereits begonnenen Versands
-ungeklärt, bleibt dessen Zustand gespeichert und der Versand wird nicht erneut
-angestoßen. Prompt-Hinweise erscheinen auch bei kurzen Nachrichten und bei
+Minuten auseinander. Eine vor Versandbeginn unterbrochene Telegram-Reservierung
+mit `dispatchedAt = -1` kann der Dienst nach zwei Minuten auf derselben Route
+fortsetzen. Versuchsnummer und Zeitpunkt bleiben gleich. Ein bereits begonnener
+Versand lässt sich durch Stornierung nicht zurückholen.
+Bei einem Verbindungsabbruch nach Versandbeginn bleibt das Ergebnis ungeklärt.
+Auch nach einem Neustart verschickt der Dienst die Nachricht dann nicht erneut.
+Bei alten Fehlschlägen ohne eindeutigen Ablehnungsbeleg gilt dieselbe Regel.
+Der Webhook folgt keinen Weiterleitungen. Bei Weiterleitung, Zeitüberschreitung
+oder Serverfehler bleibt der Versand ebenfalls ungeklärt. Ein Hinweis im Chat
+verhindert keine fällige Wiederholung nach einer eindeutigen Ablehnung.
+
+Beim Stornieren warnt der Dienst, wenn eine Nachricht noch eintreffen kann.
+In früheren Versionen hatten lokal vorgemerkte und bereits extern übergebene
+Nachrichten denselben Zeitstempel im Versandfeld. Bei diesen alten Einträgen
+kann die Warnung deshalb auch bei rein lokaler Anzeige erscheinen.
+
+Prompt-Hinweise erscheinen auch bei kurzen Nachrichten und bei
 abgeschaltetem Auto-Recall. `deliveryMode` und `webhookUrl` konfigurieren den
 separaten Dispatch-Job.
 
@@ -2122,6 +2788,7 @@ Bei einer geteilten Sitzung wird ein Reminder zurückgehalten, wenn gespeicherte
 und aktueller nachgewiesener Principal verschieden sind.
 `/plur1bus reminders list` zeigt die sichtbaren offenen Reminder unabhängig vom
 Termin. `/plur1bus reminders list all` zeigt auch bereits zugestellte Reminder.
+Beide Ansichten sortieren zuerst nach Termin und dann nach ID. Eine Seite enthält bis zu zehn Einträge. Weitere Seiten lassen sich mit `/plur1bus reminders list 2` oder `/plur1bus reminders list all 2` aufrufen. Solange der externe Versand läuft, wartet die lokale Anzeige auf das Ergebnis.
 Für `cancel` gilt zusätzlich die Berechtigungsprüfung für schreibende Befehle.
 
 Alt-Reminder ohne Sitzungsschlüssel sind nur im nachgewiesenen Direktchat
@@ -2308,7 +2975,7 @@ Steuert die 3-Tier-Emotions-Inferenz beim Memory-Capture.
 | Key | Typ | Default | Beschreibung |
 |-----|-----|---------|--------------|
 | `emotion.tier` | `"t1" \| "t2" \| "t3" \| "auto"` | `"auto"` | Festes Tier oder automatisches Routing |
-| `emotion.t2.enabled` | `boolean` | `true` | Tier-2 (Keyword-Fallback) aktivieren |
+| `emotion.t2.enabled` | `boolean` | `true` | Tier-2 (Keyword-Fallback) aktivieren. Ohne Schlagworttreffer gilt ein Text als neutral und verändert die Stimmung nicht |
 | `emotion.t3.enabled` | `boolean` | `true` | Tier-3 (LLM-basiert) aktivieren — **provider-gated/fail-soft**: kein API-Call ohne verfügbare native oder vollständige direkte Route |
 | `emotion.t3.model` | `string` | — | Wenn `model` absent ist, gilt das effective OpenClaw agent model; kein Fallback zu `merging.model` |
 | `emotion.t3.apiKey` | `string` | — | Optionales feature-lokales Credential für einen direkten Override; benötigt ein explizites `emotion.t3.model` |
@@ -2316,11 +2983,12 @@ Steuert die 3-Tier-Emotions-Inferenz beim Memory-Capture.
 
 ### Budget-Gate
 
-Tier-3 läuft **niemals heimlich**. Der Manifest-Default ist `enabled:false`;
-das explizite Recommended-Profil kann es einschalten. Auch dann erfolgt kein
-API-Call, wenn keine vollständige native oder direkte Route verfügbar ist
+Tier-3 ist ab Werk eingeschaltet (`enabled: true`). Ein API-Call erfolgt nur,
+wenn eine vollständige native oder direkte Route verfügbar ist
 (`onlyWhenProviderAvailable: true`). Providerfehler bleiben fail-soft
-(`fallbackOnError: true` → Fallback auf Tier-2).
+(`fallbackOnError: true` → Fallback auf Tier-2). Das gilt auch für
+`emotion.tier: "t3"`: Ohne Antwort innerhalb von `emotion.t3.timeoutMs` zählt
+das lokale Ergebnis.
 
 Ohne native OpenClaw-Completion und ohne vollständigen expliziten Direkt-
 Override bleibt Tier-3 stumm. Embedding-Provider und -Credentials sind dafür
@@ -2361,7 +3029,7 @@ Diese Optionen steuern die wikilink-basierten Graph-Blöcke in Record-Notes und 
 | `maxPerNote` | `number` | `5` | Maximale Anzahl Links pro Note |
 | `tiers` | `string[]` | `["explicit", "type", "semantic"]` | Verwendete Link-Tiers |
 | `includeSemantic` | `boolean` | `false` | Semantische Links aus `.plur1bus/link-index.json` einbinden |
-| `semanticThreshold` | `number` | `0.78` | Ähnlichkeits-Threshold für semantische Links |
+| `semanticThreshold` | `number` | `0.78` | Ähnlichkeits-Threshold für semantische Links. Gilt auch für `semanticDiscovery`, solange dort kein eigener `threshold` steht |
 | `blockId` | `string` | `"graph-links"` | ID des Managed Blocks |
 
 - **Tier `explicit`**: Verweise aus `memoryIds`, `source_memories` und `sourceRefs`.
@@ -2373,10 +3041,10 @@ Diese Optionen steuern die wikilink-basierten Graph-Blöcke in Record-Notes und 
 | Key | Typ | Default | Beschreibung |
 |-----|-----|---------|--------------|
 | `enabled` | `boolean` | `false` | Automatischen Bau des semantischen Link-Index aktivieren |
-| `maxPerRun` | `number` | `500` | Maximal zu verarbeitende Records pro Lauf |
+| `maxPerRun` | `number` | `500` | Höchstzahl der Erinnerungen, für die ein Lauf Verknüpfungen sucht. Der Nachtlauf schreibt für jede geprüfte Erinnerung auch eine Notiz. Ist die Zahl oder das Zeitbudget erreicht, folgen die übrigen in den nächsten Nächten |
 | `maxLinksPerRecord` | `number` | `5` | Maximale semantische Links pro Record |
-| `threshold` | `number` | `0.78` | Cosine-Similarity-Threshold für semantische Paare |
-| `topK` | `number` | `20` | Kandidaten-Fenster für die ANN-Suche |
+| `threshold` | `number` | – | Cosine-Similarity-Threshold für semantische Paare. Ohne eigenen Wert gilt `graphLinks.semanticThreshold` |
+| `topK` | `number` | `20` | Kandidaten-Fenster der ANN-Suche. Befehl und Nachtlauf vergleichen exakt und nutzen es nicht |
 
 > Der semantische Link-Index wird nur geschrieben, wenn er explizit bestätigt (`confirm: true`) oder über einen internen Befehl mit Bestätigung angestoßen wird. Er wird nicht automatisch beim Recall angewendet.
 
@@ -2452,3 +3120,50 @@ Credential resolution reuses `captureChunkingJev` / `resolveJevApiKey`: explicit
 Run context is accepted only from the exact trusted workspace's `.plur1bus/speech-context/<sha256>.json` with matching explicit agent/run, private ownership/modes and a live bounded timestamp. Missing or invalid context yields final-text-only planning without a latest-agent fallback. The narrowly scoped host patch forwards `context?.hookContext?.runId ?? params.defaults?.runId` and only `context?.hookContext?.workspaceDir`; cwd and model exec arguments are not identity proof.
 
 Controller rollout artifacts live in `scripts/telegramTts/`. After deploying the plugin runtime modules, preview `python3 scripts/telegramTts/deploy.py --host-patch`; install only after review with `--apply --host-patch`. The installer backs up affected files and copies relevant state/config for evidence, but never writes toggle JSONs or native TTS/talk/Discord/STT settings. It installs the host patch through the existing `apply-media-patch.sh` startup entrypoint and backs up the uniquely identified host bundle. Preview a targeted rollback with `python3 scripts/telegramTts/deploy.py --rollback <snapshot>` and add `--apply` to restore only changed artifact/host files. Rollback refuses files changed after this deployment. See `scripts/telegramTts/README.md` for the concrete deployment sequence.
+
+## Automatisch erzeugte Vault-Dateien
+
+In den Vault kommen nur Episoden aus Gruppen und Kanälen, jede in einer
+eigenen Datei. Sammeldateien älterer Versionen bleiben unverändert.
+Episoden aus Direktchats, benutzergebundenen Quellen und vertraulichen
+Gesprächen bleiben draußen.
+REM-Berichte lassen vertrauliche Traumtexte und Muster aus und vermerken das
+an der Stelle.
+Wochenberichte enthalten Kennzahlen und
+keine Konflikttexte. PLUR1BUS erkennt eigene, unveränderte Episodenkarten
+und Wochenberichte am Prüfwert am Dateiende. Bei einer manuellen Änderung
+oder einer älteren Datei ohne Prüfwert bleibt die Datei erhalten. Eine neue
+Episode erhält dann einen eigenen Dateinamen. Bei einem Wochenbericht
+meldet die Konsolidierung den Schreibkonflikt im Log.
+
+Mit `/plur1bus curation apply-conflict <id>` siehst du im bestätigten
+Privatchat den aktuellen Kartentext und den vorgeschlagenen Text. Soll
+die Karte unverändert bleiben, steht das ausdrücklich in der Vorschau.
+Bei langen Texten führt der Befehl am Ende jeder Seite zur nächsten.
+Erst die letzte Seite zeigt `/plur1bus curation confirm <nonce>`. Die
+Bestätigung gilt einmalig für diesen Chat und den gezeigten Stand.
+Ändert sich die Karte oder der Vorschlag, rufe die Vorschau erneut auf.
+
+Wenn nach einer Konfliktübernahme nur der Audit-Eintrag fehlt, holt
+`/plur1bus curation apply-conflict <id>` ihn bei gleicher Anfrage im selben
+Chat nach. Die Karte wird dabei kein zweites Mal geändert.
+
+### Breite und zeitlicher Kontext des automatischen Abrufs
+
+Wenn `recall.adaptiveWidth` tatsächlich mehr Platz anfordert, steigen `memoriesMaxChars` und `globalInjectMaxChars` für diesen Abruf jeweils auf mindestens `maxExpandedChars`. Die Grenzen für Treffer aus anderen Chats gelten auch nach dem Entfernen von Duplikaten und beim Ergänzen aus Semantic Lens. Nur ausgegebene Erinnerungen zählen für die Rückmeldung zur Antwort.
+
+Der zeitliche Hinweis verwendet die letzte Aktivität derselben Sitzung. Neben dem allgemeinen Zeitstempel merkt sich der vorhandene Laufzustand je Agent und Arbeitsbereich bis zu 256 Sitzungszeitpunkte unter gehashten Schlüsseln. Nach Verdrängung eines Schlüssels beginnt die betreffende Sitzung ohne Zeitangabe.
+
+### Bestätigungen und Audit
+
+Bei einer Vertrauensänderung muss der angezeigte Ausgangsstatus noch aktuell sein. Bei `stale` prüfe die Karte erneut. Kann der Speicher das Audit nicht schreiben, bleiben Vertrauensstatus und Gültigkeit unverändert (`audit_unavailable`). Die Skill-Freigabe verwendet ohne Workspace den Datenbank-Stammordner für das Audit. Nach der Freigabe einer Löschung kann die Datenbank den Abschluss verspätet melden. Der endgültige Beleg folgt dann mit dem bestätigten Ergebnis. Eine zweite Freigabe ist dafür nicht nötig.
+
+### Sitzungswechsel und Hintergrundaufgaben
+
+Die Nachverarbeitung merkt sich je Agent und Arbeitsbereich die letzten 32 Sitzungsstände und, für alle Sitzungen gemeinsam, die letzten 2.000 zu Episoden verarbeiteten Turn-IDs. Die acht zuletzt benutzten Sitzungen werden nie verdrängt. Eine Liste aus 7.29.3 bleibt zusätzlich gültig. Beiträge mit bekannter Turn-ID überspringt sie, auch nach einer Kompaktierung. Welche Nachrichten neu sind, erkennt PLUR1BUS an einem Protokoll der letzten 128 Nachrichten je Sitzung (bis zu 200 Sitzungen je Agent), nicht an der Länge des Verlaufs. Ohne Zeitstempel des Hosts kann nach einem Schnitt eine Nachricht doppelt erscheinen. Fehlt der Nachweis, können alte Beiträge einmal erneut verarbeitet werden. Der Episodenaufbau lässt lückenhafte und mehrdeutige Zuordnungen aus.
+
+REM zählt Wiederholungen je Partition und erkennt ältere Wochenschlüssel. Bearbeitete Graph- und REM-Berichte bleiben erhalten. Bei Bedarf verwendet die nächste Ausgabe einen freien Dateinamen. Die Gedächtnisseite zeigt den ereignisgesteuerten Leichtschlaf nur bei aktivem Neo und wirksamer Zusammenführung für den Agenten.
+
+Die Konsolidierung löscht im Probelauf keine abgelaufenen Erinnerungen. Der Skill-Miner simuliert die Vorschläge und veröffentlicht keine Entwürfe. Er setzt weiterhin die erste Zeitgrenze für Altdaten. Das Vorschlagslimit gilt für alle Partitionen eines Laufs zusammen.
+
+Bei einer begrenzten Emotionsabfrage nennt `pendingLowerBound` eine Untergrenze für die Zahl der noch ausstehenden Einträge. Die Reflexion untersucht bis zu 1.000 aktuelle aktive private Erinnerungen auf Themenlücken. `gapCount: null` bedeutet, dass keine Auswertung möglich war. Der Wert `0` steht für eine abgeschlossene Prüfung ohne Lücke. Passt neben den geschützten Kern keine weitere Persona-Zeile, bleibt der Vorschlag offen.

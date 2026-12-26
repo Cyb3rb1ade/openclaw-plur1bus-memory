@@ -77,7 +77,7 @@ describe("native cron direct-dispatch wiring", () => {
     assert.match(source, /planNativeFeaturePayloadMigration/);
     assert.match(source, /"--command-argv"/);
     assert.match(source, /native-command-capability-unavailable/);
-    assert.match(source, /planUnsafeDirectCronDisables\(existingJobs\)/);
+    assert.match(source, /planUnsafeDirectCronDisables\(existingJobs, \{ skipped \}\)/);
     assert.match(source, /\["cron", "edit", job\.id, "--disable", "--name", job\.safetyName\]/);
   });
 

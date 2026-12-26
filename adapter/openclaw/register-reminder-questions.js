@@ -1,12 +1,15 @@
+import { reminderState, questionResult, telegramFailure } from "../../lib/reminder-lifecycle.js";
+import { parseDeliveryRoute } from "../../lib/chat-route.js";
 import { createHash } from "node:crypto";
 import { deriveBudgetedSignal, raceAbort } from "../../lib/abort.js";
 import { resolveLocale, t } from "../../lib/i18n.js";
+import { boundAgentIds, configuredAgentIds } from "../../lib/featureModels.js";
 import { validateInput } from "../../lib/input-limits.js";
 import { tomorrowReminderAt } from "../../lib/reminder-decider.js";
 import { recordReminderAnswer } from "../../lib/reminder-learning.js";
 import { countRecentReminderQuestions, findReminderRows, reminderQuestionSource, resolveReminderQuestion } from "../../lib/reminder-store.js";
 import { normalizeReminderSessionKey } from "../../lib/reminder-visibility.js";
-import { boundTelegramAccountId } from "../../lib/setup/feature-cron-plan.js";
+import { boundTelegramAccountId, telegramAccountId, telegramDirectInlineButtonsEnabled } from "../../lib/setup/feature-cron-plan.js";
 import { isSafeAgentId, safeUuid } from "../../lib/sql-safety.js";
 import { reminderQuestionCutoff, sendReminderTelegram } from "./register-reminder-delivery.js";
 
@@ -50,7 +53,7 @@ export function buildReminderQuestionPayload(row, { lang, timeZone }) {
     t("reminder.ask_question", { lang }),
     t("reminder.ask_quote", { lang, vars: { text: preview } }),
   ];
-  if (at > 0) lines.push(formatTime(at, lang, timeZone));
+  lines.push(at > 0 ? formatTime(at, lang, timeZone) : t("reminder.ask_when", { lang }));
   return { text: lines.join("\n"), channelData: { telegram: { buttons: [buttons] } } };
 }
 
@@ -78,7 +81,8 @@ function callbackChat(ctx) {
   const chat = String(ctx.parentConversationId ?? conversation);
   if (!/^[1-9][0-9]*$/.test(chat) || senderId !== chat) return null;
   if (ctx.callback?.chatId != null && String(ctx.callback.chatId) !== chat) return null;
-  if (conversation !== chat && !new RegExp(`^${chat}:(?:direct-topic|topic):[0-9]+$`).test(conversation)) return null;
+  const target = parseDeliveryRoute(conversation, { provider: "telegram", source: "callback" });
+  if (target?.peerId !== chat || (target.threadId && ctx.threadId != null && target.threadId !== String(ctx.threadId))) return null;
   return chat;
 }
 
@@ -105,14 +109,14 @@ export function registerReminderQuestions({ api, host, cfg, pool, baseDbPath, re
 
   async function handle(ctx) {
     const config = api.config;
-    const bindings = Array.isArray(config?.bindings) ? config.bindings : [];
-    const decision = parseReminderButtonPayload(ctx?.callback?.payload, bindings.map(binding => binding?.agentId));
+    const decision = parseReminderButtonPayload(ctx?.callback?.payload, [...configuredAgentIds(config), ...boundAgentIds(config)]);
     if (!decision) return { handled: false };
     const handled = { handled: true };
     const chat = callbackChat(ctx);
     const { action, agentId, id } = decision;
-    if (ctx.isGroup || ctx.auth?.isAuthorizedSender !== true || !chat || !ctx.accountId
-      || boundTelegramAccountId(agentId, config) !== ctx.accountId) return handled;
+    const accountId = telegramAccountId(ctx.accountId);
+    if (ctx.isGroup !== false || ctx.auth?.isAuthorizedSender !== true || !chat || !accountId
+      || boundTelegramAccountId(agentId, config) !== accountId) return handled;
 
     const now = clock();
     const cutoff = reminderQuestionCutoff(cfg, now);
@@ -124,8 +128,8 @@ export function registerReminderQuestions({ api, host, cfg, pool, baseDbPath, re
         if (!row) return { code: "closed" };
         const source = reminderQuestionSource(row);
         const target = reminderDelivery.questionTarget(agentId, row);
-        if (row.memoryKind !== "reminder" || !source || target?.to !== chat || target.accountId !== ctx.accountId) return null;
-        if (row.reminderStatus !== "pending_confirmation" || Number(row.createdAt) <= cutoff) return { code: "closed", row };
+        if (row.memoryKind !== "reminder" || !source || target?.to !== chat || target.accountId !== accountId) return null;
+        if (!reminderState(row, { now }).question || Number(row.createdAt) <= cutoff) return { code: "closed", row };
         const saved = Number(row.remindAt);
         if (action !== "no" && (action === "yes") !== (saved > 0)) return null;
         const at = reminderTime(action, saved, now, timeZone);
@@ -138,8 +142,9 @@ export function registerReminderQuestions({ api, host, cfg, pool, baseDbPath, re
     }
     if (!outcome) return handled;
     const { code, row, at, source } = outcome;
-    if (code === "set") reminderDelivery.onSaved(agentId, { ...row, remindAt: at, reminderStatus: "scheduled" });
-    if (source && cfg.reminders?.learn?.enabled !== false) {
+    if (code === "set") reminderDelivery.onSaved(agentId, { ...row, ...questionResult(now, at) });
+    // "No" to a question without a time turns down the suggested times, not the reminder.
+    if (source && (action !== "no" || Number(row.remindAt) > 0) && cfg.reminders?.learn?.enabled !== false) {
       try {
         await recordReminderAnswer(baseDbPath, agentId, {
           ...source, ownerUserId: row.ownerUserId || "", answer: action === "no" ? "no" : "yes", at: now,
@@ -178,7 +183,9 @@ export function registerReminderQuestions({ api, host, cfg, pool, baseDbPath, re
   return async ({ row, db, save, signal }) => {
     const cap = cfg.reminders?.ask?.maxPerDay ?? 5;
     const sessionKey = normalizeReminderSessionKey(row.sessionKey);
-    if (cap === 0 || !isSafeAgentId(row.storedBy) || !reminderDelivery.questionTarget(row.storedBy, row)) return;
+    const initialTarget = reminderDelivery.questionTarget(row.storedBy, row);
+    if (cap === 0 || !isSafeAgentId(row.storedBy) || !initialTarget
+        || !telegramDirectInlineButtonsEnabled(api.config, initialTarget.accountId)) return;
 
     // Serialize the quota check and insert per conversation, including across reloads.
     const key = JSON.stringify([baseDbPath, sessionKey]);
@@ -199,17 +206,25 @@ export function registerReminderQuestions({ api, host, cfg, pool, baseDbPath, re
     if (!saved) return;
 
     return async () => {
+      let startedTransport = false;
       try {
         const config = api.config;
         const target = reminderDelivery.questionTarget(row.storedBy, saved, config);
         const payload = buildReminderQuestionPayload(saved, { lang: locale(saved), timeZone });
-        if (!target || !payload) throw new Error("question_target_unavailable");
+        if (!target || !payload || !telegramDirectInlineButtonsEnabled(config, target.accountId)) {
+          throw new Error("question_target_unavailable");
+        }
         const deadline = deriveBudgetedSignal(signal, 20_000);
         await raceAbort(sendReminderTelegram({
-          config, target, payload, signal: deadline,
+          config, target, payload, signal: deadline, onTransportStart() { startedTransport = true; },
           loadAdapter: channel => api.runtime.channel.outbound.loadAdapter(channel),
         }), deadline, "Reminder question");
-      } catch {
+      } catch (error) {
+        if (telegramFailure(error, startedTransport) === "unknown") {
+          // The question may be on the screen: it stays open until it expires, so its buttons work.
+          warn("question_outcome_unknown");
+          return;
+        }
         warn("question_send_failed");
         try {
           await pool.withWriteDb(row.storedBy, async (writer) => {

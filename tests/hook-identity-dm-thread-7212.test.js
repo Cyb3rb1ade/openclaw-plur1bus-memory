@@ -3,7 +3,7 @@
  * threads.
  *
  * OpenClaw 2026.11 keys a Telegram DM topic as
- *   agent:main:telegram:default:direct:55736530:thread:55736530:64934
+ *   agent:main:telegram:default:direct:55500111:thread:55500111:64934
  * while hook, reply dispatch and session entry name the thread "64934". Until
  * 7.21.1 the dispatch failed with "conflicting threadId" (no ticket) and the
  * prompt hook with thread_missing: 22 of 23 recalls on 24.11.2026 ran
@@ -17,6 +17,7 @@ import { rmSync } from "node:fs";
 import {
   buildMemoryAccountTopology,
   createMemoryTurnRouteRegistry,
+  resolveHostCommandRouteFacts,
   resolveHostHookMemoryContext,
 } from "../lib/memory-request-context.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
@@ -40,7 +41,7 @@ const routingCapability = Object.freeze({
   isIncognitoSessionKey() { return false; },
 });
 
-const PEER = "55736530";
+const PEER = "55500111";
 const THREAD = "64934";
 const SESSION_KEY = `agent:main:telegram:default:direct:${PEER}:thread:${PEER}:${THREAD}`;
 
@@ -146,5 +147,70 @@ describe("Telegram DM threads (7.21.2)", () => {
     const { registry } = registryWithDispatch();
     const ctx = await resolve(hook(dir, { messageThreadId: "12345" }), registry, entry());
     assert.equal(ctx.userPrincipal, "");
+  });
+
+  it("N18-1-1: supports Telegram DM topics under dmScope main and per-peer while refusing foreign prefixes", async (t) => {
+    const dir = makeTempDir("plur1bus-dm-thread-scopes-");
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const scopedKeys = [
+      `agent:main:main:thread:${PEER}:${THREAD}`,
+      `agent:main:direct:${PEER}:thread:${PEER}:${THREAD}`,
+    ];
+    for (const sk of scopedKeys) {
+      const facts = resolveHostCommandRouteFacts({
+        agentId: "main",
+        sessionKey: sk,
+        channel: "telegram",
+        accountId: "default",
+        from: `telegram:${PEER}`,
+        to: `telegram:${PEER}`,
+        messageThreadId: THREAD,
+      }, routingCapability);
+      assert.equal(facts.threadId, THREAD, sk);
+      assert.equal(facts.parentPeerId, PEER, sk);
+
+      const { registry: regNoExplicit } = registryWithDispatch(sk);
+      assert.equal(regNoExplicit.pendingCount(), 1, `${sk}: ${regNoExplicit.explain(sk)}`);
+      const ctxNoExplicit = await resolve(hook(dir, { sessionKey: sk }), regNoExplicit, entry());
+      assert.match(ctxNoExplicit.userPrincipal, /^user:v1:[a-f0-9]{64}$/, `${sk} without explicit hook thread`);
+
+      const { registry: regExplicit } = registryWithDispatch(sk);
+      const ctxExplicit = await resolve(hook(dir, { sessionKey: sk, messageThreadId: THREAD }), regExplicit, entry());
+      assert.match(ctxExplicit.userPrincipal, /^user:v1:[a-f0-9]{64}$/, `${sk} with explicit hook thread`);
+    }
+
+    const foreignMain = `agent:main:main:thread:11111111:${THREAD}`;
+    assert.throws(() => resolveHostCommandRouteFacts({
+      agentId: "main",
+      sessionKey: foreignMain,
+      channel: "telegram",
+      accountId: "default",
+      from: `telegram:${PEER}`,
+      to: `telegram:${PEER}`,
+      messageThreadId: THREAD,
+    }, routingCapability), /conflicting conversation thread/);
+    const { registry: regForeign } = registryWithDispatch(foreignMain);
+    assert.equal(regForeign.pendingCount(), 0);
+    assert.match(regForeign.explain(foreignMain), /invalid_identity:conflicting threadId/);
+
+    // Group entry under dmScope main without explicit hook thread must stay refused.
+    const groupMain = `agent:main:main:thread:-100999:${THREAD}`;
+    const { registry: regGroup } = registryWithDispatch(groupMain);
+    const groupEntry = {
+      sessionId: "session-t",
+      chatType: "group",
+      delivery: {
+        kind: "external",
+        route: { channel: "telegram", accountId: "default", target: { to: "telegram:-100999" } },
+        context: { channel: "telegram", to: "telegram:-100999", accountId: "default", threadId: THREAD },
+        origin: { provider: "telegram", to: "telegram:-100999", accountId: "default", chatType: "group", threadId: THREAD },
+      },
+    };
+    const ctxGroup = await resolve(hook(dir, {
+      sessionKey: groupMain,
+      chatId: "-100999",
+      channelContext: { sender: { id: PEER }, chat: { id: "-100999" } },
+    }), regGroup, groupEntry);
+    assert.equal(ctxGroup.userPrincipal, "");
   });
 });

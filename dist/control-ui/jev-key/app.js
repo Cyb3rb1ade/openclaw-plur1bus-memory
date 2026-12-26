@@ -133,10 +133,13 @@ function recordTelemetrySample(list, snapshot) {
   const byAgent = Array.isArray(snapshot.status.memoryHealth?.cards?.byAgent)
     ? snapshot.status.memoryHealth.cards.byAgent
     : [];
-  const totalCards = byAgent.reduce((sum, e) => sum + (Number.isSafeInteger(e?.cards) ? e.cards : 0), 0);
+  // null = unknown, as in the KPI tiles: a 0 here would draw a rise that never happened.
+  const counted = byAgent.filter((e) => Number.isSafeInteger(e?.cards));
+  const totalCards = counted.length ? counted.reduce((sum, e) => sum + e.cards, 0) : null;
   const runningFeatures = (Array.isArray(snapshot.featureCards) ? snapshot.featureCards : [])
     .filter((c) => c.effective === true).length;
-  const pendingCount = Array.isArray(snapshot.pendingIds) ? snapshot.pendingIds.length : 0;
+  const pendingUnknown = snapshot.pendingStatus === "unreadable" || snapshot.pendingStatus === "missing";
+  const pendingCount = pendingUnknown ? null : Array.isArray(snapshot.pendingIds) ? snapshot.pendingIds.length : 0;
   const watch = snapshot.status.healthWatch || {};
   const llmFail = (Array.isArray(watch.llm?.failures) ? watch.llm.failures : []).reduce((s, r) => s + (Number(r.count) || 0), 0);
   const gwSig = (Array.isArray(watch.gateway?.signals) ? watch.gateway.signals : []).reduce((s, r) => s + (Number(r.count) || 0), 0);
@@ -154,6 +157,9 @@ function formatElapsedLabel(lastFetchedAt, nowMs, t) {
   if (sec < 60) return t("liveUpdatedSec", { s: sec });
   return t("liveUpdatedMin", { m: Math.floor(sec / 60) });
 }
+
+// Attributes that name a field across renders, most specific first.
+const FIELD_NAME_ATTRIBUTES = Object.freeze(["data-focus-key", "data-draft-key", "data-media-field", "data-instance-field", "aria-label"]);
 
 const NAV_ITEMS = Object.freeze([
   { id: "overview", labelKey: "navOverview" },
@@ -436,6 +442,9 @@ export function mountPlur1busApp(container, initialContext = {}) {
   let pollTimer = null;
   let elapsedTimer = null;
   let fetchInFlight = null;
+  let fetchSeq = 0;
+  let instanceSeq = 0;
+  let mediaSeq = 0;
   let nextToastId = 1;
   const toastTimers = new Map();
   let unsubscribeHost = null;
@@ -486,7 +495,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
     skillsQuery: "",
     wsQuery: "",
     rerankerBaseUrl: "",
-    rerankerProtocol: "cohere",
+    rerankerProtocol: "",
     rerankerModel: "",
     remMode: undefined,
     remModel: undefined,
@@ -590,6 +599,45 @@ export function mountPlur1busApp(container, initialContext = {}) {
     return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
   }
 
+  /** Unsaved field values, keyed by `data-draft-key`. Read from the page at each render, so a typed secret never enters `state`. */
+  function collectFieldDrafts() {
+    const drafts = new Map();
+    for (const node of root.querySelectorAll("[data-draft-key]")) {
+      const key = node.getAttribute("data-draft-key");
+      if (!drafts.has(key) && node.value !== node.getAttribute("data-draft-base")) drafts.set(key, node.value);
+    }
+    return drafts;
+  }
+
+  function dropFieldDraft(key) {
+    for (const node of root.querySelectorAll("[data-draft-key]")) {
+      if (node.getAttribute("data-draft-key") === key) node.removeAttribute("data-draft-key");
+    }
+  }
+
+  /** Fields that `attr` names like `node`, in page order. */
+  function sameFields(node, attr) {
+    const name = node.getAttribute(attr);
+    return [...root.querySelectorAll(node.tagName.toLowerCase())].filter((other) => other.getAttribute(attr) === name);
+  }
+
+  /** Remember the field being edited; the returned function focuses its counterpart after the page was rebuilt. */
+  function rememberEditedField() {
+    if (!isUserEditing()) return () => {};
+    const active = doc.activeElement;
+    const attr = FIELD_NAME_ATTRIBUTES.find((name) => active.getAttribute(name));
+    if (!attr) return () => {};
+    const index = sameFields(active, attr).indexOf(active);
+    const { selectionStart: start, selectionEnd: end } = active;
+    return () => {
+      const next = sameFields(active, attr)[index];
+      if (!next || next.disabled) return;
+      next.focus?.();
+      // Number and range fields have no text selection (null) and would throw.
+      if (typeof start === "number" && typeof next.setSelectionRange === "function") next.setSelectionRange(start, end);
+    };
+  }
+
   function clearPollTimer() {
     if (pollTimer) {
       clearTimeout(pollTimer);
@@ -609,7 +657,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
         schedulePoll();
         return;
       }
-      fetchStatus({ silent: true });
+      fetchStatus({ silent: true, background: true });
     }, delay);
     pollTimer?.unref?.();
   }
@@ -617,7 +665,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
   function startElapsedTicker() {
     if (elapsedTimer) clearInterval(elapsedTimer);
     elapsedTimer = setInterval(() => {
-      if (disposed || !liveElapsedNode || !state.lastFetchedAt) return;
+      if (disposed || state.liveCadence === "paused" || !liveElapsedNode || !state.lastFetchedAt) return;
       const { t } = createTranslator(effectiveLang());
       liveElapsedNode.textContent = formatElapsedLabel(state.lastFetchedAt, Date.now(), t);
     }, 1000);
@@ -627,6 +675,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
   // The card asks for the instance only while the status carries `localInference`: without the block no extra request goes out.
   async function loadInstance() {
     if (disposed) return;
+    const seq = ++instanceSeq;
     // Admins without a block also read the (local, read-only) status once, so the empty card can offer the add form and the catalog.
     if ((!state.snapshot?.status?.localInference && !computeWriteGates().canAdminAll) || typeof host?.request !== "function") {
       state.instance = null;
@@ -634,10 +683,12 @@ export function mountPlur1busApp(container, initialContext = {}) {
     }
     try {
       const res = await host.request(INSTANCE_STATUS_METHOD, {});
+      if (seq !== instanceSeq) return;
       state.instance = res && typeof res === "object" && res.ok !== false && res.configured !== undefined
         ? { data: res, error: null }
         : { data: null, error: typeof res?.code === "string" ? res.code : "failed" };
     } catch {
+      if (seq !== instanceSeq) return;
       state.instance = { data: null, error: "failed" };
     }
   }
@@ -646,16 +697,19 @@ export function mountPlur1busApp(container, initialContext = {}) {
   // A failed reload keeps the last data (state.media is replaced only on success).
   async function loadMedia() {
     if (disposed) return;
+    const seq = ++mediaSeq;
     if (typeof host?.request !== "function") {
       state.media = null;
       return;
     }
     try {
       const res = await host.request(MEDIA_STATUS_METHOD, {});
+      if (seq !== mediaSeq) return;
       state.media = res && typeof res === "object" && res.ok !== false && res.configured !== undefined
         ? { data: res, error: null }
         : { data: state.media?.data ?? null, error: typeof res?.code === "string" ? res.code : "failed" };
     } catch {
+      if (seq !== mediaSeq) return;
       state.media = { data: state.media?.data ?? null, error: "failed" };
     }
   }
@@ -713,7 +767,11 @@ export function mountPlur1busApp(container, initialContext = {}) {
     }
   }
 
-  async function fetchStatus({ silent = false } = {}) {
+  /**
+   * Read the status and render it. Only the poll timer (`background`) joins a request that is already running: after an
+   * action or a reconnect that answer may be older than the change. An answer that a newer request overtook is dropped.
+   */
+  async function fetchStatus({ silent = false, background = false } = {}) {
     if (disposed) return null;
     if (typeof host?.request !== "function") {
       state.loading = false;
@@ -721,7 +779,8 @@ export function mountPlur1busApp(container, initialContext = {}) {
       render();
       return null;
     }
-    if (fetchInFlight && silent) return fetchInFlight;
+    if (fetchInFlight && background) return fetchInFlight;
+    const seq = ++fetchSeq;
 
     if (!silent && !state.snapshot.status) state.loading = true;
     state.refreshing = true;
@@ -731,20 +790,24 @@ export function mountPlur1busApp(container, initialContext = {}) {
       try {
         const res = await host.request("plur1bus.control.status", {});
         if (disposed) return null;
+        if (seq !== fetchSeq) return fetchInFlight;
         state.snapshot = normalizeStatusPayload(res);
         state.telemetry = recordTelemetrySample(state.telemetry, state.snapshot);
         state.error = state.snapshot.status ? null : "Invalid PLUR1BUS control status response.";
         await loadInstance();
         await loadMedia();
         if (disposed) return null;
+        if (seq !== fetchSeq) return fetchInFlight;
         state.lastFetchedAt = Date.now();
         state.loading = false;
         state.refreshing = false;
-        render();
+        // A poll that began before the user entered a field waits: the next poll after the edit shows the data.
+        if (!background || !isUserEditing()) render();
         schedulePoll();
         return state.snapshot;
       } catch (err) {
         if (disposed) return null;
+        if (seq !== fetchSeq) return fetchInFlight;
         state.loading = false;
         state.refreshing = false;
         const msg = err && typeof err.message === "string" && err.message ? err.message : "Request failed";
@@ -797,12 +860,15 @@ export function mountPlur1busApp(container, initialContext = {}) {
       const message = localizeRpcResult(res, effectiveLang());
       pushToast(message, ok ? "is-ok" : "is-warn");
       if (ok) {
+        dropFieldDraft(busyKey);
         // Clear draft reminder fields when switch succeeded so refreshed values lead.
         if (action === "reminderDecision.switch") {
           state.remMode = undefined;
           state.remModel = undefined;
           state.remThreads = undefined;
         }
+        // The same for the reranker: a model or address meant for this switch must not ride along with the next one.
+        if (action === "reranker.set") Object.assign(state, { rerankerBaseUrl: "", rerankerProtocol: "", rerankerModel: "" });
         await fetchStatus({ silent: true });
       } else {
         if (action.startsWith("instance.")) await loadInstance();
@@ -858,10 +924,9 @@ export function mountPlur1busApp(container, initialContext = {}) {
     const { t } = createTranslator(lang);
     const showCopied = () => {
       if (buttonEl) {
-        const orig = buttonEl.textContent;
         buttonEl.textContent = t("obsCopied");
         setTimeout(() => {
-          if (!disposed && buttonEl.isConnected) buttonEl.textContent = orig;
+          if (!disposed && buttonEl.isConnected) buttonEl.textContent = t("obsCopy");
         }, 1800);
       }
       pushToast(t("obsCopied"), "is-ok");
@@ -876,9 +941,12 @@ export function mountPlur1busApp(container, initialContext = {}) {
   function navigateTab(tabId, opts = {}) {
     if (!VIEW_IDS.includes(tabId)) return;
     state.tab = tabId;
-    if (typeof opts.q === "string") state.featureQuery = opts.q;
-    if (typeof opts.cat === "string") state.featureCategory = opts.cat;
-    if (typeof opts.filter === "string") state.featureFilter = opts.filter;
+    // A jump to certain cards starts from the full list: a filter left from an earlier visit would hide them.
+    if (tabId === "features" && ["q", "cat", "filter"].some((key) => typeof opts[key] === "string")) {
+      state.featureQuery = opts.q ?? "";
+      state.featureCategory = opts.cat ?? "all";
+      state.featureFilter = opts.filter ?? "all";
+    }
     if (typeof opts.agent === "string") state.selectedAgent = opts.agent;
     if (typeof opts.skillsTab === "string") state.skillsTab = opts.skillsTab;
     if (typeof opts.skillsQuery === "string") state.skillsQuery = opts.skillsQuery;
@@ -927,6 +995,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
     if (target.tab) state.tab = target.tab;
     if (target.featureQuery !== undefined) state.featureQuery = target.featureQuery;
     if (target.featureCategory !== undefined) state.featureCategory = target.featureCategory;
+    if (target.tab === "features" && target.featureQuery !== undefined) state.featureFilter = "all";
     if (target.selectedAgent !== undefined) state.selectedAgent = target.selectedAgent;
     if (target.skillsTab !== undefined) state.skillsTab = target.skillsTab;
     if (target.skillsQuery !== undefined) state.skillsQuery = target.skillsQuery;
@@ -1141,8 +1210,11 @@ export function mountPlur1busApp(container, initialContext = {}) {
             )
           : null,
       ));
-    } else if (pendingStatus === "unreadable") {
-      banners.push(el(doc, "div", { className: "pb-banner is-warn", text: t("pendingUnreadable") }));
+    } else if (pendingStatus === "unreadable" || pendingStatus === "missing") {
+      banners.push(el(doc, "div", {
+        className: "pb-banner is-warn", "data-pending-status": pendingStatus,
+        text: t(pendingStatus === "missing" ? "pendingMissing" : "pendingUnreadable"),
+      }));
     }
 
     return banners;
@@ -1152,6 +1224,8 @@ export function mountPlur1busApp(container, initialContext = {}) {
     if (disposed) return;
 
     // Preserve scroll and active input caret across full re-renders
+    const fieldDrafts = collectFieldDrafts();
+    const restoreEditedField = preserveFocusKey ? null : rememberEditedField();
     const prevScrollY = typeof win?.scrollY === "number" ? win.scrollY : 0;
     const prevContainerTop = typeof container.scrollTop === "number" ? container.scrollTop : 0;
     let focusSelection = null;
@@ -1173,7 +1247,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
     const pendingSkillsCount = Number(status?.skillWorkshop?.counts?.pending) || 0;
 
     // Left Sidebar
-    const sidebar = el(doc, "aside", { className: "pb-sidebar", "aria-label": "PLUR1BUS navigation" },
+    const sidebar = el(doc, "aside", { className: "pb-sidebar", "aria-label": t("ariaNavigation") },
       el(doc, "div", { className: "pb-brand" },
         el(doc, "h1", { className: "pb-brand-title" },
           el(doc, "span", { className: "pb-brand-dot", "aria-hidden": "true" }),
@@ -1181,7 +1255,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
         ),
         renderBadge(doc, status?.memoryHealth?.status || (state.loading ? "running" : "unavailable"), lang),
       ),
-      el(doc, "nav", { className: "pb-nav", role: "tablist", "aria-label": "Workspace views" },
+      el(doc, "nav", { className: "pb-nav", role: "tablist", "aria-label": t("ariaViews") },
         NAV_ITEMS.map((item) => {
           const active = state.tab === item.id;
           let pill = null;
@@ -1279,7 +1353,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
           el(doc, "span", { text: t("cmdKHint") }),
           el(doc, "kbd", { text: "⌘K" }),
         ),
-        el(doc, "div", { className: "pb-segmented", role: "group", "aria-label": "Language" },
+        el(doc, "div", { className: "pb-segmented", role: "group", "aria-label": t("ariaLanguage") },
           ["en", "de"].map((code) => el(doc, "button", {
             type: "button",
             className: `pb-seg-btn${lang === code ? " is-active" : ""}`,
@@ -1322,6 +1396,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
         featureCards: snap.featureCards,
         settingsByCard: snap.settingsByCard,
         pendingIds: snap.pendingIds,
+        pendingStatus: snap.pendingStatus,
         pendingSet: snap.pendingSet,
         state,
         setState,
@@ -1336,6 +1411,7 @@ export function mountPlur1busApp(container, initialContext = {}) {
         canDismissNotice: gates.connected && gates.canWrite,
         dismissSkillNotice,
         busyKeys: state.busyKeys,
+        fieldDraft: (key) => fieldDrafts.get(key),
         telemetry: state.telemetry,
         runAction,
         runMedia,
@@ -1382,6 +1458,8 @@ export function mountPlur1busApp(container, initialContext = {}) {
           try { nextInput.setSelectionRange(focusSelection.start, focusSelection.end); } catch {}
         }
       }
+    } else {
+      restoreEditedField();
     }
     if (prevContainerTop > 0 && typeof container.scrollTop === "number") {
       container.scrollTop = prevContainerTop;

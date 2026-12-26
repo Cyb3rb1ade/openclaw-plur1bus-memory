@@ -26,7 +26,7 @@ import { createDbAdapter } from "../lib/db-adapter.js";
 import { MemoryDB, applyEpistemicStatusToLanceDb, applyEpistemicStatusToNeo } from "../index.js";
 import { runRecallPipeline as runRecallPipelineRaw } from "../lib/recall-pipeline.js";
 import { makeEmbeddings, makeRow as makeHarnessRow, mockTable } from "./helpers/golden-recall-harness.js";
-import { scoreNeoRecallItem, routeNeoRecall, formatNeoRecallContext } from "../lib/neo-arch.js";
+import { createNeoStore, scoreNeoRecallItem, routeNeoRecall, formatNeoRecallContext } from "../lib/neo-arch.js";
 import { formatRelevantMemoriesContext } from "../lib/relevant-memory-context.js";
 import { runMemoryCompaction } from "../lib/jobs/memory-compaction.js";
 import { buildUpdateEntry, safeUpdate } from "../lib/safe-update.js";
@@ -392,6 +392,41 @@ describe("epistemic-status — persistence adapters (index.js)", () => {
     assert.equal(entry.newEpistemicStatus, "corroborated");
   });
 
+  it("serializes the trust check with a concurrent invalidation and its audit", async () => {
+    const workspaceDir = tmpRoot("trust-race-");
+    const opts = { ctx: ctxFor("agent-a"), actor: "user", authorized: true, workspaceDir };
+    const row = { agentId: "agent-a", storedBy: "agent-a", scope: "agent-private", epistemicStatus: "observed" };
+    const started = Promise.withResolvers();
+    const gate = Promise.withResolvers();
+    let reads = 0;
+    const db = {
+      async getById() { reads++; return { ...row }; },
+      async update(id, patch) { started.resolve(); await gate.promise; Object.assign(row, patch); },
+    };
+    const invalidate = applyEpistemicStatusToLanceDb(db, "m1", "invalidated", opts);
+    await started.promise;
+    const promote = applyEpistemicStatusToLanceDb(db, "m1", "corroborated", { ...opts, actorTier: "system:skill-workshop" });
+    await new Promise(resolve => setImmediate(resolve));
+    const beforeCommit = reads;
+    gate.resolve();
+    assert.equal((await invalidate).ok, true);
+    await assert.rejects(promote, /illegal transition invalidated -> corroborated/);
+    assert.equal(beforeCommit, 1);
+    assert.equal(row.epistemicStatus, "invalidated");
+    const lines = readFileSync(join(workspaceDir, ".adaptive-learning", "destructive-ops.jsonl"), "utf8").trim().split("\n");
+    assert.equal(lines.length, 1);
+    assert.equal(JSON.parse(lines[0]).newEpistemicStatus, "invalidated");
+  });
+
+  it("refuses a trust transition when the audit is unavailable", async () => {
+    const db = {
+      async getById() { return { agentId: "agent-a", scope: "agent-private", epistemicStatus: "observed" }; },
+      async update() { assert.fail("must not mutate"); },
+    };
+    const result = await applyEpistemicStatusToLanceDb(db, "m1", "corroborated", { ctx: ctxFor("agent-a"), actor: "user" });
+    assert.deepEqual(result, { ok: false, reason: "audit_unavailable" });
+  });
+
   it("applyEpistemicStatusToLanceDb rejects a cross-agent transition (fail-closed via checkAccess)", async () => {
     const updateCalls = [];
     const db = {
@@ -424,11 +459,43 @@ describe("epistemic-status — persistence adapters (index.js)", () => {
     assert.equal(updateCalls.length, 0);
   });
 
-  it("applyEpistemicStatusToNeo persists via the same append mechanism transitionRecordStatus results already use, for an authorized requester", () => {
+  for (const isBehaviorCard of [false, true]) {
+    it(`persists a metadata-only invalidation of an existing Neo ${isBehaviorCard ? "behavior card" : "candidate"}`, () => {
+      const store = createNeoStore(tmpRoot("trust-neo-"), "default");
+      const item = {
+        id: "n1", agentId: "agent-a", visibility: { scope: "agent_private" },
+        status: "candidate", epistemicStatus: "observed", statement: "the exact query text", category: "fact",
+      };
+      if (isBehaviorCard) store.appendBehaviorCards([item]);
+      else store.appendCandidates([item]);
+      const rows = () => isBehaviorCard ? store.maintenance.readBehaviorCards() : store.maintenance.readCandidates();
+      const hits = () => Object.values(routeNeoRecall(rows(), item.statement, { requesterAgentId: item.agentId, minScore: -1 })).flat();
+      assert.equal(hits().length, 1);
+      const opts = { ctx: ctxFor(item.agentId), actor: "user", authorized: true, isBehaviorCard };
+      const result = applyEpistemicStatusToNeo(store, { ...item, embedding: [1, 0] }, "invalidated", opts);
+      assert.equal(result.ok, true);
+      assert.equal(rows().at(-1).epistemicStatus, "invalidated");
+      assert.equal(rows().at(-1).embedding, undefined);
+      if (!isBehaviorCard) assert.equal(store.readCandidateIndex().entries.get(item.id).epistemicStatus, "invalidated");
+      assert.equal(hits().length, 0);
+    });
+  }
+
+  it("does not report success or enqueue a skipped Neo revision", () => {
+    const item = { id: "n1", agentId: "agent-a", visibility: { scope: "agent_private" }, epistemicStatus: "observed" };
+    const store = {
+      appendCandidateRevisions: () => ({ appended: [] }),
+      appendEmbeddingQueue: () => assert.fail("must not enqueue"),
+    };
+    assert.deepEqual(applyEpistemicStatusToNeo(store, item, "corroborated", { ctx: ctxFor(item.agentId), actor: "user" }),
+      { ok: false, reason: "revision_not_written" });
+  });
+
+  it("enqueues a confirmed Neo revision for an authorized requester", () => {
     const appendedCandidates = [];
     const appendedQueue = [];
     const store = {
-      appendCandidates(items) { appendedCandidates.push(...items); },
+      appendCandidateRevisions(items) { appendedCandidates.push(...items); return { appended: items }; },
       appendEmbeddingQueue(items) { appendedQueue.push(...items); },
     };
     // agent_private scope requires requesterAgentId === item.agentId via
@@ -447,7 +514,7 @@ describe("epistemic-status — persistence adapters (index.js)", () => {
   it("Lücke 4: applyEpistemicStatusToNeo denies fail-closed (via the real isNeoRecordAccessible gate) for a cross-agent requester and does not persist", () => {
     const appendedCandidates = [];
     const store = {
-      appendCandidates(items) { appendedCandidates.push(...items); },
+      appendCandidateRevisions(items) { appendedCandidates.push(...items); return { appended: items }; },
       appendEmbeddingQueue() {},
     };
     const item = { id: "n1", agentId: "agent-a", visibility: { scope: "agent_private" }, status: "active", epistemicStatus: "observed" };
@@ -463,7 +530,7 @@ describe("epistemic-status — persistence adapters (index.js)", () => {
   it("Lücke 4: applyEpistemicStatusToNeo denies fail-closed when no ctx is supplied at all (absence must not default to allowed)", () => {
     const appendedCandidates = [];
     const store = {
-      appendCandidates(items) { appendedCandidates.push(...items); },
+      appendCandidateRevisions(items) { appendedCandidates.push(...items); return { appended: items }; },
       appendEmbeddingQueue() {},
     };
     const item = { id: "n1", agentId: "agent-a", visibility: { scope: "agent_private" }, status: "active", epistemicStatus: "observed" };
@@ -476,7 +543,7 @@ describe("epistemic-status — persistence adapters (index.js)", () => {
   it("Lücke 4: applyEpistemicStatusToNeo denies fail-closed for a record with no recognizable scope at all (absence of scope must not default to allowed)", () => {
     const appendedCandidates = [];
     const store = {
-      appendCandidates(items) { appendedCandidates.push(...items); },
+      appendCandidateRevisions(items) { appendedCandidates.push(...items); return { appended: items }; },
       appendEmbeddingQueue() {},
     };
     const item = { id: "n1", agentId: "agent-a", status: "active", epistemicStatus: "observed" }; // no visibility.scope / origin.scope
@@ -975,4 +1042,28 @@ describe("epistemic-status — Requirement 10: reindexing does not reactivate an
     assert.equal(results.length, 1);
     assert.equal(results[0].entry.epistemicStatus, "disputed", "the real search() row mapper must surface epistemicStatus so callers (including reindexing) can act on it, not silently drop it");
   });
+});
+
+it("N50-2-4 and N50-2-12 edit searches respect expiry and the local calendar day", async () => {
+  const { projectMemoryQueryCard } = await import("../lib/telegram-commands/memory-query.js");
+  const saved = process.env.TZ;
+  try {
+    process.env.TZ = "Europe/Berlin";
+    const live = { id: "r1", text: "alpha", status: "", createdAt: Date.parse("2026-01-14T23:30:00Z") };
+    const rows = [{ ...live, id: "r2", expiresAt: Date.now() - 10 }, live];
+    for (const getEmbedding of [undefined, async () => [1, 0]]) {
+      const clauses = [];
+      const builder = () => ({ where(sql) { clauses.push(sql); return this; }, limit() { return this; }, toArray: async () => rows });
+      const adapter = createDbAdapter({ basePath: "/tmp/test-epistemic-search", getTable: async () =>
+        ({ query: builder, vectorSearch: builder }), getEmbedding });
+      const result = await adapter.searchByTopic("agent-a", "alpha", { limit: 1, forHumanEdit: true });
+      assert.deepEqual(result.map(r => r.id), ["r1"]);
+      assert.match(clauses[0], /expiresAt/);
+      assert.equal(result[0].date, "2026-01-15");
+    }
+    assert.equal(projectMemoryQueryCard(live).date, "2026-01-15");
+  } finally {
+    if (saved === undefined) delete process.env.TZ;
+    else process.env.TZ = saved;
+  }
 });

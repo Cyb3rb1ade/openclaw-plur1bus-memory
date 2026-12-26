@@ -9,7 +9,7 @@
  *    Einzelversionen sind genau die Fragmentierung, die am 13.09.2026 zu
  *    Gateway-Blockaden von bis zu 143 Sekunden geführt hat. Hier wird je
  *    Stapel EIN `mergeInsert` geschrieben — aus 22.000 Versionen werden rund
- *    45. Danach `scripts/lancedb-compact-once.mjs` aufrufen.
+ *    45. Danach `scripts/maintain-lancedb.mjs --apply` aufrufen.
  * 2. Der stündliche Cron bedient die Warteschlange `pending`. `pending_backfill`
  *    ist bewusst eine zweite, die nur dieses Skript leert.
  *
@@ -23,16 +23,21 @@
  * `updateEvidence`, die Quelle in `updateSource` ("importance-v2").
  */
 import { join } from "node:path";
-import { homedir } from "node:os";
 
 import { buildRefinePatch, classifyEncoding } from "../lib/encoding-llm.js";
 import { STORE_SCAN_LIMIT } from "../lib/store-limits.js";
+import { hostAgentId } from "../lib/featureModels.js";
+import { openExistingMemories } from "../lib/providers/dimension-guard.js";
 import { IMPORTANCE_STATUS } from "../lib/importance-status.js";
+import { safeAgentId } from "../lib/sql-safety.js";
+import { configuredWriterRoot, openclawStateDir, readPluginConfigFile } from "../lib/store-location.js";
 // Gleiche Gefahr wie in Phase 1: whenMatchedUpdateAll() ersetzt bei doppelten
 // ids BEIDE Zielzeilen durch die eine Quellzeile — ein Tombstone wird damit
 // wieder aktiv, lautlos. Phase 1 laeuft vorher und wuerde selbst abbrechen,
 // aber der Backfill darf sich darauf nicht verlassen.
-import { findDuplicateActiveIds } from "./importance-phase1-reset.mjs";
+import { UNCHANGED_ROW, findDuplicateActiveIds } from "./importance-phase1-reset.mjs";
+import { parseScriptArgs, positiveInteger } from "./lib/cli-args.mjs";
+import { isMain } from "./lib/is-main.mjs";
 
 export const BATCH_SIZE = 500;
 export const CONCURRENCY = 8;
@@ -51,6 +56,7 @@ export const UPDATE_SOURCE = "importance-v2";
  * systematischen Versatz (mittlere Importance 0,319 gegen 0,297).
  */
 export const PROVIDERS = {
+  __proto__: null,
   deepseek: {
     endpoint: "https://api.deepseek.com/chat/completions",
     model: "deepseek-flash",
@@ -192,28 +198,35 @@ export function createEncodingCall({
 }
 
 export function parseArgs(argv = []) {
-  const args = {
-    agents: [],
-    apply: false,
-    limit: Infinity,
-    provider: DEFAULT_PROVIDER,
-    model: null,
-    batchSize: BATCH_SIZE,
-    concurrency: CONCURRENCY,
-    baseDbPath: null,
+  const { values, positionals } = parseScriptArgs(argv, {
+    apply: { type: "boolean" }, limit: { type: "string" }, provider: { type: "string" }, model: { type: "string" },
+    "batch-size": { type: "string" }, concurrency: { type: "string" }, "base-db-path": { type: "string" },
+  }, { positionals: Infinity });
+  return {
+    agents: positionals.map((agent) => hostAgentId(safeAgentId(agent))),
+    apply: values.apply === true,
+    limit: positiveInteger(values.limit, "--limit") ?? Infinity,
+    provider: values.provider ?? DEFAULT_PROVIDER,
+    model: values.model ?? null,
+    batchSize: positiveInteger(values["batch-size"], "--batch-size") ?? BATCH_SIZE,
+    concurrency: positiveInteger(values.concurrency, "--concurrency") ?? CONCURRENCY,
+    baseDbPath: values["base-db-path"] ?? null,
   };
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === "--apply") args.apply = true;
-    else if (arg === "--limit") args.limit = Number(argv[++i]);
-    else if (arg === "--provider") args.provider = String(argv[++i]);
-    else if (arg === "--model") args.model = String(argv[++i]);
-    else if (arg === "--batch-size") args.batchSize = Number(argv[++i]);
-    else if (arg === "--concurrency") args.concurrency = Number(argv[++i]);
-    else if (arg === "--base-db-path") args.baseDbPath = String(argv[++i]);
-    else if (!arg.startsWith("--")) args.agents.push(arg);
-  }
-  return args;
+}
+
+/**
+ * Der aktuelle Stand der Zeilen. Die Urteile dauern, in der Zeit kann eine
+ * Karte vergessen, korrigiert oder schon bewertet worden sein.
+ */
+async function rereadUnchanged(table, batch) {
+  await table.checkoutLatest();
+  const ids = batch.map((row) => `'${String(row.id).replaceAll("'", "''")}'`).join(", ");
+  const current = new Map((await table.query().where(`id IN (${ids})`).toArray()).map((row) => [row.id, row]));
+  return batch.map((row) => {
+    const now = current.get(row.id);
+    return now?.importanceStatus === IMPORTANCE_STATUS.PENDING_BACKFILL
+      && now.text === row.text && now.status === row.status ? now : null;
+  });
 }
 
 /** Arbeitet eine Liste mit fester Breite ab, ohne alle Versprechen auf einmal zu erzeugen. */
@@ -230,10 +243,6 @@ async function mapWithConcurrency(items, width, worker) {
   return results;
 }
 
-function openclawHome() {
-  return process.env.OPENCLAW_HOME || join(homedir(), ".openclaw");
-}
-
 function readApiKey(route) {
   const key = process.env[route.keyEnv];
   if (!key) {
@@ -244,6 +253,7 @@ function readApiKey(route) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  const stateDir = openclawStateDir();
   if (args.agents.length === 0) {
     console.log("Nutzung: node scripts/importance-backfill.mjs <agentId> [...] [--apply]");
     console.log("         [--limit N] [--provider deepseek|kimi] [--model <id>] [--batch-size N] [--concurrency N] [--base-db-path <pfad>]");
@@ -256,15 +266,14 @@ async function main() {
   const route = resolveProvider(args.provider, args.model);
   const apiKey = readApiKey(route);
   console.log(`Anbieter ${args.provider} (${route.model})`);
-  const baseDbPath = args.baseDbPath || join(openclawHome(), "memory", "lancedb-namespaced");
+  const baseDbPath = args.baseDbPath || configuredWriterRoot(readPluginConfigFile(stateDir), stateDir);
   const lancedb = await import("@lancedb/lancedb");
   let failed = 0;
 
   for (const agentId of args.agents) {
     let table;
     try {
-      const db = await lancedb.connect(join(baseDbPath, agentId));
-      table = await db.openTable("memories");
+      ({ table } = await openExistingMemories(join(baseDbPath, agentId), lancedb));
     } catch (err) {
       console.log(`${agentId}: kein memories-Table (${err?.message || err})`);
       failed += 1;
@@ -282,8 +291,10 @@ async function main() {
     const duplicates = findDuplicateActiveIds(all);
     if (duplicates.length > 0) {
       console.log(
-        `   ABBRUCH: ${duplicates.length} doppelte aktive ids — mergeInsert("id") wuerde Tombstones reaktivieren.`
-        + " Zuerst scripts/dedupe-memory-ids.mjs --apply laufen lassen.",
+        `   ABBRUCH: ${duplicates.length} id(s) stehen in mehreren Zeilen, mindestens eine davon aktiv `
+        + `(${duplicates.slice(0, 10).join(", ")}${duplicates.length > 10 ? ", …" : ""}) — mergeInsert("id") wuerde Tombstones reaktivieren. `
+        + "scripts/dedupe-memory-ids.mjs --apply repariert Paare aus zwei aktiven Zeilen; die uebrigen listet es mit Status "
+        + "und laesst sie stehen, welche Zeile bleibt, muss von Hand entschieden werden.",
       );
       failed += 1;
       continue;
@@ -302,14 +313,20 @@ async function main() {
 
     let judged = 0;
     let unresolved = 0;
+    let changed = 0;
     const batches = chunk(queue, args.batchSize);
     for (const [index, batch] of batches.entries()) {
       const encodings = await mapWithConcurrency(batch, args.concurrency, (row) =>
         classifyEncoding(String(row.text || ""), { agentId, callLlm }));
       const now = Date.now();
+      const current = args.apply ? await rereadUnchanged(table, batch) : batch;
       const patched = [];
       for (const [i, encoding] of encodings.entries()) {
-        const built = buildBackfillRow(batch[i], encoding, now);
+        if (!current[i]) {
+          changed += 1;
+          continue;
+        }
+        const built = buildBackfillRow(current[i], encoding, now);
         if (built) patched.push(built);
         else unresolved += 1;
       }
@@ -324,8 +341,11 @@ async function main() {
         continue;
       }
       try {
-        await table.mergeInsert("id").whenMatchedUpdateAll().execute(patched);
-        console.log(`   Stapel ${index + 1}/${batches.length}: ${patched.length} geschrieben`);
+        const { numUpdatedRows } = await table.mergeInsert("id").whenMatchedUpdateAll({
+          where: `target.importanceStatus = '${IMPORTANCE_STATUS.PENDING_BACKFILL}' AND ${UNCHANGED_ROW}`,
+        }).execute(patched);
+        changed += patched.length - numUpdatedRows;
+        console.log(`   Stapel ${index + 1}/${batches.length}: ${numUpdatedRows} geschrieben`);
       } catch (err) {
         console.log(`   Stapel ${index + 1}/${batches.length}: FEHLER beim Schreiben (${err?.message || err}) — Zeilen bleiben pending_backfill`);
         failed += 1;
@@ -335,14 +355,14 @@ async function main() {
     const httpSummary = httpErrors.size > 0
       ? ` | HTTP-Fehler: ${[...httpErrors.entries()].map(([s, n]) => `${s}x${n}`).join(", ")}`
       : "";
-    console.log(`${agentId}: ${judged} bewertet, ${unresolved} ohne Urteil (bleiben pending_backfill), ${truncated} Antworten nachgefordert${httpSummary}`);
+    console.log(`${agentId}: ${judged} bewertet, ${unresolved} ohne Urteil (bleiben pending_backfill), ${changed} inzwischen geändert und ausgelassen, ${truncated} Antworten nachgefordert${httpSummary}`);
     if (!args.apply) console.log(`${agentId}: Dry-Run — mit --apply ausführen`);
   }
 
-  if (args.apply) console.log("\nDanach: node scripts/lancedb-compact-once.mjs");
+  if (args.apply) console.log("\nDanach: node scripts/maintain-lancedb.mjs --apply");
   return failed > 0 ? 1 : 0;
 }
 
-if (process.argv[1] && process.argv[1].endsWith("importance-backfill.mjs")) {
+if (isMain(import.meta.url)) {
   process.exitCode = await main();
 }

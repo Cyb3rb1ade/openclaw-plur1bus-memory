@@ -7,6 +7,8 @@
  * logged at debug and swallowed.
  */
 
+import { describeError } from "../lib/log-redact.js";
+
 /**
  * @param {{events?: {emit?: (name: string, payload: unknown) => void}, logger: {debug: (m: string) => void}}} host HostServices.
  * @param {string} name Event name.
@@ -19,6 +21,6 @@ export function emitEngineEvent(host, name, payload) {
   try {
     emit.call(host.events, name, payload);
   } catch (error) {
-    host.logger.debug(`engine event ${name}: listener failed: ${String(error?.message || error)}`);
+    host.logger.debug(`engine event ${name}: listener failed: ${describeError(error)}`);
   }
 }

@@ -50,10 +50,8 @@ describe("Feedback-Spiralen-Guards", () => {
         { entry: { id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", memoryClass: "dream" }, score: 0.9 },
         { entry: { id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", memoryClass: "standard" }, score: 0.8 },
       ],
-      table: {
-        query: () => ({ where: () => ({ limit: () => ({ toArray: async () => [{ id: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", replayCount: 0 }] }) }) }),
-        update: async ({ where }) => { strengthenedIds.push(where); },
-      },
+      getById: async (id) => ({ id, replayCount: 0 }),
+      update: async (id) => { strengthenedIds.push(id); },
     };
     const result = await lightDream({
       turns: [
@@ -68,8 +66,7 @@ describe("Feedback-Spiralen-Guards", () => {
       callLlm: async () => JSON.stringify(["Bernd will LanceDB für Vektoren nutzen"]),
     });
     assert.strictEqual(result.strengthenedCount, 1, "nur die Nicht-Traum-Memory darf verstärkt werden");
-    assert.strictEqual(strengthenedIds.length, 1);
-    assert.match(strengthenedIds[0], /bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb/);
+    assert.deepEqual(strengthenedIds, ["bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"]);
   });
 
   it("REM-Kandidatenladung filtert Traum-Memories aus (keine Traum-aus-Traum-Rekursion)", async () => {

@@ -113,12 +113,13 @@ describe("driven log paths", () => {
     assert.ok(!all.includes(MARK), all);
   });
 
-  it("critical classifier logs a DB failure without its message, the result keeps it", T, async () => {
+  it("critical classifier logs and returns a DB failure without its raw message (N23-2-4)", T, async () => {
     const MARK = "zzclassifierdbzz";
     const { calls, logger } = captureLogger();
     const db = { findRecentUnclassified: async () => { throw new Error(`lance: filter text = '${MARK}'`); } };
     const result = await runCriticalClassifier(db, "a", { logger, model: { complete: async () => ({ text: "fakt" }) } });
-    assert.ok(String(result.error).includes(MARK), "the returned value is unchanged");
+    assert.match(String(result.error), /^Error textLen=\d+ sha=[0-9a-f]{12}$/);
+    assert.ok(!String(result.error).includes(MARK), "redacted in returned cron result too");
     const all = dump(calls);
     assert.match(all, /critical-classifier\[a\]: findRecentUnclassified failed: Error textLen=\d+ sha=[0-9a-f]{12}/);
     assert.ok(!all.includes(MARK), all);
@@ -156,7 +157,7 @@ describe("driven log paths", () => {
     console.warn = (...args) => { warns.push(args.map(String).join(" ")); };
     try {
       writeFileSync(join(dir, "run-state.json"), `{ "promotedKnowledge": ${MARK} `, "utf8");
-      readPromotedKnowledgeIds(dir, "ws", "a");
+      assert.throws(() => readPromotedKnowledgeIds(dir, "ws", "a"), /promotion state unavailable/);
     } finally {
       console.warn = original;
       rmSync(dir, { recursive: true, force: true });

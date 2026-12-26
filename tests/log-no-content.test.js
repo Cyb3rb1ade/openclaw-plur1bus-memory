@@ -151,6 +151,31 @@ describe("internal job body logging (I-3, I-4)", () => {
     return (name, input) => run(name, { input, skip: (_r, out) => out, incomplete: (_r, out) => out });
   }
 
+  it("N29-2-4 the internal job passes the host callback and counts a negative receipt", async () => {
+    const MARK = "private-reminder-text";
+    const dir = makeTempDir("host-reminder-");
+    const id = "11111111-1111-4111-8111-111111111111";
+    const calls = [];
+    const host = createStubHost({ capabilities: { callApi: async payload => {
+      calls.push(payload.reminder.id);
+      return { outcome: "not_sent" };
+    } } });
+    const db = { init: async () => {}, table: {
+      query() { return this; }, where() { return this; }, limit() { return this; },
+      toArray: async () => [{ id, text: MARK, remindAt: 1, reminderStatus: "scheduled" }],
+      update: async () => ({ rowsUpdated: 1 }),
+    } };
+    const run = makeRunner(host, {
+      cfg: { reminders: { deliveryMode: "host_callback" } },
+      pool: { withDb: async (_agent, fn) => fn(db) },
+    });
+    const out = await run("reminder-dispatch", { commandCtx: { agentId: "a", workspaceDir: dir, workspaceKey: "ws-1" } });
+    assert.deepEqual(calls, [id]);
+    assert.equal(JSON.parse(out).failed, 1);
+    assert.ok(!out.includes(MARK));
+  });
+
+
   it("afterthought job body logs lengths, not topic or composed text", async () => {
     const MARK = "zzbodypromptzz";
     const dir = makeTempDir("l2-atb-");
@@ -204,7 +229,9 @@ describe("internal job body logging (I-3, I-4)", () => {
       const out = await makeRunner(host, { pool: { withDb: async (_agent, fn) => fn(db) } })("reminder-dispatch", {
         commandCtx: { agentId: "a", workspaceDir: dir, workspaceKey: "ws-1" },
       });
-      assert.ok(String(out).includes(MARK), "the command reply (not the log) keeps the reminder text");
+      assert.match(String(out), /"textLen":\d+/);
+      assert.ok(String(out).includes("11111111-1111-1111-1111-111111111111"), "cron reply keeps id");
+      assert.ok(!String(out).includes(MARK), "cron reply never leaks plaintext reminder text");
       const all = dump(calls);
       assert.match(all, /internal reminder-dispatch\[a\]: .*"textLen":\d+/);
       assert.ok(all.includes("11111111-1111-1111-1111-111111111111"), "id stays loggable");
@@ -296,7 +323,7 @@ describe("memory-merge-safety logging (I-1)", () => {
       pluginConfig: {
         baseDbPath: basePath,
         embedding: { provider: "local-transformers", local: { dimensions: VECTOR_DIM } },
-        merging: { enabled: true, autoApply: true, model: "mock-model", apiKey: "sk-test" },
+        merging: { enabled: true, autoApply: true, policy: "semantic", model: "mock-model", apiKey: "sk-test" },
         emotion: { t3: { enabled: false } },
         duplicateThreshold: 0.9999,
         obsidianBridge: { enabled: false },
@@ -349,4 +376,26 @@ describe("memory-merge-safety logging (I-1)", () => {
     assert.match(all, /high similarity but no safe duplicate; storing separately: textLen=\d+ sha=[0-9a-f]{12}/);
     assert.ok(!all.includes("zzoldmarkerzz") && !all.includes("zznewmarkerzz"), `memory text leaked:\n${all}`);
   });
+});
+
+it("N35-1-4 an account named like a chat kind does not alter DM diagnostics", () => {
+  const peer = "123456789";
+  for (const kind of ["dm", "direct"]) {
+    const expected = describeSessionKey("agent:main:telegram:default:" + kind + ":" + peer);
+    for (const account of ["group", "channel", "thread"]) {
+      const result = describeSessionKey("agent:main:telegram:" + account + ":" + kind + ":" + peer);
+      assert.equal(result, expected);
+      assert.ok(!result.includes(peer));
+    }
+  }
+});
+
+it("N36-1-4 preserve account DM kind in threaded diagnostics", () => {
+  for (const kind of ["dm", "direct"]) {
+    for (const account of ["group", "channel", "thread"]) {
+      const result = describeSessionKey("agent:main:telegram:" + account + ":" + kind + ":123456789:thread:123456789:55");
+      assert.ok(result.includes("kind=" + kind + " peer="));
+      assert.ok(!result.includes("123456789"));
+    }
+  }
 });

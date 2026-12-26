@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { connect } from "@lancedb/lancedb";
@@ -47,7 +48,7 @@ describe("reembedding copy driver (7.27.0)", () => {
   let sourceTable;
   let opened;
 
-  const open = ({ fingerprint = remoteTarget, embedder, limits = {}, gate = createMemoryMaintenanceGate(), probes, planId = "migration-copy", logger, monotonicNow, sleep, backendOverrides } = {}) => {
+  const open = ({ fingerprint = remoteTarget, embedder, limits = {}, gate = createMemoryMaintenanceGate(), probes, planId = "migration-copy", logger, monotonicNow, sleep, backendOverrides, readPolicySnapshot } = {}) => {
     const baseBackend = createLanceGenerationBackend({
       stateRoot,
       activeRoot,
@@ -75,6 +76,7 @@ describe("reembedding copy driver (7.27.0)", () => {
         probeTargetProvider: async () => [0, 1, 2, 3],
       },
       runValidationProbes: async () => ({ semanticRecall: true }),
+      ...(readPolicySnapshot ? { readPolicySnapshot } : {}),
     });
     const driver = createCopyDriver({
       coordinator,
@@ -280,6 +282,190 @@ describe("reembedding copy driver (7.27.0)", () => {
     assert.equal(await handle.driver.verifySourceUnchanged(record), undefined);
   });
 
+  it("refuses a stale single-batch switch even without a copy receipt", async () => {
+    const handle = open();
+    const { id, token } = await plan(handle);
+    let result = await handle.coordinator.apply({ id, token });
+    while (result.state === "running") result = await handle.coordinator.resume({ id, token });
+    const ready = await handle.coordinator.validate({ id });
+    assert.equal(ready.receipts.copy, undefined);
+    assert.equal(await handle.driver.catchUpForSwitch(ready), ready);
+    await sourceTable.add([makeRow(600)]);
+    await assert.rejects(handle.driver.catchUpForSwitch(ready), { code: "reembedding_source_changed" });
+    assert.equal(handle.stateStore.get(id).state, "ready_to_switch");
+  });
+
+  for (const step of ["embedding", "write"]) it(`releases writers during a stalled freeze ${step} and retries outside the gate`, async t => {
+    const base = createMemoryMaintenanceGate();
+    const stalled = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    let inserted = false;
+    const handle = open({
+      gate: {
+        ...base,
+        async enter(input) {
+          if (!inserted) {
+            inserted = true;
+            await sourceTable.add([makeRow(590)]);
+          }
+          await base.enter(input);
+        },
+      },
+      limits: { freezeMaxMs: 2000 },
+      monotonicNow: () => 0,
+      backendOverrides: backend => ({
+        async writeTargetBatch(...args) {
+          if (step === "write" && base.status().active) {
+            started.resolve();
+            await stalled.promise;
+          }
+          return backend.writeTargetBatch(...args);
+        },
+      }),
+      embedder: async () => {
+        if (step === "embedding" && base.status().active) {
+          started.resolve();
+          await stalled.promise;
+        }
+      },
+    });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    await handle.driver.start(await plan(handle));
+    await started.promise;
+    t.mock.timers.tick(2_001);
+    await new Promise(resolve => setImmediate(resolve));
+    const released = !base.status().active;
+    stalled.resolve();
+    await handle.driver.whenIdle();
+    assert.equal(released, true);
+    assert.equal(handle.stateStore.get(handle.planId).state, "ready_to_switch");
+    assert.deepEqual(await targetIds(handle), await sourceIds(handle));
+  });
+
+  describe("a freeze the source does not allow (7.29.5)", () => {
+    // A native write (for example an index build) that is still running when the freeze asks for the gate.
+    const busyGate = () => {
+      const base = createMemoryMaintenanceGate();
+      const write = Promise.withResolvers();
+      base.assertWritable.trackWrite(write.promise);
+      const gate = {
+        ...base,
+        refusals: 0,
+        settleAfter: Infinity,
+        async enter(input) {
+          try {
+            await base.enter({ ...input, ...(gate.settled ? {} : { timeoutMs: 1 }) });
+          } catch (error) {
+            gate.refusals += 1;
+            if (gate.refusals >= gate.settleAfter) await gate.settle();
+            throw error;
+          }
+        },
+        async settle() {
+          gate.settled = true;
+          write.resolve();
+          await new Promise((resolve) => setImmediate(resolve));
+        },
+      };
+      return gate;
+    };
+
+    it("tries the freeze again while a native write is still running", async () => {
+      const gate = busyGate();
+      gate.settleAfter = 1;
+      const handle = open({ gate });
+      await handle.driver.start(await plan(handle));
+      await handle.driver.whenIdle();
+      assert.equal(gate.refusals, 1);
+      assert.equal(handle.stateStore.get(handle.planId).state, "ready_to_switch");
+      assert.equal(handle.embedCalls.flat().length, 23, "no row was embedded twice");
+    });
+
+    it("stops resumable after the last freeze attempt and finishes on the next start without embedding again", async () => {
+      const gate = busyGate();
+      const handle = open({ gate });
+      const confirmed = await plan(handle);
+      await handle.driver.start(confirmed);
+      await handle.driver.whenIdle();
+      const stopped = handle.stateStore.get(handle.planId);
+      assert.equal(stopped.state, "running");
+      assert.equal(stopped.error.code, "reembedding_writes_pending");
+      assert.equal(stopped.receipts.copy.interrupted, true);
+      assert.equal(handle.driver.status(handle.planId).active, false);
+      assert.equal(gate.refusals, 3);
+      assert.equal(gate.status().active, false, "writers are not left blocked");
+      const embedded = handle.embedCalls.flat().length;
+      await gate.settle();
+      await handle.driver.start(confirmed);
+      await handle.driver.whenIdle();
+      const finished = handle.stateStore.get(handle.planId);
+      assert.equal(finished.state, "ready_to_switch");
+      assert.equal(finished.error, null);
+      assert.equal(handle.embedCalls.flat().length, embedded);
+    });
+
+    it("keeps the copy when the source changes during every freeze", async () => {
+      const base = createMemoryMaintenanceGate();
+      let next = 700;
+      let noisy = true;
+      const gate = {
+        ...base,
+        async enter(input) {
+          if (noisy) await sourceTable.add([makeRow(next++), makeRow(next++)]);
+          await base.enter(input);
+        },
+      };
+      const handle = open({ gate, limits: { freezeMaxDeltaRows: 1 } });
+      const confirmed = await plan(handle);
+      await handle.driver.start(confirmed);
+      await handle.driver.whenIdle();
+      const stopped = handle.stateStore.get(handle.planId);
+      assert.equal(stopped.state, "running");
+      assert.equal(stopped.error.code, "source_not_quiescent");
+      noisy = false;
+      await handle.driver.start(confirmed);
+      await handle.driver.whenIdle();
+      assert.equal(handle.stateStore.get(handle.planId).state, "ready_to_switch");
+      assert.deepEqual(await targetIds(handle), await sourceIds(handle));
+    });
+  });
+
+  describe("workspace policy changes (7.29.5)", () => {
+    let revision;
+    const readPolicySnapshot = async () => [{ agentId: "agent-b", workspaceIdentity: "workspace:v1:x", enabled: revision % 2 === 0, revision }];
+    beforeEach(() => { revision = 0; });
+
+    it("do not stop a running copy, the switch or a catch-up", async () => {
+      const handle = open({ readPolicySnapshot, embedder: async () => { revision += 1; } });
+      const confirmed = await plan(handle);
+      await handle.driver.start(confirmed);
+      await handle.driver.whenIdle();
+      assert.equal(handle.stateStore.get(handle.planId).state, "ready_to_switch");
+      revision += 1;
+      await sourceTable.add([makeRow(810)]);
+      const record = await handle.driver.catchUpForSwitch(handle.stateStore.get(handle.planId));
+      assert.equal(record.receipts.switchCatchUp.rows, 1);
+      revision += 1;
+      await handle.driver.catchUp(confirmed);
+      await handle.driver.whenIdle();
+      assert.equal(handle.stateStore.get(handle.planId).state, "ready_to_switch");
+      assert.deepEqual(await targetIds(handle), await sourceIds(handle));
+    });
+
+    it("do not stop the single-batch flow", async () => {
+      const handle = open({ readPolicySnapshot });
+      const confirmed = await plan(handle);
+      revision += 1;
+      let record = await handle.coordinator.apply(confirmed);
+      while (record.state === "running") {
+        revision += 1;
+        record = await handle.coordinator.resume(confirmed);
+      }
+      revision += 1;
+      assert.equal((await handle.coordinator.validate({ id: confirmed.id })).state, "ready_to_switch");
+    });
+  });
+
   it("pulls writes made after ready_to_switch into the target behind the switch gate", async () => {
     const handle = open();
     const { id, token } = await plan(handle);
@@ -307,7 +493,8 @@ describe("reembedding copy driver (7.27.0)", () => {
     assert.equal(handle.gate.status().active, false, "the hook leaves the gate to the switch");
   });
 
-  it("keeps ready_to_switch with a retryable error when the catch-up exceeds the freeze cap", async () => {
+  it("keeps ready_to_switch with a retryable error when the catch-up exceeds the freeze cap", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     let fakeClock = 0;
     let slow = false;
     const handle = open({
@@ -385,7 +572,8 @@ describe("reembedding copy driver (7.27.0)", () => {
       assert.equal(handle.stateStore.get(ready.id).revision, ready.revision);
     });
 
-    it("counts the freeze cap from entering the hook, not from the exclusive section", async () => {
+    it("counts the freeze cap from entering the hook, not from the exclusive section", async t => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
       let fakeClock = 0;
       let first = false;
       const { handle, ready } = await readyHandle({
@@ -407,17 +595,18 @@ describe("reembedding copy driver (7.27.0)", () => {
       );
     });
 
-    it("cuts a hanging provider call at the freeze cap", async () => {
-      let hang = false;
-      // The copy itself runs with the default freeze cap: a 150 ms cap would also cut the setup on a loaded machine.
-      const { ready } = await readyHandle({ embedder: () => (hang ? new Promise(() => {}) : undefined) });
+    it("cuts a hanging provider call at the freeze cap", async t => {
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const { ready } = await readyHandle();
       const capped = open({
         limits: { freezeMaxMs: 150 },
         monotonicNow: () => 0,
-        embedder: () => (hang ? new Promise(() => {}) : undefined),
+        embedder: () => {
+          t.mock.timers.tick(150);
+          return new Promise(() => {});
+        },
       });
       await sourceTable.add([makeRow(620)]);
-      hang = true;
       await assert.rejects(
         capped.driver.catchUpForSwitch(ready),
         (error) => error.code === "reembedding_catchup_timeout" && error.retryable === true,
@@ -435,13 +624,13 @@ describe("reembedding copy driver (7.27.0)", () => {
     });
   });
 
-  it("waits out a provider outage instead of failing the copy", async () => {
+  for (const reason of ["no-candidate", "dns"]) it(`waits out a provider outage instead of failing the copy (${reason})`, async () => {
     let failures = 4;
     const handle = open({
       embedder: async () => {
         if (failures > 0) {
           failures -= 1;
-          throw Object.assign(new Error("local-inference embedding unavailable: no-candidate"), { code: "EMBEDDER_UNAVAILABLE", reason: "no-candidate" });
+          throw Object.assign(new Error(`local-inference embedding unavailable: ${reason}`), { code: "EMBEDDER_UNAVAILABLE", reason });
         }
       },
     });
@@ -451,6 +640,43 @@ describe("reembedding copy driver (7.27.0)", () => {
     const record = handle.stateStore.get(id);
     assert.equal(record.state, "ready_to_switch", JSON.stringify(record.error));
     assert.equal(failures, 0);
+  });
+
+  for (const callMs of [0, 30_000]) it(`N59-C-3: gives up on an outage after ten minutes and asks less and less often (${callMs / 1000} s per call)`, async () => {
+    let clock = 0;
+    const delays = [];
+    const handle = open({
+      limits: { retryDelayMs: 1_000 },
+      monotonicNow: () => clock,
+      sleep: async (ms) => { delays.push(ms); clock += ms; },
+      embedder: async () => {
+        clock += callMs;
+        throw Object.assign(new Error("local-inference embedding unavailable: no-candidate"), { code: "EMBEDDER_UNAVAILABLE", reason: "no-candidate" });
+      },
+    });
+    const { id, token } = await plan(handle);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    const record = handle.stateStore.get(id);
+    assert.deepEqual([record.state, record.error.code, record.receipts.copy.interrupted], ["running", "provider_unavailable", true], "stopped, not failed");
+    assert.deepEqual(delays.slice(0, 7), [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
+    // The last wait ends at the limit; one more call follows.
+    assert.ok(clock >= 600_000 && clock <= 600_000 + 2 * callMs, `waited ${clock} ms`);
+  });
+
+  it("N59-C-3: an outage uses up no regular retry", async () => {
+    const outage = () => Object.assign(new Error("unavailable"), { code: "EMBEDDER_UNAVAILABLE", reason: "dns" });
+    const errors = [outage(), outage(), outage(), new Error("one bad answer"), outage()];
+    const delays = [];
+    const handle = open({
+      limits: { retryDelayMs: 1_000, batchRetries: 1 }, monotonicNow: () => 0, sleep: async (ms) => { delays.push(ms); },
+      embedder: async () => { const error = errors.shift(); if (error) throw error; },
+    });
+    const { id, token } = await plan(handle);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    assert.equal(handle.stateStore.get(id).state, "ready_to_switch");
+    assert.deepEqual(delays, [1_000, 2_000, 4_000, 1_000, 8_000]);
   });
 
   it("ends in failed with a reason when the provider keeps failing", async () => {
@@ -481,7 +707,8 @@ describe("reembedding copy driver (7.27.0)", () => {
     assert.ok(lines.length > 0, "the retry was logged");
   });
 
-  it("releases the gate when the frozen pass exceeds its time limit and finishes unfrozen", async () => {
+  it("releases the gate when the frozen pass exceeds its time limit and finishes unfrozen", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const baseGate = createMemoryMaintenanceGate();
     let sneaked = false;
     const gate = {
@@ -534,15 +761,18 @@ describe("reembedding copy driver (7.27.0)", () => {
     assert.equal(handle.gate.status().active, false);
   });
 
-  it("caps the gate hold time over validation and probes, not only the delta pass", async () => {
+  it("caps the gate hold time over validation and probes, not only the delta pass", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const lines = [];
     const logger = { info() {}, debug: (...args) => lines.push(args.map(String).join(" ")), error() {}, warn() {} };
     const handle = open({
       logger,
       limits: { freezeMaxMs: 60 },
-      monotonicNow: () => 0, // the delta pass never hits the cap, only the real timer around the probes does
+      monotonicNow: () => 0, // Only expire the timer once validation reaches the probe.
       probes: async () => {
-        await new Promise((resolve) => setTimeout(resolve, 400));
+        const delayed = new Promise(resolve => setTimeout(resolve, 400));
+        t.mock.timers.tick(60);
+        await delayed;
         return { semanticRecall: true };
       },
     });
@@ -571,18 +801,130 @@ describe("reembedding copy driver (7.27.0)", () => {
     assert.equal(record.error.code, "source_table_set_changed");
   });
 
-  it("fails with delta_not_converging when the source never settles", async () => {
+  it("stops with delta_not_converging when the source never settles and continues on the next start", async () => {
     let counter = 1_000;
+    let busy = true;
     const handle = open({
       limits: { remoteBatchSize: 10, freezeDeltaRows: 1, maxPasses: 3 },
-      embedder: async () => { await sourceTable.add([makeRow(counter += 1), makeRow(counter += 1), makeRow(counter += 1)]); },
+      embedder: async () => { if (busy) await sourceTable.add([makeRow(counter += 1), makeRow(counter += 1), makeRow(counter += 1)]); },
     });
     const { id, token } = await plan(handle);
     await handle.driver.start({ id, token });
     await handle.driver.whenIdle();
     const record = handle.stateStore.get(id);
-    assert.equal(record.state, "failed");
+    assert.equal(record.state, "running");
+    assert.equal(record.receipts.copy.interrupted, true);
     assert.equal(record.error.code, "delta_not_converging");
+    busy = false;
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    assert.equal(handle.stateStore.get(id).state, "ready_to_switch");
+    assert.equal(handle.stateStore.get(id).error ?? null, null);
+  });
+
+  it("N55-B-5: a source that cannot be read for a moment leaves the migration running, the next start continues", async () => {
+    let broken = true;
+    const handle = open({ backendOverrides: (base) => ({
+      listSourceIds: async (tableId) => {
+        if (broken) throw Object.assign(new Error("a media copy could not be read"), { code: "source_read_failed", retryable: true });
+        return base.listSourceIds(tableId);
+      },
+    }) });
+    const { id, token } = await plan(handle);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    assert.equal(handle.stateStore.get(id).state, "running");
+    assert.equal(handle.stateStore.get(id).error.code, "source_read_failed");
+    broken = false;
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    assert.equal(handle.stateStore.get(id).state, "ready_to_switch");
+  });
+
+  it("N62-A-6: the plan refuses duplicate ids of any table before the probe and before a record exists", async () => {
+    const twin = makeRow(1);
+    const db = await connect(join(activeRoot, "agent-b"));
+    const table = await db.createTable("memories", [twin, { ...twin, text: "older version" }, makeRow(2)]);
+    await table.close?.();
+    await db.close?.();
+    const handle = open();
+    const refused = (error) => error.code === "reembedding_duplicate_ids"
+      && error.message.includes("agent-b/memories") && error.message.includes(twin.id) && error.message.includes("dedupe-memory-ids.mjs");
+    await assert.rejects(plan(handle), refused);
+    await assert.rejects(handle.coordinator.planPreview({ id: "preview", targetGeneration: "generation-preview", target: { fingerprint: handle.fingerprint } }), refused);
+    assert.equal(handle.stateStore.get(handle.planId) ?? null, null);
+    assert.equal(handle.embedCalls.length, 0);
+  });
+
+  it("N62-A-6: duplicate ids that appear after the plan stop the copy with its progress, the next start continues", async () => {
+    const handle = open();
+    const { id, token } = await plan(handle);
+    const twin = makeRow(1);
+    await sourceTable.add([twin]);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    assert.equal(handle.stateStore.get(id).state, "running");
+    assert.equal(handle.stateStore.get(id).error.code, "reembedding_duplicate_ids");
+    await sourceTable.delete(`id = '${twin.id}'`);
+    await sourceTable.add([twin]);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    assert.equal(handle.stateStore.get(id).state, "ready_to_switch");
+  });
+
+  it("N62-A-7: a backup folder beside the agents does not stop the migration and is named in the plan", async () => {
+    const db = await connect(join(activeRoot, "agent-a.bak-20260804"));
+    const table = await db.createTable("memories", [makeRow(1)]);
+    await table.close?.();
+    await db.close?.();
+    mkdirSync(join(activeRoot, "notes.old"));
+    const handle = open();
+    const { id, token } = await plan(handle);
+    assert.deepEqual(handle.stateStore.get(id).source.skippedPartitions, ["agent-a.bak-20260804"]);
+    assert.deepEqual(handle.stateStore.get(id).source.tables.map((entry) => entry.tableId), ["agent-a/memories"]);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    assert.equal(handle.stateStore.get(id).state, "ready_to_switch");
+  });
+
+  it("N62-A-8: a copy past its time limit stays running and continues without embedding its rows again", async () => {
+    let clock = 0;
+    const handle = open({ monotonicNow: () => clock, limits: { deadlineMs: 1_000 }, embedder: async (_texts, call) => { if (call === 2) clock += 5_000; } });
+    const { id, token } = await plan(handle);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    const stopped = handle.stateStore.get(id);
+    assert.equal(stopped.state, "running");
+    assert.equal(stopped.error.code, "deadline_exceeded");
+    assert.equal(stopped.receipts.copy.interrupted, true);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    assert.equal(handle.stateStore.get(id).state, "ready_to_switch");
+    const texts = handle.embedCalls.flat();
+    assert.equal(new Set(texts).size, texts.length);
+  });
+
+  it("N55-B-8: a resumed copy is not reported as paused while its first batch runs", async () => {
+    let release;
+    const open2 = new Promise((resolve) => { release = resolve; });
+    const handle = open({
+      embedder: async (_texts, call) => {
+        if (call === 1) void handle.driver.pause({ id: "migration-copy" });
+        else await open2;
+      },
+    });
+    const { id, token } = await plan(handle);
+    await handle.driver.start({ id, token });
+    await handle.driver.whenIdle();
+    const before = handle.stateStore.get(id).receipts.copy;
+    assert.equal(before.paused, true);
+    await handle.driver.start({ id, token });
+    const status = handle.driver.status(id);
+    assert.deepEqual([status.active, status.progress.paused], [true, false], "`run --wait` ends on paused");
+    assert.deepEqual([status.record.receipts.copy.passActive, status.record.receipts.copy.lastId], [before.passActive, before.lastId], "the position in the pass stays");
+    release();
+    await handle.driver.whenIdle();
+    assert.equal(handle.stateStore.get(id).state, "ready_to_switch");
   });
 
   it("sizes batches by provider type: local targets small, remote targets large", async () => {

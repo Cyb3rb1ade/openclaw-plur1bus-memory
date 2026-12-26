@@ -1,9 +1,11 @@
+import { sessionChatRoute } from "../../lib/chat-route.js";
 import { checkAccess } from "../../lib/acl-middleware.js";
 import { GROUP_SPEAKER_FIELDS, groupSpeakerBody } from "../../lib/group-speaker-context.js";
 import { validateInput } from "../../lib/input-limits.js";
 import { planChunks } from "../../lib/memory-chunking.js";
+import { keepNewestRow, ROW_VERSION_FIELDS, rowVersionDifference } from "../../lib/memory-columns.js";
 import { applyContextWeighting, chatContextFromSessionKey, originRelation } from "../../lib/recall-context.js";
-import { chunkGroupKey, isRecallEntryLive, projectRecallEntry, uniqueCoveringWhole } from "../../lib/recall-pipeline.js";
+import { chunkGroupKey, isRecallEntryLive, isSameMessage, projectRecallEntry, rowsOfOtherMessages, uniqueCoveringWhole } from "../../lib/recall-pipeline.js";
 import { sameCaptureTurn, sameMessageBoundary } from "../../lib/recall-turn-merge.js";
 import { normalizeMemorySessionKey } from "../../lib/query-echo.js";
 import { safeDebug } from "../../lib/safe-logging.js";
@@ -18,6 +20,7 @@ import { formatToolMemoryBody, formatToolMemoryHeader, toolQuoteOwners } from ".
 const MODES = ["full", "neighbors"];
 const MAX_OUTPUT_CHARS = 12_000;
 const MAX_TURN_ROWS = 100;
+const MAX_NEIGHBOR_ROWS = 100;
 const MAX_RELATED_MS = 2000;
 const DAY_MS = 86_400_000;
 const OUTPUT_TRUNCATED = "[output truncated]";
@@ -28,10 +31,10 @@ const CHAT_ROLES = new Set(["user", "assistant"]);
 const RELATED_COLUMNS = [
   "id", "text", "scope", "storedBy", "agentId", "workspaceId", "workspaceKey", "ownerUserId",
   "status", "expiresAt", "epistemicStatus", "memoryClass", "memoryKind", "validFrom", "validUntil",
-  "origin", "category", "createdAt", "sessionKey", "sourceTurnId", "sourceMessageRole", "chunkGroupId",
+  "origin", "category", "sessionKey", "sourceTurnId", "sourceMessageRole", "chunkGroupId",
   "sensitivity", "sensitivitySource", "embeddingTextMode", "sourceMessageId", "sourceAgentId", "sourceMemoryId",
   "shareIdempotencyKey", "shareProvenance", "versionNumber", "previousVersion", "supersededBy", "updateSource",
-  "updateEvidence", "importanceStatus", "mergedFrom", "addressedToAgent", ...GROUP_SPEAKER_FIELDS,
+  "updateEvidence", "importanceStatus", "mergedFrom", "addressedToAgent", ...ROW_VERSION_FIELDS, ...GROUP_SPEAKER_FIELDS,
 ];
 
 const textResult = text => ({ content: [{ type: "text", text }] });
@@ -39,21 +42,15 @@ const sessionOf = entry => normalizeMemorySessionKey(entry.sessionKey).toLowerCa
 const timeOf = entry => Number.isSafeInteger(entry.createdAt) && entry.createdAt > 0 && entry.createdAt <= 1e15 ? entry.createdAt : 0;
 const compare = (a, b) => timeOf(a) - timeOf(b) || a.id.localeCompare(b.id);
 
-function threadSuffix(session) {
-  const threadAt = session.lastIndexOf(":thread:");
-  const base = threadAt < 0 ? session : session.slice(0, threadAt);
-  return (base.match(/:topic:[^:]+$/)?.[0] ?? "") + (threadAt < 0 ? "" : session.slice(threadAt));
-}
-
 function sameRoom(a, b) {
   const left = sessionOf(a);
   const right = sessionOf(b);
-  const suffix = threadSuffix(left);
+  const { suffix } = sessionChatRoute(left);
   const threadA = a.threadId || "";
   const threadB = b.threadId || "";
   return Boolean(right) && left.split(":", 2).join(":") === right.split(":", 2).join(":")
     && chatContextFromSessionKey(left).chatKey === chatContextFromSessionKey(right).chatKey
-    && suffix === threadSuffix(right)
+    && suffix === sessionChatRoute(right).suffix
     && (threadA === threadB || Boolean(suffix && (!threadA || !threadB)));
 }
 
@@ -99,7 +96,9 @@ async function expandTurn(anchor, table, columns, projectAllowed, deadline) {
         // A legacy turn can also contain the response. It is displayed as a separate row.
         if (!sameMessageBoundary({ ...anchor, sourceMessageRole: entry.sourceMessageRole }, entry)) continue;
       }
-      related.set(entry.id, entry);
+      // The anchor is already the version to show; only its place in the table is new.
+      if (entry.id !== anchor.id) keepNewestRow(related, entry, () => true);
+      else if (!rowVersionDifference(entry, anchor)) anchor.rowOrder = entry.rowOrder;
       if (related.size > MAX_TURN_ROWS) { clipped = true; break; }
     }
     if (clipped) break;
@@ -131,6 +130,14 @@ async function expandTurn(anchor, table, columns, projectAllowed, deadline) {
   return { entries, focus, clipped };
 }
 
+/** Nearest messages on each side, one row each (see rowsOfOtherMessages). */
+function nearestMessages(rows, anchor, limit) {
+  const shown = rowsOfOtherMessages(rows, anchor).sort(compare);
+  const before = shown.filter(row => compare(row, anchor) < 0).slice(-limit);
+  const after = shown.filter(row => compare(row, anchor) > 0).slice(0, limit);
+  return { before, after };
+}
+
 async function expandNeighbors(anchor, limit, table, columns, projectAllowed, deadline, logger) {
   const session = sessionOf(anchor);
   if (!session) return { entries: [anchor], focus: anchor, note: "This memory has no stored session key. Only the selected record is available." };
@@ -138,15 +145,16 @@ async function expandNeighbors(anchor, limit, table, columns, projectAllowed, de
     || !["sessionKey", "createdAt", "sourceMessageRole"].every(column => columns.has(column))) {
     return { entries: [anchor], focus: anchor, note: "This memory has no usable chat or capture time for a neighbor lookup." };
   }
-  const where = `${chatPredicate(session, threadSuffix(session))}
+  const where = `${chatPredicate(session, sessionChatRoute(session).suffix)}
     AND sourceMessageRole IN ('user', 'assistant') AND id != ${sqlString(safeUuid(anchor.id))}`;
   function timeWindow(days) {
     const from = safeTimestamp(Math.max(1, timeOf(anchor) - days * DAY_MS));
     const to = safeTimestamp(Math.min(1e15, timeOf(anchor) + days * DAY_MS));
     return `createdAt BETWEEN ${from} AND ${to}`;
   }
-  const before = [];
-  const after = [];
+  // Originals and parts are kept apart, so that many parts cannot displace the original.
+  const kept = [[], [], [], []];
+  const select = () => nearestMessages(kept.flat(), anchor, limit);
   async function scan(window) {
     const timeoutMs = relatedTimeoutMs(deadline);
     const query = readRelated(table, columns, `${where} AND ${window}`);
@@ -156,12 +164,18 @@ async function expandNeighbors(anchor, limit, table, columns, projectAllowed, de
         relatedTimeoutMs(deadline);
         const entry = projectAllowed(raw);
         if (!entry || entry.id === anchor.id || !sameRoom(anchor, entry)
-          || !CHAT_ROLES.has(entry.sourceMessageRole) || !timeOf(entry)) continue;
-        const side = compare(entry, anchor) < 0 ? before : after;
-        if (side.some(kept => kept.id === entry.id)) continue;
+          || !CHAT_ROLES.has(entry.sourceMessageRole) || !timeOf(entry) || isSameMessage(anchor, entry)) continue;
+        const earlier = compare(entry, anchor) < 0;
+        const side = kept[(chunkGroupKey(entry) ? 2 : 0) + (earlier ? 0 : 1)];
+        const twins = kept.find(rows => rows.some(row => row.id === entry.id));
+        if (twins) {
+          const at = twins.findIndex(row => row.id === entry.id);
+          if (!(rowVersionDifference(entry, twins[at])?.order > 0)) continue;
+          twins.splice(at, 1);
+        }
         side.push(entry);
         side.sort(compare);
-        if (side.length > limit) side.splice(side === before ? 0 : -1, 1);
+        if (side.length > MAX_NEIGHBOR_ROWS) side.splice(earlier ? 0 : -1, 1);
       }
     }
   }
@@ -169,12 +183,14 @@ async function expandNeighbors(anchor, limit, table, columns, projectAllowed, de
   try {
     const near = timeWindow(3);
     await scan(near);
+    const { before, after } = select();
     if (before.length < limit || after.length < limit) await scan(`${timeWindow(30)} AND NOT (${near})`);
   } catch (error) {
     if (error?.name !== "TimeoutError" && performance.now() < deadline && !/timed?\s*out|timeout/i.test(error?.message ?? "")) throw error;
     safeDebug(logger, "memory-expand.neighbors-timeout", error);
     note = "Neighbor lookup timed out. Showing partial results.";
   }
+  const { before, after } = select();
   return { entries: [...before, anchor, ...after], focus: anchor, note };
 }
 
@@ -246,9 +262,8 @@ async function renderExpansion(selection, options) {
   ) : [];
   const visibleIds = new Set(shown.map(line => line.entry.id));
   const output = shown.map(({ entry, body, truncated }, i) => {
-    const conflictWith = marked[i]?.conflictWith && visibleIds.has(marked[i].conflictWith.id)
-      ? marked[i].conflictWith : undefined;
-    const header = formatToolMemoryHeader(entry, { ...headerOpts, truncated, replacement: marked[i]?.replacement, conflictWith });
+    const link = marked[i] && { row: marked[i], isVisible: id => visibleIds.has(id) };
+    const header = formatToolMemoryHeader(entry, { ...headerOpts, truncated, link });
     return `${header}\n${body}`;
   });
   if (status) output.push(status);
@@ -321,7 +336,7 @@ export function createMemoryExpandTool(ctx, { memoryCtx, sessionKey, requestCont
             let raw;
             try {
               if (await source.db.init() === false || !source.db.table) continue;
-              raw = await source.db.getById(id);
+              raw = (await source.db.getByIds([id])).get(id);
             } catch (error) {
               safeDebug(logger, "memory-expand.lookup", error);
               continue;

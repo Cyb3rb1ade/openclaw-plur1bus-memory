@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
+import { autoRecallParams } from "../engine/recall/recall-params.js";
 
 import { mergeNamespaceRecallResults, relevanceFallbackOrder, runRecallPipeline } from "../lib/recall-pipeline.js";
 
@@ -94,13 +95,15 @@ describe("kanonische Treffer und Erinnerungsplaetze", () => {
       read("../index.js"),
     ].join("\n");
     assert.equal((engineSources.match(/canonicalOutsideLimit: true,/g) || []).length, 1);
-    assert.match(params, /export function autoRecallParams\([\s\S]*?return \{\s*query,\s*\/\/[^\n]*\n\s*canonicalOutsideLimit: true,/);
+    const ctx = { cfg: {}, host: {}, rerankerCfg: {}, resolveRuntimeRecallBudget: () => 5 };
+    assert.equal(autoRecallParams(ctx, { query: "test" }).canonicalOutsideLimit, true);
     assert.match(namespaceRecall, /canonicalOutsideLimit: baseParams\.canonicalOutsideLimit === true,/);
     assert.match(namespaceRecall, /const budgetCap =[\s\S]*?: baseParams\.budget;\s*\n\s*merged = applyMergedRecallBudget\(merged, budgetCap, \{ canonicalOutsideBudget: baseParams\.canonicalOutsideLimit === true \}\)/);
     // Nur auf main: der Multi-Identity-Rerank kappt danach auf topN und zieht
     // die kanonischen Treffer mit der Option nicht ab.
     assert.match(namespaceRecall, /const baseTopN = baseParams\.topN \?\? 12;/);
-    assert.match(namespaceRecall, /if \(multiIdentity && baseParams\.reranker\)[^\n]*baseTopN - \(baseParams\.canonicalOutsideLimit === true \? 0 : merged\.canonical\.length\)/);
+    assert.match(namespaceRecall, /const slots = Math\.max\(0, \([^;]*: baseTopN\)\s*- \(baseParams\.canonicalOutsideLimit === true \? 0 : merged\.canonical\.length\)\);/);
+    assert.match(namespaceRecall, /if \(lateRanking\) merged\.memories = merged\.memories\.slice\(0, slots\);/);
   });
 });
 
@@ -108,9 +111,9 @@ describe("Zeitparser mit dem now der Pipeline", () => {
   it("die Pipeline gibt now an den Zeitparser weiter", () => {
     const source = readFileSync(new URL("../lib/recall-pipeline.js", import.meta.url), "utf8");
     // 7.20.8: intent-Modus ueber classifyTemporalQuery, legacy ueber den 7.20.7-Parser.
-    assert.match(source, /classifyTemporalQuery\(query, now\)/);
+    assert.match(source, /classifyTemporalQuery\(query, now, \{/);
     assert.match(source, /parseTemporalLegacy\(query, now\)/);
-    assert.doesNotMatch(source, /(?:parseTemporal\w*|classifyTemporalQuery)\(query\)/);
+    assert.doesNotMatch(source, /(?:parseTemporal\w*|classifyTemporalQuery)\(query(?:\)|, \{)/);
   });
 
   it("'yesterday' greift relativ zum uebergebenen now, nicht zur Systemzeit", async () => {

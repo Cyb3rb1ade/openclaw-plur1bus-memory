@@ -23,23 +23,20 @@
  *   node scripts/migrate-neo-workspace-generations.mjs --root <pfad>
  */
 import { existsSync, readdirSync, readFileSync, mkdirSync, copyFileSync, statSync } from "node:fs";
-import { homedir } from "node:os";
 import { join, basename } from "node:path";
 import { createNeoStore } from "../lib/neo-arch.js";
-
-const DEFAULT_ROOT = join(homedir(), ".openclaw", "memory", "lancedb-namespaced", "_neo");
+import { configuredNeoRoot, openclawStateDir, readPluginConfigFile } from "../lib/store-location.js";
+import { parseScriptArgs } from "./lib/cli-args.mjs";
+import { isMain } from "./lib/is-main.mjs";
 
 // Kanonische Verzeichnisse tragen den Suffix "--" + 20 Hex-Zeichen.
 const CANONICAL_DIR_RE = /^(.+)--([0-9a-f]{20})$/;
 
 /**
- * Welche Stores migriert werden — und wie.
- *
- * `append` benennt die Methode auf dem Neo-Store. Für die indizierten Stores
- * (reactions, behavior) pflegt appendJsonlDedupe `record-index.json` mit und
- * dedupliziert selbst; dort ist die Migration von Haus aus idempotent.
- * Die übrigen Stores sind NICHT indiziert (plain appendJsonl) — dort
- * deduplizieren wir hier über die id.
+ * Welche Stores migriert werden. `adoptLegacyRecords` ordnet die Records unter
+ * der Sperre des Workspaces nach Zeit ein. Angehängt würden sie die aktuellen
+ * aus den Lesefenstern verdrängen: Leser nehmen die letzten Zeilen, der
+ * Graph-Recall zum Beispiel 100 Episoden.
  *
  * Bewusst NICHT dabei: turn-journal, memory-candidates, embedding-queue,
  * retrieval-ledger, record-index. Die ersten drei sind dreistellig MB groß
@@ -47,30 +44,20 @@ const CANONICAL_DIR_RE = /^(.+)--([0-9a-f]{20})$/;
  * Watermark-Job — ein Merge-Fehler korrumpiert dort Zustand statt nur Daten
  * zu verbergen.
  *
- * Ebenfalls bewusst NICHT dabei: reaction-ledger und behavior-cards. Der
- * Grund ist nicht Vorsicht, sondern dass die Migration dort SCHADEN würde:
- * appendJsonl cappt eine Datei über NEO_CAP_CHECK_BYTES auf die LETZTEN
- * NEO_MAX_RECORDS (5000) Zeilen. Migrierte Records sind chronologisch älter,
- * landen aber am Dateiende — der Cap würde also die alten behalten und die
- * aktuellen verdrängen. Beide Dateien stehen bei bernhardine bereits exakt
- * am 5000er-Cap, ein Merge von ~10.000 bzw. ~4.700 Records wäre reine
- * Verdrängung. Episoden und Dreams sind dagegen klein (KB-Bereich, weit
- * unter der Cap-Schwelle) und damit gefahrlos.
+ * Ebenfalls NICHT dabei: reaction-ledger und behavior-cards. Sie gehören zu
+ * record-index und Vektor-Sidecar, die hier niemand nachführt.
  */
 const MIGRATED_STORES = [
-  { name: "episodes", file: "episodes.jsonl", append: "appendEpisodes", indexed: false },
-  { name: "dreams", file: "dream-diary.jsonl", append: "appendDreams", indexed: false },
-  { name: "graph", file: "memory-graph.jsonl", append: "appendGraphEdges", indexed: false },
+  { name: "episodes", file: "episodes.jsonl" },
+  { name: "dreams", file: "dream-diary.jsonl" },
+  { name: "graph", file: "memory-graph.jsonl" },
 ];
 
 function parseArgs(argv) {
-  const args = { apply: false, root: DEFAULT_ROOT };
-  for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === "--apply") args.apply = true;
-    else if (argv[i] === "--root") args.root = argv[++i];
-    else if (argv[i] === "--help" || argv[i] === "-h") args.help = true;
-  }
-  return args;
+  const { values } = parseScriptArgs(argv, {
+    apply: { type: "boolean" }, root: { type: "string" }, help: { type: "boolean", short: "h" },
+  });
+  return { apply: values.apply === true, root: values.root ?? "", help: values.help };
 }
 
 function readJsonl(path) {
@@ -78,7 +65,10 @@ function readJsonl(path) {
   const records = [];
   for (const line of readFileSync(path, "utf8").split("\n")) {
     if (!line.trim()) continue;
-    try { records.push(JSON.parse(line)); } catch (_) { /* defekte Zeile überspringen */ }
+    try {
+      const record = JSON.parse(line);
+      if (record && typeof record === "object" && !Array.isArray(record)) records.push(record);
+    } catch (_) { /* defekte Zeile überspringen */ }
   }
   return records;
 }
@@ -142,7 +132,7 @@ export function planMigration(workspacesDir) {
   for (const dirName of canonical) {
     const workspaceKey = dirName.match(CANONICAL_DIR_RE)[1];
     // Rückrechnung: ergibt der abgeleitete Key wirklich dieses Verzeichnis?
-    const store = createNeoStore(neoRootOf(workspacesDir), workspaceKey);
+    const store = createNeoStore(neoRootOf(workspacesDir), workspaceKey, { readOnly: true });
     if (basename(store.paths.workspaceDir) !== dirName) {
       skipped.push({ dir: dirName, reason: "workspaceKey nicht eindeutig rückrechenbar" });
       continue;
@@ -209,32 +199,13 @@ function backupFile(path, stamp) {
 
 export function migrateWorkspace(workspacesDir, plan, { apply = false, stamp = "" } = {}) {
   const rootDir = neoRootOf(workspacesDir);
-  const store = createNeoStore(rootDir, plan.workspaceKey);
+  const store = createNeoStore(rootDir, plan.workspaceKey, { readOnly: !apply });
   const report = {};
 
   for (const spec of MIGRATED_STORES) {
-    const canonicalPath = join(workspacesDir, plan.canonicalDir, spec.file);
-    const existingIds = new Set(readJsonl(canonicalPath).map((r) => r?.id).filter(Boolean));
-
-    const incoming = [];
-    const seen = new Set(existingIds);
-    for (const source of plan.sources) {
-      for (const record of readJsonl(join(workspacesDir, source, spec.file))) {
-        const id = record?.id ? String(record.id) : "";
-        // Ohne id lässt sich nichts deduplizieren — solche Records werden
-        // nicht migriert, sonst dupliziert jeder erneute Lauf sie.
-        if (!id || seen.has(id)) continue;
-        seen.add(id);
-        incoming.push(record);
-      }
-    }
-
-    report[spec.name] = { existing: existingIds.size, wouldAdd: incoming.length };
-    if (!apply || incoming.length === 0) continue;
-
-    backupFile(canonicalPath, stamp);
-    store[spec.append](incoming);
-    report[spec.name].added = incoming.length;
+    const sources = plan.sources.map((source) => readJsonl(join(workspacesDir, source, spec.file)));
+    const { existing, added } = store.adoptLegacyRecords(spec.name, sources, { dryRun: !apply, beforeWrite: (path) => backupFile(path, stamp) });
+    report[spec.name] = { existing, wouldAdd: added, ...(apply && added > 0 ? { added } : {}) };
   }
   return report;
 }
@@ -246,7 +217,15 @@ function main() {
     return 0;
   }
 
+  if (!args.root) {
+    const home = openclawStateDir();
+    args.root = configuredNeoRoot(readPluginConfigFile(home), home);
+  }
   const workspacesDir = join(args.root, "workspaces");
+  if (!existsSync(workspacesDir)) {
+    console.error(`[migrate-neo] kein Neo-Store unter ${args.root}`);
+    return 1;
+  }
   const { plans, skipped, empty } = planMigration(workspacesDir);
 
   console.log(`[migrate-neo] root: ${args.root}`);
@@ -274,4 +253,4 @@ function main() {
   return 0;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) process.exit(main());
+if (isMain(import.meta.url)) process.exit(main());

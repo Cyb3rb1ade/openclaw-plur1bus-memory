@@ -470,3 +470,155 @@ test('sessions inactive for 30 days are dropped from the state file', () => {
   const keys = Object.values(state(dir).sessions).map((e) => e.sessionKey);
   assert.deepEqual(keys, ['agent:main:cron:old']);
 });
+
+test('N39-1-2 the newer session of another agent cannot block a due reflection', async () => {
+  const dir = makeTempDir('reflection-shared-');
+  schedule(dir);
+  const other = { sessionKey: 'agent:main-alt:telegram:direct:123', sessionId: 'session-2', runId: 'r2' };
+  observeAfterthoughtActivity(dir, { ...other, phase: 'start', now: T });
+  observeAfterthoughtActivity(dir, { ...other, phase: 'end', now: T + M, random: () => 0 });
+  const seen = [];
+  const result = await job(dir, { now: T + 30 * M, isCurrent: async candidate => {
+    seen.push(candidate.sessionKey);
+    return candidate.sessionKey === session.sessionKey;
+  } });
+  assert.equal(result.sent, true);
+  assert.deepEqual([...new Set(seen)], [session.sessionKey]);
+  const foreign = Object.values(state(dir).sessions).find(s => s.sessionId === other.sessionId);
+  assert.equal(foreign.reflectedRevision, 0);
+});
+
+test('N40-1-2 skip a newer archived session before choosing a due reflection', async () => {
+  const dir = makeTempDir('reflection-archived-');
+  schedule(dir);
+  const old = { sessionKey: 'agent:main:telegram:direct:456', sessionId: 'session-2', runId: 'r2' };
+  observeAfterthoughtActivity(dir, { ...old, phase: 'start', now: T });
+  observeAfterthoughtActivity(dir, { ...old, phase: 'end', now: T + M, random: () => 0 });
+  const seen = [];
+  const result = await job(dir, { now: T + 30 * M, isCurrent: async candidate => {
+    seen.push(candidate.sessionKey);
+    return candidate.sessionKey === session.sessionKey;
+  } });
+  assert.equal(result.sent, true);
+  assert.deepEqual([...new Set(seen)], [old.sessionKey, session.sessionKey]);
+  assert.equal(Object.values(state(dir).sessions).find(s => s.sessionId === old.sessionId).reflectedRevision, 0);
+});
+
+for (const reason of ["not_sent", "adapter_unavailable"]) test("N27-1-1 refund only a definite non-send, " + reason, async () => {
+  const dir = makeTempDir("reflection-refund-");
+  schedule(dir);
+  const old = recordProactiveSend(loadGovernorState(dir), "test", T - 3 * 86400000);
+  assert.ok(saveGovernorState(dir, old));
+  const result = await job(dir, { deliver: async () => ({ sent: false, reason }) });
+  assert.equal(result.reason, "not_sent");
+  assert.deepEqual(loadGovernorState(dir).sends, old.sends);
+  assert.equal(entry(dir).deliveryIntent, undefined);
+  assert.equal((await job(dir)).reason, "retry_backoff");
+  assert.equal((await job(dir, { now: T + 26 * M })).sent, true);
+});
+
+for (const history of [true, false]) test("N43-1-4 an empty window cannot displace another due session, cursor=" + history, async () => {
+  const dir = makeTempDir("reflection-next-");
+  schedule(dir);
+  const newer = { sessionKey: "agent:main:telegram:direct:456", sessionId: "session-2" };
+  const finish = time => observeAfterthoughtActivity(dir, { ...newer, phase: "end", now: time, random: () => 0 });
+  if (history) {
+    finish(T + M);
+    await job(dir, { now: T + 16 * M, callLlm: async () => '{"send":false,"text":""}' });
+    observeAfterthoughtActivity(dir, { ...newer, phase: "start", now: T + 17 * M });
+  }
+  finish(T + 18 * M);
+  let calls = 0;
+  const result = await job(dir, { now: T + 35 * M, readConversation: async candidate =>
+    candidate.sessionId === newer.sessionId ? { messages: history ? [{ role: "user", content: "Old", id: "msg-1" }] : [] }
+      : { messages: [{ role: "user", content: "The other session" }] },
+    callLlm: async () => { calls++; return '{"send":true,"text":"Another useful check."}'; },
+    deliver: async candidate => ({ sent: candidate.sessionId === session.sessionId }),
+  });
+  assert.ok(result.sent);
+  assert.equal(calls, 1);
+});
+
+test('O-43 failed governor reservation before transport cannot consume the daily cap', async () => {
+  const { mkdirSync, rmdirSync } = await import('node:fs');
+  const dir = makeTempDir('reflection-budget-');
+  schedule(dir);
+  const path = join(dir, '.proactive-governor.json');
+  mkdirSync(path);
+  const result = await job(dir, { deliver: assert.fail });
+  assert.equal(result.reason, 'error');
+  assert.equal(entry(dir).deliveryIntent, undefined);
+  rmdirSync(path);
+  assert.equal((await job(dir, { now: T + 26 * M })).sent, true);
+});
+
+test("N44-1-5 a transcript read failure stays local to the session", async () => {
+  const dir = makeTempDir("reflection-read-");
+  schedule(dir);
+  const younger = { sessionKey: "agent:main:telegram:direct:456", sessionId: "other" };
+  observeAfterthoughtActivity(dir, { ...younger, phase: "end", now: T + M, random: () => 0 });
+  let calls = 0;
+  const opts = { now: T + 17 * M, readConversation: async candidate => {
+    if (candidate.sessionId === "other") throw new Error("unavailable");
+    return { messages: [{ role: "user", content: "Question" }] };
+  }, callLlm: async () => { calls++; return '{"send":false,"text":""}'; } };
+  assert.equal((await job(dir, opts)).reason, "no_new_contribution");
+  assert.equal((await job(dir, opts)).reason, "error");
+  assert.equal(calls, 1);
+});
+
+for (const mode of ["same", "append", "compact"]) test("N44-1-6 time-only cursor after " + mode, async () => {
+  const dir = makeTempDir("reflection-time-");
+  schedule(dir);
+  const messages = [{ role: "user", timestamp: T, content: "Early" }];
+  const options = { readConversation: async () => ({ messages }), callLlm: async () => '{"send":false,"text":""}' };
+  await job(dir, options);
+  observeAfterthoughtActivity(dir, { ...session, phase: "start", now: T + 16 * M });
+  observeAfterthoughtActivity(dir, { ...session, phase: "end", now: T + 17 * M, random: () => 0 });
+  if (mode === "append") messages.push({ ...messages[0], content: "Later" });
+  if (mode === "compact") messages[0].content = "Replacement";
+  const result = await job(dir, { ...options, now: T + 35 * M });
+  assert.equal(result.reason, mode === "same" ? "no_new_messages" : "no_new_contribution");
+});
+
+test("N44-1-7 activity cannot write without acquiring the reflection lock", async () => {
+  const { tryAcquireOwnedLock } = await import("../lib/registry-lock.js");
+  const dir = makeTempDir("reflection-lock-");
+  schedule(dir);
+  const before = state(dir);
+  const lock = tryAcquireOwnedLock(join(dir, ".afterthought-reflection.lock"));
+  const start = () => observeAfterthoughtActivity(dir, { ...session, phase: "start", now: T + M });
+  try {
+    assert.throws(start, /lock busy/);
+    assert.deepEqual(state(dir), before);
+  } finally { lock.release(); }
+  assert.equal(start().revision, 2);
+});
+
+for (const file of [".proactive-governor.json", ".afterthought-reflection.json"]) for (const persistent of [false, true]) test("N50-1-5 N48-1-3 retry a failed refund " + file + " persistent=" + persistent, async () => {
+  const dir = makeTempDir("reflection-week-");
+  schedule(dir);
+  const { default: fs } = await import("node:fs");
+  const { syncBuiltinESMExports } = await import("node:module");
+  const original = fs.renameSync;
+  let refunds = 0;
+  try {
+    const result = await job(dir, { deliver: async () => {
+      fs.renameSync = (source, target) => {
+        if (target === join(dir, file) && (++refunds === 1 || persistent)) throw new Error("busy");
+        return original(source, target);
+      };
+      syncBuiltinESMExports();
+      return { sent: false, reason: "not_sent" };
+    } });
+    const dailyFailed = file === ".afterthought-reflection.json" && persistent;
+    assert.equal(Boolean(entry(dir).deliveryIntent), dailyFailed);
+    assert.equal(refunds, 2);
+    assert.equal(result.reason, persistent ? "error" : "not_sent");
+    assert.equal(loadGovernorState(dir).sends.length, persistent && !dailyFailed ? 1 : 0);
+    assert.equal((await job(dir)).reason, dailyFailed ? "daily_cap" : "retry_backoff");
+  } finally {
+    fs.renameSync = original;
+    syncBuiltinESMExports();
+  }
+});

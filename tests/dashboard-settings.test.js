@@ -243,7 +243,7 @@ test("die Karten zeigen ihre Einstellungen; ohne Schreibrecht ohne Formular", as
   assert.match(html, /name="setting" value="llmRouter\.defaultModel"/, "Standardmodell im LLM-Tasks-Panel");
   assert.match(html, /<option value="anthropic\/haiku">haiku · anthropic\/haiku · fast †<\/option>/, "Katalog mit Freigabe-Marke");
   assert.match(html, /<h3>Style Directive<\/h3>/);
-  assert.equal((html.match(/value="setting\.set"/g) || []).length, DASHBOARD_SETTINGS.filter((setting) => !setting.guarded).length, "ein Formular je Einstellung ohne die geschützten (7.25.4: nur mit operator.admin)");
+  assert.equal((html.match(/value="setting\.set"/g) || []).length, DASHBOARD_SETTINGS.filter((setting) => !setting.guarded && !setting.fixed).length, "ein Formular je Einstellung ohne die geschützten (7.25.4: nur mit operator.admin) und die festen");
   const readonly = await render({}, false);
   assert.doesNotMatch(readonly, /value="setting\.set"/);
   assert.match(readonly, /<select[^>]*name="value"[^>]*disabled/);
@@ -367,4 +367,22 @@ test("Verkettung speichert über den Host-Writer nur mit voller Schreibfreigabe 
   assert.deepEqual(draft.plugins.entries["memory-lancedb-namespaced"].config.recall, {
     supersession: { minConfidence: 0.95, timeoutMs: 190, mode: "shadow" }, candidateTopK: 25,
   });
+});
+
+test("N60-H-9 the evening session displays the inherited morning value until explicitly overridden", () => {
+  const setting = dashboardSetting("obsidianBridge.eveningReview.session");
+  for (const session of [undefined, "isolated", "current"]) {
+    const raw = { obsidianBridge: { morningReview: { session: "current" }, eveningReview: session ? { session } : {} } };
+    for (const cfg of [raw, resolveEffectiveConfig(raw)]) assert.equal(settingValue(cfg, setting), session ?? "current");
+  }
+});
+
+test("U5-9 evening delivery displays the inherited morning value until explicitly overridden", () => {
+  const setting = dashboardSetting("obsidianBridge.eveningReview.delivery");
+  for (const delivery of [undefined, "announce", "silent"]) {
+    const raw = { obsidianBridge: { morningReview: { delivery: "silent" }, eveningReview: delivery ? { delivery } : {} } };
+    for (const cfg of [raw, resolveEffectiveConfig(raw)]) {
+      assert.equal(settingValue(cfg, setting), delivery ?? "silent");
+    }
+  }
 });

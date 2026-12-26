@@ -100,11 +100,19 @@ test("health from an unrelated process does not publish an endpoint", async t =>
   const modelDir = await modelFixture(t);
   let probedModels = false;
   let keyFile;
+  const realTimeout = AbortSignal.timeout;
+  let startupController = null;
+  t.mock.method(AbortSignal, "timeout", ms => {
+    if (ms !== 100) return realTimeout(ms);
+    startupController = new AbortController();
+    return startupController.signal;
+  });
   const supervisor = createDecisionSupervisor({
     getPort: async () => 32123, startupTimeout: 100, restartDelay: 60_000, probeInterval: 5,
     fetchImpl: async url => {
       if (url.endsWith("/health")) return Response.json({ status: "ok" });
       probedModels = url.endsWith("/v1/models");
+      if (probedModels) queueMicrotask(() => startupController?.abort(new DOMException("timeout", "TimeoutError")));
       return new Response(null, { status: 404 });
     },
     spawnImpl: (_file, args) => {
@@ -127,7 +135,10 @@ test("preparation has its own ten-minute budget and leaves the full startup budg
   const modelDir = await modelFixture(t);
   const timeouts = [];
   const timeout = AbortSignal.timeout;
-  t.mock.method(AbortSignal, "timeout", ms => { timeouts.push(ms); return timeout(ms); });
+  t.mock.method(AbortSignal, "timeout", ms => {
+    timeouts.push(ms);
+    return ms === 100 ? new AbortController().signal : timeout(ms);
+  });
   const supervisor = createDecisionSupervisor({
     getPort: async () => 32123, startupTimeout: 100,
     fetchImpl: async () => Response.json({ status: "ok" }),
@@ -139,7 +150,8 @@ test("preparation has its own ten-minute budget and leaves the full startup budg
   });
   t.after(() => supervisor.stop());
   supervisor.select({ key: "fixture", model: "fixture", threads: 2, prepare: async signal => {
-    await delay(120, undefined, { signal });
+    await delay(10, undefined, { signal });
+    assert.deepEqual(timeouts, [600_000]);
     return { executable: "fixture-server", gguf: join(modelDir, "fixture-model") };
   } });
   assert.equal((await supervisor.endpoint("fixture"))?.address, "http://127.0.0.1:32123");

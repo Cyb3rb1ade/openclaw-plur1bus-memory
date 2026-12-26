@@ -253,6 +253,7 @@ Had the owner declined (kept for the record):
   resolved once by the canonicalisation of step 1 — this is how macOS's
   `/var -> /private/var` temp directories work — and the policy of steps 2-4
   applies to the resolved chain. A link that appears after that is refused.
+  The Linux mode (`fd-capability`) resolves the configured base the same way.
 - **Elevated Windows shells** (ruling E4-R12): a directory created by an
   elevated Administrator is usually owned by `S-1-5-32-544`, not the user's
   SID, so such a shared root or base answers `unsafe-root`. Run the engine

@@ -9,8 +9,8 @@
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, symlinkSync } from "node:fs";
+import { join, relative } from "node:path";
 
 import { createEngine } from "../engine/create-engine.js";
 import { internalsOf } from "../engine/internals.js";
@@ -20,6 +20,7 @@ import {
   resolveLancedbCompaction,
 } from "../engine/store/fragment-compactor.js";
 import { createDbAdapter } from "../lib/db-adapter.js";
+import { reportTableWrites } from "../lib/lancedb-optimize.js";
 import { createStubHost } from "../lib/host-services.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
@@ -285,6 +286,61 @@ describe("fragment compactor (unit)", () => {
   });
 });
 
+describe("fragments left by an earlier process", () => {
+  it("the interval checks every agent with a table, without a write in this process", async () => {
+    const { logger } = quietLogger();
+    let intervalFn = null;
+    const optimized = [];
+    const fragments = { idle: 64, small: 63, written: 64 };
+    const compactor = createFragmentCompactor({
+      config: { checkEveryWrites: 1_000 },
+      fragmentCount: async (agentId) => fragments[agentId],
+      optimize: async (agentId) => { optimized.push(agentId); return { ok: true }; },
+      listAgents: () => ["idle", "small", "written"],
+      keepVersionsHours: 24,
+      logger,
+      clock: () => NOW,
+      timers: { setInterval: (fn) => { intervalFn = fn; return { unref() {} }; }, clearInterval() {} },
+    });
+    compactor.noteWrite("written");
+    await tick();
+    assert.deepEqual(optimized, [], "nothing runs before the interval");
+    intervalFn();
+    await compactor.check("small");
+    assert.deepEqual(optimized.sort(), ["idle", "written"], "each agent once, the threshold unchanged");
+    await compactor.close();
+  });
+});
+
+describe("reportTableWrites", () => {
+  it("reports committed add and update calls only", async () => {
+    let reported = 0;
+    let rowsUpdated = 1;
+    const table = {
+      name: "memories",
+      add: async function (rows) { assert.equal(this.name, "memories"); return { version: rows.length }; },
+      update: async () => ({ rowsUpdated }),
+      delete: async () => ({ version: 3 }),
+      optimize: async () => ({}),
+      createIndex: async () => {},
+    };
+    reportTableWrites(table, () => { reported++; });
+    assert.deepEqual(await table.add([1, 2]), { version: 2 });
+    await table.update({});
+    assert.equal(reported, 2);
+    rowsUpdated = 0;
+    await table.update({});
+    await table.delete("x");
+    await table.optimize();
+    await table.createIndex("id");
+    assert.equal(reported, 2, "no fragment, no report");
+    const failing = { add: async () => { throw new Error("disk full"); } };
+    reportTableWrites(failing, () => { reported++; });
+    await assert.rejects(failing.add([]), /disk full/);
+    assert.equal(reported, 2);
+  });
+});
+
 describe("db-adapter support for the compactor", () => {
   const silent = () => {
     const log = { warn: [], debug: [] };
@@ -336,6 +392,19 @@ describe("db-adapter support for the compactor", () => {
     await tick();
     const free = await second.optimizeTable("agent-x", { timeoutMs: 20_000, ifBusy: "skip" });
     assert.equal(free.ok, true, "the lock is released afterwards");
+  });
+
+  it("the optimize lock is the same for two spellings of one directory", async () => {
+    const { root } = linkedRoot("e5-fc-lock-link-");
+    const parked = deferred();
+    const started = deferred();
+    const adapter = (basePath, optimize) => createDbAdapter({ basePath, getTable: async () => ({ optimize }), optimizeFileLock: false, logger: silent().logger });
+    const running = adapter(join(root, "disk"), async () => { started.resolve(); await parked.promise; return {}; }).optimizeTable("agent-x", { timeoutMs: 20_000 });
+    await started.promise;
+    const busy = await adapter(join(root, "mem"), async () => ({})).optimizeTable("agent-x", { timeoutMs: 20_000, ifBusy: "skip" });
+    parked.resolve();
+    assert.equal((await running).ok, true);
+    assert.deepEqual(busy, { ok: false, reason: "busy", busy: true });
   });
 
   it("a timed-out optimize holds the lock until LanceDB's optimize settles: two optimizes never overlap", async (t) => {
@@ -559,8 +628,17 @@ function setupEngine(prefix, lancedbCompaction) {
     },
     logger: { info() {}, warn: (m) => warned.push(String(m)), error: (m) => warned.push(String(m)), debug() {} },
   });
-  const engine = createEngine(host, engineConfig(baseDbPath, lancedbCompaction), { internals: { embeddings: hashEmbedder() } });
-  return { engine, warned };
+  const reopen = () => createEngine(host, engineConfig(baseDbPath, lancedbCompaction), { internals: { embeddings: hashEmbedder() } });
+  return { engine: reopen(), warned, reopen };
+}
+
+/** A temp root whose `mem` is a link to its `disk` directory. */
+function linkedRoot(prefix) {
+  const root = makeTempDir(prefix);
+  mkdirSync(join(root, "disk"));
+  mkdirSync(join(root, "ws"));
+  symlinkSync(join(root, "disk"), join(root, "mem"), "junction");
+  return { root, host: createStubHost({ stateDir: join(root, "state"), workspaceDir: async () => join(root, "ws") }) };
 }
 
 const principal = { agentId: AGENT, channel: "telegram", accountId: "default", chat: { id: "c1", kind: "direct" }, trust: "proved" };
@@ -618,6 +696,85 @@ describe("fragment compactor (engine)", () => {
       }
     } finally {
       await engine.close();
+    }
+  });
+
+  it("counts updates as well as captures, and neither deletes nor its own optimize", async () => {
+    const { engine } = setupEngine("e5-compact-u-", { fragmentThreshold: 8, checkEveryWrites: 1_000 });
+    const internals = internalsOf(engine);
+    const noted = [];
+    const realNoteWrite = internals.fragmentCompactor.noteWrite;
+    internals.fragmentCompactor.noteWrite = (agentId) => { noted.push(agentId); realNoteWrite(agentId); };
+    try {
+      await capture(engine, 0);
+      await capture(engine, 1);
+      noted.length = 0;
+      const [first, second] = (await engine.memory.list({ since: 0, limit: 10 }, principal, userAgent)).items;
+      await internals.pool.withDb(AGENT, async (db) => {
+        await db.update(first.id, { retrievalCount: 3 });
+        await db.table.update({ where: `id = '${first.id}'`, values: { retrievalCount: 4 } });
+      });
+      const adapter = internals.memoryDbAdapter;
+      const table = await adapter._resolveTable(AGENT);
+      await table.update({ where: `id = '${second.id}'`, values: { retrievalCount: 2 } });
+      assert.deepEqual(noted, [AGENT, AGENT, AGENT], "the engine handle, a direct table call and the adapter handle");
+      await internals.pool.withDb(AGENT, (db) => db.table.delete(`id = '${second.id}'`));
+      const outcome = await internals.fragmentCompactor.compactNow(AGENT);
+      assert.equal(outcome.action, "compacted", JSON.stringify(outcome));
+      assert.equal(noted.length, 3);
+    } finally {
+      await engine.close();
+    }
+  });
+
+  for (const [name, baseOf, extra] of [
+    ["behind a link", (root) => join(root, "mem", "store")],
+    ["given as a relative path", (root) => relative(process.cwd(), join(root, "disk", "store"))],
+    ["with a named namespace behind a link", (root) => join(root, "mem", "store", "active"),
+      { namespaces: { activeWriteNamespace: "active", activeRecallNamespaces: ["active"] } }],
+  ]) {
+    it(`counts the writes to a store ${name}`, async () => {
+      const { root, host } = linkedRoot("e5-compact-l-");
+      const engine = createEngine(host, { ...engineConfig(baseOf(root), { checkEveryWrites: 1_000 }), ...extra }, { internals: { embeddings: hashEmbedder() } });
+      const internals = internalsOf(engine);
+      const noted = [];
+      internals.fragmentCompactor.noteWrite = (agentId) => { noted.push(agentId); };
+      try {
+        await capture(engine, 0);
+        assert.deepEqual(noted, [AGENT]);
+        const table = await internals.memoryDbAdapter._resolveTable(AGENT);
+        await table.update({ where: "id != ''", values: { retrievalCount: 2 } });
+        assert.deepEqual(noted, [AGENT, AGENT], "the adapter handle counts as well");
+      } finally {
+        await engine.close();
+      }
+    });
+  }
+
+  it("a restarted engine finds the fragments of the previous one", async () => {
+    const { engine, warned, reopen } = setupEngine("e5-compact-r-", { fragmentThreshold: 8, checkEveryWrites: 1_000 });
+    for (let i = 0; i < 9; i++) await capture(engine, i);
+    await engine.close();
+    const ticks = [];
+    const realSetInterval = globalThis.setInterval;
+    globalThis.setInterval = (fn, ms, ...rest) => { if (ms === 600_000) ticks.push(fn); return realSetInterval(fn, ms, ...rest); };
+    let second;
+    try { second = reopen(); } finally { globalThis.setInterval = realSetInterval; }
+    try {
+      const internals = internalsOf(second);
+      const before = await internals.memoryDbAdapter.fragmentCount(AGENT);
+      assert.ok(before >= 8, `fragments before: ${before}`);
+      for (const run of ticks) run();
+      // No check() of its own: it would compact and hide a timer that does nothing.
+      let after = before;
+      for (const until = Date.now() + 20_000; after >= 8 && Date.now() < until;) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        after = await internals.memoryDbAdapter.fragmentCount(AGENT);
+      }
+      assert.ok(after < 8, `fragments after: ${after}`);
+      assert.deepEqual(warned.filter((line) => /compaction/.test(line)), []);
+    } finally {
+      await second.close();
     }
   });
 

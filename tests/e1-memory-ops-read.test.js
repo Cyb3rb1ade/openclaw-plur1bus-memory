@@ -446,3 +446,101 @@ describe("Engine.memory.state (E1 Task 7)", () => {
     await engine.close({ budgetMs: 5_000 });
   });
 });
+
+it("N47-2-4 list fills its page from visible rows even behind a newer tied batch", async t => {
+  const host = createStubHost({ stateDir: makeTempDir("e1-read-state-") });
+  const engine = createEngine(host, { ...config(makeTempDir("e1-read-db-")), autoCapture: true }, { internals: { embeddings: flatEmbedder() } });
+  t.after(() => engine.close({ budgetMs: 5000 }));
+  const agentId = "agent-list";
+  const principal = principalFor(agentId);
+  await seed(engine, agentId, "Please remember that I prefer apple pie every Sunday morning.");
+  const [first] = (await engine.memory.list({ since: 0 }, principal, agent)).items;
+  const ids = [randomUUID(), randomUUID(), randomUUID()];
+  const now = Date.now();
+  await patchRow(engine, agentId, first.id, { createdAt: now - 10000 });
+  await internalsOf(engine).pool.withDb(agentId, async db => {
+    const template = await db.getById(first.id);
+    for (const [i, id] of ids.entries()) await db.store({ ...template, id, vector: Array.from(template.vector),
+      text: "Test row " + i, createdAt: now - (i ? 100 : 5000) });
+  });
+  for (const id of ids.slice(1)) await patchRow(engine, agentId, id, { scope: "user", ownerUserId: "user:v1:" + "a".repeat(64) });
+  const page = await engine.memory.list({ since: 0, limit: 1 }, principal, agent);
+  assert.deepEqual(page.items.map(row => row.id), [ids[0]]);
+  assert.equal(page.truncated, true);
+});
+
+it("N49-2-8 N47-2-5 count, time and topic agree with show on a legacy empty status", async t => {
+  const host = createStubHost({ stateDir: makeTempDir("e1-read-state-") });
+  const engine = createEngine(host, { ...config(makeTempDir("e1-read-db-")), autoCapture: true }, { internals: { embeddings: flatEmbedder() } });
+  t.after(() => engine.close({ budgetMs: 5000 }));
+  const agentId = "agent-status";
+  const principal = principalFor(agentId);
+  await seed(engine, agentId, "I always prefer green tea to coffee in the morning.");
+  const [first] = (await engine.memory.list({ since: 0 }, principal, agent)).items;
+  await internalsOf(engine).pool.withDb(agentId, async db => db.table.update({ where: `id = '${first.id}'`, values: { status: "" } }));
+  assert.equal((await engine.memory.show(first.id, principal, agent)).id, first.id);
+  assert.equal((await engine.memory.state(principal, agent)).cards.agentPrivate, 1);
+  for (const query of [{ since: 0 }, { topic: "green tea" }]) {
+    assert.deepEqual((await engine.memory.list(query, principal, agent)).items.map(row => row.id), [first.id]);
+  }
+});
+
+it("N47-2-8 named date windows have local inclusive endpoints across clock changes", async () => {
+  const { computeCutoff } = await import("../lib/db-adapter.js");
+  const tz = process.env.TZ;
+  try {
+    process.env.TZ = "Europe/Berlin";
+    for (const [month, day] of [[2, 29], [9, 25]]) {
+      const now = new Date(2026, month, day + 1, 12).getTime();
+      assert.deepEqual(computeCutoff("yesterday", now), {
+        from: new Date(2026, month, day).getTime(), to: new Date(2026, month, day + 1).getTime() - 1,
+      });
+    }
+    const now = new Date(2026, 6, 1).getTime();
+    assert.equal(computeCutoff("month:mai", now).to, new Date(2026, 5, 1).getTime() - 1);
+    assert.equal(computeCutoff({ from: 0, to: now }, now).to, now);
+  } finally {
+    if (tz === undefined) delete process.env.TZ;
+    else process.env.TZ = tz;
+  }
+});
+
+it("N48-2-4 a topic search grows past hidden and invalidated hits", async t => {
+  const host = createStubHost({ stateDir: makeTempDir("e1-topic-state-") });
+  const engine = createEngine(host, { ...config(makeTempDir("e1-topic-db-")), autoCapture: true }, { internals: { embeddings: flatEmbedder() } });
+  t.after(() => engine.close({ budgetMs: 5000 }));
+  const agentId = "agent-list";
+  const principal = principalFor(agentId);
+  await seed(engine, agentId, "Please remember that I prefer apple pie every Sunday morning.");
+  const [first] = (await engine.memory.list({ since: 0 }, principal, agent)).items;
+  const ids = Array.from({ length: 4 }, () => randomUUID());
+  await internalsOf(engine).pool.withDb(agentId, async db => {
+    const template = await db.getById(first.id);
+    for (const [i, id] of ids.entries()) {
+      const vector = Array.from(template.vector);
+      vector[1] = (i + 1) / 10;
+      await db.store({ ...template, id, vector, text: "Tea row " + i, createdAt: Date.now() - i * 10000 });
+    }
+  });
+  await patchRow(engine, agentId, first.id, { epistemicStatus: "invalidated" });
+  for (const id of ids.slice(0, 2)) await patchRow(engine, agentId, id, { scope: "user", ownerUserId: "user:v1:" + "a".repeat(64) });
+  const page = await engine.memory.list({ topic: "Tea", limit: 1 }, principal, agent);
+  assert.deepEqual(page.items.map(row => row.id), [ids[2]]);
+  assert.equal(page.truncated, true);
+});
+
+it("N52-2-9 state, list and show exclude cancelled reminders", async t => {
+  const host = createStubHost({ stateDir: makeTempDir("state-reminder-") });
+  const engine = createEngine(host, { ...config(makeTempDir("state-db-")), autoCapture: true }, { internals: { embeddings: flatEmbedder() } });
+  t.after(() => engine.close({ budgetMs: 5000 }));
+  const agentId = "agent-reminder";
+  const principal = principalFor(agentId);
+  await seed(engine, agentId, "The backup generator fuel needs topping up before winter.");
+  const [{ id }] = (await engine.memory.list({ topic: "backup generator" }, principal, agent)).items;
+  await internalsOf(engine).pool.withDb(agentId, async db => db.table.update({
+    where: "id = '" + id + "'", values: { memoryKind: "reminder", reminderStatus: "cancelled" },
+  }));
+  assert.equal((await engine.memory.list({ topic: "backup generator" }, principal, agent)).items.length, 0);
+  assert.equal((await engine.memory.state(principal, agent)).cards.agentPrivate, 0);
+  await assert.rejects(() => engine.memory.show(id, principal, agent), err => err.code === "not-found");
+});

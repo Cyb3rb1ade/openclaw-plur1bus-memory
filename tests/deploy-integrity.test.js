@@ -1,6 +1,6 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert";
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync, linkSync, readdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -296,6 +296,91 @@ describe("validateDeployment", () => {
     assert.match(readFileSync(join(dir, "deploy", "lib", "b.js"), "utf8"), /old-b\.js/);
   });
 
+  it("a rollback leaves files alone that this run did not write", () => {
+    writeFileSync(join(dir, "repo", "lib", "a.js"), "export const value = 'new';\n");
+    writeFileSync(join(dir, "deploy", "lib", "a.js"), "export const value = 'old';\n");
+    for (const root of ["repo", "deploy"]) writeFileSync(join(dir, root, "lib", "b.js"), "export const same = 1;\n");
+    const report = validateDeployment({
+      deployDir: join(dir, "deploy"), repoDir: join(dir, "repo"), files: ["lib/a.js", "lib/b.js"], repair: true,
+      copyFile: () => {
+        writeFileSync(join(dir, "deploy", "lib", "b.js"), "export const edited = 'meanwhile';\n");
+        throw new Error("disk full");
+      },
+    });
+    assert.ok(report.preflight.reasons.includes("repair-transaction-rolled-back"));
+    assert.match(readFileSync(join(dir, "deploy", "lib", "a.js"), "utf8"), /old/);
+    assert.match(readFileSync(join(dir, "deploy", "lib", "b.js"), "utf8"), /meanwhile/);
+  });
+
+  it("N59-B-6: a rollback leaves the file of a failed copy as it is and replaces the others as a whole", () => {
+    for (const file of ["a.js", "b.js"]) {
+      writeFileSync(join(dir, "repo", "lib", file), `export const value = "new-${file}";\n`);
+      writeFileSync(join(dir, "deploy", "lib", file), `export const value = "old-${file}";\n`);
+    }
+    const b = join(dir, "deploy", "lib", "b.js");
+    const written = statSync(b, { bigint: true });
+    const opened = join(dir, "opened-between.js");
+    let copies = 0;
+    const report = validateDeployment({
+      deployDir: join(dir, "deploy"), repoDir: join(dir, "repo"), files: ["lib/a.js", "lib/b.js"], repair: true,
+      copyFile: (source, target) => {
+        copies += 1;
+        if (copies === 2) throw new Error("disk full");
+        writeFileSync(target, readFileSync(source));
+        linkSync(target, opened);
+      },
+    });
+    assert.deepEqual(report.preflight.reasons, ["repair-transaction-rolled-back"]);
+    assert.match(readFileSync(join(dir, "deploy", "lib", "a.js"), "utf8"), /old-a\.js/);
+    assert.match(readFileSync(opened, "utf8"), /new-a\.js/, "replaced, not truncated and rewritten");
+    const after = statSync(b, { bigint: true });
+    assert.deepEqual([after.ino, after.mtimeNs], [written.ino, written.mtimeNs], "the old file was still whole");
+  });
+
+  it("N59-B-6: a file that cannot be put back is named and does not stop the rollback of the others", () => {
+    for (const file of ["a.js", "b.js", "c.js"]) {
+      writeFileSync(join(dir, "repo", "lib", file), `export const value = "new-${file}";\n`);
+      writeFileSync(join(dir, "deploy", "lib", file), `export const value = "old-${file}";\n`);
+    }
+    const a = join(dir, "deploy", "lib", "a.js");
+    let copies = 0;
+    const report = validateDeployment({
+      deployDir: join(dir, "deploy"), repoDir: join(dir, "repo"), files: ["lib/a.js", "lib/b.js", "lib/c.js"], repair: true,
+      copyFile: (source, target) => {
+        copies += 1;
+        if (copies === 3) {
+          rmSync(a);
+          mkdirSync(a);
+          throw new Error("disk full");
+        }
+        writeFileSync(target, readFileSync(source));
+      },
+    });
+    assert.equal(report.ok, false);
+    assert.deepEqual(report.preflight.reasons, ["repair-rollback-incomplete"]);
+    assert.deepEqual(report.results.map(({ reasons }) => reasons), [["repair-rollback-failed"], ["repair-transaction-rolled-back"], ["repair-copy-failed"]]);
+    assert.match(readFileSync(join(dir, "deploy", "lib", "b.js"), "utf8"), /old-b\.js/);
+  });
+
+  it("never writes into a source that is checked against itself", () => {
+    const repo = join(dir, "repo");
+    writeFileSync(join(repo, "lib", "a.js"), "export const value = 1;\n");
+    linkSync(join(repo, "lib", "a.js"), join(dir, "same-file.js"));
+    let reads = 0;
+    const report = validateDeployment({
+      deployDir: repo, repoDir: repo, files: ["lib/a.js"], repair: true,
+      readSourceFile: (path) => {
+        reads += 1;
+        const content = readFileSync(path);
+        writeFileSync(path, "export const value = 'edited after the snapshot';\n");
+        return content;
+      },
+    });
+    assert.equal(reads, 1);
+    assert.equal(report.ok, true);
+    assert.match(readFileSync(join(repo, "lib", "a.js"), "utf8"), /edited after the snapshot/);
+  });
+
   it("rolls back when the source tree changes between successful copies", () => {
     for (const file of ["a.js", "b.js"]) {
       writeFileSync(join(dir, "repo", "lib", file), `export const value = "new-${file}";\n`);
@@ -317,6 +402,19 @@ describe("validateDeployment", () => {
     assert.ok(report.preflight.reasons.includes("repair-transaction-rolled-back"));
     assert.match(readFileSync(join(dir, "deploy", "lib", "a.js"), "utf8"), /old-a\.js/);
     assert.match(readFileSync(join(dir, "deploy", "lib", "b.js"), "utf8"), /old-b\.js/);
+  });
+
+  it("replaces a deployed file instead of writing into the one that may be open", () => {
+    writeFileSync(join(dir, "repo", "lib", "a.js"), "export const value = 'new';\n");
+    writeFileSync(join(dir, "deploy", "lib", "a.js"), "export const value = 'old';\n");
+    linkSync(join(dir, "deploy", "lib", "a.js"), join(dir, "opened-before.js"));
+    const report = validateDeployment({
+      deployDir: join(dir, "deploy"), repoDir: join(dir, "repo"), files: ["lib/a.js"], repair: true,
+    });
+    assert.strictEqual(report.ok, true);
+    assert.match(readFileSync(join(dir, "deploy", "lib", "a.js"), "utf8"), /new/);
+    assert.match(readFileSync(join(dir, "opened-before.js"), "utf8"), /old/);
+    assert.deepStrictEqual(readdirSync(join(dir, "deploy", "lib")), ["a.js"]);
   });
 
   it("dry-run reports violations but writes nothing", () => {

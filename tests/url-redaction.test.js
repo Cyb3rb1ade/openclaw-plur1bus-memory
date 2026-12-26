@@ -113,7 +113,7 @@ describe("reminder webhook dispatch does not leak the webhook URL", { timeout: 3
         init: async () => {},
         table: {
           query() { return this; }, where() { return this; }, limit() { return this; },
-          toArray: async () => rows, update: async () => {},
+          toArray: async () => rows, update: async () => ({ rowsUpdated: 1 }),
         },
       };
       const result = await runReminderDispatch(db, "a", {

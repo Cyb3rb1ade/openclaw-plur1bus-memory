@@ -1,6 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert";
-import { planReminderExtraction, buildReminderText } from "../lib/reminder-extraction.js";
+import { planReminderExtraction, reminderTextWithTopic } from "../lib/reminder-extraction.js";
+
+const textOf = (text, evidence) => reminderTextWithTopic(text, evidence).text;
 
 describe("reminder-extraction gates", () => {
   const now = 1_700_000_000_000;
@@ -96,33 +98,44 @@ describe("reminder-extraction loop guards (7.12.24)", () => {
   });
 });
 
-describe("buildReminderText", () => {
+describe("reminderTextWithTopic", () => {
   it("keeps the sentence that carries the time phrase", () => {
-    const t = buildReminderText("Erinnere mich in 10 Minuten an den Kuchen im Ofen", "in 10 minuten");
+    const t = textOf("Erinnere mich in 10 Minuten an den Kuchen im Ofen", "in 10 minuten");
     assert.match(t, /Kuchen im Ofen/);
     assert.match(t, /in 10 Minuten/);
   });
 
   it("picks only the relevant sentence out of a longer message", () => {
-    const full = "Guten Morgen! Ich gehe gleich einkaufen. Sag mir in 20 Minuten Bescheid wegen der Wäsche. Bis später.";
-    const t = buildReminderText(full, "in 20 minuten");
+    const full = "Guten Morgen! ".repeat(20) + "Ich gehe gleich einkaufen. Sag mir in 20 Minuten Bescheid wegen der Wäsche. Bis später.";
+    const t = textOf(full, "in 20 minuten");
     assert.match(t, /Wäsche/);
     assert.ok(!/Guten Morgen/.test(t), "andere Sätze bleiben draussen");
-    assert.ok(!/einkaufen/.test(t), "andere Sätze bleiben draussen");
+    assert.ok(!/Bis später/.test(t), "andere Sätze bleiben draussen");
   });
 
   it("collapses whitespace and caps the length", () => {
     const long = "Bitte erinnere mich in 5 Minuten an " + "sehr wichtige Sache ".repeat(40);
-    const t = buildReminderText(long, "in 5 minuten");
+    const t = textOf(long, "in 5 minuten");
     assert.ok(t.length <= 200, `zu lang: ${t.length}`);
     assert.match(t, /erinnere mich in 5 Minuten/);
   });
 
-  it("falls back to the evidence when the phrase is not found", () => {
-    assert.strictEqual(buildReminderText("kein Treffer hier", "in 10 minuten"), "in 10 minuten");
-    assert.strictEqual(buildReminderText("", "in 10 minuten"), "in 10 minuten");
-    assert.strictEqual(buildReminderText(null, "in 10 minuten"), "in 10 minuten");
+  it("tolerates a message without the phrase and an empty one", () => {
+    assert.strictEqual(textOf("kein Treffer hier", "in 10 minuten"), "kein Treffer hier");
+    assert.strictEqual(textOf("", "in 10 minuten"), "");
+    assert.strictEqual(textOf(null, "in 10 minuten"), "");
   });
+
+  // N55-E-1: a rewritten phrase ("in 1 stunde") was not found in the message, so the topic was lost.
+  for (const phrase of ["in einer Stunde", "in 10min", "in  zwei\n Stunden", "in halben Stunde", "in 2  hours", "in half  an hour"]) {
+    it(`N55-E-1 keeps the topic for ${JSON.stringify(phrase)}`, () => {
+      const r = planReminderExtraction({ role: "user", text: `Erinnere mich ${phrase} an den Kuchen` }, { now: 1_700_000_000_000 });
+      assert.strictEqual(r.skip, false);
+      assert.strictEqual(r.reminderText, `Erinnere mich ${phrase.replace(/\s+/g, " ")} an den Kuchen`);
+      const bare = planReminderExtraction({ role: "user", text: phrase }, { now: 1_700_000_000_000 });
+      assert.strictEqual(bare.reason, "no_topic");
+    });
+  }
 
   it("is wired into planReminderExtraction", () => {
     const r = planReminderExtraction(

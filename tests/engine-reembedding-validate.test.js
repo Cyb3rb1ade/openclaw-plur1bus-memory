@@ -110,7 +110,7 @@ describe("admin.reembedding.validate (contract 1.18.0)", () => {
       internals: { embeddings: flatEmbedder(), reembeddingCoordinator: coordinator },
     });
     try {
-      assert.equal(engine.contract, "1.18.0");
+      assert.equal(engine.contract, "1.19.0");
       assert.equal(typeof engine.admin.reembedding.validate, "function");
       assert.deepEqual(await engine.admin.reembedding.validate({ id: "m1" }), { id: "m1", state: "ready_to_switch" });
       assert.deepEqual(calls, [[{ id: "m1" }]]);

@@ -14,7 +14,8 @@ This document supplements `README.md` with build steps, conventions, and agent-f
 - GitHub Packages is published by the `github-packages` job of `plugin-release.yml` on the tag push (automatic token, the GitHub Release's tarball, integrity read back). The manual `npm publish` to npm.pkg.github.com is only the fallback in `docs/release-checklist.md`. If the job fails, use "Re-run failed jobs", never "Re-run all jobs". Prereleases and versions below the highest x.y.z never become `latest`: the job fails, and they are published by hand under their own dist-tag.
 - New runtime files must be listed in `DEPLOY_FILES`
   (`scripts/lib/deploy-integrity.mjs`); the deploy verifier copies and checks
-  exactly that list.
+  exactly that list. `protect-plur1bus-deploy.sh` uses the `DEPLOY_FILES` of
+  its source and keeps no list of its own.
 
 ## Architecture Overview
 
@@ -32,7 +33,7 @@ PLUR1BUS is an OpenClaw v6 plugin that provides per-agent long-term memory using
 
 - **In-memory layer** — LRU+TTL, bounded by `embeddingCacheMaxEntries`.
 - **Persistent SQLite layer** — optional, uses Node.js built-in `node:sqlite` (no external dependency). Enabled with `embeddingCachePersist: true`. WAL mode, `busy_timeout`, atomic UPSERT, `auto_vacuum=INCREMENTAL`.
-- **Cache key** — `provider + model + dimensions + scopeId + cacheVersion + sha256(normalizedText)`. `scopeId` is the agent id when `embeddingCacheScope: "agent"` (default) or `"shared"` when scope is shared.
+- **Cache key** — `provider + model + dimensions + scopeId + cacheVersion + identityHash + sha256(text)`. `scopeId` is the agent id when `embeddingCacheScope: "agent"` (default) or `"shared"` when scope is shared.
 - **Request coalescing** — identical cache keys share one in-flight compute promise; errors are not cached.
 - **Size limits** — `embeddingCacheMaxBytes` with soft target at 90% and hard stop on persist writes when the limit is reached.
 - **Metrics** — counters for hits, misses, persist hits/writes/skips, coalesced requests; enabled with `embeddingCacheMetrics: true`.
@@ -47,7 +48,7 @@ PLUR1BUS is an OpenClaw v6 plugin that provides per-agent long-term memory using
 - **In-memory layer** — LRU with absolute TTL (`llmResultCacheTtlMs`, clamped to 60 s–7 d, default 24 h), bounded by `llmResultCacheMaxEntries` (clamped to 0–10,000, default 256; clamping logs a warning).
 - **Persistent SQLite layer** — optional (`llmResultCachePersist: true`), uses Node.js built-in `node:sqlite` (requires Node ≥ 22.22; older Node falls back to memory-only). WAL mode, `busy_timeout`, atomic UPSERT, `auto_vacuum=INCREMENTAL`. Stores hashed keys, response text, and usage metadata — never prompts, credentials, or headers. Files at `llm-result-cache-v1/{agentId}.db` (dir `0o700`, file `0o600`); note that response text is stored as plaintext (opt-in).
 - **Size limits** — `llmResultCacheMaxBytes` (clamped to 0–1 GiB, default 64 MiB) with soft target at 90% and hard skip on persist writes when the limit is reached.
-- **Request coalescing** — identical cache keys share one in-flight compute promise; errors and invalid results (empty text, malformed JSON-mode output) are never cached.
+- **Request coalescing** — identical cache keys and timeouts share one in-flight compute promise; errors and invalid results (empty text, malformed JSON-mode output) are never cached.
 - **Lifecycle** — expired rows are swept on open and close; `close()` drains in-flight writes before closing handles and is registered via `registerGatewayShutdown`. Cache defects must never block capture, recall, or the message flow — all failure paths degrade to live calls.
 - **Metrics** — per-scope counters for hits, misses, persist hits/writes/skips, coalesced requests, and avoided tokens; enabled with `llmResultCacheMetrics: true` (default), surfaced via `/state`.
 
@@ -76,7 +77,7 @@ Everything is opt-in: without a call to `plur1bus-reembedding` or a dashboard ac
 
 Details: `docs/media-space.md`, `docs/local-inference.md`, `docs/security-local-inference.md`. Everything is opt-in: without a `mediaSpace` block and without the new `localInference` keys (`uses.mediaEmbedding`, `uses.imageDescription`, `local.slots.media|vision`, `local.litert`) nothing in `lib/media/*`, `engine/store/media-db.js`, `engine/capture/media-intake.js`, `engine/jobs/media-*`, `lib/providers/embedding-media-inference.js` is imported, and no timer, fetch, spawn or file appears. Imports happen only as `await import()` behind `cfg.mediaSpace.enabled === true` (source test over `readRuntimeSources()`).
 
-- **Recall is not part of this stage.** `mediaSpace.recall.*` is normalised and stored but read by nothing. Never touch `engine/recall/assemble-prompt-context.js`, `lib/recall-pipeline.js`, `engine/recall/namespace-recall.js`, `lib/recall-params.js` or `engine/recall/warm-recall-path.js` for media in a non-recall package; the guard tests grep them for `mediaSpace`, `lib/media/` and `recall-media-`.
+- **Recall is not part of this stage.** `mediaSpace.recall.*` is normalised and stored but read by nothing. Never touch `engine/recall/assemble-prompt-context.js`, `lib/recall-pipeline.js`, `engine/recall/namespace-recall.js`, `engine/recall/recall-params.js` or `engine/recall/warm-recall-path.js` for media in a non-recall package; the guard tests grep them for `mediaSpace`, `lib/media/` and `recall-media-`.
 - **Store:** `{baseDbPath}/_media/<agentId>/` (768 d, own embedding identity, blobs below `blobs/`), queue `{baseDbPath}/.media-queue/<agentId>/`. Names starting with `_` or `.` skip the text inventory; never put media rows into the text store. `MemoryDB` takes `extraFields` (default none) and `AgentDbPool` passes it through; the text schema gets no new column. The media pool carries the maintenance-gate `writeGate`. Reads use a read-only pool that never creates a directory or table.
 - **Config:** one global block, stores per agent. Measured thresholds (`recall.relativeGate`, `minScore`, `maxSlots`, `armTimeoutMs`, `warmWindowMs`) stay `null` until the measurement run; operating limits (`maxFileBytes`, `maxAudioSeconds`, `maxImagePixels`, `maxBlobBytes`, `maxStoreBytes`, `describe.maxPerHour`) are set by the admin and required for `capture.mode: on` / `describe.enabled`. `capture.mode: on` also needs `--shadow-evaluated` on first activation and stamps `sinceMs`.
 - **Capture:** `agent_end` only enqueues jobs (no hashing, decoding or embedding in the hook). Chat kind comes from `chatContextFromSessionKey`, never from `requesterOrigin` or `senderIsOwner`; `channel` and unknown are refused, `group` needs the admin switch, a direct chat needs a proved principal (fail closed, not retried). Type comes from magic bytes, never from `kind` or `contentType`. Never resolve `media://` ids through the host's cross-account lookup.
@@ -120,8 +121,9 @@ These features sit **after** normal recall and only append results. They must ne
 - Adds community/bridge/faded memories after normal recall; dedupes against base recall IDs.
 - Default `enabled: true`; caps `maxLensMemories: 3`, `maxBridgeMemories: 2`, `maxFadedMemories: 1`, `maxCommunities: 2`.
 - Hydrated raw rows must pass the canonical request ACL before Lens projection or selection quotas; index membership grants no access.
-- Hard timeout 50 ms; fallback returns base recall unchanged.
+- One batched read, hard timeout 50 ms; rows checked by then are kept, an error returns base recall unchanged.
 - No writes, no live graph recompute, no second recall path.
+- The nightly build and REM dreams read neighbours with `nearestNeighbours` (`lib/nearest-neighbours.js`), many rows per table scan. Do not go back to one vector search per memory: without a vector index each one scans the whole table.
 
 ### Conversation Reactivation Recall (CRR)
 
@@ -136,7 +138,7 @@ These features sit **after** normal recall and only append results. They must ne
 
 - `scripts/neo-origin-backfill.mjs` adds `origin.sessionKey` and the rules sensitivity to pre-7.20.10 candidates as appended revisions (`store.appendCandidateRevisions`: no content dedupe, journal and index in one lock, byte sizes checked inside it). Sources: run id → host DBs (read-only), and the turn-id hash. A disagreement counts as ambiguous and is never written. Chat keys only. Index-only entries are written only with `--include-index-only`; their index line has no `sessionKeySource`, and `archive/origin-backfill.*.jsonl` is the audit trail.
 - `--id-map <tsv>` (id, sessionKey, optional method) is an extra resolution source for ids the other sources cannot reach (main's index-only entries from Jul–Sep 2026). Rows apply only to ids of the processed workspace whose agent matches the key's agent; non-chat keys are never written; a different key from another source makes the id ambiguous. Index-only rows still need `--include-index-only` (otherwise `--apply` refuses and writes nothing). The audit report records the map's method per id. The verified map for main (1,209 ids: 1,056 direct, 153 group) is `/root/.openclaw/backup/neo-index-only-origin-map-main-20261126.tsv`; apply it in the next deploy window (gateway stopped, snapshot).
-- Never rebuild the candidate index from the journal (`rebuildCandidateIndex`) to undo anything: many index entries no longer have journal lines (main ~2.8k, bernhardine ~6k), and the next vector compaction would delete their vectors.
+- `rebuildCandidateIndex` keeps index entries without a journal line (main ~2.8k, bernhardine ~6k); the newest revision per id wins. It is still no undo: a wrong index entry survives it. Never delete `candidate-index.jsonl` before a rebuild: the entries without a journal line would be lost, and the next vector compaction deletes their vectors.
 - The candidate index projects `sensitivity` and `sensitivitySource` (since 7.21.5); global hits carry them into the context weighting.
 
 ### Lexical recall arm (`recall.lexicalArm`, default off)
@@ -177,9 +179,10 @@ These features sit **after** normal recall and only append results. They must ne
 
 ### Main-thread work in agent_end (7.21.4)
 
-- **Embedding drain:** in-process checkpoint per queue file (`journalIdentity`: dev, inode, size, first bytes). Unchanged → no work; grown → only the appended range (`readJsonlRange`) plus the open entries. Anything that rewrites `embedding-queue.jsonl` must change inode or size/head (atomic rename does). Target journals are read lazily. Embedder failures (`deferred`) are retried at most every 10 min without new lines.
+- **Embedding drain:** in-process checkpoint per queue file (`journalIdentity`: dev, inode, size, first bytes). Unchanged → no work; grown → only the appended range (`readJsonlRange`) plus the open entries. Anything that rewrites `embedding-queue.jsonl` must change inode or size/head (atomic rename does). Target journals are read lazily. Embedder failures (`deferred`) are retried per entry after 10 min, doubling up to 2 h (`attempts` in the queue line); new lines do not trigger them, a new process tries each open entry once. The checkpoint has no size limit and survives a drain that ran out of time.
+- **Turn history:** `trackTurnHistory` returns the history in the form reported first. Whatever counts or stores turns must use it, not `event.messages`. `readTurns` returns the newest revision per id, `readCandidates` still returns all revisions.
 - **Graph dedupe:** `lib/graph-edge-index.js` mirrors `readBoundGraph`'s adjacency existence over the last 10,000 lines and reads only appended lines; keep `graphEdgeDedupeKeys` in step with `isBoundGraphEdge`/`readGraph`.
-- The `agent_end` hook counter uses `recordHookAsync`; the post-processing watermark stays synchronous (the next capture reads it).
+- The `agent_end` hook counter uses `recordHookAsync`; the post-processing watermark is awaited (`commitPostTurn`), and `chainPostTurn` lets the next run of the session wait for it. Automatic Neo writes use `writeNeoPatiently`: the plain call blocks the event loop while another writer holds the lock.
 
 ### Recall budget, fallback and warm start (7.21.1)
 
@@ -393,6 +396,13 @@ to a logged/persisted `mark_redundant` proposal instead of a merge; that action
 is not low-risk auto-apply, so it neither merges nor archives those historical
 rows automatically.
 
+**Merge policy.** Without a person, only the same text may disappear
+(`isSameText`, line endings aside). `merging.policy: "semantic"` restores the
+language heuristics and, with `autoApply`, store-time synthesis. Every
+automatic path asks `lib/memory-merge-safety.js` (`resolveMergePolicy`,
+`isAutomaticDuplicate`). Do not add heuristics to decide an automatic drop.
+They may only filter proposals.
+
 Durable store-time merges persist candidate lineage in the existing
 `mergedFrom` JSON array as `[candidateId, "valid-time:<from>:<until>"]`.
 Replacement verification requires both markers and an actual array; malformed
@@ -418,13 +428,19 @@ dedicated chat-command surface (e.g. `/correct`).
 
 ## Testing
 
-Run tests with:
+The npm test scripts preload `tests/helpers/test-home.js` before plugin imports.
+Use the same preload for targeted runs so each test process gets its own
+temporary HOME and USERPROFILE. Some stores resolve paths at import time.
 
 ```bash
-node --test tests/*.test.js
+node --import=./tests/helpers/test-home.js --test tests/model-review.test.js
 ```
 
+- Für die lokale Inferenz prüft `frozenProbeTime()` mit angehaltener Uhr, welche Fristen die Probe setzt und wieder löscht. Die Zeitüberschreitung selbst prüft `tests/local-inference-runtime.test.js` separat.
+- Der Quelltest für Host-Zugriffe trennt die Skripte für den Offline-Restore von den Laufzeitlesern. Die Erfassung nach einer Schreibsperre wird mit kontrollierten Timer-Schritten bis zur Übergabe an den Scheduler geprüft.
+- Bei wiederholter privater Konsolidierung prüft `tests/merge-review.test.js` zuerst die Sperrzeit und rückt die Testuhr anschließend für jeden weiteren Lauf um das konfigurierte Intervall vor.
 - Tests are unit-level and DB-free.
+- `tests/helpers/test-home.js` gives every test file its own home and temp folder and refuses `fetch` to anything but loopback. A test that needs a provider stubs it.
 - Every phase must add its own regression tests.
 - Installers, bootstraps and the install feed live in
   [PLUR1BUS-Host-Addons](https://github.com/Cyb3rb1ade/PLUR1BUS-Host-Addons). This repo keeps what they depend on: the
@@ -485,7 +501,7 @@ Before destructive fixes or schema migrations, create a snapshot:
 ./scripts/backup-snapshot.sh
 
 # Manual snapshot (fallback)
-cp -r ~/.openclaw/memory/lancedb-namespaced ~/.openclaw/memory/lancedb-namespaced.bak.$(date +%Y%m%d-%H%M%S)
+cp -R ~/.openclaw/memory/lancedb-namespaced ~/.openclaw/memory/lancedb-namespaced.bak.$(date +%Y%m%d-%H%M%S)
 ```
 
 Restore from a snapshot (dry-run by default):

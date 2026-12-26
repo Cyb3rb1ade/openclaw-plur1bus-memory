@@ -302,7 +302,8 @@ describe("Projection licenses, language, liveHostConfig & credentials", () => {
     const gemma = projection.embeddingDimensionProfiles.find((p) => p.id === "local-embeddinggemma-2");
     assert.equal(gemma.license, "Apache-2.0");
     assert.deepEqual(projection.chatModels.agents.map((a) => a.id), ["bernd"]);
-    assert.deepEqual(projection.credentials.reranker, { status: "configured", source: "env_default", path: "VOYAGE_API_KEY" });
+    // The reranker reads only the variable that apiKeyEnv names, so the default variable alone configures nothing.
+    assert.deepEqual(projection.credentials.reranker, { status: "missing", source: "env_unused", path: "reranker.apiKeyEnv" });
     assert.deepEqual(projection.credentials.remindersJev, { status: "configured", source: "env_default", path: "TYPESAFE_API_KEY" });
     assert.doesNotMatch(JSON.stringify(projection), /voy-secret|ts-secret/);
 
@@ -453,7 +454,7 @@ describe("Reranker full 6 providers, 18 embedding profiles & re-embedding resume
     const { api, draft } = makeMutateApi({ security: { requireModelDestructiveConfirmation: true } });
     const mutate = createSettingMutator({ api, validate: resolveEffectiveConfig });
     const entry = draft.plugins.entries["memory-lancedb-namespaced"];
-    for (const key of ["mergePush", "modelButtons"]) {
+    for (const key of ["mergePush", "modelButtons", "morningButtons"]) {
       const id = "review." + key;
       assert.equal(dashboardSetting(id).defaultValue, true);
       assert.equal(schemaNode(dashboardSetting(id).path).default, true);
@@ -487,7 +488,7 @@ describe("Reranker full 6 providers, 18 embedding profiles & re-embedding resume
       "recall.adaptiveWidth.minAnchorScore",
       "recall.supersession.includeExplicitStores",
     ];
-    assert.equal(DASHBOARD_SETTINGS.length, 213);
+    assert.equal(DASHBOARD_SETTINGS.length, 209);
     for (const id of v7240Ids) {
       const setting = dashboardSetting(id);
       assert.ok(setting, `missing v7.24.0 switch ${id}`);

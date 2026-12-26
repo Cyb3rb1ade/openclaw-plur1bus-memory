@@ -5,16 +5,17 @@
  * imports what the host registration still uses and re-exports the public names.
  */
 
-import { existsSync, readFileSync, renameSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { performance } from "node:perf_hooks";
+import { existsSync, readFileSync } from "node:fs";
 import { isGuardedDirectFeatureCronMessage } from "../../lib/feature-cron-specs.js";
-import { t } from "../../lib/i18n.js";
+import { codeBlock, t } from "../../lib/i18n.js";
+import { describeError } from "../../lib/log-redact.js";
 import { safeUuid } from "../../lib/sql-safety.js";
 import { validateConfirmation } from "../../lib/security.js";
-import { findLatestNeoRecord } from "../../lib/neo-arch.js";
-import { appendPrivateFileSync, ensurePrivateDir, writePrivateFileSync } from "../../lib/private-fs.js";
-import { readFileHeadSync } from "../runtime/env-config.js";
+import { findLatestNeoRecord, latestById } from "../../lib/neo-arch.js";
+import { appendConflictEvidence } from "../../lib/jobs/conflict-evidence.js";
+import { conflictSummaryPath, refreshConflictSummary, summarizeOpenConflicts } from "../../lib/jobs/conflict-resolver.js";
+import { buildSkillMiningPartition, isSkillMemoryInPartition } from "../../lib/jobs/skill-miner/evidence-aggregator.js";
+import { applyEpistemicStatusToLanceDb } from "../store/memory-db.js";
 import { readKnowledgePending } from "../knowledge/knowledge-pending.js";
 
 // categorizeMemory kommt jetzt aus lib/categorize.js
@@ -46,7 +47,7 @@ function buildMaintenanceNudges({ workspaceDir, schicht15Enabled, lang = "en", t
         knowledgeNudge = `\n<knowledge-update-reminder>\n${body}\n</knowledge-update-reminder>`;
       }
     } catch (e) {
-      logger?.debug?.(`maintenance-nudge: knowledge pending read failed: ${e?.message || e}`);
+      logger?.debug?.(`maintenance-nudge: knowledge pending read failed: ${describeError(e)}`);
     }
   }
 
@@ -71,7 +72,7 @@ function buildMaintenanceNudges({ workspaceDir, schicht15Enabled, lang = "en", t
       }
     }
   } catch (e) {
-    logger?.debug?.(`maintenance-nudge: conflict summary read failed: ${e?.message || e}`);
+    logger?.debug?.(`maintenance-nudge: conflict summary read failed: ${describeError(e)}`);
   }
 
   return { knowledgeNudge, conflictNudge };
@@ -81,9 +82,87 @@ function formatJsonCommandResult(value) {
   return { text: JSON.stringify(value, null, 2) };
 }
 
+/** Records with stored text for a human: fenced, or the chat client drops Markdown characters from it. */
+function formatStoredJson(value) {
+  return { text: codeBlock(JSON.stringify(value, null, 2)) };
+}
+
 function finiteSkillMetric(value) {
   const numeric = Number(value);
   return Number.isFinite(numeric) && numeric >= 0 ? numeric : 0;
+}
+
+/**
+ * Evidence reader and trust writer for a skill activation. The proposal's
+ * partition decides the store: evidence of a workspace or user proposal lives
+ * in the shared pool, everything else in the agent's own table. Older shared
+ * proposals can still point at rows of the agent's table, so that is the
+ * fallback. The status goes to the table the record was read from.
+ *
+ * @param {{pool: object, sharedMemoryPool: object, logger: object, agentId: string, memoryCtx: object, actor: string, actorTier: string, workspaceDir: string, reason: string}} options
+ * @returns {{loadEvidenceRecord: (memoryId: string, aclBindings?: object) => Promise<object|null>, isEvidenceGone: (memoryId: string) => boolean, applyEpistemicStatus: (memoryId: string, nextStatus: string, record?: object) => Promise<{ok: boolean, reason?: string}>}}
+ */
+function createSkillEvidenceAccess({ pool, sharedMemoryPool, logger, agentId, memoryCtx, actor, actorTier, workspaceDir, reason }) {
+  const sharedScopes = new Map();
+  // IDs that every store the proposal can point at answered with "no such row".
+  const gone = new Set();
+  const readShared = async (memoryId, aclBindings) => {
+    let partition;
+    try {
+      partition = buildSkillMiningPartition(aclBindings, memoryCtx);
+    } catch (error) {
+      // This request may not use the partition; only the agent's own table is left.
+      logger.debug?.(`memory-lancedb-namespaced: shared evidence not readable for ${String(memoryId)}: ${describeError(error)}`);
+      return { unknown: true };
+    }
+    const read = async (db) => (db ? { record: await db.getById(memoryId) } : { unknown: true });
+    const { record, unknown } = partition.scope === "workspace"
+      ? await sharedMemoryPool.withWorkspaceReadDb(memoryCtx, read)
+      : await sharedMemoryPool.withUserReadDb(memoryCtx, read);
+    if (record && isSkillMemoryInPartition(record, memoryCtx, partition)) return { record };
+    return { unknown: unknown === true || Boolean(record) };
+  };
+  return {
+    loadEvidenceRecord: async (memoryId, aclBindings = null) => {
+      sharedScopes.delete(memoryId);
+      gone.delete(memoryId);
+      try {
+        let unknown = false;
+        if (aclBindings?.scope === "workspace" || aclBindings?.scope === "user") {
+          const shared = await readShared(memoryId, aclBindings);
+          if (shared.record) {
+            sharedScopes.set(memoryId, aclBindings.scope);
+            return shared.record;
+          }
+          unknown = shared.unknown;
+        }
+        const own = await pool.withDb(agentId, (db) => db.getById(memoryId));
+        if (!own && !unknown) gone.add(memoryId);
+        return own;
+      } catch (error) {
+        // null is indistinguishable from "no evidence exists", so record
+        // that this was a failed read instead.
+        logger.warn(`memory-lancedb-namespaced: evidence record unreadable for ${String(memoryId)}: ${describeError(error)}`);
+        return null;
+      }
+    },
+    isEvidenceGone: (memoryId) => gone.has(memoryId),
+    applyEpistemicStatus: async (memoryId, nextStatus, record) => {
+      const apply = (db) => (db ? applyEpistemicStatusToLanceDb(db, memoryId, nextStatus, {
+        expectedStatus: record?.epistemicStatus ?? "",
+        ctx: memoryCtx,
+        actor,
+        actorTier,
+        authorized: false,
+        workspaceDir,
+        reason,
+      }) : { ok: false, reason: "shared_store_unavailable" });
+      const scope = sharedScopes.get(memoryId);
+      if (scope === "workspace") return sharedMemoryPool.withWorkspaceDb(memoryCtx, apply);
+      if (scope === "user") return sharedMemoryPool.withUserDb(memoryCtx, apply);
+      return pool.withWriteDb(agentId, apply);
+    },
+  };
 }
 
 function aggregateSkillMinerRuns(skillRuns, agent) {
@@ -93,8 +172,11 @@ function aggregateSkillMinerRuns(skillRuns, agent) {
   const aclBindings = skillRuns.length === 1 && successfulRuns.length === 1
     ? reports[0].aclBindings || null
     : null;
-  const allSkipped = reports.length > 0 && reports.every((report) => report.skipped === true);
-  const allFailed = reports.length === 0 && failedRuns.length > 0;
+  // A partition that was skipped did no work: next to a failed one the run
+  // produced nothing and must not pass as skipped.
+  const nothingRan = reports.every((report) => report.skipped === true);
+  const allSkipped = nothingRan && reports.length > 0 && failedRuns.length === 0;
+  const allFailed = nothingRan && failedRuns.length > 0;
 
   return {
     timestamp: new Date().toISOString(),
@@ -169,8 +251,9 @@ function summarizeNeoStore(store, requester = {}) {
   }
   return {
     turns: store.readTurns(10_000, requester).length,
-    candidates: store.readCandidates(10_000, requester).length,
-    behaviorCards: store.readBehaviorCards(10_000, requester).length,
+    // A status change appends a revision with the same id.
+    candidates: latestById(store.readCandidates(10_000, requester)).length,
+    behaviorCards: latestById(store.readBehaviorCards(10_000, requester)).length,
     hooks,
   };
 }
@@ -186,10 +269,6 @@ function textSuggestsGroupOrigin(text) {
   );
 }
 
-function conflictSummaryPath(workspaceDir) {
-  return join(workspaceDir, ".adaptive-learning", "conflict-review-summary.json");
-}
-
 function readConflictSummary(workspaceDir) {
   try {
     const path = conflictSummaryPath(workspaceDir);
@@ -197,108 +276,26 @@ function readConflictSummary(workspaceDir) {
     const data = JSON.parse(readFileSync(path, "utf8"));
     if (data && typeof data.count === "number") return data;
   } catch (e) {
-    console.warn("[conflict-summary] read failed:", e?.message);
+    console.warn("[conflict-summary] read failed:", describeError(e));
   }
   return null;
 }
 
-function writeConflictSummary(workspaceDir, summary) {
-  try {
-    const path = conflictSummaryPath(workspaceDir);
-    const dir = dirname(path);
-    ensurePrivateDir(dir);
-    const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
-    writePrivateFileSync(tmp, JSON.stringify(summary) + "\n");
-    renameSync(tmp, path);
-  } catch (e) {
-    console.warn("[conflict-summary] write failed:", e?.message);
-  }
-}
-
-function buildConflictSummaryFromLog(workspaceDir, options = {}) {
-  const { maxLines = 1000, budgetMs = 50 } = options;
-  const logPath = join(workspaceDir, ".adaptive-learning", "conflict-log.jsonl");
-  if (!existsSync(logPath)) return null;
-  const start = performance.now();
-  let stat;
-  try { stat = statSync(logPath); } catch (_) { return null; }
-  const head = readFileHeadSync(logPath, 1024 * 1024);
-  const lines = head.split("\n").filter((l) => l.trim());
-  let count = 0;
-  let oldestTimestamp = null;
-  let newestTimestamp = null;
-  let pendingCount = 0;
-  for (let i = 0; i < Math.min(lines.length, maxLines); i++) {
-    if (performance.now() - start > budgetMs) break;
-    try {
-      const record = JSON.parse(lines[i]);
-      count++;
-      const ts = record.timestamp ? new Date(record.timestamp).getTime() : null;
-      if (ts) {
-        if (oldestTimestamp === null) oldestTimestamp = ts;
-        newestTimestamp = ts;
-      }
-      if (record.pending || record.status === "pending") pendingCount++;
-    } catch (e) {
-      console.warn("[conflict-summary] malformed line:", { lineLength: lines[i].length, lineIndex: i });
-    }
-  }
-  return {
-    count,
-    oldestTimestamp,
-    newestTimestamp,
-    sizeBytes: stat.size,
-    pendingCount,
-    lastUpdatedAt: new Date().toISOString(),
-  };
-}
-
-function updateConflictSummary(workspaceDir, entry) {
-  let summary = readConflictSummary(workspaceDir);
-  if (!summary) {
-    // Bootstrap: appendConflictLog hat den neuen Eintrag bereits in das Log
-    // geschrieben bevor dieser Aufruf erfolgt. buildConflictSummaryFromLog
-    // zählt ihn daher schon mit — kein weiteres Inkrement nötig.
-    const fromLog = buildConflictSummaryFromLog(workspaceDir);
-    if (fromLog) {
-      fromLog.lastUpdatedAt = new Date().toISOString();
-      writeConflictSummary(workspaceDir, fromLog);
-      return;
-    }
-    // Log existiert (noch) nicht — mit Null starten, unten inkrementieren.
-    summary = {
-      count: 0,
-      oldestTimestamp: null,
-      newestTimestamp: null,
-      sizeBytes: 0,
-      pendingCount: 0,
-      lastUpdatedAt: new Date().toISOString(),
-    };
-  }
-  const line = JSON.stringify(entry);
-  summary.count = (summary.count || 0) + 1;
-  const ts = entry.timestamp ? new Date(entry.timestamp).getTime() : null;
-  if (ts) {
-    if (summary.oldestTimestamp === null || ts < summary.oldestTimestamp) summary.oldestTimestamp = ts;
-    if (summary.newestTimestamp === null || ts > summary.newestTimestamp) summary.newestTimestamp = ts;
-  }
-  summary.sizeBytes = (summary.sizeBytes || 0) + line.length + 1;
-  if (entry.pending || entry.status === "pending") {
-    summary.pendingCount = (summary.pendingCount || 0) + 1;
-  }
-  summary.lastUpdatedAt = new Date().toISOString();
-  writeConflictSummary(workspaceDir, summary);
+/** Bounded, because the prompt path falls back to it while the summary is missing. */
+function buildConflictSummaryFromLog(workspaceDir, { maxLines = 1000, budgetMs = 50 } = {}) {
+  return summarizeOpenConflicts(workspaceDir, { maxBytes: 1024 * 1024, maxLines, budgetMs });
 }
 
 function appendConflictLog(workspaceDir, entry) {
   try {
-    const dir = join(workspaceDir, ".adaptive-learning");
-    ensurePrivateDir(dir);
-    appendPrivateFileSync(join(dir, "conflict-log.jsonl"), JSON.stringify(entry) + "\n");
-    // P0-4: Summary für promptnahe Reads pflegen.
-    updateConflictSummary(workspaceDir, entry);
+    const { timestamp, newMemoryId, existingMemoryId, newAgentId, existingAgentId, score } = entry;
+    appendConflictEvidence(workspaceDir, "conflict-log.jsonl", entry, {
+      timestamp, newMemoryId, existingMemoryId, newAgentId, existingAgentId, score,
+      pending: Number(Boolean(entry.pending || entry.status === "pending")),
+    });
+    refreshConflictSummary(workspaceDir);
   } catch (e) {
-    console.warn("[conflict-log] write failed:", e?.message);
+    console.warn("[conflict-log] write failed:", describeError(e));
   }
 }
 
@@ -323,6 +320,25 @@ export function parseConfirmationCommand(args) {
   } catch {
     return { requested: true, nonce: "", error: "invalid_format" };
   }
+}
+
+const WORKSPACE_REPLIES = {
+  __proto__: null,
+  workspace_unavailable: "plur1bus.workspace_unavailable",
+  workspace_disabled: "plur1bus.workspace_disabled",
+  migration_switching: "plur1bus.migration_switching",
+};
+
+/**
+ * Chat reply for a command whose workspace cannot be used now (its directory cannot be reached, it is
+ * disabled, or a re-embedding switches generations), or null for any other error.
+ * @param {unknown} error Caught error.
+ * @param {{lang?: string, tone?: string}} locale Reply locale.
+ * @returns {{text: string}|null}
+ */
+export function workspaceUnavailableReply(error, locale) {
+  const key = WORKSPACE_REPLIES[error?.code];
+  return key ? { text: t(key, locale) } : null;
 }
 
 /**
@@ -446,4 +462,4 @@ export function completePendingConfirmation({
   return { pending };
 }
 
-export { buildMaintenanceNudges, formatJsonCommandResult, aggregateSkillMinerRuns, formatKnownValidityLabel, guardUnsafeDirectCronTurn, findNeoRecord, summarizeNeoStore, textSuggestsGroupOrigin, buildConflictSummaryFromLog, appendConflictLog };
+export { buildMaintenanceNudges, formatJsonCommandResult, formatStoredJson, aggregateSkillMinerRuns, createSkillEvidenceAccess, formatKnownValidityLabel, guardUnsafeDirectCronTurn, findNeoRecord, summarizeNeoStore, textSuggestsGroupOrigin, buildConflictSummaryFromLog, appendConflictLog };

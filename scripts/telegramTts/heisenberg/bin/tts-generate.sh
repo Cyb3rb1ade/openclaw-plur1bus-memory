@@ -34,18 +34,8 @@ esac
 RUNTIME_DIR="/root/.openclaw/tools/sherpa-onnx-tts/runtime"
 MODELS_DIR="/root/.openclaw/tools/sherpa-onnx-tts/models"
 
-# Filter thinking/reasoning blocks from text
-filter_text() {
-  printf '%s\n' "$1" | sed -E '
-    /<thinking>/,/<\/thinking>/d
-    /<extended-thinking>/,/<\/extended-thinking>/d
-    /<reasoning>/,/<\/reasoning>/d
-    /^##? (Thinking|Reasoning|Extended Thinking)/,/^$/d
-  ' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
-}
-
 source /root/.openclaw/tools/tts-limits.sh
-FILTERED_TEXT=$(filter_text "$TEXT" | limit_speech_text "$VOICE")
+FILTERED_TEXT=$(printf '%s\n' "$TEXT" | filter_speech_text | limit_speech_text "$VOICE")
 
 if [ -z "$FILTERED_TEXT" ]; then
   echo "❌ No text to convert after filtering" >&2

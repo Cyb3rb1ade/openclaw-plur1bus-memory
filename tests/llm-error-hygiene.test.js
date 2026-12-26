@@ -90,6 +90,7 @@ function makeCompactionDb() {
   return {
     table: {
       query: () => ({
+        where() { return this; },
         limit: () => ({ toArray: async () => rows }),
       }),
     },

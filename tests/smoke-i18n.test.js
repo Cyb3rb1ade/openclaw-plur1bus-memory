@@ -174,7 +174,7 @@ describe("t() fallback chain", () => {
     const text = t("skill.approve_success", {
       lang: "en",
       tone: "default",
-      vars: { title: "Test Skill", name: "test-skill" },
+      vars: { title: "Test Skill", path: "workshop-skills/test-skill/SKILL.md" },
     });
     assert.ok(text.includes("Test Skill"), `got: ${text}`);
     assert.ok(text.includes("test-skill"), `got: ${text}`);

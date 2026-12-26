@@ -223,6 +223,36 @@ test("durable global daily cap, per-run cap, and error breaker count attempts be
   assert.equal(breaker.reason, "error_rate");
 });
 
+test("N55-D-8 the lookup limits leave out single links, not the whole plan", async (t) => {
+  const baseDir = fixture(t);
+  const db = openSupersessionStore(baseDir, "main", { write: true });
+  const rows = new Map();
+  const add = createdAt => { const entry = row(createdAt, 1); rows.set(entry.id, entry); return entry; };
+  const anchors = Array.from({ length: 12 }, (_, i) => add(100 + i));
+  const newest = anchors.map((older, i) => {
+    const newer = add(1000 + i);
+    db.record("", older, newer, verdict, "test-model", 2000);
+    for (let k = 0; k < 3; k++) db.record("", older, add(1100 + 10 * i + k), { ...verdict, relation: "ERGÄNZT" }, "test-model", 2000);
+    return newer;
+  });
+  const crowded = add(50);
+  for (let i = 0; i < 17; i++) db.record("", crowded, add(500 + i), { ...verdict, relation: "WIDERSPRICHT" }, "test-model", 2000);
+  db.close();
+  const logs = [];
+  const run = (entries, visible = []) => applySupersession(entries.map(entry => ({ entry, score: 0.5 })), {
+    baseDir, agentId: "main", memoryCtx, sessionKey, namespace: "", query: "Wie ist der Stand?", existingIds: visible.map(entry => entry.id),
+    config: { ...config, mode: "on", timeoutMs: 2000 }, logger: { debug: message => logs.push(message) },
+    withReader: fn => fn(id => rows.get(id), async ids => new Map(ids.map(id => [id, rows.get(id)]))),
+  });
+  const plan = await run(anchors, newest);
+  assert.equal(plan.marked, anchors.length);
+  assert.deepEqual(plan.results.filter(hit => hit.replacement).map(hit => hit.replacement.id), newest.map(entry => entry.id));
+  const besideCrowded = await run([crowded, anchors[0]], [newest[0]]);
+  assert.equal(besideCrowded.marked, 1);
+  assert.ok(logs.some(message => /skipped=[1-9]/.test(message)));
+  assert.equal(besideCrowded.results.find(hit => hit.entry.id === anchors[0].id).replacement.id, newest[0].id);
+});
+
 test("recall shadow, on, off, stale hashes, request ACL, chain and deadline", async (t) => {
   const baseDir = fixture(t);
   const [a, b, c] = [row(100, 0.8), row(200, 0.9), row(300, 1)];

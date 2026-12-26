@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import { SCENARIOS } from "./fixtures/golden-prefix/scenarios.js";
 import { runScenario } from "./helpers/golden-prefix-driver.js";
+import { setEmotionConfig } from "../lib/emotion.js";
 
 const basic = SCENARIOS.find((s) => s.name === "recall-basic");
 
@@ -34,6 +35,23 @@ test("recall: aware skips the reranker call, accurate and alive keep it", async 
   assert.equal(await rerankCalls({ experience: { level: "aware" } }), 0);
   assert.ok(await rerankCalls({ experience: { level: "accurate" } }) >= 1);
   assert.ok(await rerankCalls({ experience: { level: "alive" } }) >= 1);
+});
+
+test("recall: aware reads the mood of a message without an LLM", async () => {
+  const llmCalls = async (config) => {
+    let calls = 0;
+    const callLlm = async () => { calls += 1; return '{"primary_emotion":"neutral","intensity":0.1,"confidence":0.9}'; };
+    await runScenario({ ...basic, config: { emotion: { t3: { enabled: true } }, ...config } }, { prepare: () => setEmotionConfig({ tier: "auto", t3: { enabled: true, callLlm } }) });
+    return calls;
+  };
+  try {
+    assert.equal(await llmCalls({ experience: { level: "aware" } }), 0);
+    assert.equal(await llmCalls({ experience: { level: "accurate" } }), 0);
+    assert.ok(await llmCalls({ experience: { level: "active" } }) >= 1);
+    assert.ok(await llmCalls({}) >= 1, "no level: as before");
+  } finally {
+    setEmotionConfig({ tier: "auto", t3: { enabled: false } });
+  }
 });
 
 test("recall: a per-agent row beats the global level", async () => {
@@ -153,7 +171,7 @@ test("capture post-turn: episode extraction makes no LLM call at aware", async (
       experienceGate: raw ? gateFor(raw) : null,
     });
     try {
-      await workers.runEpisodePostTurn({ agentId: "a", ctx: {}, sessionKey: "s", neoStore: { appendEpisodes() {}, recordHook() {} }, normalizedTurns: turns, digestHash: "h", hooks: {} });
+      await workers.runEpisodePostTurn({ agentId: "a", ctx: {}, sessionKey: "s", neoStore: { readHooks: () => ({}), appendEpisodes() {}, recordHook() {} }, normalizedTurns: turns, digestHash: "h" });
     } catch (error) { if (process.env.XP_DEBUG) console.log("ERR", error); }
     return llmCalls;
   };
@@ -273,7 +291,7 @@ test("jobs: post-turn-refine hands the level to the light dream, so persona work
       host: { logger: { info() {}, warn() {}, debug() {} } },
       pool: { withDb: async (_agent, work) => work({ table: null }) },
       embeddings: { embed: async () => [0, 1] },
-      callLlm: async (_messages, cfg) => { purposes.push(cfg?.callContext?.purpose); return { text: "[]" }; },
+      callLlm: async (_messages, cfg) => { purposes.push(cfg?.callContext?.purpose); return "[]"; },
       conversationInsightsLlmCfg: route,
       dreamNarrativeLlmCfg: route,
       dreamEchoLlmCfg: route,

@@ -8,6 +8,9 @@ import plugin, { MemoryDB } from "../index.js";
 import { createEngine } from "../engine/create-engine.js";
 import { internalsOf } from "../engine/internals.js";
 import { readKnowledgePending, trackKnowledgePending } from "../engine/knowledge/knowledge-pending.js";
+import { tryAcquireOwnedLock } from "../lib/registry-lock.js";
+import { TimeoutError } from "../lib/with-timeout.js";
+import { resolveMemoryRequestContext } from "../lib/memory-request-context.js";
 import { createStubHost } from "../lib/host-services.js";
 import { hashEmbedder } from "./helpers/hash-embedder.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
@@ -115,6 +118,70 @@ function token(result, prefix = "") {
   const match = new RegExp(`/plur1bus review-op ${prefix}([0-9a-f-]{36})`).exec(text);
   assert.ok(match, text);
   return match[1];
+}
+
+test("dashboard skill evidence promotion uses the engine audit when the workspace is absent", async t => {
+  const f = fixture(t);
+  const memoryId = await f.seed("Evidence for a skill", { epistemicStatus: "observed", workspaceKey: "" });
+  const deps = internalsOf(f.engine).skillActivationDeps(agentId, {
+    memoryCtx: resolveMemoryRequestContext({ agentId }),
+    actor: "dashboard", actorTier: "system:skill-workshop",
+  });
+  const observed = await deps.loadEvidenceRecord(memoryId);
+  const result = await deps.applyEpistemicStatus(memoryId, "corroborated", observed);
+  assert.equal(result.ok, true, result.reason);
+  assert.equal((await f.db.getById(memoryId)).epistemicStatus, "corroborated");
+  assert.deepEqual(f.audit().map(row => [row.operation, row.memoryId]), [["trust_transition", memoryId]]);
+});
+
+test("stale skill evidence cannot demote an intervening human promotion to trusted", async t => {
+  const f = fixture(t);
+  const memoryId = await f.seed("Evidence for a skill", { epistemicStatus: "observed", workspaceKey: "" });
+  const deps = internalsOf(f.engine).skillActivationDeps(agentId, {
+    memoryCtx: resolveMemoryRequestContext({ agentId }),
+    actor: "dashboard", actorTier: "system:skill-workshop",
+  });
+  const observed = await deps.loadEvidenceRecord(memoryId);
+  await f.db.update(memoryId, { epistemicStatus: "trusted" });
+  assert.deepEqual(await deps.applyEpistemicStatus(memoryId, "corroborated", observed), { ok: false, reason: "stale" });
+  assert.equal((await f.db.getById(memoryId)).epistemicStatus, "trusted");
+  assert.equal(existsSync(f.auditPath), false);
+});
+
+for (const outcome of ["applied", "failed"]) {
+  test(`review waits for a verified late deletion before recording ${outcome}`, async t => {
+    const f = fixture(t);
+    const memoryId = await f.seed("Delayed review decision");
+    const proposal = token(await f.tool("memory_forget", { memoryId }));
+    const nonce = token(await f.run(proposal), "confirm ");
+    const gate = Promise.withResolvers();
+    const original = MemoryDB.prototype.tombstone;
+    let timeout;
+    t.mock.method(MemoryDB.prototype, "tombstone", async function(id) {
+      const settlement = gate.promise.then(() => {
+        if (outcome === "failed") throw new Error("write failed");
+        return original.call(this, id);
+      });
+      timeout = new TimeoutError("MemoryDB.tombstone:" + id, 1, settlement);
+      throw timeout;
+    });
+    const path = join(f.baseDbPath, "_reviews", agentId + ".receipts.jsonl");
+    try {
+      assert.match(await f.run("confirm " + nonce), /pending/);
+      assert.match(await f.run("confirm " + nonce), /unavailable/);
+      assert.equal(existsSync(path), false);
+      assert.deepEqual(f.audit().map(row => row.result), ["proposed", "approved"]);
+    } finally {
+      gate.resolve();
+      await Promise.allSettled([timeout?.settlement]);
+    }
+    const receipt = JSON.parse(readFileSync(path, "utf8"));
+    assert.deepEqual([receipt.id, receipt.status], [proposal, outcome]);
+    assert.deepEqual(f.audit().map(row => row.result), ["proposed", "approved", outcome]);
+    assert.equal((await f.db.getById(memoryId)).status, outcome === "applied" ? "deleted" : "active");
+    const audit = JSON.parse(readFileSync(join(f.workspaceDir, ".adaptive-learning", "destructive-ops.jsonl"), "utf8"));
+    assert.equal(audit.result, outcome === "applied" ? "committed" : "failed");
+  });
 }
 
 test("a model obtains no nonce or plaintext, only human preview in the same private route enables one deletion", async t => {
@@ -254,6 +321,21 @@ test("knowledge review refuses a source changed after preview and leaves it pend
   assert.equal(readKnowledgePending(f.workspaceDir).pending.length, 1);
 });
 
+test("N58-E-1 a knowledge review survives a new table order between proposal and confirmation", async t => {
+  const f = fixture(t);
+  const ids = [];
+  for (const day of ["Monday", "Tuesday"]) ids.push(await f.seed(`The updated ${day} checklist must be published.`));
+  for (const memoryId of ids) trackKnowledgePending(f.workspaceDir, { sourceAgent: agentId, memoryId });
+  const order = async () => (await f.db.table.query().select(["id"]).toArray()).map(row => row.id);
+  const before = await order();
+  const proposal = token(await f.tool("knowledge_update", {}));
+  // The nightly maintenance rewrites the strength and with it the place of the row, not the source.
+  await f.db.table.update({ where: `id = '${before[0]}'`, values: { memoryStrength: 0.9 } });
+  assert.deepEqual(await order(), before.toReversed());
+  const nonce = token(await f.run(proposal), "confirm ");
+  assert.match(await f.run(`confirm ${nonce}`), /2 memories integrated/);
+});
+
 test("long knowledge files show the exact changed lines in the reviewer's language", async t => {
   const common = "# Knowledge\n" + "- Unchanged information about past releases.\n".repeat(48);
   const f = fixture(t, { knowledge: common + "- The new release date." });
@@ -266,6 +348,31 @@ test("long knowledge files show the exact changed lines in the reviewer's langua
   assert.match(preview, /\+\d+ "- The new release date\."/);
   assert.doesNotMatch(preview, /Unchanged information/);
   assert.match(await f.run(`reject ${proposal}`, { lang: "de" }), /abgelehnt/);
+});
+
+test("a broken foreign queue is preserved and skipped, while valid queues still count", async () => {
+  const { createModelReview } = await import("../engine/tools/model-review.js");
+  const { resolveMemoryRequestContext } = await import("../lib/memory-request-context.js");
+  const baseDbPath = makeTempDir("review-quota-");
+  const warnings = [];
+  const queue = createModelReview({ cfg: {}, baseDbPath, logger: { warn: (...args) => warnings.push(args) } });
+  const propose = agentId => queue.propose({
+    memoryCtx: resolveMemoryRequestContext({ agentId, workspaceDir: baseDbPath, userId: "42", channel: "telegram",
+      accountId: "default", chatKind: "private", chatId: "42", sessionKey: `agent:${agentId}:telegram:default:direct:42` }),
+    tool: "memory_forget", memoryId: "card", revision: "v1",
+  });
+  const dir = join(baseDbPath, "_reviews");
+  mkdirSync(dir);
+  const broken = join(dir, "other.pending.json");
+  writeFileSync(broken, "private material{");
+  assert.ok(token(propose("one")));
+  assert.equal(warnings.length, 1);
+  assert.match(JSON.stringify(warnings), /other/);
+  assert.doesNotMatch(JSON.stringify(warnings), /private material|pending.json|SyntaxError/);
+  assert.match(propose("other").content[0].text, /storage unavailable/);
+  assert.equal(readFileSync(broken, "utf8"), "private material{");
+  writeFileSync(join(dir, "full.pending.json"), JSON.stringify(Array(31).fill({ expiresAt: Date.now() + 60_000 })));
+  assert.match(propose("two").content[0].text, /queue full/);
 });
 
 test("one actor cannot exhaust all agents' review slots and retries reuse the same proposal", async t => {
@@ -315,4 +422,65 @@ test("registered Telegram handler rejects foreign events and model text, recheck
   assert.equal(existsSync(f.knowledgePath), false);
   assert.match(await f.tap(2), /KNOWLEDGE.md updated/);
   assert.match(readFileSync(f.knowledgePath, "utf8"), /The reviewed update/);
+});
+
+test("Telegram preserves the same knowledge card through a busy lock, failed init and failed query", async t => {
+  const f = fixture(t);
+  f.hostConfig.bindings = [{ agentId, match: { channel: "telegram", accountId: "default" } }];
+  f.hostConfig.channels.telegram.accounts = { Default: { defaultTo: "42" } };
+  f.register({ language: "en" });
+  const memoryId = await f.seed("The maintenance window starts each Friday at noon.");
+  trackKnowledgePending(f.workspaceDir, { sourceAgent: agentId, memoryId });
+  await f.hostTool("knowledge_update", {});
+  assert.equal(f.sent.length, 1);
+  const responses = [];
+  const tap = () => f.tap(0, { accountId: "Default", respond: {
+    editMessage: m => responses.push(["edit", m.text]), reply: m => responses.push(["reply", m.text]),
+    clearButtons: () => responses.push(["clear"]),
+  } });
+  const lock = tryAcquireOwnedLock(join(f.workspaceDir, ".adaptive-learning", "knowledge-update.lock"));
+  try { await tap(); } finally { lock.release(); }
+  for (const [method, fail] of [["init", async () => false], ["_read", async query => {
+    await query;
+    throw new Error("private read failure");
+  }]]) {
+    const mock = t.mock.method(MemoryDB.prototype, method, fail);
+    try { await tap(); } finally { mock.mock.restore(); }
+  }
+  assert.deepEqual(responses.map(([kind]) => kind), ["reply", "reply", "reply"]);
+  assert.deepEqual(f.audit().map(row => row.result), ["proposed"]);
+  assert.equal(existsSync(f.knowledgePath), false);
+  await tap();
+  assert.equal(responses.at(-1)[0], "edit");
+  assert.match(responses.at(-1)[1], /KNOWLEDGE.md updated/);
+  assert.deepEqual(f.audit().map(row => row.result), ["proposed", "approved", "applied"]);
+});
+
+test("a typed knowledge confirmation survives a busy lock with its original nonce", async t => {
+  const f = fixture(t);
+  const id = token(await f.tool("knowledge_update", { note: "Review this update." }));
+  const command = "confirm " + token(await f.run(id), "confirm ");
+  const lock = tryAcquireOwnedLock(join(f.workspaceDir, ".adaptive-learning", "knowledge-update.lock"));
+  try { assert.match(await f.run(command), /unavailable/); } finally { lock.release(); }
+  assert.match(await f.run(command), /KNOWLEDGE.md updated/);
+  assert.match(await f.run(command), /unavailable/);
+});
+
+test("N59-G-2 cards and typed previews show every character that a decision covers", async t => {
+  const text = "Panel 20*30*40, __init__ A&B ||1234||";
+  const typing = fixture(t);
+  const typed = await typing.run(token(await typing.tool("memory_forget", { memoryId: await typing.seed(text) })));
+  const [, block, commands] = typed.split("```");
+  assert.ok(block.includes(`"${text}"`), typed);
+  assert.match(commands, /review-op confirm/);
+
+  const f = fixture(t);
+  f.hostConfig.bindings = [{ agentId, match: { channel: "telegram", accountId: "default" } }];
+  f.hostConfig.channels.telegram.accounts = { default: { defaultTo: "42" } };
+  f.register({ language: "en" });
+  await f.hostTool("memory_forget", { memoryId: await f.seed(text) });
+  assert.deepEqual(f.sent[0].formatting, { parseMode: "HTML" });
+  assert.ok(f.sent[0].payload.text.includes(`"${text.replace("&", "&#38;")}"`), f.sent[0].payload.text);
+  // N60-G-2: Telegram must not fetch an address from a private note.
+  assert.equal(f.sent[0].payload.channelData.telegram.linkPreview, false);
 });

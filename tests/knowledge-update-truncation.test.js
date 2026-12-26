@@ -47,7 +47,7 @@ function currentBodyOf(params) {
 }
 
 // Keep the original refusal and pre-pass cases at their historical cap.
-function fixture(t, { initialBody, maxPromotions, budget = { knowledgeMaxTokens: 16_000 }, current, llmRouter } = {}) {
+function fixture(t, { initialBody, maxPromotions, budget = { knowledgeMaxTokens: 16_000 }, current, llmRouter, timezone } = {}) {
   const stateDir = makeTempDir("ku-trunc-state-");
   const workspaceDir = makeTempDir("ku-trunc-ws-");
   const calls = [];
@@ -74,6 +74,7 @@ function fixture(t, { initialBody, maxPromotions, budget = { knowledgeMaxTokens:
     dreaming: { enabled: false }, skillMiner: { enabled: false },
     merging: { enabled: false, autoApply: false },
     ...(llmRouter ? { llmRouter } : {}),
+    ...(timezone ? { timezone } : {}),
     schicht15: { enabled: true, ...budget, ...(maxPromotions ? { maxPromotionsPerRun: maxPromotions } : {}) },
   }, { internals: { embeddings: hashEmbedder() } });
   t.after(() => engine.close());
@@ -129,6 +130,22 @@ test("a result that stopped on the token limit is discarded: file, state and que
   assert.equal(f.runState(), null);
   assert.equal(f.queue().length, 1);
   assert.ok(f.warnings.some((w) => /knowledge_update verworfen \(reason=stop-reason-length\)/.test(w)));
+});
+
+test("N56-E-7 the update is dated by the calendar day of the configured zone", async (t) => {
+  const previous = process.env.TZ;
+  process.env.TZ = "Etc/GMT+12";
+  t.after(() => { if (previous === undefined) delete process.env.TZ; else process.env.TZ = previous; });
+  // UTC+14 and UTC-11 can not both share the day of UTC.
+  for (const timezone of ["Pacific/Kiritimati", "Pacific/Pago_Pago"]) {
+    const day = () => new Date().toLocaleDateString("sv-SE", { timeZone: timezone });
+    const f = fixture(t, { initialBody: realisticBody, timezone });
+    f.seed(CARD_A);
+    const before = day();
+    await f.run();
+    const written = /^last_verified: (\S+)$/m.exec(f.read())?.[1];
+    assert.ok([before, day()].includes(written), `${timezone}: ${written}`);
+  }
 });
 
 test("output exactly at the limit without a host stopReason is discarded", async (t) => {
@@ -858,3 +875,15 @@ test("a missing card gets a fresh provider attempt on each identical integration
   assert.match(f.read(), /Hetzner Falkenstein/);
   assert.equal(f.queue().length, 0);
 });
+
+for (const header of ["---\nsource_memories: [a]\n--- x\n", "---\nsource_memories: [a\n---\n", "---\nsource_memories:\n  - a\nsource_memories:\n  - b\n---\n"]) {
+  test("A6 an unreadable source list stops the update before the model, " + JSON.stringify(header), async (t) => {
+    const f = fixture(t, { initialBody: header + realisticBody });
+    f.seed(CARD_A);
+    const before = f.read();
+    assert.match((await f.run()).content[0].text, /not readable/);
+    assert.equal(f.read(), before);
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.queue().length, 1);
+  });
+}

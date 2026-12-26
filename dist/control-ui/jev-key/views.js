@@ -26,6 +26,7 @@ import {
   localizePausedHook,
   localizeReembeddingStep,
   localizeRerankerChoice,
+  localizeRpcResult,
   localizeSetting,
   localizeTemperamentPreset,
   localizeValueLabel,
@@ -179,6 +180,22 @@ export function el(doc, tag, attrs = null, ...children) {
     if (child === null || child === undefined || child === false) continue;
     node.appendChild(typeof child === "string" || typeof child === "number" ? doc.createTextNode(String(child)) : child);
   }
+  return node;
+}
+
+/**
+ * Mark a field that is saved by its own button: the app carries an unsaved value over a re-render and drops it once the
+ * action with the same busy key succeeded.
+ * @param {object} ctx View context; `fieldDraft(key)` returns the unsaved value, if any.
+ * @param {string} key Busy key of the action that saves the field.
+ * @param {HTMLElement} node Input or select, already holding the saved value.
+ * @returns {HTMLElement} The same node.
+ */
+function keepDraft(ctx, key, node) {
+  node.setAttribute("data-draft-key", key);
+  node.setAttribute("data-draft-base", node.value);
+  const draft = ctx.fieldDraft?.(key);
+  if (draft !== undefined) node.value = draft;
   return node;
 }
 
@@ -398,7 +415,7 @@ export function renderModelCombobox(doc, {
   const safeModels = Array.isArray(models) ? models : [];
   const selectedModel = value ? safeModels.find((m) => m.id === value) : null;
   const display = value
-    ? (selectedModel ? formatModelDisplay(selectedModel, permissions) : `${value} (${t("notSet")})`)
+    ? (selectedModel ? formatModelDisplay(selectedModel, permissions) : `${value} (${t("notConfigured")})`)
     : emptyLabel;
 
   const wrap = el(doc, "div", { className: "pb-combo" });
@@ -535,9 +552,15 @@ export function renderModelCombobox(doc, {
  * Render one setting. A guarded setting (security-relevant switch) is editable
  * only with operator.admin; with write access alone it is shown locked, with a
  * note that says why. `runAction` routes it to plur1bus.control.adminAction.
+ * A fixed setting (the config schema allows one value) is locked for everyone.
  */
 export function renderSettingControl(doc, setting, ctx, opts = {}) {
   const guarded = setting?.guarded === true;
+  if (setting?.fixed === true) {
+    const row = renderSettingControlRow(doc, setting, { ...ctx, canWriteAll: false }, opts);
+    row.appendChild(el(doc, "div", { className: "pb-setting-help", "data-setting-fixed": "true", text: ctx.t("settingFixed") }));
+    return row;
+  }
   const canEdit = guarded ? ctx.canAdminAll === true : ctx.canWriteAll;
   const row = renderSettingControlRow(doc, setting, { ...ctx, canWriteAll: canEdit }, opts);
   if (guarded && !canEdit && ctx.canWriteAll && row && typeof row.appendChild === "function") {
@@ -626,7 +649,7 @@ function renderSettingControlRow(doc, setting, ctx, { models = [] } = {}) {
     const clamped = Math.max(min, Math.min(max, numericVal));
     const unit = loc.unit ? ` ${loc.unit}` : (setting.id.endsWith("Ms") ? " ms" : "");
     const out = el(doc, "output", { className: "pb-mono pb-num", style: { whiteSpace: "nowrap" }, text: `${clamped}${unit}` });
-    const range = el(doc, "input", {
+    const range = keepDraft(ctx, busyKey, el(doc, "input", {
       type: "range",
       className: "pb-range",
       min,
@@ -636,7 +659,9 @@ function renderSettingControlRow(doc, setting, ctx, { models = [] } = {}) {
       disabled: !canWriteAll || isBusy,
       "aria-label": labelText,
       onInput: (e) => { out.textContent = `${e.target.value}${unit}`; },
-    });
+    }));
+    // A running value outside the control's range stays readable until the slider moves.
+    out.textContent = `${Number(range.value) === clamped ? numericVal : range.value}${unit}`;
     const saveBtn = el(doc, "button", {
       type: "button",
       className: "pb-btn pb-btn-sm",
@@ -653,7 +678,7 @@ function renderSettingControlRow(doc, setting, ctx, { models = [] } = {}) {
 
   if (setting.type === "number") {
     const unit = loc.unit ? ` ${loc.unit}` : "";
-    const input = el(doc, "input", {
+    const input = keepDraft(ctx, busyKey, el(doc, "input", {
       type: "number",
       className: "pb-input pb-num",
       value: setting.value === null || setting.value === undefined ? "" : String(setting.value),
@@ -662,7 +687,7 @@ function renderSettingControlRow(doc, setting, ctx, { models = [] } = {}) {
       step: setting.integer === false ? "any" : "1",
       disabled: !canWriteAll || isBusy,
       "aria-label": labelText,
-    });
+    }));
     const submit = () => {
       if (typeof input.reportValidity === "function" && !input.reportValidity()) return;
       runAction(busyKey, "setting.set", { setting: setting.id, value: String(input.value) });
@@ -686,7 +711,7 @@ function renderSettingControlRow(doc, setting, ctx, { models = [] } = {}) {
   }
 
   // Fallback select for large enums / strings
-  const select = el(doc, "select", {
+  const select = keepDraft(ctx, busyKey, el(doc, "select", {
     className: "pb-select",
     disabled: !canWriteAll || isBusy,
     "aria-label": labelText,
@@ -694,7 +719,7 @@ function renderSettingControlRow(doc, setting, ctx, { models = [] } = {}) {
     value: String(candidate),
     selected: candidate === setting.value,
     text: localizeValueLabel(setting, candidate, lang, t),
-  })));
+  }))));
   return el(doc, "div", { className: "pb-setting-row", "data-setting-id": setting.id },
     labelRow,
     help ? el(doc, "div", { className: "pb-setting-help", text: help }) : null,
@@ -722,7 +747,8 @@ export function renderOverviewView(doc, ctx) {
   const byPrimary = Array.isArray(cards.byPrimaryAgent) ? cards.byPrimaryAgent : [];
   const byWorkspace = Array.isArray(cards.byWorkspace) ? cards.byWorkspace : [];
   const byUser = Array.isArray(cards.byUser) ? cards.byUser : [];
-  const totalCards = byAgent.reduce((sum, entry) => sum + (Number.isSafeInteger(entry?.cards) ? entry.cards : 0), 0);
+  const counted = byAgent.filter((entry) => Number.isSafeInteger(entry?.cards));
+  const totalCards = counted.length ? counted.reduce((sum, entry) => sum + entry.cards, 0) : null; // null: nothing counted yet, shown as a dash
 
   const ops = status.operations || {};
   const gc = ops.gc || {};
@@ -742,10 +768,13 @@ export function renderOverviewView(doc, ctx) {
   const llmFailCount = (Array.isArray(watch.llm?.failures) ? watch.llm.failures : []).reduce((s, r) => s + (Number(r.count) || 0), 0);
   const gwSignalCount = (Array.isArray(watch.gateway?.signals) ? watch.gateway.signals : []).reduce((s, r) => s + (Number(r.count) || 0), 0);
   const totalSignals = llmFailCount + gwSignalCount;
+  const gwUnknown = watch.gateway?.attempted === true && watch.gateway.readable !== true;
 
   const cardsSeries = telemetry.map((p) => p.totalCards);
   const featSeries = telemetry.map((p) => p.runningFeatures);
   const pendSeries = telemetry.map((p) => p.pendingCount);
+  // Without the config file there is nothing to compare: "in sync" would be a guess.
+  const pendingUnknown = ctx.pendingStatus === "unreadable" || ctx.pendingStatus === "missing";
   const sigSeries = telemetry.map((p) => p.signalsCount);
 
   const kpiGrid = el(doc, "section", { className: "pb-kpi-grid", "aria-label": t("navOverview") },
@@ -793,10 +822,10 @@ export function renderOverviewView(doc, ctx) {
         renderHelpTip(doc, { label: t("kpiPending"), body: t("helpKpiPending"), effect: t("effectReload"), t }),
       ),
       el(doc, "div", { className: "pb-kpi-main" },
-        el(doc, "span", { className: "pb-kpi-value", text: formatNumber(ctx.pendingIds.length, lang) }),
-        renderSparkline(doc, { values: pendSeries.length ? pendSeries : [ctx.pendingIds.length], tone: ctx.pendingIds.length ? "warn" : "info", ariaLabel: t("kpiPending") }),
+        el(doc, "span", { className: "pb-kpi-value", text: pendingUnknown ? "—" : formatNumber(ctx.pendingIds.length, lang) }),
+        renderSparkline(doc, { values: pendSeries.length ? pendSeries : [pendingUnknown ? null : ctx.pendingIds.length], tone: ctx.pendingIds.length ? "warn" : "info", ariaLabel: t("kpiPending") }),
       ),
-      el(doc, "span", { className: "pb-kpi-sub", text: ctx.pendingIds.length ? t("kpiAwaitingReload") : t("kpiSynced") }),
+      el(doc, "span", { className: "pb-kpi-sub", text: pendingUnknown ? t("kpiPendingUnknown") : ctx.pendingIds.length ? t("kpiAwaitingReload") : t("kpiSynced") }),
     ),
     el(doc, "article", { className: "pb-kpi" },
       el(doc, "div", { className: "pb-kpi-head" },
@@ -805,9 +834,9 @@ export function renderOverviewView(doc, ctx) {
       ),
       el(doc, "div", { className: "pb-kpi-main" },
         el(doc, "span", { className: "pb-kpi-value", text: formatNumber(totalSignals, lang) }),
-        renderSparkline(doc, { values: sigSeries.length ? sigSeries : [totalSignals], tone: totalSignals > 0 ? "danger" : "ok", ariaLabel: t("kpiErrors") }),
+        renderSparkline(doc, { values: sigSeries.length ? sigSeries : [totalSignals], tone: totalSignals > 0 ? "danger" : gwUnknown ? "warn" : "ok", ariaLabel: t("kpiErrors") }),
       ),
-      el(doc, "span", { className: "pb-kpi-sub", text: totalSignals === 0 ? t("kpiAllClear") : `LLM ${llmFailCount} · GW ${gwSignalCount}` }),
+      el(doc, "span", { className: "pb-kpi-sub", text: gwUnknown ? t("kpiLogUnknown", { n: llmFailCount }) : totalSignals === 0 ? t("kpiAllClear") : `LLM ${llmFailCount} · GW ${gwSignalCount}` }),
     ),
   );
 
@@ -1065,8 +1094,8 @@ export function renderOverviewView(doc, ctx) {
           t("partitionsHideZero"),
         ),
         renderSegmented(doc, {
-          ariaLabel: "Sort partitions",
-          value: sortBy === "name" ? "name" : "cards",
+          ariaLabel: t("ariaSortPartitions"),
+          value: sortBy,
           options: [
             { value: "cards", label: t("partitionsSortCards") },
             { value: "name", label: t("partitionsSortName") },
@@ -1172,7 +1201,7 @@ export function renderOverviewView(doc, ctx) {
             el(doc, "thead", null, el(doc, "tr", null, [t("colAgent"), t("colCards"), t("colCap"), t("colUsed"), t("colDbSize"), t("colActiveAtGc"), t("colArchived")].map((h) => el(doc, "th", { text: h })))),
             el(doc, "tbody", null, gc.agents.map((row) => {
               const pct = Number.isSafeInteger(row.usedPct) ? row.usedPct : null;
-              const tone = pct === null ? "" : pct >= 90 ? "is-danger" : pct >= 75 ? "is-warn" : "is-ok";
+              const tone = pct === null ? "" : pct >= 90 ? "is-danger" : pct >= 70 ? "is-warn" : "is-ok";
               return el(doc, "tr", null,
                 el(doc, "td", null, el(doc, "code", { text: row.id })),
                 el(doc, "td", { className: "pb-num", text: formatNumber(row.cards, lang) }),
@@ -1267,14 +1296,14 @@ export function renderOverviewView(doc, ctx) {
  * VIEW 2: Features & Switches
  * -------------------------------------------------------------------------- */
 function renderCaptureInlineControls(doc, ctx) {
-  const { status, t, lang, pendingSet, canWriteAll, busyKeys, runAction } = ctx;
+  const { status, t, lang, pendingSet, canWriteAll, busyKeys, runAction, confirmAction } = ctx;
   const cc = status.captureChunking || {};
   const activeMode = cc.mode || "beides";
   const keyPresent = cc.jevKey === true;
   const keySource = cc.jevKeySource || "missing";
   const busyKey = "capture.chunking";
 
-  const keyInput = el(doc, "input", {
+  const keyInput = keepDraft(ctx, "jevKey", el(doc, "input", {
     type: "password",
     className: "pb-input",
     autocomplete: "new-password",
@@ -1282,14 +1311,12 @@ function renderCaptureInlineControls(doc, ctx) {
     placeholder: t("jevKeyPlaceholder"),
     disabled: !canWriteAll || busyKeys.has("jevKey"),
     "aria-label": t("jevKeyTitle"),
-  });
+  }));
 
   const submitKey = () => {
     const val = keyInput.value;
     if (!val.trim()) return;
-    runAction("jevKey", "capture.jevKey.save", { api_key: val }).then((res) => {
-      if (res?.ok) keyInput.value = "";
-    });
+    runAction("jevKey", "capture.jevKey.save", { api_key: val });
   };
   keyInput.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); submitKey(); } });
 
@@ -1353,7 +1380,12 @@ function renderCaptureInlineControls(doc, ctx) {
                   className: "pb-btn pb-btn-sm pb-btn-danger",
                   disabled: busyKeys.has("jevKey"),
                   text: t("jevKeyRemove"),
-                  onClick: () => runAction("jevKey", "capture.jevKey.remove", {}),
+                  onClick: () => confirmAction({
+                    title: t("jevKeyConfirmRemoveTitle"),
+                    body: t("jevKeyConfirmRemoveBody"),
+                    danger: true,
+                    onConfirm: () => runAction("jevKey", "capture.jevKey.remove", {}),
+                  }),
                 })
               : null,
           )
@@ -1363,7 +1395,7 @@ function renderCaptureInlineControls(doc, ctx) {
 }
 
 function renderRerankerInlineControls(doc, ctx) {
-  const { status, controlUi, state, setState, t, lang, pendingSet, canWriteReranker, canAdminAll, busyKeys, runAction } = ctx;
+  const { status, controlUi, state, setState, t, lang, pendingSet, canWriteReranker, canAdminAll, busyKeys, runAction, confirmAction } = ctx;
   const choices = Array.isArray(controlUi?.rerankerChoices) && controlUi.rerankerChoices.length
     ? controlUi.rerankerChoices
     : FALLBACK_RERANKER_CHOICES;
@@ -1393,7 +1425,7 @@ function renderRerankerInlineControls(doc, ctx) {
     className: "pb-select",
     disabled: !canAdminAll,
     onChange: (e) => setState({ rerankerProtocol: e.target.value }, { silent: true }),
-  }, ["cohere", "jina", "voyage", "tei"].map((p) => el(doc, "option", { value: p, selected: (state.rerankerProtocol || "cohere") === p, text: p })));
+  }, ["", "cohere", "jina", "voyage", "tei"].map((p) => el(doc, "option", { value: p, selected: (state.rerankerProtocol || "") === p, text: p || t("rerankerProtocolKeep") })));
   const remoteModel = el(doc, "input", {
     type: "text",
     className: "pb-input",
@@ -1420,7 +1452,7 @@ function renderRerankerInlineControls(doc, ctx) {
         el(doc, "div", { style: { flex: "1 1 200px" } },
           el(doc, "div", { className: "pb-setting-label", text: locRr.label }),
           el(doc, "div", { className: "pb-setting-help", text: locRr.detail }),
-          needsKey ? el(doc, "div", { className: "pb-muted", style: { color: "var(--pb-warn)" }, text: t("rerankerNeedsKey") }) : null,
+          needsKey ? el(doc, "div", { className: "pb-muted", style: { color: "var(--pb-warn)" }, text: t(keysMap.storedKey === "unclear" ? "rerankerKeyUnclear" : "rerankerNeedsKey") }) : null,
           choice.id === "remote" && !canAdminAll ? el(doc, "div", { className: "pb-muted", "data-admin-required": "true", text: t("rerankerRemoteAdminOnly") }) : null,
         ),
         isCurrent
@@ -1439,7 +1471,17 @@ function renderRerankerInlineControls(doc, ctx) {
                 if (isHostedOrRemote && remoteModel.value.trim()) {
                   payload.model = remoteModel.value.trim();
                 }
-                runAction(busyKey, "reranker.set", payload);
+                const send = async (extra = {}) => {
+                  const res = await runAction(busyKey, "reranker.set", { ...payload, ...extra });
+                  // The server refuses a switch that would delete a stored key; only a confirmed one goes through.
+                  if (res?.code === "denied_key_replace" || res?.code === "denied_key_unclear") {
+                    confirmAction({
+                      title: t("rerankerReplaceKeyTitle"), body: localizeRpcResult(res, lang), danger: true,
+                      onConfirm: () => send({ replace_key: "yes" }),
+                    });
+                  }
+                };
+                send();
               },
             }),
       );
@@ -1514,7 +1556,7 @@ export function renderFeaturesView(doc, ctx) {
   });
 
   const toolbar = el(doc, "section", { className: "pb-panel" },
-    el(doc, "div", { className: "pb-pills", role: "tablist", "aria-label": "Feature categories" },
+    el(doc, "div", { className: "pb-pills", role: "tablist", "aria-label": t("ariaFeatureCategories") },
       CATEGORY_IDS.map((cat) => el(doc, "button", {
         type: "button",
         role: "tab",
@@ -1959,11 +2001,11 @@ function renderKnowledgeBudget(doc, agent, ctx) {
   const own = budget.source === "agent";
   const source = own ? t("knowledgeAgent") : budget.source === "global" ? t("knowledgeGlobal") : t("knowledgeDefault");
   const save = (tokens) => runAction(key, "knowledge.budget", { agent: agent.id, tokens });
-  const input = el(doc, "input", {
+  const input = keepDraft(ctx, key, el(doc, "input", {
     type: "number", min: 4000, max: 128000, step: 1, required: true,
     className: "pb-input pb-num", value: budget.cap, disabled,
     "aria-label": `${t("knowledgeLimit")} (${agent.id})`,
-  });
+  }));
   const submit = () => {
     if (typeof input.reportValidity === "function" && !input.reportValidity()) return;
     save(input.value);
@@ -2019,7 +2061,7 @@ export function renderModelsView(doc, ctx) {
 
   // Agent selector pill bar
   const agentBar = el(doc, "section", { className: "pb-panel" },
-    el(doc, "div", { className: "pb-pills", role: "tablist", "aria-label": "Filter by agent" },
+    el(doc, "div", { className: "pb-pills", role: "tablist", "aria-label": t("ariaAgentFilter") },
       el(doc, "button", {
         type: "button",
         className: `pb-pill${selectedAgent === "all" ? " is-active" : ""}`,
@@ -2080,7 +2122,7 @@ export function renderModelsView(doc, ctx) {
               emptyLabel: t("modelsProfileDefault"),
               disabled: !canWriteAll,
               busy: busyKeys.has(busyKey),
-              ariaLabel: `Chat model for ${agent.id}`,
+              ariaLabel: t("ariaChatModel", { id: agent.id }),
               t,
               onSelect: (model) => runAction(busyKey, "chat.model", { agent: agent.id, chat_model: model }),
             }),
@@ -2110,7 +2152,7 @@ export function renderModelsView(doc, ctx) {
               emptyLabel: t("modelsNoOwnModel"),
               disabled: !canWriteAll,
               busy: busyKeys.has(busyKey),
-              ariaLabel: `Compaction model for ${agent.id}`,
+              ariaLabel: t("ariaCompactionModel", { id: agent.id }),
               t,
               onSelect: (model) => runAction(busyKey, "compaction.model", { agent: agent.id, compaction_model: model }),
             }),
@@ -2136,7 +2178,7 @@ export function renderModelsView(doc, ctx) {
           const select = el(doc, "select", {
             className: "pb-select",
             disabled: !canWriteAll || busyKeys.has(busyKey),
-            "aria-label": `Temperament for ${agent.id}`,
+            "aria-label": t("ariaTemperament", { id: agent.id }),
             onChange: (e) => {
               if (e.target.value !== "custom") {
                 runAction(busyKey, "temperament.set", { agent: agent.id, temperament: e.target.value });
@@ -2200,7 +2242,7 @@ export function renderModelsView(doc, ctx) {
                 emptyLabel: t("modelsProfileDefault"),
                 disabled: !canWriteAll,
                 busy: busyKeys.has(busyKey),
-                ariaLabel: `Subagent chat model for ${sub.id}`,
+                ariaLabel: t("ariaSubagentModel", { id: sub.id }),
                 t,
                 onSelect: (model) => runAction(busyKey, "chat.model", { agent: sub.id, chat_model: model }),
               }),
@@ -2265,7 +2307,7 @@ export function renderModelsView(doc, ctx) {
               disabled: !canWriteAll,
               busy: busyKeys.has(busyKey),
               permissions: true,
-              ariaLabel: `Default background model for ${agent.id}`,
+              ariaLabel: t("ariaBackgroundModel", { id: agent.id }),
               t,
               onSelect: (model) => runAction(busyKey, "feature.model", { agent: agent.id, feature: "*", model }),
             }),
@@ -2824,11 +2866,15 @@ export function renderEmbeddingCard(doc, ctx) {
   const migration = status.reembeddingWorkflow?.migration || null;
   const record = migration?.id && Array.isArray(reemb.migrations) ? reemb.migrations.find((entry) => entry.id === migration.id) : null;
   const migState = migration?.state || null;
-  const draft = resolveReembeddingDraft(state.reDraft, { ...reemb, activeDimensions: embedding.dimensions ?? null });
-  const payload = reembeddingDraftPayload(draft);
+  const currentDraft = () => resolveReembeddingDraft(state.reDraft, { ...reemb, activeDimensions: embedding.dimensions ?? null });
+  const draft = currentDraft();
   const estimateOk = estimateMatchesDraft(reemb.estimate, draft);
   const busy = busyKeys.has("reembed");
-  const patchDraft = (patch, silent = false) => setState({ reDraft: { ...(state.reDraft || {}), ...patch } }, silent ? { silent: true } : {});
+  // Typing keeps the page (a render per keystroke would move the caret), so the controls that depend on the draft follow in place.
+  const patchDraft = (patch, silent = false) => {
+    setState({ reDraft: { ...(state.reDraft || {}), ...patch } }, silent ? { silent: true } : {});
+    if (silent) syncTargetControls();
+  };
   const locals = (reemb.targets || []).filter((entry) => entry.kind === "local");
   const remotes = (reemb.targets || []).filter((entry) => entry.kind === "remote");
   const canTarget = canAdminAll && (caps.estimate || caps.run);
@@ -2887,12 +2933,15 @@ export function renderEmbeddingCard(doc, ctx) {
   }
 
   // 7.27.0: an own address needs a per-host acknowledgement before probe and plan (server-enforced; this card only offers it).
-  const egressHost = (() => {
-    if (draft.kind !== "endpoint" || !draft.baseUrl.trim()) return null;
-    try { return new URL(draft.baseUrl.trim()).host.toLowerCase(); } catch { return null; }
-  })();
-  const egressAcked = egressHost !== null && Array.isArray(reemb.egress) && reemb.egress.some((entry) => String(entry.host).toLowerCase() === egressHost);
-  const egressBlocked = egressHost !== null && !egressAcked;
+  const egressOf = (target) => {
+    let host = null;
+    if (target.kind === "endpoint" && target.baseUrl.trim()) {
+      try { host = new URL(target.baseUrl.trim()).host.toLowerCase(); } catch { host = null; }
+    }
+    const acked = host !== null && Array.isArray(reemb.egress) && reemb.egress.some((entry) => String(entry.host).toLowerCase() === host);
+    return { host, acked, blocked: host !== null && !acked };
+  };
+  const { host: egressHost, acked: egressAcked, blocked: egressBlocked } = egressOf(draft);
   const egressNode = canTarget && caps.egress && egressHost
     ? el(doc, "div", { className: "pb-row", "data-reembedding-egress": egressAcked ? "acknowledged" : "required", style: { flexDirection: "column", alignItems: "flex-start", gap: "6px" } },
         el(doc, "strong", { text: t("reeEgressTitle") }),
@@ -2909,6 +2958,42 @@ export function renderEmbeddingCard(doc, ctx) {
         }),
       )
     : null;
+
+  const planBlocked = (target) => busy || target.current || egressOf(target).blocked
+    || (caps.estimate && !estimateMatchesDraft(reemb.estimate, target));
+  const estimateBtn = caps.estimate
+    ? el(doc, "button", {
+        type: "button", className: "pb-btn", disabled: busy || !draft.model,
+        text: t("reeEstimateBtn"),
+        onClick: () => {
+          const target = currentDraft();
+          runAction("reembed", "reembedding.estimate", {
+            ...reembeddingDraftPayload(target),
+            ...(target.probe && !egressOf(target).blocked && target.kind !== "local" ? { probe: "yes" } : {}),
+          });
+        },
+      })
+    : null;
+  const planBtn = caps.run && (!migration?.id || !REE_UNFINISHED.has(migState))
+    ? el(doc, "button", {
+        type: "button", className: "pb-btn pb-btn-primary",
+        disabled: planBlocked(draft),
+        text: t("reePlanBtn"),
+        onClick: () => runAction("reembed", "reembedding.plan", reembeddingDraftPayload(currentDraft())),
+      })
+    : null;
+  const estimateHint = caps.estimate
+    ? el(doc, "div", { className: "pb-muted pb-text-sm", text: estimateOk ? "" : t("reeEstimateFirst") })
+    : null;
+  const estimateNode = reemb.estimate && estimateOk ? renderReembeddingEstimate(doc, reemb.estimate, { t, lang }) : null;
+  function syncTargetControls() {
+    const target = currentDraft();
+    const matches = estimateMatchesDraft(reemb.estimate, target);
+    if (estimateBtn) estimateBtn.disabled = busy || !target.model;
+    if (planBtn) planBtn.disabled = Boolean(planBlocked(target));
+    if (estimateHint) estimateHint.textContent = matches ? "" : t("reeEstimateFirst");
+    if (estimateNode) estimateNode.style.display = matches ? "" : "none";
+  }
 
   const targetForm = canTarget
     ? el(doc, "article", { className: "pb-card", "data-reembedding-target": "true" },
@@ -2927,28 +3012,13 @@ export function renderEmbeddingCard(doc, ctx) {
           : null,
         draft.current ? el(doc, "div", { className: "pb-muted", text: t("reeCurrentTarget") }) : null,
         el(doc, "div", { className: "pb-row" },
-          caps.estimate
-            ? el(doc, "button", {
-                type: "button", className: "pb-btn", disabled: busy || !draft.model,
-                text: t("reeEstimateBtn"),
-                onClick: () => runAction("reembed", "reembedding.estimate", { ...payload, ...(draft.probe && !egressBlocked && draft.kind !== "local" ? { probe: "yes" } : {}) }),
-              })
-            : null,
-          caps.run && (!migration?.id || !REE_UNFINISHED.has(migState))
-            ? el(doc, "button", {
-                type: "button", className: "pb-btn pb-btn-primary",
-                disabled: busy || draft.current || egressBlocked || (caps.estimate && !estimateOk),
-                text: t("reePlanBtn"),
-                onClick: () => runAction("reembed", "reembedding.plan", payload),
-              })
-            : null,
+          estimateBtn,
+          planBtn,
         ),
         egressBlocked && egressNode ? el(doc, "div", { className: "pb-muted pb-text-sm", text: t("reeEgressBlocked") }) : null,
-        caps.estimate && !estimateOk ? el(doc, "div", { className: "pb-muted pb-text-sm", text: t("reeEstimateFirst") }) : null,
+        estimateHint,
       )
     : null;
-
-  const estimateNode = reemb.estimate && estimateOk ? renderReembeddingEstimate(doc, reemb.estimate, { t, lang }) : null;
 
   // Job controls for the current migration.
   const jobButtons = [];
@@ -2964,7 +3034,7 @@ export function renderEmbeddingCard(doc, ctx) {
       title: t("reeConfirmRunTitle"),
       body: t("reeConfirmRunBody", {
         target: `${record?.target?.model || "—"} (${record?.target?.dimensions ?? migration.targetDimensions ?? "?"}d)`,
-        price: reemb.estimate?.price?.known === true ? (reemb.estimate.price.amount === 0 ? t("reePriceLocal") : `${reemb.estimate.price.currency || "USD"} ${formatNumber(reemb.estimate.price.amount, lang)}`) : t("reePriceUnknown"),
+        price: reemb.estimate?.price?.known === true && estimateMatchesDraft(reemb.estimate, record?.target) ? (reemb.estimate.price.amount === 0 ? t("reePriceLocal") : `${reemb.estimate.price.currency || "USD"} ${formatNumber(reemb.estimate.price.amount, lang)}`) : t("reePriceUnknown"),
       }),
       danger: false,
       onConfirm: () => runAction("reembed", "reembedding.run", { migration: id }),
@@ -3112,8 +3182,6 @@ function renderReembeddingCleanup(doc, ctx, { reemb, caps, busy }) {
   const { t, lang, state, setState, canAdminAll, runAction, confirmAction } = ctx;
   const report = reemb.cleanup && typeof reemb.cleanup === "object" ? reemb.cleanup : null;
   if (!(canAdminAll && caps.cleanup) && !report) return null;
-  const rawDays = state.reGraceDays;
-  const graceDays = /^\d{1,4}$/.test(String(rawDays ?? "")) && Number(rawDays) <= 3650 ? String(rawDays) : "14";
   const list = (entries, total) => (entries.length
     ? el(doc, "ul", { className: "pb-choice-list" }, entries.map((entry) => el(doc, "li", { className: "pb-choice-item pb-text-sm" },
         el(doc, "code", { text: entry.generation }),
@@ -3132,25 +3200,32 @@ function renderReembeddingCleanup(doc, ctx, { reemb, caps, busy }) {
       el(doc, "div", { className: "pb-muted pb-text-sm", text: `${t("reeCleanupKept")}: ${keptText}` }),
     );
   }
+  const graceInput = el(doc, "input", {
+    type: "number", className: "pb-input pb-num", min: "0", max: "3650", step: "1", required: true, value: state.reGraceDays ?? "14",
+    "aria-label": t("reeGraceDays"), disabled: busy,
+    onInput: (e) => setState({ reGraceDays: e.target.value }, { silent: true }),
+  });
+  // Read at click time. An unusable value stops here: the default must not silently replace it for a deletion.
+  const withGraceDays = (use) => {
+    if (typeof graceInput.reportValidity === "function" && !graceInput.reportValidity()) return;
+    const days = String(graceInput.value).trim() === "" ? NaN : Number(graceInput.value);
+    if (Number.isInteger(days) && days >= 0 && days <= 3650) use(String(days));
+  };
   const controls = canAdminAll && caps.cleanup
     ? el(doc, "div", { className: "pb-row", "data-reembedding-cleanup-controls": "true" },
         el(doc, "label", { className: "pb-setting-row" },
           el(doc, "span", { className: "pb-setting-label", text: t("reeGraceDays") }),
-          el(doc, "input", {
-            type: "number", className: "pb-input pb-num", min: "0", max: "3650", step: "1", value: graceDays,
-            "aria-label": t("reeGraceDays"), disabled: busy,
-            onInput: (e) => setState({ reGraceDays: e.target.value }, { silent: true }),
-          })),
+          graceInput),
         el(doc, "button", {
           type: "button", className: "pb-btn", disabled: busy, text: t("reeCleanupDryBtn"),
-          onClick: () => runAction("reembed", "reembedding.cleanup", { grace_days: graceDays }),
+          onClick: () => withGraceDays((days) => runAction("reembed", "reembedding.cleanup", { grace_days: days })),
         }),
         el(doc, "button", {
           type: "button", className: "pb-btn pb-btn-danger", disabled: busy || !(report && report.dryRun && report.candidateCount > 0), text: t("reeCleanupApplyBtn"),
-          onClick: () => confirmAction({
-            title: t("reeConfirmCleanupTitle"), body: t("reeConfirmCleanupBody", { days: graceDays }), danger: true,
-            onConfirm: () => runAction("reembed", "reembedding.cleanup", { grace_days: graceDays, apply: "yes", acknowledge: "yes" }),
-          }),
+          onClick: () => withGraceDays((days) => confirmAction({
+            title: t("reeConfirmCleanupTitle"), body: t("reeConfirmCleanupBody", { days }), danger: true,
+            onConfirm: () => runAction("reembed", "reembedding.cleanup", { grace_days: days, apply: "yes", acknowledge: "yes" }),
+          })),
         }))
     : null;
   return el(doc, "div", { "data-reembedding-cleanup": "true", style: { display: "flex", flexDirection: "column", gap: "8px" } },
@@ -3238,11 +3313,13 @@ export function renderInstanceCard(doc, ctx) {
   const endpoints = Array.isArray(inst.endpoints) ? inst.endpoints : [];
   const profiles = Array.isArray(inst.profiles) ? inst.profiles : [];
   const chosen = inst.chosen || {};
+  const slotLabel = (slot) => ({ chat: t("instSlotChat"), embedding: t("instSlotEmbedding"),
+    media: t("instSlotMedia"), vision: t("instSlotVision") })[slot];
   const chosenOf = (use) => {
-    const key = Object.keys(chosen).find((entry) => entry.startsWith(`${use}:`));
-    const id = key ? chosen[key] : null;
-    if (!id) return "—";
-    return endpoints.find((endpoint) => endpoint.id === id)?.label || (id.startsWith("local:") ? (id.endsWith("embedding") ? t("instSlotEmbedding") : t("instSlotChat")) : id);
+    const ids = new Set(Object.entries(chosen).filter(([key, id]) => key.startsWith(`${use}:`) && typeof id === "string")
+      .map(([, id]) => id));
+    return [...ids].map(id => endpoints.find(endpoint => endpoint.id === id)?.label ||
+      (id.startsWith("local:") ? slotLabel(id.slice(6)) : id)).join(", ") || "—";
   };
   const busyAny = [...busyKeys].some((key) => String(key).startsWith("inst:"));
   const act = (key, action, payload) => runAction(`inst:${key}`, action, payload);
@@ -3376,9 +3453,9 @@ export function renderInstanceCard(doc, ctx) {
       })))
     : null;
 
-  // 4. Local fallback: two slots.
+  // 4. Local fallback. The media slots are shown only when configured.
   const models = Array.isArray(raw.models) ? raw.models : [];
-  const slotRows = ["chat", "embedding"].map((slot) => {
+  const slotRows = ["chat", "embedding", ...["media", "vision"].filter(slot => raw.slots?.[slot])].map((slot) => {
     const info = (raw.slots || {})[slot] || {};
     const files = info.files || { state: "missing" };
     const processState = info.process?.state || "idle";
@@ -3386,8 +3463,8 @@ export function renderInstanceCard(doc, ctx) {
     const downloading = files.state === "downloading" || files.state === "validating";
     const ready = files.state === "ready";
     const cells = [
-      el(doc, "th", { scope: "row", text: slot === "chat" ? t("instSlotChat") : t("instSlotEmbedding") }),
-      el(doc, "td", { text: (slot === "chat" ? info.model : info.profile) || "—" }),
+      el(doc, "th", { scope: "row", text: slotLabel(slot) }),
+      el(doc, "td", { text: (slot === "embedding" ? info.profile : info.model) || "—" }),
       el(doc, "td", null, renderBadge(doc, ready ? "ready" : files.state === "failed" ? "failed" : downloading ? "downloading" : files.state === "unsupported" ? "disabled" : "missing", lang, t(`instFiles_${files.state}`)),
         model?.size ? el(doc, "div", { className: "pb-muted pb-text-sm", text: formatBytes(model.size, lang) }) : null,
         downloading && Number(files.bytesTotal) > 0 ? renderProgress(doc, files.bytesCompleted, files.bytesTotal, "is-warn") : null,
@@ -3396,6 +3473,9 @@ export function renderInstanceCard(doc, ctx) {
         info.process?.errorCode ? el(doc, "div", { className: "pb-muted pb-text-sm", text: formatDecisionError(info.process.errorCode, lang) }) : null),
       el(doc, "td", { text: info.run ? t("instTargetRun") : t("instTargetStop") }),
     ];
+    if (slot === "media" || slot === "vision") {
+      return el(doc, "tr", { "data-instance-slot": slot }, cells, el(doc, "td", { text: "—" }));
+    }
     const licenseKey = `instance:${slot}`;
     const needsLicense = model?.requiresLicense === true && !model.acceptedAt && !ready;
     const accepted = state.remLicenseAck?.has?.(licenseKey) === true;
@@ -3479,7 +3559,7 @@ const MEDIA_PROFILE_ID_RE = /^[a-z][a-z0-9._-]{0,47}$/;
 /** Ids of a migration run: they travel inside requests only and are never shown. */
 const MEDIA_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 /** Model names shown in placeholders: like a code, with dots and colons for tags, never a path or free text. */
-const MEDIA_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+const MEDIA_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}(?:,(?:cpu|gpu|npu)(?:,[0-9]{1,9})?)?$/;
 
 /**
  * Positive whole number from a text field (digits only), or null.
@@ -3714,14 +3794,20 @@ export function renderMediaCard(doc, ctx) {
   });
   if (raw.configured !== true || !raw.config) {
     return root(
-      el(doc, "div", { className: "pb-empty", "data-media-empty": "true", text: t("mediaNotConfigured") }),
-      el(doc, "div", { className: "pb-row" }, button(t("mediaEnableShadowBtn"), () => admin("enable", { operation: "enable", mode: "shadow" }), { primary: true, key: "enable" })),
+      raw.restartRequired
+        ? el(doc, "div", { className: "pb-banner is-warn", "data-media-restart": "true", text: t("mediaRestartRequired") })
+        : el(doc, "div", { className: "pb-empty", "data-media-empty": "true", text: t("mediaNotConfigured") }),
+      el(doc, "div", { className: "pb-row" },
+        button(t("mediaEnableShadowBtn"), () => admin("enable", { operation: "enable", mode: "shadow" }), { primary: true, key: "enable" }),
+        raw.restartRequired ? button(t("mediaDisableBtn"), () => admin("disable", { operation: "disable" }), { danger: true, key: "disable" }) : null),
     );
   }
   const cfg = raw.config;
   const counters = raw.worker?.counters || {};
   const draft = () => state.mediaDraft || {};
   const patch = (change, silent = true) => { if (typeof setState === "function") setState({ mediaDraft: { ...draft(), ...change } }, silent ? { silent: true } : {}); };
+  // For a field whose button waits for text: redraw when it becomes filled or empty, or the button keeps its old state.
+  const patchGate = (key, value) => patch({ [key]: value }, !String(draft()[key] ?? "").trim() === !value.trim());
   const invalid = (field) => patch({ error: field }, false);
   const shadowSums = mediaCounterSums(raw.shadow);
   const queued = Object.entries(raw.queued || {}).filter(([agent]) => MEDIA_CODE_RE.test(agent));
@@ -3787,7 +3873,7 @@ export function renderMediaCard(doc, ctx) {
     el(doc, "input", {
       type: extra.type || "text", className: "pb-input", value: draft()[key] ?? extra.fallback ?? "", "aria-label": `${extra.label || t(labelKey)}${extra.unit ? ` (${extra.unit})` : ""}`,
       placeholder: extra.placeholder || null, inputmode: extra.type === "number" ? "numeric" : null, "data-media-field": key,
-      disabled: busyAny, onInput: (event) => patch({ [key]: event.target.value }),
+      disabled: busyAny, onInput: (event) => (extra.gate ? patchGate(key, event.target.value) : patch({ [key]: event.target.value })),
     }),
     extra.unit ? el(doc, "span", { className: "pb-muted pb-text-sm", "data-media-unit": key, text: extra.unit }) : null);
   const ask = (title, body, onConfirm, danger = false) => confirmAction({ title, body, danger, onConfirm });
@@ -3882,7 +3968,7 @@ export function renderMediaCard(doc, ctx) {
 
   // 4. ffmpeg.
   const ffmpegGroup = group("ffmpeg", "mediaGroupFfmpeg",
-    field("ffmpegPath", "mediaFfmpegPath", { placeholder: "/usr/bin/ffmpeg" }),
+    field("ffmpegPath", "mediaFfmpegPath", { placeholder: "/usr/bin/ffmpeg", gate: true }),
     row(
       button(t("mediaFfmpegDetect"), () => admin("ffmpeg-detect", { operation: "ffmpeg", action: "detect" }), { key: "ffmpeg-detect" }),
       button(t("mediaFfmpegOn"), () => {
@@ -3928,7 +4014,7 @@ export function renderMediaCard(doc, ctx) {
         el(doc, "input", {
           type: "text", className: "pb-input", value: draft()[modelKey] ?? "", "aria-label": modelLabel,
           placeholder: currentModel ? t("mediaModelPlaceholderCurrent", { model: currentModel }) : t("mediaModelPlaceholderDefault"),
-          "data-media-field": modelKey, disabled: busyAny, onInput: (event) => patch({ [modelKey]: event.target.value }),
+          "data-media-field": modelKey, disabled: busyAny, onInput: (event) => patchGate(modelKey, event.target.value),
         })));
       nodes.push(row(
         button(t("mediaModelSaveBtn"), () => {
@@ -4071,7 +4157,7 @@ export function renderMediaCard(doc, ctx) {
     const runPlan = reLatest?.plan && typeof reLatest.plan === "object" ? reLatest.plan : {};
     const runTarget = typeof runPlan.profile === "string" && MEDIA_PROFILE_ID_RE.test(runPlan.profile) ? runPlan.profile : "—";
     const runBytes = mediaCount(runPlan.egressBytes) !== null ? formatBytes(runPlan.egressBytes, lang) : "—";
-    if (reCan.run === true && reId) runButtons.push(button(reState === "running" ? t("mediaReBtnResume") : t("mediaReBtnStart"),
+    if (reCan.run === true && reId) runButtons.push(button(reState === "running" || reState === "validating" ? t("mediaReBtnResume") : t("mediaReBtnStart"),
       () => ask(t("mediaReRunTitle"), t("mediaReRunBody", { target: runTarget, bytes: runBytes }), () => admin("reembed-run", { operation: "reembed", action: "run", id: reId }, { tokenFor: "run" })), { primary: true, key: "reembed-run" }));
     if (reCan.pause === true && reId) runButtons.push(button(t("mediaReBtnPause"), () => admin("reembed-pause", { operation: "reembed", action: "pause", id: reId }), { key: "reembed-pause" }));
     if (reCan.catchup === true && reId) runButtons.push(button(t("mediaReBtnCatchup"),
@@ -4214,7 +4300,7 @@ export function renderEmbeddingsView(doc, ctx) {
       renderBadge(doc, prep?.state || "not_configured", lang),
     ),
     prepProgress,
-    prep?.errorCode ? el(doc, "div", { className: "pb-banner is-danger", text: t("embFailureCode", { code: prep.errorCode }) }) : null,
+    prep?.errorCode ? el(doc, "div", { className: prep.state === "ready" ? "pb-banner is-warn" : "pb-banner is-danger", text: t("embFailureCode", { code: prep.errorCode }) }) : null,
     el(doc, "div", { className: "pb-grid-2" }, [...families.entries()].map(([familyName, entries]) => {
       const sorted = entries.slice().sort((a, b) => (b.dimensions || 0) - (a.dimensions || 0));
       const selectedProfileId = state.embFamilyPick[familyName]
@@ -4246,7 +4332,7 @@ export function renderEmbeddingsView(doc, ctx) {
         el(doc, "div", { className: "pb-setting-row" },
           el(doc, "span", { className: "pb-muted", text: `${t("embSelectDim")} · ${chosen.license || "Open"}${chosen.sizeMb ? ` · ~${chosen.sizeMb} MB` : ""}` }),
           renderSegmented(doc, {
-            ariaLabel: `${familyName} dimensions`,
+            ariaLabel: `${familyName}: ${t("embSelectDim")}`,
             value: chosen.profile,
             options: sorted.map((e) => ({ value: e.profile, label: `${e.dimensions}d` })),
             onChange: (profId) => {
@@ -4475,7 +4561,8 @@ export function renderRemindersView(doc, ctx) {
     const writable = rd.writable === true && canWriteAll;
     const currentMode = rd.mode === "jev" && !rd.customConfigured ? "typesafe" : (rd.mode || "auto");
     const draftMode = state.remMode ?? currentMode;
-    const modeChoices = ["auto", "typesafe", "local", "parser", ...(currentMode === "jev" ? ["jev"] : [])];
+    const modeChoices = ["auto", "typesafe", "local", "parser", ...(currentMode === "jev" ? ["jev"] : []),
+      ...(rd.decision?.custom?.urlOk === true && currentMode !== "jev" ? ["custom"] : [])];
 
     const modeSelect = el(doc, "select", {
       className: "pb-select",
@@ -4638,7 +4725,7 @@ export function renderRemindersView(doc, ctx) {
                         text: t("remRemove"),
                         onClick: () => confirmAction({
                           title: t("remConfirmRemoveTitle"),
-                          body: t("remConfirmRemoveBody", { model: m.label || m.id }),
+                          body: t(rd.mode === "local" && m.id === rd.selectedModel ? "remConfirmRemoveBody" : "remConfirmRemoveUnusedBody", { model: m.label || m.id }),
                           danger: true,
                           onConfirm: () => runAction(busyKey, "reminderDecision.remove", { model: m.id }),
                         }),
@@ -4781,6 +4868,7 @@ export function renderWorkspacesView(doc, ctx) {
     const badgeKey = rawSource === "host_route" ? "host_route" : (info.status || "missing");
     const sourceText = rawSource === "host_route" ? t("srcHostRoute")
       : rawSource === "env_default" ? t("srcEnvDefault")
+        : rawSource === "env_unused" ? t("srcEnvUnused")
         : rawSource === "plaintext" ? t("srcPlaintext")
           : rawSource === "env" ? t("srcEnv")
             : rawSource === "store" ? t("srcStore")

@@ -59,6 +59,14 @@ test("a chat model needs the licence, installs once and survives a restart of th
   assert.ok(prepared.executable.endsWith(join("runtime", "bin", "server")));
 });
 
+test("N58-C-7: a damaged state file is replaced by the next install", async (t) => {
+  const { stateRoot, prep } = await fixture(t);
+  await (await prep.install({ slot: "chat", model: "d1-2b", acceptLicense: true })).done;
+  await writeFile(join(stateRoot, "_local-inference", "d1-2b", "state.json"), "");
+  assert.equal(prep.status(chat).errorCode, "state_invalid");
+  assert.equal((await (await prep.install({ slot: "chat", model: "d1-2b", acceptLicense: true })).done).state, "ready");
+});
+
 test("only one install job runs at a time", async (t) => {
   let release;
   const gate = new Promise(resolve => { release = resolve; });

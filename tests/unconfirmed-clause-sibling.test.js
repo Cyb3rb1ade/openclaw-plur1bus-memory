@@ -52,20 +52,20 @@ async function clauseFor(confirmedType) {
 describe("findUnconfirmedCritical — Literal am Spaltentyp", () => {
   it("nutzt das Integer-Literal bei einer Int64-Spalte", async () => {
     const w = await clauseFor("Int64");
-    assert.match(w, /confirmed = 0/);
+    assert.match(w, /confirmed != 1/);
     assert.ok(!/confirmed = false/.test(w), "kein Boolean-Literal bei Int64");
   });
 
   it("nutzt das Boolean-Literal bei einer Bool-Spalte", async () => {
     const w = await clauseFor("Bool");
     assert.match(w, /confirmed = false/);
-    assert.ok(!/confirmed = 0/.test(w), "kein Integer-Literal bei Bool");
+    assert.ok(!/confirmed != 1/.test(w), "kein Integer-Literal bei Bool");
   });
 
   it("erzeugt nie beide Literale gleichzeitig", async () => {
     for (const t of ["Bool", "Int64"]) {
       const w = await clauseFor(t);
-      assert.ok(!(/confirmed = false/.test(w) && /confirmed = 0/.test(w)),
+      assert.ok(!(/confirmed = false/.test(w) && /confirmed != 1/.test(w)),
         `beide Literale bei ${t} — genau das laesst Lance scheitern`);
     }
   });

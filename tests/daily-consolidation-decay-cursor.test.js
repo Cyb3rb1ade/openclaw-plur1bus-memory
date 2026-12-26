@@ -12,7 +12,7 @@ function fakeNeoStore() {
   return {
     hooks,
     readHooks: () => JSON.parse(JSON.stringify(hooks)),
-    recordHook: (name, meta) => { hooks[name] = { ...(hooks[name] || {}), count: ((hooks[name] || {}).count || 0) + 1, ...meta }; return hooks[name]; },
+    recordHook: (name, meta) => { hooks[name] = { ...hooks[name], count: (hooks[name]?.count || 0) + 1, ...(typeof meta === "function" ? meta(hooks[name] || {}) : meta) }; return hooks[name]; },
   };
 }
 
@@ -63,9 +63,16 @@ describe("7.12.46: Decay-Zeitbudget", () => {
     };
   }
 
-  it("bricht nach Ablauf des Budgets ab, meldet deadlineHit und laesst den Cursor auf der letzten Zeile", async () => {
+  it("bricht nach Ablauf des Budgets ab, meldet deadlineHit und laesst den Cursor auf der letzten Zeile", async (t) => {
     const rows = Array.from({ length: 20 }, (_, i) => row(i + 1));
-    const db = makeDb(rows, 30);
+    let nowMs = Date.now();
+    t.mock.method(Date, "now", () => nowMs);
+    const db = makeDb(rows, 0);
+    const rawUpdate = db.update;
+    db.update = async (id, patch) => {
+      nowMs += 30;
+      return rawUpdate(id, patch);
+    };
     const res = await applyDailyDecayToAll(db, { maxRows: 20, deadlineMs: 100 });
     assert.ok(res.decayed >= 1 && res.decayed < 20, `expected a partial run, got ${res.decayed}`);
     assert.equal(res.deadlineHit, true);

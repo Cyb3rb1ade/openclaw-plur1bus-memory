@@ -54,7 +54,7 @@ function fieldsFor(rows) {
   return [...new Set(rows.flatMap((item) => Object.keys(item)))].map((name) => ({ name }));
 }
 
-function dbFor(rows, { vectorSearch = null, counters = {} } = {}) {
+function dbFor(rows, { readError = null, counters = {} } = {}) {
   return {
     async store() {
       counters.dreamStore = (counters.dreamStore || 0) + 1;
@@ -79,23 +79,11 @@ function dbFor(rows, { vectorSearch = null, counters = {} } = {}) {
             return builder;
           },
           async toArray() {
+            if (readError) throw readError;
             return rows.slice(state.offset, state.offset + state.limit);
           },
         };
         return builder;
-      },
-      vectorSearch(vector) {
-        counters.vectorSearch = (counters.vectorSearch || 0) + 1;
-        if (typeof vectorSearch === "function") return vectorSearch(vector);
-        return {
-          limit() {
-            return {
-              async toArray() {
-                return rows.map((item) => ({ ...item, _distance: 0 }));
-              },
-            };
-          },
-        };
       },
     },
   };
@@ -145,7 +133,7 @@ function baseArgs({ db, partition, sink, callLlm, workspaceDir, narrativeCfg = {
   };
 }
 
-test("REM vectorSearch failure aborts the run with zero side effects and leaves retry possible", async () => {
+test("A failed candidate read aborts the run with zero side effects and leaves retry possible", async () => {
   const workspaceDir = makeTempDir("release731-rem-vector-failure-");
   try {
     const partition = buildRemPartition({
@@ -158,17 +146,7 @@ test("REM vectorSearch failure aborts the run with zero side effects and leaves 
     const failed = await runRemDream(baseArgs({
       db: dbFor(rows, {
         counters,
-        vectorSearch() {
-          return {
-            limit() {
-              return {
-                async toArray() {
-                  throw new Error("vector query unavailable");
-                },
-              };
-            },
-          };
-        },
+        readError: new Error("candidate query unavailable"),
       }),
       partition,
       sink: makeSink(partition, workspaceDir, state, counters),

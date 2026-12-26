@@ -11,6 +11,7 @@ import { readKnowledgePending, trackKnowledgePending } from "../engine/knowledge
 import { createMemoryTools } from "../engine/tools/memory-tools.js";
 import { createStubHost } from "../lib/host-services.js";
 import { channelIdentityUserPrincipal, resolveToolMemoryRequestContext } from "../lib/memory-request-context.js";
+import { computeContentHash, recordKnowledgePromotion } from "../lib/jobs/schicht15-tracker.js";
 import { hashEmbedder } from "./helpers/hash-embedder.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
@@ -32,7 +33,7 @@ const cron = {
 const privateText = "We decided to publish the deployment guide every Thursday.";
 const workspaceText = "We decided to review the release checklist every Friday.";
 
-function fixture(t, { merging = false, mainKey, direct = false } = {}) {
+function fixture(t, { merging = false, mainKey, direct = false, onComplete } = {}) {
   const stateDir = makeTempDir("knowledge-acl-state-");
   const workspaceDir = makeTempDir("knowledge-acl-ws-");
   const calls = [];
@@ -50,6 +51,7 @@ function fixture(t, { merging = false, mainKey, direct = false } = {}) {
     runtime: { llm: {
       async complete(params) {
         calls.push(params);
+        onComplete?.();
         // A complete answer shows the new memories in the body (the tool checks that).
         const prompt = params.messages[0].content;
         const cards = [...prompt.matchAll(/^- category=[^\n]*?: (.+)$/gm)].map((m) => m[1]);
@@ -117,7 +119,7 @@ function fixture(t, { merging = false, mainKey, direct = false } = {}) {
     return row.id;
   };
   return {
-    calls, warnings, debugLogs, infoLogs, db, rows, seed, tool, queue, queuePath, knowledgePath, workspaceIdentity, workspaceDir,
+    baseDbPath: join(stateDir, "db"), sensitivityStore: internals.sensitivityStore, calls, warnings, debugLogs, infoLogs, db, rows, seed, tool, queue, queuePath, knowledgePath, workspaceIdentity, workspaceDir,
     dbLeases: () => dbLeases,
     select: (id) => { selected = rows.get(id); },
     store: (path, params) => path === "memory_store"
@@ -199,6 +201,7 @@ for (const [label, ctx, trigger, logFields] of [
   ["unproved sender in an unknown chat", { ...owner, sessionKey: "agent:curator:main", agentAccountId: undefined }, undefined, "chat=unknown, sender=yes, background=no, owner=n/a"],
   ["unproved sender in owner DM", { ...owner, agentAccountId: undefined }, undefined, "chat=direct, sender=yes, background=no, owner=n/a"],
   ["inbound turn in a cron session", { ...cron, nativeChannelId: "42" }, "cron", "chat=unknown, sender=no, background=no, owner=n/a"],
+  ["heartbeat with conflicting group topics", { ...cron, sessionKey: "agent:curator:telegram:group:-1:topic:7:thread:8:heartbeat" }, "heartbeat", "chat=group, sender=no, background=yes, owner=n/a"],
   ["heartbeat in a group session", { ...cron, sessionKey: "agent:curator:telegram:group:-1:heartbeat" }, "heartbeat", "chat=group, sender=no, background=yes, owner=n/a"],
   ["inter-session turn targeting a cron key", cron, "user", "chat=unknown, sender=no, background=no, owner=n/a"],
   ["inter-session turn targeting an owner DM", { ...owner, requesterSenderId: undefined, nativeChannelId: undefined }, "user", "chat=direct, sender=no, background=no, owner=n/a"],
@@ -297,7 +300,7 @@ test("prunes a mixed old queue and excludes ACL-denied and inactive sources from
   for (const row of excluded) assert.ok(!prompt.includes(row.text), row.text);
   const knowledge = readFileSync(f.knowledgePath, "utf8");
   for (const id of ids) assert.ok(!knowledge.includes(id), id);
-  assert.deepEqual(new Set(f.queue()), new Set(ids.slice(7)));
+  assert.deepEqual(new Set(f.queue()), new Set(ids.slice(7, 9)));
 });
 
 for (const note of [undefined, "Wöchentliche Wartung"]) {
@@ -356,3 +359,356 @@ test("the proved owner can curate with a note and an empty queue", async (t) => 
   assert.equal(f.calls.length, 1);
   assert.equal(existsSync(f.knowledgePath), true);
 });
+
+for (const patch of [{ status: "deleted" }, { text: "Corrected" }, { scope: "user" }]) {
+  test("T2-3 discards a nightly draft when its source changes " + JSON.stringify(patch), async t => {
+    const f = fixture(t, { onComplete: () => Object.assign(f.rows.get(id), patch) });
+    const id = f.seed({});
+    const result = await f.promote(cron, { trigger: "cron" });
+    assert.match(result.content[0].text, /sources changed/);
+    assert.equal(existsSync(f.knowledgePath), false);
+    assert.deepEqual(f.queue(), [id]);
+  });
+}
+
+test("T2-4/T2-19 checks sidecar and lifecycle and reaches the second UUID page", async t => {
+  const f = fixture(t);
+  const good = f.seed({ text: workspaceText });
+  const denied = f.seed({ sensitivity: "banal" });
+  t.mock.method(f.sensitivityStore, "lookup", id => id === denied ? { sensitivity: "confidential" } : null);
+  const waiting = f.seed({ status: "conflict" });
+  const pending = Array.from({ length: 101 }, () => f.seed({ status: "archived" }, { pending: false }));
+  const state = JSON.parse(readFileSync(f.queuePath, "utf8"));
+  state.pending.unshift(...pending.map(memoryId => ({ sourceAgent: agentId, memoryId, importance: 1 })));
+  writeFileSync(f.queuePath, JSON.stringify(state));
+  const result = await f.promote(cron, { trigger: "cron" });
+  assert.match(result.content[0].text, /1 memories integrated/);
+  assert.ok(readFileSync(f.knowledgePath, "utf8").includes(good));
+  assert.deepEqual(f.queue(), [waiting]);
+});
+
+test("N59-C-5 a memory whose verdict was lost stays out of KNOWLEDGE.md and queued until it is judged again", async t => {
+  const f = fixture(t);
+  const good = f.seed({ text: workspaceText });
+  const lost = f.seed({ sensitivity: "personal", sensitivitySource: "rules" });
+  let verdict = { sensitivity: "confidential", source: "rules", lost: true };
+  const asked = [];
+  t.mock.method(f.sensitivityStore, "lookup", id => id === lost ? verdict : null);
+  t.mock.method(f.sensitivityStore, "enqueue", row => { asked.push(row.id); });
+  const result = await f.promote(cron, { trigger: "cron" });
+  assert.match(result.content[0].text, /1 memories integrated/);
+  const text = readFileSync(f.knowledgePath, "utf8");
+  assert.ok(text.includes(good));
+  assert.ok(!text.includes(privateText), "nothing of it is written");
+  assert.ok(!f.calls.some(call => call.messages[0].content.includes(privateText)), "nothing of it is sent");
+  assert.deepEqual(f.queue(), [lost]);
+  assert.ok(asked.includes(lost));
+  verdict = { sensitivity: "banal", source: "llm", full: true };
+  await f.promote(cron, { trigger: "cron", callId: "second" });
+  assert.ok(readFileSync(f.knowledgePath, "utf8").includes(lost));
+  assert.deepEqual(f.queue(), []);
+});
+
+test("N60-C-1/N60-C-3 memories whose verdict may be lost or is only assumed wait for one, the others are promoted", async t => {
+  const f = fixture(t);
+  const good = f.seed({ text: workspaceText });
+  const unjudged = f.seed({ sensitivity: "personal", sensitivitySource: "rules" });
+  const assumed = f.seed({ text: "We decided to archive the meeting notes every Monday.", sensitivity: "confidential", sensitivitySource: "" });
+  mkdirSync(join(f.baseDbPath, "_sensitivity"), { recursive: true });
+  writeFileSync(join(f.baseDbPath, "_sensitivity", "verdicts.jsonl"),
+    `${JSON.stringify({ id: good, sensitivity: "banal", at: 1, full: true })}\n${"\0".repeat(40)}\n`);
+  const result = await f.promote(cron, { trigger: "cron" });
+  assert.match(result.content[0].text, /1 memories integrated/);
+  assert.deepEqual(new Set(f.queue()), new Set([unjudged, assumed]));
+  assert.ok(!f.calls.some(call => call.messages[0].content.includes(privateText)), "nothing of it is sent");
+  const { classified } = await f.sensitivityStore.processBatch({
+    complete: async messages => JSON.stringify(Object.fromEntries([...messages[1].content.matchAll(/\[([^\]]+)\]/g)].map(match => [match[1], "banal"]))),
+  });
+  assert.equal(classified, 2);
+  await f.promote(cron, { trigger: "cron", callId: "second" });
+  const text = readFileSync(f.knowledgePath, "utf8");
+  assert.ok(text.includes(unjudged) && text.includes(assumed));
+  assert.deepEqual(f.queue(), []);
+});
+
+test("T2-18 preserves corrupt queues and replays deferred additions after lock release", async t => {
+  const f = fixture(t);
+  const one = f.seed({});
+  const original = readFileSync(f.queuePath);
+  writeFileSync(f.queuePath, "{broken");
+  const two = f.seed({});
+  assert.equal(readFileSync(f.queuePath, "utf8"), "{broken");
+  writeFileSync(f.queuePath, original);
+  const { tryAcquireOwnedLock } = await import("../lib/registry-lock.js");
+  const lock = tryAcquireOwnedLock(join(dirname(f.queuePath), "knowledge-pending.lock"));
+  const three = f.seed({});
+  lock.release();
+  assert.deepEqual(new Set(f.queue()), new Set([one, two, three]));
+  assert.equal(f.queue().length, 3);
+});
+
+for (const workspaceKey of [undefined, "host-workspace"]) test("U4-4 nightly cleanup removes promoted IDs and content hashes without a new integration, key=" + (workspaceKey || "directory"), async t => {
+  const f = fixture(t);
+  const id = f.seed({ category: "fact", importance: 0.5 });
+  f.seed({ category: "fact", importance: 0.5 });
+  recordKnowledgePromotion(f.workspaceDir, f.workspaceDir, agentId, id, computeContentHash(f.rows.get(id)));
+  const result = await f.promote({ ...cron, workspaceKey }, { trigger: "cron" });
+  assert.equal(result.content[0].text, "No pending memories to integrate into KNOWLEDGE.md.");
+  assert.deepEqual(f.queue(), []);
+  assert.equal(f.calls.length, 0);
+  assert.equal(existsSync(f.knowledgePath), false);
+});
+
+test("U2-7/T2-3 holds the selected source through the final read and file write", async t => {
+  const { withMemoryWriteLock } = await import("../lib/memory-write-lock.js");
+  let final = false;
+  const start = Promise.withResolvers();
+  const f = fixture(t, { onComplete: () => { final = true; } });
+  const id = f.seed({});
+  const change = start.promise.then(() => withMemoryWriteLock([id], () => existsSync(f.knowledgePath)));
+  const query = f.db.table.query;
+  f.db.table.query = () => ({ where: where => ({ toArray: async () => {
+    const rows = await query().where(where).toArray();
+    if (final) start.resolve();
+    return rows;
+  } }) });
+  await f.promote(cron, { trigger: "cron" });
+  assert.equal(await change, true);
+});
+
+test("U2-14 ignores repeated promotions and prunes a leftover stamp by hash", async t => {
+  const f = fixture(t);
+  const id = f.seed({});
+  await f.promote(cron, { trigger: "cron" });
+  trackKnowledgePending(f.workspaceDir, { memoryId: id, sourceAgent: agentId }, f.rows.get(id));
+  assert.deepEqual(f.queue(), []);
+  f.seed({});
+  await f.promote(cron, { trigger: "cron", callId: "again" });
+  assert.deepEqual(f.queue(), []);
+  assert.equal(f.calls.length, 1);
+});
+
+for (const path of ["memory_store", "storeMemoryFromToolParams"]) test(path + " U2-15 keeps finite TTL out of KNOWLEDGE", async t => {
+  const f = fixture(t);
+  const result = await f.store(path, { text: privateText, category: "decision", importance: .95, ttl: "short" });
+  assert.equal(result.details.action, "stored");
+  assert.deepEqual(f.queue(), []);
+  f.seed({ expiresAt: BigInt(Date.now() + 100000) });
+  await f.promote(cron, { trigger: "cron" });
+  assert.deepEqual(f.queue(), []);
+  assert.equal(f.calls.length, 0);
+});
+
+for (const path of ["memory_store", "storeMemoryFromToolParams"]) test(path + " U2-11 settles one insert, log and promotion", async t => {
+  const { TimeoutError } = await import("../lib/with-timeout.js");
+  const f = fixture(t);
+  const gate = Promise.withResolvers();
+  let inserts = 0;
+  f.db.store = async row => {
+    inserts++;
+    throw new TimeoutError("MemoryDB.store", 1, gate.promise.then(() => f.rows.set(row.id, row)));
+  };
+  const write = () => f.store(path, { text: privateText, category: "decision", importance: .95 });
+  assert.match((await write()).content[0].text, /timed out/);
+  const retry = write();
+  await new Promise(resolve => setImmediate(resolve));
+  gate.resolve();
+  const result = await retry;
+  assert.equal(result.details.action, "duplicate");
+  assert.equal(inserts, 1);
+  assert.deepEqual(f.queue(), [result.details.id]);
+  assert.equal(readFileSync(join(dirname(f.queuePath), "curation-log.jsonl"), "utf8").trim().split("\n").length, 1);
+});
+
+for (const stage of [1, 2, 3]) {
+  test(`scheduled knowledge_update reports unavailable sources on read ${stage} and keeps pending entries`, async t => {
+    const f = fixture(t);
+    const id = f.seed({});
+    let reads = 0;
+    if (stage === 1) f.db.init = async () => false;
+    f.db._read = async query => {
+      if (++reads === stage) throw new Error("private-db-detail");
+      return query;
+    };
+    const result = await f.promote(cron, { trigger: "cron" });
+    assert.match(result.content[0].text, /failed.*sources_unavailable/);
+    assert.doesNotMatch(JSON.stringify([result, f.warnings, f.infoLogs]), /private-db-detail|no_pending/);
+    assert.deepEqual(f.queue(), [id]);
+    assert.equal(f.calls.length, stage === 3 ? 1 : 0);
+    assert.equal(existsSync(f.knowledgePath), false);
+  });
+}
+
+test("nightly integration leaves the queue and damaged promotion state intact", async t => {
+  const f = fixture(t);
+  const id = f.seed({});
+  const path = join(f.workspaceDir, "run-state.json");
+  const raw = '{"otherJob":42,';
+  writeFileSync(path, raw);
+  const result = await f.promote(cron, { trigger: "cron" });
+  assert.match(result.content[0].text, /sources_unavailable/);
+  assert.deepEqual(f.queue(), [id]);
+  assert.equal(f.calls.length, 0);
+  assert.equal(existsSync(f.knowledgePath), false);
+  assert.equal(readFileSync(path, "utf8"), raw);
+});
+
+test("V4-9 directory-only retries and nightly cleanup recognize historical host promotions", async t => {
+  const f = fixture(t);
+  const id = f.seed({ category: "fact", importance: 0.5 });
+  const row = f.rows.get(id);
+  const hash = computeContentHash(row);
+  recordKnowledgePromotion(f.workspaceDir, "host:workspace", agentId, id, hash);
+  trackKnowledgePending(f.workspaceDir, { memoryId: randomUUID(), sourceAgent: agentId }, row);
+  assert.deepEqual(f.queue(), [id]);
+  await f.promote(cron, { trigger: "cron" });
+  assert.deepEqual(f.queue(), []);
+  assert.equal(f.calls.length, 0);
+  trackKnowledgePending(f.workspaceDir, { memoryId: id, sourceAgent: "other" }, row);
+  assert.deepEqual(f.queue(), [id]);
+});
+
+test("V4-9 new promotions use the workspace directory even with a host key", async t => {
+  const f = fixture(t);
+  const id = f.seed({ category: "fact", importance: 0.5 });
+  await f.promote({ ...cron, workspaceKey: "host:workspace" }, { trigger: "cron" });
+  const state = JSON.parse(readFileSync(join(f.workspaceDir, "run-state.json"), "utf8"));
+  assert.deepEqual(state.promotedKnowledge["schicht15:" + f.workspaceDir + ":" + agentId]?.ids, [id]);
+});
+
+test("V2-17: resume a published batch and clean up without another model call", async t => {
+  const { createHash } = await import("node:crypto");
+  const { prepareKnowledgeCommit, readPromotedKnowledgeIds } = await import("../lib/jobs/schicht15-tracker.js");
+  const f = fixture(t, { direct: true });
+  const ids = [f.seed({}), f.seed({ text: workspaceText })];
+  const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const body = privateText + "\n" + workspaceText;
+  prepareKnowledgeCommit(f.workspaceDir, f.workspaceDir, agentId, [...f.rows.values()], Date.now(), digest(null), digest(body));
+  mkdirSync(dirname(f.knowledgePath), { recursive: true });
+  writeFileSync(f.knowledgePath, "changed");
+  await f.promote();
+  assert.deepEqual(new Set(f.queue()), new Set(ids));
+  writeFileSync(f.knowledgePath, body);
+  await f.promote();
+  assert.deepEqual(f.queue(), []);
+  assert.deepEqual(readPromotedKnowledgeIds(f.workspaceDir, f.workspaceDir, agentId).ids, ids);
+  assert.equal(f.calls.length, 0);
+});
+
+test("N15-2-2 external KNOWLEDGE edit does not wedge commit intent, and needsApproval resumes published commits", async t => {
+  const { createHash } = await import("node:crypto");
+  const { prepareKnowledgeCommit, readPromotedKnowledgeIds } = await import("../lib/jobs/schicht15-tracker.js");
+  let tamper = true;
+  let f1;
+  f1 = fixture(t, {
+    direct: true,
+    onComplete() {
+      if (!tamper) return;
+      tamper = false;
+      mkdirSync(dirname(f1.knowledgePath), { recursive: true });
+      writeFileSync(f1.knowledgePath, "# External edit\n");
+    },
+  });
+  const id1 = f1.seed({});
+  const first = await f1.promote();
+  assert.match(first.content[0].text, /sources changed|Knowledge file changed/i);
+  // Next run must NOT fail with "Knowledge commit conflict" — intent was never left wedged.
+  const second = await f1.promote();
+  assert.match(second.content[0].text, /KNOWLEDGE\.md updated/);
+  assert.deepEqual(readPromotedKnowledgeIds(f1.workspaceDir, f1.workspaceDir, agentId).ids, [id1]);
+
+  // needsApproval === true: an already-published knowledgeCommit is stamped before proposing.
+  const f2 = fixture(t, { direct: false });
+  const id2 = f2.seed({});
+  const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const body = "# Knowledge\n\n- " + privateText;
+  mkdirSync(dirname(f2.knowledgePath), { recursive: true });
+  writeFileSync(f2.knowledgePath, body);
+  prepareKnowledgeCommit(f2.workspaceDir, f2.workspaceDir, agentId, [...f2.rows.values()], Date.now(), digest(null), digest(body));
+  const res = await f2.promote();
+  assert.equal(f2.calls.length, 0, "already-published batch must not be re-sent to the LLM in needsApproval mode");
+  assert.deepEqual(readPromotedKnowledgeIds(f2.workspaceDir, f2.workspaceDir, agentId).ids, [id2]);
+  assert.match(res.content[0].text, /nothing|no pending|already/i);
+});
+
+for (const path of ["memory_store", "storeMemoryFromToolParams"]) {
+  test(path + " V2-7: a delayed search cannot repeat a completed insert", async t => {
+    const f = fixture(t);
+    const slow = Promise.withResolvers(), started = Promise.withResolvers();
+    let searches = 0;
+    f.db.findSimilar = async () => {
+      if (++searches === 1) { started.resolve(); await slow.promise; }
+      return [];
+    };
+    const store = () => f.store(path, { text: privateText, category: "decision", importance: .95 });
+    const first = store();
+    await started.promise;
+    const second = await store();
+    slow.resolve();
+    assert.equal((await first).details.id, second.details.id);
+    assert.equal(f.rows.size, 1);
+  });
+  for (const fields of [{ type: "zugang_passwort", confirmed: true }, { memoryKind: "wiki" }]) {
+    test(path + " V2-4/V2-20 isolates " + JSON.stringify(fields), async t => {
+      const f = fixture(t, { merging: true });
+      const id = f.seed({ ...fields, sessionKey: owner.sessionKey, storedBy: agentId }, { pending: false });
+      f.db.findSimilar = async () => [{ entry: f.rows.get(id), score: 1 }];
+      f.select(id);
+      const result = await f.store(path, { text: privateText, scope: "agent-private" });
+      assert.equal(result.details.action, "stored");
+      assert.equal(f.calls.length, 0);
+    });
+  }
+}
+
+test("N29-2-1 preserves a concurrent edit while the knowledge intent is queued", async t => {
+  const { atomicJsonUpdate } = await import("../lib/atomic-json.js");
+  let queued;
+  const f = fixture(t, { direct: true, onComplete() {
+    queued ??= atomicJsonUpdate(join(f.workspaceDir, "run-state.json"), async state => {
+      mkdirSync(dirname(f.knowledgePath), { recursive: true });
+      writeFileSync(f.knowledgePath, "User edit");
+      return state;
+    });
+  } });
+  const id = f.seed({});
+  const result = await f.promote();
+  await queued;
+  assert.match(result.content[0].text, /knowledge_update failed/);
+  assert.equal(readFileSync(f.knowledgePath, "utf8"), "User edit");
+  assert.deepEqual(f.queue(), [id]);
+  assert.equal(JSON.parse(readFileSync(join(f.workspaceDir, "run-state.json"))).knowledgeCommit, undefined);
+  assert.match((await f.promote()).content[0].text, /KNOWLEDGE\.md updated/);
+});
+
+for (const path of ["memory_store", "storeMemoryFromToolParams"]) {
+  test("N29-2-6 curation records lengths without text for " + path, async t => {
+    const f = fixture(t);
+    const result = await f.store(path, { text: privateText, category: "decision", importance: .95 });
+    f.db.findSimilar = async () => [{ entry: f.rows.get(result.details.id), score: 1 }];
+    await f.store(path, { text: privateText, category: "decision", importance: .95 });
+    const raw = readFileSync(join(f.workspaceDir, ".adaptive-learning", "curation-log.jsonl"), "utf8");
+    assert.ok(!raw.includes(privateText));
+    const events = raw.trim().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(events.map(event => event.event), ["memory.stored", "memory.rejected_duplicate"]);
+    assert.ok(events.every(event => event.textLength === privateText.length));
+  });
+}
+
+for (const [name, change] of [
+  ["outdated text", { text: "We decided to publish the deployment guide every Monday.", updatedAt: 1 }],
+  ["the same text", { memoryStrength: 0.5, updatedAt: 1 }],
+]) {
+  test(`N58-E-1 a queued id with a second row (${name}) is integrated once and holds nothing up`, async t => {
+    const f = fixture(t);
+    const other = "We decided to keep invoices for ten years in the archive.";
+    const twin = f.seed({ text: privateText, createdAt: 2_000, updatedAt: 3_000 });
+    f.seed({ text: other, createdAt: 2_001 });
+    f.rows.set("older version", { ...f.rows.get(twin), ...change });
+    const result = await f.promote(cron, { trigger: "cron" });
+    assert.match(result.content[0].text, /2 memories integrated/);
+    assert.deepEqual([f.calls.length, f.queue()], [1, []]);
+    const lines = readFileSync(f.knowledgePath, "utf8").split("\n").filter(line => line.startsWith("- We decided"));
+    assert.deepEqual(lines.sort(), [`- ${other}`, `- ${privateText}`].sort());
+  });
+}

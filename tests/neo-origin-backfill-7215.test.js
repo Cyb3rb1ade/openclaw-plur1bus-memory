@@ -29,7 +29,6 @@ import {
   checkSnapshotCovers,
   createRunKeyResolver,
   createTurnHashResolver,
-  isGatewayProcessArgs,
   neoTurnId,
   parseArgs,
   planIndexOnlyBackfill,
@@ -40,9 +39,10 @@ import {
   runNeoOriginBackfill,
   scanLegacyTrajectories,
 } from "../scripts/neo-origin-backfill.mjs";
+import { isGatewayProcessArgs } from "../scripts/lib/gateway-process.mjs";
 
-const DIRECT = "agent:main:telegram:default:direct:55736530:thread:55736530:64373";
-const GROUP = "agent:main:telegram:group:-1003839640481:topic:5778";
+const DIRECT = "agent:main:telegram:default:direct:55500111:thread:55500111:64373";
+const GROUP = "agent:main:telegram:group:-1003830000333:topic:5778";
 const MAIN = "agent:main:main";
 const CRON = "agent:main:cron:job-1:run:run-cron";
 const OTHER_DIRECT = "agent:main:telegram:default:direct:999";

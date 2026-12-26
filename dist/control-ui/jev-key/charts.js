@@ -115,7 +115,8 @@ export function renderPipelineDiagram(doc, {
 }) {
   const health = status.memoryHealth || {};
   const byAgent = Array.isArray(health.cards?.byAgent) ? health.cards.byAgent : [];
-  const totalCards = byAgent.reduce((sum, entry) => sum + (Number.isSafeInteger(entry?.cards) ? entry.cards : 0), 0);
+  const counted = byAgent.filter((entry) => Number.isSafeInteger(entry?.cards));
+  const totalCards = counted.length ? counted.reduce((sum, entry) => sum + entry.cards, 0) : null;
 
   const captureCard = findCard(featureCards, "capture");
   const recallCard = findCard(featureCards, "recall");
@@ -772,7 +773,7 @@ export function renderCapacityGauges(doc, { gc = {}, pressure = null, t, lang = 
 
   const gcAgents = Array.isArray(gc.agents) ? gc.agents : [];
   const ranked = gcAgents
-    .filter((a) => a && typeof a.id === "string")
+    .filter((a) => a && typeof a.id === "string" && a.cards !== null) // null: count unknown, not 0 %
     .map((a) => {
       const countPct = Number.isFinite(a.usedPct) ? a.usedPct : (gc.maxMemoryCount ? Math.round(((a.cards || 0) / gc.maxMemoryCount) * 100) : null);
       const sizePct = typeof a.dbSizeMb === "number" && gc.maxDbSizeMb ? Math.round((a.dbSizeMb / gc.maxDbSizeMb) * 100) : null;
@@ -910,11 +911,11 @@ export function renderSupersessionChart(doc, { supersessionRecall, t, lang = "en
     const avgW = Math.max(3, Math.round((avg / maxMs) * barW));
     const maxPos = barX + Math.min(barW, Math.round((max / maxMs) * barW));
     const tone = toPct >= 10 ? "var(--pb-danger)" : toPct > 0 ? "var(--pb-warn)" : "var(--pb-info)";
-    const bfEligible = Number(row.backfill?.eligibleRows) || 0;
-    const bfChecked = Number(row.backfill?.checkedRows) || 0;
-    const bfPct = bfEligible > 0 ? Math.min(100, Math.round((bfChecked / bfEligible) * 100)) : 0;
+    // The job counts eligible rows among the checked ones and knows no total, so there is no percentage before it is done.
+    const bfDone = row.backfill?.done === true;
+    const bfText = bfDone ? t("chartBackfillDone") : t("chartBackfillChecked", { n: formatNumber(Number(row.backfill?.checkedRows) || 0, lang) });
 
-    const tip = `${row.agentId}: avg ${avg.toFixed(1)} ms · max ${Math.round(max)} ms · timeouts ${toPct.toFixed(1)}% (${row.timeouts ?? 0}/${row.recalls ?? 0})${row.backfill ? ` · backfill ${bfPct}% (${bfChecked}/${bfEligible})` : ""}`;
+    const tip = `${row.agentId}: ${t("colAvg")} ${avg.toFixed(1)} ms · ${t("colMax")} ${Math.round(max)} ms · ${t("colTimeouts")} ${toPct.toFixed(1)}% (${row.timeouts ?? 0}/${row.recalls ?? 0})${row.backfill ? ` · ${t("chartBackfillShort")} ${bfText}` : ""}`;
 
     return svgEl(doc, "g", {
       tabindex: "0",
@@ -957,14 +958,14 @@ export function renderSupersessionChart(doc, { supersessionRecall, t, lang = "en
       showBackfill && row.backfill
         ? [
             svgEl(doc, "rect", { x: barX, y: y + 21, width: barW, height: 6, rx: "3", fill: "var(--pb-surface-2)" }),
-            svgEl(doc, "rect", { x: barX, y: y + 21, width: Math.max(2, Math.round((bfPct / 100) * barW)), height: 6, rx: "3", fill: "var(--pb-ok)" }),
+            bfDone ? svgEl(doc, "rect", { x: barX, y: y + 21, width: barW, height: 6, rx: "3", fill: "var(--pb-ok)", "data-backfill-done": row.agentId }) : null,
             svgEl(doc, "text", {
               x: barX + barW + 10,
               y: y + 27,
               fill: "var(--pb-muted)",
               "font-size": "10",
               className: "pb-svg-num",
-              text: `${t("chartBackfillShort")} ${bfPct}% (${formatNumber(row.backfill.callsToday ?? 0, lang)}/d)`,
+              text: `${t("chartBackfillShort")} ${bfText} (${formatNumber(row.backfill.callsToday ?? 0, lang)}/d)`,
             }),
           ]
         : null,
@@ -986,6 +987,7 @@ export function renderSupersessionChart(doc, { supersessionRecall, t, lang = "en
  * -------------------------------------------------------------------------- */
 export function renderSparkline(doc, { values = [], tone = "accent", ariaLabel = "Telemetry trend" }) {
   const nums = (Array.isArray(values) ? values : [])
+    .filter((v) => v !== null && v !== undefined) // unknown sample: no point, never a zero
     .map((v) => Number(v))
     .filter((v) => Number.isFinite(v));
   const series = nums.length === 0 ? [0, 0] : nums.length === 1 ? [nums[0], nums[0]] : nums;
@@ -1024,7 +1026,7 @@ export function renderSparkline(doc, { values = [], tone = "accent", ariaLabel =
     viewBox: `0 0 ${w} ${h}`,
     className: "pb-sparkline",
     role: "img",
-    "aria-label": `${ariaLabel} (${nums.length} samples)`,
+    "aria-label": `${ariaLabel} (${nums.length})`,
     "data-sparkline-samples": String(nums.length),
   },
     svgEl(doc, "defs", null,

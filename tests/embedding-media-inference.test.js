@@ -76,6 +76,26 @@ test("the byte-hash cache answers the same bytes without a request, other bytes 
   assert.notEqual((await provider.embedMedia({ modality: "image", bytes })).vector[0], 99);
 });
 
+test("N57-C-2: probeMedia sends the fixed sample past the cache and passes the endpoint's answer on", async (t) => {
+  let status = 200;
+  const { fake, provider } = await setup(t, {
+    "POST /v1/embeddings": () => (status === 200 ? { json: { data: [{ index: 0, embedding: unitVector(4, 1) }] } } : { status, json: {} }),
+  });
+  await provider.embedMedia({ modality: "image", bytes: mediaProbeJpeg(), mime: "image/jpeg" });
+  assert.deepEqual(await provider.probeMedia({ modality: "image" }), { ok: true });
+  assert.deepEqual(await provider.probeMedia({ modality: "audio" }), { ok: true });
+  const sent = posts(fake);
+  assert.equal(sent.length, 3, "a cached vector of the sample does not answer the probe");
+  assert.deepEqual(sent[1].body.input, sent[0].body.input);
+  assert.equal(sent[2].body.input[0].input_audio.format, "wav");
+  status = 500;
+  assert.deepEqual(await provider.probeMedia({ modality: "image" }), { ok: false, code: "http-500" });
+  assert.deepEqual(await provider.probeMedia({ modality: "video" }), { ok: false, code: "invalid-input" });
+  await provider.shutdown();
+  assert.deepEqual(await provider.probeMedia({ modality: "image" }), { ok: false, code: "shutdown" });
+  assert.equal(posts(fake).length, 4);
+});
+
 test("identical in-flight requests share one call; an error is neither shared as success nor cached", async (t) => {
   let calls = 0;
   let live = false;

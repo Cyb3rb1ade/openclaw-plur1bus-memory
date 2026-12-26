@@ -17,6 +17,7 @@ import { dirname, posix } from "node:path";
 import { raceAbort } from "../../lib/abort.js";
 import { createScopedEmbeddingIpcServer, resolveScopedEmbeddingIpcPaths } from "../../lib/providers/scoped-embedding-ipc.js";
 import { memoryOpError } from "../memory-ops/errors.js";
+import { describeError } from "../../lib/log-redact.js";
 
 /** Fixed prefix of every probe text; the per-engine nonce and an incrementing
  * attempt counter keep it from ever hitting a persisted embedding cache. */
@@ -62,7 +63,7 @@ export function createEmbeddingProbe({ getEmbeddings, getIdentity, logger, clock
       try {
         vector = await getEmbeddings().embedQuery(text);
       } catch (error) {
-        logger.warn(`embedding.probe: provider failed: ${error?.message ?? error}`);
+        logger.warn(`embedding.probe: provider failed: ${describeError(error)}`);
         return failed("provider-failed");
       }
       if (!Array.isArray(vector) && !ArrayBuffer.isView(vector)) return failed("invalid-vector");
@@ -127,7 +128,6 @@ const ABSTRACT_SOCKET_NAME = /^\0[\x21-\x7e]{1,107}$/;
 const NAMED_PIPE_NAME = /^\\\\\.\\pipe\\[A-Za-z0-9._-]{1,200}$/;
 
 const invalidInput = (message) => memoryOpError("invalid-input", message);
-const detailOf = (error) => (error instanceof Error ? error.message : String(error));
 
 /**
  * Validate a caller-supplied IpcAddress (types/engine.d.ts) for `platform`.
@@ -250,7 +250,7 @@ export function createEmbeddingServing({
   };
 
   const startFailed = (error) => {
-    logger.warn(`embedding.serve: start failed: ${detailOf(error)}`);
+    logger.warn(`embedding.serve: start failed: ${describeError(error)}`);
     return memoryOpError("storage", "embedding IPC server failed to start");
   };
 
@@ -260,7 +260,7 @@ export function createEmbeddingServing({
       try {
         await stopActive();
       } catch (error) {
-        logger.warn(`embedding.serve: stop failed: ${detailOf(error)}`);
+        logger.warn(`embedding.serve: stop failed: ${describeError(error)}`);
         throw memoryOpError("storage", "embedding IPC server failed to stop");
       }
       return NOT_SERVING;
@@ -305,7 +305,7 @@ export function createEmbeddingServing({
         if (active?.result !== result) return undefined;
         enqueue(async () => {
           if (active?.result === result) await stopActive();
-        }).catch((error) => logger.warn(`embedding.serve: stop failed: ${detailOf(error)}`));
+        }).catch((error) => logger.warn(`embedding.serve: stop failed: ${describeError(error)}`));
         return undefined;
       },
     });

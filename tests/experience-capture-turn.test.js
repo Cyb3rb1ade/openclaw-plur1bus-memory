@@ -56,6 +56,7 @@ async function captureUnder(raw, extraCfg = {}, hooks = {}) {
     const handler = createTurnCapture({
       cfg,
       baseDbPath,
+      reminderAutoExtract: Boolean(hooks.onReminderSaved),
       neoRoot,
       neoCfg: {},
       neoEnabled: true,
@@ -95,11 +96,11 @@ async function captureUnder(raw, extraCfg = {}, hooks = {}) {
       episodeExtractionLlmCfg: route,
       experienceGate: gate,
     });
-    hooks.beforeCapture?.({ raw, gate });
+    hooks.beforeCapture?.({ raw, gate, db });
     await handler(
-      { success: true, runId: "r-xp", sessionKey: SESSION, messages },
+      { success: true, runId: "r-xp", sessionKey: SESSION, messages: hooks.messages || messages },
       { agentId: "main", sessionKey: SESSION, senderId: "42", workspaceDir: makeTempDir("xp-capture-ws-") },
-      { incognitoClassified: true, agentContext: { origin: "user" }, memoryCtx: { agentId: "main" }, ...(hooks.reminderRuntime ? { reminderRuntime: hooks.reminderRuntime } : {}) },
+      { incognitoClassified: true, onReminderSaved: hooks.onReminderSaved, agentContext: { origin: "user" }, memoryCtx: { agentId: "main" }, ...(hooks.reminderRuntime ? { reminderRuntime: hooks.reminderRuntime } : {}) },
     );
     // Nachlaufende Arbeit (Light Dream, Episoden) laeuft ohne Warteschlange fire-and-forget.
     await new Promise((resolve) => setTimeout(resolve, 150));
@@ -193,4 +194,25 @@ describe("agent_end capture under an experience level", () => {
     assert.equal(lowered.counts.summarize, 0);
     assert.equal(lowered.counts.jev, 0);
   });
+});
+
+it("N49-2-5 wake the reminder sender exactly once after a confirmed late insert", async () => {
+  for (const preInsert of [false, true]) {
+    const saves = [];
+    let inserted;
+    await captureUnder(null, { decisionModel: { provider: "off" } }, {
+      messages: [msg("Please remind me in seven minutes to switch the lamp off.")],
+      beforeCapture({ db }) {
+        db.table = { query() { return this; }, where() { return this; }, limit() { return this; }, async toArray() { return []; } };
+        db.store = async row => {
+          if (row.memoryKind !== "reminder") return;
+          inserted = row.id;
+          throw Object.assign(new Error("timeout"), { label: "MemoryDB.store", preInsert });
+        };
+      },
+      onReminderSaved: (id, saved) => saves.push([id, saved.id]),
+    });
+    assert.ok(inserted);
+    assert.deepEqual(saves, preInsert ? [] : [["main", inserted]]);
+  }
 });

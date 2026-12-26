@@ -603,6 +603,13 @@ describe("Engine.stores.adopt", () => {
     const moved = await genEngine.stores.adopt({ path: genPath, expectedIdentity: genIdentity });
     assert.equal(moved.verdict, "ok");
     assert.equal(moved.identitySource, "probe");
+    if (process.platform !== "win32") {
+      // N59-A-2: the plugin reads a generation behind a link, so its manifest counts here as well.
+      renameSync(genDir, join(genPath, "_g1"));
+      symlinkSync(join(genPath, "_g1"), genDir);
+      const linked = await genEngine.stores.adopt({ path: genPath, expectedIdentity: genIdentity });
+      assert.deepEqual([linked.verdict, linked.identitySource], ["ok", "probe"]);
+    }
     await genEngine.close({ budgetMs: 5_000 });
   });
 });

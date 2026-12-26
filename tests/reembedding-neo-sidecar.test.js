@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 
@@ -141,6 +141,34 @@ describe("Neo sidecar re-embedding (7.27.0)", () => {
     assert.equal(slow.status("mig-1").state, "paused");
   });
 
+  it("N56-C-3: after a pause the speed counts only the rows of the running job", async () => {
+    let clock = 0;
+    let halt = true;
+    const seen = [];
+    const resumed = build({
+      monotonicNow: () => clock,
+      getProvider: async () => ({ embedBatch: async (texts) => {
+        clock += 1000;
+        if (halt) resumed.pause({ id: "mig-1" });
+        return texts.map(newVector);
+      } }),
+      limits: { localBatchSize: 1, remoteBatchSize: 1, minDelayMs: 1 },
+      // The pause after a batch comes after its rows were counted.
+      sleep: async () => { const { rowsDone, rowsPerSec, etaMs } = resumed.status("mig-1"); seen.push({ rowsDone, rowsPerSec, etaMs }); },
+    });
+    await resumed.start({ id: "mig-1", token: confirmation.token });
+    await resumed.whenIdle();
+    assert.equal(resumed.status("mig-1").state, "paused");
+    halt = false;
+    await resumed.start({ id: "mig-1", token: confirmation.token });
+    await resumed.whenIdle();
+    assert.deepEqual(seen, [
+      { rowsDone: 1, rowsPerSec: 1, etaMs: 2000 },
+      { rowsDone: 2, rowsPerSec: 1, etaMs: 1000 },
+      { rowsDone: 3, rowsPerSec: 1, etaMs: null },
+    ]);
+  });
+
   it("blocks the switch until the Neo vectors are re-embedded or skipped", async () => {
     await assert.rejects(sidecar.prepareSwitch(record), { code: "neo_sidecar_pending" });
   });
@@ -149,6 +177,47 @@ describe("Neo sidecar re-embedding (7.27.0)", () => {
     assert.deepEqual(await sidecar.prepareSwitch({ ...record, receipts: {} }), { required: false, mode: "legacy" });
     const empty = build({ listWorkspaces: () => [] });
     assert.deepEqual(await empty.prepareSwitch(record), { required: false });
+  });
+
+  it("does not bypass the switch decision on incomplete inventory", async () => {
+    const broken = build({ openStore: () => { throw new Error("unreadable workspace"); } });
+    await assert.rejects(broken.prepareSwitch(record), { code: "neo_inventory_incomplete" });
+    const live = createNeoStore(neoRoot, "ws");
+    writeFileSync(live.paths.vectorIndex, "{");
+    await assert.rejects(sidecar.prepareSwitch(record), { code: "neo_inventory_incomplete" });
+    assert.equal(readNeoVectorSpaceMarker(live.paths.workspaceDir), null);
+  });
+
+  it("reconciles changed and stale revisions before publishing the private index", async () => {
+    const live = createNeoStore(neoRoot, "ws");
+    await sidecar.start({ id: "mig-1", token: confirmation.token });
+    await sidecar.whenIdle();
+    calls.length = 0;
+    const updated = "Revised statement for the new embedding";
+    live.appendCandidateRevisions([
+      { ...candidate("c-a", "No longer eligible"), stale: true },
+      candidate("c-b", updated),
+    ]);
+    const result = await sidecar.prepareSwitch(record);
+    assert.deepEqual(calls, [1]);
+    assert.deepEqual(result.unmigratedVectors, { [basename(live.paths.workspaceDir)]: 1 });
+    setNeoVectorSpace(neoRoot, TARGET_SPACE);
+    assert.equal(live.vectorIds().has("c-a"), false);
+    assert.deepEqual(live.readVector("c-b"), newVector(updated));
+  });
+
+  it("applies the final embedding limit across all workspaces before any provider call", async () => {
+    await sidecar.start({ id: "mig-1", token: confirmation.token });
+    await sidecar.whenIdle();
+    for (const workspace of ["ws", "ws2"]) {
+      const live = createNeoStore(neoRoot, workspace);
+      const item = { ...candidate("extra", "one extra item"), workspaceKey: workspace };
+      live.appendCandidates([item]);
+      appendNeoVectorsToDir(live.paths.workspaceDir, [{ id: item.id, vector: oldVector(item.id) }]);
+    }
+    calls.length = 0;
+    await assert.rejects(build({ limits: { freezeMaxIds: 1 } }).prepareSwitch(record), { code: "neo_sidecar_incomplete" });
+    assert.deepEqual(calls, []);
   });
 
   it("adopts the new sidecar on switch and restores the old one on revert", async () => {
@@ -262,6 +331,44 @@ describe("Neo sidecar re-embedding (7.27.0)", () => {
       await guarded.whenIdle();
       return guarded;
     };
+
+    it("retains the backup if a restore explicitly reports failure", async () => {
+      const guarded = await adoptedSidecar();
+      await guarded.prepareSwitch(record);
+      const negative = build({ openStore: () => ({ restoreVectorSidecar: () => ({ restored: false, reason: "no_backup" }) }) });
+      const result = await negative.revertSwitch(record);
+      assert.equal(result.complete, false);
+      assert.equal(result.failed.length, 1);
+      assert.equal(negative.holdsBackup(record), true);
+      assert.equal((await guarded.revertSwitch(record)).complete, true);
+    });
+
+    it("does not release an existing backup on an unreadable adoption record", async () => {
+      const guarded = await adoptedSidecar();
+      await guarded.prepareSwitch(record);
+      writeFileSync(join(generations, "gen-new", "neo", "state.json"), "{");
+      assert.equal(guarded.holdsBackup(record), true);
+      await assert.rejects(guarded.revertSwitch(record), { code: "neo_revert_incomplete" });
+    });
+
+    it("refuses a corrupt backup index without replacing the live index", async () => {
+      const guarded = await adoptedSidecar();
+      await guarded.prepareSwitch(record);
+      const live = createNeoStore(neoRoot, "ws");
+      const backup = join(generations, "gen-new", "neo-backup", basename(live.paths.workspaceDir), "vector-index.json");
+      const previous = readFileSync(backup);
+      const active = readFileSync(live.paths.vectorIndex);
+      const invalid = JSON.parse(previous);
+      invalid.entries["c-a"].offset = null;
+      for (const contents of ["{", JSON.stringify(invalid), JSON.stringify({ ...invalid, entries: {} })]) {
+        writeFileSync(backup, contents);
+        assert.equal((await guarded.revertSwitch(record)).complete, false);
+        assert.equal(guarded.holdsBackup(record), true);
+        assert.deepEqual(readFileSync(live.paths.vectorIndex), active);
+      }
+      writeFileSync(backup, previous);
+      assert.equal((await guarded.revertSwitch(record)).complete, true);
+    });
 
     it("reports a workspace that cannot be reverted and keeps the backup until a retry succeeds", async () => {
       const guarded = await adoptedSidecar();
@@ -386,6 +493,168 @@ describe("Neo sidecar re-embedding (7.27.0)", () => {
       const discarded = await lifecycle.discard({ id: "mig-1" });
       assert.equal(discarded.removed, true);
       assert.deepEqual(removed, ["gen-new"]);
+    });
+
+    const addCandidate = async (id, statement) => {
+      const live = createNeoStore(neoRoot, "ws");
+      const items = [candidate(id, statement)];
+      live.appendCandidates(items);
+      live.appendEmbeddingQueue(items);
+      await live.drainEmbeddingQueue({ impact: "low", maxItems: 10, embedder: () => [1, 0, 0], dimensions: 3 });
+      return live;
+    };
+    // The workspace write lock of another process: every sidecar change of the switch is refused while it is held.
+    const lockedSidecar = async () => {
+      const lock = { adopt: false, restore: false };
+      const busy = () => { throw Object.assign(new Error("lock deadline exceeded"), { code: "NEO_WRITE_BACKPRESSURE" }); };
+      const locked = build({ openStore: (name, options) => {
+        const store = createNeoStore(neoRoot, name, options);
+        return {
+          ...store,
+          adoptVectorSidecar: (opts) => (lock.adopt ? busy() : store.adoptVectorSidecar(opts)),
+          restoreVectorSidecar: (opts) => (lock.restore ? busy() : store.restoreVectorSidecar(opts)),
+        };
+      } });
+      await locked.start({ id: "mig-1", token: confirmation.token });
+      await locked.whenIdle();
+      return { locked, lock };
+    };
+
+    it("an adoption that failed before its backup leaves nothing to revert", async () => {
+      const { locked, lock } = await lockedSidecar();
+      lock.adopt = true;
+      await assert.rejects(locked.prepareSwitch(record), { code: "NEO_WRITE_BACKPRESSURE" });
+      assert.equal(locked.status("mig-1").revertIncomplete, false);
+      assert.equal(locked.holdsBackup(record), false);
+      assert.equal((await locked.revertSwitch(record)).complete, true);
+      const lifecycle = lifecycleFor(locked, []);
+      lock.adopt = false;
+      assert.equal((await locked.prepareSwitch(record)).adopted, 1);
+      await lifecycle.cancel({ id: "mig-1" });
+      assert.equal(records.get("mig-1").state, "cancelled");
+    });
+
+    it("a restore that was refused as well is retried by the next switch", async () => {
+      const { locked, lock } = await lockedSidecar();
+      lock.adopt = lock.restore = true;
+      await assert.rejects(locked.prepareSwitch(record), { code: "NEO_WRITE_BACKPRESSURE" });
+      assert.equal(locked.status("mig-1").revertIncomplete, true);
+      await assert.rejects(locked.prepareSwitch(record), { code: "neo_revert_incomplete" });
+      lock.adopt = lock.restore = false;
+      assert.equal((await locked.prepareSwitch(record)).adopted, 1);
+    });
+
+    it("a failed second adoption does not put the backup of the first one over newer vectors", async () => {
+      const { locked, lock } = await lockedSidecar();
+      await locked.prepareSwitch(record);
+      assert.equal((await locked.revertSwitch(record)).complete, true);
+      const live = await addCandidate("c-new", "Nach dem ersten Versuch.");
+      lock.adopt = true;
+      await assert.rejects(locked.prepareSwitch(record), { code: "NEO_WRITE_BACKPRESSURE" });
+      assert.equal(live.readVector("c-new")?.length, 3);
+    });
+
+    it("an unreadable marker is no proof that nothing was adopted", async () => {
+      await sidecar.start({ id: "mig-1", token: confirmation.token });
+      await sidecar.whenIdle();
+      await sidecar.prepareSwitch(record);
+      const live = createNeoStore(neoRoot, "ws");
+      writeFileSync(join(live.paths.workspaceDir, "vector-space.json"), "{");
+      const result = await sidecar.revertSwitch(record);
+      assert.equal(result.complete, true);
+      assert.equal(result.reverted, 1);
+      assert.equal(live.readVector("c-a")?.length, 3);
+    });
+
+    it("switches and reverts an index whose offsets left the 4-byte grid after an interrupted append", async () => {
+      const store = createNeoStore(neoRoot, "ws");
+      const indexOf = () => JSON.parse(readFileSync(store.paths.vectorIndex, "utf8"));
+      appendFileSync(join(store.paths.workspaceDir, indexOf().file), Buffer.alloc(6));
+      const live = await addCandidate("c-odd", "Nach dem Abbruch.");
+      const before = indexOf();
+      assert.notEqual(before.entries["c-odd"].offset % 4, 0);
+      await sidecar.start({ id: "mig-1", token: confirmation.token });
+      await sidecar.whenIdle();
+      assert.equal((await sidecar.prepareSwitch(record)).adopted, 1);
+      assert.equal((await sidecar.revertSwitch(record)).complete, true);
+      assert.deepEqual(indexOf(), before);
+      assert.deepEqual(live.readVector("c-odd"), [1, 0, 0]);
+    });
+
+    it("gives an index back that already pointed past its file, but not a file that lost data since", async () => {
+      const store = createNeoStore(neoRoot, "ws");
+      const index = JSON.parse(readFileSync(store.paths.vectorIndex, "utf8"));
+      index.entries["c-c"].offset += 1_200;
+      writeFileSync(store.paths.vectorIndex, JSON.stringify(index));
+      await sidecar.start({ id: "mig-1", token: confirmation.token });
+      await sidecar.whenIdle();
+      await sidecar.prepareSwitch(record);
+      const vectorFile = join(store.paths.workspaceDir, index.file);
+      const complete = readFileSync(vectorFile);
+      writeFileSync(vectorFile, complete.subarray(0, 8));
+      assert.equal((await sidecar.revertSwitch(record)).complete, false);
+      writeFileSync(vectorFile, complete);
+      assert.equal((await sidecar.revertSwitch(record)).complete, true);
+      assert.deepEqual(JSON.parse(readFileSync(store.paths.vectorIndex, "utf8")).entries, index.entries);
+    });
+
+    it("bounds the catch-up behind the gate, keeps finished vectors and never pauses", async (t) => {
+      await sidecar.start({ id: "mig-1", token: confirmation.token });
+      await sidecar.whenIdle();
+      for (const id of ["d-1", "d-2", "d-3"]) await addCandidate(id, `Kandidat ${id} kam spaeter.`);
+      const localRecord = { ...record, target: { ...record.target, fingerprint: { ...record.target.fingerprint, provider: "local-transformers" } } };
+      const stalled = Promise.withResolvers();
+      const hanging = Promise.withResolvers();
+      let clock = 0;
+      let hang = true;
+      const seen = [];
+      const slept = [];
+      const bounded = build({
+        limits: { localBatchSize: 1, freezeMaxMs: 1_000 },
+        monotonicNow: () => clock,
+        sleep: async (ms) => { slept.push(ms); },
+        getProvider: async () => ({ embedBatch: async (texts) => {
+          seen.push(...texts);
+          clock += 100;
+          if (hang && seen.length === 2) { hanging.resolve(); await stalled.promise; }
+          return texts.map(newVector);
+        } }),
+      });
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      let failure = null;
+      const attempt = bounded.prepareSwitch(localRecord, { gateHeldMs: 300 }).catch((error) => { failure = error; });
+      await hanging.promise;
+      t.mock.timers.tick(600);
+      for (let turn = 0; turn < 5; turn++) await new Promise((resolve) => setImmediate(resolve));
+      const endedWhileStalled = failure;
+      stalled.resolve();
+      await attempt;
+      assert.equal(endedWhileStalled?.code, "reembedding_catchup_timeout");
+      assert.equal(endedWhileStalled.retryable, true);
+      const marker = () => readNeoVectorSpaceMarker(createNeoStore(neoRoot, "ws").paths.workspaceDir);
+      assert.equal(marker(), null, "nothing was adopted");
+      hang = false;
+      await assert.rejects(bounded.prepareSwitch(localRecord, { gateHeldMs: 1_000 }), { code: "reembedding_catchup_timeout" });
+      assert.equal(seen.length, 2, "no provider call once the gate time is used up");
+      assert.equal((await bounded.prepareSwitch(localRecord)).adopted, 1);
+      assert.equal(seen.filter((text) => text === seen[0]).length, 1, "a finished vector is not embedded again");
+      assert.deepEqual(slept, []);
+    });
+
+    it("the switch counts the time it already holds the gate", async () => {
+      let clock = 5_000;
+      let held;
+      const switching = { ...record, receipts: { copy: {}, validation: { semanticRecall: true } }, source: { ...record.source, fingerprint: { provider: "local-transformers" } } };
+      const runtime = createReembeddingSwitchRuntime({
+        stateStore: { get: () => switching, transition: async () => switching, update: async () => switching },
+        maintenanceGate: { enter: async () => {}, exit: async () => {} },
+        mutateSelection: async () => {},
+        monotonicNow: () => clock,
+        catchUpSource: async (current) => { clock += 1_234; return current; },
+        prepareNeoSidecar: async (_record, options) => { held = options.gateHeldMs; },
+      });
+      await runtime.switchGeneration({ id: "mig-1", token: confirmation.token });
+      assert.equal(held, 1_234);
     });
 
     it("recovery gives an adopted sidecar of a ready_to_switch migration back after a crash", async () => {

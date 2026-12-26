@@ -19,36 +19,38 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { supersessionMetrics, supersessionRecallSummary, resolveSupersessionConfig } from "../../lib/supersession-recall.js";
 import { buildControlPlaneProjection } from "../../lib/control-plane-projection.js";
-import { buildCriticalReplyCommand } from "../../lib/critical-reply-intent.js";
+import { buildCriticalReplyCommand, extractCriticalRefs } from "../../lib/critical-reply-intent.js";
 import { CRITICAL_BUTTON_NAMESPACE, criticalDecisionLine, parseCriticalButtonPayload } from "../../lib/critical-buttons.js";
-import { assignShortRefs, buildPreview, resolveShortRef, translateType } from "../../lib/critical-review.js";
-import { readGcReport } from "../../lib/dashboard-operations.js";
+import { assignShortRefs, buildPreview, criticalPushRef, isReviewMemory, normalizeShortRef, resolveShortRef, translateType } from "../../lib/critical-review.js";
+import { readLatestGcReport } from "../../lib/dashboard-operations.js";
 import { GUARDED_SETTING_IDS, largestKnownAgentCount, readPluginConfigFile } from "../../lib/dashboard-settings.js";
 import { experienceScopeIds } from "../../lib/setup/experience-webui.js";
 import { emotionEmoji } from "../../lib/emotion.js";
 import { EPISTEMIC_STATUSES, isLegalEpistemicTransition, normalizeEpistemicStatus } from "../../lib/epistemic-status.js";
 import { explainResults, renderExplanation } from "../../lib/explainability.js";
-import { catalogModelIds, configuredAgentIds, grantModelPermission } from "../../lib/featureModels.js";
+import { agentConfigIds, catalogModelIds, configuredAgentIds, grantModelPermission } from "../../lib/featureModels.js";
 import { recordFeedback } from "../../lib/feedback-log.js";
-import { pickTone, resolveLocale, t } from "../../lib/i18n.js";
+import { codeBlock, inlineText, inputErrorText, pickTone, resolveReplyLanguage, t } from "../../lib/i18n.js";
+import { sendTelegramVerbatim } from "../../lib/critical-button-delivery.js";
 import { INPUT_LIMITS, validateCommandArgs, validateCorrectionText, validateSemanticCommandArgs } from "../../lib/input-limits.js";
-import { sanitizeMemoryTextForPrompt } from "../../lib/memory-context-sanitize.js";
-import { resolveHostCommandMemoryContext, resolveSessionOwnerMemoryContext } from "../../lib/memory-request-context.js";
+import { replaceOutsideEmoji, sliceUtf16Safe } from "../../lib/text-utils.js";
+import { resolveHostCommandMemoryContext, resolveMemoryRequestContext, resolveSessionOwnerMemoryContext } from "../../lib/memory-request-context.js";
 import { embeddingDimensionProfiles } from "../../lib/providers/dimensions.js";
 import { checkRuntimePressure } from "../../lib/runtime-pressure-gate.js";
 import { createConfirmation, isAuthorized } from "../../lib/security.js";
 import { normalizeCommandInput } from "../../lib/semantic-input.js";
 import { resolveEffectiveConfig } from "../../lib/setup/config-contract.js";
 import { REVIEW_NAMESPACE } from "../../engine/commands/review-buttons.js";
-import { createReviewQuestions } from "./review-questions.js";
-import { boundTelegramAccountId, deriveDeliveryFromChannelConfig } from "../../lib/setup/feature-cron-plan.js";
+import { createReviewQuestions, provedReviewPeer } from "./review-questions.js";
+import { boundTelegramAccountId, telegramAccountId, telegramDirectInlineButtonsEnabled, telegramReviewOwner } from "../../lib/setup/feature-cron-plan.js";
+import { parseDeliveryRoute } from "../../lib/chat-route.js";
 import { createCompactionRunner, isPartitionId } from "../../lib/setup/control-ui-compaction.js";
 import { registerControlUiRuntime } from "../../lib/setup/control-ui-plugin-runtime.js";
 import { renderDecisionLine } from "../../lib/decision/describe.js";
 import { renderExperienceLine } from "../../lib/setup/experience-onboarding.js";
-import { applyControlUiWriteAction, createCaptureChunkingMutator, createCompactionModelMutator, createPendingCompactionModels, createJevApiKeyMutator, createConfirmationStore, createEmbeddingProfileMutator, createFeatureModelMutator, createChatModelMutator, createFormTokenStore, createRerankerMutator, RERANKER_CHOICES, createExperienceMutator as createControlUiExperienceMutator, createSettingMutator, createKnowledgeBudgetMutator, createTemperamentMutator, rerankerKeyConfigured } from "../../lib/setup/control-ui-write.js";
+import { applyControlUiWriteAction, createCaptureChunkingMutator, createCompactionModelMutator, createPendingCompactionModels, createJevApiKeyMutator, createConfirmationStore, createEmbeddingProfileMutator, createFeatureModelMutator, createChatModelMutator, createFormTokenStore, createRerankerMutator, RERANKER_CHOICES, createExperienceMutator as createControlUiExperienceMutator, createSettingMutator, createKnowledgeBudgetMutator, createTemperamentMutator, rerankerKeyConfigured, rerankerKeyStatus } from "../../lib/setup/control-ui-write.js";
 import { registerFeatureCronNativeDispatch, loadOpenClawPluginSdkRuntime } from "../../lib/setup/feature-cron-plugin-runtime.js";
-import { resolveAgentWorkspaceDir } from "../../lib/setup/memory-host-runtime.js";
+import { hostWorkspaceDir } from "../../lib/setup/memory-host-runtime.js";
 import { describeVaultCandidates, registerObsidianVaultRuntime } from "../../lib/setup/obsidian-vault-plugin-runtime.js";
 import { registerReembeddingRuntime } from "../../lib/setup/reembedding-plugin-runtime.js";
 import { describeReembeddingForDashboard } from "../../lib/setup/reembedding-dashboard.js";
@@ -59,10 +61,11 @@ import { pickMediaProfile } from "./register-media-worker.js";
 import { describeInstance, renderInstanceLine } from "../../lib/local-inference/view.js";
 import { registerSelftestRuntime } from "../../lib/setup/selftest-plugin-runtime.js";
 import { registerWorkspacePolicyRuntime } from "../../lib/setup/workspace-policy-plugin-runtime.js";
-import { appendDestructiveOpLog, safeUuid } from "../../lib/sql-safety.js";
+import { checkAccess } from "../../lib/acl-middleware.js";
+import { appendDestructiveOpLog, hasOpenAudit, isSafeUuid, safeUuid } from "../../lib/sql-safety.js";
 import { FEATURE_WHITELIST, listFeatures, renderFeatureList, renderToggleResult, toggleFeature } from "../../lib/telegram-commands/feature-toggle.js";
-import { parseCorrection, renderCandidateChoice, resolveCandidates, shareFailureCode } from "../../lib/telegram-commands/memory-edit.js";
-import { formatResults as formatMemoryResults, parseMemoryFeedback, parseQuery as parseMemoryQuery, queryMemoryAcrossAccessPools } from "../../lib/telegram-commands/memory-query.js";
+import { confirmsSplit, leadingId, linkedMediaNote, linkedMediaPreviewNote, namesCard, parseCorrection, quotesCard, renderCandidateChoice, resolveCandidates, shareFailureCode } from "../../lib/telegram-commands/memory-edit.js";
+import { formatResults as formatMemoryResults, parseMemoryFeedback, parseQuery as parseMemoryQuery, findMemoryAcrossAccessPools, findOwnSharedCopies, queryMemoryAcrossAccessPools, sharedCopiesNote, withheldNote } from "../../lib/telegram-commands/memory-query.js";
 import { PLUGIN_VERSION } from "../../lib/plugin-meta.js";
 import { readHostSyncEnabled, resolveHostSkillWorkshopState, skillDefaultStatusLine, writeSkillDefaultDismissal } from "../../lib/setup/skill-default.js";
 import { applyForeignDraftAction, discardForeignDraftAction, restoreAndApproveSkillProposal } from "../../lib/setup/skill-workshop-host-actions.js";
@@ -77,16 +80,22 @@ import { registerVoiceModeSwitch } from "./register-voice-mode.js";
 import { applyEpistemicStatusToLanceDb } from "../../engine/store/memory-db.js";
 import { principalFromMemoryContext } from "../../engine/identity/principal.js";
 import { isMemoryOpError } from "../../engine/memory-ops/errors.js";
+import { countPrivateLiveCards } from "../../engine/memory-ops/read.js";
+import { isLive, isSharer } from "../../engine/memory-ops/shared.js";
 import { agentContextFromCommand } from "./turn-principal.js";
 import { liveKnowledgeBudget, livePluginConfig, publishKnowledgeBudget } from "../../engine/config/live-config.js";
 import { createExperienceMutator } from "../../lib/setup/experience-levels.js";
-import { isHumanTurn } from "../../lib/command-origin.js";
+import { decidedByOf, isHumanTurn, isOperatorCommand } from "../../lib/command-origin.js";
 import { applyExperienceOverlay } from "../../lib/setup/experience-overlay.js";
 import {
   LEVEL_BUTTON_NAMESPACE, parseLevelArgs, parseLevelButtonPayload, renderLevelOverview, renderLevelPreview,
   resolveLevelTarget, storedLevel, describeLevelScope, featureLevelNote, levelButtonChannelData,
 } from "../../lib/telegram-commands/experience-level.js";
+import { workspaceUnavailableReply } from "../../engine/commands/command-helpers.js";
 import { describeError } from "../../lib/log-redact.js";
+import { waitForTimeoutSettlement } from "../../lib/with-timeout.js";
+import { chatContextFromSessionKey, createCommandOriginGate } from "../../lib/recall-context.js";
+import { isCurrentMemoryRow, projectRecallEntry } from "../../lib/recall-pipeline.js";
 
 /**
  * The commands on the maintenance root `openclaw plur1bus`: the decision model and the shared inference instance.
@@ -119,6 +128,7 @@ export function registerChatCommands(ctx) {
     collectSkillWorkshopDashboard,
     completePendingConfirmation,
     configuredObsidianWorkspaces,
+    contextWeightingCfg,
     confirmationIndex,
     confirmationStore,
     controlHealth,
@@ -147,6 +157,8 @@ export function registerChatCommands(ctx) {
     localInferenceRuntime = null,
     mediaWorker = null,
     mediaSpaceHandle = null,
+    previewLinkedMedia = null,
+    memoriesOfMessage = null,
     namespaceLayout,
     normalizedEmbeddingCfg,
     obsidianVaultsConfirmed,
@@ -173,6 +185,7 @@ export function registerChatCommands(ctx) {
     resolveConfirmationIdentity,
     runOperatorCommand,
     runPlur1busCommand,
+    sensitivityStore,
     sharedMemoryPool,
     skillActivationDeps,
     skillDefaultMutator = null,
@@ -192,6 +205,11 @@ export function registerChatCommands(ctx) {
 
   // 7.27.0: status (operator.read) and admin (operator.admin) of the shared inference instance; full registration only.
   if (localInferenceRuntime) registerInstanceApi({ api, instance: localInferenceRuntime, logger: host.logger });
+
+  const memoryArchiveRoot = () => {
+    const fromHost = typeof host.capabilities?.memoryArchiveDir === "function" ? host.capabilities.memoryArchiveDir() : "";
+    return typeof fromHost === "string" && fromHost ? fromHost : join(host.stateDir ?? "", "memory", "_archive");
+  };
 
   // 7.27.0 media re-embedding (B1-9): assembled on the first `media reembed` call, behind `mediaSpace.enabled` only (a dynamic import,
   // nothing is loaded or created otherwise). An explicit admin action; nothing starts by itself.
@@ -224,10 +242,7 @@ export function registerChatCommands(ctx) {
         // B1-13b: the actions after the copy (switch, switch back, discard) hard-delete through the lifecycle of the space and audit into the workspace.
         lifecycle: () => mediaSpaceHandle.lifecycle(), seal: (reason) => mediaSpaceHandle.seal?.(reason),
         workspaceDirOf: (agentId) => host.workspaceDir(agentId),
-        archiveDir: () => {
-          const fromHost = typeof host.capabilities?.memoryArchiveDir === "function" ? host.capabilities.memoryArchiveDir() : "";
-          return typeof fromHost === "string" && fromHost ? fromHost : join(host.stateDir ?? "", "memory", "_archive");
-        },
+        archiveDir: memoryArchiveRoot,
         snapshots: () => (host.stateDir ? { stateDir: host.stateDir } : null),
       });
       mediaSpaceHandle.addShutdownHook(() => runtime.shutdown());
@@ -235,6 +250,9 @@ export function registerChatCommands(ctx) {
     })().catch((error) => { mediaReembedPromise = null; throw error; });
     return mediaReembedPromise;
   };
+
+  /** Id of the running media copy job; does not create the runtime (without one nothing runs). */
+  const mediaReembedRunningId = async () => (mediaReembedPromise ? (await mediaReembedPromise)?.runningId() ?? null : null);
 
   // B1-13b: a crash between the commit of a media switch and its probe is decided at gateway start (only behind `mediaSpace.enabled`; the import happens then).
   mediaWorker?.setRecover?.(async () => {
@@ -251,30 +269,50 @@ export function registerChatCommands(ctx) {
       restartRequired: () => mediaSpaceHandle?.restartRequired?.() ?? false,
       builtEpoch: () => mediaSpaceHandle?.builtEpoch?.() ?? null, builtRoom: () => mediaSpaceHandle?.builtRoom?.() ?? null, sealed: () => mediaSpaceHandle?.sealed?.() === true,
       profileState: () => mediaWorker?.profileState?.() ?? null,
+      reembedRunningId: mediaReembedRunningId,
       reembedTargets: async () => {
         if (cfg.mediaSpace?.enabled !== true) return [];
         const [{ normalizeLocalInferenceConfig }] = await Promise.all([import("../../lib/local-inference/config.js")]);
         return normalizeLocalInferenceConfig(cfg.localInference, { embeddingProvider: cfg.embedding?.provider }).embeddingProfiles.filter((profile) => profile.media).map((profile) => profile.id);
       },
       workspaceDirOf: (agentId) => host.workspaceDir(agentId),
-      archiveDir: () => {
-        const fromHost = typeof host.capabilities?.memoryArchiveDir === "function" ? host.capabilities.memoryArchiveDir() : "";
-        return typeof fromHost === "string" && fromHost ? fromHost : join(host.stateDir ?? "", "memory", "_archive");
-      },
+      archiveDir: memoryArchiveRoot,
       snapshots: () => (host.stateDir ? { stateDir: host.stateDir } : null),
-      findLinkedText: async ({ agentId, sourceMessageId }) => {
-        const rows = await pool?.withDb?.(agentId, (db) => db.findCaptureRowsBySourceMessageId(sourceMessageId)) ?? [];
-        return rows.map((row) => row.id);
-      },
+      findLinkedText: async ({ agentId, sourceMessageId }) => (await memoriesOfMessage?.(agentId, sourceMessageId) ?? []).map((row) => row.id),
       forgetText: ({ agentId, id }) => engineMemory.forget(id, { agentId }, { origin: "user", background: false }),
     },
   });
 
   if (typeof api.registerGatewayMethod === "function" && typeof api.registerCli === "function") {
+    let warnedDiscordScope = false;
     registerFeatureCronNativeDispatch({
       api,
       runFeatureCommand: (commandCtx) => runPlur1busCommand(commandCtx),
       runOperatorCommand,
+      pluginConfig: cfg,
+      morning: {
+        enabled: cfg.review?.morningButtons !== false,
+        session: () => host.runtime?.agent?.session,
+        routing: hostRoutingLoader,
+        prove(agent, channel, account, peer) {
+          const proved = provedReviewPeer(api.config, cfg, agent, channel, account, peer);
+          if (proved && channel === "discord" && !warnedDiscordScope
+              && !["per-channel-peer", "per-account-channel-peer"].includes(api.config.session?.dmScope)) {
+            warnedDiscordScope = true;
+            host.logger.warn("PLUR1BUS Discord morning cards require session.dmScope per-channel-peer or per-account-channel-peer");
+          }
+          return proved;
+        },
+        async prepareApp(agentId, { accountId, to }) {
+          // Only prepare the bundle. Webchat has no device-only reply path.
+          const appMorning = resolveMemoryRequestContext({
+            agentId, channel: "webchat", accountId, userId: to, chatId: to, chatKind: "private",
+            workspaceDir: await host.runtime.agent.resolveAgentWorkspaceDir(api.config, agentId),
+          }, { workspaceAliases: memoryWorkspaceAliases, requireUser: true, requireWorkspace: true });
+          return runPlur1busCommand({ ...appMorning, origin: "cron", lang: cfg.language, config: api.config },
+            ["obsidian", "morning-review"], { appMorning, agentContext: { origin: "cron", background: true } });
+        },
+      },
     });
   }
 
@@ -312,6 +350,14 @@ export function registerChatCommands(ctx) {
       },
     });
   }
+
+  // Store errors carry host paths and filter values, and these commands answer
+  // in groups too. Log and reply share the hash, so a report can be traced.
+  const commandFailure = (command, err, locale) => {
+    const error = describeError(err);
+    if (err?.code !== "workspace_disabled") host.logger.warn(`memory-lancedb-namespaced: ${command} command failed: ${error}`);
+    return workspaceUnavailableReply(err, locale) || { text: t(`plur1bus.${command}_failed`, { ...locale, vars: { error } }) };
+  };
 
   // 7.26.0: PLUR1BUS-Erlebnis. Roh-Config zur Laufzeit (nicht die beim Start
   // abgeleitete), damit Anzeige und Vorschau den letzten Wechsel sehen.
@@ -365,28 +411,22 @@ export function registerChatCommands(ctx) {
       const { lang, tone } = resolveCommandLocale(commandCtx);
       const agentId = memoryCtx.agentId;
       const mood = emotionalPool.describe(agentId);
-      let cardCount = null;
-      try {
-        cardCount = await pool.withDb(agentId, async (db) => {
-          // Ein frisch geoeffneter Store hat noch keine Tabelle; ohne
-          // init() stand bei Bernhardine "unknown cards" (09.09.2026).
-          if (!db?.table && typeof db?.init === "function") await db.init();
-          if (!db?.table) return null;
-          return db.table.countRows();
-        });
-      } catch (error) {
-        // DB not available → cardCount stays null
-        host.logger.debug(`memory-lancedb-namespaced: status card count unavailable for agent=${agentId}: ${describeError(error)}`);
-      }
+      const cardCount = await countPrivateLiveCards(pool, agentId, Date.now(), host.logger);
       const { mode, backfill } = resolveSupersessionConfig(cfg.recall?.supersession);
+      const workspace = memoryCtx.workspaceIdentity ? workspacePolicyGuard.decision(memoryCtx) : null;
       const data = collectStatusData({
+        disabledWorkspace: workspace?.policy?.enabled === false ? workspace.policy : null,
+        // An empty table counts 0; null means that the count failed.
+        storeState: workspace?.reason === "migration_switching" ? "switching" : cardCount === null ? "unreadable" : null,
         supersession: mode === "off" ? { mode } : {
           mode, ...supersessionMetrics(baseDbPath, agentId, host.logger, {
             namespace: namespaceLayout?.activeWriteNamespace ?? "", enabled: backfill.enabled,
           }),
         },
         memoryStats: { cardCount, lastUpdateMinutes: null },
-        emotional: mood ? { emoji: emotionEmoji(mood.dominant), label: t(`emotion.${mood.dominant}`, { lang, tone }), intensity: mood.intensity } : null,
+        vaultSync: { enabled: cfg.obsidianBridge?.enabled !== false, vaults: configuredObsidianWorkspaces.length },
+        lang,
+        emotional: mood ? { emoji: emotionEmoji(mood.dominant), label: t(`emotion.${mood.dominant}`, { lang, tone }), intensity: t(`status.mood_${mood.intensity}`, { lang, tone }) } : null,
         llmResultCache: llmResultCache.getMetrics(agentId),
         // Command-Handler kennen nur commandCtx — ein Hook-`ctx` existiert
         // in diesem Scope nicht (ReferenceError "ctx is not defined").
@@ -400,8 +440,7 @@ export function registerChatCommands(ctx) {
       });
       return { text: renderStatus(data, { lang, tone }) };
     } catch (err) {
-      const { lang, tone } = resolveDenialLocale(commandCtx);
-      return { text: t("plur1bus.status_failed", { lang, tone, vars: { error: err?.message || err } }) };
+      return commandFailure("status", err, resolveDenialLocale(commandCtx));
     }
   };
 
@@ -417,7 +456,7 @@ export function registerChatCommands(ctx) {
   const chatConfigCommandsBlocked = () => (cfg.security?.allowChatConfigCommands === false);
 
   const resolveDenialLocale = (commandCtx) => ({
-    lang: resolveLocale({ ctx: commandCtx, messages: commandCtx?.messages || [], fallback: "en" }),
+    lang: resolveReplyLanguage(commandCtx, api.pluginConfig?.language),
     tone: pickTone(null),
   });
   const checkMemoryAuth = (memoryCtx, commandCtx, opts = {}) => {
@@ -434,13 +473,13 @@ export function registerChatCommands(ctx) {
 
   const checkArgsLength = (commandCtx) => {
     const v = validateCommandArgs(commandCtx.args);
-    if (!v.ok) return { text: `❌ ${v.error}` };
+    if (!v.ok) return { text: `❌ ${inputErrorText(v, resolveDenialLocale(commandCtx))}` };
     return null;
   };
 
   const checkSemanticArgsLength = (commandCtx) => {
     const v = validateSemanticCommandArgs(commandCtx.args);
-    if (!v.ok) return { text: `❌ ${v.error}` };
+    if (!v.ok) return { text: `❌ ${inputErrorText(v, resolveDenialLocale(commandCtx))}` };
     return null;
   };
 
@@ -474,23 +513,25 @@ export function registerChatCommands(ctx) {
     try {
       return { ok: true, value: await op() };
     } catch (err) {
-      if (isMemoryOpError(err)) return { ok: false, code: err.code, error: err.message, reason: err.detail?.reason };
+      if (isMemoryOpError(err)) return { ok: false, code: err.code, error: err.message, reason: err.detail?.reason, committed: err.detail?.committed === "true" };
       throw err;
     }
   };
   /**
    * The localized reply for a refused forget/correct: not-found → the
    * command's `*_not_found` key, every other code → the command's `*_failed`
-   * key. A `denied` here arrives after checkAuth already passed (the
+   * key with the cause in the language of the reply. A `denied` here arrives after checkAuth already passed (the
    * principal round trip, e.g. a conflicting workspace identity after a
    * config reload, or a non-user origin), so it is not answered with the
    * whitelist hint of plur1bus.unauthorized; the reason goes to the log
    * (E1-R12 M1).
    */
   const memoryOpFailureReply = (command, outcome, { lang, tone, query }) => {
-    if (outcome.code === "not-found") return { text: t(`plur1bus.${command}_not_found`, { lang, tone, vars: { query } }) };
+    if (outcome.code === "not-found") return { text: t(`plur1bus.${command}_not_found`, { lang, tone, vars: { query: inlineText(query) } }) };
     if (outcome.code === "denied") host.logger.warn(`memory-lancedb-namespaced: /${command} refused by Engine.memory after checkAuth: ${outcome.error}`);
-    return { text: t(`plur1bus.${command}_failed`, { lang, tone, vars: { error: outcome.error } }) };
+    if (outcome.reason === "original-not-live") return { text: t("plur1bus.shared_copy_orphan", { lang, tone, vars: { id: query } }) };
+    const cause = outcome.committed ? (command === "forget" ? "committed_forget" : "committed") : ["storage", "conflict", "denied"].includes(outcome.code) ? outcome.code : "other";
+    return { text: t(`plur1bus.${command}_failed`, { lang, tone, vars: { error: t(`plur1bus.memory_op.${cause}`, { lang, tone }) } }) };
   };
 
   const runFeatureToggle = async (commandCtx, enable, suppliedMemoryCtx = null) => {
@@ -504,7 +545,7 @@ export function registerChatCommands(ctx) {
     const featureName = parseFeatureArg(commandCtx);
     if (!featureName) return { text: renderFeatureList({ lang, tone }) };
     try {
-      const result = toggleFeature(featureName, enable, { lang, tone });
+      const result = toggleFeature(featureName, enable, { lang, tone, logger: host.logger });
       let text = renderToggleResult(result, { lang, tone });
       if (result?.ok) {
         try {
@@ -522,7 +563,8 @@ export function registerChatCommands(ctx) {
       }
       return { text };
     } catch (err) {
-      return { text: t("plur1bus.toggle_failed", { lang, tone, vars: { error: err?.message || err } }) };
+      host.logger.warn(`memory-lancedb-namespaced: feature toggle failed: ${describeError(err)}`);
+      return { text: t("plur1bus.toggle_failed", { lang, tone, vars: { error: describeError(err) } }) };
     }
   };
 
@@ -573,7 +615,7 @@ export function registerChatCommands(ctx) {
       const outcome = await createRerankerMutator({ api })(RERANKER_CHOICES.find((c) => c.id === "local-bge"));
       if (!appendDestructiveOpLog(baseDbPath, {
         op: "experience.localReranker",
-        actor: `${commandCtx?.channel || "chat"}:${memoryCtx.userId || commandCtx?.senderId || "unknown"}`,
+        actor: decidedByOf(commandCtx, `${commandCtx?.channel || "chat"}:${memoryCtx.userId || commandCtx?.senderId || "unknown"}`),
         provider: outcome?.provider ?? "local-transformers",
         via: "chat",
       })) {
@@ -613,7 +655,7 @@ export function registerChatCommands(ctx) {
       const result = await mutate({
         scope: change.scope,
         level: change.level,
-        actor: `${commandCtx?.channel || "chat"}:${memoryCtx.userId || commandCtx?.senderId || "unknown"}`,
+        actor: decidedByOf(commandCtx, `${commandCtx?.channel || "chat"}:${memoryCtx.userId || commandCtx?.senderId || "unknown"}`),
       });
       let text = result.changed
         ? t(change.level ? "plur1bus.level.done_set" : "plur1bus.level.done_reset", { ...locale, vars: { scope: scopeText, level: change.level } })
@@ -622,7 +664,7 @@ export function registerChatCommands(ctx) {
       return { text };
     } catch (writeError) {
       safeWarn(host.logger, "level.write-failed", writeError);
-      return { text: t("plur1bus.level.failed", { ...locale, vars: { error: writeError?.message || String(writeError) } }) };
+      return { text: t("plur1bus.level.failed", locale) };
     }
   };
   const runLevelCommand = async (commandCtx, suppliedMemoryCtx = null, suppliedAgentContext = null) => {
@@ -643,7 +685,7 @@ export function registerChatCommands(ctx) {
         if (denied) return denied;
         const raw = levelRawConfig();
         const groupView = memoryCtx.chatKind !== "private";
-        const rowAgents = Object.keys(raw?.experience?.agents ?? {}).filter((id) => id !== "default");
+        const rowAgents = agentConfigIds(raw?.experience?.agents).filter((id) => id !== "default");
         return {
           text: renderLevelOverview({
             raw,
@@ -694,7 +736,23 @@ export function registerChatCommands(ctx) {
         command: "level",
         targetId: randomUUID(),
       });
-      confirm.payload = { scope: target.scope, type: target.type, agentId: target.agentId, level, chatAgentId: memoryCtx.agentId, ...(commandCtx?.levelOptions?.localReranker && level ? { localReranker: true } : {}) };
+      const boundAccount = boundTelegramAccountId(memoryCtx.agentId, api.config);
+      const normalizedAccount = telegramAccountId(memoryCtx.accountId);
+      // Command authorization already reconciled all supplied route facts.
+      const chatThreadId = memoryCtx.threadId || "";
+      confirm.payload = {
+        scope: target.scope,
+        type: target.type,
+        agentId: target.agentId,
+        level,
+        chatAgentId: memoryCtx.agentId,
+        chatChannel: memoryCtx.channel || "",
+        chatSessionKey: memoryCtx.sessionKey || "",
+        chatAccountId: normalizedAccount || "",
+        chatPeerId: String(memoryCtx.chatId || ""),
+        chatThreadId,
+        ...(commandCtx?.levelOptions?.localReranker && level ? { localReranker: true } : {}),
+      };
       rememberPendingConfirmation(confirmationStore, confirmationIndex, confirm);
       const text = [
         preview,
@@ -702,12 +760,15 @@ export function registerChatCommands(ctx) {
         t("plur1bus.level.confirm_line", { ...locale, vars: { nonce: confirm.nonce } }),
         t("plur1bus.level.cancel_line", { ...locale, vars: { nonce: confirm.nonce } }),
       ].join("\n");
-      const channelData = commandCtx?.channel === "telegram" ? levelButtonChannelData(confirm.nonce, { lang: locale.lang }) : undefined;
+      const allowLevelButtons = commandCtx?.channel === "telegram"
+        && Boolean(boundAccount && normalizedAccount && boundAccount === normalizedAccount)
+        && telegramDirectInlineButtonsEnabled(api.config, normalizedAccount);
+      const channelData = allowLevelButtons ? levelButtonChannelData(confirm.nonce, { lang: locale.lang }) : undefined;
       return channelData ? { text, channelData } : { text };
     } catch (err) {
       const locale = resolveDenialLocale(commandCtx);
       safeWarn(host.logger, "level.command-failed", err);
-      return { text: t("plur1bus.level.failed", { ...locale, vars: { error: err?.message || String(err) } }) };
+      return workspaceUnavailableReply(err, locale) || { text: t("plur1bus.level.failed", locale) };
     }
   };
 
@@ -719,19 +780,26 @@ export function registerChatCommands(ctx) {
     channels: ["telegram", "discord", "slack", "mattermost"],
     handler: runStatusCommand,
   });
+  const featureToggleHandler = (enable) => async (commandCtx) => {
+    try {
+      return await runFeatureToggle(commandCtx, enable);
+    } catch (err) {
+      return commandFailure("toggle", err, resolveDenialLocale(commandCtx));
+    }
+  };
   registerPluginCommand({
     name: "enable",
     description: `PLUR1BUS — Feature enable. Known: ${listFeatures().join(", ")}`,
     acceptsArgs: true,
     channels: ["telegram", "discord", "slack", "mattermost"],
-    handler: (commandCtx) => runFeatureToggle(commandCtx, true),
+    handler: featureToggleHandler(true),
   });
   registerPluginCommand({
     name: "disable",
     description: `PLUR1BUS — Feature disable. Known: ${listFeatures().join(", ")}`,
     acceptsArgs: true,
     channels: ["telegram", "discord", "slack", "mattermost"],
-    handler: (commandCtx) => runFeatureToggle(commandCtx, false),
+    handler: featureToggleHandler(false),
   });
 
   registerPluginCommand({
@@ -740,39 +808,46 @@ export function registerChatCommands(ctx) {
     acceptsArgs: true,
     channels: ["telegram", "discord", "slack", "mattermost"],
     handler: async (commandCtx) => {
-      const deniedLen = checkArgsLength(commandCtx);
-      if (deniedLen) return deniedLen;
-      const memoryCtx = await resolveRegisteredMemoryContext(commandCtx);
-      const denied = await checkAuth(memoryCtx, { chatKind: memoryCtx.chatKind }, commandCtx);
-      if (denied) return denied;
-      const { lang } = resolveCommandLocale(commandCtx);
-      const agentId = memoryCtx.agentId;
-      const sub = (commandCtx.args || "").trim().split(/\s+/)[0]?.toLowerCase() || "list";
-      const rest = (commandCtx.args || "").trim().slice(sub.length).trim();
-      const subCtx = { ...commandCtx, args: rest };
-      let speakerAuth = () => null;
-      if (["name", "confirm", "reject", "clear"].includes(sub)) {
-        const denied = checkMemoryAuth(memoryCtx, commandCtx, { destructive: true });
-        if (denied) return denied;
-        speakerAuth = (ctx, opts) => checkMemoryAuth(memoryCtx, ctx, opts);
-      }
-      switch (sub) {
-        case "name":
-          return runSpeakerNameCommand(subCtx, agentId, speakerAuth, { lang });
-        case "proposals":
-          return runSpeakerProposalsCommand(agentId, { lang });
-        case "confirm":
-          return runSpeakerConfirmCommand(subCtx, agentId, speakerAuth, { lang });
-        case "reject":
-          return runSpeakerRejectCommand(subCtx, agentId, speakerAuth, { lang });
-        case "clear":
-          return runSpeakerClearCommand(subCtx, agentId, speakerAuth, { lang });
-        case "list":
-        default:
-          return runSpeakerListCommand(agentId, { lang });
+      try {
+        return await runSpeakerCommand(commandCtx);
+      } catch (err) {
+        return commandFailure("speaker", err, resolveDenialLocale(commandCtx));
       }
     },
   });
+  const runSpeakerCommand = async (commandCtx) => {
+    const deniedLen = checkArgsLength(commandCtx);
+    if (deniedLen) return deniedLen;
+    const memoryCtx = await resolveRegisteredMemoryContext(commandCtx);
+    const denied = await checkAuth(memoryCtx, { chatKind: memoryCtx.chatKind }, commandCtx);
+    if (denied) return denied;
+    const { lang } = resolveCommandLocale(commandCtx);
+    const agentId = memoryCtx.agentId;
+    const sub = (commandCtx.args || "").trim().split(/\s+/)[0]?.toLowerCase() || "list";
+    const rest = (commandCtx.args || "").trim().slice(sub.length).trim();
+    const subCtx = { ...commandCtx, args: rest };
+    let speakerAuth = () => null;
+    if (["name", "confirm", "reject", "clear"].includes(sub)) {
+      const denied = checkMemoryAuth(memoryCtx, commandCtx, { destructive: true });
+      if (denied) return denied;
+      speakerAuth = (ctx, opts) => checkMemoryAuth(memoryCtx, ctx, opts);
+    }
+    switch (sub) {
+      case "name":
+        return runSpeakerNameCommand(subCtx, agentId, speakerAuth, { lang });
+      case "proposals":
+        return runSpeakerProposalsCommand(agentId, { lang });
+      case "confirm":
+        return runSpeakerConfirmCommand(subCtx, agentId, speakerAuth, { lang });
+      case "reject":
+        return runSpeakerRejectCommand(subCtx, agentId, speakerAuth, { lang });
+      case "clear":
+        return runSpeakerClearCommand(subCtx, agentId, speakerAuth, { lang });
+      case "list":
+      default:
+        return runSpeakerListCommand(agentId, { lang });
+    }
+  };
 
   const resolveRegisteredMemoryContext = (commandCtx, options = {}) => resolveHostCommandMemoryContext(commandCtx, {
     resolveAgentWorkspaceDir: (config, agentId) => host.runtime.agent.resolveAgentWorkspaceDir(config, agentId),
@@ -798,6 +873,30 @@ export function registerChatCommands(ctx) {
         return { available: false };
       }
     },
+  });
+
+  // A disabled workspace reads and writes no memory, whether a command, a
+  // button or a quoted reply asks. Status and policy commands do not call this.
+  const requireEnabledWorkspace = (memoryCtx) => {
+    try {
+      workspacePolicyGuard.requireEnabled(memoryCtx);
+    } catch (error) {
+      // Without a workspace there is no policy that could disable it.
+      if (error?.code !== "workspace_identity_required") throw error;
+    }
+    return memoryCtx;
+  };
+  const resolveEnabledMemoryContext = async (commandCtx, options = {}) =>
+    requireEnabledWorkspace(await resolveRegisteredMemoryContext(commandCtx, options));
+
+  /** What this command may show in this chat; null when nothing is withheld. */
+  const commandOriginGate = (commandCtx, memoryCtx) => createCommandOriginGate({
+    memoryCtx,
+    operator: isOperatorCommand(commandCtx),
+    contextWeightingCfg,
+    sensitivityStore,
+    owners: cfg.recall?.contextWeighting?.owners,
+    hostConfig: host.config?.(),
   });
 
   // An operator names a session; a direct chat session resolves to the
@@ -945,12 +1044,7 @@ export function registerChatCommands(ctx) {
     const setReranker = createRerankerMutator({ api });
     const setEmbeddingProfile = createEmbeddingProfileMutator({ api });
     const keyConfigured = (provider = null) => rerankerKeyConfigured(cfg, process.env, provider);
-    const keyStatus = () => ({
-      cohere: keyConfigured("cohere"),
-      jina: keyConfigured("jina"),
-      voyage: keyConfigured("voyage"),
-      remote: true,
-    });
+    const keyStatus = () => rerankerKeyStatus(cfg, process.env);
     // LanceDB fragment compaction per private partition, one at a time.
     // Only ids the health scan listed are accepted. The db-adapter owns
     // optimizeTable (the pool leases raw MemoryDB instances, which do
@@ -1245,7 +1339,7 @@ export function registerChatCommands(ctx) {
         const mediaReembed = cfg.mediaSpace?.enabled === true && mediaSpaceHandle ? await (async () => {
           try {
             const { readReembedStatus } = await import("../../lib/media/reembed-status.js");
-            return readReembedStatus({ baseDbPath, builtEpoch: mediaSpaceHandle.builtEpoch?.() ?? null, builtRoom: mediaSpaceHandle.builtRoom?.() ?? null, sealed: mediaSpaceHandle.sealed?.() === true });
+            return readReembedStatus({ baseDbPath, builtEpoch: mediaSpaceHandle.builtEpoch?.() ?? null, builtRoom: mediaSpaceHandle.builtRoom?.() ?? null, sealed: mediaSpaceHandle.sealed?.() === true, runningId: await mediaReembedRunningId() });
           } catch (error) {
             safeDebug(host.logger, "media.projection.reembed", error);
             return null;
@@ -1327,8 +1421,7 @@ export function registerChatCommands(ctx) {
             return collectSkillWorkshopDashboard();
           })(),
           health: await controlHealth.snapshot(),
-          // The gc job runs from the main agent and reports on every agent.
-          gcReport: readGcReport(resolveAgentWorkspaceDir(api.config, "main")),
+          gcReport: readLatestGcReport(await Promise.all(["main", ...configuredAgentIds(api.config)].map((id) => hostWorkspaceDir(host, api.config, id)))),
           pressure: checkRuntimePressure(cfg.runtime || {}),
           healthWatch: {
             llmFailures: llmFailureRecorder?.snapshot() ?? null,
@@ -1366,22 +1459,24 @@ export function registerChatCommands(ctx) {
     try {
       const deniedLen = checkSemanticArgsLength(commandCtx);
       if (deniedLen) return deniedLen;
-      const memoryCtx = suppliedMemoryCtx || await resolveRegisteredMemoryContext(commandCtx);
+      const memoryCtx = suppliedMemoryCtx ? requireEnabledWorkspace(suppliedMemoryCtx) : await resolveEnabledMemoryContext(commandCtx);
       const denied = await checkAuth(memoryCtx, { chatKind: memoryCtx.chatKind }, commandCtx);
       if (denied) return denied;
       const { lang, tone } = resolveCommandLocale(commandCtx);
       const input = (commandCtx.args || "").trim();
+      if (!input) return { text: formatMemoryResults([], parseMemoryQuery(input, lang), { lang, tone }) };
       const agentId = memoryCtx.agentId;
       const summarizer = makeQuerySummarizer(mergingFor(agentId) ? recallQueryLlmCfg : null, host.logger, agentId, {
         runtimeLlm: commandCtx?.runtimeContext?.llm,
       });
       const normalized = await normalizeCommandInput({ kind: "recall-query", text: input, summarizer, logger: host.logger, lang, tone });
       if (normalized.error) return { text: `❌ ${normalized.error}` };
-      const parsed = parseMemoryQuery(normalized.canonicalText);
+      const parsed = parseMemoryQuery(normalized.canonicalText, lang);
       // Deliberately not Engine.memory.list (E1 Task 8): /memory needs
       // `--explain` and the filter syntax parseMemoryQuery understands, which
       // MemoryListQuery does not model. It reads through the same ACL-filtered
       // access pools list() uses.
+      const originGate = commandOriginGate(commandCtx, memoryCtx);
       const items = await queryMemoryAcrossAccessPools({
         privatePool: pool,
         sharedPool: sharedMemoryPool,
@@ -1389,6 +1484,8 @@ export function registerChatCommands(ctx) {
         agent: agentId,
         parsed,
         ctx: { ...memoryCtx, logger: host.logger },
+        timeZone: cfg.timezone,
+        originGate,
       });
       if (parsed.explain) {
         const explanations = explainResults(items.map((r) => ({ entry: r, score: r.score ?? 0 })), parsed.topic);
@@ -1396,18 +1493,143 @@ export function registerChatCommands(ctx) {
           item.explanation = renderExplanation(explanations[i], lang);
         });
       }
-      return { text: formatMemoryResults(items, parsed, { lang, tone, showIds: true }) };
+      const withheld = withheldNote(originGate?.withheld() ?? 0, { lang, tone });
+      const shown = items.length > 0 || !withheld ? formatMemoryResults(items, parsed, { lang, tone, showIds: true }) : "";
+      return { text: [shown, withheld].filter(Boolean).join("\n\n") };
     } catch (err) {
-      const { lang, tone } = resolveDenialLocale(commandCtx);
-      return { text: t("plur1bus.memory_failed", { lang, tone, vars: { error: err?.message || err } }) };
+      return commandFailure("memory", err, resolveDenialLocale(commandCtx));
     }
+  };
+
+  /**
+   * The memory /forget and /correct act on. A full ID, as /memory shows it,
+   * names exactly one; anything else is a search.
+   */
+  const resolveEditTarget = async (commandCtx, memoryCtx, query, { command, includeShared = true, asTyped = query }) => {
+    const { agentId } = memoryCtx;
+    // More text behind the ID would make it a search, which finds another memory.
+    if (leadingId(asTyped)?.rest) return { idWithText: true };
+    const originGate = commandOriginGate(commandCtx, memoryCtx);
+    const maySee = (row) => !originGate || (row !== null && originGate.admits(projectRecallEntry(row)));
+    const byId = async (id) => {
+      const card = await memoryDbAdapter.getCard(agentId, id, { ctx: memoryCtx });
+      if (card) {
+        // A deletion whose audit line is missing may be repeated; the engine then adds the line.
+        const auditMissing = command === "forget" && card.status === "deleted" && hasOpenAudit(memoryArchiveRoot(), "telegram_forget", id);
+        // A card carries no origin and no level.
+        return (auditMissing || (isReviewMemory(card) && isCurrentMemoryRow(card)))
+          && (!originGate || maySee(await memoryDbAdapter.getCardRaw(agentId, id))) ? { card, auditMissing } : null;
+      }
+      const shared = includeShared ? await findMemoryAcrossAccessPools({
+        privatePool: pool, sharedPool: sharedMemoryPool, agent: agentId, id,
+        ctx: { ...memoryCtx, logger: host.logger }, sourceKinds: ["workspace", "user"], strict: true,
+      }) : null;
+      if (shared && maySee(shared.card)) {
+        if (!isSharer(shared.card, agentId)) return { foreignCopy: true };
+        return command === "correct" && !await hasOriginal(memoryCtx, shared.card) ? { orphanCopy: id } : { card: shared.card, shared: true };
+      }
+      if (shared) return null;
+      // Last, because a media store that is not ready refuses the read.
+      let row = null;
+      if (command === "forget" && mediaSpaceHandle) {
+        try {
+          row = await (await mediaSpaceHandle.space()).store.getRow(agentId, id);
+        } catch (error) {
+          host.logger.warn(`memory-lancedb-namespaced: forget could not check media id=${id}: ${describeError(error)}`);
+          return { mediaUnchecked: true };
+        }
+      }
+      return row && checkAccess(memoryCtx, row).allowed && maySee(row)
+        ? { card: { id, title: sliceUtf16Safe(row.summary || row.text || "", 0, 80) }, media: true } : null;
+    };
+    const id = leadingId(query)?.id;
+    let found;
+    if (id) {
+      const target = await byId(id);
+      found = target?.card ? { ...target, unique: true } : { ...target, none: true };
+    } else {
+      found = await resolveCandidates(memoryDbAdapter, agentId, query, { ctx: memoryCtx, originGate });
+      if (includeShared) found = { ...found, ...await sharedMatches(commandCtx, memoryCtx, query, found, command) };
+    }
+    return { ...found, withheld: Math.max(originGate?.withheld() ?? 0, found.withheld ?? 0) };
+  };
+  /** Whether a correction of the agent's own shared copy still has the memory it was made from to work on. */
+  const hasOriginal = async (memoryCtx, copy) => {
+    if (!isSafeUuid(copy.sourceMemoryId)) return false;
+    const original = await memoryDbAdapter.getCard(memoryCtx.agentId, copy.sourceMemoryId, { ctx: memoryCtx });
+    // Repeating a correction whose audit line is missing starts from the superseded original.
+    return Boolean(original) && (isLive(original)
+      || (original.status === "superseded" && hasOpenAudit(memoryArchiveRoot(), "telegram_correct", original.id)));
+  };
+  /**
+   * Own shared copies that a search text means although no memory of the own table does. The own
+   * table is all a search covers, while /memory lists the copies too. Never stops the command.
+   */
+  const sharedMatches = async (commandCtx, memoryCtx, query, found, command) => {
+    const named = (card) => quotesCard(card, query) || namesCard(card, query);
+    if ((found.unique ? [found.card] : found.candidates).some(named)) return {};
+    const originGate = commandOriginGate(commandCtx, memoryCtx);
+    let unchecked = false;
+    try {
+      const cards = (await queryMemoryAcrossAccessPools({
+        privatePool: pool, sharedPool: sharedMemoryPool, embeddings, agent: memoryCtx.agentId,
+        parsed: { mode: "topic", topic: query, filters: {} }, ctx: { ...memoryCtx, logger: host.logger }, originGate,
+        onOptionalFailure: () => { unchecked = true; },
+      })).filter((card) => card.sourceAgentId && (found.none || named(card)));
+      const copies = cards.filter((card) => isSharer(card, memoryCtx.agentId)).slice(0, 3);
+      // Without a current original /correct refuses the copy, so the reply must not offer it.
+      const orphans = new Set();
+      if (command === "correct") for (const copy of copies) if (!await hasOriginal(memoryCtx, copy)) orphans.add(copy.id);
+      return {
+        // Then the nearest memory of the own table is only one of the choices.
+        ...(copies.length ? { copies, orphans, unique: false } : { copiesUnchecked: unchecked }), withheld: found.none ? originGate?.withheld() ?? 0 : 0,
+        ...(found.none && copies.length === 0 && cards.some(named) ? { foreignCopy: true } : {}),
+      };
+    } catch (error) {
+      host.logger.warn(`memory-lancedb-namespaced: shared copies not searched agent=${memoryCtx.agentId}: ${describeError(error)}`);
+      return { copiesUnchecked: true };
+    }
+  };
+  /** The part of a reply that names shared copies found by a search. */
+  const sharedMatchesNote = (found, command, { lang, tone }) => {
+    if (found.copiesUnchecked && found.none) return t("plur1bus.shared_copies.search_unchecked", { lang, tone });
+    if (!found.copies?.length) return "";
+    return [t("plur1bus.shared_copies.found", { lang, tone }), ...found.copies.map((card) =>
+      `• ${inlineText(card.title)}\n  ${found.orphans.has(card.id) ? t("plur1bus.shared_copies.orphan", { lang, tone, vars: { id: card.id } }) : `\`${command === "correct" ? `/correct ${card.id} -> …` : `/forget ${card.id}`}\``}`)].join("\n");
+  };
+  /** What a reply says about the live shared copies of a private memory. Never stops the command. */
+  const ownCopiesNote = async (memoryCtx, id, kind, { lang, tone }) => {
+    let copies = null;
+    try {
+      copies = await findOwnSharedCopies({
+        sharedPool: sharedMemoryPool, agent: memoryCtx.agentId, id, ctx: { ...memoryCtx, logger: host.logger },
+        readRow: (previous) => memoryDbAdapter.getCardRaw(memoryCtx.agentId, previous),
+      });
+    } catch (error) {
+      host.logger.warn(`memory-lancedb-namespaced: shared copies not checked agent=${memoryCtx.agentId} memory=${id}: ${describeError(error)}`);
+    }
+    return sharedCopiesNote(copies, kind, { lang, tone });
+  };
+  const joinParts = (...parts) => parts.filter(Boolean).join("\n\n");
+  /** Answer to a search that did not lead to exactly one memory, or null. */
+  const editTargetMiss = (found, { command, query, byId, lang, tone }) => {
+    if (found.unique) return null;
+    const note = withheldNote(found.withheld, { lang, tone });
+    if (found.idWithText) return { text: t("plur1bus.id_with_text", { lang, tone, vars: { command: byId } }) };
+    if (found.foreignCopy) return { text: t("plur1bus.shared_copy_foreign", { lang, tone }) };
+    if (found.orphanCopy) return { text: t("plur1bus.shared_copy_orphan", { lang, tone, vars: { id: found.orphanCopy } }) };
+    const copies = sharedMatchesNote(found, command, { lang, tone });
+    if (found.none && found.copies?.length) return { text: joinParts(copies, note) };
+    if (found.none) return { text: joinParts(note || t(`plur1bus.${command}_${found.mediaUnchecked ? "media_unchecked" : "not_found"}`, { lang, tone, vars: { query: inlineText(query) } }), copies) };
+    const choice = renderCandidateChoice(found.candidates, command, { lang, tone });
+    return { text: [choice.text, t("plur1bus.refine_hint", { lang, tone, vars: { command: byId } }), copies, note].filter(Boolean).join("\n\n") };
   };
 
   const runForgetCommand = async (commandCtx, suppliedMemoryCtx = null, suppliedAgentContext = null) => {
     try {
       const deniedLen = checkSemanticArgsLength(commandCtx);
       if (deniedLen) return deniedLen;
-      const memoryCtx = suppliedMemoryCtx || await resolveRegisteredMemoryContext(commandCtx);
+      const memoryCtx = suppliedMemoryCtx ? requireEnabledWorkspace(suppliedMemoryCtx) : await resolveEnabledMemoryContext(commandCtx);
       const denied = checkMemoryAuth(memoryCtx, commandCtx, { destructive: true });
       if (denied) return denied;
       const { lang, tone } = resolveCommandLocale(commandCtx);
@@ -1433,24 +1655,21 @@ export function registerChatCommands(ctx) {
         if (error) return { text: t("plur1bus.confirm_failed", { lang, tone, vars: { reason: error } }) };
         const outcome = await runMemoryOp(() => engineMemory.forget(pending.targetId, commandPrincipal(memoryCtx), commandAgentContext(commandCtx, suppliedAgentContext)));
         if (!outcome.ok) return memoryOpFailureReply("forget", outcome, { lang, tone, query: pending.targetId });
-        return { text: t("plur1bus.forget_done", { lang, tone, vars: { id: pending.targetId } }) };
+        return { text: joinParts(
+          t("plur1bus.forget_done", { lang, tone, vars: { id: pending.targetId } }),
+          linkedMediaNote(outcome.value.media, { lang, tone }),
+          await ownCopiesNote(memoryCtx, pending.targetId, "forget", { lang, tone }),
+        ) };
       }
 
       // Initiation
       if (!args) return { text: t("plur1bus.forget_usage", { lang, tone }) };
       const normalized = await normalizeCommandInput({ kind: "forget-intent", text: args, summarizer, logger: host.logger, lang, tone });
       if (normalized.error) return { text: `❌ ${normalized.error}` };
-      const candidates = await resolveCandidates(memoryDbAdapter, agentId, normalized.canonicalText, {
-        ctx: memoryCtx,
-      });
-      if (candidates.none) {
-        return { text: t("plur1bus.forget_not_found", { lang, tone, vars: { query: normalized.canonicalText } }) };
-      }
-      if (!candidates.unique) {
-        const choice = renderCandidateChoice(candidates.candidates, "forget", { lang, tone });
-        return { text: `${choice.text}\n\n${t("plur1bus.refine_hint", { lang, tone })}` };
-      }
-      const card = candidates.card;
+      const found = await resolveEditTarget(commandCtx, memoryCtx, normalized.canonicalText, { command: "forget", asTyped: args });
+      const miss = editTargetMiss(found, { command: "forget", query: normalized.canonicalText, byId: "/forget <ID>", lang, tone });
+      if (miss) return miss;
+      const card = found.card;
       const confirmationIdentity = resolveConfirmationIdentity(memoryCtx);
       const confirm = createConfirmation({
         userId: confirmationIdentity.userId,
@@ -1459,18 +1678,30 @@ export function registerChatCommands(ctx) {
         targetId: card.id,
       });
       rememberPendingConfirmation(confirmationStore, confirmationIndex, confirm);
-      return { text: t("plur1bus.forget_confirm_text", { lang, tone, vars: { title: card.title || card.id, token: confirm.nonce } }) };
+      return { text: joinParts(
+        t(found.auditMissing ? "plur1bus.forget_audit_confirm_text" : found.media ? "plur1bus.forget_media_confirm_text" : "plur1bus.forget_confirm_text", { lang, tone, vars: { title: inlineText(card.title || card.id), token: confirm.nonce } }),
+        // Retracting a copy leaves the media alone.
+        found.media || found.shared ? "" : linkedMediaPreviewNote(await previewLinkedMedia?.({ card, agentId }), { lang, tone }),
+        found.media ? "" : await ownCopiesNote(memoryCtx, card.id, "forget", { lang, tone }),
+      ) };
     } catch (err) {
-      const { lang, tone } = resolveDenialLocale(commandCtx);
-      return { text: t("plur1bus.forget_failed", { lang, tone, vars: { error: err?.message || err } }) };
+      return commandFailure("forget", err, resolveDenialLocale(commandCtx));
     }
+  };
+
+  // Controls and bidi marks could show the reviewer a different text.
+  const correctionPreview = value => {
+    const text = replaceOutsideEmoji(String(value),
+      /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u2028\u2029]|(?![\ufe00-\ufe0f])\p{Default_Ignorable_Code_Point}/gu, () => " ");
+    const shown = sliceUtf16Safe(text, 0, CORRECTION_PREVIEW_CHARS);
+    return codeBlock(shown === text ? text : shown + "…");
   };
 
   const runCorrectCommand = async (commandCtx, suppliedMemoryCtx = null, suppliedAgentContext = null) => {
     try {
       const deniedLen = checkSemanticArgsLength(commandCtx);
       if (deniedLen) return deniedLen;
-      const memoryCtx = suppliedMemoryCtx || await resolveRegisteredMemoryContext(commandCtx);
+      const memoryCtx = suppliedMemoryCtx ? requireEnabledWorkspace(suppliedMemoryCtx) : await resolveEnabledMemoryContext(commandCtx);
       const denied = checkMemoryAuth(memoryCtx, commandCtx, { destructive: true });
       if (denied) return denied;
       const { lang, tone } = resolveCommandLocale(commandCtx);
@@ -1506,10 +1737,12 @@ export function registerChatCommands(ctx) {
             const result = await pool.withDb(agentId, async (rawDb) => {
               await rawDb.init();
               return applyEpistemicStatusToLanceDb(rawDb, pending.targetId, targetStatus, {
+                expectedStatus: pending.payload.oldStatus,
                 ctx: memoryCtx,
-                actor: memoryCtx?.userPrincipal || memoryCtx?.userId || "telegram:/correct",
+                actor: decidedByOf(commandCtx, memoryCtx?.userPrincipal || memoryCtx?.userId || "telegram:/correct"),
+                // The tier only picks the legal transitions; an operator has the owner's.
                 actorTier: "human",
-                reason: "human review via /correct trust",
+                reason: isOperatorCommand(commandCtx) ? "operator review via /correct trust" : "human review via /correct trust",
                 // Authorized by reaching this point at all: destructive-op
                 // auth already checked above, and the nonce-confirmation
                 // round-trip (same UX as content correction) already
@@ -1522,20 +1755,23 @@ export function registerChatCommands(ctx) {
             if (!result.ok) return { text: t("plur1bus.correct_trust_failed", { lang, tone, vars: { error: result.reason || "unknown" } }) };
             return { text: t("plur1bus.correct_trust_done", { lang, tone, vars: { id: pending.targetId, status: targetStatus } }) };
           } catch (err) {
-            return { text: t("plur1bus.correct_trust_failed", { lang, tone, vars: { error: err?.message || String(err) } }) };
+            return commandFailure("correct_trust", err, { lang, tone });
           }
         }
 
         const newText = pending.payload?.newText || "";
         if (!newText) return { text: t("plur1bus.confirm_failed", { lang, tone, vars: { reason: "missing_payload" } }) };
         const validated = validateCorrectionText(newText);
-        if (!validated.ok) return { text: `❌ ${validated.error}` };
+        if (!validated.ok) return { text: `❌ ${inputErrorText(validated, { lang, tone })}` };
         // Engine.memory.correct writes the new version through the same
         // safeUpdate path this command always used (fresh summary, evidence
         // line, Neo reconsolidation, reinforcement; engine/memory-ops/write.js).
         const outcome = await runMemoryOp(() => engineMemory.correct(pending.targetId, newText, commandPrincipal(memoryCtx), commandAgentContext(commandCtx, suppliedAgentContext)));
         if (!outcome.ok) return memoryOpFailureReply("correct", outcome, { lang, tone, query: pending.targetId });
-        return { text: t("plur1bus.correct_done", { lang, tone, vars: { id: pending.targetId } }) };
+        return { text: joinParts(
+          t("plur1bus.correct_done", { lang, tone, vars: { id: outcome.value.id } }),
+          await ownCopiesNote(memoryCtx, outcome.value.id, "corrected", { lang, tone }),
+        ) };
       }
 
       // Initiation
@@ -1552,15 +1788,11 @@ export function registerChatCommands(ctx) {
         if (!EPISTEMIC_STATUSES.includes(requestedStatus)) {
           return { text: t("plur1bus.correct_trust_invalid_status", { lang, tone, vars: { status: trustMatch[1], valid: EPISTEMIC_STATUSES.join(", ") } }) };
         }
-        const trustCandidates = await resolveCandidates(memoryDbAdapter, agentId, trustQuery, { ctx: memoryCtx });
-        if (trustCandidates.none) {
-          return { text: t("plur1bus.correct_not_found", { lang, tone, vars: { query: trustQuery } }) };
-        }
-        if (!trustCandidates.unique) {
-          const choice = renderCandidateChoice(trustCandidates.candidates, "correct", { lang, tone });
-          return { text: `${choice.text}\n\n${t("plur1bus.refine_hint", { lang, tone })}` };
-        }
-        const trustCard = trustCandidates.card;
+        // The status is written to the agent's own table only.
+        const trustFound = await resolveEditTarget(commandCtx, memoryCtx, trustQuery, { command: "correct", includeShared: false });
+        const trustMiss = editTargetMiss(trustFound, { command: "correct", query: trustQuery, byId: `/correct trust ${requestedStatus} <ID>`, lang, tone });
+        if (trustMiss) return trustMiss;
+        const trustCard = trustFound.card;
         const currentStatus = normalizeEpistemicStatus(trustCard.epistemicStatus);
         if (!isLegalEpistemicTransition(currentStatus, requestedStatus, "human")) {
           return { text: t("plur1bus.correct_trust_illegal_transition", { lang, tone, vars: { from: currentStatus, to: requestedStatus } }) };
@@ -1575,7 +1807,7 @@ export function registerChatCommands(ctx) {
         trustConfirm.payload = { trustStatus: requestedStatus, oldStatus: currentStatus };
         rememberPendingConfirmation(confirmationStore, confirmationIndex, trustConfirm);
         return { text: t("plur1bus.correct_trust_confirm_text", { lang, tone, vars: {
-          title: trustCard.title || trustCard.id,
+          title: inlineText(trustCard.title || trustCard.id),
           from: currentStatus,
           to: requestedStatus,
           token: trustConfirm.nonce,
@@ -1601,18 +1833,12 @@ export function registerChatCommands(ctx) {
       if (oldNorm.error) return { text: `❌ ${oldNorm.error}` };
       if (newNorm.error) return { text: `❌ ${newNorm.error}` };
       const validatedCanonicalCorrection = validateCorrectionText(newNorm.canonicalText);
-      if (!validatedCanonicalCorrection.ok) return { text: `❌ ${validatedCanonicalCorrection.error}` };
-      const candidates = await resolveCandidates(memoryDbAdapter, agentId, oldNorm.canonicalText, {
-        ctx: memoryCtx,
-      });
-      if (candidates.none) {
-        return { text: t("plur1bus.correct_not_found", { lang, tone, vars: { query: oldNorm.canonicalText } }) };
-      }
-      if (!candidates.unique) {
-        const choice = renderCandidateChoice(candidates.candidates, "correct", { lang, tone });
-        return { text: `${choice.text}\n\n${t("plur1bus.refine_hint", { lang, tone })}` };
-      }
-      const card = candidates.card;
+      if (!validatedCanonicalCorrection.ok) return { text: `❌ ${inputErrorText(validatedCanonicalCorrection, { lang, tone })}` };
+      const found = await resolveEditTarget(commandCtx, memoryCtx, oldNorm.canonicalText, { command: "correct", asTyped: parsed.old });
+      const miss = editTargetMiss(found, { command: "correct", query: oldNorm.canonicalText, byId: "/correct <ID> -> …", lang, tone });
+      if (miss) return miss;
+      const card = found.card;
+      if (parsed.ambiguous && !confirmsSplit(card, parsed)) return { text: t("plur1bus.correct_ambiguous", { lang, tone }) };
       const confirmationIdentity = resolveConfirmationIdentity(memoryCtx);
       const confirm = createConfirmation({
         userId: confirmationIdentity.userId,
@@ -1628,15 +1854,14 @@ export function registerChatCommands(ctx) {
       // `updateEvidence` damit den echten Vorher-Zustand statt der Suchanfrage.
       confirm.payload = { newText: newNorm.canonicalText, oldText: card.text || card.summary || "" };
       rememberPendingConfirmation(confirmationStore, confirmationIndex, confirm);
-      return { text: t("plur1bus.correct_confirm_text", { lang, tone, vars: {
-        title: card.title || card.id,
-        oldText: sanitizeMemoryTextForPrompt(confirm.payload.oldText, CORRECTION_PREVIEW_CHARS),
-        newText: sanitizeMemoryTextForPrompt(newNorm.canonicalText, CORRECTION_PREVIEW_CHARS),
+      return { text: joinParts(t("plur1bus.correct_confirm_text", { lang, tone, vars: {
+        title: inlineText(card.title || card.id),
+        oldText: correctionPreview(confirm.payload.oldText),
+        newText: correctionPreview(newNorm.canonicalText),
         token: confirm.nonce,
-      } }) };
+      } }), await ownCopiesNote(memoryCtx, card.id, "correct", { lang, tone })) };
     } catch (err) {
-      const { lang, tone } = resolveDenialLocale(commandCtx);
-      return { text: t("plur1bus.correct_failed", { lang, tone, vars: { error: err?.message || err } }) };
+      return commandFailure("correct", err, resolveDenialLocale(commandCtx));
     }
   };
 
@@ -1648,17 +1873,32 @@ export function registerChatCommands(ctx) {
    * Kennzeichnung). Löschen/Archivieren bleibt die getrennte, bestätigte
    * /forget-Aktion.
    */
-  const runCriticalCommand = async (commandCtx, suppliedMemoryCtx = null) => {
+  const runCriticalCommand = async (commandCtx, suppliedMemoryCtx = null, { privateOnly = false } = {}) => {
     try {
       const deniedLen = checkSemanticArgsLength(commandCtx);
       if (deniedLen) return deniedLen;
       const memoryCtx = suppliedMemoryCtx || await resolveRegisteredMemoryContext(commandCtx);
-      const { lang, tone } = resolveCommandLocale(commandCtx);
+      if (privateOnly && memoryCtx.chatKind !== "private") return undefined;
+      requireEnabledWorkspace(memoryCtx);
       const agentId = memoryCtx.agentId;
       let tokens = (commandCtx.args || "").trim().split(/\s+/).filter(Boolean);
       if ((tokens[0] || "").toLowerCase() === "critical") tokens = tokens.slice(1);
       const subKey = (tokens[0] || "").toLowerCase();
       const ref = tokens[1] || "";
+
+      const isList = !subKey || subKey === "list";
+      const isAction = ["accept", "reject", "edit", "show"].includes(subKey);
+      if (!isList && !isAction) {
+        return { text: t("critical.usage", resolveDenialLocale(commandCtx)) };
+      }
+
+      // Authorize before locale I/O and LanceDB scans. Showing pending evidence
+      // requires the same human authority as editing it.
+      const denied = await checkAuth(memoryCtx, isAction ? { destructive: true, chatKind: memoryCtx.chatKind } : { chatKind: memoryCtx.chatKind }, commandCtx);
+      if (denied) return denied;
+
+      const { lang, tone } = resolveCommandLocale(commandCtx);
+      if (isAction && !ref) return { text: t("critical.usage", { lang, tone }) };
 
       let pending = [];
       try {
@@ -1666,9 +1906,10 @@ export function registerChatCommands(ctx) {
         // assignShortRefs, damit eine fremde Karte gar keine Kurzreferenz
         // bekommt — Liste, accept, reject und edit sind damit gleichzeitig
         // abgedeckt (edit gab zuvor card.title aus, also echten Inhalt).
-        pending = await memoryDbAdapter.findPendingCriticalReviews(agentId, { ctx: memoryCtx });
+        pending = await memoryDbAdapter.findPendingCriticalReviews(agentId, { ctx: memoryCtx, forReferences: true });
       } catch (err) {
         host.logger.warn(`plur1bus critical[${agentId}]: findPendingCriticalReviews failed: ${describeError(err)}`);
+        return { text: t("critical.read_failed", { lang, tone }), outcome: "retry" };
       }
       const refMap = assignShortRefs((pending || []).map((c) => c.id));
 
@@ -1676,13 +1917,11 @@ export function registerChatCommands(ctx) {
       // autorisiert und muss denselben Pfad nehmen wie der leere subKey —
       // sonst landet es im Usage-Zweig.
       if (!subKey || subKey === "list") {
-        const denied = await checkAuth(memoryCtx, { chatKind: memoryCtx.chatKind }, commandCtx);
-        if (denied) return denied;
         if (!pending || pending.length === 0) {
           return { text: t("critical.list_empty", { lang, tone }) };
         }
         const lines = [t("critical.list_headline", { lang, tone })];
-        pending.forEach((card, index) => {
+        pending.slice(0, 500).forEach((card, index) => {
           lines.push(t("critical.list_item", {
             lang, tone,
             vars: { index: index + 1, ref: refMap.get(card.id) || "", type: translateType(card.type, lang) },
@@ -1692,28 +1931,29 @@ export function registerChatCommands(ctx) {
         return { text: lines.join("\n") };
       }
 
-      if (!["accept", "reject", "edit", "show"].includes(subKey)) {
-        return { text: t("critical.usage", { lang, tone }) };
-      }
-
-      // Showing pending evidence requires the same human authority as editing it.
-      const denied = await checkAuth(memoryCtx, { destructive: true, chatKind: memoryCtx.chatKind }, commandCtx);
-      if (denied) return denied;
-
-      if (!ref) return { text: t("critical.usage", { lang, tone }) };
-
       // Bulk: `accept all`, `reject all`, or several references at once.
       // Each reference resolves against the same authorized pending set;
       // unknown or ambiguous ones are reported, the rest is applied.
       const refs = tokens.slice(1);
       const wantsAll = refs.length === 1 && refs[0].toLowerCase() === "all";
       const pendingById = new Map(pending.map((card) => [card.id, card]));
+      const decide = async (id) => {
+        try {
+          const type = pendingById.get(id).type;
+          return subKey === "accept"
+            ? await memoryDbAdapter.markCriticalAccepted(agentId, id, type)
+            : await memoryDbAdapter.markCriticalRejected(agentId, id, type);
+        } catch (error) {
+          safeWarn(host.logger, "critical.command-failed", error);
+          return { ok: false };
+        }
+      };
       if (["accept", "reject"].includes(subKey) && (wantsAll || refs.length > 1)) {
         if (!pending || pending.length === 0) return { text: t("critical.list_empty", { lang, tone }) };
         const targets = [];
         const skipped = [];
         if (wantsAll) {
-          for (const card of pending) targets.push(card.id);
+          for (const card of pending.slice(0, 500)) targets.push(card.id);
         } else {
           for (const candidate of refs) {
             const one = resolveShortRef(candidate, pending);
@@ -1725,9 +1965,7 @@ export function registerChatCommands(ctx) {
         let done = 0;
         const failed = [];
         for (const id of targets) {
-          const result = subKey === "accept"
-            ? await memoryDbAdapter.markCriticalAccepted(agentId, id, pendingById.get(id).type)
-            : await memoryDbAdapter.markCriticalRejected(agentId, id, pendingById.get(id).type);
+          const result = await decide(id);
           if (result?.ok) done += 1;
           else failed.push(refMap.get(id) || id.slice(-5));
         }
@@ -1740,7 +1978,7 @@ export function registerChatCommands(ctx) {
       const resolved = resolveShortRef(ref, pending || []);
       if (!resolved.ok) {
         if (resolved.error === "ambiguous") {
-          const suggestions = (resolved.suggestions || []).join(" oder ");
+          const suggestions = (resolved.suggestions || []).join(t("critical.or", { lang, tone }));
           return { text: t("critical.ambiguous", { lang, tone, vars: { ref, suggestions } }) };
         }
         if (resolved.error === "invalid_format") {
@@ -1753,28 +1991,39 @@ export function registerChatCommands(ctx) {
       if (!card) return { text: t("critical.not_found", { lang, tone, vars: { ref } }) };
 
       if (subKey === "accept") {
-        const result = await memoryDbAdapter.markCriticalAccepted(agentId, fullId, card.type);
-        if (!result?.ok) return { text: t("critical.failed", { lang, tone, vars: { error: result?.error || "unknown" } }) };
+        const result = await decide(fullId);
+        if (result?.error === "not_pending") return { text: t("critical.already_handled", { lang, tone }) };
+        if (!result?.ok) return { text: t("critical.write_failed", { lang, tone }), outcome: "retry" };
         return { text: t("critical.accepted", { lang, tone }), outcome: "accepted" };
       }
       if (subKey === "reject") {
-        const result = await memoryDbAdapter.markCriticalRejected(agentId, fullId, card.type);
-        if (!result?.ok) return { text: t("critical.failed", { lang, tone, vars: { error: result?.error || "unknown" } }) };
+        const result = await decide(fullId);
+        if (result?.error === "not_pending") return { text: t("critical.already_handled", { lang, tone }) };
+        if (!result?.ok) return { text: t("critical.write_failed", { lang, tone }), outcome: "retry" };
         return { text: t("critical.rejected", { lang, tone }), outcome: "rejected" };
+      }
+      const originGate = commandOriginGate(commandCtx, memoryCtx);
+      if (originGate) {
+        const row = await memoryDbAdapter.getCardRaw(agentId, fullId);
+        if (!row) return { text: t("critical.not_found", { lang, tone, vars: { ref } }) };
+        if (!originGate.admits(projectRecallEntry(row))) return { text: withheldNote(originGate.withheld(), { lang, tone }) };
       }
       const preview = buildPreview(card, { lang, hideTypes: cfg.criticalPush?.hideTypes });
       if (subKey === "show") {
-        return { text: [`[${refMap.get(fullId)}] ${translateType(card.type, lang)}`, preview.text || preview.reason, t("critical.usage", { lang, tone })].join("\n") };
+        return { text: [`[${refMap.get(fullId)}] ${translateType(card.type, lang)}`, inlineText(preview.exact) || preview.reason, t("critical.usage", { lang, tone })].join("\n") };
       }
       // Never reveal a suppressed credential in a correction hint.
-      const title = preview.text.slice(0, 80);
-      const command = title
-        ? `/plur1bus correct ${title} zu <korrigierter Text>`
-        : "/plur1bus correct <Beschreibung> zu <korrigierter Text>";
-      return { text: t("critical.edit_hint", { lang, tone, vars: { command } }) };
+      const title = sliceUtf16Safe(preview.exact, 0, 80);
+      const command = `/plur1bus correct ${title || t("critical.edit_description", { lang, tone })} -> ${t("critical.edit_text", { lang, tone })}`;
+      return { text: t("critical.edit_hint", { lang, tone, vars: { command: inlineText(command) } }) };
     } catch (err) {
+      if (privateOnly && !["workspace_disabled", "migration_switching"].includes(err?.code)) {
+        host.logger.warn(`plur1bus critical: private_command_failed: ${describeError(err)}`);
+        return undefined;
+      }
       const { lang, tone } = resolveDenialLocale(commandCtx);
-      return { text: t("critical.failed", { lang, tone, vars: { error: err?.message || err } }) };
+      if (err?.code !== "workspace_disabled") safeWarn(host.logger, "critical.command-failed", err);
+      return { text: t("critical.write_failed", { lang, tone }), ...workspaceUnavailableReply(err, { lang, tone }), outcome: "retry" };
     }
   };
 
@@ -1790,19 +2039,42 @@ export function registerChatCommands(ctx) {
   if (typeof api.on === "function" && cfg.criticalPush?.enabled !== false) {
     const answerQuotedCriticalReply = async (event, context) => {
       try {
-        if (event?.isGroup === true) return undefined;
+        if (event?.isGroup === true || context?.isGroup === true) return undefined;
         const command = buildCriticalReplyCommand({
           body: typeof event?.body === "string" ? event.body : event?.content,
           replyToBody: event?.replyToBody,
         });
         if (!command) return undefined;
         const sessionKey = String(context?.sessionKey || event?.sessionKey || "");
+        const sessionChat = chatContextFromSessionKey(sessionKey);
+        if (sessionChat.kind === "group" || sessionChat.kind === "channel") return undefined;
         const agentId = /^agent:([^:]+):/.exec(sessionKey)?.[1];
         const channel = String(context?.channelId || event?.channel || "");
         const senderId = String(context?.senderId ?? event?.senderId ?? "");
         const conversationId = String(context?.conversationId ?? "");
         if (!agentId || !channel || !senderId || !conversationId) return undefined;
-        const target = `${channel}:${conversationId}`;
+        const rawChatType = String(
+          event?.chatType || context?.chatType || context?.channelContext?.chatType || event?.channelContext?.chatType || "",
+        ).trim().toLowerCase();
+        if (rawChatType && !["direct", "dm", "private"].includes(rawChatType)) return undefined;
+        const lowerChannel = channel.toLowerCase();
+        // Telegram private DMs always have conversationId === senderId, positive
+        // numeric IDs, and no :topic:/:direct-topic: suffix. OpenClaw leaves
+        // event.isGroup false for broadcast channels and untitled groups.
+        const conversation = parseDeliveryRoute(conversationId, { provider: lowerChannel, source: "callback" });
+        if (lowerChannel === "telegram") {
+          if (conversation?.peerId !== senderId || conversation.threadId) return undefined;
+        } else {
+          if (/^(?:channel|group|room|guild|thread|supergroup):/i.test(conversationId)) return undefined;
+          // Non-Telegram chats under session.groupScope="main" have an unknown
+          // session kind; require positive direct-chat proof before routing.
+          if (sessionChat.kind !== "direct" && !(conversation && event?.isGroup === false)) {
+            return undefined;
+          }
+        }
+        const target = lowerChannel === "discord" && /^user:/i.test(conversationId)
+          ? conversationId
+          : `${channel}:${conversationId}`;
         const result = await runCriticalCommand({
           args: command.args,
           lang: command.lang,
@@ -1815,14 +2087,14 @@ export function registerChatCommands(ctx) {
           to: target,
           config: api.config,
           getCurrentConversationBinding: () => null,
-          message: { from: { id: senderId }, chat: { id: conversationId, type: "private" } },
-        });
+          message: { from: { id: senderId }, chat: { id: conversationId } },
+        }, null, { privateOnly: true });
         const text = typeof result?.text === "string" ? result.text : "";
         if (!text) return undefined;
         host.logger.info(`plur1bus critical[${agentId}]: quoted-reply ${command.action} for ${command.refs.length} reference(s)`);
         return { handled: true, text, reply: { text } };
-      } catch (error) {
-        host.logger.warn(`memory-lancedb-namespaced: critical quoted-reply handling failed: ${error?.message || error}`);
+      } catch {
+        host.logger.warn("plur1bus critical: quoted_reply_failed");
         return undefined;
       }
     };
@@ -1831,28 +2103,34 @@ export function registerChatCommands(ctx) {
     // Zitieren erledigt die Arbeit; der Host prüft den Absender vorher
     // gegen die Telegram-Allowlist.
     if (cfg.criticalPush?.buttons !== false && typeof api.registerInteractiveHandler === "function") {
+      const cardLang = cfg.language === "en" ? "en" : "de";
       const handleCriticalButton = async (ctx) => {
         const decision = parseCriticalButtonPayload(ctx?.callback?.payload);
         if (!decision) return { handled: false };
         const refuse = () => ({ handled: true });
-        if (ctx.isGroup || ctx.auth?.isAuthorizedSender !== true) return refuse();
+        if (ctx.isGroup !== false || ctx.auth?.isAuthorizedSender !== true) return refuse();
         const senderId = String(ctx.senderId ?? "");
         const conversationId = String(ctx.conversationId ?? ctx.callback?.chatId ?? "");
+        const callbackChatId = ctx.callback?.chatId != null ? String(ctx.callback.chatId) : "";
         if (!senderId || !conversationId) return refuse();
         // Die Karte gehört dem Agenten aus den Callback-Daten; ein Klick
         // zählt nur über dessen eigenen Telegram-Bot und im Direktchat
         // mit dem Absender selbst.
-        if (conversationId !== senderId) return refuse();
-        if (boundTelegramAccountId(decision.agentId, api.config) !== ctx.accountId) return refuse();
+        const conversation = parseDeliveryRoute(conversationId, { provider: "telegram", source: "callback" });
+        if (conversation?.peerId !== senderId || conversation.threadId
+          || (callbackChatId && callbackChatId !== conversationId)) return refuse();
+        const accountId = telegramAccountId(ctx.accountId);
+        if (!accountId || boundTelegramAccountId(decision.agentId, api.config) !== accountId) return refuse();
         const target = `telegram:${conversationId}`;
         let outcome = "failed";
         try {
           const result = await runCriticalCommand({
             args: `critical ${decision.action} ${decision.ref}`,
+            lang: cardLang,
             agentId: decision.agentId,
-            sessionKey: `agent:${decision.agentId}:telegram:${ctx.accountId}:direct:${conversationId}`,
+            sessionKey: `agent:${decision.agentId}:telegram:${accountId}:direct:${conversationId}`,
             channel: "telegram",
-            accountId: ctx.accountId,
+            accountId,
             senderId,
             from: target,
             to: target,
@@ -1860,21 +2138,28 @@ export function registerChatCommands(ctx) {
             getCurrentConversationBinding: () => null,
             message: { from: { id: senderId }, chat: { id: conversationId, type: "private" } },
           });
+          if (result?.outcome === "retry") {
+            await ctx.respond.reply({ text: result.text });
+            return refuse();
+          }
           if (result?.outcome === "accepted" || result?.outcome === "rejected") outcome = result.outcome;
           host.logger.info(`plur1bus critical[${decision.agentId}]: button ${decision.action} ${decision.ref} -> ${outcome}`);
-        } catch (error) {
-          host.logger.warn(`memory-lancedb-namespaced: critical button failed: ${error?.message || error}`);
+        } catch {
+          host.logger.warn(`plur1bus critical[${decision.agentId}]: button_action_failed ref=${decision.ref}`);
+          return refuse();
         }
-        const line = criticalDecisionLine(decision.ref, outcome);
+        const base = typeof ctx.callback?.messageText === "string" ? ctx.callback.messageText : "";
+        const original = extractCriticalRefs(base, { bound: true }).find(ref => normalizeShortRef(ref).value === decision.ref);
+        const displayRef = original?.split(".")[0] ?? criticalPushRef({ id: decision.ref, shortRef: decision.ref.slice(-5) });
+        const line = criticalDecisionLine(displayRef, outcome, { lang: cardLang });
         try {
-          const base = typeof ctx.callback?.messageText === "string" ? ctx.callback.messageText : "";
           if (base) await ctx.respond.editMessage({ text: `${base}\n\n${line}` });
           else {
             await ctx.respond.clearButtons();
             await ctx.respond.reply({ text: line });
           }
-        } catch (error) {
-          host.logger.warn(`memory-lancedb-namespaced: critical button message update failed: ${error?.message || error}`);
+        } catch {
+          host.logger.warn(`plur1bus critical[${decision.agentId}]: button_update_failed ref=${decision.ref}`);
         }
         return { handled: true };
       };
@@ -1886,19 +2171,21 @@ export function registerChatCommands(ctx) {
         });
         criticalButtonState.ready = true;
       } catch (error) {
-        host.logger.warn(`memory-lancedb-namespaced: could not register critical buttons: ${error?.message || error}`);
+        host.logger.warn(`memory-lancedb-namespaced: could not register critical buttons: ${describeError(error)}`);
       }
     }
     for (const hookName of ["before_dispatch", "before_agent_reply"]) {
       try {
         api.on(hookName, answerQuotedCriticalReply);
       } catch (error) {
-        host.logger.warn(`memory-lancedb-namespaced: could not listen on ${hookName}: ${error?.message || error}`);
+        host.logger.warn(`memory-lancedb-namespaced: could not listen on ${hookName}: ${describeError(error)}`);
       }
     }
   }
 
-  const reviewsEnabled = reviewButtons && reviewTransport && (cfg.review?.mergePush !== false || cfg.review?.modelButtons !== false);
+  const reviewsEnabled = reviewButtons && reviewTransport && (
+    cfg.review?.mergePush !== false || cfg.review?.modelButtons !== false || cfg.review?.morningButtons !== false
+  );
   if (reviewsEnabled) {
     Object.assign(reviewTransport, createReviewQuestions({
       api, host, cfg, reviewButtons, memoryWorkspaceAliases, resolveRegisteredMemoryContext,
@@ -1910,11 +2197,9 @@ export function registerChatCommands(ctx) {
   // what looks like a positive numeric peer.
   if ((reviewsEnabled || legacyReminderHandler) && typeof api.registerInteractiveHandler === "function") {
     const resolveOwner = async (agentId, originalSession) => {
-      const delivery = deriveDeliveryFromChannelConfig(agentId, api.config, { directOnly: true });
+      const delivery = telegramReviewOwner(agentId, api.config, cfg);
       if (!delivery) return null;
       const { to, accountId } = delivery;
-      const owners = cfg.recall?.contextWeighting?.owners?.[agentId];
-      if (owners && !owners.some(value => [to, "telegram:" + to].includes(String(value)))) return null;
       const sessionKey = originalSession || `agent:${agentId}:telegram:${accountId}:direct:${to}`;
       const memoryCtx = await resolveRegisteredMemoryContext({
         agentId, sessionKey, channel: "telegram", accountId, senderId: to, config: api.config,
@@ -1925,12 +2210,14 @@ export function registerChatCommands(ctx) {
       if (memoryCtx.accountId !== accountId || memoryCtx.chatId !== to || memoryCtx.userId !== to) return null;
       return {
         memoryCtx,
-        async send({ text, buttons }) {
+        async send({ text, buttons, verbatim }) {
           const adapter = await api.runtime.channel.outbound.loadAdapter("telegram");
-          await adapter.sendPayload({
-            cfg: api.config, accountId, to, text,
-            payload: { text, channelData: { telegram: { buttons } } },
-          });
+          // Telegram must not fetch an address from a private note for a link preview.
+          const telegram = { buttons, ...(verbatim && { linkPreview: false }) };
+          const message = { cfg: api.config, accountId, to, payload: { text, channelData: { telegram } } };
+          const sent = await (verbatim ? sendTelegramVerbatim(adapter, message) : adapter.sendPayload({ ...message, text }));
+          if (!sent || sent.ok === false || sent.outcome === "not_sent") throw new Error("review delivery failed");
+          return sent;
         },
       };
     };
@@ -1943,16 +2230,18 @@ export function registerChatCommands(ctx) {
           // their action codes to the original parser and authorization checks.
           if (typeof payload !== "string") return { handled: false };
           if (legacyReminderHandler && /^[ynht]:/.test(payload)) return legacyReminderHandler(event);
-          if (!reviewsEnabled || !/^[pr]:[a-f0-9]{48}$/.test(payload)) return { handled: false };
+          if (!reviewsEnabled || !/^[pr]:m?[a-f0-9]{48}$/.test(payload)
+              || (cfg.review?.morningButtons === false && payload[2] === "m")) return { handled: false };
           const senderId = String(event.senderId ?? "");
           const chatId = String(event.conversationId ?? event.callback.chatId ?? "");
           const handled = { handled: true };
           if (event.isGroup !== false || event.auth?.isAuthorizedSender !== true || !senderId || senderId !== chatId
             || String(event.callback.chatId ?? chatId) !== chatId || !event.accountId) return handled;
           try {
-            const result = await reviewButtons.click({ payload, senderId, chatId, accountId: event.accountId });
+            const result = await reviewButtons.click({ payload, senderId, chatId, accountId: telegramAccountId(event.accountId) });
             if (!result) return handled;
-            if (!result.text) await event.respond.clearButtons();
+            if (result.retry) await event.respond.reply({ text: result.text });
+            else if (!result.text) await event.respond.clearButtons();
             else {
               try { await event.respond.editMessage({ text: result.text }); }
               catch { await event.respond.reply({ text: result.text }); }
@@ -1973,14 +2262,28 @@ export function registerChatCommands(ctx) {
   // `/plur1bus level confirm <nonce>`; der Host prueft den Absender vorher
   // gegen die Telegram-Allowlist, nur Direktchat, nur der gebundene Bot.
   if (typeof api.registerInteractiveHandler === "function") {
+    const parseLevelCallbackChat = (ctx) => {
+      const senderId = String(ctx.senderId ?? "");
+      const rawConversation = String(ctx.conversationId ?? ctx.callback?.chatId ?? "");
+      const route = parseDeliveryRoute(rawConversation, { provider: "telegram", source: "callback" });
+      if (!route) return null;
+      const { peerId: chatFromConversation, threadId: topicFromConversation } = route;
+      const parentChat = ctx.parentConversationId != null ? String(ctx.parentConversationId) : "";
+      const callbackChatId = ctx.callback?.chatId != null ? String(ctx.callback.chatId) : "";
+      const chatId = parentChat || chatFromConversation;
+      if (!senderId || !chatId || !/^[1-9]\d*$/.test(chatId) || chatId !== senderId || chatFromConversation !== chatId) return null;
+      if (callbackChatId && callbackChatId !== chatId) return null;
+      const explicitThreadId = ctx.threadId != null && String(ctx.threadId) !== "" ? String(ctx.threadId) : "";
+      if (explicitThreadId && topicFromConversation && explicitThreadId !== topicFromConversation) return null;
+      return { senderId, chatId, threadId: explicitThreadId || topicFromConversation };
+    };
     const handleLevelButton = async (ctx) => {
       const decision = parseLevelButtonPayload(ctx?.callback?.payload);
       if (!decision) return { handled: false };
       const refuse = () => ({ handled: true });
-      if (ctx.isGroup || ctx.auth?.isAuthorizedSender !== true) return refuse();
-      const senderId = String(ctx.senderId ?? "");
-      const conversationId = String(ctx.conversationId ?? ctx.callback?.chatId ?? "");
-      if (!senderId || !conversationId || conversationId !== senderId) return refuse();
+      if (ctx.isGroup !== false || ctx.auth?.isAuthorizedSender !== true) return refuse();
+      const chatInfo = parseLevelCallbackChat(ctx);
+      if (!chatInfo) return refuse();
       const pendingKey = confirmationIndex.get(decision.nonce);
       const pending = pendingKey ? confirmationStore.get(pendingKey) : null;
       const agentId = pending?.command === "level" ? pending.payload?.chatAgentId : null;
@@ -1992,24 +2295,33 @@ export function registerChatCommands(ctx) {
         }
         return refuse();
       }
-      if (boundTelegramAccountId(agentId, api.config) !== ctx.accountId) return refuse();
-      const target = `telegram:${conversationId}`;
+      const normalizedAccount = telegramAccountId(ctx.accountId);
+      if (!normalizedAccount || boundTelegramAccountId(agentId, api.config) !== normalizedAccount) return refuse();
+      if (pending.payload?.chatChannel !== "telegram") return refuse();
+      if (!pending.payload?.chatAccountId || pending.payload.chatAccountId !== normalizedAccount) return refuse();
+      if (!pending.payload?.chatPeerId || pending.payload.chatPeerId !== chatInfo.chatId) return refuse();
+      if (String(pending.payload?.chatThreadId ?? "") !== chatInfo.threadId) return refuse();
+      const sessionKey = typeof pending.payload?.chatSessionKey === "string" && pending.payload.chatSessionKey
+        ? pending.payload.chatSessionKey
+        : `agent:${agentId}:telegram:${normalizedAccount}:direct:${chatInfo.chatId}`;
+      const target = `telegram:${chatInfo.chatId}`;
       const commandCtx = {
         args: "",
         agentId,
-        sessionKey: `agent:${agentId}:telegram:${ctx.accountId}:direct:${conversationId}`,
+        sessionKey,
         channel: "telegram",
-        accountId: ctx.accountId,
-        senderId,
+        accountId: normalizedAccount,
+        senderId: chatInfo.senderId,
         from: target,
         to: target,
+        ...(chatInfo.threadId ? { messageThreadId: chatInfo.threadId } : {}),
         config: api.config,
         getCurrentConversationBinding: () => null,
-        message: { from: { id: senderId }, chat: { id: conversationId, type: "private" } },
+        message: { from: { id: chatInfo.senderId }, chat: { id: chatInfo.chatId, type: "private" } },
       };
       let line;
       try {
-        const memoryCtx = await resolveRegisteredMemoryContext(commandCtx);
+        const memoryCtx = await resolveEnabledMemoryContext(commandCtx);
         const reply = await completeLevelChange({
           commandCtx,
           memoryCtx,
@@ -2022,7 +2334,8 @@ export function registerChatCommands(ctx) {
         line = reply.text;
       } catch (error) {
         safeWarn(host.logger, "level.button-failed", error);
-        line = t("plur1bus.level.failed", { ...resolveDenialLocale(commandCtx), vars: { error: error?.message || String(error) } });
+        const locale = resolveDenialLocale(commandCtx);
+        line = workspaceUnavailableReply(error, locale)?.text ?? t("plur1bus.level.failed", locale);
       }
       try {
         const base = typeof ctx.callback?.messageText === "string" ? ctx.callback.messageText : "";
@@ -2039,13 +2352,13 @@ export function registerChatCommands(ctx) {
     try {
       api.registerInteractiveHandler({ channel: "telegram", namespace: LEVEL_BUTTON_NAMESPACE, handler: handleLevelButton });
     } catch (error) {
-      host.logger.warn(`memory-lancedb-namespaced: could not register level buttons: ${error?.message || error}`);
+      host.logger.warn(`memory-lancedb-namespaced: could not register level buttons: ${describeError(error)}`);
     }
   }
 
   // 7.17.0/7.17.1: /modus und die plurv-Knöpfe schalten Persona/Light der
   // Discord-Sprachräume, nur für den Besitzer (register-voice-mode.js).
-  registerVoiceModeSwitch({ api, host, baseDbPath });
+  registerVoiceModeSwitch({ api, host, baseDbPath, lang: cfg.language === "en" ? "en" : "de" });
 
   /** Share a private memory into the bound workspace or user pool. */
   const runShareCommand = async (commandCtx) => {
@@ -2089,7 +2402,7 @@ export function registerChatCommands(ctx) {
         // A visible shared copy is refused as "denied" by Engine.memory; /share keeps
         // its pre-E1 reply for it (share_not_found), like other non-owned sources (N1).
         notFound: outcome.code === "not-found" || outcome.code === "conflict"
-          || (outcome.code === "denied" && /shared copies cannot be changed/.test(String(outcome.error ?? ""))),
+          || outcome.reason === "shared-copy",
         denied: outcome.code === "denied",
         unsupported: outcome.code === "unsupported",
         // A verified-path pool that failed a safety check (unsafe-root,
@@ -2120,7 +2433,7 @@ export function registerChatCommands(ctx) {
       if (confirmation.requested) {
         if (!confirmation.nonce) return fail("plur1bus.confirm_failed", { reason: confirmation.error || "invalid_format" });
         // First bind the redeeming request to its host-authenticated context.
-        let memoryCtx = await resolveRegisteredMemoryContext(commandCtx);
+        let memoryCtx = await resolveEnabledMemoryContext(commandCtx);
         let denied = await checkAuth(memoryCtx, { destructive: true, chatKind: memoryCtx.chatKind }, commandCtx);
         if (denied) return denied;
         const confirmationIdentity = resolveConfirmationIdentity(memoryCtx);
@@ -2137,7 +2450,7 @@ export function registerChatCommands(ctx) {
         const sourceId = completed.pending.payload?.sourceId;
         if (!['workspace', 'user'].includes(targetScope) || !safeUuid(sourceId)) return fail("plur1bus.confirm_failed", { reason: "invalid_payload" });
         // Re-resolve and re-authorize after redemption before touching the source writer.
-        memoryCtx = await resolveRegisteredMemoryContext(commandCtx, {
+        memoryCtx = await resolveEnabledMemoryContext(commandCtx, {
           requireWorkspace: targetScope === "workspace", requireUser: targetScope === "user",
         });
         denied = await checkAuth(memoryCtx, { destructive: true, chatKind: memoryCtx.chatKind }, commandCtx);
@@ -2152,7 +2465,7 @@ export function registerChatCommands(ctx) {
       let sourceId;
       try { sourceId = safeUuid(parts[0]); } catch { return fail("plur1bus.share_usage"); }
       const targetScope = parts[1] === "--user" ? "user" : "workspace";
-      const memoryCtx = await resolveRegisteredMemoryContext(commandCtx, {
+      const memoryCtx = await resolveEnabledMemoryContext(commandCtx, {
         requireWorkspace: targetScope === "workspace", requireUser: targetScope === "user",
       });
       const denied = await checkAuth(memoryCtx, { destructive: true, chatKind: memoryCtx.chatKind }, commandCtx);
@@ -2175,7 +2488,8 @@ export function registerChatCommands(ctx) {
       }
       return shareFailure(result);
     } catch (error) {
-      return fail("plur1bus.share_failed");
+      if (error?.code !== "workspace_disabled") safeWarn(host.logger, "share.command-failed", error);
+      return workspaceUnavailableReply(error, resolveDenialLocale(commandCtx)) || fail("plur1bus.share_failed");
     }
   };
 
@@ -2183,7 +2497,7 @@ export function registerChatCommands(ctx) {
     try {
       const deniedLen = checkArgsLength(commandCtx);
       if (deniedLen) return deniedLen;
-      const memoryCtx = await resolveRegisteredMemoryContext(commandCtx);
+      const memoryCtx = await resolveEnabledMemoryContext(commandCtx);
       const denied = await checkAuth(memoryCtx, { destructive: true, chatKind: memoryCtx.chatKind }, commandCtx);
       if (denied) return denied;
       const { lang, tone } = resolveCommandLocale(commandCtx);
@@ -2201,15 +2515,25 @@ export function registerChatCommands(ctx) {
       // Feedback-Log, wo der Bericht sie dann als Top-Treffer zaehlte.
       // Geloeschte Karten bekommen dieselbe Meldung wie unbekannte —
       // kein Existenz-Orakel fuer Tombstones.
-      const target = await memoryDbAdapter.getCard(memoryCtx.agentId, parsed.memoryId, { ctx: memoryCtx }).catch(() => null);
+      // Shared copies too: the rating is only an entry in this agent's own log.
+      const findTarget = async () => await memoryDbAdapter.getCard(memoryCtx.agentId, parsed.memoryId, { ctx: memoryCtx })
+        || (await findMemoryAcrossAccessPools({
+          privatePool: pool, sharedPool: sharedMemoryPool, agent: memoryCtx.agentId, id: parsed.memoryId,
+          ctx: { ...memoryCtx, logger: host.logger }, strict: true,
+        }))?.card;
+      const target = await findTarget()
+        .catch(async (err) => {
+          // A failed read is not evidence that the memory does not exist.
+          await waitForTimeoutSettlement(err);
+          throw err;
+        });
       if (!target || String(target.status || "") === "deleted") {
         return { text: t("plur1bus.mf_not_found", { lang, tone, vars: { id: parsed.memoryId } }) };
       }
       recordFeedback(workspaceDir, "", parsed.memoryId, parsed.feedback, {}, { agentId: memoryCtx.agentId });
       return { text: t("plur1bus.mf_done", { lang, tone, vars: { id: parsed.memoryId, feedback: parsed.feedback } }) };
     } catch (err) {
-      const { lang, tone } = resolveDenialLocale(commandCtx);
-      return { text: t("plur1bus.mf_failed", { lang, tone, vars: { error: err?.message || err } }) };
+      return commandFailure("mf", err, resolveDenialLocale(commandCtx));
     }
   };
 
@@ -2236,7 +2560,7 @@ export function registerChatCommands(ctx) {
   });
   registerPluginCommand({
     name: "correct",
-    description: "PLUR1BUS — edit a memory. Syntax: /correct <old> zu <new>",
+    description: "PLUR1BUS — edit a memory. Syntax: /correct <old> -> <new>",
     acceptsArgs: true,
     channels: ["telegram", "discord", "slack", "mattermost"],
     handler: runCorrectCommand,
@@ -2263,5 +2587,7 @@ export function registerChatCommands(ctx) {
     checkAuth,
     resolveDenialLocale,
     resolveRegisteredMemoryContext,
+    resolveEnabledMemoryContext,
+    commandOriginGate,
   };
 }

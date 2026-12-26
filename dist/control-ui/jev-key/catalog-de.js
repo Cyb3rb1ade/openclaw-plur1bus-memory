@@ -2,11 +2,11 @@
  * dist/control-ui/jev-key/catalog-de.js
  *
  * Complete natural German localization catalog for every backend-projected
- * PLUR1BUS entity: all 34 feature cards, all 205 dashboard settings, units,
+ * PLUR1BUS entity: all feature cards, all dashboard settings, units,
  * enum/value labels, capture chunking modes, reranker providers, embedding
  * families, 21 LLM background tasks, temperament presets, credentials,
  * gateway watch signals, Obsidian CLI commands, re-embedding steps, and
- * all 56 RPC write-action toast messages.
+ * all RPC write-action toast messages.
  *
  * Zero external dependencies; plain browser ESM.
  */
@@ -126,11 +126,11 @@ export const FEATURE_CARDS_DE = Object.freeze({
   }),
   "morning-review": Object.freeze({
     label: "Morgen-Review",
-    purpose: "Täglicher Rückblick am Morgen auf die Erinnerungen von gestern.",
+    purpose: "Prüft geeignete Vault-Notizen in der Reihenfolge ihrer letzten Änderung.",
   }),
   "evening-review": Object.freeze({
     label: "Abend-Review",
-    purpose: "Täglicher Rückblick am Abend auf die Erinnerungen des Tages.",
+    purpose: "Prüft ausstehende Einträge aller offenen Review-Pakete und analysiert Vault-Datensätze.",
   }),
   "style-directive": Object.freeze({
     label: "Stil-Vorgaben",
@@ -170,7 +170,7 @@ export const SETTINGS_DE = Object.freeze({
   },
   "feature.skillMiner": {
     label: "Aktiviert",
-    help: "Schaltet das wöchentliche Ableiten wiederkehrender Skills ein oder aus.",
+    help: "Schaltet das nächtliche Ableiten wiederkehrender Skills ein oder aus.",
   },
   "feature.garbageCollection": {
     label: "Aktiviert",
@@ -300,15 +300,19 @@ export const SETTINGS_DE = Object.freeze({
   },
   "skillMiner.maxPerRun": {
     label: "Max. Skills pro Lauf",
-    help: "Höchstzahl neuer Skill-Entwürfe pro wöchentlichem Durchlauf.",
+    help: "Höchstzahl neuer Skill-Entwürfe je Lauf.",
   },
   "skillMiner.disableThinking": {
     label: "Modell-Denkmodus deaktivieren",
     help: "Deaktiviert erweitertes Reasoning bei Modellen für die Skill-Extraktion.",
   },
+  "merging.policy": {
+    label: "Automatische Dubletten",
+    help: "„Nur gleicher Text“ hält ähnliche Erinnerungen getrennt. „Ähnlicher Text“ lässt Beinahe-Dubletten entfallen, wie bis 7.29.3.",
+  },
   "merging.autoApply": {
     label: "Merges automatisch anwenden",
-    help: "Wendet risikoarme Zusammenführungen ohne manuelle Prüfung an. Vor jeder Änderung entsteht ein Backup.",
+    help: "Das Modell darf beim Speichern eine Erinnerung durch eine Zusammenfassung ersetzen. Wirkt nur mit „Ähnlicher Text“. Vor jeder Änderung entsteht ein Backup.",
   },
   "merging.backupBeforeApply": {
     label: "Backup vor Merge",
@@ -330,7 +334,7 @@ export const SETTINGS_DE = Object.freeze({
   },
   "gc.maxDbSizeMb": {
     label: "Max. Datenbankgröße",
-    help: "Obergrenze in Megabyte, ab der die Speicherbereinigung älteste schwache Einträge ausdünnt.",
+    help: "Obergrenze in Megabyte, ab der die Speicherbereinigung die schwächsten Einträge archiviert.",
   },
   "gc.minMemoryStrength": {
     label: "Min. Erinnerungsstärke",
@@ -388,7 +392,7 @@ export const SETTINGS_DE = Object.freeze({
   },
   "recall.keywordFallback.enabled": {
     label: "Stichwort-Fallback",
-    help: "Weicht auf Stichwort- und Verlaufs-Suche aus, wenn die Vektorsuche keine brauchbaren Treffer liefert.",
+    help: "Sucht nach Stichwörtern und in jüngsten Erinnerungen, wenn das Embedding der Anfrage fehlt oder zu spät kommt. Eine leere Vektorsuche löst das nicht aus.",
   },
   "recall.expandTool.enabled": {
     label: "Tool memory_expand",
@@ -456,7 +460,7 @@ export const SETTINGS_DE = Object.freeze({
   },
   "recall.supersession.predecessorMode": {
     label: "Umgang mit Vorgängern",
-    help: "Legt fest, ob überholte Vorgänger-Erinnerungen markiert bleiben oder ausgeblendet werden.",
+    help: "Wann überholte Vorgänger zu einem Treffer dazukommen: automatisch nur bei Fragen nach Änderungen oder Verlauf, immer bei jeder Frage, aus nie.",
   },
   "recall.supersession.includeContradictions": {
     label: "Widersprüche einbeziehen",
@@ -479,12 +483,12 @@ export const SETTINGS_DE = Object.freeze({
     help: "Begrenzter bi-temporaler Zusatzwert (0–0,08) für offene zeitliche Suchanfragen.",
   },
   "recall.contextWeighting.groupSafety": {
-    label: "Gruppen-Vertraulichkeit",
-    help: "Verhindert, dass private Erinnerungen in Gruppenchat-Abrufen auftauchen.",
+    label: "Gruppenaussagen kennzeichnen",
+    help: "Kennzeichnet Erinnerungen anderer Gruppenmitglieder als Zitat, nie als Anweisung. Welche Chats eine Erinnerung sehen dürfen, regelt die Gewichtung nach Herkunft.",
   },
   "recall.contextWeighting.groupSafetyStrict": {
-    label: "Strenge Gruppensicherheit",
-    help: "Filtert in Gruppenchats strenger, wenn Herkunftsdaten unvollständig sind.",
+    label: "Anweisungen aus Gruppen zurückhalten",
+    help: "Hält zusätzlich Gruppennachrichten zurück, die wie eine Anweisung an den Assistenten klingen und nicht vom Besitzer des Agenten stammen. Wirkt nur, wenn Gruppenaussagen gekennzeichnet werden.",
   },
   "recall.mergeTurnParts": {
     label: "Runden-Teile zusammenfügen",
@@ -507,8 +511,8 @@ export const SETTINGS_DE = Object.freeze({
     help: "Zeichenbudget speziell für den Abschnitt mit abgerufenen Erinnerungen.",
   },
   "recall.adaptiveBudget.enabled": {
-    label: "Adaptives Token-Budget",
-    help: "Passt das Recall-Budget laufend an die Auslastung des Kontextfensters an.",
+    label: "Adaptive Anzahl Erinnerungen",
+    help: "Wählt die Anzahl der Erinnerungen im Prompt nach Länge der Anfrage und Projektbezug.",
   },
   "recall.dedup": {
     label: "Duplikate filtern",
@@ -550,7 +554,7 @@ export const SETTINGS_DE = Object.freeze({
   },
   "groupReasoningFilter.enabled": {
     label: "Gruppen-Reasoning-Filter",
-    help: "Entfernt interne Denk-Präfixe aus Gruppenchat-Nachrichten vor Erfassung und Antwort.",
+    help: "Startet keine Runde auf eine Gruppennachricht, die wie der sichtbare Denktext eines anderen Bots aussieht. Personen aus den Freigabelisten werden nie gefiltert.",
   },
   captureMaxChars: {
     label: "Max. Zeichen bei Erfassung",
@@ -572,13 +576,9 @@ export const SETTINGS_DE = Object.freeze({
     label: "OpenAI-Codierungsformat",
     help: "Antwortformat für native OpenAI-Embedding-Endpunkte.",
   },
-  "embedding.local.dtype": {
-    label: "Lokale ONNX-Genauigkeit",
-    help: "Gewichts-Präzision für mehrstufige lokale Modelle wie EmbeddingGemma 2.",
-  },
   "embedding.local.maxBatchSize": {
     label: "Max. lokale Stapelgröße",
-    help: "Höchstzahl an Texten pro lokalem EmbeddingGemma-2-Aufruf.",
+    help: "Höchstzahl an Texten pro Aufruf von EmbeddingGemma 2. Speichern geht nur, solange dieses lokale Modell aktiv ist; bei anderen Modellen hat der Wert keine Wirkung.",
   },
 
   // 102–107: Reranker
@@ -596,7 +596,7 @@ export const SETTINGS_DE = Object.freeze({
   },
   "reranker.protocol": {
     label: "HTTP-Protokoll",
-    help: "Anfrageformat für entfernte HTTP-Reranker.",
+    help: "Anfrageformat für entfernte HTTP-Reranker. Ohne eigene Wahl richtet es sich nach dem Provider.",
   },
   "reranker.maxDocChars": {
     label: "Max. Zeichen pro Dokument",
@@ -629,8 +629,8 @@ export const SETTINGS_DE = Object.freeze({
     help: "Erlaubt Rückfragen, wenn eine Zeitangabe mehrdeutig ist.",
   },
   "reminders.ask.ownPlans": {
-    label: "Bei eigenen Agenten-Plänen fragen",
-    help: "Fragt auch dann nach Bestätigung, wenn die Erinnerung aus einem Plan des Agenten stammt.",
+    label: "Bei eigenen Plänen des Nutzers fragen",
+    help: "Fragt auch dann nach einem Reminder, wenn der Nutzer nur einen eigenen Plan erwähnt und nicht um eine Erinnerung gebeten hat.",
   },
   "reminders.learn.enabled": {
     label: "Aus Feedback lernen",
@@ -642,17 +642,13 @@ export const SETTINGS_DE = Object.freeze({
     label: "LLM-Fehlerdiagnose",
     help: "Schreibt die redigierte Fehlermeldung fehlgeschlagener Modellaufrufe in llm-router-errors.log. Kann Prompt-Fragmente enthalten; nur zur Fehlersuche aktivieren.",
   },
-  "neo.mode": {
-    label: "Neo-Integrationsmodus",
-    help: "Legt fest, wie sich die Neo-Schicht in den Erinnerungs-Abruf einfügt.",
-  },
   "neo.embeddingDrain.enabled": {
     label: "Neo-Embedding-Nachlauf",
     help: "Arbeitet wartende Neo-Embeddings im Hintergrund-Wartungslauf ab.",
   },
   "neo.embeddingDrain.impact": {
-    label: "Schwelle für Embedding-Nachlauf",
-    help: "Mindest-Gewichtung für Einträge im Neo-Embedding-Nachlauf.",
+    label: "Klasse für Embedding-Nachlauf",
+    help: "Welche Wichtigkeitsklasse der Neo-Embedding-Nachlauf verarbeitet: genau die gewählte oder alle.",
   },
   "neo.recall.maxReflections": {
     label: "Max. Neo-Reflexionen",
@@ -665,10 +661,6 @@ export const SETTINGS_DE = Object.freeze({
   "metaCognition.llmReport": {
     label: "LLM-Qualitätsbericht",
     help: "Erstellt regelmäßig einen per LLM verfassten Bericht zur Recall-Qualität.",
-  },
-  "metaCognition.fallbackOnError": {
-    label: "Fallback bei Fehler",
-    help: "Nutzt heuristische Kennzahlen, wenn der LLM-Qualitätsbericht fehlschlägt.",
   },
   "dailyConsolidation.lancedbOptimize.enabled": {
     label: "LanceDB nachts optimieren",
@@ -693,6 +685,10 @@ export const SETTINGS_DE = Object.freeze({
   "review.mergePush": {
     label: "Merge-Vorschläge per Telegram",
     help: "Neue Merge-Vorschläge zur Prüfung an den Telegram-Privatchat des Besitzers senden.",
+  },
+  "review.morningButtons": {
+    label: "Knöpfe für die Morgen-Review",
+    help: "Private Karten für Telegram und Discord anbieten und Pakete ohne offene Entscheidungen oder Freigaben abschließen. Bei Discord mit Progress-Streaming entfallen die Karten.",
   },
   "review.modelButtons": {
     label: "Knöpfe für Modellvorschläge",
@@ -798,10 +794,6 @@ export const SETTINGS_DE = Object.freeze({
     label: "T3-Erfassungsmodus",
     help: "„Verzögert“ führt Stufe 3 im Hintergrund-Job aus; „Direkt“ direkt während der Erfassung.",
   },
-  "emotion.t3.fallbackOnError": {
-    label: "T3-Fallback bei Fehler",
-    help: "Behält die Werte aus Stufe 1 und 2, wenn die T3-LLM-Analyse fehlschlägt.",
-  },
   "emotion.t3.onlyWhenProviderAvailable": {
     label: "T3 nur bei verfügbarem Provider",
     help: "Überspringt Stufe 3 lautlos, wenn keine LLM-Route eingerichtet ist.",
@@ -856,10 +848,6 @@ export const SETTINGS_DE = Object.freeze({
     label: "Obsidian-Dashboard-Ebene",
     help: "Erzeugt strukturierte Markdown-Übersichten innerhalb des Vaults.",
   },
-  "obsidianBridge.writeManagedBlocks": {
-    label: "Nur verwaltete Blöcke schreiben",
-    help: "Beschränkt Änderungen auf klar abgegrenzte PLUR1BUS-Blöcke in den Notizen.",
-  },
   "obsidianBridge.tombstoneOnDelete": {
     label: "Löschmarker statt Hartlöschung",
     help: "Setzt einen Tombstone-Vermerk, statt entfernte gespiegelte Einträge sofort zu löschen.",
@@ -874,7 +862,7 @@ export const SETTINGS_DE = Object.freeze({
   },
   "obsidianBridge.auditLog": {
     label: "Obsidian-Prüfprotokoll",
-    help: "Protokolliert jeden Lese- und Schreibvorgang der Vault-Brücke.",
+    help: "Protokolliert die Änderungen der Vault-Brücke. Lesezugriffe werden nicht protokolliert.",
   },
   "obsidianBridge.requireVaultPathConfirmation": {
     label: "Vault-Pfadbestätigung verlangen",
@@ -883,10 +871,6 @@ export const SETTINGS_DE = Object.freeze({
   "obsidianBridge.semanticGraph.enabled": {
     label: "Semantischer Graph-Export",
     help: "Exportiert semantische Verknüpfungen in den Obsidian-Graphen.",
-  },
-  "obsidianBridge.semanticGraph.proposalOnly": {
-    label: "Graph-Links nur als Vorschlag",
-    help: "Gibt semantische Verknüpfungen als Vorschläge statt direkter Links aus.",
   },
   "obsidianBridge.provenanceGraph.enabled": {
     label: "Herkunfts-Graph",
@@ -948,7 +932,7 @@ export const SETTINGS_DE = Object.freeze({
   },
   "namespaces.crossNamespaceRecall": {
     label: "Namespace-übergreifender Recall",
-    help: "Erlaubt dem Recall, auch konfigurierte Partner-Namespaces mitzulesen.",
+    help: "Lässt den Recall auch die konfigurierten Partner-Namespaces mitlesen. Speichern geht nur, wenn openclaw.json einen Block namespaces hat.",
   },
   "runtime.recallPrewarm.enabled": {
     label: "Recall-Vorwärmung beim Start",
@@ -1050,6 +1034,8 @@ export const UNITS_DE = Object.freeze({
 
 // Keyed by exact English label OR raw enum value so both `valueLabels` and raw enums localize cleanly.
 export const VALUE_LABELS_DE = Object.freeze({
+  "Same text only": "Nur gleicher Text",
+  "Similar text": "Ähnlicher Text",
   // By English valueLabel
   Auto: "Automatisch",
   On: "An",
@@ -1063,9 +1049,6 @@ export const VALUE_LABELS_DE = Object.freeze({
   Always: "Immer",
   "Float (default)": "Float (Standard)",
   "Base64 (compact)": "Base64 (kompakt)",
-  "Q8 (default)": "Q8 (Standard)",
-  "Q4 (compact)": "Q4 (kompakt)",
-  "FP32 (full)": "FP32 (voll)",
   "Local transformers": "Lokal (Transformers)",
   Disabled: "Deaktiviert",
   "Strip header": "Kopfzeile entfernen",
@@ -1080,11 +1063,9 @@ export const VALUE_LABELS_DE = Object.freeze({
   Webhook: "Webhook",
   "Host callback": "Host-Callback",
   Augment: "Ergänzen",
-  Slot: "Slot",
-  "Low+": "Niedrig+",
-  "Medium+": "Mittel+",
-  "High+": "Hoch+",
-  "Critical only": "Nur kritisch",
+  Medium: "Mittel",
+  High: "Hoch",
+  Critical: "Kritisch",
   All: "Alle",
   Batch: "Stapelweise",
   "Per-row": "Zeilenweise",
@@ -1119,9 +1100,6 @@ export const VALUE_LABELS_DE = Object.freeze({
   always: "Immer",
   float: "Float (Standard)",
   base64: "Base64 (kompakt)",
-  q8: "Q8 (Standard)",
-  q4: "Q4 (kompakt)",
-  fp32: "FP32 (voll)",
   "local-transformers": "Lokal (Transformers)",
   disabled: "Deaktiviert",
   strip: "Kopfzeile entfernen",
@@ -1132,7 +1110,6 @@ export const VALUE_LABELS_DE = Object.freeze({
   webhook: "Webhook",
   host_callback: "Host-Callback",
   augment: "Ergänzen",
-  slot: "Slot",
   low: "Niedrig",
   medium: "Mittel",
   high: "Hoch",
@@ -1405,6 +1382,7 @@ export const RPC_RESULTS_DE = Object.freeze({
   reminder_restart_started: "Der Modellserver wird neu gestartet.",
   reminder_restart_unchanged: "Ein Neustart ist nur nach einem Ausfall des Modellservers verfügbar.",
   reminder_removed: "Das Modell wurde entfernt. Die Auswahl steht wieder auf Automatisch.",
+  reminder_removed_unused: "Das Modell wurde entfernt. Die Auswahl der Erkennung bleibt unverändert.",
   reminder_not_ready: "Das Modell muss zuerst vollständig geladen und geprüft werden.",
   reminder_unsupported_platform: "Diese Plattform wird für lokale Modelle nicht unterstützt.",
   reminder_download_busy: "Es läuft bereits ein Download für ein anderes Modell.",
@@ -1418,6 +1396,7 @@ export const RPC_RESULTS_DE = Object.freeze({
   decision_custom_not_configured: "Dafür ist zuerst ein eigener Provider mit gültiger Adresse nötig.",
   instance_added: "Endpunkt hinzugefügt und einmal geprüft. Ohne Bestätigung der Datenweitergabe bleibt er gesperrt.",
   instance_updated: "Endpunkt geändert.",
+  instance_removed_audit_failed: "Endpunkt entfernt. Der Eintrag im Prüfprotokoll ist fehlgeschlagen.",
   instance_removed: "Endpunkt entfernt. Zwecke, die ihn gewählt hatten, nehmen den nächsten Kandidaten.",
   instance_acknowledge_egress: "Bestätigt: Erinnerungstexte und Anfragen der freigegebenen Zwecke gehen an diesen Host. Die Bestätigung gilt nur für genau diesen Host.",
   instance_revoke_egress: "Bestätigung zurückgenommen. Der Endpunkt ist gesperrt und wird für keinen Zweck gewählt.",
@@ -1428,6 +1407,7 @@ export const RPC_RESULTS_DE = Object.freeze({
   instance_install_started: "Der Download wurde gestartet. Der Fortschritt steht im Bereich Lokaler Rückfall.",
   instance_install_cancelled: "Der Download wurde abgebrochen.",
   instance_install_unchanged: "Es läuft kein Download für diesen Platz.",
+  instance_uninstalled_audit_failed: "Modell entfernt. Der Eintrag im Prüfprotokoll ist fehlgeschlagen.",
   instance_uninstalled: "Modell entfernt und Platz gestoppt.",
   instance_started: "Platz gestartet. Der Soll-Zustand bleibt auch nach einem Neustart des Gateways.",
   instance_stopped: "Platz gestoppt. Der Soll-Zustand ist jetzt gestoppt.",
@@ -1436,7 +1416,7 @@ export const RPC_RESULTS_DE = Object.freeze({
   instance_local_set: "Einstellung gespeichert.",
   instance_value_refused: "Die Eingabe wurde abgelehnt. https ist Pflicht; http nur für Loopback, private Netze, Tailnet und *.local; keine Zugangsdaten in der Adresse; Link-Local- und Metadaten-Adressen nie. Schlüssel nur als Umgebungsvariable oder Secret-Name; Schlüsselnamen anderer Dienste sind gesperrt.",
   instance_in_use: "Das geht nicht, solange diese Instanz als Embedding-Anbieter oder -Ziel dient.",
-  instance_endpoint_exists: "Ein Endpunkt mit dieser Kennung gibt es schon.",
+  instance_endpoint_exists: "Einen Endpunkt mit dieser Kennung gibt es schon.",
   instance_endpoint_unknown: "Diesen Endpunkt gibt es nicht.",
   instance_profile_exists: "Ein Profil mit dieser Kennung gibt es schon.",
   instance_profile_unknown: "Dieses Embedding-Profil gibt es nicht.",
@@ -1492,8 +1472,15 @@ export const RPC_RESULTS_DE = Object.freeze({
   reembedding_egress_revoked: "Bestätigung zurückgenommen. Planen, Kopieren, Prüfen und Messen mit diesem Host sind gesperrt.",
   denied_egress: "Dieser eigene Endpunkt ist noch nicht bestätigt: Erinnerungstexte würden an ihn gehen. Bestätige zuerst den Host in der Embedding-Karte (oder per CLI acknowledge-egress).",
   denied_target: "Dieses Ziel ist ungültig. Prüfe Anbieter, Modell, Dimensionen, Schlüssel-Variable und Endpunkt.",
+  denied_admin: "Skills freigeben, ablehnen oder zurückziehen braucht operator.admin: Der Workshop-Aufruf läuft über den Admin-Client des Plugins.",
   denied_state: "Die Migration ist gerade nicht in einem Zustand, in dem das möglich ist.",
-  denied_ack: "Bestätige zuerst, dass seit dem Umschalten geschriebene Erinnerungen verloren gehen.",
+  denied_neo_open: "Der Neo-Schritt dieser Migration ist noch offen. Bette die Neo-Vektoren in der Embedding-Karte neu ein oder überspringe sie und schalte dann erneut um. Das aktive Gedächtnis wurde nicht angefasst.",
+  denied_catchup_open: "Es läuft noch eine Kopie, oder Änderungen seit der Prüfung fehlen in der Kopie. Warte die laufende Kopie ab oder nutze Nachziehen und schalte dann erneut um. Das aktive Gedächtnis wurde nicht angefasst.",
+  denied_writes_pending: "Es werden noch Erinnerungen geschrieben. Versuch es gleich noch einmal; geändert wurde nichts.",
+  denied_duplicate_ids: "Mehrere Erinnerungen haben dieselbe ID, deshalb wurde nichts geplant und nichts eingebettet. Das Gateway-Log nennt die Tabelle und die IDs. Bereinige sie zuerst (für Agenten-Tabellen mit scripts/dedupe-memory-ids.mjs) und plane dann neu.",
+  denied_deletions_open: "Löschungen seit dem Umschalten ließen sich in der vorherigen Embedding-Generation nicht nachholen. Deshalb wurde nichts zurückgeschaltet, die aktuelle bleibt aktiv. Das Gateway-Log nennt Agent und Grund. Behebe ihn und versuche es dann erneut.",
+  denied_source_changed: "Das aktive Gedächtnis hat sich nach der Prüfung geändert, und diese Kopie kann nicht nachziehen. Nutze Nachziehen, falls es angeboten wird; sonst brich die Migration ab und plane eine neue. Das aktive Gedächtnis wurde nicht angefasst.",
+  denied_ack: "Bestätige zuerst, dass alles verloren geht, was seit dem Umschalten geschrieben oder geändert wurde. Löschungen bleiben erhalten.",
   denied_confirm: "Bestätige diesen Schritt zuerst.",
   reembedding_neo_started: "Die Neo-Vektoren werden im Hintergrund neu eingebettet. Der Fortschritt steht unten.",
   reembedding_neo_paused: "Neo-Einbettung angehalten. Starte sie erneut, um dort weiterzumachen.",
@@ -1510,8 +1497,12 @@ export const RPC_RESULTS_DE = Object.freeze({
   denied_action: "Unbekannte Aktion.",
   denied_choice: "Unbekannte Auswahl.",
   denied_value: "Der Wert wurde abgelehnt: Er liegt außerhalb des zulässigen Bereichs oder würde aktive Erinnerungen archivieren.",
+  denied_batch_model: "Es wurde nichts geändert: Die Stapelgröße wirkt nur, solange das lokale Embedding-Modell EmbeddingGemma 2 aktiv ist.",
+  denied_no_namespaces: "Es wurde nichts geändert: In openclaw.json fehlt der Block namespaces, es gibt also keinen weiteren Namensraum zum Mitlesen. Der Schalter allein würde den Speicher in eine andere Ablage verlegen.",
   denied_unknown_count: "Keine Änderung: Aktuelle Kartenzahlen sind noch nicht verfügbar, sodass das Limit nicht geprüft werden kann.",
   denied_key: "Dieser Provider benötigt zuerst einen API-Key. Richte ihn unter OpenClaw Secrets ein.",
+  denied_key_replace: "Es wurde nichts geändert. Der gespeicherte Reranker-Schlüssel gehört zu einem anderen Provider oder einer anderen Adresse und würde bei diesem Wechsel gelöscht. „Aus“ und die lokalen Modelle behalten ihn. Bestätige das Löschen, wenn du trotzdem umschalten willst.",
+  denied_key_unclear: "Es wurde nichts geändert. Aus der Konfiguration geht nicht hervor, zu welchem Provider der gespeicherte Reranker-Schlüssel gehört, deshalb bleibt er erhalten. Setze reranker.provider in openclaw.json einmal auf diesen Provider (zum Beispiel cohere) und schalte danach hier um. Oder bestätige, dass der Schlüssel gelöscht werden darf.",
   denied_not_ready: "Das vorbereitete Ziel ist noch nicht bereit.",
   skill_approved: "Skill freigegeben und im OpenClaw Skill Workshop aktiviert. Neue Sitzungen des Agenten laden ihn.",
   skill_approved_partial: "Skill aktiviert, aber einige Nachweis-Erinnerungen konnten noch nicht markiert werden. Bitte noch einmal freigeben.",
@@ -1530,6 +1521,8 @@ export const RPC_RESULTS_DE = Object.freeze({
   skill_restore_approved: "Skill aus dem Workshop-Archiv wiederhergestellt und die Erweiterung angewandt.",
   skill_restored_not_applied: "Der Skill wurde wiederhergestellt und ist wieder live, die Erweiterung wurde aber nicht angewandt. Gib sie erneut frei oder lehne sie ab.",
   skill_draft_changed: "Der Workshop-Entwurf hat sich geändert, seit du ihn geöffnet hast. Es wurde nichts getan. Lade die Seite neu.",
+  skill_draft_missing: "Den Workshop-Entwurf zu diesem Vorschlag gibt es nicht mehr, daher wurde nichts angewendet. Lehne den Vorschlag ab, um ihn zu entfernen.",
+  skill_already_applied: "Dieser Entwurf ist im Workshop schon angewendet, der Skill ist in Gebrauch. Gib den Vorschlag frei, um ihn abzuschließen.",
   skill_draft_not_found: "Dieser Workshop-Entwurf existiert nicht mehr. Lade die Seite neu.",
   skill_draft_unavailable: "Der OpenClaw Skill Workshop konnte zu diesem Entwurf nicht befragt werden (Zeitüberschreitung, fehlende Berechtigung oder Host nicht erreichbar). Es wurde nichts verändert; Details stehen im Gateway-Log.",
   skill_draft_bound: "Dieser Entwurf gehört zu einem PLUR1BUS-Vorschlag. Gib den Vorschlag frei oder lehne ihn ab.",

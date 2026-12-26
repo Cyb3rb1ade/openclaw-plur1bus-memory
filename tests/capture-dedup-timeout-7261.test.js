@@ -12,14 +12,14 @@ const sentence = (i, j) => `Notiz ${i}.${j}: ${WORDS[(i + j) % WORDS.length]} Nu
 // Several independent statements per message so that chunking expands one turn into many items.
 const message = (i) => ({ role: "user", content: Array.from({ length: 8 }, (_, j) => sentence(i, j)).join("\n\n") });
 
-async function run(searchImpl, count = 5) {
+async function run(searchImpl, input = 5, sessionKey = "agent:main:telegram:direct:42", saved, runId = "r1") {
   const rows = [];
   const lines = [];
-  const messages = Array.from({ length: count }, (_, i) => message(i));
+  const messages = Array.isArray(input) ? input : Array.from({ length: input }, (_, i) => message(i));
   const db = {
     search: searchImpl,
     findCaptureRowsBySourceMessageId: async () => [],
-    store: async (row) => rows.push(row),
+    store: async (row) => { rows.push(row); saved?.push(row); },
     update: async () => {},
   };
   const handler = createTurnCapture({
@@ -45,8 +45,8 @@ async function run(searchImpl, count = 5) {
   });
   const report = {};
   await handler(
-    { success: true, runId: "r1", messages },
-    { agentId: "main", sessionKey: "agent:main:telegram:direct:42", senderId: "current", senderName: "Current sender" },
+    { success: true, runId, messages },
+    { agentId: "main", sessionKey, senderId: "current", senderName: "Current sender" },
     { incognitoClassified: true, agentContext: { origin: "user" }, memoryCtx: { agentId: "main" }, report },
   );
   return { rows, lines, report };
@@ -101,7 +101,39 @@ describe("capture dedup check (7.26.1)", () => {
   });
 
   it("still drops real duplicates when the lookup works", async () => {
-    const { rows } = await run(async () => [{ entry: { id: "x", text: "dup", sourceMessageRole: "user" }, score: 0.99 }], 5);
+    const first = await run(async () => []);
+    const { rows } = await run(async () => first.rows.map(entry => ({ entry, score: 0.99 })));
     assert.equal(rows.length, 0);
   });
+});
+
+it("V2-10: main without a peer keeps the same statement of another chat, but not a replay", async () => {
+  const rows = [];
+  const search = async () => rows.map(entry => ({ entry }));
+  const turn = (runId, ...messages) => run(search, messages, "agent:main:main", rows, runId);
+  const at = Date.now() - 3_600_000;
+  const first = { ...message(0), timestamp: at };
+  const other = { ...message(0), timestamp: at + 600_000 };
+  await turn("r1", first);
+  const stored = rows.length;
+  assert.ok(stored > 0);
+  await turn("r2", first);
+  assert.equal(rows.length, stored, "the message from the history");
+  for (const row of rows) row.createdAt = at + 1_000;
+  await turn("r3", first, other);
+  assert.equal(rows.length, stored * 2, "the same text sent in the other chat");
+  await turn("r4", first, other);
+  assert.equal(rows.length, stored * 2);
+});
+
+it("V2-11: overlapping turns reserve peer-bound replay texts before lookup", async () => {
+  const rows = [];
+  const search = async () => {
+    const hits = rows.map(entry => ({ entry }));
+    await new Promise(resolve => setImmediate(resolve));
+    return hits;
+  };
+  const [a, b] = await Promise.all(["a", "b"].map(id => run(search, 1, undefined, rows, id)));
+  assert.ok(a.rows.length > 0);
+  assert.equal(b.rows.length, 0);
 });

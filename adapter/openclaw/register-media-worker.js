@@ -14,6 +14,10 @@
  */
 
 import { join, resolve } from "node:path";
+import { hostAccountId, sessionChatRoute } from "../../lib/chat-route.js";
+import { describeError } from "../../lib/log-redact.js";
+import { buildMemoryAccountTopology, resolveMemoryRequestContext } from "../../lib/memory-request-context.js";
+import { directSenderId, verifyOwnerDirectChat } from "../../lib/recall-context.js";
 
 const OWNER = Symbol.for("plur1bus.openclaw.mediaWorkerOwner");
 const SERVICE_ID = "plur1bus-media-worker";
@@ -48,6 +52,42 @@ export function pickMediaProfile(local, resolveProfile) {
   return (local.embeddingProfiles ?? []).find((profile) => profile.media) ?? null;
 }
 
+// What makes the host (2026.12.18) run an account "default" next to the named ones: any of these on the channel itself or in the environment.
+const CHANNEL_CREDENTIAL = /token|secret|password|key|serviceaccount|^(?:account|accountSid|appId|authDir|channel|cliPath|clientId|code|dbPath|fromNumber|homeserver|host|messagingServiceSid|profile|relayUrl|ship|transport|url|userId|username)$/i;
+const ENV_CREDENTIAL = "(?:TOKEN|SECRET|PASSWORD|KEY|PROFILE|APP_ID)";
+const FOREIGN_ENV = { __proto__: null, sms: "|^TWILIO_", zalouser: "|^ZCA_PROFILE$" };
+
+/** The account behind session keys that name none, or "" if the channel may have several. */
+function onlyAccount(config, provider) {
+  const topology = buildMemoryAccountTopology(config).providers[provider];
+  if (topology?.ambiguous === false) return "default";
+  const channel = config.channels?.[provider];
+  const [name, ...others] = [...topology?.accounts ?? []].filter((account) => account !== "default");
+  if (others.length > 0 || !channel?.accounts?.[name] || Object.keys(channel.accounts).length > 1) return "";
+  const env = new RegExp(`^${provider.replace(/\W/g, "_")}_.*${ENV_CREDENTIAL}${FOREIGN_ENV[provider] ?? ""}`, "i");
+  if (Object.keys(channel).some((key) => CHANNEL_CREDENTIAL.test(key)) || Object.keys(process.env).some((key) => env.test(key))) return "";
+  return hostAccountId(name) ?? "";
+}
+
+/**
+ * Who wrote the messages of an old session, for the reconcile run. Only a direct chat whose peer is the
+ * agent's owner answers: there the peer is the only person who writes. A shared session such as
+ * `agent:<id>:main` names no peer, and neither an account nor the spelling of a sender id is guessed.
+ * @param {{owners: () => object|null|undefined, hostConfig: () => object|null}} options
+ * @returns {(sessionKey: string) => string} Principal of the owner, or "".
+ */
+export function createSessionOwnerProof({ owners, hostConfig }) {
+  return (sessionKey) => {
+    const { agentId, kind, provider, accountId, peerId } = sessionChatRoute(sessionKey);
+    if (kind !== "direct" || !agentId || !provider || !peerId) return "";
+    const config = hostConfig() ?? {};
+    const userId = directSenderId(provider, peerId);
+    if (!userId) return "";
+    const memoryCtx = resolveMemoryRequestContext({ agentId, channel: provider, accountId: accountId || onlyAccount(config, provider), userId, chatKind: "private" });
+    return verifyOwnerDirectChat({ memoryCtx, sessionKey, agentId, owners: owners(), hostConfig: config }) === true ? memoryCtx.userPrincipal : "";
+  };
+}
+
 /**
  * Register the media worker of one gateway generation.
  * @param {object} options
@@ -59,13 +99,14 @@ export function pickMediaProfile(local, resolveProfile) {
  * @param {{runtime: () => object|null}|null} [options.localInference] Handle of `registerLocalInference`.
  * @param {ReturnType<typeof createMediaWorkerBridge>} options.bridge Identity bridge shared with the engine.
  * @param {(sessionKey: string) => string} [options.provePrincipal] Proved user of an old session for the reconcile run.
+ * @param {(job: {agentId: string, workspaceDir: string, sessionKey?: string}) => boolean} [options.isWorkspaceOff] Whether the workspace of a job is switched off.
  * @param {object|null} [options.logger]
  * @param {object} [options.workerOptions] Injection points for tests (`setTimer`, `clearTimer`, `now`, `execFile`, `allowFlac`, `readTranscriptEvents`).
  * @param {number} [options.reloadGraceMs]
  * @returns {null|{worker: () => object|null, registerLifecycle: Function, activate: Function, profileState: Function}} Handle, or null while dormant.
  */
 export function registerMediaWorker({
-  api, cfg = {}, host = {}, stateRoot, mediaSpaceHandle = null, localInference = null, bridge, provePrincipal, logger, workerOptions = {},
+  api, cfg = {}, host = {}, stateRoot, mediaSpaceHandle = null, localInference = null, bridge, provePrincipal, isWorkspaceOff, logger, workerOptions = {},
   reloadGraceMs = RELOAD_GRACE_MS,
 } = {}) {
   if (cfg?.mediaSpace?.enabled !== true || !mediaSpaceHandle) return null;
@@ -89,7 +130,7 @@ export function registerMediaWorker({
     try {
       local = normalizeLocalInferenceConfig(cfg.localInference, { embeddingProvider: cfg.embedding?.provider });
     } catch (error) {
-      logger?.warn?.(`plur1bus media worker: local inference config invalid ${error?.message ?? ""}`.trim());
+      logger?.warn?.(`plur1bus media worker: local inference config invalid ${describeError(error)}`.trim());
     }
     // The room register decides once a generation was switched (B1-13); without a register file this is `pickMediaProfile` as before.
     let active = { profile: null, identity: null, source: "config", mismatch: false, activeMissing: false };
@@ -132,7 +173,7 @@ export function registerMediaWorker({
         getConfig: () => cfg.mediaSpace, getSpace: () => mediaSpaceHandle.space(), getEmbedder: () => provider,
         getRuntime: () => localInference?.runtime?.() ?? null, getLifecycle: () => mediaSpaceHandle.lifecycle(),
         baseDbPath: root, stateDir: host.stateDir ?? "", archiveDir, gate: (operation) => mediaSpaceHandle.assertWritable?.(operation),
-        logger, provePrincipal, ...workerOptions,
+        logger, provePrincipal, isWorkspaceOff, ...workerOptions,
       },
     };
   }
@@ -207,7 +248,7 @@ export function registerMediaWorker({
         }
       }
       return activate();
-    })().catch((error) => logger?.warn?.(`plur1bus media worker: activation_failed ${error?.message ?? ""}`.trim()));
+    })().catch((error) => logger?.warn?.(`plur1bus media worker: activation_failed ${describeError(error)}`.trim()));
   };
 
   return {

@@ -354,6 +354,40 @@ describe("quarantined LanceDB reembedding generations", () => {
     }
   });
 
+  it("N62-C-2: a batch repeated after a crash keeps the stored vector, changed metadata is still a conflict", async () => {
+    const backend = createLanceGenerationBackend({
+      stateRoot,
+      activeRoot,
+      activeGeneration: "generation-active",
+      activeFingerprint: { dimensions: 3, fingerprintId: "embedding:v1:sha256:source" },
+    });
+    try {
+      const [inventory] = await backend.inventoryActiveGeneration();
+      await backend.createQuarantinedGeneration({
+        generation: "generation-target",
+        fingerprintId: "embedding:v1:sha256:target",
+        dimensions: 4,
+        tables: inventory.tables,
+      });
+      const sourceRows = await backend.readSourceBatch("agent-a/memories", { offset: 0, limit: 10 });
+      // Doubles as a provider sends them; the table stores Float32.
+      const embed = (drift) => sourceRows.map((row, index) => ({ ...row, vector: [0.1, 0.2 + index / 7, 0.3, 0.012345678901 + drift] }));
+      const ids = sourceRows.map((row) => row.id);
+      assert.deepEqual(await backend.writeTargetBatch("generation-target", "agent-a/memories", embed(0)), { added: 2, existing: 0 });
+      const stored = await backend.readBackTargetRows("generation-target", "agent-a/memories", ids);
+      for (const drift of [0, 1e-6]) {
+        assert.deepEqual(await backend.writeTargetBatch("generation-target", "agent-a/memories", embed(drift)), { added: 0, existing: 2 });
+      }
+      assert.deepEqual(await backend.readBackTargetRows("generation-target", "agent-a/memories", ids), stored);
+      await assert.rejects(
+        backend.writeTargetBatch("generation-target", "agent-a/memories", embed(0).map((row) => ({ ...row, text: `${row.text} changed` }))),
+        /target row conflict/,
+      );
+    } finally {
+      await backend.close();
+    }
+  });
+
   it("preserves the configured writer namespace inside a target generation", async () => {
     const backend = createLanceGenerationBackend({
       stateRoot,

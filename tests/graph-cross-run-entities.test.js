@@ -75,11 +75,12 @@ describe("MemoryDB.getRecentForGraph", () => {
   const DIM = 4;
   const uuid = (n) => `00000000-0000-4000-8000-${n.toString(16).padStart(12, "0")}`;
 
-  async function makeTable(dir, ages) {
+  async function makeTable(dir, ages, expiry) {
     // Aelteste zuerst eingefuegt: Speicherreihenfolge = aufsteigendes Alter.
     const rows = ages.map((ageDays, i) => ({
       id: uuid(i),
       text: `Erinnerung ${i}`,
+      ...(expiry ? { expiresAt: expiry[i] } : {}),
       summary: "",
       vector: Array(DIM).fill(0.1),
       status: "active",
@@ -94,6 +95,16 @@ describe("MemoryDB.getRecentForGraph", () => {
     const db = await lancedb.connect(dir);
     await db.createTable("memories", rows);
   }
+
+  it("N51-2-13 expired rows do not consume the recent graph limit", async () => {
+    const dir = join(makeTempDir("graph-expiry-"), "graph-agent");
+    await makeTable(dir, [0, 1], [NOW - 1, NOW + 1]);
+    const db = await open(dir);
+    try {
+      const rows = await db.getRecentForGraph({ limit: 1, now: NOW, fields: ["id", "text"] });
+      assert.deepEqual(rows.map(row => row.id), [uuid(1)]);
+    } finally { await db.shutdown(); }
+  });
 
   async function open(dir) {
     const plugin = await import(`../index.js?graph-recent=${NOW}-${Math.random()}`);
@@ -182,4 +193,27 @@ describe("7.20.6-Review: getRecentForGraph bei mehr als 20 000 alten Zeilen", ()
       await db.shutdown();
     }
   });
+});
+
+it("N51-2-4 semantic graph excludes reminders before and after the vector search", async () => {
+  let clause;
+  const db = { vectorSearch: () => ({
+    where(sql) { clause = sql; return this; }, limit() { return this; },
+    toArray: async () => [{ id: "cancelled", memoryKind: "reminder", reminderStatus: "cancelled", _distance: 0 },
+      { id: "legacy", memoryKind: "", _distance: 0 }],
+  }) };
+  const edges = await buildEdgesForSession([{ id: "fresh", vector: [1] }], [], db, null, { schemaFieldNames: new Set(["memoryKind"]) });
+  assert.equal(edges.filter(e => e.type === "semantic").length, 1);
+  assert.match(clause, /memoryKind/);
+});
+
+it("N52-2-11 drop superseded graph endpoints before applying the search limit", async () => {
+  const old = Array.from({ length: 20 }, (_, i) => ({ id: "old" + i, status: "superseded", _distance: 0 }));
+  const db = { vectorSearch: () => ({
+    where(sql) { this.active = sql.includes("status = 'active'") && sql.includes("status IS NULL"); return this; },
+    limit(n) { this.n = n; return this; },
+    async toArray() { return [...(this.active ? [] : old), { id: "legacy", status: "", _distance: 0 }].slice(0, this.n); },
+  }) };
+  const edges = await buildEdgesForSession([{ id: "fresh", vector: [1] }], [], db, null, { schemaFieldNames: new Set(["status"]) });
+  assert.equal(edges.filter(e => e.type === "semantic").length, 1);
 });

@@ -168,10 +168,32 @@ describe("ffmpeg-Aufruf (Fake)", () => {
     assert.equal((await prepareImage(jpegBuf(3000, 2000), opts(fake))).transcoded, true);
   });
   it("Zeitgrenze: Klasse timeout, Temp-Ordner weg", { skip: NO_FAKE_EXEC }, async () => {
-    const fake = makeFake({ sleep: 5000 });
-    const r = await prepareAudio(OGG_OPUS_PROBE_SAMPLE, opts(fake, { limits: { timeoutMs: 300 } }));
+    const fake = makeFake({ sleep: 60_000 });
+    const tempRoot = makeTempDir("plur1bus-ffmpeg-timeout-root-");
+    let seenCwd = "";
+    let seenTimeout = 0;
+    let seenKillSignal = "";
+    const injected = await prepareAudio(OGG_OPUS_PROBE_SAMPLE, opts(fake, {
+      tempRoot,
+      limits: { timeoutMs: 300 },
+      async execFile(_cmd, _argv, execOpts) {
+        seenCwd = execOpts.cwd;
+        seenTimeout = execOpts.timeout;
+        seenKillSignal = execOpts.killSignal;
+        assert.equal(existsSync(seenCwd), true);
+        throw Object.assign(new Error("Command timed out"), { killed: true, signal: "SIGKILL", code: null });
+      },
+    }));
+    assert.deepEqual([injected.ok, injected.state, injected.reason], [false, "rejected", "timeout"]);
+    assert.equal(seenTimeout, 300);
+    assert.equal(seenKillSignal, "SIGKILL");
+    assert.equal(existsSync(seenCwd), false);
+    assert.deepEqual(readdirSync(tempRoot), []);
+
+    // Real child timeout path: verify tempRoot cleanup without racing child startup against timeoutMs.
+    const r = await prepareAudio(OGG_OPUS_PROBE_SAMPLE, opts(fake, { tempRoot, limits: { timeoutMs: 300 } }));
     assert.deepEqual([r.ok, r.state, r.reason], [false, "rejected", "timeout"]);
-    assert.equal(existsSync(fake.call().cwdDir), false);
+    assert.deepEqual(readdirSync(tempRoot), []);
   });
   it("Ausgabegrenze: Klasse limit", { skip: NO_FAKE_EXEC }, async () => {
     const fake = makeFake({ outBytes: 5000 });
@@ -194,6 +216,21 @@ describe("ffmpeg-Aufruf (Fake)", () => {
     const dump = JSON.stringify([r, lines]);
     assert.equal(dump.includes("geheim"), false);
     assert.equal(dump.includes("4711"), false);
+  });
+  it("N59-C-6: ein Fehler des Rechners ist kein Urteil über das Medium", async () => {
+    const fake = makeFake();
+    const start = (code) => async () => { throw Object.assign(new Error("spawn"), { code, syscall: "spawn" }); };
+    for (const code of ["EAGAIN", "ENOMEM", "EMFILE"]) {
+      const r = await prepareAudio(OGG_OPUS_PROBE_SAMPLE, opts(fake, { ffmpeg: { enabled: true, path: process.execPath }, execFile: start(code) }));
+      assert.deepEqual([r.ok, r.state, r.reason], [false, "failed", "host"], code);
+    }
+    const full = async () => { throw Object.assign(new Error("exit"), { code: 1, stderr: "av_interleaved_write_frame(): No space left on device\n" }); };
+    assert.equal((await prepareImage(webpBuf(), opts(fake, { ffmpeg: { enabled: true, path: process.execPath }, execFile: full }))).state, "failed");
+    // The temp directory cannot be made: its parent is a file.
+    const blocked = join(makeTempDir("plur1bus-ffmpeg-blocked-"), "file");
+    writeFileSync(blocked, "x");
+    const r = await prepareAudio(OGG_OPUS_PROBE_SAMPLE, opts(fake, { ffmpeg: { enabled: true, path: process.execPath }, tempRoot: join(blocked, "tmp") }));
+    assert.deepEqual([r.state, r.reason], ["failed", "host"]);
   });
   it("Formatfehler wird klassifiziert, ohne stderr zu zeigen", { skip: NO_FAKE_EXEC }, async () => {
     const fake = makeFake({ exit: 1, stderr: "x: Invalid data found when processing input\n" });

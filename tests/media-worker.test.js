@@ -2,20 +2,24 @@ import { describe, it, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fsPromises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { makeTempDir } from "./helpers/temp-dir.js";
 import { readRuntimeSources } from "./helpers/runtime-sources.js";
-import { createMediaWorker, classifyEmbedFailure, MEDIA_BACKOFF_MS, MEDIA_RETRY_DELAY_MS, MEDIA_HOUSEKEEPING_MS } from "../engine/jobs/media-embed.js";
-import { DESCRIPTION_MAX_CHARS, countDescribeTodos, describeRequestBody, listDescribeTodos, readDescription, runDescribePass } from "../engine/jobs/media-describe.js";
+import { createMediaWorker, classifyEmbedFailure, MEDIA_BACKOFF_MS, MEDIA_RETRY_DELAY_MS, MEDIA_HOUSEKEEPING_MS, MEDIA_TICK_MS } from "../engine/jobs/media-embed.js";
+import { DESCRIPTION_MAX_CHARS, countDescribeTodos, enqueueDescribeTodo, describeRequestBody, listDescribeTodos, readDescription, runDescribePass } from "../engine/jobs/media-describe.js";
 import { mediaEmbeddingIdentity, mediaRowId, MEDIA_VECTOR_DIM } from "../engine/store/media-db.js";
 import { createMediaSpace } from "../lib/media/space.js";
 import { enqueueMediaJob, listMediaJobs, mediaJobId, isMediaJobDeleted, isMediaSeen, countMediaJobs, markMediaRowDeleted, pruneMediaSeen, sweepMediaQueueTemp } from "../lib/media/queue.js";
 import { createMediaLifecycle } from "../lib/media/delete.js";
 import { OGG_OPUS_PROBE_SAMPLE } from "../lib/media/transcode.js";
 import { sha256Hex } from "../lib/media/blob-store.js";
+import { mediaProbeInput } from "../lib/local-inference/media-probe.js";
 import { runMediaIntake, resetMediaIntakeCounters } from "../engine/capture/media-intake.js";
 import { runReconcile } from "../lib/media/reconcile.js";
+import { createMediaAdmin } from "../lib/media/admin.js";
 import { runMediaCommand } from "../engine/commands/media-command.js";
 import { createMediaWorkerBridge, pickMediaProfile, registerMediaWorker } from "../adapter/openclaw/register-media-worker.js";
 import { JOB_NAMES } from "../engine/jobs/job-specs.js";
@@ -24,7 +28,7 @@ import { t } from "../lib/i18n.js";
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const posix = process.platform !== "win32";
 const AGENT = "main";
-const DIRECT = "agent:main:telegram:default:direct:55736530";
+const DIRECT = "agent:main:telegram:default:direct:55500111";
 const vec = (seed = 1) => Array.from({ length: MEDIA_VECTOR_DIM }, (_, i) => Math.sin(seed * 3.1 + i) / 5);
 const identity = () => mediaEmbeddingIdentity({ provider: "local-inference", model: "embeddinggemma-300m-test", modalities: ["image", "audio"] });
 
@@ -54,10 +58,12 @@ function setup({ raw = config(), embed, gate = null, runtime = null, extra = {} 
   mkdirSync(join(state, "media", "inbound", "tg-default"), { recursive: true });
   mkdirSync(join(state, "media", "inbound", "tg-other"), { recursive: true });
   const calls = [];
+  const probes = [];
   const clock = { t: 1_800_000_000_000 };
   const embedder = {
     fingerprintId: "embedding:v1:sha256:test",
     embedMedia: async (input) => { calls.push({ modality: input.modality, format: input.format, mime: input.mime, cls: input.cls, bytes: input.bytes.length }); return embed ? embed(input, calls.length) : { ok: true, vector: vec(calls.length) }; },
+    probeMedia: async (input) => { probes.push(input.modality); const result = embed ? await embed({ ...input, ...mediaProbeInput(input.modality) }, 0) : { ok: true }; return result.ok ? { ok: true } : result; },
   };
   const space = createMediaSpace({ config: raw, baseDbPath: base, resolveIdentity: identity, writeGate: gate });
   spaces.push(space);
@@ -71,23 +77,23 @@ function setup({ raw = config(), embed, gate = null, runtime = null, extra = {} 
     const index = over.mediaIndex ?? 0;
     const id = over.id ?? mediaJobId(AGENT, msg || `ts-${path}`, index);
     const body = {
-      version: 1, id, agentId: AGENT, workspaceDir: ws, userPrincipal: "telegram:55736530", sessionKey: DIRECT, origin: "dm", chatKind: "direct",
-      chatKey: "telegram:default:direct:55736530", sourceMessageId: msg, mediaIndex: index, role: "user", turnId: "t1", kind: "image", transcribedFlag: false,
+      version: 1, id, agentId: AGENT, workspaceDir: ws, userPrincipal: "telegram:55500111", sessionKey: DIRECT, origin: "dm", chatKind: "direct",
+      chatKey: "telegram:default:direct:55500111", sourceMessageId: msg, mediaIndex: index, role: "user", turnId: "t1", kind: "image", transcribedFlag: false,
       messageTimestamp: 1_800_000_000_000, ref: { type: "path", path }, hints: { contentType: "image/jpeg", durationMs: null, width: null, height: null, sizeBytes: null, mtimeMs: null },
       ...over,
     };
     delete body.mediaIndexOverride;
-    return enqueueMediaJob(base, AGENT, body, { cap: 200, now: clock.t });
+    return enqueueMediaJob(base, AGENT, body, { cap: 500, now: clock.t });
   };
   const rows = async () => space.store.withReadDb(AGENT, async (db) => db.table.query().toArray(), []);
-  return { root, base, state, ws, inbound, calls, clock, embedder, space, worker, file, job, rows };
+  return { root, base, state, ws, inbound, calls, probes, clock, embedder, space, worker, file, job, rows };
 }
 
 describe("media worker: outcomes", () => {
   it("classifies the endpoint's failure codes: deferred, rejected, counted", () => {
-    for (const code of ["no-candidate", "busy", "timeout", "transport", "no-runtime", "aborted", "http-503", "credential-rejected"]) assert.equal(classifyEmbedFailure(code), "deferred", code);
+    for (const code of ["no-candidate", "busy", "timeout", "transport", "no-runtime", "aborted", "http-503", "http-429", "http-404", "dns", "egress-blocked", "credential-rejected"]) assert.equal(classifyEmbedFailure(code), "deferred", code);
     for (const code of ["unsupported-format", "too-large", "invalid-input"]) assert.equal(classifyEmbedFailure(code), "rejected", code);
-    for (const code of ["invalid-response", "dimension-mismatch", "http-400"]) assert.equal(classifyEmbedFailure(code), "counted", code);
+    for (const code of ["invalid-response", "dimension-mismatch"]) assert.equal(classifyEmbedFailure(code), "counted", code);
   });
 
   it("embeds an image: row, blob copy, job removed, seen marker kept, background class", async () => {
@@ -104,7 +110,7 @@ describe("media worker: outcomes", () => {
     assert.equal(row.mediaSha256, sha256Hex(bytes));
     assert.equal(row.sessionKey, DIRECT);
     assert.equal(row.origin, "dm");
-    assert.equal(row.ownerUserId, "telegram:55736530");
+    assert.equal(row.ownerUserId, "telegram:55500111");
     assert.equal(row.blobState, "ok");
     assert.equal(Number(row.width), 800);
     assert.equal(row.mime, "image/jpeg");
@@ -112,6 +118,18 @@ describe("media worker: outcomes", () => {
     assert.deepEqual(t.space.readBlob(AGENT, row), bytes, "the copy is the image");
     assert.deepEqual(t.calls, [{ modality: "image", format: "wav", mime: "image/jpeg", cls: "background", bytes: bytes.length }]);
     assert.equal(t.worker.counters().embedded, 1);
+  });
+
+  it("N60-B-6: the damaged queue of one agent does not hold up the others", async () => {
+    const t = setup();
+    t.job(t.file("a.jpg", jpegBuf(800, 600)));
+    for (const id of ["aaa", "zzz"]) {
+      mkdirSync(join(t.base, ".media-queue", id), { recursive: true });
+      writeFileSync(join(t.base, ".media-queue", id, "seen"), "a file instead of the folder");
+    }
+    const summary = await t.worker.runOnce();
+    assert.equal(summary.status, "failed");
+    assert.deepEqual(summary.agents.map(({ agentId, embedded }) => [agentId, embedded]), [[AGENT, 1]]);
   });
 
   it("takes nothing unless capture.mode is on (the blob limits exist only then)", async () => {
@@ -171,6 +189,55 @@ describe("media worker: outcomes", () => {
     assert.equal(row.derivedTextSource, "host-transcript");
     assert.equal(row.derivedTextMachine, true);
     assert.equal(row.sensitivitySource, "rules");
+  });
+
+  it("N59-C-6: a full disk during the preparation keeps the medium for another attempt", async () => {
+    let full = true;
+    const execFile = async (_command, argv) => {
+      if (full) throw Object.assign(new Error("exit"), { code: 1, stderr: "No space left on device\n" });
+      writeFileSync(argv.at(-1), wavBuf());
+      return { stdout: "", stderr: "" };
+    };
+    const t = setup({ raw: config({ transcode: { ffmpeg: true, ffmpegPath: process.execPath } }), extra: { execFile, ffmpegOptions: { wrappers: "off" } } });
+    t.job(t.file("v.ogg", OGG_OPUS_PROBE_SAMPLE), { kind: "audio" });
+    await t.worker.runOnce();
+    assert.deepEqual([countMediaJobs(t.base, AGENT), listMediaJobs(t.base, AGENT)[0]?.attempts, t.calls.length], [1, 1, 0]);
+    full = false;
+    t.clock.t += 10 * 60_000;
+    await t.worker.runOnce();
+    assert.equal((await t.rows()).length, 1);
+  });
+
+  it("N59-C-8: a timeout of ffmpeg is tried again, a medium that always hangs is dropped after maxAttempts", async () => {
+    const killed = Object.assign(new Error("killed"), { killed: true, signal: "SIGKILL", code: null });
+    const run = (hangs) => {
+      let runs = 0;
+      const execFile = async (_command, argv) => {
+        runs += 1;
+        if (runs <= hangs) throw killed;
+        writeFileSync(argv.at(-1), wavBuf());
+        return { stdout: "", stderr: "" };
+      };
+      const t = setup({ raw: config({ transcode: { ffmpeg: true, ffmpegPath: process.execPath } }), extra: { execFile, ffmpegOptions: { wrappers: "off" } } });
+      t.job(t.file("v.ogg", OGG_OPUS_PROBE_SAMPLE), { kind: "audio" });
+      return { t, runs: () => runs };
+    };
+    const busy = run(1);
+    await busy.t.worker.runOnce();
+    assert.equal(listMediaJobs(busy.t.base, AGENT)[0]?.attempts, 1);
+    await busy.t.worker.runOnce();
+    assert.equal(busy.runs(), 1, "the retry waits");
+    busy.t.clock.t += 10 * 60_000;
+    await busy.t.worker.runOnce();
+    assert.equal((await busy.t.rows()).length, 1);
+
+    const hanging = run(Infinity);
+    for (let pass = 0; pass < 6; pass += 1) {
+      await hanging.t.worker.runOnce();
+      hanging.t.clock.t += 10 * 60_000;
+    }
+    assert.deepEqual([hanging.runs(), countMediaJobs(hanging.t.base, AGENT), hanging.t.worker.counters().dropped_prepare_timeout], [3, 0, 1]);
+    assert.deepEqual(await hanging.t.rows(), []);
   });
 
   it("an instance that is unavailable defers: no attempt counted, the pass backs off, the job survives and goes through later", async () => {
@@ -255,6 +322,35 @@ describe("media worker: outcomes", () => {
     assert.match(row.sourceMessageId, /^msg-[0-9a-f]{64}$/);
   });
 
+  it("N55-B-6: `media retry` takes waiting jobs up at once, after a counted failure and after a deferral", async () => {
+    for (const code of ["http-400", "no-candidate"]) {
+      let up = false;
+      const t = setup({ embed: async (_input, n) => (up ? { ok: true, vector: vec(n) } : { ok: false, code }) });
+      t.job(t.file("a.jpg", jpegBuf(10, 10)));
+      await t.worker.runOnce();
+      up = true;
+      await t.worker.runOnce();
+      assert.equal(t.calls.length, 1, `${code}: a plain pass waits`);
+      const admin = createMediaAdmin({ liveConfig: () => config(), writer: null, baseDbPath: t.base, worker: () => t.worker });
+      assert.equal((await admin.apply({ operation: "queue", action: "retry", agent: AGENT })).code, "queue_retried");
+      await t.worker.runOnce();
+      assert.equal(t.calls.length, 2, code);
+      assert.equal(countMediaJobs(t.base, AGENT), 0);
+    }
+  });
+
+  it("N55-B-6: a retry during a pass runs a further pass, because the running one has chosen its jobs", async () => {
+    let release;
+    const open = new Promise((resolve) => { release = resolve; });
+    const t = setup({ embed: async (_input, n) => { if (n === 1) { await open; return { ok: false, code: "http-400" }; } return { ok: true, vector: vec(n) }; } });
+    t.job(t.file("a.jpg", jpegBuf(10, 10)));
+    const first = t.worker.runOnce();
+    const retried = t.worker.retryNow({ agentId: AGENT });
+    release();
+    await first;
+    assert.equal((await retried).agents[0].embedded, 1);
+  });
+
   it("the store limit rejects without a row; a copy over maxBlobBytes keeps the row with blobState too_large", async () => {
     const t = setup({ raw: config({ blob: { maxBlobBytes: 100, maxStoreBytes: 100 } }) });
     t.job(t.file("a.jpg", jpegBuf(10, 10, 1)));
@@ -312,7 +408,7 @@ describe("media worker: outcomes", () => {
     const t = setup();
     const p = t.file("e2e.jpg", jpegBuf(64, 48));
     const result = await runMediaIntake({
-      config: config(), agentId: AGENT, baseDbPath: t.base, sessionKey: DIRECT, workspaceDir: t.ws, stateDir: t.state, provedUserPrincipal: "telegram:55736530",
+      config: config(), agentId: AGENT, baseDbPath: t.base, sessionKey: DIRECT, workspaceDir: t.ws, stateDir: t.state, provedUserPrincipal: "telegram:55500111",
       messages: [{ role: "user", content: "hi", timestamp: 1_800_000_000_000, __openclaw: { transport: { messageId: "m9" }, media: [{ path: p, kind: "image" }] } }],
     });
     assert.equal(result.counters.queued, 1);
@@ -428,29 +524,65 @@ describe("media worker: review fixes", () => {
     await worker.stop();
   });
 
-  it("a medium the endpoint cannot decode (HTTP 500 each time) falls after three answers and does not block later media; an outage (503) never counts", async () => {
-    const t = setup({ embed: (input) => (input.bytes.length === 60 && input.bytes[40] === 9 ? { ok: false, code: "http-500" } : { ok: true, vector: vec(3) }) });
-    const bad = jpegBuf(10, 10, 0); bad[40] = 9;
-    t.job(t.file("bad.jpg", bad), { sourceMessageId: "telegram:1:m1" });
-    t.clock.t += 1;
-    t.job(t.file("good.jpg", jpegBuf(10, 10, 5)), { sourceMessageId: "telegram:1:m2" });
-    for (let i = 0; i < 2; i += 1) {
-      const r = await t.worker.runOnce();
-      assert.equal(r.agents[0].deferred, "http-500");
+  const isBad = (input) => input.bytes.length === 60 && input.bytes[40] === 9;
+  const badJpeg = () => { const bytes = jpegBuf(10, 10); bytes[40] = 9; return bytes; };
+  /** Passes with the waiting times of a real worker; `restart` replaces the worker before each one. */
+  async function passes(t, count, restart = null) {
+    for (let i = 0; i < count; i += 1) {
+      await (restart ? restart() : t.worker).runOnce();
       t.clock.t += MEDIA_BACKOFF_MS.max + 1;
     }
-    assert.equal((await t.rows()).length, 0);
-    const third = await t.worker.runOnce();
-    assert.equal(third.agents[0].embedded, 1, "the good medium follows in the same pass");
-    assert.equal(listMediaJobs(t.base, AGENT)[0].attempts, 1, "the bad one counts as an attempt now");
+  }
 
-    const outage = setup({ embed: () => ({ ok: false, code: "http-503" }) });
-    outage.job(outage.file("a.jpg", jpegBuf(10, 10)));
-    for (let i = 0; i < 5; i += 1) {
-      await outage.worker.runOnce();
-      outage.clock.t += MEDIA_BACKOFF_MS.max + 1;
-    }
-    assert.equal(listMediaJobs(outage.base, AGENT)[0].attempts ?? 0, 0);
+  for (const code of ["timeout", "transport", "http-500", "http-504", "http-400"]) {
+    it(`N57-C-2: a medium that always ends in ${code} holds up no other one and is dropped after its attempts, also across restarts`, async () => {
+      const t = setup({ embed: (input) => (isBad(input) ? { ok: false, code } : { ok: true, vector: vec(3) }) });
+      t.job(t.file("bad.jpg", badJpeg()), { sourceMessageId: "telegram:1:m1" });
+      t.clock.t += 1;
+      t.job(t.file("good.jpg", jpegBuf(10, 10, 5)), { sourceMessageId: "telegram:1:m2" });
+      const restart = () => createMediaWorker({ getConfig: () => config(), getSpace: async () => t.space, getEmbedder: () => t.embedder, baseDbPath: t.base, stateDir: t.state, now: () => t.clock.t });
+      await passes(t, 1, restart);
+      assert.deepEqual([listMediaJobs(t.base, AGENT)[0].attempts, listMediaJobs(t.base, AGENT)[0].lastFailure], [0, code], "the first failure does not count, but it stays visible");
+      await passes(t, 1, restart);
+      assert.equal((await t.rows()).length, 1, "the good medium follows in the next pass");
+      assert.equal(listMediaJobs(t.base, AGENT)[0].attempts, 1, "the endpoint took the sample, so this failure is the medium's");
+      await passes(t, 2, restart);
+      assert.equal(countMediaJobs(t.base, AGENT), 0, "alone in the queue it still comes to an end");
+      assert.deepEqual([t.calls.length, t.probes.length], [5, 3]);
+    });
+
+    it(`N57-C-2: an endpoint that answers ${code} to everything uses up no medium, however long`, async () => {
+      let up = false;
+      const t = setup({ embed: () => (up ? { ok: true, vector: vec(3) } : { ok: false, code }), raw: config({ capture: { maxAttempts: 1 } }) });
+      t.job(t.file("a.jpg", jpegBuf(10, 10)));
+      await passes(t, 30);
+      assert.deepEqual([listMediaJobs(t.base, AGENT)[0].attempts, t.calls.length], [0, 1], "after the first failure only the sample is sent");
+      up = true;
+      await passes(t, 1);
+      assert.equal((await t.rows()).length, 1);
+    });
+  }
+
+  it("N57-C-2: an endpoint that does not serve audio holds up no image", async () => {
+    const t = setup({ embed: (input) => (input.modality === "audio" ? { ok: false, code: "no-candidate" } : { ok: true, vector: vec(3) }) });
+    t.job(t.file("a.wav", wavBuf()), { kind: "audio", sourceMessageId: "telegram:1:m1" });
+    t.clock.t += 1;
+    t.job(t.file("b.jpg", jpegBuf(10, 10)), { sourceMessageId: "telegram:1:m2" });
+    const first = await t.worker.runOnce();
+    assert.deepEqual([first.agents[0].embedded, first.agents[0].deferred], [1, "no-candidate"]);
+    assert.equal((await t.worker.runOnce()).agents[0].skipped, "backoff");
+    assert.equal(t.worker.status().agents[0].backoffReason, "no-candidate");
+    assert.equal(listMediaJobs(t.base, AGENT)[0].attempts, 0);
+  });
+
+  it("N57-C-2: more waiting recordings than one pass reads do not hide an image", async () => {
+    const t = setup({ embed: (input) => (input.modality === "audio" ? { ok: false, code: "no-candidate" } : { ok: true, vector: vec(3) }) });
+    const recording = t.file("a.wav", wavBuf());
+    for (let i = 0; i < 201; i += 1) t.job(recording, { kind: "audio", sourceMessageId: `telegram:1:a${i}` });
+    t.clock.t += 1;
+    t.job(t.file("b.jpg", jpegBuf(10, 10)), { sourceMessageId: "telegram:1:m2" });
+    assert.equal((await t.worker.runOnce()).agents[0].deferred, "no-candidate");
+    assert.equal((await t.worker.runOnce()).agents[0].embedded, 1);
   });
 
   it("jobs of a chat kind that was switched off meanwhile are rejected, not embedded", async () => {
@@ -505,6 +637,32 @@ describe("media worker: review fixes", () => {
     writeFileSync(tmp, "{}");
     assert.equal(sweepMediaQueueTemp(t.base, AGENT, { now: Date.now() + 2 * 3_600_000 }), 1);
     assert.equal(existsSync(tmp), false);
+  });
+
+  it("N56-C-6: a job file that lost its content is swept with its marker; a readable job that waits long stays", async () => {
+    const t = setup();
+    const [lost, waiting] = ["telegram:1:lost", "telegram:1:waiting"].map((key) => mediaJobId(AGENT, key, 0));
+    t.job(t.file("a.jpg", jpegBuf(10, 10)), { sourceMessageId: "telegram:1:lost" });
+    t.job(t.file("b.jpg", jpegBuf(10, 10)), { sourceMessageId: "telegram:1:waiting" });
+    const dir = join(t.base, ".media-queue", AGENT);
+    writeFileSync(join(dir, readdirSync(dir).find((n) => n.endsWith(`-${lost}.json`))), "");
+    assert.equal(sweepMediaQueueTemp(t.base, AGENT, { now: Date.now() }), 0, "not before the grace time");
+    assert.equal(sweepMediaQueueTemp(t.base, AGENT, { now: Date.now() + 2 * 3_600_000 }), 1);
+    assert.deepEqual([countMediaJobs(t.base, AGENT), isMediaSeen(t.base, AGENT, lost), isMediaSeen(t.base, AGENT, waiting)], [1, false, true]);
+  });
+
+  it("N59-B-4: a job file with JSON null is no job, does not stop the pass and is swept as well", async () => {
+    const t = setup();
+    const lost = mediaJobId(AGENT, "telegram:1:lost", 0);
+    t.job(t.file("a.jpg", jpegBuf(10, 10)), { sourceMessageId: "telegram:1:lost" });
+    t.job(t.file("b.jpg", jpegBuf(10, 10)), { sourceMessageId: "telegram:1:m2" });
+    const dir = join(t.base, ".media-queue", AGENT);
+    writeFileSync(join(dir, readdirSync(dir).find((n) => n.endsWith(`-${lost}.json`))), "null");
+    assert.equal(listMediaJobs(t.base, AGENT).length, 1);
+    await t.worker.runOnce();
+    assert.equal((await t.rows()).length, 1);
+    assert.equal(sweepMediaQueueTemp(t.base, AGENT, { now: Date.now() + 2 * 3_600_000 }), 1);
+    assert.deepEqual([countMediaJobs(t.base, AGENT), isMediaSeen(t.base, AGENT, lost)], [0, false]);
   });
 
   it("a description request that never reached an endpoint does not use up the hourly window", async () => {
@@ -613,6 +771,77 @@ describe("media describe (option)", () => {
     assert.equal((await t.rows()).filter((row) => row.text).length, 2);
   });
 
+  /** `count` images waiting for a description, oldest first, and a pass over a runtime that answers per image. */
+  async function describing({ maxPerHour, count, fail }) {
+    const raw = describeCfg({ maxPerHour });
+    const t = setup({ raw });
+    for (let i = 0; i < count; i += 1) { t.job(t.file(`${i}.jpg`, jpegBuf(10, 10, i + 1)), { sourceMessageId: `telegram:1:m${i}` }); t.clock.t += 1; }
+    await createMediaWorker({ getConfig: () => ({ ...raw, describe: { enabled: true, maxPerHour } }), getSpace: async () => t.space, getEmbedder: () => t.embedder, baseDbPath: t.base, stateDir: t.state, now: () => t.clock.t++ }).runOnce();
+    const [first] = listDescribeTodos(t.base, AGENT);
+    const sent = [];
+    const runtime = { requestJson: async (_use, request) => { sent.push(request.failureKey); const code = fail(request.failureKey, `describe:${first.rowId}`); return code ? { ok: false, code } : answer("Ein Bild."); } };
+    const pass = () => runDescribePass({ agentId: AGENT, baseDbPath: t.base, space: t.space, runtime, config: raw, now: () => t.clock.t });
+    return { t, first, sent, pass };
+  }
+
+  for (const code of ["timeout", "transport", "http-500"]) {
+    it(`N57-C-2: an image whose description always ends in ${code} neither blocks the others nor uses up the hour, and comes to an end`, async () => {
+      const { t, first, pass } = await describing({ maxPerHour: 3, count: 2, fail: (key, bad) => (key === bad ? code : "") });
+      assert.equal((await pass()).status, "deferred");
+      assert.equal((await pass()).status, "described", "the other image is next");
+      assert.deepEqual(listDescribeTodos(t.base, AGENT).map((todo) => [todo.rowId, todo.attempts, todo.lastFailure]), [[first.rowId, 0, code]]);
+      assert.equal((await pass()).status, "rate_limited", "a repeated try leaves the last place of the hour free");
+      const statuses = [];
+      for (let i = 0; i < 3; i += 1) { t.clock.t += 3_600_001; statuses.push((await pass()).status); }
+      assert.deepEqual(statuses, ["failed", "failed", "failed"]);
+      assert.equal(countDescribeTodos(t.base, AGENT), 0);
+    });
+
+    it(`N57-C-2: a vision endpoint that answers ${code} to everything uses up no description`, async () => {
+      let up = false;
+      const { t, sent, pass } = await describing({ maxPerHour: 50, count: 1, fail: () => (up ? "" : code) });
+      for (let i = 0; i < 20; i += 1) { assert.equal((await pass()).status, "deferred"); t.clock.t += 3_600_001; }
+      assert.equal(sent.filter((key) => key !== "describe:probe").length, 1);
+      assert.equal(listDescribeTodos(t.base, AGENT)[0].attempts, 0);
+      up = true;
+      assert.equal((await pass()).status, "described");
+    });
+  }
+
+  it("N59-B-4: todos that lost their content in a crash are still described, and their temporary files are swept", async () => {
+    const raw = describeCfg({ maxPerHour: 10 });
+    const runtime = { requestJson: async () => answer("Ein Bild.") };
+    const t = setup({ raw });
+    for (const i of [1, 2, 3]) t.job(t.file(`${i}.jpg`, jpegBuf(10, 10, i)), { sourceMessageId: `telegram:1:m${i}` });
+    await t.worker.runOnce();
+    const dir = join(t.base, ".media-queue", AGENT, "describe");
+    const [empty, isNull] = readdirSync(dir).filter((name) => name !== "window.json");
+    writeFileSync(join(dir, empty), "");
+    writeFileSync(join(dir, isNull), "null");
+    writeFileSync(join(dir, `${empty}.1.2.tmp`), "");
+    for (let i = 0; i < 3; i += 1) {
+      const res = await runDescribePass({ agentId: AGENT, baseDbPath: t.base, space: t.space, runtime, config: raw, now: () => t.clock.t });
+      assert.equal(res.status, "described", `image ${i}`);
+    }
+    assert.equal(countDescribeTodos(t.base, AGENT), 0);
+    assert.equal(sweepMediaQueueTemp(t.base, AGENT, { now: Date.now() + 2 * 3_600_000 }), 1);
+    assert.deepEqual(readdirSync(dir), ["window.json"]);
+  });
+
+  it("N59-B-4: todos do not keep the worker in its fast rhythm once descriptions are switched off", async () => {
+    const timers = [];
+    let raw = describeCfg({ maxPerHour: 1 });
+    const t = setup({ raw, extra: { getConfig: () => raw, setTimer: (fn, ms) => { timers.push({ fn, ms }); return { unref() {} }; }, clearTimer() {} } });
+    t.job(t.file("a.jpg", jpegBuf(10, 10)));
+    t.worker.start();
+    const tick = async () => { const count = timers.length; timers.at(-1).fn(); while (timers.length === count) await new Promise((resolve) => setImmediate(resolve)); return timers.at(-1).ms; };
+    assert.equal(await tick(), MEDIA_TICK_MS.busy);
+    assert.equal(countDescribeTodos(t.base, AGENT), 1);
+    raw = config();
+    assert.equal(await tick(), MEDIA_TICK_MS.idle);
+    await t.worker.stop();
+  });
+
   it("an unreachable endpoint defers without burning the todo; a row with text or without a blob drops it", async () => {
     let up = false;
     const runtime = { requestJson: async () => (up ? answer("Text.") : { ok: false, code: "no-candidate" }) };
@@ -631,15 +860,28 @@ describe("media describe (option)", () => {
 });
 
 describe("media reconcile (option)", () => {
-  async function fixture(rows) {
+  // Both layouts are the host's own: 2026.8 and, with a role column and compressed events, 2026.12.
+  const HOST_LAYOUTS = {
+    "2026.8": "session_id TEXT NOT NULL, seq INTEGER NOT NULL, event_json TEXT NOT NULL, created_at INTEGER NOT NULL",
+    "2026.12": "session_id TEXT NOT NULL, seq INTEGER NOT NULL, event_json TEXT, created_at INTEGER NOT NULL, event_zstd BLOB, message_role TEXT",
+  };
+  async function fixture(rows, layout = "2026.12") {
     const { DatabaseSync } = await import("node:sqlite");
     const t = setup({ raw: config({ reconcile: { enabled: true } }) });
     const dir = join(t.state, "agents", AGENT, "agent");
     mkdirSync(dir, { recursive: true });
     const db = new DatabaseSync(join(dir, "openclaw-agent.sqlite"));
-    db.exec("CREATE TABLE transcript_events (id INTEGER PRIMARY KEY, session_key TEXT, message_role TEXT, event_json TEXT, event_zstd BLOB)");
-    const insert = db.prepare("INSERT INTO transcript_events (session_key, message_role, event_json) VALUES (?, ?, ?)");
-    for (const [key, role, event] of rows) insert.run(key, role, JSON.stringify(event));
+    db.exec("CREATE TABLE session_windows (session_id TEXT NOT NULL PRIMARY KEY, session_key TEXT NOT NULL)");
+    db.exec(`CREATE TABLE transcript_events (${HOST_LAYOUTS[layout]}, PRIMARY KEY (session_id, seq))`);
+    const hasRole = HOST_LAYOUTS[layout].includes("message_role");
+    const insert = db.prepare(`INSERT INTO transcript_events (session_id, seq, event_json, created_at${hasRole ? ", message_role" : ""}) VALUES (?, ?, ?, 1${hasRole ? ", ?" : ""})`);
+    const window = db.prepare("INSERT OR IGNORE INTO session_windows (session_id, session_key) VALUES (?, ?)");
+    db.exec("BEGIN");
+    for (const [seq, [key, role, event]] of rows.entries()) {
+      if (key) window.run(`window of ${key}`, key);
+      insert.run(`window of ${key}`, seq, JSON.stringify(event), ...(hasRole ? [role] : []));
+    }
+    db.exec("COMMIT");
     db.close();
     return t;
   }
@@ -654,13 +896,82 @@ describe("media reconcile (option)", () => {
     // The fixture's worker has its own directories; point the intake at the first setup's inbound files.
     const result = await runReconcile({
       config: config({ reconcile: { enabled: true } }), agentId: AGENT, baseDbPath: t.base, stateDir: t.state, workspaceDir: t0.ws, sinceMs: 1_799_000_000_000, untilMs: 1_801_000_000_000,
-      provePrincipal: () => "telegram:55736530",
+      provePrincipal: () => "telegram:55500111",
     });
     assert.equal(result.status, "done");
     assert.equal(result.withMedia, 2, "the assistant message is not read");
     assert.equal(result.counters.queued, 1);
     assert.equal(result.counters.outsideWindow, 1);
     assert.equal(countMediaJobs(t.base, AGENT), 1);
+  });
+
+  for (const layout of Object.keys(HOST_LAYOUTS)) {
+    it(`N55-B-13: reads role and session key from the transcript layout of host ${layout}`, async () => {
+      resetMediaIntakeCounters();
+      const t0 = setup();
+      const at = 1_800_000_000_000;
+      const own = msg(t0.file("own.jpg", jpegBuf(10, 10, 1)), at + 1, "own");
+      const answer = msg(t0.file("answer.jpg", jpegBuf(10, 10, 2)), at + 2, "answer");
+      answer.message.role = "assistant";
+      const lost = msg(t0.file("lost.jpg", jpegBuf(10, 10, 3)), at + 3, "lost");
+      // A row without a role is not known to be an answer: the message itself says what it is.
+      const t = await fixture([[DIRECT, null, own], [DIRECT, null, answer], ["", "user", lost]], layout);
+      const keys = [];
+      const result = await runReconcile({
+        config: config({ reconcile: { enabled: true } }), agentId: AGENT, baseDbPath: t.base, stateDir: t.state, workspaceDir: t0.ws, sinceMs: at, untilMs: at + 1000,
+        provePrincipal: (key) => { keys.push(key); return "telegram:55500111"; },
+      });
+      assert.deepEqual([result.status, result.withMedia, result.counters.queued, result.counters.skippedNoSessionKey], ["done", 2, 1, 1]);
+      assert.deepEqual(keys, [DIRECT]);
+    });
+  }
+
+  it("N55-B-11: reaches a window behind many older events, and says so when the limit ends the run", async () => {
+    resetMediaIntakeCounters();
+    const t0 = setup();
+    const at = 1_800_000_000_000;
+    const old = Array.from({ length: 20_001 }, () => [DIRECT, "user", { message: { role: "user", content: "x", timestamp: 1_700_500_000_000 } }]);
+    const fresh = [1, 2, 3].map((n) => [DIRECT, "user", msg(t0.file(`n${n}.jpg`, jpegBuf(10, 10, n)), at + n, `n${n}`)]);
+    const t = await fixture([...old, ...fresh]);
+    const run = (limit) => runReconcile({
+      config: config({ reconcile: { enabled: true } }), agentId: AGENT, baseDbPath: t.base, stateDir: t.state, workspaceDir: t0.ws, sinceMs: at, untilMs: at + 1000,
+      provePrincipal: () => "telegram:55500111", ...(limit ? { limit } : {}),
+    });
+    const cut = await run(2);
+    assert.deepEqual([cut.status, cut.counters.queued], ["truncated", 2]);
+    const all = await run();
+    assert.deepEqual([all.status, all.examined, all.withMedia, all.counters.queued], ["done", 20_004, 3, 1]);
+    assert.equal(countMediaJobs(t.base, AGENT), 3);
+  });
+
+  it("N56-C-1: counts the messages of the window whose content the host moved to its archive, and is then not done", async () => {
+    resetMediaIntakeCounters();
+    const { DatabaseSync } = await import("node:sqlite");
+    const t0 = setup();
+    const at = 1_800_000_000_000;
+    const t = await fixture([[DIRECT, "user", msg(t0.file("hot.jpg", jpegBuf(10, 10, 1)), at + 1, "hot")]]);
+    const db = new DatabaseSync(join(t.state, "agents", AGENT, "agent", "openclaw-agent.sqlite"));
+    db.exec("ALTER TABLE transcript_events ADD COLUMN navigation_type TEXT");
+    const put = db.prepare("INSERT INTO transcript_events (session_id, seq, event_json, created_at, message_role, navigation_type) VALUES ('cold', ?, ?, ?, ?, ?)");
+    put.run(1, null, at + 2, "user", "message");
+    put.run(2, null, at + 3, "user", "message");
+    put.run(3, null, at + 4, null, "session"); // no message
+    put.run(4, null, at + 5, "assistant", "message");
+    put.run(5, null, at - 1, "user", "message"); // written before the window begins
+    put.run(6, null, at + 1000 + 2 * 86_400_000, "user", "message"); // long after its end
+    const run = () => runReconcile({
+      config: config({ reconcile: { enabled: true } }), agentId: AGENT, baseDbPath: t.base, stateDir: t.state, workspaceDir: t0.ws, sinceMs: at, untilMs: at + 1000,
+      provePrincipal: () => "telegram:55500111",
+    });
+    const cold = await run();
+    assert.deepEqual([cold.status, cold.examined, cold.counters.queued, cold.counters.skippedCold, cold.counters.skippedUnreadable], ["incomplete", 1, 1, 2, undefined]);
+    put.run(7, "{broken", at + 6, "user", null);
+    db.exec("DELETE FROM transcript_events WHERE session_id = 'cold' AND seq < 7");
+    const unreadable = await run();
+    assert.deepEqual([unreadable.status, unreadable.counters.skippedCold, unreadable.counters.skippedUnreadable], ["incomplete", undefined, 1]);
+    db.exec("DELETE FROM transcript_events WHERE session_id = 'cold'");
+    db.close();
+    assert.equal((await run()).status, "done");
   });
 
   it("is off without reconcile.enabled, needs an explicit window and a proved user for direct chats", async () => {
@@ -695,6 +1006,18 @@ describe("media command", () => {
     assert.match((await runMediaCommand({ ...base, sub: "reconcile", tokens: ["media", "reconcile"] })).text, /ausdrückliches Fenster/);
     assert.match((await runMediaCommand({ ...base, sub: "nope", tokens: ["media", "nope"] })).text, /Medienraum/);
     assert.match((await runMediaCommand({ ...base, worker: null, sub: "status", tokens: ["media"] })).text, /Medien-Worker läuft nicht/);
+  });
+
+  it("N56-C-1: the answer names the messages that were not examined, in both languages, and nothing when all were", async () => {
+    let counters = { skippedCold: 3, skippedUnreadable: 1 };
+    const answer = async (lang) => (await runMediaCommand({
+      sub: "reconcile", tokens: ["media", "reconcile", "1700"], locale: { lang, tone: "neutral" }, agentId: "main", formatJsonCommandResult: format,
+      worker: { reconcile: async () => ({ status: "incomplete", examined: 4, withMedia: 1, counters }) },
+    })).text;
+    assert.match(await answer("de"), /incomplete[^]*Archiv[^]*3 Nachricht[^]*Nicht lesbar[^]*1 Nachricht/);
+    assert.match(await answer("en"), /incomplete[^]*archive[^]*3 message[^]*Unreadable[^]*1 message/);
+    counters = { queued: 1 };
+    assert.match(await answer("de"), /mit Medien 1\.\nEingereiht 1, schon bekannt 0, übersprungen 0\.$/);
   });
 
   it("the branch is no job: the registry keeps its 20 names, and the command source gates the branch", () => {
@@ -1111,5 +1434,161 @@ describe("media queue: full counter (B1-13)", () => {
     assert.equal(enqueueMediaJob(base, "main", job(1), { cap: 1 }).status, "duplicate", "a duplicate is no refusal");
     assert.equal(countMediaQueueFull(base, "main"), 2);
     assert.equal(countMediaQueueFull(base, "other"), 0);
+  });
+
+  it("N58-C-4: waiting jobs of one kind do not turn the other kind away", () => {
+    const base = makeTempDir("media-queue-kinds-");
+    let n = 0;
+    const put = (kind) => enqueueMediaJob(base, "main", { id: mediaJobId("main", `m${++n}`, 0), kind }, { cap: 2 }).status;
+    assert.deepEqual(["image", "image", "image", "audio", "audio", "audio", "image"].map(put), ["queued", "queued", "full", "queued", "queued", "full", "full"]);
+    const damaged = makeTempDir("media-queue-damaged-");
+    const id = mediaJobId("main", "x", 0);
+    enqueueMediaJob(damaged, "main", { id, kind: "image" }, { cap: 1 });
+    writeFileSync(join(damaged, ".media-queue", "main", listMediaJobs(damaged, "main")[0].file), "{");
+    assert.equal(enqueueMediaJob(damaged, "main", { id: mediaJobId("main", "y", 0), kind: "audio" }, { cap: 1 }).status, "full");
+  });
+});
+
+describe("N65-F-4 a switched-off workspace", () => {
+  it("keeps its jobs without an attempt while other workspaces are served, and goes on afterwards", async () => {
+    let off = true;
+    const t = setup({ extra: { isWorkspaceOff: ({ workspaceDir }) => off && workspaceDir.endsWith("workspace") } });
+    const other = join(t.root, "other");
+    mkdirSync(join(other, "media", "inbound"), { recursive: true });
+    t.job(t.file("a.jpg", jpegBuf(10, 10, 1)));
+    t.job(t.file("b.jpg", jpegBuf(10, 10, 2), join(other, "media", "inbound")), { sourceMessageId: "telegram:1:m2", workspaceDir: other });
+    const first = await t.worker.runOnce();
+    assert.deepEqual([first.agents[0].embedded, first.agents[0].deferred, t.calls.length], [1, null, 1]);
+    for (let i = 0; i < 4; i += 1) assert.equal((await t.worker.retryNow({ agentId: AGENT })).agents[0].skipped, "workspace_disabled");
+    const [waiting] = listMediaJobs(t.base, AGENT);
+    assert.equal(waiting.workspaceDir, t.ws);
+    assert.equal(waiting.attempts ?? 0, 0);
+    assert.equal(t.calls.length, 1);
+    off = false;
+    assert.equal((await t.worker.runOnce()).agents[0].embedded, 1);
+    assert.equal(countMediaJobs(t.base, AGENT), 0);
+  });
+
+  it("does not hide the jobs behind it, and a switch during the pass counts at once", async () => {
+    let off = false;
+    const t = setup({ embed: () => { off = true; return { ok: true, vector: vec(1) }; }, extra: { isWorkspaceOff: ({ workspaceDir }) => workspaceDir === "/gone" || off } });
+    for (let i = 0; i < 230; i += 1) t.job("/gone/x.jpg", { id: `a${String(i).padStart(31, "0")}`, workspaceDir: "/gone" });
+    t.job(t.file("a.jpg", jpegBuf(10, 10, 1)), { id: "b".repeat(32) });
+    t.job(t.file("b.jpg", jpegBuf(10, 10, 2)), { id: "c".repeat(32), sourceMessageId: "telegram:1:m2" });
+    assert.equal((await t.worker.runOnce()).agents[0].embedded, 1);
+    assert.equal(countMediaJobs(t.base, AGENT), 231);
+  });
+
+  it("rests at the idle pace and describes no image either", async () => {
+    let asked = 0;
+    const delays = [];
+    const ticks = [];
+    const t = setup({
+      raw: config({ describe: { enabled: true, maxPerHour: 10 } }), runtime: { requestJson: async () => { asked += 1; return { ok: false, code: "busy" }; } },
+      extra: { isWorkspaceOff: () => true, setTimer: (fn, delay) => { delays.push(delay); ticks.push(fn); return {}; }, clearTimer: () => {} },
+    });
+    t.job(t.file("a.jpg", jpegBuf(10, 10, 1)));
+    enqueueDescribeTodo(t.base, AGENT, { rowId: "d4563cc9-7611-4528-992a-075f8889a001", workspaceDir: t.ws }, { now: t.clock.t });
+    t.worker.start();
+    ticks[0]();
+    while (delays.length < 2) await new Promise((resolve) => setImmediate(resolve));
+    await t.worker.stop();
+    assert.deepEqual(delays, [MEDIA_TICK_MS.first, MEDIA_TICK_MS.idle]);
+    assert.equal(asked, 0);
+    assert.deepEqual([countMediaJobs(t.base, AGENT), countDescribeTodos(t.base, AGENT)], [1, 1]);
+  });
+});
+
+describe("N65-B-5 and N65-B-6 rows and copies that cannot be read", () => {
+  const raw = config({ describe: { enabled: true, maxPerHour: 50 } });
+  /** Three described images waiting, oldest first, and a pass whose space or logger a test may replace. */
+  async function waiting() {
+    const t = setup({ raw });
+    for (const i of [1, 2, 3]) { t.clock.t += 1; t.job(t.file(`${i}.jpg`, jpegBuf(10, 10, i)), { sourceMessageId: `telegram:1:m${i}` }); await t.worker.runOnce(); }
+    const warnings = [];
+    const asked = [];
+    const runtime = { requestJson: async (_use, request) => { asked.push(request.failureKey); return { ok: true, body: { choices: [{ message: { content: "Ein Bild." } }] } }; } };
+    const pass = (space = t.space) => runDescribePass({ agentId: AGENT, baseDbPath: t.base, space, runtime, config: raw, now: () => t.clock.t, logger: { warn: (line) => warnings.push(line), debug() {} } });
+    return { t, warnings, asked, pass, todos: () => listDescribeTodos(t.base, AGENT) };
+  }
+  /** Store the rows with this id a second time. */
+  const twice = (t, id) => t.space.store.withWriteDb(AGENT, async (db) => {
+    const rows = (await db.table.query().where(`id = '${id}'`).toArray()).map((row) => ({ ...row, vector: Array.from(row.vector) }));
+    await db.table.add(rows);
+  });
+
+  it("an image stored twice loses its description, reported once, and the others get theirs", async () => {
+    const { t, warnings, pass, todos } = await waiting();
+    const [first] = todos();
+    await twice(t, first.rowId);
+    assert.deepEqual(await pass(), { status: "dropped", rowId: first.rowId, reason: "row_ambiguous" });
+    assert.deepEqual([(await pass()).status, (await pass()).status, (await pass()).status], ["described", "described", "idle"]);
+    assert.equal(warnings.length, 1);
+  });
+
+  it("a row that cannot be read goes behind the others without an attempt and with one warning", async () => {
+    const { t, warnings, pass, todos } = await waiting();
+    const [first] = todos();
+    let broken = (id) => id === first.rowId;
+    const space = { ...t.space, store: { ...t.space.store, getRow: async (agent, id) => { if (broken(id)) throw new Error("lance error"); return t.space.store.getRow(agent, id); } } };
+    assert.deepEqual(await pass(space), { status: "failed", rowId: first.rowId, reason: "row_read" });
+    assert.deepEqual([(await pass(space)).status, (await pass(space)).status], ["described", "described"]);
+    for (let i = 0; i < 5; i += 1) assert.equal((await pass(space)).status, "failed");
+    assert.deepEqual([todos()[0].attempts, warnings.length], [0, 1]);
+    broken = () => false;
+    assert.equal((await pass(space)).status, "described");
+  });
+
+  it("while the store fails for every image they take turns", async () => {
+    const { t, pass, todos } = await waiting();
+    const space = { ...t.space, store: { ...t.space.store, getRow: async () => { throw new Error("lance error"); } } };
+    const tried = [];
+    for (let i = 0; i < 6; i += 1) { t.clock.t += 1; tried.push((await pass(space)).rowId); }
+    assert.equal(new Set(tried.slice(0, 3)).size, 3);
+    assert.deepEqual(tried.slice(3), tried.slice(0, 3));
+    assert.equal(todos().length, 3);
+  });
+
+  it("a copy that cannot be read now is tried again; a damaged one is not", async () => {
+    const { t, asked, pass, todos } = await waiting();
+    const [first] = todos();
+    let code = "EMFILE";
+    const space = { ...t.space, readBlob: (agent, row) => { if (row.id === first.rowId && code) throw Object.assign(new Error("read"), { code }); return t.space.readBlob(agent, row); } };
+    assert.deepEqual(await pass(space), { status: "failed", rowId: first.rowId, reason: "blob_read" });
+    assert.deepEqual([asked.length, todos().length, todos().at(-1).rowId, todos().at(-1).attempts], [0, 3, first.rowId, 0]);
+    assert.deepEqual([(await pass(space)).status, (await pass(space)).status], ["described", "described"]);
+    code = "";
+    assert.equal((await pass(space)).status, "described");
+    for (const damaged of ["media_blob_hash", "media_blob_path", "media_blob_symlink"]) {
+      const other = await waiting();
+      const refusing = { ...other.t.space, readBlob: () => { throw Object.assign(new Error("read"), { code: damaged }); } };
+      assert.equal((await other.pass(refusing)).reason, "blob_unreadable", damaged);
+    }
+  });
+
+  it("the embedding job of a medium stored twice ends as known", async () => {
+    const t = setup();
+    const path = t.file("a.jpg", jpegBuf(10, 10));
+    t.job(path);
+    await t.worker.runOnce();
+    await twice(t, (await t.rows())[0].id);
+    t.job(path, { id: "e".repeat(32) });
+    await t.worker.runOnce();
+    assert.deepEqual([t.worker.counters().duplicate, t.worker.counters().failed, countMediaJobs(t.base, AGENT)], [1, undefined, 0]);
+  });
+
+  it("the embedding job survives a file system error while its path is checked", async (ctx) => {
+    const t = setup();
+    t.job(t.file("a.jpg", jpegBuf(10, 10)));
+    const { lstat } = fsPromises;
+    const restore = () => { fsPromises.lstat = lstat; syncBuiltinESMExports(); };
+    ctx.after(restore);
+    fsPromises.lstat = async () => { throw Object.assign(new Error("i/o"), { code: "EIO" }); };
+    syncBuiltinESMExports();
+    await t.worker.runOnce();
+    assert.deepEqual([listMediaJobs(t.base, AGENT)[0]?.attempts, t.worker.counters().rejected], [1, undefined]);
+    restore();
+    t.clock.t += MEDIA_RETRY_DELAY_MS + 1;
+    assert.equal((await t.worker.runOnce()).agents[0].embedded, 1);
   });
 });

@@ -3,7 +3,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
-import { projectOperations, readGcReport } from "../lib/dashboard-operations.js";
+import { projectOperations, readGcReport, readLatestGcReport } from "../lib/dashboard-operations.js";
 import { buildControlPlaneProjection } from "../lib/control-plane-projection.js";
 import { resolveEffectiveConfig } from "../lib/setup/config-contract.js";
 import { createControlUiHttpHandler } from "../lib/setup/control-ui-plugin-runtime.js";
@@ -103,4 +103,19 @@ test("das Panel erscheint mit Sprungleisten-Anker, Balken und lesbaren Werten", 
   assert.match(html, /Process pressure<\/h3>.*?<dt>RSS<\/dt><dd><span title="1,200,000,000 B">1\.2 GB<\/span>/s);
   assert.match(html, /<code>recallTimeoutMs<\/code>.*?<strong>45,000 ms<\/strong>/s);
   assert.doesNotMatch(html, /bad id!/);
+});
+
+test("N64-F-11 the gc panel finds the report of the agent that carries the job", () => {
+  const root = makeTempDir("gc-latest-");
+  const workspace = (name, timestamp) => {
+    const dir = join(root, name);
+    mkdirSync(join(dir, ".adaptive-learning"), { recursive: true });
+    if (timestamp) writeFileSync(join(dir, ".adaptive-learning", "gc-report.json"), JSON.stringify({ runs: [{ timestamp, totalArchived: 1, agents: [] }] }));
+    return dir;
+  };
+  const main = workspace("main");
+  const anna = workspace("anna", "2026-12-20T03:00:00.000Z");
+  assert.equal(readLatestGcReport([main, anna]).lastRun.at, Date.parse("2026-12-20T03:00:00.000Z"), "the default agent is not always main");
+  assert.equal(readLatestGcReport([workspace("old", "2026-11-01T03:00:00.000Z"), anna, null]).lastRun.at, Date.parse("2026-12-20T03:00:00.000Z"));
+  assert.equal(readLatestGcReport([null, main]), null);
 });

@@ -175,3 +175,47 @@ test("the /modus hook and the plurv button switch the mode for the owner only", 
   assert.equal(sent.length, 2, "fresh buttons follow the click");
   assert.match(sent[1].payload.text, /Persona/);
 });
+
+test("N26-1-1 /modus surfaces fallback text and warns when Discord sendPayload returns not_sent or ok:false", async (t) => {
+  const { rmSync: rm } = await import("node:fs");
+  const { makeTempDir } = await import("./helpers/temp-dir.js");
+  for (const receipt of [{ outcome: "not_sent" }, { ok: false }, false]) {
+    const baseDbPath = makeTempDir("plur1bus-voice-n26-");
+    t.after(() => rm(baseDbPath, { recursive: true, force: true }));
+    const hooks = [];
+    const warnings = [];
+    const api = {
+      pluginConfig: { baseDbPath, embedding: { provider: "local-transformers", local: { dimensions: 384 } }, autoCapture: false, autoRecall: false, neo: { enabled: false }, obsidianBridge: { enabled: false }, featureCronSetup: { auto: false }, gc: { enabled: false } },
+      config,
+      logger: { debug() {}, error() {}, info() {}, warn(msg) { warnings.push(msg); } },
+      runtime: {
+        agent: { async resolveAgentWorkspaceDir() { return baseDbPath; }, session: { async patchSessionEntry(p) { return p.update({}); } } },
+        channel: { outbound: { async loadAdapter() { return { async sendPayload() { return receipt; } }; } } },
+      },
+      resolvePath: (v) => v,
+      registerCommand() {}, registerTool() {}, registerService() {},
+      on(name, fn) { hooks.push({ name, fn }); },
+      registerInteractiveHandler() {},
+    };
+    const mod = await import(`../index.js?voice-n26=${Date.now()}-${Math.random()}`);
+    mod.default.register(api, { importRouting: async () => ({
+      parseAgentSessionKey(v) { const m = /^agent:([^:]+):(.+)$/.exec(v); return m ? { agentId: m[1], rest: m[2] } : null; },
+      parseThreadSessionSuffix(v) { return { baseSessionKey: v, threadId: "" }; },
+      normalizeOptionalAccountId(v) { return v || undefined; },
+      normalizeMessageChannel(v) { return v || undefined; },
+    }) });
+    const dispatchHooks = hooks.filter((h) => h.name === "before_dispatch").map((h) => h.fn);
+    let out;
+    for (const fn of dispatchHooks) {
+      out = await fn(
+        { body: receipt === false ? "/modus light" : "/modus status" },
+        { channelId: "discord", accountId: "default", senderId: "1000000000000000001", conversationId: "channel:1000000000000000004", sessionKey: "agent:main:discord:channel:1000000000000000004" },
+      );
+      if (out?.handled) break;
+    }
+    assert.equal(out?.handled, true, JSON.stringify(receipt));
+    assert.equal(out?.text, buildVoiceModeMessage("main", readVoiceMode(baseDbPath, "main")).text);
+    if (receipt === false) assert.equal(readVoiceMode(baseDbPath, "main"), "light");
+    assert.ok(warnings.some((line) => /\/modus failed/.test(line)), JSON.stringify(receipt));
+  }
+});

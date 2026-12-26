@@ -139,6 +139,24 @@ describe("shouldShowNudge — Ruhezeiten", () => {
   });
 });
 
+describe("shouldShowNudge — Ruhezeiten in der eingestellten Zone (N64-H-4)", () => {
+  it("rechnet die Stunde in timeZone, ohne Angabe in der Systemzeit", () => {
+    const show = (hourUtc, timeZone) => {
+      const now = Date.UTC(2026, 6, 15, hourUtc);
+      return shouldShowNudge({ keyword: "test" }, now - 48 * HOUR_MS, now, { jitter: false, timeZone });
+    };
+    // 15 Uhr UTC ist in Tokio Mitternacht, 3 Uhr UTC dort Mittag.
+    assert.equal(show(15, "Asia/Tokyo"), false);
+    assert.equal(show(3, "Asia/Tokyo"), true);
+    // 3 Uhr UTC ist in New York 23 Uhr.
+    assert.equal(show(3, "America/New_York"), false);
+    for (const hour of [3, 9, 15, 21]) {
+      const local = new Date(Date.UTC(2026, 6, 15, hour)).getHours();
+      for (const none of [undefined, null, ""]) assert.equal(show(hour, none), local >= 8 && local < 22);
+    }
+  });
+});
+
 describe("shouldShowNudge — Tages-Cap", () => {
   it("Cap greift: shownToday >= 2 → false", () => {
     const now = nowAtHour(10);

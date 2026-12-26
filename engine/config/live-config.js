@@ -14,7 +14,7 @@
  */
 
 import { getProcessSingleton } from "../../lib/process-singleton.js";
-import { knowledgeFallbackModels } from "../../lib/featureModels.js";
+import { agentConfigValue, knowledgeFallbackModels } from "../../lib/featureModels.js";
 import { resolveKnowledgeBudget } from "../../lib/knowledge-update-budget.js";
 
 /** The engine's entry key in an OpenClaw-style host config. */
@@ -99,7 +99,7 @@ export function liveKnowledgeBudget(host, agentId, fallback) {
   const fallbackModels = knowledgeFallbackModels(settings, agentId);
   const pending = pendingBudgets().get(agentId);
   if (pending) {
-    if (raw == null || settings?.agents?.[agentId]?.knowledgeMaxTokens === pending.before) {
+    if (raw == null || agentConfigValue(settings?.agents, agentId)?.knowledgeMaxTokens === pending.before) {
       const budget = pending.written === undefined
         ? resolveKnowledgeBudget(settings, undefined, host.logger)
         : { cap: pending.written, source: "agent" };

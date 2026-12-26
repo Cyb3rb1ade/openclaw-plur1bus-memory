@@ -63,3 +63,18 @@ describe("Klassifizierer-Prompt: zugang_passwort", () => {
     assert.match(p, /Novaminsulfon/);
   });
 });
+
+describe("N64-F-10 the type counts whatever the model puts around it", () => {
+  const answer = (text) => classifyMemory("Anna hat am 3. Mai Geburtstag", { complete: async () => ({ text }) });
+
+  it("a wrapped type is no plain fact, which would settle the card for good", async () => {
+    for (const text of ["geburtstag", "Geburtstag.", "**geburtstag**", "`geburtstag`", "Typ: geburtstag", "- geburtstag:", "__geburtstag__", "**Typ:** geburtstag\n"]) {
+      assert.equal(await answer(text), "geburtstag", text);
+    }
+    assert.equal(await answer('"zugang_passwort"'), "zugang_passwort");
+  });
+
+  it("a sentence is still none", async () => {
+    for (const text of ["fakt", "fakt.", "kein geburtstag", "geburtstag oder person", "Das ist eine Notiz."]) assert.equal(await answer(text), "fakt", text);
+  });
+});

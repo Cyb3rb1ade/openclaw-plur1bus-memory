@@ -8,7 +8,7 @@ import { extractHostTranscripts, mediaIntakeCounters, parseMessageMedia, resetMe
 import { countMediaJobs, enqueueMediaJob, isMediaSeen, markMediaJobDeleted, listMediaJobs, mediaJobId, pruneMediaSeen, recordMediaJobAttempt, removeMediaJob } from "../lib/media/queue.js";
 
 const posix = process.platform !== "win32";
-const DIRECT = "agent:main:telegram:default:direct:55736530";
+const DIRECT = "agent:main:telegram:default:direct:55500111";
 const LIMITS = { maxFileBytes: 1000, maxAudioSeconds: 60, maxImagePixels: 4_000_000 };
 const BLOB = { maxBlobBytes: 1000, maxStoreBytes: 100000 };
 const onConfig = (extra = {}) => ({ enabled: true, modalities: { image: true, audio: true }, capture: { mode: "on", sinceMs: 1_700_000_000_000, ...LIMITS, ...(extra.capture ?? {}) }, blob: BLOB, ...(extra.rest ?? {}) });
@@ -25,7 +25,7 @@ beforeEach(() => {
 });
 const file = (name, size = 10, dir = inbound) => { const p = join(dir, name); writeFileSync(p, Buffer.alloc(size, 1)); return p; };
 const user = (media, extra = {}) => ({ role: "user", content: "hi", timestamp: 1_800_000_000_000, __openclaw: { transport: { messageId: "m1" }, media }, ...extra });
-const run = (config, messages, extra = {}) => runMediaIntake({ config, agentId: "main", baseDbPath: join(base, "db"), messages, sessionKey: DIRECT, workspaceDir: ws, stateDir: state, provedUserPrincipal: "telegram:55736530", ...extra });
+const run = (config, messages, extra = {}) => runMediaIntake({ config, agentId: "main", baseDbPath: join(base, "db"), messages, sessionKey: DIRECT, workspaceDir: ws, stateDir: state, provedUserPrincipal: "telegram:55500111", ...extra });
 const jobs = () => listMediaJobs(join(base, "db"), "main");
 
 describe("media intake: parser", () => {
@@ -108,7 +108,7 @@ describe("media intake: gates", () => {
     assert.equal(list.length, 2);
     const audio = list.find((j) => j.kind === "audio");
     assert.equal(audio.derivedText, "Guten Morgen"); assert.equal(audio.derivedTextSource, "host-transcript");
-    assert.equal(audio.sessionKey, DIRECT); assert.equal(audio.origin, "dm"); assert.equal(audio.userPrincipal, "telegram:55736530"); assert.match(audio.sourceMessageId, /^msg-/);
+    assert.equal(audio.sessionKey, DIRECT); assert.equal(audio.origin, "dm"); assert.equal(audio.userPrincipal, "telegram:55500111"); assert.match(audio.sourceMessageId, /^msg-/);
     assert.equal(audio.ref.path.endsWith("b.ogg"), true);
     const image = list.find((j) => j.kind === "image");
     assert.equal(image.derivedText, undefined);

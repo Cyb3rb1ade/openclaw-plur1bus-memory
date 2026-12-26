@@ -22,6 +22,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import * as lancedb from "@lancedb/lancedb";
 
+import { DEPLOY_FILES } from "../scripts/lib/deploy-integrity.mjs";
+
 import { makeTempDir as createTrackedTempDir } from "./helpers/temp-dir.js";
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(TEST_DIR, "..");
@@ -148,75 +150,30 @@ function makeElevatedHome(root, count = 501) {
   return versionsDir;
 }
 
-// The GNU compat shims are only needed where the host userland lacks the GNU
-// flags (macOS/BSD). On Linux they must NOT be installed into PATH: the stat
-// shim translates `stat -c` into BSD `stat -f`, which GNU coreutils reads as
-// --file-system, so shadowing the real tools breaks the guard's identity
-// checks ("source root cannot be identified").
-const needsGnuCompatShims = process.platform === "darwin";
-
-function installGnuCompatShims(binDir) {
-  // scripts/protect-plur1bus-deploy.sh is written for GNU userland
-  // (`stat -c`, `realpath -e/--`); macOS ships BSD stat/realpath without
-  // those flags. Shim the two GNU-isms so the tests exercise the guard's
-  // logic instead of host tool availability.
-  writeExecutable(join(binDir, "stat"), `#!/bin/sh
-if [ "x$1" = "x-c" ]; then
-  fmt="$2"
-  shift 2
-  [ "x$1" = "x--" ] && shift
-  exec /usr/bin/stat -f "$fmt" "$@"
-fi
-exec /usr/bin/stat "$@"
-`);
-  writeExecutable(join(binDir, "realpath"), `#!/bin/sh
-must_exist=0
-if [ "x$1" = "x-e" ]; then
-  must_exist=1
-  shift
-fi
-[ "x$1" = "x--" ] && shift
-if [ "$must_exist" = 1 ] && [ ! -e "$1" ]; then
-  exit 1
-fi
-exec /bin/realpath "$1"
-`);
-}
-
-function copyDeployGuard(root, checkerMode = "valid") {
-  const scriptPath = join(root, "repo", "scripts", "protect-plur1bus-deploy.sh");
-  const checkerPath = join(root, "repo", "scripts", "lib", "deploy-integrity.mjs");
-  mkdirSync(dirname(scriptPath), { recursive: true });
-  copyFileSync(DEPLOY_GUARD, scriptPath);
-  chmodSync(scriptPath, 0o755);
-  if (checkerMode === "valid") {
-    mkdirSync(dirname(checkerPath), { recursive: true });
-    copyFileSync(DEPLOY_CHECKER, checkerPath);
-  } else if (checkerMode === "broken") {
-    mkdirSync(dirname(checkerPath), { recursive: true });
-    writeFileSync(checkerPath, "export const detectBrokenStub = ;\n");
-  } else if (checkerMode === "symlink") {
-    mkdirSync(dirname(checkerPath), { recursive: true });
-    symlinkSync(DEPLOY_CHECKER, checkerPath);
-  }
-  return { scriptPath, checkerPath };
-}
-
 function makeDeployFixture({ checkerMode = "valid", sourceContent, deployContent }) {
   const root = makeTempDir("plur1bus-b9-deploy-");
-  const { scriptPath } = copyDeployGuard(root, checkerMode);
+  const scriptPath = join(root, "ops", "protect-plur1bus-deploy.sh");
+  mkdirSync(dirname(scriptPath), { recursive: true });
+  copyFileSync(DEPLOY_GUARD, scriptPath);
   const sourceDir = join(root, "source");
   const deployDir = join(root, "deploy");
+  // A complete release on both sides; the guard refuses an incomplete source.
+  for (const dir of [sourceDir, deployDir]) {
+    for (const file of DEPLOY_FILES) {
+      mkdirSync(dirname(join(dir, file)), { recursive: true });
+      writeFileSync(join(dir, file), file.endsWith(".json") ? '{"version":"1.0.0"}\n' : `// ${file}\n`);
+    }
+    copyFileSync(DEPLOY_CHECKER, join(dir, "scripts", "lib", "deploy-integrity.mjs"));
+  }
   const sourceFile = join(sourceDir, "lib", "neo-arch.js");
   const deployFile = join(deployDir, "lib", "neo-arch.js");
-  mkdirSync(dirname(sourceFile), { recursive: true });
-  mkdirSync(dirname(deployFile), { recursive: true });
   writeFileSync(sourceFile, sourceContent);
   writeFileSync(deployFile, deployContent);
-  const compatBinDir = join(root, "compat-bin");
-  if (needsGnuCompatShims) {
-    installGnuCompatShims(compatBinDir);
-  }
+  // The checker and its manifest belong to the source that is installed.
+  const checkerPath = join(sourceDir, "scripts", "lib", "deploy-integrity.mjs");
+  if (checkerMode !== "valid") rmSync(checkerPath);
+  if (checkerMode === "broken") writeFileSync(checkerPath, "export const detectBrokenStub = ;\n");
+  if (checkerMode === "symlink") symlinkSync(DEPLOY_CHECKER, checkerPath);
   return {
     root,
     scriptPath,
@@ -224,15 +181,12 @@ function makeDeployFixture({ checkerMode = "valid", sourceContent, deployContent
     deployDir,
     sourceFile,
     deployFile,
-    compatBinDir,
     logPath: join(root, "protect.log"),
     backupRoot: join(root, "backups"),
   };
 }
 
 function runDeployGuard(fixture, env = {}) {
-  const { PATH: envPath, ...restEnv } = env;
-  const basePath = envPath ?? process.env.PATH;
   const result = spawnSyncBounded("bash", [fixture.scriptPath], {
     cwd: fixture.root,
     encoding: "utf8",
@@ -245,8 +199,7 @@ function runDeployGuard(fixture, env = {}) {
       PLUR1BUS_LOG: fixture.logPath,
       PLUR1BUS_BACKUP_DIR: fixture.backupRoot,
       PLUR1BUS_NO_RESTART: "1",
-      ...restEnv,
-      PATH: needsGnuCompatShims ? `${fixture.compatBinDir}:${basePath}` : basePath,
+      ...env,
     },
     timeout: 120_000,
   });
@@ -258,30 +211,16 @@ function runDeployGuard(fixture, env = {}) {
   };
 }
 
-// scripts/protect-plur1bus-deploy.sh requires bash >= 4 (associative arrays,
-// `declare -A`); runDeployGuard invokes `bash` resolved from PATH, so probe
-// exactly that interpreter. macOS ships bash 3.2, where the full-restore-path
-// tests below cannot run — on Linux (bash 4+) they execute unchanged.
-// engine-windows:repair-openclaw-spawn — hypothesis: scripts/repair-installed-plugin.mjs
-// runs spawnSync("openclaw") without a shell, which cannot start OpenClaw's
-// openclaw.cmd shim on win32, and this fake is a POSIX sh script on a
-// ":"-joined PATH. Needs a real Windows run (and a .cmd-aware spawn) to settle.
-const repairOpenClawSpawn = { skip: process.platform === "win32" && "engine-windows:repair-openclaw-spawn (POSIX sh openclaw fake; spawnSync cannot run a .cmd shim)" };
+// The openclaw fake is a POSIX sh script. tests/openclaw-cli-windows.test.js covers
+// how the scripts start the command where it is an openclaw.cmd.
+const repairOpenClawSpawn = { skip: process.platform === "win32" && "engine-windows:posix-only (POSIX sh openclaw fake on PATH)" };
 // A `#!/bin/sh` stand-in for node on PATH only runs on POSIX.
 const posixShFake = { skip: process.platform === "win32" && "engine-windows:posix-only (POSIX sh fake on PATH)" };
-// engine-windows:b9-bash-path-fakes — hypothesis: under Git Bash the fake `cp`
-// never shadows /bin/cp, because PATH is ":"-joined with a Windows bin path and
+// engine-windows:b9-bash-path-fakes — hypothesis: under Git Bash the fake `tar`
+// never shadows /usr/bin/tar, because PATH is ":"-joined with a Windows bin path and
 // Node passes both the inherited "Path" and this "PATH" key. Needs a real
 // Windows run to confirm before the fixture is rewritten.
-const bashPathFakes = { skip: process.platform === "win32" && "engine-windows:b9-bash-path-fakes (fake cp on a Git Bash PATH)" };
-
-const requiresModernBash = (() => {
-  const probe = spawnSyncBounded("bash", ["-c", 'printf "%s" "$BASH_VERSINFO"'], { encoding: "utf8" });
-  const major = Number.parseInt(probe.stdout ?? "", 10);
-  return major >= 4
-    ? {}
-    : { skip: "protect-plur1bus-deploy.sh requires bash >= 4 (associative arrays); not available on this host" };
-})();
+const bashPathFakes = { skip: process.platform === "win32" && "engine-windows:b9-bash-path-fakes (fake tar on a Git Bash PATH)" };
 
 describe("B9 maintain-lancedb retention boundary", () => {
   const invalidKeepCases = [
@@ -720,13 +659,18 @@ describe("B9 migrate-missing-columns per-agent selection", () => {
       const beta = join(base, "beta_2");
       await createLegacyMemoriesDb(alpha, "alpha-row");
       await createLegacyMemoriesDb(beta, "beta-row");
+      for (const name of ["generations", "_neo", "_media", ".plur1bus-shared"]) {
+        mkdirSync(join(base, name), { recursive: true });
+      }
 
       const result = runNode(MIGRATE_SCRIPT, [], { env: { HOME: root }, timeout: 60_000 });
 
       assert.equal(result.status, 0, result.output);
       for (const [agent, path, id] of [["alpha", alpha, "alpha-row"], ["beta_2", beta, "beta-row"]]) {
         const state = await readDbState(path);
-        assert.ok(state.fields.has("workspaceKey"), `${agent} must be migrated`);
+        for (const field of ["workspaceKey", "workspaceId", "ownerUserId", "epistemicStatus", "validFrom", "validUntil", "retrievalOperationId", "sourceTextHash"]) {
+          assert.ok(state.fields.has(field), `${agent} must have ${field}`);
+        }
         assert.deepEqual(state.rows.map((row) => row.id), [id], `${agent} rows must be preserved`);
         assert.match(result.stdout, new RegExp(agent));
         assert.match(result.stdout, new RegExp(`${agent}[^\\n]*(verified|verifiziert)|verified[^\\n]*${agent}|verifiziert[^\\n]*${agent}`, "i"));
@@ -734,6 +678,28 @@ describe("B9 migrate-missing-columns per-agent selection", () => {
     } finally {
       removeTempDir(root);
     }
+  });
+
+  it("N53-8-18 migrates the active generation in the configured namespace", async () => {
+    const home = makeTempDir("migration-generation-");
+    const state = join(home, ".openclaw");
+    const baseDbPath = join(state, "memory", "lancedb-namespaced");
+    const gen = join(baseDbPath, "generations", "g1");
+    const active = join(gen, "primary", "agent");
+    const inactive = join(baseDbPath, "primary", "agent");
+    await createLegacyMemoriesDb(active, "current");
+    await createLegacyMemoriesDb(inactive, "old");
+    const fingerprintId = "embedding:v1:sha256:" + "c".repeat(64);
+    writeFileSync(join(gen, "generation.json"), JSON.stringify({
+      schemaVersion: 1, generation: "g1", fingerprintId, dimensions: 4, tables: {},
+    }));
+    const config = { baseDbPath, namespaces: { activeWriteNamespace: "primary" },
+      reembedding: { activeGeneration: "g1", fingerprintId, dimensions: 4 } };
+    writeFileSync(join(state, "openclaw.json"), JSON.stringify({ plugins: { entries: { "memory-lancedb-namespaced": { config } } } }));
+    const result = runNode(MIGRATE_SCRIPT, [], { env: { HOME: home, OPENCLAW_HOME: state }, timeout: 60_000 });
+    assert.equal(result.status, 0, result.output);
+    assert.ok((await readDbState(active)).fields.has("epistemicStatus"));
+    assert.ok(!(await readDbState(inactive)).fields.has("epistemicStatus"));
   });
 
   it("continues after a missing memories table and exits nonzero after reporting every target", async () => {
@@ -802,7 +768,7 @@ describe("B9 protect-plur1bus-deploy fail-closed checker", () => {
   const oldDeploy = "export const isInjectedContextText = 'old';\n";
 
   for (const checkerMode of ["missing", "broken", "symlink"]) {
-    it(`fails before backup or restore when the repository-relative checker is ${checkerMode}`, () => {
+    it(`fails before backup or restore when the checker of the source is ${checkerMode}`, () => {
       const fixture = makeDeployFixture({ checkerMode, sourceContent: safeSource, deployContent: oldDeploy });
       try {
         const result = runDeployGuard(fixture);
@@ -817,24 +783,7 @@ describe("B9 protect-plur1bus-deploy fail-closed checker", () => {
     });
   }
 
-  it("preserves installed-guard repair via the checker in the canonical source repository", requiresModernBash, () => {
-    const fixture = makeDeployFixture({ checkerMode: "missing", sourceContent: safeSource, deployContent: oldDeploy });
-    try {
-      const sourceChecker = join(fixture.sourceDir, "scripts", "lib", "deploy-integrity.mjs");
-      mkdirSync(dirname(sourceChecker), { recursive: true });
-      copyFileSync(DEPLOY_CHECKER, sourceChecker);
-
-      const result = runDeployGuard(fixture);
-
-      assert.equal(result.status, 0, `${result.stdout}${result.stderr}\n${result.log}`);
-      assert.equal(readFileSync(fixture.deployFile, "utf8"), safeSource);
-      assert.match(result.log, /verified|restore complete/i);
-    } finally {
-      removeTempDir(fixture.root);
-    }
-  });
-
-  it("fails before backup when a candidate source is a broken re-export stub", requiresModernBash, () => {
+  it("fails before backup when a candidate source is a broken re-export stub", () => {
     const brokenSource = 'export * from "../../missing/neo-arch.js";\n';
     const fixture = makeDeployFixture({ checkerMode: "valid", sourceContent: brokenSource, deployContent: oldDeploy });
     try {
@@ -857,6 +806,7 @@ describe("B9 protect-plur1bus-deploy fail-closed checker", () => {
       const deployPackage = join(fixture.deployDir, "package.json");
       writeFileSync(externalPackage, '{"version":"unsafe"}\n');
       writeFileSync(deployPackage, '{"version":"deployed"}\n');
+      rmSync(sourcePackage);
       symlinkSync(externalPackage, sourcePackage);
 
       const result = runDeployGuard(fixture);
@@ -915,7 +865,7 @@ describe("B9 protect-plur1bus-deploy fail-closed checker", () => {
     }
   });
 
-  it("accepts a canonical source reached through a source-root symlink", requiresModernBash, () => {
+  it("accepts a canonical source reached through a source-root symlink", () => {
     const fixture = makeDeployFixture({ checkerMode: "valid", sourceContent: safeSource, deployContent: oldDeploy });
     try {
       const sourceAlias = join(fixture.root, "source-alias");
@@ -946,21 +896,20 @@ describe("B9 protect-plur1bus-deploy fail-closed checker", () => {
     }
   });
 
-  it("revalidates a source-parent swap after backup and before the first restore copy", { ...requiresModernBash, ...(process.platform === "win32" ? bashPathFakes : {}) }, () => {
+  it("revalidates a source-parent swap after backup and before the first restore copy", bashPathFakes, () => {
     const fixture = makeDeployFixture({ checkerMode: "valid", sourceContent: safeSource, deployContent: oldDeploy });
     try {
       const externalLib = join(fixture.root, "external-lib");
       const binDir = join(fixture.root, "bin");
       mkdirSync(externalLib, { recursive: true });
       writeFileSync(join(externalLib, "neo-arch.js"), "export const isInjectedContextText = 'external-after-preflight';\n");
-      writeExecutable(join(binDir, "cp"), `#!/usr/bin/env bash
+      writeExecutable(join(binDir, "tar"), `#!/usr/bin/env bash
 set -euo pipefail
-if [ ! -e "$PLUR1BUS_SWAP_DONE" ]; then
+if mkdir "$PLUR1BUS_SWAP_DONE" 2>/dev/null; then
   mv -- "$PLUR1BUS_SWAP_PARENT" "$PLUR1BUS_SWAP_ORIGINAL"
   ln -s -- "$PLUR1BUS_SWAP_TARGET" "$PLUR1BUS_SWAP_PARENT"
-  : > "$PLUR1BUS_SWAP_DONE"
 fi
-exec /bin/cp "$@"
+exec /usr/bin/tar "$@"
 `);
 
       const sourceLib = join(fixture.sourceDir, "lib");
@@ -981,19 +930,18 @@ exec /bin/cp "$@"
     }
   });
 
-  it("rejects a regular source replacement after preflight and before restore copy", { ...requiresModernBash, ...(process.platform === "win32" ? bashPathFakes : {}) }, () => {
+  it("rejects a regular source replacement after preflight and before restore copy", bashPathFakes, () => {
     const fixture = makeDeployFixture({ checkerMode: "valid", sourceContent: safeSource, deployContent: oldDeploy });
     try {
       const binDir = join(fixture.root, "bin");
       const replacement = join(fixture.root, "replacement-neo-arch.js");
       writeFileSync(replacement, "export const isInjectedContextText = 'replacement-after-preflight';\n");
-      writeExecutable(join(binDir, "cp"), `#!/usr/bin/env bash
+      writeExecutable(join(binDir, "tar"), `#!/usr/bin/env bash
 set -euo pipefail
-if [ ! -e "$PLUR1BUS_SWAP_DONE" ]; then
+if mkdir "$PLUR1BUS_SWAP_DONE" 2>/dev/null; then
   mv -- "$PLUR1BUS_REPLACEMENT" "$PLUR1BUS_SWAP_FILE"
-  : > "$PLUR1BUS_SWAP_DONE"
 fi
-exec /bin/cp "$@"
+exec /usr/bin/tar "$@"
 `);
 
       const result = runDeployGuard(fixture, {
@@ -1012,11 +960,11 @@ exec /bin/cp "$@"
     }
   });
 
-  it("fails verified restore when copy reports success without changing the deploy", { ...requiresModernBash, ...(process.platform === "win32" ? bashPathFakes : {}) }, () => {
+  it("leaves the deploy untouched when the backup reports success without writing anything", bashPathFakes, () => {
     const fixture = makeDeployFixture({ checkerMode: "valid", sourceContent: safeSource, deployContent: oldDeploy });
     try {
       const binDir = join(fixture.root, "bin");
-      writeExecutable(join(binDir, "cp"), "#!/bin/sh\nexit 0\n");
+      writeExecutable(join(binDir, "tar"), "#!/bin/sh\nexit 0\n");
       const result = runDeployGuard(fixture, { PATH: `${binDir}:${process.env.PATH}` });
 
       assert.equal(result.status, 1, `${result.stdout}${result.stderr}\n${result.log}`);
@@ -1027,7 +975,7 @@ exec /bin/cp "$@"
     }
   });
 
-  it("backs up drift, restores a legitimate source, verifies hashes, and honors restart suppression", requiresModernBash, () => {
+  it("backs up drift, restores a legitimate source, verifies hashes, and honors restart suppression", () => {
     const fixture = makeDeployFixture({ checkerMode: "valid", sourceContent: safeSource, deployContent: oldDeploy });
     try {
       const metadata = [

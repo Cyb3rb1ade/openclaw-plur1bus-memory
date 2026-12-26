@@ -83,6 +83,17 @@ export function fakeClock(start = 1_000_000) {
   return fn;
 }
 
+export function frozenProbeTime() {
+  // Keep the instance clock still while checking the HTTP fixture and timer cleanup.
+  const deadlines = [];
+  const pending = new Set();
+  const timers = {
+    setTimeout(fn, ms) { deadlines.push(ms); pending.add(fn); return fn; },
+    clearTimeout(fn) { pending.delete(fn); },
+  };
+  return { clock: fakeClock(), timers, deadlines, pending };
+}
+
 /** Fake slots anschluss for the runtime. */
 export function fakeSlots(initial = []) {
   let list = initial;

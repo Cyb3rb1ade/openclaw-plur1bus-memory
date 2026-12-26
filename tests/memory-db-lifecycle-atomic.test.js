@@ -89,6 +89,57 @@ function errorTreeIncludes(error, expected) {
 }
 
 describe("MemoryDB lifecycle and atomic updates", { concurrency: false }, () => {
+  it("N42-2-4 postpone classification of both sides of an interrupted correction", async t => {
+    const { safeUpdate, successorId } = await import("../lib/safe-update.js");
+    const { createDbAdapter } = await import("../lib/db-adapter.js");
+    const basePath = makeTempDir(t, "open-correction-");
+    const agent = "b7-agent";
+    const path = join(basePath, agent);
+    const id = "11111111-1111-4111-8111-111111111111";
+    const correct = db => safeUpdate(db, id, { text: "Revised fact", vector: [0.1, 0.2, 0.3] },
+      { updateSource: "test", updateEvidence: "unit test", confidence: 0.9 }, { skipDriftGate: true });
+    const first = new MemoryDB(path, VECTOR_DIM);
+    try {
+      await first.store(makeEntry(id, { agentId: agent, type: "memory", createdAt: Date.now() }));
+      first.update = async () => { throw new Error("interrupted"); };
+      await assert.rejects(correct(first), /interrupted/);
+    } finally { await first.shutdown(); }
+    const adapter = createDbAdapter({ basePath, logger: {} });
+    try {
+      for (const target of [id, successorId(id)]) {
+        await assert.rejects(adapter.updateCardType(agent, target, "fakt"), /pending correction/i);
+      }
+      assert.deepEqual(await adapter.findRecentUnclassified(agent), []);
+      const reopened = new MemoryDB(path, VECTOR_DIM);
+      try {
+        const result = await correct(reopened);
+        assert.equal((await reopened.getById(id)).supersededBy, result.newId);
+      } finally { await reopened.shutdown(); }
+      assert.deepEqual((await adapter.findRecentUnclassified(agent)).map(r => r.id), [successorId(id)]);
+      assert.ok((await adapter.updateCardType(agent, successorId(id), "fakt")).ok);
+    } finally { await adapter.shutdown(); }
+  });
+
+  it("V2-12 resumes an interrupted correction after reopening LanceDB", async t => {
+    const { safeUpdate } = await import("../lib/safe-update.js");
+    const path = join(makeTempDir(t, "correction-"), "b7-agent");
+    const id = "11111111-1111-4111-8111-111111111111";
+    const correct = db => safeUpdate(db, id, { text: "Revised fact", vector: [0.1, 0.2, 0.3] },
+      { updateSource: "test", updateEvidence: "unit test", confidence: 0.9 }, { skipDriftGate: true });
+    const first = new MemoryDB(path, VECTOR_DIM);
+    try {
+      await first.store(makeEntry(id, { agentId: "b7-agent" }));
+      first.update = async () => { throw new Error("interrupted"); };
+      await assert.rejects(correct(first), /interrupted/);
+    } finally { await first.shutdown(); }
+    const reopened = new MemoryDB(path, VECTOR_DIM);
+    try {
+      const result = await correct(reopened);
+      assert.equal((await reopened.getById(id)).supersededBy, result.newId);
+      assert.equal((await reopened.table.query().toArray()).length, 2);
+    } finally { await reopened.shutdown(); }
+  });
+
   for (const failedField of ["agentId", "workspaceId"]) {
     it(`rejects and retries an interrupted ${failedField} ownership migration`, async () => {
       const fields = [{ name: "text", type: "Utf8" }];
@@ -352,8 +403,6 @@ describe("MemoryDB lifecycle and atomic updates", { concurrency: false }, () => 
     const dbPath = join(root, "agent-a");
     const release = deferred();
     const rawResolved = deferred();
-    const originalRead = MemoryDB.prototype._read.bind(null);
-    const originalWrite = MemoryDB.prototype._write.bind(null);
     let connectionCloseCalls = 0;
     let capabilityCloseCalls = 0;
     let injected = false;
@@ -369,6 +418,8 @@ describe("MemoryDB lifecycle and atomic updates", { concurrency: false }, () => 
       secureDirectoryRequired: true,
     });
 
+    const originalRead = db._read.bind(db);
+    const originalWrite = db._write.bind(db);
     db._write = async (promise, label) => {
       const value = await originalWrite(promise, label);
       return label === "MemoryDB.connect"
@@ -396,9 +447,9 @@ describe("MemoryDB lifecycle and atomic updates", { concurrency: false }, () => 
 
     let timeoutError;
     firstInit = db.init().catch((error) => { timeoutError = error; });
-    await rawResolved.promise;
     await firstInit;
     assert.equal(timeoutError?.code, "ETIMEOUT");
+    await rawResolved.promise;
     assert.equal(connectionCloseCalls, 0, "the connection stays open for its raw tableNames read");
 
     let shutdownSettled = false;
@@ -420,8 +471,6 @@ describe("MemoryDB lifecycle and atomic updates", { concurrency: false }, () => 
     const release = deferred();
     const timeoutInjected = deferred();
     const loggerError = new Error("injected debug logger failure");
-    const originalRead = MemoryDB.prototype._read.bind(null);
-    const originalWrite = MemoryDB.prototype._write.bind(null);
     let connectionCloseCalls = 0;
     let capabilityCloseCalls = 0;
     let injected = false;
@@ -436,6 +485,8 @@ describe("MemoryDB lifecycle and atomic updates", { concurrency: false }, () => 
       secureDirectoryRequired: true,
     });
 
+    const originalRead = db._read.bind(db);
+    const originalWrite = db._write.bind(db);
     db._write = async (promise, label) => {
       const value = await originalWrite(promise, label);
       return label === "MemoryDB.connect"
@@ -459,7 +510,8 @@ describe("MemoryDB lifecycle and atomic updates", { concurrency: false }, () => 
 
     let timeoutError;
     const init = db.init().catch((error) => { timeoutError = error; });
-    await timeoutInjected.promise;
+    await Promise.race([timeoutInjected.promise, init]);
+    assert.ok(injected, "initialization reached the tableNames read");
     let shutdownError;
     const shutdown = db.shutdown().catch((error) => { shutdownError = error; });
     await nextTurn();
@@ -515,7 +567,6 @@ describe("MemoryDB lifecycle and atomic updates", { concurrency: false }, () => 
     const db = new MemoryDB(dbPath, VECTOR_DIM);
     const release = deferred();
     const rawResolved = deferred();
-    const originalWrite = MemoryDB.prototype._write.bind(null);
     let connectionCloseCalls = 0;
     let tableCloseCalls = 0;
     let injected = false;
@@ -523,6 +574,7 @@ describe("MemoryDB lifecycle and atomic updates", { concurrency: false }, () => 
     let firstInit;
     let retryInit;
 
+    const originalWrite = db._write.bind(db);
     db._write = async (promise, label) => {
       if (!injected && label === "MemoryDB.openTable") {
         injected = true;
@@ -551,9 +603,9 @@ describe("MemoryDB lifecycle and atomic updates", { concurrency: false }, () => 
 
     let timeoutError;
     firstInit = db.init().catch((error) => { timeoutError = error; });
-    await rawResolved.promise;
     await firstInit;
     assert.equal(timeoutError?.code, "ETIMEOUT");
+    await rawResolved.promise;
     assert.deepEqual(
       { tableCloseCalls, connectionCloseCalls },
       { tableCloseCalls: 0, connectionCloseCalls: 0 },
@@ -692,7 +744,6 @@ describe("MemoryDB lifecycle and atomic updates", { concurrency: false }, () => 
     const db = new MemoryDB(dbPath, VECTOR_DIM);
     const release = deferred();
     const rawResolved = deferred();
-    const originalWrite = MemoryDB.prototype._write.bind(null);
     let connectionCloseCalls = 0;
     let tableCloseCalls = 0;
     let injected = false;
@@ -700,6 +751,7 @@ describe("MemoryDB lifecycle and atomic updates", { concurrency: false }, () => 
     let firstInit;
     let retryInit;
 
+    const originalWrite = db._write.bind(db);
     db._write = async (promise, label) => {
       if (!injected && label === "MemoryDB.createTable") {
         injected = true;
@@ -728,9 +780,9 @@ describe("MemoryDB lifecycle and atomic updates", { concurrency: false }, () => 
 
     let timeoutError;
     firstInit = db.init().catch((error) => { timeoutError = error; });
-    await rawResolved.promise;
     await firstInit;
     assert.equal(timeoutError?.code, "ETIMEOUT");
+    await rawResolved.promise;
     assert.deepEqual(
       { tableCloseCalls, connectionCloseCalls },
       { tableCloseCalls: 0, connectionCloseCalls: 0 },
@@ -756,9 +808,9 @@ describe("MemoryDB lifecycle and atomic updates", { concurrency: false }, () => 
     const release = deferred();
     const rawMutated = deferred();
     const lateCreateError = new Error("injected post-mutation create failure");
-    const originalWrite = MemoryDB.prototype._write.bind(null);
     let injected = false;
 
+    const originalWrite = db._write.bind(db);
     db._write = async (promise, label) => {
       if (!injected && label === "MemoryDB.createTable") {
         injected = true;
@@ -779,8 +831,8 @@ describe("MemoryDB lifecycle and atomic updates", { concurrency: false }, () => 
 
     let timeoutError;
     await db.init().catch((error) => { timeoutError = error; });
-    await rawMutated.promise;
     assert.equal(timeoutError?.code, "ETIMEOUT");
+    await rawMutated.promise;
     release.resolve();
     await assert.rejects(timeoutError.settlement, (error) => error === lateCreateError);
 
@@ -795,13 +847,13 @@ describe("MemoryDB lifecycle and atomic updates", { concurrency: false }, () => 
     const db = new MemoryDB(dbPath, VECTOR_DIM);
     const release = deferred();
     const rawResolved = deferred();
-    const originalWrite = MemoryDB.prototype._write.bind(null);
     let connectionCloseCalls = 0;
     let tableCloseCalls = 0;
     let injected = false;
     let firstInit;
     let retryInit;
 
+    const originalWrite = db._write.bind(db);
     db._write = async (promise, label) => {
       if (!injected && label === "MemoryDB.deleteSchemaRow") {
         injected = true;
@@ -830,9 +882,9 @@ describe("MemoryDB lifecycle and atomic updates", { concurrency: false }, () => 
 
     let timeoutError;
     firstInit = db.init().catch((error) => { timeoutError = error; });
-    await rawResolved.promise;
     await firstInit;
     assert.equal(timeoutError?.code, "ETIMEOUT");
+    await rawResolved.promise;
     assert.deepEqual({ tableCloseCalls, connectionCloseCalls }, { tableCloseCalls: 0, connectionCloseCalls: 0 });
 
     let retrySettled = false;
@@ -857,14 +909,14 @@ describe("MemoryDB lifecycle and atomic updates", { concurrency: false }, () => 
     const db = new MemoryDB(dbPath, VECTOR_DIM);
     const release = deferred();
     const rawResolved = deferred();
-    const originalRead = MemoryDB.prototype._read.bind(null);
-    const originalWrite = MemoryDB.prototype._write.bind(null);
     let schemaCalls = 0;
     let connectionCloseCalls = 0;
     let tableCloseCalls = 0;
     let firstInit;
     let retryInit;
 
+    const originalRead = db._read.bind(db);
+    const originalWrite = db._write.bind(db);
     db._write = async (promise, label) => {
       const value = await originalWrite(promise, label);
       if (label === "MemoryDB.connect") {
@@ -895,9 +947,9 @@ describe("MemoryDB lifecycle and atomic updates", { concurrency: false }, () => 
 
     let timeoutError;
     firstInit = db.init().catch((error) => { timeoutError = error; });
-    await rawResolved.promise;
     await firstInit;
     assert.equal(timeoutError?.code, "ETIMEOUT");
+    await rawResolved.promise;
     assert.deepEqual({ tableCloseCalls, connectionCloseCalls }, { tableCloseCalls: 0, connectionCloseCalls: 0 });
 
     let retrySettled = false;
@@ -915,7 +967,6 @@ describe("MemoryDB lifecycle and atomic updates", { concurrency: false }, () => 
     const root = makeTempDir(t, "plur1bus-b12-late-close-error-");
     const dbPath = join(root, "agent-a");
     const closeError = new Error("injected late connection close failure");
-    const originalWrite = MemoryDB.prototype._write.bind(null);
     let rawConnection;
     let capabilityCloseCalls = 0;
     let injected = false;
@@ -929,6 +980,7 @@ describe("MemoryDB lifecycle and atomic updates", { concurrency: false }, () => 
       secureDirectoryRequired: true,
     });
 
+    const originalWrite = db._write.bind(db);
     db._write = async (promise, label) => {
       if (!injected && label === "MemoryDB.connect") {
         injected = true;
@@ -1095,7 +1147,7 @@ describe("MemoryDB lifecycle and atomic updates", { concurrency: false }, () => 
     );
     assert.equal(addCalls, 2, "the compatibility path must attempt one explicit restore");
     assert.ok(
-      warnings.some((line) => line.includes(db.dbPath) && line.includes(id) && line.includes("restore")),
+      warnings.some((line) => line.includes(id) && line.includes("restore") && !line.includes(db.dbPath) && !line.includes(restoreError.message)),
       `expected contextual recovery warning, got: ${JSON.stringify(warnings)}`,
     );
     await db.shutdown();
@@ -1171,4 +1223,91 @@ describe("MemoryDB lifecycle and atomic updates", { concurrency: false }, () => 
     assert.equal(connectionCloseCalls, 1);
     assert.equal(db.isShutdown, true);
   });
+});
+
+for (const succeeds of [true, false]) {
+  it(`update fallback waits for a late insert to ${succeeds ? "succeed" : "fail"} before deciding on restore`, async t => {
+    const root = makeTempDir(t, "update-late-");
+    const db = new MemoryDB(join(root, "agent-a"), VECTOR_DIM);
+    t.after(() => db.shutdown());
+    const id = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+    await db.store(makeEntry(id));
+    Object.defineProperty(db.table, "update", { configurable: true, value: undefined });
+    const add = db.table.add.bind(db.table);
+    const started = deferred(), finish = deferred();
+    let attempts = 0;
+    db.table.add = async rows => {
+      if (++attempts === 1) {
+        started.resolve();
+        await finish.promise;
+        if (!succeeds) throw new Error("insert failed");
+      }
+      return add(rows);
+    };
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const pending = settle(db.update(id, { summary: "new summary" }));
+    await started.promise;
+    t.mock.timers.tick(25_000);
+    const result = await pending;
+    finish.resolve();
+    assert.ok(result.reason instanceof TimeoutError);
+    assert.equal(attempts, 1, "no restore while the native insert is pending");
+    if (succeeds) await result.reason.settlement;
+    else await assert.rejects(result.reason.settlement, /insert failed/);
+    const rows = await db.table.query().toArray();
+    assert.deepEqual(rows.map(row => row.summary), [succeeds ? "new summary" : "original summary"]);
+    assert.equal(attempts, succeeds ? 1 : 2);
+  });
+}
+
+it("V2-3: duplicate UUIDs cannot be edited or replaced", async t => {
+  const db = new MemoryDB(join(makeTempDir(t, "ambiguous-"), "b7-agent"), VECTOR_DIM);
+  t.after(() => db.shutdown());
+  const id = "11111111-1111-4111-8111-111111111111";
+  await db.storeBatch([makeEntry(id), makeEntry(id, { text: "other" })]);
+  await assert.rejects(db.getById(id), /Ambiguous/);
+  await assert.rejects(db.update(id, { status: "superseded" }), /Ambiguous/);
+  assert.equal(await db.table.countRows("status = 'active'"), 2);
+});
+
+for (const legacy of [false, true]) it("N43-2-2 resumes a pending critical correction, legacy=" + legacy, async t => {
+  const { safeUpdate, successorId } = await import("../lib/safe-update.js");
+  const { createDbAdapter } = await import("../lib/db-adapter.js");
+  const basePath = makeTempDir(t, "pending-edit-");
+  const agent = "b7-agent";
+  const id = "11111111-1111-4111-8111-111111111111";
+  const target = successorId(id);
+  const path = join(basePath, agent);
+  const correct = (db, text = "Corrected role") => safeUpdate(db, id, { text, vector: [0.1, 0.2, 0.3] },
+    { updateSource: "user_correction", updateEvidence: "explicit edit", confidence: 1 }, { skipDriftGate: true });
+  const first = new MemoryDB(path, VECTOR_DIM);
+  const last = "22222222-2222-4222-8222-222222222222";
+  try {
+    await first.store(makeEntry(id, { agentId: agent, type: "person", confirmed: false, createdAt: 123 }));
+    first.update = async () => { throw new Error("interrupted"); };
+    await assert.rejects(correct(first), /interrupted/);
+    await first.store(makeEntry(last, { agentId: agent, type: "person", confirmed: false, createdAt: 123 }));
+    if (legacy) {
+      await first.table.update({ where: 'id = "' + id + '"', values: { type: "note", confirmed: 1 } });
+      await first.table.update({ where: 'id = "' + target + '"', values: { confirmed: 1 } });
+    }
+  } finally { await first.shutdown(); }
+  const adapter = createDbAdapter({ basePath, logger: {} });
+  try {
+    assert.deepEqual((await adapter.findPendingCriticalReviews(agent)).map(r => r.id), [last]);
+    assert.deepEqual((await adapter.findUnconfirmedCritical(agent, { olderThan: Date.now(), scanLimit: 1 })).map(r => r.id), [last]);
+    for (const key of [id, target]) {
+      assert.equal((await adapter.markCriticalAccepted(agent, key)).ok, false);
+      assert.equal((await adapter.markCriticalRejected(agent, key)).ok, false);
+      await assert.rejects(adapter.markConfirmed(agent, key), /pending correction/i);
+    }
+    const reopened = new MemoryDB(path, VECTOR_DIM);
+    try {
+      await assert.rejects(correct(reopened, "Different role"), /conflicting correction/i);
+      assert.equal((await correct(reopened)).newId, target);
+      assert.equal((await reopened.getById(id)).supersededBy, target);
+      assert.equal((await reopened.getById(target)).type, "person");
+      assert.equal(Number((await reopened.getById(target)).confirmed), Number(legacy));
+    } finally { await reopened.shutdown(); }
+  } finally { await adapter.shutdown(); }
 });

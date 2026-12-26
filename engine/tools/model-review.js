@@ -4,14 +4,17 @@
  * approvals use separate nonces issued on the last page of the preview.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { writeFileAtomicSync } from "../../lib/atomic-file.js";
 import { acquireJobLock, releaseJobLock } from "../../lib/job-lock.js";
 import { ensurePrivateDir } from "../../lib/private-fs.js";
-import { t } from "../../lib/i18n.js";
+import { codeBlock, t } from "../../lib/i18n.js";
+import { replaceOutsideEmoji, splitTextPages } from "../../lib/text-utils.js";
 import { createConfirmation, isAuthorized, validateConfirmation } from "../../lib/security.js";
-import { appendDestructiveOpLog, resolveInside, safeAgentId } from "../../lib/sql-safety.js";
-import { chatContextFromSessionKey } from "../../lib/recall-context.js";
+import { appendDestructiveOpLog, appendJsonlLines, isSafeAgentId, resolveInside, safeAgentId } from "../../lib/sql-safety.js";
+import { sessionChatRoute } from "../../lib/chat-route.js";
+import { agentOwners } from "../../lib/featureModels.js";
+import { ownersNamePeer } from "../../lib/recall-context.js";
 import { resolveConfirmationIdentity } from "../commands/command-helpers.js";
 
 const COMMAND = "review-op";
@@ -26,37 +29,55 @@ const toolReply = (text) => ({ content: [{ type: "text", text }] });
 // and additionally prove the persisted conversation for the nonce exchange.
 function binding(ctx, cfg) {
   const { userPrincipal, userId, agentId, workspaceDir, workspaceIdentity, sessionKey } = ctx;
+  const owners = agentOwners(cfg.recall?.contextWeighting?.owners, agentId);
   // An app main session carries no DM address in the session key. It
   // needs its own named sender, explicit owner mapping and private ACL.
   // Only the device-bound inbound adapter can issue the answer ticket.
+  // This session key names no peer, so an entry has to name the channel itself.
   if (ctx.channel === "webchat" && sessionKey === "agent:" + agentId + ":main" && userPrincipal
       && workspaceDir && workspaceIdentity && ctx.chatKind === "private" && ctx.chatId === userId
-      && cfg.recall?.contextWeighting?.owners?.[agentId]?.includes("webchat:" + userId)
+      && Array.isArray(owners) && ownersNamePeer(owners.filter(id => /^\s*webchat:/i.test(id)), "webchat", userId)
       && isAuthorized(ctx, cfg, { destructive: true, chatKind: "private" }).authorized) {
     return digest([userPrincipal, agentId, workspaceDir, workspaceIdentity, sessionKey, userId]);
   }
-  const chat = chatContextFromSessionKey(sessionKey);
+  const chat = sessionChatRoute(sessionKey);
   if (chat.kind !== "direct" || ctx.chatKind === "group" || !userPrincipal || !workspaceDir || !workspaceIdentity
       || !sessionKey.startsWith(`agent:${agentId}:`)) return "";
-  const [channel, account, , ...peer] = chat.chatKey.split(":");
-  const chatId = ctx.chatId || peer.join(":");
+  const { provider: channel, accountId: account, peerId } = chat;
+  const chatId = ctx.chatId || peerId;
   if (channel !== ctx.channel.toLowerCase() || (account && account !== ctx.accountId.toLowerCase())
-      || chatId.toLowerCase() !== peer.join(":") || userId?.toLowerCase() !== peer.join(":")) return "";
+      || chatId.toLowerCase() !== peerId || userId?.toLowerCase() !== peerId) return "";
   if (!isAuthorized({ ...ctx, chatId }, cfg, { destructive: true, chatKind: "private" }).authorized) return "";
   return digest([userPrincipal, agentId, workspaceDir, workspaceIdentity, sessionKey, chatId]);
 }
 
-/** Quote untrusted text, including line breaks, bidi controls and embedded slash commands. */
+// Everything that is invisible or changes the reading direction, except the
+// variation selectors of emoji. Then the marks a chat host could read
+// as a tag, a directive or a code fence. A slash only where Telegram links a
+// command: before a word and not directly after a letter, digit, _ or slash.
+const REVIEW_MASK = /(?![\ufe00-\ufe0f])\p{Default_Ignorable_Code_Point}|[\u2028\u2029<>`\[\]]|(?<=\\[bfnrt]|[^\p{L}\p{Nd}_/])\/(?=\w)/gu;
+
+/** Quote untrusted text on one line. Masked characters show as \u…, addresses and emoji stay readable. */
 export function quoteReviewText(text) {
-  return JSON.stringify(String(text)).replace(/[\u200b-\u200f\u2028-\u202e\u2066-\u2069/<>`\[\]]/g, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+  return replaceOutsideEmoji(JSON.stringify(String(text)), REVIEW_MASK, char =>
+    char.split("").map(unit => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0")).join(""));
+}
+
+/**
+ * Split a review text into card pages. Telegram counts a masked ampersand as five characters.
+ * @param {string} text Quoted review text.
+ * @returns {string[]}
+ */
+export function reviewPages(text) {
+  return splitTextPages(text, 1400, char => char === "&" ? 5 : 1);
 }
 
 /**
  * Build the proposal queue shared by the tool factory and human command router.
- * @param {object} deps Engine configuration, audit root, active database and review handler.
+ * @param {object} deps Engine configuration, audit root, active database, review handler and logger.
  * @returns {object} Bounded proposal queue and its command handler.
  */
-export function createModelReview({ cfg, baseDbPath, activeRoot, review }) {
+export function createModelReview({ cfg, baseDbPath, activeRoot, review, logger = console }) {
   const store = digest([baseDbPath, activeRoot]);
   let closed = false;
   const enabled = () => !closed && cfg.security?.allowModelDestructiveMemoryOps !== false;
@@ -92,8 +113,8 @@ export function createModelReview({ cfg, baseDbPath, activeRoot, review }) {
 
   function finish(entry, status) {
     const dir = resolveInside(baseDbPath, "_reviews");
-    appendFileSync(resolveInside(dir, safeAgentId(entry.agentId) + ".receipts.jsonl"),
-      JSON.stringify({ id: entry.id, status, at: Date.now() }) + "\n", { mode: 0o600, flush: true });
+    appendJsonlLines(resolveInside(dir, safeAgentId(entry.agentId) + ".receipts.jsonl"),
+      [{ id: entry.id, status, at: Date.now() }], { mode: 0o600, flush: true });
     return audit(entry, status);
   }
 
@@ -127,7 +148,13 @@ export function createModelReview({ cfg, baseDbPath, activeRoot, review }) {
         let total = records.length;
         for (const name of readdirSync(dir)) {
           if (!name.endsWith(".pending.json") || name === agentId + ".pending.json") continue;
-          total += JSON.parse(readFileSync(resolveInside(dir, name), "utf8")).filter(e => e.expiresAt > Date.now()).length;
+          try {
+            const other = JSON.parse(readFileSync(resolveInside(dir, name), "utf8"));
+            total += other.filter(e => e.expiresAt > Date.now()).length;
+          } catch {
+            const otherId = name.slice(0, -".pending.json".length);
+            logger.warn?.(`plur1bus review: unreadable queue agent=${isSafeAgentId(otherId) ? otherId : 0}`);
+          }
         }
         if (mine.length >= MAX_PER_ACTOR || total >= MAX_PENDING) {
           return toolReply("Review queue full. Try again after earlier proposals expire.");
@@ -154,7 +181,7 @@ export function createModelReview({ cfg, baseDbPath, activeRoot, review }) {
 
   async function run(memoryCtx, args, lang = "en", button = null) {
     const de = lang === "de";
-    const unavailable = () => ({ text: de
+    const unavailable = () => ({ ...(button && { retry: true }), text: de
       ? "Freigabe nicht verfügbar. Nutze den ursprünglichen Direktchat und einen gültigen Vorschlag."
       : "Review unavailable. Use the original private chat and a current proposal." });
     const expiredReply = () => ({ text: t("review.expired", { lang }) });
@@ -167,9 +194,10 @@ export function createModelReview({ cfg, baseDbPath, activeRoot, review }) {
     if (!identity) return unavailable();
     const matches = e => e.store === store && e.identity === identity &&
       (confirm ? (button ? e.buttonToken : e.token)?.nonce === id : e.id === (reject ? id : action));
-    const selected = transaction(memoryCtx.agentId, (records, expired) => {
+    const select = (consume, expected) => transaction(memoryCtx.agentId, (records, expired) => {
       const entry = records.find(matches);
       if (!entry) return { reply: expired.some(matches) ? expiredReply() : unavailable() };
+      if (expected && (entry.id !== expected.id || entry.key !== expected.key)) return { reply: unavailable() };
       if (!button && entry.conversation && entry.conversation !== memoryCtx.conversationPrincipal) return { reply: unavailable() };
       if (confirm) {
         const token = button ? entry.buttonToken : entry.token;
@@ -177,9 +205,12 @@ export function createModelReview({ cfg, baseDbPath, activeRoot, review }) {
         if (token.command !== COMMAND || token.targetId !== entry.id ||
             !validateConfirmation(token.callbackData, tokens, resolveConfirmationIdentity(memoryCtx)).valid) return { reply: unavailable() };
       }
-      if (reject || confirm) records.splice(records.indexOf(entry), 1);
+      if (consume) records.splice(records.indexOf(entry), 1);
       return { entry };
     });
+    // Keep the draft through read-only checks for both typed confirmations
+    // and cards. Both compete for the same durable claim at authorization.
+    const selected = select(reject);
     if (selected.reply) return selected.reply;
     const { entry } = selected;
     if (reject) {
@@ -188,8 +219,15 @@ export function createModelReview({ cfg, baseDbPath, activeRoot, review }) {
     }
     if (confirm) {
       let authorized = false;
+      let claimed = false;
+      const claim = () => {
+        if (claimed) return;
+        if (!select(true, entry).entry) throw new Error("review unavailable");
+        claimed = true;
+      };
       try {
         const text = await review(memoryCtx, entry.draft, () => {
+          claim();
           if (authorized || !enabled() || entry.expiresAt <= Date.now() || !audit(entry, "approved")) {
             throw new Error("review authorization unavailable");
           }
@@ -199,9 +237,21 @@ export function createModelReview({ cfg, baseDbPath, activeRoot, review }) {
           const warning = de ? "Ergebnis konnte nicht protokolliert werden." : "Outcome audit unavailable.";
           return { text: finish(entry, "applied") ? text : `${text} ${warning}` };
         }
+        claim();
         finish(entry, "stale");
         return { text: de ? "Der Vorschlag ist veraltet oder nicht verfügbar. Fordere einen neuen an." : "Proposal is stale or unavailable. Request a new proposal." };
-      } catch {
+      } catch (error) {
+        if (!claimed) return unavailable();
+        if (authorized && entry.tool === "memory_forget" && error?.tombstoneSettlement) {
+          // The draft stays consumed. Only the verified tombstone settlement
+          // can determine the final receipt after a native write timeout.
+          const warn = () => logger.warn?.(`plur1bus review: late outcome audit unavailable proposal=${entry.id}`);
+          error.tombstoneSettlement.then(
+            () => finish(entry, "applied"),
+            () => finish(entry, "failed"),
+          ).then(ok => { if (!ok) warn(); }, warn);
+          return { text: de ? "Löschung noch offen. Prüfe den Stand später." : "Deletion pending. Check its status later." };
+        }
         if (!authorized && entry.expiresAt <= Date.now()) {
           finish(entry, "expired");
           return expiredReply();
@@ -219,12 +269,12 @@ export function createModelReview({ cfg, baseDbPath, activeRoot, review }) {
     } catch {
       return unavailable();
     }
-    const pages = preview?.match(/[\s\S]{1,1400}/gu);
-    if (!pages?.[page - 1]) return unavailable();
+    const pages = reviewPages(preview ?? "");
+    if (!pages[page - 1]) return unavailable();
     return transaction(memoryCtx.agentId, (records, expired) => {
       const live = records.find(matches);
       if (!live) return expired.some(matches) ? expiredReply() : unavailable();
-      const lines = [`${entry.tool} · ${entry.agentId} · ${page}/${pages.length}`, pages[page - 1]];
+      const lines = [`${entry.tool} · ${entry.agentId} · ${page}/${pages.length}`, button ? pages[page - 1] : codeBlock(pages[page - 1])];
       if (button) {
         lines[0] += " · " + entry.id;
         const next = page < pages.length ? page + 1 : null;
@@ -259,7 +309,7 @@ export function createModelReview({ cfg, baseDbPath, activeRoot, review }) {
       try {
         return await run(...args);
       } catch {
-        return { text: t("review.failed", { lang: args[2] }) };
+        return { ...(args[3] && { retry: true }), text: t("review.failed", { lang: args[2] }) };
       }
     },
     expire(agentId) {

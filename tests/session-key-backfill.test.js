@@ -274,6 +274,18 @@ test("rejects an explicit agent directory alias despite a matching snapshot", { 
   assert.deepEqual(hashes(other), before);
 });
 
+test("N56-A-15 a config with $include needs --base, and a write the complete file", async (t) => {
+  const f = await setup([row("one")], t);
+  writeFileSync(join(f.home, "openclaw.json"), JSON.stringify({ plugins: { $include: "./plugins.json" } }));
+  let error = "";
+  const io = { stdout: { write() {} }, stderr: { write: (text) => { error += text; } }, checkGateway: STOPPED };
+  assert.equal(await runCli(["--openclaw-home", f.home, "--agent", "main"], io), 1);
+  assert.match(error, /uses \$include at plugins,/);
+  assert.equal((await cli(f, ["--agent", "main"])).code, 0);
+  const write = await cli(f, ["--agent", "main", "--reset-supersession-progress"]);
+  assert.match(write.error, /uses \$include at plugins,/);
+});
+
 test("apply skips every row with a duplicate ID and resets all of the agent's backfill namespaces", async (t) => {
   const unique = row("unique");
   const duplicate = row("duplicate");
@@ -477,4 +489,19 @@ test("a busy supersession reset finishes the write audit and can be retried alon
   } finally {
     progress.close();
   }
+});
+
+// The index leaves out words of 40 bytes and more, and holds a Hindi word with its vowel signs in one piece.
+for (const [name, text, ftsLimits] of [
+  ["a commit hash", `${"0123abcdef".repeat(4)} is deployed`, [30, 100]],
+  ["a long word with umlauts", `${"ü".repeat(20)} heute`, [30, 100]],
+  ["a word with vowel signs", "की बात", [30, 100]],
+  ["no word at all", "\u{1F600}\u{1F600} !", []],
+]) test(`N65-A-4 the query check passes for a text that starts with ${name}`, { timeout: 120_000 }, async (t) => {
+  const f = await setup([row("plain", { text })], t, true);
+  event(f.host, "dm", "plain");
+  const applied = await cli(f, ["--agent", "main", "--apply", "--snapshot", (await snapshot(f)).dir]);
+  assert.equal(applied.code, 0, applied.error);
+  assert.equal(applied.report.written, 1);
+  assert.deepEqual(applied.report.queryCheck, { ftsLimits, vector: true });
 });

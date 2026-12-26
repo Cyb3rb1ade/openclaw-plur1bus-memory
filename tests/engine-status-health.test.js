@@ -90,7 +90,7 @@ describe("Engine.status() (E4 Task 4)", () => {
     await engine.close();
   });
 
-  it("(c) status reports the host journal backlog", async () => {
+  it("(c) status reports the host journal backlog", async (t) => {
     let capability = () => ({ entries: 3, oldestAt: 1_000, extra: "x" });
     const { engine } = setupEngine("e4-status-c-", { capabilities: { journalBacklog: (...args) => capability(...args) } });
 
@@ -106,10 +106,21 @@ describe("Engine.status() (E4 Task 4)", () => {
     assert.equal(s3.journal, null);
 
     capability = () => new Promise(() => {}); // never settles
-    const t0 = performance.now();
-    const s4 = await engine.status();
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let s4;
+    try {
+      let settled = false;
+      const pending = engine.status().then((res) => { settled = true; return res; });
+      await Promise.resolve();
+      t.mock.timers.tick(JOURNAL_BACKLOG_TIMEOUT_MS - 1);
+      await Promise.resolve();
+      assert.equal(settled, false, "status() must wait for the configured 50 ms backlog cap");
+      t.mock.timers.tick(1);
+      s4 = await pending;
+    } finally {
+      t.mock.timers.reset();
+    }
     assert.equal(s4.journal, null);
-    assert.ok(performance.now() - t0 < 100, "status() must resolve well inside its 100 ms budget");
 
     await engine.close();
   });
@@ -184,7 +195,7 @@ describe("Engine.status() (E4 Task 4)", () => {
       expectedSchema: "1",
       openedAgents: new Set(),
       host: { logger: { debug() {} } },
-      contract: "1.18.0",
+      contract: "1.19.0",
     });
     const unitStatus = await reporter.status();
     assert.deepEqual(unitStatus.jobs, { ledger: "unavailable", agents: [] });
@@ -192,7 +203,7 @@ describe("Engine.status() (E4 Task 4)", () => {
     const { engine } = setupEngine("e4-status-e-");
     await engine.close();
     const s = await engine.status();
-    assert.equal(s.contract, "1.18.0");
+    assert.equal(s.contract, "1.19.0");
   });
 
   it("a throwing models.status() falls back to a real, non-null embedder identity (M2)", async () => {
@@ -208,7 +219,7 @@ describe("Engine.status() (E4 Task 4)", () => {
       expectedSchema: "1",
       openedAgents: new Set(),
       host: { logger: { debug() {} } },
-      contract: "1.18.0",
+      contract: "1.19.0",
     });
     const status = await reporter.status();
     assert.equal(typeof status.models.embedder.identity, "object");
@@ -226,7 +237,7 @@ describe("Engine.status() (E4 Task 4)", () => {
       expectedSchema: "1",
       openedAgents: new Set(),
       host: { logger: { debug() {} } },
-      contract: "1.18.0",
+      contract: "1.19.0",
     });
     const status2 = await reporter2.status();
     assert.equal(typeof status2.models.embedder.identity, "object");

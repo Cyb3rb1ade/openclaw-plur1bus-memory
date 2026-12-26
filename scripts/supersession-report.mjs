@@ -3,11 +3,16 @@ import { randomInt } from "node:crypto";
 import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import { parseArgs } from "node:util";
+import { hostAgentId } from "../lib/featureModels.js";
+import { ROW_VERSION_FIELDS } from "../lib/memory-columns.js";
+import { keepRowOfId } from "../lib/recall-pipeline.js";
 import { resolveInside, safeAgentId, safeUuidList } from "../lib/sql-safety.js";
+import { agentTablesRoot } from "../lib/store-location.js";
 import { openSupersessionStore, supersessionHash } from "../lib/supersession-store.js";
 
 const USAGE = "node scripts/supersession-report.mjs --base <baseDbPath> --agent <id> [--namespace <name>] [--count <1–100>] [--source <all|scan|backfill>] [--counts-source <all|scan|backfill>] [--sample-source <all|scan|backfill>]";
 const BATCH_SIZE = 50; // At most 100 unique memory IDs per LanceDB read.
+const ROW_COLUMNS = ["id", "text", "status", "epistemicStatus", "expiresAt", "validFrom", "validUntil", ...ROW_VERSION_FIELDS];
 
 function excerpt(text) {
   return Array.from(text.replace(/\s+/gu, " ").trim()).slice(0, 160).join("");
@@ -19,14 +24,17 @@ function verdictSource(value) {
 }
 
 async function* checkedLinks(table, edges) {
+  const fields = new Set((await table.schema()).fields.map(field => field.name));
+  const columns = ROW_COLUMNS.filter(name => fields.has(name));
   async function* check(batch) {
     const ids = [...new Set(batch.flatMap(edge => [edge.older, edge.newer]))];
     const clause = safeUuidList(ids);
-    const rows = clause ? await table.query().where(`id IN (${clause})`).select(["id", "text"]).toArray() : [];
-    const texts = new Map(rows.map(row => [row.id, row.text]));
+    const rows = clause ? await table.query().where(`id IN (${clause})`).select(columns).toArray() : [];
+    const byId = new Map();
+    for (const row of rows) keepRowOfId(byId, row);
     for (const edge of batch) {
-      const older = texts.get(edge.older);
-      const newer = texts.get(edge.newer);
+      const older = byId.get(edge.older)?.text;
+      const newer = byId.get(edge.newer)?.text;
       const stale = typeof older !== "string" || typeof newer !== "string"
         || supersessionHash(older) !== edge.oldHash || supersessionHash(newer) !== edge.newHash;
       yield { edge, older, newer, stale };
@@ -52,7 +60,7 @@ export async function buildSupersessionReport({
   base, agent, namespace: rawNamespace = "", count = 20, source = "all", countsSource = source, sampleSource = source,
 }) {
   if (!base || !Number.isInteger(count) || count < 1 || count > 100) throw new Error("invalid report arguments");
-  const agentId = safeAgentId(agent);
+  const agentId = hostAgentId(safeAgentId(agent));
   const namespace = rawNamespace ? safeAgentId(rawNamespace) : "";
   const countsFilter = verdictSource(countsSource);
   const sampleFilter = verdictSource(sampleSource);
@@ -63,8 +71,8 @@ export async function buildSupersessionReport({
     const edges = store?.replacements(namespace, sampleFilter);
     const first = edges?.next();
     if (!first || first.done) return report;
-    const path = namespace && basename(base) !== namespace
-      ? resolveInside(base, namespace, agentId) : resolveInside(base, agentId);
+    const flatRoot = namespace && basename(base) !== namespace ? resolveInside(base, namespace) : base;
+    const path = resolveInside(agentTablesRoot(base, flatRoot, { namespace }), agentId);
     if (!existsSync(resolveInside(path, "memories.lance"))) throw new Error("memory table missing");
     const { connect } = await import("@lancedb/lancedb");
     const connection = await connect(path);

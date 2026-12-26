@@ -54,7 +54,8 @@ describe("dashboard open refresh (S-3 sync option)", () => {
     const sync = { enabled: true, refreshAll: async () => { throw new Error("boom"); } };
     await refreshSkillWorkshopForDashboard(sync, { logger: { warn: (m) => warns.push(m) } });
     assert.equal(warns.length, 1);
-    assert.match(warns[0], /boom/);
+    assert.match(warns[0], /dashboard refresh failed \(Error textLen=4 sha=[0-9a-f]{12}\)/);
+    assert.equal(warns[0].includes("boom"), false);
   });
 });
 

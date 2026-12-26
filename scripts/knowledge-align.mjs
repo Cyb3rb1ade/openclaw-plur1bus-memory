@@ -27,9 +27,9 @@
  *
  * Options:
  *   --agent <id>             repeatable; agent whose workspace is aligned
- *   --all                    every agent of the OpenClaw config that has a
- *                            workspace (resolved as for --agent); agents
- *                            without one are skipped
+ *   --all                    every agent of the OpenClaw config, with its own
+ *                            workspace or the one the host gives it; an agent
+ *                            whose workspace cannot be resolved is an error
  *   --since <YYYY-MM-DD>     only promotions stamped from this day on
  *                            (default 2026-10-30)
  *   --dry-run                default: read and count, write nothing; works
@@ -41,11 +41,13 @@
  *                            re-queued; only together with exactly one
  *                            --agent (refused with --all or several agents:
  *                            other people's data). Ids only, never text
- *   --config <file>          default ~/.openclaw/openclaw.json (read-only)
- *   --base <dir>             default plugin dbPath or
- *                            ~/.openclaw/memory/lancedb-namespaced
+ *   --config <file>          default: the config of the running host (read-only)
+ *   --base <dir>             default: the store configured by baseDbPath
+ *                            and namespaces
  *   --json                   JSON report on stdout
- *   --allow-running-gateway  only for copies outside ~/.openclaw
+ *   --allow-running-gateway  only for copies outside ~/.openclaw; with --apply
+ *                            the workspaces must be copies too, so --config
+ *                            has to name a config with their folders
  *
  * Output is numbers only: never memory text, ids or titles (except
  * --show-ids with a single --agent). The audit entry (destructive-ops.jsonl next to the
@@ -65,10 +67,10 @@
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { createRequire } from "node:module";
-import { pathToFileURL } from "node:url";
 
+import { findHostAgent, hostAgentEntries, hostAgentId } from "../lib/featureModels.js";
 import { stripFrontmatter } from "../lib/frontmatter.js";
 import { writeFileAtomicSync } from "../lib/atomic-file.js";
 import { computeContentHash } from "../lib/jobs/schicht15-tracker.js";
@@ -77,14 +79,21 @@ import {
   knowledgeEntryLine, planKnowledgeBatch, resolveKnowledgeBudget, resolveKnowledgeUpdateMaxTokens, verifyIntegratedMemories,
 } from "../lib/knowledge-update-budget.js";
 import { levelValue } from "../lib/setup/experience-levels.js";
-import { isRecallEntryLive } from "../lib/recall-pipeline.js";
-import { tryAcquireOwnedLock } from "../lib/registry-lock.js";
+import { ROW_VERSION_FIELDS } from "../lib/memory-columns.js";
+import { isRecallEntryLive, keepRowOfId } from "../lib/recall-pipeline.js";
+import { tryAcquireOwnedLock, withRegistryLock } from "../lib/registry-lock.js";
 import { appendDestructiveOpLog, resolveInside, safeAgentId, safeUuidList } from "../lib/sql-safety.js";
+import {
+  configuredStoreRoot, configuredWriterRoot, hostConfigPath, liveStoreRoots, openclawStateDir, readHostConfigFile,
+  resolveConfiguredPath, snapshotWriterRoots,
+} from "../lib/store-location.js";
 import {
   KNOWLEDGE_LOCK_FILE, readKnowledgePendingSnapshot, trackKnowledgePending,
 } from "../engine/knowledge/knowledge-pending.js";
 
+import { describeAgents } from "./lib/installer-config.mjs";
 import { checkApplyPreconditions, isInsideDir } from "./neo-origin-backfill.mjs";
+import { isMain } from "./lib/is-main.mjs";
 
 const require = createRequire(import.meta.url);
 
@@ -146,7 +155,7 @@ function assertShowIdsScope(opts) {
 export function parseArgs(argv, home = homedir()) {
   const opts = {
     agents: [], all: false, since: DEFAULT_SINCE, apply: false, snapshot: "", showIds: false, json: false,
-    allowRunningGateway: false, config: join(home, ".openclaw", "openclaw.json"), base: "",
+    allowRunningGateway: false, config: hostConfigPath(process.env, home), stateDir: openclawStateDir(process.env, home), base: "",
   };
   const value = (index, flag) => {
     const v = argv[index];
@@ -156,7 +165,7 @@ export function parseArgs(argv, home = homedir()) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--agent") {
-      const id = safeAgentId(value(++i, a));
+      const id = hostAgentId(safeAgentId(value(++i, a)));
       if (!opts.agents.includes(id)) opts.agents.push(id);
     } else if (a === "--all") opts.all = true;
     else if (a === "--since") {
@@ -166,7 +175,10 @@ export function parseArgs(argv, home = homedir()) {
     else if (a === "--dry-run") opts.apply = false;
     else if (a === "--snapshot") opts.snapshot = resolve(value(++i, a));
     else if (a === "--show-ids") opts.showIds = true;
-    else if (a === "--config") opts.config = resolve(value(++i, a));
+    else if (a === "--config") {
+      opts.config = resolve(value(++i, a));
+      opts.stateDir = dirname(opts.config);
+    }
     else if (a === "--base") opts.base = resolve(value(++i, a));
     else if (a === "--json") opts.json = true;
     else if (a === "--allow-running-gateway") opts.allowRunningGateway = true;
@@ -181,58 +193,49 @@ export function parseArgs(argv, home = homedir()) {
  * Read the OpenClaw config (read-only) and resolve workspace, store directory
  * and promotion and token limits per agent.
  * @param {object} opts from parseArgs
- * @returns {{base: string, agents: Array<{agentId: string, workspaceDir: string, perRunLimit: number, knowledgeMaxTokens: number, limitFromConfig: boolean}>}}
+ * @returns {{base: string, storeRoot: string, agents: Array<{agentId: string, workspaceDir: string|null, problem?: string, perRunLimit: number, knowledgeMaxTokens: number, limitFromConfig: boolean}>}}
  */
 export function resolveAgentPaths(opts) {
-  const config = readJsonFile(opts.config, `config ${opts.config}`);
+  const configDir = opts.stateDir ?? dirname(opts.config);
+  const config = readHostConfigFile(configDir, opts.config, { agents: opts.all, allowInclude: Boolean(opts.base) });
   if (!config) throw new Error(`config not found: ${opts.config}`);
-  const entries = config.agents?.entries && typeof config.agents.entries === "object" ? config.agents.entries : {};
-  const list = Array.isArray(config.agents?.list) ? config.agents.list : [];
-  const configDir = resolve(opts.config, "..");
   const pluginCfg = config.plugins?.entries?.[PLUGIN_ID]?.config || {};
-  const home = homedir();
-  let base = opts.base;
-  if (!base) {
-    const dbPath = typeof pluginCfg.dbPath === "string" && pluginCfg.dbPath.trim() ? pluginCfg.dbPath.trim() : "";
-    base = dbPath ? (isAbsolute(dbPath) ? dbPath : resolve(configDir, dbPath)) : join(home, ".openclaw", "memory", "lancedb-namespaced");
-  }
+  const base = opts.base || configuredWriterRoot(pluginCfg, configDir);
   const limit = Number(pluginCfg.schicht15?.maxPromotionsPerRun);
   const limitFromConfig = Number.isFinite(limit) && limit >= 0;
+  // Without a `workspace` of its own an agent has the folder the host gives it.
+  const given = new Map(describeAgents({ stateDir: configDir, host: config }).map((agent) => [agent.id, agent]));
+  const shared = config.agents?.defaults?.workspace;
+  const isPath = (value) => typeof value === "string" && value.trim() !== "";
   const workspaceOf = (agentId) => {
-    const entry = entries[agentId] || list.find((item) => item?.id === agentId) || null;
-    const workspace = entry?.workspace || (agentId === DEFAULT_AGENT_ID ? config.agents?.defaults?.workspace : "");
-    return typeof workspace === "string" && workspace.trim() ? workspace : "";
+    const own = findHostAgent(config, agentId)?.workspace;
+    if (isPath(own)) return { workspaceDir: resolveConfiguredPath(own.trim(), configDir) };
+    if (given.has(agentId)) return { workspaceDir: given.get(agentId).workspace, problem: given.get(agentId).problem };
+    if (agentId === DEFAULT_AGENT_ID && isPath(shared)) return { workspaceDir: resolveConfiguredPath(shared.trim(), configDir) };
+    return { workspaceDir: null, problem: "not configured" };
   };
-  const ids = [...opts.agents];
+  const ids = new Set(opts.agents);
   if (opts.all) {
-    const configured = [...Object.keys(entries), ...list.map((item) => item?.id), DEFAULT_AGENT_ID];
-    for (const candidate of configured) {
-      let id;
-      try { id = safeAgentId(candidate); } catch (error) {
-        process.stderr.write(`knowledge-align: skipping config agent with an invalid id (${describe(error)})\n`);
-        continue;
-      }
-      if (!ids.includes(id) && workspaceOf(id)) ids.push(id);
-    }
+    for (const entry of hostAgentEntries(config)) if (isPath(entry?.id)) ids.add(hostAgentId(entry.id));
+    for (const { id, assumed } of given.values()) if (!assumed) ids.add(id);
+    if (isPath(shared)) ids.add(DEFAULT_AGENT_ID);
   }
-  const agents = ids.map((agentId) => {
-    const workspace = workspaceOf(agentId);
-    if (!workspace) throw new Error(`agent ${agentId}: no workspace in ${opts.config}`);
-    const workspaceDir = isAbsolute(workspace) ? workspace : resolve(configDir, workspace);
+  const agents = [...ids].map((agentId) => {
+    const { workspaceDir, problem } = workspaceOf(agentId);
+    if (!workspaceDir && opts.agents.includes(agentId)) throw new Error(`agent ${agentId}: no workspace in ${opts.config} (${problem})`);
     const { cap: knowledgeMaxTokens } = resolveKnowledgeBudget(pluginCfg.schicht15, agentId);
     const perRunLimit = levelValue(pluginCfg, agentId, "schicht15.maxPromotionsPerRun",
       limitFromConfig ? Math.floor(limit) : FALLBACK_PROMOTIONS_PER_RUN, { raw: pluginCfg });
-    return { agentId, workspaceDir, knowledgeMaxTokens, perRunLimit, limitFromConfig };
+    return { agentId, workspaceDir, ...(workspaceDir ? {} : { problem }), knowledgeMaxTokens, perRunLimit, limitFromConfig };
   });
-  if (agents.length === 0) throw new Error(`no agent with a workspace in ${opts.config}`);
-  return { base, agents };
+  return { base, storeRoot: configuredStoreRoot(pluginCfg, configDir), agents };
 }
 
 // ---------------------------------------------------------------------------
 // Memory rows (read-only)
 // ---------------------------------------------------------------------------
 
-const ROW_COLUMNS = ["id", "text", "category", "scope", "importance", "status", "expiresAt", "epistemicStatus", "validFrom", "validUntil"];
+const ROW_COLUMNS = ["id", "text", "category", "scope", "importance", "status", "expiresAt", "epistemicStatus", "validFrom", "validUntil", ...ROW_VERSION_FIELDS];
 
 /**
  * Default memory loader: the agent's own LanceDB table, read-only.
@@ -254,7 +257,7 @@ export function createLanceMemoryLoader(base) {
       for (let i = 0; i < ids.length; i += 100) {
         const inList = safeUuidList(ids.slice(i, i + 100), 100);
         if (inList === null) continue;
-        for (const row of await table.query().where(`id IN (${inList})`).select(columns).toArray()) rows.set(String(row.id), row);
+        for (const row of await table.query().where(`id IN (${inList})`).select(columns).toArray()) keepRowOfId(rows, row);
       }
     } finally {
       table.close?.();
@@ -422,16 +425,16 @@ export async function analyzeAgent(agent, opts, deps) {
 // Apply
 // ---------------------------------------------------------------------------
 
-const SNAPSHOT_STORE_LAYOUTS = Object.freeze([
-  ["memory", "lancedb-namespaced"], // scripts/backup-snapshot.sh
-  [], // cp -r lancedb-namespaced <snapshot>
-]);
-
-function snapshotHoldsAgent(snapshot, agentId) {
-  return SNAPSHOT_STORE_LAYOUTS.some((layout) => existsSync(resolveInside(snapshot, ...layout, agentId)));
+function snapshotHoldsAgent(snapshot, agentId, live) {
+  return snapshotWriterRoots(snapshot, live).some((root) => existsSync(root) && existsSync(resolveInside(root, agentId)));
 }
 
+/** Other jobs keep their state in the same file and write it under this lock. */
 function removeStamps(statePath, keys, ids, hashes) {
+  return withRegistryLock(`${statePath}.lock`, () => dropStamps(statePath, keys, ids, hashes));
+}
+
+function dropStamps(statePath, keys, ids, hashes) {
   const state = readJsonFile(statePath, "run-state.json");
   if (!state) throw new Error("run-state.json vanished; nothing unstamped");
   const drop = new Set(ids);
@@ -473,7 +476,9 @@ export function applyAgent(agent, analysis, opts, ctx) {
     mkdirSync(backupDir, { recursive: true });
     for (const name of ["run-state.json", join(".adaptive-learning", "knowledge-pending.json")]) {
       const src = join(workspaceDir, name);
-      if (existsSync(src)) copyFileSync(src, join(backupDir, basename(name)));
+      const copy = join(backupDir, basename(name));
+      // Agents can share a workspace. The state from before the run counts.
+      if (existsSync(src) && !existsSync(copy)) copyFileSync(src, copy);
     }
     const started = appendDestructiveOpLog(logDir, {
       timestamp: new Date().toISOString(), op: "knowledge-align", phase: "started", agent: agentId, snapshot: opts.snapshot,
@@ -514,6 +519,20 @@ export function applyAgent(agent, analysis, opts, ctx) {
 // ---------------------------------------------------------------------------
 
 /**
+ * The first of the agents whose workspace belongs to the running host: inside
+ * its directories, or a workspace of its config, or a folder around one.
+ */
+function agentWithLiveWorkspace(agents, home) {
+  const stateDir = openclawStateDir(process.env, home);
+  const host = readHostConfigFile(stateDir, hostConfigPath(process.env, home), { agents: true, allowInclude: true }) ?? {};
+  const live = describeAgents({ stateDir, host });
+  const unknown = live.find(({ workspace }) => !workspace);
+  if (unknown) throw new Error(`--allow-running-gateway: the workspace of agent ${unknown.id} in the live config is unknown (${unknown.problem}); nothing written`);
+  const roots = [...liveStoreRoots(home), ...live.map(({ workspace }) => workspace)];
+  return agents.find(({ workspaceDir }) => workspaceDir && roots.some((root) => isInsideDir(root, workspaceDir) || isInsideDir(workspaceDir, root)));
+}
+
+/**
  * Run the alignment (dry run or apply) for the selected agents.
  * @param {object} opts from parseArgs
  * @param {{loadMemories?: Function, gatewayRunning?: Function, home?: string, now?: number, stamp?: string}} [deps]
@@ -521,16 +540,22 @@ export function applyAgent(agent, analysis, opts, ctx) {
  */
 export async function runKnowledgeAlign(opts, deps = {}) {
   const home = deps.home || homedir();
-  const { base, agents } = resolveAgentPaths(opts);
+  const { base, storeRoot, agents } = resolveAgentPaths(opts);
   const resolved = { ...opts, base };
   assertShowIdsScope({ showIds: opts.showIds, all: opts.all, agents: agents.map((a) => a.agentId) });
-  if (opts.allowRunningGateway && isInsideDir(join(home, ".openclaw"), base)) {
-    throw new Error("--allow-running-gateway is only allowed for a copy outside ~/.openclaw");
+  if (opts.allowRunningGateway && liveStoreRoots(home).some((root) => isInsideDir(root, base))) {
+    throw new Error("--allow-running-gateway is only allowed for a copy outside ~/.openclaw and the configured store");
+  }
+  if (opts.apply && opts.allowRunningGateway) {
+    const live = agentWithLiveWorkspace(agents, home);
+    if (live) throw new Error(`--allow-running-gateway: the workspace of agent ${live.agentId} belongs to the live installation; name a config with copied workspaces in --config, or stop the gateway`);
   }
   if (opts.apply) {
     checkApplyPreconditions(resolved, { gatewayRunning: deps.gatewayRunning, home });
     for (const { agentId } of agents) {
-      if (!snapshotHoldsAgent(opts.snapshot, agentId)) {
+      // An agent that never stored anything has nothing to queue and nothing to save.
+      if (!opts.agents.includes(agentId) && !existsSync(resolveInside(base, agentId))) continue;
+      if (!snapshotHoldsAgent(opts.snapshot, agentId, { writerRoot: base, storeRoot, stateDir: opts.stateDir })) {
         throw new Error(`snapshot ${opts.snapshot} holds no store for agent ${agentId}; take one with scripts/backup-snapshot.sh`);
       }
       if (isInsideDir(base, opts.snapshot) || isInsideDir(opts.snapshot, base)) {
@@ -544,13 +569,19 @@ export async function runKnowledgeAlign(opts, deps = {}) {
   const results = [];
   for (const agent of agents) {
     const entry = { agent: agent.agentId };
+    // The host creates the folder with the first turn of the agent.
+    if (agent.workspaceDir && !opts.agents.includes(agent.agentId) && !existsSync(agent.workspaceDir)) {
+      results.push({ ...entry, skipped: `no workspace folder at ${agent.workspaceDir}` });
+      continue;
+    }
     try {
+      if (!agent.workspaceDir) throw new Error(`workspace cannot be resolved (${agent.problem})`);
       const analysis = await analyzeAgent(agent, opts, { loadMemories, now: deps.now });
       Object.assign(entry, analysis.counts);
       if (opts.showIds) entry.ids = analysis.requeue.map((m) => m.id);
       if (opts.apply) {
         const done = applyAgent(agent, analysis, resolved, { stamp });
-        entry.applied = { queued: done.queued, unstamped: done.unstamped, backup: done.backupDir ? `.adaptive-learning/${done.backupDir.split("/").pop()}` : "" };
+        entry.applied = { queued: done.queued, unstamped: done.unstamped, backup: done.backupDir ? `.adaptive-learning/${basename(done.backupDir)}` : "" };
       }
     } catch (error) {
       entry.error = describe(error);
@@ -564,7 +595,7 @@ export async function runKnowledgeAlign(opts, deps = {}) {
 function formatReport(report, showIds) {
   const lines = [];
   for (const a of report.agents) {
-    if (a.promotionsSince === undefined) { lines.push(`${a.agent}: ${a.error || "skipped"}`); continue; }
+    if (a.promotionsSince === undefined) { lines.push(`${a.agent}: ${a.error || a.skipped}`); continue; }
     const k = a.knowledge;
     lines.push(`${a.agent}: promotions since ${a.since} ${a.promotionsSince} (without timestamp, not counted: ${a.promotionsWithoutTimestamp})`);
     lines.push(`  found in KNOWLEDGE.md ${a.found}, missing ${a.missing} (memory no longer active or gone ${a.missingNotActive}, still active ${a.missingStillActive})`);
@@ -592,7 +623,7 @@ async function main() {
   }
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {
+if (isMain(import.meta.url)) {
   main().catch((error) => {
     console.error(`knowledge-align: ${describe(error)}`);
     process.exit(1);

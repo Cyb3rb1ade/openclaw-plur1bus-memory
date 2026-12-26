@@ -7,12 +7,12 @@
  * The child builds an engine over those directories and captures `turn`.
  * When the pipeline reaches `stopAt` it writes `STOPPED\n` to stdout
  * (synchronously, so the parent sees it) and blocks its thread for good; the
- * parent then kills it. Both stop points are existing EngineInternals
- * members, overridden through `testOptions.internals`:
- *   - "rows-committed": `noteTableWrite`, called right after the store loop
- *     once every row's LanceDB commit resolved and before the replay guard
- *     marks the turn done — the crash window.
- *   - "row-classify": `classifyEmotionForStore`, called inside the store
+ * parent then kills it. The stop points:
+ *   - "rows-committed": the log line "capture complete", written right after
+ *     the store loop once every row's LanceDB commit resolved and before the
+ *     replay guard marks the turn done — the crash window.
+ *   - "row-classify": `classifyEmotionForStore` (an EngineInternals member,
+ *     overridden through `testOptions.internals`), called inside the store
  *     loop before each row is written; the child stops on call number
  *     `stopAfter + 1`, i.e. after `stopAfter` rows are committed (0: none).
  */
@@ -34,9 +34,7 @@ const stop = () => {
 };
 
 const internals = { embeddings: hashEmbedder() };
-if (stopAt === "rows-committed") {
-  internals.noteTableWrite = stop;
-} else if (stopAt === "row-classify") {
+if (stopAt === "row-classify") {
   let calls = 0;
   // The rows before the stop get the synchronous tier-1 valence, the same
   // shape the real classifier returns.
@@ -44,7 +42,7 @@ if (stopAt === "rows-committed") {
     if (calls++ >= stopAfter) stop();
     return { emotion: inferEmotionalValence(text), emotionStatus: "final" };
   };
-} else {
+} else if (stopAt !== "rows-committed") {
   throw new Error(`unknown stopAt: ${stopAt}`);
 }
 
@@ -55,7 +53,7 @@ const host = createStubHost({
     mkdirSync(dir, { recursive: true });
     return dir;
   },
-  logger: { info() {}, warn() {}, error() {}, debug() {} },
+  logger: { info(line) { if (stopAt === "rows-committed" && /capture complete/.test(line)) stop(); }, warn() {}, error() {}, debug() {} },
 });
 const engine = createEngine(host, config, { internals });
 const result = await engine.capture({ ...turn, signal: new AbortController().signal }).done;

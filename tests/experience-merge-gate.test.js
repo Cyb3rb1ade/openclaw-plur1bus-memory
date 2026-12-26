@@ -41,7 +41,7 @@ function fixture(t, experience, caller = owner) {
     obsidianBridge: { enabled: false },
     dreaming: { enabled: false },
     skillMiner: { enabled: false },
-    merging: { enabled: true, autoApply: true },
+    merging: { enabled: true, autoApply: true, policy: "semantic" },
     ...(experience ? { experience } : {}),
   };
   const host = createStubHost({
@@ -86,7 +86,7 @@ function fixture(t, experience, caller = owner) {
   };
 }
 
-const params = { text: TEXT, category: "decision", importance: 0.95, scope: "agent-private" };
+const params = { text: TEXT, category: "decision", importance: 0.9, scope: "agent-private" };
 
 for (const path of ["memory_store", "storeMemoryFromToolParams"]) {
   test(`${path}: without a level the merge check runs as before`, async (t) => {
@@ -130,6 +130,7 @@ test("the merge projection preserves the chat binding", async () => {
   const db = {
     init: async () => true,
     _hasAnyRows: async () => true,
+    _storeCandidates: MemoryDB.prototype._storeCandidates,
     vectorSearchActive: async () => [{ text: TEXT, sessionKey: owner.sessionKey, _distance: 0.1 }],
   };
   const hit = await MemoryDB.prototype.findMergeCandidate.call(db, [], 0, 1);
@@ -191,5 +192,94 @@ for (const path of ["memory_store", "storeMemoryFromToolParams"]) {
     assert.equal(f.llmCalls.length, 0);
     assert.equal(result.details.action, "stored");
     assert.ok(!JSON.stringify(result).includes(f.existing.id));
+  });
+}
+
+for (const path of ["memory_store", "storeMemoryFromToolParams"]) {
+  for (const [label, original, request] of [
+    ["W7 expired", { expiresAt: BigInt(Date.now() - 10) }, {}],
+    ["T2-11 session request", {}, { ttl: "session" }],
+    ["T4-2 temporary source", { expiresAt: BigInt(Date.now() + 86400000) }, {}],
+    ["T2-12 incoming core", {}, { importance: 1 }],
+    ["T2-13/T4-3/B3 private to workspace", {}, { scope: "workspace" }],
+  ]) test(path + " keeps separate " + label, async t => {
+    const f = fixture(t);
+    Object.assign(f.existing, original);
+    f.db.findSimilar = async () => [{ entry: f.existing, score: 1 }];
+    const result = await f.store(path, { ...params, ...request });
+    assert.equal(result.details.action, "stored");
+    assert.equal(f.llmCalls.length, 0);
+    assert.equal(f.rows.size, 2);
+  });
+  test(path + " T2-12 excludes neverForget and core candidates even without a duplicate hit", async t => {
+    const f = fixture(t);
+    for (const fields of [{ neverForget: 1n }, { neverForget: 0, memoryClass: "core" }]) {
+      Object.assign(f.existing, fields);
+      assert.equal((await f.store(path, params)).details.action, "stored");
+    }
+    assert.equal(f.llmCalls.length, 0);
+  });
+}
+
+test("T2-20 filters exact matches and fetches past ineligible neighbours", async () => {
+  const db = new MemoryDB("/tmp/unused-filter", 2);
+  db.init = db._hasAnyRows = async () => true;
+  const rows = Array.from({ length: 1030 }, (_, id) => ({ id, text: TEXT, _distance: 0.1 }));
+  const accept = hit => hit.entry.id === 1025;
+  db.vectorSearchActive = async (_, n) => rows.slice(0, n);
+  db.table = { query() { return this; }, where() { return this; }, toArray: async () => rows };
+  assert.equal((await db.findSimilar([], TEXT, 1, accept))[0].entry.id, 1025);
+  assert.equal((await db.findMergeCandidate([], 0, 1, accept)).entry.id, 1025);
+});
+
+test("U4-10 stop duplicate and merge searches after the sorted page crosses the threshold", async () => {
+  const db = new MemoryDB("/tmp/unused-filter", 2);
+  db.init = db._hasAnyRows = async () => true;
+  const limits = [];
+  let exact = 0;
+  db.table = { query() { return this; }, where() { return this; }, toArray: async () => { exact++; return []; } };
+  db.vectorSearchActive = async (_, n) => {
+    limits.push(n);
+    return Array.from({ length: n }, (_, id) => ({ id, text: "Other", _distance: 2 + id }));
+  };
+  assert.deepEqual(await db.findSimilar([], TEXT, 0.95), []);
+  assert.deepEqual(await db.findSimilar([], TEXT, 0.95, () => true), []);
+  assert.equal(await db.findMergeCandidate([], 0.8, 0.95), null);
+  assert.deepEqual(limits, [16, 16, 16]);
+  assert.equal(exact, 1);
+});
+
+test("U4-10 equal-score neighbours still expand past an ineligible first page", async () => {
+  const db = new MemoryDB("/tmp/unused-filter", 2);
+  db.init = db._hasAnyRows = async () => true;
+  db.table = { query() { return this; }, where() { return this; }, toArray: async () => [] };
+  db.vectorSearchActive = async (_, n) => Array.from({ length: n }, (_, id) => ({ id, text: "Other", _distance: 0.25 }));
+  const accept = hit => hit.entry.id === 17;
+  assert.equal((await db.findSimilar([], TEXT, 0.8, accept))[0].entry.id, 17);
+  assert.equal((await db.findMergeCandidate([], 0.8, 0.95, accept)).entry.id, 17);
+});
+
+test("U2-20 stops at a low scoring page and reuses it for merge", async () => {
+  const db = new MemoryDB("/tmp/unused-filter", 2);
+  db.init = db._hasAnyRows = async () => true;
+  let calls = 0;
+  db.vectorSearchActive = async (_, n) => { calls++; return Array(n).fill({ _distance: 99 }); };
+  const page = {};
+  assert.deepEqual(await db.findSimilar([], TEXT, .95, null, page), []);
+  assert.equal(await db.findMergeCandidate([], .8, .95, null, page), null);
+  assert.equal(calls, 1);
+});
+
+for (const path of ["memory_store", "storeMemoryFromToolParams"]) {
+  test(path + " T2-20 skips disjoint and contradictory neighbours before limiting", async t => {
+    const f = fixture(t);
+    f.db.findMergeCandidate = async (_, low, high, accept) => {
+      assert.equal(accept({ entry: { ...f.existing, validUntil: 1000n } }), false);
+      assert.equal(accept({ entry: { ...f.existing, text: TEXT + " Never." } }), false);
+      assert.equal(accept({ entry: f.existing }), true);
+      return { entry: f.existing, score: .8 };
+    };
+    await f.store(path, { ...params, validFrom: "2020-01-01" });
+    assert.ok(f.llmCalls.length);
   });
 }

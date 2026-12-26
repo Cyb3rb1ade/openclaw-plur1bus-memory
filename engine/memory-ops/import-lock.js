@@ -28,6 +28,7 @@ import { existsSync, mkdirSync, readFileSync, utimesSync } from "node:fs";
 import { dirname } from "node:path";
 import { tryAcquireOwnedLock } from "../../lib/registry-lock.js";
 import { resolveInside, safeAgentId } from "../../lib/sql-safety.js";
+import { waitForTimeoutSettlement } from "../../lib/with-timeout.js";
 
 export const IMPORT_LOCK_STALE_MS = 30_000;
 export const IMPORT_LOCK_TIMEOUT_MS = 120_000;
@@ -204,6 +205,9 @@ export async function withImportLock(baseDbPath, agentId, fn, opts = {}) {
 
     try {
       return await fn({ heartbeat, assertHeld });
+    } catch (err) {
+      await waitForTimeoutSettlement(err);
+      throw err;
     } finally {
       handle.release();
     }

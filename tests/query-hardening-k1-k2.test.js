@@ -144,3 +144,29 @@ describe("K2 getRecentForGraph — Schema-Drift darf nicht still zu [] werden", 
     }
   });
 });
+
+it("N43-2-4 inactive rows do not consume the expiry limit, even with partial pushdown", async t => {
+  const rows = ["superseded", "active", "active"].map((status, i) => ({
+    id: uuidFor(i), status, type: "person", confirmed: false, text: "pending", createdAt: 1,
+    epistemicStatus: i === 1 ? "invalidated" : "observed",
+  }));
+  const clauses = [];
+  const table = {
+    schema: async () => ({ fields: Object.keys(rows[0]).map(name => ({ name })) }),
+    query() {
+      let start = 0;
+      return {
+        where(clause) { clauses.push(clause); return this; },
+        offset(n) { start = n; return this; },
+        limit() { return this; },
+        async toArray() { return rows.slice(start, start + 1); },
+      };
+    },
+  };
+  const db = createDbAdapter({ getTable: async () => table, logger: {} });
+  t.after(() => db.shutdown());
+  const cards = await db.findUnconfirmedCritical(AGENT, { olderThan: 2, scanLimit: 1 });
+  assert.deepEqual(cards.map(r => r.id), [uuidFor(2)]);
+  assert.match(clauses[0], /status = 'active'/);
+  assert.match(clauses[0], /epistemicStatus != 'invalidated'/);
+});

@@ -181,9 +181,9 @@ test("a server that answers with non-JSON, an oversized body or a redirect fails
   const expected = { "/text": "invalid-response", "/big": "too-large", "/redirect": "transport", "/empty": "invalid-response", "/five": "http-503" };
   for (const [path, code] of Object.entries(expected)) {
     const [fake] = await servers(t, 1, [routes]);
-    const { runtime, spy } = build({ config: cfgFor([endpointFor(fake)]) });
+    const { runtime, spy } = build({ config: cfgFor([endpointFor(fake)], { probe: { ...PROBE, timeoutMs: 5000 } }) });
     await runtime.probe();
-    const result = await runtime.requestJson("decision", { need: "chat", path, body: { q: "SECRET-PROMPT" }, timeoutMs: 400, maxBytes: 1000 });
+    const result = await runtime.requestJson("decision", { need: "chat", path, body: { q: "SECRET-PROMPT" }, timeoutMs: 5000, maxBytes: 1000 });
     assert.deepEqual(result, { ok: false, code }, path);
     assert.doesNotMatch(spy.text(), /SECRET-PROMPT|secret-body|not json/);
     if (code === "http-503") assert.equal(runtime.snapshot().endpoints[0].lastCode, "http-503");
@@ -225,13 +225,15 @@ test("requestJson: model injected, Bearer sent, plain result; unsafe paths refus
 });
 
 test("requestJson: one failover to the next candidate, never a third try, errors are booked", async (t) => {
+  // Generous limits: a loaded machine must not turn an answer into a timeout.
+  const probe = { ...PROBE, timeoutMs: 30_000 };
   let healthyChat = true;
   const failing = { "POST /v1/chat/completions": () => (healthyChat ? { json: { choices: [{ message: {} }] } } : { status: 500, json: {} }) };
   const [a, b] = await servers(t, 2, [failing, {}]);
-  const { runtime } = build({ config: cfgFor([endpointFor(a, { id: "a", priority: 10 }), endpointFor(b, { id: "b", priority: 20 })]) });
+  const { runtime } = build({ config: cfgFor([endpointFor(a, { id: "a", priority: 10 }), endpointFor(b, { id: "b", priority: 20 })], { probe }) });
   await runtime.probe();
   healthyChat = false;
-  const chat = () => runtime.requestJson("decision", { need: "chat", path: "/v1/chat/completions", body: { messages: [] }, timeoutMs: 1000, maxBytes: 4096 });
+  const chat = () => runtime.requestJson("decision", { need: "chat", path: "/v1/chat/completions", body: { messages: [] }, timeoutMs: 30_000, maxBytes: 4096 });
   const first = await chat();
   assert.equal(first.ok, true);
   assert.equal(first.endpointId, "b");
@@ -240,11 +242,11 @@ test("requestJson: one failover to the next candidate, never a third try, errors
   // Both failing: exactly one attempt each, the code of the last one comes back.
   healthyChat = true;
   const [c, d] = await servers(t, 2, [failing, failing]);
-  const second = build({ config: cfgFor([endpointFor(c, { id: "c", priority: 10 }), endpointFor(d, { id: "d", priority: 20 })]) }).runtime;
+  const second = build({ config: cfgFor([endpointFor(c, { id: "c", priority: 10 }), endpointFor(d, { id: "d", priority: 20 })], { probe }) }).runtime;
   await second.probe();
   healthyChat = false;
   const before = [c, d].map(s => s.requests.length);
-  const result = await second.requestJson("decision", { need: "chat", path: "/v1/chat/completions", body: {}, timeoutMs: 1000, maxBytes: 4096 });
+  const result = await second.requestJson("decision", { need: "chat", path: "/v1/chat/completions", body: {}, timeoutMs: 30_000, maxBytes: 4096 });
   assert.deepEqual(result, { ok: false, code: "http-500" });
   assert.deepEqual([c, d].map((s, i) => s.requests.length - before[i]), [1, 1]);
 });

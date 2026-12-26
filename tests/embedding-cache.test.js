@@ -230,10 +230,13 @@ describe("embedding-cache config passthrough", () => {
     };
 
     const first = await provider.embed("Hello", { agentId: "agent-a" });
-    const second = await provider.embed(" hello ", { agentId: "agent-a" });
+    const second = await provider.embed("Hello", { agentId: "agent-a" });
 
     assert.deepStrictEqual(second, first);
     assert.strictEqual(calls, 1);
+    const distinct = await provider.embed(" hello ", { agentId: "agent-a" });
+    assert.notDeepStrictEqual(distinct, first);
+    assert.strictEqual(calls, 2);
   });
 
   it("LocalTransformersEmbeddingProvider keeps query and passage cache keys separate", async () => {
@@ -1082,5 +1085,36 @@ describe("embedding cache: memory-only calls (E5 R26)", () => {
     assert.strictEqual(cache.getMetrics().persistWrites, 0);
     cache.close();
     assert.deepStrictEqual(diffSnapshots(before, snapshotTree(dbDir)), { added: [], removed: [], changed: [] }, "database files unchanged");
+  });
+});
+
+it("coalesces only exact input strings, retaining case and whitespace", async () => {
+  const cache = createEmbeddingCache();
+  const vectors = await cache.getMany(["US", "us", " US", "US"], {}, texts => {
+    assert.deepEqual(texts, ["US", "us", " US"]);
+    return texts.map((_, i) => [i]);
+  });
+  assert.deepEqual(vectors, [[0], [1], [2], [0]]);
+});
+
+describeSqlite("final embedding provider shutdown", () => {
+  it("prevents a late shared computation from reopening the SQLite writer", async () => {
+    const provider = new OpenAIEmbeddingProvider({
+      model: "text-embedding-3-small", dimensions: 2, apiKey: "test",
+      embeddingCachePersist: true, cacheBasePath: makeTempDir("final-embed-"),
+    });
+    const gate = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    provider._client = { embeddings: { create: async () => {
+      started.resolve();
+      await gate.promise;
+      return { data: [{ embedding: [1, 0] }] };
+    } } };
+    const pending = provider.embedBatch(["late"], 0, { agentId: "main" });
+    await started.promise;
+    await provider.shutdown();
+    gate.resolve();
+    await pending;
+    assert.equal(provider._cache.getMetrics().persistWrites, 0);
   });
 });

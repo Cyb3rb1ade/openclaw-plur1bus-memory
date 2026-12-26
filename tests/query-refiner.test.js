@@ -22,6 +22,11 @@ describe("query refiner — German umlauts survive normalisation", () => {
     assert.ok(!/la uft/.test(refined));
   });
 
+  it("expands words of its list only", () => {
+    assert.equal(expandQuery("constructor valueOf"), "constructor valueOf");
+    assert.equal(expandQuery("docker constructor"), "docker constructor Container");
+  });
+
   it("keeps sharp s and returns precomposed characters", () => {
     const out = removeStopwords("Straße Größe");
     assert.equal(out, "Straße Größe");

@@ -18,6 +18,7 @@ import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { TimeoutError } from "../lib/with-timeout.js";
 import { createEngine } from "../engine/create-engine.js";
 import { internalsOf } from "../engine/internals.js";
 import { createStubHost } from "../lib/host-services.js";
@@ -113,14 +114,33 @@ describe("Engine.capture replay guard (E4 Task 5, Q3)", () => {
     }
   });
 
+  for (const envelope of [false, true]) it("keeps a forwarded message with the wording of a direct one, envelope=" + envelope, async () => {
+    const { engine } = setup();
+    try {
+      const peerTurn = (runId, ...messages) => ({ ...turn({ runId, text: T }), messages, sessionKey: `agent:${AGENT}:telegram:default:direct:c1` });
+      const direct = { role: "user", content: T };
+      const provenance = { kind: "inter_session" };
+      const forwarded = { role: "user", content: T, ...(envelope
+        ? { provenance: { kind: "external_user" }, __openclaw: { provenance } } : { provenance }) };
+      assert.equal((await engine.capture(peerTurn("r1", forwarded)).done).stored, 1);
+      assert.equal((await engine.capture(peerTurn("r2", forwarded, direct)).done).stored, 1);
+      assert.equal((await engine.capture(peerTurn("r3", direct, forwarded)).done).stored, 0);
+      assert.deepEqual((await cardsWithText(engine, T)).length, 2);
+      const both = await engine.capture(peerTurn("r4", { ...forwarded, content: U }, { ...direct, content: U })).done;
+      assert.equal(both.stored, 2);
+    } finally {
+      await engine.close();
+    }
+  });
+
   it("a different runId with the same text is not a duplicate-turn", async () => {
     const { engine } = setup();
     try {
-      const first = await engine.capture(turn({ runId: "r1", text: T })).done;
+      const peerTurn = runId => ({ ...turn({ runId, text: T }), sessionKey: `agent:${AGENT}:telegram:default:direct:c1` });
+      const first = await engine.capture(peerTurn("r1")).done;
       assert.ok(first.stored >= 1, `first capture stored (${JSON.stringify(first)})`);
-      // A new turn: the guard lets it through and the vector dedup keeps the
-      // store at one row.
-      const other = await engine.capture(turn({ runId: "r2", text: T })).done;
+      // Only a peer-bound session can prove a text replay without a message ID.
+      const other = await engine.capture(peerTurn("r2")).done;
       assert.notEqual(other.reason, "duplicate-turn");
       assert.equal(other.stored, 0);
       assert.equal((await cardsWithText(engine, T)).length, 1);
@@ -381,6 +401,28 @@ function assertNoDuplicateText(cards) {
 }
 
 describe("Engine.capture replay guard: the crash window between row commit and done (E4.3)", () => {
+  it("a cut-off audit line about the rolled-back row does not keep the turn pending", async () => {
+    const stateDir = makeTempDir("e42-torn-state-");
+    const baseDbPath = join(makeTempDir("e42-torn-root-"), "lancedb-namespaced");
+    const t = turn({ runId: "journal:e42-torn", text: T });
+    await captureAndKill({ stateDir, baseDbPath, t, stopAt: "rows-committed" });
+
+    const { engine } = setup({ extra: NO_DEDUP, dirs: { stateDir, baseDbPath } });
+    try {
+      const [card] = await cardsWithText(engine, T);
+      // An earlier rollback deleted the row and died while writing its audit entry.
+      await internalsOf(engine).pool.withWriteDb(AGENT, (db) => db.delete(card.id));
+      const dir = join(stateDir, "workspaces", AGENT, ".adaptive-learning");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "destructive-ops.jsonl"), `{"source":"capture_replay_rollback","memoryId":"${card.id}","ev`);
+      const replay = await engine.capture(turn({ runId: "journal:e42-torn", text: T })).done;
+      assert.ok(replay.stored >= 1 && replay.reason === undefined, JSON.stringify(replay));
+      assert.equal((await cardsWithText(engine, T)).length, 1);
+    } finally {
+      await engine.close();
+    }
+  });
+
   it("a kill after the row committed, before the turn was marked done: the replay leaves exactly one row", async () => {
     const stateDir = makeTempDir("e42-crash-state-");
     const baseDbPath = join(makeTempDir("e42-crash-root-"), "lancedb-namespaced");
@@ -396,7 +438,7 @@ describe("Engine.capture replay guard: the crash window between row commit and d
       // The rolled-back row is audited like every other deletion.
       const audit = readFileSync(join(stateDir, "workspaces", AGENT, ".adaptive-learning", "destructive-ops.jsonl"), "utf8")
         .trim().split("\n").map((line) => JSON.parse(line));
-      assert.deepEqual(audit.map((e) => [e.event, e.source, e.agentId]), [["memory.deleted", "capture_replay_rollback", AGENT]]);
+      assert.deepEqual(audit.map((e) => [e.event, e.source, e.agentId]), [["memory.delete_pending", "capture_replay_rollback", AGENT], ["memory.deleted", "capture_replay_rollback", AGENT]]);
       // A third delivery of the same turn is now a plain duplicate.
       assert.deepEqual(await engine.capture(turn({ runId: "journal:e42-committed", text: T })).done, DUPLICATE);
       assert.equal((await cardsWithText(engine, T)).length, 1);
@@ -693,4 +735,98 @@ describe("createTurnReplayGuard (E4 Task 5, unit)", () => {
     assert.deepEqual(await second, { stored: 1, skipped: 0 });
     assert.deepEqual(await plainWaiter, { stored: 0, skipped: 1, reason: "duplicate-turn" });
   });
+});
+
+it("T2-5 counts late batch and single commits once and only retries missing ids", async t => {
+  const { engine } = setup();
+  t.after(() => engine.close());
+  const db = internalsOf(engine).pool.getDb(AGENT);
+  const batch = db.storeBatch.bind(db), single = db.store.bind(db);
+  let mode = "batch", singles = 0, batches = 0;
+  db.storeBatch = async rows => {
+    batches++;
+    if (mode === "partial") {
+      await single(rows[0]);
+      throw new Error("partial");
+    }
+    throw new TimeoutError("MemoryDB.storeBatch", 1, batch(rows));
+  };
+  db.store = async row => {
+    singles++;
+    throw new TimeoutError("MemoryDB.store", 1, single(row));
+  };
+  for (mode of ["batch", "partial"]) {
+    const event = turn({ runId: mode, text: T });
+    event.messages = [T, U].map(text => ({ role: "user", content: mode + " " + text }));
+    assert.equal((await engine.capture(event).done).stored, 2);
+    assert.equal(singles, mode === "batch" ? 0 : 1);
+  }
+  assert.equal(batches, 2);
+  assert.equal((await allCards(engine)).length, 4);
+});
+
+it("T2-15 keeps a different session and changed facts without source ids", async t => {
+  const { engine } = setup({ extra: { duplicateThreshold: 0.01 } });
+  t.after(() => engine.close());
+  for (const [i, text] of [T, T, U].entries()) {
+    const event = turn({ runId: "other-" + i, text });
+    if (i) event.sessionKey = "agent:agent-a:telegram:direct:other";
+    assert.equal((await engine.capture(event).done).stored, 1);
+  }
+});
+
+for (const accountId of ["group", "channel"]) it("captures a DM on Telegram account " + accountId + " as private", async t => {
+  const { engine } = setup();
+  t.after(() => engine.close());
+  const sessionKey = `agent:${AGENT}:telegram:${accountId}:direct:c1`;
+  const result = await engine.capture({ ...turn({ runId: "dm", text: T }), sessionKey,
+    principal: { ...principal, accountId } }).done;
+  assert.ok(result.stored);
+  const rows = await internalsOf(engine).captureContext.pool.withDb(AGENT, db => db.table.query().toArray());
+  assert.equal(rows[0].origin, "dm");
+  assert.equal(rows[0].addressedToAgent, "");
+});
+
+it("U2-18 finds the replay behind an identical message in a different chat", async t => {
+  const { engine } = setup({ extra: { duplicateThreshold: 0.01 } });
+  t.after(() => engine.close());
+  for (const [i, expected] of [1, 1, 0].entries()) {
+    const event = turn({ runId: "replay-" + i, text: T });
+    if (i) event.sessionKey = "agent:agent-a:telegram:direct:other";
+    assert.equal((await engine.capture(event).done).stored, expected);
+  }
+});
+
+it("N15-2-11/N15-4-7 evicts a failed groupRows lookup so later user items in the turn still deduplicate", async t => {
+  const { engine } = setup({ extra: { duplicateThreshold: 0.01 } });
+  t.after(() => engine.close());
+  const sessionKey = `agent:${AGENT}:telegram:group:-100123456`;
+  const groupTurn = (runId, messages) => ({
+    ...turn({ runId, text: "" }),
+    sessionKey,
+    principal: { ...principal, chat: { id: "-100123456", kind: "group" } },
+    messages,
+  });
+  const msgs = [
+    "Release freeze starts Friday afternoon for the billing service.",
+    "Staging cluster credentials rotate every Monday morning now.",
+    "Database backups finish before four in the morning daily.",
+    "Frontend build artifacts are retained for thirty days only.",
+    "Alert routing forwards high severity incidents to on-call.",
+  ].map((content) => ({ role: "user", content }));
+  const seeded = await engine.capture(groupTurn("g-seed", msgs)).done;
+  assert.equal(seeded.stored, 5);
+
+  const db = internalsOf(engine).pool.getDb(AGENT);
+  const origReplay = db.findCaptureReplayRows.bind(db);
+  let calls = 0;
+  db.findCaptureReplayRows = async (...args) => {
+    calls += 1;
+    if (calls === 1) throw new Error("transient replay lookup error");
+    return origReplay(...args);
+  };
+  const report = {};
+  const res = await engine.capture(groupTurn("g-replay", msgs), { report }).done;
+  assert.ok(calls >= 2, "later user item beyond concurrency batch must retry groupIndex");
+  assert.equal(res.stored, 4, "first batch fell back after error; 5th item retried and deduplicated");
 });

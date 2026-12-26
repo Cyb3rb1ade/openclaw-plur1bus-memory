@@ -23,4 +23,17 @@ describe("semantic discovery cron scope", () => {
       ],
     );
   });
+
+  it("N27-3-1 ignores foreign workspaces whose workspace_id or label collides with the agent id", () => {
+    const workspaces = selectSemanticDiscoveryWorkspaces({
+      workspaces: [
+        { workspace_id: "alpha-owned", agent_id: "alpha", path: "/tmp/alpha-owned" },
+        { workspace_id: "alpha", agent_id: "beta", label: "alpha", path: "/tmp/beta-colliding" },
+      ],
+    }, "alpha");
+    assert.deepEqual(
+      workspaces.map(({ workspaceId, agentId }) => ({ workspaceId, agentId })),
+      [{ workspaceId: "alpha-owned", agentId: "alpha" }],
+    );
+  });
 });
