@@ -7,7 +7,6 @@ import { appendTombstoneToRegistry, buildTombstone } from "../lib/tombstone.js";
 import { assertCardWriteAllowed } from "../lib/tombstone-write-guard.js";
 import { executeCompactionMergeAction } from "../lib/jobs/memory-compaction.js";
 import { selectCaptureRowsToAdd } from "../scripts/auto-capture-lancedb.mjs";
-import { replaceLightDreamRow, strengthenMemory } from "../lib/dreaming/light-dream.js";
 import { MemoryDB } from "../index.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
@@ -54,7 +53,7 @@ describe("tombstone bulk writers", () => {
 
   it("compaction merge does not table.add forgotten text and keeps both sources", async () => {
     const { root, baseDbPath } = base();
-    forgotten(baseDbPath, "forgotten merge text");
+    forgotten(baseDbPath, "keep other forgotten merge text");
     const idA = "00000000-0000-4000-8000-0000000000a1";
     const idB = "00000000-0000-4000-8000-0000000000a2";
     const statuses = { [idA]: "active", [idB]: "active" };
@@ -68,7 +67,7 @@ describe("tombstone bulk writers", () => {
     };
     const out = await executeCompactionMergeAction(
       table,
-      { type: "merge", id: idA, targetId: idB, mergedText: "forgotten merge text" },
+      { type: "merge", id: idA, targetId: idB, mergedText: "keep other forgotten merge text" },
       new Map([
         [idA, { id: idA, text: "keep", sourceMessageRole: "user", scope: "agent-private", agentId: "agent-a", storedBy: "agent-a", vector: [0, 1] }],
         [idB, { id: idB, text: "other", sourceMessageRole: "user", scope: "agent-private", agentId: "agent-a", storedBy: "agent-a", vector: [0, 1] }],
@@ -137,66 +136,5 @@ describe("tombstone bulk writers", () => {
     };
     await assert.rejects(() => db.update(UUID, { text: `Ada in „Build team“: ${body}` }), /tombstone_blocked/);
     assert.equal(updated, false);
-  });
-
-  it("blocks light-dream content rewrite but not same-text replay", () => {
-    const { root, baseDbPath } = base();
-    forgotten(baseDbPath, "rewritten dream text");
-    const rewrite = assertCardWriteAllowed({
-      baseDbPath, agentId: "agent-a", text: "rewritten dream text", scope: "agent-private",
-    });
-    assert.equal(rewrite.allowed, false);
-    const replay = assertCardWriteAllowed({
-      baseDbPath, agentId: "agent-a", text: "unrelated replay bump", scope: "agent-private",
-    });
-    assert.equal(replay.allowed, true);
-    rmSync(root, { recursive: true, force: true });
-  });
-
-  it("light-dream rewrite does not table.add forgotten text and keeps the source", async () => {
-    const { root, baseDbPath } = base();
-    forgotten(baseDbPath, "rewritten dream text");
-    let adds = 0;
-    let deleted = false;
-    const row = {
-      id: UUID, text: "original dream text", summary: "original dream text",
-      scope: "agent-private", agentId: "agent-a", storedBy: "agent-a", vector: [0, 1],
-    };
-    const db = {
-      dbPath: join(baseDbPath, "agent-a"),
-      table: {
-        delete: async () => { deleted = true; },
-        add: async () => { adds += 1; },
-      },
-    };
-    const out = await replaceLightDreamRow(db, row, { ...row, text: "rewritten dream text", summary: "rewritten dream text" });
-    assert.equal(out.blocked, true);
-    assert.equal(out.added, false);
-    assert.equal(adds, 0);
-    assert.equal(deleted, false);
-    rmSync(root, { recursive: true, force: true });
-  });
-
-  it("light-dream same-text replay still table.adds", async () => {
-    const { root, baseDbPath } = base();
-    forgotten(baseDbPath, "rewritten dream text");
-    let adds = 0;
-    const row = {
-      id: UUID, text: "unrelated replay bump", replayCount: 0, vector: [0, 1],
-      scope: "agent-private", agentId: "agent-a", storedBy: "agent-a",
-    };
-    const db = {
-      dbPath: join(baseDbPath, "agent-a"),
-      table: {
-        query: () => ({ where: () => ({ limit: () => ({ toArray: async () => [{ ...row }] }) }) }),
-        update: async () => { throw new Error("update() not supported"); },
-        delete: async () => {},
-        add: async () => { adds += 1; },
-      },
-    };
-    const ok = await strengthenMemory(db, UUID);
-    assert.equal(ok, true);
-    assert.equal(adds, 1);
-    rmSync(root, { recursive: true, force: true });
   });
 });

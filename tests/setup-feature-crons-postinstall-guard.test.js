@@ -22,6 +22,7 @@ function fixture(prefix, { git }) {
   const pkg = join(base, "pkg");
   mkdirSync(pkg);
   for (const d of ["scripts", "lib"]) cpSync(join(REPO, d), join(pkg, d), { recursive: true });
+  cpSync(join(REPO, "openclaw.plugin.json"), join(pkg, "openclaw.plugin.json"));
   writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "fixture", type: "module" }));
   symlinkSync(join(REPO, "node_modules"), join(pkg, "node_modules"), "dir");
   if (git) mkdirSync(join(pkg, ".git"));

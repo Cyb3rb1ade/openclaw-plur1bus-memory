@@ -9,6 +9,7 @@ import { after, describe, it } from "node:test";
 
 import { AGENT, buildEnv, JPEG, outcome, sha, vec } from "./helpers/media-switch-env.js";
 import { listTargetGenerations, readRegister, writeRegister } from "../lib/media/generation-register.js";
+import { createMediaAdmin } from "../lib/media/admin.js";
 import { readReembedStatus } from "../lib/media/reembed-status.js";
 import { createSnapshot, listSnapshots } from "../lib/snapshot/store-snapshot.js";
 import { isMediaRowDeleted } from "../lib/media/queue.js";
@@ -482,6 +483,15 @@ describe("media discard", () => {
     const discard = baseAudit(env).find((entry) => entry.event === "media.reembed.previous_discard");
     assert.ok(discard.deletedFromGenerations.includes("generation-active"), "the discard audit names every generation the rows were deleted from");
     assert.equal(isMediaRowDeleted(env.base, AGENT, env.rows.ok1.id), true);
+  });
+
+  it("N55-B-1: the admin passes the scope of a token on, so a holder goes while the previous generation is still kept", async () => {
+    const env = await countered();
+    const admin = createMediaAdmin({ liveConfig: () => undefined, writer: null, baseDbPath: env.base, reembed: async () => env.runtime });
+    const issued = await admin.apply({ operation: "reembed", action: "token", id: env.reverse.id, for: "discard-previous", scope: "holder" });
+    const out = await admin.apply({ operation: "reembed", action: "discard", id: env.reverse.id, scope: "holder", token: issued.token, deleteStranded: true });
+    assert.equal(out.code, "reembed_discarded_holder", JSON.stringify(out));
+    assert.deepEqual(readRegister({ baseDbPath: env.base }).retained.map((entry) => entry.role), ["previous"]);
   });
 
   it("T-D22 (holder): a holder is discarded under its own scope, with the same rules as the previous generation", async () => {

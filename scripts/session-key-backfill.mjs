@@ -2,7 +2,6 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync } from "node:fs";
-import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -10,13 +9,14 @@ import { promisify } from "node:util";
 
 import { renameWithWinRetry, writeFileAtomic } from "../lib/atomic-file.js";
 import { releaseJobLock } from "../lib/job-lock.js";
-import { resolveNamespaceLayout } from "../lib/namespace-config.js";
 import { resolvePromotionDbRoot } from "../lib/promoted-memory-reindex.js";
+import { configuredStoreRoot, configuredWriterRoot, openclawStateDir } from "../lib/store-location.js";
 import { chatContextFromSessionKey } from "../lib/recall-context.js";
 import { LEXICAL_FTS_COLUMN } from "../lib/recall-lexical-arm.js";
 import { isRecallEntryLive } from "../lib/recall-pipeline.js";
 import { classifyCaptureSource, isBackgroundTurn } from "../lib/runtime-scheduler.js";
 import { describeErrorForLog } from "../lib/safe-logging.js";
+import { hostAgentId } from "../lib/featureModels.js";
 import { appendDestructiveOpLog, isSafeAgentId, resolveInside, safeAgentId, safeUuid, safeUuidList, selectSafeUuids } from "../lib/sql-safety.js";
 import { supersessionBackfillProgress, supersessionDirectory } from "../lib/supersession-store.js";
 import { buildRunKeyMap, readRunMap, scanLegacyTrajectories } from "./lib/host-run-keys.mjs";
@@ -25,7 +25,8 @@ import {
   assertGatewayStopped, assertSnapshotMatches, BackfillError, checkSearchQueries, FTS_CHECK_LIMITS, maintainTable,
   acquireMemoryBackfillDeployLock, acquireMemoryBackfillLock, mergeDataWithFullSchema, probeTerm, readConfig, selectAgents, verifiedSnapshotPath,
 } from "./lib/memory-backfill.mjs";
-import { detectGatewayRunning } from "./neo-origin-backfill.mjs";
+import { detectGatewayRunning } from "./lib/gateway-process.mjs";
+import { isMain } from "./lib/is-main.mjs";
 
 const SCRIPT = "session-key-backfill";
 const TABLE = "memories";
@@ -56,7 +57,7 @@ function parseArgs(argv) {
     };
     if (Object.hasOwn(pathFlags, flag)) options[pathFlags[flag]] = resolve(value());
     else if (Object.hasOwn(booleanFlags, flag)) options[booleanFlags[flag]] = true;
-    else if (flag === "--agent") options.agents.push(safeAgentId(value()));
+    else if (flag === "--agent") options.agents.push(hostAgentId(safeAgentId(value())));
     else if (flag === "--batch-size") {
       options.batchSize = Number(value());
       if (!Number.isInteger(options.batchSize) || options.batchSize < 1 || options.batchSize > 2048) {
@@ -199,12 +200,12 @@ async function runQueryWorker(agentDir, id) {
     try {
       const filter = `id IN (${safeUuidList([safeUuid(id)])})`;
       const [row] = await table.query().where(filter).select(["text", "vector"]).toArray();
-      const term = probeTerm(row?.text);
-      if (!term) throw new BackfillError("sample row lacks a searchable term");
-      await checkSearchQueries(table, [term], row.vector);
-      const [fts] = await table.query().fullTextSearch(term, { columns: LEXICAL_FTS_COLUMN }).where(filter).limit(1).toArray();
+      if (!row) throw new BackfillError("sample row is missing");
+      const term = probeTerm(row.text);
+      await checkSearchQueries(table, [term].filter(Boolean), row.vector);
+      const [fts] = term ? await table.query().fullTextSearch(term, { columns: LEXICAL_FTS_COLUMN }).where(filter).limit(1).toArray() : [];
       const [vector] = await table.vectorSearch(Array.from(row.vector)).where(filter).limit(1).toArray();
-      if (fts?.id !== id || vector?.id !== id || !Number.isFinite(vector._distance)) {
+      if ((term && fts?.id !== id) || vector?.id !== id || !Number.isFinite(vector._distance)) {
         throw new BackfillError("sample row is missing from full-text or vector search");
       }
     } finally {
@@ -225,11 +226,11 @@ async function completeWrites(context, entries) {
       const rows = await table.query().where(`id IN (${ids})`).select(["id", "text"]).toArray();
       sample = rows.find((row) => probeTerm(row.text));
     }
-    if (!sample) throw new BackfillError("no searchable sample");
-    await execFileAsync(process.execPath, [fileURLToPath(import.meta.url), VERIFY_FLAG, agentDir, safeUuid(sample.id)],
+    // Without a word in any row there is no full-text query to check, the vector search is checked all the same.
+    await execFileAsync(process.execPath, [fileURLToPath(import.meta.url), VERIFY_FLAG, agentDir, safeUuid((sample ?? entries[0]).id)],
       { timeout: 60_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 });
     assertGatewayStopped(checkGateway);
-    return { ftsIndex, queryCheck: { ftsLimits: FTS_CHECK_LIMITS, vector: true } };
+    return { ftsIndex, queryCheck: { ftsLimits: sample ? FTS_CHECK_LIMITS : [], vector: true } };
   } catch (error) {
     const reason = error instanceof BackfillError ? error.message : error.signal ?? error.code ?? describeErrorForLog(error);
     throw new BackfillError(`index maintenance or query check for ${agent} failed (${reason}). ${RESTORE}`);
@@ -471,20 +472,20 @@ export async function runCli(argv, runtime = {}) {
   let lock, deployLock;
   try {
     if (options.apply || options.resetSupersessionProgress) assertGatewayStopped(checkGateway);
-    options.home = resolve(options.home || process.env.OPENCLAW_HOME || join(homedir(), ".openclaw"));
+    options.home = resolve(options.home || openclawStateDir());
     options.home = existsSync(options.home) ? checkedPath(options.home) : options.home;
-    const config = existsSync(options.home) || options.apply ? readConfig(options.home, options.apply) : {};
+    // A write also needs the store root, for the state of the supersession check.
+    const allowInclude = Boolean(options.base) && !options.apply && !options.resetSupersessionProgress;
+    const config = existsSync(options.home) || options.apply ? readConfig(options.home, options.apply, { allowInclude }) : {};
     const pluginConfig = config?.plugins?.entries?.["memory-lancedb-namespaced"]?.config ?? {};
     options.agentsDir ??= join(options.home, "agents");
     options.stateDb ??= join(options.home, "state", "openclaw.sqlite");
     options.base ??= resolvePromotionDbRoot(pluginConfig, options.home);
     if (!existsSync(options.base)) throw new BackfillError("LanceDB base directory does not exist");
     options.base = checkedPath(options.base);
-    const configuredPath = typeof pluginConfig.baseDbPath === "string" ? pluginConfig.baseDbPath.trim() : "";
-    const configuredRoot = resolve(options.home, configuredPath || "memory/lancedb-namespaced");
-    const layout = resolveNamespaceLayout(configuredRoot, pluginConfig.namespaces || {}, { explicit: Object.hasOwn(pluginConfig, "namespaces") });
-    const writerRoot = layout.mode === "named" ? join(layout.baseDir, layout.activeWriteNamespace) : configuredRoot;
-    options.sidecarRoot = layout.mode === "named" && existsSync(writerRoot) && checkedPath(writerRoot) === options.base
+    const configuredRoot = configuredStoreRoot(pluginConfig, options.home);
+    const writerRoot = configuredWriterRoot(pluginConfig, options.home);
+    options.sidecarRoot = writerRoot !== configuredRoot && existsSync(writerRoot) && checkedPath(writerRoot) === options.base
       ? checkedPath(configuredRoot) : options.base;
     if (options.resetSupersessionProgress) {
       const report = { mode: "reset-supersession-progress", agents: [] };
@@ -499,7 +500,7 @@ export async function runCli(argv, runtime = {}) {
       return 0;
     }
     if (existsSync(options.agentsDir)) options.agentsDir = checkedPath(options.agentsDir);
-    const agents = selectAgents(options);
+    const agents = selectAgents(options, stderr);
     if (!agents.length) throw new BackfillError("no per-agent memories tables found");
     const runMap = options.runMap ? readRunMap(checkedPath(options.runMap), { includeMethod: true }) : new Map();
     const storeTag = sha256(options.base).slice(0, 12);
@@ -549,7 +550,7 @@ export async function runCli(argv, runtime = {}) {
   }
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+if (isMain(import.meta.url)) {
   const [flag, ...args] = process.argv.slice(2);
   if (flag === VERIFY_FLAG) {
     try {

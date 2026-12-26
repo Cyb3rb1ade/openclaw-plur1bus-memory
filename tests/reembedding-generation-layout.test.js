@@ -57,6 +57,21 @@ describe("active embedding generation routing", () => {
     assert.equal(result.sharedBaseDir, canonicalGenerationRoot);
   });
 
+  it("keeps the generation root when the writer has the same name", () => {
+    const generationRoot = join(root, "generations", "lab");
+    mkdirSync(generationRoot, { recursive: true });
+    writeFileSync(join(generationRoot, "generation.json"), JSON.stringify({
+      schemaVersion: 1, generation: "lab", fingerprintId: targetFingerprintId, dimensions: 768, tables: {},
+    }));
+    const layout = resolveEmbeddingGenerationLayout({
+      stateRoot: root,
+      namespaceLayout: resolveNamespaceLayout(root, { activeWriteNamespace: "lab" }, { explicit: true }),
+      selection: { activeGeneration: "lab", fingerprintId: targetFingerprintId, dimensions: 768 },
+    });
+    assert.equal(layout.activeRoot, join(realpathSync(generationRoot), "lab"));
+    assert.equal(layout.sharedBaseDir, realpathSync(generationRoot));
+  });
+
   it("fails closed on absent, malformed, or mismatched generation manifests", () => {
     const original = resolveNamespaceLayout(root);
     const selection = {

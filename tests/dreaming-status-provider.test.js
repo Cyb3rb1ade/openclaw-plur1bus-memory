@@ -35,6 +35,24 @@ function provider({ jobs = JOBS, cfg = { merging: { enabled: true }, neo: { enab
 }
 
 describe("PLUR1BUS dreaming-status provider", () => {
+  it("N53-9-26 light sleep follows the same per-agent experience settings as capture", async () => {
+    const { createExperienceGate } = await import("../lib/setup/experience-levels.js");
+    const cfg = { experience: { level: "active", agents: { main: "aware" } } };
+    const gate = createExperienceGate({ cfg, readRaw: () => cfg, ttlMs: 0 });
+    const live = createDreamingStatusProvider({
+      getPluginConfig: () => ({}), getCron: () => ({ list: async () => JOBS }), experienceGate: gate,
+    });
+    for (const level of ["aware", "accurate", "active"]) {
+      cfg.experience.agents.main = level;
+      for (const status of [live, provider({ cfg })]) {
+        const { phases } = await status.getStatus({ agentId: "main" });
+        assert.ok(phases.deep.enabled);
+        assert.equal(Boolean(phases.light), level === "active");
+        assert.ok((await status.getStatus({ agentId: "bernhardine" })).phases.light.enabled);
+      }
+    }
+  });
+
   it("meldet je Phase den Job, der für diesen Agenten wirklich eingetragen ist", async () => {
     const status = await provider().getStatus({ cfg: {}, agentId: "main" });
 

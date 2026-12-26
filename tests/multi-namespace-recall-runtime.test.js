@@ -2,6 +2,7 @@
  * Registered recall entry points must use the one global namespace merge.
  */
 
+import { buildRemPartitions } from "../lib/dreaming/rem-dream.js";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -47,9 +48,10 @@ function deferred() {
 }
 
 function readRetrievalLedger(baseDbPath) {
+  const [partition] = buildRemPartitions({ agentId: AGENT_ID });
   const path = createNeoStore(
     join(baseDbPath, "_neo"),
-    "namespace-workspace",
+    `acl-owner-v1:agent-private:${AGENT_ID}:${partition.key}`,
   ).paths.retrievalLedger;
   if (!existsSync(path)) return [];
   return readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
@@ -61,6 +63,7 @@ function makeApi(baseDbPath) {
   return {
     pluginConfig: {
       baseDbPath,
+      reranker: { enabled: false },
       embedding: { provider: "local-transformers", local: { dimensions: VECTOR_DIM } },
       autoCapture: false,
       autoRecall: true,

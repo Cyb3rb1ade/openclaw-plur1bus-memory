@@ -3,6 +3,7 @@ import assert from "node:assert";
 import {
   REQUIRED_FEATURE_CRONS,
   planFeatureCrons,
+  criticalTelegramAccount,
   deriveAgentDelivery,
   deriveDeliveryFromChannelConfig,
   isGuardedDirectFeatureCronMessage,
@@ -12,6 +13,7 @@ import {
   selectAgentsForCronSetup,
   selectEnabledFeatureCronSpecs,
   staggerPersonaEvolveSchedule,
+  telegramReviewOwner,
 } from "../lib/setup/feature-cron-plan.js";
 import * as featureCronPlan from "../lib/setup/feature-cron-plan.js";
 
@@ -521,7 +523,7 @@ describe("planFeatureCrons", () => {
     assert.strictEqual(plan.create[0].name, afterthoughtSpec.name);
     assert.strictEqual(plan.skip.length, 1);
     assert.strictEqual(plan.skip[0].spec.name, personaSpec.name);
-    assert.match(plan.skip[0].reason, /already|exist/i);
+    assert.strictEqual(plan.skip[0].reason, "feature_manual_check");
   });
 
   it("is idempotent for an exact owned first command line", () => {
@@ -548,6 +550,16 @@ describe("planFeatureCrons", () => {
     assert.match(plan.create[0].hint, /--account/);
     assert.match(plan.create[0].hint, /--channel telegram/);
     assert.match(plan.create[0].hint, /--to <chatId>/);
+  });
+
+  it("N65-H-12 the hint names host commands with the job id, only cron show takes a name", () => {
+    const [legacy] = planFeatureCrons([], [afterthoughtSpec]).create;
+    const [perAgent] = planFeatureCrons([], [afterthoughtSpec], { agents: [{ id: "main", isDefault: true }] }).create;
+    for (const job of [legacy, perAgent]) {
+      assert.strictEqual(job.enabled, false);
+      const commands = [...job.hint.matchAll(/openclaw cron (\w+) ("[^"]*"|\S+)/g)].map(([, verb, target]) => [verb, target]);
+      assert.deepStrictEqual(commands, [["show", `"${job.name}"`], ["edit", "<id>"], ["enable", "<id>"]]);
+    }
   });
 
   it("does not mistake an execution agent for a concrete delivery target", () => {
@@ -1238,13 +1250,14 @@ describe("planFeatureCrons — multi-agent mode (opts.agents)", () => {
       name: "case-collision",
       delivery: { mode: "announce", channel: "telegram", to: "10000002" },
     }]), null);
-    assert.strictEqual(deriveDeliveryFromChannelConfig("main", {
+    // A binding is the host's own config: there "Main" is the agent `main`.
+    assert.deepStrictEqual(deriveDeliveryFromChannelConfig("main", {
       bindings: [{
         agentId: "Main",
         match: { channel: "telegram", accountId: "default", peer: { kind: "direct", id: "10000002" } },
       }],
       channels: { telegram: { accounts: { default: { enabled: true } } } },
-    }), null);
+    }), { channel: "telegram", to: "10000002", accountId: "default" });
   });
 });
 
@@ -1379,6 +1392,79 @@ describe("deriveDeliveryFromChannelConfig", () => {
     assert.strictEqual(deriveDeliveryFromChannelConfig("m", cfg), null);
   });
 
+  describe("N61-B-1 the agent that gets the unbound messages", () => {
+    const hostConfig = ({ telegram = {}, bindings = [{ agentId: "eva", match: { channel: "telegram", accountId: "eva" } }], ...rest } = {}) => ({
+      agents: { list: [{ id: "main", default: true }, { id: "eva" }] },
+      channels: { telegram: { botToken: "a", defaultTo: "42", accounts: { eva: { botToken: "b", defaultTo: "43" } }, ...telegram } },
+      bindings, ...rest,
+    });
+    const onDefault = (match, agentId = "eva") => [{ agentId, match: { channel: "telegram", accountId: "default", ...match } }];
+
+    it("uses the default account with its defaultTo", () => {
+      const main = { channel: "telegram", to: "42", accountId: "default" };
+      const eva = { channel: "telegram", to: "43", accountId: "eva" };
+      assert.deepEqual(deriveDeliveryFromChannelConfig("main", hostConfig()), main);
+      assert.deepEqual(deriveDeliveryFromChannelConfig("eva", hostConfig()), eva);
+      assert.equal(criticalTelegramAccount("main", hostConfig(), "42"), "default");
+      assert.equal(criticalTelegramAccount("main", hostConfig(), "43"), null);
+      const own = { telegram: { defaultTo: "44", defaultAccount: "desk", accounts: { desk: { botToken: "c", defaultTo: "42" }, eva: { botToken: "b" } } } };
+      assert.deepEqual(deriveDeliveryFromChannelConfig("main", hostConfig(own)), { ...main, accountId: "desk" });
+      const sole = { agents: { list: [{ id: "main" }] }, channels: { telegram: { botToken: "a", defaultTo: "42" } } };
+      assert.deepEqual(deriveDeliveryFromChannelConfig("main", sole), main);
+      const elsewhere = onDefault({ peer: { kind: "group", id: "-100" } }).concat(onDefault({ peer: { kind: "direct", id: "77" } }));
+      assert.deepEqual(deriveDeliveryFromChannelConfig("main", hostConfig({ bindings: elsewhere })), main, "chats that are not the target");
+
+      const plan = planFeatureCrons([], REQUIRED_FEATURE_CRONS, { agents: [{ id: "main", isDefault: true }, { id: "eva" }], channelConfig: hostConfig() });
+      for (const feature of ["classify-recent", "afterthought"]) {
+        const jobs = plan.create.filter((job) => job.feature === feature).map(({ agent, enabled, delivery }) => ({ agent, enabled, delivery }));
+        assert.deepEqual(jobs, [{ agent: "main", enabled: true, delivery: main }, { agent: "eva", enabled: true, delivery: eva }], feature);
+      }
+    });
+
+    it("never gets a chat that belongs to another agent, is off, open or not private", () => {
+      const evaOnly = { accounts: { eva: { botToken: "b", defaultTo: "43" } }, botToken: undefined };
+      const cases = {
+        "the default account is bound to eva": { bindings: onDefault() },
+        "eva's binding leaves the account out": { bindings: onDefault({ accountId: undefined }) },
+        "eva is bound to every account": { bindings: onDefault({ accountId: "*" }) },
+        "eva answers every direct chat": { bindings: onDefault({ peer: { kind: "direct", id: "*" } }) },
+        "eva answers every direct chat of every account": { bindings: onDefault({ accountId: "*", peer: { kind: "dm", id: "*" } }) },
+        "eva answers this chat": { bindings: onDefault({ peer: { kind: "direct", id: "42" } }) },
+        "eva answers this chat, written with its channel": { bindings: onDefault({ peer: { kind: "direct", id: "telegram:42" } }) },
+        "an ACP session answers this chat": { bindings: onDefault({ peer: { kind: "direct", id: "42" } }).map((binding) => ({ ...binding, type: "acp" })) },
+        "a peer that cannot be read": { bindings: onDefault({ peer: "42" }) },
+        "the only account is eva's": { telegram: evaOnly },
+        "defaultAccount is eva's": { telegram: { defaultAccount: "eva" } },
+        "defaultAccount is invalid": { telegram: { defaultAccount: "*" } },
+        "several accounts and no default": { telegram: { ...evaOnly, accounts: { ...evaOnly.accounts, desk: { botToken: "c", defaultTo: "42" } } } },
+        "the default account is off": { telegram: { accounts: { default: { enabled: false, defaultTo: "42" }, eva: { defaultTo: "43" } } } },
+        "Telegram is off": { telegram: { enabled: false } },
+        "no defaultTo": { telegram: { defaultTo: undefined } },
+        "a group": { telegram: { defaultTo: "-100123" } },
+        "a public name": { telegram: { defaultTo: "@somebody" } },
+        "a topic": { telegram: { defaultTo: "42:topic:7" } },
+        "no agent is the default": { agents: { list: [{ id: "main" }, { id: "eva" }] } },
+        "main is bound elsewhere": { bindings: [{ agentId: "main", match: { channel: "discord" } }] },
+      };
+      for (const [name, options] of Object.entries(cases)) {
+        const config = hostConfig(options);
+        assert.equal(deriveDeliveryFromChannelConfig("main", config), null, name);
+        // R-06-0: a job that names chat 42 itself needs only the bot, and the host gives that one to main.
+        const mainsBot = ["no defaultTo", "main is bound elsewhere"].includes(name) ? "default" : null;
+        assert.equal(criticalTelegramAccount("main", config, "42"), mainsBot, name);
+        assert.equal(criticalTelegramAccount("main", config, "43"), null, name);
+        const plan = planFeatureCrons([], REQUIRED_FEATURE_CRONS, { agents: [{ id: "main", isDefault: true }, { id: "eva" }], channelConfig: config });
+        assert.deepEqual(plan.create.filter((job) => job.needsDelivery && job.agent === "main").map((job) => job.enabled), [false, false], name);
+      }
+      assert.equal(deriveDeliveryFromChannelConfig("other", hostConfig()), null);
+    });
+
+    it("still needs a binding for private reviews", () => {
+      assert.equal(deriveDeliveryFromChannelConfig("main", hostConfig(), { directOnly: true }), null);
+      assert.equal(telegramReviewOwner("main", hostConfig(), {}), null);
+    });
+  });
+
   it("planFeatureCrons nutzt die Config als Fallback, wenn keine Cron-Ableitung möglich ist", () => {
     const agents = [{ id: "main", isDefault: true }];
     const plan = planFeatureCrons([], LEGACY_TWO_FEATURE_CRONS, { agents, channelConfig: config });
@@ -1386,6 +1472,26 @@ describe("deriveDeliveryFromChannelConfig", () => {
     assert.ok(afterthought);
     assert.strictEqual(afterthought.enabled, true);
     assert.deepStrictEqual(afterthought.delivery, { channel: "telegram", to: "10000002", accountId: "default" });
+  });
+
+  it("N53-1-1 compares effective Telegram topics and preserves the first address", () => {
+    const delivery = { mode: "announce", channel: "telegram", accountId: "work", to: "42:topic:7" };
+    const jobs = (extra) => [{ agentId: "main", delivery }, { agentId: "main", delivery: { ...delivery, ...extra } }];
+    for (const extra of [{ threadId: 7 }, { to: "42", threadId: "7" }, { to: "42:direct-topic:7" }]) {
+      assert.deepEqual(deriveAgentDelivery("main", jobs(extra)), { channel: "telegram", accountId: "work", to: "42:topic:7" });
+    }
+    for (const extra of [{ to: "42" }, { to: "42", threadId: 8 }, { to: "43:topic:7" }, { accountId: "other" }]) {
+      assert.equal(deriveAgentDelivery("main", jobs(extra)), null);
+    }
+  });
+
+  it("A3 conflicting or invalid topics block the configured fallback", () => {
+    const agents = [{ id: "main", isDefault: true }];
+    for (const [to, threadId] of [["42:topic:7", 8], ["42:direct-topic:0", undefined]]) {
+      const existing = [{ agentId: "main", delivery: { mode: "announce", channel: "telegram", to, threadId } }];
+      const plan = planFeatureCrons(existing, LEGACY_TWO_FEATURE_CRONS, { agents, channelConfig: config });
+      assert.equal(plan.create.find(c => c.name === "plur1bus afterthought main").enabled, false);
+    }
   });
 
   it("Cron-Ableitung hat Vorrang vor der Config", () => {
@@ -1816,7 +1922,7 @@ describe("Delivery-Migration bestehender Jobs (announce -> last ohne Ziel)", () 
     }]);
   });
 
-  it("migrates every unsafe owned duplicate even when another owned job is safe", () => {
+  it("leaves a duplicate with custom instructions for manual review even if its delivery is unsafe", () => {
     const existing = [
       {
         id: "job-safe",
@@ -1837,24 +1943,16 @@ describe("Delivery-Migration bestehender Jobs (announce -> last ohne Ziel)", () 
     ];
     const plan = planFeatureCrons(existing, [LEGACY_TWO_FEATURE_CRONS[1]], { agents });
     assert.strictEqual(plan.create.length, 0);
-    assert.deepStrictEqual(plan.update, [{
-      id: "job-unsafe-duplicate",
-      name: "operator afterthought duplicate",
-      noDeliver: true,
-      disable: true,
-    }]);
+    assert.deepStrictEqual(plan.update, []);
+    assert.equal(plan.skip[1].reason, "feature_manual_check");
 
     const legacyExisting = existing.map((job, index) => ({
       ...job,
       name: index === 0 ? "plur1bus afterthought" : job.name,
     }));
     const legacyPlan = planFeatureCrons(legacyExisting, [LEGACY_TWO_FEATURE_CRONS[1]], { agent: "main" });
-    assert.deepStrictEqual(legacyPlan.update, [{
-      id: "job-unsafe-duplicate",
-      name: "operator afterthought duplicate",
-      noDeliver: true,
-      disable: true,
-    }]);
+    assert.deepStrictEqual(legacyPlan.update, []);
+    assert.equal(legacyPlan.skip[1].reason, "feature_manual_check");
   });
 });
 
@@ -1950,4 +2048,261 @@ describe("installer defects found live on 04.09.2026", () => {
     listed[2].isDefault = true;
     assert.strictEqual(selectAgentsForCronSetup(listed, { defaultAgentId: "main" })[0].id, "bernhardine");
   });
+});
+
+it("explicit Telegram bindings work independently without a global default bot", () => {
+  const config = {
+    bindings: ["alpha", "beta"].map(accountId => ({ agentId: accountId, match: { channel: "telegram", accountId } })),
+    channels: { telegram: { accounts: { alpha: { defaultTo: "41" }, beta: { defaultTo: "42" } } } },
+  };
+  assert.deepEqual(deriveDeliveryFromChannelConfig("alpha", config, { directOnly: true }),
+    { channel: "telegram", accountId: "alpha", to: "41" });
+  assert.equal(deriveDeliveryFromChannelConfig("beta", config)?.to, "42");
+  delete config.bindings[1].match.accountId;
+  assert.equal(deriveDeliveryFromChannelConfig("beta", config), null);
+});
+
+it("V1-9 normalizes the account constraint without interpreting bot names as delivery targets", () => {
+  for (const account of ["Work", "auto", "last"]) {
+    const channelConfig = {
+      bindings: [{ agentId: "main", match: { channel: "telegram", accountId: account } }],
+      channels: { telegram: { accounts: { [account]: { defaultTo: "42" } } } },
+    };
+    const plan = planFeatureCrons([], REQUIRED_FEATURE_CRONS.filter(s => s.needsDelivery), {
+      agents: [{ id: "main" }], account, channelConfig,
+    });
+    assert.equal(plan.create.length, 2);
+    for (const job of plan.create) {
+      assert.equal(job.enabled, true);
+      assert.equal(job.account, account.toLowerCase());
+    }
+  }
+});
+
+it("N21-1-1 validates Telegram threadId strictly in normalizeDelivery / deriveAgentDelivery", () => {
+  const validJobs = [
+    {
+      id: "j1",
+      agentId: "main",
+      enabled: true,
+      delivery: { mode: "announce", channel: "telegram", to: "55500111", threadId: 7, accountId: "default" },
+    },
+  ];
+  assert.deepEqual(deriveAgentDelivery("main", validJobs), {
+    channel: "telegram",
+    to: "55500111",
+    accountId: "default",
+    threadId: "7",
+  });
+
+  for (const badThread of [0, -1, 1.5, "0", "-7", "07", "abc", "7 8", true, {}]) {
+    const derived = deriveAgentDelivery("main", [{
+      id: "j-bad",
+      agentId: "main",
+      enabled: true,
+      delivery: { mode: "announce", channel: "telegram", to: "55500111", threadId: badThread, accountId: "default" },
+    }]);
+    assert.equal(derived, null, `invalid Telegram threadId ${JSON.stringify(badThread)} must be rejected`);
+  }
+});
+
+it("N34-1-1/4 migrate and recover both shipped names from scoped plans", () => {
+  for (const [feature, old] of [["classify-recent"], ["afterthought"], ["persona-evolve", "15 4 * * 0"], ["consolidate-daily", "0 3 * * *"]]) {
+    const spec = REQUIRED_FEATURE_CRONS.find(item => item.feature === feature);
+    for (const suffix of ["", " main", " main main"]) {
+      const originalName = spec.name + suffix;
+      const job = {
+        agentId: "main", id: feature, enabled: Boolean(old),
+        name: originalName + (old ? "" : featureCronPlan.CRON_SAFETY_DISABLED_SUFFIX),
+        payload: { message: spec.command },
+        schedule: old ? { kind: "cron", expr: old } : spec.schedule,
+        delivery: old ? { mode: "none" } : { mode: "announce", channel: "telegram", to: "123", accountId: "default" },
+      };
+      for (const options of [{ agent: "main" }, { agents: [{ id: "main", isDefault: true }] }]) {
+        const plan = planFeatureCrons([job], [spec], options);
+        assert.equal(plan.create.length, 0, originalName);
+        const updates = old ? plan.update : planSafetyDisabledCronRecoveries(plan.skip);
+        assert.equal(updates.length, suffix === " main main" ? 0 : 1, originalName);
+        if (!updates.length) continue;
+        if (old) assert.equal(updates[0].schedule.expr, spec.schedule.expr);
+        else assert.deepEqual(updates[0], { id: feature, name: originalName, rename: originalName, enable: true });
+      }
+    }
+  }
+});
+
+it("N45-1-2 only infer a Critical text bot from a matching recipient", () => {
+  const spec = REQUIRED_FEATURE_CRONS.find(item => item.feature === "classify-recent");
+  const delivery = { mode: "announce", channel: "telegram", to: "123" };
+  const existing = { id: "other", name: "other", enabled: true, agentId: "main", delivery };
+  const options = { agents: [{ id: "main", isDefault: true }], channelConfig: {
+    bindings: [{ agentId: "main", match: { channel: "telegram" } }],
+    channels: { telegram: { botToken: "test", defaultTo: "123" } },
+  } };
+  const planned = planFeatureCrons([existing], [spec], options).create[0];
+  assert.equal(planned.enabled, true);
+  assert.equal(planned.delivery.accountId, "default");
+  options.channelConfig.channels.telegram.defaultTo = "456";
+  assert.equal(planFeatureCrons([existing], [spec], options).create[0].enabled, false);
+  const old = { ...existing, name: spec.name + " main", payload: { message: spec.command } };
+  const pending = planFeatureCrons([old], [spec], options);
+  assert.equal(pending.skip[0].missingAccount, true);
+  assert.ok(!pending.update.some(change => change.noDeliver));
+  const disabled = { ...old, enabled: false, name: old.name + featureCronPlan.CRON_SAFETY_DISABLED_SUFFIX };
+  assert.deepEqual(planSafetyDisabledCronRecoveries(planFeatureCrons([disabled], [spec], options).skip), []);
+});
+
+it("N45-1-3 keep configured Discord text destinations during setup and recovery", () => {
+  const spec = REQUIRED_FEATURE_CRONS.find(item => item.feature === "classify-recent");
+  const job = { agentId: "main", id: "job", name: spec.name + " main", payload: { message: spec.command },
+    delivery: { mode: "announce", channel: "discord", to: "user:7", accountId: "second" } };
+  const options = { agents: [{ id: "main", isDefault: true }] };
+  assert.equal(featureCronPlan.missingFeatureDelivery(job, spec), false);
+  assert.ok(!planFeatureCrons([job], [spec], options).update.some(change => change.noDeliver || change.disable));
+  const disabled = { ...job, enabled: false, name: job.name + featureCronPlan.CRON_SAFETY_DISABLED_SUFFIX };
+  assert.equal(planSafetyDisabledCronRecoveries(planFeatureCrons([disabled], [spec], options).skip)[0].enable, true);
+});
+
+for (const feature of ["afterthought", "classify-recent"]) it("N46-1-2/3 preserve Discord delivery for " + feature, () => {
+  const spec = REQUIRED_FEATURE_CRONS.find(item => item.feature === feature);
+  const options = { agents: [{ id: "main", isDefault: true }] };
+  for (const accountId of ["auto", "last", "second"]) {
+    const job = { agentId: "main", id: "job", name: spec.name + " main", payload: { message: spec.command },
+      delivery: { mode: "announce", channel: "discord", to: "user:7", accountId } };
+    assert.equal(featureCronPlan.missingFeatureDelivery(job, spec), false);
+    assert.ok(!planFeatureCrons([job], [spec], options).update.some(change => change.noDeliver || change.disable));
+    const disabled = { ...job, enabled: false, name: job.name + featureCronPlan.CRON_SAFETY_DISABLED_SUFFIX };
+    assert.equal(planSafetyDisabledCronRecoveries(planFeatureCrons([disabled], [spec], options).skip)[0].enable, true);
+    if (feature === "classify-recent") {
+      assert.equal(featureCronPlan.findFeatureCronDelivery([job], "main", feature, { criticalText: true })?.accountId, accountId);
+    }
+    for (const invalid of [{ to: "last" }, { accountId: "__OPENCLAW_REDACTED__" }]) {
+      assert.ok(featureCronPlan.missingFeatureDelivery({ delivery: { ...job.delivery, ...invalid } }, spec));
+    }
+  }
+});
+
+it("N47-1-3 new critical and afterthought jobs reuse only a matching private Discord route", () => {
+  const specs = REQUIRED_FEATURE_CRONS.filter(item => ["classify-recent", "afterthought"].includes(item.feature));
+  const delivery = { mode: "announce", channel: "discord", to: "user:7", accountId: "second" };
+  const existing = { agentId: "main", enabled: true, delivery };
+  const match = { channel: "discord", accountId: "second", peer: { kind: "direct", id: "7" } };
+  const create = (jobs, binding = match) => planFeatureCrons(jobs, specs, {
+    agents: [{ id: "main", isDefault: true }], channelConfig: {
+      bindings: [{ agentId: "main", match: binding }], channels: { discord: { accounts: { second: {} } } },
+    },
+  }).create;
+  assert.equal(create([existing]).length, 2);
+  for (const job of create([existing])) {
+    assert.equal(job.enabled, true);
+    assert.deepEqual(job.delivery, { channel: "discord", to: "user:7", accountId: "second" });
+  }
+  for (const change of [{ to: "channel:7" }, { to: "user:8" }, { accountId: "third" }, { threadId: 7 }]) {
+    const other = { ...existing, delivery: { ...delivery, ...change } };
+    for (const jobs of [[other], [existing, other]]) assert.ok(create(jobs).every(job => !job.enabled));
+  }
+  assert.ok(create([existing], { ...match, peer: { kind: "group", id: "7" } }).every(job => !job.enabled));
+  assert.ok(create([{ ...existing, enabled: false }]).every(job => !job.enabled));
+});
+
+for (const to of ["user:7", "<@7>", "<@!7>"]) it("N48-1-1 N48-1-2 default Discord binding for " + to, () => {
+  const specs = REQUIRED_FEATURE_CRONS.filter(item => ["classify-recent", "afterthought"].includes(item.feature));
+  const create = (accounts, target = to, accountId) => planFeatureCrons([
+    { agentId: "main", enabled: true, delivery: { mode: "announce", channel: "discord", to: target, accountId: "default" } },
+  ], specs, {
+    agents: [{ id: "main", isDefault: true }], channelConfig: {
+      bindings: [{ agentId: "main", match: { channel: "discord", accountId, peer: { kind: "direct", id: "7" } } }],
+      channels: { discord: { accounts } },
+    },
+  }).create;
+  for (const binding of [undefined, "default"]) {
+    const jobs = create({ default: {} }, to, binding);
+    assert.equal(jobs.length, 2);
+    for (const job of jobs) {
+      assert.equal(job.enabled, true);
+      assert.deepEqual(job.delivery, { channel: "discord", to: "user:7", accountId: "default" });
+    }
+  }
+  for (const accounts of [{ default: {}, other: {} }, { default: { enabled: false } }, { other: {} }]) {
+    assert.ok(create(accounts).every(job => !job.enabled));
+  }
+  for (const target of ["<@!x>", "<#7>", "<@&7>", "<@7> extra"]) assert.ok(create({}, target).every(job => !job.enabled));
+  assert.ok(create({}, to, "*").every(job => !job.enabled));
+});
+
+it("N49-1-1 compare explicit private Discord destinations by recipient", () => {
+  const feature = "classify-recent";
+  const spec = REQUIRED_FEATURE_CRONS.find(item => item.feature === feature);
+  const job = (to, accountId = "second") => ({ agentId: "main", id: to, name: spec.name + " main", payload: { message: spec.command },
+    delivery: { mode: "announce", channel: "discord", to, accountId } });
+  const route = other => featureCronPlan.findFeatureCronDelivery([job("user:7"), other], "main", feature, { criticalText: true });
+  for (const to of ["discord:user:7", "discord:7", "@7", "<@7>", "<@!7>"]) assert.equal(route(job(to))?.to, "user:7");
+  for (const to of ["user:8", "channel:7", "7"]) assert.equal(route(job(to)), null);
+  assert.equal(route(job("@7", "other")), null);
+});
+
+it("N50-1-4 an explicit direct binding agrees with the same private default", () => {
+  const match = { channel: "telegram", accountId: "default" };
+  const config = { channels: { telegram: { accounts: { default: { defaultTo: "42" } } } },
+    bindings: [{ agentId: "main", match }, { agentId: "main", match: { ...match, peer: { kind: "direct", id: "42" } } }] };
+  assert.deepEqual(featureCronPlan.telegramReviewOwner("main", config), { ...match, to: "42" });
+  config.bindings[1].match.peer.id = "43";
+  assert.equal(featureCronPlan.telegramReviewOwner("main", config), null);
+});
+
+for (const mode of ["N51-1-1", "N51-1-2", "N51-1-3"]) it(mode + " resolve equivalent Telegram routes before provisioning", () => {
+  const match = { channel: "telegram", accountId: "work" };
+  const bindings = [{ agentId: "main", match }];
+  const account = mode === "N51-1-2" ? {} : { defaultTo: "42" };
+  const channelConfig = { bindings, channels: { telegram: { accounts: { work: account } } } };
+  const job = extra => ({ agentId: "main", delivery: { mode: "announce", channel: "telegram", to: "42", ...extra } });
+  const jobs = [];
+  if (mode === "N51-1-1") bindings.push({ agentId: "main", match: { ...match, peer: { kind: "direct", id: "42" } } });
+  else jobs.push(job({}));
+  if (mode === "N51-1-2") jobs.push(job({ accountId: "work" }));
+  const run = () => planFeatureCrons(jobs, LEGACY_TWO_FEATURE_CRONS, {
+    agents: [{ id: "main", isDefault: true }], channelConfig, account: mode === "N51-1-3" ? "work" : undefined,
+  }).create.find(c => c.name === "plur1bus afterthought main");
+  assert.deepEqual(run().delivery, { ...match, to: "42" });
+  assert.equal(run().enabled, true);
+  if (mode === "N51-1-1") bindings[1].match.peer.id = "43";
+  else if (mode === "N51-1-2") jobs[1].delivery.threadId = "10";
+  else account.defaultTo = "43";
+  assert.equal(run().enabled, false);
+});
+
+for (const mode of ["N52-1-1", "N52-1-4"]) it(mode + " conflicting live destinations prevent new deliveries", () => {
+  const specs = REQUIRED_FEATURE_CRONS.filter(item => ["classify-recent", "afterthought"].includes(item.feature));
+  const telegram = { channel: "telegram", accountId: "work" };
+  const discord = { channel: "discord", accountId: "default" };
+  const bindings = [{ agentId: "main", match: telegram }];
+  const account = mode === "N52-1-1" ? { defaultTo: "42" } : {};
+  if (mode === "N52-1-4") bindings.push({ agentId: "main", match: { ...discord, peer: { kind: "direct", id: "7" } } });
+  const channelConfig = { bindings, channels: { telegram: { accounts: { work: account } }, discord: { accounts: { default: {} } } } };
+  const existing = (target, to) => ({ agentId: "main", delivery: { mode: "announce", ...target, to } });
+  const second = mode === "N52-1-1" ? existing(telegram, "43") : existing(discord, "user:7");
+  const create = () => planFeatureCrons([existing(telegram, "42"), second], specs, {
+    agents: [{ id: "main", isDefault: true }], channelConfig,
+  }).create;
+  assert.equal(create().length, 2);
+  assert.ok(create().every(job => !job.enabled && job.hint));
+  second.enabled = false;
+  assert.ok(create().every(job => job.enabled && job.delivery.to === "42"));
+});
+
+it("N52-1-2 compare the effective account on direct Discord text jobs", () => {
+  const feature = "classify-recent";
+  const spec = REQUIRED_FEATURE_CRONS.find(item => item.feature === feature);
+  const job = extra => ({ agentId: "main", name: spec.name + " main", payload: { message: spec.command },
+    delivery: { mode: "announce", channel: "discord", to: "user:7", ...extra } });
+  const config = { channels: { discord: { accounts: { default: {} } } },
+    bindings: [{ agentId: "main", match: { channel: "discord", peer: { kind: "direct", id: "7" } } }] };
+  const route = extra => featureCronPlan.findFeatureCronDelivery([job({ accountId: "default" }), job(extra)],
+    "main", feature, { criticalText: true, config });
+  assert.equal(route({})?.accountId, "default");
+  for (const extra of [{ threadId: 7 }, { to: "user:8" }, { accountId: "other" }]) assert.equal(route(extra), null);
+  config.channels.discord.accounts.default.enabled = false;
+  assert.equal(route({}), null);
+  config.channels.discord.accounts = { first: {}, second: {} };
+  assert.equal(route({}), null);
 });

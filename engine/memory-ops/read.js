@@ -10,6 +10,7 @@ import { queryMemoryAcrossAccessPools, findMemoryAcrossAccessPools } from "../..
 import { safeUuid } from "../../lib/sql-safety.js";
 import { criticalRecallClause } from "../../lib/critical-review.js";
 import { readTombstonesFromRegistry } from "../../lib/tombstone.js";
+import { describeError } from "../../lib/log-redact.js";
 import { memoryOpError } from "./errors.js";
 
 const DEFAULT_LIMIT = 20;
@@ -96,9 +97,10 @@ function lifecycleFilterSql(db, now) {
   const fields = db.schemaFieldNames;
   const hasColumn = (name) => !fields || fields.size === 0 || fields.has(name);
   const parts = [
-    "(status = 'active' OR status IS NULL)",
+    "(status = 'active' OR status IS NULL OR status = '')",
     `(expiresAt IS NULL OR expiresAt = 0 OR expiresAt > ${now})`,
   ];
+  if (hasColumn("memoryKind")) parts.push("(memoryKind IS NULL OR memoryKind = '' OR memoryKind = 'memory')");
   if (hasColumn("epistemicStatus")) {
     parts.push("(epistemicStatus IS NULL OR epistemicStatus != 'invalidated')");
   }
@@ -137,8 +139,9 @@ async function countLiveRows(db, now) {
  * Sums live-card counts across every namespace the private pool leases for
  * this agent (normally exactly one). Never throws: a pool that fails to open
  * for this principal reports `null`, matching the shared-pool contract below.
+ * Also the card count of `/plur1bus status`.
  */
-async function countPrivateLiveCards(privatePool, agentId, now, logger) {
+export async function countPrivateLiveCards(privatePool, agentId, now, logger) {
   try {
     return await privatePool.withReadDbs(agentId, async (dbs) => {
       let total = 0;
@@ -146,7 +149,7 @@ async function countPrivateLiveCards(privatePool, agentId, now, logger) {
       return total;
     });
   } catch (err) {
-    logger?.warn?.(`memory-ops.state: agent-private count failed for agent '${agentId}': ${err?.message || err}`);
+    logger?.warn?.(`memory-ops.state: agent-private count failed for agent '${agentId}': ${describeError(err)}`);
     return null;
   }
 }
@@ -162,7 +165,7 @@ async function countSharedLiveCards(leaseFn, memoryCtx, now, scope, agentId, log
   try {
     return await leaseFn(memoryCtx, async (db) => (db ? countLiveRows(db, now) : null));
   } catch (err) {
-    logger?.warn?.(`memory-ops.state: ${scope} count failed for agent '${agentId}': ${err?.message || err}`);
+    logger?.warn?.(`memory-ops.state: ${scope} count failed for agent '${agentId}': ${describeError(err)}`);
     return null;
   }
 }
@@ -238,7 +241,7 @@ export function createMemoryRead({ opsContext, pool, sharedMemoryPool, embedding
         hardLimit: limit + 1,
       });
     } catch (err) {
-      logger?.warn?.(`memory-ops.list: query failed for agent '${agentId}': ${err?.message || err}`);
+      logger?.warn?.(`memory-ops.list: query failed for agent '${agentId}': ${describeError(err)}`);
       throw memoryOpError("storage", "memory read failed");
     }
 
@@ -282,9 +285,10 @@ export function createMemoryRead({ opsContext, pool, sharedMemoryPool, embedding
         id: safeId,
         ctx: memoryCtx,
         now: Date.now(),
+        strict: true,
       });
     } catch (err) {
-      logger?.warn?.(`memory-ops.show: lookup failed for agent '${agentId}'/'${safeId}': ${err?.message || err}`);
+      logger?.warn?.(`memory-ops.show: lookup failed for agent '${agentId}'/'${safeId}': ${describeError(err)}`);
       throw memoryOpError("storage", "memory read failed");
     }
 
@@ -322,7 +326,7 @@ export function createMemoryRead({ opsContext, pool, sharedMemoryPool, embedding
       tombstones = readTombstonesFromRegistry(baseDbPath, agentId)
         .filter((t) => t.status === "committed").length;
     } catch (err) {
-      logger?.warn?.(`memory-ops.state: tombstone registry read failed for agent '${agentId}': ${err?.message || err}`);
+      logger?.warn?.(`memory-ops.state: tombstone registry read failed for agent '${agentId}': ${describeError(err)}`);
       tombstones = null;
     }
 

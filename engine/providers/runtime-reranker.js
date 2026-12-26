@@ -35,7 +35,9 @@ function createRuntimeRerankerProvider(rawRerankerCfg = {}, logger = null, {
     const primary = rerankerCfg.provider === "cohere"
       ? new CohereRerankerProvider({ ...rerankerCfg, credentialResolver })
       : new RemoteRerankerProvider({ ...rerankerCfg, credentialResolver });
-    if ((rerankerCfg.fallbackProvider ?? "disabled") === "local-transformers") {
+    if (rerankerCfg.fallbackOnError === false) {
+      reranker = primary;
+    } else if ((rerankerCfg.fallbackProvider ?? "disabled") === "local-transformers") {
       const fallback = new LocalTransformersRerankerProvider({
         ...(rerankerCfg.local || {}),
         model: rerankerCfg.fallbackModel || rerankerCfg.local?.model || DEFAULT_LOCAL_RERANKER_MODEL,

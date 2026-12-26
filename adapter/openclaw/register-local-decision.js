@@ -40,6 +40,8 @@ const REQUEST_FIELDS = {
   switch: ["operation", "choice", "model", "threads"],
   restart: ["operation"],
 };
+/** The address of an own server from before decisionModel; a set decisionModel.provider does not read it. */
+const LEGACY_ADDRESS = "reminders.jev.baseUrl";
 const ACTION_ERRORS = new Set(["denied_value", "not_ready", "custom_not_configured", "unsupported_platform", "download_busy",
   "non_commercial_license_acknowledgement_required", "config_write_unavailable", "runtime_unavailable"]);
 
@@ -153,7 +155,8 @@ export function createReminderDecisionController({
     const preferred = localDecisionModel(reminders.local?.model)?.id ?? DEFAULT_LOCAL_DECISION_MODEL;
     const routeWithoutLocal = routeOf(normalized, false);
     const canUseLocal = normalized.provider === "local" || (normalized.provider === "auto" && routeWithoutLocal !== "typesafe");
-    const isReady = id => preparation.status(id).state === "ready";
+    // Without automatic reminders the own server never starts, so a prepared model must not count as ready for the other uses.
+    const isReady = id => reminders.autoExtract !== false && preparation.status(id).state === "ready";
     // 7.27.0 (E-2): while the instance serves the decision use, the local route is ready exactly when the instance has a
     // healthy candidate. The own server is not started then, so a prepared model alone does not make the route ready.
     const via = instanceView();
@@ -208,7 +211,7 @@ export function createReminderDecisionController({
     // A changed wire means another transport: rebuild the client (its measurements start over, like after any config change).
     if (client && chatWireActive() !== clientChatWire) client = null;
     const target = selection();
-    supervisor.select(!target.viaInstance && !suspended && !stopped && target.route === "local" && target.ready && reminders.autoExtract !== false
+    supervisor.select(!target.viaInstance && !suspended && !stopped && target.route === "local" && target.ready
       ? { key: target.key, model: target.model, threads: target.threads, prepare: signal => preparation.prepare(target.model, signal) }
       : null);
     return target;
@@ -269,7 +272,10 @@ export function createReminderDecisionController({
           update = current => withoutCustom(current);
           break;
         case "provider": {
-          if (request.provider === "custom" && !customUsable(decisionConfig())) throw decisionError("custom_not_configured");
+          // The provider reads decisionModel.custom only; naming it over a reminders.jev address would drop that address.
+          const { custom } = decisionConfig();
+          if (request.provider === "custom" && (!customUsable(decisionConfig()) || custom.legacy)) throw decisionError("custom_not_configured");
+          if (request.provider === "auto" && custom?.legacy) return { ok: false, code: "legacy_address", address: LEGACY_ADDRESS, route: selection().route };
           update = current => withProvider(current, request.provider);
           break;
         }
@@ -284,7 +290,10 @@ export function createReminderDecisionController({
       }
       decisionModel = await writeConfig.updateDecisionModel(update);
       client = null;
-      reconcile();
+      const { route } = reconcile();
+      if (request.operation === "provider") {
+        Object.assign(extra, { route }, reminders.jev?.baseUrl && !decisionModel?.custom?.baseUrl ? { ignored: LEGACY_ADDRESS } : {});
+      }
       return { ok: true, code: request.operation.replace(/-/g, "_"), ...extra };
     } catch (error) {
       const code = ACTION_ERRORS.has(error?.code) ? error.code : "failed";
@@ -309,21 +318,27 @@ export function createReminderDecisionController({
       if (operation === "switch") {
         if (choice === "local" && preparation.status(id).state !== "ready") throw decisionError("not_ready");
         if (choice === "custom" && !customUsable(decisionConfig())) throw decisionError("custom_not_configured");
-        await change({ choice, model: model ?? (choice === "local" ? id : undefined), threads }, writeConfig);
+        // An own server set up in reminders.jev is chosen and paused through reminders.decider; decisionModel.provider does not know it.
+        const chosen = decisionConfig().custom?.legacy ? { custom: "jev", off: "parser" }[choice] ?? choice : choice;
+        await change({ choice: chosen, model: model ?? (choice === "local" ? id : undefined), threads }, writeConfig);
         reconcile();
         return { ok: true, code: supervisor.restart() ? "restart_started" : "switched" };
       }
       if (!writeConfig) throw decisionError("config_write_unavailable");
+      const chosen = selection();
+      // Only the model the local choice stands on resets it. "Automatic" may send texts to TypeSafe, so removing an
+      // unused model must not replace an explicit off or own server.
+      const reset = chosen.mode === "local" && chosen.preferred === id;
       suspended = true;
       try {
         await supervisor.stop();
-        await change({ choice: "auto" }, writeConfig);
+        if (reset) await change({ choice: "auto" }, writeConfig);
         await preparation.remove(id);
       } finally {
         suspended = false;
         reconcile();
       }
-      return { ok: true, code: "removed" };
+      return { ok: true, code: reset ? "removed" : "removed_unused" };
     } catch (error) {
       const code = ACTION_ERRORS.has(error?.code) ? error.code : "failed";
       if (code === "failed") logger?.warn?.("plur1bus local decision: action_failed");

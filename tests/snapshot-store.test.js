@@ -415,6 +415,10 @@ describe("store snapshot: fix round 1", () => {
     assert.ok(err.message.includes(err.preRestorePath));
     assert.deepEqual(await rowsOf(err.preRestorePath, "main"), rowsBefore, "the previous store is intact where the error says");
     assert.ok(!readdirSync(dirname(baseDbPath)).some((n) => n.includes(".restore-") && !n.includes(".pre-restore-")));
+    // N59-A-13: the next restore puts it back first.
+    const again = await restoreSnapshot({ stateDir, baseDbPath, id: snap.id });
+    assert.equal(existsSync(err.preRestorePath), again.preRestorePath === err.preRestorePath);
+    assert.deepEqual(await rowsOf(again.preRestorePath, "main"), rowsBefore);
   });
 });
 

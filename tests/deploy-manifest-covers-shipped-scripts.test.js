@@ -16,8 +16,8 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { DEPLOY_FILES } from "../scripts/lib/deploy-integrity.mjs";
@@ -45,6 +45,16 @@ describe("Deploy-Manifest deckt alle ausgelieferten Skripte ab", () => {
       `Diese Skripte werden ausgeliefert, aber nie ins Deploy synchronisiert:\n  ${missing.join("\n  ")}\n`
         + "Trage sie in DEPLOY_FILES (scripts/lib/deploy-integrity.mjs) ein.",
     );
+  });
+
+  it("N61-B-3 every module that a deployed file loads is deployed too", () => {
+    const manifest = new Set(DEPLOY_FILES);
+    const missing = DEPLOY_FILES.filter((file) => /\.m?js$/.test(file)).flatMap((file) =>
+      [...readFileSync(join(ROOT, file), "utf8").matchAll(/(?:\bfrom|\bimport\(?)\s*["'](\.{1,2}\/[^"']+\.m?js)["']/g)]
+        .map(([, target]) => posix.join(posix.dirname(file), target))
+        .filter((target) => !manifest.has(target) && existsSync(join(ROOT, target)))
+        .map((target) => `${file} -> ${target}`));
+    assert.deepEqual(missing, []);
   });
 
   it("scripts/ wird überhaupt ausgeliefert (sonst wäre der Test wirkungslos)", () => {

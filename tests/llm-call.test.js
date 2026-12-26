@@ -177,7 +177,8 @@ test("callLlm forwards cancellation to the direct provider request", async () =>
       };
     }
   }
-  const signal = new AbortController().signal;
+  const parent = new AbortController();
+  const signal = parent.signal;
 
   assert.equal(await callLlm(
     [{ role: "user", content: "hello" }],
@@ -185,7 +186,9 @@ test("callLlm forwards cancellation to the direct provider request", async () =>
     { OpenAI: SignalAwareOpenAI },
   ), "live");
   assert.equal(requests.length, 1);
-  assert.equal(requests[0].options.signal, signal);
+  assert.equal(requests[0].options.signal.aborted, false);
+  parent.abort();
+  assert.equal(requests[0].options.signal.aborted, true);
   assert.equal(requests[0].options.timeout, 900_000);
 });
 

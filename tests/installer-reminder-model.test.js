@@ -13,7 +13,7 @@ const supported = process.platform !== "win32" && jq && bashMajor >= 4;
 // The installer needs Bash 4 (associative arrays, mapfile); macOS ships Bash 3.2.
 const installerTest = (name, fn) => test(name, { skip: supported ? false : "needs a POSIX host with jq and Bash 4 or newer" }, fn);
 
-function install(t, { args = [], input, reminders, env = {}, configEnv, gateway, dotenv, remote = false } = {}) {
+function install(t, { args = [], input, reminders, env = {}, configEnv, gateway, dotenv, remote = false, link = false } = {}) {
   const dir = makeTempDir("reminder-installer-");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const source = path.join(dir, "source");
@@ -26,10 +26,15 @@ function install(t, { args = [], input, reminders, env = {}, configEnv, gateway,
   }
   copyFileSync("scripts/install-memory-system.sh", path.join(scripts, "install-memory-system.sh"));
   copyFileSync("scripts/lib/installer-config.mjs", path.join(scripts, "lib/installer-config.mjs"));
+  copyFileSync("scripts/lib/agent-tables.mjs", path.join(scripts, "lib/agent-tables.mjs"));
+  copyFileSync("scripts/lib/is-main.mjs", path.join(scripts, "lib/is-main.mjs"));
   copyFileSync("package.json", path.join(source, "package.json"));
   symlinkSync(path.join(repo, "lib"), path.join(source, "lib"), "dir");
   symlinkSync(path.join(repo, "lib"), path.join(source, "extensions", pluginId, "lib"), "dir");
   const configPath = path.join(target, "openclaw.json");
+  // A gateway may name its configuration through a symlink.
+  const seen = link ? path.join(dir, "link") : target;
+  if (link) symlinkSync(target, seen, "dir");
   writeFileSync(path.join(bin, "jq"), `#!/bin/bash
 case "$*" in *r14-fixture-*) printf "key-on-jq-argv %s\\n" "$1" >> "$INSTALLER_TEST_TRACE" ;; esac
 exec "$INSTALLER_TEST_JQ" "$@"
@@ -99,7 +104,7 @@ exec "$INSTALLER_TEST_NODE" "$@"
   const stdio = outputFiles.map((file, index) => openSync(file, index === 0 ? "r" : "w"));
   const result = spawnSync("bash", [path.join(scripts, "install-memory-system.sh"), ...args, remote ? `fixture:${target}` : target], {
     env: { ...process.env, INSTALLER_TEST_JQ: jq, PATH: `${bin}${path.delimiter}${process.env.PATH}`, TYPESAFE_API_KEY: "",
-      OPENCLAW_STATE_DIR: target, OPENCLAW_CONFIG_PATH: configPath, OPENCLAW_GATEWAY_URL: "",
+      OPENCLAW_STATE_DIR: target, OPENCLAW_CONFIG_PATH: path.join(seen, "openclaw.json"), OPENCLAW_GATEWAY_URL: "",
       PLUR1BUS_ACCEPT_LFM_LICENSE: "", INSTALLER_TEST_NODE: process.execPath, INSTALLER_TEST_TRACE: traceFile, INSTALLER_TEST_VAULT: path.join(dir, "vault"), ...env },
     stdio, timeout: 30_000,
   });
@@ -174,6 +179,12 @@ for (const consent of [["--accept-lfm-licence"], { PLUR1BUS_ACCEPT_LFM_LICENSE: 
     assert.deepEqual(JSON.parse(result.log).reminderModel, { choice: "d1-2b", status: "configured" });
   });
 }
+
+installerTest("a gateway that names the target through a symlink is still the right one", t => {
+  const result = install(t, { args: ["--non-interactive", "--reminder-model", "d1-2b", "--accept-lfm-licence"], link: true });
+  assert.equal(result.status, 0, result.output);
+  assert.deepEqual(JSON.parse(result.log).reminderModel, { choice: "d1-2b", status: "configured" });
+});
 
 installerTest("explicit non-interactive d1-2B without consent leaves reminder settings alone", t => {
   const result = install(t, { args: ["--non-interactive", "--reminder-model", "d1-2b"] });

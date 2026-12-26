@@ -47,6 +47,7 @@ export async function buildEnv({ answer = () => ({ ok: true }), canary = null, d
       const verdict = answer(input);
       return verdict.ok ? { ok: true, vector: vec(100 + calls.length) } : verdict;
     },
+    async probeMedia({ modality }) { return answer({ modality, bytes: Buffer.from("probe sample") }); },
     async embedText() { return { ok: true, vector: vec(999) }; },
     async shutdown() {},
   };
@@ -63,7 +64,7 @@ export async function buildEnv({ answer = () => ({ ok: true }), canary = null, d
     spaces.push(space);
     const life = createMediaLifecycle({ getSpace: async () => space, baseDbPath: base, lockWaitMs: 0, withWorkerPaused });
     const watched = {
-      enter: async (input) => { events.push("gate-enter"); return gate.enter(input); },
+      enter: async (input) => { events.push("gate-enter"); return gate.enter(env.gateWaitMs ? { ...input, timeoutMs: env.gateWaitMs } : input); },
       exit: async (input) => { events.push("gate-exit"); return gate.exit(input); },
     };
     const runtime = createMediaReembedRuntime({

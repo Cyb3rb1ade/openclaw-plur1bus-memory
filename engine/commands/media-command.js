@@ -11,6 +11,20 @@
 
 import { t } from "../../lib/i18n.js";
 
+/** Counters of the reconcile run that say why a medium was not queued. */
+const SKIP_REASONS = {
+  owner: /^skippedNoProvedUser$/,
+  chat: /^skippedChatKind$/,
+  kind: /^skipped(?:Kind|Modality)$/,
+  file: /^skipped(?:Path.+|NoPath|RefNoAccount)$/,
+  size: /^skippedToo/,
+  window: /^(?:outsideWindow|skippedBeforeSince)$/,
+  deleted: /^skippedDeleted$/,
+  full: /^skippedQueueFull$/,
+  other: /^skipped(?:NoTimestamp|NoSessionKey|Foreign.+)$/,
+  failed: /^enqueueFailed$/,
+};
+
 /**
  * Run a media subcommand.
  * @param {object} input
@@ -19,10 +33,11 @@ import { t } from "../../lib/i18n.js";
  * @param {{lang?: string, tone?: string}} input.locale Locale of the caller.
  * @param {object|null} input.worker Media worker (`engine/jobs/media-embed.js`), or null while none runs.
  * @param {string} input.agentId Calling agent.
+ * @param {string} [input.workspaceDir] Workspace of the calling agent.
  * @param {(value: unknown) => {text: string}} input.formatJsonCommandResult Formatter of the runner.
  * @returns {Promise<{text: string}>}
  */
-export async function runMediaCommand({ sub, tokens, locale, worker, agentId, formatJsonCommandResult }) {
+export async function runMediaCommand({ sub, tokens, locale, worker, agentId, workspaceDir = "", formatJsonCommandResult }) {
   if (!["status", "run", "reconcile"].includes(sub)) return { text: t("media.command.usage", locale) };
   if (!worker) return { text: t("media.command.no_worker", locale) };
   if (sub === "status") return formatJsonCommandResult({ media: worker.status() });
@@ -34,6 +49,18 @@ export async function runMediaCommand({ sub, tokens, locale, worker, agentId, fo
   const sinceMs = Number(tokens[2]);
   const untilMs = tokens[3] === undefined ? undefined : Number(tokens[3]);
   if (!Number.isFinite(sinceMs) || sinceMs <= 0 || (untilMs !== undefined && !Number.isFinite(untilMs))) return { text: t("media.command.window_required", locale) };
-  const result = await worker.reconcile({ agentId, sinceMs, untilMs });
-  return { text: t("media.command.reconcile_done", { ...locale, vars: { status: result.status, examined: result.examined ?? 0, withMedia: result.withMedia ?? 0 } }) };
+  const result = await worker.reconcile({ agentId, sinceMs, untilMs, ...(workspaceDir ? { workspaceDir } : {}) });
+  const lines = [t("media.command.reconcile_done", { ...locale, vars: { status: result.status, examined: result.examined ?? 0, withMedia: result.withMedia ?? 0 } })];
+  if (result.counters) {
+    const { queued = 0, duplicate = 0, ...rest } = result.counters;
+    const reasons = Object.entries(SKIP_REASONS)
+      .map(([reason, names]) => [reason, Object.entries(rest).reduce((sum, [name, count]) => sum + (names.test(name) ? count : 0), 0)])
+      .filter(([, count]) => count > 0);
+    lines.push(t("media.command.reconcile_taken", { ...locale, vars: { queued, duplicate, skipped: reasons.reduce((sum, [, count]) => sum + count, 0) } }),
+      ...reasons.map(([reason, count]) => `- ${t(`media.command.skip.${reason}`, { ...locale, vars: { count } })}`));
+  }
+  for (const [key, count] of [["media.command.reconcile_cold", result.counters?.skippedCold], ["media.command.reconcile_unreadable", result.counters?.skippedUnreadable]]) {
+    if (count > 0) lines.push(t(key, { ...locale, vars: { count } }));
+  }
+  return { text: lines.join("\n") };
 }

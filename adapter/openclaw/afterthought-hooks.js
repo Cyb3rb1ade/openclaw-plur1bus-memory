@@ -1,3 +1,4 @@
+import { retryReflectionLock } from "../../lib/afterthought-reflection.js";
 import { isBackgroundTurn } from "../../lib/runtime-scheduler.js";
 import { isInternalOutcome } from "../../lib/persona-voice.js";
 import { safeAgentId } from "../../lib/sql-safety.js";
@@ -40,7 +41,7 @@ export function registerAfterthoughtActivityHooks({ api, observe, enabled = true
       if (!validateInput(sessionKey, { name: "sessionKey", maxLength: 1024, required: true }).ok) return;
       const sessionId = ctx.sessionId ?? event.sessionId ?? (typeof resolveSession === "function" ? (await resolveSession({ agentId: ctx.agentId, sessionKey }))?.sessionId : null);
       if (!sessionId) return;
-      await observe(ctx.workspaceDir, { sessionKey, sessionId, phase: effectivePhase, runId: ctx.runId ?? event.runId });
+      await retryReflectionLock(() => observe(ctx.workspaceDir, { sessionKey, sessionId, phase: effectivePhase, runId: ctx.runId ?? event.runId }));
     } catch (error) {
       safeWarn(api.logger, "afterthought.activity", error);
     }

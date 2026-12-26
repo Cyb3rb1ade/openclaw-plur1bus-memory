@@ -19,6 +19,7 @@
  */
 
 import { ensureEpistemicCutoff } from "../../lib/epistemic-cutoff.js";
+import { describeError } from "../../lib/log-redact.js";
 
 /**
  * Register the turn guard that blocks unsafe direct feature-cron dispatch
@@ -88,7 +89,7 @@ export function registerDeferredFeatureCronBootstrap(ctx) {
             baseDbPath,
             force: !cronDirectDispatchReady,
           }).catch((err) => {
-            host.logger.debug(`plur1bus-feature-crons: deferred bootstrap failed: ${err?.message || err}`);
+            host.logger.debug(`plur1bus-feature-crons: deferred bootstrap failed: ${describeError(err)}`);
           });
         }, cronDirectDispatchReady ? 90_000 : 0);
         timer?.unref?.();

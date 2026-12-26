@@ -46,52 +46,50 @@ function fallbackScenario({ recallTimeoutMs, neo = false }) {
 }
 
 describe("7.21.1 keyword/recent fallback (real before_prompt_build path)", () => {
-  it("a hanging embedder still yields a marked memory block well inside the budget", async () => {
+  for (const neo of [false, true]) it("S-41 hanging embedder yields keyword recall inside the scheduler budget, neo=" + neo, async t => {
     const recallTimeoutMs = 4_000;
+    const waits = neo ? [1_000, 500] : [2_500];
     const events = [];
     const embedder = { calls: 0, abortedAt: null };
-    let recallMs = null;
-    const prefix = await runScenario(fallbackScenario({ recallTimeoutMs }), {
-      hostEvents: { emit: (name, payload) => events.push({ name, payload }) },
-      embedderProbe: embedder,
-      onTiming: (t) => { recallMs = t.recallMs; },
-      // Real clock: the deadlines are wall-clock instants. With the frozen
-      // clock a cold first recall in a fresh process (imports, LanceDB) would
-      // not count against them, but against the scheduler's real timer.
-      freezeClock: false,
-    });
+    let startedAt;
+    let schedulerArmed = false;
+    const original = globalThis.setTimeout;
+    // Drive only the embedding deadlines. The real DB and hook still build
+    // the entire prompt, but cold I/O cannot consume simulated budget.
+    const prepare = () => {
+      startedAt = Date.now();
+      t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: startedAt });
+      const schedule = globalThis.setTimeout;
+      globalThis.setTimeout = (callback, ms, ...args) => {
+        const handle = schedule(callback, ms, ...args);
+        if (ms === recallTimeoutMs) schedulerArmed = true;
+        if (schedulerArmed && waits.length && ms === waits[0]) {
+          waits.shift();
+          queueMicrotask(() => t.mock.timers.tick(ms));
+        }
+        return handle;
+      };
+    };
+    let prefix;
+    try {
+      prefix = await runScenario(fallbackScenario({ recallTimeoutMs, neo }), {
+        hostEvents: { emit: (name, payload) => events.push({ name, payload }) },
+        embedderProbe: embedder, prepare, freezeClock: false,
+      });
+      assert.equal(schedulerArmed, true);
+      assert.deepEqual(waits, []);
+      assert.equal(Date.now() - startedAt, neo ? 1_500 : 2_500);
+    } finally {
+      t.mock.timers.reset();
+      globalThis.setTimeout = original;
+    }
     assert.ok(embedder.calls >= 1, "the embedder was reached");
-    // "In time" means: the scheduler's budget did not run out (no timeout
-    // reason, a memory block came back). Wall-clock bounds only as a sanity
-    // check; a loaded runner must not turn this into a flaky race.
-    assert.ok(recallMs < recallTimeoutMs + 1_000, `recall took ${recallMs} ms, budget ${recallTimeoutMs} ms`);
     assert.equal(events.some((e) => e.name === "recall.degraded" && e.payload?.degraded?.reason === "timeout"), false, "no scheduler timeout");
     assert.match(prefix, /<relevant-memories [^>]*retrieval="keyword-recent-fallback"/);
     assert.match(prefix, /FALLBACK RECALL:/);
     assert.match(prefix, /Lisbon/);
     const degraded = events.find((e) => e.name === "recall.degraded");
     assert.equal(degraded?.payload?.degraded?.reason, "embedding-unavailable", "honestly reported as degraded, not as a timeout");
-  });
-
-  it("with Neo on, a hanging embedder cannot use up the budget in the prelude (hard prelude budget)", async () => {
-    const recallTimeoutMs = 4_000;
-    const events = [];
-    let recallMs = null;
-    const prefix = await runScenario(fallbackScenario({ recallTimeoutMs, neo: true }), {
-      hostEvents: { emit: (name, payload) => events.push({ name, payload }) },
-      embedderProbe: { calls: 0, abortedAt: null },
-      onTiming: (t) => { recallMs = t.recallMs; },
-      // Real clock: the deadlines are wall-clock instants. With the frozen
-      // clock a cold first recall in a fresh process (imports, LanceDB) would
-      // not count against them, but against the scheduler's real timer.
-      freezeClock: false,
-    });
-    // Prelude budget 1 s (a quarter of 4 s), then 0.5 s grace for the known
-    // slow embedding, then the keyword search: about 2 s on an idle runner.
-    assert.ok(recallMs < recallTimeoutMs + 1_000, `recall took ${recallMs} ms, budget ${recallTimeoutMs} ms`);
-    assert.match(prefix, /retrieval="keyword-recent-fallback"/);
-    assert.match(prefix, /Lisbon/);
-    assert.equal(events.some((e) => e.name === "recall.degraded" && e.payload?.degraded?.reason === "timeout"), false, "no scheduler timeout");
   });
 
   it("recall.keywordFallback.enabled=false keeps the old behaviour: the scheduler times out", async () => {

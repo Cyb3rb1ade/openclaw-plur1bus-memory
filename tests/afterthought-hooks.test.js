@@ -57,3 +57,14 @@ test("oversized session identity is refused before the activity writer", async (
   await f.hooks.get("before_prompt_build")({ prompt: "Frage" }, { ...ctx, sessionKey: "x".repeat(1025) });
   assert.equal(f.observed.length, 0);
 });
+
+test("N44-1-7 retry busy activity once and surface other errors immediately", async () => {
+  for (const busy of [false, true]) {
+    let calls = 0;
+    const { hooks } = fixture({ observe() {
+      if (++calls === 1) throw new Error(busy ? "registry lock busy: test" : "unavailable");
+    } });
+    await hooks.get("before_prompt_build")({ prompt: "Ready?" }, ctx);
+    assert.equal(calls, busy ? 2 : 1);
+  }
+});

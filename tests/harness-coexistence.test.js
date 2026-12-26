@@ -224,12 +224,13 @@ describe("assertStoreOutsideHarnessHome", () => {
 });
 
 describe("warnIfStoreInsideHarnessHome", () => {
-  it("warns and does not throw when the store is inside the harness home", () => {
+  it("warns without leaking raw host paths and does not throw when the store is inside the harness home", () => {
     const { root, homedir } = box();
     const home = installHarness(join(root, "harness"));
+    const storePath = join(home, "lancedb");
     const warnings = [];
     const result = warnIfStoreInsideHarnessHome({
-      storePath: join(home, "lancedb"),
+      storePath,
       env: { PLUR1BUS_HOME: home },
       platform: "linux",
       homedir,
@@ -237,8 +238,24 @@ describe("warnIfStoreInsideHarnessHome", () => {
     });
     assert.equal(result.violation, true);
     assert.equal(warnings.length, 1);
-    assert.match(warnings[0], /store path /);
-    assert.match(warnings[0], /harness home /);
+    assert.match(warnings[0], /store path [0-9a-f]{12}/);
+    assert.match(warnings[0], /harness home [0-9a-f]{12}/);
+    assert.equal(warnings[0].includes(home), false);
+    assert.equal(warnings[0].includes(storePath), false);
+  });
+
+  it("redacts error messages in debug logs when inspection throws (N24-1-1)", () => {
+    const debugs = [];
+    const secret = "/home/private-owner/secret-harness-dir/manifest.json";
+    const result = warnIfStoreInsideHarnessHome({
+      storePath: "/tmp/store",
+      env: { get PLUR1BUS_HOME() { throw new Error(`EACCES: permission denied, stat '${secret}'`); } },
+      logger: { debug: (message) => debugs.push(String(message)) },
+    });
+    assert.equal(result.violation, false);
+    assert.equal(debugs.length, 1);
+    assert.match(debugs[0], /harness coexistence check skipped: Error textLen=/);
+    assert.equal(debugs[0].includes(secret), false);
   });
 });
 

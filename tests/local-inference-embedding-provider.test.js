@@ -12,7 +12,7 @@ import { createInstanceRuntime } from "../lib/local-inference/runtime.js";
 import { embeddingFingerprintFromNormalizedConfig, redactedEmbeddingSecretRef } from "../lib/reembedding/runtime-config.js";
 import { embeddingFingerprintId } from "../lib/reembedding/fingerprint.js";
 import { embeddingIdentity, identityId } from "../lib/providers/embedding-identity.js";
-import { endpointFor, PROFILE, SHA, startFake, unitVector } from "./helpers/local-inference-fake.js";
+import { endpointFor, frozenProbeTime, PROFILE, SHA, startFake, unitVector } from "./helpers/local-inference-fake.js";
 
 const profile = normalizeProfile(PROFILE);
 const PROBE = { timeoutMs: 400, unhealthyAfter: 2, backoffMs: 100, maxBackoffMs: 400, returnAfter: 2, intervalMs: 1000, deepTtlMs: 600000 };
@@ -29,12 +29,17 @@ const embeddingsRoute = (handler = null) => ({
 async function setup(t, { routes = {}, extraEndpoints = [], extraProfiles = [], uses = "gpu" } = {}) {
   const fake = await startFake({ ...embeddingsRoute(), ...routes });
   t.after(() => fake.close());
+  const { clock, timers, deadlines, pending } = frozenProbeTime();
   const runtime = createInstanceRuntime({
+    clock, timers,
     config: { probe: PROBE, uses: { embeddingTarget: uses }, embeddingProfiles: [PROFILE, ...extraProfiles], endpoints: [endpointFor(fake, { embedding: embeds }), ...extraEndpoints] },
   });
   setCurrent(runtime);
-  await runtime.probe();
   t.after(() => runtime.stop());
+  const reports = await runtime.probe();
+  assert.ok(reports.some(report => report.id === "gpu1" && report.ok), JSON.stringify(reports));
+  assert.equal(deadlines[0], PROBE.timeoutMs);
+  assert.equal(pending.size, 0);
   return { fake, runtime };
 }
 

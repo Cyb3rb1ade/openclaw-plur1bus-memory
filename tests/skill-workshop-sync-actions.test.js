@@ -200,7 +200,10 @@ describe("T-Y14b: host errors while reading a foreign draft", () => {
         assert.equal(result.ok, false);
         assert.equal(result.reason, "workshop_draft_unavailable", message);
       }
-      assert.ok(w.logs.some((line) => line.includes("foreign-draft-err") && line.includes(message)), `logged: ${message}`);
+      assert.ok(
+        w.logs.some((line) => line.includes("foreign-draft-err") && /Error textLen=\d+ sha=[0-9a-f]{12}/.test(line) && !line.includes(message)),
+        `logged redacted error for: ${message}`,
+      );
       assert.equal(w.host.count("applyDraft") + w.host.count("discardDraft"), 0);
     }
   });

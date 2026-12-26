@@ -198,8 +198,12 @@ describe("Schema-Erweiterung", () => {
   });
 
   it("laeuft beim Oeffnen jeder Agenten-Tabelle", () => {
-    const kette = adapter.slice(adapter.indexOf("await ensureClassificationColumns(agent, table)"), adapter.indexOf("tableCache.set(safeAgent, table)"));
-    assert.match(kette, /await ensureChunkColumns\(agent, table\)/);
+    const start = adapter.indexOf("const ensureSteps = [");
+    const end = adapter.indexOf("tableCache.set(safeAgent, { db, table })");
+    assert.ok(start !== -1 && end > start, "resolveRawTable ensureSteps-Block gefunden");
+    const kette = adapter.slice(start, end);
+    assert.match(kette, /\bensureChunkColumns\b/);
+    assert.match(kette, /await ensureStep\(agent, table\)/);
   });
 });
 
@@ -211,8 +215,12 @@ describe("Schreibpfade vertragen die neue Spalte", () => {
   it("setzt den Standardwert zentral in store()/storeBatch(), nicht je Zeilenbauer", () => {
     const prepBlock = quelle.slice(quelle.indexOf("_prepareEntryForStore("), quelle.indexOf("const guard = assertCardWriteAllowed({"));
     assert.match(prepBlock, /entry\.chunkGroupId == null\) entry\.chunkGroupId = ""/);
-    const storeBlock = quelle.slice(quelle.indexOf("async store(entry) {"), quelle.indexOf("async storeBatch(entries) {"));
-    assert.match(storeBlock, /this\._prepareEntryForStore\(/);
+    for (const method of ["store", "storeBatch"]) {
+      const start = quelle.indexOf(`async ${method}(`);
+      assert.notEqual(start, -1, method);
+      const body = quelle.slice(start, quelle.indexOf("\n  }", start));
+      assert.match(body, /this\._prepareEntryForStore\(/, method);
+    }
   });
 
   it("traegt die Gruppe ueber eine neue Version hinweg weiter", () => {

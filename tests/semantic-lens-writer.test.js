@@ -100,15 +100,12 @@ test("the reader loads what the writer saves, and the Lens appends a community m
 
 test("the nightly discovery run writes the Lens index next to the link index", async () => {
   const vault = makeTempDir("plur1bus-lens-nightly-");
-  const rows = RECORDS.map((r, i) => ({ ...r, type: "memory", text: `memory ${r.id}`, summary: "", vector: [i, 1, 0] }));
-  const neighbours = Object.fromEntries(Object.entries(LINKS.entries).map(([id, e]) => [id, e.similar]));
+  // Up to 0.53 apart is a link: two triangles, joined by a3-b1 only.
+  const at = { a1: 0, a2: 0.1, a3: 0.4, b1: 0.9, b2: 1.2, b3: 1.3 };
+  const rows = RECORDS.map((r) => ({ ...r, type: "memory", text: `memory ${r.id}`, summary: "", vector: [at[r.id], 1, 0] }));
   const db = {
     async *scanActiveBatches({ withVectors }) {
       yield rows.map((r) => (withVectors ? r : { ...r, vector: null }));
-    },
-    async search(vector) {
-      const self = rows.find((r) => r.vector[0] === vector[0]);
-      return neighbours[self.id].map((id) => ({ entry: { id }, score: 0.9 }));
     },
   };
   const result = await runSemanticDiscoveryBatches({

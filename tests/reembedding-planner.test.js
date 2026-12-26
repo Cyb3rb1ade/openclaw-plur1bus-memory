@@ -31,6 +31,11 @@ function inventory(generations = undefined) {
 }
 
 describe("read-only reembedding planner", () => {
+  it("validates the effective generation and migration ids before probing", async () => {
+    await assert.rejects(createReembeddingPlan({ id: "m".repeat(54) }), /invalid reembedding target generation/);
+    await assert.rejects(createReembeddingPlan({ id: "m".repeat(65), targetGeneration: "g" }), /invalid reembedding migration id/);
+  });
+
   it("inventories one source, probes a remote target, and emits only redacted state", async () => {
     const calls = [];
     const secret = "resolved-secret-must-not-appear";

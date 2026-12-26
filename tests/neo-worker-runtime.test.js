@@ -1,10 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { createNeoStore } from "../lib/neo-arch.js";
+import { createNeoStore, releaseNeoLocksOfThread } from "../lib/neo-arch.js";
 import { createNeoWorkerRuntime } from "../lib/neo-worker-runtime.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
@@ -248,6 +248,114 @@ describe("neo worker runtime", () => {
     } finally {
       await runtime.close();
     }
+  });
+
+  it("frees the write lock of a worker that was ended inside a write, and the next run completes the write", async () => {
+    const rootDir = makeRoot("plur1bus-neo-worker-lock-");
+    const warnings = [];
+    const runtime = createNeoWorkerRuntime({ logger: { warn: (message) => warnings.push(message) } });
+    const store = createNeoStore(rootDir, "workspace-lock");
+    const lock = join(store.paths.workspaceDir, ".neo-write.lock");
+    const count = 1_000;
+    // Long enough inside the lock to be ended there.
+    const event = {
+      workspaceKey: "workspace-lock",
+      sessionKey: "agent:bernhardine:lock",
+      messages: Array.from({ length: count }, (_, i) => ({ role: "user", content: `Bitte merken: Der Schaltplan ${i} liegt im Regal ${i}.` })),
+    };
+    try {
+      const controller = new AbortController();
+      const pending = runtime.runNeoAgentEnd(event, { agentId: "bernhardine" }, { rootDir, signal: controller.signal });
+      const rejected = assert.rejects(pending, /aborted|terminated/);
+      while (!existsSync(join(lock, "owner.json"))) await new Promise((resolve) => setImmediate(resolve));
+      controller.abort();
+      await rejected;
+
+      const again = await runtime.runNeoAgentEnd(event, { agentId: "bernhardine" }, { rootDir });
+      assert.ok(warnings.some((message) => /released 1 write lock/.test(message)), warnings.join("\n"));
+      assert.equal(again.capture.transcript.turns, count);
+      assert.equal(latestById(readJsonl(store.paths.turns)).length, count);
+      assert.equal(latestById(readJsonl(store.paths.candidates)).length, again.capture.transcript.candidates);
+      assert.equal(existsSync(lock), false);
+      store.recordHook("agent_end", {});
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it("queues the records of a first capture that was ended before its queue entries", async () => {
+    const rootDir = makeRoot("plur1bus-neo-worker-queue-");
+    const runtime = createNeoWorkerRuntime();
+    const { paths } = createNeoStore(rootDir, "workspace-queue");
+    const capture = (sessionKey, content) => runtime.runNeoAgentEnd(
+      { workspaceKey: "workspace-queue", sessionKey, messages: [{ role: "user", content }] }, { agentId: "bernhardine" }, { rootDir });
+    const targets = () => readJsonl(paths.embeddings).map((entry) => entry.targetId).sort();
+    try {
+      await capture("agent:bernhardine:one", "Nein, das ist falsch. Du sollst immer zuerst fragen.");
+      const expected = targets();
+      assert.equal(expected.length, 3, "turn, candidate and behavior card");
+      // The state a worker leaves when it is ended right after the journals.
+      rmSync(paths.embeddings);
+      rmSync(paths.index);
+
+      await capture("agent:bernhardine:two", "Der Schaltplan liegt im Regal neben der Werkbank.");
+      assert.deepEqual(expected.filter((id) => !targets().includes(id)), []);
+      const count = targets().length;
+      assert.equal(new Set(targets()).size, count);
+
+      // Read back from a complete journal, nothing is queued twice.
+      const index = JSON.parse(readFileSync(paths.index, "utf8"));
+      writeFileSync(paths.index, JSON.stringify({ ...index, ids: { ...index.ids, scopedCandidateContent: [] } }));
+      await capture("agent:bernhardine:two", "Der Schaltplan liegt im Regal neben der Werkbank.");
+      assert.equal(targets().length, count);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it("frees only locks of the ended thread in this process", () => {
+    const rootDir = makeRoot("plur1bus-neo-thread-lock-");
+    const own = { nonce: "n", pid: process.pid, thread: 7, host: hostname() };
+    const locks = {
+      ended: own,
+      otherThread: { ...own, thread: 8 },
+      mainThread: { ...own, thread: 0 },
+      otherProcess: { ...own, pid: process.ppid },
+      otherHost: { ...own, host: "elsewhere" },
+      earlierProcess: { ...own, procStart: { mono: 1 } },
+      before7294: { ...own, thread: undefined },
+    };
+    const pathOf = (name) => join(rootDir, "workspaces", name, ".neo-write.lock");
+    for (const [name, owner] of Object.entries(locks)) {
+      mkdirSync(pathOf(name), { recursive: true });
+      writeFileSync(join(pathOf(name), "owner.json"), JSON.stringify(owner));
+    }
+    mkdirSync(pathOf("noOwner"), { recursive: true });
+
+    assert.equal(releaseNeoLocksOfThread(rootDir, 7), 1);
+    assert.deepEqual([...Object.keys(locks), "noOwner"].filter((name) => !existsSync(pathOf(name))), ["ended"]);
+    assert.equal(releaseNeoLocksOfThread(join(rootDir, "missing"), 7), 0);
+  });
+
+  it("removes every kind of temp file an ended write leaves, once it is old", () => {
+    const rootDir = makeRoot("plur1bus-neo-temp-files-");
+    const { workspaceDir } = createNeoStore(rootDir, "workspace-temp").paths;
+    mkdirSync(workspaceDir, { recursive: true });
+    const uuid = "0b7b0f0e-5a0c-4a57-9d3b-0d3c1c1f2a3b";
+    const stale = [
+      "turn-journal.jsonl.4242.1700000000000.tmp",
+      `record-index.json.4242.1700000000000.${uuid}.tmp`,
+      `vector-space.json.4242.${uuid}.tmp`,
+      ".run-state.json.4242.0123456789ab.tmp",
+    ];
+    const fresh = `hook-state.json.4242.1700000000000.${uuid}.tmp`;
+    const foreign = "notes.4242.tmp";
+    const old = new Date(Date.now() - 60 * 60_000);
+    for (const name of [...stale, fresh, foreign]) writeFileSync(join(workspaceDir, name), "{");
+    for (const name of [...stale, foreign]) utimesSync(join(workspaceDir, name), old, old);
+
+    createNeoStore(rootDir, "workspace-temp");
+    assert.deepEqual([...stale, fresh, foreign].filter((name) => existsSync(join(workspaceDir, name))), [fresh, foreign]);
   });
 });
 

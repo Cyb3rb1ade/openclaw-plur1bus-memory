@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "plur1bus-engine-config",
-  "x-contract": "1.18.0",
+  "x-contract": "1.19.0",
   "$defs": {
     "secretInput": {
       "type": [
@@ -433,10 +433,9 @@
     },
     "language": {
       "type": "string",
-      "default": "de",
       "readAt": "construction",
       "x-tier": "advanced",
-      "description": "Language code for engine-generated text such as command replies and the persona-voice seed."
+      "description": "Language code for command replies, cards, jobs and the persona-voice seed, e.g. de or en. Without a value chat commands reply in English; the Obsidian and review commands, cards, jobs and the seed are German."
     },
     "timezone": {
       "type": [
@@ -573,6 +572,11 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "autoExtract": {
+          "type": "boolean",
+          "default": true,
+          "description": "Capture reminders from user messages. False switches the automatic capture off."
+        },
         "delivery": {
           "type": "string",
           "enum": ["telegram", "prompt"],
@@ -1499,7 +1503,7 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 100000,
-              "description": "Maximum open capture jobs per agent. Default: 200."
+              "description": "Maximum open capture jobs per agent and media kind. Default: 200."
             },
             "maxAttempts": {
               "type": [
@@ -2055,7 +2059,8 @@
         },
         "embeddingCachePersistDebug": {
           "type": "boolean",
-          "default": false
+          "default": false,
+          "description": "Also stores the plain text of every entry (messages, recall queries) in the cache database. For troubleshooting only; needs embeddingCachePersist. Default: false."
         },
         "embeddingCacheCoalesce": {
           "type": "boolean",
@@ -2376,6 +2381,15 @@
           "type": "number",
           "default": 0.7
         },
+        "policy": {
+          "type": "string",
+          "enum": [
+            "exact",
+            "semantic"
+          ],
+          "default": "exact",
+          "description": "What may disappear without a person. exact drops only the same text (line endings aside) and keeps similar memories separate. semantic restores the behavior up to 7.29.3: near duplicates are dropped, and with autoApply the model may replace two memories by a synthesis. Changes apply to later writes only."
+        },
         "model": {
           "type": "string",
           "description": "Optional feature-local chat model. When absent, uses the effective OpenClaw agent model."
@@ -2406,7 +2420,8 @@
         },
         "autoApply": {
           "type": "boolean",
-          "default": false
+          "default": false,
+          "description": "Let the model replace a stored memory by a synthesis while saving. Takes effect only with policy semantic."
         },
         "autoApplyRisk": {
           "type": "string",
@@ -3302,7 +3317,7 @@
         "adaptiveWidth": {
           "type": "object",
           "additionalProperties": false,
-          "description": "Automatic recall only: selectively widens topN, memoriesMaxChars (up to globalInjectMaxChars), and dedup maxPerGroup when post-rerank scores show a flat tail distribution or multiple high-scoring chunks from one source. Defaults: mode off, maxExpandedMemories 50, maxExpandedChars 32000, minCandidateScore 0.35, minTailRatio 0.55, minQualifyingTailCount 6, expandedMaxPerGroup 4.",
+          "description": "Automatic recall only: selectively widens topN, memoriesMaxChars and globalInjectMaxChars (both raised to at least maxExpandedChars), and dedup maxPerGroup when post-rerank scores show a flat tail distribution or multiple high-scoring chunks from one source. Defaults: mode off, maxExpandedMemories 50, maxExpandedChars 32000, minCandidateScore 0.35, minTailRatio 0.55, minQualifyingTailCount 6, expandedMaxPerGroup 4.",
           "properties": {
             "mode": {
               "type": "string",
@@ -3503,7 +3518,7 @@
             },
             "owners": {
               "type": "object",
-              "description": "Per agent id the owner's sender ids (e.g. \"telegram:55736530\"). In a direct chat with the owner (proved sender), legacy rows with origin dm and no sessionKey count as the same chat. Without an entry: the host channel account allowlist when it names exactly one person.",
+              "description": "Per agent id the owner's sender ids (e.g. \"telegram:55500111\"). In a direct chat with the owner (proved sender), legacy rows with origin dm and no sessionKey count as the same chat. Without an entry: the host channel account allowlist when it names exactly one person.",
               "additionalProperties": {
                 "type": "array",
                 "items": {
@@ -4002,7 +4017,7 @@
                 "string",
                 "null"
               ],
-              "default": "Europe/Berlin"
+              "description": "Inherits morningReview.timezone when omitted."
             },
             "delivery": {
               "type": "string",
@@ -4010,7 +4025,7 @@
                 "announce",
                 "silent"
               ],
-              "default": "announce"
+              "description": "Inherits morningReview.delivery when omitted."
             },
             "session": {
               "type": "string",
@@ -4018,7 +4033,7 @@
                 "isolated",
                 "current"
               ],
-              "default": "isolated"
+              "description": "Inherits morningReview.session when omitted."
             },
             "applyMode": {
               "type": "string",
@@ -4103,6 +4118,18 @@
           "type": "number",
           "default": 200
         },
+        "noteImportExclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Vault-relative globs excluded from review proposals before ranking."
+        },
+        "noteImportExcludeReplaceDefaults": {
+          "type": "boolean",
+          "default": false,
+          "description": "Replace the default import globs. Protected paths remain excluded."
+        },
         "bundleCooldownMs": {
           "type": "number",
           "default": 0
@@ -4155,6 +4182,12 @@
               },
               "dir": {
                 "type": "string"
+              },
+              "aliases": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               },
               "includeGlobs": {
                 "type": "array",
@@ -4310,7 +4343,8 @@
             },
             "writeDerivedEdges": {
               "type": "boolean",
-              "default": true
+              "default": true,
+              "description": "Has no effect. Accepted so that existing configurations stay valid."
             },
             "mutateMemory": {
               "type": "boolean",
@@ -4387,7 +4421,7 @@
                 },
                 "threshold": {
                   "type": "number",
-                  "default": 0.78
+                  "description": "Inherits graphLinks.semanticThreshold when omitted."
                 },
                 "maxLinksPerRecord": {
                   "type": "number",
@@ -4445,7 +4479,8 @@
             },
             "promptForLegacyMigration": {
               "type": "boolean",
-              "default": true
+              "default": true,
+              "description": "Has no effect. Accepted so that existing configurations stay valid."
             }
           }
         }
@@ -4543,6 +4578,11 @@
           "default": true,
           "description": "Send new merge proposals to the owner's private Telegram chat."
         },
+        "morningButtons": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show private buttons for low-risk and individual morning review decisions."
+        },
         "modelButtons": {
           "type": "boolean",
           "default": true,
@@ -4551,7 +4591,7 @@
       },
       "readAt": "construction",
       "x-tier": "advanced",
-      "description": "Private Telegram review cards. Turning off delivery does not disable human approval or the 24-hour expiry."
+      "description": "Private review cards. Only merge and model proposals expire after 24 hours."
     },
     "dailyConsolidation": {
       "type": "object",
@@ -4876,7 +4916,7 @@
       },
       "readAt": "construction",
       "x-tier": "advanced",
-      "description": "Morning review of yesterday's memories: schedule, time zone, delivery, session, review bundle and apply mode."
+      "description": "Morning review of Obsidian notes and vault maintenance: schedule, time zone, delivery, session, review bundle and apply mode."
     },
     "eveningReview": {
       "type": "object",
@@ -4922,7 +4962,7 @@
       },
       "readAt": "construction",
       "x-tier": "advanced",
-      "description": "Evening review of the day's memories: schedule, time zone, delivery, session and apply mode."
+      "description": "Evening deep check of vault records and open review proposals: schedule, time zone, delivery, session and apply mode."
     },
     "metaCognition": {
       "type": "object",
@@ -4938,7 +4978,8 @@
         },
         "llmReportMode": {
           "type": "string",
-          "default": "budgeted"
+          "default": "budgeted",
+          "description": "Has no effect. Accepted so that existing configurations stay valid."
         },
         "fallbackOnError": {
           "type": "boolean",

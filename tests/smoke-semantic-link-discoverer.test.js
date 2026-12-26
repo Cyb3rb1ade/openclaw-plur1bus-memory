@@ -11,7 +11,7 @@ import {
   computeContentHash,
   buildPriorityQueue,
   loadLinkIndex,
-  saveLinkIndex,
+  updateLinkIndex,
 } from "../lib/obsidian/link-index.js";
 import {
   applySemanticLinkIndex,
@@ -129,7 +129,7 @@ describe("link-index: buildPriorityQueue", () => {
   });
 });
 
-describe("link-index: loadLinkIndex / saveLinkIndex", () => {
+describe("link-index: loadLinkIndex / updateLinkIndex", () => {
   function makeVault() {
     return makeTempDir("plur1bus-li-");
   }
@@ -138,10 +138,10 @@ describe("link-index: loadLinkIndex / saveLinkIndex", () => {
     const vault = makeVault();
     const idx = loadLinkIndex(vault);
     assert.strictEqual(idx.version, "1");
-    assert.deepStrictEqual(idx.entries, {});
+    assert.deepStrictEqual(Object.keys(idx.entries), []);
   });
 
-  it("saveLinkIndex + loadLinkIndex roundtrip", () => {
+  it("updateLinkIndex + loadLinkIndex roundtrip", async () => {
     const vault = makeVault();
     const now = new Date().toISOString();
     const original = {
@@ -157,16 +157,16 @@ describe("link-index: loadLinkIndex / saveLinkIndex", () => {
         },
       },
     };
-    saveLinkIndex(vault, original, { mutationPolicy: semanticPolicy(vault) });
+    await updateLinkIndex(vault, () => original.entries, { mutationPolicy: semanticPolicy(vault) });
     const loaded = loadLinkIndex(vault);
     assert.strictEqual(loaded.version, "1");
     assert.deepStrictEqual(loaded.entries["rec-001"].similar, ["rec-002"]);
     assert.strictEqual(loaded.entries["rec-001"].contentHash, "sha256:abc123");
   });
 
-  it("saveLinkIndex writes atomically to .plur1bus/ subfolder", () => {
+  it("updateLinkIndex writes atomically to .plur1bus/ subfolder", async () => {
     const vault = makeVault();
-    saveLinkIndex(vault, { version: "1", entries: {} }, { mutationPolicy: semanticPolicy(vault) });
+    await updateLinkIndex(vault, () => ({}), { mutationPolicy: semanticPolicy(vault) });
     assert.ok(existsSync(join(vault, ".plur1bus", "link-index.json")));
   });
 });
@@ -429,6 +429,19 @@ describe("semantic-link dry-run from memory mirrors", () => {
     assert.strictEqual(result.skipped.withoutVector, 0);
   });
 
+  it("N52-4-3 recognize canonical workspace IDs in both vectors and mirrors", async () => {
+    const vault = makeMirrorVault();
+    const scope = "workspace:v1:main";
+    writeMirror(vault, "mem-a", { workspace_id: scope });
+    writeMirror(vault, "mem-b", { workspace_id: "main" });
+    writeMirror(vault, "mem-c", { workspace_id: "workspace-dir:v1:main" });
+    const result = await planSemanticLinkIndexDryRun({ vaultPath: vault, agentId: "main", workspaceKey: "main" }, {
+      sidecarRecords: ["mem-a", "mem-b", "mem-c"].map(id => ({ id, agent_id: "main", workspace_id: scope, vector: [1, 0] })),
+    });
+    assert.equal(result.indexableRecords, 2);
+    assert.deepEqual(result.entries["mem-a"].similar, ["mem-b"]);
+  });
+
   it("plans semantic links deterministically without writing link-index.json", async () => {
     const vault = makeMirrorVault();
     writeMirror(vault, "mem-a", {}, "Alpha topic body.");
@@ -614,6 +627,64 @@ describe("semantic-link dry-run from memory mirrors", () => {
     assert.strictEqual(before, afterMemA);
     assert.ok(result.manifestPath);
     assert.ok(existsSync(result.manifestPath));
+  });
+
+  it("N56-A-18 a failed search is counted, reported and keeps the earlier links", async () => {
+    const vault = makeMirrorVault();
+    const ids = ["mem-a", "mem-b", "mem-new"];
+    for (const id of ids) writeMirror(vault, id, {}, `Body of ${id}.`);
+    const cfg = { vaultPath: vault, reviewRoot: "plur1bus", agentId: "main", workspaceKey: "main" };
+    const earlier = { similar: ["mem-b"], links: [], contentHash: "sha256:earlier", sourcePath: "memories/mem-a.md" };
+    const indexPath = join(vault, ".plur1bus", "link-index.json");
+    const mutationPolicy = semanticPolicy(vault);
+    const warnings = [];
+    const options = {
+      confirm: true, mutationPolicy, logger: { warn: (line) => warnings.push(line) },
+      sidecarRecords: ids.map((id) => ({ id, vector: [1, 0], agent_id: "main", workspace_id: "main" })),
+      searchSimilar: async ({ id }) => {
+        if (id !== "mem-b") throw new Error("SECRET search text");
+        return [{ id: "mem-a", score: 0.99 }];
+      },
+    };
+    for (const run of [
+      async () => { const { errors, plan } = await applySemanticLinkIndex(cfg, options); return [errors, plan.errors]; },
+      async () => { const { errors, plan } = await runSemanticLinkIndexBatch(cfg, { ...options, batchSize: 1 }); return [errors, plan ? 2 : 0]; },
+    ]) {
+      warnings.length = 0;
+      await updateLinkIndex(vault, () => ({ "mem-a": earlier }), { mutationPolicy });
+      assert.deepStrictEqual(await run(), [2, 2]);
+      const { entries } = JSON.parse(readFileSync(indexPath, "utf8"));
+      assert.deepStrictEqual(Object.keys(entries), ["mem-a", "mem-b"], "no empty entry for a record that was never searched");
+      assert.deepStrictEqual(entries["mem-a"], earlier);
+      assert.deepStrictEqual(entries["mem-b"].similar, ["mem-a"]);
+      assert.deepStrictEqual(warnings.map((line) => /search failed for (\S+),/.exec(line)?.[1]), ["mem-a", "mem-new"]);
+      assert.ok(!warnings.join().includes("SECRET"));
+    }
+  });
+
+  it("N56-A-18 vectors that were not read completely never replace the index", async () => {
+    const vault = makeMirrorVault();
+    for (const id of ["mem-a", "mem-b"]) writeMirror(vault, id, {}, `Body of ${id}.`);
+    const cfg = { vaultPath: vault, reviewRoot: "plur1bus", agentId: "main", workspaceKey: "main" };
+    const mutationPolicy = semanticPolicy(vault);
+    const earlier = { similar: ["mem-a"], links: [], contentHash: "sha256:earlier", sourcePath: "memories/mem-b.md" };
+    await updateLinkIndex(vault, () => ({ "mem-b": earlier }), { mutationPolicy });
+    const before = readFileSync(join(vault, ".plur1bus", "link-index.json"), "utf8");
+    const warnings = [];
+    const options = {
+      confirm: true, mutationPolicy, logger: { warn: (line) => warnings.push(line) },
+      db: { async *scanActiveBatches() {
+        yield [{ id: "mem-a", type: "memory", vector: [1, 0], agentId: "main", workspaceId: "main" }];
+        throw new Error("fragment unreadable");
+      } },
+    };
+    for (const apply of [applySemanticLinkIndex, runSemanticLinkIndexBatch]) {
+      const result = await apply(cfg, options);
+      assert.deepStrictEqual([result.ok, result.updated, result.reason], [false, 0, "vector_read_failed"]);
+      assert.strictEqual(readFileSync(join(vault, ".plur1bus", "link-index.json"), "utf8"), before);
+    }
+    assert.strictEqual(warnings.length, 2);
+    assert.match(warnings[0], /vectors not read completely \(1 read\)/);
   });
 
   it("is idempotent on second confirmed apply", async () => {

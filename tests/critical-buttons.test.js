@@ -10,8 +10,8 @@ import {
 } from "../lib/critical-buttons.js";
 
 const cards = [
-  { shortRef: "47056", buttonText: "🧠 …\n\n„Eva zieht um“\nReferenz: 47056" },
-  { shortRef: "dd907", buttonText: "🧠 …\n\n„Erik hat Geburtstag“\nReferenz: dd907" },
+  { id: "00000000-0000-4000-8000-000000047056", shortRef: "47056", buttonText: "🧠 …\n\n„Eva zieht um“\nReferenz: 47056" },
+  { id: "00000000-0000-4000-8000-0000000dd907", shortRef: "dd907", buttonText: "🧠 …\n\n„Erik hat Geburtstag“\nReferenz: dd907" },
 ];
 
 test("each card is its own message with exactly accept and reject", () => {
@@ -20,10 +20,10 @@ test("each card is its own message with exactly accept and reject", () => {
   assert.match(messages[0].text, /„Eva zieht um“/);
   assert.match(messages[0].text, /verfällt die Markierung nach etwa einem Tag/);
   assert.deepEqual(messages[0].buttons, [[
-    { text: "✅ Annehmen", callback_data: "plurc:a:bernhardine:47056", style: "success" },
-    { text: "❌ Ablehnen", callback_data: "plurc:r:bernhardine:47056", style: "danger" },
+    { text: "✅ Annehmen", callback_data: "plurc:A:bernhardine:AAAAAAAAQACAAAAAAARwVg", style: "success" },
+    { text: "❌ Ablehnen", callback_data: "plurc:R:bernhardine:AAAAAAAAQACAAAAAAARwVg", style: "danger" },
   ]]);
-  assert.equal(messages[1].buttons[0][0].callback_data, "plurc:a:bernhardine:dd907");
+  assert.equal(messages[1].buttons[0][0].callback_data, "plurc:A:bernhardine:AAAAAAAAQACAAAAAAA3ZBw");
   for (const message of messages) {
     for (const button of message.buttons.flat()) assert.ok(Buffer.byteLength(button.callback_data) <= 64);
   }
@@ -43,8 +43,8 @@ test("falls back to text when a card lacks a reference or text, or the agent id 
 });
 
 test("parses callback payloads and rejects anything else", () => {
-  assert.deepEqual(parseCriticalButtonPayload("a:main:47056"), { action: "accept", agentId: "main", ref: "47056" });
-  assert.deepEqual(parseCriticalButtonPayload("r:main:dd907"), { action: "reject", agentId: "main", ref: "dd907" });
+  assert.deepEqual(parseCriticalButtonPayload("A:main:AAAAAAAAQACAAAAAAARwVg"), { action: "accept", agentId: "main", ref: "00000000-0000-4000-8000-000000047056" });
+  assert.deepEqual(parseCriticalButtonPayload("R:main:AAAAAAAAQACAAAAAAA3ZBw"), { action: "reject", agentId: "main", ref: "00000000-0000-4000-8000-0000000dd907" });
   for (const bad of ["", "x:main:47056", "a:main", "a:main:ZZZ", "A:main", "A:main:47056", "a::47056", "a:main:47056:extra"]) {
     assert.equal(parseCriticalButtonPayload(bad), null, bad);
   }
@@ -61,4 +61,15 @@ test("card text carries headline, preview and reference without command lines", 
   assert.match(text, /Referenz: 47056/);
   assert.match(text, /Eva zieht am Samstag um/);
   assert.doesNotMatch(text, /\/plur1bus critical/);
+});
+
+test("N45-1-1/N45-1-7 only complete card IDs fit up to the Telegram byte boundary", () => {
+  const agent = "a".repeat(33);
+  const payload = buildCriticalButtonMessages(agent, cards)[0].buttons[0][0].callback_data;
+  assert.equal(Buffer.byteLength(payload), 64);
+  assert.equal(parseCriticalButtonPayload(payload.slice(6)).ref, cards[0].id);
+  assert.equal(buildCriticalButtonMessages(agent + "b", cards), null);
+  assert.equal(buildCriticalButtonMessages("main", [{ ...cards[0], id: cards[1].id }]), null);
+  assert.equal(parseCriticalButtonPayload("a:main:47056"), null);
+  assert.equal(parseCriticalButtonPayload("A:main:" + "x".repeat(22)), null);
 });

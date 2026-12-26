@@ -18,12 +18,13 @@ describe("recall abort", () => {
     // Windows round 4: the budget was 100 ms with "embedder reached" and
     // "recall < 150 ms" asserted on top. Both are wall-clock races on a
     // loaded runner (the pre-embedding path can outlast 100 ms, and the
-    // caller-abort sibling measured 135 of 150 ms on an idle Linux box). A
-    // 1 s budget still lands inside the hanging embedder on any runner; that
+    // caller-abort sibling measured 135 of 150 ms on an idle Linux box). With
+    // 1 s the first recall of a cold process missed the embedder once in a
+    // full suite run on a loaded server (about 0.15 s when idle), so 4 s; that
     // the scheduler's own timer ended the recall is proved by the reason
     // ("timeout", not "aborted": the adapter's signal fires only 250 ms
     // later) and by the recall not ending before the budget elapsed.
-    const recallTimeoutMs = 1_000;
+    const recallTimeoutMs = 4_000;
     const scenario = { ...aborted(), config: { ...aborted().config, runtime: { recallTimeoutMs } } };
     const events = [];
     const embedder = { calls: 0, abortedAt: null };

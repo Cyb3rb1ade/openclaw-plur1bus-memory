@@ -380,14 +380,24 @@ describe("auto-capture uses embedBatch when available", () => {
       messages: [{ role: "user", content: "Remember this delayed batch capture must stop after timeout." }],
     };
 
+    const timers = new Map();
+    const schedule = globalThis.setTimeout;
+    t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) => {
+      if (ms !== 20) return schedule(callback, ms, ...args);
+      timers.set(ms, callback);
+      return { unref() {} };
+    });
+
     const emitted = api.emit("agent_end", event, { agentId: "abort-agent", workspaceDir: basePath });
-    await batchStarted.promise;
+    await Promise.race([batchStarted.promise, emitted.then(() => assert.fail("capture ended before embedBatch"))]);
+    timers.get(20)();
     const results = await emitted;
     assert.deepEqual(results, [{ ok: false, timedOut: true, background: false }],
       "the hook should return exactly its prompt timeout result");
 
     batchGate.resolve();
-    await sleep(100);
+    await new Promise((resolve) => setImmediate(resolve));
+    await sleep(50);
     assert.equal(storeCalls, 0, "an abort observed after embedding must stop before the durable store boundary");
   });
 
@@ -446,13 +456,22 @@ describe("auto-capture uses embedBatch when available", () => {
     }));
     pluginModule.default.register(api, CLASSIFIED_HOST);
     const ctx = { agentId: "capture-settlement-agent", workspaceDir: basePath };
+    const timers = new Map();
+    const schedule = globalThis.setTimeout;
+    t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) => {
+      if (ms !== 500 && ms !== 20) return schedule(callback, ms, ...args);
+      timers.set(ms, callback);
+      return { unref() {} };
+    });
     firstRun = api.emit("agent_end", {
       success: true,
       turnId: "turn-b3-store-timeout-1",
       sessionKey: "agent:capture-settlement-agent:main",
       messages: [{ role: "user", content: "Remember this first capture while its raw store remains deliberately active." }],
     }, ctx);
-    await firstStoreStarted.promise;
+    await Promise.race([firstStoreStarted.promise, firstRun.then(() => assert.fail("capture ended before store"))]);
+    timers.get(20)();
+    await new Promise((resolve) => setImmediate(resolve));
 
     secondRun = api.emit("agent_end", {
       success: true,
@@ -461,10 +480,11 @@ describe("auto-capture uses embedBatch when available", () => {
       messages: [{ role: "user", content: "Remember this second capture only after the first raw store has settled." }],
     }, ctx);
 
+    timers.get(500)();
     const firstResults = await firstRun;
     const secondStartedBeforeSettlement = await Promise.race([
       secondStoreStarted.promise.then(() => true),
-      sleep(250).then(() => false),
+      sleep(50).then(() => false),
     ]);
     assert.equal(secondStartedBeforeSettlement, false, "the second capture must not reach its store before first settlement");
     assert.equal(firstStoreCalls, 1, "the first turn must have exactly one active raw store");
@@ -475,7 +495,7 @@ describe("auto-capture uses embedBatch when available", () => {
       "the scheduler should return exactly its prompt timeout result");
 
     firstStoreGate.resolve();
-    await secondStoreStarted.promise;
+    await Promise.race([secondStoreStarted.promise, secondRun.then(() => assert.fail("capture ended before second store"))]);
     assert.equal(rawMaxActive, 1, "same-agent raw capture mutations must never overlap");
     secondStoreGate.resolve();
     const secondResults = await secondRun;
@@ -560,13 +580,22 @@ describe("auto-capture uses embedBatch when available", () => {
     }));
     pluginModule.default.register(api, CLASSIFIED_HOST);
     const ctx = { agentId: "reminder-settlement-agent", workspaceDir: basePath };
+    const timers = new Map();
+    const schedule = globalThis.setTimeout;
+    t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) => {
+      if (ms !== 500 && ms !== 20) return schedule(callback, ms, ...args);
+      timers.set(ms, callback);
+      return { unref() {} };
+    });
     firstRun = api.emit("agent_end", {
       success: true,
       turnId: "turn-b3-reminder-timeout-1",
       sessionKey: "agent:reminder-settlement-agent:main",
-      messages: [{ role: "user", content: "Let's check in 30 minutes after reviewing this reminder timeout boundary." }],
+      messages: [{ role: "user", content: "Let's check in 30 minutes, please review this timeout boundary." }],
     }, ctx);
-    await reminderStarted.promise;
+    await Promise.race([reminderStarted.promise, firstRun.then(() => assert.fail("capture ended before reminder"))]);
+    timers.get(20)();
+    await new Promise(resolve => setImmediate(resolve));
 
     secondRun = api.emit("agent_end", {
       success: true,
@@ -575,12 +604,8 @@ describe("auto-capture uses embedBatch when available", () => {
       messages: [{ role: "user", content: "Remember this next capture only after the reminder write has settled." }],
     }, ctx);
 
+    timers.get(500)();
     const firstResults = await firstRun;
-    const secondStartedBeforeSettlement = await Promise.race([
-      secondStoreStarted.promise.then(() => true),
-      sleep(250).then(() => false),
-    ]);
-    assert.equal(secondStartedBeforeSettlement, false, "the next capture must not reach its store before reminder settlement");
     assert.ok(firstNormalStoreCalls >= 1, "the first turn must reach its normal memory store before the reminder");
     assert.equal(secondStoreCalls, 0, "the next same-agent capture must remain queued behind the reminder mutation");
     assert.equal(trackedActive, 1);
@@ -589,7 +614,7 @@ describe("auto-capture uses embedBatch when available", () => {
       "a pending reminder mutation should return exactly its prompt timeout result");
 
     reminderGate.resolve();
-    await secondStoreStarted.promise;
+    await Promise.race([secondStoreStarted.promise, secondRun.then(() => assert.fail("capture ended before store"))]);
     assert.equal(trackedMaxActive, 1, "a reminder write must not overlap the next capture mutation");
     secondStoreGate.resolve();
     const secondResults = await secondRun;

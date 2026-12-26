@@ -11,7 +11,7 @@ import {
 } from "../lib/recall-context.js";
 import { formatRelevantMemoriesContext } from "../lib/relevant-memory-context.js";
 
-const OWNER = "55736530";
+const OWNER = "55500111";
 const GROUP_A = "agent:main:telegram:group:-100111:topic:7";
 const GROUP_B = "agent:main:telegram:group:-100222";
 const OWNER_DM = `agent:main:telegram:default:direct:${OWNER}`;
@@ -46,7 +46,7 @@ describe("group safety: who said it", () => {
     assert.deepEqual(ownerPeerIdsFor({ sessionKey: GROUP_A, agentId: "second", hostConfig }), ["1211"]);
     assert.deepEqual(ownerPeerIdsFor({ sessionKey: OWNER_DM, agentId: "main", hostConfig }), [OWNER]);
     assert.deepEqual(ownerPeerIdsFor({ sessionKey: GROUP_A, agentId: "nobody", hostConfig }), []);
-    assert.deepEqual(ownerPeerIdsFor({ sessionKey: GROUP_A, agentId: "main", owners: { main: ["telegram:42"] }, hostConfig }), ["telegram:42"]);
+    assert.deepEqual(ownerPeerIdsFor({ sessionKey: GROUP_A, agentId: "main", owners: { main: ["telegram:42"] }, hostConfig }), ["42"]);
   });
 
   it("names nobody when the account lists several people, even if the channel lists one", () => {
@@ -58,6 +58,35 @@ describe("group safety: who said it", () => {
     assert.deepEqual(ownerPeerIdsFor({ sessionKey: OWNER_DM, agentId: "main", hostConfig: several }), []);
     const channelOnly = { channels: { telegram: { allowFrom: ["77"] } }, bindings: [{ agentId: "main", match: { channel: "telegram", accountId: "default" } }] };
     assert.deepEqual(ownerPeerIdsFor({ sessionKey: GROUP_A, agentId: "main", hostConfig: channelOnly }), ["77"]);
+  });
+
+  it("O-12 binds ownerPeerIdsFor to the proved normalized bot account and rejects collisions", () => {
+    const cfg = {
+      channels: { telegram: { allowFrom: ["77"], accounts: { One: { allowFrom: ["77", "88"] }, Two: { allowFrom: ["99"] } } } },
+      bindings: [
+        { agentId: "main", match: { channel: "telegram", accountId: "one" } },
+        { agentId: "main", match: { channel: "telegram", accountId: "two" } },
+      ],
+    };
+    const perChannelDm = "agent:main:telegram:direct:77";
+    assert.deepEqual(ownerPeerIdsFor({ sessionKey: perChannelDm, accountId: "one", agentId: "main", hostConfig: cfg }), []);
+    assert.deepEqual(ownerPeerIdsFor({ sessionKey: perChannelDm, agentId: "main", hostConfig: cfg }), []);
+    const policy = buildContextPolicy({
+      contextWeightingCfg: resolveContextWeightingConfig({}), sensitivityStore: null, sessionKey: perChannelDm,
+      memoryCtx: { userPrincipal: "telegram:77", accountId: "one" }, agentId: "main", owners: null, hostConfig: cfg,
+    });
+    assert.equal(policy.request.ownerDirect, false);
+    assert.deepEqual(policy.request.ownerPeerIds, []);
+    // Group turn proved on bot One must not inherit bot Two's owner 99.
+    assert.deepEqual(ownerPeerIdsFor({ sessionKey: GROUP_A, accountId: "one", agentId: "main", hostConfig: cfg }), []);
+    assert.deepEqual(ownerPeerIdsFor({ sessionKey: GROUP_A, accountId: "two", agentId: "main", hostConfig: cfg }), ["99"]);
+    // Normalized case collision rejects the account.
+    cfg.channels.telegram.accounts.two = { allowFrom: ["99"] };
+    assert.deepEqual(ownerPeerIdsFor({ sessionKey: GROUP_A, accountId: "two", agentId: "main", hostConfig: cfg }), []);
+    assert.deepEqual(ownerPeerIdsFor({ sessionKey: GROUP_A, agentId: "main", hostConfig: cfg }), []);
+    // Disabled channel or account produces no owner.
+    const disabled = { channels: { telegram: { accounts: { One: { enabled: false, allowFrom: ["77"] } } } } };
+    assert.deepEqual(ownerPeerIdsFor({ sessionKey: perChannelDm, accountId: "one", agentId: "main", hostConfig: disabled }), []);
   });
 
   it("separates owner, agent, participant and unestablished speakers by id only", () => {

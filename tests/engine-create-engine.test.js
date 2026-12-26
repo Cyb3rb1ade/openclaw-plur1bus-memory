@@ -128,3 +128,28 @@ describe("MemoryDB.search() half-life resolution", () => {
     await explicit.shutdown();
   });
 });
+
+it("U2-3 resolves a human delete in the original LanceDB namespace and generation", async t => {
+  const { buildTombstone, appendTombstoneToRegistry, readTombstonesFromRegistry } = await import("../lib/tombstone.js");
+  const base = makeTempDir("forget-route-");
+  const workspace = makeTempDir("forget-workspace-");
+  const old = new MemoryDB(join(base, "generations", "g1", "old", "alpha"), 2);
+  const id = "77777777-7777-4777-8777-777777777777";
+  const card = { id, text: "removed", agentId: "alpha", storedBy: "alpha", scope: "agent-private" };
+  try {
+    await old.store({ ...card, vector: [1, 0] });
+    await old.tombstone(id);
+  } finally {
+    await old.shutdown();
+  }
+  const op = buildTombstone({ card, agentId: "alpha", refs: { route: { generation: "g1", namespace: "old" } } });
+  appendTombstoneToRegistry(base, "alpha", { ...op, status: "attempted" });
+  const host = createStubHost({ stateDir: makeTempDir("forget-state-"), workspaceDir: async () => workspace });
+  const engine = createEngine(host, stubConfig(base, { namespaces: { activeWriteNamespace: "new" } }));
+  t.after(() => engine.close({ budgetMs: 5000 }));
+  await internalsOf(engine).pool.withWriteDb("alpha", async db => {
+    await assert.rejects(db.store({ ...card, vector: Array(384).fill(0.1) }), /tombstone_blocked/);
+    assert.equal(await db.getById(id), null);
+  });
+  assert.equal(readTombstonesFromRegistry(base, "alpha").at(-1).status, "committed");
+});

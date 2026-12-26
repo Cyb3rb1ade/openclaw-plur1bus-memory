@@ -74,9 +74,27 @@ describe("M4 correctCard Tombstone-Guard", () => {
   it("korrigiert eine aktive Karte unverändert weiter", async (t) => {
     const db = stubDb({ ...baseCard, status: "active" });
 
-    const result = await correctCard(db, AGENT, CARD_ID, "neuer Text", { archiveDir: tempDir(t) });
+    const result = await correctCard(db, AGENT, CARD_ID, "neuer Text", { archiveDir: tempDir(t), workspaceDir: tempDir(t) });
 
     assert.equal(result.ok, true);
     assert.equal(db.calls.updateCard, 1);
   });
+});
+
+it("V2-23: a committed correction can retry only its audit", async t => {
+  const { mkdirSync, readFileSync } = await import("node:fs");
+  const opts = { archiveDir: tempDir(t), workspaceDir: tempDir(t) };
+  const path = join(opts.workspaceDir, ".adaptive-learning", "destructive-ops.jsonl");
+  mkdirSync(path, { recursive: true });
+  const card = { ...baseCard, status: "active" };
+  const db = stubDb(card);
+  const run = () => correctCard(db, AGENT, CARD_ID, "corrected", opts);
+  const first = await run();
+  assert.equal(first.ok, false);
+  assert.equal(first.committed, true);
+  card.status = "superseded";
+  rmSync(path, { recursive: true });
+  assert.equal((await run()).ok, true);
+  assert.equal(db.calls.updateCard, 1);
+  assert.equal(JSON.parse(readFileSync(path)).event, "memory.updated");
 });

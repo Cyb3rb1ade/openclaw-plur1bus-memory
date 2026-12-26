@@ -80,8 +80,8 @@ describe("auto-capture import path", () => {
 
   it("batches LanceDB inserts after duplicate checks", () => {
     const source = readFileSync(join(process.cwd(), "scripts", "auto-capture-lancedb.mjs"), "utf8");
-    assert.match(source, /const rowsToAdd = \[\]/);
-    assert.match(source, /await table\.add\(rowsToAdd\)/);
+    assert.match(source, /const rowsToAdd = canonicalEntries\.map/);
+    assert.match(source, /await db\.storeBatch\(rowsToAdd\)/);
   });
 
   it("uses one ANN multi-query to find existing duplicate candidates", async () => {

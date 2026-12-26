@@ -446,17 +446,17 @@ test("eine zitierte Push-Antwort „bitte alle akzeptieren“ wird vor dem Agent
   assert.ok(dispatchHandlers.includes(handler), "one handler, two hooks");
 
   // The quoted push names both cards; the reply decides for all of them.
-  const quoted = ["9a075", "9a086"].map((shortRef) => buildCriticalMessage({ shortRef, type: "gesundheit", text: "x" }, { lang: "de" }).text).join("\n\n");
+  const quoted = ["9a075", "9a086"].map((shortRef, i) => buildCriticalMessage({ id: ids[i], shortRef, type: "gesundheit", text: "x" }, { lang: "de" }).text).join("\n\n");
   const event = {
     body: "bitte alle akzeptieren",
     replyToBody: quoted,
     replyToIsQuote: true,
     isGroup: false,
-    senderId: "command-owner",
+    senderId: "55500111",
     channel: "telegram",
     sessionKey: `agent:${agentId}:main`,
   };
-  const context = { channelId: "telegram", accountId: "default", conversationId: "command-private", senderId: "command-owner", sessionKey: `agent:${agentId}:main` };
+  const context = { channelId: "telegram", accountId: "default", conversationId: "55500111", senderId: "55500111", sessionKey: `agent:${agentId}:main` };
   const handled = await handler(event, context);
   assert.equal(handled?.handled, true, JSON.stringify(handled));
   assert.match(handled.text, /2 Erinnerung\(en\) werden nun besonders hervorgehoben/);
@@ -472,6 +472,63 @@ test("eine zitierte Push-Antwort „bitte alle akzeptieren“ wird vor dem Agent
   // A quoted message that merely carries hand-typed reference lines is not a push.
   assert.equal(await handler({ ...event, replyToBody: "Referenz: 9a075\nReferenz: 9a086" }, context), undefined);
 });
+
+test("N20-1-1 zitierte Push-Antworten in Telegram-Kanälen, titellosen Gruppen, Themen oder Discord-Kanälen bleiben wirkungslos", async (t) => {
+  const { baseDbPath, workspaceDir } = withTempPaths(t);
+  installEmbeddingStub(t);
+  const agentId = "critical-reply-group-guard";
+  const id = "f4563cc9-7611-4528-992a-075f8889a099";
+  const pluginModule = await loadFreshPlugin();
+  await seedCriticalCard(pluginModule, baseDbPath, agentId, { id, type: "gesundheit", text: "Privat", sourceMessageRole: "user" });
+  const hooks = [];
+  const api = createApi(baseDbPath, { security: { allowedUserIds: ["command-owner"], allowedChatIds: [] } });
+  api.on = (name, fn) => hooks.push({ name, fn });
+  api.config = { workspaceDir };
+  pluginModule.default.register(api, { importRouting: async () => routingCapability });
+  const handler = hooks.find((entry) => entry.name === "before_dispatch" && entry.fn.name === "answerQuotedCriticalReply")?.fn;
+  assert.equal(typeof handler, "function");
+
+  const quoted = buildCriticalMessage({ id, shortRef: "9a099", type: "gesundheit", text: "x" }, { lang: "de" }).text;
+  const cases = [
+    // Telegram broadcast channel (OpenClaw sets event.isGroup = false)
+    {
+      event: { body: "akzeptieren", replyToBody: quoted, isGroup: false, senderId: "command-owner", channel: "telegram", sessionKey: `agent:${agentId}:telegram:channel:-1001234567890` },
+      context: { channelId: "telegram", accountId: "default", conversationId: "-1001234567890", senderId: "command-owner", sessionKey: `agent:${agentId}:telegram:channel:-1001234567890` },
+    },
+    // Untitled Telegram group (OpenClaw sets event.isGroup = false)
+    {
+      event: { body: "akzeptieren", replyToBody: quoted, isGroup: false, senderId: "command-owner", channel: "telegram", sessionKey: `agent:${agentId}:telegram:group:-1009999999` },
+      context: { channelId: "telegram", accountId: "default", conversationId: "-1009999999", senderId: "command-owner", sessionKey: `agent:${agentId}:telegram:group:-1009999999` },
+    },
+    // Telegram DM topic / direct-topic and foreign conversationId
+    {
+      event: { body: "akzeptieren", replyToBody: quoted, isGroup: false, senderId: "command-owner", channel: "telegram", sessionKey: `agent:${agentId}:main` },
+      context: { channelId: "telegram", accountId: "default", conversationId: "command-owner:topic:42", senderId: "command-owner", sessionKey: `agent:${agentId}:main` },
+    },
+    {
+      event: { body: "akzeptieren", replyToBody: quoted, isGroup: false, senderId: "command-owner", channel: "telegram", sessionKey: `agent:${agentId}:main` },
+      context: { channelId: "telegram", accountId: "default", conversationId: "command-owner:direct-topic:42", senderId: "command-owner", sessionKey: `agent:${agentId}:main` },
+    },
+    {
+      event: { body: "akzeptieren", replyToBody: quoted, isGroup: false, senderId: "command-owner", channel: "telegram", sessionKey: `agent:${agentId}:main` },
+      context: { channelId: "telegram", accountId: "default", conversationId: "9999", senderId: "command-owner", sessionKey: `agent:${agentId}:main` },
+    },
+    // Discord channel with isGroup=false
+    {
+      event: { body: "akzeptieren", replyToBody: quoted, isGroup: false, senderId: "command-owner", channel: "discord", sessionKey: `agent:${agentId}:discord:channel:12345` },
+      context: { channelId: "discord", accountId: "default", conversationId: "12345", senderId: "command-owner", sessionKey: `agent:${agentId}:discord:channel:12345` },
+    },
+  ];
+  for (const { event, context } of cases) {
+    assert.equal(await handler(event, context), undefined, JSON.stringify(context));
+  }
+  const card = await readCard(pluginModule, baseDbPath, agentId, id);
+  assert.ok(!card.confirmed, "card must remain unconfirmed after refused non-private quoted replies");
+});
+
+function criticalPayload(code, agent, id) {
+  return [code, agent, Buffer.from(id.replaceAll("-", ""), "hex").toString("base64url")].join(":");
+}
 
 test("Telegram-Knöpfe unter einer Push-Karte nehmen an bzw. lehnen ab und schreiben das Ergebnis unter die Karte", async (t) => {
   const { baseDbPath, workspaceDir } = withTempPaths(t);
@@ -499,16 +556,18 @@ test("Telegram-Knöpfe unter einer Push-Karte nehmen an bzw. lehnen ab und schre
 
   const tap = (payload, overrides = {}) => {
     const edits = [];
+    const token = payload.split(":").at(-1);
+    const ref = Buffer.from(token, "base64url").toString("hex").slice(-5);
     const ctx = {
       channel: "telegram",
       accountId: "default",
       callbackId: `cb-${payload}`,
-      conversationId: "command-owner",
-      senderId: "command-owner",
+      conversationId: "55500111",
+      senderId: "55500111",
       isGroup: false,
       isForum: false,
       auth: { isAuthorizedSender: true },
-      callback: { data: `plurc:${payload}`, namespace: "plurc", payload, messageId: 7, chatId: "command-owner", messageText: "Karte\nReferenz: x" },
+      callback: { data: `plurc:${payload}`, namespace: "plurc", payload, messageId: 7, chatId: "55500111", messageText: `Karte\nReferenz: ${ref}.${token}` },
       respond: {
         editMessage: async (params) => edits.push(params),
         editButtons: async () => {},
@@ -521,7 +580,7 @@ test("Telegram-Knöpfe unter einer Push-Karte nehmen an bzw. lehnen ab und schre
     return { ctx, edits };
   };
 
-  const accept = tap(`a:${agentId}:9a0a1`);
+  const accept = tap(criticalPayload("A", agentId, acceptId));
   assert.deepEqual(await registration.handler(accept.ctx), { handled: true });
   assert.match(accept.edits[0].text, /✅ 9a0a1 hervorgehoben$/);
   assert.equal(accept.edits[0].buttons, undefined, "the buttons disappear");
@@ -529,14 +588,14 @@ test("Telegram-Knöpfe unter einer Push-Karte nehmen an bzw. lehnen ab und schre
   assert.ok(card.confirmed === true || card.confirmed === 1);
   assert.equal(card.type, "beziehung");
 
-  const reject = tap(`r:${agentId}:9a0b2`);
+  const reject = tap(criticalPayload("R", agentId, rejectId));
   await registration.handler(reject.ctx);
   assert.match(reject.edits[0].text, /❌ 9a0b2 normale Erinnerung$/);
   card = await readCard(pluginModule, baseDbPath, agentId, rejectId);
   assert.equal(card.type, "note", "reject keeps the card as a normal note");
 
   // A second tap on an already decided card changes nothing and says so.
-  const again = tap(`a:${agentId}:9a0b2`);
+  const again = tap(criticalPayload("A", agentId, rejectId));
   await registration.handler(again.ctx);
   assert.match(again.edits[0].text, /⚠️ 9a0b2 nicht mehr offen$/);
   assert.equal((await readCard(pluginModule, baseDbPath, agentId, rejectId)).type, "note");
@@ -548,7 +607,7 @@ test("Telegram-Knöpfe unter einer Push-Karte nehmen an bzw. lehnen ab und schre
     { accountId: "bernhardine" },
     { conversationId: "9999" },
   ]) {
-    const denied = tap(`a:${agentId}:9a0a1`, overrides);
+    const denied = tap(criticalPayload("A", agentId, acceptId), overrides);
     assert.deepEqual(await registration.handler(denied.ctx), { handled: true });
     assert.equal(denied.edits.length, 0, JSON.stringify(overrides));
   }
@@ -564,4 +623,172 @@ test("mit criticalPush.buttons=false registriert das Plugin keine Knöpfe", asyn
   api.registerInteractiveHandler = (registration) => interactive.push(registration);
   pluginModule.default.register(api, { importRouting: async () => routingCapability });
   assert.equal(interactive.filter((r) => r.namespace === "plurc").length, 0);
+});
+
+test("N15-1-7 critical button message update failures never log raw adapter error text", async (t) => {
+  const { baseDbPath } = withTempPaths(t);
+  const pluginModule = await loadFreshPlugin();
+  const interactive = [];
+  const warnings = [];
+  const secret = "SECRET_CARD_BODY_N15_1_7";
+  const api = createApi(baseDbPath, { criticalPush: { enabled: true, buttons: true } });
+  api.config = { bindings: [{ agentId: "main", match: { channel: "telegram", accountId: "default" } }] };
+  api.logger.warn = (msg) => warnings.push(String(msg));
+  api.registerInteractiveHandler = (registration) => interactive.push(registration);
+  pluginModule.default.register(api, { importRouting: async () => routingCapability });
+  const registration = interactive.find((entry) => entry.channel === "telegram" && entry.namespace === "plurc");
+  assert.ok(registration);
+  await registration.handler({
+    channel: "telegram",
+    accountId: "default",
+    callbackId: "cb-err",
+    conversationId: "55500111",
+    senderId: "55500111",
+    isGroup: false,
+    isForum: false,
+    auth: { isAuthorizedSender: true },
+    callback: { data: "plurc:A:main:1FY8yXYRRSiZKgdfiImgoQ", namespace: "plurc", payload: "A:main:1FY8yXYRRSiZKgdfiImgoQ", messageId: 7, chatId: "55500111", messageText: secret },
+    respond: {
+      editMessage: async () => { throw new Error(`telegram rejected ${secret}`); },
+      editButtons: async () => {},
+      clearButtons: async () => {},
+      reply: async () => {},
+      deleteMessage: async () => {},
+    },
+  });
+  assert.ok(warnings.some((line) => line.includes("button_update_failed")));
+  assert.ok(warnings.every((line) => !line.includes(secret)));
+});
+
+test("N23-1-1 non-Telegram quoted critical replies under session.groupScope=main require positive direct-chat proof", async (t) => {
+  const { baseDbPath, workspaceDir } = withTempPaths(t);
+  installEmbeddingStub(t);
+  const agentId = "critical-reply-n23-1-1";
+  const id = "a4563cc9-7611-4528-992a-075f8889a111";
+  const pluginModule = await loadFreshPlugin();
+  await seedCriticalCard(pluginModule, baseDbPath, agentId, { id, type: "gesundheit", text: "Privat", sourceMessageRole: "user" });
+  const hooks = [];
+  // No allowedUserIds (single-owner default): previously fell through to isAuthorized -> private!
+  const api = createApi(baseDbPath);
+  api.on = (name, fn) => hooks.push({ name, fn });
+  api.config = { workspaceDir };
+  pluginModule.default.register(api, { importRouting: async () => routingCapability });
+  const handler = hooks.find((entry) => entry.name === "before_dispatch" && entry.fn.name === "answerQuotedCriticalReply")?.fn;
+  assert.equal(typeof handler, "function");
+
+  const quoted = buildCriticalMessage({ id, shortRef: "9a111", type: "gesundheit", text: "x" }, { lang: "de" }).text;
+  const refused = [
+    // Slack/Discord/Mattermost channel under session.groupScope="main" with isGroup=false
+    {
+      event: { body: "akzeptieren", replyToBody: quoted, isGroup: false, senderId: "U_MEMBER", channel: "slack", sessionKey: `agent:${agentId}:main` },
+      context: { channelId: "slack", accountId: "default", conversationId: "C0123456", senderId: "U_MEMBER", sessionKey: `agent:${agentId}:main` },
+    },
+    {
+      event: { body: "akzeptieren", replyToBody: quoted, isGroup: false, senderId: "12345", channel: "discord", sessionKey: `agent:${agentId}:main` },
+      context: { channelId: "discord", accountId: "default", conversationId: "99887766", senderId: "12345", sessionKey: `agent:${agentId}:main` },
+    },
+    // before_agent_reply without isGroup on main session
+    {
+      event: { body: "akzeptieren", replyToBody: quoted, senderId: "12345", channel: "discord", sessionKey: `agent:${agentId}:main` },
+      context: { channelId: "discord", accountId: "default", conversationId: "user:12345", senderId: "12345", sessionKey: `agent:${agentId}:main` },
+    },
+    // Explicit non-direct chatType or channel: prefix even on direct session
+    {
+      event: { body: "akzeptieren", replyToBody: quoted, isGroup: false, chatType: "group", senderId: "12345", channel: "discord", sessionKey: `agent:${agentId}:discord:direct:12345` },
+      context: { channelId: "discord", accountId: "default", conversationId: "12345", senderId: "12345", sessionKey: `agent:${agentId}:discord:direct:12345` },
+    },
+    {
+      event: { body: "akzeptieren", replyToBody: quoted, isGroup: false, senderId: "12345", channel: "discord", sessionKey: `agent:${agentId}:discord:direct:12345` },
+      context: { channelId: "discord", accountId: "default", conversationId: "channel:99887766", senderId: "12345", sessionKey: `agent:${agentId}:discord:direct:12345` },
+    },
+    // N25-1-2: Telegram conversationId must strictly match /^[1-9]\d*$/ (reject 0, leading zero, @handle)
+    {
+      event: { body: "akzeptieren", replyToBody: quoted, isGroup: false, senderId: "0", channel: "telegram", sessionKey: `agent:${agentId}:main` },
+      context: { channelId: "telegram", accountId: "default", conversationId: "0", senderId: "0", sessionKey: `agent:${agentId}:main` },
+    },
+    {
+      event: { body: "akzeptieren", replyToBody: quoted, isGroup: false, senderId: "0123", channel: "telegram", sessionKey: `agent:${agentId}:main` },
+      context: { channelId: "telegram", accountId: "default", conversationId: "0123", senderId: "0123", sessionKey: `agent:${agentId}:main` },
+    },
+    {
+      event: { body: "akzeptieren", replyToBody: quoted, isGroup: false, senderId: "@alice", channel: "telegram", sessionKey: `agent:${agentId}:main` },
+      context: { channelId: "telegram", accountId: "default", conversationId: "@alice", senderId: "@alice", sessionKey: `agent:${agentId}:main` },
+    },
+  ];
+  for (const { event, context } of refused) {
+    assert.equal(await handler(event, context), undefined, JSON.stringify(context));
+  }
+  let card = await readCard(pluginModule, baseDbPath, agentId, id);
+  assert.ok(!card.confirmed, "card must stay unconfirmed after unproved non-Telegram quoted replies");
+
+  // Proved Discord direct chat (explicit user:<id> with isGroup=false) still works.
+  const ok = await handler(
+    { body: "akzeptieren", replyToBody: quoted, isGroup: false, senderId: "12345", channel: "discord", sessionKey: `agent:${agentId}:main` },
+    { channelId: "discord", accountId: "default", conversationId: "user:12345", senderId: "12345", sessionKey: `agent:${agentId}:main` },
+  );
+  assert.equal(ok?.handled, true);
+  card = await readCard(pluginModule, baseDbPath, agentId, id);
+  assert.ok(card.confirmed === true || card.confirmed === 1);
+});
+
+test("N23-1-4 handleCriticalButton normalizes accountId and checks isGroup===false and callback.chatId", async (t) => {
+  const { baseDbPath, workspaceDir } = withTempPaths(t);
+  installEmbeddingStub(t);
+  const agentId = "critical-btn-n23-1-4";
+  const id = "b4563cc9-7611-4528-992a-075f8889a114";
+  const pluginModule = await loadFreshPlugin();
+  await seedCriticalCard(pluginModule, baseDbPath, agentId, { id, type: "beziehung", text: "Test", sourceMessageRole: "user" });
+  const interactive = [];
+  const api = createApi(baseDbPath);
+  api.registerInteractiveHandler = (registration) => interactive.push(registration);
+  api.config = {
+    workspaceDir,
+    bindings: [{ agentId, match: { channel: "telegram", accountId: "Work Bot" } }],
+  };
+  pluginModule.default.register(api, { importRouting: async () => routingCapability });
+  const registration = interactive.find((entry) => entry.channel === "telegram" && entry.namespace === "plurc");
+  assert.ok(registration);
+
+  const makeCtx = (overrides = {}) => {
+    const edits = [];
+    const payload = criticalPayload("A", agentId, id);
+    return {
+      edits,
+      ctx: {
+        channel: "telegram",
+        accountId: "Work Bot",
+        callbackId: "cb-n23",
+        conversationId: "55500111",
+        senderId: "55500111",
+        isGroup: false,
+        auth: { isAuthorizedSender: true },
+        callback: { data: `plurc:${payload}`, namespace: "plurc", payload, messageId: 8, chatId: "55500111", messageText: "Karte\nReferenz: 9a114." + payload.split(":").at(-1) },
+        respond: {
+          editMessage: async (params) => edits.push(params),
+          clearButtons: async () => {},
+          reply: async (params) => edits.push(params),
+        },
+        ...overrides,
+      },
+    };
+  };
+
+  for (const overrides of [
+    { isGroup: undefined },
+    { callback: { data: "plurc:" + criticalPayload("A", agentId, id), namespace: "plurc", payload: criticalPayload("A", agentId, id), messageId: 8, chatId: "999999", messageText: "Karte" } },
+    { conversationId: "-100123", senderId: "-100123", callback: { data: "plurc:" + criticalPayload("A", agentId, id), namespace: "plurc", payload: criticalPayload("A", agentId, id), messageId: 8, chatId: "-100123", messageText: "Karte" } },
+    { conversationId: "55500111:topic:7", senderId: "55500111:topic:7", callback: { data: "plurc:" + criticalPayload("A", agentId, id), namespace: "plurc", payload: criticalPayload("A", agentId, id), messageId: 8, chatId: "55500111:topic:7", messageText: "Karte" } },
+    { conversationId: "0", senderId: "0", callback: { data: "plurc:" + criticalPayload("A", agentId, id), namespace: "plurc", payload: criticalPayload("A", agentId, id), messageId: 8, chatId: "0", messageText: "Karte" } },
+    { conversationId: "0123", senderId: "0123", callback: { data: "plurc:" + criticalPayload("A", agentId, id), namespace: "plurc", payload: criticalPayload("A", agentId, id), messageId: 8, chatId: "0123", messageText: "Karte" } },
+    { conversationId: "command-owner", senderId: "command-owner", callback: { data: "plurc:" + criticalPayload("A", agentId, id), namespace: "plurc", payload: criticalPayload("A", agentId, id), messageId: 8, chatId: "command-owner", messageText: "Karte" } },
+  ]) {
+    const bad = makeCtx(overrides);
+    assert.deepEqual(await registration.handler(bad.ctx), { handled: true });
+    assert.equal(bad.edits.length, 0, JSON.stringify(overrides));
+  }
+
+  const ok = makeCtx({ accountId: "  WORK BOT  " });
+  assert.deepEqual(await registration.handler(ok.ctx), { handled: true });
+  assert.equal(ok.edits.length, 1);
+  assert.match(ok.edits[0].text, /✅ 9a114 hervorgehoben$/);
 });

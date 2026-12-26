@@ -277,3 +277,106 @@ describe("buildUpdateEntry — Int64-Spalten kommen als BigInt", () => {
     }
   });
 });
+
+it("U2-5 keeps the original DM and effective confidentiality", () => {
+  const sessionKey = "agent:agent-a:telegram:direct:42";
+  const next = buildUpdateEntry({ ...OLD_ROW, sessionKey, sensitivity: "banal" }, PATCH, EVIDENCE,
+    { sensitivityStore: { lookup: () => ({ sensitivity: "confidential" }) } });
+  assert.equal(next.sessionKey, sessionKey);
+  assert.equal(next.sensitivity, "confidential");
+  assert.equal(next.sensitivitySource, "llm");
+});
+
+it("U2-13 serializes concurrent revisions through a late insert and supersession", async () => {
+  const { TimeoutError } = await import("../lib/with-timeout.js");
+  let current = { ...OLD_ROW }, inserts = 0, updates = 0;
+  const db = {
+    getById: async () => current,
+    store: async () => { inserts++; throw new TimeoutError("MemoryDB.store", 1, Promise.resolve()); },
+    update: async (_, patch) => {
+      if (!updates++) throw new TimeoutError("MemoryDB.update.query:" + current.id, 1, Promise.resolve([current]));
+      current = { ...current, ...patch };
+      throw new TimeoutError("MemoryDB.update.inPlace:" + current.id, 1, Promise.resolve());
+    },
+  };
+  const revise = () => safeUpdate(db, current.id, PATCH, EVIDENCE, { skipDriftGate: true });
+  const result = await Promise.allSettled([revise(), revise()]);
+  assert.deepEqual(result.map(r => r.status), ["fulfilled", "rejected"]);
+  assert.equal(inserts, 1);
+  assert.equal(current.status, "superseded");
+});
+
+it("V2-12: recover exactly the matching successor after a failed supersession", async () => {
+  const rows = new Map([[OLD_ROW.id, OLD_ROW]]);
+  let writes = 0;
+  const db = { getById: async id => rows.get(id), store: async row => { writes++; rows.set(row.id, row); },
+    update: async () => { throw new Error("offline"); } };
+  await assert.rejects(safeUpdate(db, OLD_ROW.id, PATCH, EVIDENCE), /offline/);
+  db.update = async (id, patch) => rows.set(id, { ...rows.get(id), ...patch });
+  await assert.rejects(safeUpdate(db, OLD_ROW.id, { ...PATCH, text: "Other" }, EVIDENCE), /Conflicting/);
+  const result = await safeUpdate(db, OLD_ROW.id, PATCH, EVIDENCE);
+  assert.equal(writes, 1);
+  assert.equal(rows.get(OLD_ROW.id).supersededBy, result.newId);
+});
+
+it("V2-20: general edits refuse wiki and reminder cards", async () => {
+  for (const memoryKind of ["wiki", "reminder"]) {
+    await assert.rejects(safeUpdate({ getById: async () => ({ ...OLD_ROW, memoryKind }) }, OLD_ROW.id, PATCH, EVIDENCE), /memory kind/);
+  }
+});
+
+it("N15-2-9 recovers a legacy row without scope column after a failed supersession", async () => {
+  const legacy = { ...OLD_ROW };
+  delete legacy.scope;
+  const rows = new Map([[legacy.id, legacy]]);
+  let writes = 0;
+  const db = {
+    getById: async id => rows.get(id),
+    store: async row => {
+      writes++;
+      // Simulate MemoryDB.normalizeEntryForTable setting default scope "agent-private".
+      rows.set(row.id, { ...row, scope: row.scope || "agent-private" });
+    },
+    update: async () => { throw new Error("offline"); },
+  };
+  await assert.rejects(safeUpdate(db, legacy.id, PATCH, EVIDENCE), /offline/);
+  db.update = async (id, patch) => rows.set(id, { ...rows.get(id), ...patch });
+  const result = await safeUpdate(db, legacy.id, PATCH, EVIDENCE);
+  assert.equal(writes, 1);
+  assert.equal(rows.get(legacy.id).supersededBy, result.newId);
+  assert.equal(rows.get(result.newId).scope, "agent-private");
+});
+
+it("N16-2-5 recovers a legacy row without epistemicStatus after MemoryDB coerces it to untrusted", async () => {
+  const legacy = { ...OLD_ROW, epistemicStatus: "" };
+  const rows = new Map([[legacy.id, legacy]]);
+  let writes = 0;
+  const db = {
+    getById: async id => rows.get(id),
+    store: async row => {
+      writes++;
+      rows.set(row.id, { ...row, epistemicStatus: row.epistemicStatus || "untrusted" });
+    },
+    update: async () => { throw new Error("offline"); },
+  };
+  await assert.rejects(safeUpdate(db, legacy.id, PATCH, EVIDENCE), /offline/);
+  db.update = async (id, patch) => rows.set(id, { ...rows.get(id), ...patch });
+  const result = await safeUpdate(db, legacy.id, PATCH, EVIDENCE);
+  assert.equal(writes, 1);
+  assert.equal(rows.get(legacy.id).supersededBy, result.newId);
+  assert.equal(rows.get(result.newId).epistemicStatus, "untrusted");
+});
+
+for (const stage of ["embedding", "insert"]) it("N52-2-4 a correction cannot replace a card after expiry during " + stage, async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const row = { ...OLD_ROW, expiresAt: 1500 };
+  const writes = [];
+  const db = {
+    getById: async id => id === OLD_ROW.id ? row : null,
+    store: async (entry, opts) => { t.mock.timers.tick(1000); opts.beforeInsert(); writes.push(entry.id); },
+    update: async () => writes.push("update"),
+  };
+  if (stage === "embedding") t.mock.timers.tick(1000);
+  await assert.rejects(() => safeUpdate(db, row.id, PATCH, EVIDENCE, { skipDriftGate: true }), /expired/);
+  assert.deepEqual(writes, []);
+});

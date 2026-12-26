@@ -15,6 +15,8 @@ import { createStubHost } from "../lib/host-services.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 import { prepareEngineSharedBase } from "./helpers/win32-shared-owner.js";
 import { readTombstonesFromRegistry } from "../lib/tombstone.js";
+import { createUserLedgerMaintenance, logSelectedRetrievals } from "../engine/recall/namespace-recall.js";
+import { buildRemPartitions } from "../lib/dreaming/rem-dream.js";
 
 // The tombstone registry lives beside baseDbPath's PARENT directory
 // (lib/tombstone.js's tombstoneRegistryDir: `dirname(baseDbPath)/_tombstones`,
@@ -135,6 +137,52 @@ async function rawCard(engine, agentId, id) {
 }
 
 describe("Engine.memory.forget / .correct (E1 Task 5)", () => {
+  for (const scope of ["workspace", "user"]) it("N53-2-2 resumes a local " + scope + " correction without a retrieval ledger", async t => {
+    const host = stubHostForDestructiveOps(makeTempDir("corr-scope-"));
+    const engine = createEngine(host, { ...config(freshBaseDbPath("corr-")), autoCapture: true }, { internals: { embeddings: flatEmbedder() } });
+    t.after(() => engine.close({ budgetMs: 5000 }));
+    const agentId = "corr";
+    const principal = { ...principalForDestructive(agentId), user: "user:v1:" + "a".repeat(64) };
+    const { memoryOpsContext, pool, privateRetrievalStore, createPartitionScopedDb } = internalsOf(engine);
+    const { memoryCtx } = await memoryOpsContext.resolve(principal, agent);
+    const partition = buildRemPartitions(memoryCtx).find(p => p.scope === scope);
+    const id = await seedAndGetId(engine, agentId, "The conference room is called RoomHub.", "RoomHub", principalForDestructive);
+    await patchRow(engine, agentId, id, { scope, ownerUserId: partition.ownerUserId,
+      workspaceId: partition.workspaceIdentity, workspaceKey: partition.workspaceIdentity });
+    const store = privateRetrievalStore(agentId);
+    const jobs = [];
+    const scheduleUserLedger = createUserLedgerMaintenance({
+      pool, createPartitionScopedDb, workspacePolicyGuard: { automatic: () => ({ allowed: true }) },
+      detachPostTurnWork: fn => fn,
+      runtimeScheduler: { enqueueCapture: (_, meta, fn) => { jobs.push(fn); } },
+    });
+    const resume = async () => {
+      logSelectedRetrievals({ agentId, memoryCtx: { ...memoryCtx, sessionKey: "", sessionId: "" },
+        createOwnerBoundNeoStore: () => store, scheduleUserLedger }, []);
+      for (const job of jobs.splice(0)) await job(new AbortController().signal);
+    };
+    // Prime the empty-ledger hint before the correction writes its event.
+    store.updateRunState(state => state);
+    await resume();
+    const stop = await pool.withDb(agentId, db => {
+      const update = db.update.bind(db);
+      return t.mock.method(db, "update", async (key, patch, options) => {
+        if (patch.retrievalOperationId) throw new Error("interrupted");
+        return update(key, patch, options);
+      });
+    });
+    const result = await engine.memory.correct(id, "The conference room is called SpaceHub now.", principal, agent);
+    stop.mock.restore();
+    const key = agentId + ":local:" + partition.key;
+    assert.equal(store.readRunStateStrict().memoryDynamics[key]?.feedbackQueue.length, 1);
+    assert.equal(existsSync(store.paths.retrievalLedger), false);
+    const before = Number((await rawCard(engine, agentId, result.id)).retrievalCount);
+    await resume();
+    await resume();
+    assert.equal(Number((await rawCard(engine, agentId, result.id)).retrievalCount), before + 1);
+    assert.equal(store.readRunStateStrict().memoryDynamics[key].feedbackQueue.length, 0);
+  });
+
   it("(a),(b),(h) forget archives the card, tombstones it, and is idempotent on a second call", async () => {
     const stateDir = makeTempDir("e1-write-state-");
     const baseDbPath = freshBaseDbPath("e1-write-");
@@ -245,6 +293,40 @@ describe("Engine.memory.forget / .correct (E1 Task 5)", () => {
     assert.ok(readdirSync(archiveAgentDir).length >= 1, "an archive file was written");
 
     await engine.close({ budgetMs: 5_000 });
+  });
+
+  for (const alias of [false, true]) it("N54-B-1 correct reinforces a workspace card, stored under an alias=" + alias, async t => {
+    const stateDir = makeTempDir("e1-write-alias-");
+    const agentId = "agent-alias";
+    const dir = join(stateDir, "workspaces", agentId);
+    mkdirSync(dir, { recursive: true });
+    const engine = createEngine(stubHostForDestructiveOps(stateDir), {
+      ...config(freshBaseDbPath("e1-write-")), autoCapture: true,
+      neo: { enabled: false, workspaces: [{ path: dir, workspaceKey: "workspace:v1:main", alias: "legacyname" }] },
+    }, { internals: { embeddings: flatEmbedder() } });
+    t.after(() => engine.close({ budgetMs: 5_000 }));
+    const principal = { ...principalForDestructive(agentId), user: "user:v1:" + "a".repeat(64) };
+    const { memoryCtx } = await internalsOf(engine).memoryOpsContext.resolve(principal, agent);
+    const id = await seedAndGetId(engine, agentId, "The conference room is called RoomHub.", "RoomHub", principalForDestructive);
+    const workspace = alias ? "legacyname" : memoryCtx.workspaceIdentity;
+    await patchRow(engine, agentId, id, { scope: "workspace", workspaceId: workspace, workspaceKey: workspace });
+    const before = Number((await rawCard(engine, agentId, id)).retrievalCount);
+    const corrected = await engine.memory.correct(id, "The conference room is called SpaceHub now.", principal, agent);
+    assert.equal(Number((await rawCard(engine, agentId, corrected.id)).retrievalCount), before + 1);
+  });
+
+  it("N54-F-3 forgetting a corrected card records its earlier versions", async t => {
+    const baseDbPath = freshBaseDbPath("e1-write-");
+    const engine = createEngine(stubHostForDestructiveOps(makeTempDir("e1-write-state-")), { ...config(baseDbPath), autoCapture: true }, { internals: { embeddings: flatEmbedder() } });
+    t.after(() => engine.close({ budgetMs: 5_000 }));
+    const agentId = "agent-chain";
+    const principal = principalForDestructive(agentId);
+    const first = await seedAndGetId(engine, agentId, "The conference room is called RoomHub.", "RoomHub", principalForDestructive);
+    const second = await engine.memory.correct(first, "The conference room is called SpaceHub now.", principal, agent);
+    const third = await engine.memory.correct(second.id, "The conference room is called MoonHub now.", principal, agent);
+    await engine.memory.forget(third.id, principal, agent);
+    const [tombstone] = readTombstonesFromRegistry(baseDbPath, agentId).filter(entry => entry.status === "committed");
+    assert.deepEqual(tombstone.refs.previousVersions, [second.id, first]);
   });
 
   it("(g) correct(id, '   ') is invalid-input", async () => {

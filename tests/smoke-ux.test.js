@@ -47,7 +47,7 @@ describe("smoke-ux: U2 — writeCommandsMarkdown", () => {
     assert.strictEqual(result.written, true, "expected written:true");
     const content = readFileSync(join(vaultPath, "plur1bus", "commands.md"), "utf8");
     assert.ok(content.includes("plur1bus_type: command_reference"), "frontmatter present");
-    assert.ok(content.includes("/plur1bus_morning"), "command list present");
+    assert.ok(content.includes("/plur1bus morning"), "command list present");
   });
 
   it("returns written:false when vaultPath is missing", () => {

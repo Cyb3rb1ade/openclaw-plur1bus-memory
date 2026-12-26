@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { inferEmotionalValenceAsync, setEmotionConfig } from "../lib/emotion.js";
 import { LocalTransformersEmbeddingProvider } from "../lib/providers/embedding-local-transformers.js";
+import { createSensitivityStore } from "../lib/sensitivity-queue.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
 // 7.12.22: Tier 3 laeuft fuer neue Erinnerungen nicht mehr im Turn, sondern
@@ -475,6 +476,50 @@ test("internal emotion-refine counts poisoned rows separately and does not trip 
   }
 });
 
+test("N58-B-2: rows that refuse every write do not hold up emotion-refine", async (t) => {
+  const { baseDbPath, workspaceDir } = withTempPaths(t);
+  const agentId = "emotion-refine-twin-agent";
+  const asked = [];
+  const runtimeLlm = {
+    async complete(params) {
+      asked.push(JSON.stringify(params.messages));
+      return { text: ENCODING_RESPONSE, provider: "fake", model: "fake", agentId, usage: {} };
+    },
+  };
+  const pluginModule = await loadFreshPlugin();
+  const id = (n) => `66666666-6666-4666-8666-66666666600${n}`;
+  await seedPending(pluginModule, baseDbPath, agentId, { id: id(1), text: "ZWILLING", importanceStatus: "pending" });
+  await seedPending(pluginModule, baseDbPath, agentId, { id: id(2), text: "Alter Zwilling", status: "superseded", importanceStatus: "pending" });
+  const db = new pluginModule.MemoryDB(join(baseDbPath, agentId), VECTOR_DIM);
+  await db.init();
+  const twins = await db.table.query().toArray();
+  await db.table.add([
+    ...twins.map((row) => db.normalizeEntryForTable({ ...row, vector: makeVector() })),
+    db.normalizeEntryForTable({ ...twins[0], id: "alte-kennung", text: "KENNUNG", vector: makeVector() }),
+  ]);
+  await db.shutdown();
+  for (const n of [3, 4]) await seedPending(pluginModule, baseDbPath, agentId, { id: id(n), text: `Neue Erinnerung ${n}`, importanceStatus: "pending" });
+
+  const api = createApi(baseDbPath, { emotion: { t3: { enabled: true } } }, runtimeLlm);
+  pluginModule.default.register(api, { importRouting: async () => routingCapability });
+  const run = async () => JSON.parse((await findCommand(api).handler({
+    args: "internal emotion-refine", agentId, channel: "cron", workspaceDir, runtimeContext: { llm: runtimeLlm },
+  })).text.replace(/^[^{]*/, ""));
+
+  const first = await run();
+  assert.deepEqual([first.unwritable, first.refined, first.pending], [5, 2, 5]);
+  for (const n of [3, 4]) {
+    const row = await readRow(pluginModule, baseDbPath, agentId, id(n));
+    assert.deepEqual([row.emotionStatus, row.importanceStatus], ["final", "final"]);
+  }
+  assert.equal(asked.length, 2, "no model call for a row that cannot be written");
+  assert.ok(!asked.some((text) => /ZWILLING|KENNUNG/.test(text)));
+
+  await seedPending(pluginModule, baseDbPath, agentId, { id: id(5), text: "Später dazu", importanceStatus: "pending" });
+  const second = await run();
+  assert.deepEqual([second.unwritable, second.deferred, second.refined], [0, 5, 1], "parked until the retry time");
+});
+
 // Die Kehrseite: eine tatsächlich tote Route (werfendes callLlm) muss den
 // Breaker weiterhin auslösen, sonst verheizt ein permanenter Ausfall das
 // ganze Zeitbudget des Laufs.
@@ -676,4 +721,26 @@ test("internal emotion-refine: a dead route still trips the breaker on later run
   assert.equal(second.deferred, 3);
   assert.equal(callCount, 3, "eine tote Route kostet je Lauf höchstens drei Aufrufe");
   assert.equal(second.refined, 0);
+});
+
+test("N59-C-4: emotion-refine records a confidential verdict by ID, so that a shared copy follows it", async (t) => {
+  const { baseDbPath, workspaceDir } = withTempPaths(t);
+  const agentId = "emotion-confidential-agent";
+  const other = "44444444-4444-4444-8444-444444444444";
+  const runtimeLlm = {
+    async complete(params) {
+      const sensitivity = JSON.stringify(params.messages).includes("Diagnose") ? "confidential" : "personal";
+      return { text: JSON.stringify({ ...JSON.parse(ENCODING_RESPONSE), sensitivity }), provider: "fake", model: "fake", agentId, usage: {} };
+    },
+  };
+  const pluginModule = await loadFreshPlugin();
+  await seedPending(pluginModule, baseDbPath, agentId, { text: "Die Diagnose kam gestern." });
+  await seedPending(pluginModule, baseDbPath, agentId, { id: other });
+  const api = createApi(baseDbPath, { emotion: { t3: { enabled: true, model: "openai/emotion" } } }, runtimeLlm);
+  pluginModule.default.register(api, { importRouting: async () => routingCapability });
+  await findCommand(api).handler({ args: "internal emotion-refine", agentId, channel: "cron", workspaceDir, runtimeContext: { llm: runtimeLlm } });
+  assert.equal((await readRow(pluginModule, baseDbPath, agentId, MEMORY_ID)).sensitivity, "confidential");
+  const { lookup } = createSensitivityStore({ baseDir: baseDbPath });
+  assert.equal(lookup(MEMORY_ID)?.sensitivity, "confidential");
+  assert.equal(lookup(other), null, "a milder verdict stays in the row");
 });

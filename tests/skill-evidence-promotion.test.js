@@ -98,6 +98,22 @@ describe("7.12.52: Belegbestätigung nach Auto-Apply", () => {
     assert.equal(readProposals(dir)[0].status, "activation_partial");
   });
 
+  it("a retry after a stale evidence promotion preserves a later trusted status", async (t) => {
+    const dir = makeTempDir("evidence-stale-");
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    seed(dir, [UUID_A]);
+    const records = { [UUID_A]: { id: UUID_A, epistemicStatus: "observed" } };
+    const transitions = [];
+    const deps = context(records, { tier: "system:skill-workshop", transitions });
+    const first = await activateSkillProposal(dir, ID, { ...deps, applyEpistemicStatus: async () => ({ ok: false, reason: "stale" }) });
+    assert.equal(first.partial, true);
+    records[UUID_A].epistemicStatus = "trusted";
+    const retry = await activateSkillProposal(dir, ID, deps);
+    assert.equal(retry.partial, false);
+    assert.deepEqual(transitions, []);
+    assert.equal(records[UUID_A].epistemicStatus, "trusted");
+  });
+
   it("verwirft eine gemerkte Absicht, die die jetzige Stufe nicht ausführen darf", async (t) => {
     const dir = makeTempDir("evidence-prior-");
     t.after(() => rmSync(dir, { recursive: true, force: true }));

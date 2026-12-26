@@ -55,25 +55,35 @@ describe("rerank timeout ownership", () => {
     }
   });
 
-  it("bounds a provider that ignores its own signal to ~2x the budget (fix round 1)", async () => {
-    // "One timeout owner" means one timer, not no bound: the pipeline's
-    // raceAbort(reranker.rerank(...), rerankAbort, "reranker timeout") must
-    // still cut this off, on the very signal the reranker was handed, even
-    // though this stub never looks at it.
+  it("S-40 falls back on the configured abort even while the provider remains pending", async (t) => {
     const budgetMs = 50;
+    const controller = new AbortController();
+    const original = AbortSignal.timeout;
+    let budgetTimers = 0, requestSignal;
+    t.mock.method(AbortSignal, "timeout", ms => {
+      if (ms !== budgetMs) return original.call(AbortSignal, ms);
+      budgetTimers++;
+      return controller.signal;
+    });
     const stubbornReranker = {
       id: "stubborn",
-      rerank: () => new Promise((resolve) => setTimeout(() => resolve([{ index: 0 }]), 400)),
+      rerank(_query, _documents, _limit, opts) {
+        requestSignal = opts.signal;
+        // Fire the deadline after the pipeline has installed its abort race.
+        // This provider cannot complete the pipeline on its own.
+        queueMicrotask(() => controller.abort(new DOMException("Deadline", "TimeoutError")));
+        return new Promise(() => {});
+      },
     };
-    const t0 = Date.now();
     const { memories } = await runRecallPipeline({
       query: "q", dbTable, embeddings, reranker: stubbornReranker, rerankerTimeoutMs: budgetMs,
       logger: { info() {}, warn() {}, debug() {}, error() {} }, recallMinScore: 0, topN: 3, dedupEnabled: false,
       canonicalEnabled: false, associativeEnabled: false, agentId: "agent-a",
     });
-    const elapsed = Date.now() - t0;
+    assert.equal(budgetTimers, 1);
+    assert.equal(requestSignal, controller.signal);
+    assert.equal(requestSignal.aborted, true);
     assert.equal(memories.length, 3, "fell back to unreranked top-N");
-    assert.ok(elapsed < budgetMs * 3, `expected fallback within ~2x the ${budgetMs}ms budget, took ${elapsed}ms`);
   });
 
   it("a caller abort during rerank propagates instead of falling back", async () => {

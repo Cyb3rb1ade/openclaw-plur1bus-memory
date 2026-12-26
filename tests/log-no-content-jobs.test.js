@@ -85,7 +85,8 @@ describe("job result logs (U-1/U-2)", () => {
       const host = createStubHost();
       host.logger = logger;
       const out = await makeRunner(host)("feedback-report", { commandCtx: { agentId: "a", workspaceDir: dir } });
-      assert.ok(String(out).includes(MARK), "the job return value keeps the query");
+      assert.ok(!String(out).includes(MARK), `query leaked in cron JSON:\n${out}`);
+      assert.match(String(out), /"queriesWithBadRecall":\[\{"query":"textLen=\d+ sha=[0-9a-f]{12}","memoryId":"mem-1"/);
       const all = dump(calls);
       assert.match(all, /internal feedback-report\[a\]: .*"negativeCount":1/);
       assert.match(all, /"queriesWithBadRecall":\[\{"query":"textLen=\d+ sha=[0-9a-f]{12}","memoryId":"mem-1"/);
@@ -95,7 +96,7 @@ describe("job result logs (U-1/U-2)", () => {
     }
   });
 
-  it("auto-accept-stale logs error class and hash, not the DB error message", T, async () => {
+  it("auto-accept-stale logs and returns error class and hash, not the DB error message (N23-2-4)", T, async () => {
     const MARK = "zzdbfilterzz";
     const { calls, logger } = captureLogger();
     const host = createStubHost();
@@ -104,7 +105,8 @@ describe("job result logs (U-1/U-2)", () => {
       findUnconfirmedCritical: async () => { throw new Error(`query failed where text = '${MARK}'`); },
     };
     const out = await makeRunner(host, { memoryDbAdapter })("auto-accept-stale", { commandCtx: { agentId: "a" } });
-    assert.ok(String(out).includes(MARK), "the job return value keeps the error detail");
+    assert.ok(!String(out).includes(MARK), `error text leaked in cron JSON:\n${out}`);
+    assert.match(String(out), /Error textLen=\d+ sha=[0-9a-f]{12}/);
     const all = dump(calls);
     assert.match(all, /internal auto-accept-stale\[a\]: .*"errors":1/);
     assert.match(all, /findUnconfirmedCritical failed: Error textLen=\d+ sha=[0-9a-f]{12}/);

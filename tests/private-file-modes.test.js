@@ -55,7 +55,11 @@ describe("conflict-log permissions", { skip: SKIP, timeout: 30_000 }, () => {
     assert.equal(mode(dir) & 0o077, 0);
     const lines = readFileSync(file, "utf8").trim().split("\n");
     assert.equal(lines[0], "{\"old\":true}");
-    assert.equal(JSON.parse(lines[1]).newText, "private text");
+    const record = JSON.parse(lines[1]);
+    assert.ok(!lines[1].includes("private text"));
+    const evidence = join(dir, "conflict-evidence", record.evidenceId + ".json");
+    assert.equal(mode(evidence) & 0o077, 0);
+    assert.equal(JSON.parse(readFileSync(evidence, "utf8")).newText, "private text");
   });
 });
 

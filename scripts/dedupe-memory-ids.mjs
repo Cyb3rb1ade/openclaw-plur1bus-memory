@@ -51,26 +51,21 @@
  * sich rekonstruieren.
  */
 
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { homedir } from "node:os";
 
-import { safeAgentId, sqlString } from "../lib/sql-safety.js";
+import { openExistingMemories } from "../lib/providers/dimension-guard.js";
+import { sqlString } from "../lib/sql-safety.js";
+import { ROW_VERSION_FIELDS, rowVersionDifference } from "../lib/memory-columns.js";
 import { STORE_SCAN_LIMIT } from "../lib/store-limits.js";
+import { configuredWriterRoot, openclawStateDir, readPluginConfigFile } from "../lib/store-location.js";
 import { toPlainRow } from "./importance-phase1-reset.mjs";
+import { agentsToProcess } from "./lib/agent-tables.mjs";
+import { parseScriptArgs } from "./lib/cli-args.mjs";
+import { isMain } from "./lib/is-main.mjs";
 
-/**
- * Reihenfolge der Entscheidungsfelder für ein Duplikat-Paar. Das erste Feld,
- * das sich zwischen den beiden Zeilen unterscheidet, entscheidet — größerer
- * Wert gewinnt.
- */
-export const SELECTION_FIELD_ORDER = Object.freeze([
-  "lastDynamicsAt",
-  "lastStrengthenedAt",
-  "updatedAt",
-  "createdAt",
-  "retrievalCount",
-]);
+/** Reihenfolge der Entscheidungsfelder: dieselbe, nach der das Plugin beim Lesen die neuere Fassung nimmt. */
+export const SELECTION_FIELD_ORDER = ROW_VERSION_FIELDS;
 
 /**
  * Reine Auswahlregel für genau ein Duplikat-Paar (gleiche id, zwei aktive
@@ -83,18 +78,15 @@ export const SELECTION_FIELD_ORDER = Object.freeze([
  * der Aufrufer zählen kann, wie oft die Wahl beliebig war statt begründet.
  */
 export function selectSurvivingRow(rowA, rowB) {
-  for (const field of SELECTION_FIELD_ORDER) {
-    const a = Number(rowA?.[field] ?? 0);
-    const b = Number(rowB?.[field] ?? 0);
-    if (a !== b) {
-      const aWins = a > b;
-      return {
-        survivor: aWins ? rowA : rowB,
-        discarded: aWins ? rowB : rowA,
-        decidedBy: field,
-        arbitrary: false,
-      };
-    }
+  const difference = rowVersionDifference(rowA, rowB);
+  if (difference) {
+    const aWins = difference.order > 0;
+    return {
+      survivor: aWins ? rowA : rowB,
+      discarded: aWins ? rowB : rowA,
+      decidedBy: difference.field,
+      arbitrary: false,
+    };
   }
   return { survivor: rowA, discarded: rowB, decidedBy: null, arbitrary: true };
 }
@@ -116,52 +108,40 @@ export function findDuplicateGroups(rows) {
 }
 
 /**
- * ids, deren Duplikat-Gruppe nicht genau zwei aktive Zeilen hat. Die
- * Beweislage (main, bernhardine) zeigt ausschließlich Paare — eine
- * Dreiergruppe bräche diese Annahme, und "delete by id, eine Zeile
- * zurückschreiben" ist für diesen Fall nie geprüft. Lieber abbrechen als
- * einen ungetesteten Tie-Breaker erfinden.
+ * ids in mehreren Zeilen, die kein Paar aus genau zwei aktiven Zeilen sind,
+ * je mit den Status ihrer Zeilen: Dreiergruppen und jede Gruppe mit einer
+ * nicht-aktiven Zeile, auch eine aktive neben einer archivierten. Das Skript
+ * fasst sie nicht an: `delete("id = …")` träfe jede dieser Zeilen, und welche
+ * bleiben soll, entscheidet die Auswahlregel nur für zwei aktive Fassungen.
  */
-export function findNonPairGroupIds(groups) {
-  return groups.filter((group) => group.length !== 2).map((group) => group[0].id);
-}
-
-/**
- * ids, bei denen zusätzlich zu den aktiven Duplikaten noch eine nicht-aktive
- * Zeile (z. B. ein Tombstone) dieselbe id trägt. `delete("id = …")` löscht
- * jede Zeile mit dieser id, unabhängig vom Status — eine solche Zeile ginge
- * dabei unbemerkt verloren. Live geprüft (2026-09-19): kommt bei main und
- * bernhardine nicht vor, aber die Reparatur darf sich nicht stillschweigend
- * darauf verlassen, dass das so bleibt.
- */
-export function findStrayNonActiveIds(rows, groups) {
-  const dupIds = new Set(groups.map((group) => group[0].id));
-  const hits = new Set();
+export function findUnrepairableIds(rows) {
+  const statusesById = new Map();
   for (const row of Array.isArray(rows) ? rows : []) {
     if (!row) continue;
-    if (dupIds.has(row.id) && String(row.status ?? "active") !== "active") hits.add(row.id);
+    if (!statusesById.has(row.id)) statusesById.set(row.id, []);
+    statusesById.get(row.id).push(String(row.status ?? "active"));
   }
-  return [...hits];
+  return [...statusesById]
+    .filter(([, statuses]) => statuses.length > 2 || (statuses.length === 2 && statuses.some((status) => status !== "active")))
+    .map(([id, statuses]) => ({ id, statuses }));
 }
 
 /**
  * Baut den vollständigen Reparaturplan aus einem Zeilen-Snapshot: eine
  * Entscheidung je sauberem Duplikat-Paar, plus die ids, die die Annahmen
- * verletzen und deshalb NICHT angefasst werden.
+ * verletzen und deshalb NICHT angefasst werden. `groupCount` zählt beide;
+ * 0 heißt, dass jede id genau einmal vorkommt.
  */
 export function buildDedupePlan(rows) {
-  const groups = findDuplicateGroups(rows);
-  const nonPairIds = findNonPairGroupIds(groups);
-  const strayIds = findStrayNonActiveIds(rows, groups);
-  const anomalyIds = [...new Set([...nonPairIds, ...strayIds])];
-  const anomalySet = new Set(anomalyIds);
-  const decisions = groups
-    .filter((group) => group.length === 2 && !anomalySet.has(group[0].id))
+  const anomalies = findUnrepairableIds(rows);
+  const anomalyIds = new Set(anomalies.map((anomaly) => anomaly.id));
+  const decisions = findDuplicateGroups(rows)
+    .filter((group) => !anomalyIds.has(group[0].id))
     .map((group) => {
       const { survivor, discarded, decidedBy, arbitrary } = selectSurvivingRow(group[0], group[1]);
       return { id: group[0].id, survivor, discarded, decidedBy, arbitrary };
     });
-  return { groupCount: groups.length, decisions, anomalyIds };
+  return { groupCount: decisions.length + anomalies.length, decisions, anomalies };
 }
 
 /**
@@ -335,47 +315,22 @@ export async function repairGroup(table, id) {
 }
 
 function describeRow(row) {
-  const fields = SELECTION_FIELD_ORDER.map((f) => `${f}=${row[f] ?? 0}`).join(" ");
-  const text = String(row.text || "").replace(/\s+/g, " ").slice(0, 60);
-  return `${fields} text="${text}"`;
-}
-
-function openclawHome() {
-  return process.env.OPENCLAW_HOME || join(homedir(), ".openclaw");
-}
-
-/** Ohne explizit übergebene Agent-IDs alle Stores erfassen, wie backfill-manual-core-markers.mjs. */
-function discoverAgents(baseDbPath) {
-  if (!existsSync(baseDbPath)) return [];
-  return readdirSync(baseDbPath, { withFileTypes: true })
-    .filter((entry) => (
-      entry.isDirectory()
-      && !entry.isSymbolicLink()
-      && !entry.name.startsWith("_")
-      && (
-        existsSync(join(baseDbPath, entry.name, "memories.lance"))
-        || existsSync(join(baseDbPath, entry.name, "memories"))
-      )
-    ))
-    .map((entry) => entry.name);
+  return SELECTION_FIELD_ORDER.map((f) => `${f}=${row[f] ?? 0}`).join(" ");
 }
 
 function parseArgs(argv) {
-  const args = { apply: false, baseDbPath: null, exportDir: null, agents: [] };
-  for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === "--apply") args.apply = true;
-    else if (argv[i] === "--base-db-path" && argv[i + 1]) args.baseDbPath = argv[++i];
-    else if (argv[i] === "--export-dir" && argv[i + 1]) args.exportDir = argv[++i];
-    else if (!argv[i].startsWith("--")) args.agents.push(argv[i]);
-  }
-  return args;
+  const { values, positionals } = parseScriptArgs(argv, {
+    apply: { type: "boolean" }, "base-db-path": { type: "string" }, "export-dir": { type: "string" },
+  }, { positionals: Infinity });
+  return { apply: values.apply === true, baseDbPath: values["base-db-path"] ?? null, exportDir: values["export-dir"] ?? null, agents: positionals };
 }
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  const baseDbPath = args.baseDbPath || join(openclawHome(), "memory", "lancedb-namespaced");
+  const stateDir = openclawStateDir();
+  const baseDbPath = args.baseDbPath || configuredWriterRoot(readPluginConfigFile(stateDir), stateDir);
   const exportDir = args.exportDir || join(process.cwd(), "dedupe-exports");
-  const agentIds = args.agents.length > 0 ? args.agents : discoverAgents(baseDbPath);
+  const agentIds = agentsToProcess(args.agents, baseDbPath);
 
   if (agentIds.length === 0) {
     console.log(
@@ -389,12 +344,10 @@ async function main() {
   const lancedb = await import("@lancedb/lancedb");
   let failed = 0;
 
-  for (const rawAgentId of agentIds) {
-    const agentId = safeAgentId(rawAgentId);
+  for (const agentId of agentIds) {
     let table;
     try {
-      const db = await lancedb.connect(join(baseDbPath, agentId));
-      table = await db.openTable("memories");
+      ({ table } = await openExistingMemories(join(baseDbPath, agentId), lancedb));
     } catch (err) {
       console.log(`${agentId}: kein memories-Table (${err?.message || err})`);
       failed += 1;
@@ -423,14 +376,20 @@ async function main() {
 
     console.log(
       `${agentId}: ${plan.groupCount} Duplikat-Gruppe(n), ${plan.decisions.length} sauber (Paar), `
-      + `${plan.anomalyIds.length} Anomalie(n)`,
+      + `${plan.anomalies.length} Anomalie(n)`,
     );
     console.log(`   entschieden durch: ${JSON.stringify(decidedByCounts)} — beliebig (voll gleich): ${arbitraryCount}`);
-    if (plan.anomalyIds.length > 0) {
+    if (plan.anomalies.length > 0) {
       console.log(
-        `   ACHTUNG: ${plan.anomalyIds.length} Gruppe(n) verletzen die erwartete Form (kein sauberes `
-        + `Aktiv-Aktiv-Paar) — z. B. ${plan.anomalyIds.slice(0, 3).join(", ")}. Diese werden NICHT angefasst.`,
+        `   ACHTUNG: ${plan.anomalies.length} id(s) in mehreren Zeilen sind kein Paar aus zwei aktiven Zeilen. `
+        + "Diese werden NICHT angefasst, welche Zeile bleibt, muss von Hand entschieden werden:",
       );
+      for (const { id, statuses } of plan.anomalies) console.log(`   - id=${id} status=${statuses.join(",")}`);
+    }
+    if (plan.decisions.length === 0) {
+      console.log("   Kein Paar aus zwei aktiven Zeilen — nichts zu reparieren, nichts geschrieben.");
+      failed += 1;
+      continue;
     }
     console.log("   Beispiele:");
     for (const d of plan.decisions.slice(0, 5)) {
@@ -486,6 +445,6 @@ async function main() {
 }
 
 // Nur ausführen, wenn direkt aufgerufen — die Tests importieren die reinen Funktionen.
-if (process.argv[1] && process.argv[1].endsWith("dedupe-memory-ids.mjs")) {
+if (isMain(import.meta.url)) {
   process.exitCode = await main();
 }

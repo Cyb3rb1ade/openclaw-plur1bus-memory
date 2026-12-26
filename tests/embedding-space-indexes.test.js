@@ -6,7 +6,7 @@ import { afterEach, describe, it } from "node:test";
 import { runConversationReactivationRecall } from "../lib/conversation-reactivation-recall.js";
 import { getActiveEmbeddingSpace, isEmbeddingSpaceStale, setActiveEmbeddingSpace } from "../lib/embedding-space.js";
 import { parseObsidianCommandPlan } from "../lib/obsidian-mutation-policy.js";
-import { loadLinkIndex, loadLinkIndexAsync, saveLinkIndex, saveLinkIndexAsync } from "../lib/obsidian/link-index.js";
+import { loadLinkIndex, loadLinkIndexAsync, updateLinkIndex } from "../lib/obsidian/link-index.js";
 import { applySemanticLensToRecall, clearSemanticLensIndexCache } from "../lib/semantic-lens-index.js";
 import { buildSemanticLensIndex, saveSemanticLensIndex } from "../lib/semantic-lens-writer.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
@@ -43,7 +43,7 @@ describe("embedding-space stamps on derived indexes (7.27.0)", () => {
   it("writes no stamp and checks nothing without a registered space (7.26.1 behavior)", async () => {
     const vault = makeTempDir("space-none-");
     saveSemanticLensIndex(vault, buildSemanticLensIndex({ linkIndex: LINKS, records: ["a1", "a2", "a3"].map(row) }), { mutationPolicy: POLICY });
-    saveLinkIndex(vault, { version: "1", entries: LINKS.entries }, { mutationPolicy: POLICY });
+    await updateLinkIndex(vault, () => LINKS.entries, { mutationPolicy: POLICY });
     assert.equal(JSON.parse(readFileSync(join(vault, ".plur1bus", "semantic-lens-index.json"), "utf8")).embeddingSpace, undefined);
     assert.equal(JSON.parse(readFileSync(join(vault, ".plur1bus", "link-index.json"), "utf8")).embeddingSpace, undefined);
     assert.ok((await recall(vault)).lensMemories.length > 0);
@@ -53,7 +53,7 @@ describe("embedding-space stamps on derived indexes (7.27.0)", () => {
   it("an unstamped index from before 7.27 stays valid until the switch, then falls back to base recall", async () => {
     const vault = makeTempDir("space-legacy-");
     saveSemanticLensIndex(vault, buildSemanticLensIndex({ linkIndex: LINKS, records: ["a1", "a2", "a3"].map(row) }), { mutationPolicy: POLICY });
-    saveLinkIndex(vault, { version: "1", entries: LINKS.entries }, { mutationPolicy: POLICY });
+    await updateLinkIndex(vault, () => LINKS.entries, { mutationPolicy: POLICY });
     setActiveEmbeddingSpace({ space: OLD, switched: false });
     assert.ok((await recall(vault)).lensMemories.length > 0);
     assert.equal(Object.keys(loadLinkIndex(vault).entries).length, 3);
@@ -63,8 +63,8 @@ describe("embedding-space stamps on derived indexes (7.27.0)", () => {
     assert.deepEqual(stale.lensMemories, []);
     assert.equal(stale.memories.length, 1, "base recall is returned unchanged");
     const link = loadLinkIndex(vault);
-    assert.deepEqual(link.entries, {});
-    assert.deepEqual((await loadLinkIndexAsync(vault)).entries, {});
+    assert.deepEqual(Object.keys(link.entries), []);
+    assert.deepEqual(Object.keys((await loadLinkIndexAsync(vault)).entries), []);
   });
 
   it("stamps new writes; a rebuild in the new space is valid again and the old one comes back on switch-back", async () => {
@@ -75,7 +75,7 @@ describe("embedding-space stamps on derived indexes (7.27.0)", () => {
     setActiveEmbeddingSpace({ space: NEW, switched: true });
     assert.equal((await recall(vault)).reason, "stale_index");
     saveSemanticLensIndex(vault, buildSemanticLensIndex({ linkIndex: LINKS, records: ["a1", "a2", "a3"].map(row) }), { mutationPolicy: POLICY });
-    await saveLinkIndexAsync(vault, { ...loadLinkIndex(vault), entries: LINKS.entries }, { mutationPolicy: POLICY });
+    await updateLinkIndex(vault, () => LINKS.entries, { mutationPolicy: POLICY });
     assert.equal(JSON.parse(readFileSync(join(vault, ".plur1bus", "link-index.json"), "utf8")).embeddingSpace, NEW);
     // The Lens index cache is keyed by mtime and size; the stamps OLD and NEW have the same length, and the file system clock is
     // coarse, so on a loaded machine the rebuild can share the previous mtime. Real rebuilds are far apart; drop the cache here.

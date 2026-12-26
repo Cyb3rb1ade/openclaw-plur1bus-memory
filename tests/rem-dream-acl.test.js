@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
 import { buildRemPartition, buildSparseNeighborGraph, loadCandidateMemories, runRemDream, writeRemDreamToVault } from "../lib/dreaming/rem-dream.js";
 import { appendDreamEcho, loadFreshDreamEcho } from "../lib/dream-echo.js";
+import { createPlur1busCommandRunner } from "../engine/commands/plur1bus-command.js";
+import { createNeoStore } from "../lib/neo-arch.js";
 import { lightDream } from "../lib/dreaming/light-dream.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
-const NOW = Date.now();
+const NOW = Date.parse("2026-03-26T12:00:00Z");
+const RUN_AT = Date.parse("2026-03-30T01:00:00Z");
 const REQUEST_CONTEXT = Object.freeze({
   agentId: "agent-a",
   workspaceIdentity: "workspace:v1:workspace-a",
@@ -156,20 +159,17 @@ test("REM owner partitions have distinct run, completion, lock, and vault identi
   const rowsB = ["1", "2", "3"].map((id) => row(`owner-b-${id}`, `owner B material ${id}`, {
     scope: "user", workspaceKey: "", workspaceId: "", ownerUserId: ownerB.ownerUserId,
   }));
-  await runRemDream({ db: dbFor(rowsA), callLlm: async () => "{}", neoStore: sinkA.neoStore, partitionSink: sinkA, workspaceKey: "workspace-a", agentId: "agent-a", requestContext: REQUEST_CONTEXT, aclPartition: ownerA, force: false });
-  await runRemDream({ db: dbFor(rowsB), callLlm: async () => "{}", neoStore: sinkB.neoStore, partitionSink: sinkB, workspaceKey: "workspace-a", agentId: "agent-a", requestContext: ownerBContext, aclPartition: ownerB, force: false });
+  await runRemDream({ now: RUN_AT, db: dbFor(rowsA), callLlm: async () => "{}", neoStore: sinkA.neoStore, partitionSink: sinkA, workspaceKey: "workspace-a", agentId: "agent-a", requestContext: REQUEST_CONTEXT, aclPartition: ownerA, force: false });
+  await runRemDream({ now: RUN_AT, db: dbFor(rowsB), callLlm: async () => "{}", neoStore: sinkB.neoStore, partitionSink: sinkB, workspaceKey: "workspace-a", agentId: "agent-a", requestContext: ownerBContext, aclPartition: ownerB, force: false });
   assert.equal(completionKeys.length, 2);
   assert.notEqual(completionKeys[0], completionKeys[1]);
 });
 
-test("REM graph construction ignores a foreign vector neighbor before it can form an edge", async () => {
+test("REM graph construction never links a memory of another partition", async () => {
   const local = row("a1", "workspace-a material");
   const foreign = row("b1", "SECRET workspace-b vector neighbor", { workspaceKey: "workspace:v1:workspace-b" });
-  const edges = await buildSparseNeighborGraph([local], {
-    vectorSearch() { return { limit() { return { async toArray() { return [{ ...foreign, _distance: 0 }]; } }; } }; },
-  }, { requestContext: REQUEST_CONTEXT, minSimilarity: 0.5 });
-
-  assert.deepEqual(edges, []);
+  assert.deepEqual(await buildSparseNeighborGraph([local, foreign], { requestContext: REQUEST_CONTEXT, minSimilarity: 0.5 }), []);
+  assert.equal((await buildSparseNeighborGraph([local, { ...local, id: "a2" }], { requestContext: REQUEST_CONTEXT })).length, 2);
 });
 
 test("REM denies a missing owner context before any provider receives user-scoped material", async () => {
@@ -181,7 +181,7 @@ test("REM denies a missing owner context before any provider receives user-scope
   }));
   const calls = [];
 
-  const result = await runRemDream({
+  const result = await runRemDream({ now: RUN_AT,
     db: dbFor(rows),
     callLlm: async (messages) => { calls.push(messages); return "{}"; },
     neoStore: { hasCompletedRun: () => false, readPatterns: () => [], appendPatterns() {}, markRunCompleted() {} },
@@ -210,7 +210,7 @@ test("REM keeps the selected user ownership binding on its persisted dream memor
   const memoryStore = { aclBindings: partition, store: async (memory) => stored.push(memory) };
   const sink = makeSink(partition, { memoryStore, outputTarget: { aclBindings: partition, kind: "user", appendEcho() {} } });
 
-  const result = await runRemDream({
+  const result = await runRemDream({ now: RUN_AT,
     db: dbFor(rows),
     callLlm: async () => {
       call += 1;
@@ -246,7 +246,7 @@ test("REM reads last-week patterns with a requester and stamps new pattern visib
   const counters = {};
   const sink = makeSink(WORKSPACE_PARTITION, { counters });
   let call = 0;
-  const result = await runRemDream({
+  const result = await runRemDream({ now: RUN_AT,
     db: dbFor(rows),
     callLlm: async () => {
       call += 1;
@@ -318,6 +318,23 @@ test("REM workspace vault output retains the matching workspace ACL binding", (t
   assert.match(markdown, /scope: workspace/);
 });
 
+test("REM vault output leaves out confidential dreams and patterns", (t) => {
+  const workspaceDir = makeTempDir("plur1bus-rem-vault-");
+  t.after(() => rmSync(workspaceDir, { recursive: true, force: true }));
+  const aclBindings = WORKSPACE_PARTITION;
+  const pattern = (patternName, evidenceQuotes) => ({ patternName, trend: "neu", evidenceQuotes, aclBindings });
+  const output = writeRemDreamToVault({
+    weekOf: "2026-W01", patternsFound: 2, new: 2, stronger: 0, weaker: 0, disappeared: 0, aclPartition: aclBindings,
+    narrative: "Im Traum stand die Diagnose Depression an der Wand.",
+  }, [
+    pattern("Arztgespräche", ["Die Diagnose lautet Depression."]),
+    pattern("Garten", ["Die Tomaten sind reif."]),
+  ], { aclBindings, kind: "workspace", workspaceDir });
+  const markdown = readFileSync(output.path, "utf8");
+  assert.doesNotMatch(markdown, /Depression|Arztgespräche/);
+  assert.match(markdown, /### Garten \(neu\)[\s\S]*Tomaten/);
+});
+
 // ─── Fail-closed query-builder contract ────────────────────────────────────
 //
 // A positively identified schema is required before candidate reads. Query
@@ -358,7 +375,7 @@ test("REM candidate loading without where() fails closed with zero provider or d
   const counters = {};
   const sink = makeSink(WORKSPACE_PARTITION, { counters });
   let providerCalls = 0;
-  const result = await runRemDream({
+  const result = await runRemDream({ now: RUN_AT,
     db: dbForNoWhere(rows),
     callLlm: async () => { providerCalls += 1; return "{}"; },
     neoStore: sink.neoStore,
@@ -383,7 +400,7 @@ test("REM candidate loading with throwing where() fails closed with zero provide
   const counters = {};
   const sink = makeSink(WORKSPACE_PARTITION, { counters });
   let providerCalls = 0;
-  const result = await runRemDream({
+  const result = await runRemDream({ now: RUN_AT,
     db: dbForThrowingWhere(rows),
     callLlm: async () => { providerCalls += 1; return "{}"; },
     neoStore: sink.neoStore,
@@ -398,4 +415,139 @@ test("REM candidate loading with throwing where() fails closed with zero provide
   assert.equal(providerCalls, 0);
   assert.equal(counters.completed || 0, 0);
   assert.equal(counters.appended || 0, 0);
+});
+
+test("N29-2-7 REM uses local Mondays through DST and honors source time before creation time", async () => {
+  const { getPreviousWeekWindow } = await import("../lib/dreaming/rem-dream.js");
+  const { startMs, endMs } = getPreviousWeekWindow(new Date(RUN_AT), "Europe/Zurich");
+  assert.equal(new Date(startMs).toISOString(), "2026-03-22T23:00:00.000Z");
+  assert.equal(new Date(endMs + 1).toISOString(), "2026-03-29T22:00:00.000Z");
+  const rows = [
+    row("start", "a", { sourceTimestamp: startMs, createdAt: RUN_AT }),
+    row("end", "b", { sourceTimestamp: null, createdAt: endMs }),
+    row("later", "c", { sourceTimestamp: endMs + 1 }),
+    row("earlier", "d", { sourceTimestamp: startMs - 1 }),
+  ];
+  const candidates = await loadCandidateMemories(dbFor(rows), {
+    weekStartMs: startMs, endExclusive: endMs + 1, requestContext: REQUEST_CONTEXT, aclPartition: WORKSPACE_PARTITION,
+  });
+  assert.deepEqual(candidates.map(r => r.id).sort(), ["end", "start"]);
+});
+
+test("REM retains an unpadded completion key across the upgrade", async () => {
+  const sink = makeSink(WORKSPACE_PARTITION);
+  sink.neoStore.hasCompletedRun = key => key.endsWith(":2027-W2");
+  const sourceTimestamp = Date.parse("2027-01-13T12:00:00Z");
+  const rows = ["a", "b", "c"].map(id => row(id, id, { sourceTimestamp, createdAt: sourceTimestamp }));
+  const result = await runRemDream({
+    now: Date.parse("2027-01-19T12:00:00Z"), db: dbFor(rows), partitionSink: sink,
+    requestContext: REQUEST_CONTEXT, agentId: "agent-a", aclPartition: WORKSPACE_PARTITION,
+  });
+  assert.equal(result.reason, "already_processed");
+  assert.match(result.runKey, /:2027-W02$/);
+});
+
+test("a week without a reachable model stays open, one with unusable answers does not", async () => {
+  const week = async (callLlm, narrativeCfg) => {
+    const counters = {};
+    const sink = makeSink(WORKSPACE_PARTITION, { counters });
+    sink.neoStore.hasCompletedRun = () => false;
+    const { report } = await runRemDream({
+      now: RUN_AT, db: dbFor(["a", "b", "c"].map(id => row(id, id))), partitionSink: sink, logger: { warn() {} },
+      requestContext: REQUEST_CONTEXT, agentId: "agent-a", aclPartition: WORKSPACE_PARTITION,
+      narrativeCfg, patternLlmCfg: {}, narrativeLlmCfg: {}, callLlm,
+    });
+    return { patterns: report.patternsFound, unreachable: report.modelUnreachable, appended: counters.appended, completed: counters.completed };
+  };
+  const prompts = [];
+  const down = async ([message]) => { prompts.push(message.content); throw new Error("429"); };
+  const open = { patterns: 1, unreachable: true, appended: undefined, completed: undefined };
+  assert.deepEqual(await week(down, { enabled: false }), open);
+  assert.deepEqual(await week(down, { enabled: true, storeAsMemory: false, diary: false }), open);
+  assert.equal(prompts.length, 2, "no dream about patterns that were never analysed");
+  assert.deepEqual(await week(async () => "no JSON", { enabled: false }), { patterns: 1, unreachable: undefined, appended: 1, completed: 1 });
+});
+
+test("REM compares only the preceding week and never recycles disappearance records", async () => {
+  const sink = makeSink(WORKSPACE_PARTITION);
+  const old = { id: "previous", weekOf: "2026-W12", aclBindings: WORKSPACE_PARTITION, patternKey: "unrelated" };
+  sink.neoStore.readPatterns = () => [
+    old, old, { ...old, id: "older", weekOf: "2026-W11" }, { ...old, id: "gone", trend: "verschwunden" },
+  ];
+  const result = await runRemDream({
+    now: RUN_AT, db: dbFor(["a", "b", "c"].map(id => row(id, id))), partitionSink: sink,
+    requestContext: REQUEST_CONTEXT, agentId: "agent-a", aclPartition: WORKSPACE_PARTITION,
+    narrativeCfg: { enabled: false }, patternLlmCfg: {}, callLlm: async () => "{}",
+  });
+  assert.deepEqual(result.trends.filter(p => p.trend === "verschwunden").map(p => p.id), ["previous"]);
+});
+
+test("N59-F-2 /plur1bus dreaming reports the runs the scheduled job completed, per readable partition", async () => {
+  const root = makeTempDir("rem-status-");
+  const stores = new Map();
+  const createOwnerBoundNeoStore = partition => {
+    if (!stores.has(partition.key)) stores.set(partition.key, Object.freeze({ ...createNeoStore(root, `store-${stores.size}`), aclBindings: partition }));
+    return stores.get(partition.key);
+  };
+  const warnings = [];
+  const command = async memoryCtx => JSON.parse((await createPlur1busCommandRunner({
+    host: { logger: { info() {}, warn(line) { warnings.push(line); }, debug() {} } }, cfg: {}, dreamNarrativeCfg: { timezone: "Europe/Zurich" },
+    knownPlur1busActions: new Set(["dreaming"]), obsidianActionNames: new Set(), checkArgsLength: () => null,
+    parsePlur1busArgs: c => c.args.split(" "), isDestructiveAction: () => false, isSensitiveChatRead: () => true, checkAuth: () => null,
+    workspacePolicyGuard: { decision: () => ({ allowed: true }) }, resolveCommandLocale: () => ({ lang: "en" }), resolveDenialLocale: () => ({ lang: "en" }),
+    resolveRegisteredMemoryContext: () => memoryCtx, getNeoStore: () => createNeoStore(root, "chat"), createOwnerBoundNeoStore,
+    formatJsonCommandResult: value => ({ text: JSON.stringify(value) }),
+  })({ agentId: "agent-a", workspaceKey: "chat-key", args: "dreaming" }, [], {})).text).rem;
+
+  const before = await command(REQUEST_CONTEXT);
+  assert.equal(before.lastRun, null);
+  assert.equal(before.nextRun, "pending");
+  assert.deepEqual(before.partitions.map(p => [p.scope, p.status]), [["agent-private", "pending"], ["workspace", "pending"]]);
+
+  // The job runs once per partition, for the week that ended last Sunday.
+  const { buildRemPartitions, getPreviousWeekWindow, remWorkspaceKey } = await import("../lib/dreaming/rem-dream.js");
+  const { startMs, weekOf } = getPreviousWeekWindow(new Date(), "Europe/Zurich");
+  const complete = async (partition, requestContext) => {
+    const bindings = { scope: partition.scope, workspaceKey: partition.workspaceIdentity, workspaceId: partition.workspaceIdentity, ownerUserId: partition.ownerUserId };
+    const rows = ["a", "b", "c"].map(id => row(id, id, { ...bindings, createdAt: startMs + 1000, sourceTimestamp: startMs + 1000 }));
+    const neoStore = createOwnerBoundNeoStore(partition);
+    const result = await runRemDream({
+      db: dbFor(rows), requestContext, agentId: "agent-a", aclPartition: partition, workspaceKey: remWorkspaceKey(partition),
+      partitionSink: { aclBindings: partition, neoStore, outputTarget: { aclBindings: partition, kind: partition.scope } },
+      narrativeCfg: { enabled: false, timezone: "Europe/Zurich" }, patternLlmCfg: {}, callLlm: async () => "{}", logger: { debug() {}, info() {}, warn() {} },
+    });
+    assert.ok(result.report || result.runKey, JSON.stringify(result));
+    assert.equal(Object.keys(neoStore.readRunState().completed).length, 1);
+  };
+  const [agentPrivate, user, workspace] = buildRemPartitions(REQUEST_CONTEXT);
+  await complete(agentPrivate, REQUEST_CONTEXT);
+  const partly = await command(REQUEST_CONTEXT);
+  assert.equal(partly.lastRun.weekOf, weekOf);
+  assert.ok(partly.lastRun.completedAt);
+  assert.equal(partly.nextRun, "pending");
+  assert.deepEqual(partly.partitions.map(p => p.status), ["completed", "pending"]);
+  await complete(workspace, REQUEST_CONTEXT);
+  assert.equal((await command(REQUEST_CONTEXT)).nextRun, "already completed this week");
+
+  // Another reader sees neither the workspace partition nor any identity.
+  await complete(user, REQUEST_CONTEXT);
+  assert.deepEqual((await command(REQUEST_CONTEXT)).partitions.map(p => p.scope), ["agent-private", "user", "workspace"]);
+  const foreign = await command({ ...REQUEST_CONTEXT, userPrincipal: "user:v1:" + "b".repeat(64), workspaceIdentity: "workspace:v1:workspace-b" });
+  assert.deepEqual(foreign.partitions.map(p => [p.scope, p.status]), [["agent-private", "completed"], ["workspace", "pending"]]);
+  assert.doesNotMatch(JSON.stringify(await command(REQUEST_CONTEXT)), /workspace-a|user:v1/);
+
+  writeFileSync(createOwnerBoundNeoStore(workspace).paths.runs, "{");
+  const damaged = await command(REQUEST_CONTEXT);
+  assert.equal(damaged.partitions.at(-1).status, "unreadable");
+  assert.equal(damaged.nextRun, "unknown");
+  assert.equal(warnings.length, 1);
+  assert.doesNotMatch(warnings[0], /workspace-a/);
+});
+
+test("N59-F-2 a run finished under the unpadded week key still counts", async () => {
+  const { remRunWindow } = await import("../lib/dreaming/rem-dream.js");
+  const window = remRunWindow({ partition: WORKSPACE_PARTITION, agentId: "agent-a", now: Date.parse("2027-01-19T12:00:00Z") });
+  const base = `rem:workspace:v1:workspace-a:agent-a:${WORKSPACE_PARTITION.key}:2027-W`;
+  assert.deepEqual(window.runKeys, [base + "02", base + "2"]);
+  assert.equal(window.runKey, base + "02");
 });

@@ -52,13 +52,12 @@ test("unchanged rows do not use up the nightly budget, new rows behind them are 
   mkdirSync(join(vault, ".plur1bus"), { recursive: true });
   writeFileSync(join(vault, ".plur1bus", "link-index.json"), JSON.stringify({ version: 1, entries }));
 
-  let searches = 0;
+  let scans = 0;
   const db = {
     async *scanActiveBatches({ batchSize, withVectors }) {
-      assert.equal(withVectors, true, "discovery must request vectors");
+      if (withVectors) scans += 1;
       for (let i = 0; i < rows.length; i += batchSize) yield rows.slice(i, i + batchSize);
     },
-    async search() { searches += 1; return []; },
   };
   const result = await runSemanticDiscoveryBatches({
     db,
@@ -71,7 +70,7 @@ test("unchanged rows do not use up the nightly budget, new rows behind them are 
 
   assert.equal(result.processed, 50);
   assert.equal(result.unchanged, 1150);
-  assert.equal(searches, 50);
+  assert.equal(scans, 2, "one pass over the rows, one for the 50 searches");
   const written = JSON.parse(readFileSync(join(vault, ".plur1bus", "link-index.json"), "utf8"));
   assert.equal(Object.keys(written.entries).length, 1200);
 });

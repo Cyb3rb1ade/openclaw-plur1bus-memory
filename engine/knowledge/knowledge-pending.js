@@ -5,15 +5,17 @@
  * imports what the host registration still uses and re-exports the public names.
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { computeContentHash, isKnowledgePromoted } from "../../lib/jobs/schicht15-tracker.js";
+import { createHash } from "node:crypto";
+import { lstatSync, readdirSync, unlinkSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { stripFrontmatter, withFrontmatter } from "../../lib/frontmatter.js";
+import { readSourceMemoryIds, stripFrontmatter, withFrontmatter } from "../../lib/frontmatter.js";
 import { LLM_RESULT_CACHE_PURPOSES } from "../../lib/llm-result-cache.js";
 import { tryAcquireOwnedLock } from "../../lib/registry-lock.js";
 import { dbg } from "../runtime/debug-log.js";
 import { callLlm, withDeterministicLlmContext } from "../runtime/llm-calls.js";
 import { writeFileAtomicSync } from "../../lib/atomic-file.js";
-import { resolveInside } from "../../lib/sql-safety.js";
+import { appendJsonlLines, resolveInside } from "../../lib/sql-safety.js";
 
 // ============================================================================
 // Curation-Log
@@ -23,8 +25,8 @@ function appendCurationLog(workspaceDir, agentId, entry) {
   try {
     const dir = join(workspaceDir, ".adaptive-learning");
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-    appendFileSync(join(dir, "curation-log.jsonl"), JSON.stringify(entry) + "\n", "utf8");
-  } catch (_) { /* non-blocking — log errors silently */ }
+    appendJsonlLines(join(dir, "curation-log.jsonl"), [entry]);
+  } catch (err) { dbg(err); /* non-blocking */ }
 }
 
 // ============================================================================
@@ -46,7 +48,7 @@ function normalizeKnowledgePending(raw) {
   const pending = [];
   if (Array.isArray(raw?.pending)) {
     for (const item of raw.pending) {
-      if (!item?.sourceAgent || !item?.memoryId) continue;
+      if (!item?.memoryId || (!item.sourceAgent && item.reason !== "legacy-pending-id")) throw new Error("Invalid pending memory");
       pending.push({
         key: item.key || pendingKey(item.sourceAgent, item.memoryId),
         sourceAgent: item.sourceAgent,
@@ -109,12 +111,53 @@ function releaseKnowledgePendingLock(handle) {
   try { handle?.release(); } catch (_e) { dbg(_e); }
 }
 
-function readKnowledgePendingUnlocked(workspaceDir) {
+const retryName = body => "knowledge-retry-" + createHash("sha256").update(body).digest("hex") + ".json";
+
+function deferPending(workspaceDir, memory) {
+  const dir = resolveInside(workspaceDir, ".adaptive-learning");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const body = JSON.stringify({ sourceAgent: memory.sourceAgent, memoryId: memory.memoryId,
+    category: memory.category, importance: memory.importance, reason: memory.reason, queuedAt: new Date().toISOString() });
+  writeFileAtomicSync(resolveInside(dir, retryName(body)), body);
+}
+
+function readKnowledgePendingUnlocked(workspaceDir, { drain = false } = {}) {
+  const dir = resolveInside(workspaceDir, ".adaptive-learning");
+  let raw;
   try {
-    const p = resolveInside(workspaceDir, ".adaptive-learning", KNOWLEDGE_PENDING_FILE);
-    if (existsSync(p)) return normalizeKnowledgePending(JSON.parse(readFileSync(p, "utf8")));
-  } catch (_e) { dbg(_e); }
-  return normalizeKnowledgePending({});
+    raw = JSON.parse(readFileSync(resolveInside(workspaceDir, ".adaptive-learning", KNOWLEDGE_PENDING_FILE), "utf8"));
+    if ((!Array.isArray(raw?.pending) && !Array.isArray(raw?.pendingMemoryIds))
+        || (raw.pending != null && !Array.isArray(raw.pending))
+        || (raw.pendingMemoryIds != null && !Array.isArray(raw.pendingMemoryIds))) throw new Error("Invalid pending queue");
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    raw = {};
+  }
+  const state = normalizeKnowledgePending(raw);
+  if (!existsSync(dir)) return state;
+  const consumed = [];
+  for (const name of readdirSync(dir).sort()) {
+    if (!/^knowledge-retry-[a-f0-9]{64}\.json$/.test(name)) continue;
+    const path = join(dir, name);
+    if (!lstatSync(path).isFile()) continue;
+    const body = readFileSync(path, "utf8");
+    if (name !== retryName(body)) throw new Error("Invalid pending retry");
+    const entry = JSON.parse(body);
+    const key = pendingKey(entry.sourceAgent, entry.memoryId);
+    if (!state.pending.some(item => item.key === key)) {
+      if (state.pending.length >= KNOWLEDGE_PENDING_CAP) continue;
+      state.pending.push({ ...entry, key });
+      state.lastStoreAt = entry.queuedAt;
+    }
+    consumed.push({ path, name });
+  }
+  if (!consumed.length) return state;
+  if (!drain) return normalizeKnowledgePending(state);
+  const written = writeKnowledgePendingUnlocked(workspaceDir, state);
+  for (const { path, name } of consumed) {
+    if (lstatSync(path).isFile() && name === retryName(readFileSync(path, "utf8"))) unlinkSync(path);
+  }
+  return written;
 }
 
 function writeKnowledgePendingUnlocked(workspaceDir, state) {
@@ -130,9 +173,10 @@ function readKnowledgePending(workspaceDir) {
   let pendingLock = null;
   try {
     pendingLock = acquireKnowledgePendingLock(workspaceDir);
-    return readKnowledgePendingUnlocked(workspaceDir);
-  } catch (_) {
-    return normalizeKnowledgePending({});
+    return readKnowledgePendingUnlocked(workspaceDir, { drain: true });
+  } catch (error) {
+    dbg(error);
+    return { ...normalizeKnowledgePending({}), unavailable: true };
   } finally {
     releaseKnowledgePendingLock(pendingLock);
   }
@@ -149,12 +193,37 @@ function readKnowledgePendingSnapshot(workspaceDir, { readOnly = false } = {}) {
   return readOnly ? readKnowledgePendingUnlocked(workspaceDir) : readKnowledgePending(workspaceDir);
 }
 
-function trackKnowledgePending(workspaceDir, memory) {
+/**
+ * Check ID and content under the host key and the directory used by scheduled runs.
+ * @param {string} workspaceDir
+ * @param {string|undefined} workspaceKey
+ * @param {string} agentId
+ * @param {string} memoryId
+ * @param {object} [row]
+ * @returns {boolean}
+ */
+export function alreadyPromoted(workspaceDir, workspaceKey, agentId, memoryId, row) {
+  const hash = computeContentHash(row);
+  const key = workspaceKey || workspaceDir;
+  return isKnowledgePromoted(workspaceDir, key, agentId, memoryId, hash)
+    || (key !== workspaceDir && isKnowledgePromoted(workspaceDir, workspaceDir, agentId, memoryId, hash));
+}
+
+/** @returns {boolean} True if queued or promoted, false if deferred or time-limited. */
+function trackKnowledgePending(workspaceDir, memory, row, workspaceKey = workspaceDir) {
   let pendingLock = null;
   try {
     if (!memory?.sourceAgent || !memory?.memoryId) return;
+    if (Number(row?.expiresAt) > 0) return false;
+    if (memory.reason !== "knowledge-align" && alreadyPromoted(workspaceDir, workspaceKey,
+      memory.sourceAgent, memory.memoryId, row)) return true;
     pendingLock = acquireKnowledgePendingLock(workspaceDir);
-    const state = readKnowledgePendingUnlocked(workspaceDir);
+    const state = readKnowledgePendingUnlocked(workspaceDir, { drain: true });
+    if (state.pending.some(item => item.key === pendingKey(memory.sourceAgent, memory.memoryId))) return true;
+    if (state.pending.length >= KNOWLEDGE_PENDING_CAP) {
+      deferPending(workspaceDir, memory);
+      return false;
+    }
     const entry = {
       key: pendingKey(memory.sourceAgent, memory.memoryId),
       sourceAgent: memory.sourceAgent,
@@ -164,23 +233,15 @@ function trackKnowledgePending(workspaceDir, memory) {
       category: memory.category || "fact",
       importance: Number(memory.importance ?? 0.5),
     };
-    state.pending = [...state.pending.filter(it => it.key !== entry.key), entry];
-    state.lastStoreAt = new Date().toISOString();
-    const written = writeKnowledgePendingUnlocked(workspaceDir, state);
-    if ((written.pendingOverflowCount || 0) > 0) {
-      appendCurationLog(workspaceDir, memory.sourceAgent, {
-        event: "knowledge_pending.overflow",
-        timestamp: new Date().toISOString(),
-        agentId: memory.sourceAgent,
-        memoryId: memory.memoryId,
-        text: "",
-        category: memory.category || "fact",
-        origin: "system",
-        reason: `pending_cap:${KNOWLEDGE_PENDING_CAP}, overflow:${written.pendingOverflowCount}`,
-        relatedId: null,
-      });
-    }
-  } catch (_e) { dbg(_e); }
+    state.pending.push(entry);
+    state.lastStoreAt = entry.queuedAt;
+    writeKnowledgePendingUnlocked(workspaceDir, state);
+    return true;
+  } catch (error) {
+    dbg(error);
+    deferPending(workspaceDir, memory);
+    return false;
+  }
   finally { releaseKnowledgePendingLock(pendingLock); }
 }
 
@@ -190,7 +251,7 @@ function removeKnowledgePending(workspaceDir, removeKeys, removeLegacyIds = []) 
     const keys = new Set(removeKeys || []);
     const legacy = new Set(removeLegacyIds || []);
     pendingLock = acquireKnowledgePendingLock(workspaceDir);
-    const state = readKnowledgePendingUnlocked(workspaceDir);
+    const state = readKnowledgePendingUnlocked(workspaceDir, { drain: true });
     state.pending = state.pending.filter(item => !keys.has(item.key) && !(item.sourceAgent === null && legacy.has(item.memoryId)));
     state.lastUpdateAt = new Date().toISOString();
     writeKnowledgePendingUnlocked(workspaceDir, state);
@@ -214,7 +275,7 @@ function markKnowledgePendingVerifyFailures(workspaceDir, keys, maxFailures = 3)
     const wanted = new Set(keys || []);
     if (wanted.size === 0) return { dropped };
     pendingLock = acquireKnowledgePendingLock(workspaceDir);
-    const state = readKnowledgePendingUnlocked(workspaceDir);
+    const state = readKnowledgePendingUnlocked(workspaceDir, { drain: true });
     const kept = [];
     for (const item of state.pending) {
       if (!wanted.has(item.key)) { kept.push(item); continue; }
@@ -257,15 +318,12 @@ async function updateKnowledgeMd(workspaceDir, text, category, importance, llmCf
   } catch (_e) { dbg(_e); }
 
   // Strip frontmatter before sending to LLM (LLM should not touch it)
-  const { frontmatter: existingFm, body: currentBody } = stripFrontmatter(currentContent);
-  let mergedSources = sourceMemoryIds || [];
-  if (existingFm) {
-    const m = existingFm.match(/source_memories:\s*\n((?:\s+-\s+.+\n?)*)/);
-    if (m) {
-      const oldIds = m[1].split("\n").map(l => l.replace(/^\s+-\s+/, "").trim()).filter(Boolean);
-      mergedSources = [...new Set([...oldIds, ...mergedSources])];
-    }
+  const { body: currentBody } = stripFrontmatter(currentContent);
+  const storedSources = readSourceMemoryIds(currentContent);
+  if (storedSources.invalid) {
+    throw new Error("KNOWLEDGE.md has an unreadable source_memories list; file left unchanged");
   }
+  const mergedSources = [...new Set([...storedSources.ids, ...(sourceMemoryIds || [])])];
 
   const today = new Date().toISOString().slice(0, 10);
 

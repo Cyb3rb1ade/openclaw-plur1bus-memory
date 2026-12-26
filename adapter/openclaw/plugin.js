@@ -21,10 +21,11 @@
 
 import { handleObsidianBridgeCommand } from "../../lib/obsidian-control-room.js";
 import { resolveDefaultArchiveDir, shareCard } from "../../lib/telegram-commands/memory-edit.js";
+import { ownerPeerId } from "../../lib/recall-context.js";
 import { setHostSdkLoader } from "../../lib/host-sdk-loader.js";
 import { loadOpenClawPluginSdkRuntime } from "../../lib/setup/feature-cron-plugin-runtime.js";
 import { reconcileUnsafeDirectCronsWithService, runDeferredFeatureCronBootstrap, inspectCronNativeCapabilities, makeReactionsCapabilityChecker, resolveNeoHooksConfig } from "./host-probes.js";
-import { t } from "../../lib/i18n.js";
+import { resolveReplyLanguage, t } from "../../lib/i18n.js";
 import { checkWikiAuth, parseWikiCommandInput, runWikiCommand } from "../../lib/wiki-command.js";
 import { describeDirectSessionRoute as describeOperatorDirectSession } from "../../lib/memory-request-context.js";
 import { safeAgentId } from "../../lib/sql-safety.js";
@@ -34,6 +35,8 @@ import { withLlmCallContext } from "../../lib/llm-result-cache.js";
 import { completePendingReplyOutcomes, lastMessageText, recordAgentReplyForOutcome, sessionKeyFrom } from "../../lib/reply-outcome-tracking.js";
 import { createGroupAddressFacts, registerGroupAddressObserver, registerTurnRouteHooks } from "./register-turn-route.js";
 import { registerMaintenanceHook } from "./register-maintenance-hook.js";
+import { scheduleReplyFeedback } from "../../engine/recall/namespace-recall.js";
+import { createTurnPrincipalResolver } from "./turn-principal.js";
 import { registerRecallHook } from "./register-recall-hook.js";
 import { agentContextFromCommand } from "./turn-principal.js";
 import { registerCaptureHook } from "./register-capture-hook.js";
@@ -46,7 +49,7 @@ import { registerGatewayShutdownServices, registerNeoServiceLifecycle, registerN
 import { registerRecallPrewarm } from "./register-recall-prewarm.js";
 import { registerLocalDecision } from "./register-local-decision.js";
 import { registerLocalInference } from "./register-local-inference.js";
-import { createMediaWorkerBridge, registerMediaWorker } from "./register-media-worker.js";
+import { createMediaWorkerBridge, createSessionOwnerProof, registerMediaWorker } from "./register-media-worker.js";
 import { registerReminderDelivery } from "./register-reminder-delivery.js";
 import { registerReminderQuestions } from "./register-reminder-questions.js";
 import { createProvedTurnPrincipals } from "./proved-turn-principals.js";
@@ -54,7 +57,7 @@ import { CORRECTION_PREVIEW_CHARS } from "../../engine/runtime/constants.js";
 import { callLlm } from "../../engine/runtime/llm-calls.js";
 import { makeQuerySummarizer } from "../../engine/runtime/env-config.js";
 import { applyEpistemicStatusToLanceDb } from "../../engine/store/memory-db.js";
-import { buildMaintenanceNudges, completePendingConfirmation, findNeoRecord, guardUnsafeDirectCronTurn, parseConfirmationCommand, rememberPendingConfirmation, resolveConfirmationIdentity } from "../../engine/commands/command-helpers.js";
+import { buildMaintenanceNudges, completePendingConfirmation, findNeoRecord, guardUnsafeDirectCronTurn, parseConfirmationCommand, rememberPendingConfirmation, resolveConfirmationIdentity, workspaceUnavailableReply } from "../../engine/commands/command-helpers.js";
 import { createEngine } from "../../engine/create-engine.js";
 import { internalsOf } from "../../engine/internals.js";
 import { createHostServices } from "../../lib/host-services.js";
@@ -64,6 +67,7 @@ import { observeAfterthoughtActivity } from "../../lib/afterthought-reflection.j
 import { createAfterthoughtHost } from "./afterthought-host.js";
 import { createOpenClawSkillWorkshopClient } from "../../lib/setup/skill-workshop-plugin-runtime.js";
 import { createOpenClawEmbeddingSelectionMutator, createOpenClawEmbeddingSelectionReader } from "../../lib/reembedding/runtime-config.js";
+import { isSwitchedOff } from "../../lib/workspace-policy-guard.js";
 import { deliverCriticalButtonPush } from "../../lib/critical-button-delivery.js";
 import { boundTelegramAccountId } from "../../lib/setup/feature-cron-plan.js";
 import { warnIfStoreInsideHarnessHome } from "../../lib/setup/harness-coexistence.js";
@@ -188,6 +192,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
       // 7.18.25: Nachgedanken nach Gesprächsruhe lesen und beliefern die
       // Originalsitzung über die öffentlichen Session-Laufzeiten des Hosts
       // (engine/jobs/internal-job-bodies.js, Job "afterthought").
+      ...(typeof api.callApi === "function" ? { callApi: api.callApi.bind(api) } : {}),
       createAfterthoughtHost: ({ agentId, workspaceDir }) => createAfterthoughtHost({ api, agentId, workspaceDir }),
       // MemoryOps archive-first backups stay where /forget and /correct have
       // always put them (~/.openclaw/memory/_archive, or under OPENCLAW_HOME).
@@ -203,15 +208,17 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
         const cronDelivery = typeof commandCtx?.resolveCronDelivery === "function"
           ? await commandCtx.resolveCronDelivery()
           : null;
+        const accountId = boundTelegramAccountId(agentId, api.config);
         return deliverCriticalButtonPush({
           agentId,
           result,
           config: api.config,
-          delivery: cronDelivery
-            ? { ...cronDelivery, accountId: cronDelivery.accountId || boundTelegramAccountId(agentId, api.config) }
+          delivery: cronDelivery && accountId && (!cronDelivery.accountId || cronDelivery.accountId === accountId)
+            ? { ...cronDelivery, accountId }
             : null,
           loadAdapter: (channel) => api.runtime?.channel?.outbound?.loadAdapter?.(channel),
           warning,
+          lang: rawPluginConfig.language === "en" ? "en" : "de",
           logger: host.logger,
         });
       },
@@ -234,7 +241,6 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
     baseDbPath,
     bridgeService,
     cfg,
-    closeResources,
     experienceGate,
     collectSkillWorkshopDashboard,
     commandBodies,
@@ -304,7 +310,8 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
     sharedMemoryPool,
     skillActivationDeps,
     skillDefaultMutator,
-    hostSkillWorkshopState,
+    skillLedgerDirForAgent,
+    skillWorkshopSync,
     temporalContextEnabled,
     turnRouteState,
     vectorDim,
@@ -333,6 +340,9 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
   // The media worker (option): null unless `mediaSpace.enabled` and a fully registered gateway; its lifecycle is registered with the others.
   const mediaWorker = registerMediaWorker({
     api, cfg, host, stateRoot: baseDbPath, mediaSpaceHandle, localInference: localInferenceRuntime, bridge: mediaWorkerBridge, logger: host.logger,
+    provePrincipal: createSessionOwnerProof({ owners: () => cfg.recall?.contextWeighting?.owners, hostConfig: () => host.config?.() ?? null }),
+    // The maintenance gate is the worker's own.
+    isWorkspaceOff: (job) => isSwitchedOff(automaticWorkspacePolicyDecision({}, job)),
   });
   const reminderDecisionRuntime = registerLocalDecision({
     api, cfg, stateRoot: baseDbPath, logger: host.logger, instance: () => localInferenceRuntime?.runtime() ?? null,
@@ -344,6 +354,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
   const reminderDelivery = registerReminderDelivery({
     api, host, cfg, pool, baseDbPath, automaticWorkspacePolicyDecision,
   });
+  internals.bindReminderDispatch?.(reminderDelivery.canDispatch);
   let legacyReminderHandler;
   const askReminderQuestion = registerReminderQuestions({
     api, host, cfg, pool, baseDbPath, reminderDelivery,
@@ -399,6 +410,22 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
     const registerPluginCommand = (spec) => {
       if (spec && typeof spec.name === "string" && typeof spec.handler === "function") {
         pluginCommandHandlers.set(spec.name.toLowerCase(), spec);
+        // A chat gets an answer it can act on. Cron and operator calls keep the error.
+        return api.registerCommand({ ...spec, handler: async (hostCtx, ...rest) => {
+          // The host passes no language. Wiki, Obsidian and denials read it from the context.
+          const commandCtx = rawPluginConfig.language
+            ? { ...hostCtx, lang: resolveReplyLanguage(hostCtx, rawPluginConfig.language) }
+            : hostCtx;
+          try {
+            return await spec.handler(commandCtx, ...rest);
+          } catch (error) {
+            const reply = !agentContextFromCommand(commandCtx).background
+              && workspaceUnavailableReply(error, resolveCommandLocale(commandCtx));
+            if (!reply) throw error;
+            host.logger.warn(`memory-lancedb-namespaced: /${spec.name} refused: ${describeError(error)}`);
+            return reply;
+          }
+        } });
       }
       return api.registerCommand(spec);
     };
@@ -412,7 +439,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
       // session key must name a direct chat of the requested agent; the
       // handler's own authorization (allowedUserIds, confirmations) applies
       // unchanged, so this grants nothing the chat owner could not do.
-      const runOperatorCommand = async ({ agentId, sessionKey, command, locale, gatewayClientScopes = [] }) => {
+      const runOperatorCommand = async ({ agentId, sessionKey, command, locale, gatewayClientScopes = [], skipMorningCard }) => {
         const trimmed = String(command || "").trim();
         const match = /^\/([A-Za-z0-9_-]+)(?:@\S+)?(?:\s+([\s\S]*))?$/.exec(trimmed);
         if (!match) throw new Error("command must look like /name [args]");
@@ -436,6 +463,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
           config: api.config,
           args: (match[2] || "").trim(),
           commandBody: trimmed,
+          ...(skipMorningCard ? { skipMorningCard: true } : {}),
           origin: "operator",
           source: "cli",
           // The Gateway client's own scopes (fail-closed: none given = none held).
@@ -450,6 +478,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
           || "";
         if (operatorLang) commandCtx.lang = operatorLang;
         const result = await spec.handler(commandCtx);
+        if (result?.reviewRun) return result; // Preserve the internal review outcome for native crons.
         const text = typeof result === "string" ? result : result?.text;
         return {
           text: typeof text === "string" && text.length > 0 ? text : "NO_REPLY",
@@ -475,6 +504,8 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
         checkAuth,
         resolveDenialLocale,
         resolveRegisteredMemoryContext,
+        resolveEnabledMemoryContext,
+        commandOriginGate,
       } = registerChatCommands({
         CORRECTION_PREVIEW_CHARS,
         activeEmbeddingFingerprintId,
@@ -485,6 +516,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
         collectSkillWorkshopDashboard,
         completePendingConfirmation,
         configuredObsidianWorkspaces,
+        contextWeightingCfg: internals.contextWeightingCfg,
         confirmationIndex,
         confirmationStore,
         controlHealth,
@@ -513,6 +545,8 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
         localInferenceRuntime,
         mediaWorker,
         mediaSpaceHandle,
+        previewLinkedMedia: internals.memoryWrite.previewLinkedMedia,
+        memoriesOfMessage: internals.memoryWrite.memoriesOfMessage,
         namespaceLayout,
         normalizedEmbeddingCfg,
         obsidianVaultsConfirmed,
@@ -541,10 +575,12 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
         resolveConfirmationIdentity,
         runOperatorCommand,
         runPlur1busCommand,
+        sensitivityStore: internals.sensitivityStore,
         sharedMemoryPool,
         skillActivationDeps,
         skillDefaultMutator,
-        hostSkillWorkshopState,
+        skillLedgerDirForAgent,
+        skillWorkshopSync,
         vectorDim,
         workspacePolicyGuard,
         workspacePolicyStore,
@@ -580,7 +616,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
             };
           }
 
-          const memoryCtx = await resolveRegisteredMemoryContext(ctx);
+          const memoryCtx = await resolveEnabledMemoryContext(ctx);
           const requestNow = Date.now();
           const denied = checkWikiAuth(memoryCtx, cfg, {
             destructive: parsed.destructive,
@@ -602,6 +638,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
             now: requestNow,
             workspaceDir: memoryCtx.workspaceDir,
             workspaceAliases: memoryWorkspaceAliases,
+            originGate: commandOriginGate(ctx, memoryCtx),
             // 7.26.0: der Wiki-LLM-Aufruf folgt der Stufe des Agenten (merging).
             llmCfg: (experienceGate ? experienceGate.enabled(wikiAgentId, "merging", mergingEnabled) : mergingEnabled) ? withLlmCallContext(
               wikiLlmCfg,
@@ -665,7 +702,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
             onReminderSaved: reminderDelivery.onSaved,
             onReminderQuestion: askReminderQuestion && (async (question) => {
               const send = await askReminderQuestion(question);
-              if (!send) return;
+              if (!send) return false;
               if (capturing) sends.push(send);
               else await send(); // A write that settles after capture timed out is cancelled by its signal.
             }),
@@ -724,9 +761,15 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
           sessionKey: sessionKeyFrom(event, ctx),
           workspaceKey: ctx?.workspaceKey || ctx?.workspaceDir || null,
           replyText: event.prompt,
-          dbPool: pool,
           applyDynamics: true,
-          dynamicsScheduler: (run, meta) => replyOutcomeDynamics.enqueue(outcomeAgentId, run, meta),
+          prepareReplyFeedback: async (pending, feedback) => {
+            if (!getMemoryTurnRoutes || feedback === "neutral") return;
+            const { memoryCtx } = await createTurnPrincipalResolver(internals.recallContext)(event, ctx);
+            scheduleReplyFeedback({
+              ...internals.recallContext, pool, sharedMemoryPool, workspacePolicyGuard,
+              createPartitionScopedDb: internals.createPartitionScopedDb, logger: host.logger,
+            }, memoryCtx, pending, feedback, (run, meta) => replyOutcomeDynamics.enqueue(outcomeAgentId, run, meta));
+          },
           logger: host.logger,
           maxAgeMs: replyOutcomeMaxAgeMs,
           maxMemoryIds: replyOutcomeMaxMemoryIds,
@@ -746,7 +789,15 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
     });
   }
 
-  if (getMemoryTurnRoutes) {
+  // An owner can use private questions even with all recall and capture
+  // paths disabled. Do not initialize a turn registry just for reviews.
+  const privateQuestions = reviewTransport.dispatch && (
+    Object.values(cfg.recall?.contextWeighting?.owners || {}).some(ids =>
+      Array.isArray(ids) && ids.some(id => (/^[a-z][a-z0-9_-]+:/i.test(id) && !/^(?:telegram|tg):/i.test(id))
+        || Object.keys(api.config?.channels ?? {}).some(channel => channel !== "telegram" && ownerPeerId(channel, id))))
+    || (Array.isArray(api.config?.bindings) && api.config.bindings.some(b => b?.match?.channel && b.match.channel !== "telegram"))
+  );
+  if (getMemoryTurnRoutes || privateQuestions) {
     registerTurnRouteHooks({ api, host, reviewTransport, autoRecall, getMemoryTurnRoutes, turnRouteState, observeGroupAddress: groupAddressFacts?.observe });
   } else if (groupAddressFacts) {
     registerGroupAddressObserver(api, groupAddressFacts.observe);
@@ -767,6 +818,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
       automaticWorkspacePolicyDecision,
       buildMaintenanceNudges,
       canDispatchReminder: reminderDelivery.canDispatch,
+      experienceGate,
       remindersOnly: !neoEnabled && !schicht15Enabled && !gcEnabled,
       lightVoicePromptContext: createLightVoicePromptContext({ baseDbPath, automaticWorkspacePolicyDecision }),
       gcEnabled,
@@ -802,7 +854,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
       try {
         api.on(hookName, groupReasoningFilter);
       } catch (error) {
-        host.logger.warn(`memory-lancedb-namespaced: group reasoning filter not registered on ${hookName}: ${error?.message || error}`);
+        host.logger.warn(`memory-lancedb-namespaced: group reasoning filter not registered on ${hookName}: ${describeError(error)}`);
       }
     }
   }
@@ -819,7 +871,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
   // independently of the optional chat-command surface.
   registerGatewayShutdownServices({
     api,
-    closeResources,
+    closeResources: () => engine.close(),
     reminderDelivery,
     reminderDecisionRuntime,
     localInferenceRuntime,

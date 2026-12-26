@@ -7,10 +7,12 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 
 import { internalsOf } from "../engine/internals.js";
 import { createMemoryWrite } from "../engine/memory-ops/write.js";
-import { readTombstonesFromRegistry } from "../lib/tombstone.js";
+import { readRemovals, readTombstonesFromRegistry } from "../lib/tombstone.js";
 import {
   USER_PRINCIPAL, archiveCount, archiveFiles, auditLines, code, cronAgent,
   deniedWith, principal, seedAndGetId, setup, userAgent,
@@ -30,6 +32,8 @@ async function assertRetractWorks({ engine, stateDir, baseDbPath, workspaceDir, 
   await assert.rejects(() => engine.memory.forget(sharedId, anna, userAgent), code("not-found"));
 
   assert.equal(readTombstonesFromRegistry(baseDbPath, "anna").length, tombstonesBefore, "no tombstone registry entry for a retract");
+  assert.ok(readRemovals(baseDbPath, "anna").removals.some((note) => note.memoryId === sharedId && note.shared === true),
+    "N55-A-4: a restore must know that the copy was retracted");
   const line = auditLines(workspaceDir).find((l) => l.op === "share-retract" && l.id === sharedId);
   assert.ok(line, "a share-retract audit line was written");
   assert.equal(line.scope, scope);
@@ -75,7 +79,7 @@ describe("Engine.memory on shared copies (E2 Task 4, D31)", () => {
   });
 
   it("(d) the sharer's correct refreshes the copy: new original, new copy, old copy retracted", async () => {
-    const { stateDir, workspaceDir, engine } = setup("e2-shared-d-");
+    const { stateDir, baseDbPath, workspaceDir, engine } = setup("e2-shared-d-");
     const anna = principal("anna");
     const bernd = principal("bernd");
     const G = await seedAndGetId(engine, "anna", "The team lunch is booked at the harbour bistro.", "team lunch");
@@ -108,7 +112,32 @@ describe("Engine.memory on shared copies (E2 Task 4, D31)", () => {
     assert.equal(newOriginal.scope, "agent-private");
     assert.equal(newOriginal.text, "G corrected");
 
+    // N55-A-4: the old copy counts as removed only together with its successor.
+    const noted = () => readRemovals(baseDbPath, "anna").removals.map((note) => note.memoryId).sort();
+    assert.deepEqual(noted(), []);
+    await engine.memory.forget(S3, anna, userAgent);
+    assert.deepEqual(noted(), [S2, S3].sort());
+
     await engine.close({ budgetMs: 5_000 });
+  });
+
+  it("V2-23 resumes a shared correction after the original audit failed", async t => {
+    const { mkdirSync, rmSync, renameSync, existsSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { workspaceDir, engine } = setup("e2-shared-audit-");
+    t.after(() => engine.close({ budgetMs: 5_000 }));
+    const anna = principal("anna");
+    const id = await seedAndGetId(engine, "anna", "The team lunch is booked at the harbour bistro.", "team lunch");
+    const { sharedId } = await engine.memory.share(id, "workspace", anna, userAgent);
+    const file = join(workspaceDir, ".adaptive-learning", "destructive-ops.jsonl");
+    if (existsSync(file)) renameSync(file, file + ".before");
+    mkdirSync(file, { recursive: true });
+    const correct = () => engine.memory.correct(sharedId, "Lunch is at the park", anna, userAgent);
+    await assert.rejects(correct(), err => err.detail?.committed === "true" && err.detail.sharedId === sharedId);
+    rmSync(file, { recursive: true });
+    const result = await correct();
+    assert.notEqual(result.id, sharedId);
+    assert.equal(auditLines(workspaceDir).filter(line => line.event === "memory.updated").length, 1);
   });
 
   it("(d2) a failed re-share leaves the original corrected and the old copy live, and names both ids", async () => {
@@ -202,5 +231,179 @@ describe("Engine.memory on shared copies (E2 Task 4, D31)", () => {
     await assertRetractWorks({ engine, stateDir, baseDbPath, workspaceDir, sourceId: F2, sharedId, anna, scope: "user", viewer: anna });
 
     await engine.close({ budgetMs: 5_000 });
+  });
+
+  it("O-21 refuses to retract when a shared pool contains duplicate rows for the same UUID", async () => {
+    const { createSharedMemoryOps } = await import("../engine/memory-ops/shared.js");
+    const { makeTempDir } = await import("./helpers/temp-dir.js");
+    const id = "00000000-0000-4000-8000-000000000211";
+    const dupRows = [
+      { id, text: "first copy", scope: "workspace", status: "active", sourceAgentId: "anna", sourceMemoryId: id },
+      { id, text: "second copy", scope: "workspace", status: "active", sourceAgentId: "anna", sourceMemoryId: id },
+    ];
+    let updateCalls = 0;
+    const ops = createSharedMemoryOps({
+      opsContext: { assertOpen() {} },
+      pool: {},
+      sharedMemoryPool: {
+        async withWorkspaceDb(_ctx, fn) {
+          return fn({
+            async init() {},
+            table: {
+              query() {
+                return {
+                  where() { return this; },
+                  limit(n) { this._limit = n; return this; },
+                  async toArray() { return dupRows.slice(0, this._limit ?? dupRows.length); },
+                };
+              },
+              async update() { updateCalls += 1; },
+            },
+          });
+        },
+      },
+      memoryDbAdapter: {},
+      embeddings: {},
+      baseDbPath: join(makeTempDir("o21-db-"), "db"),
+      applyCorrection: async () => {},
+    });
+    const archiveDir = makeTempDir("o21-arch-");
+    const wsDir = makeTempDir("o21-ws-");
+    await assert.rejects(
+      () => ops.retractSharedRow({
+        agentId: "anna",
+        memoryCtx: { agentId: "anna", userPrincipal: "telegram:1" },
+        workspaceDir: wsDir,
+        archiveDir,
+        card: dupRows[0],
+        reason: "test",
+      }),
+      (err) => err?.code === "storage" && /ambiguous/i.test(err.message),
+    );
+    assert.equal(updateCalls, 0, "ambiguous shared UUID must not trigger table.update");
+  });
+
+  it("N15-2-5 resumes a failed share-retract audit on retry instead of returning not-found", async () => {
+    const { workspaceDir, engine } = setup("e2-shared-n15-2-5-");
+    const anna = principal("anna", { user: USER_PRINCIPAL });
+    const src = await seedAndGetId(engine, "anna", "Shared server rack map in cabinet B.", "rack map");
+    const { sharedId } = await engine.memory.share(src, "workspace", anna, userAgent);
+
+    const auditDir = join(workspaceDir, ".adaptive-learning");
+    const auditFile = join(auditDir, "destructive-ops.jsonl");
+    mkdirSync(auditFile, { recursive: true });
+    await assert.rejects(() => engine.memory.forget(sharedId, anna, userAgent), code("storage"));
+
+    rmSync(auditFile, { recursive: true, force: true });
+    const retry = await engine.memory.forget(sharedId, anna, userAgent);
+    assert.equal(retry.id, sharedId);
+    assert.equal(retry.archived, true);
+    assert.equal(retry.alreadyForgotten, true);
+    const lines = readFileSync(auditFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    assert.equal(lines.filter((entry) => entry.op === "share-retract" && entry.id === sharedId).length, 1);
+
+    await engine.close({ budgetMs: 5_000 });
+  });
+
+  it("N16-2-3 retractSharedRow routes through db.tombstone so writeGate/lock/timeout apply", async () => {
+    const { createSharedMemoryOps } = await import("../engine/memory-ops/shared.js");
+    const { makeTempDir } = await import("./helpers/temp-dir.js");
+    const id = "11111111-1111-4111-8111-111111111111";
+    let tombstoneCalledWith = null;
+    let directUpdateCalls = 0;
+    const ops = createSharedMemoryOps({
+      opsContext: { assertOpen() {} },
+      accessPools: {},
+      sharedMemoryPool: {
+        async withWorkspaceDb(_ctx, fn) {
+          return fn({
+            async init() {},
+            table: {
+              async update() { directUpdateCalls += 1; },
+            },
+            async tombstone(targetId) {
+              tombstoneCalledWith = targetId;
+              throw new Error("migration_switching");
+            },
+          });
+        },
+      },
+      memoryDbAdapter: {},
+      embeddings: {},
+      baseDbPath: join(makeTempDir("n16-2-3-db-"), "db"),
+      applyCorrection: async () => {},
+    });
+    const archiveDir = makeTempDir("n16-2-3-arch-");
+    const wsDir = makeTempDir("n16-2-3-ws-");
+    await assert.rejects(
+      () => ops.retractSharedRow({
+        agentId: "anna",
+        memoryCtx: { agentId: "anna", userPrincipal: "telegram:1" },
+        workspaceDir: wsDir,
+        archiveDir,
+        card: { id, scope: "workspace", text: "shared", status: "active" },
+        reason: "test",
+      }),
+      code("storage"),
+    );
+    assert.equal(tombstoneCalledWith, id, "db.tombstone must be invoked when available");
+    assert.equal(directUpdateCalls, 0, "direct table.update must not bypass db.tombstone");
+  });
+
+  it("N17-2-1 retractSharedRow awaits late tombstone timeout settlement inside lease and writes audit", async () => {
+    const { createSharedMemoryOps } = await import("../engine/memory-ops/shared.js");
+    const { TimeoutError } = await import("../lib/with-timeout.js");
+    const { makeTempDir } = await import("./helpers/temp-dir.js");
+    const id = "22222222-2222-4222-8222-222222222222";
+    let leaseReleased = false;
+    let settledWhileLeased = false;
+    const gate = Promise.withResolvers();
+    const ops = createSharedMemoryOps({
+      opsContext: { assertOpen() {} },
+      accessPools: {},
+      sharedMemoryPool: {
+        async withWorkspaceDb(_ctx, fn) {
+          try {
+            return await fn({
+              async init() {},
+              table: {},
+              async tombstone(targetId) {
+                const settlement = gate.promise.then(() => {
+                  settledWhileLeased = !leaseReleased;
+                  return { ok: true, id: targetId };
+                });
+                throw new TimeoutError(`MemoryDB.tombstone:${targetId}`, 25_000, settlement);
+              },
+            });
+          } finally {
+            leaseReleased = true;
+          }
+        },
+      },
+      memoryDbAdapter: {},
+      embeddings: {},
+      baseDbPath: join(makeTempDir("n17-2-1-db-"), "db"),
+      applyCorrection: async () => {},
+    });
+    const archiveDir = makeTempDir("n17-2-1-arch-");
+    const wsDir = makeTempDir("n17-2-1-ws-");
+    const pending = ops.retractSharedRow({
+      agentId: "anna",
+      memoryCtx: { agentId: "anna", userPrincipal: "telegram:1" },
+      workspaceDir: wsDir,
+      archiveDir,
+      card: { id, scope: "workspace", text: "shared secret", status: "active" },
+      reason: "timeout-retract",
+      decidedBy: { actor: "telegram:1", actorType: "human" },
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(leaseReleased, false, "lease must stay held until tombstone settlement finishes");
+    gate.resolve();
+    const res = await pending;
+    assert.equal(settledWhileLeased, true);
+    assert.equal(res.alreadyForgotten, false);
+    const auditFile = join(wsDir, ".adaptive-learning", "destructive-ops.jsonl");
+    const lines = readFileSync(auditFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(lines.filter((e) => e.op === "share-retract" && e.id === id).length, 1);
   });
 });

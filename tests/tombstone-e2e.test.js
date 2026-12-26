@@ -226,6 +226,8 @@ describe("tombstone end-to-end (real plugin store → forget → re-store)", () 
     assert.ok(existsSync(auditPath), "Audit-Datei muss nach der Wiederholung existieren");
     const events = readFileSync(auditPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
     const committed = events.filter((e) => e.memoryId === memoryId && (e.result === "committed" || e.result === "already_tombstoned"));
+    assert.ok(!JSON.stringify(events).includes(text));
+    assert.ok(committed.every(event => !Object.hasOwn(event, "query")));
     assert.ok(committed.length >= 1, "Audit muss den gelöschten Memory enthalten");
     rmSync(workspaceDir, { recursive: true, force: true });
   });

@@ -4,7 +4,8 @@
  *
  * Legt den Kandidaten-Metadatenindex (candidate-index.jsonl) je Neo-Workspace
  * an bzw. baut ihn neu: juengste Revision je Kandidaten-ID aus
- * memory-candidates.jsonl, ohne Vektoren. Der Plugin-Code legt den Index beim
+ * memory-candidates.jsonl, ohne Vektoren. --rebuild behaelt die Eintraege des
+ * vorhandenen Index, deren Journalzeile schon archiviert ist. Der Plugin-Code legt den Index beim
  * ersten Kandidaten-Append selbst an; dieses Skript zieht das beim Deploy vor,
  * damit der erste Recall nach dem Neustart nicht darauf wartet.
  *
@@ -17,24 +18,21 @@
  */
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { homedir } from "node:os";
 
 import { buildNeoCandidateIndexForDir } from "../lib/neo-arch.js";
+import { configuredNeoRoot, openclawStateDir, readPluginConfigFile } from "../lib/store-location.js";
+import { parseScriptArgs, positiveInteger } from "./lib/cli-args.mjs";
 
 function parseArgs(argv) {
-  const args = { root: join(homedir(), ".openclaw", "memory", "lancedb-namespaced", "_neo"), workspace: "", rebuild: false, maxEntries: undefined, dryRun: false, json: false };
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === "--root") args.root = argv[++i] || args.root;
-    else if (arg === "--workspace") args.workspace = argv[++i] || "";
-    else if (arg === "--rebuild") args.rebuild = true;
-    else if (arg === "--max-entries") args.maxEntries = Number(argv[++i]);
-    else if (arg === "--dry-run") args.dryRun = true;
-    else if (arg === "--json") args.json = true;
-    else if (arg === "--help" || arg === "-h") { args.help = true; }
-    else throw new Error(`unknown argument: ${arg}`);
-  }
-  return args;
+  const { values } = parseScriptArgs(argv, {
+    root: { type: "string" }, workspace: { type: "string" }, rebuild: { type: "boolean" }, "max-entries": { type: "string" },
+    "dry-run": { type: "boolean" }, json: { type: "boolean" }, help: { type: "boolean", short: "h" },
+  });
+  return {
+    root: values.root ?? "", workspace: values.workspace ?? "", rebuild: values.rebuild === true,
+    maxEntries: positiveInteger(values["max-entries"], "--max-entries"),
+    dryRun: values["dry-run"] === true, json: values.json === true, help: values.help,
+  };
 }
 
 function main() {
@@ -42,6 +40,10 @@ function main() {
   if (args.help) {
     process.stdout.write("usage: build-neo-candidate-index.mjs [--root <neoRoot>] [--workspace <dirname>] [--rebuild] [--max-entries <n>] [--dry-run] [--json]\n");
     return 0;
+  }
+  if (!args.root) {
+    const home = openclawStateDir();
+    args.root = configuredNeoRoot(readPluginConfigFile(home), home);
   }
   const workspacesDir = join(args.root, "workspaces");
   if (!existsSync(workspacesDir)) throw new Error(`no workspaces directory under ${args.root}`);
@@ -60,7 +62,7 @@ function main() {
     if (!args.json) {
       const prefix = args.dryRun ? "[dry-run] " : "";
       if (report.built) {
-        process.stdout.write(`${prefix}${name}: built entries=${report.entries} from ${report.sourceRecords} journal lines (unique ${report.unique}, dropped status=${report.removedStatus} injected=${report.removedInjected} cap=${report.removedCap}) (${report.ms} ms)\n`);
+        process.stdout.write(`${prefix}${name}: built entries=${report.entries} from ${report.sourceRecords} journal lines (unique ${report.unique}, index only ${report.indexOnly}, dropped status=${report.removedStatus} injected=${report.removedInjected} cap=${report.removedCap} corrupt=${report.corruptIndexLines}) (${report.ms} ms)\n`);
       } else {
         process.stdout.write(`${prefix}${name}: skipped (${report.reason})${report.entries !== undefined ? ` entries=${report.entries} lines=${report.lines}` : ""}\n`);
       }

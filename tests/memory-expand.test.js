@@ -18,7 +18,7 @@ const row = (n, text, fields = {}) => ({
   speakerName: "Ada", speakerId: "99", ...fields,
 });
 
-function toolFixture(rows, { sessionKey = chat, toolContext = {}, recall = {}, lookup = () => null, batches, canonical = [] } = {}) {
+function toolFixture(rows, { sessionKey = chat, toolContext = {}, recall = {}, lookup = () => null, batches, canonical = [], timezone } = {}) {
   const calls = [];
   const withDbs = async (agentId, read) => {
     assert.equal(agentId, "main");
@@ -27,9 +27,9 @@ function toolFixture(rows, { sessionKey = chat, toolContext = {}, recall = {}, l
   function dbFor(entries) {
     return {
       async init() { return true; },
-      async getById(lookupId) {
+      async getByIds([lookupId]) {
         calls.push(["id", lookupId]);
-        return entries.find(entry => entry.id === lookupId);
+        return new Map(entries.filter(entry => entry.id === lookupId).map(entry => [entry.id, entry]));
       },
       table: {
         vectorSearch() {
@@ -62,7 +62,7 @@ function toolFixture(rows, { sessionKey = chat, toolContext = {}, recall = {}, l
     };
   }
   const factory = createMemoryTools({
-    cfg: { recall: { supersession: { mode: "off" }, ...recall } }, host: { logger: {} },
+    cfg: { timezone, recall: { supersession: { mode: "off" }, ...recall } }, host: { logger: {} },
     pool: { withReadOnlyReadDbs: withDbs, withReadDbs: withDbs },
     sharedMemoryPool: {
       withWorkspaceReadDb: (_ctx, read) => read(null),
@@ -435,4 +435,41 @@ test("full keeps separate capture editions even when they share a transport ID",
   assert.deepEqual(outputIds(await run({ id: id(1) })), [id(1)]);
   assert.deepEqual(outputIds(await run({ id: id(3) })), [id(3)]);
   assert.deepEqual(outputIds(await run({ id: id(4) })), [id(2)]);
+});
+
+test("neighbors shows other messages, not the parts of the selected one", async () => {
+  const texts = ["The server is in Frankfurt.", "The firewall reloads on Monday.", "Backups are at the second site.", "The contract ends in March."];
+  const stored = (time, turn, numbers) => [
+    row(numbers[0], texts.join(" "), { createdAt: time, sourceTurnId: turn }),
+    ...texts.map((text, i) => row(numbers[i + 1], text, { createdAt: time, sourceTurnId: turn, chunkGroupId: "g-" + turn })),
+  ];
+  const at = BigInt(time);
+  const rows = [
+    row(1, "Holiday in Norway", { createdAt: at }), row(2, "New coffee machine", { createdAt: at + 1000n }),
+    ...stored(at + 5000n, "t1", [50, 20, 30, 70, 80]),
+    row(3, "Train at noon", { createdAt: at + 8000n }),
+    // The neighbour is split too. Its original stands for it.
+    ...stored(at + 9000n, "t2", [96, 91, 92, 93, 94]),
+    row(99, "Beyond the limit", { createdAt: at + 9500n }),
+  ];
+  const { run } = toolFixture(rows);
+  for (const anchor of [50, 20, 80]) {
+    assert.deepEqual(outputIds(await run({ id: id(anchor), mode: "neighbors" })), [id(1), id(2), id(anchor), id(3), id(96)]);
+  }
+  // Without a stored original the parts are the only record of the message.
+  const partsOnly = toolFixture(rows.filter(entry => entry.id !== id(96)));
+  assert.deepEqual(outputIds(await partsOnly.run({ id: id(3), mode: "neighbors", limit: 1 })), [id(50), id(3), id(91)]);
+});
+
+test("the recall tools read time words in the configured zone", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-22T15:30:00Z") });
+  const rows = [
+    row(1, "The contract with the hoster was discussed.", { createdAt: BigInt(Date.parse("2026-12-22T10:00:00Z")) }),
+    row(2, "The holiday in Norway was discussed.", { createdAt: BigInt(Date.parse("2026-12-21T10:00:00Z")) }),
+  ];
+  // In Tokyo it is already 23 December.
+  const { runTool } = toolFixture(rows, { timezone: "Asia/Tokyo" });
+  for (const tool of ["memory_recall", "memory_search"]) {
+    assert.deepEqual(outputIds(await runTool(tool, { query: "was haben wir gestern besprochen?", full_text: true })), [id(1)], tool);
+  }
 });

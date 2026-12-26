@@ -65,7 +65,9 @@ function buildMoodBlock(state, prevState = null) {
 function hasActiveJevOwner(api, agentId) {
   const hostConfig = typeof api.runtime?.config?.current === "function" ? api.runtime.config.current() : api.config;
   const settings = hostConfig?.plugins?.entries?.["memory-lancedb-namespaced"]?.config?.emotion?.jev;
-  if (settings) return settings.enabled === true && settings.mode === "active" && settings.agents?.[agentId] === true;
+  if (settings && (settings.enabled !== true || settings.mode !== "active")) return false;
+  if (settings?.agents && Object.hasOwn(settings.agents, agentId)) return settings.agents[agentId] === true;
+  // The config may spell the agent differently; the runtime holds the host's ids.
   const shared = globalThis[Symbol.for("plur1bus.jev-emotion-runtime.v1")];
   return [...(shared?.scopes?.values() || [])].some(scope => scope.enabled?.has(agentId));
 }

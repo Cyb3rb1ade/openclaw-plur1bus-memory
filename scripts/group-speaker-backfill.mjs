@@ -4,7 +4,6 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync, mkdirSync, readFileSync, renameSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -17,9 +16,11 @@ import { prepareEmbeddingText, resolveEmbeddingCleanTextConfig } from "../lib/em
 import {
   GROUP_SPEAKER_FIELDS, extractGroupSpeakerContext, groupSpeakerBody, groupSpeakerKey, groupSpeakerPrefix,
 } from "../lib/group-speaker-context.js";
+import { findHostAgent, hostAgentId } from "../lib/featureModels.js";
 import { releaseJobLock } from "../lib/job-lock.js";
 import { describeErrorForLog } from "../lib/safe-logging.js";
 import { resolvePromotionDbRoot } from "../lib/promoted-memory-reindex.js";
+import { openclawStateDir } from "../lib/store-location.js";
 import { identityId } from "../lib/providers/embedding-identity.js";
 import { normalizeMemorySessionKey } from "../lib/query-echo.js";
 import { chatContextFromSessionKey } from "../lib/recall-context.js";
@@ -35,7 +36,8 @@ import {
   assertGatewayStopped, assertSnapshotMatches, BackfillError, checkSearchQueries, FTS_CHECK_LIMITS, maintainTable,
   acquireMemoryBackfillDeployLock, acquireMemoryBackfillLock, mergeDataWithFullSchema, probeTerm, readConfig, selectAgents, verifiedSnapshotPath,
 } from "./lib/memory-backfill.mjs";
-import { detectGatewayRunning } from "./neo-origin-backfill.mjs";
+import { detectGatewayRunning } from "./lib/gateway-process.mjs";
+import { isMain } from "./lib/is-main.mjs";
 
 const SCRIPT = "group-speaker-backfill";
 const TABLE = "memories";
@@ -77,7 +79,7 @@ function parseArgs(argv) {
       return arg;
     };
     if (Object.hasOwn(pathFlags, flag)) options[pathFlags[flag]] = resolve(value());
-    else if (flag === "--agent") options.agents.push(safeAgentId(value()));
+    else if (flag === "--agent") options.agents.push(hostAgentId(safeAgentId(value())));
     else if (flag === "--all") options.all = true;
     else if (flag === "--json") options.json = true;
     else if (flag === "--apply") options.apply = true;
@@ -486,7 +488,7 @@ function planRows(rows, events, agent, options) {
     // A previous limited run may have applied the user row already.
     if (current.state === "alreadyAttributed" && row.speakerId) {
       proof = findUserEvidence(row, events, windows);
-      if (proof.event?.fields.speakerId !== row.speakerId || (row.threadId && proof.event?.fields.threadId !== row.threadId)) continue;
+      if (proof.event?.fields?.speakerId !== row.speakerId || (row.threadId && proof.event.fields.threadId !== row.threadId)) continue;
       current.event = proof.event;
     }
     if (proof.state !== "eligible") continue;
@@ -577,10 +579,8 @@ async function checkTableQueries(agentDir, headId, bodyId) {
       const body = rows.find((row) => row.id === bodyId);
       if (!head || !body) throw new BackfillError("sample row is missing");
       const header = groupSpeakerPrefix(head);
-      const terms = [probeTerm(header), probeTerm(groupSpeakerBody(body))];
-      if (!header || !head.text.startsWith(header) || terms.some((term) => !term)) {
-        throw new BackfillError("sample row lacks a searchable heading or body");
-      }
+      if (!header || !head.text.startsWith(header)) throw new BackfillError("sample row lacks its heading");
+      const terms = [probeTerm(header), probeTerm(groupSpeakerBody(body))].filter(Boolean);
       await checkSearchQueries(table, terms, head.vector);
     } finally {
       await table.close();
@@ -591,18 +591,17 @@ async function checkTableQueries(agentDir, headId, bodyId) {
 }
 
 async function verifyTableQueries(context, entries) {
-  const headId = entries.find(({ header }) => probeTerm(header))?.id;
-  const bodyId = entries.find(({ body }) => probeTerm(body))?.id;
-  if (!headId || !bodyId) {
-    throw new BackfillError(`query check for ${context.agent} has no searchable sample. ${RESTORE_INSTRUCTION}`);
-  }
+  // A text without a word the index holds, such as emoji only, cannot be searched for.
+  const head = entries.find(({ header }) => probeTerm(header));
+  const body = entries.find((entry) => probeTerm(entry.body));
+  const [headId, bodyId] = [head, body].map((sample) => (sample ?? entries[0]).id);
   try {
     await execFileAsync(process.execPath, [fileURLToPath(import.meta.url), VERIFY_TABLE_FLAG, context.agentDir,
       safeUuid(headId), safeUuid(bodyId)], { timeout: 60_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 });
   } catch (error) {
     throw new BackfillError(`query check for ${context.agent} failed (${error.signal ?? error.code ?? "error"}). ${RESTORE_INSTRUCTION}`);
   }
-  return { ftsLimits: FTS_CHECK_LIMITS, vector: true };
+  return { ftsLimits: head || body ? FTS_CHECK_LIMITS : [], vector: true };
 }
 
 async function recoverAudit(context, rows, audit) {
@@ -745,7 +744,7 @@ async function runAgent({ agent, lance, options, hostConfig, pluginConfig, check
       const cols = READ_FIELDS.filter((field) => names.has(field));
       const rows = await table.query().select(cols).toArray();
       const { stats, events } = await readTranscript(options.agentsDir, agent, pluginConfig.captureMaxChars || 15_000);
-      const configured = Array.isArray(hostConfig.agents?.list) && hostConfig.agents.list.find((entry) => entry?.id === agent);
+      const configured = findHostAgent(hostConfig, agent);
       const speakerAgent = { id: agent, name: configured?.name || configured?.identity?.name };
       const { counts, examples, selected } = planRows(rows, events, speakerAgent, options);
       const embeddingModel = typeof pluginConfig.embedding?.model === "string" ? pluginConfig.embedding.model : null;
@@ -824,14 +823,14 @@ export async function runCli(argv, runtime = {}) {
       assertGatewayStopped(checkGateway);
       if (!existsSync(options.snapshot)) throw new BackfillError("--snapshot directory does not exist");
     }
-    options.home = resolve(options.home || process.env.OPENCLAW_HOME || join(homedir(), ".openclaw"));
-    const hostConfig = existsSync(options.home) || options.apply ? readConfig(options.home, options.apply) : {};
+    options.home = resolve(options.home || openclawStateDir());
+    const hostConfig = existsSync(options.home) || options.apply ? readConfig(options.home, options.apply, { allowInclude: Boolean(options.base) && !options.apply }) : {};
     const pluginConfig = hostConfig?.plugins?.entries?.["memory-lancedb-namespaced"]?.config ?? {};
     options.agentsDir ??= join(options.home, "agents");
     options.base ??= resolvePromotionDbRoot(pluginConfig, options.home);
     if (!existsSync(options.base)) throw new BackfillError("LanceDB base directory does not exist");
     options.base = resolveInside(dirname(options.base), basename(options.base));
-    const agents = selectAgents(options);
+    const agents = selectAgents(options, stderr);
     if (!agents.length) throw new BackfillError("no per-agent memories tables found");
     let parent, dir;
     if (options.apply) {
@@ -873,7 +872,7 @@ export async function runCli(argv, runtime = {}) {
   }
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+if (isMain(import.meta.url)) {
   const [flag, ...args] = process.argv.slice(2);
   if (flag === VERIFY_TABLE_FLAG) {
     try {

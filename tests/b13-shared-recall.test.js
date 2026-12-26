@@ -7,6 +7,7 @@ import {
   runRecallPipeline,
 } from "../lib/recall-pipeline.js";
 import { withAccessReadDbs } from "../lib/shared-memory.js";
+import { resolveMemoryRequestContext } from "../lib/memory-request-context.js";
 import {
   projectMemoryQueryCard,
   queryMemoryAcrossAccessPools,
@@ -40,6 +41,32 @@ function dbFor(rows, calls = []) {
 }
 
 describe("B13 authorized shared recall composition", () => {
+  it("N53-2-5 refills a pool when higher-priority originals displace its better-scoring copies", async () => {
+    const now = 10000;
+    const row = { agentId: "agent-a", text: "topic", status: "active", createdAt: now, origin: "dm" };
+    const originals = ["a", "b"].map((id, i) => ({ ...row, id, _distance: 2 + i }));
+    const ctx = resolveMemoryRequestContext({ agentId: row.agentId, workspaceId: "workspace-a" });
+    const shared = { ...row, scope: "workspace", workspaceId: ctx.workspaceIdentity };
+    const copies = originals.map(({ id }, i) => ({ ...shared, id: "copy-" + id,
+      sourceAgentId: row.agentId, sourceMemoryId: id, _distance: 0.1 * i }));
+    const rows = [...copies, { ...shared, id: "c", _distance: 0.2 }, { ...shared, id: "d", _distance: 0.3 }];
+    const workspaceDb = dbFor(rows);
+    workspaceDb.table.vectorSearch = () => ({
+      where() { return this; },
+      limit(n) { return { toArray: async () => rows.slice(0, n) }; },
+    });
+    let calls = 0;
+    const cards = await queryMemoryAcrossAccessPools({
+      privatePool: { withReadDbs: (_, fn) => fn([{ namespace: "active", db: dbFor(originals) }]) },
+      sharedPool: { withWorkspaceReadDb: (_, fn) => fn(workspaceDb) },
+      embeddings: { async embedQuery() { calls++; return [1]; } },
+      agent: row.agentId, ctx,
+      parsed: { mode: "topic", topic: "topic" }, now, hardLimit: 2,
+    });
+    assert.equal(calls, 1);
+    assert.deepEqual(cards.map(card => card.id), ["c", "d", "a", "b"]);
+  });
+
   it("keeps private reads and adds only bound optional access pools", async () => {
     const privatePool = {
       async withReadDbs(agentId, fn) {

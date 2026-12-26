@@ -6,8 +6,9 @@
  * optimize(), and it is off by default, so an install that never schedules it
  * never compacts: capture and recall latency grow with every turn
  * (lib/lancedb-optimize.js: 352 fragments → vector search 191 ms, 23 ms after
- * optimize). The compactor counts table writes per agent, checks the fragment
- * count every `checkEveryWrites` writes and every `checkIntervalMs`, and runs
+ * optimize). The compactor counts table writes per agent (all of them, see
+ * reportTableWrites), checks the fragment count every `checkEveryWrites` writes
+ * and, for every agent with a table, every `checkIntervalMs`, and runs
  * the db-adapter's optimizeTable once an agent's table reaches
  * `fragmentThreshold` fragments.
  *
@@ -84,6 +85,7 @@ export function resolveLancedbCompaction(raw) {
  * @param {(agentId: string, opts: object) => Promise<{ok: boolean, reason?: string, conflict?: boolean, busy?: boolean, foreignLock?: boolean}>} options.optimize
  * @param {number} options.keepVersionsHours Versions older than this are pruned by optimize.
  * @param {{warn?: Function, debug?: Function}} options.logger
+ * @param {() => string[]} [options.listAgents] Agents with a table; the interval checks them too, so fragments left by an earlier process count.
  * @param {() => number} [options.clock]
  * @param {{setInterval: Function, clearInterval: Function}} [options.timers]
  * @returns {{noteWrite(agentId: string): void, check(agentId: string): Promise<CompactionOutcome>, compactNow(agentId: string): Promise<CompactionOutcome>, close(): Promise<void>}}
@@ -94,6 +96,7 @@ export function createFragmentCompactor({
   optimize,
   keepVersionsHours,
   logger,
+  listAgents = () => [],
   clock = Date.now,
   timers = { setInterval, clearInterval },
 }) {
@@ -101,7 +104,7 @@ export function createFragmentCompactor({
   const keepHours = Number.isFinite(keepVersionsHours) && keepVersionsHours > 0 ? keepVersionsHours : DEFAULT_KEEP_VERSIONS_HOURS;
   /** Writes since the agent's last compaction; the stand-in when stats are unavailable. */
   const writesSinceCompaction = new Map();
-  /** All writes seen per agent; its keys are the agents the timer checks. */
+  /** All writes seen per agent. */
   const totalWrites = new Map();
   /** Consecutive conflict-only failures per agent, since the last success (m1). */
   const consecutiveConflicts = new Map();
@@ -229,7 +232,7 @@ export function createFragmentCompactor({
 
   const runInBackground = (agentId) => {
     check(agentId).catch((err) => {
-      logger?.warn?.(`plur1bus-compaction: check failed for '${agentId}': ${String(err?.message || err)}`);
+      logger?.warn?.(`plur1bus-compaction: check failed for '${agentId}': ${describeError(err)}`);
     });
   };
 
@@ -237,7 +240,7 @@ export function createFragmentCompactor({
   if (settings.enabled) {
     timer = timers.setInterval(() => {
       if (closed) return;
-      for (const agentId of totalWrites.keys()) runInBackground(agentId);
+      for (const agentId of new Set([...totalWrites.keys(), ...listAgents()])) runInBackground(agentId);
     }, settings.checkIntervalMs);
     timer?.unref?.();
   }

@@ -48,7 +48,11 @@ export class AgentDbPool {
     halfLifeOverrides = {},
     identity = null,
     identityForStore = null,
+    registryRoot = null,
+    recoverWrites = null,
+    sensitivityStore = null,
     writeGate = null,
+    onTableWrite = null,
     extraFields = [],
   } = {}) {
     if (pathGuard !== null && typeof pathGuard !== "function") {
@@ -77,7 +81,11 @@ export class AgentDbPool {
     this.vectorDim = vectorDim;
     this.identity = identity;
     this.identityForStore = identityForStore;
+    this.registryRoot = registryRoot;
+    this.sensitivityStore = sensitivityStore;
+    this.recoverWrites = recoverWrites;
     this.writeGate = writeGate;
+    this.onTableWrite = onTableWrite;
     this.extraFields = extraFields;
     this.logger = logger;
     this.readOnly = readOnly === true;
@@ -201,7 +209,11 @@ export class AgentDbPool {
         identity,
         readOnly: this.readOnly,
         halfLifeOverrides: this.halfLifeOverrides,
+        registryRoot: this.registryRoot,
+        recoverWrites: this.recoverWrites,
+        sensitivityStore: this.sensitivityStore,
         writeGate: this.writeGate,
+        onTableWrite: this.onTableWrite,
         extraFields: this.extraFields,
         pathGuard: this.secureRouting
           ? () => this._assertSecureAgentCapability(id, directoryCapability)

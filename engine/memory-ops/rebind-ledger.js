@@ -16,11 +16,13 @@ import { createHash } from "node:crypto";
 import {
   closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync,
   mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync,
-  unlinkSync, writeFileSync, writeSync,
+  unlinkSync, writeSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import { writeFileAtomicSync } from "../../lib/atomic-file.js";
 import { tryAcquireOwnedLock } from "../../lib/registry-lock.js";
 import { resolveInside, safeUuid } from "../../lib/sql-safety.js";
+import { waitForTimeoutSettlement } from "../../lib/with-timeout.js";
 import { memoryOpError } from "./errors.js";
 
 export const REBIND_LEDGER_VERSION = 1;
@@ -313,7 +315,14 @@ export function createRebindLedger({
     }
     if (!existsSync(path)) return null;
     try {
-      const raw = JSON.parse(readFileSync(path, "utf8"));
+      const text = readFileSync(path, "utf8");
+      // A claim ends with a newline. Without one its write never finished
+      // (full disk, crash), and no sidecar was started: nothing is bound.
+      if (!text.endsWith("\n")) {
+        logger?.warn?.("memory-ops.rebind.ledger: unfinished identity claim ignored");
+        return null;
+      }
+      const raw = JSON.parse(text);
       if (!raw || typeof raw !== "object" || typeof raw.toOwner !== "string") return null;
       return raw;
     } catch (err) {
@@ -339,25 +348,12 @@ export function createRebindLedger({
       toOwner,
       createdAt: clock(),
     })}\n`;
-    let fd;
     try {
-      fd = openSync(path, "wx", 0o600);
-      writeFileSync(fd, body);
-      fsyncSync(fd);
+      // Writers hold the exclusive lock, so replacing an unfinished claim is safe.
+      writeFileAtomicSync(path, body, { mode: 0o600 });
     } catch (err) {
-      if (err?.code === "EEXIST") {
-        const again = readClaim(fromOwner);
-        if (again && again.toOwner !== toOwner) {
-          throw memoryOpError("identity-already-bound", "identity already bound");
-        }
-        return;
-      }
       logger?.warn?.(`memory-ops.rebind.ledger: claim write failed: ${err?.code || "error"}`);
       throw memoryOpError("storage", "rebind identity claim write failed");
-    } finally {
-      if (fd !== undefined) {
-        try { closeSync(fd); } catch { /* already closed */ }
-      }
     }
     fsyncParent(dirname(path));
   }
@@ -450,6 +446,9 @@ export function createRebindLedger({
         if (exclusive) handle = await acquireOwnedLock();
         heldHandle = handle;
         return await fn();
+      } catch (err) {
+        await waitForTimeoutSettlement(err);
+        throw err;
       } finally {
         heldHandle = null;
         handle?.release();

@@ -5,8 +5,8 @@ automatically captures messages into a per-agent LanceDB store, retrieves
 relevant memories for later turns, and can mirror memory cards to an
 Obsidian vault for browsing and review.
 
-**PLUR1BUS 7.29.3** ·
-[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.29.3) ·
+**PLUR1BUS 7.29.5** ·
+[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.29.5) ·
 [GitHub Packages](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/pkgs/npm/plur1bus-memory) ·
 [ClawHub](https://clawhub.ai/plugins/@cyb3rb1ade/plur1bus-memory)
 
@@ -103,7 +103,7 @@ This behavior was checked with Telegram. Other channels are unverified.
 Install the pinned release through ClawHub.
 
 ```bash
-openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.29.3
+openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.29.5
 ```
 
 For GitHub Packages, use an npm configuration with read access to the
@@ -112,9 +112,9 @@ it through OpenClaw.
 
 ```bash
 npm pack --@cyb3rb1ade:registry=https://npm.pkg.github.com \
-  @cyb3rb1ade/plur1bus-memory@7.29.3
+  @cyb3rb1ade/plur1bus-memory@7.29.5
 openclaw plugins install \
-  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.29.3.tgz \
+  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.29.5.tgz \
   --force --accept-capabilities
 ```
 
@@ -195,16 +195,17 @@ The table shows defaults before applying a feature profile.
 | `recall.maxPromptMemories` | `12` | Set the number of memory results selected for the prompt. |
 | `recall.lexicalArm.mode` | `off` | Use `on` to add full-text matches, or `shadow` to measure candidates without adding them. |
 | `recall.contextWeighting.enabled` | `true` | Weight by chat of origin and apply confidentiality rules to recall. |
-| `reranker.enabled` | `false` | Enable a configured reranker for recall candidates. |
-| `obsidianBridge.enabled` | `false` | Enable the Obsidian bridge for the configured vault. |
-| `dailyConsolidation.enabled` | `false` | Enable the daily consolidation job. |
+| `reranker.enabled` | `true` | Rerank recall candidates. Has no effect until a reranker provider is configured. |
+| `obsidianBridge.enabled` | `true` | Enable the Obsidian bridge for the configured vault. |
+| `dailyConsolidation.enabled` | `true` | Enable the daily consolidation job. |
 | `runtime.embeddingCacheEnabled` | `true` | Reuse computed embeddings within the configured cache scope. |
 | `runtime.llmResultCacheEnabled` | `true` | Reuse exact results for eligible internal LLM calls. |
 | `controlUi.writeActions` | `off` | Set whether operator controls can change settings from the dashboard. |
 
 Reranker timeout (`reranker.timeoutMs`, default 5s) bounds the reranking step.
 Vector recall can continue on a reranker error.
-`merging.autoApply` defaults to `false`, so merge proposals await review.
+Only the same text is dropped automatically (`merging.policy`, default `exact`). Similar memories stay separate, and merge proposals await review.
+`merging.autoApply` defaults to `false` and applies only with the policy `semantic`.
 Critical memories stay out of automatic recall until a person decides, for up to 24 hours.
 Without a response, they become ordinary notes and are eligible for recall again.
 A conflict remains visible as disputed evidence and requires review before automatic use.
@@ -221,9 +222,9 @@ reviews marked `pending_setup` until configured.
 | Chat command | Purpose |
 | --- | --- |
 | `/memory <query>` | Search memory. Add `--explain` for result rationale. |
-| `/state` | Inspect memory, sync, and runtime status. |
-| `/mf <id> +` (or `-`, `~`) | Mark a memory result positive, negative, or neutral. |
-| `/correct <old> zu <new>` | Correct a memory with authorization and archive-first handling. |
+| `/state` | Inspect memory, sync, and runtime status. Counts active private memories. |
+| `/mf <id> +` (or `-`, `~`) | Mark a memory result positive, negative, or neutral. Works for private and shared memories; the rating is stored in your own workspace. |
+| `/correct <old> -> <new>` | Correct a memory with authorization and archive-first handling. |
 | `/forget <text>` | Forget a memory with authorization and archive-first handling. |
 | `/plur1bus review-op <id>` | Preview a model proposal in the original authorized private chat. Follow the displayed confirmation or rejection command. |
 | `/plur1bus curation merges list` | List pending merges. Use `preview <id>` to inspect the source cards, then accept with the displayed token or reject by ID. |
@@ -329,11 +330,16 @@ This measures source attribution. [Release measurements](bench/findings/message-
 
 ### Backup and restore
 
-Stop the Gateway and other store writers before taking a maintenance
-snapshot. Set `PLUR1BUS_STATE_DIR` to the OpenClaw state directory and
-`PLUR1BUS_STORE_DIR` to the active write path, including any named
-namespace. From the installed plugin directory, create and verify a
-snapshot using its reported ID.
+Stop the Gateway and other store writers before taking a maintenance snapshot.
+Set `PLUR1BUS_STATE_DIR` to the OpenClaw state directory and
+`PLUR1BUS_STORE_DIR` to the configured store or its active write path. Either
+one saves the whole store: all agents, namespaces, embedding generations,
+shared pools and media. Namespaces and pools next to the store and a Neo
+folder set with `neo.statePath` are saved as well. The output names configured
+folders that do not exist and symbolic links, which are not followed. The
+script reads these places from `openclaw.json`. If it cannot read the file, it
+saves only the given path and says so. From the installed plugin directory,
+create and verify a snapshot using its reported ID.
 
 ```bash
 node scripts/snapshot-store.mjs create --json \
@@ -351,7 +357,44 @@ node scripts/snapshot-store.mjs restore --json \
   --id "$PLUR1BUS_SNAPSHOT_ID"
 ```
 
-Restore keeps the previous store alongside the restored copy.
+Restore puts back exactly the folders the snapshot holds and leaves all others
+alone. It refuses a snapshot that belongs to another store or lacks the active
+embedding generation; restore the matching `openclaw.json` first in that case.
+If a folder of the store was a symbolic link to another disk and is lost with
+the store, create the folder and the link again first; the refusal names both.
+The live deletion registry is kept, the snapshot only adds the files and single
+records it lacks, in order of time. Damaged lines of the snapshot are left out
+and named.
+
+Restore keeps the previous store alongside the restored copy. It also returns
+`run-state.json` and `merge-proposals.jsonl` from `<state>/memory` and keeps
+the replaced files next to them. Archived memories are only added: an archive
+file that exists is never replaced or removed. What the snapshot does not hold
+stays as it is and is named.
+
+Memories deleted after the snapshot are deleted again before the restored store
+takes over. The script uses the plugin block of `openclaw.json` in the state directory to find the
+deletion registry. If deletions are recorded and the script cannot read that
+file, or `baseDbPath` names an unset variable, it stops with `config-unreadable`.
+Without a plugin block it stops with `config-missing`. Both leave the live store
+as it was. Active cards with the same text and scope as a card removed with
+`/forget` are closed as well, unless they were stored after that deletion. If a
+`/forget` was cut off by a crash and the previous store does not show whether it
+took effect, its card is deleted too and named under `deletionsUnverified`
+(`restore-snapshot.sh` prints a warning). Deletions made with `memory_forget`, `/wiki delete`
+or a share retraction before this version are not on record. For the first two,
+run `scripts/repair-tombstones.mjs --apply` before the restore. Exit code 2 means
+that the log names no usable archive for some cards forgotten with `/forget`
+(`withoutArchive`), not even through another deletion of the same card: a restore
+deletes them again, but the same text can be stored anew. Cards deleted only with
+`memory_forget` or `/wiki delete` never block their text. After a manual restore, pass
+the safety copy of `restore-snapshot.sh` to `reapply-tombstones.mjs` with
+`--previous`. Code that calls
+`restoreSnapshot` directly must pass a reconciler once a deletion registry
+exists; otherwise the call fails with `reconciler-required`.
+If a restore was interrupted, run the same tool again. It starts from the state
+before the first run and names the folders. Until then the other tool refuses,
+and no new snapshot is taken.
 [Snapshot and restore procedure](docs/group-speaker-backfill.md#rollback)
 
 ### Upgrade and rollback
@@ -367,6 +410,14 @@ backfill runbook also describes the offline option of dropping the six
 columns, which retains headers already written. Remove any explicit
 `captureGroupSpeakerContext` setting before starting 7.21.10.
 [Group schema rollback](docs/group-speaker-backfill.md#rollback)
+
+Do not restore a snapshot taken by `snapshot-store.mjs` of 7.29.5 by following
+the 7.29.3 instructions. They ask for the active write path, while the snapshot
+holds the whole store. With named namespaces or an active embedding generation
+the 7.29.3 script then reports success, but the agents start with an empty
+store. Restore the pre-upgrade snapshot instead, or see
+[Rollback to 7.29.3](docs/configuration.md#rückweg-auf-7293-7295) for the safe
+ways and the settings to remove first.
 
 ### Backfill older group memories
 

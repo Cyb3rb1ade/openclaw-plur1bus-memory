@@ -417,7 +417,7 @@ export function renderFull(memories) {
  * fuer Raenge 4+, UTF-16-sicherem Schnitt, optionalem adaptiveWidth-Budget
  * und optionalem chronologicalGrouping / relativeFreshness).
  *
- * @param {Array<{entry: object, score?: number, source?: string, depth?: number, replacement?: object, conflictWith?: object}>} memories
+ * @param {Array<{entry: object, score?: number, source?: string, depth?: number, replacement?: object, replacedParts?: object[], conflictWith?: object, conflictingParts?: object[]}>} memories
  * @param {number} now
  * @param {object} ctx Ergebnis von loadProdRender()
  * @param {{query?: string, adaptiveWidth?: object|null, adaptiveMaxChars?: number|null, chronologicalRender?: boolean}} [opts]
@@ -469,7 +469,9 @@ export function renderProdWithContext(memories, now, ctx, {
       groupTitle: r.entry.groupTitle || "",
       threadId: r.entry.threadId || "",
       ...(r.replacement ? { replacement: r.replacement } : {}),
+      ...(r.replacedParts ? { replacedParts: r.replacedParts } : {}),
       ...(r.conflictWith ? { conflictWith: r.conflictWith } : {}),
+      ...(r.conflictingParts ? { conflictingParts: r.conflictingParts } : {}),
     };
   });
 

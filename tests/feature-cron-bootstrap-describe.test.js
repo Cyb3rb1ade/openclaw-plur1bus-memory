@@ -24,3 +24,9 @@ test("nennt den Abbruchgrund und schweigt ohne offene Arbeit", () => {
   assert.equal(describeFeatureCronBootstrapResult(null), null);
   assert.equal(describeFeatureCronBootstrapResult({ plan: { create: [{ name: "evil\nname" }] } }), null);
 });
+
+test("N36-1-5 name only manual recovery job IDs in bootstrap diagnostics", () => {
+  const skip = [{ id: "job-1", manualRecovery: true, payload: "opaque" }, { id: "other" },
+    { id: "name with spaces", manualRecovery: true }, { id: "bad\nline", manualRecovery: true }];
+  assert.equal(describeFeatureCronBootstrapResult({ plan: { skip } }), "manualRecovery=[job-1]");
+});

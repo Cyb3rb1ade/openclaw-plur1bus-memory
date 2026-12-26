@@ -7,48 +7,60 @@
  * erfindet keine Inhalte. Standard ist Dry-Run; `--apply` muss ausdrücklich
  * gesetzt werden.
  *
+ * Eine Sperre gegen erneutes Speichern entsteht nur aus einem /forget, wie in
+ * der Engine. Aus memory_forget wird ein Vermerk ohne Sperre, außer das Protokoll
+ * nennt für dieselbe Karte auch ein /forget, davor oder danach. Eine
+ * Zusammenführung oder zurückgenommene Aufnahme zählt nicht als Löschung.
+ *
  * Quellen (Priorität):
  *   1. destructive-ops.jsonl  → "memory.deleted"-Ereignisse (memoryId, archivePath)
+ *      im State-Verzeichnis und in den konfigurierten Workspaces außerhalb,
+ *      mit `--workspace` nur in den genannten
  *   2. _archive/*.json        → Karteninhalt für Fingerprint/Scope (via archivePath)
  *
+ * Nennt das Protokoll für ein /forget kein Archiv und belegt kein anderes
+ * Ereignis den Inhalt, entsteht nur ein Vermerk ohne Sperre: Ein Restore löscht
+ * die Karte weiterhin, derselbe Text kann aber erneut gespeichert werden. Der
+ * Report nennt sie unter `withoutArchive`.
+ *
  * Report: rekonstruiert / übersprungen (Duplikat) / konfliktbehaftet / ohne Inhalt.
+ *
+ * Exit-Codes: 0 vollständig, 1 Fehler (--apply hat nichts oder nicht alles
+ * geschrieben), 2 alles Belegbare geplant oder geschrieben, `withoutArchive`
+ * ist nicht leer.
  */
 
-import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
-import { homedir } from "node:os";
 
 import {
-  TOMBSTONE_SCHEMA_VERSION,
-  contentFingerprint,
+  buildTombstone,
   isValidTombstone,
   appendTombstoneToRegistry,
+  listRegistryAgents,
+  readRemovals,
   readTombstoneRegistry,
+  recordRemoval,
   tombstoneRegistryDir,
 } from "../lib/tombstone.js";
 import { resolveInside, safeAgentId, safeUuid } from "../lib/sql-safety.js";
+import { configuredStoreRoot, openclawStateDir, readHostConfigFile, readPluginConfigFile, realPath } from "../lib/store-location.js";
+import { parseScriptArgs } from "./lib/cli-args.mjs";
+import { describeAgents } from "./lib/installer-config.mjs";
 
 function parseArgs(argv) {
-  const args = { apply: false, baseDbPath: null, archiveDir: null, workspaces: [] };
-  for (let i = 0; i < argv.length; i += 1) {
-    const a = argv[i];
-    if (a === "--apply") args.apply = true;
-    else if (a === "--base-db-path" && argv[i + 1]) args.baseDbPath = argv[++i];
-    else if (a === "--archive-dir" && argv[i + 1]) args.archiveDir = argv[++i];
-    else if (a === "--workspace" && argv[i + 1]) args.workspaces.push(argv[++i]);
-  }
-  return args;
+  const { values } = parseScriptArgs(argv, {
+    apply: { type: "boolean" }, "base-db-path": { type: "string" }, "archive-dir": { type: "string" },
+    workspace: { type: "string", multiple: true },
+  });
+  return {
+    apply: values.apply === true, baseDbPath: values["base-db-path"] ?? null,
+    archiveDir: values["archive-dir"] ?? null, workspaces: values.workspace ?? [],
+  };
 }
 
-function openclawHome() {
-  // OPENCLAW_HOME zeigt auf das OpenClaw-Verzeichnis selbst (wie index.js);
-  // nur wenn es fehlt, wird ~/.openclaw angenommen. Kein doppeltes .openclaw.
-  return process.env.OPENCLAW_HOME || join(homedir(), ".openclaw");
-}
-
-const DEFAULT_BASE_DB = join(openclawHome(), "memory", "lancedb-namespaced");
-const DEFAULT_ARCHIVE = join(openclawHome(), "memory", "_archive");
+const STATE_DIR = openclawStateDir();
+const DEFAULT_ARCHIVE = join(STATE_DIR, "memory", "_archive");
 
 function readJsonl(path) {
   const records = [];
@@ -88,6 +100,40 @@ function findDestructiveOpsFiles(root, { required = false } = {}) {
     }
   }
   return { files: results, errors };
+}
+
+/**
+ * The deletion logs of the workspaces the host configuration names. They may
+ * lie anywhere and hold many other files, so only the known path is read.
+ */
+function findConfiguredWorkspaceLogs() {
+  const files = [];
+  const searched = [];
+  const missing = [];
+  const errors = [];
+  let agents;
+  try {
+    agents = describeAgents({ stateDir: STATE_DIR, host: readHostConfigFile(STATE_DIR, undefined, { agents: true, allowInclude: true }) });
+  } catch (err) {
+    return { files, searched, missing, errors: [{ root: STATE_DIR, error: `${err?.message || String(err)}. The workspaces are unknown, name them with --workspace` }] };
+  }
+  for (const { id, workspace, problem } of agents) {
+    if (!workspace) {
+      errors.push({ agent: id, error: `workspace unknown: ${problem}` });
+      continue;
+    }
+    if (searched.includes(workspace) || missing.includes(workspace)) continue;
+    try {
+      readdirSync(workspace);
+      searched.push(workspace);
+      const log = join(workspace, ".adaptive-learning", "destructive-ops.jsonl");
+      if (statSync(log, { throwIfNoEntry: false })) files.push(log);
+    } catch (err) {
+      if (err?.code === "ENOENT") missing.push(workspace);
+      else errors.push({ root: workspace, error: err?.message || String(err) });
+    }
+  }
+  return { files, searched, missing, errors };
 }
 
 function findArchiveJsonFiles(archiveDir, { required = false } = {}) {
@@ -210,25 +256,20 @@ function resolveArchiveCandidate(archiveDir, candidate) {
  * mutate one registry while a different registry or filename is invalid.
  *
  * @param {string} baseDbPath
- * @returns {{byAgent: Map<string, Array<object>>, errors: Array<object>}}
+ * @returns {{byAgent: Map<string, {tombstones: Array<object>, noted: Set<string>}>, errors: Array<object>}}
  */
 function readRegistriesForPlan(baseDbPath) {
   const byAgent = new Map();
   const errors = [];
-  const registryDir = tombstoneRegistryDir(baseDbPath);
-  if (!existsSync(registryDir)) return { byAgent, errors };
-
-  let entries;
+  let agents;
   try {
-    entries = readdirSync(registryDir, { withFileTypes: true });
+    agents = listRegistryAgents(baseDbPath);
   } catch (err) {
-    errors.push({ registryDir, error: err?.message || String(err) });
+    errors.push({ registryDir: tombstoneRegistryDir(baseDbPath), error: err?.message || String(err) });
     return { byAgent, errors };
   }
 
-  for (const entry of entries) {
-    if (!entry.name.endsWith(".jsonl")) continue;
-    const agent = entry.name.slice(0, -".jsonl".length);
+  for (const agent of agents) {
     let safeAgent;
     try {
       safeAgent = safeAgentId(agent);
@@ -237,24 +278,19 @@ function readRegistriesForPlan(baseDbPath) {
       continue;
     }
     let registry;
+    let notes;
     try {
       registry = readTombstoneRegistry(baseDbPath, safeAgent, { repairTornTail: false });
+      notes = readRemovals(baseDbPath, safeAgent, { repairTornTail: false });
     } catch (err) {
       errors.push({ agent: safeAgent, error: err?.message || String(err) });
       continue;
     }
-    if (!registry.ok) {
-      errors.push({ agent: safeAgent, error: registry.readError });
-      continue;
+    const damaged = [registry, notes].filter((source) => !source.ok || source.corruptLines > 0);
+    for (const source of damaged) {
+      errors.push({ agent: safeAgent, error: source.ok ? `corrupt registry lines: ${source.corruptLines}` : source.readError });
     }
-    if (registry.corruptLines > 0) {
-      errors.push({
-        agent: safeAgent,
-        error: `corrupt registry lines: ${registry.corruptLines}`,
-      });
-      continue;
-    }
-    byAgent.set(safeAgent, registry.tombstones);
+    if (damaged.length === 0) byAgent.set(safeAgent, { tombstones: registry.tombstones, noted: notes.seen });
   }
   return { byAgent, errors };
 }
@@ -267,18 +303,28 @@ function hasCommittedOrigin(tombstones, ...originIds) {
 
 function main() {
   const args = parseArgs(process.argv.slice(2));
-  const baseDbPath = args.baseDbPath || DEFAULT_BASE_DB;
+  const baseDbPath = args.baseDbPath || configuredStoreRoot(readPluginConfigFile(STATE_DIR), STATE_DIR);
   const archiveDir = args.archiveDir || DEFAULT_ARCHIVE;
 
   const sourceErrors = [];
   const workspaceRoots = args.workspaces.length
     ? args.workspaces.map((root) => ({ root, required: true }))
-    : [{ root: process.env.OPENCLAW_HOME || join(homedir(), ".openclaw"), required: false }];
+    : [{ root: STATE_DIR, required: false }];
   const destructiveOpsFiles = [];
   for (const { root, required } of workspaceRoots) {
     const discovery = findDestructiveOpsFiles(root, { required });
     destructiveOpsFiles.push(...discovery.files);
     sourceErrors.push(...discovery.errors);
+  }
+  const searchedWorkspaces = workspaceRoots.map(({ root }) => root);
+  const missingWorkspaces = [];
+  if (!args.workspaces.length) {
+    const configured = findConfiguredWorkspaceLogs();
+    const known = new Set(destructiveOpsFiles.map(realPath));
+    destructiveOpsFiles.push(...configured.files.filter((file) => !known.has(realPath(file)) && known.add(realPath(file))));
+    searchedWorkspaces.push(...configured.searched);
+    missingWorkspaces.push(...configured.missing);
+    sourceErrors.push(...configured.errors);
   }
 
   const archiveDiscovery = findArchiveJsonFiles(archiveDir, { required: args.archiveDir !== null });
@@ -292,19 +338,55 @@ function main() {
   const conflicted = [];
   const missingContent = [];
   const unacceptableEvents = [];
+  const withoutArchive = new Map();
   const applyErrors = [];
   let corruptLines = 0;
   let failedEventsSkipped = 0;
   let unconfirmedEventsSkipped = 0;
   const plannedOrigins = new Map();
+  // Deletions without a block. A /forget of the same card replaces them, wherever it stands in the log.
+  const plannedNotes = new Map();
 
   // Whitelist: NUR explizit bestätigte oder klar definierte historische Events
   // (ohne result-Feld) werden als committed rekonstruiert. attempted, failed und
   // unbekannte/unbestätigte Zustände werden übersprungen und gemeldet.
-  const RECONSTRUCTABLE_RESULTS = new Set(["committed", "already_tombstoned"]);
+  // `recovered` schreibt die Engine, wenn sie ein /forget nach einem Absturz abschließt.
+  const RECONSTRUCTABLE_RESULTS = new Set(["committed", "already_tombstoned", "recovered"]);
+  // Alte Ereignisse ohne `source` stammen aus /forget.
+  const BLOCKING_SOURCES = new Set([undefined, "telegram_forget"]);
+  const NOTED_SOURCES = new Set(["memory_forget", "wiki.delete"]);
 
-  for (const opsFile of destructiveOpsFiles) {
-    const parsedFile = readJsonl(opsFile);
+  const parsedFiles = destructiveOpsFiles.map((opsFile) => ({ opsFile, parsedFile: readJsonl(opsFile) }));
+  // A card that a later attempt deleted needs no operator for the failed one.
+  const cardKey = (event) => `${event.agentId}/${event.memoryId}`;
+  const succeeded = new Set(parsedFiles.flatMap(({ parsedFile }) => parsedFile.records)
+    .filter((event) => event?.event === "memory.deleted"
+      && (BLOCKING_SOURCES.has(event.source) || NOTED_SOURCES.has(event.source))
+      && (event.result === undefined || RECONSTRUCTABLE_RESULTS.has(event.result)))
+    .map(cardKey));
+  // Also one that failed or stayed uncertain: it may have deleted the card, and up to 7.29.3 the repeated /forget named no archive.
+  // A /forget of a card that memory_forget had deleted never names one. The archives of a /forget come first, the newest of them ahead.
+  const archivedBy = Map.groupBy([BLOCKING_SOURCES, NOTED_SOURCES].flatMap((sources) => parsedFiles
+    .flatMap(({ parsedFile }) => parsedFile.records)
+    .filter((event) => event?.event === "memory.deleted" && sources.has(event.source)
+      && event.archivePath && typeof event.archivePath === "string")
+    .reverse()), cardKey);
+  const readCard = (file) => {
+    try { return JSON.parse(readFileSync(file, "utf8")); } catch { return null; }
+  };
+  const reconstruct = ({ memoryId, agentId }, card, archiveRef, deletedAt) => buildTombstone({
+    card: { ...card, id: memoryId },
+    agentId,
+    actor: "repair-tombstones",
+    actorType: "system",
+    reason: "reconstructed from destructive-ops.jsonl + archive",
+    sourceOp: "migration_reconstruction",
+    archiveRef,
+    previousVersion: String(card.previousVersion || ""),
+    deletedAt: deletedAt || new Date().toISOString(),
+  });
+
+  for (const { opsFile, parsedFile } of parsedFiles) {
     const { records, corruptLines: fileCorrupt } = parsedFile;
     if (parsedFile.readError) {
       sourceErrors.push({ file: opsFile, error: parsedFile.readError });
@@ -319,22 +401,8 @@ function main() {
         continue;
       }
       if (event.event !== "memory.deleted") continue;
-      if (event.result === "failed") {
-        failedEventsSkipped += 1;
-        const detail = { memoryId: event.memoryId, agentId: event.agentId, reason: "failed_event" };
-        skipped.push(detail);
-        unacceptableEvents.push(detail);
-        continue;
-      }
-      if (event.result !== undefined && !RECONSTRUCTABLE_RESULTS.has(event.result)) {
-        unconfirmedEventsSkipped += 1;
-        const detail = {
-          memoryId: event.memoryId,
-          agentId: event.agentId,
-          reason: `unconfirmed_result:${event.result}`,
-        };
-        skipped.push(detail);
-        unacceptableEvents.push(detail);
+      if (!BLOCKING_SOURCES.has(event.source) && !NOTED_SOURCES.has(event.source)) {
+        skipped.push({ memoryId: event.memoryId, agentId: event.agentId, reason: "not_a_user_deletion" });
         continue;
       }
       const memoryId = event.memoryId;
@@ -356,7 +424,7 @@ function main() {
         continue;
       }
 
-      const existing = existingRegistries.get(agentId) || [];
+      const { tombstones: existing, noted } = existingRegistries.get(agentId) || { tombstones: [], noted: new Set() };
       if (hasCommittedOrigin(existing, memoryId)) {
         skipped.push({ memoryId, agentId, reason: "already_tombstoned" });
         continue;
@@ -364,6 +432,39 @@ function main() {
       const origins = plannedOrigins.get(agentId) || new Set();
       if (origins.has(memoryId)) {
         skipped.push({ memoryId, agentId, reason: "already_tombstoned" });
+        continue;
+      }
+
+      const reconstructable = event.result === undefined || RECONSTRUCTABLE_RESULTS.has(event.result);
+      if (!reconstructable && (noted.has(memoryId) || succeeded.has(cardKey(event)))) {
+        skipped.push({ memoryId, agentId, reason: noted.has(memoryId) ? "already_noted" : "deleted_by_another_event" });
+        continue;
+      }
+      if (event.result === "failed") {
+        failedEventsSkipped += 1;
+        const detail = { memoryId: event.memoryId, agentId: event.agentId, reason: "failed_event" };
+        skipped.push(detail);
+        unacceptableEvents.push(detail);
+        continue;
+      }
+      if (!reconstructable) {
+        unconfirmedEventsSkipped += 1;
+        const detail = {
+          memoryId: event.memoryId,
+          agentId: event.agentId,
+          reason: `unconfirmed_result:${event.result}`,
+        };
+        skipped.push(detail);
+        unacceptableEvents.push(detail);
+        continue;
+      }
+      if (NOTED_SOURCES.has(event.source)) {
+        if (noted.has(memoryId)) {
+          skipped.push({ memoryId, agentId, reason: "already_noted" });
+          continue;
+        }
+        if (plannedNotes.has(cardKey(event))) skipped.push({ memoryId, agentId, reason: "already_noted" });
+        else plannedNotes.set(cardKey(event), { memoryId, agentId, removal: { memoryId, source: event.source } });
         continue;
       }
 
@@ -413,11 +514,12 @@ function main() {
             continue;
           }
         }
+      } else {
+        // Up to 7.29.3 a repeated /forget did not name the archive of the first one. Another event of the card may.
+        withoutArchive.set(cardKey(event), event);
+        continue;
       }
-      let card = null;
-      if (archiveFile && existsSync(archiveFile)) {
-        try { card = JSON.parse(readFileSync(archiveFile, "utf8")); } catch { card = null; }
-      }
+      const card = archiveFile && existsSync(archiveFile) ? readCard(archiveFile) : null;
       if (!card || typeof card.text !== "string" || !card.text) {
         const detail = { memoryId, agentId, reason: "archive content unavailable" };
         missingContent.push(detail);
@@ -438,29 +540,7 @@ function main() {
         skipped.push({ memoryId, agentId, reason: "already_tombstoned" });
         continue;
       }
-      const tombstone = {
-        schemaVersion: TOMBSTONE_SCHEMA_VERSION,
-        tombstoneId: randomUUID(),
-        memoryId,
-        canonicalOriginId,
-        agentId,
-        scope: String(card.scope || "agent-private"),
-        workspaceId: String(card.workspaceId || card.workspaceKey || ""),
-        workspaceKey: String(card.workspaceKey || ""),
-        ownerUserId: String(card.ownerUserId || ""),
-        storedBy: String(card.storedBy || ""),
-        deletedAt: event.timestamp || new Date().toISOString(),
-        actor: "repair-tombstones",
-        actorType: "system",
-        reason: "reconstructed from destructive-ops.jsonl + archive",
-        sourceOp: "migration_reconstruction",
-        archiveRef: archiveFile || archivePath || "",
-        previousVersion: String(card.previousVersion || ""),
-        contentFingerprint: contentFingerprint(card.text),
-        sourceFingerprint: "",
-        refs: {},
-        status: "committed",
-      };
+      const tombstone = reconstruct(event, card, archiveFile || archivePath || "", event.timestamp);
 
       if (!isValidTombstone(tombstone, agentId)) {
         const detail = { memoryId, agentId, reason: "invalid reconstructed tombstone" };
@@ -476,6 +556,44 @@ function main() {
     }
   }
 
+  /** The block of a /forget that names no archive, from one that another event of the card names. */
+  const reconstructElsewhere = (event) => {
+    const { memoryId, agentId } = event;
+    for (const other of archivedBy.get(cardKey(event)) ?? []) {
+      const named = resolveArchiveCandidate(archiveDir, other.archivePath);
+      const moved = named && !existsSync(named) && archiveByName.get(basename(named));
+      const file = moved ? resolveArchiveCandidate(archiveDir, moved) : named;
+      const card = file && readCard(file);
+      // An archive that does not prove the content leaves the card without one, as before.
+      if (!card?.text || typeof card.text !== "string" || archiveBindingConflict({ event, card, memoryId, agentId })) continue;
+      // memory_forget blocks nothing, the text counts as forgotten since the /forget.
+      const deletedAt = BLOCKING_SOURCES.has(other.source) && other.timestamp || event.timestamp;
+      const tombstone = reconstruct(event, card, file, deletedAt);
+      if (isValidTombstone(tombstone, agentId)) return tombstone;
+    }
+    return null;
+  };
+  for (const [key, event] of withoutArchive) {
+    const { memoryId, agentId } = event;
+    if (plannedOrigins.get(agentId)?.has(memoryId)) {
+      withoutArchive.delete(key);
+      skipped.push({ memoryId, agentId, reason: "already_tombstoned" });
+      continue;
+    }
+    const tombstone = reconstructElsewhere(event);
+    if (tombstone) {
+      withoutArchive.delete(key);
+      planned.push({ memoryId, agentId, tombstone });
+    } else if (!plannedNotes.has(key) && !existingRegistries.get(agentId)?.noted.has(memoryId)) {
+      planned.push({ memoryId, agentId, removal: { memoryId, source: "telegram_forget" } });
+    }
+  }
+  const blocked = new Set(planned.filter((item) => item.tombstone).map(cardKey));
+  for (const [key, note] of plannedNotes) {
+    if (blocked.has(key)) skipped.push({ memoryId: note.memoryId, agentId: note.agentId, reason: "already_tombstoned" });
+    else planned.push(note);
+  }
+
   const validationFailed = sourceErrors.length > 0
     || registryErrors.length > 0
     || conflicted.length > 0
@@ -489,7 +607,8 @@ function main() {
     } else {
       for (const item of planned) {
         try {
-          appendTombstoneToRegistry(baseDbPath, item.agentId, item.tombstone);
+          if (item.removal) recordRemoval(baseDbPath, item.agentId, item.removal);
+          else appendTombstoneToRegistry(baseDbPath, item.agentId, item.tombstone);
           reconstructed.push(item);
         } catch (err) {
           applyErrors.push({
@@ -505,11 +624,15 @@ function main() {
   const report = {
     mode: args.apply ? "apply" : "dry-run",
     registryDir: tombstoneRegistryDir(baseDbPath),
+    searchedWorkspaces,
+    missingWorkspaces,
     reconstructed: reconstructed.length,
     planned: planned.length,
+    withoutBlock: planned.filter((item) => item.removal).length,
     skipped: skipped.length,
     conflicted: conflicted.length,
     missingContent: missingContent.length,
+    withoutArchive: [...withoutArchive.values()].map(({ memoryId, agentId }) => ({ memoryId, agentId })),
     corruptLines,
     failedEventsSkipped,
     unconfirmedEventsSkipped,
@@ -527,7 +650,11 @@ function main() {
 
   // No registry write occurs until every source, existing registry, event,
   // archive, and planned tombstone has passed validation.
-  return (validationFailed || applyErrors.length > 0) ? 1 : 0;
+  if (validationFailed || applyErrors.length > 0) return 1;
+  if (withoutArchive.size === 0) return 0;
+  process.stderr.write(`repair-tombstones: not complete. The log names no archive for ${withoutArchive.size} forgotten memories (withoutArchive). `
+    + "A restore deletes them by their ID, but the same text can be stored again.\n");
+  return 2;
 }
 
 process.exitCode = main();

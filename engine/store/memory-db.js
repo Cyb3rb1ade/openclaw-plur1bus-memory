@@ -1,3 +1,4 @@
+import { tombstoneUniqueRow } from "../../lib/tombstone.js";
 import { embeddingIdentity, identityId, identityError } from "../../lib/providers/embedding-identity.js";
 /**
  * engine/store/memory-db.js — the per-agent LanceDB store (`MemoryDB`) and the epistemic-status / valid-time write helpers.
@@ -9,9 +10,11 @@ import { embeddingIdentity, identityId, identityError } from "../../lib/provider
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
-import { distanceToScore } from "../../lib/score.js";
+import { distanceToScore, withTrueDistances } from "../../lib/score.js";
+import { openRowPages } from "../../lib/table-scan.js";
 import { normalizeImportanceStatus } from "../../lib/importance-status.js";
-import { transitionEpistemicStatus } from "../../lib/epistemic-status.js";
+import { normalizeEpistemicStatus, transitionEpistemicStatus } from "../../lib/epistemic-status.js";
+import { isGraphMemoryLive } from "../../lib/memory-graph.js";
 import { canUseForAutomation, criticalRecallClause, isConfirmedValue, isWithheldFromRecall } from "../../lib/critical-review.js";
 import { buildValidTimeClosePatch } from "../../lib/valid-time.js";
 import { checkAccess } from "../../lib/acl-middleware.js";
@@ -19,11 +22,14 @@ import { appendDestructiveOpLog, resolveInside, safeStatus, safeTimestamp, safeU
 import { hasMessageProvenance, isSourceMessageId } from "../../lib/source-message-id.js";
 import { coerceNewWriteEpistemicStatus } from "../../lib/epistemic-capture.js";
 import { readEpistemicCutoff } from "../../lib/epistemic-cutoff.js";
+import { withInventoryWrite, withMemoryWriteLock } from "../../lib/memory-write-lock.js";
 import { assertCardWriteAllowed, isContentChangingUpdate, splitAgentDbPath } from "../../lib/tombstone-write-guard.js";
-import { isNeoRecordAccessible } from "../../lib/neo-arch.js";
-import { TimeoutError, withTimeout } from "../../lib/with-timeout.js";
+import { isNeoRecordAccessible, neoRevisionTimeMs } from "../../lib/neo-arch.js";
+import { TimeoutError, waitForTimeoutSettlement, withTimeout } from "../../lib/with-timeout.js";
 import { isAbortError } from "../../lib/abort.js";
 import { safeDebug, settleSafeWarning } from "../../lib/safe-logging.js";
+import { memoryColumns, ROW_VERSION_FIELDS } from "../../lib/memory-columns.js";
+import { MIRROR_SOURCE_FIELDS } from "../../lib/obsidian/memory-note-writer.js";
 import { GROUP_SPEAKER_FIELDS, groupSpeakerBody, groupSpeakerFields, groupSpeakerKey, readAddressedToAgent } from "../../lib/group-speaker-context.js";
 import { deserializeEmotionalValence } from "../../lib/emotion.js";
 import { resolveHalfLifeDays } from "../../lib/memory-dynamics.js";
@@ -31,6 +37,9 @@ import { PURGE_THROTTLE_MS, purgeThrottleMap } from "../runtime/debug-log.js";
 import { TABLE_NAME } from "../runtime/constants.js";
 import { getLanceDB } from "./lancedb-loader.js";
 import { describeError, shortHash } from "../../lib/log-redact.js";
+import { reportTableWrites } from "../../lib/lancedb-optimize.js";
+import { withLineFeeds } from "../../lib/memory-merge-safety.js";
+import { isCurrentMemoryRow, keepRowOfId, readRowsOfIds } from "../../lib/recall-pipeline.js";
 
 // ============================================================================
 // MemoryDB — pro Agent eine Instanz
@@ -39,40 +48,31 @@ import { describeError, shortHash } from "../../lib/log-redact.js";
 const REINDEX_WRITE_THRESHOLD = 5000; // Rebuild ANN index every N writes (v6.2.1: increased from 500)
 const REINDEX_MIN_ROWS = 256;         // Minimum rows before creating an index
 const REINDEX_MIN_INTERVAL_MS = 3600000; // Max 1 reindex per hour (v6.2.1 P0-fix)
+const MAX_SUB_VECTORS = 96;
+const MAX_DIMENSIONS_PER_SUB_VECTOR = 64;
+
+/**
+ * Sub-vectors of the vector index, 0 for none. LanceDB refuses a count that does not divide the dimension
+ * (1024, 512 and 256 are no multiples of 96). Each one is stored as a single byte: a dimension without a
+ * large enough divisor would leave so little of the vector that the index misses the right rows.
+ * Such a table is searched in full instead.
+ */
+function subVectorCount(dimension) {
+  let count = Math.min(MAX_SUB_VECTORS, dimension);
+  while (dimension % count !== 0) count--;
+  return dimension / count <= MAX_DIMENSIONS_PER_SUB_VECTOR ? count : 0;
+}
 
 // Operation-level timeouts for LanceDB calls (P0 Performance-Audit K3).
 const LANCEDB_READ_TIMEOUT_MS = 10_000;
 const LANCEDB_WRITE_TIMEOUT_MS = 25_000;
+// What `mirrorFilter` reads of a row.
+const MIRROR_ACCESS_FIELDS = ["scope", "agentId", "storedBy", "workspaceId", "workspaceKey", "ownerUserId", "type", "confirmed"];
 const INIT_LATE_HANDLE_KIND = Symbol("MemoryDB.initLateHandleKind");
 const MAX_BACKGROUND_LIFECYCLE_ERRORS = 50;
 
 function logMemoryDbDebug(logger, scope, error, dbPath) {
   return safeDebug(logger, scope, error, { agent: basename(dbPath) });
-}
-
-async function waitForTimeoutSettlement(error) {
-  let currentError = error;
-  let waited = false;
-  const seen = new Set();
-  while (
-    (currentError instanceof TimeoutError || isAbortError(currentError))
-    && currentError.settlement
-    && typeof currentError.settlement.then === "function"
-    && !seen.has(currentError.settlement)
-  ) {
-    const settlement = currentError.settlement;
-    seen.add(settlement);
-    waited = true;
-    try {
-      const value = await settlement;
-      return { waited, status: "fulfilled", value };
-    } catch (settlementError) {
-      currentError = settlementError;
-    }
-  }
-  return waited
-    ? { waited, status: "rejected", error: currentError }
-    : { waited: false, status: "unavailable", error };
 }
 
 // Only capture creates a direct message link. Rewrites detach it; other patches leave it alone.
@@ -162,7 +162,11 @@ class MemoryDB {
     lancedbProvider = null,
     halfLifeOverrides = {},
     identity = null,
+    registryRoot = null,
+    recoverWrites = null,
+    sensitivityStore = null,
     writeGate = null,
+    onTableWrite = null,
     extraFields = [],
   } = {}) {
     if (writeGate !== null && typeof writeGate !== "function") {
@@ -192,7 +196,11 @@ class MemoryDB {
     this.identityStatus = this.identity ? "configured" : "legacy";
     this.logger = logger;
     this.readOnly = readOnly === true;
+    this.registryRoot = registryRoot;
+    this.sensitivityStore = sensitivityStore;
+    this.recoverWrites = recoverWrites;
     this.writeGate = writeGate;
+    this.onTableWrite = onTableWrite;
     this.pathGuard = pathGuard;
     this.directoryCapability = directoryCapability;
     this.secureDirectoryRequired = secureDirectoryRequired === true;
@@ -209,9 +217,11 @@ class MemoryDB {
     this.backgroundDiagnosticErrorOverflow = 0;
     this.initCleanupErrors = [];
     this.schemaFieldNames = null;
+    this.confirmedIsNumeric = false;
     this.captureSourceIndex = null;
     this._writeCounter = 0;
     this._reindexing = false;
+    this._reindexPromise = null;
     this._lastReindexAt = 0;
     // Only ever caches `true` (never `false`), so cross-process writes stay
     // immediately visible under readConsistencyInterval: 0.
@@ -234,6 +244,17 @@ class MemoryDB {
         } catch (error) {
           errors.push(error);
           const logged = logMemoryDbDebug(this.logger, "MemoryDB.shutdown.activeInit", error, this.dbPath);
+          const loggingOutcome = await settleSafeWarning(logged);
+          if (!loggingOutcome.ok) errors.push(loggingOutcome.error);
+        }
+      }
+      const activeReindex = this._reindexPromise;
+      if (activeReindex) {
+        try {
+          await activeReindex;
+        } catch (error) {
+          errors.push(error);
+          const logged = logMemoryDbDebug(this.logger, "MemoryDB.shutdown.activeReindex", error, this.dbPath);
           const loggingOutcome = await settleSafeWarning(logged);
           if (!loggingOutcome.ok) errors.push(loggingOutcome.error);
         }
@@ -350,6 +371,7 @@ class MemoryDB {
     this.table = null;
     this.db = null;
     this.schemaFieldNames = null;
+    this.confirmedIsNumeric = false;
     this.captureSourceIndex = null;
 
     const completion = (async () => {
@@ -491,6 +513,7 @@ class MemoryDB {
       this.table = null;
       this.db = null;
       this.schemaFieldNames = null;
+      this.confirmedIsNumeric = false;
       this.captureSourceIndex = null;
       this._hasRowsKnownTrue = false;
       this._scalarIndexesEnsured = false;
@@ -503,6 +526,7 @@ class MemoryDB {
   }
 
   _write(promise, label) {
+    this.writeGate?.trackWrite?.(promise);
     return withTimeout(promise, LANCEDB_WRITE_TIMEOUT_MS, label);
   }
 
@@ -563,10 +587,17 @@ class MemoryDB {
       }
     }
     this.schemaFieldNames = new Set(fields.map(f => f.name));
+    const confirmedField = fields.find((field) => field.name === "confirmed");
+    this.confirmedIsNumeric = /^(?:Int|Uint|Float)/i.test(String(confirmedField?.type ?? ""));
   }
 
   normalizeEntryForTable(entry) {
     const normalized = { ...entry, id: entry.id || randomUUID() };
+    // A row read from an older table carries BigInt (its added columns are Int64);
+    // a Float64 column of the target table rejects that, while Int64 accepts a Number.
+    for (const [key, value] of Object.entries(normalized)) {
+      if (typeof value === "bigint") normalized[key] = Number(value);
+    }
     if (
       normalized.vector &&
       !Array.isArray(normalized.vector) &&
@@ -575,7 +606,8 @@ class MemoryDB {
       normalized.vector = normalizeVectorValue(normalized.vector);
     }
     if (!normalized.type) normalized.type = "memory";
-    if (typeof normalized.confirmed !== "boolean") normalized.confirmed = false;
+    const confirmed = isConfirmedValue(normalized.confirmed);
+    normalized.confirmed = this.confirmedIsNumeric ? (confirmed ? 1 : 0) : confirmed;
     // All schema column defaults — LanceDB requires every field present on insert.
     // These cover both partial entries (e.g. reminders) and base memory fields.
     if (normalized.summary == null) normalized.summary = "";
@@ -608,6 +640,10 @@ class MemoryDB {
     if (normalized.replayCount == null) normalized.replayCount = 0;
     if (normalized.lastReplayed == null) normalized.lastReplayed = 0;
     if (normalized.retrievalCount == null) normalized.retrievalCount = 0;
+    if (this.schemaFieldNames?.has("retrievalOperationId")) normalized.retrievalOperationId ??= "";
+    if (this.schemaFieldNames?.has("sourceTextHash")) normalized.sourceTextHash ??= "";
+    // Added by `migrate-legacy-shared --apply` as a non-nullable column, so every later row needs a value.
+    if (this.schemaFieldNames?.has("legacyShareMigrationMarker")) normalized.legacyShareMigrationMarker ??= "{}";
     if (normalized.lastRetrievedAt == null) normalized.lastRetrievedAt = 0;
     if (normalized.memoryStrength == null) normalized.memoryStrength = 1.0;
     if (normalized.halfLifeDays == null) normalized.halfLifeDays = 30;
@@ -719,7 +755,13 @@ class MemoryDB {
         if (tables.includes("_embedding_identity")) {
           this._assertTrustedPath();
           this._beforeLancePathOperation("openTable");
-          const metadata = await this._read(this.db.openTable("_embedding_identity"), "MemoryDB.identity.open");
+          const metadata = await this._acquireInitHandle(
+            this.db.openTable("_embedding_identity"),
+            "MemoryDB.identity.open",
+            "table",
+            true,
+          );
+          let deferMetadataClose = false;
           try {
             const rows = await this._read(metadata.query().limit(2).toArray(), "MemoryDB.identity.read");
             if (rows.length !== 1) throw identityError("EMBEDDING_IDENTITY_MISMATCH", "invalid store identity record");
@@ -728,12 +770,28 @@ class MemoryDB {
             this.identity = storedIdentity;
             this.vectorDim = storedIdentity.dimension;
             this.identityStatus = "verified";
-          } finally { await metadata.close?.(); }
+          } catch (err) {
+            if (err instanceof TimeoutError && err.settlement) {
+              deferMetadataClose = true;
+              const prevSettlement = err.settlement;
+              err.settlement = (async () => {
+                try {
+                  return await prevSettlement;
+                } finally {
+                  await metadata.close?.();
+                }
+              })();
+            }
+            throw err;
+          } finally {
+            if (!deferMetadataClose) await metadata.close?.();
+          }
         } else if (this.identity) {
           this.identityStatus = "legacy";
           this.logger?.warn?.("embedding.identity.legacy: store has no recorded identity; verify compatibility before migration");
         }
       }
+      let createdTable = false;
       if (tables.includes(TABLE_NAME)) {
         this._assertTrustedPath();
         this._beforeLancePathOperation("openTable");
@@ -763,114 +821,12 @@ class MemoryDB {
           if (!textField?.type) {
             throw new Error(`MemoryDB ownership migration failed: authoritative text field missing for ${this.dbPath}`);
           }
-          const allColumns = [
-            { name: 'summary', valueSql: "''" },
-            { name: 'origin', valueSql: "'dm'" },
-            { name: 'mergedFrom', valueSql: "'[]'" },
-            { name: 'expiresAt', valueSql: '0' },
-            { name: 'agentId', type: textField.type, valueSql: "''", securityCritical: true },
-            { name: 'storedBy', valueSql: "''" },
-            { name: 'sourceTurnId', valueSql: "''" },
-            { name: 'sourceMessageId', valueSql: "''" },
-            { name: 'sourceMessageRole', valueSql: "''" },
-            { name: 'sourceTimestamp', valueSql: '0' },
-            { name: 'sourceUrl', valueSql: "''" },
-            { name: 'evidenceQuote', valueSql: "''" },
-            { name: 'scope', valueSql: "'agent-private'" },
-            { name: 'ownerUserId', valueSql: "''" },
-            { name: 'type', valueSql: "'memory'" },
-            { name: 'confirmed', valueSql: 'false' },
-            { name: 'emotionalValence', valueSql: "''" },
-            { name: 'emotionalIntensity', valueSql: '0.0' },
-            { name: 'emotionalDominant', valueSql: "'neutral'" },
-            { name: 'moodContextAtCapture', valueSql: "''" },
-            // 7.12.22: Bestand gilt als fertig klassifiziert; nur neue Zeilen
-            // aus dem entkoppelten Capture stehen auf pending_t3.
-            { name: 'emotionStatus', valueSql: "'final'" },
-            // Bestand gilt als geklaert; Phase 1 der Migration setzt ihn
-            // ausdruecklich auf pending_backfill.
-            { name: 'importanceStatus', valueSql: "'final'" },
-            { name: 'replayCount', valueSql: '0' },
-            { name: 'lastReplayed', valueSql: '0' },
-            { name: 'retrievalCount', valueSql: '0' },
-            { name: 'lastRetrievedAt', valueSql: '0' },
-            { name: 'memoryStrength', valueSql: '1.0' },
-            { name: 'halfLifeDays', valueSql: '30' },
-            { name: 'lastStrengthenedAt', valueSql: '0' },
-            { name: 'lastDynamicsAt', valueSql: '0' },
-            { name: 'memoryClass', valueSql: "'standard'" },
-            { name: 'neverForget', valueSql: '0' },
-            { name: 'coreMemoryScore', valueSql: '0.0' },
-            { name: 'coreMemoryReason', valueSql: "''" },
-            { name: 'versionNumber', valueSql: '1' },
-            { name: 'previousVersion', valueSql: "''" },
-            { name: 'supersededBy', valueSql: "''" },
-            { name: 'updateSource', valueSql: "''" },
-            { name: 'updateEvidence', valueSql: "''" },
-            { name: 'reconsolidationConfidence', valueSql: '0.0' },
-            { name: 'status', valueSql: "'active'" },
-            { name: 'versionCreatedAt', valueSql: '0' },
-            { name: 'updatedAt', valueSql: '0' },
-            { name: 'memoryKind', valueSql: "'memory'" },
-            { name: 'reminderStatus', valueSql: "''" },
-            { name: 'reminderDeliveryChannel', valueSql: "''" },
-            { name: 'remindAt', valueSql: '0' },
-            { name: 'remindedAt', valueSql: '0' },
-            { name: 'dispatchedAt', valueSql: '0' },
-            { name: 'acknowledgedAt', valueSql: '0' },
-            { name: 'cancelledAt', valueSql: '0' },
-            { name: 'reminderKey', valueSql: "''" },
-            { name: 'reminderQuestionText', valueSql: "''" },
-            { name: 'dispatchCount', valueSql: '0' },
-            { name: 'lastDispatchAttemptAt', valueSql: '0' },
-            { name: 'nextDispatchAttemptAt', valueSql: '0' },
-            { name: 'workspaceId', type: textField.type, valueSql: "''", securityCritical: true },
-            { name: 'workspaceKey', valueSql: "''" },
-            // Phase 1 — Explicit Trust State (epistemicStatus). See
-            // lib/epistemic-status.js for the enum/matrix; absent/'' means
-            // "legacy, resolves conservatively" (see plan §5), never "trusted".
-            { name: 'epistemicStatus', valueSql: "''" },
-            { name: 'epistemicStatusUpdatedAt', valueSql: '0' },
-            { name: 'epistemicStatusActor', valueSql: "''" },
-            { name: 'epistemicStatusReason', valueSql: "''" },
-            { name: 'previousEpistemicStatus', valueSql: "''" },
-            // Phase 2 — Bi-Temporal Memory (validFrom/validUntil). See
-            // lib/valid-time.js for the semantics; `0` = "no known bound in
-            // that direction", not the Unix epoch.
-            { name: 'validFrom', valueSql: '0' },
-            { name: 'validUntil', valueSql: '0' },
-            // 7.12.70 chunking: '' = not split. db-adapter's ensureChunkColumns
-            // adds the same column through its own handle; a table MemoryDB
-            // created without it then refused every later append from this
-            // instance ("missing=[chunkGroupId]", E1 Task 8 fix round 1).
-            { name: 'chunkGroupId', valueSql: "''" },
-            // 7.20.10: Sitzungsschlüssel des Captures (ctx.sessionKey). Der
-            // Auto-Recall lässt Erinnerungen aus, die im laufenden Gespräch
-            // noch im Kontext stehen. '' = unbekannt (Bestand, memory_store).
-            { name: 'sessionKey', valueSql: "''" },
-            // 7.20.10: Text der Einbettung — 'raw' (gespeicherter Text) oder
-            // 'clean-v1'/'clean-v1-nospeaker' (lib/embedding-text.js). Bestand
-            // = 'raw'; scripts/reembed-clean.mjs bettet ihn bereinigt neu ein.
-            { name: 'embeddingTextMode', valueSql: "'raw'" },
-            // 7.25.3: Kontextkopf, der mit in den Vektor einging
-            // (embedding.cleanText.contextual), und die Regelversion des
-            // Kopfes. '' / 0 = kein Kopf (Bestand). Ein contextual-Etikett
-            // gilt nur mit gespeichertem Kopf (lib/embedding-text.js).
-            { name: 'embeddingContextHeader', valueSql: "''" },
-            { name: 'embeddingContextVersion', valueSql: '0' },
-            // 7.21.2: Vertraulichkeit 'banal'|'personal'|'confidential' und
-            // wer sie bestimmt hat ('rules'|'llm'). Bestand = '' (nicht
-            // eingestuft); fremd und uneingestuft zählt im Auto-Recall als
-            // vertraulich (lib/recall-context.js).
-            { name: 'sensitivity', valueSql: "''" },
-            { name: 'sensitivitySource', valueSql: "''" },
-            ...GROUP_SPEAKER_FIELDS.map((name) => ({ name, valueSql: "''" })),
-            { name: "addressedToAgent", valueSql: "''" },
-          ];
+          const allColumns = memoryColumns(textField.type, { media: this.extraFields.length > 0 });
 
           for (const col of allColumns) {
             const hasCol = schema.fields.some(f => f.name === col.name);
             if (hasCol) continue;
+            this._assertWritable("addColumns");
             if (col.securityCritical) {
               const { securityCritical: _securityCritical, ...column } = col;
               await this._write(this.table.addColumns([column]), `MemoryDB.addColumns:${col.name}`);
@@ -895,8 +851,10 @@ class MemoryDB {
         }
         return false;
       } else {
+        this._assertWritable("createTable");
         this._assertTrustedPath();
         this._beforeLancePathOperation("createTable");
+        createdTable = true;
         this.table = await this._acquireInitHandle(this.db.createTable(TABLE_NAME, [
           {
             id: "__schema__",
@@ -930,6 +888,7 @@ class MemoryDB {
             replayCount: 0,
             lastReplayed: 0,
             retrievalCount: 0,
+            ...(this.extraFields.length ? {} : { retrievalOperationId: "", sourceTextHash: "" }),
             lastRetrievedAt: 0,
             memoryStrength: 1.0,
             halfLifeDays: 180,
@@ -993,7 +952,13 @@ class MemoryDB {
           await this._ensureExtraColumns(new Set((seedSchema?.fields ?? []).map((field) => field.name)));
         }
         if (this.identity) {
-          const metadata = await this._write(this.db.createTable("_embedding_identity", [{ identity: JSON.stringify(this.identity), identityId: identityId(this.identity) }]), "MemoryDB.identity.create");
+          this._assertWritable("createTable");
+          const metadata = await this._acquireInitHandle(
+            this.db.createTable("_embedding_identity", [{ identity: JSON.stringify(this.identity), identityId: identityId(this.identity) }]),
+            "MemoryDB.identity.create",
+            "table",
+            false,
+          );
           await metadata.close?.();
           this.identityStatus = "verified";
         }
@@ -1001,12 +966,25 @@ class MemoryDB {
         if (!this.readOnly) {
           this._assertTrustedPath();
           // A prior process may have stopped after table creation but before
-          // deleting the bootstrap row. Recovery is safe and idempotent.
-          await this._write(this.table.delete('id = "__schema__"'), "MemoryDB.deleteSchemaRow");
+          // deleting the bootstrap row. Check first so opening an existing
+          // table during a maintenance freeze stays read-only and non-mutating.
+          let needsBootstrapDelete = createdTable || typeof this.table.query !== "function";
+          if (!needsBootstrapDelete) {
+            const rows = await this._read(
+              this.table.query().where('id = "__schema__"').limit(1).toArray(),
+              "MemoryDB.checkSchemaRow",
+            );
+            needsBootstrapDelete = Array.isArray(rows) && rows.length > 0;
+          }
+          if (needsBootstrapDelete) {
+            this._assertWritable("delete");
+            await this._write(this.table.delete('id = "__schema__"'), "MemoryDB.deleteSchemaRow");
+          }
         }
         await this.refreshSchemaFields();
         if (!this.readOnly && this.table) {
           await this.ensureScalarIndexes();
+          if (this.onTableWrite) reportTableWrites(this.table, () => this.onTableWrite(this.dbPath));
         }
       } catch (error) {
         if (this._deferTimedOutInitCleanup(error)) throw error;
@@ -1051,6 +1029,7 @@ class MemoryDB {
     const present = new Set((schema?.fields ?? []).map((field) => field.name));
     for (const field of this.extraFields) {
       if (present.has(field.name)) continue;
+      this._assertWritable("addColumns");
       await this._write(this.table.addColumns([{ name: field.name, valueSql: field.valueSql }]), `MemoryDB.addColumns:${field.name}`);
     }
   }
@@ -1071,18 +1050,22 @@ class MemoryDB {
       let allReady = true;
       if (this.schemaFieldNames?.has("id") && typeof indexApi.btree === "function" && !hasColIndex("id", "btree")) {
         try {
+          this._assertWritable("createIndex");
           await this._write(this.table.createIndex("id", { config: indexApi.btree(), replace: false }), "MemoryDB.scalarIndexes.id");
         } catch (err) {
           if (err instanceof TimeoutError) throw err;
           allReady = false;
+          this.logger?.debug?.(`memory-lancedb-namespaced: scalar index id not created: ${describeError(err)}`);
         }
       }
       if (this.schemaFieldNames?.has("memoryKind") && typeof indexApi.bitmap === "function" && !hasColIndex("memoryKind", "bitmap")) {
         try {
+          this._assertWritable("createIndex");
           await this._write(this.table.createIndex("memoryKind", { config: indexApi.bitmap(), replace: false }), "MemoryDB.scalarIndexes.memoryKind");
         } catch (err) {
           if (err instanceof TimeoutError) throw err;
           allReady = false;
+          this.logger?.debug?.(`memory-lancedb-namespaced: scalar index memoryKind not created: ${describeError(err)}`);
         }
       }
       if (allReady) this._scalarIndexesEnsured = true;
@@ -1148,13 +1131,27 @@ class MemoryDB {
     return this.normalizeEntryForTable(entry);
   }
 
-  async store(entry) {
-    this._assertWritable("store");
-    await this.init();
-    const { baseDbPath, agentId } = splitAgentDbPath(this.dbPath);
-    const cutoffState = readEpistemicCutoff(baseDbPath);
-    const normalized = this._prepareEntryForStore(entry, baseDbPath, agentId, cutoffState);
-    await this._write(this.table.add([normalized]), "MemoryDB.store");
+  /** Run an optional synchronous source guard after recovery, immediately before the native insert. */
+  async store(entry, { beforeInsert } = {}) {
+    let insertStarted = false;
+    try {
+      this._assertWritable("store");
+      await this.init();
+      const { baseDbPath: physicalRoot, agentId } = splitAgentDbPath(this.dbPath);
+      const baseDbPath = this.registryRoot || physicalRoot;
+      await this.recoverWrites?.(this, agentId);
+      const cutoffState = readEpistemicCutoff(baseDbPath);
+      beforeInsert?.();
+      const normalized = this._prepareEntryForStore(entry, baseDbPath, agentId, cutoffState);
+      this._assertWritable("store");
+      insertStarted = true;
+      await this._write(this.table.add([normalized]), "MemoryDB.store");
+    } catch (err) {
+      if (!insertStarted && err && typeof err === "object") {
+        try { err.preInsert = true; } catch { /* ignore frozen error */ }
+      }
+      throw err;
+    }
     this._hasRowsKnownTrue = true;
     this._writeCounter++;
     if (this._writeCounter % REINDEX_WRITE_THRESHOLD === 0) {
@@ -1168,9 +1165,12 @@ class MemoryDB {
     this._assertWritable("storeBatch");
     await this.init();
     if (!Array.isArray(entries) || entries.length === 0) return [];
-    const { baseDbPath, agentId } = splitAgentDbPath(this.dbPath);
+    const { baseDbPath: physicalRoot, agentId } = splitAgentDbPath(this.dbPath);
+    const baseDbPath = this.registryRoot || physicalRoot;
+    await this.recoverWrites?.(this, agentId);
     const cutoffState = readEpistemicCutoff(baseDbPath);
     const normalizedRows = entries.map((entry) => this._prepareEntryForStore(entry, baseDbPath, agentId, cutoffState));
+    this._assertWritable("storeBatch");
     await this._write(this.table.add(normalizedRows), "MemoryDB.storeBatch");
     this._hasRowsKnownTrue = true;
     const prevBucket = Math.floor(this._writeCounter / REINDEX_WRITE_THRESHOLD);
@@ -1205,12 +1205,13 @@ class MemoryDB {
    * `epistemicStatus` zusätzlich NULL-sicher: `!= 'invalidated'` allein ist in
    * SQL dreiwertig und verwürfe Zeilen ohne gesetzten Wert.
    */
-  _buildRecentGraphWhere() {
+  _buildRecentGraphWhere(now = Date.now()) {
     const felder = this.schemaFieldNames;
     const hat = (name) => !felder || felder.size === 0 || felder.has(name);
     const teile = [];
     if (hat("memoryKind")) teile.push("(memoryKind = 'memory' OR memoryKind IS NULL OR memoryKind = '')");
     if (hat("status")) teile.push("(status IS NULL OR status = 'active' OR status = '')");
+    if (felder?.has("expiresAt") && Number.isSafeInteger(now)) teile.push(`(expiresAt IS NULL OR expiresAt = 0 OR expiresAt > ${now})`);
     if (hat("epistemicStatus")) teile.push("(epistemicStatus IS NULL OR epistemicStatus != 'invalidated')");
     return teile.length > 0 ? teile.join(" AND ") : "true";
   }
@@ -1231,7 +1232,7 @@ class MemoryDB {
       // kleinen Lesevorgang ohne Spaltenauswahl.
       const bekannt = felder && felder.size > 0;
       const spalten = Array.isArray(fields)
-        ? [...new Set(["id", "createdAt", "text", "sessionId", "sourceTurnId", "type", "confirmed", "status", "epistemicStatus", ...fields])].filter(hat)
+        ? [...new Set(["id", "createdAt", "text", "sessionId", "sessionKey", "sourceTurnId", "type", "confirmed", "status", "epistemicStatus", "memoryKind", "expiresAt", ...fields])].filter(hat)
         : bekannt ? [...felder].filter((name) => name !== "vector") : null;
       let rows = [];
       const grenze180 = Math.floor(now - 180 * 86_400_000);
@@ -1241,16 +1242,16 @@ class MemoryDB {
         // bei mehr als 20 000 Zeilen genau die neuesten (7.20.6-Review).
         const rest = tage === null && hat("createdAt") && spalten;
         const where = !hat("createdAt")
-          ? this._buildRecentGraphWhere()
+          ? this._buildRecentGraphWhere(now)
           : rest
-            ? `${this._buildRecentGraphWhere()} AND (createdAt < ${grenze180} OR createdAt IS NULL)`
+            ? `${this._buildRecentGraphWhere(now)} AND (createdAt < ${grenze180} OR createdAt IS NULL)`
             : tage === null
-              ? this._buildRecentGraphWhere()
-              : `${this._buildRecentGraphWhere()} AND createdAt >= ${Math.floor(now - tage * 86_400_000)}`;
+              ? this._buildRecentGraphWhere(now)
+              : `${this._buildRecentGraphWhere(now)} AND createdAt >= ${Math.floor(now - tage * 86_400_000)}`;
         let query = this.table.query().where(where);
         if (spalten && typeof query.select === "function") query = query.select(spalten);
         const gelesen = await this._read(query.limit(spalten ? 20_000 : limit * 2).toArray(), "MemoryDB.getRecentForGraph");
-        const eligible = gelesen.filter(canUseForAutomation);
+        const eligible = gelesen.filter(row => isGraphMemoryLive(row, now));
         rows = rest ? [...rows, ...eligible] : eligible;
         if (!spalten || rows.length >= limit || tage === null || !hat("createdAt")) break;
       }
@@ -1260,30 +1261,33 @@ class MemoryDB {
 
       // If includeGlobalRecent: take top N regardless of session
       // If not: filter to same session first, fill rest with global
+      const matchesSession = (r) => r.sessionId === sessionId || r.sessionKey === sessionId || r.sourceTurnId?.startsWith(sessionId);
       if (sessionId && !includeGlobalRecent) {
-        rows = rows.filter(r => r.sessionId === sessionId || r.sourceTurnId?.startsWith(sessionId));
+        rows = rows.filter(matchesSession);
       } else if (sessionId) {
-        const sameSession = rows.filter(r => r.sessionId === sessionId || r.sourceTurnId?.startsWith(sessionId));
-        const other = rows.filter(r => r.sessionId !== sessionId && !r.sourceTurnId?.startsWith(sessionId));
+        const sameSession = rows.filter(matchesSession);
+        const other = rows.filter(r => !matchesSession(r));
         rows = [...sameSession, ...other].slice(0, limit);
       }
 
       rows = rows.slice(0, limit);
 
+      const normalizeRowField = (field, value) => (field === "createdAt" && typeof value === "bigint" ? Number(value) : value);
       if (fields && Array.isArray(fields)) {
         return rows.map(r => {
           const obj = { id: r.id };
           for (const f of fields) {
-            obj[f] = r[f];
+            obj[f] = normalizeRowField(f, r[f]);
           }
           return obj;
         });
       }
-      return rows;
+      return rows.map(r => (typeof r.createdAt === "bigint" ? { ...r, createdAt: Number(r.createdAt) } : r));
     } catch (e) {
+      await waitForTimeoutSettlement(e);
       // Nicht stumm: ein leeres Ergebnis hier bedeutet, dass der Graph-Aufbau
       // keine Bestandserinnerungen sieht — das darf nicht unbemerkt bleiben.
-      this.logger?.warn?.(`memory-lancedb-namespaced: getRecentForGraph failed for ${this.dbPath}: ${String(e?.message || e)}`);
+      this.logger?.warn?.(`memory-lancedb-namespaced: getRecentForGraph failed for db=${shortHash(this.dbPath)}: ${describeError(e)}`);
       return [];
     }
   }
@@ -1291,29 +1295,43 @@ class MemoryDB {
   async _maybeReindex() {
     this._assertWritable("reindex");
     this._assertTrustedPath();
-    if (this._reindexing) return;
+    if (this._reindexing || this.isShuttingDown || this.isShutdown) return;
     // v6.2.1 — Zeitbasiertes Intervall enforce (P0-Fix)
     if (Date.now() - this._lastReindexAt < REINDEX_MIN_INTERVAL_MS) return;
     this._reindexing = true;
-    try {
-      const count = await this._read(this.table.countRows(), "MemoryDB.countRows");
-      if (count > 0) this._hasRowsKnownTrue = true;
-      await this.ensureScalarIndexes();
-      if (count < REINDEX_MIN_ROWS) return;
-      const lance = await getLanceDB();
-      await this._write(this.table.createIndex("vector", {
-        config: lance.Index.hnswPq({ m: 16, efConstruction: 100, numSubVectors: 96 }),
-        replace: true,
-      }), "MemoryDB.createIndex");
-      // v6.2.1 — Counter reset nach erfolgreichem Reindex (P0-Fix)
-      this._writeCounter = 0;
-      this._lastReindexAt = Date.now();
-    } catch (err) {
-      // Non-fatal: falls back to flat scan if reindex fails
-      this.logger?.warn?.(`memory-lancedb-namespaced: reindex failed; falling back to flat scan: ${describeError(err)}`);
-    } finally {
-      this._reindexing = false;
-    }
+    const run = (async () => {
+      try {
+        const count = await this._read(this.table.countRows(), "MemoryDB.countRows");
+        if (count > 0) this._hasRowsKnownTrue = true;
+        await this.ensureScalarIndexes();
+        if (count < REINDEX_MIN_ROWS || this.isShuttingDown || this.isShutdown) return;
+        const numSubVectors = subVectorCount(this.vectorDim);
+        if (!numSubVectors) return;
+        const lance = await getLanceDB();
+        this._assertWritable("createIndex");
+        try {
+          await this._write(this.table.createIndex("vector", {
+            config: lance.Index.hnswPq({ m: 16, efConstruction: 100, numSubVectors }),
+            replace: true,
+          }), "MemoryDB.createIndex");
+        } catch (err) {
+          // A large table takes longer than the write timeout. The build goes on, only its end counts.
+          if ((await waitForTimeoutSettlement(err)).status !== "fulfilled") throw err;
+        }
+        // v6.2.1 — Counter reset nach erfolgreichem Reindex (P0-Fix)
+        this._writeCounter = 0;
+        this._lastReindexAt = Date.now();
+      } catch (err) {
+        await waitForTimeoutSettlement(err);
+        // Non-fatal: falls back to flat scan if reindex fails
+        this.logger?.warn?.(`memory-lancedb-namespaced: reindex failed; falling back to flat scan: ${describeError(err)}`);
+      } finally {
+        this._reindexing = false;
+        if (this._reindexPromise === run) this._reindexPromise = null;
+      }
+    })();
+    this._reindexPromise = run;
+    return run;
   }
 
   async search(vector, limit = 5, minScore = 0.3) {
@@ -1397,16 +1415,88 @@ class MemoryDB {
     return mapped.filter((r) => r.score >= minScore);
   }
 
-  async findSimilar(vector, text, threshold = 0.95) {
+  // Grow only when a full page was rejected by the caller's ownership,
+  // provenance or lifecycle checks. An exact match does not depend on ANN.
+  async _storeCandidates(vector, accept, limit, threshold, page = {}) {
+    // One request can reuse the duplicate search for the lower merge threshold.
+    for (let size = page.size || 16; ; size *= 2) {
+      if (page.size !== size) {
+        page.rows = await this.vectorSearchActive(vector, size, page);
+        page.size = size;
+      }
+      const rows = page.rows;
+      const hits = rows.map(entry => ({ entry, score: distanceToScore(entry._distance) })).filter(accept);
+      const more = page.more ?? (rows.length === size);
+      const last = page.last ?? rows.at(-1);
+      if (hits.length >= limit || !more || (last && distanceToScore(last._distance) < threshold)) return hits.slice(0, limit);
+    }
+  }
+
+  /** Find duplicates, optionally filtering before the result limit. */
+  async findSimilar(vector, text, threshold = 0.95, eligible = null, page) {
     await this.init();
     if (!(await this._hasAnyRows("MemoryDB.findSimilar.countRows"))) return [];
-    const results = await this.vectorSearchActive(vector, 10);
-    return results
-      .filter((r) => {
-        const score = distanceToScore(r._distance);
-        return score >= threshold || r.text === text;
-      })
-      .map((r) => ({ entry: r, score: distanceToScore(r._distance) }));
+    if (eligible) {
+      const lines = withLineFeeds(text);
+      const column = lines.includes("\n") ? "replace(replace(text, '\r\n', '\n'), '\r', '\n')" : "text";
+      const query = this.table.query().where(column + " = " + sqlString(lines, { escapeBackslashes: false }));
+      if (this.schemaFieldNames?.size) query.select([...this.schemaFieldNames].filter(field => field !== "vector"));
+      const rows = await this._read(query.toArray(), "MemoryDB.exactText");
+      const exact = rows.map(entry => ({ entry, score: 1 })).filter(eligible);
+      if (exact.length) return exact;
+    }
+    const near = hit => hit.score >= threshold || hit.entry.text === text;
+    const unsafe = [];
+    const hits = await this._storeCandidates(vector, hit => {
+      if (!near(hit)) return false;
+      if (!eligible || eligible(hit)) return true;
+      if (unsafe.length < 10) unsafe.push(hit);
+      return false;
+    }, eligible ? 1 : 10, threshold, page);
+    return hits.length ? hits : unsafe;
+  }
+
+  /** Read replay candidates in bounded pages. Group headers can differ between turns. */
+  async findCaptureReplayRows(session, role, text, group, onPage) {
+    const bodies = Array.isArray(text) ? text : [text];
+    return this._captureReplayRows(session, role, bodies, body => group ? "ends_with(text, " + body + ")" : "text = " + body, onPage);
+  }
+
+  /**
+   * Read the rows of a message that is stored shortened, by the hash of its full text. The stored text
+   * can be a summary and differ from turn to turn. The hash is for this lookup only, never for output.
+   */
+  async findCaptureRowsBySourceText(session, role, hash) {
+    await this.init();
+    // A read-only table of an older release has no such column.
+    if (!this.schemaFieldNames?.has("sourceTextHash")) return [];
+    return this._captureReplayRows(session, role, [hash], value => "sourceTextHash = " + value);
+  }
+
+  /** `live` is false for a removed, replaced or withheld row: it still proves that its message was stored. */
+  async _captureReplayRows(session, role, values, condition, onPage) {
+    await this.init();
+    if (!values.length) return [];
+    // Lance treats backslashes literally in SQL strings.
+    const literal = value => sqlString(value, { escapeBackslashes: false });
+    const where = "sessionKey = " + literal(session) + " AND sourceMessageRole = " + literal(role)
+      + " AND (" + values.map(value => condition(literal(value))).join(" OR ") + ")";
+    const fields = [...this.schemaFieldNames].filter(field => field !== "vector");
+    const result = [];
+    const size = 256;
+    const nextPage = openRowPages(() => this.table.query().where(where).select(fields), { read: pending => this._read(pending, "MemoryDB.captureReplay") });
+    for (;;) {
+      const rows = await nextPage(size);
+      const found = rows.map(row => ({
+        ...row,
+        addressedToAgent: readAddressedToAgent(row.addressedToAgent),
+        live: (!row.status || row.status === "active") && !isWithheldFromRecall(row)
+          && row.epistemicStatus !== "invalidated" && !(Number(row.expiresAt) > 0 && Number(row.expiresAt) <= Date.now()),
+      }));
+      if (onPage) onPage(found);
+      else result.push(...found);
+      if (rows.length < size) return result;
+    }
   }
 
   async _ensureCaptureSourceIndex() {
@@ -1414,6 +1504,7 @@ class MemoryDB {
       .some(index => index.columns.length === 1 && index.columns[0] === "sourceMessageId" && index.indexType.toLowerCase() === "btree");
     if (await hasIndex()) return;
     const lance = this.lancedbProvider ? await this.lancedbProvider() : await getLanceDB();
+    this._assertWritable("createIndex");
     try {
       await this._write(this.table.createIndex("sourceMessageId", {
         config: lance.Index.btree(), replace: false,
@@ -1441,57 +1532,47 @@ class MemoryDB {
       try {
         await ready;
       } catch (error) {
-        if (this.captureSourceIndex === ready) this.captureSourceIndex = null;
+        if (this.captureSourceIndex === ready) {
+          if (error instanceof TimeoutError && error.settlement) {
+            const waiting = Promise.resolve(error.settlement).then(
+              () => { if (this.captureSourceIndex === waiting) this.captureSourceIndex = null; },
+              (settledErr) => {
+                if (this.captureSourceIndex === waiting) this.captureSourceIndex = null;
+                throw settledErr;
+              },
+            );
+            waiting.catch(() => {});
+            this.captureSourceIndex = waiting;
+          } else {
+            this.captureSourceIndex = null;
+          }
+        }
         throw error;
       }
     }
     this._assertTrustedPath();
     const fields = ["id", "text", "sourceMessageId", "sourceTurnId", "sourceMessageRole", "chunkGroupId",
-      "sessionKey", "status", "origin", "addressedToAgent", "embeddingTextMode", ...GROUP_SPEAKER_FIELDS];
+      "sessionKey", "status", "origin", "addressedToAgent", "embeddingTextMode", "evidenceQuote", ...GROUP_SPEAKER_FIELDS];
     const rows = await this._read(this.table.query().where(`sourceMessageId = ${sqlString(sourceMessageId)}`)
       .select(fields.filter(field => this.schemaFieldNames.has(field))).toArray(), "MemoryDB.captureSource.rows");
     return rows.map(row => ({ ...row, addressedToAgent: readAddressedToAgent(row.addressedToAgent) }));
   }
 
-  async findMergeCandidate(vector, mergeThreshold, duplicateThreshold) {
+  /** Return the best eligible manual source, including its raw ownership and retention fields. */
+  async findMergeCandidate(vector, mergeThreshold, duplicateThreshold, eligible = null, page) {
     await this.init();
     if (!(await this._hasAnyRows("MemoryDB.findMergeCandidate.countRows"))) return null;
-    const results = await this.vectorSearchActive(vector, 5);
-    // Manual stores have no message attribution to carry into a replacement.
-    const candidates = results.filter((r) => canUseForAutomation(r) && !hasMessageProvenance(r) && !groupSpeakerKey(r))
-      .map(r => ({
-        entry: {
-          id: r.id,
-          sessionKey: r.sessionKey || "",
-          sourceMessageId: r.sourceMessageId || "",
-          text: r.text,
-          importance: r.importance ?? 0.5,
-          agentId: r.agentId || "",
-          storedBy: r.storedBy || "",
-          workspaceId: r.workspaceId || "",
-          workspaceKey: r.workspaceKey || "",
-          scope: r.scope || "agent-private",
-          ownerUserId: r.ownerUserId || "",
-          epistemicStatus: r.epistemicStatus || "",
-          epistemicStatusActor: r.epistemicStatusActor || "",
-          epistemicStatusReason: r.epistemicStatusReason || "",
-          epistemicStatusUpdatedAt: r.epistemicStatusUpdatedAt ?? 0,
-          previousEpistemicStatus: r.previousEpistemicStatus || "",
-          validFrom: r.validFrom ?? 0,
-          validUntil: r.validUntil ?? 0,
-        },
-        score: distanceToScore(r._distance),
-      }))
-      .filter(r => r.score >= mergeThreshold && r.score < duplicateThreshold)
-      .sort((a, b) => b.score - a.score);
-    return candidates[0] || null;
+    const [best] = await this._storeCandidates(vector, hit => hit.score >= mergeThreshold && hit.score < duplicateThreshold
+      && canUseForAutomation(hit.entry) && !hasMessageProvenance(hit.entry) && !groupSpeakerKey(hit.entry)
+      && (!eligible || eligible(hit)), 1, mergeThreshold, page);
+    return best || null;
   }
 
-  async vectorSearchActive(vector, limit) {
+  async vectorSearchActive(vector, limit, page) {
     this._assertTrustedPath();
     const fetchLimit = Math.max(limit, Math.min(limit * 3, 100));
     try {
-      const builder = this.table.vectorSearch(vector);
+      const builder = withTrueDistances(this.table.vectorSearch(vector), limit);
       if (typeof builder.where === "function") {
         // (status = 'active' OR status IS NULL) parenthesized on its own —
         // AND binds tighter than OR in SQL, so appending the epistemicStatus
@@ -1500,15 +1581,20 @@ class MemoryDB {
         const review = criticalRecallClause(this.schemaFieldNames);
         const where = "(status = 'active' OR status = '' OR status IS NULL) AND (epistemicStatus IS NULL OR epistemicStatus != 'invalidated')";
         const rows = await this._read(builder.where(review ? `${where} AND ${review}` : where).limit(limit).toArray(), "MemoryDB.vectorSearchActive");
+        if (page) Object.assign(page, { more: rows.length === limit, last: rows.at(-1) });
         return rows.filter((row) => !isWithheldFromRecall(row));
       }
     } catch (err) {
       // Older LanceDB/query-builder surfaces and old schemas fall back here.
       // Timeouts must not be swallowed by the fallback path.
       if (err instanceof TimeoutError) throw err;
+      this.logger?.debug?.(`memory-lancedb-namespaced: filtered vector search failed; filtering after the read: ${describeError(err)}`);
     }
-    const rows = await this._read(this.table.vectorSearch(vector).limit(fetchLimit).toArray(), "MemoryDB.vectorSearchActive.fallback");
-    return rows.filter((row) => (!row.status || row.status === "active") && !isWithheldFromRecall(row)).slice(0, limit);
+    const rows = await this._read(withTrueDistances(this.table.vectorSearch(vector), fetchLimit).limit(fetchLimit).toArray(), "MemoryDB.vectorSearchActive.fallback");
+    const active = rows.filter(row => (!row.status || row.status === "active") && !isWithheldFromRecall(row)
+      && row.epistemicStatus !== "invalidated");
+    if (page) Object.assign(page, { more: active.length > limit || rows.length === fetchLimit, last: active[limit - 1] ?? rows.at(-1) });
+    return active.slice(0, limit);
   }
 
   /**
@@ -1525,15 +1611,16 @@ class MemoryDB {
     const fetchLimit = Math.max(limit, Math.min(limit * 3, 100));
     let rows = null;
     try {
-      const builder = this.table.vectorSearch(vector);
+      const builder = withTrueDistances(this.table.vectorSearch(vector), limit);
       if (typeof builder.where === "function") {
         rows = await this._read(builder.where("status = 'deleted'").limit(limit).toArray(), "MemoryDB.searchDeleted");
       }
     } catch (err) {
       if (err instanceof TimeoutError) throw err;
+      this.logger?.debug?.(`memory-lancedb-namespaced: filtered search of deleted rows failed; filtering after the read: ${describeError(err)}`);
     }
     if (rows === null) {
-      rows = await this._read(this.table.vectorSearch(vector).limit(fetchLimit).toArray(), "MemoryDB.searchDeleted.fallback");
+      rows = await this._read(withTrueDistances(this.table.vectorSearch(vector), fetchLimit).limit(fetchLimit).toArray(), "MemoryDB.searchDeleted.fallback");
     }
     return (rows || [])
       .filter((row) => row.status === "deleted")
@@ -1542,13 +1629,49 @@ class MemoryDB {
       .slice(0, limit);
   }
 
+  /** @param {string} id @returns {string} Mutation key shared with the command adapter. */
+  writeKey(id) {
+    return `${this.registryRoot || dirname(this.dbPath)}:${id}`;
+  }
+
+  _inventoryWrite(run, removedIds) {
+    const { agentId } = splitAgentDbPath(this.dbPath);
+    return withInventoryWrite(this.registryRoot || dirname(this.dbPath), agentId, () => {
+      // Scoped table batches use this lock directly, without _write.
+      const pending = run();
+      this.writeGate?.trackWrite?.(pending);
+      return pending;
+    }, removedIds);
+  }
+
   async delete(id) {
+    return withMemoryWriteLock([this.writeKey(id)], () => this._delete(id));
+  }
+
+  async _delete(id, expectedCount = 1) {
     this._assertWritable("delete");
     await this.init();
     // safeUuid wirft Error wenn id nicht exakt UUID-Format hat
     const safe = safeUuid(id);
-    await this._write(this.table.delete(`id = "${safe}"`), `MemoryDB.delete:${safe}`);
-    this._hasRowsKnownTrue = false;
+    const where = `id = "${safe}"`;
+    // A late preflight read alone must never count as a successful deletion.
+    // Keep the entire operation, including verification, in one settlement.
+    const deletion = async () => {
+      if (expectedCount < 1 || Number(await this.table.countRows(where)) !== expectedCount) throw new Error("Missing or ambiguous deletion target");
+      this._assertWritable("delete");
+      const result = await this.table.delete(where);
+      this._hasRowsKnownTrue = false;
+      const verified = result?.rowsDeleted != null
+        ? Number(result.rowsDeleted) === expectedCount : Number(await this.table.countRows(where)) === 0;
+      if (!verified) throw new Error("Unexpected memory deletion count");
+    };
+    await this._inventoryWrite(() => this._write(deletion(), `MemoryDB.delete:${safe}`), () => this._mirrorSources(where));
+  }
+
+  /** What the mirror notes of these rows were made from. Read before a deletion. */
+  _mirrorSources(where) {
+    const fields = ["id", "text", ...MIRROR_SOURCE_FIELDS].filter((name) => this.schemaFieldNames?.has(name));
+    return this._read(this.table.query().where(where).select(fields).toArray(), "MemoryDB.mirrorSources");
   }
 
   /**
@@ -1561,32 +1684,61 @@ class MemoryDB {
    * @returns {Promise<{ok: boolean, id: string, alreadyTombstoned?: boolean, notFound?: boolean}>}
    */
   async tombstone(id, patch = {}) {
+    return withMemoryWriteLock([this.writeKey(id)], () => this._tombstone(id, patch));
+  }
+
+  async _tombstone(id, patch = {}) {
     this._assertWritable("tombstone");
     await this.init();
     const safe = safeUuid(id);
-    const rows = await this._read(this.table.query().where(`id = "${safe}"`).limit(1).toArray(), `MemoryDB.tombstone.query:${safe}`);
-    if (!rows || rows.length === 0) {
-      return { ok: false, notFound: true, id: safe };
-    }
-    if (String(rows[0].status || "") === "deleted") {
-      return { ok: true, alreadyTombstoned: true, id: safe };
-    }
-    const values = patchExistingRow(rows[0], patch);
-    values.status = safeStatus("deleted");
-    values.epistemicStatus = "invalidated";
-    await this._write(this.table.update({ where: `id = "${safe}"`, values }), `MemoryDB.tombstone:${safe}`);
-    return { ok: true, id: safe };
+    return this._inventoryWrite(() => this._write(tombstoneUniqueRow(this.table, safe, row => {
+      this._assertWritable("tombstone");
+      return patchExistingRow(row, patch);
+    }), "MemoryDB.tombstone:" + safe), [safe]);
   }
 
   async getById(id) {
     await this.init();
     const safe = safeUuid(id);
-    const rows = await this._read(this.table.query().where(`id = "${safe}"`).limit(1).toArray(), `MemoryDB.getById:${safe}`);
+    return this._uniqueRow(safe, "MemoryDB.getById:");
+  }
+
+  async _uniqueRow(safe, label) {
+    const rows = await this._read(this.table.query().where(`id = "${safe}"`).limit(2).toArray(), label + safe);
+    if (rows?.length > 1) throw Object.assign(new Error("Ambiguous memory ID"), { code: "PLUR1BUS_AMBIGUOUS_ID" });
     return rows && rows.length > 0 ? rows[0] : null;
+  }
+
+  /** Of these memories, those that are gone or no longer active, with the row that is left. */
+  async findRemoved(ids) {
+    const rows = await this._newestRows(ids, MIRROR_SOURCE_FIELDS);
+    return new Map(ids.filter((id) => !isCurrentMemoryRow(rows.get(id))).map((id) => [id, rows.get(id) ?? null]));
+  }
+
+  /** Of these memories, those that are active but that `mayMirror` keeps out of a vault. */
+  async findWithheld(ids, mayMirror) {
+    const rows = await this._newestRows(ids, MIRROR_ACCESS_FIELDS);
+    return new Map([...rows].filter(([, row]) => isCurrentMemoryRow(row) && !mayMirror(row)));
+  }
+
+  // Every block is a scan of the table, so it is large and leaves the vectors out.
+  async _newestRows(ids, extraFields) {
+    if (await this.init() === false || !this.table) throw new Error("Memory store unavailable");
+    const fields = [...new Set(["id", "status", "epistemicStatus", "expiresAt", ...extraFields, ...ROW_VERSION_FIELDS])]
+      .filter((name) => this.schemaFieldNames?.has(name));
+    const rows = new Map();
+    for (let i = 0; i < ids.length; i += 2_000) {
+      const inList = ids.slice(i, i + 2_000).map((id) => sqlString(safeUuid(id))).join(", ");
+      const found = await this._read(this.table.query().where(`id IN (${inList})`).select(fields).toArray(), "MemoryDB.newestRows");
+      for (const row of found) keepRowOfId(rows, row);
+    }
+    return rows;
   }
 
   /**
    * Batch lookup of memories by ID using chunked SQL `IN (...)` queries.
+   * For reading only: of several rows with one ID the newest current one is returned,
+   * while `getById` and every write refuse such an ID.
    * @param {string[]} ids
    * @returns {Promise<Map<string, object>>}
    */
@@ -1614,28 +1766,31 @@ class MemoryDB {
       const chunk = safeIds.slice(i, i + CHUNK_SIZE);
       const inList = chunk.map((id) => sqlString(id)).join(", ");
       const rows = await this._read(
-        this.table.query().where(`id IN (${inList})`).limit(chunk.length).toArray(),
+        readRowsOfIds(this.table, `id IN (${inList})`, chunk.length),
         `MemoryDB.getByIds:${chunk.length}`,
       );
       for (const row of rows || []) {
-        if (row?.id) result.set(row.id, row);
+        if (row?.id) keepRowOfId(result, row);
       }
     }
     return result;
   }
 
-  async update(id, patch) {
+  async update(id, patch, options) {
+    return withMemoryWriteLock([this.writeKey(id)], () => this._update(id, patch, options));
+  }
+
+  async _update(id, patch, { signal, beforeCommit } = {}) {
     this._assertWritable("update");
     await this.init();
     const safe = safeUuid(id);
-    const rows = await this._read(this.table.query().where(`id = "${safe}"`).limit(1).toArray(), `MemoryDB.update.query:${safe}`);
-    if (!rows || rows.length === 0) {
-      throw new Error(`Memory not found: ${id}`);
-    }
-    const existing = rows[0];
+    const existing = await this._uniqueRow(safe, "MemoryDB.update.query:");
+    if (!existing) throw new Error("Memory not found: " + id);
     const patchObject = patchExistingRow(existing, patch);
     if (isContentChangingUpdate(existing, patchObject)) {
-      const { baseDbPath, agentId } = splitAgentDbPath(this.dbPath);
+      const { baseDbPath: physicalRoot, agentId } = splitAgentDbPath(this.dbPath);
+      const baseDbPath = this.registryRoot || physicalRoot;
+      await this.recoverWrites?.(this, agentId);
       const nextText = Object.hasOwn(patchObject, "text") ? patchObject.text : existing.text;
       const guardContext = {
         baseDbPath,
@@ -1664,6 +1819,21 @@ class MemoryDB {
     if (Object.hasOwn(patchObject, "status") && patchObject.status !== "") {
       patchObject.status = safeStatus(patchObject.status);
     }
+    const commit = run => this._inventoryWrite(async () => {
+      signal?.throwIfAborted();
+      if (beforeCommit && !await beforeCommit(existing)) return false;
+      signal?.throwIfAborted();
+      this._assertWritable("update");
+      await run();
+    }, patchObject.status && patchObject.status !== "active" ? [safe] : undefined);
+    // An adapter may have added the nullable receipt since this handle opened.
+    // Never let schema filtering separate the counter from its receipt.
+    if ("retrievalOperationId" in patchObject) {
+      if (!this.schemaFieldNames?.has("retrievalOperationId")) await this.refreshSchemaFields();
+      if (!this.schemaFieldNames.has("retrievalOperationId") || !this.schemaFieldNames.has("retrievalCount")) {
+        throw new Error("Missing retrieval booking columns");
+      }
+    }
     const schemaFields = this.schemaFieldNames || new Set(Object.keys(existing));
     if (typeof this.table.update === "function") {
       const values = {};
@@ -1672,41 +1842,49 @@ class MemoryDB {
         if (key === "addressedToAgent") {
           const addressed = readAddressedToAgent(value);
           values[key] = addressed === null ? "" : String(addressed);
+        } else if (key === "confirmed") {
+          const confirmed = isConfirmedValue(value);
+          values[key] = this.confirmedIsNumeric ? (confirmed ? 1 : 0) : confirmed;
         } else {
           values[key] = key === "vector" ? normalizeVectorValue(value) : value;
         }
       }
       if (Object.keys(values).length > 0) {
-        await this._write(
-          this.table.update({ where: `id = "${safe}"`, values }),
+        return commit(() => this._write(
+          Promise.resolve(this.table.update({ where: `id = "${safe}"`, values })).then(result => {
+            if (result?.rowsUpdated !== undefined && Number(result.rowsUpdated) !== 1) throw new Error("Unexpected update count");
+            return result;
+          }),
           `MemoryDB.update.inPlace:${safe}`,
-        );
+        ));
       }
       return;
     }
 
     const updated = { ...existing, ...patchObject, id: existing.id };
     const normalizedUpdated = this.normalizeEntryForTable(updated);
-    await this._write(this.table.delete(`id = "${safe}"`), `MemoryDB.update.delete:${safe}`);
-    try {
-      await this._write(this.table.add([normalizedUpdated]), `MemoryDB.update.add:${safe}`);
-    } catch (addErr) {
-      // delete+add ist nicht atomar — wenn das add fehlschlägt, würde die Row
-      // verloren gehen. Best-effort: das Original wiederherstellen, dann den
-      // Fehler weiterreichen.
+    // Keep the lock through the entire native operation. A timeout is not
+    // evidence of insert failure and must never start a competing restore.
+    const replace = async () => {
+      signal?.throwIfAborted();
+      const removed = await this.table.delete(`id = "${safe}"`);
+      if (removed?.rowsDeleted !== undefined && Number(removed.rowsDeleted) !== 1) throw new Error("Unexpected replacement count");
       try {
-        await this._write(this.table.add([this.normalizeEntryForTable(existing)]), `MemoryDB.update.restore:${safe}`);
-      } catch (restoreErr) {
-        this.logger?.warn?.(
-          `memory-lancedb-namespaced: MemoryDB.update restore failed dbPath=${this.dbPath} id=${safe}: ${String(restoreErr)}`,
-        );
-        throw new AggregateError(
-          [addErr, restoreErr],
-          `MemoryDB.update replacement and restore failed for ${safe} at ${this.dbPath}`,
-        );
+        await this.table.add([normalizedUpdated]);
+      } catch (addErr) {
+        try {
+          await this.table.add([this.normalizeEntryForTable(existing)]);
+        } catch (restoreErr) {
+          this.logger?.warn?.(`memory-lancedb-namespaced: MemoryDB.update restore failed id=${safe}`);
+          throw new AggregateError(
+            [addErr, restoreErr],
+            `MemoryDB.update replacement and restore failed for ${safe}`,
+          );
+        }
+        throw addErr;
       }
-      throw addErr;
-    }
+    };
+    return commit(() => this._write(replace(), `MemoryDB.update.replace:${safe}`));
   }
 
   normalizeActiveScanRow(r, { withVectors = false } = {}) {
@@ -1736,22 +1914,25 @@ class MemoryDB {
       updatedAt: r.updatedAt ?? 0,
       versionCreatedAt: r.versionCreatedAt ?? 0,
       sourceTimestamp: r.sourceTimestamp ?? 0,
-      // Carry protection flags so GC can honor the neverForget/core contract.
+      // Carry protection flags and strength so GC honors neverForget/core/minMemoryStrength.
       neverForget: r.neverForget,
       memoryClass: r.memoryClass,
+      ...(r.memoryStrength !== undefined && r.memoryStrength !== null && Number.isFinite(Number(r.memoryStrength))
+        ? { memoryStrength: Number(r.memoryStrength) }
+        : {}),
     };
   }
 
   // Scan-Spalten sind für Active- und Collectable-Scan identisch.
-  _buildScanQuery(statusWhere, { withVectors = false } = {}) {
+  _buildScanQuery(statusWhere, { withVectors = false, fields = null } = {}) {
     this._assertTrustedPath();
     let query = this.table.query().where(statusWhere);
     if (typeof query.select === "function") {
       // Vektoren nur auf Anforderung: der GC scannt bis zu 150 000 Zeilen und
       // braucht sie nicht, die Link-Erkennung schon.
-      query = query.select([
+      query = query.select(fields ? fields.filter((name) => this.schemaFieldNames?.has(name)) : [
         "id", "type", ...(withVectors ? ["vector"] : []), "text", "summary", "category", "importance", "createdAt",
-        ...["confirmed", "epistemicStatus", "expiresAt"].filter((name) => this.schemaFieldNames?.has(name)),
+        ...["confirmed", "epistemicStatus", "expiresAt", "memoryStrength"].filter((name) => this.schemaFieldNames?.has(name)),
         "scope", "agentId", "storedBy", "workspaceId", "workspaceKey", "memoryKind", "ownerUserId", "status",
         "updatedAt", "versionCreatedAt", "sourceTimestamp", "neverForget", "memoryClass",
       ]);
@@ -1779,25 +1960,20 @@ class MemoryDB {
    * (alles außer "archived"/"deleted") übereinstimmen. Seit Forget nur noch
    * soft-deleted, ist dies der einzige Pfad, über den überholte Fassungen
    * überhaupt noch Archivkandidaten werden können.
+   *
+   * `fields` beschränkt den Scan auf diese Spalten (soweit vorhanden).
    */
-  buildCollectableScanQuery() {
-    return this._buildScanQuery("status IS NULL OR status = 'active' OR status = '' OR status = 'superseded'");
+  buildCollectableScanQuery({ fields = null } = {}) {
+    return this._buildScanQuery("status IS NULL OR status = 'active' OR status = '' OR status = 'superseded'", { fields });
   }
 
   async *_scanBatches(buildQuery, label, options = {}) {
     await this.init();
     const batchSize = Math.max(1, Math.min(Number(options.batchSize || 500), 5000));
     let offset = 0;
+    const nextPage = openRowPages(buildQuery, { read: pending => this._read(pending, `${label}:${offset}`) });
     while (true) {
-      let query = buildQuery().limit(batchSize);
-      if (offset > 0) {
-        if (typeof query.offset !== "function") break;
-        query = query.offset(offset);
-      }
-      const rows = await this._read(
-        query.toArray({ maxBatchLength: batchSize }),
-        `${label}:${offset}`,
-      );
+      const rows = await nextPage(batchSize);
       if (!rows || rows.length === 0) break;
       yield rows.map((r) => this.normalizeActiveScanRow(r, { withVectors: options.withVectors === true }));
       if (rows.length < batchSize) break;
@@ -1810,7 +1986,7 @@ class MemoryDB {
   }
 
   async *scanCollectableBatches(options = {}) {
-    yield* this._scanBatches(() => this.buildCollectableScanQuery(), "MemoryDB.scanCollectableBatches", options);
+    yield* this._scanBatches(() => this.buildCollectableScanQuery({ fields: options.fields }), "MemoryDB.scanCollectableBatches", options);
   }
 
   async scanActive(options = {}) {
@@ -1834,7 +2010,11 @@ class MemoryDB {
     await this.init();
     const now = safeTimestamp(Date.now());
     const protectedWhere = "(neverForget IS NULL OR neverForget = 0) AND (memoryClass IS NULL OR memoryClass != 'core')";
-    await this._write(this.table.delete(`expiresAt > 0 AND expiresAt < ${now} AND ${protectedWhere}`), "MemoryDB.purgeExpired");
+    const expired = `expiresAt > 0 AND expiresAt < ${now} AND ${protectedWhere}`;
+    await this._inventoryWrite(() => {
+      this._assertWritable("purgeExpired");
+      return this._write(this.table.delete(expired), "MemoryDB.purgeExpired");
+    }, () => this._mirrorSources(expired));
   }
 
   /**
@@ -1854,7 +2034,8 @@ class MemoryDB {
       return Promise.resolve();
     }
     purgeThrottleMap.set(this.dbPath, Date.now());
-    return this.purgeExpired().catch((e) => {
+    return this.purgeExpired().catch(async (e) => {
+      await waitForTimeoutSettlement(e);
       logger?.warn?.(`memory-lancedb-namespaced: purgeExpired failed: ${describeError(e)}`);
     });
   }
@@ -1889,6 +2070,28 @@ function deriveExpectedCanonicalTarget(path) {
   };
 }
 
+// Keep the checked row and the audited prior state current until update
+// completes. MemoryDB.update re-enters this same per-card lock.
+function applyAuditedRowPatch(db, id, opts, build) {
+  return withMemoryWriteLock([db.writeKey?.(id) || id], async () => {
+    const record = await db.getById(id);
+    if (!record) return { ok: false, reason: "not_found" };
+    const acl = checkAccess(opts.ctx, record);
+    if (!acl.allowed) return { ok: false, reason: acl.reason };
+    const { patch, audit, reason } = build(record);
+    if (!patch) return { ok: false, reason };
+    if (!appendDestructiveOpLog(opts.workspaceDir, {
+      ...audit,
+      memoryId: id,
+      agentId: opts.ctx?.agentId || null,
+      userPrincipal: opts.ctx?.userPrincipal || null,
+      timestamp: new Date().toISOString(),
+    })) return { ok: false, reason: "audit_unavailable" };
+    await db.update(id, patch);
+    return { ok: true, patch };
+  });
+}
+
 /**
  * Applies an epistemic-status transition to a LanceDB memory row.
  *
@@ -1902,39 +2105,24 @@ function deriveExpectedCanonicalTarget(path) {
  * @param {object} db MemoryDB instance (getById()/update()).
  * @param {string} id memory id
  * @param {string} nextStatus target epistemicStatus
- * @param {{ctx: object, actor: string, actorTier?: string, reason?: string, evidence?: string, authorized?: boolean, workspaceDir?: string, now?: number}} opts
+ * @param {{ctx: object, actor: string, actorTier?: string, reason?: string, evidence?: string, authorized?: boolean, expectedStatus?: string, workspaceDir: string, now?: number}} opts
  * @returns {Promise<{ok: boolean, patch?: object, reason?: string}>}
  */
 export async function applyEpistemicStatusToLanceDb(db, id, nextStatus, opts = {}) {
-  const record = await db.getById(id);
-  if (!record) return { ok: false, reason: "not_found" };
-  const acl = checkAccess(opts.ctx, record);
-  if (!acl.allowed) return { ok: false, reason: acl.reason };
-  const patch = transitionEpistemicStatus(record, nextStatus, opts);
-  // Log before mutating, not after. appendDestructiveOpLog is synchronous
-  // and swallows its own errors (lib/sql-safety.js), so this ordering costs
-  // nothing on the happy path. It matters on the unhappy path: if the
-  // process dies between the two calls, "log written, mutation never
-  // happened" is audit noise (a stray line describing an attempt), while
-  // "mutation happened, log never written" is a silent, unaudited trust
-  // change — worse for a feature whose purpose is to make trust changes
-  // legible. This is a narrower, simpler ordering choice than
-  // deleteWithAuditContinuation's late-settlement machinery, which is not
-  // replicated here (out of scope, see plan §9).
-  appendDestructiveOpLog(opts.workspaceDir, {
-    operation: "trust_transition",
-    memoryId: id,
-    previousEpistemicStatus: patch.previousEpistemicStatus,
-    newEpistemicStatus: patch.epistemicStatus,
-    actor: patch.epistemicStatusActor,
-    reason: patch.epistemicStatusReason,
-    evidence: opts.evidence || "",
-    agentId: opts.ctx?.agentId || null,
-    userPrincipal: opts.ctx?.userPrincipal || null,
-    timestamp: new Date().toISOString(),
+  return applyAuditedRowPatch(db, id, opts, (record) => {
+    if (opts.expectedStatus !== undefined && normalizeEpistemicStatus(record.epistemicStatus) !== normalizeEpistemicStatus(opts.expectedStatus)) {
+      return { reason: "stale" };
+    }
+    const patch = transitionEpistemicStatus(record, nextStatus, opts);
+    return { patch, audit: {
+      operation: "trust_transition",
+      previousEpistemicStatus: patch.previousEpistemicStatus,
+      newEpistemicStatus: patch.epistemicStatus,
+      actor: patch.epistemicStatusActor,
+      reason: patch.epistemicStatusReason,
+      evidence: opts.evidence || "",
+    } };
   });
-  await db.update(id, patch);
-  return { ok: true, patch };
 }
 
 /**
@@ -1948,34 +2136,25 @@ export async function applyEpistemicStatusToLanceDb(db, id, nextStatus, opts = {
  * @param {object} db MemoryDB instance (getById()/update()).
  * @param {string} id memory id
  * @param {*} validUntil caller-asserted end-of-validity boundary (ISO date/ms/etc.)
- * @param {{ctx: object, actor: string, reason?: string, workspaceDir?: string, now?: number}} opts
+ * @param {{ctx: object, actor: string, reason?: string, workspaceDir: string, now?: number}} opts
  * @returns {Promise<{ok: boolean, patch?: object, reason?: string}>}
  */
 export async function applyValidTimeCloseToLanceDb(db, id, validUntil, opts = {}) {
-  const safeId = safeUuid(id);
-  const record = await db.getById(safeId);
-  if (!record) return { ok: false, reason: "not_found" };
-  const acl = checkAccess(opts.ctx, record);
-  if (!acl.allowed) return { ok: false, reason: acl.reason };
-  const patch = buildValidTimeClosePatch(record, {
-    validUntil,
-    actor: opts.actor,
-    reason: opts.reason,
-    now: opts.now,
+  return applyAuditedRowPatch(db, safeUuid(id), opts, (record) => {
+    const patch = buildValidTimeClosePatch(record, {
+      validUntil,
+      actor: opts.actor,
+      reason: opts.reason,
+      now: opts.now,
+    });
+    return { patch, audit: {
+      operation: "validity_close",
+      previousValidUntil: Number(record.validUntil || 0),
+      newValidUntil: patch.validUntil,
+      actor: opts.actor,
+      reason: opts.reason || "",
+    } };
   });
-  appendDestructiveOpLog(opts.workspaceDir, {
-    operation: "validity_close",
-    memoryId: safeId,
-    previousValidUntil: Number(record.validUntil || 0),
-    newValidUntil: patch.validUntil,
-    actor: opts.actor,
-    reason: opts.reason || "",
-    agentId: opts.ctx?.agentId || null,
-    userPrincipal: opts.ctx?.userPrincipal || null,
-    timestamp: new Date().toISOString(),
-  });
-  await db.update(safeId, patch);
-  return { ok: true, patch };
 }
 
 /**
@@ -2016,7 +2195,7 @@ function deriveNeoRequesterFromCtx(ctx = {}) {
  * mutation API, wired or not" principle as every other mutation path in
  * this file.
  *
- * @param {object} store NEO store (appendCandidates()/appendBehaviorCards()/appendEmbeddingQueue()).
+ * @param {object} store NEO store (appendCandidateRevisions()/appendBehaviorCards()/appendEmbeddingQueue()).
  * @param {object} item current NEO record.
  * @param {string} nextStatus target epistemicStatus.
  * @param {{ctx?: object, actor: string, actorTier?: string, reason?: string, evidence?: string, authorized?: boolean, now?: number, isBehaviorCard?: boolean}} opts
@@ -2028,11 +2207,17 @@ export function applyEpistemicStatusToNeo(store, item, nextStatus, opts = {}) {
     return { ok: false, reason: "acl.denied" };
   }
   const patch = transitionEpistemicStatus(item, nextStatus, opts);
-  const updated = { ...item, ...patch };
-  if (opts.isBehaviorCard) {
-    store.appendBehaviorCards([updated]);
-  } else {
-    store.appendCandidates([updated]);
+  // A metadata-only change needs a revision even with identical content.
+  // Behavior cards use updatedAt to distinguish a revision from a duplicate.
+  const updatedAt = new Date(Math.max(neoRevisionTimeMs(item), patch.epistemicStatusUpdatedAt)).toISOString();
+  const updated = { ...item, ...patch, updatedAt };
+  delete updated.embedding; // Hydrated sidecar vectors stay outside the journal.
+  let appended;
+  if (opts.isBehaviorCard) appended = store.appendBehaviorCards([updated]);
+  else if (store.appendCandidateRevisions) appended = store.appendCandidateRevisions([updated])?.appended;
+  else appended = store.appendCandidates([updated]);
+  if (!Array.isArray(appended) || !appended.some(row => row.id === item.id && row.epistemicStatus === patch.epistemicStatus)) {
+    return { ok: false, reason: "revision_not_written" };
   }
   store.appendEmbeddingQueue?.([updated]);
   return { ok: true, updated };

@@ -7,7 +7,10 @@
 
 import { lstatSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
+import { GC_CAP_FIELDS, countsTowardGcCap } from "../../lib/garbage-collector.js";
+import { describeError } from "../../lib/log-redact.js";
 import { resolveInside, safeAgentId } from "../../lib/sql-safety.js";
+import { waitForTimeoutSettlement } from "../../lib/with-timeout.js";
 import { AgentDbPool } from "./agent-db-pool.js";
 
 const CONTROL_HEALTH_MAX_PARTITIONS = 128;
@@ -69,21 +72,43 @@ function listControlHealthPartitions(basePath) {
 }
 
 
-/** Create an isolated non-mutating LanceDB row-counter for control-plane health. */
+// The cap rule has JavaScript normalizers, so it cannot be a countRows filter
+// without a second copy of it. Read only its few small columns instead.
+async function countGcRows(db) {
+  const now = Date.now();
+  let count = 0;
+  for await (const batch of db.scanCollectableBatches({ batchSize: 5000, fields: GC_CAP_FIELDS })) {
+    for (const row of batch) if (countsTowardGcCap(row, now)) count += 1;
+  }
+  return count;
+}
+
+/**
+ * Create an isolated non-mutating LanceDB row-counter for control-plane health.
+ * `rows` is every row of the table. `gcRows` (agent stores only) is what the gc
+ * job holds against its cap, null when that could not be counted.
+ */
 function createControlHealthRowInspector(vectorDim, logger) {
-  return async ({ basePath, partitionId }) => {
+  return async ({ kind, basePath, partitionId }) => {
     const readPool = new AgentDbPool(basePath, vectorDim, logger, { readOnly: true });
     let result;
     let operationError = null;
     try {
       result = await readPool.withDb(partitionId, async (db) => {
         const initialized = await db.init();
-        if (!initialized || !db.table) return 0;
+        if (!initialized || !db.table) return { rows: 0, gcRows: 0 };
         const count = await db.table.countRows();
         if (!Number.isSafeInteger(count) || count < 0) {
           throw new Error("invalid read-only PLUR1BUS health row count");
         }
-        return count;
+        if (kind !== "agent" || count === 0) return { rows: count, gcRows: kind === "agent" ? 0 : null };
+        try {
+          return { rows: count, gcRows: await countGcRows(db) };
+        } catch (error) {
+          await waitForTimeoutSettlement(error);
+          logger?.warn?.(`plur1bus health: gc row count failed for ${partitionId}: ${describeError(error)}`);
+          return { rows: count, gcRows: null };
+        }
       });
     } catch (error) {
       operationError = error;

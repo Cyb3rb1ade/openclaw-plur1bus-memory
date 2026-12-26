@@ -27,6 +27,7 @@
 
 import { findMemoryAcrossAccessPools } from "../../lib/telegram-commands/memory-query.js";
 import { appendDestructiveOpLog, safeUuid } from "../../lib/sql-safety.js";
+import { waitForTimeoutSettlement } from "../../lib/with-timeout.js";
 import { memoryOpError } from "./errors.js";
 import { IMPORT_IDEMPOTENCY_KEY_MAX, IMPORT_RUN_ID_RE, IMPORT_SOURCE_REF_MAX, sourceRefRunId } from "./import.js";
 import { withImportLock } from "./import-lock.js";
@@ -107,8 +108,10 @@ export function createMemoryLink({
         id: cardId,
         ctx: memoryCtx,
         now: Date.now(),
+        strict: true,
       });
     } catch (err) {
+      await waitForTimeoutSettlement(err);
       logger?.warn?.(`memory-ops.link: lookup failed for agent '${agentId}' id='${cardId}': ${err?.code || "error"}`);
       throw memoryOpError("storage", "memory read failed");
     }

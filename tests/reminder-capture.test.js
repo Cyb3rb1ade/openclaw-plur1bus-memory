@@ -306,3 +306,23 @@ test("capture mutes only own plans for the owner and can suppress examples witho
   await runCase({ learn: { examples: 0 }, expected: ["request"], personalized: false });
   await runCase({ learn: { enabled: false }, expected: ["plan", "request"], personalized: false });
 });
+
+for (const reverse of [false, true]) test("N49-2-4 decide each message independently, reversed=" + reverse, async () => {
+  const messages = [user("Please remind me to switch the lamp off."), user("No plan here.")];
+  if (reverse) messages.reverse();
+  const { run, saved } = fixture(messages, { fetchImpl(state, questions) {
+    if (state.user_message.includes("No plan")) throw new Error("offline");
+    return questions.asks ? screen(0.9) : timing(questions);
+  } });
+  await run();
+  await run();
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].remindAt, Date.parse("2026-03-29T12:00:00Z"));
+});
+
+test("N55-E-1 a model verdict stores the sentence, not the rewritten time phrase", async () => {
+  const text = "Erinnere mich in einer Stunde an den Kuchen";
+  const { run, saved } = fixture([user(text)]);
+  await run();
+  assert.deepEqual(saved.map(({ text: stored, remindAt }) => [stored, remindAt]), [[text, now + 3_600_000]]);
+});

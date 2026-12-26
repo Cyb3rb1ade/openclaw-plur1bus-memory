@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { describeError } from "../../lib/log-redact.js";
 import { chatModels, embeddingCatalogBySha, litertCatalogModel, visionCatalogModel } from "../../lib/local-inference/artifacts.js";
 import { anyUseActive, DEFAULT_CHAT_MODEL, normalizeLocalInferenceConfig, USE_MODES, USES } from "../../lib/local-inference/config.js";
 import { checkEndpointAtAdd } from "../../lib/local-inference/endpoint-policy.js";
@@ -8,7 +9,7 @@ import { clear as clearRegistry, setCurrent as setRegistry } from "../../lib/loc
 import { createInstanceRuntime } from "../../lib/local-inference/runtime.js";
 import { createDecisionHandle } from "../../lib/local-inference/decision-handle.js";
 import {
-  updateEndpoint, withEndpoint, withEndpointEgress, withEndpointMedia, withEndpointMediaEgress, withLitert, withLocal, withoutEndpoint,
+  localMediaProfile, updateEndpoint, withEndpoint, withEndpointEgress, withEndpointMedia, withEndpointMediaEgress, withLitert, withLocal, withoutEndpoint,
   withoutProfile, withProfile, withProfileMediaCanary, withSlot, withUse,
 } from "../../lib/local-inference/settings.js";
 import { runtimeArtifact } from "../../lib/local-decision/artifacts.js";
@@ -138,6 +139,7 @@ export function createInstanceController({
 } = {}) {
   let block = cfg.localInference;
   let embeddingConfig = cfg.embedding;
+  let descriptionEnabled = cfg.mediaSpace?.describe?.enabled === true;
   let live = runtime;
   let notify = notifySlots ?? (() => {});
   let normalizedCache = null;
@@ -158,7 +160,7 @@ export function createInstanceController({
       value = normalizeLocalInferenceConfig(block, { embeddingProvider: embeddingProvider() });
       invalidWarned = false;
     } catch (error) {
-      if (!invalidWarned) logger?.warn?.(`plur1bus local inference: config_invalid ${error?.message ?? ""}`.trim());
+      if (!invalidWarned) logger?.warn?.(`plur1bus local inference: config_invalid ${describeError(error)}`.trim());
       invalidWarned = true;
     }
     normalizedCache = { block, provider: embeddingProvider(), value };
@@ -234,12 +236,12 @@ export function createInstanceController({
       // media and vision only run with an explicitly set thread count (there is no default for them); never started by a turn or a probe.
       const explicit = Number.isInteger(config.local.threads);
       const media = mediaRef(config);
-      if (media && config.local.slots.media.run && explicit) {
+      if (media && litertCatalogModel(media.model)?.purpose === "embedding" && config.local.slots.media.run && explicit) {
         if (!litert) loadLitertThenReconcile();
         else if (filesOf(media).state === "ready") wanted.media = media;
       }
       const vision = visionRef(config);
-      if (vision && config.local.slots.vision.run && explicit && filesOf(vision).state === "ready") wanted.vision = vision;
+      if (vision && descriptionEnabled && config.local.slots.vision.run && explicit && filesOf(vision).state === "ready") wanted.vision = vision;
     }
     const threads = instanceThreads({ threads: config?.local.threads, slots: Object.keys(wanted), cores });
     const selectedSlots = supervisor.list?.() ?? [];
@@ -257,7 +259,7 @@ export function createInstanceController({
       } else if (slot === "media") {
         const model = litertCatalogModel(ref.model);
         // The media identity only counts for a profile with a media block whose file hash is this model's.
-        const profile = config.embeddingProfiles.find(entry => entry.media && entry.artifactSha256 === model.sha256) ?? null;
+        const profile = localMediaProfile(config);
         supervisor.select(slot, { key: `media:${ref.model}:${model.sha256}:${profile?.id ?? ""}:${threads.media}:${config.local.litert?.cpuList ?? ""}`,
           backend: "litert-lm", model: model.requestModel, profileId: profile?.id ?? null, artifactSha256: model.sha256, threads: threads.media,
           cpuList: config.local.litert?.cpuList ?? null, prepare: signal => litert.prepare(ref.model, signal) });
@@ -279,7 +281,7 @@ export function createInstanceController({
     try {
       live.replaceConfig(block, { embeddingProvider: embeddingProvider() });
     } catch (error) {
-      logger?.warn?.(`plur1bus local inference: runtime_config_refused ${error?.message ?? ""}`.trim());
+      logger?.warn?.(`plur1bus local inference: runtime_config_refused ${describeError(error)}`.trim());
     }
   }
 
@@ -347,8 +349,13 @@ export function createInstanceController({
       }
       case "remove": {
         await writeBlock(writer, config => withoutEndpoint(config, request.id));
-        preparation.audit({ event: "inference.endpoint_removed", id: request.id, timestamp: new Date().toISOString() });
-        return { ok: true, code: "removed", id: request.id };
+        let audited = false;
+        try {
+          audited = await preparation.audit({ event: "inference.endpoint_removed", id: request.id, timestamp: new Date().toISOString() });
+        } catch {
+          logger?.warn?.("plur1bus local inference: audit_log_unavailable");
+        }
+        return { ok: true, code: audited ? "removed" : "removed_audit_failed", id: request.id };
       }
       case "update": {
         const { operation: _operation, id, ...patch } = request;
@@ -400,7 +407,7 @@ export function createInstanceController({
         }
         if (request.slot === "media") {
           const model = request.model ?? config.local.slots.media?.model ?? "embeddinggemma2-litertlm";
-          if (!litertCatalogModel(model)) throw decisionError("invalid_model");
+          if (litertCatalogModel(model)?.purpose !== "embedding") throw decisionError("invalid_model");
           const installer = await loadLitert();
           if (!installer) throw decisionError("runtime_unavailable");
           // The wheel download is its own confirmed action: without allowWheelDownload nothing is fetched from the package hosts.
@@ -436,21 +443,25 @@ export function createInstanceController({
         const ref = slotRef(config, request.slot);
         if (!ref) throw decisionError("not_ready");
         suspended = true;
+        let audited;
         try {
           if (config.local.slots[request.slot]?.run) await writeBlock(writer, edit => withSlot(edit, request.slot, { run: false }, ctx));
           await supervisor.stopSlot(request.slot);
-          if (ref.slot === "media") await (await loadLitert())?.remove(ref.model);
-          else await preparation.remove(ref);
+          audited = ref.slot === "media" ? await (await loadLitert())?.remove(ref.model) : await preparation.remove(ref);
         } finally {
           suspended = false;
           reconcile();
         }
-        return { ok: true, code: "uninstalled", slot: request.slot };
+        return { ok: true, code: audited === false ? "uninstalled_audit_failed" : "uninstalled", slot: request.slot };
       }
       case "start": {
         const config = current();
         const ref = slotRef(config, request.slot);
-        if (ref?.slot === "media") await loadLitert();
+        if (request.slot === "vision" && !descriptionEnabled) throw decisionError("not_ready");
+        if (ref?.slot === "media") {
+          if (litertCatalogModel(ref.model)?.purpose !== "embedding") throw decisionError("invalid_model");
+          await loadLitert();
+        }
         if (!ref || filesOf(ref).state !== "ready") throw decisionError("not_ready");
         // media and vision have no default thread count: an administrator sets it (set-local) before they can start.
         if ((request.slot === "media" || request.slot === "vision") && !Number.isInteger(config.local.threads)) throw decisionError("threads_required");
@@ -465,6 +476,7 @@ export function createInstanceController({
         return { ok: true, code: "stopped", slot: request.slot };
       }
       case "restart":
+        if (request.slot === "vision" && !descriptionEnabled) throw decisionError("not_ready");
         return { ok: true, code: supervisor.restart(request.slot) ? "restart_started" : "restart_unchanged", slot: request.slot };
       case "acknowledge-media-egress": case "revoke-media-egress": {
         const on = request.operation === "acknowledge-media-egress";
@@ -542,6 +554,7 @@ export function createInstanceController({
     replaceConfig(next) {
       block = next.localInference;
       embeddingConfig = next.embedding;
+      descriptionEnabled = next.mediaSpace?.describe?.enabled === true;
       syncRuntime();
       if (awake()) bringUp();
       reconcile();
@@ -687,7 +700,7 @@ export function registerLocalInference({
     instanceRuntime = createInstanceRuntime({ config: cfg.localInference, embeddingProvider: cfg.embedding?.provider, env, logger, slots, decisionHandleFactory: createDecisionHandle, ...runtimeOptions });
   } catch (error) {
     // An invalid block must not stop the gateway: the instance stays inert and the reason is logged.
-    logger?.warn?.(`plur1bus local inference: config_invalid ${error?.message ?? ""}`.trim());
+    logger?.warn?.(`plur1bus local inference: config_invalid ${describeError(error)}`.trim());
     instanceRuntime = createInstanceRuntime({ config: undefined, embeddingProvider: undefined, env, logger, slots, decisionHandleFactory: createDecisionHandle, ...runtimeOptions });
   }
 

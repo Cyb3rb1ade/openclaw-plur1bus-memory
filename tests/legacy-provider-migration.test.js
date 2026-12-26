@@ -6,6 +6,7 @@ import { join } from "node:path";
 
 import {
   applyLegacyProviderDefaults,
+  rememberLocalDefaults,
   hasExistingLanceMemoryData,
   hasExistingLanceMemoryTables,
 } from "../lib/providers/legacy-provider-migration.js";
@@ -233,4 +234,32 @@ describe("legacy provider migration", () => {
     assert.equal(result.config.embedding.provider, "local-transformers");
     assert.equal(result.config.reranker.provider, "local-transformers");
   });
+});
+
+it("retains implicit fresh defaults after the first memory and honors a later explicit choice", () => {
+  const baseDbPath = makeTempDir("implicit-model-");
+  const opts = { baseDbPath };
+  // An earlier setup may already have selected only the local reranker.
+  rememberLocalDefaults(baseDbPath, applyLegacyProviderDefaults({ embedding: { provider: "openai" } }, opts));
+  const initial = applyLegacyProviderDefaults({}, opts);
+  rememberLocalDefaults(baseDbPath, initial);
+  const dir = join(baseDbPath, "main", "memories.lance", "data");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "part.lance"), "memory data");
+  assert.ok(hasExistingLanceMemoryData(baseDbPath));
+  assert.deepEqual(applyLegacyProviderDefaults({}, opts).config, initial.config);
+  const embedding = { provider: "openai", model: "text-embedding-3-small" };
+  assert.deepEqual(applyLegacyProviderDefaults({ embedding }, opts).config.embedding, embedding);
+});
+
+it("N54-D-6 an explicit choice before the first memory voids the recorded default", () => {
+  const baseDbPath = makeTempDir("implicit-void-");
+  const opts = { baseDbPath };
+  rememberLocalDefaults(baseDbPath, applyLegacyProviderDefaults({}, opts));
+  const embedding = { model: "text-embedding-3-small", apiKeyEnv: "OPENAI_API_KEY", dimensions: 1536 };
+  rememberLocalDefaults(baseDbPath, applyLegacyProviderDefaults({ embedding: { ...embedding, provider: "openai" } }, opts));
+  const dir = join(baseDbPath, "main", "memories.lance", "data");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "part.lance"), "memory data");
+  assert.deepEqual(applyLegacyProviderDefaults({ embedding }, opts).config.embedding, embedding);
 });

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import { readProposals, writeProposal } from "../lib/jobs/skill-miner/proposal-writer.js";
+import { patchProposal, readProposals, writeProposal } from "../lib/jobs/skill-miner/proposal-writer.js";
 import { retireActiveSkill } from "../lib/telegram-commands/skill-commands.js";
 import { createFakeWorkshopHost } from "./helpers/fake-workshop-host.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
@@ -96,6 +96,17 @@ describe("withdraw goes through skills.workshop.archive", () => {
     });
     assert.equal(result.ok, true);
     assert.equal(readProposals(b.ledger)[0].status, "rejected");
+  });
+
+  it("N56-F-4 a stored ledger path without a file is archived through the Workshop, not taken for an old skill", async () => {
+    const { ledger, host } = fixture();
+    const saved = join(ledger, "skills", "weekly-deploy", "SKILL.md");
+    patchProposal(ledger, ID, { activation: { skillPath: saved, evidence: {} } });
+    const refused = await retireActiveSkill(ledger, ID, { agentId: AGENT });
+    assert.deepEqual([refused.ok, refused.reason], [false, "workshop_unavailable"]);
+    const result = await retireActiveSkill(ledger, ID, { agentId: AGENT, skillWorkshop: host.client });
+    assert.deepEqual([result.ok, result.removed, result.via], [true, true, "workshop-archive"]);
+    assert.equal(host.live.has("weekly-deploy"), false);
   });
 
   it("T-K20 the legacy skills/ path keeps rmSync and is audited as fs", async () => {

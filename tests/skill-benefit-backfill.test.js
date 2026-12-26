@@ -97,7 +97,8 @@ describe("7.12.49: benefit backfill", () => {
     });
     assert.equal(result.filled, 0);
     assert.equal(result.failed, 2);
-    assert.deepEqual(result.items.map((item) => item.reason), ["empty_reply", "route down"]);
+    assert.deepEqual(result.items.map((item) => item.reason), ["empty_reply", "llm_failed"]);
+    assert.equal(JSON.stringify(result).includes("route down"), false);
     assert.ok(readProposals(dir).every((p) => p.benefit === undefined));
   });
 

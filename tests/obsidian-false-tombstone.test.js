@@ -14,6 +14,7 @@ import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { syncWorkspace, confirmVaultPath } from "../lib/obsidian-bridge.js";
+import { confirmedObsidianPolicy } from "./helpers/obsidian-mutation-policy.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
 describe("obsidian false-tombstone guard", () => {
@@ -43,6 +44,7 @@ describe("obsidian false-tombstone guard", () => {
       backupBeforeApply: false,
       auditLog: false,
       requireVaultPathConfirmation: false,
+      mutationPolicy: confirmedObsidianPolicy({ baseDbPath: dir, agentId: ws.agentId }),
     };
 
     // First sync persists state.files (writeBridgeState only runs when !dryRun).
@@ -50,6 +52,8 @@ describe("obsidian false-tombstone guard", () => {
     // Second sync: file is unchanged → fast-path skip → must NOT be tombstoned.
     const second = await syncWorkspace(ws, opts);
 
+    assert.equal(second.reason, undefined, "the sync must actually run");
+    assert.ok(second.scan.skippedPaths.includes(rel), "the unchanged file takes the fast path");
     const tombActions = second.actions.filter(
       (a) => a.path === rel && /tombstone/.test(a.action),
     );

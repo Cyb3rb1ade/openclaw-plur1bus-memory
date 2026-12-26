@@ -17,7 +17,8 @@ const source = readFileSync(new URL('../engine/recall/assemble-prompt-context.js
 const begin = source.indexOf('      const emoState = emotionalPool.get(agentId);');
 const end = source.indexOf('      // v5.4.0 — Graph-Edges', begin);
 assert.ok(begin >= 0 && end > begin);
-const legacy = compileFunction(`return (async () => { ${source.slice(begin, end)} })();`, ['emotionalPool', 'agentId', 'jevEmotionRuntime', 'hookCtx', 'event', 'voiceMessages', 'signal', 'inferEmotionalValenceAsync', 'throwIfAborted', 'dbg', 'writeFileSync', 'join', 'formatMoodFile', 'extractMessageText', 'resolveInside']);
+const legacyBlock = compileFunction(`return (async () => { ${source.slice(begin, end)} })();`, ['emotionalPool', 'agentId', 'jevEmotionRuntime', 'hookCtx', 'event', 'voiceMessages', 'signal', 'inferEmotionalValenceAsync', 'throwIfAborted', 'dbg', 'writeFileSync', 'join', 'formatMoodFile', 'extractMessageText', 'resolveInside', 'xp', 'timer']);
+const legacy = (...args) => legacyBlock(...args, (_feature, current) => current, { start() {} });
 const reaction = joy => ({ ok: true, reaction: { joy, sadness: 0, anger: 0, fear: 0, disgust: 0, surprise: 0, trust: 0, anticipation: 0 }, reactionDimensions: ['joy'], elapsedMs: 12, confidence: 1, sections: [] });
 function fixture(t, mode = 'shadow', options = {}) {
   const root = makeTempDir('jev-final-');

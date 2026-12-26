@@ -6,7 +6,8 @@
  * (`importRunId`), never from caller keys alone. A card is undone only while
  * it is unmodified since import; otherwise it is kept and reported with a
  * machine reason. Undo is archive-first plus the store's soft delete
- * (`status "deleted"`, as forget does) WITHOUT a registry tombstone, and an
+ * (`status "deleted"`, as forget does) WITHOUT a registry tombstone (only a
+ * removal note, which blocks nothing but holds after a store restore), and an
  * `unimported` ledger line frees the idempotency key, so a later import of
  * the same key creates the card again (owner ruling a). A card the user
  * forgot stays forgotten.
@@ -21,8 +22,10 @@
  */
 
 import { archiveCard } from "../../lib/telegram-commands/memory-edit.js";
-import { readTombstonesFromRegistry } from "../../lib/tombstone.js";
+import { readTombstonesFromRegistry, recordRemoval } from "../../lib/tombstone.js";
 import { appendDestructiveOpLog, safeAgentId, safeUuid } from "../../lib/sql-safety.js";
+import { TimeoutError, waitForTimeoutSettlement } from "../../lib/with-timeout.js";
+import { describeError } from "../../lib/log-redact.js";
 import { createJobLedger } from "../jobs/job-ledger.js";
 import { memoryOpError } from "./errors.js";
 import { importCardId } from "./import-id.js";
@@ -407,6 +410,7 @@ export function createMemoryUnimport({
           try {
             decision = await decide(card, await readRow(db, card.cardId), ctx, decideOpts);
           } catch (err) {
+            await waitForTimeoutSettlement(err);
             logger?.warn?.(`memory-ops.unimport: dry-run check failed for agent '${agentId}' id='${card.cardId}': ${err?.code || "error"}`);
             push(card, "failed", isAbortError(err, signal) ? "aborted" : "storage");
             continue;
@@ -424,6 +428,11 @@ export function createMemoryUnimport({
     // undid whose row is still soft-deleted (a crash between store write and
     // cleanup converges on the rerun).
     const cleanupIds = [];
+    const sourceSummaries = new Map();
+    const queueCleanup = (id, row) => {
+      cleanupIds.push(id);
+      if (row?.summary) sourceSummaries.set(id, row.summary);
+    };
     let entered = false;
     try {
       await withImportLock(baseDbPath, agentId, async ({ heartbeat, assertHeld }) => {
@@ -452,13 +461,18 @@ export function createMemoryUnimport({
               row = await readRow(db, card.cardId);
               decision = await decide(card, row, ctx, decideOpts);
             } catch (err) {
+              if (err instanceof TimeoutError && err.settlement && typeof err.settlement.then === "function") {
+                await err.settlement.catch((settleErr) => {
+                  logger?.debug?.(`memory-ops.unimport: read timeout settlement failed: ${describeError(settleErr)}`);
+                });
+              }
               if (isFatal(err)) throw err;
               logger?.warn?.(`memory-ops.unimport: check failed for agent '${agentId}' id='${card.cardId}': ${err?.code || "error"}`);
               push(card, "failed", isAbortError(err, signal) ? "aborted" : "storage");
               continue;
             }
             if (decision.kind !== "eligible" && decision.kind !== "finish") {
-              if (decision.kind === "done" && String(row?.status || "") === "deleted") cleanupIds.push(card.cardId);
+              if (decision.kind === "done" && String(row?.status || "") === "deleted") queueCleanup(card.cardId, row);
               recordDecision(card, decision, push);
               continue;
             }
@@ -484,7 +498,21 @@ export function createMemoryUnimport({
 
               try {
                 fence();
-                await db.tombstone(card.cardId);
+                try {
+                  await db.tombstone(card.cardId);
+                } catch (tombErr) {
+                  if (!(tombErr instanceof TimeoutError) || !tombErr.settlement || typeof tombErr.settlement.then !== "function") {
+                    throw tombErr;
+                  }
+                  if (tombErr.label === "MemoryDB.tombstone" || tombErr.label?.startsWith("MemoryDB.tombstone:")) {
+                    await tombErr.settlement;
+                  } else {
+                    await tombErr.settlement.catch((settleErr) => {
+                      logger?.debug?.(`memory-ops.unimport: pre-tombstone timeout settlement failed: ${describeError(settleErr)}`);
+                    });
+                    throw tombErr;
+                  }
+                }
               } catch (err) {
                 if (isFatal(err) || err?.name === "MemoryOpError") throw err;
                 logger?.warn?.(`memory-ops.unimport: soft delete failed for agent '${agentId}' id='${card.cardId}': ${err?.code || "error"}`);
@@ -508,6 +536,8 @@ export function createMemoryUnimport({
               }
             }
 
+            fence();
+            recordRemoval(baseDbPath, agentId, { memoryId: card.cardId, source: "memory_unimport" });
             // finish: free the key (unless an earlier crashed call already did), then mark done.
             const prior = ctx.index.unimportedByCardId.get(card.cardId);
             if (!(prior && prior.importRunId === importRunId)) {
@@ -530,7 +560,7 @@ export function createMemoryUnimport({
             sidecar.appendDone(agentId, importRunId, card, fence);
             logSafe(logger, `memory-ops.unimport: unimported agent='${agentId}' run='${importRunId}' id='${card.cardId}'${decision.forced ? ` forced=${decision.forced}` : ""}`);
             push(card, "unimported");
-            cleanupIds.push(card.cardId);
+            queueCleanup(card.cardId, row);
           }
         });
         // 1.16.0: unlink this run's links (re-read under the lock). The card
@@ -567,7 +597,7 @@ export function createMemoryUnimport({
           fence();
           let cleaned = null;
           try {
-            cleaned = await derivedCleanup({ agentId, memoryCtx: resolved.memoryCtx, workspaceDir, archiveDir, ids: [...cleanupIds] });
+            cleaned = await derivedCleanup({ agentId, memoryCtx: resolved.memoryCtx, workspaceDir, archiveDir, ids: [...cleanupIds], sourceSummaries });
           } catch (err) {
             logger?.warn?.(`memory-ops.unimport: derived cleanup failed for agent '${agentId}': ${err?.code || "error"}`);
             cleaned = { graphEdgesRemoved: 0, mirrorsArchived: 0, cleanupErrors: 1 };

@@ -7,6 +7,8 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { join, resolve } from "node:path";
 import { after, describe, it } from "node:test";
 
+import { connect } from "@lancedb/lancedb";
+
 import { MEDIA_VECTOR_DIM, mediaEmbeddingIdentity } from "../engine/store/media-db.js";
 import { createMediaSpace } from "../lib/media/space.js";
 import {
@@ -19,7 +21,7 @@ import { createCopyDriver } from "../lib/reembedding/copy-driver.js";
 import { normalizeEmbeddingFingerprint } from "../lib/reembedding/fingerprint.js";
 import { createLanceGenerationBackend, stableNonVectorRowHash } from "../lib/reembedding/lance-backend.js";
 import { createReembeddingPlan } from "../lib/reembedding/planner.js";
-import { createMigrationStateStore } from "../lib/reembedding/state-store.js";
+import { accessFailure, createMigrationStateStore } from "../lib/reembedding/state-store.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
 const AGENT = "bernd";
@@ -27,6 +29,8 @@ const sha = (n) => n.toString(16).padStart(64, "0");
 const JPEG = (n) => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from(`jpeg-${n}`)]);
 const WAV = Buffer.concat([Buffer.from("RIFF"), Buffer.from([0x24, 0, 0, 0]), Buffer.from("WAVEfmt "), Buffer.from("wav-body-bytes")]);
 const vec = (seed) => Array.from({ length: MEDIA_VECTOR_DIM }, (_, i) => Math.sin(seed * 3.1 + i * 0.21) / 5);
+/** An endpoint that answers every request, also the probe sample, with one failure code. */
+const down = (code) => ({ embedMedia: async () => ({ ok: false, code }), probeMedia: async () => ({ ok: false, code }) });
 const sourceFp = normalizeEmbeddingFingerprint({
   provider: "local-inference", model: "gemma-old", revision: "r1", dimensions: 768, backend: "litert-lm", pooling: "mean",
   prefixScheme: JSON.stringify(["", "", "mean", null, { media: { modalities: ["image", "audio"], preprocessing: { edge: 1024 } } }]),
@@ -82,6 +86,7 @@ describe("media re-embedding (spec v2 chapter 11)", () => {
     const calls = [];
     const provider = {
       async embedMedia(input) { calls.push(input); return { ok: true, vector: vec(100 + calls.length) }; },
+      async probeMedia() { return { ok: true }; },
       async embedText() { return { ok: true, vector: vec(999) }; },
       async shutdown() {},
     };
@@ -225,10 +230,10 @@ describe("media re-embedding (spec v2 chapter 11)", () => {
     const outage = { embedMedia: async () => ({ ok: false, code: "no-candidate" }) };
     await assert.rejects(env.media.rowEmbedder({ record: planned.record, rows, provider: outage }), (e) => e.code === "EMBEDDER_UNAVAILABLE" && e.reason === "no-candidate");
     for (const code of ["http-502", "http-503", "http-504"]) {
-      await assert.rejects(env.media.rowEmbedder({ record: planned.record, rows, provider: { embedMedia: async () => ({ ok: false, code }) } }), (e) => e.code === "EMBEDDER_UNAVAILABLE" && e.reason === "unavailable", code);
+      await assert.rejects(env.media.rowEmbedder({ record: planned.record, rows, provider: down(code) }), (e) => e.code === "EMBEDDER_UNAVAILABLE" && e.reason === code, code);
     }
     assert.deepEqual(env.media.excludedRows(), [], "an outage never excludes a row");
-    const refused = { embedMedia: async () => ({ ok: false, code: "unsupported-format" }) };
+    const refused = { ...down("unsupported-format"), probeMedia: async () => ({ ok: true }) };
     assert.deepEqual(await env.media.rowEmbedder({ record: planned.record, rows, provider: refused }), [], "the row is left out, the batch does not fail");
     assert.deepEqual(env.media.excludedRows().map((row) => [row.id, row.reason]), [[env.written.img1.id, "unsupported-format"]]);
   });
@@ -246,12 +251,13 @@ describe("media re-embedding (spec v2 chapter 11)", () => {
     const planned = await env.coordinator.plan({ id: "m8b", space: "media", target: { fingerprint: targetFp } });
     const rows = await env.backend.readSourceRowsByIds(`${AGENT}/memories`, [env.written.img1.id], { withVector: false });
     for (const code of ["http-429", "http-408", "invalid-response"]) {
+      const media = createMediaReembedding({ blobsFor: (id) => env.space.blobsFor(id), retryDelayMs: 0 });
       let calls = 0;
-      const provider = { embedMedia: async () => { calls += 1; return { ok: false, code }; } };
-      await assert.rejects(env.media.rowEmbedder({ record: planned.record, rows, provider }), (e) => e.code === "EMBEDDER_UNAVAILABLE", code);
+      const provider = { ...down(code), embedMedia: async () => { calls += 1; return { ok: false, code }; } };
+      await assert.rejects(media.rowEmbedder({ record: planned.record, rows, provider }), (e) => e.code === "EMBEDDER_UNAVAILABLE", code);
       assert.equal(calls, 1, `${code} is not retried in a tight loop`);
+      assert.deepEqual(media.excludedRows(), []);
     }
-    assert.deepEqual(env.media.excludedRows(), []);
   });
 
   it("repeated failures of one medium wait between the attempts (with the abort signal) before the row is excluded", async () => {
@@ -260,10 +266,84 @@ describe("media re-embedding (spec v2 chapter 11)", () => {
     const media = createMediaReembedding({ blobsFor: (id) => env.space.blobsFor(id), retryDelayMs: 1234, sleep: async (ms) => { waits.push(ms); } });
     const planned = await env.coordinator.plan({ id: "m8c", space: "media", target: { fingerprint: targetFp } });
     const rows = await env.backend.readSourceRowsByIds(`${AGENT}/memories`, [env.written.img1.id], { withVector: false });
-    const provider = { embedMedia: async () => ({ ok: false, code: "http-500" }) };
+    const provider = { ...down("http-500"), probeMedia: async () => ({ ok: true }) };
     assert.deepEqual(await media.rowEmbedder({ record: planned.record, rows, provider }), []);
     assert.deepEqual(waits, [1234, 1234]);
     assert.equal(media.excludedRows().length, 1);
+  });
+
+  it("N57-C-2: failures of a medium count while the endpoint takes the sample, and are kept while the run waits for the endpoint", async () => {
+    const env = await build();
+    const waits = [];
+    const media = createMediaReembedding({ blobsFor: (id) => env.space.blobsFor(id), retryDelayMs: 7, sleep: async (ms) => { waits.push(ms); } });
+    const planned = await env.coordinator.plan({ id: "m8e", space: "media", target: { fingerprint: targetFp } });
+    const rows = await env.backend.readSourceRowsByIds(`${AGENT}/memories`, [env.written.img1.id, env.written.img2.id], { withVector: false });
+    const poison = (input) => Buffer.from(input.bytes).equals(JPEG(1));
+    const sent = [];
+    let up = false;
+    const provider = {
+      embedMedia: async (input) => {
+        if (poison(input)) sent.push(up);
+        return up && !poison(input) ? { ok: true, vector: vec(5) } : { ok: false, code: "timeout" };
+      },
+      probeMedia: async ({ modality, cls }) => {
+        assert.deepEqual([modality, cls], ["image", "background"]);
+        return up ? { ok: true } : { ok: false, code: "timeout" };
+      },
+    };
+    const ordered = [env.written.img1.id, env.written.img2.id].map((id) => rows.find((row) => row.id === id));
+    for (let round = 0; round < 5; round += 1) {
+      await assert.rejects(media.rowEmbedder({ record: planned.record, rows: ordered, provider }), (e) => e.code === "EMBEDDER_UNAVAILABLE" && e.reason === "timeout");
+    }
+    assert.deepEqual(media.excludedRows(), [], "an outage excludes no row, however often the run asks");
+    assert.deepEqual(sent, [false], "while the endpoint is down only the sample is sent again");
+    up = true;
+    const out = await media.rowEmbedder({ record: planned.record, rows: ordered, provider });
+    assert.deepEqual(out.map((row) => row.id), [env.written.img2.id], "the other medium moves");
+    assert.deepEqual(media.excludedRows().map((row) => [row.id, row.reason]), [[env.written.img1.id, "timeout"]]);
+    assert.deepEqual(sent, [false, true, true]);
+  });
+
+  it("N65-C-3: media the endpoint embedded before it went away are not sent again", async () => {
+    const env = await build();
+    const planned = await env.coordinator.plan({ id: "m8h", space: "media", target: { fingerprint: targetFp } });
+    const found = await env.backend.readSourceRowsByIds(`${AGENT}/memories`, [env.written.img1.id, env.written.img2.id], { withVector: false });
+    const rows = [env.written.img1.id, env.written.img2.id].map((id) => found.find((row) => row.id === id));
+    const sent = [];
+    let up = false;
+    const provider = { embedMedia: async ({ bytes }) => {
+      const n = Buffer.from(bytes).equals(JPEG(1)) ? 1 : 2;
+      if (n === 2 && !up) return { ok: false, code: "no-candidate" };
+      sent.push(n);
+      return { ok: true, vector: vec(n) };
+    } };
+    await assert.rejects(env.media.rowEmbedder({ record: planned.record, rows, provider }), (e) => e.code === "EMBEDDER_UNAVAILABLE");
+    up = true;
+    const out = await env.media.rowEmbedder({ record: planned.record, rows, provider });
+    assert.deepEqual(out.map((row) => [row.id, row.vector]), [[rows[0].id, vec(1)], [rows[1].id, vec(2)]]);
+    assert.deepEqual(sent, [1, 2]);
+    await env.media.rowEmbedder({ record: planned.record, rows, provider });
+    assert.deepEqual(sent, [1, 2, 1, 2], "kept for the interrupted block only");
+  });
+
+  it("N65-C-4: media whose block could not be written are not sent again, and a changed row keeps the fingerprint of its vector", async () => {
+    const env = await build();
+    const planned = await env.coordinator.plan({ id: "m8i", space: "media", targetGeneration: "generation-media", target: { fingerprint: targetFp } });
+    let refused = 0;
+    const driver = createCopyDriver({
+      coordinator: env.coordinator, stateStore: env.stateStore, maintenanceGate: createMemoryMaintenanceGate(),
+      backend: { ...env.backend, writeTargetBatch: async (...args) => { if ((refused += 1) === 1) throw accessFailure("target_access_failed", new Error("disk full")); return env.backend.writeTargetBatch(...args); } },
+      runValidationProbes: env.media.runValidationProbes, now: () => 1_000, limits: { ...MEDIA_REEMBEDDING_DRIVER_LIMITS, retryDelayMs: 0 },
+    });
+    const run = async (step) => { await driver[step]({ id: "m8i", token: planned.confirmation.token }); await driver.whenIdle(); return env.stateStore.get("m8i"); };
+    const stopped = await run("start");
+    assert.deepEqual([stopped.state, stopped.error.code], ["running", "target_access_failed"]);
+    assert.equal((await run("start")).state, "ready_to_switch");
+    assert.equal(env.calls.length, 3, "one request per medium");
+    await (await (await connect(join(env.roots.activeRoot, AGENT))).openTable("memories")).update({ where: `id = '${env.written.img1.id}'`, values: { summary: "changed" } });
+    assert.equal((await run("catchUp")).state, "ready_to_switch");
+    const [row] = await env.backend.readBackTargetRows("generation-media", `${AGENT}/memories`, [env.written.img1.id]);
+    assert.deepEqual([row.summary, row.fingerprintId, env.calls.length], ["changed", planned.plan.target.fingerprintId, 3]);
   });
 
   it("a passing read error of the blob copy (EIO) is no exclusion, a vanished copy is", async () => {
@@ -272,11 +352,68 @@ describe("media re-embedding (spec v2 chapter 11)", () => {
     const rows = await env.backend.readSourceRowsByIds(`${AGENT}/memories`, [env.written.img1.id], { withVector: false });
     const flaky = (code) => createMediaReembedding({ blobsFor: () => ({ read() { throw Object.assign(new Error("read"), { code }); } }) });
     const eio = flaky("EIO");
-    await assert.rejects(eio.rowEmbedder({ record: planned.record, rows: rows.map((r) => ({ ...r, agentId: AGENT })), provider: env.provider }), (e) => e.code === "EMBEDDER_UNAVAILABLE");
+    await assert.rejects(eio.rowEmbedder({ record: planned.record, rows: rows.map((r) => ({ ...r, agentId: AGENT })), provider: env.provider }), (e) => e.code === "source_read_failed" && e.retryable === true);
     assert.deepEqual(eio.excludedRows(), []);
     const gone = flaky("ENOENT");
     assert.deepEqual(await gone.rowEmbedder({ record: planned.record, rows: rows.map((r) => ({ ...r, agentId: AGENT })), provider: env.provider }), []);
     assert.equal(gone.excludedRows()[0].reason, "blob_changed");
+  });
+
+  it("N59-C-6: a full disk during the preparation leaves no row behind", async () => {
+    const env = await build();
+    const planned = await env.coordinator.plan({ id: "m8f", space: "media", target: { fingerprint: targetFp } });
+    const rows = await env.backend.readSourceRowsByIds(`${AGENT}/memories`, [env.written.img1.id], { withVector: false });
+    // A file stands where the temp directory should be; the edge limit sends the image through ffmpeg.
+    const blocked = join(makeTempDir("media-reembed-blocked-"), "file");
+    writeFileSync(blocked, "x");
+    const media = createMediaReembedding({
+      blobsFor: (id) => env.space.blobsFor(id), ffmpeg: { enabled: true, path: process.execPath }, imageMaxEdgePx: 1,
+      prepareOptions: { wrappers: "off", tempRoot: join(blocked, "tmp") },
+    });
+    await assert.rejects(media.rowEmbedder({ record: planned.record, rows, provider: env.provider }), (e) => e.code === "EMBEDDER_UNAVAILABLE" && e.reason === "unavailable");
+    assert.deepEqual(media.excludedRows(), []);
+  });
+
+  it("N59-C-8: a timeout of ffmpeg is tried again in the same run, a medium that always hangs stays behind", async () => {
+    const env = await build();
+    const planned = await env.coordinator.plan({ id: "m8g", space: "media", target: { fingerprint: targetFp } });
+    const rows = await env.backend.readSourceRowsByIds(`${AGENT}/memories`, [env.written.img1.id], { withVector: false });
+    const run = async (hangs) => {
+      let runs = 0;
+      const pauses = [];
+      const media = createMediaReembedding({
+        blobsFor: (id) => env.space.blobsFor(id), ffmpeg: { enabled: true, path: process.execPath }, imageMaxEdgePx: 1, sleep: async (ms) => { pauses.push(ms); },
+        prepareOptions: { wrappers: "off", execFile: async (_command, argv) => {
+          runs += 1;
+          if (runs <= hangs) throw Object.assign(new Error("killed"), { killed: true, signal: "SIGKILL", code: null });
+          writeFileSync(argv.at(-1), env.space.blobsFor(AGENT).read(rows[0].blobPath));
+          return { stdout: "", stderr: "" };
+        } },
+      });
+      const out = await media.rowEmbedder({ record: planned.record, rows, provider: env.provider });
+      return [out.length, runs, pauses.length, media.excludedRows().map(({ reason }) => reason)];
+    };
+    assert.deepEqual(await run(2), [1, 3, 2, []]);
+    assert.deepEqual(await run(Infinity), [0, 3, 2, ["prepare_timeout"]]);
+  });
+
+  it("N55-B-5: a passing read error while a row is classified stops the scan and is not remembered; a changed copy stays behind", async () => {
+    const env = await build();
+    let fault = null;
+    const media = createMediaReembedding({ blobsFor: (id) => {
+      const blobs = env.space.blobsFor(id);
+      return { ...blobs, read: (path) => { if (fault) throw Object.assign(new Error("read"), { code: fault }); return blobs.read(path); } };
+    } });
+    const backend = createLanceGenerationBackend({
+      stateRoot: env.roots.stateRoot, activeRoot: env.roots.activeRoot, activeGeneration: "generation-active", activeFingerprint: sourceFp, sourceFilter: media.sourceFilter,
+    });
+    backends.push(backend);
+    fault = "EMFILE";
+    await assert.rejects(backend.listSourceIds(`${AGENT}/memories`), (error) => error.code === "source_read_failed" && error.retryable === true);
+    fault = null;
+    const { ids } = await backend.listSourceIds(`${AGENT}/memories`);
+    assert.ok(ids.includes(env.written.img1.id), "the next scan takes the healthy medium");
+    assert.equal(ids.includes(env.written.changed.id), false);
   });
 
   it("an endpoint that is not usable as configured (consent expired, URL refused) is EMBEDDER_UNAVAILABLE, not a fault of the row", async () => {

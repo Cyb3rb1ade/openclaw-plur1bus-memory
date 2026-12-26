@@ -19,7 +19,7 @@ import { importLedgerPath } from "../engine/memory-ops/import-ledger.js";
 import { importLockPath, withImportLock } from "../engine/memory-ops/import-lock.js";
 import { createRebindLedger } from "../engine/memory-ops/rebind-ledger.js";
 import { unimportLedgerPath } from "../engine/memory-ops/unimport-ledger.js";
-import { readTombstonesFromRegistry } from "../lib/tombstone.js";
+import { readRemovals, readTombstonesFromRegistry } from "../lib/tombstone.js";
 import { createEngine } from "../engine/create-engine.js";
 import { createStubHost } from "../lib/host-services.js";
 import { config, flatEmbedder, freshBaseDbPath, principal, setup, userAgent } from "./helpers/shared-workspace-engine.js";
@@ -201,10 +201,13 @@ describe("Engine.memory.unimport (contract 1.13.0)", () => {
     const tombsBefore = readTombstonesFromRegistry(baseDbPath, AGENT).length;
     await unimport(engine, "runR");
     assert.equal(readTombstonesFromRegistry(baseDbPath, AGENT).length, tombsBefore);
+    const noted = () => readRemovals(baseDbPath, AGENT).removals.map((note) => note.memoryId);
+    assert.deepEqual(noted(), [idOf("r1")], "N55-A-4: a restore must know that the card was undone");
     const again = await importRun(engine, "runR2", ["r1"]);
     assert.equal(again.cards[0].outcome, "created");
     assert.equal(again.cards[0].id, idOf("r1"));
     assert.equal((await rowOf(engine, idOf("r1"))).status, "active");
+    assert.deepEqual(noted(), [], "the re-imported card is live again");
     // The same text under another key is not tombstone-blocked either.
     const other = await engine.memory.import(
       { agentId: AGENT, principal: principal(AGENT), cards: [{ ...cardsFor(["r1"])[0], idempotencyKey: "r1-other" }] },
@@ -542,4 +545,39 @@ describe("Engine.memory.unimport (contract 1.13.0)", () => {
     assert.equal(internalsOf(engine).memoryImport.ledger.load(AGENT).byKey.has("o1"), false);
     await engine.close({ budgetMs: 5_000 });
   });
+});
+
+it("N51-4-1 archives legacy mirrors with a long summary and a workspace starting with a hash", TIMEOUT, async () => {
+  const { twoWorkspaceHost } = await import("./helpers/shared-workspace-engine.js");
+  const { normalizeWorkspaceTarget } = await import("../lib/memory-request-context.js");
+  const { recordOwnedVaultConfirmation } = await import("../lib/obsidian-vault-authority.js");
+  const { confirmedObsidianPolicy } = await import("./helpers/obsidian-mutation-policy.js");
+  const { writeMemoryNotes } = await import("../lib/obsidian/memory-note-writer.js");
+  const baseDbPath = freshBaseDbPath("legacy-unimport-");
+  mkdirSync(baseDbPath);
+  const { host, workspaceDir: vaultPath } = twoWorkspaceHost(makeTempDir("mirror-state-"));
+  const workspaceId = "#Atlas";
+  const workspaceIdentity = normalizeWorkspaceTarget(workspaceId);
+  recordOwnedVaultConfirmation({
+    vaultPath, baseDbPath, memoryCtx: { agentId: AGENT, workspaceIdentity, workspaceId: workspaceIdentity },
+    confirmationValidated: true, confirmationNonce: "11111111-1111-4111-8111-111111111111",
+  });
+  const obsidianBridge = { enabled: true, mode: "apply", dryRun: false, allowWrite: true,
+    workspaces: [{ id: workspaceId, path: vaultPath, agentId: AGENT }] };
+  const engine = prepareEngineSharedBase(createEngine(host, { ...config(baseDbPath), obsidianBridge },
+    { internals: { embeddings: flatEmbedder() } }));
+  const cards = cardsFor(["atlas"]).map(card => ({ ...card, text: "x".repeat(100) }));
+  await importRun(engine, "atlas", [], { cards });
+  const row = await rowOf(engine, idOf("atlas"));
+  assert.equal(row.summary.length, 100);
+  const mutationPolicy = confirmedObsidianPolicy({ baseDbPath, command: ["dashboards", "build"] });
+  writeMemoryNotes({ vaultPath }, [{ ...row, workspaceId, agentId: AGENT }], { mutationPolicy });
+  const file = join(vaultPath, "plur1bus/memories", row.id + ".md");
+  const old = readFileSync(file, "utf8").replace(/^mirror_hash: [^\n]+\n/m, "").replace('"#Atlas"', "#Atlas");
+  assert.match(old, /^workspace_id: #Atlas$/m);
+  writeFileSync(file, old);
+  const result = await unimport(engine, "atlas");
+  assert.equal(result.derived.cleanupErrors, 0);
+  assert.equal(result.derived.mirrorsArchived, 1);
+  assert.equal(existsSync(file), false);
 });

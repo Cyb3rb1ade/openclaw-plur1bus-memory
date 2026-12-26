@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Command } from "commander";
@@ -145,6 +145,37 @@ test("disable never claims the running capture stopped; without a block it is a 
   assert.equal(stored.file.block.enabled, false);
 });
 
+test("N58-C-3: a change that waits for the restart can be taken back, and the status names the restart", async () => {
+  for (const running of [undefined, { enabled: false }]) {
+    const writer = memoryWriter(running && structuredClone(running));
+    const { api, methods } = recordingApi();
+    registerMediaApi({ api, cfg: { mediaSpace: running }, deps: { writer, baseDbPath: makeTempDir("media-admin-") } });
+    assert.equal((await call(methods, MEDIA_ADMIN_METHOD, { operation: "enable" })).code, "enabled");
+    const status = await call(methods, MEDIA_STATUS_METHOD, {});
+    assert.deepEqual([status.enabled, status.restartRequired], [false, true]);
+    assert.deepEqual(await call(methods, MEDIA_ADMIN_METHOD, { operation: "disable" }), { ok: true, code: "disabled", restartRequired: true });
+    assert.equal(writer.file.block.enabled, false);
+  }
+});
+
+test("N58-C-3: a removed block is off, but a running engine still needs the restart", async () => {
+  const writer = memoryWriter(undefined);
+  const admin = createMediaAdmin({ liveConfig: () => ({ enabled: true }), writer, baseDbPath: makeTempDir("media-admin-") });
+  assert.deepEqual(await admin.apply({ operation: "disable" }), { ok: true, code: "already_off", restartRequired: true });
+  assert.equal(writer.file.block, undefined);
+});
+
+test("N58-C-3: ffmpeg on checks the stored path, not the one the engine started with", { skip: process.platform === "win32" && "needs an executable file mode" }, async () => {
+  const path = join(makeTempDir("media-ffmpeg-"), "ffmpeg");
+  writeFileSync(path, "", { mode: 0o755 });
+  const on = (stored, running) => {
+    const writer = memoryWriter({ enabled: true, transcode: { ffmpeg: false, ffmpegPath: stored } });
+    return createMediaAdmin({ liveConfig: () => ({ enabled: true, transcode: { ffmpegPath: running } }), writer, baseDbPath: makeTempDir("media-admin-") }).apply({ operation: "ffmpeg", action: "on" });
+  };
+  assert.equal((await on(path, "/nonexistent/ffmpeg")).code, "ffmpeg_on");
+  assert.deepEqual(await on("/nonexistent/ffmpeg", path), { ok: false, code: "ffmpeg_unavailable" });
+});
+
 test("describe on needs maxPerHour; ffmpeg on needs a found binary", async () => {
   const writer = memoryWriter({ enabled: true });
   const admin = createMediaAdmin({ liveConfig: () => writer.file.block, writer, baseDbPath: makeTempDir("media-admin-") });
@@ -204,6 +235,20 @@ test("delete goes through the lifecycle with the audit source, lists linked text
   assert.deepEqual(forgotten, ["t1"]);
   assert.deepEqual(withText.forgottenText, [{ id: "t1", ok: true }]);
   assert.equal(calls[1].snapshots, null);
+});
+
+test("N66-F-N2.1 forgetting the text with a medium says what became of the media of its messages, also when the audit line is missing", async () => {
+  const media = { ok: false, deleted: 1, snapshots: [{ id: "snap1" }], retry: true, kept: ["m3"] };
+  const outcomes = { t1: async () => ({ media }), t2: async () => { throw Object.assign(new Error("audit"), { detail: { committed: "true" }, media }); }, t3: async () => { throw null; }, t4: async () => ({}) };
+  const admin = createMediaAdmin({
+    liveConfig: () => ({ enabled: true }), writer: null, baseDbPath: makeTempDir("media-admin-"), workspaceDirOf: async () => "/workspace/test", archiveDir: () => "/archive/test",
+    lifecycle: async () => ({ deleteMedia: async ({ ids }) => ({ ok: true, results: [{ id: ids[0], state: "deleted" }], linkedText: Object.keys(outcomes).map((id) => ({ id })) }) }),
+    forgetText: ({ id }) => outcomes[id](),
+  });
+  const { ok, forgottenText } = await admin.apply({ operation: "delete", agent: "main", id: "11111111-1111-4111-8111-111111111111", withText: true });
+  assert.equal(ok, true);
+  const told = { ok: false, deleted: 1, retry: true, kept: ["m3"] };
+  assert.deepEqual(forgottenText, [{ id: "t1", ok: true, media: told }, { id: "t2", ok: false, committed: true, media: told }, { id: "t3", ok: false }, { id: "t4", ok: true }]);
 });
 
 test("purge verifies incomplete deletes again before it purges and reports the numbers", async () => {
@@ -359,4 +404,59 @@ test("B1-13 T-S23: the status shows the number of media the queue refused at the
   const status = await admin.status();
   assert.deepEqual(status.queueFull, { main: 2 });
   assert.deepEqual(status.queued, { main: 1 });
+});
+
+/** A stored block that captured since 1.7e12, and an admin whose clock stands a month later. */
+function capturing(block = {}) {
+  const writer = memoryWriter({
+    enabled: true, modalities: { image: true }, blob: { maxBlobBytes: 5_000_000, maxStoreBytes: 500_000_000 }, ...block,
+    capture: { mode: "on", sinceMs: 1_700_000_000_000, maxFileBytes: 5_000_000, maxAudioSeconds: 300, maxImagePixels: 20_000_000, ...block.capture },
+  });
+  const clock = 1_702_600_000_000;
+  const admin = createMediaAdmin({ liveConfig: () => writer.file.block, writer, baseDbPath: makeTempDir("media-admin-"), shadowCounters: () => ({}), now: () => clock });
+  return { writer, admin, clock, since: () => writer.file.block.capture.sinceMs };
+}
+
+test("N55-B-3: switching on again, or taking in a further chat kind or modality, starts now and not at the earlier activation", async () => {
+  const again = capturing();
+  await again.admin.apply({ operation: "disable" });
+  assert.equal(again.since(), 1_700_000_000_000, "disable changes no start");
+  assert.equal((await again.admin.apply({ operation: "enable" })).mode, "on");
+  assert.equal(again.since(), again.clock);
+  for (const request of [{ chatKind: "group" }, { modality: "audio" }]) {
+    const wider = capturing();
+    assert.equal((await wider.admin.apply({ operation: "enable", ...request })).ok, true);
+    assert.equal(wider.since(), wider.clock, JSON.stringify(request));
+  }
+  // Switched off by a hand edit of an older installation: the block says enabled false, the old start is still in it.
+  const old = capturing({ enabled: false });
+  await old.admin.apply({ operation: "enable" });
+  assert.equal(old.since(), old.clock);
+});
+
+test("N55-B-3: a start the operator set stays: nothing new taken in, a start in the future, and sinceMs in the request", async () => {
+  const same = capturing();
+  await same.admin.apply({ operation: "enable", modality: "image", chatKind: "direct", limits: { maxFileBytes: 6_000_000 } });
+  assert.equal(same.since(), 1_700_000_000_000);
+  const future = capturing({ enabled: false, capture: { sinceMs: 1_800_000_000_000 } });
+  await future.admin.apply({ operation: "enable" });
+  assert.equal(future.since(), 1_800_000_000_000);
+  const asked = capturing({ enabled: false });
+  await asked.admin.apply({ operation: "enable", chatKind: "group", sinceMs: 1_701_000_000_000 });
+  assert.equal(asked.since(), 1_701_000_000_000);
+  const shadow = capturing({ capture: { mode: "shadow" } });
+  assert.equal((await shadow.admin.apply({ operation: "enable", sinceMs: 1_701_000_000_000 })).code, "denied_value");
+  assert.equal(shadow.since(), 1_700_000_000_000, "a refused request writes nothing");
+  assert.deepEqual(planMediaCommand("enable", undefined, { chatKind: "group", sinceMs: "1701000000000" }).request, { operation: "enable", chatKind: "group", sinceMs: 1_701_000_000_000 });
+  assert.doesNotThrow(() => validateMediaRequest({ operation: "enable", sinceMs: 1_701_000_000_000 }));
+  assert.throws(() => validateMediaRequest({ operation: "enable", sinceMs: "1701000000000" }));
+});
+
+test("N55-B-7: the status names the configured cap of the queue", async () => {
+  const { admin, writer } = capturing({ capture: { queueCap: 50 } });
+  const status = await admin.status();
+  assert.equal(status.queueCap, 50);
+  assert.equal(status.reembed.queue.cap, 50);
+  delete writer.file.block.capture.queueCap;
+  assert.equal((await admin.status()).queueCap, 200);
 });

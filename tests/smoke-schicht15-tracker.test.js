@@ -12,6 +12,8 @@ import {
   checkMaxPromotions,
   readPromotedKnowledgeIds,
   computeContentHash,
+  prepareKnowledgeCommit,
+  finishKnowledgeCommit,
 } from "../lib/jobs/schicht15-tracker.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
@@ -232,4 +234,42 @@ describe("schicht15-tracker daily window (stamp drift)", () => {
     const c = checkMaxPromotions(dir, "ws", "ag", 1, { now: T0 + 1000, windowMs: 60_000 });
     assert.strictEqual(c.allowed, false);
   });
+});
+
+it("refuses promotion and deduplication on corrupt state without overwriting it", () => {
+  const dir = makeTempDir("plur1bus-s15-");
+  const path = join(dir, "run-state.json");
+  for (const raw of ['{"other":42,', 'null', '[]', '{"promotedKnowledge":[]}',
+    '{"promotedKnowledge":{"schicht15:ws:ag":{"ids":[],"hashes":[],"promotedAt":[]}}}']) {
+    writeFileSync(path, raw);
+    assert.throws(() => recordKnowledgePromotion(dir, "ws", "ag", "mem-1", "hash"), /promotion state unavailable/);
+    assert.throws(() => isKnowledgePromoted(dir, "ws", "ag", "mem-1"), /promotion state unavailable/);
+    assert.strictEqual(readFileSync(path, "utf8"), raw);
+  }
+});
+
+it("V4-9 directory lookup counts each agent promotion once across historical keys", () => {
+  const dir = makeTempDir("plur1bus-s15-");
+  const now = Date.now();
+  recordKnowledgePromotion(dir, "host", "agent", "a", "ha", { at: now - 1000 });
+  recordKnowledgePromotion(dir, dir, "agent", "a", "ha", { at: now });
+  recordKnowledgePromotion(dir, "host", "agent", "b", "hb", { at: now });
+  recordKnowledgePromotion(dir, "host", "other", "c", "hc", { at: now });
+  const before = readFileSync(join(dir, "run-state.json"), "utf8");
+  assert.deepStrictEqual(readPromotedKnowledgeIds(dir, dir, "agent").ids.sort(), ["a", "b"]);
+  assert.strictEqual(checkMaxPromotions(dir, dir, "agent", 2, { now }).current, 2);
+  assert.strictEqual(readFileSync(join(dir, "run-state.json"), "utf8"), before);
+});
+
+it("N16-2-6 another agent in the same workspace can finish an interrupted knowledgeCommit", () => {
+  const dir = makeTempDir("plur1bus-s15-");
+  const now = Date.now();
+  prepareKnowledgeCommit(dir, "ws-shared", "agent-a", [{ id: "mem-a1", text: "Shared fact" }], now, "before-hash", "after-hash");
+  // Agent B in the same workspace resumes against after-hash: stamps under agent-a and clears intent
+  finishKnowledgeCommit(dir, "ws-shared", "agent-b", "after-hash");
+  assert.strictEqual(isKnowledgePromoted(dir, "ws-shared", "agent-a", "mem-a1", null), true);
+  assert.strictEqual(JSON.parse(readFileSync(join(dir, "run-state.json"), "utf8")).knowledgeCommit, undefined);
+  // A different workspace still conflicts
+  prepareKnowledgeCommit(dir, "ws-shared", "agent-a", [{ id: "mem-a2", text: "Other fact" }], now, "b2", "a2");
+  assert.throws(() => finishKnowledgeCommit(dir, "ws-other", "agent-b", "a2"), /Knowledge commit conflict/);
 });

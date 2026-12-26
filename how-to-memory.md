@@ -289,7 +289,7 @@ for (const agent of ['bernhardine','main','heisenberg']) {
 }
 EOF
 ```
-Fix: Index erstellen (oder den auto-reindex warten — alle 500 Writes automatisch ab 5.1.x):
+Fix: Index erstellen (oder den auto-reindex warten — alle 500 Writes automatisch ab 5.1.x). `numSubVectors` muss die Vektorbreite teilen: 96 passt für 384, 768, 1536 und 3072 Dimensionen, 64 für 256, 512, 1024 und 2048:
 ```bash
 node --input-type=module << 'EOF'
 import { join } from 'path'; import { homedir } from 'os';
@@ -329,7 +329,7 @@ Wenn das wiederkehrt: prüfe `_archive/**` in `DEFAULT_IGNORE_GLOBS` der Bridge.
 
 ### `/memory <topic>` liefert nichts obwohl Karten existieren
 Embedder-Provider down oder Reranker-Quota leer.
-Fallback: roher LanceDB-Dump via `node /root/plur1bus/scripts/memory-doctor.mjs search "<query>"`.
+`/state` zeigt den Zustand, das Gateway-Log nennt den Grund (`openclaw logs`).
 
 ---
 

@@ -43,6 +43,25 @@ describe("job ledger", () => {
     assert.deepEqual(readdirSync(join(root, "agent-a", "running")), []);
   });
 
+  it("N58-B-7: a second registry of this process does not record a run that is still going as a crash", async () => {
+    const root = makeTempDir("plur1bus-ledger-live-");
+    const warned = [];
+    const logger = { warn: (m) => warned.push(m) };
+    const before = createJobRegistry({ host: createStubHost({ logger }), jobsRoot: root });
+    const after = createJobRegistry({ host: createStubHost({ logger }), jobsRoot: root });
+    let finish;
+    before.bind("rem-dream", () => new Promise((resolve) => { finish = resolve; }));
+    after.bind("gc-run", async () => ({}));
+    const running = before.run("rem-dream", "agent-a");
+    await after.run("gc-run", "agent-a");
+    assert.deepEqual(rowsOf(root, "agent-a").map((r) => r.job), ["gc-run"]);
+    assert.equal(readdirSync(join(root, "agent-a", "running")).length, 1);
+    finish({});
+    await running;
+    assert.deepEqual(rowsOf(root, "agent-a").map((r) => [r.job, r.outcome]), [["gc-run", "completed"], ["rem-dream", "completed"]]);
+    assert.deepEqual([readdirSync(join(root, "agent-a", "running")), warned], [[], []]);
+  });
+
   it("does not run the body when the ledger is unwritable (Review Focus 2)", async () => {
     const parent = makeTempDir("plur1bus-ledger-ro-");
     const root = join(parent, "not-a-dir");

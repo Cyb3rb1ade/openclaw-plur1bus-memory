@@ -172,6 +172,8 @@ describe("provider routing", () => {
 
   it("refuses an unknown provider instead of guessing an endpoint", () => {
     assert.throws(() => resolveProvider("gibtsnicht"), /gibtsnicht/);
+    // N56-A-19: names every object has.
+    for (const name of ["constructor", "toString"]) assert.throws(() => resolveProvider(name), new RegExp(name));
   });
 
   // Der User-Agent ist eine Kimi-Eigenheit ("Invalid Authentication" ohne ihn)

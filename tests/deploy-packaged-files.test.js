@@ -342,8 +342,14 @@ describe("verify-plugin-deploy.mjs — packaged files", () => {
   it("--repair refreshes both, archives the stale one and keeps operator files", () => {
     const { deployDir, home, missingDoc } = makeDeployCopy();
     write(deployDir, "OPERATOR-NOTES.md", "mine\n");
+    write(deployDir, "lib/runtime-scheduler.js", "// stale copy");
     const r = run(VERIFY_SCRIPT, ["--repair", "--repo-dir", REPO_ROOT, "--deploy-dir", deployDir], home);
     assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stdout, /FIXED lib\/runtime-scheduler\.js/);
+    assert.match(r.stdout, /running gateway still uses the old files\. Restart it: systemctl --user restart/);
+    const again = run(VERIFY_SCRIPT, ["--repair", "--repo-dir", REPO_ROOT, "--deploy-dir", deployDir], home);
+    assert.equal(again.status, 0, again.stdout + again.stderr);
+    assert.doesNotMatch(again.stdout, /Restart it/);
     assert.match(r.stdout, /FIXED {3}CHANGELOG\.md {2}\(stale\)/);
     assert.equal(read(deployDir, "CHANGELOG.md"), read(REPO_ROOT, "CHANGELOG.md"));
     assert.equal(read(deployDir, missingDoc), read(REPO_ROOT, missingDoc));

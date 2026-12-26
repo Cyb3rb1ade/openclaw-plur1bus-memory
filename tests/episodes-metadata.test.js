@@ -1,8 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync, readdirSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { mkdirSync, writeFileSync, readFileSync, readdirSync } from "node:fs";
+import { basename, join } from "node:path";
 import {
   createEpisode,
   extractEpisodesFromTurns,
@@ -17,6 +16,7 @@ import {
   rebuildEpisode,
   findEpisodeCardPath,
 } from "../lib/episodes.js";
+import { generatedBody, publishGenerated } from "../lib/vault-output.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
 const T0 = new Date("2026-09-10T19:03:45.000Z").getTime();
@@ -152,7 +152,9 @@ describe("episodes (7.12.40): Metadaten", () => {
     assert.equal(rich[0].title, "Milchsuppe für morgen");
     assert.deepEqual(rich[0].topics, ["Milchsuppe", "Abendessen"]);
     assert.equal(rich[0].emotionalDominant, "joy");
-    const written = writeEpisodeToVault(rich[0], dir);
+    assert.equal(writeEpisodeToVault(rich[0], dir).reason, "scope_disallowed");
+    assert.equal(writeEpisodeToVault({ ...rich[0], location: "session" }, dir).reason, "scope_disallowed", "an unknown session is no proof");
+    const written = writeEpisodeToVault({ ...rich[0], location: "group" }, dir);
     assert.equal(written.written, true);
     const files = readdirSync(join(dir, "memory", "episodes", "2026", "09"));
     assert.ok(files.some((f) => f.includes("milchsuppe-für-morgen")), files.join(","));
@@ -202,7 +204,7 @@ describe("episodes (7.12.40): Metadaten", () => {
 
   it("Fortschreiben ersetzt die eigene Karte im Vault, laesst Sammeldateien in Ruhe und raeumt bei Titelwechsel auf", async () => {
     const dir = makeTempDir("ep-");
-    const ep1 = createEpisode([turn("user", "a", 0), turn("assistant", "b", 1)], { title: "Erste Fassung" });
+    const ep1 = createEpisode([turn("user", "a", 0), turn("assistant", "b", 1)], { title: "Erste Fassung", location: "group" });
     const w1 = writeEpisodeToVault(ep1, dir);
     assert.equal(w1.replaced, false);
     const ep2 = { ...ep1, title: "Zweite Fassung", turnCount: 4, revision: 1, continued: true };
@@ -214,20 +216,44 @@ describe("episodes (7.12.40): Metadaten", () => {
     assert.match(card, /turn_count: 4/);
     assert.match(card, /Fassung 2/);
     assert.equal((card.match(/^episode_id:/gm) || []).length, 1);
-    // Sammeldatei (zwei Episoden) wird nicht ueberschrieben, sondern ergaenzt
-    const other = createEpisode([turn("user", "c", 0)], { title: "Zweite Fassung" });
-    writeEpisodeToVault(other, dir);
-    const ep3 = { ...ep2, revision: 2 };
-    const w3 = writeEpisodeToVault(ep3, dir, { replacePath: w2.path });
-    assert.equal(w3.replaced, false);
-    assert.equal((readFileSync(w3.path, "utf8").match(/^episode_id:/gm) || []).length, 3);
+    // Eine Episode gleichen Titels bekommt ihre eigene Datei, beide lassen sich fortschreiben.
+    const other = createEpisode([turn("user", "c", 0)], { title: "Zweite Fassung", location: "group" });
+    const wOther = writeEpisodeToVault(other, dir);
+    assert.notEqual(wOther.path, w2.path);
+    const w3 = writeEpisodeToVault({ ...ep2, revision: 2 }, dir, { replacePath: w2.path });
+    const w4 = writeEpisodeToVault({ ...other, revision: 1 }, dir, { replacePath: wOther.path });
+    assert.deepEqual([w3.path, w3.replaced, w4.path, w4.replaced], [w2.path, true, wOther.path, true]);
+    assert.equal(findEpisodeCardPath(other, dir), wOther.path);
+    // Eine Sammeldatei aelterer Versionen bleibt unveraendert liegen.
+    const folder = join(dir, "memory", "episodes", "2026", "09");
+    const collection = join(folder, basename(w3.path).replace("zweite", "dritte"));
+    publishGenerated(collection, generatedBody(w3.path) + generatedBody(w4.path));
+    const before = readFileSync(collection, "utf8");
+    const ep3 = { ...ep1, title: "Dritte Fassung", revision: 3 };
+    assert.equal(findEpisodeCardPath(ep3, dir, collection), w3.path);
+    const w5 = writeEpisodeToVault(ep3, dir, { replacePath: collection });
+    assert.equal(w5.replaced, false);
+    assert.notEqual(w5.path, collection);
+    assert.equal(readFileSync(collection, "utf8"), before);
+    assert.equal((readFileSync(w5.path, "utf8").match(/^episode_id:/gm) || []).length, 1);
+  });
+
+  it("the card lookup asks the scope and the known card before it reads the folder", () => {
+    const dir = makeTempDir("ep-");
+    const ep = createEpisode([turn("user", "a", 0)], { title: "Karte", location: "group" });
+    const { path } = writeEpisodeToVault(ep, dir);
+    assert.equal(findEpisodeCardPath({ ...ep, location: "dm" }, dir), null, "a direct chat has no card to look for");
+    // Sorted before the card and not readable as a file: only a full scan meets it.
+    mkdirSync(join(path, "..", "0.md"));
+    assert.equal(findEpisodeCardPath(ep, dir), null);
+    assert.equal(findEpisodeCardPath(ep, dir, path), path);
   });
 
   it("7.12.42: mentioned steht in der Karte und zaehlt beim episodischen Recall schwaecher als participants", async () => {
     const dir = makeTempDir("ep-");
     const names = { user: "Christian", assistant: "Bernd dasBot" };
     const turns = [turn("user", "Bernhardine hat gestern was Lustiges gesagt", 0), turn("assistant", "Typisch Bernhardine.", 1)];
-    const ep = applyEnrichment(createEpisode(turns, { participantNames: names, title: "Über Bernhardine" }), { people: ["Bernhardine", "Audrey Hepburn"], emotion: "joy", emotionIntensity: "mittel" }, { turns, names });
+    const ep = applyEnrichment(createEpisode(turns, { participantNames: names, title: "Über Bernhardine", location: "group" }), { people: ["Bernhardine", "Audrey Hepburn"], emotion: "joy", emotionIntensity: "mittel" }, { turns, names });
     const w = writeEpisodeToVault(ep, dir);
     const card = readFileSync(w.path, "utf8");
     assert.match(card, /participants: \[Christian, Bernd dasBot\]/);
@@ -249,7 +275,7 @@ describe("episodes (7.12.40): Metadaten", () => {
       turn("user", "Hinweis: Das war Erik ohne Stimmprofil.", 3),
     ];
     assert.deepEqual(extractVoiceSpeakers(turns, { names }), ["Eva"]);
-    const base = createEpisode(turns, { participantNames: names, agentId: "main" });
+    const base = createEpisode(turns, { participantNames: names, agentId: "main", location: "group" });
     assert.deepEqual(base.participants, ["Christian", "Bernd dasBot", "Eva"]);
     assert.deepEqual(base.voiceSpeakers, ["Eva"]);
     let seenPrompt = "";
@@ -270,7 +296,7 @@ describe("episodes (7.12.40): Metadaten", () => {
     writeFileSync(join(dir, "IDENTITY.md"), "> **Name:** Bernd dasBot\n", "utf8");
     const turns = [turn("user", "Bernhardine war heute witzig, und Audrey Hepburn hat das mal gesagt.", 0), turn("assistant", "Stimmt, Diggi.", 1)];
     // Alte Karte (Schema vor 7.12.42): Erwaehnte unter participants, keine mentioned-Zeile.
-    const old = { ...createEpisode(turns, { participantNames: { user: "Christian", assistant: "Bernd dasBot" }, title: "Alte Karte" }), participants: ["Christian", "Bernd dasBot", "Bernhardine", "Audrey Hepburn"], revision: 4 };
+    const old = { ...createEpisode(turns, { participantNames: { user: "Christian", assistant: "Bernd dasBot" }, title: "Alte Karte", location: "group" }), participants: ["Christian", "Bernd dasBot", "Bernhardine", "Audrey Hepburn"], revision: 4 };
     delete old.mentioned;
     const w = writeEpisodeToVault(old, dir);
     assert.equal(findEpisodeCardPath(old, dir), w.path);

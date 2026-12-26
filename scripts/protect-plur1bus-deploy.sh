@@ -9,15 +9,32 @@
 #
 # A `plugins update` (or a stale package install) can overwrite the deployed
 # extension with code that is version-stamped but missing fixes. This guard
-# compares the deployed runtime files against the canonical source and, if they
-# drift (or the deployed code is missing required fix markers), restores the
-# source and restarts the gateway.
+# compares every file of the source's own DEPLOY_FILES manifest against the
+# deployed extension and, if they drift, restores the whole set and restarts the
+# gateway. Compare, copy and rollback are the ones of
+# scripts/lib/deploy-integrity.mjs in the source checkout, the same that
+# verify-plugin-deploy.mjs and repair-installed-plugin.mjs use: a list kept here
+# by hand once installed a few new files into an old plugin, which then could
+# not be loaded, and called the result healthy.
+#
+# Nothing is written unless the source holds every file of its manifest and is
+# one release. A drifted deploy is saved before the first copy, once per
+# content: a restore that fails every time does not add a copy per run. Saved
+# copies are never deleted here. A failed copy is rolled back. A restart that did not happen is remembered in
+# <log dir>/<extension>.restart-pending and reported by every following run
+# until the gateway has been restarted. The same files never cause a restart.
+# The shell scripts in scripts/ are brought up to date as well, without a
+# restart: the gateway does not load them.
 #
 # Config via env (sensible OpenClaw defaults):
-#   PLUR1BUS_SRC      canonical plugin source     (default: /root)
-#   PLUR1BUS_DEPLOY   installed extension path     (default: .openclaw extension)
-#   PLUR1BUS_GW       systemd --user gateway unit  (default: openclaw-gateway.service)
+#   PLUR1BUS_SRC      canonical plugin source     (default: <state-dir>/plur1bus-release)
+#   PLUR1BUS_DEPLOY   installed extension path     (default: <state-dir>/extensions/memory-lancedb-namespaced)
+#   PLUR1BUS_GW       systemd --user gateway unit  (default: openclaw-gateway[-<profile>].service)
 #   PLUR1BUS_NO_RESTART=1  restore but do not restart the gateway
+#   OPENCLAW_HOME, OPENCLAW_STATE_DIR, OPENCLAW_PROFILE  name the state directory
+#                     the way the host does (default: $HOME/.openclaw); cron must
+#                     be given them like the gateway. OPENCLAW_HOME may also be
+#                     the state directory itself.
 #
 # 2026-06-16 incident: PLUR1BUS_SRC used to default to /root/plur1bus, a stale
 # leftover subdirectory from a pre-restructure layout (real source moved to
@@ -34,43 +51,48 @@
 # INSTALLED version (maintained by the deploy step). A moving dev branch or a
 # stale secondary checkout (the old /root default had decayed to 6.9.11 while
 # 7.0.0 was installed) must never be the restore source. All path defaults
-# derive from OPENCLAW_HOME (default: $HOME/.openclaw) so the guard also works
-# on installs that don't live under /root.
+# derive from the state directory so the guard also works on installs that
+# don't live under /root.
 set -euo pipefail
 
-OPENCLAW_HOME="${OPENCLAW_HOME:-$HOME/.openclaw}"
-SRC="${PLUR1BUS_SRC:-$OPENCLAW_HOME/plur1bus-release}"
-DEPLOY="${PLUR1BUS_DEPLOY:-$OPENCLAW_HOME/extensions/memory-lancedb-namespaced}"
-GW="${PLUR1BUS_GW:-openclaw-gateway.service}"
-LOG="${PLUR1BUS_LOG:-$OPENCLAW_HOME/logs/protect-deploy.log}"
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+if (( $# > 0 )); then
+  echo "ERROR: unknown argument: $1. This script takes none, nothing was checked or restored." >&2
+  exit 2
+fi
 
-# Runtime files that carry the fixes and must always match source.
-# NOTE: scripts/cleanup-stores.mjs is intentionally NOT listed here; the file
-# does not exist in this repo and shipping a destructive cleanup helper would
-# create deploy drift and an unnecessary foot-gun.
-FILES=(
-  index.js
-  openclaw.plugin.json
-  lib/neo-arch.js
-  lib/runtime-scheduler.js
-  lib/jobs/daily-consolidation.js
-  lib/feedback-log.js
-  lib/semantic-lens-index.js
-  lib/semantic-lens-writer.js
-  lib/conversation-reactivation-recall.js
-  lib/relevant-memory-context.js
-  test/neo-maintenance.test.js
-)
-# Optional release metadata restored alongside runtime code. Together with
-# FILES this is the single source of truth for preflight, copy, and equality.
-METADATA_FILES=(
-  package.json
-  README.md
-  LICENSE
-)
-RESTORE_FILES=("${FILES[@]}" "${METADATA_FILES[@]}")
-# Marker that must be present in deployed code (proves the fix is in place).
+# cron has no XDG_RUNTIME_DIR, and without it systemctl --user finds no bus.
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+
+STATE_DIR="$HOME/.openclaw"
+if [[ "${OPENCLAW_HOME:-}${OPENCLAW_STATE_DIR:-}${OPENCLAW_PROFILE:-}" =~ [^[:space:]] ]]; then
+  # The rule of openclawStateDir() in lib/store-location.js. Repeated here,
+  # because the installed copy may be the damaged one; a test compares both.
+  STATE_DIR="$(node --input-type=module -e '
+    import { existsSync } from "node:fs";
+    import { homedir } from "node:os";
+    import { join, resolve } from "node:path";
+    const set = (name) => process.env[name]?.trim() || null;
+    const inHome = (path, home) => path.replace(/^~(?=$|[\\/])/, () => home);
+    const home = resolve(inHome(set("OPENCLAW_HOME") || "~", homedir()));
+    const profile = set("OPENCLAW_PROFILE");
+    let state = join(home, profile && profile.toLowerCase() !== "default" ? `.openclaw-${profile}` : ".openclaw");
+    if (set("OPENCLAW_HOME") && !existsSync(join(state, "openclaw.json"))) state = home;
+    process.stdout.write(set("OPENCLAW_STATE_DIR") ? resolve(inHome(set("OPENCLAW_STATE_DIR"), home)) : state);
+  ')"
+fi
+# The host names the unit of a profile after it. Restarting the default unit
+# would leave the restored gateway on the old code.
+UNIT="openclaw-gateway"
+read -r PROFILE <<< "${OPENCLAW_PROFILE:-}" || true
+case "$PROFILE" in ""|[Dd][Ee][Ff][Aa][Uu][Ll][Tt]) ;; *) UNIT="$UNIT-$PROFILE" ;; esac
+SRC="${PLUR1BUS_SRC:-$STATE_DIR/plur1bus-release}"
+DEPLOY="${PLUR1BUS_DEPLOY:-$STATE_DIR/extensions/memory-lancedb-namespaced}"
+GW="${PLUR1BUS_GW:-$UNIT.service}"
+LOG="${PLUR1BUS_LOG:-$STATE_DIR/logs/protect-deploy.log}"
+
+# Shipped files outside the code manifest that are restored with it.
+METADATA_FILES=(README.md LICENSE)
+# Marker that must be present in the code (proves the fix is in place).
 MARKER_FILE="lib/neo-arch.js"
 MARKER="isInjectedContextText"
 
@@ -81,313 +103,312 @@ log() { printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$*" >> "$LOG"; }
 [ -d "$DEPLOY" ] || { log "ERROR: deploy missing: $DEPLOY"; exit 1; }
 SRC="$(cd -- "$SRC" && pwd -P)"
 DEPLOY="$(cd -- "$DEPLOY" && pwd -P)"
+PENDING="$(dirname "$LOG")/$(basename "$DEPLOY").restart-pending"
 
-SOURCE_MISSING=10
-SOURCE_UNSAFE=11
-SRC_ROOT_ID="$(stat -c '%d:%i' -- "$SRC" 2>/dev/null)" || {
-  log "ERROR: source root cannot be identified: $SRC"
-  exit 1
-}
-
-SOURCE_CANDIDATE_REAL=""
-SOURCE_CANDIDATE_ID=""
-SOURCE_CANDIDATE_HASH=""
-SOURCE_CANDIDATE_ERROR=""
-
-inspect_source_candidate() {
-  local rel="$1"
-  local remainder="$1"
-  local component
-  local current="$SRC"
-  local current_root_id
-
-  SOURCE_CANDIDATE_REAL=""
-  SOURCE_CANDIDATE_ID=""
-  SOURCE_CANDIDATE_HASH=""
-  SOURCE_CANDIDATE_ERROR=""
-
-  if [ -L "$SRC" ] || [ ! -d "$SRC" ]; then
-    SOURCE_CANDIDATE_ERROR="source root is no longer a real directory"
-    return "$SOURCE_UNSAFE"
-  fi
-  current_root_id="$(stat -c '%d:%i' -- "$SRC" 2>/dev/null)" || {
-    SOURCE_CANDIDATE_ERROR="source root cannot be identified"
-    return "$SOURCE_UNSAFE"
-  }
-  if [ "$current_root_id" != "$SRC_ROOT_ID" ]; then
-    SOURCE_CANDIDATE_ERROR="source root changed after canonicalization"
-    return "$SOURCE_UNSAFE"
-  fi
-
-  case "$rel" in
-    ""|/*)
-      SOURCE_CANDIDATE_ERROR="invalid relative allowlist path"
-      return "$SOURCE_UNSAFE"
-      ;;
-  esac
-
-  while :; do
-    component="${remainder%%/*}"
-    case "$component" in
-      ""|.|..)
-        SOURCE_CANDIDATE_ERROR="invalid allowlist path component: $component"
-        return "$SOURCE_UNSAFE"
-        ;;
-    esac
-    current="$current/$component"
-    if [ -L "$current" ]; then
-      SOURCE_CANDIDATE_ERROR="symlink component: $current"
-      return "$SOURCE_UNSAFE"
-    fi
-    if [ ! -e "$current" ]; then
-      return "$SOURCE_MISSING"
-    fi
-    if [ "$remainder" = "$component" ]; then
-      break
-    fi
-    if [ ! -d "$current" ]; then
-      SOURCE_CANDIDATE_ERROR="non-directory parent component: $current"
-      return "$SOURCE_UNSAFE"
-    fi
-    remainder="${remainder#*/}"
-  done
-
-  if [ ! -f "$current" ]; then
-    SOURCE_CANDIDATE_ERROR="final candidate is not a regular file: $current"
-    return "$SOURCE_UNSAFE"
-  fi
-  SOURCE_CANDIDATE_REAL="$(realpath -e -- "$current" 2>/dev/null)" || {
-    SOURCE_CANDIDATE_ERROR="candidate cannot be canonicalized: $current"
-    return "$SOURCE_UNSAFE"
-  }
-  case "$SOURCE_CANDIDATE_REAL" in
-    "$SRC"/*) ;;
-    *)
-      SOURCE_CANDIDATE_ERROR="candidate escapes canonical source root: $SOURCE_CANDIDATE_REAL"
-      return "$SOURCE_UNSAFE"
-      ;;
-  esac
-  SOURCE_CANDIDATE_ID="$(stat -c '%d:%i' -- "$SOURCE_CANDIDATE_REAL" 2>/dev/null)" || {
-    SOURCE_CANDIDATE_ERROR="candidate cannot be identified: $SOURCE_CANDIDATE_REAL"
-    return "$SOURCE_UNSAFE"
-  }
-  SOURCE_CANDIDATE_HASH="$(md5sum -- "$SOURCE_CANDIDATE_REAL" 2>/dev/null | cut -d' ' -f1)" || {
-    SOURCE_CANDIDATE_ERROR="candidate cannot be hashed: $SOURCE_CANDIDATE_REAL"
-    return "$SOURCE_UNSAFE"
-  }
-  if [ -z "$SOURCE_CANDIDATE_HASH" ]; then
-    SOURCE_CANDIDATE_ERROR="candidate produced an empty hash: $SOURCE_CANDIDATE_REAL"
-    return "$SOURCE_UNSAFE"
-  fi
-  return 0
-}
-
-drift=0
-reasons=()
-
-# 1) marker check — deployed code must contain the fix marker
-if ! grep -q "$MARKER" "$DEPLOY/$MARKER_FILE" 2>/dev/null; then
-  drift=1; reasons+=("missing-marker:$MARKER")
-fi
-
-# 2) safety and md5 check — each restorable source must be a regular file,
-# and every source file must have a matching deployed file and hash.
-for f in "${RESTORE_FILES[@]}"; do
-  if inspect_source_candidate "$f"; then
-    source_status=0
-  else
-    source_status=$?
-  fi
-  if [ "$source_status" -eq "$SOURCE_MISSING" ]; then
-    continue
-  fi
-  if [ "$source_status" -eq "$SOURCE_UNSAFE" ]; then
-    log "ERROR: refusing unsafe source candidate: $SRC/$f ($SOURCE_CANDIDATE_ERROR)"
-    exit 1
-  fi
-  if [ ! -f "$DEPLOY/$f" ]; then
-    drift=1; reasons+=("missing:$f")
-    continue
-  fi
-  deploy_hash=$(md5sum -- "$DEPLOY/$f" 2>/dev/null | cut -d' ' -f1)
-  if [ "$SOURCE_CANDIDATE_HASH" != "$deploy_hash" ]; then drift=1; reasons+=("mismatch:$f"); fi
-done
-
-if [ "$drift" -eq 0 ]; then
-  exit 0   # healthy, stay quiet (cron-friendly)
-fi
-
-log "DRIFT detected: ${reasons[*]}"
-
-# Stub-guard: never propagate a broken re-export shim from SRC into DEPLOY.
-# Resolve the checker beside this canonicalized script, or (for the installed
-# mirror) inside the canonical pinned source repository. Missing, linked,
-# unimportable, or incomplete checker state is an explicit fail-closed error.
-SCRIPT_CHECKER="$SCRIPT_DIR/lib/deploy-integrity.mjs"
-SOURCE_CHECKER="$SRC/scripts/lib/deploy-integrity.mjs"
-if [ -e "$SCRIPT_CHECKER" ] || [ -L "$SCRIPT_CHECKER" ]; then
-  STUB_CHECKER="$SCRIPT_CHECKER"
-  CHECKER_ROOT="$SCRIPT_DIR"
-elif [ -e "$SOURCE_CHECKER" ] || [ -L "$SOURCE_CHECKER" ]; then
-  STUB_CHECKER="$SOURCE_CHECKER"
-  CHECKER_ROOT="$SRC"
-else
-  log "ERROR: deploy-integrity checker missing: $SCRIPT_CHECKER and $SOURCE_CHECKER"
-  exit 1
-fi
-if [ ! -f "$STUB_CHECKER" ] || [ -L "$STUB_CHECKER" ]; then
-  log "ERROR: deploy-integrity checker missing or unsafe: $STUB_CHECKER"
-  exit 1
-fi
-STUB_CHECKER_REAL="$(realpath -- "$STUB_CHECKER")" || {
-  log "ERROR: deploy-integrity checker cannot be canonicalized: $STUB_CHECKER"
-  exit 1
-}
-case "$STUB_CHECKER_REAL" in
-  "$CHECKER_ROOT"/*) ;;
-  *) log "ERROR: deploy-integrity checker escapes repository script location: $STUB_CHECKER_REAL"; exit 1 ;;
-esac
-if ! node --input-type=module -e '
-  import { pathToFileURL } from "node:url";
-  const checker = await import(pathToFileURL(process.argv[1]).href);
-  if (typeof checker.detectBrokenStub !== "function") process.exit(1);
-' "$STUB_CHECKER_REAL" >/dev/null 2>&1; then
-  log "ERROR: deploy-integrity checker is broken or lacks detectBrokenStub: $STUB_CHECKER_REAL"
+# The manifest must belong to the version that is copied, so it is always read
+# from the source, never from a copy beside this script.
+CHECKER="$SRC/scripts/lib/deploy-integrity.mjs"
+if [ ! -f "$CHECKER" ] || [ -L "$CHECKER" ]; then
+  log "ERROR: deploy-integrity checker missing or unsafe: $CHECKER"
   exit 1
 fi
 
-source_file_is_broken_stub() {
-  node --input-type=module -e '
-    import { pathToFileURL } from "node:url";
-    try {
-      const checker = await import(pathToFileURL(process.argv[1]).href);
-      const result = checker.detectBrokenStub(process.argv[2]);
-      process.exit(result.isBroken ? 0 : 1);
-    } catch (error) {
-      console.error(error?.message ?? error);
-      process.exit(2);
+WORK="$(mktemp -d)"
+trap 'rm -rf -- "$WORK"' EXIT
+
+# Exit codes of the guard program.
+CLEAN_FAILURE=1   # nothing was changed, or every change was rolled back
+DRIFTED=10
+
+read -r -d '' GUARD_PROGRAM <<'JS' || true
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, relative } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const [mode, checkerPath, src, deploy, work, backup, markerFile, marker, ...metadata] = process.argv.slice(1);
+const DRIFTED = 10;
+const say = (line) => process.stdout.write(`${line}\n`);
+const sha = (content) => createHash("sha256").update(content).digest("hex");
+const digestsPath = join(work, "digests.json");
+const srcReal = realpathSync(src);
+
+/** Digest of a regular source file reached without any symlink; null when it does not exist. */
+function sourceDigest(file) {
+  let current = src;
+  const parts = file.split("/");
+  for (const [index, part] of parts.entries()) {
+    if (!part || part === "." || part === "..") throw new Error(`refusing unsafe source candidate: ${file} (invalid path)`);
+    current = join(current, part);
+    const stat = lstatSync(current, { throwIfNoEntry: false });
+    if (!stat) return null;
+    if (stat.isSymbolicLink()) throw new Error(`refusing unsafe source candidate: ${file} (symlink component: ${current})`);
+    if (index === parts.length - 1 ? !stat.isFile() : !stat.isDirectory()) {
+      throw new Error(`refusing unsafe source candidate: ${file} (not a regular file: ${current})`);
     }
-  ' "$STUB_CHECKER_REAL" "$1"
+  }
+  if (relative(srcReal, realpathSync(current)).startsWith("..")) {
+    throw new Error(`refusing unsafe source candidate: ${file} (outside the canonical source root)`);
+  }
+  return sha(readFileSync(current));
 }
 
-# Capture every source candidate before creating a backup or changing deploy.
-declare -A PREFLIGHT_STATE=()
-declare -A PREFLIGHT_REAL=()
-declare -A PREFLIGHT_ID=()
-declare -A PREFLIGHT_HASH=()
-declare -A PREFLIGHT_STUB=()
-for f in "${RESTORE_FILES[@]}"; do
-  if inspect_source_candidate "$f"; then
-    source_status=0
-  else
-    source_status=$?
+const deployDigest = (file) => (existsSync(join(deploy, file)) ? sha(readFileSync(join(deploy, file))) : null);
+
+async function loadChecker() {
+  let checker;
+  try {
+    checker = await import(pathToFileURL(checkerPath).href);
+  } catch (error) {
+    throw new Error(`deploy-integrity checker is broken: ${checkerPath} (${error.name})`);
+  }
+  if (typeof checker.validateDeployment !== "function" || typeof checker.detectBrokenStub !== "function"
+    || !Array.isArray(checker.DEPLOY_FILES) || checker.DEPLOY_FILES.length === 0) {
+    throw new Error(`deploy-integrity checker lacks DEPLOY_FILES, detectBrokenStub or validateDeployment: ${checkerPath}`);
+  }
+  return checker;
+}
+
+// The pinned source decides the version, not the drifted deploy.
+const sourceVersion = () => JSON.parse(readFileSync(join(src, "package.json"), "utf8")).version;
+
+/** An earlier backup that already holds exactly these deployed files; newest first. */
+function savedBefore(files) {
+  const root = dirname(backup);
+  if (files.length === 0 || !existsSync(root)) return null;
+  const prefix = basename(backup).replace(/[^-]*$/, "");
+  const deployed = new Map();
+  const same = (dir, file) => {
+    const saved = join(root, dir, file);
+    if (lstatSync(saved, { throwIfNoEntry: false })?.isFile() !== true) return false;
+    if (!deployed.has(file)) deployed.set(file, readFileSync(join(deploy, file)));
+    return readFileSync(saved).equals(deployed.get(file));
+  };
+  const found = readdirSync(root).filter((dir) => dir.startsWith(prefix)).sort().reverse()
+    .find((dir) => files.every((file) => same(dir, file)));
+  return found ? join(root, found) : null;
+}
+
+/** Compare everything and record the source digests. Writes only into the work folder. */
+function check({ DEPLOY_FILES, detectBrokenStub, validateDeployment }) {
+  const digests = {};
+  const missing = [];
+  for (const file of new Set([...DEPLOY_FILES, ...metadata])) {
+    const digest = sourceDigest(file);
+    if (digest) digests[file] = digest;
+    else if (!metadata.includes(file)) missing.push(file);
+  }
+  if (missing.length > 0) {
+    throw new Error(`source is incomplete: ${missing.length} of ${DEPLOY_FILES.length} manifest files are missing, first ${missing[0]}`);
+  }
+  for (const file of Object.keys(digests)) {
+    if (/\.m?js$/.test(file) && detectBrokenStub(join(src, file)).isBroken) {
+      throw new Error(`refusing to propagate broken re-export stub from ${join(src, file)}`);
+    }
+  }
+  if (!readFileSync(join(src, markerFile), "utf8").includes(marker)) {
+    throw new Error(`source lacks the marker ${marker} in ${markerFile}`);
+  }
+  const reasons = [];
+  const existing = [];
+  for (const [file, digest] of Object.entries(digests)) {
+    const deployed = deployDigest(file);
+    if (deployed) existing.push(file);
+    if (deployed !== digest) reasons.push(`${deployed ? "mismatch" : "missing"}:${file}`);
+  }
+  if (reasons.length === 0) return 0;
+  // Before the backup: a source the restore refuses would cost one copy per run.
+  const { preflight } = validateDeployment({ deployDir: deploy, repoDir: src, files: Object.keys(digests), expectedVersion: sourceVersion() });
+  if (!preflight.ok) throw new Error(`source refused: ${preflight.reasons.join(", ")}; ${reasons.length} files drifted, deploy left untouched`);
+  writeFileSync(digestsPath, JSON.stringify(digests));
+  writeFileSync(join(work, "existing"), existing.map((file) => `${file}\n`).join(""));
+  writeFileSync(join(work, "saved"), savedBefore(existing) ?? "");
+  say(`DRIFT detected: ${reasons.slice(0, 20).join(" ")}${reasons.length > 20 ? ` and ${reasons.length - 20} more` : ""}`);
+  return DRIFTED;
+}
+
+/** Install the recorded source as one transaction. */
+function restore({ validateDeployment }) {
+  const digests = JSON.parse(readFileSync(digestsPath, "utf8"));
+  const files = Object.keys(digests);
+  for (const file of files) {
+    if (sourceDigest(file) !== digests[file]) throw new Error(`source candidate changed after preflight: ${file}`);
+    const deployed = deployDigest(file);
+    if (deployed && deployed !== digests[file]) {
+      const saved = join(backup, file);
+      if (!existsSync(saved) || sha(readFileSync(saved)) !== deployed) {
+        throw new Error(`backup hash verification failed for ${file}, deploy left untouched`);
+      }
+    }
+  }
+  const report = validateDeployment({
+    deployDir: deploy,
+    repoDir: src,
+    files,
+    repair: true,
+    expectedVersion: sourceVersion(),
+    readSourceFile: (path) => {
+      const content = readFileSync(path);
+      const file = relative(src, path).split(/[\\/]/).join("/");
+      if (sha(content) !== digests[file]) throw new Error("source changed after preflight");
+      return content;
+    },
+  });
+  if (!report.ok) {
+    const failed = report.results.filter((result) => !result.ok).map((result) => `${result.file}(${result.reasons.join(",")})`);
+    throw new Error(`restore failed: ${report.preflight.reasons.join(", ") || "file verification"}; ${failed.length} files not restored, first ${failed[0] ?? "none"}`);
+  }
+  say(`verified restored file hashes from ${src} (${files.length} files, ${report.results.filter((result) => result.repaired).length} copied)`);
+  return 0;
+}
+
+/** Bring the packaged shell scripts up to date. A replaced file is saved once per content. */
+function syncScripts({ listAuxiliaryPackagedFiles, syncAuxiliaryFiles }) {
+  if (typeof syncAuxiliaryFiles !== "function") return 0;
+  const files = listAuxiliaryPackagedFiles(src).files.filter((file) => /^scripts\/[^/]+\.sh$/.test(file) && sourceDigest(file));
+  const saved = `${backup.replace(/[^-]*$/, "")}scripts-${sha(files.map(deployDigest).join()).slice(0, 12)}`;
+  for (const { file, status, reason } of syncAuxiliaryFiles({ deployDir: deploy, repoDir: src, files, refresh: true, backupDir: saved }).results) {
+    if (status === "refreshed") say(`refreshed ${file}, no restart needed`);
+    else if (status !== "current" && status !== "skipped") say(`WARN: ${file} is ${status} (${reason}). Run scripts/verify-plugin-deploy.mjs --repair`);
+  }
+  return 0;
+}
+
+try {
+  const checker = await loadChecker();
+  process.exitCode = { check, restore, scripts: syncScripts }[mode](checker);
+} catch (error) {
+  say(`ERROR: ${error.message}`);
+  process.exitCode = 1;
+}
+JS
+
+guard() {
+  local mode="$1" backup="${2:-}" status=0 line
+  node --input-type=module -e "$GUARD_PROGRAM" "$mode" "$CHECKER" "$SRC" "$DEPLOY" "$WORK" "$backup" \
+    "$MARKER_FILE" "$MARKER" "${METADATA_FILES[@]}" > "$WORK/output" 2> "$WORK/errors" || status=$?
+  while IFS= read -r line; do log "$line"; done < "$WORK/output"
+  if [ "$status" -ne 0 ] && [ "$status" -ne "$DRIFTED" ] && [ ! -s "$WORK/output" ]; then
+    log "ERROR: guard program failed in $mode (status=$status): $(head -c 400 "$WORK/errors" | tr '\n' ' ')"
   fi
-  if [ "$source_status" -eq "$SOURCE_MISSING" ]; then
-    PREFLIGHT_STATE["$f"]="absent"
-    PREFLIGHT_STUB["$f"]="not-applicable"
-    continue
+  return "$status"
+}
+
+restart_gateway() {
+  if systemctl --user restart "$GW" 2>>"$LOG"; then
+    rm -f -- "$PENDING"
+    log "gateway restarted ($GW)"
+    return 0
   fi
-  if [ "$source_status" -eq "$SOURCE_UNSAFE" ]; then
-    log "ERROR: refusing unsafe source candidate: $SRC/$f ($SOURCE_CANDIDATE_ERROR)"
-    exit 1
+  log "WARN: gateway restart failed ($GW): the restored files are on disk, the running gateway still holds the old code. Restart it manually"
+  return 1
+}
+
+# "running <epoch>", "stopped" or "unknown". Read-only.
+gateway_state() {
+  local shown load active since
+  shown="$(TZ=UTC LC_ALL=C systemctl --user show -p LoadState -p ActiveState -p ExecMainStartTimestamp "$GW" 2>/dev/null)" || { echo unknown; return; }
+  load="$(sed -n 's/^LoadState=//p' <<< "$shown")"
+  active="$(sed -n 's/^ActiveState=//p' <<< "$shown")"
+  since="$(sed -n 's/^ExecMainStartTimestamp=//p' <<< "$shown")"
+  [ "$load" = "loaded" ] || { echo unknown; return; }
+  case "$active" in inactive|failed) echo stopped; return ;; esac
+  # Empty while ExecStartPre still runs. date would read it as midnight today.
+  [ -n "$since" ] || { echo unknown; return; }
+  since="$(date -d "$since" +%s 2>/dev/null)" || { echo unknown; return; }
+  echo "running $since"
+}
+
+finish_pending_restart() {
+  local restored_at state
+  if [ "${PLUR1BUS_NO_RESTART:-0}" = "1" ]; then
+    rm -f -- "$PENDING"
+    return 0
   fi
-  PREFLIGHT_STATE["$f"]="present"
-  PREFLIGHT_REAL["$f"]="$SOURCE_CANDIDATE_REAL"
-  PREFLIGHT_ID["$f"]="$SOURCE_CANDIDATE_ID"
-  PREFLIGHT_HASH["$f"]="$SOURCE_CANDIDATE_HASH"
-  PREFLIGHT_STUB["$f"]="not-applicable"
-  case "$f" in
-    *.js|*.mjs)
-      if source_file_is_broken_stub "$SOURCE_CANDIDATE_REAL" >/dev/null 2>&1; then
-        log "ERROR: refusing to propagate broken re-export stub from $SOURCE_CANDIDATE_REAL"
-        exit 1
-      else
-        checker_status=$?
-        if [ "$checker_status" -ne 1 ]; then
-          log "ERROR: deploy-integrity checker failed for $SOURCE_CANDIDATE_REAL (status=$checker_status)"
-          exit 1
-        fi
+  restored_at="$(head -n 1 "$PENDING")"
+  state="$(gateway_state)"
+  case "$state" in
+    stopped)
+      rm -f -- "$PENDING"
+      log "gateway is not running ($GW), its next start loads the restored files"
+      return 0 ;;
+    running\ *)
+      if [ "${state#running }" -gt "$restored_at" ] 2>/dev/null; then
+        rm -f -- "$PENDING"
+        log "gateway was restarted after the restore ($GW)"
+        return 0
       fi
-      PREFLIGHT_STUB["$f"]="safe"
-      ;;
+      log "WARN: gateway restart still outstanding since the restore ($GW), trying again"
+      restart_gateway
+      return ;;
   esac
-done
-
-source_candidate_matches_preflight() {
-  local rel="$1"
-  local source_status
-
-  if inspect_source_candidate "$rel"; then
-    source_status=0
-  else
-    source_status=$?
-  fi
-  if [ "${PREFLIGHT_STATE[$rel]}" = "absent" ]; then
-    [ "$source_status" -eq "$SOURCE_MISSING" ]
-    return
-  fi
-  [ "$source_status" -eq 0 ] || return 1
-  [ "$SOURCE_CANDIDATE_REAL" = "${PREFLIGHT_REAL[$rel]}" ] || return 1
-  [ "$SOURCE_CANDIDATE_ID" = "${PREFLIGHT_ID[$rel]}" ] || return 1
-  [ "$SOURCE_CANDIDATE_HASH" = "${PREFLIGHT_HASH[$rel]}" ] || return 1
+  # Without the start time a second restart could hit a gateway that already
+  # runs the restored files, so this only reports.
+  log "WARN: gateway restart still outstanding since the restore ($GW), its start time cannot be read. Restart it manually and delete $PENDING"
+  return 1
 }
 
 # Drift-Backup bewusst ausserhalb des Extension-Scan-Roots ablegen: ein Backup-
 # Verzeichnis neben der Extension wuerde dieselbe Plugin-ID erneut deklarieren.
 BK_ROOT="${PLUR1BUS_BACKUP_DIR:-$HOME/.openclaw-backups/plur1bus-drift}"
 BK="$BK_ROOT/$(basename "${DEPLOY%/}").drift-bak-$(date +%Y%m%dT%H%M%S)"
-mkdir -p "$BK"
-for f in "${RESTORE_FILES[@]}"; do
-  if [ -f "$DEPLOY/$f" ]; then
-    mkdir -p "$BK/$(dirname "$f")"
-    cp -a "$DEPLOY/$f" "$BK/$f"
-  fi
-done
-log "backed up drifted deploy -> $BK"
 
-# Revalidate the complete source snapshot after backup and before any restore.
-for f in "${RESTORE_FILES[@]}"; do
-  if ! source_candidate_matches_preflight "$f"; then
-    log "ERROR: source candidate changed after preflight: $f${SOURCE_CANDIDATE_ERROR:+ ($SOURCE_CANDIDATE_ERROR)}"
+check_status=0
+guard check "$BK" || check_status=$?
+if [ "$check_status" -eq 0 ]; then
+  guard scripts "$BK" || true
+  if [ -f "$PENDING" ]; then
+    finish_pending_restart || exit 1
+  fi
+  exit 0   # healthy, stay quiet (cron-friendly)
+fi
+[ "$check_status" -eq "$DRIFTED" ] || exit 1
+
+if [ -s "$WORK/saved" ]; then
+  BK="$(cat "$WORK/saved")"
+  log "drifted deploy already saved in $BK, no further copy"
+elif [ -s "$WORK/existing" ]; then
+  # Under its final name only once it is complete: a full disk must not leave
+  # one more half backup per run.
+  if ! { mkdir -p "$BK_ROOT" && PARTIAL="$(mktemp -d "$BK_ROOT/.drift-partial.XXXXXX")"; }; then
+    log "ERROR: backup failed, deploy left untouched"
     exit 1
   fi
-done
-
-# Restore canonical source over the deploy (code only; never touch node_modules/state).
-for f in "${RESTORE_FILES[@]}"; do
-  [ "${PREFLIGHT_STATE[$f]}" = "present" ] || continue
-  mkdir -p "$DEPLOY/$(dirname "$f")"
-  if ! source_candidate_matches_preflight "$f"; then
-    log "ERROR: source candidate changed after preflight: $f${SOURCE_CANDIDATE_ERROR:+ ($SOURCE_CANDIDATE_ERROR)}"
+  trap 'rm -rf -- "$WORK" "$PARTIAL"' EXIT
+  if tar -C "$DEPLOY" -chf - -T "$WORK/existing" | tar -C "$PARTIAL" -xf - \
+    && [ ! -e "$BK" ] && mv -- "$PARTIAL" "$BK"; then
+    log "backed up drifted deploy -> $BK"
+  else
+    log "ERROR: backup failed, incomplete copy removed, deploy left untouched"
     exit 1
   fi
-  cp -a -- "${PREFLIGHT_REAL[$f]}" "$DEPLOY/$f"
-done
-log "restored canonical source from $SRC"
+fi
 
-# Verify the restore took.
-if ! grep -q "$MARKER" "$DEPLOY/$MARKER_FILE" 2>/dev/null; then
-  log "ERROR: restore failed, marker still missing"
+# Recorded before the first copy: a run that is killed after it leaves files
+# the running gateway has not loaded.
+had_pending=0
+[ -f "$PENDING" ] && had_pending=1
+if [ "$had_pending" -eq 0 ] && ! date +%s > "$PENDING"; then
+  rm -f -- "$PENDING"
+  log "ERROR: $PENDING cannot be written, deploy left untouched"
   exit 1
 fi
-for f in "${RESTORE_FILES[@]}"; do
-  [ "${PREFLIGHT_STATE[$f]}" = "present" ] || continue
-  deploy_hash=$(md5sum -- "$DEPLOY/$f" 2>/dev/null | cut -d' ' -f1)
-  if [ "${PREFLIGHT_HASH[$f]}" != "$deploy_hash" ]; then
-    log "ERROR: restore hash verification failed for $f"
-    exit 1
-  fi
-done
-log "verified restored file hashes from $SRC"
+restore_status=0
+guard restore "$BK" || restore_status=$?
+if [ "$restore_status" -ne 0 ]; then
+  if [ "$restore_status" -eq "$CLEAN_FAILURE" ] && [ "$had_pending" -eq 0 ]; then rm -f -- "$PENDING"; fi
+  exit 1
+fi
+log "restored canonical source from $SRC"
+guard scripts "$BK" || true
 
 if [ "${PLUR1BUS_NO_RESTART:-0}" = "1" ]; then
+  rm -f -- "$PENDING"
   log "restore complete (restart suppressed by PLUR1BUS_NO_RESTART)"
   exit 0
 fi
 
-if systemctl --user restart "$GW" 2>>"$LOG"; then
-  log "gateway restarted ($GW)"
-else
-  log "WARN: gateway restart failed ($GW) — restore is on disk, restart manually"
-fi
+# A gateway that came up while the files were copied may hold a mix.
+date +%s > "$PENDING"
+restart_gateway || exit 1
 exit 0

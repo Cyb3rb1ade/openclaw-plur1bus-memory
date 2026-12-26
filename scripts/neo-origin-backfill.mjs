@@ -40,7 +40,7 @@
  *                            lancedb-namespaced dir); it must hold each
  *                            workspace's memory-candidates.jsonl and
  *                            candidate-index.jsonl at the live sizes
- *   --base <dir>             default ~/.openclaw/memory/lancedb-namespaced
+ *   --base <dir>             default: the store configured by baseDbPath
  *   --agents-dir <dir>       default ~/.openclaw/agents
  *   --state-db <file>        default ~/.openclaw/state/openclaw.sqlite
  *   --include-non-chat       also write keys that are no chat (agent:X:main,
@@ -100,22 +100,23 @@
  * rollback: the index holds ids the journal no longer has.
  */
 
-import { execFileSync } from "node:child_process";
 import { hash as cryptoHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { pathToFileURL } from "node:url";
 
 import { createNeoStore, neoRevisionTimeMs } from "../lib/neo-arch.js";
 import { normalizeMemorySessionKey } from "../lib/query-echo.js";
 import { chatContextFromSessionKey } from "../lib/recall-context.js";
 import { classifySensitivityByRules, normalizeSensitivity } from "../lib/sensitivity.js";
 import { appendDestructiveOpLog, isSafeAgentId, resolveInside, safeAgentId } from "../lib/sql-safety.js";
+import { configuredNeoRoot, configuredStoreRoot, liveStoreRoots, openclawStateDir, readPluginConfigFile } from "../lib/store-location.js";
 
 import {
   HOST_RUN_SOURCES, buildRunKeyMap, readRunMap, readSessionKeys, scanLegacyTrajectories,
 } from "./lib/host-run-keys.mjs";
+import { detectGatewayRunning, gatewayRefusal } from "./lib/gateway-process.mjs";
+import { isMain } from "./lib/is-main.mjs";
 
 export {
   buildRunKeyMap, openReadOnlyDatabase, readRunMap, readSessionKeys, runIdsFromEventText, scanLegacyTrajectories,
@@ -144,7 +145,6 @@ const GLOBAL_SEARCH_STATUSES = new Set(["candidate", "active", "promoted"]);
 const TURN_ID_RE = /^turn_[0-9a-f]{20}$/;
 // Ordnungszahl gleicher Nachrichten im Verlauf (turnEventsFromMessages)
 const TURN_HASH_MAX_ORDINAL = 2;
-const INTERPRETER_RE = /^(node|nodejs|bun|deno)[0-9.]*$/;
 const WORKSPACE_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const UUID_PREFIX_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-/i;
 function describe(error) {
@@ -192,12 +192,14 @@ function fileSize(path) {
  * @returns {object} options
  */
 export function parseArgs(argv, home = homedir()) {
+  const stateDir = openclawStateDir(process.env, home);
   const opts = {
     workspaces: [],
     apply: false,
-    base: join(home, ".openclaw", "memory", "lancedb-namespaced"),
-    agentsDir: join(home, ".openclaw", "agents"),
-    stateDb: join(home, ".openclaw", "state", "openclaw.sqlite"),
+    base: "",
+    neoRoot: "",
+    agentsDir: join(stateDir, "agents"),
+    stateDb: join(stateDir, "state", "openclaw.sqlite"),
     snapshot: "",
     includeNonChat: false,
     includeIndexOnly: false,
@@ -240,6 +242,11 @@ export function parseArgs(argv, home = homedir()) {
     else throw new Error(`unknown argument: ${a}`);
   }
   if (opts.workspaces.length === 0) throw new Error("--workspace <key> is required");
+  if (!opts.base) {
+    const config = readPluginConfigFile(stateDir);
+    opts.base = configuredStoreRoot(config, stateDir, home);
+    opts.neoRoot = configuredNeoRoot(config, stateDir, home);
+  }
   return opts;
 }
 
@@ -274,92 +281,8 @@ export function isInsideDir(parent, child) {
   return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
-/**
- * Whether one command line is the gateway or an embedded `openclaw agent`
- * run: the process title openclaw-gateway, an openclaw executable, or a
- * node/bun/deno interpreter running an openclaw script, each followed by the
- * argument "gateway" or "agent". Viewers such as
- * `journalctl --user -u openclaw-gateway` do not count.
- * @param {string[]} args /proc/<pid>/cmdline split at NUL
- * @returns {boolean}
- */
-export function isGatewayProcessArgs(args) {
-  let list = (Array.isArray(args) ? args : []).map((part) => String(part)).filter(Boolean);
-  // Ein gesetzter Prozesstitel steht als ein Argument mit Leerzeichen da.
-  if (list.length === 1) list = list[0].trim().split(/\s+/);
-  if (list.length === 0) return false;
-  const exe = basename(list[0]);
-  if (exe === "openclaw-gateway") return true;
-  const role = list.findIndex((part, i) => i > 0 && (part === "gateway" || part === "agent"));
-  if (role < 0) return false;
-  if (/openclaw/i.test(exe)) return true;
-  return INTERPRETER_RE.test(exe) && list.slice(1, role).some((part) => /openclaw/i.test(part));
-}
-
-function describeCommand(args) {
-  return args.slice(0, 4).map((part) => (part.length > 80 ? `${part.slice(0, 77)}...` : part)).join(" ");
-}
-
-/**
- * One line for a refusal: systemd state and the matched processes.
- * @param {boolean|{systemd?: string, processes?: Array<string|{pid: string, command: string}>, unreadable?: number}} gateway
- * @returns {string}
- */
-export function describeGateway(gateway) {
-  if (typeof gateway === "boolean") return gateway ? "running" : "stopped";
-  const parts = [`systemd openclaw-gateway: ${gateway?.systemd || "unknown"}`];
-  for (const proc of (gateway?.processes || []).slice(0, 5)) {
-    parts.push(typeof proc === "object" ? `pid ${proc.pid}: ${proc.command}` : `pid ${proc}`);
-  }
-  if (gateway?.unreadable < 0) parts.push("process list unreadable");
-  return parts.join("; ");
-}
-
 function gatewayIsRunning(gateway) {
   return typeof gateway === "boolean" ? gateway : gateway?.running !== false;
-}
-
-/**
- * Whether the gateway (or an embedded `openclaw agent` run) is up: systemd
- * user unit openclaw-gateway, plus every process isGatewayProcessArgs
- * accepts. An unreadable process list counts as running (fail-safe).
- * @returns {{running: boolean, systemd: string, processes: Array<{pid: string, command: string}>, unreadable: number}}
- */
-export function detectGatewayRunning() {
-  let systemd = "unknown";
-  try {
-    systemd = execFileSync("systemctl", ["--user", "is-active", "openclaw-gateway"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-  } catch (error) {
-    // is-active exits non-zero for inactive/failed; the state is on stdout.
-    systemd = String(error?.stdout || "").trim() || "unknown";
-  }
-  const processes = [];
-  let unreadable = 0;
-  let names;
-  try {
-    names = readdirSync("/proc");
-  } catch (error) {
-    warn(`process list unreadable (${describe(error)}); treating the gateway as running`);
-    return { running: true, systemd, processes, unreadable: -1 };
-  }
-  for (const name of names) {
-    if (!/^\d+$/.test(name) || Number(name) === process.pid) continue;
-    let args;
-    try {
-      args = readFileSync(`/proc/${name}/cmdline`, "utf8").split("\0").filter(Boolean);
-    } catch (error) {
-      // ENOENT/ESRCH: the process ended between readdir and read.
-      if (error?.code !== "ENOENT" && error?.code !== "ESRCH") unreadable++;
-      continue;
-    }
-    if (isGatewayProcessArgs(args)) processes.push({ pid: name, command: describeCommand(args) });
-  }
-  const running = ["active", "activating", "reloading", "deactivating"].includes(systemd) || processes.length > 0;
-  return { running, systemd, processes, unreadable };
-}
-
-function refuseRunningGateway(gateway) {
-  throw new Error(`gateway is running (${describeGateway(gateway)}); stop it before --apply`);
 }
 
 /**
@@ -369,16 +292,15 @@ function refuseRunningGateway(gateway) {
  * the journal is read.
  * @param {{base: string, snapshot?: string, allowRunningGateway?: boolean}} opts
  * @param {{gatewayRunning?: () => (boolean|{running: boolean}), home?: string}} [deps]
- * @returns {{outsideOpenclaw: boolean, gateway: object|boolean}}
+ * @returns {{gateway: object|boolean}}
  */
 export function checkApplyPreconditions(opts, deps = {}) {
   const home = deps.home || homedir();
-  const outsideOpenclaw = !isInsideDir(join(home, ".openclaw"), opts.base);
-  if (opts.allowRunningGateway && !outsideOpenclaw) {
-    throw new Error("--allow-running-gateway is only allowed for a copy outside ~/.openclaw");
+  if (opts.allowRunningGateway && liveStoreRoots(home).some((root) => isInsideDir(root, opts.base))) {
+    throw new Error("--allow-running-gateway is only allowed for a copy outside ~/.openclaw and the configured store");
   }
   const gateway = (deps.gatewayRunning || detectGatewayRunning)();
-  if (gatewayIsRunning(gateway) && !opts.allowRunningGateway) refuseRunningGateway(gateway);
+  if (gatewayIsRunning(gateway) && !opts.allowRunningGateway) throw new Error(gatewayRefusal(gateway));
   let snapshotOk = false;
   try {
     snapshotOk = Boolean(opts.snapshot) && statSync(opts.snapshot).isDirectory();
@@ -386,11 +308,13 @@ export function checkApplyPreconditions(opts, deps = {}) {
     if (error?.code !== "ENOENT") throw error;
   }
   if (!snapshotOk) throw new Error("--apply needs --snapshot <existing snapshot dir> (scripts/backup-snapshot.sh)");
-  return { outsideOpenclaw, gateway };
+  return { gateway };
 }
 
 const SNAPSHOT_LAYOUTS = Object.freeze([
   ["memory", "lancedb-namespaced", "_neo", "workspaces"], // scripts/backup-snapshot.sh
+  ["places", "neo", "workspaces"], // both snapshot scripts, for a neo.statePath outside the store
+  ["store", "_neo", "workspaces"], // scripts/snapshot-store.mjs
   ["_neo", "workspaces"], // cp -r lancedb-namespaced <snapshot>
 ]);
 
@@ -1076,9 +1000,7 @@ export function applyNeoOriginBackfill(store, plan, opts = {}) {
     expectedJournalBytes: opts.expectedJournalBytes,
     expectedIndexBytes: opts.expectedIndexBytes,
   });
-  // Bewusst kein rebuildCandidateIndex: der baut nur aus dem Journal und
-  // verlöre die Index-Einträge (und damit Vektoren), deren Zeilen das
-  // Journal nicht mehr hat. Die Kompaktierung arbeitet auf dem Index selbst.
+  // Der Index ist aktuell. Es genügt, ihn ohne das Journal zu kompaktieren.
   const compact = opts.compactIndex === true ? store.compactCandidateIndex() : null;
   return { written: result.appended.length, indexWritten: result.indexOnly, compact };
 }
@@ -1160,11 +1082,11 @@ export function runNeoOriginBackfill(opts, deps = {}) {
   const gatewayCheck = deps.gatewayRunning || detectGatewayRunning;
   const useTurnHash = opts.turnHash !== false;
   const errors = [];
-  if (opts.allowRunningGateway && isInsideDir(join(home, ".openclaw"), opts.base)) {
-    throw new Error("--allow-running-gateway is only allowed for a copy outside ~/.openclaw");
+  if (opts.allowRunningGateway && liveStoreRoots(home).some((root) => isInsideDir(root, opts.base))) {
+    throw new Error("--allow-running-gateway is only allowed for a copy outside ~/.openclaw and the configured store");
   }
   if (opts.apply) checkApplyPreconditions(opts, { ...deps, home });
-  const neoRoot = join(opts.base, "_neo");
+  const neoRoot = opts.neoRoot || join(opts.base, "_neo");
   if (!existsSync(neoRoot)) throw new Error(`no Neo store under ${neoRoot}`);
   // Vor den Host-DBs: ein kaputtes --id-map bricht sofort ab.
   const idMapRead = opts.idMap ? readIdMap(opts.idMap) : null;
@@ -1315,7 +1237,7 @@ export function runNeoOriginBackfill(opts, deps = {}) {
       // einen gestoppten Gateway bei Deploy-Drift neu.
       if (!opts.allowRunningGateway) {
         const gateway = gatewayCheck();
-        if (gatewayIsRunning(gateway)) refuseRunningGateway(gateway);
+        if (gatewayIsRunning(gateway)) throw new Error(gatewayRefusal(gateway));
       }
       const journalBytesBefore = fileSize(store.paths.candidates);
       if (journalBytesBefore !== entry.journal.bytes) throw new Error("journal changed since it was read; nothing written, run again with the gateway stopped");
@@ -1446,7 +1368,7 @@ function main() {
   }
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {
+if (isMain(import.meta.url)) {
   try {
     main();
   } catch (error) {

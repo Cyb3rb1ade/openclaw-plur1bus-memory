@@ -18,6 +18,7 @@ import { createMemoryWrite } from "../engine/memory-ops/write.js";
 import { createSharedMemoryOps } from "../engine/memory-ops/shared.js";
 import { createMemoryProposals } from "../engine/memory-ops/proposals.js";
 import { createProposalStore } from "../engine/memory-ops/proposal-store.js";
+import { describeError } from "../lib/log-redact.js";
 import { code, cronAgent, principal, seedAndGetId, setup, userAgent } from "./helpers/shared-workspace-engine.js";
 
 describe("Engine.memory.propose / .proposals.list (E2 Task 5, D31)", () => {
@@ -129,10 +130,13 @@ describe("Engine.memory.propose / .proposals.list (E2 Task 5, D31)", () => {
     const annaDir = join(dirname(baseDbPath), "_proposals", "anna");
     mkdirSync(annaDir, { recursive: true });
     writeFileSync(join(annaDir, "garbage.json"), "{");
+    writeFileSync(join(annaDir, "000-null.json"), "null");
 
     const listed = await engine.memory.proposals.list({}, anna, userAgent);
     assert.equal(listed.items.length, 1);
-    assert.equal(listed.unreadable, 1);
+    assert.equal(listed.unreadable, 2);
+    // Filing again runs the duplicate check over the same directory.
+    await assert.rejects(() => engine.memory.propose(S, "F better still", bernd, userAgent), (e) => e.code === "conflict");
 
     await engine.close({ budgetMs: 5_000 });
   });
@@ -382,12 +386,35 @@ describe("Engine.memory.proposals.accept / .reject (E2 Task 6, D31)", () => {
     await assert.rejects(() => proposals.accept(P, anna, userAgent), (err) => code("storage")(err) && err.message === "memory read failed");
     assert.equal(store.get("anna", P).status, "pending", "a read error is not a definite absence");
     assert.equal(store.get("anna", P).resolvedAt, null);
-    assert.ok(warnings.some((w) => w.includes("injected lookup failure")), "the raw error goes to the log only");
+    const expectedRedacted = describeError(new Error("injected lookup failure"));
+    assert.ok(warnings.some((w) => w.includes("shared-pool lookup failed") && w.includes(expectedRedacted)), "redacted error descriptor goes to the log");
+    assert.ok(warnings.every((w) => !w.includes("injected lookup failure")), "raw error text must not leak into logs");
 
     // With a working lookup the same proposal is still acceptable.
     const accepted = await engine.memory.proposals.accept(P, anna, userAgent);
     assert.equal(accepted.proposalId, P);
 
+    await engine.close({ budgetMs: 5_000 });
+  });
+
+  it("(i2) N58-F-4 an unreadable shared pool is a failed lookup, not a missing copy", async () => {
+    const { engine } = setup("e2-accept-i2-");
+    const anna = principal("anna");
+    const bernd = principal("bernd");
+    const F = await seedAndGetId(engine, "anna", "The stationery cupboard is restocked on Fridays.", "stationery cupboard");
+    const { sharedId: S } = await engine.memory.share(F, "workspace", anna, userAgent);
+    const { proposalId: P } = await engine.memory.propose(S, "The stationery cupboard is restocked on Mondays.", bernd, userAgent);
+    const { sharedMemoryPool } = internalsOf(engine);
+    const lease = sharedMemoryPool.withWorkspaceReadDb;
+    for (const broken of [
+      async () => { throw new Error("injected open failure"); },
+      (ctx, fn) => fn({ init: async () => { throw new Error("injected read failure"); } }),
+    ]) {
+      sharedMemoryPool.withWorkspaceReadDb = broken;
+      await assert.rejects(() => engine.memory.proposals.accept(P, anna, userAgent), code("storage"));
+    }
+    sharedMemoryPool.withWorkspaceReadDb = lease;
+    assert.equal((await engine.memory.proposals.accept(P, anna, userAgent)).proposalId, P);
     await engine.close({ budgetMs: 5_000 });
   });
 

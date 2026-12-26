@@ -26,14 +26,16 @@
  * Dry-Run ist Standard. `--apply` muss ausdrücklich gesetzt werden.
  */
 
-import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { homedir } from "node:os";
 
 import { AUTOMATIC_IMPORTANCE_MAX } from "../lib/memory-fact-quality.js";
 import { STORE_SCAN_LIMIT } from "../lib/store-limits.js";
 import { IMPORTANCE_STATUS } from "../lib/importance-status.js";
-import { safeAgentId } from "../lib/sql-safety.js";
+import { openExistingMemories } from "../lib/providers/dimension-guard.js";
+import { configuredWriterRoot, openclawStateDir, readPluginConfigFile } from "../lib/store-location.js";
+import { agentsToProcess } from "./lib/agent-tables.mjs";
+import { parseScriptArgs } from "./lib/cli-args.mjs";
+import { isMain } from "./lib/is-main.mjs";
 
 const LEGACY_ORIGINS = new Set(["memory-md-migration", "cron"]);
 
@@ -83,6 +85,13 @@ export function toPlainRow(row) {
 }
 
 /**
+ * mergeInsert ersetzt die ganze Zeile. Diese Bedingung lässt jede aus, die
+ * seit dem Lesen vergessen, archiviert oder korrigiert wurde.
+ */
+export const UNCHANGED_ROW = "target.text = source.text"
+  + " AND (target.status = source.status OR (target.status IS NULL AND source.status IS NULL))";
+
+/**
  * Aktive IDs, die irgendwo in der Tabelle mehrfach vorkommen — auch gegen
  * eine gelöschte oder archivierte Zeile mit derselben id. Zwei Fälle:
  *
@@ -117,45 +126,18 @@ export function findDuplicateActiveIds(rows = []) {
   return [...unsafe];
 }
 
-function openclawHome() {
-  return process.env.OPENCLAW_HOME || join(homedir(), ".openclaw");
-}
-
-/**
- * Ohne explizit übergebene Agent-IDs auf alle Stores anwenden (verbindliche
- * Auslieferungsreihenfolge: "--apply auf allen Stores"). Wie
- * backfill-manual-core-markers.mjs: nur Verzeichnisse mit memories-Table,
- * keine Symlinks, keine internen "_"-Verzeichnisse.
- */
-function discoverAgents(baseDbPath) {
-  if (!existsSync(baseDbPath)) return [];
-  return readdirSync(baseDbPath, { withFileTypes: true })
-    .filter((entry) => (
-      entry.isDirectory()
-      && !entry.isSymbolicLink()
-      && !entry.name.startsWith("_")
-      && (
-        existsSync(join(baseDbPath, entry.name, "memories.lance"))
-        || existsSync(join(baseDbPath, entry.name, "memories"))
-      )
-    ))
-    .map((entry) => entry.name);
-}
-
 function parseArgs(argv) {
-  const args = { apply: false, baseDbPath: null, agents: [] };
-  for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === "--apply") args.apply = true;
-    else if (argv[i] === "--base-db-path" && argv[i + 1]) args.baseDbPath = argv[++i];
-    else if (!argv[i].startsWith("--")) args.agents.push(argv[i]);
-  }
-  return args;
+  const { values, positionals } = parseScriptArgs(argv, {
+    apply: { type: "boolean" }, "base-db-path": { type: "string" },
+  }, { positionals: Infinity });
+  return { apply: values.apply === true, baseDbPath: values["base-db-path"] ?? null, agents: positionals };
 }
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  const baseDbPath = args.baseDbPath || join(openclawHome(), "memory", "lancedb-namespaced");
-  const agentIds = args.agents.length > 0 ? args.agents : discoverAgents(baseDbPath);
+  const stateDir = openclawStateDir();
+  const baseDbPath = args.baseDbPath || configuredWriterRoot(readPluginConfigFile(stateDir), stateDir);
+  const agentIds = agentsToProcess(args.agents, baseDbPath);
 
   if (agentIds.length === 0) {
     console.log("Nutzung: node scripts/importance-phase1-reset.mjs [<agentId> ...] [--apply] [--base-db-path <pfad>]");
@@ -166,12 +148,10 @@ async function main() {
   const lancedb = await import("@lancedb/lancedb");
   let failed = 0;
 
-  for (const rawAgentId of agentIds) {
-    const agentId = safeAgentId(rawAgentId);
+  for (const agentId of agentIds) {
     let table;
     try {
-      const db = await lancedb.connect(join(baseDbPath, agentId));
-      table = await db.openTable("memories");
+      ({ table } = await openExistingMemories(join(baseDbPath, agentId), lancedb));
     } catch (err) {
       console.log(`${agentId}: kein memories-Table (${err?.message || err})`);
       failed += 1;
@@ -185,11 +165,11 @@ async function main() {
 
     console.log(`${agentId}: ${active.length} aktiv, ${legacy.length} Altlasten im Agentenband`);
     for (const row of legacy.slice(0, 10)) {
-      console.log(`   ${Number(row.importance).toFixed(2)} ${row.origin} ${String(row.text || "").slice(0, 70)}`);
+      console.log(`   ${Number(row.importance).toFixed(2)} ${row.origin} ${row.id}`);
     }
     if (duplicateIds.length > 0) {
       console.log(
-        `   ACHTUNG: ${duplicateIds.length} id(s) mehrfach unter aktiven Zeilen (z. B. ${duplicateIds.slice(0, 3).join(", ")}) `
+        `   ACHTUNG: ${duplicateIds.length} id(s) stehen in mehreren Zeilen, mindestens eine davon aktiv (z. B. ${duplicateIds.slice(0, 3).join(", ")}) `
         + `— mergeInsert("id") bricht bei mehrdeutigem Join ab, --apply schreibt hier nichts.`,
       );
     }
@@ -222,8 +202,9 @@ async function main() {
         .map((row) => ({ ...toPlainRow(row), importanceStatus: IMPORTANCE_STATUS.PENDING_BACKFILL })),
     ];
     try {
-      await table.mergeInsert("id").whenMatchedUpdateAll().execute(patched);
+      const { numUpdatedRows } = await table.mergeInsert("id").whenMatchedUpdateAll({ where: UNCHANGED_ROW }).execute(patched);
       console.log(`   ${legacy.length} zurückgesetzt, ${patched.length} auf pending_backfill`);
+      if (numUpdatedRows < patched.length) console.log(`   ${patched.length - numUpdatedRows} inzwischen geändert und ausgelassen`);
     } catch (err) {
       console.log(`   FEHLER beim Schreiben: ${err?.message || err}`);
       failed += 1;
@@ -234,6 +215,6 @@ async function main() {
 }
 
 // Nur ausführen, wenn direkt aufgerufen — der Test importiert die reine Auswahl.
-if (process.argv[1] && process.argv[1].endsWith("importance-phase1-reset.mjs")) {
+if (isMain(import.meta.url)) {
   process.exitCode = await main();
 }

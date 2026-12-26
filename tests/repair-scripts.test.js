@@ -64,13 +64,9 @@ function runScript(scriptPath, args = [], env = {}, { timeoutMs = 30_000 } = {})
   return { status: r.status, stdout: r.stdout ?? "", stderr: `${r.stderr ?? ""}${killed}` };
 }
 
-// Repairing every DEPLOY_FILES stub is slow, not hung: validateDeployment
-// re-hashes the whole source snapshot before and after each file it copies
-// (sourceSnapshotMatches, a TOCTOU guard), i.e. about 2 x 400 x 400 sha256
-// reads for the ~400 stubs below. Measured: ~17 s on Linux, 13-28.5 s on
-// windows-2025 and past the old 30 s spawn limit on windows-11-arm (tc6: the
-// child was killed, status null, after 30.8 s). 180 s leaves room for the
-// slowest runner; a real hang still fails, with the timeout named.
+// A repair of every DEPLOY_FILES stub reads and writes several hundred files.
+// The slow Windows runners need far longer for that than Linux; a real hang
+// still fails, with the timeout named.
 const FULL_REPAIR_TIMEOUT_MS = 180_000;
 
 async function captureConsoleLog(fn) {
@@ -213,6 +209,9 @@ describe("repair-installed-plugin — backup before repair", () => {
     // Script should succeed (repaired = exit 0) or warn (exit 3)
     assert.ok(result.status === 0 || result.status === 3, `unexpected exit ${result.status}\n${result.stderr}`);
 
+    assert.match(result.stdout, /✓ FIXED lib\/neo-arch\.js \(was: [^)]+\)/);
+    assert.match(result.stdout, /Restart gateway after repairs:\s+systemctl --user restart openclaw-gateway\.service/);
+
     // Find the backup dir
     const backupsRoot = join(dir, ".openclaw-backups");
     assert.ok(existsSync(backupsRoot), "backup root should exist");
@@ -229,6 +228,15 @@ describe("repair-installed-plugin — backup before repair", () => {
         "backup should contain the original broken stub, not the repaired file",
       );
     }
+  });
+
+  it("N60-B-4 saves nothing for a source that is refused", () => {
+    const deployDir = join(dir, "deploy");
+    writeFileSync(join(deployDir, "openclaw.plugin.json"), JSON.stringify({ version: "0.0.1" }));
+    const result = runScript(REPAIR_SCRIPT, ["--deploy-dir", deployDir, "--no-smoke", "--expected-version", "0.0.2"], { HOME: dir }, { timeoutMs: FULL_REPAIR_TIMEOUT_MS });
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stdout, /preflight: FAIL \([^)]*unexpected-source-version/);
+    assert.equal(existsSync(join(dir, ".openclaw-backups")), false);
   });
 });
 

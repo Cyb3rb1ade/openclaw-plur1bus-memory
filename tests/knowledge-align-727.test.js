@@ -7,12 +7,13 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { spawnTracked } from "./helpers/spawn-tracked.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
 import { isKnowledgePromoted } from "../lib/jobs/schicht15-tracker.js";
 import { readKnowledgePendingSnapshot } from "../engine/knowledge/knowledge-pending.js";
 import {
-  PENDING_CAP, analyzeAgent, collectPromotions, inspectKnowledgeFile, parseArgs, resolveAgentPaths, runKnowledgeAlign,
+  PENDING_CAP, analyzeAgent, applyAgent, collectPromotions, inspectKnowledgeFile, parseArgs, resolveAgentPaths, runKnowledgeAlign,
 } from "../scripts/knowledge-align.mjs";
 
 const T_SINCE = Date.parse("2026-11-15T01:00:00Z");
@@ -209,28 +210,56 @@ describe("knowledge-align: arguments", () => {
     assert.ok(!JSON.stringify(report).includes("Kubernetes"));
   });
 
-  it("--all selects every config agent that has a workspace; unknown arguments and bad dates fail", (t) => {
+  it("--all selects every config agent, with the workspace the host gives it (N57-A-5); unknown arguments and bad dates fail", (t) => {
     const root = makeTempDir("plur1bus-kalign-all-");
     const config = join(root, "openclaw.json");
     writeFileSync(config, JSON.stringify({
       agents: {
         defaults: { workspace: join(root, "ws-default") },
-        entries: { "agent-a": { workspace: join(root, "ws-a") }, "agent-b": { workspace: "ws-b" }, "agent-none": {} },
-        list: [{ id: "agent-c", workspace: join(root, "ws-c") }, { id: "agent-a", workspace: join(root, "ignored") }, { id: "../bad", workspace: join(root, "ws-x") }],
+        entries: { "agent-a": { workspace: join(root, "ws-a") }, "agent-b": { workspace: "ws-b" }, "agent-none": {},
+          "agent-c": { workspace: join(root, "ws-c") }, "../bad": { workspace: join(root, "ws-x") } },
+        // The host ignores the old list next to `entries`.
+        list: [{ id: "agent-d", workspace: join(root, "ws-d") }, { id: "agent-a", workspace: join(root, "ignored") }],
       },
     }));
     const o = parseArgs(["--all", "--config", config, "--base", join(root, "base")]);
     assert.deepEqual(o.agents, []);
     const { agents } = resolveAgentPaths(o);
-    assert.deepEqual(agents.map((a) => a.agentId).sort(), ["agent-a", "agent-b", "agent-c", "main"]);
+    assert.deepEqual(agents.map((a) => a.agentId).sort(), ["agent-a", "agent-b", "agent-c", "agent-none", "bad", "main"]);
+    assert.equal(agents.find((a) => a.agentId === "agent-none").workspaceDir, join(root, "ws-default", "agent-none"));
     assert.equal(agents.find((a) => a.agentId === "agent-b").workspaceDir, join(root, "ws-b"));
     assert.equal(agents.find((a) => a.agentId === "agent-a").workspaceDir, join(root, "ws-a"));
     const withExplicit = resolveAgentPaths(parseArgs(["--all", "--agent", "agent-c", "--config", config]));
     assert.equal(withExplicit.agents.filter((a) => a.agentId === "agent-c").length, 1);
-    assert.throws(() => resolveAgentPaths(parseArgs(["--agent", "agent-none", "--config", config])), /no workspace/);
+    assert.equal(resolveAgentPaths(parseArgs(["--agent", "Agent-None", "--config", config])).agents[0].agentId, "agent-none", "N57-A-6");
+    assert.throws(() => resolveAgentPaths(parseArgs(["--agent", "agent-d", "--config", config])), /agent-d: no workspace in/);
     assert.throws(() => parseArgs(["--all", "--bogus"]), /unknown argument/);
     assert.throws(() => parseArgs(["--all", "--since", "gestern"]), /YYYY-MM-DD/);
     assert.throws(() => parseArgs([]), /--all is required/);
+  });
+});
+
+describe("knowledge-align: agents without a workspace of their own (N57-A-5)", () => {
+  it("reports an agent whose workspace cannot be resolved and one that never stored anything", async (t) => {
+    const fx = fixture(t);
+    const config = JSON.parse(readFileSync(fx.config, "utf8"));
+    // The host resolves a relative folder against a working directory that is unknown here.
+    config.agents.defaults.workspace = "desk";
+    config.agents.entries.lost = {};
+    config.agents.entries.fresh = { workspace: join(fx.root, "workspace-fresh") };
+    writeFileSync(fx.config, JSON.stringify(config));
+    mkdirSync(join(fx.base, "agent-a"), { recursive: true });
+    const snapshot = join(fx.root, "snap");
+    mkdirSync(join(snapshot, "memory", "lancedb-namespaced", "agent-a"), { recursive: true });
+    const report = await runKnowledgeAlign(
+      parseArgs(["--all", "--config", fx.config, "--base", fx.base, "--apply", "--snapshot", snapshot]),
+      { loadMemories: fx.loadMemories, now: T_SINCE + 1000, gatewayRunning: () => ({ running: false, systemd: "inactive", processes: [], unreadable: 0 }) },
+    );
+    const byAgent = Object.fromEntries(report.agents.map((entry) => [entry.agent, entry]));
+    assert.match(byAgent.lost.error, /workspace cannot be resolved/);
+    assert.equal(report.errors.length, 1, report.errors.join("\n"));
+    assert.match(byAgent.fresh.skipped, /no workspace folder at .*workspace-fresh/);
+    assert.ok(byAgent["agent-a"].applied.queued > 0);
   });
 });
 
@@ -295,6 +324,89 @@ describe("knowledge-align: --apply", () => {
     assert.equal(second.agents[0].applied.queued, 0);
     assert.equal(readKnowledgePendingSnapshot(fx.workspaceDir, { readOnly: true }).pending.length, 3);
     assert.equal(existsSync(join(fx.workspaceDir, ".adaptive-learning", "knowledge-align-20261212T100100")), false, "nothing to do, no backup");
+  });
+
+  it("N61-A-3 with a running gateway it writes only into workspaces that are copies too", async (t) => {
+    const fx = fixture(t);
+    const home = join(fx.root, "home");
+    const state = join(home, ".openclaw");
+    mkdirSync(state, { recursive: true });
+    const copy = makeTempDir("plur1bus-kalign-copy-");
+    const agents = (workspace) => ({ entries: { "agent-a": { workspace } } });
+    writeFileSync(join(state, "openclaw.json"), JSON.stringify({ agents: agents(fx.workspaceDir) }));
+    const args = ["--apply", "--allow-running-gateway", "--snapshot", snapshotFor(fx)];
+    const running = () => ({ running: true, systemd: "active", processes: [], unreadable: 0 });
+    const run = (workspace) => {
+      writeFileSync(fx.config, JSON.stringify({ agents: agents(workspace) }));
+      return runKnowledgeAlign(opts(fx, args), { loadMemories: fx.loadMemories, gatewayRunning: running, now: T_SINCE + 1000, home });
+    };
+    const statePath = join(fx.workspaceDir, "run-state.json");
+    const before = readFileSync(statePath, "utf8");
+    // The live workspace itself, a folder around it and one in the state directory.
+    for (const workspace of [fx.workspaceDir, fx.root, join(state, "workspace-x")]) {
+      await assert.rejects(run(workspace), /workspace of agent agent-a belongs to the live installation/);
+    }
+    assert.equal(readFileSync(statePath, "utf8"), before);
+    assert.equal(existsSync(join(fx.workspaceDir, ".adaptive-learning", "knowledge-pending.json")), false);
+    writeFileSync(join(state, "openclaw.json"), JSON.stringify({ agents: agents("relative") }));
+    await assert.rejects(run(copy), /workspace of agent agent-a in the live config is unknown/);
+    writeFileSync(join(state, "openclaw.json"), JSON.stringify({ agents: agents(join(home, "live")) }));
+    const report = await run(fx.workspaceDir);
+    assert.deepEqual(report.errors, []);
+    assert.ok(report.agents[0].applied.unstamped > 0, "a copy is written");
+  });
+
+  it("N61-A-3 the stamps are removed under the lock of run-state.json", (t) => {
+    const fx = fixture(t);
+    const statePath = join(fx.workspaceDir, "run-state.json");
+    // The job that holds the lock writes its own part just before it lets go.
+    const holder = `import { withRegistryLock } from ${JSON.stringify(new URL("../lib/registry-lock.js", import.meta.url).href)};
+      import { readFileSync, writeFileSync } from "node:fs";
+      const [path] = process.argv.slice(-1);
+      withRegistryLock(path + ".lock", () => {
+        const state = JSON.parse(readFileSync(path, "utf8"));
+        process.stdout.write("held\\n");
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
+        writeFileSync(path, JSON.stringify({ ...state, job: "done" }));
+      });`;
+    const child = spawnTracked(t, process.execPath, ["--input-type=module", "-e", holder, statePath], { stdio: ["ignore", "pipe", "inherit"] });
+    return new Promise((resolve, reject) => {
+      child.on("error", reject);
+      const closed = new Promise((done) => child.on("close", done));
+      child.stdout.once("data", async () => {
+        try {
+          const analysis = await analyzeAgent({ agentId: fx.agentId, workspaceDir: fx.workspaceDir, perRunLimit: 2, knowledgeMaxTokens: 4000 },
+            opts(fx), { loadMemories: fx.loadMemories, now: T_SINCE + 1000 });
+          const done = applyAgent({ agentId: fx.agentId, workspaceDir: fx.workspaceDir }, analysis, { base: fx.base, snapshot: "" }, { stamp: "x" });
+          await closed;
+          const state = JSON.parse(readFileSync(statePath, "utf8"));
+          assert.equal(state.job, "done", "the write of the other job stands");
+          assert.ok(done.unstamped > 0);
+          assert.ok(!state.promotedKnowledge[fx.key].ids.includes(uuid(2)), "and so does the removal");
+          resolve();
+        } catch (error) { reject(error); }
+      });
+    });
+  });
+
+  it("N59-A-11 the backup of a shared workspace holds the state from before the run", async (t) => {
+    const fx = fixture(t);
+    const statePath = join(fx.workspaceDir, "run-state.json");
+    const state = JSON.parse(readFileSync(statePath, "utf8"));
+    state.promotedKnowledge[`schicht15:${fx.workspaceDir}:agent-b`] = state.promotedKnowledge[fx.key];
+    writeFileSync(statePath, JSON.stringify(state));
+    const config = JSON.parse(readFileSync(fx.config, "utf8"));
+    config.agents.entries["agent-b"] = { workspace: fx.workspaceDir };
+    writeFileSync(fx.config, JSON.stringify(config));
+    mkdirSync(join(fx.base, "agent-b"));
+    const snap = snapshotFor(fx);
+    mkdirSync(join(snap, "memory", "lancedb-namespaced", "agent-b"), { recursive: true });
+    const report = await runKnowledgeAlign(opts(fx, ["--agent", "agent-b", "--apply", "--snapshot", snap]),
+      { loadMemories: fx.loadMemories, gatewayRunning: stopped, now: T_SINCE + 1000, home: fx.root, stamp: "20261223T100000" });
+    assert.deepEqual(report.errors, []);
+    assert.deepEqual(report.agents.map((agent) => agent.applied.backup), Array(2).fill(".adaptive-learning/knowledge-align-20261223T100000"));
+    const backup = join(fx.workspaceDir, ".adaptive-learning", "knowledge-align-20261223T100000", "run-state.json");
+    assert.deepEqual(JSON.parse(readFileSync(backup, "utf8")), state);
   });
 
   it("fills only the free queue slots and keeps the rest stamped for the next run", async (t) => {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, mkdirSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -92,6 +92,21 @@ describe("pinned local model artifacts", () => {
     assert.deepStrictEqual(readFileSync(join(revisionDir, "onnx/model.onnx")), bytes);
     assert.equal(existsSync(join(revisionDir, "onnx/model.onnx.part")), false);
     assert.equal((await validatePinnedModelArtifacts(profile, cacheDir)).ok, true);
+  });
+
+  it("N63-C-4: a download removes the partial files a stopped process left behind, not one that is still written", async () => {
+    const bytes = Buffer.from("model bytes");
+    const profile = fixtureProfile(bytes);
+    const cacheDir = makeTempDir("plur1bus-model-partial-");
+    const directory = join(modelCacheRevisionDir(cacheDir, profile), "onnx");
+    mkdirSync(directory, { recursive: true });
+    const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    for (const [name, stale] of [["model.onnx.part-1-a", true], ["model.onnx.part-2-b", false], ["other.onnx.part-1-a", true]]) {
+      writeFileSync(join(directory, name), "partial");
+      if (stale) utimesSync(join(directory, name), old, old);
+    }
+    await ensurePinnedModelArtifacts(profile, cacheDir, { fetchImpl: async () => responseFrom([bytes]) });
+    assert.deepStrictEqual(readdirSync(directory).sort(), ["model.onnx", "model.onnx.part-2-b", "other.onnx.part-1-a"]);
   });
 
   it("reports bounded aggregate progress while preserving atomic publication", async () => {

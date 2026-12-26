@@ -13,11 +13,11 @@
 
 ---
 
-## 2. ~~metricsDebounceMs hartcodiert~~ — ✅ Behoben in v6.2.x
+## 2. ~~metricsDebounceMs hartcodiert~~ — ✅ Behoben in v7.29.5
 
 **Beschreibung (original):** Debounce-Wert für Telemetrie-Flush war hartcodiert auf 250 ms.
 
-**Auflösung:** `lib/metrics-debounce.js` exportiert `createMetricsDebouncer({ debounceMs })` mit konfigurierbarem Default (5000 ms). Kein Hardcode mehr in `lib/recall-pipeline.js`.
+**Auflösung:** `lib/metrics-debounce.js` exportiert `createMetricsDebouncer({ debounceMs })`, Vorgabe 5000 ms. Über `runtime.metricsDebounceMs` ist der Wert erst ab 7.29.5 einstellbar, davor blieb es bei 5000 ms. Kein Hardcode mehr in `lib/recall-pipeline.js`.
 
 ---
 
@@ -70,7 +70,7 @@ Konfiguration genau einmal auf BGE zurückfallen.
 | Issue | Schwere | Status | Behoben in |
 |-------|---------|--------|------------|
 | Embedding-Cache nicht hot-verdrahtet | Mittel | ✅ Behoben | v6.2.1 |
-| metricsDebounceMs hartcodiert | Niedrig | ✅ Behoben | v6.2.x |
+| metricsDebounceMs hartcodiert | Niedrig | ✅ Behoben | v7.29.5 |
 | Reranker-Scoring-Qualität | Mittel | ✅ Behoben | v7.5.0 |
 | 60+ Over-Exports | Niedrig | Offen | — |
 | atomic-json Reentrancy-Deadlock | Niedrig-Mittel | ✅ Behoben | v6.x |

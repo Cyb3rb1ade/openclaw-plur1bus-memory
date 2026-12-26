@@ -13,6 +13,7 @@
 import { randomUUID } from "node:crypto";
 import { appendDestructiveOpLog, safeUuid } from "../../lib/sql-safety.js";
 import { userPoolKey, workspacePoolKey } from "../../lib/memory-request-context.js";
+import { describeError } from "../../lib/log-redact.js";
 import { emitEngineEvent } from "../events.js";
 import { memoryOpError, isMemoryOpError } from "./errors.js";
 import { isSharer, isLive } from "./shared.js";
@@ -59,7 +60,7 @@ const ALWAYS_SUPPORTED = Object.freeze({ support: () => ({ supported: true }) })
 
 export function createMemoryProposals({ opsContext, sharedOps, store, memoryDbAdapter, host, logger, clock = Date.now, sharedMemoryPool = ALWAYS_SUPPORTED }) {
   async function propose(sharedId, newText, p, a, opts = {}) {
-    const { agentId, memoryCtx, workspaceDir } = await opsContext.resolve(p, a, { destructive: true });
+    const { agentId, memoryCtx, workspaceDir, decidedBy } = await opsContext.resolve(p, a, { destructive: true });
 
     let safeId;
     try {
@@ -88,7 +89,7 @@ export function createMemoryProposals({ opsContext, sharedOps, store, memoryDbAd
     try {
       ownCard = await memoryDbAdapter.getCard(agentId, safeId, { ctx: memoryCtx });
     } catch (err) {
-      logger?.warn?.(`memory-ops.propose: getCard failed for agent '${agentId}'/'${safeId}': ${err?.message || err}`);
+      logger?.warn?.(`memory-ops.propose: getCard failed for agent '${agentId}'/'${safeId}': ${describeError(err)}`);
       throw memoryOpError("storage", "memory read failed");
     }
     if (ownCard && isLive(ownCard)) {
@@ -122,7 +123,7 @@ export function createMemoryProposals({ opsContext, sharedOps, store, memoryDbAd
     if (filing.has(fileKey)) throw memoryOpError("conflict", "a proposal by this agent is already pending");
     filing.add(fileKey);
     try {
-      return fileProposal({ agentId, memoryCtx, workspaceDir, safeId, card, poolKey, trimmed, note });
+      return fileProposal({ agentId, decidedBy, workspaceDir, safeId, card, poolKey, trimmed, note });
     } finally {
       filing.delete(fileKey);
     }
@@ -131,13 +132,13 @@ export function createMemoryProposals({ opsContext, sharedOps, store, memoryDbAd
   // sharer + lowercased sharedId + proposer of every filing in progress.
   const filing = new Set();
 
-  function fileProposal({ agentId, memoryCtx, workspaceDir, safeId, card, poolKey, trimmed, note }) {
+  function fileProposal({ agentId, decidedBy, workspaceDir, safeId, card, poolKey, trimmed, note }) {
     let pending;
     try {
       pending = store.findPending({ sharerAgentId: card.sourceAgentId, sharedId: safeId, proposerAgentId: agentId });
     } catch (err) {
       if (isMemoryOpError(err)) throw err;
-      logger?.warn?.(`memory-ops.propose: findPending failed for agent '${agentId}'/'${safeId}': ${err?.message || err}`);
+      logger?.warn?.(`memory-ops.propose: findPending failed for agent '${agentId}'/'${safeId}': ${describeError(err)}`);
       throw memoryOpError("storage", "proposal read failed");
     }
     if (pending) throw memoryOpError("conflict", "a proposal by this agent is already pending");
@@ -166,7 +167,7 @@ export function createMemoryProposals({ opsContext, sharedOps, store, memoryDbAd
       store.create(proposal);
     } catch (err) {
       if (isMemoryOpError(err)) throw err;
-      logger?.warn?.(`memory-ops.propose: store.create failed for agent '${agentId}'/'${safeId}': ${err?.message || err}`);
+      logger?.warn?.(`memory-ops.propose: store.create failed for agent '${agentId}'/'${safeId}': ${describeError(err)}`);
       throw memoryOpError("storage", "proposal write failed");
     }
 
@@ -174,7 +175,7 @@ export function createMemoryProposals({ opsContext, sharedOps, store, memoryDbAd
       op: "memory-propose",
       proposalId: proposal.id,
       sharedId: safeId,
-      actor: memoryCtx.userPrincipal || `principal:${agentId}`,
+      actor: decidedBy.actor,
       at: new Date().toISOString(),
     });
     if (!auditOk) throw memoryOpError("storage", "audit failed");
@@ -209,7 +210,7 @@ export function createMemoryProposals({ opsContext, sharedOps, store, memoryDbAd
       result = store.listFor(agentId, { status: q?.status ?? null, limit, poolKeys: reachablePoolKeys(memoryCtx) });
     } catch (err) {
       if (isMemoryOpError(err)) throw err;
-      logger?.warn?.(`memory-ops.proposals.list: listFor failed for agent '${agentId}': ${err?.message || err}`);
+      logger?.warn?.(`memory-ops.proposals.list: listFor failed for agent '${agentId}': ${describeError(err)}`);
       throw memoryOpError("storage", "proposal list failed");
     }
 
@@ -234,7 +235,7 @@ export function createMemoryProposals({ opsContext, sharedOps, store, memoryDbAd
       proposal = store.get(agentId, safeId);
     } catch (err) {
       if (isMemoryOpError(err)) throw err;
-      logger?.warn?.(`memory-ops.proposals.${opName}: store.get failed for agent '${agentId}'/'${safeId}': ${err?.message || err}`);
+      logger?.warn?.(`memory-ops.proposals.${opName}: store.get failed for agent '${agentId}'/'${safeId}': ${describeError(err)}`);
       throw memoryOpError("storage", "proposal read failed");
     }
     if (!proposal || proposal.sharerAgentId !== agentId) throw memoryOpError("not-found", "proposal not found");
@@ -250,7 +251,7 @@ export function createMemoryProposals({ opsContext, sharedOps, store, memoryDbAd
       store.update(proposal);
     } catch (err) {
       if (isMemoryOpError(err)) throw err;
-      logger?.warn?.(`memory-ops.proposals.${opName}: store.update failed for '${proposal.sharerAgentId}'/'${proposal.id}': ${err?.message || err}`);
+      logger?.warn?.(`memory-ops.proposals.${opName}: store.update failed for '${proposal.sharerAgentId}'/'${proposal.id}': ${describeError(err)}`);
       throw memoryOpError("storage", "proposal write failed");
     }
   }
@@ -295,7 +296,7 @@ export function createMemoryProposals({ opsContext, sharedOps, store, memoryDbAd
    * `conflict`. Any refresh failure leaves the proposal `pending`.
    */
   async function accept(proposalId, p, a) {
-    const { agentId, memoryCtx, workspaceDir, archiveDir } = await opsContext.resolve(p, a, { destructive: true });
+    const { agentId, memoryCtx, workspaceDir, archiveDir, decidedBy } = await opsContext.resolve(p, a, { destructive: true });
     const safeId = parseProposalId(proposalId);
 
     // Resolved and authorised first (a foreign proposal still answers
@@ -313,9 +314,9 @@ export function createMemoryProposals({ opsContext, sharedOps, store, memoryDbAd
       // above and the claim must not be applied twice.
       const proposal = loadPending(agentId, memoryCtx, safeId, "accept");
 
-      // throwOnError: a failed lookup is `storage` (proposal stays pending);
+      // A failed lookup throws `storage` (proposal stays pending);
       // only a definite absence marks the proposal stale.
-      const found = await sharedOps.findSharedRow({ agentId, memoryCtx, id: proposal.sharedId, throwOnError: true });
+      const found = await sharedOps.findSharedRow({ agentId, memoryCtx, id: proposal.sharedId });
       let staleReason = null;
       if (!found || !isSharer(found.card, agentId)) staleReason = "shared copy is gone; proposal marked stale";
       else if (found.card.text !== proposal.oldText) staleReason = "shared copy changed since the proposal";
@@ -332,13 +333,13 @@ export function createMemoryProposals({ opsContext, sharedOps, store, memoryDbAd
       try {
         refreshed = await sharedOps.refreshShare({
           agentId, memoryCtx, workspaceDir, archiveDir,
-          card: found.card, newText: proposal.newText, reason: "MemoryOps.proposals.accept",
+          card: found.card, newText: proposal.newText, reason: "MemoryOps.proposals.accept", decidedBy,
         });
       } catch (err) {
         // The proposal stays pending; the error (and its detail naming the
         // ids a partial refresh left behind) reaches the caller unchanged.
         const detail = err?.detail ? ` detail=${JSON.stringify(err.detail)}` : "";
-        logger?.warn?.(`memory-ops.proposals.accept: refresh failed for proposal '${safeId}' (agent '${agentId}', shared copy '${proposal.sharedId}'), left pending: ${err?.code || ""} ${err?.message || err}${detail}`);
+        logger?.warn?.(`memory-ops.proposals.accept: refresh failed for proposal '${safeId}' (agent '${agentId}', shared copy '${proposal.sharedId}'), left pending: ${describeError(err)}${detail}`);
         throw err;
       }
       const { sourceId, sharedId } = refreshed;
@@ -350,7 +351,7 @@ export function createMemoryProposals({ opsContext, sharedOps, store, memoryDbAd
       try {
         saveResolved(accepted, "accept");
       } catch (err) {
-        logger?.warn?.(`memory-ops.proposals.accept: proposal '${safeId}' was applied (new original '${sourceId}', new shared copy '${sharedId}') but recording it as accepted failed: ${err?.message || err}`);
+        logger?.warn?.(`memory-ops.proposals.accept: proposal '${safeId}' was applied (new original '${sourceId}', new shared copy '${sharedId}') but recording it as accepted failed: ${describeError(err)}`);
         throw memoryOpError("storage", "proposal applied but not recorded as accepted", appliedDetail);
       }
 
@@ -358,7 +359,7 @@ export function createMemoryProposals({ opsContext, sharedOps, store, memoryDbAd
         op: "memory-proposal-accept",
         proposalId: safeId,
         resultId: sharedId,
-        actor: memoryCtx.userPrincipal || `principal:${agentId}`,
+        actor: decidedBy.actor,
         at: new Date().toISOString(),
       });
       if (!auditOk) {
@@ -375,7 +376,7 @@ export function createMemoryProposals({ opsContext, sharedOps, store, memoryDbAd
 
   /** Sharer only. Records the rejection (and an optional note); never touches the shared copy. */
   async function reject(proposalId, p, a, opts = {}) {
-    const { agentId, memoryCtx, workspaceDir } = await opsContext.resolve(p, a, { destructive: true });
+    const { agentId, memoryCtx, workspaceDir, decidedBy } = await opsContext.resolve(p, a, { destructive: true });
     const safeId = parseProposalId(proposalId);
 
     let note = null;
@@ -397,7 +398,7 @@ export function createMemoryProposals({ opsContext, sharedOps, store, memoryDbAd
       const auditOk = appendDestructiveOpLog(workspaceDir, {
         op: "memory-proposal-reject",
         proposalId: safeId,
-        actor: memoryCtx.userPrincipal || `principal:${agentId}`,
+        actor: decidedBy.actor,
         at: new Date().toISOString(),
       });
       if (!auditOk) {

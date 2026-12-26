@@ -1,3 +1,4 @@
+import { ownedVaultDigest } from "../lib/obsidian-vault-authority.js";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
@@ -34,8 +35,9 @@ function noteItem(id, text) {
   };
 }
 
-function bundle(bundleId, items) {
+function bundle(dir, bundleId, items) {
   return {
+    vaultDigest: ownedVaultDigest(dir),
     bundle: {
       bundleId,
       status: "pending_user_review",
@@ -57,7 +59,7 @@ describe("Review auto-apply: Freigabe-Hash", () => {
     createOwnedReviewBundle({
       policy,
       bundleId,
-      bundle: bundle(bundleId, [noteItem("rbi-note-001", "Notiz eins: Inhalt"), noteItem("rbi-note-002", "Notiz zwei: Inhalt")]),
+      bundle: bundle(dir, bundleId, [noteItem("rbi-note-001", "Notiz eins: Inhalt"), noteItem("rbi-note-002", "Notiz zwei: Inhalt")]),
     });
     const stored = [];
     const result = await autoApproveAndApplyLowRisk({ vaultPath: dir, autoApplyLowRisk: true }, bundleId, {
@@ -85,7 +87,7 @@ describe("Review auto-apply: Freigabe-Hash", () => {
     const bundleId = `rb-${randomUUID()}`;
     const drifted = noteItem("rbi-note-003", "Original: Inhalt");
     drifted.applyPreview.payload.text = "Manipuliert: Inhalt";
-    createOwnedReviewBundle({ policy, bundleId, bundle: bundle(bundleId, [drifted]) });
+    createOwnedReviewBundle({ policy, bundleId, bundle: bundle(dir, bundleId, [drifted]) });
     const result = await autoApproveAndApplyLowRisk({ vaultPath: dir, autoApplyLowRisk: true }, bundleId, {
       mutationPolicy: policy,
       memoryStore: async () => assert.fail("darf nicht schreiben"),

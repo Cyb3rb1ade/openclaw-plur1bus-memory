@@ -245,7 +245,7 @@ describe("Verdrahtung in engine/", () => {
   const warm = read("engine/recall/warm-recall-path.js");
   const params = read("engine/recall/recall-params.js");
   const tools = read("engine/tools/memory-tools.js");
-  const source = [assembler, warm, params, read("engine/capture/capture-turn.js"), read("engine/store/memory-db.js")].join("\n");
+  const source = [assembler, warm, params, read("engine/capture/capture-turn.js"), read("engine/store/memory-db.js"), read("lib/memory-columns.js")].join("\n");
 
   it("nur der automatische Recall setzt autoRecallPolicy", () => {
     assert.equal((assembler.match(/autoRecallPolicy: autoRecallPolicyOptions,/g) || []).length, 1);
@@ -268,9 +268,9 @@ describe("Verdrahtung in engine/", () => {
     assert.match(source, /if \(normalized\.sessionKey == null\) normalized\.sessionKey = "";/);
   });
 
-  it("CRR und Linse lassen Echos aus", () => {
-    assert.match(source, /if \(autoRecallPolicy\?\.exclusionReason\(memory\)\) return null;/);
-    assert.match(source, /lensMemories\.filter\(\(r\) => !autoRecallPolicy\?\.exclusionReason\(r\.entry\)\)/);
+  it("CRR and Lens receive the echo policy before selection", () => {
+    assert.match(source, /if \(autoRecallPolicy\?\.exclusionReason\(memory\)\) return false;/);
+    assert.match(source, /applySemanticLensToRecall\(ordered, \{[^}]*exclusionReason: autoRecallPolicy\?\.exclusionReason,/);
   });
 
   it("die Kontextgrenze kommt aus event.messages", () => {

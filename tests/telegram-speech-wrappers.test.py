@@ -272,4 +272,53 @@ pathlib.Path(out).write_bytes(b'audio')
   self.audio_paths(r.stdout,['OK_DE'])
   self.assertIn('ERR_PL:generation_failed',r.stderr)
   self.assertEqual([c['body']['text'] for c in self.calls()],['Hallo','FAIL']);self.assertEqual(len(set(c['url'] for c in self.calls())),1)
+ def test_one_line_thinking_block_does_not_swallow_the_answer(self):
+  edge=self.base/'external-tools/edge-tts'
+  edge.write_text('#!/bin/sh\ncat > "$EDGE_ATTEMPT"\nfor last; do :; done\nprintf mp3 > "$last"\n')
+  for agent,ws in AGENTS.items():
+   for text,spoken in [('<thinking>kurz</thinking>\nHallo Eva.\nZweiter Satz.','Hallo Eva.\nZweiter Satz.'),
+                       ('<reasoning>1 < 2</reasoning>Hallo Eva.','Hallo Eva.'),
+                       ('Eins <thinking>a</thinking>zwei <thinking>b</thinking>drei.','Eins zwei drei.'),
+                       ('<thinking>\nlang\n</thinking>\nHallo Eva.','Hallo Eva.')]:
+    with self.subTest(agent=agent,text=text):
+     script=self.base/ws/'skills/telegram-tts-toggle/bin/tts-generate.sh'
+     r=subprocess.run(['bash',str(script),'--stdin','edge-katja',str(self.base/'out.wav')],input=text,text=True,capture_output=True,env=self.env)
+     self.assertEqual(r.returncode,0,r.stderr)
+     self.assertEqual((self.base/'edge-attempt').read_text().strip(),spoken)
+ def test_thinking_is_removed_as_for_elevenlabs(self):
+  edge=self.base/'external-tools/edge-tts'
+  edge.write_text('#!/bin/sh\ncat > "$EDGE_ATTEMPT"\nfor last; do :; done\nprintf mp3 > "$last"\n')
+  cases=[('<thinking>a\nb</thinking> Hallo Eva.','Hallo Eva.'),
+         ('Vorab. <thinking>a\nb</thinking>\nHallo Eva.','Vorab.\nHallo Eva.'),
+         ('<thinking>1 < 2</thinking>Eins. <thinking>c<d\ne</thinking>Zwei.','Eins. Zwei.'),
+         ('<think>a</think> Hallo.\n<analysis>\nb\n</analysis>\nEva.','Hallo.\n\nEva.'),
+         ('<Reasoning effort="high">a<think>b</think>c</Reasoning>Hallo.','Hallo.'),
+         ('Hallo.\n<thinking>nie\ngeschlossen','Hallo.'),
+         ('Rest</thinking> Hallo.','Rest Hallo.'),
+         ('<extended-thinking>a\nb</extended-thinking> Hallo.','Hallo.'),
+         ('1 < 2 und <3, sagt der thinking man.','1 < 2 und <3, sagt der thinking man.')]
+  lib=(ROOT/'lib/speechText.js').as_uri()
+  r=subprocess.run(['node','--input-type=module','-e','const {prepareSpeechText}=await import(process.argv[1]);console.log(JSON.stringify(JSON.parse(process.argv[2]).map((t)=>prepareSpeechText(t).text)))',lib,json.dumps([text for text,_ in cases])],text=True,capture_output=True)
+  self.assertEqual(json.loads(r.stdout),[spoken for _,spoken in cases],r.stderr)
+  # Only the shell knows the heading of a thinking section.
+  cases+=[('## Thinking\nabc\n\nHallo.','Hallo.'),
+          ('## Plan\n\nHallo.','## Plan\n\nHallo.')]
+  for agent,ws in AGENTS.items():
+   for text,spoken in cases:
+    with self.subTest(agent=agent,text=text):
+     script=self.base/ws/'skills/telegram-tts-toggle/bin/tts-generate.sh'
+     r=subprocess.run(['bash',str(script),'--stdin','edge-katja',str(self.base/'out.wav')],input=text,text=True,capture_output=True,env=self.env)
+     self.assertEqual(r.returncode,0,r.stderr)
+     self.assertEqual((self.base/'edge-attempt').read_text(),spoken)
+   (self.base/'edge-attempt').unlink()
+   r=subprocess.run(['bash',str(script),'--stdin','edge-katja',str(self.base/'out.wav')],input='<think>nur\nGedanken</think>',text=True,capture_output=True,env=self.env)
+   self.assertEqual(r.returncode,1)
+   self.assertFalse((self.base/'edge-attempt').exists())
+ def test_list_voices_names_the_edge_voice_that_is_used(self):
+  for agent,ws in AGENTS.items():
+   folder=self.base/ws/'skills/telegram-tts-toggle/bin'
+   used=dict(re.findall(r'(edge-[a-z]+)\)\s+EDGE_VOICE="([^"]+)"',(folder/'tts-generate.sh').read_text()))
+   r=subprocess.run(['bash',str(folder/'tts-manager.sh'),'list-voices',agent],text=True,capture_output=True,env=self.env)
+   self.assertEqual(r.returncode,0,r.stderr)
+   self.assertEqual(dict(re.findall(r'(edge-[a-z]+)\s.*\(([^)]+)\)',r.stdout)),used)
 if __name__=='__main__':unittest.main(verbosity=2)

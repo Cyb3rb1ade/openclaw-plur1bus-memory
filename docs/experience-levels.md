@@ -16,7 +16,7 @@ Was jede Stufe enthält:
 - **Aware:** `autoCapture`, `autoRecall`, `neo`, `temporalContext`, `decisionTrace` und die Recall-Zusätze ohne LLM (`recall.scopeArm`, `recall.neighborExpansion`, `recall.chronologicalGrouping`, `recall.relativeFreshness`). Diese vier Zusätze sind ungemessen. Aus sind Reranker (der Aufruf wird übersprungen), Recall-Filter, Semantic Lens, Anfrage-Verfeinerung, semantische Verdichtung, Gesprächs-Reaktivierung und alle LLM-Funktionen im Hintergrund.
 - **Accurate:** zusätzlich `reranker`, `semanticLens`, `recall.queryRefinement`, `recall.decisionFilter` (Standard an, nur mit Decision-Route).
 - **Active:** zusätzlich `merging`, `dailyConsolidation`, `emotion.t3`, `schicht15` (mit `maxPromotionsPerRun` 8, solange der Wert nicht ausdrücklich gesetzt ist), `criticalPush`, `conversationReactivationRecall`, `dreamEcho`, `continuityEngine`, `replyOutcomeTracking`, `contradictionDisclosure`.
-- **Alive:** zusätzlich `skillMiner` (nur mit Skill-Workshop), `personaVoice` (nur mit `skillMiner`), `afterthought`, `metaCognition`, `reactionNudge`, `recall.semanticCompression`, `obsidianBridge` mit Morgen- und Abend-Review (nur mit konfiguriertem Vault).
+- **Alive:** zusätzlich `skillMiner` (nur mit Skill-Workshop), `personaVoice` (nur mit `skillMiner`), `afterthought`, `metaCognition`, `reactionNudge`, `recall.semanticCompression`, `obsidianBridge` mit Morgen- und Abend-Review (nur mit konfiguriertem Vault: `obsidianBridge.vaultPath` oder ein Eintrag mit Pfad in `obsidianBridge.workspaces`). Den Bridge-Dienst selbst (Spiegel, Dashboards, Sync) steuern `obsidianBridge.enabled` und `obsidianBridge.watch`. Er läuft unabhängig von der Stufe; die Stufe betrifft die Reviews und den Vault-Export.
 
 Nie Teil einer Stufe sind die 23 geschützten Schalter (`GUARDED_SETTING_IDS`), Auto-Apply, Obsidian-Schreibrechte, Reranker-Anbieter, Schlüssel und `baseUrl`, `embedding.cleanText.contextual`, `recall.adaptiveWidth.mode`, `dreaming.enabled`, die löschende Garbage Collection und die Vertraulichkeitsprüfung für Gruppen. Ohne LLM-Urteil gilt dort weiter: im Zweifel nicht freigeben.
 
@@ -48,7 +48,7 @@ Jobs prüfen zur Laufzeit die Stufe des Agenten und beenden sich bei zu niedrige
 | immer | `embedding-drain`, `gc-run`, `reminder-dispatch`, `consolidate-daily` (Neo-Aufbewahrung, Index- und Vektorpflege, Graph-Prune und LanceDB-Optimize laufen auf jeder Stufe; die LLM-Verdichtung und die Konfliktauflösung darin erst ab Active) |
 | Accurate | `discover-semantic-links` für den privaten Semantic-Lens-Index, auch ohne Obsidian |
 | Active | `emotion-refine`, `post-turn-refine`, `supersession-scan`, `classify-recent`, `auto-accept-stale`, `rem-dream`, `episodes-rebuild`, `light-dream` |
-| Alive | `skill-miner`, `skill-benefit-backfill`, `persona-evolve`, `afterthought`, `meta-reflect`, `feedback-report`, `proactive-check`, die Reviews und der optionale Obsidian-Export von `discover-semantic-links` (nur mit Vault) |
+| Alive | `skill-miner`, `skill-benefit-backfill`, `persona-evolve`, `afterthought`, `meta-reflect`, `feedback-report`, `proactive-check`, die Reviews und der optionale Obsidian-Export von `discover-semantic-links` (nur mit Vault, nach der Stufe des Agenten) |
 
 ## Wählen
 

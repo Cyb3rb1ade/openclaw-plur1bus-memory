@@ -89,3 +89,9 @@ Die Karte "Lokale Instanz" (Reiter Embedding) erscheint nur, wenn `localInferenc
 - `plur1bus.instance.admin` (`operator.admin`): geschlossene Operationen `add`, `remove`, `update`, `acknowledge-egress`, `revoke-egress`, `profile-add`, `profile-remove`, `set-use`, `probe`, `install`, `cancel-install`, `uninstall`, `start`, `stop`, `restart`, `set-local`, dazu für den Medienraum `acknowledge-media-egress`, `revoke-media-egress`, `set-endpoint-media`, `set-litert` und `store-media-canary`. Unbekannte Felder, falsche Typen und Werte außerhalb der Mengen ergeben `denied_value`.
 
 Sicherheit und Download-Hosts: `docs/security-local-inference.md`. Einstellungen: `docs/configuration.md`. Embedding-Ziel: `docs/reembedding.md`. Medienraum: `docs/media-space.md`.
+
+### Konfigurationswechsel und belegte Plätze
+
+Ändern sich Modell, Referenz oder Schwellenwert, prüft die Instanz die neue Konfiguration vor der Verwendung erneut. Wartende Aufträge prüfen ihr Ziel nach der Platzvergabe. Wartezeit und Wiederholungsversuch teilen sich dieselbe Frist. Die planmäßige Probe wartet bei einem belegten seriellen Platz bis zum nächsten Durchgang.
+
+Der lokale Vision-Platz benötigt auch nach einer Konfigurationsänderung die aktivierte Bildbeschreibung. Der Medienplatz verwendet nur LiteRT-Modelle für Embeddings. Stoppe den Platz vor dem Entfernen des verwendeten Profils. Meldet die Instanz `removed_audit_failed`, hat sie den Endpunkt entfernt und konnte den Protokolleintrag nicht speichern.

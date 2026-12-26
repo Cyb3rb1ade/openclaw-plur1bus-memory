@@ -19,7 +19,6 @@
 import {
   existsSync,
   mkdirSync,
-  readFileSync,
   readdirSync,
   statSync,
   unlinkSync,
@@ -27,14 +26,16 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { resolveInside } from "../lib/sql-safety.js";
+import { openclawStateDir, readHostConfigFile } from "../lib/store-location.js";
+import { parseScriptArgs } from "./lib/cli-args.mjs";
+import { isMain } from "./lib/is-main.mjs";
 
 const HEALTH_DIR = ".healthcheck";
 const TEMP_PREFIX = ".verify-";
 
 /**
- * Resolves OPENCLAW_HOME from the environment, then a configured path inside
+ * Resolves the state directory from the environment, then a configured path inside
  * ~/.openclaw/openclaw.json, then ~/.openclaw.
  *
  * @param {NodeJS.ProcessEnv} env
@@ -42,33 +43,17 @@ const TEMP_PREFIX = ".verify-";
  * @throws if HOME cannot be determined or openclaw.json cannot be parsed
  */
 export function resolveOpenclawHome(env = process.env) {
-  if (env.OPENCLAW_HOME) {
-    return resolve(env.OPENCLAW_HOME);
-  }
-
   const home = env.HOME || homedir();
+  if (env.OPENCLAW_HOME || env.OPENCLAW_STATE_DIR || env.OPENCLAW_PROFILE) return openclawStateDir(env, home);
+
   if (!home) {
     throw new Error("cannot determine user home directory");
   }
 
   const defaultPath = resolve(home, ".openclaw");
-  const configPath = resolve(defaultPath, "openclaw.json");
-  if (existsSync(configPath)) {
-    let cfg;
-    try {
-      cfg = JSON.parse(readFileSync(configPath, "utf8"));
-    } catch (err) {
-      throw new Error(`failed to parse openclaw.json: ${err.message}`);
-    }
-    const configured =
-      cfg && typeof cfg === "object" &&
-      (cfg.openclawHome || cfg.home || cfg.path);
-    if (typeof configured === "string" && configured.length > 0) {
-      return resolve(defaultPath, configured);
-    }
-  }
-
-  return defaultPath;
+  const cfg = readHostConfigFile(defaultPath, resolve(defaultPath, "openclaw.json"), { allowInclude: true });
+  const configured = cfg?.openclawHome || cfg?.home || cfg?.path;
+  return typeof configured === "string" && configured.length > 0 ? resolve(defaultPath, configured) : defaultPath;
 }
 
 /**
@@ -180,12 +165,10 @@ export async function run(options = {}) {
   }
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
-  let env = process.env;
-  const openclawHomeIndex = process.argv.indexOf("--openclaw-home");
-  if (openclawHomeIndex !== -1 && process.argv[openclawHomeIndex + 1]) {
-    env = { ...process.env, OPENCLAW_HOME: process.argv[openclawHomeIndex + 1] };
-  }
+if (isMain(import.meta.url)) {
+  const { values } = parseScriptArgs(process.argv.slice(2), { "openclaw-home": { type: "string" } });
+  // The named directory goes before OPENCLAW_STATE_DIR of the environment.
+  const env = values["openclaw-home"] ? { ...process.env, OPENCLAW_HOME: values["openclaw-home"], OPENCLAW_STATE_DIR: "" } : process.env;
 
   run({ env }).then((result) => process.exit(result.exitCode)).catch((err) => {
     console.error("[workspace-writer] unexpected error:", err.message);

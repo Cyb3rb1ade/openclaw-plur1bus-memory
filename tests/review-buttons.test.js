@@ -1,8 +1,10 @@
 import { createReviewQuestions } from "../adapter/openclaw/review-questions.js";
 import { test } from "node:test";
+import { execFileSyncBounded } from "./helpers/run-sync.js";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { buildRemPartitions } from "../lib/dreaming/rem-dream.js";
 import { createNeoStore } from "../lib/neo-arch.js";
@@ -34,7 +36,7 @@ function fixture({ count = 1, hints = 0, long = false, review = {}, fail = false
     const pair = ["Alpha", "Alpha"].map(text => ({
       id: randomUUID(), text: text + i + (long ? "x".repeat(900) : ""), status: "active",
       agentId, storedBy: agentId, scope: "agent-private", epistemicStatus: "trusted",
-      sourceMessageRole: "user", vector: [1, 0], category: "fact", createdAt: now,
+      origin: "dm", sourceMessageRole: "user", vector: [1, 0], category: "fact", createdAt: now,
     }));
     rows.push(...pair);
     actions.push({
@@ -55,7 +57,7 @@ function fixture({ count = 1, hints = 0, long = false, review = {}, fail = false
     async update({ where, values }) { Object.assign(rows.find(row => where.includes(row.id)), values); return { rowsUpdated: 1 }; },
     query() { return { where(sql) { return { toArray: async () => rows.filter(row => sql.includes(row.id)) }; } }; },
   };
-  const cfg = { language: "de", review };
+  const cfg = { language: "de", review, recall: { contextWeighting: { owners: { [agentId]: ["telegram:42"] } } } };
   let writes = 0;
   const ctx = {
     cfg, baseDbPath, workspacePolicyGuard: { decision: () => ({ allowed: true }) },
@@ -76,6 +78,8 @@ function fixture({ count = 1, hints = 0, long = false, review = {}, fail = false
   const restart = () => {
     ctx.modelReview = createModelReview({ cfg, baseDbPath, review: async (_, draft, authorize) => {
       if (!authorize) return long ? "y".repeat(1600) : "private preview";
+      if (ctx.beforeAuthorization) await ctx.beforeAuthorization();
+      if (ctx.readFailure) throw new Error("temporary read failure");
       authorize();
       writes++;
       return "done";
@@ -160,6 +164,136 @@ test("model cards survive restarts, expose no command, and require the bound pee
   await Promise.all([f.tap(f.messages[1]), f.tap(f.messages[1])]);
   assert.equal(f.writes(), 1);
   assert.equal(readFileSync(join(dir, agentId + ".pending.json"), "utf8"), "[]");
+});
+
+for (const stage of ["queue", "model", "merge"]) test("a failed read permits one retry after restart: " + stage, async () => {
+  const f = fixture();
+  if (stage === "merge") await f.buttons.pushMerges(agentId, f.ids);
+  else await f.propose();
+  const [card] = f.messages;
+  const path = join(f.ctx.baseDbPath, "_reviews", agentId + ".pending.json");
+  const before = stage === "queue" && readFileSync(path);
+  const withDb = f.ctx.pool.withDb;
+  if (stage === "queue") writeFileSync(path, "{");
+  if (stage === "model") f.ctx.readFailure = true;
+  if (stage === "merge") f.ctx.pool.withDb = () => { throw new Error("read failure"); };
+  await f.tap(card);
+  assert.equal(f.writes(), 0);
+  assert.equal(f.rows[0].status, "active");
+  if (before) writeFileSync(path, before);
+  f.ctx.readFailure = false;
+  f.ctx.pool.withDb = withDb;
+  const replies = await Promise.all([f.tap(card), f.tap(card)]);
+  assert.equal(replies.filter(reply => /Angenommen|done/.test(reply.text)).length, 1);
+  assert.match((await f.tap(card)).text, /Abgelaufen/);
+  if (stage === "merge") assert.equal(f.rows[0].status, "archived");
+  else assert.equal(f.writes(), 1);
+});
+
+test("another process cannot claim a page while its continuation is being sent", async () => {
+  const f = fixture({ long: true });
+  await f.propose();
+  const [first] = f.messages;
+  const started = Promise.withResolvers(), receipt = Promise.withResolvers();
+  f.ctx.host.capabilities.reviewTransport.owner = () => ({ memoryCtx: f.c, send(m) {
+    started.resolve(m);
+    return receipt.promise;
+  } });
+  const click = f.tap(first);
+  await started.promise;
+  try {
+    const event = { payload: first.buttons[0][0].callback_data.slice(6), senderId, chatId: senderId, accountId };
+    execFileSyncBounded(process.execPath, ["--input-type=module", "-e", `
+      import assert from "node:assert/strict";
+      import { createReviewButtons } from "./engine/commands/review-buttons.js";
+      const route = { memoryCtx: ${JSON.stringify(f.c)} };
+      const buttons = createReviewButtons({
+        cfg: { language: "de" }, baseDbPath: ${JSON.stringify(f.ctx.baseDbPath)},
+        host: { capabilities: { reviewTransport: { owner: () => route } } },
+        workspacePolicyGuard: { decision: () => ({ allowed: true }) },
+        modelReview: { run() { assert.fail("duplicate dispatch"); } },
+      });
+      assert.equal((await buttons.click(${JSON.stringify(event)})).retry, true);
+    `], { stdio: "inherit" });
+  } finally {
+    receipt.resolve(true);
+    await click;
+  }
+  assert.match((await f.tap(first)).text, /Abgelaufen/);
+});
+
+test("a typed rejection during the button read wins before authorization", async () => {
+  const f = fixture();
+  await f.propose();
+  const started = Promise.withResolvers(), resume = Promise.withResolvers();
+  f.ctx.beforeAuthorization = () => { started.resolve(); return resume.promise; };
+  const click = f.tap(f.messages[0]);
+  await started.promise;
+  const [entry] = JSON.parse(readFileSync(join(f.ctx.baseDbPath, "_reviews", agentId + ".pending.json")));
+  const reply = await f.ctx.modelReview.run(f.c, ["reject", entry.id]);
+  resume.resolve();
+  await click;
+  assert.match(reply.text, /rejected/);
+  assert.equal(f.writes(), 0);
+  assert.doesNotMatch(f.audit(), /approved/);
+});
+
+for (const ok of [true, false]) test("a timed-out page remains reserved until delivery settles, ok=" + ok, async t => {
+  const f = fixture({ long: true });
+  await f.propose();
+  const started = Promise.withResolvers(), receipt = Promise.withResolvers();
+  let deliveries = 0;
+  f.ctx.host.capabilities.reviewTransport.owner = () => ({ memoryCtx: f.c, send(m) {
+    deliveries++;
+    started.resolve(m);
+    return receipt.promise;
+  } });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const click = f.tap(f.messages[0]);
+  const next = await started.promise;
+  t.mock.timers.tick(5000);
+  await assert.rejects(click, { code: "ETIMEOUT" });
+  assert.equal((await f.tap(f.messages[0])).retry, true);
+  assert.equal(deliveries, 1);
+  receipt.resolve(ok);
+  await new Promise(resolve => setImmediate(resolve));
+  f.ctx.host.capabilities.reviewTransport.owner = () => ({ memoryCtx: f.c, send(m) { f.messages.push(m); } });
+  await f.tap(f.messages[0]);
+  assert.equal(f.messages.length, ok ? 1 : 2);
+  await f.tap(ok ? next : f.messages[1]);
+  assert.equal(f.writes(), 1);
+});
+
+test("V2-21/N15-2-12/N15-5-2 non-rejectable resumption card omits No hint and preserves ticket on Nein", async () => {
+  const f = fixture();
+  const [id] = f.ids;
+  const { reviewPage } = await runMergeReview(f.ctx, f.c, ["preview", id], "en", {});
+  const result = await runMergeReview(f.ctx, f.c, ["accept", reviewPage.pending.nonce], "en", reviewPage);
+  assert.match(result.text, /Accepted/);
+  const path = join(f.ownerDir, "merge-reviews", id + ".jsonl");
+  writeFileSync(path, readFileSync(path, "utf8").split("\n")[0] + "\n");
+  await f.buttons.pushMerges(agentId, f.ids);
+  assert.deepEqual(f.messages[0].buttons[0].map(b => b.text), ["✅ Übernehmen"]);
+
+  // Question channel (Discord / non-Telegram) with canReject: false:
+  const fq = fixture();
+  const { dispatch, messages: qMessages, c: dc } = privateTurn(fq, "discord");
+  const [qid] = fq.ids;
+  const qPage = (await runMergeReview(fq.ctx, dc, ["preview", qid], "en", {})).reviewPage;
+  assert.match((await runMergeReview(fq.ctx, dc, ["accept", qPage.pending.nonce], "en", qPage)).text, /Accepted/);
+  const qPath = join(fq.ownerDir, "merge-reviews", qid + ".jsonl");
+  writeFileSync(qPath, readFileSync(qPath, "utf8").split("\n")[0] + "\n");
+  await fq.buttons.pushMerges(agentId, fq.ids, dc);
+  await dispatch("hello");
+  assert.equal(qMessages.length, 1);
+  assert.doesNotMatch(qMessages[0].text, /Nein verwirft den Vorschlag|No rejects the proposal/);
+  assert.deepEqual(qMessages[0].presentation.blocks[0].buttons.map(b => b.label), ["Ja"]);
+  const ref = qMessages[0].text.match(/\[PLUR1BUS ([a-f0-9]{16})\]/)[1];
+  // Sending "No" must return retry: true (ticket kept alive) so a subsequent "Yes" still completes.
+  await dispatch("Nein " + ref);
+  assert.match(qMessages.at(-1).text, /nicht mehr verworfen|no longer be rejected/i);
+  await dispatch("Ja " + ref);
+  assert.match(qMessages.at(-1).text, /Angenommen|Accepted/);
 });
 
 test("merge pages are one-use, a replay cannot reopen the proposal", async () => {
@@ -296,26 +430,31 @@ test("button rejection invalidates the independent typed approval token too", as
   assert.equal(f.writes(), 0);
 });
 
-function privateTurn(f, channel, { session = "direct" } = {}) {
-  const accountId = "default";
-  const sessionKey = session === "main" ? "agent:reviewer:main" : "agent:reviewer:" + channel + ":default:direct:42";
+function privateTurn(f, channel, { session = "direct", withId = false, allowed = false, accountId = "default", kinds = [] } = {}) {
+  const sessionKey = session === "main" ? "agent:reviewer:main" : "agent:reviewer:" + channel + ":" + accountId + ":direct:42";
   const c = resolveMemoryRequestContext({
     agentId, channel, accountId, sessionKey, userId: senderId, chatId: senderId, chatKind: "private",
     workspaceDir: f.c.workspaceDir, conversationPrincipal: "proved",
   });
   const api = { config: {
-    channels: { [channel]: { accounts: { default: { defaultTo: senderId } } } },
+    channels: { [channel]: { accounts: { [accountId]: { defaultTo: senderId, ...(allowed ? { allowFrom: [senderId] } : {}) } } } },
     bindings: [{ agentId, match: { channel, accountId } }],
   } };
-  if (channel === "webchat") f.ctx.cfg.recall = { contextWeighting: { owners: { [agentId]: ["webchat:42"] } } };
+  if (channel === "discord") {
+    delete f.ctx.cfg.recall;
+    for (const row of f.rows) row.sessionKey = sessionKey;
+  }
+  // The owner list may spell the agent differently from the host.
+  if (channel === "webchat") f.ctx.cfg.recall = { contextWeighting: { owners: { [agentId.toUpperCase()]: ["webchat:42"] } } };
   const host = { runtime: { agent: { resolveAgentWorkspaceDir: () => c.workspaceDir } }, logger: f.ctx.host.logger };
   const transport = createReviewQuestions({ api, host, cfg: f.ctx.cfg, reviewButtons: f.buttons,
     resolveRegisteredMemoryContext: async () => c });
   f.ctx.host.capabilities.reviewTransport = transport;
   const messages = [];
-  const send = m => { messages.push(m); return true; };
+  const send = m => { messages.push(m); return withId ? { messageId: "card-" + messages.length } : true; };
   const hook = { dispatchKind: "agent", dispatcher: {
-    sendBlockReply: send, sendFinalReply: send, getQueuedCounts: () => ({ final: messages.length }),
+    sendBlockReply(m) { kinds.push("block"); return send(m); },
+    sendFinalReply(m) { kinds.push("final"); return send(m); }, getQueuedCounts: () => ({ final: messages.length }),
   } };
   const dispatch = (body, patch = {}) => transport.dispatch({
     ctx: { ChatType: "direct", Provider: channel, AccountId: accountId, SenderId: senderId, CommandAuthorized: true,
@@ -323,7 +462,7 @@ function privateTurn(f, channel, { session = "direct" } = {}) {
       RawBody: body, ...patch },
     runId: "turn", sessionKey, sendPolicy: "allow",
   }, hook);
-  return { c, api, dispatch, transport, messages };
+  return { c, api, dispatch, transport, messages, hook };
 }
 
 test("plain replies need the exact private page. Model text, groups and stale pages cannot confirm", async () => {
@@ -358,39 +497,23 @@ test("plain replies need the exact private page. Model text, groups and stale pa
   assert.equal(transport.active(c), null);
 });
 
-test("app fallback defers a merge to the authorized workspace, binds the device, and supports a typed No", async () => {
+for (const channel of ["webchat", "discord"]) test(channel + " without private block delivery consumes no merge or model proposal", async () => {
   const f = fixture();
-  const { dispatch, messages } = privateTurn(f, "webchat", { session: "main" });
+  const { dispatch, messages, c, api } = privateTurn(f, channel, { session: channel === "webchat" ? "main" : "direct" });
+  if (channel === "discord") api.config.channels.discord.streaming = { mode: "progress", block: { enabled: true } };
   await f.buttons.pushMerges(agentId, f.ids, f.c);
-  for (const patch of [{ GatewayClientScopes: ["operator.read"] }, { ApprovalReviewerDeviceId: "" },
-    { SenderId: "7" }, { ChatType: "group" }]) await dispatch("hello", patch);
-  assert.equal(messages.length, 0);
   await dispatch("hello");
-  assert.equal(messages.length, 1);
-  const ref = messages[0].text.match(/\[PLUR1BUS ([a-f0-9]{16})\]/)[1];
-  await dispatch("Nein " + ref, { ApprovalReviewerDeviceId: "different" });
-  const receipt = join(f.ownerDir, "merge-reviews", [...f.ids][0] + ".jsonl");
-  assert.throws(() => readFileSync(receipt), { code: "ENOENT" });
-  await dispatch("Nein " + ref);
-  assert.match(readFileSync(receipt, "utf8"), /rejected/);
-  await dispatch("hello");
-  assert.equal(messages.length, 3);
-  assert.equal(f.writes(), 0);
-});
-
-test("an app review in the main session needs a mapped owner and a live authenticated device", async () => {
-  const f = fixture();
-  const { dispatch, messages, c } = privateTurn(f, "webchat", { session: "main" });
-  await dispatch("hello");
-  await f.ctx.modelReview.propose({ memoryCtx: c, tool: "memory_forget",
+  const reply = await f.ctx.modelReview.propose({ memoryCtx: c, tool: "memory_forget",
     memoryId: f.actions[0].id, revision: "v1" }, f.buttons.pushModel);
-  const cmd = messages[0].presentation.blocks[0].buttons[0].action.command;
-  await dispatch(cmd, { ApprovalReviewerDeviceId: "different" });
+  assert.equal(messages.length, 0);
+  assert.match(reply.content[0].text, /review-op/);
+  assert.equal(existsSync(join(f.ownerDir, "merge-reviews", [...f.ids][0] + ".push")), false);
   assert.equal(f.writes(), 0);
-  await dispatch(cmd);
-  assert.equal(f.writes(), 1);
-  f.ctx.cfg.recall.contextWeighting.owners = {};
-  assert.equal(f.ctx.modelReview.canPropose(c), false);
+  if (channel === "discord") {
+    api.config.channels.discord.streaming.mode = "off";
+    await dispatch("hello");
+    assert.equal(messages.length, 1);
+  }
 });
 
 test("fallback queues cannot move between workspaces or send a second copy after a restart", async () => {
@@ -427,4 +550,306 @@ test("the app does not pick up a legacy waiting ticket for a similarity note", a
   await f.buttons.pushMerges(agentId, f.ids, f.c);
   await dispatch("hello");
   assert.equal(messages.length, 0);
+});
+
+for (const model of [true, false]) test((model ? "review-op" : "merge") + " binds quoted answers to the sent message and uses a neutral expiry", async () => {
+  const f = fixture();
+  const { dispatch, messages, c } = privateTurn(f, "discord", { withId: true, allowed: true });
+  if (!model) await f.buttons.pushMerges(agentId, f.ids, f.c);
+  await dispatch("hello");
+  if (model) await f.ctx.modelReview.propose({ memoryCtx: c, tool: "memory_forget",
+    memoryId: f.actions[0].id, revision: "v1" }, f.buttons.pushModel);
+  const ReplyToBody = messages[0].text;
+  await dispatch("Nein", { ReplyToId: "copy", ReplyToBody });
+  await dispatch("Nein", { ReplyToId: "card-1", ReplyToBody });
+  assert.match(messages.at(-1).text, /abgelehnt/i);
+  await dispatch("Nein", { ReplyToId: "card-1", ReplyToBody });
+  assert.match(messages.at(-1).text, /Abgelaufen/);
+  assert.doesNotMatch(messages.at(-1).text, /neueste Review/);
+});
+
+for (const model of [true, false]) test((model ? "review-op" : "merge") + " still accepts an authorized Discord DM without allowFrom when morning buttons are off", async () => {
+  const f = fixture();
+  f.ctx.cfg.review.morningButtons = false;
+  const { dispatch, messages, c } = privateTurn(f, "discord");
+  if (!model) await f.buttons.pushMerges(agentId, f.ids, f.c);
+  await dispatch("hello");
+  if (model) await f.ctx.modelReview.propose({ memoryCtx: c, tool: "memory_forget",
+    memoryId: f.actions[0].id, revision: "v1" }, f.buttons.pushModel);
+  assert.equal(messages.length, 1);
+  const no = messages[0].presentation.blocks[0].buttons[1].action.command;
+  assert.equal((await dispatch(no)).handled, true);
+  assert.match(messages.at(-1).text, /abgelehnt/i);
+});
+
+for (const model of [true, false]) test((model ? "review-op" : "merge") + " matches the v7.29.3 private dispatcher with morning buttons off", async () => {
+  // v7.29.3 sends pages as blocks, accepts a quoted card by reference and
+  // returns a final result on rejection. No outbound allowFrom is required.
+  for (const accountId of ["work-", "auto", "last", "default"]) {
+    const f = fixture({ review: { morningButtons: false }, long: true });
+    const kinds = [];
+    const { dispatch, messages, c } = privateTurn(f, "discord", { accountId, withId: true, kinds });
+    if (!model) await f.buttons.pushMerges(agentId, f.ids, f.c);
+    // A morning reference is ordinary input to the 7.29.3 dispatcher.
+    await dispatch("Ja m0123456789abcdef");
+    if (model) await f.ctx.modelReview.propose({ memoryCtx: c, tool: "memory_forget",
+      memoryId: f.actions[0].id, revision: "v1" }, f.buttons.pushModel);
+    assert.deepEqual(kinds, ["block"], accountId);
+    assert.match(messages[0].text, /Nächste Seite/);
+    const next = await dispatch("Ja", { ReplyToId: "quote", ReplyToBody: messages[0].text + "\n[PLUR1BUS m0123456789abcdef]" });
+    assert.equal(next.queuedFinal, true);
+    assert.deepEqual(kinds, ["block", "block"]);
+    assert.equal(await dispatch("Ja m0123456789abcdef"), undefined);
+    const result = await dispatch(messages[1].presentation.blocks[0].buttons[1].action.command);
+    assert.deepEqual(result.queuedFinal, { messageId: "card-3" });
+    assert.deepEqual(kinds, ["block", "block", "final"]);
+    assert.match(messages[2].text, /abgelehnt/i);
+  }
+});
+
+test("buttons off ignores morning references with merge and model handlers active", async () => {
+  const { buttons, c } = fixture({ review: { morningButtons: false } });
+  for (const action of ["p", "r"]) {
+    assert.equal(await buttons.click({ payload: action + ":m" + "a".repeat(48) }), null);
+    assert.ok((await buttons.click({ payload: action + ":" + "a".repeat(48) })).text);
+  }
+  assert.equal(await buttons.question({ memoryCtx: { ...c, channel: "discord" } }, { ref: "m" + "a".repeat(16), yes: true }), null);
+});
+
+test("manual list, preview and rejection exclude other DMs in the same partition", async () => {
+  for (const account of ["one", "group"]) {
+    const f = fixture();
+    const [id] = f.ids;
+    const run = async (...args) => (await runMergeReview(f.ctx, f.c, args)).text;
+    for (const row of f.rows) row.sessionKey = "agent:reviewer:telegram:" + account + ":direct:77";
+    assert.doesNotMatch(await run("list"), new RegExp(id));
+    assert.doesNotMatch(await run("preview", id), /Alpha|merges accept/);
+    assert.doesNotMatch(await run("reject", id), /Rejected/);
+    for (const row of f.rows) row.sessionKey = sessionKey;
+    assert.match(await run("preview", id), /Alpha/);
+  }
+});
+
+test("merge summary filters before reserving markers and rechecks every rejection", async () => {
+  const f = fixture({ count: 8 });
+  const ids = [...f.ids];
+  const foreign = index => { for (const row of f.rows.slice(index * 2, index * 2 + 2)) row.sessionKey = "agent:reviewer:telegram:one:dm:77"; };
+  foreign(6);
+  foreign(7);
+  await f.buttons.pushMerges(agentId, f.ids);
+  assert.match(f.messages[0].text, /6/);
+  const review = id => join(f.ownerDir, "merge-reviews", id);
+  assert.throws(() => statSync(review(ids[6] + ".push")), { code: "ENOENT" });
+  foreign(0);
+  await f.tap(f.messages[0], 1);
+  assert.throws(() => statSync(review(ids[0] + ".jsonl")), { code: "ENOENT" });
+  assert.match(readFileSync(review(ids[1] + ".jsonl"), "utf8"), /rejected/);
+});
+
+test("Telegram model ticket can be consumed before receipt and never reappears", async () => {
+  const f = fixture();
+  let card, result;
+  f.ctx.host.capabilities.reviewTransport.owner = () => ({ memoryCtx: f.c, async send(message) {
+    card = message;
+    result = await f.tap(card);
+    return { messageId: "late" };
+  } });
+  await f.propose();
+  assert.equal(f.writes(), 1, result?.text);
+  assert.match((await f.tap(card)).text, /Abgelaufen/);
+  assert.equal(f.writes(), 1);
+});
+
+for (const ok of [true, false]) test("Telegram merge ticket follows late delivery, ok=" + ok, async t => {
+  const f = fixture();
+  const started = Promise.withResolvers(), receipt = Promise.withResolvers();
+  f.ctx.host.capabilities.reviewTransport.owner = () => ({ memoryCtx: f.c, send(m) { started.resolve(m); return receipt.promise; } });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const delivery = f.buttons.pushMerges(agentId, f.ids);
+  const card = await started.promise;
+  t.mock.timers.tick(5000);
+  await delivery;
+  receipt.resolve(ok);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match((await f.tap(card, 1)).text, ok ? /abgelehnt/i : /Abgelaufen/);
+});
+
+test("broken tickets neither block another agent's pickup nor stop expiry", async t => {
+  const f = fixture();
+  const { dispatch, messages } = privateTurn(f, "discord");
+  await f.buttons.pushMerges(agentId, f.ids, f.c);
+  const dir = join(f.ctx.baseDbPath, "_reviews", "buttons");
+  const broken = join(dir, "0".repeat(64) + ".json");
+  writeFileSync(broken, '{"agentId":"foreign-private"');
+  await dispatch("hello");
+  assert.equal(messages.length, 1);
+  t.mock.method(Date, "now", () => f.now + DAY * 2);
+  await f.buttons.expire(f.c);
+  assert.deepEqual(readdirSync(dir), ["0".repeat(64) + ".json"]);
+  assert.ok(f.warnings.length >= 2);
+  assert.doesNotMatch(f.warnings.join(" "), /foreign-private/);
+});
+
+test("Telegram cards require inline buttons in the effective private bot account", async () => {
+  for (const capabilities of [{ inlineButtons: "group" }, { inlineButtons: "off" }, ["other"]]) {
+    const f = fixture();
+    const telegram = { capabilities: { inlineButtons: "all" }, accounts: { one: { capabilities } } };
+    const { owner } = f.ctx.host.capabilities.reviewTransport;
+    const transport = createReviewQuestions({ api: { config: { channels: { telegram } } }, cfg: f.ctx.cfg, host: f.ctx.host });
+    f.ctx.host.capabilities.reviewTransport = { ...transport, owner };
+    await f.buttons.pushMerges(agentId, f.ids);
+    assert.equal(f.messages.length, 0);
+    assert.equal(existsSync(join(f.ownerDir, "merge-reviews", [...f.ids][0] + ".push")), false);
+    assert.match((await f.propose()).content[0].text, /review-op/);
+    telegram.accounts.one.capabilities = { inlineButtons: "dm" };
+    await f.buttons.pushMerges(agentId, f.ids);
+    assert.equal(f.messages.length, 1);
+  }
+});
+
+test("legacy DM merge list, preview, confirmation and bulk rejection require the proved owner each time", async () => {
+  const f = fixture({ count: 6 });
+  const [id] = f.ids;
+  const owners = f.ctx.cfg.recall.contextWeighting.owners;
+  const run = (...args) => runMergeReview(f.ctx, f.c, args);
+  const nonce = (await run("preview", id)).text.match(/merges accept (\S+)/)[1];
+  owners[agentId] = ["telegram:77"];
+  assert.match((await run("list")).text, /No pending/);
+  assert.doesNotMatch((await run("preview", id)).text, /Alpha/);
+  assert.doesNotMatch((await run("accept", nonce)).text, /Accepted/);
+  assert.doesNotMatch((await run("reject", id)).text, /Rejected/);
+  await f.buttons.pushMerges(agentId, f.ids);
+  assert.equal(f.messages.length, 0);
+  assert.equal(existsSync(join(f.ownerDir, "merge-reviews", id + ".push")), false);
+  owners[agentId] = ["telegram:42"];
+  await f.buttons.pushMerges(agentId, f.ids);
+  delete owners[agentId];
+  await f.tap(f.messages[0], 1);
+  assert.equal(existsSync(join(f.ownerDir, "merge-reviews", id + ".jsonl")), false);
+  f.ctx.host.config = () => ({ channels: { telegram: { accounts: { one: { allowFrom: ["42"] } } } } });
+  assert.match((await run("preview", id)).text, /Alpha/);
+  for (const row of f.rows) row.origin = "unknown";
+  assert.match((await run("list")).text, /No pending/);
+});
+
+test("empty account capabilities inherit the Telegram channel restriction", () => {
+  for (const inlineButtons of ["off", "group"]) {
+    const telegram = { capabilities: { inlineButtons }, accounts: { Work: { capabilities: [] } } };
+    const transport = createReviewQuestions({ api: { config: { channels: { telegram } } } });
+    const target = { channel: "telegram", accountId: "work" };
+    assert.equal(transport.supportsCards(target, true), false);
+    telegram.accounts.Work.capabilities = ["inlineButtons"];
+    assert.equal(transport.supportsCards(target, true), true);
+  }
+});
+
+for (const morningButtons of [false, true]) {
+  for (const outcome of ["deliveredNotVisible", "cancelled", "failedBeforeSend", "failedAfterSend", "delivered"]) {
+    test("Discord merge and model delivery " + outcome + ", morningButtons=" + morningButtons, async () => {
+      const f = fixture({ review: { morningButtons } });
+      const { hook, c, messages, dispatch } = privateTurn(f, "discord");
+      const counts = { delivered: 1 }; // A visible unrelated block was already sent.
+      let settled = 0;
+      const dispatcher = hook.dispatcher;
+      dispatcher.supportsSettledReceipt = true;
+      dispatcher.getQueuedCounts = () => ({ block: 1 + messages.length });
+      dispatcher.waitForIdle = async () => {
+        if (settled < messages.length) {
+          counts[outcome] = (counts[outcome] ?? 0) + 1;
+          settled++;
+        }
+        return { counts: { block: { ...counts } } };
+      };
+      await f.buttons.pushMerges(agentId, f.ids, f.c);
+      await dispatch("hello");
+      const marker = join(f.ownerDir, "merge-reviews", [...f.ids][0] + ".push");
+      const visible = outcome === "delivered";
+      const reserved = visible || outcome === "failedAfterSend";
+      assert.equal(existsSync(marker), reserved);
+      assert.equal(f.warnings.filter(line => line.includes("discord_not_sent")).length, reserved ? 0 : 1);
+      const response = await f.ctx.modelReview.propose({ memoryCtx: c, tool: "memory_forget",
+        memoryId: f.actions[0].id, revision: "v1" }, f.buttons.pushModel);
+      assert.equal(/review-op/.test(response.content[0].text), !visible);
+      const [entry] = JSON.parse(readFileSync(join(f.ctx.baseDbPath, "_reviews", agentId + ".pending.json")));
+      assert.equal(Boolean(entry.sent), visible);
+      assert.equal(settled, 2);
+      await dispatch("hello");
+      assert.equal(messages.length, reserved ? 2 : 3);
+    });
+  }
+}
+
+for (const replaced of [false, true]) test("late negative Discord receipt releases only the original merge reservation, replaced=" + replaced, async t => {
+  const f = fixture();
+  const { dispatch, hook, messages } = privateTurn(f, "discord");
+  const receipt = Promise.withResolvers(), started = Promise.withResolvers();
+  Object.assign(hook.dispatcher, { supportsSettledReceipt: true, getQueuedCounts: () => ({ block: messages.length }),
+    waitForIdle() { started.resolve(); return receipt.promise; } });
+  await f.buttons.pushMerges(agentId, f.ids, f.c);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const first = dispatch("hello");
+  await started.promise;
+  t.mock.timers.tick(5000);
+  await first;
+  await dispatch("hello");
+  assert.equal(messages.length, 1);
+  const marker = join(f.ownerDir, "merge-reviews", [...f.ids][0] + ".push");
+  if (replaced) writeFileSync(marker, "replacement");
+  receipt.resolve({ counts: { block: { cancelled: 1 } } });
+  await new Promise(resolve => setImmediate(resolve));
+  if (replaced) assert.equal(readFileSync(marker, "utf8"), "replacement");
+  else assert.equal(existsSync(marker), false);
+});
+
+test("V1-3 inbound Discord uses the unique normalized account defaultTo for private dialogues", async () => {
+  const f = fixture({ review: { morningButtons: false } });
+  const { api, dispatch, transport, c } = privateTurn(f, "discord", { accountId: "work" });
+  const discord = api.config.channels.discord;
+  discord.defaultTo = "42";
+  discord.accounts = { Work: { defaultTo: "77" } };
+  await dispatch("hello");
+  assert.equal(transport.active(c), null);
+  discord.accounts.Work.defaultTo = "42";
+  api.config.bindings[0].match.accountId = "Work";
+  await dispatch("hello");
+  assert.ok(transport.active(c));
+  transport.finish("turn");
+  discord.accounts.work = { defaultTo: "42" };
+  await dispatch("hello");
+  assert.equal(transport.active(c), null);
+  f.ctx.cfg.recall = { contextWeighting: { owners: { [agentId]: ["discord:42"] } } };
+  await dispatch("hello");
+  assert.equal(transport.active(c), null);
+});
+
+test("N52-1-3 incoming Discord review dialogs recognize explicit direct default recipients", async () => {
+  for (const recipient of ["discord:user:42", "<@42>", "discord:user:43", "channel:42"]) {
+    const f = fixture({ review: { morningButtons: false } });
+    const { api, dispatch, transport, c } = privateTurn(f, "discord", { accountId: "work" });
+    api.config.channels.discord.accounts.work.defaultTo = recipient;
+    await dispatch("hello");
+    assert.equal(Boolean(transport.active(c)), ["discord:user:42", "<@42>"].includes(recipient), recipient);
+    transport.finish("turn");
+  }
+});
+
+test("N60-G-9 a review reference that cannot be written leaves no temp file", async () => {
+  const f = fixture();
+  const write = fs.writeFileSync;
+  let failed = 0;
+  try {
+    fs.writeFileSync = (path, data, options) => {
+      if (!/\.tmp$/.test(String(path))) return write(path, data, options);
+      write(path, data.slice(0, 10), options);
+      failed++;
+      throw Object.assign(new Error("no space left"), { code: "ENOSPC" });
+    };
+    syncBuiltinESMExports();
+    await f.propose().catch(() => {});
+  } finally {
+    fs.writeFileSync = write;
+    syncBuiltinESMExports();
+  }
+  assert.ok(failed > 0);
+  assert.deepEqual(readdirSync(f.ctx.baseDbPath, { recursive: true }).filter(name => /\.tmp$/.test(String(name))), []);
 });

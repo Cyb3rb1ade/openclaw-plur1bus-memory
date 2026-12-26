@@ -11,7 +11,7 @@
  * allowed schema addition is runtime.lancedbCompaction (E5 Task 6); the one
  * allowed change elsewhere is five new sensitive uiHints (owner ruling on
  * E5-R24: the four `*.headers` maps and reminders.webhookUrl are masked, but
- * secretInputs keeps its eight paths).
+ * they are no secretInputs).
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -183,7 +183,7 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     const afterSchema = structuredClone(after.configSchema);
     // Human review is on by default. Disabling the pre-existing gate
     // still prevents the model from creating a proposal at all.
-    for (const key of ["mergePush", "modelButtons"]) {
+    for (const key of ["mergePush", "modelButtons", "morningButtons"]) {
       const field = afterSchema.properties.review.properties[key];
       assert.equal(field.type, "boolean");
       assert.equal(field.default, true);
@@ -191,6 +191,37 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       assert.match(after.uiHints["review." + key].label, /proposals|buttons/);
     }
     delete afterSchema.properties.review;
+    // Only the same text disappears automatically. The former policy stays available.
+    const merging = afterSchema.properties.merging.properties;
+    assert.deepEqual(merging.policy.enum, ["exact", "semantic"]);
+    assert.equal(merging.policy.default, "exact");
+    delete merging.policy;
+    assert.match(merging.autoApply.description, /only with policy semantic/);
+    delete merging.autoApply.description;
+    // Discovery persists explicit aliases in each workspace entry.
+    const workspace = afterSchema.properties.obsidianBridge.properties.workspaces.items.properties;
+    assert.deepEqual(workspace.aliases, { type: "array", items: { type: "string" } });
+    delete workspace.aliases;
+    // An omitted evening value inherits the morning value, an omitted discovery threshold the general one. OpenClaw writes
+    // schema defaults into existing blocks, so a default here would hide the inherited value.
+    const review = afterSchema.properties.obsidianBridge.properties;
+    for (const [block, key, source, former] of [
+      [review.eveningReview, "delivery", "morningReview.delivery", "announce"],
+      [review.eveningReview, "session", "morningReview.session", "isolated"],
+      [review.eveningReview, "timezone", "morningReview.timezone", "Europe/Berlin"],
+      [review.graphLinks.properties.semanticDiscovery, "threshold", "graphLinks.semanticThreshold", 0.78],
+    ]) {
+      const setting = block.properties[key];
+      assert.equal(Object.hasOwn(setting, "default"), false, source);
+      assert.ok(setting.description.includes(source), source);
+      delete setting.description;
+      setting.default = former;
+    }
+    // The same for the language: a default would make an unset one look chosen to the chat commands.
+    const { language } = afterSchema.properties;
+    assert.equal(Object.hasOwn(language, "default"), false);
+    assert.match(language.description, /Without a value/);
+    Object.assign(language, before.configSchema.properties.language);
     const security = afterSchema.properties.security.properties;
     assert.equal(security.requireModelDestructiveConfirmation.type, "boolean");
     assert.equal(security.requireModelDestructiveConfirmation.default, true);
@@ -325,6 +356,7 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       [afterSchema, "captureGroupSpeakerContext"],
       // 7.21.16: group headers are stripped at runtime unless configured to stay.
       [afterSchema.properties.reranker, "groupHeader"],
+      [afterSchema.properties.reminders, "autoExtract"],
       [afterSchema.properties.reminders, "delivery"],
       [afterSchema.properties.reminders, "deliveryMaxLateMinutes"],
       [afterSchema.properties.reminders, "decider"],
@@ -347,6 +379,11 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
       assert.ok(Object.hasOwn(node.properties, key), key);
       delete node.properties[key];
     }
+    const bridge = afterSchema.properties.obsidianBridge.properties;
+    // Older configurations with 0 or a fraction must stay valid; the runtime falls back to 200.
+    assert.deepEqual(bridge.maxItems, { type: "number", default: 200 });
+    delete bridge.noteImportExclude;
+    delete bridge.noteImportExcludeReplaceDefaults;
     // 7.21.1: the CRR timeout default moved from 50 to 250 ms.
     assert.equal(afterSchema.properties.conversationReactivationRecall.properties.timeoutMs.default, 250);
     afterSchema.properties.conversationReactivationRecall.properties.timeoutMs.default = 50;
@@ -389,6 +426,7 @@ describe("openclaw.plugin.json generated from engine-config.schema.json", () => 
     const afterHints = structuredClone(after.uiHints);
     delete afterHints["review.mergePush"];
     delete afterHints["review.modelButtons"];
+    delete afterHints["review.morningButtons"];
     for (const path of SENSITIVE_PLAIN) {
       assert.ok(!Object.hasOwn(before.uiHints, path), `${path} was not hinted before`);
       assert.equal(afterHints[path]?.sensitive, true, path);

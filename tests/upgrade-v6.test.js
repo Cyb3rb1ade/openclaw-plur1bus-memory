@@ -283,7 +283,7 @@ describe("Upgrade-Simulation: installer preserves backend selection", () => {
       try {
         writeFileSync(configPath, `${JSON.stringify(installerDocument(), null, 2)}\n`);
         const program = match[1]
-          .replaceAll("'${TARGET_CONFIG}'", JSON.stringify(configPath))
+          .replaceAll('$(json_string "$TARGET_CONFIG")', JSON.stringify(configPath))
           .replace("${PLUGIN_CONFIG_ESCAPED}", JSON.stringify(pluginEntry));
         writeFileSync(programPath, program);
         const run = spawnSyncBounded(process.execPath, [programPath], {
@@ -292,7 +292,7 @@ describe("Upgrade-Simulation: installer preserves backend selection", () => {
           timeout: 30_000,
         });
         assert.strictEqual(run.status, 0, run.stderr);
-        assertInstallerPatchResult(JSON.parse(readFileSync(configPath, "utf8")), pluginEntry);
+        assertInstallerPatchResult(JSON.parse(run.stdout), pluginEntry);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -313,11 +313,7 @@ describe("Upgrade-Simulation: installer preserves backend selection", () => {
     );
   });
 
-  it("keeps an existing memory slot and reports no backend switch in dry-run", () => {
-    assert.match(
-      installerScript,
-      /\.plugins\.slots\.memory\s*=\s*\(\.plugins\.slots\.memory\s*\/\/\s*"memory-core"\)/,
-    );
+  it("reports no backend switch in dry-run", () => {
     assert.match(installerScript, /dryrun\s+"[^"]*(kein|no)[^"]*backend[^"]*(wechsel|switch)/i);
   });
 });

@@ -26,13 +26,22 @@ import {
 import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import { homedir } from "node:os";
 import { resolveInside, safeAgentId, safeUuid, sqlString } from "../lib/sql-safety.js";
+import { withTrueDistances } from "../lib/score.js";
 import { decideEpistemicStatusForCapture } from "../lib/epistemic-capture.js";
 import { readEpistemicCutoff } from "../lib/epistemic-cutoff.js";
+import { hostAgentId } from "../lib/featureModels.js";
 import { GROUP_SPEAKER_FIELDS, groupSpeakerBody } from "../lib/group-speaker-context.js";
 import { sourceMessageIdForCapture } from "../lib/source-message-id.js";
 import { assertCardWriteAllowed } from "../lib/tombstone-write-guard.js";
+import { configuredStoreRoot, configuredWriterRoot, openclawStateDir, readHostConfigFile } from "../lib/store-location.js";
+import { embeddingIdentity, identityId } from "../lib/providers/embedding-identity.js";
+import { embeddingFingerprintFromNormalizedConfig } from "../lib/reembedding/runtime-config.js";
+import { TimeoutError } from "../lib/with-timeout.js";
+import { MemoryDB } from "../engine/store/memory-db.js";
+import { describeAgents } from "./lib/installer-config.mjs";
+import { parseScriptArgs } from "./lib/cli-args.mjs";
+import { isMain } from "./lib/is-main.mjs";
 
 // ─── Config ─────────────────────────────────────────────────────────────────
 // Operator-local fallback agents. Keep personal IDs out of the public repo.
@@ -41,18 +50,17 @@ const FALLBACK_AGENTS = (process.env.PLUR1BUS_AGENTS || "")
   .split(",")
   .map(s => s.trim())
   .filter(Boolean);
-const HOME = homedir();
-const BASE = join(HOME, ".openclaw");
-const CONFIG_PATH = join(BASE, "openclaw.json");
+const BASE = openclawStateDir();
 const AGENTS_DIR = join(BASE, "agents");
 const STATE_DIR = join(BASE, ".auto-capture-state");
-const BASE_DB_PATH = join(BASE, "memory", "lancedb-namespaced");
 const MAX_TEXT_LEN = 15000;
 const DUPLICATE_THRESHOLD = 0.95;
 const SUMMARY_MAX_WORDS = 150;
 const MIN_TEXT_LEN = 10;
 const CHECKPOINT_FINGERPRINT_WINDOW = 2048;
 const CHECKPOINT_STATE_VERSION = 2;
+const EMBED_RETRY_BASE_MS = 5 * 60_000;
+const EMBED_RETRY_MAX_MS = 24 * 3_600_000;
 const PLUGIN_DIR = process.env.PLUR1BUS_PLUGIN_DIR || join(BASE, "extensions", "memory-lancedb-namespaced");
 
 let distanceToScore;
@@ -66,33 +74,18 @@ function isInjectedContextText(text) {
   return INJECTED_CONTEXT_RE.test(text);
 }
 
-export function readPluginConfig(configPath = CONFIG_PATH) {
-  try {
-    const cfg = JSON.parse(readFileSync(configPath, "utf8"));
-    return cfg?.plugins?.entries?.["memory-lancedb-namespaced"]?.config || {};
-  } catch (_) {}
-  return {};
-}
-
 // ─── Agent Discovery ─────────────────────────────────────────────────────────
-function discoverAgents() {
-  if (!existsSync(CONFIG_PATH)) {
+function discoverAgents(host) {
+  if (!host) {
     console.log("[discovery] openclaw.json not found — using fallback");
     return FALLBACK_AGENTS;
   }
-  try {
-    const cfg = JSON.parse(readFileSync(CONFIG_PATH, "utf8"));
-    const list = cfg?.agents?.list;
-    if (!Array.isArray(list) || list.length === 0) {
-      console.log("[discovery] agents.list empty — using fallback");
-      return FALLBACK_AGENTS;
-    }
-    const ids = list.map(e => e?.id).filter(Boolean);
-    return ids.length > 0 ? ids : FALLBACK_AGENTS;
-  } catch (e) {
-    console.warn(`[discovery] parse failed: ${e.message} — using fallback`);
+  const agents = describeAgents({ stateDir: BASE, host });
+  if (agents.every(agent => agent.assumed)) {
+    console.log("[discovery] no agents configured — using fallback");
     return FALLBACK_AGENTS;
   }
+  return agents.map(agent => agent.id);
 }
 
 // ─── Plugin module imports ───────────────────────────────────────────────────
@@ -163,7 +156,7 @@ export function buildEmbeddingConfig(pluginConfig = {}, env = process.env) {
   return raw;
 }
 
-export function createEmbeddings(modules, pluginConfig = readPluginConfig()) {
+export function createEmbeddings(modules, pluginConfig) {
   const rawEmbedding = buildEmbeddingConfig(pluginConfig);
   modules.assertScriptEmbeddingSupported?.(rawEmbedding, "auto-capture-lancedb");
   const embeddingConfig = modules.normalizeEmbeddingConfig(rawEmbedding, {
@@ -174,6 +167,8 @@ export function createEmbeddings(modules, pluginConfig = readPluginConfig()) {
   return {
     dim,
     provider,
+    /** The vector space, named as the plugin names it. */
+    identity: () => embeddingIdentity(embeddingFingerprintFromNormalizedConfig({ ...embeddingConfig, dimensions: dim })),
     async embedBatch(texts, options = {}) {
       const input = (Array.isArray(texts) ? texts : [texts]).map((text) => String(text).slice(0, 8000));
       return provider.embedBatch(input, 3, options);
@@ -183,102 +178,6 @@ export function createEmbeddings(modules, pluginConfig = readPluginConfig()) {
       return vector;
     },
   };
-}
-
-// ─── LanceDB ─────────────────────────────────────────────────────────────────
-// Keep the CLI's writable columns in sync for first use and for databases
-// created by older versions of this importer. Defaults describe legacy rows.
-const CAPTURE_ROW_DEFAULTS = {
-  type: "memory",
-  confirmed: false,
-  emotionalValence: "",
-  emotionalIntensity: 0,
-  emotionalDominant: "neutral",
-  moodContextAtCapture: "",
-  replayCount: 0,
-  lastReplayed: 0,
-  retrievalCount: 0,
-  lastRetrievedAt: 0,
-  memoryStrength: 1.0,
-  halfLifeDays: 30,
-  lastStrengthenedAt: 0,
-  lastDynamicsAt: 0,
-  memoryClass: "standard",
-  neverForget: 0,
-  coreMemoryScore: 0.0,
-  coreMemoryReason: "",
-  versionNumber: 1,
-  previousVersion: "",
-  supersededBy: "",
-  updateSource: "",
-  updateEvidence: "",
-  reconsolidationConfidence: 0.0,
-  status: "active",
-  versionCreatedAt: 0,
-  updatedAt: 0,
-  memoryKind: "memory",
-  reminderStatus: "",
-  remindAt: 0,
-  remindedAt: 0,
-  dispatchedAt: 0,
-  acknowledgedAt: 0,
-  cancelledAt: 0,
-  reminderKey: "",
-  dispatchCount: 0,
-  lastDispatchAttemptAt: 0,
-  nextDispatchAttemptAt: 0,
-  workspaceKey: "",
-};
-
-async function getOrCreateTable(dbPath, dim) {
-  const db = await lancedb.connect(dbPath);
-  const tables = await db.tableNames();
-  if (tables.includes("memories")) {
-    const tbl = await db.openTable("memories");
-    const { fields } = await tbl.schema();
-    const defaults = {
-      sourceTurnId: "", sourceMessageId: "", sourceMessageRole: "", sourceTimestamp: 0,
-      sourceUrl: "", evidenceQuote: "", scope: "agent-private", epistemicStatus: "",
-      ...CAPTURE_ROW_DEFAULTS,
-    };
-    const columns = Object.entries(defaults)
-      .filter(([name]) => !fields.some(field => field.name === name))
-      .map(([name, value]) => ({ name, valueSql: typeof value === "string" ? sqlString(value) : String(value) }));
-    if (columns.length) {
-      try {
-        await tbl.addColumns(columns);
-      } catch (error) {
-        // Another writer may have completed the exact same migration.
-        const latest = (await tbl.schema()).fields;
-        if (!columns.every(column => latest.some(field => field.name === column.name))) throw error;
-      }
-    }
-    return tbl;
-  }
-  return db.createTable("memories", [
-    {
-      id: "init",
-      text: "",
-      summary: "",
-      origin: "system",
-      vector: new Array(dim).fill(0),
-      importance: 0,
-      category: "system",
-      createdAt: Date.now(),
-      mergedFrom: "[]",
-      expiresAt: 0,
-      storedBy: "system",
-      sourceTurnId: "",
-      sourceMessageId: "",
-      sourceMessageRole: "",
-      sourceTimestamp: 0,
-      sourceUrl: "",
-      evidenceQuote: "",
-      scope: "agent-private",
-      epistemicStatus: "",
-      ...CAPTURE_ROW_DEFAULTS,
-    },
-  ]);
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -316,12 +215,13 @@ function extractCleanUserText(rawText) {
 }
 
 // Liest ALLE Messages einer Session (inkl. role="" Metadaten) und extrahiert:
-// - isGroup: ob es eine Telegram-Gruppen-Session ist
+// - isGroup: ob es eine Telegram-Gruppen-Session ist. Ein Lauf liest nur die
+//   neuen Zeilen, `knownGroup` nennt die schon früher erkannte Gruppe.
 // - groupSubject: Name der Gruppe
 // - senderByPosition: Map von Nachrichten-Index zu Sender-Name
-function parseSessionContext(messages) {
-  let isGroup = false;
-  let groupSubject = "";
+function parseSessionContext(messages, knownGroup = null) {
+  let isGroup = knownGroup !== null;
+  let groupSubject = knownGroup ?? "";
   const senderByPosition = new Map(); // index der nächsten user-Nachricht → sender
 
   for (let i = 0; i < messages.length; i++) {
@@ -463,13 +363,11 @@ function loadState(agentId) {
   }
 }
 
-function saveState(agentId, state) {
-  mkdirSync(STATE_DIR, { recursive: true });
-  const stateFile = getStateFile(agentId);
+function writeStateFile(agentId, target, content) {
   const tempFile = resolveInside(STATE_DIR, `${safeAgentId(agentId)}.${process.pid}.${randomUUID()}.tmp`);
   try {
-    writeFileSync(tempFile, JSON.stringify({ version: CHECKPOINT_STATE_VERSION, ...state }), "utf8");
-    renameSync(tempFile, stateFile);
+    writeFileSync(tempFile, JSON.stringify(content), "utf8");
+    renameSync(tempFile, target);
   } catch (err) {
     if (existsSync(tempFile)) {
       try {
@@ -482,17 +380,54 @@ function saveState(agentId, state) {
   }
 }
 
+function saveState(agentId, state) {
+  writeStateFile(agentId, getStateFile(agentId), { version: CHECKPOINT_STATE_VERSION, ...state });
+}
+
+// Vectors of rows that could not be stored, and the failed attempts to get one:
+// the next run must not pay for the same text again. Not `.json`, that is a checkpoint.
+function getPendingFile(agentId) {
+  mkdirSync(STATE_DIR, { recursive: true });
+  return resolveInside(STATE_DIR, `${safeAgentId(agentId)}.pending-vectors`);
+}
+
+function loadPending(agentId, space) {
+  const file = getPendingFile(agentId);
+  if (!existsSync(file)) return new Map();
+  try {
+    const raw = JSON.parse(readFileSync(file, "utf8"));
+    return new Map(raw.space === space ? Object.entries(raw.rows) : []);
+  } catch (err) {
+    console.warn(`[${agentId}] pending vectors could not be loaded: ${err.message}`);
+    return new Map();
+  }
+}
+
+function savePending(agentId, space, pending) {
+  const file = getPendingFile(agentId);
+  if (pending.size > 0) writeStateFile(agentId, file, { space, rows: Object.fromEntries(pending) });
+  else if (existsSync(file)) unlinkSync(file);
+}
+
+/** The first retry is free, later ones wait longer each time, up to a day. */
+function embedFailure(previous, now) {
+  const failures = (previous?.failures ?? 0) + 1;
+  return { failures, nextAt: failures < 2 ? 0 : now + Math.min(EMBED_RETRY_MAX_MS, EMBED_RETRY_BASE_MS * 2 ** failures) };
+}
+
 function normalizeFileCheckpoint(value) {
   if (typeof value === "number") {
-    return { offset: Math.max(0, Number(value) || 0), identity: "", fingerprint: "" };
+    return { offset: Math.max(0, Number(value) || 0), identity: "", fingerprint: "", group: null };
   }
   if (!value || typeof value !== "object") {
-    return { offset: 0, identity: "", fingerprint: "" };
+    return { offset: 0, identity: "", fingerprint: "", group: null };
   }
   return {
     offset: Math.max(0, Number(value.offset) || 0),
     identity: typeof value.identity === "string" ? value.identity : "",
     fingerprint: typeof value.fingerprint === "string" ? value.fingerprint : "",
+    // The subject of the group the session belongs to, null for a direct chat.
+    group: typeof value.group === "string" ? value.group : null,
   };
 }
 
@@ -569,15 +504,17 @@ export async function readSessionLinesSinceOffset(filePath, offset = 0, options 
     const descriptor = Number.isInteger(options.descriptor) ? options.descriptor : null;
     const stream = createReadStream(filePath, {
       start,
-      encoding: "utf8",
+      // One character per byte: a damaged one must not move the offsets.
+      encoding: "latin1",
       ...(descriptor == null ? {} : { fd: descriptor, autoClose: false }),
     });
     stream.on("data", (chunk) => {
       pending += chunk;
       const parts = pending.split("\n");
       pending = parts.pop() || "";
-      for (const line of parts) {
-        nextOffset += Buffer.byteLength(`${line}\n`, "utf8");
+      for (const bytes of parts) {
+        nextOffset += bytes.length + 1;
+        const line = Buffer.from(bytes, "latin1").toString("utf8");
         records.push({ line, endOffset: nextOffset });
         if (line.trim().length > 0) lines.push(line);
       }
@@ -625,7 +562,7 @@ async function findExistingDuplicateIndexesFallback(table, vectors, options = {}
   const duplicates = new Set();
   for (let i = 0; i < vectors.length; i++) {
     try {
-      const results = await table.search(vectors[i]).limit(1).toArray();
+      const results = await withTrueDistances(table.search(vectors[i]), 1).limit(1).toArray();
       if (results.length > 0 && results[0]._distance !== undefined && isDuplicateDistance(results[0]._distance, options)) {
         duplicates.add(i);
       }
@@ -661,6 +598,7 @@ export async function findExistingDuplicateIndexes(table, vectors, options = {})
       const next = builder.addQueryVector(vector);
       if (next != null) builder = next;
     }
+    builder = withTrueDistances(builder, 1);
     builder = builder.limit(1) || builder;
     const rows = await builder.toArray();
     const duplicates = new Set();
@@ -727,6 +665,7 @@ export function selectCaptureRowsToAdd(canonicalEntries, opts = {}) {
   } = opts;
   const rowsToAdd = [];
   const blocked = [];
+  const unchecked = [];
   const entryByRowId = new Map();
   for (const entry of canonicalEntries || []) {
     try {
@@ -738,16 +677,20 @@ export function selectCaptureRowsToAdd(canonicalEntries, opts = {}) {
           scope: entry.scope || "agent-private",
           workspaceKey: entry.workspaceKey || "",
         };
-      const guard = assertCardWriteAllowed({
+      const isAllowed = (text) => assertCardWriteAllowed({
         baseDbPath,
         agentId,
-        text: row.text,
+        text,
         scope: row.scope || "agent-private",
         workspaceIdentity: row.workspaceKey || "",
         ownerUserId: "",
       });
+      let guard = isAllowed(row.text);
+      // The store compares a group message without its speaker as well.
+      if (guard.allowed && row.origin === "group") guard = isAllowed(groupSpeakerBody(row).trim());
       if (!guard.allowed) {
-        blocked.push(entry);
+        // An unreadable registry blocks everything. That is no refusal of this text.
+        (guard.blocking._blockReason ? unchecked : blocked).push(entry);
         continue;
       }
       rowsToAdd.push(row);
@@ -756,7 +699,7 @@ export function selectCaptureRowsToAdd(canonicalEntries, opts = {}) {
       console.error(`[${agentId}] capture error: ${err.message}`);
     }
   }
-  return { rowsToAdd, blocked, entryByRowId };
+  return { rowsToAdd, blocked, unchecked, entryByRowId };
 }
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
@@ -796,7 +739,8 @@ function checkpointEntriesEqual(left, right) {
   const normalized = normalizeFileCheckpoint(left);
   return normalized.offset === right.offset
     && normalized.identity === right.identity
-    && normalized.fingerprint === right.fingerprint;
+    && normalized.fingerprint === right.fingerprint
+    && normalized.group === (right.group ?? null);
 }
 
 function persistAcknowledgedCheckpoints(agentId, stateFiles, fileRuns) {
@@ -822,6 +766,7 @@ function persistAcknowledgedCheckpoints(agentId, stateFiles, fileRuns) {
           offset,
           identity: fileRun.identity,
           fingerprint: createCheckpointFingerprintFromDescriptor(descriptor, latestStats.size, offset),
+          ...(fileRun.group === null ? {} : { group: fileRun.group }),
         };
       }
     } finally {
@@ -835,7 +780,12 @@ function persistAcknowledgedCheckpoints(agentId, stateFiles, fileRuns) {
   if (changed) saveState(agentId, { files: stateFiles });
 }
 
-async function findDurableCaptureRow(table, expected, { allowLegacySource = false } = {}) {
+/**
+ * Whether the row of one message is stored. Before a capture (`received`) an own
+ * row that was deleted, archived or edited since is a receipt too, so that the
+ * message is never captured a second time. After an insert it must match.
+ */
+async function findDurableCaptureRow(table, expected, { allowLegacySource = false, received = false } = {}) {
   const id = safeUuid(expected.id);
   const rows = await table.query().where(`id = ${sqlString(id)}`).limit(2).toArray();
   if (!Array.isArray(rows) || rows.length === 0) return false;
@@ -843,6 +793,10 @@ async function findDurableCaptureRow(table, expected, { allowLegacySource = fals
     throw new Error(`capture durability verification found ${rows.length} rows for ${id}`);
   }
   const row = rows[0];
+  const isOwn = row.id === id && row.storedBy === expected.storedBy
+    && ((row.sourceMessageId || "") === (expected.sourceMessageId || "") || (allowLegacySource && !row.sourceMessageId));
+  const isActive = !row.status || row.status === "active";
+  if (received && isOwn && (!isActive || row.text !== expected.text)) return true;
   const durableVector = Array.from(row.vector || []);
   const expectedVector = Array.isArray(expected.vector) ? expected.vector : null;
   const vectorMatches = expectedVector
@@ -851,19 +805,14 @@ async function findDurableCaptureRow(table, expected, { allowLegacySource = fals
         && Math.abs(Number(value) - Number(expectedVector[index])) <= 1e-6)
     : durableVector.length === Number(expected.dim)
       && durableVector.every((value) => Number.isFinite(Number(value)));
-  if (row.id !== id
-    || row.text !== expected.text
-    || row.storedBy !== expected.storedBy
-    || ((row.sourceMessageId || "") !== (expected.sourceMessageId || "") && !(allowLegacySource && !row.sourceMessageId))
-    || !vectorMatches
-    || (row.status !== undefined && row.status !== "active")) {
+  if (!isOwn || !isActive || row.text !== expected.text || !vectorMatches) {
     throw new Error(`capture durability verification mismatch for ${id}`);
   }
   return true;
 }
 
-function buildCaptureRow(agentId, entry, captureTimestamp) {
-  const { it, trimmed, vector, id } = entry;
+function buildCaptureRow(agentId, entry, captureTimestamp, registryRoot) {
+  const { it, trimmed, id } = entry;
   const origin = it._isGroup ? "group" : "dm";
   const evidenceBase = (it.rawText || "").slice(0, 180);
   const evidenceQuote = it.senderLabel
@@ -875,12 +824,12 @@ function buildCaptureRow(agentId, entry, captureTimestamp) {
     text: trimmed,
     summary: generateSummary(trimmed, SUMMARY_MAX_WORDS),
     origin,
-    vector,
     importance: 0.7,
     category: categorizeMemory(trimmed),
     createdAt: captureTimestamp,
     mergedFrom: "[]",
     expiresAt: 0,
+    agentId,
     storedBy: agentId,
     sourceTurnId: it.sourceTurnId || "",
     sourceMessageId: it.sourceMessageId || "",
@@ -889,13 +838,12 @@ function buildCaptureRow(agentId, entry, captureTimestamp) {
       text: trimmed,
       sourceMessageRole: it.role || "",
       origin,
-      cutoffFailed: !readEpistemicCutoff(BASE_DB_PATH).ok,
+      cutoffFailed: !readEpistemicCutoff(registryRoot).ok,
     }),
     sourceTimestamp: it.sourceTimestamp || captureTimestamp,
     sourceUrl: it.sourceUrl || "",
     evidenceQuote,
     scope: "agent-private",
-    ...CAPTURE_ROW_DEFAULTS,
     updateSource: "auto-capture",
     versionCreatedAt: captureTimestamp,
     updatedAt: captureTimestamp,
@@ -941,9 +889,11 @@ async function readSessionFileRunInput(agentId, sessionsDir, name, stateFiles) {
       ? await readSessionLinesSinceOffset(path, lastOffset, { descriptor })
       : { records: [], nextOffset: lastOffset };
     return {
-      file: { name, path, size: openFile.size, identity: openFile.identity,
+      file: { name, path, size: openFile.size, identity: openFile.identity, mtimeMs: stats.mtimeMs,
         transcriptSessionId: slice.records.length ? readTranscriptSessionId(openFile) : "" },
       lastOffset,
+      // A file that is read from the start may be another session.
+      knownGroup: lastOffset > 0 ? checkpoint.group : null,
       slice,
     };
   } finally {
@@ -951,25 +901,43 @@ async function readSessionFileRunInput(agentId, sessionsDir, name, stateFiles) {
   }
 }
 
-async function captureAgent(agentId, embeddings) {
+/**
+ * Sort the messages of several session files by time. A message without a usable
+ * time keeps its place in its file: it takes the time of the one before it, at
+ * the start of a file of the next one, without any the last change of the file.
+ * @param {Array<{items: object[], mtimeMs: number}>} files Messages in file order
+ * @returns {object[]} The same messages, oldest first
+ */
+export function orderByTime(files) {
+  const timeOf = (item) => {
+    const time = typeof item.sourceTimestamp === "string" ? Date.parse(item.sourceTimestamp) : Number(item.sourceTimestamp);
+    return time > 0 ? time : null;
+  };
+  return files.flatMap(({ items, mtimeMs }) => {
+    let time = items.map(timeOf).find((value) => value !== null) ?? mtimeMs;
+    return items.map((item) => ({ item, time: (time = timeOf(item) ?? time) }));
+  }).sort((a, b) => a.time - b.time).map(({ item }) => item);
+}
+
+async function captureAgent(agentId, embeddings, { writerRoot, registryRoot }) {
   const safeAgent = safeAgentId(agentId);
-  if (!existsSync(AGENTS_DIR)) return { stored: 0, candidates: 0 };
+  if (!existsSync(AGENTS_DIR)) return { stored: 0, candidates: 0, failed: 0 };
   const sessionsDir = resolveInside(AGENTS_DIR, safeAgent, "sessions");
-  if (!existsSync(sessionsDir)) return { stored: 0, candidates: 0 };
+  if (!existsSync(sessionsDir)) return { stored: 0, candidates: 0, failed: 0 };
 
   const fileNames = readdirSync(sessionsDir).filter(isSessionFile);
-  if (fileNames.length === 0) return { stored: 0, candidates: 0 };
+  if (fileNames.length === 0) return { stored: 0, candidates: 0, failed: 0 };
 
   const state = loadState(safeAgent);
   const stateFiles = state.files || {};
 
   const files = [];
   const fileRuns = [];
-  const allItems = [];
+  const itemsByFile = [];
   for (const name of fileNames) {
     const runInput = await readSessionFileRunInput(safeAgent, sessionsDir, name, stateFiles);
     if (!runInput) continue;
-    const { file, lastOffset, slice } = runInput;
+    const { file, lastOffset, knownGroup, slice } = runInput;
     files.push(file);
     const records = slice.records.map((record) => ({ ...record, acknowledged: true }));
 
@@ -992,7 +960,7 @@ async function captureAgent(agentId, embeddings) {
     }
 
     // v2.2.0: Gruppen-Kontext aus ALLEN Nachrichten (inkl. role="") lesen
-    const sessionCtx = parseSessionContext(messages);
+    const sessionCtx = parseSessionContext(messages, knownGroup);
     const items = extractTexts(messages, sessionCtx);
     for (const it of items) {
       const record = recordByMessage.get(it._sourceMessage);
@@ -1009,18 +977,20 @@ async function captureAgent(agentId, embeddings) {
       it._record = record;
       record.item = it;
     }
-    allItems.push(...items);
+    itemsByFile.push({ items, mtimeMs: file.mtimeMs });
     fileRuns.push({
       ...file,
       startOffset: lastOffset,
       nextOffset: slice.nextOffset,
+      group: sessionCtx.isGroup ? sessionCtx.groupSubject : null,
       records,
       invalidated: false,
     });
   }
 
-  if (files.length === 0) return { stored: 0, candidates: 0 };
+  if (files.length === 0) return { stored: 0, candidates: 0, failed: 0 };
 
+  const allItems = orderByTime(itemsByFile);
   const userUrlItems = allItems.filter(it => it.sourceUrl);
   const seen = new Set();
   const toCapture = [];
@@ -1030,20 +1000,32 @@ async function captureAgent(agentId, embeddings) {
       seen.add(key);
       toCapture.push(it);
     }
-    if (toCapture.length >= 50) break;
   }
+
+  const skipped = allItems.filter(it => !seen.has(JSON.stringify([it.sourceMessageId, it.text]))).length;
+  if (skipped > 0) console.log(`[${safeAgent}] ${skipped} older messages skipped, a run takes the latest 50 and up to 10 older ones with links`);
 
   for (const item of toCapture) item._record.acknowledged = false;
   persistAcknowledgedCheckpoints(safeAgent, stateFiles, fileRuns);
-  if (toCapture.length === 0) return { stored: 0, candidates: 0 };
+  if (toCapture.length === 0) return { stored: 0, candidates: 0, failed: 0 };
 
-  mkdirSync(BASE_DB_PATH, { recursive: true });
-  const dbPath = resolveInside(BASE_DB_PATH, safeAgent);
+  mkdirSync(writerRoot, { recursive: true });
+  const dbPath = resolveInside(writerRoot, safeAgent);
   mkdirSync(dbPath, { recursive: true });
-  const table = await getOrCreateTable(dbPath, embeddings.dim);
+  const identity = embeddings.identity();
+  // The deletions are recorded next to the configured store, not next to the writer.
+  const db = new MemoryDB(dbPath, embeddings.dim, { warn: console.warn, error: console.error }, { lancedbProvider: () => lancedb, registryRoot, identity });
+  try {
+    await db.init();
+    return await captureItems({ safeAgent, db, embeddings, space: identityId(identity), registryRoot, toCapture, stateFiles, fileRuns });
+  } finally {
+    await db.shutdown();
+  }
+}
 
+async function captureItems({ safeAgent, db, embeddings, space, registryRoot, toCapture, stateFiles, fileRuns }) {
+  const { table } = db;
   const captureTimestamp = Date.now();
-  let stored = 0;
   const prepared = toCapture.map((it) => {
     const trimmed = it.text.slice(0, MAX_TEXT_LEN);
     return {
@@ -1063,7 +1045,7 @@ async function captureAgent(agentId, embeddings) {
     const rows = await table.query().where(`sourceMessageId IN (${knownIds.map(sqlString).join(", ")})`)
       .select(projection).toArray();
     for (const row of rows) {
-      if (row.storedBy === safeAgent && (!row.status || row.status === "active")) {
+      if (row.storedBy === safeAgent) {
         const siblings = sourceRows.get(row.sourceMessageId) ?? [];
         siblings.push(row);
         sourceRows.set(row.sourceMessageId, siblings);
@@ -1081,7 +1063,7 @@ async function captureAgent(agentId, embeddings) {
       if (await findDurableCaptureRow(table, {
         id: existing?.id ?? entry.id, text: existing?.text ?? entry.trimmed,
         storedBy: safeAgent, sourceMessageId: entry.it.sourceMessageId, dim: embeddings.dim,
-      }, { allowLegacySource: !existing })) {
+      }, { allowLegacySource: !existing, received: true })) {
         entry.it._record.acknowledged = true;
       } else {
         pendingEmbedding.push(entry);
@@ -1092,18 +1074,59 @@ async function captureAgent(agentId, embeddings) {
   }
   persistAcknowledgedCheckpoints(safeAgent, stateFiles, fileRuns);
 
+  // Before the model call: a text the user had deleted is refused in every run.
+  const { rowsToAdd: rows, blocked, unchecked } = selectCaptureRowsToAdd(pendingEmbedding, {
+    baseDbPath: registryRoot,
+    agentId: safeAgent,
+    captureTimestamp,
+    buildRow: (...args) => buildCaptureRow(...args, registryRoot),
+  });
+  const refused = new Set(blocked.map(entry => entry.it));
+  for (const { it } of blocked) {
+    console.warn(`[${safeAgent}] capture blocked by tombstone`);
+    it._record.acknowledged = true;
+  }
+  if (unchecked.length > 0) console.error(`[${safeAgent}] the deletion records cannot be read, ${unchecked.length} messages wait`);
+  if (blocked.length > 0) persistAcknowledgedCheckpoints(safeAgent, stateFiles, fileRuns);
+
+  const rowById = new Map(rows.map(row => [row.id, row]));
+  const known = loadPending(safeAgent, space);
+  const pending = new Map();
+  const accepted = pendingEmbedding.filter(entry => rowById.has(entry.id));
+  for (const entry of accepted) if (known.has(entry.id)) pending.set(entry.id, known.get(entry.id));
+  try {
+    const stored = await embedAndStore({
+      safeAgent, db, embeddings, captureTimestamp, accepted, rowById, pending, refused, stateFiles, fileRuns,
+    });
+    const failed = toCapture.filter(it => !it._record.acknowledged && !refused.has(it)).length;
+    if (stored > 0) {
+      const groupCount = toCapture.filter(it => it._isGroup).length;
+      console.log(`[${safeAgent}] captured ${stored}/${toCapture.length} memories (${groupCount} group) from ${fileRuns.length} session-files`);
+    }
+    return { stored, candidates: toCapture.length, failed };
+  } finally {
+    for (const entry of accepted) {
+      if (entry.it._record.acknowledged || refused.has(entry.it)) pending.delete(entry.id);
+    }
+    savePending(safeAgent, space, pending);
+  }
+}
+
+async function embedAndStore({
+  safeAgent, db, embeddings, captureTimestamp, accepted, rowById, pending, refused, stateFiles, fileRuns,
+}) {
+  const { table } = db;
+  const missing = accepted.filter(entry => !pending.get(entry.id)?.vector && !(pending.get(entry.id)?.nextAt > captureTimestamp));
   let batchVectors = [];
-  if (pendingEmbedding.length > 0) {
+  if (missing.length > 0) {
     try {
-      batchVectors = await embeddings.embedBatch(pendingEmbedding.map((entry) => entry.trimmed), { agentId: safeAgent });
+      batchVectors = await embeddings.embedBatch(missing.map((entry) => entry.trimmed), { agentId: safeAgent });
     } catch (err) {
       console.warn(`[${safeAgent}] embedBatch failed, falling back to per-item embeddings: ${err.message}`);
     }
   }
-
-  const preparedWithVectors = [];
-  for (let i = 0; i < pendingEmbedding.length; i++) {
-    const entry = pendingEmbedding[i];
+  for (let i = 0; i < missing.length; i++) {
+    const entry = missing[i];
     try {
       const vector = Array.isArray(batchVectors[i])
         ? batchVectors[i]
@@ -1113,11 +1136,14 @@ async function captureAgent(agentId, embeddings) {
         || vector.some((value) => !Number.isFinite(Number(value)))) {
         throw new Error(`invalid embedding vector (expected ${embeddings.dim} finite dimensions)`);
       }
-      preparedWithVectors.push({ ...entry, vector });
+      pending.set(entry.id, { vector });
     } catch (err) {
+      pending.set(entry.id, embedFailure(pending.get(entry.id), captureTimestamp));
       console.error(`[${safeAgent}] capture vector error: ${err.message}`);
     }
   }
+  const preparedWithVectors = accepted.filter(entry => pending.get(entry.id)?.vector)
+    .map(entry => ({ ...entry, vector: pending.get(entry.id).vector }));
 
   const unresolvedDuplicateChecks = new Set();
   const legacy = preparedWithVectors.filter(entry => !entry.it.sourceMessageId);
@@ -1149,32 +1175,25 @@ async function captureAgent(agentId, embeddings) {
   }
   persistAcknowledgedCheckpoints(safeAgent, stateFiles, fileRuns);
 
-  const { rowsToAdd, blocked, entryByRowId } = selectCaptureRowsToAdd(canonicalEntries, {
-    baseDbPath: BASE_DB_PATH,
-    agentId: safeAgent,
-    captureTimestamp,
-    buildRow: buildCaptureRow,
-  });
-  for (const _blocked of blocked) {
-    console.warn(`[${safeAgent}] capture blocked by tombstone`);
-  }
-
-  let batchFailed = false;
+  let stored = 0;
+  let batchError = null;
+  const rowsToAdd = canonicalEntries.map(entry => ({ ...rowById.get(entry.id), vector: entry.vector }));
   if (rowsToAdd.length > 0) {
     try {
-      await table.add(rowsToAdd);
+      await db.storeBatch(rowsToAdd);
     } catch (err) {
-      batchFailed = true;
+      batchError = err;
       console.error(`[${safeAgent}] batch capture add error: ${err.message}`);
     }
   }
 
-  for (const row of rowsToAdd) {
-    const entry = entryByRowId.get(row.id);
+  for (const [index, row] of rowsToAdd.entries()) {
+    const entry = canonicalEntries[index];
     try {
       let durable = await findDurableCaptureRow(table, row);
-      if (!durable && batchFailed) {
-        await table.add([row]);
+      // After a timeout the batch may still arrive. The next run looks for it.
+      if (!durable && batchError && !(batchError instanceof TimeoutError)) {
+        await db.storeBatch([row]);
         durable = await findDurableCaptureRow(table, row);
       }
       if (!durable) throw new Error(`capture row ${row.id} was not readable after insert`);
@@ -1182,6 +1201,7 @@ async function captureAgent(agentId, embeddings) {
       stored++;
       persistAcknowledgedCheckpoints(safeAgent, stateFiles, fileRuns);
     } catch (err) {
+      if (err.reason === "tombstone_blocked") refused.add(entry.it);
       console.error(`[${safeAgent}] capture add error: ${err.message}`);
     }
   }
@@ -1191,40 +1211,40 @@ async function captureAgent(agentId, embeddings) {
   }
   persistAcknowledgedCheckpoints(safeAgent, stateFiles, fileRuns);
 
-  if (stored > 0) {
-    const groupCount = toCapture.filter(it => it._isGroup).length;
-    console.log(`[${safeAgent}] captured ${stored}/${toCapture.length} memories (${groupCount} group) from ${files.length} session-files`);
-  }
-  return { stored, candidates: toCapture.length };
+  return stored;
 }
 
 async function main() {
-  const filterArgs = process.argv.slice(2).filter(a => !a.startsWith("--"));
-  const allAgents = discoverAgents();
+  const filterArgs = parseScriptArgs(process.argv.slice(2), {}, { positionals: Infinity }).positionals.map(hostAgentId);
+  const host = readHostConfigFile(BASE, undefined, { agents: true });
+  const pluginConfig = host?.plugins?.entries?.["memory-lancedb-namespaced"]?.config || {};
+  const allAgents = discoverAgents(host);
   const agents = filterArgs.length > 0
     ? allAgents.filter(a => filterArgs.includes(a))
     : allAgents;
 
   console.log(`[main] processing ${agents.length} agents${filterArgs.length ? ` (filtered)` : ""}: ${agents.join(", ")}`);
 
+  const roots = { writerRoot: configuredWriterRoot(pluginConfig, BASE), registryRoot: configuredStoreRoot(pluginConfig, BASE) };
   const modules = await init();
-  const embeddings = createEmbeddings(modules, readPluginConfig(CONFIG_PATH));
+  const embeddings = createEmbeddings(modules, pluginConfig);
 
-  let totalStored = 0, totalCands = 0, errors = 0;
+  let totalStored = 0, totalCands = 0, errors = 0, failed = 0;
   for (const agent of agents) {
     try {
-      const r = await captureAgent(agent, embeddings);
-      totalStored += r.stored; totalCands += r.candidates;
+      const r = await captureAgent(agent, embeddings, roots);
+      totalStored += r.stored; totalCands += r.candidates; failed += r.failed;
     } catch (err) {
       errors++;
       console.error(`[${agent}] error: ${err.message}`);
     }
   }
 
-  console.log(`[main] done — stored=${totalStored}, candidates=${totalCands}, errors=${errors}`);
+  console.log(`[main] done — stored=${totalStored}, candidates=${totalCands}, errors=${errors}, failed=${failed}`);
+  if (errors > 0 || failed > 0) process.exitCode = 1;
 }
 
-const isDirectRun = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+const isDirectRun = isMain(import.meta.url);
 if (isDirectRun) {
   main().catch(err => {
     console.error("[main] fatal:", err.message);

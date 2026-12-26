@@ -337,6 +337,39 @@ describe("media hard delete (spec v2 12.1)", () => {
     assert.equal(isMediaJobDeleted(env.base, AGENT, mediaJobId(AGENT, msgId(1), 0)), true);
   });
 
+  it("N55-B-12: the retry removes the blob copy the delete could not remove, and keeps one another row uses", async () => {
+    let locked = true;
+    const env = setup({ spaceExtra: { writeGate: (op) => { if (locked && op === "media-blob-remove") throw Object.assign(new Error("busy"), { code: "EBUSY" }); } } });
+    const args = { agentId: AGENT, archiveDir: env.archiveDir, workspaceDir: env.workspaceDir };
+    const alone = await put(env, 1);
+    const shared = await put(env, 2);
+    const file = (row) => join(env.space.blobsFor(AGENT).agentRoot, row.blobPath);
+    const out = await env.life.deleteMedia({ ...args, ids: [alone.id, shared.id] });
+    assert.deepEqual(out.results.map((row) => row.reason), ["blob_remove_failed", "blob_remove_failed"]);
+    const user = await put(env, 3, {}, Buffer.from("jpeg-bytes-2"));
+    assert.equal(user.blobPath, shared.blobPath);
+    const blocked = await env.life.retryIncomplete(args);
+    assert.deepEqual([blocked.ok, blocked.stillIncomplete, blocked.completed], [false, [alone.id], [shared.id]]);
+    assert.ok(existsSync(file(alone)));
+    locked = false;
+    const done = await env.life.retryIncomplete(args);
+    assert.deepEqual([done.ok, done.completed], [true, [alone.id]]);
+    assert.equal(existsSync(file(alone)), false);
+    assert.ok(existsSync(file(user)));
+  });
+
+  it("N60-C-4: snapshots that cannot be read are reported as unknown, not as none", async () => {
+    const env = setup();
+    const args = { agentId: AGENT, archiveDir: env.archiveDir, workspaceDir: env.workspaceDir };
+    const snapshots = { stateDir: makeTempDir("media-delete-state-"), snapshotsDir: join(env.workspaceDir, "snapshots") };
+    const known = await put(env, 1);
+    assert.deepEqual((await env.life.deleteMedia({ ...args, ids: [known.id], snapshots })).snapshots, []);
+    writeFileSync(snapshots.snapshotsDir, "not a directory");
+    const unknown = await put(env, 2);
+    const out = await env.life.deleteMedia({ ...args, ids: [unknown.id], snapshots });
+    assert.deepEqual([out.ok, out.snapshots], [true, null]);
+  });
+
   it("the retry searches the text and the summary of a row separately (13a-3)", async () => {
     const TEXT = "DERIVED-TEXT-MARKER-0001";
     const SUMMARY = "SUMMARY-MARKER-ONLY-0002";
@@ -413,7 +446,7 @@ describe("media snapshots (spec v2 12.3)", () => {
 describe("MemoryOps.forget with the media space", () => {
   const ctx = { agentId: AGENT, userPrincipal: "u1" };
   const make = (extra = {}, card = null) => createMemoryWrite({
-    opsContext: { resolve: async () => ({ agentId: AGENT, memoryCtx: ctx, workspaceDir: "/nonexistent-w", archiveDir: "/nonexistent-a" }), assertOpen() {} },
+    opsContext: { resolve: async () => ({ agentId: AGENT, memoryCtx: ctx, workspaceDir: "/nonexistent-w", archiveDir: "/nonexistent-a", decidedBy: { actor: "principal:agent", actorType: "human" } }), assertOpen() {} },
     memoryDbAdapter: { getCard: async () => card },
     baseDbPath: "/b", pool: {}, sharedMemoryPool: {}, embeddings: {}, logger: null, ...extra,
   });
@@ -445,7 +478,7 @@ describe("MemoryOps.forget with the media space", () => {
     const calls = [];
     const lifecycle = { deleteBySourceMessage: async (p) => { calls.push(p); throw new Error("boom"); } };
     const write = createMemoryWrite({
-      opsContext: { resolve: async () => ({ agentId: AGENT, memoryCtx: { ...ctx, workspaceDir: dir }, workspaceDir: dir, archiveDir: join(dir, "archive") }), assertOpen() {} },
+      opsContext: { resolve: async () => ({ agentId: AGENT, memoryCtx: { ...ctx, workspaceDir: dir }, workspaceDir: dir, archiveDir: join(dir, "archive"), decidedBy: { actor: "principal:agent", actorType: "human" } }), assertOpen() {} },
       memoryDbAdapter: { getCard: async () => card, tombstoneCard: async () => ({}) },
       baseDbPath: "", pool: {}, sharedMemoryPool: {}, embeddings: {}, logger: null, getMediaLifecycle: async () => lifecycle,
     });
@@ -453,7 +486,7 @@ describe("MemoryOps.forget with the media space", () => {
     assert.equal(result.id, id);
     assert.equal(calls.length, 1);
     assert.equal(calls[0].sourceMessageId, msgId(5));
-    assert.deepEqual(result.media, { ok: false, deleted: 0, snapshots: [] });
+    assert.deepEqual(result.media, { ok: false, deleted: 0, snapshots: null });
   });
 });
 
@@ -465,7 +498,8 @@ describe("media hard delete over generations (design 4.4 and 4.5)", async () => 
   const { identityId } = await import("../lib/providers/embedding-identity.js");
   const { mediaIdentityFromFingerprint } = await import("../lib/media/reembed.js");
   const { LEGACY_MEDIA_GENERATION, mediaRegisterPaths, writeRegister } = await import("../lib/media/generation-register.js");
-  const { readDeletedSincePlan } = await import("../lib/media/deleted-since-plan.js");
+  const { readDeletedSincePlan, readRemovedSincePlan, recordDeletedSincePlan } = await import("../lib/media/deleted-since-plan.js");
+  const { readRemovals } = await import("../lib/tombstone.js");
 
   const mkProfile = (id, ch) => normalizeProfile({ id, model: `gemma-${id}`, backend: "llama-server", dimensions: MEDIA_VECTOR_DIM, artifactSha256: ch.repeat(64), media: { modalities: ["image", "audio"] } });
   const OLD = mkProfile("media-old", "a");
@@ -830,6 +864,63 @@ describe("media hard delete over generations (design 4.4 and 4.5)", async () => 
     assert.equal(out.results[0].reason, "write_ahead_failed");
     assert.ok(await inView(env, "active", env.rows.both.id));
     assert.ok(await inView(env, "previous", env.rows.both.id));
+  });
+
+  const openMigration = (env, id) => createMigrationStateStore({ stateRoot: env.stateRoot }).create({
+    id, state: "planned", space: "media", planDigest: `sha256:${"a".repeat(64)}`, source: { generation: "generation-media-a", versions: [] },
+    target: { generation: "generation-media-c", fingerprintId: embeddingFingerprintId(fingerprintForProfile(NEW2)) },
+  });
+  /** The space of `env` with patched views. */
+  const patched = (env, patch) => Object.create(env.active, { store: { value: { ...env.active.store, views: (options) => env.active.store.views(options).map((view) => ({ ...view, ...patch(view) })) } } });
+  const lifeOf = (env, patch) => createMediaLifecycle({ getSpace: async () => patched(env, patch), baseDbPath: env.base, lockWaitMs: 0 });
+  const refuseWrites = { withWriteDb: async () => { throw new Error("maintenance"); } };
+  const notesOf = (env) => readRemovals(env.base, AGENT).removals.map((note) => note.memoryId);
+
+  it("N56-C-2: a delete that removed nothing takes its ids off the write-ahead list, and only its own", async () => {
+    const env = await fixture();
+    await openMigration(env, "media-m4");
+    assert.equal((await env.life.deleteMedia({ ...base_(env), ids: [env.rows.activeOnly.id] })).ok, true);
+    recordDeletedSincePlan({ baseDbPath: env.base, ids: [], left: ["left-row-0001"] });
+    const out = await lifeOf(env, () => refuseWrites).deleteMedia({ ...base_(env), ids: [env.rows.both.id] });
+    assert.deepEqual([out.results[0].reason, out.results[0].changed], ["rewrite_failed", false]);
+    assert.deepEqual(readRemovedSincePlan({ baseDbPath: env.base, migrationId: "media-m4" }), { ids: [env.rows.activeOnly.id], left: ["left-row-0001"] });
+    assert.deepEqual(notesOf(env), [env.rows.activeOnly.id]);
+    assert.equal((await env.life.deleteMedia({ ...base_(env), ids: [env.rows.both.id] })).ok, true);
+    assert.ok(readDeletedSincePlan({ baseDbPath: env.base, migrationId: "media-m4" }).includes(env.rows.both.id));
+  });
+
+  it("N56-C-2: a write-ahead that fails half way takes the ids back too", async () => {
+    const env = await fixture();
+    await openMigration(env, "media-m5");
+    writeFileSync(join(env.root, "_tombstones"), "not a directory");
+    const out = await env.life.deleteMedia({ ...base_(env), ids: [env.rows.both.id] });
+    assert.equal(out.results[0].reason, "write_ahead_failed");
+    assert.ok(await inView(env, "active", env.rows.both.id));
+    assert.deepEqual(readDeletedSincePlan({ baseDbPath: env.base, migrationId: "media-m5" }), []);
+  });
+
+  it("N56-C-2: an id whose removal is still open stays listed and noted when a repeated delete fails; the retry then finishes it", async () => {
+    const env = await fixture();
+    await openMigration(env, "media-m6");
+    const half = await lifeOf(env, (view) => (view.role === "previous" ? refuseWrites : {})).deleteMedia({ ...base_(env), ids: [env.rows.both.id] });
+    assert.deepEqual([half.results[0].reason, half.results[0].changed], ["rewrite_failed", true]);
+    const again = await lifeOf(env, () => refuseWrites).deleteMedia({ ...base_(env), ids: [env.rows.both.id] });
+    assert.deepEqual([again.results[0].reason, again.results[0].changed], ["rewrite_failed", false]);
+    assert.deepEqual(readDeletedSincePlan({ baseDbPath: env.base, migrationId: "media-m6" }), [env.rows.both.id]);
+    assert.deepEqual(notesOf(env), [env.rows.both.id]);
+    const done = await env.life.retryIncomplete(base_(env));
+    assert.deepEqual([done.ok, done.completed], [true, [env.rows.both.id]]);
+    assert.equal(await inView(env, "previous", env.rows.both.id), null);
+    assert.deepEqual(notesOf(env), [env.rows.both.id]);
+  });
+
+  it("N56-C-5: a read pool that reports an old error while closing does not turn a finished delete into an unchanged one", async () => {
+    const env = await fixture();
+    const life = lifeOf(env, (view) => ({ reopenReaders: async () => { await view.reopenReaders(); throw new Error("late read failure"); } }));
+    const out = await life.deleteMedia({ ...base_(env), ids: [env.rows.both.id] });
+    assert.deepEqual([out.ok, out.results[0].state, out.results[0].blob], [true, "deleted", "removed"], JSON.stringify(out));
+    assert.equal(isMediaRowDeleted(env.base, AGENT, env.rows.both.id), true);
+    assert.deepEqual(notesOf(env), [env.rows.both.id]);
   });
 
   it("findSnapshotsHoldingMedia lists a snapshot that holds a real generation table (layout from createQuarantinedGeneration)", async () => {

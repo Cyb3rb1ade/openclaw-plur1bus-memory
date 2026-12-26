@@ -65,8 +65,8 @@ export function registerGroupAddressObserver(api, observe) {
 
 /**
  * @param {{api: object, host: object, autoRecall: boolean,
- *          getMemoryTurnRoutes: () => Promise<object|null>,
- *          turnRouteState: {initPromise?: Promise<object|null>},
+ *          getMemoryTurnRoutes: (() => Promise<object|null>)|null,
+ *          turnRouteState: {initPromise?: Promise<object|null>}|null,
  *          observeGroupAddress?: (event: object) => void}} ctx Registration context.
  * @returns {void}
  */
@@ -83,6 +83,7 @@ export function registerTurnRouteHooks(ctx) {
       if (decision?.handled) return decision;
     }
     observeGroupAddress?.(event);
+    if (!getMemoryTurnRoutes) return;
     replyDispatchInvocations += 1;
     host.logger.info(`memory-turn-routes: reply_dispatch handler invoked #${replyDispatchInvocations} dispatchKind=${String(hookCtx?.dispatchKind || "")} hasCtx=${Boolean(event?.ctx)} sessionKey=${describeSessionKey(event?.sessionKey || event?.ctx?.SessionKey || "")}`);
     const turnRoutes = await getMemoryTurnRoutes();
@@ -103,7 +104,7 @@ export function registerTurnRouteHooks(ctx) {
 
   api.on("agent_end", async (event, hookCtx) => {
     ctx.reviewTransport?.finish?.(hookCtx?.runId ?? event?.runId);
-    if (!turnRouteState.initPromise) return;
+    if (!turnRouteState?.initPromise) return;
     const turnRoutes = await turnRouteState.initPromise;
     const runId = hookCtx?.runId ?? event?.runId;
     if (runId !== undefined && runId !== null) turnRoutes?.clearRun(runId);

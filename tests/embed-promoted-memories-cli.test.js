@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { makeTempDir } from "./helpers/temp-dir.js";
+import { MemoryDB } from "../engine/store/memory-db.js";
+import { appendTombstoneToRegistry, buildTombstone } from "../lib/tombstone.js";
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const SCRIPT_PATH = join(TEST_DIR, "..", "scripts", "embed-promoted-memories.mjs");
@@ -282,7 +284,76 @@ describe("embed-promoted-memories CLI", () => {
     const code = await runCli(["--json"], fixture.runtime);
     assert.strictEqual(code, 0);
     assert.strictEqual(called, false);
-    assert.deepStrictEqual(JSON.parse(fixture.output()).counts, { planned: 1, inserted: 0, skipped: 0, failed: 0 });
+    assert.deepStrictEqual(JSON.parse(fixture.output()).counts, { planned: 1, inserted: 0, skipped: 0, blocked: 0, failed: 0 });
+  });
+
+  it("N56-A-9 writes into the active generation and obeys the deletions of the configured store", async () => {
+    const { runCli } = await loadScript();
+    const fixture = makeRuntimeFixture();
+    const base = join(fixture.home, "elsewhere", "store");
+    const generation = join(base, "generations", "g1");
+    mkdirSync(generation, { recursive: true });
+    writeFileSync(join(fixture.home, "openclaw.json"), JSON.stringify({
+      agents: { list: [{ id: "main" }, { id: "helper" }] },
+      plugins: { entries: { "memory-lancedb-namespaced": { config: { baseDbPath: base, reembedding: { activeGeneration: "g1", dimensions: 3 } } } } },
+    }));
+    writeFileSync(join(fixture.home, "workspace", "MEMORY.md"), [
+      "<!-- openclaw-memory-promotion:kept -->", "- Promotion that stays in the store",
+      "<!-- openclaw-memory-promotion:gone -->", "- Promotion the owner has deleted",
+    ].join("\n"));
+    const tombstone = buildTombstone({
+      card: { id: "00000000-0000-4000-8000-0000000000aa", text: "Promotion the owner has deleted", scope: "agent-private" },
+      agentId: "main", actor: "user", sourceOp: "forget",
+    });
+    appendTombstoneToRegistry(base, "main", { ...tombstone, status: "committed" });
+    const embedded = [];
+    fixture.runtime.createEmbedder = async () => ({ dimensions: 3, embed: async (text) => (embedded.push(text), [text.length, 1, 0]) });
+    // N57-A-7: a deletion is no failure, and its text never reaches the model.
+    assert.equal(await runCli(["--apply", "--json"], fixture.runtime), 0, fixture.output() + fixture.errors());
+    assert.equal(fixture.errors(), "");
+    assert.deepStrictEqual(JSON.parse(fixture.output()).counts, { planned: 2, inserted: 1, skipped: 0, blocked: 1, failed: 0 });
+    assert.deepStrictEqual(embedded, ["Promotion that stays in the store"]);
+    assert.equal(existsSync(join(base, "main")), false);
+    const db = new MemoryDB(join(generation, "main"), 3, null, { readOnly: true });
+    try {
+      await db.init();
+      assert.deepStrictEqual((await db.table.query().select(["text"]).toArray()).map((row) => row.text), ["Promotion that stays in the store"]);
+    } finally {
+      await db.shutdown();
+    }
+  });
+
+  it("N56-A-11 takes the promotions of an agent from the workspace the host gives it", async () => {
+    const { runCli } = await loadScript();
+    const fixture = makeRuntimeFixture();
+    mkdirSync(join(fixture.home, "workspace-helper"));
+    writeFileSync(join(fixture.home, "workspace-helper", "MEMORY.md"), [
+      "<!-- openclaw-memory-promotion:h1 -->", "- First promotion of the helper",
+      "<!-- openclaw-memory-promotion:h2 -->", "- Second promotion of the helper",
+    ].join("\n"));
+    writeFileSync(join(fixture.home, "openclaw.json"), JSON.stringify({ agents: { entries: { main: { default: true }, helper: {} } } }));
+    assert.equal(await runCli(["--json"], fixture.runtime), 0, fixture.errors());
+    assert.deepStrictEqual(JSON.parse(fixture.output()).agents.map(({ agentId, counts }) => [agentId, counts.planned]), [["helper", 2], ["main", 1]]);
+  });
+
+  it("N57-A-6 finds an agent by the spelling of the config", async () => {
+    const { runCli } = await loadScript();
+    const fixture = makeRuntimeFixture();
+    const workspace = join(fixture.home, "workspace");
+    writeFileSync(join(fixture.home, "openclaw.json"), JSON.stringify({ agents: { entries: { Main: { workspace } } } }));
+    assert.equal(await runCli(["--agent", "Main", "--json"], fixture.runtime), 0, fixture.errors());
+    assert.deepStrictEqual(JSON.parse(fixture.output()).agents.map(({ agentId, counts }) => [agentId, counts.planned]), [["main", 1]]);
+  });
+
+  it("N56-A-17 takes the agents from entries, not from an old list next to them", async () => {
+    const { runCli } = await loadScript();
+    const fixture = makeRuntimeFixture();
+    const workspace = join(fixture.home, "workspace");
+    writeFileSync(join(fixture.home, "openclaw.json"), JSON.stringify({
+      agents: { entries: { Main: { workspace } }, list: [{ id: "stale", workspace }] },
+    }));
+    assert.equal(await runCli(["--json"], fixture.runtime), 0, fixture.errors());
+    assert.deepStrictEqual(JSON.parse(fixture.output()).agents.map(({ agentId }) => agentId), ["main"]);
   });
 
   it("uses injected apply dependencies and redacts credential-shaped failures", async () => {

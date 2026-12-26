@@ -6,6 +6,7 @@ import { afterEach, describe, it } from "node:test";
 
 import { MemoryDB } from "../engine/store/memory-db.js";
 import { createEngine } from "../engine/create-engine.js";
+import { strengthenMemory } from "../lib/dreaming/light-dream.js";
 import { createTurnCapture } from "../engine/capture/capture-turn.js";
 import { getActiveEmbeddingSpace } from "../lib/embedding-space.js";
 import { createStubHost } from "../lib/host-services.js";
@@ -24,6 +25,73 @@ describe("maintenance gate as a writer guard (7.27.0)", () => {
     assert.throws(() => gate.assertWritable("store"), (error) => error.code === "migration_switching" && error.retryable === true);
     await gate.exit({ reason: "reembedding_copy", migrationId: "m1" });
     assert.doesNotThrow(() => gate.assertWritable("store"));
+  });
+
+  it("drains native writes and rechecks the writer after asynchronous initialization", async () => {
+    const gate = createMemoryMaintenanceGate();
+    const input = { reason: "reembedding_switch", migrationId: "drain" };
+    const db = new MemoryDB(makeTempDir("drain-db-"), 3, null, { writeGate: gate.assertWritable });
+    const started = Promise.withResolvers();
+    const pending = Promise.withResolvers();
+    const initializing = Promise.withResolvers();
+    db.init = async () => {};
+    db._prepareEntryForStore = row => row;
+    let calls = 0;
+    db.table = { add: () => { calls++; started.resolve(); return pending.promise; } };
+    const first = db.store({ id: "first" });
+    await started.promise;
+    db.init = () => initializing.promise;
+    const second = db.storeBatch([{ id: "second" }]);
+    let entered = false;
+    const freeze = gate.enter(input).then(() => { entered = true; });
+    initializing.resolve();
+    await assert.rejects(second, { code: "migration_switching" });
+    assert.equal(entered, false);
+    assert.equal(calls, 1);
+    pending.resolve();
+    await Promise.all([first, freeze]);
+    assert.equal(entered, true);
+    gate.retireWriter();
+    await gate.exit(input);
+    await assert.rejects(db.store({}), { code: "migration_switching" });
+  });
+
+  it("releases the lease after a bounded drain without forgetting pending scoped writes", async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const gate = createMemoryMaintenanceGate();
+    const db = new MemoryDB(makeTempDir("batch-gate-"), 3, null, { writeGate: gate.assertWritable });
+    const pending = Promise.withResolvers();
+    const work = db._inventoryWrite(() => pending.promise);
+    const input = { reason: "reembedding_switch", migrationId: "drain", timeoutMs: 20 };
+    for (let i = 0; i < 2; i++) {
+      const freeze = gate.enter(input);
+      t.mock.timers.tick(20);
+      await assert.rejects(freeze, { code: "reembedding_writes_pending" });
+      assert.equal(gate.status().active, false);
+    }
+    pending.resolve();
+    await work;
+    await gate.enter(input);
+    await gate.exit(input);
+  });
+
+  it("blocks a late light-dream update behind the switch gate", async (t) => {
+    const gate = createMemoryMaintenanceGate();
+    const input = { reason: "reembedding_switch", migrationId: "late-dream" };
+    const id = "11111111-1111-4111-8111-111111111111";
+    const db = new MemoryDB(makeTempDir("dream-gate-"), 2, null, { writeGate: gate.assertWritable });
+    t.after(() => db.shutdown());
+    await db.store({ id, text: "test", vector: [0.1, 0.2], category: "fact", replayCount: 0 });
+    const read = db.getById.bind(db);
+    db.getById = async (key) => {
+      const row = await read(key);
+      await gate.enter(input);
+      return row;
+    };
+    assert.equal(await strengthenMemory(db, id), false);
+    assert.equal(Number((await read(id)).replayCount), 0);
+    assert.equal(gate.status().active, true);
+    await gate.exit(input);
   });
 
   it("MemoryDB write paths consult the gate; a database without one behaves as in 7.26.1", async () => {
@@ -49,28 +117,38 @@ describe("capture during a re-embedding freeze (7.27.0)", () => {
   const hookCtx = { agentId: "a" };
   const opts = () => ({ memoryCtx: { agentId: "a" }, agentContext: { origin: "user", background: false }, incognitoClassified: true });
 
-  it("keeps the turn and runs it again once the gate is released", async () => {
+  it("keeps the turn and runs it again once the gate is released", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     let calls = 0;
     const seen = [];
     const guard = { automatic: () => {
       calls += 1;
       return calls <= 2 ? { allowed: false, reason: "migration_switching", retryable: true } : { allowed: true };
     } };
-    const captureTurn = createTurnCapture({ host: { logger: quiet }, workspacePolicyGuard: guard, maintenanceDeferPollMs: 5, classifyHostIncognitoSession: async () => { seen.push("classified"); return false; } });
+    const captureTurn = createTurnCapture({ host: { logger: quiet }, workspacePolicyGuard: guard, maintenanceDeferPollMs: 5, runtimeScheduler: { enqueueCapture: id => seen.push(id) } });
     assert.equal(await captureTurn(event, hookCtx, opts()), undefined);
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    assert.ok(calls >= 4, `guard consulted again after the first denial (${calls})`);
+    assert.equal(calls, 1);
+    t.mock.timers.tick(5);
+    assert.equal(calls, 2);
+    assert.deepEqual(seen, []);
+    t.mock.timers.tick(5);
+    await Promise.resolve();
+    assert.equal(calls, 4, "the release poll and the retried turn both check the gate");
+    t.mock.timers.tick(5);
+    assert.deepEqual(seen, ["a"], "the deferred turn reaches the scheduler exactly once");
   });
 
-  it("does not defer a disabled workspace", async () => {
+  it("does not defer a disabled workspace", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     let calls = 0;
     const captureTurn = createTurnCapture({ host: { logger: quiet }, workspacePolicyGuard: { automatic: () => { calls += 1; return { allowed: false, reason: "workspace_disabled" }; } }, maintenanceDeferPollMs: 5 });
     await captureTurn(event, hookCtx, opts());
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    t.mock.timers.tick(60);
     assert.equal(calls, 1, "checked once in the turn, never polled again");
   });
 
-  it("reads the gate once per turn: a gate that opens in between neither runs the turn twice nor loses it", async () => {
+  it("reads the gate once per turn: a gate that opens in between neither runs the turn twice nor loses it", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const logs = [];
     let calls = 0;
     const guard = { automatic: () => {
@@ -83,7 +161,8 @@ describe("capture during a re-embedding freeze (7.27.0)", () => {
     assert.equal(calls, 1, "the first read decides; the turn waits in the queue only");
   });
 
-  it("logs a deferred capture that finds the gate closed for another reason", async () => {
+  it("logs a deferred capture that finds the gate closed for another reason", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const logs = [];
     let calls = 0;
     const guard = { automatic: () => {
@@ -95,7 +174,8 @@ describe("capture during a re-embedding freeze (7.27.0)", () => {
     const logger = { ...quiet, warn: (...args) => logs.push(args.map(String).join(" ")) };
     const captureTurn = createTurnCapture({ host: { logger }, workspacePolicyGuard: guard, maintenanceDeferPollMs: 5 });
     await captureTurn(event, hookCtx, opts());
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    t.mock.timers.tick(5);
+    await Promise.resolve();
     assert.ok(logs.some((line) => line.includes("deferred-dropped")), logs.join("\n"));
   });
 });

@@ -14,7 +14,7 @@ import type {
   EngineEventName, EngineStatus, EmbeddingProbeError, EmbeddingServeResult, HostFetch, HostServices,
   HostCapabilities, IpcAddress, JobLastRun, JobName, JobRegistry, JobRun, JobTrigger, MemoryOps, MemoryOpError, MemoryOpErrorCode,
   MemoryImportOutcome, MemoryImportRejectReason, MemoryProposalStatus, MemoryRebindResult, MemoryUnbindResult, ModelsStatus, ModelState, ObsidianOps, Principal, RecallOptions, RecallQuery, RecallResult, RecallTiming,
-  ProviderCredentialConfig, RemoteRerankerConfig, RerankProtocol, SchemaVersion, SecretPurpose, SecretStore, StoreAdoptIdentitySource, StoreAdoptIncompatibleReason, StoreOps, TurnOrigin, TurnRecord,
+  ProviderCredentialConfig, RemoteRerankerConfig, RerankProtocol, SchemaVersion, SecretPurpose, SecretStore, StoreAdoptIdentitySource, StoreAdoptIncompatibleReason, StoreOps, TurnOrigin, TurnRecord, WorkspacePolicyIdentity,
 } from "./engine.js";
 import type { createEngine } from "./engine.js";
 
@@ -105,7 +105,7 @@ assertTrue<Exact<Parameters<Engine["close"]>, [opts?: { budgetMs?: number }]>>()
 assertTrue<Exact<Parameters<typeof createEngine>[2], { internals?: Record<string, unknown> } | undefined>>();
 assertTrue<Exact<ReturnType<typeof createEngine>, Engine>>();
 assertTrue<Exact<Engine["contract"], ContractVersion>>();
-assertTrue<Exact<ContractVersion, "1.18.0">>();
+assertTrue<Exact<ContractVersion, "1.19.0">>();
 
 // 1.5.0: typed MemoryOps surface (E1 Task 2).
 assertTrue<Exact<Engine["memory"], MemoryOps>>();
@@ -252,5 +252,15 @@ assertTrue<Exact<RemoteRerankerConfig["provider"], "cohere" | "jina" | "voyage" 
 assertTrue<Exact<RerankProtocol, "cohere" | "jina" | "voyage" | "tei">>();
 // 1.17.0: AdminOps.reembedding.validate; 1.18.0: driver, lifecycle, estimate, neo and rollbackSwitch (additive).
 assertTrue<Exact<keyof AdminOps["reembedding"], "plan" | "apply" | "resume" | "validate" | "rollback" | "status" | "switch" | "driver" | "cancel" | "discard" | "cleanup" | "reissueToken" | "rollbackSwitch" | "estimate" | "neo">>();
+// 1.19.0: these members declare the arguments they require.
+assertTrue<Exact<Parameters<AdminOps["reembedding"]["plan"]>["length"], 1>>();
+assertTrue<Exact<Parameters<AdminOps["reembedding"]["apply"]>, [req: { id: string; token: string }]>>();
+assertTrue<Exact<Parameters<AdminOps["reembedding"]["resume"]>, [req: { id: string; token: string }]>>();
+assertTrue<Exact<Parameters<AdminOps["reembedding"]["switch"]>, [req: { id: string; token: string }]>>();
+assertTrue<Exact<Parameters<AdminOps["reembedding"]["validate"]>, [req: { id: string }]>>();
+assertTrue<Exact<Parameters<AdminOps["reembedding"]["rollback"]>, [req: { completedId: string; newMigrationId: string }]>>();
+assertTrue<Exact<Parameters<AdminOps["reembedding"]["status"]>, [id: string]>>();
+assertTrue<Exact<Parameters<AdminOps["workspacePolicy"]["get"]>, [identity: WorkspacePolicyIdentity]>>();
+assertTrue<Exact<Parameters<AdminOps["workspacePolicy"]["list"]>, []>>();
 assertTrue<Exact<keyof AdminOps["reembedding"]["driver"], "start" | "pause" | "status">>();
 assertTrue<Exact<keyof AdminOps["reembedding"]["neo"], "scan" | "start" | "pause" | "skip" | "status">>();

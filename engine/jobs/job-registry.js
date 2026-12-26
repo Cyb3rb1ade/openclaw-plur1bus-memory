@@ -19,9 +19,15 @@ import { appendDreamDiaryEntry } from "../../lib/dreaming/dream-diary.js";
 import { createJobLedger, LEDGER_VERSION } from "./job-ledger.js";
 import { JOB_SPECS } from "./job-specs.js";
 import { isSafeAgentId } from "../../lib/sql-safety.js";
-import { describeError } from "../../lib/log-redact.js";
+import { describeError, shortHash } from "../../lib/log-redact.js";
 
 const EXIT = Symbol("plur1bus.job.exit");
+
+// Runs in flight in this process. A plugin reload starts a second registry
+// while the first still finishes its runs, and possibly from a second copy of
+// this module, so the set hangs on the process.
+const LIVE_RUNS = Symbol.for("plur1bus.jobs.liveRuns");
+const liveRuns = globalThis[LIVE_RUNS] ??= new Set();
 
 export const BREAKER_PHASES = Object.freeze(new Set(["rem", "deep"]));
 
@@ -30,6 +36,10 @@ export const MAX_ATTEMPTS = 3;
 
 /** rem/deep phases share this many LLM sessions per agent per sweep. */
 export const BREAKER_LIMIT = 3;
+
+// Two link builds would overwrite each other's checkpoint. The nightly one can
+// outlive its caller's timeout, so the next start may find it still running.
+const EXCLUSIVE_JOBS = new Set(["discover-semantic-links"]);
 
 /** @param {number} ms @returns {string} UTC day. */
 export function sweepKey(ms) {
@@ -61,9 +71,10 @@ function priorIncompleteStreak(rows, job, pendingKeys) {
   for (let i = rows.length - 1; i >= 0; i -= 1) {
     const row = rows[i];
     if (row.job !== job || row.outcome === "skipped") continue;
-    if (row.outcome !== "incomplete") break;
     const rowKeys = Array.isArray(row.pendingKeys) ? row.pendingKeys : [];
-    if (pendingKeys.length > 0 && rowKeys.length > 0 && !rowKeys.some((key) => pendingKeys.includes(key))) break;
+    if (pendingKeys.length && rowKeys.length && !rowKeys.some(key =>
+      pendingKeys.includes(typeof key === "string" ? key.replace(/-W([1-9])$/, "-W0$1") : key))) continue;
+    if (row.outcome !== "incomplete") break;
     streak += 1;
   }
   return streak;
@@ -82,6 +93,9 @@ function buildCompletedKeys(rows) {
 function buildAbandonedKeys(rows) {
   const keys = new Set();
   for (const row of rows) {
+    if (Array.isArray(row?.abandonedKeys)) {
+      for (const key of row.abandonedKeys) keys.add(key);
+    }
     if (row?.outcome === "abandoned" && Array.isArray(row?.pendingKeys)) {
       for (const key of row.pendingKeys) keys.add(key);
     }
@@ -108,12 +122,13 @@ export function createJobRegistry({ host, jobsRoot = null, idFactory = () => ran
   const clock = () => (typeof host?.clock === "function" ? host.clock() : Date.now());
   const ledgers = new Map();
   const recovered = new Set();
+  const liveKey = (agentId, runId) => [jobsRoot, agentId, runId].join("\u0000");
   const warnedLedgerUnwritable = new Set();
   const migratedStores = new Set();
   // In-flight state (final review I4). A run's ledger row lands only when it
   // finishes, so the snapshot a concurrent start reads cannot see it: the
   // breaker counts in-flight rem/deep sessions from here as well, per agent
-  // and sweep, and a singleton or rem/deep job runs at most once per agent
+  // and sweep, and a singleton, rem/deep or exclusive job runs at most once per agent
   // at a time.
   const inflightSessions = new Map();
   const inflightJobs = new Set();
@@ -164,6 +179,7 @@ export function createJobRegistry({ host, jobsRoot = null, idFactory = () => ran
     if (recovered.has(agentId)) return;
     const finished = new Set(ledger.readAll().map((row) => row.runId));
     for (const marker of ledger.orphanMarkers()) {
+      if (liveRuns.has(liveKey(agentId, marker.runId))) continue;
       if (!finished.has(marker.runId)) {
         const startedAt = Number.isFinite(marker.startedAt) ? marker.startedAt : clock();
         const finishedAt = clock();
@@ -193,7 +209,7 @@ export function createJobRegistry({ host, jobsRoot = null, idFactory = () => ran
       try {
         ledger.removeMarker(marker.runId);
       } catch (removeError) {
-        host.logger.warn(`plur1bus job ${marker.job ?? "unknown"}[${agentId}]: orphan marker ${marker.runId} is recorded but its marker could not be removed (harmless — it stays but is already accounted for): ${String(removeError?.message || removeError)}`);
+        host.logger.warn(`plur1bus job ${marker.job ?? "unknown"}[${agentId}]: orphan marker ${marker.runId} is recorded but its marker could not be removed (harmless — it stays but is already accounted for): ${describeError(removeError)}`);
       }
     }
     recovered.add(agentId);
@@ -216,6 +232,7 @@ export function createJobRegistry({ host, jobsRoot = null, idFactory = () => ran
       skip: (reason, output) => jobExit("skipped", reason, output),
       incomplete: (reason, output) => jobExit("incomplete", reason, output),
       noteDiary: (result) => {
+        if (inflight.diary && result?.reason === "not_attempted") return;
         inflight.diary = { written: result?.written === true, ...(result?.reason ? { reason: String(result.reason) } : {}) };
       },
       markCompletedKey: (key) => { if (key && !inflight.keys.includes(key)) inflight.keys.push(String(key)); },
@@ -295,6 +312,7 @@ export function createJobRegistry({ host, jobsRoot = null, idFactory = () => ran
 
   function release(inflight) {
     inflightRuns.delete(inflight.runId);
+    liveRuns.delete(liveKey(inflight.agentId, inflight.runId));
     if (inflight.sessionKey) {
       const left = (inflightSessions.get(inflight.sessionKey) ?? 1) - 1;
       if (left > 0) inflightSessions.set(inflight.sessionKey, left);
@@ -311,9 +329,22 @@ export function createJobRegistry({ host, jobsRoot = null, idFactory = () => ran
     release(inflight);
     let outcome = exit.outcome;
     let reason = exit.reason;
+    const exhausted = [];
     if (ledger && outcome !== "skipped") {
-      const streak = priorIncompleteStreak(snapshot, inflight.job, inflight.pendingKeys);
+      const streak = priorIncompleteStreak(snapshot, inflight.job, []);
       inflight.attempt = streak + 1;
+      if (inflight.pendingKeys.length) {
+        const attempts = inflight.pendingKeys.map(key => {
+          const attempt = priorIncompleteStreak(snapshot, inflight.job, [key.replace(/-W([1-9])$/, "-W0$1")]) + 1;
+          if (outcome === "incomplete" && attempt >= MAX_ATTEMPTS) exhausted.push(key);
+          return attempt;
+        });
+        inflight.attempt = Math.max(...attempts);
+        if (exhausted.length && exhausted.length < inflight.pendingKeys.length) {
+          inflight.pendingKeys = inflight.pendingKeys.filter(key => !exhausted.includes(key));
+          inflight.attempt = Math.max(...attempts.filter(attempt => attempt < MAX_ATTEMPTS));
+        }
+      }
       if (outcome === "incomplete" && inflight.attempt >= MAX_ATTEMPTS) {
         outcome = "abandoned";
         reason = `abandoned_after_retries:${exit.reason || "incomplete"}`;
@@ -353,6 +384,7 @@ export function createJobRegistry({ host, jobsRoot = null, idFactory = () => ran
       counts: {},
       ...(inflight.keys.length ? { keys: [...inflight.keys] } : {}),
       ...(inflight.pendingKeys.length ? { pendingKeys: [...inflight.pendingKeys] } : {}),
+      ...(outcome === "incomplete" && exhausted.length ? { abandonedKeys: exhausted } : {}),
       ...(inflight.pendingKeys.length || inflight.keys.length ? { idempotencyKey: inflight.pendingKeys[0] ?? inflight.keys[0] } : {}),
       ...(inflight.diary ? { diary: inflight.diary } : {}),
     };
@@ -364,7 +396,7 @@ export function createJobRegistry({ host, jobsRoot = null, idFactory = () => ran
         ledger.append(rowOf(run));
         appended = true;
       } catch (appendError) {
-        host.logger.warn(`plur1bus job ${run.job}[${run.agentId}]: ledger append failed; the marker stays for crash recovery: ${String(appendError?.message || appendError)}`);
+        host.logger.warn(`plur1bus job ${run.job}[${run.agentId}]: ledger append failed; the marker stays for crash recovery: ${describeError(appendError)}`);
       }
       // Only attempt to clear the marker once the row it guards is actually
       // durable — clearing it after a failed append would let a crash
@@ -373,7 +405,7 @@ export function createJobRegistry({ host, jobsRoot = null, idFactory = () => ran
         try {
           ledger.removeMarker(run.runId);
         } catch (removeError) {
-          host.logger.warn(`plur1bus job ${run.job}[${run.agentId}]: ledger row was recorded but its start marker could not be removed (harmless — the next recovery pass sees the row and skips it): ${String(removeError?.message || removeError)}`);
+          host.logger.warn(`plur1bus job ${run.job}[${run.agentId}]: ledger row was recorded but its start marker could not be removed (harmless — the next recovery pass sees the row and skips it): ${describeError(removeError)}`);
         }
       }
     }
@@ -426,6 +458,7 @@ export function createJobRegistry({ host, jobsRoot = null, idFactory = () => ran
         recoverOnce(agentId, ledger);
         ledger.writeMarker(inflight);
         markerWritten = true;
+        liveRuns.add(liveKey(agentId, inflight.runId));
         if (typeof ledger.snapshot === "function") {
           const snap = ledger.snapshot();
           snapshot = snap.rows;
@@ -448,7 +481,7 @@ export function createJobRegistry({ host, jobsRoot = null, idFactory = () => ran
             ledger.removeMarker(inflight.runId);
           } catch (removeError) {
             // Recovery covers a leftover marker on the next start.
-            host.logger.debug(`plur1bus job ${name}[${agentId}]: marker ${inflight.runId} could not be removed after the ledger failed (recovery records it at the next start): ${String(removeError?.message || removeError)}`);
+            host.logger.debug(`plur1bus job ${name}[${agentId}]: marker ${inflight.runId} could not be removed after the ledger failed (recovery records it at the next start): ${describeError(removeError)}`);
           }
         }
         const message = `plur1bus job ${name}[${agentId}]: ledger unwritable, not running: ${describeError(writeError)}`;
@@ -474,11 +507,11 @@ export function createJobRegistry({ host, jobsRoot = null, idFactory = () => ran
     if (signal?.aborted) {
       return finish(inflight, jobExit("skipped", "aborted", undefined), null, ledger, snapshot);
     }
-    // A singleton or rem/deep job already running for this agent: this start
+    // A singleton, rem/deep or exclusive job already running for this agent: this start
     // is skipped (and recorded like any other skip) rather than run twice.
     // Everything from run() entry to here is synchronous, so the check and
     // the reservation cannot interleave with another start.
-    if (spec.singleton || BREAKER_PHASES.has(spec.phase)) {
+    if (spec.singleton || BREAKER_PHASES.has(spec.phase) || EXCLUSIVE_JOBS.has(name)) {
       const jobKey = `${agentId}\u0000${name}`;
       if (inflightJobs.has(jobKey)) {
         return finish(inflight, jobExit("skipped", "already_running", {
@@ -612,7 +645,7 @@ export function createJobRegistry({ host, jobsRoot = null, idFactory = () => ran
       ok = false;
       rows = [];
       unreadableLines = 0;
-      host.logger.debug(`plur1bus jobs: health could not read the ledger for agent ${agentId}: ${String(error?.message || error)}`);
+      host.logger.debug(`plur1bus jobs: health could not read the ledger for agent ${agentId}: ${describeError(error)}`);
     }
     return {
       ok,
@@ -649,7 +682,7 @@ export function createJobRegistry({ host, jobsRoot = null, idFactory = () => ran
       } else {
         ledgerAvailable = false;
         names = [];
-        host.logger.debug(`plur1bus jobs: health could not read jobs root ${jobsRoot}: ${String(error?.message || error)}`);
+        host.logger.debug(`plur1bus jobs: health could not read jobs root ${shortHash(jobsRoot)}: ${describeError(error)}`);
       }
     }
     const agentIds = new Set(names);

@@ -15,6 +15,8 @@ import {
   validatedIdentity,
 } from "../../lib/memory-request-context.js";
 import { safeAgentId, safeUuid } from "../../lib/sql-safety.js";
+import { TimeoutError } from "../../lib/with-timeout.js";
+import { describeError } from "../../lib/log-redact.js";
 import { memoryOpError } from "./errors.js";
 import { createRebindLedger } from "./rebind-ledger.js";
 
@@ -106,7 +108,23 @@ export function createMemoryRebind({
 
   async function patchOwner(db, cardId, ownerUserId) {
     ledger.assertLockHeld();
-    await db.update(cardId, { ownerUserId });
+    try {
+      await db.update(cardId, { ownerUserId });
+    } catch (err) {
+      if (!(err instanceof TimeoutError) || !err.settlement || typeof err.settlement.then !== "function") {
+        throw err;
+      }
+      if (err.label === "MemoryDB.update"
+        || err.label?.startsWith("MemoryDB.update.inPlace:")
+        || err.label?.startsWith("MemoryDB.update.replace:")) {
+        await err.settlement;
+        return;
+      }
+      await err.settlement.catch((settleErr) => {
+        logger?.debug?.(`memory-ops.rebind: pre-update timeout settlement failed: ${describeError(settleErr)}`);
+      });
+      throw err;
+    }
   }
 
   async function readWriteNamespace(agentId, fn) {
@@ -196,6 +214,11 @@ export function createMemoryRebind({
           try {
             row = await db.getById(card.cardId);
           } catch (err) {
+            if (err instanceof TimeoutError && err.settlement && typeof err.settlement.then === "function") {
+              await err.settlement.catch((settleErr) => {
+                logger?.debug?.(`memory-ops.rebind: lookup timeout settlement failed: ${describeError(settleErr)}`);
+              });
+            }
             logger?.warn?.(`memory-ops.rebind: lookup failed for agent '${agentId}': ${err?.code || "error"}`);
             throw memoryOpError("storage", "rebind lookup failed");
           }
@@ -283,6 +306,11 @@ export function createMemoryRebind({
         try {
           row = await db.getById(card.cardId);
         } catch (err) {
+          if (err instanceof TimeoutError && err.settlement && typeof err.settlement.then === "function") {
+            await err.settlement.catch((settleErr) => {
+              logger?.debug?.(`memory-ops.unbind: lookup timeout settlement failed: ${describeError(settleErr)}`);
+            });
+          }
           logger?.warn?.(`memory-ops.unbind: lookup failed: ${err?.code || "error"}`);
           throw memoryOpError("storage", "unbind lookup failed");
         }

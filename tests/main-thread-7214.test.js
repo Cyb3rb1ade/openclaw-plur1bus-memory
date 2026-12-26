@@ -3,7 +3,8 @@
 // the graph dedupe uses an incremental existence index.
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 
 import { createNeoStore, EMBEDDING_DEFERRED_RETRY_MS, readJsonlRange, resetEmbeddingDrainCheckpoints } from "../lib/neo-arch.js";
@@ -65,6 +66,66 @@ describe("7.21.4 embedding drain checkpoint", () => {
     assert.equal(later.processed, 1);
   });
 
+  /** A store with `ids` queued and a drain at a given minute, with an embedder that fails for the texts in `failing`. */
+  function drainAt(ids, failing) {
+    const store = createNeoStore(makeTempDir("plur1bus-n57c7-"), "ws");
+    store.appendCandidates(ids.map(candidate));
+    store.appendEmbeddingQueue(ids.map(candidate));
+    const start = Date.now();
+    const calls = [];
+    const embedder = async (text) => { calls.push(text); if (failing.has(text)) throw new Error("rejected"); return [1, 0]; };
+    const drain = (minute, options = {}) => store.drainEmbeddingQueue({ impact: "low", dimensions: 2, embedder, now: start + minute * 60_000, ...options });
+    const lines = () => readFileSync(store.paths.embeddings, "utf8").split("\n").filter(Boolean).length;
+    return { store, calls, drain, lines };
+  }
+
+  it("N57-C-7: an entry that always fails is tried at growing intervals, also while new entries arrive, and is never lost", async () => {
+    const failing = new Set(["statement bad"]);
+    const { store, calls, drain, lines } = drainAt(["bad", "ok"], failing);
+    await drain(0);
+    const before = lines();
+    const DAY = 24 * 60;
+    for (let minute = 5; minute <= 10 * DAY; minute += 5) {
+      if (minute % DAY === 0) { store.appendCandidates([candidate(`n${minute}`)]); store.appendEmbeddingQueue([candidate(`n${minute}`)]); }
+      await drain(minute);
+    }
+    const tries = calls.filter((text) => text === "statement bad").length;
+    assert.ok(tries >= 100 && tries <= 130, `tried ${tries} times in ten days`);
+    assert.equal(lines() - before, (tries - 1) + 2 * 10, "one line per try, two per new entry");
+    failing.clear();
+    await drain(11 * DAY + 5);
+    assert.equal(store.maintenance.readCandidates(50).filter((c) => c.id === "bad").at(-1)?.embeddingStatus, "fresh");
+  });
+
+  it("N57-C-7: after a long outage the entries wait two hours at most", async () => {
+    const failing = new Set(["statement a", "statement b"]);
+    const { drain } = drainAt(["a", "b"], failing);
+    for (let minute = 0; minute <= 720; minute += 5) await drain(minute);
+    failing.clear();
+    let processed = 0;
+    for (let minute = 725; minute <= 845; minute += 5) processed += (await drain(minute)).processed;
+    assert.equal(processed, 2);
+  });
+
+  it("N57-C-7: more than 200 open entries, and a drain that ran out of time, keep the checkpoint", async () => {
+    const ids = Array.from({ length: 250 }, (_, i) => `e${i}`);
+    const failing = new Set(ids.map((id) => `statement ${id}`));
+    const { store, calls, drain } = drainAt(ids, failing);
+    await drain(0);
+    assert.equal(calls.length, 250);
+    assert.equal((await drain(1)).unchanged, true);
+    store.appendCandidates([candidate("fresh")]);
+    store.appendEmbeddingQueue([candidate("fresh")]);
+    assert.equal((await drain(2)).processed, 1);
+    assert.equal(calls.length, 251, "only the new entry is embedded");
+
+    const stopped = await drain(11, { signal: AbortSignal.abort() });
+    assert.equal(stopped.stoppedEarly, true);
+    failing.clear();
+    assert.equal((await drain(12, { maxItems: 100 })).processed, 100);
+    assert.equal((await drain(13, { maxItems: 500 })).processed, 150, "nothing is lost");
+  });
+
   it("reads a rewritten queue in full", async () => {
     const store = createNeoStore(makeTempDir("plur1bus-7214-rewrite-"), "ws");
     store.appendCandidates([candidate("e"), candidate("f")]);
@@ -81,6 +142,34 @@ describe("7.21.4 embedding drain checkpoint", () => {
     const drained = await store.drainEmbeddingQueue({ impact: "low", dimensions: 2, embedder: embedder.embed });
     assert.equal(drained.processed, 1);
     assert.deepEqual(embedder.calls, ["statement f"]);
+  });
+
+  it("reads the candidate journal in full only for a target that is not among the last lines", async (t) => {
+    const store = createNeoStore(makeTempDir("plur1bus-n59-tail-"), "ws");
+    store.appendCandidates(Array.from({ length: 700 }, (_, i) => candidate(`m${i}`)));
+    store.appendCandidates([{ ...candidate("m5"), statement: "statement m5 revised" }]);
+    let fullReads = 0;
+    const original = fs.readFileSync;
+    t.mock.method(fs, "readFileSync", (path, ...rest) => {
+      if (path === store.paths.candidates) fullReads += 1;
+      return original(path, ...rest);
+    });
+    syncBuiltinESMExports();
+    t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+    const embedded = async (...ids) => {
+      store.appendEmbeddingQueue(ids.map(candidate));
+      fullReads = 0;
+      const embedder = countingEmbedder();
+      await store.drainEmbeddingQueue({ impact: "low", dimensions: 2, embedder: embedder.embed });
+      return embedder.calls;
+    };
+    assert.deepEqual(await embedded("m698", "m5"), ["statement m698", "statement m5 revised"]);
+    assert.equal(fullReads, 0);
+    assert.deepEqual(await embedded("m699", "m1"), ["statement m699", "statement m1"]);
+    assert.equal(fullReads, 1);
+    const fresh = store.maintenance.readCandidates(2000).filter((c) => c.embeddingStatus === "fresh");
+    assert.deepEqual(fresh.map((c) => c.id).sort(), ["m1", "m5", "m698", "m699"]);
+    assert.equal(fresh.find((c) => c.id === "m5").statement, "statement m5 revised");
   });
 
   it("readJsonlRange stops at the last complete line", () => {

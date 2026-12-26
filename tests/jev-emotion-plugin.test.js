@@ -90,6 +90,26 @@ test('standalone injector suppresses active enabled agent but retains shadow/oth
   assert.ok((await handler({}, { agentId: 'main', workspaceDir: root }))?.prependContext);
 });
 
+test('N56-A-20 standalone injector follows the runtime for an agent the config spells differently', async t => {
+  const { createJevEmotionRuntime, createSharedJevEmotionalPool } = await import('../lib/jevEmotionRuntime.js');
+  const root = makeTempDir('jev-injector-');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, '.emotional-state.json'), JSON.stringify({ label: 'ruhig', details: Object.fromEntries(EMOTION_DIMENSIONS.map(key => [key, 0.1])) }));
+  const plugin = { baseDbPath: root, emotion: { jev: { enabled: true, mode: 'active', agents: { Coder: true } } } };
+  assert.equal(createJevEmotionRuntime({ config: plugin, emotionalPool: createSharedJevEmotionalPool(plugin) }).isEnabled('coder'), true);
+  const register = createRequire(import.meta.url)('../.openclaw/extensions/emotional-state-injector/index.js');
+  let handler;
+  register({ config: { plugins: { entries: { 'memory-lancedb-namespaced': { config: plugin } } } }, on(_name, fn) { handler = fn; } });
+  assert.equal(await handler({}, { agentId: 'coder', workspaceDir: root }), undefined, 'the runtime already speaks for this agent');
+  assert.ok((await handler({}, { agentId: 'bernhardine', workspaceDir: root }))?.prependContext);
+});
+
+test('N56-A-20 the prompt uses the temperament of an agent the config spells differently', async t => {
+  const f = await fixture(t, { autoRecall: true, emotion: { temperaments: { Main: { preset: 'warm' } } } });
+  f.event.prompt = 'A real authored short request';
+  assert.match(JSON.stringify(await f.prompt()), /sanft widersprechen/);
+});
+
 test('actual legacy block skips inference, fallback and file writer in active mode', async t => {
   const { compileFunction } = await import('node:vm');
   const { formatMoodFile, extractMessageText } = await import('../lib/emotional-state.js');
@@ -101,7 +121,7 @@ test('actual legacy block skips inference, fallback and file writer in active mo
   const begin = source.indexOf('      const emoState = emotionalPool.get(agentId);');
   const end = source.indexOf('      // v5.4.0 — Graph-Edges', begin);
   assert.ok(begin > 0 && end > begin, 'legacy mood block found');
-  const block = compileFunction(`return (async () => { ${source.slice(begin, end)} })();`, ['emotionalPool', 'agentId', 'jevEmotionRuntime', 'hookCtx', 'event', 'voiceMessages', 'signal', 'inferEmotionalValenceAsync', 'throwIfAborted', 'dbg', 'writeFileSync', 'join', 'formatMoodFile', 'extractMessageText', 'resolveInside']);
+  const block = compileFunction(`return (async () => { ${source.slice(begin, end)} })();`, ['emotionalPool', 'agentId', 'jevEmotionRuntime', 'hookCtx', 'event', 'voiceMessages', 'signal', 'inferEmotionalValenceAsync', 'throwIfAborted', 'dbg', 'writeFileSync', 'join', 'formatMoodFile', 'extractMessageText', 'resolveInside', 'timer']);
   const root = makeTempDir('jev-legacy-');
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const config = { baseDbPath: root, emotion: { jev: { enabled: true, mode: 'active', agents: { main: true } } } };
@@ -112,7 +132,7 @@ test('actual legacy block skips inference, fallback and file writer in active mo
   // everything else.
   const { timestamp: _beforeTimestamp, ...before } = pool.snapshot('main');
   const offlineInference = async () => { throw new Error('offline external model failure'); };
-  const args = [pool, 'main', active, { workspaceDir: root }, { prompt: 'Ich bin traurig und einsam.' }, [{ role: 'user', content: 'Ich bin traurig und einsam.' }], undefined, offlineInference, throwIfAborted, () => {}, writeFileSync, join, formatMoodFile, extractMessageText, resolveInside];
+  const args = [pool, 'main', active, { workspaceDir: root }, { prompt: 'Ich bin traurig und einsam.' }, [{ role: 'user', content: 'Ich bin traurig und einsam.' }], undefined, offlineInference, throwIfAborted, () => {}, writeFileSync, join, formatMoodFile, extractMessageText, resolveInside, { start() {} }];
   await block(...args);
   const { timestamp: _afterTimestamp, ...after } = pool.snapshot('main');
   assert.deepEqual(after, before);

@@ -271,8 +271,8 @@ describe("registered memory command reachability", () => {
     assert.match(wrongUser.text, /security\.wrong_user/);
 
     const completed = await run("correct", { ...baseCtx, args: `confirm ${token}` }, commandApi);
-    assert.match(completed.text, new RegExp(memoryId));
     assert.match(completed.text, /updated|aktualisiert/i);
+    assert.doesNotMatch(completed.text, new RegExp(memoryId), "the reply names the version that is valid now");
     assert.ok(destructiveOpEntries(workspaceDir).some((entry) => (
       entry.event === "memory.updated" && entry.memoryId === memoryId
     )));

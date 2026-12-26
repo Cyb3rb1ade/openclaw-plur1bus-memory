@@ -12,7 +12,9 @@ import { computeMemoryImportance } from "../../lib/memory-fact-quality.js";
 import { applyDynamicsDefaults } from "../../lib/memory-dynamics.js";
 import { decideEpistemicStatusForCapture } from "../../lib/epistemic-capture.js";
 import { generateSummary } from "../../lib/text-utils.js";
-import { findBlockingTombstoneForCapture, findTombstoneByOriginId } from "../../lib/tombstone.js";
+import { findBlockingTombstoneForCapture, findTombstoneByOriginId, recordRemoval } from "../../lib/tombstone.js";
+import { TimeoutError, waitForTimeoutSettlement } from "../../lib/with-timeout.js";
+import { describeError } from "../../lib/log-redact.js";
 import { memoryOpError } from "./errors.js";
 import { importCardId } from "./import-id.js";
 import { importRowDigest } from "./import-digest.js";
@@ -130,6 +132,7 @@ export function createMemoryImport({
       if (initialized === false || !db.table) return null;
       return await db.getById(cardId);
     } catch (err) {
+      await waitForTimeoutSettlement(err);
       logger?.warn?.(`memory-ops.import: lookup failed for agent '${agentId}' id='${cardId}': ${err?.code || "error"}`);
       const wrapped = memoryOpError("storage", "import lookup failed");
       wrapped.cause = err;
@@ -520,8 +523,42 @@ export function createMemoryImport({
             // when it was unimported) holds this deterministic id; replace it.
             // A crash between delete and store leaves no row and a freed key,
             // so the next call creates it.
-            if (existingUnimported) await db.delete(plan.cardId);
-            await db.store(entryRow);
+            // Keep the DB lease and import lock held if a native write times out.
+            if (index.unimportedByCardId?.has(plan.cardId)) {
+              recordRemoval(baseDbPath, agentId, { memoryId: plan.cardId, source: "memory_import", restored: true });
+            }
+            if (existingUnimported) {
+              try {
+                await db.delete(plan.cardId);
+              } catch (delErr) {
+                if (!(delErr instanceof TimeoutError) || !delErr.settlement || typeof delErr.settlement.then !== "function") {
+                  throw delErr;
+                }
+                if (delErr.label === "MemoryDB.delete" || delErr.label?.startsWith("MemoryDB.delete:")) {
+                  await delErr.settlement;
+                } else {
+                  await delErr.settlement.catch((settleErr) => {
+                    logger?.debug?.(`memory-ops.import: pre-delete timeout settlement failed: ${describeError(settleErr)}`);
+                  });
+                  throw delErr;
+                }
+              }
+            }
+            try {
+              await db.store(entryRow);
+            } catch (storeErr) {
+              if (!(storeErr instanceof TimeoutError) || !storeErr.settlement || typeof storeErr.settlement.then !== "function") {
+                throw storeErr;
+              }
+              if (storeErr.label === "MemoryDB.store" || storeErr.label?.startsWith("MemoryDB.store:")) {
+                await storeErr.settlement;
+              } else {
+                await storeErr.settlement.catch((settleErr) => {
+                  logger?.debug?.(`memory-ops.import: pre-store timeout settlement failed: ${describeError(settleErr)}`);
+                });
+                throw storeErr;
+              }
+            }
           } catch (err) {
             if (err?.action === "tombstone_blocked" || err?.reason === "tombstone_blocked") {
               reject(entry, "tombstone-blocked");
@@ -539,7 +576,8 @@ export function createMemoryImport({
           if (cardRunId) {
             try {
               digest = safeDigest((await db.getById(plan.cardId)) || entryRow);
-            } catch {
+            } catch (readErr) {
+              await waitForTimeoutSettlement(readErr);
               digest = safeDigest(entryRow);
             }
           }

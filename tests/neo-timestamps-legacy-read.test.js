@@ -82,7 +82,7 @@ describe("groupTurnsIntoEpisodes + createEpisode fed by turnEventsFromMessages (
     const messages = [
       { role: "user", content: "first conversation opener message", timestamp: base },
       { role: "assistant", content: "first conversation reply message", timestamp: base + 2 * 60 * 1000 },
-      // 40-minute gap to the next turn — bigger than DEFAULT_MAX_GAP_MINUTES (30).
+      // 40-minute gap to the next turn — bigger than EPISODE_MAX_GAP_MINUTES (30).
       { role: "user", content: "second conversation opener after the gap", timestamp: base + 42 * 60 * 1000 },
       { role: "assistant", content: "second conversation reply after the gap", timestamp: base + 44 * 60 * 1000 },
     ];

@@ -20,17 +20,28 @@
  */
 
 import {
+  CRON_SAFETY_DISABLED_SUFFIX,
+  matchingFeatureCronJobs,
   planFeatureCrons,
+  missingFeatureDelivery,
   planSafetyDisabledCronRecoveries,
   planObsidianReviewCronMigrations,
   planUnsafeDirectCronDisables,
   REQUIRED_FEATURE_CRONS,
   selectAgentsForCronSetup,
   selectEnabledFeatureCronSpecs,
+  planUnplannedAgentTurnMigrations,
+  pluginConfigured,
+  telegramAccountId,
 } from "../lib/setup/feature-cron-plan.js";
+import { hasChannel } from "../lib/feature-cron-specs.js";
 import { openclaw } from "./lib/openclaw-cli.mjs";
+import { fallbackAgentId, hostAgentId, unboundChannelAgentId } from "../lib/featureModels.js";
 import { validateInput } from "../lib/input-limits.js";
+import { hasQueuedChat } from "../lib/post-turn-queue.js";
 import { safeAgentId } from "../lib/sql-safety.js";
+import { recordFeatureCronsSetup } from "../lib/feature-crons-hint.js";
+import { configuredStoreRoot, openclawStateDir } from "../lib/store-location.js";
 import { fileURLToPath } from "node:url";
 import { existsSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -39,6 +50,7 @@ import {
   buildNativeFeatureCommandArgv,
   planNativeFeaturePayloadMigration,
 } from "../lib/setup/feature-cron-native.js";
+import { isMain } from "./lib/is-main.mjs";
 
 /**
  * Budget for one capability probe. `openclaw plur1bus-feature-cron --help`
@@ -92,8 +104,11 @@ function parseArgs(argv) {
     }
     return { value, nextIndex: index + 1 };
   };
+  const seen = new Set();
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
+    if (seen.has(a)) opts.inputError = true;
+    seen.add(a);
     if (a === "--dry-run") opts.dryRun = true;
     else if (a === "--agent") {
       const parsed = readValue(i);
@@ -105,10 +120,11 @@ function parseArgs(argv) {
       i = parsed.nextIndex;
     }
     else if (a === "--json") opts.json = true;
+    else opts.inputError = true;
   }
   if (opts.agent !== null) {
     try {
-      opts.agent = safeAgentId(opts.agent);
+      opts.agent = hostAgentId(safeAgentId(opts.agent));
     } catch (_error) {
       opts.inputError = true;
     }
@@ -118,11 +134,9 @@ function parseArgs(argv) {
       maxLength: 128,
       name: "account ID",
       required: true,
-      allowedPattern: /^[A-Za-z0-9_.:@-]+$/,
+      allowedPattern: /^[A-Za-z0-9_.:@ -]+$/,
     });
-    const unsafeAccount = ["last", "none", "null", "undefined", "auto", "__openclaw_redacted__"]
-      .includes(opts.account.toLowerCase());
-    if (!validation.ok || unsafeAccount) {
+    if (!validation.ok || !telegramAccountId(opts.account)) {
       opts.inputError = true;
     }
   }
@@ -168,6 +182,7 @@ export function buildAddArgs(job) {
     if (job.delivery.channel) args.push("--channel", job.delivery.channel);
     if (job.delivery.to) args.push("--to", job.delivery.to);
     if (job.delivery.accountId) args.push("--account", job.delivery.accountId);
+    if (job.delivery.threadId) args.push("--thread-id", String(job.delivery.threadId));
   } else {
     // Missing validated delivery always pins delivery off. Without this flag,
     // `openclaw cron add` defaults to announce -> channel "last".
@@ -188,14 +203,11 @@ export function buildEditArgs(update) {
   const editArgs = ["cron", "edit", update.id];
   if (typeof update.rename === "string") editArgs.push("--name", update.rename);
   if (Array.isArray(update.commandArgv)) {
-    editArgs.push(
-      "--command-argv",
-      JSON.stringify(update.commandArgv),
-      "--timeout-seconds",
-      "600",
-      "--output-max-bytes",
-      "65536",
-    );
+    editArgs.push("--command-argv", JSON.stringify(update.commandArgv));
+    const timeout = update.preserveLimits ? update.timeoutSeconds : 600;
+    const bytes = update.preserveLimits ? update.outputMaxBytes : 65536;
+    if (Number.isFinite(timeout) && timeout > 0) editArgs.push("--timeout-seconds", String(timeout));
+    if (Number.isFinite(bytes) && bytes > 0) editArgs.push("--output-max-bytes", String(bytes));
   } else if (typeof update.message === "string") {
     editArgs.push("--message", update.message);
   }
@@ -224,16 +236,35 @@ function describeUpdateReason(update) {
   const action = updateAction(update);
   if (action === "safety-recovery") return "safety recovery";
   if (action === "enable") return "re-enable disabled owned job";
+  if (update.reason === "duplicate-installer-job") return "disable old installer job, the same job runs under its current name";
   return "contract migration";
 }
 
-function countPendingCreates(plan) {
+// A pending job makes every gateway start run the setup again. The queue of an
+// agent without a channel is not worth that: its failed job waits for the next regular run.
+function countPendingCreates(plan, queueAgentIds = new Set()) {
   if (!plan || !Array.isArray(plan.create)) return 0;
-  const failedCreates = Array.isArray(plan.results)
-    ? plan.results.filter((result) => !result?.ok).length
-    : 0;
-  const disabledDeliveryCreates = plan.create.filter((job) => job?.needsDelivery && job?.enabled === false).length;
-  return failedCreates + disabledDeliveryCreates;
+  const isQueueJob = (feature, agentId) => feature === "post-turn-refine" && queueAgentIds.has(agentId);
+  const queueJobIds = new Set(plan.skip.filter(({ spec }) => isQueueJob(spec?.feature, spec?.agentId)).map(({ existingJob }) => existingJob?.id));
+  // The result array follows the create and update loops below. A failed
+  // edit and its missing delivery still represent only one pending job.
+  let pending = 0;
+  for (const [i, job] of plan.create.entries()) {
+    if (isQueueJob(job.feature, job.agent)) continue;
+    if (plan.results?.[i]?.ok === false || (job.needsDelivery && job.enabled === false)) pending++;
+  }
+  const ids = new Set();
+  for (const { existingJob, reason, id, manualRecovery, scheduleConflict, missingAccount, missingDelivery } of plan.skip) {
+    if (scheduleConflict) pending++;
+    else if (manualRecovery && id) ids.add(id);
+    if (reason !== "feature_manual_check" && existingJob?.id && (missingAccount || missingDelivery)) {
+      ids.add(existingJob.id);
+    }
+  }
+  for (const [i, update] of plan.update.entries()) {
+    if (plan.results?.[plan.create.length + i]?.ok === false && !queueJobIds.has(update.id)) ids.add(update.id);
+  }
+  return pending + ids.size;
 }
 
 function mergeCronUpdates(updates, recoveries) {
@@ -329,13 +360,24 @@ export function loadFeatureCronConfig(openclawImpl = openclaw) {
   return { ok: true, sourceConfig: snapshot.sourceConfig, runtimeConfig: snapshot.runtimeConfig };
 }
 
+function parseListedJobs(stdout) {
+  const parsed = JSON.parse(stdout);
+  const jobs = Array.isArray(parsed) ? parsed : parsed?.jobs;
+  if (!Array.isArray(jobs)) throw new Error("Missing cron job list");
+  return jobs;
+}
+
 /**
- * Discover bound agents via `openclaw agents list --json` and reduce them
- * to the set that gets feature crons (see selectAgentsForCronSetup).
+ * Discover agents with a channel via `openclaw agents list --json` and reduce
+ * them to the set that gets feature crons (see selectAgentsForCronSetup).
  *
+ * @param {Function} openclawImpl
+ * @param {object} hostConfig effective OpenClaw config: which agent gets the messages no binding takes
+ * @param {Set<string>} reviewOwners receives every agent that gets jobs of its own
+ * @param {Set<string>} others receives the remaining agents
  * @returns {Array<{id: string, isDefault: boolean}> | null}
  */
-function discoverAgents(openclawImpl = openclaw) {
+function discoverAgents(openclawImpl, hostConfig, reviewOwners, others) {
   const r = openclawImpl(["agents", "list", "--json"], READ_TIMEOUT_MS);
   if (!r.ok) return null;
   let parsed;
@@ -346,8 +388,59 @@ function discoverAgents(openclawImpl = openclaw) {
   }
   const agents = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.agents) ? parsed.agents : null;
   if (!agents) return null;
-  const selected = selectAgentsForCronSetup(agents);
+  const unboundAgentId = unboundChannelAgentId(hostConfig);
+  const selected = selectAgentsForCronSetup(agents, { defaultAgentId: fallbackAgentId(hostConfig), unboundAgentId });
+  // Review migrations and agent-specific jobs include all agents with a channel.
+  for (const agent of agents) if (agent?.id && hasChannel(agent, unboundAgentId)) reviewOwners.add(agent.id);
+  for (const agent of selected) reviewOwners.add(agent.id);
+  for (const agent of agents) if (agent?.id && !reviewOwners.has(agent.id)) others.add(agent.id);
+  // A new representative must not duplicate another agent's workspace job.
+  for (const representative of selected) {
+    const workspace = agents.find(agent => agent?.id === representative.id)?.workspace;
+    if (workspace) representative.workspacePeers = agents
+      .filter(agent => agent?.workspace === workspace && agent.id && agent.id !== representative.id)
+      .map(agent => agent.id);
+  }
   return selected.length > 0 ? selected : null;
+}
+
+function storeRootOf(configLoad) {
+  const entry = config => config.plugins?.entries?.["memory-lancedb-namespaced"]?.config;
+  return configuredStoreRoot(entry(configLoad.runtimeConfig) ?? entry(configLoad.sourceConfig), openclawStateDir());
+}
+
+/**
+ * Record a run over all agents, so that /plur1bus status and doctor stop
+ * asking for it. Without a store there is nothing to record it in yet.
+ */
+function recordRun(opts, configLoad, stderr, run) {
+  if (opts.dryRun || opts.agent) return;
+  try {
+    const storeRoot = storeRootOf(configLoad);
+    if (existsSync(storeRoot)) recordFeatureCronsSetup(storeRoot, run);
+  } catch (error) {
+    writeOutput(stderr, `[setup-feature-crons] run not recorded (${error?.code ?? error?.name}).`);
+  }
+}
+
+/**
+ * Agents without a channel get no feature crons, but someone can chat with
+ * them in the Control UI or the app. Capture queues the light dreams and
+ * episodes of those chats, because the host refuses plugin model calls once
+ * the turn has ended. Only `post-turn-refine` works off that queue, so such an
+ * agent gets this one job as soon as a chat waits.
+ */
+function agentsWithQueuedChats(agentIds, configLoad, stderr) {
+  const logger = { warn: line => writeOutput(stderr, line) };
+  if (agentIds.size === 0) return [];
+  let storeRoot;
+  try {
+    storeRoot = storeRootOf(configLoad);
+  } catch (error) {
+    writeOutput(stderr, `[setup-feature-crons] store location unresolved (${error?.code ?? error?.name}) — queues of agents without a channel not checked.`);
+    return [];
+  }
+  return [...agentIds].filter(id => hasQueuedChat(storeRoot, hostAgentId(id), { logger })).sort().map(id => ({ id, isDefault: false }));
 }
 
 /**
@@ -368,6 +461,7 @@ export async function runSetupFeatureCrons(options = {}) {
     openclawImpl = openclaw,
     probeNativeCronCommandDispatchImpl = probeNativeCronCommandDispatch,
     stdout = process.stdout,
+    stderr = process.stderr,
   } = options;
   const opts = parseArgs(argv);
   const pendingByDefault = REQUIRED_FEATURE_CRONS.length;
@@ -379,6 +473,7 @@ export async function runSetupFeatureCrons(options = {}) {
           stdout,
           JSON.stringify(
             buildJsonResult({
+              dryRun: opts.dryRun,
               reason: "cli-unavailable",
               message: "openclaw CLI not found or gateway unreachable",
               lastPlanCreateCount: pendingByDefault,
@@ -399,8 +494,9 @@ export async function runSetupFeatureCrons(options = {}) {
           stdout,
           JSON.stringify(
             buildJsonResult({
+              dryRun: opts.dryRun,
               reason: "invalid-arguments",
-              message: "invalid or missing --agent/--account value; no cron jobs changed",
+              message: "invalid or repeated argument or missing option value; no cron jobs changed",
               lastPlanCreateCount: pendingByDefault,
             }),
             null,
@@ -408,7 +504,28 @@ export async function runSetupFeatureCrons(options = {}) {
           ),
         );
       } else {
-        writeOutput(stdout, "[setup-feature-crons] invalid or missing --agent/--account value — no cron jobs changed.");
+        writeOutput(stdout, "[setup-feature-crons] invalid or repeated argument or missing option value — no cron jobs changed.");
+      }
+      return 0;
+    }
+
+    if (opts.account && !opts.agent) {
+      if (opts.json) {
+        writeOutput(
+          stdout,
+          JSON.stringify(
+            buildJsonResult({
+              dryRun: opts.dryRun,
+              reason: "agent-required",
+              message: "--account requires --agent; no cron jobs changed",
+              lastPlanCreateCount: pendingByDefault,
+            }),
+            null,
+            2,
+          ),
+        );
+      } else {
+        writeOutput(stdout, "[setup-feature-crons] --account requires --agent — no cron jobs changed.");
       }
       return 0;
     }
@@ -428,12 +545,7 @@ export async function runSetupFeatureCrons(options = {}) {
       let existingJobs = null;
       if (list.ok) {
         try {
-          const parsed = JSON.parse(list.stdout);
-          existingJobs = Array.isArray(parsed)
-            ? parsed
-            : Array.isArray(parsed?.jobs)
-              ? parsed.jobs
-              : [];
+          existingJobs = parseListedJobs(list.stdout);
         } catch {
           existingJobs = null;
         }
@@ -442,6 +554,7 @@ export async function runSetupFeatureCrons(options = {}) {
       if (!existingJobs) {
         const reason = list.ok ? "cron-list-parse-failed" : "cron-list-failed";
         const payload = buildJsonResult({
+          dryRun: opts.dryRun,
           reason,
           message: "required native OpenClaw cron capabilities unavailable and cron state could not be inspected safely",
           configError: nativeDispatchError,
@@ -458,7 +571,8 @@ export async function runSetupFeatureCrons(options = {}) {
         return 0;
       }
 
-      const unsafeJobs = planUnsafeDirectCronDisables(existingJobs);
+      const skipped = [];
+      const unsafeJobs = planUnsafeDirectCronDisables(existingJobs, { skipped });
       const results = [];
       if (!opts.dryRun) {
         for (const job of unsafeJobs) {
@@ -470,31 +584,35 @@ export async function runSetupFeatureCrons(options = {}) {
             job: job.name,
             action: "disable",
             ok: result.ok,
-            stderr: result.ok ? undefined : result.stderr?.trim(),
+            ...(result.ok ? {} : { reason: "cron_disable_failed", exitCode: Number.isInteger(result.status) ? result.status : null }),
           });
         }
       }
       const disabledJobs = opts.dryRun
         ? []
         : results.filter((result) => result.ok).map((result) => result.job);
-      const failedDisables = opts.dryRun
-        ? unsafeJobs.length
-        : results.filter((result) => !result.ok).length;
+      const failedDisables = results.filter(result => !result.ok).length;
+      const message = opts.dryRun
+        ? `required native OpenClaw cron capabilities unavailable — would disable ${unsafeJobs.length} exact direct job(s)`
+        : `required native OpenClaw cron capabilities unavailable — safety-disabled ${disabledJobs.length} exact direct job(s), ${failedDisables} failed`;
       const payload = buildJsonResult({
+        dryRun: opts.dryRun,
         reason: "native-command-capability-unavailable",
-        message: "required native OpenClaw cron capabilities unavailable; active exact direct jobs were safety-disabled",
+        message,
         configError: nativeDispatchError,
         disabledJobs,
+        ...(skipped.length ? { plan: { skip: skipped } } : {}),
         wouldDisableJobs: opts.dryRun ? unsafeJobs.map((job) => job.name) : [],
         failedDisables,
-        lastPlanCreateCount: pendingByDefault + failedDisables,
+        lastPlanCreateCount: pendingByDefault + skipped.length + (opts.dryRun ? unsafeJobs.length : failedDisables),
       });
       if (opts.json) {
         writeOutput(stdout, JSON.stringify(payload, null, 2));
       } else {
+        for (const job of skipped) writeOutput(stdout, "  SKIP   " + job.id + "  (feature_manual_check)");
         writeOutput(
           stdout,
-          `[setup-feature-crons] required native OpenClaw cron capabilities unavailable — safety-disabled ${disabledJobs.length} exact direct job(s); ${failedDisables} remain unsafe.`,
+          `[setup-feature-crons] ${message}.`,
         );
       }
       return 0;
@@ -507,6 +625,7 @@ export async function runSetupFeatureCrons(options = {}) {
           stdout,
           JSON.stringify(
             buildJsonResult({
+              dryRun: opts.dryRun,
               reason: "config-load-failed",
               message: "OpenClaw configuration snapshot unavailable or invalid",
               configError: configLoad.error,
@@ -526,32 +645,20 @@ export async function runSetupFeatureCrons(options = {}) {
     }
 
     const enabledSpecs = selectEnabledFeatureCronSpecs(configLoad.sourceConfig);
-    if (opts.account && !opts.agent) {
+    // A review-only installation still needs a successful inspection, and old
+    // agent turns run even with every feature off.
+    const pendingInspection = enabledSpecs.length || Number(pluginConfigured(configLoad.sourceConfig));
+    if (pendingInspection === 0) {
+      // Not a finished setup: once the plugin is on, the next gateway start has to
+      // run it. So this keeps the marker as it is and reports pending work.
+      const message = "PLUR1BUS is off or has no config under plugins.entries.memory-lancedb-namespaced — no cron jobs changed.";
       if (opts.json) {
-        writeOutput(
-          stdout,
-          JSON.stringify(
-            buildJsonResult({
-              reason: "agent-required",
-              message: "--account requires --agent; no cron jobs changed",
-              lastPlanCreateCount: enabledSpecs.length,
-            }),
-            null,
-            2,
-          ),
-        );
+        const emptyPlan = { create: [], skip: [], update: [] };
+        writeOutput(stdout, JSON.stringify({
+          dryRun: opts.dryRun, reason: "plugin-off-or-not-configured", message, plan: emptyPlan, lastPlanCreateCount: 1,
+        }, null, 2));
       } else {
-        writeOutput(stdout, "[setup-feature-crons] --account requires --agent — no cron jobs changed.");
-      }
-      return 0;
-    }
-
-    if (enabledSpecs.length === 0) {
-      const emptyPlan = { create: [], skip: [], update: [] };
-      if (opts.json) {
-        writeOutput(stdout, JSON.stringify({ dryRun: opts.dryRun, plan: emptyPlan, lastPlanCreateCount: 0 }, null, 2));
-      } else {
-        writeOutput(stdout, "[setup-feature-crons] no explicitly enabled feature owns a cron job — nothing to do.");
+        writeOutput(stdout, `[setup-feature-crons] ${message}`);
       }
       return 0;
     }
@@ -566,9 +673,10 @@ export async function runSetupFeatureCrons(options = {}) {
           stdout,
           JSON.stringify(
             buildJsonResult({
+              dryRun: opts.dryRun,
               reason: "cron-list-failed",
               message: "cron list unavailable",
-              lastPlanCreateCount: enabledSpecs.length,
+              lastPlanCreateCount: pendingInspection,
             }),
             null,
             2,
@@ -582,17 +690,17 @@ export async function runSetupFeatureCrons(options = {}) {
 
     let existingJobs = [];
     try {
-      const parsed = JSON.parse(list.stdout);
-      existingJobs = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.jobs) ? parsed.jobs : [];
+      existingJobs = parseListedJobs(list.stdout);
     } catch (err) {
       if (opts.json) {
         writeOutput(
           stdout,
           JSON.stringify(
             buildJsonResult({
+              dryRun: opts.dryRun,
               reason: "cron-list-parse-failed",
               message: "cron list response was not valid JSON",
-              lastPlanCreateCount: enabledSpecs.length,
+              lastPlanCreateCount: pendingInspection,
             }),
             null,
             2,
@@ -605,28 +713,40 @@ export async function runSetupFeatureCrons(options = {}) {
     }
 
     let plan;
-    let plannedAgentIds;
+    let queueAgents = [];
+    const allAgentIds = new Set();
+    const otherAgentIds = new Set();
+    const agents = discoverAgents(openclawImpl, configLoad.runtimeConfig, allAgentIds, otherAgentIds);
+    const plannedAgentIds = opts.agent ? new Set([opts.agent]) : allAgentIds;
+    // Keep the full order for per-agent offsets even when planning just one agent.
+    const deliveryAgents = [...(agents || [])];
+    const represented = new Set(deliveryAgents.map(agent => agent.id));
+    for (const id of [...allAgentIds].sort()) {
+      if (!represented.has(id)) deliveryAgents.push({ id, isDefault: false });
+    }
     if (opts.agent) {
-      plannedAgentIds = new Set([opts.agent]);
+      const scheduleIndex = agents?.findIndex(agent => agent.id === opts.agent) ?? -1;
+      const deliveryIndex = deliveryAgents.findIndex(agent => agent.id === opts.agent);
       plan = planFeatureCrons(existingJobs, enabledSpecs, {
-        agents: [{ id: opts.agent, isDefault: true }],
+        agents: [{ id: opts.agent, isDefault: true, scheduleIndex }],
+        deliveryAgents: [{ id: opts.agent, isDefault: true, scheduleIndex: deliveryIndex }],
         account: opts.account,
         channelConfig: configLoad.runtimeConfig,
       });
     } else {
-      const agents = discoverAgents(openclawImpl);
       if (agents) {
-        plannedAgentIds = new Set(agents.map((agent) => agent.id));
-        plan = planFeatureCrons(existingJobs, enabledSpecs, { agents, channelConfig: configLoad.runtimeConfig });
+        queueAgents = agentsWithQueuedChats(otherAgentIds, configLoad, stderr);
+        plan = planFeatureCrons(existingJobs, enabledSpecs, { agents, deliveryAgents, queueAgents, channelConfig: configLoad.runtimeConfig });
       } else {
         if (opts.json) {
           writeOutput(
             stdout,
             JSON.stringify(
               buildJsonResult({
+                dryRun: opts.dryRun,
                 reason: "agent-discovery-failed",
                 message: "bound-agent discovery unavailable; no cron jobs changed",
-                lastPlanCreateCount: enabledSpecs.length,
+                lastPlanCreateCount: pendingInspection,
               }),
               null,
               2,
@@ -639,33 +759,68 @@ export async function runSetupFeatureCrons(options = {}) {
       }
     }
 
+    // Agents without a channel whose queue this run took care of, or that already have the job for it.
+    const queueAgentIds = new Set(queueAgents.map(({ id }) => id));
+    const postTurnAgents = [...otherAgentIds]
+      .filter((id) => queueAgentIds.has(id) || matchingFeatureCronJobs(existingJobs, id, "post-turn-refine").length > 0).sort();
+    const queueReport = postTurnAgents.length > 0 ? { postTurnAgents } : {};
+
     // Im --json-Modus darf stdout genau EIN JSON-Objekt enthalten: bei
     // dry-run/nichts-zu-tun dieses hier, sonst erst das Ergebnis-Objekt nach
     // den cron-add-Aufrufen (vorher wären es zwei konkatenierte Objekte, die
     // der /plur1bus-setup-crons-Parser nicht lesen kann).
+    const skippedReviews = [];
     const nativePayloadMigrations = [
       ...plan.skip
+        // A job kept for another agent of the workspace still has to find its runner.
+        .filter(entry => entry.reason !== "feature_manual_check"
+          || (entry.representativeChanged && entry.existingJob?.payload?.kind === "command"))
         .map((entry) => planNativeFeaturePayloadMigration(entry.existingJob, entry.spec))
         .filter(Boolean),
+      ...planUnplannedAgentTurnMigrations(existingJobs.filter((job) => !opts.agent || job?.agentId === opts.agent), enabledSpecs),
       // Review-Jobs gehoeren nicht zum Pflichtsatz (sie brauchen ein
       // Zustellziel, das der Installer nicht kennt): nur bestehende umstellen.
-      ...planObsidianReviewCronMigrations(existingJobs.filter((job) => plannedAgentIds.has(job?.agentId))),
+      ...planObsidianReviewCronMigrations(existingJobs.filter((job) => plannedAgentIds.has(job?.agentId)), { skipped: skippedReviews }),
     ];
     const recoveries = planSafetyDisabledCronRecoveries(plan.skip);
     const updates = mergeCronUpdates(
       mergeCronUpdates(Array.isArray(plan.update) ? plan.update : [], nativePayloadMigrations),
       recoveries,
     );
-    plan = { ...plan, update: updates };
+    // A name or first line prevents duplicate creation but cannot authorize an edit.
+    // Report only the id, never echo a custom instruction into setup output.
+    const skip = plan.skip.map(entry => {
+      if (entry.reason !== "feature_manual_check") {
+        return entry.existingJob?.id && missingFeatureDelivery(entry.existingJob, entry.spec)
+          ? { ...entry, missingDelivery: true } : entry;
+      }
+      const { id, enabled, name } = entry.existingJob;
+      const manualRecovery = !entry.scheduleConflict && enabled === false && typeof name === "string" && name.endsWith(CRON_SAFETY_DISABLED_SUFFIX);
+      return { reason: entry.reason, id, ...(manualRecovery ? { manualRecovery: true } : {}),
+        ...(entry.scheduleConflict ? { scheduleConflict: true, agentId: entry.spec.agentId } : {}),
+        ...(entry.representativeChanged ? { representativeChanged: true } : {}) };
+    });
+    plan = { ...plan, skip, update: updates, ...(skippedReviews.length ? { skippedReviews } : {}) };
     const nothingToDo = plan.create.length === 0 && updates.length === 0;
 
     if (opts.json) {
       if (opts.dryRun || nothingToDo) {
-        writeOutput(stdout, JSON.stringify({ dryRun: opts.dryRun, plan, lastPlanCreateCount: countPendingCreates(plan) }, null, 2));
+        writeOutput(stdout, JSON.stringify({ dryRun: opts.dryRun, plan, ...queueReport, lastPlanCreateCount: countPendingCreates(plan, queueAgentIds) }, null, 2));
       }
     } else {
       writeOutput(stdout, "[setup-feature-crons] plan:");
+      for (const { id, reason } of skippedReviews) writeOutput(stdout, `  SKIP   ${id}  (${reason})`);
       for (const s of plan.skip) {
+        if (s.reason === "feature_manual_check") {
+          writeOutput(stdout, `  SKIP   ${s.id ?? s.agentId}  (${s.scheduleConflict ? "schedule conflict " + s.agentId : s.manualRecovery ? "manual recovery required" : s.reason})`);
+          continue;
+        }
+        if (s.missingDelivery || s.missingAccount) {
+          const id = s.existingJob?.id;
+          const label = typeof id === "string" && /^[A-Za-z0-9._:-]+$/.test(id) ? id : s.spec.name;
+          writeOutput(stdout, `  SKIP   ${label}  (${s.missingAccount ? "missing Telegram account" : "missing delivery target"})`);
+          continue;
+        }
         writeOutput(stdout, `  SKIP   ${s.spec.name}  (${s.reason}: "${s.existingJob?.name ?? ""}")`);
       }
       for (const c of plan.create) {
@@ -676,12 +831,13 @@ export async function runSetupFeatureCrons(options = {}) {
         const reason = describeUpdateReason(u);
         writeOutput(stdout, `  ${opts.dryRun ? "WOULD-UPDATE" : "UPDATE"}  ${u.name}  (${reason})`);
       }
-      if (nothingToDo) {
+      if (nothingToDo && !skip.some(entry => entry.manualRecovery || entry.scheduleConflict || entry.missingAccount || entry.missingDelivery)) {
         writeOutput(stdout, "  Nothing to do — all feature crons already present.");
       }
     }
 
     if (opts.dryRun || nothingToDo) {
+      recordRun(opts, configLoad, stderr, { ...queueReport, lastPlanCreateCount: countPendingCreates(plan, queueAgentIds) });
       return 0;
     }
 
@@ -689,12 +845,16 @@ export async function runSetupFeatureCrons(options = {}) {
     for (const job of plan.create) {
       const args = buildAddArgs(job);
       const r = openclawImpl(args, 15000);
-      results.push({ job: job.name, ok: r.ok, stderr: r.ok ? undefined : r.stderr?.trim() });
+      results.push({
+        job: job.name,
+        ok: r.ok,
+        ...(r.ok ? {} : { reason: "cron_add_failed", exitCode: Number.isInteger(r.status) ? r.status : null }),
+      });
       if (!opts.json) {
         if (r.ok) {
           writeOutput(stdout, `  ✓ created: ${job.name}`);
         } else {
-          writeOutput(stdout, `  ⚠ failed to create: ${job.name} — ${r.stderr?.trim() || "unknown error"}`);
+          writeOutput(stdout, `  ⚠ failed to create: ${job.name} (exitCode=${Number.isInteger(r.status) ? r.status : "unknown"})`);
           writeOutput(stdout, "    (will retry automatically next run — safe to ignore)");
         }
       }
@@ -712,23 +872,25 @@ export async function runSetupFeatureCrons(options = {}) {
         job: u.name,
         action: updateAction(u),
         ok: r.ok,
-        stderr: r.ok ? undefined : r.stderr?.trim(),
+        ...(r.ok ? {} : { reason: "cron_edit_failed", exitCode: Number.isInteger(r.status) ? r.status : null }),
       });
       if (!opts.json) {
         const reason = describeUpdateReason(u);
         if (r.ok) {
           writeOutput(stdout, `  ✓ updated: ${u.name} (${reason})`);
         } else {
-          writeOutput(stdout, `  ⚠ failed to update: ${u.name} — ${r.stderr?.trim() || "unknown error"}`);
+          writeOutput(stdout, `  ⚠ failed to update: ${u.name} (exitCode=${Number.isInteger(r.status) ? r.status : "unknown"})`);
           writeOutput(stdout, "    (will retry automatically next run — safe to ignore)");
         }
       }
     }
 
+    const lastPlanCreateCount = countPendingCreates({ ...plan, results }, queueAgentIds);
+    recordRun(opts, configLoad, stderr, { ...queueReport, lastPlanCreateCount });
     if (opts.json) {
       writeOutput(
         stdout,
-        JSON.stringify({ dryRun: false, plan, results, lastPlanCreateCount: countPendingCreates({ ...plan, results }) }, null, 2),
+        JSON.stringify({ dryRun: false, plan, results, ...queueReport, lastPlanCreateCount }, null, 2),
       );
     }
 
@@ -740,6 +902,7 @@ export async function runSetupFeatureCrons(options = {}) {
         stdout,
         JSON.stringify(
           buildJsonResult({
+            dryRun: opts.dryRun,
             reason: "unexpected-error",
             message: "unexpected setup failure",
             lastPlanCreateCount: pendingByDefault,
@@ -797,21 +960,7 @@ export function postinstallSkipReason({ env = process.env, packageRoot }) {
   return null;
 }
 
-// process.argv[1] === fileURLToPath(import.meta.url) is false through
-// symlinked dirs AND symlinked files (pnpm, npm link, symlinked extensions
-// dir) — comparing realpaths survives those. Without this, postinstall,
-// bootstrap, and `/plur1bus setup crons` all become silent no-ops when the
-// package is reached through a symlink.
-const IS_MAIN = (() => {
-  try {
-    return process.argv[1]
-      && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return false;
-  }
-})();
-
-if (IS_MAIN) {
+if (isMain(import.meta.url)) {
   const packageRoot = dirname(dirname(realpathSync(fileURLToPath(import.meta.url))));
   const skipReason = postinstallSkipReason({ packageRoot });
   if (skipReason) {
