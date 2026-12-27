@@ -91,6 +91,20 @@ describe("obsidian-smoke-p5", () => {
     assert.strictEqual(scan1.files.length, 1, "should find the note");
     assert.strictEqual(scan1.files[0].kind, "memory_card");
 
+    const before = readNote(dir, "memory/cards/hello.md");
+    for (const [response, action] of [
+      [{ details: { action: "tombstone_blocked", id: "deleted" } }, "tombstone_blocked"],
+      [{ error: "failed" }, "memory_store_failed"],
+      [{ details: { id: "unconfirmed" } }, "memory_store_failed"],
+    ]) {
+      const failed = await syncWorkspace(ws, {
+        dryRun: false, requireVaultPathConfirmation: true, backupBeforeApply: true, auditLog: true,
+        applyApproved: true, approvedPaths: "all", mutationPolicy, memoryStore: async () => response,
+      });
+      assert.ok(failed.actions.some(row => row.action === action), JSON.stringify(failed.actions));
+      assert.equal(readNote(dir, "memory/cards/hello.md"), before);
+    }
+
     // Nun mit Approval + memoryStore → PLUR1BUS schreibt zurück (Frontmatter update)
     const result = await syncWorkspace(ws, {
       dryRun: false,
@@ -100,7 +114,7 @@ describe("obsidian-smoke-p5", () => {
       applyApproved: true,
       approvedPaths: "all",
       mutationPolicy,
-      memoryStore: async () => ({ details: { id: "mem-bidi-01" } }),
+      memoryStore: async () => ({ details: { action: "stored", id: "mem-bidi-01" } }),
     });
 
     assert.ok(
@@ -148,7 +162,7 @@ describe("obsidian-smoke-p5", () => {
       applyApproved: true,
       approvedPaths: "all",
       mutationPolicy,
-      memoryStore: async () => ({ details: { id: "mem-dec-01" } }),
+      memoryStore: async () => ({ details: { action: "stored", id: "mem-dec-01" } }),
     });
 
     // Datei ändern (neuer Body → neuer Hash)
@@ -176,7 +190,7 @@ describe("obsidian-smoke-p5", () => {
       applyApproved: true,
       approvedPaths: "all",
       mutationPolicy,
-      memoryStore: async () => ({ details: { id: "mem-dec-02" } }),
+      memoryStore: async () => ({ details: { action: "stored", id: "mem-dec-02" } }),
     });
 
     const conflictAction = result2.actions.find(
@@ -232,7 +246,7 @@ describe("obsidian-smoke-p5", () => {
       applyApproved: true,
       approvedPaths: "all",
       mutationPolicy,
-      memoryStore: async () => ({ details: { id: "mem-backup-01" } }),
+      memoryStore: async () => ({ details: { action: "stored", id: "mem-backup-01" } }),
     });
 
     assert.ok(result.batchId, "should have batchId");

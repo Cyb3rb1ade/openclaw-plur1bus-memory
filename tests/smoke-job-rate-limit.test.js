@@ -92,3 +92,31 @@ describe("job-rate-limit", () => {
     assert.strictEqual(state.jobRateLimits[key].runCount, 2);
   });
 });
+
+it("O-11: a job never replaces malformed state", async () => {
+  const path = join(makeTempDir("bad-job-"), "run-state.json");
+  for (const raw of ["{", "null", "[]", '{"jobRateLimits":false}']) {
+    writeFileSync(path, raw);
+    await assert.rejects(recordJobRun("daily", "a", "ws", path));
+    assert.equal(readFileSync(path, "utf8"), raw);
+  }
+});
+
+it("V2-16: a stale async snapshot cannot erase a promotion", async () => {
+  const { atomicJsonUpdate } = await import("../lib/atomic-json.js");
+  const { recordActivity } = await import("../lib/session-time.js");
+  const { recordKnowledgePromotion } = await import("../lib/jobs/schicht15-tracker.js");
+  const dir = makeTempDir("job-race-");
+  const path = join(dir, "run-state.json");
+  let promotion;
+  await atomicJsonUpdate(path, async state => {
+    await Promise.resolve();
+    promotion = recordKnowledgePromotion(dir, "ws", "a", "id", "hash");
+    return state;
+  });
+  await promotion;
+  await Promise.all([recordActivity("a", "ws", dir, { state: {} }), recordJobRun("daily", "a", "ws", path)]);
+  const state = JSON.parse(readFileSync(path, "utf8"));
+  assert.deepEqual(state.promotedKnowledge["schicht15:ws:a"].ids, ["id"]);
+  assert.ok(state.sessionTime.ws.a && state.jobRateLimits["daily:a:ws"]);
+});

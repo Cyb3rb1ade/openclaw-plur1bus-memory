@@ -129,6 +129,24 @@ describe("runAfterthoughtJob", () => {
   }
   const llm = { llmCfg: { model: "x" }, callLlm: async () => "Mir ist zum Backup noch was eingefallen: probier rsync." };
 
+  for (const outcome of ["missing", "rejected", "uncertain", "sent", "model"]) {
+    it("A4 journal reservation " + outcome, async () => {
+      const dir = seedDir([o(45, "asked_details")]);
+      const input = { workspaceDir: dir, agentId: "a", ...llm, now: T0, hour: 12 };
+      const first = await runAfterthoughtJob({ ...input, ...(outcome === "model" ? { callLlm: async () => { throw Error("ARZTTERMIN"); } } : {}),
+        deliverPrivate: outcome === "missing" ? null : async () => {
+          if (outcome === "uncertain") throw Error("ARZTTERMIN");
+          return { sent: outcome === "sent" };
+        } });
+      assert.equal(first.text, undefined);
+      if (outcome === "model") assert.equal(first.reason, "no_llm_text");
+      const reserved = ["sent", "uncertain"].includes(outcome);
+      assert.equal(loadGovernorState(dir).sends.length, Number(reserved));
+      const next = await runAfterthoughtJob({ ...input, deliverPrivate: async () => ({ sent: true }) });
+      assert.equal(reserved ? next.reason : next.sent, reserved ? "daily_cap" : true);
+    });
+  }
+
   it("sendet bei offenem Kandidaten und stempelt Tages-Cap", async () => {
     const dir = seedDir([o(45, "asked_details")]);
     const first = await runAfterthoughtJob({ workspaceDir: dir, agentId: "a", ...llm, now: T0, hour: 12 });

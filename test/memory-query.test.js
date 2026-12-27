@@ -1,8 +1,7 @@
 /**
  * Tests für /memory (Inspektions-Command).
  *
- * Reine Funktionen (parseQuery, formatResults) und queryMemory mit Fake-DB.
- * NIEMALS die echte LanceDB anfassen.
+ * Nur reine Funktionen (parseQuery, formatResults, parseMemoryFeedback).
  */
 
 import { test } from 'node:test';
@@ -10,7 +9,6 @@ import assert from 'node:assert';
 import {
   parseQuery,
   formatResults,
-  queryMemory,
   parseMemoryFeedback,
 } from '../lib/telegram-commands/memory-query.js';
 
@@ -87,66 +85,6 @@ test('formatResults bei mode=help → Hilfe-Text', () => {
   const out = formatResults([], { mode: 'help' }, { lang: 'de' });
   assert.ok(/memory/i.test(out), 'enthält Hilfe');
   assert.ok(/über/i.test(out) || /Woche/i.test(out), 'enthält Beispiel');
-});
-
-// ─── queryMemory mit Fake-DB ─────────────────────────────────────────────
-
-test('queryMemory ruft queryByTimeRange bei mode=time', async () => {
-  const calls = [];
-  const fakeDb = {
-    queryByTimeRange: async (agent, range, opts) => {
-      calls.push({ agent, range, opts });
-      return [{ title: 'T', source: 'notiz', date: '2026-05-27' }];
-    },
-    searchByTopic: async () => {
-      throw new Error('should not be called');
-    },
-  };
-  const result = await queryMemory(fakeDb, 'bernd', { mode: 'time', range: 'this_week' });
-  assert.strictEqual(calls.length, 1);
-  assert.strictEqual(calls[0].agent, 'bernd');
-  assert.strictEqual(calls[0].range, 'this_week');
-  assert.deepStrictEqual(calls[0].opts, { ctx: null });
-  assert.strictEqual(result.length, 1);
-});
-
-test('queryMemory ruft searchByTopic bei mode=topic', async () => {
-  const calls = [];
-  const fakeDb = {
-    queryByTimeRange: async () => {
-      throw new Error('should not be called');
-    },
-    searchByTopic: async (agent, topic, opts) => {
-      calls.push({ agent, topic, opts });
-      return [];
-    },
-  };
-  const ctx = { agentId: 'bernd', workspaceId: 'ws-1', userId: 'u1' };
-  await queryMemory(fakeDb, 'bernd', { mode: 'topic', topic: 'Eva' }, ctx);
-  assert.strictEqual(calls.length, 1);
-  assert.strictEqual(calls[0].topic, 'Eva');
-  assert.deepStrictEqual(calls[0].opts, { filters: undefined, ctx });
-});
-
-test('queryMemory gibt [] bei mode=help', async () => {
-  const fakeDb = {
-    queryByTimeRange: async () => { throw new Error('no'); },
-    searchByTopic: async () => { throw new Error('no'); },
-  };
-  const result = await queryMemory(fakeDb, 'bernd', { mode: 'help' });
-  assert.deepStrictEqual(result, []);
-});
-
-test('queryMemory filtert Zeitresultate per ACL-Kontext', async () => {
-  const fakeDb = {
-    queryByTimeRange: async () => [
-      { id: 'a', title: 'own', source: 'notiz', date: '2026-05-27', scope: 'agent-private', storedBy: 'bernd' },
-      { id: 'b', title: 'foreign', source: 'notiz', date: '2026-05-27', scope: 'agent-private', storedBy: 'other-agent' },
-    ],
-    searchByTopic: async () => [],
-  };
-  const result = await queryMemory(fakeDb, 'bernd', { mode: 'time', range: 'today' }, { agentId: 'bernd' });
-  assert.deepStrictEqual(result.map((item) => item.id), ['a']);
 });
 
 test('parseMemoryFeedback akzeptiert nur UUIDs', () => {

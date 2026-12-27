@@ -5,13 +5,13 @@
  * run-state.json, shared with other jobs' state. So: keep a one-time copy
  * (run-state.json.migrated), import this agent's REM completions as
  * completed ledger rows, and mark the file per agent. The file itself stays
- * for its other readers; REM completion is read from the ledger only.
+ * for its other readers, and for a REM job that died before its ledger row.
  */
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 
 import { sweepKey } from "./job-registry.js";
-import { describeError } from "../../lib/log-redact.js";
+import { describeError, shortHash } from "../../lib/log-redact.js";
 
 export const MIGRATION_MARKER_KEY = "plur1busLedgerMigratedAt";
 const MIGRATED_SUFFIX = ".migrated";
@@ -41,17 +41,17 @@ export function migrateRunStateCompletions({ store, agentId, appendRow, clock, l
   try {
     state = JSON.parse(raw);
   } catch (error) {
-    logger.warn(`plur1bus jobs: ${path} is not valid JSON; REM completions not migrated (${describeError(error)})`);
+    logger.warn(`plur1bus jobs: run-state(${shortHash(path)}) is not valid JSON; REM completions not migrated (${describeError(error)})`);
     keepCopy(path, raw);
     return { migrated: 0, status: "corrupt" };
   }
   if (!state || typeof state !== "object" || Array.isArray(state)) {
-    logger.warn(`plur1bus jobs: ${path} is not a JSON object; REM completions not migrated`);
+    logger.warn(`plur1bus jobs: run-state(${shortHash(path)}) is not a JSON object; REM completions not migrated`);
     keepCopy(path, raw);
     return { migrated: 0, status: "corrupt" };
   }
   const marks = state[MIGRATION_MARKER_KEY] && typeof state[MIGRATION_MARKER_KEY] === "object" ? state[MIGRATION_MARKER_KEY] : {};
-  if (marks[agentId]) return { migrated: 0, status: "already" };
+  if (Object.hasOwn(marks, agentId) && marks[agentId]) return { migrated: 0, status: "already" };
   keepCopy(path, raw);
   let migrated = 0;
   for (const [runKey, meta] of Object.entries(state.completed || {})) {
@@ -84,6 +84,15 @@ export function migrateRunStateCompletions({ store, agentId, appendRow, clock, l
     });
     migrated += 1;
   }
-  store.writeRunState({ ...state, [MIGRATION_MARKER_KEY]: { ...marks, [agentId]: new Date(clock()).toISOString() } });
+  const stamp = new Date(clock()).toISOString();
+  if (typeof store.updateRunState === "function") {
+    store.updateRunState((current) => {
+      const currentMarks = current[MIGRATION_MARKER_KEY] && typeof current[MIGRATION_MARKER_KEY] === "object"
+        ? current[MIGRATION_MARKER_KEY] : {};
+      return { ...current, [MIGRATION_MARKER_KEY]: { ...currentMarks, [agentId]: stamp } };
+    });
+  } else {
+    store.writeRunState({ ...state, [MIGRATION_MARKER_KEY]: { ...marks, [agentId]: stamp } });
+  }
   return { migrated, status: "migrated" };
 }

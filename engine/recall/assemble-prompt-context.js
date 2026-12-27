@@ -7,6 +7,7 @@
  * it needs arrives in the context object.
  */
 
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { resolveInside } from "../../lib/sql-safety.js";
 import { join, resolve, sep } from "node:path";
@@ -16,55 +17,54 @@ import { filterAssociativeCandidates, filterPatternCandidates } from "../../lib/
 import { ContradictionDetector } from "../../lib/contradiction-detector.js";
 import { runConversationReactivationRecall } from "../../lib/conversation-reactivation-recall.js";
 import { inferEmotionalValenceAsync } from "../../lib/emotion.js";
-import { extractMessageText, formatMoodFile } from "../../lib/emotional-state.js";
+import { configuredTemperament, extractMessageText, formatMoodFile } from "../../lib/emotional-state.js";
 import { DEFAULT_MEMORY_DISPLAY_CHARS, planGlobalInjectBudget } from "../../lib/inject-budget.js";
 import { InterpretationOverlayStore } from "../../lib/interpretation-overlay.js";
 import { selectQueryMatchedExcerpt } from "../../lib/knowledge-lexical.js";
 import { renderSkillProposalNudge } from "../../lib/jobs/skill-miner/nudge-renderer.js";
-import { getPendingProposals, lastPresentationAgeMs, recordPresentation } from "../../lib/jobs/skill-miner/proposal-writer.js";
+import { lastPresentationAgeMs, readProposalLedgers, recordPresentation } from "../../lib/jobs/skill-miner/proposal-writer.js";
 import { withLlmCallContext } from "../../lib/llm-result-cache.js";
 import { isLlmRouteAvailable } from "../../lib/llm-router.js";
 import { createRetrievalLedgerEntry } from "../../lib/memory-dynamics.js";
 import { resolveMemoryRequestContext } from "../../lib/memory-request-context.js";
 import { buildMoodStyleDirective } from "../../lib/mood-style-directive.js";
-import { dedupeNeoLanesAgainstTexts, filterNeoItemsAgainstTexts, formatNeoRecallContext, routeNeoRecall } from "../../lib/neo-arch.js";
+import { dedupeNeoLanesAgainstTexts, filterNeoItemsAgainstTexts, formatNeoRecallContext } from "../../lib/neo-arch.js";
 import { OPEN_THREADS_SHOWN_FILE, collectOpenThreads, formatOpenThreadsContext, normalizeTopic } from "../../lib/open-threads.js";
 import { OverlayGenerator } from "../../lib/overlay-generator.js";
 import { buildRemPartitions } from "../../lib/dreaming/rem-dream.js";
 import { canUseForAutomation } from "../../lib/critical-review.js";
 import { findBestPattern } from "../../lib/pattern-surface.js";
-import { addTraceDecision, addTraceStoreDecision, attachTraceToMemory, createRecallDecisionTrace, getMemoryTrace } from "../../lib/recall-decision-trace.js";
+import { addTraceDecision, addTraceStoreDecision, attachTraceToMemory, createRecallDecisionTrace } from "../../lib/recall-decision-trace.js";
 import { createRecallPhaseTimer, minProcessingFromRatio } from "../../lib/recall-phase-timer.js";
 
 // 7.25.3: a recall that got its scheduler slot is guaranteed at least half of
 // the soft budget as processing time (enough for vector search plus a
 // reranker call at the 8 s default; the hard recallTimeoutMs still caps it).
 const DEFAULT_SOFT_BUDGET_MIN_PROCESSING_RATIO = 0.5;
-import { computeUseAssociative, createAutoRecallPolicy, normalizeMemorySessionKey, resolveSessionEchoCutoff } from "../../lib/recall-pipeline.js";
+import { computeUseAssociative, createAutoRecallPolicy, createIncludedTextMatcher, normalizeMemorySessionKey, projectRecallEntry, resolveSessionEchoCutoff } from "../../lib/recall-pipeline.js";
 import { cleanQueryForEmbedding, shortenAutoRecallQuery } from "../../lib/embedding-text.js";
-import { collectRenderedMemoryIds, formatRelevantMemoriesContext, resolveFadedThreshold } from "../../lib/relevant-memory-context.js";
+import { collectRenderedMemoryIds, conflictIds, formatRelevantMemoriesContext, hasLinkMark, linkMarksOf, replacementIds, resolveFadedThreshold } from "../../lib/relevant-memory-context.js";
 import { normalizeAdaptiveWidthConfig } from "../../lib/recall-adaptive-width.js";
 import { deliverReminderNudge } from "../../lib/reminder-delivery.js";
 import { createMinimalMaintenance } from "./minimal-maintenance.js";
 import { readReplyOutcomeLog, recordPendingReplyOutcome, sessionKeyFrom } from "../../lib/reply-outcome-tracking.js";
 import { resolveCompactedAt } from "../checkpoint/checkpoint-store.js";
 import { emitEngineEvent } from "../events.js";
-import { neoPreludeBudgetMs, readNeoPrelude } from "./neo-prelude.js";
+import { neoPreludeBudgetMs, readNeoPrelude, routeNeoLanes } from "./neo-prelude.js";
 import { ABORTED, contextBlock, copyRecallResult, recallResult } from "./recall-result.js";
 import { autoRecallParams, autoRecallPolicyOptionsFor } from "./recall-params.js";
 import { decisionFilterFor } from "../../lib/decision-recall-filter.js";
 import { isBackgroundTurn, shouldSkipAutoRecallForInternalTurn } from "../../lib/runtime-scheduler.js";
 import { applyAuthoritativeSupersession, recordRenderedSupersession, resolveSupersessionConfig } from "../../lib/supersession-recall.js";
 import { applySemanticLensToRecall } from "../../lib/semantic-lens-index.js";
-import { formatTimeContext, getLastActivity, recordActivity } from "../../lib/session-time.js";
-import { consumePlur1busStartNotice } from "../../lib/setup/feature-profiles.js";
+import { consumePlur1busStartNotice, readPlur1busStartNotice } from "../../lib/setup/feature-profiles.js";
 import { withAccessReadDbs } from "../../lib/shared-memory.js";
-import { formatTemporalContinuityContext } from "../../lib/temporal-context.js";
+import { buildTurnTimeContext } from "../../lib/temporal-context.js";
 import { compressMemorySlotsForPrompt, generateSummary as libGenerateSummary, sliceUtf16Safe } from "../../lib/text-utils.js";
 import { hourInTimeZone } from "../../lib/time-window.js";
 import { describeError } from "../../lib/log-redact.js";
 import { classifyRecallOrigin, formatRecallPhaseLine } from "../../lib/recall-phase-line.js";
-import { applyContextWeightingToNeoLanes, buildContextPolicy, contextAllows, isSubagentCompletionTurn, verifyOwnerDirectChat } from "../../lib/recall-context.js";
+import { buildContextPolicy, contextAllows, isSubagentCompletionTurn, verifyOwnerDirectChat } from "../../lib/recall-context.js";
 import { groupQuoteMarks, ownerIdSet } from "../../lib/group-safety.js";
 
 /**
@@ -105,6 +105,7 @@ export function createPromptContextAssembler(ctx) {
     gcEnabled,
     getNeoStore,
     createOwnerBoundNeoStore,
+    scheduleUserLedger,
     host,
     makeQuerySummarizer,
     markNeoRecallInjection,
@@ -201,7 +202,9 @@ export function createPromptContextAssembler(ctx) {
     if (hookCtx?.workspaceDir && !automaticWorkspacePolicyDecision(event, hookCtx).allowed) return recallResult();
     const agentIdForCache = hookCtx?.agentId || "default";
     const sessionKeyForCache = hookCtx?.sessionKey || event?.sessionKey || event?.sessionId || event?.runId || "";
-    const promptForCache = String(event?.prompt || "").slice(0, 500);
+    const promptForCache = !warmOnly && (skipInternalRecall || opts.memoryCtx)
+      ? createHash("sha256").update(String(event?.prompt || "")).digest("hex")
+      : "";
     // A caller-resolved memory context (Engine.recall) keys the cache by the
     // whole principal, never by agent + text alone: two principals asking
     // the same agent the same thing must never share a cached answer. The
@@ -258,6 +261,21 @@ export function createPromptContextAssembler(ctx) {
     // so what the scheduler caches is unchanged.
     let innerFailure = null;
     let supplementRecall = null;
+    let recordRenderedOutcome = null;
+    // A hint counts as shown once it is part of the final text. The global cap can still drop
+    // it, and a timed-out recall never delivers it.
+    const presentations = [];
+    const recordPresentations = async ({ blocks, capChars }) => {
+      if (!presentations.length || callerSignal.aborted) return;
+      const { text } = planGlobalInjectBudget({ blocks, maxChars: capChars });
+      for (const { hint, isShown = (shown) => shown.includes(hint), record } of [...presentations]) {
+        try {
+          if (isShown(text)) await record();
+        } catch (err) {
+          host.logger.warn(`plur1bus-recall: code=presentation_record_failed ${describeError(err)}`);
+        }
+      }
+    };
     const enqueuedAt = Date.now();
     const scheduledRecall = await runtimeScheduler.runRecall({
       background,
@@ -306,7 +324,7 @@ export function createPromptContextAssembler(ctx) {
     }
     if (typeof event.prompt === "string" && event.prompt.length < 5 && event.prompt.trim()) {
       timer.end("prelude");
-      return maintainShortPrompt(event, hookCtx, { memoryCtx, agentContext: opts.agentContext, signal });
+      return maintainShortPrompt(event, hookCtx, { memoryCtx, agentContext: opts.agentContext, signal, presentations });
     }
     // 7.21.2 (recall.contextWeighting): Herkunft und Vertraulichkeit. Ohne
     // erkennbaren Chat (CLI, Webchat, Engine ohne Sitzung) bleibt alles wie bisher.
@@ -356,7 +374,7 @@ export function createPromptContextAssembler(ctx) {
         };
         if (typeof neoStore.recordHookAsync === "function") {
           neoStore.recordHookAsync("before_prompt_build", hookMeta)
-            .catch((hookErr) => host.logger.debug(`plur1bus-neo: before_prompt_build hook record skipped: ${String(hookErr?.message || hookErr)}`));
+            .catch((hookErr) => host.logger.debug(`plur1bus-neo: before_prompt_build hook record skipped: ${describeError(hookErr)}`));
         } else {
           neoStore.recordHook("before_prompt_build", hookMeta);
         }
@@ -383,15 +401,11 @@ export function createPromptContextAssembler(ctx) {
               since: resolveSessionEchoCutoff(event?.messages, { now: Date.now() }).since,
             },
             neoPromptRecall,
+            contextPolicy,
           });
           neoGlobalIds = prelude.neoGlobalIds;
-          if (contextPolicy) {
-            const weightedNeo = applyContextWeightingToNeoLanes(prelude.neoLanes, contextPolicy);
-            neoLanes = weightedNeo.lanes;
-            contextCounts.neo = weightedNeo.counts;
-          } else {
-            neoLanes = prelude.neoLanes;
-          }
+          neoLanes = prelude.neoLanes;
+          if (prelude.contextCounts) contextCounts.neo = prelude.contextCounts;
           neoRouteItems = prelude.neoItems;
           neoRouteOptions = prelude.routeOptions;
           const formatStartedAt = Date.now();
@@ -427,16 +441,15 @@ export function createPromptContextAssembler(ctx) {
       event.prompt === "__openclaw_memory_core_light_sleep__" ||
       event.prompt === "__openclaw_memory_core_rem_sleep__"
     ) { return neoContext ? recallResult({ blocks: [contextBlock("neo", neoContext, true)] }) : undefined; }
-    // consumePlur1busStartNotice deletes the one-time start notice as it reads
-    // it, so this check must run immediately before that call: an already-
-    // aborted job must degrade here, before it can consume (and thereby hide)
-    // the notice a still-pending or future job would otherwise still show.
     throwIfAborted(signal, "recall aborted");
-    const pendingStartNotice = consumePlur1busStartNotice(host.stateDir);
+    const pendingStartNotice = readPlur1busStartNotice(host.stateDir);
     const startNoticeContext = pendingStartNotice
       ? `<plur1bus-start-notice>\n${pendingStartNotice}\n</plur1bus-start-notice>`
       : "";
     completed.start = startNoticeContext;
+    if (startNoticeContext) {
+      presentations.push({ hint: startNoticeContext, record: () => consumePlur1busStartNotice(host.stateDir, pendingStartNotice) });
+    }
     const agentId = memoryCtx.agentId;
     // 7.26.0 Erlebnis-Stufe: je Agent und zur Laufzeit. Ohne Stufe liefert xp
     // den bisherigen Wert der Aufrufstelle unveraendert.
@@ -446,6 +459,7 @@ export function createPromptContextAssembler(ctx) {
     const skillMinerOn = xp("skillMiner", skillMinerEnabled);
     const schicht15On = xp("knowledgePromotion", schicht15Enabled);
     const temporalContextOn = xp("temporalContext", temporalContextEnabled);
+    timer.start("setup");
     return pool.withWriteDb(agentId, (db) => withAccessReadDbs(
       pool,
       sharedMemoryPool,
@@ -497,6 +511,7 @@ export function createPromptContextAssembler(ctx) {
       // schreibt dieser Pfad nichts; ändert sich der Besitz unterwegs, bricht
       // er vor jedem Schreiben ab.
       const ownsLegacyMood = jevEmotionRuntime.captureLegacyOwnership(agentId);
+      timer.start("emotion");
       legacyMood: if (ownsLegacyMood()) {
         emoState.configureTimedMood({ enabled: false });
         // Restart-Persistenz: Zustand einmalig aus der Datei zurücklesen,
@@ -511,7 +526,7 @@ export function createPromptContextAssembler(ctx) {
           const lastUserText = promptText
             || extractMessageText([...voiceMessages].reverse().find((m) => m && m.role === "user")).trim();
           if (lastUserText.length >= 3) {
-            const turnEmotion = await inferEmotionalValenceAsync(lastUserText.slice(0, 2000), "user", null, { agentId, signal });
+            const turnEmotion = await inferEmotionalValenceAsync(lastUserText.slice(0, 2000), "user", null, { agentId, signal, skipTier3: !xp("emotionTier3", true) });
             throwIfAborted(signal, "recall aborted");
             if (!ownsLegacyMood()) break legacyMood;
             emoState.applyEmotionScore(turnEmotion);
@@ -545,6 +560,7 @@ export function createPromptContextAssembler(ctx) {
           }
         }
       }
+      timer.start("setup");
       // v5.4.0 — Graph-Edges für assoziativen Spread laden
       let graphEdges = [];
       try {
@@ -562,7 +578,9 @@ export function createPromptContextAssembler(ctx) {
       let overlayGenerator = null;
       const overlayIds = new Set();
       const overlayStore = continuityEnabled && overlayCfg.enabled !== false && hookCtx?.workspaceDir
-        ? new InterpretationOverlayStore(hookCtx.workspaceDir, { memoryCtx, readableIds: () => overlayIds })
+        ? new InterpretationOverlayStore(hookCtx.workspaceDir, {
+          memoryCtx, readableIds: () => overlayIds, sessionKey: hookCtx?.sessionKey || event?.sessionKey, contextPolicy,
+        })
         : null;
       if (autoCreateOverlays && overlayStore && mergingOn && isLlmRouteAvailable(overlayLlmCfg)) {
         const overlayCallCfg = mergingOn ? withLlmCallContext(
@@ -628,6 +646,7 @@ export function createPromptContextAssembler(ctx) {
             const neoStore = getNeoStore(hookCtx, event);
             neoStore.appendRetrievalLedger([createRetrievalLedgerEntry({
               ...ledgerInfo,
+              sessionId: memoryCtx?.sessionId || memoryCtx?.sessionKey,
               timestamp: Date.now(),
             })]);
           } catch (_e) { dbg(_e); }
@@ -646,6 +665,10 @@ export function createPromptContextAssembler(ctx) {
         // 7.21.2: Herkunftsgewichtung des Erinnerungsblocks (namespace-recall).
         contextPolicy,
       });
+      const feedbackTargets = new Map();
+      _autoRecallBaseParams.feedbackTargets = feedbackTargets;
+      _autoRecallBaseParams.createOwnerBoundNeoStore = createOwnerBoundNeoStore;
+      _autoRecallBaseParams.scheduleUserLedger = scheduleUserLedger;
       const rCfg = cfg.recall || {};
       if (rCfg.scopeArm) _autoRecallBaseParams.scopeArm = rCfg.scopeArm;
       if (rCfg.neighborExpansion) _autoRecallBaseParams.neighborExpansion = rCfg.neighborExpansion;
@@ -666,6 +689,7 @@ export function createPromptContextAssembler(ctx) {
           },
         },
       );
+      timer.start("finish");
       trace = pipelineTrace || trace;
       if (identityDegraded) innerFailure = identityDegraded;
       if (memoryContextCounts) contextCounts.memories = memoryContextCounts;
@@ -728,8 +752,7 @@ export function createPromptContextAssembler(ctx) {
           validFrom: r.entry.validFrom ?? 0,
           validUntil: r.entry.validUntil ?? 0,
           epistemicStatus: r.entry.epistemicStatus,
-          ...(r.replacement && { replacement: r.replacement }),
-          ...(r.conflictWith && { conflictWith: r.conflictWith }),
+          ...linkMarksOf(r),
           ...groupQuoteMarks(r.entry, groupSafetyOwnerIds),
         };
         if (traceOn && !String(r.source || "").startsWith("supersession")) {
@@ -752,18 +775,25 @@ export function createPromptContextAssembler(ctx) {
           baseDbPath,
           requestContext: memoryCtx,
           contextWeighting: contextPolicy?.config,
+          contextRequest: contextPolicy?.request,
+          exclusionReason: autoRecallPolicy?.exclusionReason,
           workspaceDir: hookCtx?.workspaceDir,
-          getMemoryById: async (memoryId) => {
-            const memory = await db.getById(memoryId);
+          logger: host.logger,
+          getMemoriesByIds: (memoryIds) => db.getByIds(memoryIds),
+          admitMemory: (memory) => {
             // Authorize the raw ownership tuple before Lens projection or quotas.
-            if (!memory || !checkAccess(memoryCtx, memory).allowed) return null;
+            if (!checkAccess(memoryCtx, memory).allowed) return false;
             // 7.21.2: fremde vertrauliche/unklassifizierte Einträge nicht über die Linse.
-            if (contextPolicy && !contextAllows(memory, contextPolicy)) { contextCounts.lens++; return null; }
-            return memory;
+            if (contextPolicy && !contextAllows(memory, contextPolicy)) { contextCounts.lens++; return false; }
+            if (!feedbackTargets.has(memory.id)) {
+              const partition = buildRemPartitions(memoryCtx).find(p => p.scope === (memory.scope || "agent-private"));
+              if (partition) feedbackTargets.set(memory.id, { partition: partition.key, local: partition.scope !== "agent-private" });
+            }
+            return true;
           },
         });
       // 7.20.10: kein Echo über die Linse (gleiche Regeln wie der Auto-Recall).
-      const semanticLensItems = semanticLensResult.lensMemories.filter((r) => !autoRecallPolicy?.exclusionReason(r.entry)).map((r) => ({
+      const semanticLensItems = semanticLensResult.lensMemories.map((r) => ({
         id: r.entry.id,
         category: r.entry.category,
         source: "semantic-lens",
@@ -1017,17 +1047,43 @@ export function createPromptContextAssembler(ctx) {
       let reactivationAdditions = [];
       const crrCfg = cfg.conversationReactivationRecall || {};
       if (xp("conversationReactivationRecall", crrCfg.enabled !== false)) {
+        const crrController = new AbortController();
+        const crrBudget = crrTimeoutMs(crrCfg);
+        let crrTimer;
+        let recordCrrRun = null;
         try {
           const baseRecallIds = new Set(associativeItems.map(i => i.id));
+          const isIncluded = createIncludedTextMatcher([
+            ...ordered.map(r => r.entry),
+            ...semanticLensResult.lensMemories.map(r => projectRecallEntry(r.entry)),
+          ]);
           const baseRecallTopScore = associativeItems[0]?.relevanceScore
             ?? ordered[0]?.score
             ?? 0;
           const neoStore = getNeoStore(hookCtx, event);
+          const isReactivatable = (memory) => {
+            if (!memory || !checkAccess(memoryCtx, memory).allowed) return false;
+            // 7.20.10: CRR holt über den Graphen nach, was nicht in
+            // baseRecallIds steht — dazu gehörten die Echos, die der
+            // Auto-Recall gerade entfernt hat.
+            if (autoRecallPolicy?.exclusionReason(memory)) return false;
+            if (isIncluded(projectRecallEntry(memory))) return false;
+            // 7.21.2: auch CRR holt nichts Fremdes, Vertrauliches nach.
+            if (contextPolicy && !contextAllows(memory, contextPolicy)) { contextCounts.crr++; return false; }
+            return true;
+          };
           const crrResult = await Promise.race([
             runConversationReactivationRecall({
               prompt: event.prompt,
               messageText: event.prompt,
               baseRecallIds,
+              additionalRecallIds: [
+                ...semanticLensItems.map(item => item.id),
+                ...ordered.flatMap(r => r.entry.mergedTurnPartIds ?? []),
+              ],
+              contextRequest: contextPolicy?.request,
+              signal: AbortSignal.any([signal, crrController.signal]),
+              deadlineAt: Date.now() + crrBudget,
               baseRecallTopScore,
               workspaceDir: hookCtx?.workspaceDir,
               baseDbPath,
@@ -1042,55 +1098,61 @@ export function createPromptContextAssembler(ctx) {
               compactedAt: resolveCompactedAt({ event, hookCtx, store: checkpointStore, agentId }),
               requestContext: memoryCtx,
               getMemoryById: async (memoryId) => {
-                const memory = await db.getById(memoryId);
-                if (!memory || !checkAccess(memoryCtx, memory).allowed) return null;
-                // 7.20.10: CRR holt über den Graphen nach, was nicht in
-                // baseRecallIds steht — dazu gehörten die Echos, die der
-                // Auto-Recall gerade entfernt hat.
-                if (autoRecallPolicy?.exclusionReason(memory)) return null;
-                // 7.21.2: auch CRR holt nichts Fremdes, Vertrauliches nach.
-                if (contextPolicy && !contextAllows(memory, contextPolicy)) { contextCounts.crr++; return null; }
-                return memory;
+                if (signal.aborted || crrController.signal.aborted) return null;
+                const memory = (await db.getByIds([memoryId])).get(memoryId);
+                return isReactivatable(memory) ? memory : null;
+              },
+              getFadedMemoriesByIds: async (memoryIds) => {
+                const rows = await db.getByIds(memoryIds);
+                if (signal.aborted || crrController.signal.aborted) return new Map();
+                return new Map([...rows].filter(([, memory]) => isReactivatable(memory)));
               },
               decisionTrace: traceOn ? trace : null,
+              onRun: (record) => { recordCrrRun = record; },
             }),
-            new Promise((_, reject) =>
-              setTimeout(() => reject(new Error("crr_timeout")), crrTimeoutMs(crrCfg))
-            ),
+            new Promise((_, reject) => {
+              crrTimer = setTimeout(() => {
+                crrController.abort();
+                reject(new Error("crr_timeout"));
+              }, crrBudget);
+            }),
           ]);
           reactivationContext = crrResult?.context || "";
           reactivationAdditions = crrResult?.additions || [];
+          if (recordCrrRun) {
+            const additions = reactivationAdditions;
+            presentations.push({ isShown: (text) => collectRenderedMemoryIds(text, additions).size > 0, record: recordCrrRun });
+          }
           if (traceOn && crrResult?.trace) {
             trace = crrResult.trace;
           }
         } catch (crrErr) {
-          host.logger.warn?.(`conversation-reactivation-recall: ${crrErr.message}`);
+          host.logger.warn?.(`conversation-reactivation-recall: ${describeError(crrErr)}`);
+        } finally {
+          clearTimeout(crrTimer);
         }
       }
 
       const recallCfg = cfg.recall || {};
       const nowMs = Date.now();
 
-      // Reply-based Outcome Tracking: merke die tatsächlich injizierten Memory-IDs,
-      // damit die nächste User-Antwort als Feedback dafür gewertet werden kann.
+      // Only a delivered, budgeted result may become a feedback target.
       if (xp("replyOutcomeTracking", replyOutcomeEnabled) && hookCtx?.workspaceDir && event?.prompt && !skipInternalRecall) {
-        try {
+        recordRenderedOutcome = ({ blocks, capChars }) => {
+          const { text } = planGlobalInjectBudget({ blocks, maxChars: capChars });
+          const rendered = collectRenderedMemoryIds(text, [...associativeItems, ...semanticLensItems]);
           recordPendingReplyOutcome(hookCtx.workspaceDir, {
             agentId,
             sessionKey: sessionKeyFrom(event, hookCtx),
             workspaceKey: hookCtx?.workspaceKey || hookCtx?.workspaceDir || null,
             userPrompt: event.prompt,
-            memoryIds: [
-              ...associativeItems.map((i) => i.id),
-              ...semanticLensItems.map((i) => i.id),
-            ],
+            feedbackTargets,
+            memoryIds: [...rendered],
             now: nowMs,
             maxMemoryIds: replyOutcomeMaxMemoryIds,
             maxAssistantChars: replyOutcomeMaxAssistantChars,
           });
-        } catch (err) {
-          host.logger.warn(`reply-outcome-tracking: recording pending outcome failed: ${describeError(err)}`);
-        }
+        };
       }
 
       if (traceOn && trace) {
@@ -1188,10 +1250,7 @@ export function createPromptContextAssembler(ctx) {
             if (tokenBudget >= 30 && wordCountOf(item.display) >= 30 && wordCountOf(slot) < minSlotWords) {
               return [item];
             }
-            const existingTrace = getMemoryTrace(item);
-            const updated = { ...item, display: slot };
-            if (existingTrace) attachTraceToMemory(updated, existingTrace);
-            return [updated];
+            return [{ ...item, display: slot }];
           });
         }
       }
@@ -1204,6 +1263,7 @@ export function createPromptContextAssembler(ctx) {
         maxTotalChars: recallCfg.memoriesMaxChars ?? 12_000,
         // 7.20.10: Zustandsangaben datieren ("[Stand TT.MM.JJJJ]").
         volatileStateAnnotation: volatileStateAnnotationCfg,
+        timeZone: cfg.timezone || undefined,
         onError: (error) => host.logger.debug(`memory-lancedb-namespaced: state date falls back to UTC: ${describeError(error)}`),
         overlays,
         matchedPattern,
@@ -1267,7 +1327,7 @@ export function createPromptContextAssembler(ctx) {
       const styleCfg = cfg.styleDirective || {};
       const moodStyleDirective = buildMoodStyleDirective(jevEmotionRuntime.isEnabled(agentId) ? null : emotionalPool.describe(agentId), {
         hour: styleCfg.timeOfDay !== false ? hourInTimeZone(nowMs, styleCfg.timezone ?? cfg.timezone ?? null) : null,
-        temperamentName: cfg.emotion?.temperaments?.[agentId]?.preset ?? null,
+        temperamentName: configuredTemperament(cfg.emotion?.temperaments, agentId)?.preset ?? null,
         opinion: styleCfg.opinion !== false,
         askBack: styleCfg.askBack !== false,
       });
@@ -1277,6 +1337,9 @@ export function createPromptContextAssembler(ctx) {
       // 7.21.2: offene Fäden und Traum-Echo stammen aus den eigenen Gesprächen,
       // ohne Einstufung; in Gruppen zählen sie als fremd und unklassifiziert.
       const inGroupChat = contextPolicy?.request?.kind === "group" || contextPolicy?.request?.kind === "channel";
+      // Open threads are read per session. A dream echo or a skill proposal can
+      // come from any chat, so only the owner's direct chat may show it.
+      const inForeignChat = Boolean(contextPolicy) && contextPolicy.request.ownerDirect !== true;
       if (hookCtx?.workspaceDir && !inGroupChat) {
         try {
           const resolvedWorkspaceDir = resolve(hookCtx.workspaceDir);
@@ -1308,7 +1371,10 @@ export function createPromptContextAssembler(ctx) {
             openThreadsContext = formatOpenThreadsContext(threads);
             const normalizedTopics = (threads || []).map((t) => normalizeTopic(t.topic)).filter(Boolean);
             if (openThreadsContext && normalizedTopics.length > 0) {
-              try { writeFileSync(cooldownPath, JSON.stringify({ date: todayUtc, topics: normalizedTopics }), "utf8"); } catch { /* non-blocking */ }
+              presentations.push({
+                hint: openThreadsContext,
+                record: () => writeFileSync(cooldownPath, JSON.stringify({ date: todayUtc, topics: normalizedTopics }), "utf8"),
+              });
             }
           }
         } catch { /* fail-open */ }
@@ -1316,7 +1382,7 @@ export function createPromptContextAssembler(ctx) {
 
       // Dream-Echo injection (Humanization F1): 1x/Tag, Governor-gebremst.
       let dreamEchoContext = null;
-      if (hookCtx?.workspaceDir && !inGroupChat && xp("dreamEcho", (cfg.dreamEcho?.enabled ?? true) !== false)) {
+      if (hookCtx?.workspaceDir && !inForeignChat && xp("dreamEcho", (cfg.dreamEcho?.enabled ?? true) !== false)) {
         try {
           const echoCooldownPath = join(resolve(hookCtx.workspaceDir), ".dream-echo-shown.json");
           let echoCooldownOk = true;
@@ -1334,8 +1400,7 @@ export function createPromptContextAssembler(ctx) {
               // with lib/afterthought.js's runAfterthoughtJob, which may run
               // as a separate cron process). Skip-on-contention: this block
               // is synchronous between load and save, so contention is only
-              // cross-process — on failure just leave dreamEchoContext null
-              // and don't stamp the cooldown, budget stays untouched.
+              // cross-process — on failure just leave dreamEchoContext null.
               await withGovernorLock(hookCtx.workspaceDir, async () => {
                 let gov = loadGovernorState(hookCtx.workspaceDir);
                 gov = applyOutcomeAdjustments(
@@ -1343,18 +1408,22 @@ export function createPromptContextAssembler(ctx) {
                   readReplyOutcomeLog(hookCtx.workspaceDir, 100, { agentId, maxBytes: MAX_PROMPT_REPLY_OUTCOME_READ_BYTES }),
                   { now: nowMs },
                 );
-                if (evaluateGovernor(gov, nowMs).allowed) {
-                  dreamEchoContext = formatDreamEchoContext(echo);
-                  if (dreamEchoContext) gov = recordProactiveSend(gov, "dream-echo", nowMs);
-                }
+                if (evaluateGovernor(gov, nowMs).allowed) dreamEchoContext = formatDreamEchoContext(echo);
                 saveGovernorState(hookCtx.workspaceDir, gov);
-                // Only burn the daily stamp when injection actually happened —
-                // if the governor blocked it, budget may free up later today,
-                // so the day must not be marked as "shown" already.
-                if (dreamEchoContext) {
-                  try { writeFileSync(echoCooldownPath, JSON.stringify({ date: new Date(nowMs).toISOString().slice(0, 10) }), "utf8"); } catch { }
-                }
               }, { now: nowMs });
+              // The day and the weekly budget are only spent on an echo that was shown.
+              if (dreamEchoContext) {
+                presentations.push({
+                  hint: dreamEchoContext,
+                  record: async () => {
+                    writeFileSync(echoCooldownPath, JSON.stringify({ date: new Date(nowMs).toISOString().slice(0, 10) }), "utf8");
+                    const { locked } = await withGovernorLock(hookCtx.workspaceDir, () => {
+                      saveGovernorState(hookCtx.workspaceDir, recordProactiveSend(loadGovernorState(hookCtx.workspaceDir), "dream-echo", nowMs));
+                    });
+                    if (!locked) host.logger.debug?.(`plur1bus: dream echo not counted for agent=${agentId}: governor busy`);
+                  },
+                });
+              }
             }
           }
         } catch (_) { /* fail-open */ }
@@ -1395,47 +1464,40 @@ export function createPromptContextAssembler(ctx) {
       // Skill-proposal nudge: weekly proactive presentation of new skill proposals
       let skillProposalNudge = "";
       // 7.12.48: Ledger je ACL-Partition (bis 7.12.47 wurde der Workspace
-      // gelesen, wo nie ein Vorschlag lag).
-      const skillNudgeLedgerDir = hookCtx?.workspaceDir
-        ? [skillLedgerDirForAgent(agentId), hookCtx.workspaceDir].find((dir) => {
-          if (!dir) return false;
-          try { return getPendingProposals(dir).length > 0; } catch { return false; }
-        }) || null
-        : null;
-      if (skillNudgeLedgerDir) {
+      // gelesen, wo nie ein Vorschlag lag). Private und Workspace-Vorschlaege zusammen;
+      // im geteilten Workspace nur die eigenen, auch beim Wochentakt.
+      if (hookCtx?.workspaceDir && !inForeignChat) {
         try {
-          const pending = getPendingProposals(skillNudgeLedgerDir);
-          if (pending.length > 0 && lastPresentationAgeMs(skillNudgeLedgerDir) > 6 * 86400000) {
+          const own = readProposalLedgers([skillLedgerDirForAgent(agentId), hookCtx.workspaceDir], { agentId, logger: host.logger });
+          const pending = own.filter((proposal) => proposal.status === "pending_review");
+          const idsByLedger = (rows) => [...Map.groupBy(rows, (row) => row.ledgerDir)].map(([dir, group]) => [dir, group.map((row) => row.id)]);
+          if (pending.length > 0 && idsByLedger(own).every(([dir, ids]) => lastPresentationAgeMs(dir, ids) > 6 * 86400000)) {
             const proposal = pending[0];
             const nudgeText = renderSkillProposalNudge(proposal, pending.length, {
               workspaceDir: hookCtx.workspaceDir,
-              messages: event?.messages || [],
+              lang,
             });
             skillProposalNudge = `\n<skill-proposal-reminder>\n${nudgeText}\n</skill-proposal-reminder>`;
-            recordPresentation(skillNudgeLedgerDir, pending.map(p => p.id));
+            presentations.push({
+              hint: skillProposalNudge,
+              record: () => { for (const [dir, ids] of idsByLedger(pending)) recordPresentation(dir, ids); },
+            });
           }
-        } catch (_e) { dbg(_e); }
+        } catch (err) {
+          host.logger?.warn?.(`plur1bus: skill proposal presentation failed: ${describeError(err)}`);
+        }
       }
       // --- Time Context & Reminder Nudge Injection ---
-      let timeContext = "";
-      let temporalContinuityContext = "";
+      const { timeContext, temporalContinuityContext } = await buildTurnTimeContext({
+        event, hookCtx, memoryCtx, agentId, lang, timezone: cfg?.timezone, temporalEnabled: temporalContextOn,
+        onError: (error) => {
+          if (signal.aborted) throw error;
+          host.logger.warn("plur1bus-recall: code=activity_failed");
+        },
+      });
       let reminderNudge = "";
       try {
-        // lang/tone bereits oben via resolveCommandLocale aufgelöst.
-        const wsKey = hookCtx?.workspaceDir || "default";
-        // Capture previous activity before recording the current turn
-        const previousUserTurnAt = await getLastActivity(agentId, wsKey, hookCtx?.workspaceDir);
-        // Inject time context BEFORE recording activity (pass pre-read timestamp to avoid redundant disk parses)
-        timeContext = await formatTimeContext(agentId, wsKey, hookCtx?.workspaceDir, lang, { lastActivityAt: previousUserTurnAt });
-        if (temporalContextOn) {
-          temporalContinuityContext = await formatTemporalContinuityContext(
-            agentId,
-            wsKey,
-            hookCtx?.workspaceDir,
-            { enabled: true, lang, now: Date.now(), previousUserTurnAt }
-          );
-        }
-        await recordActivity(agentId, wsKey, hookCtx?.workspaceDir);
+        throwIfAborted(signal, "recall aborted");
         reminderNudge = await deliverReminderNudge(db, { ...reminderArgs, lang, tone });
       } catch (reminderErr) {
         if (signal.aborted) throw reminderErr;
@@ -1471,9 +1533,8 @@ export function createPromptContextAssembler(ctx) {
             if (Array.isArray(neoRouteItems) && neoRouteOptions) {
               const rerouteStartedAt = Date.now();
               const filtered = filterNeoItemsAgainstTexts(neoRouteItems, memoryTexts, dedupeOptions);
-              lanesForPrompt = routeNeoRecall(filtered.items, event.prompt, neoRouteOptions);
               // 7.21.2: das neue Routing läuft wieder durch die Herkunftsregeln.
-              if (contextPolicy) lanesForPrompt = applyContextWeightingToNeoLanes(lanesForPrompt, contextPolicy).lanes;
+              lanesForPrompt = routeNeoLanes(filtered.items, event.prompt, neoRouteOptions, contextPolicy).lanes;
               const routedCount = Object.values(lanesForPrompt).reduce((sum, rows) => sum + (rows?.length || 0), 0);
               rerouteNote = ` rerouted=${routedCount} ms=${Date.now() - rerouteStartedAt}`;
             }
@@ -1481,7 +1542,7 @@ export function createPromptContextAssembler(ctx) {
             host.logger.info(`plur1bus-neo: ${neoDedupeAll ? "neo recall" : "global candidate search"} dropped ${deduped.dropped} hit(s) already injected as memories${rerouteNote}`);
           }
         } catch (dedupeErr) {
-          host.logger.debug(`plur1bus-neo: global dedupe skipped: ${String(dedupeErr)}`);
+          host.logger.debug(`plur1bus-neo: global dedupe skipped: ${describeError(dedupeErr)}`);
         }
       }
       if (contextPolicy) logContextCounts(host.logger, agentId, contextPolicy, contextCounts);
@@ -1494,7 +1555,9 @@ export function createPromptContextAssembler(ctx) {
         contextBlock("reminder", reminderNudge, false),
       ];
       if (innerFailure?.identities) {
-        const hint = `\n<memory-degraded>Recall omitted ${innerFailure.identities.length} embedding identities because their providers were unavailable.</memory-degraded>`;
+        const hint = recallFallback
+          ? "\n<memory-degraded>Embedding providers unavailable. Recall used keywords and recent entries.</memory-degraded>"
+          : `\n<memory-degraded>Recall omitted ${innerFailure.identities.length} embedding identities because their providers were unavailable.</memory-degraded>`;
         const block = blocks.find(item => item.name === "memories");
         block.text += hint;
         block.chars = block.text.length;
@@ -1521,8 +1584,9 @@ export function createPromptContextAssembler(ctx) {
             logger: host.logger,
           });
           if (augmented === baseRows) return;
-          const replacements = new Map(augmented.filter(row => row.replacement).map(row => [row.entry.id, row.replacement]));
-          const conflicts = new Map(augmented.filter(row => row.conflictWith).map(row => [row.entry.id, row.conflictWith]));
+          const marks = new Map(augmented.filter(hasLinkMark).map(row => [row.entry.id, linkMarksOf(row)]));
+          const newerIds = [...marks.values()].flatMap(replacementIds);
+          const opposingIds = [...marks.values()].flatMap(conflictIds);
           const baseIds = new Set(baseRows.map(row => row.entry.id));
           const beforeInsertions = new Map();
           const afterInsertions = new Map();
@@ -1548,13 +1612,7 @@ export function createPromptContextAssembler(ctx) {
               afterInsertions.set(lastBaseId, list);
             }
           }
-          const applyMarks = item => {
-            const replacement = replacements.get(item.id) ?? item.replacement;
-            const conflictWith = conflicts.get(item.id) ?? item.conflictWith;
-            return (replacement || conflictWith)
-              ? { ...item, ...(replacement && { replacement }), ...(conflictWith && { conflictWith }) }
-              : item;
-          };
+          const applyMarks = item => (marks.has(item.id) ? { ...item, ...marks.get(item.id) } : item);
           const augmentedEntries = new Map(augmented.map(row => [row.entry.id, row.entry]));
           const extend = items => items.flatMap(item => {
             const before = (beforeInsertions.get(item.id) ?? []).map(entry => {
@@ -1582,10 +1640,9 @@ export function createPromptContextAssembler(ctx) {
           const suffix = value.blocks[index].text.slice(fullMemoriesContext.length);
           const fitsBudget = (candidateText, candidateItems) => {
             const kept = collectRenderedMemoryIds(candidateText, [...candidateItems, ...supplementalLens]);
-            const replacementsVisible = [...replacements.values()].every(({ id }) => kept.has(id) || reactivated.has(id));
-            const conflictsVisible = [...conflicts.values()].every(({ id }) => kept.has(id) || reactivated.has(id));
+            const linkedVisible = [...newerIds, ...opposingIds].every(id => kept.has(id) || reactivated.has(id));
             const insertedVisible = insertedIds.every(id => kept.has(id));
-            if (!replacementsVisible || !conflictsVisible || !insertedVisible) return null;
+            if (!linkedVisible || !insertedVisible) return null;
             const proposed = [...value.blocks];
             proposed[index] = contextBlock("memories", memoryContextFor(candidateText) + suffix, true);
             if (planGlobalInjectBudget({ blocks: proposed, maxChars: capChars }).deferrals.length) return null;
@@ -1599,16 +1656,11 @@ export function createPromptContextAssembler(ctx) {
           // Budget protection: if an ERSETZT replacement ran out of room, first trim the
           // superseded older record(s) to a compact stub, then drop lowest-ranked tail records
           // rather than silently discarding the authoritative replacement.
-          if (!accepted && replacements.size > 0) {
-            const protectedIds = new Set([
-              ...insertedIds,
-              ...[...replacements.values()].map(r => r.id),
-              ...[...conflicts.keys()],
-              ...[...conflicts.values()].map(c => c.id),
-            ]);
-            // Step 1: compact superseded older items first
+          if (!accepted && newerIds.length > 0) {
+            const protectedIds = new Set([...insertedIds, ...newerIds, ...opposingIds, ...marks.keys()]);
+            // Step 1: compact superseded older items first. A joined turn with a part that is still valid keeps its text.
             candidateItems = candidateItems.map(item => {
-              if (!replacements.has(item.id)) return item;
+              if (!marks.get(item.id)?.replacement) return item;
               return { ...item, keepFullText: false, displayMaxChars: 180 };
             });
             text = renderSupplement(candidateItems);
@@ -1617,7 +1669,7 @@ export function createPromptContextAssembler(ctx) {
             while (!accepted) {
               let dropIdx = -1;
               for (let i = candidateItems.length - 1; i >= 0; i--) {
-                if (!protectedIds.has(candidateItems[i].id) && !replacements.has(candidateItems[i].id)) {
+                if (!protectedIds.has(candidateItems[i].id)) {
                   dropIdx = i;
                   break;
                 }
@@ -1632,7 +1684,7 @@ export function createPromptContextAssembler(ctx) {
           if (!accepted || callerSignal.aborted || performance.now() - started >= deadlineMs) return;
           value.blocks[index] = accepted.proposed[index];
           recordRenderedSupersession(baseDbPath, agentId, {
-            marked: new Set([...replacements.keys(), ...conflicts.keys()]).size,
+            marked: marks.size,
             inserted: insertedIds.length,
           });
         };
@@ -1658,6 +1710,7 @@ export function createPromptContextAssembler(ctx) {
     // caught as `scheduledRecall.error`. `namespacePhases` was collected
     // separately, via `onNamespacePhases`, and is never folded into
     // `phaseTimer` itself.
+    phaseTimer.end("finish");
     const timing = { phases: phaseTimer.summary(), totalMs: phaseTimer.elapsedMs(), namespacePhases };
     const withTiming = (result) => ({ ...result, timing });
     // 7.12.30: Der Recall des Turns ist durch; jetzt darf die verschobene
@@ -1677,6 +1730,14 @@ export function createPromptContextAssembler(ctx) {
           await supplementRecall(value);
         } catch {
           host.logger.debug?.("plur1bus supersession recall: supplement unavailable");
+        }
+      }
+      await recordPresentations(value);
+      if (recordRenderedOutcome && !callerSignal.aborted && !scheduledRecall.fromCache && !scheduledRecall.timedOut && !scheduledRecall.aborted) {
+        try {
+          recordRenderedOutcome(value);
+        } catch {
+          host.logger.warn("reply-outcome-tracking: code=record_failed");
         }
       }
       // A caller abort answered from the cache is still an abort: the blocks
@@ -1722,6 +1783,7 @@ export function createPromptContextAssembler(ctx) {
       else host.logger.warn(abortLine);
       emit("recall.degraded", { agentId: agentIdForCache, degraded });
       const result = withTiming(recallResult({ blocks: partial(), degraded }));
+      await recordPresentations(result);
       emit("recall.completed", { agentId: agentIdForCache, timing, degraded: result.degraded });
       return result;
     }
@@ -1730,7 +1792,7 @@ export function createPromptContextAssembler(ctx) {
     // scheduler/callback error.
     let failure = null;
     if (scheduledRecall.error) {
-      host.logger.warn(`memory-lancedb-namespaced: recall scheduler failed for agent=${agentIdForCache}: ${String(scheduledRecall.error)}`);
+      host.logger.warn(`memory-lancedb-namespaced: recall scheduler failed for agent=${agentIdForCache}: ${describeError(scheduledRecall.error)}`);
       failure = { reason: "error", capability: "recall", detail: String(scheduledRecall.error?.message || scheduledRecall.error).slice(0, 200) };
     } else if (scheduledRecall.skipped) {
       failure = scheduledRecall.pressure

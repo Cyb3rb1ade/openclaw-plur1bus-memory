@@ -175,8 +175,9 @@ eigenen Lebenszyklus- und ACL-Prüfungen.
 
 ## Rückweg
 
-Bei gestopptem Gateway den Snapshot **vor** dem ersten Backfill auf den
-gesamten gewählten Speicherpfad zurückspielen. Der Restore legt den bisherigen
+Bei gestopptem Gateway den Snapshot **vor** dem ersten Backfill
+zurückspielen. Das betrifft den ganzen Store und die mitgesicherten Ordner
+außerhalb. Der Restore legt den bisherigen
 Store daneben ab. Bei einem ausstehenden Audit des zurückgenommenen Laufs
 dieses Audit getrennt archivieren, bevor ein neuer Lauf startet.
 

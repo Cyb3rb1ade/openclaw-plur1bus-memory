@@ -26,6 +26,14 @@ describe("tier-1 nuance VAD fallback", () => {
   }
 });
 
+describe("words that name an object property", () => {
+  it("carry no emotion and do not dilute another one", () => {
+    const clf = new Tier1LexiconClassifier();
+    assert.equal(clf.classify("The constructor has a prototype, valueOf and toString"), null);
+    assert.deepEqual(clf.classify("The constructor makes me sad").emotion_labels, clf.classify("The engine makes me sad").emotion_labels);
+  });
+});
+
 describe("EmotionScore._validate rejects non-finite numbers", () => {
   it("throws on NaN valence (defense-in-depth)", () => {
     assert.throws(() => new EmotionScore({ valence: NaN, intensity: 0.5 }), /finite|valence/i);

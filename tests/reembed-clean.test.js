@@ -162,9 +162,50 @@ describe("runCli --dry-run", () => {
     assert.ok(report.estimate.tokens > 0);
     assert.equal(await table.version(), versionBefore, "Probelauf schreibt nicht");
   });
+
+  it("N56-A-19 ein Modell ohne Preis ergibt keinen Betrag, auch mit dem Namen constructor", async () => {
+    const base = freshDir("price");
+    await makeTable(base, "main");
+    const home = freshDir("home");
+    writeFileSync(join(home, "openclaw.json"), JSON.stringify({ plugins: { entries: { "memory-lancedb-namespaced": { config: { embedding: { model: "constructor" } } } } } }));
+    const out = sink();
+    assert.equal(await runCli(["--agent", "main", "--base", base, "--openclaw-home", home], { stdout: out, stderr: sink() }), 0);
+    assert.match(out.text, /tokens≈\d+ requests=/);
+  });
 });
 
 describe("runCli --apply (Kopie außerhalb des OpenClaw-Homes)", () => {
+  it("N61-A-2 doppelte IDs brechen den Lauf vor dem ersten Schreiben und dem ersten Provider-Aufruf ab", async () => {
+    const twin = (key, status) => ({
+      id: IDS[key], text: `${TEXTS[key]} (alt)`, vector: [0.4, 0.3, 0.2, 0.1], status, category: "fact",
+      createdAt: 1_600_000_000_000n, importance: 0.5, embeddingTextMode: "raw",
+    });
+    // Zwei aktive Zeilen, eine archivierte neben einer aktiven, ein Paar nur für den Modus.
+    for (const [key, status] of [["audio", "active"], ["filler", "archived"], ["plain", "archived"]]) {
+      const base = freshDir("dup");
+      const table = await makeTable(base, "main", { extraRows: [twin(key, status)] });
+      const version = await table.version();
+      const out = freshDir("out");
+      const embedder = fakeEmbedder();
+      const args = ["--agent", "main", "--base", base, "--openclaw-home", freshDir("home"), "--workspace-dir", freshDir("ws"), "--out", out, "--min-interval-ms", "0"];
+      const err = sink();
+      assert.equal(await runCli([...args, "--apply"], { stdout: sink(), stderr: err, gatewayState: stopped, createEmbedder: embedder.create }), 1);
+      assert.match(err.text, new RegExp(`1 id\\(s\\) to write stand in more than one row \\(${IDS[key]}\\); nothing written.*scripts/dedupe-memory-ids\\.mjs`));
+      assert.equal(embedder.calls.length, 0, "kein bezahlter Aufruf");
+      await table.checkoutLatest();
+      assert.equal(await table.version(), version, "nichts geschrieben");
+      assert.equal(existsSync(join(out, "main.checkpoint.json")), false);
+      const dry = sink();
+      assert.equal(await runCli(args, { stdout: dry, stderr: sink() }), 0);
+      assert.match(dry.text, /duplicateIds=1/, "der Probelauf nennt es schon");
+    }
+    // Eine doppelte ID, die der Lauf nicht anfasst, hält ihn nicht auf.
+    const base = freshDir("dup-stub");
+    await makeTable(base, "main", { extraRows: [twin("archived", "archived")] });
+    assert.equal(await runCli(["--agent", "main", "--apply", "--base", base, "--openclaw-home", freshDir("home"), "--workspace-dir", freshDir("ws"), "--out", freshDir("out"), "--min-interval-ms", "0"],
+      { stdout: sink(), stderr: sink(), gatewayState: stopped, createEmbedder: fakeEmbedder().create }), 0);
+  });
+
   it("verweigert bei laufendem Gateway ohne --allow-running-gateway", async () => {
     const base = freshDir("gw");
     await makeTable(base, "main");
@@ -228,6 +269,29 @@ describe("runCli --apply (Kopie außerhalb des OpenClaw-Homes)", () => {
     assert.equal(report.verification.nullVectors, 0);
     assert.equal(report.verification.remainingRaw, 1);
     assert.equal(report.verification.cosineOldNew.n, 3);
+  });
+
+  it("N63-A-4: mit Index auf id bleibt jede Zeile nach dem Lauf über ihre id lesbar", async () => {
+    const base = freshDir("id-index");
+    const uuid = (i) => `${String(i).padStart(8, "0")}-1111-4111-8111-111111111111`;
+    const extraRows = Array.from({ length: 300 }, (_, i) => ({
+      id: uuid(i), text: `Ähm, Zeile ${i}`, vector: [0.1, 0.2, 0.3, 0.4], status: "active",
+      category: "fact", createdAt: 1_700_000_000_000n, importance: 0.5, embeddingTextMode: "raw",
+    }));
+    const db = await lancedb.connect(join(base, "main"));
+    const table = await db.createTable("memories", extraRows);
+    // Wie MemoryDB.ensureScalarIndexes() beim Öffnen des Stores.
+    await table.createIndex("id", { config: lancedb.Index.btree() });
+    const err = sink();
+    const code = await runCli(["--agent", "main", "--apply", "--base", base, "--openclaw-home", freshDir("home"), "--workspace-dir", freshDir("ws"), "--out", freshDir("out"), "--batch-size", "40", "--min-interval-ms", "0"], {
+      stdout: sink(), stderr: err, gatewayState: stopped, createEmbedder: fakeEmbedder().create,
+    });
+    assert.equal(code, 0, err.text);
+    await table.checkoutLatest();
+    const ids = extraRows.map((row) => row.id);
+    const rows = await table.query().where(`id IN (${ids.map((id) => `'${id}'`).join(",")})`).toArray();
+    assert.deepEqual(rows.map((row) => row.id).sort(), ids);
+    assert.ok(rows.every((row) => row.embeddingTextMode === "clean-v1" && row.text === extraRows[Number(row.id.slice(0, 8))].text));
   });
 
   it("Abbruch beim Provider: failed im Audit, Wiederaufnahme ohne doppelte Arbeit", async () => {
@@ -472,9 +536,9 @@ describe("runCli --apply im Produktivpfad (<base> unter dem OpenClaw-Home)", () 
       return runCli([...args, ...extra], { stdout: sink(), stderr: err, createEmbedder: fakeEmbedder().create, ...rt }).then((code) => ({ code, err: err.text }));
     };
     let r = await run([], { gatewayState: running, livePluginVersion: () => "7.20.10" });
-    assert.equal(r.code, 1); assert.match(r.err, /stop it first/);
+    assert.equal(r.code, 1); assert.match(r.err, /stop it before --apply/);
     r = await run(["--allow-running-gateway"], { gatewayState: running, livePluginVersion: () => "7.20.10" });
-    assert.equal(r.code, 1); assert.match(r.err, /stop it first/, "die Ausnahme gilt nicht im Produktivpfad");
+    assert.equal(r.code, 1); assert.match(r.err, /stop it before --apply/, "die Ausnahme gilt nicht im Produktivpfad");
     r = await run([], { gatewayState: stopped, livePluginVersion: () => "7.20.9" });
     assert.equal(r.code, 1); assert.match(r.err, /older than 7\.20\.10/);
     r = await run([], { gatewayState: stopped, livePluginVersion: () => "7.20.10" });
@@ -497,6 +561,18 @@ describe("runCli --apply im Produktivpfad (<base> unter dem OpenClaw-Home)", () 
     // Audit-Log im Workspace aus openclaw.json, Bericht neben der Basis.
     assert.ok(existsSync(join(home, "workspace", ".adaptive-learning", "destructive-ops.jsonl")));
     assert.ok(existsSync(join(home, "memory", "reembed-clean", "main.checkpoint.json")));
+  });
+
+  it("N59-A-12 der Bericht liegt auch mit aktiver Generation neben dem Store", async () => {
+    const { home, base } = await prodSetup();
+    writeFileSync(join(home, "openclaw.json"), JSON.stringify({
+      plugins: { entries: { "memory-lancedb-namespaced": { config: { embedding: { model: "text-embedding-3-large" }, reembedding: { activeGeneration: "g1" } } } } },
+    }));
+    mkdirSync(join(base, "generations", "g1"), { recursive: true });
+    await runCli(["--agent", "main", "--apply", "--openclaw-home", home], { stdout: sink(), stderr: sink(), createEmbedder: fakeEmbedder().create, gatewayState: running });
+    assert.match(readdirSync(join(home, "memory", "reembed-clean")).join(), /^report-/);
+    // The clean-up of the re-embedding takes any other folder here for an unused generation.
+    assert.deepEqual(readdirSync(join(base, "generations")), ["g1"]);
   });
 
   it("ein abgebrochener Lauf lässt sich mit demselben Snapshot fortsetzen", async () => {

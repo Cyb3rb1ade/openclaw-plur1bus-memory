@@ -20,11 +20,12 @@ import { lstat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { captureSourceFromProvenance } from "../../lib/categorize.js";
 import { normalizeMediaSpaceConfig } from "../../lib/media/config.js";
-import { enqueueMediaJob, isMediaJobDeleted, isMediaSeen, mediaJobId } from "../../lib/media/queue.js";
+import { enqueueMediaJob, isMediaJobDeleted, isMediaMessageForgotten, isMediaSeen, mediaJobId } from "../../lib/media/queue.js";
 import { normalizeMemorySessionKey } from "../../lib/query-echo.js";
-import { chatContextFromSessionKey } from "../../lib/recall-context.js";
+import { sessionChatRoute } from "../../lib/chat-route.js";
 import { safeDebug, safeWarn } from "../../lib/safe-logging.js";
 import { sourceMessageIdForCapture } from "../../lib/source-message-id.js";
+import { sliceUtf16Safe } from "../../lib/text-utils.js";
 
 /** Kinds the hook takes as a pre-filter. Video, document, sticker and unknown kinds are dropped. */
 export const INTAKE_KINDS = Object.freeze(["image", "audio"]);
@@ -88,7 +89,7 @@ export function extractHostTranscripts(text) {
   for (const match of text.matchAll(TRANSCRIPT_ENVELOPE)) {
     try {
       const value = JSON.parse(match[1]);
-      if (typeof value === "string" && value.trim()) found.push(value.trim().slice(0, MAX_TRANSCRIPT_CHARS));
+      if (typeof value === "string" && value.trim()) found.push(sliceUtf16Safe(value.trim(), 0, MAX_TRANSCRIPT_CHARS));
     } catch (error) {
       safeDebug(null, "media-intake.transcript", error);
     }
@@ -168,11 +169,14 @@ export function allowedInboundRoots({ workspaceDirs, stateDir = "", accountDir =
   return [...new Set(roots)];
 }
 
+/** Whether the error of a path lookup says something about the path itself. */
+const isPathVerdict = (error) => ["ENOENT", "ENOTDIR", "ELOOP", "ENAMETOOLONG", "EACCES", "EPERM"].includes(error?.code);
+
 /**
  * Check a path against the roots: a direct child of a root, no symlink, a regular file. Returns the stat on success.
  * @param {string} path Absolute path from the host.
  * @param {string[]} roots Result of `allowedInboundRoots`.
- * @returns {Promise<{ok: true, path: string, size: number, mtimeMs: number}|{ok: false, reason: "outside"|"symlink"|"missing"|"not_file"}>}
+ * @returns {Promise<{ok: true, path: string, size: number, mtimeMs: number}|{ok: false, reason: "outside"|"symlink"|"missing"|"not_file"|"unreadable"}>} `unreadable`: the file system failed, another try may succeed.
  */
 export async function checkInboundPath(path, roots) {
   if (typeof path !== "string" || !path || !isAbsolute(path) || path.includes("\0") || path.split(/[\\/]/).includes("..")) return { ok: false, reason: "outside" };
@@ -180,7 +184,8 @@ export async function checkInboundPath(path, roots) {
   let parent;
   try {
     parent = realpathSync(dirname(target));
-  } catch {
+  } catch (error) {
+    if (!isPathVerdict(error)) return { ok: false, reason: "unreadable" };
     return { ok: false, reason: roots.length ? "outside" : "missing" };
   }
   if (!roots.includes(parent)) return { ok: false, reason: "outside" };
@@ -188,7 +193,7 @@ export async function checkInboundPath(path, roots) {
   try {
     st = await lstat(join(parent, basename(target)));
   } catch (error) {
-    return { ok: false, reason: error?.code === "ENOENT" ? "missing" : "outside" };
+    return { ok: false, reason: error?.code === "ENOENT" ? "missing" : isPathVerdict(error) ? "outside" : "unreadable" };
   }
   if (st.isSymbolicLink()) return { ok: false, reason: "symlink" };
   if (!st.isFile()) return { ok: false, reason: "not_file" };
@@ -215,11 +220,12 @@ function fallbackMessageKey(agentId, sessionKey, message, timestamp) {
  * @param {number} [input.turnStartedAt]
  * @param {object|null} [input.logger]
  * @param {string} [input.turnId]
+ * @param {boolean} [input.countRepeats] Result counters also hold media whose outcome this process counted before.
  * @returns {Promise<{mode: string, status: string, chatKind: string, counters: Record<string, number>}>} `status` is `off`, `refused`, `shadow`, `done` or `invalid-config`.
  */
 export async function runMediaIntake({
   config, agentId, baseDbPath, messages, sessionKey, workspaceDir = "", extraWorkspaceDirs = [], stateDir = "",
-  provedUserPrincipal = "", logger = null, turnId = "",
+  provedUserPrincipal = "", logger = null, turnId = "", countRepeats = false,
 }) {
   let media;
   try {
@@ -230,18 +236,18 @@ export async function runMediaIntake({
   }
   const mode = media.effective.captureMode;
   const key = normalizeMemorySessionKey(sessionKey);
-  const chat = chatContextFromSessionKey(key);
+  const chat = sessionChatRoute(key);
   const counters = {};
   const result = (status) => ({ mode, status, chatKind: chat.kind, counters });
   if (mode === "off") return result("off");
   if (!Array.isArray(messages) || !messages.length) return result(mode === "shadow" ? "shadow" : "done");
 
-  const sessionAgent = /^agent:([^:]+):/.exec(key.toLowerCase())?.[1];
+  const sessionAgent = chat.agentId;
   const wrongAgent = Boolean(sessionAgent) && sessionAgent !== String(agentId).toLowerCase();
   const kindAllowed = !wrongAgent && ((chat.kind === "direct" && media.effective.chatKinds.direct) || (chat.kind === "group" && media.effective.chatKinds.group));
   const shadow = mode === "shadow";
-  const provider = chat.chatKey.split(":")[0];
-  const account = chat.kind === "direct" ? chat.chatKey.split(":")[1] : "";
+  const { provider } = chat;
+  const account = chat.kind === "direct" ? chat.accountId : "";
   const accountDir = provider === "telegram" && account ? `tg-${account}` : "";
   const roots = allowedInboundRoots({ workspaceDirs: [workspaceDir, ...extraWorkspaceDirs], stateDir, accountDir });
   const counted = countedByAgent.get(agentId) ?? new Set();
@@ -253,7 +259,14 @@ export async function runMediaIntake({
     counted.add(token);
     return true;
   };
-  const count = (id, name) => { if (seenOnce(id, name)) bump(counters, name); };
+  const total = countersByAgent.get(agentId) ?? {};
+  countersByAgent.set(agentId, total);
+  const count = (id, name) => {
+    const first = seenOnce(id, name);
+    if (first) bump(total, name);
+    if (first || countRepeats) bump(counters, name);
+  };
+  const countEach = (name) => { bump(total, name); bump(counters, name); };
 
   for (const message of messages) {
     if (!message || message.role !== "user") continue;
@@ -270,6 +283,7 @@ export async function runMediaIntake({
     const messageKey = sourceMessageId || fallbackMessageKey(agentId, key, message, timestamp);
     const transcripts = extractHostTranscripts(messageText(message));
     const audioCount = items.filter((item) => !item.invalid && item.kind === "audio").length;
+    const forgotten = isMediaMessageForgotten(baseDbPath, agentId, sourceMessageId);
     let audioSeen = 0;
 
     for (const item of items) {
@@ -289,9 +303,9 @@ export async function runMediaIntake({
       if (media.capture.sinceMs !== null && timestamp < media.capture.sinceMs) { count(id, "skippedBeforeSince"); continue; }
       if (chat.kind === "direct" && !provedUserPrincipal) { count(id, "skippedNoProvedUser"); continue; }
 
-      // A medium that was deleted for good is never offered to the queue again, also not after its seen marker was pruned.
-      if (isMediaJobDeleted(baseDbPath, agentId, id)) { count(id, "skippedDeleted"); continue; }
-      if (!shadow && isMediaSeen(baseDbPath, agentId, id)) { bump(counters, "duplicate"); continue; }
+      // A medium that was deleted for good, or whose message was forgotten, is never offered to the queue again, also not after its seen marker was pruned.
+      if (forgotten || isMediaJobDeleted(baseDbPath, agentId, id)) { count(id, "skippedDeleted"); continue; }
+      if (!shadow && isMediaSeen(baseDbPath, agentId, id)) { countEach("duplicate"); continue; }
       let ref = null;
       let size = item.sizeBytes;
       let mtimeMs = null;
@@ -325,17 +339,14 @@ export async function runMediaIntake({
       };
       try {
         const queued = enqueueMediaJob(baseDbPath, agentId, job, { cap: media.capture.queueCap, logger });
-        bump(counters, queued.status === "queued" ? "queued" : queued.status === "full" ? "skippedQueueFull" : "duplicate");
+        countEach(queued.status === "queued" ? "queued" : queued.status === "full" ? "skippedQueueFull" : "duplicate");
       } catch (error) {
         safeWarn(logger, "media-intake.enqueue", error, { agentId });
-        bump(counters, "enqueueFailed");
+        countEach("enqueueFailed");
       }
     }
   }
 
-  const total = countersByAgent.get(agentId) ?? {};
-  countersByAgent.set(agentId, total);
-  for (const [name, value] of Object.entries(counters)) bump(total, name, value);
   if (shadow && Object.keys(counters).length) logger?.info?.(`memory-lancedb-namespaced: media intake shadow agent=${agentId} chat=${chat.kind} ${JSON.stringify(counters)}`);
   return result(shadow ? "shadow" : "done");
 }

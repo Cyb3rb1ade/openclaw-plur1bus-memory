@@ -88,6 +88,23 @@ test("the lease is released after success, after an error status and after an ab
   assert.equal(runtime.snapshot().endpoints[0].failures, 1, "only the error status counted toward the breaker");
 });
 
+test("N59-C-7: a recall that is given up books no failure against the endpoint", async (t) => {
+  let slow = false;
+  const [fake] = await servers(t, 1, [{ "POST /v1/systemone": () => ({ ...ANSWER, ...(slow ? { delayMs: 300 } : {}) }) }]);
+  const runtime = build({ config: { uses: { decision: "gpu" }, endpoints: [endpointFor(fake)] } });
+  await runtime.probe();
+  slow = true;
+  for (let i = 0; i < 3; i += 1) {
+    const controller = new AbortController();
+    const pending = clientFor(runtime).ask({ use: "recallFilter", questions: QUESTIONS, state: "x", budgetMs: 5_000, signal: controller.signal });
+    controller.abort();
+    assert.equal((await pending).fallback, "aborted");
+  }
+  const [endpoint] = runtime.snapshot().endpoints;
+  assert.deepEqual([endpoint.lastCode, endpoint.failures, endpoint.state], ["aborted", 0, "healthy"]);
+  assert.equal(inflight(runtime), 0);
+});
+
 test("a request that runs into the time limit is booked as a timeout and frees the lease", async (t) => {
   let slow = false;
   const [fake] = await servers(t, 1, [{ "POST /v1/systemone": () => ({ ...ANSWER, ...(slow ? { delayMs: 500 } : {}) }) }]);
@@ -332,7 +349,7 @@ test("the registered instance serves the decision handle by default (no factory 
   const { registerLocalInference } = await import("../adapter/openclaw/register-local-inference.js");
   const { fakeApi, fakeInstallOptions, OWNER } = await import("./helpers/local-inference-registration.js");
   const [fake] = await servers(t);
-  const block = { uses: { decision: "gpu" }, probe: PROBE, endpoints: [endpointFor(fake)] };
+  const block = { uses: { decision: "gpu" }, probe: { ...PROBE, timeoutMs: 30_000 }, endpoints: [endpointFor(fake)] };
   const host = fakeApi({ configBlock: block });
   const instance = registerLocalInference({ api: host.api, cfg: { localInference: block }, stateRoot: makeTempDir("li-state-"), ...fakeInstallOptions({}) });
   t.after(() => { delete globalThis[OWNER]; });

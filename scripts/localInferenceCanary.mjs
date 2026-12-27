@@ -17,23 +17,23 @@
  * Ausgabe (stdout): JSON {profile, text, dimensions, vector}.
  */
 import { readFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
 import { checkCustomEndpoint } from "../lib/decision/endpoint-policy.js";
 import { FORBIDDEN_KEY_ENVS, stripBaseUrl } from "../lib/local-inference/endpoint-policy.js";
 import { embeddingProbeRequest, parseEmbeddingResponse } from "../lib/local-inference/probe-adapters.js";
 import { conformEmbeddingVector, normalizeProfile } from "../lib/local-inference/profiles.js";
+import { isMain } from "./lib/is-main.mjs";
+import { parseScriptArgs, positiveInteger } from "./lib/cli-args.mjs";
 
 const USAGE = "usage: localInferenceCanary.mjs --base-url <url> --profile-file <profile.json> [--model <name>] [--api-key-env <NAME>] [--timeout-ms <ms>]";
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 
 function parseArgs(argv) {
-  const opts = {};
-  const names = { "--base-url": "baseUrl", "--profile-file": "profileFile", "--model": "model", "--api-key-env": "apiKeyEnv", "--timeout-ms": "timeoutMs" };
-  for (let i = 0; i < argv.length; i += 2) {
-    const key = names[argv[i]];
-    if (!key || i + 1 >= argv.length) throw new Error(`unknown or incomplete argument: ${argv[i]}`);
-    opts[key] = argv[i + 1];
-  }
+  const { values } = parseScriptArgs(argv, Object.fromEntries(
+    ["base-url", "profile-file", "model", "api-key-env", "timeout-ms"].map((name) => [name, { type: "string" }])));
+  const opts = {
+    baseUrl: values["base-url"], profileFile: values["profile-file"], model: values.model, apiKeyEnv: values["api-key-env"],
+    timeoutMs: positiveInteger(values["timeout-ms"], "--timeout-ms"),
+  };
   if (!opts.baseUrl || !opts.profileFile) throw new Error("--base-url and --profile-file are required");
   return opts;
 }
@@ -73,11 +73,11 @@ async function main() {
     apiKey = (process.env[opts.apiKeyEnv] ?? "").trim();
     if (!apiKey) throw new Error("the named environment variable is empty");
   }
-  const result = await requestCanary({ baseUrl: opts.baseUrl, profile, model: opts.model, apiKey, timeoutMs: opts.timeoutMs ? Number(opts.timeoutMs) : undefined });
+  const result = await requestCanary({ baseUrl: opts.baseUrl, profile, model: opts.model, apiKey, timeoutMs: opts.timeoutMs });
   process.stdout.write(`${JSON.stringify(result)}\n`);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMain(import.meta.url)) {
   main().catch((error) => {
     process.stderr.write(`${error.message}\n${USAGE}\n`);
     process.exit(1);

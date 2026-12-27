@@ -125,7 +125,7 @@ describe("B14 authorize-before-read command boundary", () => {
       },
     );
 
-    assert.match(result.text, /contradictory/i);
+    assert.match(result.text, /Widersprüchliche Optionen: --dry-run/);
     assert.equal(reads, 0);
     assert.equal(writes, 0);
   });

@@ -82,7 +82,7 @@ export function createStatusReporter({ jobs, models, getIdentity, sharedMemoryPo
     try {
       return jobs.health();
     } catch (error) {
-      host?.logger?.debug?.(`engine.status: jobs.health() failed: ${error?.message ?? error}`);
+      host?.logger?.debug?.(`engine.status: jobs.health() failed: ${describeError(error)}`);
       return { ledger: "unavailable", agents: [] };
     }
   }
@@ -93,7 +93,7 @@ export function createStatusReporter({ jobs, models, getIdentity, sharedMemoryPo
       const identity = getIdentity?.();
       if (identity && typeof identity === "object") return identity;
     } catch (error) {
-      host?.logger?.debug?.(`engine.status: fallback identity getter failed: ${error?.message ?? error}`);
+      host?.logger?.debug?.(`engine.status: fallback identity getter failed: ${describeError(error)}`);
     }
     return { fingerprintId: "unknown", provider: "unknown", model: "unknown", dimensions: 0 };
   }
@@ -102,7 +102,7 @@ export function createStatusReporter({ jobs, models, getIdentity, sharedMemoryPo
     try {
       return models.status();
     } catch (error) {
-      host?.logger?.debug?.(`engine.status: models.status() failed: ${error?.message ?? error}`);
+      host?.logger?.debug?.(`engine.status: models.status() failed: ${describeError(error)}`);
       const readiness = readinessOf(NEVER_PROBED);
       return { embedder: { ...readiness, identity: safeFallbackIdentity() }, reranker: { ...readiness, provider: null } };
     }
@@ -123,7 +123,7 @@ export function createStatusReporter({ jobs, models, getIdentity, sharedMemoryPo
     try {
       raw = await raceAbort(Promise.resolve().then(() => capability()), controller.signal);
     } catch (error) {
-      logJournalUnavailable(isAbortError(error) ? "timed out" : `threw: ${error?.message ?? error}`);
+      logJournalUnavailable(isAbortError(error) ? "timed out" : `threw: ${describeError(error)}`);
       return null;
     } finally {
       clearTimeout(timer);
@@ -144,12 +144,12 @@ export function createStatusReporter({ jobs, models, getIdentity, sharedMemoryPo
     } catch (error) {
       // journalBacklog() itself guards every rejection path above; this is
       // only a last-resort net so a bug in that guard cannot fail status().
-      host?.logger?.debug?.(`engine.status: journal backlog assembly failed: ${error?.message ?? error}`);
+      host?.logger?.debug?.(`engine.status: journal backlog assembly failed: ${describeError(error)}`);
     }
     try {
       sharedMemory = sharedMemoryPool.support();
     } catch (error) {
-      host?.logger?.debug?.(`engine.status: sharedMemoryPool.support() failed: ${error?.message ?? error}`);
+      host?.logger?.debug?.(`engine.status: sharedMemoryPool.support() failed: ${describeError(error)}`);
     }
     return {
       ready: true,

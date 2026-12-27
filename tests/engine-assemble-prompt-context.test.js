@@ -64,6 +64,8 @@ describe("engine/recall/assemble-prompt-context", () => {
       const { timing } = completed[0].payload;
       assert.ok(Array.isArray(timing.phases.completed));
       assert.ok(timing.phases.completed.some((c) => c.phase === "namespace-recall"));
+      assert.deepEqual(["setup", "finish"].filter((phase) => !timing.phases.completed.some((c) => c.phase === phase)), []);
+      assert.equal(timing.phases.activePhase, null);
       assert.ok(timing.totalMs >= 0);
       assert.ok(timing.namespacePhases.some((p) => p.phase === "embedding"), "fine phases are always collected, separately");
     });
@@ -73,7 +75,7 @@ describe("engine/recall/assemble-prompt-context", () => {
       await runScenario(SCENARIOS[0], { infoSink: (line) => lines.push(String(line)) });
       const phaseLines = lines.filter((line) => line.includes("recall phases "));
       assert.equal(phaseLines.length, 1);
-      assert.match(phaseLines[0], /agent=\S+ origin=user queueWaitMs=\d+ embedMs=\d+ annMs=\d+ neoPreludeMs=\d+ rerankMs=\d+ mergeMs=\d+ totalMs=\d+ candidates=\d+ promptEntries=\d+/);
+      assert.match(phaseLines[0], /agent=\S+ origin=user queueWaitMs=\d+ embedMs=\d+ annMs=\d+ neoPreludeMs=\d+ rerankMs=\d+ mergeMs=\d+ totalMs=\d+ candidates=\d+ promptEntries=\d+ setupMs=\d+ .* finishMs=\d+ otherMs=\d+$/);
       for (const memory of SCENARIOS[0].memories) assert.ok(!phaseLines[0].includes(memory.text));
     });
 

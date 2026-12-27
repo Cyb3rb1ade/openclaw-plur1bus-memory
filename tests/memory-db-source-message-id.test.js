@@ -94,3 +94,21 @@ test("exact lookup returns every sibling, excludes competing sources, uses a per
     await db.shutdown();
   }
 });
+
+test("V4-10 replay reads only matching suffixes, retaining late matches and literal punctuation", async () => {
+  const db = new MemoryDB(join(makeTempDir("group-replay-"), agent), 2);
+  const body = "Pat's 50%_plan \\file";
+  try {
+    await db.storeBatch(Array.from({ length: 300 }, (_, i) => row(i + 1, { origin: "group" })));
+    await db.store(row(301, { origin: "group", text: "„Pat“: " + body, speakerName: "Pat" }));
+    await db.store(row(302, { origin: "group", text: "Other body" }));
+    const rows = await db.findCaptureReplayRows(session, "user", [body, "Other body"], true);
+    assert.deepEqual(rows.map(item => item.id).sort(), [row(301).id, row(302).id]);
+    const pages = [];
+    await db.findCaptureReplayRows(session, "user", ["", body], true, page => pages.push(page.map(item => item.id)));
+    assert.deepEqual(pages.map(page => page.length), [256, 46]);
+    assert.equal(new Set(pages.flat()).size, 302);
+  } finally {
+    await db.shutdown();
+  }
+});

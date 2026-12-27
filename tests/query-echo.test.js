@@ -169,6 +169,6 @@ describe("routeNeoRecall excludeQueryEcho", () => {
     // main: the lane options are built in engine/recall/neo-prelude.js.
     const source = readFileSync(join(__dirname, "..", "engine", "recall", "neo-prelude.js"), "utf8");
     assert.match(source, /const routeOptions = \{[^}]*excludeQueryEcho: true/);
-    assert.match(source, /routeNeoRecall\(neoItems, prompt, routeOptions\)/);
+    assert.match(source, /routeNeoLanes\(neoItems, prompt, routeOptions, contextPolicy\)/);
   });
 });

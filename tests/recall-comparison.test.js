@@ -33,14 +33,35 @@ test("all-irrelevant Jev shortlist stays empty instead of silently refilling fro
   assert.equal(results[3].selectedIds.length, 0);
 });
 
-test("outer pipeline timeouts and malformed provider results are reported as benchmark failures", async () => {
-  for (const reranker of [
-    { async rerank() { await new Promise((resolve) => setTimeout(resolve, 40)); return [{ index: 0 }]; } },
-    { async rerank() { return [{ index: 99999 }]; } },
-  ]) {
-    const result = await compareRecallSnapshot({ query: "q", rows, vector: [1, 0], agentId: "a", reranker, rerankerTimeoutMs: 5 });
-    for (const variant of result.slice(0, 3)) assert.ok(variant.providerError, variant.variant);
+test("outer pipeline timeouts and malformed provider results are reported as benchmark failures", async (t) => {
+  const controllers = [];
+  const releases = [];
+  const realTimeout = AbortSignal.timeout;
+  const timeoutMock = t.mock.method(AbortSignal, "timeout", (ms) => {
+    if (ms !== 5) return realTimeout(ms);
+    const controller = new AbortController();
+    controllers.push(controller);
+    return controller.signal;
+  });
+  try {
+    const slowReranker = {
+      async rerank() {
+        const controller = controllers.shift();
+        if (!controller) return [{ index: 0 }];
+        return await new Promise((resolve) => {
+          releases.push(() => resolve([{ index: 0 }]));
+          queueMicrotask(() => controller.abort(new DOMException("timeout", "TimeoutError")));
+        });
+      },
+    };
+    const timedOut = await compareRecallSnapshot({ query: "q", rows, vector: [1, 0], agentId: "a", reranker: slowReranker, rerankerTimeoutMs: 5 });
+    for (const variant of timedOut.slice(0, 3)) assert.equal(variant.providerError, "timeout", variant.variant);
+  } finally {
+    timeoutMock.mock.restore();
+    for (const release of releases) release();
   }
+  const malformed = await compareRecallSnapshot({ query: "q", rows, vector: [1, 0], agentId: "a", reranker: { async rerank() { return [{ index: 99999 }]; } }, rerankerTimeoutMs: 5 });
+  for (const variant of malformed.slice(0, 3)) assert.ok(variant.providerError, variant.variant);
 });
 
 test("an injected decision client adds the decision100 variant and nothing changes without one", async () => {

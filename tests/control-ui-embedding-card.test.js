@@ -133,6 +133,57 @@ describe("7.27.0 dashboard actions (backend)", () => {
     assert.equal(deps.confirmations.take("m2"), "tok-new", "the new token is kept for the later switch");
   });
 
+  it("N58-C-6: a refused token is issued again once, for every action that needs one", async () => {
+    const refused = () => Object.assign(new Error("invalid or expired reembedding confirmation"), { code: "invalid_token" });
+    for (const [action, dep, code] of [
+      ["reembedding.run", "startReembedding", "reembedding_run_started"],
+      ["reembedding.neorun", "startNeoReembedding", "reembedding_neo_started"],
+      ["reembedding.catchup", "catchUpReembedding", "reembedding_catchup_started"],
+      ["reembedding.apply", "applyReembedding", "reembedding_applied"],
+      ["reembedding.resume", "resumeReembedding", "reembedding_resumed"],
+      ["reembedding.resume", "validateReembedding", "reembedding_ready"],
+      ["reembedding.switch", "switchReembedding", "reembedding_switched"],
+    ]) {
+      const seen = [];
+      const step = (valid) => async ({ token }) => {
+        seen.push(token);
+        if (token !== valid) throw refused();
+        return { state: dep === "validateReembedding" ? "ready_to_switch" : "validating" };
+      };
+      const setup = (valid, extra) => makeDeps({ [dep]: step(valid), ...(dep === "validateReembedding" ? { migrationState: () => "validating" } : {}), ...extra });
+      const run = async ({ deps }) => { seen.length = 0; return admin(action, { migration: "m1" }, deps); };
+      const label = `${action} ${dep}`;
+
+      const expired = setup("tok-new");
+      expired.deps.confirmations.remember("m1", "tok-old");
+      assert.deepEqual(await run(expired), { ok: true, code }, label);
+      assert.deepEqual(seen, ["tok-old", "tok-new"], label);
+
+      const kept = setup("tok-old", { reissueReembeddingToken: async () => { throw Object.assign(new Error("a copy job is running"), { code: "reissue_not_allowed" }); } });
+      kept.deps.confirmations.remember("m1", "tok-old");
+      assert.deepEqual(await run(kept), { ok: true, code }, `${label}: a valid token is not replaced`);
+
+      assert.deepEqual(await run(setup("tok-new")), { ok: true, code }, `${label}: nothing kept`);
+
+      const never = setup("other");
+      never.deps.confirmations.remember("m1", "tok-old");
+      assert.equal((await run(never)).ok, false, label);
+      assert.deepEqual(seen, ["tok-old", "tok-new"], `${label}: one retry`);
+
+      const bare = setup("other", { reissueReembeddingToken: undefined });
+      bare.deps.confirmations.remember("m1", "tok-old");
+      assert.deepEqual(await run(bare), { ok: false, code: "denied_token" }, label);
+      assert.deepEqual(await admin(action, {}, setup("tok-new").deps), { ok: false, code: "denied_value" }, `${label}: no migration`);
+    }
+  });
+
+  it("N58-C-6: another failure is not repeated", async () => {
+    const { deps, calls } = makeDeps({ startReembedding: async () => { calls.push(["start"]); throw new Error("disk full"); } });
+    deps.confirmations.remember("m1", "tok-kept");
+    assert.deepEqual(await admin("reembedding.run", { migration: "m1" }, deps), { ok: false, code: "failed" });
+    assert.deepEqual(calls.filter(([name]) => name !== "audit"), [["start"]]);
+  });
+
   it("answers denied_token without a token and without a re-issue capability", async () => {
     const { deps, calls } = makeDeps({ reissueReembeddingToken: undefined });
     assert.deepEqual(await admin("reembedding.run", { migration: "m1" }, deps), { ok: false, code: "denied_token" });
@@ -213,7 +264,7 @@ describe("7.27.0 dashboard read model", () => {
   it("reports capabilities, progress, a trimmed estimate and the migrations without secrets", () => {
     const view = describeReembeddingForDashboard({
       migrationId: "m1",
-      driver: { start() {}, pause() {}, status: () => ({ active: true, progress: { phase: "copy", pass: 0, percent: 40, rowsDone: 4, rowsTotal: 10, rowsPerSec: 2, etaMs: 3000, paused: false, changes: 0, freezeMs: 0, secret: "x" } }) },
+      driver: { start() {}, pause() {}, status: () => ({ active: true, progress: { phase: "copy", pass: 0, percent: 40, rowsDone: 4, rowsTotal: 10, rowsPerSec: 2, etaMs: 3000, paused: false, changes: { copied: 2, replaced: 1, deleted: 4, skipped: 9 }, freezeMs: 0, secret: "x" } }) },
       lifecycle: { cancel() {}, discard() {} },
       estimate: async () => ({}),
       switchRuntime: { rollbackSwitch() {} },
@@ -231,6 +282,7 @@ describe("7.27.0 dashboard read model", () => {
     assert.deepEqual(view.capabilities, { estimate: true, run: true, pause: true, cancel: true, discard: true, switchback: true, neo: false, catchup: false, cleanup: false });
     assert.equal(view.active, true);
     assert.equal(view.progress.percent, 40);
+    assert.equal(view.progress.changes, 7, "N55-B-9: the card shows one number");
     assert.equal("secret" in view.progress, false);
     assert.equal(view.migrations[0].targetActive, true);
     assert.equal(view.migrations[0].error.message.length, 300);
@@ -503,7 +555,7 @@ describe("7.27.0 native Embedding card", () => {
       const back = byText(container, "Switch back");
       assert.ok(back);
       assert.equal(back.disabled, true);
-      container.querySelectorAll("input").find((input) => input.getAttribute("type") === "checkbox" && /switch are lost|written since the switch/.test(input.parentNode?.textContent || "")).click();
+      container.querySelectorAll("input").find((input) => input.getAttribute("type") === "checkbox" && /written or changed since the switch/.test(input.parentNode?.textContent || "")).click();
       await flushMicrotasks();
       byText(container, "Switch back").click();
       container.querySelector('[role="dialog"]').querySelectorAll("button").find((button) => button.textContent === "Confirm").click();

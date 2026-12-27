@@ -856,7 +856,7 @@ describe("scoped embedding IPC on an explicit address (E3)", () => {
   }
 
   it("serves a round trip on an explicit unix socket and removes socket and token on shutdown", async () => {
-    const stateRoot = await makeClaimableStateRoot("e3-ipc-");
+    const stateRoot = await createStateRoot("e3-ipc-");
     const address = explicitUnixAddress();
     const server = createScopedEmbeddingIpcServer({
       stateRoot,
@@ -886,7 +886,7 @@ describe("scoped embedding IPC on an explicit address (E3)", () => {
 
   it("opens no claim listener when claim is false", async () => {
     // The probe binds the claim port itself: a host-reserved port re-rolls.
-    const stateRoot = await makeClaimableStateRoot("e3-ipc-");
+    const stateRoot = await createStateRoot("e3-ipc-");
     const address = explicitUnixAddress();
     const server = createScopedEmbeddingIpcServer({
       stateRoot,
@@ -912,7 +912,7 @@ describe("scoped embedding IPC on an explicit address (E3)", () => {
   it("serves an abstract socket and refuses a second owner on the same address", {
     skip: process.platform !== "linux" && "abstract sockets are Linux-only",
   }, async () => {
-    const stateRoot = await makeClaimableStateRoot("e3-ipc-");
+    const stateRoot = await createStateRoot("e3-ipc-");
     const address = { kind: "abstract-socket", address: "\0plur1bus-e3-test-" + randomUUID() };
     const options = { stateRoot, embeddings: e3Embeddings(), fingerprintId: ACTIVE_FINGERPRINT_ID, address, claim: false };
     const first = createScopedEmbeddingIpcServer(options);
@@ -936,7 +936,7 @@ describe("scoped embedding IPC on an explicit address (E3)", () => {
   });
 
   it("recovers a stale unix socket left at the explicit address", posixSocketFile, async (t) => {
-    const stateRoot = await makeClaimableStateRoot("e3-ipc-");
+    const stateRoot = await createStateRoot("e3-ipc-");
     const address = explicitUnixAddress();
     await leaveStaleUnixSocket(t, address.address);
     const server = createScopedEmbeddingIpcServer({
@@ -959,7 +959,7 @@ describe("scoped embedding IPC on an explicit address (E3)", () => {
   });
 
   it("rejects a client with a different fingerprint on the explicit address", async () => {
-    const stateRoot = await makeClaimableStateRoot("e3-ipc-");
+    const stateRoot = await createStateRoot("e3-ipc-");
     const address = explicitUnixAddress();
     const server = createScopedEmbeddingIpcServer({
       stateRoot,
@@ -981,7 +981,7 @@ describe("scoped embedding IPC on an explicit address (E3)", () => {
   });
 
   it("refuses a second unclaimed owner on another address of the same stateRoot", async () => {
-    const stateRoot = await makeClaimableStateRoot("e3-ipc-");
+    const stateRoot = await createStateRoot("e3-ipc-");
     const firstAddress = explicitUnixAddress();
     const secondAddress = explicitUnixAddress();
     const base = { stateRoot, embeddings: e3Embeddings(), fingerprintId: ACTIVE_FINGERPRINT_ID, claim: false };
@@ -1015,7 +1015,7 @@ describe("scoped embedding IPC on an explicit address (E3)", () => {
     let foreign = null;
     const listenErrors = [];
     for (let attempt = 0; attempt < 5 && !foreign; attempt += 1) {
-      const candidateRoot = await makeClaimableStateRoot("e3-ipc-");
+      const candidateRoot = await createStateRoot("e3-ipc-");
       const candidatePort = resolveScopedEmbeddingOwnerClaimAddress(resolveScopedEmbeddingIpcPaths(candidateRoot).directory).port;
       const candidate = createServer((socket) => socket.destroy());
       candidate.listen({ host: "0.0.0.0", port: candidatePort });
@@ -1137,7 +1137,7 @@ describe("scoped embedding IPC on an explicit address (E3)", () => {
   });
 
   it("refuses a live foreign listener at the explicit address without touching it or the token directory", async () => {
-    const stateRoot = await makeClaimableStateRoot("e3-ipc-");
+    const stateRoot = await createStateRoot("e3-ipc-");
     const address = explicitUnixAddress();
     const directory = resolveScopedEmbeddingIpcPaths(stateRoot).directory;
     writeFileSync(join(directory, "sentinel"), "keep");
@@ -1167,7 +1167,7 @@ describe("scoped embedding IPC on an explicit address (E3)", () => {
   });
 
   it("refuses a dangling symlink or a regular file at the explicit address and leaves it untouched", async () => {
-    const stateRoot = await makeClaimableStateRoot("e3-ipc-");
+    const stateRoot = await createStateRoot("e3-ipc-");
     const tokenPath = resolveScopedEmbeddingIpcPaths(stateRoot).tokenPath;
     const dangling = realUnixSocketAddress();
     symlinkSync(join(dangling.address, "..", "missing-target"), dangling.address);

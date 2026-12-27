@@ -244,6 +244,15 @@ test('authored history excludes tools/injections, incoming uses prior two and ou
   assert.deepEqual(data.context, [{ role: 'assistant', content: 'Prior authored reply' }, { role: 'user', content: 'Current user request' }]);
 });
 
+test('a run without an answer does not repeat the previous one', async t => {
+  const f = await fixture(t);
+  await f.runtime.beforePrompt(f.event, f.ctx);
+  await f.runtime.endRun({ messages: [{ role: 'user', content: 'Before' }, { role: 'assistant', content: 'Old reply' }, { role: 'user', content: 'Ja!' }] }, f.ctx);
+  const next = { ...f.ctx, runId: 'next' };
+  await f.runtime.beforePrompt({ currentUserMessage: 'Again', currentUserMessageId: 'next' }, next);
+  assert.deepEqual(f.inputs[1].context, [{ role: 'user', content: 'Ja!' }]);
+});
+
 test('custom timed configuration is applied before persisted-state hydration', async t => {
   const { EmotionalState } = await import('../lib/emotional-state.js');
   const { writeFileSync } = await import('node:fs');

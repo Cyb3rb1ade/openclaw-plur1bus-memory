@@ -11,18 +11,21 @@
  *   node scripts/reindex-provider.mjs --agent main --from lancedb-namespaced --to lancedb-local
  */
 
-import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { homedir } from "node:os";
+import { writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { readExistingTableDimension } from "../lib/providers/dimension-guard.js";
 import { assertScriptEmbeddingSupported, normalizeEmbeddingConfig } from "../lib/providers/config-normalize.js";
+import { hostAgentId } from "../lib/featureModels.js";
+import { resolveNamespaceLayout } from "../lib/namespace-config.js";
+import { safeAgentId } from "../lib/sql-safety.js";
+import { configuredStoreRoot, openclawStateDir, readHostConfigFile } from "../lib/store-location.js";
+import { parseScriptArgs } from "./lib/cli-args.mjs";
 
-const args = process.argv.slice(2);
-const getArg = (name) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : null; };
-
-const agentId = getArg("agent") || "main";
-const fromNamespace = getArg("from");
-const toNamespace = getArg("to");
+const { values: args } = parseScriptArgs(process.argv.slice(2), {
+  agent: { type: "string" }, from: { type: "string" }, to: { type: "string" }, apply: { type: "boolean" },
+});
+const agentId = hostAgentId(safeAgentId(args.agent ?? "main"));
+const { from: fromNamespace, to: toNamespace } = args;
 
 if (!fromNamespace || !toNamespace) {
   console.error("Usage: node scripts/reindex-provider.mjs --agent <id> --from <ns> --to <ns>");
@@ -30,16 +33,14 @@ if (!fromNamespace || !toNamespace) {
   process.exit(1);
 }
 
-if (args.includes("--apply")) {
+if (args.apply) {
   console.error("[reindex] --apply ist in dieser Iteration noch nicht implementiert.");
   console.error("[reindex] Schema und Row-Format müssen erst gegen den Live-Code verifiziert werden.");
   console.error("[reindex] Bitte Folgepatch abwarten.");
   process.exit(1);
 }
 
-const OPENCLAW_DIR = join(homedir(), ".openclaw");
-const CONFIG_PATH = join(OPENCLAW_DIR, "openclaw.json");
-const MEMORY_BASE = join(OPENCLAW_DIR, "memory");
+const OPENCLAW_DIR = openclawStateDir();
 
 async function main() {
   console.log(`[reindex] REPORT-ONLY — Agent: ${agentId}, ${fromNamespace} → ${toNamespace}`);
@@ -47,7 +48,8 @@ async function main() {
 
   let config;
   try {
-    config = JSON.parse(readFileSync(CONFIG_PATH, "utf8"));
+    config = readHostConfigFile(OPENCLAW_DIR);
+    if (!config) throw new Error(`keine openclaw.json für ${OPENCLAW_DIR}`);
   } catch (e) {
     console.error(`[reindex] Kann openclaw.json nicht lesen: ${e.message}`);
     process.exit(1);
@@ -59,6 +61,8 @@ async function main() {
   });
   console.log(`[reindex] Ziel-Provider: ${embCfg.provider}, ${embCfg.dimensions ?? "?"} dims`);
 
+  const layout = resolveNamespaceLayout(configuredStoreRoot(pluginCfg, OPENCLAW_DIR), pluginCfg.namespaces, { explicit: pluginCfg.namespaces != null });
+  const MEMORY_BASE = layout.mode === "named" ? layout.baseDir : dirname(layout.baseDbPath);
   const FROM_PATH = join(MEMORY_BASE, fromNamespace, agentId);
   const srcGuard = await readExistingTableDimension(FROM_PATH);
   console.log(`[reindex] Quelle (${FROM_PATH}):`);

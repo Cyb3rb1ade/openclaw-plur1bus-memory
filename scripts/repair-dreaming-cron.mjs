@@ -17,15 +17,12 @@
  *   2  openclaw CLI not available
  */
 
+import { parseScriptArgs } from "./lib/cli-args.mjs";
 import { openclaw } from "./lib/openclaw-cli.mjs";
 
 function parseArgs(argv) {
-  const opts = { run: false, show: false };
-  for (const a of argv) {
-    if (a === "--run")  opts.run = true;
-    if (a === "--show") opts.show = true;
-  }
-  return opts;
+  const { values } = parseScriptArgs(argv, { run: { type: "boolean" }, show: { type: "boolean" } });
+  return { run: values.run === true, show: values.show === true };
 }
 
 async function main() {

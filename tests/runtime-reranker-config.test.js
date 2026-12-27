@@ -27,3 +27,18 @@ describe("runtime reranker config", () => {
     assert.equal(reranker.fallback.credentialResolver, undefined);
   });
 });
+
+import { createRerankerProvider } from "../lib/providers/factory.js";
+import { CohereRerankerProvider } from "../lib/providers/reranker-cohere.js";
+
+it("propagates remote failures in strict mode with and without a configured local backup", async () => {
+  for (const fallbackProvider of ["disabled", "local-transformers"]) {
+    const { reranker, rerankerCfg } = createRuntimeRerankerProvider({
+      provider: "cohere", apiKeyEnv: "_PLUR1BUS_TEST_MISSING_KEY", fallbackOnError: false, fallbackProvider,
+    });
+    for (const provider of [reranker, createRerankerProvider(rerankerCfg)]) {
+      assert.ok(provider instanceof CohereRerankerProvider);
+      await assert.rejects(provider.rerank("query", ["doc"], 1));
+    }
+  }
+});

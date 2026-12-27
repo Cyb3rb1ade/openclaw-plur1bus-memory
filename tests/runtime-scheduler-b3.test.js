@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
-import { createBackgroundMemoryScheduler } from "../lib/runtime-scheduler.js";
+import { normalizeRuntimeConfig, createBackgroundMemoryScheduler } from "../lib/runtime-scheduler.js";
 
 function deferred() {
   let resolve;
@@ -173,4 +173,11 @@ describe("runtime scheduler B3 timeout admission and recall cache", () => {
     assert.equal(expired.ok, false, "cache access must not extend the original absolute expiry");
     assert.equal(expired.timedOut, true);
   });
+});
+
+it("N53-8-21 positive fractional scheduler settings cannot disable all slots", () => {
+  const limits = normalizeRuntimeConfig({ maxConcurrentCapturePerAgent: 0.5, maxConcurrentRecall: 0.1, maxQueueDepthRecall: 0.7 });
+  assert.ok(limits.maxConcurrentCapturePerAgent >= 1);
+  assert.ok(limits.maxConcurrentRecall >= 1);
+  assert.ok(limits.maxQueueDepthRecall >= 1);
 });

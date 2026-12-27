@@ -16,16 +16,22 @@ import { embeddingIdentity, identityId } from "../lib/providers/embedding-identi
  * default, so a stub host constructs an engine too.
  */
 
+import { withMemoryWriteLock, storeRequestKey, withStorePreparation, insertMemoryOnce, pendingInsert } from "../lib/memory-write-lock.js";
+import { acquireJobLock, releaseJobLock } from "../lib/job-lock.js";
+import { writeFileAtomicSync } from "../lib/atomic-file.js";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statfsSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statfsSync } from "node:fs";
+import { publishReport } from "../lib/vault-output.js";
+import { basename, dirname, join, resolve } from "node:path";
 import { MEMORY_ORIGINS, MEMORY_SCOPES, categorizeMemoryWithReason } from "../lib/categorize.js";
 import { computeMemoryImportance, shouldPromoteMemory } from "../lib/memory-fact-quality.js";
 import { isUserBoundKnowledgeSource } from "../lib/knowledge-pending-prune.js";
-import { hasMeaningfulDifference, isSafeDuplicate, validateMergedTextPreservesFacts } from "../lib/memory-merge-safety.js";
+import { receiptDigest, recordedRow, rowDigest } from "../lib/store-receipt.js";
+import { protectedFromMerge, sameRetention, synthesisSensitivity, hasMeaningfulDifference, isAutomaticDuplicate, sameEvidence, sameStoreBinding, resolveMergePolicy, validateMergedTextPreservesFacts } from "../lib/memory-merge-safety.js";
 import { hasMessageProvenance } from "../lib/source-message-id.js";
 import { groupSpeakerKey } from "../lib/group-speaker-context.js";
-import { featureModelOverrides } from "../lib/featureModels.js";
+import { configuredTemperament } from "../lib/emotional-state.js";
+import { configAgentId, configuredAgentIds, featureModelOverrides, findHostAgent, isHostAgent } from "../lib/featureModels.js";
 import { createWorkspacePolicyStore } from "../lib/workspace-policy.js";
 import { createMemoryMaintenanceGate } from "../lib/memory-maintenance-gate.js";
 import { resolveEmbeddingGenerationLayout } from "../lib/reembedding/generation-layout.js";
@@ -43,14 +49,15 @@ import { embeddingFingerprintId } from "../lib/reembedding/fingerprint.js";
 import { embeddingFingerprintFromNormalizedConfig, localEmbeddingOptionsFromFingerprint, redactedEmbeddingSecretRef } from "../lib/reembedding/runtime-config.js";
 import { FORBIDDEN_KEY_ENVS } from "../lib/local-inference/endpoint-policy.js";
 import { createControlPlaneHealthInspector, createControlPlaneHealthScan } from "../lib/control-plane-health.js";
-import { createWorkspacePolicyGuard } from "../lib/workspace-policy-guard.js";
+import { createWorkspacePolicyGuard, isSwitchedOff } from "../lib/workspace-policy-guard.js";
 import { createObsidianBridgeService, discoverObsidianWorkspaces } from "../lib/obsidian-bridge.js";
-import { archiveMemoryNotes } from "../lib/obsidian/memory-note-writer.js";
+import { canonicalPath, workspaceEntryAgent } from "../lib/obsidian/safe-paths.js";
+import { archiveMemoryNotes, MIRROR_SOURCE_FIELDS, mirrorFilter } from "../lib/obsidian/memory-note-writer.js";
 import { handleObsidianBridgeCommand } from "../lib/obsidian-control-room.js";
-import { parseObsidianCommandPlan } from "../lib/obsidian-mutation-policy.js";
-import { isOwnedVaultConfirmed } from "../lib/obsidian-vault-authority.js";
+import { mutationAllowed } from "../lib/obsidian-mutation-policy.js";
+import { isServiceVaultConfirmed, serviceVaultPolicy } from "../lib/obsidian-vault-authority.js";
 import { getSharedDeferredDynamicsQueue } from "../lib/deferred-dynamics-queue.js";
-import { archiveCard } from "../lib/telegram-commands/memory-edit.js";
+import { archiveCard, resolveDefaultArchiveDir } from "../lib/telegram-commands/memory-edit.js";
 import { validateMemoryText } from "../lib/input-limits.js";
 import { createDbAdapter } from "../lib/db-adapter.js";
 import { combineEpistemicStatusForMerge, normalizeEpistemicStatus } from "../lib/epistemic-status.js";
@@ -60,8 +67,8 @@ import { bindHostPaths } from "../lib/host-paths.js";
 import { bindHostNetwork } from "../lib/host-network.js";
 import { PLUGIN_ROOT } from "../lib/plugin-meta.js";
 import { getFeatureCronsSetupHint } from "../lib/feature-crons-hint.js";
-import { findProposalWorkspace } from "../lib/telegram-commands/skill-commands.js";
-import { readProposals as readSkillProposals } from "../lib/jobs/skill-miner/proposal-writer.js";
+import { listAgentIds } from "../lib/jobs/gc-job.js";
+import { readProposalLedgers } from "../lib/jobs/skill-miner/proposal-writer.js";
 import { isDestructiveAction } from "../lib/command-origin.js";
 import { collectSkillWorkshopProposals } from "../lib/setup/skill-workshop-dashboard.js";
 import {
@@ -71,29 +78,31 @@ import {
   skillCuratorNotice,
   workshopPluginBlocked,
 } from "../lib/setup/skill-default.js";
-import { pickTone, readSoulToneCached, resolveLocale, t } from "../lib/i18n.js";
+import { pickTone, readSoulToneCached, resolveReplyLanguage, t } from "../lib/i18n.js";
 import { livePluginConfig, readLiveConfigValue } from "./config/live-config.js";
 import { createExperienceGate } from "../lib/setup/experience-levels.js";
 import { createDecisionRecallFilter } from "../lib/decision-recall-filter.js";
 import { logUnchosenOnce } from "../lib/setup/experience-onboarding.js";
 import { detectPendingFeatures, isApplyBlocked, reportDormantFeature } from "../lib/setup/feature-profiles.js";
 import { PLUGIN_CONFIG_PATH, resolveEffectiveConfig } from "../lib/setup/config-contract.js";
-import { checkAccess } from "../lib/acl-middleware.js";
-import { canUseForAutomation } from "../lib/critical-review.js";
-import { buildMemoryAccountTopology, buildMemoryWorkspaceAliases, createHostIncognitoSessionClassifier, createHostRoutingLoader, describePrimaryAgentIds, describeUserPoolLabels, describeWorkspacePoolLabels, getSharedMemoryTurnRouteRegistry, normalizeWorkspaceTarget, resolveMemoryRequestContext, resolveToolMemoryRequestContext, workspacePoolKey } from "../lib/memory-request-context.js";
-import { appendDestructiveOpLog, resolveInside, safeAgentId, safeUuid } from "../lib/sql-safety.js";
+import { CRITICAL_TYPES, checkAccess, resolveOwnershipBindings } from "../lib/acl-middleware.js";
+import { isCurrentMemoryRow } from "../lib/recall-pipeline.js";
+import { canUseForAutomation, isConfirmedValue, isReviewMemory, isSuppressedType } from "../lib/critical-review.js";
+import { buildMemoryAccountTopology, buildMemoryWorkspaceAliases, createHostIncognitoSessionClassifier, createHostRoutingLoader, describePrimaryAgentIds, describeUserPoolLabels, describeWorkspacePoolLabels, getSharedMemoryTurnRouteRegistry, normalizeWorkspaceTarget, resolveMemoryRequestContext, resolveToolMemoryRequestContext, sharedVaults, workspacePoolKey } from "../lib/memory-request-context.js";
+import { appendDestructiveOpLog, readLoggedEvents, resolveInside, safeAgentId, safeUuid } from "../lib/sql-safety.js";
 import { measureControlHealthStorage } from "../lib/control-plane-storage.js";
-import { appendTombstoneToRegistry, backfillCommittedTombstone, buildTombstone, findBlockingTombstoneForCapture } from "../lib/tombstone.js";
+import { repeatDeletions } from "../lib/snapshot/repeat-deletions.js";
+import { recoverForgetIntents, appendTombstoneToRegistry, backfillCommittedTombstone, buildTombstone, findBlockingTombstoneForCapture, listPreviousVersions, recordRemoval } from "../lib/tombstone.js";
 import { decideEpistemicStatusForCapture } from "../lib/epistemic-capture.js";
 import { ensureEpistemicCutoff } from "../lib/epistemic-cutoff.js";
 import { addTraceStoreDecision, createRecallDecisionTrace, textPreview } from "../lib/recall-decision-trace.js";
-import { NEO_DEFAULT_MAX_REFLECTIONS, buildNeoWorkspaceAliases, createNeoStore, neoSessionKeysFromContext, resolveNeoLaneMinRelevance, searchNeoCandidatesGlobal, workspaceKeyFromContext, workspaceKeyFromDirStrict } from "../lib/neo-arch.js";
+import { NEO_DEFAULT_MAX_REFLECTIONS, buildNeoWorkspaceAliases, createNeoStore, neoSessionKeysFromContext, resolveNeoLaneMinRelevance, searchNeoCandidatesGlobal, workspaceKeyFromContext, workspaceKeyFromDirStrict, writeNeoPatiently } from "../lib/neo-arch.js";
 import { resolveQualityWeightingConfig } from "../lib/recall-quality.js";
 import { contextualEmbeddingStartupNotice, prepareEmbeddingText, resolveEmbeddingCleanTextConfig } from "../lib/embedding-text.js";
 import { resolveVolatileStateAnnotationConfig } from "../lib/temporal-provenance.js";
 import { acquireSharedNeoWorkerRuntime } from "../lib/neo-worker-runtime.js";
 import { normalizeEmbeddingConfig, resolveLocalModelCacheDir } from "../lib/providers/config-normalize.js";
-import { applyLegacyProviderDefaults } from "../lib/providers/legacy-provider-migration.js";
+import { applyLegacyProviderDefaults, rememberLocalDefaults } from "../lib/providers/legacy-provider-migration.js";
 import { EMBEDDING_DIMENSIONS } from "../lib/providers/dimensions.js";
 import { OpenAIEmbeddingProvider } from "../lib/providers/embedding-openai.js";
 import { LocalInferenceEmbeddingProvider } from "../lib/providers/embedding-local-inference.js";
@@ -107,7 +116,7 @@ import { createConfiguredSecretInputResolver } from "../lib/providers/secret-inp
 import { createBackgroundMemoryScheduler } from "../lib/runtime-scheduler.js";
 import { TimeoutError } from "../lib/with-timeout.js";
 import { safeDebug, safeWarn } from "../lib/safe-logging.js";
-import { describeError, describeText, redactUrl } from "../lib/log-redact.js";
+import { describeError, describeText, redactUrl, shortHash } from "../lib/log-redact.js";
 import { isUniqueTmpName } from "../lib/atomic-file.js";
 import { LLM_ROUTE_KINDS, isLlmRouteAvailable, resolveFeatureLlmRoute } from "../lib/llm-router.js";
 import { LLM_RESULT_CACHE_PURPOSES, createLlmResultCache, withLlmCallContext, withLlmResultCacheContext } from "../lib/llm-result-cache.js";
@@ -120,6 +129,7 @@ import { applyRetroactiveInterference } from "../lib/retroactive-interference.js
 import { buildRemPartitions } from "../lib/dreaming/rem-dream.js";
 import { MultiNamespacePool } from "../lib/multi-namespace-pool.js";
 import { SharedMemoryPool } from "../lib/shared-memory-pool.js";
+import { comparableDirectoryPath } from "../lib/verified-path-directory.js";
 import { resolveNamespaceLayout } from "../lib/namespace-config.js";
 import { createPlur1busCommandRunner } from "./commands/plur1bus-command.js";
 import { createTurnCapture } from "./capture/capture-turn.js";
@@ -128,7 +138,7 @@ import { createPromptContextAssembler } from "./recall/assemble-prompt-context.j
 import { createWarmRecallPath } from "./recall/warm-recall-path.js";
 import { recallResult } from "./recall/recall-result.js";
 import { buildSystemSupplement } from "./recall/system-supplement.js";
-import { createMemoryTools, reviewModelOperation } from "./tools/memory-tools.js";
+import { createMemoryTools, reviewModelOperation, selectStoreMergeCandidate } from "./tools/memory-tools.js";
 import { createReviewButtons } from "./commands/review-buttons.js";
 import { createModelReview } from "./tools/model-review.js";
 import { createChannelRegistry, memoryContextFromPrincipal } from "./identity/principal.js";
@@ -142,26 +152,27 @@ import { setNeoVectorSpace } from "../lib/neo-vector-space.js";
 import { createNeoSidecar } from "../lib/reembedding/neo-sidecar.js";
 import { runSemanticDiscoveryBatches, selectSemanticDiscoveryWorkspaces } from "./runtime/semantic-discovery.js";
 import { callLlm, callMergeCheck } from "./runtime/llm-calls.js";
-import { chatContextFromSessionKey, resolveContextWeightingConfig } from "../lib/recall-context.js";
+import { sessionChatRoute } from "../lib/chat-route.js";
+import { neoContextWeight, resolveContextWeightingConfig } from "../lib/recall-context.js";
 import { normalizeAdaptiveWidthConfig } from "../lib/recall-adaptive-width.js";
 import { createSensitivityStore } from "../lib/sensitivity-queue.js";
 import { classifySensitivityByRules } from "../lib/sensitivity.js";
-import { commandOption, generateSummary, makeQuerySummarizer, normalizedLlmErrorClass, resolveConfiguredApiKey, resolveEnvVars, resolveOptionalEnvVars, summarizeForCapture } from "./runtime/env-config.js";
-import { normalizeBoundedRecallInteger, resolveRuntimeRecallBudget, runMergedNamespaceRecall } from "./recall/namespace-recall.js";
-import { applyEpistemicStatusToLanceDb, waitForTimeoutSettlement } from "./store/memory-db.js";
+import { generateSummary, makeQuerySummarizer, normalizedLlmErrorClass, resolveConfiguredApiKey, resolveEnvVars, summarizeForCapture } from "./runtime/env-config.js";
+import { createUserLedgerMaintenance, localFeedbackKey, normalizeBoundedRecallInteger, resolveRuntimeRecallBudget, runMergedNamespaceRecall } from "./recall/namespace-recall.js";
+import { waitForTimeoutSettlement } from "./store/memory-db.js";
 import { AgentDbPool } from "./store/agent-db-pool.js";
 import { createFragmentCompactor } from "./store/fragment-compactor.js";
 import { resolveLancedbOptimizePlan } from "../lib/lancedb-optimize.js";
 import { STORE_SCHEMA_VERSION, createStoreMigrator, writeStoreSchemaMarker } from "./store/schema-version.js";
 import { CONTROL_HEALTH_CACHE_TTL_MS, CONTROL_HEALTH_FAILED_RETRY_MS, CONTROL_HEALTH_MAX_PARTITIONS, CONTROL_HEALTH_REFRESH_INTERVAL_MS, createControlHealthRowInspector, listControlHealthPartitions } from "./store/control-health.js";
 import { KNOWLEDGE_LOCK_FILE, appendCurationLog, readKnowledgePendingSnapshot, removeKnowledgePending, trackKnowledgePending } from "./knowledge/knowledge-pending.js";
-import { aggregateSkillMinerRuns, appendConflictLog, buildMaintenanceNudges, completePendingConfirmation, findNeoRecord, formatJsonCommandResult, formatKnownValidityLabel, rememberPendingConfirmation, resolveConfirmationIdentity, summarizeNeoStore, textSuggestsGroupOrigin } from "./commands/command-helpers.js";
+import { aggregateSkillMinerRuns, appendConflictLog, buildMaintenanceNudges, completePendingConfirmation, createSkillEvidenceAccess, findNeoRecord, formatJsonCommandResult, formatKnownValidityLabel, rememberPendingConfirmation, resolveConfirmationIdentity, summarizeNeoStore, textSuggestsGroupOrigin } from "./commands/command-helpers.js";
 import { createRuntimeRerankerProvider } from "./providers/runtime-reranker.js";
 import { createEmbeddingProbe, createEmbeddingServing } from "./providers/embedding-service.js";
 import { createModelsService, createRerankerProbe } from "./providers/model-readiness.js";
 import { ENGINE_INTERNALS } from "./internals.js";
 import { createResourceCloser } from "./lifecycle/close-resources.js";
-import { flushMetrics } from "../lib/metrics.js";
+import { flushMetrics, setMetricsDebounceMs } from "../lib/metrics.js";
 import { createMemoryOpsContext } from "./memory-ops/context.js";
 import { createMemoryRead } from "./memory-ops/read.js";
 import { createMemoryWrite } from "./memory-ops/write.js";
@@ -178,12 +189,16 @@ import { memoryOpError } from "./memory-ops/errors.js";
 const ENGINE_CAPABILITIES = Object.freeze({ memoryLink: true });
 import { createStoreAdopt } from "./stores/adopt.js";
 import { createObsidianOps } from "./admin/obsidian.js";
+import { sliceUtf16Safe } from "../lib/text-utils.js";
 
 // Nothing in this file otherwise reads the plugin's own package.json version
 // (grepped repo-wide before adding this); the store schema marker records it
 // alongside the schema version for forensic purposes, so it is read once,
 // here, at module load.
 const ENGINE_VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+
+// Routes already reported by this process; a host registers the plugin several times per start.
+const respelledRouteWarnings = new Set();
 
 /**
  * Build the engine: every store, provider, route, scheduler and command body
@@ -275,6 +290,7 @@ export function createEngine(host, config, testOptions = {}) {
   // work enqueued from capture runs in this context when the switch is on
   // (openclaw/openclaw#162941).
   const detachPostTurnWork = createPostTurnDetacher({ enabled: cfg.runtime?.detachPostTurnWork === true });
+  setMetricsDebounceMs(cfg.runtime?.metricsDebounceMs);
   const llmResultCache = createLlmResultCache({
     enabled: cfg.runtime?.llmResultCacheEnabled !== false,
     ttlMs: cfg.runtime?.llmResultCacheTtlMs,
@@ -336,30 +352,66 @@ export function createEngine(host, config, testOptions = {}) {
   };
   if (providerMigration.changed) {
     host.logger.info(
-      `memory-lancedb-namespaced: applied local provider defaults for empty legacy install (${providerMigration.migrations.join(", ")})`
+      `memory-lancedb-namespaced: applied implicit local provider defaults (${providerMigration.migrations.join(", ")})`
     );
   }
 
   const obsidianBridgeCfg = cfg.obsidianBridge || {};
+  const neoWorkspaceAliases = buildNeoWorkspaceAliases({ obsidianBridge: obsidianBridgeCfg, neo: cfg.neo || {} });
+  const memoryWorkspaceAliases = buildMemoryWorkspaceAliases(cfg, neoWorkspaceAliases);
+  // The folder the host gives an agent, for callers that cannot wait. OpenClaw
+  // answers at once. The answer of another host counts from the next call on.
+  const agentFolders = new Map();
+  const agentFolderOf = (agentId, onFolder = () => {}) => {
+    const keep = (folder) => {
+      if (typeof folder !== "string" || !folder) return void agentFolders.delete(agentId);
+      agentFolders.set(agentId, folder);
+      onFolder(folder);
+    };
+    const failed = (error) => {
+      agentFolders.delete(agentId);
+      safeDebug(host.logger, "agent-folder", error);
+    };
+    try {
+      const agents = host.runtime?.agent;
+      const answer = typeof agents?.resolveAgentWorkspaceDir === "function"
+        ? agents.resolveAgentWorkspaceDir(host.config(), agentId) : host.workspaceDir(agentId);
+      if (typeof answer?.then === "function") Promise.resolve(answer).then(keep).catch(failed);
+      else keep(answer);
+    } catch (error) {
+      failed(error);
+    }
+    return agentFolders.get(agentId);
+  };
+  /** The workspace a chat with this agent acts in, "" when the host does not say. */
+  const hostIdentityOf = (agentId) => {
+    const workspaceDir = agentFolderOf(agentId);
+    if (!workspaceDir) return "";
+    try {
+      return resolveMemoryRequestContext({ agentId, workspaceDir }, { workspaceAliases: memoryWorkspaceAliases }).workspaceIdentity;
+    } catch (error) {
+      safeDebug(host.logger, "agent-folder.identity", error);
+      return "";
+    }
+  };
+  // Cards, vault receipts and switches of an agent belong to its workspace id.
+  // A vault that became shared no longer names one, so an agent working in it
+  // would lose them without a word.
+  for (const [folder, workspaceKeys] of sharedVaults(obsidianBridgeCfg.workspaces)) {
+    if (memoryWorkspaceAliases.paths.some(({ path }) => path === folder)) continue;
+    for (const agentId of new Set([...configuredAgentIds(host.config() ?? {}), ...obsidianBridgeCfg.workspaces.flat(Infinity).map(workspaceEntryAgent).filter(Boolean)])) {
+      agentFolderOf(agentId, (agentFolder) => {
+        if (canonicalPath(agentFolder) !== folder) return;
+        host.logger.warn(`memory-lancedb-namespaced: agent '${agentId}' works in the vault that ${workspaceKeys.length} workspaces share (${workspaceKeys.map((key) => key.replace(/^workspace-dir:.*/s, "workspace-dir")).join(", ")}). Its workspace is now the folder itself, so workspace cards, vault confirmations and switches stored under one of these ids do not apply. To keep an id, add an entry with workspaceKey, agentId and this folder as path to neo.workspaces`);
+      });
+    }
+  }
   const configuredObsidianWorkspaces = obsidianBridgeCfg.enabled !== false
     ? discoverObsidianWorkspaces(obsidianBridgeCfg)
     : [];
   const obsidianVaultsConfirmed = configuredObsidianWorkspaces.length > 0
-    && configuredObsidianWorkspaces.every((workspace) => {
-      const workspaceIdentity = normalizeWorkspaceTarget(
-        workspace.workspaceId,
-        "Obsidian setup workspace",
-      );
-      return isOwnedVaultConfirmed({
-        baseDbPath,
-        memoryCtx: {
-          agentId: workspace.agentId,
-          workspaceIdentity,
-          workspaceId: workspaceIdentity,
-        },
-        vaultPath: workspace.path,
-      });
-    });
+    && configuredObsidianWorkspaces.every((workspace) =>
+      isServiceVaultConfirmed(workspace, { baseDbPath, hostIdentity: () => hostIdentityOf(workspace.agentId) }));
 
   // Explicit-profile setup notices: protected receipts are the runtime truth;
   // the safety-gate config bit alone does not mean confirmation is still pending.
@@ -395,6 +447,7 @@ export function createEngine(host, config, testOptions = {}) {
     writeStoreSchemaMarker(baseDbPath, STORE_SCHEMA_VERSION, { engineVersion: ENGINE_VERSION });
   }
   const storeMigrator = createStoreMigrator({ baseDbPath, logger: host.logger, engineVersion: ENGINE_VERSION });
+  rememberLocalDefaults(baseDbPath, providerMigration);
 
   const obsidianBridgeEnabled = obsidianBridgeCfg.enabled !== false;
 
@@ -414,21 +467,19 @@ export function createEngine(host, config, testOptions = {}) {
   const baseUrl = normalizedEmbeddingCfg.baseUrl;
   const dimensions = normalizedEmbeddingCfg.dimensions;
   const embeddingGenerationLayout = resolveEmbeddingGenerationLayout({
-    stateRoot: configuredNamespaceLayout.baseDir,
+    stateRoot: baseDbPath,
     namespaceLayout: configuredNamespaceLayout,
     selection: cfg.reembedding || {},
   });
   const namespaceLayout = embeddingGenerationLayout.dataLayout;
   const fallbackEmbeddingCfg = normalizedEmbeddingCfg.fallback
     ? {
-        apiKey: normalizedEmbeddingCfg.fallback.apiKey
-          ? resolveEnvVars(normalizedEmbeddingCfg.fallback.apiKey)
-          : resolveOptionalEnvVars("${OPENAI_API_KEY_FALLBACK}"),
         model: normalizedEmbeddingCfg.fallback.model || model,
         baseUrl: normalizedEmbeddingCfg.fallback.baseUrl,
       }
     : null;
-  if (fallbackEmbeddingCfg) host.logger.info(`memory-lancedb-namespaced: embedding fallback configured (${fallbackEmbeddingCfg.model} @ ${fallbackEmbeddingCfg.baseUrl ? redactUrl(fallbackEmbeddingCfg.baseUrl) : "openai"})`);
+  // The provider refuses a backup with another model (different vectors).
+  if (fallbackEmbeddingCfg?.model === model) host.logger.info(`memory-lancedb-namespaced: embedding fallback configured (${fallbackEmbeddingCfg.model} @ ${fallbackEmbeddingCfg.baseUrl ? redactUrl(fallbackEmbeddingCfg.baseUrl) : "openai"})`);
   const autoCapture = cfg.autoCapture !== false;
   const autoRecall = cfg.autoRecall !== false;
 
@@ -507,13 +558,15 @@ export function createEngine(host, config, testOptions = {}) {
   // Merging config
   const mergingCfg = cfg.merging || {};
   const mergingEnabled = mergingCfg.enabled !== false;
-  const mergingAutoApply = mergingCfg.autoApply === true;
+  const mergePolicy = resolveMergePolicy(mergingCfg);
+  // Only the former policy lets a model replace originals while storing.
+  const mergingAutoApply = mergePolicy === "semantic" && mergingCfg.autoApply === true;
   const mergingThreshold = mergingCfg.threshold ?? 0.70;
   const mergingLlmCfg = mergingEnabled
     ? createFeatureRoute("merging", mergingCfg)
     : null;
   if (mergingEnabled && mergingLlmCfg) {
-    host.logger.info(`memory-lancedb-namespaced: merging enabled (threshold: ${mergingThreshold}, route: ${mergingLlmCfg.kind})`);
+    host.logger.info(`memory-lancedb-namespaced: merging enabled (threshold: ${mergingThreshold}, route: ${mergingLlmCfg.kind}, policy: ${mergePolicy})`);
   }
 
   // Dreaming-Narrative config: menschenähnliche, stimmungsgefärbte Träume
@@ -536,7 +589,7 @@ export function createEngine(host, config, testOptions = {}) {
     timezone: typeof cfg.timezone === "string" && cfg.timezone.trim() ? cfg.timezone.trim() : null,
   };
   const resolveTemperamentName = (forAgentId) =>
-    cfg.emotion?.temperaments?.[forAgentId]?.preset || null;
+    configuredTemperament(cfg.emotion?.temperaments, forAgentId)?.preset || null;
 
   // Schicht 1.5 config
   const schicht15Cfg = cfg.schicht15 || {};
@@ -578,7 +631,7 @@ export function createEngine(host, config, testOptions = {}) {
     try {
       return host.runtime?.config?.current?.() || host.config() || null;
     } catch (error) {
-      host.logger.debug?.(`memory-lancedb-namespaced: host config unreadable for the Skill Workshop mode: ${String(error?.message || error)}`);
+      host.logger.debug?.(`memory-lancedb-namespaced: host config unreadable for the Skill Workshop mode: ${describeError(error)}`);
       return null;
     }
   };
@@ -939,6 +992,7 @@ export function createEngine(host, config, testOptions = {}) {
     stateRoot: baseDbPath,
     activeRoot: embeddingGenerationLayout.activeRoot,
     activeSharedBaseDir: embeddingGenerationLayout.sharedBaseDir,
+    recallReadNamespaces: configuredNamespaceLayout.recallReadNamespaces,
     activeNamespace: configuredNamespaceLayout.mode === "named"
       ? configuredNamespaceLayout.activeWriteNamespace
       : null,
@@ -1054,10 +1108,16 @@ export function createEngine(host, config, testOptions = {}) {
     onError: (error) => host.logger.debug(`plur1bus-neo: state date falls back to UTC: ${describeError(error)}`),
   });
   const NEO_RECALL_PRELUDE_LOG_MS = 2000;
-  const runNeoGlobalSearch = (store, neoItems, queryVector, requester) => {
+  const runNeoGlobalSearch = (store, neoItems, queryVector, requester, contextPolicy = null) => {
     if (!neoGlobalRecall.enabled || !Array.isArray(queryVector) || queryVector.length === 0) return null;
     const excludeIds = new Set(neoItems.map((item) => (item?.id ? String(item.id) : "")).filter(Boolean));
-    const global = searchNeoCandidatesGlobal(store, { queryVector, requester, excludeIds, ...neoGlobalRecall });
+    const global = searchNeoCandidatesGlobal(store, {
+      queryVector, requester, excludeIds, ...neoGlobalRecall,
+      ...(contextPolicy?.config?.enabled ? {
+        contextWeight: (item) => neoContextWeight(item, contextPolicy),
+        maxForeign: contextPolicy.config.maxForeignPerBlock,
+      } : {}),
+    });
     for (const hit of global.hits) neoItems.push(hit.item);
     const top = global.hits[0];
     host.logger.info(`plur1bus-neo: global candidate search scanned=${global.scanned} unique=${global.unique} eligible=${global.eligible} withVector=${global.withVector} hits=${global.hits.length}${top ? ` topSim=${top.similarity.toFixed(3)} topAgeDays=${top.ageDays.toFixed(1)}` : ""} index=${global.index}${global.indexLines ? `/${global.indexLines}` : ""} ms=${global.ms}`);
@@ -1112,8 +1172,14 @@ export function createEngine(host, config, testOptions = {}) {
   // dem sich ein Start nicht lohnt.
   const NEO_HOOK_DRAIN_MARGIN_MS = 10000;
   const NEO_HOOK_DRAIN_MIN_MS = 3000;
-  const neoWorkspaceAliases = buildNeoWorkspaceAliases({ obsidianBridge: obsidianBridgeCfg, neo: neoCfg });
-  const memoryWorkspaceAliases = buildMemoryWorkspaceAliases(cfg, neoWorkspaceAliases);
+  const missingWorkspaces = memoryWorkspaceAliases.paths.filter((entry) => entry.unavailable);
+  if (missingWorkspaces.length > 0) {
+    host.logger.warn(`memory-lancedb-namespaced: ${missingWorkspaces.length} configured workspace directories unavailable (${missingWorkspaces.map((entry) => entry.workspaceKey.replace(/^workspace-dir:.*/s, "workspace-dir")).join(", ")}); only their agents are affected until the directories are back`);
+    const agentless = missingWorkspaces.filter((entry) => entry.agentless);
+    if (agentless.length > 0) {
+      host.logger.warn(`memory-lancedb-namespaced: ${agentless.length} unavailable workspace entries name no agent of their own (${agentless.map((entry) => entry.workspaceKey.replace(/^workspace-dir:.*/s, "workspace-dir")).join(", ")}); agents in a directory without an entry get no memory until then. Set agentId on these entries to limit this to their agent`);
+    }
+  }
   let hostMemoryConfig = {};
   try {
     hostMemoryConfig = typeof host.runtime?.config?.current === "function" ? host.runtime.config.current() : (host.runtime?.config || {});
@@ -1175,7 +1241,10 @@ export function createEngine(host, config, testOptions = {}) {
       await invalidateAllTurnRoutes?.();
     },
   });
+  // Capture and recall skip these turns, which must not go unnoticed. One line per agent and outage.
+  const workspaceOutages = new Set();
   const automaticWorkspacePolicyDecision = (event = {}, ctx = {}) => {
+    const outageAgent = String(ctx?.agentId ?? event?.agentId ?? "");
     try {
       const workspaceDir = ctx?.workspaceDir ?? event?.workspaceDir;
       const memoryCtx = resolveMemoryRequestContext({
@@ -1190,8 +1259,13 @@ export function createEngine(host, config, testOptions = {}) {
         sessionKey: ctx?.sessionKey ?? event?.sessionKey,
         sessionId: ctx?.sessionId ?? event?.sessionId,
       }, { workspaceAliases: memoryWorkspaceAliases });
+      if (workspaceDir) workspaceOutages.delete(outageAgent);
       return workspacePolicyGuard.automatic(memoryCtx);
     } catch (error) {
+      if (error?.code === "workspace_unavailable" && !workspaceOutages.has(outageAgent)) {
+        workspaceOutages.add(outageAgent);
+        host.logger.warn(`memory-lancedb-namespaced: agent ${outageAgent}: workspace directory unavailable, turns are neither captured nor recalled until it is back`);
+      }
       host.logger.debug(`memory-lancedb-namespaced: workspace policy context unavailable: ${describeError(error)}`);
       return { allowed: false, reason: "workspace_identity_required" };
     }
@@ -1263,13 +1337,27 @@ export function createEngine(host, config, testOptions = {}) {
     if (left.scope === "user") return left.agentId === right.agentId && left.ownerUserId === right.ownerUserId;
     return left.agentId === right.agentId;
   };
+  // A row may name its workspace by an alias, the partition never does.
+  const rowPartition = (row, requestContext, fallback = {}) => {
+    const { agentId, workspaceIdentity, ownerUserId } = resolveOwnershipBindings(row, requestContext.workspaceAliases);
+    return {
+      scope: row.scope || "agent-private",
+      agentId: agentId || fallback.agentId || "",
+      workspaceIdentity: workspaceIdentity || fallback.workspaceIdentity || "",
+      ownerUserId: ownerUserId || fallback.ownerUserId || "",
+    };
+  };
   const ownerStorageKey = (partition) => partition.scope === "workspace"
     ? partition.workspaceIdentity
     : `acl-owner-v1:${partition.scope}:${partition.agentId}:${partition.key}`;
+  const userReceipts = owner => createNeoStore(join(neoRoot, ".retrieval-receipts"), digest(owner));
   const createOwnerBoundNeoStore = (partition) => Object.freeze({
     ...createNeoStore(neoRoot, ownerStorageKey(partition)),
     aclBindings: partition,
   });
+  const privateRetrievalStore = agentId => createOwnerBoundNeoStore(
+    buildRemPartitions({ agentId }).find(partition => partition.scope === "agent-private"),
+  );
   const createOwnerBoundTarget = (partition, store, kind, outputRoot) => Object.freeze({
     aclBindings: partition,
     kind,
@@ -1277,8 +1365,7 @@ export function createEngine(host, config, testOptions = {}) {
     writeFile: ({ path, content }) => {
       const targetPath = resolveInside(outputRoot, path);
       mkdirSync(dirname(targetPath), { recursive: true });
-      writeFileSync(targetPath, content, "utf8");
-      return { written: true, path: targetPath };
+      return { written: true, path: publishReport(targetPath, content) };
     },
   });
   // 7.12.29: ACL-Ablehnungen tragen Code und Kontext. Aufrufer koennen sie
@@ -1294,8 +1381,16 @@ export function createEngine(host, config, testOptions = {}) {
     error.code = "PLUR1BUS_ACL_DENIED";
     error.aclReason = reason || kind;
     error.rowId = id;
-    const owner = partition?.agentId || partition?.workspaceIdentity || partition?.ownerUserId || "?";
-    getPluginLogger()?.warn?.(`memory-lancedb-namespaced: ACL ${kind} for ${operation}: id=${id || "?"} scope=${scope} agent=${row?.agentId || row?.storedBy || "?"} workspace=${row?.workspaceId || row?.workspaceKey || ""} reason=${reason || kind} partition=${partition?.scope || "?"}:${owner}`);
+    const rawWorkspace = row?.workspaceId || row?.workspaceKey || "";
+    const workspaceLabel = rawWorkspace ? shortHash(rawWorkspace) : "";
+    const owner = partition?.agentId
+      ? partition.agentId
+      : partition?.workspaceIdentity
+        ? shortHash(partition.workspaceIdentity)
+        : partition?.ownerUserId
+          ? shortHash(partition.ownerUserId)
+          : "?";
+    getPluginLogger()?.warn?.(`memory-lancedb-namespaced: ACL ${kind} for ${operation}: id=${id || "?"} scope=${scope} agent=${row?.agentId || row?.storedBy || "?"} workspace=${workspaceLabel} reason=${reason || kind} partition=${partition?.scope || "?"}:${owner}`);
     return error;
   };
   const createOwnerBoundMemoryStore = (db, partition, requestContext) => {
@@ -1304,22 +1399,8 @@ export function createEngine(host, config, testOptions = {}) {
       if (!access.allowed) {
         throw aclDeniedError(operation, record, access.reason, partition);
       }
-      const candidate = {
-        ...record,
-        scope: record.scope || "agent-private",
-        agentId: record.agentId || record.storedBy || partition.agentId,
-        storedBy: record.storedBy || record.agentId || partition.agentId,
-        workspaceId: record.workspaceId || record.workspaceKey || partition.workspaceIdentity,
-        workspaceKey: record.workspaceKey || record.workspaceId || partition.workspaceIdentity,
-        ownerUserId: record.ownerUserId || partition.ownerUserId,
-      };
-      if (!sameOwnerPartition({
-        scope: candidate.scope,
-        agentId: candidate.agentId,
-        workspaceIdentity: candidate.workspaceId || candidate.workspaceKey || "",
-        ownerUserId: candidate.ownerUserId || "",
-      }, partition)) {
-        throw new Error(`ACL partition mismatch for ${operation}`);
+      if (!sameOwnerPartition(rowPartition(record, requestContext, partition), partition)) {
+        throw aclDeniedError(operation, record, "acl.partition_mismatch", partition, "mismatch");
       }
       return record;
     };
@@ -1338,15 +1419,16 @@ export function createEngine(host, config, testOptions = {}) {
         const record = await db.getById(id);
         return record ? assertRecord(record, "getById") : null;
       },
-      async store(entry) {
+      async store(entry, options) {
         const bound = withOwnershipDefaults(entry);
         assertRecord(bound, "store");
-        return db.store(bound);
+        return db.store(bound, options);
       },
-      async update(id, patch) {
+      async update(id, patch, options) {
         const record = await db.getById(id);
         assertRecord(record, "update");
-        return db.update(id, patch);
+        options?.signal?.throwIfAborted();
+        return db.update(id, patch, options);
       },
       async delete(id) {
         const record = await db.getById(id);
@@ -1366,13 +1448,7 @@ export function createEngine(host, config, testOptions = {}) {
       for (const row of rows || []) {
         const access = checkAccess(requestContext, row);
         if (!access.allowed) throw aclDeniedError(operation, row, access.reason, partition);
-        const workspaceIdentity = row.workspaceId || row.workspaceKey || "";
-        if (!sameOwnerPartition({
-          scope: row.scope || "agent-private",
-          agentId: row.agentId || row.storedBy || "",
-          workspaceIdentity,
-          ownerUserId: row.ownerUserId || "",
-        }, partition)) throw aclDeniedError(operation, row, "acl.partition_mismatch", partition, "mismatch");
+        if (!sameOwnerPartition(rowPartition(row, requestContext), partition)) throw aclDeniedError(operation, row, "acl.partition_mismatch", partition, "mismatch");
       }
     };
     const guardedBuilder = (builder) => new Proxy(builder, {
@@ -1386,6 +1462,14 @@ export function createEngine(host, config, testOptions = {}) {
         }
         const value = target[property];
         if (typeof value !== "function") return value;
+        if (property === "execute") {
+          return async function* (...args) {
+            for await (const batch of value.apply(target, args)) {
+              assertRows(batch.toArray(), "query");
+              yield batch;
+            }
+          };
+        }
         return (...args) => {
           const next = value.apply(target, args);
           return next && typeof next === "object" && typeof next.toArray === "function"
@@ -1396,44 +1480,58 @@ export function createEngine(host, config, testOptions = {}) {
     });
     const rawTable = db.table;
     const ACL_ROW_COLUMNS = ["id", "scope", "agentId", "storedBy", "workspaceId", "workspaceKey", "ownerUserId", "status"];
-    const readAclRows = async (where) => {
+    const readAclRows = async (where, extraColumns = []) => {
       let query = rawTable.query().where(where);
       try {
         const schema = typeof rawTable.schema === "function" ? await rawTable.schema() : null;
         const names = new Set((schema?.fields || []).map((f) => f.name));
-        const columns = ACL_ROW_COLUMNS.filter((c) => names.has(c));
+        const columns = [...new Set([...ACL_ROW_COLUMNS, ...extraColumns])].filter((c) => names.has(c));
         if (columns.length > 0 && typeof query.select === "function") query = query.select(columns);
       } catch (_) { /* volle Zeilen lesen */ }
       return typeof query.limit === "function" ? query.limit(1_000_000).toArray() : query.toArray();
+    };
+    // Scoped batch writes bypass MemoryDB.update. Serialize their final
+    // mutation with the collector's last inventory check on the same DB.
+    const mutateTable = (operation, run, signal, removed) => {
+      const commit = () => {
+        db._assertWritable?.(operation);
+        if (signal?.aborted) throw signal.reason ?? new Error("table update aborted");
+        return run();
+      };
+      return db._inventoryWrite ? db._inventoryWrite(commit, removed) : commit();
     };
     const table = rawTable ? {
       schema: (...args) => rawTable.schema(...args),
       query: (...args) => guardedBuilder(rawTable.query(...args)),
       vectorSearch: (...args) => guardedBuilder(rawTable.vectorSearch(...args)),
       async add(entries) {
+        db._assertWritable?.("add");
         assertRows(entries, "add");
-        return rawTable.add(entries);
+        return mutateTable("add", () => rawTable.add(entries));
       },
       // 7.12.47: Der Guard braucht fuer die Pruefung nur die ACL-Spalten —
       // bisher las er jede betroffene Zeile komplett (Text + 3072-dim
       // Vektor); beim Batch-Decay ueber ~9000 Zeilen waeren das >100 MB.
-      async update(options) {
+      async update(options, { signal } = {}) {
+        db._assertWritable?.("update");
         const rows = await readAclRows(options.where);
         assertRows(rows, "update");
-        return rawTable.update(options);
+        const status = options.values?.status;
+        return mutateTable("update", () => rawTable.update(options), signal, status && status !== "active" ? rows.map(row => row.id) : undefined);
       },
       async delete(where) {
-        const rows = await readAclRows(where);
+        db._assertWritable?.("delete");
+        const rows = await readAclRows(where, ["text", ...MIRROR_SOURCE_FIELDS]);
         assertRows(rows, "delete");
-        return rawTable.delete(where);
+        return mutateTable("delete", () => rawTable.delete(where), undefined, rows);
       },
     } : null;
     return {
       ...db,
-      table,
+      table, sensitivityStore, writeKey: db.writeKey?.bind(db),
       async getById(id) { return memoryStore.getById(id); },
-      async store(entry) { return memoryStore.store(entry); },
-      async update(id, patch) { return memoryStore.update(id, patch); },
+      async store(entry, options) { return memoryStore.store(entry, options); },
+      async update(id, patch, options) { return memoryStore.update(id, patch, options); },
       async delete(id) { return memoryStore.delete(id); },
       async tombstone(id, values) { return memoryStore.tombstone(id, values); },
       // Expiry is a global destructive operation on MemoryDB; the partition
@@ -1487,6 +1585,7 @@ export function createEngine(host, config, testOptions = {}) {
           role: msg.role,
           content: snapshotNeoContent(msg.content),
           tool_call_id: msg.tool_call_id,
+          timestamp: msg.timestamp,
           addressedToAgent: addressing?.get(msg),
           provenance: snapshotNeoProvenance(msg.provenance || msg.inputProvenance),
         }))
@@ -1518,14 +1617,52 @@ export function createEngine(host, config, testOptions = {}) {
     if (!route || typeof route !== "object") throw new TypeError("invalid embedding route");
     return { ...route, identity: embeddingIdentity(route.identity) };
   });
+  // Up to 7.29.3 a route matched only the exact spelling of the host id. A route that matches since then
+  // changes the identity of stores that already exist, and those are refused until they are re-embedded.
+  identityRoutes.forEach(({ agentId }, index) => {
+    const hostId = configAgentId(agentId);
+    if (!agentId || hostId === agentId) return;
+    const key = `${baseDbPath}\n${index}\n${hostId}`;
+    if (respelledRouteWarnings.has(key)) return;
+    respelledRouteWarnings.add(key);
+    host.logger.warn?.(`embedding.routes[${index}] applies to agent ${hostId} only through its normalized name. A store of this agent created without the route is refused as EMBEDDING_IDENTITY_MISMATCH; re-embed it or remove the route.`);
+  });
   const identityForStore = ({ basePath, agentId }) => {
     const match = identityRoutes.find(route =>
-      (!route.agentId || route.agentId === agentId) &&
+      (!route.agentId || isHostAgent(route.agentId, agentId)) &&
       (!route.namespace || basePath.split(/[\\/]/).at(-1) === route.namespace) &&
       (!route.scope || basePath.split(/[\\/]/).at(-1) === (route.scope === "workspace" ? "workspaces" : "users")));
     return match?.identity ?? defaultIdentity;
   };
-  const EngineAgentDbPool = AgentDbPool.withOptions({ halfLifeOverrides, identityForStore, writeGate: (operation) => memoryMaintenanceGate.assertWritable(operation) });
+  const tombstoneRoute = {
+    generation: embeddingGenerationLayout.selection.generation || "",
+    namespace: namespaceLayout.activeWriteNamespace || "",
+  };
+  const recoverWrites = (db, agentId) =>
+    recoverForgetIntents(baseDbPath, agentId, db, () => host.workspaceDir(agentId), async (route, id) => {
+      const parts = [route.generation, route.namespace].filter(Boolean);
+      if (parts.some(part => !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(part))) return null;
+      const root = resolveInside(route.generation ? baseDbPath : configuredNamespaceLayout.baseDir, ...(route.generation ? ["generations"] : []), ...parts);
+      if (!existsSync(root)) return null;
+      if (resolve(db.dbPath || "") === resolveInside(root, safeAgentId(agentId))) return db.getById(id);
+      // Read the original generation's own identity, without recursively
+      // recovering writes or imposing the active generation's dimensions.
+      const old = new EngineAgentDbPool(root, vectorDim, host.logger, {
+        readOnly: true, identityForStore: null, recoverWrites: null,
+      });
+      try {
+        return await old.withDb(agentId, async reader => await reader.init() ? reader.getById(id) : null);
+      } finally {
+        await old.shutdown();
+      }
+    });
+  const EngineAgentDbPool = AgentDbPool.withOptions({ halfLifeOverrides, identityForStore, registryRoot: baseDbPath,
+    recoverWrites, sensitivityStore,
+    writeGate: memoryMaintenanceGate.assertWritable,
+    // Only the active private tables are compacted here; other namespaces and shared pools lie below other roots.
+    onTableWrite: (dbPath) => {
+      if (comparableDirectoryPath(dirname(dbPath)) === comparableDirectoryPath(embeddingGenerationLayout.activeRoot)) noteTableWrite(basename(dbPath));
+    } });
   const pool = new MultiNamespacePool(namespaceLayout, vectorDim, EngineAgentDbPool, host.logger);
   const sharedMemoryPool = new SharedMemoryPool(
     embeddingGenerationLayout.sharedBaseDir,
@@ -1668,21 +1805,24 @@ export function createEngine(host, config, testOptions = {}) {
   // consumer built below (the DB adapter, the store helper, the command
   // runner, the scoped IPC server, the resource closer) and the registration
   // views use the same object. No real provider is constructed then.
+  const embeddingCacheOptions = config => ({
+    embeddingCacheEnabled: cfg.runtime?.embeddingCacheEnabled ?? config.embeddingCacheEnabled,
+    cacheMaxEntries: cfg.runtime?.embeddingCacheMaxEntries ?? config.cacheMaxEntries,
+    cacheTtlMs: cfg.runtime?.embeddingCacheTtlMs ?? config.cacheTtlMs,
+    embeddingCachePersist: cfg.runtime?.embeddingCachePersist ?? config.embeddingCachePersist,
+    embeddingCachePersistDebug: cfg.runtime?.embeddingCachePersistDebug ?? config.embeddingCachePersistDebug,
+    embeddingCacheCoalesce: cfg.runtime?.embeddingCacheCoalesce ?? config.embeddingCacheCoalesce,
+    embeddingCacheMetrics: cfg.runtime?.embeddingCacheMetrics ?? config.embeddingCacheMetrics,
+    embeddingCacheScope: cfg.runtime?.embeddingCacheScope ?? config.embeddingCacheScope,
+    embeddingCacheMaxBytes: cfg.runtime?.embeddingCacheMaxBytes ?? config.embeddingCacheMaxBytes,
+    cacheBasePath: baseDbPath,
+  });
   const defaultEmbeddings = testOptions.internals?.embeddings ?? (normalizedEmbeddingCfg.provider === "local-inference"
     // 7.27.0: the shared inference instance; the endpoint is resolved per call, never at construction.
     ? new LocalInferenceEmbeddingProvider({
         profile: normalizedEmbeddingCfg.instance.profile,
         requestTimeoutMs: normalizedEmbeddingCfg.requestTimeoutMs,
-        embeddingCacheEnabled: cfg.runtime?.embeddingCacheEnabled,
-        cacheMaxEntries: cfg.runtime?.embeddingCacheMaxEntries ?? normalizedEmbeddingCfg.cacheMaxEntries,
-        cacheTtlMs: cfg.runtime?.embeddingCacheTtlMs ?? normalizedEmbeddingCfg.cacheTtlMs,
-        embeddingCachePersist: cfg.runtime?.embeddingCachePersist,
-        embeddingCachePersistDebug: cfg.runtime?.embeddingCachePersistDebug,
-        embeddingCacheCoalesce: cfg.runtime?.embeddingCacheCoalesce,
-        embeddingCacheMetrics: cfg.runtime?.embeddingCacheMetrics,
-        embeddingCacheScope: cfg.runtime?.embeddingCacheScope,
-        embeddingCacheMaxBytes: cfg.runtime?.embeddingCacheMaxBytes,
-        cacheBasePath: baseDbPath,
+        ...embeddingCacheOptions(normalizedEmbeddingCfg),
         logger: host.logger,
       })
     : normalizedEmbeddingCfg.provider === "local-transformers"
@@ -1698,16 +1838,7 @@ export function createEngine(host, config, testOptions = {}) {
         cacheDir: localModelCacheDir,
         acceptNonCommercialLicense: nonCommercialModelAccepted,
         dimensions: dimensions || vectorDim,
-        embeddingCacheEnabled: cfg.runtime?.embeddingCacheEnabled,
-        cacheMaxEntries: cfg.runtime?.embeddingCacheMaxEntries ?? normalizedEmbeddingCfg.cacheMaxEntries,
-        cacheTtlMs: cfg.runtime?.embeddingCacheTtlMs ?? normalizedEmbeddingCfg.cacheTtlMs,
-        embeddingCachePersist: cfg.runtime?.embeddingCachePersist,
-        embeddingCachePersistDebug: cfg.runtime?.embeddingCachePersistDebug,
-        embeddingCacheCoalesce: cfg.runtime?.embeddingCacheCoalesce,
-        embeddingCacheMetrics: cfg.runtime?.embeddingCacheMetrics,
-        embeddingCacheScope: cfg.runtime?.embeddingCacheScope,
-        embeddingCacheMaxBytes: cfg.runtime?.embeddingCacheMaxBytes,
-        cacheBasePath: baseDbPath,
+        ...embeddingCacheOptions(normalizedEmbeddingCfg),
         logger: host.logger,
         localModelGeneration,
         sharedModelPool: sharesActiveLocalModel,
@@ -1723,16 +1854,7 @@ export function createEngine(host, config, testOptions = {}) {
         credentialResolver,
         fallback: embeddingCfg.fallback,
         dimensions: dimensions || vectorDim,
-        embeddingCacheEnabled: cfg.runtime?.embeddingCacheEnabled,
-        cacheMaxEntries: cfg.runtime?.embeddingCacheMaxEntries ?? normalizedEmbeddingCfg.cacheMaxEntries,
-        cacheTtlMs: cfg.runtime?.embeddingCacheTtlMs ?? normalizedEmbeddingCfg.cacheTtlMs,
-        embeddingCachePersist: cfg.runtime?.embeddingCachePersist,
-        embeddingCachePersistDebug: cfg.runtime?.embeddingCachePersistDebug,
-        embeddingCacheCoalesce: cfg.runtime?.embeddingCacheCoalesce,
-        embeddingCacheMetrics: cfg.runtime?.embeddingCacheMetrics,
-        embeddingCacheScope: cfg.runtime?.embeddingCacheScope,
-        embeddingCacheMaxBytes: cfg.runtime?.embeddingCacheMaxBytes,
-        cacheBasePath: baseDbPath,
+        ...embeddingCacheOptions(normalizedEmbeddingCfg),
         logger: host.logger,
       }));
   const identityProviders = new Map([[identityId(defaultIdentity), defaultEmbeddings]]);
@@ -1745,8 +1867,8 @@ export function createEngine(host, config, testOptions = {}) {
     const config = normalizeEmbeddingConfig(route.provider, { mode: "existing", acceptNonCommercialLicense: nonCommercialModelAccepted });
     if (identityId(embeddingIdentity(embeddingFingerprintFromNormalizedConfig(config))) !== id) throw new Error("route provider does not match declared identity");
     identityProviders.set(id, config.provider === "local-transformers"
-      ? new LocalTransformersEmbeddingProvider({ ...config.local, dimensions: route.identity.dimension, cacheDir: resolveLocalModelCacheDir(route.provider), acceptNonCommercialLicense: nonCommercialModelAccepted, logger: host.logger })
-      : new OpenAIEmbeddingProvider({ ...config, credentialResolver, logger: host.logger }));
+      ? new LocalTransformersEmbeddingProvider({ ...config.local, ...embeddingCacheOptions(config), dimensions: route.identity.dimension, cacheDir: resolveLocalModelCacheDir(route.provider), acceptNonCommercialLicense: nonCommercialModelAccepted, logger: host.logger })
+      : new OpenAIEmbeddingProvider({ ...config, ...embeddingCacheOptions(config), credentialResolver, logger: host.logger }));
   }
   const embeddings = identityRoutes.length ? new Proxy(defaultEmbeddings, {
     get(target, key) {
@@ -1775,7 +1897,7 @@ export function createEngine(host, config, testOptions = {}) {
     && normalizedEmbeddingCfg.provider === "local-transformers"
     ? createScopedEmbeddingIpcServer({
         stateRoot: baseDbPath,
-        embeddings,
+        embeddings: defaultEmbeddings,
         fingerprintId: activeEmbeddingFingerprintId,
         logger: host.logger,
       })
@@ -1786,11 +1908,11 @@ export function createEngine(host, config, testOptions = {}) {
   // only run after createEngine returned.
   const embeddingServing = createEmbeddingServing({
     stateRoot: baseDbPath,
-    getEmbeddings: () => internals.embeddings,
+    getEmbeddings: () => defaultEmbeddings,
     fingerprintId: activeEmbeddingFingerprintId,
     defaultAddress: () => host.platform.ipcAddress(resolveScopedEmbeddingIpcPaths(baseDbPath).directory),
     hostOwned: scopedEmbeddingServer !== null,
-    isClient: () => internals.embeddings instanceof ReloadSafeIpcScopedEmbeddingProvider,
+    isClient: () => defaultEmbeddings instanceof ReloadSafeIpcScopedEmbeddingProvider,
     isClosed: () => closing !== null,
     isUnsafeLink: host.platform.isUnsafeLink,
     logger: host.logger,
@@ -1810,7 +1932,11 @@ export function createEngine(host, config, testOptions = {}) {
   // on hosts without the optional chat-command registration capability.
   const memoryDbAdapter = createDbAdapter({
     basePath: embeddingGenerationLayout.activeRoot,
+    timeZone: cfg.timezone,
+    registryRoot: baseDbPath, recoverWrites, tombstoneRoute, sensitivityStore,
+    writeGate: memoryMaintenanceGate.assertWritable,
     onReviewChange: runtimeScheduler.invalidateRecallCache,
+    onTableWrite: (agentId) => noteTableWrite(agentId),
     // 7.25.3: advisory cross-process optimize lock; runtime.lancedbCompaction.crossProcessLock: false switches it off.
     ...(cfg.runtime?.lancedbCompaction?.crossProcessLock === false ? { optimizeFileLock: false } : {}),
     getEmbedding: async (text) => {
@@ -1828,7 +1954,7 @@ export function createEngine(host, config, testOptions = {}) {
   });
 
   // Bounded LanceDB fragment compaction between consolidate-daily runs
-  // (E5 Task 6). Capture notes every stored row through noteTableWrite; the
+  // (E5 Task 6). The table handles report every write through noteTableWrite; the
   // compactor optimizes an agent's table once it reaches the fragment
   // threshold. On by default for every host; runtime.lancedbCompaction
   // .enabled: false is the only off switch. The optimize closure reads the
@@ -1838,10 +1964,11 @@ export function createEngine(host, config, testOptions = {}) {
     fragmentCount: (agentId) => memoryDbAdapter.fragmentCount(agentId),
     optimize: (agentId, opts) => memoryDbAdapter.optimizeTable(agentId, opts),
     keepVersionsHours: resolveLancedbOptimizePlan(cfg.dailyConsolidation?.lancedbOptimize).keepVersionsHours,
+    listAgents: () => listAgentIds(embeddingGenerationLayout.activeRoot, host.logger, []) ?? [],
     logger: host.logger,
   });
   // Read through internals, so a testOptions.internals.fragmentCompactor
-  // override also receives the capture path's writes.
+  // override also receives these writes.
   const noteTableWrite = (agentId) => internals.fragmentCompactor?.noteWrite?.(agentId);
 
   // Typed MemoryOps (contract 1.5.0, E1). One context instance is shared by
@@ -1877,7 +2004,7 @@ export function createEngine(host, config, testOptions = {}) {
   // mirror notes (moved into the archive, never deleted outright; only in
   // vaults of this agent that allow vault_write). Best-effort: a failure is
   // counted and logged, never undoes the unimport.
-  const unimportDerivedCleanup = ({ agentId, memoryCtx, workspaceDir, archiveDir, ids }) => {
+  const unimportDerivedCleanup = ({ agentId, memoryCtx, workspaceDir, archiveDir, ids, sourceSummaries }) => {
     const out = { graphEdgesRemoved: 0, mirrorsArchived: 0, cleanupErrors: 0 };
     if (!Array.isArray(ids) || ids.length === 0) return out;
     try {
@@ -1900,7 +2027,7 @@ export function createEngine(host, config, testOptions = {}) {
           workspaceKey: workspace.workspaceId,
         };
         const moved = archiveMemoryNotes(vaultCfg, ids, {
-          archiveDir,
+          archiveDir, sourceSummaries,
           mutationPolicy: obsidianServiceMutationPolicy(workspace),
           logger: host.logger,
         });
@@ -1949,6 +2076,15 @@ export function createEngine(host, config, testOptions = {}) {
     linkLedger: memoryLinkLedger,
   });
   const memoryWrite = createMemoryWrite({
+    privateRetrievalStore,
+    localCorrectionTarget(db, memoryCtx, scope, store) {
+      const partition = buildRemPartitions(memoryCtx).find(p => p.scope === scope);
+      if (!partition) throw new Error("Missing correction partition");
+      return {
+        db: createPartitionScopedDb(db, partition, memoryCtx),
+        workspaceKey: localFeedbackKey(store, partition),
+      };
+    },
     opsContext: memoryOpsContext,
     memoryDbAdapter,
     baseDbPath,
@@ -1986,8 +2122,22 @@ export function createEngine(host, config, testOptions = {}) {
     const dirs = [];
     for (const partition of buildRemPartitions(memoryCtx)) {
       try { dirs.push(createOwnerBoundNeoStore(partition).paths.workspaceDir); } catch { /* Partition nicht baubar */ }
+      // The miner files workspace proposals in the agent's workspace itself.
+      if (partition.scope === "workspace" && memoryCtx.workspaceDir) dirs.push(memoryCtx.workspaceDir);
     }
     return [...new Set(dirs)];
+  };
+  // Request context for surfaces without a turn (dashboard, Workshop sync). They are synchronous, as is
+  // the host's resolver; without a usable workspace only the agent-private partition is left.
+  const skillContextForAgent = (agentId) => {
+    const options = { workspaceAliases: memoryWorkspaceAliases };
+    try {
+      const workspaceDir = host.runtime?.agent?.resolveAgentWorkspaceDir?.(host.config(), agentId);
+      if (typeof workspaceDir === "string" && workspaceDir) return resolveMemoryRequestContext({ agentId, workspaceDir }, options);
+    } catch (error) {
+      host.logger.warn(`memory-lancedb-namespaced: skill ledger workspace[${agentId}] unresolved (${describeError(error)})`);
+    }
+    return resolveMemoryRequestContext({ agentId }, options);
   };
   const skillLedgerDirForAgent = (agentId) => {
     try {
@@ -2022,41 +2172,27 @@ export function createEngine(host, config, testOptions = {}) {
       "SKILL.md",
     ),
     memoryCtx,
-    loadEvidenceRecord: async (memoryId) => {
-      try {
-        return await pool.withDb(agentId, (db) => db.getById(memoryId));
-      } catch (error) {
-        // null is indistinguishable from "no evidence exists", so record
-        // that this was a failed read instead.
-        host.logger.warn(`memory-lancedb-namespaced: evidence record unreadable for ${String(memoryId)}: ${describeError(error)}`);
-        return null;
-      }
-    },
-    applyEpistemicStatus: async (memoryId, nextStatus) => pool.withWriteDb(agentId, (db) => applyEpistemicStatusToLanceDb(db, memoryId, nextStatus, {
-      ctx: memoryCtx,
-      actor,
-      actorTier,
-      authorized: false,
-      workspaceDir: memoryCtx?.workspaceDir,
-      reason,
-    })),
+    ...createSkillEvidenceAccess({
+      pool, sharedMemoryPool, logger: host.logger, agentId, memoryCtx, actor, actorTier,
+      workspaceDir: memoryCtx?.workspaceDir || baseDbPath, reason,
+    }),
   });
   const dashboardSkillAction = async (agentId, proposalId, run) => {
     let memoryCtx;
     try {
-      memoryCtx = resolveMemoryRequestContext({ agentId }, { workspaceAliases: memoryWorkspaceAliases });
+      memoryCtx = skillContextForAgent(agentId);
     } catch {
       return { ok: false, reason: "not_found" };
     }
-    const dirs = skillLedgerDirsFor(memoryCtx);
-    const ledgerDir = findProposalWorkspace(dirs, proposalId);
-    if (!ledgerDir) return { ok: false, reason: "not_found" };
-    const proposal = readSkillProposals(ledgerDir).find((entry) => entry.id === proposalId);
+    const found = readProposalLedgers(skillLedgerDirsFor(memoryCtx), { agentId, logger: host.logger })
+      .find((entry) => entry.id === proposalId);
+    if (!found) return { ok: false, reason: "not_found" };
+    const { ledgerDir, ...proposal } = found;
     return run({ ledgerDir, memoryCtx, proposal });
   };
   const skillAgentEntries = () => {
-    const entries = (host.runtime?.config?.current?.() || host.config())?.agents?.entries;
-    return Object.entries(entries && typeof entries === "object" ? entries : {});
+    const hostConfig = host.runtime?.config?.current?.() || host.config();
+    return configuredAgentIds(hostConfig).map((agentId) => [agentId, findHostAgent(hostConfig, agentId)]);
   };
   // Optional Skill Workshop sync (skillMiner.hostSync.enabled, default off). Without the option this
   // handle is inert and the sync module is never imported; with it, the module loads on first use.
@@ -2071,6 +2207,7 @@ export function createEngine(host, config, testOptions = {}) {
         instance = module.createSkillWorkshopSync({
           client: openClawSkillWorkshop,
           resolveLedgerDir: skillLedgerDirForAgent,
+          readLedger: (_dir, agentId) => readProposalLedgers(skillLedgerDirsFor(skillContextForAgent(agentId)), { agentId }),
           listAgents: () => skillAgentEntries().map(([agentId]) => agentId).filter((agentId) => skillLedgerDirForAgent(agentId)),
           enabled: true,
           minRefreshMs: skillMinerHostSyncMinRefreshMs,
@@ -2095,10 +2232,9 @@ export function createEngine(host, config, testOptions = {}) {
   const collectSkillWorkshopDashboard = () => {
     const agents = [];
     for (const [agentId, entry] of skillAgentEntries()) {
-      const ledgerDir = skillLedgerDirForAgent(agentId);
-      if (!ledgerDir) continue;
+      if (!skillLedgerDirForAgent(agentId)) continue;
       const hostView = skillWorkshopSync.read(agentId);
-      agents.push({ agentId, workspace: entry?.workspace, ledgerDirs: [ledgerDir], ...(hostView ? { host: hostView } : {}) });
+      agents.push({ agentId, workspace: entry?.workspace, ledgerDirs: skillLedgerDirsFor(skillContextForAgent(agentId)), ...(hostView ? { host: hostView } : {}) });
     }
     const collected = collectSkillWorkshopProposals({
       agents,
@@ -2304,7 +2440,7 @@ export function createEngine(host, config, testOptions = {}) {
     }
     return readConfiguredReembeddingSelection();
   };
-  // Lifecycle protection (cancel/discard/cleanup) must not fall back to the live config when the file cannot be read:
+  // Lifecycle protection (cancel/discard/cleanup) and the switch must not fall back to the live config when the file cannot be read:
   // right after a config write with afterWrite none the live value can lag and show the active generation as unused.
   const readPersistedReembeddingSelectionStrict = async () => {
     if (!readEmbeddingSelectionFromFile) return readConfiguredReembeddingSelection();
@@ -2466,12 +2602,39 @@ export function createEngine(host, config, testOptions = {}) {
   const reembeddingSelectionMutator = reembeddingConfigMutationAvailable
     ? (capabilities.createEmbeddingSelectionMutator?.() ?? null)
     : null;
+  /** Deletions reach only the active generation; repeat them in the one a rollback returns to. */
+  const reapplyDeletionsIn = async ({ generation, fingerprintId, fingerprint }) => {
+    const { dataLayout, sharedBaseDir } = resolveEmbeddingGenerationLayout({
+      stateRoot: baseDbPath,
+      namespaceLayout: configuredNamespaceLayout,
+      selection: generation === null ? {} : { activeGeneration: generation, fingerprintId, dimensions: fingerprint.dimensions },
+    });
+    const roots = dataLayout.mode === "named"
+      ? [...new Set([dataLayout.activeWriteNamespace, ...dataLayout.activeRecallNamespaces, ...dataLayout.legacyReadOnlyNamespaces])]
+        .map(namespace => resolveInside(dataLayout.baseDir, namespace))
+      : [dataLayout.baseDbPath];
+    // The media space has its own generations, its deletions reach all of them.
+    const { ok, report } = await repeatDeletions({
+      baseDbPath, locate: () => ({ roots, shared: [sharedBaseDir] }), apply: true, repairTornTail: true,
+    });
+    if (report.unverified.length) host.logger?.warn?.(`memory-lancedb-namespaced: rollback repeated ${report.unverified.length} unfinished deletion(s) whose outcome could not be read`);
+    if (ok) {
+      host.logger?.info?.(`memory-lancedb-namespaced: rollback repeated ${report.applied.length} deletion(s) in the previous generation`);
+      return;
+    }
+    const problems = [...report.registryErrors, ...report.errors, ...report.activeAfterReapply.map(entry => ({ ...entry, error: `memory ${entry.memoryId} is still active` }))];
+    throw Object.assign(
+      new Error(`deletions could not be repeated in the previous generation, nothing was switched back: ${problems.slice(0, 5).map(({ agent, error }) => `${agent}: ${error}`).join("; ")}`),
+      { code: "rollback_deletions_failed", retryable: true },
+    );
+  };
   const reembeddingSwitchRuntime = reembeddingConfigMutationAvailable
     ? createReembeddingSwitchRuntime({
         stateStore: reembeddingStateStore,
         maintenanceGate: memoryMaintenanceGate,
         mutateSelection: reembeddingSelectionMutator,
-        readActiveSelection: readPersistedReembeddingSelection,
+        // Strict: after a failed config write a stale live value must not pass for the content of the file.
+        readActiveSelection: readPersistedReembeddingSelectionStrict,
         verifySourceUnchanged: reembeddingDriver.verifySourceUnchanged,
         catchUpSource: reembeddingDriver.catchUpForSwitch,
         prepareNeoSidecar: reembeddingNeoSidecar.prepareSwitch,
@@ -2479,6 +2642,7 @@ export function createEngine(host, config, testOptions = {}) {
         generationExists: async (generation) => {
           try { return Boolean(await reembeddingBackend.describeGeneration(generation)); } catch { return false; }
         },
+        reapplyDeletions: reapplyDeletionsIn,
       })
     : Object.freeze({
         async switchGeneration() {
@@ -2567,9 +2731,22 @@ export function createEngine(host, config, testOptions = {}) {
     };
   }
 
-  function candidateVisibleForStore(candidate, accessCtx) {
+  function compatibleStoreBinding(entry, target, ctx) {
+    return sameStoreBinding(entry, target, ctx.workspaceAliases);
+  }
+
+  function ordinaryStoreRow(row) {
+    return (!row?.memoryKind || row.memoryKind === "memory") && !isSuppressedType(row?.type, cfg.criticalPush?.hideTypes);
+  }
+
+  function candidateVisibleForStore(candidate, accessCtx, merge = false) {
     const entry = candidate?.entry;
-    if (!canUseForAutomation(entry) || hasMessageProvenance(entry) || !checkAccess(accessCtx, entry).allowed) return false;
+    if (!isCurrentMemoryRow(entry) || !ordinaryStoreRow(entry) || !canUseForAutomation(entry) || hasMessageProvenance(entry)
+        || groupSpeakerKey(entry) || !checkAccess(accessCtx, entry).allowed) return false;
+    const target = accessCtx.storeTarget;
+    if (target && (!compatibleStoreBinding(entry, target, accessCtx)
+        || (protectedFromMerge(target) && !protectedFromMerge(entry))
+        || (merge && (protectedFromMerge(entry) || protectedFromMerge(target))))) return false;
 
     // A write must not reveal or replace a card from another session, even
     // when recall weighting is off. Only headless imports can match unbound rows.
@@ -2580,23 +2757,24 @@ export function createEngine(host, config, testOptions = {}) {
         && !accessCtx.userPrincipal && !accessCtx.conversationPrincipal
         && (!accessCtx.chatKind || accessCtx.chatKind === "unknown");
     }
-    const chat = chatContextFromSessionKey(key);
+    const chat = sessionChatRoute(key);
     if (!chat.chatKey) return false;
     if (chat.kind !== "direct") return accessCtx.chatKind !== "private";
-    const [channel, account, , ...peer] = chat.chatKey.split(":");
     return Boolean(accessCtx.userPrincipal)
       && !["group", "channel"].includes(accessCtx.chatKind)
-      && accessCtx.channel?.toLowerCase() === channel
-      && (!account || accessCtx.accountId?.toLowerCase() === account)
-      && accessCtx.userId?.toLowerCase() === peer.join(":");
+      && accessCtx.channel?.toLowerCase() === chat.provider
+      && (!chat.accountId || accessCtx.accountId?.toLowerCase() === chat.accountId)
+      && accessCtx.userId?.toLowerCase() === chat.peerId;
   }
 
-  function findSafeDuplicateForValidity(candidates, text, validityWindow) {
+  function findSafeDuplicateForValidity(candidates, text, target) {
+    const { sensitivity } = classifySensitivityByRules(text);
     return candidates.find((candidate) => (
       !groupSpeakerKey(candidate.entry)
-      && isSafeDuplicate(candidate.entry.text, text)
-      && stableValidTimeValue(candidate.entry.validFrom) === stableValidTimeValue(validityWindow.validFrom)
-      && stableValidTimeValue(candidate.entry.validUntil) === stableValidTimeValue(validityWindow.validUntil)
+      && isAutomaticDuplicate(candidate.entry.text, text, mergePolicy)
+      && stableValidTimeValue(candidate.entry.validFrom) === stableValidTimeValue(target.validFrom)
+      && stableValidTimeValue(candidate.entry.validUntil) === stableValidTimeValue(target.validUntil)
+      && (mergePolicy === "semantic" || sameEvidence(candidate.entry, { ...target, sensitivity }, (...args) => sensitivityStore.lookup(...args)))
     ));
   }
 
@@ -2683,15 +2861,18 @@ export function createEngine(host, config, testOptions = {}) {
     memoryId,
     workspaceDir,
     logEntry,
-    onLateFailure,
+    onLateFailure, onCommit,
   }) {
     const idempotencyKey = logEntry.idempotencyKey
       || destructiveDeleteIdempotencyKey(logEntry.source, logEntry.agentId, memoryId, logEntry.via);
     let deletionLogged = false;
     const appendDeletionLog = () => {
       if (deletionLogged) return;
-      appendDestructiveOpLog(workspaceDir, { ...logEntry, memoryId, idempotencyKey });
+      if (!appendDestructiveOpLog(workspaceDir, { ...logEntry, memoryId, idempotencyKey })) {
+        throw new Error("Merge deletion audit unavailable");
+      }
       deletionLogged = true;
+      onCommit?.();
     };
 
     try {
@@ -2716,6 +2897,9 @@ export function createEngine(host, config, testOptions = {}) {
     appendDeletionLog();
   }
 
+  /** The deletion stands, only its audit line is missing. */
+  const tombstoneAuditError = (late = "") => Object.assign(new Error(`tombstone audit write failed${late}`), { committed: true });
+
   async function tombstoneMemoryWithAudit({
     db,
     card,
@@ -2724,7 +2908,6 @@ export function createEngine(host, config, testOptions = {}) {
     baseDbPath,
     source,
     via,
-    query,
     archivePath,
     actor = "memory_forget",
     actorType = "tool",
@@ -2740,8 +2923,15 @@ export function createEngine(host, config, testOptions = {}) {
     // gegen erneutes Speichern; diese Sperre bleibt einer Entscheidung des
     // Menschen vorbehalten (/forget, lib/telegram-commands/memory-edit.js).
     // Ein Missverständnis oder eine eingeschleuste Anweisung soll nichts
-    // Unwiderrufliches auslösen.
+    // Unwiderrufliches auslösen. Ein Vermerk ohne Sperre hält die Löschung
+    // trotzdem fest, damit eine Wiederherstellung die Karte nicht zurückbringt.
     const registryDir = blockRecapture ? baseDbPath : null;
+    const previousVersions = await listPreviousVersions(previous => db.getById(previous), memoryId, host.logger);
+    const noteRemoval = (restored = false) => {
+      // Ein gescheiterter zweiter Versuch nimmt den Vermerk des ersten nicht zurück.
+      if (restored && String(card?.status || "") === "deleted") return;
+      if (!registryDir && baseDbPath) recordRemoval(baseDbPath, agentId, { memoryId, source, previousVersions, restored });
+    };
     const tombstone = buildTombstone({
       card,
       agentId,
@@ -2751,6 +2941,7 @@ export function createEngine(host, config, testOptions = {}) {
       sourceOp: source,
       archiveRef: archivePath,
       previousVersion: String(card?.previousVersion || ""),
+      previousVersions,
     });
 
     let committed = false;
@@ -2772,7 +2963,6 @@ export function createEngine(host, config, testOptions = {}) {
         memoryId,
         canonicalOriginId: tombstone.canonicalOriginId,
         via,
-        query,
         archivePath,
         tombstoneId: tombstone.tombstoneId,
         ...(actorPrincipal ? { actorPrincipal } : {}),
@@ -2783,9 +2973,11 @@ export function createEngine(host, config, testOptions = {}) {
       committed = auditOk;
       return auditOk;
     };
-    const failTombstone = (errorClass) => {
+    const failTombstone = (errorClass, uncertain = false) => {
       if (registryDir) {
         appendTombstoneToRegistry(baseDbPath, agentId, { ...tombstone, status: "failed" });
+      } else if (!uncertain) {
+        noteRemoval(true);
       }
       appendDestructiveOpLog(workspaceDir, {
         event: "memory.deleted",
@@ -2793,7 +2985,6 @@ export function createEngine(host, config, testOptions = {}) {
         agentId,
         memoryId,
         via,
-        query,
         archivePath,
         tombstoneId: tombstone.tombstoneId,
         ...(actorPrincipal ? { actorPrincipal } : {}),
@@ -2808,6 +2999,7 @@ export function createEngine(host, config, testOptions = {}) {
     if (registryDir) {
       appendTombstoneToRegistry(baseDbPath, agentId, { ...tombstone, status: "attempted" });
     }
+    noteRemoval();
     let result;
     try {
       result = await db.tombstone(memoryId);
@@ -2819,13 +3011,17 @@ export function createEngine(host, config, testOptions = {}) {
         const derived = rawSettlement.then(
           (value) => {
             // Audit-Fehler beim Late-Settlement muss das Settlement ablehnen.
-            if (!commitTombstone(false)) {
-              throw new Error("tombstone audit write failed (late settlement)");
+            if (value?.ok !== true || value.id !== memoryId) {
+              failTombstone("Unverified", true);
+              throw new Error("Unverified tombstone settlement");
+            }
+            if (!commitTombstone(value.alreadyTombstoned === true)) {
+              throw tombstoneAuditError(" (late settlement)");
             }
             return value;
           },
           (lateErr) => {
-            failTombstone(lateErr?.name || "Error");
+            failTombstone(lateErr?.name || "Error", lateErr?.uncertain === true);
             throw lateErr;
           },
         );
@@ -2835,15 +3031,17 @@ export function createEngine(host, config, testOptions = {}) {
           host.logger.warn(`memory-lancedb-namespaced: memory_forget late settlement audit failed for agent=${agentId} memory=${memoryId}: ${describeError(lateErr)}`);
         });
         err.settlement = derived;
+        err.tombstoneSettlement = derived;
         throw err;
       }
-      failTombstone(err?.name || "Error");
+      failTombstone(err?.name || "Error", err?.uncertain === true);
       throw err;
     }
     if (result?.notFound) {
       if (registryDir) {
         appendTombstoneToRegistry(baseDbPath, agentId, { ...tombstone, status: "failed" });
       }
+      noteRemoval(true);
       return { ok: false, notFound: true };
     }
     if (result?.alreadyTombstoned) {
@@ -2853,7 +3051,7 @@ export function createEngine(host, config, testOptions = {}) {
       if (!registryDir) {
         // Ohne Register nur das Audit nachtragen (fail-closed).
         if (!commitTombstone(true)) {
-          throw new Error("tombstone audit write failed");
+          throw tombstoneAuditError();
         }
       } else {
         const backfill = backfillCommittedTombstone(registryDir, card, {
@@ -2864,6 +3062,7 @@ export function createEngine(host, config, testOptions = {}) {
           sourceOp: source,
           archiveRef: archivePath,
           previousVersion: String(card?.previousVersion || ""),
+          previousVersions,
         });
         // Audit IMMER schreiben (auch bei alreadyCommitted), damit ein zuvor
         // verschluckter Audit-Schreibfehler nicht dauerhaft unerfasst bleibt.
@@ -2874,21 +3073,20 @@ export function createEngine(host, config, testOptions = {}) {
           memoryId,
           canonicalOriginId: backfill.tombstone.canonicalOriginId,
           via,
-          query,
           archivePath,
           tombstoneId: backfill.tombstone.tombstoneId,
           result: backfill.alreadyCommitted ? "already_tombstoned" : "committed",
           timestamp: new Date().toISOString(),
         });
         if (!backfillAuditOk) {
-          throw new Error("tombstone audit write failed");
+          throw tombstoneAuditError();
         }
       }
       return { ok: true, alreadyTombstoned: true };
     }
     // Phase 2: committed erst nach bestätigter Mutation.
     if (!commitTombstone(Boolean(result?.alreadyTombstoned))) {
-      throw new Error("tombstone audit write failed");
+      throw tombstoneAuditError();
     }
     return { ok: true, alreadyTombstoned: Boolean(result?.alreadyTombstoned) };
   }
@@ -2900,9 +3098,14 @@ export function createEngine(host, config, testOptions = {}) {
     ];
   }
 
-  function isExpectedMergeReplacement(entry, replacementId, candidateId, expectedEntry, expectedCandidate) {
-    if (!canUseForAutomation(entry) || entry.id !== replacementId || entry.text !== expectedEntry.text || hasMessageProvenance(entry)) return false;
-    if (entry.status && entry.status !== "active") return false;
+  // settled: the original is already gone, nothing is left to mutate. Settings
+  // which hide a type today do not undo a merge that has happened.
+  function isExpectedMergeReplacement(entry, replacementId, candidateId, expectedEntry, expectedCandidate, { settled = false } = {}) {
+    if (!settled && !(automaticStoreRow(entry) && ordinaryStoreRow(expectedCandidate))) return false;
+    if (!isCurrentMemoryRow(entry) || !isReviewMemory(entry) || !sameRetention(entry, expectedEntry) || entry.id !== replacementId || entry.text !== expectedEntry.text || hasMessageProvenance(entry)) return false;
+    if ((entry.type || "memory") !== (expectedEntry.type || "memory")) return false;
+    if (isConfirmedValue(entry.confirmed) !== isConfirmedValue(expectedEntry.confirmed)) return false;
+    if (entry.sensitivity !== expectedEntry.sensitivity || entry.sensitivitySource !== expectedEntry.sensitivitySource) return false;
     if ((entry.sessionKey || "") !== (expectedEntry.sessionKey || "")) return false;
     const stableFields = [
       "agentId",
@@ -2932,14 +3135,17 @@ export function createEngine(host, config, testOptions = {}) {
   }
 
   function isExpectedMergeCandidate(entry, expectedEntry, candidateId, accessCtx) {
-    if (!entry || entry.id !== candidateId || entry.text !== expectedEntry.text) return false;
+    if (!entry || entry.id !== candidateId || entry.text !== expectedEntry.text
+        || protectedFromMerge(entry) || !sameRetention(entry, expectedEntry)) return false;
+    if ((entry.type || "memory") !== (expectedEntry.type || "memory")) return false;
+    if (isConfirmedValue(entry.confirmed) !== isConfirmedValue(expectedEntry.confirmed)) return false;
     if ((entry.sourceMessageId || "") !== (expectedEntry.sourceMessageId || "")) return false;
     if (groupSpeakerKey(entry)) return false;
     if (entry.status && entry.status !== "active") return false;
     if (!hasEquivalentEpistemicMetadata(entry, expectedEntry)) return false;
     if (stableValidTimeValue(entry.validFrom) !== stableValidTimeValue(expectedEntry.validFrom)) return false;
     if (stableValidTimeValue(entry.validUntil) !== stableValidTimeValue(expectedEntry.validUntil)) return false;
-    return candidateVisibleForStore({ entry }, accessCtx);
+    return candidateVisibleForStore({ entry }, accessCtx, true);
   }
 
   function runDurableMergeQueued(queueKey, operation) {
@@ -2949,14 +3155,14 @@ export function createEngine(host, config, testOptions = {}) {
         // The predecessor already delivered its own failure. Keep the key
         // usable for the next independent attempt and make the continuation
         // visible without propagating the old rejection into the new work.
-        host.logger.debug(`memory-lancedb-namespaced: durable merge predecessor failed for ${queueKey}: ${describeError(predecessorErr)}`);
+        host.logger.debug(`memory-lancedb-namespaced: durable merge predecessor failed for ${queueKey}`);
       })
       .then(operation);
     const settlementTail = operationPromise.catch(async (error) => {
       const settlement = await waitForTimeoutSettlement(error);
       if (settlement.status === "rejected") {
         host.logger.debug(
-          `memory-lancedb-namespaced: durable merge late settlement failed for ${queueKey}: ${describeError(settlement.error)}`,
+          `memory-lancedb-namespaced: durable merge late settlement failed for ${queueKey}`,
         );
       }
     });
@@ -2966,11 +3172,347 @@ export function createEngine(host, config, testOptions = {}) {
         if (durableMergeQueues.get(queueKey) === settlementTail) durableMergeQueues.delete(queueKey);
       },
       (trackingError) => {
-        host.logger.warn(`memory-lancedb-namespaced: durable merge settlement tracking failed for ${queueKey}: ${describeError(trackingError)}`);
+        host.logger.warn(`memory-lancedb-namespaced: durable merge settlement tracking failed for ${queueKey}`);
         if (durableMergeQueues.get(queueKey) === settlementTail) durableMergeQueues.delete(queueKey);
       },
     );
     return operationPromise;
+  }
+
+  // Keep exactly the comparison inputs, without vectors or Arrow/BigInt values.
+  function reviewMergeSnapshot(row) {
+    const fields = ["id", "text", "type", "memoryKind", "sourceMessageId", "sessionKey", "agentId", "storedBy", "workspaceId",
+      "workspaceKey", "scope", "ownerUserId", "sourceUrl", "evidenceQuote", "epistemicStatus", "sensitivity", "sensitivitySource",
+      "epistemicStatusActor", "epistemicStatusReason", "previousEpistemicStatus"];
+    const snapshot = Object.fromEntries(fields.map(key => [key, row[key]]));
+    snapshot.confirmed = isConfirmedValue(row.confirmed);
+    for (const key of ["epistemicStatusUpdatedAt", "validFrom", "validUntil", "expiresAt"]) snapshot[key] = stableValidTimeValue(row[key]);
+    return snapshot;
+  }
+
+  // An interrupted synthesis follows today's policy before its original goes.
+  // Comparing both texts is not enough: the approved input may differ from both.
+  const mayReplaceOriginal = mergePolicy === "semantic";
+
+  const digest = receiptDigest;
+  const storeRoute = agentId => digest(pool.authoritativeRouteDescriptor(agentId));
+  const automaticStoreRow = row => ordinaryStoreRow(row) && canUseForAutomation(row);
+
+  // Three independent answers: does the receipt prove this row, is the row
+  // still valid for this requester, and may automation continue with it?
+  function receiptState(row, proof, memoryCtx, target) {
+    const recorded = recordedRow(row, proof);
+    const current = !!row && !row.hardDeleted && (!row.memoryKind || row.memoryKind === "memory") && isCurrentMemoryRow(row)
+      && checkAccess(memoryCtx, row).allowed && compatibleStoreBinding(row, target, memoryCtx);
+    return { recorded, current, automatic: current && automaticStoreRow(row) };
+  }
+
+  function archiveDigest(path, id) {
+    const body = readFileSync(resolveInside(dirname(path), path), "utf8");
+    if (JSON.parse(body).id !== id) throw new Error("Merge archive mismatch");
+    return digest(body);
+  }
+
+  function mergeAudit(workspaceDir, candidateId, key) {
+    const file = resolveInside(workspaceDir, ".adaptive-learning", "destructive-ops.jsonl");
+    if (!existsSync(file)) return {};
+    const events = readLoggedEvents(file, key, host.logger);
+    return {
+      done: events.some(op => op.source === "memory_store_merge" && op.event === "memory.deleted"
+        && op.memoryId === candidateId && op.idempotencyKey === key),
+      intent: events.findLast(op => op.source === "memory_store_merge_intent" && op.event === "memory.delete_pending"
+        && op.candidateId === candidateId && op.idempotencyKey === key),
+    };
+  }
+
+  function repairMergeAudit(dir, agentId, row, merge) {
+    const { idempotencyKey, archivePath, original } = merge;
+    const candidateId = safeUuid(original.id);
+    const { done, intent } = mergeAudit(dir, candidateId, idempotencyKey);
+    if (done) return;
+    if (!intent || intent.agentId !== agentId || intent.route !== storeRoute(agentId)
+        || intent.replacementId !== row.id || !recordedRow(row, { hash: intent.replacementHash, merge: candidateId })
+        || intent.archiveHash !== archiveDigest(archivePath, candidateId)
+        || !appendDestructiveOpLog(dir, { event: "memory.deleted", source: "memory_store_merge",
+          agentId, memoryId: candidateId, replacementId: row.id, idempotencyKey, recovered: 1, timestamp: Date.now() })) {
+      throw new Error("Review merge audit missing");
+    }
+  }
+
+  function mergeCurationRecorded(dir, row, intent) {
+    const file = resolveInside(dir, ".adaptive-learning", "curation-log.jsonl");
+    return existsSync(file) && readLoggedEvents(file, row.id, host.logger)
+      .some(op => op.event === "memory.merged" && op.memoryId === row.id && op.relatedId === intent.candidateId);
+  }
+
+  function finishOrdinaryMerge(dir, agentId, row, intent, workspaceKey) {
+    if (!dir || intent.ordinary !== 1 || mergeCurationRecorded(dir, row, intent)) return;
+    if (intent.promote === 1 && automaticStoreRow(row) && !isUserBoundKnowledgeSource(row)) {
+      trackKnowledgePending(dir, { sourceAgent: agentId, memoryId: row.id, category: row.category, importance: row.importance }, row, workspaceKey);
+    }
+    appendCurationLog(dir, agentId, {
+      event: "memory.merged", timestamp: new Date().toISOString(), agentId, memoryId: row.id, relatedId: intent.candidateId,
+    });
+  }
+
+  // An ordinary tool merge has no bundle. A subsequent duplicate hit on
+  // its replacement can close an interrupted audit using the same evidence.
+  async function recoverDuplicateAudit(db, dir, agentId, row, workspaceKey) {
+    if (!dir || !row.mergedFrom || row.mergedFrom === "[]") return;
+    const file = resolveInside(dir, ".adaptive-learning", "destructive-ops.jsonl");
+    if (!existsSync(file)) return;
+    const op = readLoggedEvents(file, row.id, host.logger).findLast(event => event.source === "memory_store_merge_intent"
+        && event.agentId === agentId && event.replacementId === row.id && event.route === storeRoute(agentId));
+    if (!op) return;
+    const candidateId = safeUuid(op.candidateId);
+    const { done } = mergeAudit(dir, candidateId, op.idempotencyKey);
+    if (done && (op.ordinary !== 1 || mergeCurationRecorded(dir, row, op))) return;
+    await withMemoryWriteLock([candidateId, row.id].map(id => db.writeKey(id)), async () => {
+      if (await db.getById(candidateId)) return;
+      const saved = await db.getById(row.id);
+      if (!recordedRow(saved, { hash: op.replacementHash, merge: candidateId }) || !ordinaryStoreRow(saved) || !isCurrentMemoryRow(saved)) throw new Error("Merge audit mismatch");
+      if (done) return finishOrdinaryMerge(dir, agentId, saved, op, workspaceKey);
+      const archives = resolveInside(resolveDefaultArchiveDir(), safeAgentId(agentId));
+      const name = readdirSync(archives).find(name => name.endsWith("-" + candidateId + ".json")
+        && archiveDigest(resolveInside(archives, name), candidateId) === op.archiveHash);
+      if (!name) throw new Error("Merge archive missing");
+      repairMergeAudit(dir, agentId, saved, {
+        original: { id: candidateId }, archivePath: resolveInside(archives, name), idempotencyKey: op.idempotencyKey,
+      });
+      finishOrdinaryMerge(dir, agentId, saved, op, workspaceKey);
+    });
+  }
+
+  function preservesUserBinding(entry, ownerUserId) {
+    return !entry || !isUserBoundKnowledgeSource(entry) || (ownerUserId && entry.ownerUserId === ownerUserId);
+  }
+
+  function verifyAndDeleteMergeOriginal(options) {
+    const { db, authoritativeCandidate, mergedEntry } = options;
+    return withMemoryWriteLock([authoritativeCandidate.id, mergedEntry.id].map(id => db.writeKey?.(id) || id),
+      () => finishLockedMerge(options));
+  }
+
+  async function finishLockedMerge({
+    db, agentId, accessCtx, workspaceDir, authoritativeCandidate, mergedEntry, archivePath, idempotencyKey, replacementOwnerUserId,
+    privateReview = false, onCommit, promote, workspaceKey,
+  }) {
+    const candidateId = safeUuid(authoritativeCandidate.id);
+    const replacementId = safeUuid(mergedEntry.id);
+    if (!mayReplaceOriginal) throw new Error("Merge policy keeps both memories");
+    let verifiedReplacement;
+    try {
+      verifiedReplacement = await db.getById(replacementId);
+    } catch (verificationErr) {
+      host.logger.warn(`memory-lancedb-namespaced: durable merge verification read failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId}`);
+      throw verificationErr;
+    }
+    if (!isExpectedMergeReplacement(verifiedReplacement, replacementId, candidateId, mergedEntry, authoritativeCandidate)) {
+      const verificationErr = new Error(`merge replacement verification failed for ${replacementId}`);
+      host.logger.warn(`memory-lancedb-namespaced: durable merge verification failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId}: reason=verification-failed`);
+      throw verificationErr;
+    }
+
+    let candidateBeforeDelete;
+    try {
+      candidateBeforeDelete = await db.getById(candidateId);
+    } catch (revalidationErr) {
+      host.logger.warn(`memory-lancedb-namespaced: durable merge pre-delete revalidation read failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId}`);
+      throw revalidationErr;
+    }
+    const target = { ...mergedEntry, workspaceIdentity: mergedEntry.workspaceId || mergedEntry.workspaceKey || "" };
+    if (!candidateBeforeDelete || rowDigest(candidateBeforeDelete) !== rowDigest(authoritativeCandidate)
+        || !compatibleStoreBinding(candidateBeforeDelete, target, accessCtx)
+        || !preservesUserBinding(candidateBeforeDelete, replacementOwnerUserId)
+        || !isExpectedMergeCandidate(candidateBeforeDelete, authoritativeCandidate, candidateId, accessCtx)) {
+      const staleErr = new Error("stale merge candidate changed before original deletion");
+      host.logger.warn(`memory-lancedb-namespaced: durable merge pre-delete revalidation failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId}: reason=stale-candidate-pre-delete`);
+      throw staleErr;
+    }
+
+    // Re-read the replacement after the last asynchronous source check.
+    // Other engine/command mutations of either ID share the lock above.
+    const finalRow = await db.getById(replacementId);
+    if (!isExpectedMergeReplacement(finalRow, replacementId, candidateId, mergedEntry, authoritativeCandidate)
+        || !isCurrentMemoryRow(candidateBeforeDelete)
+        || synthesisSensitivity([candidateBeforeDelete, mergedEntry], mergedEntry.text, sensitivityStore).sensitivity !== mergedEntry.sensitivity) {
+      throw new Error("Merge replacement verification failed before deletion");
+    }
+    const intent = {
+      event: "memory.delete_pending", source: "memory_store_merge_intent", agentId,
+      candidateId, replacementId, idempotencyKey, route: storeRoute(agentId),
+      ordinary: Number(!privateReview), promote: Number(!!promote),
+      archiveHash: archiveDigest(archivePath, candidateId), replacementHash: rowDigest(finalRow), timestamp: Date.now(),
+    };
+    if (!appendDestructiveOpLog(workspaceDir, intent)) throw new Error("Merge deletion audit unavailable");
+    try {
+      await deleteWithAuditContinuation({
+        db,
+        memoryId: candidateId,
+        workspaceDir,
+        logEntry: {
+          event: "memory.deleted",
+          source: "memory_store_merge",
+          agentId,
+          via: "merge",
+          ...(privateReview ? { replacementId } : { archivePath }),
+          idempotencyKey,
+          timestamp: new Date().toISOString(),
+        },
+        onCommit: () => {
+          finishOrdinaryMerge(workspaceDir, agentId, finalRow, intent, workspaceKey);
+          onCommit?.();
+        },
+        onLateFailure: () => {
+          host.logger.warn(`memory-lancedb-namespaced: durable merge late delete failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId}`);
+        },
+      });
+    } catch (deleteErr) {
+      host.logger.warn(`memory-lancedb-namespaced: durable merge delete failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId}`);
+      throw deleteErr;
+    }
+  }
+
+  function importPath(key) {
+    if (!/^[a-f0-9]{64}$/.test(key)) throw new Error("Invalid review import key");
+    return resolveInside(baseDbPath, ".plur1bus-authority", "imports", key + ".json");
+  }
+
+  function readImport(path, key) {
+    if (!path) return null;
+    let record;
+    try {
+      record = JSON.parse(readFileSync(path, "utf8"));
+    } catch (error) {
+      if (error.code === "ENOENT") return null;
+      throw new Error("Cannot read review import");
+    }
+    if (record.key !== key || !record.hash || !safeUuid(record.id)) throw new Error("Invalid review import");
+    return record;
+  }
+
+  function saveImport(path, record, status) {
+    writeFileAtomicSync(path, JSON.stringify({ ...record, status }));
+  }
+
+  function ownsImport(item, record) {
+    const proof = item.pendingWrite;
+    return record && record.transaction === proof.transaction && record.id === item.pendingMemoryId
+      && record.hash === proof.hash && record.route === proof.route;
+  }
+
+  async function recoverReviewWrite(item, memoryCtx, policy, workspaceKey, keepBoth) {
+    if (!mutationAllowed(policy, "review_write")) throw new Error("Review recovery suspended");
+    const proof = item.pendingWrite;
+    const path = proof?.key && importPath(proof.key);
+    const lock = path && acquireJobLock(path + ".lock");
+    try {
+      const prior = path && readImport(path, proof.key);
+      const owns = ownsImport(item, prior);
+      let state = await inspectReviewWrite(item, memoryCtx);
+      if (typeof state !== "string") {
+        if (!mutationAllowed(policy, "memory_write") || !mutationAllowed(policy, "knowledge_write")) return "repair";
+        const { dir, row, merge, promotion } = state;
+        if (merge) repairMergeAudit(dir, memoryCtx.agentId, row, merge);
+        if (promotion && automaticStoreRow(row)) trackKnowledgePending(dir, promotion, row, workspaceKey);
+        state = "applied";
+      }
+      if (state === "conflict" && keepBoth) {
+        if (path && !owns) throw new Error("Review import changed");
+        keepBoth();
+        if (owns) saveImport(path, prior, "kept_both");
+      } else if (owns && prior.status === "pending") {
+        // Absence permits another package to take over. A retry must reclaim
+        // the exact reservation before it can insert its prepared row.
+        if (state === "applied") saveImport(path, prior, "complete");
+        else if (["missing", "prepared", "blocked"].includes(state)) saveImport(path, prior, "absent");
+      }
+      return state;
+    } catch (err) {
+      await waitForTimeoutSettlement(err);
+      throw err;
+    } finally { releaseJobLock(lock); }
+  }
+
+  async function inspectReviewWrite(item, memoryCtx) {
+    const agentId = memoryCtx.agentId;
+    const proof = item.pendingWrite;
+    if (proof && proof.route !== storeRoute(agentId)) throw new Error("Review storage route changed");
+    return pool.withAuthoritativeReadDb(agentId, async db => {
+      const id = safeUuid(item.pendingMemoryId);
+      const row = await db.getById(id);
+      const merge = item.pendingMerge;
+      if (!row) {
+        if (!proof) throw new Error("Review storage route unknown");
+        return merge ? "prepared" : "missing";
+      }
+      if (!checkAccess(memoryCtx, row).allowed) throw new Error("Review write is inaccessible");
+      if (row.hardDeleted || !isCurrentMemoryRow(row)) return "blocked";
+      // The service only inspects evidence. Keep any repair bound to the
+      // original workspace and leave the receipt pending until apply.
+      const dir = proof?.workspaceDir || memoryCtx.workspaceDir || await host.workspaceDir(agentId);
+      if (merge || proof?.promotion) {
+        const owner = resolveMemoryRequestContext({ agentId, workspaceDir: dir }, { workspaceAliases: memoryWorkspaceAliases });
+        if (!dir || owner.workspaceDir !== dir || owner.workspaceIdentity !== memoryCtx.workspaceIdentity) {
+          throw new Error("Review workspace changed");
+        }
+      }
+      if (!merge) {
+        if (!proof && row.mergedFrom && row.mergedFrom !== "[]") throw new Error("Missing review merge receipt");
+        if (proof && !recordedRow(row, proof)) throw new Error("Review write changed");
+        if (!automaticStoreRow(row)) return "applied";
+      } else {
+        const candidateId = safeUuid(merge.original.id);
+        const original = await db.getById(candidateId);
+        const verified = proof ? recordedRow(row, { hash: proof.hash, merge: candidateId }) : row;
+        if (!verified || merge.replacement.id !== id || !isExpectedMergeReplacement(verified, id, candidateId, merge.replacement, merge.original, { settled: !original })) {
+          throw new Error("Review merge verification failed");
+        }
+        if (original) {
+          if (!checkAccess(memoryCtx, original).allowed) throw new Error("Review source is inaccessible");
+          if (verified !== row || !mayReplaceOriginal || !isCurrentMemoryRow(original) || !ordinaryStoreRow(original) || protectedFromMerge(original)
+              || rowDigest(original) !== rowDigest(merge.original)
+              || !hasEquivalentEpistemicMetadata(original, merge.original)
+              || synthesisSensitivity([original, row], row.text, sensitivityStore).sensitivity !== row.sensitivity) return "conflict";
+          return "merge";
+        }
+        const { done, intent } = mergeAudit(dir, candidateId, merge.idempotencyKey);
+        if ((!done || verified !== row) && (!intent || intent.agentId !== agentId || intent.route !== storeRoute(agentId)
+            || intent.replacementId !== id || intent.replacementHash !== rowDigest(verified)
+            || (!done && intent.archiveHash !== archiveDigest(merge.archivePath, candidateId)))) return "conflict";
+      }
+      if (merge || proof?.promotion) return { dir, row, merge, promotion: proof?.promotion };
+      return "applied";
+    });
+  }
+
+  function insertMerge(db, source, replacement, accessCtx, inputText, onBeforeStore = null) {
+    const keys = [source.id, replacement.id].map(id => db.writeKey?.(id) || id);
+    return withMemoryWriteLock(keys, async () => {
+      const current = await db.getById(source.id);
+      const target = { ...replacement, workspaceIdentity: replacement.workspaceId || replacement.workspaceKey || "" };
+      if (!isExpectedMergeCandidate(current, source, source.id, accessCtx) || rowDigest(current) !== rowDigest(source)
+          || !compatibleStoreBinding(current, target, accessCtx)) {
+        throw Object.assign(new Error("stale merge candidate"), { stalePrepared: true });
+      }
+      const beforeInsert = () => {
+        if (!isCurrentMemoryRow(current) || synthesisSensitivity([current, replacement], replacement.text, sensitivityStore)
+            .sensitivity !== replacement.sensitivity) {
+          throw Object.assign(new Error("stale merge candidate sensitivity"), { stalePrepared: true });
+        }
+        for (const text of [inputText, replacement.text]) {
+          if (findBlockingTombstoneForCapture(baseDbPath, { ...target, text })) {
+            throw Object.assign(new Error("tombstone_blocked"), { action: "tombstone_blocked" });
+          }
+        }
+      };
+      beforeInsert();
+      // Keep onBeforeStore() ahead of db.store so custom/mocked store overrides
+      // that fail mid-write preserve pending recovery; real MemoryDB.store tags
+      // every pre-insert failure with `err.preInsert = true` for rollback.
+      if (typeof onBeforeStore === "function") onBeforeStore();
+      return db.store(replacement, { beforeInsert });
+    });
   }
 
   async function withDurableMerge({
@@ -2982,15 +3524,14 @@ export function createEngine(host, config, testOptions = {}) {
     workspaceDir,
     writeKey,
     prepareReplacement,
+    reviewWrite, inputText, onCommit, promote, workspaceKey,
   }) {
     const candidateId = safeUuid(selectedCandidate?.entry?.id);
     const selectedText = selectedCandidate?.entry?.text;
     const queueKey = JSON.stringify([agentId, candidateId]);
-    const preservesUserBinding = (entry) => !entry || !isUserBoundKnowledgeSource(entry)
-      || (replacementOwnerUserId && entry.ownerUserId === replacementOwnerUserId);
     return runDurableMergeQueued(queueKey, async () => {
       const authoritativeCandidate = await db.getById(candidateId);
-      if (!preservesUserBinding(authoritativeCandidate)) return null;
+      if (!preservesUserBinding(authoritativeCandidate, replacementOwnerUserId)) return null;
       if (!isExpectedMergeCandidate(authoritativeCandidate, selectedCandidate.entry, candidateId, accessCtx)) {
         const staleErr = new Error("merge candidate is stale, no longer active, or no longer authorized");
         host.logger.warn(`memory-lancedb-namespaced: durable merge revalidation failed for agent=${agentId} candidate=${candidateId}: reason=stale-candidate`);
@@ -3006,10 +3547,10 @@ export function createEngine(host, config, testOptions = {}) {
       try {
         candidateAfterPreparation = await db.getById(candidateId);
       } catch (revalidationErr) {
-        host.logger.warn(`memory-lancedb-namespaced: durable merge post-prepare revalidation read failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId}: ${describeError(revalidationErr)}`);
+        host.logger.warn(`memory-lancedb-namespaced: durable merge post-prepare revalidation read failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId}`);
         throw revalidationErr;
       }
-      if (!preservesUserBinding(candidateAfterPreparation)
+      if (!preservesUserBinding(candidateAfterPreparation, replacementOwnerUserId)
           || !isExpectedMergeCandidate(candidateAfterPreparation, authoritativeCandidate, candidateId, accessCtx)) {
         const staleErr = new Error("stale merge candidate changed during replacement preparation");
         host.logger.warn(`memory-lancedb-namespaced: durable merge post-prepare revalidation failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId}: reason=stale-candidate-post-prepare`);
@@ -3022,60 +3563,16 @@ export function createEngine(host, config, testOptions = {}) {
       try {
         archivePath = archiveCard(authoritativeCandidate, agentId);
       } catch (archiveErr) {
-        host.logger.warn(`memory-lancedb-namespaced: durable merge archive failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId} archive=${archivePath || "unwritten"}: ${describeError(archiveErr)}`);
+        host.logger.warn(`memory-lancedb-namespaced: durable merge archive failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId}`);
         throw archiveErr;
       }
 
       const finishDurableMerge = async () => {
-        let verifiedReplacement;
-        try {
-          verifiedReplacement = await db.getById(replacementId);
-        } catch (verificationErr) {
-          host.logger.warn(`memory-lancedb-namespaced: durable merge verification read failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId} archive=${archivePath}: ${describeError(verificationErr)}`);
-          throw verificationErr;
-        }
-        if (!isExpectedMergeReplacement(verifiedReplacement, replacementId, candidateId, mergedEntry, authoritativeCandidate)) {
-          const verificationErr = new Error(`merge replacement verification failed for ${replacementId}`);
-          host.logger.warn(`memory-lancedb-namespaced: durable merge verification failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId} archive=${archivePath}: reason=verification-failed`);
-          throw verificationErr;
-        }
-
-        let candidateBeforeDelete;
-        try {
-          candidateBeforeDelete = await db.getById(candidateId);
-        } catch (revalidationErr) {
-          host.logger.warn(`memory-lancedb-namespaced: durable merge pre-delete revalidation read failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId} archive=${archivePath}: ${describeError(revalidationErr)}`);
-          throw revalidationErr;
-        }
-        if (!preservesUserBinding(candidateBeforeDelete)
-            || !isExpectedMergeCandidate(candidateBeforeDelete, authoritativeCandidate, candidateId, accessCtx)) {
-          const staleErr = new Error("stale merge candidate changed before original deletion");
-          host.logger.warn(`memory-lancedb-namespaced: durable merge pre-delete revalidation failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId} archive=${archivePath}: reason=stale-candidate-pre-delete`);
-          throw staleErr;
-        }
-
-        try {
-          await deleteWithAuditContinuation({
-            db,
-            memoryId: candidateId,
-            workspaceDir,
-            logEntry: {
-              event: "memory.deleted",
-              source: "memory_store_merge",
-              agentId,
-              via: "merge",
-              archivePath,
-              idempotencyKey,
-              timestamp: new Date().toISOString(),
-            },
-            onLateFailure: (lateDeleteError) => {
-              host.logger.warn(`memory-lancedb-namespaced: durable merge late delete failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId} archive=${archivePath}: ${describeError(lateDeleteError)}`);
-            },
-          });
-        } catch (deleteErr) {
-          host.logger.warn(`memory-lancedb-namespaced: durable merge delete failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId} archive=${archivePath}: ${describeError(deleteErr)}`);
-          throw deleteErr;
-        }
+        await verifyAndDeleteMergeOriginal({
+          db, agentId, accessCtx, workspaceDir, authoritativeCandidate, mergedEntry, archivePath, idempotencyKey,
+          replacementOwnerUserId, privateReview: Boolean(reviewWrite), workspaceKey, promote: promote?.(mergedEntry),
+          onCommit: () => onCommit?.({ ...prepared, authoritativeCandidate }),
+        });
         return { ...prepared, authoritativeCandidate, archivePath, idempotencyKey };
       };
 
@@ -3083,30 +3580,36 @@ export function createEngine(host, config, testOptions = {}) {
       try {
         existingReplacement = await db.getById(replacementId);
       } catch (idempotencyReadError) {
-        host.logger.warn(`memory-lancedb-namespaced: durable merge idempotency read failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId}: ${describeError(idempotencyReadError)}`);
+        host.logger.warn(`memory-lancedb-namespaced: durable merge idempotency read failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId}`);
         throw idempotencyReadError;
       }
+      if (existingReplacement && !isExpectedMergeReplacement(existingReplacement, replacementId, candidateId, mergedEntry, authoritativeCandidate)) {
+        throw new Error(`durable merge idempotency collision for ${replacementId}`);
+      }
+      reviewWrite?.prepare(mergedEntry.id, {
+        kind: "merge", original: reviewMergeSnapshot(authoritativeCandidate),
+        replacement: reviewMergeSnapshot(mergedEntry), archivePath, idempotencyKey,
+        prepared: { ...mergedEntry, vector: undefined },
+      }, mergedEntry);
       if (existingReplacement) {
-        if (!isExpectedMergeReplacement(existingReplacement, replacementId, candidateId, mergedEntry, authoritativeCandidate)) {
-          throw new Error(`durable merge idempotency collision for ${replacementId}`);
-        }
+        reviewWrite?.markWriteAttempted?.();
         return finishDurableMerge();
       }
 
       try {
-        await db.store(mergedEntry);
+        await insertMerge(db, authoritativeCandidate, mergedEntry, accessCtx, inputText, () => reviewWrite?.markWriteAttempted?.());
       } catch (storeErr) {
-        if (storeErr instanceof TimeoutError && storeErr.settlement) {
+        if (storeErr instanceof TimeoutError && storeErr.settlement && storeErr.label.startsWith("MemoryDB.store")) {
           const rawStoreSettlement = storeErr.settlement;
           storeErr.settlement = rawStoreSettlement.then(
             () => finishDurableMerge(),
             (lateStoreError) => {
-              host.logger.warn(`memory-lancedb-namespaced: durable merge late store failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId} archive=${archivePath}: ${describeError(lateStoreError)}`);
+              host.logger.warn(`memory-lancedb-namespaced: durable merge late store failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId}`);
               throw lateStoreError;
             },
           );
         }
-        host.logger.warn(`memory-lancedb-namespaced: durable merge store failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId} archive=${archivePath}: ${describeError(storeErr)}`);
+        host.logger.warn(`memory-lancedb-namespaced: durable merge store failed for agent=${agentId} candidate=${candidateId} replacement=${replacementId}`);
         throw storeErr;
       }
 
@@ -3144,9 +3647,123 @@ export function createEngine(host, config, testOptions = {}) {
       maxTextPreviewChars: traceCfg.maxTextPreviewChars ?? 160,
       maxCandidates: traceCfg.maxCandidates ?? 50,
     });
+    const receipt = storeCtx.privateReview ? storeCtx.reviewWrite : null;
+    // The protected binding is stable across packages, including :main
+    // sessions which cannot prove a chat for ordinary candidate selection.
+    const key = receipt && digest([storeAgentId, memoryCtx.workspaceIdentity, memoryCtx.userPrincipal,
+      memoryCtx.conversationPrincipal, memoryCtx.sessionKey, scope, ownerUserId, params.approvedPayloadHash, params.text]);
+    const binding = key && importPath(key);
+    const transaction = receipt?.transaction;
+    let importLock, late, reservedId, writeAttempted = false;
     try {
+      if (binding) importLock = acquireJobLock(binding + ".lock");
       return await pool.withWriteDb(storeAgentId, async (storeDb) => {
+      const route = receipt && storeRoute(storeAgentId);
+      const record = readImport(binding, key);
+      // A new transaction may take over an authoritatively absent insert.
+      // An existing receipt still has to prove its own route and ID.
+      const prior = record?.status === "absent" && !receipt?.pendingId && !receipt?.resumeMerge ? null : record;
+      const closed = ["complete", "kept_both"].includes(prior?.status);
+      if (prior && prior.route !== route && !closed) throw new Error("Review storage route changed");
+      if (receipt?.proof?.key && receipt.proof.key !== key) throw new Error("Review import changed");
+      if (prior?.status === "pending" && prior.transaction !== transaction && prior.merge) {
+        throw new Error("Review merge pending");
+      }
+      function completeImport(id) {
+        if (!binding) return;
+        const record = readImport(binding, key);
+        if (record?.id !== id || record.transaction !== transaction) throw new Error("Review import changed");
+        saveImport(binding, record, "complete");
+      }
+      const requestKey = !receipt && storeRequestKey(baseDbPath, pool.authoritativeRouteDescriptor?.(storeAgentId), memoryCtx, ownershipFields, { ...params, scope });
+      return withStorePreparation(requestKey, async () => {
+      const reviewWrite = receipt && {
+        ...receipt,
+        markWriteAttempted() {
+          writeAttempted = true;
+        },
+        prepare(id, merge, entry) {
+          const proof = { key, transaction, route, hash: rowDigest(entry),
+            promotion: promotionFor(entry) };
+          receipt.prepare(id, merge, { ...proof, workspaceDir: memoryCtx.workspaceDir });
+          saveImport(binding, { id, ...proof, merge: !!merge }, "pending");
+          reservedId = id;
+          if (!merge) writeAttempted = true;
+        },
+      };
+      // A different package may have completed after absence was proven.
+      // In that case only the verified duplicate path below is allowed.
+      const takenOver = receipt?.resumeMerge && closed && prior.id !== receipt.pendingId;
+      if (receipt?.resumeMerge && !takenOver) {
+        const { original, replacement, archivePath, idempotencyKey, prepared } = receipt.resumeMerge;
+        if (prior && (prior.id !== replacement.id || prior.hash !== rowDigest(replacement)
+            || (prior.transaction && prior.transaction !== transaction) || !prior.merge || closed)) {
+          throw new Error("Review import changed");
+        }
+        if (!prior && !receipt.proof) throw new Error("Review merge reservation missing");
+        const candidateId = safeUuid(original.id);
+        let stalePrepared = false;
+        const releaseStalePreparedImport = () => {
+          const currentImport = readImport(binding, key);
+          if (currentImport?.id === replacement.id && currentImport.transaction === transaction && currentImport.status === "pending") {
+            saveImport(binding, currentImport, "absent");
+          }
+          stalePrepared = true;
+        };
+        const resume = async () => {
+          const existing = await storeDb.getById(replacement.id);
+          if (!existing) {
+            const current = await storeDb.getById(candidateId);
+            const target = prepared && { ...prepared, workspaceIdentity: ownershipFields.workspaceId };
+            if (!mayReplaceOriginal || !prepared || prepared.id !== replacement.id || rowDigest(prepared) !== rowDigest(replacement)
+                || !isExpectedMergeCandidate(current, original, candidateId, memoryCtx)
+                || rowDigest(current) !== rowDigest(original)
+                || !compatibleStoreBinding(current, target, memoryCtx)
+                || synthesisSensitivity([current, prepared], prepared.text, sensitivityStore).sensitivity !== prepared.sensitivity) {
+              releaseStalePreparedImport();
+              return;
+            }
+          }
+          saveImport(binding, { ...receipt.proof, key, transaction, id: replacement.id, merge: true }, "pending");
+          reservedId = replacement.id;
+          if (!existing) {
+            const input = prepareEmbeddingText(prepared.text, embeddingCleanTextCfg);
+            const vector = await embeddings.embed(input.text, { agentId: storeAgentId });
+            try {
+              await insertMerge(
+                storeDb,
+                original,
+                { ...prepared, vector, embeddingTextMode: input.mode },
+                memoryCtx,
+                params.text,
+                () => { writeAttempted = true; },
+              );
+              writeAttempted = true;
+            } catch (mergeErr) {
+              if (mergeErr?.stalePrepared) {
+                releaseStalePreparedImport();
+                return;
+              }
+              throw mergeErr;
+            }
+          } else {
+            writeAttempted = true;
+          }
+          await verifyAndDeleteMergeOriginal({
+            db: storeDb, agentId: storeAgentId, accessCtx: memoryCtx, workspaceDir: storeCtx.workspaceDir,
+            authoritativeCandidate: original, mergedEntry: replacement, archivePath, idempotencyKey,
+            replacementOwnerUserId: ownerUserId, privateReview: true,
+          });
+        };
+        await runDurableMergeQueued(JSON.stringify([storeAgentId, candidateId]), resume);
+        if (stalePrepared) return { details: { action: "prepared_merge_stale" } };
+        completeImport(replacement.id);
+        if (receipt.proof?.promotion) trackKnowledgePending(storeCtx.workspaceDir, receipt.proof.promotion, prepared || replacement, storeCtx.workspaceKey);
+        return { details: { action: "merged", id: replacement.id } };
+      }
       // 7.20.10: bereinigt einbetten, wörtlich speichern (lib/embedding-text.js).
+      const concurrent = pendingInsert(requestKey);
+      if (concurrent) return { details: { action: "duplicate", id: await concurrent }, content: [{ type: "text", text: "Similar memory already exists." }] };
       const storeEmbedInput = prepareEmbeddingText(params.text, embeddingCleanTextCfg);
       const vector = await embeddings.embed(storeEmbedInput.text, { agentId: storeAgentId });
       const categoryResult = params.category
@@ -3163,19 +3780,29 @@ export function createEngine(host, config, testOptions = {}) {
         origin,
       });
       const importance = importanceResult.importance;
+      function promotionFor(row) {
+        if (!storeCtx.workspaceDir || Number(row.expiresAt) > 0 || isUserBoundKnowledgeSource(row)
+            || !shouldPromoteMemory(category, row.importance, importanceResult.factQuality, schicht15MinImportance)) return null;
+        return { sourceAgent: storeAgentId, memoryId: row.id, category, importance: row.importance };
+      }
       addTraceStoreDecision(trace, {
         action: "importance_assessed",
         memoryId: null,
         reason: `category=${category} (${categoryReason}); importance=${importance.toFixed(2)}; ${importanceResult.importanceReason}`,
       });
       const expiresAt = params.ttl && TTL_MAP[params.ttl] ? Date.now() + TTL_MAP[params.ttl] : 0;
-      const storeAccessCtx = memoryCtx;
       const sourceUrl = typeof params.sourceUrl === "string" ? params.sourceUrl.slice(0, 500) : "";
-      const evidenceQuote = typeof params.evidenceQuote === "string" ? params.evidenceQuote.slice(0, 200) : "";
+      const evidenceQuote = typeof params.evidenceQuote === "string" ? sliceUtf16Safe(params.evidenceQuote, 0, 200) : "";
       // Phase 2 — Bi-Temporal Memory (§7): caller-supplied only, never
       // guessed/extracted from text. Unparseable/absent -> 0 (unknown).
       const { validFrom: capturedValidFrom, validUntil: capturedValidUntil } = normalizeCapturedValidityWindow(params, { logger: host.logger });
 
+      const storeTarget = { scope, agentId: storeAgentId, ownerUserId, workspaceIdentity: ownershipFields.workspaceId,
+        expiresAt, importance, origin, sourceUrl, evidenceQuote, validFrom: capturedValidFrom, validUntil: capturedValidUntil };
+      const storeAccessCtx = { ...memoryCtx, storeTarget };
+      const duplicateAllowed = hit => candidateVisibleForStore(hit, storeAccessCtx)
+        && !!findSafeDuplicateForValidity([hit], params.text, storeTarget);
+      const page = {};
       // 0. Tombstone-Block: eine gleichlautende, zuvor gelöschte Erinnerung im
       // selben autorisierten Scope darf nicht still reaktiviert werden.
       const blockingTombstone = findBlockingTombstoneForCapture(baseDbPath, {
@@ -3200,14 +3827,37 @@ export function createEngine(host, config, testOptions = {}) {
         };
       }
 
+      if (prior) {
+        const saved = await storeDb.getById(safeUuid(prior.id));
+        const { recorded, current, automatic } = receiptState(saved, { hash: prior.hash, merge: !!prior.merge }, memoryCtx, storeTarget);
+        // A closed receipt can follow its verified row across generations.
+        // An open merge still needs its unchanged replacement.
+        if (current && recorded && (closed || !prior.merge || recorded === saved)) {
+          if (prior.merge && !closed) {
+            const original = JSON.parse(saved.mergedFrom)[0];
+            if (await storeDb.getById(safeUuid(original))) throw new Error("Review merge pending");
+          }
+          if (prior.route !== route || !closed) saveImport(binding, { ...prior, route }, closed ? prior.status : "complete");
+          if (automatic && prior.promotion) trackKnowledgePending(storeCtx.workspaceDir, prior.promotion, saved, storeCtx.workspaceKey);
+          return { details: { action: "duplicate", id: saved.id } };
+        }
+        // The approved row was withdrawn or replaced since. Another package
+        // must not write its former content again.
+        if (saved && (saved.hardDeleted || !isCurrentMemoryRow({ ...saved, expiresAt: 0 }))) {
+          return { details: { action: "tombstone_blocked", id: saved.id } };
+        }
+        if (takenOver || prior.route !== route || (prior.status === "pending" && prior.transaction !== transaction)) {
+          throw new Error("Review import unresolved");
+        }
+      }
       // 1. Duplicate check
-      const existing = (await storeDb.findSimilar(vector, params.text, duplicateThreshold))
+      const existing = (await storeDb.findSimilar(vector, params.text, duplicateThreshold, duplicateAllowed, page))
         .filter((candidate) => candidateVisibleForStore(candidate, storeAccessCtx));
       if (existing.length > 0) {
         const safeDuplicate = findSafeDuplicateForValidity(
           existing,
           params.text,
-          { validFrom: capturedValidFrom, validUntil: capturedValidUntil },
+          storeTarget,
         );
         if (!safeDuplicate) {
           // Nothing went wrong here: a near-duplicate was found, merging was refused
@@ -3218,21 +3868,36 @@ export function createEngine(host, config, testOptions = {}) {
           host.logger.info(`[memory-merge-safety] high similarity but no safe duplicate; storing separately: ${describeText(params.text)}`);
           addTraceStoreDecision(trace, { action: "unsafe_duplicate_rejected", memoryId: existing[0].entry.id, reason: "high similarity but no safe duplicate" });
         } else {
-          if (storeCtx.workspaceDir) appendCurationLog(storeCtx.workspaceDir, storeAgentId, { event: "memory.rejected_duplicate", timestamp: new Date().toISOString(), agentId: storeAgentId, memoryId: safeDuplicate.entry.id, text: params.text.slice(0, 200), category, origin, reason: `duplicate_score:${safeDuplicate.score.toFixed(3)}`, relatedId: safeDuplicate.entry.id });
+          await recoverDuplicateAudit(storeDb, storeCtx.workspaceDir, storeAgentId, safeDuplicate.entry, storeCtx.workspaceKey);
+          if (storeCtx.workspaceDir && !storeCtx.privateReview) appendCurationLog(storeCtx.workspaceDir, storeAgentId, { event: "memory.rejected_duplicate", timestamp: new Date().toISOString(), agentId: storeAgentId, memoryId: safeDuplicate.entry.id, textLength: params.text.length, category, origin, reason: `duplicate_score:${safeDuplicate.score.toFixed(3)}`, relatedId: safeDuplicate.entry.id });
           addTraceStoreDecision(trace, { action: "safe_duplicate", memoryId: safeDuplicate.entry.id, reason: `duplicate_score:${safeDuplicate.score.toFixed(3)}` });
           return { content: [{ type: "text", text: "Similar memory already exists." }], details: { action: "duplicate", id: safeDuplicate.entry.id, decisionTrace: trace } };
         }
       }
 
+      // Keep 7.29.3 decision conflict detection independent of the review
+      // curation log when morning cards are disabled.
+      const checkDecisionConflict = category === "decision" && storeCtx.workspaceDir
+        && (!storeCtx.privateReview || cfg.review?.morningButtons === false);
       // 2. Merge check (+ conflict detection for decision category)
-      if ((experienceGate ? experienceGate.enabled(storeAgentId, "merging", mergingEnabled) : mergingEnabled) && mergingLlmCfg && mergingAutoApply) {
-        const mergeCandidateRaw = await storeDb.findMergeCandidate(vector, mergingThreshold, duplicateThreshold);
-        const mergeCandidate = candidateVisibleForStore(mergeCandidateRaw, storeAccessCtx) ? mergeCandidateRaw : null;
+      if (!reviewWrite?.pendingId && (experienceGate ? experienceGate.enabled(storeAgentId, "merging", mergingEnabled) : mergingEnabled) && mergingLlmCfg && mergingAutoApply) {
+        const mergeCandidate = await selectStoreMergeCandidate(storeDb, vector, mergingThreshold, duplicateThreshold,
+          page, candidateVisibleForStore, storeAccessCtx, params.text, trace, host.logger);
         if (mergeCandidate) {
           addTraceStoreDecision(trace, { action: "merge_candidate", memoryId: mergeCandidate.entry.id, reason: `merge_score:${mergeCandidate.score.toFixed(3)}` });
           const durableMerge = await withDurableMerge({
+            reviewWrite,
             db: storeDb,
             agentId: storeAgentId,
+            inputText: params.text,
+            workspaceKey: storeCtx.workspaceKey,
+            promote: row => !!promotionFor(row),
+            onCommit({ mergedEntry }) {
+              completeImport(mergedEntry.id);
+              if (storeCtx.privateReview && promotionFor(mergedEntry)) {
+                trackKnowledgePending(storeCtx.workspaceDir, promotionFor(mergedEntry), mergedEntry, storeCtx.workspaceKey);
+              }
+            },
             selectedCandidate: mergeCandidate,
             accessCtx: storeAccessCtx,
             replacementOwnerUserId: ownerUserId,
@@ -3274,9 +3939,9 @@ export function createEngine(host, config, testOptions = {}) {
                   });
                 }
               }
-              if (category === "decision" && storeCtx.workspaceDir && authoritativeCandidate.storedBy && authoritativeCandidate.storedBy !== storeAgentId) {
+              if (checkDecisionConflict && authoritativeCandidate.storedBy && authoritativeCandidate.storedBy !== storeAgentId) {
                 const mergeDecision = mergeResult?.merge === true ? "merged" : "stored_separately";
-                appendConflictLog(storeCtx.workspaceDir, { schemaVersion: 1, timestamp: new Date().toISOString(), newMemoryId: null, newAgentId: storeAgentId, newText: params.text.slice(0, 200), existingMemoryId: authoritativeCandidate.id, existingAgentId: authoritativeCandidate.storedBy, existingText: authoritativeCandidate.text.slice(0, 200), score: mergeCandidate.score, category, mergeDecision });
+                appendConflictLog(storeCtx.workspaceDir, { schemaVersion: 2, timestamp: new Date().toISOString(), newMemoryId: null, newAgentId: storeAgentId, newText: params.text, existingMemoryId: authoritativeCandidate.id, existingAgentId: authoritativeCandidate.storedBy, existingText: authoritativeCandidate.text, score: mergeCandidate.score, category, mergeDecision });
               }
               const minLen = Math.min(authoritativeCandidate.text.length, params.text.length);
               if (!(mergeResult?.merge === true && mergeResult.mergedText && mergeResult.mergedText.length > minLen)) {
@@ -3296,118 +3961,142 @@ export function createEngine(host, config, testOptions = {}) {
               const mergedEmbedInput = prepareEmbeddingText(mergeResult.mergedText, embeddingCleanTextCfg);
               const mergedVector = await embeddings.embed(mergedEmbedInput.text, { agentId: storeAgentId });
               const mergedValidTime = combineValidTimeForMerge(authoritativeCandidate, { validFrom: capturedValidFrom, validUntil: capturedValidUntil });
-              const mergedEntry = applyDynamicsDefaults({ id: replacementId, text: mergeResult.mergedText, summary: generateSummary(mergeResult.mergedText, summaryMaxWords), origin, vector: mergedVector, importance: mergedImportance, category, createdAt: Date.now(), mergedFrom: JSON.stringify(durableMergeLineage(authoritativeCandidate)), expiresAt, ...ownershipFields, ...durableMergeEpistemicMetadata(authoritativeCandidate), sourceTurnId: "", sourceMessageRole: "", sourceTimestamp: Date.now(), sourceUrl, evidenceQuote, scope, validFrom: mergedValidTime.validFrom, validUntil: mergedValidTime.validUntil, embeddingTextMode: mergedEmbedInput.mode, sensitivity: classifySensitivityByRules(mergeResult.mergedText).sensitivity, sensitivitySource: "rules" }, Date.now(), halfLifeOverrides, { flashbulbEncodingEnabled });
+              const criticalTypePatch = CRITICAL_TYPES.includes(authoritativeCandidate.type)
+                ? { type: authoritativeCandidate.type, confirmed: isConfirmedValue(authoritativeCandidate.confirmed) }
+                : {};
+              const mergedEntry = applyDynamicsDefaults({ id: replacementId, text: mergeResult.mergedText, summary: generateSummary(mergeResult.mergedText, summaryMaxWords), origin, vector: mergedVector, importance: mergedImportance, category, createdAt: Date.now(), mergedFrom: JSON.stringify(durableMergeLineage(authoritativeCandidate)), expiresAt, ...ownershipFields, ...durableMergeEpistemicMetadata(authoritativeCandidate), ...criticalTypePatch, sourceTurnId: "", sourceMessageRole: "", sourceTimestamp: Date.now(), sourceUrl, evidenceQuote, scope, validFrom: mergedValidTime.validFrom, validUntil: mergedValidTime.validUntil, embeddingTextMode: mergedEmbedInput.mode, ...synthesisSensitivity([authoritativeCandidate, { sensitivity: classifySensitivityByRules(params.text).sensitivity }], mergeResult.mergedText, sensitivityStore) }, Date.now(), halfLifeOverrides, { flashbulbEncodingEnabled });
               return { mergedEntry, mergeResult, mergedImportance };
             },
           });
           if (durableMerge) {
-            const { mergedEntry, mergeResult, mergedImportance, authoritativeCandidate } = durableMerge;
-            if (storeCtx.workspaceDir) appendCurationLog(storeCtx.workspaceDir, storeAgentId, { event: "memory.merged", timestamp: new Date().toISOString(), agentId: storeAgentId, memoryId: mergedEntry.id, text: mergeResult.mergedText.slice(0, 200), category, origin, reason: `merged_with:${authoritativeCandidate.id} (${mergeResult.reason || ""})`, relatedId: authoritativeCandidate.id });
-            if (storeCtx.workspaceDir && !isUserBoundKnowledgeSource(mergedEntry)
-                && shouldPromoteMemory(category, mergedImportance, importanceResult.factQuality, schicht15MinImportance)) {
-              trackKnowledgePending(storeCtx.workspaceDir, { sourceAgent: storeAgentId, memoryId: mergedEntry.id, category, importance: mergedImportance });
-            }
+            const { mergedEntry, authoritativeCandidate } = durableMerge;
             addTraceStoreDecision(trace, { action: "merge_allowed", memoryId: mergedEntry.id, reason: `merged_with:${authoritativeCandidate.id}` });
             return { content: [{ type: "text", text: `Memory merged [${category}|${origin}] (ID: ${mergedEntry.id})` }], details: { action: "merged", id: mergedEntry.id, decisionTrace: trace } };
           }
         }
-      } else if (category === "decision" && storeCtx.workspaceDir) {
+      } else if (checkDecisionConflict) {
         try {
           const conflictCandidateRaw = await storeDb.findMergeCandidate(vector, mergingThreshold, duplicateThreshold);
-          const conflictCandidate = candidateVisibleForStore(conflictCandidateRaw, storeAccessCtx) ? conflictCandidateRaw : null;
+          const conflictCandidate = candidateVisibleForStore(conflictCandidateRaw, memoryCtx) ? conflictCandidateRaw : null;
           if (conflictCandidate && conflictCandidate.entry.storedBy && conflictCandidate.entry.storedBy !== storeAgentId) {
-            appendConflictLog(storeCtx.workspaceDir, { schemaVersion: 1, timestamp: new Date().toISOString(), newMemoryId: null, newAgentId: storeAgentId, newText: params.text.slice(0, 200), existingMemoryId: conflictCandidate.entry.id, existingAgentId: conflictCandidate.entry.storedBy, existingText: conflictCandidate.entry.text.slice(0, 200), score: conflictCandidate.score, category, mergeDecision: "no_merge_llm_call" });
+            appendConflictLog(storeCtx.workspaceDir, { schemaVersion: 2, timestamp: new Date().toISOString(), newMemoryId: null, newAgentId: storeAgentId, newText: params.text, existingMemoryId: conflictCandidate.entry.id, existingAgentId: conflictCandidate.entry.storedBy, existingText: conflictCandidate.entry.text, score: conflictCandidate.score, category, mergeDecision: "no_merge_llm_call" });
           }
-        } catch (_e) { dbg(_e); }
+        } catch (_e) { await waitForTimeoutSettlement(_e); dbg(_e); }
       }
 
       // 3. Normal store
       const summary = generateSummary(params.text, summaryMaxWords);
-      const entry = applyDynamicsDefaults({ id: randomUUID(), text: params.text, summary, origin, vector, importance, category, createdAt: Date.now(), mergedFrom: "[]", expiresAt, ...ownershipFields, sourceTurnId: "", sourceMessageRole: "", sourceTimestamp: Date.now(), sourceUrl, evidenceQuote, scope, validFrom: capturedValidFrom, validUntil: capturedValidUntil, embeddingTextMode: storeEmbedInput.mode, sensitivity: classifySensitivityByRules(params.text).sensitivity, sensitivitySource: "rules", epistemicStatus: decideEpistemicStatusForCapture({ text: params.text, sourceMessageRole: "", origin, cutoffFailed: !epistemicCutoffBoot.ok }) }, Date.now(), halfLifeOverrides, { flashbulbEncodingEnabled });
-      await storeDb.store(entry);
-      if (riCfg.enabled) {
-        setImmediate(() => {
-          const maintenance = pool.withWriteDb(storeAgentId, (maintenanceDb) =>
-            applyRetroactiveInterference(maintenanceDb, entry, {
-              threshold: riCfg.threshold ?? 0.65,
-              multiplier: riCfg.multiplier ?? 0.9,
-              maxAffected: riCfg.maxAffected ?? 5,
-            }));
-          return maintenance.catch((err) => {
-            host.logger.warn(`[retroactive-interference] failed ${describeError(err)}`);
+      const entry = applyDynamicsDefaults({ id: reviewWrite?.pendingId || randomUUID(), text: params.text, summary, origin, vector, importance, category, createdAt: Date.now(), mergedFrom: "[]", expiresAt, ...ownershipFields, sourceTurnId: "", sourceMessageRole: "", sourceTimestamp: Date.now(), sourceUrl, evidenceQuote, scope, validFrom: capturedValidFrom, validUntil: capturedValidUntil, embeddingTextMode: storeEmbedInput.mode, sensitivity: classifySensitivityByRules(params.text).sensitivity, sensitivitySource: "rules", epistemicStatus: decideEpistemicStatusForCapture({ text: params.text, sourceMessageRole: "", origin, cutoffFailed: !epistemicCutoffBoot.ok }) }, Date.now(), halfLifeOverrides, { flashbulbEncodingEnabled });
+      reviewWrite?.prepare(entry.id, null, entry);
+      const storedId = await insertMemoryOnce(requestKey, storeDb, entry, () => {
+        completeImport(entry.id);
+        if (riCfg.enabled) {
+          setImmediate(() => {
+            const maintenance = pool.withWriteDb(storeAgentId, (maintenanceDb) =>
+              applyRetroactiveInterference(maintenanceDb, entry, {
+                threshold: riCfg.threshold ?? 0.65,
+                multiplier: riCfg.multiplier ?? 0.9,
+                maxAffected: riCfg.maxAffected ?? 5,
+              }));
+            return maintenance.catch((err) => {
+              host.logger.warn(`[retroactive-interference] failed ${describeError(err)}`);
+            });
           });
-        });
-      }
-      if (storeCtx.workspaceDir) appendCurationLog(storeCtx.workspaceDir, storeAgentId, { event: "memory.stored", timestamp: new Date().toISOString(), agentId: storeAgentId, memoryId: entry.id, text: params.text.slice(0, 200), category, origin, reason: "stored", relatedId: null });
-      if (storeCtx.workspaceDir && !isUserBoundKnowledgeSource(entry)
-          && shouldPromoteMemory(category, importance, importanceResult.factQuality, schicht15MinImportance)) {
-        trackKnowledgePending(storeCtx.workspaceDir, { sourceAgent: storeAgentId, memoryId: entry.id, category, importance });
-      }
+        }
+        if (storeCtx.workspaceDir && !storeCtx.privateReview) appendCurationLog(storeCtx.workspaceDir, storeAgentId, { event: "memory.stored", timestamp: new Date().toISOString(), agentId: storeAgentId, memoryId: entry.id, textLength: params.text.length, category, origin, reason: "stored", relatedId: null });
+        if (storeCtx.workspaceDir && !isUserBoundKnowledgeSource(entry)
+            && shouldPromoteMemory(category, importance, importanceResult.factQuality, schicht15MinImportance)) {
+          trackKnowledgePending(storeCtx.workspaceDir, { sourceAgent: storeAgentId, memoryId: entry.id, category, importance }, entry, storeCtx.workspaceKey);
+        }
+      });
+      if (storedId !== entry.id) return { details: { action: "duplicate", id: storedId }, content: [{ type: "text", text: "Similar memory already exists." }] };
       addTraceStoreDecision(trace, { action: "stored_separately", memoryId: entry.id, reason: "stored" });
       return { content: [{ type: "text", text: `Memory stored [${category}|${origin}]: ${summary} (ID: ${entry.id})` }], details: { action: "stored", id: entry.id, decisionTrace: trace } };
       });
+      });
     } catch (err) {
+      if (receipt && err?.settlement) {
+        late = waitForTimeoutSettlement(err);
+        receipt.hold(late);
+      }
+      const isTombstone = err?.action === "tombstone_blocked" || err?.reason === "tombstone_blocked";
+      const isPreInsertAbort = isTombstone || err?.preInsert === true || err?.stalePrepared === true || err?.code === "migration_switching";
+      if (reservedId && !late && (!writeAttempted || isPreInsertAbort)) {
+        const prior = readImport(binding, key);
+        if (prior?.id === reservedId && prior.transaction === transaction && prior.status === "pending") {
+          saveImport(binding, prior, "absent");
+        }
+      }
+      if (storeCtx.privateReview && isTombstone) {
+        return { details: { action: "tombstone_blocked" } };
+      }
       return { content: [{ type: "text", text: `Memory store failed: ${String(err)}` }] };
+    } finally {
+      if (late) late.then(() => releaseJobLock(importLock), () => releaseJobLock(importLock));
+      else releaseJobLock(importLock);
     }
   }
 
-  // One policy builder for every service-side vault write (bridge service
-  // and the discover-semantic-links cron): the exact workspace identity,
-  // the bridge's mode/dryRun/allowWrite, and the receipt for THIS vault.
   // The cron handler used to call the discoverer without any policy, which
   // the policy layer rightly reads as "blocked", so scheduled discovery
   // never wrote a single link.
-  const obsidianServiceMutationPolicy = (workspace, { plan = ["dashboards", "build"], actionConfirmed } = {}) => {
-    const workspaceIdentity = normalizeWorkspaceTarget(
-      workspace.workspaceId,
-      "Obsidian service workspace",
-    );
-    const memoryCtx = {
-      agentId: workspace.agentId,
-      workspaceIdentity,
-      workspaceId: workspaceIdentity,
-    };
-    return parseObsidianCommandPlan(plan, {
-      memoryCtx,
-      baseDbPath,
-      mode: obsidianBridgeCfg.mode,
-      dryRun: obsidianBridgeCfg.dryRun,
-      allowWrite: obsidianBridgeCfg.allowWrite,
-      vaultConfirmed: isOwnedVaultConfirmed({
-        baseDbPath,
-        memoryCtx,
-        vaultPath: workspace.path,
-      }),
-      ...(actionConfirmed === undefined ? {} : { actionConfirmed }),
-    }).mutationPolicy;
-  };
+  const obsidianServiceMutationPolicy = (workspace, options = {}) =>
+    serviceVaultPolicy(workspace, { ...options, baseDbPath, bridge: obsidianBridgeCfg, hostIdentity: () => hostIdentityOf(workspace.agentId) });
+
+  // Chats switch the id of the agent's folder, which a vault entry need not share.
+  const isVaultWorkspaceOff = ({ agentId, workspaceId }) => [workspaceId, hostIdentityOf(agentId)]
+    .some((workspaceIdentity) => workspaceIdentity && isSwitchedOff(workspacePolicyGuard.automatic({ agentId, workspaceIdentity })));
+
+  // Which of these memories are no longer active, with their row if it still exists.
+  const findRemovedMemories = (agentId, ids) => pool.withAuthoritativeReadDb(agentId, (db) => db.findRemoved(ids));
+
+  // One rule for every path that puts memories into a vault.
+  const vaultFilter = ({ agentId, workspaceId }) => mirrorFilter({ agentId, workspaceId, workspaceAliases: memoryWorkspaceAliases });
+  const findWithheldMemories = (workspace, ids) => pool.withAuthoritativeReadDb(workspace.agentId, (db) => db.findWithheld(ids, vaultFilter(workspace)));
 
   const bridgeService = obsidianBridgeEnabled
     ? createObsidianBridgeService(obsidianBridgeCfg, {
+        baseDbPath,
         logger: host.logger,
-        loadLanceDbRecords: async ({ workspace }) => {
-          const workspaceIdentity = normalizeWorkspaceTarget(
-            workspace.workspaceId,
-            "Obsidian service workspace",
-          );
-          const memoryCtx = Object.freeze({
-            agentId: safeAgentId(workspace.agentId),
-            workspaceIdentity,
-            workspaceId: workspaceIdentity,
-            userPrincipal: "",
-            workspaceAliases: memoryWorkspaceAliases,
-          });
-          return pool.withAuthoritativeReadDb(memoryCtx.agentId, async (mirrorDb) => {
-            const initialized = await mirrorDb.init();
-            if (initialized === false) return [];
-            const records = await mirrorDb.scanActive();
-            if (!Array.isArray(records)) {
-              throw new TypeError("Obsidian memory mirror scan must return an array");
-            }
-            return records.filter((record) => canUseForAutomation(record) && checkAccess(memoryCtx, record).allowed);
-          });
+        mirrorFilter: vaultFilter,
+        loadLanceDbRecords: ({ workspace }) => pool.withAuthoritativeReadDb(safeAgentId(workspace.agentId), async (mirrorDb) => {
+          const initialized = await mirrorDb.init();
+          if (initialized === false) return [];
+          const records = await mirrorDb.scanActive();
+          if (!Array.isArray(records)) {
+            throw new TypeError("Obsidian memory mirror scan must return an array");
+          }
+          return records;
+        }),
+        findRemovedMemories,
+        mirrorArchiveDir: memoryOpsContext.archiveDir,
+        mutationPolicyForWorkspace: obsidianServiceMutationPolicy,
+        isWorkspaceOff: isVaultWorkspaceOff,
+        canExpireReview: policy => workspacePolicyGuard.automatic(policy).allowed
+          && !isVaultWorkspaceOff({ agentId: policy.agentId, workspaceId: policy.workspaceIdentity }),
+        reviewAgentIds: () => {
+          const config = host.runtime?.config?.current?.() || host.config();
+          return config ? configuredAgentIds(config) : [];
         },
-        mutationPolicyForWorkspace: (workspace) => obsidianServiceMutationPolicy(workspace),
+        reviewWorkspaceIdentity: async workspace => {
+          const workspaceDir = (await host.workspaceDir(workspace.agentId)) ?? workspace.path;
+          const { workspaceIdentity } = resolveMemoryRequestContext({
+            agentId: workspace.agentId, workspaceDir,
+          }, { workspaceAliases: memoryWorkspaceAliases, requireWorkspace: true });
+          return { workspaceIdentity, workspaceDir };
+        },
+        inspectReviewWrite: async (item, policy) => {
+          const evidence = await inspectReviewWrite(item, {
+            agentId: policy.agentId, workspaceIdentity: policy.workspaceIdentity, workspaceAliases: memoryWorkspaceAliases,
+          });
+          if (typeof evidence !== "string") return "repair";
+          // Expiry cannot release a reservation. Keep its owner's receipt
+          // available for a command even if the prepared row is absent.
+          const key = item.pendingWrite?.key;
+          const prior = key && readImport(importPath(key), key);
+          if (prior?.status === "pending" && ownsImport(item, prior)) return "repair";
+          return evidence;
+        },
         memoryStore: async ({ workspace, payload }) => {
           const memoryCtx = resolveMemoryRequestContext({
             agentId: workspace.agentId,
@@ -3415,7 +4104,7 @@ export function createEngine(host, config, testOptions = {}) {
           }, { workspaceAliases: memoryWorkspaceAliases });
           const result = await storeMemoryFromToolParams({ memoryCtx, workspaceDir: memoryCtx.workspaceDir }, payload);
           const text = result?.content?.[0]?.text || "";
-          if (text.startsWith("Memory store failed")) throw new Error(text);
+          if (result?.error || text.startsWith("Memory store failed")) return { error: "store_failed" };
           return result;
         },
       })
@@ -3423,13 +4112,16 @@ export function createEngine(host, config, testOptions = {}) {
 
   const jobs = createJobRegistry({ host, jobsRoot: join(baseDbPath, "_jobs") });
 
-  const resolveCommandLocale = (commandCtx) => {
+  // `cfg.language` is always filled; only the raw value tells whether the operator chose one.
+  const replyLanguage = (commandCtx) => resolveReplyLanguage(commandCtx, rawPluginConfig.language);
+  const replyLocale = (commandCtx, memoryCtx) => {
+    // A host command carries no workspaceDir; the resolved memory context does.
+    const workspaceDir = memoryCtx?.workspaceDir || commandCtx?.workspaceDir;
+    return { lang: replyLanguage(commandCtx), tone: pickTone(workspaceDir ? readSoulToneCached(workspaceDir) : null) };
+  };
+  const resolveCommandLocale = (commandCtx, memoryCtx) => {
     emitCommandRuntimeHook("onLocale", { commandCtx });
-    const messages = commandCtx?.messages || [];
-    const lang = resolveLocale({ ctx: commandCtx, messages, fallback: "en" });
-    const toneHint = commandCtx?.workspaceDir ? readSoulToneCached(commandCtx.workspaceDir) : null;
-    const tone = pickTone(toneHint);
-    return { lang, tone };
+    return replyLocale(commandCtx, memoryCtx);
   };
 
   const parsePlur1busArgs = (commandCtx) => commandCtx.args?.trim().split(/\s+/).filter(Boolean) || [];
@@ -3474,7 +4166,7 @@ export function createEngine(host, config, testOptions = {}) {
     if (actionKey === "neo") return subKey === "workspaces";
     if (actionKey === "critical") return ["", "list"].includes(subKey);
     if (!SENSITIVE_READ_ACTIONS.has(actionKey)) return false;
-    if (actionKey === "skills") return ["review", "list", "show"].includes(subKey);
+    if (actionKey === "skills") return ["review", "list", "show", "host"].includes(subKey);
     if (actionKey === "reminder" || actionKey === "reminders") return ["", "list", "show", "help"].includes(subKey);
     if (actionKey === "memory") return !["promote", "demote", "prune", "tombstone", "disable-overlay", "supersede-overlay"].includes(subKey);
     if (actionKey === "behavior") return !["promote", "demote", "prune"].includes(subKey);
@@ -3494,12 +4186,18 @@ export function createEngine(host, config, testOptions = {}) {
   const confirmationStore = new Map();
   const confirmationIndex = new Map();
   const modelReview = createModelReview({
-    cfg, baseDbPath, activeRoot: embeddingGenerationLayout.activeRoot,
+    cfg, baseDbPath, activeRoot: embeddingGenerationLayout.activeRoot, logger: host.logger,
     review: (...args) => reviewModelOperation(internals.toolContext, ...args),
   });
   const reviewButtons = createReviewButtons({
     cfg, baseDbPath, neoRoot, host, modelReview, pool, sharedMemoryPool, workspacePolicyGuard,
-    createOwnerBoundNeoStore, createPartitionScopedDb, embeddings, runtimeScheduler,
+    // This private option is never populated by command text or Engine.runCommand.
+    runMorningAction: (memoryCtx, morningAction, lang) => runPlur1busCommandWithIdentity(
+      { ...memoryCtx, lang, senderId: memoryCtx.userId, args: "" },
+      ["obsidian", "review", "quickapply", morningAction.bundleId],
+      { morningAction, memoryCtx },
+    ),
+    createOwnerBoundNeoStore, createPartitionScopedDb, embeddings, runtimeScheduler, sensitivityStore,
   });
   const callCommandLlm = async (messages, llmCfg) => {
     emitCommandRuntimeHook("onLlmCallContext", llmCfg?.callContext);
@@ -3516,7 +4214,9 @@ export function createEngine(host, config, testOptions = {}) {
   // wrapper keeps this object literal out of their temporal dead zone.
   // `resolveNeoHooksConfig` arrives as a host capability: the engine module
   // never sees the OpenClaw plugin handle.
+  let canDispatchReminder;
   const runPlur1busCommandWithIdentity = createPlur1busCommandRunner({
+    canDispatchReminder: (agentId, row) => canDispatchReminder?.(agentId, row),
     __pluginDir,
     contextWeightingCfg,
     sensitivityStore,
@@ -3525,14 +4225,14 @@ export function createEngine(host, config, testOptions = {}) {
     experienceGate,
     afterthoughtLlmCfg,
     aggregateSkillMinerRuns,
-    applyEpistemicStatusToLanceDb,
     baseDbPath,
+    sharedBaseDir: embeddingGenerationLayout.sharedBaseDir,
+    memoryMaintenanceGate,
     callCommandLlm,
     callLlm,
     cfg,
     checkArgsLength: (...args) => commandBodies.checkArgsLength(...args),
     checkAuth: (...args) => commandBodies.checkAuth(...args),
-    commandOption,
     completePendingConfirmation,
     confirmationIndex,
     confirmationStore,
@@ -3543,6 +4243,7 @@ export function createEngine(host, config, testOptions = {}) {
     createOwnerBoundNeoStore,
     createOwnerBoundTarget,
     createPartitionScopedDb,
+    userReceipts,
     dbg,
     dreamEchoLlmCfg,
     dreamNarrativeCfg,
@@ -3633,6 +4334,11 @@ export function createEngine(host, config, testOptions = {}) {
     skillMinerEnabled,
     skillMinerLlmCfg,
     storeMemoryFromToolParams,
+    recoverReviewWrite,
+    findRemovedMemories,
+    findWithheldMemories,
+    vaultFilter,
+    archiveRemovedMirrors: (agentId) => bridgeService?.archiveRemovedMirrors({ agentId }),
     summarizeNeoStore,
     vectorDim,
     workspacePolicyGuard,
@@ -3642,16 +4348,7 @@ export function createEngine(host, config, testOptions = {}) {
   // Auto-Recall: Memories before prompt build injecten
   // ========================================================================
 
-  // resolveCommandLocale ist im neoEnabled-Block definiert, aber autoRecall
-  // kann unabhängig davon aktiviert sein. Wir brauchen eine eigene Kopie,
-  // die außerhalb beider Blöcke verfügbar ist.
-  const resolveCommandLocaleRecall = (commandCtx) => {
-    const messages = commandCtx?.messages || [];
-    const lang = resolveLocale({ ctx: commandCtx, messages, fallback: "en" });
-    const toneHint = commandCtx?.workspaceDir ? readSoulToneCached(commandCtx.workspaceDir) : null;
-    const tone = pickTone(toneHint);
-    return { lang, tone };
-  };
+  const resolveCommandLocaleRecall = replyLocale;
 
   // P0-1: Minimaler Maintenance-Pfad für interne/background Turns (Cron,
   // Heartbeat, Dreaming, Magic Messages). Führt Neo-Hook-Tracking und
@@ -3661,12 +4358,12 @@ export function createEngine(host, config, testOptions = {}) {
     if (neoEnabled) {
       try {
         const neoStore = getNeoStore(ctx, event);
-        neoStore.recordHook("before_prompt_build", {
+        writeNeoPatiently(neoStore, "recordHook", "before_prompt_build", {
           agentId: ctx?.agentId || "default",
           promptLength: event?.prompt?.length || 0,
           runner: event?.runner || event?.provider || "",
           skipped: true,
-        });
+        }).catch((hookErr) => host.logger.debug?.(`plur1bus-neo: before_prompt_build hook record skipped: ${describeError(hookErr)}`));
       } catch (neoErr) {
         host.logger.warn(`plur1bus-neo: before_prompt_build maintenance tracking failed: ${describeError(neoErr)}`);
       }
@@ -3713,7 +4410,7 @@ export function createEngine(host, config, testOptions = {}) {
         lifecycle: () => {
           mediaLifecyclePromise ??= import("../lib/media/delete.js")
             .then(({ createMediaLifecycle }) => createMediaLifecycle({
-              getSpace: () => mediaSpaceHandle.space(), baseDbPath, logger: host.logger,
+              getSpace: () => mediaSpaceHandle.space(), baseDbPath, logger: host.logger, textMemories: memoryWrite.textMemories,
               // A hard delete rewrites the media table: the media worker (B1-7) pauses for that agent meanwhile.
               withWorkerPaused: (agentId, fn) => (mediaWorker?.withPaused ? mediaWorker.withPaused(agentId, fn) : fn()),
             }))
@@ -3822,19 +4519,20 @@ export function createEngine(host, config, testOptions = {}) {
     // refused because `closing` is set synchronously below. Both steps stay
     // inside the budget race.
     if (sensitivityTimer) clearInterval(sensitivityTimer);
+    let budgetTimer;
     closing = Promise.race([
       Promise.resolve()
         .then(() => memoryOpsContext.drain())
         .then(() => internals.closeResources())
         .catch((error) => { host.logger.warn(`plur1bus engine: close failed; the engine is closed anyway: ${describeError(error)}`); }),
       new Promise((resolve) => {
-        const timer = setTimeout(() => {
+        budgetTimer = setTimeout(() => {
           host.logger.warn(`plur1bus engine: close exceeded ${budget} ms; resources still closing in the background`);
           resolve();
         }, budget);
-        timer.unref?.();
+        budgetTimer.unref?.();
       }),
-    ]);
+    ]).finally(() => clearTimeout(budgetTimer));
     return closing;
   };
 
@@ -3842,6 +4540,8 @@ export function createEngine(host, config, testOptions = {}) {
   // memory capability and the skill-proposal listener read (derived with
   // tools/free-identifiers.mjs), plus the Engine surface's own members.
   const internals = {
+    privateRetrievalStore,
+    bindReminderDispatch(check) { canDispatchReminder = check; },
     decisionFilter,
     NEO_EMBED_TIMEOUT,
     NEO_HOOK_DRAIN_MARGIN_MS,
@@ -3919,6 +4619,8 @@ export function createEngine(host, config, testOptions = {}) {
     maxPromptMemories,
     memoryAccountTopology,
     memoryDbAdapter,
+    memoryMaintenanceGate,
+    createPartitionScopedDb,
     memoryOpsContext,
     memoryProposals,
     memoryImport,
@@ -3955,7 +4657,6 @@ export function createEngine(host, config, testOptions = {}) {
     neoWorkerRuntime,
     neoWorkspaceAliases,
     normalizedEmbeddingCfg,
-    noteTableWrite,
     obsidianBridgeCfg,
     obsidianBridgeEnabled,
     obsidianVaultsConfirmed,
@@ -4030,6 +4731,7 @@ export function createEngine(host, config, testOptions = {}) {
     vectorDim,
     wikiLlmCfg,
     withDurableMerge,
+    recoverDuplicateAudit,
     storeMemoryFromToolParams,
     workspacePolicyGuard,
     workspacePolicyStore,
@@ -4141,7 +4843,12 @@ export function createEngine(host, config, testOptions = {}) {
     "contextWeightingCfg",
     "sensitivityStore",
   ];
+  const scheduleUserLedger = createUserLedgerMaintenance({
+    userReceipts,
+    runtimeScheduler, workspacePolicyGuard, sharedMemoryPool, pool, createPartitionScopedDb, detachPostTurnWork, logger: host.logger,
+  });
   const recallContextExtras = {
+    scheduleUserLedger,
     createOwnerBoundNeoStore,
     MAX_PROMPT_REPLY_OUTCOME_READ_BYTES,
     buildMaintenanceNudges,
@@ -4200,7 +4907,6 @@ export function createEngine(host, config, testOptions = {}) {
     "neoRoot",
     "neoWorkerRuntime",
     "neoWorkspaceAliases",
-    "noteTableWrite",
     "personaVoiceLlmCfg",
     "pool",
     "rememberNeoWorkspace",
@@ -4215,6 +4921,7 @@ export function createEngine(host, config, testOptions = {}) {
     "vectorDim",
     "workspacePolicyGuard",
   ], {
+    retrievalStoresFor: ctx => buildRemPartitions(ctx).map(createOwnerBoundNeoStore),
     EPISODED_TURN_ID_MEMORY,
     MAX_POSTPROCESSING_RETRIES,
     callLlm,
@@ -4284,11 +4991,16 @@ export function createEngine(host, config, testOptions = {}) {
     "traceCfg",
     "traceEnabled",
     "withDurableMerge",
+    "recoverDuplicateAudit",
     "workspacePolicyGuard",
     "contextWeightingCfg",
     "sensitivityStore",
   ], {
+    forgetLinkedMedia: internals.memoryWrite.forgetLinkedMedia,
+    previewLinkedMedia: internals.memoryWrite.previewLinkedMedia,
     KNOWLEDGE_LOCK_FILE,
+    scheduleUserLedger,
+    createOwnerBoundNeoStore,
     modelReview,
     reviewButtons,
     appendConflictLog,
@@ -4351,7 +5063,7 @@ export function createEngine(host, config, testOptions = {}) {
 
   // EmbeddingService over the engine's provider and reranker.
   const embeddingProbe = createEmbeddingProbe({
-    getEmbeddings: () => internals.embeddings,
+    getEmbeddings: () => defaultEmbeddings,
     getIdentity: () => embeddingService.identities()[0],
     logger: host.logger,
     clock,
@@ -4413,7 +5125,7 @@ export function createEngine(host, config, testOptions = {}) {
     expectedSchema: STORE_SCHEMA_VERSION,
     openedAgents,
     host,
-    contract: "1.18.0",
+    contract: "1.19.0",
   });
   internals.statusReporter = statusReporter;
 
@@ -4494,7 +5206,7 @@ export function createEngine(host, config, testOptions = {}) {
     if (closing) throw memoryOpError("storage", "engine is closed");
   };
 
-  // The Engine (types/engine.d.ts, contract 1.18.0).
+  // The Engine (types/engine.d.ts, contract 1.19.0).
   const storeAdopt = createStoreAdopt({
     baseDbPath,
     pool,
@@ -4508,7 +5220,7 @@ export function createEngine(host, config, testOptions = {}) {
   });
   internals.storeAdopt = storeAdopt;
   const engine = {
-    contract: "1.18.0",
+    contract: "1.19.0",
     // 1.16.0: feature flags a harness can test instead of parsing the contract version.
     capabilities: ENGINE_CAPABILITIES,
     async open(agentId) {

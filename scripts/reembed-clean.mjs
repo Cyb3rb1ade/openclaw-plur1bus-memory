@@ -39,7 +39,8 @@
  *   --workspace-dir <dir>     Ziel des Audit-Logs (Standard: Workspace des Agenten laut openclaw.json)
  *   --openclaw-home <dir>     Standard: $OPENCLAW_HOME bzw. ~/.openclaw (wie backup-snapshot.sh)
  *   --base <dir>              LanceDB-Basis (Standard: baseDbPath aus der Plugin-Konfiguration)
- *   --out <dir>               Bericht und Checkpoint (Standard: <base>/../reembed-clean)
+ *   --out <dir>               Bericht und Checkpoint (Standard: <base>/../reembed-clean, mit aktiver
+ *                             Generation neben dem Store)
  *   --embedding-api-key-env <ENV>  Schlüssel aus dieser Variable (sonst wie das Plugin)
  *   --include-contextual      7.25.3: auch Zeilen mit contextual-Etikett (clean-v2-*contextual*) prüfen.
  *                             Mit gespeichertem Kontextkopf (embeddingContextHeader) passen Etikett und
@@ -78,12 +79,10 @@
  * table.optimize() läuft erst, wenn alle Zeilen durch sind.
  */
 
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -95,11 +94,18 @@ import {
   isContextualEmbeddingMode,
   resolveEmbeddingCleanTextConfig,
 } from "../lib/embedding-text.js";
+import { removeTmpOnErrorSync } from "../lib/atomic-file.js";
+import { findHostAgent, hostAgentId } from "../lib/featureModels.js";
 import { resolvePromotionDbRoot } from "../lib/promoted-memory-reindex.js";
 import { redactError } from "../lib/safe-logging.js";
+import { configuredStoreRoot, openclawStateDir, readHostConfigFile, resolveConfiguredPath, snapshotWriterRoots } from "../lib/store-location.js";
 import {
   appendDestructiveOpLog, resolveInside, safeAgentId, safeUuid,
 } from "../lib/sql-safety.js";
+import { describeGateway, detectGatewayRunning, gatewayRefusal } from "./lib/gateway-process.mjs";
+import { describeAgents } from "./lib/installer-config.mjs";
+import { isMain } from "./lib/is-main.mjs";
+import { mergeDataWithFullSchema } from "./lib/memory-backfill.mjs";
 
 const TABLE_NAME = "memories";
 const MIN_PLUGIN_VERSION = [7, 20, 10];
@@ -115,6 +121,7 @@ const EXAMPLE_LIMIT = 8;
 const CHARS_PER_TOKEN = 3.5;
 // USD je 1 Mio. Tokens (OpenAI-Preisliste, Stand 2026); unbekannt → keine Kostenschätzung.
 const PRICE_PER_MILLION = Object.freeze({
+  __proto__: null,
   "text-embedding-3-large": 0.13,
   "text-embedding-3-small": 0.02,
   "text-embedding-ada-002": 0.10,
@@ -180,7 +187,7 @@ export function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     switch (arg) {
-      case "--agent": options.agents.push(safeAgentId(value(i, arg))); i += 1; break;
+      case "--agent": options.agents.push(hostAgentId(safeAgentId(value(i, arg)))); i += 1; break;
       case "--dry-run": dryRun = true; break;
       case "--apply": options.apply = true; break;
       case "--status": {
@@ -320,29 +327,8 @@ export function planCleanReembed(rows, cleanOpts) {
 }
 
 function defaultGatewayState() {
-  let systemd = "unknown";
-  try {
-    systemd = execFileSync("systemctl", ["--user", "is-active", "openclaw-gateway"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-  } catch (error) {
-    // is-active endet bei "inactive" mit Exit != 0; der Status steht dann in stdout.
-    systemd = String(error?.stdout || "").trim() || "unknown";
-  }
-  const processes = [];
-  let unreadable = 0;
-  for (const name of readdirSync("/proc")) {
-    if (!/^\d+$/.test(name) || Number(name) === process.pid) continue;
-    let args;
-    try {
-      args = readFileSync(`/proc/${name}/cmdline`, "utf8").split("\0").filter(Boolean);
-    } catch (_gone) {
-      // Prozess inzwischen beendet oder nicht lesbar — im Bericht gezählt.
-      unreadable += 1;
-      continue;
-    }
-    if (args.includes("gateway") && args.some((part) => /openclaw/.test(part) && !/reembed-clean/.test(part))) processes.push(Number(name));
-  }
-  const running = ["active", "activating", "reloading", "deactivating"].includes(systemd) || processes.length > 0;
-  return { systemd, processes, running, unreadableProcesses: unreadable };
+  const { processes, unreadable, ...state } = detectGatewayRunning();
+  return { ...state, processes: processes.map(({ pid }) => Number(pid)), unreadableProcesses: unreadable };
 }
 
 function versionAtLeast(version, min) {
@@ -395,20 +381,15 @@ function isInsideDir(parent, child) {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
-function verifySnapshot(snapshotDir, { openclawHome, base, agent, isProd, allowSuperset = false, liveVersions = null }) {
+function verifySnapshot(snapshotDir, { openclawHome, storeRoot, base, agent, isProd, allowSuperset = false, liveVersions = null }) {
   const problems = [];
   if (!existsSync(join(snapshotDir, "manifest.json"))) problems.push("manifest.json missing");
   if (isProd) {
     const snapRoot = join(openclawHome, ".snapshots");
     if (!isInsideDir(snapRoot, snapshotDir)) problems.push(`snapshot must live under ${snapRoot}`);
   }
-  const relBase = relative(openclawHome, base);
-  const candidates = [
-    !relBase.startsWith("..") && !isAbsolute(relBase) ? join(snapshotDir, relBase, agent) : null,
-    join(snapshotDir, "memory", "lancedb-namespaced", agent),
-    join(snapshotDir, agent),
-  ].filter(Boolean);
-  const snapAgent = candidates.find((dir) => existsSync(join(dir, `${TABLE_NAME}.lance`)));
+  const candidates = snapshotWriterRoots(snapshotDir, { writerRoot: base, storeRoot, stateDir: openclawHome });
+  const snapAgent = candidates.map((root) => join(root, agent)).find((dir) => existsSync(join(dir, `${TABLE_NAME}.lance`)));
   // liveVersions: dieselbe Liste, die runAgent als Ausgangsstand führt.
   const live = liveVersions || lanceVersions(join(base, agent, `${TABLE_NAME}.lance`, "_versions"));
   const snap = snapAgent ? lanceVersions(join(snapAgent, `${TABLE_NAME}.lance`, "_versions")) : null;
@@ -428,21 +409,26 @@ function verifySnapshot(snapshotDir, { openclawHome, base, agent, isProd, allowS
 }
 
 function loadOpenclawConfig(openclawHome) {
-  const file = join(openclawHome, "openclaw.json");
-  if (!existsSync(file)) return { config: null, error: "openclaw.json not found" };
   try {
-    return { config: JSON.parse(readFileSync(file, "utf8")), error: null };
+    const config = readHostConfigFile(openclawHome);
+    return config ? { config, error: null } : { config: null, error: "openclaw.json not found" };
   } catch (err) {
-    return { config: null, error: `openclaw.json unreadable: ${redactError(err).message}` };
+    return { config: null, error: `openclaw.json unreadable: ${redactError(err).message}`, unreadable: true };
   }
 }
 
-function agentWorkspaceDir(hostConfig, agentId) {
-  const entries = hostConfig?.agents?.entries;
-  const own = entries && typeof entries === "object" && !Array.isArray(entries) ? entries[agentId]?.workspace : null;
-  if (typeof own === "string" && own.trim()) return own.trim();
-  const fallback = hostConfig?.agents?.defaults?.workspace;
-  return typeof fallback === "string" && fallback.trim() ? fallback.trim() : "";
+/**
+ * Configured workspace of an agent.
+ * @param {object} hostConfig Host configuration.
+ * @param {string} agentId Agent.
+ * @param {string} openclawHome Base for a relative path.
+ * @returns {string} Absolute path, empty without a workspace.
+ */
+export function agentWorkspaceDir(hostConfig, agentId, openclawHome) {
+  const own = findHostAgent(hostConfig, agentId)?.workspace;
+  const given = own ? null : describeAgents({ stateDir: openclawHome, host: hostConfig ?? {} }).find(({ id, assumed }) => id === hostAgentId(agentId) && !assumed)?.workspace;
+  const workspace = [own, given, hostConfig?.agents?.defaults?.workspace].find((value) => typeof value === "string" && value.trim());
+  return workspace ? resolveConfiguredPath(workspace.trim(), openclawHome) : "";
 }
 
 /**
@@ -487,8 +473,10 @@ function readCheckpoint(path) {
 function writeJson(path, value) {
   mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.tmp-${process.pid}`;
-  writeFileSync(tmp, JSON.stringify(value, jsonReplacer, 2) + "\n", { mode: 0o600 });
-  renameSync(tmp, path);
+  removeTmpOnErrorSync(tmp, () => {
+    writeFileSync(tmp, JSON.stringify(value, jsonReplacer, 2) + "\n", { mode: 0o600 });
+    renameSync(tmp, path);
+  });
 }
 
 function sleep(ms) {
@@ -503,10 +491,21 @@ function quantiles(values) {
   return { n: sorted.length, min: round(sorted[0]), p10: round(at(0.1)), median: round(at(0.5)), max: round(sorted[sorted.length - 1]) };
 }
 
+const rowIdList = (ids) => ids.map((id) => `'${safeRowId(id)}'`).join(",");
+
 async function readRowsByIds(table, ids) {
   if (ids.length === 0) return [];
-  const list = ids.map((id) => `'${safeRowId(id)}'`).join(",");
-  return table.query().where(`id IN (${list})`).toArray();
+  return table.query().where(`id IN (${rowIdList(ids)})`).toArray();
+}
+
+/**
+ * Ids to write that stand in more than one row, of any status. The writes find
+ * their rows by id: they would hit the other row with its own text too.
+ */
+async function duplicateIdsOf(table, ids) {
+  const counts = new Map(ids.map((id) => [id, 0]));
+  for (const { id } of await table.query().select(["id"]).toArray()) if (counts.has(id)) counts.set(id, counts.get(id) + 1);
+  return [...counts].filter(([, count]) => count > 1).map(([id]) => id);
 }
 
 /** Zeilen mit contextual-Etikett ohne gespeicherten Kontextkopf (Rest nach dem Lauf). */
@@ -523,6 +522,7 @@ async function countContextualWithoutHeader(table, status, hasHeaderColumn, cont
  */
 async function runAgent(agent, ctx) {
   const { options, runtime, lancedb, cleanCfg, textMode, openclawHome, base, outDir, pluginConfig, hostConfig } = ctx;
+  const storeRoot = configuredStoreRoot(pluginConfig, openclawHome);
   // Stopp-Zustand des ganzen Laufs (runCli): ein Signal gilt für alle Agenten.
   const stop = ctx.stop || { signal: null };
   const now = runtime.now ? runtime.now() : Date.now();
@@ -538,8 +538,7 @@ async function runAgent(agent, ctx) {
   };
   const agentDir = resolveInside(base, agent);
   const isProd = (() => {
-    const home = existsSync(openclawHome) ? realpathSync(openclawHome) : openclawHome;
-    return isInsideDir(home, agentDir);
+    return [openclawHome, storeRoot].some((root) => isInsideDir(existsSync(root) ? realpathSync(root) : root, agentDir));
   })();
   report.preconditions.productionPath = isProd;
   if (!existsSync(join(agentDir, `${TABLE_NAME}.lance`))) throw new Error(`no ${TABLE_NAME} table for agent ${agent}`);
@@ -590,16 +589,22 @@ async function runAgent(agent, ctx) {
     note: "tokens ≈ cleaned chars / 3.5",
   };
   report.examples = plan.examples;
+  const duplicateIds = await duplicateIdsOf(table, [...plan.modeOnly, ...plan.reembed.map((r) => r.id)]);
+  if (duplicateIds.length > 0) report.preconditions.duplicateIds = duplicateIds;
   if (!options.apply) {
     report.preconditions.modeColumn = hasModeColumn ? "present" : "missing (plugin 7.20.10 adds it at its first start; --apply refuses without --add-column)";
     return report;
   }
 
   // ═══ APPLY ═════════════════════════════════════════════════════════════
+  if (duplicateIds.length > 0) {
+    throw new Error(`${duplicateIds.length} id(s) to write stand in more than one row (${duplicateIds.slice(0, 10).join(", ")}${duplicateIds.length > 10 ? ", …" : ""}); nothing written. `
+      + "scripts/dedupe-memory-ids.mjs --apply repairs pairs of two active rows; it lists the others with their status and leaves them, which row stays must be decided by hand");
+  }
   const gateway = (runtime.gatewayState || defaultGatewayState)();
   report.preconditions.gateway = gateway;
-  if (gateway.running && isProd) throw new Error(`gateway is running (${gateway.systemd}, pids ${gateway.processes?.join(",") || "-"}) — stop it first`);
-  if (gateway.running && !options.allowRunningGateway) throw new Error("gateway is running; pass --allow-running-gateway for a copy outside the OpenClaw home");
+  if (gateway.running && isProd) throw new Error(gatewayRefusal(gateway));
+  if (gateway.running && !options.allowRunningGateway) throw new Error(`${gatewayRefusal(gateway)}, or pass --allow-running-gateway for a copy outside the OpenClaw home`);
   if (isProd) {
     const liveVersion = (runtime.livePluginVersion || readLivePluginVersion)(openclawHome);
     report.preconditions.livePluginVersion = liveVersion;
@@ -637,11 +642,11 @@ async function runAgent(agent, ctx) {
     // Mehr Versionen als der Snapshot nur beim Fortsetzen mit genau dem Snapshot,
     // der vor dem ersten Teil des Laufs geprüft wurde; ein anderer (frischer)
     // Snapshot muss live genau entsprechen und wird die neue Basis.
-    const snap = verifySnapshot(options.snapshot, { openclawHome, base, agent, isProd, allowSuperset: sameSnapshot, liveVersions: startVersions });
+    const snap = verifySnapshot(options.snapshot, { openclawHome, storeRoot, base, agent, isProd, allowSuperset: sameSnapshot, liveVersions: startVersions });
     report.preconditions.snapshot = snap;
     if (!snap.ok) throw new Error(`snapshot does not match the current state: ${snap.problems.join("; ")}`);
   }
-  const workspaceDir = options.workspaceDir || agentWorkspaceDir(hostConfig, agent);
+  const workspaceDir = options.workspaceDir || agentWorkspaceDir(hostConfig, agent, openclawHome);
   if (!workspaceDir || !existsSync(workspaceDir)) throw new Error("no workspace directory for the audit log; pass --workspace-dir");
   report.preconditions.auditLog = join(workspaceDir, ".adaptive-learning", "destructive-ops.jsonl");
 
@@ -684,7 +689,7 @@ async function runAgent(agent, ctx) {
   const assertGatewayStopped = (when) => {
     const state = (runtime.gatewayState || defaultGatewayState)();
     if (state.running && (isProd || !options.allowRunningGateway)) {
-      throw new Error(`gateway started during the run (${state.systemd}, pids ${state.processes?.join(",") || "-"}) ${when}; stop it, ${freshSnapshotHint}`);
+      throw new Error(`gateway started during the run or its state became unreadable (${describeGateway(state)}) ${when}; stop it, ${freshSnapshotHint}`);
     }
   };
   const ownWrite = async (label, write) => {
@@ -795,7 +800,8 @@ async function runAgent(agent, ctx) {
         }
       }
       checkStop();
-      const result = await ownWrite("block write", () => table.mergeInsert("id").whenMatchedUpdateAll().execute(updates));
+      const data = await mergeDataWithFullSchema(table, await table.schema(), updates, ["vector", "embeddingTextMode"], rowIdList);
+      const result = await ownWrite("block write", () => table.mergeInsert("id").whenMatchedUpdateAll().execute(data));
       if (Number(result?.numInsertedRows || 0) !== 0) throw new Error("merge inserted rows — aborting");
       const afterRows = await readRowsByIds(table, ids);
       for (const row of afterRows) {
@@ -897,6 +903,8 @@ function summaryLine(r) {
     `${r.agent} ${r.mode}: selected=${c.selected} reembed=${c.reembed}${c.reembedThisRun !== c.reembed ? ` (this run ${c.reembedThisRun})` : ""} modeOnly=${c.modeOnly} envelopeOnly=${c.envelopeOnly} invalidId=${c.invalidId}`,
     `tokens≈${est.tokens}${est.usd != null ? ` (~$${est.usd})` : ""} requests=${est.requests} mode=${r.textMode}`,
   ];
+  const duplicates = r.preconditions.duplicateIds?.length;
+  if (duplicates) parts.push(`duplicateIds=${duplicates} (--apply refuses, see scripts/dedupe-memory-ids.mjs)`);
   if (r.verification) parts.push(`rows ${r.verification.rowsBefore}→${r.verification.rowsAfter} remainingRaw=${r.verification.remainingRaw} cosine=${JSON.stringify(r.verification.cosineOldNew)}`);
   return parts.join(" | ");
 }
@@ -922,15 +930,17 @@ export async function runCli(argv, runtime = {}) {
     stderr.write(`reembed-clean usage error: ${redactError(error).message}\n`);
     return 2;
   }
-  const openclawHome = options.openclawHome || process.env.OPENCLAW_HOME || join(homedir(), ".openclaw");
-  const { config, error: configError } = loadOpenclawConfig(openclawHome);
+  const openclawHome = options.openclawHome || openclawStateDir();
+  const { config, error: configError, unreadable } = loadOpenclawConfig(openclawHome);
   const pluginConfig = config?.plugins?.entries?.["memory-lancedb-namespaced"]?.config || {};
-  if (configError && options.apply && !runtime.createEmbedder) {
+  if (configError && ((options.apply && !runtime.createEmbedder) || (unreadable && !options.base))) {
     stderr.write(`reembed-clean failed: ${configError}\n`);
     return 1;
   }
   const base = options.base || resolvePromotionDbRoot(pluginConfig, openclawHome);
-  const outDir = options.out || join(dirname(base), "reembed-clean");
+  // Between the generations the folder would pass for one that nobody uses.
+  const beside = !options.base && pluginConfig?.reembedding?.activeGeneration ? configuredStoreRoot(pluginConfig, openclawHome) : base;
+  const outDir = options.out || join(dirname(beside), "reembed-clean");
   const configured = resolveEmbeddingCleanTextConfig(pluginConfig?.embedding?.cleanText);
   const cleanCfg = { enabled: configured.enabled, stripSpeaker: options.stripSpeaker ?? configured.stripSpeaker };
   const textMode = embeddingTextModeFor(cleanCfg);
@@ -1006,8 +1016,7 @@ export async function runCli(argv, runtime = {}) {
   return code;
 }
 
-const IS_MAIN = process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1]);
-if (IS_MAIN) {
+if (isMain(import.meta.url)) {
   runCli(process.argv.slice(2)).then((code) => {
     process.exitCode = code;
   }, (error) => {

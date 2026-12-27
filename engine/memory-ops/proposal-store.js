@@ -26,6 +26,7 @@ import {
   readdirSync, renameSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { safeAgentId, safeUuid, resolveInside } from "../../lib/sql-safety.js";
+import { describeError, shortHash } from "../../lib/log-redact.js";
 import { memoryOpError } from "./errors.js";
 
 /**
@@ -87,7 +88,9 @@ export function createProposalStore({ baseDbPath, logger, clock = Date.now } = {
   }
 
   function readProposalFile(path) {
-    return JSON.parse(readFileSync(path, "utf8"));
+    const proposal = JSON.parse(readFileSync(path, "utf8"));
+    if (!proposal || typeof proposal !== "object" || Array.isArray(proposal)) throw new Error("proposal is not an object");
+    return proposal;
   }
 
   /** @returns {object} the same proposal, for chaining. */
@@ -96,7 +99,7 @@ export function createProposalStore({ baseDbPath, logger, clock = Date.now } = {
     try {
       writeAtomic(path, proposal);
     } catch (err) {
-      logger?.warn?.(`memory-ops.proposals.store: create failed for '${proposal.sharerAgentId}'/'${proposal.id}': ${err?.message || err}`);
+      logger?.warn?.(`memory-ops.proposals.store: create failed for '${proposal.sharerAgentId}'/'${proposal.id}': ${describeError(err)}`);
       throw memoryOpError("storage", "proposal write failed");
     }
     return proposal;
@@ -114,7 +117,7 @@ export function createProposalStore({ baseDbPath, logger, clock = Date.now } = {
     try {
       return readProposalFile(path);
     } catch (err) {
-      logger?.warn?.(`memory-ops.proposals.store: unreadable proposal file '${path}': ${err?.message || err}`);
+      logger?.warn?.(`memory-ops.proposals.store: unreadable proposal file path=${shortHash(path)}: ${describeError(err)}`);
       throw memoryOpError("storage", "proposal unreadable");
     }
   }
@@ -125,7 +128,7 @@ export function createProposalStore({ baseDbPath, logger, clock = Date.now } = {
     try {
       writeAtomic(path, proposal);
     } catch (err) {
-      logger?.warn?.(`memory-ops.proposals.store: update failed for '${proposal.sharerAgentId}'/'${proposal.id}': ${err?.message || err}`);
+      logger?.warn?.(`memory-ops.proposals.store: update failed for '${proposal.sharerAgentId}'/'${proposal.id}': ${describeError(err)}`);
       throw memoryOpError("storage", "proposal write failed");
     }
     return proposal;
@@ -135,7 +138,8 @@ export function createProposalStore({ baseDbPath, logger, clock = Date.now } = {
    * Every proposal the agent filed or received: its own directory (as
    * sharer) in full, plus every other sharer's directory filtered to
    * proposals this agent filed (as proposer). Newest first; corrupt files
-   * are skipped and counted, never thrown for a listing. Only proposals
+   * and directories that cannot be read are skipped and counted, never thrown
+   * for a listing; a root that cannot be read throws `storage`. Only proposals
    * whose `poolKey` is in `poolKeys` (the shared pools the caller's
    * principal can reach) are returned — the same agent under another
    * principal must not see them (anti-oracle); a proposal without a
@@ -155,8 +159,8 @@ export function createProposalStore({ baseDbPath, logger, clock = Date.now } = {
     try {
       dirNames = readdirSync(root, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name);
     } catch (err) {
-      logger?.warn?.(`memory-ops.proposals.store: listing root failed: ${err?.message || err}`);
-      dirNames = [];
+      logger?.warn?.(`memory-ops.proposals.store: listing root failed: ${describeError(err)}`);
+      throw memoryOpError("storage", "proposals unreadable");
     }
 
     function collectDir(dirName, roleFilter) {
@@ -170,7 +174,9 @@ export function createProposalStore({ baseDbPath, logger, clock = Date.now } = {
       try {
         entries = readdirSync(dirPath);
       } catch (err) {
-        logger?.warn?.(`memory-ops.proposals.store: listing '${dirPath}' failed: ${err?.message || err}`);
+        if (err?.code === "ENOENT") return; // removed since the root was read
+        unreadable += 1;
+        logger?.warn?.(`memory-ops.proposals.store: listing dir=${shortHash(dirPath)} failed: ${describeError(err)}`);
         return;
       }
       for (const entry of entries) {
@@ -181,7 +187,7 @@ export function createProposalStore({ baseDbPath, logger, clock = Date.now } = {
           proposal = readProposalFile(filePath);
         } catch (err) {
           unreadable += 1;
-          logger?.warn?.(`memory-ops.proposals.store: corrupt proposal file '${filePath}': ${err?.message || err}`);
+          logger?.warn?.(`memory-ops.proposals.store: corrupt proposal file path=${shortHash(filePath)}: ${describeError(err)}`);
           continue;
         }
         if (!roleFilter(proposal)) continue;
@@ -206,7 +212,7 @@ export function createProposalStore({ baseDbPath, logger, clock = Date.now } = {
   /**
    * The one pending proposal (if any) this proposer already has open against
    * this shared copy — `propose`'s duplicate-filing guard.
-   * @returns {object|null}
+   * @returns {object|null} Throws `storage` when the directory cannot be read: null would let a second proposal in.
    */
   function findPending({ sharerAgentId, sharedId, proposerAgentId }) {
     let dir;
@@ -218,8 +224,9 @@ export function createProposalStore({ baseDbPath, logger, clock = Date.now } = {
     let entries;
     try {
       entries = readdirSync(dir);
-    } catch {
-      return null;
+    } catch (err) {
+      logger?.warn?.(`memory-ops.proposals.store: duplicate check dir=${shortHash(dir)} failed: ${describeError(err)}`);
+      throw memoryOpError("storage", "proposals unreadable");
     }
     for (const entry of entries) {
       if (!entry.endsWith(".json")) continue;
@@ -227,7 +234,7 @@ export function createProposalStore({ baseDbPath, logger, clock = Date.now } = {
       try {
         proposal = readProposalFile(join(dir, entry));
       } catch (err) {
-        logger?.warn?.(`memory-ops.proposals.store: corrupt proposal file '${join(dir, entry)}': ${err?.message || err}`);
+        logger?.warn?.(`memory-ops.proposals.store: corrupt proposal file path=${shortHash(join(dir, entry))}: ${describeError(err)}`);
         continue;
       }
       if (proposal.status === "pending"

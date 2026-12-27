@@ -27,14 +27,12 @@
  *   0  All checks passed (or repaired successfully)
  *   1  Unresolved deploy-integrity violations remain
  *   2  Unexpected error
- *   3  Warnings only — integrity OK but LanceDB elevated or Dreaming cron in error state
+ *   3  Warnings only — integrity OK but LanceDB elevated or not checked, or Dreaming cron in error state
  */
 
 import { existsSync, readFileSync, mkdirSync, copyFileSync, readdirSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
-import { homedir } from "node:os";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import {
   validateDeployment,
   smokeTestExports,
@@ -45,6 +43,11 @@ import {
   repairBackupRoot,
 } from "./lib/deploy-integrity.mjs";
 import { findDeployDir } from "./lib/find-deploy-dir.mjs";
+import { configuredWriterRoot, openclawStateDir, readPluginConfigFile } from "../lib/store-location.js";
+import { listAgentTables } from "./lib/agent-tables.mjs";
+import { parseScriptArgs } from "./lib/cli-args.mjs";
+import { isMain } from "./lib/is-main.mjs";
+import { openclaw } from "./lib/openclaw-cli.mjs";
 
 const SMOKE_EXPECTATIONS = [
   { file: "lib/neo-arch.js",                exports: ["buildNeoWorkspaceAliases", "isInjectedContextText"] },
@@ -55,18 +58,15 @@ const SMOKE_EXPECTATIONS = [
 ];
 
 function parseArgs(argv) {
-  const opts = { dryRun: false, maintainLancedb: false, runCron: false, deployDir: null, expectedVersion: null, noSmoke: false, help: false };
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === "--dry-run")           opts.dryRun = true;
-    else if (a === "--maintain-lancedb") opts.maintainLancedb = true;
-    else if (a === "--run-cron")     opts.runCron = true;
-    else if (a === "--deploy-dir")   opts.deployDir = argv[++i];
-    else if (a === "--expected-version") opts.expectedVersion = argv[++i];
-    else if (a === "--no-smoke")     opts.noSmoke = true;
-    else if (a === "--help")         opts.help = true;
-  }
-  return opts;
+  const { values } = parseScriptArgs(argv, {
+    "dry-run": { type: "boolean" }, "maintain-lancedb": { type: "boolean" }, "run-cron": { type: "boolean" },
+    "deploy-dir": { type: "string" }, "expected-version": { type: "string" }, "no-smoke": { type: "boolean" }, help: { type: "boolean" },
+  });
+  return {
+    dryRun: values["dry-run"] === true, maintainLancedb: values["maintain-lancedb"] === true, runCron: values["run-cron"] === true,
+    deployDir: values["deploy-dir"] ?? null, expectedVersion: values["expected-version"] ?? null,
+    noSmoke: values["no-smoke"] === true, help: values.help === true,
+  };
 }
 
 function backupDeployDir(deployDir, files, backupRoot = repairBackupRoot()) {
@@ -86,23 +86,24 @@ function section(title) {
   console.log(`\n${"─".repeat(60)}\n  ${title}\n${"─".repeat(60)}`);
 }
 
+/** @returns {boolean|null} Whether the version counts are fine; null when the config does not tell where the store is. */
 function diagnoseLancedb() {
-  const base = join(homedir(), ".openclaw", "memory", "lancedb-namespaced");
+  let base;
+  try {
+    const stateDir = openclawStateDir();
+    base = configuredWriterRoot(readPluginConfigFile(stateDir), stateDir);
+  } catch (err) {
+    console.log(`  ✗ LanceDB not checked: ${err.message}`);
+    return null;
+  }
   if (!existsSync(base)) {
     console.log("  ✓ No LanceDB data directory found");
     return true;
   }
   let ok = true;
-  const agentDirs = readdirSync(base, { withFileTypes: true })
-    .filter((entry) => (
-      entry.isDirectory()
-      && !entry.isSymbolicLink()
-      && (
-        existsSync(join(base, entry.name, "memories.lance"))
-        || existsSync(join(base, entry.name, "memories"))
-      )
-    ))
-    .map((entry) => entry.name);
+  // The maintenance below leaves other folders alone, so their count could never get better.
+  const { agents: agentDirs, skipped } = listAgentTables(base);
+  if (skipped.length > 0) console.log(`  Not checked, no agent name: ${skipped.join(", ")}`);
   if (agentDirs.length === 0) { console.log("  ✓ LanceDB base exists but is empty"); return true; }
 
   for (const agent of agentDirs) {
@@ -126,7 +127,7 @@ function diagnoseLancedb() {
 
 function diagnoseDreamingCron({ runRequested, mutationAllowed }) {
   let cronOutput = "";
-  const cronList = spawnSync("openclaw", ["cron", "list"], { encoding: "utf8", timeout: 10000 });
+  const cronList = openclaw(["cron", "list"], 10000);
   if (cronList.status !== 0 || cronList.error) {
     console.log("  ⚠ openclaw cron list not available — skipping");
     return true;
@@ -147,7 +148,7 @@ function diagnoseDreamingCron({ runRequested, mutationAllowed }) {
       console.log(`  dry-run: would trigger openclaw cron run ${cronId}; no cron started`);
     } else {
       console.log(`  → Triggering: openclaw cron run ${cronId}`);
-      const r = spawnSync("openclaw", ["cron", "run", cronId], { encoding: "utf8", timeout: 30000 });
+      const r = openclaw(["cron", "run", cronId], 30000);
       if (r.status === 0) { console.log("  ✓ Cron triggered"); }
       else { console.log(`  ✗ Trigger failed: ${r.stderr?.trim()}`); }
     }
@@ -215,7 +216,8 @@ async function main() {
   const hasViolations = !checkReport.ok;
   // One archive directory per run, shared by the strict and advisory tiers.
   const backupRoot = repairBackupRoot();
-  if (hasViolations && mutationAllowed) {
+  // A refused source changes nothing, so there is nothing to save.
+  if (hasViolations && mutationAllowed && checkReport.preflight.ok) {
     const backupDir = backupDeployDir(deployDir, DEPLOY_FILES, backupRoot);
     console.log(`  backup → ${backupDir}`);
   }
@@ -232,10 +234,10 @@ async function main() {
   if (!report.preflight.ok) {
     console.log(`  preflight: FAIL (${report.preflight.reasons.join(", ")})`);
   }
-  for (const r of report.results) {
+  for (const [index, r] of report.results.entries()) {
     const icon = r.ok || r.repaired ? "✓" : "✗";
-    const label = r.ok ? "OK   " : r.repaired ? "FIXED" : "FAIL ";
-    const detail = r.repaired ? ` (was: ${r.reasons.join(", ")})` : r.reasons.length ? ` (${r.reasons.join(", ")})` : "";
+    const label = r.repaired ? "FIXED" : r.ok ? "OK   " : "FAIL ";
+    const detail = r.repaired ? ` (was: ${checkReport.results[index].reasons.join(", ")})` : r.reasons.length ? ` (${r.reasons.join(", ")})` : "";
     console.log(`  ${icon} ${label} ${r.file}${detail}`);
   }
 
@@ -277,7 +279,7 @@ async function main() {
   // 2. LanceDB
   section("2/3  LanceDB manifest versions");
   let lancedbOk = diagnoseLancedb();
-  if (opts.maintainLancedb && !lancedbOk) {
+  if (opts.maintainLancedb && lancedbOk === false) {
     if (!mutationAllowed) {
       console.log("  dry-run: would run maintain-lancedb --apply; no maintenance started");
     } else {
@@ -299,11 +301,12 @@ async function main() {
   section("Summary");
   console.log(`  Deploy integrity:  ${integrityOk ? "✓ OK" : "✗ FAIL"}`);
   console.log(`  Packaged files:    ${auxReport.ok ? "✓ current" : "⚠ drift (advisory)"}`);
-  console.log(`  LanceDB versions:  ${lancedbOk ? "✓ OK" : "⚠ elevated"}`);
+  console.log(`  LanceDB versions:  ${lancedbOk ? "✓ OK" : lancedbOk === null ? "⚠ not checked" : "⚠ elevated"}`);
   console.log(`  Dreaming cron:     ${cronOk ? "✓ OK" : "⚠ error state"}`);
   console.log("");
 
-  if (!integrityOk || !lancedbOk || !cronOk) {
+  // The running gateway still holds the files from before the repair.
+  if (report.results.some((r) => r.repaired) || !integrityOk || !lancedbOk || !cronOk) {
     console.log("  Restart gateway after repairs:");
     console.log("    systemctl --user restart openclaw-gateway.service");
   } else {
@@ -315,11 +318,7 @@ async function main() {
   return 0;
 }
 
-const isDirectExecution = process.argv[1]
-  ? resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))
-  : false;
-
-if (isDirectExecution) {
+if (isMain(import.meta.url)) {
   try {
     process.exitCode = await main();
   } catch (err) {

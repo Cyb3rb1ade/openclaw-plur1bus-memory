@@ -35,20 +35,23 @@ describe("withTimeout", () => {
     );
   });
 
-  it("keeps the caller-visible timeout prompt while exposing the underlying settlement", async () => {
+  it("keeps the caller-visible timeout prompt while exposing the underlying settlement", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const raw = deferred();
-    const startedAt = Date.now();
-    const error = await withTimeout(raw.promise, 15, "late-write").then(
-      () => null,
-      (caught) => caught,
-    );
+    let error;
+    const outcome = withTimeout(raw.promise, 15, "late-write").catch((caught) => { error = caught; });
 
+    t.mock.timers.tick(14);
+    await Promise.resolve();
+    assert.equal(error, undefined);
+    t.mock.timers.tick(1);
+    await Promise.resolve();
     assert.ok(error instanceof TimeoutError);
-    assert.ok(Date.now() - startedAt < 100, "the caller should not wait for the raw operation");
-    assert.equal(typeof error.settlement?.then, "function", "timeout errors must retain the raw settlement promise");
+    assert.equal(error.settlement, raw.promise);
 
     raw.resolve("late-commit");
     assert.equal(await error.settlement, "late-commit");
+    await outcome;
   });
 
   it("passes through underlying rejection", async () => {

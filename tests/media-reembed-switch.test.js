@@ -13,13 +13,13 @@ import { scanFilesForNeedles } from "../lib/media/delete.js";
 import { createMigrationStateStore } from "../lib/reembedding/state-store.js";
 import { embeddingFingerprintId } from "../lib/reembedding/fingerprint.js";
 import { identityId } from "../lib/providers/embedding-identity.js";
-import { mediaIdentityFromFingerprint } from "../lib/media/reembed.js";
+import { foundItself, mediaIdentityFromFingerprint } from "../lib/media/reembed.js";
 import { fingerprintForProfile } from "../lib/local-inference/profiles.js";
 import { NEW, OLD } from "./helpers/media-switch-env.js";
 import { MEDIA_VECTOR_DIM, buildMediaEntry } from "../engine/store/media-db.js";
-import { readdirSync, lstatSync, writeFileSync } from "node:fs";
+import { readdirSync, lstatSync, unlinkSync, writeFileSync } from "node:fs";
 import { readReembedStatus } from "../lib/media/reembed-status.js";
-import { recordDeletedSincePlan, readDeletedSincePlan } from "../lib/media/deleted-since-plan.js";
+import { recordDeletedSincePlan, readDeletedSincePlan, readRemovedSincePlan } from "../lib/media/deleted-since-plan.js";
 
 describe("media switch", () => {
   const envs = [];
@@ -82,6 +82,20 @@ describe("media switch", () => {
     assert.equal(out.ok, true, JSON.stringify(out));
     await env.restart();
     for (const row of late) assert.ok(await env.row(row.id), "a late row is in the new generation");
+  });
+
+  it("N66-C-6: a copy that turns out damaged ends the migration instead of asking for another try", async () => {
+    const env = await seeded();
+    const planned = await env.ready();
+    await env.put(11);
+    const data = join(stateRoot(env), "generations", `generation-${planned.id}`, AGENT, "memories.lance", "data");
+    for (const file of readdirSync(data)) writeFileSync(join(data, file), "garbage");
+    await env.restart();
+    const out = await outcome(env.runtime.switch({ id: planned.id, token: await env.runToken(planned.id) }));
+    assert.deepEqual([out.code, out.retryable ?? false], ["target_damaged", false]);
+    const { migration } = await env.runtime.status({ id: planned.id });
+    assert.equal(migration.state, "failed", JSON.stringify(migration.error));
+    assert.equal(env.gate.status().active, false);
   });
 
   it("T-S4/T-S19: a row deleted after the plan is gone from the new generation, also from its data files", async () => {
@@ -202,6 +216,21 @@ describe("media switch", () => {
     assert.equal((await env.runtime.switch({ id: planned.id, token: await env.runToken(planned.id) })).ok, true);
   });
 
+  it("T-S12b: a native write still running behind the shared gate is a retryable gate_busy", async () => {
+    const env = await seeded();
+    const planned = await env.ready();
+    const token = await env.runToken(planned.id);
+    const write = Promise.withResolvers();
+    env.gate.assertWritable.trackWrite(write.promise);
+    env.gateWaitMs = 1;
+    const busy = await outcome(env.runtime.switch({ id: planned.id, token }));
+    env.gateWaitMs = 0;
+    assert.equal(busy.code, "gate_busy");
+    assert.equal(busy.retryable, true);
+    write.resolve();
+    assert.equal((await env.runtime.switch({ id: planned.id, token })).ok, true);
+  });
+
   it("T-S18: recovery decides a switch a crash left undecided (register written, record still switching) and one whose register was never written", async () => {
     // Crash after the register write: the recovery probes the target and completes the record.
     const env = await seeded();
@@ -225,6 +254,62 @@ describe("media switch", () => {
     const recovered2 = await env2.runtime.recover();
     assert.equal(recovered2.state, "failed");
     assert.ok(await env2.row(env2.rows.ok1.id));
+  });
+
+  it("N58-C-1: the same picture sent several times has one vector, and copy, switch and recovery accept it", async () => {
+    const same = async () => {
+      const env = await make();
+      env.provider.embedMedia = async () => ({ ok: true, vector: vec(7) });
+      for (let n = 1; n <= 4; n++) await env.put(n, JPEG(1), "jpg", { mediaSha256: sha(1) });
+      return { env, planned: await env.ready() };
+    };
+    const { env, planned } = await same();
+    const switched = await outcome(env.runtime.switch({ id: planned.id, token: await env.runToken(planned.id) }));
+    assert.equal(switched.ok, true, JSON.stringify(switched));
+
+    const { env: crashed, planned: undecided } = await same();
+    const store = createMigrationStateStore({ stateRoot: stateRoot(crashed) });
+    const record = await store.transition(undecided.id, "ready_to_switch", "switching", { expectedRevision: store.get(undecided.id).revision });
+    const entry = (side) => ({ generation: side.generation, fingerprintId: embeddingFingerprintId(side.fingerprint), fingerprint: side.fingerprint, identityId: identityId(mediaIdentityFromFingerprint(side.fingerprint)), dimensions: MEDIA_VECTOR_DIM });
+    writeRegister({ baseDbPath: crashed.base, expectedEpoch: 0, active: { ...entry(record.target), migrationId: undecided.id, since: 1 }, retained: [{ ...entry(record.source), role: "previous", strandedRows: 0, discardPending: false, discarding: false }] });
+    await crashed.restart();
+    assert.equal((await crashed.runtime.recover()).state, "completed");
+  });
+
+  it("N58-C-1: another row with another vector is still a failed self search", () => {
+    const row = { id: "a", vector: [0.1, 0.2] };
+    assert.equal(foundItself({ id: "b", vector: Float32Array.from([1, 2]) }, { id: "a", vector: [1, 2] }), true);
+    assert.equal(foundItself({ id: "a", vector: [9, 9] }, row), true);
+    for (const hit of [undefined, { id: "b", vector: [0.1, 0.3] }, { id: "b", vector: [0.1] }, { id: "b" }]) assert.equal(foundItself(hit, row), false);
+    assert.equal(foundItself({ id: "b" }, { id: "a" }), false);
+  });
+
+  it("N55-B-4: a row that was missing from the target for a while and stands in the live room again does not block the switch", async () => {
+    const env = await make();
+    const row = await env.put(1);
+    await env.put(2);
+    const lost = await env.put(3);
+    const planned = await env.ready();
+    const file = join(env.space.blobsFor(AGENT).agentRoot, row.blobPath);
+    const bytes = readFileSync(file);
+    const catchup = async () => {
+      await env.runtime.catchup({ id: planned.id, token: await env.runToken(planned.id) });
+      await env.runtime.whenIdle();
+    };
+    unlinkSync(file);
+    env.space.blobsFor(AGENT).remove(lost.blobPath);
+    await env.restart();
+    await catchup();
+    assert.deepEqual(readRemovedSincePlan({ baseDbPath: env.base, migrationId: planned.id }), { ids: [], left: [row.id, lost.id].sort() }, "the delta took both out of the target, neither was deleted");
+    writeFileSync(file, bytes);
+    await env.restart();
+    await catchup();
+    const out = await env.runtime.switch({ id: planned.id, token: await env.runToken(planned.id) });
+    assert.equal(out.code, "reembed_switched", JSON.stringify(out));
+    await env.restart();
+    assert.ok(await env.row(row.id));
+    const data = join(stateRoot(env), "generations", `generation-${planned.id}`, AGENT, "memories.lance", "data");
+    assert.equal(scanFilesForNeedles(walk(data), [{ key: "id:x", bytes: Buffer.from(lost.id) }]).size, 0, "the row that stays behind leaves no residue in the target");
   });
 
   const statusOf = (env) => readReembedStatus({
@@ -278,6 +363,19 @@ describe("media switch", () => {
     assert.equal(statusOf(env).latest.can.switch, true);
     // The switch is still possible afterwards.
     assert.equal((await env.runtime.switch({ id: planned.id, token: await env.runToken(planned.id) })).ok, true);
+  });
+
+  it("N56-C-2: a delete refused by the maintenance of another migration does not block the switch afterwards", async () => {
+    const env = await seeded();
+    const planned = await env.ready();
+    await env.gate.enter({ reason: "test", migrationId: "other", timeoutMs: 1000 });
+    const failed = await env.life.deleteMedia({ agentId: AGENT, ids: [env.rows.ok1.id], archiveDir: env.archive, workspaceDir: env.workspace });
+    await env.gate.exit({ reason: "test", migrationId: "other" });
+    assert.deepEqual([failed.results[0].reason, failed.results[0].changed], ["rewrite_failed", false]);
+    const out = await outcome(env.runtime.switch({ id: planned.id, token: await env.runToken(planned.id) }));
+    assert.equal(out.ok, true, JSON.stringify(out));
+    await env.restart();
+    assert.ok(await env.row(env.rows.ok1.id), "the medium that was not deleted came along");
   });
 
   it("T-S20: a crash between the write-ahead entry and the removal (id listed, row still there) refuses the switch with row_count; the retried delete completes and the switch then works", async () => {

@@ -99,7 +99,10 @@ const routingCapability = Object.freeze({
     const match = /^agent:([^:]+):(.+)$/.exec(value);
     return match ? { agentId: match[1], rest: match[2] } : null;
   },
-  parseThreadSessionSuffix(value) { return { baseSessionKey: value, threadId: "" }; },
+  parseThreadSessionSuffix(value) {
+    const idx = value.lastIndexOf(":thread:");
+    return idx >= 0 ? { baseSessionKey: value.slice(0, idx), threadId: value.slice(idx + 8) } : { baseSessionKey: value, threadId: "" };
+  },
   normalizeOptionalAccountId(value) { return typeof value === "string" && value.trim() ? value.trim().toLowerCase() : undefined; },
   normalizeMessageChannel(value) { return typeof value === "string" && value.trim() ? value.trim().toLowerCase() : undefined; },
 });
@@ -170,7 +173,7 @@ async function setup(t, { security, extraConfig = {} } = {}) {
     from: `telegram:group:${chat}`, to: `telegram:group:${chat}`, senderId: userId, userId, chatId: `telegram:${chat}`,
     chatType: "group", isGroup: true, sessionKey: `agent:agent-a:telegram:group:${chat}`, config: { workspaceDir }, workspaceDir,
   });
-  return { handler, alias, live, writes, dm, group, doc, baseDbPath, interactive, commands, workspaceDir };
+  return { handler, alias, live, writes, dm, group, api, doc, baseDbPath, interactive, commands, workspaceDir };
 }
 
 const nonceOf = (reply) => /level confirm ([0-9a-f-]{36})/i.exec(reply.text)?.[1];
@@ -183,6 +186,14 @@ test("overview works without arguments and writes nothing", async (t) => {
   assert.match(reply.text, /Alive/);
   assert.match(reply.text, /Not chosen|no level has been chosen/i);
   assert.equal(writes.length, 0);
+});
+
+test("N56-A-20 the overview lists an agent once, under the id the host runs", async (t) => {
+  const { handler, dm } = await setup(t, { extraConfig: { experience: { agents: { "Agent-B": "alive", Extra: "alive" } } } });
+  const { text } = await run(handler, dm("owner"), "level");
+  assert.equal(text.split("agent-b").length, 2, text);
+  assert.match(text, /extra/);
+  assert.doesNotMatch(text, /Agent-B|Extra/);
 });
 
 test("alias /level reaches the same router", async (t) => {
@@ -229,6 +240,17 @@ test("set: preview first, nothing written until confirmed; then only experience.
   assert.doesNotMatch(overview, /agent-a: Not chosen/);
   // Same choice again is a no-op without confirmation
   assert.match((await run(handler, dm("owner"), "level accurate")).text, /Nothing to change/);
+});
+
+test("N56-F-1 the audit names the operator, not the chat's owner, for a level set through the operator path", async (t) => {
+  for (const [extra, actor] of [[{}, "telegram:owner"], [{ origin: "operator", source: "cli", gatewayClientScopes: [] }, "operator"]]) {
+    const { handler, live, dm, baseDbPath } = await setup(t);
+    const ctx = { ...dm("owner"), ...extra };
+    await run(handler, ctx, `level confirm ${nonceOf(await run(handler, ctx, "level accurate"))}`);
+    assert.equal(live().experience.agents["agent-a"], "accurate");
+    const audit = readFileSync(join(baseDbPath, ".adaptive-learning", "destructive-ops.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(audit.at(-1).actor, actor);
+  }
 });
 
 test("reset removes the row; reset without a row writes nothing", async (t) => {
@@ -342,6 +364,183 @@ test("buttons: click confirms, a click by another sender or in a group is refuse
   assert.match(edits.at(-1), /✅/);
 });
 
+test("N17-1-1: level inline buttons work under main/per-peer/per-channel-peer dmScope and Telegram DM topics", async (t) => {
+  const { handler, live, writes, dm, interactive } = await setup(t);
+  const levelHandler = interactive.find((h) => h.namespace === "plurl");
+  assert.ok(levelHandler);
+
+  const scopes = [
+    { name: "main", sessionKey: "agent:agent-a:main", level: "aware" },
+    { name: "per-peer", sessionKey: "agent:agent-a:direct:12345", level: "accurate" },
+    { name: "per-channel-peer", sessionKey: "agent:agent-a:telegram:direct:12345", level: "active" },
+  ];
+  for (const s of scopes) {
+    const preview = await run(handler, { ...dm("12345"), sessionKey: s.sessionKey }, `level ${s.level}`);
+    const nonce = nonceOf(preview);
+    assert.ok(nonce, `${s.name}: nonce`);
+    const yes = preview.channelData?.telegram?.buttons?.[0]?.[0]?.callback_data;
+    assert.equal(yes, levelButtonData("y", nonce));
+    const edits = [];
+    const res = await levelHandler.handler({
+      callback: { payload: yes.slice("plurl:".length), messageText: "preview", chatId: "12345" },
+      senderId: "12345", conversationId: "12345", accountId: "acct", isGroup: false,
+      auth: { isAuthorizedSender: true },
+      respond: { editMessage: async (m) => { edits.push(m.text); }, clearButtons: async () => {}, reply: async (m) => { edits.push(m.text); } },
+    });
+    assert.deepEqual(res, { handled: true });
+    assert.match(edits.at(-1), /✅/, `${s.name}: ${edits.at(-1)}`);
+    assert.equal(live().experience.agents["agent-a"], s.level);
+  }
+
+  // Telegram DM topic: direct-topic:<topicId> must confirm matching topic and reject mismatched topic
+  const topicPreview = await run(handler, {
+    ...dm("12345"),
+    sessionKey: "agent:agent-a:telegram:acct:direct:12345:thread:12345:77",
+    messageThreadId: "77",
+  }, "level alive");
+  const topicNonce = nonceOf(topicPreview);
+  const topicYes = topicPreview.channelData.telegram.buttons[0][0].callback_data;
+  const topicEdits = [];
+  const beforeWrites = writes.length;
+  // Wrong topic is silently refused without stripping buttons or mutating state
+  await levelHandler.handler({
+    callback: { payload: topicYes.slice("plurl:".length), messageText: "preview", chatId: "12345" },
+    senderId: "12345", conversationId: "12345:direct-topic:99", parentConversationId: "12345", threadId: "99",
+    accountId: "acct", isGroup: false, auth: { isAuthorizedSender: true },
+    respond: { editMessage: async (m) => { topicEdits.push(m.text); }, clearButtons: async () => { topicEdits.push("cleared"); }, reply: async (m) => { topicEdits.push(m.text); } },
+  });
+  assert.equal(writes.length, beforeWrites);
+  assert.equal(topicEdits.length, 0);
+
+  // Matching DM topic confirms cleanly
+  await levelHandler.handler({
+    callback: { payload: topicYes.slice("plurl:".length), messageText: "preview", chatId: "12345" },
+    senderId: "12345", conversationId: "12345:direct-topic:77", parentConversationId: "12345", threadId: "77",
+    accountId: "acct", isGroup: false, auth: { isAuthorizedSender: true },
+    respond: { editMessage: async (m) => { topicEdits.push(m.text); }, clearButtons: async () => {}, reply: async (m) => { topicEdits.push(m.text); } },
+  });
+  assert.equal(writes.length, beforeWrites + 1);
+  assert.equal(live().experience.agents["agent-a"], "alive");
+  assert.match(topicEdits.at(-1), /✅/);
+
+  // N18-1-1: Telegram DM topics under dmScope "main" and "per-peer" also work end-to-end
+  for (const [scopeName, sk, nextLevel, messageThreadId = "77"] of [
+    ["main+topic", "agent:agent-a:main:thread:12345:77", "aware"],
+    ["per-peer+topic", "agent:agent-a:direct:12345:thread:12345:77", "active"],
+    ["main implicit", "agent:agent-a:main:thread:12345:77", "aware", null],
+    ["per-peer implicit", "agent:agent-a:direct:12345:thread:12345:77", "active", null],
+  ]) {
+    const preview = await run(handler, { ...dm("12345"), sessionKey: sk, messageThreadId }, `level ${nextLevel}`);
+    assert.ok(nonceOf(preview), `${scopeName}: nonce`);
+    const yes = preview.channelData?.telegram?.buttons?.[0]?.[0]?.callback_data;
+    assert.ok(yes, `${scopeName}: button`);
+    const edits = [];
+    const before = writes.length;
+    await levelHandler.handler({
+      callback: { payload: yes.slice("plurl:".length), messageText: "preview", chatId: "12345" },
+      senderId: "12345", conversationId: "12345:direct-topic:88", parentConversationId: "12345", threadId: "88",
+      accountId: "acct", isGroup: false, auth: { isAuthorizedSender: true },
+      respond: { editMessage: async (m) => { edits.push(m.text); }, clearButtons: async () => { edits.push("cleared"); }, reply: async (m) => { edits.push(m.text); } },
+    });
+    assert.equal(writes.length, before, `${scopeName}: mismatched topic refused`);
+    assert.equal(edits.length, 0);
+    await levelHandler.handler({
+      callback: { payload: yes.slice("plurl:".length), messageText: "preview", chatId: "12345" },
+      senderId: "12345", conversationId: "12345:direct-topic:77", parentConversationId: "12345", threadId: "77",
+      accountId: "acct", isGroup: false, auth: { isAuthorizedSender: true },
+      respond: { editMessage: async (m) => { edits.push(m.text); }, clearButtons: async () => {}, reply: async (m) => { edits.push(m.text); } },
+    });
+    assert.equal(writes.length, before + 1, `${scopeName}: matching topic applies`);
+    assert.equal(live().experience.agents["agent-a"], nextLevel);
+    assert.match(edits.at(-1), /✅/, scopeName);
+  }
+});
+
+test("N18-1-2: /plur1bus level buttons work when the Telegram bot account is named 'thread'", async (t) => {
+  const { handler, live, writes, dm, doc, interactive } = await setup(t);
+  doc.bindings = [{ agentId: "agent-a", match: { channel: "telegram", accountId: "thread" } }];
+  doc.channels = { telegram: { accounts: { thread: { capabilities: { inlineButtons: "dm" } } } } };
+  const levelHandler = interactive.find((h) => h.namespace === "plurl");
+  assert.ok(levelHandler);
+
+  // Regular DM (no topic) on account "thread": peerId 12345 must not be misparsed as chatThreadId
+  const preview = await run(handler, {
+    ...dm("12345"),
+    accountId: "thread",
+    sessionKey: "agent:agent-a:telegram:thread:direct:12345",
+  }, "level active");
+  const yes = preview.channelData?.telegram?.buttons?.[0]?.[0]?.callback_data;
+  assert.ok(yes, "buttons attached on account 'thread'");
+  const edits = [];
+  await levelHandler.handler({
+    callback: { payload: yes.slice("plurl:".length), messageText: "preview", chatId: "12345" },
+    senderId: "12345", conversationId: "12345", accountId: "thread", isGroup: false,
+    auth: { isAuthorizedSender: true },
+    respond: { editMessage: async (m) => { edits.push(m.text); }, clearButtons: async () => {}, reply: async (m) => { edits.push(m.text); } },
+  });
+  assert.equal(writes.length, 1);
+  assert.equal(live().experience.agents["agent-a"], "active");
+  assert.match(edits.at(-1), /✅/);
+
+  // DM topic (:thread:<peer>:<topic>) on account "thread" without explicit messageThreadId still captures topic 7
+  const topicPreview = await run(handler, {
+    ...dm("12345"),
+    accountId: "thread",
+    sessionKey: "agent:agent-a:telegram:thread:direct:12345:thread:12345:7",
+  }, "level alive");
+  const topicYes = topicPreview.channelData?.telegram?.buttons?.[0]?.[0]?.callback_data;
+  assert.ok(topicYes);
+  const topicEdits = [];
+  await levelHandler.handler({
+    callback: { payload: topicYes.slice("plurl:".length), messageText: "preview", chatId: "12345" },
+    senderId: "12345", conversationId: "12345:direct-topic:7", parentConversationId: "12345", threadId: "7",
+    accountId: "thread", isGroup: false, auth: { isAuthorizedSender: true },
+    respond: { editMessage: async (m) => { topicEdits.push(m.text); }, clearButtons: async () => {}, reply: async (m) => { topicEdits.push(m.text); } },
+  });
+  assert.equal(writes.length, 2);
+  assert.equal(live().experience.agents["agent-a"], "alive");
+  assert.match(topicEdits.at(-1), /✅/);
+
+  // N23-1-2: :direct-topic:<n> in from without explicit messageThreadId must populate chatThreadId
+  const directTopicMain = await run(handler, {
+    ...dm("12345"),
+    accountId: "thread",
+    from: "telegram:12345:direct-topic:12",
+    to: "telegram:12345:direct-topic:12",
+    sessionKey: "agent:agent-a:main",
+  }, "level accurate");
+  const directTopicMainYes = directTopicMain.channelData?.telegram?.buttons?.[0]?.[0]?.callback_data;
+  assert.ok(directTopicMainYes);
+  const directTopicMainEdits = [];
+  await levelHandler.handler({
+    callback: { payload: directTopicMainYes.slice("plurl:".length), messageText: "preview", chatId: "12345" },
+    senderId: "12345", conversationId: "12345:direct-topic:12", parentConversationId: "12345", threadId: "12",
+    accountId: "thread", isGroup: false, auth: { isAuthorizedSender: true },
+    respond: { editMessage: async (m) => { directTopicMainEdits.push(m.text); }, clearButtons: async () => {}, reply: async (m) => { directTopicMainEdits.push(m.text); } },
+  });
+  assert.equal(writes.length, 3);
+  assert.equal(live().experience.agents["agent-a"], "accurate");
+  assert.match(directTopicMainEdits.at(-1), /✅/);
+});
+
+test("N16-1-3: /plur1bus level omits Telegram inline buttons when disabled or unbound", async (t) => {
+  const { handler, dm, doc } = await setup(t);
+  doc.channels = { telegram: { capabilities: { inlineButtons: "off" } } };
+  const offReply = await run(handler, dm("owner"), "level accurate");
+  assert.ok(nonceOf(offReply), "text confirm fallback stays present");
+  assert.equal(offReply.channelData, undefined);
+
+  doc.channels = { telegram: { capabilities: { inlineButtons: "group" } } };
+  const groupOnlyReply = await run(handler, dm("owner"), "level active");
+  assert.equal(groupOnlyReply.channelData, undefined);
+
+  doc.channels = { telegram: { capabilities: { inlineButtons: "dm" } } };
+  doc.bindings = [];
+  const unboundReply = await run(handler, dm("owner"), "level aware");
+  assert.ok(nonceOf(unboundReply));
+  assert.equal(unboundReply.channelData, undefined);
+});
+
 test("/enable and /disable name a deviation from the chosen level", async (t) => {
   const { handler, dm, workspaceDir } = await setup(t, { extraConfig: { experience: { agents: { "agent-a": "aware" } } } });
   const configPath = join(workspaceDir, "openclaw.json");
@@ -437,4 +636,87 @@ test("i18n: the short help names the four levels and no retired level word", asy
     assert.match(help, /aware, accurate, active (oder|or) alive/, lang);
     assert.doesNotMatch(help, /leicht|mitdenkend|komplett|Full Experience/, lang);
   }
+});
+
+test("N24-1-2: handleLevelButton enforces isGroup===false and positive chatId, and runLevelCommand reads in-band topics from commandCtx.to", async (t) => {
+  const { handler, live, writes, dm, interactive } = await setup(t);
+  const levelHandler = interactive.find((h) => h.namespace === "plurl");
+  assert.ok(levelHandler);
+
+  // 1. In-band topic on commandCtx.to (under dmScope: main, no messageThreadId, plain from)
+  const preview = await run(handler, {
+    ...dm("12345"),
+    sessionKey: "agent:agent-a:main",
+    from: "telegram:12345",
+    to: "telegram:12345:direct-topic:12",
+  }, "level active");
+  const nonce = nonceOf(preview);
+  assert.ok(nonce);
+  const yes = preview.channelData?.telegram?.buttons?.[0]?.[0]?.callback_data;
+  assert.equal(yes, levelButtonData("y", nonce));
+
+  const edits = [];
+  const beforeWrites = writes.length;
+  const tap = (extra = {}) => levelHandler.handler({
+    callback: { payload: yes.slice("plurl:".length), messageText: "preview", chatId: "12345" },
+    senderId: "12345",
+    conversationId: "12345:direct-topic:12",
+    parentConversationId: "12345",
+    threadId: "12",
+    accountId: "acct",
+    isGroup: false,
+    auth: { isAuthorizedSender: true },
+    respond: {
+      editMessage: async (m) => { edits.push(m.text); },
+      clearButtons: async () => { edits.push("cleared"); },
+      reply: async (m) => { edits.push(m.text); },
+    },
+    ...extra,
+  });
+
+  // Fail closed when isGroup is missing/undefined or chatId is not a positive integer
+  await tap({ isGroup: undefined });
+  await tap({ senderId: "0", conversationId: "0:direct-topic:12", parentConversationId: "0", callback: { payload: yes.slice("plurl:".length), messageText: "preview", chatId: "0" } });
+  await tap({ senderId: "owner", conversationId: "owner:direct-topic:12", parentConversationId: "owner", callback: { payload: yes.slice("plurl:".length), messageText: "preview", chatId: "owner" } });
+  // Wrong topic must also refuse
+  await tap({ conversationId: "12345:direct-topic:99", threadId: "99" });
+  assert.equal(writes.length, beforeWrites);
+  assert.equal(edits.length, 0);
+
+  // Matching topic 12 confirms cleanly
+  await tap();
+  assert.equal(writes.length, beforeWrites + 1);
+  assert.equal(live().experience.agents["agent-a"], "active");
+  assert.match(edits.at(-1), /✅/);
+
+  // slash:-prefixed commandCtx.to must never leak a topic id
+  const slashPreview = await run(handler, {
+    ...dm("12345"),
+    sessionKey: "agent:agent-a:main",
+    from: "telegram:12345",
+    to: "slash:12345:topic:55",
+  }, "level aware");
+  const slashYes = slashPreview.channelData?.telegram?.buttons?.[0]?.[0]?.callback_data;
+  assert.ok(slashYes);
+  const slashEdits = [];
+  await levelHandler.handler({
+    callback: { payload: slashYes.slice("plurl:".length), messageText: "preview", chatId: "12345" },
+    senderId: "12345",
+    conversationId: "12345",
+    accountId: "acct",
+    isGroup: false,
+    auth: { isAuthorizedSender: true },
+    respond: { editMessage: async (m) => { slashEdits.push(m.text); }, clearButtons: async () => {}, reply: async (m) => { slashEdits.push(m.text); } },
+  });
+  assert.equal(live().experience.agents["agent-a"], "aware");
+  assert.match(slashEdits.at(-1), /✅/);
+});
+
+test("N29-1-3 level confirmation does not echo the host failure", async t => {
+  const { api, handler, dm } = await setup(t);
+  api.runtime.config.mutateConfigFile = async () => { throw new Error("host-private"); };
+  const nonce = nonceOf(await run(handler, dm("owner"), "level accurate"));
+  const reply = await run(handler, dm("owner"), "level confirm " + nonce);
+  assert.match(reply.text, /Level change unconfirmed/);
+  assert.doesNotMatch(reply.text, /host-private/);
 });

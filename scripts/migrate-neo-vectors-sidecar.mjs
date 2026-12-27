@@ -16,22 +16,17 @@
  */
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { homedir } from "node:os";
 
 import { migrateInlineVectorsToSidecar } from "../lib/neo-arch.js";
+import { configuredNeoRoot, openclawStateDir, readPluginConfigFile } from "../lib/store-location.js";
+import { parseScriptArgs } from "./lib/cli-args.mjs";
 
 function parseArgs(argv) {
-  const args = { root: join(homedir(), ".openclaw", "memory", "lancedb-namespaced", "_neo"), workspace: "", dryRun: false, json: false };
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === "--root") args.root = argv[++i] || args.root;
-    else if (arg === "--workspace") args.workspace = argv[++i] || "";
-    else if (arg === "--dry-run") args.dryRun = true;
-    else if (arg === "--json") args.json = true;
-    else if (arg === "--help" || arg === "-h") { args.help = true; }
-    else throw new Error(`unknown argument: ${arg}`);
-  }
-  return args;
+  const { values } = parseScriptArgs(argv, {
+    root: { type: "string" }, workspace: { type: "string" }, "dry-run": { type: "boolean" },
+    json: { type: "boolean" }, help: { type: "boolean", short: "h" },
+  });
+  return { root: values.root ?? "", workspace: values.workspace ?? "", dryRun: values["dry-run"] === true, json: values.json === true, help: values.help };
 }
 
 function main() {
@@ -39,6 +34,10 @@ function main() {
   if (args.help) {
     process.stdout.write("usage: migrate-neo-vectors-sidecar.mjs [--root <neoRoot>] [--workspace <dirname>] [--dry-run] [--json]\n");
     return 0;
+  }
+  if (!args.root) {
+    const home = openclawStateDir();
+    args.root = configuredNeoRoot(readPluginConfigFile(home), home);
   }
   const workspacesDir = join(args.root, "workspaces");
   if (!existsSync(workspacesDir)) throw new Error(`no workspaces directory under ${args.root}`);

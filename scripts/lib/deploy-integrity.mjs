@@ -73,6 +73,7 @@ export const DEPLOY_FILES = [
   "engine/checkpoint/checkpoint-store.js",
   "engine/commands/command-helpers.js",
   "engine/commands/merge-review.js",
+  "engine/commands/morning-review.js",
   "engine/commands/review-buttons.js",
   "engine/commands/plur1bus-command.js",
   "engine/config/engine-config-schema.js",
@@ -146,12 +147,14 @@ export const DEPLOY_FILES = [
   "lib/neo-worker-runtime.js",
   "lib/abort.js",
   "lib/relevant-memory-context.js",
+  "lib/memory-columns.js",
   "lib/memory-merge-safety.js",
   "lib/contradiction-detector.js",
   "lib/recall-pipeline.js",
   "lib/knowledge-lexical.js",
   "lib/recall-keyword-fallback.js",
   "lib/recall-turn-merge.js",
+  "lib/chat-route.js",
   "lib/recall-context.js",
   "lib/sensitivity.js",
   "lib/sensitivity-queue.js",
@@ -169,6 +172,7 @@ export const DEPLOY_FILES = [
   "lib/local-decision/preparation.js",
   "lib/local-model-generation.js",
   "lib/recall-budget.js",
+  "lib/memory-write-lock.js",
   "lib/with-timeout.js",
   "lib/log-redact.js",
   "lib/provider-error.js",
@@ -257,10 +261,10 @@ export const DEPLOY_FILES = [
   "lib/memory-context-sanitize.js",
   "lib/memory-doctor.js",
   "lib/memory-dynamics.js",
+  "lib/retrieval-booking.js",
   "lib/memory-fact-quality.js",
   "lib/graph-edge-index.js",
   "lib/memory-graph.js",
-  "lib/memory-merge-safety.js",
   "lib/memory-request-context.js",
   "lib/shared-memory.js",
   "lib/shared-memory-migration.js",
@@ -273,9 +277,11 @@ export const DEPLOY_FILES = [
   "lib/safe-update.js",
   "lib/importance-status.js",
   "lib/store-limits.js",
+  "lib/store-receipt.js",
   "lib/memory-chunking.js",
   "lib/encoding-llm.js",
   "lib/score.js",
+  "lib/table-scan.js",
   "lib/semantic-input.js",
   "lib/semantic-lens-index.js",
   "lib/semantic-lens-writer.js",
@@ -291,6 +297,7 @@ export const DEPLOY_FILES = [
   "lib/setup/feature-profiles.js",
   "lib/setup/feature-cron-native.js",
   "lib/setup/feature-cron-plugin-runtime.js",
+  "lib/setup/openclaw-package.js",
   "lib/command-origin.js",
   "lib/setup/skill-default.js",
   "lib/setup/skill-workshop-plugin-runtime.js",
@@ -298,6 +305,7 @@ export const DEPLOY_FILES = [
   "lib/setup/skill-workshop-host-actions.js",
   "lib/setup/skill-workshop-sync.js",
   "lib/feature-cron-specs.js",
+  "lib/feature-cron-decoder.js",
   "lib/setup/feature-cron-plan.js",
   "lib/setup/feature-cron-bootstrap.js",
   "lib/setup/control-ui-plugin-runtime.js",
@@ -364,6 +372,7 @@ export const DEPLOY_FILES = [
   "lib/reembedding/lifecycle.js",
   "lib/reembedding/neo-sidecar.js",
   "lib/neo-vector-space.js",
+  "lib/nearest-neighbours.js",
   "lib/embedding-space.js",
   "lib/reembedding/planner.js",
   "lib/reembedding/runtime-config.js",
@@ -398,6 +407,7 @@ export const DEPLOY_FILES = [
   // ── humanization features ──────────────────────────────────────────────────
   "lib/jsonl-utils.js",
   "lib/atomic-file.js",
+  "lib/vault-output.js",
   "lib/mood-style-directive.js",
   "lib/review-narrative-lead.js",
   "lib/review-workspace-status.js",
@@ -421,6 +431,7 @@ export const DEPLOY_FILES = [
   "dist/control-ui/jev-key/i18n.js",
   "dist/control-ui/jev-key/catalog-de.js",
   "lib/internal-cron-reply.js",
+  "lib/job-output.js",
   "lib/time-window.js",
   "lib/persona-voice.js",
   "lib/reaction-directive.js",
@@ -519,6 +530,7 @@ export const DEPLOY_FILES = [
   "lib/reminder-delivery.js",
   "lib/reminder-extraction.js",
   "lib/reminder-learning.js",
+  "lib/reminder-lifecycle.js",
   "lib/reminder-nudge.js",
   "lib/reminder-parser.js",
   "lib/reminder-pending.js",
@@ -541,6 +553,10 @@ export const DEPLOY_FILES = [
   "scripts/setup-feature-crons.mjs",
   "scripts/run-feature-cron.mjs",
   "scripts/lib/openclaw-cli.mjs",
+  "scripts/lib/is-main.mjs",
+  "scripts/lib/agent-tables.mjs",
+  "scripts/lib/cli-args.mjs",
+  "scripts/lib/gateway-process.mjs",
   "scripts/lib/find-deploy-dir.mjs",
   // ── speaker diarization / naming (D1–D4) ───────────────────────────────────
   "lib/speaker-segment-schema.js",
@@ -555,6 +571,7 @@ export const DEPLOY_FILES = [
   "lib/critical-push-classifier.js",
   "lib/critical-push-state.js",
   "lib/critical-review.js",
+  "lib/critical-selection.js",
   // 7.16.10: Critical Push mit Telegram-Knöpfen (Text/Callback-Daten und Versand).
   "lib/critical-buttons.js",
   "lib/critical-button-delivery.js",
@@ -572,6 +589,7 @@ export const DEPLOY_FILES = [
   "lib/install/soul-patcher.js",
   "lib/job-lock.js",
   "lib/job-rate-limit.js",
+  "lib/jobs/conflict-evidence.js",
   "lib/jobs/conflict-resolver.js",
   "lib/jobs/apply-conflict-resolution.js",
   "lib/jobs/consolidation-report.js",
@@ -607,10 +625,13 @@ export const DEPLOY_FILES = [
   "lib/obsidian/record-index.js",
   "lib/obsidian/record-schema.js",
   "lib/obsidian/record-writer.js",
+  "lib/obsidian/removed-mirrors.js",
+  "lib/obsidian/review-targets.js",
   "lib/obsidian/safe-paths.js",
   "lib/obsidian/semantic-conflict-graph.js",
   "lib/obsidian/semantic-duplicate-scan.js",
   "lib/obsidian/tasks-generator.js",
+  "lib/obsidian/visible-markdown.js",
   "lib/obsidian/weekly-synthesis.js",
   "lib/pattern-detector-embedding.js",
   "lib/pattern-detector.js",
@@ -644,6 +665,10 @@ export const DEPLOY_FILES = [
   // aus EXPORT_EXPECTATIONS, diese Skripte werden also nicht ausgeführt.
   "scripts/auto-capture-lancedb.mjs",
   "scripts/build-code-index.mjs",
+  "lib/code-index/query.js",
+  "lib/code-index/schema.js",
+  "lib/code-index/ts-source-indexer.js",
+  "lib/code-index/workspace-indexer.js",
   "scripts/cleanup-vault-missing-tasks.mjs",
   "scripts/maintain-lancedb.mjs",
   "scripts/migrate-missing-columns.mjs",
@@ -685,9 +710,13 @@ export const DEPLOY_FILES = [
   "scripts/lib/deploy-integrity.mjs",
   "scripts/lib/installer-config.mjs",
   "scripts/lib/patch-agents-memory-instructions.mjs",
+  "lib/install/agents-patcher.js",
   // HM1 Task 3: store snapshot step (installer update/adoption path).
   "scripts/snapshot-store.mjs",
   "lib/snapshot/store-snapshot.js",
+  "lib/snapshot/reapply-tombstones.js",
+  "lib/snapshot/repeat-deletions.js",
+  "lib/store-location.js",
   // HM1 Task 2: `openclaw plur1bus selftest`.
   "lib/setup/selftest-plugin-runtime.js",
   "lib/selftest/addon-probes.js",
@@ -816,6 +845,22 @@ export function validateFile({ deployPath, repoPath }) {
   return { ok: reasons.length === 0, reasons };
 }
 
+/** Copy beside the target and rename: a reader never sees half a file. */
+function copyFileAtomically(source, target) {
+  const tmpPath = `${target}.plur1bus-repair-${process.pid}`;
+  try {
+    copyFileSync(source, tmpPath);
+    renameSync(tmpPath, target);
+  } catch (err) {
+    try {
+      if (lstatOrNull(tmpPath)) unlinkSync(tmpPath);
+    } catch (cleanupErr) {
+      err.message = `${err.message}; temp cleanup failed: ${cleanupErr.message}`;
+    }
+    throw err;
+  }
+}
+
 /**
  * Copies the repo source over the deployed file. No-op (reports only) in
  * dry-run mode.
@@ -823,7 +868,7 @@ export function validateFile({ deployPath, repoPath }) {
  * @param {{deployPath: string, repoPath: string, dryRun?: boolean, copyFile?: Function}} options
  * @returns {{repaired: boolean, dryRun: boolean, reason?: string}}
  */
-export function repairFile({ deployPath, repoPath, dryRun = false, copyFile = copyFileSync }) {
+export function repairFile({ deployPath, repoPath, dryRun = false, copyFile = copyFileAtomically }) {
   if (!existsSync(repoPath)) {
     return { repaired: false, dryRun, reason: "missing-repo-source" };
   }
@@ -833,6 +878,14 @@ export function repairFile({ deployPath, repoPath, dryRun = false, copyFile = co
   mkdirSync(dirname(deployPath), { recursive: true });
   copyFile(repoPath, deployPath);
   return { repaired: true, dryRun };
+}
+
+function isSameDirectory(left, right) {
+  try {
+    return realpathSync(left) === realpathSync(right);
+  } catch {
+    return false; // a missing directory is reported per file
+  }
 }
 
 /**
@@ -850,7 +903,7 @@ export function validateDeployment({
   repair = false,
   dryRun = false,
   expectedVersion = null,
-  copyFile = copyFileSync,
+  copyFile = copyFileAtomically,
   readSourceFile = readFileSync,
 }) {
   const preflightReasons = [];
@@ -913,9 +966,12 @@ export function validateDeployment({
     reasons: [...new Set(preflightReasons)],
     missingSources,
   };
-  const sourceSnapshotMatches = () => {
+  // Per copy only the copied file is hashed again; the whole snapshot is checked
+  // before the first and after the last copy. Hashing all of it for every file
+  // kept a version update half-installed for many seconds.
+  const sourceSnapshotMatches = (only) => {
     try {
-      for (const [file, digest] of sourceDigests) {
+      for (const [file, digest] of only ? [[only, sourceDigests.get(only)]] : sourceDigests) {
         const sourcePath = join(repoDir, file);
         if (!existsSync(sourcePath) || sha256(sourcePath) !== digest) return false;
       }
@@ -924,15 +980,12 @@ export function validateDeployment({
       return false;
     }
   };
-  const mayRepair = repair && preflight.ok;
-  const snapshots = new Map();
-  if (mayRepair && !dryRun) {
-    for (const file of files) {
-      const deployPath = join(deployDir, file);
-      snapshots.set(file, existsSync(deployPath) ? readFileSync(deployPath) : null);
-    }
-  }
+  // A source checked against itself has nothing to restore.
+  const mayRepair = repair && preflight.ok && !isSameDirectory(deployDir, repoDir);
+  // Only files this run writes: putting back others would undo what someone else changed meanwhile.
+  const previousContents = new Map();
   let transactionFailed = false;
+  let copyStarted = false;
   const results = files.map((file) => {
     const deployPath = join(deployDir, file);
     const repoPath = join(repoDir, file);
@@ -941,11 +994,13 @@ export function validateDeployment({
 
     if (!ok && mayRepair && !transactionFailed) {
       try {
-        if (!dryRun && !sourceSnapshotMatches()) {
+        if (!dryRun && !sourceSnapshotMatches(copyStarted ? file : undefined)) {
           transactionFailed = true;
           ok = false;
           reasons = ["source-snapshot-changed"];
         } else {
+          copyStarted = true;
+          if (!dryRun) previousContents.set(file, existsSync(deployPath) ? { content: readFileSync(deployPath), mode: statSync(deployPath).mode & 0o777 } : null);
           const outcome = repairFile({ deployPath, repoPath, dryRun, copyFile });
           repaired = outcome.repaired;
           if (!repaired && !dryRun) {
@@ -956,7 +1011,7 @@ export function validateDeployment({
             const revalidated = validateFile({ deployPath, repoPath });
             ok = revalidated.ok;
             reasons = revalidated.reasons;
-            if (!ok || !sourceSnapshotMatches()) {
+            if (!ok || !sourceSnapshotMatches(file)) {
               transactionFailed = true;
               ok = false;
               if (revalidated.ok) reasons = ["source-snapshot-changed"];
@@ -985,19 +1040,29 @@ export function validateDeployment({
   }
 
   if (transactionFailed) {
-    for (const [file, content] of snapshots) {
+    // The copy may have failed on a full disk. Each file is replaced or left as
+    // it is, and one that cannot be put back does not keep the others from it.
+    const notRestored = new Set();
+    for (const [file, previous] of previousContents) {
       const deployPath = join(deployDir, file);
-      if (content === null) {
-        if (existsSync(deployPath)) unlinkSync(deployPath);
-      } else {
-        mkdirSync(dirname(deployPath), { recursive: true });
-        writeFileSync(deployPath, content);
+      try {
+        if (previous === null) {
+          if (existsSync(deployPath)) unlinkSync(deployPath);
+        } else if (!existsSync(deployPath) || !readFileSync(deployPath).equals(previous.content)) {
+          writeFileAtomically(deployPath, previous.content, previous.mode);
+        }
+      } catch {
+        notRestored.add(file);
       }
     }
     preflight.ok = false;
-    preflight.reasons.push("repair-transaction-rolled-back");
+    preflight.reasons.push(notRestored.size === 0 ? "repair-transaction-rolled-back" : "repair-rollback-incomplete");
     for (const result of results) {
-      if (result.repaired) {
+      if (notRestored.has(result.file)) {
+        result.repaired = false;
+        result.ok = false;
+        result.reasons = ["repair-rollback-failed"];
+      } else if (result.repaired) {
         result.repaired = false;
         result.ok = false;
         result.reasons = ["repair-transaction-rolled-back"];

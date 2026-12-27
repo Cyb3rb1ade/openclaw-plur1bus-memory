@@ -11,6 +11,7 @@ import {
 import { embeddingFingerprintId } from "../lib/reembedding/fingerprint.js";
 import { normalizeEmbeddingConfig } from "../lib/providers/config-normalize.js";
 import { fingerprintForProfile, normalizeProfile, profileFingerprintId } from "../lib/local-inference/profiles.js";
+import { current, setCurrent } from "../lib/local-inference/registry.js";
 import { createInstanceRuntime } from "../lib/local-inference/runtime.js";
 import { PROFILE, SHA } from "./helpers/local-inference-fake.js";
 
@@ -38,6 +39,17 @@ test("listReembeddingTargets without an instance is what it was; with one the pr
   assert.deepEqual([...entry.serving], ["gpu1"]);
   assert.match(entry.warnings[0], /Vektorraum bleibt nur gültig/);
   assert.doesNotMatch(JSON.stringify(entry), /gpu1\.example|https?:/, "no address in the entry");
+});
+
+test("default catalog and named resolution follow the active runtime at call time", () => {
+  const previous = current();
+  try {
+    setCurrent(instanceFor());
+    assert.ok(listReembeddingTargets().targets.some(target => target.id === "instance-emb-4"));
+    assert.equal(resolveReembeddingTarget({ profile: "instance-emb-4" }).kind, "instance");
+    setCurrent(instanceFor("off"));
+    assert.throws(() => resolveReembeddingTarget({ profile: "instance-emb-4" }), { code: "target_unknown" });
+  } finally { setCurrent(previous); }
 });
 
 test("the active instance profile is flagged as current", () => {

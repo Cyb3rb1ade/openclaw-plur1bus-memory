@@ -78,3 +78,36 @@ test("forRecall exposes a non-waiting handle and capture fetches count as work",
   assert.equal(idle.tryEndpoint(), null);
   assert.equal(idle.busy(), false);
 });
+
+test("N55-E-2 a server that automatic reminders keep off is not offered to the other uses", async () => {
+  const build = (reminders, extra = {}) => {
+    let selected = null;
+    const controller = createReminderDecisionController({
+      cfg: { reminders, ...extra }, runtime: {}, env: {},
+      preparation: { status: () => ({ state: "ready" }), prepare: async () => ({}), stop: async () => {} },
+      supervisor: {
+        select: spec => { selected = spec; }, snapshot: () => ({ state: selected ? "running" : "idle" }), stop: async () => {},
+        endpoint: async () => null, tryEndpoint: () => null,
+      },
+    });
+    controller.reconcile();
+    return { controller, selected: () => selected };
+  };
+  const local = { decisionModel: { provider: "local" } };
+  const on = build({}, local);
+  assert.ok(on.selected());
+  assert.equal(on.controller.forCapture().localDecision.ready, true);
+  assert.equal(on.controller.snapshot().decision.uses.chunking.available, true);
+
+  const off = build({ autoExtract: false }, local);
+  assert.equal(off.selected(), null);
+  assert.equal(off.controller.forCapture().localDecision.ready, false);
+  assert.equal(off.controller.forRecall().ready, false);
+  const { chunking } = off.controller.snapshot().decision.uses;
+  assert.deepEqual([chunking.available, chunking.reason], [false, "local-not-ready"]);
+
+  // "auto" moves on to the configured address instead of waiting for a server that never starts.
+  const custom = { decisionModel: { provider: "auto", custom: { baseUrl: "http://127.0.0.1:8080" } } };
+  assert.equal(build({}, custom).controller.snapshot().decision.route, "local");
+  assert.equal(build({ autoExtract: false }, custom).controller.snapshot().decision.route, "custom");
+});

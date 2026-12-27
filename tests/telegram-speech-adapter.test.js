@@ -17,6 +17,10 @@ test('disabled does not assess; shadow sends canonical neutral; raw directions b
  const shadow=await planTelegramSpeech({agentId:'main',versions},{config:config('shadow'),planner});assert.equal(shadow.versions[0].speech,'Danke 🐈.');
  const raw=await planTelegramSpeech({agentId:'main',versions:[{id:'de',text:'[laughs] Hallo'}]},{config:config('active'),planner});assert.equal(raw.versions[0].blocked,true);assert.equal(raw.versions[0].speech,'');assert.equal(calls,1);
 });
+test('N59-H-21: speech direction follows emotion.jev.agents in the spelling the config uses',async()=>{
+ const {planTelegramSpeech}=await load();const mode=async agents=>(await planTelegramSpeech({agentId:'main',versions},{config:{emotion:{jev:{enabled:true,agents,mode:'shadow'}}},planner:async()=>({ok:false})})).mode;
+ assert.equal(await mode({Main:true}),'shadow');assert.equal(await mode({Main:false}),'disabled');assert.equal(await mode({main:false,Main:true}),'disabled');
+});
 test('private context requires bound run, agent, ownership, expiry and canonical workspace path',async()=>{
  const {readSpeechContext}=await load();const workspace=realpathSync(makeTempDir('speech-')); // canonical workspace (macOS: /var -> /private/var)
  const dir=join(workspace,'.plur1bus','speech-context');mkdirSync(dir,{recursive:true,mode:0o700});const file=join(dir,'a'.repeat(64)+'.json');const now=Date.now();const ctx={version:1,agentId:'main',runId:'r',sessionId:'s',createdAt:now-10,expiresAt:now+10000,mood:{joy:.5},persona:'',context:[{role:'user',content:'Danke'}]};writeFileSync(file,JSON.stringify(ctx),{mode:0o600});const opts={workspace,agentId:'main',runId:'r',file,now};

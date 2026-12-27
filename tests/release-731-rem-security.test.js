@@ -80,6 +80,8 @@ function dbFor(rows, {
   calls.where = calls.where || [];
   calls.offset = calls.offset || [];
   calls.limit = calls.limit || [];
+  calls.batch = calls.batch || [];
+  calls.rowsRead = calls.rowsRead || 0;
   calls.unfiltered = calls.unfiltered || 0;
 
   return {
@@ -113,6 +115,15 @@ function dbFor(rows, {
               ? predicateRows(rows, state.clause)
               : rows;
             return eligible.slice(state.offset, state.offset + state.limit);
+          },
+          async *execute({ maxBatchLength }) {
+            calls.batch.push(maxBatchLength);
+            const eligible = await builder.toArray();
+            for (let at = 0; at < eligible.length; at += maxBatchLength) {
+              const batch = eligible.slice(at, at + maxBatchLength);
+              calls.rowsRead += batch.length;
+              yield { toArray: () => batch };
+            }
           },
         };
         return builder;
@@ -298,7 +309,7 @@ test("REM user partition does not mix multiple normalized users and avoids prefi
     ...[0, 1, 2, 3].map((id) => row(`user-b-${id}`, `SECRET USER B ${id}`, {
       scope: "user", agentId: AGENT, storedBy: AGENT, ownerUserId: USER_B,
     })),
-    ...[0, 1, 2].map((id) => row(`user-a-${id}`, `USER A ${id}`, {
+    ...[0, 1, 2, 3, 4, 5, 6].map((id) => row(`user-a-${id}`, `USER A ${id}`, {
       scope: "user", agentId: AGENT, storedBy: AGENT, ownerUserId: USER_A,
     })),
   ];
@@ -321,7 +332,8 @@ test("REM user partition does not mix multiple normalized users and avoids prefi
   assert.deepEqual(memories.map((memory) => memory.id), ["user-a-0", "user-a-1", "user-a-2"]);
   assert.ok(calls.where[0].includes("scope = 'user'"));
   assert.ok(calls.where[0].includes(`ownerUserId = '${USER_A}'`));
-  assert.ok(calls.offset.length >= 1, "bounded pagination must be explicit");
+  assert.deepEqual(calls.batch, [3], "bounded pagination must be explicit");
+  assert.equal(calls.rowsRead, 3, "the scan must stop once it has enough rows");
 });
 
 test("REM refuses a shared workspace vault target for private material", () => {

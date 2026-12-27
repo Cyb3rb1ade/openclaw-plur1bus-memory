@@ -18,30 +18,35 @@
  *
  * Options:
  *   --agent <id>          table under --base (repeatable)
- *   --all                 every table under --base (directories with memories.lance, depth ≤ 3),
- *                         including the shared pools under .plur1bus-shared (7.21.10)
+ *   --all                 every agent table under --base (directories with memories.lance, depth ≤ 3),
+ *                         including the shared pools under .plur1bus-shared (7.21.10). Without
+ *                         --base also those of the other recall namespaces
  *   --table-dir <dir>     explicit table directory (repeatable)
- *   --base <dir>          default ~/.openclaw/memory/lancedb-namespaced
+ *   --base <dir>          default: where the configured store keeps the agents it writes
  *   --dry-run (default)   list tables, rows, existing index and an estimate
  *   --apply               build the indices (audit log .adaptive-learning/destructive-ops.jsonl in
- *                         <base>/.. for tables under --base, else in the table's parent directory)
+ *                         <base>/.. or <configured store>/.., else in the table's parent directory)
  *   --replace             rebuild an existing full-text index
  *   --allow-running-gateway  only for tables outside ~/.openclaw
  *   --json                machine-readable report
- * --apply refuses to run while the gateway is up for a table inside ~/.openclaw.
+ * --apply refuses to run while the gateway is up for a table inside ~/.openclaw,
+ * and when that cannot be told.
  *
  * Exit codes: 0 success (or nothing to do), 1 error.
  */
 
-import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { createRequire } from "node:module";
 
 import { LEXICAL_FTS_COLUMN, LEXICAL_FTS_INDEX_OPTIONS, buildLexicalFtsIndex } from "../lib/recall-lexical-arm.js";
-import { appendDestructiveOpLog, resolveInside, safeAgentId } from "../lib/sql-safety.js";
+import { hostAgentId } from "../lib/featureModels.js";
+import { appendDestructiveOpLog, isSafeAgentId, resolveInside, safeAgentId } from "../lib/sql-safety.js";
 import { SHARED_ROOT_SEGMENT } from "../lib/shared-memory-pool.js";
+import { configuredStoreRoot, configuredTableRoots, configuredWriterRoot, liveStoreRoots, openclawStateDir, readPluginConfigFile, realPath } from "../lib/store-location.js";
+import { isInsideDir } from "./neo-origin-backfill.mjs";
+import { detectGatewayRunning, gatewayRefusal } from "./lib/gateway-process.mjs";
+import { isMain } from "./lib/is-main.mjs";
 
 const require = createRequire(import.meta.url);
 
@@ -58,7 +63,7 @@ const MAX_SCAN_DEPTH = 3;
  * @returns {{agents: string[], all: boolean, tableDirs: string[], base: string, apply: boolean, replace: boolean, allowRunningGateway: boolean, json: boolean}}
  */
 export function parseArgs(argv) {
-  const opts = { agents: [], all: false, tableDirs: [], base: join(homedir(), ".openclaw", "memory", "lancedb-namespaced"), apply: false, replace: false, allowRunningGateway: false, json: false };
+  const opts = { agents: [], all: false, tableDirs: [], base: "", apply: false, replace: false, allowRunningGateway: false, json: false };
   const value = (i, flag) => {
     const v = argv[i];
     if (!v || v.startsWith("--")) throw new Error(`${flag} requires a value`);
@@ -66,7 +71,7 @@ export function parseArgs(argv) {
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === "--agent") opts.agents.push(safeAgentId(value(++i, a)));
+    if (a === "--agent") opts.agents.push(hostAgentId(safeAgentId(value(++i, a))));
     else if (a === "--all") opts.all = true;
     else if (a === "--table-dir") opts.tableDirs.push(resolve(value(++i, a)));
     else if (a === "--base") opts.base = resolve(value(++i, a));
@@ -81,27 +86,14 @@ export function parseArgs(argv) {
   return opts;
 }
 
-function gatewayRunning() {
-  let systemd = "unknown";
-  try {
-    systemd = execFileSync("systemctl", ["--user", "is-active", "openclaw-gateway"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-  } catch (error) {
-    systemd = String(error?.stdout || "").trim() || "unknown";
-  }
-  let processes = 0;
-  for (const name of readdirSync("/proc")) {
-    if (!/^\d+$/.test(name) || Number(name) === process.pid) continue;
-    try {
-      const args = readFileSync(`/proc/${name}/cmdline`, "utf8").split("\0").filter(Boolean);
-      if (args.includes("gateway") && args.some((part) => /openclaw/.test(part))) processes++;
-    } catch { /* process gone */ }
-  }
-  return ["active", "activating", "reloading", "deactivating"].includes(systemd) || processes > 0;
-}
-
-function findTableDirs(base, depth = 0) {
+function findTableDirs(base, skipped, depth = 0, pools = false) {
   if (depth > MAX_SCAN_DEPTH || !existsSync(base)) return [];
-  if (existsSync(join(base, "memories.lance"))) return [base];
+  if (existsSync(join(base, "memories.lance"))) {
+    // A copy beside the agents (main.bak-20260804) is no table the recall reads.
+    if (depth === 0 || pools || isSafeAgentId(basename(base))) return [base];
+    skipped.push(base);
+    return [];
+  }
   const out = [];
   for (const name of readdirSync(base).sort()) {
     // 7.21.10: shared pools live under .plur1bus-shared; other dot and
@@ -109,7 +101,7 @@ function findTableDirs(base, depth = 0) {
     if ((name.startsWith(".") && name !== SHARED_ROOT_SEGMENT) || name.startsWith("_")) continue;
     const child = join(base, name);
     try {
-      if (statSync(child).isDirectory()) out.push(...findTableDirs(child, depth + 1));
+      if (statSync(child).isDirectory()) out.push(...findTableDirs(child, skipped, depth + 1, pools || name === SHARED_ROOT_SEGMENT));
     } catch { /* unreadable entry: skipped */ }
   }
   return out;
@@ -117,22 +109,20 @@ function findTableDirs(base, depth = 0) {
 
 /**
  * Table directories selected by the options (each contains memories.lance).
- * @param {ReturnType<typeof parseArgs>} opts
+ * @param {ReturnType<typeof parseArgs> & {allRoots?: string[]}} opts `allRoots` are the folders `--all` covers, by default `base`
+ * @param {string[]} [skipped] receives the copies beside the agents that `--all` leaves out
  * @returns {string[]}
  */
-export function selectTableDirs(opts) {
+export function selectTableDirs(opts, skipped = []) {
   const dirs = new Set();
   for (const agent of opts.agents) dirs.add(resolveInside(opts.base, agent));
-  if (opts.all) for (const dir of findTableDirs(opts.base)) dirs.add(realpathSync(dir));
+  if (opts.all) for (const root of opts.allRoots ?? [opts.base]) for (const dir of findTableDirs(root, skipped, 0, basename(root) === SHARED_ROOT_SEGMENT)) dirs.add(realpathSync(dir));
   for (const dir of opts.tableDirs) dirs.add(existsSync(dir) ? realpathSync(dir) : dir);
   for (const dir of dirs) if (!existsSync(join(dir, "memories.lance"))) throw new Error(`${dir}: memories.lance not found`);
   return [...dirs];
 }
 
-const insideOpenClaw = (dir) => {
-  const home = join(homedir(), ".openclaw");
-  return dir === home || dir.startsWith(`${home}/`);
-};
+const insideOpenClaw = (dir) => liveStoreRoots().some((root) => isInsideDir(root, dir));
 
 /**
  * Inspect or build the index of one table.
@@ -161,19 +151,30 @@ export async function processTable(table, { apply, replace, Index }) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  const dirs = selectTableDirs(opts);
-  if (opts.apply && dirs.some(insideOpenClaw)) {
-    if (gatewayRunning()) throw new Error("gateway is running; stop it before --apply on tables under ~/.openclaw");
-  } else if (opts.apply && !opts.allowRunningGateway && gatewayRunning()) {
-    throw new Error("gateway is running; pass --allow-running-gateway for copies outside ~/.openclaw");
+  const home = openclawStateDir();
+  let storeRoot = opts.base;
+  if (!opts.base) {
+    const config = readPluginConfigFile(home);
+    storeRoot = configuredStoreRoot(config, home);
+    opts.base = configuredWriterRoot(config, home);
+    // Recall also reads the other namespaces and the pools next to the writer.
+    opts.allRoots = configuredTableRoots(config, home);
+  }
+  const skipped = [];
+  const dirs = selectTableDirs(opts, skipped);
+  if (skipped.length > 0) console.error(`skipped, no agent name (use --table-dir): ${skipped.join(", ")}`);
+  const gateway = opts.apply ? detectGatewayRunning() : null;
+  if (gateway?.running) {
+    if (dirs.some(insideOpenClaw)) throw new Error(gatewayRefusal(gateway));
+    if (!opts.allowRunningGateway) throw new Error(`${gatewayRefusal(gateway)}, or pass --allow-running-gateway for copies outside ~/.openclaw`);
   }
   const lancedb = require("@lancedb/lancedb");
-  const realBase = existsSync(opts.base) ? realpathSync(opts.base) : opts.base;
+  const realStore = realPath(storeRoot);
   const report = [];
   for (const dir of dirs) {
-    // Audit log beside the other maintenance scripts (<base>/..) for tables
-    // under --base, otherwise next to the table's parent directory.
-    const auditDir = dir.startsWith(`${realBase}/`) ? dirname(realBase) : dirname(dir);
+    // Audit log beside the other maintenance scripts (<store>/.. or <base>/..)
+    // for tables in there, otherwise next to the table's parent directory.
+    const auditDir = dir !== realStore && isInsideDir(realStore, dir) ? dirname(realStore) : dirname(dir);
     const table = await (await lancedb.connect(dir)).openTable("memories");
     const audit = (phase, extra = {}) => {
       if (!opts.apply) return true;
@@ -203,6 +204,6 @@ async function main() {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isMain(import.meta.url)) {
   main().catch((error) => { console.error(`build-fts-index: ${error?.message || error}`); process.exit(1); });
 }

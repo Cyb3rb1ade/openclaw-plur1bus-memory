@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
@@ -20,13 +20,28 @@ function versionAtLeast(actual, minimum) {
   return true;
 }
 
+// Node resolves package paths through a shared node_modules symlink.
+// Lockfile keys always start at the logical project root.
+function lockKey(modulesRoot, packagePath) {
+  const subpath = relative(modulesRoot, dirname(packagePath)).replaceAll("\\", "/");
+  assert.ok(subpath && !subpath.startsWith("../") && subpath !== "..", "dependency outside node_modules");
+  return `node_modules/${subpath}`;
+}
+
+test("lock keys retain nested dependency directories below the resolved modules root", () => {
+  const root = join(tmpdir(), "shared", "node_modules");
+  const nested = join(root, "onnxruntime-node", "node_modules", "adm-zip", "package.json");
+  assert.equal(lockKey(root, nested), "node_modules/onnxruntime-node/node_modules/adm-zip");
+  assert.throws(() => lockKey(root, join(root, "..", "external", "package.json")), /outside/);
+});
+
 test("Local Inference resolves patched adm-zip with ONNX Runtime-compatible APIs", () => {
   const lockfile = JSON.parse(readFileSync(new URL("../package-lock.json", import.meta.url), "utf8"));
   const onnxPackagePath = require.resolve("onnxruntime-node/package.json");
   const onnxRequire = createRequire(onnxPackagePath);
   const admZipPackagePath = onnxRequire.resolve("adm-zip/package.json");
   const projectRoot = fileURLToPath(new URL("..", import.meta.url));
-  const lockPackagePath = relative(projectRoot, dirname(admZipPackagePath)).replaceAll("\\", "/");
+  const lockPackagePath = lockKey(realpathSync(join(projectRoot, "node_modules")), admZipPackagePath);
   const lockedVersion = lockfile.packages?.[lockPackagePath]?.version;
   const runtimeVersion = onnxRequire("adm-zip/package.json").version;
 

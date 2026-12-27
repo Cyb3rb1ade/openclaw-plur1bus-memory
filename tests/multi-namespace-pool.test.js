@@ -3,12 +3,13 @@ import assert from "node:assert/strict";
 import { MultiNamespacePool } from "../lib/multi-namespace-pool.js";
 import { stableDirectoryCapabilitiesSupported } from "../lib/directory-capability.js";
 import { resolveNamespaceLayout } from "../lib/namespace-config.js";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
-const TMP_BASE = makeTempDir("plur1bus-multi-ns-");
+// Routes carry resolved paths; the temporary directory may lie behind a link (macOS).
+const TMP_BASE = realpathSync(makeTempDir("plur1bus-multi-ns-"));
 after(() => rmSync(TMP_BASE, { recursive: true, force: true }));
 
 // Named-mode routing requires fd-backed directory capabilities. The production
@@ -742,7 +743,7 @@ describe("MultiNamespacePool", () => {
   });
 
   itNamed("creates a nested missing named root at the canonical target derived from its existing ancestor", () => {
-    const parent = makeTempDir("plur1bus-canonical-missing-parent-");
+    const parent = realpathSync(makeTempDir("plur1bus-canonical-missing-parent-"));
     const root = join(parent, "one", "two", "named-root");
     try {
       const layout = resolveNamespaceLayout(root, { activeWriteNamespace: "active" }, { explicit: true });

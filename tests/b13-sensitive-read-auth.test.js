@@ -1,10 +1,12 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import plugin from "../index.js";
+import { isDestructiveAction } from "../lib/command-origin.js";
+import { toggleFeature, withConfigLock } from "../lib/telegram-commands/feature-toggle.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 import { readRuntimeSources } from "./helpers/runtime-sources.js";
 
@@ -69,15 +71,15 @@ const owner = {
   to: "telegram:direct:owner-dm",
 };
 
-const directReads = [["memory", "project"], ["state", ""], ["wiki", "project"], ["speaker", "list"], ["speaker", "proposals"]];
-const plur1busReads = ["start", "temperament", "persona", "skills review", "skills list", "skills show proposal-id", "reminders list", "reminders show reminder-id", "curation", "memory origin record-id", "memory explain record-id", "memory overlays", "memory overlay", "memory contradictions", "memory doctor", "recall why record-id", "origin trace record-id", "behavior show", "behavior candidates", "behavior explain record-id", "embeddings", "dreaming", "status", "doctor", "state", "critical"];
+const directReads = [["memory", "project"], ["state", ""], ["wiki", "project"], ["speaker", "list"], ["speaker", "proposals"], ["plur1bus_critical", ""]];
+const plur1busReads = ["start", "temperament", "persona", "skills review", "skills list", "skills show proposal-id", "skills host", "reminders list", "reminders show reminder-id", "curation", "memory origin record-id", "memory explain record-id", "memory overlays", "memory overlay", "memory contradictions", "memory doctor", "recall why record-id", "origin trace record-id", "behavior show", "behavior candidates", "behavior explain record-id", "embeddings", "dreaming", "status", "doctor", "state", "critical"];
 
 const ACTION_FIXTURES = [
   ["public-help", ""], ["public-help", "help"], ["public-help", "unknown"],
-  ["public-help", "skills bogus"], ["public-help", "neo bogus"], ["public-help", "recall bogus"], ["public-help", "origin bogus"], ["public-help", "persona bogus"], ["public-help", "behavior bogus"], ["public-help", "reminders bogus"], ["public-help", "curation bogus"],
+  ["public-help", "skills bogus"], ["public-help", "critical bogus"], ["public-help", "neo bogus"], ["public-help", "recall bogus"], ["public-help", "origin bogus"], ["public-help", "persona bogus"], ["public-help", "behavior bogus"], ["public-help", "reminders bogus"], ["public-help", "curation bogus"],
   ["sensitive-read", "start"], ["sensitive-read", "temperament"], ["sensitive-read", "persona"],
   ["sensitive-read", "critical"],
-  ["sensitive-read", "skills review"], ["sensitive-read", "skills list"], ["sensitive-read", "skills show proposal-id"],
+  ["sensitive-read", "skills review"], ["sensitive-read", "skills list"], ["sensitive-read", "skills show proposal-id"], ["sensitive-read", "skills host"],
   ["sensitive-read", "reminder list"], ["sensitive-read", "reminder show reminder-id"], ["sensitive-read", "reminder help"],
   ["sensitive-read", "reminders list"], ["sensitive-read", "reminders show reminder-id"], ["sensitive-read", "reminders help"],
   ["sensitive-read", "status"], ["sensitive-read", "doctor"], ["sensitive-read", "state"],
@@ -90,7 +92,7 @@ const ACTION_FIXTURES = [
   ["destructive", "review-op proposal-id"], ["destructive", "review-op confirm token"], ["destructive", "review-op reject proposal-id"],
   ["destructive", "critical accept 9a018"], ["destructive", "critical reject 9a018"], ["destructive", "critical edit 9a018"], ["destructive", "critical show 9a018"],
   ["destructive", "temperament calm"], ["destructive", "persona regenerate"], ["destructive", "persona accept"],
-  ["destructive", "skills approve proposal-id"], ["destructive", "skills reject proposal-id"],
+  ["destructive", "skills approve proposal-id"], ["destructive", "skills reject proposal-id"], ["destructive", "skills confirm 00000000-0000-4000-8000-000000000001"],
   ["destructive", "curation merges list"], ["destructive", "curation merges preview id"], ["destructive", "curation merges accept token"], ["destructive", "curation merges reject id"],
   ["destructive", "curation resolve record-id keep"], ["destructive", "curation apply-conflict record-id"], ["destructive", "curation drop-injected"], ["destructive", "curation confirm 00000000-0000-4000-8000-000000000001"],
   ["destructive", "reminder cancel reminder-id"], ["destructive", "reminders delete reminder-id"],
@@ -146,10 +148,10 @@ describe("B13 sensitive command-read authorization matrix", () => {
     // and their registration out of index.js into
     // adapter/openclaw/register-commands.js; all three markers left index.js
     // (1 -> 0 each), so the scan follows them. The block sits six columns
-    // further left there, which is why the two indentation-bearing markers
-    // carry 6 and 2 spaces instead of 12 and 8.
+    // further left there, which is why the end marker carries 2 spaces instead of 8.
+    // The body of /speaker stands in runSpeakerCommand, its handler only turns errors into a reply.
     const source = readRuntimeSources().adapter.commands;
-    for (const marker of ["const runStatusCommand", "handler: async (commandCtx) => {\n      const deniedLen = checkArgsLength(commandCtx);", "const runMemoryCommand"]) {
+    for (const marker of ["const runStatusCommand", "const runSpeakerCommand", "const runMemoryCommand", "const runCriticalCommand"]) {
       const start = source.indexOf(marker);
       const end = source.indexOf("\n  };", start);
       const handler = source.slice(start, end);
@@ -324,5 +326,95 @@ describe("B13 sensitive command-read authorization matrix", () => {
     } finally {
       rmSync(baseDbPath, { recursive: true, force: true });
     }
+  });
+
+  it("N28-1-4: classifies skills confirm as destructive and blocks intruder even without workspaceDir", async () => {
+    assert.equal(isDestructiveAction("skills", "confirm", ["skills", "confirm", "tok"]), true);
+    const effects = { neo: 0, locale: 0 };
+    const { baseDbPath, commands } = register({
+      commandRuntimeHooks: {
+        onNeoStore: () => { effects.neo++; },
+        onLocale: () => { effects.locale++; },
+      },
+    });
+    try {
+      const command = commands.find((item) => item.name === "plur1bus");
+      const result = await command.handler({ ...intruder, workspaceDir: "", args: "skills confirm 00000000-0000-4000-8000-000000000001" });
+      assert.match(result.text, /allowedUserIds|Not authorized/);
+      assert.deepEqual(effects, { neo: 0, locale: 0 });
+    } finally {
+      rmSync(baseDbPath, { recursive: true, force: true });
+    }
+  });
+
+  it("N28-1-3: openclaw.json writers preserve 0o600 permissions and redact paths and raw JSON errors", async (t) => {
+    const dir = makeTempDir("plur1bus-n28-1-3-");
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const secretMarker = "sk-live-secret-token-99999";
+    const missingPath = join(dir, "missing-secret-openclaw.json");
+
+    // Missing config path must never leak host path in toggleFeature error.
+    const missing = toggleFeature("autoRecall", true, { configPath: missingPath, lang: "en" });
+    assert.equal(missing.ok, false);
+    assert.doesNotMatch(missing.error, new RegExp(dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.doesNotMatch(missing.error, /missing-secret-openclaw\.json/);
+
+    // Lock contention must redact lock file path.
+    const configPath = join(dir, "openclaw.json");
+    writeFileSync(configPath, JSON.stringify({
+      plugins: { entries: { "memory-lancedb-namespaced": { config: { autoRecall: false } } } },
+    }, null, 2), { mode: 0o600 });
+    const lockContention = withConfigLock(configPath, () => withConfigLock(configPath, () => ({ ok: true }), { lang: "en" }), { lang: "en" });
+    assert.equal(lockContention.ok, false);
+    assert.doesNotMatch(lockContention.error, new RegExp(dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+
+    // Toggle write must keep 0o600 mode on POSIX.
+    const toggled = toggleFeature("autoRecall", true, { configPath, lang: "en" });
+    assert.equal(toggled.ok, true);
+    if (process.platform !== "win32") {
+      assert.equal(statSync(configPath).mode & 0o777, 0o600, "toggleFeature must write openclaw.json with 0o600");
+    }
+
+    // Malformed JSON must never leak raw JSON snippet or host path in toggleFeature.
+    writeFileSync(configPath, `{"secret":"${secretMarker}", broken`, { mode: 0o600 });
+    const malformed = toggleFeature("autoRecall", false, { configPath, lang: "en" });
+    assert.equal(malformed.ok, false);
+    assert.doesNotMatch(malformed.error, new RegExp(secretMarker));
+    assert.doesNotMatch(malformed.error, new RegExp(dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+
+    // /plur1bus temperament and /plur1bus setup safe must write with 0o600 and redact malformed JSON errors.
+    const prevConfigPath = process.env.OPENCLAW_CONFIG_PATH;
+    process.env.OPENCLAW_CONFIG_PATH = configPath;
+    t.after(() => {
+      if (prevConfigPath === undefined) delete process.env.OPENCLAW_CONFIG_PATH;
+      else process.env.OPENCLAW_CONFIG_PATH = prevConfigPath;
+    });
+    const { baseDbPath, commands } = register({ config: { security: { allowedUserIds: ["owner"], allowChatConfigCommands: true } } });
+    t.after(() => rmSync(baseDbPath, { recursive: true, force: true }));
+    const command = commands.find((item) => item.name === "plur1bus");
+
+    const badTemp = await command.handler({ ...owner, args: "temperament warm" });
+    assert.doesNotMatch(badTemp.text, new RegExp(secretMarker));
+    assert.doesNotMatch(badTemp.text, new RegExp(dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    const badSetup = await command.handler({ ...owner, args: "setup safe" });
+    assert.doesNotMatch(badSetup.text, new RegExp(secretMarker));
+    assert.doesNotMatch(badSetup.text, new RegExp(dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+
+    writeFileSync(configPath, JSON.stringify({
+      plugins: { entries: { "memory-lancedb-namespaced": { config: {} } } },
+    }, null, 2), { mode: 0o600 });
+    if (process.platform !== "win32") chmodSync(configPath, 0o600);
+
+    const okTemp = await command.handler({ ...owner, args: "temperament warm" });
+    assert.match(okTemp.text, /Temperament/i);
+    if (process.platform !== "win32") {
+      assert.equal(statSync(configPath).mode & 0o777, 0o600, "temperament must preserve 0o600");
+    }
+    const okSetup = await command.handler({ ...owner, args: "setup safe" });
+    assert.doesNotMatch(okSetup.text, /^❌/);
+    if (process.platform !== "win32") {
+      assert.equal(statSync(configPath).mode & 0o777, 0o600, "setup safe must preserve 0o600");
+    }
+    assert.ok(JSON.parse(readFileSync(configPath, "utf8")).plugins?.entries?.["memory-lancedb-namespaced"]);
   });
 });

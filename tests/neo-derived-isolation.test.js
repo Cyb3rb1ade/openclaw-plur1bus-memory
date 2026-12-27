@@ -114,12 +114,14 @@ test("only a proved owner DM reads REM partitions, even with weighting off and i
     stateDir: makeTempDir("acl-prompt-state-"), workspaceDir: async () => workspaceDir,
   }), {
     ...config(makeTempDir("acl-prompt-db-")),
+    reranker: { enabled: false },
     neo: { enabled: true },
     continuityEngine: { enabled: true, patternSurfacing: { enabled: true } },
     recall: { contextWeighting: { enabled: false, owners: { alice: ["telegram:42"], bob: ["telegram:42"] } } },
   }, { internals: { embeddings } });
   t.after(() => engine.close({ budgetMs: 5_000 }));
   const { pool, getNeoStore, recallContext } = internalsOf(engine);
+  assert.ok(!recallContext.reranker, "REM visibility must not wait for a model download");
   const ids = [randomUUID(), randomUUID()];
   const text = ["The orchard uses drip irrigation on dry mornings.", "Orchard volunteers test pump pressure each Thursday."];
   for (const agentId of ["alice", "bob"]) {
@@ -137,7 +139,15 @@ test("only a proved owner DM reads REM partitions, even with weighting off and i
   hookStore.appendPatterns([{ ...pattern, id: "legacy", description: "Alice hook marker", confidence: 0.9 }], { agentId: "alice" });
   const { createPromptContextAssembler } = await import("../engine/recall/assemble-prompt-context.js");
   const { resolveMemoryRequestContext } = await import("../lib/memory-request-context.js");
-  const assemble = createPromptContextAssembler(recallContext);
+  // Test visibility on complete recalls. A cold read under load can otherwise
+  // race the scheduler deadline and return only the (empty) prelude.
+  const assemble = createPromptContextAssembler({
+    ...recallContext,
+    runtimeScheduler: {
+      ...recallContext.runtimeScheduler,
+      runRecall: async ({ signal, phaseTimer }, work) => ({ ok: true, value: await work(signal, phaseTimer) }),
+    },
+  });
   const recall = async (agentId, kind = "direct", userId = "42") => {
     const chatId = kind === "direct" ? "42" : "-100";
     const sessionKey = `agent:${agentId}:telegram:default:${kind}:${chatId}`;
@@ -146,7 +156,7 @@ test("only a proved owner DM reads REM partitions, even with weighting off and i
     const promptText = "How do volunteers maintain the orchard irrigation system?";
     const result = await assemble({ prompt: promptText, messages: [{ role: "user", content: promptText }] }, hook, {
       memoryCtx: resolveMemoryRequestContext(hook), agentContext: { origin: "user", background: false },
-      signal: AbortSignal.timeout(15_000),
+      signal: new AbortController().signal,
     });
     const prompt = result.blocks.map(block => block.text).join("\n");
     for (const fact of text) assert.ok(prompt.includes(fact), prompt);

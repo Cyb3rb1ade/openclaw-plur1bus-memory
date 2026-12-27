@@ -62,3 +62,10 @@ describe("formatClassifierCronReply — Teil- vs. Totalausfall", () => {
     assert.match(formatClassifierCronReply({ processed: 2, pushMessages: [], errors: 4 }).text, /4 Karten konnten/);
   });
 });
+
+it("N44-2-8 distinguish attempts from successful writes while accepting legacy counts", () => {
+  const result = { processed: 1, errors: 1, pushMessages: [] };
+  assert.throws(() => formatClassifierCronReply({ ...result, classified: 0 }), /failed/);
+  assert.match(formatClassifierCronReply(result).text, /⚠/);
+  assert.match(formatClassifierCronReply({ ...result, classified: 1 }).text, /⚠/);
+});

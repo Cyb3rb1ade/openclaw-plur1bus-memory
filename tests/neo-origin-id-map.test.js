@@ -35,9 +35,9 @@ import {
 } from "../scripts/neo-origin-backfill.mjs";
 import { classifySensitivityByRules } from "../lib/sensitivity.js";
 
-const DIRECT = "agent:main:telegram:default:direct:55736530";
-const DIRECT_THREAD = `${DIRECT}:thread:55736530:64373`;
-const GROUP = "agent:main:telegram:group:-1003839640481";
+const DIRECT = "agent:main:telegram:default:direct:55500111";
+const DIRECT_THREAD = `${DIRECT}:thread:55500111:64373`;
+const GROUP = "agent:main:telegram:group:-1003830000333";
 const GROUP_A = `${GROUP}:topic:5778`;
 const GROUP_B = `${GROUP}:topic:13`;
 const HEARTBEAT = `${GROUP_A}:heartbeat`;
@@ -221,7 +221,7 @@ describe("neo-origin-backfill --id-map", () => {
       `${DIRECT}\tMEM_${"0".repeat(19)}a\tm`,
       `${DIRECT}\tmem_${"0".repeat(19)}\tm`,
       `${DIRECT}\t3f2b8c1e-1111-4222-8333-444455556666\tm`,
-      `telegram:group:-1003839640481\t${memId(10)}\tm`,
+      `telegram:group:-1003830000333\t${memId(10)}\tm`,
       `agent:../x:telegram:group:-1\t${memId(11)}\tm`,
       `agent:main:telegram:group:\u0007x\t${memId(12)}\tm`,
       `${DIRECT}\t${memId(13)}\tm\textra`,
@@ -438,7 +438,7 @@ describe("neo-origin-backfill --id-map", () => {
     const unknownAgent = planIndexOnlyBackfill(index, new Set(), () => [], { now: NOW, idMap, workspaceAgent: "" });
     assert.deepEqual(unknownAgent.entries.map((e) => e.id), [memId(1)]);
     assert.deepEqual([unknownAgent.stats.idMap.agentMismatch, unknownAgent.stats.idMap.noAgent], [2, 1]);
-    const otherAgentKey = new Map([[memId(1), { sessionKey: "agent:bernhardine:telegram:default:direct:1211667028", method: "", agentId: "bernhardine", kind: "direct" }]]);
+    const otherAgentKey = new Map([[memId(1), { sessionKey: "agent:bernhardine:telegram:default:direct:1210000111", method: "", agentId: "bernhardine", kind: "direct" }]]);
     const mismatch = planIndexOnlyBackfill(index, new Set(), () => [], { now: NOW, idMap: otherAgentKey, workspaceAgent: "main" });
     assert.deepEqual([mismatch.writes.length, mismatch.stats.idMap.agentMismatch], [0, 1]);
     // Without an id map the plans carry no idMap block (report unchanged).

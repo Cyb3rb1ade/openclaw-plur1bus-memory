@@ -87,3 +87,21 @@ describe('buildEdgesForSession – timeout fallback', () => {
     assert.strictEqual(semanticEdges.length, 0);
   });
 });
+
+it("N47-2-5 graph accepts empty legacy status and rejects unknown values", async () => {
+  const { isGraphMemoryLive } = await import("../lib/memory-graph.js");
+  assert.equal(isGraphMemoryLive({ status: "" }), true);
+  assert.equal(isGraphMemoryLive({ status: "other" }), false);
+});
+it("N47-2-7 one undirected observation per pair and type in a single capture", async () => {
+  const rows = ["a", "b"].map(id => ({ id, topics: ["trip", "lunch"], emotionalDominant: "joy",
+    sessionKey: "s", agentId: "main", scope: "agent-private", createdAt: Date.now() }));
+  const requestContext = { agentId: "main", workspaceAliases: { paths: [], aliases: [] } };
+  const edges = await buildEdgesForSession(rows, rows, null, null, { requestContext });
+  for (const type of ["entity", "emotional"]) {
+    const selected = edges.filter(e => e.type === type);
+    assert.equal(selected.length, 1);
+    assert.equal(selected[0].observations, 1);
+  }
+  assert.equal(edges.filter(e => e.type === "temporal").length, 2);
+});

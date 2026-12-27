@@ -35,6 +35,26 @@ function memoryRecord(id, overrides = {}) {
 }
 
 describe("graph link memory target resolution", () => {
+  it("N53-4-5 ambiguous memory IDs skip the ID fallback without hiding specific source records", async () => {
+    const vaultPath = makeVault("graph-ambiguous-");
+    const { buildRecordIndex } = await import("../lib/obsidian/record-index.js");
+    const dir = join(vaultPath, "plur1bus", "records", "sources");
+    mkdirSync(dir, { recursive: true });
+    const add = id => writeFileSync(join(dir, id + ".md"),
+      "---\nplur1bus_type: source\nplur1bus_id: " + id + "\nmemory_id: m\n---\n# Source " + id + "\n");
+    add("a");
+    writeFileSync(join(dir, "m.md"), "---\nplur1bus_type: source\nplur1bus_id: m\n---\n# Namesake\n");
+    const links = refs => collectTier1Links(refs, buildRecordIndex({ vaultPath }), "plur1bus", 5);
+    assert.match(links({ memoryIds: ["m"] })[0], /sources\/a\|/);
+    add("b");
+    assert.deepEqual(links({ memoryIds: ["m"], source_memories: ["m"] }), []);
+    const explicit = links({ sourceRefs: ["a", "b"] });
+    assert.match(explicit[0], /sources\/a\|/);
+    assert.match(explicit[1], /sources\/b\|/);
+    add("c");
+    assert.deepEqual(links({ memory_ids: ["m"] }), []);
+  });
+
   it("resolves explicit memoryIds through byMemoryId before byId", () => {
     const links = collectTier1Links({
       memoryIds: ["mem-1"],
@@ -231,6 +251,24 @@ describe("graph link memory target resolution", () => {
 });
 
 describe("memory note workspace metadata", () => {
+  for (const [stored, expected, matches] of [
+    ["workspace:v1:main", "main", true], ["main", "workspace:v1:main", true],
+    ["workspace:v1:other", "main", false], ["[]", "main", false],
+  ]) it("N53-4-6 scope backfill preserves the original workspace spelling " + stored, () => {
+    const vaultPath = makeVault("memory-alias-");
+    const dir = join(vaultPath, "plur1bus", "memories");
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "abc.md");
+    const text = "---\nmemory_id: abc\nplur1bus_type: memory\nworkspace_id: " + stored + "\n---\n# Existing\n";
+    writeFileSync(file, text);
+    const result = backfillMemoryNoteScope({ vaultPath, agentId: "main", workspaceKey: expected });
+    assert.equal(result.updated, matches ? 1 : 0);
+    assert.equal(result.conflicts, matches ? 0 : 1);
+    const after = readFileSync(file, "utf8");
+    if (matches) assert.match(after, /^agent_id: main$/m);
+    assert.equal(after.replace("agent_id: main\n", ""), text);
+  });
+
   it("writes stable agent_id and workspace_id when supplied by workspace config", () => {
     const vault = makeVault("memory-scope-meta-");
     const id = "aaaaaaaa-2222-4222-8222-aaaaaaaaaaa1";
@@ -366,4 +404,372 @@ describe("memory note workspace metadata", () => {
     assert.strictEqual(second.skipped, 1);
     assert.strictEqual(after, before);
   });
+});
+
+it("N35-4-4 quoted mirror types preserve the BOM, line endings and quoting", async () => {
+  const { addMemoryNoteScopeFrontmatter } = await import("../lib/obsidian/memory-note-writer.js");
+  for (const quote of ["'", '"']) {
+    const text = "\uFEFF---\r\nplur1bus_type: " + quote + "memory" + quote + "\r\nmemory_id: abc\r\nagent_id: main\r\n---\r\nText";
+    const scope = { agentId: "main", workspaceId: "team" };
+    const result = addMemoryNoteScopeFrontmatter(text, scope);
+    assert.deepEqual(result.added, ["workspace_id"]);
+    assert.equal(result.content.replace("workspace_id: team\r\n", ""), text);
+    const duplicate = text.replace("memory_id:", "plur1bus_type: memory\r\nmemory_id:");
+    assert.equal(addMemoryNoteScopeFrontmatter(duplicate, scope).content, duplicate);
+  }
+});
+
+it("N35-4-5 graph tiers link only unique mirrors", async () => {
+  const { renameSync } = await import("node:fs");
+  for (const tier of ["explicit", "type", "semantic"]) {
+    const vaultPath = makeVault("graph-duplicate-");
+    const dir = join(vaultPath, "plur1bus", "records", "decisions");
+    mkdirSync(dir, { recursive: true });
+    const target = "---\nplur1bus_type: decision\nplur1bus_id: b\nmemoryIds:\n  - a\n---\nB";
+    for (const file of ["b.md", "old.md"]) writeFileSync(join(dir, file), target);
+    const source = join(vaultPath, "plur1bus", "a.md");
+    writeFileSync(source, "A");
+    const run = () => writeGraphLinks({ vaultPath, graphLinks: { tiers: [tier], includeSemantic: true } }, [{
+      path: "a.md", plur1bus_id: "a", plur1bus_type: "memory_candidate", sourceRefs: tier === "explicit" ? ["b"] : [],
+    }], { mutationPolicy: vaultPolicy(vaultPath), linkIndex: { entries: { a: { similar: ["b"] } } } });
+    await run();
+    assert.equal(readFileSync(source, "utf8"), "A", tier);
+    renameSync(join(dir, "old.md"), join(dir, "old.saved"));
+    await run();
+    assert.match(readFileSync(source, "utf8"), /decisions\/b\|/, tier);
+    renameSync(join(dir, "old.saved"), join(dir, "old.md"));
+    await run();
+    assert.doesNotMatch(readFileSync(source, "utf8"), /decisions\//, tier);
+  }
+});
+
+it("O-33 memory mirrors sharing one ID have no unique link target", async () => {
+  const { buildRecordIndex } = await import("../lib/obsidian/record-index.js");
+  const a = { path: "memories/a.md", memory_id: "a", plur1bus_type: "memory" };
+  const b = { ...a, path: "memories/copy.md" };
+  for (const records of [[a, b], [b, a], [a, b, b], [a, a]]) {
+    const index = buildRecordIndex({}, { records, readExistingRecords: false });
+    const links = collectTier1Links({ memoryIds: ["a"] }, index, "plur1bus", 5);
+    assert.equal(links.length, records.includes(b) ? 0 : 1);
+  }
+});
+
+it("N39-4-4 record list comments keep explicit memory links intact", async () => {
+  const { readRecords, readMemoryNotes } = await import("../lib/obsidian/record-index.js");
+  const vaultPath = makeVault("graph-comments-");
+  const cfg = { vaultPath, graphLinks: { tiers: ["explicit"] } };
+  const opts = { mutationPolicy: vaultPolicy(vaultPath) };
+  writeMemoryNotes(cfg, [memoryRecord("007")], opts);
+  const dir = join(vaultPath, "plur1bus/records/decisions");
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, "a.md");
+  writeFileSync(file, "---\nplur1bus_id: a\nplur1bus_type: decision\nmemoryIds:\n  - 007\n---\n# Decision");
+  const run = () => writeGraphLinks(cfg, [...readRecords(cfg), ...readMemoryNotes(cfg)], opts);
+  await run();
+  const original = readFileSync(file, "utf8");
+  assert.match(original, /memories\/007/);
+  for (const id of ["007", "'007'", '"007"']) {
+    const current = original.replace("  - 007", "  # Note\n  - " + id + " # Sitzung");
+    writeFileSync(file, current);
+    await run();
+    assert.equal(readFileSync(file, "utf8"), current);
+  }
+});
+
+it("O-38 graph tiers accept both reference spellings without duplicate links", async () => {
+  const { collectTier2Links } = await import("../lib/obsidian/graph-link-writer.js");
+  const source = { path: "records/sources/s.md", plur1bus_id: "s", plur1bus_type: "source" };
+  const memory = { path: "memories/m.md", memory_id: "m", plur1bus_type: "memory" };
+  const byId = { s: source };
+  const index = { byId, byMemoryId: { m: memory } };
+  const refs = { memory_ids: ["m"], source_refs: ["s"] };
+  const links = collectTier1Links(refs, index, "plur1bus", 4);
+  assert.equal(links.length, 2);
+  assert.deepEqual(collectTier1Links({ ...refs, memoryIds: ["m"], sourceRefs: ["s"] }, index, "plur1bus", 4), links);
+  const dec = { ...refs, path: "records/decisions/d.md", plur1bus_id: "d", plur1bus_type: "decision" };
+  const candidate = { plur1bus_type: "memory_candidate", plur1bus_id: "m" };
+  assert.equal(collectTier2Links(candidate, byId, { decision: [dec] }, "plur1bus", 3, new Set()).length, 1);
+});
+
+it("N40-4-2 sibling links require one unambiguous bundle across both spellings", async () => {
+  const { collectTier2Links } = await import("../lib/obsidian/graph-link-writer.js");
+  const item = (id, fields) => ({ plur1bus_id: id, plur1bus_type: "review_item", path: "records/review-items/" + id + ".md", ...fields });
+  const a = { review_bundle_id: "rb-a" }, same = { reviewBundleId: "rb-a" }, b = { review_bundle_id: "rb-b" };
+  for (const [left, right, count] of [[a, b, 0], [a, same, 1], [same, a, 1], [a, a, 1],
+    [{}, {}, 0], [{...same, ...b}, same, 0], [same, {...same, ...b}, 0], [{...a, ...same}, a, 1]]) {
+    const links = collectTier2Links(item("a", left), {}, { review_item: [item("b", right)] }, "plur1bus", 4, new Set());
+    assert.equal(links.length, count, JSON.stringify([left, right]));
+  }
+});
+
+it("N40-4-3 record reference lists also start in column one and stop at the next key", async () => {
+  const { parseFrontmatter } = await import("../lib/obsidian/frontmatter.js");
+  const header = "---\nmemory_ids:\n- 007\n# note\n- b\nsource_refs:\n- c\nlabel:\n- d\n---\n";
+  const { frontmatter } = parseFrontmatter(header);
+  assert.deepEqual(frontmatter.memory_ids, ["007", "b"]);
+  assert.deepEqual(frontmatter.source_refs, ["c"]);
+  assert.deepEqual(frontmatter.label, []);
+  assert.deepEqual(parseFrontmatter(header).frontmatter.memory_ids, ["007", "b"]);
+});
+
+it("N41-4-2 keep boolean-like text IDs in legacy reference lists", async () => {
+  const { parseFrontmatter } = await import("../lib/obsidian/frontmatter.js");
+  const parsed = parseFrontmatter("---\nmemoryIds:\n  - true\n  - false\n  - null\nflag: true\nother: null\n---\n");
+  assert.deepEqual(parsed.frontmatter, { memoryIds: ["true", "false", "null"], flag: true, other: null });
+});
+
+it("N41-4-3 valid flow lists retain graph links and malformed ones leave the file alone", async () => {
+  const { readRecords, readMemoryNotes } = await import("../lib/obsidian/record-index.js");
+  const vaultPath = makeVault("graph-flow-");
+  const cfg = { vaultPath, graphLinks: { tiers: ["explicit"] } };
+  const opts = { mutationPolicy: vaultPolicy(vaultPath) };
+  writeMemoryNotes(cfg, [memoryRecord("mem-a")], opts);
+  const dir = join(vaultPath, "plur1bus/records/decisions");
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, "a.md");
+  writeFileSync(file, "---\nplur1bus_id: a\nplur1bus_type: decision\nmemoryIds:\n  - mem-a\n---\n# Decision");
+  const run = () => writeGraphLinks(cfg, [...readRecords(cfg), ...readMemoryNotes(cfg)], opts);
+  await run();
+  const original = readFileSync(file, "utf8");
+  assert.match(original, /memories\/mem-a/);
+  for (const [value, invalid] of [["[mem-a]", false], ["['mem-a', 'a,# b'] # note", false], ["[unclosed", true], ["[mem-a]extra", true]]) {
+    const text = original.replace("memoryIds:\n  - mem-a", "memoryIds: " + value);
+    writeFileSync(file, text);
+    const result = await run();
+    assert.equal(readFileSync(file, "utf8"), text);
+    assert.equal(result.conflicts.length, invalid ? 1 : 0);
+  }
+  writeFileSync(file, original.replace("memoryIds:\n  - mem-a", "memoryIds: [] # clear"));
+  assert.equal((await run()).updated, 1);
+  assert.doesNotMatch(readFileSync(file, "utf8"), /memories\/mem-a/);
+});
+
+it("N41-4-4 bundle references ignore separate comments and preserve quoted hashes", async () => {
+  const { parseFrontmatter } = await import("../lib/obsidian/frontmatter.js");
+  const { reviewBundleKey } = await import("../lib/obsidian/record-index.js");
+  for (const field of ["reviewBundleId", "review_bundle_id"]) {
+    for (const [value, expected] of [["rb-a # Monday", "rb-a"], ["'rb-a # Monday' # Tue", "rb-a # Monday"]]) {
+      const { frontmatter } = parseFrontmatter("---\n" + field + ": " + value + "\n---\n");
+      assert.equal(reviewBundleKey(frontmatter), expected);
+    }
+  }
+});
+
+it("N43-4-4 N42-4-3 retain reverse decision links across multi-line and invalid flow lists", async () => {
+  const { readRecords } = await import("../lib/obsidian/record-index.js");
+  const vaultPath = makeVault("graph-reverse-");
+  const cfg = { vaultPath, graphLinks: { tiers: ["type"] } };
+  const opts = { mutationPolicy: vaultPolicy(vaultPath) };
+  const dir = join(vaultPath, "plur1bus/records");
+  for (const folder of ["decisions", "memory-candidates"]) mkdirSync(join(dir, folder), { recursive: true });
+  const file = join(dir, "decisions/d.md");
+  const other = join(dir, "memory-candidates/m.md");
+  writeFileSync(other, "---\nplur1bus_id: m\nplur1bus_type: memory_candidate\n---\n# Candidate");
+  const run = value => {
+    writeFileSync(file, "---\nplur1bus_id: d\nplur1bus_type: decision\nmemoryIds: " + value + "\n---\n# Decision");
+    return writeGraphLinks(cfg, readRecords(cfg), opts);
+  };
+  await run("[m]");
+  const before = readFileSync(other, "utf8");
+  assert.match(before, /decisions\/d\|/);
+  for (const list of ["\n  [m]", "# note\n  [\n   m\n  ]", "[\n  m\n]", "[ # comment\n m, # note\n 'other] # id'\n] # end", "[m,\n  other]"]) {
+    assert.deepEqual((await run(list)).conflicts, []);
+    assert.equal(readFileSync(other, "utf8"), before);
+  }
+  for (const invalid of ["\n  [m", "\n  [m] trailing", "[\n m", "[{nested: m}]", "[m] trailing", "[m # no end]"]) {
+    assert.ok((await run(invalid)).conflicts.length > 0);
+    assert.equal(readFileSync(other, "utf8"), before);
+  }
+  await run("[]");
+  assert.doesNotMatch(readFileSync(other, "utf8"), /decisions\/d\|/);
+});
+
+it("A6 an unreadable decision never creates a new reverse link", async () => {
+  const { readRecords } = await import("../lib/obsidian/record-index.js");
+  const vaultPath = makeVault("graph-invalid-");
+  const cfg = { vaultPath, graphLinks: { tiers: ["type"] } };
+  const dir = join(vaultPath, "plur1bus/records");
+  for (const folder of ["decisions", "memory-candidates"]) mkdirSync(join(dir, folder), { recursive: true });
+  const candidate = join(dir, "memory-candidates/b.md");
+  writeFileSync(candidate, "---\nplur1bus_id: b\nplur1bus_type: memory_candidate\n---\n# Candidate");
+  for (const [list, linked] of [["memoryIds: [a]\nmemoryIds: [b]", false], ["memoryIds: [b]", true]]) {
+    writeFileSync(join(dir, "decisions/d.md"), "---\nplur1bus_id: d\nplur1bus_type: decision\n" + list + "\n---\n# Decision");
+    await writeGraphLinks(cfg, readRecords(cfg), { mutationPolicy: vaultPolicy(vaultPath) });
+    assert.equal(/decisions\/d\|/.test(readFileSync(candidate, "utf8")), linked);
+  }
+});
+
+it("N42-4-4 a separated comment on the physical source ID leaves the link intact", async () => {
+  const { readRecords } = await import("../lib/obsidian/record-index.js");
+  const vaultPath = makeVault("graph-source-");
+  const cfg = { vaultPath, graphLinks: { tiers: ["explicit"] } };
+  const opts = { mutationPolicy: vaultPolicy(vaultPath) };
+  const dir = join(vaultPath, "plur1bus/records");
+  for (const folder of ["decisions", "sources"]) mkdirSync(join(dir, folder), { recursive: true });
+  const file = join(dir, "decisions/d.md");
+  writeFileSync(file, "---\nplur1bus_id: d\nplur1bus_type: decision\nsourceRefs:\n  - 007\n---\n# Decision");
+  for (const id of ["007", "007 # source", "'007' # source"]) {
+    writeFileSync(join(dir, "sources/s.md"), "---\nplur1bus_id: " + id + "\nplur1bus_type: source\n---\n# Source");
+    await writeGraphLinks(cfg, readRecords(cfg), opts);
+    assert.match(readFileSync(file, "utf8"), /sources\/s\|/);
+  }
+});
+
+it("N42-5-1 flow paths and scalar IDs retain spaces, hashes and leading zeroes", async () => {
+  const { parseFrontmatter } = await import("../lib/obsidian/frontmatter.js");
+  const parsed = parseFrontmatter("---\nsource_refs: [Atlas/Plan A.md, Atlas/Termin.md]\ntarget: 007 # plan\nid: 'a # b' # id\n---\n");
+  assert.deepEqual(parsed.frontmatter.source_refs, ["Atlas/Plan A.md", "Atlas/Termin.md"]);
+});
+
+it("N42-5-2 comments after target IDs preserve exact scalar values", async () => {
+  const { parseFrontmatter } = await import("../lib/obsidian/frontmatter.js");
+  const parsed = parseFrontmatter("---\ntarget: 007 # plan\nid: 'a # b' # id\n---\n");
+  assert.equal(parsed.frontmatter.target, "007");
+  assert.equal(parsed.frontmatter.id, "a # b");
+});
+
+it("N43-4-5 graph titles never split a surrogate pair", async () => {
+  const { readRecords } = await import("../lib/obsidian/record-index.js");
+  const vaultPath = makeVault("graph-reverse-");
+  const cfg = { vaultPath, graphLinks: { tiers: ["type"] } };
+  const opts = { mutationPolicy: vaultPolicy(vaultPath) };
+  const dir = join(vaultPath, "plur1bus/records");
+  for (const folder of ["decisions", "memory-candidates"]) mkdirSync(join(dir, folder), { recursive: true });
+  const file = join(dir, "decisions/d.md");
+  const other = join(dir, "memory-candidates/m.md");
+  writeFileSync(other, "---\nplur1bus_id: m\nplur1bus_type: memory_candidate\n---\n# Candidate");
+  const title = "A".repeat(59) + "📅 Later";
+  const run = value => {
+    if (value) writeFileSync(file, "---\nplur1bus_id: d\nplur1bus_type: decision\nmemoryIds: " + value + "\n---\n# Decision");
+    const records = readRecords(cfg);
+    const decision = records.find(row => row.plur1bus_id === "d");
+    decision.title = "";
+    decision.summary = title;
+    return writeGraphLinks(cfg, records, opts);
+  };
+  await run("[m]");
+  const before = readFileSync(other, "utf8");
+  assert.match(before, /decisions\/d\|/);
+  assert.ok(!before.includes("\uFFFD"));
+  assert.equal((await run()).updated, 0);
+  assert.equal(readFileSync(other, "utf8"), before);
+});
+
+it("N44-4-5 a source path resolves once even when its ID is also present", async () => {
+  const vault = makeVault("graph-path-");
+  const source = { path: "records/sources/s.md", plur1bus_id: "s", plur1bus_type: "source" };
+  const report = { path: "records/impacts/i.md", plur1bus_id: "i", plur1bus_type: "impact_analysis", sourceRefs: [source.path] };
+  for (const row of [source, report]) {
+    const path = join(vault, "plur1bus", row.path);
+    mkdirSync(join(path, ".."), { recursive: true });
+    writeFileSync(path, "---\nplur1bus_id: " + row.plur1bus_id + "\nplur1bus_type: " + row.plur1bus_type + "\n---\n# Test\n");
+  }
+  for (const refs of [[source.path], [source.path, "s"]]) {
+    report.sourceRefs = refs;
+    await writeGraphLinks({ vaultPath: vault, graphLinks: { tiers: ["explicit"] } }, [source, report], { mutationPolicy: vaultPolicy(vault) });
+    const text = readFileSync(join(vault, "plur1bus", report.path), "utf8");
+    assert.equal((text.match(/records\/sources\/s/g) || []).length, 1, text);
+  }
+});
+
+it("N45-4-3 disabled explicit links do not suppress a reverse decision link", async () => {
+  const vault = makeVault("graph-path-");
+  const decision = { path: "records/decisions/d.md", plur1bus_id: "d", plur1bus_type: "decision", memoryIds: ["m"] };
+  const candidate = { path: "records/memory-candidates/m.md", plur1bus_id: "m", plur1bus_type: "memory_candidate", sourceRefs: [decision.path] };
+  for (const row of [decision, candidate]) {
+    const path = join(vault, "plur1bus", row.path);
+    mkdirSync(join(path, ".."), { recursive: true });
+    writeFileSync(path, "---\nplur1bus_id: " + row.plur1bus_id + "\nplur1bus_type: " + row.plur1bus_type + "\n---\n# Test\n");
+  }
+  for (const tiers of [["explicit", "type"], ["type"]]) {
+    await writeGraphLinks({ vaultPath: vault, graphLinks: { tiers } }, [decision, candidate], { mutationPolicy: vaultPolicy(vault) });
+    const text = readFileSync(join(vault, "plur1bus", candidate.path), "utf8");
+    assert.equal((text.match(/records\/decisions\/d/g) || []).length, 1);
+    assert.ok(text.includes(tiers.length === 2 ? "(Quelle)" : "(Entscheidung)"));
+  }
+});
+
+it("N47-4-5 decision references compare literal IDs regardless of numeric reference order", async () => {
+  const { collectTier2Links } = await import("../lib/obsidian/graph-link-writer.js");
+  for (const memoryIds of [[42, "42"], ["42", 42], [42]]) {
+    const decision = { path: "records/decisions/d.md", plur1bus_id: "d", plur1bus_type: "decision", memoryIds };
+    const links = id => collectTier2Links({ plur1bus_id: id, plur1bus_type: "memory_candidate" }, {}, { decision: [decision] }, "plur1bus", 3, new Set());
+    assert.equal(links("42").length, 1);
+    assert.equal(links("0042").length, 0);
+  }
+});
+
+it("N50-4-2 N49-4-2 distinguish a record and a memory with the same ID in the real index", async () => {
+  const vaultPath = makeVault("graph-index-");
+  const cfg = { vaultPath };
+  const options = { mutationPolicy: vaultPolicy(vaultPath) };
+  const { buildRecordIndex, readRecords, readMemoryNotes } = await import("../lib/obsidian/record-index.js");
+  const { writeRecordNote } = await import("../lib/obsidian/record-writer.js");
+  assert.ok(writeRecordNote(cfg, { id: "mem-1", type: "decision", title: "Decision" }, options).ok);
+  writeMemoryNotes(cfg, [memoryRecord("mem-1"), memoryRecord("mem-2")], options);
+  const records = [...readRecords(cfg), ...readMemoryNotes(cfg)];
+  const index = buildRecordIndex(cfg, { ...options, records });
+  const links = collectTier1Links({ memoryIds: ["mem-1"], sourceRefs: ["mem-1"] }, index, "plur1bus", 5);
+  assert.equal(links.length, 2);
+  assert.match(links[0], /memories\/mem-1/);
+  assert.match(links[1], /decisions\/mem-1/);
+  await writeGraphLinks({ vaultPath, graphLinks: { tiers: ["semantic"], includeSemantic: true } }, records,
+    { ...options, linkIndex: { entries: { "mem-2": { similar: ["mem-1"] } } } });
+  const md = readFileSync(join(vaultPath, "plur1bus/memories/mem-2.md"), "utf8");
+  assert.match(md, /memories\/mem-1/);
+  assert.doesNotMatch(md, /decisions\/mem-1/);
+});
+
+for (const id of ["missing-risk-assessment", "missing-risk-C++"]) it("N50-4-3 N49-4-4 regular tasks still get explicit links " + id, async () => {
+  const vaultPath = makeVault("graph-task-");
+  const cfg = { vaultPath, optionalIntegrations: { tasks: true } };
+  const options = { mutationPolicy: vaultPolicy(vaultPath) };
+  const { readRecords } = await import("../lib/obsidian/record-index.js");
+  const { writeRecordNote } = await import("../lib/obsidian/record-writer.js");
+  const { generateTaskSuggestions } = await import("../lib/obsidian/tasks-generator.js");
+  assert.ok(writeRecordNote(cfg, { id: "projekt-a", type: "decision" }, options).ok);
+  const task = { id, title: "Assess", sourceRefs: ["projekt-a"] };
+  assert.ok(generateTaskSuggestions(cfg, [task], options).ok);
+  await writeGraphLinks(cfg, readRecords(cfg), options);
+  const path = readRecords(cfg).find(row => row.plur1bus_type === "task").path;
+  assert.match(readFileSync(join(vaultPath, "plur1bus", path), "utf8"), /decisions\/projekt-a/);
+});
+
+it("N51-4-2 deduplicates resolved paths across explicit, reverse and semantic links", async () => {
+  const vaultPath = makeVault("graph-paths-");
+  const cfg = { vaultPath, graphLinks: { includeSemantic: true } };
+  const options = { mutationPolicy: vaultPolicy(vaultPath), linkIndex: { entries: { A: { similar: ["B"] } } } };
+  const { readRecords, readMemoryNotes } = await import("../lib/obsidian/record-index.js");
+  const { writeRecordNote } = await import("../lib/obsidian/record-writer.js");
+  const source = writeRecordNote(cfg, { id: "A", type: "memory_candidate", memoryIds: ["B"] }, options);
+  assert.ok(writeRecordNote(cfg, { id: "B", type: "decision", memoryIds: ["A"] }, options).ok);
+  writeMemoryNotes(cfg, [memoryRecord("B")], options);
+  const records = [...readRecords(cfg), ...readMemoryNotes(cfg)];
+  for (const tiers of [["explicit", "type", "semantic"], ["type", "semantic"]]) {
+    cfg.graphLinks.tiers = tiers;
+    await writeGraphLinks(cfg, records, options);
+    const md = readFileSync(join(vaultPath, "plur1bus", source.path), "utf8");
+    assert.equal(md.match(/memories\/B/g)?.length, 1);
+    assert.equal(md.match(/decisions\/B/g)?.length, 1);
+  }
+});
+
+it("N51-4-6 resolves a shortened source task only with proof of its original ID", async () => {
+  const vaultPath = makeVault("graph-short-");
+  const cfg = { vaultPath, optionalIntegrations: { tasks: true } };
+  const options = { mutationPolicy: vaultPolicy(vaultPath) };
+  const { readRecords } = await import("../lib/obsidian/record-index.js");
+  const { writeRecordNote } = await import("../lib/obsidian/record-writer.js");
+  const { generateTaskSuggestions } = await import("../lib/obsidian/tasks-generator.js");
+  const source = writeRecordNote(cfg, { id: "decision", type: "decision", sourceRefs: ["C++"] }, options);
+  assert.ok(generateTaskSuggestions(cfg, [{ id: "C++", title: "Learn" }, { id: "C", title: "Read" }], options).ok);
+  const target = readRecords(cfg).find(r => r.plur1bus_id.startsWith("C-ref-"));
+  const file = join(vaultPath, "plur1bus", target.path);
+  const read = () => readFileSync(join(vaultPath, "plur1bus", source.path), "utf8");
+  await writeGraphLinks(cfg, readRecords(cfg), options);
+  assert.match(read(), /tasks\/C-ref-/);
+  assert.doesNotMatch(read(), /tasks\/C\|/);
+  writeFileSync(file, readFileSync(file, "utf8").replace("# Learn", "# Edited"));
+  await writeGraphLinks(cfg, readRecords(cfg), options);
+  assert.doesNotMatch(read(), /tasks\/C/);
 });

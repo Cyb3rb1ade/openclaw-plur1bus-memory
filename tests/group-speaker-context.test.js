@@ -31,7 +31,7 @@ function message(content, metadata, role = "user") {
 
 async function capture(messages, {
   config = {}, sessionKey = GROUP_SESSION, prior = [], cleanText = true, hostFacts, updates = [], durationMs,
-  hostAgent = { id: "main", name: "Pilot" }, agentName, noteTableWrite, runId = "capture-run", dbOverride, scheduler,
+  hostAgent = { id: "main", name: "Pilot" }, hostAgents = { list: [hostAgent] }, agentName, runId = "capture-run", dbOverride, scheduler,
 } = {}) {
   const rows = [];
   const embedded = [];
@@ -46,7 +46,7 @@ async function capture(messages, {
     cfg: config,
     host: {
       logger: { info() {}, debug() {}, warn: (warning) => warnings.push(warning) },
-      config: () => ({ agents: { list: [hostAgent] } }),
+      config: () => ({ agents: hostAgents }),
     },
     pool: { withDb: async (_agentId, work) => work(dbOverride ?? db) },
     runtimeScheduler: scheduler ?? { enqueueCapture: async (_agentId, _options, work) => work() },
@@ -62,7 +62,6 @@ async function capture(messages, {
     getNeoStore: () => ({ readHooks: () => ({ agent_end: { lastProcessedMessageCount: messages.length } }) }),
     textSuggestsGroupOrigin: () => false,
     waitForTimeoutSettlement: async () => ({ status: "fulfilled" }),
-    noteTableWrite,
   });
   await handler(
     { success: true, runId, messages, durationMs },
@@ -104,6 +103,13 @@ test("concurrent captures store each original once while an unrelated original c
     await Promise.all([first, replay]);
   }
   assert.deepEqual(sharedRows.map(row => row.sourceTurnId).sort(), ["first", "unrelated"]);
+});
+
+test("N56-A-17 the name of the agent comes from agents.entries, whatever spelling it has", async () => {
+  for (const hostAgents of [{ entries: { Main: { name: "Pilot" } } }, { entries: [{ id: "main", name: "Pilot" }] }]) {
+    const { rows } = await capture([message("The release is now ready for review.", undefined, "assistant")], { hostAgents });
+    assert.deepEqual(rows.map(row => row.speakerName), ["Pilot"]);
+  }
 });
 
 test("capture reads per-message host metadata and does not attribute history to the current sender", async () => {
@@ -283,7 +289,7 @@ test("compaction exact fingerprints keep different speakers and still detect cop
   const rows = ["41", "42", "42"].map((speakerId, index) => ({
     ...row, speakerId, id: `00000000-0000-4000-8000-00000000000${index}`, addressedToAgent: index === 1,
   }));
-  const table = { query: () => ({ where() { return this; }, toArray: async () => rows }) };
+  const table = { query: () => ({ where() { return this; }, limit() { return this; }, toArray: async () => rows }) };
   const plan = await runMemoryCompaction({ table }, { dryRun: true, logger: { info() {} } });
   assert.equal(plan.plannedDeleted, 1);
   assert.equal(plan.plannedMerged, 0);
@@ -389,18 +395,16 @@ test("capture joins the dispatch fact to a single message even with no visible a
 
 test("capture upgrades a matching row already stored in the same answered run", async () => {
   const prior = {
-    id: "stored-row", text: BODY, origin: "group", sourceTurnId: "capture-run",
+    id: "stored-row", storedBy: "main", scope: "agent-private", text: BODY, origin: "group", sourceTurnId: "capture-run",
     sessionKey: GROUP_SESSION, sourceMessageRole: "user", addressedToAgent: false,
   };
   const updates = [];
-  const writes = [];
   const { rows } = await capture([
     message(BODY),
     message("I will take a look at the staging environment.", {}, "assistant"),
-  ], { prior: [prior], updates, noteTableWrite: id => writes.push(id) });
+  ], { prior: [prior], updates });
   assert.deepEqual(updates, [{ id: "stored-row", patch: { addressedToAgent: true } }]);
   assert.ok(!rows.some(row => row.text === BODY));
-  assert.deepEqual(writes, Array(rows.length + 1).fill("main"));
 });
 
 test("an assistant reply from before the host run does not mark the inbound as answered", async () => {
@@ -473,4 +477,47 @@ test("direct capture keeps the same words from different roles and similar assis
   assert.equal((await capture([user], { sessionKey, prior })).rows.length, 1);
   assert.equal((await capture([assistant], { sessionKey, prior })).rows.length, 0);
   assert.equal((await capture([message(BODY + " Again.", {}, "assistant")], { sessionKey, prior })).rows.length, 1);
+});
+
+test("V4-10 one group lookup per role indexes unattributed messages by speaker and body", async () => {
+  const messages = Array.from({ length: 5 }, (_, i) => message(BODY + " " + i, { senderId: "42", senderName: "Ada" }));
+  const prior = (await capture(messages)).rows;
+  assert.equal(prior.length, 5);
+  prior[0].speakerId = "43";
+  const reads = [], writes = [];
+  await capture(messages, { dbOverride: {
+    async findCaptureReplayRows(session, role, texts) {
+      reads.push({ session, role, texts });
+      return prior;
+    },
+    async store(row) { writes.push(row.text); },
+  } });
+  assert.deepEqual(writes, [prior[0].text]);
+  assert.equal(reads.length, 1);
+  assert.deepEqual(reads[0], { session: GROUP_SESSION, role: "user", texts: messages.map(m => m.content) });
+});
+
+test("N27-1-3 does not classify direct chats on bot accounts named group/channel/supergroup as group chats", () => {
+  for (const sessionKey of [
+    "agent:main:telegram:group:direct:55500111",
+    "agent:main:telegram:channel:dm:55500111",
+    "agent:main:telegram:group:direct:55500111:topic:12",
+    "agent:main:telegram:supergroup:direct:55500111",
+    "agent:main:telegram:group:direct:55500111:thread:55500111:64934",
+  ]) {
+    const inbound = message("Pilot, check the build status.", { requesterOrigin: { sessionKey } });
+    const addressing = groupAddressingByMessage([inbound], { sessionKey, names: ["Pilot"] });
+    assert.equal(addressing.size, 0, `expected DM session ${sessionKey} to stay non-group`);
+    const viaOriginOnly = groupAddressingByMessage([inbound], { sessionKey: "", names: ["Pilot"] });
+    assert.equal(viaOriginOnly.size, 0, `expected origin-only DM ${sessionKey} to stay non-group`);
+  }
+  for (const groupKey of [
+    "agent:main:telegram:default:group:-100123456",
+    "agent:main:telegram:default:supergroup:-100123456",
+    "agent:main:discord:default:channel:99887766",
+  ]) {
+    const inbound = message("Pilot, check the build status.");
+    const addressing = groupAddressingByMessage([inbound], { sessionKey: groupKey, names: ["Pilot"] });
+    assert.equal(addressing.get(inbound), true, `expected group session ${groupKey} to be classified as group`);
+  }
 });

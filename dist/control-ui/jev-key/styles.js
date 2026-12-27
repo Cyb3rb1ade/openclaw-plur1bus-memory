@@ -332,6 +332,11 @@ export const NATIVE_STYLES = `
   gap: 10px;
 }
 
+.plur1bus-app .pb-banner.is-ok {
+  border-color: color-mix(in srgb, var(--pb-ok) 42%, transparent);
+  background: color-mix(in srgb, var(--pb-ok) 9%, var(--pb-surface));
+}
+
 .plur1bus-app .pb-banner.is-warn {
   border-color: color-mix(in srgb, var(--pb-warn) 45%, transparent);
   background: color-mix(in srgb, var(--pb-warn) 9%, var(--pb-surface));

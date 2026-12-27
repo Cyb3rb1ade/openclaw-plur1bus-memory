@@ -443,7 +443,7 @@ describe("Auto-Recall-Hook", () => {
 
   it("routet nach der Dedupe gegen den LanceDB-Block neu", () => {
     assert.match(INDEX_SOURCE, /filterNeoItemsAgainstTexts\(neoRouteItems, memoryTexts, dedupeOptions\)/);
-    assert.match(INDEX_SOURCE, /routeNeoRecall\(filtered\.items, event\.prompt, neoRouteOptions\)/);
+    assert.match(INDEX_SOURCE, /routeNeoLanes\(filtered\.items, event\.prompt, neoRouteOptions, contextPolicy\)/);
   });
 
   it("der memory_search-Pfad liest weiter Behavior Cards und routet ohne strictLanes", () => {

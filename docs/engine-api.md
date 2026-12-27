@@ -1,6 +1,6 @@
 # The PLUR1BUS engine API
 
-**Contract version 1.18.0** · frozen at 1.0.0 on 2026-09-22, amended eighteen times
+**Contract version 1.19.0** · frozen at 1.0.0 on 2026-09-22, amended since
 under the amendment policy · source of truth: `types/engine.d.ts`
 
 This document explains the contract; `types/engine.d.ts` *is* the contract, and
@@ -36,7 +36,7 @@ against one shape.
 > adapters move together in a single PR, so the contract, its gate and its two
 > consumers are never in disagreement at any commit.
 
-Fifteen amendments have landed since the 1.0.0 freeze, per the `.d.ts` header's
+Nineteen amendments have landed since the 1.0.0 freeze, per the `.d.ts` header's
 own changelog:
 
 - **1.1.0** — `SecurePathResult.reason` gains `"acl-tool-unavailable"` (Task 5).
@@ -180,6 +180,14 @@ own changelog:
   `estimate` (calls a provider only with `probe: true`) and
   `neo.scan|start|pause|skip|status` (Neo candidate vectors in the sidecar).
   Additive members only; the existing members are unchanged.
+- **1.19.0** — `AgentContext.operator?`: the call came over the operator path
+  or from a Gateway client and only borrows the principal's identity.
+  Deletion log, correction evidence and trust state then name `operator` as
+  the decider. It never widens a right. Additive member only. The types of
+  `AdminOps.reembedding.plan`, `apply`, `resume`, `validate`, `rollback`,
+  `status` and `switch` and of `AdminOps.workspacePolicy.get` now declare the
+  arguments these calls have always required (`ReembeddingTarget`,
+  `WorkspacePolicyIdentity`); without them the calls never worked.
 
 ## The two halves
 
@@ -256,7 +264,7 @@ verified-path mode end to end; the pool is captured by local bindings in
 
 ## Rules the types encode
 
-- **`recall()` never throws.** A failure comes back as `degraded: { reason, capability }` with whatever blocks were assembled. The turn is never blocked. `degraded.reason` is one of `"invalid-query"` (missing signal, bad principal), `"aborted"` (the caller's signal), `"timeout"` (the scheduler's own budget), `"pressure"` (shed under memory pressure), `"queue-full"` (the recall queue was full or evicted the job), `"error"` (a scheduler error, or the store section failed and only the neo/start blocks came back) or `"engine-closed"` (called after `close()`); `null` means a clean recall, never a failure.
+- **`recall()` never throws.** A failure comes back as `degraded: { reason, capability }` with whatever blocks were assembled. The turn is never blocked. `degraded.reason` is one of `"invalid-query"` (missing signal, bad principal), `"aborted"` (the caller's signal), `"timeout"` (the scheduler's own budget), `"pressure"` (shed under memory pressure), `"queue-full"` (the recall queue was full or evicted the job), `"error"` (a scheduler error, or the store section failed and only the neo/start blocks came back), `"embedding-unavailable"` (no query vector in time; the memories, if any, come from the keyword and recency fallback. With several embedding identities it also means that only some of them failed: `degraded.identities` lists those, and the others deliver their normal vector hits), `"reranker-unavailable"` (several embedding identities, and the reranker failed or had no time left; the hits are complete and ordered by rank fusion) or `"engine-closed"` (called after `close()`). A warm-only recall adds `"warm-failed"` (see its table below); `null` means a clean recall, never a failure.
 - **`signal` is mandatory** on `RecallQuery` and `TurnRecord`. A missing or already-aborted signal degrades immediately (`degraded.reason` `"invalid-query"`/`"aborted"`) rather than throwing or hanging.
 - **`capture()` returns immediately.** The caller gets a `CaptureHandle` with a `done` promise it may await or abandon. `capture()` fails closed on `incognito`: `TurnRecord.incognito` is a required field, and any value other than `false` (including a caller who leaves it unset) resolves `done` to `{ stored: 0, skipped: 1, reason: "incognito" }` without touching a store. `incognito: false` is the host's own classification and is final: the engine does not consult the host routing classifier (`HostServices.routing`) again, so a host without routing still captures a turn that carries a `sessionKey`. (Were that classifier ever consulted from an Engine caller and fail, the turn is not stored and the reason is `"incognito-unclassifiable"`.) `CaptureResult.stored` is the number of records the capture pipeline actually stored for the turn (0 or more; `skipped` is the pipeline's own count of texts it passed over); a turn the pipeline finds nothing worth storing in, with every item cleanly considered and none of them failing, resolves `{ stored: 0, skipped: 0 }` with no `reason` — a clean capture, not a failure. `{ stored: 0, skipped: 0 }` is **not** a blanket "nothing went wrong" signal, though: as of 1.8.0 a turn whose items all failed (embedder down, dedup or write failure) resolves with `reason: "capture-incomplete"` instead, `"aborted"` for a cancellation before any row settled, or `"capture-failed"` for any other pipeline error on the typed path — see [Turn replay (Q3)](#turn-replay-q3-a-replayed-capture-does-not-run-twice) below for these and for `"duplicate-turn"`. A turn that is not captured at all resolves `{ stored: 0, skipped: 1, reason }` — `"incognito"`, `"principal-agent-mismatch"`, `"engine-closed"`, `"duplicate-turn"`, or whatever the capture pipeline itself reports.
 - **The six blocks are the output shape, and they are data — the host joins them.** `neo`, `start` and `memories` are droppable; `time`, `temporal` and `reminder` are not. `RecallResult.blocks`/`capChars` are plain data; nothing in `engine/**` concatenates them into a prompt string. `adapter/openclaw/join-recall.js`'s `prependContextFromRecall(result)` is the OpenClaw host's own join-and-cap step (`lib/inject-budget.js`'s `applyGlobalInjectBudget`), producing the `{ prependContext }` shape `before_prompt_build` expects; a harness host does its own equivalent joining.
@@ -342,7 +350,9 @@ instead of degrading); a context that already carries `trust` keeps it.
 confirmation flow). A `denied` arrives only after the adapter's `checkAuth`
 passed (a principal round trip that fails, a non-user origin), so it answers
 `*_failed` rather than the whitelist hint of `plur1bus.unauthorized`, and its
-reason is logged. Three reply changes are deliberate: at confirmation time
+reason is logged. The reply names a translated reason, not the English message of
+the error. A shared store that cannot be read gives `storage`, and sharing a copy
+gives `denied` with `detail.reason: "shared-copy"`. Three reply changes are deliberate: at confirmation time
 not-found and ACL-denied both answer `*_not_found`; the variable in
 `*_failed` is the generic English `MemoryOpError` message instead of the
 localized per-case error; and superseded, archived, expired and invalidated
@@ -889,6 +899,17 @@ deleted outright; a note naming another `memory_id` is left alone) and
 undone). A re-import writes the mirror again on the next bridge sync. Recall
 needs no cache flush: soft-deleted rows are filtered at read time.
 
+The Obsidian bridge archives mirrors of memories that end in any other way to
+the same place. It notes their IDs in `_tombstones/<agent>.mirrors.log`, reads
+the row again and moves only notes the user has not changed. A line holds the
+ID, the time and, for a deleted row, one or more comma-separated SHA-256 values
+of what an unstamped mirror (text, title and header values) can have contained. Only the agent named in a note has to match; its workspace is that of
+the row. The nightly link run archives as well, also without `watch`. This file
+is not a deletion registry: snapshots and restores ignore it.
+`/plur1bus obsidian doctor` counts the notes that stay: `orphaned_memory_mirrors`
+belong to memories that are no longer active, `withheld_memory_mirrors` to active
+ones that do not belong in this vault.
+
 `dryRun` takes no lock, writes nothing (no `_unimports/`, no lock dir) and
 reports exactly what apply would do, from the authoritative write namespace.
 
@@ -1010,7 +1031,8 @@ shared pool. 1.6.0 (spec decision D31, `engine/memory-ops/shared.js`,
   `null` for a retraction — the row is deliberately **not** written to
   `lib/tombstone.js`'s registry, because the registry blocks re-capture of
   forgotten content and the sharer's private original stays live and
-  capturable. `correct(id, newText, …)` on the same row **refreshes** it, in
+  capturable. A removal note in `_tombstones/<agent>.removals.log` keeps the
+  copy closed after a store restore. It does not block re-capture. `correct(id, newText, …)` on the same row **refreshes** it, in
   this order: (1) correct the private original through the same
   archive-first path E1's `correct` uses; (2) re-share the corrected
   original to the same scope; (3) retract the old copy. Sharing before
@@ -1054,7 +1076,10 @@ shared pool. 1.6.0 (spec decision D31, `engine/memory-ops/shared.js`,
   `_tombstones`. Writes are atomic (an exclusive-flag temp file, fsynced,
   then renamed onto the final path); a corrupt neighbor file is counted in
   `MemoryProposalListResult.unreadable` and skipped, never allowed to hide
-  the rest of a listing (anti-oracle).
+  the rest of a listing (anti-oracle). A sharer directory that cannot be read
+  counts in `unreadable` too. If the root itself cannot be read,
+  `proposals.list` rejects with `storage`; `propose` does the same when it
+  cannot check for an open proposal.
 - **`proposals.list(q, p, a)`** shows the caller only proposals it filed or
   received: its own directory (as sharer) in full, plus every other agent's
   directory filtered to proposals this agent filed (as proposer), both
@@ -1475,24 +1500,28 @@ also becomes `null`, logged once.
 
 `sharedMemoryPool.support()` reports `{ supported, mode }` (mode
 `"fd-capability"`, `"verified-path"` or `"unavailable"`), plus a `reason`
-when unsupported — a pure, filesystem-free read of the mode `SharedMemoryPool`
-selected at construction (`defaultSharedMemoryMode()`) and of its taint,
-never a live probe. **Linux is unchanged**: the descriptor-alias routing in
-`lib/directory-capability.js` (`fd-capability`) stays the only Linux mode.
+when unsupported. The mode is the one `SharedMemoryPool` selected at
+construction (`defaultSharedMemoryMode()`). **Linux** has one mode, the
+descriptor-alias routing in `lib/directory-capability.js` (`fd-capability`). A
+link in the configured base path is resolved there too. Under this mode
+`support()` opens the shared root read-only on every call and creates nothing.
+While the root is refused it reports `{ supported: false, mode:
+"fd-capability", reason }` with `"unsafe-root"` or `"identity-changed"`; a
+repaired root is supported again at once, without a restart.
 **macOS and Windows** use the verified-path mode of
 [ADR 0001](adr/0001-shared-memory-on-macos-and-windows.md) (accepted
 2026-09-27; see "Shared memory on macOS and Windows (verified-path)" below)
-and report `{ supported: true, mode: "verified-path" }` until a check fails;
-then `{ supported: false, mode: "verified-path", reason }` with `reason`
+and report `{ supported: true, mode: "verified-path" }` until a check fails.
+`support()` reads only the recorded result there, never the file system. After a failure it reports
+`{ supported: false, mode: "verified-path", reason }` with `reason`
 `"unsafe-root"`, `"acl-tool-unavailable"` or `"identity-changed"`. Any other
 platform reports `{ supported: false, mode: "unavailable", reason:
 "platform" }`.
 
-Where a platform has no shared-memory mode, or a verified-path pool is
-tainted, `Engine.memory.share` and `proposals.accept` reject with a typed
+Where a platform has no shared-memory mode, a verified-path pool is tainted or
+an `fd-capability` root is refused, `Engine.memory.share` and `proposals.accept` reject with a typed
 `MemoryOpError` — `code: "unsupported"`, `detail: { capability:
-"shared-memory", reason }` (the `support().reason`: `"platform"`, or the
-verified-path taint) — **before** any row, archive or `.plur1bus-shared`
+"shared-memory", reason }` (the `support().reason`) — **before** any row, archive or `.plur1bus-shared`
 directory is touched.
 The two members order this check differently against their own lookups:
 **`share`** treats it as a platform property, not data-dependent, and checks
@@ -1533,7 +1562,8 @@ What is checked, and when:
   owned by root or the current user and not group/other-writable unless
   sticky. A symlink already in the configured base path (e.g. macOS
   `/var -> /private/var`) is resolved once by `realpathSync.native` and the
-  policy then applies to the resolved chain (ruling E4-R10).
+  policy then applies to the resolved chain (ruling E4-R10). `fd-capability`
+  resolves the base the same way; links below it stay refused.
 - **From the first write lease on** (read-only use never runs these two
   checks — on POSIX every walked segment still passes the ancestor policy,
   on Windows a read-only pool checks reparse points only):
@@ -1732,7 +1762,7 @@ host-neutral description of every engine config key: JSON Schema 2020-12
 `additionalProperties`, `properties`) plus three annotations on every node.
 It is the same shape as `openclaw.plugin.json`'s `configSchema` — indeed it
 *is* that shape, annotated (see "The manifest is generated" below) — with the
-same 55 top-level keys.
+same top-level keys, except those the adapter adds for OpenClaw alone.
 
 `engine/config/engine-config-schema.js` is the loader, and the only supported
 way to read the schema:
@@ -1751,12 +1781,12 @@ way to read the schema:
   `items` and similar are schema plumbing, not config paths.
 - **`livePaths()`** — every path whose resolved `readAt` is `"live"`, sorted.
 - **`sensitivePaths()`** — every `x-sensitive` path, in depth-first schema
-  order: the eight credential keys plus `reminders.webhookUrl` and the four
-  `*.headers` maps (thirteen paths).
+  order: the credential keys plus `reminders.webhookUrl`, the `*.headers` maps
+  and the whole embedding routes, which can hold credentials.
 - **`secretInputPaths()`** — every path whose node is `$ref:
   "#/$defs/secretInput"` (`SECRET_INPUT_REF`), in depth-first schema order;
-  this is exactly the manifest's `configContracts.secretInputs.paths` list
-  (the eight credential keys, unchanged by E5). Every secret input is
+  this is exactly the manifest's `configContracts.secretInputs.paths` list.
+  Every secret input is
   `x-sensitive`; the reverse does not hold.
 - **`redactSensitiveConfig(config)`** — a deep copy of an engine config with
   the value at every `x-sensitive` path that is set (not absent, `null` or
@@ -1777,14 +1807,14 @@ way to read the schema:
   1.9.0 (D29) — the harness/host UI has no `"basic"` tier to show yet.
 - **`x-sensitive`** means *mask and redact*: every surface that shows or
   logs config must hide the value (`redactSensitiveConfig`, the manifest's
-  `uiHints[path].sensitive`). It marks the eight credential nodes, and — by
+  `uiHints[path].sensitive`). It marks the credential nodes, and — by
   the owner's ruling on E5-R24 — `merging.headers`, `schicht15.headers`,
   `skillMiner.headers`, `criticalPush.headers` (an `Authorization` header is
   possible) and `reminders.webhookUrl` (may carry a token).
 - **Secret input (SecretRef) is a separate property**, not an annotation:
   a node accepts an OpenClaw SecretRef exactly when its `$ref` is
-  `#/$defs/secretInput`. Only those eight nodes feed the manifest's
-  `configContracts.secretInputs.paths`. The five paths above stay
+  `#/$defs/secretInput`. Only those nodes feed the manifest's
+  `configContracts.secretInputs.paths`. The headers and `reminders.webhookUrl` stay
   plain-value only, because declaring them would change what existing
   plaintext configs mean on OpenClaw 2026.8.2: the host turns a secret-input
   string of the form `${NAME}` or `$NAME` into an env SecretRef and
@@ -1835,8 +1865,7 @@ manifest). `npm run gen:config-schema` writes the file only when its content
 would change; `npm run gen:config-schema -- --check` writes nothing and
 exits 1 with "openclaw.plugin.json is out of date: run npm run
 gen:config-schema" on drift — this is the CI gate against hand-editing the
-generated parts. The manifest's top-level `configSchema.properties` count
-stays 55; nothing else in the manifest is touched by generation. `uiHints`
+generated parts. Nothing else in the manifest is touched by generation. `uiHints`
 stays hand-maintained; a test pins its `sensitive: true` entries to
 `sensitivePaths()`, in order.
 
@@ -2035,7 +2064,7 @@ frozen public names `tests/index-public-exports.test.js` pins.
 
 **The adapter shape.** `adapter/openclaw/plugin.js` is the one place that
 turns a real OpenClaw `api` into `HostServices` and registers OpenClaw's own
-hooks/commands/tools against the engine's context objects — the nine
+hooks/commands/tools against the engine's context objects — the
 `register-*` modules under `adapter/openclaw/` each own one slice of that
 registration, in the same order index.js always registered them in
 (`adapter/openclaw/README.md`'s module table). `engine/internals.js` is the
@@ -2061,10 +2090,13 @@ involved):
   host that never registered that adapter, the dispatcher's guard returns
   `{ details: { reason: "commands-unavailable", capability: "commands" } }`
   instead of throwing.
-- `admin.reembedding.rollback` and `admin.reembedding.switch` reject with
-  `"<name> is not available in M1b-1"` when the host gave the engine no
-  config-mutation capability (`internals.reembeddingSwitchRuntime` unset) —
-  the only two `admin.*` members still without a full implementation.
+- `admin.reembedding.rollback`, `switch` and `rollbackSwitch` reject when the
+  host gave the engine no config-mutation capability
+  (`runtime.config.mutateConfigFile`). `plan({ id, target })` answers with the
+  confirmation token (`confirmation.token`) that `apply`, `resume` and
+  `switch` take as `{ id, token }`; `validate({ id })` needs none and `status`
+  takes the id itself. `rollback({ completedId, newMigrationId })` only builds
+  the request for a reverse migration; `rollbackSwitch` switches back.
   Everything else under `admin.*` is wired to a real coordinator or store as
   of 1.6.0 (E2): `admin.share`/`.forget` are deprecated aliases of
   `Engine.memory.share`/`.forget`; `admin.obsidian.{detect,prepare,confirm}`
@@ -2074,7 +2106,7 @@ involved):
   since 1.17.0) and
   `admin.workspacePolicy.*` were already wired to real coordinators.
 - `status()` reports `{ ready: true, degraded, agents: openedAgents.size,
-  contract: "1.9.0", storeSchema: { current, expected }, jobs, models,
+  contract, storeSchema: { current, expected }, jobs, models,
   journal, sharedMemory }` — as of 1.8.0 (E4) `jobs`, `models`, `journal`,
   `sharedMemory` and `degraded` are real, derived from the ledger, the model
   probes, the host's own journal capability and the shared-memory pool's
@@ -2135,14 +2167,15 @@ works against a plain `HostServices` with no adapter involved, per
   back `null`. A host with no journal of its own (or no need to report a
   backlog) can leave the capability unset entirely; `journal: null` then
   means "not reported", not "empty".
-- **A platform without a shared-memory mode, or a tainted verified-path
-  pool, answers `unsupported`, not `storage` (1.8.0).** `Engine.memory.share` and `proposals.accept` check
+- **A platform without a shared-memory mode, a tainted verified-path pool or
+  a refused shared root answers `unsupported`, not `storage` (1.8.0).** `Engine.memory.share` and `proposals.accept` check
   `sharedMemoryPool.support()` before touching anything, and reject with
   `MemoryOpError` `code: "unsupported"`, `detail: { capability:
   "shared-memory", reason }` when it is unsupported — a host should route
   this to a distinct user-facing message (the OpenClaw adapter's
   `plur1bus.share_unsupported`) rather than the generic failure text, since
-  retrying never helps on that platform. `EngineStatus.sharedMemory` reports
+  retrying never helps with reason `platform`. A tainted pool needs a restart
+  after the repair, a refused Linux root only the repair. `EngineStatus.sharedMemory` reports
   the same fact ahead of time, so a host can grey out sharing UI without
   waiting for a failed call.
 - **A live config path is read through `readAtOf`/`readLiveConfigValue`, not
@@ -2195,7 +2228,7 @@ Covered above under "Rules the types encode"; summarised here for reference:
 | Retry limit | `MAX_ATTEMPTS = 3` (original + 2 retries) → `abandoned` |
 | Breaker | `BREAKER_LIMIT = 3` LLM sessions per agent per UTC day (`sweepKey`), `rem`/`deep` phases only, retries counted |
 | Crash row trigger | the marker's trigger; `"unknown"` for a corrupt (unreadable) marker (1.4.1) |
-| `already_processed` | any row whose `keys` hold the key (any outcome), or an abandoned key (reason `abandoned`); never an `incomplete` row alone |
+| `already_processed` | any row whose `keys` hold the key (any outcome), or an abandoned key (reason `abandoned`); never an `incomplete` row alone. A `rem-dream` job that died before its row is recognised by the `completed` entry in `run-state.json` |
 | Concurrency | in-flight rem/deep sessions count toward the breaker; a singleton or rem/deep job already running for the agent → `skipped`/`already_running` |
 | `Engine.jobs.run` options | only `trigger`, `signal`, `dryRun` reach the registry; `signal` is observed before start only (already aborted → `skipped`/`aborted`; job bodies do not take it yet, M1b-3); `dryRun` → `skipped`/`dry_run_unsupported`, nothing runs, no ledger row |
 | Migration source | `run-state.json`'s `completed[runKey]` entries, once, `migrated: true` |
@@ -2312,7 +2345,7 @@ reference `api.` at all) and `scripts/typecheck.mjs` (`tsc --noEmit` over
 | `engine/capture/capture-turn.js` | auto-capture, `Engine.capture()`'s body |
 | `engine/checkpoint/checkpoint-store.js` | `CHECKPOINT_REASONS`, `Engine.checkpoint()`'s store |
 | `engine/memory-ops/context.js` | `createMemoryOpsContext` — `Principal` → memory context, the destructive/share guards, the archive directory |
-| `engine/memory-ops/errors.js` | `memoryOpError`, `isMemoryOpError`, the six codes |
+| `engine/memory-ops/errors.js` | `memoryOpError`, `isMemoryOpError`, the error codes |
 | `engine/memory-ops/read.js` | `Engine.memory.list`/`show`/`state` |
 | `engine/memory-ops/write.js` | `Engine.memory.forget`/`correct`/`share` |
 | `engine/memory-ops/shared.js` | `createSharedMemoryOps` — shared-copy retract/refresh (D31), `isLive`/`isSharer` |

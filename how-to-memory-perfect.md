@@ -8,6 +8,8 @@
 > **Für die tägliche Nutzung** (Commands `/zustand`, `/memory`, `/vergiss`, `/korrigier`, `/einschalten`, `/ausschalten`; Kritisch-Push-Mechanismus; Vault-Layout `/memory/cards/YYYY/MM/`) ist **`how-to-memory.md`** die Single Source of Truth.
 >
 > **Veraltet in 5.0.0+** (in diesem Dokument ggf. noch erwähnt, aber nicht mehr aktiv): Review-Bundle-Workflow, `/plur1bus_review|morning|evening`, Cron-Jobs `morning-review` / `evening-review`, Config-Keys `autoApplyLowRisk` / `reviewProfiles` / `bundleCooldownMs` / `review.*`.
+>
+> **Nicht im Repo:** `scripts/memory-doctor.mjs` und `scripts/recall-eval.json` stammen aus der Installation, die dieses Dokument beschreibt. `memory-gc.mjs` legt der Installer im OpenClaw-Ordner unter `scripts/` an. Abgelaufene Erinnerungen räumt das Plugin selbst auf (`gc.*` in `docs/configuration.md`).
 
 > **Zielgruppe:** Alle, die OpenClaw betreiben — unabhängig von Installationspfad, Betriebssystem oder Anzahl der Agenten. Dieses Dokument beschreibt Konzepte, Architektur und Implementierung von Grund auf.
 
@@ -740,7 +742,7 @@ Nach jedem erfolgreichen Turn (`agent_end`-Hook):
 6. Neue Texte werden mit `importance: 0.7` und auto-kategorisiert gespeichert
 7. Maximal 8 Memories pro Turn (3 User-URLs + 5 neueste)
 
-**ANN-Index (seit 5.1.x):** MemoryDB baut nach je 500 Writes automatisch einen HNSW-PQ-Vektorindex (`m=16, numSubVectors=96`). Ohne Index → O(n)-Flat-Scan → Timeout. Mit Index → ~50ms statt 3-8s pro Suche. Index-Status prüfen: `(await table.listIndices())` — leer = kein Index, manuell bauen via `createIndex('vector', { config: lancedb.Index.hnswPq({…}), replace: true })`.
+**ANN-Index (seit 5.1.x):** MemoryDB baut nach je 500 Writes automatisch einen HNSW-PQ-Vektorindex (`m=16, numSubVectors=96`, bei 256, 512, 1024 und 2048 Dimensionen 64: der Wert muss die Vektorbreite teilen). Ohne Index → O(n)-Flat-Scan → Timeout. Mit Index → ~50ms statt 3-8s pro Suche. Index-Status prüfen: `(await table.listIndices())` — leer = kein Index, manuell bauen via `createIndex('vector', { config: lancedb.Index.hnswPq({…}), replace: true })`.
 
 **User-URLs werden priorisiert erfasst (seit 2026-04-03)**
 
@@ -1050,7 +1052,6 @@ nicht dass sie Memories teilen. Die Isolation kommt vom Namespace-Routing in
 ```json
 {
   "plugins": {
-    "allow": ["memory-lancedb-namespaced", "active-memory"],
     "entries": {
       "active-memory": {
         "enabled": true,
@@ -1071,6 +1072,9 @@ nicht dass sie Memories teilen. Die Isolation kommt vom Namespace-Routing in
   }
 }
 ```
+
+Eine `plugins.allow` ist dafür nicht nötig. Ist sie schon gesetzt, muss
+`active-memory` darin stehen (siehe „Plugin-Registrierung ab OpenClaw 2026.3.28").
 
 ### Konfigurationsparameter
 
@@ -1321,7 +1325,7 @@ Alle drei SOUL.md-Dateien haben bereits die `## 🔍 Conflict-Log`-Sektion. Kein
 
 ## Wichtig: Plugin-Registrierung ab OpenClaw 2026.3.28
 
-Ab Version 2026.3.28 gilt eine strengere Allowlist-Logik: Wenn `plugins.allow` in `openclaw.json` mindestens einen Eintrag hat, werden **alle anderen Plugins blockiert** — auch solche mit `enabledByDefault: true`. Das `memory-lancedb-namespaced`-Plugin muss daher explizit in der Allowlist stehen:
+Ab Version 2026.3.28 gilt eine strengere Allowlist-Logik: Wenn `plugins.allow` in `openclaw.json` mindestens einen Eintrag hat, werden **alle anderen Plugins blockiert** — auch solche mit `enabledByDefault: true`. Ohne `plugins.allow` lädt OpenClaw die mitgelieferten Plugins und PLUR1BUS normal, lege die Liste also nicht eigens an. Ist sie gesetzt, muss sie `memory-lancedb-namespaced` und jedes andere genutzte Plugin nennen, zum Beispiel:
 
 ```json
 "plugins": {
@@ -1672,60 +1676,54 @@ git merge contrib/main --no-ff
 
 ---
 
-## Upgrade-Anleitung: 2026-04-06 → 2026-04-13 — Dreaming (nativ via memory-core)
+## Memory-Slot und Dreaming
 
-### Aktueller Stand (2026-05-04, OpenClaw 2026.5.3-1 validiert)
+OpenClaw lädt genau ein Speicher-Plugin, nämlich das in `plugins.slots.memory`.
+PLUR1BUS hat `kind: "memory"` und muss deshalb dort stehen:
 
-Das Dreaming läuft **nativ über OpenClaws `memory-core`** — nicht über externe Bridge-Scripts.
-
+```json
+"plugins": {
+  "slots": { "memory": "memory-lancedb-namespaced" }
+}
 ```
-plugins.slots.memory = "memory-core"            ← Slot-Owner, übernimmt Dreaming
-memory-lancedb-namespaced.kind = "extension"    ← liefert LanceDB-Tools + Auto-Capture/Recall
-```
 
-**plur1bus Memory:** `memory-lancedb-namespaced` `2.1.21`, Auto-Capture und Auto-Recall aktiv. Mindestversion ist OpenClaw `2026.4.29`; der lokale Patchpfad ist gegen OpenClaw `2026.5.3-1` validiert. `apply-memory-patches.sh` dispatcht versioniert: 4.29 nutzt den historischen `apply-plur1bus-user-hotfix.sh`, 5.3 nutzt `apply-openclaw-20260503-compat.sh`. In 2026.5.3-1 sind `toolsAllow`-Prefiltering und `hooks.allowConversationAccess`-Schema-Support upstream enthalten; der lokale 5.3-Patch hält nur noch die realen Betriebsfixes: ActiveMemory-Empty-Result wartet auf Fallback-Recall, Empty-Result wird nicht gecached, Hook-Budget bleibt kurz, ActiveMemory/Subagents laufen auf isolierten Lanes, Heartbeat-Sweeps bekommen Backpressure, `boot-md` startet non-blocking und der versteckte Pre-Compaction-Flush nutzt keinen leeren Prompt. Der OpenClaw-Haupt-LLM-Provider ist frei und wird von plur1bus nicht vorgegeben. plur1bus benötigt einen OpenAI-kompatiblen Embedding-Endpunkt oder OpenRouter, optionale LLM-Features brauchen ein explizit gesetztes OpenAI-kompatibles Chat-Modell. Native OpenClaw-`memorySearch` ist optional und kann unabhängig von plur1bus deaktiviert werden.
-
-### Was passiert beim Dreaming?
-
-`memory-core` durchläuft drei Phasen pro Workspace:
-
-| Phase | Funktion | Output |
-|---|---|---|
-| **Light** | Tagesnotizen aus Workspace scannen, Kandidaten stagen | `memory/.dreams/short-term-recall.json` |
-| **REM** | Narrative Reflexionen aus Memory-Traces generieren | Dream Diary Entries |
-| **Deep** | Tiefe Konsolidierung, MEMORY.md-Promotions | `memory/MEMORY.md` Ergänzungen |
-
-### Namespace-Isolation
-
-| Ebene | Isolation | Erklärung |
-|---|---|---|
-| **Workspace** | Strikt getrennt | Separate Workspaces haben eigene Dream-Kontexte und werden **nie** vermischt |
-| **Agents innerhalb Workspace** | Gemeinsam | Subagents desselben Workspaces teilen den Dream-Kontext — **gewollt** (cross-pollination) |
-| **LanceDB** | Per-Agent isoliert | Auto-Capture/Recall bleibt strikt per Agent (38 separate DBs) |
-
-### Verifikation
+Steht dort `memory-core` oder nichts, lädt OpenClaw PLUR1BUS nicht. Frühere
+Fassungen dieser Anleitung und der Installer bis 7.29.3 setzten `memory-core`.
+Eine solche Installation stellst du so um, danach den Gateway neu starten:
 
 ```bash
-# Dreaming aktiv?
-journalctl --user -u openclaw-gateway --since "2 hours ago" | grep -i dream
-
-# Erwarteter Output (pro Workspace):
-# memory-core: light dreaming staged N candidate(s) [workspace=...]
-# memory-core: REM dreaming wrote reflections from N trace(s) [workspace=...]
-# memory-core: dream diary entry written for deep phase [workspace=...]
-
-# Memory-Slot prüfen:
-python3 -c "import json; d=json.load(open('/root/.openclaw/openclaw.json')); print(d['plugins']['slots']['memory'])"
-# → memory-core
+openclaw config set plugins.slots.memory memory-lancedb-namespaced
 ```
 
-### Historischer Kontext: Bridge-Scripts (veraltet)
+### Wer träumt?
 
-Die Python-Skripte `dreaming-bridge.py` und `dreaming-promote.py` wurden als Ersatz
-geschrieben, als `memory-lancedb-namespaced` den Memory-Slot belegte und `memory-core`
-deaktiviert war. Seit der Umstellung auf `slots.memory = "memory-core"` sind die
-Bridge-Skripte **nicht mehr aktiv** (kein Cron-Eintrag). Sie bleiben als
-Referenzimplementierung im Git-Branch `dreaming-bridge/v1.0.0` erhalten.
+PLUR1BUS übernimmt das Dreaming mit eigenen Feature-Crons. `/plur1bus setup crons`
+legt sie je Agent an:
+
+| Job | Funktion |
+|---|---|
+| `consolidate-daily` | tägliche Konsolidierung und Übernahme ins Langzeitgedächtnis |
+| `rem-dream` | Trends und Muster, nur mit `merging.enabled` und verfügbarem Modell |
+
+Damit OpenClaw nicht zusätzlich über `memory-core` träumt, schaltest du dessen
+Dreaming ab. Der Schalter liegt beim Besitzer des Memory-Slots:
+`plugins.entries.memory-lancedb-namespaced.config.dreaming.enabled: false`.
+Tagebuch und Erzählungen: [Konfiguration](docs/configuration.md).
+
+### Prüfen
+
+```bash
+openclaw config get plugins.slots.memory
+# → memory-lancedb-namespaced
+openclaw cron list --all | grep plur1bus
+```
+
+### Frühere Wege (veraltet)
+
+Von April bis Mai 2026 war `memory-core` Slot-Besitzer und PLUR1BUS nur eine
+Erweiterung. Seit PLUR1BUS ein Speicher-Plugin ist, geht das nicht mehr. Auch die
+älteren Skripte `dreaming-bridge.py` und `dreaming-promote.py` werden nicht mehr
+gebraucht. Sie liegen noch im Git-Branch `dreaming-bridge/v1.0.0`.
 
 ---
 
@@ -1890,7 +1888,7 @@ Alle Verbesserungen greifen automatisch ohne Config-Änderungen.
 
 > Historisch. Host-Patches gibt es seit 7.5.0 nicht mehr (Feature-Crons laufen über die öffentliche Plugin-Registrierung), und `patches/apply-memory-patches.sh` wurde am 05.09.2026 aus dem Baum entfernt. Die folgenden Schritte gelten nur für die hier beschriebenen Versionen.
 
-Aktive Critical-Patches sichern das Memory-System im Produktivbetrieb ab. Alle werden bei der Installation automatisch durch `patches/apply-memory-patches.sh` angewendet (Schritt 9 in `install-memory-system.sh`).
+Die Critical-Patches sicherten das Memory-System damals im Produktivbetrieb ab. `install-memory-system.sh` wendete sie über `patches/apply-memory-patches.sh` an. Der heutige Installer ändert keine Dateien von OpenClaw.
 
 ---
 
@@ -2000,26 +1998,20 @@ openclaw status
 
 ---
 
-## Installation: Patch-Anwendung (Schritt 9)
+## Installation: keine Host-Patches mehr
 
-`install-memory-system.sh` wendet die Patches automatisch im letzten Installations-Schritt an:
+`install-memory-system.sh` wendet seit 7.5.0 keine Patches mehr an und ändert weder
+OpenClaw-Dateien noch dessen `node_modules`. Schritt 9 nennt nur noch den Befehl für
+die Feature-Crons. Auch nach einem OpenClaw-Update braucht PLUR1BUS keinen Patchlauf. Danach
+genügt ein Neustart des Gateways:
 
 ```bash
-# patches/apply-memory-patches.sh wird ausgeführt
-bash patches/apply-memory-patches.sh
-# Output:
-#   [patch] stuck-session-abort: already patched (diagnostic-DitKp9ni.js)
-#   [patch] memory-core-cohere-rerank: already patched (manager-ICKYl3BU.js)
-#   [patch] active-memory-fast-path: retired ...
-#   [patch] selection toolsAllow prefilter: already patched ...
-
-# Gateway neu starten
 systemctl --user restart openclaw-gateway.service
+openclaw plur1bus selftest
 ```
 
-**Idempotenz:** Alle Patches prüfen auf ihren Marker (`/* patch-name-patch */`). Bei bestehender Installation → `"already patched"`, keine Änderung.
-
-**Nach OpenClaw-Update:** `bash patches/apply-memory-patches.sh` erneut ausführen, dann Gateway-Restart.
+Fehlt OpenClaw eine nötige Schnittstelle, meldet PLUR1BUS das beim Start und lässt
+nur die betroffenen Feature-Crons aus.
 
 ---
 

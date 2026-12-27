@@ -269,3 +269,164 @@ describe("Runner-Pfad bei Capture-Kopien (OpenClaw 2026.9.6)", async () => {
     assert.equal(stableFeatureCronRunnerPath(installed, () => true), installed);
   });
 });
+
+it("V1-7/N15-1-3 refuses arbitrary commands yet repairs stale shipped runner paths without duplicating consolidate-daily", async () => {
+  const { commandFromNativeFeaturePayload, hasShippedFeaturePayload } = await import("../lib/setup/feature-cron-native.js");
+  const { planFeatureCrons } = await import("../lib/setup/feature-cron-plan.js");
+  for (const payload of [
+    { kind: "command", argv: ["my-task"] },
+    { kind: "command", argv: [process.execPath, FEATURE_CRON_RUNNER_PATH, "--agent", "main", "--feature", nativeJob().feature], env: { CUSTOM: "1" } },
+    { kind: "command", argv: [process.execPath, FEATURE_CRON_RUNNER_PATH, "--agent", "main", "--feature", nativeJob().feature, "--extra"] },
+    { kind: "agentTurn", message: "my task" },
+    { kind: "agentTurn", message: nativeJob().command + "\nextra" },
+    { message: nativeJob().command, model: "custom" },
+  ]) {
+    assert.equal(planNativeFeaturePayloadMigration({ id: "job", name: nativeJob().name, agentId: "main", payload }, nativeJob()), null);
+  }
+
+  const staleAfterthought = {
+    id: "job-stale-node",
+    name: "plur1bus afterthought main",
+    agentId: "main",
+    payload: {
+      kind: "command",
+      argv: ["/opt/node22/bin/node", "/srv/state/tmp/plugin-captures/old/scripts/run-feature-cron.mjs", "--agent", "main", "--feature", "afterthought"],
+    },
+  };
+  const afterSpec = { agentId: "main", feature: "afterthought", command: "/plur1bus internal afterthought", name: "plur1bus afterthought" };
+  assert.equal(hasShippedFeaturePayload(staleAfterthought, afterSpec), true);
+  assert.equal(commandFromNativeFeaturePayload(staleAfterthought.payload, "main"), "/plur1bus internal afterthought");
+  const repaired = planNativeFeaturePayloadMigration(staleAfterthought, afterSpec);
+  assert.ok(repaired);
+  assert.deepEqual(repaired.commandArgv, [process.execPath, FEATURE_CRON_RUNNER_PATH, "--agent", "main", "--feature", "afterthought"]);
+
+  const staleConsolidate = {
+    id: "job-stale-consolidate",
+    name: "plur1bus consolidate-daily main",
+    agentId: "main",
+    enabled: true,
+    schedule: { kind: "cron", expr: "0 4 * * *" },
+    payload: {
+      kind: "command",
+      argv: ["/opt/node22/bin/node", "/srv/state/tmp/plugin-captures/old/scripts/run-feature-cron.mjs", "--agent", "main", "--feature", "consolidate-daily"],
+    },
+  };
+  const { REQUIRED_FEATURE_CRONS } = await import("../lib/feature-cron-specs.js");
+  const consolidateSpec = REQUIRED_FEATURE_CRONS.find(s => s.feature === "consolidate-daily");
+  const plan = planFeatureCrons([staleConsolidate], [consolidateSpec], { agents: [{ id: "main", isDefault: true }] });
+  assert.equal(plan.create.length, 0);
+  assert.equal(plan.skip.length, 1);
+  assert.equal(plan.skip[0].reason, "already-exists");
+  assert.ok(planNativeFeaturePayloadMigration(plan.skip[0].existingJob, plan.skip[0].spec));
+
+  // N16-1-1: real OpenClaw cron payloads carry outputMaxBytes: 65536 and default toolsAllow: ["*"]
+  const openclawNative = {
+    id: "job-openclaw-consolidate",
+    name: "plur1bus consolidate-daily main",
+    agentId: "main",
+    enabled: true,
+    schedule: { kind: "cron", expr: "0 4 * * *" },
+    payload: {
+      kind: "command",
+      argv: [process.execPath, FEATURE_CRON_RUNNER_PATH, "--agent", "main", "--feature", "consolidate-daily"],
+      timeoutSeconds: 600,
+      outputMaxBytes: 65536,
+      toolsAllow: ["*"],
+      toolsAllowIsDefault: true,
+    },
+  };
+  assert.equal(hasShippedFeaturePayload(openclawNative, consolidateSpec), true);
+  assert.equal(commandFromNativeFeaturePayload(openclawNative.payload, "main"), "/plur1bus internal consolidate-daily");
+  assert.equal(planNativeFeaturePayloadMigration(openclawNative, consolidateSpec), null);
+  const openclawPlan = planFeatureCrons([openclawNative], [consolidateSpec], { agents: [{ id: "main", isDefault: true }] });
+  assert.equal(openclawPlan.create.length, 0);
+  assert.equal(openclawPlan.skip.length, 1);
+  assert.equal(openclawPlan.skip[0].reason, "already-exists");
+
+  // OpenClaw default toolsAllow on agentTurn migrates; restricted toolsAllow or invalid outputMaxBytes stays rejected
+  const openclawAgentTurn = {
+    id: "job-openclaw-agentturn",
+    name: "plur1bus afterthought main",
+    agentId: "main",
+    payload: { kind: "agentTurn", message: "/plur1bus internal afterthought", timeoutSeconds: 180, toolsAllow: ["*"], toolsAllowIsDefault: true },
+  };
+  assert.equal(hasShippedFeaturePayload(openclawAgentTurn, afterSpec), true);
+  assert.ok(planNativeFeaturePayloadMigration(openclawAgentTurn, afterSpec));
+
+  for (const restricted of [
+    { ...openclawNative.payload, outputMaxBytes: 0 },
+    { ...openclawNative.payload, outputMaxBytes: -1 },
+    { ...openclawNative.payload, toolsAllow: ["read"] },
+    { ...openclawNative.payload, toolsAllowIsDefault: false },
+    { ...openclawNative.payload, cwd: "/tmp" },
+    { kind: "agentTurn", message: "/plur1bus internal afterthought", toolsAllow: ["read"] },
+    { kind: "agentTurn", message: "/plur1bus internal afterthought", toolsAllowIsDefault: false },
+  ]) {
+    assert.equal(hasShippedFeaturePayload({ ...openclawAgentTurn, payload: restricted }, restricted.kind === "command" ? consolidateSpec : afterSpec), false);
+  }
+
+  // N17-1-2: OpenClaw in-memory payloads after cron.update type switch carry own keys set to undefined
+  const inMemoryNative = {
+    ...openclawNative,
+    payload: {
+      ...openclawNative.payload,
+      cwd: undefined,
+      env: undefined,
+      input: undefined,
+      noOutputTimeoutSeconds: undefined,
+    },
+  };
+  assert.equal(hasShippedFeaturePayload(inMemoryNative, consolidateSpec), true);
+  assert.equal(planNativeFeaturePayloadMigration(inMemoryNative, consolidateSpec), null);
+  const inMemoryAgentTurn = {
+    ...openclawAgentTurn,
+    payload: {
+      ...openclawAgentTurn.payload,
+      model: undefined,
+      fallbacks: undefined,
+      thinking: undefined,
+      lightContext: undefined,
+      allowUnsafeExternalContent: undefined,
+    },
+  };
+  assert.equal(hasShippedFeaturePayload(inMemoryAgentTurn, afterSpec), true);
+  assert.ok(planNativeFeaturePayloadMigration(inMemoryAgentTurn, afterSpec));
+});
+
+it("N31-1-1: native path refresh keeps the limits of an existing required job", () => {
+  const spec = nativeJob({ agentId: "main" });
+  const argv = buildNativeFeatureCommandArgv(spec);
+  argv.splice(0, 2, "/old/node", "/old/scripts/run-feature-cron.mjs");
+  const payload = { kind: "command", argv, timeoutSeconds: 900, outputMaxBytes: 77777 };
+  const args = buildEditArgs(planNativeFeaturePayloadMigration({ ...spec, id: "required", payload }, spec));
+  assert.equal(args[args.indexOf("--timeout-seconds") + 1], "900");
+  assert.equal(args[args.indexOf("--output-max-bytes") + 1], "77777");
+});
+
+it("the two jobs of the old installer become commands and are not doubled", async () => {
+  const { REQUIRED_FEATURE_CRONS } = await import("../lib/feature-cron-specs.js");
+  const { planFeatureCrons } = await import("../lib/setup/feature-cron-plan.js");
+  const job = (id, name, expr, message) => ({
+    id, name, agentId: "main", enabled: true, schedule: { kind: "cron", expr, tz: "Europe/Berlin" }, delivery: { mode: "none" },
+    payload: { kind: "agentTurn", message, timeoutSeconds: 300 },
+  });
+  const jobs = [
+    job("a1b2c3d4-e5f6-7890-abcd-ef1234567890", "plur1bus-semantic-discover-daily", "0 2 * * *", "/plur1bus internal discover-semantic-links"),
+    job("b2c3d4e5-f6a7-4901-bcde-f23456789012", "plur1bus-rem-dream-daily", "15 1 * * *", "/plur1bus internal rem-dream"),
+  ];
+  const specs = REQUIRED_FEATURE_CRONS.filter(({ feature }) => ["discover-semantic-links", "rem-dream"].includes(feature));
+  const options = { agents: [{ id: "main", isDefault: true }] };
+  const plan = planFeatureCrons(jobs, specs, options);
+  assert.deepEqual(plan.create, []);
+  const migrated = (entries) => entries.map(({ existingJob, spec }) => planNativeFeaturePayloadMigration(existingJob, spec)).filter(Boolean);
+  assert.deepEqual(migrated(plan.skip).map(({ id, commandArgv }) => [id, commandArgv.at(-1)]).sort(),
+    [[jobs[0].id, "discover-semantic-links"], [jobs[1].id, "rem-dream"]]);
+
+  // Without them setup-feature-crons creates both.
+  assert.deepEqual(planFeatureCrons([], specs, options).create.map(({ feature, enabled }) => [feature, enabled]).sort(),
+    [["discover-semantic-links", true], ["rem-dream", true]]);
+
+  // Another command under the same name is the user's own job.
+  const own = { ...jobs[0], payload: { ...jobs[0].payload, message: "Lies die Post" } };
+  assert.deepEqual(migrated(planFeatureCrons([own], specs, options).skip), []);
+});

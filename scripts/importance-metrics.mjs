@@ -10,12 +10,14 @@
  * Erinnerungen. Dieses Skript schreibt nichts, es liest nur.
  */
 
-import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { homedir } from "node:os";
 
-import { safeAgentId } from "../lib/sql-safety.js";
+import { openExistingMemories } from "../lib/providers/dimension-guard.js";
 import { STORE_SCAN_LIMIT } from "../lib/store-limits.js";
+import { configuredWriterRoot, openclawStateDir, readPluginConfigFile } from "../lib/store-location.js";
+import { agentsToProcess } from "./lib/agent-tables.mjs";
+import { parseScriptArgs } from "./lib/cli-args.mjs";
+import { isMain } from "./lib/is-main.mjs";
 
 /**
  * Kennzahlen der Importance-Verteilung über die aktiven Zeilen: Gesamtzahl,
@@ -40,39 +42,16 @@ export function summarizeImportance(rows = []) {
   };
 }
 
-function openclawHome() {
-  return process.env.OPENCLAW_HOME || join(homedir(), ".openclaw");
-}
-
-/** Ohne explizit übergebene Agent-IDs alle Stores erfassen, wie backfill-manual-core-markers.mjs. */
-function discoverAgents(baseDbPath) {
-  if (!existsSync(baseDbPath)) return [];
-  return readdirSync(baseDbPath, { withFileTypes: true })
-    .filter((entry) => (
-      entry.isDirectory()
-      && !entry.isSymbolicLink()
-      && !entry.name.startsWith("_")
-      && (
-        existsSync(join(baseDbPath, entry.name, "memories.lance"))
-        || existsSync(join(baseDbPath, entry.name, "memories"))
-      )
-    ))
-    .map((entry) => entry.name);
-}
-
 function parseArgs(argv) {
-  const args = { baseDbPath: null, agents: [] };
-  for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === "--base-db-path" && argv[i + 1]) args.baseDbPath = argv[++i];
-    else if (!argv[i].startsWith("--")) args.agents.push(argv[i]);
-  }
-  return args;
+  const { values, positionals } = parseScriptArgs(argv, { "base-db-path": { type: "string" } }, { positionals: Infinity });
+  return { baseDbPath: values["base-db-path"] ?? null, agents: positionals };
 }
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  const baseDbPath = args.baseDbPath || join(openclawHome(), "memory", "lancedb-namespaced");
-  const agentIds = args.agents.length > 0 ? args.agents : discoverAgents(baseDbPath);
+  const stateDir = openclawStateDir();
+  const baseDbPath = args.baseDbPath || configuredWriterRoot(readPluginConfigFile(stateDir), stateDir);
+  const agentIds = agentsToProcess(args.agents, baseDbPath);
 
   if (agentIds.length === 0) {
     console.log("Nutzung: node scripts/importance-metrics.mjs [<agentId> ...] [--base-db-path <pfad>]");
@@ -83,12 +62,10 @@ async function main() {
   const lancedb = await import("@lancedb/lancedb");
   let failed = 0;
 
-  for (const rawAgentId of agentIds) {
-    const agentId = safeAgentId(rawAgentId);
+  for (const agentId of agentIds) {
     let table;
     try {
-      const db = await lancedb.connect(join(baseDbPath, agentId));
-      table = await db.openTable("memories");
+      ({ table } = await openExistingMemories(join(baseDbPath, agentId), lancedb));
     } catch (err) {
       console.log(`${agentId.padEnd(14)} kein memories-Table (${err?.message || err})`);
       failed += 1;
@@ -107,6 +84,6 @@ async function main() {
 }
 
 // Nur ausführen, wenn direkt aufgerufen — der Test importiert die reine Kennzahl-Funktion.
-if (process.argv[1] && process.argv[1].endsWith("importance-metrics.mjs")) {
+if (isMain(import.meta.url)) {
   process.exitCode = await main();
 }

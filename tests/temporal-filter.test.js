@@ -10,6 +10,9 @@ import { applyTemporalFilter, applyTemporalFilterSafe, temporalRangeFromAnchor }
 import { parseTemporal, stripDurationPhrases } from "../lib/temporal-parser.js";
 import { TimeoutError } from "../lib/with-timeout.js";
 
+// The expected windows are UTC days, whatever zone the machine is in.
+process.env.TZ = "UTC";
+
 describe("applyTemporalFilter", () => {
   it("returns all results when temporal is null", () => {
     const results = [{ entry: { createdAt: 1 }, score: 0.5 }];

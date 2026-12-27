@@ -1,14 +1,17 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { hostAgentId } from "../lib/featureModels.js";
 import { buildMemoryWorkspaceAliases } from "../lib/memory-request-context.js";
 import { resolveNamespaceLayout } from "../lib/namespace-config.js";
 import { buildNeoWorkspaceAliases } from "../lib/neo-arch.js";
 import { formatErrorForLog } from "../lib/log-redact.js";
-import { isSafeAgentId, resolveInside, safeAgentId } from "../lib/sql-safety.js";
+import { resolveInside, safeAgentId } from "../lib/sql-safety.js";
+import { agentTablesRoot } from "../lib/store-location.js";
 import { resolveSupersessionConfig } from "../lib/supersession-recall.js";
 import { dryRunSupersessionBackfill, supersessionScanReads } from "../lib/supersession-scan.js";
+import { listAgentTables } from "./lib/agent-tables.mjs";
 
 const USAGE = "node scripts/supersession-backfill.mjs --base <baseDbPath> (--agent <id> | --all) [--config <JSON>] [--dry-run]";
 
@@ -42,7 +45,7 @@ async function estimateAgent(root, agentId, options) {
     try {
       await table.checkout(await table.version());
       const fieldNames = new Set((await table.schema()).fields.map(field => field.name));
-      const reads = supersessionScanReads(table, fieldNames);
+      const reads = supersessionScanReads(table, fieldNames, options.config);
       if (!reads.vectorSearchAvailable || !fieldNames.has("sourceMessageRole")) {
         return { agentId, error: "unsupported_table" };
       }
@@ -58,7 +61,7 @@ async function estimateAgent(root, agentId, options) {
 /**
  * Collect text-free backfill estimates from existing agent tables and sidecars.
  * @param {object} options
- * @returns {Promise<{agents: object[]}>}
+ * @returns {Promise<{agents: object[], skipped?: string[]}>} `skipped` are folders beside the agents
  */
 export async function buildSupersessionBackfillEstimate({ base, agent, all, config: configPath }) {
   if (!base || Boolean(agent) === Boolean(all)) throw new Error("select a store and one agent or all agents");
@@ -66,19 +69,16 @@ export async function buildSupersessionBackfillEstimate({ base, agent, all, conf
   const cfg = pluginConfig(configPath);
   const layout = resolveNamespaceLayout(baseDir, cfg.namespaces, { explicit: Object.hasOwn(cfg, "namespaces") });
   const namespace = layout.activeWriteNamespace ?? "";
-  const root = namespace ? resolveInside(layout.baseDir, namespace) : baseDir;
+  const flatRoot = namespace ? resolveInside(layout.baseDir, namespace) : baseDir;
+  const root = agentTablesRoot(baseDir, flatRoot, { namespace, ...(configPath ? { config: cfg } : {}) });
   const options = {
     baseDir, namespace, config: resolveSupersessionConfig(cfg.recall?.supersession),
     memoryCtx: { workspaceAliases: buildMemoryWorkspaceAliases(cfg, buildNeoWorkspaceAliases({
       obsidianBridge: cfg.obsidianBridge, neo: cfg.neo,
     })) },
   };
-  const agentIds = all
-    ? readdirSync(root, { withFileTypes: true })
-      .filter(entry => entry.isDirectory() && isSafeAgentId(entry.name)
-        && existsSync(resolveInside(root, entry.name, "memories.lance")))
-      .map(entry => entry.name).sort()
-    : [safeAgentId(agent)];
+  const listed = all ? listAgentTables(root) : { agents: [hostAgentId(safeAgentId(agent))], skipped: [] };
+  const agentIds = all ? listed.agents.filter(id => existsSync(resolveInside(root, id, "memories.lance"))) : listed.agents;
   const agents = [];
   for (const agentId of agentIds) {
     try {
@@ -89,7 +89,7 @@ export async function buildSupersessionBackfillEstimate({ base, agent, all, conf
         cause: errorType(error) });
     }
   }
-  return { agents };
+  return { agents, ...(listed.skipped.length > 0 ? { skipped: listed.skipped } : {}) };
 }
 
 if (import.meta.main) {

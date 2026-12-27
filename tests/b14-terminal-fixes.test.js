@@ -1,3 +1,4 @@
+import { ownedVaultDigest } from "../lib/obsidian-vault-authority.js";
 import { randomUUID } from "node:crypto";
 import {
   existsSync,
@@ -150,7 +151,7 @@ describe("B14 terminal selector binding", () => {
       ["init", "workspaces", "--workspace", "workspace-b"],
       commandContext({ baseDbPath, config, overrides: { vaultConfirmed: true } }),
     );
-    assert.match(denied.text, /selector.*scope|scope.*selector/i);
+    assert.match(denied.text, /Agent und Workspace im Befehl müssen zu diesem Chat gehören/);
     assert.equal(existsSync(join(vaultB, "memory", "cards")), false);
 
     const allowed = await handleObsidianBridgeCommand(
@@ -279,6 +280,7 @@ describe("B14 terminal protected review status commands", () => {
         policy,
         bundleId,
         bundle: {
+          vaultDigest: ownedVaultDigest(vaultPath),
           bundle: {
             bundleId,
             status: "pending_user_review",
@@ -312,7 +314,7 @@ describe("B14 terminal cron and background dashboard sinks", () => {
     const vaultPath = makeTempDir("b14-cron-vault-");
     const calls = [];
     const result = await handleObsidianBridgeCommand(
-      ["cron", "install-workspace-reviews", "--force"],
+      ["cron", "install-workspace-reviews", "--force", "--channel", "telegram", "--to", "42"],
       commandContext({
         baseDbPath,
         config: {

@@ -35,6 +35,7 @@ import {
   repairBackupRoot,
 } from "./lib/deploy-integrity.mjs";
 import { findDeployDir } from "./lib/find-deploy-dir.mjs";
+import { parseScriptArgs } from "./lib/cli-args.mjs";
 
 // Named exports confirmed to exist in the real files (no guessing).
 const EXPORT_EXPECTATIONS = [
@@ -47,19 +48,15 @@ const EXPORT_EXPECTATIONS = [
 ];
 
 function parseArgs(argv) {
-  const opts = { repair: false, dryRun: false, repoDir: process.cwd(), deployDir: null, expectedVersion: null };
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === "--repair") opts.repair = true;
-    else if (arg === "--dry-run") opts.dryRun = true;
-    else if (arg === "--repo-dir") opts.repoDir = argv[++i];
-    else if (arg === "--deploy-dir") opts.deployDir = argv[++i];
-    else if (arg === "--expected-version") opts.expectedVersion = argv[++i];
-  }
-  if (!opts.deployDir) {
-    opts.deployDir = findDeployDir(opts.repoDir);
-  }
-  return opts;
+  const { values } = parseScriptArgs(argv, {
+    repair: { type: "boolean" }, "dry-run": { type: "boolean" }, "repo-dir": { type: "string" },
+    "deploy-dir": { type: "string" }, "expected-version": { type: "string" },
+  });
+  const repoDir = values["repo-dir"] ?? process.cwd();
+  return {
+    repair: values.repair === true, dryRun: values["dry-run"] === true, repoDir,
+    deployDir: values["deploy-dir"] ?? findDeployDir(repoDir), expectedVersion: values["expected-version"] ?? null,
+  };
 }
 
 async function main() {
@@ -87,10 +84,10 @@ async function main() {
   }
 
   for (const r of report.results) {
-    if (r.ok) {
-      console.log(`  OK    ${r.file}`);
-    } else if (r.repaired) {
+    if (r.ok && r.repaired) {
       console.log(`  FIXED ${r.file}  (was: ${r.reasons.join(", ") || "pre-repair"})`);
+    } else if (r.ok) {
+      console.log(`  OK    ${r.file}`);
     } else {
       console.log(`  FAIL  ${r.file}  (${r.reasons.join(", ")})`);
     }
@@ -135,6 +132,9 @@ async function main() {
   const ok = report.ok && smoke.ok;
   console.log("");
   console.log(ok ? "[deploy-integrity] PASS" : "[deploy-integrity] FAIL");
+  if (report.results.some((r) => r.repaired)) {
+    console.log("[deploy-integrity] A running gateway still uses the old files. Restart it: systemctl --user restart openclaw-gateway.service");
+  }
   // process.exit() does not wait for buffered stdout: after the smoke test has
   // imported native modules, a piped stdout can be non-blocking and the report
   // was cut off mid-list. Flush first, then exit (lingering handles from the

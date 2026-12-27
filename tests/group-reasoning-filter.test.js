@@ -34,6 +34,8 @@ test("custom prefixes replace the defaults", () => {
 
 test("group detection from chat type or session key", () => {
   assert.equal(isGroupHookContext({ chatType: "supergroup" }), true);
+  assert.equal(isGroupHookContext({ sessionKey: "agent:main:telegram:default:supergroup:-100123456" }), true);
+  assert.equal(isGroupHookContext({ sessionKey: "agent:main:telegram:supergroup:direct:42" }), false);
   assert.equal(isGroupHookContext({ sessionKey: GROUP_KEY }), true);
   assert.equal(isGroupHookContext({ sessionKey: DM_KEY }), false);
   assert.equal(isGroupHookContext({}), false);
@@ -63,19 +65,19 @@ test("disabled filter passes everything through", () => {
 test("7.20.2: known human senders are never filtered", () => {
   const logs = [];
   const filter = createGroupReasoningFilter({
-    humanSenderIds: () => ["55736530", 1211667028],
+    humanSenderIds: () => ["55500111", 1210000111],
     logger: { info: (m) => logs.push(m) },
   });
-  assert.equal(filter({ body: "🧠 Bernd, schau mal", isGroup: true, senderId: "55736530" }, {}), undefined);
-  assert.equal(filter({ body: "thinking: Bernhardine?", isGroup: true, senderId: "1211667028" }, {}), undefined);
-  assert.equal(filter({ cleanedBody: "💭 x" }, { sessionKey: GROUP_KEY, senderId: "telegram:55736530" }), undefined);
+  assert.equal(filter({ body: "🧠 Bernd, schau mal", isGroup: true, senderId: "55500111" }, {}), undefined);
+  assert.equal(filter({ body: "thinking: Bernhardine?", isGroup: true, senderId: "1210000111" }, {}), undefined);
+  assert.equal(filter({ cleanedBody: "💭 x" }, { sessionKey: GROUP_KEY, senderId: "telegram:55500111" }), undefined);
   assert.equal(logs.length, 0);
 });
 
 test("7.20.2: bot senders are still filtered and the log names sender and prefix", () => {
   const logs = [];
   const filter = createGroupReasoningFilter({
-    humanSenderIds: () => ["55736530"],
+    humanSenderIds: () => ["55500111"],
     logger: { info: (m) => logs.push(m) },
   });
   assert.deepEqual(filter({ body: "🧠 Ich prüfe zuerst", isGroup: true, senderId: "8123456789" }, { sessionKey: GROUP_KEY }), { handled: true });
@@ -97,14 +99,33 @@ test("7.20.2: collectHumanSenderIds reads channel allowFrom lists, skips wildcar
       telegram: {
         allowFrom: ["*"],
         accounts: {
-          default: { allowFrom: [55736530], groupAllowFrom: ["*"] },
-          bernhardine: { allowFrom: [1211667028] },
-          heisenberg: { allowFrom: ["2048378590"], groupAllowFrom: ["2048378590"] },
+          default: { allowFrom: [55500111], groupAllowFrom: ["*"] },
+          bernhardine: { allowFrom: [1210000111] },
+          heisenberg: { allowFrom: ["2040000222"], groupAllowFrom: ["2040000222"] },
         },
       },
       discord: { allowFrom: ["123"] },
     },
   });
-  assert.deepEqual([...ids].sort(), ["1211667028", "123", "2048378590", "55736530"]);
+  assert.deepEqual([...ids].sort(), ["1210000111", "123", "2040000222", "55500111"]);
   assert.deepEqual([...collectHumanSenderIds(undefined)], []);
+});
+
+test("N19-1-3 group reasoning filter does not misclassify bot accounts named group/channel and redacts lookup errors", () => {
+  for (const account of ["group", "channel"]) {
+    const dmKey = `agent:main:telegram:${account}:direct:55500111`;
+    assert.equal(isGroupHookContext({ sessionKey: dmKey }), false, account);
+    const filter = createGroupReasoningFilter();
+    assert.equal(filter({ body: "🧠 private thought", isGroup: false }, { sessionKey: dmKey }), undefined, account);
+  }
+  const debugLogs = [];
+  const secret = "failed reading /home/alice/secret.json: private note text";
+  const filter = createGroupReasoningFilter({
+    humanSenderIds: () => { throw new Error(secret); },
+    logger: { debug: (m) => debugLogs.push(String(m)) },
+  });
+  assert.deepEqual(filter({ body: "🧠 x", isGroup: true, senderId: "1" }, { sessionKey: GROUP_KEY }), { handled: true });
+  assert.equal(debugLogs.length, 1);
+  assert.ok(!debugLogs[0].includes("/home/alice/secret.json"), "debug log must redact raw error message");
+  assert.match(debugLogs[0], /textLen=\d+ sha=[0-9a-f]{12}/);
 });

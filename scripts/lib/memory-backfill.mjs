@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname } from "node:path";
 
@@ -7,7 +7,10 @@ import { acquireJobLock } from "../../lib/job-lock.js";
 import { buildLexicalFtsIndex, LEXICAL_FTS_COLUMN } from "../../lib/recall-lexical-arm.js";
 import { describeErrorForLog } from "../../lib/safe-logging.js";
 import { compareStoreWithSnapshot, verifySnapshot } from "../../lib/snapshot/store-snapshot.js";
-import { isSafeAgentId, resolveInside, safeAgentId, safeUuidList } from "../../lib/sql-safety.js";
+import { resolveInside, safeUuidList } from "../../lib/sql-safety.js";
+import { readHostConfigFile } from "../../lib/store-location.js";
+import { listAgentTables } from "./agent-tables.mjs";
+import { describeGateway } from "./gateway-process.mjs";
 
 const TABLE = "memories";
 /** An operator-facing failure whose message contains no row data. */
@@ -18,13 +21,13 @@ export const FTS_CHECK_LIMITS = [30, 100];
 const { RecordBatch, Struct, Table, makeData, vectorFromArray } = createRequire(import.meta.url)("apache-arrow");
 
 /**
- * Require a stopped systemd Gateway and a readable process list.
+ * Require a stopped Gateway and a readable process list. Without systemd (macOS, Windows) the process list decides.
  * @param {Function} checkGateway Gateway status probe
  */
 export function assertGatewayStopped(checkGateway) {
   const state = checkGateway();
-  if (state?.running !== false || state.unreadable !== 0 || !["inactive", "failed"].includes(state.systemd)) {
-    throw new BackfillError("gateway is running or cannot be proved stopped (systemd and /proc); stop it before writing");
+  if (state?.running !== false || state.unreadable !== 0 || !["inactive", "failed", "not-used"].includes(state.systemd)) {
+    throw new BackfillError(`gateway is running or cannot be proved stopped (${describeGateway(state)}); stop it before writing`);
   }
 }
 
@@ -80,30 +83,31 @@ export function acquireMemoryBackfillDeployLock(home) {
  * Read the host configuration for an offline backfill.
  * @param {string} home host state directory
  * @param {boolean} apply require the file on apply
+ * @param {{agents?: boolean, allowInclude?: boolean}} [options] see readHostConfigFile
  * @returns {object}
  */
-export function readConfig(home, apply) {
-  const path = resolveInside(home, "openclaw.json");
-  if (!apply && !existsSync(path)) return {};
+export function readConfig(home, apply, options) {
+  let config;
   try {
-    return JSON.parse(readFileSync(path, "utf8"));
-  } catch {
-    throw new BackfillError("openclaw.json is missing or unreadable");
+    config = readHostConfigFile(home, undefined, options);
+  } catch (error) {
+    throw new BackfillError(error.code === "CONFIG_INCLUDE" ? error.message : "openclaw.json is missing or unreadable");
   }
+  if (!config && apply) throw new BackfillError("openclaw.json is missing or unreadable");
+  return config ?? {};
 }
 
 /**
  * Select explicitly named agents or discover per-agent memory tables.
  * @param {object} options selection and database base path
+ * @param {{write: Function}} stderr names the folders beside the agents that are left out
  * @returns {string[]}
  */
-export function selectAgents(options) {
+export function selectAgents(options, stderr) {
   if (!options.all) return [...new Set(options.agents)];
-  return readdirSync(options.base, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && isSafeAgentId(entry.name) && !entry.name.startsWith("_"))
-    .map((entry) => safeAgentId(entry.name))
-    .filter((id) => existsSync(resolveInside(options.base, id, `${TABLE}.lance`)))
-    .sort();
+  const { agents, skipped } = listAgentTables(options.base);
+  if (skipped.length > 0) stderr.write(`skipped, no agent name: ${skipped.join(", ")}\n`);
+  return agents.filter((id) => existsSync(resolveInside(options.base, id, `${TABLE}.lance`)));
 }
 
 /**
@@ -155,20 +159,21 @@ export async function maintainTable(context) {
 }
 
 /**
- * Find a term within the FTS tokenizer length limit.
+ * Find a word of the text that the full-text index holds.
  * @param {string} text row text
- * @returns {string}
+ * @returns {string} empty when the index holds none
  */
 export function probeTerm(text) {
   if (typeof text !== "string") return "";
-  // Match the simple tokenizer and its default 40-character token limit.
-  return text.match(/[\p{L}\p{N}]+/gu)?.find((term) => Array.from(term).length <= 40) || "";
+  // The simple tokenizer of LEXICAL_FTS_INDEX_OPTIONS: Rust's char::is_alphanumeric, which includes dependent
+  // vowel signs. Tokens of 40 bytes and more are left out; there are no stop words and no stemming.
+  return text.match(/[\p{Alphabetic}\p{N}]+/gu)?.find((term) => Buffer.byteLength(term) < 40) || "";
 }
 
 /**
  * Smoke-test full-text queries at both production limits and a vector query.
  * @param {object} table open LanceDB table
- * @param {string[]} terms searchable terms from the sample rows
+ * @param {string[]} terms searchable terms from the sample rows, none when no row has one
  * @param {Iterable<number>} sampleVector stored vector
  * @returns {Promise<void>}
  */
@@ -196,14 +201,15 @@ export async function checkSearchQueries(table, terms, sampleVector) {
  * @param {object} schema full LanceDB schema
  * @param {object[]} patchesById rows with an id and the fields to patch
  * @param {string[]} fields columns to change, excluding id
+ * @param {(ids: string[]) => string} [idList] validated SQL list of up to 256 ids (default: UUIDs only)
  * @returns {Promise<object>} Arrow table for mergeInsert
  */
-export async function mergeDataWithFullSchema(table, schema, patchesById, fields) {
+export async function mergeDataWithFullSchema(table, schema, patchesById, fields, idList = (ids) => safeUuidList(ids, 256)) {
   const patchedFields = new Set(fields);
   const batches = [];
   for (let i = 0; i < patchesById.length; i += 256) {
     const patches = new Map(patchesById.slice(i, i + 256).map((patch) => [patch.id, patch]));
-    const ids = safeUuidList([...patches.keys()], 256);
+    const ids = idList([...patches.keys()]);
     const originals = await table.query().where(`id IN (${ids})`).toArrow();
     if (originals.numRows !== patches.size) throw new BackfillError("could not load all selected rows before merge");
     if (new Set(Array.from(originals.getChild("id"))).size !== patches.size) {
@@ -212,7 +218,8 @@ export async function mergeDataWithFullSchema(table, schema, patchesById, fields
     for (const batch of originals.batches) {
       const batchPatches = Array.from(batch.getChild("id"), (id) => patches.get(id));
       // Reuse the Arrow data for untouched columns, including nested and
-      // 64-bit values. Partial-schema merges can break indexed FTS searches.
+      // 64-bit values. Partial-schema merges can break indexed FTS
+      // searches and, after optimize(), every lookup through the id index.
       const children = schema.fields.map((field) => patchedFields.has(field.name)
         ? vectorFromArray(batchPatches.map((patch) => patch[field.name]), field.type).data[0]
         : batch.getChild(field.name).data[0]);

@@ -102,8 +102,9 @@ test("a new baseUrl does not carry the stored key fields, and presets drop a sta
   assert.equal(Object.hasOwn(rerankerConfigPatch(rerankerChoice("remote"), sameRemote, { baseUrl: "https://other.example" }), "apiKeyEnv"), false);
 
   const preset = rerankerConfigPatch(rerankerChoice("cohere"), { ...sameRemote, apiKey: "sk-literal" });
-  assert.equal(Object.hasOwn(preset, "baseUrl"), false, "the preset endpoint is used again, the key stays with the provider");
-  assert.equal(preset.apiKey, "sk-literal");
+  assert.equal(Object.hasOwn(preset, "baseUrl"), false, "the preset endpoint is used again");
+  assert.equal(Object.hasOwn(preset, "apiKey"), false, "the key of the own endpoint does not go to the preset provider");
+  assert.equal(preset.apiKeyEnv, "COHERE_API_KEY");
 });
 
 test("guarded settings are marked in the closed table and exposed to the SPA", () => {

@@ -121,10 +121,10 @@ describe("promoted memory reindex execution", () => {
       createMemoryDb: () => { dependencyCalled = true; },
     });
     assert.strictEqual(dependencyCalled, false);
-    assert.deepStrictEqual(result.counts, { planned: 1, inserted: 0, skipped: 0, failed: 0 });
+    assert.deepStrictEqual(result.counts, { planned: 1, inserted: 0, skipped: 0, blocked: 0, failed: 0 });
     assert.deepStrictEqual(result.agents, [{
       agentId: "main",
-      counts: { planned: 1, inserted: 0, skipped: 0, failed: 0 },
+      counts: { planned: 1, inserted: 0, skipped: 0, blocked: 0, failed: 0 },
     }]);
     assert.doesNotMatch(JSON.stringify(result), /secret text/);
   });
@@ -176,7 +176,7 @@ describe("promoted memory reindex execution", () => {
     });
     const result = await applyPromotionReindex(plan, { apply: false });
     assert.strictEqual(plan.targets[0].promotions.length, 1);
-    assert.deepStrictEqual(result.counts, { planned: 1, inserted: 0, skipped: 1, failed: 0 });
+    assert.deepStrictEqual(result.counts, { planned: 1, inserted: 0, skipped: 1, blocked: 0, failed: 0 });
   });
 
   it("does not apply legacy predecessor state to a different active writer", async () => {
@@ -219,7 +219,7 @@ describe("promoted memory reindex execution", () => {
       }),
     });
     assert.strictEqual(stored, 0);
-    assert.deepStrictEqual(result.counts, { planned: 1, inserted: 0, skipped: 1, failed: 0 });
+    assert.deepStrictEqual(result.counts, { planned: 1, inserted: 0, skipped: 1, blocked: 0, failed: 0 });
   });
 
   it("propagates provider dimensions, skips stable duplicates, and redacts partial failures", async () => {
@@ -264,7 +264,7 @@ describe("promoted memory reindex execution", () => {
     assert.strictEqual(seen.stored.length, 1);
     assert.strictEqual(seen.stored[0].origin, "dreaming-promotion");
     assert.strictEqual(seen.stored[0].vector.length, 3);
-    assert.deepStrictEqual(result.counts, { planned: 3, inserted: 1, skipped: 1, failed: 1 });
+    assert.deepStrictEqual(result.counts, { planned: 3, inserted: 1, skipped: 1, blocked: 0, failed: 1 });
     assert.strictEqual(result.ok, false);
     assert.doesNotMatch(JSON.stringify(result), /private fact|secret-key/);
   });

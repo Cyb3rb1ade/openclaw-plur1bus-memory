@@ -8,9 +8,14 @@
  */
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
 
 import { selectManualCoreRows } from "../scripts/backfill-manual-core-markers.mjs";
+import { makeTempDir } from "./helpers/temp-dir.js";
 
 describe("selectManualCoreRows", () => {
   it("wählt eine markierte, noch ungeschützte Zeile", () => {
@@ -79,4 +84,15 @@ describe("selectManualCoreRows", () => {
     const rows = [{ id: "a", importance: 1.0, neverForget: 0n, memoryClass: "standard", status: "active" }];
     assert.deepEqual(selectManualCoreRows(rows).map((r) => r.id), ["a"]);
   });
+});
+
+it("N62-A-7: ein Sicherungsordner neben den Agenten stoppt das Skript nicht und steht im Bericht", () => {
+  const base = makeTempDir("plur1bus-manual-core-");
+  mkdirSync(join(base, "main.bak-20260804", "memories.lance"), { recursive: true });
+  const script = fileURLToPath(new URL("../scripts/backfill-manual-core-markers.mjs", import.meta.url));
+  const run = spawnSync(process.execPath, [script, "--base-db-path", base], { encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  const report = JSON.parse(run.stdout);
+  assert.deepEqual(report.skipped, ["main.bak-20260804"]);
+  assert.deepEqual(report.agents, []);
 });

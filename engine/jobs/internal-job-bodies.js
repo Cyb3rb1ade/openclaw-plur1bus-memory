@@ -1,3 +1,4 @@
+import { jobStatus } from "../../lib/job-output.js";
 /**
  * engine/jobs/internal-job-bodies.js — the internal job runners (PR-07).
  *
@@ -8,18 +9,21 @@
  */
 
 import { resolveSupersessionConfig } from "../../lib/supersession-recall.js";
-import { selectAgentsForCronSetup } from "../../lib/feature-cron-specs.js";
-import { isSafeAgentId } from "../../lib/sql-safety.js";
+import { cronAgentIds } from "../../lib/feature-cron-specs.js";
+import { join } from "node:path";
 import { openSupersessionBackfillAgents, runSupersessionScan, supersessionScanReads } from "../../lib/supersession-scan.js";
 import { callLlmWithMetadata } from "../runtime/llm-calls.js";
 import { IMPORTANCE_STATUS } from "../../lib/importance-status.js";
 import { buildRefinePatch, classifyEncoding } from "../../lib/encoding-llm.js";
-import { buildRemPartitions, describeRemPartitionRun, resolveRemOutputRoot, runRemDream, writeRemDreamToVault } from "../../lib/dreaming/rem-dream.js";
+import { buildRemPartitions, remWorkspaceKey, resolveRemOutputRoot, runRemDream, writeRemDreamToVault } from "../../lib/dreaming/rem-dream.js";
 import { ledgerBackedCompletion, remJobOutcome } from "./rem-outcome.js";
-import { findEpisodeCardPath, rebuildEpisode, writeEpisodeToVault } from "../../lib/episodes.js";
-import { classifierPartialFailureWarning, formatAfterthoughtCronReply, formatClassifierCronReply } from "../../lib/internal-cron-reply.js";
+import { episodeRebuildSources, findEpisodeCardPath, rebuildEpisode, writeEpisodeToVault } from "../../lib/episodes.js";
+import { identityId } from "../../lib/providers/embedding-identity.js";
+import { jobExit } from "./job-registry.js";
+import { summarizeConsolidateReply, summarizeRemReply, summarizeSkillMinerReply, summarizeBenefitBackfillReply, summarizeMetaReflectReply, classifierPartialFailureWarning, formatAfterthoughtCronReply, formatClassifierCronReply } from "../../lib/internal-cron-reply.js";
 import { expireStaleCriticals } from "../../lib/jobs/auto-accept-stale-criticals.js";
 import { runClassifier as runCriticalClassifier } from "../../lib/jobs/critical-classifier.js";
+import { userRetrievalDb } from "../recall/namespace-recall.js";
 import { runConsolidation as runDailyConsolidation } from "../../lib/jobs/daily-consolidation.js";
 import { runFeedbackAnalyzer } from "../../lib/jobs/feedback-analyzer.js";
 import { runGcJob } from "../../lib/jobs/gc-job.js";
@@ -30,26 +34,30 @@ import { runSkillMiner } from "../../lib/jobs/skill-miner.js";
 import { resolveLancedbOptimizePlan, summarizeLancedbOptimize } from "../../lib/lancedb-optimize.js";
 import { LLM_RESULT_CACHE_PURPOSES, withLlmCallContext } from "../../lib/llm-result-cache.js";
 import { LLM_ROUTE_KINDS, isLlmRouteAvailable } from "../../lib/llm-router.js";
-import { pruneGraphEdges } from "../../lib/memory-graph.js";
-import { createNeoStore, pruneHookNeoStoreFilesAsync } from "../../lib/neo-arch.js";
+import { liveGraphEpisodeIds, liveGraphMemoryIds, pruneGraphEdges } from "../../lib/memory-graph.js";
+import { createNeoStore, pruneHookNeoStoreFilesAsync, writeNeoPatiently } from "../../lib/neo-arch.js";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
-import { drainPostTurnWork } from "../../lib/post-turn-queue.js";
-import { createPostTurnWorkers } from "../capture/post-turn-work.js";
+import { POST_TURN_RETRY_LATER, drainPostTurnWork, wantsPostTurnWork } from "../../lib/post-turn-queue.js";
+import { createPostTurnWorkers, postTurnStore } from "../capture/post-turn-work.js";
 import { ensureSharedPoolFtsIndexes, lexicalArmWantsIndex, recallArmsWantScalarIndexes } from "../../lib/fts-index-maintenance.js";
 import { readReplyOutcomeLog } from "../../lib/reply-outcome-tracking.js";
+import { resolveMergePolicy } from "../../lib/memory-merge-safety.js";
 import { mayUseSkillWorkshopAdmin } from "../../lib/command-origin.js";
+import { SHARED_MEMORY_UNSUPPORTED } from "../../lib/shared-memory-pool.js";
+import { isSafeUuid } from "../../lib/sql-safety.js";
 import { activateSkillProposal } from "../../lib/telegram-commands/skill-commands.js";
-import { describeError, shortHash, summarizeJobResultForLog, summarizeAfterthoughtResultForLog, summarizePersonaResultForLog, summarizeReminderResultForLog } from "../../lib/log-redact.js";
-import { withTimeout } from "../../lib/with-timeout.js";
-import { refreshAgentLens } from "../runtime/semantic-discovery.js";
+import { describeError, describeText, shortHash, summarizeJobResultForLog, summarizeAfterthoughtResultForLog, summarizePersonaResultForLog, summarizeReminderResultForLog } from "../../lib/log-redact.js";
+import { TimeoutError, waitForTimeoutSettlement, withTimeout } from "../../lib/with-timeout.js";
+import { refreshAgentLens, semanticLinksShare } from "../runtime/semantic-discovery.js";
 
-function scheduledSupersessionAgents(host) {
+/**
+ * The agents whose store the nightly scan visits.
+ * @param {object} host Host services.
+ * @returns {string[]}
+ */
+export function scheduledSupersessionAgents(host) {
   const hostConfig = host.runtime?.config?.current?.() || host.config?.();
-  const configured = hostConfig?.agents?.list ?? [{ id: "main", default: true }];
-  const bindings = hostConfig?.bindings ?? [];
-  return selectAgentsForCronSetup(configured.filter(agent => isSafeAgentId(agent?.id)).map(agent => ({
-    ...agent, isDefault: agent.default === true, bindings: bindings.filter(binding => binding?.agentId === agent.id).length,
-  }))).map(({ id }) => id);
+  return cronAgentIds(hostConfig);
 }
 
 const clampInt = (value, min, max, fallback) => {
@@ -70,6 +78,8 @@ export function createInternalJobBodies(ctx) {
     aggregateSkillMinerRuns,
     afterthoughtLlmCfg,
     baseDbPath,
+    sharedBaseDir = baseDbPath,
+    memoryMaintenanceGate = null,
     callCommandLlm,
     callLlm,
     cfg,
@@ -94,7 +104,7 @@ export function createInternalJobBodies(ctx) {
     encodingCallLlm,
     episodeExtractionLlmCfg,
     flashbulbEncodingEnabled,
-    formatJsonCommandResult,
+    formatJsonCommandResult: renderJson,
     getNeoStore,
     experienceGate = null,
     host,
@@ -123,6 +133,7 @@ export function createInternalJobBodies(ctx) {
     resolveEnvVars,
     resolveTemperamentName,
     runSemanticDiscoveryBatches,
+    sensitivityStore,
     selectSemanticDiscoveryWorkspaces,
     sharedMemoryPool,
     skillActivationDeps,
@@ -137,9 +148,28 @@ export function createInternalJobBodies(ctx) {
     vectorDim,
   } = ctx;
 
+  // A partition that fails does not hold up the others or the maintenance after
+  // them. Its error is thrown once they are done, so the run still counts as failed.
+  async function runPartition(job, agentId, scope, runs, errors, run) {
+    try {
+      runs.push({ scope, result: await run() });
+    } catch (error) {
+      if (sharedMemoryPool?.isShutdown) throw error;
+      // No shared memory on this platform: nothing there to maintain.
+      if (error?.code === SHARED_MEMORY_UNSUPPORTED && error.reason === "platform") {
+        runs.push({ scope, result: { skipped: true, reason: "unavailable" } });
+        return;
+      }
+      host.logger.warn(`plur1bus internal ${job}[${agentId}/${scope}] partition failed: ${describeError(error)}`);
+      runs.push({ scope, failed: true });
+      errors.push(error);
+    }
+  }
+
   return async function runInternalJob(name, jobCtx) {
     const { commandCtx, memoryCtx, cronInternal, commandStore, id, tokens } = jobCtx.input;
     const subKey = name;
+    const formatJsonCommandResult = result => renderJson(jobStatus(name, result));
     const internalAgent = commandCtx.agentId || "default";
     if (name === "auto-accept-stale" || name === "consolidate-daily") {
       await ctx.reviewButtons?.expire(memoryCtx);
@@ -163,54 +193,60 @@ export function createInternalJobBodies(ctx) {
           || (experienceGate.enabled(internalAgent, "dailyConsolidation", true)
             && experienceGate.enabled(internalAgent, "merging", true));
         const dailyRuns = [];
+        const partitionErrors = [];
         const newProposalIds = new Set();
         const dailyStoreDirs = new Set();
         for (const dailyPartition of buildRemPartitions(memoryCtx)) {
-          const dailyStore = createOwnerBoundNeoStore(dailyPartition);
-          if (dailyStore?.paths?.workspaceDir) dailyStoreDirs.add(dailyStore.paths.workspaceDir);
-          const dailyWorkspaceDir = dailyPartition.scope === "workspace"
-            && memoryCtx?.workspaceDir
-            && dailyPartition.workspaceIdentity === memoryCtx.workspaceIdentity
-            ? memoryCtx.workspaceDir
-            : dailyStore.paths.workspaceDir;
-          const runDailyPartition = async (rawDb) => {
-            await rawDb.init();
-            return runDailyConsolidation(
-              createPartitionScopedDb(rawDb, dailyPartition, memoryCtx),
-              internalAgent,
-              {
-                logger: host.logger,
-                neoStore: dailyStore,
-                requestContext: memoryCtx,
-                aclPartition: dailyPartition,
-                // 7.12.47: "batch" (Default) oder "rows" (alter Zeilenpfad).
-                dynamicsDecayMode: dcCfg.decayMode === "rows" ? "rows" : "batch",
-                workspaceDir: dailyWorkspaceDir,
-                workspaceKey: dailyPartition.workspaceIdentity || dailyPartition.ownerUserId || dailyPartition.agentId,
-                compaction: { newProposalIds, hideTypes: cfg.criticalPush?.hideTypes },
-                compactionLlmCfg: mergingEnabled && dailyLlmAllowed ? withLlmCallContext(
-                  memoryCompactionLlmCfg,
-                  internalAgent,
-                  "memory-compaction",
-                  { runtimeLlm: sessionRuntime },
-                ) : null,
-                conflictLlmCfg: mergingEnabled && dailyLlmAllowed ? withLlmCallContext(
-                  conflictResolutionLlmCfg,
-                  internalAgent,
-                  "conflict-resolution",
-                  { runtimeLlm: sessionRuntime },
-                ) : null,
-                callLlm,
-                embeddings,
-              },
-            );
-          };
-          const partitionResult = dailyPartition.scope === "workspace"
-            ? await sharedMemoryPool.withWorkspaceDb(memoryCtx, runDailyPartition)
-            : dailyPartition.scope === "user"
-              ? await sharedMemoryPool.withUserDb(memoryCtx, runDailyPartition)
-              : await pool.withDb(internalAgent, runDailyPartition);
-          dailyRuns.push({ scope: dailyPartition.scope, result: partitionResult });
+          await runPartition(name, internalAgent, dailyPartition.scope, dailyRuns, partitionErrors, async () => {
+            const dailyStore = createOwnerBoundNeoStore(dailyPartition);
+            if (dailyStore?.paths?.workspaceDir) dailyStoreDirs.add(dailyStore.paths.workspaceDir);
+            const dailyWorkspaceDir = dailyPartition.scope === "workspace"
+              && memoryCtx?.workspaceDir
+              && dailyPartition.workspaceIdentity === memoryCtx.workspaceIdentity
+              ? memoryCtx.workspaceDir
+              : dailyStore.paths.workspaceDir;
+            const runDailyPartition = async (rawDb) => {
+              await rawDb.init();
+              return runDailyConsolidation(
+                createPartitionScopedDb(rawDb, dailyPartition, memoryCtx),
+                internalAgent,
+                {
+                  logger: host.logger,
+                  neoStore: dailyStore,
+                  // The user pool spans source agents. Only ledger hits follow
+                  // the row owner. All other daily work stays partition-bound.
+                  userLedger: dailyPartition.scope === "user" ? {
+                    db: userRetrievalDb(rawDb, dailyPartition, memoryCtx, createPartitionScopedDb),
+                    receipts: ctx.userReceipts(dailyPartition.ownerUserId),
+                  } : null,
+                  requestContext: memoryCtx,
+                  aclPartition: dailyPartition,
+                  // 7.12.47: "batch" (Default) oder "rows" (alter Zeilenpfad).
+                  dynamicsDecayMode: dcCfg.decayMode === "rows" ? "rows" : "batch",
+                  workspaceDir: dailyWorkspaceDir,
+                  workspaceKey: dailyPartition.workspaceIdentity || dailyPartition.ownerUserId || dailyPartition.agentId,
+                  compaction: { newProposalIds, hideTypes: cfg.criticalPush?.hideTypes, mergePolicy: resolveMergePolicy(cfg.merging) },
+                  compactionLlmCfg: mergingEnabled && dailyLlmAllowed ? withLlmCallContext(
+                    memoryCompactionLlmCfg,
+                    internalAgent,
+                    "memory-compaction",
+                    { runtimeLlm: sessionRuntime },
+                  ) : null,
+                  conflictLlmCfg: mergingEnabled && dailyLlmAllowed ? withLlmCallContext(
+                    conflictResolutionLlmCfg,
+                    internalAgent,
+                    "conflict-resolution",
+                    { runtimeLlm: sessionRuntime },
+                  ) : null,
+                  callLlm,
+                  embeddings,
+                },
+              );
+            };
+            if (dailyPartition.scope === "workspace") return sharedMemoryPool.withWorkspaceDb(memoryCtx, runDailyPartition);
+            if (dailyPartition.scope === "user") return sharedMemoryPool.withUserDb(memoryCtx, runDailyPartition);
+            return pool.withDb(internalAgent, runDailyPartition);
+          });
         }
         await ctx.reviewButtons?.pushMerges(internalAgent, newProposalIds, memoryCtx);
         // 7.12.24: Graph-Kanten auf geloeschte oder zusammengefuehrte
@@ -223,27 +259,24 @@ export function createInternalJobBodies(ctx) {
         try {
           const graphEdges = commandStore.readGraphEdges(100_000, memoryCtx);
           if (graphEdges.length > 0) {
-            const liveRows = await pool.withDb(internalAgent, async (agentDb) => {
+            const liveMemoryIds = await pool.withDb(internalAgent, async (agentDb) => {
               if (!agentDb?.table && typeof agentDb?.init === "function") await agentDb.init();
               if (!agentDb?.table) return null;
-              return agentDb.table.query().select(["id", "status"]).limit(500_000).toArray();
+              return liveGraphMemoryIds(agentDb.table, graphEdges);
             });
-            if (Array.isArray(liveRows)) {
-              const liveMemoryIds = new Set(liveRows
-                .filter((row) => !row.status || row.status === "active")
-                .map((row) => String(row.id)));
-              const episodeIds = new Set(commandStore.readEpisodes(100_000, memoryCtx).map((episode) => String(episode.id)));
+            if (liveMemoryIds) {
+              const episodeIds = liveGraphEpisodeIds(commandStore, memoryCtx, graphEdges);
               const pruned = pruneGraphEdges(graphEdges, { liveMemoryIds, episodeIds });
               if (pruned.after !== pruned.before) {
                 const kept = new Set(pruned.kept);
-                commandStore.removeGraphEdges(graphEdges.filter(edge => !kept.has(edge)), memoryCtx);
+                await writeNeoPatiently(commandStore, "removeGraphEdges", graphEdges.filter(edge => !kept.has(edge)), memoryCtx);
               }
               const { kept: _kept, ...graphPruneCounts } = pruned;
               graphPrune = graphPruneCounts;
             }
           }
         } catch (graphErr) {
-          graphPrune = { error: String(graphErr?.message || graphErr) };
+          graphPrune = { error: describeError(graphErr) };
         }
         // 7.19.3: Die Partitionen oben bereinigen owner-gebundene Stores
         // (acl-owner-v1_*); die Hooks schreiben aber in diesen Store.
@@ -255,7 +288,7 @@ export function createInternalJobBodies(ctx) {
             host.logger.info(`daily-consolidation[${internalAgent}]: neo hook-store prune workspace=${shortHash(hookStorePrune.workspace)} removedAge=${hookStorePrune.removedAge} removedHard=${hookStorePrune.removedHard} removedInjected=${hookStorePrune.removedInjected} removedDup=${hookStorePrune.removedDup} archived=${hookStorePrune.archived}`);
           }
         } catch (pruneErr) {
-          hookStorePrune = { error: String(pruneErr?.message || pruneErr) };
+          hookStorePrune = { error: describeError(pruneErr) };
           host.logger.warn(`daily-consolidation[${internalAgent}]: neo hook-store prune failed: ${describeError(pruneErr)}`);
         }
         // 7.12.28: Kandidaten-Metadatenindex auf die juengste Revision je ID
@@ -264,18 +297,18 @@ export function createInternalJobBodies(ctx) {
         let candidateIndex = null;
         await yieldToEventLoop();
         try {
-          candidateIndex = typeof commandStore.compactCandidateIndex === "function" ? commandStore.compactCandidateIndex({ maxEntries: neoGlobalRecall.maxCandidates }) : null;
+          candidateIndex = typeof commandStore.compactCandidateIndex === "function" ? await writeNeoPatiently(commandStore, "compactCandidateIndex", { maxEntries: neoGlobalRecall.maxCandidates }) : null;
         } catch (indexErr) {
-          candidateIndex = { error: String(indexErr?.message || indexErr) };
+          candidateIndex = { error: describeError(indexErr) };
         }
         // 7.12.26: verwaiste Vektor-Slots (Re-Embeddings, gecappte Zeilen)
         // aus dem Sidecar raeumen; pruneAll hat keinen Aufrufer im Betrieb.
         let vectorCompaction = null;
         await yieldToEventLoop();
         try {
-          vectorCompaction = typeof commandStore.compactVectors === "function" ? commandStore.compactVectors() : null;
+          vectorCompaction = typeof commandStore.compactVectors === "function" ? await writeNeoPatiently(commandStore, "compactVectors") : null;
         } catch (vectorErr) {
-          vectorCompaction = { error: String(vectorErr?.message || vectorErr) };
+          vectorCompaction = { error: describeError(vectorErr) };
         }
         // 7.12.31: LanceDB-Kompaktierung der Agententabelle (Fragmente
         // zusammenfuehren, Versionen aelter als keepVersionsHours
@@ -302,9 +335,9 @@ export function createInternalJobBodies(ctx) {
             });
             lancedbOptimize = outcome?.ok
               ? { ok: true, ms: outcome.ms, keepVersionsHours: optimizePlan.keepVersionsHours, ...summarizeLancedbOptimize(outcome.stats, outcome.before, outcome.after, { attempts: outcome.attempts }), ...(outcome.ftsIndex ? { ftsIndex: outcome.ftsIndex } : {}), ...(outcome.scalarIndexes ? { scalarIndexes: outcome.scalarIndexes } : {}) }
-              : { ok: false, reason: outcome?.reason || "unknown" };
+              : { ok: false, reason: outcome?.busy ? "busy" : outcome?.reason || "unknown" };
           } catch (optimizeErr) {
-            lancedbOptimize = { ok: false, error: String(optimizeErr?.message || optimizeErr) };
+            lancedbOptimize = { ok: false, error: describeError(optimizeErr) };
           }
         }
         // 7.21.10: gemeinsame Pools haben keinen naechtlichen optimize; ihr
@@ -312,9 +345,13 @@ export function createInternalJobBodies(ctx) {
         let sharedFtsIndex = null;
         if (ftsIndexWanted) {
           try {
-            sharedFtsIndex = await ensureSharedPoolFtsIndexes({ baseDbPath, logger: host.logger });
+            sharedFtsIndex = await ensureSharedPoolFtsIndexes({
+              baseDbPath: sharedBaseDir || baseDbPath,
+              logger: host.logger,
+              ...(memoryMaintenanceGate ? { writeGate: (operation) => memoryMaintenanceGate.assertWritable(operation) } : {}),
+            });
           } catch (ftsErr) {
-            sharedFtsIndex = { error: String(ftsErr?.message || ftsErr) };
+            sharedFtsIndex = { error: describeError(ftsErr) };
           }
         }
         const result = {
@@ -329,8 +366,9 @@ export function createInternalJobBodies(ctx) {
           lancedbOptimize,
           ...(sharedFtsIndex ? { sharedFtsIndex } : {}),
         };
-        host.logger.info(`plur1bus internal consolidate-daily[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(result))}`);
-        return formatJsonCommandResult({ job: "consolidate-daily", ...result });
+        host.logger.info(`plur1bus internal consolidate-daily[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(jobStatus(name, result)))}`);
+        if (partitionErrors.length > 0) throw partitionErrors[0];
+        return formatJsonCommandResult(summarizeConsolidateReply(result));
       }
       if (subKey === "classify-recent") {
         const cpCfg = cfg.criticalPush || {};
@@ -338,6 +376,7 @@ export function createInternalJobBodies(ctx) {
           const disabledResult = { job: "classify-recent", skipped: true, reason: "criticalPush_disabled" };
           return jobCtx.skip("criticalPush_disabled", cronInternal ? formatClassifierCronReply(disabledResult) : formatJsonCommandResult(disabledResult));
         }
+        const lang = cfg.language === "en" ? "en" : "de";
         const cpLlmCfg = createFeatureRoute("criticalPush", cpCfg);
         const sessionRuntime = commandCtx?.runtimeContext?.llm;
         const directCriticalRoute = cpLlmCfg?.kind === LLM_ROUTE_KINDS.DIRECT_OVERRIDE;
@@ -370,9 +409,36 @@ export function createInternalJobBodies(ctx) {
             return { text: text || "" };
           },
         } : null;
+        // Never put local quota callbacks into a command reply.
+        const refunds = [];
+        let protectedCount = 0;
+        // A later reservation can fail before the classifier returns.
+        const refundUnsent = () => {
+          let failure;
+          for (const refund of refunds.splice(protectedCount)) {
+            try { refund(); } catch (error) { failure ??= error; }
+          }
+          if (failure) throw failure;
+        };
+        if (cronInternal) commandCtx.onCriticalUnsent?.(refundUnsent);
+        const deliverRemainder = async result => {
+          const { text } = formatClassifierCronReply(result, { lang });
+          if (text !== "NO_REPLY") {
+            if (typeof commandCtx.deliverPrivate !== "function") {
+              refundUnsent();
+              host.logger.warn("plur1bus critical: private_transport_missing");
+            } else if (!(await commandCtx.deliverPrivate(text)).sent) {
+              throw new Error("PLUR1BUS classify-recent failed");
+            }
+          }
+          return { text: "NO_REPLY" };
+        };
         const result = await runCriticalClassifier(memoryDbAdapter, internalAgent, {
           logger: host.logger,
           model: criticalModel,
+          onReserved: refund => refunds.push(refund),
+          statePath: host.stateDir ? join(host.stateDir, "memory", "_critical-push-state")
+            : join(baseDbPath, "_critical-push-state"),
           // Rückschau in Stunden (Vorgabe 24, 1-168), Kartendeckel je Lauf und
           // Tageslimit; der Tag wechselt nach cfg.timezone, sonst nach der
           // lokalen Zeit des Gateways.
@@ -381,8 +447,9 @@ export function createInternalJobBodies(ctx) {
           maxPerDay: cpCfg.maxPerDay ?? 3,
           timeZone: cfg.timezone || undefined,
           hideTypes: cpCfg.hideTypes,
+          lang,
         });
-        host.logger.info(`plur1bus internal classify-recent[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(result))}`);
+        host.logger.info(`plur1bus internal classify-recent[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(jobStatus(name, result)))}`);
         // 7.16.10: eine Telegram-Nachricht je Karte mit Annehmen/Ablehnen.
         // Nicht gesendete Karten gehen wie bisher als Text über die
         // Cron-Zustellung raus. Den Versand macht der Host über
@@ -399,17 +466,20 @@ export function createInternalJobBodies(ctx) {
               agentId: internalAgent,
               result,
               commandCtx,
-              warning: classifierPartialFailureWarning(result),
+              warning: classifierPartialFailureWarning(result, true, { lang }),
             });
           } catch (error) {
             host.logger.warn(`plur1bus critical[${internalAgent}]: button push failed: ${describeError(error)}`);
+            protectedCount = pushedCount;
             delivery = null;
           }
           if (delivery) {
-            host.logger.info(`plur1bus critical[${internalAgent}]: button push sent=${delivery.sent}${delivery.reason ? ` fallback=${delivery.reason}` : ""}`);
+            protectedCount = Number.isSafeInteger(delivery.sent) && delivery.sent >= 0
+              ? delivery.sent + (delivery.uncertain ? 1 : 0) : pushedCount;
+            host.logger.info(`plur1bus critical[${internalAgent}]: button push sent=${Number.isSafeInteger(delivery.sent) ? delivery.sent : 0} fallback=${Boolean(delivery.reason)}`);
             if (delivery.sent > 0 && Array.isArray(delivery?.unsentTexts)) {
               if (delivery.unsentTexts.length === 0) return { text: "NO_REPLY" };
-              return formatClassifierCronReply({
+              return deliverRemainder({
                 ...result,
                 pushMessages: delivery.unsentTexts.map((text) => ({ text })),
               });
@@ -417,14 +487,14 @@ export function createInternalJobBodies(ctx) {
           }
         }
         return cronInternal
-          ? formatClassifierCronReply(result)
-          : formatJsonCommandResult({ job: "classify-recent", ...result });
+          ? deliverRemainder(result)
+          : renderJson({ job: "classify-recent", ...result });
       }
       if (subKey === "auto-accept-stale") {
         // Keep the legacy schedule ID. Unanswered for 24 h, a critical card lapses
         // to a plain note (same write as a reject); it is never auto-accepted.
         const result = await expireStaleCriticals(memoryDbAdapter, internalAgent, { logger: host.logger, hours: 24 });
-        host.logger.info(`plur1bus internal auto-accept-stale[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(result))}`);
+        host.logger.info(`plur1bus internal auto-accept-stale[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(jobStatus(name, result)))}`);
         return formatJsonCommandResult({ job: "auto-accept-stale", ...result });
       }
       if (subKey === "rem-dream") {
@@ -453,88 +523,79 @@ export function createInternalJobBodies(ctx) {
           return jobCtx.skip("acl_partition_missing", formatJsonCommandResult({ job: "rem-dream", skipped: true, reason: "acl_partition_missing" }));
         }
         const remRuns = [];
+        const partitionErrors = [];
         for (const remAclPartition of remAclPartitions) {
-          const remStore = ledgerBackedCompletion(createOwnerBoundNeoStore(remAclPartition), jobCtx);
-          const remOutputRoot = resolveRemOutputRoot({
-            partition: remAclPartition,
-            memoryCtx,
-            storeWorkspaceDir: remStore.paths.workspaceDir,
-          });
-          const remTarget = createOwnerBoundTarget(
-            remAclPartition,
-            remStore,
-            remAclPartition.scope,
-            remOutputRoot,
-          );
-          const runRemPartition = async (db) => {
-            await db.init();
-            return runRemDream({
-              db,
-              patternLlmCfg: commandRoute(remPatternLlmCfg, "rem-pattern-analysis"),
-              narrativeLlmCfg: commandRoute(dreamNarrativeLlmCfg, "dream-narrative"),
-              echoLlmCfg: commandRoute(dreamEchoLlmCfg, "dream-echo"),
-              callLlm,
-              neoStore: remStore,
-              workspaceKey: remAclPartition.workspaceIdentity || remAclPartition.ownerUserId || remAclPartition.agentId,
-              agentId: internalAgent,
-              requestContext: memoryCtx,
-              aclPartition: remAclPartition,
-              partitionSink: {
-                aclBindings: remAclPartition,
-                neoStore: remStore,
-                memoryStore: createOwnerBoundMemoryStore(db, remAclPartition, memoryCtx),
-                inputTarget: remTarget,
-                outputTarget: remTarget,
-              },
-              logger: host.logger,
-              maxMemories: isLocalProvider ? 1000 : 5000,
-              topK: isLocalProvider ? 10 : 20,
-              narrativeCfg: dreamNarrativeCfg,
-              embeddings,
-              workspaceDir: remTarget.workspaceDir,
-              temperamentName: resolveTemperamentName(internalAgent),
+          await runPartition(name, internalAgent, remAclPartition.scope, remRuns, partitionErrors, async () => {
+            const remStore = ledgerBackedCompletion(createOwnerBoundNeoStore(remAclPartition), jobCtx);
+            const remOutputRoot = resolveRemOutputRoot({
+              partition: remAclPartition,
+              memoryCtx,
+              storeWorkspaceDir: remStore.paths.workspaceDir,
             });
-          };
-          const partitionResult = remAclPartition.scope === "workspace"
-            ? await sharedMemoryPool.withWorkspaceDb(memoryCtx, runRemPartition)
-            : remAclPartition.scope === "user"
-              ? await sharedMemoryPool.withUserDb(memoryCtx, runRemPartition)
-              : await pool.withDb(internalAgent, runRemPartition);
-          if (partitionResult.report) {
-            writeRemDreamToVault(partitionResult.report, partitionResult.trends, remTarget);
-          }
-          host.logger.info(`plur1bus internal rem-dream[${internalAgent}/${remAclPartition.scope}]: ${JSON.stringify(summarizeJobResultForLog(partitionResult.report || partitionResult))}`);
-          remRuns.push({ scope: remAclPartition.scope, result: partitionResult });
-          if (partitionResult?.diary) jobCtx.noteDiary(partitionResult.diary);
+            const remTarget = createOwnerBoundTarget(
+              remAclPartition,
+              remStore,
+              remAclPartition.scope,
+              remOutputRoot,
+            );
+            const runRemPartition = async (db) => {
+              await db.init();
+              return runRemDream({
+                db,
+                patternLlmCfg: commandRoute(remPatternLlmCfg, "rem-pattern-analysis"),
+                narrativeLlmCfg: commandRoute(dreamNarrativeLlmCfg, "dream-narrative"),
+                echoLlmCfg: commandRoute(dreamEchoLlmCfg, "dream-echo"),
+                callLlm,
+                neoStore: remStore,
+                workspaceKey: remWorkspaceKey(remAclPartition),
+                agentId: internalAgent,
+                requestContext: memoryCtx,
+                aclPartition: remAclPartition,
+                partitionSink: {
+                  aclBindings: remAclPartition,
+                  neoStore: remStore,
+                  memoryStore: createOwnerBoundMemoryStore(db, remAclPartition, memoryCtx),
+                  inputTarget: remTarget,
+                  outputTarget: remTarget,
+                },
+                logger: host.logger,
+                maxMemories: isLocalProvider ? 1000 : 5000,
+                topK: isLocalProvider ? 10 : 20,
+                narrativeCfg: dreamNarrativeCfg,
+                embeddings: remAclPartition.scope !== "agent-private" && sharedMemoryPool.identityForScope
+                  ? embeddings?.identityProviders?.get(identityId(sharedMemoryPool.identityForScope(remAclPartition.scope, memoryCtx)))
+                  : embeddings,
+                workspaceDir: remTarget.workspaceDir,
+                temperamentName: resolveTemperamentName(internalAgent),
+              });
+            };
+            const partitionResult = remAclPartition.scope === "workspace"
+              ? await sharedMemoryPool.withWorkspaceDb(memoryCtx, runRemPartition)
+              : remAclPartition.scope === "user"
+                ? await sharedMemoryPool.withUserDb(memoryCtx, runRemPartition)
+                : await pool.withDb(internalAgent, runRemPartition);
+            if (partitionResult.report && !partitionResult.report.modelUnreachable) {
+              const vaultWrite = writeRemDreamToVault(partitionResult.report, partitionResult.trends, remTarget);
+              if (!vaultWrite?.written) {
+                host.logger.warn(`plur1bus internal rem-dream[${internalAgent}/${remAclPartition.scope}]: vault write failed: ${describeError(vaultWrite?.error || "unknown")}`);
+              }
+            }
+            host.logger.info(`plur1bus internal rem-dream[${internalAgent}/${remAclPartition.scope}]: ${JSON.stringify(summarizeJobResultForLog(jobStatus(name, partitionResult.report || partitionResult)))}`);
+            if (partitionResult?.diary) jobCtx.noteDiary(partitionResult.diary);
+            return partitionResult;
+          });
         }
         // Der erste Lauf mit Report gewinnt für die Antwort; sonst der erste.
         const result = (remRuns.find((run) => run.result?.report) || remRuns[0]).result;
-        const semanticCfg = obsidianBridgeCfg?.graphLinks?.semanticDiscovery;
-        if (semanticCfg?.enabled && commandCtx.workspaceDir) {
-          const semVaultCfg = { ...obsidianBridgeCfg, vaultPath: commandCtx.workspaceDir };
-          pool.withDb(internalAgent, (semDb) =>
-            runSemanticDiscoveryBatches({
-                db: semDb,
-                semVaultCfg,
-                pool,
-                logger: host.logger,
-                defaultAgentId: internalAgent,
-              }))
-            .then((r) => host.logger.info(`plur1bus-semantic: processed=${r.processed} unchanged=${r.unchanged} errors=${r.errors}${r.blocked ? ` blocked=${r.reason || true}` : ""}${r.batchAborted ? " (aborted-429)" : ""}`))
-            .catch((err) => host.logger.warn(`plur1bus-semantic: discovery failed: ${describeError(err)}`));
-        }
-        const remReply = formatJsonCommandResult({
-          job: "rem-dream",
-          partitions: remRuns.map((run) => describeRemPartitionRun(run)),
-          ...(result.report || result),
-        });
-        const verdict = remJobOutcome(remRuns, { narrativeExpected: dreamNarrativeCfg?.enabled !== false, dryRun: false });
+        const remReply = formatJsonCommandResult(summarizeRemReply(remRuns, result));
+        const verdict = remJobOutcome(remRuns, { narrativeExpected: dreamNarrativeCfg?.enabled === true, dryRun: false });
         for (const key of verdict.pendingKeys) jobCtx.notePendingKey(key);
         const diaryDisabled = dreamNarrativeCfg?.diary === false;
         jobCtx.setDiaryTarget(diaryDisabled ? null : (memoryCtx?.workspaceDir || null), {
           timezone: dreamNarrativeCfg?.timezone ?? null,
           disabled: diaryDisabled,
         });
+        if (partitionErrors.length > 0) throw partitionErrors[0];
         if (verdict.outcome === "incomplete") return jobCtx.incomplete(verdict.reason, remReply);
         if (verdict.outcome === "skipped") return jobCtx.skip(verdict.reason, remReply);
         return remReply;
@@ -554,6 +615,7 @@ export function createInternalJobBodies(ctx) {
               purpose: LLM_RESULT_CACHE_PURPOSES.SKILL_EXTRACTION,
         };
         const skillRuns = [];
+        const runBudget = { remaining: Math.max(0, Math.floor(skillMinerCfg?.maxPerRun ?? 5)), queueFull: false };
         // Optional Workshop sync (default off): one forced round before the run, so archived targets and a
         // full draft queue are known without a host call per cluster. A failure never stops the miner.
         let hostArchivedNames;
@@ -575,6 +637,10 @@ export function createInternalJobBodies(ctx) {
           return jobCtx.skip("acl_partition_missing", formatJsonCommandResult({ job: "skill-miner", skipped: true, reason: "acl_partition_missing", partitions: [] }));
         }
         for (const skillAclPartition of skillAclPartitions) {
+          if (runBudget.remaining <= 0 || runBudget.queueFull) {
+            skillRuns.push({ scope: skillAclPartition.scope, result: { skipped: true, reason: runBudget.queueFull ? "workshop_draft_queue_full" : "run_limit" } });
+            continue;
+          }
           const skillStore = createOwnerBoundNeoStore(skillAclPartition);
           const skillWorkspaceDir = skillAclPartition.scope === "workspace"
             && memoryCtx?.workspaceDir
@@ -620,7 +686,8 @@ export function createInternalJobBodies(ctx) {
                 ),
                 callLlm,
                 baseDbPath,
-                maxPerRun: skillMinerCfg.maxPerRun ?? 5,
+                maxPerRun: runBudget.remaining,
+                runBudget,
                 minConfidence: skillMinerCfg.minConfidence ?? 0.6,
                 minEvidenceScore: skillMinerCfg.minEvidenceScore ?? 3,
               });
@@ -643,25 +710,17 @@ export function createInternalJobBodies(ctx) {
                 })
                 : await pool.withDb(internalAgent, runSkillMinerPartition);
             skillRuns.push({ scope: skillAclPartition.scope, result });
-          } catch {
-            host.logger.warn(`plur1bus internal skill-miner[${internalAgent}/${skillAclPartition.scope}] partition failed`);
+          } catch (error) {
+            host.logger.warn(`plur1bus internal skill-miner[${internalAgent}/${skillAclPartition.scope}] partition failed: ${describeError(error)}`);
             skillRuns.push({ scope: skillAclPartition.scope, failed: true });
           }
         }
-        host.logger.info(`plur1bus internal skill-miner[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(skillRuns))}`);
+        host.logger.info(`plur1bus internal skill-miner[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(skillRuns.map(run => jobStatus(name, run.result))))}`);
         const result = aggregateSkillMinerRuns(skillRuns, internalAgent);
-        return formatJsonCommandResult({
-          job: "skill-miner",
-          partitions: skillRuns.map((run) => ({
-            scope: run.scope,
-            failed: run.failed === true,
-            skipped: run.failed === true ? false : run.result?.skipped ?? false,
-            ...(run.failed === true
-              ? { reason: "partition_failed" }
-              : (run.result?.reason ? { reason: run.result.reason } : {})),
-          })),
-          ...result,
-        });
+        const reply = formatJsonCommandResult(summarizeSkillMinerReply(skillRuns, result));
+        if (result.reason === "all_partitions_failed") return jobExit("failed", result.reason, reply);
+        if (result.skipped) return jobCtx.skip(result.reason, reply);
+        return reply;
       }
       // 7.12.49: Nutzen-Satz fuer Vorschlaege aus Laeufen vor 7.12.48
       // nachtragen. Liest die Ledger aller ACL-Partitionen des Agenten.
@@ -684,8 +743,9 @@ export function createInternalJobBodies(ctx) {
           ...(Number.isFinite(backfillLimit) ? { limit: backfillLimit } : {}),
           logger: host.logger,
         });
-        host.logger.info(`plur1bus internal skill-benefit-backfill[${internalAgent}]: ${JSON.stringify({ ...result, items: result.items?.length })}`);
-        return formatJsonCommandResult({ job: "skill-benefit-backfill", ...result });
+        const backfillSummary = jobStatus(name, summarizeBenefitBackfillReply(result));
+        host.logger.info(`plur1bus internal skill-benefit-backfill[${internalAgent}]: ${JSON.stringify({ ...backfillSummary, items: backfillSummary.items.length })}`);
+        return formatJsonCommandResult(backfillSummary);
       }
       if (subKey === "afterthought") {
         if ((cfg.afterthought?.enabled ?? true) === false
@@ -710,6 +770,7 @@ export function createInternalJobBodies(ctx) {
           workspaceDir: commandCtx.workspaceDir,
           agentId: internalAgent,
           ...(conversationHost ?? {}),
+          ...(!conversationHost && cronInternal ? { deliverPrivate: commandCtx.deliverPrivate ?? null } : {}),
           llmCfg: withLlmCallContext(
             afterthoughtLlmCfg,
             internalAgent,
@@ -723,12 +784,12 @@ export function createInternalJobBodies(ctx) {
         const afterthoughtLog = conversationHost
           ? { sent: result?.sent === true, skipped: result?.skipped === true, reason: result?.reason }
           : summarizeAfterthoughtResultForLog(result);
-        host.logger.info(`plur1bus internal afterthought[${internalAgent}]: ${JSON.stringify(afterthoughtLog)}`);
+        host.logger.info(`plur1bus internal afterthought[${internalAgent}]: ${JSON.stringify(jobStatus(name, afterthoughtLog))}`);
         const afterthoughtReply = cronInternal
           // Der Gesprächs-Nachgedanke stellt selbst in die Sitzung zu; die
           // Cron-Antwort trägt dann keinen Text mehr.
           ? formatAfterthoughtCronReply(conversationHost ? { ...result, text: undefined } : result)
-          : formatJsonCommandResult({ job: "afterthought", ...result });
+          : renderJson({ job: "afterthought", ...result });
         if (result?.skipped === true) {
           return jobCtx.skip(result.reason || "skipped", afterthoughtReply);
         }
@@ -759,8 +820,8 @@ export function createInternalJobBodies(ctx) {
           ),
           callLlm: callCommandLlm,
         });
-        host.logger.info(`plur1bus internal persona-evolve[${internalAgent}]: ${JSON.stringify(summarizePersonaResultForLog(result))}`);
-        return formatJsonCommandResult({ job: "persona-evolve", ...result });
+        host.logger.info(`plur1bus internal persona-evolve[${internalAgent}]: ${JSON.stringify(jobStatus(name, summarizePersonaResultForLog(result)))}`);
+        return formatJsonCommandResult({ job: "persona-evolve", ...summarizePersonaResultForLog(result) });
       }
       if (subKey === "reminder-dispatch") {
         const remindersCfg = cfg.reminders || {};
@@ -770,12 +831,15 @@ export function createInternalJobBodies(ctx) {
             logger: host.logger,
             workspaceDir: commandCtx.workspaceDir,
             workspaceKey: commandCtx?.workspaceKey || commandCtx?.workspaceDir || null,
+            callApi: host.capabilities?.callApi,
+            canDispatchReminder: ctx.canDispatchReminder,
             deliveryMode: remindersCfg.deliveryMode || "pending_only",
             webhookUrl: remindersCfg.webhookUrl ? resolveEnvVars(remindersCfg.webhookUrl) : null,
           });
         });
-        host.logger.info(`plur1bus internal reminder-dispatch[${internalAgent}]: ${JSON.stringify(summarizeReminderResultForLog(result))}`);
-        return formatJsonCommandResult({ job: "reminder-dispatch", ...result });
+        const safeReminderResult = summarizeReminderResultForLog(result);
+        host.logger.info(`plur1bus internal reminder-dispatch[${internalAgent}]: ${JSON.stringify(jobStatus(name, safeReminderResult))}`);
+        return formatJsonCommandResult({ job: "reminder-dispatch", ...safeReminderResult });
       }
       // 7.12.43: Nachmigration aelterer Episoden-Karten auf das aktuelle
       // Schema (mentioned, voice_speakers, Modell-Emotion). Baut jede
@@ -803,24 +867,12 @@ export function createInternalJobBodies(ctx) {
           "episode-extraction",
           { runtimeLlm: sessionRuntime },
         ) : null;
-        const hooksBefore = neoStore.readHooks();
-        const openEpisodeState = hooksBefore?.agent_end?.openEpisode || null;
         const result = { job: "episodes-rebuild", days: rebuildDays, dryRun: rebuildDryRun, candidates: episodes.length, rebuilt: 0, cardsReplaced: 0, cardsAppended: 0, skippedNoTurns: 0, errors: [] };
         const allTurns = [...turnsById.values()].filter((t) => t?.role === "user" || t?.role === "assistant");
         result.byWindow = 0;
         for (const ep of episodes) {
-          let turns = (Array.isArray(ep.memoryIds) ? ep.memoryIds : []).map((id) => turnsById.get(String(id))).filter(Boolean);
-          if (turns.length === 0) {
-            // Karten vor 7.12.44 tragen Turn-IDs, die es im Journal nie gab
-            // (andere Identitaetsbasis) — ueber das Zeitfenster der Episode
-            // finden sich dieselben Turns trotzdem.
-            const from = new Date(ep.startTime || 0).getTime() - 2000;
-            const to = new Date(ep.endTime || 0).getTime() + 2000;
-            if (Number.isFinite(from) && Number.isFinite(to) && to > from) {
-              turns = allTurns.filter((t) => { const ts = new Date(t.createdAt || 0).getTime(); return ts >= from && ts <= to; });
-              if (turns.length > 0) result.byWindow += 1;
-            }
-          }
+          const { turns, byWindow } = episodeRebuildSources(ep, turnsById, allTurns);
+          if (byWindow) result.byWindow += 1;
           if (turns.length === 0) { result.skippedNoTurns += 1; continue; }
           try {
             const rebuilt = await rebuildEpisode(ep, turns, {
@@ -837,17 +889,27 @@ export function createInternalJobBodies(ctx) {
             if (commandCtx.workspaceDir) {
               const replacePath = findEpisodeCardPath(ep, commandCtx.workspaceDir);
               const written = writeEpisodeToVault(rebuilt, commandCtx.workspaceDir, { replacePath });
-              if (written?.replaced) result.cardsReplaced += 1;
+              if (written?.error) result.errors.push(`${ep.id}: vault_write_failed`);
+              else if (written?.replaced) result.cardsReplaced += 1;
               else if (written?.written) result.cardsAppended += 1;
-              if (written?.written && openEpisodeState && openEpisodeState.id === rebuilt.id) {
-                neoStore.recordHook("agent_end", { openEpisode: { ...openEpisodeState, vaultPath: written.path, revision: rebuilt.revision } });
+              if (written?.written) {
+                // A chat can continue or close its episode while this waits for the lock.
+                const adopt = (state) => {
+                  const open = state?.openEpisode;
+                  return open?.id === rebuilt.id && (open.revision || 0) < rebuilt.revision
+                    ? { openEpisode: { ...open, vaultPath: written.path, revision: rebuilt.revision } } : null;
+                };
+                for (const [hook, state] of Object.entries(neoStore.readHooks())) {
+                  if (hook !== "agent_end" && !hook.startsWith("post-turn:")) continue;
+                  if (adopt(state)) await writeNeoPatiently(neoStore, "recordHook", hook, adopt);
+                }
               }
             }
           } catch (rebuildErr) {
-            result.errors.push(`${ep.id}: ${String(rebuildErr?.message || rebuildErr).slice(0, 120)}`);
+            result.errors.push(`${ep.id}: ${describeError(rebuildErr)}`);
           }
         }
-        host.logger.info(`plur1bus internal episodes-rebuild[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(result))}`);
+        host.logger.info(`plur1bus internal episodes-rebuild[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(jobStatus(name, result)))}`);
         return formatJsonCommandResult(result);
       }
       if (subKey === "gc-run") {
@@ -857,13 +919,17 @@ export function createInternalJobBodies(ctx) {
         }
         const result = await runGcJob({
           baseDbPath,
+          writerRoot: pool.authoritativeRouteDescriptor(internalAgent).path,
+          auditDirectory: agentId => agentId === internalAgent ? commandCtx.workspaceDir : host.workspaceDir(agentId),
+          signal: jobCtx.signal,
           dbPool: pool,
           policy: gcPolicy,
           workspaceDir: commandCtx.workspaceDir,
           logger: host.logger,
         });
-        host.logger.info(`plur1bus internal gc-run[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(result))}`);
-        return formatJsonCommandResult({ job: "gc-run", ...result });
+        host.logger.info(`plur1bus internal gc-run[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(jobStatus(name, result)))}`);
+        const reply = formatJsonCommandResult({ ...result, reportWritten: Boolean(result?.reportPath) });
+        return result.ok ? reply : jobCtx.incomplete(result.reason === "timeout" ? "gc_timeout" : "gc_failed", reply);
       }
       // Wartungsgriff fuer die Neo-Embedding-Warteschlange. Bisher lief der
       // Drain ausschliesslich als Nebenjob nach jeder Erfassung, gedeckelt
@@ -887,8 +953,8 @@ export function createInternalJobBodies(ctx) {
           dimensions: vectorDim,
           embedder: (text) => embeddings.embed(text, { agentId: internalAgent }),
         });
-        host.logger.info(`plur1bus internal embedding-drain[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(result))}`);
-        return formatJsonCommandResult({ job: "embedding-drain", ...result });
+        host.logger.info(`plur1bus internal embedding-drain[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(jobStatus(name, result)))}`);
+        return formatJsonCommandResult(result);
       }
       if (subKey === "supersession-scan") {
         const config = resolveSupersessionConfig(cfg.recall?.supersession);
@@ -904,13 +970,13 @@ export function createInternalJobBodies(ctx) {
             namespace,
             memoryCtx: { workspaceAliases: memoryWorkspaceAliases },
             config,
-            ...supersessionScanReads(db.table, db.schemaFieldNames),
+            ...supersessionScanReads(db.table, db.schemaFieldNames, config),
             backfillAgents: () => openSupersessionBackfillAgents({
               baseDir: baseDbPath, agentId: internalAgent, namespace, backfill: config.backfill,
               scheduled: scheduledSupersessionAgents(host), logger: host.logger,
               hasBackfillRows: (agentId, window) => pool.withAuthoritativeReadDb(agentId, async db => {
                 if (await db.init() === false || !db.table || !db.schemaFieldNames) return false;
-                const reads = supersessionScanReads(db.table, db.schemaFieldNames);
+                const reads = supersessionScanReads(db.table, db.schemaFieldNames, config);
                 return reads.vectorSearchAvailable && await reads.hasBackfillRows(window, agentId);
               }),
             }),
@@ -926,7 +992,7 @@ export function createInternalJobBodies(ctx) {
           });
         });
         if (!result) return skip("no_eligible_store");
-        host.logger.info?.(`plur1bus internal supersession-scan[${internalAgent}]: ${JSON.stringify(result)}`);
+        host.logger.info?.(`plur1bus internal supersession-scan[${internalAgent}]: ${JSON.stringify(jobStatus(name, result))}`);
         if (result.skippedTables) {
           return jobCtx.skip(result.reason, formatJsonCommandResult({ job: subKey, skipped: true, ...result }));
         }
@@ -962,42 +1028,56 @@ export function createInternalJobBodies(ctx) {
         });
         const refineResult = await drainPostTurnWork(baseDbPath, internalAgent, async (entry) => {
           if (entry?.agentId !== internalAgent || !Array.isArray(entry?.turns) || typeof entry?.neoWorkspaceKey !== "string") return false;
-          const neoStore = createNeoStore(neoRoot, entry.neoWorkspaceKey, { hookAgentId: internalAgent });
+          // Left by a version that also queued the subagent runs of agents without a channel.
+          if (!wantsPostTurnWork(host.runtime?.config?.current?.() || host.config?.() || {}, internalAgent, {}, { sessionKey: entry.sessionKey })) return true;
+          const neoStore = postTurnStore(
+            createNeoStore(neoRoot, entry.neoWorkspaceKey, { hookAgentId: internalAgent }),
+            entry.sessionKey,
+            host.logger,
+          );
           return pool.withDb(internalAgent, async (db) => {
             if (!db?.table && typeof db?.init === "function") await db.init();
-            let ok = true;
+            let dreamOk = true;
             if (entry.lightDream) {
-              const processedDreams = neoStore.readHooks()?.agent_end?.processedDreams || [];
-              if (!processedDreams.includes(entry.digestHash)) {
-                ok = (await runLightDreamPostTurn({
+              const dreamHooks = neoStore.readHooks();
+              // An earlier entry of this queue ran dream and episodes for these
+              // turns. Entries without episodes prove nothing about the dream,
+              // and a repeated entry may have written the episodes itself.
+              const dreamTurns = entry.episodes && !entry.attempts
+                ? entry.turns.filter(turn => !dreamHooks?.knownEpisodedTurnIds?.has(turn?.id))
+                : entry.turns;
+              if (dreamTurns.length) {
+                dreamOk = (await runLightDreamPostTurn({
                   agentId: internalAgent,
                   ctx: entry.ctx || {},
                   neoStore,
                   db,
-                  normalizedTurns: entry.turns,
+                  normalizedTurns: dreamTurns,
                   digestHash: entry.digestHash,
-                  processedDreams,
                 })) === true;
               }
             }
-            if (ok && entry.episodes) {
+            // A failed dream keeps its turns in the session state, so it must
+            // not hold back any episodes, nor take them along when the entry is dropped.
+            if (entry.episodes) {
               const entryHooks = neoStore.readHooks();
               if (!(entryHooks?.agent_end?.processedEpisodes || []).includes(entry.digestHash)) {
-                ok = (await runEpisodePostTurn({
+                const episodesOk = (await runEpisodePostTurn({
                   agentId: internalAgent,
                   ctx: entry.ctx || {},
                   sessionKey: entry.sessionKey || "",
                   neoStore,
                   normalizedTurns: entry.turns,
+                  episodeSources: entry.episodeSources || [],
                   digestHash: entry.digestHash,
-                  hooks: entryHooks,
                 })) === true;
+                if (!episodesOk) return false;
               }
             }
-            return ok;
+            return dreamOk || POST_TURN_RETRY_LATER;
           });
         }, { logger: host.logger, maxEntries: 10, budgetMs: 300_000 });
-        host.logger.info(`plur1bus internal post-turn-refine[${internalAgent}]: ${JSON.stringify(refineResult)}`);
+        host.logger.info(`plur1bus internal post-turn-refine[${internalAgent}]: ${JSON.stringify(jobStatus(name, refineResult))}`);
         return formatJsonCommandResult({ job: "post-turn-refine", ...refineResult });
       }
       if (subKey === "emotion-refine") {
@@ -1016,7 +1096,7 @@ export function createInternalJobBodies(ctx) {
         const refineStartedAt = Date.now();
         const result = await pool.withDb(internalAgent, async (agentDb) => {
           if (!agentDb?.table && typeof agentDb?.init === "function") await agentDb.init();
-          const counts = { refined: 0, finalized: 0, failed: 0, poisoned: 0, deferred: 0, pending: 0, scanned: 0, deadlineHit: false, ms: 0 };
+          const counts = { refined: 0, finalized: 0, failed: 0, poisoned: 0, deferred: 0, pending: 0, scanned: 0, unwritable: 0, deadlineHit: false, ms: 0 };
           if (!agentDb?.table || !agentDb.schemaFieldNames?.has("emotionStatus") || !agentDb.schemaFieldNames?.has("importanceStatus")) {
             return { ...counts, skipped: true, reason: "no_emotion_status_column" };
           }
@@ -1031,13 +1111,17 @@ export function createInternalJobBodies(ctx) {
           // blockieren dieselben drei Zeilen am Kopf jeden Lauf.
           const rowFailures = emotionRefineRowFailures.get(internalAgent) || new Map();
           emotionRefineRowFailures.set(internalAgent, rowFailures);
+          // Twins of one ID take several places in the window, but only one here.
+          const parkedRows = [...rowFailures.values()].reduce((sum, failure) => sum + (failure.rows || 1), 0);
+          const pendingLimit = EMOTION_REFINE_MAX_ROWS + 1 + parkedRows;
           const pendingQuery = agentDb.table.query()
             .where(`emotionStatus = 'pending_t3' OR importanceStatus = '${IMPORTANCE_STATUS.PENDING}'`)
-            .limit(EMOTION_REFINE_MAX_ROWS + 1 + rowFailures.size)
+            .limit(pendingLimit)
             .toArray();
           const rows = typeof agentDb._read === "function"
             ? await agentDb._read(pendingQuery, `emotion-refine.query:${internalAgent}`)
             : await withTimeout(pendingQuery, Math.min(30_000, EMOTION_REFINE_DEADLINE_MS || 30_000), `emotion-refine.query:${internalAgent}`);
+          if (rows.length === pendingLimit) counts.pendingLowerBound = true;
           if (!encodingCallLlm) {
             counts.pending = rows.length;
             return { ...counts, skipped: true, reason: "no_llm_route" };
@@ -1049,7 +1133,7 @@ export function createInternalJobBodies(ctx) {
             if (!failure) {
               freshRows.push(row);
             } else {
-              const backoffMs = failure.kind === "poisoned"
+              const backoffMs = failure.kind === "poisoned" || failure.kind === "unwritable"
                 ? EMOTION_REFINE_ROW_RETRY_MS * Math.min(16, 2 ** Math.max(0, (failure.count || 1) - 1))
                 : EMOTION_REFINE_ROW_RETRY_MS;
               if (refineStartedAt - failure.at >= backoffMs) retryRows.push(row);
@@ -1059,10 +1143,42 @@ export function createInternalJobBodies(ctx) {
           const batch = [...freshRows, ...retryRows].slice(0, EMOTION_REFINE_MAX_ROWS);
           counts.scanned = batch.length;
           let consecutiveFailures = 0;
+          const park = (rowId, kind) => {
+            const count = (rowFailures.get(rowId)?.count || 0) + 1;
+            rowFailures.delete(rowId);
+            rowFailures.set(rowId, { at: Date.now(), kind, count, rows: 1 });
+            while (rowFailures.size > EMOTION_REFINE_MAX_ROWS * 10) rowFailures.delete(rowFailures.keys().next().value);
+          };
+          // Several rows with one ID refuse every write, and so does an ID the
+          // store does not accept. Such a row must not end the run for the others,
+          // nor may one that was deleted meanwhile.
+          const unwritableIds = new Set();
+          const skipsOnlyRow = (error, rowId) => {
+            if (String(error?.message).startsWith("Memory not found:")) return true;
+            if (error?.code !== "PLUR1BUS_AMBIGUOUS_ID" && isSafeUuid(rowId)) return false;
+            unwritableIds.add(rowId);
+            park(rowId, "unwritable");
+            counts.unwritable++;
+            return true;
+          };
           for (const row of batch) {
             if (Date.now() - refineStartedAt > EMOTION_REFINE_DEADLINE_MS) {
               counts.deadlineHit = true;
               break;
+            }
+            const rowId = String(row.id);
+            if (unwritableIds.has(rowId)) {
+              const failure = rowFailures.get(rowId);
+              if (failure) failure.rows++;
+              counts.unwritable++;
+              continue;
+            }
+            // Before the model call, which would be paid for on every run.
+            try {
+              if (typeof agentDb.getById === "function" && !await agentDb.getById(row.id)) continue;
+            } catch (readError) {
+              if (skipsOnlyRow(readError, rowId)) continue;
+              throw readError;
             }
             const status = String(row.status || "active");
             if (status !== "active") {
@@ -1070,7 +1186,12 @@ export function createInternalJobBodies(ctx) {
               // sollen aber nicht bei jedem Lauf erneut gescannt werden — auf
               // beiden Statusspalten, sonst hängt die Zeile über die
               // importanceStatus-Bedingung des OR weiter im Scan.
-              await agentDb.update(row.id, { emotionStatus: "final", importanceStatus: IMPORTANCE_STATUS.FINAL });
+              try {
+                await agentDb.update(row.id, { emotionStatus: "final", importanceStatus: IMPORTANCE_STATUS.FINAL });
+              } catch (updateError) {
+                if (skipsOnlyRow(updateError, rowId)) continue;
+                throw updateError;
+              }
               counts.finalized++;
               continue;
             }
@@ -1097,34 +1218,41 @@ export function createInternalJobBodies(ctx) {
               // nichts dahinter je wieder bewertet. Sie wird einfach
               // übersprungen, separat gezählt, und beim nächsten Lauf erneut
               // versucht.
-              const rowId = String(row.id);
-              const existingFailure = rowFailures.get(rowId);
               if (encoding?.callFailed) {
-                const knownFailure = Boolean(existingFailure);
-                rowFailures.delete(rowId);
-                rowFailures.set(rowId, { at: Date.now(), kind: "call_failed", count: (existingFailure?.count || 0) + 1 });
-                while (rowFailures.size > EMOTION_REFINE_MAX_ROWS * 10) rowFailures.delete(rowFailures.keys().next().value);
+                const knownFailure = rowFailures.has(rowId);
+                park(rowId, "call_failed");
                 counts.failed++;
                 if (!knownFailure && ++consecutiveFailures >= EMOTION_REFINE_MAX_CONSECUTIVE_FAILURES) break;
               } else {
                 // Vergiftete Zeile (unparsbare Antwort / Modell-Verweigerung):
                 // Breaker nicht auslösen, aber mit Backoff in rowFailures
                 // parken, damit sie nicht jeden Stundentakt erneut verfeuert.
-                rowFailures.delete(rowId);
-                rowFailures.set(rowId, { at: Date.now(), kind: "poisoned", count: (existingFailure?.count || 0) + 1 });
-                while (rowFailures.size > EMOTION_REFINE_MAX_ROWS * 10) rowFailures.delete(rowFailures.keys().next().value);
+                park(rowId, "poisoned");
                 counts.poisoned++;
               }
               continue;
             }
             consecutiveFailures = 0;
-            rowFailures.delete(String(row.id));
+            rowFailures.delete(rowId);
+            if (patch.sensitivity === "confidential") {
+              // Shared copies know this memory by its ID only.
+              try { sensitivityStore?.recordConfidential(rowId); }
+              catch (error) { host.logger.warn(`emotion-refine[${internalAgent}] confidential verdict not recorded for ${rowId}: ${describeError(error)}`); }
+            }
             try {
               await agentDb.update(row.id, patch);
             } catch (updateError) {
+              await waitForTimeoutSettlement(updateError);
+              if (skipsOnlyRow(updateError, rowId)) continue;
+              if (updateError instanceof TimeoutError || updateError?.code === "migration_switching" || !("sensitivity" in patch)) {
+                throw updateError;
+              }
               // 7.21.2: Tabelle noch ohne Spalte sensitivity (Migration läuft
-              // beim ersten MemoryDB.init): ohne das Urteil erneut schreiben.
-              if (!("sensitivity" in patch)) throw updateError;
+              // beim ersten MemoryDB.init): nur bei nachweislich fehlender
+              // Spalte ohne das Urteil erneut schreiben.
+              const missingSensitivityCol = (agentDb.schemaFieldNames instanceof Set && agentDb.schemaFieldNames.size > 0 && !agentDb.schemaFieldNames.has("sensitivity"))
+                || /column.*sensitivity|field.*sensitivity|no field named.*sensitivity|unknown column.*sensitivity/i.test(String(updateError?.message || ""));
+              if (!missingSensitivityCol) throw updateError;
               const { sensitivity: _s, sensitivitySource: _src, ...withoutSensitivity } = patch;
               await agentDb.update(row.id, withoutSensitivity);
             }
@@ -1138,9 +1266,9 @@ export function createInternalJobBodies(ctx) {
           // Sichtbar statt still (Important 6): eine wachsende Pending-
           // Warteschlange ohne LLM-Route ist sonst nur an einer
           // "importance: 0.5 für alles" über Wochen zu erahnen.
-          host.logger.warn(`plur1bus internal emotion-refine[${internalAgent}]: kein LLM-Provider verfügbar — ${result.pending} Zeile(n) bleiben ohne Importance-Klärung pending`);
+          host.logger.warn(`plur1bus internal emotion-refine[${internalAgent}]: kein LLM-Provider verfügbar — ${result.pendingLowerBound ? "mindestens " : ""}${result.pending} Zeile(n) bleiben ohne Importance-Klärung pending`);
         } else {
-          host.logger.info(`plur1bus internal emotion-refine[${internalAgent}]: ${JSON.stringify(result)}`);
+          host.logger.info(`plur1bus internal emotion-refine[${internalAgent}]: ${JSON.stringify(jobStatus(name, result))}`);
         }
         const emotionReply = formatJsonCommandResult({ job: "emotion-refine", ...result });
         return result.skipped ? jobCtx.skip(result.reason, emotionReply) : emotionReply;
@@ -1149,9 +1277,11 @@ export function createInternalJobBodies(ctx) {
         if (!commandCtx.workspaceDir) {
           return jobCtx.skip("no_workspace", formatJsonCommandResult({ job: "feedback-report", skipped: true, reason: "no_workspace" }));
         }
-        const result = await runFeedbackAnalyzer(commandCtx.workspaceDir, internalAgent);
-        host.logger.info(`plur1bus internal feedback-report[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(result))}`);
-        return formatJsonCommandResult({ job: "feedback-report", ...result });
+        const report = await runFeedbackAnalyzer(commandCtx.workspaceDir, internalAgent);
+        const result = { ...report, queriesWithBadRecall: report.queriesWithBadRecall?.map(({ query, memoryId, timestamp }) =>
+          ({ query: describeText(query), memoryId, timestamp })) };
+        host.logger.info(`plur1bus internal feedback-report[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(jobStatus(name, result)))}`);
+        return formatJsonCommandResult(result);
       }
       if (subKey === "discover-semantic-links") {
         const semBridgeCfg = obsidianBridgeCfg || {};
@@ -1159,12 +1289,14 @@ export function createInternalJobBodies(ctx) {
           && (!experienceGate || experienceGate.enabled(internalAgent, "semanticLens", true));
         const vaultEnabled = semBridgeCfg.enabled !== false
           && semBridgeCfg.graphLinks?.semanticDiscovery?.enabled !== false
-          && (!experienceGate || experienceGate.enabled(internalAgent, "obsidianBridge", true));
+          && (!experienceGate || experienceGate.includes(internalAgent, "obsidianBridge"));
         const workspaces = vaultEnabled ? selectSemanticDiscoveryWorkspaces(semBridgeCfg, internalAgent) : [];
         if (!workspaces.length && !lensEnabled) {
           return jobCtx.skip("no_workspace_for_agent", formatJsonCommandResult({ job: "discover-semantic-links", skipped: true, reason: "no_workspace_for_agent" }));
         }
-        let totalProcessed = 0, totalSkipped = 0, totalUnchanged = 0, totalErrors = 0, totalBlocked = 0;
+        const linksStartedAt = Date.now();
+        let totalProcessed = 0, totalSkipped = 0, totalUnchanged = 0, totalErrors = 0, totalBlocked = 0, mirrorErrors = 0;
+        let totalDeferred = 0, deadlineHit = false;
         let lens;
         if (lensEnabled) {
           try {
@@ -1177,10 +1309,12 @@ export function createInternalJobBodies(ctx) {
             totalErrors++;
           }
         }
-        for (const ws of workspaces) {
+        // Without `watch` no service does this, and this run writes mirrors all the same.
+        if (workspaces.length) await ctx.archiveRemovedMirrors?.(internalAgent);
+        for (const [i, ws] of workspaces.entries()) {
           try {
-            const semVaultCfg = { ...semBridgeCfg, vaultPath: ws.path };
             const wsAgentId = ws.agentId || internalAgent;
+            const semVaultCfg = { ...semBridgeCfg, vaultPath: ws.path, agentId: wsAgentId, workspaceKey: ws.workspaceId };
             // Without a policy the discoverer is blocked by design.
             // The scheduled run is the operator's standing confirmation
             // of the semantic-discovery action (the feature gate and the
@@ -1198,20 +1332,26 @@ export function createInternalJobBodies(ctx) {
                 logger: host.logger,
                 defaultAgentId: wsAgentId,
                 mutationPolicy,
+                workspaceAliases: memoryWorkspaceAliases,
                 exportLens: false,
+                budgetMs: semanticLinksShare(linksStartedAt, workspaces.length - i),
               }));
-            host.logger.info(`plur1bus internal discover-semantic-links[${wsAgentId}]: ${JSON.stringify(semResult)}`);
+            host.logger.info(`plur1bus internal discover-semantic-links[${wsAgentId}]: ${JSON.stringify(jobStatus(name, semResult))}`);
             totalProcessed += semResult.processed;
             totalSkipped += semResult.skipped;
             totalUnchanged += semResult.unchanged;
             totalErrors += semResult.errors;
+            mirrorErrors += semResult.mirrorErrors || 0;
+            totalDeferred += semResult.deferred || 0;
+            deadlineHit ||= semResult.deadlineHit === true;
             if (semResult.blocked) totalBlocked++;
           } catch (err) {
             host.logger.warn(`[discover-semantic-links] workspace ${shortHash(ws.path)} failed: ${describeError(err)}`);
             totalErrors++;
           }
         }
-        const reply = formatJsonCommandResult({ job: "discover-semantic-links", processed: totalProcessed, skipped: totalSkipped, unchanged: totalUnchanged, errors: totalErrors, blocked: totalBlocked, lens });
+        const reply = formatJsonCommandResult({ job: "discover-semantic-links", processed: totalProcessed, skipped: totalSkipped, unchanged: totalUnchanged, errors: totalErrors, mirrorErrors, blocked: totalBlocked, deferred: totalDeferred, deadlineHit, lens });
+        // A run that ended at its time or count limit did its share; the next one goes on from there.
         return lens && (!lens.written || lens.errors) ? jobCtx.incomplete("lens_build_failed", reply) : reply;
       }
       if (subKey === "proactive-check") {
@@ -1223,9 +1363,10 @@ export function createInternalJobBodies(ctx) {
           workspaceDir: commandCtx.workspaceDir,
           workspaceKey: ctx.neoRequester?.(commandCtx, {})?.requesterWorkspaceKey || "",
           embedFn: async (text) => embeddings.embed(text, { agentId: commandCtx?.agentId || "default" }),
+          timeZone: cfg.timezone,
           logger: host.logger,
         });
-        host.logger.info(`plur1bus internal proactive-check[${internalAgent}]: ${JSON.stringify(result)}`);
+        host.logger.info(`plur1bus internal proactive-check[${internalAgent}]: ${JSON.stringify(jobStatus(name, result))}`);
         return formatJsonCommandResult({ job: "proactive-check", ...result });
       }
       if (subKey === "meta-reflect") {
@@ -1235,14 +1376,16 @@ export function createInternalJobBodies(ctx) {
         const neoStore = createNeoStore(neoRoot, rememberNeoWorkspace(commandCtx, {}));
         const result = await runReflectionJob({
           store: neoStore,
+          readMemories: options => pool.withAuthoritativeReadDb(internalAgent, db => db.getRecentForGraph(options)),
+          retrievalStores: createOwnerBoundNeoStore ? buildRemPartitions(memoryCtx).map(createOwnerBoundNeoStore) : [],
           agentId: internalAgent,
           workspaceKey: ctx.neoRequester?.(commandCtx, {})?.requesterWorkspaceKey || "",
           workspaceDir: commandCtx.workspaceDir,
           logger: host.logger,
           llmReport: metaCognitionLlmReport,
         });
-        host.logger.info(`plur1bus internal meta-reflect[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(result))}`);
-        return formatJsonCommandResult({ job: "meta-reflect", ...result });
+        host.logger.info(`plur1bus internal meta-reflect[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(jobStatus(name, result)))}`);
+        return formatJsonCommandResult(summarizeMetaReflectReply(result));
       }
 
     throw new Error(`internal job ${name} has no branch`);

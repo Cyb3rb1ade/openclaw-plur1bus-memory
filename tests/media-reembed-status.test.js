@@ -9,6 +9,7 @@ import { after, describe, it } from "node:test";
 import { AGENT, buildEnv } from "./helpers/media-switch-env.js";
 import { readReembedStatus } from "../lib/media/reembed-status.js";
 import { createMediaAdmin } from "../lib/media/admin.js";
+import { createMigrationStateStore } from "../lib/reembedding/state-store.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
 const walk = (dir, acc = []) => {
@@ -128,6 +129,51 @@ describe("media re-embedding status", () => {
     await env.runtime.cancel({ id: second.id });
     can = read(env).latest.can;
     assert.equal(can.discardTarget, true);
+  });
+
+  it("N55-B-2: a paused copy and one a restart cut off can be resumed; only a job of this process counts as active", async () => {
+    const env = await buildEnv({ driverLimits: { localBatchSize: 1, remoteBatchSize: 1 } });
+    envs.push(env);
+    for (let n = 1; n <= 4; n += 1) await env.put(n);
+    const planned = await env.plan();
+    // Hold the second medium in the provider: the job is in the middle of a pass then.
+    const embed = env.provider.embedMedia;
+    let reached;
+    let release;
+    const inside = new Promise((resolve) => { reached = resolve; });
+    const open = new Promise((resolve) => { release = resolve; });
+    env.provider.embedMedia = async (input) => { if (env.calls.length === 1) { reached(); await open; } return embed(input); };
+    const status = () => {
+      const { progress, can } = read(env, { runningId: env.runtime.runningId?.() }).latest;
+      return { active: progress.active, run: can.run, pause: can.pause };
+    };
+    await env.runtime.run({ id: planned.id, token: planned.token });
+    await inside;
+    assert.deepEqual(status(), { active: true, run: false, pause: true });
+    const pausing = env.runtime.pause({ id: planned.id });
+    release();
+    await pausing;
+    await env.runtime.whenIdle();
+    const record = createMigrationStateStore({ stateRoot: join(env.base, "_media-reembedding", "media-space") });
+    assert.equal(record.get(planned.id).receipts.copy.passActive, true, "the pass stays open for the resume");
+    assert.deepEqual(status(), { active: false, run: true, pause: false });
+    await env.restart();
+    assert.deepEqual(status(), { active: false, run: true, pause: false });
+    // A process that died behind the freeze leaves `validating`: the driver continues that as well.
+    const current = record.get(planned.id);
+    await record.transition(planned.id, "running", "validating", { expectedRevision: current.revision, patch: {} });
+    assert.deepEqual(status(), { active: false, run: true, pause: false });
+    await env.runtime.run({ id: planned.id, token: await env.runToken(planned.id) });
+    await env.runtime.whenIdle();
+    assert.equal(read(env).latest.state, "ready_to_switch");
+  });
+
+  it("N55-B-2: the admin status asks for the running job", async () => {
+    const env = await make();
+    await env.put(1);
+    const planned = await env.plan();
+    const admin = createMediaAdmin({ baseDbPath: env.base, liveConfig: () => ({ enabled: true }), writer: null, reembedRunningId: async () => planned.id });
+    assert.equal((await admin.status()).reembed.latest.can.run, false, "the job starts already");
   });
 
   it("the status method of the admin carries the block only for an enabled space and imports nothing otherwise", async () => {

@@ -51,7 +51,7 @@ describe("Morgen-Review: automatisch übernommene Notizen", () => {
       bundle: { createdAt: "2026-11-08T08:00:00.000Z" },
       items: applied(3),
       morningReview: true,
-      autoApply: { autoApproved: 3, autoApplied: 3, blocked: [] },
+      autoApply: { autoApproved: 3, autoApplied: 3, writes: { memories: 3, tasks: 0 }, blocked: [] },
       maintenance: { findings: [] },
     }, "PLUR1BUS Morning Review");
     assert.match(text, /✅ 3 Notizen automatisch ins Gedächtnis übernommen/);
@@ -65,7 +65,7 @@ describe("Morgen-Review: automatisch übernommene Notizen", () => {
       bundle: { createdAt: "2026-11-08T08:00:00.000Z" },
       items: applied(2),
       morningReview: true,
-      autoApply: { autoApproved: 3, autoApplied: 2, blocked: [{ id: "x", reason: "source hash mismatch" }] },
+      autoApply: { autoApproved: 3, autoApplied: 2, writes: { memories: 2, tasks: 0 }, blocked: [{ id: "x", reason: "source hash mismatch" }] },
       maintenance: { findings: [] },
     }, "PLUR1BUS Morning Review");
     assert.match(text, /⚠️ 1 Vorschlag konnte nicht übernommen werden/);

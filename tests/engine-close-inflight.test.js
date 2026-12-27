@@ -11,7 +11,7 @@
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
+import { readFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 
 import { createEngine } from "../engine/create-engine.js";
@@ -190,4 +190,14 @@ describe("Engine.close() and in-flight operations (E2 Task 3)", () => {
     await opDone;
     await closed;
   });
+});
+
+it("N53-8-16/24 the registered engine close clears its timeout after draining", async (t) => {
+  const adapter = readFileSync(new URL("../adapter/openclaw/plugin.js", import.meta.url), "utf8");
+  assert.match(adapter, /registerGatewayShutdownServices\(\{\s*api,\s*closeResources: \(\) => engine\.close\(\)/);
+  const { engine, warned } = await setup("e2-close-budget-");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await engine.close({ budgetMs: 1000 });
+  t.mock.timers.tick(1001);
+  assert.ok(!warned.some(line => line.includes("close exceeded")));
 });

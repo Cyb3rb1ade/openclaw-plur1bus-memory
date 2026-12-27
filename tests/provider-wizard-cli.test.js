@@ -7,9 +7,9 @@ import { dirname, join } from "node:path";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WIZARD_PATH = join(__dirname, "..", "scripts", "provider-wizard.mjs");
 
+// The installer redirects stdout into a file, so it holds the JSON and nothing else.
 function parseWizardResult(stdout) {
-  const jsonStart = stdout.indexOf("{");
-  return jsonStart === -1 ? null : JSON.parse(stdout.slice(jsonStart));
+  return stdout === "" ? null : JSON.parse(stdout);
 }
 
 function runWizard(lines) {
@@ -35,7 +35,7 @@ function runWizard(lines) {
     }, 5_000);
 
     function answerVisiblePrompts() {
-      const promptCount = (stdout.match(/\[(?:1\/2|1\/2\/3|1\/2\/3\/4\/5|1\/2\/3\/4|a\/b\/c|yes\/no)\]: |\[2\] literal: /g) || []).length;
+      const promptCount = (stderr.match(/\[(?:1\/2|1\/2\/3|1\/2\/3\/4\/5|1\/2\/3\/4|a\/b|yes\/no)\]: |\[2\] literal: /g) || []).length;
       while (sentLines < lines.length && sentLines < promptCount) {
         child.stdin.write(`${lines[sentLines]}\n`);
         sentLines += 1;
@@ -50,11 +50,11 @@ function runWizard(lines) {
 
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk) => {
-      stdout += chunk;
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
       answerVisiblePrompts();
     });
-    child.stderr.on("data", (chunk) => { stderr += chunk; });
     child.once("error", (error) => {
       clearTimeout(timeout);
       reject(error);
@@ -71,8 +71,8 @@ describe("provider wizard CLI input validation", () => {
     const result = await runWizard(["4", "4", "x", "b"]);
 
     assert.strictEqual(result.code, 0, result.stderr);
-    assert.strictEqual((result.stdout.match(/\[a\/b\/c\]:/g) || []).length, 2);
-    assert.match(result.stderr, /a, b, or c/);
+    assert.strictEqual((result.stderr.match(/\[a\/b\]:/g) || []).length, 2);
+    assert.match(result.stderr, /enter a or b\./);
     assert.deepStrictEqual(parseWizardResult(result.stdout)?.reranker, {
       provider: "local-transformers",
       model: "jinaai/jina-reranker-v2-base-multilingual",
@@ -82,14 +82,14 @@ describe("provider wizard CLI input validation", () => {
     });
   });
 
-  it("requires an exact advanced token instead of accepting a valid prefix", async () => {
-    const result = await runWizard(["4", "4", "a-extra", "c"]);
+  it("requires an exact advanced token instead of accepting a valid prefix, and N63-A-2 offers no third model", async () => {
+    const result = await runWizard(["4", "4", "a-extra", "c", "b"]);
 
     assert.strictEqual(result.code, 0, result.stderr);
-    assert.strictEqual((result.stdout.match(/\[a\/b\/c\]:/g) || []).length, 2);
+    assert.strictEqual((result.stderr.match(/\[a\/b\]:/g) || []).length, 3);
     assert.strictEqual(
       parseWizardResult(result.stdout)?.reranker?.model,
-      "mixedbread-ai/mxbai-rerank-base-v2",
+      "jinaai/jina-reranker-v2-base-multilingual",
     );
   });
 
@@ -97,7 +97,7 @@ describe("provider wizard CLI input validation", () => {
     const result = await runWizard(["4", "4", "aa", "   ", "a"]);
 
     assert.strictEqual(result.code, 0, result.stderr);
-    assert.strictEqual((result.stdout.match(/\[a\/b\/c\]:/g) || []).length, 3);
+    assert.strictEqual((result.stderr.match(/\[a\/b\]:/g) || []).length, 3);
     assert.strictEqual(
       parseWizardResult(result.stdout)?.reranker?.model,
       "Alibaba-NLP/gte-reranker-modernbert-base",

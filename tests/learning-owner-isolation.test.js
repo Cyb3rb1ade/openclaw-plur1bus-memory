@@ -15,6 +15,7 @@ import { createNeoStore, createTurnEvent } from "../lib/neo-arch.js";
 import { runOverlayAuditCommand } from "../lib/overlay-commands.js";
 import { completePendingReplyOutcomes, readReplyOutcomeLog, recordPendingReplyOutcome } from "../lib/reply-outcome-tracking.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
+import { fencedJson } from "./helpers/fenced-json.js";
 
 test("overlay commands recheck owner, user, live target and trigger cards before audit or mutation", async () => {
   const workspaceDir = makeTempDir();
@@ -37,7 +38,7 @@ test("overlay commands recheck owner, user, live target and trigger cards before
     resolveRegisteredMemoryContext: () => memoryCtx, workspacePolicyGuard: { decision: () => ({ allowed: true }) },
     pool: { withReadOnlyReadDbs: (agentId, fn) => { assert.equal(agentId, "a"); return fn([{ db }]); } },
     sharedMemoryPool: { withWorkspaceReadDb: (_, fn) => fn(null), withUserReadDb: (_, fn) => fn(null) },
-    getNeoStore: () => ({}),
+    getNeoStore: () => ({}), resolveDenialLocale: () => ({ lang: "en" }),
   });
   const command = args => run({ agentId: "a", workspaceDir, args: "memory " + args });
   const add = async (ctx, text, targetMemoryId = own, trigger = targetMemoryId) => {
@@ -58,19 +59,19 @@ test("overlay commands recheck owner, user, live target and trigger cards before
   await add(memoryCtx, "deleted card", deleted);
   await add(null, "unstamped legacy");
 
-  const listed = JSON.parse((await command("overlays")).text);
+  const listed = fencedJson((await command("overlays")).text);
   assert.deepEqual(listed.overlays.map(o => o.id), [visible]);
   const anonymous = await runOverlayAuditCommand({ workspaceDir, subCommand: "overlays" });
-  assert.equal(JSON.parse(anonymous.text).count, 0);
-  assert.equal(JSON.parse((await command("doctor")).text).totalOverlays, 1);
-  assert.equal(JSON.parse((await command("doctor overlay " + hidden)).text).found, false);
+  assert.equal(fencedJson(anonymous.text).count, 0);
+  assert.equal(fencedJson((await command("doctor")).text).totalOverlays, 1);
+  assert.equal(fencedJson((await command("doctor overlay " + hidden)).text).found, false);
   assert.match((await command("overlay " + hidden)).text, /No overlay found/);
   assert.equal((await command("disable-overlay " + hidden)).ok, false);
   assert.equal((await command("supersede-overlay " + hidden + " private")).ok, false);
   assert.equal((await command("supersede-overlay " + visible + " newer")).ok, true);
-  assert.equal(JSON.parse((await command("overlay " + visible)).text).successors.length, 1);
+  assert.equal(fencedJson((await command("overlay " + visible)).text).successors.length, 1);
   cards.delete(own);
-  assert.equal(JSON.parse((await command("overlays")).text).count, 0);
+  assert.equal(fencedJson((await command("overlays")).text).count, 0);
 });
 
 test("reflection and feedback isolate identical session ids and bind all derived cards to their agent", async () => {

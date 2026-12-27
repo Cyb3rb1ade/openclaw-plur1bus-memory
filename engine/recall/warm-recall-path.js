@@ -25,6 +25,7 @@ import { withAccessReadDbs } from "../../lib/shared-memory.js";
 import { neoPreludeBudgetMs, readNeoPrelude } from "./neo-prelude.js";
 import { autoRecallParams, autoRecallPolicyOptionsFor } from "./recall-params.js";
 import { recallResult } from "./recall-result.js";
+import { describeError } from "../../lib/log-redact.js";
 
 /**
  * The provider with `persist: false` added to every call's options (the
@@ -127,7 +128,7 @@ export function createWarmRecallPath(ctx) {
               neoPromptRecall,
             });
           } catch (neoErr) {
-            host.logger.debug(`plur1bus-neo: warm recall prelude failed: ${String(neoErr)}`);
+            host.logger.debug(`plur1bus-neo: warm recall prelude failed: ${describeError(neoErr)}`);
           }
         }
       }
@@ -179,7 +180,7 @@ export function createWarmRecallPath(ctx) {
       timer.end("prelude");
       if (isCallerAbort(signal, error)) throw error;
       const detail = String(error?.message || error).slice(0, 200);
-      host.logger.debug(`memory-lancedb-namespaced: warm recall failed for agent=${memoryCtx?.agentId || hookCtx?.agentId || "default"}: ${detail}`);
+      host.logger.debug(`memory-lancedb-namespaced: warm recall failed for agent=${memoryCtx?.agentId || hookCtx?.agentId || "default"}: ${describeError(error)}`);
       return recallResult({ degraded: { reason: "warm-failed", capability: "recall", detail } });
     }
   };

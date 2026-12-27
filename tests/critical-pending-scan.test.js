@@ -131,3 +131,68 @@ describe("B2 findPendingCriticalReviews", () => {
     }
   });
 });
+
+it("N29-1-2 propagates a failed scan to the chat caller", async () => {
+  const adapter = createDbAdapter({ basePath: makeTempDir("scan-"), getTable: async () => ({
+    query() { throw new Error("scan unavailable"); },
+  }) });
+  try {
+    await assert.rejects(adapter.findPendingCriticalReviews("main", { ctx: { agentId: "main" } }), /scan unavailable/);
+  } finally { await adapter.shutdown(); }
+});
+
+it("N29-1-2: an unavailable table differs from an empty one for a chat reader", async (t) => {
+  const { mkdirSync } = await import("node:fs");
+  const basePath = tempBase(t);
+  let closed = 0;
+  const adapter = createDbAdapter({ basePath, logger: { warn() {} }, lancedbModule: {
+    async connect() {
+      return { tableNames: async () => ["memories"], close() { closed++; },
+        async openTable() { throw new Error("offline"); } };
+    },
+  } });
+  assert.deepEqual(await adapter.findPendingCriticalReviews(AGENT, { ctx: {} }), []);
+  mkdirSync(join(basePath, AGENT));
+  await assert.rejects(adapter.findPendingCriticalReviews(AGENT, { ctx: {} }), /offline/);
+  assert.deepEqual(await adapter.findPendingCriticalReviews(AGENT), []);
+  assert.equal(closed, 2);
+});
+
+it("N43-2-7 classifier and expiry distinguish read errors from empty tables", async t => {
+  for (const method of ["findUnconfirmedCritical", "findRecentUnclassified"]) {
+    for (const fail of ["read", "open"]) {
+      const basePath = tempBase(t);
+      const { mkdirSync } = await import("node:fs");
+      const opts = fail === "open" ? { lancedbModule: { connect: async () => { throw new Error("offline"); } } }
+        : { getTable: async () => ({ schema: async () => ({ fields: [{ name: "type" }, { name: "confirmed" }] }), query() { throw new Error("offline"); } }) };
+      const adapter = createDbAdapter({ basePath, logger: {}, ...opts });
+      try {
+        if (fail === "open") assert.deepEqual(await adapter[method](AGENT), []);
+        mkdirSync(join(basePath, AGENT));
+        await assert.rejects(adapter[method](AGENT), /offline/);
+      } finally { await adapter.shutdown(); }
+    }
+  }
+});
+
+it("N44-1-3 N44-2-4 count only visible cards and scan beyond the list for references", async t => {
+  const basePath = tempBase(t);
+  const rows = Array.from({ length: 1001 }, (_, n) => ({
+    id: uuidFor(n), agentId: n < 500 ? "foreign" : AGENT, status: "active", type: "person", text: "Test", confirmed: false,
+  }));
+  const adapter = createDbAdapter({ basePath, logger: {}, getTable: async () => ({
+    schema: async () => ({ fields: Object.keys(rows[0]).map(name => ({ name })) }),
+    query() {
+      let start = 0, count = 0;
+      return { where() { return this; }, offset(n) { start = n; return this; }, limit(n) { count = n; return this; },
+        select() { return this; }, async toArray() { return rows.slice(start, start + count); } };
+    },
+  }) });
+  t.after(() => adapter.shutdown());
+  const ctx = { agentId: AGENT, workspaceDir: basePath, workspaceAliases: { aliases: [] } };
+  const page = await adapter.findPendingCriticalReviews(AGENT, { ctx });
+  assert.equal(page.length, 500);
+  assert.equal(page[0].id, uuidFor(500));
+  assert.equal((await adapter.findPendingCriticalReviews(AGENT, { ctx, forReferences: true })).length, 501);
+  assert.equal((await adapter.findPendingCriticalReviews(AGENT, { forReferences: true })).length, rows.length);
+});

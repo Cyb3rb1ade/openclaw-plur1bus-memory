@@ -72,8 +72,8 @@ describe("EmotionEngine Budget-Gate", () => {
     });
     const score = await engine.analyze("I am so happy today!", "user", 3);
     assert.strictEqual(score.tier_used, 1, "Sollte auf Tier-1 fallbacken");
-    assert.strictEqual(score.primary_emotion, "neutral");
-    assert.strictEqual(score.confidence, 0.0);
+    assert.strictEqual(score.primary_emotion, "joy", "das lokale Ergebnis zählt, nicht neutral");
+    assert.ok(score.confidence > 0);
   });
 
   it("tier-3 läuft nicht wenn enabled aber kein Client", async () => {
@@ -180,6 +180,39 @@ describe("EmotionEngine Budget-Gate", () => {
 
     assert.strictEqual(score.primary_emotion, "joy");
     assert.strictEqual(requestOptions.signal, controller.signal);
+  });
+});
+
+describe("Fest gewähltes Tier 3 ohne Antwort", () => {
+  const text = "Ich bin so traurig und enttäuscht über den Verlust.";
+  const analyze = (tier3, context) => new EmotionEngine({ tier3: { enabled: true, ...tier3 } }).analyze(text, "user", 3, context);
+
+  it("behält bei Anbieterfehler, unlesbarer Antwort und fehlendem Client das lokale Ergebnis", async () => {
+    const local = await new EmotionEngine({ tier3: { enabled: false } }).analyze(text, "user");
+    assert.notStrictEqual(local.primary_emotion, "neutral");
+    for (const tier3 of [
+      { callLlm: async () => { throw new Error("503"); } },
+      { callLlm: async () => "kein JSON" },
+      {},
+      { enabled: false },
+    ]) {
+      const score = await analyze(tier3);
+      assert.strictEqual(score.primary_emotion, local.primary_emotion);
+      assert.strictEqual(score.intensity, local.intensity);
+    }
+  });
+
+  it("hält emotion.t3.timeoutMs ein", async () => {
+    const score = await analyze({ timeoutMs: 20, callLlm: () => new Promise(() => {}) });
+    assert.notStrictEqual(score.tier_used, 3);
+    assert.notStrictEqual(score.primary_emotion, "neutral");
+  });
+
+  it("ruft mit skipTier3 kein LLM auf", async () => {
+    let calls = 0;
+    const score = await analyze({ callLlm: async () => { calls += 1; return TIER3_RESPONSE; } }, { skipTier3: true });
+    assert.strictEqual(calls, 0);
+    assert.notStrictEqual(score.primary_emotion, "neutral");
   });
 });
 

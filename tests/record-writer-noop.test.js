@@ -134,3 +134,22 @@ test("existing file content remains identical on unchanged rewrite", () => {
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("updating a CRLF review item preserves one YAML header and manual properties", () => {
+  const tmp = makeTempDir("plur1bus-record-crlf-");
+  const cfg = makeConfig(tmp);
+  const options = { mutationPolicy: confirmedObsidianPolicy({ baseDbPath: tmp, command: ["records", "rebuild"] }) };
+  const record = { plur1bus_id: "rec-crlf", plur1bus_type: "review_item", summary: "before" };
+  const first = writeRecordNote(cfg, record, options);
+  const path = join(tmp, "plur1bus", first.path);
+  const manual = "# keep\r\nmeta:\r\n  owner: local\r\n";
+  const original = readFileSync(path, "utf8").replaceAll("\n", "\r\n").replace("---\r\n", "---\r\n" + manual);
+  writeFileSync(path, original);
+  const updated = { ...record, summary: "after", status: "accepted" };
+  assert.equal(writeRecordNote(cfg, updated, options).changed, true);
+  const result = readFileSync(path, "utf8");
+  assert.equal(result.match(/^---\r?$/gm).length, 2);
+  assert.ok(result.startsWith("---\r\n" + manual));
+  assert.match(result, /## Summary\r?\n\r?\nafter/);
+  assert.equal(writeRecordNote(cfg, updated, options).changed, false);
+});

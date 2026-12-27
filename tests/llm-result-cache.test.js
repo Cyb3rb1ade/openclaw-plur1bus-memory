@@ -1108,3 +1108,25 @@ test("an older database gains stop metadata without losing other cached values o
   }
   assert.equal(calls, 1);
 });
+
+test("joined computations detach aborted callers and isolate different transport deadlines", async () => {
+  const cache = createLlmResultCache();
+  const first = new AbortController();
+  const last = new AbortController();
+  let resolve;
+  let shared;
+  const leader = cache.getOrCompute(request({ signal: first.signal, timeoutMs: 30000 }), signal => {
+    shared = signal;
+    return new Promise(done => { resolve = done; });
+  });
+  const follower = cache.getOrCompute(request({ signal: last.signal, timeoutMs: 30000 }), () => assert.fail("duplicate"));
+  first.abort();
+  await assert.rejects(leader, { name: "AbortError" });
+  assert.equal(shared.aborted, false);
+  assert.equal((await cache.getOrCompute(request({ timeoutMs: 1000 }), async () => result("fast"))).text, "fast");
+  last.abort();
+  await assert.rejects(follower, { name: "AbortError" });
+  assert.equal(shared.aborted, true);
+  resolve(result("late"));
+  await cache.close();
+});

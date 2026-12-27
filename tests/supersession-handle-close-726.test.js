@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, readdirSync, readlinkSync, renameSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
 
@@ -10,7 +10,8 @@ import { makeTempDir } from "./helpers/temp-dir.js";
 
 const dirs = [];
 function tempDir() {
-  const dir = makeTempDir("plur1bus-sup-close-");
+  // /proc names the resolved path of an open file.
+  const dir = realpathSync(makeTempDir("plur1bus-sup-close-"));
   dirs.push(dir);
   return dir;
 }

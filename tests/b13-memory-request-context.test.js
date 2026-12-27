@@ -16,7 +16,9 @@ import {
   createMemoryTurnRouteRegistry,
   normalizeAndFreezeWorkspaceAliases,
   resolveHostCommandMemoryContext,
+  resolveHostCommandRouteFacts,
   resolveHostHookMemoryContext,
+  resolveHostHookPrincipal,
   resolveMemoryRequestContext,
   resolveToolMemoryRequestContext,
   stableIdentityHash,
@@ -1477,4 +1479,466 @@ describe("shared user pool labels", () => {
     assert.deepEqual(describePrimaryAgentIds(hostConfig), ["bernhardine", "heisenberg", "main"]);
     assert.deepEqual(describePrimaryAgentIds({}), []);
   });
+});
+
+it("rejects negative Telegram direct peers even on the operator path", () => {
+  for (const kind of ["dm", "direct"]) {
+    assert.equal(describeDirectSessionRoute("agent:a:telegram:bot:" + kind + ":-10042", routingCapability), null);
+  }
+});
+
+it("distinguishes accounts named like peer kinds from group and topic routes", () => {
+  for (const account of ["dm", "direct", "group", "channel"]) {
+    const key = "agent:a:telegram:" + account;
+    assert.equal(describeDirectSessionRoute(key + ":direct:42", routingCapability)?.accountId, account);
+    assert.equal(describeDirectSessionRoute(key + ":group:-42", routingCapability), null);
+    assert.equal(describeDirectSessionRoute(key + ":direct:42:topic:5", routingCapability), null);
+  }
+});
+
+it("V1-12 resolves the literal account thread before host suffix parsing", async () => {
+  const ctx = await resolveHostCommandMemoryContext({
+    senderId: "42", channel: "telegram", accountId: "thread", agentId: "a",
+    sessionKey: "agent:a:telegram:thread:direct:42", from: "telegram:42", to: "telegram:42",
+  }, {
+    resolveAgentWorkspaceDir: async () => makeTempDir("thread-account-"),
+    routingLoader: async () => ({ ...routingCapability, parseThreadSessionSuffix: () => ({ baseSessionKey: "telegram", threadId: "direct:42" }) }),
+    requireConversation: true,
+  });
+  assert.equal(ctx.chatKind, "private");
+  assert.equal(ctx.accountId, "thread");
+});
+
+it("N19-1-1 accepts OpenClaw two-part negative Telegram group/channel targets and rejects negative Telegram direct claims", async (t) => {
+  const workspaceDir = makeTempDir("plur1bus-n19-1-1-");
+  t.after(() => rmSync(workspaceDir, { recursive: true, force: true }));
+
+  // 1. Slash commands in Telegram groups and broadcast channels where OpenClaw passes `to: "telegram:-100..."`.
+  for (const kind of ["group", "channel"]) {
+    const sessionKey = `agent:a:telegram:${kind}:-1001234567890`;
+    const ctx = await resolveHostCommandMemoryContext({
+      senderId: "42",
+      channel: "telegram",
+      accountId: "default",
+      agentId: "a",
+      sessionKey,
+      from: `telegram:${kind}:-1001234567890`,
+      to: "telegram:-1001234567890",
+      getCurrentConversationBinding: () => null,
+    }, {
+      resolveAgentWorkspaceDir: async () => workspaceDir,
+      routingLoader: async () => routingCapability,
+      requireConversation: true,
+    });
+    assert.equal(ctx.chatId, "-1001234567890");
+    assert.equal(ctx.chatKind, "group");
+
+    // 2. Non-forum Telegram group/channel turn dispatch + hook principal proof with two-part `OriginatingTo`.
+    const registry = createMemoryTurnRouteRegistry({ routingCapability, now: () => 1000 });
+    registry.observeReplyDispatch({
+      runId: `run-${kind}`,
+      sessionKey,
+      originatingChannel: "telegram",
+      originatingTo: "telegram:-1001234567890",
+      originatingAccountId: "default",
+      ctx: {
+        AgentId: "a", SessionKey: sessionKey, AccountId: "default", SenderId: "42",
+        Provider: "telegram", ChatId: "-1001234567890", OriginatingTo: "telegram:-1001234567890",
+        CommandBody: "hello group",
+      },
+    });
+    assert.equal(registry.pendingCount(), 1, kind);
+    const entry = {
+      sessionId: "sess-1",
+      chatType: kind,
+      deliveryContext: { channel: "telegram", accountId: "default", to: "telegram:-1001234567890" },
+      origin: { provider: "telegram", accountId: "default", from: `telegram:${kind}:-1001234567890`, to: `telegram:${kind}:-1001234567890` },
+      lastChannel: "telegram",
+      lastAccountId: "default",
+      lastTo: "telegram:-1001234567890",
+    };
+    const resolved = await resolveHostHookMemoryContext(hookFixture({
+      workspaceDir,
+      runId: `run-${kind}`,
+      sessionKey,
+      sessionId: "sess-1",
+      chatId: "-1001234567890",
+      senderId: "42",
+    }), {
+      routingCapability,
+      turnRoutes: registry,
+      getSessionEntry: async () => entry,
+      accountTopology: buildMemoryAccountTopology({ channels: { telegram: { accounts: { default: {} } } } }),
+    });
+    assert.match(resolved.userPrincipal, /^user:v1:/, kind);
+    assert.equal(resolved.chatId, "-1001234567890", kind);
+    assert.equal(resolved.accountId, "default", kind);
+  }
+
+  // 3. Under dmScope: "main", a two-part negative Telegram target is never classified as private.
+  const mainNegative = await resolveHostCommandMemoryContext({
+    senderId: "42",
+    channel: "telegram",
+    accountId: "default",
+    agentId: "a",
+    sessionKey: "agent:a:main",
+    from: "telegram:-1001234567890",
+    to: "telegram:-1001234567890",
+    getCurrentConversationBinding: () => null,
+  }, {
+    resolveAgentWorkspaceDir: async () => workspaceDir,
+    routingLoader: async () => routingCapability,
+    requireConversation: true,
+  });
+  assert.equal(mainNegative.chatKind, "group");
+
+  // 4. Explicit direct route or per-peer DM scope with negative Telegram peer is rejected.
+  for (const bad of [
+    { sessionKey: "agent:a:main", from: "telegram:direct:-1001234567890", to: "telegram:-1001234567890" },
+    { sessionKey: "agent:a:direct:-1001234567890", from: "telegram:-1001234567890", to: "telegram:-1001234567890" },
+  ]) {
+    await assert.rejects(() => resolveHostCommandMemoryContext({
+      senderId: "42",
+      channel: "telegram",
+      accountId: "default",
+      agentId: "a",
+      ...bad,
+      getCurrentConversationBinding: () => null,
+    }, {
+      resolveAgentWorkspaceDir: async () => workspaceDir,
+      routingLoader: async () => routingCapability,
+      requireConversation: true,
+    }));
+  }
+});
+
+it("N20-1-2 handles four-part Telegram channel topics, positive DM topics, and direct-topic targets", async (t) => {
+  const workspaceDir = makeTempDir("plur1bus-n20-1-2-");
+  t.after(() => rmSync(workspaceDir, { recursive: true, force: true }));
+
+  // 1. Negative four-part :topic: and :direct-topic: match both group and channel sessions.
+  for (const kind of ["group", "channel"]) {
+    for (const marker of ["topic", "direct-topic"]) {
+      const sessionKey = `agent:a:telegram:${kind}:-1001234567890:${marker}:42`;
+      const target = `telegram:-1001234567890:${marker}:42`;
+      const facts = resolveHostCommandRouteFacts({
+        senderId: "42",
+        channel: "telegram",
+        accountId: "default",
+        agentId: "a",
+        sessionKey,
+        from: target,
+        to: target,
+      }, routingCapability);
+      assert.equal(facts.peerKind, kind, `${kind}/${marker}`);
+      assert.equal(facts.parentPeerId, "-1001234567890", `${kind}/${marker}`);
+      assert.equal(facts.threadId, "42", `${kind}/${marker}`);
+      assert.equal(facts.chatKind, "group", `${kind}/${marker}`);
+
+      const registry = createMemoryTurnRouteRegistry({ routingCapability });
+      registry.observeReplyDispatch({
+        runId: `run-${kind}-${marker}`,
+        sessionKey,
+        originatingChannel: "telegram",
+        originatingTo: target,
+        originatingAccountId: "default",
+        originatingThreadId: "42",
+        ctx: {
+          AgentId: "a", SessionKey: sessionKey, AccountId: "default", SenderId: "42",
+          Provider: "telegram", ChatId: "-1001234567890", OriginatingTo: target,
+          MessageThreadId: "42", CommandBody: "hello",
+        },
+      });
+      assert.equal(registry.pendingCount(), 1, `${kind}/${marker}`);
+      const resolved = await resolveHostHookMemoryContext(hookFixture({
+        workspaceDir,
+        runId: `run-${kind}-${marker}`,
+        sessionKey,
+        sessionId: "sess-1",
+        chatId: "-1001234567890",
+        senderId: "42",
+        threadId: "42",
+      }), {
+        routingCapability,
+        turnRoutes: registry,
+        getSessionEntry: async () => ({
+          sessionId: "sess-1",
+          chatType: kind,
+          deliveryContext: { channel: "telegram", accountId: "default", to: target, threadId: "42" },
+          origin: { provider: "telegram", accountId: "default", to: target, threadId: "42" },
+          lastChannel: "telegram",
+          lastAccountId: "default",
+          lastTo: target,
+          lastThreadId: "42",
+        }),
+        accountTopology: buildMemoryAccountTopology({ channels: { telegram: { accounts: { default: {} } } } }),
+      });
+      assert.match(resolved.userPrincipal, /^user:v1:/, `${kind}/${marker}`);
+    }
+  }
+
+  // 2. Positive numeric four-part :topic: and :direct-topic: resolve as direct (including dmScope: "main").
+  const compoundThreadRouting = {
+    ...routingCapability,
+    parseThreadSessionSuffix(value) {
+      const idx = value.lastIndexOf(":thread:");
+      return idx >= 0 ? { baseSessionKey: value.slice(0, idx), threadId: value.slice(idx + 8) } : { baseSessionKey: value, threadId: "" };
+    },
+  };
+  for (const marker of ["topic", "direct-topic"]) {
+    const target = `telegram:55500111:${marker}:64934`;
+    const mainSessionKey = "agent:a:main:thread:55500111:64934";
+    const dmSessionKey = "agent:a:telegram:default:direct:55500111:thread:55500111:64934";
+    for (const sk of [mainSessionKey, dmSessionKey]) {
+      const facts = resolveHostCommandRouteFacts({
+        senderId: "55500111",
+        channel: "telegram",
+        accountId: "default",
+        agentId: "a",
+        sessionKey: sk,
+        from: target,
+        to: target,
+      }, compoundThreadRouting);
+      assert.equal(facts.peerKind, "direct", `${sk}/${marker}`);
+      assert.equal(facts.chatKind, "private", `${sk}/${marker}`);
+      assert.equal(facts.threadId, "64934", `${sk}/${marker}`);
+
+      const registry = createMemoryTurnRouteRegistry({ routingCapability: compoundThreadRouting });
+      registry.observeReplyDispatch({
+        runId: `run-dm-${marker}`,
+        sessionKey: sk,
+        originatingChannel: "telegram",
+        originatingTo: target,
+        originatingAccountId: "default",
+        originatingThreadId: "64934",
+        ctx: {
+          AgentId: "a", SessionKey: sk, AccountId: "default", SenderId: "55500111",
+          Provider: "telegram", ChatId: "55500111", OriginatingTo: target,
+          MessageThreadId: "64934", CommandBody: "hello dm topic",
+        },
+      });
+      assert.equal(registry.pendingCount(), 1, `${sk}/${marker}`);
+      const resolved = await resolveHostHookMemoryContext(hookFixture({
+        workspaceDir,
+        runId: `run-dm-${marker}`,
+        sessionKey: sk,
+        sessionId: "sess-dm",
+        chatId: "55500111",
+        senderId: "55500111",
+      }), {
+        routingCapability: compoundThreadRouting,
+        turnRoutes: registry,
+        getSessionEntry: async () => ({
+          sessionId: "sess-dm",
+          chatType: "direct",
+          deliveryContext: { channel: "telegram", accountId: "default", to: target, threadId: "64934" },
+          origin: { provider: "telegram", accountId: "default", to: target, threadId: "64934" },
+          lastChannel: "telegram",
+          lastAccountId: "default",
+          lastTo: target,
+          lastThreadId: "64934",
+        }),
+        accountTopology: buildMemoryAccountTopology({ channels: { telegram: { accounts: { default: {} } } } }),
+      });
+      assert.match(resolved.userPrincipal, /^user:v1:/, `${sk}/${marker}`);
+    }
+  }
+});
+
+it("N20-1-4 redacts unexpected host/fs error messages in observeReplyDispatch and resolveHostHookPrincipal", async (t) => {
+  const workspaceDir = makeTempDir("plur1bus-n20-1-4-");
+  t.after(() => rmSync(workspaceDir, { recursive: true, force: true }));
+  const secretPath = "/home/alice/private-secret-vault/db.sqlite";
+  const warnings = [];
+  const logger = { warn: (msg) => warnings.push(String(msg)) };
+  const brokenRouting = {
+    ...routingCapability,
+    parseAgentSessionKey: (key) => {
+      if (String(key).includes("trigger-fs-err")) {
+        throw new Error(`ENOENT: no such file or directory, open '${secretPath}'`);
+      }
+      return routingCapability.parseAgentSessionKey(key);
+    },
+  };
+  const registry = createMemoryTurnRouteRegistry({ routingCapability: brokenRouting, logger });
+  const obsKey = "agent:a:telegram:default:direct:55500111:trigger-fs-err";
+  registry.observeReplyDispatch({
+    runId: "r-err",
+    sessionKey: obsKey,
+    ctx: { AgentId: "a", SessionKey: obsKey },
+  });
+  assert.ok(!registry.lastObserve(obsKey).includes(secretPath), registry.lastObserve(obsKey));
+  assert.ok(!registry.explain(obsKey).includes(secretPath), registry.explain(obsKey));
+
+  const res = await resolveHostHookPrincipal(hookFixture({
+    workspaceDir,
+    runId: "r-hook-err",
+    sessionKey: "agent:a:telegram:default:direct:55500111",
+    sessionId: "sess-err",
+    chatId: "55500111",
+    senderId: "55500111",
+  }), {
+    routingCapability,
+    turnRoutes: createMemoryTurnRouteRegistry({ routingCapability, logger }),
+    getSessionEntry: async () => {
+      throw new Error(`SQLITE_BUSY: database locked at ${secretPath}`);
+    },
+    logger,
+  });
+  assert.equal(res.trust, "inferred");
+  assert.ok(warnings.length > 0);
+  assert.ok(warnings.every((line) => !line.includes(secretPath)), warnings.join("\n"));
+});
+
+it("N25-1-1 parses 6-part and 5-part Telegram DM topic session keys and 5-part direct targets", async (t) => {
+  const workspaceDir = makeTempDir("plur1bus-n25-1-1-");
+  t.after(() => rmSync(workspaceDir, { recursive: true, force: true }));
+  const cases = [
+    { sk: "agent:a:telegram:default:direct:55500111:direct-topic:7", accountId: "default", target: "telegram:direct:55500111:direct-topic:7" },
+    { sk: "agent:a:telegram:thread:direct:55500111:topic:7", accountId: "thread", target: "telegram:55500111:topic:7" },
+    { sk: "agent:a:telegram:group:direct:55500111:direct-topic:7", accountId: "group", target: "telegram:dm:55500111:direct-topic:7" },
+    { sk: "agent:a:telegram:direct:55500111:direct-topic:7", accountId: "default", target: "telegram:direct:55500111:direct-topic:7" },
+    { sk: "agent:a:telegram:direct:55500111:topic:7", accountId: "default", target: "telegram:direct:55500111:topic:7" },
+  ];
+  for (const { sk, accountId, target } of cases) {
+    // Operator direct-session routes stay top-level (no topic/thread suffix).
+    assert.equal(describeDirectSessionRoute(sk, routingCapability), null, sk);
+
+    const facts = resolveHostCommandRouteFacts({
+      agentId: "a",
+      sessionKey: sk,
+      channel: "telegram",
+      accountId,
+      senderId: "55500111",
+      from: target,
+      to: target,
+    }, routingCapability);
+    assert.equal(facts.peerKind, "direct", sk);
+    assert.equal(facts.chatKind, "private", sk);
+    assert.equal(facts.parentPeerId, "55500111", sk);
+    assert.equal(facts.threadId, "7", sk);
+    assert.equal(facts.accountId, accountId, sk);
+
+    const registry = createMemoryTurnRouteRegistry({ routingCapability });
+    registry.observeReplyDispatch({
+      runId: `run-${accountId}-${sk}`,
+      sessionKey: sk,
+      originatingChannel: "telegram",
+      originatingTo: target,
+      originatingAccountId: accountId,
+      originatingThreadId: "7",
+      ctx: {
+        AgentId: "a", SessionKey: sk, AccountId: accountId, SenderId: "55500111",
+        Provider: "telegram", ChatId: "55500111", OriginatingTo: target,
+        MessageThreadId: "7", CommandBody: "hello",
+      },
+    });
+    assert.equal(registry.pendingCount(), 1, sk);
+    const resolved = await resolveHostHookMemoryContext(hookFixture({
+      workspaceDir,
+      runId: `run-${accountId}-${sk}`,
+      sessionKey: sk,
+      sessionId: "sess-n25",
+      chatId: "55500111",
+      senderId: "55500111",
+      accountId,
+      threadId: "7",
+    }), {
+      routingCapability,
+      turnRoutes: registry,
+      getSessionEntry: async () => ({
+        sessionId: "sess-n25",
+        chatType: "direct",
+        deliveryContext: { channel: "telegram", accountId, to: target, threadId: "7" },
+        origin: { provider: "telegram", accountId, to: target, threadId: "7" },
+        lastChannel: "telegram",
+        lastAccountId: accountId,
+        lastTo: target,
+        lastThreadId: "7",
+      }),
+      accountTopology: buildMemoryAccountTopology({ channels: { telegram: { accounts: { [accountId]: {} } } } }),
+    });
+    assert.match(resolved.userPrincipal, /^user:v1:/, sk);
+  }
+
+  // Negative direct peers remain rejected in 5-part targets and 6-/5-part DM topic session keys.
+  for (const badSk of [
+    "agent:a:telegram:default:direct:-100123:topic:7",
+    "agent:a:telegram:direct:-100123:direct-topic:7",
+  ]) {
+    assert.equal(describeDirectSessionRoute(badSk, routingCapability), null, badSk);
+  }
+  assert.throws(() => resolveHostCommandRouteFacts({
+    agentId: "a",
+    sessionKey: "agent:a:main",
+    channel: "telegram",
+    senderId: "55500111",
+    from: "telegram:direct:-100123:topic:7",
+    to: "telegram:direct:-100123:topic:7",
+  }, routingCapability), /invalid Telegram direct peer/);
+});
+
+it("N26-1-2 rejects trailing empty :direct-topic:, :topic:, and :thread: segments in session keys", () => {
+  // Mirrors OpenClaw's parseThreadSessionSuffix, which strips `:thread:` even when the trailing id is empty.
+  const sdkLikeRouting = Object.freeze({
+    ...routingCapability,
+    parseThreadSessionSuffix(value) {
+      const idx = value.lastIndexOf(":thread:");
+      if (idx === -1) return { baseSessionKey: value, threadId: undefined };
+      const id = value.slice(idx + ":thread:".length);
+      return { baseSessionKey: value.slice(0, idx), threadId: id || undefined };
+    },
+  });
+  const malformedKeys = [
+    "agent:a:telegram:default:direct:55500111:direct-topic:",
+    "agent:a:telegram:default:direct:55500111:topic:",
+    "agent:a:telegram:direct:55500111:direct-topic:",
+    "agent:a:telegram:direct:55500111:topic:",
+    "agent:a:telegram:group:-100123:topic:",
+    "agent:a:telegram:default:direct:55500111:thread:",
+    "agent:a:discord:default:direct:123456:thread:",
+    "agent:a:telegram:default:direct:55500111:",
+    "agent:a:telegram::direct:55500111",
+  ];
+  for (const cap of [routingCapability, sdkLikeRouting]) {
+    for (const sk of malformedKeys) {
+      assert.equal(describeDirectSessionRoute(sk, cap), null, sk);
+      assert.throws(() => resolveHostCommandRouteFacts({
+        agentId: "a",
+        sessionKey: sk,
+        channel: sk.includes(":discord:") ? "discord" : "telegram",
+        accountId: "default",
+        senderId: "55500111",
+        from: sk.includes(":discord:") ? "discord:123456" : "telegram:55500111",
+      }, cap), /unsupported|invalid|missing/, sk);
+    }
+  }
+});
+
+it("N28-3-1/N29-3-2: shared agents do not shadow independent workspace identities", async (t) => {
+  const { homedir } = await import("node:os");
+  const root = makeTempDir("alias-");
+  for (const key of ["HOME", "USERPROFILE"]) {
+    const original = process.env[key];
+    process.env[key] = root;
+    t.after(() => {
+      if (original === undefined) delete process.env[key];
+      else process.env[key] = original;
+    });
+  }
+  for (const dir of ["vault-a", "vault-b"]) mkdirSync(join(root, dir));
+  const workspaces = [
+    { workspace_id: "lab", agent_id: "main", path: "  ~/vault-a  " },
+    { workspace_id: "studio", agent_id: "main", path: "  ", workspace: join(homedir(), "vault-b") },
+  ];
+  const cfg = { obsidianBridge: { workspaces } };
+  const build = () => buildMemoryWorkspaceAliases(cfg, buildNeoWorkspaceAliases(cfg));
+  const workspaceAliases = build();
+  for (const [dir, key] of [["vault-a", "lab"], ["vault-b", "studio"]]) {
+    const workspaceDir = join(homedir(), dir);
+    const ctx = resolveMemoryRequestContext({ agentId: "main", workspaceDir }, { workspaceAliases });
+    assert.equal(ctx.workspaceIdentity, "workspace:v1:" + key);
+  }
+  for (const workspace of workspaces) workspace.aliases = ["explicit"];
+  assert.throws(build, /conflicting workspace alias declaration/);
 });

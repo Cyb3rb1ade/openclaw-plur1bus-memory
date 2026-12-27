@@ -5,7 +5,7 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EmotionalState } from "../lib/emotional-state.js";
@@ -183,6 +183,22 @@ describe("Pool-Temperamente", () => {
   it("moodInfluence wird an alle States durchgereicht", () => {
     const pool = createEmotionalStatePool({ moodInfluence: 0.4 });
     assert.ok(Math.abs(pool.get("irgendwer").moodInfluence - 0.4) < 1e-9);
+  });
+
+  it("lädt im geteilten Workspace nur die eigene Stimmung", (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "emo-shared-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const file = join(dir, ".emotional-state.json");
+    const donor = createEmotionalStatePool().get("a");
+    for (let i = 0; i < 3; i += 1) donor.applyEmotionScore({ anger: 1, emotionalIntensity: 1 });
+    writeFileSync(file, JSON.stringify({ agentId: "a", state: donor.serializeState() }));
+    const other = createEmotionalStatePool().get("b");
+    const calm = other.snapshot().anger;
+    assert.strictEqual(other.hydrateOnce(file), false);
+    assert.ok(Math.abs(other.snapshot().anger - calm) < 0.01);
+    assert.strictEqual(createEmotionalStatePool().get("a").hydrateOnce(file), true);
+    writeFileSync(file, JSON.stringify({ state: donor.serializeState() }));
+    assert.strictEqual(createEmotionalStatePool().get("b").hydrateOnce(file), true, "alte Dateien ohne agentId gelten weiter");
   });
 
   it("Presets existieren vollständig", () => {

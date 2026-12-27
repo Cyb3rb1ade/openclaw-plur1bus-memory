@@ -8,6 +8,7 @@ import { registerReminderDelivery, reminderTelegramTarget } from "../adapter/ope
 import { channelIdentityUserPrincipal } from "../lib/memory-request-context.js";
 import { claimTelegramDispatch } from "../lib/reminder-store.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
+import { refusedSends, unclearSends } from "./helpers/telegram-send-errors.js";
 
 const start = Date.parse("2026-03-03T08:00:00Z");
 const minute = 60_000;
@@ -65,7 +66,7 @@ function fixture(rows, send = async () => {}) {
         const expectedAttempt = /lastDispatchAttemptAt = (\d+)/.exec(where)?.[1];
         const expectedCount = /dispatchCount = (\d+)/.exec(where)?.[1];
         const row = rows.find(candidate => candidate.id === id);
-        if (!row || row.reminderStatus !== expectedStatus
+        if (!row || (expectedStatus ? row.reminderStatus !== expectedStatus : values.reminderStatus !== "cancelled")
           || (expectedAttempt !== undefined && String(row.lastDispatchAttemptAt) !== expectedAttempt)
           || (expectedCount !== undefined && String(row.dispatchCount) !== expectedCount)) return { rowsUpdated: 0 };
         Object.assign(row, values);
@@ -79,7 +80,7 @@ function fixture(rows, send = async () => {}) {
     withWriteDb: (_agent, run) => run(db),
   };
   const baseDbPath = join(makeTempDir("reminder-telegram-"), "db");
-  function attach({ cfg = {}, hostConfig = config, automaticWorkspacePolicyDecision, interactive = false } = {}) {
+  function attach({ cfg = {}, hostConfig = config, automaticWorkspacePolicyDecision, interactive = false, beforeLoad } = {}) {
     const hooks = new Map();
     let service;
     const api = {
@@ -89,7 +90,8 @@ function fixture(rows, send = async () => {}) {
       registerService: (value) => { service = value; },
       runtime: { channel: { outbound: { async loadAdapter(channel) {
         assert.equal(channel, "telegram");
-        return { sendPayload: async (args) => { calls.push(args); await send(args); } };
+        if (beforeLoad) await beforeLoad();
+        return { sendPayload: async (args) => { calls.push(args); return await send(args); } };
       } } } },
     };
     const delivery = registerReminderDelivery({
@@ -183,6 +185,7 @@ test("gateway schedules the earliest row, reacts to a saved row and sends only o
   assert.deepEqual(f.calls[0], {
     cfg: config, to: "42", accountId: "fixture-bot", text: "⏰ Erinnerung: Bitte die Lampe im Flur prüfen",
     payload: { text: "⏰ Erinnerung: Bitte die Lampe im Flur prüfen" },
+    formatting: { parseMode: "HTML" },
   });
   assert.equal(saved.reminderStatus, "dispatched");
   assert.equal(saved.dispatchedAt, start + 40_000);
@@ -201,7 +204,7 @@ test("gateway schedules the earliest row, reacts to a saved row and sends only o
 
 test("failed sends retry at two-minute intervals, at most three attempts in all", async () => {
   const row = reminder();
-  const f = fixture([row], async () => { throw new Error("fictional rejected reminder text"); });
+  const f = fixture([row], async () => ({ ok: false }));
   const plugin = f.attach({ cfg: { language: "en" } });
   plugin.start();
   for (const attempt of [1, 2, 3]) {
@@ -239,7 +242,7 @@ test("the first Telegram attempt includes exactly 120 minutes and leaves older p
 test("after a long outage, restart skips first attempts and resumes a previously started retry", async () => {
   const unsent = reminder({ remindAt: start + minute });
   const started = reminder();
-  const f = fixture([unsent, started], async () => { throw new Error("fixture rejection"); });
+  const f = fixture([unsent, started], async () => ({ outcome: "not_sent" }));
   const original = f.attach();
   original.start();
   await f.advance(start);
@@ -268,13 +271,15 @@ test("zero disables the first-attempt age limit", async () => {
   await plugin.stop();
 });
 
-test("a persisted claim cannot be repeated by another runner or after restart", async () => {
+test("a persisted transport start cannot be repeated by another runner or after restart", async () => {
   const row = reminder();
   const stale = { ...row };
   const f = fixture([row]);
   const claims = await Promise.all([claimTelegramDispatch(f.db, stale, start), claimTelegramDispatch(f.db, stale, start)]);
   assert.equal(claims.filter(Boolean).length, 1);
   assert.equal(row.reminderStatus, "dispatching");
+  const { beginTelegramTransport } = await import("../lib/reminder-store.js");
+  assert.equal(await beginTelegramTransport(f.db, claims.find(Boolean)), true);
   const original = f.attach();
   original.start();
   await f.advance(start);
@@ -351,4 +356,208 @@ test("five-minute reconciliation cancels expired R4 questions even in prompt mod
   assert.equal(legacy.reminderStatus, "pending_confirmation");
   assert.equal(f.calls.length, 0);
   await plugin.stop();
+});
+
+test("V1-10 reminders match the normalized host bot and reject colliding accounts", () => {
+  const cfg = { bindings: [{ agentId, match: { channel: "telegram", accountId: "Fixture-Bot" } }] };
+  assert.deepEqual(reminderTelegramTarget(reminder(), agentId, cfg), { to: "42", accountId: "fixture-bot" });
+  cfg.channels = { telegram: { accounts: { "Fixture-Bot": {}, "fixture-bot": {} } } };
+  assert.equal(reminderTelegramTarget(reminder(), agentId, cfg), null);
+});
+
+test("N15-1-6 reminders resolve account named thread with :topic: suffix", () => {
+  const cfg = { bindings: [{ agentId, match: { channel: "telegram", accountId: "thread" } }] };
+  const row = reminder({
+    sessionKey: `agent:${agentId}:telegram:thread:direct:42:topic:7`,
+    ownerUserId: channelIdentityUserPrincipal("telegram", "42", "thread"),
+  });
+  assert.deepEqual(reminderTelegramTarget(row, agentId, cfg), { to: "42", accountId: "thread" });
+});
+
+test("N26-1-1 reminder Telegram delivery treats not_sent, ok:false, and false receipts as failed instead of delivered", async () => {
+  for (const receipt of [{ outcome: "not_sent" }, { ok: false }, false]) {
+    const row = reminder();
+    const f = fixture([row], async () => receipt);
+    const plugin = f.attach();
+    plugin.start();
+    await f.advance(start);
+    assert.equal(f.calls.length, 1, JSON.stringify(receipt));
+    assert.equal(row.reminderStatus, "failed", JSON.stringify(receipt));
+    assert.equal(row.dispatchCount, 1, JSON.stringify(receipt));
+    assert.ok(f.warnings.includes("plur1bus-reminder: code=telegram_send_failed"), JSON.stringify(receipt));
+    await plugin.stop();
+  }
+});
+
+for (const mode of ["success", "zero", "unbound"]) test("N38-2-3 late claim " + mode, async () => {
+  const { TimeoutError } = await import("../lib/with-timeout.js");
+  const row = reminder();
+  const f = fixture([row]);
+  const hostConfig = { bindings: [binding] };
+  const service = f.attach({ hostConfig });
+  const update = f.db.table.update;
+  if (mode === "zero") f.db.table.update = async () => ({ rowsUpdated: 0 });
+  f.db._write = async (op, label) => {
+    if (label !== "MemoryDB.reminder.claimTelegram") return op;
+    if (mode === "unbound") hostConfig.bindings = [];
+    throw new TimeoutError(label, 1, op);
+  };
+  try {
+    service.start();
+    await f.advance(start);
+    assert.equal(f.calls.length, mode === "success" ? 1 : 0);
+    assert.equal(row.reminderStatus, mode === "success" ? "dispatched" : "scheduled");
+    assert.equal(Number(row.dispatchCount || 0), mode === "success" ? 1 : 0);
+    if (mode === "unbound") {
+      hostConfig.bindings = [binding];
+      f.db.table.update = update;
+      f.db._write = op => op;
+      await f.advance(start + 300000);
+      assert.equal(f.calls.length, 1);
+    }
+  } finally { await service.stop(); }
+});
+
+for (const stage of ["loading", "sending"]) test("N39-2-1 stopping while " + stage + " only releases unstarted attempts", async () => {
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  const pause = async () => { entered.resolve(); await resume.promise; };
+  const row = reminder();
+  const f = fixture([row], async () => {
+    if (stage === "sending") {
+      await pause();
+      throw new DOMException("unknown", "AbortError");
+    }
+  });
+  const old = f.attach({ beforeLoad: stage === "loading" ? pause : undefined });
+  old.start();
+  const pending = f.advance(start);
+  await entered.promise;
+  const stopped = old.service.stop();
+  resume.resolve();
+  await Promise.all([pending, stopped]);
+  assert.equal(row.reminderStatus, stage === "loading" ? "scheduled" : "dispatching");
+  assert.equal(f.calls.length, stage === "loading" ? 0 : 1);
+  const next = f.attach();
+  try {
+    next.service.start();
+    await f.advance(start + 300000);
+    assert.equal(f.calls.length, 1);
+    assert.equal(row.reminderStatus, stage === "loading" ? "dispatched" : "dispatching");
+  } finally { await next.stop(); }
+});
+
+test("N40-2-2 cancellation during adapter loading prevents transport", async () => {
+  const { cancelReminder } = await import("../lib/reminder-store.js");
+  const row = reminder();
+  const f = fixture([row]);
+  const plugin = f.attach({ beforeLoad: async () => {
+    assert.equal(row.reminderStatus, "dispatching");
+    assert.equal(await cancelReminder(f.db, row.id, { requireActive: true }), true);
+  } });
+  try {
+    plugin.start();
+    await f.advance(start);
+    assert.equal(row.reminderStatus, "cancelled");
+    assert.equal(f.calls.length, 0);
+  } finally { await plugin.stop(); }
+});
+
+test("N40-2-2 only a current, uncancelled attempt can start transport once in LanceDB", async t => {
+  const { MemoryDB } = await import("../engine/store/memory-db.js");
+  const { beginTelegramTransport, cancelReminder } = await import("../lib/reminder-store.js");
+  const db = new MemoryDB(join(makeTempDir("transport-"), "main"), 2);
+  t.after(() => db.shutdown());
+  for (const cancelled of [true, false]) {
+    const row = reminder({ vector: [1, 0], category: "fact" });
+    await db.store(row);
+    const claim = await claimTelegramDispatch(db, row, start);
+    assert.ok(claim);
+    assert.equal(await beginTelegramTransport(db, { ...claim, timestamp: start - 1 }), false);
+    assert.equal(await beginTelegramTransport(db, { ...claim, count: 2 }), false);
+    if (cancelled) assert.equal(await cancelReminder(db, row.id, { requireActive: true }), true);
+    assert.equal(await beginTelegramTransport(db, claim), !cancelled);
+    assert.equal(await beginTelegramTransport(db, claim), false);
+  }
+});
+
+test("N41-2-2 a restart resumes only a proven unstarted transport using the same attempt", async () => {
+  const row = reminder();
+  const f = fixture([row]);
+  const claim = await claimTelegramDispatch(f.db, { ...row }, start);
+  const service = f.attach();
+  try {
+    service.start();
+    await f.advance(start + 600000);
+    assert.equal(f.calls.length, 1);
+    assert.equal(row.dispatchCount, claim.count);
+    assert.equal(row.lastDispatchAttemptAt, claim.timestamp);
+    assert.equal(row.reminderStatus, "dispatched");
+    assert.ok(f.scans.length > 0);
+  } finally { await service.stop(); }
+});
+
+test("N41-2-2 resume an abandoned claim once and only on its recorded route in LanceDB", async t => {
+  const { MemoryDB } = await import("../engine/store/memory-db.js");
+  const { beginTelegramTransport, listTelegramDispatchCandidates, nextTelegramAttemptAt, finishTelegramDispatch } = await import("../lib/reminder-store.js");
+  const db = new MemoryDB(join(makeTempDir("transport-resume-"), "main"), 2);
+  t.after(() => db.shutdown());
+  const row = reminder({ vector: [1, 0], category: "fact" });
+  await db.store(row);
+  const original = await claimTelegramDispatch(db, row, start);
+  const list = () => listTelegramDispatchCandidates(db, agentId, { firstAttemptNotBefore: start + 1 });
+  const [reservation] = await list();
+  assert.ok(reservation);
+  const now = nextTelegramAttemptAt(reservation);
+  assert.equal(now, start + 2 * minute);
+  assert.equal(await claimTelegramDispatch(db, reservation, now - 1), null);
+  const resume = await claimTelegramDispatch(db, reservation, now);
+  const stale = await claimTelegramDispatch(db, { ...reservation, sessionKey: sessionKey + "0" }, now);
+  assert.equal(await beginTelegramTransport(db, stale), false);
+  assert.equal(await beginTelegramTransport(db, resume), true);
+  assert.equal(await beginTelegramTransport(db, original), false);
+  await finishTelegramDispatch(db, original, { sent: false, now });
+  assert.equal((await db.getById(row.id)).reminderStatus, "dispatching");
+  assert.deepEqual(await list(), []);
+  await finishTelegramDispatch(db, resume, { sent: true, now });
+  assert.equal((await db.getById(row.id)).reminderStatus, "dispatched");
+});
+
+test("A7 an untyped exception after handoff never schedules a second Telegram send", async () => {
+  const row = reminder();
+  const f = fixture([row], async () => { throw new Error("transport lost"); });
+  const service = f.attach();
+  service.start();
+  try {
+    await f.advance(start + 10 * minute);
+    assert.equal(f.calls.length, 1);
+    assert.equal(row.reminderStatus, "dispatching");
+    assert.equal(row.dispatchedAt, 0);
+  } finally { await service.stop(); }
+});
+
+for (const [name, error] of Object.entries(refusedSends)) test("R-13-0 a send Telegram refused is retried and then left to the prompt: " + name, async () => {
+  const { reminderState } = await import("../lib/reminder-lifecycle.js");
+  const row = reminder();
+  const f = fixture([row], async () => { throw error; });
+  const service = f.attach();
+  service.start();
+  try {
+    await f.advance(start);
+    assert.deepEqual([f.calls.length, row.reminderStatus, row.nextDispatchAttemptAt], [1, "failed", start + 2 * minute]);
+    await f.advance(start + 30 * minute);
+    assert.deepEqual([f.calls.length, row.reminderStatus, row.nextDispatchAttemptAt], [3, "failed", 0]);
+    assert.equal(reminderState(row, { now: start + 30 * minute }).local, "present");
+  } finally { await service.stop(); }
+});
+
+for (const [name, error] of Object.entries(unclearSends)) test("R-13-0 a send that may have arrived is never repeated: " + name, async () => {
+  const row = reminder();
+  const f = fixture([row], async () => { throw error; });
+  const service = f.attach();
+  service.start();
+  try {
+    await f.advance(start + 30 * minute);
+    assert.deepEqual([f.calls.length, row.reminderStatus, row.dispatchedAt], [1, "dispatching", 0]);
+    assert.deepEqual(f.warnings, ["plur1bus-reminder: code=telegram_outcome_unknown"]);
+  } finally { await service.stop(); }
 });

@@ -169,7 +169,7 @@ test("backward ERSETZT inserts and marks immediate predecessor on DE/EN history 
   const autoPresent = await applySupersession(baseline, {
     ...baseOpts,
     query: "Auf welchem Port läuft der Server?",
-    config: resolveSupersessionConfig({ mode: "on" }),
+    config: resolveSupersessionConfig({ mode: "on", timeoutMs: 2000 }),
   });
   assert.strictEqual(autoPresent.results, baseline);
   assert.equal(autoPresent.inserted, 0);
@@ -179,7 +179,7 @@ test("backward ERSETZT inserts and marks immediate predecessor on DE/EN history 
   const autoDe = await applySupersession(baseline, {
     ...baseOpts,
     query: "Was galt vorher beim Server-Port?",
-    config: resolveSupersessionConfig({ mode: "on" }),
+    config: resolveSupersessionConfig({ mode: "on", timeoutMs: 2000 }),
   });
   assert.equal(autoDe.inserted, 1);
   assert.equal(autoDe.marked, 1);
@@ -191,7 +191,7 @@ test("backward ERSETZT inserts and marks immediate predecessor on DE/EN history 
   const autoEn = await applySupersession(baseline, {
     ...baseOpts,
     query: "What changed with the port before?",
-    config: resolveSupersessionConfig({ mode: "on" }),
+    config: resolveSupersessionConfig({ mode: "on", timeoutMs: 2000 }),
   });
   assert.deepEqual(autoEn.results.map(r => r.entry.id), [b.id, a.id]);
   assert.equal(autoEn.results[1].replacement.id, b.id);
@@ -200,7 +200,7 @@ test("backward ERSETZT inserts and marks immediate predecessor on DE/EN history 
   const always = await applySupersession(baseline, {
     ...baseOpts,
     query: "Welcher Port gilt?",
-    config: resolveSupersessionConfig({ mode: "on", predecessorMode: "always" }),
+    config: resolveSupersessionConfig({ mode: "on", timeoutMs: 2000, predecessorMode: "always" }),
   });
   assert.deepEqual(always.results.map(r => r.entry.id), [b.id, a.id]);
 
@@ -208,7 +208,7 @@ test("backward ERSETZT inserts and marks immediate predecessor on DE/EN history 
   const off = await applySupersession(baseline, {
     ...baseOpts,
     query: "Was galt vorher?",
-    config: resolveSupersessionConfig({ mode: "on", predecessorMode: "off" }),
+    config: resolveSupersessionConfig({ mode: "on", timeoutMs: 2000, predecessorMode: "off" }),
   });
   assert.strictEqual(off.results, baseline);
 
@@ -216,7 +216,7 @@ test("backward ERSETZT inserts and marks immediate predecessor on DE/EN history 
   const bothPresent = await applySupersession([baseline[0], { entry: a, score: 0.7 }], {
     ...baseOpts,
     query: "Was galt vorher?",
-    config: resolveSupersessionConfig({ mode: "on" }),
+    config: resolveSupersessionConfig({ mode: "on", timeoutMs: 2000 }),
   });
   assert.equal(bothPresent.inserted, 0);
   assert.deepEqual(bothPresent.results.map(r => r.entry.id), [b.id, a.id]);
@@ -294,7 +294,7 @@ test("WIDERSPRICHT renders conflict attribute only when counterpart is present i
   // maxInserted: 0 and m2 not in baseline -> m1 must NOT get conflictWith.
   const noSlot = await applySupersession(baseline, {
     ...opts,
-    config: resolveSupersessionConfig({ mode: "on", maxInserted: 0 }),
+    config: resolveSupersessionConfig({ mode: "on", timeoutMs: 2000, maxInserted: 0 }),
   });
   assert.equal(noSlot.inserted, 0);
   assert.equal(noSlot.marked, 0);
@@ -303,7 +303,7 @@ test("WIDERSPRICHT renders conflict attribute only when counterpart is present i
   // Reverse direction (m2 in baseline, m1 inserted): both marked symmetrically.
   const rev = await applySupersession([{ entry: m2, score: 0.9 }], {
     ...opts,
-    config: resolveSupersessionConfig({ mode: "on", maxInserted: 1 }),
+    config: resolveSupersessionConfig({ mode: "on", timeoutMs: 2000, maxInserted: 1 }),
   });
   assert.equal(rev.inserted, 1);
   assert.equal(rev.marked, 2);
@@ -361,7 +361,7 @@ test("newer UNABHÄNGIG or low-confidence verdicts cleanly override earlier ERSE
     sessionKey,
     namespace: "",
     query: "Was galt vorher?",
-    config: resolveSupersessionConfig({ mode: "on", predecessorMode: "always" }),
+    config: resolveSupersessionConfig({ mode: "on", timeoutMs: 2000, predecessorMode: "always" }),
     withReader: fn => { readerCalls++; return fn(id => rows.get(id)); },
   });
   assert.equal(readerCalls, 0);
@@ -399,7 +399,7 @@ test("hash mismatch, ACL denial, foreign chat, expired row, and BRANCH_LIMIT blo
     sessionKey,
     namespace: "",
     query: "Was galt vorher?",
-    config: resolveSupersessionConfig({ mode: "on", predecessorMode: "always", maxInserted: 5 }),
+    config: resolveSupersessionConfig({ mode: "on", timeoutMs: 2000, predecessorMode: "always", maxInserted: 5 }),
     withReader: fn => fn(id => rows.get(id)),
     logger: { debug() {} },
   });
@@ -424,7 +424,7 @@ test("hash mismatch, ACL denial, foreign chat, expired row, and BRANCH_LIMIT blo
     memoryCtx,
     sessionKey,
     namespace: "",
-    config: resolveSupersessionConfig({ mode: "on" }),
+    config: resolveSupersessionConfig({ mode: "on", timeoutMs: 2000 }),
     withReader: fn => fn(id => branchRows.get(id)),
     logger: { debug() {} },
   });
@@ -462,7 +462,7 @@ test("ERGÄNZT fills only remaining maxInserted slots after ERSETZT and WIDERSPR
   // maxInserted = 1: ERSETZT on hit2 takes priority over WIDERSPRICHT and ERGÄNZT on hit1.
   const cap1 = await applySupersession(baseline, {
     ...baseOpts,
-    config: resolveSupersessionConfig({ mode: "on", maxInserted: 1 }),
+    config: resolveSupersessionConfig({ mode: "on", timeoutMs: 2000, maxInserted: 1 }),
   });
   assert.equal(cap1.inserted, 1);
   assert.deepEqual(cap1.results.map(r => r.entry.id), [hit1.id, rep2.id, hit2.id]);
@@ -472,7 +472,7 @@ test("ERGÄNZT fills only remaining maxInserted slots after ERSETZT and WIDERSPR
   // maxInserted = 2: ERSETZT (rep2) + WIDERSPRICHT (con1) take both slots; ERGÄNZT (sup1) still waits.
   const cap2 = await applySupersession(baseline, {
     ...baseOpts,
-    config: resolveSupersessionConfig({ mode: "on", maxInserted: 2 }),
+    config: resolveSupersessionConfig({ mode: "on", timeoutMs: 2000, maxInserted: 2 }),
   });
   assert.equal(cap2.inserted, 2);
   assert.deepEqual(cap2.results.map(r => r.entry.id), [hit1.id, con1.id, rep2.id, hit2.id]);
@@ -482,7 +482,7 @@ test("ERGÄNZT fills only remaining maxInserted slots after ERSETZT and WIDERSPR
   // maxInserted = 3: remaining third slot is filled by ERGÄNZT (sup1) with source supersession-supplement.
   const cap3 = await applySupersession(baseline, {
     ...baseOpts,
-    config: resolveSupersessionConfig({ mode: "on", maxInserted: 3 }),
+    config: resolveSupersessionConfig({ mode: "on", timeoutMs: 2000, maxInserted: 3 }),
   });
   assert.equal(cap3.inserted, 3);
   assert.deepEqual(cap3.results.map(r => r.entry.id), [hit1.id, con1.id, sup1.id, rep2.id, hit2.id]);
@@ -491,7 +491,7 @@ test("ERGÄNZT fills only remaining maxInserted slots after ERSETZT and WIDERSPR
   // includeSupplements: false suppresses ERGÄNZT even when slots are available.
   const noSup = await applySupersession(baseline, {
     ...baseOpts,
-    config: resolveSupersessionConfig({ mode: "on", maxInserted: 3, includeSupplements: false }),
+    config: resolveSupersessionConfig({ mode: "on", timeoutMs: 2000, maxInserted: 3, includeSupplements: false }),
   });
   assert.equal(noSup.inserted, 2);
   assert.deepEqual(noSup.results.map(r => r.entry.id), [hit1.id, con1.id, rep2.id, hit2.id]);
@@ -499,7 +499,7 @@ test("ERGÄNZT fills only remaining maxInserted slots after ERSETZT and WIDERSPR
   // includeContradictions: false suppresses WIDERSPRICHT and frees slot 2 for ERGÄNZT.
   const noCon = await applySupersession(baseline, {
     ...baseOpts,
-    config: resolveSupersessionConfig({ mode: "on", maxInserted: 2, includeContradictions: false }),
+    config: resolveSupersessionConfig({ mode: "on", timeoutMs: 2000, maxInserted: 2, includeContradictions: false }),
   });
   assert.equal(noCon.inserted, 2);
   assert.deepEqual(noCon.results.map(r => r.entry.id), [hit1.id, sup1.id, rep2.id, hit2.id]);
@@ -528,7 +528,7 @@ test("ERGÄNZT works in both directions and returns updated results even when ma
     memoryCtx,
     sessionKey,
     namespace: "",
-    config: resolveSupersessionConfig({ mode: "on", maxInserted: 1 }),
+    config: resolveSupersessionConfig({ mode: "on", timeoutMs: 2000, maxInserted: 1 }),
     withReader: fn => fn(id => rows.get(id)),
   };
 

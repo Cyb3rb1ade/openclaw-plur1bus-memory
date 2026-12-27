@@ -6,7 +6,10 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { makeTempDir } from "./helpers/temp-dir.js";
+import { planGlobalInjectBudget } from "../lib/inject-budget.js";
 
 import {
   ADAPTIVE_WIDTH_DEFAULTS,
@@ -464,8 +467,8 @@ describe("prompt block formatting & assembler maxExpandedChars", () => {
     assert.doesNotMatch(off, /memory_expand/);
   });
 
-  it("prompt assembler raises memoriesMaxChars up to globalInjectMaxChars when adaptiveWidth widens", async () => {
-    const buildAssembler = (adaptiveWidthCfg, globalInjectMaxChars = 30_000) => {
+  describe("prompt assembly", () => {
+    const buildAssembler = (adaptiveWidthCfg, globalInjectMaxChars = 30_000, probe = null) => {
       const longMemories = Array.from({ length: 24 }, (_, i) => ({
         entry: makeRow(i + 1, `Detailed evidence record ${i + 1}: ` + "alpha beta gamma ".repeat(45)),
         score: 0.9 - i * 0.015,
@@ -474,8 +477,13 @@ describe("prompt block formatting & assembler maxExpandedChars", () => {
       }));
       const fakeDb = {
         init: async () => true,
-        table: {},
-        getById: async () => null,
+        table: {
+          countRows: async where => {
+            if (probe) probe.queries.push(where);
+            return 0;
+          },
+        },
+        getByIds: async () => new Map(),
       };
       const emotionalPool = new Map([["main", {
         configureTimedMood() {},
@@ -506,7 +514,10 @@ describe("prompt block formatting & assembler maxExpandedChars", () => {
           temporalContext: { enabled: false },
           recallHedging: { enabled: false },
         },
-        host: { logger: quietLogger(), stateDir: "/tmp/nonexistent-plur1bus-state", events: { emit() {} } },
+        host: {
+          logger: { ...quietLogger(), warn: message => probe?.warnings?.push(message) },
+          stateDir: "/tmp/nonexistent-plur1bus-state", events: { emit() {} },
+        },
         pool: {
           withWriteDb: async (_agentId, fn) => fn(fakeDb),
           withReadOnlyReadDbs: async (_agentId, fn) => fn([{ namespace: null, sourceKind: "private", db: fakeDb }]),
@@ -520,7 +531,10 @@ describe("prompt block formatting & assembler maxExpandedChars", () => {
         workspacePolicyGuard: { automatic: () => ({ allowed: true }), decision: () => ({ allowed: true }) },
         runtimeScheduler: {
           config: { recallTimeoutMs: 5_000, recallCacheTtlMs: 0 },
-          runRecall: async (meta, fn) => ({ ok: true, value: await fn(meta.signal, meta.phaseTimer) }),
+          runRecall: async (meta, fn) => {
+            if (probe) probe.keys.push(meta.cacheKey);
+            return { ok: true, value: await fn(meta.signal, meta.phaseTimer) };
+          },
         },
         checkpointStore: { getLastCompactionAt: () => null },
         resolveRuntimeRecallBudget: () => 12,
@@ -568,7 +582,7 @@ describe("prompt block formatting & assembler maxExpandedChars", () => {
         namespaceLayout: { recallReadNamespaces: [] },
         memoryWorkspaceAliases: Object.freeze({ paths: Object.freeze([]), aliases: Object.freeze([]) }),
         gcEnabled: false,
-        replyOutcomeEnabled: false,
+        replyOutcomeEnabled: Boolean(probe),
         replyOutcomeDynamics: { kick() {} },
         replyOutcomeMaxMemoryIds: 10,
         replyOutcomeMaxAssistantChars: 200,
@@ -601,9 +615,9 @@ describe("prompt block formatting & assembler maxExpandedChars", () => {
       });
     };
 
-    const run = (cfg, globalCap) => buildAssembler(cfg, globalCap)(
-      { prompt: "scattered question", messages: [] },
-      { agentId: "main", sessionKey: "agent:main:telegram:default:direct:1" },
+    const run = (cfg, globalCap, probe, prompt = "scattered question") => buildAssembler(cfg, globalCap, probe)(
+      { prompt, messages: [] },
+      { agentId: "main", sessionKey: "agent:main:telegram:default:direct:1", workspaceDir: probe?.dir },
       {
         signal: new AbortController().signal,
         agentContext: { origin: "user", background: false },
@@ -615,22 +629,50 @@ describe("prompt block formatting & assembler maxExpandedChars", () => {
       },
     );
 
-    const offRes = await run({ mode: "off" }, 30_000);
-    const shadowRes = await run({ mode: "shadow" }, 30_000);
-    const onRes = await run({ mode: "on", maxExpandedChars: 26_000 }, 30_000);
-    const cappedRes = await run({ mode: "on", maxExpandedChars: 50_000 }, 20_000);
+    it("still reads due reminders when the activity stamp is busy", async () => {
+      const probe = { keys: [], queries: [], warnings: [], dir: makeTempDir("busy-") };
+      writeFileSync(join(probe.dir, "run-state.json.lock"), "busy");
+      await run({ mode: "off" }, 5000, probe);
+      assert.ok(probe.warnings.some(line => line.includes("code=activity_failed")));
+      assert.ok(probe.queries.some(where => where.includes("remindAt")));
+    });
 
-    const offMem = offRes.blocks.find((b) => b.name === "memories").text;
-    const shadowMem = shadowRes.blocks.find((b) => b.name === "memories").text;
-    const onMem = onRes.blocks.find((b) => b.name === "memories").text;
-    const cappedMem = cappedRes.blocks.find((b) => b.name === "memories").text;
+    it("tracks only the ids that survived the final global budget", async () => {
+      const probe = { keys: [], queries: [], dir: makeTempDir("outcome-") };
+      const result = await run({ mode: "off" }, 4500, probe);
+      const { text } = planGlobalInjectBudget({ blocks: result.blocks, maxChars: result.capChars });
+      const ids = Array.from(text.matchAll(/<memory-record [^>]*\bid="([^"]+)"/g), match => match[1]);
+      assert.ok(ids.length > 0 && ids.length < 10, text);
+      const { pending } = JSON.parse(readFileSync(join(probe.dir, ".adaptive-learning", "reply-outcome-pending.json"), "utf8"));
+      assert.deepEqual(pending[0].memoryIds, ids);
+    });
 
-    assert.equal(shadowMem, offMem);
-    assert.doesNotMatch(offMem, /SCOPE CHECK:/);
-    assert.ok(onMem.includes(ADAPTIVE_WIDTH_SCOPE_CHECK));
-    assert.ok(onMem.length > 12_000, `expected expanded block > 12000 chars, got ${onMem.length}`);
-    assert.ok(onMem.length <= 26_000);
-    assert.ok(cappedMem.length <= 20_000);
+    it("distinguishes questions following a shared long prompt prefix", async () => {
+      const probe = { keys: [], queries: [] };
+      for (const suffix of ["first", "second"]) await run({ mode: "off" }, 5000, probe, "context ".repeat(100) + suffix);
+      assert.notEqual(probe.keys[0], probe.keys[1]);
+    });
+
+    it("raises the global and memory caps when adaptive width widens", async () => {
+      const offRes = await run({ mode: "off" }, 30_000);
+      const shadowRes = await run({ mode: "shadow" }, 30_000);
+      const onRes = await run({ mode: "on", maxExpandedChars: 26_000 }, 30_000);
+      const cappedRes = await run({ mode: "on", maxExpandedChars: 50_000 }, 20_000);
+
+      const offMem = offRes.blocks.find((b) => b.name === "memories").text;
+      const shadowMem = shadowRes.blocks.find((b) => b.name === "memories").text;
+      const onMem = onRes.blocks.find((b) => b.name === "memories").text;
+      const cappedMem = cappedRes.blocks.find((b) => b.name === "memories").text;
+
+      assert.equal(shadowMem, offMem);
+      assert.doesNotMatch(offMem, /SCOPE CHECK:/);
+      assert.ok(onMem.includes(ADAPTIVE_WIDTH_SCOPE_CHECK));
+      assert.ok(onMem.length > 12_000, `expected expanded block > 12000 chars, got ${onMem.length}`);
+      assert.ok(onMem.length <= 26_000);
+      assert.ok(cappedMem.length <= 20_000);
+      assert.equal(cappedRes.capChars, 50_000);
+      assert.equal(onRes.capChars, 30_000);
+    });
   });
 });
 
