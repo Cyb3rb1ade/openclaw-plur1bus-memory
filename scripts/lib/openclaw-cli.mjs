@@ -22,6 +22,9 @@ function openclawCommand(env, platform) {
   return ["openclaw"];
 }
 
+// Node stops the child at 1 MiB by default. A full config snapshot gets close to that.
+const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
+
 /**
  * @param {string[]} args — argv passed to the `openclaw` binary
  * @param {number} [timeout] — timeout in ms (default 15000)
@@ -36,7 +39,7 @@ export function openclaw(args, timeout = 15000, options = {}) {
     return { ok: false, stdout: "", stderr: "", status: null, error };
   }
   const r = spawnSync(command[0], [...command.slice(1), ...args], {
-    encoding: "utf8", timeout, windowsHide: true, ...(options.env ? { env: options.env } : {}),
+    encoding: "utf8", timeout, maxBuffer: MAX_OUTPUT_BYTES, windowsHide: true, ...(options.env ? { env: options.env } : {}),
   });
   return { ok: r.status === 0 && !r.error, stdout: r.stdout ?? "", stderr: r.stderr ?? "", status: r.status, error: r.error };
 }

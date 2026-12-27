@@ -26,7 +26,7 @@ Bis auf `noteImportExclude` tragen der Installer mit `--accept-defaults` und
 `openclaw.json` entfernen oder die Sicherung von vor dem Update einsetzen.
 `--rollback` des Installers setzt die passende Sicherung selbst ein.
 
-**Node-Snapshots aus 7.29.5 nicht nach der Anleitung von 7.29.3 zurückspielen.**
+**Node-Snapshots ab 7.29.5 nicht nach der Anleitung von 7.29.3 zurückspielen.**
 Diese Anleitung verlangt für `--base-db-path` den aktiven Schreibpfad. Ein mit
 `scripts/snapshot-store.mjs` ab 7.29.5 erstellter Snapshot enthält aber den
 ganzen Speicher. Mit benannten Namespaces oder einer aktiven Embedding-Generation
@@ -38,8 +38,8 @@ vollständig.
 Sicher sind diese Wege, jeweils bei gestopptem Gateway:
 
 - den Snapshot von vor dem Update einspielen, den 7.29.3 selbst erstellt hat
-- den Snapshot aus 7.29.5 noch mit dem Skript von 7.29.5 einspielen und erst
-  danach auf den Code von 7.29.3 wechseln
+- den Snapshot noch mit dem Skript der Version einspielen, die ihn erstellt hat,
+  und erst danach auf den Code von 7.29.3 wechseln
 - mit dem Skript von 7.29.3 als `--base-db-path` das Hauptverzeichnis des
   Speichers (`baseDbPath`) angeben, nie den Schreibpfad. Namespaces, Pools und
   Neo-Ordner außerhalb dieses Verzeichnisses spielt 7.29.3 nicht zurück.
@@ -208,8 +208,9 @@ Zuordnung und bleibt ungenutzt und unverändert.
   Die Antwort zählt Sicherheitsblockaden getrennt und nennt nur passende
   Risikostufen. Stehen nur noch Freigaben zur Ausführung an, nennt sie
   deren Zahl und verweist auf `/plur1bus review apply <Paket-ID>`.
-- Der Dashboard-Dienst prüft beim Start und bei jedem Neuaufbau
-  `obsidianBridge.staleBundleMaxAgeDays` (Standard 7 Tage ab Erstellung).
+- Der Tageslauf `consolidate-daily` prüft `obsidianBridge.staleBundleMaxAgeDays`
+  (Standard 7 Tage ab Erstellung), auch mit `watch: false`. Mit `watch: true`
+  prüft zusätzlich der Dashboard-Dienst beim Start und bei jedem Neuaufbau.
   Die Prüfung läuft auch bei pausierter Dashboard-Erzeugung weiter.
   Ohne Workspace-ID gilt die Zuordnung aus dem Arbeitsverzeichnis des
   Hosts und den Aliasen. Der Spiegelordner darf davon abweichen.

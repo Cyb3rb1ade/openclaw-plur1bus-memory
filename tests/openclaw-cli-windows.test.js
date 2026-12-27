@@ -48,7 +48,7 @@ function hostPackage(root) {
     name: "openclaw", type: "module", exports: { "./plugin-sdk/gateway-runtime": "./dist/gateway-runtime.js" },
   }));
   writeFileSync(join(root, "dist/gateway-runtime.js"), "export const sentinel = 'host';\n");
-  const command = "if (process.argv[2] === 'fail') { console.error('refused'); process.exit(3); } console.log(JSON.stringify(process.argv.slice(2)));\n";
+  const command = "if (process.argv[2] === 'big') { process.stdout.write('x'.repeat(3 << 20)); } else if (process.argv[2] === 'fail') { console.error('refused'); process.exit(3); } else console.log(JSON.stringify(process.argv.slice(2)));\n";
   writeFileSync(join(root, "openclaw.mjs"), command);
   writeFileSync(join(root, "dist/entry.js"), command);
   return root;
@@ -84,6 +84,9 @@ describe("the host behind the openclaw command", () => {
       assert.deepEqual(JSON.parse(result.stdout), args);
       const failed = openclaw(["fail"], 30_000, { env, platform: "win32" });
       assert.deepEqual([failed.ok, failed.status, failed.stderr.trim()], [false, 3, "refused"]);
+      // The full config snapshot of a larger installation exceeds Node's default of 1 MiB.
+      const big = openclaw(["big"], 30_000, { env, platform: "win32" });
+      assert.deepEqual([big.ok, big.stdout.length], [true, 3 << 20]);
     });
 
     it(`N58-B-6: ${name} gives the cron runner its Gateway SDK`, async () => {

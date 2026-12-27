@@ -354,6 +354,17 @@ export function createInternalJobBodies(ctx) {
             sharedFtsIndex = { error: describeError(ftsErr) };
           }
         }
+        // Without `obsidianBridge.watch` no service expires old review bundles.
+        let reviewExpiry = null;
+        if (ctx.expireStaleReviews) {
+          await yieldToEventLoop();
+          try {
+            reviewExpiry = await ctx.expireStaleReviews(internalAgent);
+          } catch (expiryErr) {
+            reviewExpiry = { error: describeError(expiryErr) };
+            host.logger.warn(`daily-consolidation[${internalAgent}]: review expiry failed: ${describeError(expiryErr)}`);
+          }
+        }
         const result = {
           partitionResults: dailyRuns,
           compacted: dailyRuns.reduce((total, run) => total + Number(run.result?.compaction?.compacted || 0), 0),
@@ -365,6 +376,7 @@ export function createInternalJobBodies(ctx) {
           vectorCompaction,
           lancedbOptimize,
           ...(sharedFtsIndex ? { sharedFtsIndex } : {}),
+          ...(reviewExpiry ? { reviewExpiry } : {}),
         };
         host.logger.info(`plur1bus internal consolidate-daily[${internalAgent}]: ${JSON.stringify(summarizeJobResultForLog(jobStatus(name, result)))}`);
         if (partitionErrors.length > 0) throw partitionErrors[0];
