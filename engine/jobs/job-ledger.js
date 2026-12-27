@@ -31,6 +31,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 
 import { safeAgentId } from "../../lib/sql-safety.js";
+import { describeError, shortHash } from "../../lib/log-redact.js";
 
 export const LEDGER_VERSION = 1;
 
@@ -41,6 +42,9 @@ const DEFAULT_MIN_COMPACT_DROP = 200;
 function indexRow(state, row) {
   if (Array.isArray(row?.keys)) {
     for (const key of row.keys) state.completedKeys.add(key);
+  }
+  if (Array.isArray(row?.abandonedKeys)) {
+    for (const key of row.abandonedKeys) state.abandonedKeys.add(key);
   }
   if (row?.outcome === "abandoned" && Array.isArray(row?.pendingKeys)) {
     for (const key of row.pendingKeys) state.abandonedKeys.add(key);
@@ -219,7 +223,7 @@ export function createJobLedger({
       } catch {
         // Best-effort cleanup of temp compaction file.
       }
-      logger.warn(`plur1bus jobs: ledger compaction skipped for ${paths.ledger}: ${String(error?.message || error)}`);
+      logger.warn(`plur1bus jobs: ledger compaction skipped for ${shortHash(paths.ledger)}: ${describeError(error)}`);
       return { compacted: false, dropped: 0, kept: state.rows.length };
     }
   }

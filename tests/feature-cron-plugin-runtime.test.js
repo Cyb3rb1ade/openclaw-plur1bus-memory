@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { describe, it } from "node:test";
 
 import {
@@ -22,6 +22,8 @@ import {
 } from "../lib/setup/feature-cron-plugin-runtime.js";
 import { runFeatureCronRunner } from "../scripts/run-feature-cron.mjs";
 import { makeTempDir } from "./helpers/temp-dir.js";
+import { spawnSyncBounded } from "./helpers/run-sync.js";
+import { discordAccountId } from "../lib/setup/feature-cron-plan.js";
 import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
@@ -186,20 +188,37 @@ describe("PLUR1BUS feature-cron plugin runtime", () => {
       runFeatureCommand: async (ctx) => { seen.push(ctx); return { text: "NO_REPLY" }; },
       config: {},
     });
+    const ownJob = {
+      agentId: "main",
+      enabled: true,
+      payload: { kind: "command", argv: ["/usr/bin/node", "/opt/x/scripts/run-feature-cron.mjs", "--agent", "main", "--feature", "classify-recent"] },
+      delivery: { mode: "announce", channel: "telegram", to: "10000002" },
+    };
+    let listed = [ownJob];
     const context = {
       cron: {
         list: async (opts) => {
-          assert.deepStrictEqual(opts, { includeDisabled: false });
-          return [{
-            agentId: "main",
-            enabled: true,
-            payload: { kind: "command", argv: ["/usr/bin/node", "/opt/x/scripts/run-feature-cron.mjs", "--agent", "main", "--feature", "classify-recent"] },
-            delivery: { mode: "announce", channel: "telegram", to: "10000002" },
-          }];
+          assert.deepStrictEqual(opts, { includeDisabled: true });
+          return listed;
         },
       },
     };
     await handler({ params: { agentId: "main", feature: "classify-recent" }, respond: responseCapture().respond, context });
+    assert.deepStrictEqual(await seen[0].resolveCronDelivery(), { channel: "telegram", to: "10000002" });
+
+    // N15-1-2: silent, Discord, foreign-agent, forced-disabled, or shell-veto siblings block classify-recent delivery.
+    for (const veto of [
+      { ...ownJob, delivery: { mode: "none" } },
+      { ...ownJob, delivery: { mode: "announce", channel: "discord", to: "user:7" } },
+      { ...ownJob, enabled: false, delivery: { mode: "none" }, state: { runningAtMs: Date.now() } },
+      { ...ownJob, agentId: "other" },
+      { ...ownJob, delivery: null, payload: { kind: "command", argv: ["sh", "-lc", "openclaw plur1bus-feature-cron --agent main --feature classify-recent && echo ok"] } },
+    ]) {
+      listed = [ownJob, veto];
+      assert.equal(await seen[0].resolveCronDelivery(), null);
+    }
+    // Idle disabled sibling still does not block.
+    listed = [ownJob, { ...ownJob, enabled: false, delivery: { mode: "none" }, state: {} }];
     assert.deepStrictEqual(await seen[0].resolveCronDelivery(), { channel: "telegram", to: "10000002" });
   });
 
@@ -238,14 +257,14 @@ describe("PLUR1BUS feature-cron plugin runtime", () => {
     const capture = responseCapture();
     const asked = [];
     const handler = createFeatureCronGatewayHandler({
-      runFeatureCommand: async (ctx) => { seen.push(ctx); return { text: "done" }; },
+      runFeatureCommand: async (ctx) => { seen.push(ctx); return { text: "NO_REPLY" }; },
       config: { lab: true },
       resolveWorkspaceDir: async (cfg, agentId) => { asked.push([cfg, agentId]); return "/root/.openclaw/workspace-bernhardine"; },
     });
     await handler({ params: { agentId: "bernhardine", feature: "afterthought" }, respond: capture.respond });
     assert.deepStrictEqual(asked, [[{ lab: true }, "bernhardine"]]);
     assert.equal(seen[0].workspaceDir, "/root/.openclaw/workspace-bernhardine");
-    assert.deepStrictEqual(capture.calls, [[true, { reply: { text: "done" } }]]);
+    assert.deepStrictEqual(capture.calls, [[true, { reply: { text: "NO_REPLY" } }]]);
   });
 
   it("runs on and says so when the workspace cannot be resolved", async () => {
@@ -270,7 +289,7 @@ describe("PLUR1BUS feature-cron plugin runtime", () => {
     }
   });
 
-  it("preserves ReplyPayload and literal NO_REPLY through exactly one RPC call", async () => {
+  it("keeps legacy afterthought text off stdout through exactly one RPC call", async () => {
     for (const text of ["deliver this", "NO_REPLY"]) {
       const calls = [];
       let output = "";
@@ -283,8 +302,8 @@ describe("PLUR1BUS feature-cron plugin runtime", () => {
         },
         write: (chunk) => { output += chunk; },
       });
-      assert.deepStrictEqual(result, { text });
-      assert.equal(output, `${text}\n`);
+      assert.deepStrictEqual(result, { text: "NO_REPLY" });
+      assert.equal(output, "NO_REPLY\n");
       assert.equal(calls.length, 1);
       assert.deepStrictEqual(calls[0], [
         FEATURE_CRON_GATEWAY_METHOD,
@@ -348,6 +367,12 @@ describe("PLUR1BUS feature-cron plugin runtime", () => {
         pathValue: pathBin,
       });
       assert.equal(runtime.runtimeSentinel, "resolved-from-path");
+      // N56-G-5: a PATH entry that names a file is skipped like a missing one.
+      const behindFile = await loadOpenClawGatewayRuntime({
+        entryPath: fileURLToPath(new URL("../scripts/run-feature-cron.mjs", import.meta.url)),
+        pathValue: [join(packageRoot, "package.json"), pathBin].join(delimiter),
+      });
+      assert.equal(behindFile.runtimeSentinel, "resolved-from-path");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -363,14 +388,20 @@ describe("PLUR1BUS feature-cron plugin runtime", () => {
 
   it("fails visibly for plugin errors and malformed ReplyPayloads", async () => {
     const capture = responseCapture();
+    const warnings = [];
     const handler = createFeatureCronGatewayHandler({
-      runFeatureCommand: async () => { throw new Error("plugin handler sentinel"); },
+      runFeatureCommand: async () => { throw new Error("plugin handler sentinel secret-note-body"); },
+      resolveWorkspaceDir: async () => { throw new Error("workspace lookup secret-path"); },
+      logger: { warn: (msg) => warnings.push(msg) },
       config: {},
     });
     await handler({ params: { agentId: "agent-a", feature: "gc-run" }, respond: capture.respond });
     assert.equal(capture.calls.length, 1);
     assert.equal(capture.calls[0][0], false);
-    assert.match(capture.calls[0][2].message, /plugin handler sentinel/);
+    assert.equal(capture.calls[0][2].message, "PLUR1BUS feature cron failed");
+    assert.doesNotMatch(JSON.stringify(capture.calls), /secret-note-body|secret-path/);
+    // N16-1-2: gateway warn logs redact raw error messages
+    assert.equal(warnings.some((line) => line.includes("secret-note-body") || line.includes("secret-path")), false);
 
     await assert.rejects(
       executeFeatureCronCli({
@@ -471,3 +502,394 @@ describe("PLUR1BUS öffentliche Gedächtnis-Artefakte", () => {
     );
   });
 });
+
+it("N15-1-2 blocks operator command execution, cards and summaries for ambiguous cron jobs", async () => {
+  const agentId = "reviewer", feature = "morning-review";
+  const job = delivery => ({ agentId, payload: { message: "/plur1bus obsidian morning-review" }, delivery });
+  const telegram = job({ mode: "announce", channel: "telegram", to: "42" });
+  const discord = { mode: "announce", channel: "discord", to: "user:7" };
+  const runs = [], warnings = [];
+  const handler = createFeatureCronGatewayHandler({
+    runFeatureCommand: assert.fail, config: { channels: { discord: {} } },
+    runOperatorCommand(request) { runs.push(request); return { text: "private summary", reviewRun: { ok: true } }; },
+    sendReview: assert.fail,
+    logger: { warn: line => warnings.push(line) },
+    morning: { prove: () => true, session() { throw new Error("private lookup error"); } },
+  });
+  for (const other of [
+    { mode: "none" },
+    { ...discord, mode: "none" },
+    { ...discord, accountId: "default" },
+    discord,
+  ]) {
+    const capture = responseCapture();
+    await handler({ params: { agentId, feature }, context: { cron: { list: () => [telegram, job(other)] } }, respond: capture.respond });
+    assert.equal(capture.calls.length, 1);
+    assert.equal(capture.calls[0][0], false);
+    assert.equal(capture.calls[0][2].message, "Review needs a direct chat delivery target");
+    assert.equal(runs.length, 0);
+  }
+  assert.ok(warnings.some(line => line.endsWith("review_delivery_unresolved")));
+});
+
+for (const channel of ["discord", "webchat"]) it(channel + " suppresses review text but fails a denied morning cron", async () => {
+  const agentId = "reviewer", feature = "morning-review";
+  const policyDenied = { reason: "mutation_policy_denied", deniedGates: ["dry_run"] };
+  const denied = () => Object.defineProperty({ text: "private details" }, "policyDenied", { value: policyDenied });
+  const handler = createFeatureCronGatewayHandler({
+    runFeatureCommand: assert.fail, runOperatorCommand: channel === "discord" ? denied : assert.fail,
+    morning: { prove: () => true, prepareApp: channel === "webchat" ? denied : assert.fail },
+    config: { channels: { discord: { allowFrom: ["42"] } } },
+  });
+  const capture = responseCapture();
+  const job = { agentId, payload: { message: "/plur1bus obsidian morning-review" },
+    delivery: { mode: "announce", channel, accountId: "default", to: "42" } };
+  await handler({ params: { agentId, feature }, context: { cron: { list: () => [job] } }, respond: capture.respond });
+  const [ok, response] = capture.calls[0];
+  assert.equal(ok, true);
+  assert.deepEqual(response, { reply: { text: "NO_REPLY", reviewRun: { ok: false, code: "mutation_policy_denied" }, policyDenied } });
+  let output = "";
+  await assert.rejects(executeFeatureCronCli({
+    agentId, feature, callGateway: async () => response, write: chunk => { output += chunk; },
+  }), /morning-review denied by mutation policy \(dry_run\)/);
+  assert.equal(output, "NO_REPLY\n");
+});
+
+it("keeps thrown morning command errors out of silent cron output and logs", async () => {
+  const agentId = "reviewer", feature = "morning-review", warnings = [];
+  const handler = createFeatureCronGatewayHandler({
+    runFeatureCommand: assert.fail, runOperatorCommand: assert.fail, config: {},
+    morning: { prove: () => true, prepareApp() { throw new Error("private vault path"); } },
+    logger: { warn: line => warnings.push(line) },
+  });
+  const capture = responseCapture();
+  const job = { agentId, payload: { message: "/plur1bus obsidian morning-review" },
+    delivery: { mode: "announce", channel: "webchat", accountId: "default", to: "42" } };
+  await handler({ params: { agentId, feature }, context: { cron: { list: () => [job] } }, respond: capture.respond });
+  assert.deepEqual(capture.calls, [[true, { reply: { text: "NO_REPLY", reviewRun: { ok: false, code: "review_failed" } } }]]);
+  assert.deepEqual(warnings, []);
+});
+
+it("Discord morning cron uses explicit, session, bound and default accounts in host order", async () => {
+  const agentId = "reviewer", feature = "morning-review";
+  const discord = { defaultAccount: "DEFAULT", accounts: {
+    Default: { allowFrom: ["42"] }, Work: { allowFrom: [] }, "home-bot": { allowFrom: ["42"] },
+  } };
+  const binding = id => ({ agentId, match: { channel: "Discord", accountId: id } });
+  const config = { channels: { discord }, bindings: [binding("WORK")], session: { mainKey: "Primary" } };
+  const routing = await import("openclaw/plugin-sdk/routing");
+  const sessions = new Map();
+  const entry = (accountId, channel = "discord") => ({ delivery: { kind: "external",
+    context: { channel, accountId, to: "other-recipient" } } });
+  const reads = [], runs = [];
+  const handler = createFeatureCronGatewayHandler({
+    runFeatureCommand: assert.fail, config,
+    runOperatorCommand({ sessionKey }) { runs.push(sessionKey); return { text: "private", reviewRun: { ok: true } }; },
+    morning: { prove: () => true, routing: async () => routing, session: () => ({
+      async getSessionEntryAsync({ sessionKey, readConsistency }) {
+        assert.equal(readConsistency, "latest");
+        reads.push(sessionKey);
+        if (sessionKey.endsWith(":unavailable")) throw new Error("read failed");
+        return sessions.get(sessionKey);
+      },
+    }) },
+  });
+  const job = { agentId, payload: { message: "/plur1bus obsidian morning-review" },
+    delivery: { mode: "announce", channel: "discord", to: "42" } };
+  async function check(account) {
+    const capture = responseCapture();
+    runs.length = 0;
+    await handler({ params: { agentId, feature }, context: { cron: { list: () => [job] } }, respond: capture.respond });
+    assert.equal(capture.calls[0][0], Boolean(account));
+    assert.deepEqual(runs, account ? ["agent:reviewer:discord:" + account + ":direct:42"] : []);
+  }
+  await check(null); // The bound account overrides the permissive default.
+  assert.deepEqual(reads, ["agent:reviewer:primary"]);
+  job.delivery.to = "user:42";
+  await check("work");
+  job.delivery.to = "42";
+  sessions.set("agent:reviewer:primary", entry("Home.Bot"));
+  await check("home-bot");
+  job.sessionKey = "agent:reviewer:custom";
+  sessions.set(job.sessionKey, entry("WoRk"));
+  await check(null);
+  for (const raw of ["Agent:Reviewer:Custom", "AGENT:REVIEWER:CUSTOM"]) {
+    job.sessionTarget = "session:" + raw;
+    const parsed = routing.parseAgentSessionKey(raw);
+    reads.length = 0;
+    await check(null);
+    assert.deepEqual(reads, ["agent:" + parsed.agentId + ":" + parsed.rest]);
+  }
+  job.sessionTarget = "session:other";
+  sessions.set("agent:reviewer:other", entry("DEFAULT"));
+  await check("default");
+  sessions.set("agent:reviewer:other", entry("default", "telegram"));
+  await check(null);
+  config.bindings.push(binding("home-bot"));
+  await check(null);
+  config.bindings = [];
+  await check("default");
+  job.sessionTarget = "session:unavailable";
+  await check(null);
+  job.sessionTarget = "session:other";
+  discord.accounts.DEFAULT = { allowFrom: [] };
+  await check(null);
+  job.delivery.accountId = "HOME-BOT";
+  reads.length = 0;
+  await check("home-bot");
+  assert.deepEqual(reads, []);
+  job.delivery.accountId = "missing";
+  await check(null);
+  for (const id of ["work-", "auto", "last"]) {
+    discord.accounts[id] = { allowFrom: ["42"] };
+    job.delivery.accountId = id.toUpperCase();
+    await check(routing.normalizeOptionalAccountId(id));
+  }
+  job.delivery.to = "user:42";
+  for (const threadId of ["123", 123, 0]) {
+    job.delivery.threadId = threadId;
+    await check(null);
+  }
+});
+
+it("matches the installed host's optional Discord account normalization", async () => {
+  const { normalizeOptionalAccountId } = await import("openclaw/plugin-sdk/routing");
+  for (const id of ["work-", " WoRk- ", "auto", "last", "Default", "Home.Bot", "---work-", "a".repeat(70), "constructor", "*"]) {
+    assert.equal(discordAccountId(id), normalizeOptionalAccountId(id) ?? null, id);
+  }
+});
+
+it("sends a buttons-off review only to the unique private Telegram target and never to cron history", async () => {
+  const agentId = "reviewer", feature = "morning-review", sent = [], runs = [];
+  const job = { agentId, payload: { message: "/plur1bus obsidian morning-review" },
+    delivery: { mode: "announce", channel: "telegram", accountId: "work", to: "42" } };
+  const handler = createFeatureCronGatewayHandler({
+    runFeatureCommand: assert.fail,
+    config: { bindings: [{ agentId, match: { channel: "telegram", accountId: "work" } }],
+      channels: { telegram: { accounts: { work: { defaultTo: "42" } } } } },
+    runOperatorCommand: (req) => { runs.push(req); return { text: "private title", reviewRun: { ok: true } }; },
+    sendReview: message => sent.push(message),
+  });
+  const conflictCapture = responseCapture();
+  await handler({
+    params: { agentId, feature },
+    context: { cron: { list: () => [job, { ...job, delivery: { ...job.delivery, channel: "discord" } }] } },
+    respond: conflictCapture.respond,
+  });
+  assert.equal(conflictCapture.calls[0][0], false);
+  assert.equal(runs.length, 0);
+  assert.equal(sent.length, 0);
+
+  const okCapture = responseCapture();
+  await handler({ params: { agentId, feature }, context: { cron: { list: () => [job] } }, respond: okCapture.respond });
+  assert.deepEqual(okCapture.calls, [[true, { reply: { text: "NO_REPLY", reviewRun: { ok: true } } }]]);
+  assert.equal(runs.length, 1);
+  assert.deepEqual(sent, [{ accountId: "work", to: "42", text: "private title" }]);
+  await executeFeatureCronCli({ agentId, feature, callGateway: () => ({ reply: { text: "private title", reviewRun: { ok: true } } }),
+    write: chunk => assert.equal(chunk, "NO_REPLY\n") });
+});
+
+it("N15-1-7 operator command gateway handler redacts raw error messages in logs", async () => {
+  const methods = new Map();
+  const warnings = [];
+  const secret = "SECRET_MEMORY_NOTE_N15_1_7";
+  registerFeatureCronNativeDispatch({
+    api: {
+      logger: { warn: line => warnings.push(String(line)) },
+      registerGatewayMethod(method, handler) { methods.set(method, handler); },
+      registerCli() {},
+    },
+    runFeatureCommand: async () => ({ text: "NO_REPLY" }),
+    runOperatorCommand: async () => { throw new Error(`storage failed on ${secret}`); },
+  });
+  const capture = responseCapture();
+  await methods.get("plur1bus.command.run")({
+    params: { agentId: "main", sessionKey: "agent:main:telegram:default:direct:42", command: "/plur1bus status" },
+    respond: capture.respond,
+    client: {},
+  });
+  assert.equal(capture.calls[0][0], false);
+  assert.equal(warnings.length, 1);
+  assert.ok(!warnings[0].includes(secret));
+});
+
+for (const feature of ["morning-review", "evening-review"]) for (const buttons of [false, true]) {
+  it(feature + " requires explicit execution success through CLI, buttons=" + buttons, async () => {
+    const agentId = "reviewer";
+    const job = { agentId, payload: { message: "/plur1bus obsidian " + feature },
+      delivery: { mode: "announce", channel: "telegram", to: "42" } };
+    for (const failure of [{}, { ok: false }, ...["workspace_disabled", "review_disabled", "unauthorized", "review_failed"]
+      .map(code => ({ reviewRun: { ok: false, code } }))]) {
+      const handler = createFeatureCronGatewayHandler({
+        runFeatureCommand: assert.fail, sendReview: assert.fail, morning: buttons ? {} : undefined,
+        runOperatorCommand: () => ({ text: "private", ...failure }),
+      });
+      const capture = responseCapture();
+      await handler({ params: { agentId, feature }, context: { cron: { list: () => [job] } }, respond: capture.respond });
+      const [ok, response] = capture.calls[0];
+      assert.equal(ok, true);
+      assert.deepEqual(response.reply, { text: "NO_REPLY", reviewRun: failure.reviewRun ?? { ok: false, code: "review_failed" } });
+      await assert.rejects(executeFeatureCronCli({ feature, agentId, callGateway: () => response,
+        write: chunk => assert.equal(chunk, "NO_REPLY\n") }), { code: response.reply.reviewRun.code });
+    }
+  });
+}
+
+it("V1-13 registered review CLI emits only NO_REPLY on SDK, RPC and review failures", async t => {
+  const original = process.exitCode;
+  t.after(() => { process.exitCode = original; });
+  for (const stage of ["sdk", "rpc", "denied"]) {
+    process.exitCode = 0;
+    let output = "", register;
+    registerFeatureCronNativeDispatch({
+      api: { registerGatewayMethod() {}, registerCli(handler) { register = handler; } },
+      runFeatureCommand: assert.fail,
+      loadGatewayRuntime: async () => {
+        assert.equal(output, "NO_REPLY\n");
+        if (stage === "sdk") throw new Error("private SDK detail");
+        return { callGatewayFromCli() {
+          if (stage === "rpc") throw new Error("private RPC detail");
+          return { reply: { text: "private", reviewRun: { ok: false } } };
+        } };
+      },
+      write: chunk => { output += chunk; },
+    });
+    const program = fakeProgram();
+    await register({ program });
+    await program.commandDefinition.handler({ agent: "main", feature: "morning-review" });
+    assert.equal(output, "NO_REPLY\n");
+    assert.equal(process.exitCode, 1);
+  }
+});
+
+it("N23-1-2 resolves parent session account for :direct-topic: review cron sessions", async () => {
+  const agentId = "reviewer", feature = "morning-review", runs = [], sent = [];
+  const routing = await import("openclaw/plugin-sdk/routing");
+  const parentKey = `agent:${agentId}:telegram:thread:direct:42`;
+  const topicKey = `${parentKey}:direct-topic:7`;
+  const job = {
+    agentId,
+    sessionKey: topicKey,
+    payload: { message: "/plur1bus obsidian morning-review" },
+    delivery: { mode: "announce", channel: "telegram", to: "42" },
+  };
+  const sessions = new Map([[parentKey, { delivery: { kind: "external", context: { channel: "telegram", accountId: "thread", to: "42" } } }]]);
+  const reads = [];
+  const handler = createFeatureCronGatewayHandler({
+    runFeatureCommand: assert.fail,
+    config: {
+      bindings: [{ agentId, match: { channel: "telegram", accountId: "thread" } }],
+      channels: { telegram: { accounts: { thread: { defaultTo: "42" } } } },
+    },
+    runOperatorCommand: ({ sessionKey }) => {
+      runs.push(sessionKey);
+      return { text: "private title", reviewRun: { ok: true } };
+    },
+    sendReview: (message) => sent.push(message),
+    morning: {
+      prove: () => true,
+      routing: async () => routing,
+      session: () => ({
+        getSessionEntryAsync: async ({ sessionKey }) => {
+          reads.push(sessionKey);
+          return sessions.get(sessionKey);
+        },
+      }),
+    },
+  });
+  const capture = responseCapture();
+  await handler({ params: { agentId, feature }, context: { cron: { list: () => [job] } }, respond: capture.respond });
+  assert.equal(capture.calls[0][0], true);
+  assert.deepEqual(reads, [topicKey, parentKey]);
+  assert.deepEqual(runs, [parentKey]);
+  assert.deepEqual(sent, [{ accountId: "thread", to: "42", text: "private title" }]);
+});
+
+it("N27-1-2 executes run-feature-cron.mjs CLI when invoked through a symlinked directory or file", () => {
+  const workDir = makeTempDir("run-feature-cron-symlink-");
+  try {
+    const scriptPath = fileURLToPath(new URL("../scripts/run-feature-cron.mjs", import.meta.url));
+    const linkDir = join(workDir, "linked-scripts");
+    symlinkSync(dirname(scriptPath), linkDir);
+    const symlinkedViaDir = join(linkDir, "run-feature-cron.mjs");
+    const symlinkedFile = join(workDir, "run-feature-cron-link.mjs");
+    symlinkSync(scriptPath, symlinkedFile);
+
+    for (const candidate of [symlinkedViaDir, symlinkedFile]) {
+      // Missing --feature fails fast in parseFeatureCronRunnerArgs without touching any gateway.
+      const res = spawnSyncBounded(process.execPath, [candidate, "--agent", "main"], {
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      assert.equal(res.status, 1, `expected exit 1 via ${candidate}, got ${res.status}; stderr=${res.stderr}`);
+      assert.match(res.stderr, /\[plur1bus-feature-cron\].*runner arguments/i);
+    }
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+it("N44-1-2 N44-2-1 critical text stays on the configured route, including partial sends", async () => {
+  const params = { agentId: "main", feature: "classify-recent" };
+  const job = { agentId: "main", payload: { message: "/plur1bus internal classify-recent" } };
+  const config = { bindings: [{ agentId: "main", match: { channel: "telegram", accountId: "alpha" } }] };
+  for (const mode of ["plain", "partial", "sent", "discord", "ambiguous", "offline", "missing", "denied"]) {
+    const capture = responseCapture(), sent = [], logs = [];
+    const telegram = { channel: "telegram", to: "3456" };
+    const discord = { channel: "discord", to: "user:7", accountId: "second" };
+    const targets = mode === "missing" ? [] : mode === "ambiguous" ? [telegram, discord] : [mode === "discord" ? discord : telegram];
+    const context = { cron: { list: async () => targets.map(target => ({ ...job, delivery: { mode: "announce", ...target } })) } };
+    const handler = createFeatureCronGatewayHandler({
+      config, logger: { warn: line => logs.push(line) },
+      runFeatureCommand: async ctx => {
+        if (mode === "partial") {
+          assert.deepEqual(await ctx.resolveCronDelivery(), telegram);
+          targets[0] = discord;
+        }
+        if (mode === "denied") return { text: "private", policyDenied: { deniedGates: ["gate"] } };
+        return { text: mode === "sent" ? "NO_REPLY" : "private " + mode };
+      },
+      sendReview: async msg => {
+        if (mode === "offline") throw new Error(msg.text);
+        sent.push(msg);
+      },
+    });
+    await handler({ params, respond: capture.respond, context });
+    assert.doesNotMatch(JSON.stringify([capture.calls, logs]), /private/, mode);
+    const ok = !["ambiguous", "offline", "missing", "denied"].includes(mode);
+    assert.equal(capture.calls[0][0], ok, mode);
+    if (ok) assert.deepEqual(capture.calls[0][1], { reply: { text: "NO_REPLY" } });
+    assert.deepEqual(sent, !ok || mode === "sent" ? [] : [
+      { ...(mode === "discord" ? discord : { ...telegram, accountId: "alpha" }), text: "private " + mode },
+    ], mode);
+  }
+  let stdout = "";
+  await executeFeatureCronCli({ ...params, callGateway: async () => ({ reply: { text: "private" } }), write: s => { stdout += s; } });
+  assert.equal(stdout, "NO_REPLY\n");
+});
+
+for (const feature of ["classify-recent", "morning-review", "evening-review"]) {
+  it("N50-1-2 N50-1-3 compare explicit and inferred telegram bots for " + feature, async () => {
+    const agentId = "reviewer", critical = feature === "classify-recent";
+    const command = critical ? "/plur1bus internal classify-recent" : "/plur1bus obsidian " + feature;
+    const job = { agentId, payload: { message: command }, delivery: { mode: "announce", channel: "telegram", to: "42" } };
+    for (const explicit of ["work", "other"]) {
+      const sent = [], runs = [], capture = responseCapture();
+      const handler = createFeatureCronGatewayHandler({
+        config: { bindings: [{ agentId, match: { channel: "telegram", accountId: "work" } }],
+          channels: { telegram: { accounts: { work: { defaultTo: "42" } } } } },
+        runFeatureCommand: async () => ({ text: "summary" }),
+        runOperatorCommand: req => { runs.push(req.sessionKey); return { text: "summary", reviewRun: { ok: true } }; },
+        sendReview: message => sent.push(message),
+        morning: { enabled: false, session: () => ({ getSessionEntry: () => ({
+          delivery: { kind: "external", context: { channel: "telegram", accountId: "work", to: "42" } },
+        }) }) },
+      });
+      const jobs = [job, { ...job, delivery: { ...job.delivery, accountId: explicit } }];
+      await handler({ params: { agentId, feature }, context: { cron: { list: () => jobs } }, respond: capture.respond });
+      assert.equal(capture.calls[0][0], explicit === "work", explicit);
+      assert.deepEqual(sent.map(row => row.accountId), explicit === "work" ? ["work"] : []);
+      assert.deepEqual(runs, !critical && explicit === "work" ? ["agent:reviewer:telegram:work:direct:42"] : []);
+    }
+  });
+}

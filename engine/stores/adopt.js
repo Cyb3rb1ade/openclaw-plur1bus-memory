@@ -8,7 +8,7 @@
  * different model". The engine does not take `state/core.lock`.
  */
 
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 
 import { cosineSimilarityVec } from "../../lib/text-utils.js";
@@ -172,10 +172,11 @@ function readGenerationManifests(storePath) {
   const manifests = [];
   let unreadable = false;
   for (const entry of names) {
-    if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
     let manifestPath;
     try {
-      manifestPath = resolveInside(generationsDir, entry.name, "generation.json");
+      // The plugin reads a generation behind a link within the store as well.
+      if (!statSync(join(generationsDir, entry.name), { throwIfNoEntry: false })?.isDirectory()) continue;
+      manifestPath = resolveInside(storePath, GENERATIONS_DIR, entry.name, "generation.json");
     } catch {
       unreadable = true;
       continue;

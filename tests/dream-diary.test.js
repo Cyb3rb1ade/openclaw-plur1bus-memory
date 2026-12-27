@@ -115,7 +115,7 @@ test("a missing file is created, a symlink is refused, and nothing ever throws",
     const refused = appendDreamDiaryEntry({ workspaceDir: dir, narrative: NARRATIVE, mode: "light", logger: { warn: (m) => warned.push(m) } });
     assert.equal(refused.written, false);
     assert.equal(refused.reason, "write_failed");
-    assert.match(warned.join("\n"), /symbolic link/);
+    assert.match(warned.join("\n"), /diary not updated \(fail-open\): Error code=ELOOP textLen=\d+ sha=[0-9a-f]{12}/);
     assert.equal(readFileSync(join(dir, "elsewhere.md"), "utf8"), "x", "the link target was not touched");
     assert.deepEqual(appendDreamDiaryEntry({ workspaceDir: "", narrative: NARRATIVE }), { written: false, path: null, reason: "no_workspace" });
     assert.deepEqual(appendDreamDiaryEntry({ workspaceDir: dir, narrative: "" }), { written: false, path: null, reason: "empty_narrative" });
@@ -252,3 +252,36 @@ for (const [diaryFromUserChats, expected] of [[false, false], [true, true]]) {
     assert.equal(written, expected);
   });
 }
+
+test("N26-2-7 dream-diary redacts error messages and paths via describeError", async () => {
+  const { appendDreamDiaryEntry, emitDreamCompletedEvent } = await import("../lib/dreaming/dream-diary.js");
+  const { mkdirSync: mk } = await import("node:fs");
+  const workspaceDir = makeTempDir("dream-diary-n26-2-7-");
+  const warnings = [];
+  const logger = { info: () => {}, warn: (line) => warnings.push(String(line)) };
+  // Block DREAMS.md with a directory so appendDreamDiaryEntry fails on readFileSync (EISDIR).
+  mk(join(workspaceDir, "DREAMS.md"), { recursive: true });
+  const diaryRes = appendDreamDiaryEntry({
+    workspaceDir,
+    mode: "rem",
+    narrative: "A durable dream narrative long enough to pass validation cleanly.",
+    logger,
+  });
+  assert.equal(diaryRes.written, false);
+  assert.equal(diaryRes.reason, "write_failed");
+
+  const secret = "SECRET_HOST_EVENT_TOKEN_9988";
+  const emitted = await emitDreamCompletedEvent({
+    workspaceDir,
+    mode: "rem",
+    narrative: "A durable dream narrative.",
+    importHostEvents: async () => ({
+      appendMemoryHostEvent: async () => { throw new Error(`boom ${secret} at ${workspaceDir}/events.log`); },
+    }),
+    logger,
+  });
+  assert.equal(emitted, false);
+  assert.equal(warnings.length, 2);
+  assert.equal(warnings.join("\n").includes(workspaceDir), false, `path leaked in warnings: ${warnings.join("\n")}`);
+  assert.equal(warnings.join("\n").includes(secret), false, `message leaked in warnings: ${warnings.join("\n")}`);
+});

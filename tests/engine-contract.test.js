@@ -47,11 +47,11 @@ const agent = { origin: "user", background: false };
 describe("Engine", () => {
   it("reports contract 1.13.0, 20 jobs, the tools and a status", async () => {
     const engine = createEngine(createStubHost({ stateDir: makeTempDir("ec-state-") }), config(makeTempDir("ec-db-")));
-    assert.equal(engine.contract, "1.18.0");
+    assert.equal(engine.contract, "1.19.0");
     assert.equal(engine.jobs.list().length, 20);
     assert.deepEqual(engine.tools.map((t) => t.name).sort(), ["knowledge_update", "memory_expand", "memory_forget", "memory_recall", "memory_search", "memory_store"]);
     const status = await engine.status();
-    assert.equal(status.contract, "1.18.0");
+    assert.equal(status.contract, "1.19.0");
     assert.deepEqual(status.jobs, { ledger: "ok", agents: [] });
     assert.equal(status.models.embedder.state, "loading");
     assert.equal(status.models.reranker.state, "disabled");
@@ -391,13 +391,29 @@ describe("Engine", () => {
   });
 
   it("capture() returns a handle immediately", async () => {
-    const engine = createEngine(createStubHost({ stateDir: makeTempDir("ec-state-") }), config(makeTempDir("ec-db-")));
-    const started = Date.now();
+    let releaseDir;
+    let dirSettled = false;
+    const dirGate = new Promise((resolve) => { releaseDir = resolve; });
+    const wsDir = makeTempDir("ec-ws-");
+    const engine = createEngine(
+      createStubHost({
+        stateDir: makeTempDir("ec-state-"),
+        workspaceDir: async () => { await dirGate; dirSettled = true; return wsDir; },
+      }),
+      config(makeTempDir("ec-db-")),
+    );
     const handle = engine.capture({ agentId: "agent-a", principal, agent, messages: [{ role: "user", content: "hi" }], incognito: false, signal: AbortSignal.timeout(5_000) });
-    assert.ok(Date.now() - started < 5);
+    assert.equal(typeof handle?.then, "undefined", "capture() returns a synchronous handle");
+    assert.equal(dirSettled, false, "capture() returns before async work settles");
     assert.equal(typeof handle.id, "string");
     assert.ok(handle.done instanceof Promise);
+    const settledBeforeAbort = await Promise.race([
+      handle.done.then(() => true),
+      new Promise((resolve) => setImmediate(() => resolve(false))),
+    ]);
+    assert.equal(settledBeforeAbort, false, "handle.done remains pending while capture work is blocked");
     handle.abort("test over");
+    releaseDir();
     const outcome = await handle.done;
     assert.equal(outcome.stored, 0);
     const incognito = await engine.capture({ agentId: "agent-a", principal, agent, messages: [], incognito: true, signal: AbortSignal.timeout(5_000) }).done;
@@ -464,8 +480,8 @@ describe("Engine", () => {
 
   it("contract 1.13.0 exposes a typed MemoryOps surface", async () => {
     const engine = createEngine(createStubHost(), {});
-    assert.equal(engine.contract, "1.18.0");
-    assert.equal((await engine.status()).contract, "1.18.0");
+    assert.equal(engine.contract, "1.19.0");
+    assert.equal((await engine.status()).contract, "1.19.0");
     for (const m of ["list", "show", "forget", "correct", "share", "state", "propose", "import", "rebind", "unbind", "unimport", "link"]) {
       assert.equal(typeof engine.memory[m], "function", `engine.memory.${m}`);
     }
@@ -480,4 +496,24 @@ describe("Engine", () => {
     assert.ok(Object.isFrozen(engine.memory));
     await engine.close();
   });
+});
+
+it("N48-2-3 N48-2-6 gc-run records an unreadable active writer as incomplete", async t => {
+  const { mkdirSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const workspace = makeTempDir("gc-ws-");
+  const host = createStubHost({ stateDir: makeTempDir("gc-state-"), workspaceDir: async () => workspace });
+  const engine = createEngine(host, { ...config(makeTempDir("gc-db-")), gc: { enabled: true, minMemoryStrength: 0.5 } },
+    { internals: { embeddings: flatEmbedder() } });
+  t.after(() => engine.close({ budgetMs: 5000 }));
+  const pool = internalsOf(engine).pool;
+  const path = makeTempDir("gc-writer-");
+  mkdirSync(join(path, "agent-b", "memories.lance"), { recursive: true });
+  pool.authoritativeRouteDescriptor = () => ({ path, mode: "named", namespace: "active" });
+  pool.withDb = async () => { throw new Error("unavailable"); };
+  const run = await engine.jobs.run("gc-run", "agent-a", { trigger: "harness" });
+  assert.equal(run.outcome, "incomplete");
+  const [last] = await engine.jobs.history("agent-a", { job: "gc-run" });
+  assert.equal(last.outcome, "incomplete");
+  assert.equal(last.reason, "gc_failed");
 });

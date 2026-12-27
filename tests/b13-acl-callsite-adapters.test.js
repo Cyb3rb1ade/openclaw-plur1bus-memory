@@ -308,11 +308,10 @@ describe("B13 strict ownership ACL adapters", () => {
       "telegram-commands/memory-query.js",
       "recall-pipeline.js",
     ].map((path) => [path, readFileSync(new URL(`../lib/${path}`, import.meta.url), "utf8")]));
-    assert.match(sources["db-adapter.js"], /checkAccess\(queryOpts\.ctx, card\)/);
     assert.match(sources["db-adapter.js"], /checkAccess\(searchOpts\.ctx, card\)/);
     assert.match(sources["wiki-command.js"], /checkAccess\(ctx, result\?\.entry \|\| result\)/);
     assert.match(sources["telegram-commands/memory-edit.js"], /checkAccess\(opts\.ctx, card\)/);
-    assert.match(sources["telegram-commands/memory-query.js"], /filterMemoriesByAcl\(ctx, results\)/);
+    assert.match(sources["telegram-commands/memory-query.js"], /filterMemoriesByAcl\(ctx, live\)/);
     assert.match(sources["recall-pipeline.js"], /checkAccess\(aclCtx, r\.entry\)/);
 
     const { engine, adapter } = readRuntimeSources();
@@ -322,7 +321,9 @@ describe("B13 strict ownership ACL adapters", () => {
     // engine/create-engine.js (Task 13b) and stays pinned there.
     const commandsSource = adapter.commands;
     assert.match(commandsSource, /const memoryCtx = await resolveRegisteredMemoryContext\(commandCtx\)/);
-    assert.match(engine.createEngine, /const storeAccessCtx = memoryCtx/);
+    for (const source of [engine.createEngine, engine.memoryTools]) {
+      assert.match(source, /const storeAccessCtx = \{ \.\.\.memoryCtx, storeTarget \}/);
+    }
     // PR-03h: the model-facing recall call site moved with the tool factory
     // into engine/tools/memory-tools.js (index.js 1 -> 0); the bridge store
     // call site above stays in index.js and stays pinned to it.

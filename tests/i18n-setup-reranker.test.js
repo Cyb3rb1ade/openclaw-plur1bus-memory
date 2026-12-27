@@ -41,7 +41,7 @@ describe("i18n setup.reranker keys", () => {
 
   it("advanced invalid-choice diagnostic names the exact valid tokens", () => {
     const message = t("setup.reranker.invalid_advanced_choice", { lang: "en", tone: "default" });
-    assert.match(message, /a, b, or c/);
+    assert.match(message, /enter a or b\./);
   });
 
   it("Cohere-Label enthält 'kostenpflichtig' (de)", () => {

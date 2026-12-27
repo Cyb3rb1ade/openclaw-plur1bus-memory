@@ -221,3 +221,71 @@ describe("OpenAIEmbeddingProvider embedBatch", () => {
     assert.strictEqual(calls, 1, "the coalesced request must be made exactly once for both callers");
   });
 });
+
+it("respects indexed provider results and keeps the cache aligned", async () => {
+  const provider = new OpenAIEmbeddingProvider({ model: "text-embedding-3-small", dimensions: 2, apiKey: "test" });
+  provider._client = { embeddings: { create: async () => ({
+    data: [{ index: 1, embedding: [0, 1] }, { index: 0, embedding: [1, 0] }],
+  }) } };
+  assert.deepEqual(await provider.embedBatch(["first", "second"]), [[1, 0], [0, 1]]);
+  assert.deepEqual(await provider.embed("first"), [1, 0]);
+  for (const data of [
+    [{ index: 0, embedding: [1, 0] }, { index: 0, embedding: [0, 1] }],
+    [{ index: 1, embedding: [1, 0] }, { embedding: [0, 1] }],
+    [{ index: 0, embedding: [1, null] }, { index: 1, embedding: [0, 1] }],
+    [],
+  ]) {
+    provider._client.embeddings.create = async () => ({ data });
+    await assert.rejects(provider.embedBatch(["x", "y"], 0), /index|payload|count mismatch/);
+  }
+  await provider.shutdown();
+});
+
+it("uses the separately configured backup after primary failure and refuses model changes", async () => {
+  const keys = [];
+  const cfg = {
+    model: "text-embedding-3-small", dimensions: 2, apiKey: "primary",
+    credentialResolver: async ({ value, path }) => { keys.push([value, path]); return value; },
+    fallback: { apiKey: "backup", baseUrl: "https://backup.example/v1" },
+  };
+  const provider = new OpenAIEmbeddingProvider(cfg);
+  provider._client = { embeddings: { create: async () => { throw new Error("offline"); } } };
+  provider._fallback._client = { embeddings: { create: async req => {
+    assert.equal(req.model, cfg.model);
+    assert.equal(req.dimensions, 2);
+    return { data: [{ embedding: [1, 0] }] };
+  } } };
+  assert.deepEqual(await provider.embedBatch(["fixture"], 0), [[1, 0]]);
+  assert.deepEqual(keys.map(([value]) => value), ["primary", "backup"]);
+  assert.match(keys[1][1], /embedding\.fallback\.apiKey$/);
+  await provider.shutdown();
+  const incompatible = new OpenAIEmbeddingProvider({ ...cfg, fallback: { ...cfg.fallback, model: "other" } });
+  incompatible._client = { embeddings: { create: async () => { throw new Error("offline"); } } };
+  await assert.rejects(incompatible.embedBatch(["fixture"], 0), /offline/);
+  await incompatible.shutdown();
+});
+
+describe("N54 provider answers", () => {
+  const provider = data => {
+    const instance = new OpenAIEmbeddingProvider({ model: "text-embedding-3-small", dimensions: 2, apiKey: "test" });
+    instance._client = { embeddings: { create: async () => ({ data }) } };
+    return instance;
+  };
+
+  it("N54-D-1 a dropped or null index stands for the list position", async () => {
+    assert.deepEqual(await provider([{ embedding: [1, 0] }, { index: 1, embedding: [0, 1] }]).embedBatch(["a", "b"]), [[1, 0], [0, 1]]);
+    assert.deepEqual(await provider([{ index: null, embedding: [1, 0] }, { index: null, embedding: [0, 1] }]).embedBatch(["a", "b"]), [[1, 0], [0, 1]]);
+    await assert.rejects(provider([{ index: 1, embedding: [1, 0] }, { embedding: [0, 1] }]).embedBatch(["a", "b"]));
+  });
+
+  it("N54-D-5 a failing backup does not hide why the primary access failed", async () => {
+    const instance = new OpenAIEmbeddingProvider({
+      model: "text-embedding-3-small", dimensions: 2, apiKey: "test", fallback: { apiKey: "backup", baseUrl: "https://backup.example/v1" },
+    });
+    const primary = Object.assign(new Error("primary quota"), { status: 429 });
+    const backup = Object.assign(new Error("backup key"), { status: 401 });
+    instance._client = { embeddings: { create: async () => { throw primary; } } };
+    instance._fallback._client = { embeddings: { create: async () => { throw backup; } } };
+    await assert.rejects(instance.embedBatch(["a"]), error => error === primary && error.cause === backup);
+  });
+});

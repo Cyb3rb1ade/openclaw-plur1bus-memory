@@ -220,6 +220,7 @@ function makeCompactionDb() {
   return {
     table: {
       query: () => ({
+        where() { return this; },
         limit: () => ({ toArray: async () => rows }),
       }),
       update: async () => {},
@@ -300,7 +301,10 @@ describe("deterministic LLM result-cache allowlist", () => {
         logger: { info: () => {}, warn: () => {} },
       });
 
-      assert.deepEqual(captureCfg?.resultCacheContext, AGENT_CONTEXTS.conflict);
+      const { validateResult, ...context } = captureCfg.resultCacheContext;
+      assert.deepEqual(context, AGENT_CONTEXTS.conflict);
+      assert.equal(validateResult("{}"), false);
+      assert.equal(validateResult('{"resolution":"keep_a","confidence":0.8}'), true);
       assert.equal(captureCfg?.temperature, 0);
     } finally {
       rmSync(workspaceDir, { recursive: true, force: true });
@@ -584,7 +588,7 @@ describe("deterministic LLM result-cache allowlist", () => {
     );
     assert.equal(countMatches(bridgeStoreSection, /callMergeCheck\([\s\S]{0,220}?mergingLlmCfg,[\s\S]{0,80}?storeAgentId,[\s\S]{0,80}?storeCtx\.callContext/g), 1);
     assert.equal(countMatches(modelStoreSection, /callMergeCheck\(authoritativeCandidate\.text, params\.text, mergingLlmCfg, agentId\)/g), 1);
-    assert.equal(countMatches(bridgeStoreSection, /withDurableMerge\(\{\s*db: storeDb,\s*agentId: storeAgentId,/g), 1);
+    assert.equal(countMatches(bridgeStoreSection, /withDurableMerge\(\{\s*reviewWrite,\s*db: storeDb,\s*agentId: storeAgentId,/g), 1);
     assert.equal(countMatches(modelStoreSection, /withDurableMerge\(\{\s*db,\s*agentId,/g), 1);
 
     const emotionCallCount = extractCallExpressions(emotionSection, "callLlm").length;

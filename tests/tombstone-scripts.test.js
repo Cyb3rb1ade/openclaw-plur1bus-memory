@@ -201,3 +201,20 @@ describe("repair --apply Idempotenz + semantisch invalider Tombstone", () => {
     }
   });
 });
+
+it("N60-A-10 an argument a script does not know stops it before it opens the default store", () => {
+  const home = makeTempDir("unknown-argument-");
+  const { OPENCLAW_HOME: _h, OPENCLAW_STATE_DIR: _s, OPENCLAW_CONFIG_PATH: _c, ...inherited } = process.env;
+  const env = { ...inherited, HOME: home, USERPROFILE: home };
+  const base = ["--base-db=/copy", "--apply"];
+  for (const [script, ...calls] of [
+    ["repair-tombstones.mjs", base, ["--apply", "--workspace"]], ["reapply-tombstones.mjs", base], ["backfill-manual-core-markers.mjs", base],
+    ["dedupe-memory-ids.mjs", ["main", ...base]], ["importance-phase1-reset.mjs", ["main", ...base]],
+    ["migrate-neo-workspace-generations.mjs", ["--roots=/copy", "--apply"], ["--apply", "--root"]], ["migrate-neo-vectors-sidecar.mjs", ["--root"]],
+  ]) for (const args of calls) {
+    const result = spawnSyncBounded(process.execPath, [join(SCRIPTS, script), ...args], { encoding: "utf8", env });
+    assert.equal(result.status, 1, `${script}: ${result.stdout}`);
+    assert.match(result.stderr, /unknown or incomplete argument: --/, script);
+    assert.equal(result.stdout, "", script);
+  }
+});

@@ -19,9 +19,9 @@ describe("merging-approval-gate", () => {
     const added = [];
     return {
       query: () => ({
-        limit: () => ({
-          toArray: async () => rows,
-        }),
+        toArray: async () => rows,
+        where: (where) => makeDbTable(where.startsWith("id = ") ? rows.filter(({ id }) => where.includes(id)) : rows).query(),
+        limit() { return this; },
       }),
       update: async ({ where, values }) => {
         const m = where.match(/id = '([0-9a-f-]{36})'/i);

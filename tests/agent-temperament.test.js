@@ -318,7 +318,9 @@ describe("Temperament: Dashboard-Aktion", () => {
     assert.deepEqual(await apply({ logger, setTemperament: async () => { throw Object.assign(new Error("no row"), { code: "denied_choice" }); } }), { ok: false, code: "denied_choice" });
     assert.deepEqual(await apply({ logger, setTemperament: async () => { throw new Error("lock timed out"); } }), { ok: false, code: "failed" });
     assert.deepEqual(await apply({ logger, setTemperament: async (request) => ({ ...request, changed: false }) }), { ok: true, code: "temperament_unchanged" });
-    assert.deepEqual(logs, ["WARN memory-lancedb-namespaced: control write action failed: lock timed out"], "nur echte Änderungen erzeugen eine Audit-Zeile");
+    assert.equal(logs.length, 1, "nur echte Änderungen erzeugen eine Audit-Zeile");
+    assert.match(logs[0], /^WARN memory-lancedb-namespaced: control write action failed: Error textLen=\d+ sha=[0-9a-f]{12}$/);
+    assert.ok(!logs[0].includes("lock timed out"));
     for (const code of ["temperament_saved", "temperament_reset", "temperament_unchanged"]) assert.ok(writeResultText(code), code);
     assert.match(writeResultText("temperament_saved"), /reloads the plugin/);
     // Träume und Antwortstil lesen nur den Namen aus dem eigenen Eintrag; die Zeile "default" verspricht das nicht.

@@ -64,7 +64,7 @@ function event(content, opts = {}) {
     compressed ? zstdCompressSync(Buffer.from(json)) : null, Buffer.byteLength(json), role];
 }
 
-async function setup(rows, events, pluginConfig = {}, { withIndex = false, conversations } = {}) {
+async function setup(rows, events, pluginConfig = {}, { withIndex = false, conversations, agents = { list: [{ id: "main", identity: { name: "Pilot" } }] } } = {}) {
   const home = makeTempDir("group-speaker-backfill-");
   const base = join(home, "memory", "lancedb-namespaced");
   const agentDir = join(base, "main");
@@ -72,7 +72,7 @@ async function setup(rows, events, pluginConfig = {}, { withIndex = false, conve
   mkdirSync(agentDir, { recursive: true });
   mkdirSync(transcriptDir, { recursive: true });
   writeFileSync(join(home, "openclaw.json"), JSON.stringify({
-    agents: { list: [{ id: "main", identity: { name: "Pilot" } }] },
+    agents,
     plugins: { entries: { [PLUGIN_ID]: { config: pluginConfig } } },
   }));
   const db = await lance.connect(agentDir);
@@ -207,6 +207,25 @@ test("dry run classifies exact, zstd block, missing, conflicting, stale and sess
   const widened = await cli(f, ["--window-minutes", "21"]);
   assert.equal(widened.code, 0, widened.error);
   assert.equal(widened.result.counts.user.outsideWindow, 1);
+});
+
+test("an attributed row whose text matches only events without sender data does not end the run", async () => {
+  const sourceTurnId = randomUUID();
+  const attributed = { sourceTurnId, speakerId: "42", speakerName: "Ada", groupTitle: "Build team", threadId: "7" };
+  const already = row(HEADER + "A repeated sentence, now only in an old session.", attributed);
+  const reply = row("The reply of that turn.", { sourceTurnId, sourceMessageRole: "assistant" });
+  const open = row("Another message with its sender in the transcript.");
+  for (const at of [TIME, TIME - 30 * 24 * 60 * 60_000]) {
+    const f = await setup([already, reply, open], [
+      event("A repeated sentence, now only in an old session.", { seq: 1, metadata: false, at }),
+      event(open.text, { seq: 2 }),
+    ]);
+    const { code, result, error } = await cli(f);
+    assert.equal(code, 0, error);
+    assert.equal(result.selected, 1);
+    assert.equal(result.counts.user.alreadyAttributed, 1);
+    assert.equal(result.counts.assistant.noTurnPartner, 1);
+  }
 });
 
 test("oversized captures need a unique literal anchor of at least 40 characters", async () => {
@@ -372,7 +391,8 @@ test("session evidence requires a primary group and no competing group or direct
     ["direct", "group-42", "group", "-42:topic:7", "7"],
     ["direct", "direct-50", "direct", "50", null, "participant"],
     ["related", "group-42", "group", "-42:topic:7", "7", "related"],
-  ] });
+  // N56-A-16: newer hosts keep the agents in `entries`.
+  ], agents: { entries: { main: { identity: { name: "Pilot" } } } } });
   const { code, error, result } = await cli(f);
   assert.equal(code, 0, error);
   assert.equal(result.transcript.sessionConversations, "available");
@@ -740,3 +760,15 @@ test("apply clears a stored contextual header because the new vector is embedded
   assert.equal(stored.embeddingContextHeader, "");
   assert.equal(Number(stored.embeddingContextVersion), 0);
 });
+
+for (const [name, text] of [["starts with a commit hash", `${"0123abcdef".repeat(4)} is deployed`], ["is Hindi", "की बात"], ["is an emoji", "\u{1F600}\u{1F600}"]]) {
+  test(`N65-A-4 the query check passes for a group message that ${name}`, async () => {
+    const memory = row(text);
+    const f = await setup([memory], [event(memory.text)], {}, { withIndex: true });
+    const applied = await cli(f, ["--apply", "--snapshot", await snapshot(f)], {
+      createEmbedder: async () => ({ dimensions: 2, embedBatch: async (texts) => texts.map(() => [1, 0]) }),
+    });
+    assert.equal(applied.code, 0, applied.error);
+    assert.deepEqual(applied.result.queryCheck, { ftsLimits: [30, 100], vector: true });
+  });
+}

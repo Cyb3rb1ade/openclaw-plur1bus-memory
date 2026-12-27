@@ -76,7 +76,7 @@ describe("denied Obsidian mutation policy is readable", () => {
     assert.deepEqual(readdirSync(vaultPath), []);
   });
 
-  it("the feature cron prints the text and then fails the run", async () => {
+  it("the feature cron suppresses the text and still fails the run", async () => {
     let output = "";
     const text = "⚠️ PLUR1BUS hat nichts geschrieben";
     await assert.rejects(
@@ -90,6 +90,6 @@ describe("denied Obsidian mutation policy is readable", () => {
       }),
       /evening-review denied by mutation policy \(mode_not_apply\(augment\)\)/,
     );
-    assert.equal(output, `${text}\n`);
+    assert.equal(output, "NO_REPLY\n");
   });
 });

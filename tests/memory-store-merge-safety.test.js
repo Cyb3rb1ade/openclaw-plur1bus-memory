@@ -25,7 +25,7 @@ function makeMockApi(baseDbPath) {
     pluginConfig: {
       baseDbPath,
       embedding: { provider: "local-transformers", local: { dimensions: VECTOR_DIM } },
-      merging: { enabled: true, autoApply: true, model: "mock-model", apiKey: "sk-test" },
+      merging: { enabled: true, autoApply: true, policy: "semantic", model: "mock-model", apiKey: "sk-test" },
       // Isolate merge-safety behavior from an explicitly enabled emotion Tier-3,
       // which would add a store-time LLM call to this test's global counter.
       emotion: { t3: { enabled: false } },
@@ -180,5 +180,52 @@ describe("memory store merge safety (K1-04)", () => {
     const rows = await checkDb.table.query().toArray();
     assert.ok(rows.some((r) => r.id === sameProjectId), "original memory must be preserved when mergedText loses facts");
     assert.ok(rows.some((r) => r.text.includes("extern")), "new memory must be stored separately");
+  });
+
+  it("N19-2-2 preserves critical type and confirmed flag across memory_store merges", async () => {
+    const mergeAgent = "testagent-merge-n19";
+    OpenAI.Chat.Completions.prototype.create = async () => ({
+      choices: [{
+        message: {
+          content: JSON.stringify({
+            merge: true,
+            reason: "same person",
+            mergedText: "Anna arbeitet beim Service intern und extern.",
+          }),
+        },
+      }],
+    });
+    LocalTransformersEmbeddingProvider.prototype.embedPassage = async () => makeVector(0.25);
+
+    const localDb = new MemoryDB(join(basePath, mergeAgent), VECTOR_DIM);
+    await localDb.init();
+    const personId = "55555555-5555-4555-8555-555555555555";
+    await localDb.store({
+      id: personId,
+      text: "Anna arbeitet beim Service intern.",
+      vector: makeVector(0.2),
+      category: "fact",
+      type: "person",
+      confirmed: true,
+      createdAt: Date.now(),
+      storedBy: mergeAgent,
+    });
+
+    const api = makeMockApi(basePath);
+    plugin.register(api);
+    const tools = api._toolFactory({ agentId: mergeAgent, workspaceDir });
+    const storeTool = tools.find((t) => t.name === "memory_store");
+    const result = await storeTool.execute("call-n19-2-2", {
+      text: "Anna arbeitet beim Service extern.",
+      category: "fact",
+    });
+    assert.equal(result.details.action, "merged");
+
+    const checkDb = new MemoryDB(join(basePath, mergeAgent), VECTOR_DIM);
+    await checkDb.init();
+    const mergedRow = await checkDb.getById(result.details.id);
+    assert.ok(mergedRow);
+    assert.equal(mergedRow.type, "person");
+    assert.equal(Boolean(mergedRow.confirmed), true);
   });
 });

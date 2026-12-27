@@ -14,7 +14,7 @@ import { normalizeProfile, profileFingerprintId } from "../lib/local-inference/p
 import { createLoopbackFetch, MEDIA_ROUTES } from "../lib/host-network.js";
 import { decisionHostHash } from "../lib/decision/url-policy.js";
 import { mediaProbeJpeg, mediaProbeWav } from "../lib/local-inference/media-probe-data.js";
-import { PROFILE, SHA, endpointFor, fakeSlots, startFake, unitVector } from "./helpers/local-inference-fake.js";
+import { PROFILE, SHA, endpointFor, fakeSlots, frozenProbeTime, startFake, unitVector } from "./helpers/local-inference-fake.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
 const MEDIA_PROFILE = Object.freeze({
@@ -64,9 +64,12 @@ const embedCall = (runtime, modality = "image", extra = {}) => runtime.requestJs
 
 test("media probe: image and audio constants go to a media-only endpoint, no text probe runs, the wire is the measured one", async (t) => {
   const fake = await litert(t);
-  const runtime = build({ config: cfgFor([mediaEndpoint(fake)]) });
+  const { clock, timers, deadlines, pending } = frozenProbeTime();
+  const runtime = build({ config: cfgFor([mediaEndpoint(fake)]), clock, timers });
   const [report] = await runtime.probe({ id: "gpu1", deep: true });
   assert.equal(report.ok, true, JSON.stringify(report));
+  assert.equal(deadlines[0], PROBE.timeoutMs);
+  assert.equal(pending.size, 0);
   const caps = report.capabilities.mediaEmbeddings;
   assert.equal(caps.image.ok, true);
   assert.equal(caps.image.dimensions, 4);
@@ -159,6 +162,17 @@ test("egress: a text acknowledgement never covers media, the media acknowledgeme
   const snap = c.snapshot();
   assert.equal(snap.endpoints[0].media.embedding.egress.acknowledged, true);
   assert.equal(snap.endpoints[0].egress.acknowledged, true);
+});
+
+test("N58-C-5: the status names an endpoint's own media model, and null while the profile or the endpoint decides", () => {
+  const fake = { url: "http://127.0.0.1:9", hostHash: "0".repeat(64) };
+  const of = (media, description) => {
+    const { media: { embedding, description: described } } = build({ config: cfgFor([mediaEndpoint(fake, { description }, media)]) }).snapshot().endpoints[0];
+    return [embedding.model, described.model];
+  };
+  assert.deepEqual(of({}, {}), [null, null]);
+  assert.deepEqual(of({ model: MEDIA_PROFILE.model }, {}), [null, null]);
+  assert.deepEqual(of({ model: "gemma-own" }, { model: "vision-own" }), ["gemma-own", "vision-own"]);
 });
 
 test("a media-only acknowledged host answers media and never serves a text need", async (t) => {

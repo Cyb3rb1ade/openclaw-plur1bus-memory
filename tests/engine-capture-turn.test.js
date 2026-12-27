@@ -108,7 +108,8 @@ describe("lightDreamIdentity (final review I3)", () => {
 
   it("captureTurn hands opts.memoryCtx to lightDreamIdentity", () => {
     const source = readFileSync(join(root, "engine", "capture", "capture-turn.js"), "utf8");
-    assert.match(source, /lightDreamIdentity\(opts\.memoryCtx,/);
+    assert.match(source, /memoryCtx: opts\.memoryCtx,/);
+    assert.match(readFileSync(join(root, "engine", "capture", "post-turn-work.js"), "utf8"), /lightDreamIdentity\(memoryCtx,/);
   });
 });
 

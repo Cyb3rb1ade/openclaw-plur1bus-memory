@@ -222,6 +222,9 @@ test("uninstall stops the slot, clears its target state and removes the files", 
   assert.equal((await controller.apply({ operation: "uninstall", slot: "chat" }, writer)).code, "uninstalled");
   assert.equal(writer.file.block.local.slots.chat.run, false);
   assert.deepEqual(f.removed.at(-1), ["remove", "chat"]);
+  const remove = f.preparation.remove;
+  f.preparation.remove = async ref => { await remove(ref); return false; };
+  assert.equal((await controller.apply({ operation: "uninstall", slot: "chat" }, writer)).code, "uninstalled_audit_failed");
   assert.ok(f.selects.some(([slot, spec]) => slot === "chat" && spec === "stopSlot"));
 });
 
@@ -234,4 +237,20 @@ test("probe goes through the runtime; restart asks the supervisor", async () => 
   assert.deepEqual(probes, [{ id: "gpu1", deep: true }]);
   assert.equal((await controller.apply({ operation: "restart", slot: "chat" }, null)).code, "restart_started");
   assert.equal((await controller.apply({ operation: "restart", slot: "embedding" }, null)).code, "restart_unchanged");
+});
+
+test("endpoint removal waits for the audit and distinguishes a missing log from a failed removal", async () => {
+  const f = fakes();
+  const writer = fileWriter({ endpoints: [{ id: "gpu1", baseUrl: "http://127.0.0.1:8080" }] });
+  const audit = Promise.withResolvers();
+  f.preparation.audit = () => audit.promise;
+  const controller = createInstanceController({ cfg: { localInference: writer.file.block }, stateRoot: STATE_ROOT,
+    supervisor: f.supervisor, preparation: f.preparation });
+  let finished = false;
+  const pending = controller.apply({ operation: "remove", id: "gpu1" }, writer).then(result => { finished = true; return result; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(writer.file.block.endpoints, []);
+  assert.equal(finished, false);
+  audit.resolve(false);
+  assert.deepEqual(await pending, { ok: true, code: "removed_audit_failed", id: "gpu1" });
 });

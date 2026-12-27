@@ -39,3 +39,22 @@ describe("dimension-guard", () => {
     assert.ok(typeof mockResult.error === "string");
   });
 });
+
+it("closes every acquired handle when a table or its schema is incomplete", async () => {
+  for (const names of [[], ["memories"], ["memories", "_embedding_identity"]]) {
+    const closed = [];
+    const result = await readExistingTableDimension("fixture", {
+      connect: async () => ({
+        tableNames: async () => names,
+        openTable: async name => ({
+          schema: async () => ({ fields: names.length === 2 ? [{ name: "vector", type: { listSize: 2 } }] : [] }),
+          query: () => ({ limit: () => ({ toArray: async () => [] }) }),
+          close: () => closed.push(name),
+        }),
+        close: () => closed.push("db"),
+      }),
+    });
+    assert.equal(result.status, names.length ? "unknown" : "no-table");
+    assert.deepEqual(closed, [...names].reverse().concat("db"));
+  }
+});

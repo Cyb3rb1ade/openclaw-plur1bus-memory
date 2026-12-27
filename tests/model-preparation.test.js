@@ -77,6 +77,28 @@ describe("automatic local embedding model preparation", () => {
     assert.deepStrictEqual(manifest.configSchema.properties.modelPreparation.properties.profile.enum, ids);
   });
 
+  it("reports a prepared model as ready when several readable namespaces rule out a migration", async () => {
+    const stateRoot = makeTempDir("plur1bus-model-preparation-namespaces-");
+    const prepare = (inventoryActiveGeneration) => createModelPreparationCoordinator({
+      stateRoot,
+      cacheDir: join(stateRoot, "models"),
+      config: targetConfig(),
+      activeFingerprint: activeFingerprint(),
+      ensureArtifacts: async (profile) => ({ downloaded: 0, reused: profile.artifacts.length, artifacts: [] }),
+      validateArtifacts: async (profile) => validArtifactInspection(profile),
+      inventoryActiveGeneration,
+      statDisk: async () => ({ freeBytes: 10_000_000 }),
+    }).start();
+    const refuse = (code) => async () => { throw Object.assign(new Error("inventory refused"), { code }); };
+    const ready = await prepare(refuse("reembedding_multiple_namespaces"));
+    assert.equal(ready.state, "ready");
+    assert.equal(ready.reembedding, null);
+    assert.equal(ready.errorCode, "reembedding_multiple_namespaces");
+    const failed = await prepare(refuse("EIO"));
+    assert.equal(failed.state, "failed");
+    assert.equal(failed.errorCode, "generation_inventory_failed");
+  });
+
   it("downloads, validates, persists progress, and only suggests re-embedding", async () => {
     const stateRoot = makeTempDir("plur1bus-model-preparation-");
     const cacheDir = join(stateRoot, "models");

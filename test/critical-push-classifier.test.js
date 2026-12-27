@@ -383,3 +383,16 @@ test('runClassifier: Push-Nachricht enthält Kurzreferenz statt voller UUID', as
     rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+test('corrupt critical push counts block increments and cleanup without losing any dates', t => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'plur1bus-cps-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const path = join(stateDir, 'agent-x.json');
+  for (const raw of ['{"2026-05-01":2,', 'null', '[]', '{"2026-05-01":2,"2026-05-28":"broken"}']) {
+    writeFileSync(path, raw);
+    for (const change of [incrementCount, cleanupOldCounts]) {
+      assert.throws(() => change('agent-x', '2026-05-28', { stateDir }), /critical push counts unavailable/);
+      assert.strictEqual(readFileSync(path, 'utf8'), raw);
+    }
+  }
+});

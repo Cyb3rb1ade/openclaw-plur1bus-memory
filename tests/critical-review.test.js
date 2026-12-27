@@ -326,9 +326,9 @@ describe("Nachricht (UX-Vertrag)", () => {
   it("zeigt Kurzreferenz und funktionierende Textbefehle", () => {
     const msg = buildCriticalMessage(card, { lang: "de" });
     assert.match(msg.text, /Referenz: 9a018/);
-    assert.match(msg.text, /\/plur1bus critical accept 9a018/);
-    assert.match(msg.text, /\/plur1bus critical reject 9a018/);
-    assert.match(msg.text, /\/plur1bus critical edit 9a018/);
+    assert.match(msg.text, /\/plur1bus critical accept 9a018\.[\w-]{22}/);
+    assert.match(msg.text, /\/plur1bus critical reject 9a018\.[\w-]{22}/);
+    assert.match(msg.text, /\/plur1bus critical edit 9a018\.[\w-]{22}/);
   });
 
   it("rendert keine toten Schalter oder Callback-Daten", () => {
@@ -372,4 +372,22 @@ describe("Nachricht (UX-Vertrag)", () => {
     assert.doesNotMatch(hidden.text, /zwei Wochen/);
     assert.match(hidden.text, /ausgeblendet/);
   });
+});
+
+it("N45-1-1 the displayed action resolves only its original card, with no raw UUID in the text", () => {
+  const text = buildCriticalMessage({ id: UUID_A, shortRef: "9a018" }).text;
+  const ref = text.match(/critical accept (\S+)/)[1];
+  assert.ok(!text.includes(UUID_A));
+  assert.equal(resolveShortRef(ref, [{ id: UUID_A }]).id, UUID_A);
+  assert.equal(resolveShortRef(ref, [{ id: UUID_A.replace(/^a/, "b") }]).ok, false);
+  assert.equal(resolveShortRef("fffff" + ref.slice(5), [{ id: UUID_A }]).ok, false);
+});
+
+it("N50-1-1 preserve the unique stored UUID spelling in bound and manual references", () => {
+  const id = UUID_A.toUpperCase();
+  const bound = buildCriticalMessage({ id, shortRef: "9a018" }).text.match(/critical accept (\S+)/)[1];
+  for (const ref of [bound, UUID_A]) {
+    assert.equal(resolveShortRef(ref, [{ id }]).id, id);
+    assert.equal(resolveShortRef(ref, [{ id }, { id: UUID_A }]).error, "ambiguous");
+  }
 });

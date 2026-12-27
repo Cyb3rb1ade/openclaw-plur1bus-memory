@@ -1,8 +1,8 @@
 /**
  * memory-lancedb-namespaced
  *
- * Version: siehe openclaw.plugin.json (Single Source of Truth, gepflegt
- * via scripts/bump-version.sh). Dieser Header beschreibt das Verhalten,
+ * Version: siehe openclaw.plugin.json (Single Source of Truth).
+ * Dieser Header beschreibt das Verhalten,
  * keine bestimmte Version.
  *
  * Per-Agent-LanceDB unter {baseDbPath}/{agentId}/ via ctx.agentId-Routing.

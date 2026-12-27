@@ -3,7 +3,8 @@
  * previews and keeps a nonce bound to user and chat, `/plur1bus skills confirm <nonce>` writes through the one shared mutator.
  */
 import assert from "node:assert/strict";
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 
 import { applyFeatureProfile, recommendedProfile, safeProfile } from "../lib/setup/feature-profiles.js";
@@ -65,7 +66,7 @@ async function harness(t, { security = { allowedUserIds: ["12345"] }, hostConfig
     senderId: "12345", userId: "12345", chatId: "telegram:12345", sessionKey: "agent:agent-a:telegram:direct:12345",
     config: { workspaceDir }, workspaceDir, ...extra,
   });
-  return { handler, ctx, state };
+  return { handler, ctx, state, baseDbPath };
 }
 const nonceOf = (reply) => reply.text.match(/skills confirm ([0-9a-f-]{36})/i)?.[1];
 
@@ -94,6 +95,17 @@ test("T-B14: the right confirmation writes both keys once through the shared mut
   const again = await h.handler(h.ctx(`skills confirm ${nonce}`));
   assert.equal(h.state.writes.length, 1, "a nonce works once");
   assert.ok(again.text);
+});
+
+test("N56-F-1 the audit names the operator, not the chat's owner, for a call through the operator path", async (t) => {
+  for (const [extra, actor] of [[{}, "telegram:12345"], [{ origin: "operator", source: "cli", gatewayClientScopes: ["operator.admin"] }, "operator"]]) {
+    const h = await harness(t);
+    await h.handler(h.ctx(`skills confirm ${nonceOf(await h.handler(h.ctx("setup skills", extra)))}`, extra));
+    assert.equal(h.state.writes.length, 1);
+    const audit = readFileSync(join(h.baseDbPath, ".adaptive-learning", "destructive-ops.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    assert.equal(audit.at(-1).op, "skill.default.apply");
+    assert.equal(audit.at(-1).actor, actor);
+  }
 });
 
 test("T-B14: a wrong user, a wrong chat and an unknown nonce write nothing", async (t) => {

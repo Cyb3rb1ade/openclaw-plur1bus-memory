@@ -199,3 +199,15 @@ describe("neo vector sidecar", () => {
     }
   });
 });
+
+it("N53-8-20 invalid inline vectors leave every source intact before migration", () => {
+  const dir = makeRoot("invalid-vector-");
+  const file = join(dir, "memory-candidates.jsonl");
+  const original = '{"id":"valid","embedding":[1,2]}\n{"id":"invalid","embedding":[1,null]}\n';
+  writeFileSync(file, original);
+  for (const dryRun of [true, false]) {
+    assert.throws(() => migrateInlineVectorsToSidecar(dir, { dryRun }), /Invalid inline vector/);
+    assert.equal(readFileSync(file, "utf8"), original);
+    assert.equal(existsSync(join(dir, "vector-index.json")), false);
+  }
+});

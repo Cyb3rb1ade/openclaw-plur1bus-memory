@@ -299,4 +299,29 @@ describe("engine/admin/obsidian.js — detect tolerates a vault that vanishes mi
     });
     assert.ok(existsSync(vaultB), "vaultB should still exist for this case");
   });
+
+  it("N27-3-1: detect() scopes configured obsidianBridge.workspaces strictly to principal.agentId", async () => {
+    const stateDir = makeTempDir("n27-3-1-state-");
+    const vaultAlpha = makeVaultDir(stateDir, "vault-alpha");
+    const vaultBeta = makeVaultDir(stateDir, "vault-beta");
+    const host = stubHostWithVaultWorkspace(stateDir, vaultAlpha);
+    const engine = createEngine(host, {
+      ...config(freshBaseDbPath("n27-3-1-")),
+      obsidianBridge: {
+        enabled: false,
+        workspaces: [
+          { workspace_id: "alpha-ws", agent_id: "agent-alpha", path: vaultAlpha },
+          { workspace_id: "beta-ws", agent_id: "agent-beta", path: vaultBeta },
+        ],
+      },
+    });
+    try {
+      const res = await engine.admin.obsidian.detect({ ...principalFor("agent-alpha"), trust: "inferred" }, agent);
+      assert.equal(res.agentId, "agent-alpha");
+      assert.equal(res.vaults.some((v) => v.path === vaultBeta), false, "foreign agent vault must not leak into detect()");
+      assert.equal(res.vaults.some((v) => v.path === vaultAlpha), true);
+    } finally {
+      await engine.close({ budgetMs: 5_000 });
+    }
+  });
 });

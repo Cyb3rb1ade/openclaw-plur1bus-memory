@@ -5,11 +5,12 @@ import { it } from "node:test";
 import { MemoryDB } from "../engine/store/memory-db.js";
 import { safeUpdate } from "../lib/safe-update.js";
 import { executeCompactionMergeAction, runMemoryCompaction } from "../lib/jobs/memory-compaction.js";
-import { replaceLightDreamRow } from "../lib/dreaming/light-dream.js";
+import { strengthenMemory } from "../lib/dreaming/light-dream.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 
 const SOURCE = "msg-" + "a".repeat(64);
 const OTHER_SOURCE = "msg-" + "b".repeat(64);
+const TEXT_HASH = "c".repeat(64);
 
 async function fixture(t) {
   const dir = makeTempDir("plur1bus-source-versions-");
@@ -19,7 +20,7 @@ async function fixture(t) {
   const row = {
     id, text: "The export uses 48 rows.", summary: "48 rows", vector: [1, 0], category: "fact",
     importance: 0.5, createdAt: Date.now(), scope: "agent-private", agentId: "agent-a",
-    storedBy: "agent-a", sourceMessageRole: "user", sourceMessageId: SOURCE,
+    storedBy: "agent-a", sourceMessageRole: "user", sourceMessageId: SOURCE, sourceTextHash: TEXT_HASH,
   };
   await db.store(row);
   return { dir, db, id, row };
@@ -37,6 +38,7 @@ it("keeps original message evidence on the superseded row and through metadata u
   assert.equal(original.supersededBy, res.newId);
   assert.equal(revision.previousVersion, id);
   assert.equal(revision.sourceMessageId, "");
+  assert.deepEqual([original.sourceTextHash, revision.sourceTextHash], [TEXT_HASH, ""]);
 });
 
 it("a source ID alone cannot create a correction or change its chain", async (t) => {
@@ -83,22 +85,22 @@ it("a compaction synthesis archives its originals and carries only their card li
   await db.store({ ...row, id: otherId, text: "The export runs nightly.", sourceMessageId: OTHER_SOURCE });
   const sources = new Map([[id, await db.getById(id)], [otherId, await db.getById(otherId)]]);
   const out = await executeCompactionMergeAction(db.table,
-    { id, targetId: otherId, mergedText: "The nightly export uses 48 rows." },
+    { id, targetId: otherId, mergedText: "The export uses 48 rows. The export runs nightly." },
     sources, {}, dir, null, { baseDbPath: dir, agentId: "agent-a" });
   assert.equal(out.added, true);
   const rows = await db.table.query().toArray();
   const merged = rows.find(r => r.id !== id && r.id !== otherId);
   assert.equal(merged.sourceMessageId, "");
+  assert.equal(merged.sourceTextHash, "");
   assert.deepEqual(JSON.parse(merged.mergedFrom), [id, otherId]);
   assert.equal((await db.getById(id)).sourceMessageId, SOURCE);
   assert.equal((await db.getById(otherId)).sourceMessageId, OTHER_SOURCE);
 });
 
-it("strengthening a captured row keeps its message while a rewritten fallback row drops it", async (t) => {
+it("strengthening a captured row keeps its message", async (t) => {
   const { db, id } = await fixture(t);
-  for (const patch of [{ replayCount: 1 }, { text: "Reinterpreted source" }]) {
-    const original = await db.getById(id);
-    assert.equal((await replaceLightDreamRow(db, original, { ...original, ...patch })).added, true);
-    assert.equal((await db.getById(id)).sourceMessageId, patch.text ? "" : SOURCE);
-  }
+  assert.equal(await strengthenMemory(db, id), true);
+  const row = await db.getById(id);
+  assert.equal(Number(row.replayCount), 1);
+  assert.equal(row.sourceMessageId, SOURCE);
 });

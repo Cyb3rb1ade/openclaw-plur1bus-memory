@@ -401,47 +401,55 @@ describe("import ledger durability (K1)", () => {
   });
 });
 
-const activeTimeouts = () => process.getActiveResourcesInfo().filter((r) => r === "Timeout").length;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 describe("withImportLock in-process wait is bounded (K1 fix round)", () => {
-  it("timeout and abort while queued behind a long holder; the queue keeps serving", { timeout: TEST_TIMEOUT_MS }, async () => {
+  it("timeout and abort while queued behind a long holder; the queue keeps serving", { timeout: TEST_TIMEOUT_MS }, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
     const base = makeTempDir("imp-lock-queue-bound-");
-    const baseline = activeTimeouts();
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
     const order = [];
     let active = 0;
     let maxActive = 0;
-    const holderWork = async (name, ms) => {
+    const holderWork = async (name) => {
       active += 1;
       maxActive = Math.max(maxActive, active);
       order.push(`${name}:start`);
-      await sleep(ms);
+      if (name === "A") {
+        entered.resolve();
+        await release.promise;
+      }
       order.push(`${name}:end`);
       active -= 1;
       return name;
     };
 
-    const holder = withImportLock(base, "agent-a", () => holderWork("A", 600));
-    await sleep(5); // A holds the slot
+    const holder = withImportLock(base, "agent-a", () => holderWork("A"));
+    await entered.promise;
 
     const t0 = Date.now();
-    const timedOut = withImportLock(base, "agent-a", () => holderWork("B", 1), { timeoutMs: 100 })
+    const timedOut = withImportLock(base, "agent-a", () => holderWork("B"), { timeoutMs: 100 })
       .then(() => ({ ok: true }), (e) => ({ ok: false, code: e.code, ms: Date.now() - t0 }));
     const controller = new AbortController();
-    const aborted = withImportLock(base, "agent-a", () => holderWork("C", 1), { signal: controller.signal })
+    const aborted = withImportLock(base, "agent-a", () => holderWork("C"), { signal: controller.signal })
       .then(() => ({ ok: true }), (e) => ({ ok: false, name: e.name, ms: Date.now() - t0 }));
-    const d = withImportLock(base, "agent-a", () => holderWork("D", 5));
-    const e = withImportLock(base, "agent-a", () => holderWork("E", 5));
-    setTimeout(() => controller.abort(), 50);
+    const d = withImportLock(base, "agent-a", () => holderWork("D"));
+    const e = withImportLock(base, "agent-a", () => holderWork("E"));
+    t.mock.timers.tick(50);
+    controller.abort();
+    const c = await aborted;
+    assert.equal(c.ok, false);
+    assert.equal(c.name, "AbortError");
+    assert.equal(c.ms, 50);
+    t.mock.timers.tick(50);
 
     const b = await timedOut;
     assert.equal(b.ok, false);
     assert.equal(b.code, "IMPORT_LOCK_BUSY");
-    assert.ok(b.ms >= 90 && b.ms < 300, `timeout took ${b.ms}ms`);
-    const c = await aborted;
-    assert.equal(c.ok, false);
-    assert.equal(c.name, "AbortError");
-    assert.ok(c.ms >= 40 && c.ms < 250, `abort took ${c.ms}ms`);
+    assert.equal(b.ms, 100);
+    assert.deepEqual(order, ["A:start"]);
+    release.resolve();
 
     assert.deepEqual(await Promise.all([holder, d, e]), ["A", "D", "E"]);
     assert.equal(maxActive, 1);
@@ -451,15 +459,16 @@ describe("withImportLock in-process wait is bounded (K1 fix round)", () => {
     // The queue is idle again: a fresh caller gets the slot at once.
     const t1 = Date.now();
     assert.equal(await withImportLock(base, "agent-a", async () => "F", { timeoutMs: 50 }), "F");
-    assert.ok(Date.now() - t1 < 50);
-    assert.equal(activeTimeouts(), baseline, "no stray timers");
+    assert.equal(Date.now(), t1);
+    t.mock.timers.runAll();
+    assert.equal(Date.now(), t1, "no stray timers");
   });
 
-  it("an already-aborted signal and an expired deadline reject without queueing", { timeout: TEST_TIMEOUT_MS }, async () => {
+  it("an already-aborted signal and an expired deadline reject without queueing", { timeout: TEST_TIMEOUT_MS }, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
     const base = makeTempDir("imp-lock-queue-pre-");
-    let release;
-    const holder = withImportLock(base, "agent-a", () => new Promise((r) => { release = r; }));
-    await sleep(5);
+    const release = Promise.withResolvers();
+    const holder = withImportLock(base, "agent-a", () => release.promise);
     await assert.rejects(
       () => withImportLock(base, "agent-a", async () => {}, { signal: AbortSignal.abort() }),
       (e) => e.name === "AbortError",
@@ -468,28 +477,35 @@ describe("withImportLock in-process wait is bounded (K1 fix round)", () => {
       () => withImportLock(base, "agent-a", async () => {}, { timeoutMs: 0 }),
       (e) => e.code === "IMPORT_LOCK_BUSY",
     );
-    release();
+    release.resolve();
     await holder;
     assert.equal(await withImportLock(base, "agent-a", async () => "next", { timeoutMs: 50 }), "next");
   });
 
-  it("the deadline covers queue wait plus file-lock acquire", { timeout: TEST_TIMEOUT_MS }, async () => {
+  it("the deadline covers queue wait plus file-lock acquire", { timeout: TEST_TIMEOUT_MS }, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
     const base = makeTempDir("imp-lock-queue-file-");
     const lockPath = importLockPath(base, "agent-a");
-    // The in-process holder leaves at ~150 ms, handing the file over to a live
+    // The in-process holder leaves at 150 ms, handing the file over to a live
     // foreign holder (its release never removes a lock that is not ours).
+    const entered = Promise.withResolvers();
     const holder = withImportLock(base, "agent-a", async () => {
+      entered.resolve();
       await sleep(150);
       writeForeignLock(lockPath, { pid: process.ppid });
     });
-    await sleep(5);
+    await entered.promise;
     const t0 = Date.now();
-    const waiter = withImportLock(base, "agent-a", async () => "ran", { timeoutMs: 300 });
+    const waiter = withImportLock(base, "agent-a", async () => "ran", { timeoutMs: 300 })
+      .then(() => "ran", error => ({ code: error.code, ms: Date.now() - t0 }));
+    t.mock.timers.tick(150);
     await holder;
-    await assert.rejects(() => waiter, (e) => e.code === "IMPORT_LOCK_BUSY");
+    // The remaining time belongs to file-lock retries, not a fresh deadline.
+    t.mock.timers.tick(149);
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(1);
+    assert.deepEqual(await waiter, { code: "IMPORT_LOCK_BUSY", ms: 300 });
     assert.equal(JSON.parse(readFileSync(lockPath, "utf8")).nonce, "foreign-nonce");
-    const ms = Date.now() - t0;
-    assert.ok(ms >= 280 && ms < 500, `total wait ${ms}ms (one 300 ms deadline)`);
   });
 });
 

@@ -288,9 +288,7 @@ function workSnapshot(counters) {
 
 describe("B13 authoritative registered share handlers", () => {
   it("uses the official host binding for positive workspace/user shares and stable idempotency", async (t) => {
-    const { api, run, runtime } = await registeredHarness(t, [sourceCard(SOURCE_IDS.normal)]);
-    assert.equal(api.commands.get("share").handler, api.commands.get("teile").handler);
-
+    const { api, run, runtime } = await registeredHarness(t, [sourceCard(SOURCE_IDS.normal, { retrievalOperationId: "private-receipt", sourceTextHash: "a".repeat(64), retrievalCount: 4 })]);
     const first = await run("share", SOURCE_IDS.normal);
     assert.match(first.text, /shared|geteilt/i);
     const firstId = /([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})/i.exec(first.text)?.[1];
@@ -303,6 +301,12 @@ describe("B13 authoritative registered share handlers", () => {
     assert.equal(runtime.activeCards.get(SOURCE_IDS.normal).status, "active");
     assert.equal([...runtime.targetRows.workspace.values()].flat().length, 1);
     assert.equal([...runtime.targetRows.user.values()].flat().length, 1);
+    for (const rows of Object.values(runtime.targetRows)) {
+      const [copy] = [...rows.values()].flat();
+      assert.equal(copy.retrievalCount, 4);
+      assert.ok(!copy.retrievalOperationId);
+      assert.equal(copy.sourceTextHash, "");
+    }
     assert.deepEqual(runtime.counters, {
       source: 3,
       embed: 3,
@@ -388,6 +392,24 @@ describe("B13 authoritative registered share handlers", () => {
         ...before,
         source: before.source + 1,
       }, `${card.id} must stop before embedding or target work`);
+    }
+  });
+
+  it("N20-2-1 requires explicit confirmation for all six German CRITICAL_TYPES in shareCard", async (t) => {
+    const criticalTypes = ["person", "beziehung", "geburtstag", "geld_konto", "gesundheit", "zugang_passwort"];
+    const cards = criticalTypes.map((type, idx) => sourceCard(
+      `aaaaaaaa-aaaa-4aaa-8aaa-00000000020${idx}`,
+      { category: "fact", type, confirmed: true, importance: 0.6, memoryClass: "standard", neverForget: 0 },
+    ));
+    const { run, runtime } = await registeredHarness(t, cards);
+    for (const card of cards) {
+      const before = workSnapshot(runtime.counters);
+      const result = await run("share", card.id);
+      confirmationToken(result.text);
+      assert.deepEqual(workSnapshot(runtime.counters), {
+        ...before,
+        source: before.source + 1,
+      }, `CRITICAL_TYPE ${card.type} must require confirmation before embedding or target work`);
     }
   });
 

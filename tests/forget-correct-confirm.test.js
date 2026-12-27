@@ -171,7 +171,7 @@ describe("forget/correct confirmation completion", () => {
 
     let applied = null;
     const res = await correctCard(db, "default", v.targetId, c.payload.newText, {
-      archiveDir,
+      archiveDir, workspaceDir: archiveDir,
       updateMemory: async ({ id: mid, newContent }) => { applied = { id: mid, newContent }; },
     });
     assert.strictEqual(res.ok, true);
@@ -441,7 +441,7 @@ describe("forget/correct confirmation completion", () => {
     };
 
     const result = await correctCard(adapterDb, "agent-a", id, "new workspace fact", {
-      archiveDir,
+      archiveDir, workspaceDir: archiveDir,
       ctx: ownerCtx,
       updateMemory: async ({ id: memoryId, newContent, archivePath }) => {
         assert.equal(existsSync(archivePath), true, "archive must exist before correction update");
@@ -479,7 +479,7 @@ describe("forget/correct confirmation completion", () => {
     const handlers = source.slice(forgetStart, correctEnd);
     assert.match(
       handlers,
-      /const memoryCtx = (?:suppliedMemoryCtx \|\| )?await resolveRegisteredMemoryContext\(commandCtx\);[\s\S]*?checkMemoryAuth\(memoryCtx, commandCtx/,
+      /const memoryCtx = (?:suppliedMemoryCtx \? requireEnabledWorkspace\(suppliedMemoryCtx\) : )?await resolveEnabledMemoryContext\(commandCtx\);[\s\S]*?checkMemoryAuth\(memoryCtx, commandCtx/,
       "canonical context must resolve before authorization",
     );
     assert.match(handlers, /resolveConfirmationIdentity\(memoryCtx\)/);

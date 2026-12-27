@@ -34,14 +34,14 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { extname, join, relative, sep } from "node:path";
+import { basename, dirname, extname, join, relative, sep } from "node:path";
 import { homedir } from "node:os";
 import { appendDestructiveOpLog, resolveInside, safeAgentId } from "../lib/sql-safety.js";
 import { describeOptimizeLockHolder, tryAcquireOptimizeLock } from "../lib/optimize-file-lock.js";
+import { configuredWriterRoot, openclawStateDir, readPluginConfigFile } from "../lib/store-location.js";
 
 const DEFAULT_KEEP = 50;
 const MAX_KEEP = 100_000;
@@ -80,6 +80,17 @@ function parseArgs(argv) {
   return opts;
 }
 
+/**
+ * LanceDB opens the highest version. It names a manifest `<version>` or, so
+ * that the newest one sorts first, `u64::MAX - <version>` with 20 digits.
+ * File times say nothing after a restore.
+ */
+function manifestVersion(name) {
+  const stem = basename(name, extname(name));
+  if (!/^\d+$/.test(stem)) return null;
+  return stem.length === 20 ? 2n ** 64n - 1n - BigInt(stem) : BigInt(stem);
+}
+
 function sortedManifests(versionsDir) {
   return readdirSync(versionsDir, { withFileTypes: true })
     .filter((entry) => [".json", ".manifest"].includes(extname(entry.name)))
@@ -87,10 +98,10 @@ function sortedManifests(versionsDir) {
       if (!entry.isFile() || entry.isSymbolicLink()) {
         throw new Error(`Unsafe manifest entry (expected regular file): ${entry.name}`);
       }
-      const manifestPath = resolveInside(versionsDir, entry.name);
-      return { name: entry.name, mtime: statSync(manifestPath).mtimeMs };
+      return { name: entry.name, version: manifestVersion(entry.name) };
     })
-    .sort((a, b) => b.mtime - a.mtime); // newest first
+    .filter((manifest) => manifest.version !== null) // a detached version is never pruned
+    .sort((a, b) => (a.version < b.version ? 1 : a.version > b.version ? -1 : 0)); // newest first
 }
 
 function backupPrunedManifests(base, versionsDir, toRemove, backupRoot) {
@@ -109,12 +120,53 @@ function backupPrunedManifests(base, versionsDir, toRemove, backupRoot) {
   );
 }
 
+/**
+ * Creates the backup folder of one run. Manifest names repeat between stores,
+ * so a second run in the same minute must not share it. mkdir without
+ * `recursive` decides who gets a name.
+ */
+function createBackupRoot() {
+  const ts = new Date().toISOString().replace(/[:.]/g, "").slice(0, 15);
+  const parent = resolveInside(homedir(), ".openclaw-backups");
+  mkdirSync(parent, { recursive: true });
+  for (let k = 1; ; k++) {
+    const backupRoot = resolveInside(parent, `lancedb-prune-${ts}${k > 1 ? `-${k}` : ""}`);
+    try {
+      mkdirSync(backupRoot);
+      return backupRoot;
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+    }
+  }
+}
+
 /** The last three segments of a versions directory, "/"-joined for display (path.sep splits: win32 paths use "\\"). */
 function displayVersionsDir(versionsDir) {
   return versionsDir.split(sep).slice(-3).join("/");
 }
 
-function pruneTable(base, versionsDir, keep, apply, backupRoot) {
+/** Version and row count as LanceDB opens the table, null when it cannot. */
+async function openedState(versionsDir) {
+  const tableDir = dirname(versionsDir);
+  const lancedb = await import("@lancedb/lancedb");
+  const db = await lancedb.connect(dirname(tableDir));
+  try {
+    const table = await db.openTable(basename(tableDir, ".lance"));
+    try {
+      return { version: await table.version(), rows: await table.countRows() };
+    } finally {
+      table.close();
+    }
+  } catch (err) {
+    console.log(`    LanceDB cannot open this table (${err?.name || "Error"}), versions are taken from the file names`);
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
+/** `run` is shared by the tables of one run: the backup folder, created when the first table needs it, and the count of removed manifests. */
+async function pruneTable(base, versionsDir, keep, apply, run) {
   const manifests = sortedManifests(versionsDir);
   const total = manifests.length;
   const toRemove = manifests.slice(keep);
@@ -124,26 +176,39 @@ function pruneTable(base, versionsDir, keep, apply, backupRoot) {
 
   if (toRemove.length === 0) {
     console.log(`  ${icon} ${displayVersionsDir(versionsDir)}/_versions: ${total} versions  [${status}]`);
-    return { removed: 0, total, status };
+    return status;
   }
 
   const label = apply ? `pruning ${toRemove.length} → keeping ${keep}` : `would prune ${toRemove.length} → keep ${keep}`;
   console.log(`  ${icon} ${displayVersionsDir(versionsDir)}/_versions: ${total} versions  [${status}]  (${label})`);
 
   if (apply) {
-    backupPrunedManifests(base, versionsDir, toRemove, backupRoot);
+    const before = await openedState(versionsDir);
+    if (before && BigInt(before.version) !== manifests[0].version) {
+      throw new Error(`${versionsDir}: LanceDB opens version ${before.version}, the newest file is version ${manifests[0].version}. Nothing was pruned`);
+    }
+    if (!run.backupRoot) {
+      run.backupRoot = createBackupRoot();
+      console.log(`    backup root: ${run.backupRoot}`);
+    }
+    backupPrunedManifests(base, versionsDir, toRemove, run.backupRoot);
     for (const m of toRemove) {
       unlinkSync(resolveInside(versionsDir, m.name));
+      run.removed++;
     }
     const verified = sortedManifests(versionsDir);
     const expected = Math.min(total, keep);
     if (verified.length !== expected) {
       throw new Error(`Post-prune verification failed for ${versionsDir}: expected ${expected}, found ${verified.length}`);
     }
+    const after = before && await openedState(versionsDir);
+    if (before && (after?.version !== before.version || after.rows !== before.rows)) {
+      throw new Error(`Post-prune verification failed for ${versionsDir}: version ${before.version} with ${before.rows} rows became ${after ? `version ${after.version} with ${after.rows} rows` : "unreadable"}. Backup: ${run.backupRoot}`);
+    }
     console.log(`    verified: ${verified.length} manifests remain`);
   }
 
-  return { removed: apply ? toRemove.length : 0, total, status };
+  return status;
 }
 
 /**
@@ -230,12 +295,15 @@ function discoverVersionDirs(base) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  const base = opts.dbPath ?? join(homedir(), ".openclaw", "memory", "lancedb-namespaced");
+  const home = openclawStateDir();
+  const config = opts.dbPath ? undefined : readPluginConfigFile(home);
+  const base = opts.dbPath ?? configuredWriterRoot(config, home);
 
   console.log(`maintain-lancedb — ${opts.apply ? "APPLY" : "dry-run"} (keep=${opts.keep})`);
   console.log(`  db path: ${base}`);
 
   if (!existsSync(base)) {
+    if (opts.dbPath || config?.baseDbPath) throw new Error(`no LanceDB directory at the configured path ${base}`);
     console.log("  ✓ No LanceDB directory found — nothing to do.");
     process.exit(0);
   }
@@ -245,66 +313,53 @@ async function main() {
     console.log(`  ⚠ ${discovered.skipped.length} Verzeichnis(se) ohne gültige Agent-ID übersprungen (z.B. Backups):`);
     for (const name of discovered.skipped) console.log(`      ${name}`);
   }
-  const plannedRemovalCount = discovered.versionsDirs.reduce(
-    (count, versionsDir) => count + Math.max(0, sortedManifests(versionsDir).length - opts.keep),
-    0,
-  );
-
-  let totalRemoved = 0;
+  const run = { backupRoot: null, removed: 0 };
   let tablesProcessed = 0;
   let elevated = 0;
-
-  // Create a timestamped backup root only after the complete read-only
-  // discovery/validation phase has succeeded and deletion is actually planned.
-  const ts = new Date().toISOString().replace(/[:.]/g, "").slice(0, 15);
-  const backupRoot = resolveInside(homedir(), ".openclaw-backups", `lancedb-prune-${ts}`);
-  if (opts.apply && plannedRemovalCount > 0) {
-    mkdirSync(backupRoot, { recursive: true });
-    console.log(`  backup root: ${backupRoot}`);
-  }
-
   let lockedSkipped = 0;
-  for (const versionsDir of discovered.versionsDirs) {
-    tablesProcessed++;
-    // --apply deletes manifests: hold the table's optimize lock meanwhile, so
-    // no compaction (plugin or script) rewrites the table at the same time.
-    let lock = null;
-    if (opts.apply) {
-      const agent = relative(discovered.base, versionsDir).split(sep)[0];
-      const attempt = tryAcquireOptimizeLock(discovered.base, agent);
-      if (!attempt.acquired) {
-        const why = "error" in attempt ? `lock unusable: ${attempt.error}` : `optimize lock held by ${describeOptimizeLockHolder(attempt.holder)}`;
-        console.log(`  ⚠ ${displayVersionsDir(versionsDir)}: skipped, ${why}`);
-        lockedSkipped++;
-        continue;
+  try {
+    for (const versionsDir of discovered.versionsDirs) {
+      tablesProcessed++;
+      // --apply deletes manifests: hold the table's optimize lock meanwhile, so
+      // no compaction (plugin or script) rewrites the table at the same time.
+      let lock = null;
+      if (opts.apply) {
+        const agent = relative(discovered.base, versionsDir).split(sep)[0];
+        const attempt = tryAcquireOptimizeLock(discovered.base, agent);
+        if (!attempt.acquired) {
+          const why = "error" in attempt ? `lock unusable: ${attempt.error}` : `optimize lock held by ${describeOptimizeLockHolder(attempt.holder)}`;
+          console.log(`  ⚠ ${displayVersionsDir(versionsDir)}: skipped, ${why}`);
+          lockedSkipped++;
+          continue;
+        }
+        lock = attempt;
       }
-      lock = attempt;
+      try {
+        const status = await pruneTable(discovered.base, versionsDir, opts.keep, opts.apply, run);
+        if (status !== "ok") elevated++;
+      } finally {
+        lock?.release();
+      }
     }
-    try {
-      const { removed, status } = pruneTable(discovered.base, versionsDir, opts.keep, opts.apply, backupRoot);
-      totalRemoved += removed;
-      if (status !== "ok") elevated++;
-    } finally {
-      lock?.release();
+  } finally {
+    // Also after an error in a later table: what was removed is logged.
+    if (run.removed > 0) {
+      appendDestructiveOpLog(homedir(), {
+        timestamp: new Date().toISOString(),
+        operation: "maintain-lancedb-prune",
+        dbPath: discovered.base,
+        keep: opts.keep,
+        manifestsRemoved: run.removed,
+        backupRoot: run.backupRoot,
+      });
     }
-  }
-
-  if (opts.apply && totalRemoved > 0) {
-    appendDestructiveOpLog(homedir(), {
-      timestamp: new Date().toISOString(),
-      operation: "maintain-lancedb-prune",
-      dbPath: discovered.base,
-      keep: opts.keep,
-      manifestsRemoved: totalRemoved,
-      backupRoot,
-    });
   }
 
   console.log("");
   console.log(`  Tables scanned:  ${tablesProcessed}`);
   console.log(`  Elevated tables: ${elevated}`);
   if (lockedSkipped > 0) console.log(`  Skipped (optimize lock held by another process): ${lockedSkipped}`);
-  console.log(`  Manifests ${opts.apply ? "removed" : "to remove"}: ${opts.apply ? totalRemoved : "(dry-run)"}`);
+  console.log(`  Manifests ${opts.apply ? "removed" : "to remove"}: ${opts.apply ? run.removed : "(dry-run)"}`);
 
   if (!opts.apply && elevated > 0) {
     console.log("\n  Run with --apply to prune:");

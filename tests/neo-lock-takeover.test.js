@@ -147,4 +147,72 @@ describe("neo workspace write lock", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("O-22 refuses to overwrite a corrupt Neo run-state.json on markRunCompleted or writeRunState", () => {
+    const { root, store } = freshStore();
+    try {
+      const corrupt = '{"completed":{"old":true';
+      writeFileSync(store.paths.runs, corrupt, "utf8");
+      assert.throws(() => store.markRunCompleted("daily-1", { ok: true }), /Invalid JSON state/);
+      assert.equal(readFileSync(store.paths.runs, "utf8"), corrupt);
+      assert.throws(() => store.writeRunState({ completed: {} }), /Invalid JSON state/);
+      assert.equal(readFileSync(store.paths.runs, "utf8"), corrupt);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("N15-2-8 updateRunState preserves concurrent completions during ledger and migration updates", async () => {
+    const { processRetrievalLedger } = await import("../lib/jobs/memory-dynamics-maintenance.js");
+    const { migrateRunStateCompletions, MIGRATION_MARKER_KEY } = await import("../engine/jobs/run-state-migration.js");
+    const { root, store } = freshStore();
+    try {
+      store.markRunCompleted("rem:main:2026-12-01", { patternsFound: 1, memoriesProcessed: 2 });
+      store.appendRetrievalLedger([{
+        timestamp: 1_700_000_000_000,
+        agentId: "main",
+        workspaceKey: "ws",
+        selectedIds: ["11111111-1111-4111-8111-111111111111"],
+      }]);
+      const fakeDb = {
+        async getById() {
+          return null;
+        },
+        async getByIds() {
+          // Concurrent job records a completion while retrieval ledger processing is in flight.
+          store.markRunCompleted("reflection:main:2026-12-19", { ok: true });
+          return new Map([["11111111-1111-4111-8111-111111111111", {
+            id: "11111111-1111-4111-8111-111111111111",
+            status: "active",
+            memoryStrength: 0.5,
+            retrievalCount: 1,
+            halfLifeDays: 14,
+            importance: 0.5,
+            createdAt: 1_699_000_000_000,
+          }]]);
+        },
+        async update() {},
+      };
+      await processRetrievalLedger(fakeDb, store, { agentId: "main", workspaceKey: "ws" });
+      const afterLedger = store.readRunState();
+      assert.ok(afterLedger.completed["reflection:main:2026-12-19"], "concurrent markRunCompleted must not be overwritten");
+      assert.ok(afterLedger.memoryDynamics?.["main:ws"]?.lastRetrievalLedgerProcessedAt >= 1_700_000_000_000);
+
+      // Concurrent completion during migrateRunStateCompletions must also survive.
+      migrateRunStateCompletions({
+        store,
+        agentId: "main",
+        clock: () => 1_700_000_001_000,
+        logger: { warn() {} },
+        appendRow() {
+          store.markRunCompleted("dream:main:2026-12-19", { ok: true });
+        },
+      });
+      const afterMigrate = store.readRunState();
+      assert.ok(afterMigrate.completed["dream:main:2026-12-19"], "concurrent markRunCompleted during migration must survive");
+      assert.ok(afterMigrate[MIGRATION_MARKER_KEY]?.main);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

@@ -20,6 +20,7 @@ import {
   prepareVaultConfirmation,
   vaultConfirmationCallbackForNonce,
 } from "../../lib/obsidian-vault-confirmation-flow.js";
+import { describeError } from "../../lib/log-redact.js";
 import { safeUuid } from "../../lib/sql-safety.js";
 import { isMemoryOpError, memoryOpError } from "../memory-ops/errors.js";
 
@@ -128,15 +129,15 @@ export function createObsidianOps({ opsContext, baseDbPath, confirmationStore, g
    * Runs one filesystem-backed step of the vault confirmation libs
    * (digest, receipt read/write) and maps a raw fs error onto the fixed
    * vocabulary: a vault directory that is gone answers `not-found` ("vault
-   * not found"), anything else `storage` with a fixed message. The raw error
-   * (with its path) goes to logger.warn only, never to the caller.
+   * not found"), anything else `storage` with a fixed message. A redacted
+   * error summary goes to logger.warn only, never to the caller.
    */
   function guardVaultFs(opName, vaultPath, run) {
     try {
       return run();
     } catch (err) {
       if (isMemoryOpError(err)) throw err;
-      logger?.warn?.(`admin.obsidian.${opName}: vault filesystem step failed: ${err?.code || ""} ${err?.message || err}`);
+      logger?.warn?.(`admin.obsidian.${opName}: vault filesystem step failed: ${describeError(err)}`);
       if (!isExistingDirectory(vaultPath)) throw memoryOpError("not-found", "vault not found");
       throw memoryOpError("storage", "vault confirmation failed");
     }

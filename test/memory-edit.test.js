@@ -175,7 +175,7 @@ test('correctCard archiviert + ruft updateCard', async () => {
         return { ok: true };
       },
     };
-    const result = await correctCard(fakeDb, 'agent', 'card-1', 'neu-Inhalt', { archiveDir: tmpRoot });
+    const result = await correctCard(fakeDb, 'agent', 'card-1', 'neu-Inhalt', { archiveDir: tmpRoot, workspaceDir: tmpRoot });
     assert.strictEqual(result.ok, true);
     assert.strictEqual(calls.length, 1);
     assert.strictEqual(calls[0].content, 'neu-Inhalt');
@@ -249,7 +249,7 @@ test('correctCard gibt bei Erfolg additiv newId aus updateCard zurück', async (
       getCard: async (a, id) => ({ id, title: 'T', text: 'alt', status: 'active' }),
       updateCard: async () => ({ ok: true, id: 'new-card-id', previousId: 'card-1' }),
     };
-    const result = await correctCard(fakeDb, 'agent', 'card-1', 'neu', { archiveDir: tmpRoot });
+    const result = await correctCard(fakeDb, 'agent', 'card-1', 'neu', { archiveDir: tmpRoot, workspaceDir: tmpRoot });
     assert.strictEqual(result.ok, true);
     assert.strictEqual(result.newId, 'new-card-id');
     assert.strictEqual(result.id, 'card-1');
@@ -479,18 +479,18 @@ test('db-adapter findRecentUnclassified: filtert leeres type + sinceMinutes', as
   // Spalte fuehren, die das Schema nicht kennt — und findRecentUnclassified
   // leitet seine Projektion aus genau diesem Schema ab.
   const fakeTable = makeFakeTable([
-    { id: 'r1', text: 'frisch ohne type', vector: [0], createdAt: now - 5 * 60_000, origin: 'dm' },
-    { id: 'r2', text: 'frisch mit type', vector: [0], createdAt: now - 5 * 60_000, origin: 'dm', type: 'person' },
-    { id: 'r3', text: 'alt ohne type', vector: [0], createdAt: now - 60 * 60_000, origin: 'dm' },
+    { id: '00000000-0000-4000-8000-000000000011', text: 'frisch ohne type', vector: [0], createdAt: now - 5 * 60_000, origin: 'dm' },
+    { id: '00000000-0000-4000-8000-000000000012', text: 'frisch mit type', vector: [0], createdAt: now - 5 * 60_000, origin: 'dm', type: 'person' },
+    { id: '00000000-0000-4000-8000-000000000013', text: 'alt ohne type', vector: [0], createdAt: now - 60 * 60_000, origin: 'dm' },
   ], [
     { name: 'id' }, { name: 'text' }, { name: 'summary' }, { name: 'vector' },
-    { name: 'createdAt' }, { name: 'origin' }, { name: 'category' }, { name: 'type' },
+    { name: 'createdAt' }, { name: 'origin' }, { name: 'category' }, { name: 'type' }, { name: 'confirmed' },
   ]);
   const adapter = createDbAdapter({ getTable: async () => fakeTable });
   const out = await adapter.findRecentUnclassified('agent', { sinceMinutes: 30 });
   // r1 ist drin (frisch + ohne type), r2 nicht (hat type), r3 nicht (zu alt)
   assert.strictEqual(out.length, 1);
-  assert.strictEqual(out[0].id, 'r1');
+  assert.strictEqual(out[0].id, '00000000-0000-4000-8000-000000000011');
   assert.ok('content' in out[0], 'content-Feld für Classifier vorhanden');
 });
 
@@ -520,16 +520,16 @@ test('db-adapter findUnconfirmedCritical: filtert CRITICAL + unconfirmed + älte
   const old = now - 25 * 3600_000;
   const fresh = now - 1 * 3600_000;
   const fakeTable = makeFakeTable([
-    { id: 'c1', text: 'old critical unconfirmed', vector: [0], createdAt: old, origin: 'dm', type: 'person', confirmed: 0 },
-    { id: 'c2', text: 'old critical confirmed', vector: [0], createdAt: old, origin: 'dm', type: 'person', confirmed: 1 },
-    { id: 'c3', text: 'old non-critical', vector: [0], createdAt: old, origin: 'dm', type: 'fakt', confirmed: 0 },
-    { id: 'c4', text: 'fresh critical unconfirmed', vector: [0], createdAt: fresh, origin: 'dm', type: 'person', confirmed: 0 },
-  ]);
+    { id: '00000000-0000-4000-8000-000000000014', text: 'old critical unconfirmed', vector: [0], createdAt: old, origin: 'dm', type: 'person', confirmed: 0 },
+    { id: '00000000-0000-4000-8000-000000000015', text: 'old critical confirmed', vector: [0], createdAt: old, origin: 'dm', type: 'person', confirmed: 1 },
+    { id: '00000000-0000-4000-8000-000000000016', text: 'old non-critical', vector: [0], createdAt: old, origin: 'dm', type: 'fakt', confirmed: 0 },
+    { id: '00000000-0000-4000-8000-000000000017', text: 'fresh critical unconfirmed', vector: [0], createdAt: fresh, origin: 'dm', type: 'person', confirmed: 0 },
+  ], ['id', 'text', 'vector', 'createdAt', 'origin', 'type', 'confirmed'].map(name => ({ name })));
   const adapter = createDbAdapter({ getTable: async () => fakeTable });
   const cutoff = now - 24 * 3600_000;
   const out = await adapter.findUnconfirmedCritical('agent', { olderThan: cutoff });
   assert.strictEqual(out.length, 1);
-  assert.strictEqual(out[0].id, 'c1');
+  assert.strictEqual(out[0].id, '00000000-0000-4000-8000-000000000014');
 });
 
 test('db-adapter markConfirmed: setzt confirmed=1', async () => {
@@ -607,4 +607,11 @@ test('renderCandidateChoice gibt numerierte Liste + Buttons', () => {
   assert.strictEqual(result.inline_keyboard.length, 2);
   assert.strictEqual(result.inline_keyboard[0][0].callback_data, 'forget:a');
   assert.strictEqual(result.inline_keyboard[1][0].callback_data, 'forget:b');
+});
+
+test("N52-2-13 split a correction at the last arrow", () => {
+  for (const sep of ["->", "→"]) {
+    assert.equal(parseCorrection("Berlin -> Wien " + sep), null);
+    assert.deepEqual(parseCorrection("Berlin -> Wien " + sep + " München"), { old: "Berlin -> Wien", new: "München", ambiguous: true, arrow: true });
+  }
 });

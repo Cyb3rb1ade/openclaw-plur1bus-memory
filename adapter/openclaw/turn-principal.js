@@ -8,6 +8,7 @@
  */
 
 import { resolveHostHookPrincipal, resolveMemoryRequestContext } from "../../lib/memory-request-context.js";
+import { isOperatorCommand } from "../../lib/command-origin.js";
 import { isBackgroundTurn, shouldSkipAutoRecallForInternalTurn } from "../../lib/runtime-scheduler.js";
 
 /**
@@ -67,7 +68,9 @@ export function agentContextFromCommand(commandCtx) {
   const cron = channel === "cron"
     || origin === "cron"
     || /^agent:[^:]+:cron(?::|$)/.test(sessionKey);
-  return cron ? { origin: "cron", background: true } : { origin: "user", background: false };
+  if (cron) return { origin: "cron", background: true };
+  // An operator or Gateway call keeps the owner's rights but not their name.
+  return { origin: "user", background: false, ...(isOperatorCommand(commandCtx) ? { operator: true } : {}) };
 }
 
 /**

@@ -10,6 +10,7 @@ import {
   isHumanTurn,
   isSkillWorkshopAction,
   mayUseSkillWorkshopAdmin,
+  parseNeoMigrationCommand,
   requiresHumanTurn,
 } from "../lib/command-origin.js";
 import {
@@ -90,6 +91,25 @@ test("command-origin: level writes and setup need a person-typed turn, the level
     assert.equal(isDestructiveAction("level", args[0] ?? "", tokens), false, args.join(" ") || "(bare)");
   }
   assert.equal(requiresHumanTurn("setup", "alive", ["setup", "alive"]), true);
+});
+
+test("command-origin: the Neo migration is recognised in every spelling, and only a clean dry run reads", () => {
+  const parse = (line) => parseNeoMigrationCommand(line.split(" "));
+  const needsPerson = (line) => {
+    const tokens = line.split(" ");
+    return requiresHumanTurn(tokens[0].toLowerCase(), tokens[1].toLowerCase(), tokens);
+  };
+  for (const line of ["neo workspaces migrate", "neo workspaces Migrate", "NEO Workspaces MIGRATE --verbose", "neo workspaces migrate —dry-run", "neo workspaces migrate --dry-run extra", "neo workspaces migrate --backup-dir --verbose"]) {
+    assert.equal(needsPerson(line), true, line);
+    assert.equal(parse(line).dryRun, false, line);
+  }
+  for (const line of ["neo workspaces migrate --dry-run", "Neo workspaces Migrate --Dry-Run --VERBOSE"]) {
+    assert.equal(needsPerson(line), false, line);
+    assert.equal(parse(line).dryRun, true, line);
+  }
+  assert.deepEqual(parse("neo workspaces migrate --Backup-Dir /Bak/Neo"), { dryRun: false, verbose: false, backupDir: "/Bak/Neo", unknown: 0 });
+  assert.equal(parse("neo workspaces"), null);
+  assert.equal(parse("memory workspaces migrate"), null);
 });
 
 test("CLI: the scope it asks for follows the command, feature cron asks admin only for skill-miner and falls back", async () => {
@@ -335,5 +355,20 @@ test("Engine-style routing: a subagent or missing AgentContext cannot run any be
       const reply = await engine.runCommand("plur1bus", line, principal, agent);
       assert.match(reply.text, /^🔒/, `${JSON.stringify(agent)} ${line}: ${reply.text}`);
     }
+  }
+});
+
+test("the router refuses a mixed-case Neo migration outside a person's turn and never turns a misspelt dry run into a real one", async (t) => {
+  const { dmCtx, plur1bus } = await workshopHarness(t, "neo-migrate");
+  const missing = join(makeTempDir("origin-726-backup-"), "none");
+  const run = async (line, extra) => (await plur1bus(dmCtx(`neo workspaces ${line}`, extra))).text;
+  for (const line of [`migrate --backup-dir ${missing}`, `Migrate --backup-dir ${missing}`, `MIGRATE --Backup-Dir ${missing}`]) {
+    assert.match(await run(line, { source: "cron" }), /^🔒/, line);
+    // The person's own call reaches the migration, which then asks for the backup it was given.
+    assert.match(await run(line), /Backup directory is not accessible/, line);
+  }
+  assert.match(await run("Migrate --Dry-Run"), /"dryRun": true/);
+  for (const line of [`migrate —dry-run --backup-dir ${missing}`, `migrate --dryrun --backup-dir ${missing}`]) {
+    assert.match(await run(line), /nothing was changed/, line);
   }
 });

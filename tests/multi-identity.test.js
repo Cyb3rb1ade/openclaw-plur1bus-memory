@@ -62,7 +62,8 @@ test('namespace recall routes different dimensions and shares one query per iden
     return { namespace: `n${i}`, sourceKind: 'private', db: { identity, table } };
   });
   const result = await runMergedNamespaceRecall(routes, {
-    query: 'fact', agentId: 'test', embeddings: providers.get(identityId(a)), identityProviders: providers,
+    query: 'fact', agentId: 'test', identityProviders: providers,
+    embeddings: { identity: a, embedQuery: () => assert.fail('write proxy replaced the default provider') },
     canonicalEnabled: false, associativeEnabled: false, queryRefinerEnabled: false,
     minScore: 0, topN: 10, dedupEnabled: false, adaptiveBudget: { enabled: false },
   });
@@ -136,6 +137,7 @@ test('recall survives one identity outage and reranks the union exactly once', a
 import { createEngine } from '../engine/create-engine.js';
 import { createStubHost } from '../lib/host-services.js';
 import { internalsOf } from '../engine/internals.js';
+import { prepareEngineSharedBase } from './helpers/win32-shared-owner.js';
 
 test('engine opens two agents in parallel with their own dimensions and exposes all identities', async () => {
   const root = makeTempDir('pr10-engine-');
@@ -145,7 +147,7 @@ test('engine opens two agents in parallel with their own dimensions and exposes 
     baseDbPath: join(root, 'stores'), autoCapture: false, autoRecall: false,
     neo: { enabled: false }, gc: { enabled: false }, obsidianBridge: { enabled: false }, dreaming: { enabled: false }, skillMiner: { enabled: false },
     // This fake supplies 384-wide E5 vectors; do not inherit the product's model default.
-    embedding: { provider: 'local-transformers', local: { model: 'intfloat/multilingual-e5-small', dimensions: 384 }, routes: [{ agentId: 'agent-b', identity: b }] },
+    embedding: { provider: 'local-transformers', local: { model: 'intfloat/multilingual-e5-small', dimensions: 384 }, routes: [{ agentId: 'Agent-B', identity: b }] }, // the host runs it as agent-b
   }, { internals: { embeddings: flat, identityProviders: new Map([[identityId(b), other]]) } });
   try {
     await Promise.all([engine.open('agent-a'), engine.open('agent-b')]);
@@ -157,6 +159,41 @@ test('engine opens two agents in parallel with their own dimensions and exposes 
     assert.deepEqual(Array.from(vectors[0]), [0, 1, 0]);
     await assert.rejects(engine.embedding.embed(['query'], { kind: 'query', identity: { fingerprintId: 'missing' } }), error => error.code === 'EMBEDDER_UNAVAILABLE');
   } finally { await engine.close({ budgetMs: 5000 }); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('N54-C-3 memory_recall names an embedding outage instead of reporting no memories', async t => {
+  const root = makeTempDir('identity-tool-');
+  const workspaceDir = join(root, 'workspace');
+  mkdirSync(workspaceDir, { recursive: true });
+  const fake = answer => ({ embed: answer, embedQuery: answer, embedPassage: answer, shutdown: async () => {} });
+  let failing = [];
+  const provider = (name, vector) => fake(async () => { if (failing.includes(name)) throw new Error('offline'); return vector; });
+  const engine = prepareEngineSharedBase(createEngine(createStubHost({ stateDir: join(root, 'state'), workspaceDir: async () => workspaceDir }), {
+    baseDbPath: join(root, 'stores', 'lancedb-namespaced'), autoCapture: false, autoRecall: false,
+    neo: { enabled: false }, gc: { enabled: false }, obsidianBridge: { enabled: false }, dreaming: { enabled: false }, skillMiner: { enabled: false },
+    embedding: { provider: 'local-transformers', local: { model: 'intfloat/multilingual-e5-small', dimensions: 384 }, routes: [{ scope: 'workspace', identity: b }] },
+  }, { internals: { embeddings: provider('default', Array(384).fill(0.1)), identityProviders: new Map([[identityId(b), provider('b', [0, 1, 0])]]) } }));
+  t.after(() => engine.close({ budgetMs: 5000 }));
+  const tools = internalsOf(engine).getToolFactory()({ agentId: 'agent-a', workspaceDir, sessionKey: 'agent:agent-a:main' });
+  // Another query each time: a cached vector would hide the outage.
+  const recall = async query => (await tools.find(tool => tool.name === 'memory_recall').execute('call', { query })).content[0].text;
+  const store = async params => (await tools.find(tool => tool.name === 'memory_store').execute('call', params)).content[0].text;
+  assert.match(await store({ text: 'The gateway listens on port 18789.' }), /stored|saved/i);
+  assert.match(await store({ text: 'The gateway runs in the team rack.' }), /stored|saved/i);
+  // Only a shared copy lives in the other store with its own identity.
+  const principal = { agentId: 'agent-a', channel: 'telegram', accountId: 'default', chat: { id: 'c1', kind: 'direct' }, trust: 'proved' };
+  const human = { origin: 'user', background: false };
+  const [card] = (await engine.memory.list({ topic: 'team rack' }, principal, human)).items.filter(item => /rack/.test(item.text ?? item.summary));
+  await engine.memory.share(card.id, 'workspace', principal, human);
+  const complete = await recall('port of the gateway');
+  assert.doesNotMatch(complete, /incomplete/);
+  assert.match(complete, /team rack/);
+  failing = ['b'];
+  const partial = await recall('gateway port number');
+  assert.match(partial, /^Memory recall incomplete/);
+  assert.match(partial, /18789/);
+  failing = ['b', 'default'];
+  assert.match(await recall('which gateway port'), /does not mean that no memory exists/);
 });
 
 import { embeddingFingerprintId } from '../lib/reembedding/fingerprint.js';
@@ -214,4 +251,75 @@ test('embedBatch through the identity proxy keeps agentId and signal for both ca
     }
     assert.equal(seen[0].rest[0], 3);
   } finally { await engine.close({ budgetMs: 5000 }); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('S-36: successful reranking keeps the selected namespace without falling back', async () => {
+  const logged = [];
+  const routes = [a, b].map((identity, i) => ({
+    namespace: i ? 'shared-workspace' : 'private',
+    sourceKind: i ? 'shared-workspace' : 'private',
+    db: { identity, table: mockTable([makeRow({ id: 'hit-' + i, text: 'fact ' + i, agentId: 'test' })]) },
+  }));
+  const providers = new Map([a, b].map(identity => [
+    identityId(identity), { embedQuery: async () => Array(identity.dimension).fill(1) },
+  ]));
+  const result = await runMergedNamespaceRecall(routes, {
+    agentId: 'test', query: 'fact', identityProviders: providers, embeddings: providers.get(identityId(a)),
+    topN: 1, minScore: 0, canonicalEnabled: false, associativeEnabled: false, dedupEnabled: false,
+    memoryCtx: { agentId: 'test', workspaceIdentity: 'workspace:v1:lab',
+      workspaceAliases: { paths: [], aliases: [{ alias: 'lab', workspaceKey: 'lab' }] } },
+    createOwnerBoundNeoStore: partition => ({
+      appendRetrievalLedger([row]) { logged.push([partition.scope, row.selectedIds]); },
+    }),
+    reranker: { rerank: async () => [{ index: 1, relevance_score: 1 }] },
+  });
+  assert.equal(result.degraded, undefined);
+  assert.deepEqual(result.memories.map(item => item.entry.id), ['hit-1']);
+  assert.deepEqual(logged, [['workspace', ['hit-1']]]);
+});
+
+import { normalizeEmbeddingConfig } from '../lib/providers/config-normalize.js';
+
+test('route providers use runtime cache settings and the default probe bypasses the writable proxy', async () => {
+  const root = makeTempDir('routed-cache-');
+  const routed = [
+    { provider: 'openai', model: 'text-embedding-3-small', dimensions: 384 },
+    { provider: 'local-transformers', local: { model: 'google/embeddinggemma-2', dimensions: 768 } },
+  ].map(provider => ({ provider, identity: embeddingIdentity(embeddingFingerprintFromNormalizedConfig(normalizeEmbeddingConfig(provider))) }));
+  const embeddings = { embedQuery: async () => Array(384).fill(0.1), shutdown: async () => {} };
+  const engine = createEngine(createStubHost({ stateDir: join(root, 'state') }), {
+    baseDbPath: join(root, 'stores'), autoCapture: false, autoRecall: false,
+    runtime: { embeddingCacheEnabled: false }, neo: { enabled: false }, obsidianBridge: { enabled: false },
+    embedding: { provider: 'local-transformers', local: { model: 'intfloat/multilingual-e5-small', dimensions: 384 },
+      routes: [{ identity: b }, ...routed] },
+  }, { internals: { embeddings, identityProviders: new Map([[identityId(b), {
+    embedQuery: () => assert.fail('probe reached the writable route'), shutdown: async () => {},
+  }]]) } });
+  try {
+    assert.equal((await engine.embedding.probe()).ok, true);
+    for (const route of routed) assert.equal(embeddings.identityProviders.get(identityId(route.identity))._cache, null);
+  } finally { await engine.close({ budgetMs: 5000 }); }
+});
+
+test('a route that matches only through the normalized agent name is reported once at start', async () => {
+  const root = makeTempDir('route-spelling-');
+  const warnings = [];
+  const logger = { debug() {}, info() {}, error() {}, warn: (line) => warnings.push(String(line)) };
+  const flat = { embed: async () => Array(384).fill(0.1), embedQuery: async () => Array(384).fill(0.1), embedPassage: async () => Array(384).fill(0.1), shutdown: async () => {} };
+  const start = async () => {
+    const engine = createEngine(createStubHost({ stateDir: join(root, 'state'), logger }), {
+      baseDbPath: join(root, 'stores'), autoCapture: false, autoRecall: false,
+      neo: { enabled: false }, gc: { enabled: false }, obsidianBridge: { enabled: false }, dreaming: { enabled: false }, skillMiner: { enabled: false },
+      embedding: { provider: 'local-transformers', local: { model: 'intfloat/multilingual-e5-small', dimensions: 384 },
+        routes: [{ agentId: 'agent-a', identity: b }, { agentId: 'Agent-B', identity: b }, { scope: 'workspace', identity: b }] },
+    }, { internals: { embeddings: flat, identityProviders: new Map([[identityId(b), flat]]) } });
+    await engine.close({ budgetMs: 5000 });
+  };
+  try {
+    await start();
+    await start();
+    const about = warnings.filter(line => line.includes('embedding.routes['));
+    assert.equal(about.length, 1);
+    assert.match(about[0], /embedding\.routes\[1\] applies to agent agent-b .*EMBEDDING_IDENTITY_MISMATCH/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

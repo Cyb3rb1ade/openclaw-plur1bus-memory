@@ -288,7 +288,7 @@ describe("valid-time — lib/jobs/memory-compaction.js (§8b, real runMemoryComp
     const archived = new Set();
     const added = [];
     return {
-      query: () => ({ limit: () => ({ toArray: async () => rows }) }),
+      query: () => ({ where() { return this; }, limit: () => ({ toArray: async () => rows }) }),
       update: async ({ where, values }) => {
         const m = where.match(/id = '([0-9a-f-]{36})'/i);
         const id = m ? m[1] : where;
@@ -590,6 +590,17 @@ describe("valid-time — index.js normalizeEntryForTable defaults + applyValidTi
     assert.equal(entry.memoryId, CLOSE_ID);
     assert.equal(entry.previousValidUntil, at(-DAY), "the BigInt prior bound must be present as JSON-safe epoch milliseconds");
     assert.equal(entry.newValidUntil, Date.parse("2026-08-11T00:00:00.000Z"));
+  });
+
+  it("refuses a validity close when the audit is unavailable", async () => {
+    const db = {
+      async getById() { return { agentId: "agent-a", scope: "agent-private", validFrom: 0 }; },
+      async update() { assert.fail("must not mutate"); },
+    };
+    const result = await applyValidTimeCloseToLanceDb(db, CLOSE_ID, "2026-08-11", {
+      ctx: { agentId: "agent-a" }, actor: "user",
+    });
+    assert.deepEqual(result, { ok: false, reason: "audit_unavailable" });
   });
 
   it("applyValidTimeCloseToLanceDb rejects a cross-agent close (fail-closed via checkAccess)", async () => {
@@ -1584,7 +1595,7 @@ describe("valid-time — Test 15 (§12): store-time LLM merge aborts on disjoint
       pluginConfig: {
         baseDbPath: basePath,
         embedding: { provider: "local-transformers", local: { dimensions: VALIDTIME_STORE_VECTOR_DIM } },
-        merging: { enabled: true, autoApply: true, model: "mock-model", apiKey: "sk-test" },
+        merging: { enabled: true, autoApply: true, policy: "semantic", model: "mock-model", apiKey: "sk-test" },
         emotion: { t3: { enabled: false } },
         duplicateThreshold: 0.9999,
         obsidianBridge: { enabled: false },
@@ -1663,7 +1674,7 @@ describe("valid-time — Test 15 (§12): store-time LLM merge aborts on disjoint
       validFrom: new Date(at(-10 * DAY)).toISOString(),
     });
 
-    assert.equal(llmCalls, 1, "the LLM merge check must still run — the disjoint-window guard fires on its result, not instead of it");
+    assert.equal(llmCalls, 0, "T2-20 rejects disjoint windows before selecting a merge candidate");
     assert.equal(result.details.action, "stored", `expected a fallback to a normal, separate store, got: ${JSON.stringify(result.details)}`);
 
     const decision = result.details.decisionTrace?.storeDecisions?.find((d) => d.action === "merge_aborted");

@@ -23,6 +23,7 @@ function freshBaseDbPath(prefix) {
 
 const config = (baseDbPath) => ({
   baseDbPath,
+  reranker: { enabled: false },
   embedding: { provider: "local-transformers", local: { dimensions: 384 } },
   autoCapture: false, autoRecall: true,
   neo: { enabled: false }, gc: { enabled: false }, obsidianBridge: { enabled: false },
@@ -608,5 +609,439 @@ describe("imported origin internal vs GC", () => {
       { id: "b", origin: "dm", status: "active", memoryStrength: 0.1, createdAt: 1 },
     ], { minMemoryStrength: 0.5 });
     assert.deepEqual([...ids].sort(), ["a", "b"]);
+  });
+});
+
+describe("N18-2-4: memory.import/unimport/rebind/unbind hold pool lease through TimeoutError.settlement", () => {
+  it("awaits write settlements for import, unimport, rebind and unbind before releasing lease", async (t) => {
+    const { TimeoutError } = await import("../lib/with-timeout.js");
+    const { createMemoryImport } = await import("../engine/memory-ops/import.js");
+    const { createMemoryUnimport } = await import("../engine/memory-ops/unimport.js");
+    const { createMemoryRebind } = await import("../engine/memory-ops/rebind.js");
+    const { createImportLedger } = await import("../engine/memory-ops/import-ledger.js");
+    const { channelIdentityUserPrincipal } = await import("../lib/memory-request-context.js");
+    const { rmSync, readFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+
+    const baseDbPath = freshBaseDbPath("n18-2-4-");
+    mkdirSync(baseDbPath, { recursive: true });
+    const workspaceDir = makeTempDir("n18-2-4-ws-");
+    const archiveDir = makeTempDir("n18-2-4-arch-");
+    t.after(() => {
+      rmSync(baseDbPath, { recursive: true, force: true });
+      rmSync(workspaceDir, { recursive: true, force: true });
+      rmSync(archiveDir, { recursive: true, force: true });
+    });
+
+    const rows = new Map();
+    const opsContext = {
+      async resolve(p) {
+        return {
+          agentId: p.agentId,
+          workspaceDir,
+          workspaceIdentity: "workspace:v1:ws",
+          userPrincipal: p.userPrincipal || "",
+          memoryCtx: { agentId: p.agentId, workspaceDir, workspaceIdentity: "workspace:v1:ws" },
+        };
+      },
+      assertOpen() {},
+    };
+
+    // 1) import: MemoryDB.store TimeoutError settles inside pool.withWriteDb -> created + ledger recorded
+    let importLeaseOpen = false;
+    let importSettledInsideLease = false;
+    const importEntered = Promise.withResolvers();
+    const importGate = Promise.withResolvers();
+    const importPool = {
+      async withReadOnlyReadDbs(_agents, fn) { return fn([]); },
+      async withWriteDb(_agentId, fn) {
+        importLeaseOpen = true;
+        try {
+          return await fn({
+            async init() {},
+            async getById(id) { return rows.get(id) || null; },
+            async store(row) {
+              importEntered.resolve();
+              const settlement = importGate.promise.then(() => {
+                importSettledInsideLease = importLeaseOpen;
+                rows.set(row.id, row);
+              });
+              throw new TimeoutError("MemoryDB.store", 25_000, settlement);
+            },
+          });
+        } finally {
+          importLeaseOpen = false;
+        }
+      },
+    };
+    const importLedger = createImportLedger({ baseDbPath });
+    const { importCards } = createMemoryImport({
+      opsContext,
+      pool: importPool,
+      embeddings: flatEmbedder(),
+      baseDbPath,
+      importLedger,
+      logger: { warn() {}, debug() {}, info() {} },
+    });
+    const impPromise = importCards(
+      {
+        agentId: "agent-a",
+        principal: principalFor("agent-a"),
+        dryRun: false,
+        cards: [{
+          idempotencyKey: "k-timeout",
+          provenance: "imported",
+          text: "Imported timeout card stays consistent.",
+          scope: "workspace",
+          sourceRef: "hermes:default:MEMORY.md#1;run=run1",
+        }],
+      },
+      principalFor("agent-a"),
+      systemAgent,
+    );
+    await Promise.race([
+      importEntered.promise,
+      impPromise.then((r) => { throw new Error(`import finished before store: ${JSON.stringify(r)}`); }),
+    ]);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(importLeaseOpen, true, "import pool lease stays held during store settlement");
+    importGate.resolve();
+    const impRes = await impPromise;
+    assert.equal(importSettledInsideLease, true);
+    assert.equal(impRes.created, 1);
+    const createdId = impRes.cards[0].id;
+    assert.ok(rows.has(createdId));
+
+    // 2) unimport: MemoryDB.tombstone TimeoutError settles inside pool.withWriteDb -> undone + audit written
+    let unimportLeaseOpen = false;
+    let unimportSettledInsideLease = false;
+    const unimportEntered = Promise.withResolvers();
+    const unimportGate = Promise.withResolvers();
+    const unimportPool = {
+      async withWriteDb(_agentId, fn) {
+        unimportLeaseOpen = true;
+        try {
+          return await fn({
+            table: {},
+            async init() { return true; },
+            async getById(id) { return rows.get(id) || null; },
+            async tombstone(id) {
+              unimportEntered.resolve();
+              const settlement = unimportGate.promise.then(() => {
+                unimportSettledInsideLease = unimportLeaseOpen;
+                const cur = rows.get(id);
+                if (cur) rows.set(id, { ...cur, status: "deleted" });
+                return { ok: true, id };
+              });
+              throw new TimeoutError(`MemoryDB.tombstone:${id}`, 25_000, settlement);
+            },
+          });
+        } finally {
+          unimportLeaseOpen = false;
+        }
+      },
+    };
+    const { unimport } = createMemoryUnimport({
+      opsContext,
+      pool: unimportPool,
+      baseDbPath,
+      archiveDir,
+      importLedger,
+      logger: { warn() {}, debug() {}, info() {} },
+    });
+    const unimpPromise = unimport(
+      { agentId: "agent-a", importRunId: "run1", dryRun: false },
+      principalFor("agent-a"),
+      systemAgent,
+    );
+    await Promise.race([
+      unimportEntered.promise,
+      unimpPromise.then((r) => { throw new Error(`unimport finished before tombstone: ${JSON.stringify(r)}`); }),
+    ]);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(unimportLeaseOpen, true, "unimport pool lease stays held during tombstone settlement");
+    unimportGate.resolve();
+    const unimpRes = await unimpPromise;
+    assert.equal(unimportSettledInsideLease, true);
+    assert.equal(unimpRes.unimported, 1);
+    const auditLines = readFileSync(join(workspaceDir, ".adaptive-learning", "destructive-ops.jsonl"), "utf8")
+      .trim().split("\n").map((l) => JSON.parse(l));
+    assert.ok(auditLines.some((e) => e.event === "memory.unimported" && e.memoryId === createdId));
+
+    // 3) rebind & unbind: MemoryDB.update TimeoutError settles inside pool.withWriteDb
+    const fromOwner = channelIdentityUserPrincipal("telegram", "12345", "default");
+    const userCardId = "22222222-2222-4222-8222-222222222222";
+    rows.set(userCardId, {
+      id: userCardId,
+      scope: "user",
+      ownerUserId: fromOwner,
+      status: "active",
+      updatedAt: 1000,
+    });
+    let rebindLeaseOpen = false;
+    let rebindSettledInsideLease = false;
+    let currentEntered = Promise.withResolvers();
+    let currentGate = Promise.withResolvers();
+    const rebindPool = {
+      async withWriteDb(_agentId, fn) {
+        rebindLeaseOpen = true;
+        try {
+          return await fn({
+            table: {},
+            async init() { return true; },
+            async *scanActiveBatches() { yield [rows.get(userCardId)]; },
+            async getById(id) { return rows.get(id) || null; },
+            async update(id, patch) {
+              currentEntered.resolve();
+              const gate = currentGate;
+              const settlement = gate.promise.then(() => {
+                rebindSettledInsideLease = rebindLeaseOpen;
+                rows.set(id, { ...rows.get(id), ...patch });
+              });
+              throw new TimeoutError(`MemoryDB.update.inPlace:${id}`, 25_000, settlement);
+            },
+          });
+        } finally {
+          rebindLeaseOpen = false;
+        }
+      },
+    };
+    const { rebind, unbind } = createMemoryRebind({
+      opsContext,
+      pool: rebindPool,
+      baseDbPath,
+      logger: { warn() {}, debug() {}, info() {} },
+    });
+    const rebindPromise = rebind(
+      { agentId: "agent-a", fromIdentity: { channel: "telegram", identityKey: "12345" }, toUser: "harness-u1", dryRun: false },
+      principalFor("agent-a"),
+      systemAgent,
+    );
+    await Promise.race([
+      currentEntered.promise,
+      rebindPromise.then((r) => { throw new Error(`rebind finished before update: ${JSON.stringify(r)}`); }),
+    ]);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(rebindLeaseOpen, true, "rebind pool lease stays held during update settlement");
+    currentGate.resolve();
+    const rebindRes = await rebindPromise;
+    assert.equal(rebindSettledInsideLease, true);
+    assert.equal(rebindRes.rebound, 1);
+
+    rebindSettledInsideLease = false;
+    currentEntered = Promise.withResolvers();
+    currentGate = Promise.withResolvers();
+    const unbindPromise = unbind(
+      { rebindId: rebindRes.rebindId, dryRun: false },
+      principalFor("agent-a"),
+      systemAgent,
+    );
+    await Promise.race([
+      currentEntered.promise,
+      unbindPromise.then((r) => { throw new Error(`unbind finished before update: ${JSON.stringify(r)}`); }),
+    ]);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(rebindLeaseOpen, true, "unbind pool lease stays held during update settlement");
+    currentGate.resolve();
+    const unbindRes = await unbindPromise;
+    assert.equal(rebindSettledInsideLease, true);
+    assert.equal(unbindRes.unbound, 1);
+    assert.equal(rows.get(userCardId).ownerUserId, fromOwner);
+  });
+
+  it("N19-2-1 & N18-2-4: rebind/unbind reject MemoryDB.update.query timeout and import/unimport drain read timeouts inside lease", async (t) => {
+    const { TimeoutError } = await import("../lib/with-timeout.js");
+    const { createMemoryImport } = await import("../engine/memory-ops/import.js");
+    const { createMemoryUnimport } = await import("../engine/memory-ops/unimport.js");
+    const { createMemoryRebind } = await import("../engine/memory-ops/rebind.js");
+    const { createImportLedger } = await import("../engine/memory-ops/import-ledger.js");
+    const { channelIdentityUserPrincipal } = await import("../lib/memory-request-context.js");
+    const { rmSync } = await import("node:fs");
+
+    const baseDbPath = freshBaseDbPath("n19-2-1-");
+    mkdirSync(baseDbPath, { recursive: true });
+    const workspaceDir = makeTempDir("n19-2-1-ws-");
+    const archiveDir = makeTempDir("n19-2-1-arch-");
+    t.after(() => {
+      rmSync(baseDbPath, { recursive: true, force: true });
+      rmSync(workspaceDir, { recursive: true, force: true });
+      rmSync(archiveDir, { recursive: true, force: true });
+    });
+    const opsContext = {
+      async resolve(p) {
+        return {
+          agentId: p.agentId,
+          workspaceDir,
+          workspaceIdentity: "workspace:v1:ws",
+          userPrincipal: p.userPrincipal || "",
+          memoryCtx: { agentId: p.agentId, workspaceDir, workspaceIdentity: "workspace:v1:ws" },
+        };
+      },
+      assertOpen() {},
+    };
+    const systemAgent = { origin: "system", background: false };
+    const fromOwner = channelIdentityUserPrincipal("telegram", "99901", "default");
+    const userCardId = "33333333-3333-4333-8333-333333333333";
+    const cardRow = { id: userCardId, scope: "user", ownerUserId: fromOwner, status: "active", updatedAt: 1000 };
+
+    // 1) rebind: MemoryDB.update.query timeout must drain settlement and fail (not count as rebound)
+    let queryLeaseOpen = false;
+    let querySettledInsideLease = false;
+    let queryEntered = Promise.withResolvers();
+    let queryGate = Promise.withResolvers();
+    let failWithQueryTimeout = true;
+    const rebindPool = {
+      async withWriteDb(_agentId, fn) {
+        queryLeaseOpen = true;
+        try {
+          return await fn({
+            table: {},
+            async init() { return true; },
+            async *scanActiveBatches() { yield [cardRow]; },
+            async getById(id) { return id === userCardId ? cardRow : null; },
+            async update(id, patch) {
+              if (!failWithQueryTimeout) {
+                Object.assign(cardRow, patch);
+                return;
+              }
+              queryEntered.resolve();
+              const gate = queryGate;
+              const settlement = gate.promise.then(() => {
+                querySettledInsideLease = queryLeaseOpen;
+                return [cardRow];
+              });
+              throw new TimeoutError(`MemoryDB.update.query:${id}`, 10_000, settlement);
+            },
+          });
+        } finally {
+          queryLeaseOpen = false;
+        }
+      },
+    };
+    const { rebind, unbind, ledger } = createMemoryRebind({
+      opsContext, pool: rebindPool, baseDbPath, logger: { warn() {}, debug() {}, info() {} },
+    });
+    const badRebind = rebind(
+      { agentId: "agent-a", fromIdentity: { channel: "telegram", identityKey: "99901" }, toUser: "harness-u2", dryRun: false },
+      principalFor("agent-a"),
+      systemAgent,
+    );
+    await queryEntered.promise;
+    assert.equal(queryLeaseOpen, true);
+    queryGate.resolve();
+    await assert.rejects(() => badRebind, /rebind update failed/);
+    assert.equal(querySettledInsideLease, true);
+    assert.equal(cardRow.ownerUserId, fromOwner, "owner unchanged on pre-write query timeout");
+
+    // Now succeed rebind, then fail unbind with MemoryDB.update.query timeout: ledger must NOT mark reversed
+    failWithQueryTimeout = false;
+    const okRebind = await rebind(
+      { agentId: "agent-a", fromIdentity: { channel: "telegram", identityKey: "99901" }, toUser: "harness-u2", dryRun: false },
+      principalFor("agent-a"),
+      systemAgent,
+    );
+    assert.equal(okRebind.rebound, 1);
+    assert.notEqual(cardRow.ownerUserId, fromOwner);
+
+    failWithQueryTimeout = true;
+    querySettledInsideLease = false;
+    queryEntered = Promise.withResolvers();
+    queryGate = Promise.withResolvers();
+    const badUnbind = unbind({ rebindId: okRebind.rebindId, dryRun: false }, principalFor("agent-a"), systemAgent);
+    await queryEntered.promise;
+    assert.equal(queryLeaseOpen, true);
+    queryGate.resolve();
+    await assert.rejects(() => badUnbind, /unbind update failed/);
+    assert.equal(querySettledInsideLease, true);
+    assert.equal(ledger.load(okRebind.rebindId).reversed, false, "failed unbind must not mark rebind reversed");
+
+    // 2) import lookupById + post-store readback, and unimport dryRun drain TimeoutError.settlement inside lease
+    const importLedger = createImportLedger({ baseDbPath, logger: { warn() {}, debug() {}, info() {} } });
+    const rows = new Map();
+    let impLeaseOpen = false;
+    let lookupSettledInside = false;
+    let readbackSettledInside = false;
+    let mode = "lookup-timeout";
+    const importPool = {
+      async withWriteDb(_agentId, fn) {
+        impLeaseOpen = true;
+        try {
+          return await fn({
+            table: {},
+            async init() { return true; },
+            async getById(id) {
+              if (mode === "lookup-timeout") {
+                const g = Promise.withResolvers();
+                setImmediate(() => g.resolve(null));
+                throw new TimeoutError(`MemoryDB.getById:${id}`, 10_000, g.promise.then((v) => { lookupSettledInside = impLeaseOpen; return v; }));
+              }
+              if (mode === "readback-timeout" && rows.has(id)) {
+                const g = Promise.withResolvers();
+                setImmediate(() => g.resolve(rows.get(id)));
+                throw new TimeoutError(`MemoryDB.getById:${id}`, 10_000, g.promise.then((v) => { readbackSettledInside = impLeaseOpen; return v; }));
+              }
+              return rows.get(id) || null;
+            },
+            async store(row) { rows.set(row.id, row); return row.id; },
+            async delete(id) { rows.delete(id); },
+          });
+        } finally {
+          impLeaseOpen = false;
+        }
+      },
+      async withReadOnlyReadDbs(_agentId, fn) { return fn([]); },
+    };
+    const { importCards } = createMemoryImport({
+      opsContext,
+      pool: importPool,
+      embeddings: flatEmbedder(),
+      baseDbPath,
+      importLedger,
+      logger: { warn() {}, debug() {}, info() {} },
+    });
+    const resLookupTimeout = await importCards(
+      { agentId: "agent-a", importRunId: "run-r1", principal: principalFor("agent-a"), cards: [{ idempotencyKey: "k-read", text: "Hello", scope: "agent-private", provenance: "imported" }] },
+      principalFor("agent-a"),
+      systemAgent,
+    );
+    assert.equal(resLookupTimeout.rejected, 1);
+    assert.equal(lookupSettledInside, true, "import lookupById timeout settles inside lease");
+
+    mode = "readback-timeout";
+    const resReadbackTimeout = await importCards(
+      { agentId: "agent-a", importRunId: "run-r1", principal: principalFor("agent-a"), cards: [{ idempotencyKey: "k-read", text: "Hello", scope: "agent-private", provenance: "imported" }] },
+      principalFor("agent-a"),
+      systemAgent,
+    );
+    assert.equal(resReadbackTimeout.created, 1);
+    assert.equal(readbackSettledInside, true, "import post-store digest readback timeout settles inside lease");
+
+    // 3) unimport dryRun drains TimeoutError.settlement inside lease
+    let dryLeaseOpen = false;
+    let drySettledInside = false;
+    const dryPool = {
+      async withWriteDb(_agentId, fn) {
+        dryLeaseOpen = true;
+        try {
+          return await fn({
+            table: {},
+            async init() { return true; },
+            async getById(id) {
+              const g = Promise.withResolvers();
+              setImmediate(() => g.resolve(rows.get(id) || null));
+              throw new TimeoutError(`MemoryDB.getById:${id}`, 10_000, g.promise.then((v) => { drySettledInside = dryLeaseOpen; return v; }));
+            },
+          });
+        } finally {
+          dryLeaseOpen = false;
+        }
+      },
+    };
+    const { unimport } = createMemoryUnimport({
+      opsContext, pool: dryPool, baseDbPath, archiveDir, importLedger, logger: { warn() {}, debug() {}, info() {} },
+    });
+    const dryRes = await unimport({ agentId: "agent-a", importRunId: "run-r1", dryRun: true }, principalFor("agent-a"), systemAgent);
+    assert.equal(dryRes.failed, 1);
+    assert.equal(drySettledInside, true, "unimport dryRun timeout settles inside lease");
   });
 });

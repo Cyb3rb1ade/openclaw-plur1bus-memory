@@ -136,4 +136,25 @@ describe("verify-workspace-writer.mjs", () => {
     assert.strictEqual(result.code, 0);
     assert.ok(result.stdout.includes("all 1 workspace memory path(s)"));
   });
+
+  it("reads an openclaw.json with comments, as the host does", async () => {
+    mkdirSync(join(tempHome, ".openclaw", "workspace", "memory"), { recursive: true });
+    writeFileSync(join(tempHome, ".openclaw", "openclaw.json"), '{\n  // edited by hand\n  "agents": {},\n}\n');
+
+    const result = await runScript({ HOME: tempHome });
+
+    assert.strictEqual(result.code, 0);
+    assert.ok(result.stdout.includes("all 1 workspace memory path(s)"));
+  });
+
+  it("--openclaw-home goes before OPENCLAW_STATE_DIR", async () => {
+    mkdirSync(join(tempHome, "running", "workspace", "memory"), { recursive: true });
+    mkdirSync(join(tempHome, "named"));
+    const call = execFileAsync(process.execPath, [scriptPath, "--openclaw-home", join(tempHome, "named")], {
+      env: { ...process.env, HOME: tempHome, USERPROFILE: tempHome, OPENCLAW_STATE_DIR: join(tempHome, "running") },
+      timeout: 30_000, killSignal: "SIGKILL",
+    });
+    await assert.rejects(call, (error) => error.code === 1 && error.stdout.includes("no workspace memory paths found"));
+    assert.deepEqual(readdirSync(join(tempHome, "running", "workspace", "memory")), []);
+  });
 });

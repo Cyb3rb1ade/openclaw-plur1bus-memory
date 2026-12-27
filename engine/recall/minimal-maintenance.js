@@ -12,14 +12,14 @@
  * behaviour, not new coupling; closing that gap is owner-gated for a later PR.
  */
 
-import { consumePlur1busStartNotice } from "../../lib/setup/feature-profiles.js";
+import { consumePlur1busStartNotice, readPlur1busStartNotice } from "../../lib/setup/feature-profiles.js";
 import { deliverReminderNudge } from "../../lib/reminder-delivery.js";
 import { reminderTurnSession } from "../../lib/reminder-visibility.js";
 import { contextBlock, recallResult } from "./recall-result.js";
 import { shouldSkipAutoRecallForInternalTurn } from "../../lib/runtime-scheduler.js";
-import { recordActivity, formatTimeContext, getLastActivity } from "../../lib/session-time.js";
-import { formatTemporalContinuityContext } from "../../lib/temporal-context.js";
+import { buildTurnTimeContext } from "../../lib/temporal-context.js";
 import { describeError } from "../../lib/log-redact.js";
+import { writeNeoPatiently } from "../../lib/neo-arch.js";
 
 /**
  * @param {object} ctx Engine context.
@@ -27,6 +27,7 @@ import { describeError } from "../../lib/log-redact.js";
  * @param {(event: object, hookCtx: object) => {allowed: boolean}} ctx.automaticWorkspacePolicyDecision
  * @param {(args: {workspaceDir: string, schicht15Enabled: boolean, lang: string, tone: string, logger: object}) => {knowledgeNudge: string, conflictNudge: string}} ctx.buildMaintenanceNudges
  *   Declared in `index.js` (a public export, Global Constraint 9) — passed in rather than imported.
+ * @param {{enabled: Function}|null} [ctx.experienceGate] Level of the agent; without it the switches below apply as they are.
  * @param {boolean} ctx.gcEnabled
  * @param {(hookCtx: object, event: object) => object} ctx.getNeoStore
  * @param {boolean} ctx.neoEnabled
@@ -37,7 +38,9 @@ import { describeError } from "../../lib/log-redact.js";
  * @param {boolean} ctx.schicht15Enabled
  * @param {string} ctx.stateDir The OpenClaw state dir (`host.stateDir`).
  * @param {boolean} ctx.temporalContextEnabled
- * @returns {(event: object, hookCtx: object, opts?: object) => Promise<object>} A RecallResult (engine/recall/recall-result.js).
+ * @param {string|null} [ctx.timeZone] The configured `timezone`.
+ * @returns {(event: object, hookCtx: object, opts?: object) => Promise<object>} With `opts.presentations`
+ *   the caller marks the start notice as shown once it is in the final text. A RecallResult (engine/recall/recall-result.js).
  */
 export function createMinimalMaintenance(ctx) {
   const {
@@ -45,6 +48,7 @@ export function createMinimalMaintenance(ctx) {
     automaticWorkspacePolicyDecision,
     buildMaintenanceNudges,
     canDispatchReminder,
+    experienceGate = null,
     remindersOnly = false,
     gcEnabled,
     getNeoStore,
@@ -65,27 +69,29 @@ export function createMinimalMaintenance(ctx) {
     if (neoEnabled) {
       try {
         const neoStore = getNeoStore(hookCtx, event);
-        neoStore.recordHook("before_prompt_build", {
+        writeNeoPatiently(neoStore, "recordHook", "before_prompt_build", {
           agentId: hookCtx?.agentId || "default",
           promptLength: event?.prompt?.length || 0,
           autoRecallDisabled: true,
-        });
+        }).catch((hookErr) => host.logger.debug?.(`plur1bus-neo: before_prompt_build hook record skipped: ${describeError(hookErr)}`));
       } catch (neoErr) {
-        host.logger.warn(`plur1bus-neo: before_prompt_build dispatch tracking failed: ${String(neoErr)}`);
+        host.logger.warn(`plur1bus-neo: before_prompt_build dispatch tracking failed: ${describeError(neoErr)}`);
       }
     }
     // GC: purge expired memories (non-blocking, throttled on hot path)
     if (gcEnabled) {
       pool.withDb(agentId, (db) => db.purgeExpiredThrottled(host.logger)).catch((gcErr) => {
-        host.logger.warn(`memory-lancedb-namespaced: GC purge with auto-recall disabled failed: ${String(gcErr)}`);
+        host.logger.warn(`memory-lancedb-namespaced: GC purge with auto-recall disabled failed: ${describeError(gcErr)}`);
       });
     }
     // P0-1: Interne/background Turns bekommen keine Nudges (kein Prompt-Overhead).
-    if (shouldSkipAutoRecallForInternalTurn(event, hookCtx)) {
+    // A caller that classified the turn decides, as in the assembler.
+    if (opts.agentContext ? opts.agentContext.origin !== "user" : shouldSkipAutoRecallForInternalTurn(event, hookCtx)) {
       return recallResult();
     }
     if (!hookCtx?.workspaceDir) return recallResult();
     const { lang, tone } = resolveCommandLocaleRecall({ messages: event?.messages || [] });
+    const xp = (feature, current) => (experienceGate ? experienceGate.enabled(agentId, feature, current) : current);
     const wsKey = hookCtx.workspaceDir;
     let reminderNudge = "";
     try {
@@ -113,7 +119,7 @@ export function createMinimalMaintenance(ctx) {
     if (remindersOnly) {
       return recallResult({ blocks: reminderNudge ? [contextBlock("reminder", reminderNudge, false)] : [] });
     }
-    const pendingStartNotice = consumePlur1busStartNotice(stateDir);
+    const pendingStartNotice = readPlur1busStartNotice(stateDir);
     const startNoticeContext = pendingStartNotice
       ? `<plur1bus-start-notice>\n${pendingStartNotice}\n</plur1bus-start-notice>`
       : "";
@@ -122,26 +128,22 @@ export function createMinimalMaintenance(ctx) {
     // conflict-log is read only once). #9 dedup + #11 i18n.
     const { knowledgeNudge: nudge, conflictNudge } = buildMaintenanceNudges({
       workspaceDir: hookCtx.workspaceDir,
-      schicht15Enabled,
+      schicht15Enabled: xp("knowledgePromotion", schicht15Enabled),
       lang,
       tone,
       logger: host.logger,
     });
 
     // --- Time Context & Reminder Nudge (auto-recall off) ---
-    let timeContext = "";
-    let temporalContinuityContext = "";
-    try {
-      const previousUserTurnAt = await getLastActivity(agentId, wsKey, wsKey);
-      timeContext = await formatTimeContext(agentId, wsKey, wsKey, lang);
-      if (temporalContextEnabled) {
-        temporalContinuityContext = await formatTemporalContinuityContext(
-          agentId, wsKey, wsKey, { enabled: true, lang, now: Date.now(), previousUserTurnAt },
-        );
-      }
-      await recordActivity(agentId, wsKey, wsKey);
-    } catch (error) {
-      host.logger.warn(`plur1bus-reminder: time context failed: ${describeError(error)}`);
+    const { timeContext, temporalContinuityContext } = await buildTurnTimeContext({
+      event, hookCtx, memoryCtx: opts.memoryCtx, agentId, lang, timezone: timeZone,
+      temporalEnabled: xp("temporalContext", temporalContextEnabled),
+      onError: (error) => host.logger.warn(`plur1bus-reminder: time context failed: ${describeError(error)}`),
+    });
+    if (pendingStartNotice && !opts.signal?.aborted) {
+      const record = () => consumePlur1busStartNotice(stateDir, pendingStartNotice);
+      if (opts.presentations) opts.presentations.push({ hint: startNoticeContext, record });
+      else record();
     }
     return recallResult({
       blocks: [

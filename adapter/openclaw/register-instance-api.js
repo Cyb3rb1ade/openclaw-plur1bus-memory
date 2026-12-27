@@ -12,6 +12,9 @@ export const INSTANCE_ADMIN_METHOD = "plur1bus.instance.admin";
 
 const SLOTS = ["chat", "embedding", "media", "vision"];
 const INSTALL_WAIT_MS = 2 * 60 * 60_000 + 5 * 60_000;
+// These answer only after the probe, whose requests run one after another and may each take the endpoint's full time limit.
+const PROBING_OPERATIONS = new Set(["add", "probe"]);
+const PROBE_WAIT_MS = 30 * 60_000;
 
 /**
  * Register the two Gateway methods of the instance. Both are registered without a `localInference` block as well:
@@ -250,12 +253,13 @@ export function registerInstanceCli(root, {
     .option("--revision <text>", "profile add: revision of the model")
     .option("--canary-min-cosine <x>", "profile add: smallest accepted cosine against the reference vector")
     .action(async (verb, first, second, options) => {
-      const send = async (method, params, scope) => {
+      const send = async (method, params, scope, timeout = "30000") => {
         const fn = callGateway ?? (await loadOpenClawGatewayRuntime()).callGatewayFromCli;
-        return fn(method, { timeout: "30000", json: true }, params, { progress: false, scopes: [scope] });
+        return fn(method, { timeout, json: true }, params, { progress: false, scopes: [scope] });
       };
       const readStatus = () => send(INSTANCE_STATUS_METHOD, {}, "operator.read");
-      const admin = request => send(INSTANCE_ADMIN_METHOD, request, "operator.admin");
+      const admin = request => send(INSTANCE_ADMIN_METHOD, request, "operator.admin",
+        PROBING_OPERATIONS.has(request.operation) ? String(PROBE_WAIT_MS) : undefined);
       const emit = (result) => {
         write(JSON.stringify(result, null, 2) + "\n");
         if (result?.ok === false) setExitCode(1);

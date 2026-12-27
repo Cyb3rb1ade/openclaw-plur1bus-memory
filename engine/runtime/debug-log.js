@@ -30,7 +30,7 @@ const PURGE_THROTTLE_MS = 5 * 60 * 1000;
 const purgeThrottleMap = new Map();
 function dbg(e, scope = "") {
   try {
-    pluginLogger?.debug?.(`[plur1bus]${scope ? " " + scope : ""}: ${e?.message ?? e}`);
+    pluginLogger?.debug?.(`[plur1bus]${scope ? " " + scope : ""}: ${typeof e === "string" ? e : describeError(e)}`);
   } catch { /* debug darf niemals werfen */ }
 }
 

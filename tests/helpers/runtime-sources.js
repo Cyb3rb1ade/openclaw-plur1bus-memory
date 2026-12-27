@@ -74,6 +74,7 @@ const ENGINE_PATHS = Object.freeze({
   minimalMaintenance: "engine/recall/minimal-maintenance.js",
   plur1busCommand: "engine/commands/plur1bus-command.js",
   reviewButtons: "engine/commands/review-buttons.js",
+  morningReview: "engine/commands/morning-review.js",
   mergeReview: "engine/commands/merge-review.js",
   recallResult: "engine/recall/recall-result.js",
   neoPrelude: "engine/recall/neo-prelude.js",

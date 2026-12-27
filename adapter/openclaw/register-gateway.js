@@ -41,7 +41,7 @@ import {
   registerModelPreparationServiceAfterLifecycle,
   registerReembeddingRecoveryServiceAfterLifecycle,
 } from "../../lib/runtime-shutdown.js";
-import { describeError } from "../../lib/log-redact.js";
+import { describeError, shortHash } from "../../lib/log-redact.js";
 
 // 7.12.24: Der erste agent_end nach einem Gateway-Neustart brauchte 8–18 s
 // bis "worker captured" (sonst 0,4–1 s). Den Worker-Thread deshalb kurz
@@ -101,7 +101,7 @@ export function registerNeoServiceLifecycle(ctx) {
 
   if (neoEnabled) {
     const startNeoService = () => {
-      host.logger.info(`plur1bus-neo: service ready (state: ${neoRoot}, mode: augment)`);
+      host.logger.info(`plur1bus-neo: service ready (state=${shortHash(neoRoot)}, mode=augment)`);
     };
     const stopNeoService = async () => {
       try {

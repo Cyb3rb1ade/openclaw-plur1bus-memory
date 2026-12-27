@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { runOverlayAuditCommand } from "../lib/overlay-commands.js";
 import { InterpretationOverlayStore } from "../lib/interpretation-overlay.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
+import { fencedJson } from "./helpers/fenced-json.js";
 
 const access = { memoryCtx: { agentId: "agent-a" }, readableIds: ids => new Set(ids) };
 
@@ -26,7 +27,7 @@ describe("overlay audit commands", () => {
         callLlm: async () => "no",
         overlayAuditLlmCfg: {},
       });
-      const parsed = JSON.parse(result.text);
+      const parsed = fencedJson(result.text);
       assert.strictEqual(parsed.count, 1);
       assert.strictEqual(parsed.overlays[0].targetMemoryId, "m1");
     } finally {
@@ -46,7 +47,7 @@ describe("overlay audit commands", () => {
       const secondId = JSON.parse(content2.split("\n").filter(Boolean)[1]).id;
 
       const result = await runOverlayAuditCommand({ subCommand: "overlay", id: secondId, workspaceDir: dir, access });
-      const parsed = JSON.parse(result.text);
+      const parsed = fencedJson(result.text);
       assert.strictEqual(parsed.current.id, secondId);
       assert.strictEqual(parsed.predecessors.length, 1);
       assert.strictEqual(parsed.predecessors[0].id, firstId);
@@ -111,7 +112,7 @@ describe("overlay audit commands", () => {
         callLlm: async () => "yes",
         overlayAuditLlmCfg: {},
       });
-      const parsed = JSON.parse(result.text);
+      const parsed = fencedJson(result.text);
       assert.strictEqual(parsed.scanned, 2);
       assert.strictEqual(parsed.contradictions.length, 1);
       assert.strictEqual(parsed.contradictions[0].targetMemoryId, "m1");
@@ -154,7 +155,7 @@ describe("overlay audit commands", () => {
         overlayAuditLlmCfg: {},
       });
       assert.ok(!result.text.startsWith("Invalid"));
-      const parsed = JSON.parse(result.text);
+      const parsed = fencedJson(result.text);
       assert.strictEqual(typeof parsed.scanned, "number");
       assert.strictEqual(parsed.scanned, 2);
       assert.ok(Array.isArray(parsed.contradictions));

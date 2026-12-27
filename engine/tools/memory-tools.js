@@ -17,20 +17,23 @@
  * controls access to model-facing mutations.
  */
 
+import { synthesisSensitivity } from "../../lib/memory-merge-safety.js";
 import { classifySensitivityByRules } from "../../lib/sensitivity.js";
-import { canUseForAutomation, isSuppressedType } from "../../lib/critical-review.js";
-import { buildContextPolicy, chatContextFromSessionKey, contextAllows, isSubagentCompletionTurn, originRelation, resolveContextWeightingConfig, verifyOwnerDirectChat } from "../../lib/recall-context.js";
+import { canUseForAutomation, isConfirmedValue, isReviewMemory, isSuppressedType } from "../../lib/critical-review.js";
+import { buildContextPolicy, chatContextFromSessionKey, contextAllows, effectiveSensitivity, isSubagentCompletionTurn, originRelation, resolveContextWeightingConfig, verifyOwnerDirectChat } from "../../lib/recall-context.js";
 import { createHash, randomUUID } from "node:crypto";
 import { diff } from "node:util";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { applyAuthoritativeSupersession, recordRenderedSupersession } from "../../lib/supersession-recall.js";
-import { checkAccess } from "../../lib/acl-middleware.js";
+import { hasLinkMark } from "../../lib/relevant-memory-context.js";
+import { CRITICAL_TYPES, checkAccess } from "../../lib/acl-middleware.js";
 import { categorizeMemoryWithReason, MEMORY_CATEGORIES, MEMORY_ORIGINS, MEMORY_SCOPES } from "../../lib/categorize.js";
 import { serializeEmotionalValence } from "../../lib/emotion.js";
 import { decideEpistemicStatusForCapture } from "../../lib/epistemic-capture.js";
-import { stripFrontmatter, withFrontmatter } from "../../lib/frontmatter.js";
+import { readSourceMemoryIds, stripFrontmatter, withFrontmatter } from "../../lib/frontmatter.js";
+import { memoryDay } from "../../lib/db-adapter.js";
 import { validateMemoryText, validateSearchQuery } from "../../lib/input-limits.js";
-import { checkMaxPromotions, computeContentHash, isKnowledgePromoted, recordKnowledgePromotion } from "../../lib/jobs/schicht15-tracker.js";
+import { checkMaxPromotions, prepareKnowledgeCommit, finishKnowledgeCommit } from "../../lib/jobs/schicht15-tracker.js";
 import { DEFAULT_MEMORY_DISPLAY_CHARS } from "../../lib/inject-budget.js";
 import { selectQueryMatchedExcerpt } from "../../lib/knowledge-lexical.js";
 import { isUserBoundKnowledgeSource, selectStalePendingKeys } from "../../lib/knowledge-pending-prune.js";
@@ -46,7 +49,7 @@ import {
   verifyIntegratedMemories,
 } from "../../lib/knowledge-update-budget.js";
 import { liveKnowledgeBudget } from "../config/live-config.js";
-import { markKnowledgePendingVerifyFailures } from "../knowledge/knowledge-pending.js";
+import { alreadyPromoted, markKnowledgePendingVerifyFailures } from "../knowledge/knowledge-pending.js";
 import { completeKnowledgeUpdate } from "../knowledge/knowledge-completion.js";
 import { applyDynamicsDefaults, createRetrievalLedgerEntry } from "../../lib/memory-dynamics.js";
 import { computeMemoryImportance, shouldPromoteMemory } from "../../lib/memory-fact-quality.js";
@@ -54,19 +57,21 @@ import { hasMeaningfulDifference, validateMergedTextPreservesFacts } from "../..
 import { resolveToolMemoryRequestContext } from "../../lib/memory-request-context.js";
 import { addTraceStoreDecision, createRecallDecisionTrace, summarizeTrace, textPreview } from "../../lib/recall-decision-trace.js";
 import { createRecallPhaseTimer } from "../../lib/recall-phase-timer.js";
-import { isRecallEntryLive } from "../../lib/recall-pipeline.js";
+import { isCurrentMemoryRow, isRecallEntryLive, keepRowOfId } from "../../lib/recall-pipeline.js";
 import { tryAcquireOwnedLock } from "../../lib/registry-lock.js";
 import { withAccessReadDbs } from "../../lib/shared-memory.js";
 import { resolveInside, safeUuid, safeUuidList, selectSafeUuids } from "../../lib/sql-safety.js";
-import { archiveCard } from "../../lib/telegram-commands/memory-edit.js";
+import { archiveCard, linkedMediaNote, linkedMediaPreviewNote, namesCard } from "../../lib/telegram-commands/memory-edit.js";
+import { findOwnSharedCopies, sharedCopiesNote } from "../../lib/telegram-commands/memory-query.js";
 import { generateSummary as libGenerateSummary, sliceUtf16Safe } from "../../lib/text-utils.js";
+import { withMemoryWriteLock, storeRequestKey, withStorePreparation, insertMemoryOnce, pendingInsert } from "../../lib/memory-write-lock.js";
 import { findBlockingTombstoneForCapture } from "../../lib/tombstone.js";
 import { combineValidTimeForMerge, hasDisjointValidityWindows, normalizeCapturedTimestamp, normalizeCapturedValidityWindow, validateValidTimeInputFields } from "../../lib/valid-time.js";
 import { guardWorkspaceTools } from "../../lib/workspace-policy-guard.js";
 import { describeError, describeText } from "../../lib/log-redact.js";
 import { prepareEmbeddingText } from "../../lib/embedding-text.js";
 import { writeFileAtomicSync } from "../../lib/atomic-file.js";
-import { withTimeout } from "../../lib/with-timeout.js";
+import { withTimeout, waitForTimeoutSettlement } from "../../lib/with-timeout.js";
 import { quoteReviewText } from "./model-review.js";
 import { createMemoryExpandTool } from "./memory-expand.js";
 import { formatToolMemoryBody, formatToolMemoryHeader, toolQuoteOwners } from "./memory-tool-output.js";
@@ -78,7 +83,7 @@ function forgetRevision(row) {
   const values = [
     row.id, row.text, row.summary, row.createdAt, row.updatedAt, row.status, row.epistemicStatus, row.type, row.confirmed,
     row.agentId, row.storedBy, row.scope, row.workspaceId, row.workspaceKey, row.ownerUserId,
-    row.origin, row.sessionKey, row.sensitivity, row.validFrom, row.validUntil, row.previousVersion,
+    row.origin, row.sessionKey, row.sensitivity, row.validFrom, row.validUntil, row.expiresAt, row.previousVersion,
   ];
   return createHash("sha256").update(JSON.stringify(values, (_k, v) => typeof v === "bigint" ? String(v) : v)).digest("hex");
 }
@@ -103,7 +108,7 @@ function forgetAccess(ctx, memoryCtx, forgetBackgroundTurn = false) {
     || forgetPolicy?.request?.kind === "group"
     || forgetPolicy?.request?.kind === "channel";
   const cardAllowedForForget = (card) => {
-    if (!card) return false;
+    if (!card || (card.status !== "deleted" && (!isReviewMemory(card) || !isCurrentMemoryRow(card)))) return false;
     if (!checkAccess(memoryCtx, card).allowed) return false;
     const cardChat = chatContextFromSessionKey(card.sessionKey);
     const cardOrigin = String(card.origin || "").trim().toLowerCase();
@@ -128,13 +133,78 @@ function forgetAccess(ctx, memoryCtx, forgetBackgroundTurn = false) {
   return { forgetPolicy, cardAllowedForForget };
 }
 
-async function commitForget(ctx, memoryCtx, db, card, via, policy, query) {
+/** Filter deterministic exclusions before limiting the search in either store path. */
+export async function selectStoreMergeCandidate(db, vector, low, high, page, visible, ctx, text, trace, logger) {
+  let rejected;
+  const eligible = hit => {
+    if (!visible(hit, ctx, true)) return false;
+    const reason = hasDisjointValidityWindows(hit.entry, ctx.storeTarget) ? "disjoint validity windows"
+      : hasMeaningfulDifference(hit.entry.text, text) ? "meaningful difference" : "";
+    if (reason && !rejected) {
+      rejected = { entry: hit.entry, reason };
+      addTraceStoreDecision(trace, { action: "merge_candidate", memoryId: hit.entry.id, reason: "candidate checked" });
+      addTraceStoreDecision(trace, { action: "merge_aborted", memoryId: hit.entry.id, reason });
+    }
+    return !reason;
+  };
+  const best = await db.findMergeCandidate(vector, low, high, eligible, page);
+  if (best && eligible(best)) return best;
+  if (rejected?.reason === "meaningful difference") {
+    logger.warn("[memory-merge-safety] merge candidate has meaningful difference; storing separately: new "
+      + describeText(text) + " vs existing " + describeText(rejected.entry.text));
+  }
+  return null;
+}
+
+async function commitForget(ctx, memoryCtx, db, selected, via, policy, allowed, authorize) {
+  const id = safeUuid(selected.id);
+  const expected = forgetRevision(selected);
+  try {
+    return await withMemoryWriteLock([db.writeKey?.(id) || id], async () => {
+      const card = await db.getById(id);
+      if (!allowed(card) || forgetRevision(card) !== expected
+          || (authorize && isSuppressedType(card.type, ctx.cfg.criticalPush?.hideTypes))) throw new Error("Memory changed");
+      authorize?.();
+      return forgetLocked(ctx, memoryCtx, db, card, via, policy);
+    });
+  } catch (error) {
+    // The delete can still land after its timeout, or stand without its audit line; the media go with it then. A delete that failed is logged where it
+    // settles. Not awaited: the store lease of the caller is still held here.
+    const media = () => forgetLinkedMediaOf(ctx, memoryCtx, selected);
+    if (error?.committed) void media();
+    error?.tombstoneSettlement?.then(media, (late) => (late?.committed ? media() : undefined));
+    throw error;
+  }
+}
+
+/** The media of the forgotten message, as `/forget` deletes them: outside the write lock and the store lease. Never rejects. */
+async function forgetLinkedMediaOf(ctx, { agentId, workspaceDir, userPrincipal }, card) {
+  return ctx.forgetLinkedMedia?.({ card, agentId, workspaceDir, decidedBy: { actor: userPrincipal || "memory_forget" } });
+}
+
+/** What the reply says about shared copies that outlive the forgotten memory. Never stops the forget. */
+async function sharedCopiesLeft(ctx, memoryCtx, db, id, locale) {
+  if (!ctx.sharedMemoryPool) return "";
+  let copies = null;
+  try {
+    copies = await findOwnSharedCopies({
+      sharedPool: ctx.sharedMemoryPool, agent: memoryCtx.agentId, id, readRow: (previous) => db.getById(previous), ctx: { ...memoryCtx, logger: ctx.host.logger },
+    });
+  } catch (error) {
+    ctx.host.logger.warn(`memory-lancedb-namespaced: shared copies not checked agent=${memoryCtx.agentId} memory=${id}: ${describeError(error)}`);
+  }
+  return sharedCopiesNote(copies, "forget", locale);
+}
+
+const joinNotes = (...notes) => notes.filter(Boolean).join("\n");
+
+async function forgetLocked(ctx, memoryCtx, db, card, via, policy) {
   const { agentId, workspaceDir } = memoryCtx;
   const deleted = card.status === "deleted";
   const archivePath = deleted ? "" : archiveCard(card, agentId);
   const outcome = await ctx.tombstoneMemoryWithAudit({
     db, card, agentId, workspaceDir, baseDbPath: ctx.baseDbPath,
-    source: "memory_forget", via, archivePath, query,
+    source: "memory_forget", via, archivePath,
     actorPrincipal: memoryCtx.userPrincipal || "", chatKind: policy?.request?.kind || memoryCtx.chatKind || "unknown",
   });
   if (outcome?.notFound) throw new Error("Memory unavailable");
@@ -142,57 +212,91 @@ async function commitForget(ctx, memoryCtx, db, card, via, policy, query) {
   return deleted ? `Forgotten (audit recovered for ${card.id}).` : `Forgotten: ${card.id} (tombstoned).`;
 }
 
+/** The table order changes with every update of a row, even one that no source depends on. */
+const knowledgeSourceHash = texts => knowledgeDigest(texts.toSorted((a, b) => (a.id < b.id ? -1 : 1)));
+
 async function loadKnowledgeSources(ctx, memoryCtx, workspaceKey, db, agentPending) {
   const { host } = ctx;
   const { agentId, workspaceDir } = memoryCtx;
   const pendingIds = agentPending.map(p => p.memoryId);
-  const inList = safeUuidList(pendingIds, 100);
   if (!pendingIds.length) return { texts: [], staleKeys: [] };
-  if (inList === null) {
-    host.logger.warn(`memory-lancedb-namespaced: knowledge_update — keine valid UUIDs in ${pendingIds.length} pending IDs`);
-    return { texts: [], staleKeys: [] };
-  }
   try {
-    if (await db.init() === false) return { texts: [], staleKeys: [] };
-    const pendingQuery = db.table.query().where(`id IN (${inList})`).toArray();
-    const rows = typeof db._read === "function"
-      ? await db._read(pendingQuery, `knowledge_update.pending:${agentId}`)
-      : await withTimeout(pendingQuery, 30_000, `knowledge_update.pending:${agentId}`);
+    if (await db.init() === false) return { texts: [], staleKeys: [], unavailable: true };
+    const byId = new Map(), queriedIds = [];
+    for (let i = 0; i < pendingIds.length; i += 100) {
+      const chunk = pendingIds.slice(i, i + 100);
+      const inList = safeUuidList(chunk, 100);
+      if (inList === null) continue;
+      const pendingQuery = db.table.query().where(`id IN (${inList})`).toArray();
+      const found = typeof db._read === "function"
+        ? await db._read(pendingQuery, `knowledge_update.pending:${agentId}`)
+        : await withTimeout(pendingQuery, 30_000, `knowledge_update.pending:${agentId}`);
+      for (const row of found) keepRowOfId(byId, row);
+      queriedIds.push(...selectSafeUuids(chunk, 100));
+    }
+    const rows = [...byId.values()];
     const keyById = new Map(agentPending.map(p => [p.memoryId, p.key]));
-    const staleKeys = selectStalePendingKeys({ pending: agentPending, rows, queriedIds: selectSafeUuids(pendingIds, 100) });
+    const staleKeys = selectStalePendingKeys({ pending: agentPending, rows, queriedIds, sensitivityStore: ctx.sensitivityStore });
     const stale = new Set(staleKeys);
     const now = Date.now();
+    // Only a memory whose verdict was lost is confidential here and not stale: it stays queued until it is judged again.
+    const withheld = new Set(rows.filter(r => keyById.has(r.id) && !stale.has(keyById.get(r.id))
+      && effectiveSensitivity(r, (...args) => ctx.sensitivityStore?.lookup(...args)).sensitivity === "confidential").map(r => r.id));
+    for (const row of rows) if (withheld.has(row.id)) ctx.sensitivityStore?.enqueue(row, agentId);
     const texts = rows
-      .filter(r => keyById.has(r.id) && !stale.has(keyById.get(r.id))
+      .filter(r => keyById.has(r.id) && !stale.has(keyById.get(r.id)) && !withheld.has(r.id)
         && canUseForAutomation(r) && !isSuppressedType(r.type, ctx.cfg?.criticalPush?.hideTypes)
         && isRecallEntryLive(r, now) && checkAccess(memoryCtx, r).allowed)
-      .map(r => ({ id: r.id, text: r.text, category: r.category || "fact", scope: r.scope || "agent-private", importance: r.importance ?? 0.5, pendingKey: keyById.get(r.id) }))
-      .filter(m => !isKnowledgePromoted(workspaceDir, workspaceKey, agentId, m.id, computeContentHash(m)));
+      .map(r => ({ id: r.id, text: r.text, category: r.category || "fact", scope: r.scope || "agent-private", importance: r.importance ?? 0.5, pendingKey: keyById.get(r.id), revision: forgetRevision(r) }))
+      .filter(m => {
+        if (!alreadyPromoted(workspaceDir, workspaceKey, agentId, m.id, m)) return true;
+        // A retry or interrupted cleanup can leave an already integrated
+        // row pending. Include it in the existing locked cleanup, even alone.
+        staleKeys.push(m.pendingKey);
+        return false;
+      });
     return { texts, staleKeys };
-  } catch (fetchErr) {
-    host.logger.warn(`memory-lancedb-namespaced: knowledge_update DB fetch failed: ${String(fetchErr)}`);
-    return { texts: [], staleKeys: [] };
+  } catch (err) {
+    await waitForTimeoutSettlement(err);
+    host.logger.warn(`memory-lancedb-namespaced: knowledge_update DB fetch failed (agent=${agentId})`);
+    return { texts: [], staleKeys: [], unavailable: true };
   }
 }
 
-function commitKnowledge(ctx, memoryCtx, draft, needsApproval) {
+async function commitKnowledge(ctx, memoryCtx, draft, needsApproval) {
   const { host, removeKnowledgePending } = ctx;
   const { workspaceDir, agentId } = memoryCtx;
-  const { workspaceKey, verified, missing, staleKeys, finalContent, runStartedAt } = draft;
+  const { verified, missing, staleKeys, finalContent, runStartedAt } = draft;
   const memDir = resolveInside(workspaceDir, "memory");
   const knowledgePath = resolveInside(workspaceDir, "memory", "KNOWLEDGE.md");
   // Atomic write
   if (!existsSync(memDir)) mkdirSync(memDir, { recursive: true });
-  writeFileAtomicSync(knowledgePath, finalContent);
+  const before = knowledgeDigest(draft.initialFile);
+  const after = knowledgeDigest(finalContent);
+  if (knowledgeDigest(existsSync(knowledgePath) ? readFileSync(knowledgePath, "utf8") : null) !== before) {
+    throw new Error("Knowledge file changed");
+  }
+  await prepareKnowledgeCommit(workspaceDir, workspaceDir, agentId, verified, runStartedAt, before, after);
+  try {
+    // The intent can wait behind another run-state writer. Recheck after it settles.
+    if (knowledgeDigest(existsSync(knowledgePath) ? readFileSync(knowledgePath, "utf8") : null) !== before) {
+      throw new Error("Knowledge file changed");
+    }
+    writeFileAtomicSync(knowledgePath, finalContent);
+  } catch (err) {
+    const currentDigest = knowledgeDigest(existsSync(knowledgePath) ? readFileSync(knowledgePath, "utf8") : null);
+    if (currentDigest !== after) {
+      await finishKnowledgeCommit(workspaceDir, workspaceDir, agentId, before, { at: runStartedAt, before, after });
+    }
+    throw err;
+  }
+  if (knowledgeDigest(readFileSync(knowledgePath, "utf8")) !== after) throw new Error("Knowledge publication changed");
+  await finishKnowledgeCommit(workspaceDir, workspaceDir, agentId, after);
 
   // Pending cleanup: under the KNOWLEDGE lock, briefly re-lock pending,
   // re-read current state, and subtract only successfully integrated keys.
   removeKnowledgePending(workspaceDir, [...(needsApproval ? staleKeys : []), ...verified.map(m => m.pendingKey).filter(Boolean)]);
 
-  // Track promoted memories for dedupe (memoryId + contentHash)
-  for (const m of verified) {
-    recordKnowledgePromotion(workspaceDir, workspaceKey, agentId, m.id, computeContentHash(m), { at: runStartedAt });
-  }
   // Cards the body does not show stay queued; after three misses they
   // leave the queue unstamped so one undigestible card cannot cost
   // tokens every night.
@@ -260,7 +364,10 @@ export async function reviewModelOperation(ctx, memoryCtx, draft, authorize, de 
   const { agentId, workspaceDir } = memoryCtx;
   const { pool } = ctx;
   if (draft.tool === "memory_forget") {
-    return pool[authorize ? "withWriteDb" : "withAuthoritativeReadDb"](agentId, async (db) => {
+    const locale = { lang: de ? "de" : "en" };
+    let forgotten = null;
+    let previewed = null;
+    const reply = await pool[authorize ? "withWriteDb" : "withAuthoritativeReadDb"](agentId, async (db) => {
       if (await db.init() === false) return null;
       const current = await db.getById(safeUuid(draft.memoryId));
       const { forgetPolicy, cardAllowedForForget } = forgetAccess(ctx, memoryCtx);
@@ -272,38 +379,47 @@ export async function reviewModelOperation(ctx, memoryCtx, draft, authorize, de 
           ? `Löschprotokoll für ${draft.memoryId} ergänzen.` : `Repair the deletion audit for ${draft.memoryId}.`;
         const title = de ? `Erinnerung ${draft.memoryId} archivieren und ausblenden. Der Text kann erneut gespeichert werden.`
           : `Archive and hide memory ${draft.memoryId}. The text may be stored again.`;
-        return text ? `${title}\n${quoteReviewText(text)}` : null;
+        previewed = current;
+        // The preview is shown as a code block, where the backticks would stay visible.
+        return text ? joinNotes(title, quoteReviewText(text), (await sharedCopiesLeft(ctx, memoryCtx, db, current.id, locale)).replaceAll("`", "")) : null;
       }
-      authorize();
-      const result = await commitForget(ctx, memoryCtx, db, current, draft.via, forgetPolicy);
-      if (!de) return result;
-      return current.status === "deleted" ? "Löschprotokoll ergänzt." : "Erinnerung archiviert und ausgeblendet.";
+      const result = await commitForget(ctx, memoryCtx, db, current, draft.via, forgetPolicy, cardAllowedForForget, authorize);
+      forgotten = current;
+      const done = !de ? result : current.status === "deleted" ? "Löschprotokoll ergänzt." : "Erinnerung archiviert und ausgeblendet.";
+      return joinNotes(done, await sharedCopiesLeft(ctx, memoryCtx, db, current.id, locale));
     });
+    // Outside the lease of the store, which the look at the other memories of the message takes again.
+    if (previewed && reply) return joinNotes(reply, linkedMediaPreviewNote(await ctx.previewLinkedMedia?.({ card: previewed, agentId }), locale).replaceAll("`", ""));
+    return forgotten ? joinNotes(reply, linkedMediaNote(await forgetLinkedMediaOf(ctx, memoryCtx, forgotten), locale)) : reply;
   }
   if (draft.tool !== "knowledge_update" || !ctx.schicht15Enabled || !ctx.schicht15LlmCfg
       || verifyOwnerDirectChat(ownerContext(ctx, memoryCtx)) !== true) return null;
   return pool.withAuthoritativeReadDb(agentId, async (reader) => {
     const lock = tryAcquireOwnedLock(resolveInside(workspaceDir, ".adaptive-learning", ctx.KNOWLEDGE_LOCK_FILE), { staleMs: 15 * 60 * 1000 });
-    if (!lock) return null;
+    if (!lock) throw new Error("Knowledge review busy");
     try {
       const latest = ctx.readKnowledgePendingSnapshot(workspaceDir, { readOnly: true }).pending.filter(p => p.sourceAgent === agentId);
       if (knowledgeDigest(latest) !== draft.pendingHash) return null;
-      const fresh = await loadKnowledgeSources(ctx, memoryCtx, draft.workspaceKey, reader, latest);
-      const path = resolveInside(workspaceDir, "memory", "KNOWLEDGE.md");
-      const initialFile = existsSync(path) ? readFileSync(path, "utf8") : null;
-      if (JSON.stringify(fresh.staleKeys) !== JSON.stringify(draft.staleKeys)
-          || knowledgeDigest(fresh.texts) !== draft.sourceHash
-          || knowledgeDigest(initialFile) !== draft.fileHash) return null;
-      const verified = draft.verifiedIds.map(id => fresh.texts.find(row => row.id === id));
-      if (verified.some(row => !row)) return null;
-      draft = { ...draft, verified, initialFile, missing: Array(draft.missingCount) };
-      if (!authorize) return knowledgePreview(draft, de);
-      const max = ctx.experienceGate?.value(agentId, "schicht15.maxPromotionsPerRun", ctx.schicht15MaxPromotions) ?? ctx.schicht15MaxPromotions;
-      const limit = checkMaxPromotions(workspaceDir, draft.workspaceKey, agentId, max);
-      if (max > 0 && (!limit.allowed || limit.current + draft.verified.length > max)) return null;
-      authorize();
-      const result = commitKnowledge(ctx, memoryCtx, draft, true);
-      return de ? `KNOWLEDGE.md aktualisiert und ${draft.verified.length} Erinnerungen übernommen.` : result;
+      return await withMemoryWriteLock(latest.map(p => reader.writeKey?.(p.memoryId) || p.memoryId), async () => {
+        const fresh = await loadKnowledgeSources(ctx, memoryCtx, workspaceDir, reader, latest);
+        if (fresh.unavailable) throw new Error("Knowledge sources unavailable");
+        const path = resolveInside(workspaceDir, "memory", "KNOWLEDGE.md");
+        const initialFile = existsSync(path) ? readFileSync(path, "utf8") : null;
+        if (JSON.stringify(fresh.staleKeys.toSorted()) !== JSON.stringify(draft.staleKeys.toSorted())
+            || knowledgeSourceHash(fresh.texts) !== draft.sourceHash
+            || knowledgeDigest(initialFile) !== draft.fileHash) return null;
+        const verified = draft.verifiedIds.map(id => fresh.texts.find(row => row.id === id));
+        if (verified.some(row => !row)) return null;
+        draft = { ...draft, verified, initialFile, missing: Array(draft.missingCount) };
+        if (!authorize) return knowledgePreview(draft, de);
+        const max = ctx.experienceGate?.value(agentId, "schicht15.maxPromotionsPerRun", ctx.schicht15MaxPromotions) ?? ctx.schicht15MaxPromotions;
+        const limit = checkMaxPromotions(workspaceDir, workspaceDir, agentId, max);
+        if (max > 0 && (!limit.allowed || limit.current + draft.verified.length > max)) return null;
+        authorize();
+        await finishKnowledgeCommit(workspaceDir, workspaceDir, agentId, knowledgeDigest(initialFile));
+        const result = await commitKnowledge(ctx, memoryCtx, draft, true);
+        return de ? `KNOWLEDGE.md aktualisiert und ${draft.verified.length} Erinnerungen übernommen.` : result;
+      });
     } finally {
       lock.release();
     }
@@ -354,6 +470,8 @@ export function createMemoryTools(ctx) {
     formatKnownValidityLabel,
     generateSummary,
     getNeoStore,
+    createOwnerBoundNeoStore,
+    scheduleUserLedger,
     halfLifeOverrides,
     host,
     makeQuerySummarizer,
@@ -478,6 +596,7 @@ export function createMemoryTools(ctx) {
             });
             const _recallBaseParams = {
               query: params.query,
+              timeZone: cfg.timezone,
               // Phase 2 — Bi-Temporal Memory (§5d). Caller-supplied only,
               // never inferred/defaulted to "now" — an unparseable or
               // omitted value normalizes to 0, mapped to null so the
@@ -533,29 +652,34 @@ export function createMemoryTools(ctx) {
               // das Werkzeug in einem erkennbaren Chat aufgerufen wird.
               contextPolicy: requestContextPolicy(),
               scopeDisambiguation: cfg.recall?.scopeDisambiguation,
+              createOwnerBoundNeoStore,
+              scheduleUserLedger,
               retrievalLogger: (ledgerInfo) => {
                 try {
                   const neoStore = getNeoStore(toolCtx, {});
                   neoStore.appendRetrievalLedger([createRetrievalLedgerEntry({
                     ...ledgerInfo,
+                    sessionId: memoryCtx?.sessionId || memoryCtx?.sessionKey,
                     timestamp: Date.now(),
                   })]);
                 } catch (_e) { dbg(_e); }
               },
             };
-            const { canonical: canonicalHits, memories: ordered, trace: returnedTrace } = await runMergedNamespaceRecall(
+            const { canonical: canonicalHits, memories: ordered, trace: returnedTrace, degraded } = await runMergedNamespaceRecall(
               readDbs,
               _recallBaseParams,
               trace,
               phaseTimer,
               { strictReadErrors: namespaceLayout.recallReadNamespaces.length > 1 },
             );
+            const omitted = degraded?.reason === "embedding-unavailable"
+              ? "Memory recall incomplete: an embedding provider did not answer in time, so some memories were not searched." : "";
             if (ordered.length === 0 && canonicalHits.length === 0) {
-              return { content: [{ type: "text", text: "No relevant memories found." }] };
+              return { content: [{ type: "text", text: omitted ? `${omitted} Nothing found in the rest; this does not mean that no memory exists.` : "No relevant memories found." }] };
             }
 
             const fullText = params.full_text === true;
-            const lines = [];
+            const lines = omitted ? [omitted] : [];
             for (const c of canonicalHits) {
               const head = sliceUtf16Safe(c.heading.replace(/\s+/g, " "), 0, 80);
               const body = fullText ? c.text.trim() : c.excerpt ?? libGenerateSummary(c.text.replace(/^#+\s+.+\n/, "").trim(), 80);
@@ -585,14 +709,13 @@ export function createMemoryTools(ctx) {
                 ? r.entry.text
                 : (excerpt ?? (r.entry.summary || libGenerateSummary(r.entry.text, summaryMaxWords)));
               const scoreLabel = SUPERSESSION_SOURCE_LABELS[r.source] ?? `score: ${r.score.toFixed(2)}`;
-              const replacement = r.replacement && toolVisibleIds.has(r.replacement.id) ? r.replacement : undefined;
-              const conflictWith = r.conflictWith && toolVisibleIds.has(r.conflictWith.id) ? r.conflictWith : undefined;
-              const header = formatToolMemoryHeader(r.entry, { owners, formatValidity: formatKnownValidityLabel, scoreLabel, replacement, conflictWith });
+              const link = { row: r, isVisible: id => toolVisibleIds.has(id) };
+              const header = formatToolMemoryHeader(r.entry, { owners, formatValidity: formatKnownValidityLabel, scoreLabel, link });
               lines.push(`${header}\n${formatToolMemoryBody(display)}`);
             }
             if (toolResults !== ordered) {
               recordRenderedSupersession(baseDbPath, agentId, {
-                marked: toolResults.filter(row => row.replacement || row.conflictWith).length,
+                marked: toolResults.filter(hasLinkMark).length,
                 inserted: toolResults.length - ordered.length,
               });
             }
@@ -674,6 +797,10 @@ export function createMemoryTools(ctx) {
               maxCandidates: traceCfg.maxCandidates ?? 50,
             });
             // 7.20.10: bereinigt einbetten, wörtlich speichern (lib/embedding-text.js).
+            const requestKey = storeRequestKey(baseDbPath, pool.authoritativeRouteDescriptor?.(agentId), memoryCtx, ownershipFields, { ...params, scope });
+            return withStorePreparation(requestKey, async () => {
+            const concurrent = pendingInsert(requestKey);
+            if (concurrent) return { details: { action: "duplicate", id: await concurrent }, content: [{ type: "text", text: "Similar memory already exists." }] };
             const storeEmbedInput = prepareEmbeddingText(params.text, embeddingCleanTextCfg);
             const vector = await embeddings.embed(storeEmbedInput.text, { agentId });
             const workspaceKey = ownershipFields.workspaceKey;
@@ -697,13 +824,18 @@ export function createMemoryTools(ctx) {
               reason: `category=${category} (${categoryReason}); importance=${importance.toFixed(2)}; ${importanceResult.importanceReason}`,
             });
             const expiresAt = params.ttl && TTL_MAP[params.ttl] ? Date.now() + TTL_MAP[params.ttl] : 0;
-            const storeAccessCtx = memoryCtx;
             const sourceUrl = typeof params.sourceUrl === "string" ? params.sourceUrl.slice(0, 500) : "";
-            const evidenceQuote = typeof params.evidenceQuote === "string" ? params.evidenceQuote.slice(0, 200) : "";
+            const evidenceQuote = typeof params.evidenceQuote === "string" ? sliceUtf16Safe(params.evidenceQuote, 0, 200) : "";
             // Phase 2 — Bi-Temporal Memory (§7): caller-supplied only, never
             // guessed/extracted from text. Unparseable/absent -> 0 (unknown).
             const { validFrom: capturedValidFrom, validUntil: capturedValidUntil } = normalizeCapturedValidityWindow(params, { logger: host.logger });
 
+            const storeTarget = { scope, agentId, ownerUserId, workspaceIdentity: ownershipFields.workspaceId,
+              expiresAt, importance, origin, sourceUrl, evidenceQuote, validFrom: capturedValidFrom, validUntil: capturedValidUntil };
+            const storeAccessCtx = { ...memoryCtx, storeTarget };
+            const duplicateAllowed = hit => candidateVisibleForStore(hit, storeAccessCtx)
+              && !!findSafeDuplicateForValidity([hit], params.text, storeTarget);
+            const page = {};
             // 0. Tombstone-Block: gleichlautende, zuvor gelöschte Erinnerung
             // im selben autorisierten Scope darf nicht still reaktiviert werden.
             const blockingTombstone = findBlockingTombstoneForCapture(baseDbPath, {
@@ -729,13 +861,13 @@ export function createMemoryTools(ctx) {
             }
 
             // 1. Duplicate check
-            const existing = (await db.findSimilar(vector, params.text, duplicateThreshold))
+            const existing = (await db.findSimilar(vector, params.text, duplicateThreshold, duplicateAllowed, page))
               .filter((candidate) => candidateVisibleForStore(candidate, storeAccessCtx));
             if (existing.length > 0) {
                 const safeDuplicate = findSafeDuplicateForValidity(
                   existing,
                   params.text,
-                  { validFrom: capturedValidFrom, validUntil: capturedValidUntil },
+                  storeTarget,
                 );
               if (!safeDuplicate) {
                 // Nothing went wrong here: a near-duplicate was found, merging was refused
@@ -746,7 +878,8 @@ export function createMemoryTools(ctx) {
           host.logger.info(`[memory-merge-safety] high similarity but no safe duplicate; storing separately: ${describeText(params.text)}`);
                 addTraceStoreDecision(trace, { action: "unsafe_duplicate_rejected", memoryId: existing[0].entry.id, reason: "high similarity but no safe duplicate" });
               } else {
-                if (toolCtx.workspaceDir) appendCurationLog(toolCtx.workspaceDir, agentId, { event: "memory.rejected_duplicate", timestamp: new Date().toISOString(), agentId, memoryId: safeDuplicate.entry.id, text: params.text.slice(0, 200), category, origin, reason: `duplicate_score:${safeDuplicate.score.toFixed(3)}`, relatedId: safeDuplicate.entry.id });
+                await ctx.recoverDuplicateAudit(db, toolCtx.workspaceDir, agentId, safeDuplicate.entry, toolCtx.workspaceKey);
+                if (toolCtx.workspaceDir) appendCurationLog(toolCtx.workspaceDir, agentId, { event: "memory.rejected_duplicate", timestamp: new Date().toISOString(), agentId, memoryId: safeDuplicate.entry.id, textLength: params.text.length, category, origin, reason: `duplicate_score:${safeDuplicate.score.toFixed(3)}`, relatedId: safeDuplicate.entry.id });
                 addTraceStoreDecision(trace, { action: "safe_duplicate", memoryId: safeDuplicate.entry.id, reason: `duplicate_score:${safeDuplicate.score.toFixed(3)}` });
                 return { content: [{ type: "text", text: "Similar memory already exists." }], details: { action: "duplicate", id: safeDuplicate.entry.id, decisionTrace: trace } };
               }
@@ -754,13 +887,17 @@ export function createMemoryTools(ctx) {
 
             // 2. Merge check (+ conflict detection for decision category)
             if ((experienceGate ? experienceGate.enabled(agentId, "merging", mergingEnabled) : mergingEnabled) && mergingLlmCfg && mergingAutoApply) {
-              const mergeCandidateRaw = await db.findMergeCandidate(vector, mergingThreshold, duplicateThreshold);
-              const mergeCandidate = candidateVisibleForStore(mergeCandidateRaw, storeAccessCtx) ? mergeCandidateRaw : null;
+              const mergeCandidate = await selectStoreMergeCandidate(db, vector, mergingThreshold, duplicateThreshold,
+                page, candidateVisibleForStore, storeAccessCtx, params.text, trace, host.logger);
               if (mergeCandidate) {
                 addTraceStoreDecision(trace, { action: "merge_candidate", memoryId: mergeCandidate.entry.id, reason: `merge_score:${mergeCandidate.score.toFixed(3)}` });
                 const durableMerge = await withDurableMerge({
                   db,
                   agentId,
+                  inputText: params.text,
+                  workspaceKey: toolCtx.workspaceKey,
+                  promote: row => !isUserBoundKnowledgeSource(row) && !Number(row.expiresAt)
+                    && shouldPromoteMemory(category, row.importance, importanceResult.factQuality, schicht15MinImportance),
                   selectedCandidate: mergeCandidate,
                   accessCtx: storeAccessCtx,
                   replacementOwnerUserId: ownerUserId,
@@ -800,7 +937,7 @@ export function createMemoryTools(ctx) {
                     // Conflict detection: log if decision from different agent
                     if (category === "decision" && toolCtx.workspaceDir && authoritativeCandidate.storedBy && authoritativeCandidate.storedBy !== agentId) {
                       const mergeDecision = mergeResult?.merge === true ? "merged" : "stored_separately";
-                      appendConflictLog(toolCtx.workspaceDir, { schemaVersion: 1, timestamp: new Date().toISOString(), newMemoryId: null, newAgentId: agentId, newText: params.text.slice(0, 200), existingMemoryId: authoritativeCandidate.id, existingAgentId: authoritativeCandidate.storedBy, existingText: authoritativeCandidate.text.slice(0, 200), score: mergeCandidate.score, category, mergeDecision });
+                      appendConflictLog(toolCtx.workspaceDir, { schemaVersion: 2, timestamp: new Date().toISOString(), newMemoryId: null, newAgentId: agentId, newText: params.text, existingMemoryId: authoritativeCandidate.id, existingAgentId: authoritativeCandidate.storedBy, existingText: authoritativeCandidate.text, score: mergeCandidate.score, category, mergeDecision });
                     }
                     const minLen = Math.min(authoritativeCandidate.text.length, params.text.length);
                     if (!(mergeResult?.merge === true && mergeResult.mergedText && mergeResult.mergedText.length > minLen)) {
@@ -822,11 +959,15 @@ export function createMemoryTools(ctx) {
                     const { emotion: mergedEmotion, emotionStatus: mergedEmotionStatus } = await classifyEmotionForStore(mergeResult.mergedText, { agentId, importance: mergedImportance });
                     const mergedMoodContext = emotionalPool.snapshot(agentId);
                     const mergedValidTime = combineValidTimeForMerge(authoritativeCandidate, { validFrom: capturedValidFrom, validUntil: capturedValidUntil });
+                    const criticalTypePatch = CRITICAL_TYPES.includes(authoritativeCandidate.type)
+                      ? { type: authoritativeCandidate.type, confirmed: isConfirmedValue(authoritativeCandidate.confirmed) }
+                      : {};
                     const mergedEntry = applyDynamicsDefaults({
                       id: replacementId, text: mergeResult.mergedText, summary: generateSummary(mergeResult.mergedText, summaryMaxWords), origin, vector: mergedVector,
                       importance: mergedImportance, category, createdAt: Date.now(), mergedFrom: JSON.stringify(durableMergeLineage(authoritativeCandidate)),
                       expiresAt, ...ownershipFields, sourceTurnId: "", sourceMessageRole: "", sourceTimestamp: Date.now(), sourceUrl, evidenceQuote, scope,
                       ...durableMergeEpistemicMetadata(authoritativeCandidate),
+                      ...criticalTypePatch,
                       emotionalValence: serializeEmotionalValence(mergedEmotion),
                       emotionalIntensity: mergedEmotion.emotionalIntensity,
                       emotionalDominant: mergedEmotion.emotionalDominant,
@@ -834,18 +975,13 @@ export function createMemoryTools(ctx) {
                       emotionStatus: mergedEmotionStatus,
                       validFrom: mergedValidTime.validFrom, validUntil: mergedValidTime.validUntil,
                       embeddingTextMode: mergedEmbedInput.mode,
-                      sensitivity: classifySensitivityByRules(mergeResult.mergedText).sensitivity, sensitivitySource: "rules",
+                      ...synthesisSensitivity([authoritativeCandidate, { sensitivity: classifySensitivityByRules(params.text).sensitivity }], mergeResult.mergedText, sensitivityStore),
                     }, Date.now(), halfLifeOverrides, { intensityHalfLifeFactor: emotionIntensityHalfLifeFactor, flashbulbEncodingEnabled });
                     return { mergedEntry, mergeResult, mergedImportance };
                   },
                 });
                 if (durableMerge) {
-                  const { mergedEntry, mergeResult, mergedImportance, authoritativeCandidate } = durableMerge;
-                  if (toolCtx.workspaceDir) appendCurationLog(toolCtx.workspaceDir, agentId, { event: "memory.merged", timestamp: new Date().toISOString(), agentId, memoryId: mergedEntry.id, text: mergeResult.mergedText.slice(0, 200), category, origin, reason: `merged_with:${authoritativeCandidate.id} (${mergeResult.reason || ""})`, relatedId: authoritativeCandidate.id });
-                  if (toolCtx.workspaceDir && !isUserBoundKnowledgeSource(mergedEntry)
-                      && shouldPromoteMemory(category, mergedImportance, importanceResult.factQuality, schicht15MinImportance)) {
-                    trackKnowledgePending(toolCtx.workspaceDir, { sourceAgent: agentId, memoryId: mergedEntry.id, category, importance: mergedImportance });
-                  }
+                  const { mergedEntry, authoritativeCandidate } = durableMerge;
                   addTraceStoreDecision(trace, { action: "merge_allowed", memoryId: mergedEntry.id, reason: `merged_with:${authoritativeCandidate.id}` });
                   return { content: [{ type: "text", text: `Memory merged [${category}|${origin}] (ID: ${mergedEntry.id})` }], details: { action: "merged", id: mergedEntry.id, decisionTrace: trace } };
                 }
@@ -854,11 +990,11 @@ export function createMemoryTools(ctx) {
               // Merging disabled: read-only conflict check for decision memories
               try {
                 const conflictCandidateRaw = await db.findMergeCandidate(vector, mergingThreshold, duplicateThreshold);
-                const conflictCandidate = candidateVisibleForStore(conflictCandidateRaw, storeAccessCtx) ? conflictCandidateRaw : null;
+                const conflictCandidate = candidateVisibleForStore(conflictCandidateRaw, memoryCtx) ? conflictCandidateRaw : null;
                 if (conflictCandidate && conflictCandidate.entry.storedBy && conflictCandidate.entry.storedBy !== agentId) {
-                  appendConflictLog(toolCtx.workspaceDir, { schemaVersion: 1, timestamp: new Date().toISOString(), newMemoryId: null, newAgentId: agentId, newText: params.text.slice(0, 200), existingMemoryId: conflictCandidate.entry.id, existingAgentId: conflictCandidate.entry.storedBy, existingText: conflictCandidate.entry.text.slice(0, 200), score: conflictCandidate.score, category, mergeDecision: "no_merge_llm_call" });
+                  appendConflictLog(toolCtx.workspaceDir, { schemaVersion: 2, timestamp: new Date().toISOString(), newMemoryId: null, newAgentId: agentId, newText: params.text, existingMemoryId: conflictCandidate.entry.id, existingAgentId: conflictCandidate.entry.storedBy, existingText: conflictCandidate.entry.text, score: conflictCandidate.score, category, mergeDecision: "no_merge_llm_call" });
                 }
-              } catch (_e) { dbg(_e); }
+              } catch (_e) { await waitForTimeoutSettlement(_e); dbg(_e); }
             }
 
             // 3. Normal store
@@ -880,14 +1016,17 @@ export function createMemoryTools(ctx) {
               // 7.21.2: Vertraulichkeit nach Regeln.
               sensitivity: classifySensitivityByRules(params.text).sensitivity, sensitivitySource: "rules",
             }, Date.now(), halfLifeOverrides, { intensityHalfLifeFactor: emotionIntensityHalfLifeFactor, flashbulbEncodingEnabled });
-            await db.store(entry);
-            if (toolCtx.workspaceDir) appendCurationLog(toolCtx.workspaceDir, agentId, { event: "memory.stored", timestamp: new Date().toISOString(), agentId, memoryId: entry.id, text: params.text.slice(0, 200), category, origin, reason: "stored", relatedId: null });
-            if (toolCtx.workspaceDir && !isUserBoundKnowledgeSource(entry)
-                && shouldPromoteMemory(category, importance, importanceResult.factQuality, schicht15MinImportance)) {
-              trackKnowledgePending(toolCtx.workspaceDir, { sourceAgent: agentId, memoryId: entry.id, category, importance });
-            }
+            const storedId = await insertMemoryOnce(requestKey, db, entry, () => {
+              if (toolCtx.workspaceDir) appendCurationLog(toolCtx.workspaceDir, agentId, { event: "memory.stored", timestamp: new Date().toISOString(), agentId, memoryId: entry.id, textLength: params.text.length, category, origin, reason: "stored", relatedId: null });
+              if (toolCtx.workspaceDir && !isUserBoundKnowledgeSource(entry)
+                  && shouldPromoteMemory(category, importance, importanceResult.factQuality, schicht15MinImportance)) {
+                trackKnowledgePending(toolCtx.workspaceDir, { sourceAgent: agentId, memoryId: entry.id, category, importance }, entry, toolCtx.workspaceKey);
+              }
+            });
+            if (storedId !== entry.id) return { details: { action: "duplicate", id: storedId }, content: [{ type: "text", text: "Similar memory already exists." }] };
             addTraceStoreDecision(trace, { action: "stored_separately", memoryId: entry.id, reason: "stored" });
             return { content: [{ type: "text", text: `Memory stored [${category}|${origin}]: ${summary} (ID: ${entry.id})` }], details: { action: "stored", id: entry.id, decisionTrace: trace } };
+            });
             });
           } catch (err) {
             return { content: [{ type: "text", text: `Memory store failed: ${String(err)}` }] };
@@ -906,6 +1045,7 @@ export function createMemoryTools(ctx) {
           },
         },
         async execute(_toolCallId, params) {
+          let forgetMemoryId = null;
           try {
             if (!modelDestructiveToolsAllowed()) {
               return blockModelDestructiveTool("memory_forget");
@@ -952,7 +1092,7 @@ export function createMemoryTools(ctx) {
               const meta = [];
               const createdAt = Number(card.createdAt);
               if (Number.isFinite(createdAt) && createdAt > 0) {
-                meta.push(new Date(createdAt).toISOString().slice(0, 10));
+                meta.push(memoryDay(createdAt, cfg.timezone));
               }
               if (card.category) meta.push(String(card.category));
               const chunkTotal = Number(card.chunkTotal);
@@ -975,14 +1115,13 @@ export function createMemoryTools(ctx) {
               if (requireReview) {
                 return { proposal: { tool: "memory_forget", memoryId, via, revision: forgetRevision(card) } };
               }
-              try {
-                const query = via === "query" ? params.query.slice(0, 200) : undefined;
-                const text = await commitForget(ctx, memoryCtx, db, card, via, forgetPolicy, query);
-                return { content: [{ type: "text", text }] };
-              } catch (err) {
-                host.logger.warn(`memory-lancedb-namespaced: memory_forget failed for agent=${agentId} memory=${memoryId}: ${describeError(err)}`);
-                return { content: [{ type: "text", text: `Memory forget failed for ${memoryId}: ${String(err)}` }] };
-              }
+              // Propagate any TimeoutError (and attached settlement) out of
+              // pool[lease] so AgentDbPool.withDb retains its B7 lease until
+              // the native operation settles while the caller receives a
+              // prompt timeout response from the outer catch below.
+              forgetMemoryId = memoryId;
+              const text = await commitForget(ctx, memoryCtx, db, card, via, forgetPolicy, cardAllowedForForget);
+              return { forgotten: card, text: joinNotes(text, await sharedCopiesLeft(ctx, memoryCtx, db, memoryId, { lang: "en" })) };
             };
             if (params.memoryId) {
               const card = await db.getById(safeUuid(params.memoryId));
@@ -993,32 +1132,42 @@ export function createMemoryTools(ctx) {
               return forget(card, "id");
             }
             if (params.query) {
+              // The only card above forgetThreshold need not be the one meant:
+              // unrelated texts reach that score too. Without a human review
+              // the query itself has to name the card.
+              const meant = (card) => requireReview || namesCard(card, params.query);
               const vector = typeof embeddings.embedQuery === "function"
                 ? await embeddings.embedQuery(params.query, { agentId })
                 : await embeddings.embed(params.query, { agentId });
               // Aktive Treffer vor Zählung/Anzeige gegen den vollständigen
               // Datensatz auf Scope-ACL, Vertraulichkeit und Löschrecht prüfen;
               // unberechtigte Treffer werden wie "No matching memory found" behandelt.
-              const rawResults = await db.search(vector, FORGET_QUERY_PREFILTER_LIMIT, forgetThreshold);
-              const candidateHits = rawResults.filter((hit) => {
-                const entry = hit?.entry;
-                if (!entry?.id) return false;
-                // Fast pre-check when search projected ACL/chat fields; full
-                // authoritative verification still runs on hydrated cards below.
-                const hasProjectedAuthFields = entry.scope !== undefined
-                  && entry.origin !== undefined
-                  && entry.sessionKey !== undefined
-                  && entry.sensitivity !== undefined;
-                return !hasProjectedAuthFields || cardAllowedForForget(entry);
-              });
-              const hydratedActive = await loadCardsByIds(candidateHits.map((hit) => hit.entry.id));
               const results = [];
-              for (const hit of candidateHits) {
-                const candidateCard = hydratedActive.get(hit.entry.id);
-                if (cardAllowedForForget(candidateCard)) {
-                  results.push({ ...hit, card: candidateCard });
-                  if (results.length >= FORGET_QUERY_MAX_RESULTS) break;
+              // Hidden or expired hits can occupy a whole page. Refill
+              // before deciding that a single card is the only match.
+              for (let size = FORGET_QUERY_PREFILTER_LIMIT; ; size *= 2) {
+                const rawResults = await db.search(vector, size, forgetThreshold);
+                const candidateHits = rawResults.filter((hit) => {
+                  const entry = hit?.entry;
+                  if (!entry?.id || !isReviewMemory(entry) || !isCurrentMemoryRow(entry)) return false;
+                  // Fast pre-check when search projected ACL/chat fields; full
+                  // authoritative verification still runs on hydrated cards below.
+                  const hasProjectedAuthFields = entry.scope !== undefined
+                    && entry.origin !== undefined
+                    && entry.sessionKey !== undefined
+                    && entry.sensitivity !== undefined;
+                  return !hasProjectedAuthFields || cardAllowedForForget(entry);
+                });
+                const hydratedActive = await loadCardsByIds(candidateHits.map((hit) => hit.entry.id));
+                results.length = 0;
+                for (const hit of candidateHits) {
+                  const candidateCard = hydratedActive.get(hit.entry.id);
+                  if (cardAllowedForForget(candidateCard)) {
+                    results.push({ ...hit, card: candidateCard });
+                    if (results.length >= FORGET_QUERY_MAX_RESULTS) break;
+                  }
                 }
+                if (results.length >= FORGET_QUERY_MAX_RESULTS || rawResults.length < size) break;
               }
               if (results.length === 0) {
                 // Audit-Recovery: die Query kann eine bereits gelöschte Karte
@@ -1027,25 +1176,29 @@ export function createMemoryTools(ctx) {
                 // bewertet, ACL- und vertraulichkeitsgeprüft, und recovery-fähig
                 // machen. KEIN Klartext gelöschter Inhalte in Kandidatenlisten
                 // oder Erfolgsmeldungen.
-                const deleted = await db.searchDeleted(vector, FORGET_QUERY_PREFILTER_LIMIT, forgetThreshold);
-                const hydratedDeleted = await loadCardsByIds(deleted.map((row) => row?.id));
                 const accessibleDeleted = [];
-                for (const deletedRow of deleted) {
-                  const deletedCard = hydratedDeleted.get(deletedRow?.id);
-                  if (cardAllowedForForget(deletedCard)) {
-                    accessibleDeleted.push({ id: deletedRow.id, card: deletedCard });
-                    if (accessibleDeleted.length >= FORGET_QUERY_MAX_RESULTS) break;
+                for (let size = FORGET_QUERY_PREFILTER_LIMIT; ; size *= 2) {
+                  const deleted = await db.searchDeleted(vector, size, forgetThreshold);
+                  const hydratedDeleted = await loadCardsByIds(deleted.map((row) => row?.id));
+                  accessibleDeleted.length = 0;
+                  for (const deletedRow of deleted) {
+                    const deletedCard = hydratedDeleted.get(deletedRow?.id);
+                    if (cardAllowedForForget(deletedCard)) {
+                      accessibleDeleted.push({ id: deletedRow.id, card: deletedCard });
+                      if (accessibleDeleted.length >= FORGET_QUERY_MAX_RESULTS) break;
+                    }
                   }
+                  if (accessibleDeleted.length >= FORGET_QUERY_MAX_RESULTS || deleted.length < size) break;
                 }
                 if (accessibleDeleted.length === 0) {
                   return { content: [{ type: "text", text: "No matching memory found." }] };
                 }
-                if (accessibleDeleted.length > 1) {
+                if (accessibleDeleted.length > 1 || !meant(accessibleDeleted[0].card)) {
                   return { content: [{ type: "text", text: `Found ${accessibleDeleted.length} already-forgotten candidates. Specify memoryId:\n${accessibleDeleted.map((item) => item.id).join("\n")}` }] };
                 }
                 return forget(accessibleDeleted[0].card, "query");
               }
-              if (results.length > 1) {
+              if (results.length > 1 || !meant(results[0].card)) {
                 const list = results.map((r) => formatForgetCandidateLine(r)).join("\n");
                 return { content: [{ type: "text", text: `Found ${results.length} candidates. Specify memoryId:\n${list}` }] };
               }
@@ -1053,8 +1206,16 @@ export function createMemoryTools(ctx) {
             }
             return { content: [{ type: "text", text: "Provide query or memoryId." }] };
             });
+            if (outcome.forgotten) {
+              const media = await forgetLinkedMediaOf(ctx, memoryCtx, outcome.forgotten);
+              return { content: [{ type: "text", text: joinNotes(outcome.text, linkedMediaNote(media, { lang: "en" })) }] };
+            }
             return outcome.proposal ? propose(outcome.proposal) : outcome;
           } catch (err) {
+            if (forgetMemoryId) {
+              host.logger.warn(`memory-lancedb-namespaced: memory_forget failed for agent=${agentId} memory=${forgetMemoryId}: ${describeError(err)}`);
+              return { content: [{ type: "text", text: `Memory forget failed for ${forgetMemoryId}: ${String(err)}` }] };
+            }
             return { content: [{ type: "text", text: `Memory forget failed: ${String(err)}` }] };
           }
         },
@@ -1109,7 +1270,7 @@ export function createMemoryTools(ctx) {
           if (params?.note && !validateMemoryText(params.note).ok) {
             return { content: [{ type: "text", text: "Invalid knowledge note." }] };
           }
-          const workspaceKey = toolCtx.workspaceKey || workspaceDir || "default";
+          const workspaceKey = workspaceDir;
           const noPending = () => {
             host.logger.info(`memory-lancedb-namespaced: knowledge_update übersprungen (agent=${agentId}, reason=no_pending)`);
             return { content: [{ type: "text", text: "No pending memories to integrate into KNOWLEDGE.md." }] };
@@ -1117,11 +1278,24 @@ export function createMemoryTools(ctx) {
           const pendingForAgent = (readOnly) => readKnowledgePendingSnapshot(workspaceDir, { readOnly })
             .pending.filter(p => p.sourceAgent === agentId);
           const loadPending = (db, pending) => loadKnowledgeSources(ctx, memoryCtx, workspaceKey, db, pending);
+          const unavailable = () => {
+            host.logger.warn(`memory-lancedb-namespaced: knowledge_update failed (agent=${agentId}, reason=sources_unavailable)`);
+            return { content: [{ type: "text", text: "knowledge_update failed (sources_unavailable)." }] };
+          };
+          const readSources = async pending => {
+            try {
+              return await pool.withAuthoritativeReadDb(agentId, db => loadPending(db, pending));
+            } catch {
+              return { unavailable: true };
+            }
+          };
 
           if (backgroundTurn) {
             const pending = pendingForAgent(true);
             if (pending.length === 0) return noPending();
-            const { texts, staleKeys } = await pool.withAuthoritativeReadDb(agentId, (db) => loadPending(db, pending));
+            const sources = await readSources(pending);
+            if (sources.unavailable) return unavailable();
+            const { texts, staleKeys } = sources;
             if (texts.length === 0 && staleKeys.length === 0) return noPending();
           }
 
@@ -1137,6 +1311,7 @@ export function createMemoryTools(ctx) {
           // OR age > 50 min). Before N1 a failed acquire fell through to the
           // `finally` below and unlinked the other holder's live lock, and a slow
           // but live holder lost its lock to the mtime-only 5-minute check.
+          const unavailableError = new Error("sources_unavailable");
           let knowledgeLock = null;
           try {
             try {
@@ -1150,7 +1325,11 @@ export function createMemoryTools(ctx) {
               return { content: [{ type: "text", text: "knowledge_update: another update is already running (lock file exists). Try again in a moment." }] };
             }
 
-            const { texts, staleKeys } = await loadPending(db, agentPending);
+            const knowledgeFile = resolveInside(workspaceDir, "memory", "KNOWLEDGE.md");
+            await finishKnowledgeCommit(workspaceDir, workspaceKey, agentId, knowledgeDigest(existsSync(knowledgeFile) ? readFileSync(knowledgeFile, "utf8") : null));
+            const sources = await loadPending(db, agentPending);
+            if (sources.unavailable) return unavailable();
+            const { texts, staleKeys } = sources;
             let pendingTexts = texts;
             if (!needsApproval && staleKeys.length > 0) {
               ctx.removeKnowledgePending(workspaceDir, staleKeys);
@@ -1182,11 +1361,24 @@ export function createMemoryTools(ctx) {
             const memDir = resolveInside(workspaceDir, "memory");
             const knowledgePath = resolveInside(workspaceDir, "memory", "KNOWLEDGE.md");
             const readKnowledge = () => existsSync(knowledgePath) ? readFileSync(knowledgePath, "utf8") : null;
-            const initialFile = readKnowledge();
+            let initialFile = readKnowledge();
+            const staleDraft = { content: [{ type: "text", text: "knowledge_update: sources changed. KNOWLEDGE.md untouched." }] };
+            const withSources = run => withMemoryWriteLock(pendingTexts.map(row => db.writeKey?.(row.id) || row.id), run);
+            const sourcesCurrent = async () => {
+              if (pendingTexts.length) {
+                const ids = new Set(pendingTexts.map(row => row.id));
+                const latest = pendingForAgent(true).filter(p => ids.has(p.memoryId));
+                const fresh = await readSources(latest);
+                if (fresh.unavailable) throw unavailableError;
+                const live = new Map(fresh.texts.map(row => [row.id, row]));
+                if (pendingTexts.some(row => knowledgeDigest(live.get(row.id) || null) !== knowledgeDigest(row))) return false;
+              }
+              return readKnowledge() === initialFile;
+            };
             const currentContent = initialFile ?? "";
 
             // Strip frontmatter — LLM should never touch it
-            const { frontmatter: existingFm, body: storedBody } = stripFrontmatter(currentContent);
+            const { body: storedBody } = stripFrontmatter(currentContent);
             // A body cut off by an earlier run ends in a fragment ("- **2026-"):
             // do not hand it to the model, it would copy it forward.
             const tail = dropIncompleteTail(storedBody);
@@ -1194,13 +1386,12 @@ export function createMemoryTools(ctx) {
             if (tail.dropped) {
               host.logger.info("memory-lancedb-namespaced: knowledge_update — unvollstaendige letzte Zeile des Bestands verworfen (Rest eines abgeschnittenen Laufs)");
             }
-            let oldSourceIds = [];
-            if (existingFm) {
-              const m = existingFm.match(/source_memories:\s*\n((?:\s+-\s+.+\n?)*)/);
-              if (m) oldSourceIds = m[1].split("\n").map(l => l.replace(/^\s+-\s+/, "").trim()).filter(Boolean);
+            const { ids: oldSourceIds, invalid: unreadableSources } = readSourceMemoryIds(currentContent);
+            if (unreadableSources) {
+              return { content: [{ type: "text", text: "knowledge_update: the source_memories list in the KNOWLEDGE.md header is not readable. KNOWLEDGE.md untouched. Repair the list (one \"- <id>\" per line), then try again." }] };
             }
 
-            const today = new Date().toISOString().slice(0, 10);
+            const today = memoryDay(Date.now(), cfg.timezone);
             const { cap, fallbackModels } = liveKnowledgeBudget(host, agentId, cfg.schicht15);
             const completion = { route: schicht15LlmCfg, agentId, fallbackModels, logger: host.logger };
             const noteChars = params?.note ? String(params.note).length : 0;
@@ -1238,8 +1429,14 @@ export function createMemoryTools(ctx) {
                 return { content: [{ type: "text", text: "knowledge_update: pre-compaction failed; KNOWLEDGE.md untouched, memories stay pending (manual compaction needed)." }] };
               }
               if (!needsApproval) {
-                if (!existsSync(memDir)) mkdirSync(memDir, { recursive: true });
-                writeFileAtomicSync(knowledgePath, withFrontmatter(compacted, { agentId, sourceMemoryIds: oldSourceIds, today }));
+                const saved = await withSources(async () => {
+                  if (!await sourcesCurrent()) return false;
+                  if (!existsSync(memDir)) mkdirSync(memDir, { recursive: true });
+                  initialFile = withFrontmatter(compacted, { agentId, sourceMemoryIds: oldSourceIds, today });
+                  writeFileAtomicSync(knowledgePath, initialFile);
+                  return true;
+                });
+                if (!saved) return staleDraft;
               }
               currentBody = compacted;
               host.logger.info(`memory-lancedb-namespaced: KNOWLEDGE.md vorab verdichtet (${body.length} -> ${currentBody.length} Zeichen)`);
@@ -1282,36 +1479,41 @@ export function createMemoryTools(ctx) {
             if (verdict.verifiable === false) {
               host.logger.warn("memory-lancedb-namespaced: knowledge_update — Host meldet weder stopReason noch Ausgabe-Token; Abschneiden nur ueber Zeilen- und Laengenpruefung erkennbar");
             }
-            // Nur was im neuen Koerper steht, zaehlt als uebernommen.
-            const { verified, missing } = verifyIntegratedMemories(updated, pendingTexts);
-            const noteOnly = pendingTexts.length === 0;
-            if (!noteOnly && verified.length === 0) {
-              if (needsApproval) {
-                return { content: [{ type: "text", text: "No source verified. File and pending queue untouched." }] };
+            return await withSources(async () => {
+              if (!needsApproval && !await sourcesCurrent()) return staleDraft;
+              // Nur was im neuen Koerper steht, zaehlt als uebernommen.
+              const { verified, missing } = verifyIntegratedMemories(updated, pendingTexts);
+              const noteOnly = pendingTexts.length === 0;
+              if (!noteOnly && verified.length === 0) {
+                if (needsApproval) {
+                  return { content: [{ type: "text", text: "No source verified. File and pending queue untouched." }] };
+                }
+                const { dropped } = markKnowledgePendingVerifyFailures(workspaceDir, missing.map(m => m.pendingKey).filter(Boolean));
+                const droppedIds = missing.filter(m => dropped.includes(m.pendingKey)).map(m => m.id);
+                if (droppedIds.length > 0) host.logger.warn(`memory-lancedb-namespaced: knowledge_update — nach wiederholten Fehlversuchen aus der Warteschlange genommen, nicht uebernommen: ${droppedIds.join(", ")}`);
+                host.logger.warn(`memory-lancedb-namespaced: knowledge_update verworfen (reason=memories-not-in-result) — ${missing.length} Erinnerungen nicht im Ergebnis, ${dropped.length} nach wiederholten Fehlversuchen aus der Warteschlange genommen; KNOWLEDGE.md bleibt unveraendert`);
+                return { content: [{ type: "text", text: `knowledge_update: no memory found in the result (${missing.length} kept pending); KNOWLEDGE.md untouched.` }] };
               }
-              const { dropped } = markKnowledgePendingVerifyFailures(workspaceDir, missing.map(m => m.pendingKey).filter(Boolean));
-              const droppedIds = missing.filter(m => dropped.includes(m.pendingKey)).map(m => m.id);
-              if (droppedIds.length > 0) host.logger.warn(`memory-lancedb-namespaced: knowledge_update — nach wiederholten Fehlversuchen aus der Warteschlange genommen, nicht uebernommen: ${droppedIds.join(", ")}`);
-              host.logger.warn(`memory-lancedb-namespaced: knowledge_update verworfen (reason=memories-not-in-result) — ${missing.length} Erinnerungen nicht im Ergebnis, ${dropped.length} nach wiederholten Fehlversuchen aus der Warteschlange genommen; KNOWLEDGE.md bleibt unveraendert`);
-              return { content: [{ type: "text", text: `knowledge_update: no memory found in the result (${missing.length} kept pending); KNOWLEDGE.md untouched.` }] };
-            }
-            const sourceMemoryIds = verified.map(m => m.id);
-            const mergedSources = [...new Set([...oldSourceIds, ...sourceMemoryIds])];
+              const sourceMemoryIds = verified.map(m => m.id);
+              const mergedSources = [...new Set([...oldSourceIds, ...sourceMemoryIds])];
 
-            // Re-attach frontmatter (last_verified updated, source_memories merged)
-            const finalContent = withFrontmatter(updated, { agentId, sourceMemoryIds: mergedSources, today });
+              // Re-attach frontmatter (last_verified updated, source_memories merged)
+              const finalContent = withFrontmatter(updated, { agentId, sourceMemoryIds: mergedSources, today });
 
-            const draft = { workspaceKey, verified, missing, staleKeys, finalContent, runStartedAt };
-            if (!needsApproval) {
-              const text = commitKnowledge(ctx, memoryCtx, draft, false);
-              return { content: [{ type: "text", text }] };
-            }
-            return { proposal: {
-              tool: "knowledge_update", workspaceKey, staleKeys, finalContent, runStartedAt,
-              verifiedIds: sourceMemoryIds, missingCount: missing.length,
-              fileHash: knowledgeDigest(initialFile), pendingHash: knowledgeDigest(agentPending), sourceHash: knowledgeDigest(texts),
-            } };
+              const draft = { workspaceKey, initialFile, verified, missing, staleKeys, finalContent, runStartedAt };
+              if (!needsApproval) {
+                const text = await commitKnowledge(ctx, memoryCtx, draft, false);
+                return { content: [{ type: "text", text }] };
+              }
+              return { proposal: {
+                tool: "knowledge_update", workspaceKey, staleKeys, finalContent, runStartedAt,
+                verifiedIds: sourceMemoryIds, missingCount: missing.length,
+                fileHash: knowledgeDigest(initialFile), pendingHash: knowledgeDigest(agentPending), sourceHash: knowledgeSourceHash(texts),
+              } };
+            });
           } catch (err) {
+            await waitForTimeoutSettlement(err);
+            if (err === unavailableError) return unavailable();
             // Die Ursache stand bisher nur im strukturierten Teil, der nicht
             // serialisiert wird — im Log blieb eine Meldung ohne Aussage, und
             // der Agent gab sie so an den Nutzer weiter. Am 09.09.2026 hat das

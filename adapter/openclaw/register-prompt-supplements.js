@@ -67,7 +67,7 @@ export function registerPromptSupplements(ctx) {
         try { queryVector = await (typeof embeddings.embedQuery === "function" ? embeddings.embedQuery(params?.query || "", { agentId: requester.requesterAgentId }) : embeddings.embed(params?.query || "", { agentId: requester.requesterAgentId })); }
         catch (error) { host.logger.debug(`plur1bus-neo: corpus query embedding unavailable: ${describeError(error)}`); }
         try { runNeoGlobalSearch(store, items, queryVector, requester); }
-        catch (globalErr) { host.logger.debug(`plur1bus-neo: corpus global search failed: ${String(globalErr)}`); }
+        catch (globalErr) { host.logger.debug(`plur1bus-neo: corpus global search failed: ${describeError(globalErr)}`); }
         const lanes = routeNeoRecall(items, params?.query || "", { ...requester, queryVector, maxPerLane: Math.max(1, Math.ceil((params?.maxResults || 8) / 4)) });
         return Object.entries(lanes)
           .flatMap(([lane, rows]) => rows.map(row => ({ lane, row })))

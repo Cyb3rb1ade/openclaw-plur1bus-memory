@@ -8,27 +8,36 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
+import { writeFileAtomicSync } from "../../lib/atomic-file.js";
 import { resolveCurationRecord } from "../../lib/curation-resolve.js";
 import { applyDropInjected, previewDropInjected } from "../../lib/drop-injected-conflicts.js";
-import { DEFAULT_TEMPERAMENTS } from "../../lib/emotional-state.js";
-import { t } from "../../lib/i18n.js";
+import { DEFAULT_TEMPERAMENTS, configuredTemperament } from "../../lib/emotional-state.js";
+import { codeBlock, inlineText, replyError, resolveLocale, t } from "../../lib/i18n.js";
+import { parseWholeNumber } from "../../lib/input-limits.js";
+import { createHash } from "node:crypto";
 import { applyConflictViaSafeUpdate, findResolvableConflict, resolutionApplyId, resolutionApplyText } from "../../lib/jobs/apply-conflict-resolution.js";
-import { getPendingProposals, readProposals } from "../../lib/jobs/skill-miner/proposal-writer.js";
+import { getPendingProposals, readProposalLedgers } from "../../lib/jobs/skill-miner/proposal-writer.js";
+import { formatStoredJson, workspaceUnavailableReply } from "./command-helpers.js";
 import { createInternalJobBodies } from "../jobs/internal-job-bodies.js";
-import { runMergeReview } from "./merge-review.js";
+import { updateSourceRevision } from "../../lib/safe-update.js";
+import { quoteReviewText } from "../tools/model-review.js";
+import { splitTextPages } from "../../lib/text-utils.js";
+import { isPrivateReviewer, reviewBinding, runMergeReview } from "./merge-review.js";
 import { INTERNAL_JOB_NAMES } from "../jobs/job-specs.js";
 import { withLlmCallContext } from "../../lib/llm-result-cache.js";
 import { isLlmRouteAvailable } from "../../lib/llm-router.js";
-import { buildNeoDoctorReport, migrateNeoWorkspaces, transitionRecordStatus } from "../../lib/neo-arch.js";
-import { isObsidianCommandDestructive, resolveCommandVaultPath } from "../../lib/obsidian-control-room.js";
+import { buildNeoDoctorReport, latestById, migrateNeoWorkspaces, transitionRecordStatus } from "../../lib/neo-arch.js";
+import { isObsidianCommandDestructive, resolveCommandVaultPath, reviewReply } from "../../lib/obsidian-control-room.js";
 import { describeOwnedVaultConfirmation, isOwnedVaultConfirmed } from "../../lib/obsidian-vault-authority.js";
 import { runOverlayAuditCommand } from "../../lib/overlay-commands.js";
 import { checkAccess } from "../../lib/acl-middleware.js";
-import { buildContextPolicy, contextAllows } from "../../lib/recall-context.js";
+import { buildCommandContextPolicy, contextAllows, createCommandOriginGate, neoContextEntry } from "../../lib/recall-context.js";
+import { withheldNote } from "../../lib/telegram-commands/memory-query.js";
 import { isRecallEntryLive, projectRecallEntry } from "../../lib/recall-pipeline.js";
 import { withAccessReadDbs } from "../../lib/shared-memory.js";
-import { cancelReminder, findReminderRows, isActiveReminder, listReminders } from "../../lib/reminder-store.js";
+import { removeClosedReminder } from "../../lib/reminder-pending.js";
+import { cancelReminder, findReminderRows, reminderState, listReminders } from "../../lib/reminder-store.js";
 import { isReminderVisible, reminderVisibility } from "../../lib/reminder-visibility.js";
 import { createConfirmation } from "../../lib/security.js";
 import {
@@ -57,12 +66,15 @@ import {
 } from "../../lib/setup/experience-onboarding.js";
 import { PLUGIN_KEY, applyFeatureProfile, consumePlur1busStartNotice, describeProfileDiff, detectObsidianVaults, detectPendingFeatures, recommendedProfile, renderPlur1busStartStatus, safeProfile } from "../../lib/setup/feature-profiles.js";
 import { migrateLegacySharedRows, parseLegacyMigrationArgs } from "../../lib/shared-memory-migration.js";
-import { appendDestructiveOpLog, selectSafeUuids } from "../../lib/sql-safety.js";
+import { appendDestructiveOpLog, mutationAudit, selectSafeUuids } from "../../lib/sql-safety.js";
+import { withMemoryWriteLock } from "../../lib/memory-write-lock.js";
 import { withConfigLock } from "../../lib/telegram-commands/feature-toggle.js";
-import { isHumanTurn, isSkillWorkshopAction, mayUseSkillWorkshopAdmin, requiresHumanTurn } from "../../lib/command-origin.js";
+import { decidedByOf, isHumanTurn, isOperatorCommand, isSkillWorkshopAction, mayUseSkillWorkshopAdmin, parseNeoMigrationCommand, requiresHumanTurn } from "../../lib/command-origin.js";
 import { activateSkillProposal, buildSkillReviewPayload, findProposalWorkspace, listActiveSkills, rejectSkillProposalWithWorkshop, renderSkillHostStatus, showProposal } from "../../lib/telegram-commands/skill-commands.js";
 import { applyTemperamentToRawConfig, renderTemperamentOverview } from "../../lib/temperament-command.js";
+import { commandErrorText, parseObsidianCommandSyntax } from "../../lib/obsidian-mutation-policy.js";
 import { describeError } from "../../lib/log-redact.js";
+import { waitForTimeoutSettlement } from "../../lib/with-timeout.js";
 
 const levelRank = (level) => EXPERIENCE_LEVELS.indexOf(level);
 
@@ -70,10 +82,11 @@ const levelRank = (level) => EXPERIENCE_LEVELS.indexOf(level);
 const hostedRerankerKey = (cfg) => ["cohere", "jina", "voyage"].some((provider) => rerankerKeyConfigured(cfg, process.env, provider));
 
 // Review-Aktionen, die die Erlebnis-Stufe (7.26.0) je Agent freigibt.
-const REVIEW_ACTIONS = new Map([
-  ["morning", "morningReview"], ["morning-review", "morningReview"],
-  ["evening", "eveningReview"], ["evening-review", "eveningReview"],
-]);
+function reviewFeature(tokens) {
+  const { command } = parseObsidianCommandSyntax(tokens);
+  if (command === "morning-review") return "morningReview";
+  if (command === "evening-review" || command === "evening-deep-review") return "eveningReview";
+}
 
 /**
  * Build the /plur1bus command runner from an already-resolved engine context.
@@ -88,14 +101,12 @@ export function createPlur1busCommandRunner(ctx) {
     __pluginDir,
     afterthoughtLlmCfg,
     aggregateSkillMinerRuns,
-    applyEpistemicStatusToLanceDb,
     baseDbPath,
     callCommandLlm,
     callLlm,
     cfg,
     checkArgsLength,
     checkAuth,
-    commandOption,
     completePendingConfirmation,
     confirmationIndex,
     confirmationStore,
@@ -200,7 +211,7 @@ export function createPlur1busCommandRunner(ctx) {
       try {
         workspaceDir = await host.workspaceDir(agentId);
       } catch (error) {
-        host.logger.debug(`plur1bus job ${jobName}[${agentId}]: workspaceDir unresolved: ${String(error?.message || error)}`);
+        host.logger.debug(`plur1bus job ${jobName}[${agentId}]: workspaceDir unresolved: ${describeError(error)}`);
       }
       const commandCtx = {
         agentId,
@@ -233,24 +244,52 @@ export function createPlur1busCommandRunner(ctx) {
     for (const jobName of INTERNAL_JOB_NAMES) jobs.bind(jobName, runInternalJob, { defaultInput });
   }
 
-  return async function runPlur1busCommand(commandCtx, prefixTokens = [], opts = {}) {
+  const runCommand = async (commandCtx, prefixTokens, opts) => {
     const agentContext = opts.agentContext ?? { origin: "user", background: false };
     const deniedLen = checkArgsLength(commandCtx);
     if (deniedLen) return deniedLen;
     const tokens = [...prefixTokens, ...parsePlur1busArgs(commandCtx)];
+    const say = (key, vars) => ({ text: t(key, { ...resolveDenialLocale(commandCtx), vars }) });
+    const usage = (command) => say("command.usage", { command });
+    const originArgs = (memoryCtx) => ({
+      memoryCtx, operator: isOperatorCommand(commandCtx),
+      contextWeightingCfg: ctx.contextWeightingCfg, sensitivityStore: ctx.sensitivityStore,
+      owners: cfg?.recall?.contextWeighting?.owners, hostConfig: host.config?.(),
+    });
+    const commandOriginGate = (memoryCtx) => createCommandOriginGate(originArgs(memoryCtx));
+    const commandContextPolicy = (memoryCtx) => buildCommandContextPolicy(originArgs({ ...memoryCtx, sessionKey: memoryCtx.sessionKey || commandCtx.sessionKey }));
+    /** Why the workspace of this command must not be used now, or null. */
+    const workspaceRefusal = (memoryCtx) => {
+      const decision = workspacePolicyGuard.decision(memoryCtx);
+      return decision.allowed ? null : { code: decision.reason || "workspace_disabled" };
+    };
+    // Same language as every other reply of the Obsidian commands (lib/obsidian-control-room.js).
+    const obsidianLocale = () => ({ lang: resolveLocale({ ctx: commandCtx, messages: commandCtx.messages, fallback: cfg.language || "de" }) });
     if (tokens.length === 0) return plur1busHelp("quick", resolveDenialLocale(commandCtx));
     if (tokens[0]?.toLowerCase() === "help") return plur1busHelp(tokens[1]?.toLowerCase() === "advanced" ? "advanced" : "quick", resolveDenialLocale(commandCtx));
-    const action = tokens[0] || "status";
-    const actionKey = action.toLowerCase();
+    const actionKey = (tokens[0] || "status").toLowerCase();
     const sub = tokens[1] || "";
     const id = tokens[2] || "";
+    // For the shared /memory, /forget and /correct handlers. Cut from the raw text: joining the
+    // tokens would flatten line breaks in a correction.
+    const withoutActionWord = () => (prefixTokens.length > 0
+      ? commandCtx
+      : { ...commandCtx, args: String(commandCtx.args || "").replace(/^\s*\S+\s*/, "") });
 
     // 7.26.0 Erlebnis-Stufe: Morgen-/Abend-Review nur, wenn die Stufe des Agenten
     // sie enthaelt (ab "alive"). Cron-Laeufe bleiben still; ohne Stufe unveraendert.
-    const reviewKind = REVIEW_ACTIONS.get(actionKey === "obsidian" ? (tokens[1] || "").toLowerCase() : actionKey);
-    if (reviewKind && experienceGate && !experienceGate.enabled(commandCtx?.agentId || "default", reviewKind, true)) {
+    let reviewKind;
+    if (actionKey === "obsidian" || obsidianActionNames.has(actionKey)) {
+      try {
+        reviewKind = reviewFeature(actionKey === "obsidian" ? tokens.slice(1) : tokens);
+      } catch (error) {
+        return { text: commandErrorText(error, obsidianLocale()) };
+      }
+    }
+    const configured = obsidianBridgeCfg?.[reviewKind]?.enabled !== false;
+    if (reviewKind && (!xpFor(commandCtx?.agentId || "default", reviewKind, configured) || !configured)) {
       const cronRun = commandCtx?.channel === "cron" || commandCtx?.origin === "cron";
-      return { text: cronRun ? "NO_REPLY" : t("plur1bus.experience.feature_off", resolveDenialLocale(commandCtx)) };
+      return reviewReply({ text: cronRun ? "NO_REPLY" : t(configured ? "plur1bus.experience.feature_off" : "review.configDisabled", obsidianLocale()) }, "review_disabled");
     }
 
     // workspace enable|disable and the mutating Obsidian commands return before the
@@ -262,14 +301,14 @@ export function createPlur1busCommandRunner(ctx) {
       && !isHumanTurn(agentContext)
       && agentContext.origin !== "cron"
       && isObsidianCommandDestructive(actionKey === "obsidian" ? tokens.slice(1) : tokens)) {
-      return { text: t("plur1bus.security.origin_not_user", resolveDenialLocale(commandCtx)) };
+      return { text: t("plur1bus.security.origin_not_user", obsidianLocale()) };
     }
 
     if (actionKey === "workspace") {
       const memoryCtx = await resolveRegisteredMemoryContext(commandCtx, { requireWorkspace: true });
       const subKey = sub.toLowerCase() || "status";
       if (!["status", "enable", "disable"].includes(subKey)) {
-        return { text: "Usage: /plur1bus workspace status|enable|disable <expected-revision>" };
+        return usage("/plur1bus workspace status|enable|disable <expected-revision>");
       }
       const denied = await checkAuth(
         memoryCtx,
@@ -282,15 +321,19 @@ export function createPlur1busCommandRunner(ctx) {
       if (subKey === "status") {
         return formatJsonCommandResult({ policy: workspacePolicyGuard.decision(memoryCtx).policy });
       }
-      const expectedRevision = Number(id);
-      if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
-        return { text: "A non-negative expected policy revision is required. Run /plur1bus workspace status first." };
-      }
+      const expectedRevision = parseWholeNumber(id);
+      if (Number.isNaN(expectedRevision)) return say("plur1bus.workspace_revision_required");
       const policy = await workspacePolicyGuard.set({
         memoryCtx,
         enabled: subKey === "enable",
         expectedRevision,
-        actorId: memoryCtx.userPrincipal || `user:${memoryCtx.userId}`,
+        actorId: decidedByOf(commandCtx, memoryCtx.userPrincipal || `user:${memoryCtx.userId}`),
+      }).catch((error) => {
+        if (error?.code !== "workspace_policy_revision_conflict") throw error;
+        const { enabled, revision } = error.current;
+        throw replyError(error.message, `plur1bus.workspace_revision_conflict_${enabled ? "on" : "off"}`, {
+          expected: expectedRevision, current: revision, command: `/plur1bus workspace ${subKey} ${revision}`,
+        });
       });
       return formatJsonCommandResult({ policy });
     }
@@ -298,17 +341,39 @@ export function createPlur1busCommandRunner(ctx) {
     // Obsidian is an explicit B14 boundary. Its command-specific
     // authorization remains delegated unchanged to its own handler.
     if (actionKey === "obsidian" || obsidianActionNames.has(actionKey)) {
-      const obsidianMemoryCtx = await resolveRegisteredMemoryContext(commandCtx);
-      if (!workspacePolicyGuard.decision(obsidianMemoryCtx).allowed) {
-        return { text: "PLUR1BUS is disabled for this workspace." };
+      const appMorning = actionKey === "obsidian" && sub === "morning-review" && opts.appMorning;
+      const obsidianMemoryCtx = opts.morningAction ? opts.memoryCtx : appMorning || await resolveRegisteredMemoryContext(commandCtx);
+      const refused = workspaceRefusal(obsidianMemoryCtx);
+      if (refused) {
+        const reply = workspaceUnavailableReply(refused, obsidianLocale());
+        return reviewKind ? reviewReply(reply, refused.code) : reply;
       }
+      const obsidianWorkspaceDir = obsidianMemoryCtx.workspaceDir || commandCtx.workspaceDir;
+      // Deliberately omit obsidianMemoryCtx.workspaceId (`workspace:v1:<id>`)
+      // so neoRequester derives the Neo workspaceKey fail-closed from
+      // workspaceKeyFromDirStrict(obsidianWorkspaceDir). Lazily constructed so
+      // command paths that do not touch Neo never require ctx.neoRequester.
+      let cachedObsidianNeoRequester = null;
+      const getObsidianNeoRequester = () => {
+        if (!cachedObsidianNeoRequester) {
+          cachedObsidianNeoRequester = neoRequester({
+            agentId: obsidianMemoryCtx.agentId || commandCtx.agentId,
+            workspaceKey: commandCtx.workspaceKey,
+            workspaceId: commandCtx.workspaceId,
+            workspaceDir: obsidianWorkspaceDir,
+            ownerId: commandCtx.ownerId,
+            userId: obsidianMemoryCtx.userId || commandCtx.userId,
+          }, {});
+        }
+        return cachedObsidianNeoRequester;
+      };
       let commandStore = null;
       const getObsidianCommandStore = () => {
         if (!commandStore) {
           commandStore = getNeoStore({
-            workspaceDir: commandCtx.workspaceDir,
-            workspaceKey: commandCtx.workspaceKey,
-            agentId: commandCtx.agentId || "command",
+            workspaceDir: obsidianWorkspaceDir,
+            workspaceKey: commandCtx.workspaceKey || obsidianMemoryCtx.workspaceKey,
+            agentId: obsidianMemoryCtx.agentId || commandCtx.agentId || "command",
           }, {}, "obsidian");
         }
         return commandStore;
@@ -329,17 +394,21 @@ export function createPlur1busCommandRunner(ctx) {
       const requestedVaultPath = resolveCommandVaultPath(obsidianBridgeCfg, {
         agentId: obsidianMemoryCtx.agentId,
         workspaceKey: obsidianMemoryCtx.workspaceIdentity,
-        workspaceDir: commandCtx.workspaceDir,
+        workspaceDir: obsidianWorkspaceDir,
         commandCtx,
       });
       return registeredObsidianCommandHandler(obsidianTokens, {
+        pushMorning: appMorning || commandCtx.skipMorningCard ? undefined : ctx.reviewButtons?.pushMorning,
+        morningAction: opts.morningAction,
+        logger: host.logger,
         config: obsidianBridgeCfg,
         configPath: openclawConfigPath,
         openclawConfig: commandCtx.openclawConfig || commandCtx.config || runtimeConfig,
         openclawHome,
+        agentFolder: (id) => host.workspaceDir?.(id),
         neoRoot,
         commandCtx,
-        workspaceDir: commandCtx.workspaceDir,
+        workspaceDir: obsidianWorkspaceDir,
         pluginConfig: cfg,
         memoryCtx: obsidianMemoryCtx,
         baseDbPath,
@@ -361,35 +430,38 @@ export function createPlur1busCommandRunner(ctx) {
           : null,
         semanticConfirmationStore: confirmationStore,
         confirmationStore,
-        loadSemanticRecords: async () => pool.withAuthoritativeReadDb(obsidianMemoryCtx.agentId, async (semanticDb) => {
-          const initialized = await semanticDb.init();
-          if (initialized === false) return [];
-          return semanticDb.scanActive({ withVectors: true });
-        }),
-        searchSemanticNeighbors: async (source) => pool.withAuthoritativeReadDb(obsidianMemoryCtx.agentId, async (semanticDb) => {
-          const initialized = await semanticDb.init();
-          if (initialized === false) return [];
-          return semanticDb.search(
-            source.vector,
-            obsidianBridgeCfg?.graphLinks?.semanticDiscovery?.topK || 20,
-            obsidianBridgeCfg?.graphLinks?.semanticDiscovery?.threshold || 0.78,
-          );
+        originGate: commandOriginGate(obsidianMemoryCtx),
+        findRemovedMemories: ctx.findRemovedMemories,
+        findWithheldMemories: (agentId, ids) => ctx.findWithheldMemories({ agentId, workspaceId: obsidianMemoryCtx.workspaceIdentity }, ids),
+        withSemanticScan: (use) => pool.withAuthoritativeReadDb(obsidianMemoryCtx.agentId, (semanticDb) => {
+          const mayMirror = ctx.vaultFilter({ agentId: obsidianMemoryCtx.agentId, workspaceId: obsidianMemoryCtx.workspaceIdentity });
+          return use(async function* scan(options) {
+            if (await semanticDb.init() === false) return;
+            for await (const batch of semanticDb.scanActiveBatches(options)) yield batch.filter(mayMirror);
+          });
         }),
         loadRecords: async () => {
           const store = getObsidianCommandStore();
+          const requester = getObsidianNeoRequester();
+          const candidates = latestById(store.readCandidates(10_000, requester)).slice(-500);
+          const behaviorCards = latestById(store.readBehaviorCards(10_000, requester)).slice(-200);
           return [
-            ...store.readCandidates(500, neoRequester(commandCtx, {})).map((record) => ({ ...record, type: "memory_candidate", id: record.id, summary: record.statement || record.summary || record.text || "", sourceRefs: record.sourceRefs || [], memoryIds: record.memoryIds || [] })),
-            ...store.readBehaviorCards(200, neoRequester(commandCtx, {})).map((record) => ({ ...record, type: "source", id: record.id, summary: record.statement || record.summary || "", sourceRefs: record.sourceRefs || [], memoryIds: record.memoryIds || [] })),
+            ...candidates.map((record) => ({ ...record, type: "memory_candidate", id: record.id, summary: record.statement || record.summary || record.text || "", sourceRefs: record.sourceRefs || [], memoryIds: record.memoryIds || [] })),
+            ...behaviorCards.map((record) => ({ ...record, type: "source", id: record.id, summary: record.statement || record.summary || "", sourceRefs: record.sourceRefs || [], memoryIds: record.memoryIds || [] })),
           ];
         },
         findRecord: (recordId) => findNeoRecord(
           getObsidianCommandStore(),
           recordId,
-          neoRequester(commandCtx, {}),
+          getObsidianNeoRequester(),
         ),
-        memoryStore: async ({ payload }) => {
+        inspectReviewWrite: (item, policy, keepBoth) => ctx.recoverReviewWrite(item, obsidianMemoryCtx, policy, commandCtx.workspaceKey, keepBoth),
+        memoryStore: async ({ payload, reviewWrite }) => {
           const result = await storeMemoryFromToolParams({
             memoryCtx: obsidianMemoryCtx,
+            privateReview: true,
+            workspaceKey: commandCtx.workspaceKey,
+            reviewWrite,
             workspaceDir: obsidianMemoryCtx.workspaceDir,
             callContext: {
               runtimeLlm: commandCtx?.runtimeContext?.llm,
@@ -412,9 +484,11 @@ export function createPlur1busCommandRunner(ctx) {
       const mediaCtx = await resolveRegisteredMemoryContext(commandCtx);
       const mediaDenied = await checkAuth(mediaCtx, mediaAdmin ? { destructive: true, chatKind: mediaCtx.chatKind } : { chatKind: mediaCtx.chatKind }, commandCtx);
       if (mediaDenied) return mediaDenied;
+      const refused = mediaAdmin ? workspaceRefusal(mediaCtx) : null;
+      if (refused) return workspaceUnavailableReply(refused, resolveDenialLocale(commandCtx));
       const { runMediaCommand } = await import("./media-command.js");
       return runMediaCommand({
-        sub: mediaSub, tokens, locale: resolveDenialLocale(commandCtx), worker: getMediaWorker?.() ?? null, agentId: mediaCtx.agentId, formatJsonCommandResult,
+        sub: mediaSub, tokens, locale: resolveDenialLocale(commandCtx), worker: getMediaWorker?.() ?? null, agentId: mediaCtx.agentId, workspaceDir: mediaCtx.workspaceDir, formatJsonCommandResult,
       });
     }
     if (!knownPlur1busActions.has(actionKey)) {
@@ -425,11 +499,15 @@ export function createPlur1busCommandRunner(ctx) {
       const { lang, tone } = resolveDenialLocale(commandCtx);
       return { text: subKey ? t("plur1bus.skills_unknown", { lang, tone, vars: { sub: subKey } }) : t("plur1bus.skills_help", { lang, tone }) };
     }
-    if (actionKey === "neo" && !(subKey === "workspaces" && tokens[2] === "migrate")) {
+    const neoMigration = parseNeoMigrationCommand(tokens);
+    if (actionKey === "neo" && !neoMigration) {
       return plur1busHelp("quick", resolveDenialLocale(commandCtx));
     }
     if ((actionKey === "recall" && subKey !== "why") || (actionKey === "origin" && subKey !== "trace")) {
       return plur1busHelp("quick", resolveDenialLocale(commandCtx));
+    }
+    if (actionKey === "critical" && !["", "list", "accept", "reject", "edit", "show"].includes(subKey)) {
+      return { text: t("critical.usage", resolveDenialLocale(commandCtx)) };
     }
     if ((actionKey === "persona" && !["", "regenerate", "accept"].includes(subKey))
       || (actionKey === "behavior" && !["show", "candidates", "explain", "promote", "demote", "prune"].includes(subKey))
@@ -449,37 +527,14 @@ export function createPlur1busCommandRunner(ctx) {
     if (isSkillWorkshopAction(actionKey, subKey) && !mayUseSkillWorkshopAdmin(commandCtx)) {
       return { text: t("plur1bus.security.skills_need_admin", resolveDenialLocale(commandCtx)) };
     }
-    if (actionKey === "migrate-legacy-shared") {
-      const resolvedCtx = await resolveRegisteredMemoryContext(commandCtx, {
-        requireWorkspace: true,
-      });
-      const denied = await checkAuth(
-        resolvedCtx,
-        { destructive: true, chatKind: resolvedCtx.chatKind },
-        commandCtx,
-      );
-      if (denied) return denied;
-      const options = parseLegacyMigrationArgs(tokens.slice(1));
-      return formatJsonCommandResult(await migrateLegacySharedRows({
-        privatePool: pool,
-        sharedPool: sharedMemoryPool,
-        embeddings,
-        agentId: resolvedCtx.agentId,
-        workspaceAliases: resolvedCtx.workspaceAliases,
-        apply: options.apply,
-        reportDir: resolvedCtx.workspaceDir,
-        reportName: options.reportName,
-        continuationToken: options.continuationToken,
-        signal: commandCtx.abortSignal || legacyMigrationShutdown.signal,
-        logger: host.logger,
-      }));
-    }
     const cronInternal = actionKey === "internal" && agentContext.origin === "cron";
     const memoryCtx = opts.memoryCtx ?? (cronInternal
       ? await resolveCronMemoryContext(commandCtx)
       : await resolveRegisteredMemoryContext(commandCtx));
     const workspacePolicyDecision = workspacePolicyGuard.decision(memoryCtx);
-    if (!workspacePolicyDecision.allowed) {
+    // The status commands say what is switched off, so they stay reachable then.
+    const workspaceDisabled = !workspacePolicyDecision.allowed && workspacePolicyDecision.reason !== "migration_switching";
+    if (!workspacePolicyDecision.allowed && !(workspaceDisabled && ["status", "doctor", "state"].includes(actionKey))) {
       const rejectionReason = workspacePolicyDecision.reason || "workspace_disabled";
       if (actionKey === "internal") {
         const refusal = { text: "NO_REPLY", metadata: { skipped: true, reason: rejectionReason } };
@@ -497,12 +552,32 @@ export function createPlur1busCommandRunner(ctx) {
         }
         return refusal;
       }
+      // /state reads no memory and names the switch itself.
+      if (actionKey === "state") return runStatusCommand(commandCtx, memoryCtx);
       return formatJsonCommandResult({
         ok: false,
         reason: rejectionReason,
         retryable: workspacePolicyDecision.retryable === true,
         policy: workspacePolicyDecision.policy,
       });
+    }
+    if (actionKey === "migrate-legacy-shared") {
+      const denied = await checkAuth(memoryCtx, { destructive: true, chatKind: memoryCtx.chatKind }, commandCtx);
+      if (denied) return denied;
+      const options = parseLegacyMigrationArgs(tokens.slice(1));
+      return formatJsonCommandResult(await migrateLegacySharedRows({
+        privatePool: pool,
+        sharedPool: sharedMemoryPool,
+        embeddings,
+        agentId: memoryCtx.agentId,
+        workspaceAliases: memoryCtx.workspaceAliases,
+        apply: options.apply,
+        reportDir: memoryCtx.workspaceDir,
+        reportName: options.reportName,
+        continuationToken: options.continuationToken,
+        signal: commandCtx.abortSignal || legacyMigrationShutdown.signal,
+        logger: host.logger,
+      }));
     }
     // 7.26.0: /plur1bus level prueft Herkunft, Chat-Art und Berechtigung selbst
     // (runLevelCommand), damit eine Gruppe den Dashboard-Hinweis statt der
@@ -522,15 +597,15 @@ export function createPlur1busCommandRunner(ctx) {
       const denied = await checkAuth(memoryCtx, { chatKind: memoryCtx.chatKind }, commandCtx);
       if (denied) return denied;
     }
+    // A scheduled command or engine replay lacks host-resolved conversation proof.
+    const unverifiedReviewOrigin = () => opts.memoryCtx || commandCtx.channel === "cron"
+      || commandCtx.background || Array.isArray(commandCtx.gatewayClientScopes)
+      || commandCtx.isAuthorizedSender !== true || (commandCtx.origin && commandCtx.origin !== "user")
+      || commandCtx.message?.from?.is_bot === true || ["assistant", "tool"].includes(commandCtx.message?.role)
+      || ["system", "cron", "subagent", "heartbeat", "background", "assistant", "model", "tool"].includes(commandCtx.source)
+      || (commandCtx.inputProvenance && commandCtx.inputProvenance.kind !== "external_user");
     if (actionKey === "review-op" || (actionKey === "curation" && subKey === "merges")) {
-      // Only the host's private channel command can redeem an approval.
-      // Neither a replay through Engine.runCommand nor a scheduled command
-      // carries the host-resolved conversation proof.
-      if (opts.memoryCtx || commandCtx.channel === "cron" || commandCtx.background || Array.isArray(commandCtx.gatewayClientScopes)
-          || commandCtx.isAuthorizedSender !== true || (commandCtx.origin && commandCtx.origin !== "user")
-          || commandCtx.message?.from?.is_bot === true || ["assistant", "tool"].includes(commandCtx.message?.role)
-          || ["system", "cron", "subagent", "heartbeat", "background", "assistant", "model", "tool"].includes(commandCtx.source)
-          || (commandCtx.inputProvenance && commandCtx.inputProvenance.kind !== "external_user")) {
+      if (unverifiedReviewOrigin()) {
         return { text: t("plur1bus.security.origin_not_user", resolveDenialLocale(commandCtx)) };
       }
       if (actionKey === "review-op") return ctx.modelReview.run(memoryCtx, tokens.slice(1), resolveCommandLocale(commandCtx).lang);
@@ -550,6 +625,32 @@ export function createPlur1busCommandRunner(ctx) {
       workspaceDir: memoryCtx?.workspaceDir || "",
       agentId: memoryCtx?.agentId || commandCtx.agentId || "command",
     });
+    let cachedCommandNeoRequester = null;
+    const getCommandNeoRequester = () => {
+      if (!cachedCommandNeoRequester) {
+        cachedCommandNeoRequester = neoRequester({
+          agentId: memoryCtx?.agentId || commandCtx.agentId,
+          workspaceKey: commandCtx.workspaceKey,
+          workspaceId: commandCtx.workspaceId,
+          workspaceDir: memoryCtx?.workspaceDir || commandCtx.workspaceDir,
+          ownerId: commandCtx.ownerId,
+          userId: memoryCtx?.userId || commandCtx.userId,
+        }, {});
+      }
+      return cachedCommandNeoRequester;
+    };
+    // Neo records carry memory texts: the origin rules of /memory hold for them too.
+    // `reduced` stands in for a single record that may not be shown.
+    const showNeoRecords = (found, reduced = null) => {
+      const originGate = commandOriginGate(memoryCtx);
+      if (!originGate) return formatStoredJson(found);
+      const records = [found].flat();
+      const shown = records.filter((record) => originGate.admits(neoContextEntry(record)));
+      const note = withheldNote(originGate.withheld(), resolveCommandLocale(commandCtx));
+      if (!note) return formatStoredJson(found);
+      const rest = Array.isArray(found) ? shown : reduced;
+      return rest === null || rest.length === 0 ? { text: note } : { text: `${formatStoredJson(rest).text}\n\n${note}` };
+    };
     // ── Phase 5+6: silent cron-internal jobs ──────────────────────
     // Pattern: /plur1bus internal <consolidate-daily|classify-recent|auto-accept-stale|rem-dream|embedding-drain>
     // Wird ausschliesslich aus den OpenClaw-managed Cron-Jobs gefeuert
@@ -564,12 +665,15 @@ export function createPlur1busCommandRunner(ctx) {
         signal: commandCtx.abortSignal,
         input: { commandCtx, memoryCtx, cronInternal, commandStore, id, tokens },
       });
-      if (internalRun.outcome === "failed") throw internalRun.error;
+      if (internalRun.outcome === "failed") throw internalRun.error ?? new Error(`${subKey} failed: ${internalRun.reason}`);
       return internalRun.output;
     }
     if (actionKey === "start") {
       const openclawHome = host.stateDir;
+      const { lang: startLang } = resolveCommandLocale(commandCtx);
+      const de = startLang === "de";
       const statusText = renderPlur1busStartStatus(cfg, {
+        lang: startLang,
         vaultPath: cfg.obsidianBridge?.vaultPath || null,
         workspaceRoot: cfg.obsidianBridge?.workspaceRoot || null,
         reviewRoot: cfg.obsidianBridge?.reviewRoot || "plur1bus",
@@ -579,12 +683,11 @@ export function createPlur1busCommandRunner(ctx) {
       if (notice) lines.push(notice, "");
       lines.push(statusText);
       const startAgentId = commandCtx?.agentId || "default";
-      const startTemperament = cfg.emotion?.temperaments?.[startAgentId];
-      const startTemperamentLabel = startTemperament?.preset || (startTemperament ? "custom" : (DEFAULT_TEMPERAMENTS[startAgentId] ? "default-Profil" : "ausgewogen"));
-      lines.push("", `🎭 Temperament (${startAgentId}): ${startTemperamentLabel} — ändern mit /plur1bus temperament <preset>`);
+      const startTemperament = configuredTemperament(cfg.emotion?.temperaments, startAgentId);
+      const startTemperamentLabel = startTemperament?.preset || (startTemperament ? "custom" : (Object.hasOwn(DEFAULT_TEMPERAMENTS, startAgentId) ? (de ? "Standardprofil" : "default profile") : "ausgewogen"));
+      lines.push("", `🎭 Temperament (${startAgentId}): ${startTemperamentLabel} — ${de ? "ändern mit" : "change with"} /plur1bus temperament <preset>`);
       // 7.26.0: Erlebnis-Stufe. Nur lesen und fragen; start schreibt nie.
       if (experienceGate) {
-        const { lang: startLang } = resolveCommandLocale(commandCtx);
         const xpState = experienceGate.state(startAgentId);
         lines.push("", renderExperienceLine(xpState, startLang));
         if (xpState.state === "unchosen") {
@@ -595,13 +698,15 @@ export function createPlur1busCommandRunner(ctx) {
             });
             lines.push("", ...renderExperienceQuestion({ lang: startLang, suggestion, effectiveCfg: cfg }));
           } else {
-            lines.push(startLang === "de"
+            lines.push(de
               ? "Wählen: /plur1bus setup aware | accurate | active | alive (gilt sofort)."
               : "Choose: /plur1bus setup aware | accurate | active | alive (takes effect at once).");
           }
         }
       }
-      lines.push("", "Setup choices: /plur1bus setup safe or /plur1bus setup recommended");
+      lines.push("", de
+        ? "Profile zur Einrichtung: /plur1bus setup safe oder /plur1bus setup recommended"
+        : "Setup choices: /plur1bus setup safe or /plur1bus setup recommended");
       return { text: lines.join("\n") };
     }
     if (actionKey === "temperament") {
@@ -623,20 +728,23 @@ export function createPlur1busCommandRunner(ctx) {
         let rawTemperamentCfg;
         try {
           rawTemperamentCfg = JSON.parse(readFileSync(openclawConfigPath, "utf8"));
+          if (!rawTemperamentCfg || typeof rawTemperamentCfg !== "object" || Array.isArray(rawTemperamentCfg)) {
+            throw new Error("expected JSON object");
+          }
         } catch (err) {
-          return { error: `openclaw.json not readable: ${err.message}` };
+          host.logger.warn(`plur1bus temperament: openclaw.json not readable: ${describeError(err)}`);
+          return { error: t("config.unreadable", { lang, tone, vars: { error: describeError(err) } }) };
         }
         const applied = applyTemperamentToRawConfig(rawTemperamentCfg, PLUGIN_KEY, temperamentAgentId, presetName);
         if (applied.error) return { error: applied.error };
         try {
-          const tmp = `${openclawConfigPath}.tmp-${process.pid}-${Date.now()}`;
-          writeFileSync(tmp, JSON.stringify(applied.merged, null, 2));
-          renameSync(tmp, openclawConfigPath);
+          writeFileAtomicSync(openclawConfigPath, JSON.stringify(applied.merged, null, 2), { mode: 0o600 });
         } catch (err) {
-          return { error: `Saving config failed: ${err.message}` };
+          host.logger.warn(`plur1bus temperament: saving config failed: ${describeError(err)}`);
+          return { error: t("config.save_failed", { lang, tone, vars: { error: describeError(err) } }) };
         }
         return { ok: true };
-      });
+      }, { lang, tone, logger: host.logger });
       if (writeResult?.error) return { text: `❌ ${writeResult.error}` };
       return { text: de
         ? `🎭 Temperament für ${temperamentAgentId} auf "${presetName}" gesetzt. ${t("plur1bus.setup_restart", { lang, tone })}`
@@ -648,16 +756,17 @@ export function createPlur1busCommandRunner(ctx) {
       const personaAgentId = commandCtx?.agentId || "default";
       const personaSub = (sub || "").toLowerCase();
       const { hasPersonaVoice, generatePersonaSeed, writePersonaVoice, readPersonaFile, acceptPersonaProposal } = await import("../../lib/persona-voice.js");
-      if (!commandCtx.workspaceDir) {
+      const personaDir = memoryCtx.workspaceDir || commandCtx.workspaceDir;
+      if (!personaDir) {
         return { text: de ? "❌ Kein Workspace verfügbar." : "❌ No workspace available." };
       }
       if (!personaSub) {
-        if (!hasPersonaVoice(commandCtx.workspaceDir)) {
+        if (!hasPersonaVoice(personaDir)) {
           return { text: de
             ? "🎤 Noch kein Persona-Profil — `/plur1bus persona regenerate`."
             : "🎤 No persona profile yet — `/plur1bus persona regenerate`." };
         }
-        const parsed = readPersonaFile(commandCtx.workspaceDir);
+        const parsed = readPersonaFile(personaDir);
         return { text: de
           ? `🎤 Persona-Voice (${personaAgentId}):\n${parsed?.managedBlock || "(leer)"}`
           : `🎤 Persona voice (${personaAgentId}):\n${parsed?.managedBlock || "(empty)"}` };
@@ -665,7 +774,7 @@ export function createPlur1busCommandRunner(ctx) {
       if (personaSub === "regenerate") {
         const denied = await checkAuth(memoryCtx, { destructive: true, chatKind: memoryCtx.chatKind }, commandCtx);
         if (denied) return denied;
-        if (hasPersonaVoice(commandCtx.workspaceDir)) {
+        if (hasPersonaVoice(personaDir)) {
           return { text: de
             ? "⚠️ Persona-Profil existiert bereits — erst `persona-voice.md` manuell löschen, um neu zu erzeugen."
             : "⚠️ Persona profile already exists — delete `persona-voice.md` manually first to regenerate." };
@@ -696,7 +805,7 @@ export function createPlur1busCommandRunner(ctx) {
         if (!seed) {
           return { text: de ? "❌ Persona-Seed-Generierung fehlgeschlagen." : "❌ Persona seed generation failed." };
         }
-        const ok = writePersonaVoice(commandCtx.workspaceDir, seed);
+        const ok = writePersonaVoice(personaDir, seed);
         if (!ok) {
           return { text: de ? "❌ Schreiben fehlgeschlagen." : "❌ Write failed." };
         }
@@ -711,7 +820,7 @@ export function createPlur1busCommandRunner(ctx) {
         // Managed Block angewendet und brauchen kein accept mehr.
         const denied = await checkAuth(memoryCtx, { destructive: true, chatKind: memoryCtx.chatKind }, commandCtx);
         if (denied) return denied;
-        const result = acceptPersonaProposal(commandCtx.workspaceDir);
+        const result = acceptPersonaProposal(personaDir, { maxBullets: personaMaxBullets });
         if (!result.accepted) {
           return { text: de
             ? "❌ Kein Alt-Vorschlag zum Übernehmen verfügbar (neue Evolutionen wenden sich automatisch an)."
@@ -736,32 +845,40 @@ export function createPlur1busCommandRunner(ctx) {
       const openclawHome = host.stateDir;
       const openclawConfigPath = host.configPath();
       if (profileName === "crons") {
-        const cronsAgent = commandOption(tokens, "--agent", "") || null;
-        const cronsAccount = commandOption(tokens, "--account", "") || null;
         const args = ["scripts/setup-feature-crons.mjs", "--json"];
-        if (cronsAgent) args.push("--agent", cronsAgent);
-        if (cronsAccount) args.push("--account", cronsAccount);
-        const { spawnSync } = await import("node:child_process");
-        // 180s: setup-feature-crons.mjs can spawn several sequential
-        // `openclaw` CLI calls (agent discovery, cron list, one
-        // `cron add` per planned job), each with its own up-to-15s
-        // timeout — worst case observed ~125s on a multi-agent
-        // install. 30s cut that off mid-run. Any partial creation
-        // is safe either way: the planner is idempotent and
-        // self-heals on the next run/retry.
-        const r = spawnSync("node", args, { cwd: __pluginDir, encoding: "utf8", timeout: 180000 });
-        if (r.error || r.status !== 0) {
-          const detail = r.error?.message || r.stderr?.trim() || "unbekannter Fehler";
-          const detailEn = r.error?.message || r.stderr?.trim() || "unknown error";
-          return { text: lang === "de"
-            ? `❌ Feature-Cron-Setup fehlgeschlagen: ${detail}\n  Hinweis: bereits erstellte Crons bleiben erhalten — ein erneuter Lauf holt den Rest idempotent nach.`
-            : `❌ Feature-cron setup failed: ${detailEn}\n  Note: any crons already created are kept — re-running self-heals the rest idempotently.` };
+        const seen = new Set();
+        for (let i = 2; i < tokens.length; i++) {
+          const flag = tokens[i];
+          const value = tokens[i + 1];
+          if ((flag === "--agent" || flag === "--account") && (!value?.trim() || value.startsWith("--"))) {
+            return { text: lang === "de"
+              ? "Bitte gib für jede Option einen Wert an. Die Cron-Aufträge bleiben unverändert."
+              : "Provide a value for each option. Cron jobs are unchanged." };
+          }
+          if (!["--agent", "--account", "--dry-run"].includes(flag) || seen.has(flag)) {
+            return { text: lang === "de"
+              ? "Unbekannte oder doppelte Option. Die Cron-Aufträge bleiben unverändert."
+              : "Unknown or repeated option. Cron jobs are unchanged." };
+          }
+          seen.add(flag);
+          args.push(flag);
+          if (flag === "--dry-run") continue;
+          i++;
+          args.push(value);
         }
+        // The script calls back into this gateway. Keep its event loop available.
+        const { execFile } = await import("node:child_process");
+        const { promisify } = await import("node:util");
         let summary;
         try {
-          summary = JSON.parse(r.stdout);
-        } catch (_e) {
-          summary = r.stdout;
+          const { stdout } = await promisify(execFile)(process.execPath, args, {
+            cwd: __pluginDir, encoding: "utf8", timeout: 180_000, maxBuffer: 4 * 1024 * 1024,
+          });
+          summary = JSON.parse(stdout);
+        } catch {
+          return { text: lang === "de"
+            ? "❌ Feature-Cron-Setup fehlgeschlagen. Bereits erstellte Crons bleiben erhalten. Ein erneuter Lauf holt den Rest nach."
+            : "❌ Feature-cron setup failed. Existing crons are kept. Run setup again to complete the remaining jobs." };
         }
         return formatJsonCommandResult(summary);
       }
@@ -842,8 +959,12 @@ export function createPlur1busCommandRunner(ctx) {
         let rawCfg;
         try {
           rawCfg = JSON.parse(readFileSync(openclawConfigPath, "utf8"));
+          if (!rawCfg || typeof rawCfg !== "object" || Array.isArray(rawCfg)) {
+            throw new Error("expected JSON object");
+          }
         } catch (err) {
-          return { error: `openclaw.json not readable: ${err.message}` };
+          host.logger.warn(`plur1bus setup: openclaw.json not readable: ${describeError(err)}`);
+          return { error: t("config.unreadable", { lang, tone, vars: { error: describeError(err) } }) };
         }
         const pluginKey = PLUGIN_KEY;
         const existingPluginCfg = rawCfg.plugins?.entries?.[pluginKey]?.config || null;
@@ -857,11 +978,10 @@ export function createPlur1busCommandRunner(ctx) {
         const merged = applyFeatureProfile(rawCfg, profile);
         const pendingInner = detectPendingFeatures(merged.plugins?.entries?.[pluginKey]?.config);
         try {
-          const tmp = `${openclawConfigPath}.tmp-${process.pid}-${Date.now()}`;
-          writeFileSync(tmp, JSON.stringify(merged, null, 2));
-          renameSync(tmp, openclawConfigPath);
+          writeFileAtomicSync(openclawConfigPath, JSON.stringify(merged, null, 2), { mode: 0o600 });
         } catch (err) {
-          return { error: `Saving config failed: ${err.message}` };
+          host.logger.warn(`plur1bus setup: saving config failed: ${describeError(err)}`);
+          return { error: t("config.save_failed", { lang, tone, vars: { error: describeError(err) } }) };
         }
         return {
           pending: pendingInner,
@@ -870,7 +990,7 @@ export function createPlur1busCommandRunner(ctx) {
           vaultResult,
           existingPluginCfg,
         };
-      });
+      }, { lang, tone, logger: host.logger });
       if (writeResult.error) return { text: `❌ ${writeResult.error}` };
       const pending = writeResult.pending || [];
       const mergedCfg = writeResult.mergedCfg || {};
@@ -883,7 +1003,7 @@ export function createPlur1busCommandRunner(ctx) {
 
       // Install type header
       if (diff.isUpdate) {
-        lines.push(t("plur1bus.setup_update_mode", { lang, tone, vars: { date: "current config" } }));
+        lines.push(t("plur1bus.setup_update_mode", { lang, tone }));
       } else {
         lines.push(t("plur1bus.setup_fresh_install", { lang, tone }));
       }
@@ -905,9 +1025,9 @@ export function createPlur1busCommandRunner(ctx) {
         if (value === null || typeof value !== "object" || value.enabled === undefined) continue;
         const actualEnabled = mergedCfg[key]?.enabled ?? value.enabled;
         if (!actualEnabled) {
-          lines.push(`• ${key}: disabled`);
+          lines.push(`• ${key}: ${t("plur1bus.setup_disabled", { lang, tone })}`);
         } else if (pendingSet.has(key)) {
-          lines.push(`• ${key}: pending_setup`);
+          lines.push(`• ${key}: ${t("plur1bus.setup_needs_confirmation", { lang, tone })}`);
         } else if (diff.alreadyActive.includes(key)) {
           lines.push(`• ${key}: ${t("plur1bus.setup_already_active", { lang, tone })}`);
         } else {
@@ -919,7 +1039,7 @@ export function createPlur1busCommandRunner(ctx) {
         lines.push("");
         lines.push(t("plur1bus.setup_pending", { lang, tone }));
         for (const p of pending) {
-          lines.push(`• ${p.feature}: ${p.reason}`);
+          lines.push(`• ${p.feature}: ${t(`plur1bus.setup_reason_${p.reason}`, { lang, tone })}`);
         }
       }
       lines.push("");
@@ -932,14 +1052,14 @@ export function createPlur1busCommandRunner(ctx) {
       return { text: lines.join("\n") };
     }
     if (actionKey === "skills") {
-      const { lang, tone } = resolveCommandLocale(commandCtx);
+      const { lang, tone } = resolveCommandLocale(commandCtx, memoryCtx);
       const subKey = sub?.toLowerCase() || "";
       // 7.12.48: Ledger je ACL-Partition; der Agenten-Workspace bleibt
-      // als letzter Suchort fuer Altbestaende. Die Uebersicht zeigt das
-      // erste Ledger mit offenen Vorschlaegen.
+      // als letzter Suchort fuer Altbestaende. `list` and `review` read all of
+      // them; `workspaceDir` is only the fallback for unknown ids and audit.
       const skillLedgerDirs = [...new Set([
         ...skillLedgerDirsFor(memoryCtx),
-        ...(commandCtx.workspaceDir ? [commandCtx.workspaceDir] : []),
+        ...[memoryCtx.workspaceDir || commandCtx.workspaceDir].filter(Boolean),
       ])];
       const workspaceDir = skillLedgerDirs.find((dir) => {
         try { return getPendingProposals(dir).length > 0; } catch { return false; }
@@ -947,7 +1067,17 @@ export function createPlur1busCommandRunner(ctx) {
       if (!workspaceDir) {
         return { text: t("plur1bus.no_workspace", { lang, tone }) };
       }
-      const ledgerDirFor = (proposalId) => findProposalWorkspace(skillLedgerDirs, proposalId) || workspaceDir;
+      // Agents sharing a workspace share its ledger; each one sees and decides only its own proposals.
+      const agentId = memoryCtx.agentId || commandCtx.agentId || "default";
+      const ledgerDirFor = (proposalId) => findProposalWorkspace(skillLedgerDirs, proposalId, { agentId }) || workspaceDir;
+      const proposalFor = (proposalId) => readProposalLedgers(skillLedgerDirs, { agentId, logger: host.logger })
+        .find((entry) => entry.id === proposalId);
+      const approvalDeps = (reason) => ({
+        ...skillActivationDeps(agentId, {
+          actor: decidedByOf(commandCtx, String(memoryCtx.userId || "human")), actorTier: "human", reason, memoryCtx, lang, tone,
+        }),
+        hostSyncEnabled: skillWorkshopSync?.enabled === true,
+      });
       if (!subKey || subKey === "help") {
         return { text: t("plur1bus.skills_help", { lang, tone }) };
       }
@@ -956,17 +1086,17 @@ export function createPlur1busCommandRunner(ctx) {
       const sidecarArchivedNames = async () => {
         if (!skillWorkshopSync?.enabled) return null;
         await skillWorkshopSync.load();
-        const hostSkills = skillWorkshopSync.read(commandCtx.agentId || "default")?.skills;
+        const hostSkills = skillWorkshopSync.read(agentId)?.skills;
         return hostSkills
           ? new Set(Object.entries(hostSkills).filter(([, entry]) => entry?.state === "archived").map(([name]) => name))
           : null;
       };
       // 7.27.0 (option): restore the archived target of an update and approve it. Used by the confirmation only.
       const runSkillRestore = async (proposalId) => {
-        const agentId = commandCtx.agentId || "default";
         const ledgerDir = ledgerDirFor(proposalId);
-        const proposal = readProposals(ledgerDir).find((entry) => entry.id === proposalId);
-        const name = proposal?.skillName || "?";
+        const proposal = proposalFor(proposalId);
+        if (!proposal) return restoreText("skill.approve_not_found", { id: proposalId });
+        const name = proposal.skillName || "?";
         const instance = skillWorkshopSync?.enabled ? await skillWorkshopSync.load() : null;
         if (!instance) return restoreText("plur1bus.skills_restore_off");
         let result;
@@ -977,31 +1107,7 @@ export function createPlur1busCommandRunner(ctx) {
             sync: instance,
             logger: host.logger,
             audit: (entry) => appendDestructiveOpLog(baseDbPath, entry),
-            activate: (dir, id) => activateSkillProposal(dir, id, {
-              lang,
-              tone,
-              agentId,
-              logger: host.logger,
-              skillWorkshop: openClawSkillWorkshop,
-              hostSyncEnabled: true,
-              memoryCtx,
-              loadEvidenceRecord: async (memoryId) => {
-                try {
-                  return await pool.withDb(agentId, (db) => db.getById(memoryId));
-                } catch (error) {
-                  host.logger.warn(`memory-lancedb-namespaced: evidence record unreadable for ${String(memoryId)}: ${describeError(error)}`);
-                  return null;
-                }
-              },
-              applyEpistemicStatus: async (memoryId, nextStatus) => pool.withWriteDb(agentId, (db) => applyEpistemicStatusToLanceDb(db, memoryId, nextStatus, {
-                ctx: memoryCtx,
-                actor: String(memoryCtx.userId || "human"),
-                actorTier: "human",
-                authorized: false,
-                workspaceDir,
-                reason: "skill-restore-approve",
-              })),
-            }),
+            activate: (dir, id) => activateSkillProposal(dir, id, approvalDeps("skill-restore-approve")),
           });
         } catch (error) {
           host.logger.warn(`memory-lancedb-namespaced: skills restore ${proposalId} failed: ${describeError(error)}`);
@@ -1025,7 +1131,7 @@ export function createPlur1busCommandRunner(ctx) {
         if (!id) return { text: restoreText("plur1bus.skills_restore_usage") };
         if (!skillWorkshopSync?.enabled) return { text: restoreText("plur1bus.skills_restore_off") };
         // Display checks only (proposal shape, archive state); the confirmation repeats all of it.
-        const proposal = readProposals(ledgerDirFor(id)).find((entry) => entry.id === id);
+        const proposal = proposalFor(id);
         if (!proposal) return { text: restoreText("skill.approve_not_found", { id }) };
         if (proposal.status !== "pending_review") return { text: restoreText("skill.approve_not_pending", { id }) };
         if (!proposal.openClawWorkshop?.proposalId || (proposal.openClawWorkshop.operation !== "update" && !proposal.updateOf)) {
@@ -1033,7 +1139,7 @@ export function createPlur1busCommandRunner(ctx) {
         }
         let archived = false;
         try {
-          const state = await openClawSkillWorkshop?.workshopState?.({ agentId: commandCtx.agentId || "default", timeoutMs: 4000 });
+          const state = await openClawSkillWorkshop?.workshopState?.({ agentId, timeoutMs: 4000 });
           archived = Boolean(state?.archived?.some((entry) => entry.name === proposal.skillName)) && !state.live.some((entry) => entry.name === proposal.skillName);
         } catch (error) {
           host.logger.warn(`memory-lancedb-namespaced: skills restore check failed: ${describeError(error)}`);
@@ -1047,11 +1153,12 @@ export function createPlur1busCommandRunner(ctx) {
       if (subKey === "review") {
         const identity = resolveConfirmationIdentity(memoryCtx);
         const archivedNames = await sidecarArchivedNames();
-        const payload = buildSkillReviewPayload(workspaceDir, {
+        const payload = buildSkillReviewPayload(skillLedgerDirs, {
           lang,
           tone,
           userId: identity.userId,
           chatId: identity.chatId,
+          agentId,
           archivedNames,
         });
         for (const pending of payload.confirmations) {
@@ -1104,7 +1211,7 @@ export function createPlur1busCommandRunner(ctx) {
               const outcome = await skillDefaultMutator({
                 action: defaultAction,
                 authorized: true,
-                actor: `${commandCtx?.channel || "chat"}:${memoryCtx.userId || commandCtx?.senderId || "unknown"}`,
+                actor: decidedByOf(commandCtx, `${commandCtx?.channel || "chat"}:${memoryCtx.userId || commandCtx?.senderId || "unknown"}`),
                 via: "chat",
               });
               return { text: renderSkillDefaultResult(outcome, lang) };
@@ -1124,40 +1231,14 @@ export function createPlur1busCommandRunner(ctx) {
             {
               lang,
               tone,
-              agentId: commandCtx.agentId || "default",
+              agentId,
               logger: host.logger,
               skillWorkshop: openClawSkillWorkshop,
             },
           );
           return { text: rejected.text };
         }
-        const result = await activateSkillProposal(ledgerDirFor(completed.pending.targetId), completed.pending.targetId, {
-          lang,
-          tone,
-          agentId: commandCtx.agentId || "default",
-          logger: host.logger,
-          skillWorkshop: openClawSkillWorkshop,
-          hostSyncEnabled: skillWorkshopSync?.enabled === true,
-          memoryCtx,
-          loadEvidenceRecord: async (memoryId) => {
-            try {
-              return await pool.withDb(commandCtx.agentId || "default", (db) => db.getById(memoryId));
-            } catch (error) {
-              // null is indistinguishable from "no evidence exists",
-              // so record that this was a failed read instead.
-              host.logger.warn(`memory-lancedb-namespaced: evidence record unreadable for ${String(memoryId)}: ${describeError(error)}`);
-              return null;
-            }
-          },
-          applyEpistemicStatus: async (memoryId, nextStatus) => pool.withWriteDb(commandCtx.agentId || "default", (db) => applyEpistemicStatusToLanceDb(db, memoryId, nextStatus, {
-            ctx: memoryCtx,
-            actor: String(memoryCtx.userId || "human"),
-            actorTier: "human",
-            authorized: false,
-            workspaceDir,
-            reason: "skill-approve",
-          })),
-        });
+        const result = await activateSkillProposal(ledgerDirFor(completed.pending.targetId), completed.pending.targetId, approvalDeps("skill-approve"));
         return { text: result.text };
       }
       if (subKey === "host") {
@@ -1166,50 +1247,23 @@ export function createPlur1busCommandRunner(ctx) {
         const hostCfgNow = host.runtime?.config?.current?.() || host.config() || null;
         const modeLine = skillDefaultStatusLine(resolveHostSkillWorkshopState(hostCfgNow), readHostSyncEnabled(hostCfgNow), lang);
         if (!skillWorkshopSync?.enabled) return { text: `${modeLine}\n${t("plur1bus.skills_host_off", { lang, tone })}` };
-        const agentId = commandCtx.agentId || "default";
         const instance = await skillWorkshopSync.load();
         if (!instance) return { text: t("plur1bus.skills_host_unavailable", { lang, tone, vars: { reason: "sync_unavailable" } }) };
         const round = await instance.refresh(agentId, { timeoutMs: 4000, reason: "telegram" });
         return { text: `${modeLine}\n${renderSkillHostStatus(instance.read(agentId), { lang, tone, lastError: round?.error || "" })}` };
       }
       if (subKey === "list") {
-        return { text: listActiveSkills(workspaceDir, { lang, tone, archivedNames: await sidecarArchivedNames() }) };
+        return { text: listActiveSkills(skillLedgerDirs, { lang, tone, agentId, archivedNames: await sidecarArchivedNames() }) };
       }
       if (subKey === "show") {
         if (!id) return { text: t("plur1bus.skills_show_usage", { lang, tone }) };
-        return { text: showProposal(ledgerDirFor(id), id, { lang, tone }).text };
+        return { text: showProposal(ledgerDirFor(id), id, { lang, tone, agentId }).text };
       }
       if (subKey === "approve") {
         const denied = await checkAuth(memoryCtx, { destructive: true, chatKind: memoryCtx.chatKind }, commandCtx);
         if (denied) return denied;
         if (!id) return { text: t("plur1bus.skills_approve_usage", { lang, tone }) };
-        const result = await activateSkillProposal(ledgerDirFor(id), id, {
-          lang,
-          tone,
-          agentId: commandCtx.agentId || "default",
-          logger: host.logger,
-          skillWorkshop: openClawSkillWorkshop,
-          hostSyncEnabled: skillWorkshopSync?.enabled === true,
-          memoryCtx,
-          loadEvidenceRecord: async (memoryId) => {
-            try {
-              return await pool.withDb(commandCtx.agentId || "default", (db) => db.getById(memoryId));
-            } catch (error) {
-              // null is indistinguishable from "no evidence exists",
-              // so record that this was a failed read instead.
-              host.logger.warn(`memory-lancedb-namespaced: evidence record unreadable for ${String(memoryId)}: ${describeError(error)}`);
-              return null;
-            }
-          },
-          applyEpistemicStatus: async (memoryId, nextStatus) => pool.withWriteDb(commandCtx.agentId || "default", (db) => applyEpistemicStatusToLanceDb(db, memoryId, nextStatus, {
-            ctx: memoryCtx,
-            actor: String(memoryCtx.userId || "human"),
-            actorTier: "human",
-            authorized: false,
-            workspaceDir,
-            reason: "skill-approve",
-          })),
-        });
+        const result = await activateSkillProposal(ledgerDirFor(id), id, approvalDeps("skill-approve"));
         return { text: result.text };
       }
       if (subKey === "reject") {
@@ -1219,7 +1273,7 @@ export function createPlur1busCommandRunner(ctx) {
         const result = await rejectSkillProposalWithWorkshop(ledgerDirFor(id), id, {
           lang,
           tone,
-          agentId: commandCtx.agentId || "default",
+          agentId,
           logger: host.logger,
           skillWorkshop: openClawSkillWorkshop,
         });
@@ -1248,24 +1302,47 @@ export function createPlur1busCommandRunner(ctx) {
         if (!id) return { text: t("reminder.cancel_usage", { lang, tone }) };
         const unknown = { text: t("reminder.cancel_unknown", { lang, tone }) };
         if (!visibility || selectSafeUuids([id]).length === 0) return unknown;
+        const audit = mutationAudit(baseDbPath, memoryCtx.workspaceDir, memoryCtx, "plur1bus_reminder", ["cancel", id]);
+        const auditMissing = { text: t("reminder.cancel_failed", { lang, tone, vars: { id, error: "audit_missing" } }) };
+        const cancelledReply = inFlight => ({ text: t(inFlight ? "reminder.cancel_inflight" : "reminder.cancel_success", { lang, tone, vars: { id } }) });
+        const retry = audit.resume();
+        if (retry) return retry.ok ? cancelledReply(retry.event.inFlight === 1) : auditMissing;
+        let occurrence;
+        const finishCancellation = async () => {
+          try {
+            await removeClosedReminder(memoryCtx.workspaceDir || commandCtx.workspaceDir, occurrence?.workspaceKey, reminderAgent, occurrence);
+          } catch {
+            host.logger.warn(`plur1bus-reminder: queue cleanup failed id=${id}`);
+          }
+          const inFlight = occurrence.inFlight;
+          if (!audit.finish({
+            event: "reminder.cancelled", source: "command", agentId: reminderAgent, memoryId: id, inFlight: Number(inFlight),
+          })) return auditMissing;
+          return cancelledReply(inFlight);
+        };
+        const withWrite = typeof pool.withWriteDb === "function" ? pool.withWriteDb.bind(pool) : pool.withDb.bind(pool);
         try {
-          const visible = await pool.withAuthoritativeReadDb(reminderAgent, async (rdb) => {
+          const cancelled = await withWrite(reminderAgent, async (rdb) => {
             if (await rdb.init() === false) return false;
-            const row = (await findReminderRows(rdb, [id])).get(id);
-            return row?.memoryKind === "reminder" && row.storedBy === reminderAgent && reminderWorkspaceKeys.includes(row.workspaceKey)
-              && isActiveReminder(row) && isReminderVisible(row, visibility);
+            const lockKey = typeof rdb.writeKey === "function" ? rdb.writeKey(id) : `${baseDbPath}:${id}`;
+            return withMemoryWriteLock([lockKey], async () => {
+              for (let attempt = 0; attempt < 2; attempt++) {
+                const row = (await findReminderRows(rdb, [id])).get(id);
+                if (row?.memoryKind !== "reminder" || row.storedBy !== reminderAgent || !reminderWorkspaceKeys.includes(row.workspaceKey)
+                    || !isReminderVisible(row, visibility) || (occurrence && Number(row.remindAt) !== Number(occurrence.remindAt))) return false;
+                const state = reminderState(row);
+                if (!state.active) return false;
+                occurrence = { ...row, inFlight: state.inFlight };
+                if (await cancelReminder(rdb, id, { requireActive: true, observed: row })) return true;
+              }
+              return "conflict";
+            });
           });
-          if (!visible) return unknown;
-          await pool.withDb(reminderAgent, async (rdb) => {
-            await rdb.init();
-            await cancelReminder(rdb, id);
-          });
-          appendDestructiveOpLog(memoryCtx.workspaceDir, {
-            event: "reminder.cancelled", source: "command", agentId: reminderAgent, memoryId: id,
-            timestamp: new Date().toISOString(),
-          });
-          return { text: t("reminder.cancel_success", { lang, tone, vars: { id } }) };
+          if (cancelled === "conflict") return { text: t("reminder.cancel_failed", { lang, tone, vars: { id, error: "conflict" } }) };
+          if (!cancelled) return unknown;
+          return finishCancellation();
         } catch (error) {
+          await waitForTimeoutSettlement(error);
           host.logger.warn(`plur1bus-reminder: cancel failed: ${describeError(error)}`);
           return { text: t("reminder.cancel_failed", { lang, tone, vars: { id, error: describeError(error) } }) };
         }
@@ -1274,97 +1351,124 @@ export function createPlur1busCommandRunner(ctx) {
       if (subKey === "list" || subKey === "show") {
         const includeDelivered = id?.toLowerCase() === "all";
         const view = includeDelivered ? "all" : "open";
+        const pageSize = 10;
+        const page = Number(tokens[includeDelivered ? 3 : 2] || 1);
+        if (!Number.isSafeInteger(page) || page < 1 || page > Number.MAX_SAFE_INTEGER / pageSize) {
+          return { text: t("reminder.help", { lang, tone }) };
+        }
         if (!visibility) return { text: t(`reminder.list_none_${view}`, { lang, tone }) };
-        return pool.withAuthoritativeReadDb(reminderAgent, async (rdb) => {
-          let active = [];
-          try {
-            if (await rdb.init() !== false) active = await listReminders(rdb, reminderAgent, reminderWorkspaceKeys, visibility, { includeDelivered });
-          } catch (e) {
-            host.logger.warn(`plur1bus-reminder: list failed: ${describeError(e)}`);
-          }
-          if (active.length === 0) return { text: t(`reminder.list_none_${view}`, { lang, tone }) };
-          // remindAt kommt aus LanceDB als BigInt: `new Date(1n)` wirft
-          // "Cannot convert a BigInt value to a number" — Bernhardines
-          // /reminder list fiel am 09.09.2026 genau daran.
-          const remindAtMs = (r) => Number(r.remindAt || 0);
-          active.sort((a, b) => remindAtMs(a) - remindAtMs(b));
-          const lines = [t(`reminder.list_header_${view}`, { lang, tone })];
-          for (const r of active) {
-            const when = remindAtMs(r) ? new Date(remindAtMs(r)).toISOString().replace("T", " ").slice(0, 16) : "?";
-            lines.push(t("reminder.list_item", { lang, tone, vars: {
-              when,
-              text: String(r.text || "").slice(0, 80),
-              status: r.reminderStatus === "pending_confirmation"
-                ? t("reminder.awaiting_answer", { lang, tone }) : r.reminderStatus || "scheduled",
-              id: r.id,
-            } }));
-          }
-          lines.push(t("reminder.list_hint", { lang, tone }));
-          return { text: lines.join("\n") };
+        let active;
+        try {
+          active = await pool.withAuthoritativeReadDb(reminderAgent, async rdb =>
+            await rdb.init() === false ? [] : listReminders(rdb, reminderAgent, reminderWorkspaceKeys, visibility, {
+              includeDelivered, offset: (page - 1) * pageSize, limit: pageSize + 1,
+            }));
+        } catch (e) {
+          await waitForTimeoutSettlement(e);
+          host.logger.warn(`plur1bus-reminder: list failed: ${describeError(e)}`);
+          return { text: t("reminder.list_failed", { lang, tone }) };
+        }
+        if (active.length === 0) return { text: t(`reminder.list_none_${view}`, { lang, tone }) };
+        // remindAt kommt aus LanceDB als BigInt: `new Date(1n)` wirft
+        // "Cannot convert a BigInt value to a number" — Bernhardines
+        // /reminder list fiel am 09.09.2026 genau daran.
+        const remindAtMs = (r) => Number(r.remindAt || 0);
+        const localTime = new Intl.DateTimeFormat("sv-SE", {
+          timeZone: cfg.timezone?.trim() || undefined, hourCycle: "h23",
+          year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
         });
+        const lines = [t(`reminder.list_header_${view}`, { lang, tone })];
+        for (const r of active.slice(0, pageSize)) {
+          const when = remindAtMs(r) ? localTime.format(remindAtMs(r)) : "?";
+          lines.push(t("reminder.list_item", { lang, tone, vars: {
+            when,
+            text: inlineText(r.text, 80),
+            status: r.reminderStatus === "pending_confirmation"
+              ? t("reminder.awaiting_answer", { lang, tone }) : r.reminderStatus || "scheduled",
+            id: r.id,
+          } }));
+        }
+        if (active.length > pageSize) {
+          const command = "/plur1bus reminders list " + (includeDelivered ? "all " : "") + (page + 1);
+          lines.push(t("reminder.list_more", { lang, tone, vars: { command } }));
+        }
+        lines.push(t("reminder.list_hint", { lang, tone }));
+        return { text: lines.join("\n") };
       }
       return { text: t("reminder.unknown", { lang, tone, vars: { sub: subKey } }) };
     }
-    if (action === "status") {
-      const statusReport = summarizeNeoStore(commandStore, neoRequester(commandCtx, {}));
-      const statusCronsHint = getFeatureCronsSetupHint(baseDbPath);
+    if (actionKey === "status") {
+      const statusReport = summarizeNeoStore(commandStore, getCommandNeoRequester());
+      const statusCronsHint = getFeatureCronsSetupHint(baseDbPath, resolveCommandLocale(commandCtx).lang);
       if (statusCronsHint) statusReport.featureCronsHint = statusCronsHint;
       {
         // 7.27.0 (S-5): one line, the effective Skill Workshop mode with its source in parentheses.
         const statusCfg = host.runtime?.config?.current?.() || host.config() || null;
         statusReport.skillWorkshop = skillDefaultStatusLine(resolveHostSkillWorkshopState(statusCfg), readHostSyncEnabled(statusCfg), resolveCommandLocale(commandCtx).lang);
       }
+      if (workspaceDisabled) statusReport.workspacePolicy = "disabled";
       return formatJsonCommandResult(statusReport);
     }
-    if (action === "doctor") {
+    if (actionKey === "doctor") {
       const report = buildNeoDoctorReport({
         hooks: commandStore.readHooks(),
         config: { ...neoCfg, hooks: resolveNeoHooksConfig(commandCtx.config) },
       });
       report.runtimeScheduler = runtimeScheduler.status();
-      const featureCronsHint = getFeatureCronsSetupHint(baseDbPath);
+      const featureCronsHint = getFeatureCronsSetupHint(baseDbPath, resolveCommandLocale(commandCtx).lang);
       if (featureCronsHint) report.featureCronsHint = featureCronsHint;
+      if (workspaceDisabled) report.workspacePolicy = "disabled";
       return formatJsonCommandResult(report);
     }
-    if (action === "neo" && sub === "workspaces" && tokens[2] === "migrate") {
-      const dryRun = tokens.includes("--dry-run");
+    if (neoMigration) {
+      const { dryRun, verbose, backupDir, unknown } = neoMigration;
       if (!dryRun) {
         const denied = await checkAuth(memoryCtx, { destructive: true, chatKind: memoryCtx.chatKind }, commandCtx);
         if (denied) return denied;
       }
-      const backupDir = commandOption(tokens, "--backup-dir", commandOption(tokens, "--backup", ""));
+      // A misspelt --dry-run (a phone turns "--" into a dash) must not start the real run.
+      if (unknown > 0) {
+        return say("neo.migration_unknown_option");
+      }
       return formatJsonCommandResult(migrateNeoWorkspaces(neoRoot, {
         dryRun,
-        verbose: tokens.includes("--verbose"),
+        verbose,
         backupDir,
         workspaceAliases: neoWorkspaceAliases,
       }));
     }
-    if (action === "curation") {
-      if (sub === "resolve") {
+    if (actionKey === "curation") {
+      if (subKey === "resolve") {
         const denied = await checkAuth(memoryCtx, { destructive: true, chatKind: memoryCtx.chatKind }, commandCtx);
         if (denied) return denied;
         const keepOrDrop = (tokens[3] || "").toLowerCase();
-        const record = findNeoRecord(commandStore, id, neoRequester(commandCtx, {}));
+        const workspaceDir = memoryCtx.workspaceDir || commandCtx?.workspaceDir;
+        const audit = mutationAudit(baseDbPath, workspaceDir, memoryCtx, "plur1bus_curation", ["resolve", id, keepOrDrop]);
+        const incomplete = { ok: false, committed: true, reason: "audit_missing" };
+        const retry = audit.resume();
+        if (retry) return formatJsonCommandResult(retry.ok ? { ok: true, recovered: true } : incomplete);
+        const record = findNeoRecord(commandStore, id, getCommandNeoRequester());
         const result = resolveCurationRecord(commandStore, record, keepOrDrop, { authorized: true });
         if (result.ok) {
           runtimeScheduler?.invalidateRecallCache?.();
-          appendDestructiveOpLog(commandCtx?.workspaceDir, {
-            event: "curation.resolve",
-            source: "plur1bus_curation",
-            agentId: commandCtx.agentId || "command",
-            recordId: id,
-            action: keepOrDrop,
-            timestamp: new Date().toISOString(),
-          });
+          if (!audit.finish({ event: "curation.resolve", recordId: id, action: keepOrDrop })) {
+            return formatJsonCommandResult(incomplete);
+          }
         }
         return formatJsonCommandResult(result);
       }
-      if (sub === "drop-injected") {
+      if (subKey === "drop-injected") {
         const denied = await checkAuth(memoryCtx, { destructive: true, chatKind: memoryCtx.chatKind }, commandCtx);
         if (denied) return denied;
-        const requester = neoRequester(commandCtx, {});
-        const preview = previewDropInjected(commandStore, requester);
+        const workspaceDir = memoryCtx.workspaceDir || commandCtx?.workspaceDir;
+        const audit = mutationAudit(baseDbPath, workspaceDir, memoryCtx, "plur1bus_curation", ["drop-injected"]);
+        const incomplete = { ok: false, committed: true, reason: "audit_missing" };
+        const retry = audit.resume();
+        if (retry) return formatJsonCommandResult(retry.ok ? { ok: true, recovered: true } : incomplete);
+        const requester = getCommandNeoRequester();
+        const originGate = commandOriginGate(memoryCtx);
+        const preview = previewDropInjected(commandStore, requester,
+          originGate ? { mayShow: (row) => originGate.admits(neoContextEntry(row)) } : {});
         if (!preview.ok) return formatJsonCommandResult(preview);
         const confirmationIdentity = resolveConfirmationIdentity(memoryCtx);
         const confirm = createConfirmation({
@@ -1375,34 +1479,100 @@ export function createPlur1busCommandRunner(ctx) {
         });
         confirm.payload = { hash: preview.hash, count: preview.count };
         rememberPendingConfirmation(confirmationStore, confirmationIndex, confirm);
+        const locale = resolveCommandLocale(commandCtx);
+        const de = locale.lang === "de";
+        const note = withheldNote(originGate?.withheld() ?? 0, locale);
         return {
           text: [
-            `Drop ${preview.count} injected behavior conflict(s).`,
-            ...preview.examples.map((ex) => `- ${ex.id}: ${ex.statement}`),
-            `Confirm: /plur1bus curation confirm ${confirm.nonce}`,
+            de
+              ? `${preview.count} eingeschleuste Verhaltenskonflikte verwerfen.`
+              : `Drop ${preview.count} injected behavior conflict(s).`,
+            ...(preview.examples.length ? [codeBlock(preview.examples.map((ex) => `- ${ex.id}: ${ex.statement}`).join("\n"))] : []),
+            ...(note ? [note] : []),
+            `${de ? "Bestätigen" : "Confirm"}: /plur1bus curation confirm ${confirm.nonce}`,
           ].join("\n"),
         };
       }
-      if (sub === "apply-conflict") {
+      const conflictPolicy = (subKey === "apply-conflict" || subKey === "confirm")
+        ? commandContextPolicy(memoryCtx)
+        : null;
+      const isConflictCardAccessible = (card, requireLive = true) => {
+        if (!card || !checkAccess(memoryCtx, card).allowed) return false;
+        const entry = projectRecallEntry(card);
+        if (requireLive && !isRecallEntryLive(entry)) return false;
+        if (conflictPolicy && !contextAllows(entry, { ...conflictPolicy, enqueueClassification: null })) return false;
+        return true;
+      };
+      const conflictFingerprint = entry => createHash("sha256").update(JSON.stringify([
+        reviewBinding(ctx, memoryCtx), entry,
+      ])).digest("hex");
+      const sourceFingerprint = card => createHash("sha256").update(updateSourceRevision(card)).digest("hex");
+      if (subKey === "apply-conflict") {
         const denied = await checkAuth(memoryCtx, { destructive: true, chatKind: memoryCtx.chatKind }, commandCtx);
         if (denied) return denied;
         const workspaceDir = memoryCtx.workspaceDir || commandCtx?.workspaceDir;
         const entry = findResolvableConflict(workspaceDir, id);
         if (!entry) return formatJsonCommandResult({ ok: false, reason: "not_found" });
         const applyId = resolutionApplyId(entry);
-        const confirmationIdentity = resolveConfirmationIdentity(memoryCtx);
-        const confirm = createConfirmation({
-          userId: confirmationIdentity.userId,
-          chatId: confirmationIdentity.chatId,
-          command: "conflict-apply",
-          targetId: applyId,
+        if (selectSafeUuids([applyId]).length === 0) return formatJsonCommandResult({ ok: false, reason: "not_found" });
+        const withRead = typeof pool.withAuthoritativeReadDb === "function"
+          ? pool.withAuthoritativeReadDb.bind(pool)
+          : pool.withDb.bind(pool);
+        const card = await withRead(memoryCtx.agentId, async (rawDb) => {
+          if (await rawDb.init() === false) return null;
+          return rawDb.getById?.(applyId);
         });
+        if (!isConflictCardAccessible(card, false)) return formatJsonCommandResult({ ok: false, reason: "not_found" });
+        // A successful apply supersedes the original. Only its audit can be retried.
+        const audit = mutationAudit(baseDbPath, workspaceDir, memoryCtx, "plur1bus_curation",
+          ["conflict", applyId, resolutionApplyText(entry)]);
+        const retry = audit.resume();
+        if (retry) return formatJsonCommandResult(retry.ok
+          ? { ok: true, recovered: true }
+          : { ok: false, committed: true, reason: "audit_missing" });
+        if (!isRecallEntryLive(projectRecallEntry(card))) return formatJsonCommandResult({ ok: false, reason: "not_found" });
+        if (unverifiedReviewOrigin() || !isPrivateReviewer(memoryCtx) || tokens.length > 4
+            || (entry.original?.newAgentId && entry.original.newAgentId !== memoryCtx.agentId)) {
+          return formatJsonCommandResult({ ok: false, reason: "not_found" });
+        }
+        const text = resolutionApplyText(entry);
+        if (entry.resolution !== "keep_a" && !text) {
+          return formatJsonCommandResult({ ok: false, reason: "review_only" });
+        }
+        const hash = conflictFingerprint(entry);
+        const source = sourceFingerprint(card);
+        let page = 0;
+        if (tokens.length === 4) {
+          const { pending, error } = completePendingConfirmation({
+            confirmationStore, confirmationIndex, expectedCommand: "conflict-more", memoryCtx, nonce: tokens[3],
+          });
+          if (error || pending.targetId !== applyId || pending.payload?.hash !== hash || pending.payload.source !== source) {
+            return formatJsonCommandResult({ ok: false, reason: error || "review_only" });
+          }
+          page = pending.payload.page;
+        }
+        const de = resolveCommandLocale(commandCtx).lang === "de";
+        const body = [
+          de ? "Bisher" : "Current", quoteReviewText(card.text), "",
+          de ? "Vorschlag" : "Proposal",
+          text ? quoteReviewText(text) : (de ? "Die Karte bleibt unverändert." : "Keep the card unchanged."),
+        ].join("\n");
+        // Even a page made entirely of surrogate pairs must fit in a Discord message.
+        const pages = splitTextPages(body, 850);
+        if (!pages[page]) return formatJsonCommandResult({ ok: false, reason: "review_only" });
+        const more = page + 1 < pages.length;
+        const confirm = createConfirmation({
+          ...resolveConfirmationIdentity(memoryCtx), command: more ? "conflict-more" : "conflict-apply", targetId: applyId,
+        });
+        confirm.payload = { hash, source, page: page + 1 };
         rememberPendingConfirmation(confirmationStore, confirmationIndex, confirm);
-        return {
-          text: `Confirm conflict apply for ${applyId}: /plur1bus curation confirm ${confirm.nonce}`,
-        };
+        const verb = more ? "apply-conflict " + applyId : "confirm";
+        return { text: [
+          applyId + " · " + (page + 1) + "/" + pages.length, codeBlock(pages[page]), "",
+          "/plur1bus curation " + verb + " " + confirm.nonce,
+        ].join("\n") };
       }
-      if (sub === "confirm") {
+      if (subKey === "confirm") {
         const denied = await checkAuth(memoryCtx, { destructive: true, chatKind: memoryCtx.chatKind }, commandCtx);
         if (denied) return denied;
         const dropped = completePendingConfirmation({
@@ -1413,24 +1583,31 @@ export function createPlur1busCommandRunner(ctx) {
           nonce: id,
         });
         if (!dropped.error) {
+          const workspaceDir = memoryCtx.workspaceDir || commandCtx?.workspaceDir;
+          const audit = mutationAudit(baseDbPath, workspaceDir, memoryCtx, "plur1bus_curation", ["drop-injected"]);
+          const incomplete = { ok: false, committed: true, reason: "audit_missing" };
+          const retry = audit.resume();
+          if (retry) return formatJsonCommandResult(retry.ok ? { ok: true, recovered: true } : incomplete);
           const result = applyDropInjected(commandStore, {
             authorized: true,
-            requester: neoRequester(commandCtx, {}),
+            requester: getCommandNeoRequester(),
             expectedHash: dropped.pending?.payload?.hash,
             expectedCount: dropped.pending?.payload?.count,
           });
           if (result.ok) {
             runtimeScheduler?.invalidateRecallCache?.();
-            appendDestructiveOpLog(commandCtx?.workspaceDir, {
+            if (!audit.finish({
               event: "curation.drop_injected",
-              source: "plur1bus_curation",
-              agentId: commandCtx.agentId || "command",
               count: result.dropped,
               hash: dropped.pending?.payload?.hash,
-              timestamp: new Date().toISOString(),
-            });
+            })) {
+              return formatJsonCommandResult(incomplete);
+            }
           }
           return formatJsonCommandResult(result);
+        }
+        if (unverifiedReviewOrigin() || !isPrivateReviewer(memoryCtx) || tokens.length !== 3) {
+          return formatJsonCommandResult({ ok: false, reason: "not_found" });
         }
         const { pending, error } = completePendingConfirmation({
           confirmationStore,
@@ -1444,10 +1621,23 @@ export function createPlur1busCommandRunner(ctx) {
         const entry = findResolvableConflict(workspaceDir, pending.targetId);
         if (!entry) return formatJsonCommandResult({ ok: false, reason: "not_found" });
         const applyId = resolutionApplyId(entry);
+        if (selectSafeUuids([applyId]).length === 0) return formatJsonCommandResult({ ok: false, reason: "not_found" });
+        if (pending.targetId !== applyId || pending.payload?.hash !== conflictFingerprint(entry)) {
+          return formatJsonCommandResult({ ok: false, reason: "review_only" });
+        }
         const text = resolutionApplyText(entry);
-        const result = await pool.withDb(memoryCtx.agentId, async (rawDb) => {
+        const audit = mutationAudit(baseDbPath, workspaceDir, memoryCtx, "plur1bus_curation", ["conflict", applyId, text]);
+        const incomplete = { ok: false, committed: true, reason: "audit_missing" };
+        const retry = audit.resume();
+        if (retry) return formatJsonCommandResult(retry.ok ? { ok: true, recovered: true } : incomplete);
+        const withWrite = typeof pool.withWriteDb === "function" ? pool.withWriteDb.bind(pool) : pool.withDb.bind(pool);
+        const result = await withWrite(memoryCtx.agentId, async (rawDb) => {
           await rawDb.init();
           const card = typeof rawDb.getById === "function" ? await rawDb.getById(applyId) : null;
+          if (!isConflictCardAccessible(card)) return { ok: false, reason: "not_found" };
+          if (pending.payload.source !== sourceFingerprint(card)) return { ok: false, reason: "review_only" };
+          if (entry.resolution === "keep_a") return { ok: true, unchanged: true };
+          if (!text) return { ok: false, reason: "review_only" };
           let vector = card?.vector;
           if (embeddings && typeof embeddings.embed === "function" && text && text !== card?.text) {
             vector = await embeddings.embed(text, { agentId: memoryCtx.agentId });
@@ -1455,32 +1645,37 @@ export function createPlur1busCommandRunner(ctx) {
           return applyConflictViaSafeUpdate(
             rawDb,
             { existingMemoryId: applyId, mergedText: text, reason: entry.reason },
-            { confirm: true, vector, neoStore: commandStore, logger: host.logger, agentId: memoryCtx.agentId, requestContext: memoryCtx },
+            {
+              confirm: true,
+              vector,
+              neoStore: commandStore,
+              logger: host.logger,
+              agentId: memoryCtx.agentId,
+              requestContext: memoryCtx,
+              verifyRow: row => isConflictCardAccessible(row)
+                && pending.payload.source === sourceFingerprint(row)
+                && pending.payload.hash === conflictFingerprint(findResolvableConflict(workspaceDir, applyId)),
+            },
           );
         });
-        if (result.ok) {
-          appendDestructiveOpLog(workspaceDir, {
-            event: "curation.conflict_apply",
-            source: "plur1bus_curation",
-            agentId: commandCtx.agentId || "command",
-            recordId: applyId,
-            timestamp: new Date().toISOString(),
-          });
+        if (result.ok) runtimeScheduler?.invalidateRecallCache?.();
+        if (result.ok && !audit.finish({ event: "curation.conflict_apply", recordId: applyId })) {
+          return formatJsonCommandResult(incomplete);
         }
         return formatJsonCommandResult(result);
       }
-      const candidates = commandStore.readCandidates(500, neoRequester(commandCtx, {}));
-      const behavior = commandStore.readBehaviorCards(200, neoRequester(commandCtx, {}));
+      const requester = getCommandNeoRequester();
+      const candidates = latestById(commandStore.readCandidates(500, requester));
+      const behavior = latestById(commandStore.readBehaviorCards(200, requester));
       const records = [...candidates, ...behavior];
-      const filtered = sub === "conflicts" ? records.filter(r => r.status === "conflict")
-        : sub === "stale" ? records.filter(r => r.embeddingStatus === "stale")
-        : sub === "promoted" ? records.filter(r => r.status === "promoted")
+      const filtered = subKey === "conflicts" ? records.filter(r => r.status === "conflict")
+        : subKey === "stale" ? records.filter(r => r.embeddingStatus === "stale")
+        : subKey === "promoted" ? records.filter(r => r.status === "promoted")
         : records.filter(r => r.status === "candidate" || r.status === "active").slice(-50);
-      return formatJsonCommandResult(filtered);
+      return showNeoRecords(filtered);
     }
-    if (action === "memory") {
+    if (actionKey === "memory") {
       // Overlay audit subcommands do not require a neo record lookup.
-      const subKey = sub.toLowerCase();
       if (["overlays", "overlay", "disable-overlay", "contradictions", "supersede-overlay", "doctor"].includes(subKey)) {
         if (subKey === "disable-overlay" || subKey === "supersede-overlay") {
           const denied = await checkAuth(memoryCtx, { destructive: true, chatKind: memoryCtx.chatKind }, commandCtx);
@@ -1489,11 +1684,8 @@ export function createPlur1busCommandRunner(ctx) {
         const extraArgs = ["supersede-overlay", "doctor"].includes(subKey) ? tokens.slice(3) : [];
         const doctorCfg = cfg?.continuityEngine?.doctor ?? { enabled: false };
         const auditAgentId = memoryCtx.agentId;
-        const policy = buildContextPolicy({
-          contextWeightingCfg: ctx.contextWeightingCfg, sensitivityStore: ctx.sensitivityStore,
-          sessionKey: memoryCtx.sessionKey || commandCtx.sessionKey, memoryCtx, agentId: auditAgentId,
-          owners: cfg?.recall?.contextWeighting?.owners, hostConfig: host.config?.(),
-        });
+        const sessionKey = memoryCtx.sessionKey || commandCtx.sessionKey;
+        const policy = commandContextPolicy(memoryCtx);
         const readableIds = async (ids) => {
           const safeIds = selectSafeUuids(ids, ids.length);
           if (!safeIds.length) return new Set();
@@ -1515,12 +1707,23 @@ export function createPlur1busCommandRunner(ctx) {
           }, { readOnly: true });
         };
         const sessionRuntime = commandCtx?.runtimeContext?.llm;
+        const overlayAudit = (subKey === "disable-overlay" || subKey === "supersede-overlay") && id
+          ? mutationAudit(baseDbPath, memoryCtx.workspaceDir, memoryCtx, "plur1bus_memory", [subKey, id, ...extraArgs])
+          : null;
+        if (overlayAudit) {
+          const retry = overlayAudit.resume();
+          if (retry) {
+            return retry.ok
+              ? { ok: true, recovered: true, ...say("overlay.audit_recovered", { sub: subKey, id: inlineText(id) }) }
+              : { ok: false, committed: true, reason: "audit_missing", ...say("overlay.audit_missing") };
+          }
+        }
         const result = await runOverlayAuditCommand({
           subCommand: subKey,
           id,
           extraArgs,
           workspaceDir: memoryCtx.workspaceDir,
-          access: { memoryCtx, readableIds },
+          access: { memoryCtx, readableIds, sessionKey, contextPolicy: policy },
           callLlm,
           overlayAuditLlmCfg: xpFor(auditAgentId, "merging", mergingEnabled) ? withLlmCallContext(
             overlayAuditLlmCfg,
@@ -1529,87 +1732,156 @@ export function createPlur1busCommandRunner(ctx) {
             { runtimeLlm: sessionRuntime },
           ) : null,
           doctorCfg,
+          locale: resolveDenialLocale(commandCtx),
         });
-        if ((subKey === "disable-overlay" || subKey === "supersede-overlay") && result.ok) {
-          appendDestructiveOpLog(memoryCtx.workspaceDir, {
+        if (overlayAudit && result.ok) {
+          if (!overlayAudit.finish({
             event: subKey === "disable-overlay" ? "overlay.disabled" : "overlay.superseded",
             source: "plur1bus_memory",
             agentId: auditAgentId,
             overlayId: id,
-            timestamp: new Date().toISOString(),
-          });
+          })) {
+            return {
+              ...result,
+              ok: false,
+              committed: true,
+              reason: "audit_missing",
+              ...say("overlay.audit_missing"),
+            };
+          }
         }
         return result;
       }
 
-      if (!id && ["origin", "explain", "promote", "demote", "prune", "tombstone"].includes(sub)) {
-        if (sub === "demote") {
-          return { text: "Usage: /plur1bus memory demote <id> — withholds the newest neo revision from recall. Reversible with /plur1bus memory promote <id>." };
+      if (!id && ["origin", "explain", "promote", "demote", "prune", "tombstone"].includes(subKey)) {
+        if (subKey === "demote") {
+          return say("neo.demote_usage");
         }
-        return { text: `Usage: /plur1bus memory ${sub} <id>` };
+        return usage(`/plur1bus memory ${subKey} <id>`);
       }
-      if (["promote", "demote", "prune", "tombstone"].includes(sub)) {
+      if (["promote", "demote", "prune", "tombstone"].includes(subKey)) {
         const denied = await checkAuth(memoryCtx, { destructive: true, chatKind: memoryCtx.chatKind }, commandCtx);
         if (denied) return denied;
-      }
-      const record = findNeoRecord(commandStore, id, neoRequester(commandCtx, {}));
-      if (!record) return { text: `No PLUR1BUS neo record found for ${id}` };
-      if (sub === "origin" || sub === "explain") return formatJsonCommandResult(record);
-      if (["promote", "demote", "prune", "tombstone"].includes(sub)) {
-        const next = sub === "tombstone" ? "tombstoned" : `${sub}d`;
+        const workspaceDir = memoryCtx.workspaceDir || commandCtx?.workspaceDir;
+        const audit = mutationAudit(baseDbPath, workspaceDir, memoryCtx, "plur1bus_memory", [subKey, id]);
+        const incomplete = { ok: false, committed: true, reason: "audit_missing" };
+        const retry = audit.resume();
+        if (retry) return formatJsonCommandResult(retry.ok ? { ok: true, recovered: true } : incomplete);
+        const requester = getCommandNeoRequester();
+        const candidateList = typeof commandStore.readCandidates === "function"
+          ? latestById(commandStore.readCandidates(10_000, requester))
+          : null;
+        const record = candidateList
+          ? (candidateList.find((item) => item?.id === id) || null)
+          : findNeoRecord(commandStore, id, requester);
+        if (!record) {
+          if (typeof commandStore.readBehaviorCards === "function") {
+            const behaviorMatch = latestById(commandStore.readBehaviorCards(10_000, requester))
+              .find((item) => item?.id === id);
+            if (behaviorMatch) {
+              const hint = subKey === "tombstone" ? "prune" : subKey;
+              return say("neo.record_is_behavior", { id: inlineText(id), hint });
+            }
+          }
+          return say("neo.record_not_found", { id: inlineText(id) });
+        }
+        const next = subKey === "tombstone" ? "tombstoned" : `${subKey}d`;
         const updated = transitionRecordStatus(record, next);
         commandStore.appendCandidates([updated]);
         runtimeScheduler?.invalidateRecallCache?.();
         commandStore.appendEmbeddingQueue([updated]);
-        return formatJsonCommandResult(updated);
+        if (!audit.finish({ event: `neo.memory.${subKey}`, recordId: id, status: next })) {
+          return formatJsonCommandResult(incomplete);
+        }
+        return showNeoRecords(updated, { id, status: next });
       }
+      if (subKey === "origin" || subKey === "explain") {
+        const record = findNeoRecord(commandStore, id, getCommandNeoRequester());
+        return record ? showNeoRecords(record) : say("neo.record_not_found", { id: inlineText(id) });
+      }
+      // Anything else is a query and goes to runMemoryCommand below.
     }
-    if (action === "recall" && sub === "why") {
-      const record = findNeoRecord(commandStore, id, neoRequester(commandCtx, {}));
-      if (!record) return { text: `No PLUR1BUS neo record found for ${id}` };
-      return formatJsonCommandResult({ id, category: record.category, status: record.status, origin: record.origin, salience: record.salience, confidence: record.confidence });
+    if (actionKey === "recall" && subKey === "why") {
+      if (!id) return usage("/plur1bus recall why <id>");
+      const record = findNeoRecord(commandStore, id, getCommandNeoRequester());
+      if (!record) return say("neo.record_not_found", { id: inlineText(id) });
+      return formatStoredJson({ id, category: record.category, status: record.status, origin: record.origin, salience: record.salience, confidence: record.confidence });
     }
-    if (action === "origin" && sub === "trace") {
-      const record = findNeoRecord(commandStore, id, neoRequester(commandCtx, {}));
-      if (!record) return { text: `No PLUR1BUS neo record found for ${id}` };
-      return formatJsonCommandResult({ id, sourceTurnIds: record.sourceTurnIds || record.origin?.sourceTurnIds || [], sourceMemoryIds: record.origin?.sourceMemoryIds || [], sourceToolCallIds: record.origin?.sourceToolCallIds || [], origin: record.origin });
+    if (actionKey === "origin" && subKey === "trace") {
+      if (!id) return usage("/plur1bus origin trace <id>");
+      const record = findNeoRecord(commandStore, id, getCommandNeoRequester());
+      if (!record) return say("neo.record_not_found", { id: inlineText(id) });
+      return formatStoredJson({ id, sourceTurnIds: record.sourceTurnIds || record.origin?.sourceTurnIds || [], sourceMemoryIds: record.origin?.sourceMemoryIds || [], sourceToolCallIds: record.origin?.sourceToolCallIds || [], origin: record.origin });
     }
-    if (action === "behavior") {
-      if (["promote", "demote", "prune"].includes(sub)) {
+    if (actionKey === "behavior") {
+      if (["promote", "demote", "prune"].includes(subKey)) {
         const denied = await checkAuth(memoryCtx, { destructive: true, chatKind: memoryCtx.chatKind }, commandCtx);
         if (denied) return denied;
-      }
-      const cards = commandStore.readBehaviorCards(500, neoRequester(commandCtx, {}));
-      if (sub === "show") return formatJsonCommandResult(cards.filter(c => c.status === "active" || c.status === "promoted"));
-      if (sub === "candidates") return formatJsonCommandResult(cards.filter(c => c.status === "candidate"));
-      const card = cards.find(c => c.id === id);
-      if (sub === "explain") return card ? formatJsonCommandResult(card) : { text: `No BehaviorCard found for ${id}` };
-      if (["promote", "demote", "prune"].includes(sub)) {
-        if (!card) return { text: `No BehaviorCard found for ${id}` };
-        const updated = transitionRecordStatus(card, `${sub}d`);
+        if (!id) return usage(`/plur1bus behavior ${subKey} <id>`);
+        const workspaceDir = memoryCtx.workspaceDir || commandCtx?.workspaceDir;
+        const audit = mutationAudit(baseDbPath, workspaceDir, memoryCtx, "plur1bus_behavior", [subKey, id]);
+        const incomplete = { ok: false, committed: true, reason: "audit_missing" };
+        const retry = audit.resume();
+        if (retry) return formatJsonCommandResult(retry.ok ? { ok: true, recovered: true } : incomplete);
+        const cards = latestById(commandStore.readBehaviorCards(10_000, getCommandNeoRequester()));
+        const card = cards.find(c => c.id === id);
+        if (!card) return say("neo.behavior_not_found", { id: inlineText(id) });
+        const next = `${subKey}d`;
+        const updated = transitionRecordStatus(card, next);
         commandStore.appendBehaviorCards([updated]);
         runtimeScheduler?.invalidateRecallCache?.();
         commandStore.appendEmbeddingQueue([updated]);
-        return formatJsonCommandResult(updated);
+        if (!audit.finish({ event: `neo.behavior.${subKey}`, recordId: id, status: next })) {
+          return formatJsonCommandResult(incomplete);
+        }
+        return showNeoRecords(updated, { id, status: next });
       }
+      const cards = latestById(commandStore.readBehaviorCards(10_000, getCommandNeoRequester()));
+      if (subKey === "show") return showNeoRecords(cards.filter(c => c.status === "active" || c.status === "promoted"));
+      if (subKey === "candidates") return showNeoRecords(cards.filter(c => c.status === "candidate"));
+      const card = cards.find(c => c.id === id);
+      if (subKey === "explain" && !id) return usage("/plur1bus behavior explain <id>");
+      if (subKey === "explain") return card ? showNeoRecords(card) : say("neo.behavior_not_found", { id: inlineText(id) });
     }
-    if (action === "embeddings") {
-      return formatJsonCommandResult({ queuePath: commandStore.paths.embeddings, status: "queued", note: "Embedding drain is handled by plugin service/OpenClaw-agent-cron in neo-arch." });
+    if (actionKey === "embeddings") {
+      const { pending, deferred } = commandStore.embeddingQueueCounts();
+      return formatJsonCommandResult({ pending, deferred, note: "Entries of this workspace's embedding queue that wait for an embedding (deferred: the last try failed). The background service works them off." });
     }
-    if (action === "dreaming") {
+    if (actionKey === "dreaming") {
       const remDream = await import("../../lib/dreaming/rem-dream.js");
-      const weekWindow = remDream.getWeekWindow();
-      const runKey = remDream.buildRunKey(commandCtx.workspaceKey || "default", commandCtx.agentId || "default", weekWindow.weekOf);
-      const runs = commandStore.readRunState();
-      const lastRun = runs.completed?.[runKey];
+      const timezone = dreamNarrativeCfg?.timezone ?? undefined;
+      const partitions = [];
+      // The job records one completion per ACL partition, in that partition's
+      // own store. buildRemPartitions yields only what this requester may read.
+      // Answers name the scope and the counts, never the workspace or the user.
+      for (const partition of remDream.buildRemPartitions(memoryCtx)) {
+        const { weekOf, runKeys } = remDream.remRunWindow({ partition, agentId: memoryCtx.agentId, timezone });
+        let run;
+        let status = "pending";
+        try {
+          const { completed } = createOwnerBoundNeoStore(partition).readRunStateStrict();
+          run = runKeys.map((key) => completed?.[key]).find(Boolean);
+          if (run) status = "completed";
+        } catch (error) {
+          host.logger.warn(`plur1bus dreaming[${memoryCtx.agentId}/${partition.scope}]: run state not readable: ${describeError(error)}`);
+          status = "unreadable";
+        }
+        // Scheduled runs carry no user identity, so that partition is not due.
+        if (partition.scope === "user" && status === "pending") continue;
+        partitions.push({ scope: partition.scope, weekOf, status, completedAt: run?.completedAt ?? null, patternsFound: run?.patternsFound ?? null });
+      }
+      const lastRun = partitions.filter((entry) => entry.status === "completed")
+        .sort((a, b) => String(b.completedAt).localeCompare(String(a.completedAt)))[0];
+      const due = partitions.filter((entry) => entry.status !== "completed");
       return formatJsonCommandResult({
         status: "active",
         heavyJobCarrier: "OpenClaw-managed agent cron",
         modes: ["light", "rem", "deep"],
         rem: {
-          currentWeek: weekWindow.weekOf,
-          lastRun: lastRun ? { weekOf: weekWindow.weekOf, completedAt: lastRun.completedAt, patternsFound: lastRun.patternsFound } : null,
-          nextRun: lastRun ? "already completed this week" : "pending",
+          currentWeek: remDream.getWeekWindow(new Date(), timezone).weekOf,
+          lastRun: lastRun ? { weekOf: lastRun.weekOf, completedAt: lastRun.completedAt, patternsFound: lastRun.patternsFound } : null,
+          nextRun: due.length === 0 && lastRun ? "already completed this week" : due.some((entry) => entry.status === "unreadable") ? "unknown" : "pending",
+          partitions,
         },
       });
     }
@@ -1625,21 +1897,31 @@ export function createPlur1busCommandRunner(ctx) {
       return runFeatureToggle({ ...commandCtx, args: tokens.slice(1).join(" ") }, false, memoryCtx);
     }
     if (actionKey === "memory") {
-      return runMemoryCommand(commandCtx, memoryCtx);
+      return runMemoryCommand(withoutActionWord(), memoryCtx);
     }
     if (actionKey === "forget") {
       // The caller's AgentContext travels with the memory context, so the
       // engine's destructive-origin guard sees who really asked (E1-R12 M2).
-      return runForgetCommand(commandCtx, memoryCtx, agentContext);
+      return runForgetCommand(withoutActionWord(), memoryCtx, agentContext);
     }
     if (actionKey === "correct") {
       // The caller's AgentContext travels with the memory context, so the
       // engine's destructive-origin guard sees who really asked (E1-R12 M2).
-      return runCorrectCommand(commandCtx, memoryCtx, agentContext);
+      return runCorrectCommand(withoutActionWord(), memoryCtx, agentContext);
     }
     if (actionKey === "critical") {
       return runCriticalCommand(commandCtx, memoryCtx);
     }
     return plur1busHelp("quick", resolveCommandLocale(commandCtx));
+  };
+
+  return async function runPlur1busCommand(commandCtx, prefixTokens = [], opts = {}) {
+    try {
+      return await runCommand(commandCtx, prefixTokens, opts);
+    } catch (error) {
+      // Rejected input is a reply. Every other failure stays an error for the host and the crons.
+      if (typeof error?.replyText !== "function") throw error;
+      return { text: commandErrorText(error, resolveDenialLocale(commandCtx)) };
+    }
   };
 }

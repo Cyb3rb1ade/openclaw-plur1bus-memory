@@ -398,8 +398,8 @@ describe("Schema-Default-Typen (Obsidian Bridge Graph Links)", () => {
   });
   it("obsidianBridge.graphLinks.semanticDiscovery.maxPerRun ist 500", () =>
     assertNumberDefault("obsidianBridge.graphLinks.semanticDiscovery.maxPerRun", 500));
-  it("obsidianBridge.graphLinks.semanticDiscovery.threshold ist 0.78", () =>
-    assertNumberDefault("obsidianBridge.graphLinks.semanticDiscovery.threshold", 0.78));
+  it("obsidianBridge.graphLinks.semanticDiscovery.threshold erbt semanticThreshold", () =>
+    assert.strictEqual(getDefault("obsidianBridge.graphLinks.semanticDiscovery.threshold"), undefined));
   it("obsidianBridge.graphLinks.semanticDiscovery.maxLinksPerRecord ist 5", () =>
     assertNumberDefault("obsidianBridge.graphLinks.semanticDiscovery.maxLinksPerRecord", 5));
   it("obsidianBridge.graphLinks.semanticDiscovery.enabled ist false", () =>

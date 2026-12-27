@@ -195,4 +195,43 @@ describe("drop injected behavior conflicts", () => {
     assert.equal(store.maintenance.readBehaviorCards(50).find((row) => row.id.startsWith("11111111")).status, "conflict");
     rmSync(dir, { recursive: true, force: true });
   });
+
+  it("N26-2-3 ignores already-demoted conflict revisions when previewing and dropping a newer injected conflict", () => {
+    const firstId = "11111111-1111-4111-8111-111111111111";
+    const secondId = "22222222-2222-4222-8222-222222222222";
+    const { dir, store } = storeWith([card(firstId)]);
+    try {
+      const p1 = previewDropInjected(store, REQUESTER);
+      assert.deepEqual(p1.ids, [firstId]);
+      const r1 = applyDropInjected(store, {
+        authorized: true,
+        requester: REQUESTER,
+        expectedHash: p1.hash,
+        expectedCount: p1.count,
+      });
+      assert.equal(r1.ok, true);
+      assert.equal(r1.dropped, 1);
+
+      // A subsequent preview must see 0 conflicts (not re-surface the old conflict revision).
+      const empty = previewDropInjected(store, REQUESTER);
+      assert.equal(empty.ok, true);
+      assert.equal(empty.count, 0);
+
+      // A newly added injected conflict must preview and drop cleanly without drift.
+      store.appendBehaviorCards([card(secondId)]);
+      const p2 = previewDropInjected(store, REQUESTER);
+      assert.equal(p2.ok, true);
+      assert.deepEqual(p2.ids, [secondId]);
+      const r2 = applyDropInjected(store, {
+        authorized: true,
+        requester: REQUESTER,
+        expectedHash: p2.hash,
+        expectedCount: p2.count,
+      });
+      assert.equal(r2.ok, true);
+      assert.equal(r2.dropped, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

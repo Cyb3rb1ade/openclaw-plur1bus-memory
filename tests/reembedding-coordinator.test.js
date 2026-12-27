@@ -163,6 +163,19 @@ describe("resumable reembedding coordinator", () => {
   beforeEach(() => { stateRoot = makeTempDir("plur1bus-reembedding-coordinator-"); });
   afterEach(() => { rmSync(stateRoot, { recursive: true, force: true }); });
 
+  it("awaits asynchronous sidecar stops before closing the backend", async () => {
+    const { backend, coordinator } = coordinatorWithProvider({ stateRoot, createTargetProvider: async () => ({}) });
+    const stopped = Promise.withResolvers();
+    coordinator.driverKit.onShutdown(() => stopped.promise);
+    const closing = coordinator.shutdown();
+    assert.equal(coordinator.shutdown(), closing);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(backend.closed, false);
+    stopped.resolve();
+    await closing;
+    assert.equal(backend.closed, true);
+  });
+
   it("keeps each default CPU inference operation to one Gateway-safe batch", async () => {
     const rows = Array.from({ length: 17 }, (_, index) => ({
       id: `00000000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`,
@@ -305,7 +318,7 @@ describe("resumable reembedding coordinator", () => {
     assert.deepStrictEqual(observedBatchSizes, [8, 8, 8, 8, 8]);
     await assert.rejects(
       coordinator.resume({ id: planned.record.id, token: "reemb_v1_invalid" }),
-      /invalid or expired reembedding confirmation/,
+      { code: "invalid_token", message: "invalid or expired reembedding confirmation" },
     );
     const recovered = await coordinator.resume({ id: planned.record.id, token: planned.confirmation.token });
     assert.equal(recovered.state, "validating");
@@ -369,7 +382,7 @@ describe("resumable reembedding coordinator", () => {
     const wrongToken = `${planned.confirmation.token.slice(0, -1)}${planned.confirmation.token.endsWith("A") ? "B" : "A"}`;
     await assert.rejects(
       coordinator.resume({ id: planned.record.id, token: wrongToken }),
-      /invalid or expired reembedding confirmation/,
+      { code: "invalid_token", message: "invalid or expired reembedding confirmation" },
     );
     await coordinator.shutdown();
   });
@@ -403,7 +416,7 @@ describe("resumable reembedding coordinator", () => {
     clock = 2_000;
     await assert.rejects(
       coordinator.apply({ id: planned.record.id, token: planned.confirmation.token }),
-      /invalid or expired reembedding confirmation/,
+      { code: "invalid_token", message: "invalid or expired reembedding confirmation" },
     );
     assert.equal((await coordinator.status(planned.record.id)).state, "planned");
     assert.equal(backend.target.size, 0);

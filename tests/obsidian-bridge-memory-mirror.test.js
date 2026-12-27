@@ -832,3 +832,229 @@ describe("obsidian bridge LanceDB memory mirror", () => {
     assert.deepEqual(unhandled, []);
   });
 });
+
+it("T5-2 dashboard rebuild reports conflicts without leaking owner notes", async () => {
+  const { writeFileSync } = await import("node:fs");
+  const vault = makeVault("dashboard-conflict-");
+  const service = createTestService({
+    enabled: true, dryRun: false, watch: false,
+    workspaces: [{ workspace_id: "main", agent_id: "main", path: vault }],
+  }, {
+    loadLanceDbRecords: async () => [memoryRecord("aaaaaaaa-1111-4111-8111-aaaaaaaaaaa1")],
+    logger: { info() {}, warn() {} },
+  });
+  const dir = join(vault, "plur1bus/dashboards");
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, "tasks.md");
+  writeFileSync(file, "private note");
+  await assert.rejects(service.rebuildDashboards(), error => {
+    assert.match(error.errors[0].message, /1 dashboard conflict/);
+    assert.doesNotMatch(error.errors[0].message, /private note/);
+    return true;
+  });
+  assert.equal(readFileSync(file, "utf8"), "private note");
+});
+
+it("U5-1 even an empty dashboard rebuild preserves a foreign commands.md and reports the conflict", async () => {
+  const { writeFileSync } = await import("node:fs");
+  const vault = makeVault("commands-conflict-");
+  const service = createTestService({
+    enabled: true, dryRun: false, watch: false,
+    workspaces: [{ workspace_id: "main", agent_id: "main", path: vault }],
+  }, {
+    loadLanceDbRecords: async () => [],
+    logger: { info() {}, warn() {} },
+  });
+  const dir = join(vault, "plur1bus");
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, "commands.md");
+  writeFileSync(file, "private command examples");
+  await assert.rejects(service.rebuildDashboards(), error => {
+    assert.match(error.errors[0].message, /command_reference_conflict/);
+    assert.doesNotMatch(error.errors[0].message, /private command examples/);
+    return true;
+  });
+  assert.equal(readFileSync(file, "utf8"), "private command examples");
+});
+
+it("V5-5 disabling Markdown dashboards keeps memory mirrors active and skips dashboard files", async () => {
+  for (const key of ["enabled", "markdownDashboards"]) {
+    const vault = makeVault("dashboard-disabled-");
+    const id = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaa1";
+    const service = createTestService({
+      enabled: true, dryRun: false, dashboardLayer: { [key]: false },
+      workspaces: [{ workspace_id: "main", agent_id: "main", path: vault }],
+    }, { logger: { info() {}, warn() {} } });
+    const result = await service.rebuildDashboards({ lancedbRecords: [memoryRecord(id)] });
+    assert.equal(result.built, 0);
+    assert.ok(existsSync(memoryFile(vault, id)));
+    assert.ok(!existsSync(join(vault, "plur1bus/dashboards")));
+  }
+});
+
+it("N49-3-3 O-16 dashboard rebuild errors redact canonical workspace-dir paths from logs and errors", async () => {
+  const { writeFileSync } = await import("node:fs");
+  const vault = makeVault("ws-dir-secret-path-");
+  const warnings = [];
+  const canonicalId = `workspace-dir:v1:${vault}`;
+  const service = createObsidianBridgeService({
+    enabled: true, dryRun: false, watch: false,
+    workspaces: [{ workspace_id: canonicalId, agent_id: "main", path: vault }],
+  }, {
+    loadLanceDbRecords: async () => [],
+    logger: { info() {}, warn: (msg) => warnings.push(String(msg)) },
+    mutationPolicyForWorkspace(workspace) {
+      return parseObsidianCommandPlan(["dashboards", "build"], {
+        memoryCtx: { agentId: workspace.agentId, workspaceIdentity: canonicalId },
+        baseDbPath: workspace.path,
+        mode: "apply",
+        allowWrite: true,
+        vaultConfirmed: true,
+        actionConfirmed: true,
+      }).mutationPolicy;
+    },
+  });
+  liveServices.add(service);
+  const dir = join(vault, "plur1bus");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "commands.md"), "manual commands");
+  await assert.rejects(service.rebuildDashboards(), (err) => {
+    const joined = err.errors.map((e) => e.message).join("\n");
+    assert.ok(!joined.includes(vault), `error must not leak path: ${joined}`);
+    assert.ok(!joined.includes("workspace-dir:v1:"), `error must not leak canonical prefix: ${joined}`);
+    return true;
+  });
+  // Also test the catch(err) logger.warn branch with a thrown workspace error.
+  for (const agent_id of ["main", undefined]) {
+    const failing = createObsidianBridgeService({
+      enabled: true, dryRun: false, watch: false,
+      workspaces: [{ workspace_id: canonicalId, agent_id, path: vault }],
+    }, {
+      logger: { info() {}, warn: (msg) => warnings.push(String(msg)) },
+      mutationPolicyForWorkspace() { throw new Error(`boom at ${vault}`); },
+    });
+    liveServices.add(failing);
+    await assert.rejects(failing.rebuildDashboards(), err => err.errors.every(e => !e.message.includes(vault)));
+  }
+  assert.ok(warnings.length >= 1, "expected catch-path warning");
+  assert.ok(warnings.every((w) => !w.includes(vault) && !w.includes("workspace-dir:v1:")), `warning leaked path: ${warnings.join("\n")}`);
+});
+
+it("N15-3-7/N15-5-8 redacts workspace-dir path on writeMemoryNotes errors and uses describeError during stop()", async () => {
+  const { writeFileSync } = await import("node:fs");
+  const vault = makeVault("ws-dir-mirror-stop-");
+  const warnings = [];
+  const canonicalId = `workspace-dir:v1:${vault}`;
+  const memId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  // Block writing the memory note by placing a directory at its target path so writeMemoryNotes reports errors > 0.
+  mkdirSync(join(vault, "plur1bus", "memories", `${memId}.md`), { recursive: true });
+  const service = createObsidianBridgeService({
+    enabled: true, dryRun: false, watch: false,
+    workspaces: [{ workspace_id: canonicalId, agent_id: "main", path: vault }],
+  }, {
+    loadLanceDbRecords: async () => [{
+      id: memId,
+      text: "Secret memory body that must not leak",
+      summary: "Secret summary",
+      category: "fact",
+      importance: 0.7,
+      scope: "agent-private",
+      status: "active",
+      createdAt: Date.now(),
+    }],
+    logger: { info() {}, warn: (msg) => warnings.push(String(msg)) },
+    mutationPolicyForWorkspace(workspace) {
+      return parseObsidianCommandPlan(["dashboards", "build"], {
+        memoryCtx: { agentId: workspace.agentId, workspaceIdentity: canonicalId },
+        baseDbPath: workspace.path,
+        mode: "apply",
+        allowWrite: true,
+        vaultConfirmed: true,
+        actionConfirmed: true,
+      }).mutationPolicy;
+    },
+  });
+  liveServices.add(service);
+  await assert.rejects(service.rebuildDashboards(), (err) => {
+    const joined = err.errors.map((e) => e.message).join("\n");
+    assert.ok(!joined.includes(vault), `writeMemoryNotes error leaked path: ${joined}`);
+    assert.ok(!joined.includes("workspace-dir:v1:"), `writeMemoryNotes error leaked prefix: ${joined}`);
+    return true;
+  });
+
+  // Also verify stop() redacts active manual task rejection messages (never raw String(reason)).
+  let rejectLoad;
+  let signalLoadStarted;
+  const loadStarted = new Promise((resolve) => { signalLoadStarted = resolve; });
+  const stopWarnings = [];
+  const stoppingService = createObsidianBridgeService({
+    enabled: true, dryRun: false, watch: false,
+    workspaces: [{ workspace_id: canonicalId, agent_id: "main", path: vault }],
+  }, {
+    loadLanceDbRecords: () => new Promise((_, reject) => {
+      rejectLoad = reject;
+      signalLoadStarted();
+    }),
+    logger: { info() {}, warn: (msg) => stopWarnings.push(String(msg)) },
+    mutationPolicyForWorkspace(workspace) {
+      return parseObsidianCommandPlan(["dashboards", "build"], {
+        memoryCtx: { agentId: workspace.agentId, workspaceIdentity: canonicalId },
+        baseDbPath: workspace.path,
+        mode: "apply",
+        allowWrite: true,
+        vaultConfirmed: true,
+        actionConfirmed: true,
+      }).mutationPolicy;
+    },
+  });
+  liveServices.add(stoppingService);
+  const inFlight = stoppingService.rebuildDashboards();
+  inFlight.catch(() => {});
+  await loadStarted;
+  const stopPromise = stoppingService.stop();
+  rejectLoad(new Error(`sensitive note title at ${vault}/secret.md`));
+  await stopPromise;
+  assert.ok(stopWarnings.some((w) => w.includes("active manual task failed during stop")), stopWarnings.join("\n"));
+  assert.ok(stopWarnings.every((w) => !w.includes("sensitive note title") && !w.includes(vault)), `stop() leaked error message: ${stopWarnings.join("\n")}`);
+});
+
+it("N53-4-5 the dashboard rebuild keeps both a named record and a mirror claiming one memory ID", async () => {
+  const { writeFileSync } = await import("node:fs");
+  const vault = makeVault("dashboard-mirror-");
+  const service = createTestService({
+    enabled: true, dryRun: false, watch: false,
+    workspaces: [{ workspace_id: "main", agent_id: "main", path: vault }],
+  }, { logger: { info() {}, warn() {} } });
+  const id = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaa1";
+  const dir = join(vault, "plur1bus/records/sources");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "source.md"), "---\nplur1bus_type: source\nplur1bus_id: source\nmemory_id: " + id + "\n---\n# Source");
+  const file = join(dir, "ref.md");
+  writeFileSync(file, "---\nplur1bus_type: source\nplur1bus_id: ref\nmemoryIds:\n  - " + id + "\n---\n# Ref");
+  await service.rebuildDashboards({ lancedbRecords: [] });
+  assert.match(readFileSync(file, "utf8"), /sources\/source\|/);
+  await service.rebuildDashboards({ lancedbRecords: [memoryRecord(id)] });
+  assert.ok(existsSync(memoryFile(vault, id)));
+  assert.doesNotMatch(readFileSync(file, "utf8"), /sources\/source\||memories\//);
+});
+
+it("N49-5-4 removing the last task refreshes existing dashboards only", async () => {
+  const { writeFileSync, renameSync } = await import("node:fs");
+  const vault = makeVault("dashboard-last-");
+  const service = createTestService({
+    enabled: true, dryRun: false, watch: false,
+    workspaces: [{ workspace_id: "main", agent_id: "main", path: vault }],
+  }, { logger: { info() {}, warn() {} } });
+  const dashboard = join(vault, "plur1bus/dashboards/tasks.md");
+  await service.rebuildDashboards();
+  assert.ok(!existsSync(dashboard));
+  const folder = join(vault, "plur1bus/records/tasks");
+  mkdirSync(folder, { recursive: true });
+  const path = join(folder, "one.md");
+  writeFileSync(path, "---\nplur1bus_type: task\nplur1bus_id: one\nstatus: pending\n---\n# One");
+  await service.rebuildDashboards();
+  assert.match(readFileSync(dashboard, "utf8"), /Records: 1/);
+  renameSync(path, join(vault, "one.saved"));
+  await service.rebuildDashboards();
+  assert.match(readFileSync(dashboard, "utf8"), /Records: 0/);
+});

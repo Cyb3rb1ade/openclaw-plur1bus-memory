@@ -18,13 +18,14 @@ export const MEDIA_ADMIN_METHOD = "plur1bus.media.admin";
 const REEMBED_READ_ACTIONS = new Set([undefined, "report", "status"]);
 const isReembedRead = (request) => request?.operation === "reembed" && REEMBED_READ_ACTIONS.has(request.action);
 const READ_TIMEOUT_MS = "10000";
+const WRITE_TIMEOUT_MS = "600000";
 const INSTANCE_ADMIN_METHOD = "plur1bus.instance.admin";
 const INSTANCE_STATUS_METHOD = "plur1bus.instance.status";
 const PLUGIN_ID = "memory-lancedb-namespaced";
 
 const LIMIT_NAMES = ["maxFileBytes", "maxAudioSeconds", "maxImagePixels", "maxBlobBytes", "maxStoreBytes"];
 const FIELDS = {
-  enable: ["operation", "agent", "mode", "modality", "chatKind", "limits", "evaluatedShadow"],
+  enable: ["operation", "agent", "mode", "modality", "chatKind", "limits", "evaluatedShadow", "sinceMs"],
   disable: ["operation", "agent", "modality", "chatKind"],
   describe: ["operation", "on", "maxPerHour"],
   ffmpeg: ["operation", "action", "path"],
@@ -87,6 +88,7 @@ export function validateMediaRequest(raw) {
       case "enable":
         return optText(raw.agent) && (raw.mode === undefined || raw.mode === "shadow" || raw.mode === "on") && modality(raw.modality) && chatKind(raw.chatKind)
           && (raw.evaluatedShadow === undefined || typeof raw.evaluatedShadow === "boolean")
+          && (raw.sinceMs === undefined || (Number.isSafeInteger(raw.sinceMs) && raw.sinceMs >= 0))
           && (raw.limits === undefined || (Boolean(raw.limits) && typeof raw.limits === "object" && !Array.isArray(raw.limits)
             && Object.entries(raw.limits).every(([key, value]) => LIMIT_NAMES.includes(key) && posInt(value))));
       case "disable":
@@ -141,7 +143,8 @@ export function registerMediaApi({ api, cfg = {}, deps = {}, logger } = {}) {
     }
     // Without a block there is nothing to report: no import, no probe, no directory.
     if (cfg.mediaSpace === undefined || cfg.mediaSpace === null) {
-      return respond(true, { ok: true, configured: false, enabled: false });
+      // Except a block this process stored: it waits for the restart.
+      return respond(true, { ok: true, configured: false, enabled: false, ...(admin?.restartRequired() ? { restartRequired: true } : {}) });
     }
     try {
       const media = await load();
@@ -206,7 +209,7 @@ const word = (value) => {
 const LIMIT_OPTIONS = { maxFileBytes: "maxFileBytes", maxAudioSeconds: "maxAudioSeconds", maxImagePixels: "maxImagePixels", maxBlobBytes: "maxBlobBytes", maxStoreBytes: "maxStoreBytes" };
 const VERB_OPTIONS = {
   status: ["json"], queue: ["agent", "json"], retry: ["agent"], detect: [], canary: ["modality", "store"], bench: [],
-  enable: ["agent", "mode", "modality", "chatKind", "shadowEvaluated", ...Object.keys(LIMIT_OPTIONS)],
+  enable: ["agent", "mode", "modality", "chatKind", "shadowEvaluated", "sinceMs", ...Object.keys(LIMIT_OPTIONS)],
   disable: ["agent", "modality", "chatKind"], describe: ["maxPerHour"], ffmpeg: ["path"], ack: ["kind"], revoke: ["kind"],
   endpoint: ["kind", "embeddingProfile", "model", "modalities", "remove"], purge: ["agent", "olderThan"],
   delete: ["agent", "withText", "listSnapshots"],
@@ -263,7 +266,7 @@ export function planMediaCommand(verb, first, options = {}) {
       return { type: "media", request: { operation: "enable", ...(options.agent ? { agent: word(options.agent) } : {}),
         ...(options.mode ? { mode: word(options.mode) } : {}), ...(options.modality ? { modality: word(options.modality) } : {}),
         ...(options.chatKind ? { chatKind: word(options.chatKind) } : {}), ...(Object.keys(limits).length ? { limits } : {}),
-        ...(options.shadowEvaluated === true ? { evaluatedShadow: true } : {}) } };
+        ...(options.shadowEvaluated === true ? { evaluatedShadow: true } : {}), ...(options.sinceMs !== undefined ? { sinceMs: whole(options.sinceMs) } : {}) } };
     }
     case "disable": none(); return { type: "media", request: { operation: "disable", ...(options.agent ? { agent: word(options.agent) } : {}),
       ...(options.modality ? { modality: word(options.modality) } : {}), ...(options.chatKind ? { chatKind: word(options.chatKind) } : {}) } };
@@ -341,6 +344,7 @@ export function registerMediaCli(root, {
     .option("--modality <name>", "enable, disable: image or audio; canary --store: image or audio")
     .option("--chat-kind <kind>", "enable, disable: direct or group")
     .option("--shadow-evaluated", "enable --mode on: confirm that the shadow counters were evaluated")
+    .option("--since-ms <ms>", "enable, capture on: take media from this time on (default: the moment something is newly taken in)")
     .option("--max-per-hour <n>", "describe on: image descriptions per hour")
     .option("--path <path>", "ffmpeg: absolute path of the binary")
     .option("--kind <kind>", "ack, revoke, endpoint: embedding or description")
@@ -371,9 +375,9 @@ export function registerMediaCli(root, {
   cmd.action(async (verb, first, options) => {
     const send = async (method, params, scope) => {
       const fn = callGateway ?? (await loadOpenClawGatewayRuntime()).callGatewayFromCli;
-      // A read-only re-embedding call waits 10 s instead of 30 s; a gateway that does not answer ends as a clear code, never a hang.
+      // A read-only re-embedding call waits 10 s, everything else 10 min (a switch holds the gate up to 120 s); a gateway that does not answer ends as a clear code, never a hang.
       const readOnly = method === MEDIA_ADMIN_METHOD && isReembedRead(params);
-      const timeout = readOnly ? READ_TIMEOUT_MS : "30000";
+      const timeout = readOnly ? READ_TIMEOUT_MS : WRITE_TIMEOUT_MS;
       if (!readOnly) return fn(method, { timeout, json: true }, params, { progress: false, scopes: [scope] });
       try {
         return await fn(method, { timeout, json: true }, params, { progress: false, scopes: [scope] });

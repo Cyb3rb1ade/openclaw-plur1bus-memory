@@ -15,7 +15,38 @@ import { setCurrent } from "../lib/local-inference/registry.js";
 import { config, flatEmbedder, freshBaseDbPath, principal, seedAndGetId, twoWorkspaceHost, userAgent } from "./helpers/shared-workspace-engine.js";
 import { prepareEngineSharedBase } from "./helpers/win32-shared-owner.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
-import { endpointFor, PROFILE, SHA, startFake } from "./helpers/local-inference-fake.js";
+import { decisionHostHash } from "../lib/decision/url-policy.js";
+import { endpointFor, PROFILE, SHA, unitVector } from "./helpers/local-inference-fake.js";
+
+// Exercise the real instance probes and JSON requests without competing
+// with other test workers for a socket during the 400 ms health check.
+function fakeEndpoint() {
+  const host = "127.0.0.1:8080";
+  const url = `http://${host}`;
+  const requests = [];
+  async function hostFetch(address, init) {
+    const { origin, pathname: path } = new URL(address);
+    if (origin !== url) throw new Error("unexpected endpoint");
+    const body = JSON.parse(init.body ?? "{}");
+    requests.push({ path, body });
+    switch (`${init.method} ${path}`) {
+      case "GET /health": return Response.json({ status: "ok" });
+      case "GET /v1/models": return Response.json({ data: [{ id: "m" }] });
+      case "POST /v1/embeddings":
+        return Response.json({ data: body.input.map((_, index) => ({ index, embedding: unitVector(4, index) })) });
+      default: return Response.json({}, { status: 404 });
+    }
+  }
+  return { url, hostHash: decisionHostHash(host), requests, fetchers: { hostFetch } };
+}
+
+async function startInstance(config, fake) {
+  const runtime = createInstanceRuntime({ config, fetchers: fake.fetchers });
+  setCurrent(runtime);
+  const [probe] = await runtime.probe();
+  assert.equal(probe.ok, true, probe.code);
+  assert.equal(probe.capabilities.embeddings.dimensions, 4);
+}
 
 const TIMEOUT = { timeout: 120_000 };
 const PROBE = { timeoutMs: 400, unhealthyAfter: 2, backoffMs: 100, maxBackoffMs: 400, returnAfter: 2, intervalMs: 1000, deepTtlMs: 600000 };
@@ -28,7 +59,7 @@ afterEach(() => { setCurrent(null); });
 
 describe("engine and the local-inference embedding provider (7.27.0)", () => {
   it("builds its own provider for embedding.provider local-inference and never an OpenAI client", TIMEOUT, async () => {
-    const fake = await startFake();
+    const fake = fakeEndpoint();
     const baseDbPath = freshBaseDbPath("li-");
     const { host } = twoWorkspaceHost(makeTempDir("li-state-"));
     const cfg = { ...config(baseDbPath), embedding: { provider: "local-inference", instance: { profile: "emb-4" } }, localInference: localInference(fake) };
@@ -41,18 +72,15 @@ describe("engine and the local-inference embedding provider (7.27.0)", () => {
       assert.equal(embeddings.identity.provider, "local-inference");
     } finally {
       await engine.close({ budgetMs: 5_000 });
-      await fake.close();
     }
   });
 
   it("captures and recalls through the instance: passage prefix on capture, query prefix on recall, vectors of the profile's width", TIMEOUT, async () => {
-    const fake = await startFake();
+    const fake = fakeEndpoint();
     const baseDbPath = freshBaseDbPath("lic-");
     const { host } = twoWorkspaceHost(makeTempDir("lic-state-"));
     const li = localInference(fake);
-    const runtime = createInstanceRuntime({ config: li });
-    setCurrent(runtime);
-    await runtime.probe();
+    await startInstance(li, fake);
     const cfg = { ...config(baseDbPath), embedding: { provider: "local-inference", instance: { profile: "emb-4" } }, localInference: li };
     const engine = prepareEngineSharedBase(createEngine(host, cfg));
     try {
@@ -65,7 +93,6 @@ describe("engine and the local-inference embedding provider (7.27.0)", () => {
       assert.ok(JSON.stringify(recalled).includes("INSTANCE_SENTINEL"), "the stored memory comes back");
     } finally {
       await engine.close({ budgetMs: 5_000 });
-      await fake.close();
     }
   });
 
@@ -77,13 +104,11 @@ describe("engine and the local-inference embedding provider (7.27.0)", () => {
   });
 
   it("plans a migration to an instance profile: the target provider is the profile's, the probe goes to the instance", TIMEOUT, async () => {
-    const fake = await startFake();
+    const fake = fakeEndpoint();
     const baseDbPath = freshBaseDbPath("lit-");
     const { host } = twoWorkspaceHost(makeTempDir("lit-state-"));
     const li = localInference(fake);
-    const runtime = createInstanceRuntime({ config: li });
-    setCurrent(runtime);
-    await runtime.probe();
+    await startInstance(li, fake);
     const mark = fake.requests.length;
     const engine = prepareEngineSharedBase(createEngine(host, { ...config(baseDbPath), localInference: li }, { internals: { embeddings: flatEmbedder() } }));
     try {
@@ -98,7 +123,6 @@ describe("engine and the local-inference embedding provider (7.27.0)", () => {
       await assert.rejects(engine.admin.reembedding.plan({ id: "migration-unknown", target: { fingerprint: unknown } }), /reembedding target profile is unknown/);
     } finally {
       await engine.close({ budgetMs: 5_000 });
-      await fake.close();
     }
   });
 });

@@ -19,25 +19,25 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { buildUnconfirmedClause } from "../lib/db-adapter.js";
+import { buildUnconfirmedClause } from "../lib/critical-selection.js";
 
 describe("buildUnconfirmedClause", () => {
   it("nutzt das Boolean-Literal bei einer Bool-Spalte", () => {
     const c = buildUnconfirmedClause("Bool");
     assert.match(c, /confirmed = false/);
-    assert.ok(!/confirmed = 0/.test(c), "kein Integer-Literal bei Bool");
+    assert.ok(!/confirmed != 1/.test(c), "kein Integer-Literal bei Bool");
   });
 
   it("nutzt das Integer-Literal bei einer Int64-Spalte", () => {
     const c = buildUnconfirmedClause("Int64");
-    assert.match(c, /confirmed = 0/);
+    assert.match(c, /confirmed != 1/);
     assert.ok(!/confirmed = false/.test(c), "kein Boolean-Literal bei Int64");
   });
 
   it("behandelt weitere numerische Typen wie Integer", () => {
     for (const t of ["Int32", "UInt8", "Float64", "Decimal128(38, 10)"]) {
       const c = buildUnconfirmedClause(t);
-      assert.match(c, /confirmed = 0/, t);
+      assert.match(c, /confirmed != 1/, t);
       assert.ok(!/confirmed = false/.test(c), t);
     }
   });
@@ -61,7 +61,7 @@ describe("buildUnconfirmedClause", () => {
   it("erzeugt nie beide Literale gleichzeitig", () => {
     for (const t of ["Bool", "Int64", "Int32", "Float64"]) {
       const c = buildUnconfirmedClause(t);
-      assert.ok(!(/confirmed = false/.test(c) && /confirmed = 0/.test(c)),
+      assert.ok(!(/confirmed = false/.test(c) && /confirmed != 1/.test(c)),
         `beide Literale bei ${t} — genau das laesst Lance scheitern`);
     }
   });

@@ -15,6 +15,7 @@ import { buildMaintenanceNudges, appendConflictLog, buildConflictSummaryFromLog,
 import { createRuntimeRerankerProvider } from "../engine/providers/runtime-reranker.js";
 import { selectSemanticDiscoveryWorkspaces } from "../engine/runtime/semantic-discovery.js";
 import { dbg, setPluginLogger } from "../engine/runtime/debug-log.js";
+import { describeError } from "../lib/log-redact.js";
 
 describe("index.js re-exports the engine's bindings", () => {
   it("identity-equal for every moved public name", () => {
@@ -25,8 +26,9 @@ describe("index.js re-exports the engine's bindings", () => {
   it("dbg logs through the logger setPluginLogger installed", () => {
     const seen = [];
     setPluginLogger({ debug: (m) => seen.push(m) });
-    dbg(new Error("probe"), "scope");
-    assert.deepEqual(seen, ["[plur1bus] scope: probe"]);
+    dbg("probe", "scope");
+    dbg(new Error("secret"), "scope");
+    assert.deepEqual(seen, ["[plur1bus] scope: probe", `[plur1bus] scope: ${describeError(new Error("secret"))}`]);
     setPluginLogger(null);
   });
 });

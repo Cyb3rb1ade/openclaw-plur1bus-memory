@@ -67,6 +67,15 @@ describe("free local BGE reranker fallback", () => {
     assert.deepStrictEqual(mod.calls, []);
   });
 
+  it("N63-A-2 names the replacement for the model the wizard offered, which is no reranker model for Transformers.js", async () => {
+    const mod = fakeTransformers({});
+    await assert.rejects(
+      prepareLocalRerankerPipelineOptions(mod, { model: "mixedbread-ai/mxbai-rerank-base-v2" }),
+      /mxbai-rerank-base-v2 is not a sequence classifier.*onnx\/model.*use woxpas-ai/,
+    );
+    assert.deepStrictEqual(mod.calls, []);
+  });
+
   it("accepts the pinned export's real one-label config when num_labels is omitted", async () => {
     const mod = fakeTransformers({
       architectures: ["XLMRobertaForSequenceClassification"],

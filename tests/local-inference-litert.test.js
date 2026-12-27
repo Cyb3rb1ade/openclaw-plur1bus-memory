@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
-import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -115,7 +115,7 @@ test("output filter: the status carries counts only and the ring buffer stays bo
 
 const MODEL_BYTES = "litert-model-bytes";
 const FAKE_MODEL = { id: "embeddinggemma2-litertlm", model: "fixture", file: "m.litertlm", size: MODEL_BYTES.length, sha256: sha(MODEL_BYTES),
-  alias: "embeddinggemma2", requestModel: "embeddinggemma2,cpu", url: "https://example.invalid/m.litertlm" };
+  purpose: "embedding", alias: "embeddinggemma2", requestModel: "embeddinggemma2,cpu", url: "https://example.invalid/m.litertlm" };
 const fakeModels = id => (id === FAKE_MODEL.id ? FAKE_MODEL : null);
 const PY_OK = JSON.stringify({ v: [3, 12], m: "x86_64", s: "Linux", g: "glibc 2.39" });
 
@@ -125,6 +125,7 @@ function installer(t, overrides = {}) {
   const run = async (file, args, options) => {
     calls.push({ file, args, env: options.env });
     const home = options.env.HOME;
+    overrides.step?.(args);
     if (args.includes("-c")) return { stdout: overrides.python ?? PY_OK };
     if (args.includes("venv")) {
       const venv = args[args.length - 1];
@@ -226,6 +227,48 @@ test("installer: a model that differs after the import is removed and reported",
   const done = await (await install.install({ model: FAKE_MODEL.id, python: "/usr/bin/python3.12", wheelDir: "/w" })).done;
   assert.equal(done.state, "failed");
   assert.equal(done.errorCode, "sha256_mismatch");
+});
+
+const REQUEST = { model: FAKE_MODEL.id, python: "/usr/bin/python3.12", wheelDir: "/w" };
+const built = calls => calls.filter(call => call.args.includes("venv")).length;
+
+test("N58-C-7: a damaged state file does not lock the slot: install and remove replace it", async () => {
+  for (const damaged of ["", "{", "[]", '{"schemaVersion":2,"models":{}}']) {
+    const { install, stateRoot } = installer(null);
+    const state = join(stateRoot, "_local-inference", "_litert", "state.json");
+    assert.equal((await (await install.install(REQUEST)).done).state, "ready");
+    writeFileSync(state, damaged);
+    assert.notEqual(install.status(FAKE_MODEL.id).state, "ready");
+    assert.equal((await (await install.install(REQUEST)).done).state, "ready", damaged);
+    writeFileSync(state, damaged);
+    await install.remove(FAKE_MODEL.id);
+    assert.equal(install.status(FAKE_MODEL.id).state, "missing", damaged);
+  }
+});
+
+test("N58-C-8: an environment whose python is gone is not ready, and the next install builds a new one", async () => {
+  const { install, stateRoot, calls } = installer(null);
+  await (await install.install(REQUEST)).done;
+  const python = join(stateRoot, "_local-inference", "_litert", "venv", "bin", "python");
+  rmSync(python);
+  assert.deepEqual([install.status(FAKE_MODEL.id).state, install.status(FAKE_MODEL.id).errorCode], ["failed", "artifact_invalid"]);
+  assert.equal((await (await install.install(REQUEST)).done).state, "ready");
+  assert.equal(built(calls), 2);
+  await install.remove(FAKE_MODEL.id);
+  await (await install.install(REQUEST)).done;
+  assert.equal(built(calls), 2, "an intact environment is kept");
+});
+
+test("N58-C-8: a rebuild that failed halfway is not taken for the environment of before", async () => {
+  let fail = false;
+  const { install, stateRoot, calls } = installer(null, { step: (args) => { if (fail && args.includes("check")) throw new Error("exit 1"); } });
+  await (await install.install(REQUEST)).done;
+  rmSync(join(stateRoot, "_local-inference", "_litert", "venv", "bin", "python"));
+  fail = true;
+  assert.equal((await (await install.install(REQUEST)).done).errorCode, "pip_check_failed");
+  fail = false;
+  assert.equal((await (await install.install(REQUEST)).done).state, "ready");
+  assert.equal(built(calls), 3);
 });
 
 // --- supervisor: media and vision slots ---------------------------------------------------------------------------------
@@ -528,4 +571,55 @@ test("off parity at runtime: configuring and reconciling without a media slot ne
   assert.ok(!Object.keys(process.env).includes("LITERT_LOADED"));
   // No handle was created: stop() resolves without ever touching an installer.
   await controller.stop();
+});
+
+test("vision requires image description at startup, manual start and reload", async () => {
+  const f = controllerFixtures();
+  f.preparation.status = () => ({ state: "ready" });
+  const vision = { model: "gemma4-e2b-q4_0", mmproj: "gemma4-e2b-mmproj-q8_0", run: true };
+  const localInference = { local: { threads: 2, slots: { vision } } };
+  const writer = writerOf(localInference);
+  const controller = createInstanceController({ cfg: { localInference }, supervisor: f.supervisor, preparation: f.preparation });
+  const selected = () => f.selects.findLast(([slot]) => slot === "vision")[1];
+  controller.reconcile();
+  assert.equal(selected(), null);
+  for (const operation of ["start", "restart"]) {
+    assert.equal((await controller.apply({ operation, slot: "vision" }, writer)).code, "not_ready");
+  }
+  controller.replaceConfig({ localInference, mediaSpace: { describe: { enabled: true } } });
+  assert.equal(selected().model, vision.model);
+  controller.replaceConfig({ localInference, mediaSpace: { describe: { enabled: false } } });
+  assert.equal(selected(), null);
+});
+
+test("the managed media profile in use is protected by artifact hash until the slot stops", async () => {
+  const f = controllerFixtures({ mediaReady: true });
+  const model = "embeddinggemma2-litertlm";
+  const profile = { id: "local-media", model: "embeddinggemma2", backend: "litert-lm", dimensions: 4, pooling: "mean",
+    artifactSha256: litertCatalogModel(model).sha256, media: { modalities: ["image"] } };
+  const localInference = { embeddingProfiles: [profile], local: { threads: 2, slots: { media: { model, run: true } } } };
+  const writer = writerOf(localInference);
+  const controller = createInstanceController({ cfg: { localInference }, supervisor: f.supervisor, preparation: f.preparation, litert: f.litert });
+  controller.reconcile();
+  assert.equal(f.selects.findLast(([slot]) => slot === "media")[1].profileId, profile.id);
+  const remove = () => controller.apply({ operation: "profile-remove", id: profile.id }, writer);
+  assert.equal((await remove()).code, "instance_in_use");
+  assert.ok((await controller.apply({ operation: "stop", slot: "media" }, writer)).ok);
+  assert.equal((await remove()).code, "profile_removed");
+});
+
+test("the media slot rejects a pinned chat artifact before download or selection", async (t) => {
+  const f = controllerFixtures({ mediaReady: true });
+  const model = "gemma4-e2b-litertlm";
+  const localInference = { local: { threads: 2, slots: { media: { model, run: true } } } };
+  const writer = writerOf(localInference);
+  const controller = createInstanceController({ cfg: { localInference }, supervisor: f.supervisor, preparation: f.preparation, litert: f.litert });
+  controller.reconcile();
+  assert.equal(f.selects.findLast(([slot]) => slot === "media")[1], null);
+  for (const operation of ["install", "start"]) {
+    assert.equal((await controller.apply({ operation, slot: "media" }, writer)).code, "invalid_model");
+  }
+  assert.deepEqual(f.litertCalls, []);
+  const { install } = installer(t, { models: litertCatalogModel });
+  await assert.rejects(install.install({ model }), { code: "invalid_model" });
 });

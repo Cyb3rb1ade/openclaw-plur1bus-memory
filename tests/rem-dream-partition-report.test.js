@@ -10,23 +10,41 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { describeRemPartitionRun } from "../lib/dreaming/rem-dream.js";
+import { shortHash } from "../lib/log-redact.js";
 
 describe("describeRemPartitionRun", () => {
-  it("überträgt Grund, Zähler und Run-Key eines übersprungenen Laufs", () => {
-    assert.deepEqual(describeRemPartitionRun({
+  it("überträgt Grund, Zähler und gehashten Run-Key eines übersprungenen Laufs", () => {
+    const rawKey = "rem:workspace-dir:v1:/secret/path:a:k:2026-W35";
+    const summary = describeRemPartitionRun({
       scope: "workspace",
-      result: { skipped: true, reason: "too_few_memories", count: 0, runKey: "rem:w:a:k:2026-W35" },
-    }), { scope: "workspace", skipped: true, reason: "too_few_memories", count: 0, runKey: "rem:w:a:k:2026-W35" });
+      result: { skipped: true, reason: "too_few_memories", count: 0, runKey: rawKey },
+    });
+    assert.deepEqual(summary, {
+      scope: "workspace",
+      skipped: true,
+      reason: "too_few_memories",
+      count: 0,
+      runKeyHash: shortHash(rawKey),
+    });
+    assert.equal("runKey" in summary, false);
   });
 
   it("meldet einen Lauf mit Report als nicht übersprungen und nennt die Musterzahl", () => {
-    assert.deepEqual(describeRemPartitionRun({
+    const rawKey = "rem:user:telegram:55500111:a:k:2026-W35";
+    const summary = describeRemPartitionRun({
       scope: "agent-private",
       result: {
-        report: { runKey: "rem:a:a:k:2026-W35", weekOf: "2026-W35", patternsFound: 2, narrative: "…", aclBindings: {} },
+        report: { runKey: rawKey, weekOf: "2026-W35", patternsFound: 2, narrative: "…", aclBindings: {} },
         trends: [],
       },
-    }), { scope: "agent-private", skipped: false, runKey: "rem:a:a:k:2026-W35", patternsFound: 2 });
+    });
+    assert.deepEqual(summary, {
+      scope: "agent-private",
+      skipped: false,
+      runKeyHash: shortHash(rawKey),
+      patternsFound: 2,
+    });
+    assert.equal("runKey" in summary, false);
   });
 
   it("lässt fehlende oder falsch typisierte Felder weg statt zu raten", () => {

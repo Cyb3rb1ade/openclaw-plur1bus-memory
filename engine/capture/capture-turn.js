@@ -8,22 +8,19 @@
  * arrives in the context object.
  */
 
-import { randomUUID } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { deriveBudgetedSignal, isAbortError, isBudgetExhaustion, raceAbort, throwIfAborted } from "../../lib/abort.js";
-import { captureSourceFromProvenance, categorizeMemoryWithReason } from "../../lib/categorize.js";
-import { lightDream, writeLightDreamToVault } from "../../lib/dreaming/light-dream.js";
-import { lightDreamIdentity } from "./light-dream-identity.js";
+import { categorizeMemoryWithReason } from "../../lib/categorize.js";
 import { classifySensitivityByRules } from "../../lib/sensitivity.js";
-import { recordLightDreamRun } from "../../lib/dreaming/dreaming-status-provider.js";
 import { serializeEmotionalValence } from "../../lib/emotion.js";
 import { filterAlreadyEpisoded, mergeEpisodedTurnIds, resolveWatermarkAdvance } from "../../lib/episode-watermark.js";
 import { extractEpisodesWithState, writeEpisodeToVault } from "../../lib/episodes.js";
 import { decideEpistemicStatusForCapture, isExplicitTurnTaint } from "../../lib/epistemic-capture.js";
+import { findHostAgent } from "../../lib/featureModels.js";
 import { IMPORTANCE_STATUS } from "../../lib/importance-status.js";
 import { runReflectionJob } from "../../lib/jobs/reflection-job.js";
-import { withLlmCallContext } from "../../lib/llm-result-cache.js";
 import { isLlmRouteAvailable } from "../../lib/llm-router.js";
 import { expandForCapture, expandForCaptureDecided } from "../../lib/memory-chunking.js";
 import { withLiveDecisionConfig } from "../../lib/decision/config.js";
@@ -31,10 +28,11 @@ import { createClientChunkDecider } from "../../lib/jev-chunk-decider.js";
 import { createDecisionClient } from "../../lib/decision/client.js";
 import { chunkingModeAuto, decisionModelAllowsJev } from "../../lib/setup/experience-levels.js";
 import { applyDynamicsDefaults } from "../../lib/memory-dynamics.js";
-import { buildEdgesForSession, buildEpisodeAnchorEdges, createGraphMetrics, extractGraphSignals, readBoundGraph, writeGraphConstellationReport } from "../../lib/memory-graph.js";
+import { buildEdgesForSession, canonicalGraphOwnership, createGraphMetrics, extractGraphSignals, readBoundGraph, writeGraphConstellationReport } from "../../lib/memory-graph.js";
+import { chatContextFromSessionKey } from "../../lib/recall-context.js";
 import { resolveMemoryRequestContext } from "../../lib/memory-request-context.js";
 import { shouldTriggerReflection } from "../../lib/meta-cognition.js";
-import { createNeoStore, isInjectedContextText, turnEventsFromMessages, turnIdentityParams } from "../../lib/neo-arch.js";
+import { createNeoStore, isInjectedContextText, turnEventsFromMessages, turnIdentityParams, writeNeoPatiently } from "../../lib/neo-arch.js";
 import { graphEdgeExistenceIndex } from "../../lib/graph-edge-index.js";
 import { captureTurnReminders, reminderCaptureJobTimeoutMs } from "./reminder-capture.js";
 import { saveReminder } from "../../lib/reminder-store.js";
@@ -42,16 +40,20 @@ import { reminderTurnSession } from "../../lib/reminder-visibility.js";
 import { classifyCaptureSource, DEFAULT_CAPTURE_TIMEOUT_MS, isBackgroundTurn, shouldSkipAutoCaptureForInternalTurn } from "../../lib/runtime-scheduler.js";
 import { isWorkspaceSubagent } from "../../lib/chat-model.js";
 import { normalizeMemorySessionKey } from "../../lib/query-echo.js";
-import { sourceMessageIdForCapture } from "../../lib/source-message-id.js";
+import { foreignCaptureSource, hasCapturePeer, sourceMessageIdForCapture } from "../../lib/source-message-id.js";
 import { isContentFreeHostEnvelope } from "../../lib/recall-quality.js";
 import { applyContextualEmbeddingHeader, buildContextualEmbeddingHeader, EMBEDDING_CONTEXT_VERSION, isContextualEmbeddingMode, prepareEmbeddingText, safeSliceUtf16 } from "../../lib/embedding-text.js";
 import { extractGroupSessionLocation, extractGroupSpeakerContext, groupAddressingByMessage, groupSpeakerBody, groupSpeakerKey, groupSpeakerPrefix } from "../../lib/group-speaker-context.js";
 import { safeDebug, trySafeWarn } from "../../lib/safe-logging.js";
-import { appendDestructiveOpLog } from "../../lib/sql-safety.js";
+import { checkAccess } from "../../lib/acl-middleware.js";
+import { withMemoryWriteLock } from "../../lib/memory-write-lock.js";
+import { appendDestructiveOpLog, readLoggedEvents, resolveInside } from "../../lib/sql-safety.js";
 import { extractMediaOutputIds, stripMediaOutputIdToken } from "../../lib/speaker-segment-schema.js";
-import { enqueuePostTurnWork } from "../../lib/post-turn-queue.js";
-import { createPostTurnWorkers, postTurnContext, shouldDeferPostTurnLlm } from "./post-turn-work.js";
-import { describeError } from "../../lib/log-redact.js";
+import { enqueuePostTurnWork, wantsPostTurnWork } from "../../lib/post-turn-queue.js";
+import { chainPostTurn, commitPostTurn, createPostTurnWorkers, postTurnContext, postTurnStore, shouldDeferPostTurnLlm } from "./post-turn-work.js";
+import { describeError, shortHash } from "../../lib/log-redact.js";
+import { TimeoutError } from "../../lib/with-timeout.js";
+import { sliceUtf16Safe, toWellFormedText } from "../../lib/text-utils.js";
 
 /** Maximum simultaneous duplicate checks per captured turn (7.26.1). */
 export const DEDUP_CHECK_CONCURRENCY = 4;
@@ -127,18 +129,25 @@ const CAPTURE_URL_PATTERN = /https?:\/\/[^\s]{10,}/;
 // siblings. Waiters hold no keys, so overlapping turns cannot deadlock.
 const activeSourceWrites = new Map();
 
-async function reserveCaptureSources(db, prepared, signal) {
+async function reserveCaptureSources(db, prepared, signal, session) {
   const keys = new Set();
+  const idless = new Set();
   for (const item of prepared) {
-    if (item.ok && item.it.sourceMessageId) {
-      keys.add(JSON.stringify([db.dbPath ?? "", item.it.sourceMessageId]));
+    if (!item.ok) continue;
+    const { sourceMessageId, role, attribution, text } = item.it;
+    const add = (target, source) => target.add(JSON.stringify([db.dbPath ?? "", source]));
+    if (sourceMessageId) add(keys, sourceMessageId);
+    // The same long message can be shortened differently in two turns. A message with
+    // an ID only waits for a turn that is storing its text without one.
+    for (const value of session ? [text, item.text] : []) {
+      add(sourceMessageId ? idless : keys, [session, role, attribution?.speakerKey || "", value]);
     }
   }
   if (!keys.size) return;
   for (;;) {
     throwIfAborted(signal);
     const waiting = new Set();
-    for (const key of keys) {
+    for (const key of [...keys, ...idless]) {
       if (activeSourceWrites.has(key)) waiting.add(activeSourceWrites.get(key));
     }
     if (!waiting.size) break;
@@ -152,23 +161,97 @@ async function reserveCaptureSources(db, prepared, signal) {
   };
 }
 
+/** What rows of this original text carry as `evidenceQuote`; 7.29.3 cut it without regard to emoji. */
+const originalQuotes = text => [...new Set([sliceUtf16Safe(text, 0, 200), text.slice(0, 200)].map(toWellFormedText))];
+
+/** What rows of this original text carry as `sourceTextHash` if they are stored shortened. */
+const sourceTextHash = text => createHash("sha256").update(toWellFormedText(text)).digest("hex");
+
+// The host can stamp a message in the run and again when it writes the transcript.
+const MESSAGE_TIME_SKEW_MS = 5_000;
+
+// Whether a row can stem from the message `msg`: it was written after it, and no
+// message of `rivals` (the same text) can have written it as well.
+// In doubt the message is stored: a double can be repaired, a lost message cannot.
+function isRowOf(row, msg, rivals) {
+  const writtenAfter = ({ timestamp }, undated) => {
+    const at = typeof timestamp === "string" ? Date.parse(timestamp) : timestamp;
+    return Number.isFinite(at) ? Number(row.createdAt) + MESSAGE_TIME_SKEW_MS >= at : undated;
+  };
+  return writtenAfter(msg, false) && !rivals.some(rival => writtenAfter(rival, true));
+}
+
+/**
+ * Reads which run a message of the history belongs to and when it was said.
+ * @param {object[]} history Messages in chronological order.
+ * @param {string} turnId Run that is being captured.
+ * @returns {(msg: object, now: number) => {runs: string[], at: number, current: boolean, prompt: object|undefined}}
+ *   `runs`: the known run IDs, as in `sourceTurnId` of a row; `current`: from the last user message on;
+ *   `prompt`: the user message before an answer.
+ */
+function messageRuns(history, turnId) {
+  const lastUser = history.findLastIndex(msg => msg?.role === "user");
+  const places = new Map();
+  let prompt;
+  history.forEach((msg, index) => {
+    if (msg?.role === "user") prompt = msg;
+    places.set(msg, { prompt, current: index >= lastUser });
+  });
+  return (msg, now) => {
+    const { prompt, current = false } = places.get(msg) ?? {};
+    const own = msg.__openclaw?.runId || String(msg.idempotencyKey ?? "").match(/^(.+):user$/)?.[1];
+    const at = typeof msg.timestamp === "string" ? Date.parse(msg.timestamp) : msg.timestamp;
+    return {
+      prompt, current, runs: [own, current && turnId].filter(Boolean),
+      // Without a usable time a message of an earlier run counts as old, one of this run as new.
+      at: Number.isFinite(at) && at <= now + MESSAGE_TIME_SKEW_MS ? at : current ? Infinity : -Infinity,
+    };
+  };
+}
+
+/**
+ * Assigns every stored row to one message at most: to the one whose ID or run
+ * it carries, else to one it was written after.
+ * @param {Array<{id: string, runs: string[], at: number, current: boolean}>} messages Messages with the same text.
+ * @param {object[]} rows Rows with this text.
+ * @returns {object[]} Messages without a row.
+ */
+function unprovenMessages(messages, rows) {
+  const free = [...rows];
+  // A row in doubt belongs to an earlier run. Among these messages the latest has the fewest rows to choose from.
+  let open = [...messages].sort((a, b) => a.current - b.current || b.at - a.at || 0);
+  for (const fits of [
+    (row, { id }) => id && row.sourceMessageId === id,
+    (row, { runs }) => runs.includes(row.sourceTurnId),
+    (row, { at }) => Number(row.createdAt) + MESSAGE_TIME_SKEW_MS >= at,
+  ]) {
+    open = open.filter(message => {
+      const index = free.findIndex(row => fits(row, message));
+      if (index >= 0) free.splice(index, 1);
+      return index < 0;
+    });
+  }
+  return open;
+}
+
 /**
  * Extract the individual text and attachment items the capture can store.
  * @param {object} msg Host transcript message.
  * @param {Set<string>} [mediaOutputIds] Collector for media output references.
  * @param {string} [sourceMessageId] Proven origin of the entire host message.
+ * @param {string} [sessionKey] Current session for provenance checks.
  * @returns {object[]} Items before capture filtering, shortening and chunking.
  */
-export function captureMessageItems(msg, mediaOutputIds, sourceMessageId = "") {
+export function captureMessageItems(msg, mediaOutputIds, sourceMessageId = "", sessionKey = "") {
   const role = msg?.role;
   if (role !== "user" && role !== "assistant") return [];
   const isUser = role === "user";
-  const messageSource = isUser ? captureSourceFromProvenance(msg.provenance || msg.inputProvenance) : null;
+  const messageSource = isUser ? foreignCaptureSource(msg, sessionKey) : null;
   const itemMeta = { role, messageSource, msg, sourceMessageId };
   const items = [];
   const addText = (text) => {
     if (typeof text !== "string" || text.length <= 20) return;
-    const sourceUrl = isUser ? (text.match(CAPTURE_URL_PATTERN)?.[0].slice(0, 500) || "") : "";
+    const sourceUrl = isUser ? sliceUtf16Safe(text.match(CAPTURE_URL_PATTERN)?.[0] || "", 0, 500) : "";
     if (mediaOutputIds) extractMediaOutputIds(text).forEach((id) => mediaOutputIds.add(id));
     items.push({ ...itemMeta, text: stripMediaOutputIdToken(text), isUserUrl: isUser && !!sourceUrl, sourceUrl });
   };
@@ -207,7 +290,7 @@ export function captureMessageItems(msg, mediaOutputIds, sourceMessageId = "") {
  */
 export function contextLeadTextOf(msg) {
   if (!msg || !["user", "assistant"].includes(msg.role)) return "";
-  if (captureSourceFromProvenance(msg.provenance || msg.inputProvenance)) return "";
+  if (foreignCaptureSource(msg)) return "";
   const texts = captureMessageItems(msg, null, "")
     .filter((item) => !item.isUserUrl || item.sourceUrl)
     .map((item) => item.text);
@@ -277,6 +360,7 @@ export function createTurnCapture(ctx) {
     flashbulbEncodingEnabled,
     generateSummary,
     getNeoStore,
+    retrievalStoresFor,
     halfLifeOverrides,
     host,
     jobs = null,
@@ -296,7 +380,6 @@ export function createTurnCapture(ctx) {
     neoRoot,
     neoWorkerRuntime,
     neoWorkspaceAliases,
-    noteTableWrite = null,
     personaVoiceLlmCfg,
     pool,
     rememberNeoWorkspace,
@@ -329,7 +412,7 @@ export function createTurnCapture(ctx) {
   const jevChunkCfg = cfg?.captureChunkingJev || {};
   // 7.26.0: ab der Stufe "accurate" waehlt die Stufe den Modus "automatisch", wenn
   // der Schluessel nicht ausdruecklich gesetzt ist und das Decision-Modell
-  // verfuegbar ist (Schluessel da, globale Wahl nicht "parser"/"local").
+  // verfuegbar ist (globale Wahl nicht "off"/"parser", Route vorhanden).
   // Ohne Stufe bleibt es beim bisherigen Verhalten. Der Entscheider wird auch ohne
   // Stufe gebaut (billig, kein Netz bis zum Aufruf), damit ein Wechsel von Ungewaehlt
   // auf eine Stufe sofort greift; ob er genutzt wird, entscheidet chunkModeAuto je Turn.
@@ -461,7 +544,6 @@ export function createTurnCapture(ctx) {
     // Gilt auch bei ausdruecklich abgeschaltetem merging.enabled: der Job laeuft unter
     // aware/accurate nicht und wuerde die Episoden nie abarbeiten.
     const postTurnJobOffByLevel = Boolean(experienceGate) && !experienceGate.job(agentId, "post-turn-refine");
-    const skillMinerOn = xp("skillMiner", skillMinerEnabled);
     const neoOn = xp("neo", neoEnabled);
     const metaCognitionOn = xp("metaCognition", metaCognitionEnabled);
     const chunkModeAuto = chunkingModeAuto(experienceGate, cfg, agentId);
@@ -545,6 +627,10 @@ export function createTurnCapture(ctx) {
       // Jetzt laeuft er nach der Erfassung mit dem, was uebrig bleibt.
       const captureSessionKey = normalizeMemorySessionKey(hookCtx?.sessionKey || event?.sessionKey);
       const ctxChatType = String(event?.chatType || hookCtx?.chatType || "").toLowerCase();
+      const sessionKind = chatContextFromSessionKey(captureSessionKey).kind;
+      const kinds = [ctxChatType, sessionKind, memoryCtx?.chatKind];
+      const isGroupSession = kinds.some(kind => ["group", "supergroup", "channel"].includes(kind));
+      const isDirectSession = !isGroupSession && kinds.some(kind => ["direct", "private", "dm"].includes(kind));
       const contextOrigin = String(event?.origin || event?.source || hookCtx?.origin || hookCtx?.source || "").toLowerCase();
       const contextKind = String(event?.kind || event?.type || hookCtx?.kind || hookCtx?.type || "").toLowerCase();
       const cronCapture = contextOrigin === "cron" || contextKind === "cron";
@@ -568,8 +654,7 @@ export function createTurnCapture(ctx) {
       }
       let hostAgent;
       try {
-        const agents = (host.runtime?.config?.current?.() || host.config?.())?.agents?.list;
-        hostAgent = Array.isArray(agents) ? agents.find(entry => entry?.id === agentId) : undefined;
+        hostAgent = findHostAgent(host.runtime?.config?.current?.() || host.config?.(), agentId);
       } catch (error) {
         safeDebug(host.logger, "auto-capture.group-speaker-agent", error);
       }
@@ -579,12 +664,16 @@ export function createTurnCapture(ctx) {
       };
       const addressing = event.success && !cronCapture ? groupAddressingByMessage(messages, {
         sessionKey: captureSessionKey,
-        chatType: ctxChatType,
+        chatType: isDirectSession ? "direct" : ctxChatType,
         names: [hookCtx?.agentName, hostAgent?.name, hostAgent?.identity?.name],
         hostFacts: opts.groupAddressFacts,
         runStartedAt,
       }) : new Map();
       let runNeoEmbeddingDrain = null;
+      // Journal and episodes must build their turn IDs from the same tags.
+      let turnTags = null;
+      // The history as it was first reported: a CLI transcript splits an answer.
+      let history = messages;
       if (neoOn) {
         try {
           const neoWorkspaceKey = rememberNeoWorkspace(hookCtx, event);
@@ -596,12 +685,22 @@ export function createTurnCapture(ctx) {
             runner: event?.runner || event?.provider || "",
             background,
           };
+          const turnIdentity = turnIdentityParams(event, hookCtx, neoWorkspaceKey);
+          if (messages.length && turnIdentity.sessionKey) {
+            try {
+              ({ messages: history, turnTags } = await neoStore.trackTurnHistory(turnIdentity, messages, { background }));
+            } catch (historyErr) {
+              host.logger.warn(`plur1bus-neo: turn history not recorded (messages=${messages.length}): ${describeError(historyErr)}`);
+              // The next run comes to the same result and records it.
+              ({ messages: history, turnTags } = await neoStore.trackTurnHistory(turnIdentity, messages, { background, record: false }));
+            }
+          }
           // 7.21.4: Zaehler ohne synchrone Sperre im Main-Thread (wie
           // before_prompt_build seit 7.12.30); das Watermark weiter unten
           // bleibt synchron, der naechste Lauf liest es.
           if (typeof neoStore.recordHookAsync === "function") {
             neoStore.recordHookAsync("agent_end", neoHookMeta)
-              .catch((hookErr) => host.logger.debug(`plur1bus-neo: agent_end hook record skipped: ${String(hookErr?.message || hookErr)}`));
+              .catch((hookErr) => host.logger.debug(`plur1bus-neo: agent_end hook record skipped: ${describeError(hookErr)}`));
           } else {
             neoStore.recordHook("agent_end", neoHookMeta);
           }
@@ -616,7 +715,7 @@ export function createTurnCapture(ctx) {
             runId: snapshotNeoString(event?.runId),
             runner: snapshotNeoString(event?.runner),
             provider: snapshotNeoString(event?.provider),
-            messages: snapshotNeoMessages(messages, addressing),
+            messages: snapshotNeoMessages(history, addressing),
           };
           const neoCtx = {
             agentId,
@@ -630,6 +729,7 @@ export function createTurnCapture(ctx) {
             runId: snapshotNeoString(hookCtx?.runId),
             captureSource: captureSource || "",
             turnTainted: isExplicitTurnTaint(hookCtx?.turnTainted) || isExplicitTurnTaint(event?.turnTainted),
+            turnTags,
           };
           const neoResult = await neoWorkerRuntime.runNeoAgentEnd(neoEvent, neoCtx, {
             rootDir: neoRoot,
@@ -682,7 +782,7 @@ export function createTurnCapture(ctx) {
           if (isBudgetExhaustion(neoErr, signal)) {
             host.logger.warn(`plur1bus-neo: worker capture exceeded its ${neoAgentEndBudgetMs}ms budget (kalter Store?) — die Erfassung laeuft weiter, Neo holt beim naechsten Turn auf`);
           } else {
-            host.logger.warn(`plur1bus-neo: worker capture failed: ${String(neoErr)}`);
+            host.logger.warn(`plur1bus-neo: worker capture failed: ${describeError(neoErr)}`);
           }
         }
       }
@@ -698,7 +798,10 @@ export function createTurnCapture(ctx) {
       // await ist hier zwingend: ohne es liefe das finally unten los,
       // waehrend die Erfassung noch laeuft — genau die Gleichzeitigkeit,
       // die dieser Umbau beseitigen soll.
-      return await pool.withDb(agentId, async (db) => {
+      const graphTimeoutSettlements = [];
+      let captureResult;
+      try {
+      captureResult = await pool.withDb(agentId, async (db) => {
       // Engine.capture (opts.report) must know whether the pipeline got as far
       // as storing: an abort or failure before that point is swallowed below,
       // and the replay guard must not record such a turn (Q3, E4 Task 5).
@@ -715,15 +818,33 @@ export function createTurnCapture(ctx) {
         // tries again, rather than storing a second copy now.
         for (const staleId of Array.isArray(opts.staleRowIds) ? opts.staleRowIds : []) {
           throwIfCaptureAborted();
-          if (!(await db.getById(staleId))) continue;
-          await db.delete(staleId);
-          appendDestructiveOpLog(hookCtx?.workspaceDir, {
-            event: "memory.deleted",
-            source: "capture_replay_rollback",
-            agentId,
-            memoryId: staleId,
-            runId: event?.runId ?? null,
-            timestamp: new Date().toISOString(),
+          await withMemoryWriteLock([db.writeKey?.(staleId) || staleId], async () => {
+            const row = await db.getById(staleId);
+            const dir = hookCtx?.workspaceDir || memoryCtx?.workspaceDir;
+            const op = { source: "capture_replay_rollback", agentId, memoryId: staleId, runId: event?.runId ?? null };
+            const audit = event => {
+              if (!appendDestructiveOpLog(dir, { ...op, event, timestamp: Date.now() })) throw new Error("Capture rollback audit unavailable");
+            };
+            if (!row) {
+              // A prior rollback may have died between delete and audit.
+              const file = resolveInside(dir, ".adaptive-learning", "destructive-ops.jsonl");
+              if (existsSync(file)) {
+                const last = readLoggedEvents(file, staleId, host.logger).findLast(e => Object.keys(op).every(k => op[k] === e[k]));
+                if (last?.event === "memory.delete_pending") audit("memory.deleted");
+              }
+              return;
+            }
+            if (row.storedBy !== agentId || row.sessionKey !== captureSessionKey
+                || row.sourceTurnId !== (event.turnId || event.runId || "") || (row.status && row.status !== "active")) {
+              throw new Error("Capture rollback ownership changed");
+            }
+            audit("memory.delete_pending");
+            try {
+              await db.delete(staleId);
+            } catch (error) {
+              if ((await waitForTimeoutSettlement(error)).status !== "fulfilled" || await db.getById(staleId)) throw error;
+            }
+            audit("memory.deleted");
           });
           host.logger.info(`memory-lancedb-namespaced: removed row ${staleId} of an unsettled earlier capture of this turn for agent=${agentId}`);
         }
@@ -734,10 +855,15 @@ export function createTurnCapture(ctx) {
         const mediaOutputIds = new Set();
         const transcriptSources = await opts.resolveTranscriptSources?.(event.messages, hookCtx);
         throwIfCaptureAborted();
-        for (const msg of event.messages) {
+        const reported = new Set(event.messages);
+        const replaySession = hasCapturePeer(captureSessionKey, agentId) ? captureSessionKey : "";
+        for (const msg of history) {
+          // A rejoined answer has no message ID, only its text. Outside a session
+          // of a single chat that is weak evidence; there its own run stored it.
+          if (!reported.has(msg) && !replaySession) continue;
           const sourceMessageId = sourceMessageIdForCapture(msg, {agentId, sessionKey: captureSessionKey})
             || transcriptSources?.get(msg) || "";
-          items.push(...captureMessageItems(msg, mediaOutputIds, sourceMessageId));
+          items.push(...captureMessageItems(msg, mediaOutputIds, sourceMessageId, captureSessionKey));
         }
 
         // Systemisch injizierten Kontext (Recall-Blöcke, Status-Reminder,
@@ -757,10 +883,6 @@ export function createTurnCapture(ctx) {
           host.logger.info(`memory-lancedb-namespaced: filtered ${beforeFilter - items.length} injected-context item(s) before capture${hostEnvelopes ? ` (${hostEnvelopes} content-free host envelope(s))` : ""}`);
         }
 
-        // v2.2.0: hookCtx.chatType direkt prüfen (zuverlässiger als Text-Heuristik)
-        const isGroupSession = ctxChatType === "group" || ctxChatType === "supergroup" || ctxChatType === "channel" ||
-          String(event?.sessionKey || hookCtx?.sessionKey || "").includes(":group:") ||
-          String(event?.sessionKey || hookCtx?.sessionKey || "").includes(":channel:");
         // 7.20.10: Reihenfolge cron → Gruppensitzung → Herkunft aus
         // classifyCaptureSource (subagent/helper/inter_session) → Gruppe laut
         // Text → dm. Die Gruppe geht vor, weil sie den Kontext der Erinnerung
@@ -771,7 +893,7 @@ export function createTurnCapture(ctx) {
             ? "group"
             : captureSource
               ? captureSource
-              : items.some((it) => textSuggestsGroupOrigin(it.text))
+              : !isDirectSession && items.some((it) => textSuggestsGroupOrigin(it.text))
                 ? "group"
                 : "dm";
         // Eine Nachricht mit eigener Herkunft (provenance) behält sie, wenn
@@ -780,6 +902,9 @@ export function createTurnCapture(ctx) {
           if (addressing.has(it.msg)) return "group";
           return captureOrigin === "dm" && it.messageSource ? it.messageSource : captureOrigin;
         };
+        // Without a message id only the proven source tells two equal texts
+        // apart. "group" and "dm" also follow the wording of other items.
+        const provenSource = origin => !origin || origin === "dm" || origin === "group" ? "" : origin;
         const captureReminders = async () => {
           if (!reminderAutoExtract || background || isGroupSession || captureSource) return;
           const inboundIndex = event.messages.findLastIndex((message) => message?.role === "user");
@@ -800,7 +925,7 @@ export function createTurnCapture(ctx) {
             if (signal?.aborted) return null;
             return saveReminder(db, {
               ...reminder, ...scope, embeddings,
-              ...(reminder.question ? { waitForQuestionWrite: waitForTimeoutSettlement } : {}),
+              waitForQuestionWrite: waitForTimeoutSettlement,
             });
           };
           await captureTurnReminders({
@@ -815,13 +940,11 @@ export function createTurnCapture(ctx) {
             }) : undefined,
           });
         };
-        if (items.length === 0) {
-          // Short replies can accept an earlier reminder offer.
-          await captureReminders();
-          host.logger.info(`memory-lancedb-namespaced: no texts to capture`);
-          return;
-        }
-        host.logger.info(`memory-lancedb-namespaced: found ${items.length} texts to capture for agent=${agentId}${background ? " (background)" : ""}`);
+        // Short replies alone store no memory, but they can accept an earlier
+        // reminder offer and are turns for the episode work below.
+        host.logger.info(items.length === 0
+          ? `memory-lancedb-namespaced: no texts to capture`
+          : `memory-lancedb-namespaced: found ${items.length} texts to capture for agent=${agentId}${background ? " (background)" : ""}`);
         const groupSpeakerEnabled = captureOrigin === "group" && cfg.captureGroupSpeakerContext !== false;
         const sessionLocation = groupSpeakerEnabled ? extractGroupSessionLocation(event.messages, captureSessionKey) : null;
         const attributionByMessage = new Map();
@@ -836,11 +959,12 @@ export function createTurnCapture(ctx) {
 
         // Priorisierung: User-Nachrichten mit URLs zuerst (max 3), dann neueste (max 5)
         const userUrlItems = items.filter(it => it.isUserUrl);
+        const selected = [...userUrlItems.slice(-3), ...items.slice(-5)];
         const seenTexts = new Set();
         const captureList = [];
-        for (const it of [...userUrlItems.slice(-3), ...items.slice(-5)]) {
+        for (const it of selected) {
           const attribution = groupSpeakerEnabled ? attribute(it) : null;
-          const key = JSON.stringify([it.role, it.sourceMessageId, attribution?.speakerKey ?? "", it.text]);
+          const key = JSON.stringify([it.role, it.sourceMessageId, attribution?.speakerKey ?? "", provenSource(itemOrigin(it)), it.text]);
           if (!seenTexts.has(key)) {
             seenTexts.add(key);
             captureList.push({ ...it, attribution });
@@ -854,7 +978,8 @@ export function createTurnCapture(ctx) {
 
         // Phase 1: Prepare texts (summarize/truncate) — alle parallel
         const textPrep = await Promise.all(captureList.map(async (it) => {
-          let text = it.text;
+          // Compared with stored text later, which is always valid Unicode.
+          let text = toWellFormedText(it.text);
           try {
             if (text.length > maxChars) {
               if (mergingOn && isLlmRouteAvailable(captureSummaryLlmCfg)) {
@@ -868,7 +993,7 @@ export function createTurnCapture(ctx) {
                   { agentId, signal },
                 );
               } else {
-                text = text.slice(0, maxChars);
+                text = sliceUtf16Safe(text, 0, maxChars);
               }
             }
             return { it, text, ok: true };
@@ -926,7 +1051,7 @@ export function createTurnCapture(ctx) {
             let contextLead = "";
             if (isShort && p.it?.msg) {
               if (!contextLeadByMsg.has(p.it.msg)) {
-                contextLeadByMsg.set(p.it.msg, deriveTurnContextLead(event.messages, p.it.msg));
+                contextLeadByMsg.set(p.it.msg, deriveTurnContextLead(history, p.it.msg));
               }
               contextLead = contextLeadByMsg.get(p.it.msg) || "";
             }
@@ -991,23 +1116,107 @@ export function createTurnCapture(ctx) {
         }));
         throwIfCaptureAborted();
 
-        releaseSources = await reserveCaptureSources(db, prepared, signal);
+        releaseSources = await reserveCaptureSources(db, prepared, signal, captureSessionKey);
         throwIfCaptureAborted();
         // Phase 2: Dedup-Checks parallel (schnell mit ANN-Index)
         // 7.26.1: bounded parallelism (an unbounded burst of ANN reads made
         // them time out together), and a failed check never drops the item:
         // a missed duplicate is repairable by consolidation, a lost memory is not.
-        let dedupUnchecked = 0;
+        const unchecked = new Set();
         // Circuit breaker: after the first timed-out check the store is
         // considered unresponsive, so the remaining items skip the check
         // instead of burning one timeout per round on the capture budget.
         let dedupTripped = false;
         const answeredRows = new Set();
         const sourceRows = new Map();
-        const toStore = (await mapWithConcurrency(
+        const groupRows = new Map();
+        // One lookup per role for this session. Per body and speaker keep a single
+        // accessible live match, the last row that is not live, and any rows
+        // needing an addressing update.
+        const groupIndex = async role => {
+          const candidates = prepared.filter(p => p.ok && !p.it.sourceMessageId && p.it.role === role);
+          const bodies = [...new Set(candidates.map(p => p.text))];
+          const index = new Map(candidates.map(p => [JSON.stringify([p.it.attribution.speakerKey, p.text]), []]));
+          const add = rows => {
+            for (const entry of rows) {
+              if (entry.sourceMessageRole !== role || entry.sessionKey !== captureSessionKey) continue;
+              const body = groupSpeakerBody(entry, { allowEmbeddingModeFallback: false });
+              const matches = index.get(JSON.stringify([groupSpeakerKey(entry), body]));
+              if (!matches || !checkAccess(memoryCtx, entry).allowed) continue;
+              const kept = matches.findIndex(match => (match.live === false) === (entry.live === false));
+              if (kept < 0 || (turnId && entry.sourceTurnId === turnId && entry.addressedToAgent === false)) matches.push(entry);
+              else if (entry.live === false && Number(entry.createdAt) > Number(matches[kept].createdAt)) matches[kept] = entry;
+            }
+          };
+          const rows = await db.findCaptureReplayRows(captureSessionKey, role, bodies, true, add);
+          add(rows);
+          return index;
+        };
+        const replayRows = role => {
+          if (!groupRows.has(role)) {
+            const bodies = prepared.filter(p => p.ok && !p.it.sourceMessageId && p.it.role === role).map(p => p.text);
+            groupRows.set(role, db.findCaptureReplayRows(captureSessionKey, role, [...new Set(bodies)], groupSpeakerEnabled));
+          }
+          return groupRows.get(role);
+        };
+        const markAnswered = (it, rows) => {
+          if (!turnId || addressing.get(it.msg) !== true || it.role !== "user") return;
+          for (const entry of rows) {
+            if ((!entry.sourceMessageId || entry.sourceMessageId === it.sourceMessageId) && entry.live !== false
+              && entry.addressedToAgent === false && entry.sourceTurnId === turnId
+              && entry.sessionKey === captureSessionKey && entry.sourceMessageRole === "user") answeredRows.add(entry.id);
+          }
+        };
+        const sameChat = (entry, it) => entry.sourceMessageRole === it.role
+          && provenSource(entry.origin) === provenSource(itemOrigin(it))
+          && (!groupSpeakerEnabled || groupSpeakerKey(entry) === it.attribution?.speakerKey)
+          && captureSessionKey && entry.sessionKey === captureSessionKey
+          && checkAccess(memoryCtx, entry).allowed;
+        const sameSource = (other, it) => other.role === it.role
+          && provenSource(itemOrigin(other)) === provenSource(itemOrigin(it))
+          && (!groupSpeakerEnabled || attribute(other).speakerKey === it.attribution?.speakerKey);
+        // Other messages of the history that could have written the same row.
+        const rivalsOf = (it, sameText) => items.filter(other => other.msg !== it.msg && sameSource(other, it)
+          && sameText(toWellFormedText(other.text), other)).map(other => other.msg);
+        const runOf = messageRuns(history, turnId);
+        // A session without a peer in its key, such as `agent:<id>:main`, can hold several
+        // chats. An equal text alone proves nothing there: every message with this text
+        // needs a row of its own, and only the selected ones can be stored now.
+        const provesEach = (rows, it, text) => {
+          if (!rows.length) return false;
+          const full = toWellFormedText(it.text);
+          const said = new Map();
+          for (const other of items) {
+            const body = toWellFormedText(other.text);
+            if ((body !== full && !body.includes(text)) || !sameSource(other, it)) continue;
+            const { prompt, ...place } = runOf(other.msg, captureTimestamp);
+            // An answer repeated within one run is one statement.
+            const key = other.role === "assistant" && prompt || other.msg;
+            const known = said.get(key) ?? { id: other.sourceMessageId, ...place, due: false };
+            known.due ||= body === full && !other.sourceMessageId && selected.includes(other);
+            said.set(key, known);
+          }
+          return !unprovenMessages([...said.values()], rows).some(({ due }) => due);
+        };
+        // With a peer, equal texts without message IDs are one message, and a live row
+        // proves it. A removed, corrected or merged row only does if all of them are
+        // older, so the user can still say the same thing again.
+        const provesStored = (row, it) => row.live !== false
+          || [it.msg, ...rivalsOf(it, (text, other) => !other.sourceMessageId && text === toWellFormedText(it.text))]
+            .every(msg => isRowOf(row, msg, []));
+        const dedupFailed = async (err, it) => {
+          if (err?.code === "ETIMEOUT" || err?.name === "TimeoutError") dedupTripped = true;
+          await waitForTimeoutSettlement(err);
+          if (signal?.aborted) throw err;
+          // A rejected cached lookup must not fail every later item of the same source.
+          if (it.sourceMessageId) sourceRows.delete(it.sourceMessageId);
+          else groupRows.delete(it.role);
+          host.logger.warn(`memory-lancedb-namespaced: dedup-check failed, storing without duplicate check: ${describeError(err)}`);
+        };
+        let unknown = (await mapWithConcurrency(
           prepared.filter(p => p.ok), DEDUP_CHECK_CONCURRENCY, async (p) => {
             if (dedupTripped) {
-              dedupUnchecked++;
+              unchecked.add(p);
               return p;
             }
             const sourceId = p.it.sourceMessageId;
@@ -1021,37 +1230,96 @@ export function createTurnCapture(ctx) {
                 // original. Compare the body without the generated header.
                 duplicates = (await sourceRows.get(sourceId)).filter(row =>
                   row.sourceMessageRole === p.it.role && groupSpeakerBody(row, { allowEmbeddingModeFallback: false }) === p.text);
+              } else if (groupSpeakerEnabled && replaySession && db.findCaptureReplayRows) {
+                const role = p.it.role;
+                if (!groupRows.has(role)) groupRows.set(role, groupIndex(role));
+                const index = await groupRows.get(role);
+                duplicates = index.get(JSON.stringify([p.it.attribution.speakerKey, p.text])).filter(row => provesStored(row, p.it));
               } else {
-                const existing = await db.search(p.vector, groupSpeakerEnabled ? 10 : 1, duplicateThreshold);
-                duplicates = existing.map(hit => hit.entry).filter(entry =>
-                  entry.sourceMessageRole === p.it.role
-                  && (!groupSpeakerEnabled || groupSpeakerKey(entry) === p.it.attribution?.speakerKey)
-                  && (p.it.role === "user" || groupSpeakerBody(entry, { allowEmbeddingModeFallback: false }) === p.text));
+                if (!captureSessionKey) return p;
+                const existing = db.findCaptureReplayRows
+                  ? await replayRows(p.it.role)
+                  : (await db.search(p.vector, 10, duplicateThreshold)).map(hit => hit.entry);
+                duplicates = existing.filter(entry => sameChat(entry, p.it) && (!replaySession || provesStored(entry, p.it))
+                  && groupSpeakerBody(entry, { allowEmbeddingModeFallback: false }) === p.text);
+                if (!replaySession && !provesEach(duplicates, p.it, p.text)) return p;
               }
               if (duplicates.length > 0) {
-                if (turnId && addressing.get(p.it.msg) === true && p.it.role === "user") {
-                  const text = (p.it.attribution?.prefix || "") + p.text;
-                  for (const entry of duplicates) {
-                    if ((entry.sourceMessageId || "") === sourceId
-                      && entry.addressedToAgent === false && entry.sourceTurnId === turnId
-                      && entry.sessionKey === captureSessionKey && entry.sourceMessageRole === "user"
-                      && (sourceId || entry.text === text)) answeredRows.add(entry.id);
-                  }
-                }
+                const text = (p.it.attribution?.prefix || "") + p.text;
+                markAnswered(p.it, sourceId ? duplicates : duplicates.filter(entry => entry.text === text));
                 return null;
               }
               return p;
             } catch (err) {
-              if (signal?.aborted) throw err;
-              // A rejected cached lookup must not fail every later item of the same source.
-              if (sourceId) sourceRows.delete(sourceId);
-              if (err?.code === "ETIMEOUT" || err?.name === "TimeoutError") dedupTripped = true;
-              host.logger.warn(`memory-lancedb-namespaced: dedup-check failed, storing without duplicate check: ${describeError(err)}`);
-              dedupUnchecked++;
+              await dedupFailed(err, p.it);
+              unchecked.add(p);
               return p;
             }
           },
         )).filter(Boolean);
+        // An earlier turn may have stored a message before its ID could be resolved.
+        // One lookup per role covers all messages whose ID is not known yet.
+        const storedWithoutId = new Set();
+        for (const role of captureSessionKey && db.findCaptureReplayRows ? ["user", "assistant"] : []) {
+          const candidates = unknown.filter(p => p.it.sourceMessageId && p.it.role === role && !unchecked.has(p));
+          if (!candidates.length) continue;
+          if (dedupTripped) {
+            for (const p of candidates) unchecked.add(p);
+            continue;
+          }
+          try {
+            const rows = (await db.findCaptureReplayRows(captureSessionKey, role, [...new Set(candidates.map(p => p.text))], groupSpeakerEnabled))
+              .filter(row => !row.sourceMessageId);
+            for (const p of rows.length ? candidates : []) {
+              const own = rows.filter(row => sameChat(row, p.it) && groupSpeakerBody(row, { allowEmbeddingModeFallback: false }) === p.text);
+              const rivals = own.length ? rivalsOf(p.it, text => text.includes(p.text)) : [];
+              const duplicates = own.filter(row => isRowOf(row, p.it.msg, rivals));
+              if (!duplicates.length) continue;
+              markAnswered(p.it, duplicates.filter(row => row.text === (p.it.attribution?.prefix || "") + p.text));
+              storedWithoutId.add(p);
+            }
+          } catch (err) {
+            await dedupFailed(err, candidates[0].it);
+            for (const p of candidates) unchecked.add(p);
+          }
+        }
+        unknown = unknown.filter(p => !storedWithoutId.has(p));
+        // A long message is stored cut or summarized, and that text can change from
+        // turn to turn. Its rows are recognised by its ID or by the hash of its full
+        // text. A row with another text is an earlier version of the message; if
+        // there is none, only pieces that failed to store are missing.
+        const storedLong = new Set();
+        const longItems = [...new Set(unknown.filter(p => p.it.text.length > maxChars).map(p => p.it))];
+        await mapWithConcurrency(longItems, DEDUP_CHECK_CONCURRENCY, async it => {
+          const sourceId = it.sourceMessageId;
+          const byText = captureSessionKey && db.findCaptureRowsBySourceText;
+          if (dedupTripped || !(sourceId || byText)) return;
+          try {
+            const quotes = originalQuotes(it.text);
+            let rows = sourceId
+              ? (await (sourceRows.get(sourceId) ?? db.findCaptureRowsBySourceMessageId(sourceId)))
+                .filter(row => row.sourceMessageRole === it.role && quotes.includes(row.evidenceQuote))
+              : [];
+            if (!rows.length && byText) {
+              const rivals = sourceId ? rivalsOf(it, text => text === toWellFormedText(it.text)) : [];
+              rows = (await db.findCaptureRowsBySourceText(captureSessionKey, it.role, sourceTextHash(it.text)))
+                .filter(row => sameChat(row, it)
+                  && (sourceId ? !row.sourceMessageId && isRowOf(row, it.msg, rivals) : !replaySession || provesStored(row, it)));
+              // One capture can store a long message in several pieces.
+              const captures = [...new Map(rows.map(row => [Number(row.createdAt), row])).values()];
+              if (!sourceId && !replaySession && !provesEach(captures, it, toWellFormedText(it.text))) rows = [];
+            }
+            const texts = new Set(prepared.filter(p => p.it === it).map(p => p.text));
+            if (rows.every(row => texts.has(groupSpeakerBody(row, { allowEmbeddingModeFallback: false })))) return;
+            markAnswered(it, rows);
+            storedLong.add(it);
+          } catch (err) {
+            await dedupFailed(err, it);
+            for (const p of unknown) if (p.it === it) unchecked.add(p);
+          }
+        });
+        const toStore = unknown.filter(p => !storedLong.has(p.it));
+        const dedupUnchecked = toStore.filter(p => unchecked.has(p)).length;
         throwIfCaptureAborted();
 
         skipped = prepared.filter(p => p.ok).length - toStore.length;
@@ -1059,13 +1327,14 @@ export function createTurnCapture(ctx) {
 
         // Phase 3: Writes sequentiell (LanceDB-Versioning erfordert serielle Writes)
         const storedMemoryRows = [];
+        const sourceMessages = new Map();
         let storeFailed = 0;
         for (const id of answeredRows) {
           try {
             throwIfCaptureAborted();
             await db.update(id, { addressedToAgent: true });
-            try { noteTableWrite?.(agentId); } catch { /* best-effort */ }
           } catch (error) {
+            await waitForTimeoutSettlement(error);
             if (isAbortError(error) || signal?.aborted) throw error;
             storeFailed++;
             safeDebug(host.logger, "auto-capture.group-addressing-update", error);
@@ -1079,7 +1348,7 @@ export function createTurnCapture(ctx) {
           try {
             opts.onRowsPlanned(plannedIds);
           } catch (planErr) {
-            host.logger.warn(`memory-lancedb-namespaced: replay guard plan failed for agent=${agentId}: ${String(planErr)}`);
+            host.logger.warn(`memory-lancedb-namespaced: replay guard plan failed for agent=${agentId}: ${describeError(planErr)}`);
           }
         }
         const captureMoodContext = emotionalPool.snapshot(agentId);
@@ -1090,7 +1359,7 @@ export function createTurnCapture(ctx) {
           const importance = 0.5;
           const prefix = p.it.attribution?.prefix || "";
           const summary = prefix + generateSummary(p.text, summaryMaxWords);
-          const evidenceQuote = p.it.text.slice(0, 200);
+          const evidenceQuote = sliceUtf16Safe(p.it.text, 0, 200);
           const { emotion: captureEmotion, emotionStatus: captureEmotionStatus } = await classifyEmotionForStore(p.text, { agentId, signal, importance });
           throwIfCaptureAborted();
           // Graph signals come from the row's own text only: the contextual
@@ -1134,6 +1403,7 @@ export function createTurnCapture(ctx) {
             sourceTimestamp: captureTimestamp,
             sourceUrl: p.it.sourceUrl || "",
             evidenceQuote,
+            sourceTextHash: p.it.text.length > maxChars ? sourceTextHash(p.it.text) : "",
             scope: "agent-private",
             emotionalValence: serializeEmotionalValence(captureEmotion),
             emotionalIntensity: captureEmotion.emotionalIntensity,
@@ -1148,6 +1418,30 @@ export function createTurnCapture(ctx) {
           return { row, p, category };
         };
 
+        const countStored = c => {
+          storedMemoryRows.push(c.row);
+          sourceMessages.set(c.row.id, c.p.it.msg);
+          stored++;
+          if (opts.report) opts.report.stored = stored;
+          host.logger.info(`memory-lancedb-namespaced: stored memory [${c.category}|${itemOrigin(c.p.it)}] for agent=${agentId}`);
+        };
+        const alreadyStored = async ({ row }) => {
+          const existing = await db.getById(row.id);
+          if (!existing) return false;
+          if (["text", "sessionKey", "storedBy", "sourceTurnId", "sourceMessageRole", "sourceMessageId"]
+            .some(key => (existing[key] || "") !== (row[key] || ""))) throw new Error("Capture row collision");
+          return true;
+        };
+        const storeOne = async c => {
+          try {
+            await db.store(c.row);
+          } catch (error) {
+            const settled = await waitForTimeoutSettlement(error);
+            if ((settled.status !== "fulfilled" || error.label !== "MemoryDB.store")
+                && (!db.getById || !await alreadyStored(c))) throw error;
+          }
+          countStored(c);
+        };
         if (useStoreBatch && typeof db.storeBatch === "function") {
           // Prepare emotions in parallel before writing the batch (preserves abort & error isolation).
           const builtCandidates = await Promise.all(toStore.map(async (p, storeIndex) => {
@@ -1169,69 +1463,53 @@ export function createTurnCapture(ctx) {
             } else {
               const settlement = await waitForTimeoutSettlement(cand.err);
               if (settlement.status === "rejected") {
-                host.logger.warn(`memory-lancedb-namespaced: late capture store settlement failed: ${String(settlement.error)}`);
+                host.logger.warn(`memory-lancedb-namespaced: late capture store settlement failed: ${describeError(settlement.error)}`);
               }
               storeFailed++;
               host.logger.warn(`memory-lancedb-namespaced: failed to store capture: ${describeError(cand.err)}`);
             }
           }
 
-          let batchStored = false;
+          let remaining = readyRows;
           if (readyRows.length > 1) {
+            throwIfCaptureAborted();
             try {
-              throwIfCaptureAborted();
-              await db.storeBatch(readyRows.map((c) => c.row));
-              for (const c of readyRows) {
-                storedMemoryRows.push(c.row);
-                stored++;
-                if (opts.report) opts.report.stored = stored;
-                host.logger.info(`memory-lancedb-namespaced: stored memory [${c.category}|${itemOrigin(c.p.it)}] for agent=${agentId}`);
-              }
-              batchStored = true;
+              await db.storeBatch(readyRows.map(c => c.row));
+              remaining = [];
             } catch (err) {
               const settlement = await waitForTimeoutSettlement(err);
-              if (settlement.status === "rejected") {
-                host.logger.warn(`memory-lancedb-namespaced: late capture store settlement failed: ${String(settlement.error)}`);
-              }
-              if (isAbortError(err) || signal?.aborted) throw err;
-              host.logger.warn(`memory-lancedb-namespaced: storeBatch failed, falling back to single-row store: ${describeError(err)}`);
-            }
-          }
-          if (!batchStored) {
-            for (const c of readyRows) {
-              try {
-                throwIfCaptureAborted();
-                await db.store(c.row);
-                storedMemoryRows.push(c.row);
-                stored++;
-                if (opts.report) opts.report.stored = stored;
-                host.logger.info(`memory-lancedb-namespaced: stored memory [${c.category}|${itemOrigin(c.p.it)}] for agent=${agentId}`);
-              } catch (err) {
-                const settlement = await waitForTimeoutSettlement(err);
-                if (settlement.status === "rejected") {
-                  host.logger.warn(`memory-lancedb-namespaced: late capture store settlement failed: ${String(settlement.error)}`);
+              if (settlement.status === "fulfilled" && err.label === "MemoryDB.storeBatch") {
+                remaining = [];
+              } else {
+                if (isAbortError(err) || signal?.aborted) throw err;
+                // A failed append can have committed a subset. Never replay a
+                // present id, even when its content conflicts with the plan.
+                remaining = [];
+                for (const c of readyRows) {
+                  if (!await alreadyStored(c)) remaining.push(c);
                 }
-                if (isAbortError(err)) throw err;
-                storeFailed++;
-                host.logger.warn(`memory-lancedb-namespaced: failed to store capture: ${describeError(err)}`);
               }
+            }
+            for (const c of readyRows) if (!remaining.includes(c)) countStored(c);
+          }
+          for (const c of remaining) {
+            throwIfCaptureAborted();
+            try {
+              await storeOne(c);
+            } catch (err) {
+              await waitForTimeoutSettlement(err);
+              if (isAbortError(err)) throw err;
+              storeFailed++;
+              host.logger.warn(`memory-lancedb-namespaced: failed to store capture: ${describeError(err)}`);
             }
           }
         } else {
-          // Single-row fallback preserves per-row commit ordering (required by crash-window replay tests).
+          // Single-row fallback preserves per-row commit ordering for replay.
           for (const [storeIndex, p] of toStore.entries()) {
             try {
-              const c = await buildRowCandidate(p, storeIndex);
-              await db.store(c.row);
-              storedMemoryRows.push(c.row);
-              stored++;
-              if (opts.report) opts.report.stored = stored;
-              host.logger.info(`memory-lancedb-namespaced: stored memory [${c.category}|${itemOrigin(c.p.it)}] for agent=${agentId}`);
+              await storeOne(await buildRowCandidate(p, storeIndex));
             } catch (err) {
-              const settlement = await waitForTimeoutSettlement(err);
-              if (settlement.status === "rejected") {
-                host.logger.warn(`memory-lancedb-namespaced: late capture store settlement failed: ${String(settlement.error)}`);
-              }
+              await waitForTimeoutSettlement(err);
               if (isAbortError(err)) throw err;
               storeFailed++;
               host.logger.warn(`memory-lancedb-namespaced: failed to store capture: ${describeError(err)}`);
@@ -1244,13 +1522,6 @@ export function createTurnCapture(ctx) {
 
         host.logger.info(`memory-lancedb-namespaced: capture complete - stored=${stored}, skipped=${skipped}${dedupUnchecked > 0 ? `, dedupUnchecked=${dedupUnchecked}` : ""}${background ? " (background)" : ""}`);
         rowsSettled = true;
-        // E5 Task 6: every stored row is a new LanceDB fragment; the fragment
-        // compactor counts them and checks the table every few writes.
-        if (stored > 0 && typeof noteTableWrite === "function") {
-          for (let i = 0; i < stored; i++) {
-            try { noteTableWrite(agentId); } catch { /* best-effort */ }
-          }
-        }
         // An item whose preparation, embedding, dedup check or write failed
         // was not stored: the turn is incomplete, so a replay may retry it.
         const failedItems = textPrep.filter((p) => !p.ok).length + prepared.filter((p) => !p.ok).length
@@ -1270,7 +1541,7 @@ export function createTurnCapture(ctx) {
           try {
             opts.onRowsSettled();
           } catch (settleErr) {
-            host.logger.warn(`memory-lancedb-namespaced: replay guard record failed for agent=${agentId}: ${String(settleErr)}`);
+            host.logger.warn(`memory-lancedb-namespaced: replay guard record failed for agent=${agentId}: ${describeError(settleErr)}`);
           }
         } else if (typeof opts.onRowsKept === "function") {
           // E4.3: not a clean store, but the rows that did land stay and go
@@ -1280,7 +1551,7 @@ export function createTurnCapture(ctx) {
           try {
             opts.onRowsKept();
           } catch (keptErr) {
-            host.logger.warn(`memory-lancedb-namespaced: replay guard update failed for agent=${agentId}: ${String(keptErr)}`);
+            host.logger.warn(`memory-lancedb-namespaced: replay guard update failed for agent=${agentId}: ${describeError(keptErr)}`);
           }
         }
 
@@ -1303,7 +1574,9 @@ export function createTurnCapture(ctx) {
               const reflectionWorkspaceDir = memoryCtx?.workspaceDir || snapshotNeoString(hookCtx?.workspaceDir) || snapshotNeoString(event?.workspaceDir);
               const reflectResult = await runReflectionJob({
                 store: neoStore,
+                readMemories: options => db.getRecentForGraph(options),
                 agentId,
+                retrievalStores: retrievalStoresFor?.(memoryCtx),
                 capturedSessionId: memoryCtx?.sessionId || memoryCtx?.sessionKey,
                 workspaceDir: reflectionWorkspaceDir,
                 logger: host.logger,
@@ -1327,253 +1600,225 @@ export function createTurnCapture(ctx) {
         throwIfCaptureAborted();
 
         // High-Watermark: Nur neue Messages seit letztem Durchlauf verarbeiten
-        const neoStore = getNeoStore(hookCtx, event);
-        const currentCount = event.messages?.length || 0;
-        const hooks = neoStore.readHooks(currentCount);
-        const recordedCount = hooks?.agent_end?.lastProcessedMessageCount ?? 0;
-        // 7.12.24: Nach einer Kompaktierung ist der Verlauf kuerzer als die
-        // Marke (z. B. 274 → 221); ohne Reset blieb dieser Block stumm, bis
-        // der Verlauf die alte Laenge wieder ueberschritt.
-        let lastCount = recordedCount;
-        if (currentCount < recordedCount) {
-          host.logger.info(`memory-lancedb-namespaced: message count dropped (${recordedCount} → ${currentCount}), resetting the agent_end watermark`);
-          lastCount = 0;
-        }
+        const currentCount = !background && neoOn ? event.messages?.length || 0 : 0;
+        const identity = currentCount ? turnIdentityParams(event, hookCtx, rememberNeoWorkspace(hookCtx, event)) : null;
+        const neoStore = currentCount ? postTurnStore(getNeoStore(hookCtx, event), identity.sessionKey, host.logger) : null;
+        // The host may keep appending to its list while the work waits.
+        const turnMessages = currentCount ? history.slice() : [];
+        const runPostTurn = async () => {
+          let settled = null;
+          const hooks = neoStore.readHooks();
+          // The number of the last processed turn, never a count of messages: a
+          // history keeps its length in a CLI window and gets shorter or longer
+          // after a compaction or a reset.
+          const lastTurn = hooks?.agent_end?.lastProcessedTurn ?? 0;
+          const newTags = turnTags?.map(tag => (tag?.[2] > lastTurn ? tag : null));
+          const nextTurn = (newTags || []).reduce((max, tag) => Math.max(max, tag?.[2] || 0), lastTurn);
 
-        if (currentCount <= lastCount) {
-          host.logger.info(`memory-lancedb-namespaced: no new messages since last processing (${lastCount} → ${currentCount})`);
-        } else {
-          // Nur die neuen Messages normalisieren
-          const newMessages = event.messages.slice(lastCount);
-          // 7.12.44: gleiche Turn-Identitaet wie das Journal des Workers
-          // (normierter Workspace-Schluessel + stabiler Sitzungsschluessel),
-          // sonst zeigen Episoden auf Turn-IDs, die es nirgends gibt.
-          const normalizedTurns = turnEventsFromMessages(newMessages, {
-            ...turnIdentityParams(event, hookCtx, rememberNeoWorkspace(hookCtx, event)),
-            createdAt: new Date().toISOString(),
-            turnTainted: isExplicitTurnTaint(hookCtx?.turnTainted) || isExplicitTurnTaint(event?.turnTainted),
-          });
+          if (newTags && nextTurn === lastTurn) {
+            host.logger.info(`memory-lancedb-namespaced: no new messages since last processing (messages=${currentCount})`);
+          } else {
+            // Nur die neuen Messages normalisieren
+            const sourceTurns = new Map();
+            // 7.12.44: gleiche Turn-Identitaet wie das Journal des Workers
+            // (normierter Workspace-Schluessel + stabiler Sitzungsschluessel),
+            // sonst zeigen Episoden auf Turn-IDs, die es nirgends gibt.
+            let normalizedTurns = turnEventsFromMessages(turnMessages, {
+              ...identity,
+              turnTags: newTags,
+              onTurn: (msg, turn) => {
+                sourceTurns.set(msg, turn.id);
+                // The episode names who wrote, not the owner for everybody.
+                const speakerName = isGroupSession && turn.role === "user" && cfg.captureGroupSpeakerContext !== false
+                  && extractGroupSpeakerContext(msg, speakerAgent, { sessionKey: captureSessionKey })?.speakerName;
+                if (speakerName) turn.speakerName = speakerName;
+              },
+              createdAt: new Date().toISOString(),
+              turnTainted: isExplicitTurnTaint(hookCtx?.turnTainted) || isExplicitTurnTaint(event?.turnTainted),
+            });
 
-          // Idempotenz: Session-Digest für Dreams/Episoden (nur neue Turns)
-          const sessionDigest = normalizedTurns.map(t => `${t.role}:${t.content}`).join("\n");
-          const { createHash } = await import("node:crypto");
-          const digestHash = createHash("sha256").update(sessionDigest).digest("hex").slice(0, 16);
-
-          // Die beiden folgenden Pfade (Light-Dream, Episoden) laufen
-          // fire-and-forget. Das High-Watermark darf erst hochgezaehlt
-          // werden, wenn sie durch sind — sonst liegen die Turns eines
-          // fehlgeschlagenen Laufs darunter und werden NIE wieder
-          // betrachtet (dauerhafter Episodenverlust, im Feld beobachtet).
-          // Jeder Eintrag ist ein Promise<boolean>: true = erledigt.
-          const postProcessing = [];
-          // 7.18.14: Light-Traum und Episoden nur einreihen, wenn der Host
-          // post-turn-refine wirklich plant. Hosts, die die Caller-Identität
-          // nach dem Turn widerrufen, setzen deferPostTurnLlm und
-          // capabilities.postTurnRefineScheduled. Sonst bleibt der Inline-Pfad,
-          // inklusive jobs.run("light-dream").
-          const deferredWork = { lightDream: false, episodes: false };
-
-          // v5.3.0 — Light Dreaming: Nach-Session-Reflexion (fire-and-forget)
-          if (!background && mergingOn && isLlmRouteAvailable(conversationInsightsLlmCfg) && neoOn) {
-            const processedDreams = hooks?.agent_end?.processedDreams || [];
-            if (processedDreams.includes(digestHash)) {
-              host.logger.info(`memory-lancedb-namespaced: light dream already processed for this session (digest=${digestHash})`);
-            } else if (normalizedTurns.length < 3) {
-              host.logger.info(`memory-lancedb-namespaced: skipping light dream - too few turns (${normalizedTurns.length})`);
-            } else if (normalizedTurns.length > 50) {
-              host.logger.info(`memory-lancedb-namespaced: skipping light dream - too many turns (${normalizedTurns.length})`);
-            } else if (deferPostTurnLlm) {
-              deferredWork.lightDream = true;
-            } else {
-              // Fire-and-forget: nicht awaiten, damit der Hook nicht blockiert
-              let personaIdentityText = "";
-              if (hookCtx?.workspaceDir) {
-                for (const identityFile of ["SOUL.md", "IDENTITY.md", "AGENT.md"]) {
-                  try {
-                    personaIdentityText = readFileSync(join(hookCtx.workspaceDir, identityFile), "utf8").slice(0, 2000);
-                    break;
-                  } catch (_) { /* try next */ }
-                }
-              }
-              const { requestContext: lightRequestContext, aclBindings: lightAclBindings } = lightDreamIdentity(opts.memoryCtx, () => resolveMemoryRequestContext({
-                agentId,
-                workspaceDir: hookCtx?.workspaceDir,
-                workspaceKey: hookCtx?.workspaceKey,
-                userId: hookCtx?.userId ?? hookCtx?.senderId,
-                channel: hookCtx?.channel ?? hookCtx?.messageProvider,
-                accountId: hookCtx?.accountId ?? hookCtx?.channelContext?.accountId,
-                chatId: hookCtx?.chatId,
-              }, { workspaceAliases: memoryWorkspaceAliases }), { provedUserPrincipal: opts.provedUserPrincipal });
-              const lightDreamWork = () => lightDream({
-                turns: normalizedTurns,
-                neoStore,
-                db,
-                embeddings,
-                insightLlmCfg: withLlmCallContext(
-                  conversationInsightsLlmCfg,
-                  agentId,
-                  "conversation-insights",
-                  { signal },
-                ),
-                narrativeLlmCfg: withLlmCallContext(
-                  dreamNarrativeLlmCfg,
-                  agentId,
-                  "dream-narrative",
-                  { signal },
-                ),
-                echoLlmCfg: withLlmCallContext(
-                  dreamEchoLlmCfg,
-                  agentId,
-                  "dream-echo",
-                  { signal },
-                ),
-                personaLlmCfg: (skillMinerOn || mergingOn) && xp("personaVoice", true) ? withLlmCallContext(
-                  personaVoiceLlmCfg,
-                  agentId,
-                  "persona-voice",
-                  { signal },
-                ) : null,
-                callLlm,
-                logger: host.logger,
-                narrativeCfg: dreamNarrativeCfg,
-                workspaceDir: hookCtx?.workspaceDir || null,
-                temperamentName: resolveTemperamentName(agentId),
-                personaSeedCfg: (cfg.personaVoice?.enabled ?? true) !== false
-                  ? { agentId, lang: cfg.language || "de", identityText: personaIdentityText }
-                  : null,
-                requestContext: lightRequestContext,
-                aclBindings: lightAclBindings,
-                signal,
-              }).then((dreamResult) => {
-                throwIfAborted(signal, "light dream commit aborted");
-                if (hookCtx?.workspaceDir) {
-                  throwIfAborted(signal, "light dream commit aborted");
-                  writeLightDreamToVault(dreamResult, hookCtx.workspaceDir, normalizedTurns);
-                }
-                // Markiere als verarbeitet
-                const mergedDreams = [...processedDreams.slice(-100), digestHash];
-                throwIfAborted(signal, "light dream commit aborted");
-                neoStore.recordHook("agent_end", { processedDreams: mergedDreams });
-                // Light sleep has no schedule; its last run is the only
-                // time the Memory page can show for it.
-                recordLightDreamRun({ baseDbPath, agentId }).catch((runErr) => {
-                  host.logger.debug?.(`memory-lancedb-namespaced: light dream run not recorded: ${String(runErr)}`);
-                });
-                return true;
-              });
-              postProcessing.push(jobs
-                ? jobs.run("light-dream", agentId, { trigger: "capture", signal, input: { work: lightDreamWork } })
-                  .then((dreamRun) => {
-                    const { advance, warnKind } = classifyLightDreamOutcome(dreamRun);
-                    if (warnKind === "ledger_unwritable") {
-                      warnLightDreamLedgerUnwritable(agentId);
-                    } else if (warnKind === "failed") {
-                      host.logger.warn?.(`memory-lancedb-namespaced: light dream failed: ${String(dreamRun.error)}`);
-                    }
-                    return advance;
-                  })
-                : lightDreamWork().catch((dreamErr) => {
-                  host.logger.warn?.(`memory-lancedb-namespaced: light dream failed: ${String(dreamErr)}`);
-                  return false;
-                }));
+            if (hooks?.knownEpisodedTurnIds?.size) {
+              // A repeated range keeps the turns of the failed attempt: their
+              // episodes may exist while the light dream still has to run.
+              const retried = new Set(hooks.agent_end?.retryTurnIds || []);
+              normalizedTurns = normalizedTurns.filter(turn => !hooks.knownEpisodedTurnIds.has(turn.id) || retried.has(turn.id));
             }
-          }
 
-          // v5.3.0 — Episoden-Extraktion: Turns zu Geschichten gruppieren (fire-and-forget)
-          if (!background && neoOn) {
-            const processedEpisodes = hooks?.agent_end?.processedEpisodes || [];
-            if (processedEpisodes.includes(digestHash)) {
-              host.logger.info(`memory-lancedb-namespaced: episodes already processed for this session (digest=${digestHash})`);
-            } else if (deferPostTurnLlm && !postTurnJobOffByLevel) {
-              deferredWork.episodes = true;
-            } else {
-              postProcessing.push(runEpisodePostTurn({
+            // Idempotenz: Session-Digest für Dreams/Episoden (nur neue Turns)
+            const episodeSources = [];
+            for (const row of storedMemoryRows) {
+              const turnId = sourceTurns.get(sourceMessages.get(row.id));
+              const ownership = canonicalGraphOwnership(row, memoryCtx?.workspaceAliases);
+              if (turnId && ownership) episodeSources.push({ id: row.id, ownership, turnId });
+            }
+            const sessionDigest = JSON.stringify([identity.sessionKey, ...normalizedTurns.map(turn => turn.id)]);
+            const { createHash } = await import("node:crypto");
+            const digestHash = createHash("sha256").update(sessionDigest).digest("hex").slice(0, 16);
+
+            // Die beiden folgenden Pfade (Light-Dream, Episoden) laufen
+            // fire-and-forget. Das High-Watermark darf erst hochgezaehlt
+            // werden, wenn sie durch sind — sonst liegen die Turns eines
+            // fehlgeschlagenen Laufs darunter und werden NIE wieder
+            // betrachtet (dauerhafter Episodenverlust, im Feld beobachtet).
+            // Jeder Eintrag ist ein Promise<boolean>: true = erledigt.
+            const postProcessing = [];
+            // 7.18.14: Light-Traum und Episoden nur einreihen, wenn der Host
+            // post-turn-refine wirklich plant. Hosts, die die Caller-Identität
+            // nach dem Turn widerrufen, setzen deferPostTurnLlm und
+            // capabilities.postTurnRefineScheduled. Sonst bleibt der Inline-Pfad,
+            // inklusive jobs.run("light-dream").
+            const deferredWork = { lightDream: false, episodes: false };
+
+            const startLightDream = (params) => {
+              // Fire-and-forget: der Traum darf den Handle des aeusseren
+              // pool.withDb nach dessen Ende nicht weiter benutzen.
+              const read = (fn) => pool.withDb(agentId, async (leased) => { await leased.init(); return fn(leased); });
+              const write = (fn) => (typeof pool.withWriteDb === "function" ? pool.withWriteDb(agentId, async (leased) => { await leased.init(); return fn(leased); }) : read(fn));
+              return runLightDreamPostTurn({
                 agentId,
-                ctx: hookCtx,
-                sessionKey: event?.sessionKey || hookCtx?.sessionKey || "",
                 neoStore,
+                db: {
+                  search: (...args) => read((leased) => leased.search(...args)),
+                  getById: (...args) => read((leased) => leased.getById(...args)),
+                  update: (...args) => write((leased) => leased.update(...args)),
+                  store: (...args) => write((leased) => leased.store(...args)),
+                  withWriteDb: write,
+                },
                 normalizedTurns,
                 digestHash,
-                hooks,
                 signal,
-              }));
-            }
-          }
+                ...params,
+              });
+            };
 
-          if (deferredWork.lightDream || deferredWork.episodes) {
-            try {
-              const queued = enqueuePostTurnWork(baseDbPath, agentId, {
-                neoWorkspaceKey: rememberNeoWorkspace(hookCtx, event),
-                ctx: postTurnContext({ ...hookCtx, provedUserPrincipal: opts.provedUserPrincipal }),
-                sessionKey: event?.sessionKey || hookCtx?.sessionKey || "",
-                digestHash,
-                turns: normalizedTurns,
-                lightDream: deferredWork.lightDream,
-                episodes: deferredWork.episodes,
-              }, { logger: host.logger });
-              host.logger.info(`memory-lancedb-namespaced: post-turn work queued for agent=${agentId} (light=${deferredWork.lightDream}, episodes=${deferredWork.episodes}, turns=${normalizedTurns.length}${queued.dropped ? `, dropped=${queued.dropped}` : ""})`);
-              postProcessing.push(Promise.resolve(true));
-            } catch (queueErr) {
-              host.logger.warn?.(`memory-lancedb-namespaced: post-turn queue unavailable, running inline: ${String(queueErr)}`);
-              if (deferredWork.lightDream) {
-                postProcessing.push(runLightDreamPostTurn({
-                  agentId,
+            // v5.3.0 — Light Dreaming: Nach-Session-Reflexion (fire-and-forget)
+            // A run of a plain chat has two new turns; the worker collects them
+            // until a dream has enough to reflect on.
+            if (normalizedTurns.length && !background && mergingOn && isLlmRouteAvailable(conversationInsightsLlmCfg) && neoOn) {
+              if (deferPostTurnLlm) {
+                deferredWork.lightDream = true;
+              } else {
+                postProcessing.push(startLightDream({
                   ctx: { ...hookCtx, provedUserPrincipal: opts.provedUserPrincipal },
-                  neoStore,
-                  db,
-                  normalizedTurns,
-                  digestHash,
-                  processedDreams: hooks?.agent_end?.processedDreams || [],
-                  signal,
+                  memoryCtx: opts.memoryCtx,
+                  run: jobs ? (work) => jobs.run("light-dream", agentId, { trigger: "capture", signal, input: { work } })
+                    .then((dreamRun) => {
+                      const { advance, warnKind } = classifyLightDreamOutcome(dreamRun);
+                      if (warnKind === "ledger_unwritable") {
+                        warnLightDreamLedgerUnwritable(agentId);
+                      } else if (warnKind === "failed") {
+                        host.logger.warn?.(`memory-lancedb-namespaced: light dream failed: ${describeError(dreamRun.error)}`);
+                      }
+                      return advance;
+                    }) : null,
                 }));
               }
-              if (deferredWork.episodes) {
+            }
+
+            // v5.3.0 — Episoden-Extraktion: Turns zu Geschichten gruppieren (fire-and-forget)
+            if (normalizedTurns.length && !background && neoOn) {
+              const processedEpisodes = hooks?.agent_end?.processedEpisodes || [];
+              if (processedEpisodes.includes(digestHash)) {
+                host.logger.info(`memory-lancedb-namespaced: episodes already processed for this session (digest=${digestHash})`);
+              } else if (deferPostTurnLlm && !postTurnJobOffByLevel) {
+                deferredWork.episodes = true;
+              } else {
                 postProcessing.push(runEpisodePostTurn({
                   agentId,
                   ctx: hookCtx,
-                  sessionKey: event?.sessionKey || hookCtx?.sessionKey || "",
+                  sessionKey: identity.sessionKey,
+                  episodeSources,
                   neoStore,
                   normalizedTurns,
                   digestHash,
-                  hooks,
                   signal,
                 }));
               }
             }
-          }
 
-          // High-Watermark aktualisieren — aber erst, wenn die
-          // fire-and-forget-Nachverarbeitung durch ist. Wird es wie
-          // frueher synchron hochgezaehlt, sind die Turns eines
-          // fehlgeschlagenen Laufs dauerhaft verloren.
-          const advanceWatermark = () => {
-            neoStore.recordHook("agent_end", {
-              lastProcessedMessageCount: currentCount,
+            if ((deferredWork.lightDream || deferredWork.episodes)
+                && wantsPostTurnWork(host.runtime?.config?.current?.() || host.config?.() || {}, agentId, event, hookCtx)) {
+              try {
+                const queued = enqueuePostTurnWork(baseDbPath, agentId, {
+                  neoWorkspaceKey: rememberNeoWorkspace(hookCtx, event),
+                  ctx: postTurnContext({ ...hookCtx, provedUserPrincipal: opts.provedUserPrincipal }),
+                  sessionKey: identity.sessionKey,
+                  episodeSources,
+                  digestHash,
+                  turns: normalizedTurns,
+                  lightDream: deferredWork.lightDream,
+                  episodes: deferredWork.episodes,
+                }, { logger: host.logger });
+                host.logger.info(`memory-lancedb-namespaced: post-turn work queued for agent=${agentId} (light=${deferredWork.lightDream}, episodes=${deferredWork.episodes}, turns=${normalizedTurns.length}${queued.dropped ? `, dropped=${queued.dropped}` : ""})`);
+                postProcessing.push(Promise.resolve(true));
+              } catch (queueErr) {
+                host.logger.warn?.(`memory-lancedb-namespaced: post-turn queue unavailable, running inline: ${describeError(queueErr)}`);
+                if (deferredWork.lightDream) {
+                  postProcessing.push(startLightDream({ ctx: { ...hookCtx, provedUserPrincipal: opts.provedUserPrincipal } }));
+                }
+                if (deferredWork.episodes) {
+                  postProcessing.push(runEpisodePostTurn({
+                    agentId,
+                    ctx: hookCtx,
+                    sessionKey: identity.sessionKey,
+                    episodeSources,
+                    neoStore,
+                    normalizedTurns,
+                    digestHash,
+                    signal,
+                  }));
+                }
+              }
+            }
+
+            // High-Watermark aktualisieren — aber erst, wenn die
+            // fire-and-forget-Nachverarbeitung durch ist. Wird es wie
+            // frueher synchron hochgezaehlt, sind die Turns eines
+            // fehlgeschlagenen Laufs dauerhaft verloren.
+            // The next run of this session waits for it (chainPostTurn).
+            const advanceWatermark = () => commitPostTurn(neoStore, {
+              ...(newTags ? { lastProcessedTurn: nextTurn } : {}),
               postProcessingFailures: 0,
+              retryTurnIds: [],
             });
-          };
-          if (postProcessing.length === 0) {
-            advanceWatermark();
-          } else {
-            const failures = Number(hooks?.agent_end?.postProcessingFailures) || 0;
-            Promise.all(postProcessing).then((results) => {
-              const decision = resolveWatermarkAdvance({
-                results,
-                failures,
-                maxRetries: MAX_POSTPROCESSING_RETRIES,
+            if (postProcessing.length === 0) {
+              await advanceWatermark();
+            } else {
+              const failures = Number(hooks?.agent_end?.postProcessingFailures) || 0;
+              settled = Promise.all(postProcessing).then(async (results) => {
+                const decision = resolveWatermarkAdvance({
+                  results,
+                  failures,
+                  maxRetries: MAX_POSTPROCESSING_RETRIES,
+                });
+                if (decision.gaveUp) {
+                  host.logger.warn?.(`memory-lancedb-namespaced: Nachverarbeitung ${MAX_POSTPROCESSING_RETRIES}x gescheitert — Watermark wird nachgezogen, ${normalizedTurns.length} Turn(s) bleiben unverarbeitet (agent=${agentId})`);
+                }
+                if (decision.advance) {
+                  await advanceWatermark();
+                  return;
+                }
+                host.logger.warn?.(`memory-lancedb-namespaced: Nachverarbeitung unvollstaendig — Watermark bleibt stehen, ${normalizedTurns.length} Turn(s) werden erneut versucht (${decision.nextFailures}/${MAX_POSTPROCESSING_RETRIES}, agent=${agentId})`);
+                await commitPostTurn(neoStore, {
+                  postProcessingFailures: decision.nextFailures,
+                  retryTurnIds: normalizedTurns.slice(-EPISODED_TURN_ID_MEMORY).map(turn => turn.id),
+                });
+              }).catch((aggErr) => {
+                host.logger.warn?.(`memory-lancedb-namespaced: Watermark-Nachlauf fehlgeschlagen: ${describeError(aggErr)}`);
               });
-              if (decision.gaveUp) {
-                host.logger.warn?.(`memory-lancedb-namespaced: Nachverarbeitung ${MAX_POSTPROCESSING_RETRIES}x gescheitert — Watermark wird nachgezogen, Turns ${lastCount}..${currentCount} bleiben unverarbeitet (agent=${agentId})`);
-              }
-              if (decision.advance) {
-                advanceWatermark();
-                return;
-              }
-              host.logger.warn?.(`memory-lancedb-namespaced: Nachverarbeitung unvollstaendig — Watermark bleibt bei ${lastCount}, Bereich wird erneut versucht (${decision.nextFailures}/${MAX_POSTPROCESSING_RETRIES}, agent=${agentId})`);
-              neoStore.recordHook("agent_end", { postProcessingFailures: decision.nextFailures });
-            }).catch((aggErr) => {
-              host.logger.warn?.(`memory-lancedb-namespaced: Watermark-Nachlauf fehlgeschlagen: ${String(aggErr)}`);
+            }
+          }
+          return { settled };
+        };
+        if (currentCount) {
+          const postTurn = chainPostTurn(JSON.stringify([neoStore.paths.hooks, identity.sessionKey]), runPostTurn);
+          // The capture does not wait for the LLM work of an earlier one.
+          if (postTurn.waiting) {
+            postTurn.started.catch((postTurnErr) => {
+              host.logger.warn(`memory-lancedb-namespaced: post-turn work failed for agent=${agentId}: ${describeError(postTurnErr)}`);
             });
+          } else {
+            await postTurn.started;
           }
         }
 
@@ -1589,6 +1834,7 @@ export function createTurnCapture(ctx) {
               id: row.id,
               createdAt: new Date(captureTimestamp).toISOString(),
               sessionId: event?.sessionId || event?.sessionKey || event?.runId || "",
+              sessionKey: row.sessionKey || captureSessionKey || "",
               vector: row.vector,
               topics: row.topics || [],
               entities: row.entities || [],
@@ -1627,11 +1873,12 @@ export function createTurnCapture(ctx) {
                 // text: daraus leitet buildEdgesForSession die Themen ab,
                 // die in der Tabelle nicht gespeichert sind.
                 fields: [
-                  "id", "createdAt", "text", "sessionId", "topics", "entities", "emotionalDominant", "emotionalIntensity",
+                  "id", "createdAt", "text", "sessionId", "sessionKey", "topics", "entities", "emotionalDominant", "emotionalIntensity",
                   "status", "epistemicStatus", "expiresAt", "scope", "agentId", "storedBy", "workspaceId", "workspaceKey", "ownerUserId",
                 ],
               });
             } catch (err) {
+              await waitForTimeoutSettlement(err);
               host.logger.debug(`memory-graph: recent ownership projection failed: ${describeError(err)}`);
             }
 
@@ -1644,29 +1891,21 @@ export function createTurnCapture(ctx) {
               [...recentExisting.filter((r) => !neueIds.has(String(r.id))), ...newMemories],
               db.table,
               host.logger,
-              { requestContext: memoryCtx },
+              {
+                requestContext: memoryCtx,
+                schemaFieldNames: db.schemaFieldNames,
+                onTimeoutSettlement: (settlement) => {
+                  graphTimeoutSettlements.push(Promise.resolve(settlement).catch(() => {}));
+                },
+              },
             ) : [];
 
-            // Episode-Anchor-Edges — nur für Episoden im aktuellen Zeitfenster
-            const allEpisodes = neoStore.readEpisodes(100, memoryCtx);
-            const twoHoursAgo = captureTimestamp - 2 * 60 * 60 * 1000;
-            const recentEpisodes = allEpisodes.filter(ep => {
-              const epStart = new Date(ep.startTime).getTime();
-              return epStart >= twoHoursAgo;
-            });
-            const episodeEdges = buildEpisodeAnchorEdges(
-              recentEpisodes,
-              newMemories,
-              { requestContext: memoryCtx },
-            );
-
-            const combinedEdges = [...allEdges, ...episodeEdges];
-
+            // Episode anchors are committed with their source turns in post-turn-work.
             // Dedupliziere gegen existierende Edges
-            const newUniqueEdges = combinedEdges.filter(edge => !edgeExists(edge));
+            const newUniqueEdges = allEdges.filter(edge => !edgeExists(edge));
 
             if (newUniqueEdges.length > 0) {
-              neoStore.appendGraphEdges(newUniqueEdges);
+              await writeNeoPatiently(neoStore, "appendGraphEdges", newUniqueEdges);
               for (const edge of newUniqueEdges) {
                 graphMetrics.record(edge.type);
               }
@@ -1679,17 +1918,19 @@ export function createTurnCapture(ctx) {
                 const allEdges = neoStore.readGraphEdges(5_000, memoryCtx);
                 const reportPath = writeGraphConstellationReport(allEdges, hookCtx.workspaceDir);
                 if (reportPath) {
-                  host.logger.info(`memory-graph: constellation report written to ${reportPath}`);
+                  host.logger.info(`memory-graph: constellation report written report=${shortHash(reportPath)}`);
                 }
               } catch (vaultErr) {
-                host.logger.warn?.(`memory-graph: vault report failed: ${String(vaultErr)}`);
+                host.logger.warn?.(`memory-graph: vault report failed: ${describeError(vaultErr)}`);
               }
             }
           } catch (graphErr) {
-            host.logger.warn?.(`memory-lancedb-namespaced: graph build failed: ${String(graphErr)}`);
+            await waitForTimeoutSettlement(graphErr);
+            host.logger.warn?.(`memory-lancedb-namespaced: graph build failed: ${describeError(graphErr)}`);
           }
         }
       } catch (err) {
+        await waitForTimeoutSettlement(err);
         if (opts.report && !rowsSettled) opts.report.incomplete = isAbortError(err) || signal?.aborted ? "aborted" : "capture-failed";
         if (isAbortError(err)) {
           // Ohne Zaehler: `stored`/`skipped` leben im try-Block und sind
@@ -1702,7 +1943,20 @@ export function createTurnCapture(ctx) {
       } finally {
         releaseSources?.();
       }
+      if (graphTimeoutSettlements.length > 0) {
+        // Propagate a synthetic TimeoutError to AgentDbPool.withDb so the B7
+        // lease stays held until all timed-out vectorSearch calls settle,
+        // without blocking capture completion.
+        const deferred = new TimeoutError("memory-graph.vectorSearch.deferred", 0);
+        deferred.settlement = Promise.allSettled(graphTimeoutSettlements);
+        deferred._graphDeferredLease = true;
+        throw deferred;
+      }
       });
+      } catch (leaseErr) {
+        if (!leaseErr?._graphDeferredLease) throw leaseErr;
+      }
+      return captureResult;
       } finally {
         // Rest des Budgets fuer die Wartung. Ist es schon aufgebraucht,
         // bleibt der Rueckstau stehen und der naechste Lauf macht weiter —
@@ -1711,7 +1965,7 @@ export function createTurnCapture(ctx) {
           try {
             await runNeoEmbeddingDrain();
           } catch (drainErr) {
-            host.logger.warn(`plur1bus-neo: embedding queue drain failed: ${String(drainErr)}`);
+            host.logger.warn(`plur1bus-neo: embedding queue drain failed: ${describeError(drainErr)}`);
           }
         }
       }

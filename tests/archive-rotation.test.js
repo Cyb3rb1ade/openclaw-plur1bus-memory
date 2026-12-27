@@ -39,7 +39,7 @@ function cleanup(dir) {
   }
 }
 
-import * as fs from "node:fs";
+import fs from "node:fs";
 
 function writeFileWithMtime(dir, name, content, mtimeMs) {
   const p = join(dir, name);
@@ -248,4 +248,111 @@ test("no criteria returns empty result", () => {
   } finally {
     cleanup(dir);
   }
+});
+
+test("N23-5-6 redacts host paths in reason when copyFileSync or unlinkSync fails", (t) => {
+  const dir = makeTempDir("plur1bus-n23-5-6-");
+  try {
+    const filePath = writeFileWithMtime(dir, "secret-old.md", "content", Date.now() - 40 * 86400000);
+
+    t.mock.method(fs, "copyFileSync", () => {
+      const err = new Error(`EACCES: permission denied, copyfile '${filePath}' -> '${join(dir, "stale", "secret-old.md")}'`);
+      err.code = "EACCES";
+      throw err;
+    });
+    const moved = rotateOldArchives(dir, {
+      dryRun: false,
+      action: "move",
+      maxAgeDays: 30,
+      mutationPolicy: rotationPolicy(dir, "move"),
+    });
+    assert.equal(moved.skipped, 1);
+    assert.equal(moved.moved, 0);
+    assert.equal(moved.files[0].action, "skipped");
+    assert.match(moved.files[0].reason, /code=EACCES/);
+    assert.equal(moved.files[0].reason.includes(dir), false, moved.files[0].reason);
+    assert.equal(moved.files[0].reason.includes("secret-old.md"), false, moved.files[0].reason);
+
+    t.mock.method(fs, "unlinkSync", () => {
+      const err = new Error(`EBUSY: resource busy or locked, unlink '${filePath}'`);
+      err.code = "EBUSY";
+      throw err;
+    });
+    const deleted = rotateOldArchives(dir, {
+      dryRun: false,
+      action: "delete",
+      allowDelete: true,
+      maxAgeDays: 30,
+      mutationPolicy: rotationPolicy(dir, "delete"),
+    });
+    assert.equal(deleted.skipped, 1);
+    assert.equal(deleted.deleted, 0);
+    assert.equal(deleted.files[0].action, "skipped");
+    assert.match(deleted.files[0].reason, /code=EBUSY/);
+    assert.equal(deleted.files[0].reason.includes(dir), false, deleted.files[0].reason);
+    assert.equal(deleted.files[0].reason.includes("secret-old.md"), false, deleted.files[0].reason);
+  } finally {
+    cleanup(dir);
+  }
+});
+
+test("N29-5-1: archive rotation never replaces an earlier version or a concurrent destination", (t) => {
+  const dir = makeTempDir();
+  const options = { dryRun: false, maxAgeDays: 30, mutationPolicy: rotationPolicy(dir) };
+  const old = Date.now() - 40 * 86400000;
+  const path = writeFileWithMtime(dir, "commands.md", "first with notes", old);
+  assert.equal(rotateOldArchives(dir, options).moved, 1);
+  writeFileWithMtime(dir, "commands.md", "second", old);
+  const retry = rotateOldArchives(dir, options);
+  assert.equal(retry.moved, 0);
+  assert.equal(retry.skipped, 1);
+  assert.equal(fs.readFileSync(path, "utf8"), "second");
+  assert.equal(fs.readFileSync(join(dir, "stale", "commands.md"), "utf8"), "first with notes");
+
+  const other = writeFileWithMtime(dir, "other.md", "third", old);
+  const copy = fs.copyFileSync;
+  t.mock.method(fs, "copyFileSync", (from, to, mode) => {
+    fs.writeFileSync(to, "concurrent", { flag: "wx" });
+    return copy(from, to, mode);
+  });
+  assert.equal(rotateOldArchives(dir, options).skipped, 2);
+  assert.equal(fs.readFileSync(other, "utf8"), "third");
+  assert.equal(fs.readFileSync(join(dir, "stale", "other.md"), "utf8"), "concurrent");
+});
+
+test("N30-5-4: age selects eligible files and size limits the excess", () => {
+  const dir = makeTempDir();
+  const now = Date.parse("2026-10-01");
+  const mutationPolicy = rotationPolicy(dir);
+  for (let i = 0; i < 4; i++) writeFileWithMtime(dir, i + ".md", "x".repeat(1024), now - (60 - 11 * i) * 86400000);
+  for (const limit of [4, 3, 2]) {
+    const result = rotateOldArchives(dir, { now, dryRun: false, maxAgeDays: 30, maxSizeMB: limit / 1024, mutationPolicy });
+    assert.deepEqual(result.files.map(file => file.name), limit === 2 ? ["0.md"] : []);
+    assert.equal(result.moved, limit === 2 ? 1 : 0);
+  }
+});
+
+test("N37-5-2 skip a blocked destination before calculating the remaining size", () => {
+  const dir = makeTempDir();
+  const now = Date.now();
+  const opts = { now, maxSizeMB: 2 / 1024, mutationPolicy: rotationPolicy(dir) };
+  for (const [i, name] of ["first.md", "second.md", "third.md"].entries()) {
+    writeFileWithMtime(dir, name, "x".repeat(1024), now - (90 - i) * 86400000);
+  }
+  mkdirSync(join(dir, "stale"));
+  writeFileSync(join(dir, "stale/first.md"), "Keep");
+  for (const dryRun of [true, false]) {
+    const result = rotateOldArchives(dir, { ...opts, dryRun });
+    assert.equal(result.limitReached, true);
+    assert.deepEqual(result.files.map(file => file.name), ["first.md", "second.md"]);
+    assert.equal(result.skipped, 1);
+    assert.equal(result.moved, dryRun ? 0 : 1);
+  }
+  const last = rotateOldArchives(dir, { ...opts, dryRun: false, maxSizeMB: 0 });
+  assert.equal(last.moved, 1);
+  assert.equal(last.skipped, 1);
+  assert.equal(last.limitReached, false);
+  assert.ok(existsSync(join(dir, "first.md")));
+  assert.equal(fs.readFileSync(join(dir, "stale/first.md"), "utf8"), "Keep");
+  assert.ok(existsSync(join(dir, "stale/third.md")));
 });

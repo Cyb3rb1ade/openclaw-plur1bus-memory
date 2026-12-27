@@ -44,6 +44,7 @@ const CONFIG_MUTATION_SITES = Object.freeze({
   "lib/setup/feature-cron-plan.js": "plans cron jobs from the authored host config at setup",
   "lib/setup/feature-profiles.js": "merges a feature profile into the host config",
   "lib/setup/skill-default.js": "the S-5 mutator writes the skill default (skillMiner.hostSync.enabled) into the host config on a user action",
+  "lib/store-location.js": "offline restore reads the saved layout to locate the active table before activation",
   "lib/telegram-commands/feature-toggle.js": "the Telegram toggle writes a feature switch into the host config",
   "lib/telegram-commands/status-data.js": "the Telegram status command shows the configured vault-sync switch",
   "lib/temperament-command.js": "the temperament command writes into, and shows, the host config",
@@ -80,6 +81,14 @@ describe("engine config readAt audit", () => {
     const expected = [...Object.keys(CONFIG_MUTATION_SITES), "engine/config/live-config.js"].sort();
     assert.deepEqual(matching, expected);
     assert.ok(!matching.includes("engine/create-engine.js"));
+  });
+
+  it("keeps the snapshot layout reader outside the engine runtime", () => {
+    const callers = SOURCES.filter(({ text }) => /["'][^"']*reapply-tombstones\.js["']/.test(text));
+    assert.deepEqual(callers.map(({ rel }) => rel), []);
+    for (const script of ["scripts/reapply-tombstones.mjs", "scripts/snapshot-store.mjs"]) {
+      assert.match(readFileSync(join(ROOT, script), "utf8"), /snapshot\/reapply-tombstones\.js/);
+    }
   });
 
   it("every readLiveConfigValue call names a host re-read path", () => {

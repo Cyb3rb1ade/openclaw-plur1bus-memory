@@ -83,6 +83,7 @@ describe("db-adapter updateCard — BigInt aus LanceDB", () => {
     assert.strictEqual(added.versionNumber, 2, "Number 2, kein BigInt und kein Wurf");
     assert.strictEqual(typeof added.versionNumber, "number");
     assert.strictEqual(added.previousVersion, EXISTING.id);
+    assert.strictEqual(added.summary, "Corrected fact");
     assert.strictEqual(superseded.values.status, "superseded");
   });
 });
@@ -111,4 +112,21 @@ it("preserves group attribution on a corrected card and embeds the corrected bod
   for (const field of ["speakerId", "speakerName", "speakerKind", "groupTitle", "threadId", "replyToId"]) {
     assert.equal(added[field], existing[field]);
   }
+});
+
+it("N52-2-4 recheck expiry after embedding in the adapter path", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  const writes = [];
+  const adapter = createDbAdapter({
+    basePath: "/unused/plur1bus-updatecard-expiry",
+    embedder: { embed: async () => { t.mock.timers.tick(1000); return [0, 1]; } },
+    getTable: async () => ({
+      query: () => ({ where: () => ({ limit: () => ({ toArray: async () => [{ ...EXISTING, expiresAt: 1500 }] }) }) }),
+      add: async () => writes.push("insert"),
+      update: async () => writes.push("update"),
+    }),
+  });
+  t.after(() => adapter.shutdown());
+  await assert.rejects(() => adapter.updateCard("main", EXISTING.id, "Corrected fact"), /expired/);
+  assert.deepEqual(writes, []);
 });

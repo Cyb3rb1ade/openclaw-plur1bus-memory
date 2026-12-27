@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
 
 import {
@@ -24,11 +24,11 @@ function configFile(contents, { name = "openclaw.json" } = {}) {
 }
 
 test("der Pfad der Konfigurationsdatei folgt derselben Rangfolge wie beim Host", () => {
-  assert.equal(resolveHostConfigPath({ OPENCLAW_CONFIG_PATH: "/x/y.json" }, "/home/u"), "/x/y.json");
-  // join(): the host joins with the platform separator ("\\" on win32).
-  assert.equal(resolveHostConfigPath({ OPENCLAW_STATE_DIR: "/state" }, "/home/u"), join("/state", "openclaw.json"));
-  assert.equal(resolveHostConfigPath({ OPENCLAW_HOME: "/oc" }, "/home/u"), join("/oc", "openclaw.json"));
-  assert.equal(resolveHostConfigPath({}, "/home/u"), join("/home/u", ".openclaw", "openclaw.json"));
+  assert.equal(resolveHostConfigPath({ OPENCLAW_CONFIG_PATH: "/x/y.json" }, "/home/u"), resolve("/x/y.json"));
+  // resolve(): the host makes every path absolute, on win32 with a drive.
+  assert.equal(resolveHostConfigPath({ OPENCLAW_STATE_DIR: "/state" }, "/home/u"), resolve("/state/openclaw.json"));
+  assert.equal(resolveHostConfigPath({ OPENCLAW_HOME: "/oc" }, "/home/u"), resolve("/oc/openclaw.json"));
+  assert.equal(resolveHostConfigPath({}, "/home/u"), resolve("/home/u/.openclaw/openclaw.json"));
 });
 
 test("liest genau den Plugin-Teilbaum und meldet Fehler als Zustand, nicht als Ausnahme", () => {

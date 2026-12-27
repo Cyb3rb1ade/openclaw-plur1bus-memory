@@ -44,6 +44,7 @@ const MESSAGES = Object.freeze({
     rerankerOnlyBanner: "Reranker-only write mode: you can switch the reranker here. Set controlUi.writeActions to \"all\" in OpenClaw Config to unlock all switches.",
     noWriteScopeBanner: "Your connected operator session lacks operator.write scope — controls are read-only.",
     adminRequired: "Administrator permissions (operator.admin) are required for this change.",
+    settingFixed: "Fixed: PLUR1BUS allows only this value.",
     guardedNeedsAdmin: "Guarded switch: it weakens or widens a protection, so changing it needs administrator permissions (operator.admin).",
     rerankerRemoteAdminOnly: "A custom reranker endpoint can only be set with administrator permissions (operator.admin). It must use https.",
     openConfig: "OpenClaw Config",
@@ -53,6 +54,7 @@ const MESSAGES = Object.freeze({
     pendingFresh: "Saved {age}; OpenClaw reloads the plugin in about a minute. Running values remain active until reload lands.",
     pendingStale: "Saved {age}; reload normally lands within a minute — restart the gateway if the change did not take effect.",
     pendingUnreadable: "openclaw.json could not be read, so pending reload status is unknown.",
+    pendingMissing: "openclaw.json was not found where the Gateway environment points, so changes waiting for a reload cannot be shown.",
     pendingShowDiff: "Show changed keys ({n})",
     pendingHideDiff: "Hide changed keys",
     pendingBadge: "pending",
@@ -102,10 +104,12 @@ const MESSAGES = Object.freeze({
     kpiLowerBound: "lower bound (scan capped)",
     kpiCompleteScan: "complete scan",
     kpiAllClear: "all clear",
+    kpiLogUnknown: "LLM {n} · gateway log unreadable",
     kpiObserved: "Snapshot observed {age}",
     kpiAgentsTracked: "{n} partitions",
     kpiFeaturesDetail: "{blocked} blocked · {off} off",
     kpiSynced: "In sync with config",
+    kpiPendingUnknown: "Unknown: openclaw.json is unreadable or was not found",
     kpiAwaitingReload: "Reload pending",
     sectionEmbeddingSpace: "Active Embedding Space",
     sectionReranking: "Active Reranker",
@@ -173,6 +177,8 @@ const MESSAGES = Object.freeze({
     jevKeyPlaceholder: "Enter new Jev API key…",
     jevKeySave: "Save / Replace",
     jevKeyRemove: "Remove stored key",
+    jevKeyConfirmRemoveTitle: "Remove the stored Jev API key?",
+    jevKeyConfirmRemoveBody: "Deletes the key from openclaw.json. It cannot be shown or restored here. Afterwards the environment variable applies, if one is set.",
     jevKeyHint: "Applies to all agents. Stored keys are never displayed; removal restores the environment variable fallback.",
     jevNoKeyWarning: "No Jev key found — Automatic currently behaves like Both.",
     rerankerTitle: "Reranker Provider",
@@ -180,6 +186,9 @@ const MESSAGES = Object.freeze({
     rerankerCustomEndpoint: "Custom endpoint / remote options",
     rerankerBaseUrl: "Base URL",
     rerankerProtocol: "Protocol",
+    rerankerProtocolKeep: "unchanged (Cohere if none is set)",
+    rerankerKeyUnclear: "The configuration does not say which provider the stored key belongs to. Set reranker.provider in openclaw.json once to that provider (for example cohere), then switch here.",
+    rerankerReplaceKeyTitle: "Delete the stored reranker key?",
     rerankerModel: "Model ID",
     supersessionTitle: "Supersession Recall & Backfill",
     supersessionSearch: "Filter agents…",
@@ -224,7 +233,7 @@ const MESSAGES = Object.freeze({
     modelsOnlyOverrides: "Overrides only",
     // Skills view
     skillsTitle: "Mined Skills & Workshop Curation",
-    skillsDesc: "Weekly Skill Miner extracts recurring procedures from corroborated memories into OpenClaw Skill Workshop drafts.",
+    skillsDesc: "The nightly Skill Miner extracts recurring procedures from corroborated memories into OpenClaw Skill Workshop drafts.",
     skillsTabPending: "Pending ({n})",
     skillsTabActive: "Active ({n})",
     skillsTabDeclined: "Declined ({n})",
@@ -401,7 +410,7 @@ const MESSAGES = Object.freeze({
     reeConfirmDiscardBody: "The copied vectors of migration {id} are deleted. The active memory is not touched.",
     reeConfirmSwitchBackTitle: "Switch back to the previous embedding?",
     reeConfirmSwitchBackBody: "Memories written since the switch exist only in the newer copy and will be lost from recall. Migration {id} is rolled back.",
-    reeAckLostWrites: "I understand that memories written since the switch are lost.",
+    reeAckLostWrites: "I understand that everything written or changed since the switch is lost. Deletions are kept.",
     reeHistoryTitle: "Earlier migrations",
     reeNoRow: "—",
     reeNeoTitle: "Neo vectors",
@@ -457,7 +466,8 @@ const MESSAGES = Object.freeze({
     remRemove: "Remove",
     remLicenseCheck: "I accept the LFM Open License v1.0 (commercial use under $10M annual revenue).",
     remConfirmRemoveTitle: "Remove local decision model?",
-    remConfirmRemoveBody: "Deletes downloaded weights for {model} and resets reminder detection mode to Automatic.",
+    remConfirmRemoveBody: "Deletes downloaded weights for {model} and resets detection to Automatic. With a TypeSafe key, texts then go to TypeSafe.",
+    remConfirmRemoveUnusedBody: "Deletes downloaded weights for {model}. The detection choice stays as it is.",
     remSettingsTitle: "Reminder Delivery, Ask & Learning Switches",
     remModeAuto: "Automatic",
     remModeTypesafe: "Jev (TypeSafe)",
@@ -485,7 +495,7 @@ const MESSAGES = Object.freeze({
     no: "No",
     on: "On",
     off: "Off",
-    notSet: "Not set",
+    notConfigured: "no longer configured",
     none: "None",
     cmdKTitle: "Quick Jump & Search",
     cmdKPlaceholder: "Type a view, feature, setting, agent, or skill…",
@@ -553,8 +563,21 @@ const MESSAGES = Object.freeze({
     chartGaugesTitle: "Capacity & GC Headroom Gauges",
     gaugeProcessRss: "Gateway RSS",
     gaugeHoverHint: "Hover or focus a gauge to inspect exact capacity and archival metrics.",
-    chartSupersessionHint: "Bars show average lookup latency (tick = max ms); lower bar shows backfill completion.",
+    chartSupersessionHint: "Bars show average lookup latency (tick = max ms); the lower bar fills once the backfill is done.",
     chartBackfillShort: "Backfill",
+    chartBackfillDone: "done",
+    chartBackfillChecked: "{n} checked",
+    ariaNavigation: "PLUR1BUS navigation",
+    ariaViews: "Workspace views",
+    ariaLanguage: "Language",
+    ariaSortPartitions: "Sort partitions",
+    ariaFeatureCategories: "Feature categories",
+    ariaAgentFilter: "Filter by agent",
+    ariaChatModel: "Chat model for {id}",
+    ariaCompactionModel: "Compaction model for {id}",
+    ariaTemperament: "Temperament for {id}",
+    ariaSubagentModel: "Subagent chat model for {id}",
+    ariaBackgroundModel: "Default background model for {id}",
     // Sortable Table Columns
     colPartition: "Partition",
     colCards: "Cards",
@@ -574,7 +597,7 @@ const MESSAGES = Object.freeze({
     effectMigrationSwitch: "Switches active vector space · previous generation stays for rollback",
     // Specific Help Texts (EN)
     helpKpiHealth: "Overall readiness of PLUR1BUS LanceDB storage, embedding pipeline, and background health scan.",
-    helpKpiCards: "Total stored memory cards summed across all tracked agent partitions. The sparkline tracks changes across live polls in this session.",
+    helpKpiCards: "Total stored memory cards summed across all tracked agent partitions, including archived, superseded and deleted ones. /state counts only active ones. The sparkline tracks changes across live polls in this session.",
     helpKpiStorage: "Disk usage of PLUR1BUS LanceDB tables. Shows whether the scan walked every file or stopped at the scan bound.",
     helpKpiFeatures: "Count of PLUR1BUS capabilities currently running versus total registered feature cards.",
     helpKpiPending: "Settings already written to openclaw.json that are waiting for OpenClaw's plugin reload (~1 min) to take effect.",
@@ -591,7 +614,7 @@ const MESSAGES = Object.freeze({
     helpReranker: "Second-stage model that re-scores top recall candidates for precision. Local models need no API key; hosted providers use OpenClaw Secrets or env vars.",
     helpModelPrep: "Downloads and SHA-256 verifies a pinned local embedding model and Matryoshka dimension width without altering your active vector space.",
     helpReembed: "Copy-on-write vector migration pipeline. Plan estimates cost, Copy builds an isolated target store, Validate checks recall, and Switch flips traffic with rollback preserved.",
-    helpSkills: "Weekly Skill Miner drafts reusable agent instructions from corroborated memories. Approve installs to Workshop; Decline or Withdraw blocks future re-mining.",
+    helpSkills: "The nightly Skill Miner drafts reusable agent instructions from corroborated memories. Approve installs to Workshop; Decline or Withdraw blocks future re-mining.",
     helpReminders: "Decides whether incoming messages contain reminders using TypeSafe Jev, a local GGUF model, or the built-in time parser.",
     helpPendingBar: "Shows keys where openclaw.json differs from the running plugin snapshot until OpenClaw finishes reloading.",
     helpCredentials: "Shows whether each provider has a reachable API key or uses OpenClaw's host route. Secret values are never projected.",
@@ -653,6 +676,7 @@ const MESSAGES = Object.freeze({
     colSource: "Source",
     srcHostRoute: "OpenClaw default route",
     srcEnvDefault: "environment (default)",
+    srcEnvUnused: "environment variable set, but not named in the config: pick the provider again under Reranker",
     srcNoKeyNeeded: "no key needed",
     srcPlaintext: "openclaw.json",
     srcEnv: "environment",
@@ -679,7 +703,7 @@ const MESSAGES = Object.freeze({
     expTitle: "PLUR1BUS Experience",
     expDesc: "Choose how much your agents do on their own. A level switches whole groups of features on or off without touching the single switches. Pick it for all agents or for one agent.",
     expAppliesNow: "Takes effect immediately: from the next turn or job, no restart needed.",
-    expUnchosenBanner: "No level chosen yet. Everything runs as before, which matches Alive. Choose a level to change that.",
+    expUnchosenBanner: "No level chosen yet. Everything runs as before, which matches Alive; the recall filter also runs with a TypeSafe key. Choose a level to change that.",
     expScopeGlobal: "Base level (all agents)",
     expScopeDefault: "Agents without their own choice",
     expStateLevel: "Level: {level}",
@@ -808,6 +832,8 @@ const MESSAGES = Object.freeze({
     instLocalDesc: "Up to two llama-server processes on this machine, bound to 127.0.0.1. Nothing is downloaded or started without your action; start and stop store a target state that survives a restart.",
     instSlotChat: "Chat slot",
     instSlotEmbedding: "Embedding slot",
+    instSlotMedia: "Media slot",
+    instSlotVision: "Vision slot",
     instColSlot: "Slot",
     instColModel: "Model",
     instColFiles: "Files",
@@ -947,6 +973,12 @@ const MESSAGES = Object.freeze({
     mediaCode_limits_required: "Operating limits missing: {list}. Type them in the card.",
     mediaCode_shadow_not_evaluated: "Evaluate the shadow counters first, then confirm capture mode on.",
     mediaCode_agent_scope_unsupported: "The media space has no per-agent setting.",
+    mediaCode_provider_quota_exhausted: "The embedding endpoint reports no balance left. Top it up, then continue the run; copied media are kept.",
+    mediaCode_provider_unavailable: "The embedding endpoint was not available for too long. Copied media are kept; continue the run later.",
+    mediaCode_source_read_failed: "A media file could not be read right now. Try again.",
+    mediaCode_target_access_failed: "The copy could not be written or read right now. Check the free disk space, then continue the run; copied media are kept.",
+    mediaCode_state_access_failed: "The state of the run could not be saved or read right now. Check the free disk space, then continue the run; copied media are kept.",
+    mediaCode_target_damaged: "The copy is damaged or missing. Discard the target and plan the re-embedding again.",
     mediaCode_ffmpeg_unavailable: "ffmpeg was not found. Detect it first or give a path.",
     mediaCode_runtime_unavailable: "The media runtime is not running (restart pending).",
     mediaCode_workspace_unknown: "Workspace of the agent unknown.",
@@ -1022,7 +1054,7 @@ const MESSAGES = Object.freeze({
     mediaReActive: "active",
     mediaReValidationText: "{probed} of {rows} rows probed; freeze {ms} ms; delta at the end {delta} rows",
     mediaReCatchUpText: "{rows} rows in {ms} ms",
-    mediaReQueueText: "{waiting} waiting (limit {cap}, {full} turned away)",
+    mediaReQueueText: "{waiting} waiting (limit {cap} per kind, {full} turned away)",
     mediaReRole_previous: "old generation",
     mediaReRole_rolledBack: "replaced generation",
     mediaReRole_holder: "older generation",
@@ -1177,6 +1209,7 @@ const MESSAGES = Object.freeze({
     rerankerOnlyBanner: "Nur Reranker-Schreibmodus: Hier kann nur der Reranker gewechselt werden. Setze controlUi.writeActions auf „all“ für alle Schalter.",
     noWriteScopeBanner: "Deine aktuelle Sitzung hat keinen operator.write-Scope — Ansicht ist schreibgeschützt.",
     adminRequired: "Für diese Änderung sind Administratorrechte (operator.admin) erforderlich.",
+    settingFixed: "Fest eingestellt: PLUR1BUS lässt nur diesen Wert zu.",
     guardedNeedsAdmin: "Geschützter Schalter: Er schwächt oder erweitert einen Schutz, deshalb braucht die Änderung Administratorrechte (operator.admin).",
     rerankerRemoteAdminOnly: "Einen eigenen Reranker-Endpunkt kann nur ändern, wer Administratorrechte (operator.admin) hat. Er muss https verwenden.",
     openConfig: "OpenClaw Config",
@@ -1186,6 +1219,7 @@ const MESSAGES = Object.freeze({
     pendingFresh: "Gespeichert {age}; OpenClaw lädt das Plugin in etwa einer Minute neu. Bis dahin gelten die laufenden Werte.",
     pendingStale: "Gespeichert {age}; ein Reload dauert normalerweise eine Minute — starte das Gateway neu, falls nichts übernommen wurde.",
     pendingUnreadable: "openclaw.json konnte nicht gelesen werden — ausstehende Änderungen unbekannt.",
+    pendingMissing: "openclaw.json wurde dort, wohin die Gateway-Umgebung zeigt, nicht gefunden. Änderungen, die auf das Neuladen warten, lassen sich deshalb nicht anzeigen.",
     pendingShowDiff: "Geänderte Schlüssel anzeigen ({n})",
     pendingHideDiff: "Geänderte Schlüssel ausblenden",
     pendingBadge: "ausstehend",
@@ -1232,10 +1266,12 @@ const MESSAGES = Object.freeze({
     kpiLowerBound: "Untergrenze (Scan gedeckelt)",
     kpiCompleteScan: "vollständiger Scan",
     kpiAllClear: "alles unauffällig",
+    kpiLogUnknown: "LLM {n} · Gateway-Log nicht lesbar",
     kpiObserved: "Snapshot beobachtet {age}",
     kpiAgentsTracked: "{n} Partitionen",
     kpiFeaturesDetail: "{blocked} blockiert · {off} aus",
     kpiSynced: "Synchron mit Konfiguration",
+    kpiPendingUnknown: "Unbekannt: openclaw.json nicht lesbar oder nicht gefunden",
     kpiAwaitingReload: "Reload ausstehend",
     sectionEmbeddingSpace: "Aktiver Embedding-Raum",
     sectionReranking: "Aktiver Reranker",
@@ -1302,6 +1338,8 @@ const MESSAGES = Object.freeze({
     jevKeyPlaceholder: "Neuen Jev-API-Schlüssel eingeben…",
     jevKeySave: "Speichern / Ersetzen",
     jevKeyRemove: "Gespeicherten Schlüssel entfernen",
+    jevKeyConfirmRemoveTitle: "Gespeicherten Jev-API-Key entfernen?",
+    jevKeyConfirmRemoveBody: "Löscht den Schlüssel aus openclaw.json. Er lässt sich hier weder anzeigen noch wiederherstellen. Danach gilt die Umgebungsvariable, falls eine gesetzt ist.",
     jevKeyHint: "Gilt für alle Agenten. Gespeicherte Schlüssel werden nie angezeigt; Entfernen stellt den Umgebungs-Fallback wieder her.",
     jevNoKeyWarning: "Kein Jev-Schlüssel gefunden — Automatisch verhält sich derzeit wie Beides.",
     rerankerTitle: "Reranker-Provider",
@@ -1309,6 +1347,9 @@ const MESSAGES = Object.freeze({
     rerankerCustomEndpoint: "Eigener Endpunkt / Remote-Optionen",
     rerankerBaseUrl: "Basis-URL",
     rerankerProtocol: "Protokoll",
+    rerankerProtocolKeep: "unverändert (Cohere, wenn keines gesetzt ist)",
+    rerankerKeyUnclear: "Aus der Konfiguration geht nicht hervor, zu welchem Provider der gespeicherte Schlüssel gehört. Setze reranker.provider in openclaw.json einmal auf diesen Provider (zum Beispiel cohere) und schalte danach hier um.",
+    rerankerReplaceKeyTitle: "Gespeicherten Reranker-Schlüssel löschen?",
     rerankerModel: "Modell-ID",
     supersessionTitle: "Supersession-Recall & Backfill",
     supersessionSearch: "Agenten filtern…",
@@ -1351,7 +1392,7 @@ const MESSAGES = Object.freeze({
     modelsTasksFilter: "Aufgaben filtern…",
     modelsOnlyOverrides: "Nur Überschreibungen",
     skillsTitle: "Geminte Skills & Workshop-Kuratierung",
-    skillsDesc: "Der wöchentliche Skill-Miner extrahiert wiederkehrende Abläufe aus belegten Erinnerungen als Entwürfe im OpenClaw Skill Workshop.",
+    skillsDesc: "Der nächtliche Skill-Miner extrahiert wiederkehrende Abläufe aus belegten Erinnerungen als Entwürfe im OpenClaw Skill Workshop.",
     skillsTabPending: "Offen ({n})",
     skillsTabActive: "Aktiv ({n})",
     skillsTabDeclined: "Abgelehnt ({n})",
@@ -1527,7 +1568,7 @@ const MESSAGES = Object.freeze({
     reeConfirmDiscardBody: "Die kopierten Vektoren von Migration {id} werden gelöscht. Das aktive Gedächtnis wird nicht angefasst.",
     reeConfirmSwitchBackTitle: "Auf das vorherige Embedding zurückschalten?",
     reeConfirmSwitchBackBody: "Erinnerungen, die seit dem Umschalten entstanden sind, gibt es nur in der neueren Kopie und fehlen danach im Recall. Migration {id} wird zurückgerollt.",
-    reeAckLostWrites: "Mir ist klar, dass seit dem Umschalten geschriebene Erinnerungen verloren gehen.",
+    reeAckLostWrites: "Mir ist klar, dass alles verloren geht, was seit dem Umschalten geschrieben oder geändert wurde. Löschungen bleiben erhalten.",
     reeHistoryTitle: "Frühere Migrationen",
     reeNoRow: "—",
     reeNeoTitle: "Neo-Vektoren",
@@ -1582,7 +1623,8 @@ const MESSAGES = Object.freeze({
     remRemove: "Entfernen",
     remLicenseCheck: "Ich akzeptiere die LFM Open License v1.0 (kommerziell unter 10 Mio. USD Jahresumsatz).",
     remConfirmRemoveTitle: "Lokales Erkennungsmodell entfernen?",
-    remConfirmRemoveBody: "Löscht die heruntergeladenen Gewichte von {model} und stellt die Erkennung auf Automatisch zurück.",
+    remConfirmRemoveBody: "Löscht die heruntergeladenen Gewichte von {model} und stellt die Erkennung auf Automatisch zurück. Mit TypeSafe-Schlüssel gehen Texte dann an TypeSafe.",
+    remConfirmRemoveUnusedBody: "Löscht die heruntergeladenen Gewichte von {model}. Die Auswahl der Erkennung bleibt unverändert.",
     remSettingsTitle: "Reminder-Zustellung, Rückfragen & Lern-Schalter",
     remModeAuto: "Automatisch",
     remModeTypesafe: "Jev (TypeSafe)",
@@ -1608,7 +1650,7 @@ const MESSAGES = Object.freeze({
     no: "Nein",
     on: "An",
     off: "Aus",
-    notSet: "Nicht gesetzt",
+    notConfigured: "nicht mehr konfiguriert",
     none: "Keine",
     cmdKTitle: "Schnellsuche & Navigation",
     cmdKPlaceholder: "Ansicht, Feature, Schalter, Agent oder Skill eingeben…",
@@ -1676,8 +1718,21 @@ const MESSAGES = Object.freeze({
     chartGaugesTitle: "Kapazität & GC-Reserve",
     gaugeProcessRss: "Gateway RSS",
     gaugeHoverHint: "Anzeige fokussieren für genaue Kapazitäts- und Archivierungsdaten.",
-    chartSupersessionHint: "Balken zeigen Ø-Latenz (Strich = Max ms); unterer Balken zeigt Backfill-Fortschritt.",
+    chartSupersessionHint: "Balken zeigen Ø-Latenz (Strich = Max ms); der untere Balken ist voll, sobald der Backfill fertig ist.",
     chartBackfillShort: "Backfill",
+    chartBackfillDone: "fertig",
+    chartBackfillChecked: "{n} geprüft",
+    ariaNavigation: "PLUR1BUS-Navigation",
+    ariaViews: "Ansichten",
+    ariaLanguage: "Sprache",
+    ariaSortPartitions: "Partitionen sortieren",
+    ariaFeatureCategories: "Feature-Kategorien",
+    ariaAgentFilter: "Nach Agent filtern",
+    ariaChatModel: "Chat-Modell für {id}",
+    ariaCompactionModel: "Kompaktierungsmodell für {id}",
+    ariaTemperament: "Temperament für {id}",
+    ariaSubagentModel: "Subagenten-Chat-Modell für {id}",
+    ariaBackgroundModel: "Standard-Hintergrundmodell für {id}",
     // Sortable Table Columns
     colPartition: "Partition",
     colCards: "Karten",
@@ -1697,7 +1752,7 @@ const MESSAGES = Object.freeze({
     effectMigrationSwitch: "Schaltet aktiven Vektorraum um · alte Generation bleibt für Rollback erhalten",
     // Specific Help Texts (DE)
     helpKpiHealth: "Gesamtstatus von LanceDB-Speicher, Embedding-Pipeline und letztem Health-Scan.",
-    helpKpiCards: "Gesamtzahl gespeicherter Erinnerungskarten über alle Agenten-Partitionen. Die Sparkline zeigt den Verlauf während dieser Sitzung.",
+    helpKpiCards: "Gesamtzahl gespeicherter Erinnerungskarten über alle Agenten-Partitionen, auch archivierte, ersetzte und gelöschte. /state zählt nur aktive. Die Sparkline zeigt den Verlauf während dieser Sitzung.",
     helpKpiStorage: "Belegter Speicherplatz der LanceDB-Tabellen. Zeigt an, ob der Scan vollständig oder gedeckelt war.",
     helpKpiFeatures: "Anzahl der tatsächlich laufenden PLUR1BUS-Funktionen im Verhältnis zu allen registrierten Modulen.",
     helpKpiPending: "Einstellungen, die bereits in openclaw.json stehen, aber noch auf den Plugin-Reload (~1 Min.) warten.",
@@ -1707,14 +1762,14 @@ const MESSAGES = Object.freeze({
     helpDonut: "Gruppiert alle Feature-Karten nach aktuellem Zustand. Ein Klick öffnet Features & Schalter mit genau diesem Filter.",
     helpPartitionsChart: "Vergleicht die größten Agenten nach Kartenzahl oder LanceDB-Speicherbedarf. Ein Klick filtert die Tabelle darunter.",
     helpGauges: "Zeigt die Gateway-RAM-Auslastung (RSS vs. kritische Schwelle) und Top-Agenten gegen GC-Limits (Grün <70 %, Gelb 70–89 %, Rot ≥90 %).",
-    helpPartitionsTable: "Alle Agenten-, Primär-, Workspace- und Nutzer-Partitionen. Spaltenköpfe sortieren; „Verdichten“ fasst LanceDB-Fragmente zusammen.",
+    helpPartitionsTable: "Alle Agenten-, Primär-, Workspace- und Nutzer-Partitionen. Spaltenköpfe sortieren; „Kompaktieren“ fasst LanceDB-Fragmente zusammen.",
     helpSupersession: "Misst Latenz, Timeout-Quote und Backfill-Fortschritt beim Prüfen, ob neuere Erinnerungen ältere Fakten ersetzen.",
     helpCaptureChunking: "Legt fest, ob lange Nachrichten ganz, geteilt, in beiden Formen oder dynamisch über Jev gespeichert werden.",
     helpJevKey: "API-Schlüssel für TypeSafe Jev beim Aufteilen. Wird geschützt per RPC gespeichert und niemals im Klartext angezeigt.",
     helpReranker: "Sortiert Recall-Treffer in einer zweiten Stufe nach Relevanz neu. Lokale Modelle arbeiten ohne API-Key; gehostete nutzen OpenClaw Secrets.",
     helpModelPrep: "Lädt ein fixiertes lokales Embedding-Modell samt Matryoshka-Dimension und prüft SHA-256, ohne den aktiven Vektorraum zu ändern.",
     helpReembed: "Copy-on-Write-Migration in einen neuen Vektorraum: Trockenlauf schätzt Aufwand, Kopie baut isolierten Zielspeicher, Umschaltung erhält Rollback.",
-    helpSkills: "Der wöchentliche Skill Miner erstellt Entwürfe aus wiederkehrenden Erinnerungen. Freigeben aktiviert im Workshop; Ablehnen/Zurückziehen sperrt den Namen.",
+    helpSkills: "Der nächtliche Skill Miner erstellt Entwürfe aus wiederkehrenden Erinnerungen. Freigeben aktiviert im Workshop; Ablehnen/Zurückziehen sperrt den Namen.",
     helpReminders: "Prüft eingehende Nachrichten auf Erinnerungen per TypeSafe Jev, lokalem GGUF-Modell oder Zeitparser.",
     helpPendingBar: "Zeigt Schlüssel, bei denen openclaw.json vom laufenden Plugin abweicht, bis der Reload abgeschlossen ist.",
     helpCredentials: "Zeigt nur Vorhandensein und Quelle von Zugangsdaten (oder Host-Route). Geheime Werte werden niemals übertragen.",
@@ -1776,6 +1831,7 @@ const MESSAGES = Object.freeze({
     colSource: "Quelle",
     srcHostRoute: "OpenClaw-Standardroute",
     srcEnvDefault: "Umgebung (Standard)",
+    srcEnvUnused: "Umgebungsvariable gesetzt, aber nicht in der Konfiguration genannt: Anbieter unter Reranker neu wählen",
     srcNoKeyNeeded: "kein Schlüssel nötig",
     srcPlaintext: "openclaw.json",
     srcEnv: "Umgebungsvariable",
@@ -1931,6 +1987,8 @@ const MESSAGES = Object.freeze({
     instLocalDesc: "Bis zu zwei llama-server-Prozesse auf diesem Rechner, nur an 127.0.0.1 gebunden. Ohne deine Aktion wird nichts geladen oder gestartet; Start und Stopp speichern einen Soll-Zustand, der einen Neustart übersteht.",
     instSlotChat: "Chat-Platz",
     instSlotEmbedding: "Embedding-Platz",
+    instSlotMedia: "Medien-Platz",
+    instSlotVision: "Platz für Bildbeschreibung",
     instColSlot: "Platz",
     instColModel: "Modell",
     instColFiles: "Dateien",
@@ -2070,6 +2128,12 @@ const MESSAGES = Object.freeze({
     mediaCode_limits_required: "Betriebsgrenzen fehlen: {list}. Trage sie in der Karte ein.",
     mediaCode_shadow_not_evaluated: "Werte zuerst die Shadow-Zähler aus, dann bestätige den Aufnahmemodus on.",
     mediaCode_agent_scope_unsupported: "Der Medienraum hat keine Einstellung je Agent.",
+    mediaCode_provider_quota_exhausted: "Das Guthaben beim Embedding-Endpunkt ist aufgebraucht. Lade es auf und setze den Lauf fort; kopierte Medien bleiben erhalten.",
+    mediaCode_provider_unavailable: "Der Embedding-Endpunkt war zu lange nicht verfügbar. Kopierte Medien bleiben erhalten; setze den Lauf später fort.",
+    mediaCode_source_read_failed: "Eine Mediendatei war gerade nicht lesbar. Versuche es erneut.",
+    mediaCode_target_access_failed: "Die Kopie ließ sich gerade nicht schreiben oder lesen. Prüfe den freien Speicherplatz und setze den Lauf fort; kopierte Medien bleiben erhalten.",
+    mediaCode_state_access_failed: "Der Stand des Laufs ließ sich gerade nicht speichern oder lesen. Prüfe den freien Speicherplatz und setze den Lauf fort; kopierte Medien bleiben erhalten.",
+    mediaCode_target_damaged: "Die Kopie ist beschädigt oder fehlt. Verwirf das Ziel und plane das Re-Embedding neu.",
     mediaCode_ffmpeg_unavailable: "ffmpeg wurde nicht gefunden. Erst erkennen oder einen Pfad angeben.",
     mediaCode_runtime_unavailable: "Die Medien-Laufzeit läuft nicht (Neustart ausstehend).",
     mediaCode_workspace_unknown: "Workspace des Agenten unbekannt.",
@@ -2145,7 +2209,7 @@ const MESSAGES = Object.freeze({
     mediaReActive: "aktiv",
     mediaReValidationText: "{probed} von {rows} Zeilen geprüft; Freeze {ms} ms; Delta am Ende {delta} Zeilen",
     mediaReCatchUpText: "{rows} Zeilen in {ms} ms",
-    mediaReQueueText: "{waiting} wartend (Grenze {cap}, {full} abgewiesen)",
+    mediaReQueueText: "{waiting} wartend (Grenze {cap} je Medienart, {full} abgewiesen)",
     mediaReRole_previous: "alte Generation",
     mediaReRole_rolledBack: "abgelöste Generation",
     mediaReRole_holder: "ältere Generation",
@@ -2333,7 +2397,7 @@ export function createTranslator(lang = "en") {
     let text = Object.hasOwn(dict, key) ? dict[key] : (MESSAGES.en[key] ?? key);
     if (vars && typeof vars === "object") {
       for (const [k, v] of Object.entries(vars)) {
-        text = text.replaceAll(`{${k}}`, String(v ?? ""));
+        text = text.replaceAll(`{${k}}`, () => String(v ?? ""));
       }
     }
     return text;
@@ -2386,8 +2450,16 @@ export function formatDecisionError(code, lang = "en") {
   return Object.hasOwn(table, code) ? table[code] : (lang === "de" ? "Unbekannter Fehler" : "Unknown error");
 }
 
+// States without a dictionary key; in English the state name itself is the label.
+const STATUS_DE = Object.freeze({
+  planned: "geplant", confirmed: "bestätigt", ready_to_switch: "bereit zum Umschalten", switching: "schaltet um", completed: "umgeschaltet",
+  rollback_planned: "Rückweg geplant", rolling_back: "rollt zurück", rolled_back: "zurückgerollt", cancelled: "abgebrochen",
+  attention: "beachten", starting: "startet", restarting: "Neustart geplant",
+  fixed: "fest", selectable: "wählbar", probe_required: "Prüfung nötig", unknown: "unbekannt",
+});
+
 export function statusLabel(state, lang = "en") {
-  const { t } = createTranslator(lang);
+  const { t, lang: code } = createTranslator(lang);
   const map = {
     ready: "statusReady",
     enabled: "statusEnabled",
@@ -2416,7 +2488,9 @@ export function statusLabel(state, lang = "en") {
     not_configured: "statusNotConfigured",
   };
   const key = map[state];
-  return key ? t(key) : String(state || "unknown").replaceAll("_", " ");
+  if (key) return t(key);
+  const name = String(state || "unknown");
+  return code === "de" && Object.hasOwn(STATUS_DE, name) ? STATUS_DE[name] : name.replaceAll("_", " ");
 }
 
 /* --------------------------------------------------------------------------
@@ -2638,6 +2712,10 @@ export function localizeRpcResult(res, lang = "en") {
   if (normalizeLang(lang) === "de" && code && Object.hasOwn(RPC_RESULTS_DE, code)) {
     return RPC_RESULTS_DE[code];
   }
-  if (typeof res?.message === "string" && res.message) return res.message;
+  if (typeof res?.message === "string" && res.message) {
+    // Texts the gateway page shares with its German cards arrive as "German / English".
+    const cut = Object.hasOwn(RPC_RESULTS_DE, code) ? res.message.indexOf(" / ") : -1;
+    return cut < 0 ? res.message : res.message.slice(cut + 3);
+  }
   return res?.ok === true ? t("lblSavedToast") : (code || t("lblActionFailedToast"));
 }

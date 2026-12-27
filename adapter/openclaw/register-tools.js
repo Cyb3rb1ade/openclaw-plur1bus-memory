@@ -6,7 +6,7 @@
  */
 
 import { createMemoryTools } from "../../engine/tools/memory-tools.js";
-import { createMemoryHostRuntime } from "../../lib/setup/memory-host-runtime.js";
+import { createMemoryHostRuntime, hostWorkspaceDir } from "../../lib/setup/memory-host-runtime.js";
 import { withAccessReadDbs } from "../../lib/shared-memory.js";
 import { resolveMemoryRequestContext } from "../../lib/memory-request-context.js";
 import { createRecallPhaseTimer } from "../../lib/recall-phase-timer.js";
@@ -139,6 +139,7 @@ export function registerMemoryCapability(internals, api) {
     }
     const dreamingStatusProvider = createDreamingStatusProvider({
       getPluginConfig: () => cfg,
+      experienceGate: internals.experienceGate,
       getCron: () => gatewayCronGetter?.(),
       readLastLightRun: (agentId) => readLightDreamRun({ baseDbPath, agentId }),
       logger: host.logger,
@@ -147,9 +148,11 @@ export function registerMemoryCapability(internals, api) {
     // Memory page reports "memory plugin unavailable". Everything the
     // runtime touches is built by createEngine() before this runs, and the
     // dependencies are closures that resolve when the host actually calls.
+    const hostConfig = () => host.runtime?.config?.current?.() ?? api.config ?? {};
     const memoryHostRuntime = createMemoryHostRuntime({
       logger: host.logger,
-      hostConfig: () => host.runtime?.config?.current?.() ?? api.config ?? {},
+      hostConfig,
+      workspaceDirOf: (forAgentId) => hostWorkspaceDir(host, hostConfig(), forAgentId),
       dbPath: () => baseDbPath,
       provider: () => ({
         provider: normalizedEmbeddingCfg.provider,
@@ -180,6 +183,7 @@ export function registerMemoryCapability(internals, api) {
           });
           const { memories } = await runMergedNamespaceRecall(initialized, {
             query,
+            timeZone: cfg.timezone,
             embeddings,
             topN: limit,
             budget: resolveRuntimeRecallBudget(query, limit, adaptiveBudgetCfg),

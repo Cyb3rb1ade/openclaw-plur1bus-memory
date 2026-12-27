@@ -33,6 +33,22 @@ describe("reembedding lifecycle (7.27.0)", () => {
   let handles;
   let selection;
 
+  it("keeps a Neo backup only with the generation that owns it", async () => {
+    const record = { state: "completed", id: "m", source: { generation: "g1" }, target: { generation: "g2" } };
+    const lifecycle = createReembeddingLifecycle({
+      stateStore: { transition() {}, list: () => [record] },
+      backend: {
+        removeGeneration() { assert.fail("dry run"); },
+        listGenerations: () => ["g1", "g2"].map(generation => ({ generation, manifest: {}, mtimeMs: 1, bytes: 42 })),
+      },
+      neoSidecar: { holdsBackup: () => true },
+      appendAudit: () => true,
+    });
+    const result = await lifecycle.cleanup();
+    assert.deepEqual(result.candidates.map(item => item.generation), ["g1"]);
+    assert.deepEqual(result.kept, [{ generation: "g2", reason: "neo_backup" }]);
+  });
+
   const open = ({ embedder } = {}) => {
     const backend = createLanceGenerationBackend({ stateRoot, activeRoot, activeGeneration: "generation-active", activeFingerprint: sourceFingerprint });
     const stateStore = createMigrationStateStore({ stateRoot, now: () => clock });

@@ -17,7 +17,7 @@ const sourceFingerprint = normalizeEmbeddingFingerprint({ provider: "openai", mo
 const targetFingerprint = normalizeEmbeddingFingerprint({ provider: "openai", model: "target", dimensions: 4 }, []);
 const planDigest = `sha256:${"a".repeat(64)}`;
 
-async function readyRecord(store, { sourceSecretRef = { source: "env", provider: "default", id: "OPENAI_API_KEY" } } = {}) {
+async function readyRecord(store, { fingerprint = sourceFingerprint, sourceSecretRef = { source: "env", provider: "default", id: "OPENAI_API_KEY" } } = {}) {
   const confirmation = createMigrationConfirmation({
     planDigest,
     expiresAt: 10_000,
@@ -31,7 +31,7 @@ async function readyRecord(store, { sourceSecretRef = { source: "env", provider:
     source: {
       generation: "generation-source",
       selection: { mode: "legacy" },
-      fingerprint: sourceFingerprint,
+      fingerprint,
       fingerprintId: "source-id",
       ...(sourceSecretRef ? { secretRef: sourceSecretRef } : {}),
       tables: [],
@@ -58,6 +58,17 @@ describe("maintenance-gated generation switch", () => {
   let stateRoot;
   beforeEach(() => { stateRoot = makeTempDir("plur1bus-reembedding-switch-"); });
   afterEach(() => { rmSync(stateRoot, { recursive: true, force: true }); });
+
+  it("accepts a keyless instance as rollback source", async () => {
+    const stateStore = createMigrationStateStore({ stateRoot, now: () => 1_000 });
+    const { token, record } = await readyRecord(stateStore, {
+      sourceSecretRef: null, fingerprint: { ...sourceFingerprint, provider: "local-inference" },
+    });
+    const runtime = createReembeddingSwitchRuntime({
+      stateStore, maintenanceGate: { enter: async () => {}, exit: async () => {} }, mutateSelection: async () => {},
+    });
+    assert.equal((await runtime.switchGeneration({ id: record.id, token })).state, "switching");
+  });
 
   it("hands a confirmed switch to the activated target runtime before completing", async () => {
     const stateStore = createMigrationStateStore({ stateRoot, now: () => 1_000 });
@@ -161,7 +172,7 @@ describe("maintenance-gated generation switch", () => {
 
     await assert.rejects(
       runtime.switchGeneration({ id: "migration-0001", token: wrongToken }),
-      /invalid or expired reembedding confirmation/,
+      { code: "invalid_token", message: "invalid or expired reembedding confirmation" },
     );
     assert.equal((await runtime.status("migration-0001")).state, "ready_to_switch");
     assert.equal(mutations, 0);

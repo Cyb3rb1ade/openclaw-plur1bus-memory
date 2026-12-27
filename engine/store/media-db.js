@@ -14,9 +14,11 @@ import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { securePath } from "../../lib/platform.js";
+import { withMemoryWriteLock } from "../../lib/memory-write-lock.js";
 import { embeddingIdentity } from "../../lib/providers/embedding-identity.js";
 import { safeAgentId, safeUuid } from "../../lib/sql-safety.js";
 import { safeWarn } from "../../lib/safe-logging.js";
+import { waitForTimeoutSettlement } from "../../lib/with-timeout.js";
 import { AgentDbPool } from "./agent-db-pool.js";
 
 /** Directory of the media stores below the base path (a leading `_` skips the text inventory, spec 4.1). */
@@ -203,9 +205,10 @@ export function buildMediaEntry(input) {
  * @param {{resolve: () => object, unresolved: () => boolean, targets?: () => object[]}|null} [options.register] Room register: `resolve()` is `resolveMediaRoots`
  *   (throws `media_register_*`), `unresolved()` tells an undecided switch, `targets()` lists open target generations. Injected by `lib/media/space.js`, so this module imports nothing from `lib/media`.
  * @param {(() => string|null)|null} [options.isSealed] External seal state (the engine handle); a non-empty return seals writing.
+ * @param {boolean} [options.adoptStoredIdentity] `views()` open the legacy room with the identity recorded in its store: a restore has no configured one.
  * @returns {{mediaRoot: string, tablesRoot: Function, withWriteDb: Function, withReadDb: Function, putRow: Function, getRow: Function, deleteRow: Function, hasStore: Function, reopenReaders: Function, views: Function, seal: Function, sealed: Function, builtEpoch: Function, shutdown: Function}}
  */
-export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null, logger = null, PoolClass = AgentDbPool, register = null, isSealed = null }) {
+export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null, logger = null, PoolClass = AgentDbPool, register = null, isSealed = null, adoptStoredIdentity = false }) {
   if (typeof baseDbPath !== "string" || !baseDbPath) throw new TypeError("media store needs a base path");
   if (typeof resolveIdentity !== "function") throw new TypeError("media store needs an identity resolver");
   const mediaRoot = resolve(baseDbPath, MEDIA_STORE_DIRNAME);
@@ -396,6 +399,21 @@ export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null
     return pinned?.epoch ?? 0;
   }
 
+  async function settled(work, label) {
+    try {
+      return await work();
+    } catch (error) {
+      if (!error?.settlement || !error.label?.startsWith(label)) throw error;
+      return error.settlement;
+    }
+  }
+
+  // A deterministic ID alone is insufficient proof for a legacy collision.
+  async function readVersions(db, id) {
+    await db.init();
+    return db._read(db.table.query().where('id = "' + safeUuid(id) + '"').toArray(), "media.versions");
+  }
+
   /**
    * Write a row; an existing row with the same id is replaced (idempotent per spec 5.2 point 6). The id is derived from the
    * source message, index and original hash. Refused with `migration_switching` once sealed.
@@ -406,23 +424,31 @@ export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null
   async function putRow(agentId, input) {
     assertNotSealed("media-put");
     const entry = buildMediaEntry({ ...input, agentId });
-    return withWriteDb(agentId, async (db) => {
-      const previous = await db.getById(entry.id);
-      if (previous) await db.delete(entry.id);
+    return withWriteDb(agentId, db => withMemoryWriteLock([db.writeKey(entry.id)], async () => {
+      assertNotSealed("media-put");
+      const versions = await readVersions(db, entry.id);
+      const binding = ["agentId", "storedBy", "mediaSha256", "sessionKey", "scope", "workspaceId", "workspaceKey", "ownerUserId"];
+      if (versions.some(row => row.memoryKind !== "media" || (row.sourceMessageId && row.sourceMessageId !== entry.sourceMessageId)
+        || binding.some(field => (row[field] || "") !== (entry[field] || "")))) {
+        throw new Error("Ambiguous media ownership");
+      }
       try {
-        await db.store(entry);
+        if (versions.length) await settled(() => db._delete(entry.id, versions.length), "MemoryDB.delete:");
+        await settled(() => db.store(entry), "MemoryDB.store");
       } catch (error) {
-        if (previous) {
+        await waitForTimeoutSettlement(error);
+        if (versions.length && !(await readVersions(db, entry.id)).length) {
           try {
-            await db.store(previous);
+            await settled(() => db.storeBatch(versions.map(row => ({ ...row, vector: Array.from(row.vector) }))), "MemoryDB.storeBatch");
           } catch (restoreError) {
+            await waitForTimeoutSettlement(restoreError);
             safeWarn(logger, "media.store.restore", restoreError, { agentId });
           }
         }
         throw error;
       }
-      return { id: entry.id, replaced: Boolean(previous) };
-    });
+      return { id: entry.id, replaced: versions.length > 0 };
+    }));
   }
 
   /**
@@ -437,14 +463,18 @@ export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null
   }
 
   /**
-   * Delete one row (the caller archives first, spec 12.1).
+   * Delete one row if still present (the caller archives first, spec 12.1).
    * @param {string} agentId
    * @param {string} id
    * @returns {Promise<void>}
    */
   async function deleteRow(agentId, id) {
     const safe = safeUuid(id);
-    await withWriteDb(agentId, (db) => db.delete(safe));
+    // A generation view may already have removed this row. Keep the
+    // existence check and strict single-row deletion under the same lock.
+    await withWriteDb(agentId, (db) => withMemoryWriteLock([db.writeKey(safe)], async () => {
+      if (await db.getById(safe)) await db.delete(safe);
+    }));
   }
 
   /**
@@ -489,7 +519,7 @@ export function createMediaStore({ baseDbPath, resolveIdentity, writeGate = null
     }
     if (register.unresolved()) throw Object.assign(mediaError("media_register_unresolved", "media register switch is not decided yet"), { retryable: true });
     const roots = register.resolve();
-    const activeEntry = roots.present ? roots.active : { ...roots.active, identity: configuredIdentity };
+    const activeEntry = roots.present ? roots.active : { ...roots.active, identity: configuredIdentity, adoptStoredIdentity };
     const out = [viewOf({ generation: roots.active.generation, role: "active", entry: activeEntry })];
     for (const entry of roots.retained) {
       if (entry.discarding) continue;

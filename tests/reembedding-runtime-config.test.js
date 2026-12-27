@@ -6,6 +6,7 @@ import {
   embeddingConfigFromSelection,
   embeddingFingerprintFromNormalizedConfig,
   redactedEmbeddingSecretRef,
+  localEmbeddingOptionsFromFingerprint,
 } from "../lib/reembedding/runtime-config.js";
 import {
   normalizeEmbeddingConfig,
@@ -18,6 +19,13 @@ import {
 } from "../lib/providers/local-model-artifacts.js";
 
 describe("reembedding runtime configuration", () => {
+  it("passes the original token limit to the migration provider", () => {
+    const fingerprint = embeddingFingerprintFromNormalizedConfig(normalizeEmbeddingConfig({
+      provider: "local-transformers", local: { model: E5_EMBEDDING_PROFILE.model, maxTokens: 64 },
+    }));
+    assert.equal(localEmbeddingOptionsFromFingerprint(fingerprint).maxTokens, 64);
+  });
+
   it("binds the pinned E5 revision and artifact hashes into the active fingerprint", () => {
     const fingerprint = embeddingFingerprintFromNormalizedConfig({
       provider: "local-transformers",

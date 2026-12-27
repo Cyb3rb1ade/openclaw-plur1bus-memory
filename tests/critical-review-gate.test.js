@@ -132,3 +132,45 @@ test("conflicts are labeled evidence until authorized curation, and hidden statu
   mutable.confirmed = false;
   assert.equal(scoreNeoRecallItem(mutable, query), -Infinity, "cached score must respect a new pending decision");
 });
+
+test("N51-2-2 N51-2-14 cancelled reminders never enter card lists or correction search", async t => {
+  const agentId = "review-owner";
+  const root = makeTempDir("plur-reminder-kind-");
+  const db = new MemoryDB(join(root, agentId), 8);
+  const vector = Array(8).fill(0.1);
+  const ctx = { agentId, workspaceDir: root };
+  const id = "31111111-1411-4511-9111-111111111111";
+  t.after(() => db.shutdown());
+  await db.store({ id, agentId, storedBy: agentId, vector, category: "fact", origin: "dm", text: "Bluebird meeting",
+    type: "memory", status: "active", memoryKind: "reminder", reminderStatus: "cancelled", createdAt: Date.now() });
+  for (const getEmbedding of [undefined, async () => vector]) {
+    const adapter = createDbAdapter({ basePath: root, getEmbedding });
+    try {
+      assert.deepEqual(await adapter.searchByTopic(agentId, "bluebird", { ctx, forHumanEdit: true }), []);
+      assert.equal((await adapter.getCard(agentId, id, { ctx })).memoryKind, "reminder");
+    } finally { await adapter.shutdown(); }
+  }
+  for (const query of [{ mode: "time", range: "today" }, { mode: "topic", topic: "bluebird" }]) {
+    assert.deepEqual(await queryMemoryDbCandidates(db, query, { embedQuery: async () => vector }, ctx), []);
+  }
+});
+
+test("N51-2-9 calendar filters use local midnight through the DST change", async () => {
+  const saved = process.env.TZ;
+  try {
+    process.env.TZ = "Europe/Berlin";
+    const from = new Date(2026, 2, 29).getTime(), until = new Date(2026, 2, 30).getTime();
+    let clause;
+    const db = { init: async () => {}, table: { vectorSearch: () => ({
+      where(value) { clause = value; return this; }, limit() { return this; }, toArray: async () => [],
+    }) } };
+    await queryMemoryDbCandidates(db, { mode: "topic", topic: "atlas", filters: { from: "2026-03-29", to: "2026-03-29" } },
+      { embedQuery: async () => [1] }, { agentId: "main" });
+    assert.ok(clause.includes("createdAt >= " + from), clause);
+    assert.ok(clause.includes("createdAt < " + until), clause);
+    assert.equal(until - from, 23 * 3600000);
+  } finally {
+    if (saved === undefined) delete process.env.TZ;
+    else process.env.TZ = saved;
+  }
+});

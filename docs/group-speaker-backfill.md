@@ -130,9 +130,9 @@ Wartende Läufe des Schutz-Crons können sich bei einem langen Nachtrag
 aufstauen und laufen nach der Freigabe nacheinander ab.
 
 Gateway und andere Wartungsschreiber stoppen. Der Backfill verlangt
-`inactive` oder `failed` für die systemd-User-Unit `openclaw-gateway`
-und eine lesbare Prozessliste ohne OpenClaw-Gateway oder eingebetteten
-Agentenlauf. Die Agententabellen müssen die 7.21.11-Spalten bereits
+unter Linux `inactive` oder `failed` für die systemd-User-Unit
+`openclaw-gateway` und auf allen Systemen eine lesbare Prozessliste ohne
+OpenClaw-Gateway oder eingebetteten Agentenlauf. Die Agententabellen müssen die 7.21.11-Spalten bereits
 enthalten. Nach dem Stoppen einen neuen Snapshot erstellen und den im
 Feld `dir` gemeldeten Pfad verwenden.
 
@@ -188,14 +188,19 @@ Abfrageprüfung ist der Snapshot von vor dem Backfill der Rückweg.
 ## Rollback
 
 Den Gateway stoppen und den Snapshot von vor dem Backfill wiederherstellen.
-Das setzt den gesamten gewählten Speicherpfad auf den Snapshot-Stand
-zurück. Die Wiederherstellung legt den bisherigen Speicher daneben ab.
+Das setzt den ganzen Store und die mitgesicherten Ordner außerhalb auf den
+Snapshot-Stand zurück. Die Wiederherstellung legt den bisherigen Speicher
+daneben ab. Auch `run-state.json` und `merge-proposals.jsonl` kommen zurück,
+die ersetzten Dateien bleiben daneben liegen. Archivierte Erinnerungen werden
+nur ergänzt, vorhandene Archivdateien nie ersetzt.
 
 ```bash
 node scripts/snapshot-store.mjs restore --json \
   --state-dir "$PLUR1BUS_STATE_DIR" --base-db-path "$PLUR1BUS_STORE_DIR" \
   --id "$(basename "$PLUR1BUS_SNAPSHOT_DIR")"
 ```
+
+Der Node-Restore gleicht die vorbereitete Kopie mit den später bestätigten Löschungen ab. Bei einer aktiven Generation muss die aktuelle Konfiguration den Schreibpfad eindeutig zuordnen. Schlägt der Abgleich fehl, bleibt der bisherige Speicher aktiv. Meldet die CLI `carry-over-incomplete`, hat der Austausch bereits stattgefunden. Prüfe vor dem Neustart die genannten Ordner im ausgegebenen Vorgängerpfad.
 
 Für einen Rückweg auf 7.21.10 ist der Snapshot von vor der
 7.21.11-Tabellenmigration erforderlich. Alternativ lassen sich offline nach

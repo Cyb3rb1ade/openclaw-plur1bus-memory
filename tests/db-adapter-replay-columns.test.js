@@ -57,6 +57,7 @@ describe("db-adapter ensureDynamicsColumns — replay columns", () => {
             { name: "replayCount" },
             { name: "lastReplayed" },
             { name: "retrievalCount" },
+            { name: "retrievalOperationId" },
             { name: "lastRetrievedAt" },
             { name: "memoryStrength" },
             { name: "halfLifeDays" },

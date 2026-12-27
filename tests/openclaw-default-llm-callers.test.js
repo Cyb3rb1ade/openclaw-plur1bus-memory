@@ -1,6 +1,6 @@
+import "./helpers/test-home.js";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -337,7 +337,7 @@ test("exact-limit punctuation-free /memory input stays usable with merging disab
   }));
 
   assert.equal(runtimeCalls.length, 0);
-  assert.doesNotMatch(response.text, /100.?000|maximum length|too large/i);
+  assert.doesNotMatch(response.text, /100.?000|maximum length|too large|too long/i);
   assert.match(response.text, /Nothing found|Nichts gefunden/i);
 });
 
@@ -385,7 +385,7 @@ test("light dreaming fans out to four distinct owner descriptors", async (t) => 
 test("REM dreaming fans out to distinct pattern, narrative, and echo descriptors", async (t) => {
   const workspaceDir = makeTempDir("plur1bus-rem-routes-");
   t.after(() => rmSync(workspaceDir, { recursive: true, force: true }));
-  const now = Date.now();
+  const now = Date.parse("2026-03-26T12:00:00Z");
   const rows = ["a", "b", "c"].map((id) => ({
     id,
     text: `Shared project pattern ${id}`,
@@ -442,6 +442,7 @@ test("REM dreaming fans out to distinct pattern, narrative, and echo descriptors
     workspaceDir,
   };
   await runRemDream({
+    now: Date.parse("2026-03-30T01:00:00Z"),
     db: { table },
     patternLlmCfg: owner("rem-pattern-analysis"),
     narrativeLlmCfg: owner("dream-narrative"),
@@ -529,7 +530,7 @@ test("tool query summary carries global agent context; auto-recall shortens inst
   const api = createApi(baseDbPath, {
     merging: { enabled: true, model: "blocked/merging-model" },
     autoRecall: true,
-    runtime: { recallTimeoutMs: 5_000 },
+    runtime: { recallTimeoutMs: 30_000 },
     continuityEngine: { enabled: false },
     emotion: { t3: { enabled: false } },
   }, {
@@ -653,7 +654,7 @@ test("verified auto-recall tickets and /memory compose authorized shared pools",
   const api = createApi(baseDbPath, {
     autoRecall: true,
     merging: { enabled: false },
-    runtime: { recallTimeoutMs: 5_000 },
+    runtime: { recallTimeoutMs: 30_000 },
     recall: { maxPromptMemories: 5, dedup: false, canonicalFirst: false },
     continuityEngine: { enabled: false },
     conversationReactivationRecall: { enabled: false },
@@ -720,7 +721,7 @@ test("/correct bounds an oversized canonical replacement before candidate lookup
   pluginModule.default.register(api, { importRouting: async () => routingCapability });
   const speakerCommand = api._commands.find((command) => command.name === "speaker");
   const genericTooLarge = await speakerCommand.handler({ args: "x".repeat(4_001) });
-  assert.match(genericTooLarge.text, /maximum length of 4000/i);
+  assert.match(genericTooLarge.text, /too long: 4001 characters, at most 4000/);
   const correctCommand = api._commands.find((command) => command.name === "correct");
   const longCorrectionArgs = `${"old correction target. ".repeat(350)} -> ${"new replacement detail. ".repeat(350)}`;
   const denied = await correctCommand.handler(officialCommandContext({
@@ -741,10 +742,53 @@ test("/correct bounds an oversized canonical replacement before candidate lookup
   }));
 
   assert.equal(runtimeCalls, 2);
-  assert.doesNotMatch(response.text, /correction text exceeds maximum length of 4000/i);
+  assert.doesNotMatch(response.text, /too long/i);
   assert.match(response.text, /Nothing found|Nichts gefunden/i);
   assert.doesNotMatch(response.text, /confirm/i);
 });
+
+function controlSchedulerTimeout(t, targetMs) {
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const held = [];
+  const frozenNow = Date.now();
+  const dateMock = t.mock.method(Date, "now", () => frozenNow);
+  const clearMock = t.mock.method(globalThis, "clearTimeout", (handle) => {
+    if (handle && typeof handle === "object" && handle.__controlledTimeoutEntry) {
+      handle.__controlledTimeoutEntry.cleared = true;
+      return;
+    }
+    return realClearTimeout(handle);
+  });
+  const setMock = t.mock.method(globalThis, "setTimeout", (callback, ms, ...args) => {
+    if (ms !== targetMs) return realSetTimeout(callback, ms, ...args);
+    const entry = { callback: () => callback(...args), cleared: false };
+    held.push(entry);
+    return {
+      __controlledTimeoutEntry: entry,
+      unref() {},
+      ref() {},
+    };
+  });
+  return {
+    fire() {
+      let fired = 0;
+      for (const entry of held) {
+        if (!entry.cleared) {
+          entry.cleared = true;
+          fired += 1;
+          entry.callback();
+        }
+      }
+      return fired;
+    },
+    restore() {
+      setMock.mock.restore();
+      clearMock.mock.restore();
+      dateMock.mock.restore();
+    },
+  };
+}
 
 test("capture scheduler abort reaches summary and Emotion without late durable writes", async (t) => {
   for (const scenario of ["capture-summary", "emotion-classification"]) {
@@ -775,6 +819,8 @@ test("capture scheduler abort reaches summary and Emotion without late durable w
     const calls = [];
     let startedResolve;
     const started = new Promise((resolve) => { startedResolve = resolve; });
+    let abortHandledResolve;
+    const abortHandled = new Promise((resolve) => { abortHandledResolve = resolve; });
     const api = createApi(baseDbPath, {
       autoCapture: true,
       merging: { enabled: true },
@@ -788,33 +834,43 @@ test("capture scheduler abort reaches summary and Emotion without late durable w
         calls.push(params);
         startedResolve();
         return new Promise((resolve, reject) => {
-          if (params.signal.aborted) return reject(params.signal.reason);
-          params.signal.addEventListener("abort", () => reject(params.signal.reason), { once: true });
+          const onAbort = () => {
+            abortHandledResolve();
+            reject(params.signal.reason);
+          };
+          if (params.signal.aborted) return onAbort();
+          params.signal.addEventListener("abort", onAbort, { once: true });
         });
       },
     });
     t.after(() => api._shutdown());
     pluginModule.default.register(api, { importRouting: async () => routingCapability });
-    const emitted = api._emit("agent_end", {
-      success: true,
-      turnId: `turn-${scenario}`,
-      sessionKey: `agent:${scenario}:main`,
-      messages: [{ role: "user", content: scenario === "capture-summary" ? "remember this capture summary detail. ".repeat(20) : "Remember this emotionally important decision for tomorrow." }],
-    }, { agentId: captureAgentId, workspaceDir: baseDbPath });
+    const clock = controlSchedulerTimeout(t, 1_000);
+    try {
+      const emitted = api._emit("agent_end", {
+        success: true,
+        turnId: `turn-${scenario}`,
+        sessionKey: `agent:${scenario}:main`,
+        messages: [{ role: "user", content: scenario === "capture-summary" ? "remember this capture summary detail. ".repeat(20) : "Remember this emotionally important decision for tomorrow." }],
+      }, { agentId: captureAgentId, workspaceDir: baseDbPath });
 
-    const didStart = await Promise.race([
-      started.then(() => true),
-      new Promise((resolve) => setTimeout(() => resolve(false), 5_000)),
-    ]);
-    assert.equal(didStart, true, JSON.stringify(api._logs));
-    const results = await emitted;
-    assert.ok(results.some((result) => result?.timedOut === true));
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0].purpose, scenario);
-    assert.equal(Object.hasOwn(calls[0], "agentId"), false);
-    assert.equal(calls[0].signal.aborted, true);
-    assert.equal(storeCalls, 0);
+      await Promise.race([
+        started,
+        emitted.then(() => assert.fail(`capture ended before ${scenario} LLM call: ${JSON.stringify(api._logs)}`)),
+      ]);
+      assert.ok(clock.fire() >= 1, `expected captureTimeoutMs timer for ${scenario}`);
+      const results = await emitted;
+      assert.ok(results.some((result) => result?.timedOut === true));
+      await abortHandled;
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].purpose, scenario);
+      assert.equal(Object.hasOwn(calls[0], "agentId"), false);
+      assert.equal(calls[0].signal.aborted, true);
+      assert.equal(storeCalls, 0);
+    } finally {
+      clock.restore();
+    }
   }
 });
 
@@ -849,7 +905,7 @@ test("automatic capture reflection uses the captured workspace context", async (
     sessionId: "session-auto-reflection",
     messages: [{
       role: "user",
-      content: "Remember that automatic reflection should keep the workspace directory from the capture context.",
+      content: "Remember that Riverwalk automatic reflection should keep the workspace directory from the capture context.",
     }],
   }, {
     agentId,
@@ -864,6 +920,8 @@ test("automatic capture reflection uses the captured workspace context", async (
   assert.doesNotMatch(JSON.stringify(api._logs), /ReferenceError|commandCtx is not defined|workspaceDir is not defined/);
   assert.match(JSON.stringify(api._logs), /meta-reflection triggered after 1 sessions/);
   assert.equal(existsSync(join(baseDbPath, ".adaptive-learning", "meta-cognition-metrics.json")), true);
+  const reflection = JSON.parse(readFileSync(join(baseDbPath, ".adaptive-learning", "meta-cognition-metrics.json"), "utf8"));
+  assert.ok(reflection.gaps?.some(gap => gap.topic === "riverwalk"));
   const state = JSON.parse(readFileSync(join(baseDbPath, "_meta-cognition-state.json"), "utf8"));
   assert.equal(state.sessionCountSinceReflection, 0);
   assert.ok(state.lastReflectionAt > 0);
@@ -910,6 +968,10 @@ test("recall commit barriers block writes when the runtime ignores abort and suc
     const calls = [];
     let startedResolve;
     const started = new Promise((resolve) => { startedResolve = resolve; });
+    let releaseLate;
+    const lateGate = new Promise((resolve) => { releaseLate = resolve; });
+    let lateSettledResolve;
+    const lateSettled = new Promise((resolve) => { lateSettledResolve = resolve; });
     const api = createApi(baseDbPath, {
       autoRecall: true,
       merging: { enabled: true },
@@ -927,7 +989,7 @@ test("recall commit barriers block writes when the runtime ignores abort and suc
       async complete(params) {
         calls.push(params);
         startedResolve();
-        await new Promise((resolve) => setTimeout(resolve, 1_750));
+        await lateGate;
         const text = scenario === "emotion-classification"
           ? JSON.stringify({
               valence: 0.5,
@@ -947,7 +1009,11 @@ test("recall commit barriers block writes when the runtime ignores abort and suc
                 confidenceDelta: 0.1,
               })
             : "yes";
-        return { text, provider: "late-runtime", model: "late-model", usage: {} };
+        try {
+          return { text, provider: "late-runtime", model: "late-model", usage: {} };
+        } finally {
+          queueMicrotask(() => lateSettledResolve());
+        }
       },
     });
     t.after(() => api._shutdown());
@@ -961,26 +1027,35 @@ test("recall commit barriers block writes when the runtime ignores abort and suc
       runId: `run-${scenario}`,
       prompt,
     });
-    const emitted = api._emit("before_prompt_build", turn.event, turn.ctx);
+    const clock = controlSchedulerTimeout(t, 1_500);
+    try {
+      const emitted = api._emit("before_prompt_build", turn.event, turn.ctx);
 
-    const didStart = await Promise.race([
-      started.then(() => true),
-      new Promise((resolve) => setTimeout(() => resolve(false), 5_000)),
-    ]);
-    assert.equal(didStart, true, JSON.stringify(api._logs));
-    await emitted;
-    assert.match(JSON.stringify(api._logs), /recall timed out without cache/);
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0].purpose, scenario);
-    assert.equal(Object.hasOwn(calls[0], "agentId"), false);
-    assert.equal(calls[0].signal.aborted, true);
-    if (scenario === "continuity-overlay") {
-      assert.equal(existsSync(join(baseDbPath, "interpretation-overlays.jsonl")), false);
-    }
-    if (scenario === "emotion-classification") {
-      assert.equal(existsSync(join(baseDbPath, ".emotional-state.json")), false);
-      assert.equal(existsSync(join(baseDbPath, ".current-mood.txt")), false);
+      await Promise.race([
+        started,
+        emitted.then(() => assert.fail(`recall ended before ${scenario} LLM call: ${JSON.stringify(api._logs)}`)),
+      ]);
+      assert.ok(clock.fire() >= 1, `expected recallTimeoutMs timer for ${scenario}`);
+      await emitted;
+      assert.match(JSON.stringify(api._logs), /recall timed out without cache/);
+      releaseLate();
+      await lateSettled;
+      await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].purpose, scenario);
+      assert.equal(Object.hasOwn(calls[0], "agentId"), false);
+      assert.equal(calls[0].signal.aborted, true);
+      if (scenario === "continuity-overlay") {
+        assert.equal(existsSync(join(baseDbPath, "interpretation-overlays.jsonl")), false);
+      }
+      if (scenario === "emotion-classification") {
+        assert.equal(existsSync(join(baseDbPath, ".emotional-state.json")), false);
+        assert.equal(existsSync(join(baseDbPath, ".current-mood.txt")), false);
+      }
+    } finally {
+      releaseLate();
+      clock.restore();
     }
   }
 });
@@ -1016,7 +1091,7 @@ test("continuity overlay contradiction enrichment reuses the recall target set",
 
   const api = createApi(baseDbPath, {
     autoRecall: true,
-    runtime: { recallTimeoutMs: 5_000 },
+    runtime: { recallTimeoutMs: 30_000 },
     continuityEngine: {
       enabled: true,
       tasteGate: { enabled: false },

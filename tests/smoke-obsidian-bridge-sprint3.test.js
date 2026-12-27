@@ -1,3 +1,4 @@
+import { ownedVaultDigest } from "../lib/obsidian-vault-authority.js";
 import { describe, it } from "node:test";
 import assert from "node:assert";
 import { mkdtempSync, writeFileSync, mkdirSync, readFileSync } from "node:fs";
@@ -17,7 +18,7 @@ import { makeTempDir } from "./helpers/temp-dir.js";
 
 // Bundle records live at {vaultPath}/plur1bus/review-bundles/{bundleId}.items.json
 function writeBundleRecord(_vaultPath, bundleId, record, policy) {
-  createOwnedReviewBundle({ policy, bundleId, bundle: record });
+  createOwnedReviewBundle({ policy, bundleId, bundle: { ...record, vaultDigest: ownedVaultDigest(_vaultPath) } });
 }
 
 function readBundleRecord(_vaultPath, bundleId, policy) {
@@ -112,7 +113,8 @@ describe("smoke-obsidian-bridge-sprint3", () => {
     );
 
     assert.strictEqual(result.autoApproved, 2, "autoApproved should be 2");
-    assert.strictEqual(result.autoApplied, 2, "autoApplied should be 2");
+    assert.strictEqual(result.autoApplied, 1, "identical tasks write one block");
+    assert.strictEqual(result.counts.duplicates, 1);
     const saved = readBundleRecord(dir, bundleId, policy);
     assert.ok(saved.items.every((i) => i.status === "applied"), "all items should be applied");
   });

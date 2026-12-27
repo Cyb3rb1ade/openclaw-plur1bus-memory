@@ -9,7 +9,8 @@ import { spawnTracked } from "./helpers/spawn-tracked.js";
 // JSON at 64 KiB and every gateway start logged planCreateCount=1.
 test("die Einrichtung beendet sich über exitCode, nicht über process.exit", () => {
   const source = readFileSync(new URL("../scripts/setup-feature-crons.mjs", import.meta.url), "utf8");
-  const main = source.slice(source.indexOf("if (IS_MAIN)"));
+  assert.ok(source.includes("if (isMain(import.meta.url))"));
+  const main = source.slice(source.indexOf("if (isMain(import.meta.url))"));
   assert.match(main, /process\.exitCode = code/);
   assert.doesNotMatch(main, /process\.exit\(/);
 });

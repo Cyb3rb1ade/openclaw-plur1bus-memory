@@ -228,3 +228,20 @@ describe("buildWhereClause", () => {
     assert.ok(!clause.includes("foo\\'"), "unescaped backslash-quote must not appear");
   });
 });
+
+it("N52-2-14 reject dates which roll into another month", () => {
+  for (const date of ["2026-02-29", "2024-02-30", "2026-04-31"]) {
+    assert.ok(parseFilters("Atlas bis:" + date).errors.length);
+    assert.ok(parseFilters("Atlas seit:" + date).errors.length);
+  }
+  assert.equal(parseFilters("Atlas bis:2024-02-29").filters.to, "2024-02-29");
+});
+
+it("N52-2-15 parse complete decimal importance filters", () => {
+  for (const value of ["0,7", "0.7", ".7"]) {
+    const { filters } = parseFilters("Atlas wichtig:" + value);
+    assert.equal(filters.minimportance, 0.7);
+    assert.match(buildWhereClause(filters), />= 0\.7/);
+  }
+  for (const value of ["0,7x", "0,7.2", "1.1", "0.4.3"]) assert.ok(parseFilters("Atlas wichtig:" + value).errors.length);
+});
