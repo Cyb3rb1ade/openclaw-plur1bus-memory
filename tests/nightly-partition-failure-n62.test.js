@@ -166,11 +166,9 @@ test("the edge and event writes of a memory update wait for the lock without blo
   assert.deepEqual(warnings, []);
 });
 
-test("7.29.6 consolidate-daily expires old review bundles of its agent, and a failure there costs nothing else", async () => {
-  const agents = [];
-  const done = setup({ expireStaleReviews: async id => { agents.push(id); return { expired: 3, errors: 0 }; } });
+test("7.29.6 consolidate-daily expires old review bundles, and a failure there costs nothing else", async () => {
+  const done = setup({ expireStaleReviews: async () => ({ expired: 3, errors: 0 }) });
   assert.deepEqual((await done.run("consolidate-daily")).output.reviewExpiry, { expired: 3, errors: 0 });
-  assert.deepEqual(agents, [agentId]);
 
   const failing = setup({ expireStaleReviews: async () => { throw new Error("private detail"); } });
   const { output } = await failing.run("consolidate-daily");

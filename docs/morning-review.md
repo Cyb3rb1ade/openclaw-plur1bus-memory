@@ -864,10 +864,10 @@ Diese Korrekturen gelten auch mit `review.morningButtons: false`.
 
 ## Wann ein Paket verfällt
 
-Der Tageslauf `consolidate-daily` jedes Agenten prüft dessen Pakete
-einmal am Tag, auch mit `obsidianBridge.watch: false`. Mit `watch: true`
-prüft zusätzlich der Dashboard-Dienst die Frist beim Start und bei jedem
-Neuaufbau (standardmäßig alle fünf Minuten). Ist beides aus, also auch
+Jeder Tageslauf `consolidate-daily` prüft die Pakete aller Agenten, auch
+mit `obsidianBridge.watch: false`. Mit `watch: true` prüft zusätzlich
+der Dashboard-Dienst die Frist beim Start und bei jedem Neuaufbau
+(standardmäßig alle fünf Minuten). Ist beides aus, also auch
 `dailyConsolidation.enabled: false`, verfällt kein Paket. Nach fünf
 Fehlern in Folge pausiert der Dienst die automatischen Schreibvorgänge
 des betroffenen Vaults und versucht es etwa stündlich erneut. Gelingt

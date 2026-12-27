@@ -359,7 +359,7 @@ export function createInternalJobBodies(ctx) {
         if (ctx.expireStaleReviews) {
           await yieldToEventLoop();
           try {
-            reviewExpiry = await ctx.expireStaleReviews(internalAgent);
+            reviewExpiry = await ctx.expireStaleReviews();
           } catch (expiryErr) {
             reviewExpiry = { error: describeError(expiryErr) };
             host.logger.warn(`daily-consolidation[${internalAgent}]: review expiry failed: ${describeError(expiryErr)}`);

@@ -208,14 +208,14 @@ Zuordnung und bleibt ungenutzt und unverändert.
   Die Antwort zählt Sicherheitsblockaden getrennt und nennt nur passende
   Risikostufen. Stehen nur noch Freigaben zur Ausführung an, nennt sie
   deren Zahl und verweist auf `/plur1bus review apply <Paket-ID>`.
-- Der Tageslauf `consolidate-daily` prüft `obsidianBridge.staleBundleMaxAgeDays`
-  (Standard 7 Tage ab Erstellung), auch mit `watch: false`. Mit `watch: true`
+- Jeder Tageslauf `consolidate-daily` prüft für alle Agenten
+  `obsidianBridge.staleBundleMaxAgeDays` (Standard 7 Tage ab Erstellung), auch mit `watch: false`. Mit `watch: true`
   prüft zusätzlich der Dashboard-Dienst beim Start und bei jedem Neuaufbau.
   Die Prüfung läuft auch bei pausierter Dashboard-Erzeugung weiter.
   Ohne Workspace-ID gilt die Zuordnung aus dem Arbeitsverzeichnis des
   Hosts und den Aliasen. Der Spiegelordner darf davon abweichen.
-  Voraussetzungen sind `enabled: true`, `watch: true`, `mode: "apply"`,
-  `dryRun: false`, `allowWrite: true` und eine bestätigte Ablage.
+  Voraussetzungen sind `enabled: true`, `mode: "apply"`, `dryRun: false`,
+  `allowWrite: true` und eine bestätigte Ablage.
   Bei `vaultPath` ohne `workspaces` muss genau eine Bestätigung zum
   kanonischen Pfad, Agenten und Workspace passen. Ohne eindeutige
   Zuordnung ändert der Dienst nichts. Bei einer Workspace-Liste gilt für

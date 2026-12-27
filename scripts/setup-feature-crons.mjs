@@ -43,7 +43,8 @@ import { safeAgentId } from "../lib/sql-safety.js";
 import { recordFeatureCronsSetup } from "../lib/feature-crons-hint.js";
 import { configuredStoreRoot, openclawStateDir } from "../lib/store-location.js";
 import { fileURLToPath } from "node:url";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { dirname, join, resolve } from "node:path";
 import {
   FEATURE_CRON_RUNNER_PATH,
@@ -363,6 +364,25 @@ function readConfigSnapshot(openclawImpl, flags = []) {
   return { ok: true, restricted, sourceConfig: snapshot.sourceConfig, runtimeConfig: snapshot.runtimeConfig };
 }
 
+/** Whether `value` holds nothing but the defaults of its JSON schema. */
+function onlyDefaults(value, schema) {
+  if (isDeepStrictEqual(value, schema?.default)) return true;
+  return isPlainObject(value) && Object.entries(value).every(([key, child]) => onlyDefaults(child, schema?.properties?.[key]));
+}
+
+/**
+ * `config get` fills in the plugin's defaults, also where the file has no
+ * settings for it. Defaults alone never create jobs, so take them out again.
+ */
+function withoutDefaultSettings(plugins) {
+  const entry = plugins?.entries?.[PLUGIN_ID];
+  if (!isPlainObject(entry?.config)) return plugins;
+  const { configSchema } = JSON.parse(readFileSync(new URL("../openclaw.plugin.json", import.meta.url), "utf8"));
+  if (!onlyDefaults(entry.config, configSchema)) return plugins;
+  const { config: _defaults, ...rest } = entry;
+  return { ...plugins, entries: { ...plugins.entries, [PLUGIN_ID]: rest } };
+}
+
 /**
  * Load OpenClaw's redacted effective configuration snapshot through the
  * gateway. The gateway owns JSON5, include/env, path and default resolution.
@@ -392,7 +412,11 @@ export function loadFeatureCronConfig(openclawImpl = openclaw) {
     if (!part.ok) return { ok: false, error: { code: "config-snapshot-restricted" } };
     parts[name] = part.value;
   }
-  return { ok: true, sourceConfig: { ...sourceConfig, ...parts }, runtimeConfig: { ...runtimeConfig, ...parts } };
+  return {
+    ok: true,
+    sourceConfig: { ...sourceConfig, ...parts, plugins: withoutDefaultSettings(parts.plugins) },
+    runtimeConfig: { ...runtimeConfig, ...parts },
+  };
 }
 
 function parseListedJobs(stdout) {

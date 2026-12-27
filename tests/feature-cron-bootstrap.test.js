@@ -599,11 +599,22 @@ describe("config snapshot of OpenClaw 2026.12.3 and later", () => {
   });
 
   it("still finds a plugin without settings unconfigured", async () => {
-    const withoutSettings = { "config get plugins --json": reply({ entries: { [PLUGIN]: { enabled: true } } }) };
-    for (const replies of [{ [ADMIN]: reply({ ...full, sourceConfig: publicConfig }) }, { ...values, ...withoutSettings }]) {
-      const { openclaw } = host({ [READ]: reply(projection), ...replies });
+    // `config get` fills in the defaults of an active plugin without settings.
+    const { configSchema } = JSON.parse(readFileSync(new URL("../openclaw.plugin.json", import.meta.url), "utf8"));
+    const defaults = schema => schema.default !== undefined ? schema.default : Object.fromEntries(Object.entries(schema.properties ?? {})
+      .filter(([, child]) => child.default !== undefined).map(([key, child]) => [key, defaults(child)]));
+    const filled = defaults(configSchema);
+    assert.ok(Object.keys(filled).length > 5);
+    const plugins = config => ({ "config get plugins --json": reply({ entries: { [PLUGIN]: { enabled: true, ...(config && { config }) } } }) });
+    for (const replies of [{ [ADMIN]: reply({ ...full, sourceConfig: publicConfig }) }, { ...values, ...plugins() }, { ...values, ...plugins(filled) }]) {
+      const { calls, openclaw } = host({ [READ]: reply(projection), ...replies });
       assert.equal((await runJsonSetupDirect(openclaw)).parsed.reason, "plugin-off-or-not-configured");
+      assert.equal(added(calls), 0);
     }
+    // One setting of its own is enough.
+    const { calls, openclaw } = host({ [READ]: reply(projection), ...values, ...plugins({ ...filled, ...pluginConfig }) });
+    await runJsonSetupDirect(openclaw);
+    assert.equal(added(calls), 1);
   });
 });
 

@@ -867,12 +867,13 @@ export function createPlur1busCommandRunner(ctx) {
           args.push(value);
         }
         // The script calls back into this gateway. Keep its event loop available.
+        // A new installation adds some forty jobs, at three to four seconds each.
         const { execFile } = await import("node:child_process");
         const { promisify } = await import("node:util");
         let summary;
         try {
           const { stdout } = await promisify(execFile)(process.execPath, args, {
-            cwd: __pluginDir, encoding: "utf8", timeout: 180_000, maxBuffer: 4 * 1024 * 1024,
+            cwd: __pluginDir, encoding: "utf8", timeout: 600_000, maxBuffer: 4 * 1024 * 1024,
           });
           summary = JSON.parse(stdout);
         } catch {

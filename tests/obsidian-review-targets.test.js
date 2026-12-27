@@ -154,7 +154,7 @@ for (const bound of [true, false]) test("A2 a second vault confirmed during the 
   assert.equal(loadOwnedReviewBundle({ policy, bundleId }).bundle.status, bound ? "expired" : "pending_user_review");
 });
 
-test("7.29.6 expiry runs on its own without the watch service, only for the given agent, and writes no vault", async () => {
+test("7.29.6 expiry runs on its own without the watch service, for every agent, and writes no vault", async () => {
   const { dir, confirm } = setup();
   const vaultPath = dir("vault"), other = dir("other"), baseDbPath = join(vaultPath, "../db");
   const owner = agentId => ({ agentId, workspaceIdentity: ID + "w1", workspaceId: ID + "w1" });
@@ -170,13 +170,14 @@ test("7.29.6 expiry runs on its own without the watch service, only for the give
     workspaces: [{ agent_id: "anna", workspace_id: "w1", path: vaultPath }, { agent_id: "bert", workspace_id: "w1", path: other }] };
   const before = readdirSync(vaultPath, { recursive: true });
   const service = createObsidianBridgeService(cfg, options);
-  assert.deepEqual(await service.expireStaleReviews({ agentId: "anna" }), { expired: 1, errors: 0 });
-  assert.equal(statusOf(anna), "expired");
-  assert.equal(statusOf(bert), "pending_user_review");
-  assert.deepEqual(readdirSync(vaultPath, { recursive: true }), before);
-  assert.deepEqual(await service.expireStaleReviews({ agentId: "anna" }), { expired: 0, errors: 0 });
   // Without a write policy nothing may change.
   const { mutationPolicyForWorkspace: _policy, ...readOnly } = options;
-  assert.deepEqual(await createObsidianBridgeService(cfg, readOnly).expireStaleReviews({ agentId: "bert" }), { expired: 0, errors: 0 });
+  assert.deepEqual(await createObsidianBridgeService(cfg, readOnly).expireStaleReviews(), { expired: 0, errors: 0 });
   assert.equal(statusOf(bert), "pending_user_review");
+  // Bert may have no daily run of his own, e.g. in a shared workspace.
+  assert.deepEqual(await service.expireStaleReviews(), { expired: 2, errors: 0 });
+  assert.equal(statusOf(anna), "expired");
+  assert.equal(statusOf(bert), "expired");
+  assert.deepEqual(readdirSync(vaultPath, { recursive: true }), before);
+  assert.deepEqual(await service.expireStaleReviews(), { expired: 0, errors: 0 });
 });
