@@ -394,7 +394,7 @@ test("T5-2 a dashboard without a receipt is replaced only while unedited, and on
   b.put(target, copied);
   assert.equal(b.dashboards([{ type: "task", id: "local" }]).ok, true);
   assert.match(b.read(target), /local/);
-  assert.deepEqual(legacyCopies(b).map(([path, text]) => [path.endsWith(target), text]), [[true, copied]]);
+  assert.deepEqual(legacyCopies(b).map(([path, text]) => [path.endsWith(join(target)), text]), [[true, copied]]);
 });
 
 test("U5-1 commands use an external receipt and keep owner examples", () => {
