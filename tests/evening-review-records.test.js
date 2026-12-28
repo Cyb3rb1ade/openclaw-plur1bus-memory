@@ -1,13 +1,13 @@
 import { buildWeeklySynthesis } from "../lib/obsidian/weekly-synthesis.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync, rmSync, writeFileSync, existsSync, mkdirSync, copyFileSync, utimesSync } from "node:fs";
+import { readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync, existsSync, mkdirSync, copyFileSync, utimesSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { realPath } from "../lib/store-location.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 import { confirmedObsidianPolicy } from "./helpers/obsidian-mutation-policy.js";
 import { runEveningDeepReview, runVaultDoctor, writeCommandsMarkdown, eveningOutcome, eveningReviewSummary } from "../lib/obsidian-control-room.js";
-import { writeRecordNote, writeRecords } from "../lib/obsidian/record-writer.js";
+import { generatedReceipt, writeRecordNote, writeRecords } from "../lib/obsidian/record-writer.js";
 import { generateDashboards } from "../lib/obsidian/dashboard-generator.js";
 import { analysisPairId } from "../lib/obsidian/record-schema.js";
 import { generateConflictReport } from "../lib/obsidian/conflict-report.js";
@@ -81,6 +81,94 @@ test("7.29.7 the first evening after an update takes over unedited exports and k
   assert.deepEqual(eveningOutcome(next), { failed: false, records: 1, dashboards: 0, report: 0, cleanup: 0 });
 });
 
+const doctorFiles = f => runVaultDoctor(f.cfg, f.options).warnings
+  .filter(entry => entry.code === "unverified_generated_files").flatMap(entry => entry.files);
+
+test("7.29.7 tasks of an older version about a missing field are taken over and disappear once it is filled", () => {
+  const f = fixture();
+  const source = f.record("abc"), full = f.read(source);
+  f.put(source, full.replace(/^risk:.*\n/m, "").replace(/^scope:.*\n/m, "").replace(/^origin:.*\n/m, ""));
+  f.run();
+  const task = field => `records/tasks/missing-${field}-abc.md`;
+  makeLegacy(f);
+  for (const field of ["risk", "scope", "origin"]) f.put(task(field), f.read(task(field)).replace("agentId: main", "agentId: other"));
+  f.put(task("scope"), f.read(task("scope")) + "\nMeine Notiz\n");
+  f.put(source, full.replace(/^scope:.*\n/m, "").replace(/^origin:.*\n/m, "")); // risk is filled again
+  const result = f.run();
+  assert.equal(result.maintenance.cleanedUp, 1);
+  assert.ok(!existsSync(f.path(task("risk"))));
+  assert.match(f.read(task("scope")), /Meine Notiz/, "a task with own text is never taken over, for it would be deleted later");
+  assert.equal(result.maintenance.writes.conflicts, 1);
+  assert.equal(legacyCopies(f).filter(([path]) => path.includes("missing-")).length, 2);
+  f.put(source, full);
+  assert.equal(f.run().maintenance.cleanedUp, 1);
+  assert.ok(!existsSync(f.path(task("origin"))));
+  assert.match(f.read(task("scope")), /Meine Notiz/);
+});
+
+test("7.29.7 an interrupted takeover is completed by the next run", () => {
+  const f = fixture(), path = "records/provenance/prov-abc.md", board = "dashboards/tasks.md";
+  f.record("abc");
+  f.run();
+  makeLegacy(f);
+  for (const rel of [path, board]) generatedReceipt(f.options.mutationPolicy, JSON.stringify(["generated-write", realPath(f.path(rel))])).save("abgebrochen");
+  assert.deepEqual(doctorFiles(f).filter(file => [path, board].includes(file)), []);
+  const result = f.run();
+  assert.equal(result.provenance.writes.conflicts, 0);
+  assert.equal(result.dashboards.writes.conflicts, 0);
+  assert.match(f.read(path), /^target:/m);
+});
+
+test("7.29.7 the writer refuses a commented or extended header, and the doctor names the same files", () => {
+  for (const [from, to] of [
+    ["status: current", "status: current # noch klären"],
+    ["agentId: main", "agentId: main\n  eigene: Zeile"],
+    ["sourceRefs:", "sourceRefs:\n  # Kommentar\n  - eigene"],
+    ["plur1bus_type: provenance", "plur1bus_type: source"],
+    ['plur1bus_id: "prov-abc"', 'plur1bus_id: "prov-xyz"'],
+  ]) {
+    const f = fixture(), path = "records/provenance/prov-abc.md";
+    f.record("abc");
+    f.run();
+    makeLegacy(f);
+    const text = f.read(path);
+    assert.ok(text.includes(from), from);
+    f.put(path, text.replace(from, to));
+    const before = f.read(path);
+    assert.ok(doctorFiles(f).includes(path), to);
+    assert.equal(f.run().provenance.writes.conflicts, 1, to);
+    assert.equal(f.read(path), before);
+  }
+});
+
+test("7.29.7 an old hub keeps its whole header, and one whose folder name changed stays listed", () => {
+  const f = fixture();
+  buildProjectHub(f.cfg, "Alpha", f.options);
+  makeLegacy({ ...f, path: () => f.path("project-hubs") });
+  const path = "project-hubs/Alpha/index.md";
+  f.put(path, f.read(path).replace("project: Alpha", "project: Alpha # wichtig\nmeins:\n  tief: 1"));
+  const header = f.read(path).split("\n---\n")[0];
+  f.put("project-hubs/Mein-Projekt/index.md", f.read(path).replaceAll("Alpha", "Mein Projekt").replaceAll("project-hub-Mein Projekt", "project-hub-Mein-Projekt"));
+  assert.deepEqual(doctorFiles(f).filter(file => file.startsWith("project-hubs/")), ["project-hubs/Mein-Projekt/index.md"]);
+  assert.equal(buildProjectHub(f.cfg, "Alpha", { ...f.options, goal: "Neues Ziel" }).ok, true);
+  assert.equal(f.read(path).split("\n---\n")[0], header);
+  assert.match(f.read(path), /Neues Ziel/);
+});
+
+test("7.29.7 a path the evening cannot use is a failure, a file it leaves alone is not", { skip: process.platform === "win32" }, () => {
+  const f = fixture();
+  f.run();
+  f.put("dashboards/tasks.md", "owner");
+  const left = f.run();
+  assert.equal(eveningOutcome(left).failed, false);
+  assert.equal(left.status.dashboards.label, "warning");
+  renameSync(f.path("dashboards"), join(makeTempDir("elsewhere-"), "dashboards"));
+  symlinkSync(makeTempDir("elsewhere-"), f.path("dashboards"));
+  const blocked = f.run();
+  assert.equal(eveningOutcome(blocked).failed, true);
+  assert.equal(blocked.status.dashboards.label, "error");
+});
+
 test("7.29.7 without a copy no old export is replaced", () => {
   const f = fixture();
   f.record("alpha");
@@ -95,7 +183,7 @@ test("7.29.7 without a copy no old export is replaced", () => {
 test("7.29.7 the command list of older versions had no block and is taken over by its header", () => {
   const f = fixture(), path = "commands.md";
   const old = "---\nplur1bus_type: command_reference\ngenerated_at: 2026-06-20T09:36:11.714Z\nobsidian_bridge_version: 5.1.0\n---\n\n# PLUR1BUS Commands\n\n- old\n";
-  for (const own of [old.replace("# PLUR1BUS Commands", "# Meine"), old.replace("---\n\n#", "tags: x\n---\n\n#")]) {
+  for (const own of [old + "\n## Meine Notizen\n\nText\n", old.replace("# PLUR1BUS Commands", "# Meine"), old.replace("---\n\n#", "tags: x\n---\n\n#")]) {
     f.put(path, own);
     assert.equal(writeCommandsMarkdown(f.cfg, f.options).written, false);
     assert.equal(f.read(path), own);

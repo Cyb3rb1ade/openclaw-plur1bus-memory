@@ -216,8 +216,8 @@ Chat und Markdown kennzeichnen deaktivierte Prüfungen. Der Bericht im Vault
 zählt pro Schreibvorgang die neuen oder geänderten Dateien, unveränderte
 Dateien und Konflikte. Ein Konflikt bei den Analysen oder den Dashboards
 bedeutet, dass PLUR1BUS eine Datei absichtlich nicht angefasst hat. Er steht
-im Log und lässt den Lauf nicht fehlschlagen. Ein Konflikt beim
-Abschlussbericht oder ein Fehler beim Aufräumen schon. Die Einleitung zählt offene
+im Log und lässt den Lauf nicht fehlschlagen. Ein unlesbarer oder gesperrter
+Pfad, ein Konflikt beim Abschlussbericht oder ein Fehler beim Aufräumen schon. Die Einleitung zählt offene
 Punkte aus den geschützten Paketen auch bei abgeschalteter Inhaltsprüfung.
 Die Zahl der geprüften Inhalte steht gesondert in der Tabelle.
 Ein Schreibkonflikt ändert die Zahl der gefundenen Wartungsmängel,
@@ -232,7 +232,7 @@ Der geplante Lauf schreibt nur, wenn im neuesten Paket der letzten 24 Stunden
 Vorschläge auf eine Entscheidung warten: einen Satz mit der Anzahl und
 `/plur1bus review show`, bei aktiver Zustellung an den bestätigten
 Telegram-Besitzer. Sonst bleibt er still. Schlägt er fehl, meldet der Cron
-`evening_write_failed`, ohne eine Nachricht zu schicken. Die Cron-Ausgabe
+`evening_write_failed`. Über den Fehler selbst geht keine Nachricht raus. Die Cron-Ausgabe
 bleibt bei `NO_REPLY`.
 
 `/plur1bus obsidian conflicts build` meldet die Zahl der fachlichen Konflikte
@@ -262,10 +262,14 @@ Bedarf an einen sicheren Ort, damit der nächste Lauf sie neu anlegen kann.
 
 Dateien aus 7.29.3 oder älter haben noch keinen Beleg. Ist ihr erzeugter Block
 unverändert, übernimmt PLUR1BUS sie beim nächsten Schreiben von selbst. Eigene
-Felder und eigener Text bleiben erhalten. Das Original liegt danach als Kopie
+Felder und eigener Text bleiben erhalten. Werte in den Feldern, die PLUR1BUS
+verwaltet, werden wie bisher durch die aktuellen ersetzt. Steht dort ein
+Kommentar oder eine eigene Zeile, bleibt die Datei unberührt. Das Original liegt danach als Kopie
 unter `<baseDbPath>/.plur1bus-authority/legacy-exports/<Vault-Prüfwert>/`, mit
-demselben Pfad wie im Vault. Bei `commands.md` genügt der alte Dateikopf, weil
-diese Datei früher keine Prüfsumme hatte.
+demselben Pfad wie im Vault. `commands.md` hatte früher keine Prüfsumme und
+wird ganz ersetzt, wenn Kopf und Titel passen und keine weitere Überschrift
+folgt. Alte Aufgaben zu fehlenden Feldern übernimmt PLUR1BUS nur ohne eigenen
+Text, weil es sie nach der Erledigung löscht.
 
 Welche Dateien das betrifft, zeigt `/plur1bus obsidian doctor` unter
 `warnings` mit dem Code `unverified_generated_files`. Nach dem Update von
@@ -280,8 +284,10 @@ YAML-Felder. Ältere Wochenberichte listet er nicht.
 
 Beim Aktualisieren eines Projekt-Hubs ersetzt PLUR1BUS nur den belegten
 Block. Der gesamte YAML-Kopf bleibt erhalten, auch bei Windows-Zeilenenden,
-Kommentaren und verschachtelten Eigenschaften. Ältere Hubs ohne externen
-Beleg bleiben unverändert und werden als Konflikt gemeldet.
+Kommentaren und verschachtelten Eigenschaften. Das gilt auch für ältere Hubs
+ohne Beleg, deren Block unverändert ist. Heißt der Ordner nach heutiger Regel
+anders, etwa bei Leerzeichen im Thema, entsteht ein neuer Hub. Den alten
+Ordner listet der Doctor.
 Für bestehende Graph-Blöcke muss genau eine passende Prüfsumme im
 Startmarker stehen. Fehlt sie, bleibt der Block samt eigenen Einträgen erhalten.
 
