@@ -264,7 +264,8 @@ Dateien aus 7.29.3 oder älter haben noch keinen Beleg. Ist ihr erzeugter Block
 unverändert, übernimmt PLUR1BUS sie beim nächsten Schreiben von selbst. Eigene
 Felder und eigener Text bleiben erhalten. Werte in den Feldern, die PLUR1BUS
 verwaltet, werden wie bisher durch die aktuellen ersetzt. Steht dort ein
-Kommentar oder eine eigene Zeile, bleibt die Datei unberührt. Das Original liegt danach als Kopie
+Kommentar oder eine eigene Zeile, bleibt die Datei unberührt. Eigene Einträge
+in einer verwalteten Liste wie `sourceRefs` zählen als Wert und werden ersetzt. Das Original liegt danach als Kopie
 unter `<baseDbPath>/.plur1bus-authority/legacy-exports/<Vault-Prüfwert>/`, mit
 demselben Pfad wie im Vault. `commands.md` hatte früher keine Prüfsumme und
 wird ganz ersetzt, wenn Kopf und Titel passen und keine weitere Überschrift
@@ -287,7 +288,9 @@ Block. Der gesamte YAML-Kopf bleibt erhalten, auch bei Windows-Zeilenenden,
 Kommentaren und verschachtelten Eigenschaften. Das gilt auch für ältere Hubs
 ohne Beleg, deren Block unverändert ist. Heißt der Ordner nach heutiger Regel
 anders, etwa bei Leerzeichen im Thema, entsteht ein neuer Hub. Den alten
-Ordner listet der Doctor.
+Ordner listet der Doctor. Bei Datensätzen, deren ID Leerzeichen oder
+Sonderzeichen enthält, entsteht ebenso eine neue Datei. Die alte bleibt
+liegen, ohne dass der Doctor sie nennt; sie kann gelöscht werden.
 Für bestehende Graph-Blöcke muss genau eine passende Prüfsumme im
 Startmarker stehen. Fehlt sie, bleibt der Block samt eigenen Einträgen erhalten.
 

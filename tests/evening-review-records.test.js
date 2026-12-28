@@ -13,6 +13,8 @@ import { analysisPairId } from "../lib/obsidian/record-schema.js";
 import { generateConflictReport } from "../lib/obsidian/conflict-report.js";
 import { collectStructuralConflicts } from "../lib/obsidian/conflict-collector.js";
 import { findArchiveCandidates, rotateOldArchives } from "../lib/obsidian/archive-rotation.js";
+import { formatFrontmatter } from "../lib/obsidian/frontmatter.js";
+import { buildManagedBlock } from "../lib/obsidian/managed-blocks.js";
 import { buildProjectHub } from "../lib/obsidian/project-hub-builder.js";
 import { anonymousSourceId } from "../lib/obsidian/property-normalizer.js";
 import { buildRecordIndex } from "../lib/obsidian/record-index.js";
@@ -46,7 +48,9 @@ function makeLegacy(f) {
   const root = f.path("records");
   for (const entry of readdirSync(root, { recursive: true, withFileTypes: true }).filter(item => item.isFile())) {
     const path = join(entry.parentPath, entry.name);
-    writeFileSync(path, readFileSync(path, "utf8").replace(/^target:.*\n/m, ""));
+    const text = readFileSync(path, "utf8").replace(/^target:.*\n/m, "");
+    // Tasks about a missing field did not say where the field is missing.
+    writeFileSync(path, entry.name.startsWith("missing-") ? text.replace(/^sourceRefs:\n(?:  - .*\n)+/m, "sourceRefs:\n") : text);
   }
 }
 
@@ -94,6 +98,8 @@ test("7.29.7 tasks of an older version about a missing field are taken over and 
   for (const field of ["risk", "scope", "origin"]) f.put(task(field), f.read(task(field)).replace("agentId: main", "agentId: other"));
   f.put(task("scope"), f.read(task("scope")) + "\nMeine Notiz\n");
   f.put(source, full.replace(/^scope:.*\n/m, "").replace(/^origin:.*\n/m, "")); // risk is filled again
+  assert.match(f.read(task("origin")), /^sourceRefs:\n[a-z]/m);
+  assert.deepEqual(doctorFiles(f).filter(file => file.includes("missing-")), [task("scope")]);
   const result = f.run();
   assert.equal(result.maintenance.cleanedUp, 1);
   assert.ok(!existsSync(f.path(task("risk"))));
@@ -104,6 +110,25 @@ test("7.29.7 tasks of an older version about a missing field are taken over and 
   assert.equal(f.run().maintenance.cleanedUp, 1);
   assert.ok(!existsSync(f.path(task("origin"))));
   assert.match(f.read(task("scope")), /Meine Notiz/);
+});
+
+test("7.29.7 an old task that cannot be copied is a failure and stays, one for another source is not taken over", () => {
+  const f = fixture(), task = "records/tasks/missing-risk-abc.md";
+  const source = f.record("abc");
+  f.put(source, f.read(source).replace(/^risk:.*\n/m, ""));
+  f.run();
+  makeLegacy(f);
+  const before = f.read(task);
+  f.put(task, before.replace("sourceRefs:\n", "sourceRefs:\n  - records/decisions/andere.md\n"));
+  const foreign = f.run();
+  assert.equal(foreign.maintenance.writes.conflicts, 1);
+  assert.equal(eveningOutcome(foreign).failed, false);
+  f.put(task, before);
+  rmSync(join(authority(f), "legacy-exports"), { recursive: true });
+  writeFileSync(join(authority(f), "legacy-exports"), "x");
+  const failed = f.run();
+  assert.equal(eveningOutcome(failed).failed, true);
+  assert.equal(f.read(task), before);
 });
 
 test("7.29.7 an interrupted takeover is completed by the next run", () => {
@@ -149,7 +174,14 @@ test("7.29.7 an old hub keeps its whole header, and one whose folder name change
   f.put(path, f.read(path).replace("project: Alpha", "project: Alpha # wichtig\nmeins:\n  tief: 1"));
   const header = f.read(path).split("\n---\n")[0];
   f.put("project-hubs/Mein-Projekt/index.md", f.read(path).replaceAll("Alpha", "Mein Projekt").replaceAll("project-hub-Mein Projekt", "project-hub-Mein-Projekt"));
-  assert.deepEqual(doctorFiles(f).filter(file => file.startsWith("project-hubs/")), ["project-hubs/Mein-Projekt/index.md"]);
+  // 7.29.3 wrote the folder name into `project`; only the title still has the topic.
+  const old = (rel, id, project, body) => f.put(rel, formatFrontmatter({ plur1bus_type: "project_hub", ...(project ? { project } : {}) }, buildManagedBlock({ id, body })));
+  old("project-hubs/Mein-Projekt/index.md", "project-hub-Mein-Projekt-index", "Mein-Projekt", "# Project: Mein Projekt\n");
+  old("project-hubs/Mein-Projekt/tasks.md", "project-hub-Mein-Projekt-tasks", "Mein-Projekt", "## Tasks\n");
+  old("project-hubs/Mein-Projekt.md", "project-hub", null, "# Mein Projekt\n\n## Goal\n");
+  old("project-hubs/Beta.md", "project-hub", null, "# Beta\n\n## Goal\n");
+  assert.deepEqual(doctorFiles(f).filter(file => file.startsWith("project-hubs/")).sort(),
+    ["project-hubs/Mein-Projekt.md", "project-hubs/Mein-Projekt/index.md", "project-hubs/Mein-Projekt/tasks.md"]);
   assert.equal(buildProjectHub(f.cfg, "Alpha", { ...f.options, goal: "Neues Ziel" }).ok, true);
   assert.equal(f.read(path).split("\n---\n")[0], header);
   assert.match(f.read(path), /Neues Ziel/);
@@ -183,7 +215,7 @@ test("7.29.7 without a copy no old export is replaced", () => {
 test("7.29.7 the command list of older versions had no block and is taken over by its header", () => {
   const f = fixture(), path = "commands.md";
   const old = "---\nplur1bus_type: command_reference\ngenerated_at: 2026-06-20T09:36:11.714Z\nobsidian_bridge_version: 5.1.0\n---\n\n# PLUR1BUS Commands\n\n- old\n";
-  for (const own of [old + "\n## Meine Notizen\n\nText\n", old.replace("# PLUR1BUS Commands", "# Meine"), old.replace("---\n\n#", "tags: x\n---\n\n#")]) {
+  for (const own of [old + "\n## Meine Notizen\n\nText\n", old.replace("# PLUR1BUS", "Vorweg\n\n# PLUR1BUS"), old.replace("# PLUR1BUS Commands", "# Meine"), old.replace("---\n\n#", "tags: x\n---\n\n#")]) {
     f.put(path, own);
     assert.equal(writeCommandsMarkdown(f.cfg, f.options).written, false);
     assert.equal(f.read(path), own);
