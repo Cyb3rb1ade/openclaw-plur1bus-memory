@@ -399,6 +399,7 @@ export function createPlur1busCommandRunner(ctx) {
       });
       return registeredObsidianCommandHandler(obsidianTokens, {
         pushMorning: appMorning || commandCtx.skipMorningCard ? undefined : ctx.reviewButtons?.pushMorning,
+        scheduledReview: commandCtx.scheduledReview === true,
         morningAction: opts.morningAction,
         logger: host.logger,
         config: obsidianBridgeCfg,

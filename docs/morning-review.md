@@ -212,10 +212,12 @@ nennen den Grund und die Quelle. Die Frist für ausstehende Entscheidungen
 beträgt standardmäßig 45 Tage (`deepMaintenance.staleDecisionAfterDays`).
 Sie ist unabhängig vom Paketverfall.
 
-Chat und Markdown kennzeichnen deaktivierte Prüfungen und zählen pro
-Schreibvorgang die neuen oder geänderten Dateien, unveränderte Dateien
-und Konflikte. Ein Konflikt bei den Analysen, den Dashboards oder dem
-Abschlussbericht lässt den Lauf fehlschlagen. Die Einleitung zählt offene
+Chat und Markdown kennzeichnen deaktivierte Prüfungen. Der Bericht im Vault
+zählt pro Schreibvorgang die neuen oder geänderten Dateien, unveränderte
+Dateien und Konflikte. Ein Konflikt bei den Analysen oder den Dashboards
+bedeutet, dass PLUR1BUS eine Datei absichtlich nicht angefasst hat. Er steht
+im Log und lässt den Lauf nicht fehlschlagen. Ein Konflikt beim
+Abschlussbericht oder ein Fehler beim Aufräumen schon. Die Einleitung zählt offene
 Punkte aus den geschützten Paketen auch bei abgeschalteter Inhaltsprüfung.
 Die Zahl der geprüften Inhalte steht gesondert in der Tabelle.
 Ein Schreibkonflikt ändert die Zahl der gefundenen Wartungsmängel,
@@ -224,9 +226,13 @@ semantischen Konflikte und Duplikate in Bericht und Chat nicht.
 Sind alle Prüfungen abgeschlossen, bleiben bei einem Schreibfehler
 Warnungen und die `show`-Befehle für offene Pakete sichtbar. Blockiert die
 Tiefenprüfung eine bestehende Freigabe, verweist die Abendmeldung auf
-`review show` statt auf `review apply`. Der Cron meldet
-`evening_write_failed` und liefert die Zusammenfassung ausschließlich bei
-aktiver Zustellung an den bestätigten Telegram-Besitzer. Die Cron-Ausgabe
+`review show` statt auf `review apply`. Das gilt für `/plur1bus evening`.
+
+Der geplante Lauf schreibt nur, wenn im neuesten Paket der letzten 24 Stunden
+Vorschläge auf eine Entscheidung warten: einen Satz mit der Anzahl und
+`/plur1bus review show`, bei aktiver Zustellung an den bestätigten
+Telegram-Besitzer. Sonst bleibt er still. Schlägt er fehl, meldet der Cron
+`evening_write_failed`, ohne eine Nachricht zu schicken. Die Cron-Ausgabe
 bleibt bei `NO_REPLY`.
 
 `/plur1bus obsidian conflicts build` meldet die Zahl der fachlichen Konflikte
@@ -250,15 +256,22 @@ Linkvorschläge (`link-suggestions.md` und `.jsonl`), Wochenberichte samt Index,
 eigene Ergänzungen außerhalb des belegten Blocks erhalten. Bei Datensätzen
 prüft PLUR1BUS zusätzlich die selbst erzeugten YAML-Felder. Ein neuer
 Memory-Verweis wird auch bei identischem Text übernommen. Eigene YAML-Felder
-und Kommentare bleiben erhalten. Geänderte verwaltete Felder und ältere
-Dateien ohne Beleg führen zum Konflikt. Verschiebe diese Dateien bei
+und Kommentare bleiben erhalten. Geänderte verwaltete Felder und Dateien
+ohne Beleg führen zum Konflikt. Verschiebe diese Dateien bei
 Bedarf an einen sicheren Ort, damit der nächste Lauf sie neu anlegen kann.
+
+Dateien aus 7.29.3 oder älter haben noch keinen Beleg. Ist ihr erzeugter Block
+unverändert, übernimmt PLUR1BUS sie beim nächsten Schreiben von selbst. Eigene
+Felder und eigener Text bleiben erhalten. Das Original liegt danach als Kopie
+unter `<baseDbPath>/.plur1bus-authority/legacy-exports/<Vault-Prüfwert>/`, mit
+demselben Pfad wie im Vault. Bei `commands.md` genügt der alte Dateikopf, weil
+diese Datei früher keine Prüfsumme hatte.
 
 Welche Dateien das betrifft, zeigt `/plur1bus obsidian doctor` unter
 `warnings` mit dem Code `unverified_generated_files`. Nach dem Update von
-7.29.3 oder älter sind das mindestens `commands.md` und die 14 Dashboards,
-dazu früher erzeugte Bases, Linkvorschläge, Wochenberichte, Projekt-Hubs,
-Erklärungen und Datensätze. Verschiebe sie aus dem Review-Ordner.
+7.29.3 oder älter sind das geänderte Dateien sowie früher erzeugte Bases und
+`link-suggestions.jsonl`, die keine eigene Prüfsumme tragen. Verschiebe sie
+aus dem Review-Ordner.
 `commands.md` und die Dashboards legt der nächste automatische Lauf neu
 an, für die übrigen nennt der Eintrag den Befehl. Bei Datensätzen hängt er vom Unterordner ab, etwa `provenance build` für `records/provenance/`. Für Hubs aus mehreren Dateien gilt `project-hub <Thema> --refresh`, für einfache Hub-Dateien `project-hub <Thema>`. Die Chat-Antwort kürzt lange Namenslisten und nennt unter `filesOmitted`, wie viele fehlen. `count` ist immer die volle Anzahl. `ok` wird durch fehlende
 Belege nicht falsch. Bei Hubs, Erklärungen und Datensätzen erkennt der

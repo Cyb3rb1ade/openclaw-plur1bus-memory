@@ -29,6 +29,8 @@ const { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync 
 const STATE = ".adaptive-learning/obsidian-bridge";
 const NOTE = "# Notiz\n\nEin Satz.\n";
 const generated = (id, body) => buildManagedBlock({ id, body }) + "\n";
+// A repeated field keeps an intact block from passing as an export of an older version.
+const unproven = (id, body) => "---\ntarget: a\ntarget: b\n---\n" + generated(id, body);
 
 // chmod does not stop root, so the file system error is injected. The code may
 // name the file as given or without the links on the way to it.
@@ -497,9 +499,10 @@ test("N57-G-1 the vault doctor lists exactly the generated files the next export
   const { ok, groups } = doctor();
   assert.equal(ok, false, "the edited block is a finding of its own");
   assert.ok(groups.every(({ severity, reason, count, files }) => severity === "warning" && reason === "receipt_missing" && count === files.length));
-  // The weekly build stops at the refused report and does not get to its index.
-  assert.deepEqual(listed(groups), [...refused(), "weekly/index.md"].sort());
-  assert.equal(listed(groups).length, 1 + 14 + 12 + 2 + 1 + 1 + 8);
+  // Unedited Markdown exports are taken over. What carries no checksum of its own stays listed.
+  assert.deepEqual(listed(groups), refused());
+  assert.deepEqual(listed(groups).filter(file => !file.startsWith("dashboards/bases/")),
+    ["commands.md", "dashboards/tasks.md", "link-suggestions.jsonl", "project-hubs/Alpha/tasks.md"]);
 
   fs.renameSync(f.review, join(f.vault, "alt"));
   await f.dashboards();
@@ -526,12 +529,12 @@ const dropReceipts = f => rmSync(join(f.mutationPolicy(["doctor"]).baseDbPath, "
 test("N58-G-1 many newer mirrors hide no refused file, old bundle or damaged block from the doctor", async () => {
   const f = outputs();
   const records = 260;
-  for (let i = 0; i < records; i++) f.own(`records/memory-candidates/c${i}.md`, generated(`record-c${i}`, "x"));
-  f.own("project-hubs/Alpha/index.md", generated("project-hub-Alpha-index", "x"));
-  f.own("project-hubs/Beta.md", generated("project-hub", "x"));
+  for (let i = 0; i < records; i++) f.own(`records/memory-candidates/c${i}.md`, unproven(`record-c${i}`, "x"));
+  f.own("project-hubs/Alpha/index.md", unproven("project-hub-Alpha-index", "x"));
+  f.own("project-hubs/Beta.md", unproven("project-hub", "x"));
   // Over the size limit for a note, like the timeline of a large project.
-  f.own("project-hubs/Alpha/timeline.md", generated("project-hub-Alpha-timeline", "y".repeat(300 * 1024)));
-  f.own("memory-explanations/m1.md", generated("memory-explanation", "x"));
+  f.own("project-hubs/Alpha/timeline.md", unproven("project-hub-Alpha-timeline", "y".repeat(300 * 1024)));
+  f.own("memory-explanations/m1.md", unproven("memory-explanation", "x"));
   f.own("conflicts/structure-2026-01-01.md", generated("conflict-report-structure", "x").replace("\nx\n", "\nz\n"));
   f.own("review-bundles/rb-2026-01-01-0800.md",
     "---\ntype: plur1bus-review-bundle\nbundleId: rb-2026-01-01-0800\nstatus: pending_user_review\ncreatedAt: 2026-01-01T08:00:00.000Z\n---\n");
@@ -622,7 +625,7 @@ test("N58-G-1 the doctor's chat reply keeps every group in the worst case", asyn
   const id = folder => folder.startsWith("records/") ? "record-x" : folder.startsWith("project") ? "project-hub" : "memory-explanation";
   for (const folder of folders) for (let i = 0; i < 40; i++) {
     const file = folder + `${"n".repeat(100)}-${i}.md`;
-    f.own(file, generated(id(folder), "x").replace("\nx\n", i % 2 ? "\nx\n" : "\nedited\n") + "[[fehlt]] PLUR1BUS\n");
+    f.own(file, unproven(id(folder), "x").replace("\nx\n", i % 2 ? "\nx\n" : "\nedited\n") + "[[fehlt]] PLUR1BUS\n");
     if (i % 2 === 0) generatedReceipt(policy, join(fs.realpathSync(f.review), file)).save("x");
   }
   await f.dashboards();

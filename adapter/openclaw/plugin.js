@@ -439,7 +439,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
       // session key must name a direct chat of the requested agent; the
       // handler's own authorization (allowedUserIds, confirmations) applies
       // unchanged, so this grants nothing the chat owner could not do.
-      const runOperatorCommand = async ({ agentId, sessionKey, command, locale, gatewayClientScopes = [], skipMorningCard }) => {
+      const runOperatorCommand = async ({ agentId, sessionKey, command, locale, gatewayClientScopes = [], skipMorningCard, scheduledReview }) => {
         const trimmed = String(command || "").trim();
         const match = /^\/([A-Za-z0-9_-]+)(?:@\S+)?(?:\s+([\s\S]*))?$/.exec(trimmed);
         if (!match) throw new Error("command must look like /name [args]");
@@ -464,6 +464,7 @@ export function registerPlur1bus(api, registrationDependencies = {}) {
           args: (match[2] || "").trim(),
           commandBody: trimmed,
           ...(skipMorningCard ? { skipMorningCard: true } : {}),
+          ...(scheduledReview ? { scheduledReview: true } : {}),
           origin: "operator",
           source: "cli",
           // The Gateway client's own scopes (fail-closed: none given = none held).

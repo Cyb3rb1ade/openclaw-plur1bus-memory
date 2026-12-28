@@ -1,12 +1,12 @@
 import { buildWeeklySynthesis } from "../lib/obsidian/weekly-synthesis.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync, existsSync, mkdirSync, copyFileSync, utimesSync } from "node:fs";
+import { readFileSync, readdirSync, rmSync, writeFileSync, existsSync, mkdirSync, copyFileSync, utimesSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { realPath } from "../lib/store-location.js";
 import { makeTempDir } from "./helpers/temp-dir.js";
 import { confirmedObsidianPolicy } from "./helpers/obsidian-mutation-policy.js";
-import { runEveningDeepReview, writeCommandsMarkdown, eveningReviewSummary } from "../lib/obsidian-control-room.js";
+import { runEveningDeepReview, runVaultDoctor, writeCommandsMarkdown, eveningOutcome, eveningReviewSummary } from "../lib/obsidian-control-room.js";
 import { writeRecordNote, writeRecords } from "../lib/obsidian/record-writer.js";
 import { generateDashboards } from "../lib/obsidian/dashboard-generator.js";
 import { analysisPairId } from "../lib/obsidian/record-schema.js";
@@ -32,6 +32,81 @@ function fixture() {
   return { cfg, options, path, read, put, record, run: (records = []) => runEveningDeepReview(cfg, { ...options, records }),
     dashboards: records => generateDashboards(cfg, { ...options, records }) };
 }
+
+const authority = f => join(f.options.mutationPolicy.baseDbPath, ".plur1bus-authority");
+/** Kept copies of taken over files as [path, text]. */
+function legacyCopies(f) {
+  const root = join(authority(f), "legacy-exports");
+  return !existsSync(root) ? [] : readdirSync(root, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile())
+    .map(entry => join(entry.parentPath, entry.name)).sort().map(path => [path, readFileSync(path, "utf8")]);
+}
+/** Turn the vault into one that 7.29.3 wrote: no receipts and no `target` in any record. */
+function makeLegacy(f) {
+  rmSync(join(authority(f), "generated"), { recursive: true });
+  const root = f.path("records");
+  for (const entry of readdirSync(root, { recursive: true, withFileTypes: true }).filter(item => item.isFile())) {
+    const path = join(entry.parentPath, entry.name);
+    writeFileSync(path, readFileSync(path, "utf8").replace(/^target:.*\n/m, ""));
+  }
+}
+
+test("7.29.7 the first evening after an update takes over unedited exports and keeps a copy of each", () => {
+  const f = fixture();
+  for (const id of ["alpha", "beta"]) f.record(id);
+  f.run();
+  const path = "records/provenance/prov-alpha.md", edited = "records/provenance/prov-beta.md";
+  makeLegacy(f);
+  f.put(path, f.read(path).replace("\norigin:", "\nmeins: [a, b] # bleibt\norigin:") + "\nEigener Absatz\n");
+  f.put(edited, f.read(edited).replace("status: current", "status: erledigt"));
+  const before = f.read(path), board = f.read("dashboards/tasks.md");
+  const listed = () => runVaultDoctor(f.cfg, f.options).warnings.filter(entry => entry.code === "unverified_generated_files").flatMap(entry => entry.files);
+  assert.deepEqual(listed().filter(file => /provenance|dashboards/.test(file)), [edited], "only what the user edited");
+  const first = f.run();
+  assert.deepEqual(first.provenance.writes, { written: 1, unchanged: 0, conflicts: 1 });
+  assert.equal(first.impact.writes.conflicts, 0);
+  assert.equal(first.dashboards.writes.conflicts, 0);
+  assert.match(f.read(path), /^meins: \[a, b\] # bleibt$/m);
+  assert.match(f.read(path), /\nEigener Absatz\n$/);
+  assert.match(f.read(path), /^target:/m);
+  assert.equal(f.read(path).match(/^createdAt:.*$/m)[0], before.match(/^createdAt:.*$/m)[0]);
+  assert.match(f.read(edited), /^status: erledigt$/m, "an edited file stays as it is");
+  const copies = legacyCopies(f);
+  const copy = rel => copies.filter(([file]) => file.endsWith(join("plur1bus", rel))).map(([, text]) => text);
+  assert.deepEqual(copy(path), [before]);
+  assert.deepEqual(copy("dashboards/tasks.md"), [board]);
+  assert.deepEqual(copy(edited), []);
+  const next = f.run();
+  assert.deepEqual(next.provenance.writes, { written: 0, unchanged: 1, conflicts: 1 });
+  assert.deepEqual(legacyCopies(f), copies, "one copy per file, not per run");
+  assert.deepEqual(eveningOutcome(next), { failed: false, records: 1, dashboards: 0, report: 0, cleanup: 0 });
+});
+
+test("7.29.7 without a copy no old export is replaced", () => {
+  const f = fixture();
+  f.record("alpha");
+  f.dashboards([]);
+  makeLegacy(f);
+  const before = f.read("dashboards/tasks.md");
+  writeFileSync(join(authority(f), "legacy-exports"), "blocked");
+  assert.throws(() => f.dashboards([{ type: "task", id: "neu" }]));
+  assert.equal(f.read("dashboards/tasks.md"), before);
+});
+
+test("7.29.7 the command list of older versions had no block and is taken over by its header", () => {
+  const f = fixture(), path = "commands.md";
+  const old = "---\nplur1bus_type: command_reference\ngenerated_at: 2026-06-20T09:36:11.714Z\nobsidian_bridge_version: 5.1.0\n---\n\n# PLUR1BUS Commands\n\n- old\n";
+  for (const own of [old.replace("# PLUR1BUS Commands", "# Meine"), old.replace("---\n\n#", "tags: x\n---\n\n#")]) {
+    f.put(path, own);
+    assert.equal(writeCommandsMarkdown(f.cfg, f.options).written, false);
+    assert.equal(f.read(path), own);
+  }
+  f.put(path, old);
+  assert.equal(writeCommandsMarkdown(f.cfg, f.options).written, true);
+  assert.match(f.read(path), /managed:start id="command-reference"/);
+  assert.doesNotMatch(f.read(path), /- old|obsidian_bridge_version/);
+  assert.deepEqual(legacyCopies(f).map(([, text]) => text), [old]);
+  assert.equal(writeCommandsMarkdown(f.cfg, f.options).changed, false);
+});
 
 test("T5-1 only a verified unchanged task with its specific source field repaired may disappear", () => {
   const f = fixture();
@@ -176,13 +251,18 @@ test("R11-G3 stale decisions surface as maintenance warnings", () => {
   assert.ok(result.blockedOrWarningItems.some(i => i.id === "stale-pending-old"));
 });
 
-test("T5-2 a copied valid dashboard block from another vault is not a write receipt", () => {
+test("T5-2 a dashboard without a receipt is replaced only while unedited, and only after a copy was kept", () => {
   const a = fixture(), b = fixture();
   a.dashboards([]);
   const target = "dashboards/tasks.md";
-  b.put(target, a.read(target));
+  const copied = a.read(target);
+  b.put(target, copied.replace("# Tasks", "# Meine Tasks"));
   assert.equal(b.dashboards([{ type: "task", id: "local" }]).ok, false);
-  assert.equal(b.read(target), a.read(target));
+  assert.match(b.read(target), /# Meine Tasks/);
+  b.put(target, copied);
+  assert.equal(b.dashboards([{ type: "task", id: "local" }]).ok, true);
+  assert.match(b.read(target), /local/);
+  assert.deepEqual(legacyCopies(b).map(([path, text]) => [path.endsWith(target), text]), [[true, copied]]);
 });
 
 test("U5-1 commands use an external receipt and keep owner examples", () => {
@@ -311,11 +391,11 @@ test("U5-20 both reports distinguish new writes, unchanged files and conflicts",
   const first = f.run();
   assert.equal(first.dashboards.writes.written, first.dashboards.count);
   assert.match(eveningReviewSummary(first), /Abendprüfung abgeschlossen · Keine Erinnerungen übernommen/);
-  assert.match(eveningReviewSummary(first), /1 geschrieben, 0 unverändert, 0 Konflikte/);
+  assert.match(f.read(first.artifactPath), /1 written, 0 unchanged, 0 conflicts/);
+  assert.doesNotMatch(eveningReviewSummary(first), /geschrieben|Konflikte\)? ·/);
   f.put("dashboards/tasks.md", "owner");
   const next = f.run();
   assert.deepEqual(next.dashboards.writes, { written: 0, unchanged: first.dashboards.count - 1, conflicts: 1 });
-  assert.match(eveningReviewSummary(next), /0 geschrieben, 1 unverändert, 0 Konflikte/);
   assert.match(f.read(next.artifactPath), /0 written, 1 unchanged, 0 conflicts/);
   assert.match(f.read(next.artifactPath), /0 written, \d+ unchanged, 1 conflicts/);
 });
