@@ -5,8 +5,8 @@ automatically captures messages into a per-agent LanceDB store, retrieves
 relevant memories for later turns, and can mirror memory cards to an
 Obsidian vault for browsing and review.
 
-**PLUR1BUS 7.29.5** ·
-[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.29.5) ·
+**PLUR1BUS 7.29.6** ·
+[GitHub Release](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/releases/tag/v7.29.6) ·
 [GitHub Packages](https://github.com/Cyb3rb1ade/openclaw-plur1bus-memory/pkgs/npm/plur1bus-memory) ·
 [ClawHub](https://clawhub.ai/plugins/@cyb3rb1ade/plur1bus-memory)
 
@@ -103,7 +103,7 @@ This behavior was checked with Telegram. Other channels are unverified.
 Install the pinned release through ClawHub.
 
 ```bash
-openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.29.5
+openclaw plugins install clawhub:@cyb3rb1ade/plur1bus-memory@7.29.6
 ```
 
 For GitHub Packages, use an npm configuration with read access to the
@@ -112,9 +112,9 @@ it through OpenClaw.
 
 ```bash
 npm pack --@cyb3rb1ade:registry=https://npm.pkg.github.com \
-  @cyb3rb1ade/plur1bus-memory@7.29.5
+  @cyb3rb1ade/plur1bus-memory@7.29.6
 openclaw plugins install \
-  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.29.5.tgz \
+  npm-pack:/absolute/path/cyb3rb1ade-plur1bus-memory-7.29.6.tgz \
   --force --accept-capabilities
 ```
 
@@ -411,7 +411,7 @@ columns, which retains headers already written. Remove any explicit
 `captureGroupSpeakerContext` setting before starting 7.21.10.
 [Group schema rollback](docs/group-speaker-backfill.md#rollback)
 
-Do not restore a snapshot taken by `snapshot-store.mjs` of 7.29.5 by following
+Do not restore a snapshot taken by `snapshot-store.mjs` of 7.29.5 or later by following
 the 7.29.3 instructions. They ask for the active write path, while the snapshot
 holds the whole store. With named namespaces or an active embedding generation
 the 7.29.3 script then reports success, but the agents start with an empty

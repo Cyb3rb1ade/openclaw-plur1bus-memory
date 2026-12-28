@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { collectReviewTargets, hasRequiredReviewOwner } from "../lib/obsidian/review-targets.js";
 import { createObsidianBridgeService, discoverObsidianWorkspaces } from "../lib/obsidian-bridge.js";
@@ -152,4 +152,32 @@ for (const bound of [true, false]) test("A2 a second vault confirmed during the 
     inspectReviewWrite: async () => { confirm("anna", "w1", dir("second")); return "missing"; } });
   assert.equal(result.expired, bound ? 1 : 0);
   assert.equal(loadOwnedReviewBundle({ policy, bundleId }).bundle.status, bound ? "expired" : "pending_user_review");
+});
+
+test("7.29.6 expiry runs on its own without the watch service, for every agent, and writes no vault", async () => {
+  const { dir, confirm } = setup();
+  const vaultPath = dir("vault"), other = dir("other"), baseDbPath = join(vaultPath, "../db");
+  const owner = agentId => ({ agentId, workspaceIdentity: ID + "w1", workspaceId: ID + "w1" });
+  const policyFor = (memoryCtx, path) => parseObsidianCommandPlan(["dashboards", "build"], { memoryCtx, baseDbPath, mode: "apply", allowWrite: true,
+    dashboardService: true, vaultConfirmed: isOwnedVaultConfirmed({ baseDbPath, memoryCtx, vaultPath: path }) }).mutationPolicy;
+  confirm("anna", "w1", vaultPath);
+  confirm("bert", "w1", other);
+  const anna = openBundle(baseDbPath, owner("anna"), vaultPath), bert = openBundle(baseDbPath, owner("bert"), other);
+  const statusOf = ({ policy, bundleId }) => loadOwnedReviewBundle({ policy, bundleId }).bundle.status;
+  const options = { baseDbPath, loadLanceDbRecords: () => { throw new Error("no mirroring here"); },
+    mutationPolicyForWorkspace: ws => policyFor(owner(ws.agentId), ws.path), inspectReviewWrite: async () => "missing" };
+  const cfg = { enabled: true, dryRun: false, watch: false,
+    workspaces: [{ agent_id: "anna", workspace_id: "w1", path: vaultPath }, { agent_id: "bert", workspace_id: "w1", path: other }] };
+  const before = readdirSync(vaultPath, { recursive: true });
+  const service = createObsidianBridgeService(cfg, options);
+  // Without a write policy nothing may change.
+  const { mutationPolicyForWorkspace: _policy, ...readOnly } = options;
+  assert.deepEqual(await createObsidianBridgeService(cfg, readOnly).expireStaleReviews(), { expired: 0, errors: 0 });
+  assert.equal(statusOf(bert), "pending_user_review");
+  // Bert may have no daily run of his own, e.g. in a shared workspace.
+  assert.deepEqual(await service.expireStaleReviews(), { expired: 2, errors: 0 });
+  assert.equal(statusOf(anna), "expired");
+  assert.equal(statusOf(bert), "expired");
+  assert.deepEqual(readdirSync(vaultPath, { recursive: true }), before);
+  assert.deepEqual(await service.expireStaleReviews(), { expired: 0, errors: 0 });
 });

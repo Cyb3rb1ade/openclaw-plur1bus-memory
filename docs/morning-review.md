@@ -864,13 +864,17 @@ Diese Korrekturen gelten auch mit `review.morningButtons: false`.
 
 ## Wann ein Paket verfällt
 
-Der Dashboard-Dienst prüft die Frist beim Start und bei jedem Neuaufbau
-(standardmäßig alle fünf Minuten). Nach fünf Fehlern in Folge pausiert
-der Dienst die automatischen Schreibvorgänge des betroffenen Vaults
-und versucht es etwa stündlich erneut. Gelingt ein Versuch, endet die
-Pause. Die Fristen aller Workspaces prüft er auch während der Pause.
-Dafür braucht die Obsidian Bridge
-`enabled: true`, `watch: true`, `mode: "apply"`, `dryRun: false`,
+Jeder Tageslauf `consolidate-daily` prüft die Pakete aller Agenten, auch
+mit `obsidianBridge.watch: false`. Mit `watch: true` prüft zusätzlich
+der Dashboard-Dienst die Frist beim Start und bei jedem Neuaufbau
+(standardmäßig alle fünf Minuten). Ist beides aus, also auch
+`dailyConsolidation.enabled: false`, verfällt kein Paket. Nach fünf
+Fehlern in Folge pausiert der Dienst die automatischen Schreibvorgänge
+des betroffenen Vaults und versucht es etwa stündlich erneut. Gelingt
+ein Versuch, endet die Pause. Die Fristen aller Workspaces prüft er auch
+während der Pause.
+Für beide Wege braucht die Obsidian Bridge
+`enabled: true`, `mode: "apply"`, `dryRun: false`,
 `allowWrite: true` und die Bestätigung für den jeweiligen Vault.
 Bei reinem `vaultPath` ohne `workspaces` muss genau eine geschützte
 Bestätigung den kanonischen Pfad einem Agenten und Workspace zuordnen.

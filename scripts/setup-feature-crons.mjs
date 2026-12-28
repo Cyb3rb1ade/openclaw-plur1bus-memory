@@ -43,7 +43,8 @@ import { safeAgentId } from "../lib/sql-safety.js";
 import { recordFeatureCronsSetup } from "../lib/feature-crons-hint.js";
 import { configuredStoreRoot, openclawStateDir } from "../lib/store-location.js";
 import { fileURLToPath } from "node:url";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { dirname, join, resolve } from "node:path";
 import {
   FEATURE_CRON_RUNNER_PATH,
@@ -325,39 +326,97 @@ function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
+const PLUGIN_ID = "memory-lancedb-namespaced";
+const CONFIG_PARTS = ["plugins", "agents", "bindings", "channels"];
+
+/** One config call; it reports metadata only, never output. */
+function readConfigJson(openclawImpl, args) {
+  let result;
+  try {
+    result = openclawImpl(args, READ_TIMEOUT_MS);
+  } catch (_error) {
+    return { ok: false, error: { code: "config-call-failed" } };
+  }
+  if (!result?.ok) {
+    const status = Number.isInteger(result?.status) ? result.status : undefined;
+    // "Not set" is an answer: a new installation has neither bindings nor channels.
+    if (/Config path is valid but unset:/.test(`${result?.stdout ?? ""}${result?.stderr ?? ""}`)) return { ok: true, value: undefined };
+    return { ok: false, error: { code: "config-call-failed", ...(status === undefined ? {} : { status }) } };
+  }
+  try {
+    return { ok: true, value: JSON.parse(result.stdout) };
+  } catch (_error) {
+    return { ok: false, error: { code: "config-json-invalid" } };
+  }
+}
+
+function readConfigSnapshot(openclawImpl, flags = []) {
+  const read = readConfigJson(openclawImpl, ["gateway", "call", "config.get", ...flags, "--json"]);
+  if (!read.ok) return read;
+  const snapshot = read.value;
+  if (!isPlainObject(snapshot)) return { ok: false, error: { code: "config-snapshot-shape-invalid" } };
+  if (snapshot.valid !== true) return { ok: false, error: { code: "config-snapshot-invalid" } };
+  if (!isPlainObject(snapshot.sourceConfig) || !isPlainObject(snapshot.runtimeConfig)) {
+    return { ok: false, error: { code: "config-snapshot-shape-invalid" } };
+  }
+  // A valid full snapshot always carries `parsed`. `raw` says nothing: the full one can lack it too.
+  const restricted = snapshot.parsed === null && !snapshot.sourceConfig.plugins?.entries?.[PLUGIN_ID]?.config;
+  return { ok: true, restricted, sourceConfig: snapshot.sourceConfig, runtimeConfig: snapshot.runtimeConfig };
+}
+
+/** Whether `value` holds nothing but the defaults of its JSON schema. */
+function onlyDefaults(value, schema) {
+  if (isDeepStrictEqual(value, schema?.default)) return true;
+  return isPlainObject(value) && Object.entries(value).every(([key, child]) => onlyDefaults(child, schema?.properties?.[key]));
+}
+
+/**
+ * `config get` fills in the plugin's defaults, also where the file has no
+ * settings for it. Defaults alone never create jobs, so take them out again.
+ */
+function withoutDefaultSettings(plugins) {
+  const entry = plugins?.entries?.[PLUGIN_ID];
+  if (!isPlainObject(entry?.config)) return plugins;
+  const { configSchema } = JSON.parse(readFileSync(new URL("../openclaw.plugin.json", import.meta.url), "utf8"));
+  if (!onlyDefaults(entry.config, configSchema)) return plugins;
+  const { config: _defaults, ...rest } = entry;
+  return { ...plugins, entries: { ...plugins.entries, [PLUGIN_ID]: rest } };
+}
+
 /**
  * Load OpenClaw's redacted effective configuration snapshot through the
  * gateway. The gateway owns JSON5, include/env, path and default resolution.
  * Returned errors are deliberately metadata-only so configuration material can
  * never be reflected into install or chat output.
  *
+ * OpenClaw 2026.12.3 and later give read access a fixed public subset without
+ * plugin settings, bindings and channels. Then ask with `--admin` (2026.12.9
+ * and later; `cron add` needs that access as well), and read the parts with
+ * `config get` where that does not help.
+ *
  * @param {(args: string[], timeout?: number) => object} openclawImpl
  * @returns {{ok: true, sourceConfig: object, runtimeConfig: object} | {ok: false, error: {code: string, status?: number}}}
  */
 export function loadFeatureCronConfig(openclawImpl = openclaw) {
-  let result;
-  try {
-    result = openclawImpl(["gateway", "call", "config.get", "--json"], READ_TIMEOUT_MS);
-  } catch (_error) {
-    return { ok: false, error: { code: "config-call-failed" } };
-  }
-  if (!result?.ok) {
-    const status = Number.isInteger(result?.status) ? result.status : undefined;
-    return { ok: false, error: { code: "config-call-failed", ...(status === undefined ? {} : { status }) } };
-  }
+  const read = readConfigSnapshot(openclawImpl);
+  if (!read.ok) return read;
+  const { sourceConfig, runtimeConfig } = read;
+  if (!read.restricted) return { ok: true, sourceConfig, runtimeConfig };
 
-  let snapshot;
-  try {
-    snapshot = JSON.parse(result.stdout);
-  } catch (_error) {
-    return { ok: false, error: { code: "config-json-invalid" } };
+  const full = readConfigSnapshot(openclawImpl, ["--admin"]);
+  if (full.ok && !full.restricted) return { ok: true, sourceConfig: full.sourceConfig, runtimeConfig: full.runtimeConfig };
+
+  const parts = {};
+  for (const name of CONFIG_PARTS) {
+    const part = readConfigJson(openclawImpl, ["config", "get", name, "--json"]);
+    if (!part.ok) return { ok: false, error: { code: "config-snapshot-restricted" } };
+    parts[name] = part.value;
   }
-  if (!isPlainObject(snapshot)) return { ok: false, error: { code: "config-snapshot-shape-invalid" } };
-  if (snapshot.valid !== true) return { ok: false, error: { code: "config-snapshot-invalid" } };
-  if (!isPlainObject(snapshot.sourceConfig) || !isPlainObject(snapshot.runtimeConfig)) {
-    return { ok: false, error: { code: "config-snapshot-shape-invalid" } };
-  }
-  return { ok: true, sourceConfig: snapshot.sourceConfig, runtimeConfig: snapshot.runtimeConfig };
+  return {
+    ok: true,
+    sourceConfig: { ...sourceConfig, ...parts, plugins: withoutDefaultSettings(parts.plugins) },
+    runtimeConfig: { ...runtimeConfig, ...parts },
+  };
 }
 
 function parseListedJobs(stdout) {

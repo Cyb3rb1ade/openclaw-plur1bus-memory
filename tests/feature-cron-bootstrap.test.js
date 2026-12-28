@@ -501,6 +501,123 @@ describe("loadFeatureCronConfig timeout budget", () => {
   });
 });
 
+// OpenClaw 2026.12.3 and later answer the CLI's read-only `config.get` with a fixed public
+// subset: no plugin settings, bindings or channels, and `raw` and `parsed` are null.
+describe("config snapshot of OpenClaw 2026.12.3 and later", () => {
+  const PLUGIN = "memory-lancedb-namespaced";
+  const READ = "gateway call config.get --json";
+  const ADMIN = "gateway call config.get --admin --json";
+  const reply = (value, ok = true) => ({ ok, stdout: JSON.stringify(value), stderr: "", status: ok ? 0 : 1 });
+  const pluginConfig = { ...ALL_FEATURES_DISABLED, dailyConsolidation: { enabled: true } };
+  const bindings = [{ agentId: "main", match: { channel: "telegram", accountId: "default" } }];
+  const channels = { telegram: { defaultAccount: "default", accounts: { default: { enabled: true } } } };
+  const agents = { entries: { main: {} } };
+  const publicConfig = { agents: { entries: { main: {} } }, plugins: { entries: { [PLUGIN]: { enabled: true } } } };
+  const projection = {
+    valid: true, raw: null, parsed: null, sourceConfig: publicConfig, runtimeConfig: publicConfig, config: publicConfig, resolved: publicConfig,
+  };
+  const full = {
+    ...validCronConfigSnapshot({ pluginConfig, runtimeConfig: { agents, bindings, channels } }), raw: null, parsed: {},
+  };
+  const unset = path => reply({ ok: false, error: { type: "cli_error", message: `Config path is valid but unset: ${path}. The runtime default applies.` } }, false);
+  const host = (replies) => {
+    const calls = [];
+    return { calls, openclaw: (args, timeout) => {
+      const call = args.join(" ");
+      calls.push(call);
+      if (call.includes("config")) assert.equal(timeout, 60_000);
+      if (args[0] === "--version") return reply("ok");
+      if (call in replies) return replies[call];
+      if (call.startsWith("cron list")) return reply({ jobs: [] });
+      if (call.startsWith("agents list")) return reply({ agents: [{ id: "main", bindings: 1, isDefault: true, workspace: "/ws/main" }] });
+      if (call.startsWith("cron add")) return reply({});
+      return { ok: false, stdout: "", stderr: "", status: 1 };
+    } };
+  };
+  const values = {
+    "config get plugins --json": reply({ entries: { [PLUGIN]: { enabled: true, config: pluginConfig } } }),
+    "config get agents --json": reply(agents),
+    "config get bindings --json": reply(bindings),
+    "config get channels --json": reply(channels),
+  };
+  const added = calls => calls.filter(call => call.startsWith("cron add")).length;
+
+  it("asks again with --admin and creates the jobs", async () => {
+    const { calls, openclaw } = host({ [READ]: reply(projection), [ADMIN]: reply(full) });
+    const result = await runJsonSetupDirect(openclaw);
+    assert.equal(result.parsed.reason, undefined);
+    assert.equal(added(calls), 1);
+    assert.deepEqual(calls.filter(call => call.includes("config")), [READ, ADMIN]);
+  });
+
+  it("keeps the single read on hosts that send everything", () => {
+    // Also with the plugin unconfigured: older hosts do not know --admin.
+    for (const snapshot of [full, { ...full, sourceConfig: publicConfig }]) {
+      const { calls, openclaw } = host({ [READ]: reply(snapshot) });
+      assert.equal(loadFeatureCronConfig(openclaw).ok, true);
+      assert.deepEqual(calls, [READ]);
+    }
+  });
+
+  for (const [name, admin] of [
+    ["does not know --admin", reply({ ok: false, error: { message: 'OpenClaw does not recognize option "--admin".' } }, false)],
+    ["does not grant admin", reply(projection)],
+  ]) {
+    it(`reads the values with config get when the host ${name}`, async () => {
+      const { calls, openclaw } = host({ [READ]: reply(projection), [ADMIN]: admin, ...values });
+      assert.deepEqual(loadFeatureCronConfig(openclaw), {
+        ok: true,
+        sourceConfig: { ...publicConfig, plugins: { entries: { [PLUGIN]: { enabled: true, config: pluginConfig } } }, agents, bindings, channels },
+        runtimeConfig: { ...publicConfig, plugins: { entries: { [PLUGIN]: { enabled: true, config: pluginConfig } } }, agents, bindings, channels },
+      });
+      await runJsonSetupDirect(openclaw);
+      assert.equal(added(calls), 1);
+    });
+  }
+
+  it("treats unset bindings and channels as empty", () => {
+    const { openclaw } = host({ [READ]: reply(projection), ...values,
+      "config get bindings --json": unset("bindings"), "config get channels --json": unset("channels") });
+    const { ok, runtimeConfig } = loadFeatureCronConfig(openclaw);
+    assert.equal(ok, true);
+    assert.equal(runtimeConfig.bindings, undefined);
+    assert.equal(runtimeConfig.channels, undefined);
+  });
+
+  it("reports the restricted snapshot instead of calling the plugin off, and changes nothing", async () => {
+    const secret = "SECRET_CANARY_7296";
+    for (const broken of ["plugins", "agents", "bindings", "channels"]) {
+      const { calls, openclaw } = host({ [READ]: reply(projection), ...values,
+        [`config get ${broken} --json`]: { ok: false, stdout: secret, stderr: secret, status: 1, error: new Error(secret) } });
+      const result = await runJsonSetupDirect(openclaw);
+      assert.equal(result.parsed.reason, "config-load-failed", broken);
+      assert.equal(result.parsed.configError.code, "config-snapshot-restricted");
+      assert.ok(result.parsed.lastPlanCreateCount > 0, "the next gateway start tries again");
+      assert.equal(calls.some(call => call.startsWith("cron")), false);
+      assert.ok(!`${result.stdout}${result.stderr}`.includes(secret));
+    }
+  });
+
+  it("still finds a plugin without settings unconfigured", async () => {
+    // `config get` fills in the defaults of an active plugin without settings.
+    const { configSchema } = JSON.parse(readFileSync(new URL("../openclaw.plugin.json", import.meta.url), "utf8"));
+    const defaults = schema => schema.default !== undefined ? schema.default : Object.fromEntries(Object.entries(schema.properties ?? {})
+      .filter(([, child]) => child.default !== undefined).map(([key, child]) => [key, defaults(child)]));
+    const filled = defaults(configSchema);
+    assert.ok(Object.keys(filled).length > 5);
+    const plugins = config => ({ "config get plugins --json": reply({ entries: { [PLUGIN]: { enabled: true, ...(config && { config }) } } }) });
+    for (const replies of [{ [ADMIN]: reply({ ...full, sourceConfig: publicConfig }) }, { ...values, ...plugins() }, { ...values, ...plugins(filled) }]) {
+      const { calls, openclaw } = host({ [READ]: reply(projection), ...replies });
+      assert.equal((await runJsonSetupDirect(openclaw)).parsed.reason, "plugin-off-or-not-configured");
+      assert.equal(added(calls), 0);
+    }
+    // One setting of its own is enough.
+    const { calls, openclaw } = host({ [READ]: reply(projection), ...values, ...plugins({ ...filled, ...pluginConfig }) });
+    await runJsonSetupDirect(openclaw);
+    assert.equal(added(calls), 1);
+  });
+});
+
 describe("runSetupFeatureCrons effective config snapshot", () => {
   it("fails closed by disabling only active exact direct jobs when native dispatch is unavailable", async () => {
     const calls = [];

@@ -20,7 +20,7 @@ import { makeTempDir } from "./helpers/temp-dir.js";
 const agentId = "main";
 const db = { init: async () => {}, table: null };
 
-function setup({ privateError, sharedError, commandStore, isShutdown = false, optimized = { ok: true, ms: 1 } } = {}) {
+function setup({ privateError, sharedError, commandStore, isShutdown = false, optimized = { ok: true, ms: 1 }, expireStaleReviews } = {}) {
   const lines = [], calls = [];
   const lease = (scope, error) => async (_ctx, fn) => {
     calls.push(scope);
@@ -44,7 +44,7 @@ function setup({ privateError, sharedError, commandStore, isShutdown = false, op
     createOwnerBoundNeoStore: partition => createNeoStore(join(root, "neo"), partition.scope),
     createPartitionScopedDb: raw => raw,
     createOwnerBoundTarget: () => ({ workspaceDir }), createOwnerBoundMemoryStore: () => ({}), resolveTemperamentName: () => "",
-    formatJsonCommandResult: value => value,
+    formatJsonCommandResult: value => value, expireStaleReviews,
   });
   jobs.bind("consolidate-daily", body);
   jobs.bind("rem-dream", body);
@@ -164,4 +164,19 @@ test("the edge and event writes of a memory update wait for the lock without blo
   await logReconsolidationEvent(store, { idempotencyKey: "event-1" }, { logger });
   assert.equal(store.readReconsolidationEvents().length, 1);
   assert.deepEqual(warnings, []);
+});
+
+test("7.29.6 consolidate-daily expires old review bundles, and a failure there costs nothing else", async () => {
+  const done = setup({ expireStaleReviews: async () => ({ expired: 3, errors: 0 }) });
+  assert.deepEqual((await done.run("consolidate-daily")).output.reviewExpiry, { expired: 3, errors: 0 });
+
+  const failing = setup({ expireStaleReviews: async () => { throw new Error("private detail"); } });
+  const { output } = await failing.run("consolidate-daily");
+  assert.ok(output.reviewExpiry.error);
+  assert.ok(failing.calls.includes("optimize"));
+  assert.ok(failing.lines.some(line => /review expiry failed/.test(line)));
+  assert.equal(failing.lines.some(line => line.includes("private detail")), false);
+
+  // Without the Obsidian bridge there is nothing to report.
+  assert.equal("reviewExpiry" in (await setup().run("consolidate-daily")).output, false);
 });

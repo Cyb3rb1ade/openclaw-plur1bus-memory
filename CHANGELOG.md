@@ -7,6 +7,16 @@ und dieses Projekt folgt [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+## [7.29.6] — 2026-12-27
+
+### Behoben
+
+- **Einrichtung der Cron-Jobs** – Mit OpenClaw ab 2026.12.3 legte `setup-feature-crons` keine Jobs mehr an, auch nicht bei einer Neuinstallation. Das galt ebenso für `/plur1bus setup crons` und die Einrichtung beim Gateway-Start. Bestehende Jobs liefen weiter. OpenClaw gibt Lesezugriffen seitdem nur noch einen gekürzten Auszug der Konfiguration ohne Plugin-Einstellungen, Bindungen und Kanäle, und PLUR1BUS hielt sich deshalb für ausgeschaltet. Das Skript erkennt den Auszug und fragt die Konfiguration mit `--admin` ab (OpenClaw ab 2026.12.9), sonst mit `openclaw config get`. Gelingt beides nicht, meldet es `config-snapshot-restricted`, auch im Gateway-Log, ändert nichts und versucht es beim nächsten Gateway-Start erneut. Schlüssel und Token bleiben in beiden Antworten geschwärzt. Beim ersten Start nach dem Update holt PLUR1BUS die ausgebliebenen Änderungen nach. `/plur1bus setup crons` darf jetzt zehn statt drei Minuten dauern, weil eine Neuinstallation rund 40 Jobs anlegt.
+
+- **Große Konfigurationen** – Die Skripte lesen Antworten der OpenClaw-CLI bis 64 MiB. Bisher brachen sie bei 1 MiB ab.
+
+- **Verfall alter Review-Pakete** – Pakete verfallen nach `obsidianBridge.staleBundleMaxAgeDays` (Standard 7 Tage) jetzt auch mit `obsidianBridge.watch: false`. Das übernimmt der Tageslauf `consolidate-daily` für alle Agenten und meldet die Anzahl als `reviewExpiry`. Bisher prüfte nur der Dashboard-Dienst die Frist, der ohne `watch` nicht läuft. Beim ersten Tageslauf nach dem Update können deshalb viele alte Pakete auf einmal verfallen. Genehmigte, aber nie übernommene Einträge verfallen mit. Wer sie noch speichern will, führt vorher `/plur1bus review apply <Paket-ID>` aus. Der Verfall schreibt keine Erinnerungen und ändert keine Dateien im Vault.
+
 ## [7.29.5] — 2026-12-25
 
 7.29.4 wurde nicht veröffentlicht. Die Änderungen gelten gegenüber 7.29.3.

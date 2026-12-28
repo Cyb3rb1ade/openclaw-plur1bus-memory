@@ -4339,6 +4339,7 @@ export function createEngine(host, config, testOptions = {}) {
     findWithheldMemories,
     vaultFilter,
     archiveRemovedMirrors: (agentId) => bridgeService?.archiveRemovedMirrors({ agentId }),
+    expireStaleReviews: bridgeService ? () => bridgeService.expireStaleReviews() : null,
     summarizeNeoStore,
     vectorDim,
     workspacePolicyGuard,
