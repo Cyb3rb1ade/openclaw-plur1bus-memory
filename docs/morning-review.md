@@ -270,7 +270,7 @@ unter `<baseDbPath>/.plur1bus-authority/legacy-exports/<Vault-Prüfwert>/`, mit
 demselben Pfad wie im Vault. `commands.md` hatte früher keine Prüfsumme und
 wird ganz ersetzt, wenn Kopf und Titel passen und keine weitere Überschrift
 folgt. Alte Aufgaben zu fehlenden Feldern übernimmt PLUR1BUS nur ohne eigenen
-Text, weil es sie nach der Erledigung löscht.
+Text und ohne eigene Einträge im Kopf, weil es sie nach der Erledigung löscht.
 
 Welche Dateien das betrifft, zeigt `/plur1bus obsidian doctor` unter
 `warnings` mit dem Code `unverified_generated_files`. Nach dem Update von

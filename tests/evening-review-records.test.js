@@ -123,6 +123,16 @@ test("7.29.7 an old task that cannot be copied is a failure and stays, one for a
   const foreign = f.run();
   assert.equal(foreign.maintenance.writes.conflicts, 1);
   assert.equal(eveningOutcome(foreign).failed, false);
+  // The task goes away once it is done, so any entry of the user's keeps it as it is.
+  for (const [from, to] of [["memoryIds:\n", "memoryIds:\n  - Meine Notiz\n"], ["sourceRefs:\n", "sourceRefs:\n  - Meine Notiz\n"],
+    [/^staleAfter:.*$/m, "staleAfter: Rückfrage"], [/^storedBy:.*$/m, "storedBy: Eva"], [/^trustLevel:.*$/m, "trustLevel: high"], ["---\n", "---\n# Notiz\n"]]) {
+    const own = before.replace(from, to);
+    assert.notEqual(own, before);
+    f.put(task, own);
+    assert.ok(doctorFiles(f).includes(task), to);
+    assert.equal(f.run().maintenance.writes.conflicts, 1, to);
+    assert.equal(f.read(task), own);
+  }
   f.put(task, before);
   rmSync(join(authority(f), "legacy-exports"), { recursive: true });
   writeFileSync(join(authority(f), "legacy-exports"), "x");
@@ -180,6 +190,8 @@ test("7.29.7 an old hub keeps its whole header, and one whose folder name change
   old("project-hubs/Mein-Projekt/tasks.md", "project-hub-Mein-Projekt-tasks", "Mein-Projekt", "## Tasks\n");
   old("project-hubs/Mein-Projekt.md", "project-hub", null, "# Mein Projekt\n\n## Goal\n");
   old("project-hubs/Beta.md", "project-hub", null, "# Beta\n\n## Goal\n");
+  f.put("project-hubs/Beta.md", f.read("project-hubs/Beta.md").replace("<!--", "# Meine Notizen\n\n<!--")); // own headings are no topic
+  f.put(path, f.read(path).replace("<!--", "# Project: Mein Titel\n\n<!--"));
   assert.deepEqual(doctorFiles(f).filter(file => file.startsWith("project-hubs/")).sort(),
     ["project-hubs/Mein-Projekt.md", "project-hubs/Mein-Projekt/index.md", "project-hubs/Mein-Projekt/tasks.md"]);
   assert.equal(buildProjectHub(f.cfg, "Alpha", { ...f.options, goal: "Neues Ziel" }).ok, true);
