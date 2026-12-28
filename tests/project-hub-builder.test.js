@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { buildProjectHub } from "../lib/obsidian/project-hub-builder.js";
 import { confirmedObsidianPolicy } from "./helpers/obsidian-mutation-policy.js";
@@ -45,16 +45,19 @@ test("project refresh refuses a file with no verified project block", () => {
   assert.ok(!result.generated.includes(relative));
 });
 
-test("a matching inline checksum alone cannot authorize an older hub refresh", () => {
+test("7.29.7 an unedited hub without a receipt is taken over, with a copy of each file", () => {
   const { refresh, path } = hub();
   const before = readFileSync(path);
-  const other = confirmedObsidianPolicy({
-    baseDbPath: makeTempDir("other-db-"), command: ["project-hub", "Atlas", "--refresh"],
-  });
+  const baseDbPath = makeTempDir("other-db-");
+  const other = confirmedObsidianPolicy({ baseDbPath, command: ["project-hub", "Atlas", "--refresh"] });
   const result = refresh("After", other);
-  assert.equal(result.conflicts.length, 8);
-  assert.deepEqual(result.generated, []);
-  assert.deepEqual(readFileSync(path), before);
+  assert.deepEqual(result.conflicts, []);
+  assert.equal(result.generated.length, 8);
+  assert.notDeepEqual(readFileSync(path), before);
+  const root = join(baseDbPath, ".plur1bus-authority", "legacy-exports");
+  const copies = readdirSync(root, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile());
+  assert.equal(copies.length, 8);
+  assert.ok(copies.some(entry => readFileSync(join(entry.parentPath, entry.name)).equals(before)));
 });
 
 test("N30-5-5: project totals include closed tasks without calling them open", () => {

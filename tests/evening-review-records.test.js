@@ -199,7 +199,7 @@ test("7.29.7 an old hub keeps its whole header, and one whose folder name change
   assert.match(f.read(path), /Neues Ziel/);
 });
 
-test("7.29.7 a path the evening cannot use is a failure, a file it leaves alone is not", { skip: process.platform === "win32" }, () => {
+test("7.29.7 a path the evening cannot use is a failure, a file it leaves alone is not", { skip: process.platform === "win32" && "symlinks need privileges on Windows" }, () => {
   const f = fixture();
   f.run();
   f.put("dashboards/tasks.md", "owner");
